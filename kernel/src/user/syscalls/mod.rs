@@ -10,11 +10,11 @@ use core::fmt;
 
 use sumi_abi::{
     DEBUG_WRITE_MAX, Error, Handle, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
-    SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE,
-    SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL,
-    SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SPAWN, SYS_VMO_CREATE, SYS_VMO_MAP,
-    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
-    SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD, rights,
+    SYS_CLOCK_GET, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE,
+    SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS,
+    SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SPAWN, SYS_VMO_CREATE,
+    SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD,
+    SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD, rights,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -29,7 +29,7 @@ use super::usercopy::{check_user_bounds, copy_from_user};
 use crate::klog::{self, Level};
 use crate::object::Object;
 use crate::object::handle::HandleTable;
-use crate::sched;
+use crate::{sched, time};
 
 /// Test-only system call (ktest builds): returns 1 if the system call body runs with
 /// interrupts enabled, else 0.
@@ -70,17 +70,24 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
             sched::yield_now();
             Ok(0)
         }
+        SYS_CLOCK_GET => Ok(clock_get()),
         #[cfg(feature = "ktest")]
         SYS_TEST_IRQ_ENABLED => Ok(x86_64::instructions::interrupts::are_enabled() as u64),
         _ => Err(Error::BadSyscall),
     };
     match result {
         // Results are small (at most DEBUG_WRITE_MAX, a 32-bit handle or signal set, a user
-        // address below USER_TOP, a pid, a count of processes, or 0), so they stay
-        // non-negative.
+        // address below USER_TOP, a pid, a count of processes, nanoseconds since boot (below
+        // 2^63 for 292 years), or 0), so they stay non-negative.
         Ok(value) => value as i64,
         Err(e) => e as i64,
     }
+}
+
+/// `clock_get()`: nanoseconds since boot on the monotonic clock that wait deadlines use. It
+/// acts on the caller alone and needs no handle: reading the time grants nothing.
+fn clock_get() -> u64 {
+    time::nanos_since_boot()
 }
 
 /// A handle value from a register: anything that does not fit 32 bits names nothing.
@@ -232,6 +239,10 @@ mod tests {
             dispatch(SYS_VMO_UNMAP, [0x1000_0000, 0, 0, 0, 0, 0]),
             Error::Invalid as i64
         );
+        // The clock needs no handle: it runs, and never goes backwards.
+        let a = dispatch(SYS_CLOCK_GET, [0; 6]);
+        let b = dispatch(SYS_CLOCK_GET, [0; 6]);
+        assert!(a > 0 && b >= a, "clock_get gave {a} then {b}");
         // Handle values that do not fit 32 bits are bad whatever the process.
         assert_eq!(
             dispatch(SYS_DEBUG_WRITE, [1 << 32, 0x40_0000, 1, 0, 0, 0]),

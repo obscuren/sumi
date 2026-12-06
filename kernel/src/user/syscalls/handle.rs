@@ -49,12 +49,12 @@ fn signals_arg(value: u64) -> Result<u32, Error> {
     u32::try_from(value).map_err(|_| Error::Invalid)
 }
 
-/// `wait_one(h, signals, timeout_ns)`: blocks until the object of `h` asserts any of
-/// `signals`; returns the signals it asserts. The deadline is taken from `timeout_ns` at entry
-/// (see [`wait::deadline_after`]). No lock is held while blocked; the object is held by a
+/// `wait_one(h, signals, deadline_ns)`: blocks until the object of `h` asserts any of
+/// `signals`; returns the signals it asserts. `deadline_ns` is absolute, on the `clock_get`
+/// clock (see [`wait::deadline_arg`]). No lock is held while blocked; the object is held by a
 /// strong reference for the wait.
-pub(super) fn wait_one(h: u64, signals: u64, timeout_ns: u64) -> Result<u64, Error> {
-    let deadline = wait::deadline_after(timeout_ns);
+pub(super) fn wait_one(h: u64, signals: u64, deadline_ns: u64) -> Result<u64, Error> {
+    let deadline = wait::deadline_arg(deadline_ns);
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let object = waitable(&process.handles.lock(), h, rights::WAIT)?;
@@ -105,11 +105,11 @@ pub(super) fn waitset_remove(ws: u64, key: u64) -> Result<u64, Error> {
     Ok(0)
 }
 
-/// `waitset_wait(ws, out, timeout_ns)`: blocks until an entry of the wait set `ws` is ready,
+/// `waitset_wait(ws, out, deadline_ns)`: blocks until an entry of the wait set `ws` is ready,
 /// then writes a zero-padded image of its [`WaitResult`] to `out`. Returns 0. `out` is checked
-/// before blocking (`Fault`); the deadline is taken at entry, as for `wait_one`.
-pub(super) fn waitset_wait(ws: u64, out: u64, timeout_ns: u64) -> Result<u64, Error> {
-    let deadline = wait::deadline_after(timeout_ns);
+/// before blocking (`Fault`); `deadline_ns` is as for `wait_one`.
+pub(super) fn waitset_wait(ws: u64, out: u64, deadline_ns: u64) -> Result<u64, Error> {
+    let deadline = wait::deadline_arg(deadline_ns);
     let ws = handle_arg(ws)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let set = wait_set(&process.handles.lock(), ws, rights::WAIT)?;

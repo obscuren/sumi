@@ -59,16 +59,16 @@ pub const SYS_CHANNEL_WRITE: u64 = 7;
 /// if the caller's handle table cannot take the handles. On any error the message stays
 /// queued.
 pub const SYS_CHANNEL_READ: u64 = 8;
-/// `wait_one(h, signals, timeout_ns)`: blocks until the object of `h`, which needs
+/// `wait_one(h, signals, deadline_ns)`: blocks until the object of `h`, which needs
 /// [`rights::WAIT`], asserts any of `signals` (`SIG_*` bits), then returns the signals it
 /// asserts (all of them, not only those asked for). The signals are checked before blocking,
 /// so a signal that is already asserted returns at once; a wakeup that finds none of them
 /// asserted any more blocks again.
 ///
-/// `timeout_ns` is relative to the call (there is no clock call yet): `0` checks once and
-/// never blocks, [`WAIT_FOREVER`] never times out, anything else gives up with `TimedOut`
-/// once that many nanoseconds have passed (to the next timer tick, 4 ms). With `signals` 0 it
-/// only waits for the timeout.
+/// `deadline_ns` is absolute, on the [`SYS_CLOCK_GET`] clock (nanoseconds since boot): the
+/// wait gives up with `TimedOut` once that time has passed (seen at the next timer tick, 4
+/// ms). Any time already past, `0` included, checks once and never blocks; [`WAIT_FOREVER`]
+/// never times out. With `signals` 0 it only waits for the deadline.
 ///
 /// Errors: for `h` `BadHandle`, `WrongType` (the object has no signals: a debug log or a wait
 /// set) or `AccessDenied`; `Invalid` if `signals` does not fit 32 bits; `TimedOut`.
@@ -96,11 +96,12 @@ pub const SYS_WAITSET_ADD: u64 = 11;
 /// needs [`rights::WAIT`]. Returns 0. `Invalid` if no entry has `key` (an entry whose handle
 /// was closed or transferred is gone already).
 pub const SYS_WAITSET_REMOVE: u64 = 12;
-/// `waitset_wait(ws, out: *mut WaitResult, timeout_ns)`: blocks until an entry of the wait
+/// `waitset_wait(ws, out: *mut WaitResult, deadline_ns)`: blocks until an entry of the wait
 /// set `ws`, which needs [`rights::WAIT`], is ready, then writes its key and the signals its
 /// object asserts to `out` and returns 0. Entries are level-triggered: an entry stays ready
 /// until its object stops asserting the signals. When several are ready, successive calls
-/// take turns among them. `timeout_ns` is as for [`SYS_WAIT_ONE`].
+/// take turns among them. `deadline_ns` is as for [`SYS_WAIT_ONE`]: absolute, on the
+/// [`SYS_CLOCK_GET`] clock; any time already past polls once; [`WAIT_FOREVER`] never times out.
 ///
 /// Errors: for `ws` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not
 /// writable user memory (checked before blocking); `TimedOut`.
@@ -237,6 +238,10 @@ pub const SYS_PROCESS_READ_MEMORY: u64 = 26;
 /// Errors: for `debug_authority` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if no
 /// live process `pid` exists; `NoMemory` if the caller's handle table is full.
 pub const SYS_DEBUG_OPEN_PROCESS: u64 = 27;
+/// `clock_get()`: returns the nanoseconds since boot on the kernel's monotonic clock, the
+/// clock that wait deadlines are given on (see [`SYS_WAIT_ONE`]). It never goes backwards, on
+/// one core or across cores. It acts on the caller alone and needs no handle; it never fails.
+pub const SYS_CLOCK_GET: u64 = 36;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -281,7 +286,7 @@ pub const DEBUG_PROCESS_RIGHTS: u32 = rights::INSPECT | rights::WAIT | rights::M
 /// Most levels of jobs below the root job.
 pub const JOB_DEPTH_MAX: usize = 32;
 
-/// A `timeout_ns` that never expires.
+/// A wait `deadline_ns` that never comes: the wait never times out.
 pub const WAIT_FOREVER: u64 = u64::MAX;
 
 /// Signal: a channel end has a message to read.
@@ -743,6 +748,7 @@ mod tests {
             ),
             (22, 23, 24, 25, 26, 27)
         );
+        assert_eq!(SYS_CLOCK_GET, 36);
         assert_eq!(JOB_DEPTH_MAX, 32);
         assert_eq!((SPAWN_NAME_MAX, SPAWN_NAMES_MAX), (32, 64 * 33));
         assert_eq!(

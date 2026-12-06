@@ -19,11 +19,11 @@ pub use sumi_abi::{
 };
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
-    SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE,
-    SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL,
-    SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SPAWN, SYS_VMO_CREATE, SYS_VMO_MAP,
-    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
-    SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD,
+    SYS_CLOCK_GET, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE,
+    SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS,
+    SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SPAWN, SYS_VMO_CREATE,
+    SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD,
+    SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD,
 };
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
@@ -286,19 +286,32 @@ pub fn channel_read_blocking(
     }
 }
 
-/// Blocks until the object of `h` asserts any of `signals`, or `timeout_ns` nanoseconds have
-/// passed (`TimedOut`; 0 checks once, [`WAIT_FOREVER`] never times out). Returns the signals
-/// the object asserts.
-pub fn wait_one(h: Handle, signals: u32, timeout_ns: u64) -> Result<u32, Error> {
-    let observed = check(wait_one_raw(h, signals as u64, timeout_ns))?;
+/// Nanoseconds since boot on the kernel's monotonic clock: the clock wait deadlines are given
+/// on. Never goes backwards.
+pub fn clock_get() -> u64 {
+    // Never negative: nothing can fail, and the count stays below 2^63 for 292 years.
+    syscall3(SYS_CLOCK_GET, 0, 0, 0) as u64
+}
+
+/// The deadline `ns` nanoseconds from now, for [`wait_one`] and [`waitset_wait`]. Saturates:
+/// a deadline too far away to count becomes [`WAIT_FOREVER`].
+pub fn deadline_after(ns: u64) -> u64 {
+    clock_get().saturating_add(ns)
+}
+
+/// Blocks until the object of `h` asserts any of `signals`, or the clock ([`clock_get`])
+/// reaches `deadline_ns` (`TimedOut`; any time already past, 0 included, checks once;
+/// [`WAIT_FOREVER`] never times out). Returns the signals the object asserts.
+pub fn wait_one(h: Handle, signals: u32, deadline_ns: u64) -> Result<u32, Error> {
+    let observed = check(wait_one_raw(h, signals as u64, deadline_ns))?;
     Ok(observed as u32)
 }
 
-/// The raw `wait_one(h, signals, timeout_ns)` system call, with any arguments: returns the
+/// The raw `wait_one(h, signals, deadline_ns)` system call, with any arguments: returns the
 /// signals or a negative [`Error`] code.
-pub fn wait_one_raw(h: Handle, signals: u64, timeout_ns: u64) -> i64 {
+pub fn wait_one_raw(h: Handle, signals: u64, deadline_ns: u64) -> i64 {
     // Not `readonly` (as `syscall3` is): other processes run while this one blocks.
-    syscall6(SYS_WAIT_ONE, [h.0 as u64, signals, timeout_ns, 0, 0, 0])
+    syscall6(SYS_WAIT_ONE, [h.0 as u64, signals, deadline_ns, 0, 0, 0])
 }
 
 /// Creates an empty wait set; returns its handle.
@@ -327,22 +340,22 @@ pub fn waitset_remove(ws: Handle, key: u64) -> Result<(), Error> {
     check(syscall6(SYS_WAITSET_REMOVE, [ws.0 as u64, key, 0, 0, 0, 0])).map(|_| ())
 }
 
-/// Blocks until an entry of the wait set `ws` is ready, or `timeout_ns` nanoseconds have
-/// passed (as for [`wait_one`]); returns the entry's key and its object's signals.
-pub fn waitset_wait(ws: Handle, timeout_ns: u64) -> Result<WaitResult, Error> {
+/// Blocks until an entry of the wait set `ws` is ready, or the clock reaches `deadline_ns`
+/// (as for [`wait_one`]); returns the entry's key and its object's signals.
+pub fn waitset_wait(ws: Handle, deadline_ns: u64) -> Result<WaitResult, Error> {
     let mut out = WaitResult::default();
     check(waitset_wait_raw(
         ws,
         &mut out as *mut WaitResult as u64,
-        timeout_ns,
+        deadline_ns,
     ))?;
     Ok(out)
 }
 
-/// The raw `waitset_wait(ws, out, timeout_ns)` system call, with any arguments: returns 0 or
+/// The raw `waitset_wait(ws, out, deadline_ns)` system call, with any arguments: returns 0 or
 /// a negative [`Error`] code.
-pub fn waitset_wait_raw(ws: Handle, out: u64, timeout_ns: u64) -> i64 {
-    syscall6(SYS_WAITSET_WAIT, [ws.0 as u64, out, timeout_ns, 0, 0, 0])
+pub fn waitset_wait_raw(ws: Handle, out: u64, deadline_ns: u64) -> i64 {
+    syscall6(SYS_WAITSET_WAIT, [ws.0 as u64, out, deadline_ns, 0, 0, 0])
 }
 
 /// Creates a memory object of `size` bytes (rounded up to 4096), zeroed; returns its handle.

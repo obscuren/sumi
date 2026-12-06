@@ -1,5 +1,6 @@
-//! Exercises signals, `wait_one` and wait sets through the system calls. Exits with 0 if every
-//! rule held, otherwise with the number of the first check that failed.
+//! Exercises signals, the clock, `wait_one` (with absolute deadlines) and wait sets through the
+//! system calls. Exits with 0 if every rule held, otherwise with the number of the first check
+//! that failed.
 //!
 //! Its bootstrap passes the debug log as `debug_log` and a channel end as `partner`, whose
 //! peer the kernel test holds. After the checks that need no partner it blocks on that end twice,
@@ -12,9 +13,9 @@
 use sumi_abi::{CHANNEL_QUEUE_MAX, WAITSET_MAX};
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, WAIT_FOREVER, WaitResult,
-    bootstrap, channel_create, channel_read, channel_read_blocking, channel_write, handle_close,
-    handle_duplicate, rights, wait_one, wait_one_raw, waitset_add, waitset_add_raw, waitset_create,
-    waitset_remove, waitset_wait, waitset_wait_raw,
+    bootstrap, channel_create, channel_read, channel_read_blocking, channel_write, clock_get,
+    deadline_after, handle_close, handle_duplicate, rights, wait_one, wait_one_raw, waitset_add,
+    waitset_add_raw, waitset_create, waitset_remove, waitset_wait, waitset_wait_raw,
 };
 
 macro_rules! check {
@@ -51,12 +52,12 @@ fn main() -> i64 {
     let Ok((a, b)) = channel_create() else {
         return 2;
     };
-    // An empty channel: writable, not readable; polling and a short timeout time out.
+    // An empty channel: writable, not readable; polling and a deadline 1 ms ahead time out.
     check!(3, wait_one(a, SIG_WRITABLE, 0) == Ok(SIG_WRITABLE));
     check!(4, wait_one(a, SIG_READABLE, 0) == Err(Error::TimedOut));
     check!(
         5,
-        wait_one(a, SIG_READABLE, 1_000_000) == Err(Error::TimedOut)
+        wait_one(a, SIG_READABLE, deadline_after(1_000_000)) == Err(Error::TimedOut)
     );
     check!(6, wait_one_raw(a, 1 << 32, 0) == Error::Invalid as i64);
     check!(
@@ -80,11 +81,38 @@ fn main() -> i64 {
     check!(13, wait_one(a, SIG_WRITABLE, 0) == Ok(SIG_WRITABLE));
     drain(b);
 
+    // The clock: nanoseconds since boot, never going backwards.
+    let mut last = clock_get();
+    check!(14, last != 0);
+    for _ in 0..1000 {
+        let now = clock_get();
+        check!(15, now >= last);
+        last = now;
+    }
+    // Deadlines are absolute on that clock. A deadline of 0 polls: it times out at once, well
+    // within the 20 ms of the next check (only a preemption could make it take a tick).
+    let before = clock_get();
+    check!(16, wait_one(a, SIG_READABLE, 0) == Err(Error::TimedOut));
+    check!(17, clock_get() - before < 20_000_000);
+    // A deadline 20 ms ahead times out, and not before it.
+    let deadline = deadline_after(20_000_000);
+    check!(
+        18,
+        wait_one(a, SIG_READABLE, deadline) == Err(Error::TimedOut)
+    );
+    check!(19, clock_get() >= deadline);
+    // Any deadline already past polls once, like 0: it reports what is asserted, or times out.
+    let past = clock_get();
+    check!(56, wait_one(a, SIG_WRITABLE, past) == Ok(SIG_WRITABLE));
+    check!(57, wait_one(a, SIG_READABLE, 1) == Err(Error::TimedOut));
+    check!(58, wait_one(a, SIG_READABLE, past) == Err(Error::TimedOut));
+
     // Wait sets.
     let Ok(ws) = waitset_create() else {
         return 20;
     };
     check!(21, waitset_wait(ws, 0) == Err(Error::TimedOut));
+    check!(59, waitset_wait(ws, clock_get()) == Err(Error::TimedOut));
     check!(22, waitset_add(ws, a, SIG_READABLE, 7).is_ok());
     check!(23, waitset_add(ws, b, SIG_READABLE, 9).is_ok());
     check!(24, waitset_wait(ws, 0) == Err(Error::TimedOut));

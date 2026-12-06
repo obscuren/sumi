@@ -7,6 +7,7 @@ use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::runqueue::Link;
+use super::timer::TimerRef;
 use crate::arch::x86_64::context;
 use crate::mm::kstack::{self, KernelStack};
 use crate::object::job::Charge;
@@ -45,8 +46,10 @@ pub struct WaitState {
     /// The nodes it has linked into waiter lists, which are on its stack: unlinked when the
     /// wait ends, or when the thread exits while linked.
     pub linked: Option<Linked>,
-    /// When the timer tick wakes it, in nanoseconds since boot; `None` for never.
-    pub deadline: Option<u64>,
+    /// While it is blocked with a deadline: its node in the timer queue of the core it blocked
+    /// on (on its stack, in `block_on`), which it removes when the wait ends unless the tick
+    /// expired it first (see `sched::timer`).
+    pub timer: Option<TimerRef>,
     /// It is Blocked in the wait (not checking its condition).
     pub blocked: bool,
     /// A wakeup arrived while it was linked but not blocked: it checks again instead of
@@ -114,7 +117,8 @@ pub struct Thread {
     /// Times the timer preempted it in a system call body.
     #[cfg(feature = "ktest")]
     pub syscall_preemptions: AtomicU32,
-    /// Core 0's tick count when its deadline last woke it (`sched::wake_expired`).
+    /// Core 0's tick count when its deadline last woke it (`sched::wake_expired`, through its
+    /// core's timer queue).
     #[cfg(feature = "ktest")]
     pub deadline_woken_at: AtomicU64,
 }

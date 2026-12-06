@@ -26,7 +26,7 @@ use x86_64::VirtAddr;
 use x86_64::registers::model_specific::GsBase;
 
 use super::gdt::CoreTables;
-use crate::sched::{CoreSched, RunQueue, Thread};
+use crate::sched::{CoreSched, RunQueue, Thread, TimerQueue};
 use crate::sync::IrqSpinLock;
 
 /// The most cores the kernel brings up; a set of cores fits one `u64` mask. Cores beyond it are
@@ -60,6 +60,8 @@ pub struct PerCpu {
     current: AtomicPtr<Thread>,
     /// This core's ready threads.
     run_queue: IrqSpinLock<RunQueue>,
+    /// The threads that blocked on this core with a deadline (see `sched::timer`).
+    timer_queue: IrqSpinLock<TimerQueue>,
     /// This core's own scheduling state (its idle thread, the time slice, the switch hand-off).
     sched: CoreSched,
 }
@@ -128,6 +130,12 @@ impl PerCpu {
         &self.run_queue
     }
 
+    /// The threads that blocked on this core with a deadline. Any core may take the lock: a
+    /// thread woken early removes its node from the queue it blocked into, wherever it runs.
+    pub fn timer_queue(&self) -> &IrqSpinLock<TimerQueue> {
+        &self.timer_queue
+    }
+
     /// This core's own scheduling state.
     pub fn core_sched(&self) -> &CoreSched {
         &self.sched
@@ -161,6 +169,7 @@ pub fn init(index: u32, apic_id: u32, smap: bool, tables: &'static CoreTables) {
         ticks: AtomicU64::new(0),
         current: AtomicPtr::new(core::ptr::null_mut()),
         run_queue: IrqSpinLock::new(RunQueue::new()),
+        timer_queue: IrqSpinLock::new(TimerQueue::new(index)),
         sched: CoreSched::new(),
     }));
     cpu.self_ptr = cpu;

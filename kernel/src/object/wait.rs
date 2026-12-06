@@ -17,7 +17,9 @@
 //! either comes before the check, which sees it, or its `wake_all` finds the node and wakes the
 //! waiter (or, if it has not blocked yet, makes it check again instead of blocking). A woken
 //! waiter unlinks and checks again, so a spurious wakeup only costs a check. A deadline is
-//! checked by the timer tick, which wakes the waiter; its check then reports `TimedOut`. A
+//! absolute (nanoseconds since boot, the clock `clock_get` returns) and checked by the timer
+//! tick through its core's timer queue (`sched::timer`), which wakes the waiter; its check
+//! then reports `TimedOut`. A
 //! waiter whose process is killed is woken the same way and gives up the wait (see
 //! `sched::block_on`), so that its system call returns and the thread ends there.
 //!
@@ -51,9 +53,10 @@
 //! # Locks
 //!
 //! A wait set's entries, then handle tables (checking that an entry's handle still names its
-//! object), then an object's own lock (a channel core), then waiter lists, then a thread's own
-//! lock and a core's run queue (`sched`). `wake_all` is called after the object's lock is
-//! released. No waiter-list lock is taken under a thread's lock.
+//! object), then an object's own lock (a channel core), then waiter lists, then a core's timer
+//! queue, a thread's own lock and a core's run queue (`sched`). `wake_all` is called after the
+//! object's lock is released. No waiter-list lock is taken under a timer queue's or a thread's
+//! lock.
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -75,9 +78,8 @@ use crate::user::process::{PROCESS_ARC_BYTES, Process};
 /// own list.
 pub const MAX_WAIT_LISTS: usize = WAITSET_MAX + 1;
 
-/// The most nodes one wait links: one per list, and one into the list of threads waiting with
-/// a deadline (`sched`).
-const MAX_NODES: usize = MAX_WAIT_LISTS + 1;
+/// The most nodes one wait links: one per list.
+const MAX_NODES: usize = MAX_WAIT_LISTS;
 
 /// The rights a new wait set's handle gets.
 pub const WAITSET_RIGHTS: u32 = rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
@@ -89,10 +91,17 @@ const WAITSET_BYTES: u64 = (size_of::<WaitSet>() + 2 * size_of::<usize>()) as u6
 /// weak reference to the adding process can keep alive once that process is gone.
 const SLOT_BYTES: u64 = size_of::<Entry>() as u64 + PROCESS_ARC_BYTES;
 
-/// The absolute deadline (nanoseconds since boot) for a system call's relative `timeout_ns`,
-/// taken once at the call's entry: `None` for [`WAIT_FOREVER`], now for 0 (check once).
-pub fn deadline_after(timeout_ns: u64) -> Option<u64> {
-    (timeout_ns != WAIT_FOREVER).then(|| time::nanos_since_boot().saturating_add(timeout_ns))
+/// A system call's `deadline_ns` as a wait's deadline: `None` (no deadline) for
+/// [`WAIT_FOREVER`]; any other value is absolute, in nanoseconds since boot, and one already
+/// past (0 included) checks once.
+pub fn deadline_arg(deadline_ns: u64) -> Option<u64> {
+    (deadline_ns != WAIT_FOREVER).then_some(deadline_ns)
+}
+
+/// The deadline `ns` nanoseconds from now; none if that is [`WAIT_FOREVER`] or beyond.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
+pub fn deadline_after(ns: u64) -> Option<u64> {
+    deadline_arg(time::nanos_since_boot().saturating_add(ns))
 }
 
 /// The threads waiting on one object: an intrusive list of nodes on their kernel stacks.
@@ -194,8 +203,7 @@ impl WaitNodes {
         }
     }
 
-    /// Links one node for `thread` into each of `lists` (at most [`MAX_WAIT_LISTS`], plus the
-    /// deadline list).
+    /// Links one node for `thread` into each of `lists` (at most [`MAX_WAIT_LISTS`]).
     ///
     /// # Safety
     ///
@@ -336,9 +344,10 @@ impl Waitable {
 const KILLED: Error = Error::TimedOut;
 
 /// Blocks until `object` asserts any of `signals` and returns all the signals it asserts, or
-/// returns `TimedOut` once `deadline` (nanoseconds since boot) has passed with none of them
-/// asserted. `None` waits forever; a deadline already passed checks once. With `signals` 0
-/// it only waits for the deadline. A killed thread gives up at once (see [`KILLED`]).
+/// returns `TimedOut` once `deadline` (absolute, nanoseconds since boot) has passed with none
+/// of them asserted. `None` waits forever; a deadline already passed checks once. With
+/// `signals` 0 it only waits for the deadline. A killed thread gives up at once (see
+/// [`KILLED`]).
 pub fn wait_one(object: &Waitable, signals: u32, deadline: Option<u64>) -> Result<u32, Error> {
     loop {
         let ready = || {
