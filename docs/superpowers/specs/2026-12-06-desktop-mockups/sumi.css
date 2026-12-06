@@ -1,0 +1,98 @@
+/* Sumi default theme ("Sumi") as used by the mockups. Values mirror §5.2 of 2026-12-06-desktop-design.md. */
+@font-face { font-family: "Sumi Mono"; src: url("fonts/JetBrainsMono-Regular.ttf"); }
+@font-face { font-family: "Sumi UI"; src: url("fonts/IBMPlexSans-Regular.ttf"); font-weight: 400; }
+@font-face { font-family: "Sumi UI"; src: url("fonts/IBMPlexSans-SemiBold.ttf"); font-weight: 600; }
+
+:root {
+  --desk:#8F8E89; --desk-text:#1F1F1E; --face:#C9C8C3; --face-pressed:#BDBCB7;
+  --bevel-light:#E4E3DE; --bevel-shadow:#8C8B86; --outline:#5E5E5A; --shadow:rgba(0,0,0,.12);
+  --title-active:#4A4A47; --title-active-text:#ECEBE6; --title-inactive:#B3B2AD; --title-inactive-text:#55554F;
+  --paper:#D8D7D2; --ink:#262624; --ink-dim:#6B6A65; --selection:#4A4A47; --selection-text:#ECEBE6;
+  --seal:#B8432E; --ok:#3F6B2E; --warn:#7A5A12; --error:#A3352A;
+  --term-bg:#323332; --term-fg:#D3D2CD; --term-selection:#5A5B59;
+  --a0:#1E1F1E; --a1:#E07A66; --a2:#9CBF84; --a3:#D9B460; --a4:#8FAACC; --a5:#C392B4; --a6:#87BDB5; --a7:#D3D2CD;
+  --a8:#85857F; --a9:#F09A86; --a10:#B6D69F; --a11:#EDCB7E; --a12:#AFC5E2; --a13:#D9AED0; --a14:#A6D4CD; --a15:#ECEBE6;
+  --title-h:22px; --bar-h:30px; --cell-h:20px;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: #1b1b1b; }
+.screen { position: relative; width: 1920px; height: 1200px; overflow: hidden; background: var(--desk);
+  font: 13px/1.3 "Sumi UI", sans-serif; color: var(--ink); -webkit-font-smoothing: antialiased; }
+.screen.text { background: var(--term-bg); color: var(--term-fg); font: 14px/var(--cell-h) "Sumi Mono", monospace; font-variant-ligatures: none; }
+
+/* text-mode grid */
+.grid { white-space: pre; font: 14px/20px "Sumi Mono", monospace; font-variant-ligatures: none; }
+.c0{color:var(--a0)} .c1{color:var(--a1)} .c2{color:var(--a2)} .c3{color:var(--a3)} .c4{color:var(--a4)} .c5{color:var(--a5)} .c6{color:var(--a6)} .c7{color:var(--a7)}
+.c8{color:var(--a8)} .c9{color:var(--a9)} .c10{color:var(--a10)} .c11{color:var(--a11)} .c12{color:var(--a12)} .c13{color:var(--a13)} .c14{color:var(--a14)} .c15{color:var(--a15)}
+.seal-c { color: var(--seal); }
+.cur { background: var(--term-fg); color: var(--term-bg); }
+.sel { background: var(--term-selection); }
+
+/* console status row: one cell row at the bottom */
+.crow { position: absolute; left: 0; right: 0; bottom: 0; height: 20px; background: var(--face); color: var(--ink);
+  font: 14px/20px "Sumi Mono", monospace; white-space: pre; display: flex; padding: 0 0 0 8px; }
+.crow .inv { background: var(--term-bg); color: var(--term-fg); }
+.crow .right { margin-left: auto; padding-right: 8px; }
+.sq { display: inline-block; width: 9px; height: 9px; background: var(--seal); }
+
+/* bevels */
+.raised { background: var(--face); box-shadow: inset 1px 1px 0 var(--bevel-light), inset -1px -1px 0 var(--bevel-shadow); }
+.sunken { box-shadow: inset 1px 1px 0 var(--bevel-shadow), inset -1px -1px 0 var(--bevel-light); }
+
+/* windows (frame drawn by the desktop) */
+.win { position: absolute; background: var(--face); border: 1px solid var(--outline); padding: 3px;
+  box-shadow: inset 1px 1px 0 var(--bevel-light), inset -1px -1px 0 var(--bevel-shadow), 3px 3px 0 var(--shadow);
+  display: flex; flex-direction: column; }
+.title { height: var(--title-h); flex: none; display: flex; align-items: center; gap: 7px; padding: 0 3px 0 7px;
+  background: var(--title-inactive); color: var(--title-inactive-text); font-weight: 600; white-space: nowrap; overflow: hidden; }
+.win.active > .title { background: var(--title-active); color: var(--title-active-text); }
+.title .sq { flex: none; }
+.title .btns { margin-left: auto; display: flex; gap: 2px; }
+.title .btns i { width: 16px; height: 15px; font: 600 10px/15px "Sumi Mono", monospace; font-style: normal; text-align: center; color: var(--ink); }
+.menubar { flex: none; display: flex; gap: 2px; padding: 2px 2px; }
+.menubar span { padding: 1px 7px; }
+.content { flex: 1; background: var(--paper); color: var(--ink); overflow: hidden; margin-top: 2px; padding: 6px 8px; }
+.termarea { flex: 1; background: var(--term-bg); color: var(--term-fg); overflow: hidden; margin-top: 2px; padding: 8px; }
+.statusbar { flex: none; margin-top: 3px; height: 20px; padding: 0 6px; display: flex; align-items: center; color: var(--ink-dim); }
+
+/* desktop bar at the bottom */
+.bar { position: absolute; left: 0; right: 0; bottom: 0; height: var(--bar-h); background: var(--face);
+  box-shadow: inset 0 1px 0 var(--bevel-light); border-top: 1px solid var(--face);
+  display: flex; align-items: center; gap: 4px; padding: 0 4px; white-space: nowrap; }
+.bbtn { height: 22px; display: inline-flex; align-items: center; gap: 6px; padding: 0 9px; }
+.bbtn.start { font-weight: 600; }
+.bbtn.win-btn { width: 220px; overflow: hidden; }
+.bbtn.on { background: var(--face-pressed); box-shadow: inset 1px 1px 0 var(--bevel-shadow), inset -1px -1px 0 var(--bevel-light); font-weight: 600; }
+.desks { display: flex; height: 22px; padding: 2px; gap: 2px; margin: 0 4px 0 0; }
+.desks span { width: 22px; display: flex; align-items: center; justify-content: center; font: 13px "Sumi Mono", monospace; }
+.desks .on { background: var(--term-bg); color: var(--term-fg); }
+.desks .has { text-decoration: underline; text-underline-offset: 3px; }
+.tray { margin-left: auto; height: 22px; display: flex; align-items: center; gap: 8px; padding: 0 8px; }
+.clock { height: 22px; display: flex; align-items: center; padding: 0 10px; }
+
+/* menus and lists */
+.menu { position: absolute; background: var(--face); border: 1px solid var(--outline); padding: 3px;
+  box-shadow: inset 1px 1px 0 var(--bevel-light), inset -1px -1px 0 var(--bevel-shadow), 3px 3px 0 var(--shadow); }
+.menu .it { height: 22px; display: flex; align-items: center; padding: 0 14px 0 10px; min-width: 230px; }
+.menu .it .k { margin-left: auto; padding-left: 30px; color: var(--ink-dim); }
+.menu .it.hl { background: var(--selection); color: var(--selection-text); }
+.menu .it.hl .k { color: var(--face-pressed); }
+.menu hr { border: 0; height: 2px; margin: 3px 2px; box-shadow: inset 0 1px 0 var(--bevel-shadow), inset 0 -1px 0 var(--bevel-light); }
+.list .row { height: 20px; display: flex; align-items: center; gap: 8px; padding: 0 4px; }
+.list .row.sel { background: var(--selection); color: var(--selection-text); }
+.ico { width: 16px; height: 14px; display: inline-block; flex: none; }
+.ico.dir { background: var(--face-pressed); box-shadow: inset 1px 1px 0 var(--bevel-light), inset -1px -1px 0 var(--bevel-shadow), inset 0 3px 0 var(--bevel-shadow); }
+.ico.file { width: 12px; margin: 0 2px; background: var(--paper); box-shadow: inset 0 0 0 1px var(--ink-dim); }
+
+/* form controls */
+.field { height: 24px; background: var(--paper); display: flex; align-items: center; padding: 0 7px; font: 14px "Sumi Mono", monospace; }
+.btn { height: 26px; display: inline-flex; align-items: center; justify-content: center; padding: 0 18px; min-width: 88px; }
+.btn.def { outline: 1px solid var(--outline); outline-offset: 0; }
+.hint { position: absolute; left: 0; right: 0; text-align: center; color: var(--desk-text); opacity: .75; }
+
+/* boot */
+.enso { display: block; }
+.word { font: 600 26px/1 "Sumi UI", sans-serif; letter-spacing: .38em; margin-left: .38em; color: var(--ink); }
+.pbar { width: 220px; height: 8px; background: var(--face); padding: 1px; }
+.pbar i { display: block; height: 100%; background: var(--ink); }

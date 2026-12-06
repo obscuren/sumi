@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Sumi mockup — Boot log</title>
+<link rel="stylesheet" href="sumi.css"></head>
+<body><div class="screen text">
+<div class="grid" style="padding:24px 32px"><span class="sq" style="vertical-align:0"></span> Sumi 0.1.0  <span class="c8">x86_64 · 4 cpus · 512 MiB · qemu</span>
+
+<span class="c8">  0.000</span>  boot     Limine 11.2.1, UEFI, framebuffer 1920×1200, 32 bpp      
+<span class="c8">  0.000</span>  boot     command line: sumi.boot=log                             
+<span class="c8">  0.001</span>  mem      512 MiB usable in 6 regions, 2 reserved                 
+<span class="c8">  0.002</span>  mem      paging: 4 levels, kernel at 0xffffffff80000000          <span class="c2">ok</span>
+<span class="c8">  0.003</span>  mem      kernel heap 16 MiB                                      <span class="c2">ok</span>
+<span class="c8">  0.004</span>  cpu      x86_64 (TCG), x2apic, tsc 2.4 GHz                       
+<span class="c8">  0.009</span>  cpu      cores 1 2 3 up                                          <span class="c2">ok</span>
+<span class="c8">  0.010</span>  irq      ioapic: 24 lines                                        
+<span class="c8">  0.011</span>  time     hpet, monotonic clock                                   <span class="c2">ok</span>
+<span class="c8">  0.012</span>  ipc      channels, handles, memory objects                       <span class="c2">ok</span>
+<span class="c8">  0.020</span>  init     starting supervisor tree                                
+<span class="c8">  0.024</span>  svc      /svc/ns         namespace service                       <span class="c2">ok</span>
+<span class="c8">  0.025</span>  svc      /svc/proc       process service                         <span class="c2">ok</span>
+<span class="c8">  0.027</span>  drv      /dev/kbd0       ps/2 keyboard                           <span class="c2">ok</span>
+<span class="c8">  0.028</span>  drv      /dev/mouse0     virtio-input                            <span class="c2">ok</span>
+<span class="c8">  0.031</span>  drv      /dev/blk0       virtio-blk, 8 GiB                       <span class="c2">ok</span>
+<span class="c8">  0.033</span>  drv      /dev/net0       virtio-net                              <span class="c3">no link</span>
+<span class="c8">  0.034</span>  fs       /               initial ramdisk, 41 files               <span class="c2">ok</span>
+<span class="c8">  0.035</span>  svc      /svc/display    display manager                         <span class="c2">ok</span>
+<span class="c8">  0.036</span>  svc      /svc/console    consoles 1–5                            <span class="c2">ok</span>
+<span class="c8">  0.037</span>  svc      /svc/theme      theme &quot;Sumi&quot;                            <span class="c2">ok</span>
+<span class="c8">  0.038</span>  svc      /svc/desktop    disabled in settings                    
+<span class="c8">  0.041</span>  drv      <span class="c1">/dev/snd0       not found, skipped</span>
+<span class="c8">  0.044</span>  init     ready in 44 ms                                          
+
+  desktop is off: continuing on console 1</div>
+</div></body></html>

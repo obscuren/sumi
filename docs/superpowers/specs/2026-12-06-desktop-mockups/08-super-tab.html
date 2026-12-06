@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Sumi mockup — Super+Tab</title>
+<link rel="stylesheet" href="sumi.css"></head>
+<body><div class="screen">
+<div class="win" style="left:1040px;top:40px;width:760px;height:520px">
+<div class="title"><span>Files — /home/jeff/src/sumi</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="menubar"><span>File</span><span>Edit</span><span>View</span><span>Go</span></div><div class="content sunken list">
+<div class="row"><span class="ico dir"></span>crates</div>
+<div class="row"><span class="ico dir"></span>docs</div>
+<div class="row sel"><span class="ico dir"></span>kernel</div>
+<div class="row"><span class="ico dir"></span>user</div>
+<div class="row"><span class="ico dir"></span>xtask</div>
+<div class="row"><span class="ico file"></span>Cargo.toml</div>
+<div class="row"><span class="ico file"></span>LICENSE</div>
+<div class="row"><span class="ico file"></span>rust-toolchain.toml</div>
+</div><div class="statusbar sunken">8 items · kernel selected</div></div><div class="win" style="left:1180px;top:470px;width:600px;height:360px">
+<div class="title"><span>Notes — phase4.txt</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="menubar"><span>File</span><span>Edit</span><span>View</span></div><div class="content sunken" style="font:14px/20px 'Sumi Mono',monospace;white-space:pre">Phase 4 needs from the desktop design
+----------------------------------
+1. sender pid in the message stamp
+2. rights on handles, pass fewer
+3. peer-closed notification
+4. read-only shared memory objects
+5. several handles per message
+</div></div><div class="win active" style="left:60px;top:40px;width:960px;height:820px">
+<div class="title"><span class="sq"></span><span>Terminal — ~/src/sumi</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="termarea sunken"><div class="grid"><span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo xtask run
+<span class="c2">   Compiling</span> sumi-kernel v0.1.0
+<span class="c2">    Finished</span> `dev` profile in 6.02s
+<span class="c8">qemu: booting target/sumi/esp …</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo xtask test
+<span class="c8">qemu: running 14 kernel tests</span>
+test mem::frames_alloc_free ......... <span class="c2">ok</span>
+test mem::paging_map_unmap .......... <span class="c2">ok</span>
+test sched::preempt_two_threads ..... <span class="c2">ok</span>
+test ipc::stamp_has_sender_pid ...... <span class="c1">FAILED</span>
+test ipc::handle_rights_narrow ...... <span class="c2">ok</span>
+
+<span class="c1">failures:</span>
+  ipc::stamp_has_sender_pid: expected pid 7, got 0
+     at kernel/src/ipc/stamp.rs:42
+
+<span class="c1">13 passed; 1 failed</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ vi kernel/src/ipc/stamp.rs
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ <span class="cur"> </span></div></div></div><div class="menu" style="left:760px;top:440px;width:400px;padding:3px">
+<div class="it" style="min-width:0">Terminal — ~/src/sumi<span class="k">1</span></div>
+<div class="it hl" style="min-width:0">Notes — phase4.txt<span class="k">1</span></div>
+<div class="it" style="min-width:0">Files — /home/jeff/src/sumi<span class="k">1</span></div>
+<div class="it" style="min-width:0">Terminal — ~/notes<span class="k">2</span></div>
+</div><div class="bar">
+<span class="bbtn start raised"><span class="sq"></span>Sumi</span>
+<span class="desks sunken"><span class="on has">1</span><span class="has">2</span><span class="">3</span><span class="">4</span></span>
+<span class="bbtn win-btn raised on">Terminal — ~/src/sumi</span><span class="bbtn win-btn raised">Files — /home/jeff/src/sumi</span><span class="bbtn win-btn raised">Notes — phase4.txt</span>
+<span class="tray sunken" title="tray">
+<svg width="16" height="16" viewBox="0 0 16 16"><path d="M2 13h2v1H2zM6 10h2v4H6zM10 6h2v8h-2zM14 2h1v12h-1z" fill="#262624"/></svg>
+<svg width="16" height="16" viewBox="0 0 16 16"><rect x="2" y="4" width="11" height="8" fill="none" stroke="#262624"/><rect x="13" y="6" width="2" height="4" fill="#262624"/><rect x="4" y="6" width="6" height="4" fill="#262624"/></svg>
+</span>
+<span class="clock sunken">jeff · Sat 6 Dec · 14:02</span>
+</div>
+</div></body></html>

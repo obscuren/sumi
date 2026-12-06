@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Sumi mockup — Console session (Ctrl+Alt+F2)</title>
+<link rel="stylesheet" href="sumi.css"></head>
+<body><div class="screen text">
+<div class="grid" style="padding:8px 8px">Sumi 0.1.0 on <span class="c4">sumi</span>, console 2
+
+sumi login: jeff
+password:
+<span class="c8">last login Fri 5 Dec 22:14 on console 1</span>
+
+<span class="c4">jeff@sumi</span> <span class="c8">~</span> $ cd src/sumi &amp;&amp; git status --short
+<span class="c1"> M</span> crates/sumi-style/src/lib.rs
+<span class="c1"> M</span> kernel/src/klog.rs
+<span class="c2">??</span> docs/superpowers/specs/2026-12-06-desktop-design.md
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo test -p sumi-style
+<span class="c2">   Compiling</span> sumi-style v0.1.0 (/home/jeff/src/sumi/crates/sumi-style)
+<span class="c2">    Finished</span> `test` profile [unoptimized + debuginfo] target(s) in 0.84s
+<span class="c2">     Running</span> unittests src/lib.rs
+
+running 4 tests
+test theme::ansi_16_from_theme ............ <span class="c2">ok</span>
+test theme::no_pure_black_or_white ........ <span class="c2">ok</span>
+test theme::text_contrast_at_least_4_5 .... <span class="c2">ok</span>
+test theme::inactive_title_contrast_3 ..... <span class="c2">ok</span>
+
+test result: <span class="c2">ok</span>. 4 passed; 0 failed; 0 ignored
+
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ git log --oneline -4
+<span class="c3">3f1c2aa</span> style: Sumi theme values
+<span class="c3">b7d9e01</span> klog: aligned boot log table
+<span class="c3">a1b2c3d</span> feat: styled boot log with timestamps
+<span class="c3">ee559bf</span> docs: Sumi design and foundations plan
+
+╭─────────────────────────────────────────────────────────────────────╮
+│ <span class="seal-c">&gt;</span> next: wire the theme into the console status row                 │
+╰─────────────────────────────────────────────────────────────────────╯
+<span class="c8">  ? for shortcuts</span>
+
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ <span class="cur"> </span></div><div class="crow"><span class="sq" style="margin:5px 7px 0 0"></span><span>Sumi · sumi    </span><span class=""> 1 </span><span class="inv"> 2 </span><span class=""> 3 </span><span class=""> 4 </span><span class=""> 5 </span><span> │ 6 desktop</span><span class="right">jeff · Sat 6 Dec 14:03</span></div>
+</div></body></html>
