@@ -1,0 +1,22 @@
+[package]
+name = "testprogs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Userspace programs that misbehave on purpose; the kernel's ktests run them.
+
+[[bin]]
+name = "fault_null"
+path = "src/bin/fault_null.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "bad_ptr"
+path = "src/bin/bad_ptr.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-rt = { path = "../sumi-rt" }

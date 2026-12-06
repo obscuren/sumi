@@ -1,0 +1,275 @@
+//! Build and run orchestration for Sumi: `cargo xtask <build|run|test>`.
+
+mod image;
+mod qemu;
+mod user;
+
+use std::fs::{self, File, TryLockError};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask screenshot <out.png> [--after <secs>]";
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives one level below the workspace root")
+        .to_path_buf()
+}
+
+/// Takes `target/sumi/xtask.lock` exclusively, waiting for any other xtask run to release it.
+///
+/// Every run rebuilds and boots the one shared `target/sumi/esp`, so concurrent runs would boot
+/// each other's images. Held until the returned file is dropped, i.e. across a whole command.
+fn lock_esp(root: &Path) -> Result<File, String> {
+    let dir = root.join("target/sumi");
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = dir.join("xtask.lock");
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            eprintln!("xtask: waiting for another xtask run ({})", path.display());
+            file.lock()
+                .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+        }
+        Err(TryLockError::Error(e)) => return Err(format!("cannot lock {}: {e}", path.display())),
+    }
+    Ok(file)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("xtask: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<ExitCode, String> {
+    let mut args = std::env::args().skip(1);
+    let cmd = args.next().ok_or(USAGE)?;
+    if cmd == "screenshot" {
+        return screenshot(args);
+    }
+    let mut cmdline = String::new();
+    let mut headless = false;
+    let mut timeout = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--cmdline" => cmdline = args.next().ok_or("--cmdline needs a value")?,
+            "--headless" => headless = true,
+            "--timeout" => {
+                let v = args.next().ok_or("--timeout needs a value")?;
+                timeout = Some(
+                    v.parse::<u64>()
+                        .map_err(|e| format!("bad --timeout: {e}"))?,
+                );
+            }
+            _ => return Err(format!("unknown argument `{arg}`\n{USAGE}")),
+        }
+    }
+
+    let root = workspace_root();
+    let _lock = lock_esp(&root)?;
+    match cmd.as_str() {
+        "build" => {
+            image::build(&root, &cmdline, false)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "run" => {
+            image::build(&root, &cmdline, false)?;
+            let status = qemu::run(&root, qemu::Mode::Interactive, headless, timeout)?;
+            Ok(if status.success {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        "test" => test(&root),
+        _ => Err(format!("unknown command `{cmd}`\n{USAGE}")),
+    }
+}
+
+/// `cargo xtask screenshot <out.png> [--after <secs>]`: boots headless and saves a screendump.
+fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
+    let out = PathBuf::from(args.next().ok_or(USAGE)?);
+    let mut after = 20;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--after" => {
+                after = args
+                    .next()
+                    .ok_or("--after needs a value")?
+                    .parse::<u64>()
+                    .map_err(|e| format!("bad --after: {e}"))?;
+            }
+            _ => return Err(format!("unknown argument `{arg}`\n{USAGE}")),
+        }
+    }
+    let root = workspace_root();
+    let _lock = lock_esp(&root)?;
+    image::build(&root, "", false)?;
+    qemu::screenshot(&root, &out, after)?;
+    println!("xtask: wrote {}", out.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Seconds each test boot may take (QEMU under TCG is slow).
+const TEST_TIMEOUT: u64 = 120;
+
+/// Boots the ktest kernel once with `cmdline`; returns whether it exited successfully and its output.
+fn boot_ktest(root: &Path, cmdline: &str) -> Result<qemu::Status, String> {
+    image::build(root, cmdline, true)?;
+    let status = qemu::run(root, qemu::Mode::Test, true, Some(TEST_TIMEOUT))?;
+    if !status.success {
+        match status.code {
+            Some(c) => eprintln!("xtask: boot (cmdline `{cmdline}`) exited with code {c}"),
+            None => eprintln!("xtask: boot (cmdline `{cmdline}`) timed out after {TEST_TIMEOUT}s"),
+        }
+    }
+    Ok(status)
+}
+
+/// Host tests (default members only, never `--workspace`), then the in-kernel tests: one boot
+/// for all normal tests plus one boot per `should_panic` test.
+fn test(root: &Path) -> Result<ExitCode, String> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let host = std::process::Command::new(&cargo)
+        .current_dir(root)
+        .arg("test")
+        .status()
+        .map_err(|e| format!("failed to run cargo test: {e}"))?;
+    if !host.success() {
+        return Ok(ExitCode::FAILURE);
+    }
+
+    let full = boot_ktest(root, "")?;
+    let mut ok = full.success;
+    let lines: Vec<&str> = full.output.lines().map(str::trim_end).collect();
+    let should_panic: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("ktest: should_panic "))
+        .collect();
+    let expected = lines.iter().find_map(|l| {
+        l.strip_prefix("ktest: should_panic_count ")?
+            .trim()
+            .parse::<usize>()
+            .ok()
+    });
+    if expected != Some(should_panic.len()) {
+        eprintln!(
+            "xtask: should_panic count mismatch (kernel said {expected:?}, parsed {})",
+            should_panic.len()
+        );
+        ok = false;
+    }
+    if let Err(e) = check_summary(&full.output) {
+        eprintln!("xtask: {e}");
+        ok = false;
+    }
+    for name in should_panic {
+        let status = boot_ktest(root, &format!("ktest={name}"))?;
+        let passed = panicked_as_expected(&status.output, name);
+        if status.success && !passed {
+            eprintln!("xtask: `{name}` exited successfully but did not report passing");
+        }
+        ok &= status.success && passed;
+    }
+    if ok {
+        println!("xtask: all tests passed");
+    }
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// Checks the full boot's `ktest: <n> passed` summary line: `n` must be positive and equal the
+/// number of `test <name> ... ok` lines. Returns `n`.
+fn check_summary(output: &str) -> Result<usize, String> {
+    let lines = || output.lines().map(str::trim_end);
+    let ok_lines = lines()
+        .filter(|l| l.starts_with("test ") && l.ends_with(" ... ok"))
+        .count();
+    let summary = lines().find_map(|l| {
+        l.strip_prefix("ktest: ")?
+            .strip_suffix(" passed")?
+            .trim()
+            .parse::<usize>()
+            .ok()
+    });
+    match summary {
+        None => Err("missing `ktest: <n> passed` summary line".into()),
+        Some(0) => Err("no kernel test ran (`ktest: 0 passed`)".into()),
+        Some(n) if n != ok_lines => Err(format!(
+            "`ktest: {n} passed` but {ok_lines} `test <name> ... ok` lines"
+        )),
+        Some(n) => Ok(n),
+    }
+}
+
+/// Whether a `should_panic` boot printed the harness's pass line for `name`. The exit code alone
+/// is not enough: it does not say which test ran.
+fn panicked_as_expected(output: &str, name: &str) -> bool {
+    let pass = format!("test {name} ... ok (panicked as expected)");
+    output.lines().any(|l| l.trim_end() == pass)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL: &str =
+        "ktest: should_panic_count 0\ntest a::one ... ok\ntest a::two ... ok\nktest: 2 passed\n";
+
+    #[test]
+    fn summary_matching_ok_lines_passes() {
+        assert_eq!(check_summary(FULL), Ok(2));
+    }
+
+    #[test]
+    fn summary_missing_fails() {
+        assert!(check_summary("test a::one ... ok\n").is_err());
+    }
+
+    #[test]
+    fn zero_passed_fails() {
+        assert!(check_summary("ktest: should_panic_count 0\nktest: 0 passed\n").is_err());
+    }
+
+    #[test]
+    fn summary_disagreeing_with_ok_lines_fails() {
+        assert!(check_summary("test a::one ... ok\nktest: 2 passed\n").is_err());
+        assert!(
+            check_summary("test a::one ... ok\ntest a::two ... ok\nktest: 1 passed\n").is_err()
+        );
+    }
+
+    #[test]
+    fn should_panic_boot_needs_its_ok_line() {
+        let out = "PANIC: boom\ntest a::boom ... ok (panicked as expected)\n";
+        assert!(panicked_as_expected(out, "a::boom"));
+        assert!(
+            !panicked_as_expected(out, "a::other"),
+            "another test's line"
+        );
+        assert!(!panicked_as_expected(out, "a::b"), "prefix of the name");
+        assert!(
+            !panicked_as_expected("PANIC: boom\n", "a::boom"),
+            "no line at all"
+        );
+        assert!(!panicked_as_expected(
+            "test a::boom ... FAILED (did not panic)\n",
+            "a::boom"
+        ));
+    }
+}

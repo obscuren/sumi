@@ -1,0 +1,289 @@
+//! Bitmap physical frame allocator. Pure logic: the caller supplies the bitmap storage.
+#![no_std]
+
+pub const FRAME_SIZE: u64 = 4096;
+
+/// A span of physical memory that is free to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub start: u64,
+    pub len: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreeError {
+    NotAligned,
+    NotManaged,
+    NotAllocated,
+}
+
+/// Whole, aligned frames inside `r` as a half-open frame-number range; frame 0 is excluded.
+fn frame_range(r: &Region) -> Option<(u64, u64)> {
+    let end = r.start.saturating_add(r.len);
+    let first = r.start.div_ceil(FRAME_SIZE).max(1);
+    let last = end / FRAME_SIZE;
+    (first < last).then_some((first, last))
+}
+
+/// Overall `[lowest, highest)` frame numbers covered by the regions, or `None` if no frames.
+fn span(regions: &[Region]) -> Option<(u64, u64)> {
+    regions
+        .iter()
+        .filter_map(frame_range)
+        .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+}
+
+/// Words per bit-plane (one bit per frame in the span).
+fn plane_words(regions: &[Region]) -> usize {
+    span(regions).map_or(0, |(lo, hi)| (hi - lo).div_ceil(64) as usize)
+}
+
+/// Number of `u64` words the storage for `regions` needs: a "used" plane followed by a
+/// "managed" plane (frames that lie inside a usable region), so holes can never be freed.
+pub fn bitmap_words_needed(regions: &[Region]) -> usize {
+    2 * plane_words(regions)
+}
+
+/// Tracks free frames in `[lowest, highest)`. Used plane: bit set = frame used (holes are
+/// permanently used). Managed plane: bit set = frame belongs to a usable region.
+pub struct FrameAllocator<'a> {
+    bitmap: &'a mut [u64],
+    /// Words per plane; the managed plane starts at this offset.
+    plane: usize,
+    base: u64,
+    frames: u64,
+    free: usize,
+    hint: u64,
+}
+
+impl<'a> FrameAllocator<'a> {
+    /// Regions may be unsorted and overlapping; the union is free. Only whole aligned frames
+    /// are free, never frame 0. Panics if `bitmap` is smaller than `bitmap_words_needed`.
+    pub fn new(regions: &[Region], bitmap: &'a mut [u64]) -> Self {
+        let (base, frames) = span(regions).map_or((0, 0), |(lo, hi)| (lo, hi - lo));
+        assert!(
+            bitmap.len() >= bitmap_words_needed(regions),
+            "pmm bitmap too small"
+        );
+        let plane = plane_words(regions);
+        bitmap[..plane].fill(u64::MAX);
+        bitmap[plane..2 * plane].fill(0);
+        let mut a = Self {
+            bitmap,
+            plane,
+            base,
+            frames,
+            free: 0,
+            hint: 0,
+        };
+        for (first, last) in regions.iter().filter_map(frame_range) {
+            for f in first..last {
+                let i = f - base;
+                let (w, b) = ((i / 64) as usize, i % 64);
+                a.bitmap[plane + w] |= 1 << b;
+                if a.bitmap[w] & (1 << b) != 0 {
+                    a.bitmap[w] &= !(1 << b);
+                    a.free += 1;
+                }
+            }
+        }
+        a
+    }
+
+    /// Marks every frame overlapping `[start, start + len)` as used.
+    pub fn reserve(&mut self, start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let first = start / FRAME_SIZE;
+        let last = start.saturating_add(len).div_ceil(FRAME_SIZE);
+        let first = first.max(self.base);
+        let last = last.min(self.base + self.frames);
+        for f in first..last.max(first) {
+            let i = f - self.base;
+            let (w, b) = ((i / 64) as usize, i % 64);
+            if self.bitmap[w] & (1 << b) == 0 {
+                self.bitmap[w] |= 1 << b;
+                self.free -= 1;
+            }
+        }
+    }
+
+    /// Allocates one frame (next-fit), returning its physical address.
+    pub fn alloc(&mut self) -> Option<u64> {
+        if self.free == 0 {
+            return None;
+        }
+        for step in 0..self.frames {
+            let i = (self.hint + step) % self.frames;
+            let (w, b) = ((i / 64) as usize, i % 64);
+            if self.bitmap[w] & (1 << b) == 0 {
+                self.bitmap[w] |= 1 << b;
+                self.free -= 1;
+                self.hint = i + 1;
+                return Some((self.base + i) * FRAME_SIZE);
+            }
+        }
+        None
+    }
+
+    pub fn free(&mut self, addr: u64) -> Result<(), FreeError> {
+        if addr % FRAME_SIZE != 0 {
+            return Err(FreeError::NotAligned);
+        }
+        let f = addr / FRAME_SIZE;
+        if f < self.base || f >= self.base + self.frames {
+            return Err(FreeError::NotManaged);
+        }
+        let i = f - self.base;
+        let (w, b) = ((i / 64) as usize, i % 64);
+        if self.bitmap[self.plane + w] & (1 << b) == 0 {
+            return Err(FreeError::NotManaged);
+        }
+        if self.bitmap[w] & (1 << b) == 0 {
+            return Err(FreeError::NotAllocated);
+        }
+        self.bitmap[w] &= !(1 << b);
+        self.free += 1;
+        self.hint = self.hint.min(i);
+        Ok(())
+    }
+
+    pub fn free_frames(&self) -> usize {
+        self.free
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    use std::vec::Vec;
+
+    fn make(regions: &[Region]) -> (Vec<u64>, usize) {
+        (std::vec![0u64; bitmap_words_needed(regions)], 0)
+    }
+
+    fn r(start: u64, len: u64) -> Region {
+        Region { start, len }
+    }
+
+    fn drain(a: &mut FrameAllocator) -> Vec<u64> {
+        let mut v = Vec::new();
+        while let Some(f) = a.alloc() {
+            v.push(f);
+        }
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn trims_unaligned_regions() {
+        let regions = [r(0x1001, 0x5fff - 0x1001)];
+        let (mut bm, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        assert_eq!(a.free_frames(), 3);
+        assert_eq!(drain(&mut a), [0x2000, 0x3000, 0x4000]);
+    }
+
+    #[test]
+    fn never_returns_frame_zero() {
+        let regions = [r(0, 0x4000)];
+        let (mut bm, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        assert_eq!(drain(&mut a), [0x1000, 0x2000, 0x3000]);
+    }
+
+    #[test]
+    fn ignores_tiny_regions() {
+        let regions = [r(0x1000, 4095), r(0x8800, 100)];
+        let (mut bm, _) = make(&regions);
+        let a = FrameAllocator::new(&regions, &mut bm);
+        assert_eq!(a.free_frames(), 0);
+    }
+
+    #[test]
+    fn no_double_allocation() {
+        let regions = [r(0x10000, 0x20000), r(0x100000, 0x8000)];
+        let (mut bm, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        let n = a.free_frames();
+        assert_eq!(n, 32 + 8);
+        let all = drain(&mut a);
+        assert_eq!(all.len(), n);
+        assert!(all.windows(2).all(|w| w[0] != w[1]));
+        assert_eq!(a.alloc(), None);
+        assert_eq!(a.free_frames(), 0);
+    }
+
+    #[test]
+    fn free_then_reuse() {
+        let regions = [r(0x1000, 0x3000)];
+        let (mut bm, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        let all = drain(&mut a);
+        assert_eq!(a.free(all[1]), Ok(()));
+        assert_eq!(a.free_frames(), 1);
+        assert_eq!(a.alloc(), Some(all[1]));
+    }
+
+    #[test]
+    fn double_free_is_error() {
+        let regions = [r(0x1000, 0x3000)];
+        let (mut bm, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        let f = a.alloc().unwrap();
+        assert_eq!(a.free(f), Ok(()));
+        assert_eq!(a.free(f), Err(FreeError::NotAllocated));
+    }
+
+    #[test]
+    fn free_foreign_is_error() {
+        let regions = [r(0x10000, 0x3000)];
+        let (mut bm, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        assert_eq!(a.free(0x1000), Err(FreeError::NotManaged));
+        assert_eq!(a.free(0x90000), Err(FreeError::NotManaged));
+        assert_eq!(a.free(0x10800), Err(FreeError::NotAligned));
+    }
+
+    #[test]
+    fn free_hole_is_error() {
+        let regions = [r(0x1000, 0x2000), r(0x8000, 0x2000)];
+        let (mut bm, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        assert_eq!(a.free(0x4000), Err(FreeError::NotManaged));
+        a.reserve(0x4000, 0x1000); // reserve never frees a hole either
+        assert_eq!(a.free_frames(), 4);
+        let all = drain(&mut a);
+        assert_eq!(all, [0x1000, 0x2000, 0x8000, 0x9000]);
+        assert!(all.iter().all(|f| !(0x3000..0x8000).contains(f)));
+    }
+
+    #[test]
+    fn reserve_removes_frames() {
+        let regions = [r(0x10000, 0x8000)];
+        let (mut bm, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        a.reserve(0x11800, 0x1000); // overlaps frames 0x11000 and 0x12000
+        a.reserve(0x11000, 0x1000); // already used: no double count
+        assert_eq!(a.free_frames(), 6);
+        let all = drain(&mut a);
+        assert!(!all.contains(&0x11000) && !all.contains(&0x12000));
+    }
+
+    #[test]
+    fn unsorted_and_overlapping_regions() {
+        let regions = [r(0x8000, 0x4000), r(0x1000, 0x2000), r(0x9000, 0x5000)];
+        let (mut bm, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        // 0x1000,0x2000 + union 0x8000..0xe000 (6 frames); hole 0x3000..0x8000 stays used.
+        assert_eq!(a.free_frames(), 8);
+        assert_eq!(
+            drain(&mut a),
+            [
+                0x1000, 0x2000, 0x8000, 0x9000, 0xa000, 0xb000, 0xc000, 0xd000
+            ]
+        );
+    }
+}

@@ -1,0 +1,405 @@
+//! Framebuffer text console: blends the build-time font atlas onto a 32 bpp surface.
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+
+use core::fmt;
+use sumi_font::{CELL_H, CELL_W, glyph};
+use sumi_style::Rgb;
+
+/// Channel positions within a 32 bpp pixel (8 bits per channel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelFormat {
+    pub red_shift: u8,
+    pub green_shift: u8,
+    pub blue_shift: u8,
+}
+
+impl PixelFormat {
+    fn encode(&self, c: Rgb) -> u32 {
+        (c.0 as u32) << self.red_shift
+            | (c.1 as u32) << self.green_shift
+            | (c.2 as u32) << self.blue_shift
+    }
+}
+
+/// A 32 bpp pixel surface. `stride` is in pixels; only the first `width` pixels of each
+/// stride row belong to the image.
+pub struct Surface<'a> {
+    pub pixels: &'a mut [u32],
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub format: PixelFormat,
+}
+
+/// Scrolling text console drawn into a margin-inset area of a [`Surface`].
+pub struct TextConsole<'a> {
+    surface: Surface<'a>,
+    cols: usize,
+    rows: usize,
+    col: usize,
+    row: usize,
+    fg: Rgb,
+    bg: Rgb,
+    margin: usize,
+}
+
+impl<'a> TextConsole<'a> {
+    /// Creates a console and clears the text area to `bg`.
+    pub fn new(surface: Surface<'a>, margin: usize, fg: Rgb, bg: Rgb) -> Self {
+        let inner_w = surface.width.saturating_sub(2 * margin);
+        let inner_h = surface.height.saturating_sub(2 * margin);
+        let c = TextConsole {
+            cols: inner_w / CELL_W,
+            rows: inner_h / CELL_H,
+            surface,
+            col: 0,
+            row: 0,
+            fg,
+            bg,
+            margin,
+        };
+        if c.cols > 0 && c.rows > 0 {
+            let (x0, w) = (c.margin, c.cols * CELL_W);
+            let bg = c.surface.format.encode(bg);
+            for y in c.margin..c.margin + c.rows * CELL_H {
+                let s = y * c.surface.stride + x0;
+                c.surface.pixels[s..s + w].fill(bg);
+            }
+        }
+        c
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn set_fg(&mut self, fg: Rgb) {
+        self.fg = fg;
+    }
+
+    pub fn write_str(&mut self, s: &str) {
+        if self.cols == 0 || self.rows == 0 {
+            return;
+        }
+        for ch in s.chars() {
+            match ch {
+                '\n' => self.newline(),
+                '\t' => {
+                    let target = (self.col / 8 + 1) * 8;
+                    // Tabs only move the cursor; wrap if they run off the line.
+                    if target >= self.cols {
+                        self.newline();
+                    } else {
+                        self.col = target;
+                    }
+                }
+                c if c.is_control() => {}
+                c => {
+                    if self.col >= self.cols {
+                        self.newline();
+                    }
+                    self.draw(c);
+                    self.col += 1;
+                }
+            }
+        }
+    }
+
+    fn newline(&mut self) {
+        self.col = 0;
+        self.row += 1;
+        if self.row >= self.rows {
+            self.row = self.rows - 1;
+            self.scroll();
+        }
+    }
+
+    fn draw(&mut self, c: char) {
+        let g = glyph(c);
+        let x0 = self.margin + self.col * CELL_W;
+        let y0 = self.margin + self.row * CELL_H;
+        let fmt = self.surface.format;
+        for gy in 0..CELL_H {
+            let base = (y0 + gy) * self.surface.stride + x0;
+            for gx in 0..CELL_W {
+                let a = g[gy * CELL_W + gx] as u32;
+                let mix = |f: u8, b: u8| ((f as u32 * a + b as u32 * (255 - a) + 127) / 255) as u8;
+                let px = Rgb(
+                    mix(self.fg.0, self.bg.0),
+                    mix(self.fg.1, self.bg.1),
+                    mix(self.fg.2, self.bg.2),
+                );
+                self.surface.pixels[base + gx] = fmt.encode(px);
+            }
+        }
+    }
+
+    fn scroll(&mut self) {
+        let (x0, w) = (self.margin, self.cols * CELL_W);
+        let stride = self.surface.stride;
+        let top = self.margin;
+        let bottom = self.margin + self.rows * CELL_H;
+        for y in top..bottom - CELL_H {
+            let src = (y + CELL_H) * stride + x0;
+            self.surface
+                .pixels
+                .copy_within(src..src + w, y * stride + x0);
+        }
+        let bg = self.surface.format.encode(self.bg);
+        for y in bottom - CELL_H..bottom {
+            let s = y * stride + x0;
+            self.surface.pixels[s..s + w].fill(bg);
+        }
+    }
+}
+
+impl fmt::Write for TextConsole<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        TextConsole::write_str(self, s);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec;
+    use std::vec::Vec;
+
+    const FMT: PixelFormat = PixelFormat {
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+    };
+    const FG: Rgb = Rgb(0xE0, 0xD0, 0xC0);
+    const BG: Rgb = Rgb(0x10, 0x20, 0x30);
+    const MARGIN: usize = 4;
+    const SENTINEL: u32 = 0xDEAD_BEEF;
+
+    fn bg_px() -> u32 {
+        FMT.encode(BG)
+    }
+
+    /// 6 cols x 3 rows of text plus margins.
+    fn dims() -> (usize, usize) {
+        (6 * CELL_W + 2 * MARGIN, 3 * CELL_H + 2 * MARGIN)
+    }
+
+    fn buf(stride: usize) -> Vec<u32> {
+        vec![SENTINEL; stride * dims().1]
+    }
+
+    fn console(pixels: &mut [u32], stride: usize, fmt: PixelFormat) -> TextConsole<'_> {
+        let (width, height) = dims();
+        TextConsole::new(
+            Surface {
+                pixels,
+                width,
+                height,
+                stride,
+                format: fmt,
+            },
+            MARGIN,
+            FG,
+            BG,
+        )
+    }
+
+    fn cell(p: &[u32], stride: usize, col: usize, row: usize) -> Vec<u32> {
+        let mut v = Vec::new();
+        for y in 0..CELL_H {
+            let s = (MARGIN + row * CELL_H + y) * stride + MARGIN + col * CELL_W;
+            v.extend_from_slice(&p[s..s + CELL_W]);
+        }
+        v
+    }
+
+    #[test]
+    fn new_clears_to_bg() {
+        let (w, _) = dims();
+        let mut p = buf(w);
+        let c = console(&mut p, w, FMT);
+        assert_eq!((c.cols(), c.rows()), (6, 3));
+        for r in 0..3 {
+            for col in 0..6 {
+                assert!(cell(&p, w, col, r).iter().all(|&x| x == bg_px()));
+            }
+        }
+        assert_eq!(p[0], SENTINEL, "margin untouched");
+    }
+
+    #[test]
+    fn draws_glyph_in_first_cell() {
+        let (w, _) = dims();
+        let mut p = buf(w);
+        console(&mut p, w, FMT);
+        let cleared = p.clone();
+        let mut c = console(&mut p, w, FMT);
+        c.write_str("A");
+        assert!(cell(&p, w, 0, 0).iter().any(|&x| x != bg_px()));
+        for (i, (a, b)) in p.iter().zip(cleared.iter()).enumerate() {
+            let (x, y) = (i % w, i / w);
+            let inside =
+                (MARGIN..MARGIN + CELL_W).contains(&x) && (MARGIN..MARGIN + CELL_H).contains(&y);
+            if !inside {
+                assert_eq!(a, b, "pixel ({x},{y}) outside cell (0,0) changed");
+            }
+        }
+    }
+
+    #[test]
+    fn newline_moves_to_next_row() {
+        let (w, _) = dims();
+        let mut p = buf(w);
+        let mut c = console(&mut p, w, FMT);
+        c.write_str("A\nA");
+        assert_eq!(cell(&p, w, 0, 0), cell(&p, w, 0, 1));
+        assert!(cell(&p, w, 1, 0).iter().all(|&x| x == bg_px()));
+        assert!(cell(&p, w, 1, 1).iter().all(|&x| x == bg_px()));
+    }
+
+    #[test]
+    fn wraps_at_cols() {
+        let (w, _) = dims();
+        let mut p = buf(w);
+        let mut c = console(&mut p, w, FMT);
+        c.write_str("AAAAAAB");
+        assert_ne!(cell(&p, w, 5, 0), cell(&p, w, 0, 1));
+        assert_ne!(cell(&p, w, 0, 1), cell(&p, w, 0, 0), "B on row 1");
+        assert!(cell(&p, w, 1, 1).iter().all(|&x| x == bg_px()));
+    }
+
+    #[test]
+    fn scrolls_when_full() {
+        let (w, _) = dims();
+        let mut p = buf(w);
+        let mut c = console(&mut p, w, FMT);
+        c.write_str("0\n1\n2\n3");
+        // Reference renders of single digits.
+        let mut r = buf(w);
+        let mut rc = console(&mut r, w, FMT);
+        rc.write_str("1\n2\n3");
+
+        for row in 0..3 {
+            assert_eq!(cell(&p, w, 0, row), cell(&r, w, 0, row), "row {row}");
+        }
+        for row in 0..3 {
+            for col in 1..6 {
+                assert!(cell(&p, w, col, row).iter().all(|&x| x == bg_px()));
+            }
+        }
+        // Newline on the last row scrolls and clears the new last row.
+        let mut c = console(&mut p, w, FMT);
+        c.write_str("0\n1\n2\n");
+        assert!(cell(&p, w, 0, 2).iter().all(|&x| x == bg_px()));
+        assert_ne!(cell(&p, w, 0, 1), cell(&p, w, 0, 2));
+    }
+
+    #[test]
+    fn respects_stride() {
+        let (w, h) = dims();
+        let stride = w + 37;
+        let mut p: Vec<u32> = (0..stride * h).map(|i| 0xA5A5_0000 | i as u32).collect();
+        let mut c = console(&mut p, stride, FMT);
+        let (cols, rows) = (c.cols(), c.rows());
+        c.write_str("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n0\n1\n2\n3");
+        // The snapshot is taken from a console freshly built over the same pattern, so the
+        // (cleared) text area is the only region allowed to differ.
+        let mut expect: Vec<u32> = (0..stride * h).map(|i| 0xA5A5_0000 | i as u32).collect();
+        let _ = console(&mut expect, stride, FMT);
+        let text_x = MARGIN..MARGIN + cols * CELL_W;
+        let text_y = MARGIN..MARGIN + rows * CELL_H;
+        for y in 0..h {
+            for x in 0..stride {
+                if text_x.contains(&x) && text_y.contains(&y) {
+                    continue;
+                }
+                let i = y * stride + x;
+                assert_eq!(p[i], expect[i], "pixel ({x},{y}) outside text area changed");
+            }
+        }
+    }
+
+    #[test]
+    fn respects_pixel_format() {
+        let bgr = PixelFormat {
+            red_shift: 0,
+            green_shift: 8,
+            blue_shift: 16,
+        };
+        assert_eq!(bgr.encode(Rgb(0xFF, 0, 0)), 0x0000_00FF);
+        let (w, _) = dims();
+        let mut p = buf(w);
+        console(&mut p, w, bgr);
+        assert_eq!(cell(&p, w, 0, 0)[0], bgr.encode(BG));
+        assert_eq!(bgr.encode(BG), 0x0030_2010);
+    }
+
+    #[test]
+    fn tab_aligns_to_8() {
+        let w = 20 * CELL_W + 2 * MARGIN;
+        let h = CELL_H + 2 * MARGIN;
+        let mut p = vec![SENTINEL; w * h];
+        let mut c = TextConsole::new(
+            Surface {
+                pixels: &mut p,
+                width: w,
+                height: h,
+                stride: w,
+                format: FMT,
+            },
+            MARGIN,
+            FG,
+            BG,
+        );
+        c.write_str("A\tB");
+        let col_cell = |col: usize| {
+            let mut v = Vec::new();
+            for y in 0..CELL_H {
+                let s = (MARGIN + y) * w + MARGIN + col * CELL_W;
+                v.extend_from_slice(&p[s..s + CELL_W]);
+            }
+            v
+        };
+        assert!(col_cell(1).iter().all(|&x| x == bg_px()));
+        assert!(col_cell(7).iter().all(|&x| x == bg_px()));
+        assert!(col_cell(8).iter().any(|&x| x != bg_px()));
+    }
+
+    #[test]
+    fn control_chars_ignored() {
+        let (w, _) = dims();
+        let mut p = buf(w);
+        let mut c = console(&mut p, w, FMT);
+        c.write_str("\rA");
+        assert!(cell(&p, w, 0, 0).iter().any(|&x| x != bg_px()));
+        assert!(cell(&p, w, 1, 0).iter().all(|&x| x == bg_px()));
+    }
+
+    #[test]
+    fn degenerate_surface_is_noop() {
+        let mut p = vec![SENTINEL; 10 * 10];
+        let mut c = TextConsole::new(
+            Surface {
+                pixels: &mut p,
+                width: 10,
+                height: 10,
+                stride: 10,
+                format: FMT,
+            },
+            16,
+            FG,
+            BG,
+        );
+        assert_eq!((c.cols(), c.rows()), (0, 0));
+        c.write_str("hello\nworld\t!");
+        assert!(p.iter().all(|&x| x == SENTINEL));
+    }
+}

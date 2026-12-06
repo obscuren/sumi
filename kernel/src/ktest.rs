@@ -1,0 +1,194 @@
+//! In-kernel test harness (feature `ktest`).
+//!
+//! `ktest!` places a `KTest` descriptor in the `.ktest` section; the linker script brackets that
+//! section with `__ktest_start`/`__ktest_end`, which `run` walks.
+
+use core::fmt::{self, Write};
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use crate::arch::x86_64::serial::serial_println;
+use crate::qemu::{self, QemuExit};
+
+pub struct KTest {
+    pub name: &'static str,
+    pub should_panic: bool,
+    /// For `should_panic` tests: text the panic message must contain.
+    pub expected: Option<&'static str>,
+    pub f: fn(),
+}
+
+/// Declares a kernel test: `ktest!(name, { .. })`, `ktest!(should_panic name, { .. })` or
+/// `ktest!(should_panic(expected = "text") name, { .. })` (the panic message must contain `text`
+/// within its first [`MESSAGE_PREFIX`] bytes).
+macro_rules! ktest {
+    (should_panic(expected = $expected:literal) $name:ident, $body:block) => {
+        $crate::ktest::ktest!(@emit $name, true, Some($expected), $body);
+    };
+    (should_panic $name:ident, $body:block) => {
+        $crate::ktest::ktest!(@emit $name, true, None, $body);
+    };
+    ($name:ident, $body:block) => {
+        $crate::ktest::ktest!(@emit $name, false, None, $body);
+    };
+    (@emit $name:ident, $sp:expr, $expected:expr, $body:block) => {
+        const _: () = {
+            fn run() $body
+            #[used]
+            #[unsafe(link_section = ".ktest")]
+            static TEST: $crate::ktest::KTest = $crate::ktest::KTest {
+                name: concat!(module_path!(), "::", stringify!($name)),
+                should_panic: $sp,
+                expected: $expected,
+                f: run,
+            };
+        };
+    };
+}
+pub(crate) use ktest;
+
+unsafe extern "C" {
+    static __ktest_start: u8;
+    static __ktest_end: u8;
+}
+
+fn tests() -> &'static [KTest] {
+    // SAFETY: the linker places only `KTest` statics (8-byte aligned) between the two symbols.
+    unsafe {
+        let start = core::ptr::addr_of!(__ktest_start).cast::<KTest>();
+        let end = core::ptr::addr_of!(__ktest_end).cast::<KTest>();
+        core::slice::from_raw_parts(start, end.offset_from(start) as usize)
+    }
+}
+
+/// The test currently executing, read by the panic handler.
+///
+/// Deliberately one global rather than per-CPU or per-thread state: the harness runs one test at
+/// a time, only on the bootstrap CPU, and a panic in *any* thread (e.g. one a test spawned, as in
+/// `kernel_stack_overflow`) belongs to the running test.
+static CURRENT: AtomicPtr<KTest> = AtomicPtr::new(core::ptr::null_mut());
+
+fn run_one(t: &'static KTest) {
+    CURRENT.store(t as *const KTest as *mut KTest, Ordering::SeqCst);
+    (t.f)();
+    CURRENT.store(core::ptr::null_mut(), Ordering::SeqCst);
+}
+
+/// Fails the boot if two tests share a name (selection by name would be ambiguous).
+fn check_unique_names() {
+    let all = tests();
+    for (i, a) in all.iter().enumerate() {
+        if all[..i].iter().any(|b| b.name == a.name) {
+            serial_println!("ktest: duplicate test name `{}`", a.name);
+            qemu::exit(QemuExit::Failure);
+        }
+    }
+}
+
+/// Runs the tests selected by `cmdline` and exits QEMU. Never returns.
+pub fn run(cmdline: &str) -> ! {
+    let selected = cmdline
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("ktest="));
+    if let Some(name) = selected {
+        check_unique_names();
+        let Some(t) = tests().iter().find(|t| t.name == name && t.should_panic) else {
+            serial_println!("ktest: no should_panic test `{name}`");
+            qemu::exit(QemuExit::Failure);
+        };
+        run_one(t);
+        // Reaching here means a should_panic test returned normally.
+        serial_println!("test {} ... FAILED (did not panic)", t.name);
+        qemu::exit(QemuExit::Failure);
+    }
+
+    check_unique_names();
+    let should_panic = tests().iter().filter(|t| t.should_panic).count();
+    serial_println!("ktest: should_panic_count {should_panic}");
+
+    for t in tests().iter().filter(|t| t.should_panic) {
+        serial_println!("ktest: should_panic {}", t.name);
+    }
+    let mut passed = 0;
+    for t in tests().iter().filter(|t| !t.should_panic) {
+        run_one(t);
+        serial_println!("test {} ... ok", t.name);
+        passed += 1;
+    }
+    serial_println!("ktest: {passed} passed");
+    qemu::exit(QemuExit::Success)
+}
+
+/// How much of a panic message an `expected` string is matched against.
+pub const MESSAGE_PREFIX: usize = 256;
+
+/// Keeps the first [`MESSAGE_PREFIX`] bytes written to it (no allocation: the panic may have
+/// happened inside the allocator).
+struct Prefix {
+    buf: [u8; MESSAGE_PREFIX],
+    len: usize,
+}
+
+impl Write for Prefix {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let n = s.len().min(MESSAGE_PREFIX - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+fn message_contains(info: &PanicInfo, needle: &str) -> bool {
+    let mut p = Prefix {
+        buf: [0; MESSAGE_PREFIX],
+        len: 0,
+    };
+    let _ = write!(p, "{}", info.message());
+    contains(&p.buf[..p.len], needle.as_bytes())
+}
+
+/// Whether `needle` occurs in `haystack`. Runs in the panic handler, so it must not panic.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Called by the panic handler after it printed the panic message.
+pub fn on_panic(info: &PanicInfo) -> ! {
+    let cur = CURRENT.load(Ordering::SeqCst);
+    if cur.is_null() {
+        serial_println!("ktest: panic outside a test");
+        qemu::exit(QemuExit::Failure);
+    }
+    // SAFETY: CURRENT only ever holds a pointer to a `'static` KTest.
+    let t = unsafe { &*cur };
+    if t.should_panic {
+        if let Some(expected) = t.expected
+            && !message_contains(info, expected)
+        {
+            serial_println!(
+                "test {} ... FAILED (panic message lacks `{expected}`)",
+                t.name
+            );
+            qemu::exit(QemuExit::Failure);
+        }
+        serial_println!("test {} ... ok (panicked as expected)", t.name);
+        qemu::exit(QemuExit::Success);
+    }
+    serial_println!("test {} ... FAILED", t.name);
+    qemu::exit(QemuExit::Failure)
+}
+
+ktest!(harness_runs, {
+    assert_eq!(1 + 1, 2);
+});
+ktest!(should_panic harness_catches_panic, {
+    panic!("expected");
+});
+ktest!(contains_accepts_any_needle, {
+    assert!(contains(b"error code 0x1", b"code 0x1"));
+    assert!(!contains(b"code", b"code 0x1"));
+    assert!(!contains(b"", b"x"));
+    // An empty needle is in everything (and must not panic: `windows(0)` would).
+    assert!(contains(b"abc", b""));
+    assert!(contains(b"", b""));
+});

@@ -1,0 +1,190 @@
+//! System call entry (`syscall`/`sysretq`) and the first entry into ring 3.
+//!
+//! `syscall` arrives in [`syscall_entry`] in ring 0 with the user's RSP and GS base, RCX = the
+//! user RIP, R11 = the user RFLAGS, and RFLAGS masked by `SFMASK` (IF, DF, TF, AC and NT
+//! clear). The entry swaps to the kernel GS base, parks the user RSP in the per-CPU scratch
+//! slot, switches to the running thread's kernel stack, pushes a [`SyscallFrame`] and calls
+//! [`syscall_dispatch`]. Interrupts stay disabled for the whole system call (IF is masked and
+//! nothing re-enables it), so neither the gap before the stack switch nor the per-CPU scratch
+//! slot can be disturbed by an interrupt; NMI and #MC have their own IST stacks.
+//!
+//! Every register but RAX (the result), RCX and R11 is returned to the user unchanged: the
+//! callee-saved ones are preserved by the Rust ABI, the rest are reloaded from the frame. The
+//! user RFLAGS (R11) come back with IOPL, NT, AC, TF and RF cleared and IF set.
+
+use core::arch::naked_asm;
+use core::mem::offset_of;
+
+use sumi_abi::Error;
+use sumi_elf::USER_TOP;
+use x86_64::VirtAddr;
+use x86_64::registers::model_specific::{Efer, EferFlags, KernelGsBase, LStar, SFMask, Star};
+use x86_64::registers::rflags::RFlags;
+
+use super::gdt;
+use super::percpu::{KERNEL_RSP_OFFSET, USER_RSP_SCRATCH_OFFSET};
+use crate::klog::kwarn;
+use crate::sched;
+
+/// The user registers saved by [`syscall_entry`] on the kernel stack, lowest address first.
+#[repr(C)]
+#[derive(Debug)]
+pub struct SyscallFrame {
+    pub r9: u64,
+    pub r8: u64,
+    pub r10: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    /// The system call number.
+    pub rax: u64,
+    /// Where `sysretq` returns to (the instruction after `syscall`).
+    pub rip: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+}
+
+// The entry pushes exactly these 10 quadwords; 80 bytes keep the 16-byte-aligned stack top
+// aligned at the `call`.
+const _: () = assert!(size_of::<SyscallFrame>() == 10 * 8);
+
+/// User RFLAGS when a thread first enters ring 3: IF and the always-one bit 1.
+const USER_RFLAGS: u64 = 0x202;
+
+/// RFLAGS bits `sysretq` must not restore from the user's saved value: IOPL, NT, AC, TF and RF.
+/// (IF is forced on.) So a system call never returns with single-stepping, alignment checking,
+/// a stale nested-task or resume flag, or I/O privilege it did not have.
+const SYSRET_RFLAGS_CLEAR: RFlags = RFlags::IOPL_LOW
+    .union(RFlags::IOPL_HIGH)
+    .union(RFlags::NESTED_TASK)
+    .union(RFlags::ALIGNMENT_CHECK)
+    .union(RFlags::TRAP_FLAG)
+    .union(RFlags::RESUME_FLAG);
+
+/// Enables SMEP/SMAP and the `syscall` instruction. Call once on the bootstrap CPU, after
+/// `gdt::init`.
+pub fn init() {
+    super::enable_smep_smap();
+    Star::write(gdt::USER_CS, gdt::USER_DS, gdt::KERNEL_CS, gdt::KERNEL_DS)
+        .expect("syscall: GDT layout does not fit STAR");
+    LStar::write(VirtAddr::new(syscall_entry as *const () as u64));
+    SFMask::write(
+        RFlags::INTERRUPT_FLAG
+            | RFlags::DIRECTION_FLAG
+            | RFlags::TRAP_FLAG
+            | RFlags::ALIGNMENT_CHECK
+            | RFlags::NESTED_TASK,
+    );
+    // The user GS base, swapped in by the first `swapgs` towards ring 3.
+    KernelGsBase::write(VirtAddr::zero());
+    // SAFETY: STAR, LSTAR and SFMASK are set up above, so `syscall` enters `syscall_entry` on
+    // the right segments with interrupts masked.
+    unsafe { Efer::update(|f| f.insert(EferFlags::SYSTEM_CALL_EXTENSIONS)) };
+}
+
+/// The `LSTAR` target. See the module documentation.
+#[unsafe(naked)]
+unsafe extern "C" fn syscall_entry() {
+    naked_asm!(
+        "swapgs",
+        "mov gs:[{scratch}], rsp",
+        "mov rsp, gs:[{kstack}]",
+        "push qword ptr gs:[{scratch}]",
+        "push r11",
+        "push rcx",
+        "push rax",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "push r10",
+        "push r8",
+        "push r9",
+        "mov rdi, rsp",
+        "call {dispatch}",
+        // Never `sysretq` to a RIP that is not a canonical user address: Intel CPUs raise the
+        // #GP in ring 0, on the user stack. `syscall_dispatch` kills such threads first; this
+        // is the backstop (a kernel #UD, which panics).
+        "mov rcx, [rsp + {rip}]",
+        "shr rcx, 47",
+        "jnz 2f",
+        "pop r9",
+        "pop r8",
+        "pop r10",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "add rsp, 8", // the call number; RAX holds the result
+        "pop rcx",
+        "pop r11",
+        "and r11, {rflags_keep}",
+        "or r11, {rflags_set}",
+        "pop rsp",
+        "swapgs",
+        "sysretq",
+        "2:",
+        "ud2",
+        scratch = const USER_RSP_SCRATCH_OFFSET,
+        kstack = const KERNEL_RSP_OFFSET,
+        rip = const offset_of!(SyscallFrame, rip),
+        rflags_keep = const !SYSRET_RFLAGS_CLEAR.bits() as i64,
+        rflags_set = const RFlags::INTERRUPT_FLAG.bits(),
+        dispatch = sym syscall_dispatch,
+    )
+}
+
+/// Runs one system call (interrupts disabled) and returns its result for RAX.
+extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) -> i64 {
+    if frame.rip >= USER_TOP {
+        // `syscall` was the last instruction below USER_TOP: the return address is not
+        // canonical, so the thread cannot be resumed.
+        kwarn!(
+            "syscall: return address {:#x} is not a user address; killing the thread",
+            frame.rip
+        );
+        sched::exit(Error::Fault as i64);
+    }
+    let args = [
+        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+    ];
+    crate::user::syscalls::dispatch(frame.rax, args)
+}
+
+/// Enters ring 3 at `rip` with stack pointer `rsp`, interrupts enabled and every other
+/// general-purpose register zeroed. Never returns: the thread comes back into the kernel only
+/// through `syscall` or a trap, on its kernel stack's top.
+///
+/// # Safety
+/// Interrupts must be disabled and the GS base must be the kernel's. The active address space
+/// must be the thread's user address space, `rip` and `rsp` user addresses in it, and
+/// `gdt::set_kernel_stack`/`PerCpu::kernel_rsp` must hold the running thread's kernel stack top.
+#[unsafe(naked)]
+pub unsafe extern "C" fn enter_user(rip: u64, rsp: u64) -> ! {
+    naked_asm!(
+        // The `iretq` frame: SS, RSP, RFLAGS, CS, RIP.
+        "push {ss}",
+        "push rsi",
+        "push {rflags}",
+        "push {cs}",
+        "push rdi",
+        "xor eax, eax",
+        "xor ebx, ebx",
+        "xor ecx, ecx",
+        "xor edx, edx",
+        "xor esi, esi",
+        "xor edi, edi",
+        "xor ebp, ebp",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "xor r10d, r10d",
+        "xor r11d, r11d",
+        "xor r12d, r12d",
+        "xor r13d, r13d",
+        "xor r14d, r14d",
+        "xor r15d, r15d",
+        "swapgs",
+        "iretq",
+        ss = const gdt::USER_DS.0,
+        cs = const gdt::USER_CS.0,
+        rflags = const USER_RFLAGS,
+    )
+}

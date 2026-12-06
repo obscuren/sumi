@@ -1,0 +1,352 @@
+//! Trap entry: the `TrapFrame` layout, the per-vector entry stubs and the Rust dispatcher.
+//!
+//! Every vector 0–255 has a stub (generated below with `.rept`) that makes the stack uniform —
+//! it pushes a dummy error code where the CPU pushes none, then the vector number — and jumps to
+//! `sumi_trap_common`, which saves the 15 general-purpose registers so that the stack holds a
+//! [`TrapFrame`], calls [`trap_dispatch`], restores the registers and returns with `iretq`.
+//!
+//! # GS base
+//!
+//! In the kernel, `IA32_GS_BASE` points at the CPU's `PerCpu`; in ring 3 it holds the user
+//! value and the `PerCpu` pointer waits in `IA32_KERNEL_GS_BASE`. So a trap from ring 3 (saved
+//! `CS & 3 != 0`) runs `swapgs` on entry and again just before its `iretq`; a trap from ring 0
+//! does neither. (An NMI or #MC that lands in the few kernel instructions between a `swapgs`
+//! and the ring change sees the user GS base; both are fatal and their handlers never touch
+//! per-CPU data.)
+//!
+//! Every trap also clears `RFLAGS.AC` before running Rust: ring 3 can set AC, and a kernel
+//! running with AC set would have SMAP switched off. `iretq` restores the interrupted value.
+//!
+//! # Exceptions
+//!
+//! An exception raised in ring 3 (other than NMI, #DF and #MC, which are not caused by the
+//! code they interrupt) ends only the faulting thread: it is logged as `<process>: killed by
+//! <exception> at <rip>` (plus CR2 for #PF) and the thread exits with code
+//! `USER_EXCEPTION_EXIT - vector`. Every other exception but #BP is a kernel bug and panics.
+
+use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use x86_64::registers::control::Cr2;
+
+use crate::klog::kwarn;
+use crate::sched;
+
+/// The stack contents of an interrupted context, lowest address first.
+///
+/// `r15..rax` are pushed by `sumi_trap_common`, `vector` and `error_code` by the per-vector stub
+/// (or `error_code` by the CPU), and `rip..ss` by the CPU. Handlers may modify it; the modified
+/// values are restored on return.
+#[repr(C)]
+#[derive(Debug)]
+pub struct TrapFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+    pub vector: u64,
+    pub error_code: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+// The assembly below depends on this exact size (22 quadwords): 15 GPRs, vector, error code
+// and the 5-quadword hardware frame.
+const _: () = assert!(size_of::<TrapFrame>() == 22 * 8);
+
+// Vectors for which the CPU pushes an error code: #DF 8, #TS 10, #NP 11, #SS 12, #GP 13,
+// #PF 14, #AC 17, #CP 21, #VC 29, #SX 30.
+//
+// Stack alignment: in 64-bit mode the CPU aligns RSP to 16 bytes before pushing its frame, and
+// the frame is 22 * 8 = 176 bytes (a multiple of 16), so RSP is already 16-byte aligned at the
+// `call`. The `and` makes that independent of how the frame was entered; RBX (callee-saved, and
+// already saved in the frame) keeps the unaligned value across the call.
+core::arch::global_asm!(
+    ".pushsection .rodata.sumi_trap_stubs, \"a\"",
+    ".p2align 3",
+    ".global sumi_trap_stubs",
+    "sumi_trap_stubs:",
+    ".popsection",
+    "",
+    ".pushsection .text.sumi_trap, \"ax\"",
+    ".set sumi_vec, 0",
+    ".rept 256",
+    "1:",
+    ".if (sumi_vec == 8) || (sumi_vec == 10) || (sumi_vec == 11) || (sumi_vec == 12) || (sumi_vec == 13) || (sumi_vec == 14) || (sumi_vec == 17) || (sumi_vec == 21) || (sumi_vec == 29) || (sumi_vec == 30)",
+    ".else",
+    "    pushq $0",
+    ".endif",
+    "    pushq $sumi_vec",
+    "    jmp sumi_trap_common",
+    "    .pushsection .rodata.sumi_trap_stubs, \"a\"",
+    "    .quad 1b",
+    "    .popsection",
+    "    .set sumi_vec, sumi_vec + 1",
+    ".endr",
+    "",
+    "sumi_trap_common:",
+    // From ring 3 (saved CS at 24(%rsp), above vector, error code and RIP)? Switch to the
+    // kernel GS base.
+    "    testb $3, 24(%rsp)",
+    "    jz 2f",
+    "    swapgs",
+    "2:",
+    "    pushq %rax",
+    "    pushq %rbx",
+    "    pushq %rcx",
+    "    pushq %rdx",
+    "    pushq %rsi",
+    "    pushq %rdi",
+    "    pushq %rbp",
+    "    pushq %r8",
+    "    pushq %r9",
+    "    pushq %r10",
+    "    pushq %r11",
+    "    pushq %r12",
+    "    pushq %r13",
+    "    pushq %r14",
+    "    pushq %r15",
+    "    cld",
+    "    pushfq",
+    "    andq $-0x40001, (%rsp)", // clear RFLAGS.AC (bit 18)
+    "    popfq",
+    "    movq %rsp, %rdi",
+    "    movq %rsp, %rbx",
+    "    andq $-16, %rsp",
+    "    call {dispatch}",
+    "    movq %rbx, %rsp",
+    "    popq %r15",
+    "    popq %r14",
+    "    popq %r13",
+    "    popq %r12",
+    "    popq %r11",
+    "    popq %r10",
+    "    popq %r9",
+    "    popq %r8",
+    "    popq %rbp",
+    "    popq %rdi",
+    "    popq %rsi",
+    "    popq %rdx",
+    "    popq %rcx",
+    "    popq %rbx",
+    "    popq %rax",
+    "    addq $16, %rsp", // drop vector and error code
+    // Returning to ring 3 (saved CS at 8(%rsp), above RIP)? Restore the user GS base.
+    "    testb $3, 8(%rsp)",
+    "    jz 3f",
+    "    swapgs",
+    "3:",
+    "    iretq",
+    ".popsection",
+    dispatch = sym trap_dispatch,
+    options(att_syntax),
+);
+
+unsafe extern "C" {
+    /// Entry address of the stub for each vector, in vector order (emitted by the `.rept` above).
+    #[link_name = "sumi_trap_stubs"]
+    static TRAP_STUBS: [u64; 256];
+}
+
+/// The entry address the IDT gate for `vector` must point to.
+pub fn stub_address(vector: u8) -> u64 {
+    // SAFETY: `sumi_trap_stubs` is an immutable, fully initialised table of 256 addresses.
+    unsafe { TRAP_STUBS[usize::from(vector)] }
+}
+
+pub const NMI: u64 = 2;
+pub const BREAKPOINT: u64 = 3;
+pub const DOUBLE_FAULT: u64 = 8;
+pub const PAGE_FAULT: u64 = 14;
+pub const MACHINE_CHECK: u64 = 18;
+
+/// Mnemonic and name of each architecturally defined exception (Intel SDM Vol. 3A, Table 6-1;
+/// 28–30 are AMD-defined).
+const EXCEPTIONS: [(&str, &str); 32] = [
+    ("#DE", "divide error"),
+    ("#DB", "debug"),
+    ("NMI", "non-maskable interrupt"),
+    ("#BP", "breakpoint"),
+    ("#OF", "overflow"),
+    ("#BR", "bound range exceeded"),
+    ("#UD", "invalid opcode"),
+    ("#NM", "device not available"),
+    ("#DF", "double fault"),
+    ("-", "coprocessor segment overrun"),
+    ("#TS", "invalid TSS"),
+    ("#NP", "segment not present"),
+    ("#SS", "stack-segment fault"),
+    ("#GP", "general protection"),
+    ("#PF", "page fault"),
+    ("-", "reserved"),
+    ("#MF", "x87 floating-point error"),
+    ("#AC", "alignment check"),
+    ("#MC", "machine check"),
+    ("#XM", "SIMD floating-point exception"),
+    ("#VE", "virtualization exception"),
+    ("#CP", "control protection exception"),
+    ("-", "reserved"),
+    ("-", "reserved"),
+    ("-", "reserved"),
+    ("-", "reserved"),
+    ("-", "reserved"),
+    ("-", "reserved"),
+    ("#HV", "hypervisor injection exception"),
+    ("#VC", "VMM communication exception"),
+    ("#SX", "security exception"),
+    ("-", "reserved"),
+];
+
+/// Number of #BP (`int3`) traps handled so far.
+static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
+
+/// Called by `sumi_trap_common` with interrupts disabled (all gates are interrupt gates).
+extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
+    if frame.vector < 32 {
+        exception(frame);
+    } else {
+        super::idt::dispatch(frame);
+    }
+}
+
+fn exception(frame: &mut TrapFrame) {
+    // Read CR2 first: a fault taken while reporting would overwrite it.
+    let cr2 = (frame.vector == PAGE_FAULT).then(Cr2::read_raw);
+    let (mnemonic, name) = EXCEPTIONS[frame.vector as usize];
+    // NMI and #MC report the hardware, not the interrupted code; #DF is an abort whose saved
+    // context is undefined. Every other exception from ring 3 is the user thread's fault.
+    let from_user = frame.cs & 3 == 3;
+    if from_user && !matches!(frame.vector, NMI | DOUBLE_FAULT | MACHINE_CHECK) {
+        kill_user_thread(frame, cr2);
+    }
+    if frame.vector == BREAKPOINT {
+        BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
+        kwarn!("{mnemonic} {name} at rip {:#x}", frame.rip);
+        return;
+    }
+    // Fatal exceptions are reported through the panic message alone: the panic handler writes to
+    // serial without a lock and to the screen with `try_lock`, so the report cannot deadlock even
+    // if the fault happened while the log lock was held.
+    match cr2 {
+        Some(cr2) => panic!(
+            "{mnemonic} {name} at rip {:#x}, error code {:#x}, cr2 {cr2:#x}\n{frame}",
+            frame.rip, frame.error_code
+        ),
+        None => panic!(
+            "{mnemonic} {name} at rip {:#x}, error code {:#x}\n{frame}",
+            frame.rip, frame.error_code
+        ),
+    }
+}
+
+/// Exit code of a user thread killed by exception `vector`: `USER_EXCEPTION_EXIT - vector`.
+const USER_EXCEPTION_EXIT: i64 = -128;
+
+/// Ends the running user thread, which raised the exception in `frame` in ring 3.
+///
+/// This exits from trap context in the same state as the `exit` system call does from
+/// `syscall_entry`: the kernel GS base is active (the trap entry ran `swapgs`), interrupts are
+/// disabled, and we are on the thread's own kernel stack, whose top the TSS and the per-CPU
+/// data point at. The trap frame left on that stack is never returned through; the stack is
+/// freed when the thread is reaped. Ring 3 holds no kernel locks, so logging is safe here.
+fn kill_user_thread(frame: &TrapFrame, cr2: Option<u64>) -> ! {
+    let (mnemonic, name) = EXCEPTIONS[frame.vector as usize];
+    // `exit` never returns, so no `Arc<Process>` may be live across it (it would never be
+    // dropped, leaking the address space): take the name and drop the reference here.
+    let process = sched::current_process()
+        .map(|p| p.name)
+        .expect("ring-3 exception in a kernel thread");
+    let rip = frame.rip;
+    match cr2 {
+        Some(cr2) => kwarn!(
+            tag: "user",
+            "{process}: killed by {mnemonic} {name} at {rip:#x}, cr2 {cr2:#x}"
+        ),
+        None => kwarn!(tag: "user", "{process}: killed by {mnemonic} {name} at {rip:#x}"),
+    }
+    sched::exit(USER_EXCEPTION_EXIT - frame.vector as i64)
+}
+
+impl fmt::Display for TrapFrame {
+    /// Register dump, four registers per line.
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let regs = [
+            ("rax", self.rax),
+            ("rbx", self.rbx),
+            ("rcx", self.rcx),
+            ("rdx", self.rdx),
+            ("rsi", self.rsi),
+            ("rdi", self.rdi),
+            ("rbp", self.rbp),
+            ("rsp", self.rsp),
+            ("r8", self.r8),
+            ("r9", self.r9),
+            ("r10", self.r10),
+            ("r11", self.r11),
+            ("r12", self.r12),
+            ("r13", self.r13),
+            ("r14", self.r14),
+            ("r15", self.r15),
+            ("rip", self.rip),
+            ("rflags", self.rflags),
+            ("cs", self.cs),
+            ("ss", self.ss),
+        ];
+        for (i, (name, value)) in regs.iter().enumerate() {
+            let sep = if i % 4 == 3 || i == regs.len() - 1 {
+                "\n"
+            } else {
+                "  "
+            };
+            write!(f, "{name:>6}={value:016x}{sep}")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use super::*;
+    use crate::ktest::ktest;
+
+    ktest!(breakpoint_returns, {
+        let before = BREAKPOINTS.load(Ordering::SeqCst);
+        x86_64::instructions::interrupts::int3();
+        x86_64::instructions::interrupts::int3();
+        assert_eq!(BREAKPOINTS.load(Ordering::SeqCst) - before, 2);
+    });
+
+    ktest!(stubs_are_distinct, {
+        for v in 1..=255u8 {
+            assert_ne!(stub_address(v), stub_address(v - 1));
+        }
+    });
+
+    ktest!(should_panic(expected = "#DF double fault") double_fault_on_ist, {
+        // With RSP pointing at unmapped memory, the push faults (#PF) and delivering that #PF
+        // faults again on the same stack: #DF. Its gate switches to IST1, so the handler runs
+        // and panics ("double fault") instead of the CPU triple-faulting.
+        // SAFETY: deliberately faults; the #DF handler panics and never returns here.
+        unsafe { core::arch::asm!("mov rsp, 0x10000", "push rax", options(noreturn)) };
+    });
+
+    ktest!(should_panic(expected = "error code 0x0, cr2 0xdead0000") page_fault_panics, {
+        // The lower half is unmapped (Limine maps only the HHDM and the kernel in the upper half).
+        // SAFETY: deliberately faults; the #PF handler panics and never returns here.
+        unsafe { core::ptr::read_volatile(0xdead_0000 as *const u64) };
+    });
+}

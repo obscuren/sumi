@@ -1,0 +1,78 @@
+//! Builds the userspace programs in `user/` (static, non-PIE ELF executables).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A userspace binary the kernel embeds (`include_bytes!(env!(..))`).
+struct Program {
+    package: &'static str,
+    bin: &'static str,
+    /// The environment variable through which the kernel build finds the ELF.
+    env: &'static str,
+    /// Only embedded in ktest builds (a test fixture).
+    test_only: bool,
+}
+
+const PROGRAMS: &[Program] = &[
+    Program {
+        package: "init",
+        bin: "init",
+        env: "SUMI_INIT_ELF",
+        test_only: false,
+    },
+    Program {
+        package: "testprogs",
+        bin: "fault_null",
+        env: "SUMI_TEST_FAULT_NULL_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "bad_ptr",
+        env: "SUMI_TEST_BAD_PTR_ELF",
+        test_only: true,
+    },
+];
+
+/// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into
+/// `target/user`. Returns, for each, the environment variable the kernel build reads and the
+/// path of the ELF.
+///
+/// `x86_64-unknown-none` defaults to static-pie (an `ET_DYN` image, which the kernel's ELF
+/// loader rejects), so programs are built with `-C relocation-model=static`, and linked at
+/// `0x400000` by `user/sumi-rt/user.ld`. They are built without debuginfo (the workspace
+/// release profile has it on), so the images embedded in the kernel stay small.
+pub fn build(root: &Path, ktest: bool) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    let programs: Vec<&Program> = PROGRAMS.iter().filter(|p| ktest || !p.test_only).collect();
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let script = root.join("user/sumi-rt/user.ld");
+    let mut cmd = Command::new(&cargo);
+    cmd.current_dir(root)
+        .env(
+            "RUSTFLAGS",
+            format!(
+                "-C relocation-model=static -C code-model=small -C link-arg=-T{}",
+                script.display()
+            ),
+        )
+        .env("CARGO_PROFILE_RELEASE_DEBUG", "false")
+        .env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
+        .args(["build", "--target", "x86_64-unknown-none", "--release"])
+        .args(["--target-dir", "target/user"]);
+    let mut packages: Vec<&str> = programs.iter().map(|p| p.package).collect();
+    packages.dedup();
+    for package in packages {
+        cmd.args(["-p", package]);
+    }
+    for p in &programs {
+        cmd.args(["--bin", p.bin]);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to run {cmd:?}: {e}"))?;
+    if !status.success() {
+        return Err(format!("{cmd:?} failed with {status}"));
+    }
+    let out = root.join("target/user/x86_64-unknown-none/release");
+    Ok(programs.iter().map(|p| (p.env, out.join(p.bin))).collect())
+}

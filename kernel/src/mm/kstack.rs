@@ -1,0 +1,126 @@
+//! Guarded kernel stacks: each slot is an unmapped 4 KiB guard page below 64 KiB of stack, so
+//! running off the end faults instead of corrupting memory.
+
+use alloc::vec::Vec;
+
+use x86_64::VirtAddr;
+use x86_64::structures::paging::PageTableFlags;
+
+use crate::mm::{pmm, vmm};
+use crate::sync::IrqSpinLock;
+
+const WINDOW_BASE: u64 = 0xFFFF_E800_0000_0000;
+/// End of the window: the next PML4 slot (512 GiB).
+const WINDOW_END: u64 = 0xFFFF_F000_0000_0000;
+const PAGE_SIZE: u64 = 4096;
+const GUARD_SIZE: u64 = PAGE_SIZE;
+pub const STACK_SIZE: u64 = 64 << 10;
+const SLOT_SIZE: u64 = GUARD_SIZE + STACK_SIZE;
+
+/// A mapped kernel stack. Only [`alloc`] creates one, so [`free`] can never be handed a forged
+/// stack (e.g. the one a thread is running on).
+pub struct KernelStack {
+    top: VirtAddr,
+}
+
+impl KernelStack {
+    /// The initial stack pointer (stacks grow down).
+    pub fn top(&self) -> VirtAddr {
+        self.top
+    }
+}
+
+struct Slots {
+    /// First never-used slot index.
+    next: u64,
+    /// Freed slot indices, reused first.
+    free: Vec<u64>,
+}
+
+static SLOTS: IrqSpinLock<Slots> = IrqSpinLock::new(Slots {
+    next: 0,
+    free: Vec::new(),
+});
+
+fn slot_base(slot: u64) -> u64 {
+    WINDOW_BASE + slot * SLOT_SIZE
+}
+
+/// Allocates and maps a kernel stack. Panics if memory runs out.
+pub fn alloc() -> KernelStack {
+    let slot = {
+        let mut s = SLOTS.lock();
+        s.free.pop().unwrap_or_else(|| {
+            let slot = s.next;
+            s.next += 1;
+            slot
+        })
+    };
+    let bottom = slot_base(slot) + GUARD_SIZE;
+    assert!(
+        bottom + STACK_SIZE <= WINDOW_END,
+        "kstack: window exhausted"
+    );
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+    let mut k = vmm::kernel().lock();
+    for off in (0..STACK_SIZE).step_by(PAGE_SIZE as usize) {
+        let frame = pmm::alloc_frame().expect("kstack: out of frames");
+        k.map(VirtAddr::new(bottom + off), frame, flags)
+            .expect("kstack: mapping failed");
+    }
+    KernelStack {
+        top: VirtAddr::new(bottom + STACK_SIZE),
+    }
+}
+
+/// Unmaps a kernel stack, returns its frames and makes its slot reusable.
+pub fn free(stack: KernelStack) {
+    let top = stack.top.as_u64();
+    assert!(
+        (WINDOW_BASE + SLOT_SIZE..=WINDOW_END).contains(&top)
+            && (top - WINDOW_BASE) % SLOT_SIZE == 0,
+        "kstack: free of a foreign stack {top:#x}"
+    );
+    let slot = (top - WINDOW_BASE) / SLOT_SIZE - 1;
+    let bottom = top - STACK_SIZE;
+    {
+        let mut k = vmm::kernel().lock();
+        for off in (0..STACK_SIZE).step_by(PAGE_SIZE as usize) {
+            let frame = k
+                .unmap(VirtAddr::new(bottom + off))
+                .expect("kstack: stack page not mapped");
+            pmm::free_frame(frame);
+        }
+    }
+    SLOTS.lock().free.push(slot);
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use super::*;
+    use crate::ktest::ktest;
+    use crate::mm::{pmm, vmm};
+
+    ktest!(kstack_guard_is_unmapped, {
+        // Warm up once so the window's intermediate page tables exist and are not counted.
+        free(alloc());
+        let before = pmm::free_frames();
+        let s = alloc();
+        let top = s.top();
+        let k = vmm::kernel();
+        assert!(
+            k.lock().translate(top - STACK_SIZE - 1).is_none(),
+            "guard page is mapped"
+        );
+        assert!(
+            k.lock().translate(top - 8u64).is_some(),
+            "stack top is not mapped"
+        );
+        free(s);
+        assert_eq!(pmm::free_frames(), before);
+        // The slot is reused.
+        let again = alloc();
+        assert_eq!(again.top(), top);
+        free(again);
+    });
+}
