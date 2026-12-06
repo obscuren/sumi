@@ -110,8 +110,12 @@ pub const BAR_BUTTON_HEIGHT_PX: usize = 22;
 pub const MENU_ITEM_HEIGHT_PX: usize = 22;
 /// Base spacing unit; other gaps are multiples of it.
 pub const SPACING_PX: usize = 4;
-/// Inner padding of terminals, consoles and the boot log.
+/// Inner padding of terminal windows.
 pub const TERM_PADDING_PX: usize = 8;
+/// Left and right padding of the full-screen boot log (mockup 02).
+pub const BOOT_LOG_PADDING_X_PX: usize = 32;
+/// Top and bottom padding of the full-screen boot log (mockup 02).
+pub const BOOT_LOG_PADDING_Y_PX: usize = 24;
 
 #[cfg(test)]
 mod tests {

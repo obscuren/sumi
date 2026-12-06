@@ -4,7 +4,7 @@
 //! ```text
 //! ■ Sumi 0.1.0  x86_64
 //!
-//!   0.003  heap     16 MiB at 0xffffe00000000000                    ok
+//!   0.003  heap     16 MiB at 0xffffe00000000000                            ok
 //! ```
 //!
 //! Each line: seconds since boot (3 decimals, right-aligned to [`TIME_WIDTH`], in ANSI 8), two
@@ -16,7 +16,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use sumi_fbcon::{PixelFormat, Surface, TextConsole};
-use sumi_style::{ANSI, Rgb, SEAL, TERM_BG, TERM_FG, TERM_PADDING_PX};
+use sumi_style::{ANSI, BOOT_LOG_PADDING_X_PX, BOOT_LOG_PADDING_Y_PX, Rgb, SEAL, TERM_BG, TERM_FG};
 
 use crate::arch::x86_64::serial;
 use crate::sync::IrqSpinLock;
@@ -72,7 +72,7 @@ pub const TIME_WIDTH: usize = 7;
 /// Width the tag is padded to (a space follows it).
 pub const TAG_WIDTH: usize = 8;
 /// Column (0-based) where the status word starts, unless the message reaches it.
-pub const STATUS_COL: usize = 66;
+pub const STATUS_COL: usize = 74;
 
 /// A colour of the boot log: the terminal foreground, one of the 16 terminal colours, or the seal.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -255,7 +255,8 @@ pub fn init() {
                 stride,
                 format,
             },
-            TERM_PADDING_PX,
+            BOOT_LOG_PADDING_X_PX,
+            BOOT_LOG_PADDING_Y_PX,
             TERM_FG,
             TERM_BG,
         ))
@@ -490,7 +491,7 @@ mod tests {
         write_line(&mut r, 0, "t", format_args!("m"), Some(Status::Warn));
         assert_eq!(
             r.0,
-            alloc::format!("{{8}}  0.000{{fg}}  t        m{:47}{{3}}warn{{fg}}\n", "")
+            alloc::format!("{{8}}  0.000{{fg}}  t        m{:55}{{3}}warn{{fg}}\n", "")
         );
         for (status, color) in [(Status::Ok, "{2}ok"), (Status::Error, "{1}error")] {
             let mut r = Rec(String::new());

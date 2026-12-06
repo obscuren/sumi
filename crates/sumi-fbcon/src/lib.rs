@@ -34,7 +34,8 @@ pub struct Surface<'a> {
     pub format: PixelFormat,
 }
 
-/// Scrolling text console drawn into a margin-inset area of a [`Surface`].
+/// Scrolling text console drawn into a margin-inset area of a [`Surface`]: `margin_x` pixels in
+/// from the left and right edges, `margin_y` from the top and bottom.
 pub struct TextConsole<'a> {
     surface: Surface<'a>,
     cols: usize,
@@ -43,14 +44,15 @@ pub struct TextConsole<'a> {
     row: usize,
     fg: Rgb,
     bg: Rgb,
-    margin: usize,
+    margin_x: usize,
+    margin_y: usize,
 }
 
 impl<'a> TextConsole<'a> {
     /// Creates a console and clears the text area to `bg`.
-    pub fn new(surface: Surface<'a>, margin: usize, fg: Rgb, bg: Rgb) -> Self {
-        let inner_w = surface.width.saturating_sub(2 * margin);
-        let inner_h = surface.height.saturating_sub(2 * margin);
+    pub fn new(surface: Surface<'a>, margin_x: usize, margin_y: usize, fg: Rgb, bg: Rgb) -> Self {
+        let inner_w = surface.width.saturating_sub(2 * margin_x);
+        let inner_h = surface.height.saturating_sub(2 * margin_y);
         let c = TextConsole {
             cols: inner_w / CELL_W,
             rows: inner_h / CELL_H,
@@ -59,12 +61,13 @@ impl<'a> TextConsole<'a> {
             row: 0,
             fg,
             bg,
-            margin,
+            margin_x,
+            margin_y,
         };
         if c.cols > 0 && c.rows > 0 {
-            let (x0, w) = (c.margin, c.cols * CELL_W);
+            let (x0, w) = (c.margin_x, c.cols * CELL_W);
             let bg = c.surface.format.encode(bg);
-            for y in c.margin..c.margin + c.rows * CELL_H {
+            for y in c.margin_y..c.margin_y + c.rows * CELL_H {
                 let s = y * c.surface.stride + x0;
                 c.surface.pixels[s..s + w].fill(bg);
             }
@@ -123,8 +126,8 @@ impl<'a> TextConsole<'a> {
 
     fn draw(&mut self, c: char) {
         let g = glyph(c);
-        let x0 = self.margin + self.col * CELL_W;
-        let y0 = self.margin + self.row * CELL_H;
+        let x0 = self.margin_x + self.col * CELL_W;
+        let y0 = self.margin_y + self.row * CELL_H;
         let fmt = self.surface.format;
         for gy in 0..CELL_H {
             let base = (y0 + gy) * self.surface.stride + x0;
@@ -142,10 +145,10 @@ impl<'a> TextConsole<'a> {
     }
 
     fn scroll(&mut self) {
-        let (x0, w) = (self.margin, self.cols * CELL_W);
+        let (x0, w) = (self.margin_x, self.cols * CELL_W);
         let stride = self.surface.stride;
-        let top = self.margin;
-        let bottom = self.margin + self.rows * CELL_H;
+        let top = self.margin_y;
+        let bottom = self.margin_y + self.rows * CELL_H;
         for y in top..bottom - CELL_H {
             let src = (y + CELL_H) * stride + x0;
             self.surface
@@ -180,7 +183,9 @@ mod tests {
     };
     const FG: Rgb = Rgb(0xE0, 0xD0, 0xC0);
     const BG: Rgb = Rgb(0x10, 0x20, 0x30);
-    const MARGIN: usize = 4;
+    // Different on each axis, so a mix-up of the two shows.
+    const MARGIN_X: usize = 5;
+    const MARGIN_Y: usize = 3;
     const SENTINEL: u32 = 0xDEAD_BEEF;
 
     fn bg_px() -> u32 {
@@ -189,7 +194,7 @@ mod tests {
 
     /// 6 cols x 3 rows of text plus margins.
     fn dims() -> (usize, usize) {
-        (6 * CELL_W + 2 * MARGIN, 3 * CELL_H + 2 * MARGIN)
+        (6 * CELL_W + 2 * MARGIN_X, 3 * CELL_H + 2 * MARGIN_Y)
     }
 
     fn buf(stride: usize) -> Vec<u32> {
@@ -206,7 +211,8 @@ mod tests {
                 stride,
                 format: fmt,
             },
-            MARGIN,
+            MARGIN_X,
+            MARGIN_Y,
             FG,
             BG,
         )
@@ -215,7 +221,7 @@ mod tests {
     fn cell(p: &[u32], stride: usize, col: usize, row: usize) -> Vec<u32> {
         let mut v = Vec::new();
         for y in 0..CELL_H {
-            let s = (MARGIN + row * CELL_H + y) * stride + MARGIN + col * CELL_W;
+            let s = (MARGIN_Y + row * CELL_H + y) * stride + MARGIN_X + col * CELL_W;
             v.extend_from_slice(&p[s..s + CELL_W]);
         }
         v
@@ -233,6 +239,15 @@ mod tests {
             }
         }
         assert_eq!(p[0], SENTINEL, "margin untouched");
+        // The text area starts exactly at (MARGIN_X, MARGIN_Y) and ends as far from the far edges.
+        let at = |x: usize, y: usize| p[y * w + x];
+        assert_eq!(at(MARGIN_X, MARGIN_Y), bg_px());
+        assert_eq!(at(MARGIN_X - 1, MARGIN_Y), SENTINEL, "left margin");
+        assert_eq!(at(MARGIN_X, MARGIN_Y - 1), SENTINEL, "top margin");
+        let (right, bottom) = (MARGIN_X + 6 * CELL_W, MARGIN_Y + 3 * CELL_H);
+        assert_eq!(at(right - 1, bottom - 1), bg_px());
+        assert_eq!(at(right, bottom - 1), SENTINEL, "right margin");
+        assert_eq!(at(right - 1, bottom), SENTINEL, "bottom margin");
     }
 
     #[test]
@@ -246,8 +261,8 @@ mod tests {
         assert!(cell(&p, w, 0, 0).iter().any(|&x| x != bg_px()));
         for (i, (a, b)) in p.iter().zip(cleared.iter()).enumerate() {
             let (x, y) = (i % w, i / w);
-            let inside =
-                (MARGIN..MARGIN + CELL_W).contains(&x) && (MARGIN..MARGIN + CELL_H).contains(&y);
+            let inside = (MARGIN_X..MARGIN_X + CELL_W).contains(&x)
+                && (MARGIN_Y..MARGIN_Y + CELL_H).contains(&y);
             if !inside {
                 assert_eq!(a, b, "pixel ({x},{y}) outside cell (0,0) changed");
             }
@@ -314,8 +329,8 @@ mod tests {
         // (cleared) text area is the only region allowed to differ.
         let mut expect: Vec<u32> = (0..stride * h).map(|i| 0xA5A5_0000 | i as u32).collect();
         let _ = console(&mut expect, stride, FMT);
-        let text_x = MARGIN..MARGIN + cols * CELL_W;
-        let text_y = MARGIN..MARGIN + rows * CELL_H;
+        let text_x = MARGIN_X..MARGIN_X + cols * CELL_W;
+        let text_y = MARGIN_Y..MARGIN_Y + rows * CELL_H;
         for y in 0..h {
             for x in 0..stride {
                 if text_x.contains(&x) && text_y.contains(&y) {
@@ -344,8 +359,8 @@ mod tests {
 
     #[test]
     fn tab_aligns_to_8() {
-        let w = 20 * CELL_W + 2 * MARGIN;
-        let h = CELL_H + 2 * MARGIN;
+        let w = 20 * CELL_W + 2 * MARGIN_X;
+        let h = CELL_H + 2 * MARGIN_Y;
         let mut p = vec![SENTINEL; w * h];
         let mut c = TextConsole::new(
             Surface {
@@ -355,7 +370,8 @@ mod tests {
                 stride: w,
                 format: FMT,
             },
-            MARGIN,
+            MARGIN_X,
+            MARGIN_Y,
             FG,
             BG,
         );
@@ -363,7 +379,7 @@ mod tests {
         let col_cell = |col: usize| {
             let mut v = Vec::new();
             for y in 0..CELL_H {
-                let s = (MARGIN + y) * w + MARGIN + col * CELL_W;
+                let s = (MARGIN_Y + y) * w + MARGIN_X + col * CELL_W;
                 v.extend_from_slice(&p[s..s + CELL_W]);
             }
             v
@@ -394,6 +410,7 @@ mod tests {
                 stride: 10,
                 format: FMT,
             },
+            16,
             16,
             FG,
             BG,
