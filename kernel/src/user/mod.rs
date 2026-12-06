@@ -15,7 +15,7 @@ use crate::mm::vmm::{AddressSpace, Root};
 use crate::object::handle::HandleTable;
 use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES};
 use crate::sched;
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, SpinLock};
 use identity::Identity;
 
 /// The first userspace program (`user/init`), built by `cargo xtask` and embedded here.
@@ -84,7 +84,13 @@ pub struct Process {
     /// Changed only by the process's own thread (a process has one thread in phase 4), in
     /// `vmo_map` and `vmo_unmap`; so a system call that checks a user range and then copies
     /// to or from it cannot race with an unmap. Taken after the handle table, never before.
-    pub space: IrqSpinLock<AddressSpace>,
+    ///
+    /// A [`SpinLock`], which leaves interrupts on: mapping, unmapping and checking a range
+    /// take time linear in a size the user chose, and system call bodies run with interrupts
+    /// enabled. No interrupt path takes it: the scheduler switches by `root`, and a user
+    /// fault kills the thread without touching the address space (it is freed when the
+    /// process is reaped).
+    pub space: SpinLock<AddressSpace>,
     /// The PML4 of `space`, which never changes: the scheduler switches to it without the lock.
     root: Root,
     /// What the process can refer to; every system call that acts on an object names it here.
@@ -116,7 +122,7 @@ impl Process {
             name,
             identity,
             root: space.root(),
-            space: IrqSpinLock::new(space),
+            space: SpinLock::new(space),
             handles: IrqSpinLock::new(handles),
             _charges: charges,
         }))
@@ -499,6 +505,42 @@ mod tests {
         "   syscall",
         "   ud2",
         "sumi_user_vmo_watcher_end:",
+        // Creates a memory object of the size in the quadword at FLAG, then maps it writable at
+        // VMO_ADDR and unmaps it again and again, until the kernel sets the byte at FLAG + 8
+        // or VMO_LOOP_MAX rounds are done. Exits with the number of rounds, or -1 if a call
+        // failed.
+        "sumi_user_vmo_map_loop:",
+        "   mov eax, {vmo_create}",
+        "   mov rdi, qword ptr [{flag}]",
+        "   syscall",
+        "   test rax, rax",
+        "   js 8f",
+        "   mov rbx, rax",
+        "   xor r12d, r12d",
+        "1: mov rdi, rbx",
+        "   mov esi, {vmo_addr}",
+        "   mov edx, {map_write}",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   cmp rax, {vmo_addr}",
+        "   jne 8f",
+        "   mov eax, {vmo_unmap}",
+        "   mov edi, {vmo_addr}",
+        "   syscall",
+        "   test rax, rax",
+        "   jnz 8f",
+        "   inc r12d",
+        "   cmp r12d, {loop_max}",
+        "   jae 2f",
+        "   cmp byte ptr [{flag} + 8], 0",
+        "   je 1b",
+        "2: mov edi, r12d",
+        "   jmp 9f",
+        "8: mov rdi, -1",
+        "9: mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_vmo_map_loop_end:",
         ".popsection",
         flag = const FLAG,
         stack = const STACK_TOP - 0x1000,
@@ -513,6 +555,7 @@ mod tests {
         vmo_addr = const VMO_ADDR,
         access_denied = const Error::AccessDenied as i64,
         watch_max = const WATCH_MAX,
+        loop_max = const VMO_LOOP_MAX,
         irq = const SYS_TEST_IRQ_ENABLED,
         max_writes = const LONG_WRITE_MAX,
         ac_nt_tf = const RFLAGS_AC | RFLAGS_NT | RFLAGS_TF,
@@ -524,6 +567,10 @@ mod tests {
     const VMO_ADDR: u64 = 0x1000_0000;
     /// How many times `sumi_user_vmo_watcher` yields at most, waiting for the counter.
     const WATCH_MAX: u32 = 1_000_000;
+    /// At most this many map/unmap rounds in `large_vmo_map_keeps_ticking`.
+    const VMO_LOOP_MAX: i64 = 64;
+    /// The object `large_vmo_map_keeps_ticking` maps: 128 MiB, 32768 pages.
+    const VMO_LOOP_BYTES: u64 = 128 << 20;
 
     /// At most this many writes in `long_debug_write_keeps_ticking`.
     const LONG_WRITE_MAX: i64 = 64;
@@ -566,6 +613,8 @@ mod tests {
         static sumi_user_vmo_counter_end: u8;
         static sumi_user_vmo_watcher: u8;
         static sumi_user_vmo_watcher_end: u8;
+        static sumi_user_vmo_map_loop: u8;
+        static sumi_user_vmo_map_loop_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -1022,6 +1071,45 @@ mod tests {
         assert!(u64::from_ne_bytes(count) > 0);
         assert_eq!(vmo.mappings(), 0);
         drop(vmo);
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(large_vmo_map_keeps_ticking, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_vmo_map_loop,
+            &raw const sumi_user_vmo_map_loop_end,
+        );
+        let job = child_job();
+        let mut data = VMO_LOOP_BYTES.to_le_bytes().to_vec();
+        data.push(0);
+        let ticks_before = time::ticks();
+        let start = time::nanos_since_boot();
+        let (id, flag, _) = spawn_code_in(&job, code, &data, Identity::ROOT, &debug_log_initial());
+        // Each round maps and unmaps 32768 pages, work linear in the object's size (about
+        // 90 ms a round under TCG). Keep it going for at least 400 ms, several rounds, so that
+        // ticks lost while it runs show against the elapsed time.
+        while time::nanos_since_boot() - start < 400_000_000 {
+            sched::yield_now();
+        }
+        // SAFETY: the flag frame is mapped in the program's space, which it only reads.
+        unsafe { ((boot::hhdm_offset() + flag.as_u64() + 8) as *mut u8).write_volatile(1) };
+        let Exited(rounds) = sched::join(id) else {
+            panic!("the mapper was killed");
+        };
+        let elapsed_ms = (time::nanos_since_boot() - start) / 1_000_000;
+        let ticks = time::ticks() - ticks_before;
+        assert!(
+            (1..=VMO_LOOP_MAX).contains(&rounds),
+            "exit code {rounds} (-1: a call failed)"
+        );
+        // As in `long_debug_write_keeps_ticking` (ruling R9): at least a quarter of the ticks
+        // expected at 250 Hz. Mapping with interrupts off throughout would get about one tick
+        // per call, however long it ran.
+        assert!(
+            ticks >= elapsed_ms / 16,
+            "{ticks} ticks in {elapsed_ms} ms ({rounds} rounds)"
+        );
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 

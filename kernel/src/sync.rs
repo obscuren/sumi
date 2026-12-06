@@ -1,4 +1,5 @@
-//! Interrupt-safe spin lock and the interrupt save/restore guard it is built on.
+//! Interrupt-safe spin lock and the interrupt save/restore guard it is built on; and a plain
+//! spin lock, for data no interrupt path touches that is held for long work.
 
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
@@ -91,6 +92,30 @@ impl<T> DerefMut for IrqSpinGuard<'_, T> {
     }
 }
 
+/// A spin lock that leaves interrupts as they are: its holder can be interrupted, and
+/// preempted, while it holds it. For data that is held for work too long to do with
+/// interrupts off (such as work linear in a size a user chose), and that **no interrupt path
+/// ever takes**: an interrupt handler that took it on the CPU holding it would spin forever.
+/// A thread that finds it held spins until the holder has run again (the timer preempts the
+/// spinner), so it suits data that one thread uses almost always alone. Taking it with
+/// interrupts already off (under an [`IrqSpinLock`]) is fine.
+pub struct SpinLock<T> {
+    inner: spin::Mutex<T>,
+}
+
+impl<T> SpinLock<T> {
+    pub const fn new(value: T) -> Self {
+        Self {
+            inner: spin::Mutex::new(value),
+        }
+    }
+
+    /// Spins until the lock is free and takes it; interrupts stay as they were.
+    pub fn lock(&self) -> spin::MutexGuard<'_, T> {
+        self.inner.lock()
+    }
+}
+
 #[cfg(feature = "ktest")]
 mod tests {
     use super::*;
@@ -110,6 +135,21 @@ mod tests {
         }
         assert_eq!(interrupts::are_enabled(), before);
         assert_eq!(*lock.lock(), 6);
+    });
+
+    ktest!(spin_lock_leaves_interrupts_on, {
+        let was_enabled = interrupts::are_enabled();
+        interrupts::enable();
+        let lock = SpinLock::new(1u32);
+        {
+            let mut g = lock.lock();
+            assert!(interrupts::are_enabled(), "interrupts stay on while held");
+            *g += 1;
+        }
+        assert_eq!(*lock.lock(), 2);
+        if !was_enabled {
+            interrupts::disable();
+        }
     });
 
     ktest!(irq_off_nests_and_restores, {

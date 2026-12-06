@@ -448,7 +448,9 @@ fn vmo_read(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, Error> {
 fn vmo_map(h: u64, addr: u64, flags: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
-    // A clone; the table still holds the object, so dropping it here tears nothing down.
+    // Not `lookup`, which checks the rights right after the type: here the flags come in
+    // between (type, then flags, then rights). A clone; the table still holds the object, so
+    // dropping it here tears nothing down.
     let (object, have) = process.handles.lock().get(h, 0)?;
     let Object::Memory(vmo) = object else {
         return Err(Error::WrongType);
