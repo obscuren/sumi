@@ -13,8 +13,10 @@ const MAX_REGIONS: usize = 128;
 static PMM: IrqSpinLock<Option<FrameAllocator<'static>>> = IrqSpinLock::new(None);
 
 /// Builds the allocator from `USABLE` memory-map entries only; every other type (reserved,
-/// ACPI, bootloader-reclaimable, unknown values) is treated as not usable.
+/// ACPI, bootloader-reclaimable, unknown values) is treated as not usable. Call once: a second
+/// call panics (it would hand out every allocated frame again).
 pub fn init() {
+    assert!(PMM.lock().is_none(), "pmm::init called twice");
     let mut regions = [Region { start: 0, len: 0 }; MAX_REGIONS];
     let mut n = 0;
     for e in boot::memory_map() {
@@ -96,6 +98,10 @@ mod tests {
         }
         free_frame(f);
         assert_eq!(free_frames(), before);
+    });
+
+    ktest!(should_panic(expected = "pmm::init called twice") pmm_init_twice_panics, {
+        init();
     });
 
     ktest!(should_panic(expected = "frame is not allocated (double free?)") pmm_double_free_panics, {

@@ -1,5 +1,10 @@
-//! Guarded kernel stacks: each slot is an unmapped 4 KiB guard page below 64 KiB of stack, so
-//! running off the end faults instead of corrupting memory.
+//! Guarded kernel stacks: each slot is an unmapped 4 KiB guard page below 64 KiB of stack.
+//!
+//! An overflow faults when it touches the guard page. That catches running off the end one
+//! push or one frame at a time (Rust probes frames larger than a page on this target), but not
+//! a single access more than a page below the stack pointer, which can land in the stack of the
+//! slot below. The fault itself is a #PF that cannot be delivered on the same stack, so it
+//! escalates to a #DF, which runs on its own IST stack and panics.
 
 use alloc::vec::Vec;
 
@@ -18,7 +23,8 @@ pub const STACK_SIZE: u64 = 64 << 10;
 const SLOT_SIZE: u64 = GUARD_SIZE + STACK_SIZE;
 
 /// A mapped kernel stack. Only [`alloc`] creates one, so [`free`] can never be handed a forged
-/// stack (e.g. the one a thread is running on).
+/// address. Nothing here stops freeing a stack that is still in use (a thread running on it):
+/// the owner frees it only once nothing runs on it any more.
 pub struct KernelStack {
     top: VirtAddr,
 }
@@ -96,12 +102,18 @@ pub fn alloc() -> Option<KernelStack> {
     })
 }
 
+/// Whether `addr` lies in the kernel-stack window (in a stack or a guard page).
+#[cfg(feature = "ktest")]
+pub fn in_window(addr: VirtAddr) -> bool {
+    (WINDOW_BASE..WINDOW_END).contains(&addr.as_u64())
+}
+
 /// Unmaps a kernel stack, returns its frames and makes its slot reusable.
 pub fn free(stack: KernelStack) {
     let top = stack.top.as_u64();
     assert!(
         (WINDOW_BASE + SLOT_SIZE..=WINDOW_END).contains(&top)
-            && (top - WINDOW_BASE) % SLOT_SIZE == 0,
+            && (top - WINDOW_BASE).is_multiple_of(SLOT_SIZE),
         "kstack: free of a foreign stack {top:#x}"
     );
     let slot = (top - WINDOW_BASE) / SLOT_SIZE - 1;

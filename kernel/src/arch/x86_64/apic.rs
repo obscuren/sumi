@@ -1,6 +1,6 @@
 //! Local APIC (xAPIC MMIO mode) and its periodic timer; also silences the legacy 8259 PICs.
 
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use x86_64::PhysAddr;
 use x86_64::instructions::port::Port;
@@ -20,6 +20,10 @@ pub const SPURIOUS_VECTOR: u8 = 0xFF;
 const IA32_APIC_BASE: u32 = 0x1B;
 /// Bits 12..51 of `IA32_APIC_BASE` hold the register page's physical address.
 const APIC_BASE_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+/// `IA32_APIC_BASE` bit 11: the local APIC is enabled.
+const APIC_BASE_ENABLE: u64 = 1 << 11;
+/// `IA32_APIC_BASE` bit 10: x2APIC mode (registers in MSRs, not MMIO).
+const APIC_BASE_X2APIC: u64 = 1 << 10;
 
 const REG_EOI: usize = 0xB0;
 const REG_SPURIOUS: usize = 0xF0;
@@ -38,6 +42,11 @@ const CALIBRATION_NANOS: u64 = 10_000_000;
 
 /// Virtual address of the mapped register page (null before `init`).
 static BASE: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+
+/// The timer's initial count for [`TIMER_HZ`] at divide-by-16, from the bootstrap core's
+/// calibration (0 before `init`). Relaxed: written once, before any other core is started, and
+/// starting a core orders it after that write.
+static INITIAL_COUNT: AtomicU32 = AtomicU32::new(0);
 
 fn read(reg: usize) -> u32 {
     let base = BASE.load(Ordering::Relaxed);
@@ -80,13 +89,29 @@ fn timer_interrupt(_frame: &mut TrapFrame) {
 /// The spurious vector must NOT be acknowledged with an EOI (it never sets an ISR bit).
 fn spurious_interrupt(_frame: &mut TrapFrame) {}
 
+/// The timer's initial count for [`TIMER_HZ`] (divide-by-16), as calibrated by [`init`] on the
+/// bootstrap core. The other cores reuse it.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later by SMP)
+pub fn timer_initial_count() -> u32 {
+    INITIAL_COUNT.load(Ordering::Relaxed)
+}
+
 /// Initialises the Local APIC and starts the periodic timer at [`TIMER_HZ`]. Call after
-/// `vmm::init` and `idt::init`, with interrupts disabled; the caller enables interrupts.
+/// `vmm::init` and `cpu::init_core`, with interrupts disabled; the caller enables interrupts.
 pub fn init() {
     mask_legacy_pics();
 
     // SAFETY: IA32_APIC_BASE exists on every CPU with a Local APIC (x86_64 always has one).
     let msr = unsafe { Msr::new(IA32_APIC_BASE).read() };
+    // Sumi drives the local APIC in xAPIC mode, through the MMIO page.
+    assert!(
+        msr & APIC_BASE_ENABLE != 0,
+        "apic: the local APIC is disabled (IA32_APIC_BASE {msr:#x})"
+    );
+    assert!(
+        msr & APIC_BASE_X2APIC == 0,
+        "apic: the local APIC is in x2APIC mode (IA32_APIC_BASE {msr:#x})"
+    );
     let phys = PhysAddr::new(msr & APIC_BASE_MASK);
     let virt = vmm::map_mmio(phys, 0x1000);
     BASE.store(virt.as_mut_ptr(), Ordering::Relaxed);
@@ -108,9 +133,28 @@ pub fn init() {
         write(REG_TIMER_INITIAL, 0); // stop
         0xFFFF_FFFFu32 - remaining
     });
-    // elapsed_ticks per 10 ms -> per 4 ms (250 Hz) is * 2 / 5.
-    let initial = (u64::from(elapsed_ticks) * 2 / 5).max(1) as u32;
+    // elapsed_ticks per 10 ms -> per 4 ms (250 Hz) is * 2 / 5; at most 0xFFFF_FFFF * 2 / 5, so
+    // it fits a u32. A zero count would stop the timer.
+    let initial = (u64::from(elapsed_ticks) * 2 / 5) as u32;
+    assert!(
+        initial > 0,
+        "apic: timer calibration counted {elapsed_ticks} in 10 ms"
+    );
+    INITIAL_COUNT.store(initial, Ordering::Relaxed);
     write(REG_LVT_TIMER, LVT_PERIODIC | u32::from(TIMER_VECTOR));
     write(REG_TIMER_INITIAL, initial);
     kok!(tag: "apic", "base {:#x}, timer count {} per tick (div 16)", phys.as_u64(), initial);
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use super::*;
+    use crate::ktest::ktest;
+
+    ktest!(timer_initial_count_is_the_calibration, {
+        let count = timer_initial_count();
+        assert!(count > 0);
+        // The initial-count register reads back what was written (Intel SDM Vol. 3A, 11.5.4).
+        assert_eq!(read(REG_TIMER_INITIAL), count);
+    });
 }

@@ -62,9 +62,10 @@ static HANDLERS: IrqSpinLock<[Option<Handler>; 256 - 32]> = IrqSpinLock::new([No
 /// One bit per vector: set once an unhandled-vector warning has been logged.
 static WARNED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Builds and loads the IDT. Call after `gdt::init` (the gates use `KERNEL_CS`; the double
-/// fault, NMI and machine-check gates use IST1–3 from the TSS). Leaves interrupts disabled.
-pub fn init() {
+/// Loads the IDT on the running core, building it on the first call. Every core shares the one
+/// table. Call after the core's GDT is loaded (the gates use `KERNEL_CS`; the double fault, NMI
+/// and machine-check gates use IST1–3 from the core's TSS). Leaves interrupts disabled.
+pub fn load() {
     let idt = IDT.call_once(|| {
         Idt(core::array::from_fn(|v| {
             // Hardware IST numbers (1 → TSS.interrupt_stack_table[0]; see gdt::DOUBLE_FAULT_IST).

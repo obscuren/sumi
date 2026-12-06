@@ -17,7 +17,7 @@ mod sync;
 mod time;
 mod user;
 
-use arch::x86_64::{apic, gdt, idt, percpu, serial, syscall};
+use arch::x86_64::{apic, cpu, gdt, idt, serial};
 use klog::{kinfo, kok};
 use object::job::Job;
 
@@ -25,8 +25,8 @@ use object::job::Job;
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain() -> ! {
     serial::init();
-    gdt::init();
-    idt::init();
+    gdt::init_boot();
+    idt::load();
     assert!(boot::BASE_REVISION.is_supported());
     let (hz, from_limine) = time::init();
     klog::init();
@@ -48,10 +48,7 @@ pub extern "C" fn kmain() -> ! {
     mm::pmm::init();
     mm::vmm::init();
     mm::heap::init();
-    gdt::init_ist_stacks();
-    kok!(tag: "cpu", "NMI and #MC on guarded IST stacks");
-    percpu::init_bsp();
-    syscall::init();
+    cpu::init_core(0, cpu::cpuid_apic_id());
     apic::init();
     x86_64::instructions::interrupts::enable();
     kok!(tag: "apic", "timer {} Hz", apic::TIMER_HZ);

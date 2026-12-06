@@ -19,23 +19,21 @@ fn run(cmd: &mut Command) -> Result<(), String> {
     }
 }
 
-pub fn build(root: &Path, cmdline: &str, ktest: bool) -> Result<(), String> {
-    if cmdline.contains(['\n', '\r']) {
-        return Err("the kernel command line must not contain a newline".into());
-    }
+/// A cargo command (`build`, `clippy`) for the kernel crate, with the environment its build
+/// needs: the userspace programs it embeds (`include_bytes!(env!(..))`, built here first) and
+/// the kernel code model.
+fn kernel_cargo(root: &Path, subcommand: &str, ktest: bool) -> Result<Command, String> {
     let programs = crate::user::build(root, ktest)?;
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let mut build = Command::new(&cargo);
-    // The kernel embeds the userspace programs (`include_bytes!(env!(..))`).
-    build
-        .current_dir(root)
+    let mut cmd = Command::new(&cargo);
+    cmd.current_dir(root)
         .envs(programs)
         .env(
             "RUSTFLAGS",
             "-C code-model=kernel -C relocation-model=static",
         )
         .args([
-            "build",
+            subcommand,
             "-p",
             "sumi-kernel",
             "--target",
@@ -44,9 +42,31 @@ pub fn build(root: &Path, cmdline: &str, ktest: bool) -> Result<(), String> {
         ])
         .args(["--target-dir", "target/kernel"]);
     if ktest {
-        build.args(["--features", "ktest"]);
+        cmd.args(["--features", "ktest"]);
     }
-    run(&mut build)?;
+    Ok(cmd)
+}
+
+/// Runs clippy on the kernel (with the `ktest` feature, so the tests are checked too); any
+/// finding is an error.
+pub fn clippy(root: &Path) -> Result<(), String> {
+    let mut cmd = kernel_cargo(root, "clippy", true)?;
+    let status = cmd
+        .args(["--", "-D", "warnings"])
+        .status()
+        .map_err(|e| format!("failed to run cargo clippy: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("cargo clippy on the kernel failed with {status}"))
+    }
+}
+
+pub fn build(root: &Path, cmdline: &str, ktest: bool) -> Result<(), String> {
+    if cmdline.contains(['\n', '\r']) {
+        return Err("the kernel command line must not contain a newline".into());
+    }
+    run(&mut kernel_cargo(root, "build", ktest)?)?;
 
     let limine = root.join("target/limine");
     if !limine.exists() {

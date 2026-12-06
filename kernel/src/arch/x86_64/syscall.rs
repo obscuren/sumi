@@ -67,10 +67,9 @@ const SYSRET_RFLAGS_CLEAR: RFlags = RFlags::IOPL_LOW
     .union(RFlags::TRAP_FLAG)
     .union(RFlags::RESUME_FLAG);
 
-/// Enables SMEP/SMAP and the `syscall` instruction. Call once on the bootstrap CPU, after
-/// `gdt::init`.
+/// Enables the `syscall` instruction on the running core (STAR, LSTAR, SFMASK, EFER.SCE) and
+/// sets its user GS base to 0. Part of `cpu::init_core`, after the core's GDT is loaded.
 pub fn init() {
-    super::enable_smep_smap();
     Star::write(gdt::USER_CS, gdt::USER_DS, gdt::KERNEL_CS, gdt::KERNEL_DS)
         .expect("syscall: GDT layout does not fit STAR");
     LStar::write(VirtAddr::new(syscall_entry as *const () as u64));

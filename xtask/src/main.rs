@@ -144,9 +144,9 @@ const SIP_OFF_TEST: &str = "sumi_kernel::object::authority::tests::debug_authori
 /// The kernel's warning when it boots with system integrity protection off.
 const SIP_OFF_WARNING: &str = "system integrity protection is off";
 
-/// Host tests (default members only, never `--workspace`), then the in-kernel tests: one boot
-/// for all normal tests, one boot per `should_panic` test, and one boot with SIP off for
-/// [`SIP_OFF_TEST`].
+/// Host tests (default members only, never `--workspace`), kernel clippy (warnings are errors),
+/// then the in-kernel tests: one boot for all normal tests, one boot per `should_panic` test,
+/// and one boot with SIP off for [`SIP_OFF_TEST`].
 fn test(root: &Path) -> Result<ExitCode, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let host = std::process::Command::new(&cargo)
@@ -156,6 +156,10 @@ fn test(root: &Path) -> Result<ExitCode, String> {
         .map_err(|e| format!("failed to run cargo test: {e}"))?;
     if !host.success() {
         eprintln!("xtask: host tests failed, kernel tests skipped");
+        return Ok(ExitCode::FAILURE);
+    }
+    if let Err(e) = image::clippy(root) {
+        eprintln!("xtask: kernel clippy failed, kernel tests skipped: {e}");
         return Ok(ExitCode::FAILURE);
     }
 

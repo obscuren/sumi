@@ -2,17 +2,24 @@
 //!
 //! Every vector 0–255 has a stub (generated below with `.rept`) that makes the stack uniform —
 //! it pushes a dummy error code where the CPU pushes none, then the vector number — and jumps to
-//! `sumi_trap_common`, which saves the 15 general-purpose registers so that the stack holds a
-//! [`TrapFrame`], calls [`trap_dispatch`], restores the registers and returns with `iretq`.
+//! `sumi_trap_common` (`sumi_trap_paranoid` for NMI and #MC), which saves the 15
+//! general-purpose registers so that the stack holds a [`TrapFrame`], switches the GS base if
+//! needed, calls [`trap_dispatch`], restores the registers and returns with `iretq`.
 //!
 //! # GS base
 //!
-//! In the kernel, `IA32_GS_BASE` points at the CPU's `PerCpu`; in ring 3 it holds the user
+//! In the kernel, `IA32_GS_BASE` points at the core's `PerCpu`; in ring 3 it holds the user
 //! value and the `PerCpu` pointer waits in `IA32_KERNEL_GS_BASE`. So a trap from ring 3 (saved
 //! `CS & 3 != 0`) runs `swapgs` on entry and again just before its `iretq`; a trap from ring 0
-//! does neither. (An NMI or #MC that lands in the few kernel instructions between a `swapgs`
-//! and the ring change sees the user GS base; both are fatal and their handlers never touch
-//! per-CPU data.)
+//! does neither.
+//!
+//! NMI and #MC can also land in the few kernel instructions between a `swapgs` and the ring
+//! change (the syscall entry and exit, the trap exit, `enter_user`), where the saved CS is ring
+//! 0 but the user GS base is active. Their entry is therefore paranoid: it reads
+//! `IA32_GS_BASE` and swaps if it is not a kernel-half address (the user GS base never is: the
+//! kernel does not enable `wrgsbase`, and sets only lower-half values), and swaps back before
+//! `iretq` exactly when it swapped on entry. Every other vector is either masked in those
+//! windows (interrupts are off) or cannot occur there (no faulting instruction).
 //!
 //! Every trap also clears `RFLAGS.AC` before running Rust: ring 3 can set AC, and a kernel
 //! running with AC set would have SMAP switched off. `iretq` restores the interrupted value.
@@ -30,13 +37,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use x86_64::registers::control::Cr2;
 
+use super::percpu;
 use super::serial::serial_println;
 use crate::klog::kwarn;
 use crate::sched;
 
 /// The stack contents of an interrupted context, lowest address first.
 ///
-/// `r15..rax` are pushed by `sumi_trap_common`, `vector` and `error_code` by the per-vector stub
+/// `r15..rax` are pushed by the common entry, `vector` and `error_code` by the per-vector stub
 /// (or `error_code` by the CPU), and `rip..ss` by the CPU. Handlers may modify it; the modified
 /// values are restored on return.
 #[repr(C)]
@@ -69,6 +77,7 @@ pub struct TrapFrame {
 // The assembly below depends on this exact size (22 quadwords): 15 GPRs, vector, error code
 // and the 5-quadword hardware frame.
 const _: () = assert!(size_of::<TrapFrame>() == 22 * 8);
+const _: () = assert!(core::mem::offset_of!(TrapFrame, cs) == 144);
 
 // Vectors for which the CPU pushes an error code: #DF 8, #TS 10, #NP 11, #SS 12, #GP 13,
 // #PF 14, #AC 17, #CP 21, #VC 29, #SX 30.
@@ -77,6 +86,9 @@ const _: () = assert!(size_of::<TrapFrame>() == 22 * 8);
 // the frame is 22 * 8 = 176 bytes (a multiple of 16), so RSP is already 16-byte aligned at the
 // `call`. The `and` makes that independent of how the frame was entered; RBX (callee-saved, and
 // already saved in the frame) keeps the unaligned value across the call.
+//
+// The saved CS is at 144(%rsp) once the registers are pushed: 15 registers, vector, error code
+// and RIP below it (the `offset_of!` assert below pins it).
 core::arch::global_asm!(
     ".pushsection .rodata.sumi_trap_stubs, \"a\"",
     ".p2align 3",
@@ -93,20 +105,19 @@ core::arch::global_asm!(
     "    pushq $0",
     ".endif",
     "    pushq $sumi_vec",
+    ".if (sumi_vec == 2) || (sumi_vec == 18)", // NMI, #MC
+    "    jmp sumi_trap_paranoid",
+    ".else",
     "    jmp sumi_trap_common",
+    ".endif",
     "    .pushsection .rodata.sumi_trap_stubs, \"a\"",
     "    .quad 1b",
     "    .popsection",
     "    .set sumi_vec, sumi_vec + 1",
     ".endr",
     "",
-    "sumi_trap_common:",
-    // From ring 3 (saved CS at 24(%rsp), above vector, error code and RIP)? Switch to the
-    // kernel GS base.
-    "    testb $3, 24(%rsp)",
-    "    jz 2f",
-    "    swapgs",
-    "2:",
+    // Saves the 15 general-purpose registers, completing the `TrapFrame`.
+    ".macro sumi_save_gprs",
     "    pushq %rax",
     "    pushq %rbx",
     "    pushq %rcx",
@@ -122,6 +133,33 @@ core::arch::global_asm!(
     "    pushq %r13",
     "    pushq %r14",
     "    pushq %r15",
+    ".endm",
+    "",
+    // NMI and #MC: swap to the kernel GS base unless it is already active (IA32_GS_BASE's
+    // high half, EDX after `rdmsr`, is negative for a kernel-half address).
+    "sumi_trap_paranoid:",
+    "    sumi_save_gprs",
+    "    movl $0xc0000101, %ecx", // IA32_GS_BASE
+    "    rdmsr",
+    "    xorl %r12d, %r12d",
+    "    testl %edx, %edx",
+    "    js sumi_trap_run",
+    "    swapgs",
+    "    movl $1, %r12d",
+    "    jmp sumi_trap_run",
+    "",
+    // Every other vector: from ring 3 (saved CS above the 15 registers, vector, error code
+    // and RIP)? Switch to the kernel GS base.
+    "sumi_trap_common:",
+    "    sumi_save_gprs",
+    "    xorl %r12d, %r12d",
+    "    testb $3, 144(%rsp)",
+    "    jz sumi_trap_run",
+    "    swapgs",
+    "    movl $1, %r12d",
+    "",
+    // R12 (callee-saved, and already saved in the frame) is 1 if the entry swapped GS.
+    "sumi_trap_run:",
     "    cld",
     "    pushfq",
     "    andq $-0x40001, (%rsp)", // clear RFLAGS.AC (bit 18)
@@ -131,6 +169,11 @@ core::arch::global_asm!(
     "    andq $-16, %rsp",
     "    call {dispatch}",
     "    movq %rbx, %rsp",
+    // Swapped on entry? Swap back (to the user GS base).
+    "    testl %r12d, %r12d",
+    "    jz 3f",
+    "    swapgs",
+    "3:",
     "    popq %r15",
     "    popq %r14",
     "    popq %r13",
@@ -147,11 +190,6 @@ core::arch::global_asm!(
     "    popq %rbx",
     "    popq %rax",
     "    addq $16, %rsp", // drop vector and error code
-    // Returning to ring 3 (saved CS at 8(%rsp), above RIP)? Restore the user GS base.
-    "    testb $3, 8(%rsp)",
-    "    jz 3f",
-    "    swapgs",
-    "3:",
     "    iretq",
     ".popsection",
     dispatch = sym trap_dispatch,
@@ -216,7 +254,7 @@ const EXCEPTIONS: [(&str, &str); 32] = [
 /// Number of #BP (`int3`) traps handled so far.
 static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 
-/// Called by `sumi_trap_common` with interrupts disabled (all gates are interrupt gates).
+/// Called by the trap entry with interrupts disabled (all gates are interrupt gates).
 ///
 /// An interrupt that came from ring 3 is a kernel entry of a user thread: if the thread's
 /// process was killed meanwhile, the thread ends here instead of returning to ring 3 (in the
@@ -253,15 +291,28 @@ fn exception(frame: &mut TrapFrame) {
     // Fatal exceptions are reported through the panic message alone: the panic handler writes to
     // serial without a lock and to the screen with `try_lock`, so the report cannot deadlock even
     // if the fault happened while the log lock was held.
+    let core = OnCore(percpu::try_current().map(|cpu| cpu.index()));
     match cr2 {
         Some(cr2) => panic!(
-            "{mnemonic} {name} at rip {:#x}, error code {:#x}, cr2 {cr2:#x}\n{frame}",
+            "{mnemonic} {name}{core} at rip {:#x}, error code {:#x}, cr2 {cr2:#x}\n{frame}",
             frame.rip, frame.error_code
         ),
         None => panic!(
-            "{mnemonic} {name} at rip {:#x}, error code {:#x}\n{frame}",
+            "{mnemonic} {name}{core} at rip {:#x}, error code {:#x}\n{frame}",
             frame.rip, frame.error_code
         ),
+    }
+}
+
+/// ` on core <n>` in a fatal exception report; nothing before the core's per-CPU data exists.
+struct OnCore(Option<u32>);
+
+impl fmt::Display for OnCore {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self.0 {
+            Some(index) => write!(f, " on core {index}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -361,6 +412,16 @@ mod tests {
         // and panics ("double fault") instead of the CPU triple-faulting.
         // SAFETY: deliberately faults; the #DF handler panics and never returns here.
         unsafe { core::arch::asm!("mov rsp, 0x10000", "push rax", options(noreturn)) };
+    });
+
+    // An NMI in the few kernel instructions after a `swapgs` towards ring 3 (here: an `int 2`
+    // right after one) finds the user GS base with a ring-0 CS. The NMI entry must switch to
+    // the kernel GS base anyway: the panic message names the core, read from per-CPU data.
+    ktest!(should_panic(expected = "NMI non-maskable interrupt on core 0") nmi_in_swapgs_window_finds_percpu, {
+        x86_64::instructions::interrupts::disable();
+        // SAFETY: deliberately enters the NMI gate with the user GS base (0) active; the
+        // handler panics and never returns here.
+        unsafe { core::arch::asm!("swapgs", "int 2", options(noreturn)) };
     });
 
     ktest!(should_panic(expected = "error code 0x0, cr2 0xdead0000") page_fault_panics, {

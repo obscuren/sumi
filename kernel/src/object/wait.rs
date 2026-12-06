@@ -371,6 +371,9 @@ struct Entry {
     key: u64,
 }
 
+/// An [`Entry`] as a wait round copied it: its process, handle, signals and key.
+type Snapshot = (Weak<Process>, Handle, u32, u64);
+
 impl Entry {
     /// Whether the entry still counts: `handle` still names its object in the adding
     /// process's table (ruling R17).
@@ -504,8 +507,7 @@ impl WaitSet {
     pub fn wait(&self, deadline: Option<u64>) -> Result<(u64, u32), Error> {
         loop {
             // This round's snapshot of the live entries, and the generation it was taken at.
-            let mut snapshot: [Option<(Weak<Process>, Handle, u32, u64)>; WAITSET_MAX] =
-                [const { None }; WAITSET_MAX];
+            let mut snapshot: [Option<Snapshot>; WAITSET_MAX] = [const { None }; WAITSET_MAX];
             let mut n = 0;
             let generation = {
                 let mut entries = self.entries.lock();
@@ -919,8 +921,10 @@ mod tests {
         );
     });
 
-    static HOOK_ADD: IrqSpinLock<Option<(Arc<WaitSet>, Arc<Process>, Handle)>> =
-        IrqSpinLock::new(None);
+    /// A wait set, and the process and handle of the entry to add to it.
+    type Add = (Arc<WaitSet>, Arc<Process>, Handle);
+
+    static HOOK_ADD: IrqSpinLock<Option<Add>> = IrqSpinLock::new(None);
 
     /// Adds the entry in [`HOOK_ADD`] with key 5.
     fn add_key_5() {

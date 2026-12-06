@@ -1,0 +1,47 @@
+//! Per-core start-up: what each core sets up for itself before it can run threads.
+
+use core::arch::x86_64::__cpuid;
+
+use x86_64::instructions::interrupts;
+
+use super::{enable_smep_smap, gdt, idt, percpu, syscall};
+use crate::klog::{kok, kwarn};
+
+/// The running core's initial local APIC id (CPUID leaf 1, EBX bits 31..24): its xAPIC id.
+pub fn cpuid_apic_id() -> u32 {
+    __cpuid(1).ebx >> 24
+}
+
+/// Sets up the running core as core `index`, with local APIC id `apic_id`:
+/// 1. its own GDT and TSS, with guarded IST stacks for #DF, NMI and #MC (`gdt::init_core`);
+/// 2. the shared IDT;
+/// 3. CR4.SMEP and CR4.SMAP;
+/// 4. its `PerCpu` and GS base (after CR4, so the `PerCpu` records the core's SMAP flag);
+/// 5. the `syscall` MSRs.
+///
+/// Its local APIC timer and idle thread come afterwards. Call once per core, with interrupts
+/// disabled, after the heap is up; the bootstrap core is core 0.
+pub fn init_core(index: u32, apic_id: u32) {
+    assert!(
+        !interrupts::are_enabled(),
+        "cpu::init_core with interrupts on"
+    );
+    let tables = gdt::init_core();
+    idt::load();
+    if index == 0 {
+        kok!(tag: "cpu", "#DF, NMI and #MC on guarded IST stacks");
+    }
+    let (smep, smap) = enable_smep_smap();
+    percpu::init(index, apic_id, smap, tables);
+    syscall::init();
+    let on = |b: bool| if b { "on" } else { "off (unsupported)" };
+    if index == 0 {
+        if smep && smap {
+            kok!(tag: "cpu", "SMEP on, SMAP on");
+        } else {
+            kwarn!(tag: "cpu", "SMEP {}, SMAP {}", on(smep), on(smap));
+        }
+    } else if percpu::get(0).is_some_and(|core0| core0.smap() != smap) {
+        kwarn!(tag: "cpu", "core {index}: SMAP {}, unlike core 0", on(smap));
+    }
+}

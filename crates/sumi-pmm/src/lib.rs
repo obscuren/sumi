@@ -109,15 +109,21 @@ impl<'a> FrameAllocator<'a> {
         }
     }
 
-    /// Allocates one frame (next-fit), returning its physical address.
+    /// Allocates one frame (next-fit by word: the scan starts at the word holding the hint),
+    /// returning its physical address. Scans 64 frames per step; the padding bits past the last
+    /// frame are set (used) by `new`, so they are never handed out.
     pub fn alloc(&mut self) -> Option<u64> {
         if self.free == 0 {
             return None;
         }
-        for step in 0..self.frames {
-            let i = (self.hint + step) % self.frames;
-            let (w, b) = ((i / 64) as usize, i % 64);
-            if self.bitmap[w] & (1 << b) == 0 {
+        let start = (self.hint / 64) as usize;
+        for step in 0..self.plane {
+            let w = (start + step) % self.plane;
+            let free_bits = !self.bitmap[w];
+            if free_bits != 0 {
+                let b = u64::from(free_bits.trailing_zeros());
+                let i = w as u64 * 64 + b;
+                debug_assert!(i < self.frames, "pmm: padding bit {i} was free");
                 self.bitmap[w] |= 1 << b;
                 self.free -= 1;
                 self.hint = i + 1;
@@ -270,6 +276,71 @@ mod tests {
         assert_eq!(a.free_frames(), 6);
         let all = drain(&mut a);
         assert!(!all.contains(&0x11000) && !all.contains(&0x12000));
+    }
+
+    /// Storage for 128 frames (indices 0..128, frame `i` at `0x1000 + i * FRAME_SIZE`): exactly
+    /// two bitmap words.
+    fn only_free() -> (Vec<u64>, [Region; 1]) {
+        let regions = [r(0x1000, 128 * FRAME_SIZE)];
+        let (bm, _) = make(&regions);
+        (bm, regions)
+    }
+
+    fn reserve_all_but(a: &mut FrameAllocator, free: &[u64]) {
+        for i in 0..128 {
+            if !free.contains(&i) {
+                a.reserve(0x1000 + i * FRAME_SIZE, FRAME_SIZE);
+            }
+        }
+    }
+
+    #[test]
+    fn alloc_across_the_word_boundary() {
+        let free = [63, 64, 127];
+        let (mut bm, regions) = only_free();
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        reserve_all_but(&mut a, &free);
+        assert_eq!(a.free_frames(), 3);
+        let frame = |i: u64| 0x1000 + i * FRAME_SIZE;
+        assert_eq!(a.alloc(), Some(frame(63)));
+        assert_eq!(a.alloc(), Some(frame(64)));
+        assert_eq!(a.alloc(), Some(frame(127)));
+        assert_eq!(a.alloc(), None);
+        // Freed frames behind the next-fit hint are found again, in either word.
+        assert_eq!(a.free(frame(64)), Ok(()));
+        assert_eq!(a.free(frame(63)), Ok(()));
+        assert_eq!(a.alloc(), Some(frame(63)));
+        assert_eq!(a.alloc(), Some(frame(64)));
+        assert_eq!(a.free(frame(127)), Ok(()));
+        assert_eq!(a.alloc(), Some(frame(127)));
+        assert_eq!(a.alloc(), None);
+    }
+
+    #[test]
+    fn alloc_wraps_past_the_last_frame() {
+        // The hint ends past the last frame (index 127); the next scan wraps to the start.
+        let free = [0, 127];
+        let (mut bm, regions) = only_free();
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        reserve_all_but(&mut a, &free);
+        let frame = |i: u64| 0x1000 + i * FRAME_SIZE;
+        assert_eq!(a.alloc(), Some(frame(0)));
+        assert_eq!(a.alloc(), Some(frame(127)));
+        assert_eq!(a.free(frame(0)), Ok(()));
+        assert_eq!(a.alloc(), Some(frame(0)));
+        assert_eq!(a.alloc(), None);
+    }
+
+    #[test]
+    fn partial_last_word_is_never_handed_out() {
+        // 65 frames: the second word has one real frame and 63 padding bits.
+        let regions = [r(0x1000, 65 * FRAME_SIZE)];
+        let (mut bm, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        assert_eq!(a.free_frames(), 65);
+        let all = drain(&mut a);
+        assert_eq!(all.len(), 65);
+        assert_eq!(all.last(), Some(&(65 * FRAME_SIZE)));
     }
 
     #[test]

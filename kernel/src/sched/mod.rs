@@ -162,7 +162,7 @@ fn thread_mut(threads: &mut BTreeMap<ThreadId, Box<Thread>>, id: ThreadId) -> &m
 
 /// Makes the boot flow's continuation (`main`) the first thread, starts the idle thread and
 /// preemption, and switches to `main`. The boot stack is abandoned. Call once, after
-/// `percpu::init_bsp` and `apic::init`.
+/// `cpu::init_core` and `apic::init`.
 pub fn init(main: fn()) -> ! {
     interrupts::disable();
     let cpu = percpu::current();
@@ -175,12 +175,12 @@ pub fn init(main: fn()) -> ! {
     first.state = ThreadState::Running;
     let (top, rsp) = (first.kstack_top(), first.saved_rsp);
     {
-        let mut rq = cpu.run_queue.lock();
+        let mut rq = cpu.run_queue().lock();
         assert_eq!(rq.idle, 0, "sched::init called twice");
         rq.idle = idle.id;
         rq.ready.push_back(reaper.id);
     }
-    cpu.current.store(first.id, Ordering::Relaxed);
+    cpu.set_current_thread(first.id);
     {
         let mut threads = THREADS.lock();
         threads.insert(idle.id, idle);
@@ -214,7 +214,7 @@ extern "C" fn thread_start(entry: usize) -> ! {
 fn idle_loop() {
     loop {
         interrupts::disable();
-        let has_work = !percpu::current().run_queue.lock().ready.is_empty();
+        let has_work = !percpu::current().run_queue().lock().ready.is_empty();
         if has_work {
             schedule(Switch::Yield);
         } else {
@@ -264,7 +264,7 @@ fn tick() {
     wake_expired();
     let cpu = percpu::current();
     let expired = {
-        let mut rq = cpu.run_queue.lock();
+        let mut rq = cpu.run_queue().lock();
         // The idle thread is not preempted: it checks the queue after every interrupt itself.
         if cpu.current_thread() == rq.idle {
             false
@@ -297,7 +297,7 @@ fn schedule(why: Switch) {
     let cur = cpu.current_thread();
     let (old_rsp, new_rsp) = {
         let mut threads = THREADS.lock();
-        let mut rq = cpu.run_queue.lock();
+        let mut rq = cpu.run_queue().lock();
         rq.slice_ticks = 0;
         let next = match rq.ready.pop_front() {
             Some(next) => next,
@@ -325,7 +325,7 @@ fn schedule(why: Switch) {
         let (top, new_rsp) = (n.kstack_top(), n.saved_rsp);
         // `next`'s process outlives this activation: it is only dropped when `next` is reaped.
         vmm::switch_to(n.process.as_deref().map(|p| p.root()));
-        cpu.current.store(next, Ordering::Relaxed);
+        cpu.set_current_thread(next);
         gdt::set_kernel_stack(top);
         cpu.set_kernel_rsp(top);
         (&raw mut thread_mut(&mut threads, cur).saved_rsp, new_rsp)
@@ -344,7 +344,7 @@ fn schedule(why: Switch) {
 /// and its joiner is woken.
 fn finish_switch() {
     let cpu = percpu::current();
-    let exited = cpu.run_queue.lock().exited.take();
+    let exited = cpu.run_queue().lock().exited.take();
     if let Some((id, status)) = exited {
         let mut threads = THREADS.lock();
         let t = thread_mut(&mut threads, id);
@@ -369,7 +369,7 @@ fn wake_expired() {
     }
     let cpu = percpu::current();
     let mut threads = THREADS.lock();
-    let mut rq = cpu.run_queue.lock();
+    let mut rq = cpu.run_queue().lock();
     let mut next = u64::MAX;
     for t in threads.values_mut() {
         match t.wait.deadline {
@@ -390,7 +390,7 @@ fn wake(threads: &mut BTreeMap<ThreadId, Box<Thread>>, cpu: &PerCpu, id: ThreadI
     let t = thread_mut(threads, id);
     debug_assert_eq!(t.state, ThreadState::Blocked);
     t.state = ThreadState::Ready;
-    cpu.run_queue.lock().ready.push_back(id);
+    cpu.run_queue().lock().ready.push_back(id);
 }
 
 /// How [`block_on`] returned.
@@ -534,7 +534,7 @@ fn enqueue_new(t: Box<Thread>) -> ThreadId {
     let cpu = percpu::current();
     let mut threads = THREADS.lock();
     threads.insert(id, t);
-    cpu.run_queue.lock().ready.push_back(id);
+    cpu.run_queue().lock().ready.push_back(id);
     id
 }
 
@@ -658,7 +658,11 @@ fn end(status: ExitStatus) -> ! {
     interrupts::disable();
     let cpu = percpu::current();
     let me = cpu.current_thread();
-    assert_ne!(me, cpu.run_queue.lock().idle, "the idle thread cannot exit");
+    assert_ne!(
+        me,
+        cpu.run_queue().lock().idle,
+        "the idle thread cannot exit"
+    );
     // Exiting from inside a wait: its nodes are on this stack, which the reaper frees, so
     // they leave their lists now.
     let linked = core::mem::take(&mut thread_mut(&mut THREADS.lock(), me).wait).linked;
@@ -682,7 +686,7 @@ pub fn join(id: ThreadId) -> ExitStatus {
         assert_ne!(id, me, "join: a thread cannot join itself");
         assert_ne!(
             id,
-            cpu.run_queue.lock().idle,
+            cpu.run_queue().lock().idle,
             "join: the idle thread never exits"
         );
         let mut threads = THREADS.lock();
@@ -842,22 +846,50 @@ mod tests {
         assert_eq!(pmm::free_frames(), frames);
     });
 
-    fn chatty() {
-        for i in 0..200 {
-            kinfo!(tag: "chatty", "line {i}");
+    /// Lines each chatty thread has logged: `[a, b]`.
+    static CHATTY_LINES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// Logs at least 200 lines as chatty thread `me` (0 or 1), and goes on until the other
+    /// one has logged a line too (bounded by a deadline), so that the two interleave even if
+    /// one would finish its 200 lines within a time slice.
+    fn chatty(me: usize) {
+        let deadline = time::nanos_since_boot() + 10_000_000_000;
+        let name = ["a", "b"][me];
+        let mut i = 0;
+        while i < 200
+            || (CHATTY_LINES[1 - me].load(Ordering::SeqCst) == 0
+                && time::nanos_since_boot() < deadline)
+        {
+            kinfo!(tag: "chatty", "{name} line {i}");
+            CHATTY_LINES[me].fetch_add(1, Ordering::SeqCst);
+            i += 1;
         }
     }
 
     ktest!(logging_under_preemption, {
         // Both threads hold the log lock (interrupts off) for each line and get preempted
         // between lines; a tick while the lock is held must not deadlock.
+        for n in &CHATTY_LINES {
+            n.store(0, Ordering::SeqCst);
+        }
         let start = time::nanos_since_boot();
-        let a = spawn_kernel(chatty, "chatty-a").expect("a thread");
-        let b = spawn_kernel(chatty, "chatty-b").expect("a thread");
-        assert_eq!(join(a), ExitStatus::Exited(0));
-        assert_eq!(join(b), ExitStatus::Exited(0));
+        let log = crate::klog::capture(|| {
+            let a = spawn_kernel(|| chatty(0), "chatty-a").expect("a thread");
+            let b = spawn_kernel(|| chatty(1), "chatty-b").expect("a thread");
+            assert_eq!(join(a), ExitStatus::Exited(0));
+            assert_eq!(join(b), ExitStatus::Exited(0));
+        });
         let secs = (time::nanos_since_boot() - start) / 1_000_000_000;
         assert!(secs < 30, "logging took {secs} s");
+        // The threads interleaved: each logged a line after the other's first one.
+        let lines: Vec<&str> = log.lines().filter(|l| l.starts_with("chatty ")).collect();
+        let first = |who: &str| lines.iter().position(|l| l.starts_with(who));
+        let last = |who: &str| lines.iter().rposition(|l| l.starts_with(who));
+        let (a, b) = ("chatty a ", "chatty b ");
+        assert!(
+            first(a) < last(b) && first(b) < last(a),
+            "the threads did not interleave"
+        );
     });
 
     fn recurse(depth: u64) -> u64 {

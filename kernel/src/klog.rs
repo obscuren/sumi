@@ -232,7 +232,7 @@ pub fn init() {
         if !ok {
             return None;
         }
-        debug_assert!(fb.address as usize % 4 == 0);
+        debug_assert!((fb.address as usize).is_multiple_of(4));
         let stride = (fb.pitch / 4) as usize;
         let height = fb.height as usize;
         // SAFETY: Limine maps `pitch * height` bytes at `address` (writable, in the HHDM) for the
@@ -384,7 +384,7 @@ pub fn panic_print(args: fmt::Arguments) {
     {
         con.color(Color::Ansi(1));
         let _ = con.write_fmt(args);
-        let _ = con.write_str("\n");
+        con.write_str("\n");
     }
 }
 

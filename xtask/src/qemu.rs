@@ -41,6 +41,10 @@ fn base_command(root: &Path) -> Command {
             "512M",
             "-smp",
             "4",
+            // Multi-threaded TCG: the vCPUs run truly in parallel on host threads, so races
+            // between cores can show.
+            "-accel",
+            "tcg,thread=multi",
             "-no-reboot",
         ])
         .args(["-serial", "stdio"])

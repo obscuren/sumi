@@ -1,13 +1,15 @@
-//! Monotonic time since boot, based on the TSC.
+//! Monotonic time since boot, based on the TSC, and the timer ticks.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+
+use crate::arch::x86_64::percpu;
 
 const NANOS_PER_SEC: u128 = 1_000_000_000;
 
-static TICKS: AtomicU64 = AtomicU64::new(0);
-/// The tick hook as a `fn()` address; 0 = none.
-static TICK_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// The tick hook, a `fn()` as a pointer; null = none.
+static TICK_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
+/// The TSC frequency; 0 until [`init`] ran. Published after [`BOOT_TSC`] (see `init`).
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
 
@@ -27,14 +29,16 @@ pub fn init() -> (u64, bool) {
             false,
         ),
     };
-    TSC_HZ.store(hz, Ordering::Relaxed);
     BOOT_TSC.store(rdtsc(), Ordering::Relaxed);
+    // Release, paired with the Acquire in `nanos_since_boot`: whoever sees the frequency sees
+    // the boot TSC too, so no core ever measures from a boot TSC of 0.
+    TSC_HZ.store(hz, Ordering::Release);
     (hz, from_limine)
 }
 
 /// Nanoseconds since [`init`] (0 before it ran).
 pub fn nanos_since_boot() -> u64 {
-    let hz = TSC_HZ.load(Ordering::Relaxed);
+    let hz = TSC_HZ.load(Ordering::Acquire);
     if hz == 0 {
         return 0;
     }
@@ -42,29 +46,31 @@ pub fn nanos_since_boot() -> u64 {
     (ticks as u128 * NANOS_PER_SEC / hz as u128) as u64
 }
 
-/// Timer interrupts since the APIC timer started.
+/// Timer interrupts core 0 has taken since its APIC timer started: "250 Hz since boot". Every
+/// core counts its own (`PerCpu::ticks`). 0 before core 0's per-CPU data exists.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
 pub fn ticks() -> u64 {
-    TICKS.load(Ordering::Relaxed)
+    percpu::get(0).map_or(0, |core0| core0.ticks())
 }
 
 /// Installs the (single) hook run on every timer tick, in interrupt context after EOI.
 /// Replaces any earlier hook. The hook runs with interrupts disabled and may context-switch.
 pub fn on_tick(f: fn()) {
-    TICK_HOOK.store(f as usize, Ordering::Release);
+    TICK_HOOK.store(f as *mut (), Ordering::Release);
 }
 
-/// Called by the timer interrupt handler: counts the tick.
+/// Called by the timer interrupt handler: counts the tick on the running core.
 pub(crate) fn count_tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    percpu::current().count_tick();
 }
 
 /// Called by the timer interrupt handler after EOI: runs the hook, if any.
 pub(crate) fn run_tick_hook() {
-    let addr = TICK_HOOK.load(Ordering::Acquire);
-    if addr != 0 {
-        // SAFETY: the only non-zero values stored are `fn()` pointers (see `on_tick`).
-        let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(addr) };
+    let hook = TICK_HOOK.load(Ordering::Acquire);
+    if !hook.is_null() {
+        // SAFETY: the only non-null values stored are `fn()` pointers (see `on_tick`), and a
+        // `fn()` has the size and representation of a pointer.
+        let f = unsafe { core::mem::transmute::<*mut (), fn()>(hook) };
         f();
     }
 }
@@ -104,5 +110,29 @@ mod tests {
             interrupts::disable();
         }
         assert!(n >= 5, "only {n} timer ticks in 100 ms");
+        // 25 expected at 250 Hz; anything far above means the timer runs too fast.
+        assert!(n <= 5 * 25 + 5, "{n} timer ticks in 100 ms");
+    });
+
+    ktest!(ticks_are_per_core, {
+        use crate::arch::x86_64::percpu;
+        use x86_64::instructions::interrupts;
+        // Counts the ticks of the core the test starts on. (It reads that core's counter even
+        // if the thread moves meanwhile: a fixed core, not "the current one".)
+        let core = interrupts::without_interrupts(percpu::index);
+        let ticks = || percpu::get(core).expect("the core is up").ticks();
+        let t0 = ticks();
+        let start = nanos_since_boot();
+        while nanos_since_boot() - start < 100_000_000 {
+            core::hint::spin_loop();
+        }
+        let n = ticks() - t0;
+        assert!(n >= 5, "core {core}: only {n} timer ticks in 100 ms");
+        // `time::ticks()` is core 0's count.
+        let core0 = percpu::get(0).expect("core 0 is up");
+        let before = core0.ticks();
+        let t = super::ticks();
+        let after = core0.ticks();
+        assert!(before <= t && t <= after, "{before} <= {t} <= {after}");
     });
 }
