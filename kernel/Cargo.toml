@@ -14,6 +14,7 @@ bench = false
 spin = "0.12"
 sumi-style = { path = "../crates/sumi-style" }
 sumi-fbcon = { path = "../crates/sumi-fbcon" }
+sumi-pmm = { path = "../crates/sumi-pmm" }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
 
 [features]

@@ -126,9 +126,14 @@ version = "0.1.0"
 dependencies = [
  "spin",
  "sumi-fbcon",
+ "sumi-pmm",
  "sumi-style",
  "x86_64",
 ]
+
+[[package]]
+name = "sumi-pmm"
+version = "0.1.0"
 
 [[package]]
 name = "sumi-style"

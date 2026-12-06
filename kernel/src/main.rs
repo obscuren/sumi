@@ -6,6 +6,7 @@ mod boot;
 mod klog;
 #[cfg(feature = "ktest")]
 mod ktest;
+mod mm;
 mod panic;
 mod qemu;
 mod sync;
@@ -39,6 +40,7 @@ pub extern "C" fn kmain() -> ! {
         hz / 1_000_000,
         if from_limine { "bootloader" } else { "PIT calibration" }
     );
+    mm::pmm::init();
     #[cfg(feature = "ktest")]
     ktest::run(boot::cmdline());
     #[cfg(not(feature = "ktest"))]

@@ -1,0 +1,110 @@
+//! Kernel physical frame allocator: `sumi-pmm` over the bootloader's usable memory.
+
+use sumi_pmm::{FRAME_SIZE, FrameAllocator, FreeError, Region, bitmap_words_needed};
+use x86_64::PhysAddr;
+
+use crate::boot;
+use crate::klog::kinfo;
+use crate::sync::IrqSpinLock;
+
+/// Upper bound on usable memory-map entries we can track.
+const MAX_REGIONS: usize = 128;
+
+static PMM: IrqSpinLock<Option<FrameAllocator<'static>>> = IrqSpinLock::new(None);
+
+/// Builds the allocator from `USABLE` memory-map entries only; every other type (reserved,
+/// ACPI, bootloader-reclaimable, unknown values) is treated as not usable.
+pub fn init() {
+    let mut regions = [Region { start: 0, len: 0 }; MAX_REGIONS];
+    let mut n = 0;
+    for e in boot::memory_map() {
+        if e.kind == boot::memmap::USABLE {
+            assert!(n < MAX_REGIONS, "pmm: too many usable memory regions");
+            regions[n] = Region {
+                start: e.base,
+                len: e.length,
+            };
+            n += 1;
+        }
+    }
+    let regions = &regions[..n];
+
+    let words = bitmap_words_needed(regions);
+    let bytes = words as u64 * 8;
+    // Place the bitmap in the first usable region that can hold it (frame 0 is never used).
+    let bitmap_phys = regions
+        .iter()
+        .find_map(|r| {
+            let start = r.start.next_multiple_of(FRAME_SIZE).max(FRAME_SIZE);
+            (start.checked_add(bytes)? <= r.start.saturating_add(r.len)).then_some(start)
+        })
+        .expect("pmm: no usable region large enough for the frame bitmap");
+
+    // SAFETY: the range lies inside a USABLE region, so nothing else owns it; the HHDM maps all
+    // physical memory; it is 8-byte aligned (page aligned) and, once `reserve`d below, is never
+    // handed out, so this is the only reference to it for the rest of the kernel's life.
+    let bitmap: &'static mut [u64] = unsafe {
+        core::slice::from_raw_parts_mut((boot::hhdm_offset() + bitmap_phys) as *mut u64, words)
+    };
+    let mut alloc = FrameAllocator::new(regions, bitmap);
+    alloc.reserve(bitmap_phys, bytes);
+    let free = alloc.free_frames();
+    *PMM.lock() = Some(alloc);
+    kinfo!(tag: "pmm", "{} MiB free", (free as u64 * FRAME_SIZE) >> 20);
+}
+
+// The allocation API has no non-test callers until later tasks (paging, heap).
+#[allow(dead_code)]
+fn with<R>(f: impl FnOnce(&mut FrameAllocator<'static>) -> R) -> R {
+    f(PMM.lock().as_mut().expect("pmm: used before init"))
+}
+
+#[allow(dead_code)]
+/// Allocates one 4 KiB physical frame.
+pub fn alloc_frame() -> Option<PhysAddr> {
+    with(|a| a.alloc()).map(PhysAddr::new)
+}
+
+#[allow(dead_code)]
+/// Returns a frame to the allocator. A bad free (double free, foreign address) is a kernel bug.
+pub fn free_frame(frame: PhysAddr) {
+    if let Err(e) = with(|a| a.free(frame.as_u64())) {
+        let why = match e {
+            FreeError::NotAligned => "address is not frame aligned",
+            FreeError::NotManaged => "address is not managed by the allocator",
+            FreeError::NotAllocated => "frame is not allocated (double free?)",
+        };
+        panic!("pmm: free_frame({:#x}): {}", frame.as_u64(), why);
+    }
+}
+
+#[cfg(feature = "ktest")]
+pub fn free_frames() -> usize {
+    with(|a| a.free_frames())
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use super::*;
+    use crate::ktest::ktest;
+
+    ktest!(pmm_alloc_free_roundtrip, {
+        let before = free_frames();
+        let f = alloc_frame().expect("a frame");
+        assert_eq!(free_frames(), before - 1);
+        let p = (boot::hhdm_offset() + f.as_u64()) as *mut u64;
+        // SAFETY: `f` was just allocated so we own it; the HHDM maps it writable.
+        unsafe {
+            p.write_volatile(0xdead_beef_cafe_f00d);
+            assert_eq!(p.read_volatile(), 0xdead_beef_cafe_f00d);
+        }
+        free_frame(f);
+        assert_eq!(free_frames(), before);
+    });
+
+    ktest!(should_panic pmm_double_free_panics, {
+        let f = alloc_frame().expect("a frame");
+        free_frame(f);
+        free_frame(f);
+    });
+}

@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
 # Later tasks append crates/* and user/* members (cargo rejects globs that match nothing).
-members = ["xtask", "kernel", "crates/sumi-style", "crates/sumi-font", "crates/sumi-fbcon"]
+members = ["xtask", "kernel", "crates/sumi-style", "crates/sumi-font", "crates/sumi-fbcon", "crates/sumi-pmm"]
 # Host-buildable members only; the kernel and user programs are built by `cargo xtask`.
-default-members = ["xtask", "crates/sumi-style", "crates/sumi-font", "crates/sumi-fbcon"]
+default-members = ["xtask", "crates/sumi-style", "crates/sumi-font", "crates/sumi-fbcon", "crates/sumi-pmm"]
 
 [workspace.package]
 version = "0.1.0"
