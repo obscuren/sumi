@@ -1,5 +1,8 @@
 //! QEMU `isa-debug-exit` device: lets the kernel end the VM with a status code.
 
+// Only the ktest harness exits QEMU for now; later phases use it for shutdown.
+#![cfg_attr(not(feature = "ktest"), allow(dead_code))]
+
 use x86_64::instructions::port::Port;
 
 const DEBUG_EXIT_PORT: u16 = 0xF4;
