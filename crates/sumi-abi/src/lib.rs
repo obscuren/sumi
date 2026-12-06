@@ -167,7 +167,8 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// [`rights::TRANSFER`]) or `Invalid` (listed twice); then, as they are met, `NoMemory` if the
 /// caller's job has no room for a copy of the image, `NoMemory` if the job has no room for
 /// another process, `Invalid` if the image is not a valid executable, `NoMemory` if the job has
-/// no room for the rest of the child, and `NoMemory` if the caller's handle table is full.
+/// no room for the rest of the child, `Invalid` if the job (or a job above it) has been killed
+/// ([`SYS_JOB_KILL`]), and `NoMemory` if the caller's handle table is full.
 pub const SYS_SPAWN: u64 = 19;
 /// `process_status(h, out: *mut ProcessStatus)`: writes how the process `h` stands to `out`
 /// (a zero-padded image of [`ProcessStatus`]); returns 0. `h` needs [`rights::WAIT`]. Errors:
@@ -187,8 +188,9 @@ pub const SYS_PROCESS_KILL: u64 = 21;
 /// Returns its handle, with [`JOB_RIGHTS`].
 ///
 /// Errors: for `parent` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `limits` is not
-/// readable; `NoMemory` if `parent` has no room for another job, the tree would grow deeper
-/// than [`JOB_DEPTH_MAX`] levels below the root job, or the caller's handle table is full.
+/// readable; `Invalid` if `parent` (or a job above it) has been killed; `NoMemory` if
+/// `parent` has no room for another job, the tree would grow deeper than [`JOB_DEPTH_MAX`]
+/// levels below the root job, or the caller's handle table is full.
 pub const SYS_JOB_CREATE: u64 = 22;
 /// `job_list(h, pids_out: *mut u64, cap)`: writes the pids of the live processes in the job
 /// `h` and every job below it to `pids_out`, at most `cap` of them, and returns how many there
@@ -200,8 +202,10 @@ pub const SYS_JOB_CREATE: u64 = 22;
 /// fit in writable user memory at `pids_out`.
 pub const SYS_JOB_LIST: u64 = 23;
 /// `job_kill(h)`: kills every process in the job `h` and every job below it, as
-/// [`SYS_PROCESS_KILL`] does; `h` needs [`rights::MANAGE`]. Returns 0. A process started
-/// meanwhile may escape. Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`.
+/// [`SYS_PROCESS_KILL`] does, and marks those jobs killed for good: from then on, spawning into
+/// them or creating a job below them fails with `Invalid`. A spawn racing the kill either fails
+/// so or its process is killed, before it ever runs if it had not started. `h` needs
+/// [`rights::MANAGE`]. Returns 0. Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`.
 pub const SYS_JOB_KILL: u64 = 24;
 /// `job_open_process(h, pid)`: returns a handle to the live process `pid` in the job `h` or a
 /// job below it, with [`OPENED_PROCESS_RIGHTS`]: never [`rights::INSPECT`], whoever asks

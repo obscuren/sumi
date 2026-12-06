@@ -561,6 +561,12 @@ impl UserThread {
     pub fn id(&self) -> ThreadId {
         self.thread.as_ref().expect("an unstarted thread").id
     }
+
+    /// Marks it killed before it starts: once started, it ends as
+    /// `Killed { vector: KILL_BY_MANAGE }` without entering ring 3 ([`user_thread_start`]).
+    pub fn kill_before_start(&mut self) {
+        self.thread.as_mut().expect("an unstarted thread").kill = true;
+    }
 }
 
 impl Drop for UserThread {

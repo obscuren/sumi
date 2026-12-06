@@ -269,6 +269,12 @@ fn main() -> i64 {
     check!(31, job_kill(sub) == Ok(()));
     check!(32, ended_killed(a) && ended_killed(b));
     check!(33, job_list(sub, &mut listed) == Ok(0));
+    // A killed job stays killed: nothing more starts in it, and no job is made below it.
+    check!(
+        35,
+        spawn(sub, elf, &[], &[], "late", None).map(|_| ()) == Err(Error::Invalid)
+    );
+    check!(35, job_create(sub, &limits) == Err(Error::Invalid));
     // A job's limits hold for whoever made it.
     let none = JobLimits {
         processes: 0,

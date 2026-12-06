@@ -86,6 +86,8 @@ pub struct Process {
     pub handles: IrqSpinLock<HandleTable>,
     /// Its thread, once made (0 before).
     thread: AtomicU64,
+    /// Whether its thread has started, or was killed before it could (see [`Process::kill`]).
+    start: IrqSpinLock<Start>,
     /// How it ended; `None` while it runs.
     status: IrqSpinLock<Option<ExitStatus>>,
     /// The threads waiting for it to end (`SIG_EXITED`).
@@ -104,6 +106,17 @@ impl fmt::Debug for Process {
             .field("name", &self.name)
             .finish_non_exhaustive()
     }
+}
+
+/// How far a process's thread has come (see [`Process::kill`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    /// Made, not started.
+    Prepared,
+    /// Killed before it started: it will end as soon as it does, without entering user mode.
+    KilledEarly,
+    /// Started: a kill goes to its thread.
+    Started,
 }
 
 /// The address space of a running process, locked (see [`Process::space`]).
@@ -167,6 +180,7 @@ impl Process {
                 space: SpinLock::new(Some(space)),
                 handles: IrqSpinLock::new(handles),
                 thread: AtomicU64::new(0),
+                start: IrqSpinLock::new(Start::Prepared),
                 status: IrqSpinLock::new(None),
                 waiters: WaiterList::new(),
                 live: IrqSpinLock::new(Some([slot, live])),
@@ -219,11 +233,15 @@ impl Process {
     }
 
     /// Kills it: its thread ends as `Killed { vector: KILL_BY_MANAGE }` (see `sched`). Does
-    /// nothing once it has ended.
+    /// nothing once it has ended. A process that has not started yet is marked, and
+    /// [`Prepared::start`] starts it killed: it ends without ever entering user mode. The
+    /// `start` lock makes the two exclusive, so no kill is lost between them.
     pub fn kill(&self) {
-        let thread = self.thread.load(Ordering::Acquire);
-        if thread != 0 {
-            sched::kill_thread(thread);
+        let mut start = self.start.lock();
+        match *start {
+            Start::Prepared => *start = Start::KilledEarly,
+            Start::KilledEarly => {}
+            Start::Started => sched::kill_thread(self.thread.load(Ordering::Acquire)),
         }
     }
 
@@ -366,16 +384,37 @@ impl Prepared {
         &self.process
     }
 
+    /// The commit check of a spawn: `Invalid` if the process's job, or an ancestor, has been
+    /// killed. The process is in its job's list already, so a kill this check misses kills it
+    /// (see `job`'s module docs). On error, dropping `self` releases everything.
+    pub fn check_job(&self) -> Result<(), SpawnError> {
+        if self.process.job.is_killed() {
+            return Err(SpawnError::Invalid);
+        }
+        Ok(())
+    }
+
     /// Starts the process with `handles` (exactly as many as [`prepare`] was told) in its
-    /// bootstrap message, in order. Cannot fail. Returns its pid and the process.
+    /// bootstrap message, in order. Cannot fail. Returns its pid and the process. If it was
+    /// killed meanwhile ([`Process::kill`]), its thread starts killed and ends at once, without
+    /// entering user mode.
     pub fn start(self, handles: impl IntoIterator<Item = (Object, u32)>) -> (u64, Arc<Process>) {
         let Prepared {
             process,
-            thread,
+            mut thread,
             bootstrap,
         } = self;
         bootstrap.send(handles);
-        sched::start(thread, true);
+        {
+            // Under the lock `Process::kill` takes: a kill either finds it unstarted and marks
+            // it, or finds it started and in the scheduler's table.
+            let mut start = process.start.lock();
+            if *start == Start::KilledEarly {
+                thread.kill_before_start();
+            }
+            *start = Start::Started;
+            sched::start(thread, true);
+        }
         (process.pid, process)
     }
 }
@@ -392,6 +431,7 @@ pub fn spawn(
     names: &[u8],
 ) -> Result<(u64, Arc<Process>), SpawnError> {
     let prepared = prepare(job, elf, name, identity, handles.len(), names)?;
+    prepared.check_job()?;
     Ok(prepared.start(handles))
 }
 

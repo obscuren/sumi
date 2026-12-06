@@ -31,12 +31,23 @@
 //! [`JOB_DEPTH_MAX`] levels deep below the root, which bounds every walk down it (and the
 //! chain of drops when a leaf goes).
 //!
-//! Walks down the subtree ([`Job::for_each_process`], [`Job::for_each_pid`]) take a job's list
-//! a few entries at a time ([`BATCH`]) under its lock, and do their work after releasing it:
-//! an object found through a weak entry may be dropped by the walk, and its `Drop` takes the
-//! lock of the list it is in. Entries are taken in increasing order of a key (the pid, or the
-//! child's address), so a walk visits once every entry present throughout, whatever is added or
-//! removed meanwhile.
+//! # Killing
+//!
+//! [`Job::kill`] marks the job and every job below it killed, for good, and kills their
+//! processes. No process starts in a killed subtree afterwards (ruling R22): a spawn registers
+//! its process in its job's list first ([`Job::add_process`], when the process is made) and
+//! checks [`Job::is_killed`] (the job and its ancestors) only at its commit; `kill` sets each
+//! flag under the job's list lock before walking that list. Both sides take the same locks, so
+//! either the check sees the flag and the spawn fails, or the process was in the list before
+//! the walk began, and the walk kills it (before it starts, if need be: see
+//! `Process::kill`). `job_create` does the same: the new job is listed first, then checked.
+//!
+//! Walks down the subtree ([`Job::kill`], [`Job::for_each_pid`], [`Job::find_process`]) take a
+//! job's list a few entries at a time ([`BATCH`]) under its lock, and do their work after
+//! releasing it: an object found through a weak entry may be dropped by the walk, and its
+//! `Drop` takes the lock of the list it is in. Entries are taken in increasing order of a key
+//! (the pid, or the child's address), so a walk visits once every entry present throughout,
+//! whatever is added or removed meanwhile.
 
 use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
@@ -105,6 +116,8 @@ impl fmt::Debug for Job {
 
 /// The processes and child jobs of a job; each entry is paid for by what it names.
 struct Lists {
+    /// Set by [`Job::kill`], never cleared.
+    killed: bool,
     /// The live processes in this job (not in its children), with their pids.
     processes: LinkedList<(u64, Weak<Process>)>,
     children: LinkedList<Weak<Job>>,
@@ -120,6 +133,7 @@ impl Job {
             limits: [limits.kernel_bytes, limits.frames, limits.processes],
             usage: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             lists: IrqSpinLock::new(Lists {
+                killed: false,
                 processes: LinkedList::new(),
                 children: LinkedList::new(),
             }),
@@ -146,9 +160,12 @@ impl Job {
 
     /// A new job below `parent` with `limits` (each counts the new job's whole subtree, on top
     /// of every ancestor's limit). It costs `parent` [`JOB_BYTES`], charged before anything is
-    /// allocated; `NoMemory` if that does not fit, or if `parent` is [`JOB_DEPTH_MAX`] levels
-    /// below the root already.
+    /// allocated. `Invalid` if `parent` or an ancestor has been killed; `NoMemory` if the cost
+    /// does not fit, or if `parent` is [`JOB_DEPTH_MAX`] levels below the root already.
     pub fn new_child(parent: &Arc<Job>, limits: JobLimits) -> Result<Arc<Job>, Error> {
+        if parent.is_killed() {
+            return Err(Error::Invalid);
+        }
         if parent.depth >= JOB_DEPTH_MAX {
             return Err(Error::NoMemory);
         }
@@ -159,7 +176,27 @@ impl Job {
             .lock()
             .children
             .push_back(Arc::downgrade(&child));
+        // Listed first, then checked again (see the module docs): a kill that this check
+        // misses walks `parent`'s children later and marks this one.
+        if parent.is_killed() {
+            // Dropped with no lock held; it leaves the list again and releases its cost.
+            drop(child);
+            return Err(Error::Invalid);
+        }
         Ok(child)
+    }
+
+    /// Whether this job or an ancestor has been killed ([`Job::kill`]). Takes each job's list
+    /// lock in turn, never two at once.
+    pub fn is_killed(&self) -> bool {
+        let mut level = Some(self);
+        while let Some(job) = level {
+            if job.lists.lock().killed {
+                return true;
+            }
+            level = job.parent.as_deref();
+        }
+        false
     }
 
     /// Charges `amount` of `kind` to `job` and every ancestor, or to none of them: `NoMemory`
@@ -242,41 +279,36 @@ impl Job {
         }
     }
 
+    /// Calls `f` with the pid and the entry of each live process in this job (not its
+    /// children), holding no lock (see the module docs).
+    fn for_each_own_entry(&self, f: &mut impl FnMut(u64, &Weak<Process>)) {
+        let mut after = 0;
+        loop {
+            let batch = next_batch(
+                &self.lists.lock().processes,
+                |&(pid, _)| pid,
+                after,
+                |(_, process)| process.clone(),
+            );
+            if batch[0].is_none() {
+                return;
+            }
+            for (pid, process) in batch.iter().flatten() {
+                after = *pid;
+                f(*pid, process);
+            }
+        }
+    }
+
     /// Calls `f` with the pid and the entry of each live process in this job's subtree, holding
     /// no lock (see the module docs).
     fn for_each_entry(self: &Arc<Self>, mut f: impl FnMut(u64, &Weak<Process>)) {
-        self.for_each_job(&mut |job| {
-            let mut after = 0;
-            loop {
-                let batch = next_batch(
-                    &job.lists.lock().processes,
-                    |&(pid, _)| pid,
-                    after,
-                    |(_, process)| process.clone(),
-                );
-                if batch[0].is_none() {
-                    return;
-                }
-                for (pid, process) in batch.iter().flatten() {
-                    after = *pid;
-                    f(*pid, process);
-                }
-            }
-        });
+        self.for_each_job(&mut |job| job.for_each_own_entry(&mut f));
     }
 
     /// Calls `f` with the pid of each live process in this job's subtree, holding no lock.
     pub fn for_each_pid(self: &Arc<Self>, mut f: impl FnMut(u64)) {
         self.for_each_entry(|pid, _| f(pid));
-    }
-
-    /// Calls `f` with each live process in this job's subtree, holding no lock.
-    pub fn for_each_process(self: &Arc<Self>, mut f: impl FnMut(&Arc<Process>)) {
-        self.for_each_entry(|_, process| {
-            if let Some(process) = process.upgrade() {
-                f(&process);
-            }
-        });
     }
 
     /// The live process `pid`, if it is in this job's subtree.
@@ -290,10 +322,19 @@ impl Job {
         found
     }
 
-    /// Kills every process in this job's subtree (see [`Process::kill`]). A process started
-    /// meanwhile may escape.
+    /// Marks this job and every job below it killed, for good, and kills every process in
+    /// them (see [`Process::kill`]). Each job is marked before its processes and children are
+    /// walked, so no process escapes and none starts in the subtree afterwards (see the module
+    /// docs).
     pub fn kill(self: &Arc<Self>) {
-        self.for_each_process(|process| process.kill());
+        self.for_each_job(&mut |job| {
+            job.lists.lock().killed = true;
+            job.for_each_own_entry(&mut |_, process| {
+                if let Some(process) = process.upgrade() {
+                    process.kill();
+                }
+            });
+        });
     }
 
     /// Adds `amount` to the `kind` counter of this job and of every ancestor, or to none.
@@ -616,6 +657,72 @@ mod tests {
         drop(spinners);
         assert_eq!(job.usage().processes, 0);
         drop(below);
+        assert_eq!(job.usage(), ZERO);
+    });
+
+    fn spawn_in(job: &Arc<Job>, elf: &[u8]) -> Result<(u64, Arc<Process>), SpawnError> {
+        process::spawn(job, elf, "x", Identity::ROOT, alloc::vec![], b"")
+    }
+
+    ktest!(job_kill_blocks_new_spawns, {
+        let job = child(&Job::root(), UNLIMITED);
+        let below = child(&job, UNLIMITED);
+        let (before, below_before) = (job.usage(), below.usage());
+        assert!(!job.is_killed());
+        job.kill();
+        assert!(job.is_killed() && below.is_killed());
+        // Into the job, and into a job below it: Invalid, and nothing stays charged.
+        assert_eq!(
+            spawn_in(&job, TEST_EXIT_ZERO_ELF).err(),
+            Some(SpawnError::Invalid)
+        );
+        assert_eq!(
+            spawn_in(&below, TEST_EXIT_ZERO_ELF).err(),
+            Some(SpawnError::Invalid)
+        );
+        assert_eq!(Job::new_child(&job, UNLIMITED).err(), Some(Error::Invalid));
+        assert_eq!(
+            Job::new_child(&below, UNLIMITED).err(),
+            Some(Error::Invalid)
+        );
+        assert_eq!((job.usage(), below.usage()), (before, below_before));
+        assert_eq!(below.usage(), ZERO);
+        assert!(job.pids().is_empty() && below.pids().is_empty());
+        // Its siblings are not affected.
+        let sibling = child(&Job::root(), UNLIMITED);
+        let (_, process) = spawn_in(&sibling, TEST_EXIT_ZERO_ELF).expect("a live job");
+        assert_eq!(process.wait_exit(), ExitStatus::Exited(0));
+    });
+
+    ktest!(kill_between_prepare_and_commit, {
+        let prepare = |job: &Arc<Job>| {
+            process::prepare(job, TEST_EXIT_ZERO_ELF, "x", Identity::ROOT, 0, b"")
+                .expect("exit_zero loads")
+        };
+        // Killed after the process was made, before the commit check: the check fails and
+        // the spawn releases everything.
+        let job = child(&Job::root(), UNLIMITED);
+        let prepared = prepare(&job);
+        let pid = prepared.process().pid;
+        assert_eq!(job.pids(), [pid]);
+        job.kill();
+        assert_eq!(prepared.check_job(), Err(SpawnError::Invalid));
+        drop(prepared);
+        assert_eq!(job.usage(), ZERO);
+        // Killed after the commit check, before the start: the walk found it in its job and
+        // marked it, so it starts killed and never runs (exit_zero would exit with 0).
+        let job = child(&Job::root(), UNLIMITED);
+        let prepared = prepare(&job);
+        assert_eq!(prepared.check_job(), Ok(()));
+        job.kill();
+        let (_, process) = prepared.start([]);
+        assert_eq!(
+            process.wait_exit(),
+            ExitStatus::Killed {
+                vector: sumi_abi::KILL_BY_MANAGE
+            }
+        );
+        drop(process);
         assert_eq!(job.usage(), ZERO);
     });
 

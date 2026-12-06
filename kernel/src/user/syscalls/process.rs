@@ -118,7 +118,10 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     let child = Object::Process(prepared.process().clone());
     let mut table = caller.handles.lock();
     // Under the lock nothing else changes the table, but check again rather than rely on it.
-    let handle = check_listed(&table, list).and_then(|()| table.insert(child, PROCESS_RIGHTS));
+    // Then the commit check: no process starts in a killed job (ruling R22).
+    let handle = check_listed(&table, list)
+        .and_then(|()| prepared.check_job().map_err(Error::from))
+        .and_then(|()| table.insert(child, PROCESS_RIGHTS));
     let handle = match handle {
         Ok(handle) => handle,
         Err(e) => {
