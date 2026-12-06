@@ -5,6 +5,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
+/// Maximum number of non-empty PT_LOAD segments accepted.
+pub const MAX_SEGMENTS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
@@ -26,6 +28,7 @@ pub struct ElfImage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElfError {
     TooShort,
+    TooManySegments,
     BadMagic,
     Not64Bit,
     NotLittleEndian,
@@ -128,6 +131,9 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
         }
         if flags & PF_W != 0 && flags & PF_X != 0 {
             return Err(ElfError::WritableAndExecutable);
+        }
+        if segments.len() >= MAX_SEGMENTS {
+            return Err(ElfError::TooManySegments);
         }
         segments.push(Segment {
             vaddr,
@@ -338,6 +344,71 @@ mod tests {
             ],
         );
         assert_eq!(parse(&b), Err(ElfError::SegmentsOverlap));
+        // No byte overlap, but a shared page.
+        let b = build_elf(
+            0x40_0000,
+            &[
+                load(R | X, 0x40_0000, 0x800, 0, 0),
+                load(R, 0x40_0800, 0x100, 0, 0),
+            ],
+        );
+        assert_eq!(parse(&b), Err(ElfError::SegmentsOverlap));
+    }
+
+    fn many(n: u64) -> Vec<u8> {
+        let segs: Vec<SegSpec> = (0..n)
+            .map(|i| load(R | X, 0x40_0000 + i * 0x1000, 0x1000, 0, 0))
+            .collect();
+        build_elf(0x40_0000, &segs)
+    }
+
+    #[test]
+    fn rejects_too_many_segments() {
+        assert_eq!(
+            parse(&many(MAX_SEGMENTS as u64)).unwrap().segments.len(),
+            16
+        );
+        assert_eq!(
+            parse(&many(MAX_SEGMENTS as u64 + 1)),
+            Err(ElfError::TooManySegments)
+        );
+    }
+
+    #[test]
+    fn accepts_segment_ending_at_user_top() {
+        let b = build_elf(
+            USER_TOP - 0x1000,
+            &[load(R | X, USER_TOP - 0x1000, 0x1000, 0, 0)],
+        );
+        assert_eq!(parse(&b).unwrap().segments.len(), 1);
+    }
+
+    #[test]
+    fn never_panics_on_hostile_header() {
+        let base = valid();
+        let len = base.len() as u64;
+        for v in [u64::MAX, len - 1, len, 0x8000_0000_0000_0000] {
+            let mut b = base.clone();
+            b[32..40].copy_from_slice(&v.to_le_bytes());
+            let _ = parse(&b);
+        }
+        for (off, w) in [(54usize, 2usize), (56, 2)] {
+            let mut b = base.clone();
+            b[off..off + w].copy_from_slice(&0xffffu16.to_le_bytes());
+            let _ = parse(&b);
+        }
+        for field in [8usize, 16, 32, 40] {
+            let mut b = base.clone();
+            b[64 + field..64 + field + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            let _ = parse(&b);
+        }
+        for i in 0..64 + 56 * 2 {
+            for v in [0x00u8, 0xff, 0x80] {
+                let mut b = base.clone();
+                b[i] = v;
+                let _ = parse(&b);
+            }
+        }
     }
 
     #[test]
@@ -351,7 +422,6 @@ mod tests {
         let mut b = valid();
         b[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes());
         assert_eq!(parse(&b), Err(ElfError::EntryNotExecutable));
-        b[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes());
         let mut b2 = valid();
         b2[24..32].copy_from_slice(&0x10_0000u64.to_le_bytes());
         assert_eq!(parse(&b2), Err(ElfError::EntryNotExecutable));
