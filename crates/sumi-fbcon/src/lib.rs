@@ -304,23 +304,26 @@ mod tests {
 
     #[test]
     fn respects_stride() {
-        let w = dims().0;
+        let (w, h) = dims();
         let stride = w + 37;
-        let mut p = buf(stride);
+        let mut p: Vec<u32> = (0..stride * h).map(|i| 0xA5A5_0000 | i as u32).collect();
         let mut c = console(&mut p, stride, FMT);
-        c.write_str("0\n1\n2\n3\n4\n5");
-        for y in 0..dims().1 {
-            assert!(
-                p[y * stride + w..(y + 1) * stride]
-                    .iter()
-                    .all(|&x| x == SENTINEL),
-                "padding on row {y} written"
-            );
-            assert!(
-                p[y * stride..y * stride + MARGIN]
-                    .iter()
-                    .all(|&x| x == SENTINEL)
-            );
+        let (cols, rows) = (c.cols(), c.rows());
+        c.write_str("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n0\n1\n2\n3");
+        // The snapshot is taken from a console freshly built over the same pattern, so the
+        // (cleared) text area is the only region allowed to differ.
+        let mut expect: Vec<u32> = (0..stride * h).map(|i| 0xA5A5_0000 | i as u32).collect();
+        let _ = console(&mut expect, stride, FMT);
+        let text_x = MARGIN..MARGIN + cols * CELL_W;
+        let text_y = MARGIN..MARGIN + rows * CELL_H;
+        for y in 0..h {
+            for x in 0..stride {
+                if text_x.contains(&x) && text_y.contains(&y) {
+                    continue;
+                }
+                let i = y * stride + x;
+                assert_eq!(p[i], expect[i], "pixel ({x},{y}) outside text area changed");
+            }
         }
     }
 
