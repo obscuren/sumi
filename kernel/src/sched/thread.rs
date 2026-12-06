@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::x86_64::context;
 use crate::mm::kstack::{self, KernelStack};
+use crate::object::job::Charge;
 use crate::user::Process;
 
 pub type ThreadId = u64;
@@ -48,6 +49,9 @@ pub struct Thread {
     pub process: Option<Arc<Process>>,
     /// Owned by the thread; freed by the reaper (`join`), never while the thread runs on it.
     kstack: KernelStack,
+    /// For a user thread: `kstack`'s frames, charged to its process's job. Released by the
+    /// reaper once it has freed the stack.
+    pub kstack_charge: Option<Charge>,
 }
 
 impl Thread {
@@ -69,6 +73,7 @@ impl Thread {
             joiner: None,
             process: None,
             kstack,
+            kstack_charge: None,
         }))
     }
 
@@ -76,9 +81,10 @@ impl Thread {
         self.kstack.top().as_u64()
     }
 
-    /// Consumes an exited thread, handing back its kernel stack to free. Its process reference
-    /// is dropped here (freeing the process if this was the last one).
-    pub fn into_kstack(self) -> KernelStack {
+    /// Consumes an exited thread, handing back its kernel stack to free and the charge for it
+    /// (to drop once it is freed). Its process reference is dropped here (freeing the process
+    /// if this was the last one).
+    pub fn into_kstack(self) -> (KernelStack, Option<Charge>) {
         assert!(
             matches!(self.state, ThreadState::Exited(_)),
             "thread {} ({}) reaped while {:?}",
@@ -86,6 +92,6 @@ impl Thread {
             self.name,
             self.state
         );
-        self.kstack
+        (self.kstack, self.kstack_charge)
     }
 }

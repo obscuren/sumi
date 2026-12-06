@@ -63,6 +63,11 @@ impl<T> IrqSpinLock<T> {
         }
     }
 
+    /// The value, through exclusive access to the lock (so no locking is needed).
+    pub fn get_mut(&mut self) -> &mut T {
+        self.inner.get_mut()
+    }
+
     /// Like `lock`, but returns `None` instead of spinning if the lock is held.
     pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
         let irq = IrqOff::new();

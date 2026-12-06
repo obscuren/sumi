@@ -1,6 +1,7 @@
 //! Kernel objects, and the per-process handle tables that name them.
 
 pub mod handle;
+pub mod job;
 
 use sumi_abi::rights;
 

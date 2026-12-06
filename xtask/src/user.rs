@@ -38,6 +38,12 @@ const PROGRAMS: &[Program] = &[
         env: "SUMI_TEST_HANDLE_RULES_ELF",
         test_only: true,
     },
+    Program {
+        package: "testprogs",
+        bin: "exit_zero",
+        env: "SUMI_TEST_EXIT_ZERO_ELF",
+        test_only: true,
+    },
 ];
 
 /// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into

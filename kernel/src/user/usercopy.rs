@@ -101,6 +101,7 @@ mod tests {
     use crate::ktest::ktest;
     use crate::mm::pmm;
     use crate::mm::vmm;
+    use crate::object::job::Job;
 
     const USER_RO: PageTableFlags = PageTableFlags::PRESENT
         .union(PageTableFlags::USER_ACCESSIBLE)
@@ -109,15 +110,15 @@ mod tests {
     /// A user address space with user pages at 0x400000 and 0x401000 (filled with 0x11 and
     /// 0x22), a kernel-only page at 0x403000 and nothing at 0x402000.
     fn test_space() -> AddressSpace {
-        let mut space = AddressSpace::new_user().expect("a PML4 frame");
+        let mut space = AddressSpace::new_user(&Job::root()).expect("a PML4 frame");
         let pages = [(0x40_0000, 0x11, USER_RO), (0x40_1000, 0x22, USER_RO)];
         let kernel_only = (0x40_3000, 0x33, PageTableFlags::PRESENT);
         for (va, fill, flags) in pages.into_iter().chain([kernel_only]) {
-            let frame = pmm::alloc_frame().expect("a frame");
+            let frame = space.map_new(VirtAddr::new(va), flags).expect("map");
             let p = (boot::hhdm_offset() + frame.as_u64()) as *mut u8;
-            // SAFETY: the frame was just allocated; the HHDM maps it.
+            // SAFETY: the frame was just mapped into an inactive address space; the HHDM
+            // maps it.
             unsafe { core::ptr::write_bytes(p, fill, PAGE_SIZE as usize) };
-            space.map(VirtAddr::new(va), frame, flags).expect("map");
         }
         space
     }
@@ -199,10 +200,9 @@ mod tests {
     });
 
     ktest!(should_panic(expected = "error code 0x1, cr2 0x400000") smap_blocks_kernel_access_to_user_memory, {
-        let mut space = AddressSpace::new_user().expect("a PML4 frame");
-        let frame = pmm::alloc_frame().expect("a frame");
+        let mut space = AddressSpace::new_user(&Job::root()).expect("a PML4 frame");
         let va = VirtAddr::new(0x40_0000);
-        space.map(va, frame, USER_RO).expect("map");
+        space.map_new(va, USER_RO).expect("map");
         // No preemption: a switch back to this (kernel) thread would reactivate the kernel
         // address space, and the read would then fault as not-present instead.
         interrupts::disable();

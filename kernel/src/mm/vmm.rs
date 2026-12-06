@@ -6,7 +6,12 @@
 //! A user address space owns its lower half: the page tables there and every frame mapped
 //! there are freed when it is dropped. The shared kernel half is never touched by a user
 //! address space (`map` refuses addresses at or above `USER_TOP`).
+//!
+//! A user address space belongs to a job: its page tables (the PML4 included) and the pages
+//! allocated by [`AddressSpace::map_new`] are charged to that job as `Frames`, each before it
+//! is allocated, and released when the address space is dropped.
 
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use x86_64::registers::control::{Cr3, Cr3Flags};
@@ -22,6 +27,7 @@ use sumi_elf::USER_TOP;
 use crate::boot;
 use crate::klog::kok;
 use crate::mm::pmm;
+use crate::object::job::{Charge, ChargeKind, Job};
 use crate::sync::IrqSpinLock;
 
 const PAGE_SIZE: u64 = 4096;
@@ -37,7 +43,8 @@ const ENTRY_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 pub enum MapError {
     /// The page already has a mapping.
     AlreadyMapped,
-    /// No physical frame was available for an intermediate page table.
+    /// No physical frame was available (for the page, or an intermediate page table), or the
+    /// job's frame limit was reached.
     OutOfFrames,
     /// A huge page covers the address, so it cannot be mapped at 4 KiB granularity.
     HugePage,
@@ -60,18 +67,30 @@ pub enum UnmapError {
 /// One virtual address space, identified by its PML4 frame.
 pub struct AddressSpace {
     pml4: PhysFrame,
-    /// A user address space (from [`AddressSpace::new_user`]): maps only below `USER_TOP` and
-    /// frees its lower half on drop. The kernel address space is never dropped.
-    user: bool,
+    /// `Some` for a user address space (from [`AddressSpace::new_user`]), which maps only below
+    /// `USER_TOP` and frees its lower half on drop: the frames charged to its job (its page
+    /// tables and the pages from `map_new`). `None` for the kernel address space, which is
+    /// never dropped.
+    frames: Option<Charge>,
 }
 
-/// Hands out page-table frames from the physical frame allocator.
-struct PmmFrames;
+/// Hands out page-table frames from the physical frame allocator, each charged first to
+/// `charge` (if any).
+struct PmmFrames<'a>(Option<&'a mut Charge>);
 
 // SAFETY: `pmm::alloc_frame` returns frames that are unused and owned by the caller.
-unsafe impl FrameAllocator<Size4KiB> for PmmFrames {
+unsafe impl FrameAllocator<Size4KiB> for PmmFrames<'_> {
     fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
-        pmm::alloc_frame().map(PhysFrame::containing_address)
+        if let Some(charge) = self.0.as_deref_mut() {
+            charge.grow(1).ok()?;
+        }
+        let frame = pmm::alloc_frame();
+        if frame.is_none()
+            && let Some(charge) = self.0.as_deref_mut()
+        {
+            charge.shrink(1);
+        }
+        frame.map(PhysFrame::containing_address)
     }
 }
 
@@ -127,7 +146,7 @@ pub fn init() {
             );
         }
     }
-    let space = AddressSpace { pml4, user: false };
+    let space = AddressSpace { pml4, frames: None };
     space.activate();
     KERNEL_PML4.store(pml4.start_address().as_u64(), Ordering::Relaxed);
     KERNEL.call_once(|| IrqSpinLock::new(space));
@@ -156,9 +175,11 @@ pub fn switch_to(space: Option<&AddressSpace>) {
 }
 
 impl AddressSpace {
-    /// A fresh user address space: empty lower half, kernel half shared with the kernel.
-    /// `None` if there is no free frame for its PML4.
-    pub fn new_user() -> Option<AddressSpace> {
+    /// A fresh user address space of `job`: empty lower half, kernel half shared with the
+    /// kernel. `None` if there is no free frame for its PML4, or the job has no room for it.
+    pub fn new_user(job: &Arc<Job>) -> Option<AddressSpace> {
+        let charge = Job::charge(job, ChargeKind::Frames, 1).ok()?;
+        // On `None` the charge is dropped, released.
         let pml4 = try_alloc_table()?;
         let kernel = kernel().lock();
         // SAFETY: `pml4` is freshly allocated (no other reference); the kernel PML4 is only
@@ -172,27 +193,61 @@ impl AddressSpace {
         for i in 256..512 {
             new[i] = k[i].clone();
         }
-        Some(AddressSpace { pml4, user: true })
+        Some(AddressSpace {
+            pml4,
+            frames: Some(charge),
+        })
     }
 
-    fn mapper(&mut self) -> OffsetPageTable<'_> {
-        // SAFETY: `pml4` is a valid PML4 frame owned by this address space and `&mut self`
-        // makes this the only live reference to it; the HHDM maps all physical memory at
-        // `hhdm_offset`.
+    fn is_user(&self) -> bool {
+        self.frames.is_some()
+    }
+
+    /// The page tables under `pml4`, the PML4 frame of an address space; the exclusive borrow
+    /// of that field stands for exclusive access to the address space.
+    fn mapper(pml4: &mut PhysFrame) -> OffsetPageTable<'_> {
+        // SAFETY: `pml4` is a valid PML4 frame owned by its address space, and the `&mut`
+        // borrow of that address space's field makes this the only live reference to it; the
+        // HHDM maps all physical memory at `hhdm_offset`.
         unsafe {
             OffsetPageTable::new(
-                &mut *table_ptr(self.pml4.start_address()),
+                &mut *table_ptr(pml4.start_address()),
                 VirtAddr::new(boot::hhdm_offset()),
             )
         }
+    }
+
+    /// Maps a new zeroed page at `virt` (user address spaces only) and returns its frame,
+    /// which the address space owns. The page and any page table it needs are charged to the
+    /// job first. On error nothing stays allocated or charged.
+    pub fn map_new(&mut self, virt: VirtAddr, flags: PageTableFlags) -> Result<PhysAddr, MapError> {
+        let Some(charge) = self.frames.as_mut() else {
+            panic!("vmm: map_new in the kernel address space");
+        };
+        charge.grow(1).map_err(|_| MapError::OutOfFrames)?;
+        let Some(frame) = pmm::alloc_frame() else {
+            charge.shrink(1);
+            return Err(MapError::OutOfFrames);
+        };
+        // SAFETY: the frame was just allocated, so nothing else references it; the HHDM maps it.
+        unsafe {
+            core::ptr::write_bytes((boot::hhdm_offset() + frame.as_u64()) as *mut u8, 0, 4096)
+        };
+        self.map(virt, frame, flags).inspect_err(|_| {
+            pmm::free_frame(frame);
+            if let Some(charge) = self.frames.as_mut() {
+                charge.shrink(1);
+            }
+        })?;
+        Ok(frame)
     }
 
     /// Maps the 4 KiB page at `virt` to the frame at `phys`. Intermediate tables are created as
     /// needed and become user accessible when `flags` contains `USER_ACCESSIBLE`.
     ///
     /// In a user address space `virt` must lie below `USER_TOP`, and the frame becomes owned by
-    /// the address space (freed when it is dropped). Fails with `Unaligned` if `virt` or `phys`
-    /// is not page aligned.
+    /// the address space (freed when it is dropped); new page tables are charged to its job.
+    /// Fails with `Unaligned` if `virt` or `phys` is not page aligned.
     pub fn map(
         &mut self,
         virt: VirtAddr,
@@ -201,7 +256,7 @@ impl AddressSpace {
     ) -> Result<(), MapError> {
         let page = Page::<Size4KiB>::from_start_address(virt).map_err(|_| MapError::Unaligned)?;
         let frame = PhysFrame::from_start_address(phys).map_err(|_| MapError::Unaligned)?;
-        if self.user && virt.as_u64() >= USER_TOP {
+        if self.is_user() && virt.as_u64() >= USER_TOP {
             return Err(MapError::NotUserAddress);
         }
         let parent = PageTableFlags::PRESENT
@@ -210,8 +265,13 @@ impl AddressSpace {
         // SAFETY: the caller owns `phys` (or it is MMIO) and `virt` is not in use by Rust code
         // that assumes another backing; the mapper rejects already-mapped pages.
         let res = unsafe {
-            self.mapper()
-                .map_to_with_table_flags(page, frame, flags, parent, &mut PmmFrames)
+            Self::mapper(&mut self.pml4).map_to_with_table_flags(
+                page,
+                frame,
+                flags,
+                parent,
+                &mut PmmFrames(self.frames.as_mut()),
+            )
         };
         match res {
             Ok(flush) => {
@@ -226,13 +286,14 @@ impl AddressSpace {
 
     /// Removes the 4 KiB mapping at `virt`, flushes its TLB entry and returns the frame it
     /// mapped (the caller decides whether to free it). A user address space never unmaps at or
-    /// above `USER_TOP`: that is the shared kernel half.
+    /// above `USER_TOP`: that is the shared kernel half. A user address space keeps the
+    /// frame's charge until it is dropped.
     pub fn unmap(&mut self, virt: VirtAddr) -> Result<PhysAddr, UnmapError> {
         let page = Page::<Size4KiB>::from_start_address(virt).map_err(|_| UnmapError::Unaligned)?;
-        if self.user && virt.as_u64() >= USER_TOP {
+        if self.is_user() && virt.as_u64() >= USER_TOP {
             return Err(UnmapError::NotMapped);
         }
-        match self.mapper().unmap(page) {
+        match Self::mapper(&mut self.pml4).unmap(page) {
             Ok((frame, flush)) => {
                 flush.flush();
                 Ok(frame.start_address())
@@ -303,9 +364,13 @@ impl AddressSpace {
 
 impl Drop for AddressSpace {
     /// Frees the lower half — every mapped frame and every page table below `USER_TOP` — and
-    /// the PML4. The shared kernel half (PML4 entries 256–511) is left alone.
+    /// the PML4. The shared kernel half (PML4 entries 256–511) is left alone. The frames'
+    /// charge is released right after (when the field is dropped).
     fn drop(&mut self) {
-        assert!(self.user, "vmm: the kernel address space is never dropped");
+        assert!(
+            self.is_user(),
+            "vmm: the kernel address space is never dropped"
+        );
         assert!(!self.is_active(), "vmm: dropping the active address space");
         let pml4 = self.pml4.start_address();
         free_lower_tables(pml4, 4, 0..256);
@@ -368,6 +433,7 @@ mod tests {
     use crate::boot;
     use crate::ktest::ktest;
     use crate::mm::pmm;
+    use sumi_abi::JobLimits;
 
     ktest!(map_translate_unmap, {
         let va = VirtAddr::new(0xFFFF_C000_0000_0000);
@@ -406,7 +472,7 @@ mod tests {
     });
 
     ktest!(user_space_maps_only_below_user_top, {
-        let mut user = AddressSpace::new_user().expect("a PML4 frame");
+        let mut user = AddressSpace::new_user(&Job::root()).expect("a PML4 frame");
         let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         let frame = pmm::alloc_frame().expect("a frame");
         // USER_TOP itself is not canonical; the kernel half starts at 0xFFFF_8000_0000_0000.
@@ -416,8 +482,14 @@ mod tests {
                 Err(MapError::NotUserAddress)
             );
         }
-        // Below USER_TOP the frame is taken over (and freed with the address space).
-        user.map(VirtAddr::new(USER_TOP - 0x1000), frame, flags)
+        pmm::free_frame(frame);
+        assert_eq!(
+            user.map_new(VirtAddr::new(0xFFFF_8000_0000_0000), flags),
+            Err(MapError::NotUserAddress)
+        );
+        // Below USER_TOP the new frame is the address space's (freed with it).
+        let frame = user
+            .map_new(VirtAddr::new(USER_TOP - 0x1000), flags)
             .expect("map below USER_TOP");
         assert_eq!(
             user.translate(VirtAddr::new(USER_TOP - 0x1000))
@@ -426,8 +498,44 @@ mod tests {
         );
     });
 
+    ktest!(user_space_frames_are_charged, {
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let free = pmm::free_frames();
+        let mut user = AddressSpace::new_user(&job).expect("a PML4 frame");
+        assert_eq!(job.usage().frames, 1);
+        // The page, and a PDPT, a PD and a PT for it.
+        user.map_new(VirtAddr::new(0x40_0000), flags).unwrap();
+        assert_eq!(job.usage().frames, 5);
+        assert_eq!(pmm::free_frames(), free - 5);
+        drop(user);
+        assert_eq!(job.usage().frames, 0);
+        assert_eq!(pmm::free_frames(), free);
+        // At the limit: the failed map leaves nothing allocated or charged, whichever frame
+        // (the page or one of its tables) did not fit.
+        for limit in 1..5 {
+            let tight = Job::new_child(
+                &Job::root(),
+                JobLimits {
+                    frames: limit,
+                    ..JobLimits::UNLIMITED
+                },
+            )
+            .unwrap();
+            let mut user = AddressSpace::new_user(&tight).expect("a PML4 frame");
+            assert_eq!(
+                user.map_new(VirtAddr::new(0x40_0000), flags),
+                Err(MapError::OutOfFrames)
+            );
+            assert_eq!(user.translate(VirtAddr::new(0x40_0000)), None);
+            drop(user);
+            assert_eq!(tight.usage().frames, 0);
+            assert_eq!(pmm::free_frames(), free, "limit {limit}");
+        }
+    });
+
     ktest!(map_rejects_unaligned, {
-        let mut user = AddressSpace::new_user().expect("a PML4 frame");
+        let mut user = AddressSpace::new_user(&Job::root()).expect("a PML4 frame");
         let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         let frame = pmm::alloc_frame().expect("a frame");
         assert_eq!(
@@ -455,7 +563,7 @@ mod tests {
     });
 
     ktest!(user_space_shares_kernel_half, {
-        let user = AddressSpace::new_user().expect("a PML4 frame");
+        let user = AddressSpace::new_user(&Job::root()).expect("a PML4 frame");
         let k = kernel().lock();
         for i in 0..256 {
             assert!(user.table()[i].is_unused(), "lower half must be empty");

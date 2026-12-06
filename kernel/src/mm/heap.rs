@@ -11,7 +11,7 @@ use crate::klog::kok;
 use crate::mm::{pmm, vmm};
 
 pub const HEAP_START: u64 = 0xFFFF_E000_0000_0000;
-pub const HEAP_SIZE: u64 = 16 << 20;
+pub const HEAP_SIZE: u64 = 64 << 20;
 
 /// `LockedHeap`'s spin lock does not disable interrupts, so an interrupt handler allocating
 /// while the interrupted code holds the heap lock would deadlock. This wrapper runs every

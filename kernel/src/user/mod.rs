@@ -5,8 +5,15 @@ pub mod loader;
 pub mod syscalls;
 pub mod usercopy;
 
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use sumi_abi::Error;
+
 use crate::mm::vmm::AddressSpace;
 use crate::object::handle::HandleTable;
+use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES};
+use crate::sched;
 use crate::sync::IrqSpinLock;
 
 /// The first userspace program (`user/init`), built by `cargo xtask` and embedded here.
@@ -25,21 +32,76 @@ pub static TEST_BAD_PTR_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_BAD_PTR_ELF"
 #[cfg(feature = "ktest")]
 pub static TEST_HANDLE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HANDLE_RULES_ELF"));
 
-/// A user process: an address space and a name. Its threads each hold an `Arc` to it, dropped
-/// only when the thread is reaped (after it has exited and been switched out), so the address
-/// space is freed only once no CR3 refers to it.
+/// Test fixture (`user/testprogs`): exits with 0 at once.
+#[cfg(feature = "ktest")]
+pub static TEST_EXIT_ZERO_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_EXIT_ZERO_ELF"));
+
+/// The next process id; ids start at 1 and are never reused during a boot.
+static NEXT_PID: AtomicU64 = AtomicU64::new(1);
+
+/// A fresh process id, never handed out before.
+pub fn next_pid() -> u64 {
+    NEXT_PID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Kernel heap a process takes besides its handle table: the `Process` in its `Arc`, its entry
+/// in its job's list, and its (single) thread.
+const PROCESS_BYTES: u64 = (size_of::<Process>() + 2 * size_of::<usize>()) as u64
+    + PID_ENTRY_BYTES
+    + sched::USER_THREAD_BYTES;
+
+/// A user process: an address space, a handle table and a name, in a job. Its threads each
+/// hold an `Arc` to it, dropped only when the thread is reaped (after it has exited and been
+/// switched out), so the address space is freed only once no CR3 refers to it.
 pub struct Process {
+    /// Unique for the whole boot.
+    pub pid: u64,
+    /// Everything the process uses is charged to this job (and its ancestors).
+    pub job: Arc<Job>,
     /// Tags the process's `debug_write` output; also its threads' name.
     pub name: &'static str,
     pub space: AddressSpace,
     /// What the process can refer to; every system call that acts on an object names it here.
     pub handles: IrqSpinLock<HandleTable>,
+    /// The process itself (`Processes`) and its [`PROCESS_BYTES`] (`KernelBytes`).
+    _charges: [Charge; 2],
+}
+
+impl Process {
+    /// A process of `job` with a new pid, from an address space and a handle table charged to
+    /// that job; the process itself is charged before it is allocated. `NoMemory` if the job
+    /// has no room for it.
+    pub fn new(
+        job: &Arc<Job>,
+        name: &'static str,
+        space: AddressSpace,
+        handles: HandleTable,
+    ) -> Result<Arc<Process>, Error> {
+        let charges = [
+            Job::charge(job, ChargeKind::Processes, 1)?,
+            Job::charge(job, ChargeKind::KernelBytes, PROCESS_BYTES)?,
+        ];
+        let pid = next_pid();
+        job.add_process(pid);
+        Ok(Arc::new(Process {
+            pid,
+            job: job.clone(),
+            name,
+            space,
+            handles: IrqSpinLock::new(handles),
+            _charges: charges,
+        }))
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.job.remove_process(self.pid);
+    }
 }
 
 #[cfg(feature = "ktest")]
 mod tests {
-    use alloc::sync::Arc;
-
     use sumi_abi::{SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD};
     use x86_64::structures::paging::PageTableFlags;
     use x86_64::{PhysAddr, VirtAddr};
@@ -300,7 +362,7 @@ mod tests {
         unsafe { core::slice::from_raw_parts(start, end.offset_from(start) as usize) }
     }
 
-    /// Maps a fresh frame holding `contents` (zero-filled after it) at `va`; returns the frame.
+    /// Maps a new page holding `contents` (zero-filled after it) at `va`; returns its frame.
     fn map_page(
         space: &mut AddressSpace,
         va: u64,
@@ -308,15 +370,11 @@ mod tests {
         flags: PageTableFlags,
     ) -> PhysAddr {
         assert!(contents.len() <= 4096);
-        let frame = pmm::alloc_frame().expect("a frame");
+        let frame = space.map_new(VirtAddr::new(va), flags).expect("map");
         let dst = (boot::hhdm_offset() + frame.as_u64()) as *mut u8;
-        // SAFETY: the frame was just allocated (we own it) and the HHDM maps all 4096 bytes;
-        // `contents` is kernel memory distinct from it.
-        unsafe {
-            core::ptr::write_bytes(dst, 0, 4096);
-            core::ptr::copy_nonoverlapping(contents.as_ptr(), dst, contents.len());
-        }
-        space.map(VirtAddr::new(va), frame, flags).expect("map");
+        // SAFETY: the frame was just mapped into `space`, which no thread runs in yet; the
+        // HHDM maps all 4096 bytes; `contents` is kernel memory distinct from it.
+        unsafe { core::ptr::copy_nonoverlapping(contents.as_ptr(), dst, contents.len()) };
         frame
     }
 
@@ -324,24 +382,17 @@ mod tests {
     /// starts with `data` and a one-page stack below STACK_TOP; returns the thread and FLAG's
     /// frame (which the kernel may write through the HHDM).
     fn spawn_code(code: &[u8], data: &[u8]) -> (sched::ThreadId, PhysAddr) {
-        let mut space = AddressSpace::new_user().expect("a PML4 frame");
+        let job = Job::root();
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
         let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         let nx = PageTableFlags::NO_EXECUTE;
         map_page(&mut space, CODE, code, user);
         let flag = map_page(&mut space, FLAG, data, user | nx);
         let rw = user | nx | PageTableFlags::WRITABLE;
         map_page(&mut space, STACK_TOP - 0x1000, &[], rw);
-        let mut handles = HandleTable::new();
-        for (object, rights) in debug_log_initial() {
-            handles
-                .insert(object, rights)
-                .expect("room for the log handle");
-        }
-        let process = Arc::new(Process {
-            name: "asm-test",
-            space,
-            handles: IrqSpinLock::new(handles),
-        });
+        let handles =
+            HandleTable::with_initial(&job, &debug_log_initial()).expect("room for the log handle");
+        let process = Process::new(&job, "asm-test", space, handles).expect("room for a process");
         (
             sched::spawn_user(process, CODE, STACK_TOP).expect("a thread"),
             flag,
@@ -367,8 +418,13 @@ mod tests {
     ktest!(user_null_deref_is_killed, {
         let mut code = None;
         let log = crate::klog::capture(|| {
-            let id = spawn_user(TEST_FAULT_NULL_ELF, "fault_null", &debug_log_initial())
-                .expect("fault_null loads");
+            let id = spawn_user(
+                &Job::root(),
+                TEST_FAULT_NULL_ELF,
+                "fault_null",
+                &debug_log_initial(),
+            )
+            .expect("fault_null loads");
             code = Some(sched::join(id));
         });
         assert_eq!(code, Some(Killed { vector: 14 }), "killed by #PF");
@@ -378,7 +434,8 @@ mod tests {
             "captured log:\n{log}"
         );
         // The kernel is still in a consistent state: a new process runs to completion.
-        let init = spawn_user(INIT_ELF, "init", &debug_log_initial()).expect("init loads");
+        let init =
+            spawn_user(&Job::root(), INIT_ELF, "init", &debug_log_initial()).expect("init loads");
         assert_eq!(sched::join(init), Exited(0));
     });
 
@@ -386,7 +443,13 @@ mod tests {
         // Warm up (see `loader::tests::user_process_frees_its_memory`).
         let fault_null = || {
             sched::join(
-                spawn_user(TEST_FAULT_NULL_ELF, "fault_null", &debug_log_initial()).unwrap(),
+                spawn_user(
+                    &Job::root(),
+                    TEST_FAULT_NULL_ELF,
+                    "fault_null",
+                    &debug_log_initial(),
+                )
+                .unwrap(),
             )
         };
         assert_eq!(fault_null(), Killed { vector: 14 });
@@ -441,14 +504,24 @@ mod tests {
         );
         let (id, _) = spawn_code(code, &[]);
         assert_eq!(sched::join(id), Exited(-142));
-        let id = spawn_user(TEST_FAULT_NULL_ELF, "fault_null", &debug_log_initial())
-            .expect("fault_null loads");
+        let id = spawn_user(
+            &Job::root(),
+            TEST_FAULT_NULL_ELF,
+            "fault_null",
+            &debug_log_initial(),
+        )
+        .expect("fault_null loads");
         assert_eq!(sched::join(id), Killed { vector: 14 });
     });
 
     ktest!(hostile_pointers_rejected, {
-        let id =
-            spawn_user(TEST_BAD_PTR_ELF, "bad_ptr", &debug_log_initial()).expect("bad_ptr loads");
+        let id = spawn_user(
+            &Job::root(),
+            TEST_BAD_PTR_ELF,
+            "bad_ptr",
+            &debug_log_initial(),
+        )
+        .expect("bad_ptr loads");
         assert_eq!(
             sched::join(id),
             Exited(0),
@@ -458,6 +531,7 @@ mod tests {
 
     ktest!(handle_rules_hold, {
         let id = spawn_user(
+            &Job::root(),
             TEST_HANDLE_RULES_ELF,
             "handle_rules",
             &crate::object::debug_log_initial(),

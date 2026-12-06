@@ -56,17 +56,16 @@ mod tests {
 
     use crate::boot;
     use crate::ktest::ktest;
-    use crate::mm::pmm;
     use crate::mm::vmm::{self, AddressSpace};
+    use crate::object::job::Job;
 
     ktest!(should_panic(expected = "error code 0x11, cr2 0x400000") smep_blocks_kernel_exec_of_user_page, {
-        let mut space = AddressSpace::new_user().expect("a PML4 frame");
-        let frame = pmm::alloc_frame().expect("a frame");
-        // SAFETY: the frame was just allocated; the HHDM maps it.
-        unsafe { ((boot::hhdm_offset() + frame.as_u64()) as *mut u8).write_volatile(0xc3) }; // ret
+        let mut space = AddressSpace::new_user(&Job::root()).expect("a PML4 frame");
         let va = VirtAddr::new(0x40_0000);
         let user_exec = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-        space.map(va, frame, user_exec).expect("map");
+        let frame = space.map_new(va, user_exec).expect("map");
+        // SAFETY: the frame was just mapped into an inactive address space; the HHDM maps it.
+        unsafe { ((boot::hhdm_offset() + frame.as_u64()) as *mut u8).write_volatile(0xc3) }; // ret
         // No preemption while the user address space is active (see the SMAP test in
         // `user::usercopy`).
         interrupts::disable();

@@ -117,6 +117,28 @@ pub struct ProcessStatus {
     pub vector: u32,
 }
 
+/// Resource limits of a job, or (as reported by the kernel) its usage. Each counts the job and
+/// every job below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct JobLimits {
+    /// Kernel heap memory, in bytes.
+    pub kernel_bytes: u64,
+    /// Physical 4 KiB frames.
+    pub frames: u64,
+    /// Processes.
+    pub processes: u64,
+}
+
+impl JobLimits {
+    /// No limit beyond the parent's (`u64::MAX` in every field).
+    pub const UNLIMITED: JobLimits = JobLimits {
+        kernel_bytes: u64::MAX,
+        frames: u64::MAX,
+        processes: u64::MAX,
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i64)]
 pub enum Error {
@@ -257,6 +279,29 @@ mod tests {
         assert_eq!(
             Handle::new(4095, Handle::GENERATION_MAX).unwrap().0,
             0xffff_f000
+        );
+    }
+
+    #[test]
+    fn job_limits_layout_is_stable() {
+        assert_eq!(core::mem::size_of::<JobLimits>(), 24);
+        assert_eq!(core::mem::align_of::<JobLimits>(), 8);
+        let JobLimits {
+            kernel_bytes,
+            frames,
+            processes,
+        } = JobLimits::UNLIMITED;
+        assert_eq!(
+            (kernel_bytes, frames, processes),
+            (u64::MAX, u64::MAX, u64::MAX)
+        );
+        assert_eq!(
+            JobLimits::default(),
+            JobLimits {
+                kernel_bytes: 0,
+                frames: 0,
+                processes: 0
+            }
         );
     }
 

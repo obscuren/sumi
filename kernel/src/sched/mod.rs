@@ -59,6 +59,7 @@ use crate::arch::x86_64::percpu::{self, PerCpu};
 use crate::arch::x86_64::{context, gdt, syscall};
 use crate::klog::kok;
 use crate::mm::{kstack, vmm};
+use crate::object::job::{ChargeKind, Job};
 use crate::sync::{IrqOff, IrqSpinLock};
 use crate::time;
 use crate::user::Process;
@@ -67,6 +68,18 @@ pub use thread::{ExitStatus, ThreadId, ThreadState};
 
 /// Time slice in timer ticks (8 ms at 250 Hz).
 pub const SLICE_TICKS: u32 = 2;
+
+/// Kernel heap a user thread takes besides its kernel stack: the thread and its entry record,
+/// plus an estimate of its share of a [`THREADS`] tree node and of its CPU's run queue.
+/// Charged to its process's job as part of the process.
+pub const USER_THREAD_BYTES: u64 =
+    (size_of::<Thread>() + size_of::<UserEntry>()) as u64 + THREAD_TABLE_SHARE;
+/// A B-tree node holds up to 11 threads and at least 5 (but for the root); 96 bytes per thread
+/// covers a node's ~200 bytes, the tree's inner nodes and a run-queue slot.
+const THREAD_TABLE_SHARE: u64 = 96;
+
+/// Frames of a kernel stack, charged to the job of a user thread's process.
+const KSTACK_FRAMES: u64 = kstack::STACK_SIZE / 4096;
 
 /// Every thread that has not been reaped, by id. Boxed so a thread's `saved_rsp` stays put
 /// while `context::switch` writes it outside the lock.
@@ -298,9 +311,15 @@ struct UserEntry {
 }
 
 /// Creates a thread that runs in `process`, entering ring 3 at `rip` with stack pointer `rsp`,
-/// and queues it on this CPU. The thread stays in the table until someone [`join`]s it. `None`
-/// if there is no memory for its stack; `process` is then dropped, freeing its address space.
+/// and queues it on this CPU. The thread stays in the table until someone [`join`]s it. Its
+/// kernel stack is charged to the process's job first (its heap is part of the process's
+/// charge). `None` if there is no memory or no room in the job for its stack; `process` is
+/// then dropped, freeing its address space.
+///
+/// The kernel's own page tables for the kernel-stack window are not charged: they are shared,
+/// never freed, and bounded by the number of stacks in use at once.
 pub fn spawn_user(process: Arc<Process>, rip: u64, rsp: u64) -> Option<ThreadId> {
+    let charge = Job::charge(&process.job, ChargeKind::Frames, KSTACK_FRAMES).ok()?;
     let entry = Box::into_raw(Box::new(UserEntry { rip, rsp }));
     let Some(mut t) = Thread::new(process.name, user_thread_start, entry as usize) else {
         // SAFETY: `entry` came from `Box::into_raw` just above and no thread will run it.
@@ -308,6 +327,7 @@ pub fn spawn_user(process: Arc<Process>, rip: u64, rsp: u64) -> Option<ThreadId>
         return None;
     };
     t.process = Some(process);
+    t.kstack_charge = Some(charge);
     Some(enqueue_new(t))
 }
 
@@ -379,7 +399,9 @@ pub fn join(id: ThreadId) -> ExitStatus {
             drop(irq);
             // It is off its stack for good (see `finish_switch`), so the stack can go; and it
             // was switched out, so no CR3 refers to its address space any more.
-            kstack::free(reaped.into_kstack());
+            let (stack, charge) = reaped.into_kstack();
+            kstack::free(stack);
+            drop(charge);
             return status;
         }
         match target.joiner {
