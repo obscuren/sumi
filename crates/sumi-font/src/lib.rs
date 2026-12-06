@@ -6,12 +6,18 @@ extern crate std;
 
 include!(concat!(env!("OUT_DIR"), "/glyphs.rs"));
 
-/// Alpha bitmap (`CELL_W * CELL_H`, row-major) for `c`. Covers U+0020..=U+007E and U+FFFD;
-/// anything else yields the U+FFFD glyph.
+/// Number of printable ASCII glyphs (U+0020..=U+007E) at the start of the atlas.
+const ASCII_COUNT: usize = 0x7F - 0x20;
+
+/// Alpha bitmap (`CELL_W * CELL_H`, row-major) for `c`. Covers U+0020..=U+007E, the characters
+/// in [`EXTRA`] and U+FFFD; anything else yields the U+FFFD glyph.
 pub fn glyph(c: char) -> &'static [u8] {
     let i = match c {
         ' '..='~' => c as usize - 0x20,
-        _ => GLYPH_COUNT - 1,
+        _ => EXTRA
+            .iter()
+            .position(|&e| e == c)
+            .map_or(GLYPH_COUNT - 1, |p| ASCII_COUNT + p),
     };
     &ATLAS[i * CELL_W * CELL_H..(i + 1) * CELL_W * CELL_H]
 }
@@ -34,10 +40,24 @@ mod tests {
     fn every_glyph_has_cell_size() {
         for c in (0x20u32..=0x7E)
             .filter_map(char::from_u32)
+            .chain(EXTRA)
             .chain(['\u{FFFD}'])
         {
             assert_eq!(glyph(c).len(), CELL_W * CELL_H, "{c:?}");
         }
+    }
+
+    #[test]
+    fn extra_glyphs_have_their_own_ink() {
+        assert_eq!(GLYPH_COUNT, ASCII_COUNT + EXTRA.len() + 1);
+        for c in ['\u{25A0}', '\u{B7}', '\u{D7}'] {
+            assert!(EXTRA.contains(&c), "{c:?}");
+            assert_ne!(glyph(c), glyph('\u{FFFD}'), "{c:?}");
+            assert!(glyph(c).iter().any(|&b| b > 128), "{c:?}");
+        }
+        // The seal square is solid: far more ink than the dot.
+        let ink = |c| glyph(c).iter().filter(|&&b| b > 128).count();
+        assert!(ink('\u{25A0}') > 4 * ink('\u{B7}'));
     }
 
     #[test]

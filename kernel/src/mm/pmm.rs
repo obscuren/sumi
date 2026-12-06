@@ -4,7 +4,7 @@ use sumi_pmm::{FRAME_SIZE, FrameAllocator, FreeError, Region, bitmap_words_neede
 use x86_64::PhysAddr;
 
 use crate::boot;
-use crate::klog::kinfo;
+use crate::klog::kok;
 use crate::sync::IrqSpinLock;
 
 /// Upper bound on usable memory-map entries we can track.
@@ -50,7 +50,7 @@ pub fn init() {
     alloc.reserve(bitmap_phys, bytes);
     let free = alloc.free_frames();
     *PMM.lock() = Some(alloc);
-    kinfo!(tag: "pmm", "{} MiB free", (free as u64 * FRAME_SIZE) >> 20);
+    kok!(tag: "pmm", "{} MiB free", (free as u64 * FRAME_SIZE) >> 20);
 }
 
 fn with<R>(f: impl FnOnce(&mut FrameAllocator<'static>) -> R) -> R {

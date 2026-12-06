@@ -8,7 +8,7 @@ use x86_64::registers::model_specific::Msr;
 
 use super::idt;
 use super::trap::TrapFrame;
-use crate::klog::kinfo;
+use crate::klog::kok;
 use crate::mm::vmm;
 use crate::time;
 
@@ -112,5 +112,5 @@ pub fn init() {
     let initial = (u64::from(elapsed_ticks) * 2 / 5).max(1) as u32;
     write(REG_LVT_TIMER, LVT_PERIODIC | u32::from(TIMER_VECTOR));
     write(REG_TIMER_INITIAL, initial);
-    kinfo!(tag: "apic", "base {:#x}, timer count {} per tick (div 16)", phys.as_u64(), initial);
+    kok!(tag: "apic", "base {:#x}, timer count {} per tick (div 16)", phys.as_u64(), initial);
 }

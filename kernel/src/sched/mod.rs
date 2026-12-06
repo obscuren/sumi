@@ -56,7 +56,7 @@ use x86_64::instructions::interrupts;
 use crate::arch::x86_64::apic::TIMER_HZ;
 use crate::arch::x86_64::percpu::{self, PerCpu};
 use crate::arch::x86_64::{context, gdt, syscall};
-use crate::klog::kinfo;
+use crate::klog::kok;
 use crate::mm::{kstack, vmm};
 use crate::sync::IrqSpinLock;
 use crate::time;
@@ -157,7 +157,7 @@ pub fn init(main: fn()) -> ! {
     gdt::set_kernel_stack(top);
     cpu.set_kernel_rsp(top);
     time::on_tick(tick);
-    kinfo!(tag: "sched", "preemptive, {} ms slice", SLICE_TICKS * 1000 / TIMER_HZ);
+    kok!(tag: "sched", "preemptive, {} ms slice", SLICE_TICKS * 1000 / TIMER_HZ);
     let mut boot_rsp = 0u64;
     // SAFETY: interrupts are disabled; `rsp` was built by `init_stack` on a freshly allocated
     // stack; `boot_rsp` is a valid slot for the (never used) boot context.

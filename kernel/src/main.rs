@@ -17,7 +17,7 @@ mod time;
 mod user;
 
 use arch::x86_64::{apic, gdt, idt, percpu, serial, syscall};
-use klog::kinfo;
+use klog::{kinfo, kok};
 
 /// Kernel entry point, called by Limine on the bootstrap CPU.
 #[unsafe(no_mangle)]
@@ -28,8 +28,7 @@ pub extern "C" fn kmain() -> ! {
     assert!(boot::BASE_REVISION.is_supported());
     let (hz, from_limine) = time::init();
     klog::init();
-    kinfo!(tag: "kmain", "Sumi {}", env!("CARGO_PKG_VERSION"));
-    kinfo!(tag: "cpu", "GDT, TSS and IDT loaded (#DF on IST1)");
+    kok!(tag: "cpu", "GDT, TSS and IDT loaded (#DF on IST1)");
     let (mut usable, mut regions) = (0u64, 0u64);
     for e in boot::memory_map() {
         if e.kind == boot::memmap::USABLE {
@@ -38,7 +37,7 @@ pub extern "C" fn kmain() -> ! {
         }
     }
     kinfo!(tag: "mem", "{} MiB usable in {} regions", usable >> 20, regions);
-    kinfo!(
+    kok!(
         tag: "time",
         "TSC {} MHz ({})",
         hz / 1_000_000,
@@ -48,12 +47,12 @@ pub extern "C" fn kmain() -> ! {
     mm::vmm::init();
     mm::heap::init();
     gdt::init_ist_stacks();
-    kinfo!(tag: "cpu", "NMI and #MC on guarded IST stacks");
+    kok!(tag: "cpu", "NMI and #MC on guarded IST stacks");
     percpu::init_bsp();
     syscall::init();
     apic::init();
     x86_64::instructions::interrupts::enable();
-    kinfo!(tag: "apic", "timer {} Hz", apic::TIMER_HZ);
+    kok!(tag: "apic", "timer {} Hz", apic::TIMER_HZ);
     sched::init(kmain_thread)
 }
 

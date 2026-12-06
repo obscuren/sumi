@@ -1,5 +1,10 @@
-//! Rasterises JetBrains Mono at `sumi_style::FONT_PX` into one compact alpha atlas.
+//! Rasterises JetBrains Mono at `sumi_style::FONT_MONO_PX` into one compact alpha atlas: printable
+//! ASCII, then [`EXTRA`], then U+FFFD (the fallback, always last).
 use std::{env, fs, path::PathBuf};
+
+/// Non-ASCII characters in the atlas, in atlas order: the boot log's seal square, the middle dot
+/// and the multiplication sign.
+const EXTRA: [char; 3] = ['\u{25A0}', '\u{B7}', '\u{D7}'];
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -10,13 +15,20 @@ fn main() {
     let bytes = fs::read(&ttf).expect("read font");
     let font =
         fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).expect("parse font");
-    let px = sumi_style::FONT_PX;
+    let px = sumi_style::FONT_MONO_PX;
     let lm = font.horizontal_line_metrics(px).expect("line metrics");
 
     let chars: Vec<char> = (0x20u32..=0x7E)
         .map(|c| char::from_u32(c).unwrap())
+        .chain(EXTRA)
         .chain(['\u{FFFD}'])
         .collect();
+    for &c in &chars {
+        assert!(
+            font.lookup_glyph_index(c) != 0,
+            "font has no glyph for {c:?}"
+        );
+    }
 
     let cell_w = chars
         .iter()
@@ -42,8 +54,9 @@ fn main() {
     }
 
     let mut out = format!(
-        "pub const CELL_W: usize = {cell_w};\npub const CELL_H: usize = {cell_h};\nconst GLYPH_COUNT: usize = {};\nstatic ATLAS: [u8; {}] = [",
+        "pub const CELL_W: usize = {cell_w};\npub const CELL_H: usize = {cell_h};\nconst GLYPH_COUNT: usize = {};\n/// Non-ASCII glyphs, stored after printable ASCII.\npub const EXTRA: [char; {}] = {EXTRA:?};\nstatic ATLAS: [u8; {}] = [",
         chars.len(),
+        EXTRA.len(),
         atlas.len()
     );
     for (i, b) in atlas.iter().enumerate() {

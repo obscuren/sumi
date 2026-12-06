@@ -1,18 +1,27 @@
-//! Kernel log: timestamped, styled lines on serial (ANSI colors) and the framebuffer console.
+//! Kernel log: the boot log of design spec §6.3, an aligned table on serial (ANSI colours) and
+//! the framebuffer console.
 //!
-//! The log never allocates, so it works before the heap exists. Serial and framebuffer output
-//! share one [`IrqSpinLock`].
+//! ```text
+//! ■ Sumi 0.1.0  x86_64
+//!
+//!   0.003  heap     16 MiB at 0xffffe00000000000                    ok
+//! ```
+//!
+//! Each line: seconds since boot (3 decimals, right-aligned to [`TIME_WIDTH`], in ANSI 8), two
+//! spaces, the tag padded to [`TAG_WIDTH`], a space, the message, and an optional status word
+//! at column [`STATUS_COL`]. The log never allocates, so it works before the heap exists. Serial
+//! and framebuffer output share one [`IrqSpinLock`].
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use sumi_fbcon::{PixelFormat, Surface, TextConsole};
-use sumi_style::{ACCENT, BG, CONSOLE_MARGIN_PX, DIM, ERROR, FG, Rgb, WARN};
+use sumi_style::{ANSI, Rgb, SEAL, TERM_BG, TERM_FG, TERM_PADDING_PX};
 
 use crate::arch::x86_64::serial;
 use crate::sync::IrqSpinLock;
 
-// Debug/Error are used by later phases.
+// Debug is used by later phases.
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
@@ -22,13 +31,110 @@ pub enum Level {
     Error,
 }
 
-impl Level {
-    fn color(self) -> Rgb {
-        match self {
-            Level::Debug | Level::Info => ACCENT,
-            Level::Warn => WARN,
-            Level::Error => ERROR,
+/// The status word at the end of a log line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Ok,
+    Warn,
+    Error,
+}
+
+impl Status {
+    /// The status shown for a line at `level`; `ok` marks a successful setup step (`kok!`).
+    fn of(level: Level, ok: bool) -> Option<Status> {
+        match level {
+            Level::Warn => Some(Status::Warn),
+            Level::Error => Some(Status::Error),
+            Level::Info if ok => Some(Status::Ok),
+            Level::Debug | Level::Info => None,
         }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Status::Ok => "ok",
+            Status::Warn => "warn",
+            Status::Error => "error",
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            Status::Ok => Color::Ansi(2),
+            Status::Warn => Color::Ansi(3),
+            Status::Error => Color::Ansi(1),
+        }
+    }
+}
+
+/// Width of the time column (`  0.003`).
+pub const TIME_WIDTH: usize = 7;
+/// Width the tag is padded to (a space follows it).
+pub const TAG_WIDTH: usize = 8;
+/// Column (0-based) where the status word starts, unless the message reaches it.
+pub const STATUS_COL: usize = 66;
+
+/// A colour of the boot log: the terminal foreground, one of the 16 terminal colours, or the seal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Color {
+    Fg,
+    Ansi(u8),
+    Seal,
+}
+
+impl Color {
+    fn rgb(self) -> Rgb {
+        match self {
+            Color::Fg => TERM_FG,
+            Color::Ansi(n) => ANSI[n as usize],
+            Color::Seal => SEAL,
+        }
+    }
+}
+
+/// A text sink that can change colour.
+trait Out: fmt::Write {
+    fn color(&mut self, c: Color);
+}
+
+/// Serial output: terminal colours as their SGR palette codes (so the host terminal's theme
+/// applies), the seal as 24-bit colour, the foreground as a reset.
+struct SerialOut;
+
+impl fmt::Write for SerialOut {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        serial::write_bytes(s.as_bytes());
+        Ok(())
+    }
+}
+
+impl Out for SerialOut {
+    fn color(&mut self, c: Color) {
+        let _ = match c {
+            Color::Fg => self.write_str("\x1b[0m"),
+            Color::Ansi(n @ 0..=7) => write!(self, "\x1b[{}m", 30 + n),
+            Color::Ansi(n) => write!(self, "\x1b[{}m", 90 + (n - 8)),
+            Color::Seal => {
+                let Rgb(r, g, b) = SEAL;
+                write!(self, "\x1b[38;2;{r};{g};{b}m")
+            }
+        };
+    }
+}
+
+impl Out for TextConsole<'_> {
+    fn color(&mut self, c: Color) {
+        self.set_fg(c.rgb());
+    }
+}
+
+/// Counts the characters (one console cell each) written to it.
+struct Width(usize);
+
+impl fmt::Write for Width {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0 += s.chars().count();
+        Ok(())
     }
 }
 
@@ -47,14 +153,59 @@ static SINK: IrqSpinLock<Sink> = IrqSpinLock::new(Sink {
     capture: None,
 });
 
-/// Writes `[    1.234567] ` (seconds right-aligned to 5, microseconds to 6 digits).
+/// Writes `  1.234` (seconds since boot, 3 decimals, right-aligned to [`TIME_WIDTH`]).
 pub fn format_prefix(nanos: u64, out: &mut impl fmt::Write) -> fmt::Result {
     write!(
         out,
-        "[{:>5}.{:06}] ",
+        "{:>w$}.{:03}",
         nanos / 1_000_000_000,
-        nanos % 1_000_000_000 / 1_000
+        nanos % 1_000_000_000 / 1_000_000,
+        w = TIME_WIDTH - 4
     )
+}
+
+/// Writes one log line (with its newline) in the §6.3 layout. Measures the message by formatting
+/// it twice when there is a status word, so nothing is allocated.
+fn write_line(
+    out: &mut impl Out,
+    nanos: u64,
+    tag: &str,
+    args: fmt::Arguments,
+    status: Option<Status>,
+) {
+    let mut col = Width(0);
+    out.color(Color::Ansi(8));
+    let _ = format_prefix(nanos, out);
+    let _ = format_prefix(nanos, &mut col);
+    out.color(Color::Fg);
+    let _ = write!(out, "  {tag:<TAG_WIDTH$} ");
+    let _ = write!(col, "  {tag:<TAG_WIDTH$} ");
+    let _ = out.write_fmt(args);
+    if let Some(status) = status {
+        let _ = col.write_fmt(args);
+        let pad = if col.0 < STATUS_COL {
+            STATUS_COL - col.0
+        } else {
+            2
+        };
+        let _ = write!(out, "{:pad$}", "");
+        out.color(status.color());
+        let _ = out.write_str(status.word());
+        out.color(Color::Fg);
+    }
+    let _ = out.write_str("\n");
+}
+
+/// Writes the first line of the boot log and the blank line after it: `■ Sumi 0.1.0  x86_64`.
+fn write_banner(out: &mut impl Out) {
+    out.color(Color::Seal);
+    let _ = out.write_str("\u{25A0}");
+    out.color(Color::Fg);
+    let _ = write!(out, " Sumi {}  ", env!("CARGO_PKG_VERSION"));
+    out.color(Color::Ansi(8));
+    let _ = out.write_str("x86_64");
+    out.color(Color::Fg);
+    let _ = out.write_str("\n\n");
 }
 
 /// Sets up the framebuffer console (when a supported framebuffer exists) and warns once if there
@@ -87,10 +238,11 @@ pub fn init() {
             green_shift: fb.green_mask_shift,
             blue_shift: fb.blue_mask_shift,
         };
-        // Paint the whole screen (not just the console area) so the margin is BG, not firmware black.
-        let bg = (BG.0 as u32) << format.red_shift
-            | (BG.1 as u32) << format.green_shift
-            | (BG.2 as u32) << format.blue_shift;
+        // Paint the whole screen (not just the console area) so the padding is term_bg too, not
+        // firmware black.
+        let bg = (TERM_BG.0 as u32) << format.red_shift
+            | (TERM_BG.1 as u32) << format.green_shift
+            | (TERM_BG.2 as u32) << format.blue_shift;
         let width = fb.width as usize;
         for row in pixels.chunks_exact_mut(stride).take(height) {
             row[..width].fill(bg);
@@ -103,13 +255,20 @@ pub fn init() {
                 stride,
                 format,
             },
-            CONSOLE_MARGIN_PX,
-            FG,
-            BG,
+            TERM_PADDING_PX,
+            TERM_FG,
+            TERM_BG,
         ))
     });
     let have_console = console.is_some();
-    SINK.lock().console = console;
+    {
+        let mut sink = SINK.lock();
+        sink.console = console;
+        write_banner(&mut SerialOut);
+        if let Some(con) = sink.console.as_mut() {
+            write_banner(con);
+        }
+    }
     if !have_console {
         log(
             Level::Warn,
@@ -119,34 +278,26 @@ pub fn init() {
     }
 }
 
-fn ansi(out: &mut impl fmt::Write, c: Rgb) {
-    let _ = write!(out, "\x1b[38;2;{};{};{}m", c.0, c.1, c.2);
+/// Logs one line. `module` may be a full module path; only its last segment is shown. Warn and
+/// Error lines end in the status word `warn` or `error`.
+pub fn log(level: Level, module: &str, args: fmt::Arguments) {
+    emit(level, false, module, args);
 }
 
-/// Logs one line. `module` may be a full module path; only its last segment is shown.
-pub fn log(level: Level, module: &str, args: fmt::Arguments) {
+/// Logs one Info line ending in the status word `ok`: a setup step that succeeded.
+pub fn log_ok(module: &str, args: fmt::Arguments) {
+    emit(Level::Info, true, module, args);
+}
+
+fn emit(level: Level, ok: bool, module: &str, args: fmt::Arguments) {
     let tag = module.rsplit("::").next().unwrap_or(module);
+    let status = Status::of(level, ok);
     let nanos = crate::time::nanos_since_boot();
     let mut sink = SINK.lock();
-    let mut ser = serial::Writer;
 
-    ansi(&mut ser, DIM);
-    let _ = format_prefix(nanos, &mut ser);
-    ansi(&mut ser, level.color());
-    let _ = write!(ser, "{tag}");
-    let _ = ser.write_str("\x1b[0m ");
-    let _ = ser.write_fmt(args);
-    let _ = ser.write_str("\n");
-
+    write_line(&mut SerialOut, nanos, tag, args, status);
     if let Some(con) = sink.console.as_mut() {
-        con.set_fg(DIM);
-        let _ = format_prefix(nanos, con);
-        con.set_fg(level.color());
-        let _ = write!(con, "{tag}");
-        con.set_fg(FG);
-        let _ = con.write_str(" ");
-        let _ = con.write_fmt(args);
-        let _ = con.write_str("\n");
+        write_line(con, nanos, tag, args, status);
     }
 
     #[cfg(feature = "ktest")]
@@ -156,7 +307,7 @@ pub fn log(level: Level, module: &str, args: fmt::Arguments) {
 }
 
 /// Runs `f` and returns every line logged meanwhile (by any thread), each as
-/// `<tag> <message>\n`, without timestamps or colors. Not reentrant.
+/// `<tag> <message>\n`, without timestamps, status words or colors. Not reentrant.
 #[cfg(feature = "ktest")]
 pub fn capture<F: FnOnce()>(f: F) -> alloc::string::String {
     {
@@ -171,13 +322,13 @@ pub fn capture<F: FnOnce()>(f: F) -> alloc::string::String {
         .expect("klog: capture buffer vanished")
 }
 
-/// Prints a panic message on the framebuffer in `ERROR`. Never blocks: if the log lock is held
-/// (the panic happened while logging) the framebuffer is skipped.
+/// Prints a panic message on the framebuffer in terminal red (ANSI 1). Never blocks: if the log
+/// lock is held (the panic happened while logging) the framebuffer is skipped.
 pub fn panic_print(args: fmt::Arguments) {
     if let Some(mut sink) = SINK.try_lock()
         && let Some(con) = sink.console.as_mut()
     {
-        con.set_fg(ERROR);
+        con.color(Color::Ansi(1));
         let _ = con.write_fmt(args);
         let _ = con.write_str("\n");
     }
@@ -200,6 +351,16 @@ macro_rules! kdebug {
 macro_rules! kinfo {
     ($($arg:tt)*) => { $crate::klog::klog!($crate::klog::Level::Info, $($arg)*) };
 }
+/// Like `kinfo!`, ending in the status word `ok`: for setup steps that succeeded.
+#[allow(unused_macros)]
+macro_rules! kok {
+    (tag: $tag:expr, $($arg:tt)*) => {
+        $crate::klog::log_ok($tag, format_args!($($arg)*))
+    };
+    ($($arg:tt)*) => {
+        $crate::klog::log_ok(module_path!(), format_args!($($arg)*))
+    };
+}
 #[allow(unused_macros)]
 macro_rules! kwarn {
     ($($arg:tt)*) => { $crate::klog::klog!($crate::klog::Level::Warn, $($arg)*) };
@@ -209,51 +370,152 @@ macro_rules! kerror {
     ($($arg:tt)*) => { $crate::klog::klog!($crate::klog::Level::Error, $($arg)*) };
 }
 #[allow(unused_imports)]
-pub(crate) use {kdebug, kerror, kinfo, klog, kwarn};
+pub(crate) use {kdebug, kerror, kinfo, klog, kok, kwarn};
 
 #[cfg(feature = "ktest")]
 mod tests {
+    use alloc::string::String;
+
     use super::*;
     use crate::ktest::ktest;
 
-    struct Buf {
-        data: [u8; 32],
-        len: usize,
-    }
+    /// Records text, with each colour change as `{fg}`, `{seal}` or `{N}` (terminal colour N).
+    struct Rec(String);
 
-    impl core::fmt::Write for Buf {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let b = s.as_bytes();
-            self.data[self.len..self.len + b.len()].copy_from_slice(b);
-            self.len += b.len();
+    impl fmt::Write for Rec {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.push_str(s);
             Ok(())
         }
     }
 
-    fn prefix(nanos: u64) -> Buf {
-        let mut b = Buf {
-            data: [0; 32],
-            len: 0,
-        };
-        format_prefix(nanos, &mut b).unwrap();
-        b
+    impl Out for Rec {
+        fn color(&mut self, c: Color) {
+            let _ = match c {
+                Color::Fg => self.0.write_str("{fg}"),
+                Color::Ansi(n) => write!(self.0, "{{{n}}}"),
+                Color::Seal => self.0.write_str("{seal}"),
+            };
+        }
+    }
+
+    /// The line as text, colours dropped.
+    fn line(nanos: u64, tag: &str, args: fmt::Arguments, status: Option<Status>) -> String {
+        let mut r = Rec(String::new());
+        write_line(&mut r, nanos, tag, args, status);
+        strip(&r.0)
+    }
+
+    fn strip(s: &str) -> String {
+        let mut out = String::new();
+        let mut in_mark = false;
+        for c in s.chars() {
+            match c {
+                '{' => in_mark = true,
+                '}' => in_mark = false,
+                c if !in_mark => out.push(c),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn prefix(nanos: u64) -> String {
+        let mut s = String::new();
+        format_prefix(nanos, &mut s).unwrap();
+        s
     }
 
     ktest!(capture_collects_lines, {
         let out = capture(|| {
             crate::klog::kinfo!(tag: "cap", "one {}", 1);
             crate::klog::kwarn!(tag: "cap", "two");
+            crate::klog::kok!(tag: "cap", "three");
         });
-        assert_eq!(out, "cap one 1\ncap two\n");
+        assert_eq!(out, "cap one 1\ncap two\ncap three\n");
     });
 
     ktest!(prefix_formats_zero, {
-        let b = prefix(0);
-        assert_eq!(&b.data[..b.len], b"[    0.000000] ");
+        assert_eq!(prefix(0), "  0.000");
     });
 
-    ktest!(prefix_formats_seconds, {
-        let b = prefix(1_234_567_890);
-        assert_eq!(&b.data[..b.len], b"[    1.234567] ");
+    ktest!(prefix_formats_milliseconds, {
+        assert_eq!(prefix(1_234_567_890), "  1.234");
+        assert_eq!(prefix(3_000_000), "  0.003");
+        assert_eq!(prefix(12_345_999_999), " 12.345");
+        assert_eq!(prefix(123_000_000_000), "123.000");
+        // Past the column width the time grows rather than being cut.
+        assert_eq!(prefix(1_000_000_000_000), "1000.000");
+    });
+
+    ktest!(line_pads_tag_and_omits_status, {
+        assert_eq!(
+            line(3_000_000, "mem", format_args!("{} MiB", 16), None),
+            "  0.003  mem      16 MiB\n"
+        );
+        // A tag as wide as the column still gets its separating space.
+        assert_eq!(
+            line(0, "asm-test", format_args!("hi"), None),
+            "  0.000  asm-test hi\n"
+        );
+    });
+
+    ktest!(line_puts_status_at_fixed_column, {
+        let l = line(3_000_000, "heap", format_args!("16 MiB"), Some(Status::Ok));
+        assert_eq!(l.find("ok"), Some(STATUS_COL), "{l:?}");
+        assert!(l.starts_with("  0.003  heap     16 MiB "), "{l:?}");
+        assert!(l.ends_with(" ok\n"), "{l:?}");
+        assert_eq!(l.len(), STATUS_COL + "ok\n".len());
+        // The column counts characters (console cells), not bytes.
+        let l = line(0, "cpu", format_args!("×·×"), Some(Status::Warn));
+        assert_eq!(l.chars().position(|c| c == 'w'), Some(STATUS_COL), "{l:?}");
+    });
+
+    ktest!(line_status_after_long_message, {
+        let msg = "x".repeat(60);
+        let l = line(0, "drv", format_args!("{msg}"), Some(Status::Error));
+        assert_eq!(l, alloc::format!("  0.000  drv      {msg}  error\n"));
+        // A message ending one cell before the column still lines up.
+        let msg = "y".repeat(STATUS_COL - 18 - 1);
+        let l = line(0, "drv", format_args!("{msg}"), Some(Status::Ok));
+        assert_eq!(l.find("ok"), Some(STATUS_COL), "{l:?}");
+        // One ending at the column moves the status two spaces past it.
+        let msg = "z".repeat(STATUS_COL - 18);
+        let l = line(0, "drv", format_args!("{msg}"), Some(Status::Ok));
+        assert_eq!(l.find("ok"), Some(STATUS_COL + 2), "{l:?}");
+    });
+
+    ktest!(line_colours, {
+        let mut r = Rec(String::new());
+        write_line(&mut r, 0, "t", format_args!("m"), Some(Status::Warn));
+        assert_eq!(
+            r.0,
+            alloc::format!("{{8}}  0.000{{fg}}  t        m{:47}{{3}}warn{{fg}}\n", "")
+        );
+        for (status, color) in [(Status::Ok, "{2}ok"), (Status::Error, "{1}error")] {
+            let mut r = Rec(String::new());
+            write_line(&mut r, 0, "t", format_args!("m"), Some(status));
+            assert!(r.0.contains(color), "{}", r.0);
+        }
+    });
+
+    ktest!(status_follows_level, {
+        assert_eq!(Status::of(Level::Debug, false), None);
+        assert_eq!(Status::of(Level::Info, false), None);
+        assert_eq!(Status::of(Level::Info, true), Some(Status::Ok));
+        assert_eq!(Status::of(Level::Warn, false), Some(Status::Warn));
+        assert_eq!(Status::of(Level::Error, false), Some(Status::Error));
+    });
+
+    ktest!(banner_layout, {
+        let mut r = Rec(String::new());
+        write_banner(&mut r);
+        assert_eq!(
+            r.0,
+            alloc::format!(
+                "{{seal}}\u{25A0}{{fg}} Sumi {}  {{8}}x86_64{{fg}}\n\n",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
     });
 }

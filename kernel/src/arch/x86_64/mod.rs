@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use x86_64::registers::control::{Cr4, Cr4Flags};
 
-use crate::klog::{kinfo, kwarn};
+use crate::klog::{kok, kwarn};
 
 /// Whether CR4.SMAP is set (user memory is only reachable between `stac` and `clac`).
 static SMAP: AtomicBool = AtomicBool::new(false);
@@ -37,7 +37,7 @@ pub fn enable_smep_smap() {
     SMAP.store(smap, Ordering::Relaxed);
     let on = |b: bool| if b { "on" } else { "off (unsupported)" };
     if smep && smap {
-        kinfo!(tag: "cpu", "SMEP on, SMAP on");
+        kok!(tag: "cpu", "SMEP on, SMAP on");
     } else {
         kwarn!(tag: "cpu", "SMEP {}, SMAP {}", on(smep), on(smap));
     }

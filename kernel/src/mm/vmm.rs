@@ -20,7 +20,7 @@ use x86_64::{PhysAddr, VirtAddr};
 use sumi_elf::USER_TOP;
 
 use crate::boot;
-use crate::klog::kinfo;
+use crate::klog::kok;
 use crate::mm::pmm;
 use crate::sync::IrqSpinLock;
 
@@ -119,7 +119,7 @@ pub fn init() {
     space.activate();
     KERNEL_PML4.store(pml4.start_address().as_u64(), Ordering::Relaxed);
     KERNEL.call_once(|| IrqSpinLock::new(space));
-    kinfo!(tag: "vmm", "kernel address space ready");
+    kok!(tag: "vmm", "kernel address space ready");
 }
 
 /// The kernel address space.

@@ -7,7 +7,7 @@ use x86_64::VirtAddr;
 use x86_64::instructions::interrupts;
 use x86_64::structures::paging::PageTableFlags;
 
-use crate::klog::kinfo;
+use crate::klog::kok;
 use crate::mm::{pmm, vmm};
 
 pub const HEAP_START: u64 = 0xFFFF_E000_0000_0000;
@@ -59,7 +59,7 @@ pub fn init() {
                 .init(HEAP_START as *mut u8, HEAP_SIZE as usize)
         })
     };
-    kinfo!(tag: "heap", "{} MiB at {:#x}", HEAP_SIZE >> 20, HEAP_START);
+    kok!(tag: "heap", "{} MiB at {:#x}", HEAP_SIZE >> 20, HEAP_START);
 }
 
 #[cfg(feature = "ktest")]
