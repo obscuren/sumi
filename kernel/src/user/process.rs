@@ -254,11 +254,17 @@ impl Process {
     /// [`Prepared::start`] starts it killed: it ends without ever entering user mode. The
     /// `start` lock makes the two exclusive, so no kill is lost between them.
     pub fn kill(&self) {
-        let mut start = self.start.lock();
-        match *start {
-            Start::Prepared => *start = Start::KilledEarly,
-            Start::KilledEarly => {}
-            Start::Started => sched::kill_thread(self.thread.load(Ordering::Acquire)),
+        let started = {
+            let mut start = self.start.lock();
+            if *start == Start::Prepared {
+                *start = Start::KilledEarly;
+            }
+            *start == Start::Started
+        };
+        // Outside the lock: the reference `kill_thread` takes to the thread may turn out to be
+        // the last one. Once started, the thread is in the scheduler's registry (or reaped).
+        if started {
+            sched::kill_thread(self.thread.load(Ordering::Acquire));
         }
     }
 
@@ -436,7 +442,7 @@ impl Prepared {
         bootstrap.send(handles);
         {
             // Under the lock `Process::kill` takes: a kill either finds it unstarted and marks
-            // it, or finds it started and in the scheduler's table.
+            // it, or finds it started and in the scheduler's registry.
             let mut start = process.start.lock();
             if *start == Start::KilledEarly {
                 thread.kill_before_start();
@@ -543,7 +549,8 @@ mod tests {
         Object::Memory(vmo)
     }
 
-    /// Yields until `done` holds; panics after five seconds.
+    /// Sleeps until `done` holds; panics after five seconds. (Sleeps, not yields: this
+    /// thread's kernel level would keep the CPU from the user threads it waits for.)
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         let start = time::nanos_since_boot();
         while !done() {
@@ -551,7 +558,7 @@ mod tests {
                 time::nanos_since_boot() - start < 5_000_000_000,
                 "timed out waiting until {what}"
             );
-            sched::yield_now();
+            sched::sleep(1_000_000);
         }
     }
 

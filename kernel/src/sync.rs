@@ -8,8 +8,10 @@ use x86_64::instructions::interrupts;
 
 /// Disables interrupts until dropped, then restores the state they were in before.
 ///
-/// Not `Send`: the state it restores belongs to the CPU that created it. It may be held across
-/// a context switch: it lives on the thread's own stack, and the thread resumes on the same CPU.
+/// It may be held across a context switch, even one after which the thread resumes on another
+/// core: the saved state is the thread's (`context::switch` saves and restores RFLAGS with the
+/// thread's registers), not the core's. Not `Send`: it restores the state of the thread that
+/// created it.
 pub struct IrqOff {
     was_enabled: bool,
     _not_send: PhantomData<*mut ()>,

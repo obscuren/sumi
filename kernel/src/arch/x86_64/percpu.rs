@@ -14,7 +14,9 @@
 //!
 //! A thread can move to another core whenever it is switched out. So no code keeps a
 //! `&PerCpu` (or a core index) as "the current core" across a point where it may be switched
-//! out: [`current`] is called again after it, or the code runs with interrupts disabled.
+//! out: [`current`] is called again after it, or the code runs with interrupts disabled. Even
+//! reading one field of the current core takes interrupts off around [`current`] and the read,
+//! or the thread could move between the two and read another core's field.
 
 use alloc::boxed::Box;
 use core::mem::offset_of;
@@ -24,7 +26,7 @@ use x86_64::VirtAddr;
 use x86_64::registers::model_specific::GsBase;
 
 use super::gdt::CoreTables;
-use crate::sched::{RunQueue, ThreadId};
+use crate::sched::{CoreSched, RunQueue, Thread};
 use crate::sync::IrqSpinLock;
 
 /// The most cores the kernel brings up; a set of cores fits one `u64` mask. Cores beyond it are
@@ -52,10 +54,14 @@ pub struct PerCpu {
     /// Timer interrupts this core has taken. Relaxed: a counter, read without ordering against
     /// other data.
     ticks: AtomicU64,
-    /// The thread running on this core.
-    current: AtomicU64,
-    /// This core's ready threads and scheduling state.
+    /// The thread running on this core: the contents of its `Arc<Thread>`, which its own
+    /// reference (`SchedState::own`) keeps alive while it runs. Written only by this core, with
+    /// interrupts disabled (the scheduler).
+    current: AtomicPtr<Thread>,
+    /// This core's ready threads.
     run_queue: IrqSpinLock<RunQueue>,
+    /// This core's own scheduling state (its idle thread, the time slice, the switch hand-off).
+    sched: CoreSched,
 }
 
 /// `gs:` offset of the running thread's kernel stack top (used by the syscall entry).
@@ -106,19 +112,25 @@ impl PerCpu {
         self.kernel_rsp.store(top, Ordering::Relaxed);
     }
 
-    /// The thread running on this core.
-    pub fn current_thread(&self) -> ThreadId {
+    /// The thread running on this core (null before the scheduler starts). Relaxed: only this
+    /// core writes it, with interrupts off.
+    pub fn current_thread(&self) -> *const Thread {
         self.current.load(Ordering::Relaxed)
     }
 
-    /// Records the thread now running on this core (the scheduler).
-    pub fn set_current_thread(&self, id: ThreadId) {
-        self.current.store(id, Ordering::Relaxed);
+    /// Records the thread now running on this core (the scheduler, interrupts disabled).
+    pub fn set_current_thread(&self, t: *const Thread) {
+        self.current.store(t.cast_mut(), Ordering::Relaxed);
     }
 
-    /// This core's ready threads and scheduling state.
+    /// This core's ready threads.
     pub fn run_queue(&self) -> &IrqSpinLock<RunQueue> {
         &self.run_queue
+    }
+
+    /// This core's own scheduling state.
+    pub fn core_sched(&self) -> &CoreSched {
+        &self.sched
     }
 }
 
@@ -147,8 +159,9 @@ pub fn init(index: u32, apic_id: u32, smap: bool, tables: &'static CoreTables) {
         smap,
         tables,
         ticks: AtomicU64::new(0),
-        current: AtomicU64::new(0),
+        current: AtomicPtr::new(core::ptr::null_mut()),
         run_queue: IrqSpinLock::new(RunQueue::new()),
+        sched: CoreSched::new(),
     }));
     cpu.self_ptr = cpu;
     let ptr: *mut PerCpu = cpu;

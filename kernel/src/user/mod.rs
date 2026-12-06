@@ -145,6 +145,10 @@ mod tests {
     use crate::user::syscalls::SYS_TEST_IRQ_ENABLED;
     use crate::{sched, time};
 
+    /// How long a test sleeps between looks at a program it waits for. It sleeps rather than
+    /// yields: its kernel level would keep the CPU from the program's user level.
+    const NAP_NS: u64 = 1_000_000;
+
     /// Where the test programs below are copied, and a user-readable data page after them.
     const CODE: u64 = 0x40_0000;
     const FLAG: u64 = 0x40_1000;
@@ -805,7 +809,7 @@ mod tests {
         // space), and the spinner only gets back to ring 3 through the trap path's iretq.
         let start = time::ticks();
         while time::ticks() - start < 10 {
-            sched::yield_now();
+            sched::sleep(NAP_NS);
         }
         // SAFETY: the flag frame is mapped in the spinner's space, which it only reads.
         unsafe { ((boot::hhdm_offset() + flag.as_u64()) as *mut u8).write_volatile(1) };
@@ -1005,7 +1009,7 @@ mod tests {
         // Each write logs 4096 bytes, escaped to 16 KiB of text. Keep the program writing for
         // at least 40 ms, so that a run of lost ticks shows against the elapsed time.
         while time::nanos_since_boot() - start < 40_000_000 {
-            sched::yield_now();
+            sched::sleep(NAP_NS);
         }
         // SAFETY: the flag frame is mapped in the program's space, which it only reads.
         unsafe { ((boot::hhdm_offset() + flag.as_u64()) as *mut u8).write_volatile(1) };
@@ -1077,7 +1081,7 @@ mod tests {
                 let id = process::start_thread(&reader, CODE, STACK_TOP).expect("a thread");
                 let start = time::ticks();
                 while time::ticks() - start < 25 {
-                    sched::yield_now();
+                    sched::sleep(NAP_NS);
                 }
                 let unread = watch.signals().is_some_and(|s| s & SIG_READABLE != 0);
                 (id, unread)
@@ -1199,7 +1203,7 @@ mod tests {
         // 90 ms a round under TCG). Keep it going for at least 400 ms, several rounds, so that
         // ticks lost while it runs show against the elapsed time.
         while time::nanos_since_boot() - start < 400_000_000 {
-            sched::yield_now();
+            sched::sleep(NAP_NS);
         }
         // SAFETY: the flag frame is mapped in the program's space, which it only reads.
         unsafe { ((boot::hhdm_offset() + flag.as_u64() + 8) as *mut u8).write_volatile(1) };
@@ -1245,7 +1249,7 @@ mod tests {
         while !programs.iter().all(|&(id, _)| preempted(id))
             && time::nanos_since_boot() - begin < 10_000_000_000
         {
-            sched::yield_now();
+            sched::sleep(NAP_NS);
         }
         let counts = programs.map(|(id, _)| sched::syscall_preemptions(id));
         for (_, flag) in programs {

@@ -1,23 +1,28 @@
-//! The kernel thread object.
+//! The kernel thread object, shared as `Arc<Thread>`.
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::cell::UnsafeCell;
+#[cfg(feature = "ktest")]
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::runqueue::Link;
 use crate::arch::x86_64::context;
 use crate::mm::kstack::{self, KernelStack};
 use crate::object::job::Charge;
 use crate::object::wait::Linked;
+use crate::sync::IrqSpinLock;
 use crate::user::process::Process;
 
 pub type ThreadId = u64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThreadState {
-    /// In a run queue (the idle thread is Ready whenever it is not running, but never queued).
+    /// In a run queue, or just taken from one to run (the idle thread is Ready whenever it is
+    /// not running, but never queued).
     Ready,
     Running,
-    /// Waiting to be woken (in `join` or `block_on`).
+    /// Waiting to be woken (in `block_on`).
     Blocked,
     /// Finished with this status and off its stack; waiting to be reaped (by `join`, or by
     /// the reaper for a detached thread).
@@ -49,96 +54,214 @@ pub struct WaitState {
     pub pending: bool,
 }
 
-/// Ids start at 1; 0 means "no thread" in per-CPU fields.
+/// A thread's scheduling state, under its own lock (see the lock order in `sched`).
+pub struct SchedState {
+    pub state: ThreadState,
+    /// Its level: 0 to 31 for a user thread, `KERNEL_PRIORITY` for a kernel thread.
+    pub priority: u8,
+    /// The core it last ran on. While it is Ready and queued, the core whose run queue holds it.
+    pub last_cpu: u32,
+    pub wait: WaitState,
+    /// Its process was killed: it ends at its next kernel entry or exit, and no wait blocks it.
+    pub kill: bool,
+    /// Reaped by the reaper thread once it has exited, never joined.
+    pub detached: bool,
+    /// The thread waiting in `join` for this one to exit.
+    pub joiner: Option<Arc<Thread>>,
+    /// Set by the thread's last switch (`sched::end`): `finish_switch`, on the next thread,
+    /// makes it `Exited` with this status once it is off its stack.
+    pub exiting: Option<ExitStatus>,
+    /// The reference that keeps a started thread alive until it is reaped: taken (and the
+    /// cycle broken) by the reaper or `join`. `None` before it starts.
+    pub own: Option<Arc<Thread>>,
+}
+
+/// The kernel stack of a thread, and where `context::switch` saved its stack pointer.
+struct Stack {
+    saved_rsp: u64,
+    /// Owned by the thread; taken by whoever reaps it, never while the thread runs on it.
+    kstack: Option<KernelStack>,
+    /// For a user thread: `kstack`'s frames, charged to its process's job. Released once the
+    /// stack is freed.
+    charge: Option<Charge>,
+}
+
+/// Ids start at 1.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Thread {
     pub id: ThreadId,
     pub name: &'static str,
-    pub state: ThreadState,
-    /// Stack pointer saved by `context::switch` while the thread is not running.
-    pub saved_rsp: u64,
-    /// The thread waiting in `join` for this one to exit.
-    pub joiner: Option<ThreadId>,
-    /// Reaped by the reaper thread once it has exited, never joined.
-    pub detached: bool,
-    /// Its process was killed: it ends at its next kernel entry or exit, and no wait blocks it.
-    pub kill: bool,
-    pub wait: WaitState,
+    /// The user process this thread runs in (`None` for kernel threads). The scheduler
+    /// activates its address space whenever the thread is switched in.
+    pub process: Option<Arc<Process>>,
+    /// A core's idle thread: runs below every level, never queued, never exits.
+    pub idle: bool,
+    pub sched: IrqSpinLock<SchedState>,
+    /// Set while a core runs the thread or is still switching away from it: from the switch to
+    /// it until the next thread on that core has finished switching in (`sched`'s
+    /// "Switching"). No core switches to a thread while it is set.
+    pub on_cpu: AtomicBool,
+    kstack_top: u64,
+    /// Written by `context::switch` on the core switching the thread out, read by the core
+    /// switching it in after the `on_cpu` hand-off, and taken by whoever reaps it.
+    stack: UnsafeCell<Stack>,
+    /// Its place in a run queue (see `runqueue`).
+    link: UnsafeCell<Link>,
     /// In a system call body (ktest builds: see `sched::syscall_preemptions`).
     #[cfg(feature = "ktest")]
-    pub in_syscall: bool,
+    pub in_syscall: AtomicBool,
     /// Times the timer preempted it in a system call body.
     #[cfg(feature = "ktest")]
-    pub syscall_preemptions: u32,
-    /// The user process this thread runs in (`None` for kernel threads). The scheduler
-    /// activates its address space whenever the thread is switched in; the reference is
-    /// dropped only when the thread is reaped, after it has `Exited`.
-    pub process: Option<Arc<Process>>,
-    /// Owned by the thread; freed by the reaper (`join`), never while the thread runs on it.
-    kstack: KernelStack,
-    /// For a user thread: `kstack`'s frames, charged to its process's job. Released by the
-    /// reaper once it has freed the stack.
-    pub kstack_charge: Option<Charge>,
+    pub syscall_preemptions: AtomicU32,
 }
 
+// SAFETY: every field but the two cells is `Sync` (a lock or an atomic) or never changes. The
+// cells are never touched by two cores at once: `stack` belongs to the core running the thread
+// (which `context::switch` writes on its way out), then to the core switching it in, which
+// waits for `on_cpu` to clear (Acquire, paired with the Release that clears it after the
+// write), and finally to the reaper, which takes it only once the thread has `Exited`, which
+// happens after `on_cpu` is cleared; `link` is only touched under the lock of the run queue
+// that holds the thread, and a thread is in at most one.
+unsafe impl Sync for Thread {}
+// SAFETY: as for `Sync`; the cells' contents (a stack, a charge, a raw link) are owned data,
+// valid on any core.
+unsafe impl Send for Thread {}
+
 impl Thread {
-    /// A new, Ready thread with its own guarded kernel stack; its first switch-in enters
-    /// `start(arg)`. `None` if there is no memory for the kernel stack.
+    /// A new, Ready thread at `priority` with its own guarded kernel stack; its first switch-in
+    /// enters `start(arg)`. `None` if there is no memory for the kernel stack (`process` and
+    /// `charge` are dropped then).
     pub fn new(
         name: &'static str,
         start: extern "C" fn(usize) -> !,
         arg: usize,
-    ) -> Option<Box<Thread>> {
+        priority: u8,
+        process: Option<Arc<Process>>,
+        charge: Option<Charge>,
+    ) -> Option<Arc<Thread>> {
+        Self::make(name, start, arg, priority, process, charge, false)
+    }
+
+    /// A core's idle thread, entering `start(arg)` on its first switch-in.
+    pub fn new_idle(start: extern "C" fn(usize) -> !, arg: usize) -> Option<Arc<Thread>> {
+        Self::make("idle", start, arg, 0, None, None, true)
+    }
+
+    fn make(
+        name: &'static str,
+        start: extern "C" fn(usize) -> !,
+        arg: usize,
+        priority: u8,
+        process: Option<Arc<Process>>,
+        charge: Option<Charge>,
+        idle: bool,
+    ) -> Option<Arc<Thread>> {
         let kstack = kstack::alloc()?;
+        let top = kstack.top();
         // SAFETY: the stack was just allocated and mapped, and nothing else uses it.
-        let saved_rsp = unsafe { context::init_stack(kstack.top(), start, arg) };
-        Some(Box::new(Thread {
+        let saved_rsp = unsafe { context::init_stack(top, start, arg) };
+        Some(Arc::new(Thread {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             name,
-            state: ThreadState::Ready,
-            saved_rsp,
-            joiner: None,
-            detached: false,
-            kill: false,
-            wait: WaitState::default(),
+            process,
+            idle,
+            sched: IrqSpinLock::new(SchedState {
+                state: ThreadState::Ready,
+                priority,
+                last_cpu: 0,
+                wait: WaitState::default(),
+                kill: false,
+                detached: false,
+                joiner: None,
+                exiting: None,
+                own: None,
+            }),
+            on_cpu: AtomicBool::new(false),
+            kstack_top: top.as_u64(),
+            stack: UnsafeCell::new(Stack {
+                saved_rsp,
+                kstack: Some(kstack),
+                charge,
+            }),
+            link: UnsafeCell::new(Link::new()),
             #[cfg(feature = "ktest")]
-            in_syscall: false,
+            in_syscall: AtomicBool::new(false),
             #[cfg(feature = "ktest")]
-            syscall_preemptions: 0,
-            process: None,
-            kstack,
-            kstack_charge: None,
+            syscall_preemptions: AtomicU32::new(0),
         }))
     }
 
+    /// Another reference to this thread. Every `Thread` lives in an `Arc` ([`Thread::new`]
+    /// makes only those), so one can be made from any reference to it.
+    pub fn arc(&self) -> Arc<Thread> {
+        let p: *const Thread = self;
+        // SAFETY: `p` points into a live `Arc<Thread>` allocation (see above), so its strong
+        // count is at least 1 while `self` is borrowed, and the new count is owned by the
+        // result.
+        unsafe {
+            Arc::increment_strong_count(p);
+            Arc::from_raw(p)
+        }
+    }
+
     pub fn kstack_top(&self) -> u64 {
-        self.kstack.top().as_u64()
+        self.kstack_top
     }
 
-    /// Consumes an exited thread, handing back how it ended, its kernel stack to free, the
-    /// charge for that stack (to drop once it is freed) and its process.
-    pub fn into_parts(
-        self,
-    ) -> (
-        ExitStatus,
-        KernelStack,
-        Option<Charge>,
-        Option<Arc<Process>>,
-    ) {
-        let ThreadState::Exited(status) = self.state else {
-            panic!(
-                "thread {} ({}) reaped while {:?}",
-                self.id, self.name, self.state
-            );
-        };
-        (status, self.kstack, self.kstack_charge, self.process)
+    /// Where `context::switch` saves this thread's stack pointer.
+    ///
+    /// # Safety
+    ///
+    /// Only for the core switching the thread out, which is running it (`on_cpu` is set).
+    pub unsafe fn saved_rsp_slot(&self) -> *mut u64 {
+        // SAFETY: no reference into the cell is formed; the caller has the thread's stack.
+        unsafe { &raw mut (*self.stack.get()).saved_rsp }
     }
 
-    /// Consumes a thread that never ran, handing back its kernel stack to free, the charge
-    /// for it and its process.
-    pub fn into_unstarted(self) -> (KernelStack, Option<Charge>, Option<Arc<Process>>) {
-        debug_assert_eq!(self.state, ThreadState::Ready);
-        (self.kstack, self.kstack_charge, self.process)
+    /// The stack pointer to switch to.
+    ///
+    /// # Safety
+    ///
+    /// Only for the core switching the thread in, once its `on_cpu` was seen clear (Acquire).
+    pub unsafe fn saved_rsp(&self) -> u64 {
+        // SAFETY: the last write (the switch away from it) happened before `on_cpu` cleared.
+        unsafe { (*self.stack.get()).saved_rsp }
+    }
+
+    /// Takes the kernel stack and its charge, to free them.
+    ///
+    /// # Safety
+    ///
+    /// The thread has `Exited` (it is off its stack and no core will switch to it), or it
+    /// never started; and this is called once.
+    pub unsafe fn take_stack(&self) -> (KernelStack, Option<Charge>) {
+        // SAFETY: nothing else touches the cell any more (the caller's contract).
+        let stack = unsafe { &mut *self.stack.get() };
+        let kstack = stack
+            .kstack
+            .take()
+            .expect("sched: a thread's stack freed twice");
+        (kstack, stack.charge.take())
+    }
+
+    /// The thread's run-queue link.
+    ///
+    /// # Safety
+    ///
+    /// The pointer is only used under the lock of the run queue that holds the thread, or
+    /// that is about to queue it (see `runqueue`).
+    pub(super) unsafe fn link(&self) -> *mut Link {
+        self.link.get()
+    }
+}
+
+impl Drop for Thread {
+    /// A thread that never started (or was never reaped, which only a test does) still owns
+    /// its stack.
+    fn drop(&mut self) {
+        if let Some(kstack) = self.stack.get_mut().kstack.take() {
+            kstack::free(kstack);
+        }
     }
 }

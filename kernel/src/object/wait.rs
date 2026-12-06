@@ -51,9 +51,9 @@
 //! # Locks
 //!
 //! A wait set's entries, then handle tables (checking that an entry's handle still names its
-//! object), then an object's own lock (a channel core), then waiter lists, then `sched`'s
-//! THREADS and run queue. `wake_all` is called after the object's lock is released. No
-//! waiter-list lock is taken under THREADS.
+//! object), then an object's own lock (a channel core), then waiter lists, then a thread's own
+//! lock and a core's run queue (`sched`). `wake_all` is called after the object's lock is
+//! released. No waiter-list lock is taken under a thread's lock.
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -66,7 +66,7 @@ use sumi_abi::{Error, Handle, WAIT_FOREVER, WAITSET_MAX, rights};
 use super::Object;
 use super::channel::{End, EndWatch};
 use super::job::{Charge, ChargeKind, Job};
-use crate::sched::{self, ThreadId, Wake};
+use crate::sched::{self, Thread, Wake};
 use crate::sync::IrqSpinLock;
 use crate::time;
 use crate::user::process::{PROCESS_ARC_BYTES, Process};
@@ -74,6 +74,10 @@ use crate::user::process::{PROCESS_ARC_BYTES, Process};
 /// The most waiter lists one wait links into: every entry of a full wait set, and the set's
 /// own list.
 pub const MAX_WAIT_LISTS: usize = WAITSET_MAX + 1;
+
+/// The most nodes one wait links: one per list, and one into the list of threads waiting with
+/// a deadline (`sched`).
+const MAX_NODES: usize = MAX_WAIT_LISTS + 1;
 
 /// The rights a new wait set's handle gets.
 pub const WAITSET_RIGHTS: u32 = rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
@@ -106,7 +110,9 @@ unsafe impl Send for NodePtr {}
 
 /// One thread waiting on one list.
 struct WaitNode {
-    thread: ThreadId,
+    /// The waiting thread, alive while the node is linked: it unlinks the node before it can
+    /// exit (see `sched::block_on`).
+    thread: *const Thread,
     /// The list it is linked into.
     list: *const WaiterList,
     next: *mut WaitNode,
@@ -122,13 +128,19 @@ impl WaiterList {
     /// Wakes every thread waiting on this list; each checks its condition again. Call after
     /// changing the state the waiters check, with the lock guarding it released.
     pub fn wake_all(&self) {
+        self.for_each_waiter(sched::wake_waiter);
+    }
+
+    /// Calls `f` for every thread waiting on this list, holding the list's lock.
+    pub fn for_each_waiter(&self, mut f: impl FnMut(&Thread)) {
         let head = self.head.lock();
         let mut at = head.0;
         while !at.is_null() {
             // SAFETY: a linked node stays valid and in place until it is unlinked, which needs
             // this list's lock, held here.
             let node = unsafe { &*at };
-            sched::wake_waiter(node.thread);
+            // SAFETY: its thread is alive while the node is linked (see `WaitNode::thread`).
+            f(unsafe { &*node.thread });
             at = node.next;
         }
     }
@@ -156,7 +168,7 @@ impl Default for WaiterList {
 /// The nodes one wait links into its lists. Lives on the waiting thread's stack, in
 /// [`sched::block_on`].
 pub struct WaitNodes {
-    nodes: [WaitNode; MAX_WAIT_LISTS],
+    nodes: [WaitNode; MAX_NODES],
 }
 
 /// The nodes of a [`WaitNodes`] that [`WaitNodes::link`] linked, to pass to [`unlink`].
@@ -173,32 +185,33 @@ unsafe impl Send for Linked {}
 impl WaitNodes {
     pub const fn new() -> WaitNodes {
         const UNLINKED: WaitNode = WaitNode {
-            thread: 0,
+            thread: ptr::null(),
             list: ptr::null(),
             next: ptr::null_mut(),
         };
         WaitNodes {
-            nodes: [UNLINKED; MAX_WAIT_LISTS],
+            nodes: [UNLINKED; MAX_NODES],
         }
     }
 
-    /// Links one node for `thread` into each of `lists` (at most [`MAX_WAIT_LISTS`]).
+    /// Links one node for `thread` into each of `lists` (at most [`MAX_WAIT_LISTS`], plus the
+    /// deadline list).
     ///
     /// # Safety
     ///
     /// Until the result is passed to [`unlink`], `self` must not be moved, used or dropped,
-    /// and every list in `lists` must stay alive.
-    pub unsafe fn link(&mut self, thread: ThreadId, lists: &[&WaiterList]) -> Linked {
-        assert!(lists.len() <= MAX_WAIT_LISTS, "wait: too many lists");
+    /// every list in `lists` must stay alive, and so must `thread`.
+    pub unsafe fn link(&mut self, thread: &Thread, lists: &[&WaiterList]) -> Linked {
+        assert!(lists.len() <= MAX_NODES, "wait: too many lists");
         let first = self.nodes.as_mut_ptr();
         for (i, &list) in lists.iter().enumerate() {
-            // SAFETY: `i < MAX_WAIT_LISTS`, so this is a node of `self.nodes`.
+            // SAFETY: `i < MAX_NODES`, so this is a node of `self.nodes`.
             let node = unsafe { first.add(i) };
             let mut head = list.head.lock();
             // SAFETY: `node` is not linked anywhere yet, so nothing else refers to it.
             unsafe {
                 node.write(WaitNode {
-                    thread,
+                    thread: ptr::from_ref(thread),
                     list: ptr::from_ref(list),
                     next: head.0,
                 })
@@ -640,7 +653,8 @@ mod tests {
         end.write(m, &mut t, &[]).expect("the write");
     }
 
-    /// Yields until `done` holds; false if thread `id` exits first.
+    /// Sleeps until `done` holds; false if thread `id` exits first. (Sleeps, not yields:
+    /// this thread's kernel level would keep the CPU from a user thread it waits for.)
     fn until(id: ThreadId, mut done: impl FnMut() -> bool) -> bool {
         loop {
             if done() {
@@ -649,7 +663,7 @@ mod tests {
             if matches!(sched::thread_state(id), Some(ThreadState::Exited(_)) | None) {
                 return false;
             }
-            sched::yield_now();
+            sched::sleep(1_000_000);
         }
     }
 

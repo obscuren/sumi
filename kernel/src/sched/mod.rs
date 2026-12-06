@@ -1,25 +1,50 @@
-//! Kernel threads and the preemptive round-robin scheduler.
+//! Kernel threads and the preemptive priority scheduler.
 //!
-//! Every thread has its own guarded kernel stack (`mm::kstack`). Threads live in one table
-//! ([`THREADS`]); each CPU has a [`RunQueue`] of ready threads in its `PerCpu`, plus an idle
-//! thread that is never queued. A thread runs until it yields, blocks, exits or uses up its
-//! time slice of [`SLICE_TICKS`] timer ticks.
+//! Every thread is an `Arc<Thread>` with its own guarded kernel stack (`mm::kstack`) and its
+//! own small lock for its scheduling state. Each core has a [`RunQueue`] of ready threads in
+//! its `PerCpu`, one FIFO per level, plus an idle thread that is never queued. A registry of
+//! threads by id ([`THREADS`], weak references) serves lookups by id; switching, waking and
+//! finding the current thread never take it.
+//!
+//! # Priorities
+//!
+//! User threads run at levels 0 (lowest) to 31; a process's first thread starts at
+//! [`PRIORITY_DEFAULT`]. Every kernel thread (the reaper, `kmain`, kernel threads that tests
+//! start) runs at [`KERNEL_PRIORITY`] (32), above every user level, so no user thread can
+//! starve the kernel's own threads. The idle thread runs below every level.
+//!
+//! The highest ready level always runs. A thread runs until it blocks, yields, exits, a thread
+//! of a higher level becomes ready (the next timer tick switches to it), or it has used its
+//! time slice of [`SLICE_TICKS`] ticks; then it goes to the back of its level's queue, so
+//! threads of one level take turns. A yield from the highest ready level with no other thread
+//! there keeps the CPU.
 //!
 //! # Switching
 //!
 //! All switching goes through [`schedule`], always with interrupts disabled. It picks the next
 //! thread and updates the bookkeeping under the locks, *releases them*, and only then calls
-//! `context::switch` — no lock is ever held across a switch. Interrupts stay disabled from the
-//! decision until the switch completes, so on a single CPU nothing can observe the gap. (SMP,
-//! phase 5, must additionally keep a thread that is still switching out from being picked up
-//! by another CPU.)
+//! `context::switch`: no lock is ever held across a switch. Interrupts stay disabled from the
+//! decision until the switch completes.
+//!
+//! A thread can be made ready (and so picked by a core) before `context::switch` has saved its
+//! registers: a thread that yields is queued first, and a thread blocking may be woken by
+//! another core while it switches away. Each thread's `on_cpu` flag covers that gap. A core
+//! sets it on the thread it switches to; the *next* thread on that core clears it in
+//! [`finish_switch`], once the switch has saved everything (a Release store). A core about to
+//! switch to a thread waits while its `on_cpu` is set (an Acquire load), a wait bounded by the
+//! few instructions left of the other core's switch; a core stealing work skips such threads.
 //!
 //! Preemption happens *inside* the timer interrupt: the tick hook runs on the interrupted
 //! thread's kernel stack with IF clear and calls `schedule`. The preempted thread later resumes
 //! there, returns through the interrupt handler and `iretq` restores its interrupt flag. A
-//! thread that switched away in `yield_now`/`join` resumes in `schedule` and restores IF itself.
-//! A new thread's first switch "returns" into `context`'s trampoline, which calls
-//! [`thread_start`].
+//! thread that switched away in `yield_now` or `block_on` resumes in `schedule` and restores IF
+//! itself: interrupt state saved by an `IrqOff` belongs to the thread, and `context::switch`
+//! saves and restores RFLAGS. A new thread's first switch "returns" into `context`'s
+//! trampoline, which calls [`thread_start`].
+//!
+//! A thread can move to another core whenever it is switched out. So no code here keeps a
+//! `&PerCpu` (or a core index) across a point where the thread may be switched out: it calls
+//! `percpu::current()` again after every switch (see `percpu`'s "References").
 //!
 //! # Address spaces
 //!
@@ -42,11 +67,12 @@
 //!
 //! # Reaping
 //!
-//! A thread is reaped once it has `Exited`: its kernel stack is freed, and for a user thread
-//! its process is told how it ended (`Process::ended`, which releases everything the process
-//! held and then raises its `SIG_EXITED`). A joinable thread is reaped by [`join`]; a detached
-//! one (every process started by `user::process::spawn`) by the reaper, a kernel thread that
-//! [`init`] starts and that waits for detached threads to exit.
+//! A started thread holds a reference to itself (`SchedState::own`) until it is reaped. A
+//! thread is reaped once it has `Exited`: its kernel stack is freed, it leaves the registry,
+//! and for a user thread its process is told how it ended (`Process::ended`, which releases
+//! everything the process held and then raises its `SIG_EXITED`). A joinable thread is reaped
+//! by [`join`]; a detached one (every process started by `user::process::spawn`) by the reaper,
+//! a kernel thread that [`init`] starts and that waits for detached threads to exit.
 //!
 //! # Killing
 //!
@@ -66,15 +92,20 @@
 //!
 //! # Locks
 //!
-//! Order: waiter lists, then [`THREADS`], then a CPU's `run_queue`. All are `IrqSpinLock`s,
-//! so a timer tick can never interrupt a holder (on the same CPU) and deadlock against it.
+//! Order: waiter lists, then a thread's own lock (`Thread::sched`), then a core's run queue
+//! (and the reaper's queue). Never two threads' locks at once, and never two run-queue locks
+//! (but by a core stealing, in core-index order). The registry ([`THREADS`]) is taken alone.
+//! All are `IrqSpinLock`s, so a timer tick can never interrupt a holder (on the same CPU) and
+//! deadlock against it. No last reference to a thread is dropped under any of them.
 
+mod runqueue;
 mod thread;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
-use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use sumi_abi::KILL_BY_MANAGE;
 use x86_64::instructions::interrupts;
@@ -89,75 +120,118 @@ use crate::object::wait::{self, WaitNodes, WaiterList};
 use crate::sync::{IrqOff, IrqSpinLock};
 use crate::time;
 use crate::user::process::Process;
-use thread::Thread;
-use thread::WaitState;
-pub use thread::{ExitStatus, ThreadId, ThreadState};
+pub use runqueue::{KERNEL_PRIORITY, RunQueue};
+pub use thread::{ExitStatus, Thread, ThreadId, ThreadState};
+use thread::{SchedState, WaitState};
 
 /// Time slice in timer ticks (8 ms at 250 Hz).
 pub const SLICE_TICKS: u32 = 2;
 
-/// Kernel heap a user thread takes besides its kernel stack: the thread and its entry record,
-/// plus an estimate of its share of a [`THREADS`] tree node and of its CPU's run queue.
-/// Charged to its process's job as part of the process.
+/// The level a process's first thread starts at.
+pub const PRIORITY_DEFAULT: u8 = 16;
+
+/// Kernel heap a user thread takes besides its kernel stack: the thread in its `Arc` and its
+/// entry record, plus an estimate of its share of a [`THREADS`] tree node. Charged to its
+/// process's job as part of the process.
 pub const USER_THREAD_BYTES: u64 =
-    (size_of::<Thread>() + size_of::<UserEntry>()) as u64 + THREAD_TABLE_SHARE;
+    (size_of::<Thread>() + 2 * size_of::<usize>() + size_of::<UserEntry>()) as u64
+        + THREAD_TABLE_SHARE;
 /// A B-tree node holds up to 11 threads and at least 5 (but for the root); 96 bytes per thread
-/// covers a node's ~200 bytes, the tree's inner nodes and a run-queue slot.
+/// covers a node's ~200 bytes and the tree's inner nodes.
 const THREAD_TABLE_SHARE: u64 = 96;
 
 /// Frames of a kernel stack, charged to the job of a user thread's process.
 const KSTACK_FRAMES: u64 = kstack::STACK_SIZE / 4096;
 
-/// Every thread that has not been reaped, by id. Boxed so a thread's `saved_rsp` stays put
-/// while `context::switch` writes it outside the lock.
-static THREADS: IrqSpinLock<BTreeMap<ThreadId, Box<Thread>>> = IrqSpinLock::new(BTreeMap::new());
+/// Every thread that has not been reaped, by id, for lookups by id ([`lookup`]). Weak: a
+/// thread keeps itself alive (see "Reaping"). Taken alone, and never by switching, waking or
+/// the tick.
+static THREADS: IrqSpinLock<BTreeMap<ThreadId, Weak<Thread>>> = IrqSpinLock::new(BTreeMap::new());
 
 /// The reaper thread waits here for detached threads to exit.
 static REAPER: WaiterList = WaiterList::new();
 
+/// Detached threads that have exited, for the reaper: a run queue used as one FIFO (an exited
+/// thread's run-queue link is free), so queueing allocates nothing.
+static REAP: IrqSpinLock<RunQueue> = IrqSpinLock::new(RunQueue::new());
+
+/// Every thread blocked in [`block_on`] with a deadline is linked into this list too; the
+/// tick walks it once the earliest deadline has passed.
+static TIMED: WaiterList = WaiterList::new();
+
 /// No thread blocked in [`block_on`] has a deadline before this (nanoseconds since boot;
 /// `u64::MAX`: none). It may be earlier than the true minimum (a thread woken before its
-/// deadline does not raise it), which only costs [`tick`] a scan. Written under [`THREADS`].
+/// deadline does not raise it), which only costs [`tick`] a walk of [`TIMED`].
 static NEXT_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Per-CPU scheduler state (lives in `PerCpu::run_queue`).
-pub struct RunQueue {
-    /// Ready threads, run in FIFO order.
-    ready: VecDeque<ThreadId>,
-    /// This CPU's idle thread (0 before `init`).
-    idle: ThreadId,
+/// A core's own scheduling state (in its `PerCpu`). Touched only by that core, with interrupts
+/// disabled: the atomics are Relaxed.
+pub struct CoreSched {
+    /// The core's idle thread (null before the scheduler starts on it).
+    idle: AtomicPtr<Thread>,
     /// Ticks the running thread has used of its slice.
-    slice_ticks: u32,
-    /// Set by an exiting thread's last `schedule`; consumed by `finish_switch` on the next one.
-    exited: Option<(ThreadId, ExitStatus)>,
+    slice_ticks: AtomicU32,
+    /// The thread this core just switched away from, for [`finish_switch`] (null otherwise).
+    prev: AtomicPtr<Thread>,
 }
 
-impl RunQueue {
-    pub const fn new() -> Self {
-        RunQueue {
-            ready: VecDeque::new(),
-            idle: 0,
-            slice_ticks: 0,
-            exited: None,
+impl CoreSched {
+    pub const fn new() -> CoreSched {
+        CoreSched {
+            idle: AtomicPtr::new(ptr::null_mut()),
+            slice_ticks: AtomicU32::new(0),
+            prev: AtomicPtr::new(ptr::null_mut()),
         }
+    }
+
+    /// The core's idle thread.
+    fn idle(&self) -> &Thread {
+        let idle = self.idle.load(Ordering::Relaxed);
+        assert!(!idle.is_null(), "sched: no idle thread on this core");
+        // SAFETY: set by `init` from a thread whose own reference keeps it alive for good
+        // (an idle thread never exits, so it is never reaped).
+        unsafe { &*idle }
     }
 }
 
 /// Why the running thread gives up the CPU.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Switch {
-    /// Yield or preemption: stays Ready and goes to the back of the queue (unless nothing else
-    /// is ready, in which case it keeps running).
+    /// Yield or preemption: stays Ready and goes to the back of its level's queue, unless no
+    /// thread of its level or higher is ready, in which case it keeps running.
     Yield,
-    /// The caller already marked itself Blocked; someone else will wake it.
+    /// The caller already marked itself Blocked (someone else will wake it) or exiting.
     Block,
-    Exit(ExitStatus),
 }
 
-fn thread_mut(threads: &mut BTreeMap<ThreadId, Box<Thread>>, id: ThreadId) -> &mut Thread {
-    threads
-        .get_mut(&id)
-        .unwrap_or_else(|| panic!("sched: no thread {id}"))
+/// The running thread, for its own use. The reference is valid while the thread runs: its own
+/// reference keeps it alive until it is reaped, which needs it to have exited. Never handed to
+/// another thread.
+fn me() -> &'static Thread {
+    // With interrupts off, so that the thread does not move between finding its core and
+    // reading that core's field.
+    let _irq = IrqOff::new();
+    let t = percpu::current().current_thread();
+    assert!(!t.is_null(), "sched: no thread is running yet");
+    // SAFETY: `current` points at the running thread (set by `schedule`), alive as above.
+    unsafe { &*t }
+}
+
+/// The running thread. Takes no global lock.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later syscalls)
+pub fn current() -> Arc<Thread> {
+    me().arc()
+}
+
+/// The process of the running thread (`None` for a kernel thread). Takes no global lock.
+pub fn current_process() -> Option<Arc<Process>> {
+    me().process.clone()
+}
+
+/// Thread `id`, unless it has been reaped.
+pub fn lookup(id: ThreadId) -> Option<Arc<Thread>> {
+    let weak = THREADS.lock().get(&id).cloned();
+    weak?.upgrade()
 }
 
 /// Makes the boot flow's continuation (`main`) the first thread, starts the idle thread and
@@ -166,31 +240,47 @@ fn thread_mut(threads: &mut BTreeMap<ThreadId, Box<Thread>>, id: ThreadId) -> &m
 pub fn init(main: fn()) -> ! {
     interrupts::disable();
     let cpu = percpu::current();
-    let idle = Thread::new("idle", thread_start, idle_loop as fn() as usize)
+    let idle = Thread::new_idle(thread_start, idle_loop as fn() as usize)
         .expect("sched: no memory for the idle thread");
-    let reaper = Thread::new("reaper", thread_start, reaper_loop as fn() as usize)
-        .expect("sched: no memory for the reaper thread");
-    let mut first = Thread::new("kmain", thread_start, main as usize)
-        .expect("sched: no memory for the first thread");
-    first.state = ThreadState::Running;
-    let (top, rsp) = (first.kstack_top(), first.saved_rsp);
+    let new_kernel = |name, entry: fn()| {
+        Thread::new(
+            name,
+            thread_start,
+            entry as usize,
+            KERNEL_PRIORITY,
+            None,
+            None,
+        )
+        .unwrap_or_else(|| panic!("sched: no memory for the {name} thread"))
+    };
+    let reaper = new_kernel("reaper", reaper_loop);
+    let first = new_kernel("kmain", main);
+    let core = cpu.core_sched();
+    assert!(
+        core.idle.load(Ordering::Relaxed).is_null(),
+        "sched::init called twice"
+    );
+    register(&idle);
+    core.idle
+        .store(Arc::as_ptr(&idle).cast_mut(), Ordering::Relaxed);
+    enqueue_new(reaper);
+    register(&first);
     {
-        let mut rq = cpu.run_queue().lock();
-        assert_eq!(rq.idle, 0, "sched::init called twice");
-        rq.idle = idle.id;
-        rq.ready.push_back(reaper.id);
+        let mut s = first.sched.lock();
+        s.state = ThreadState::Running;
+        s.last_cpu = cpu.index();
     }
-    cpu.set_current_thread(first.id);
-    {
-        let mut threads = THREADS.lock();
-        threads.insert(idle.id, idle);
-        threads.insert(reaper.id, reaper);
-        threads.insert(first.id, first);
-    }
+    first.on_cpu.store(true, Ordering::Relaxed);
+    cpu.set_current_thread(Arc::as_ptr(&first));
+    let top = first.kstack_top();
+    // SAFETY: the thread is new: nothing else switches to it.
+    let rsp = unsafe { first.saved_rsp() };
     gdt::set_kernel_stack(top);
     cpu.set_kernel_rsp(top);
+    // Their own references keep them alive.
+    drop((idle, first));
     time::on_tick(tick);
-    kok!(tag: "sched", "preemptive, {} ms slice", SLICE_TICKS * 1000 / TIMER_HZ);
+    kok!(tag: "sched", "preemptive, {} ms slice, priority levels 0-{KERNEL_PRIORITY}", SLICE_TICKS * 1000 / TIMER_HZ);
     let mut boot_rsp = 0u64;
     // SAFETY: interrupts are disabled; `rsp` was built by `init_stack` on a freshly allocated
     // stack; `boot_rsp` is a valid slot for the (never used) boot context.
@@ -202,8 +292,8 @@ pub fn init(main: fn()) -> ! {
 /// interrupts disabled). `entry` is the thread's `fn()`.
 extern "C" fn thread_start(entry: usize) -> ! {
     finish_switch();
-    // SAFETY: every `Thread::new(.., thread_start, arg)` in this module passes a `fn()` cast
-    // to `usize` as `arg`.
+    // SAFETY: every `Thread::new(.., thread_start, arg, ..)` in this module passes a `fn()`
+    // cast to `usize` as `arg`.
     let entry = unsafe { core::mem::transmute::<usize, fn()>(entry) };
     interrupts::enable();
     entry();
@@ -214,7 +304,7 @@ extern "C" fn thread_start(entry: usize) -> ! {
 fn idle_loop() {
     loop {
         interrupts::disable();
-        let has_work = !percpu::current().run_queue().lock().ready.is_empty();
+        let has_work = percpu::current().run_queue().lock().highest().is_some();
         if has_work {
             schedule(Switch::Yield);
         } else {
@@ -228,135 +318,181 @@ fn idle_loop() {
 /// The reaper: reaps detached threads as they exit (see the module docs). Never exits.
 fn reaper_loop() {
     loop {
-        let take = || {
-            let mut threads = THREADS.lock();
-            let id = threads
-                .values()
-                .find(|t| t.detached && matches!(t.state, ThreadState::Exited(_)))?
-                .id;
-            threads.remove(&id)
-        };
         // Woken by `finish_switch` when a detached thread has exited.
-        if let Wake::Ready(t) = block_on(&[&REAPER], None, take) {
-            reap(*t);
+        if let Wake::Ready(t) = block_on(&[&REAPER], None, || REAP.lock().pop_highest()) {
+            reap(t);
         }
     }
 }
 
-/// Frees an exited thread's kernel stack, then tells its process (if any) how it ended, and
-/// returns that. Runs in a kernel thread, with interrupts enabled and no lock held: the
-/// process's teardown drops its objects and its address space.
-fn reap(t: Thread) -> ExitStatus {
-    let (status, stack, charge, process) = t.into_parts();
-    // It is off its stack for good (see `finish_switch`), so the stack can go; and it was
-    // switched out, so no CR3 refers to its address space any more.
+/// Frees an exited thread's kernel stack, takes it out of the registry, then tells its process
+/// (if any) how it ended, and returns that. Runs in a kernel thread, with interrupts enabled
+/// and no lock held: the process's teardown drops its objects and its address space.
+fn reap(t: Arc<Thread>) -> ExitStatus {
+    let (status, own) = {
+        let mut s = t.sched.lock();
+        let ThreadState::Exited(status) = s.state else {
+            panic!("thread {} ({}) reaped while {:?}", t.id, t.name, s.state);
+        };
+        (status, s.own.take())
+    };
+    let entry = THREADS.lock().remove(&t.id);
+    drop(entry);
+    // SAFETY: it has exited: it is off its stack for good (see `finish_switch`), no core
+    // switches to it again, and only its reaper gets here. It was switched out, so no CR3
+    // refers to its address space any more.
+    let (stack, charge) = unsafe { t.take_stack() };
     kstack::free(stack);
     drop(charge);
-    if let Some(process) = process {
+    if let Some(process) = &t.process {
         process.ended(status);
     }
+    drop(own);
     status
 }
 
 /// The timer tick hook (interrupt context, IF clear): wakes waiters whose deadline has passed,
-/// and preempts the running thread once its slice is used up.
+/// and preempts the running thread once its slice is used up or a higher level is ready.
 fn tick() {
     wake_expired();
     let cpu = percpu::current();
-    let expired = {
-        let mut rq = cpu.run_queue().lock();
-        // The idle thread is not preempted: it checks the queue after every interrupt itself.
-        if cpu.current_thread() == rq.idle {
-            false
-        } else {
-            rq.slice_ticks += 1;
-            rq.slice_ticks >= SLICE_TICKS
-        }
-    };
-    if expired {
+    let cur = me();
+    // The idle thread is not preempted: it checks the queue after every interrupt itself.
+    if cur.idle {
+        return;
+    }
+    let slice_used =
+        cpu.core_sched().slice_ticks.fetch_add(1, Ordering::Relaxed) + 1 >= SLICE_TICKS;
+    let priority = cur.sched.lock().priority;
+    let outranked = cpu
+        .run_queue()
+        .lock()
+        .highest()
+        .is_some_and(|h| h > priority);
+    if slice_used || outranked {
         #[cfg(feature = "ktest")]
-        {
-            let mut threads = THREADS.lock();
-            let t = thread_mut(&mut threads, cpu.current_thread());
-            if t.in_syscall {
-                t.syscall_preemptions += 1;
-            }
+        if cur.in_syscall.load(Ordering::Relaxed) {
+            cur.syscall_preemptions.fetch_add(1, Ordering::Relaxed);
         }
         schedule(Switch::Yield);
     }
 }
 
 /// Switches to the next ready thread (or the idle thread). Interrupts must be disabled. Returns
-/// when the calling thread is switched back in (never, for `Switch::Exit`).
+/// when the calling thread is switched back in (never, for an exiting thread).
 fn schedule(why: Switch) {
-    debug_assert!(
+    assert!(
         !interrupts::are_enabled(),
         "schedule with interrupts enabled"
     );
     let cpu = percpu::current();
-    let cur = cpu.current_thread();
-    let (old_rsp, new_rsp) = {
-        let mut threads = THREADS.lock();
-        let mut rq = cpu.run_queue().lock();
-        rq.slice_ticks = 0;
-        let next = match rq.ready.pop_front() {
-            Some(next) => next,
-            None if why == Switch::Yield => return,
-            None => rq.idle,
-        };
-        match why {
-            Switch::Yield => {
-                thread_mut(&mut threads, cur).state = ThreadState::Ready;
-                if cur != rq.idle {
-                    rq.ready.push_back(cur);
-                }
+    let cur = me();
+    cpu.core_sched().slice_ticks.store(0, Ordering::Relaxed);
+    let next = match why {
+        Switch::Yield => {
+            let mut s = cur.sched.lock();
+            let mut rq = cpu.run_queue().lock();
+            match rq.highest() {
+                Some(h) if cur.idle || h >= s.priority => {}
+                // Nothing of its level or higher is ready: it keeps the CPU.
+                _ => return,
             }
-            Switch::Block => {
-                debug_assert_eq!(thread_mut(&mut threads, cur).state, ThreadState::Blocked)
+            s.state = ThreadState::Ready;
+            if !cur.idle {
+                s.last_cpu = cpu.index();
+                rq.push(cur.arc(), s.priority);
             }
-            Switch::Exit(status) => {
-                assert!(rq.exited.is_none(), "sched: previous exit not finished");
-                rq.exited = Some((cur, status));
-            }
+            // Not `cur`: something of its level or higher was queued before it.
+            rq.pop_highest().expect("a ready thread")
         }
-        drop(rq);
-        let n = thread_mut(&mut threads, next);
-        n.state = ThreadState::Running;
-        let (top, new_rsp) = (n.kstack_top(), n.saved_rsp);
-        // `next`'s process outlives this activation: it is only dropped when `next` is reaped.
-        vmm::switch_to(n.process.as_deref().map(|p| p.root()));
-        cpu.set_current_thread(next);
-        gdt::set_kernel_stack(top);
-        cpu.set_kernel_rsp(top);
-        (&raw mut thread_mut(&mut threads, cur).saved_rsp, new_rsp)
-        // Both locks are released here, before the switch.
+        Switch::Block => {
+            let next = cpu.run_queue().lock().pop_highest();
+            next.unwrap_or_else(|| cpu.core_sched().idle().arc())
+        }
     };
-    // SAFETY: interrupts are disabled. `old_rsp` points into the current thread's boxed
-    // `Thread`, which cannot be reaped while it runs (it is not `Exited` until `finish_switch`
-    // on the next thread). `new_rsp` was saved by `switch` or built by `init_stack` on the next
-    // thread's stack, which stays mapped until that thread is reaped.
-    unsafe { context::switch(old_rsp, new_rsp) };
+    if ptr::eq(&*next, cur) {
+        // Woken and queued on this core before it switched away: it runs on. (Its own
+        // reference keeps it alive, so `next` is not the last.)
+        cur.sched.lock().state = ThreadState::Running;
+        drop(next);
+        return;
+    }
+    switch_to(cpu, cur, next);
+    // Possibly on another core now: `cpu` is stale.
     finish_switch();
 }
 
-/// Runs on the incoming thread right after every switch (interrupts disabled). Completes the
-/// exit of the outgoing thread, if it exited: it is now off its stack, so it becomes `Exited`
-/// and its joiner is woken.
+/// Switches from the running thread `cur` to `next` on core `cpu`; returns when `cur` is
+/// switched back in (on whichever core). Interrupts disabled, no lock held.
+fn switch_to(cpu: &PerCpu, cur: &Thread, next: Arc<Thread>) {
+    // The hand-off: wait until no core is still switching away from `next` (Acquire, paired
+    // with the Release in `finish_switch`, so its saved stack pointer is visible).
+    while next.on_cpu.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    // Relaxed: until `next` is queued again (under a run-queue lock, which orders this store
+    // before anyone reads it there), only this core looks at it.
+    next.on_cpu.store(true, Ordering::Relaxed);
+    {
+        let mut s = next.sched.lock();
+        s.state = ThreadState::Running;
+        s.last_cpu = cpu.index();
+    }
+    // `next`'s process outlives this activation: it is dropped only with the thread, after it
+    // has been reaped.
+    vmm::switch_to(next.process.as_deref().map(|p| p.root()));
+    let top = next.kstack_top();
+    gdt::set_kernel_stack(top);
+    cpu.set_kernel_rsp(top);
+    cpu.core_sched()
+        .prev
+        .store(ptr::from_ref(cur).cast_mut(), Ordering::Relaxed);
+    cpu.set_current_thread(Arc::as_ptr(&next));
+    // SAFETY: `on_cpu` was seen clear above, so nothing writes `next`'s saved stack pointer;
+    // `cur` runs here (its `on_cpu` is set), so its slot is ours to write.
+    let (old_rsp, new_rsp) = unsafe { (cur.saved_rsp_slot(), next.saved_rsp()) };
+    // Not the last reference: `next` is not Exited, so its own reference is still there.
+    drop(next);
+    // SAFETY: interrupts are disabled. `old_rsp` is in `cur`, alive while it runs (and until it
+    // is reaped, which needs it switched out first). `new_rsp` was saved by `switch` or built
+    // by `init_stack` on the next thread's stack, which stays mapped until it is reaped.
+    unsafe { context::switch(old_rsp, new_rsp) };
+}
+
+/// Runs on the incoming thread right after every switch (interrupts disabled): releases the
+/// outgoing thread to other cores (clears its `on_cpu`), and completes its exit if it exited:
+/// it is now off its stack, so it becomes `Exited` and its joiner (or the reaper) is woken.
 fn finish_switch() {
-    let cpu = percpu::current();
-    let exited = cpu.run_queue().lock().exited.take();
-    if let Some((id, status)) = exited {
-        let mut threads = THREADS.lock();
-        let t = thread_mut(&mut threads, id);
-        t.state = ThreadState::Exited(status);
-        let detached = t.detached;
-        if let Some(joiner) = t.joiner.take() {
-            wake(&mut threads, cpu, joiner);
-        }
-        drop(threads);
-        if detached {
-            REAPER.wake_all();
-        }
+    let core = percpu::current().core_sched();
+    let prev = core.prev.swap(ptr::null_mut(), Ordering::Relaxed);
+    if prev.is_null() {
+        // The first switch on this core.
+        return;
+    }
+    // SAFETY: `prev` ran on this core until the switch. It is not reaped before it is
+    // `Exited`, which happens only below.
+    let prev = unsafe { &*prev };
+    let exiting = prev.sched.lock().exiting.take();
+    // Release: its registers are saved; a core that sees this clear (Acquire) may run it. From
+    // here on another core may run it (and it may exit and be reaped), so it is not touched
+    // again, unless it was exiting: then nothing runs or reaps it before it is `Exited`.
+    prev.on_cpu.store(false, Ordering::Release);
+    let Some(status) = exiting else {
+        return;
+    };
+    let (joiner, detached) = {
+        let mut s = prev.sched.lock();
+        s.state = ThreadState::Exited(status);
+        (s.joiner.take(), s.detached)
+    };
+    // A joinable `prev` may be reaped from here on; only a detached one is touched again, and
+    // only the reaper reaps that, once it is queued for it.
+    if let Some(joiner) = joiner {
+        wake_waiter(&joiner);
+    }
+    if detached {
+        REAP.lock().push(prev.arc(), 0);
+        REAPER.wake_all();
     }
 }
 
@@ -367,30 +503,31 @@ fn wake_expired() {
     if now < NEXT_DEADLINE.load(Ordering::Relaxed) {
         return;
     }
-    let cpu = percpu::current();
-    let mut threads = THREADS.lock();
-    let mut rq = cpu.run_queue().lock();
     let mut next = u64::MAX;
-    for t in threads.values_mut() {
-        match t.wait.deadline {
-            Some(d) if t.wait.blocked && d <= now => {
-                t.wait.blocked = false;
-                t.state = ThreadState::Ready;
-                rq.ready.push_back(t.id);
+    TIMED.for_each_waiter(|t| {
+        let mut s = t.sched.lock();
+        match s.wait.deadline {
+            Some(d) if s.wait.blocked && d <= now => {
+                s.wait.blocked = false;
+                make_ready(t, &mut s);
             }
-            Some(d) if t.wait.blocked => next = next.min(d),
+            Some(d) if s.wait.blocked => next = next.min(d),
             _ => {}
         }
-    }
+    });
+    // Sound on one core, where no thread starts a wait during this walk (interrupts are off).
+    // With several, a deadline lowered meanwhile could be overwritten: per-core timer queues
+    // replace this walk before other cores run threads.
     NEXT_DEADLINE.store(next, Ordering::Relaxed);
 }
 
-/// Makes a Blocked thread Ready and queues it on `cpu`.
-fn wake(threads: &mut BTreeMap<ThreadId, Box<Thread>>, cpu: &PerCpu, id: ThreadId) {
-    let t = thread_mut(threads, id);
-    debug_assert_eq!(t.state, ThreadState::Blocked);
-    t.state = ThreadState::Ready;
-    cpu.run_queue().lock().ready.push_back(id);
+/// Makes thread `t`, whose locked state `s` is, Ready and queues it on this core. (Interrupts
+/// are off: `s` is held.)
+fn make_ready(t: &Thread, s: &mut SchedState) {
+    let cpu = percpu::current();
+    s.state = ThreadState::Ready;
+    s.last_cpu = cpu.index();
+    cpu.run_queue().lock().push(t.arc(), s.priority);
 }
 
 /// How [`block_on`] returned.
@@ -423,119 +560,165 @@ pub fn block_on<R>(
     deadline: Option<u64>,
     ready: impl FnOnce() -> Option<R>,
 ) -> Wake<R> {
+    // Held across the switch: the thread resumes with interrupts off, wherever it resumes.
     let _irq = IrqOff::new();
     if deadline.is_some_and(|d| time::nanos_since_boot() >= d) {
         return ready().map_or(Wake::TimedOut, Wake::Ready);
     }
-    let me = percpu::current().current_thread();
+    let me = me();
+    assert!(lists.len() <= wait::MAX_WAIT_LISTS, "wait: too many lists");
+    // With a deadline, the list the tick walks too.
+    let mut all: [&WaiterList; wait::MAX_WAIT_LISTS + 1] = [&TIMED; wait::MAX_WAIT_LISTS + 1];
+    all[..lists.len()].copy_from_slice(lists);
+    let all = &all[..lists.len() + usize::from(deadline.is_some())];
     let mut nodes = WaitNodes::new();
     // SAFETY: `nodes` stays in this frame, untouched, until `unlink` below, and `lists` is
-    // borrowed for this whole call. If the thread exits in between (from inside `ready`),
-    // `end` unlinks the nodes first, using the record made here; the lists are still alive
-    // then, since nothing on the stack of a thread that exits is dropped.
-    let linked = unsafe { nodes.link(me, lists) };
+    // borrowed for this whole call (`TIMED` is static). If the thread exits in between (from
+    // inside `ready`), `end` unlinks the nodes first, using the record made here; the lists
+    // are still alive then, since nothing on the stack of a thread that exits is dropped.
+    let linked = unsafe { nodes.link(me, all) };
     let killed = {
-        let mut threads = THREADS.lock();
-        let t = thread_mut(&mut threads, me);
-        t.wait = WaitState {
+        let mut s = me.sched.lock();
+        s.wait = WaitState {
             linked: Some(linked),
             deadline,
             ..WaitState::default()
         };
-        t.kill
+        s.kill
     };
     let woke = if killed {
         Wake::Killed
     } else if let Some(r) = ready() {
         Wake::Ready(r)
     } else {
-        let mut threads = THREADS.lock();
-        let t = thread_mut(&mut threads, me);
-        // A kill since the check above set `pending` (we are linked).
-        if !t.wait.pending {
-            t.state = ThreadState::Blocked;
-            t.wait.blocked = true;
+        let mut s = me.sched.lock();
+        // A kill or wakeup since the check above set `pending` (we are linked).
+        if !s.wait.pending {
+            s.state = ThreadState::Blocked;
+            s.wait.blocked = true;
             if let Some(d) = deadline {
                 NEXT_DEADLINE.fetch_min(d, Ordering::Relaxed);
             }
-            drop(threads);
+            drop(s);
             // Woken by `wake_waiter`, `kill_thread` or `wake_expired`.
             schedule(Switch::Block);
         }
         Wake::Woken
     };
-    let linked = core::mem::take(&mut thread_mut(&mut THREADS.lock(), me).wait).linked;
+    let linked = core::mem::take(&mut me.sched.lock().wait).linked;
     // SAFETY: linked above and not unlinked since: only `end` would, and this thread has not
     // exited. `nodes` has not been touched.
     unsafe { wait::unlink(linked.expect("sched: the wait record was lost")) };
     woke
 }
 
-/// Wakes thread `id` if it is blocked in [`block_on`]. If it is in `block_on` but has not
+/// Wakes thread `t` if it is blocked in [`block_on`]. If it is in `block_on` but has not
 /// blocked yet, it checks again instead of blocking. Does nothing to a thread that is not
-/// waiting, or is gone.
-pub fn wake_waiter(id: ThreadId) {
-    let mut threads = THREADS.lock();
-    if threads.contains_key(&id) {
-        wake_if_waiting(&mut threads, id);
-    }
+/// waiting.
+pub fn wake_waiter(t: &Thread) {
+    wake_if_waiting(t, &mut t.sched.lock());
 }
 
-/// [`wake_waiter`] for a thread known to be in the table, under its lock.
-fn wake_if_waiting(threads: &mut BTreeMap<ThreadId, Box<Thread>>, id: ThreadId) {
-    let t = thread_mut(threads, id);
-    if t.wait.blocked {
-        t.wait.blocked = false;
-        wake(threads, percpu::current(), id);
-    } else if t.wait.linked.is_some() {
-        t.wait.pending = true;
+/// [`wake_waiter`] for thread `t`, whose locked state `s` is.
+fn wake_if_waiting(t: &Thread, s: &mut SchedState) {
+    if s.wait.blocked {
+        assert_eq!(s.state, ThreadState::Blocked, "sched: a waiter not blocked");
+        s.wait.blocked = false;
+        make_ready(t, s);
+    } else if s.wait.linked.is_some() {
+        s.wait.pending = true;
     }
 }
 
 /// Marks user thread `id` killed (see the module docs) and wakes it if it is waiting. Does
-/// nothing to a thread that has exited or is gone.
+/// nothing to a thread that is exiting, has exited, or is gone.
 pub fn kill_thread(id: ThreadId) {
-    let mut threads = THREADS.lock();
-    let Some(t) = threads.get_mut(&id) else {
+    let Some(t) = lookup(id) else {
         return;
     };
-    if matches!(t.state, ThreadState::Exited(_)) {
-        return;
+    {
+        let mut s = t.sched.lock();
+        if s.exiting.is_none() && !matches!(s.state, ThreadState::Exited(_)) {
+            s.kill = true;
+            wake_if_waiting(&t, &mut s);
+        }
     }
-    t.kill = true;
-    wake_if_waiting(&mut threads, id);
+    drop(t);
 }
 
 /// Ends the calling thread with `Killed { vector: KILL_BY_MANAGE }` if it was killed;
 /// otherwise returns. Call only where the thread holds no reference that must be dropped (at
 /// a system call's return, or on an interrupt from ring 3), with interrupts disabled.
 pub fn exit_if_killed() {
-    let me = percpu::current().current_thread();
-    if thread_mut(&mut THREADS.lock(), me).kill {
+    if me().sched.lock().kill {
         exit_killed(KILL_BY_MANAGE);
     }
 }
 
-/// Creates a kernel thread running `entry` and queues it on this CPU. Returning from `entry`
-/// is `exit(0)`. The thread stays in the table until someone [`join`]s it. `None` if there is
-/// no memory for its stack.
+/// Sets thread `t`'s level (at most [`KERNEL_PRIORITY`]). A ready thread moves to the back of
+/// its new level's queue. If the calling thread lowered itself below the highest ready level,
+/// it gives up the CPU.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later syscalls)
+pub fn set_priority(t: &Arc<Thread>, priority: u8) {
+    assert!(
+        priority <= KERNEL_PRIORITY,
+        "sched: no priority level {priority}"
+    );
+    assert!(!t.idle, "sched: the idle thread has no level");
+    let _irq = IrqOff::new();
+    {
+        let mut s = t.sched.lock();
+        s.priority = priority;
+        if s.state == ThreadState::Ready
+            && let Some(cpu) = percpu::get(s.last_cpu)
+        {
+            let mut rq = cpu.run_queue().lock();
+            // Not there: a core has just taken it to run it.
+            if let Some(queued) = rq.remove(t) {
+                rq.push(queued, priority);
+            }
+        }
+    }
+    let outranked = || {
+        percpu::current()
+            .run_queue()
+            .lock()
+            .highest()
+            .is_some_and(|h| h > priority)
+    };
+    if ptr::eq(&**t, me()) && outranked() {
+        schedule(Switch::Yield);
+    }
+}
+
+/// Creates a kernel thread running `entry` at [`KERNEL_PRIORITY`] and queues it on this CPU.
+/// Returning from `entry` is `exit(0)`. The thread stays registered until someone [`join`]s
+/// it. `None` if there is no memory for its stack.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
 pub fn spawn_kernel(entry: fn(), name: &'static str) -> Option<ThreadId> {
-    Some(enqueue_new(Thread::new(
+    let t = Thread::new(
         name,
         thread_start,
         entry as usize,
-    )?))
+        KERNEL_PRIORITY,
+        None,
+        None,
+    )?;
+    Some(enqueue_new(t))
 }
 
-/// Adds the new thread `t` to the table and queues it on this CPU.
-fn enqueue_new(t: Box<Thread>) -> ThreadId {
-    let id = t.id;
-    let cpu = percpu::current();
-    let mut threads = THREADS.lock();
-    threads.insert(id, t);
-    cpu.run_queue().lock().ready.push_back(id);
-    id
+/// Gives thread `t` its own reference and adds it to the registry.
+fn register(t: &Arc<Thread>) {
+    t.sched.lock().own = Some(t.clone());
+    let old = THREADS.lock().insert(t.id, Arc::downgrade(t));
+    assert!(old.is_none(), "sched: thread {} registered twice", t.id);
+}
+
+/// Registers the new thread `t` and queues it on this CPU.
+fn enqueue_new(t: Arc<Thread>) -> ThreadId {
+    register(&t);
+    make_ready(&t, &mut t.sched.lock());
+    t.id
 }
 
 /// Where a new user thread enters ring 3.
@@ -547,7 +730,7 @@ struct UserEntry {
 /// A user thread that has been made but not started: everything it needs is allocated and
 /// charged, so [`start`] cannot fail. Dropping it frees it all again.
 pub struct UserThread {
-    thread: Option<Box<Thread>>,
+    thread: Option<Arc<Thread>>,
     /// Its `Box<UserEntry>`, leaked into its initial stack; taken back by the thread itself
     /// once it runs, or by `drop` if it never does.
     entry: *mut UserEntry,
@@ -565,7 +748,8 @@ impl UserThread {
     /// Marks it killed before it starts: once started, it ends as
     /// `Killed { vector: KILL_BY_MANAGE }` without entering ring 3 ([`user_thread_start`]).
     pub fn kill_before_start(&mut self) {
-        self.thread.as_mut().expect("an unstarted thread").kill = true;
+        let t = self.thread.as_ref().expect("an unstarted thread");
+        t.sched.lock().kill = true;
     }
 }
 
@@ -574,44 +758,48 @@ impl Drop for UserThread {
         let Some(t) = self.thread.take() else {
             return;
         };
-        let (stack, charge, process) = t.into_unstarted();
-        kstack::free(stack);
-        drop(charge);
+        // The only reference (it never started): dropping it frees its stack, then releases
+        // the stack's charge and its process.
+        drop(t);
         // SAFETY: `entry` came from `Box::into_raw` in `new_user_thread`, and the thread never
         // ran, so nothing else took it back.
         drop(unsafe { Box::from_raw(self.entry) });
-        drop(process);
     }
 }
 
-/// Makes a thread that will run in `process`, entering ring 3 at `rip` with stack pointer
-/// `rsp`, without starting it. Its kernel stack is charged to the process's job first (its
-/// heap is part of the process's charge). `None` if there is no memory or no room in the job
-/// for its stack.
+/// Makes a thread that will run in `process` at [`PRIORITY_DEFAULT`], entering ring 3 at `rip`
+/// with stack pointer `rsp`, without starting it. Its kernel stack is charged to the process's
+/// job first (its heap is part of the process's charge). `None` if there is no memory or no
+/// room in the job for its stack.
 ///
 /// The kernel's own page tables for the kernel-stack window are not charged: they are shared,
 /// never freed, and bounded by the number of stacks in use at once.
 pub fn new_user_thread(process: Arc<Process>, rip: u64, rsp: u64) -> Option<UserThread> {
     let charge = Job::charge(&process.job, ChargeKind::Frames, KSTACK_FRAMES).ok()?;
     let entry = Box::into_raw(Box::new(UserEntry { rip, rsp }));
-    let Some(mut t) = Thread::new("user", user_thread_start, entry as usize) else {
+    let Some(thread) = Thread::new(
+        "user",
+        user_thread_start,
+        entry as usize,
+        PRIORITY_DEFAULT,
+        Some(process),
+        Some(charge),
+    ) else {
         // SAFETY: `entry` came from `Box::into_raw` just above and no thread will run it.
         drop(unsafe { Box::from_raw(entry) });
         return None;
     };
-    t.process = Some(process);
-    t.kstack_charge = Some(charge);
     Some(UserThread {
-        thread: Some(t),
+        thread: Some(thread),
         entry,
     })
 }
 
 /// Queues `t` on this CPU. A `detached` thread is reaped by the reaper once it exits; any
-/// other stays in the table until someone [`join`]s it.
+/// other stays registered until someone [`join`]s it.
 pub fn start(mut t: UserThread, detached: bool) -> ThreadId {
-    let mut thread = t.thread.take().expect("an unstarted thread");
-    thread.detached = detached;
+    let thread = t.thread.take().expect("an unstarted thread");
+    thread.sched.lock().detached = detached;
     enqueue_new(thread)
 }
 
@@ -630,13 +818,8 @@ extern "C" fn user_thread_start(entry: usize) -> ! {
     unsafe { syscall::enter_user(rip, rsp) }
 }
 
-/// The process of the running thread (`None` for a kernel thread).
-pub fn current_process() -> Option<Arc<Process>> {
-    let id = percpu::current().current_thread();
-    thread_mut(&mut THREADS.lock(), id).process.clone()
-}
-
-/// Gives the CPU to the next ready thread, if any; the caller goes to the back of the queue.
+/// Gives the CPU to the next ready thread of the caller's level or higher, if any; the caller
+/// goes to the back of its level's queue.
 pub fn yield_now() {
     let _irq = IrqOff::new();
     schedule(Switch::Yield);
@@ -654,24 +837,25 @@ pub fn exit_killed(vector: u32) -> ! {
     end(ExitStatus::Killed { vector })
 }
 
+/// Ends the calling thread with `status`. No reference may be live on its stack: nothing there
+/// is ever dropped.
 fn end(status: ExitStatus) -> ! {
     interrupts::disable();
-    let cpu = percpu::current();
-    let me = cpu.current_thread();
-    assert_ne!(
-        me,
-        cpu.run_queue().lock().idle,
-        "the idle thread cannot exit"
-    );
+    let me = me();
+    assert!(!me.idle, "the idle thread cannot exit");
     // Exiting from inside a wait: its nodes are on this stack, which the reaper frees, so
     // they leave their lists now.
-    let linked = core::mem::take(&mut thread_mut(&mut THREADS.lock(), me).wait).linked;
+    let linked = {
+        let mut s = me.sched.lock();
+        s.exiting = Some(status);
+        core::mem::take(&mut s.wait).linked
+    };
     if let Some(linked) = linked {
         // SAFETY: recorded by `block_on`, which linked these nodes and has not unlinked them;
         // they are on this stack, still in place, and their lists are alive (see `block_on`).
         unsafe { wait::unlink(linked) };
     }
-    schedule(Switch::Exit(status));
+    schedule(Switch::Block);
     unreachable!("an exited thread was switched back in")
 }
 
@@ -679,36 +863,31 @@ fn end(status: ExitStatus) -> ! {
 /// and returns how it ended. A thread can be joined once, by one thread.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
 pub fn join(id: ThreadId) -> ExitStatus {
+    let me = me();
+    assert_ne!(id, me.id, "join: a thread cannot join itself");
+    let target = lookup(id).unwrap_or_else(|| panic!("join: no thread {id}"));
+    assert!(!target.idle, "join: the idle thread never exits");
     loop {
-        let irq = IrqOff::new();
-        let cpu = percpu::current();
-        let me = cpu.current_thread();
-        assert_ne!(id, me, "join: a thread cannot join itself");
-        assert_ne!(
-            id,
-            cpu.run_queue().lock().idle,
-            "join: the idle thread never exits"
-        );
-        let mut threads = THREADS.lock();
-        let target = thread_mut(&mut threads, id);
-        assert!(!target.detached, "join: thread {id} is detached");
-        if let ThreadState::Exited(_) = target.state {
-            let reaped = threads.remove(&id).expect("join: thread vanished");
-            drop(threads);
-            drop(irq);
-            return reap(*reaped);
+        let exited = || {
+            let mut s = target.sched.lock();
+            assert!(!s.detached, "join: thread {id} is detached");
+            if let ThreadState::Exited(_) = s.state {
+                return Some(());
+            }
+            match &s.joiner {
+                Some(other) if other.id != me.id => panic!(
+                    "join: thread {id} ({}) is already joined by {}",
+                    target.name, other.id
+                ),
+                Some(_) => {}
+                None => s.joiner = Some(me.arc()),
+            }
+            None
+        };
+        // Woken through `wake_waiter` by `finish_switch` once the target has exited.
+        if let Wake::Ready(()) = block_on(&[], None, exited) {
+            return reap(target);
         }
-        match target.joiner {
-            Some(other) if other != me => panic!(
-                "join: thread {id} ({}) is already joined by {other}",
-                target.name
-            ),
-            _ => target.joiner = Some(me),
-        }
-        thread_mut(&mut threads, me).state = ThreadState::Blocked;
-        drop(threads);
-        // Woken by `finish_switch` once the target has exited.
-        schedule(Switch::Block);
     }
 }
 
@@ -721,22 +900,31 @@ pub fn live_threads() -> usize {
 /// The state of thread `id`, or `None` once it has been reaped.
 #[cfg(feature = "ktest")]
 pub fn thread_state(id: ThreadId) -> Option<ThreadState> {
-    THREADS.lock().get(&id).map(|t| t.state)
+    let t = lookup(id)?;
+    let state = t.sched.lock().state;
+    Some(state)
 }
 
 /// Marks whether the running thread is in a system call body (ktest builds), for
 /// [`syscall_preemptions`].
 #[cfg(feature = "ktest")]
 pub fn set_in_syscall(in_syscall: bool) {
-    let me = percpu::current().current_thread();
-    thread_mut(&mut THREADS.lock(), me).in_syscall = in_syscall;
+    me().in_syscall.store(in_syscall, Ordering::Relaxed);
 }
 
 /// How many times the timer has preempted thread `id` in a system call body; `None` once it
 /// has been reaped.
 #[cfg(feature = "ktest")]
 pub fn syscall_preemptions(id: ThreadId) -> Option<u32> {
-    THREADS.lock().get(&id).map(|t| t.syscall_preemptions)
+    Some(lookup(id)?.syscall_preemptions.load(Ordering::Relaxed))
+}
+
+/// Blocks the calling thread for at least `nanos` (ktest builds). Unlike yielding, this lets
+/// threads of lower levels run meanwhile.
+#[cfg(feature = "ktest")]
+pub fn sleep(nanos: u64) {
+    let deadline = time::nanos_since_boot().saturating_add(nanos);
+    while let Wake::Woken = block_on(&[], Some(deadline), || None::<()>) {}
 }
 
 #[cfg(feature = "ktest")]
@@ -906,6 +1094,143 @@ mod tests {
     fn overflow() {
         black_box(recurse(0));
     }
+
+    /// The order the threads of `priority_runs_highest_first` ran in (1-based; 0: not yet).
+    static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+    static RAN_AS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    fn record_run(who: usize) {
+        RAN_AS[who].store(NEXT_RUN.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    ktest!(priority_runs_highest_first, {
+        NEXT_RUN.store(1, Ordering::SeqCst);
+        for r in &RAN_AS {
+            r.store(0, Ordering::SeqCst);
+        }
+        let (a, b) = {
+            // Holds the CPU, so no tick runs A or B at the kernel level before they are lowered.
+            let _irq = IrqOff::new();
+            let a = spawn_kernel(|| record_run(0), "prio-10").expect("a thread");
+            let b = spawn_kernel(|| record_run(1), "prio-20").expect("a thread");
+            set_priority(&lookup(a).expect("A is registered"), 10);
+            set_priority(&lookup(b).expect("B is registered"), 20);
+            (a, b)
+        };
+        // This thread (kernel level) blocks; B, the higher, runs first.
+        assert_eq!(join(a), ExitStatus::Exited(0));
+        assert_eq!(join(b), ExitStatus::Exited(0));
+        let [a, b] = RAN_AS.each_ref().map(|r| r.load(Ordering::SeqCst));
+        assert!(b != 0 && b < a, "B (20) ran as {b}, A (10) as {a}");
+    });
+
+    static ROUNDS_LOG: IrqSpinLock<Vec<u8>> = IrqSpinLock::new(Vec::new());
+
+    /// Records `who`, then yields, three times.
+    fn record_and_yield(who: u8) {
+        for _ in 0..3 {
+            ROUNDS_LOG.lock().push(who);
+            yield_now();
+        }
+    }
+
+    ktest!(same_level_round_robin, {
+        // Only yields switch (as in `yield_interleaves`): a slice ending between a record and
+        // the yield after it would let the next thread record twice in a row.
+        time::on_tick(no_tick);
+        {
+            let mut log = ROUNDS_LOG.lock();
+            log.clear();
+            log.reserve(9);
+        }
+        let ids = {
+            let _irq = IrqOff::new();
+            let ids = [
+                spawn_kernel(|| record_and_yield(b'a'), "rr-a"),
+                spawn_kernel(|| record_and_yield(b'b'), "rr-b"),
+                spawn_kernel(|| record_and_yield(b'c'), "rr-c"),
+            ]
+            .map(|id| id.expect("a thread"));
+            for id in ids {
+                set_priority(&lookup(id).expect("registered"), 16);
+            }
+            ids
+        };
+        // This thread (kernel level) blocks; the three take turns at level 16.
+        for id in ids {
+            assert_eq!(join(id), ExitStatus::Exited(0));
+        }
+        time::on_tick(tick);
+        assert_eq!(ROUNDS_LOG.lock().as_slice(), b"abcabcabc");
+    });
+
+    /// Of the sleeper's waits: the most ticks between a deadline's tick and the sleeper
+    /// running again.
+    static WORST_LATENESS: AtomicU64 = AtomicU64::new(0);
+    const SLEEPS: usize = 5;
+
+    /// Waits [`SLEEPS`] times for a deadline a few ticks ahead; records how late it ran.
+    fn sleeper() {
+        let period = 1_000_000_000 / u64::from(TIMER_HZ);
+        for _ in 0..SLEEPS {
+            let (t0, n0) =
+                interrupts::without_interrupts(|| (time::ticks(), time::nanos_since_boot()));
+            let deadline = n0 + 3 * period;
+            // Ticks come every `period` after one within `period` of `n0`: the first at or
+            // after the deadline is at most this one.
+            let deadline_tick = t0 + 1 + (deadline - n0).div_ceil(period);
+            let _ = block_on(&[], Some(deadline), || None::<()>);
+            let late = time::ticks().saturating_sub(deadline_tick);
+            WORST_LATENESS.fetch_max(late, Ordering::SeqCst);
+        }
+    }
+
+    ktest!(kernel_level_preempts_user_level, {
+        use alloc::vec;
+        use sumi_abi::JobLimits;
+
+        use crate::user::TEST_SPIN_ELF;
+        use crate::user::identity::Identity;
+        use crate::user::process;
+
+        WORST_LATENESS.store(0, Ordering::SeqCst);
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
+        // Runs at the default user level, and only a tick takes the CPU from it.
+        let (_, spinner) = process::spawn(&job, TEST_SPIN_ELF, "spin", Identity::ROOT, vec![], b"")
+            .expect("spin loads");
+        let sleeper = spawn_kernel(sleeper, "sleeper").expect("a thread");
+        // This thread blocks: the spinner runs whenever the sleeper waits.
+        assert_eq!(join(sleeper), ExitStatus::Exited(0));
+        spinner.kill();
+        assert_eq!(
+            spinner.wait_exit(),
+            ExitStatus::Killed {
+                vector: KILL_BY_MANAGE
+            }
+        );
+        drop(spinner);
+        assert_eq!(job.usage(), JobLimits::default());
+        let late = WORST_LATENESS.load(Ordering::SeqCst);
+        assert!(
+            late <= 1,
+            "the kernel thread ran {late} ticks after its deadline"
+        );
+    });
+
+    ktest!(current_without_global_lock, {
+        let id = current().id;
+        let (me, process) = {
+            // Interrupts are off while THREADS is held, so nothing on this core can release
+            // it: a `current` or `current_process` that took it would spin here forever.
+            let threads = THREADS.lock();
+            assert!(THREADS.try_lock().is_none(), "THREADS is held");
+            let found = (current(), current_process());
+            drop(threads);
+            found
+        };
+        assert_eq!(me.id, id);
+        assert!(process.is_none(), "a kernel thread has no process");
+    });
 
     ktest!(should_panic(expected = "double fault") kernel_stack_overflow, {
         // Running into the guard page faults (#PF); the CPU cannot push the #PF frame onto the
