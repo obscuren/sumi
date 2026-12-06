@@ -74,12 +74,17 @@ fn table_ptr(phys: PhysAddr) -> *mut PageTable {
     (boot::hhdm_offset() + phys.as_u64()) as *mut PageTable
 }
 
-/// Allocates a zeroed frame for a page table.
-fn alloc_table() -> PhysFrame {
-    let frame = pmm::alloc_frame().expect("vmm: out of frames for a page table");
+/// Allocates a zeroed frame for a page table, or `None` if physical memory ran out.
+fn try_alloc_table() -> Option<PhysFrame> {
+    let frame = pmm::alloc_frame()?;
     // SAFETY: the frame was just allocated, so nothing else references it; the HHDM maps it.
     unsafe { (*table_ptr(frame)).zero() };
-    PhysFrame::containing_address(frame)
+    Some(PhysFrame::containing_address(frame))
+}
+
+/// Allocates a zeroed frame for a page table. Panics if physical memory ran out.
+fn alloc_table() -> PhysFrame {
+    try_alloc_table().expect("vmm: out of frames for a page table")
 }
 
 /// Builds the kernel address space and switches to it.
@@ -140,8 +145,9 @@ pub fn switch_to(space: Option<&AddressSpace>) {
 
 impl AddressSpace {
     /// A fresh user address space: empty lower half, kernel half shared with the kernel.
-    pub fn new_user() -> AddressSpace {
-        let pml4 = alloc_table();
+    /// `None` if there is no free frame for its PML4.
+    pub fn new_user() -> Option<AddressSpace> {
+        let pml4 = try_alloc_table()?;
         let kernel = kernel().lock();
         // SAFETY: `pml4` is freshly allocated (no other reference); the kernel PML4 is only
         // written with the kernel lock held, which we hold.
@@ -154,7 +160,7 @@ impl AddressSpace {
         for i in 256..512 {
             new[i] = k[i].clone();
         }
-        AddressSpace { pml4, user: true }
+        Some(AddressSpace { pml4, user: true })
     }
 
     fn mapper(&mut self) -> OffsetPageTable<'_> {
@@ -384,7 +390,7 @@ mod tests {
     });
 
     ktest!(user_space_maps_only_below_user_top, {
-        let mut user = AddressSpace::new_user();
+        let mut user = AddressSpace::new_user().expect("a PML4 frame");
         let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         let frame = pmm::alloc_frame().expect("a frame");
         // USER_TOP itself is not canonical; the kernel half starts at 0xFFFF_8000_0000_0000.
@@ -405,7 +411,7 @@ mod tests {
     });
 
     ktest!(user_space_shares_kernel_half, {
-        let user = AddressSpace::new_user();
+        let user = AddressSpace::new_user().expect("a PML4 frame");
         let k = kernel().lock();
         for i in 0..256 {
             assert!(user.table()[i].is_unused(), "lower half must be empty");

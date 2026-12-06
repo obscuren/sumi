@@ -16,6 +16,13 @@
 //!
 //! Every trap also clears `RFLAGS.AC` before running Rust: ring 3 can set AC, and a kernel
 //! running with AC set would have SMAP switched off. `iretq` restores the interrupted value.
+//!
+//! # Exceptions
+//!
+//! An exception raised in ring 3 (other than NMI, #DF and #MC, which are not caused by the
+//! code they interrupt) ends only the faulting thread: it is logged as `<process>: killed by
+//! <exception> at <rip>` (plus CR2 for #PF) and the thread exits with code
+//! `USER_EXCEPTION_EXIT - vector`. Every other exception but #BP is a kernel bug and panics.
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +30,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::registers::control::Cr2;
 
 use crate::klog::kwarn;
+use crate::sched;
 
 /// The stack contents of an interrupted context, lowest address first.
 ///
@@ -219,6 +227,12 @@ fn exception(frame: &mut TrapFrame) {
     // Read CR2 first: a fault taken while reporting would overwrite it.
     let cr2 = (frame.vector == PAGE_FAULT).then(Cr2::read_raw);
     let (mnemonic, name) = EXCEPTIONS[frame.vector as usize];
+    // NMI and #MC report the hardware, not the interrupted code; #DF is an abort whose saved
+    // context is undefined. Every other exception from ring 3 is the user thread's fault.
+    let from_user = frame.cs & 3 == 3;
+    if from_user && !matches!(frame.vector, NMI | DOUBLE_FAULT | MACHINE_CHECK) {
+        kill_user_thread(frame, cr2);
+    }
     if frame.vector == BREAKPOINT {
         BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         kwarn!("{mnemonic} {name} at rip {:#x}", frame.rip);
@@ -237,6 +251,34 @@ fn exception(frame: &mut TrapFrame) {
             frame.rip, frame.error_code
         ),
     }
+}
+
+/// Exit code of a user thread killed by exception `vector`: `USER_EXCEPTION_EXIT - vector`.
+const USER_EXCEPTION_EXIT: i64 = -128;
+
+/// Ends the running user thread, which raised the exception in `frame` in ring 3.
+///
+/// This exits from trap context in the same state as the `exit` system call does from
+/// `syscall_entry`: the kernel GS base is active (the trap entry ran `swapgs`), interrupts are
+/// disabled, and we are on the thread's own kernel stack, whose top the TSS and the per-CPU
+/// data point at. The trap frame left on that stack is never returned through; the stack is
+/// freed when the thread is reaped. Ring 3 holds no kernel locks, so logging is safe here.
+fn kill_user_thread(frame: &TrapFrame, cr2: Option<u64>) -> ! {
+    let (mnemonic, name) = EXCEPTIONS[frame.vector as usize];
+    // `exit` never returns, so no `Arc<Process>` may be live across it (it would never be
+    // dropped, leaking the address space): take the name and drop the reference here.
+    let process = sched::current_process()
+        .map(|p| p.name)
+        .expect("ring-3 exception in a kernel thread");
+    let rip = frame.rip;
+    match cr2 {
+        Some(cr2) => kwarn!(
+            tag: "user",
+            "{process}: killed by {mnemonic} {name} at {rip:#x}, cr2 {cr2:#x}"
+        ),
+        None => kwarn!(tag: "user", "{process}: killed by {mnemonic} {name} at {rip:#x}"),
+    }
+    sched::exit(USER_EXCEPTION_EXIT - frame.vector as i64)
 }
 
 impl fmt::Display for TrapFrame {

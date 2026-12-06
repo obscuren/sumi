@@ -3,11 +3,12 @@
 //! A user range is accepted only if it lies entirely below `USER_TOP` (without overflowing) and
 //! every page in it is mapped present and user-accessible in the current process's address
 //! space. The copy then runs between `stac` and `clac`, the only window in which SMAP lets the
-//! kernel read user pages.
+//! kernel read user pages. Copying zero bytes always succeeds and touches no page, whatever the
+//! address.
 //!
 //! The check and the copy cannot race with an unmap: system calls run with interrupts disabled
-//! on a single CPU, and nothing unmaps user pages yet. (SMP and page faults in usercopy — phase
-//! 5 and Task 13 — will need a fault-tolerant copy instead.)
+//! on a single CPU, and nothing unmaps user pages yet. (SMP, phase 5, will need a
+//! fault-tolerant copy instead.)
 
 use core::arch::asm;
 
@@ -26,16 +27,19 @@ const PAGE_SIZE: u64 = 4096;
 /// `dst`. Fails with `Error::Fault` if the range is not readable user memory or the running
 /// thread is a kernel thread.
 pub fn copy_from_user(dst: &mut [u8], src: u64) -> Result<(), Error> {
+    if dst.is_empty() {
+        return Ok(());
+    }
     let process = sched::current_process().ok_or(Error::Fault)?;
     copy_from(&process.space, dst, src)
 }
 
 /// [`copy_from_user`] from `space`, which must be the active address space.
 fn copy_from(space: &AddressSpace, dst: &mut [u8], src: u64) -> Result<(), Error> {
-    check_user_range(space, src, dst.len() as u64)?;
     if dst.is_empty() {
         return Ok(());
     }
+    check_user_range(space, src, dst.len() as u64)?;
     assert!(space.is_active(), "usercopy: address space is not active");
     let smap = smap_enabled();
     // SAFETY: every page of `src..src + len` is mapped present and user-accessible in the
@@ -56,13 +60,26 @@ fn copy_from(space: &AddressSpace, dst: &mut [u8], src: u64) -> Result<(), Error
     Ok(())
 }
 
-/// Checks that `src..src + len` lies below `USER_TOP` and that each of its pages is mapped
-/// present and user-accessible in `space`.
-fn check_user_range(space: &AddressSpace, src: u64, len: u64) -> Result<(), Error> {
-    let end = src.checked_add(len).ok_or(Error::Fault)?;
-    if end > USER_TOP {
-        return Err(Error::Fault);
+/// Checks that `src..src + len` lies in user space: it does not wrap around and ends at or
+/// below `USER_TOP`. An empty range always passes. Says nothing about what is mapped there.
+pub fn check_user_bounds(src: u64, len: u64) -> Result<(), Error> {
+    if len == 0 {
+        return Ok(());
     }
+    match src.checked_add(len) {
+        Some(end) if end <= USER_TOP => Ok(()),
+        _ => Err(Error::Fault),
+    }
+}
+
+/// Checks that `src..src + len` lies below `USER_TOP` and that each of its pages is mapped
+/// present and user-accessible in `space`. An empty range always passes.
+fn check_user_range(space: &AddressSpace, src: u64, len: u64) -> Result<(), Error> {
+    if len == 0 {
+        return Ok(());
+    }
+    check_user_bounds(src, len)?;
+    let end = src + len;
     let required = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
     let mut page = src & !(PAGE_SIZE - 1);
     while page < end {
@@ -92,7 +109,7 @@ mod tests {
     /// A user address space with user pages at 0x400000 and 0x401000 (filled with 0x11 and
     /// 0x22), a kernel-only page at 0x403000 and nothing at 0x402000.
     fn test_space() -> AddressSpace {
-        let mut space = AddressSpace::new_user();
+        let mut space = AddressSpace::new_user().expect("a PML4 frame");
         let pages = [(0x40_0000, 0x11, USER_RO), (0x40_1000, 0x22, USER_RO)];
         let kernel_only = (0x40_3000, 0x33, PageTableFlags::PRESENT);
         for (va, fill, flags) in pages.into_iter().chain([kernel_only]) {
@@ -130,6 +147,37 @@ mod tests {
         assert_eq!(copy_from_user(&mut buf, 0x40_0000), Err(Error::Fault));
     });
 
+    ktest!(usercopy_of_nothing_touches_no_page, {
+        let space = test_space();
+        // The space is not even active: an empty copy must not look at any address.
+        for src in [
+            0x40_2000,
+            0x40_2ffc,
+            0x40_3000,
+            USER_TOP,
+            0xffff_8000_0000_0000,
+            u64::MAX,
+        ] {
+            assert_eq!(copy_from(&space, &mut [], src), Ok(()), "src {src:#x}");
+            assert_eq!(check_user_range(&space, src, 0), Ok(()), "src {src:#x}");
+            assert_eq!(check_user_bounds(src, 0), Ok(()), "src {src:#x}");
+        }
+        // Not even from a kernel thread.
+        assert_eq!(copy_from_user(&mut [], 0x40_2000), Ok(()));
+    });
+
+    ktest!(user_bounds, {
+        assert_eq!(check_user_bounds(0x40_0000, 0x1000), Ok(()));
+        assert_eq!(
+            check_user_bounds(USER_TOP - 1, 1),
+            Ok(()),
+            "ends at USER_TOP"
+        );
+        assert_eq!(check_user_bounds(USER_TOP - 1, 2), Err(Error::Fault));
+        assert_eq!(check_user_bounds(USER_TOP, 1), Err(Error::Fault));
+        assert_eq!(check_user_bounds(u64::MAX - 8, 16), Err(Error::Fault));
+    });
+
     ktest!(usercopy_copies_across_pages, {
         let space = test_space();
         let mut buf = [0u8; 8];
@@ -152,7 +200,7 @@ mod tests {
     });
 
     ktest!(should_panic(expected = "error code 0x1, cr2 0x400000") smap_blocks_kernel_access_to_user_memory, {
-        let mut space = AddressSpace::new_user();
+        let mut space = AddressSpace::new_user().expect("a PML4 frame");
         let frame = pmm::alloc_frame().expect("a frame");
         let va = VirtAddr::new(0x40_0000);
         space.map(va, frame, USER_RO).expect("map");

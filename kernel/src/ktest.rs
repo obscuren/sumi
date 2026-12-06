@@ -144,9 +144,12 @@ fn message_contains(info: &PanicInfo, needle: &str) -> bool {
         len: 0,
     };
     let _ = write!(p, "{}", info.message());
-    p.buf[..p.len]
-        .windows(needle.len())
-        .any(|w| w == needle.as_bytes())
+    contains(&p.buf[..p.len], needle.as_bytes())
+}
+
+/// Whether `needle` occurs in `haystack`. Runs in the panic handler, so it must not panic.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// Called by the panic handler after it printed the panic message.
@@ -180,4 +183,12 @@ ktest!(harness_runs, {
 });
 ktest!(should_panic harness_catches_panic, {
     panic!("expected");
+});
+ktest!(contains_accepts_any_needle, {
+    assert!(contains(b"error code 0x1", b"code 0x1"));
+    assert!(!contains(b"code", b"code 0x1"));
+    assert!(!contains(b"", b"x"));
+    // An empty needle is in everything (and must not panic: `windows(0)` would).
+    assert!(contains(b"abc", b""));
+    assert!(contains(b"", b""));
 });

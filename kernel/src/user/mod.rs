@@ -10,6 +10,14 @@ use crate::mm::vmm::AddressSpace;
 /// The first userspace program (`user/init`), built by `cargo xtask` and embedded here.
 pub static INIT_ELF: &[u8] = include_bytes!(env!("SUMI_INIT_ELF"));
 
+/// Test fixture (`user/testprogs`): dereferences a null pointer.
+#[cfg(feature = "ktest")]
+pub static TEST_FAULT_NULL_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FAULT_NULL_ELF"));
+/// Test fixture (`user/testprogs`): passes hostile pointers to `debug_write`; exits with 0 if
+/// all were rejected with `Error::Fault`.
+#[cfg(feature = "ktest")]
+pub static TEST_BAD_PTR_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_BAD_PTR_ELF"));
+
 /// A user process: an address space and a name. Its threads each hold an `Arc` to it, dropped
 /// only when the thread is reaped (after it has exited and been switched out), so the address
 /// space is freed only once no CR3 refers to it.
@@ -31,11 +39,13 @@ mod tests {
     use crate::boot;
     use crate::ktest::ktest;
     use crate::mm::pmm;
+    use crate::user::loader::spawn_user;
     use crate::{sched, time};
 
     /// Where the test programs below are copied, and a user-readable data page after them.
     const CODE: u64 = 0x40_0000;
     const FLAG: u64 = 0x40_1000;
+    const STACK_TOP: u64 = 0x40_3000;
 
     // Tiny ring-3 programs: assembled into kernel rodata (never executed there), copied to CODE
     // and entered there. They use no stack and only absolute addresses.
@@ -131,18 +141,68 @@ mod tests {
         "   syscall",
         "   ud2",
         "sumi_user_abi_end:",
+        // Logs the bytes at FLAG + 8 (their count is the quadword at FLAG); exits with the
+        // result of `debug_write`.
+        "sumi_user_write:",
+        "   mov eax, {write}",
+        "   mov edi, {flag} + 8",
+        "   mov rsi, qword ptr [{flag}]",
+        "   syscall",
+        "   mov rdi, rax",
+        "   mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_write_end:",
+        // Sets RFLAGS.AC and NT, makes a system call, and exits with the bits among AC, NT
+        // and IF that `sysretq` did not leave as expected (AC and NT clear, IF set).
+        "sumi_user_rflags:",
+        "   pushfq",
+        "   or qword ptr [rsp], {ac_nt}",
+        "   popfq",
+        "   mov eax, {yield_}",
+        "   syscall",
+        "   pushfq",
+        "   pop rdi",
+        "   and rdi, {ac_nt_if}",
+        "   xor rdi, {if_}",
+        "   mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_rflags_end:",
+        // Exceptions in ring 3: #UD and, for a privileged instruction, #GP.
+        "sumi_user_ud2:",
+        "   ud2",
+        "sumi_user_ud2_end:",
+        "sumi_user_hlt:",
+        "   hlt",
+        "sumi_user_hlt_end:",
         ".popsection",
         flag = const FLAG,
         exit = const SYS_EXIT,
         yield_ = const SYS_YIELD,
         write = const SYS_DEBUG_WRITE,
+        ac_nt = const RFLAGS_AC | RFLAGS_NT,
+        ac_nt_if = const RFLAGS_AC | RFLAGS_NT | RFLAGS_IF,
+        if_ = const RFLAGS_IF,
     );
+
+    const RFLAGS_IF: u64 = 1 << 9;
+    const RFLAGS_NT: u64 = 1 << 14;
+    const RFLAGS_AC: u64 = 1 << 18;
 
     unsafe extern "C" {
         static sumi_user_spin: u8;
         static sumi_user_spin_end: u8;
         static sumi_user_abi: u8;
         static sumi_user_abi_end: u8;
+        static sumi_user_write: u8;
+        static sumi_user_write_end: u8;
+        static sumi_user_rflags: u8;
+        static sumi_user_rflags_end: u8;
+        static sumi_user_ud2: u8;
+        static sumi_user_ud2_end: u8;
+        static sumi_user_hlt: u8;
+        static sumi_user_hlt_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -171,19 +231,21 @@ mod tests {
     }
 
     /// Starts a user thread running `code` at CODE, with a read-only user page at FLAG that
-    /// starts with `data`; returns the thread and FLAG's frame (which the kernel may write
-    /// through the HHDM).
+    /// starts with `data` and a one-page stack below STACK_TOP; returns the thread and FLAG's
+    /// frame (which the kernel may write through the HHDM).
     fn spawn_code(code: &[u8], data: &[u8]) -> (sched::ThreadId, PhysAddr) {
-        let mut space = AddressSpace::new_user();
+        let mut space = AddressSpace::new_user().expect("a PML4 frame");
         let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let nx = PageTableFlags::NO_EXECUTE;
         map_page(&mut space, CODE, code, user);
-        let flag = map_page(&mut space, FLAG, data, user | PageTableFlags::NO_EXECUTE);
+        let flag = map_page(&mut space, FLAG, data, user | nx);
+        let rw = user | nx | PageTableFlags::WRITABLE;
+        map_page(&mut space, STACK_TOP - 0x1000, &[], rw);
         let process = Arc::new(Process {
             name: "asm-test",
             space,
         });
-        // The programs use no stack; give them an unmapped stack pointer.
-        (sched::spawn_user(process, CODE, FLAG + 0x10_0000), flag)
+        (sched::spawn_user(process, CODE, STACK_TOP), flag)
     }
 
     ktest!(user_thread_is_preempted_and_resumed, {
@@ -202,6 +264,67 @@ mod tests {
         assert_eq!(sched::join(id), 7);
     });
 
+    ktest!(user_null_deref_is_killed, {
+        let mut code = None;
+        let log = crate::klog::capture(|| {
+            let id = spawn_user(TEST_FAULT_NULL_ELF, "fault_null").expect("fault_null loads");
+            code = Some(sched::join(id));
+        });
+        assert_eq!(code, Some(-128 - 14), "exit code -128 - #PF");
+        assert!(
+            log.contains("fault_null: killed by #PF page fault at 0x4")
+                && log.contains(", cr2 0x0\n"),
+            "captured log:\n{log}"
+        );
+        // The kernel is still in a consistent state: a new process runs to completion.
+        let init = spawn_user(INIT_ELF, "init").expect("init loads");
+        assert_eq!(sched::join(init), 0);
+    });
+
+    ktest!(killed_process_frees_its_memory, {
+        // Warm up (see `loader::tests::user_process_frees_its_memory`).
+        let fault_null = || sched::join(spawn_user(TEST_FAULT_NULL_ELF, "fault_null").unwrap());
+        assert_eq!(fault_null(), -128 - 14);
+        let before = pmm::free_frames();
+        assert_eq!(fault_null(), -128 - 14);
+        assert_eq!(pmm::free_frames(), before);
+    });
+
+    ktest!(user_exceptions_kill_only_the_thread, {
+        // SAFETY: taking the addresses of linker symbols.
+        let ud2 = bytes(&raw const sumi_user_ud2, &raw const sumi_user_ud2_end);
+        // SAFETY: as above.
+        let hlt = bytes(&raw const sumi_user_hlt, &raw const sumi_user_hlt_end);
+        // SAFETY: as above.
+        let spin = bytes(&raw const sumi_user_spin, &raw const sumi_user_spin_end);
+        let mut codes = None;
+        let log = crate::klog::capture(|| {
+            // A bystander in ring 3, preempted while the others die.
+            let (spinner, flag) = spawn_code(spin, &[]);
+            let (a, _) = spawn_code(ud2, &[]);
+            let (b, _) = spawn_code(hlt, &[]);
+            codes = Some((sched::join(a), sched::join(b)));
+            // SAFETY: the flag frame is mapped in the spinner's space, which it only reads.
+            unsafe { ((boot::hhdm_offset() + flag.as_u64()) as *mut u8).write_volatile(1) };
+            assert_eq!(sched::join(spinner), 7);
+        });
+        assert_eq!(codes, Some((-128 - 6, -128 - 13)));
+        assert_eq!(
+            log,
+            "user asm-test: killed by #UD invalid opcode at 0x400000\n\
+             user asm-test: killed by #GP general protection at 0x400000\n"
+        );
+    });
+
+    ktest!(hostile_pointers_rejected, {
+        let id = spawn_user(TEST_BAD_PTR_ELF, "bad_ptr").expect("bad_ptr loads");
+        assert_eq!(
+            sched::join(id),
+            0,
+            "bitmask of the cases not rejected with Fault"
+        );
+    });
+
     ktest!(syscall_abi_preserves_registers, {
         // SAFETY: taking the addresses of linker symbols.
         let code = bytes(&raw const sumi_user_abi, &raw const sumi_user_abi_end);
@@ -212,5 +335,27 @@ mod tests {
         });
         assert_eq!(exit, Some(0), "exit code = number of the failed check");
         assert_eq!(log, "asm-test abi ok\n");
+    });
+
+    ktest!(debug_write_cannot_forge_log_lines, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(&raw const sumi_user_write, &raw const sumi_user_write_end);
+        let text = b"x\nkmain fake\x1b[2J";
+        let mut data = (text.len() as u64).to_le_bytes().to_vec();
+        data.extend_from_slice(text);
+        let mut exit = None;
+        let log = crate::klog::capture(|| {
+            let (id, _) = spawn_code(code, &data);
+            exit = Some(sched::join(id));
+        });
+        assert_eq!(exit, Some(text.len() as i64));
+        assert_eq!(log, "asm-test x\\x0akmain fake\\x1b[2J\n");
+    });
+
+    ktest!(sysret_sanitizes_user_rflags, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(&raw const sumi_user_rflags, &raw const sumi_user_rflags_end);
+        let (id, _) = spawn_code(code, &[]);
+        assert_eq!(sched::join(id), 0, "RFLAGS bits left wrong by sysretq");
     });
 }

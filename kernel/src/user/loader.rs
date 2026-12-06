@@ -39,6 +39,14 @@ pub enum LoadError {
 /// ring 3 at the ELF entry point. Returns the thread's id (to `sched::join`). On error nothing
 /// is left allocated.
 pub fn spawn_user(elf: &[u8], name: &'static str) -> Result<ThreadId, LoadError> {
+    let (space, entry) = load(elf)?;
+    let process = Arc::new(Process { name, space });
+    Ok(sched::spawn_user(process, entry, USER_STACK_TOP))
+}
+
+/// Builds the address space for `elf` (segments and stack) without starting anything. Returns
+/// it with the entry point. On error nothing is left allocated.
+fn load(elf: &[u8]) -> Result<(AddressSpace, u64), LoadError> {
     let image = sumi_elf::parse(elf).map_err(LoadError::Elf)?;
     // `parse` guarantees vaddr + memsz <= USER_TOP, so the sum cannot overflow.
     if image
@@ -49,7 +57,7 @@ pub fn spawn_user(elf: &[u8], name: &'static str) -> Result<ThreadId, LoadError>
         return Err(LoadError::Elf(ElfError::SegmentNotUser));
     }
     // Dropping `space` on an early return frees whatever was mapped so far.
-    let mut space = AddressSpace::new_user();
+    let mut space = AddressSpace::new_user().ok_or(LoadError::OutOfMemory)?;
     for seg in &image.segments {
         load_segment(&mut space, elf, seg)?;
     }
@@ -60,8 +68,7 @@ pub fn spawn_user(elf: &[u8], name: &'static str) -> Result<ThreadId, LoadError>
     for page in (USER_STACK_TOP - USER_STACK_SIZE..USER_STACK_TOP).step_by(PAGE_SIZE as usize) {
         map_page(&mut space, page, alloc_zeroed()?, stack_flags)?;
     }
-    let process = Arc::new(Process { name, space });
-    Ok(sched::spawn_user(process, image.entry, USER_STACK_TOP))
+    Ok((space, image.entry))
 }
 
 /// Maps every page `seg` touches, copying in its file bytes.
@@ -132,7 +139,7 @@ mod tests {
     use crate::klog;
     use crate::ktest::ktest;
     use crate::sched;
-    use crate::user::INIT_ELF;
+    use crate::user::{INIT_ELF, TEST_BAD_PTR_ELF};
 
     ktest!(init_runs_and_exits, {
         let mut code = None;
@@ -154,6 +161,109 @@ mod tests {
         let before = pmm::free_frames();
         assert_eq!(sched::join(spawn_user(INIT_ELF, "init").expect("loads")), 0);
         assert_eq!(pmm::free_frames(), before);
+    });
+
+    ktest!(load_maps_with_the_right_flags, {
+        let present_user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let nx = PageTableFlags::NO_EXECUTE;
+        let rw = PageTableFlags::WRITABLE;
+        let (user_rx, user_ro, user_rw) = (present_user, present_user | nx, present_user | rw | nx);
+        // Between them, the two images have text (R-X), rodata (R--) and data/bss (RW-).
+        let mut kinds = (false, false, false);
+        for elf in [INIT_ELF, TEST_BAD_PTR_ELF] {
+            let image = sumi_elf::parse(elf).expect("parses");
+            // Built but never run, so nothing races the checks below.
+            let (space, entry) = load(elf).expect("loads");
+            assert_eq!(entry, image.entry);
+            let flags = |va: u64| {
+                let mask = present_user | rw | nx;
+                space.translate(VirtAddr::new(va)).map(|(_, f)| f & mask)
+            };
+            for seg in &image.segments {
+                let expected = match (seg.executable, seg.writable) {
+                    (true, false) => {
+                        kinds.0 = true;
+                        user_rx
+                    }
+                    (false, false) => {
+                        kinds.1 = true;
+                        user_ro
+                    }
+                    (false, true) => {
+                        kinds.2 = true;
+                        user_rw
+                    }
+                    (true, true) => {
+                        panic!("segment at {:#x} is writable and executable", seg.vaddr)
+                    }
+                };
+                let end = seg.vaddr + seg.memsz;
+                for page in (seg.vaddr & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
+                    assert_eq!(flags(page), Some(expected), "segment page {page:#x}");
+                }
+            }
+            let stack_bottom = USER_STACK_TOP - USER_STACK_SIZE;
+            assert_eq!(USER_STACK_SIZE, 64 << 10);
+            for page in (stack_bottom..USER_STACK_TOP).step_by(PAGE_SIZE as usize) {
+                assert_eq!(flags(page), Some(user_rw), "stack page {page:#x}");
+            }
+            assert_eq!(flags(STACK_GUARD), None, "guard page");
+            assert_eq!(STACK_GUARD + PAGE_SIZE, stack_bottom);
+            assert_eq!(flags(USER_STACK_TOP), None, "above the stack");
+        }
+        assert_eq!(kinds, (true, true, true));
+    });
+
+    /// Takes every free frame, chaining them through their first quadword (no heap needed).
+    /// Returns the head of the chain (`u64::MAX` for none).
+    fn take_all_frames() -> u64 {
+        let mut head = u64::MAX;
+        while let Some(frame) = pmm::alloc_frame() {
+            // SAFETY: the frame was just allocated (we own it) and the HHDM maps it.
+            unsafe { ((boot::hhdm_offset() + frame.as_u64()) as *mut u64).write(head) };
+            head = frame.as_u64();
+        }
+        head
+    }
+
+    /// Frees the first frame of the chain from [`take_all_frames`]; returns the new head.
+    fn give_back(head: u64) -> u64 {
+        assert_ne!(head, u64::MAX, "no frames left to give back");
+        // SAFETY: `head` is a frame of the chain, which we own; the HHDM maps it.
+        let next = unsafe { ((boot::hhdm_offset() + head) as *const u64).read() };
+        pmm::free_frame(PhysAddr::new(head));
+        next
+    }
+
+    ktest!(out_of_memory_is_reported, {
+        let mut head = take_all_frames();
+        assert_eq!(pmm::free_frames(), 0);
+        // Not even a PML4.
+        assert_eq!(
+            spawn_user(INIT_ELF, "init").err(),
+            Some(LoadError::OutOfMemory)
+        );
+        // Each frame more gets the load further; every failed attempt must give back all it
+        // took, until there are enough.
+        let mut given = 0;
+        loop {
+            head = give_back(head);
+            given += 1;
+            match load(INIT_ELF) {
+                Err(LoadError::OutOfMemory) => assert_eq!(pmm::free_frames(), given),
+                Ok(loaded) => {
+                    drop(loaded);
+                    assert_eq!(pmm::free_frames(), given);
+                    break;
+                }
+                Err(e) => panic!("unexpected {e:?}"),
+            }
+        }
+        // At least the PML4, the 16 stack pages and the two segment pages.
+        assert!(given > 19, "loaded with only {given} frames");
+        while head != u64::MAX {
+            head = give_back(head);
+        }
     });
 
     ktest!(rejects_invalid_images, {

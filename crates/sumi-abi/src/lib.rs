@@ -6,6 +6,9 @@
 #![no_std]
 
 /// `debug_write(ptr, len)`: logs `len` (≤ [`DEBUG_WRITE_MAX`]) bytes of text; returns `len`.
+/// Control characters are shown escaped. Fails with [`Error::Fault`] if the bytes are not
+/// readable user memory (a range that leaves user space is `Fault` whatever `len` is), and
+/// with [`Error::Invalid`] if `len` is too large.
 pub const SYS_DEBUG_WRITE: u64 = 1;
 /// `exit(code)`: ends the calling thread with `code`. Does not return.
 pub const SYS_EXIT: u64 = 2;

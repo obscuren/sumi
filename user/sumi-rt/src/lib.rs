@@ -42,19 +42,27 @@ extern "C" fn start() -> ! {
 /// the kernel's limit is truncated.
 pub fn debug_write(s: &str) {
     let len = s.len().min(sumi_abi::DEBUG_WRITE_MAX);
-    // SAFETY: `s` is readable for `len` bytes; the kernel only reads it. `syscall` clobbers
-    // rcx and r11 and preserves every other register but rax.
+    debug_write_raw(s.as_ptr() as u64, len as u64);
+}
+
+/// The raw `debug_write(ptr, len)` system call, with any arguments (the kernel checks them):
+/// returns `len`, or a negative [`Error`] code.
+pub fn debug_write_raw(ptr: u64, len: u64) -> i64 {
+    let result;
+    // SAFETY: the kernel only reads user memory, and only after checking the range. `syscall`
+    // clobbers rcx and r11 and preserves every other register but rax.
     unsafe {
         asm!(
             "syscall",
-            inlateout("rax") SYS_DEBUG_WRITE => _,
-            in("rdi") s.as_ptr(),
+            inlateout("rax") SYS_DEBUG_WRITE => result,
+            in("rdi") ptr,
             in("rsi") len,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack, readonly),
         )
     };
+    result
 }
 
 /// Ends the process with `code`.

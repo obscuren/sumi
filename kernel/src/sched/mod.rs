@@ -30,7 +30,9 @@
 //!
 //! A user thread starts as a kernel thread whose entry, [`user_thread_start`], drops to ring 3.
 //! In ring 3 it is preempted by the timer like any other thread (through the trap path); in a
-//! system call it runs with interrupts disabled and switches only by yielding or exiting.
+//! system call it runs with interrupts disabled and switches only by yielding or exiting. An
+//! exception in ring 3 makes it exit from the trap handler, in the same state as the `exit`
+//! system call (see `arch::x86_64::trap`).
 //!
 //! After every switch the incoming thread runs [`finish_switch`] (at the end of `schedule`, or
 //! first thing in `thread_start`). If the outgoing thread was exiting, only then is it marked
@@ -409,6 +411,7 @@ mod tests {
     use super::*;
     use crate::klog::kinfo;
     use crate::ktest::ktest;
+    use crate::mm::pmm;
     use crate::sync::IrqSpinLock;
     use crate::time;
 
@@ -484,14 +487,24 @@ mod tests {
 
     fn nothing() {}
 
-    ktest!(exited_threads_are_reaped, {
+    fn spawn_and_join(n: usize) {
         let before = live_threads();
-        let ids: Vec<ThreadId> = (0..100).map(|_| spawn_kernel(nothing, "nothing")).collect();
-        assert_eq!(live_threads(), before + 100);
+        let ids: Vec<ThreadId> = (0..n).map(|_| spawn_kernel(nothing, "nothing")).collect();
+        assert_eq!(live_threads(), before + n);
         for id in ids {
             assert_eq!(join(id), 0);
         }
         assert_eq!(live_threads(), before);
+    }
+
+    ktest!(exited_threads_are_reaped, {
+        // Warm up: new kernel stack slots may need page tables, which stay; the slots (and so
+        // their tables) are reused afterwards.
+        spawn_and_join(100);
+        let frames = pmm::free_frames();
+        spawn_and_join(100);
+        // `join` freed every kernel stack.
+        assert_eq!(pmm::free_frames(), frames);
     });
 
     fn chatty() {

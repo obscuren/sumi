@@ -9,7 +9,8 @@
 //! slot can be disturbed by an interrupt; NMI and #MC have their own IST stacks.
 //!
 //! Every register but RAX (the result), RCX and R11 is returned to the user unchanged: the
-//! callee-saved ones are preserved by the Rust ABI, the rest are reloaded from the frame.
+//! callee-saved ones are preserved by the Rust ABI, the rest are reloaded from the frame. The
+//! user RFLAGS (R11) come back with IOPL, NT, AC, TF and RF cleared and IF set.
 
 use core::arch::naked_asm;
 use core::mem::offset_of;
@@ -49,6 +50,16 @@ const _: () = assert!(size_of::<SyscallFrame>() == 10 * 8);
 
 /// User RFLAGS when a thread first enters ring 3: IF and the always-one bit 1.
 const USER_RFLAGS: u64 = 0x202;
+
+/// RFLAGS bits `sysretq` must not restore from the user's saved value: IOPL, NT, AC, TF and RF.
+/// (IF is forced on.) So a system call never returns with single-stepping, alignment checking,
+/// a stale nested-task or resume flag, or I/O privilege it did not have.
+const SYSRET_RFLAGS_CLEAR: RFlags = RFlags::IOPL_LOW
+    .union(RFlags::IOPL_HIGH)
+    .union(RFlags::NESTED_TASK)
+    .union(RFlags::ALIGNMENT_CHECK)
+    .union(RFlags::TRAP_FLAG)
+    .union(RFlags::RESUME_FLAG);
 
 /// Enables SMEP/SMAP and the `syscall` instruction. Call once on the bootstrap CPU, after
 /// `gdt::init`.
@@ -105,6 +116,8 @@ unsafe extern "C" fn syscall_entry() {
         "add rsp, 8", // the call number; RAX holds the result
         "pop rcx",
         "pop r11",
+        "and r11, {rflags_keep}",
+        "or r11, {rflags_set}",
         "pop rsp",
         "swapgs",
         "sysretq",
@@ -113,6 +126,8 @@ unsafe extern "C" fn syscall_entry() {
         scratch = const USER_RSP_SCRATCH_OFFSET,
         kstack = const KERNEL_RSP_OFFSET,
         rip = const offset_of!(SyscallFrame, rip),
+        rflags_keep = const !SYSRET_RFLAGS_CLEAR.bits() as i64,
+        rflags_set = const RFlags::INTERRUPT_FLAG.bits(),
         dispatch = sym syscall_dispatch,
     )
 }
