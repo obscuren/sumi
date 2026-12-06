@@ -3,14 +3,23 @@
 //! Every address space shares the kernel half: `init` pre-allocates all 256 upper-half PML4
 //! entries, so later kernel mappings land in tables that every address space already points at.
 //!
-//! A user address space owns its lower half: the page tables there and every frame mapped
-//! there are freed when it is dropped. The shared kernel half is never touched by a user
-//! address space (`map` refuses addresses at or above `USER_TOP`).
+//! A user address space owns its lower half: the page tables there and the pages it got from
+//! [`AddressSpace::map_new`] are freed when it is dropped. The shared kernel half is never
+//! touched by a user address space (nothing maps or unmaps at or above `USER_TOP` in one).
+//!
+//! It can also map memory objects ([`AddressSpace::map_object`]). Their pages stay the
+//! object's: unmapping them, or dropping the address space, takes them out of the page tables
+//! without freeing them. Each mapping holds its object, so the object outlives its mappings.
 //!
 //! A user address space belongs to a job: its page tables (the PML4 included) and the pages
 //! allocated by [`AddressSpace::map_new`] are charged to that job as `Frames`, each before it
-//! is allocated, and released when the address space is dropped.
+//! is allocated, and so is each mapping's record (as `KernelBytes`); all of it is released
+//! when the address space is dropped (a record also when its mapping is removed). Nothing
+//! else can be put in a user address space: the raw [`AddressSpace::map`] and
+//! [`AddressSpace::unmap`] are for the kernel address space only, so every frame a user
+//! address space maps is either its own and charged, or a memory object's.
 
+use alloc::collections::LinkedList;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,7 +36,8 @@ use sumi_elf::USER_TOP;
 use crate::boot;
 use crate::klog::kok;
 use crate::mm::pmm;
-use crate::object::job::{Charge, ChargeKind, Job};
+use crate::object::job::{Charge, ChargeKind, Job, entry_bytes};
+use crate::object::memory::{MappedObject, MemoryObject};
 use crate::sync::IrqSpinLock;
 
 const PAGE_SIZE: u64 = 4096;
@@ -46,10 +56,12 @@ pub enum MapError {
     /// No physical frame was available (for the page, or an intermediate page table), or the
     /// job's frame limit was reached.
     OutOfFrames,
+    /// The job has no room for the record of a memory-object mapping (kernel heap).
+    OutOfMemory,
     /// A huge page covers the address, so it cannot be mapped at 4 KiB granularity.
     HugePage,
     /// A user address space was asked to map an address at or above `USER_TOP` (the shared
-    /// kernel half).
+    /// kernel half), or a range that would end above it.
     NotUserAddress,
     /// The virtual or the physical address is not 4 KiB aligned.
     Unaligned,
@@ -58,7 +70,8 @@ pub enum MapError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmapError {
     /// Nothing is mapped at the page (or it is part of a huge page, or in the shared kernel
-    /// half of a user address space).
+    /// half of a user address space); for [`AddressSpace::unmap_object`], no memory-object
+    /// mapping starts at the address.
     NotMapped,
     /// The address is not 4 KiB aligned.
     Unaligned,
@@ -72,7 +85,33 @@ pub struct AddressSpace {
     /// tables and the pages from `map_new`). `None` for the kernel address space, which is
     /// never dropped.
     frames: Option<Charge>,
+    /// The memory objects mapped here (user address spaces only).
+    mappings: LinkedList<Mapping>,
 }
+
+/// What a memory-object mapping allows besides reading. Never writing and executing both
+/// (W^X).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    ReadWrite,
+    ReadExecute,
+}
+
+/// A memory object mapped at `start`, over `object.size()` bytes.
+struct Mapping {
+    start: u64,
+    object: MappedObject,
+    /// This record's list entry ([`MAPPING_BYTES`]), charged to the address space's job.
+    _charge: Charge,
+}
+
+/// The kernel heap one mapping record takes: its list entry.
+const MAPPING_BYTES: u64 = entry_bytes::<Mapping>();
+
+/// The PML4 of an address space, to make it the active one with [`switch_to`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Root(PhysFrame);
 
 /// Hands out page-table frames from the physical frame allocator, each charged first to
 /// `charge` (if any).
@@ -146,7 +185,11 @@ pub fn init() {
             );
         }
     }
-    let space = AddressSpace { pml4, frames: None };
+    let space = AddressSpace {
+        pml4,
+        frames: None,
+        mappings: LinkedList::new(),
+    };
     space.activate();
     KERNEL_PML4.store(pml4.start_address().as_u64(), Ordering::Relaxed);
     KERNEL.call_once(|| IrqSpinLock::new(space));
@@ -158,16 +201,17 @@ pub fn kernel() -> &'static IrqSpinLock<AddressSpace> {
     KERNEL.get().expect("vmm: used before init")
 }
 
-/// Makes `space` — or, for `None`, the kernel address space — the active one, unless it already
-/// is. The scheduler calls this on every switch, so a kernel thread never keeps a user address
-/// space (that may be freed later) in CR3.
-pub fn switch_to(space: Option<&AddressSpace>) {
-    let target = match space {
-        Some(s) => s.pml4,
+/// Makes the address space with `root` — or, for `None`, the kernel address space — the
+/// active one, unless it already is. The scheduler calls this on every switch, so a kernel
+/// thread never keeps a user address space (that may be freed later) in CR3. The caller keeps
+/// the address space of `root` alive while it is active.
+pub fn switch_to(root: Option<Root>) {
+    let target = match root {
+        Some(Root(pml4)) => pml4,
         None => PhysFrame::containing_address(PhysAddr::new(KERNEL_PML4.load(Ordering::Relaxed))),
     };
     if Cr3::read().0 != target {
-        // SAFETY: `target` is a live PML4 (the kernel's, or one owned by `space`, which the
+        // SAFETY: `target` is a live PML4 (the kernel's, or one owned by an address space the
         // caller keeps alive while it is active); every PML4 shares the kernel half, so the
         // running code and data stay mapped.
         unsafe { Cr3::write(target, Cr3Flags::empty()) };
@@ -196,11 +240,17 @@ impl AddressSpace {
         Some(AddressSpace {
             pml4,
             frames: Some(charge),
+            mappings: LinkedList::new(),
         })
     }
 
     fn is_user(&self) -> bool {
         self.frames.is_some()
+    }
+
+    /// The PML4, for [`switch_to`]; it never changes.
+    pub fn root(&self) -> Root {
+        Root(self.pml4)
     }
 
     /// The page tables under `pml4`, the PML4 frame of an address space; the exclusive borrow
@@ -219,7 +269,8 @@ impl AddressSpace {
 
     /// Maps a new zeroed page at `virt` (user address spaces only) and returns its frame,
     /// which the address space owns. The page and any page table it needs are charged to the
-    /// job first. On error nothing stays allocated or charged.
+    /// job first. On error the page is freed and its charge released; page tables created on
+    /// the way stay with the address space, charged to its job, until it is dropped.
     pub fn map_new(&mut self, virt: VirtAddr, flags: PageTableFlags) -> Result<PhysAddr, MapError> {
         let Some(charge) = self.frames.as_mut() else {
             panic!("vmm: map_new in the kernel address space");
@@ -233,7 +284,7 @@ impl AddressSpace {
         unsafe {
             core::ptr::write_bytes((boot::hhdm_offset() + frame.as_u64()) as *mut u8, 0, 4096)
         };
-        self.map(virt, frame, flags).inspect_err(|_| {
+        self.map_page(virt, frame, flags).inspect_err(|_| {
             pmm::free_frame(frame);
             if let Some(charge) = self.frames.as_mut() {
                 charge.shrink(1);
@@ -242,13 +293,30 @@ impl AddressSpace {
         Ok(frame)
     }
 
-    /// Maps the 4 KiB page at `virt` to the frame at `phys`. Intermediate tables are created as
-    /// needed and become user accessible when `flags` contains `USER_ACCESSIBLE`.
+    /// Maps the 4 KiB page at `virt` to the frame at `phys` in the kernel address space.
+    /// Intermediate tables are created as needed. Fails with `Unaligned` if `virt` or `phys`
+    /// is not page aligned.
     ///
-    /// In a user address space `virt` must lie below `USER_TOP`, and the frame becomes owned by
-    /// the address space (freed when it is dropped); new page tables are charged to its job.
-    /// Fails with `Unaligned` if `virt` or `phys` is not page aligned.
+    /// Kernel address space only (heap, kernel stacks, MMIO): a user address space takes pages
+    /// only through [`map_new`](Self::map_new) and [`map_object`](Self::map_object), which
+    /// charge them. Panics on a user address space.
     pub fn map(
+        &mut self,
+        virt: VirtAddr,
+        phys: PhysAddr,
+        flags: PageTableFlags,
+    ) -> Result<(), MapError> {
+        assert!(
+            !self.is_user(),
+            "vmm: raw map in a user address space (use map_new or map_object)"
+        );
+        self.map_page(virt, phys, flags)
+    }
+
+    /// Maps the 4 KiB page at `virt` to the frame at `phys`. Intermediate tables are created as
+    /// needed and become user accessible when `flags` contains `USER_ACCESSIBLE`; in a user
+    /// address space they are charged to its job, and `virt` must lie below `USER_TOP`.
+    fn map_page(
         &mut self,
         virt: VirtAddr,
         phys: PhysAddr,
@@ -284,11 +352,24 @@ impl AddressSpace {
         }
     }
 
-    /// Removes the 4 KiB mapping at `virt`, flushes its TLB entry and returns the frame it
-    /// mapped (the caller decides whether to free it). A user address space never unmaps at or
-    /// above `USER_TOP`: that is the shared kernel half. A user address space keeps the
-    /// frame's charge until it is dropped.
+    /// Removes the 4 KiB mapping at `virt` from the kernel address space, flushes its TLB
+    /// entry and returns the frame it mapped (the caller decides whether to free it).
+    ///
+    /// Kernel address space only: a user address space gives pages back only through
+    /// [`unmap_object`](Self::unmap_object), or by being dropped. Panics on a user address
+    /// space.
     pub fn unmap(&mut self, virt: VirtAddr) -> Result<PhysAddr, UnmapError> {
+        assert!(
+            !self.is_user(),
+            "vmm: raw unmap in a user address space (use unmap_object)"
+        );
+        self.unmap_page(virt)
+    }
+
+    /// Removes the 4 KiB mapping at `virt`, flushes its TLB entry and returns the frame it
+    /// mapped. A user address space never unmaps at or above `USER_TOP`: that is the shared
+    /// kernel half.
+    fn unmap_page(&mut self, virt: VirtAddr) -> Result<PhysAddr, UnmapError> {
         let page = Page::<Size4KiB>::from_start_address(virt).map_err(|_| UnmapError::Unaligned)?;
         if self.is_user() && virt.as_u64() >= USER_TOP {
             return Err(UnmapError::NotMapped);
@@ -303,6 +384,96 @@ impl AddressSpace {
                 | MapperUnmapError::ParentEntryHugePage
                 | MapperUnmapError::InvalidFrameAddress(_),
             ) => Err(UnmapError::NotMapped),
+        }
+    }
+
+    /// Maps the whole memory object `object` at `start` (user address spaces only), readable
+    /// by user code, plus writable or executable as `access` says. Each page maps the object's
+    /// frame, which stays the object's; the mapping holds the object until it is removed by
+    /// [`unmap_object`](Self::unmap_object) or the address space is dropped.
+    ///
+    /// Fails with `Unaligned` if `start` is not page aligned, `NotUserAddress` if the range
+    /// does not end at or below `USER_TOP`, `AlreadyMapped` if any page of it is mapped
+    /// already (by a memory object or by the address space itself), `OutOfMemory` if the job
+    /// has no room for the mapping's record, and `OutOfFrames` if it has none for a page
+    /// table. On error nothing is mapped, the record is gone and its charge released; page
+    /// tables created on the way stay with the address space (as for `map_new`).
+    pub fn map_object(
+        &mut self,
+        start: VirtAddr,
+        object: &Arc<MemoryObject>,
+        access: Access,
+    ) -> Result<(), MapError> {
+        let Some(frames) = self.frames.as_ref() else {
+            panic!("vmm: map_object in the kernel address space");
+        };
+        let start = start.as_u64();
+        if !start.is_multiple_of(PAGE_SIZE) {
+            return Err(MapError::Unaligned);
+        }
+        match start.checked_add(object.size()) {
+            Some(end) if end <= USER_TOP => {}
+            _ => return Err(MapError::NotUserAddress),
+        }
+        // `start + i * PAGE_SIZE < USER_TOP`, so each page address is canonical.
+        let page = |i: usize| VirtAddr::new(start + i as u64 * PAGE_SIZE);
+        if (0..object.frames().len()).any(|i| self.translate(page(i)).is_some()) {
+            return Err(MapError::AlreadyMapped);
+        }
+        let charge = Job::charge(frames.job(), ChargeKind::KernelBytes, MAPPING_BYTES)
+            .map_err(|_| MapError::OutOfMemory)?;
+        // The list entry is allocated here, after its charge; it joins `mappings` once every
+        // page is in.
+        let mut entry = LinkedList::new();
+        entry.push_back(Mapping {
+            start,
+            object: object.mapped(),
+            _charge: charge,
+        });
+        let flags = PageTableFlags::PRESENT
+            | PageTableFlags::USER_ACCESSIBLE
+            | match access {
+                Access::Read => PageTableFlags::NO_EXECUTE,
+                Access::ReadWrite => PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
+                Access::ReadExecute => PageTableFlags::empty(),
+            };
+        for (i, &frame) in object.frames().iter().enumerate() {
+            if let Err(e) = self.map_page(page(i), frame, flags) {
+                for done in 0..i {
+                    self.unmap_page(page(done))
+                        .expect("vmm: a page just mapped is mapped");
+                }
+                return Err(e);
+            }
+        }
+        self.mappings.append(&mut entry);
+        Ok(())
+    }
+
+    /// Removes the memory-object mapping that starts at `start`: takes its pages out of the
+    /// page tables (flushing their TLB entries), drops its record and returns the object,
+    /// whose frames are untouched. `NotMapped` if no mapping starts at `start` (pages the
+    /// address space owns are never unmapped this way).
+    pub fn unmap_object(&mut self, start: VirtAddr) -> Result<Arc<MemoryObject>, UnmapError> {
+        let start = start.as_u64();
+        let i = self
+            .mappings
+            .iter()
+            .position(|m| m.start == start)
+            .ok_or(UnmapError::NotMapped)?;
+        let mut tail = self.mappings.split_off(i);
+        let mapping = tail.pop_front().expect("vmm: the mapping found above");
+        self.mappings.append(&mut tail);
+        self.unmap_pages(&mapping);
+        Ok(mapping.object.object().clone())
+    }
+
+    /// Takes the pages of `mapping` out of the page tables.
+    fn unmap_pages(&mut self, mapping: &Mapping) {
+        for i in 0..mapping.object.object().frames().len() {
+            let page = VirtAddr::new(mapping.start + i as u64 * PAGE_SIZE);
+            self.unmap_page(page)
+                .expect("vmm: a memory-object mapping stays mapped");
         }
     }
 
@@ -363,8 +534,10 @@ impl AddressSpace {
 }
 
 impl Drop for AddressSpace {
-    /// Frees the lower half — every mapped frame and every page table below `USER_TOP` — and
-    /// the PML4. The shared kernel half (PML4 entries 256–511) is left alone. The frames'
+    /// Takes the memory-object pages out of the page tables without freeing them (each object
+    /// loses a mapping, and is freed if that was its last reference), then frees the rest of
+    /// the lower half — the address space's own pages and every page table below `USER_TOP` —
+    /// and the PML4. The shared kernel half (PML4 entries 256–511) is left alone. The frames'
     /// charge is released right after (when the field is dropped).
     fn drop(&mut self) {
         assert!(
@@ -372,6 +545,9 @@ impl Drop for AddressSpace {
             "vmm: the kernel address space is never dropped"
         );
         assert!(!self.is_active(), "vmm: dropping the active address space");
+        for mapping in core::mem::take(&mut self.mappings) {
+            self.unmap_pages(&mapping);
+        }
         let pml4 = self.pml4.start_address();
         free_lower_tables(pml4, 4, 0..256);
         pmm::free_frame(pml4);
@@ -379,7 +555,8 @@ impl Drop for AddressSpace {
 }
 
 /// Frees what the entries `range` of the level-`level` table at `table` point to: for level 1
-/// the mapped frames, otherwise the lower-level tables and (recursively) everything below them.
+/// the mapped frames (only the address space's own are left by then), otherwise the
+/// lower-level tables and (recursively) everything below them.
 fn free_lower_tables(table: PhysAddr, level: u8, range: core::ops::Range<usize>) {
     for i in range {
         // SAFETY: `table` is a page table owned by an address space being dropped, so nothing
@@ -433,6 +610,7 @@ mod tests {
     use crate::boot;
     use crate::ktest::ktest;
     use crate::mm::pmm;
+    use crate::object::memory::MemoryObject;
     use sumi_abi::JobLimits;
 
     ktest!(map_translate_unmap, {
@@ -474,19 +652,26 @@ mod tests {
     ktest!(user_space_maps_only_below_user_top, {
         let mut user = AddressSpace::new_user(&Job::root()).expect("a PML4 frame");
         let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-        let frame = pmm::alloc_frame().expect("a frame");
         // USER_TOP itself is not canonical; the kernel half starts at 0xFFFF_8000_0000_0000.
         for va in [0xFFFF_8000_0000_0000, 0xFFFF_C000_0000_0000] {
             assert_eq!(
-                user.map(VirtAddr::new(va), frame, flags),
+                user.map_new(VirtAddr::new(va), flags),
                 Err(MapError::NotUserAddress)
             );
         }
-        pmm::free_frame(frame);
-        assert_eq!(
-            user.map_new(VirtAddr::new(0xFFFF_8000_0000_0000), flags),
-            Err(MapError::NotUserAddress)
-        );
+        // A memory object must end at or below USER_TOP.
+        let vmo = MemoryObject::create(&Job::root(), 0x2000).expect("room");
+        for va in [
+            USER_TOP - 0x1000,
+            0xFFFF_8000_0000_0000,
+            0xFFFF_FFFF_FFFF_F000,
+        ] {
+            assert_eq!(
+                user.map_object(VirtAddr::new(va), &vmo, Access::Read),
+                Err(MapError::NotUserAddress)
+            );
+        }
+        assert_eq!(vmo.mappings(), 0);
         // Below USER_TOP the new frame is the address space's (freed with it).
         let frame = user
             .map_new(VirtAddr::new(USER_TOP - 0x1000), flags)
@@ -511,8 +696,11 @@ mod tests {
         drop(user);
         assert_eq!(job.usage().frames, 0);
         assert_eq!(pmm::free_frames(), free);
-        // At the limit: the failed map leaves nothing allocated or charged, whichever frame
-        // (the page or one of its tables) did not fit.
+        // At the limit, whichever frame (the page or one of its tables) did not fit: the
+        // failed map frees its page and releases its charge, but the page tables made on the
+        // way stay with the address space, charged, until it is dropped. The page is charged
+        // first, then the PDPT, the PD and the PT, so `limit - 1` frames stay (the PML4 and
+        // the tables that fitted).
         for limit in 1..5 {
             let tight = Job::new_child(
                 &Job::root(),
@@ -528,6 +716,9 @@ mod tests {
                 Err(MapError::OutOfFrames)
             );
             assert_eq!(user.translate(VirtAddr::new(0x40_0000)), None);
+            let kept = (limit - 1).max(1);
+            assert_eq!(tight.usage().frames, kept, "limit {limit}");
+            assert_eq!(pmm::free_frames(), free - kept as usize, "limit {limit}");
             drop(user);
             assert_eq!(tight.usage().frames, 0);
             assert_eq!(pmm::free_frames(), free, "limit {limit}");
@@ -537,29 +728,177 @@ mod tests {
     ktest!(map_rejects_unaligned, {
         let mut user = AddressSpace::new_user(&Job::root()).expect("a PML4 frame");
         let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        assert_eq!(
+            user.map_new(VirtAddr::new(0x40_0001), flags),
+            Err(MapError::Unaligned)
+        );
+        let vmo = MemoryObject::create(&Job::root(), 0x1000).expect("room");
+        assert_eq!(
+            user.map_object(VirtAddr::new(0x40_0800), &vmo, Access::Read),
+            Err(MapError::Unaligned)
+        );
+        // Only a memory-object mapping's start can be unmapped from a user address space:
+        // not an empty page, not the kernel half, not a page the address space owns.
+        user.map_new(VirtAddr::new(0x40_0000), flags).unwrap();
+        for va in [0x40_0000, 0x40_0001, 0x50_0000, 0xFFFF_8000_0000_0000] {
+            assert_eq!(
+                user.unmap_object(VirtAddr::new(va)).err(),
+                Some(UnmapError::NotMapped)
+            );
+        }
+        assert!(user.translate(VirtAddr::new(0x40_0000)).is_some());
+        // The kernel address space checks alignment before touching anything.
         let frame = pmm::alloc_frame().expect("a frame");
-        assert_eq!(
-            user.map(VirtAddr::new(0x40_0001), frame, flags),
-            Err(MapError::Unaligned)
-        );
-        assert_eq!(
-            user.map(VirtAddr::new(0x40_0000), frame + 1u64, flags),
-            Err(MapError::Unaligned)
-        );
-        assert_eq!(
-            user.unmap(VirtAddr::new(0x40_0001)),
-            Err(UnmapError::Unaligned)
-        );
-        assert_eq!(
-            user.unmap(VirtAddr::new(0x40_0000)),
-            Err(UnmapError::NotMapped)
-        );
-        // The kernel half is not a user address space's to unmap.
-        assert_eq!(
-            user.unmap(VirtAddr::new(0xFFFF_8000_0000_0000)),
-            Err(UnmapError::NotMapped)
-        );
+        let va = VirtAddr::new(0xFFFF_C000_0000_0000);
+        let mut k = kernel().lock();
+        assert_eq!(k.map(va + 1u64, frame, flags), Err(MapError::Unaligned));
+        assert_eq!(k.map(va, frame + 1u64, flags), Err(MapError::Unaligned));
+        assert_eq!(k.unmap(va + 1u64), Err(UnmapError::Unaligned));
+        assert_eq!(k.translate(va), None);
+        drop(k);
         pmm::free_frame(frame);
+    });
+
+    ktest!(mapped_objects_stay_the_objects, {
+        let owner = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let mapper = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let free = pmm::free_frames();
+        let vmo = MemoryObject::create(&owner, 0x2000).expect("room");
+        vmo.write(0, b"shared").unwrap();
+        let mut a = AddressSpace::new_user(&mapper).expect("a PML4 frame");
+        let mut b = AddressSpace::new_user(&mapper).expect("a PML4 frame");
+        let (at_a, at_b) = (VirtAddr::new(0x1000_0000), VirtAddr::new(0x2000_0000));
+        a.map_object(at_a, &vmo, Access::ReadWrite).unwrap();
+        b.map_object(at_b, &vmo, Access::Read).unwrap();
+        assert_eq!(vmo.mappings(), 2);
+        // Both map the object's own frames, with the flags asked for.
+        let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let mask = user | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        for (i, &frame) in vmo.frames().iter().enumerate() {
+            let off = i as u64 * 0x1000;
+            let (pa, f) = a.translate(at_a + off).expect("mapped");
+            assert_eq!((pa, f & mask), (frame, mask));
+            let (pa, f) = b.translate(at_b + off).expect("mapped");
+            assert_eq!((pa, f & mask), (frame, user | PageTableFlags::NO_EXECUTE));
+        }
+        let mut c = AddressSpace::new_user(&mapper).expect("a PML4 frame");
+        c.map_object(at_a, &vmo, Access::ReadExecute).unwrap();
+        assert_eq!(c.translate(at_a).map(|(_, f)| f & mask), Some(user));
+        drop(c);
+        // The object pays for its frames; each mapping space pays for its tables and its
+        // records.
+        assert_eq!(owner.usage().frames, 2);
+        assert_eq!(
+            (mapper.usage().frames, mapper.usage().kernel_bytes),
+            (2 * 4, 2 * MAPPING_BYTES)
+        );
+        // No mapping over another, whoever owns the page.
+        let over =
+            |s: &mut AddressSpace, va: u64| s.map_object(VirtAddr::new(va), &vmo, Access::Read);
+        assert_eq!(over(&mut a, 0x1000_0000), Err(MapError::AlreadyMapped));
+        assert_eq!(over(&mut a, 0x1000_1000), Err(MapError::AlreadyMapped));
+        assert_eq!(over(&mut a, 0x0fff_f000), Err(MapError::AlreadyMapped));
+        let flags = user | PageTableFlags::NO_EXECUTE;
+        a.map_new(VirtAddr::new(0x3000_1000), flags).unwrap();
+        assert_eq!(over(&mut a, 0x3000_0000), Err(MapError::AlreadyMapped));
+        assert_eq!(a.translate(VirtAddr::new(0x3000_0000)), None);
+        assert_eq!(
+            a.map_new(at_a + 0x1000u64, flags),
+            Err(MapError::AlreadyMapped)
+        );
+        assert_eq!(vmo.mappings(), 2);
+        // Unmapping takes the pages out but leaves the object's frames and charges alone.
+        let frames_before = pmm::free_frames();
+        assert_eq!(
+            a.unmap_object(at_a + 0x1000u64).err(),
+            Some(UnmapError::NotMapped)
+        );
+        let back = a.unmap_object(at_a).expect("a mapping starts there");
+        assert!(Arc::ptr_eq(&back, &vmo));
+        drop(back);
+        assert_eq!(a.translate(at_a), None);
+        assert_eq!(a.translate(at_a + 0x1000u64), None);
+        assert_eq!(pmm::free_frames(), frames_before);
+        assert_eq!(owner.usage().frames, 2);
+        assert_eq!(mapper.usage().kernel_bytes, MAPPING_BYTES);
+        assert_eq!(vmo.mappings(), 1);
+        // Dropping a space with the object still mapped frees its tables, not the object's
+        // frames.
+        drop(a);
+        drop(b);
+        assert_eq!(vmo.mappings(), 0);
+        assert_eq!(mapper.usage(), JobLimits::default());
+        assert_eq!(pmm::free_frames(), free - 2);
+        let mut got = [0u8; 6];
+        vmo.read(0, &mut got).unwrap();
+        assert_eq!(&got, b"shared");
+        drop(vmo);
+        assert_eq!(owner.usage(), JobLimits::default());
+        assert_eq!(pmm::free_frames(), free);
+    });
+
+    ktest!(object_dies_with_its_last_mapping, {
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let free = pmm::free_frames();
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
+        let vmo = MemoryObject::create(&job, 0x3000).expect("room");
+        space
+            .map_object(VirtAddr::new(0x1000_0000), &vmo, Access::ReadWrite)
+            .unwrap();
+        // The mapping is now the only holder.
+        drop(vmo);
+        assert_eq!(job.usage().frames, 3 + 4);
+        drop(space);
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(pmm::free_frames(), free);
+    });
+
+    ktest!(failed_map_object_leaves_nothing_mapped, {
+        let owner = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let vmo = MemoryObject::create(&owner, 0x2000).expect("room");
+        // No room for the record.
+        let no_heap = Job::new_child(
+            &Job::root(),
+            JobLimits {
+                kernel_bytes: MAPPING_BYTES - 1,
+                ..JobLimits::UNLIMITED
+            },
+        )
+        .unwrap();
+        let mut space = AddressSpace::new_user(&no_heap).expect("a PML4 frame");
+        let at = VirtAddr::new(0x1000_0000);
+        assert_eq!(
+            space.map_object(at, &vmo, Access::Read),
+            Err(MapError::OutOfMemory)
+        );
+        assert_eq!(space.translate(at), None);
+        assert_eq!(no_heap.usage().kernel_bytes, 0);
+        drop(space);
+        // Room for the tables of the first page but not for the second page's table: the
+        // object straddles a 2 MiB boundary, so its pages need different PTs. The first page
+        // is taken out again; the tables made stay with the space until it is dropped.
+        let tight = Job::new_child(
+            &Job::root(),
+            JobLimits {
+                frames: 4,
+                ..JobLimits::UNLIMITED
+            },
+        )
+        .unwrap();
+        let mut space = AddressSpace::new_user(&tight).expect("a PML4 frame");
+        let at = VirtAddr::new(0x1F_F000);
+        assert_eq!(
+            space.map_object(at, &vmo, Access::Read),
+            Err(MapError::OutOfFrames)
+        );
+        assert_eq!(space.translate(at), None);
+        assert_eq!(space.translate(at + 0x1000u64), None);
+        assert_eq!(vmo.mappings(), 0);
+        assert_eq!(tight.usage().kernel_bytes, 0);
+        assert_eq!(tight.usage().frames, 4);
+        drop(space);
+        assert_eq!(tight.usage(), JobLimits::default());
+        assert_eq!(owner.usage().frames, 2);
     });
 
     ktest!(user_space_shares_kernel_half, {

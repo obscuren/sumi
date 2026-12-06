@@ -6,10 +6,12 @@
 //! window in which SMAP lets the kernel touch user pages. Copying zero bytes always succeeds and
 //! touches no page, whatever the address.
 //!
-//! The check and the copy cannot race with an unmap: nothing unmaps user pages yet. A system
-//! call may be preempted between them, but its process has only this one thread, and the
-//! scheduler reactivates the process's address space before resuming it. (Unmapping, and SMP
-//! in phase 5, will need a fault-tolerant copy instead.)
+//! The check and the copy cannot race with an unmap: only a process's own thread changes its
+//! address space (`vmo_unmap`), and a process has only this one thread, which is busy with
+//! the copy. A system call may be preempted between the check and the copy, but the
+//! scheduler reactivates the process's address space before resuming it. The address-space
+//! lock is held for the check only, not for the copy. (More threads per process, and SMP in
+//! phase 5, will need a fault-tolerant copy instead.)
 
 use core::arch::asm;
 
@@ -32,7 +34,11 @@ pub fn copy_from_user(dst: &mut [u8], src: u64) -> Result<(), Error> {
         return Ok(());
     }
     let process = sched::current_process().ok_or(Error::Fault)?;
-    copy_from(&process.space, dst, src)
+    ready_to_read(&process.space.lock(), src, dst.len() as u64)?;
+    // SAFETY: just checked in the running process's active address space, which only this
+    // thread changes (see the module docs).
+    unsafe { read_user(dst, src) };
+    Ok(())
 }
 
 /// Copies `src` to user address `dst` of the running thread's process. Fails with
@@ -43,20 +49,48 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), Error> {
         return Ok(());
     }
     let process = sched::current_process().ok_or(Error::Fault)?;
-    copy_to(&process.space, dst, src)
+    ready_to_write(&process.space.lock(), dst, src.len() as u64)?;
+    // SAFETY: just checked in the running process's active address space, which only this
+    // thread changes (see the module docs).
+    unsafe { write_user(dst, src) };
+    Ok(())
+}
+
+/// Checks that `src..src + len` is readable user memory of `space`, the active address space.
+fn ready_to_read(space: &AddressSpace, src: u64, len: u64) -> Result<(), Error> {
+    check_user_readable(space, src, len)?;
+    assert!(space.is_active(), "usercopy: address space is not active");
+    Ok(())
+}
+
+/// Checks that `dst..dst + len` is writable user memory of `space`, the active address space.
+fn ready_to_write(space: &AddressSpace, dst: u64, len: u64) -> Result<(), Error> {
+    check_user_writable(space, dst, len)?;
+    assert!(space.is_active(), "usercopy: address space is not active");
+    Ok(())
 }
 
 /// [`copy_to_user`] into `space`, which must be the active address space, of at least one byte
 /// (the caller handles empty copies).
+#[cfg(feature = "ktest")]
 fn copy_to(space: &AddressSpace, dst: u64, src: &[u8]) -> Result<(), Error> {
     debug_assert!(!src.is_empty(), "usercopy: empty copies return early");
-    check_user_writable(space, dst, src.len() as u64)?;
-    assert!(space.is_active(), "usercopy: address space is not active");
+    ready_to_write(space, dst, src.len() as u64)?;
+    // SAFETY: just checked; nothing changes `space` meanwhile (tests run it on this thread).
+    unsafe { write_user(dst, src) };
+    Ok(())
+}
+
+/// Copies `src` to user address `dst`.
+///
+/// # Safety
+/// `dst..dst + src.len()` has passed [`ready_to_write`] in the active address space, and
+/// nothing unmapped any of it since.
+unsafe fn write_user(dst: u64, src: &[u8]) {
     let smap = smap_enabled();
     // SAFETY: every page of `dst..dst + len` is mapped present, user-accessible and writable in
-    // the active address space (checked above, and nothing can unmap it meanwhile — see the
-    // module docs), so the writes are valid; `src` is kernel memory, so the ranges do not
-    // overlap. `stac`/`clac` as in `copy_from`.
+    // the active address space (the caller's contract), so the writes are valid; `src` is
+    // kernel memory, so the ranges do not overlap. `stac`/`clac` as in `read_user`.
     unsafe {
         if smap {
             asm!("stac", options(nostack));
@@ -66,19 +100,29 @@ fn copy_to(space: &AddressSpace, dst: u64, src: &[u8]) -> Result<(), Error> {
             asm!("clac", options(nostack));
         }
     }
-    Ok(())
 }
 
 /// [`copy_from_user`] from `space`, which must be the active address space, of at least one
 /// byte (the caller handles empty copies).
+#[cfg(feature = "ktest")]
 fn copy_from(space: &AddressSpace, dst: &mut [u8], src: u64) -> Result<(), Error> {
     debug_assert!(!dst.is_empty(), "usercopy: empty copies return early");
-    check_user_range(space, src, dst.len() as u64)?;
-    assert!(space.is_active(), "usercopy: address space is not active");
+    ready_to_read(space, src, dst.len() as u64)?;
+    // SAFETY: just checked; nothing changes `space` meanwhile (tests run it on this thread).
+    unsafe { read_user(dst, src) };
+    Ok(())
+}
+
+/// Copies from user address `src` into `dst`.
+///
+/// # Safety
+/// `src..src + dst.len()` has passed [`ready_to_read`] in the active address space, and
+/// nothing unmapped any of it since.
+unsafe fn read_user(dst: &mut [u8], src: u64) {
     let smap = smap_enabled();
     // SAFETY: every page of `src..src + len` is mapped present and user-accessible in the
-    // active address space (checked above, and nothing can unmap it meanwhile — see the module
-    // docs), so the reads are valid; `dst` is kernel memory, so the ranges do not overlap.
+    // active address space (the caller's contract), so the reads are valid; `dst` is kernel
+    // memory, so the ranges do not overlap.
     // `stac`/`clac` only toggle RFLAGS.AC and are used only when SMAP (and so the instructions)
     // exist. Neither asm block is `nomem`, so the compiler cannot move the copy out of the
     // window.
@@ -91,7 +135,6 @@ fn copy_from(space: &AddressSpace, dst: &mut [u8], src: u64) -> Result<(), Error
             asm!("clac", options(nostack));
         }
     }
-    Ok(())
 }
 
 /// Checks that `src..src + len` lies in user space: it does not wrap around and ends at or
@@ -107,15 +150,17 @@ pub fn check_user_bounds(src: u64, len: u64) -> Result<(), Error> {
 }
 
 /// Checks that `src..src + len` lies below `USER_TOP` and that each of its pages is mapped
-/// present and user-accessible in `space`. An empty range always passes.
-fn check_user_range(space: &AddressSpace, src: u64, len: u64) -> Result<(), Error> {
+/// present and user-accessible in `space`: `Fault` unless [`copy_from_user`] from it would
+/// succeed. Lets a caller check a range before it commits to anything (see the module docs).
+/// An empty range always passes.
+pub fn check_user_readable(space: &AddressSpace, src: u64, len: u64) -> Result<(), Error> {
     check_pages(space, src, len, PageTableFlags::empty())
 }
 
 /// Like the check before a read, plus every page writable: `Fault` unless [`copy_to_user`]
 /// into `dst..dst + len` of `space` would succeed. Lets a caller check a range before it
-/// commits to anything (nothing unmaps user pages meanwhile; see the module docs). Takes no
-/// lock and reads only page tables.
+/// commits to anything (only the caller's own thread unmaps its pages; see the module docs).
+/// Takes no lock and reads only page tables.
 pub fn check_user_writable(space: &AddressSpace, dst: u64, len: u64) -> Result<(), Error> {
     check_pages(space, dst, len, PageTableFlags::WRITABLE)
 }
@@ -178,7 +223,7 @@ mod tests {
 
     ktest!(usercopy_rejects_bad_ranges, {
         let space = test_space();
-        let ok = |src: u64, len: u64| check_user_range(&space, src, len);
+        let ok = |src: u64, len: u64| check_user_readable(&space, src, len);
         assert_eq!(ok(0x40_0000, 0x2000), Ok(()));
         assert_eq!(ok(0x40_0ff0, 0x20), Ok(()), "two mapped pages");
         assert_eq!(
@@ -242,7 +287,7 @@ mod tests {
             0xffff_8000_0000_0000,
             u64::MAX,
         ] {
-            assert_eq!(check_user_range(&space, src, 0), Ok(()), "src {src:#x}");
+            assert_eq!(check_user_readable(&space, src, 0), Ok(()), "src {src:#x}");
             assert_eq!(check_user_bounds(src, 0), Ok(()), "src {src:#x}");
             // Not even from a kernel thread, which has no user memory at all.
             assert_eq!(copy_from_user(&mut [], src), Ok(()), "src {src:#x}");

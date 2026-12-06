@@ -263,6 +263,11 @@ impl Charge {
         }
     }
 
+    /// The job this charge is to.
+    pub fn job(&self) -> &Arc<Job> {
+        &self.job
+    }
+
     /// Charges `more` on top, like [`Job::charge`]: `NoMemory` (and no change) if it does not
     /// fit.
     pub fn grow(&mut self, more: u64) -> Result<(), Error> {

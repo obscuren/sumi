@@ -10,12 +10,13 @@ use core::arch::{asm, naked_asm};
 use core::fmt::{self, Write};
 
 pub use sumi_abi::{
-    Error, Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, Stamp,
-    WAIT_FOREVER, WaitResult, rights,
+    Error, Handle, MAP_EXEC, MAP_WRITE, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
+    SIG_WRITABLE, Stamp, WAIT_FOREVER, WaitResult, rights,
 };
 use sumi_abi::{
     SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_DEBUG_WRITE, SYS_EXIT,
-    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
+    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ,
+    SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
     SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD,
 };
 
@@ -275,6 +276,57 @@ pub fn waitset_wait(ws: Handle, timeout_ns: u64) -> Result<WaitResult, Error> {
 /// a negative [`Error`] code.
 pub fn waitset_wait_raw(ws: Handle, out: u64, timeout_ns: u64) -> i64 {
     syscall6(SYS_WAITSET_WAIT, [ws.0 as u64, out, timeout_ns, 0, 0, 0])
+}
+
+/// Creates a memory object of `size` bytes (rounded up to 4096), zeroed; returns its handle.
+pub fn vmo_create(size: u64) -> Result<Handle, Error> {
+    let h = check(syscall6(SYS_VMO_CREATE, [size, 0, 0, 0, 0, 0]))?;
+    u32::try_from(h).map(Handle).map_err(|_| Error::Invalid)
+}
+
+/// Copies `bytes` into the memory object `h` at `offset`.
+pub fn vmo_write(h: Handle, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+    check(vmo_write_raw(
+        h,
+        offset,
+        bytes.as_ptr() as u64,
+        bytes.len() as u64,
+    ))
+    .map(|_| ())
+}
+
+/// The raw `vmo_write(h, offset, ptr, len)` system call, with any arguments: returns 0 or a
+/// negative [`Error`] code.
+pub fn vmo_write_raw(h: Handle, offset: u64, ptr: u64, len: u64) -> i64 {
+    syscall6(SYS_VMO_WRITE, [h.0 as u64, offset, ptr, len, 0, 0])
+}
+
+/// Fills `buf` from the memory object `h`, starting at `offset`.
+pub fn vmo_read(h: Handle, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+    check(vmo_read_raw(
+        h,
+        offset,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    ))
+    .map(|_| ())
+}
+
+/// The raw `vmo_read(h, offset, ptr, len)` system call, with any arguments: returns 0 or a
+/// negative [`Error`] code.
+pub fn vmo_read_raw(h: Handle, offset: u64, ptr: u64, len: u64) -> i64 {
+    syscall6(SYS_VMO_READ, [h.0 as u64, offset, ptr, len, 0, 0])
+}
+
+/// Maps the whole memory object `h` at `addr` (page aligned), readable, plus writable for
+/// [`MAP_WRITE`] or executable for [`MAP_EXEC`]; returns `addr`.
+pub fn vmo_map(h: Handle, addr: u64, flags: u64) -> Result<u64, Error> {
+    check(syscall6(SYS_VMO_MAP, [h.0 as u64, addr, flags, 0, 0, 0]))
+}
+
+/// Removes the memory-object mapping that starts at `addr`.
+pub fn vmo_unmap(addr: u64) -> Result<(), Error> {
+    check(syscall6(SYS_VMO_UNMAP, [addr, 0, 0, 0, 0, 0])).map(|_| ())
 }
 
 /// Ends the process with `code`.

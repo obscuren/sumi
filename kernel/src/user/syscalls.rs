@@ -4,17 +4,24 @@ use alloc::sync::Arc;
 use core::fmt;
 
 use sumi_abi::{
-    DEBUG_WRITE_MAX, Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, SYS_CHANNEL_CREATE,
-    SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE,
-    SYS_HANDLE_DUPLICATE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE,
-    SYS_WAITSET_WAIT, SYS_YIELD, WaitResult, rights,
+    DEBUG_WRITE_MAX, Error, Handle, MAP_EXEC, MAP_WRITE, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo,
+    SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_DEBUG_WRITE, SYS_EXIT,
+    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ,
+    SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
+    SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD, WaitResult, rights,
 };
+use sumi_elf::USER_TOP;
+use x86_64::VirtAddr;
 
-use super::usercopy::{check_user_bounds, check_user_writable, copy_from_user, copy_to_user};
+use super::usercopy::{
+    check_user_bounds, check_user_readable, check_user_writable, copy_from_user, copy_to_user,
+};
 use crate::klog::{self, Level};
+use crate::mm::vmm::{Access, MapError};
 use crate::object::Object;
 use crate::object::channel::{self, END_RIGHTS, End, Message};
 use crate::object::handle::HandleTable;
+use crate::object::memory::{MemoryObject, VMO_RIGHTS};
 use crate::object::wait::{self, WAITSET_RIGHTS, WaitSet, Waitable};
 use crate::sched;
 
@@ -38,6 +45,11 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_WAITSET_ADD => waitset_add(args[0], args[1], args[2], args[3]),
         SYS_WAITSET_REMOVE => waitset_remove(args[0], args[1]),
         SYS_WAITSET_WAIT => waitset_wait(args[0], args[1], args[2]),
+        SYS_VMO_CREATE => vmo_create(args[0]),
+        SYS_VMO_WRITE => vmo_write(args[0], args[1], args[2], args[3]),
+        SYS_VMO_READ => vmo_read(args[0], args[1], args[2], args[3]),
+        SYS_VMO_MAP => vmo_map(args[0], args[1], args[2]),
+        SYS_VMO_UNMAP => vmo_unmap(args[0]),
         SYS_EXIT => sched::exit(args[0] as i64),
         SYS_YIELD => {
             sched::yield_now();
@@ -48,8 +60,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         _ => Err(Error::BadSyscall),
     };
     match result {
-        // Results are small (at most DEBUG_WRITE_MAX, a 32-bit handle or signal set, or 0),
-        // so they stay non-negative.
+        // Results are small (at most DEBUG_WRITE_MAX, a 32-bit handle or signal set, a user
+        // address below USER_TOP, or 0), so they stay non-negative.
         Ok(value) => value as i64,
         Err(e) => e as i64,
     }
@@ -167,7 +179,7 @@ fn handle_duplicate(h: u64, new_rights: u64) -> Result<u64, Error> {
 fn channel_create(out: u64) -> Result<u64, Error> {
     let process = sched::current_process().ok_or(Error::Fault)?;
     let mut values = [0u8; 8];
-    check_user_writable(&process.space, out, values.len() as u64)?;
+    check_user_writable(&process.space.lock(), out, values.len() as u64)?;
     let (a, b) = channel::create(&process.job)?;
     let mut table = process.handles.lock();
     // The table gets clones, so if an insert fails, dropping what it held tears nothing
@@ -235,20 +247,21 @@ fn channel_write(h: u64, bytes: u64, len: u64, handles: u64, nhandles: u64) -> R
 /// message queued for the channel end `h` (see [`End::read`]). Returns 0.
 ///
 /// The ranges the message will be copied to are checked (`Fault`) before it leaves the queue,
-/// so the copies after cannot fail (nothing unmaps user pages; see `usercopy`). `info_out`
-/// receives a zero-padded image of the [`MsgInfo`], also when the result is `Invalid` for a
-/// buffer that is too small.
+/// so the copies after cannot fail (only this thread could unmap them; see `usercopy`).
+/// `info_out` receives a zero-padded image of the [`MsgInfo`], also when the result is
+/// `Invalid` for a buffer that is too small.
 fn channel_read(args: [u64; 6]) -> Result<u64, Error> {
     let [h, buf, buf_len, handles_out, handles_cap, info_out] = args;
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
-    let space = &process.space;
     let mut table = process.handles.lock();
     let end = channel_end(&table, h, rights::READ)?;
     let result = end.read(&mut table, buf_len as usize, handles_cap as usize, |info| {
-        check_user_writable(space, buf, u64::from(info.bytes))?;
-        check_user_writable(space, handles_out, 4 * u64::from(info.handles))?;
-        check_user_writable(space, info_out, size_of::<MsgInfo>() as u64)
+        // Under the handle-table lock, which comes before the address space's.
+        let space = process.space.lock();
+        check_user_writable(&space, buf, u64::from(info.bytes))?;
+        check_user_writable(&space, handles_out, 4 * u64::from(info.handles))?;
+        check_user_writable(&space, info_out, size_of::<MsgInfo>() as u64)
     });
     drop(table);
     drop(end);
@@ -341,9 +354,148 @@ fn waitset_wait(ws: u64, out: u64, timeout_ns: u64) -> Result<u64, Error> {
     let ws = handle_arg(ws)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let set = wait_set(&process.handles.lock(), ws, rights::WAIT)?;
-    check_user_writable(&process.space, out, size_of::<WaitResult>() as u64)?;
+    check_user_writable(&process.space.lock(), out, size_of::<WaitResult>() as u64)?;
     let (key, signals) = set.wait(deadline)?;
     copy_to_user(out, &WaitResult { key, signals }.to_bytes())?;
+    Ok(0)
+}
+
+/// The memory object `h` names, if `h` holds `required`.
+fn memory_object(
+    table: &HandleTable,
+    h: Handle,
+    required: u32,
+) -> Result<Arc<MemoryObject>, Error> {
+    lookup(table, h, required, |object| match object {
+        Object::Memory(vmo) => Some(vmo),
+        _ => None,
+    })
+}
+
+/// Bytes copied between user memory and a memory object per step, through a buffer on the
+/// kernel stack.
+const VMO_COPY_CHUNK: usize = 4096;
+
+/// `vmo_create(size)`: creates a memory object of `size` bytes (rounded up to whole pages),
+/// charged to the caller's job, and returns its handle (with [`VMO_RIGHTS`]).
+fn vmo_create(size: u64) -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let vmo = MemoryObject::create(&process.job, size)?;
+    // The table gets a clone, so a failed insert frees nothing under the lock; `vmo` is
+    // dropped (and the object with it, then) after the lock is released.
+    let h = process
+        .handles
+        .lock()
+        .insert(Object::Memory(vmo.clone()), VMO_RIGHTS);
+    drop(vmo);
+    Ok(u64::from(h?.0))
+}
+
+/// `vmo_write(h, offset, ptr, len)`: copies `len` user bytes at `ptr` into the memory object
+/// `h` at `offset`. Returns 0.
+///
+/// Order of checks: `h` (`BadHandle`, `WrongType`, `AccessDenied` without `WRITE`); the range
+/// in the object (`Invalid`); the user range (`Fault`). Nothing is written unless all pass, and
+/// then all of it is (the user range cannot be unmapped meanwhile; see `usercopy`).
+fn vmo_write(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let vmo = memory_object(&process.handles.lock(), h, rights::WRITE)?;
+    vmo.check_range(offset, len)?;
+    check_user_readable(&process.space.lock(), ptr, len)?;
+    let mut buf = [0u8; VMO_COPY_CHUNK];
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(VMO_COPY_CHUNK as u64);
+        let chunk = &mut buf[..n as usize];
+        copy_from_user(chunk, ptr + done)?;
+        vmo.write(offset + done, chunk)?;
+        done += n;
+    }
+    Ok(0)
+}
+
+/// `vmo_read(h, offset, ptr, len)`: copies `len` bytes of the memory object `h` from `offset`
+/// to user memory at `ptr`. Returns 0. Checks as for [`vmo_write`], with `READ`, and the user
+/// range writable.
+fn vmo_read(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let vmo = memory_object(&process.handles.lock(), h, rights::READ)?;
+    vmo.check_range(offset, len)?;
+    check_user_writable(&process.space.lock(), ptr, len)?;
+    let mut buf = [0u8; VMO_COPY_CHUNK];
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(VMO_COPY_CHUNK as u64);
+        let chunk = &mut buf[..n as usize];
+        vmo.read(offset + done, chunk)?;
+        copy_to_user(ptr + done, chunk)?;
+        done += n;
+    }
+    Ok(0)
+}
+
+/// `vmo_map(h, addr, flags)`: maps the whole memory object `h` at `addr` in the caller's
+/// address space (see [`AddressSpace::map_object`](crate::mm::vmm::AddressSpace::map_object)).
+/// Returns `addr`.
+///
+/// Order of checks: `h` (`BadHandle`, `WrongType`); `flags` (`Invalid` for unknown bits and
+/// for `MAP_WRITE | MAP_EXEC`, whatever the rights); the rights (`AccessDenied`: `MAP`, plus
+/// `WRITE` for `MAP_WRITE`, `EXECUTE` for `MAP_EXEC`); `addr` not page aligned (`Invalid`);
+/// the range not below `USER_TOP` (`Fault`); a page of it already mapped (`Invalid`); no room
+/// in the job (`NoMemory`).
+fn vmo_map(h: u64, addr: u64, flags: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    // A clone; the table still holds the object, so dropping it here tears nothing down.
+    let (object, have) = process.handles.lock().get(h, 0)?;
+    let Object::Memory(vmo) = object else {
+        return Err(Error::WrongType);
+    };
+    let (access, required) = match flags {
+        0 => (Access::Read, rights::MAP),
+        MAP_WRITE => (Access::ReadWrite, rights::MAP | rights::WRITE),
+        MAP_EXEC => (Access::ReadExecute, rights::MAP | rights::EXECUTE),
+        _ => return Err(Error::Invalid),
+    };
+    if have & required != required {
+        return Err(Error::AccessDenied);
+    }
+    if !addr.is_multiple_of(4096) {
+        return Err(Error::Invalid);
+    }
+    match addr.checked_add(vmo.size()) {
+        Some(end) if end <= USER_TOP => {}
+        _ => return Err(Error::Fault),
+    }
+    // `addr < USER_TOP`, so it is canonical.
+    let result = process
+        .space
+        .lock()
+        .map_object(VirtAddr::new(addr), &vmo, access);
+    match result {
+        Ok(()) => Ok(addr),
+        Err(MapError::OutOfFrames | MapError::OutOfMemory) => Err(Error::NoMemory),
+        Err(MapError::NotUserAddress) => Err(Error::Fault),
+        Err(MapError::AlreadyMapped | MapError::Unaligned | MapError::HugePage) => {
+            Err(Error::Invalid)
+        }
+    }
+}
+
+/// `vmo_unmap(addr)`: removes the memory-object mapping that starts at `addr` from the
+/// caller's address space. Returns 0; `Invalid` if no mapping starts there.
+fn vmo_unmap(addr: u64) -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::Invalid)?;
+    let addr = VirtAddr::try_new(addr).map_err(|_| Error::Invalid)?;
+    let vmo = process
+        .space
+        .lock()
+        .unmap_object(addr)
+        .map_err(|_| Error::Invalid)?;
+    // After the lock is released: this may be the object's last reference.
+    drop(vmo);
     Ok(0)
 }
 
@@ -402,6 +554,10 @@ mod tests {
             SYS_WAITSET_ADD,
             SYS_WAITSET_REMOVE,
             SYS_WAITSET_WAIT,
+            SYS_VMO_CREATE,
+            SYS_VMO_WRITE,
+            SYS_VMO_READ,
+            SYS_VMO_MAP,
         ] {
             assert_eq!(
                 dispatch(nr, [1, 0x40_0000, 1, 0, 0, 0]),
@@ -413,6 +569,11 @@ mod tests {
         assert_eq!(
             dispatch(SYS_CHANNEL_CREATE, [0x40_0000, 0, 0, 0, 0, 0]),
             Error::Fault as i64
+        );
+        // `vmo_unmap` takes no handle; a kernel thread has no mapping to remove.
+        assert_eq!(
+            dispatch(SYS_VMO_UNMAP, [0x1000_0000, 0, 0, 0, 0, 0]),
+            Error::Invalid as i64
         );
         // Handle values that do not fit 32 bits are bad whatever the process.
         assert_eq!(

@@ -258,7 +258,7 @@ fn schedule(why: Switch) {
         n.state = ThreadState::Running;
         let (top, new_rsp) = (n.kstack_top(), n.saved_rsp);
         // `next`'s process outlives this activation: it is only dropped when `next` is reaped.
-        vmm::switch_to(n.process.as_deref().map(|p| &p.space));
+        vmm::switch_to(n.process.as_deref().map(|p| p.root()));
         cpu.current.store(next, Ordering::Relaxed);
         gdt::set_kernel_stack(top);
         cpu.set_kernel_rsp(top);

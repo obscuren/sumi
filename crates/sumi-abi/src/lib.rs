@@ -104,6 +104,45 @@ pub const SYS_WAITSET_REMOVE: u64 = 12;
 /// writable user memory (checked before blocking); `TimedOut`.
 pub const SYS_WAITSET_WAIT: u64 = 13;
 
+/// `vmo_create(size)`: creates a memory object of `size` bytes rounded up to a multiple of
+/// 4096 (its size from then on; it never changes). Its pages are zeroed and charged to the
+/// caller's job until the object is destroyed (when its last handle is closed and its last
+/// mapping is gone), not when it is unmapped. Returns its handle, with [`rights::READ`],
+/// [`rights::WRITE`], [`rights::MAP`], [`rights::DUPLICATE`] and [`rights::TRANSFER`], never
+/// [`rights::EXECUTE`]. `Invalid` if `size` is 0 or rounding it up overflows; `NoMemory` if
+/// the caller's job (or handle table) has no room.
+pub const SYS_VMO_CREATE: u64 = 14;
+/// `vmo_write(h, offset, ptr, len)`: copies `len` bytes from `ptr` into the memory object `h`
+/// at `offset`; `h` needs [`rights::WRITE`]. Returns 0. Errors: for `h` `BadHandle`,
+/// `WrongType` or `AccessDenied`; `Invalid` if `offset + len` passes the object's size;
+/// `Fault` if the bytes are not readable user memory (checked before anything is written).
+pub const SYS_VMO_WRITE: u64 = 15;
+/// `vmo_read(h, offset, ptr, len)`: copies `len` bytes of the memory object `h` from `offset`
+/// to `ptr`; `h` needs [`rights::READ`]. Returns 0. Errors as for [`SYS_VMO_WRITE`], with
+/// `Fault` if the destination is not writable user memory.
+pub const SYS_VMO_READ: u64 = 16;
+/// `vmo_map(h, addr, flags)`: maps the whole memory object `h` at `addr` in the caller's
+/// address space, readable, plus writable for [`MAP_WRITE`] or executable for [`MAP_EXEC`].
+/// Returns `addr`. The mapping keeps the object alive until it is unmapped, also after `h` is
+/// closed. Its record is charged to the caller's job, and so are page tables made for it.
+///
+/// Errors, in this order: for `h` `BadHandle` or `WrongType`; `Invalid` for unknown flag bits
+/// or for `MAP_WRITE | MAP_EXEC` (W^X: never both); `AccessDenied` unless `h` has
+/// [`rights::MAP`], plus [`rights::WRITE`] for `MAP_WRITE` and [`rights::EXECUTE`] for
+/// `MAP_EXEC`; `Invalid` if `addr` is not a multiple of 4096; `Fault` if the range does not lie
+/// below the top of user space; `Invalid` if any page of the range is already mapped;
+/// `NoMemory` if the caller's job has no room.
+pub const SYS_VMO_MAP: u64 = 17;
+/// `vmo_unmap(addr)`: removes the whole memory-object mapping that starts at `addr` from the
+/// caller's address space. Returns 0. `Invalid` if no mapping starts at `addr` (an address
+/// inside a mapping, or a page the program was loaded with, is not one).
+pub const SYS_VMO_UNMAP: u64 = 18;
+
+/// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
+pub const MAP_WRITE: u64 = 1;
+/// `vmo_map` flag: map executable (needs [`rights::EXECUTE`]). Never with [`MAP_WRITE`].
+pub const MAP_EXEC: u64 = 2;
+
 /// Largest `len` accepted by `debug_write`.
 pub const DEBUG_WRITE_MAX: usize = 4096;
 
@@ -445,6 +484,17 @@ mod tests {
             (1, 2, 4, 8)
         );
         assert_eq!((WAITSET_MAX, WAIT_FOREVER), (64, u64::MAX));
+        assert_eq!(
+            (
+                SYS_VMO_CREATE,
+                SYS_VMO_WRITE,
+                SYS_VMO_READ,
+                SYS_VMO_MAP,
+                SYS_VMO_UNMAP
+            ),
+            (14, 15, 16, 17, 18)
+        );
+        assert_eq!((MAP_WRITE, MAP_EXEC), (1, 2));
     }
 
     #[test]

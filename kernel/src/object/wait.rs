@@ -274,7 +274,7 @@ impl Waitable {
     pub fn from_object(object: Object) -> Option<Waitable> {
         match object {
             Object::Channel(end) => Some(Waitable::Channel(end)),
-            Object::DebugLog | Object::WaitSet(_) => None,
+            Object::DebugLog | Object::WaitSet(_) | Object::Memory(_) => None,
         }
     }
 

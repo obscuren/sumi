@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_abi::Error;
 
-use crate::mm::vmm::AddressSpace;
+use crate::mm::vmm::{AddressSpace, Root};
 use crate::object::handle::HandleTable;
 use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES};
 use crate::sched;
@@ -48,6 +48,11 @@ pub static TEST_CHAN_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_CHAN_RULE
 #[cfg(feature = "ktest")]
 pub static TEST_WAIT_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_WAIT_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises memory objects; exits with 0 if every rule held,
+/// else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_VMO_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_VMO_RULES_ELF"));
+
 /// The next process id; ids start at 1 and are never reused during a boot.
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 
@@ -76,7 +81,12 @@ pub struct Process {
     pub name: &'static str,
     /// Who the process acts as; the kernel stamps it on every message the process sends.
     pub identity: Identity,
-    pub space: AddressSpace,
+    /// Changed only by the process's own thread (a process has one thread in phase 4), in
+    /// `vmo_map` and `vmo_unmap`; so a system call that checks a user range and then copies
+    /// to or from it cannot race with an unmap. Taken after the handle table, never before.
+    pub space: IrqSpinLock<AddressSpace>,
+    /// The PML4 of `space`, which never changes: the scheduler switches to it without the lock.
+    root: Root,
     /// What the process can refer to; every system call that acts on an object names it here.
     pub handles: IrqSpinLock<HandleTable>,
     /// The process itself (`Processes`) and its [`PROCESS_BYTES`] (`KernelBytes`).
@@ -105,10 +115,18 @@ impl Process {
             job: job.clone(),
             name,
             identity,
-            space,
+            root: space.root(),
+            space: IrqSpinLock::new(space),
             handles: IrqSpinLock::new(handles),
             _charges: charges,
         }))
+    }
+}
+
+impl Process {
+    /// The PML4 of the process's address space, to switch to it.
+    pub fn root(&self) -> Root {
+        self.root
     }
 }
 
@@ -120,7 +138,7 @@ impl Drop for Process {
 
 #[cfg(feature = "ktest")]
 mod tests {
-    use sumi_abi::{SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD};
+    use sumi_abi::{SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD, rights};
     use x86_64::structures::paging::PageTableFlags;
     use x86_64::{PhysAddr, VirtAddr};
 
@@ -128,6 +146,7 @@ mod tests {
     use crate::boot;
     use crate::ktest::ktest;
     use crate::mm::pmm;
+    use crate::object::memory::{self, MemoryObject};
     use crate::object::{Object, channel, debug_log_initial};
     use crate::sched::ExitStatus::{Exited, Killed};
     use crate::user::identity::Identity;
@@ -344,6 +363,142 @@ mod tests {
         "   syscall",
         "   ud2",
         "sumi_user_chan_send_end:",
+        // Creates a one-page memory object, maps it writable at VMO_ADDR, writes to it and
+        // logs the 6 bytes at FLAG; then unmaps it and writes to it again, which must kill it
+        // with #PF. Exits with the number of the step that failed, or 4 if it was not killed.
+        "sumi_user_vmo_unmap_touch:",
+        "   mov eax, {vmo_create}",
+        "   mov edi, 4096",
+        "   syscall",
+        "   mov ecx, 1",
+        "   test rax, rax",
+        "   js 9f",
+        "   mov rdi, rax",
+        "   mov esi, {vmo_addr}",
+        "   mov edx, {map_write}",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   mov ecx, 2",
+        "   cmp rax, {vmo_addr}",
+        "   jne 9f",
+        "   mov byte ptr [{vmo_addr}], 1",
+        "   mov eax, {write}",
+        "   mov edi, 1",
+        "   mov esi, {flag}",
+        "   mov edx, 6",
+        "   syscall",
+        "   mov eax, {vmo_unmap}",
+        "   mov edi, {vmo_addr}",
+        "   syscall",
+        "   mov ecx, 3",
+        "   test rax, rax",
+        "   jnz 9f",
+        "   mov byte ptr [{vmo_addr}], 2",
+        "   mov ecx, 4",
+        "9: mov eax, {exit}",
+        "   mov edi, ecx",
+        "   syscall",
+        "   ud2",
+        "sumi_user_vmo_unmap_touch_end:",
+        // Creates a four-page memory object, maps it writable at VMO_ADDR and read-only after
+        // that, touches its first and last page, and exits with 0 without unmapping or closing
+        // anything; or exits with the number of the step that failed.
+        "sumi_user_vmo_map_exit:",
+        "   mov eax, {vmo_create}",
+        "   mov edi, 4 * 4096",
+        "   syscall",
+        "   mov ecx, 1",
+        "   test rax, rax",
+        "   js 9f",
+        "   mov rbx, rax",
+        "   mov rdi, rbx",
+        "   mov esi, {vmo_addr}",
+        "   mov edx, {map_write}",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   mov ecx, 2",
+        "   cmp rax, {vmo_addr}",
+        "   jne 9f",
+        "   mov rdi, rbx",
+        "   mov esi, {vmo_addr} + 4 * 4096",
+        "   xor edx, edx",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   mov ecx, 3",
+        "   cmp rax, {vmo_addr} + 4 * 4096",
+        "   jne 9f",
+        "   mov byte ptr [{vmo_addr}], 1",
+        "   mov byte ptr [{vmo_addr} + 4 * 4096 - 1], 2",
+        "   mov ecx, 4",
+        "   cmp byte ptr [{vmo_addr} + 8 * 4096 - 1], 2",
+        "   jne 9f",
+        "   xor ecx, ecx",
+        "9: mov eax, {exit}",
+        "   mov edi, ecx",
+        "   syscall",
+        "   ud2",
+        "sumi_user_vmo_map_exit_end:",
+        // Maps the memory object Handle(2) writable at VMO_ADDR and increments the quadword
+        // there until the kernel sets the byte at FLAG; exits with 0, or 1 if the map failed.
+        "sumi_user_vmo_counter:",
+        "   mov edi, 2",
+        "   mov esi, {vmo_addr}",
+        "   mov edx, {map_write}",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   mov edi, 1",
+        "   cmp rax, {vmo_addr}",
+        "   jne 9f",
+        "1: inc qword ptr [{vmo_addr}]",
+        "   cmp byte ptr [{flag}], 0",
+        "   je 1b",
+        "   xor edi, edi",
+        "9: mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_vmo_counter_end:",
+        // Maps the memory object Handle(2) read-only at VMO_ADDR (exits with 1 if that fails,
+        // 2 unless mapping it writable is AccessDenied), yields until the quadword there grows
+        // (exits with 3 if it never does), logs the 13 bytes at FLAG, then writes to it, which
+        // must kill it with #PF (exits with 4 if not).
+        "sumi_user_vmo_watcher:",
+        "   mov edi, 2",
+        "   mov esi, {vmo_addr}",
+        "   xor edx, edx",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   mov edi, 1",
+        "   cmp rax, {vmo_addr}",
+        "   jne 9f",
+        "   mov edi, 2",
+        "   mov esi, {vmo_addr} + 0x100000",
+        "   mov edx, {map_write}",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   mov edi, 2",
+        "   cmp rax, {access_denied}",
+        "   jne 9f",
+        "   mov rbx, qword ptr [{vmo_addr}]",
+        "   mov r12d, {watch_max}",
+        "1: mov eax, {yield_}",
+        "   syscall",
+        "   cmp qword ptr [{vmo_addr}], rbx",
+        "   ja 2f",
+        "   dec r12d",
+        "   jnz 1b",
+        "   mov edi, 3",
+        "   jmp 9f",
+        "2: mov eax, {write}",
+        "   mov edi, 1",
+        "   mov esi, {flag}",
+        "   mov edx, 13",
+        "   syscall",
+        "   mov qword ptr [{vmo_addr}], 0",
+        "   mov edi, 4",
+        "9: mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_vmo_watcher_end:",
         ".popsection",
         flag = const FLAG,
         stack = const STACK_TOP - 0x1000,
@@ -351,12 +506,24 @@ mod tests {
         yield_ = const SYS_YIELD,
         write = const SYS_DEBUG_WRITE,
         chan_write = const sumi_abi::SYS_CHANNEL_WRITE,
+        vmo_create = const sumi_abi::SYS_VMO_CREATE,
+        vmo_map = const sumi_abi::SYS_VMO_MAP,
+        vmo_unmap = const sumi_abi::SYS_VMO_UNMAP,
+        map_write = const sumi_abi::MAP_WRITE,
+        vmo_addr = const VMO_ADDR,
+        access_denied = const Error::AccessDenied as i64,
+        watch_max = const WATCH_MAX,
         irq = const SYS_TEST_IRQ_ENABLED,
         max_writes = const LONG_WRITE_MAX,
         ac_nt_tf = const RFLAGS_AC | RFLAGS_NT | RFLAGS_TF,
         ac_nt_tf_if = const RFLAGS_AC | RFLAGS_NT | RFLAGS_TF | RFLAGS_IF,
         if_ = const RFLAGS_IF,
     );
+
+    /// Where the memory-object test programs map their objects.
+    const VMO_ADDR: u64 = 0x1000_0000;
+    /// How many times `sumi_user_vmo_watcher` yields at most, waiting for the counter.
+    const WATCH_MAX: u32 = 1_000_000;
 
     /// At most this many writes in `long_debug_write_keeps_ticking`.
     const LONG_WRITE_MAX: i64 = 64;
@@ -391,6 +558,14 @@ mod tests {
         static sumi_user_long_write_end: u8;
         static sumi_user_chan_send: u8;
         static sumi_user_chan_send_end: u8;
+        static sumi_user_vmo_unmap_touch: u8;
+        static sumi_user_vmo_unmap_touch_end: u8;
+        static sumi_user_vmo_map_exit: u8;
+        static sumi_user_vmo_map_exit_end: u8;
+        static sumi_user_vmo_counter: u8;
+        static sumi_user_vmo_counter_end: u8;
+        static sumi_user_vmo_watcher: u8;
+        static sumi_user_vmo_watcher_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -429,7 +604,18 @@ mod tests {
         identity: Identity,
         initial: &[(Object, u32)],
     ) -> (sched::ThreadId, PhysAddr, u64) {
-        let job = Job::root();
+        spawn_code_in(&Job::root(), code, data, identity, initial)
+    }
+
+    /// [`spawn_code_as`] in `job`.
+    fn spawn_code_in(
+        job: &Arc<Job>,
+        code: &[u8],
+        data: &[u8],
+        identity: Identity,
+        initial: &[(Object, u32)],
+    ) -> (sched::ThreadId, PhysAddr, u64) {
+        let job = job.clone();
         let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
         let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         let nx = PageTableFlags::NO_EXECUTE;
@@ -733,6 +919,130 @@ mod tests {
         );
         assert_eq!(stamp.groups[..2], [10, 20]);
         assert!(stamp.groups[2..].iter().all(|&g| g == 0));
+    });
+
+    fn child_job() -> Arc<Job> {
+        Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED).expect("room for a job")
+    }
+
+    ktest!(vmo_rules_hold, {
+        let job = child_job();
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            let id = spawn_user(
+                &job,
+                TEST_VMO_RULES_ELF,
+                "vmo_rules",
+                Identity::ROOT,
+                &debug_log_initial(),
+            )
+            .expect("vmo_rules loads");
+            result = Some(sched::join(id));
+        });
+        assert_eq!(
+            result,
+            Some(Exited(0)),
+            "number of the first memory-object rule that failed; log:\n{log}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+        // After unmapping, the page is gone: touching it kills the process with #PF.
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_vmo_unmap_touch,
+            &raw const sumi_user_vmo_unmap_touch_end,
+        );
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            let (id, _, _) =
+                spawn_code_in(&job, code, b"mapped", Identity::ROOT, &debug_log_initial());
+            result = Some(sched::join(id));
+        });
+        assert_eq!(result, Some(Killed { vector: 14 }), "log:\n{log}");
+        assert!(
+            log.contains("asm-test mapped\n")
+                && log.contains(&alloc::format!(", cr2 {VMO_ADDR:#x}\n")),
+            "it wrote to the mapping, then faulted on it; log:\n{log}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(shared_vmo_read_only, {
+        let job = child_job();
+        let vmo = MemoryObject::create(&job, 4096).expect("room for a memory object");
+        // SAFETY: taking the addresses of linker symbols.
+        let counter = bytes(
+            &raw const sumi_user_vmo_counter,
+            &raw const sumi_user_vmo_counter_end,
+        );
+        // SAFETY: as above.
+        let watcher = bytes(
+            &raw const sumi_user_vmo_watcher,
+            &raw const sumi_user_vmo_watcher_end,
+        );
+        let with_vmo = |rights| {
+            [
+                debug_log_initial()[0].clone(),
+                (Object::Memory(vmo.clone()), rights),
+            ]
+        };
+        let mut results = None;
+        let log = crate::klog::capture(|| {
+            let (writer, stop, _) = spawn_code_in(
+                &job,
+                counter,
+                &[],
+                Identity::ROOT,
+                &with_vmo(memory::VMO_RIGHTS),
+            );
+            let (reader, _, _) = spawn_code_in(
+                &job,
+                watcher,
+                b"counter moved",
+                Identity::ROOT,
+                &with_vmo(rights::READ | rights::MAP),
+            );
+            let read = sched::join(reader);
+            // SAFETY: the flag frame is mapped in the writer's space, which it only reads.
+            unsafe { ((boot::hhdm_offset() + stop.as_u64()) as *mut u8).write_volatile(1) };
+            results = Some((read, sched::join(writer)));
+        });
+        assert_eq!(
+            results,
+            Some((Killed { vector: 14 }, Exited(0))),
+            "the reader is killed for writing, the writer ends normally; log:\n{log}"
+        );
+        assert!(
+            log.contains("asm-test counter moved\n")
+                && log.contains(&alloc::format!(", cr2 {VMO_ADDR:#x}\n")),
+            "the reader saw the counter move, then faulted writing it; log:\n{log}"
+        );
+        // The writer's increments are in the object.
+        let mut count = [0u8; 8];
+        vmo.read(0, &mut count).expect("in range");
+        assert!(u64::from_ne_bytes(count) > 0);
+        assert_eq!(vmo.mappings(), 0);
+        drop(vmo);
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(vmo_frames_released, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_vmo_map_exit,
+            &raw const sumi_user_vmo_map_exit_end,
+        );
+        let run = |job: &Arc<Job>| {
+            let (id, _, _) = spawn_code_in(job, code, &[], Identity::ROOT, &debug_log_initial());
+            sched::join(id)
+        };
+        // Warm up (see `loader::tests::user_process_frees_its_memory`).
+        assert_eq!(run(&child_job()), Exited(0), "number of the failed step");
+        let job = child_job();
+        let (frames, root) = (pmm::free_frames(), Job::root().usage());
+        assert_eq!(run(&job), Exited(0), "number of the failed step");
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+        assert_eq!(Job::root().usage(), root);
+        assert_eq!(pmm::free_frames(), frames);
     });
 
     ktest!(sysret_sanitizes_user_rflags, {
