@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 mod arch;
 mod boot;
 mod klog;
@@ -41,6 +43,8 @@ pub extern "C" fn kmain() -> ! {
         if from_limine { "bootloader" } else { "PIT calibration" }
     );
     mm::pmm::init();
+    mm::vmm::init();
+    mm::heap::init();
     #[cfg(feature = "ktest")]
     ktest::run(boot::cmdline());
     #[cfg(not(feature = "ktest"))]

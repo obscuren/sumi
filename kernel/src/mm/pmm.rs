@@ -53,19 +53,15 @@ pub fn init() {
     kinfo!(tag: "pmm", "{} MiB free", (free as u64 * FRAME_SIZE) >> 20);
 }
 
-// The allocation API has no non-test callers until later tasks (paging, heap).
-#[allow(dead_code)]
 fn with<R>(f: impl FnOnce(&mut FrameAllocator<'static>) -> R) -> R {
     f(PMM.lock().as_mut().expect("pmm: used before init"))
 }
 
-#[allow(dead_code)]
 /// Allocates one 4 KiB physical frame.
 pub fn alloc_frame() -> Option<PhysAddr> {
     with(|a| a.alloc()).map(PhysAddr::new)
 }
 
-#[allow(dead_code)]
 /// Returns a frame to the allocator. A bad free (double free, foreign address) is a kernel bug.
 pub fn free_frame(frame: PhysAddr) {
     if let Err(e) = with(|a| a.free(frame.as_u64())) {
