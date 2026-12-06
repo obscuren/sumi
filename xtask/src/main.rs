@@ -6,7 +6,8 @@ mod qemu;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]";
+const USAGE: &str =
+    "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -37,7 +38,10 @@ fn run() -> Result<ExitCode, String> {
             "--headless" => headless = true,
             "--timeout" => {
                 let v = args.next().ok_or("--timeout needs a value")?;
-                timeout = Some(v.parse::<u64>().map_err(|e| format!("bad --timeout: {e}"))?);
+                timeout = Some(
+                    v.parse::<u64>()
+                        .map_err(|e| format!("bad --timeout: {e}"))?,
+                );
             }
             _ => return Err(format!("unknown argument `{arg}`\n{USAGE}")),
         }
@@ -52,7 +56,11 @@ fn run() -> Result<ExitCode, String> {
         "run" => {
             image::build(&root, &cmdline, false)?;
             let status = qemu::run(&root, qemu::Mode::Interactive, headless, timeout)?;
-            Ok(if status.success { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+            Ok(if status.success {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         "test" => test(&root),
         _ => Err(format!("unknown command `{cmd}`\n{USAGE}")),
@@ -91,11 +99,16 @@ fn test(root: &std::path::Path) -> Result<ExitCode, String> {
     let full = boot_ktest(root, "")?;
     let mut ok = full.success;
     let lines: Vec<&str> = full.output.lines().map(str::trim_end).collect();
-    let should_panic: Vec<&str> =
-        lines.iter().filter_map(|l| l.strip_prefix("ktest: should_panic ")).collect();
-    let expected = lines
+    let should_panic: Vec<&str> = lines
         .iter()
-        .find_map(|l| l.strip_prefix("ktest: should_panic_count ")?.trim().parse::<usize>().ok());
+        .filter_map(|l| l.strip_prefix("ktest: should_panic "))
+        .collect();
+    let expected = lines.iter().find_map(|l| {
+        l.strip_prefix("ktest: should_panic_count ")?
+            .trim()
+            .parse::<usize>()
+            .ok()
+    });
     if expected != Some(should_panic.len()) {
         eprintln!(
             "xtask: should_panic count mismatch (kernel said {expected:?}, parsed {})",
@@ -103,7 +116,11 @@ fn test(root: &std::path::Path) -> Result<ExitCode, String> {
         );
         ok = false;
     }
-    if !lines.iter().any(|l| l.strip_prefix("ktest: ").is_some_and(|r| r.ends_with(" passed") && r[..r.len() - 7].trim().parse::<usize>().is_ok())) {
+    if !lines.iter().any(|l| {
+        l.strip_prefix("ktest: ").is_some_and(|r| {
+            r.ends_with(" passed") && r[..r.len() - 7].trim().parse::<usize>().is_ok()
+        })
+    }) {
         eprintln!("xtask: missing `ktest: <n> passed` summary line");
         ok = false;
     }
@@ -113,5 +130,9 @@ fn test(root: &std::path::Path) -> Result<ExitCode, String> {
     if ok {
         println!("xtask: all tests passed");
     }
-    Ok(if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }

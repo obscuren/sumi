@@ -9,8 +9,14 @@ const LIMINE_URL: &str = "https://codeberg.org/Limine/Limine.git";
 const OVMF_VARS_TEMPLATE: &str = "/opt/homebrew/share/qemu/edk2-i386-vars.fd";
 
 fn run(cmd: &mut Command) -> Result<(), String> {
-    let status = cmd.status().map_err(|e| format!("failed to run {cmd:?}: {e}"))?;
-    if status.success() { Ok(()) } else { Err(format!("{cmd:?} failed with {status}")) }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to run {cmd:?}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{cmd:?} failed with {status}"))
+    }
 }
 
 pub fn build(root: &Path, cmdline: &str, ktest: bool) -> Result<(), String> {
@@ -21,8 +27,18 @@ pub fn build(root: &Path, cmdline: &str, ktest: bool) -> Result<(), String> {
     let mut build = Command::new(&cargo);
     build
         .current_dir(root)
-        .env("RUSTFLAGS", "-C code-model=kernel -C relocation-model=static")
-        .args(["build", "-p", "sumi-kernel", "--target", "x86_64-unknown-none", "--release"])
+        .env(
+            "RUSTFLAGS",
+            "-C code-model=kernel -C relocation-model=static",
+        )
+        .args([
+            "build",
+            "-p",
+            "sumi-kernel",
+            "--target",
+            "x86_64-unknown-none",
+            "--release",
+        ])
         .args(["--target-dir", "target/kernel"]);
     if ktest {
         build.args(["--features", "ktest"]);
@@ -32,7 +48,17 @@ pub fn build(root: &Path, cmdline: &str, ktest: bool) -> Result<(), String> {
     let limine = root.join("target/limine");
     if !limine.exists() {
         run(Command::new("git")
-            .args(["-c", "advice.detachedHead=false", "clone", "--quiet", "--depth", "1", "--branch", LIMINE_TAG, LIMINE_URL])
+            .args([
+                "-c",
+                "advice.detachedHead=false",
+                "clone",
+                "--quiet",
+                "--depth",
+                "1",
+                "--branch",
+                LIMINE_TAG,
+                LIMINE_URL,
+            ])
             .arg(&limine))?;
     }
 

@@ -73,7 +73,9 @@ fn check_unique_names() {
 
 /// Runs the tests selected by `cmdline` and exits QEMU. Never returns.
 pub fn run(cmdline: &str) -> ! {
-    let selected = cmdline.split_whitespace().find_map(|w| w.strip_prefix("ktest="));
+    let selected = cmdline
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("ktest="));
     if let Some(name) = selected {
         check_unique_names();
         let Some(t) = tests().iter().find(|t| t.name == name && t.should_panic) else {

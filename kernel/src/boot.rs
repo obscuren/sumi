@@ -65,7 +65,12 @@ unsafe impl<R> Sync for Request<R> {}
 
 impl<R> Request<R> {
     const fn new(id: [u64; 2]) -> Self {
-        Self { magic: COMMON_MAGIC, id, revision: 0, response: UnsafeCell::new(core::ptr::null()) }
+        Self {
+            magic: COMMON_MAGIC,
+            id,
+            revision: 0,
+            response: UnsafeCell::new(core::ptr::null()),
+        }
     }
 
     fn response(&self) -> Option<&'static R> {
@@ -116,7 +121,11 @@ unsafe impl Sync for BaseRevision {}
 
 impl BaseRevision {
     const fn new(revision: u64) -> Self {
-        Self(UnsafeCell::new([0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, revision]))
+        Self(UnsafeCell::new([
+            0xf9562b2d5c95a6c8,
+            0x6a7b384944536bdc,
+            revision,
+        ]))
     }
 
     pub fn is_supported(&self) -> bool {
@@ -127,8 +136,12 @@ impl BaseRevision {
 
 #[used]
 #[unsafe(link_section = ".requests_start_marker")]
-static REQUESTS_START: [u64; 4] =
-    [0xf6b8f4b39de7d1ae, 0xfab91a6940fcb9cf, 0x785c6ed015d3e316, 0x181e920a7852b9d9];
+static REQUESTS_START: [u64; 4] = [
+    0xf6b8f4b39de7d1ae,
+    0xfab91a6940fcb9cf,
+    0x785c6ed015d3e316,
+    0x181e920a7852b9d9,
+];
 
 #[used]
 #[unsafe(link_section = ".requests")]
@@ -153,8 +166,7 @@ static CMDLINE: Request<CmdlineResponse> = Request::new([0x4b161536e598651e, 0xb
 
 #[used]
 #[unsafe(link_section = ".requests")]
-static TSC_FREQUENCY: Request<TscResponse> =
-    Request::new([0x10f2ee1d87d195e4, 0xf747a2b78f6ddb31]);
+static TSC_FREQUENCY: Request<TscResponse> = Request::new([0x10f2ee1d87d195e4, 0xf747a2b78f6ddb31]);
 
 #[used]
 #[unsafe(link_section = ".requests_end_marker")]
@@ -163,7 +175,9 @@ static REQUESTS_END: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];
 /// Offset of the higher-half direct map, as reported by the bootloader.
 #[allow(dead_code)]
 pub fn hhdm_offset() -> u64 {
-    HHDM.response().expect("Limine HHDM response missing").offset
+    HHDM.response()
+        .expect("Limine HHDM response missing")
+        .offset
 }
 
 /// First framebuffer handed over by the bootloader, if any.
@@ -190,7 +204,9 @@ pub fn memory_map() -> &'static [&'static Entry] {
 pub fn cmdline() -> &'static str {
     match CMDLINE.response() {
         // SAFETY: Limine provides a NUL-terminated string.
-        Some(r) if !r.cmdline.is_null() => unsafe { CStr::from_ptr(r.cmdline) }.to_str().unwrap_or(""),
+        Some(r) if !r.cmdline.is_null() => {
+            unsafe { CStr::from_ptr(r.cmdline) }.to_str().unwrap_or("")
+        }
         _ => "",
     }
 }

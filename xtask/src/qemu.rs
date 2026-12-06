@@ -1,7 +1,7 @@
 //! Launches the Sumi image in QEMU.
 
-use std::path::Path;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -36,11 +36,27 @@ pub fn run(
 ) -> Result<Status, String> {
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.current_dir(root)
-        .args(["-machine", "q35", "-cpu", "max", "-m", "512M", "-smp", "4", "-no-reboot"])
+        .args([
+            "-machine",
+            "q35",
+            "-cpu",
+            "max",
+            "-m",
+            "512M",
+            "-smp",
+            "4",
+            "-no-reboot",
+        ])
         .args(["-serial", "stdio"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
-        .args(["-drive", &format!("if=pflash,format=raw,readonly=on,file={OVMF_CODE}")])
-        .args(["-drive", "if=pflash,format=raw,file=target/sumi/ovmf-vars.fd"])
+        .args([
+            "-drive",
+            &format!("if=pflash,format=raw,readonly=on,file={OVMF_CODE}"),
+        ])
+        .args([
+            "-drive",
+            "if=pflash,format=raw,file=target/sumi/ovmf-vars.fd",
+        ])
         .args(["-drive", "format=raw,file=fat:rw:target/sumi/esp"]);
     if mode == Mode::Test || headless {
         cmd.args(["-display", "none"]);
@@ -48,7 +64,9 @@ pub fn run(
     if mode == Mode::Test {
         cmd.stdin(Stdio::null()).stdout(Stdio::piped());
     }
-    let mut child = cmd.spawn().map_err(|e| format!("failed to start qemu: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start qemu: {e}"))?;
     // Echo serial output as it arrives while keeping a copy for the caller.
     let reader = child.stdout.take().map(|out| {
         std::thread::spawn(move || {
@@ -63,19 +81,33 @@ pub fn run(
         })
     });
     let finish = |reader: Option<std::thread::JoinHandle<String>>| {
-        reader.map(|r| r.join().unwrap_or_default()).unwrap_or_default()
+        reader
+            .map(|r| r.join().unwrap_or_default())
+            .unwrap_or_default()
     };
     let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s));
     loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             let code = status.code();
-            let success = if mode == Mode::Test { code == Some(EXIT_SUCCESS) } else { status.success() };
-            return Ok(Status { success, code, output: finish(reader) });
+            let success = if mode == Mode::Test {
+                code == Some(EXIT_SUCCESS)
+            } else {
+                status.success()
+            };
+            return Ok(Status {
+                success,
+                code,
+                output: finish(reader),
+            });
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(Status { success: mode != Mode::Test, code: None, output: finish(reader) });
+            return Ok(Status {
+                success: mode != Mode::Test,
+                code: None,
+                output: finish(reader),
+            });
         }
         std::thread::sleep(Duration::from_millis(100));
     }
