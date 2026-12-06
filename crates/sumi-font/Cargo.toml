@@ -1,0 +1,12 @@
+[package]
+name = "sumi-font"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+
+[build-dependencies]
+fontdue = "0.9"
+sumi-style = { path = "../sumi-style" }
