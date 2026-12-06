@@ -164,6 +164,21 @@ pub fn debug_write(h: Handle, s: &str) -> Result<(), Error> {
     check(debug_write_raw(h, s.as_ptr() as u64, len as u64)).map(|_| ())
 }
 
+/// Logs the formatted `args` through `h` like [`debug_write`], built in a fixed buffer (there
+/// is no allocator): `debug_format(h, format_args!("pid {pid}"))`.
+pub fn debug_format(h: Handle, args: fmt::Arguments) -> Result<(), Error> {
+    let mut out = Truncating {
+        buf: [0; 256],
+        len: 0,
+    };
+    let _ = out.write_fmt(args);
+    // Only whole characters were copied, so the prefix is valid UTF-8.
+    debug_write(
+        h,
+        core::str::from_utf8(&out.buf[..out.len]).map_err(|_| Error::Invalid)?,
+    )
+}
+
 /// The raw `debug_write(h, ptr, len)` system call, with any arguments (the kernel checks
 /// them): returns `len`, or a negative [`Error`] code.
 pub fn debug_write_raw(h: Handle, ptr: u64, len: u64) -> i64 {

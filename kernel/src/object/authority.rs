@@ -211,7 +211,7 @@ mod tests {
         assert!(debug_authority().is_none());
         assert_eq!(
             init_names(),
-            ["debug_log", "root_job", "identity_authority"],
+            ["debug_log", "root_job", "identity_authority", "echo_elf"],
             "init's bootstrap"
         );
         let (handles, _) = init_bootstrap();
@@ -282,6 +282,7 @@ mod tests {
                 "debug_log",
                 "root_job",
                 "identity_authority",
+                "echo_elf",
                 "debug_authority"
             ],
             "init's bootstrap"

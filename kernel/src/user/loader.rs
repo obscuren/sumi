@@ -111,20 +111,16 @@ fn map_new(
 #[cfg(feature = "ktest")]
 mod tests {
     use super::*;
-    use crate::klog;
     use crate::ktest::ktest;
     use crate::mm::pmm;
     use crate::sched::ExitStatus;
     use crate::user::process::{SpawnError, run_program, spawn_with_log};
-    use crate::user::{INIT_ELF, TEST_BAD_PTR_ELF};
+    use crate::user::{TEST_BAD_PTR_ELF, TEST_EXIT_ZERO_ELF};
 
-    ktest!(init_runs_and_exits, {
-        let mut code = None;
-        let log = klog::capture(|| code = Some(run_program(&Job::root(), INIT_ELF, "init")));
-        assert_eq!(code, Some(ExitStatus::Exited(0)));
-        assert!(
-            log.contains("init hello from userspace\n"),
-            "captured log:\n{log}"
+    ktest!(program_runs_and_exits, {
+        assert_eq!(
+            run_program(&Job::root(), TEST_EXIT_ZERO_ELF, "exit_zero"),
+            ExitStatus::Exited(0)
         );
     });
 
@@ -132,12 +128,12 @@ mod tests {
         // Warm up: the first run may allocate page tables for kernel windows (kernel stacks)
         // that stay.
         assert_eq!(
-            run_program(&Job::root(), INIT_ELF, "init"),
+            run_program(&Job::root(), TEST_EXIT_ZERO_ELF, "exit_zero"),
             ExitStatus::Exited(0)
         );
         let before = pmm::free_frames();
         assert_eq!(
-            run_program(&Job::root(), INIT_ELF, "init"),
+            run_program(&Job::root(), TEST_EXIT_ZERO_ELF, "exit_zero"),
             ExitStatus::Exited(0)
         );
         assert_eq!(pmm::free_frames(), before);
@@ -150,7 +146,7 @@ mod tests {
         let (user_rx, user_ro, user_rw) = (present_user, present_user | nx, present_user | rw | nx);
         // Between them, the two images have text (R-X), rodata (R--) and data/bss (RW-).
         let mut kinds = (false, false, false);
-        for elf in [INIT_ELF, TEST_BAD_PTR_ELF] {
+        for elf in [TEST_EXIT_ZERO_ELF, TEST_BAD_PTR_ELF] {
             let image = sumi_elf::parse(elf).expect("parses");
             // Built but never run, so nothing races the checks below.
             let (space, entry) = load(&Job::root(), elf).expect("loads");
@@ -220,7 +216,7 @@ mod tests {
         assert_eq!(pmm::free_frames(), 0);
         // Not even a PML4.
         assert_eq!(
-            spawn_with_log(&Job::root(), INIT_ELF, "init").err(),
+            spawn_with_log(&Job::root(), TEST_EXIT_ZERO_ELF, "exit_zero").err(),
             Some(SpawnError::OutOfMemory)
         );
         // Each frame more gets the load further; every failed attempt must give back all it
@@ -229,7 +225,7 @@ mod tests {
         loop {
             head = give_back(head);
             given += 1;
-            match load(&Job::root(), INIT_ELF) {
+            match load(&Job::root(), TEST_EXIT_ZERO_ELF) {
                 Err(LoadError::OutOfMemory) => assert_eq!(pmm::free_frames(), given),
                 Ok(loaded) => {
                     drop(loaded);

@@ -21,6 +21,12 @@ const PROGRAMS: &[Program] = &[
         test_only: false,
     },
     Program {
+        package: "echo",
+        bin: "echo",
+        env: "SUMI_ECHO_ELF",
+        test_only: false,
+    },
+    Program {
         package: "testprogs",
         bin: "fault_null",
         env: "SUMI_TEST_FAULT_NULL_ELF",

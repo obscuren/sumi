@@ -12,10 +12,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::authority::{self, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS};
 use crate::object::job::Job;
+use crate::object::memory::{MemoryObject, VMO_RIGHTS};
 use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
 
 /// The first userspace program (`user/init`), built by `cargo xtask` and embedded here.
 pub static INIT_ELF: &[u8] = include_bytes!(env!("SUMI_INIT_ELF"));
+
+/// The echo program (`user/echo`), which init starts from the memory object `echo_elf`.
+pub static ECHO_ELF: &[u8] = include_bytes!(env!("SUMI_ECHO_ELF"));
 
 /// Test fixture (`user/testprogs`): dereferences a null pointer.
 #[cfg(feature = "ktest")]
@@ -85,9 +89,14 @@ pub static TEST_AUTHORITY_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_AUTH
 pub static TEST_SPAWN_AS_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SPAWN_AS_ELF"));
 
 /// What init is started with (ruling R4): its bootstrap handles, and their names (each
-/// followed by a NUL). They are `debug_log`, `root_job` and `identity_authority`, then
-/// `debug_authority` only if SIP is off (see [`authority`]).
+/// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority` and `echo_elf` (a
+/// memory object holding [`ECHO_ELF`], charged to the root job), then `debug_authority` only
+/// if SIP is off (see [`authority`]). Panics if the root job has no room for the image: a boot
+/// failure, not a user-reachable path.
 pub fn init_bootstrap() -> (Vec<(Object, u32)>, Vec<u8>) {
+    let echo = MemoryObject::create(&Job::root(), ECHO_ELF.len() as u64)
+        .unwrap_or_else(|e| panic!("init: no room for the echo image: {e:?}"));
+    echo.write(0, ECHO_ELF).expect("the object holds the image");
     let mut handles = alloc::vec![
         (Object::DebugLog, DEBUG_LOG_RIGHTS),
         (Object::Job(Job::root()), JOB_RIGHTS),
@@ -95,8 +104,9 @@ pub fn init_bootstrap() -> (Vec<(Object, u32)>, Vec<u8>) {
             Object::IdentityAuthority(authority::identity_authority()),
             IDENTITY_AUTHORITY_RIGHTS,
         ),
+        (Object::Memory(echo), VMO_RIGHTS),
     ];
-    let mut names = b"debug_log\0root_job\0identity_authority\0".to_vec();
+    let mut names = b"debug_log\0root_job\0identity_authority\0echo_elf\0".to_vec();
     if let Some(debug) = authority::debug_authority() {
         handles.push((Object::DebugAuthority(debug), DEBUG_AUTHORITY_RIGHTS));
         names.extend_from_slice(b"debug_authority\0");
@@ -787,7 +797,10 @@ mod tests {
             "captured log:\n{log}"
         );
         // The kernel is still in a consistent state: a new process runs to completion.
-        assert_eq!(run_program(&Job::root(), INIT_ELF, "init"), Exited(0));
+        assert_eq!(
+            run_program(&Job::root(), TEST_EXIT_ZERO_ELF, "exit_zero"),
+            Exited(0)
+        );
     });
 
     ktest!(killed_process_frees_its_memory, {
@@ -1196,5 +1209,42 @@ mod tests {
             Exited(0),
             "RFLAGS bits left wrong by sysretq"
         );
+    });
+
+    ktest!(init_echo_round_trip, {
+        // Boot as kmain does: init with its bootstrap, in the root job, as root.
+        let (handles, names) = init_bootstrap();
+        let mut spawned = None;
+        let log = crate::klog::capture(|| {
+            let (pid, init) = process::spawn(
+                &Job::root(),
+                INIT_ELF,
+                "init",
+                Identity::ROOT,
+                handles,
+                &names,
+            )
+            .expect("init loads");
+            spawned = Some((pid, init.wait_exit()));
+        });
+        let (init_pid, status) = spawned.expect("init was spawned");
+        assert_eq!(status, Exited(0), "captured log:\n{log}");
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|l| l.starts_with("init ") || l.starts_with("echo "))
+            .collect();
+        assert_eq!(lines.len(), 3, "captured log:\n{log}");
+        assert_eq!(lines[0], "init hello from userspace");
+        assert_eq!(
+            lines[1],
+            alloc::format!("echo message \"ping\" from pid {init_pid} uid 0")
+        );
+        // The echo's pid is read from init's line, which must also name its uid.
+        let reply = lines[2]
+            .strip_prefix("init reply \"pong\" from pid ")
+            .and_then(|rest| rest.strip_suffix(" uid 1000"))
+            .unwrap_or_else(|| panic!("unexpected reply line {:?}", lines[2]));
+        let echo_pid: u64 = reply.parse().expect("a pid");
+        assert!(echo_pid > init_pid, "echo started after init");
     });
 }

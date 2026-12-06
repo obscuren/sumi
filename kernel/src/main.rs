@@ -85,6 +85,9 @@ fn kmain_thread() {
         )
         .unwrap_or_else(|e| panic!("init: cannot load: {e:?}"));
         let status = init.wait_exit();
-        kinfo!(tag: "kmain", "init: ended with {status:?}");
+        match status {
+            sched::ExitStatus::Exited(code) => kinfo!(tag: "kmain", "init: exited with {code}"),
+            killed => kinfo!(tag: "kmain", "init: ended with {killed:?}"),
+        }
     }
 }
