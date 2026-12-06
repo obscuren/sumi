@@ -9,12 +9,13 @@ const COMMAND: u16 = 0x43;
 const GATE_PORT: u16 = 0x61;
 /// Counter ticks in 10 ms (11931.82 rounded).
 const TICKS_10MS: u16 = 11_932;
-/// Upper bound on status polls so a missing PIT cannot hang the boot.
-const MAX_POLLS: u64 = 1 << 32;
+/// Upper bound on status polls so a missing PIT cannot hang the boot (each poll is a port read,
+/// far below 1 us, so this is well under a second even on slow emulation).
+const MAX_POLLS: u64 = 1 << 20;
 
 /// Busy-waits `ticks` PIT ticks (1/1193182 s each) using channel 2, mode 0.
-/// Interrupts must be off or irrelevant to the caller's timing.
-pub fn wait_ticks(ticks: u16) {
+/// Interrupts must be off or irrelevant to the caller's timing. Returns `false` on timeout.
+pub fn wait_ticks(ticks: u16) -> bool {
     // SAFETY: ports 0x42/0x43/0x61 are the legacy PIT channel 2 and its gate/status register;
     // only the speaker-gate bits of 0x61 are modified (speaker output stays disabled).
     unsafe {
@@ -27,22 +28,30 @@ pub fn wait_ticks(ticks: u16) {
         data.write(ticks as u8);
         data.write((ticks >> 8) as u8);
         gate.write(g | 0x01); // gate high: start counting
+        let mut done = false;
         for _ in 0..MAX_POLLS {
             if gate.read() & 0x20 != 0 {
-                break; // OUT went high: terminal count reached
+                done = true; // OUT went high: terminal count reached
+                break;
             }
             core::hint::spin_loop();
         }
         gate.write(g);
+        done
     }
 }
 
 /// Measures the TSC frequency in Hz against PIT channel 2 over 10 ms, with interrupts off.
-pub fn calibrate_tsc_hz() -> u64 {
+/// Returns `None` if the PIT did not finish counting in time.
+pub fn calibrate_tsc_hz() -> Option<u64> {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let start = crate::time::rdtsc();
-        wait_ticks(TICKS_10MS);
+        let finished = wait_ticks(TICKS_10MS);
         let end = crate::time::rdtsc();
-        (end - start) * PIT_HZ / TICKS_10MS as u64
+        if !finished {
+            return None;
+        }
+        let hz = end.wrapping_sub(start) as u128 * PIT_HZ as u128 / TICKS_10MS as u128;
+        u64::try_from(hz).ok().filter(|&h| h > 0)
     })
 }

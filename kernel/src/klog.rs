@@ -4,6 +4,7 @@
 //! share one [`IrqSpinLock`].
 
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use sumi_fbcon::{PixelFormat, Surface, TextConsole};
 use sumi_style::{ACCENT, BG, CONSOLE_MARGIN_PX, DIM, ERROR, FG, Rgb, WARN};
@@ -35,6 +36,8 @@ struct Sink {
     console: Option<TextConsole<'static>>,
 }
 
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+
 static SINK: IrqSpinLock<Sink> = IrqSpinLock::new(Sink { console: None });
 
 /// Writes `[    1.234567] ` (seconds right-aligned to 5, microseconds to 6 digits).
@@ -48,8 +51,12 @@ pub fn format_prefix(nanos: u64, out: &mut impl fmt::Write) -> fmt::Result {
 }
 
 /// Sets up the framebuffer console (when a supported framebuffer exists) and warns once if there
-/// is none. Call after `serial::init` and `time::init`.
+/// is none. Call after `serial::init` and `time::init`. Must be called once; a second call is a
+/// no-op (it would otherwise alias the framebuffer with a second `&'static mut`).
 pub fn init() {
+    if INITIALIZED.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let fb = crate::boot::framebuffer();
     let console = fb.and_then(|fb| {
         let ok = fb.bpp == 32
@@ -60,23 +67,34 @@ pub fn init() {
         if !ok {
             return None;
         }
+        debug_assert!(fb.address as usize % 4 == 0);
         let stride = (fb.pitch / 4) as usize;
         let height = fb.height as usize;
         // SAFETY: Limine maps `pitch * height` bytes at `address` (writable, in the HHDM) for the
-        // lifetime of the kernel; this is the only mutable view of it, owned by the SINK lock.
+        // lifetime of the kernel; `init` runs at most once (INITIALIZED guard), so this is the only
+        // mutable view of it, owned by the SINK lock from here on.
         let pixels =
             unsafe { core::slice::from_raw_parts_mut(fb.address as *mut u32, stride * height) };
+        let format = PixelFormat {
+            red_shift: fb.red_mask_shift,
+            green_shift: fb.green_mask_shift,
+            blue_shift: fb.blue_mask_shift,
+        };
+        // Paint the whole screen (not just the console area) so the margin is BG, not firmware black.
+        let bg = (BG.0 as u32) << format.red_shift
+            | (BG.1 as u32) << format.green_shift
+            | (BG.2 as u32) << format.blue_shift;
+        let width = fb.width as usize;
+        for row in pixels.chunks_exact_mut(stride).take(height) {
+            row[..width].fill(bg);
+        }
         Some(TextConsole::new(
             Surface {
                 pixels,
-                width: fb.width as usize,
+                width,
                 height,
                 stride,
-                format: PixelFormat {
-                    red_shift: fb.red_mask_shift,
-                    green_shift: fb.green_mask_shift,
-                    blue_shift: fb.blue_mask_shift,
-                },
+                format,
             },
             CONSOLE_MARGIN_PX,
             FG,
