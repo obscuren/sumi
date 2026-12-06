@@ -123,6 +123,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-elf"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-fbcon"
 version = "0.1.0"
 dependencies = [
