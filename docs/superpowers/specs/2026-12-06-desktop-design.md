@@ -1,6 +1,7 @@
 # Sumi — Style, Consoles and Desktop Design
 
-Status: approved by the owner · 2026-12-06
+Status: approved by the owner · 2026-12-06. Round 2 (Sumi menu, launcher, Settings, Devices, administrators, Files:
+§8.4, §8.5, §8.10–8.13) approved by the owner the same day.
 Builds on: `2026-12-06-os-design.md` (§1, §5.6, §5.10, §7). Where this document and that one differ,
 this one wins for everything about the look, the consoles and the desktop.
 Mockups: `2026-12-06-desktop-mockups/` next to this file (`index.html` to open in a browser, plus PNG renders
@@ -325,26 +326,42 @@ The **bar** is one row at the bottom, left to right:
 4. **Tray** (right side, sunken box, like Windows): small icons from programs that asked for one (§9.3). Empty at first.
 5. **Clock box** (sunken): user name, day, date, time.
 
-### 8.4 Sumi menu [proposal]
-Opens upward from the Sumi button:
+### 8.4 Sumi menu [decided: layout C without submenus; contents proposal]
+Opens upward from the Sumi button (mockup 07). A narrow dark strip (`term_bg`) runs down its left edge with the ensō and
+**SUMI** written bottom-to-top. [decided] Contents:
 ```
-Terminal            Super+Enter
-Files
-Notes
-Settings
-─────────────────────────────
-Run…                Super+Space
-─────────────────────────────
-Lock
-Log out
-Shut down…
+┃  Terminal            Super+Enter     ← favourites: programs you pinned
+┃  Files
+┃  Browser
+┃  Notes
+┃  ─────────────────────────────
+┃  Launch…             Super+Space
+┃  ─────────────────────────────
+┃  Settings
+┃  Devices
+┃  ─────────────────────────────
+┃  Lock
+┃  Log out
+┃  Shut down…
 ```
-The program list comes from installed program descriptions (§9.10). With many programs, they group into submenus by category [builder].
+- **Favourites** at the top: programs the user pinned. Pin from the launcher or from Files (right-click → *Add to Sumi menu*);
+  unpin by right-clicking the entry (→ *Remove from Sumi menu*). Default favourites: Terminal, Files, Notes. [proposal]
+- **No "Programs ▸" or "Recent files ▸" submenus.** [decided] Starting programs is the launcher's job (§8.5); browsing all
+  installed programs happens in Files, under `/apps`. [decided]
+- **Settings** (§8.10) and **Devices** (§8.11) open their windows. [decided]
 
-### 8.5 Launching programs [decided keys; proposal on Run…]
-- Sumi menu; **Super+Enter**: new terminal; **Super+Space**: **Run…**, a small window with one text field: type a program
-  name (with completion from installed programs and `PATH`), Enter launches it. No search engine, no web results.
-- Programs launched from the desktop (menu, Run…, the desktop terminal) receive a desktop handle so they can open windows (§9.2).
+### 8.5 Launching programs [decided: Super+Space launcher like macOS; details proposal]
+- **Super+Space** opens the **launcher** (mockup 10), the menu entry is *Launch…*. **Super+Enter** opens a new terminal.
+- Look: a small box near the top middle of the screen, no title bar, raised `face` with a 1-px `outline`; a sunken search field
+  (16 px `font_ui`), a sunken result list below it (up to 8 rows, 30 px each, small icon + name + where it comes from), and a dim
+  hint line (`↑↓ choose · Enter start · Shift+Enter start in a terminal · Esc close`).
+- Typing filters **programs only**: installed programs (from their descriptions, §9.10) and executables on the user's `PATH`.
+  Matching letters are drawn SemiBold; best match first; programs the user starts often rank higher. No files, no web results,
+  no calculator. [decided: programs only; ranking proposal]
+- **Enter** starts the highlighted program; **Shift+Enter** starts it inside a new terminal window (for command-line programs);
+  **Esc** or clicking elsewhere closes it. Typing a whole command line (`vi notes.txt`) and pressing Enter runs it as typed. [proposal]
+- Right-click a result → *Add to Sumi menu*. [proposal]
+- Programs launched from the desktop (menu, launcher, the desktop terminal) receive a desktop handle so they can open windows (§9.2).
 
 ### 8.6 Windows [decided: free floating; proposal for details]
 - Free-floating, overlapping windows. New windows open cascaded from the top-left of the work area, or centred over their parent
@@ -376,7 +393,7 @@ Ctrl stays free for terminal programs (Ctrl+C still interrupts). **All bindings 
 | Super+← / → | snap active window to left / right half | proposal |
 | Super+↑ / ↓ | maximise / restore | proposal |
 | Super+Tab (hold Super, Tab again to move) | switch windows: a plain list, most recently used first, windows from all desktops with the desktop number at the right; picking one on another desktop goes there | proposal |
-| Super+Space | Run… | proposal |
+| Super+Space | launcher (§8.5) | decided |
 | Super+Enter | new terminal | proposal |
 | Super+F1–F6, Ctrl+Alt+F1–F6 | consoles / desktop | decided |
 | Super+C / V / X / Z / A | copy, paste, cut, undo, select all (in every program, terminal included) | decided (program shortcuts on Super) |
@@ -394,6 +411,136 @@ for them; decided when porting (phase 14–15).
   Super+N new window.
 - Internally, "one session" (pty + emulator state) is separate from "the window", so a later version can hold several sessions
   as tabs in one window. [proposal]
+
+### 8.10 Settings [decided: one window, these pages; contents proposal]
+One window (mockup 11): a sunken category list on the left (190 px), the selected page on the right, and **OK / Cancel / Apply**
+at the bottom right. Changes take effect on Apply or OK; Cancel discards them. [decided: layout A; apply model proposal]
+Window title: "Settings — <page>". Pages are built from `sumi-ui` group boxes (a 1-px etched frame with a label in its top edge).
+
+| Page | Contents | Needs admin |
+|---|---|---|
+| Appearance | Theme list with colour swatches and a live preview (Sumi, Sumi Light, Sumi Dark); *Edit theme…*, *Duplicate*; terminal and window font with size; blinking terminal cursor | no |
+| Desktop | Number of virtual desktops; Sumi menu favourites (add, remove, reorder) | no |
+| Keyboard | Layout; every key binding (system and program shortcuts, §8.8), editable, with "reset to default" | no |
+| Mouse | Pointer speed, double-click time, left-handed buttons, scroll direction | no |
+| Display | Resolution (and later scale, monitors) | yes |
+| Date & time | Date, time, time zone, 24-hour clock | yes |
+| Users & groups | Users (add, remove, change password), groups and their members, in particular the `admin` group (§8.12) | yes |
+| Startup | Desktop start mode (at boot / on first Ctrl+Alt+F6 / off, §8.1); graphical boot or boot log (§6.1) | yes |
+| Devices ↗ | Opens the Devices window (§8.11) | — |
+| About | Sumi version, machine, CPUs, memory, uptime | no |
+
+[decided: these pages are complete for now] Network and Sound pages arrive with networking and sound drivers.
+Pages that need admin show "admin" next to their name in the list; pressing Apply on them goes through the system's
+admin prompt (§8.12). Theme "Sumi Light" (light grey terminals) and "Sumi Dark" (dark grey windows) are the two rejected
+tones of §4.1, kept as alternatives [proposal]. Until the filesystem exists, changes last until reboot (§8.1).
+
+### 8.11 Devices [decided: see which drivers run, restart crashed ones; layout proposal]
+One window (mockup 12) for **drivers**: what runs, how healthy it is, and restarting it. [decided]
+- **Table**, grouped by kind (Input, Storage, Network, Display, Sound, Other). Columns: device (human name), path (`/dev/kbd0`),
+  driver program, state, restarts since boot, running since.
+- **States**: *running* (`ok`), *running* with a warning such as "no link" (`warn`), *restarting*, *failed* (`error`, SemiBold):
+  the driver's supervisor gave up because it kept crashing. Restart policy default: at most **5 restarts within 60 s**, then give
+  up [proposal; the supervisor's policy is phase 6's, this window only shows it].
+- **Toolbar**: *Restart driver* (works on failed and running drivers; resets the supervisor's crash count), *Stop*, *Show log*.
+  Summary at the right: "7 drivers · 6 running · 1 failed".
+- **Details panel** for the selected driver: driver program path, its supervisor, the restart policy, the last crash (reason and
+  where, as the supervisor recorded it), and the driver's last log lines on `term_bg`.
+- **Live**: the window subscribes to the supervisors; crashes and restarts appear immediately.
+- **Tray warning**: when a driver fails, the session shows a warning icon in the tray with a short message ("A driver stopped: HD Audio");
+  clicking it opens Devices with that driver selected. The icon goes away when no driver is failed. [proposal]
+- **Admin**: restarting or stopping a driver affects every user, so it needs admin (§8.12). Users not in `admin` see the buttons
+  greyed out and "Requires an administrator" in the details panel. [proposal]
+- **Later**: services (`/svc/…`) live in the same supervisor tree; a *Services* view with the same table can be added. [proposal]
+
+### 8.12 Administrators: what the desktop needs from accounts [decided requirements; full design later]
+The full accounts and privileges design is its own discussion (promised before phase 7, overlapping the security talk before
+phase 4). The desktop relies on these requirements:
+- **A1.** There is a **root** account and there are **groups**. Members of one group (named `admin` here) may perform system-wide
+  actions, like `sudo` on Unix. [decided]
+- **A2.** Programs can **query** users, groups and membership ("is jeff in `admin`?") through a system service, so Devices knows
+  whether to offer *Restart driver* and Settings can show Users & groups. [decided]
+- **A3.** The **password prompt for admin actions is drawn by the system, never by the program asking.** A program asks a system
+  service for one specific privileged action ("restart driver `/dev/snd0`"); that service shows its own dialog (always the same look,
+  title "Administrator permission", naming the program and the action; mockup 13), checks the password and the `admin` group, and on success
+  hands the program **only the capability for that action**, not general root. The program never sees the password. [proposal]
+- **A4.** Command-line `sudo` in a terminal follows the same rules (group `admin`, password, a narrow grant) and asks in the terminal. [proposal]
+
+### 8.13 Files [decided: Explorer-like for everyone, a power tool underneath; details proposal]
+The owner's aim: as easy as the Windows Explorer for someone who just wants their files, and secretly a power tool, the way typing
+`cmd` in Explorer's address bar opens a prompt there. Every feature below was approved as a set; the details are proposals.
+
+**What everyone sees** (mockup 14):
+- One window: menu bar (File, Edit, View, Go, Tools, Help); a toolbar with Back, Forward, Up, New folder, Copy, Paste, Delete and the
+  view choice, and a **Filter** box on the right; an **Address** bar with Go; a sidebar; the file list; a status bar (items, selection,
+  free space).
+- The **sidebar** has *Places* (Home, Documents, Downloads, Pictures, Programs = `/apps`, Trash), a **folder tree** with `+`/`–` boxes,
+  and *This computer* (disks and removable drives).
+- **Details** is the default view (Name, Size, Type, Modified); Icons and List are under View. Extra columns can be switched on:
+  Owner, Group, Mode, Created, Integrity.
+- **Right-click**: Open, Open with ▸, Open a shell here, Cut, Copy, Copy to other pane (when two panes are open), Copy path, Rename (F2),
+  Delete, Actions ▸, Properties. For programs in `/apps` also *Add to Sumi menu* (§8.4).
+- **Delete** moves to Trash; Shift+Delete deletes for good after asking. File operations can be **undone** (Super+Z): a copy, move,
+  rename or move to Trash.
+- Typing in the **Filter** box narrows the list as you type; it takes plain text or a pattern (`*.rs`). Typing while the list has focus
+  jumps to the first matching name, as in Explorer.
+- Hidden files (names starting with `.`) are shown with View ▸ Hidden files.
+
+**The address bar is also a command line** (mockup 15):
+- If the text is a path that exists (absolute, `~/…`, or relative to the current folder), Enter goes there (a file opens). Paths
+  complete as you type.
+- **Anything else runs as a command in the current folder.** `sh` opens the **shell pane**; any other command runs in that pane.
+  Shift+Enter opens a separate terminal window in this folder instead. A leading `>` forces "run as a command" when a file of the same
+  name exists here.
+- While typing, a drop-down offers the two `sh` choices, then programs whose names match, with their keys.
+
+**The shell pane** (mockup 15): a terminal docked at the bottom of the Files window, Super+J shows and hides it.
+- It is **linked** to the file list: `cd` in the shell moves the list, and clicking a folder moves the shell (only when the shell is
+  waiting at its prompt; while a command runs, the list moves and the shell follows at its next prompt).
+- The shell always has **`$sel`** set to the selected files (as separate words), so `wc -l $sel` or `git add $sel` act on the selection.
+- Needs from our shell (§5.9 of the OS design): a **host channel** a hosting program can pass at spawn, through which the shell reports
+  its working directory after each command, and accepts "change directory" and "set variable" requests while it waits at the prompt.
+  The terminal app (§8.9) uses the same channel for its window title. [proposal]
+
+**Two panes** (mockup 17): Super+\ splits the list into two panes side by side, for copying between folders. Tab switches pane,
+F5 copies the selection to the other pane, F6 moves it. Each pane has its own path strip; the address bar and sidebar follow the
+focused pane.
+
+**Actions**: every program in `~/.config/sumi/files/actions/` (and system-wide in `/sys/files/actions/`) appears under right-click ▸
+Actions, named after the file. It is started in the current folder with the selected paths as arguments. If it fails, its output is
+shown. *Open the actions folder* is the last entry. (Mockup 17 shows three examples a user might have added.)
+
+**File operations run in the background** (mockup 17):
+- Copies, moves and deletes go to a per-user **file-operations service**, not to the Files window, so closing Files does not stop them.
+  A small *File operations* window shows the queue with progress, Pause and Cancel.
+- A clash (the name exists at the destination) is asked **once per job**: Replace, Keep both, Skip, with "for all remaining".
+- Copies within one disk are **instant**: the copy-on-write filesystem shares the blocks instead of copying them. Moves within a disk
+  are renames.
+
+**Renaming many files**: F2 with several files selected opens a rename window: a pattern (`{name}`, `{n}`, `{ext}`, dates) or
+find-and-replace (plain or regular expression), with a live preview of old → new names. It refuses to run while two files would get the
+same name.
+
+**Properties** (mockup 16) has four tabs:
+- *General*: type, size, place, dates, "Opens with".
+- *Permissions*: owner, group and mode in plain words ("jeff can read and write; everyone else can read"), with `rw-r--r--` next to it.
+  Changing your own files works directly; changing anyone else's asks through the administrator prompt (§8.12, A3).
+- *Versions*: **earlier versions** of the file or folder, taken from the filesystem's snapshots (OS design §5.7): Open, Compare with now,
+  Restore… . Which snapshots exist (hourly, daily, weekly, before a system update) is set by the system, not by Files.
+- *Integrity*: whether the file's blocks matched their checksums when last read or scrubbed, and when.
+
+**The whole namespace**: View ▸ System folders shows the whole tree, with `/apps`, `/dev`, `/svc` and `/sys` dimmed (mockup 15).
+Entries that are **services or devices** rather than files get their own icon; opening one shows a small page with its name, state and
+supervisor, and for drivers a link to Devices (§8.11). Files never reads or writes a service as if it were a file.
+
+**Other programs can drive Files**: Files registers a small interface in the user's session (open a folder, select or reveal paths).
+`open <path>` in any shell opens a path with its program, so `open .` opens Files there; other programs offer "Show in Files".
+
+**Keys** (all configurable, §8.8): Super+L address bar, Super+F filter, Super+J shell pane, Super+\ two panes, Super+[ / Super+]
+back and forward, Super+↑ up, Super+. hidden files, Super+Z undo, Super+C / X / V copy, cut, paste, F2 rename, F5 / F6 copy / move to the
+other pane, Delete to Trash.
+
+**Later**: tabs (as for the terminal, §8.9); content search.
 
 ---
 
@@ -415,7 +562,7 @@ owner's requirements]:
   process id (xkill).
 - R6. Nothing is allowed by default: each of these abilities is a capability given to a program (a desktop connection with
   those rights, §9.2).
-- R7. The bar, tray, Run… and window switcher are built on the same public interface as everyone else.
+- R7. The bar, tray, launcher and window switcher are built on the same public interface as everyone else.
 
 Everything from §9.1 on shows one way to meet R1–R7, so the later design starts from something concrete; the requests, events and
 names in it are illustrative, not final.
@@ -428,11 +575,11 @@ names in it are illustrative, not final.
     ├──(theme connection)──► theme service     │
     ├──(clipboard connection)──► clipboard     │◄── display manager (hands the screen to console or desktop)
     └──(process service, for "end program")    │◄── input drivers (keyboard, mouse) via display manager
- bar, tray host, Run…, Super+Tab list, xkill-like tools: ordinary programs using the same interface
+ bar, tray host, launcher, Super+Tab list, xkill-like tools: ordinary programs using the same interface
 ```
 - The **desktop service** is one actor per seat (one screen + keyboard + mouse). It runs with system credentials and serves the
   logged-in user's session. [proposal]
-- The **bar** (with tray host and clock), **Run…** and the **Super+Tab list** are separate ordinary programs started by the
+- The **bar** (with tray host and clock), the **launcher** and the **Super+Tab list** are separate ordinary programs started by the
   session. They use only the public interface, with extra rights (§9.2). If the interface can build the bar, it can build
   anything. [proposal, agreed]
 
@@ -441,7 +588,7 @@ A program can only talk to the desktop if it holds a **desktop handle** (a chann
 ambient way in: a program without the handle cannot open windows. That is how a program "is a windowed program": it was started
 with a desktop handle. [proposal]
 
-- Programs started from the desktop (Sumi menu, Run…, the desktop's terminal and its child processes) get a handle with the
+- Programs started from the desktop (Sumi menu, launcher, the desktop's terminal and its child processes) get a handle with the
   `CREATE` right in their namespace / start-up handles. Programs started on a text console get none by default [proposal];
   whether a console session may reach the desktop session of the same user is an open question (§12).
 - The rights below are **kept by the desktop service, not the kernel** [proposal]: each grant is its own connection (channel), and the
@@ -568,7 +715,7 @@ With `MANAGE`: `activate(id)`, `minimise(id)`, `restore(id)`, `maximise(id)`, `m
 
 ### 9.10 Program descriptions [proposal]
 Installed graphical programs have a small description file (e.g. `/apps/<name>/app.toml`): name, executable, icon, category,
-`windowed = true`, optional `tray_only = true`, the desktop rights it asks for. The Sumi menu and Run… read these. The launcher grants
+`windowed = true`, optional `tray_only = true`, the desktop rights it asks for. The launcher and Files (`/apps`) read these. The launcher grants
 `CREATE` plus whatever the description asks for and the user's policy allows. Format [builder].
 
 ### 9.11 The widget library: `sumi-ui` [proposal]
@@ -636,12 +783,16 @@ user right-clicks the icon → button event on the tray surface → program: cre
 - **Phase 7 (consoles):** the bottom status row (§7.2), the login (§7.3), Super+F-keys (§7.4), the theme's terminal colours and font.
   The accounts-model discussion promised before phase 7 is still to come.
 - **Phase 8 (desktop):** display manager, desktop service with frames, bar, virtual desktops, login, graphical boot hand-over,
-  Super+Tab, Run…, and the first part of the graphics interface (designed for real before phase 8, meeting R1–R7): normal windows,
+  Super+Tab, the launcher, and the first part of the graphics interface (designed for real before phase 8, meeting R1–R7): normal windows,
   dialogs, popups, panels, **plus the observe/manage abilities and the minimal `sumi-ui` widgets (button, text field, list, menu)
-  that the bar, Run…, Super+Tab and the login window need**. These are built on the public interface from the start, as R7 requires,
+  that the bar, the launcher, Super+Tab and the login window need**. These are built on the public interface from the start, as R7 requires,
   rather than as temporary pieces inside the compositor. [proposal]
 - **Phase 9:** the rest of R1–R7 (helper windows, overlays, desk drawings, tray icons), the full `sumi-ui`, the
-  terminal app, Files, Notes, Settings (theme switching, key bindings, desktop count).
+  terminal app, Files (§8.13), Notes, Settings (§8.10) and Devices (§8.11).
+- **Shell (OS design §5.9):** the host channel of §8.13 (reports the working directory; accepts change-directory and set-variable
+  requests at the prompt), used by the Files shell pane and the terminal title.
+- **Phase 10 (filesystem):** snapshots and checksums give Files its *Versions* and *Integrity* tabs and instant same-disk copies;
+  until then those tabs are absent and copies are real copies.
 
 ## 11. Decisions log
 | Topic | Decision | By |
@@ -666,8 +817,15 @@ user right-clicks the icon → button event on the tray surface → program: cre
 | Surface ownership | channel ends move but are never copied; owner = holder, from the kernel stamp | designer |
 | Phase 8 scope | includes observe/manage and minimal widgets so the bar etc. meet R7 from the start | designer |
 | Settings before phase 10 | built into the image by xtask; boot-screen choice on the kernel command line; changes last until reboot | designer |
+| Sumi menu | variant C: dark SUMI strip; favourites, Launch…, Settings, Devices, Lock / Log out / Shut down; no Programs or Recent files | owner |
+| Starting programs | Super+Space launcher like macOS, programs only; all programs browsable in Files under `/apps` | owner |
+| Settings | one window, categories left, OK / Cancel / Apply; ten pages of §8.10 | owner (layout, pages), designer (details) |
+| Devices | drivers with state and restarts; restart crashed ones; tray warning on failure | owner (purpose), designer (layout) |
+| Administrators | root, groups, an `admin` group, queryable; system-drawn admin prompt granting one action | owner (A1, A2), designer (A3, A4) |
+| Files | Explorer-like for everyone, power tool underneath: address bar runs commands (`sh` opens a linked shell pane with `$sel`), two panes, actions folder, background file operations, bulk rename, versions from snapshots, services shown in the tree | owner (aim, approved the set), designer (details) |
 
 ## 12. Open questions (owner decisions, later)
+- The accounts and privileges design (root, groups, `admin`, how the admin prompt hands out narrow capabilities): §8.12 gives the requirements.
 - The graphics interface itself (§9 is a sketch): designed with the owner before phase 8, on top of what phases 4–6 built.
 - Default rights for programs (`OVERLAY`, `TRAY`, `OBSERVE`): settle in the userspace security talk before phase 4.
 - May a program started on a text console open windows on the same user's desktop session?
@@ -681,5 +839,6 @@ user right-clicks the icon → button event on the tray surface → program: cre
 - Message encoding for §9 (after phase 4).
 - Retained vs immediate-mode API style for `sumi-ui`.
 - Bar button minimum width and overflow behaviour; Sumi menu grouping with many programs.
+- Files: Trash location and format, undo depth, rename-pattern syntax details, file-type → program mapping format.
 - Outline-drag fallback if moving full windows is too slow in QEMU.
 - `bootlog` command name and log storage.

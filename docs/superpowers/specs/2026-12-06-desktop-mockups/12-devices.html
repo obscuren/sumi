@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Sumi mockup — Devices</title>
+<link rel="stylesheet" href="sumi.css"></head>
+<body><div class="screen">
+<div class="win" style="left:60px;top:40px;width:960px;height:820px">
+<div class="title"><span>Terminal — ~/src/sumi</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="termarea sunken"><div class="grid"><span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo xtask run
+<span class="c2">   Compiling</span> sumi-kernel v0.1.0
+<span class="c2">    Finished</span> `dev` profile in 6.02s
+<span class="c8">qemu: booting target/sumi/esp …</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo xtask test
+<span class="c8">qemu: running 14 kernel tests</span>
+test mem::frames_alloc_free ......... <span class="c2">ok</span>
+test mem::paging_map_unmap .......... <span class="c2">ok</span>
+test sched::preempt_two_threads ..... <span class="c2">ok</span>
+test ipc::stamp_has_sender_pid ...... <span class="c1">FAILED</span>
+test ipc::handle_rights_narrow ...... <span class="c2">ok</span>
+
+<span class="c1">failures:</span>
+  ipc::stamp_has_sender_pid: expected pid 7, got 0
+     at kernel/src/ipc/stamp.rs:42
+
+<span class="c1">13 passed; 1 failed</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ vi kernel/src/ipc/stamp.rs
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ <span class="cur"> </span></div></div></div><div class="win active" style="left:420px;top:90px;width:1080px;height:880px">
+<div class="title"><span class="sq"></span><span>Devices</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="menubar"><span>File</span><span>Driver</span><span>View</span><span>Help</span></div>
+<div class="tool"><span class="btn raised">Restart driver</span><span class="btn raised dis">Stop</span><span class="btn raised">Show log</span>
+<span style="margin-left:auto;align-self:center;color:var(--ink-dim);padding-right:6px">7 drivers · 6 running · <span class="st-err">1 failed</span></span></div>
+<div class="content sunken" style="padding:0;flex:1"><table class="tbl">
+<tr><th style="width:250px">Device</th><th>Path</th><th>Driver</th><th>State</th><th style="text-align:right">Restarts</th><th>Running since</th></tr>
+<tr class="tg"><td colspan="6">Input</td></tr><tr><td>&nbsp;&nbsp;PS/2 keyboard</td><td class="mono">/dev/kbd0</td><td class="mono">drv-ps2kbd</td><td><span class=st-ok>running</span></td><td style="text-align:right">0</td><td>14:00:03</td></tr><tr><td>&nbsp;&nbsp;Mouse (virtio-input)</td><td class="mono">/dev/mouse0</td><td class="mono">drv-virtio-input</td><td><span class=st-ok>running</span></td><td style="text-align:right">0</td><td>14:00:03</td></tr><tr class="tg"><td colspan="6">Storage</td></tr><tr><td>&nbsp;&nbsp;Disk, 8 GiB (virtio-blk)</td><td class="mono">/dev/blk0</td><td class="mono">drv-virtio-blk</td><td><span class=st-ok>running</span></td><td style="text-align:right">0</td><td>14:00:03</td></tr><tr class="tg"><td colspan="6">Network</td></tr><tr><td>&nbsp;&nbsp;Ethernet (virtio-net)</td><td class="mono">/dev/net0</td><td class="mono">drv-virtio-net</td><td><span class=st-warn>running · no link</span></td><td style="text-align:right">1</td><td>14:07:41</td></tr><tr class="tg"><td colspan="6">Display</td></tr><tr><td>&nbsp;&nbsp;Framebuffer 1920×1200</td><td class="mono">/dev/fb0</td><td class="mono">drv-fb</td><td><span class=st-ok>running</span></td><td style="text-align:right">0</td><td>14:00:03</td></tr><tr class="tg"><td colspan="6">Sound</td></tr><tr class="sel"><td>&nbsp;&nbsp;HD Audio (intel-hda)</td><td class="mono">/dev/snd0</td><td class="mono">drv-hda</td><td><span class="st-err">failed</span> · gave up after 5 crashes</td><td style="text-align:right">5</td><td>—</td></tr><tr class="tg"><td colspan="6">Other</td></tr><tr><td>&nbsp;&nbsp;Serial port COM1</td><td class="mono">/dev/serial0</td><td class="mono">drv-uart</td><td><span class=st-ok>running</span></td><td style="text-align:right">0</td><td>14:00:03</td></tr></table></div>
+<div class="details raised">
+<div class="head"><b style="font-weight:600;font-size:14px">HD Audio (intel-hda)</b><span class="st-err">failed at 14:12:09</span></div>
+<div class="kv"><span>Driver program</span><span class="mono">/sys/drivers/drv-hda</span><span>Supervisor</span><span class="mono">/svc/devices/sound</span>
+<span>Restart policy</span><span>up to 5 restarts within 60 s, then give up</span><span>Last crash</span><span>page fault at 0x40 in <span class="mono">codec::probe</span> (read)</span></div>
+<div class="log sunken grid"><span class="c8">14:12:08.913</span>  drv-hda   started (attempt 5 of 5)
+<span class="c8">14:12:08.920</span>  drv-hda   codec 0: Realtek ALC269, 2 outputs
+<span class="c8">14:12:09.004</span>  drv-hda   <span class="c1">page fault at 0x40 in codec::probe — process ended</span>
+<span class="c8">14:12:09.004</span>  sound     <span class="c3">5 crashes in 60 s: giving up, /dev/snd0 removed</span></div>
+</div></div><div class="bar">
+<span class="bbtn start raised"><span class="sq"></span>Sumi</span>
+<span class="desks sunken"><span class="on has">1</span><span class="has">2</span><span class="">3</span><span class="">4</span></span>
+<span class="bbtn win-btn raised">Terminal — ~/src/sumi</span><span class="bbtn win-btn raised on">Devices</span>
+<span class="tray sunken" title="tray"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 1 L15 14 H1 Z" fill="#D9B460" stroke="#262624"/><rect x="7.4" y="5.5" width="1.4" height="4.5" fill="#262624"/><rect x="7.4" y="11" width="1.4" height="1.4" fill="#262624"/></svg>
+<svg width="16" height="16" viewBox="0 0 16 16"><path d="M2 13h2v1H2zM6 10h2v4H6zM10 6h2v8h-2zM14 2h1v12h-1z" fill="#262624"/></svg>
+<svg width="16" height="16" viewBox="0 0 16 16"><rect x="2" y="4" width="11" height="8" fill="none" stroke="#262624"/><rect x="13" y="6" width="2" height="4" fill="#262624"/><rect x="4" y="6" width="6" height="4" fill="#262624"/></svg>
+</span>
+<span class="clock sunken">jeff · Sat 6 Dec · 14:02</span>
+</div><div class="menu" style="right:150px;bottom:34px;padding:8px 12px;min-width:0;max-width:330px">A driver stopped: HD Audio (intel-hda)<br><span style="color:var(--ink-dim)">Click to open Devices</span></div>
+</div></body></html>

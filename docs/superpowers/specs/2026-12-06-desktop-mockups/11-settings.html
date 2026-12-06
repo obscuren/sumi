@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Sumi mockup — Settings</title>
+<link rel="stylesheet" href="sumi.css"></head>
+<body><div class="screen">
+<div class="win" style="left:60px;top:40px;width:960px;height:820px">
+<div class="title"><span>Terminal — ~/src/sumi</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="termarea sunken"><div class="grid"><span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo xtask run
+<span class="c2">   Compiling</span> sumi-kernel v0.1.0
+<span class="c2">    Finished</span> `dev` profile in 6.02s
+<span class="c8">qemu: booting target/sumi/esp …</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo xtask test
+<span class="c8">qemu: running 14 kernel tests</span>
+test mem::frames_alloc_free ......... <span class="c2">ok</span>
+test mem::paging_map_unmap .......... <span class="c2">ok</span>
+test sched::preempt_two_threads ..... <span class="c2">ok</span>
+test ipc::stamp_has_sender_pid ...... <span class="c1">FAILED</span>
+test ipc::handle_rights_narrow ...... <span class="c2">ok</span>
+
+<span class="c1">failures:</span>
+  ipc::stamp_has_sender_pid: expected pid 7, got 0
+     at kernel/src/ipc/stamp.rs:42
+
+<span class="c1">13 passed; 1 failed</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ vi kernel/src/ipc/stamp.rs
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ <span class="cur"> </span></div></div></div><div class="win active" style="left:560px;top:200px;width:800px;height:620px">
+<div class="title"><span class="sq"></span><span>Settings — Appearance</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div style="flex:1;display:flex;gap:6px;margin-top:4px;min-height:0">
+<div class="content sunken cats" style="flex:none;width:190px;padding:2px;margin:0">
+<div class="row sel"><span class="ic"></span>Appearance</div><div class="row"><span class="ic"></span>Desktop</div>
+<div class="row"><span class="ic"></span>Keyboard</div><div class="row"><span class="ic"></span>Mouse</div>
+<div class="row"><span class="ic"></span>Display<span class="lock">admin</span></div><div class="row"><span class="ic"></span>Date &amp; time<span class="lock">admin</span></div>
+<div class="row"><span class="ic"></span>Users &amp; groups<span class="lock">admin</span></div><div class="row"><span class="ic"></span>Startup<span class="lock">admin</span></div>
+<div class="row"><span class="ic"></span>Devices ↗</div><div class="row"><span class="ic"></span>About</div>
+</div>
+<div style="flex:1;padding:0 8px 0 4px;overflow:hidden">
+<div class="grp"><span class="lg">Theme</span>
+<div style="display:flex;gap:12px">
+<div class="content sunken themes" style="margin:0;padding:2px;width:240px;height:120px;flex:none">
+<div class="t sel"><span class="sw"><i style="background:#8F8E89"></i><i style="background:#C9C8C3"></i><i style="background:#323332"></i><i style="background:#B8432E"></i></span>Sumi</div>
+<div class="t"><span class="sw"><i style="background:#9A9994"></i><i style="background:#C9C8C3"></i><i style="background:#D8D7D2"></i><i style="background:#B8432E"></i></span>Sumi Light</div>
+<div class="t"><span class="sw"><i style="background:#3B3C3D"></i><i style="background:#4C4D4E"></i><i style="background:#2E2F30"></i><i style="background:#D0573F"></i></span>Sumi Dark</div>
+</div>
+<div class="prev sunken" style="flex:1;height:120px"><div class="win active" style="left:14px;top:12px;width:220px;height:96px;padding:2px"><div class="title" style="height:14px;font-size:10px"><span class="sq" style="width:6px;height:6px"></span>Terminal</div><div class="termarea" style="padding:3px;font:9px/12px 'Sumi Mono'">$ ls<br>notes src</div></div></div>
+</div>
+<div style="margin-top:10px;display:flex;gap:6px"><span class="btn raised" style="min-width:0">Edit theme…</span><span class="btn raised" style="min-width:0">Duplicate</span></div>
+</div>
+<div class="grp"><span class="lg">Fonts</span>
+<div style="display:grid;grid-template-columns:110px 1fr 70px;gap:8px;align-items:center">
+<span>Terminal</span><span class="selbox sunken">JetBrains Mono<b>▾</b></span><span class="selbox sunken" style="min-width:0">14<b>▾</b></span>
+<span>Windows</span><span class="selbox sunken">IBM Plex Sans<b>▾</b></span><span class="selbox sunken" style="min-width:0">13<b>▾</b></span>
+</div></div>
+<div class="grp"><span class="lg">Cursor</span>
+<span style="display:flex;gap:8px;align-items:center"><span class="sunken" style="width:15px;height:15px;background:var(--paper);display:inline-flex;align-items:center;justify-content:center;font:600 11px 'Sumi Mono'">✓</span>Blinking terminal cursor</span>
+</div>
+</div></div>
+<div style="flex:none;display:flex;gap:8px;justify-content:flex-end;padding:8px 4px 4px"><span class="btn raised def">OK</span><span class="btn raised">Cancel</span><span class="btn raised">Apply</span></div>
+</div><div class="bar">
+<span class="bbtn start raised"><span class="sq"></span>Sumi</span>
+<span class="desks sunken"><span class="on has">1</span><span class="has">2</span><span class="">3</span><span class="">4</span></span>
+<span class="bbtn win-btn raised">Terminal — ~/src/sumi</span><span class="bbtn win-btn raised on">Settings — Appearance</span>
+<span class="tray sunken" title="tray">
+<svg width="16" height="16" viewBox="0 0 16 16"><path d="M2 13h2v1H2zM6 10h2v4H6zM10 6h2v8h-2zM14 2h1v12h-1z" fill="#262624"/></svg>
+<svg width="16" height="16" viewBox="0 0 16 16"><rect x="2" y="4" width="11" height="8" fill="none" stroke="#262624"/><rect x="13" y="6" width="2" height="4" fill="#262624"/><rect x="4" y="6" width="6" height="4" fill="#262624"/></svg>
+</span>
+<span class="clock sunken">jeff · Sat 6 Dec · 14:02</span>
+</div>
+</div></body></html>
