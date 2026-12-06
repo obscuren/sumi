@@ -7,6 +7,7 @@ use crate::arch::x86_64::serial::serial_println;
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     serial_println!("PANIC: {info}");
+    crate::klog::panic_print(format_args!("PANIC: {info}"));
     #[cfg(feature = "ktest")]
     crate::ktest::on_panic();
     #[cfg(not(feature = "ktest"))]

@@ -28,12 +28,8 @@ pub struct Status {
     pub output: String,
 }
 
-pub fn run(
-    root: &Path,
-    mode: Mode,
-    headless: bool,
-    timeout: Option<u64>,
-) -> Result<Status, String> {
+/// The QEMU command shared by every mode (machine, serial, firmware and the ESP).
+fn base_command(root: &Path) -> Command {
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.current_dir(root)
         .args([
@@ -58,6 +54,80 @@ pub fn run(
             "if=pflash,format=raw,file=target/sumi/ovmf-vars.fd",
         ])
         .args(["-drive", "format=raw,file=fat:rw:target/sumi/esp"]);
+    cmd
+}
+
+/// Boots headless with a QEMU monitor, waits `after` seconds, saves a PNG screendump of the
+/// display to `out` and quits QEMU.
+pub fn screenshot(root: &Path, out: &Path, after: u64) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let out = if out.is_absolute() {
+        out.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(out)
+    };
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let _ = std::fs::remove_file(&out);
+    let sock = root.join("target/sumi/monitor.sock");
+    let _ = std::fs::remove_file(&sock);
+
+    let mut cmd = base_command(root);
+    cmd.args(["-display", "none"])
+        .arg("-monitor")
+        .arg(format!("unix:{},server,nowait", sock.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start qemu: {e}"))?;
+    let result = (|| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut mon = loop {
+            match UnixStream::connect(&sock) {
+                Ok(s) => break s,
+                Err(e) if Instant::now() >= deadline => {
+                    return Err(format!("cannot connect to the QEMU monitor: {e}"));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        mon.set_read_timeout(Some(Duration::from_millis(200)))
+            .map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_secs(after));
+        mon.write_all(format!("screendump {} -f png\n", out.display()).as_bytes())
+            .map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut sink = [0u8; 4096];
+        while !out.exists() || std::fs::metadata(&out).map_or(true, |m| m.len() == 0) {
+            let _ = mon.read(&mut sink); // drain monitor output; also paces the loop
+            if Instant::now() >= deadline {
+                return Err("screendump produced no file".into());
+            }
+        }
+        // Give QEMU a moment to finish writing before quitting.
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = mon.write_all(b"quit\n");
+        Ok(())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&sock);
+    result
+}
+
+pub fn run(
+    root: &Path,
+    mode: Mode,
+    headless: bool,
+    timeout: Option<u64>,
+) -> Result<Status, String> {
+    let mut cmd = base_command(root);
     if mode == Mode::Test || headless {
         cmd.args(["-display", "none"]);
     }

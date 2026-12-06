@@ -3,19 +3,39 @@
 
 mod arch;
 mod boot;
+mod klog;
 #[cfg(feature = "ktest")]
 mod ktest;
 mod panic;
 mod qemu;
+mod sync;
+mod time;
 
 use arch::x86_64::serial;
+use klog::kinfo;
 
 /// Kernel entry point, called by Limine on the bootstrap CPU.
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain() -> ! {
     serial::init();
     assert!(boot::BASE_REVISION.is_supported());
-    serial::write_bytes(b"Sumi: hello from the kernel\n");
+    let (hz, from_limine) = time::init();
+    klog::init();
+    kinfo!(tag: "kmain", "Sumi {}", env!("CARGO_PKG_VERSION"));
+    let (mut usable, mut regions) = (0u64, 0u64);
+    for e in boot::memory_map() {
+        if e.kind == boot::memmap::USABLE {
+            usable += e.length;
+            regions += 1;
+        }
+    }
+    kinfo!(tag: "mem", "{} MiB usable in {} regions", usable >> 20, regions);
+    kinfo!(
+        tag: "time",
+        "TSC {} MHz ({})",
+        hz / 1_000_000,
+        if from_limine { "bootloader" } else { "PIT calibration" }
+    );
     #[cfg(feature = "ktest")]
     ktest::run(boot::cmdline());
     #[cfg(not(feature = "ktest"))]

@@ -11,6 +11,9 @@ test = false
 bench = false
 
 [dependencies]
+spin = "0.12"
+sumi-style = { path = "../crates/sumi-style" }
+sumi-fbcon = { path = "../crates/sumi-fbcon" }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
 
 [features]

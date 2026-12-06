@@ -6,8 +6,7 @@ mod qemu;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]";
+const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask screenshot <out.png> [--after <secs>]";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -29,6 +28,9 @@ fn main() -> ExitCode {
 fn run() -> Result<ExitCode, String> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().ok_or(USAGE)?;
+    if cmd == "screenshot" {
+        return screenshot(args);
+    }
     let mut cmdline = String::new();
     let mut headless = false;
     let mut timeout = None;
@@ -65,6 +67,29 @@ fn run() -> Result<ExitCode, String> {
         "test" => test(&root),
         _ => Err(format!("unknown command `{cmd}`\n{USAGE}")),
     }
+}
+
+/// `cargo xtask screenshot <out.png> [--after <secs>]`: boots headless and saves a screendump.
+fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
+    let out = PathBuf::from(args.next().ok_or(USAGE)?);
+    let mut after = 20;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--after" => {
+                after = args
+                    .next()
+                    .ok_or("--after needs a value")?
+                    .parse::<u64>()
+                    .map_err(|e| format!("bad --after: {e}"))?;
+            }
+            _ => return Err(format!("unknown argument `{arg}`\n{USAGE}")),
+        }
+    }
+    let root = workspace_root();
+    image::build(&root, "", false)?;
+    qemu::screenshot(&root, &out, after)?;
+    println!("xtask: wrote {}", out.display());
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Seconds each test boot may take (QEMU under TCG is slow).
