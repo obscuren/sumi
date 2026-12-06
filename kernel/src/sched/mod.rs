@@ -63,7 +63,7 @@ use crate::sync::{IrqOff, IrqSpinLock};
 use crate::time;
 use crate::user::Process;
 use thread::Thread;
-pub use thread::{ThreadId, ThreadState};
+pub use thread::{ExitStatus, ThreadId, ThreadState};
 
 /// Time slice in timer ticks (8 ms at 250 Hz).
 pub const SLICE_TICKS: u32 = 2;
@@ -81,7 +81,7 @@ pub struct RunQueue {
     /// Ticks the running thread has used of its slice.
     slice_ticks: u32,
     /// Set by an exiting thread's last `schedule`; consumed by `finish_switch` on the next one.
-    exited: Option<(ThreadId, i64)>,
+    exited: Option<(ThreadId, ExitStatus)>,
 }
 
 impl RunQueue {
@@ -103,7 +103,7 @@ enum Switch {
     Yield,
     /// The caller already marked itself Blocked; someone else will wake it.
     Block,
-    Exit(i64),
+    Exit(ExitStatus),
 }
 
 fn thread_mut(threads: &mut BTreeMap<ThreadId, Box<Thread>>, id: ThreadId) -> &mut Thread {
@@ -118,8 +118,10 @@ fn thread_mut(threads: &mut BTreeMap<ThreadId, Box<Thread>>, id: ThreadId) -> &m
 pub fn init(main: fn()) -> ! {
     interrupts::disable();
     let cpu = percpu::current();
-    let idle = Thread::new("idle", thread_start, idle_loop as fn() as usize);
-    let mut first = Thread::new("kmain", thread_start, main as usize);
+    let idle = Thread::new("idle", thread_start, idle_loop as fn() as usize)
+        .expect("sched: no memory for the idle thread");
+    let mut first = Thread::new("kmain", thread_start, main as usize)
+        .expect("sched: no memory for the first thread");
     first.state = ThreadState::Running;
     let (top, rsp) = (first.kstack_top(), first.saved_rsp);
     {
@@ -218,9 +220,9 @@ fn schedule(why: Switch) {
             Switch::Block => {
                 debug_assert_eq!(thread_mut(&mut threads, cur).state, ThreadState::Blocked)
             }
-            Switch::Exit(code) => {
+            Switch::Exit(status) => {
                 assert!(rq.exited.is_none(), "sched: previous exit not finished");
-                rq.exited = Some((cur, code));
+                rq.exited = Some((cur, status));
             }
         }
         drop(rq);
@@ -249,10 +251,10 @@ fn schedule(why: Switch) {
 fn finish_switch() {
     let cpu = percpu::current();
     let exited = cpu.run_queue.lock().exited.take();
-    if let Some((id, code)) = exited {
+    if let Some((id, status)) = exited {
         let mut threads = THREADS.lock();
         let t = thread_mut(&mut threads, id);
-        t.state = ThreadState::Exited(code);
+        t.state = ThreadState::Exited(status);
         if let Some(joiner) = t.joiner.take() {
             wake(&mut threads, cpu, joiner);
         }
@@ -268,10 +270,15 @@ fn wake(threads: &mut BTreeMap<ThreadId, Box<Thread>>, cpu: &PerCpu, id: ThreadI
 }
 
 /// Creates a kernel thread running `entry` and queues it on this CPU. Returning from `entry`
-/// is `exit(0)`. The thread stays in the table until someone [`join`]s it.
+/// is `exit(0)`. The thread stays in the table until someone [`join`]s it. `None` if there is
+/// no memory for its stack.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
-pub fn spawn_kernel(entry: fn(), name: &'static str) -> ThreadId {
-    enqueue_new(Thread::new(name, thread_start, entry as usize))
+pub fn spawn_kernel(entry: fn(), name: &'static str) -> Option<ThreadId> {
+    Some(enqueue_new(Thread::new(
+        name,
+        thread_start,
+        entry as usize,
+    )?))
 }
 
 /// Adds the new thread `t` to the table and queues it on this CPU.
@@ -291,12 +298,17 @@ struct UserEntry {
 }
 
 /// Creates a thread that runs in `process`, entering ring 3 at `rip` with stack pointer `rsp`,
-/// and queues it on this CPU. The thread stays in the table until someone [`join`]s it.
-pub fn spawn_user(process: Arc<Process>, rip: u64, rsp: u64) -> ThreadId {
+/// and queues it on this CPU. The thread stays in the table until someone [`join`]s it. `None`
+/// if there is no memory for its stack; `process` is then dropped, freeing its address space.
+pub fn spawn_user(process: Arc<Process>, rip: u64, rsp: u64) -> Option<ThreadId> {
     let entry = Box::into_raw(Box::new(UserEntry { rip, rsp }));
-    let mut t = Thread::new(process.name, user_thread_start, entry as usize);
+    let Some(mut t) = Thread::new(process.name, user_thread_start, entry as usize) else {
+        // SAFETY: `entry` came from `Box::into_raw` just above and no thread will run it.
+        drop(unsafe { Box::from_raw(entry) });
+        return None;
+    };
     t.process = Some(process);
-    enqueue_new(t)
+    Some(enqueue_new(t))
 }
 
 /// Entry of every user thread (interrupts disabled, its process's address space active).
@@ -323,8 +335,18 @@ pub fn yield_now() {
     schedule(Switch::Yield);
 }
 
-/// Ends the calling thread with `code`, which its joiner receives.
+/// Ends the calling thread with `code`, which its joiner receives as `Exited(code)`.
 pub fn exit(code: i64) -> ! {
+    end(ExitStatus::Exited(code))
+}
+
+/// Ends the calling thread, killed for exception `vector`; its joiner receives
+/// `Killed { vector }`.
+pub fn kill(vector: u32) -> ! {
+    end(ExitStatus::Killed { vector })
+}
+
+fn end(status: ExitStatus) -> ! {
     interrupts::disable();
     let cpu = percpu::current();
     assert_ne!(
@@ -332,13 +354,13 @@ pub fn exit(code: i64) -> ! {
         cpu.run_queue.lock().idle,
         "the idle thread cannot exit"
     );
-    schedule(Switch::Exit(code));
+    schedule(Switch::Exit(status));
     unreachable!("an exited thread was switched back in")
 }
 
 /// Blocks until thread `id` has exited, reaps it (freeing its kernel stack and dropping its
-/// process reference) and returns its exit code. A thread can be joined once, by one thread.
-pub fn join(id: ThreadId) -> i64 {
+/// process reference) and returns how it ended. A thread can be joined once, by one thread.
+pub fn join(id: ThreadId) -> ExitStatus {
     loop {
         let irq = IrqOff::new();
         let cpu = percpu::current();
@@ -351,14 +373,14 @@ pub fn join(id: ThreadId) -> i64 {
         );
         let mut threads = THREADS.lock();
         let target = thread_mut(&mut threads, id);
-        if let ThreadState::Exited(code) = target.state {
+        if let ThreadState::Exited(status) = target.state {
             let reaped = threads.remove(&id).expect("join: thread vanished");
             drop(threads);
             drop(irq);
             // It is off its stack for good (see `finish_switch`), so the stack can go; and it
             // was switched out, so no CR3 refers to its address space any more.
             kstack::free(reaped.into_kstack());
-            return code;
+            return status;
         }
         match target.joiner {
             Some(other) if other != me => panic!(
@@ -418,10 +440,10 @@ mod tests {
         // switches, which makes the order deterministic.
         time::on_tick(no_tick);
         LOG.lock().clear();
-        let a = spawn_kernel(append_a, "append-a");
-        let b = spawn_kernel(append_b, "append-b");
-        assert_eq!(join(a), 0);
-        assert_eq!(join(b), 0);
+        let a = spawn_kernel(append_a, "append-a").expect("a thread");
+        let b = spawn_kernel(append_b, "append-b").expect("a thread");
+        assert_eq!(join(a), ExitStatus::Exited(0));
+        assert_eq!(join(b), ExitStatus::Exited(0));
         time::on_tick(tick);
         assert_eq!(LOG.lock().as_slice(), b"ABABABAB");
     });
@@ -446,12 +468,12 @@ mod tests {
         COUNT.store(0, Ordering::Relaxed);
         // `hog` is queued first and never yields: `counter` (and this thread, to set STOP) only
         // run if the timer preempts it.
-        let h = spawn_kernel(hog, "hog");
-        let c = spawn_kernel(counter, "counter");
-        assert_eq!(join(c), 0);
+        let h = spawn_kernel(hog, "hog").expect("a thread");
+        let c = spawn_kernel(counter, "counter").expect("a thread");
+        assert_eq!(join(c), ExitStatus::Exited(0));
         assert_eq!(COUNT.load(Ordering::Relaxed), 1000);
         STOP.store(true, Ordering::Relaxed);
-        assert_eq!(join(h), 0);
+        assert_eq!(join(h), ExitStatus::Exited(0));
     });
 
     fn exit_42() {
@@ -459,18 +481,20 @@ mod tests {
     }
 
     ktest!(join_returns_exit_code, {
-        let t = spawn_kernel(exit_42, "exit-42");
-        assert_eq!(join(t), 42);
+        let t = spawn_kernel(exit_42, "exit-42").expect("a thread");
+        assert_eq!(join(t), ExitStatus::Exited(42));
     });
 
     fn nothing() {}
 
     fn spawn_and_join(n: usize) {
         let before = live_threads();
-        let ids: Vec<ThreadId> = (0..n).map(|_| spawn_kernel(nothing, "nothing")).collect();
+        let ids: Vec<ThreadId> = (0..n)
+            .map(|_| spawn_kernel(nothing, "nothing").expect("a thread"))
+            .collect();
         assert_eq!(live_threads(), before + n);
         for id in ids {
-            assert_eq!(join(id), 0);
+            assert_eq!(join(id), ExitStatus::Exited(0));
         }
         assert_eq!(live_threads(), before);
     }
@@ -495,10 +519,10 @@ mod tests {
         // Both threads hold the log lock (interrupts off) for each line and get preempted
         // between lines; a tick while the lock is held must not deadlock.
         let start = time::nanos_since_boot();
-        let a = spawn_kernel(chatty, "chatty-a");
-        let b = spawn_kernel(chatty, "chatty-b");
-        assert_eq!(join(a), 0);
-        assert_eq!(join(b), 0);
+        let a = spawn_kernel(chatty, "chatty-a").expect("a thread");
+        let b = spawn_kernel(chatty, "chatty-b").expect("a thread");
+        assert_eq!(join(a), ExitStatus::Exited(0));
+        assert_eq!(join(b), ExitStatus::Exited(0));
         let secs = (time::nanos_since_boot() - start) / 1_000_000_000;
         assert!(secs < 30, "logging took {secs} s");
     });
@@ -521,7 +545,7 @@ mod tests {
     ktest!(should_panic(expected = "double fault") kernel_stack_overflow, {
         // Running into the guard page faults (#PF); the CPU cannot push the #PF frame onto the
         // same stack and raises #DF, whose gate switches to IST1, so the handler panics.
-        let t = spawn_kernel(overflow, "overflow");
+        let t = spawn_kernel(overflow, "overflow").expect("a thread");
         join(t);
     });
 }

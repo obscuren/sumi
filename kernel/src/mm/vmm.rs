@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::registers::model_specific::{Efer, EferFlags};
-use x86_64::structures::paging::mapper::{MapToError, UnmapError};
+use x86_64::structures::paging::mapper::{MapToError, UnmapError as MapperUnmapError};
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
 };
@@ -44,6 +44,17 @@ pub enum MapError {
     /// A user address space was asked to map an address at or above `USER_TOP` (the shared
     /// kernel half).
     NotUserAddress,
+    /// The virtual or the physical address is not 4 KiB aligned.
+    Unaligned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmapError {
+    /// Nothing is mapped at the page (or it is part of a huge page, or in the shared kernel
+    /// half of a user address space).
+    NotMapped,
+    /// The address is not 4 KiB aligned.
+    Unaligned,
 }
 
 /// One virtual address space, identified by its PML4 frame.
@@ -89,6 +100,7 @@ fn alloc_table() -> PhysFrame {
 
 /// Builds the kernel address space and switches to it.
 pub fn init() {
+    assert!(KERNEL.get().is_none(), "vmm::init called twice");
     // SAFETY: NX is supported by every CPU we target (QEMU `-cpu max`); enabling it only gives
     // the NO_EXECUTE page bit its meaning and changes no existing mapping.
     unsafe { Efer::update(|f| f.insert(EferFlags::NO_EXECUTE_ENABLE)) };
@@ -179,19 +191,19 @@ impl AddressSpace {
     /// needed and become user accessible when `flags` contains `USER_ACCESSIBLE`.
     ///
     /// In a user address space `virt` must lie below `USER_TOP`, and the frame becomes owned by
-    /// the address space (freed when it is dropped). Panics if `virt` or `phys` is not page
-    /// aligned: never pass an unchecked user-supplied address.
+    /// the address space (freed when it is dropped). Fails with `Unaligned` if `virt` or `phys`
+    /// is not page aligned.
     pub fn map(
         &mut self,
         virt: VirtAddr,
         phys: PhysAddr,
         flags: PageTableFlags,
     ) -> Result<(), MapError> {
+        let page = Page::<Size4KiB>::from_start_address(virt).map_err(|_| MapError::Unaligned)?;
+        let frame = PhysFrame::from_start_address(phys).map_err(|_| MapError::Unaligned)?;
         if self.user && virt.as_u64() >= USER_TOP {
             return Err(MapError::NotUserAddress);
         }
-        let page = Page::<Size4KiB>::from_start_address(virt).expect("vmm: unaligned virt");
-        let frame = PhysFrame::from_start_address(phys).expect("vmm: unaligned phys");
         let parent = PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
             | (flags & PageTableFlags::USER_ACCESSIBLE);
@@ -213,19 +225,23 @@ impl AddressSpace {
     }
 
     /// Removes the 4 KiB mapping at `virt`, flushes its TLB entry and returns the frame it
-    /// mapped (the caller decides whether to free it).
-    pub fn unmap(&mut self, virt: VirtAddr) -> Option<PhysAddr> {
-        let page = Page::<Size4KiB>::from_start_address(virt).expect("vmm: unaligned virt");
+    /// mapped (the caller decides whether to free it). A user address space never unmaps at or
+    /// above `USER_TOP`: that is the shared kernel half.
+    pub fn unmap(&mut self, virt: VirtAddr) -> Result<PhysAddr, UnmapError> {
+        let page = Page::<Size4KiB>::from_start_address(virt).map_err(|_| UnmapError::Unaligned)?;
+        if self.user && virt.as_u64() >= USER_TOP {
+            return Err(UnmapError::NotMapped);
+        }
         match self.mapper().unmap(page) {
             Ok((frame, flush)) => {
                 flush.flush();
-                Some(frame.start_address())
+                Ok(frame.start_address())
             }
             Err(
-                UnmapError::PageNotMapped
-                | UnmapError::ParentEntryHugePage
-                | UnmapError::InvalidFrameAddress(_),
-            ) => None,
+                MapperUnmapError::PageNotMapped
+                | MapperUnmapError::ParentEntryHugePage
+                | MapperUnmapError::InvalidFrameAddress(_),
+            ) => Err(UnmapError::NotMapped),
         }
     }
 
@@ -367,7 +383,7 @@ mod tests {
         let (pa, got) = kernel().lock().translate(va).expect("mapped");
         assert_eq!(pa, frame);
         assert!(got.contains(flags));
-        assert_eq!(kernel().lock().unmap(va), Some(frame));
+        assert_eq!(kernel().lock().unmap(va), Ok(frame));
         assert_eq!(kernel().lock().translate(va), None);
         pmm::free_frame(frame);
     });
@@ -408,6 +424,34 @@ mod tests {
                 .map(|t| t.0),
             Some(frame)
         );
+    });
+
+    ktest!(map_rejects_unaligned, {
+        let mut user = AddressSpace::new_user().expect("a PML4 frame");
+        let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let frame = pmm::alloc_frame().expect("a frame");
+        assert_eq!(
+            user.map(VirtAddr::new(0x40_0001), frame, flags),
+            Err(MapError::Unaligned)
+        );
+        assert_eq!(
+            user.map(VirtAddr::new(0x40_0000), frame + 1u64, flags),
+            Err(MapError::Unaligned)
+        );
+        assert_eq!(
+            user.unmap(VirtAddr::new(0x40_0001)),
+            Err(UnmapError::Unaligned)
+        );
+        assert_eq!(
+            user.unmap(VirtAddr::new(0x40_0000)),
+            Err(UnmapError::NotMapped)
+        );
+        // The kernel half is not a user address space's to unmap.
+        assert_eq!(
+            user.unmap(VirtAddr::new(0xFFFF_8000_0000_0000)),
+            Err(UnmapError::NotMapped)
+        );
+        pmm::free_frame(frame);
     });
 
     ktest!(user_space_shares_kernel_half, {

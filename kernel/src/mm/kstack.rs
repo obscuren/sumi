@@ -46,31 +46,54 @@ fn slot_base(slot: u64) -> u64 {
     WINDOW_BASE + slot * SLOT_SIZE
 }
 
-/// Allocates and maps a kernel stack. Panics if memory runs out.
-pub fn alloc() -> KernelStack {
+/// Allocates and maps a kernel stack. `None` if the window or physical memory ran out; nothing
+/// stays allocated then.
+pub fn alloc() -> Option<KernelStack> {
     let slot = {
         let mut s = SLOTS.lock();
-        s.free.pop().unwrap_or_else(|| {
-            let slot = s.next;
-            s.next += 1;
-            slot
-        })
+        match s.free.pop() {
+            Some(slot) => slot,
+            None if slot_base(s.next) + GUARD_SIZE + STACK_SIZE <= WINDOW_END => {
+                let slot = s.next;
+                s.next += 1;
+                slot
+            }
+            None => return None,
+        }
     };
     let bottom = slot_base(slot) + GUARD_SIZE;
-    assert!(
-        bottom + STACK_SIZE <= WINDOW_END,
-        "kstack: window exhausted"
-    );
     let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-    let mut k = vmm::kernel().lock();
-    for off in (0..STACK_SIZE).step_by(PAGE_SIZE as usize) {
-        let frame = pmm::alloc_frame().expect("kstack: out of frames");
-        k.map(VirtAddr::new(bottom + off), frame, flags)
-            .expect("kstack: mapping failed");
+    let mut mapped = 0;
+    {
+        let mut k = vmm::kernel().lock();
+        for off in (0..STACK_SIZE).step_by(PAGE_SIZE as usize) {
+            let Some(frame) = pmm::alloc_frame() else {
+                break;
+            };
+            if k.map(VirtAddr::new(bottom + off), frame, flags).is_err() {
+                // Out of frames for a page table (the slot's pages are never mapped twice).
+                pmm::free_frame(frame);
+                break;
+            }
+            mapped += PAGE_SIZE;
+        }
+        if mapped < STACK_SIZE {
+            // Roll back: give back the pages mapped so far, then the slot.
+            for off in (0..mapped).step_by(PAGE_SIZE as usize) {
+                let frame = k
+                    .unmap(VirtAddr::new(bottom + off))
+                    .expect("kstack: stack page not mapped");
+                pmm::free_frame(frame);
+            }
+        }
     }
-    KernelStack {
+    if mapped < STACK_SIZE {
+        SLOTS.lock().free.push(slot);
+        return None;
+    }
+    Some(KernelStack {
         top: VirtAddr::new(bottom + STACK_SIZE),
-    }
+    })
 }
 
 /// Unmaps a kernel stack, returns its frames and makes its slot reusable.
@@ -103,9 +126,9 @@ mod tests {
 
     ktest!(kstack_guard_is_unmapped, {
         // Warm up once so the window's intermediate page tables exist and are not counted.
-        free(alloc());
+        free(alloc().expect("a stack"));
         let before = pmm::free_frames();
-        let s = alloc();
+        let s = alloc().expect("a stack");
         let top = s.top();
         let k = vmm::kernel();
         assert!(
@@ -119,8 +142,33 @@ mod tests {
         free(s);
         assert_eq!(pmm::free_frames(), before);
         // The slot is reused.
-        let again = alloc();
+        let again = alloc().expect("a stack");
         assert_eq!(again.top(), top);
         free(again);
+    });
+
+    ktest!(kstack_alloc_reports_exhaustion, {
+        use alloc::vec::Vec;
+        // Exhausts physical memory once, so that the page tables of every slot used exist (they
+        // are never freed), and frees everything again.
+        fn exhaust() -> usize {
+            let mut stacks = Vec::new();
+            while let Some(s) = alloc() {
+                stacks.push(s);
+            }
+            let n = stacks.len();
+            assert!(n > 0, "no stack could be allocated");
+            assert!(alloc().is_none(), "a failed alloc must keep failing");
+            for s in stacks {
+                free(s);
+            }
+            n
+        }
+        let first = exhaust();
+        let before = pmm::free_frames();
+        assert_eq!(exhaust(), first, "a failed alloc leaked a slot");
+        assert_eq!(pmm::free_frames(), before);
+        // Everything works again.
+        free(alloc().expect("a stack after exhaustion"));
     });
 }

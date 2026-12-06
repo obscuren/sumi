@@ -23,7 +23,6 @@
 use core::arch::naked_asm;
 use core::mem::offset_of;
 
-use sumi_abi::Error;
 use sumi_elf::USER_TOP;
 use x86_64::VirtAddr;
 use x86_64::instructions::interrupts;
@@ -32,8 +31,6 @@ use x86_64::registers::rflags::RFlags;
 
 use super::gdt;
 use super::percpu::{KERNEL_RSP_OFFSET, USER_RSP_SCRATCH_OFFSET};
-use crate::klog::kwarn;
-use crate::sched;
 
 /// The user registers saved by [`syscall_entry`] on the kernel stack, lowest address first.
 #[repr(C)]
@@ -155,12 +152,9 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) -> i64 {
 fn run(frame: &SyscallFrame) -> i64 {
     if frame.rip >= USER_TOP {
         // `syscall` was the last instruction below USER_TOP: the return address is not
-        // canonical, so the thread cannot be resumed.
-        kwarn!(
-            "syscall: return address {:#x} is not a user address; killing the thread",
-            frame.rip
-        );
-        sched::exit(Error::Fault as i64);
+        // canonical, so the thread cannot be resumed. `sysret` would have raised #GP (vector
+        // 13) in ring 0 on that address, so the kill is recorded as a #GP.
+        super::trap::kill_current_user_thread(13, frame.rip, None);
     }
     let args = [
         frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,

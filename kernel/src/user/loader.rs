@@ -37,11 +37,11 @@ pub enum LoadError {
 
 /// Loads `elf` into a new process called `name` and starts its first thread, which enters
 /// ring 3 at the ELF entry point. Returns the thread's id (to `sched::join`). On error nothing
-/// is left allocated.
+/// is left allocated; no memory for the thread's kernel stack is `OutOfMemory` too.
 pub fn spawn_user(elf: &[u8], name: &'static str) -> Result<ThreadId, LoadError> {
     let (space, entry) = load(elf)?;
     let process = Arc::new(Process { name, space });
-    Ok(sched::spawn_user(process, entry, USER_STACK_TOP))
+    sched::spawn_user(process, entry, USER_STACK_TOP).ok_or(LoadError::OutOfMemory)
 }
 
 /// Builds the address space for `elf` (segments and stack) without starting anything. Returns
@@ -138,7 +138,7 @@ mod tests {
     use super::*;
     use crate::klog;
     use crate::ktest::ktest;
-    use crate::sched;
+    use crate::sched::{self, ExitStatus};
     use crate::user::{INIT_ELF, TEST_BAD_PTR_ELF};
 
     ktest!(init_runs_and_exits, {
@@ -147,7 +147,7 @@ mod tests {
             let id = spawn_user(INIT_ELF, "init").expect("init loads");
             code = Some(sched::join(id));
         });
-        assert_eq!(code, Some(0));
+        assert_eq!(code, Some(ExitStatus::Exited(0)));
         assert!(
             log.contains("init hello from userspace\n"),
             "captured log:\n{log}"
@@ -157,9 +157,15 @@ mod tests {
     ktest!(user_process_frees_its_memory, {
         // Warm up: the first run may allocate page tables for kernel windows (kernel stacks)
         // that stay.
-        assert_eq!(sched::join(spawn_user(INIT_ELF, "init").expect("loads")), 0);
+        assert_eq!(
+            sched::join(spawn_user(INIT_ELF, "init").expect("loads")),
+            ExitStatus::Exited(0)
+        );
         let before = pmm::free_frames();
-        assert_eq!(sched::join(spawn_user(INIT_ELF, "init").expect("loads")), 0);
+        assert_eq!(
+            sched::join(spawn_user(INIT_ELF, "init").expect("loads")),
+            ExitStatus::Exited(0)
+        );
         assert_eq!(pmm::free_frames(), before);
     });
 

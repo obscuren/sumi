@@ -21,8 +21,8 @@
 //!
 //! An exception raised in ring 3 (other than NMI, #DF and #MC, which are not caused by the
 //! code they interrupt) ends only the faulting thread: it is logged as `<process>: killed by
-//! <exception> at <rip>` (plus CR2 for #PF) and the thread exits with code
-//! `USER_EXCEPTION_EXIT - vector`. Every other exception but #BP is a kernel bug and panics.
+//! <exception> at <rip>` (plus CR2 for #PF) and the thread ends with
+//! `ExitStatus::Killed { vector }`. Every other exception but #BP is a kernel bug and panics.
 //! A kernel #BP is reported on serial (never through the log lock) and execution continues.
 
 use core::fmt;
@@ -257,9 +257,6 @@ fn exception(frame: &mut TrapFrame) {
     }
 }
 
-/// Exit code of a user thread killed by exception `vector`: `USER_EXCEPTION_EXIT - vector`.
-const USER_EXCEPTION_EXIT: i64 = -128;
-
 /// Ends the running user thread, which raised the exception in `frame` in ring 3.
 ///
 /// This exits from trap context in the same state as the `exit` system call does from
@@ -268,13 +265,18 @@ const USER_EXCEPTION_EXIT: i64 = -128;
 /// data point at. The trap frame left on that stack is never returned through; the stack is
 /// freed when the thread is reaped. Ring 3 holds no kernel locks, so logging is safe here.
 fn kill_user_thread(frame: &TrapFrame, cr2: Option<u64>) -> ! {
-    let (mnemonic, name) = EXCEPTIONS[frame.vector as usize];
+    kill_current_user_thread(frame.vector as u32, frame.rip, cr2)
+}
+
+/// Logs `<process>: killed by <exception> at <rip>` (plus CR2 for #PF) and ends the running user
+/// thread with `Killed { vector }`. The state requirements are those of [`kill_user_thread`].
+pub(super) fn kill_current_user_thread(vector: u32, rip: u64, cr2: Option<u64>) -> ! {
+    let (mnemonic, name) = EXCEPTIONS[vector as usize];
     // `exit` never returns, so no `Arc<Process>` may be live across it (it would never be
     // dropped, leaking the address space): take the name and drop the reference here.
     let process = sched::current_process()
         .map(|p| p.name)
         .expect("ring-3 exception in a kernel thread");
-    let rip = frame.rip;
     match cr2 {
         Some(cr2) => kwarn!(
             tag: "user",
@@ -282,7 +284,7 @@ fn kill_user_thread(frame: &TrapFrame, cr2: Option<u64>) -> ! {
         ),
         None => kwarn!(tag: "user", "{process}: killed by {mnemonic} {name} at {rip:#x}"),
     }
-    sched::exit(USER_EXCEPTION_EXIT - frame.vector as i64)
+    sched::kill(vector)
 }
 
 impl fmt::Display for TrapFrame {

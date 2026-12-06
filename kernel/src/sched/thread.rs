@@ -17,8 +17,18 @@ pub enum ThreadState {
     Running,
     /// Waiting to be woken (e.g. in `join`).
     Blocked,
-    /// Finished with this exit code and off its stack; waiting to be reaped by `join`.
+    /// Finished with this status and off its stack; waiting to be reaped by `join`.
+    Exited(ExitStatus),
+}
+
+/// How a thread ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExitStatus {
+    /// It called `exit` with this code.
     Exited(i64),
+    /// The kernel killed it for exception `vector` (a user exception, or the fault `sysret`
+    /// would have raised).
+    Killed { vector: u32 },
 }
 
 /// Ids start at 1; 0 means "no thread" in per-CPU fields.
@@ -42,12 +52,16 @@ pub struct Thread {
 
 impl Thread {
     /// A new, Ready thread with its own guarded kernel stack; its first switch-in enters
-    /// `start(arg)`.
-    pub fn new(name: &'static str, start: extern "C" fn(usize) -> !, arg: usize) -> Box<Thread> {
-        let kstack = kstack::alloc();
+    /// `start(arg)`. `None` if there is no memory for the kernel stack.
+    pub fn new(
+        name: &'static str,
+        start: extern "C" fn(usize) -> !,
+        arg: usize,
+    ) -> Option<Box<Thread>> {
+        let kstack = kstack::alloc()?;
         // SAFETY: the stack was just allocated and mapped, and nothing else uses it.
         let saved_rsp = unsafe { context::init_stack(kstack.top(), start, arg) };
-        Box::new(Thread {
+        Some(Box::new(Thread {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             name,
             state: ThreadState::Ready,
@@ -55,7 +69,7 @@ impl Thread {
             joiner: None,
             process: None,
             kstack,
-        })
+        }))
     }
 
     pub fn kstack_top(&self) -> u64 {

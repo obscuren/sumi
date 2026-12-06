@@ -65,7 +65,7 @@ fn kmain_thread() {
     {
         let init = user::loader::spawn_user(user::INIT_ELF, "init")
             .unwrap_or_else(|e| panic!("init: cannot load: {e:?}"));
-        let code = sched::join(init);
-        kinfo!(tag: "kmain", "init: exited with {code}");
+        let status = sched::join(init);
+        kinfo!(tag: "kmain", "init: ended with {status:?}");
     }
 }

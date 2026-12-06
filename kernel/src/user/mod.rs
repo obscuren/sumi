@@ -39,6 +39,7 @@ mod tests {
     use crate::boot;
     use crate::ktest::ktest;
     use crate::mm::pmm;
+    use crate::sched::ExitStatus::{Exited, Killed};
     use crate::user::loader::spawn_user;
     use crate::user::syscalls::SYS_TEST_IRQ_ENABLED;
     use crate::{sched, time};
@@ -173,6 +174,13 @@ mod tests {
         "   syscall",
         "   ud2",
         "sumi_user_rflags_end:",
+        // Exits with -142.
+        "sumi_user_exit_neg:",
+        "   mov eax, {exit}",
+        "   mov rdi, -142",
+        "   syscall",
+        "   ud2",
+        "sumi_user_exit_neg_end:",
         // Exceptions in ring 3: #UD and, for a privileged instruction, #GP.
         "sumi_user_ud2:",
         "   ud2",
@@ -256,6 +264,8 @@ mod tests {
         static sumi_user_write_end: u8;
         static sumi_user_rflags: u8;
         static sumi_user_rflags_end: u8;
+        static sumi_user_exit_neg: u8;
+        static sumi_user_exit_neg_end: u8;
         static sumi_user_ud2: u8;
         static sumi_user_ud2_end: u8;
         static sumi_user_hlt: u8;
@@ -310,7 +320,10 @@ mod tests {
             name: "asm-test",
             space,
         });
-        (sched::spawn_user(process, CODE, STACK_TOP), flag)
+        (
+            sched::spawn_user(process, CODE, STACK_TOP).expect("a thread"),
+            flag,
+        )
     }
 
     ktest!(user_thread_is_preempted_and_resumed, {
@@ -326,7 +339,7 @@ mod tests {
         }
         // SAFETY: the flag frame is mapped in the spinner's space, which it only reads.
         unsafe { ((boot::hhdm_offset() + flag.as_u64()) as *mut u8).write_volatile(1) };
-        assert_eq!(sched::join(id), 7);
+        assert_eq!(sched::join(id), Exited(7));
     });
 
     ktest!(user_null_deref_is_killed, {
@@ -335,7 +348,7 @@ mod tests {
             let id = spawn_user(TEST_FAULT_NULL_ELF, "fault_null").expect("fault_null loads");
             code = Some(sched::join(id));
         });
-        assert_eq!(code, Some(-128 - 14), "exit code -128 - #PF");
+        assert_eq!(code, Some(Killed { vector: 14 }), "killed by #PF");
         assert!(
             log.contains("fault_null: killed by #PF page fault at 0x4")
                 && log.contains(", cr2 0x0\n"),
@@ -343,15 +356,15 @@ mod tests {
         );
         // The kernel is still in a consistent state: a new process runs to completion.
         let init = spawn_user(INIT_ELF, "init").expect("init loads");
-        assert_eq!(sched::join(init), 0);
+        assert_eq!(sched::join(init), Exited(0));
     });
 
     ktest!(killed_process_frees_its_memory, {
         // Warm up (see `loader::tests::user_process_frees_its_memory`).
         let fault_null = || sched::join(spawn_user(TEST_FAULT_NULL_ELF, "fault_null").unwrap());
-        assert_eq!(fault_null(), -128 - 14);
+        assert_eq!(fault_null(), Killed { vector: 14 });
         let before = pmm::free_frames();
-        assert_eq!(fault_null(), -128 - 14);
+        assert_eq!(fault_null(), Killed { vector: 14 });
         assert_eq!(pmm::free_frames(), before);
     });
 
@@ -377,9 +390,13 @@ mod tests {
             codes = Some([a, b, c, d].map(sched::join));
             // SAFETY: the flag frame is mapped in the spinner's space, which it only reads.
             unsafe { ((boot::hhdm_offset() + flag.as_u64()) as *mut u8).write_volatile(1) };
-            assert_eq!(sched::join(spinner), 7);
+            assert_eq!(sched::join(spinner), Exited(7));
         });
-        assert_eq!(codes, Some([-128 - 6, -128 - 13, -128, -128 - 13]));
+        assert_eq!(
+            codes,
+            Some([6, 13, 0, 13].map(|vector| Killed { vector })),
+            "#UD, #GP, #DE, #GP"
+        );
         assert_eq!(
             log,
             "user asm-test: killed by #UD invalid opcode at 0x400000\n\
@@ -389,11 +406,23 @@ mod tests {
         );
     });
 
+    ktest!(exit_and_kill_are_distinguishable, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_exit_neg,
+            &raw const sumi_user_exit_neg_end,
+        );
+        let (id, _) = spawn_code(code, &[]);
+        assert_eq!(sched::join(id), Exited(-142));
+        let id = spawn_user(TEST_FAULT_NULL_ELF, "fault_null").expect("fault_null loads");
+        assert_eq!(sched::join(id), Killed { vector: 14 });
+    });
+
     ktest!(hostile_pointers_rejected, {
         let id = spawn_user(TEST_BAD_PTR_ELF, "bad_ptr").expect("bad_ptr loads");
         assert_eq!(
             sched::join(id),
-            0,
+            Exited(0),
             "bitmask of the cases not rejected with Fault"
         );
     });
@@ -406,7 +435,11 @@ mod tests {
             let (id, _) = spawn_code(code, b"abi ok");
             exit = Some(sched::join(id));
         });
-        assert_eq!(exit, Some(0), "exit code = number of the failed check");
+        assert_eq!(
+            exit,
+            Some(Exited(0)),
+            "exit code = number of the failed check"
+        );
         assert_eq!(log, "asm-test abi ok\n");
     });
 
@@ -421,7 +454,7 @@ mod tests {
             let (id, _) = spawn_code(code, &data);
             exit = Some(sched::join(id));
         });
-        assert_eq!(exit, Some(text.len() as i64));
+        assert_eq!(exit, Some(Exited(text.len() as i64)));
         assert_eq!(log, "asm-test x\\x0akmain fake\\x1b[2J\n");
     });
 
@@ -431,7 +464,7 @@ mod tests {
         let (id, _) = spawn_code(code, &[]);
         assert_eq!(
             sched::join(id),
-            1,
+            Exited(1),
             "interrupts enabled in the system call body"
         );
     });
@@ -452,7 +485,9 @@ mod tests {
         }
         // SAFETY: the flag frame is mapped in the program's space, which it only reads.
         unsafe { ((boot::hhdm_offset() + flag.as_u64()) as *mut u8).write_volatile(1) };
-        let writes = sched::join(id);
+        let Exited(writes) = sched::join(id) else {
+            panic!("the writer was killed");
+        };
         let elapsed_ms = (time::nanos_since_boot() - start) / 1_000_000;
         let ticks = time::ticks() - ticks_before;
         assert!(
@@ -470,6 +505,10 @@ mod tests {
         // SAFETY: taking the addresses of linker symbols.
         let code = bytes(&raw const sumi_user_rflags, &raw const sumi_user_rflags_end);
         let (id, _) = spawn_code(code, &[]);
-        assert_eq!(sched::join(id), 0, "RFLAGS bits left wrong by sysretq");
+        assert_eq!(
+            sched::join(id),
+            Exited(0),
+            "RFLAGS bits left wrong by sysretq"
+        );
     });
 }
