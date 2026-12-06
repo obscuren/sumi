@@ -1,0 +1,9 @@
+[package]
+name = "sumi-fbcon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sumi-style = { path = "../sumi-style" }
+sumi-font = { path = "../sumi-font" }
