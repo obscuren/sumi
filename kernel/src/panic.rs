@@ -69,9 +69,9 @@ mod tests {
         panic!("handler ran with interrupts {InterruptState}");
     }
 
-    // The panic message is formatted by the handler as it prints it, so the expected text
-    // proves the handler printed with interrupts disabled: the timer could no longer preempt
-    // the panicking thread.
+    // The message is formatted lazily, each time it is printed or matched, so the expected
+    // text proves interrupts are off by the time the harness checks the panic: the timer can
+    // no longer preempt the panicking thread before it exits QEMU.
     ktest!(should_panic(expected = "handler ran with interrupts off") panic_disables_interrupts, {
         let t = sched::spawn_kernel(panic_with_interrupts_on, "panicker");
         sched::join(t);
