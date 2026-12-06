@@ -11,10 +11,11 @@ mod ktest;
 mod mm;
 mod panic;
 mod qemu;
+mod sched;
 mod sync;
 mod time;
 
-use arch::x86_64::{apic, gdt, idt, serial};
+use arch::x86_64::{apic, gdt, idt, percpu, serial};
 use klog::kinfo;
 
 /// Kernel entry point, called by Limine on the bootstrap CPU.
@@ -45,19 +46,16 @@ pub extern "C" fn kmain() -> ! {
     mm::pmm::init();
     mm::vmm::init();
     mm::heap::init();
+    percpu::init_bsp();
     apic::init();
     x86_64::instructions::interrupts::enable();
     kinfo!(tag: "apic", "timer {} Hz", apic::TIMER_HZ);
-    #[cfg(feature = "ktest")]
-    ktest::run(boot::cmdline());
-    #[cfg(not(feature = "ktest"))]
-    halt_forever()
+    sched::init(kmain_thread)
 }
 
-/// Idles with interrupts enabled; the timer wakes the CPU every tick.
-#[cfg(not(feature = "ktest"))]
-fn halt_forever() -> ! {
-    loop {
-        x86_64::instructions::hlt();
-    }
+/// The rest of the boot flow, as the first kernel thread (on a guarded kernel stack). When it
+/// returns, only the idle thread is left.
+fn kmain_thread() {
+    #[cfg(feature = "ktest")]
+    ktest::run(boot::cmdline());
 }

@@ -17,9 +17,17 @@ const GUARD_SIZE: u64 = PAGE_SIZE;
 pub const STACK_SIZE: u64 = 64 << 10;
 const SLOT_SIZE: u64 = GUARD_SIZE + STACK_SIZE;
 
-/// A mapped kernel stack; `top` is the initial stack pointer (stacks grow down).
+/// A mapped kernel stack. Only [`alloc`] creates one, so [`free`] can never be handed a forged
+/// stack (e.g. the one a thread is running on).
 pub struct KernelStack {
-    pub top: VirtAddr,
+    top: VirtAddr,
+}
+
+impl KernelStack {
+    /// The initial stack pointer (stacks grow down).
+    pub fn top(&self) -> VirtAddr {
+        self.top
+    }
 }
 
 struct Slots {
@@ -39,7 +47,6 @@ fn slot_base(slot: u64) -> u64 {
 }
 
 /// Allocates and maps a kernel stack. Panics if memory runs out.
-#[allow(dead_code)] // first used by threads (Task 10)
 pub fn alloc() -> KernelStack {
     let slot = {
         let mut s = SLOTS.lock();
@@ -67,7 +74,6 @@ pub fn alloc() -> KernelStack {
 }
 
 /// Unmaps a kernel stack, returns its frames and makes its slot reusable.
-#[allow(dead_code)] // first used by threads (Task 10)
 pub fn free(stack: KernelStack) {
     let top = stack.top.as_u64();
     assert!(
@@ -100,7 +106,7 @@ mod tests {
         free(alloc());
         let before = pmm::free_frames();
         let s = alloc();
-        let top = s.top;
+        let top = s.top();
         let k = vmm::kernel();
         assert!(
             k.lock().translate(top - STACK_SIZE - 1).is_none(),
@@ -114,7 +120,7 @@ mod tests {
         assert_eq!(pmm::free_frames(), before);
         // The slot is reused.
         let again = alloc();
-        assert_eq!(again.top, top);
+        assert_eq!(again.top(), top);
         free(again);
     });
 }

@@ -43,13 +43,13 @@ pub fn nanos_since_boot() -> u64 {
 }
 
 /// Timer interrupts since the APIC timer started.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
 /// Installs the (single) hook run on every timer tick, in interrupt context after EOI.
-/// Replaces any earlier hook.
-#[allow(dead_code)] // first used by the scheduler (Task 10)
+/// Replaces any earlier hook. The hook runs with interrupts disabled and may context-switch.
 pub fn on_tick(f: fn()) {
     TICK_HOOK.store(f as usize, Ordering::Release);
 }

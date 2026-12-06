@@ -1,5 +1,6 @@
 //! Interrupt-safe spin lock.
 
+use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 
@@ -12,9 +13,13 @@ pub struct IrqSpinLock<T> {
 }
 
 /// Guard returned by [`IrqSpinLock::lock`]; restores the previous interrupt state on drop.
+///
+/// Not `Send`: the interrupt state it restores belongs to the CPU that took the lock, so the
+/// guard must be dropped on that CPU.
 pub struct IrqSpinGuard<'a, T> {
     guard: ManuallyDrop<spin::MutexGuard<'a, T>>,
     was_enabled: bool,
+    _not_send: PhantomData<*mut ()>,
 }
 
 impl<T> IrqSpinLock<T> {
@@ -30,6 +35,7 @@ impl<T> IrqSpinLock<T> {
         IrqSpinGuard {
             guard: ManuallyDrop::new(self.inner.lock()),
             was_enabled,
+            _not_send: PhantomData,
         }
     }
 
@@ -41,6 +47,7 @@ impl<T> IrqSpinLock<T> {
             Some(g) => Some(IrqSpinGuard {
                 guard: ManuallyDrop::new(g),
                 was_enabled,
+                _not_send: PhantomData,
             }),
             None => {
                 if was_enabled {

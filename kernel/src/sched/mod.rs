@@ -1,0 +1,483 @@
+//! Kernel threads and the preemptive round-robin scheduler.
+//!
+//! Every thread has its own guarded kernel stack (`mm::kstack`). Threads live in one table
+//! ([`THREADS`]); each CPU has a [`RunQueue`] of ready threads in its `PerCpu`, plus an idle
+//! thread that is never queued. A thread runs until it yields, blocks, exits or uses up its
+//! time slice of [`SLICE_TICKS`] timer ticks.
+//!
+//! # Switching
+//!
+//! All switching goes through [`schedule`], always with interrupts disabled. It picks the next
+//! thread and updates the bookkeeping under the locks, *releases them*, and only then calls
+//! `context::switch` — no lock is ever held across a switch. Interrupts stay disabled from the
+//! decision until the switch completes, so on a single CPU nothing can observe the gap. (SMP,
+//! phase 5, must additionally keep a thread that is still switching out from being picked up
+//! by another CPU.)
+//!
+//! Preemption happens *inside* the timer interrupt: the tick hook runs on the interrupted
+//! thread's kernel stack with IF clear and calls `schedule`. The preempted thread later resumes
+//! there, returns through the interrupt handler and `iretq` restores its interrupt flag. A
+//! thread that switched away in `yield_now`/`join` resumes in `schedule` and restores IF itself.
+//! A new thread's first switch "returns" into `context`'s trampoline, which calls
+//! [`thread_start`].
+//!
+//! After every switch the incoming thread runs [`finish_switch`] (at the end of `schedule`, or
+//! first thing in `thread_start`). If the outgoing thread was exiting, only then is it marked
+//! `Exited` and its joiner woken: from that point nothing runs on its stack any more, so the
+//! reaper in [`join`] may free it.
+//!
+//! # Locks
+//!
+//! Order: [`THREADS`] before a CPU's `run_queue`. Both are `IrqSpinLock`s, so a timer tick can
+//! never interrupt a holder (on the same CPU) and deadlock against it.
+
+mod thread;
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use core::sync::atomic::Ordering;
+
+use x86_64::instructions::interrupts;
+
+use crate::arch::x86_64::apic::TIMER_HZ;
+use crate::arch::x86_64::percpu::{self, PerCpu};
+use crate::arch::x86_64::{context, gdt};
+use crate::klog::kinfo;
+use crate::mm::kstack;
+use crate::sync::IrqSpinLock;
+use crate::time;
+use thread::Thread;
+pub use thread::{ThreadId, ThreadState};
+
+/// Time slice in timer ticks (8 ms at 250 Hz).
+pub const SLICE_TICKS: u32 = 2;
+
+/// Every thread that has not been reaped, by id. Boxed so a thread's `saved_rsp` stays put
+/// while `context::switch` writes it outside the lock.
+static THREADS: IrqSpinLock<BTreeMap<ThreadId, Box<Thread>>> = IrqSpinLock::new(BTreeMap::new());
+
+/// Per-CPU scheduler state (lives in `PerCpu::run_queue`).
+pub struct RunQueue {
+    /// Ready threads, run in FIFO order.
+    ready: VecDeque<ThreadId>,
+    /// This CPU's idle thread (0 before `init`).
+    idle: ThreadId,
+    /// Ticks the running thread has used of its slice.
+    slice_ticks: u32,
+    /// Set by an exiting thread's last `schedule`; consumed by `finish_switch` on the next one.
+    exited: Option<(ThreadId, i64)>,
+}
+
+impl RunQueue {
+    pub const fn new() -> Self {
+        RunQueue {
+            ready: VecDeque::new(),
+            idle: 0,
+            slice_ticks: 0,
+            exited: None,
+        }
+    }
+}
+
+/// Why the running thread gives up the CPU.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Switch {
+    /// Yield or preemption: stays Ready and goes to the back of the queue (unless nothing else
+    /// is ready, in which case it keeps running).
+    Yield,
+    /// The caller already marked itself Blocked; someone else will wake it.
+    Block,
+    Exit(i64),
+}
+
+/// Disables interrupts until dropped, then restores the previous state. May be held across a
+/// switch: it lives on the thread's own stack.
+struct IrqOff {
+    was_enabled: bool,
+}
+
+impl IrqOff {
+    fn new() -> Self {
+        let was_enabled = interrupts::are_enabled();
+        interrupts::disable();
+        IrqOff { was_enabled }
+    }
+}
+
+impl Drop for IrqOff {
+    fn drop(&mut self) {
+        if self.was_enabled {
+            interrupts::enable();
+        }
+    }
+}
+
+fn thread_mut(threads: &mut BTreeMap<ThreadId, Box<Thread>>, id: ThreadId) -> &mut Thread {
+    threads
+        .get_mut(&id)
+        .unwrap_or_else(|| panic!("sched: no thread {id}"))
+}
+
+/// Makes the boot flow's continuation (`main`) the first thread, starts the idle thread and
+/// preemption, and switches to `main`. The boot stack is abandoned. Call once, after
+/// `percpu::init_bsp` and `apic::init`.
+pub fn init(main: fn()) -> ! {
+    interrupts::disable();
+    let cpu = percpu::current();
+    let idle = Thread::new("idle", thread_start, idle_loop as fn() as usize);
+    let mut first = Thread::new("kmain", thread_start, main as usize);
+    first.state = ThreadState::Running;
+    let (top, rsp) = (first.kstack_top(), first.saved_rsp);
+    {
+        let mut rq = cpu.run_queue.lock();
+        assert_eq!(rq.idle, 0, "sched::init called twice");
+        rq.idle = idle.id;
+    }
+    cpu.current.store(first.id, Ordering::Relaxed);
+    {
+        let mut threads = THREADS.lock();
+        threads.insert(idle.id, idle);
+        threads.insert(first.id, first);
+    }
+    gdt::set_kernel_stack(top);
+    cpu.set_kernel_rsp(top);
+    time::on_tick(tick);
+    kinfo!(tag: "sched", "preemptive, {} ms slice", SLICE_TICKS * 1000 / TIMER_HZ);
+    let mut boot_rsp = 0u64;
+    // SAFETY: interrupts are disabled; `rsp` was built by `init_stack` on a freshly allocated
+    // stack; `boot_rsp` is a valid slot for the (never used) boot context.
+    unsafe { context::switch(&mut boot_rsp, rsp) };
+    unreachable!("the boot context is never resumed")
+}
+
+/// Entry of every thread, reached through `context`'s trampoline on its first switch-in (with
+/// interrupts disabled). `entry` is the thread's `fn()`.
+extern "C" fn thread_start(entry: usize) -> ! {
+    finish_switch();
+    // SAFETY: every `Thread::new` caller in this module passes a `fn()` cast to `usize`.
+    let entry = unsafe { core::mem::transmute::<usize, fn()>(entry) };
+    interrupts::enable();
+    entry();
+    exit(0)
+}
+
+/// The idle thread: runs whenever nothing else is ready. Never queued, never exits.
+fn idle_loop() {
+    loop {
+        interrupts::disable();
+        let has_work = !percpu::current().run_queue.lock().ready.is_empty();
+        if has_work {
+            schedule(Switch::Yield);
+        } else {
+            // `sti; hlt`: `sti` takes effect after the next instruction, so no interrupt (and no
+            // wake-up it causes) can slip in between the check above and `hlt`.
+            interrupts::enable_and_hlt();
+        }
+    }
+}
+
+/// The timer tick hook (interrupt context, IF clear): preempts the running thread once its
+/// slice is used up.
+fn tick() {
+    let cpu = percpu::current();
+    let expired = {
+        let mut rq = cpu.run_queue.lock();
+        // The idle thread is not preempted: it checks the queue after every interrupt itself.
+        if cpu.current_thread() == rq.idle {
+            false
+        } else {
+            rq.slice_ticks += 1;
+            rq.slice_ticks >= SLICE_TICKS
+        }
+    };
+    if expired {
+        schedule(Switch::Yield);
+    }
+}
+
+/// Switches to the next ready thread (or the idle thread). Interrupts must be disabled. Returns
+/// when the calling thread is switched back in (never, for `Switch::Exit`).
+fn schedule(why: Switch) {
+    debug_assert!(
+        !interrupts::are_enabled(),
+        "schedule with interrupts enabled"
+    );
+    let cpu = percpu::current();
+    let cur = cpu.current_thread();
+    let (old_rsp, new_rsp) = {
+        let mut threads = THREADS.lock();
+        let mut rq = cpu.run_queue.lock();
+        rq.slice_ticks = 0;
+        let next = match rq.ready.pop_front() {
+            Some(next) => next,
+            None if why == Switch::Yield => return,
+            None => rq.idle,
+        };
+        match why {
+            Switch::Yield => {
+                thread_mut(&mut threads, cur).state = ThreadState::Ready;
+                if cur != rq.idle {
+                    rq.ready.push_back(cur);
+                }
+            }
+            Switch::Block => {
+                debug_assert_eq!(thread_mut(&mut threads, cur).state, ThreadState::Blocked)
+            }
+            Switch::Exit(code) => {
+                assert!(rq.exited.is_none(), "sched: previous exit not finished");
+                rq.exited = Some((cur, code));
+            }
+        }
+        drop(rq);
+        let n = thread_mut(&mut threads, next);
+        n.state = ThreadState::Running;
+        let (top, new_rsp) = (n.kstack_top(), n.saved_rsp);
+        cpu.current.store(next, Ordering::Relaxed);
+        gdt::set_kernel_stack(top);
+        cpu.set_kernel_rsp(top);
+        (&raw mut thread_mut(&mut threads, cur).saved_rsp, new_rsp)
+        // Both locks are released here, before the switch.
+    };
+    // SAFETY: interrupts are disabled. `old_rsp` points into the current thread's boxed
+    // `Thread`, which cannot be reaped while it runs (it is not `Exited` until `finish_switch`
+    // on the next thread). `new_rsp` was saved by `switch` or built by `init_stack` on the next
+    // thread's stack, which stays mapped until that thread is reaped.
+    unsafe { context::switch(old_rsp, new_rsp) };
+    finish_switch();
+}
+
+/// Runs on the incoming thread right after every switch (interrupts disabled). Completes the
+/// exit of the outgoing thread, if it exited: it is now off its stack, so it becomes `Exited`
+/// and its joiner is woken.
+fn finish_switch() {
+    let cpu = percpu::current();
+    let exited = cpu.run_queue.lock().exited.take();
+    if let Some((id, code)) = exited {
+        let mut threads = THREADS.lock();
+        let t = thread_mut(&mut threads, id);
+        t.state = ThreadState::Exited(code);
+        if let Some(joiner) = t.joiner.take() {
+            wake(&mut threads, cpu, joiner);
+        }
+    }
+}
+
+/// Makes a Blocked thread Ready and queues it on `cpu`.
+fn wake(threads: &mut BTreeMap<ThreadId, Box<Thread>>, cpu: &PerCpu, id: ThreadId) {
+    let t = thread_mut(threads, id);
+    debug_assert_eq!(t.state, ThreadState::Blocked);
+    t.state = ThreadState::Ready;
+    cpu.run_queue.lock().ready.push_back(id);
+}
+
+/// Creates a kernel thread running `entry` and queues it on this CPU. Returning from `entry`
+/// is `exit(0)`. The thread stays in the table until someone [`join`]s it.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests; userspace from Task 12
+pub fn spawn_kernel(entry: fn(), name: &'static str) -> ThreadId {
+    let t = Thread::new(name, thread_start, entry as usize);
+    let id = t.id;
+    let cpu = percpu::current();
+    let mut threads = THREADS.lock();
+    threads.insert(id, t);
+    cpu.run_queue.lock().ready.push_back(id);
+    id
+}
+
+/// Gives the CPU to the next ready thread, if any; the caller goes to the back of the queue.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests; the yield syscall (Task 12)
+pub fn yield_now() {
+    let _irq = IrqOff::new();
+    schedule(Switch::Yield);
+}
+
+/// Ends the calling thread with `code`, which its joiner receives.
+pub fn exit(code: i64) -> ! {
+    interrupts::disable();
+    let cpu = percpu::current();
+    assert_ne!(
+        cpu.current_thread(),
+        cpu.run_queue.lock().idle,
+        "the idle thread cannot exit"
+    );
+    schedule(Switch::Exit(code));
+    unreachable!("an exited thread was switched back in")
+}
+
+/// Blocks until thread `id` has exited, reaps it (freeing its kernel stack) and returns its exit
+/// code. A thread can be joined once, by one thread.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests; userspace from Task 12
+pub fn join(id: ThreadId) -> i64 {
+    loop {
+        let irq = IrqOff::new();
+        let cpu = percpu::current();
+        let me = cpu.current_thread();
+        assert_ne!(id, me, "join: a thread cannot join itself");
+        assert_ne!(
+            id,
+            cpu.run_queue.lock().idle,
+            "join: the idle thread never exits"
+        );
+        let mut threads = THREADS.lock();
+        let target = thread_mut(&mut threads, id);
+        if let ThreadState::Exited(code) = target.state {
+            let reaped = threads.remove(&id).expect("join: thread vanished");
+            drop(threads);
+            drop(irq);
+            // It is off its stack for good (see `finish_switch`), so the stack can go.
+            kstack::free(reaped.into_kstack());
+            return code;
+        }
+        match target.joiner {
+            Some(other) if other != me => panic!(
+                "join: thread {id} ({}) is already joined by {other}",
+                target.name
+            ),
+            _ => target.joiner = Some(me),
+        }
+        thread_mut(&mut threads, me).state = ThreadState::Blocked;
+        drop(threads);
+        // Woken by `finish_switch` once the target has exited.
+        schedule(Switch::Block);
+    }
+}
+
+/// Number of threads not yet reaped (including idle threads and exited, unjoined ones).
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
+pub fn live_threads() -> usize {
+    THREADS.lock().len()
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use alloc::vec::Vec;
+    use core::hint::black_box;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use super::*;
+    use crate::klog::kinfo;
+    use crate::ktest::ktest;
+    use crate::sync::IrqSpinLock;
+    use crate::time;
+
+    fn no_tick() {}
+
+    static LOG: IrqSpinLock<Vec<u8>> = IrqSpinLock::new(Vec::new());
+    const ROUNDS: usize = 4;
+
+    fn append_a() {
+        for _ in 0..ROUNDS {
+            LOG.lock().push(b'A');
+            yield_now();
+        }
+    }
+
+    fn append_b() {
+        for _ in 0..ROUNDS {
+            LOG.lock().push(b'B');
+            yield_now();
+        }
+    }
+
+    ktest!(yield_interleaves, {
+        // Timer preemption between an append and the following yield would let the other thread
+        // append twice in a row, so the tick hook is a no-op for this test: only `yield_now`
+        // switches, which makes the order deterministic.
+        time::on_tick(no_tick);
+        LOG.lock().clear();
+        let a = spawn_kernel(append_a, "append-a");
+        let b = spawn_kernel(append_b, "append-b");
+        assert_eq!(join(a), 0);
+        assert_eq!(join(b), 0);
+        time::on_tick(tick);
+        assert_eq!(LOG.lock().as_slice(), b"ABABABAB");
+    });
+
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+
+    fn hog() {
+        while !STOP.load(Ordering::Relaxed) {
+            core::hint::spin_loop();
+        }
+    }
+
+    fn counter() {
+        for _ in 0..1000 {
+            COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    ktest!(preemption_without_yield, {
+        STOP.store(false, Ordering::Relaxed);
+        COUNT.store(0, Ordering::Relaxed);
+        // `hog` is queued first and never yields: `counter` (and this thread, to set STOP) only
+        // run if the timer preempts it.
+        let h = spawn_kernel(hog, "hog");
+        let c = spawn_kernel(counter, "counter");
+        assert_eq!(join(c), 0);
+        assert_eq!(COUNT.load(Ordering::Relaxed), 1000);
+        STOP.store(true, Ordering::Relaxed);
+        assert_eq!(join(h), 0);
+    });
+
+    fn exit_42() {
+        exit(42);
+    }
+
+    ktest!(join_returns_exit_code, {
+        let t = spawn_kernel(exit_42, "exit-42");
+        assert_eq!(join(t), 42);
+    });
+
+    fn nothing() {}
+
+    ktest!(exited_threads_are_reaped, {
+        let before = live_threads();
+        let ids: Vec<ThreadId> = (0..100).map(|_| spawn_kernel(nothing, "nothing")).collect();
+        assert_eq!(live_threads(), before + 100);
+        for id in ids {
+            assert_eq!(join(id), 0);
+        }
+        assert_eq!(live_threads(), before);
+    });
+
+    fn chatty() {
+        for i in 0..200 {
+            kinfo!(tag: "chatty", "line {i}");
+        }
+    }
+
+    ktest!(logging_under_preemption, {
+        // Both threads hold the log lock (interrupts off) for each line and get preempted
+        // between lines; a tick while the lock is held must not deadlock.
+        let start = time::nanos_since_boot();
+        let a = spawn_kernel(chatty, "chatty-a");
+        let b = spawn_kernel(chatty, "chatty-b");
+        assert_eq!(join(a), 0);
+        assert_eq!(join(b), 0);
+        let secs = (time::nanos_since_boot() - start) / 1_000_000_000;
+        assert!(secs < 30, "logging took {secs} s");
+    });
+
+    fn recurse(depth: u64) -> u64 {
+        let mut frame = [0u8; 256];
+        frame[0] = depth as u8;
+        black_box(&mut frame);
+        if black_box(depth) == u64::MAX {
+            return 0;
+        }
+        // Using the result after the call prevents a tail call.
+        recurse(depth + 1) + u64::from(black_box(&frame)[0])
+    }
+
+    fn overflow() {
+        black_box(recurse(0));
+    }
+
+    ktest!(should_panic(expected = "double fault") kernel_stack_overflow, {
+        // Running into the guard page faults (#PF); the CPU cannot push the #PF frame onto the
+        // same stack and raises #DF, whose gate switches to IST1, so the handler panics.
+        let t = spawn_kernel(overflow, "overflow");
+        join(t);
+    });
+}

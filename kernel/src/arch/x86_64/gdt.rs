@@ -114,7 +114,6 @@ pub fn init() {
 }
 
 /// Sets `TSS.rsp0`, the stack the CPU switches to on an interrupt or exception from ring 3.
-#[allow(dead_code)] // used by the scheduler (Task 10)
 pub fn set_kernel_stack(top: u64) {
     // SAFETY: see `impl Sync for Tss`; the field is unaligned (packed TSS), hence
     // `write_unaligned` through a raw pointer, never a reference.

@@ -9,7 +9,7 @@ fn panic(info: &PanicInfo) -> ! {
     serial_println!("PANIC: {info}");
     crate::klog::panic_print(format_args!("PANIC: {info}"));
     #[cfg(feature = "ktest")]
-    crate::ktest::on_panic();
+    crate::ktest::on_panic(info);
     #[cfg(not(feature = "ktest"))]
     loop {
         x86_64::instructions::hlt();
