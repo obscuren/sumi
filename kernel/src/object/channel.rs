@@ -33,7 +33,8 @@
 //! Ends never carry `DUPLICATE`, so each end has exactly one owner at a time: a handle-table
 //! slot, or a message in some end's inbound queue. The second kind is recorded per end, as
 //! "in flight in inbound queue `s` of channel `c`" (`State::owners`), set when a write queues
-//! the end and cleared when a read moves it into a table or the end closes.
+//! the end and cleared when a read moves it into a table (both under [`OWNER_LOCK`]) or when
+//! the end closes (under its channel's lock alone; see [`State::owners`]).
 //!
 //! An end's inbound queue is freed when that end closes, so an end E queued in R's inbound
 //! queue lives as long as R. A write that would make an end (transitively) own itself would
@@ -48,11 +49,13 @@
 //!
 //! # Locks
 //!
-//! Handle table, then [`TRANSFER`], then channel cores, then waiter lists (see `wait`), then
-//! the heap. `TRANSFER` serialises
-//! every change of an end's owner (writes and reads); the walk takes one core lock at a
-//! time. Several core locks are only ever held together under `TRANSFER`; closing an end
-//! takes its own core lock alone, so core locks cannot deadlock.
+//! Handle table, then [`OWNER_LOCK`], then channel cores, then waiter lists (see `wait`), then
+//! the heap. `OWNER_LOCK` serialises every change that puts an end in flight or takes it out
+//! into a table (writes, reads, bootstrap sends), so the cycle check sees a stable chain; the
+//! walk takes one core lock at a time. Several core locks are only ever held together under
+//! `OWNER_LOCK`; closing an end takes its own core lock alone, so core locks cannot deadlock.
+//! All of these turn interrupts off, so no address-space lock is taken under any of them (see
+//! the `space` field of `Process`).
 
 use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
@@ -76,8 +79,10 @@ pub const END_RIGHTS: u32 = rights::READ | rights::WRITE | rights::WAIT | rights
 /// The most owners the cycle check walks above the receiving end; a deeper chain is refused.
 pub const MAX_OWNER_DEPTH: usize = 64;
 
-/// Serialises every change of an end's owner, so the cycle check sees a stable chain.
-static TRANSFER: IrqSpinLock<()> = IrqSpinLock::new(());
+/// Serialises every write, read and bootstrap send that moves channel ends, so the cycle
+/// check sees a stable chain of owners (see the module docs). Named for what it guards, not to
+/// be confused with the `TRANSFER` right.
+static OWNER_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 
 /// What the shared state of a channel costs: the `Core` in its `Arc`.
 const CORE_BYTES: u64 = (size_of::<Core>() + 2 * size_of::<usize>()) as u64;
@@ -102,8 +107,11 @@ struct State {
     /// Whether end `s` is still open.
     open: [bool; 2],
     /// `owners[s]`: where end `s` is in flight, as (channel, side) of the inbound queue that
-    /// holds it, or `None` while a handle table holds it (or it is closed). Changed only
-    /// under [`TRANSFER`].
+    /// holds it, or `None` while a handle table holds it (or it is closed). Set, and cleared by
+    /// a read, only under [`OWNER_LOCK`]. Closing end `s` clears it without that lock: the end
+    /// is then being dropped from wherever it was, so a cycle walk that stops at it (as at any
+    /// end not in flight) misses nothing, since the queue it was in is being freed with
+    /// everything in it.
     owners: [Option<Owner>; 2],
 }
 
@@ -274,7 +282,7 @@ impl End {
             return Err(Error::Invalid);
         }
         let peer = self.peer();
-        let _transfer = TRANSFER.lock();
+        let _owners = OWNER_LOCK.lock();
         for (i, &h) in handles.iter().enumerate() {
             // A clone; the table keeps the object, so dropping it here tears nothing down.
             let (object, _) = table.get(h, rights::TRANSFER)?;
@@ -304,7 +312,7 @@ impl End {
             let moved = table.remove(h).expect("checked above, under the same lock");
             if let Object::Channel(end) = &moved.0 {
                 // Another channel's core (this end and its peer were refused above); nesting
-                // core locks is allowed under TRANSFER.
+                // core locks is allowed under OWNER_LOCK.
                 end.core.state.lock().owners[end.side] = Some((Arc::downgrade(&self.core), peer));
             }
             // Within the room reserved by `Message::new`, so this does not allocate.
@@ -332,7 +340,7 @@ impl End {
         handles_cap: usize,
         check: impl FnOnce(&MsgInfo) -> Result<(), Error>,
     ) -> Result<Received, (Error, Option<MsgInfo>)> {
-        let _transfer = TRANSFER.lock();
+        let _owners = OWNER_LOCK.lock();
         let mut state = self.core.state.lock();
         let peer = self.peer();
         let Some(message) = state.queues[self.side].front() else {
@@ -461,7 +469,7 @@ impl Bootstrap {
     pub fn send(mut self, handles: impl IntoIterator<Item = (Object, u32)>) {
         let reader = &self.reader;
         {
-            let _transfer = TRANSFER.lock();
+            let _owners = OWNER_LOCK.lock();
             let message = self.entry.front_mut().expect("the entry holds the message");
             for (object, rights) in handles {
                 assert!(
@@ -522,7 +530,7 @@ impl EndWatch {
 /// `Invalid` if putting `moving` into inbound queue `side` of `core` would make it own itself:
 /// that queue's end is `moving`, or is in flight (transitively) inside `moving`'s own queue.
 /// Walks at most [`MAX_OWNER_DEPTH`] owners; a longer chain is `Invalid` too. Call under
-/// [`TRANSFER`], with no core lock held.
+/// [`OWNER_LOCK`], with no core lock held.
 fn check_no_cycle(core: &Arc<Core>, side: usize, moving: &End) -> Result<(), Error> {
     let mut at = (core.clone(), side);
     for _ in 0..=MAX_OWNER_DEPTH {

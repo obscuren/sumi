@@ -19,8 +19,7 @@ use crate::sched::{self, ExitStatus};
 use crate::user::identity::Identity;
 use crate::user::process::{self, Process, names_match};
 use crate::user::usercopy::{
-    check_user_bounds, check_user_readable, check_user_writable, copy_from_user, copy_to_user,
-    read_translated,
+    check_user_bounds, check_user_writable, copy_from_user, copy_to_user, read_translated,
 };
 
 /// The process `h` names, if `h` holds `required`.
@@ -221,19 +220,18 @@ const READ_CHUNK: u64 = 4096;
 /// `h` (with `INSPECT`) at `addr` to `buf`. Returns 0.
 ///
 /// Order of checks: `h`; the caller's buffer and the target range's bounds (`Fault`); the
-/// target still has its address space (`Invalid`); the whole target range mapped readable
-/// (`Fault`). Then it copies page by page (ruling R21): each page into a kernel buffer under the
+/// target still has its address space (`Invalid`). Then it copies page by page (ruling R21):
+/// each page is checked mapped readable (`Fault`) and copied into a kernel buffer under the
 /// target's address-space lock, which is released before the buffer goes to the caller (whose
-/// own lock `copy_to_user` takes). So no thread ever holds two address-space locks.
+/// own lock `copy_to_user` takes). So the target's lock is held for one page at a time, and no
+/// thread ever holds two address-space locks.
 pub(super) fn process_read_memory(h: u64, addr: u64, buf: u64, len: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let caller = sched::current_process().ok_or(Error::BadHandle)?;
     let target = process_object(&caller.handles.lock(), h, rights::INSPECT)?;
     check_user_writable(&caller.space(), buf, len)?;
     check_user_bounds(addr, len)?;
-    target
-        .with_space(|space| check_user_readable(space, addr, len))
-        .ok_or(Error::Invalid)??;
+    target.with_space(|_| ()).ok_or(Error::Invalid)?;
     let mut chunk = [0u8; READ_CHUNK as usize];
     let mut done = 0;
     while done < len {

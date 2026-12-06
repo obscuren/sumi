@@ -615,13 +615,6 @@ pub fn start(mut t: UserThread, detached: bool) -> ThreadId {
     enqueue_new(thread)
 }
 
-/// Creates a joinable thread that runs in `process` (see [`new_user_thread`]) and starts it.
-/// `None` if there is no memory or no room in the job for its stack.
-#[cfg(feature = "ktest")]
-pub fn spawn_user(process: Arc<Process>, rip: u64, rsp: u64) -> Option<ThreadId> {
-    Some(start(new_user_thread(process, rip, rsp)?, false))
-}
-
 /// Entry of every user thread (interrupts disabled, its process's address space active).
 /// `entry` is the `Box<UserEntry>` leaked by [`new_user_thread`].
 extern "C" fn user_thread_start(entry: usize) -> ! {

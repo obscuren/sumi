@@ -194,7 +194,8 @@ pub fn on_panic(info: &PanicInfo) -> ! {
 }
 
 ktest!(harness_runs, {
-    assert_eq!(1 + 1, 2);
+    // `black_box`, so the assertion is not two constants clippy calls identical.
+    assert_eq!(core::hint::black_box(1) + 1, 2);
 });
 ktest!(should_panic harness_catches_panic, {
     panic!("expected");

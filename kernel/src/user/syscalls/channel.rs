@@ -102,21 +102,47 @@ pub(super) fn channel_write(
 /// so the copies after cannot fail (only this thread could unmap them; see `usercopy`).
 /// `info_out` receives a zero-padded image of the [`MsgInfo`], also when the result is
 /// `Invalid` for a buffer that is too small.
+///
+/// The ranges are checked with no lock held: an address-space lock is never taken with
+/// interrupts off (see the `space` field of `Process`), and the handle-table and channel
+/// locks turn them off. So the read is tried with what has been checked so far; if the
+/// message at the head needs more, the locks are dropped, its ranges are checked, and the read
+/// is tried again. The message stays queued meanwhile. Checked sizes only grow, up to the most
+/// a message can carry, so the retries end.
 pub(super) fn channel_read(args: [u64; 6]) -> Result<u64, Error> {
     let [h, buf, buf_len, handles_out, handles_cap, info_out] = args;
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
-    let mut table = process.handles.lock();
-    let end = channel_end(&table, h, rights::READ)?;
-    let result = end.read(&mut table, buf_len as usize, handles_cap as usize, |info| {
-        // Under the handle-table lock, which comes before the address space's.
+    // The sizes (bytes, handles) whose ranges, and `info_out`, are known to be writable.
+    let mut checked: Option<(u32, u32)> = None;
+    let result = loop {
+        let mut unchecked = None;
+        let mut table = process.handles.lock();
+        let end = channel_end(&table, h, rights::READ)?;
+        let result = end.read(&mut table, buf_len as usize, handles_cap as usize, |info| {
+            match checked {
+                Some((bytes, handles)) if info.bytes <= bytes && info.handles <= handles => Ok(()),
+                _ => {
+                    // Not an answer: the read is tried again once the ranges are checked.
+                    unchecked = Some((info.bytes, info.handles));
+                    Err(Error::Fault)
+                }
+            }
+        });
+        drop(table);
+        drop(end);
+        let Some((bytes, handles)) = unchecked else {
+            break result;
+        };
+        // No lock held: interrupts are on.
         let space = process.space();
-        check_user_writable(&space, buf, u64::from(info.bytes))?;
-        check_user_writable(&space, handles_out, 4 * u64::from(info.handles))?;
-        check_user_writable(&space, info_out, size_of::<MsgInfo>() as u64)
-    });
-    drop(table);
-    drop(end);
+        check_user_writable(&space, buf, u64::from(bytes))?;
+        check_user_writable(&space, handles_out, 4 * u64::from(handles))?;
+        check_user_writable(&space, info_out, size_of::<MsgInfo>() as u64)?;
+        drop(space);
+        let (old_bytes, old_handles) = checked.unwrap_or((0, 0));
+        checked = Some((bytes.max(old_bytes), handles.max(old_handles)));
+    };
     match result {
         Ok(received) => {
             // A bootstrap message may carry up to `SPAWN_MAX_HANDLES`.

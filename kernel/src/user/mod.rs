@@ -124,7 +124,7 @@ pub fn next_pid() -> u64 {
 
 #[cfg(feature = "ktest")]
 mod tests {
-    use sumi_abi::{Error, SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD, rights};
+    use sumi_abi::{Error, SIG_READABLE, SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD, rights};
     use x86_64::structures::paging::PageTableFlags;
     use x86_64::{PhysAddr, VirtAddr};
 
@@ -617,6 +617,22 @@ mod tests {
         "   syscall",
         "   ud2",
         "sumi_user_preserve_end:",
+        // Reads the message queued for Handle(2), a channel end, into its stack page: at most
+        // 64 bytes, no handles, the info after them. Exits with the result of `channel_read`.
+        "sumi_user_chan_read:",
+        "   mov eax, {chan_read}",
+        "   mov edi, 2",
+        "   mov esi, {stack}",
+        "   mov edx, 64",
+        "   mov r10d, {stack} + 64",
+        "   xor r8d, r8d",
+        "   mov r9d, {stack} + 128",
+        "   syscall",
+        "   mov rdi, rax",
+        "   mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_chan_read_end:",
         ".popsection",
         flag = const FLAG,
         stack = const STACK_TOP - 0x1000,
@@ -624,6 +640,7 @@ mod tests {
         yield_ = const SYS_YIELD,
         write = const SYS_DEBUG_WRITE,
         chan_write = const sumi_abi::SYS_CHANNEL_WRITE,
+        chan_read = const sumi_abi::SYS_CHANNEL_READ,
         vmo_create = const sumi_abi::SYS_VMO_CREATE,
         vmo_map = const sumi_abi::SYS_VMO_MAP,
         vmo_unmap = const sumi_abi::SYS_VMO_UNMAP,
@@ -700,6 +717,8 @@ mod tests {
         static sumi_user_vmo_map_loop_end: u8;
         static sumi_user_preserve: u8;
         static sumi_user_preserve_end: u8;
+        static sumi_user_chan_read: u8;
+        static sumi_user_chan_read_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -749,6 +768,19 @@ mod tests {
         identity: Identity,
         initial: impl IntoIterator<Item = (Object, u32)>,
     ) -> (sched::ThreadId, PhysAddr, u64) {
+        let (process, flag) = code_process(job, code, data, identity, initial);
+        let id = process::start_thread(&process, CODE, STACK_TOP).expect("a thread");
+        (id, flag, process.pid)
+    }
+
+    /// The process [`spawn_code_in`] starts, not started yet, and FLAG's frame.
+    fn code_process(
+        job: &Arc<Job>,
+        code: &[u8],
+        data: &[u8],
+        identity: Identity,
+        initial: impl IntoIterator<Item = (Object, u32)>,
+    ) -> (Arc<Process>, PhysAddr) {
         let job = job.clone();
         let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
         let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
@@ -761,12 +793,7 @@ mod tests {
         let slot = Process::reserve(&job).expect("room for a process");
         let process =
             Process::new(slot, "asm-test", identity, space, handles).expect("room for a process");
-        let pid = process.pid;
-        (
-            sched::spawn_user(process, CODE, STACK_TOP).expect("a thread"),
-            flag,
-            pid,
-        )
+        (process, flag)
     }
 
     ktest!(user_thread_is_preempted_and_resumed, {
@@ -841,12 +868,33 @@ mod tests {
             Some([6, 13, 0, 13].map(|vector| Killed { vector })),
             "#UD, #GP, #DE, #GP"
         );
+        // The four die in whatever order the scheduler runs them: compare the lines as a
+        // multiset (ruling R25).
+        let mut lines: Vec<&str> = log.lines().collect();
+        lines.sort_unstable();
+        let mut expected = [
+            "user asm-test: killed by #UD invalid opcode at 0x400000",
+            "user asm-test: killed by #GP general protection at 0x400000",
+            "user asm-test: killed by #DE divide error at 0x400002",
+            "user asm-test: killed by #GP general protection at 0x400000",
+        ];
+        expected.sort_unstable();
+        assert_eq!(lines, expected, "captured log:\n{log}");
+    });
+
+    ktest!(kill_reaches_a_hand_built_process, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(&raw const sumi_user_spin, &raw const sumi_user_spin_end);
+        let (spinner, _) =
+            code_process(&Job::root(), code, &[], Identity::ROOT, debug_log_initial());
+        let id = process::start_thread(&spinner, CODE, STACK_TOP).expect("a thread");
+        // Its flag is never set: only the kill ends it.
+        spinner.kill();
         assert_eq!(
-            log,
-            "user asm-test: killed by #UD invalid opcode at 0x400000\n\
-             user asm-test: killed by #GP general protection at 0x400000\n\
-             user asm-test: killed by #DE divide error at 0x400002\n\
-             user asm-test: killed by #GP general protection at 0x400000\n"
+            sched::join(id),
+            Killed {
+                vector: sumi_abi::KILL_BY_MANAGE
+            }
         );
     });
 
@@ -1001,6 +1049,44 @@ mod tests {
         );
         assert_eq!(stamp.groups[..2], [10, 20]);
         assert!(stamp.groups[2..].iter().all(|&g| g == 0));
+    });
+
+    ktest!(channel_read_waits_out_a_space_holder, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_chan_read,
+            &raw const sumi_user_chan_read_end,
+        );
+        let job = Job::root();
+        let (end, peer) = channel::create(&job).expect("room for a channel");
+        let mut message = channel::Message::new(&job, Identity::ROOT.stamp(1), 4, 0).expect("room");
+        message.bytes_mut().copy_from_slice(b"ping");
+        let mut table = HandleTable::new(&job);
+        peer.write(message, &mut table, &[]).expect("the write");
+        // Watches the end without holding it.
+        let watch = end.watch();
+        let [log] = debug_log_initial();
+        let initial = [log, (Object::Channel(end), channel::END_RIGHTS)];
+        let (reader, _) = code_process(&job, code, &[], Identity::ROOT, initial);
+        // Hold the reader's address-space lock as a process reading its memory does
+        // (`process_read_memory`), and be preempted while holding it, while the reader calls
+        // `channel_read`. Its read must wait for the lock with interrupts on: spinning with
+        // them off, it would never be preempted, and this thread would never run again.
+        let (id, unread) = reader
+            .with_space(|_| {
+                let id = process::start_thread(&reader, CODE, STACK_TOP).expect("a thread");
+                let start = time::ticks();
+                while time::ticks() - start < 25 {
+                    sched::yield_now();
+                }
+                let unread = watch.signals().is_some_and(|s| s & SIG_READABLE != 0);
+                (id, unread)
+            })
+            .expect("the reader has its address space");
+        assert!(unread, "the read waited for the address-space lock");
+        assert_eq!(sched::join(id), Exited(0), "the channel_read result");
+        assert_eq!(watch.signals(), None, "the reader exited, closing the end");
+        drop(peer);
     });
 
     fn child_job() -> Arc<Job> {

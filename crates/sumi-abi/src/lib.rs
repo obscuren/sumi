@@ -93,8 +93,8 @@ pub const SYS_WAITSET_CREATE: u64 = 10;
 /// [`WAITSET_MAX`] entries or the job has no room.
 pub const SYS_WAITSET_ADD: u64 = 11;
 /// `waitset_remove(ws, key)`: removes the entry with `key` from the wait set `ws`, which
-/// needs [`rights::WAIT`]. Returns 0. `Invalid` if no entry has `key` (an entry whose object
-/// was destroyed is gone already).
+/// needs [`rights::WAIT`]. Returns 0. `Invalid` if no entry has `key` (an entry whose handle
+/// was closed or transferred is gone already).
 pub const SYS_WAITSET_REMOVE: u64 = 12;
 /// `waitset_wait(ws, out: *mut WaitResult, timeout_ns)`: blocks until an entry of the wait
 /// set `ws`, which needs [`rights::WAIT`], is ready, then writes its key and the signals its
@@ -204,8 +204,9 @@ pub const SYS_JOB_LIST: u64 = 23;
 /// `job_kill(h)`: kills every process in the job `h` and every job below it, as
 /// [`SYS_PROCESS_KILL`] does, and marks those jobs killed for good: from then on, spawning into
 /// them or creating a job below them fails with `Invalid`. A spawn racing the kill either fails
-/// so or its process is killed, before it ever runs if it had not started. `h` needs
-/// [`rights::MANAGE`]. Returns 0. Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`.
+/// so or its process is killed, before it ever runs if it had not started. Killing the root
+/// job ends every process, init included. `h` needs [`rights::MANAGE`]. Returns 0. Errors: for
+/// `h` `BadHandle`, `WrongType` or `AccessDenied`.
 pub const SYS_JOB_KILL: u64 = 24;
 /// `job_open_process(h, pid)`: returns a handle to the live process `pid` in the job `h` or a
 /// job below it, with [`OPENED_PROCESS_RIGHTS`]: never [`rights::INSPECT`], whoever asks
@@ -223,9 +224,9 @@ pub const SYS_JOB_OPEN_PROCESS: u64 = 25;
 /// Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `buf..buf + len` is
 /// not writable user memory, or `addr..addr + len` does not lie below the top of user space;
 /// `Invalid` if the process has ended (its memory is gone); `Fault` if a page of the range is
-/// not mapped readable user memory of the process. If the process unmaps part of the range
-/// (or ends) during the call, the call fails with `Fault` (or `Invalid`) after writing part of
-/// `buf`.
+/// not mapped readable user memory of the process. The range is read page by page, each page
+/// checked as it is read, so a `Fault` for a page (or `Invalid` if the process ends during
+/// the call) comes after the pages before it have been written to `buf`.
 pub const SYS_PROCESS_READ_MEMORY: u64 = 26;
 /// `debug_open_process(debug_authority, pid)`: returns a handle to the live process `pid`,
 /// wherever it is, with [`DEBUG_PROCESS_RIGHTS`] ([`rights::INSPECT`] included).
@@ -269,9 +270,9 @@ pub const SPAWN_NAMES_MAX: usize = SPAWN_MAX_HANDLES * (SPAWN_NAME_MAX + 1);
 pub const PROCESS_RIGHTS: u32 =
     rights::WAIT | rights::MANAGE | rights::INSPECT | rights::DUPLICATE | rights::TRANSFER;
 
-/// The rights of a job handle `job_create` returns: never `INSPECT`.
-pub const JOB_RIGHTS: u32 =
-    rights::SPAWN | rights::MANAGE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a job handle `job_create` returns: never `INSPECT`, and no `WAIT` (a job has
+/// no signals).
+pub const JOB_RIGHTS: u32 = rights::SPAWN | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER;
 /// The rights of a process handle `job_open_process` returns: never `INSPECT`.
 pub const OPENED_PROCESS_RIGHTS: u32 =
     rights::WAIT | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER;
@@ -748,9 +749,10 @@ mod tests {
             PROCESS_RIGHTS,
             rights::WAIT | rights::MANAGE | rights::INSPECT | rights::DUPLICATE | rights::TRANSFER
         );
+        // No WAIT: a job has no signals (ruling R26).
         assert_eq!(
             JOB_RIGHTS,
-            rights::SPAWN | rights::MANAGE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER
+            rights::SPAWN | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER
         );
         assert_eq!(
             OPENED_PROCESS_RIGHTS,

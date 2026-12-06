@@ -10,8 +10,10 @@
 //! address space (`vmo_unmap`), and a process has only this one thread, which is busy with
 //! the copy. A system call may be preempted between the check and the copy, but the
 //! scheduler reactivates the process's address space before resuming it. The address-space
-//! lock is held for the check only, not for the copy. (More threads per process, and SMP in
-//! phase 5, will need a fault-tolerant copy instead.)
+//! lock is held for the check only, not for the copy, and is never taken with interrupts off,
+//! so never under an `IrqSpinLock` (see the `space` field of `Process`): call these functions
+//! with no such lock held. (More threads per process, and SMP in phase 5, will need a
+//! fault-tolerant copy instead.)
 //!
 //! Another process's memory is read differently ([`read_translated`]): through that address
 //! space's page tables and the HHDM, under its lock, never through the active address space.

@@ -97,8 +97,12 @@ impl<T> DerefMut for IrqSpinGuard<'_, T> {
 /// interrupts off (such as work linear in a size a user chose), and that **no interrupt path
 /// ever takes**: an interrupt handler that took it on the CPU holding it would spin forever.
 /// A thread that finds it held spins until the holder has run again (the timer preempts the
-/// spinner), so it suits data that one thread uses almost always alone. Taking it with
-/// interrupts already off (under an [`IrqSpinLock`]) is fine.
+/// spinner), so it suits data that one thread uses almost always alone.
+///
+/// Never take it with interrupts off (under an [`IrqSpinLock`], say) if its holder can be
+/// preempted while holding it, which is the point of this lock: on one CPU the spinner would
+/// never be preempted, and the holder would never run again to release it. The address-space
+/// lock states this as its rule (the `space` field of `Process`).
 pub struct SpinLock<T> {
     inner: spin::Mutex<T>,
 }

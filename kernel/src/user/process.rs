@@ -27,6 +27,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_abi::{Error, SIG_EXITED, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, Stamp, rights};
 use sumi_elf::ElfError;
+use x86_64::instructions::interrupts;
 
 use super::identity::Identity;
 use super::loader::{self, LoadError, USER_STACK_TOP};
@@ -65,11 +66,11 @@ pub struct Process {
     ///
     /// Changed only by the process's own thread (a process has one thread in phase 4), in
     /// `vmo_map` and `vmo_unmap`; so a system call that checks a user range and then copies
-    /// to or from it cannot race with an unmap. Taken after the handle table, never before.
+    /// to or from it cannot race with an unmap.
     ///
     /// Other processes take it too, to read this one's memory ([`Process::with_space`], for
-    /// `process_read_memory`): one page-sized step at a time into a kernel buffer, holding no
-    /// other lock, and never their own address space's (ruling R21). No thread ever holds two
+    /// `process_read_memory`): one page at a time into a kernel buffer, holding no other lock,
+    /// and never their own address space's (ruling R21). No thread ever holds two
     /// address-space locks: this lock spins, and on one CPU two processes reading each other
     /// while each held its own would spin forever.
     ///
@@ -78,6 +79,18 @@ pub struct Process {
     /// enabled. No interrupt path takes it: the scheduler switches by `root`, and a user
     /// fault kills the thread without touching the address space (it is freed when the
     /// thread is reaped).
+    ///
+    /// **An address-space lock is never taken with interrupts off.** Its holder can be
+    /// preempted while it holds it (a process reading this one's memory, or this process's
+    /// own thread in a long `vmo_map`). On one CPU, a thread that then spun for it with
+    /// interrupts off would never be preempted, so the holder would never run again to
+    /// release it: the CPU would hang. Interrupts are off under every [`IrqSpinLock`] (the
+    /// handle table, a channel's lock, the channel owner lock, a job's), so it is never taken
+    /// under one: system calls check user ranges before they take the handle table, or drop
+    /// it to check (`channel_read`). [`Process::space`] and [`Process::with_space`] assert
+    /// it. The reverse is fine: an [`IrqSpinLock`] may be taken while this lock is held (a
+    /// mapping charges the job, for one). This is the one statement of the rule; the other
+    /// places that rely on it point here.
     space: SpinLock<Option<AddressSpace>>,
     /// The PML4 of `space`, which never changes: the scheduler switches to it without the lock.
     root: Root,
@@ -196,14 +209,18 @@ impl Process {
 
     /// The address space, locked. Only for the process's own running thread (in its system
     /// calls), whose process has not ended: the space goes only once that thread is reaped.
+    /// Never with interrupts off (see the `space` field): asserted.
     pub fn space(&self) -> Space<'_> {
+        assert_interrupts_on();
         Space(self.space.lock())
     }
 
     /// Runs `f` on the address space, holding its lock only meanwhile; `None` if the process
     /// has ended and its address space is gone. For another process reading this one's memory
-    /// (see the `space` field); the process's own system calls use [`Process::space`].
+    /// (see the `space` field); the process's own system calls use [`Process::space`]. Never
+    /// with interrupts off (see the `space` field): asserted.
     pub fn with_space<R>(&self, f: impl FnOnce(&AddressSpace) -> R) -> Option<R> {
+        assert_interrupts_on();
         self.space.lock().as_ref().map(f)
     }
 
@@ -270,10 +287,22 @@ impl Process {
         }
         let handles = core::mem::replace(&mut *self.handles.lock(), HandleTable::new(&self.job));
         drop(handles);
+        // From `ended`, interrupts are on; from `drop`, they may be off, but then no other
+        // reference to the process is left, so nobody can hold this lock.
         let space = self.space.lock().take();
         drop(space);
         drop(live);
     }
+}
+
+/// Panics unless interrupts are enabled: an address-space lock is never taken with them off
+/// (see the `space` field of [`Process`]). A plain `assert!`, not a `debug_assert!`: the kernel
+/// is built in release mode, ktests included, and the check is one `pushf`.
+fn assert_interrupts_on() {
+    assert!(
+        interrupts::are_enabled(),
+        "process: address-space lock taken with interrupts off"
+    );
 }
 
 impl Drop for Process {
@@ -451,6 +480,23 @@ pub fn spawn_with_log(
         alloc::vec![(Object::DebugLog, DEBUG_LOG_RIGHTS)],
         b"debug_log\0",
     )
+}
+
+/// Starts a joinable thread in `process`, made by hand with [`Process::new`] (no ELF image, no
+/// bootstrap), entering ring 3 at `rip` with stack pointer `rsp`. Marks the process started as
+/// [`Prepared::start`] does, so [`Process::kill`] reaches the thread. `None` if there is no
+/// room for the thread.
+#[cfg(feature = "ktest")]
+pub fn start_thread(process: &Arc<Process>, rip: u64, rsp: u64) -> Option<sched::ThreadId> {
+    let mut thread = sched::new_user_thread(process.clone(), rip, rsp)?;
+    process.thread.store(thread.id(), Ordering::Release);
+    // As in `Prepared::start`.
+    let mut start = process.start.lock();
+    if *start == Start::KilledEarly {
+        thread.kill_before_start();
+    }
+    *start = Start::Started;
+    Some(sched::start(thread, false))
 }
 
 /// Runs `elf` in `job` (see [`spawn_with_log`]) and waits for it to end; returns how.
