@@ -67,6 +67,12 @@ pub struct Process {
     /// `vmo_map` and `vmo_unmap`; so a system call that checks a user range and then copies
     /// to or from it cannot race with an unmap. Taken after the handle table, never before.
     ///
+    /// Other processes take it too, to read this one's memory ([`Process::with_space`], for
+    /// `process_read_memory`): one page-sized step at a time into a kernel buffer, holding no
+    /// other lock, and never their own address space's (ruling R21). No thread ever holds two
+    /// address-space locks: this lock spins, and on one CPU two processes reading each other
+    /// while each held its own would spin forever.
+    ///
     /// A [`SpinLock`], which leaves interrupts on: mapping, unmapping and checking a range
     /// take time linear in a size the user chose, and system call bodies run with interrupts
     /// enabled. No interrupt path takes it: the scheduler switches by `root`, and a user
@@ -148,20 +154,24 @@ impl Process {
             .map_err(|_| Error::NoMemory)?;
         owned.push_str(name);
         let pid = next_pid();
-        job.add_process(pid);
-        Ok(Arc::new(Process {
-            pid,
-            job,
-            name: owned,
-            identity,
-            root: space.root(),
-            space: SpinLock::new(Some(space)),
-            handles: IrqSpinLock::new(handles),
-            thread: AtomicU64::new(0),
-            status: IrqSpinLock::new(None),
-            waiters: WaiterList::new(),
-            live: IrqSpinLock::new(Some([slot, live])),
-            _object: object,
+        Ok(Arc::new_cyclic(|me| {
+            // Found through its job from now on (its entry cannot be upgraded until this
+            // returns).
+            job.add_process(pid, me.clone());
+            Process {
+                pid,
+                job,
+                name: owned,
+                identity,
+                root: space.root(),
+                space: SpinLock::new(Some(space)),
+                handles: IrqSpinLock::new(handles),
+                thread: AtomicU64::new(0),
+                status: IrqSpinLock::new(None),
+                waiters: WaiterList::new(),
+                live: IrqSpinLock::new(Some([slot, live])),
+                _object: object,
+            }
         }))
     }
 
@@ -174,6 +184,13 @@ impl Process {
     /// calls), whose process has not ended: the space goes only once that thread is reaped.
     pub fn space(&self) -> Space<'_> {
         Space(self.space.lock())
+    }
+
+    /// Runs `f` on the address space, holding its lock only meanwhile; `None` if the process
+    /// has ended and its address space is gone. For another process reading this one's memory
+    /// (see the `space` field); the process's own system calls use [`Process::space`].
+    pub fn with_space<R>(&self, f: impl FnOnce(&AddressSpace) -> R) -> Option<R> {
+        self.space.lock().as_ref().map(f)
     }
 
     /// Its thread (0 before it has one).

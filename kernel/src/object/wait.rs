@@ -278,12 +278,17 @@ impl Watch {
 
 impl Waitable {
     /// `object` as a waitable object, or `None` if it has no signals (the debug log, a wait
-    /// set, a memory object, a job).
+    /// set, a memory object, a job, an authority).
     pub fn from_object(object: Object) -> Option<Waitable> {
         match object {
             Object::Channel(end) => Some(Waitable::Channel(end)),
             Object::Process(process) => Some(Waitable::Process(process)),
-            Object::DebugLog | Object::WaitSet(_) | Object::Memory(_) | Object::Job(_) => None,
+            Object::DebugLog
+            | Object::WaitSet(_)
+            | Object::Memory(_)
+            | Object::Job(_)
+            | Object::IdentityAuthority(_)
+            | Object::DebugAuthority(_) => None,
         }
     }
 

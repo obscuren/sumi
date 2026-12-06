@@ -148,7 +148,7 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// `args.handles`, in order, with `args.names` as the bytes (see [`SpawnArgs::names`]). The
 /// other end is closed. The message is stamped by the kernel (pid 0, uid 0, gid 0) and,
 /// unlike other messages, may carry up to [`SPAWN_MAX_HANDLES`] handles. The child acts as the
-/// caller's identity when `args.identity` is null.
+/// caller's identity when `args.identity` is null, and as `args.identity` otherwise.
 ///
 /// The listed handles move to the child all or nothing, as in [`SYS_CHANNEL_WRITE`]: on any
 /// error every one of them stays with the caller, under the same value; on success they leave
@@ -159,9 +159,10 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// `WrongType` or `AccessDenied` (it needs [`rights::SPAWN`]); for `args.elf_vmo` the same
 /// (it needs [`rights::READ`]); `Invalid` if `nhandles` passes [`SPAWN_MAX_HANDLES`],
 /// `names_len` passes [`SPAWN_NAMES_MAX`] or `name_len` passes [`SPAWN_NAME_MAX`]; `Fault` if
-/// `identity` is not null and not readable, then `AccessDenied` (spawning as another identity
-/// needs the identity authority); `Fault` if the handle list, the names or the name are not
-/// readable, or `out_process` is not writable; `Invalid` if the name is not UTF-8 or the names
+/// `identity` is not null and not readable; for `identity.authority` `BadHandle`, `WrongType`
+/// or `AccessDenied` (spawning as another identity needs the identity authority with
+/// [`rights::SPAWN_AS`]); `Invalid` if `identity.ngroups` passes [`MAX_GROUPS`]; `Fault` if
+/// the handle list, the names or the name are not readable, or `out_process` is not writable; `Invalid` if the name is not UTF-8 or the names
 /// do not match the handles; for a listed handle `BadHandle`, `AccessDenied` (no
 /// [`rights::TRANSFER`]) or `Invalid` (listed twice); then, as they are met, `NoMemory` if the
 /// caller's job has no room for a copy of the image, `NoMemory` if the job has no room for
@@ -179,6 +180,58 @@ pub const SYS_PROCESS_STATUS: u64 = 20;
 /// once everything the process held has been released. Killing a process that has ended
 /// does nothing. Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`.
 pub const SYS_PROCESS_KILL: u64 = 21;
+/// `job_create(parent, limits: *const JobLimits)`: creates a job below the job `parent`, which
+/// needs [`rights::SPAWN`], with `limits` (each counts the new job's whole subtree, on top of
+/// every ancestor's limits). The new job costs `parent` some kernel memory, charged until it
+/// is destroyed: when its last handle is closed and its last process and child job are gone.
+/// Returns its handle, with [`JOB_RIGHTS`].
+///
+/// Errors: for `parent` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `limits` is not
+/// readable; `NoMemory` if `parent` has no room for another job, the tree would grow deeper
+/// than [`JOB_DEPTH_MAX`] levels below the root job, or the caller's handle table is full.
+pub const SYS_JOB_CREATE: u64 = 22;
+/// `job_list(h, pids_out: *mut u64, cap)`: writes the pids of the live processes in the job
+/// `h` and every job below it to `pids_out`, at most `cap` of them, and returns how many there
+/// are, which may be more than `cap`. `h` needs [`rights::MANAGE`]. A process is listed from
+/// the moment it is made until it has ended and released what it held. Processes that start or
+/// end meanwhile may or may not be listed.
+///
+/// Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `cap` pids do not
+/// fit in writable user memory at `pids_out`.
+pub const SYS_JOB_LIST: u64 = 23;
+/// `job_kill(h)`: kills every process in the job `h` and every job below it, as
+/// [`SYS_PROCESS_KILL`] does; `h` needs [`rights::MANAGE`]. Returns 0. A process started
+/// meanwhile may escape. Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`.
+pub const SYS_JOB_KILL: u64 = 24;
+/// `job_open_process(h, pid)`: returns a handle to the live process `pid` in the job `h` or a
+/// job below it, with [`OPENED_PROCESS_RIGHTS`]: never [`rights::INSPECT`], whoever asks
+/// (only a spawner and the debug authority can read a process's memory). `h` needs
+/// [`rights::MANAGE`].
+///
+/// Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if no live process
+/// `pid` is in that subtree; `NoMemory` if the caller's handle table is full.
+pub const SYS_JOB_OPEN_PROCESS: u64 = 25;
+/// `process_read_memory(h, addr, buf, len)`: copies `len` bytes of the user memory of the
+/// process `h`, from `addr` in its address space, to `buf` in the caller's. `h` needs
+/// [`rights::INSPECT`]. Returns 0. Memory the process changes meanwhile may read as a mix of
+/// old and new bytes.
+///
+/// Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `buf..buf + len` is
+/// not writable user memory, or `addr..addr + len` does not lie below the top of user space;
+/// `Invalid` if the process has ended (its memory is gone); `Fault` if a page of the range is
+/// not mapped readable user memory of the process. If the process unmaps part of the range
+/// (or ends) during the call, the call fails with `Fault` (or `Invalid`) after writing part of
+/// `buf`.
+pub const SYS_PROCESS_READ_MEMORY: u64 = 26;
+/// `debug_open_process(debug_authority, pid)`: returns a handle to the live process `pid`,
+/// wherever it is, with [`DEBUG_PROCESS_RIGHTS`] ([`rights::INSPECT`] included).
+/// `debug_authority` must name the debug authority, with [`rights::INSPECT`]. That object
+/// exists only when the kernel was booted with `sumi.sip=off` (system integrity protection
+/// off); otherwise nothing can make this call succeed.
+///
+/// Errors: for `debug_authority` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if no
+/// live process `pid` exists; `NoMemory` if the caller's handle table is full.
+pub const SYS_DEBUG_OPEN_PROCESS: u64 = 27;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -211,6 +264,17 @@ pub const SPAWN_NAMES_MAX: usize = SPAWN_MAX_HANDLES * (SPAWN_NAME_MAX + 1);
 /// The rights of the process handle `spawn` returns. Only the spawner gets `INSPECT`.
 pub const PROCESS_RIGHTS: u32 =
     rights::WAIT | rights::MANAGE | rights::INSPECT | rights::DUPLICATE | rights::TRANSFER;
+
+/// The rights of a job handle `job_create` returns: never `INSPECT`.
+pub const JOB_RIGHTS: u32 =
+    rights::SPAWN | rights::MANAGE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a process handle `job_open_process` returns: never `INSPECT`.
+pub const OPENED_PROCESS_RIGHTS: u32 =
+    rights::WAIT | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a process handle `debug_open_process` returns.
+pub const DEBUG_PROCESS_RIGHTS: u32 = rights::INSPECT | rights::WAIT | rights::MANAGE;
+/// Most levels of jobs below the root job.
+pub const JOB_DEPTH_MAX: usize = 32;
 
 /// A `timeout_ns` that never expires.
 pub const WAIT_FOREVER: u64 = u64::MAX;
@@ -426,6 +490,16 @@ impl JobLimits {
         frames: u64::MAX,
         processes: u64::MAX,
     };
+
+    /// The value whose image is `bytes` (see [`SpawnArgs::from_bytes`]); it has no padding.
+    pub fn from_bytes(bytes: &[u8; size_of::<JobLimits>()]) -> JobLimits {
+        let words = bytes.as_chunks::<8>().0;
+        JobLimits {
+            kernel_bytes: u64::from_ne_bytes(words[0]),
+            frames: u64::from_ne_bytes(words[1]),
+            processes: u64::from_ne_bytes(words[2]),
+        }
+    }
 }
 
 /// Who sent a message: written by the kernel from the sender's process, never by the sender.
@@ -653,11 +727,37 @@ mod tests {
             (SYS_SPAWN, SYS_PROCESS_STATUS, SYS_PROCESS_KILL),
             (19, 20, 21)
         );
+        assert_eq!(
+            (
+                SYS_JOB_CREATE,
+                SYS_JOB_LIST,
+                SYS_JOB_KILL,
+                SYS_JOB_OPEN_PROCESS,
+                SYS_PROCESS_READ_MEMORY,
+                SYS_DEBUG_OPEN_PROCESS
+            ),
+            (22, 23, 24, 25, 26, 27)
+        );
+        assert_eq!(JOB_DEPTH_MAX, 32);
         assert_eq!((SPAWN_NAME_MAX, SPAWN_NAMES_MAX), (32, 64 * 33));
         assert_eq!(
             PROCESS_RIGHTS,
             rights::WAIT | rights::MANAGE | rights::INSPECT | rights::DUPLICATE | rights::TRANSFER
         );
+        assert_eq!(
+            JOB_RIGHTS,
+            rights::SPAWN | rights::MANAGE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(
+            OPENED_PROCESS_RIGHTS,
+            rights::WAIT | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(
+            DEBUG_PROCESS_RIGHTS,
+            rights::INSPECT | rights::WAIT | rights::MANAGE
+        );
+        // The SIP rule: only a spawner and the debug authority hand out INSPECT.
+        assert_eq!((JOB_RIGHTS | OPENED_PROCESS_RIGHTS) & rights::INSPECT, 0);
     }
 
     #[test]
@@ -800,6 +900,14 @@ mod tests {
                 processes: 0
             }
         );
+        let limits = JobLimits {
+            kernel_bytes: 0x1111_2222_3333_4444,
+            frames: 5,
+            processes: u64::MAX - 1,
+        };
+        // SAFETY: `JobLimits` is three `u64`s, without padding.
+        let bytes: [u8; 24] = unsafe { core::mem::transmute(limits) };
+        assert_eq!(JobLimits::from_bytes(&bytes), limits);
     }
 
     #[test]

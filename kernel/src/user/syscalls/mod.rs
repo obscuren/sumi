@@ -10,10 +10,11 @@ use core::fmt;
 
 use sumi_abi::{
     DEBUG_WRITE_MAX, Error, Handle, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
-    SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_PROCESS_KILL,
-    SYS_PROCESS_STATUS, SYS_SPAWN, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP,
-    SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE,
-    SYS_WAITSET_WAIT, SYS_YIELD, rights,
+    SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE,
+    SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL,
+    SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SPAWN, SYS_VMO_CREATE, SYS_VMO_MAP,
+    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
+    SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD, rights,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -21,8 +22,9 @@ use self::handle::{
     handle_close, handle_duplicate, wait_one, waitset_add, waitset_create, waitset_remove,
     waitset_wait,
 };
+use self::job::{job_create, job_kill, job_list, job_open_process};
 use self::memory::{vmo_create, vmo_map, vmo_read, vmo_unmap, vmo_write};
-use self::process::{process_kill, process_status, spawn};
+use self::process::{debug_open_process, process_kill, process_read_memory, process_status, spawn};
 use super::usercopy::{check_user_bounds, copy_from_user};
 use crate::klog::{self, Level};
 use crate::object::Object;
@@ -57,6 +59,12 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_SPAWN => spawn(args[0]),
         SYS_PROCESS_STATUS => process_status(args[0], args[1]),
         SYS_PROCESS_KILL => process_kill(args[0]),
+        SYS_JOB_CREATE => job_create(args[0], args[1]),
+        SYS_JOB_LIST => job_list(args[0], args[1], args[2]),
+        SYS_JOB_KILL => job_kill(args[0]),
+        SYS_JOB_OPEN_PROCESS => job_open_process(args[0], args[1]),
+        SYS_PROCESS_READ_MEMORY => process_read_memory(args[0], args[1], args[2], args[3]),
+        SYS_DEBUG_OPEN_PROCESS => debug_open_process(args[0], args[1]),
         SYS_EXIT => sched::exit(args[0] as i64),
         SYS_YIELD => {
             sched::yield_now();
@@ -68,7 +76,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
     };
     match result {
         // Results are small (at most DEBUG_WRITE_MAX, a 32-bit handle or signal set, a user
-        // address below USER_TOP, a pid, or 0), so they stay non-negative.
+        // address below USER_TOP, a pid, a count of processes, or 0), so they stay
+        // non-negative.
         Ok(value) => value as i64,
         Err(e) => e as i64,
     }
@@ -195,6 +204,12 @@ mod tests {
             SYS_VMO_MAP,
             SYS_PROCESS_STATUS,
             SYS_PROCESS_KILL,
+            SYS_JOB_CREATE,
+            SYS_JOB_LIST,
+            SYS_JOB_KILL,
+            SYS_JOB_OPEN_PROCESS,
+            SYS_PROCESS_READ_MEMORY,
+            SYS_DEBUG_OPEN_PROCESS,
         ] {
             assert_eq!(
                 dispatch(nr, [1, 0x40_0000, 1, 0, 0, 0]),

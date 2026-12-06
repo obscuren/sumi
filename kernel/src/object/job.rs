@@ -23,17 +23,31 @@
 //! names and paid for by that object's charge: a child job costs its parent [`JOB_BYTES`],
 //! and a process includes [`PID_ENTRY_BYTES`] in its own charge. So a job's usage returns
 //! exactly to where it was once a process or child job it gained is gone.
+//!
+//! # The tree
+//!
+//! A job holds its parent; its lists hold its children and processes only weakly, so a job
+//! lives while a handle, a process, a child or a charge holds it. The tree is at most
+//! [`JOB_DEPTH_MAX`] levels deep below the root, which bounds every walk down it (and the
+//! chain of drops when a leaf goes).
+//!
+//! Walks down the subtree ([`Job::for_each_process`], [`Job::for_each_pid`]) take a job's list
+//! a few entries at a time ([`BATCH`]) under its lock, and do their work after releasing it:
+//! an object found through a weak entry may be dropped by the walk, and its `Drop` takes the
+//! lock of the list it is in. Entries are taken in increasing order of a key (the pid, or the
+//! child's address), so a walk visits once every entry present throughout, whatever is added or
+//! removed meanwhile.
 
 use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use sumi_abi::{Error, JobLimits};
+use sumi_abi::{Error, JOB_DEPTH_MAX, JobLimits};
 
 use crate::mm::{heap, pmm};
 use crate::sync::IrqSpinLock;
+use crate::user::process::Process;
 
 /// What a [`Charge`] counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,16 +72,20 @@ pub const fn entry_bytes<T>() -> u64 {
 
 /// What a child job costs its parent: the job itself in its `Arc`, and its entry in the
 /// parent's list of children.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests until job_create
 const JOB_BYTES: u64 =
     (size_of::<Job>() + 2 * size_of::<usize>()) as u64 + entry_bytes::<Weak<Job>>();
 
 /// What a process's entry in its job's list of processes takes; the process pays for it.
-pub const PID_ENTRY_BYTES: u64 = entry_bytes::<u64>();
+pub const PID_ENTRY_BYTES: u64 = entry_bytes::<(u64, Weak<Process>)>();
+
+/// How many entries of a job's list a walk takes at a time (see the module docs).
+const BATCH: usize = 8;
 
 /// A node of the job tree.
 pub struct Job {
     parent: Option<Arc<Job>>,
+    /// Levels below the root (which is 0); at most [`JOB_DEPTH_MAX`].
+    depth: usize,
     /// Indexed by `ChargeKind as usize`; `u64::MAX` is no limit beyond the parent's.
     limits: [u64; 3],
     /// Usage of the whole subtree, indexed like `limits`.
@@ -87,8 +105,8 @@ impl fmt::Debug for Job {
 
 /// The processes and child jobs of a job; each entry is paid for by what it names.
 struct Lists {
-    /// Pids of the live processes in this job (not in its children).
-    pids: LinkedList<u64>,
+    /// The live processes in this job (not in its children), with their pids.
+    processes: LinkedList<(u64, Weak<Process>)>,
     children: LinkedList<Weak<Job>>,
 }
 
@@ -97,11 +115,12 @@ static ROOT: spin::Once<Arc<Job>> = spin::Once::new();
 impl Job {
     fn new(parent: Option<Arc<Job>>, limits: JobLimits, cost: Option<Charge>) -> Job {
         Job {
+            depth: parent.as_ref().map_or(0, |p| p.depth + 1),
             parent,
             limits: [limits.kernel_bytes, limits.frames, limits.processes],
             usage: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             lists: IrqSpinLock::new(Lists {
-                pids: LinkedList::new(),
+                processes: LinkedList::new(),
                 children: LinkedList::new(),
             }),
             _cost: cost,
@@ -127,9 +146,12 @@ impl Job {
 
     /// A new job below `parent` with `limits` (each counts the new job's whole subtree, on top
     /// of every ancestor's limit). It costs `parent` [`JOB_BYTES`], charged before anything is
-    /// allocated; `NoMemory` if that does not fit.
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests until job_create
+    /// allocated; `NoMemory` if that does not fit, or if `parent` is [`JOB_DEPTH_MAX`] levels
+    /// below the root already.
     pub fn new_child(parent: &Arc<Job>, limits: JobLimits) -> Result<Arc<Job>, Error> {
+        if parent.depth >= JOB_DEPTH_MAX {
+            return Err(Error::NoMemory);
+        }
         let cost = Job::charge(parent, ChargeKind::KernelBytes, JOB_BYTES)?;
         let child = Arc::new(Job::new(Some(parent.clone()), limits, Some(cost)));
         parent
@@ -173,21 +195,105 @@ impl Job {
     }
 
     /// The pids of the live processes in this job (not in its children).
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
-    pub fn pids(&self) -> Vec<u64> {
-        self.lists.lock().pids.iter().copied().collect()
+    #[cfg(feature = "ktest")]
+    pub fn pids(&self) -> alloc::vec::Vec<u64> {
+        self.lists
+            .lock()
+            .processes
+            .iter()
+            .map(|&(pid, _)| pid)
+            .collect()
     }
 
-    /// Records process `pid` as one of this job's. The process has already charged
-    /// [`PID_ENTRY_BYTES`] for the entry, and calls [`remove_process`](Job::remove_process)
-    /// when it dies.
-    pub fn add_process(&self, pid: u64) {
-        self.lists.lock().pids.push_back(pid);
+    /// Records `process`, whose pid is `pid`, as one of this job's. The process has already
+    /// charged [`PID_ENTRY_BYTES`] for the entry, and calls
+    /// [`remove_process`](Job::remove_process) when it dies.
+    pub fn add_process(&self, pid: u64, process: Weak<Process>) {
+        self.lists.lock().processes.push_back((pid, process));
     }
 
     /// Forgets process `pid` (when it dies).
     pub fn remove_process(&self, pid: u64) {
-        remove_first(&mut self.lists.lock().pids, |&p| p == pid);
+        remove_first(&mut self.lists.lock().processes, |&(p, _)| p == pid);
+    }
+
+    /// Calls `f` with each job of this job's subtree, this one first, holding no lock (see the
+    /// module docs). Recurses at most [`JOB_DEPTH_MAX`] levels.
+    fn for_each_job(self: &Arc<Self>, f: &mut dyn FnMut(&Arc<Job>)) {
+        f(self);
+        let mut after = 0;
+        loop {
+            let batch = next_batch(
+                &self.lists.lock().children,
+                |child| Weak::as_ptr(child).addr() as u64,
+                after,
+                Weak::upgrade,
+            );
+            if batch[0].is_none() {
+                return;
+            }
+            for (key, child) in batch.iter().flatten() {
+                after = *key;
+                if let Some(child) = child {
+                    child.for_each_job(f);
+                }
+            }
+            // `batch` is dropped here, with no lock held: it may hold a job's last reference.
+        }
+    }
+
+    /// Calls `f` with the pid and the entry of each live process in this job's subtree, holding
+    /// no lock (see the module docs).
+    fn for_each_entry(self: &Arc<Self>, mut f: impl FnMut(u64, &Weak<Process>)) {
+        self.for_each_job(&mut |job| {
+            let mut after = 0;
+            loop {
+                let batch = next_batch(
+                    &job.lists.lock().processes,
+                    |&(pid, _)| pid,
+                    after,
+                    |(_, process)| process.clone(),
+                );
+                if batch[0].is_none() {
+                    return;
+                }
+                for (pid, process) in batch.iter().flatten() {
+                    after = *pid;
+                    f(*pid, process);
+                }
+            }
+        });
+    }
+
+    /// Calls `f` with the pid of each live process in this job's subtree, holding no lock.
+    pub fn for_each_pid(self: &Arc<Self>, mut f: impl FnMut(u64)) {
+        self.for_each_entry(|pid, _| f(pid));
+    }
+
+    /// Calls `f` with each live process in this job's subtree, holding no lock.
+    pub fn for_each_process(self: &Arc<Self>, mut f: impl FnMut(&Arc<Process>)) {
+        self.for_each_entry(|_, process| {
+            if let Some(process) = process.upgrade() {
+                f(&process);
+            }
+        });
+    }
+
+    /// The live process `pid`, if it is in this job's subtree.
+    pub fn find_process(self: &Arc<Self>, pid: u64) -> Option<Arc<Process>> {
+        let mut found = None;
+        self.for_each_entry(|p, process| {
+            if p == pid && found.is_none() {
+                found = process.upgrade();
+            }
+        });
+        found
+    }
+
+    /// Kills every process in this job's subtree (see [`Process::kill`]). A process started
+    /// meanwhile may escape.
+    pub fn kill(self: &Arc<Self>) {
+        self.for_each_process(|process| process.kill());
     }
 
     /// Adds `amount` to the `kind` counter of this job and of every ancestor, or to none.
@@ -225,6 +331,31 @@ impl Job {
     }
 }
 
+/// Up to [`BATCH`] entries of `list` with the smallest keys above `after`, by increasing key:
+/// each entry's key and what `take` makes of it. Keys are unique within `list`.
+fn next_batch<T, U>(
+    list: &LinkedList<T>,
+    key: impl Fn(&T) -> u64,
+    after: u64,
+    take: impl Fn(&T) -> U,
+) -> [Option<(u64, U)>; BATCH] {
+    let mut picked: [Option<(u64, &T)>; BATCH] = [None; BATCH];
+    for item in list {
+        let k = key(item);
+        if k <= after || picked[BATCH - 1].is_some_and(|(last, _)| last < k) {
+            continue;
+        }
+        // Insert in order; the entry with the largest key falls off the end.
+        let at = picked
+            .iter()
+            .position(|p| p.is_none_or(|(other, _)| k < other))
+            .expect("there is room before the last entry");
+        picked[at..].rotate_right(1);
+        picked[at] = Some((k, item));
+    }
+    picked.map(|p| p.map(|(k, item)| (k, take(item))))
+}
+
 /// Removes the first element of `list` that `pick` selects, if any, without allocating.
 fn remove_first<T>(list: &mut LinkedList<T>, pick: impl FnMut(&T) -> bool) {
     if let Some(i) = list.iter().position(pick) {
@@ -239,7 +370,7 @@ impl Drop for Job {
     /// every charge its job, so nothing is left in the lists or charged.
     fn drop(&mut self) {
         let lists = self.lists.get_mut();
-        debug_assert!(lists.pids.is_empty() && lists.children.is_empty());
+        debug_assert!(lists.processes.is_empty() && lists.children.is_empty());
         debug_assert_eq!(
             self.usage(),
             JobLimits::default(),
@@ -300,6 +431,8 @@ impl Drop for Charge {
 
 #[cfg(feature = "ktest")]
 mod tests {
+    use alloc::vec::Vec;
+
     use sumi_abi::{Error, JobLimits};
 
     use super::*;
@@ -307,9 +440,9 @@ mod tests {
     use crate::mm::pmm;
     use crate::object::{DEBUG_LOG_RIGHTS, Object};
     use crate::sched::ExitStatus;
-    use crate::user::TEST_EXIT_ZERO_ELF;
     use crate::user::identity::Identity;
     use crate::user::process::{self, Process, SpawnError, spawn_with_log};
+    use crate::user::{TEST_EXIT_ZERO_ELF, TEST_SPIN_ELF};
 
     const UNLIMITED: JobLimits = JobLimits::UNLIMITED;
     const ZERO: JobLimits = JobLimits {
@@ -443,6 +576,114 @@ mod tests {
         drop(process);
         assert_eq!(job.usage(), before);
         assert_eq!(root.usage(), root_before);
+    });
+
+    ktest!(job_kill_ends_subtree, {
+        let job = child(&Job::root(), UNLIMITED);
+        let below = child(&job, UNLIMITED);
+        let spinners: Vec<Arc<Process>> = (0..3)
+            .map(|_| {
+                let spin = process::spawn(
+                    &below,
+                    TEST_SPIN_ELF,
+                    "spin",
+                    Identity::ROOT,
+                    alloc::vec![],
+                    b"",
+                );
+                spin.expect("spin loads").1
+            })
+            .collect();
+        let mut listed = Vec::new();
+        job.for_each_pid(|pid| listed.push(pid));
+        listed.sort_unstable();
+        let mut pids: Vec<u64> = spinners.iter().map(|p| p.pid).collect();
+        pids.sort_unstable();
+        assert_eq!(listed, pids, "the subtree's processes");
+        assert!(job.pids().is_empty(), "all three are in the child job");
+        job.kill();
+        for spinner in &spinners {
+            assert_eq!(
+                spinner.wait_exit(),
+                ExitStatus::Killed {
+                    vector: sumi_abi::KILL_BY_MANAGE
+                }
+            );
+        }
+        let mut left = 0;
+        job.for_each_pid(|_| left += 1);
+        assert_eq!(left, 0);
+        drop(spinners);
+        assert_eq!(job.usage().processes, 0);
+        drop(below);
+        assert_eq!(job.usage(), ZERO);
+    });
+
+    ktest!(find_process_stays_in_the_subtree, {
+        let (a, b) = (
+            child(&Job::root(), UNLIMITED),
+            child(&Job::root(), UNLIMITED),
+        );
+        let below = child(&a, UNLIMITED);
+        let spin = |job| {
+            process::spawn(
+                job,
+                TEST_SPIN_ELF,
+                "spin",
+                Identity::ROOT,
+                alloc::vec![],
+                b"",
+            )
+            .expect("spin loads")
+        };
+        let (pid, spinner) = spin(&below);
+        assert!(
+            a.find_process(pid)
+                .is_some_and(|p| Arc::ptr_eq(&p, &spinner))
+        );
+        assert!(Job::root().find_process(pid).is_some());
+        assert!(b.find_process(pid).is_none(), "another subtree");
+        assert!(a.find_process(u64::MAX).is_none());
+        spinner.kill();
+        spinner.wait_exit();
+        // Ended, it can no longer be found.
+        assert!(a.find_process(pid).is_none());
+    });
+
+    ktest!(job_depth_is_bounded, {
+        let mut chain = alloc::vec![Job::root()];
+        let mut ended = None;
+        for _ in 0..JOB_DEPTH_MAX + 5 {
+            match Job::new_child(chain.last().unwrap(), UNLIMITED) {
+                Ok(job) => chain.push(job),
+                Err(e) => {
+                    ended = Some(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(ended, Some(Error::NoMemory));
+        assert_eq!(
+            chain.len(),
+            JOB_DEPTH_MAX + 1,
+            "the root and JOB_DEPTH_MAX levels"
+        );
+        let top = chain[1].clone();
+        // Dropping all but the deepest leaves the chain held by it alone; dropping it then
+        // frees the whole chain.
+        let leaf = chain.pop().unwrap();
+        chain.truncate(1);
+        let before = Job::root().usage().kernel_bytes;
+        assert_eq!(
+            top.usage().kernel_bytes,
+            (JOB_DEPTH_MAX as u64 - 1) * JOB_BYTES
+        );
+        drop(top);
+        drop(leaf);
+        assert_eq!(
+            Job::root().usage().kernel_bytes,
+            before - JOB_DEPTH_MAX as u64 * JOB_BYTES
+        );
     });
 
     ktest!(pids_never_repeat, {

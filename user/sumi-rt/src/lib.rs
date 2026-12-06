@@ -12,16 +12,18 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub use sumi_abi::{
-    Error, Handle, KILL_BY_MANAGE, MAP_EXEC, MAP_WRITE, MsgInfo, ProcessStatus, SIG_EXITED,
-    SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING,
-    SpawnArgs, SpawnIdentity, Stamp, WAIT_FOREVER, WaitResult, rights,
+    DEBUG_PROCESS_RIGHTS, Error, Handle, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, MAP_EXEC,
+    MAP_WRITE, MAX_GROUPS, MsgInfo, OPENED_PROCESS_RIGHTS, PROCESS_RIGHTS, ProcessStatus,
+    SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED,
+    STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp, WAIT_FOREVER, WaitResult, rights,
 };
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
-    SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_PROCESS_KILL,
-    SYS_PROCESS_STATUS, SYS_SPAWN, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP,
-    SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE,
-    SYS_WAITSET_WAIT, SYS_YIELD,
+    SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE,
+    SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL,
+    SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SPAWN, SYS_VMO_CREATE, SYS_VMO_MAP,
+    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
+    SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD,
 };
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
@@ -434,6 +436,75 @@ pub fn process_status(h: Handle) -> Result<ProcessStatus, Error> {
 /// Ends the process `h`.
 pub fn process_kill(h: Handle) -> Result<(), Error> {
     check(syscall6(SYS_PROCESS_KILL, [h.0 as u64, 0, 0, 0, 0, 0])).map(|_| ())
+}
+
+/// A handle from a system call result.
+fn handle(result: i64) -> Result<Handle, Error> {
+    let h = check(result)?;
+    u32::try_from(h).map(Handle).map_err(|_| Error::Invalid)
+}
+
+/// Creates a job below `parent` with `limits`; returns its handle (with [`JOB_RIGHTS`]).
+pub fn job_create(parent: Handle, limits: &JobLimits) -> Result<Handle, Error> {
+    handle(job_create_raw(parent, limits as *const JobLimits as u64))
+}
+
+/// The raw `job_create(parent, limits)` system call, with any arguments: returns the handle or
+/// a negative [`Error`] code.
+pub fn job_create_raw(parent: Handle, limits: u64) -> i64 {
+    syscall6(SYS_JOB_CREATE, [parent.0 as u64, limits, 0, 0, 0, 0])
+}
+
+/// Fills the start of `pids` with the pids of the live processes in the job `h` and the jobs
+/// below it; returns how many there are, which may be more than `pids.len()`.
+pub fn job_list(h: Handle, pids: &mut [u64]) -> Result<u64, Error> {
+    check(job_list_raw(h, pids.as_mut_ptr() as u64, pids.len() as u64))
+}
+
+/// The raw `job_list(h, pids_out, cap)` system call, with any arguments: returns the count or
+/// a negative [`Error`] code.
+pub fn job_list_raw(h: Handle, pids_out: u64, cap: u64) -> i64 {
+    syscall6(SYS_JOB_LIST, [h.0 as u64, pids_out, cap, 0, 0, 0])
+}
+
+/// Kills every process in the job `h` and the jobs below it.
+pub fn job_kill(h: Handle) -> Result<(), Error> {
+    check(syscall6(SYS_JOB_KILL, [h.0 as u64, 0, 0, 0, 0, 0])).map(|_| ())
+}
+
+/// A handle (with [`OPENED_PROCESS_RIGHTS`], never `INSPECT`) to the process `pid` in the job
+/// `h` or a job below it.
+pub fn job_open_process(h: Handle, pid: u64) -> Result<Handle, Error> {
+    handle(syscall6(
+        SYS_JOB_OPEN_PROCESS,
+        [h.0 as u64, pid, 0, 0, 0, 0],
+    ))
+}
+
+/// Fills `buf` from the memory of the process `h` (which needs `INSPECT`) at `addr`.
+pub fn process_read_memory(h: Handle, addr: u64, buf: &mut [u8]) -> Result<(), Error> {
+    check(process_read_memory_raw(
+        h,
+        addr,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    ))
+    .map(|_| ())
+}
+
+/// The raw `process_read_memory(h, addr, buf, len)` system call, with any arguments: returns 0
+/// or a negative [`Error`] code.
+pub fn process_read_memory_raw(h: Handle, addr: u64, buf: u64, len: u64) -> i64 {
+    syscall6(SYS_PROCESS_READ_MEMORY, [h.0 as u64, addr, buf, len, 0, 0])
+}
+
+/// A handle (with [`DEBUG_PROCESS_RIGHTS`], `INSPECT` included) to any process `pid`, through
+/// the debug authority, which exists only when the kernel was booted with `sumi.sip=off`.
+pub fn debug_open_process(debug_authority: Handle, pid: u64) -> Result<Handle, Error> {
+    handle(syscall6(
+        SYS_DEBUG_OPEN_PROCESS,
+        [debug_authority.0 as u64, pid, 0, 0, 0, 0],
+    ))
 }
 
 /// Ends the process with `code`.

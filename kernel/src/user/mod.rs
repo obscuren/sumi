@@ -7,7 +7,12 @@ pub mod process;
 pub mod syscalls;
 pub mod usercopy;
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::object::authority::{self, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS};
+use crate::object::job::Job;
+use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
 
 /// The first userspace program (`user/init`), built by `cargo xtask` and embedded here.
 pub static INIT_ELF: &[u8] = include_bytes!(env!("SUMI_INIT_ELF"));
@@ -67,6 +72,37 @@ pub static TEST_BLOCKER_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_BLOCKER_ELF"
 /// set, writes `ready` on its bootstrap's `report`, and blocks.
 #[cfg(feature = "ktest")]
 pub static TEST_HOARDER_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HOARDER_ELF"));
+
+/// Test fixture (`user/testprogs`): checks the identity authority, job handles, `INSPECT` and
+/// the debug authority; exits with 0 if every rule held, else with the number of the first
+/// check that failed. Started without a debug log, it idles until killed.
+#[cfg(feature = "ktest")]
+pub static TEST_AUTHORITY_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_AUTHORITY_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): spawns copies of itself as other identities through the
+/// identity authority and checks their stamps (ruling R20); exits with 0 if every check held.
+#[cfg(feature = "ktest")]
+pub static TEST_SPAWN_AS_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SPAWN_AS_ELF"));
+
+/// What init is started with (ruling R4): its bootstrap handles, and their names (each
+/// followed by a NUL). They are `debug_log`, `root_job` and `identity_authority`, then
+/// `debug_authority` only if SIP is off (see [`authority`]).
+pub fn init_bootstrap() -> (Vec<(Object, u32)>, Vec<u8>) {
+    let mut handles = alloc::vec![
+        (Object::DebugLog, DEBUG_LOG_RIGHTS),
+        (Object::Job(Job::root()), JOB_RIGHTS),
+        (
+            Object::IdentityAuthority(authority::identity_authority()),
+            IDENTITY_AUTHORITY_RIGHTS,
+        ),
+    ];
+    let mut names = b"debug_log\0root_job\0identity_authority\0".to_vec();
+    if let Some(debug) = authority::debug_authority() {
+        handles.push((Object::DebugAuthority(debug), DEBUG_AUTHORITY_RIGHTS));
+        names.extend_from_slice(b"debug_authority\0");
+    }
+    (handles, names)
+}
 
 /// The next process id; ids start at 1 and are never reused during a boot.
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);

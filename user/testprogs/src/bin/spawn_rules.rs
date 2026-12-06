@@ -123,7 +123,8 @@ fn main() -> i64 {
     check!(13, spawn_raw(KERNEL_PTR) == Error::Fault as i64);
     check!(13, spawn_raw(0) == Error::Fault as i64);
 
-    // Spawning as another identity needs the identity authority, which nobody has yet.
+    // Spawning as another identity needs the identity authority (`authority_rules` and
+    // `spawn_as` check its rights); this program has none, and 0 names no handle.
     let identity = SpawnIdentity {
         uid: 1000,
         gid: 1000,
@@ -131,7 +132,7 @@ fn main() -> i64 {
     };
     check!(
         14,
-        spawn(job, elf, &[a], b"a\0", "x", Some(&identity)) == Err(Error::AccessDenied)
+        spawn(job, elf, &[a], b"a\0", "x", Some(&identity)) == Err(Error::BadHandle)
     );
 
     // The job needs SPAWN, the image READ; each must be of its own type.

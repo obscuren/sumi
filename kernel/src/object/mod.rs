@@ -1,5 +1,6 @@
 //! Kernel objects, and the per-process handle tables that name them.
 
+pub mod authority;
 pub mod channel;
 pub mod handle;
 pub mod job;
@@ -27,14 +28,19 @@ pub enum Object {
     Job(Arc<job::Job>),
     /// A process; it asserts `SIG_EXITED` once it has ended.
     Process(Arc<Process>),
+    /// The identity authority; `SPAWN_AS` lets the holder spawn as any identity.
+    IdentityAuthority(&'static authority::IdentityAuthority),
+    /// The debug authority (only with SIP off); `INSPECT` lets the holder open any process
+    /// with `INSPECT`.
+    DebugAuthority(&'static authority::DebugAuthority),
 }
 
 /// The rights of the debug-log handle the kernel gives the programs it starts.
 pub const DEBUG_LOG_RIGHTS: u32 = rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
 
-/// The rights of a job handle the kernel hands out (init's `root_job`): never `INSPECT`.
-pub const JOB_RIGHTS: u32 =
-    rights::SPAWN | rights::MANAGE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a job handle the kernel hands out (init's `root_job`, `job_create`): never
+/// `INSPECT`.
+pub const JOB_RIGHTS: u32 = sumi_abi::JOB_RIGHTS;
 
 /// The handles of the programs the kernel tests start directly, without a bootstrap channel
 /// (`HandleTable::with_initial`): a debug-log handle as `Handle(1)`.

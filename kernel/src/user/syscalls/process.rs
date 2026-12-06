@@ -1,12 +1,13 @@
-//! Process system calls: `spawn`, `process_status` and `process_kill`.
+//! Process system calls: `spawn`, `process_status`, `process_kill`, `process_read_memory`
+//! and `debug_open_process`.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use sumi_abi::{
-    Error, Handle, PROCESS_RIGHTS, ProcessStatus, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX,
-    SPAWN_NAMES_MAX, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity,
-    rights,
+    DEBUG_PROCESS_RIGHTS, Error, Handle, PROCESS_RIGHTS, ProcessStatus, SPAWN_MAX_HANDLES,
+    SPAWN_NAME_MAX, SPAWN_NAMES_MAX, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs,
+    SpawnIdentity, rights,
 };
 
 use super::{handle_arg, job, lookup};
@@ -15,8 +16,12 @@ use crate::object::handle::HandleTable;
 use crate::object::job::{Charge, ChargeKind, Job};
 use crate::object::memory::MemoryObject;
 use crate::sched::{self, ExitStatus};
+use crate::user::identity::Identity;
 use crate::user::process::{self, Process, names_match};
-use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
+use crate::user::usercopy::{
+    check_user_bounds, check_user_readable, check_user_writable, copy_from_user, copy_to_user,
+    read_translated,
+};
 
 /// The process `h` names, if `h` holds `required`.
 fn process_object(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<Process>, Error> {
@@ -76,12 +81,11 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     if nhandles > SPAWN_MAX_HANDLES || names_len > SPAWN_NAMES_MAX || name_len > SPAWN_NAME_MAX {
         return Err(Error::Invalid);
     }
-    if !args.identity.is_null() {
-        let mut identity = [0u8; size_of::<SpawnIdentity>()];
-        copy_from_user(&mut identity, args.identity as u64)?;
-        // Spawning as another identity needs the identity authority, which comes in phase 6.
-        return Err(Error::AccessDenied);
-    }
+    let identity = if args.identity.is_null() {
+        caller.identity
+    } else {
+        spawn_identity(&caller, args.identity as u64)?
+    };
     let mut raw = [0u8; 4 * SPAWN_MAX_HANDLES];
     copy_from_user(&mut raw[..4 * nhandles], args.handles as u64)?;
     let mut list = [Handle(0); SPAWN_MAX_HANDLES];
@@ -105,7 +109,7 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
 
     let (elf_charge, elf) = copy_image(&caller.job, &elf_vmo)?;
     drop(elf_vmo);
-    let prepared = process::prepare(&job, &elf, name, caller.identity, nhandles, names)?;
+    let prepared = process::prepare(&job, &elf, name, identity, nhandles, names)?;
     drop(elf);
     drop(elf_charge);
 
@@ -133,6 +137,30 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     // this does not fail.
     copy_to_user(out, &handle.0.to_ne_bytes())?;
     Ok(pid)
+}
+
+/// The identity a spawn asks for with the [`SpawnIdentity`] at `at`: `Fault` if it is not
+/// readable; for its `authority`, `BadHandle`, `WrongType` or `AccessDenied` unless it names
+/// the identity authority with `SPAWN_AS` in `caller`'s table; `Invalid` for more than
+/// `MAX_GROUPS` groups.
+fn spawn_identity(caller: &Process, at: u64) -> Result<Identity, Error> {
+    let mut image = [0u8; size_of::<SpawnIdentity>()];
+    copy_from_user(&mut image, at)?;
+    let asked = SpawnIdentity::from_bytes(&image);
+    let authority = lookup(
+        &caller.handles.lock(),
+        Handle(asked.authority),
+        rights::SPAWN_AS,
+        |object| match object {
+            Object::IdentityAuthority(authority) => Some(authority),
+            _ => None,
+        },
+    )?;
+    let groups = asked
+        .groups
+        .get(..asked.ngroups as usize)
+        .ok_or(Error::Invalid)?;
+    authority.identity(asked.uid, asked.gid, groups)
 }
 
 /// The image in `vmo` (all of it), copied into a buffer charged to `job` (the caller's) as
@@ -181,4 +209,64 @@ pub(super) fn process_kill(h: u64) -> Result<u64, Error> {
     let process = process_object(&caller.handles.lock(), h, rights::MANAGE)?;
     process.kill();
     Ok(0)
+}
+
+/// Bytes of another process's memory copied per step, through a buffer on the kernel stack.
+const READ_CHUNK: u64 = 4096;
+
+/// `process_read_memory(h, addr, buf, len)`: copies `len` bytes of the memory of the process
+/// `h` (with `INSPECT`) at `addr` to `buf`. Returns 0.
+///
+/// Order of checks: `h`; the caller's buffer and the target range's bounds (`Fault`); the
+/// target still has its address space (`Invalid`); the whole target range mapped readable
+/// (`Fault`). Then it copies page by page (ruling R21): each page into a kernel buffer under the
+/// target's address-space lock, which is released before the buffer goes to the caller (whose
+/// own lock `copy_to_user` takes). So no thread ever holds two address-space locks.
+pub(super) fn process_read_memory(h: u64, addr: u64, buf: u64, len: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let caller = sched::current_process().ok_or(Error::BadHandle)?;
+    let target = process_object(&caller.handles.lock(), h, rights::INSPECT)?;
+    check_user_writable(&caller.space(), buf, len)?;
+    check_user_bounds(addr, len)?;
+    target
+        .with_space(|space| check_user_readable(space, addr, len))
+        .ok_or(Error::Invalid)??;
+    let mut chunk = [0u8; READ_CHUNK as usize];
+    let mut done = 0;
+    while done < len {
+        let at = addr + done;
+        let n = (len - done).min(READ_CHUNK - at % READ_CHUNK);
+        let piece = &mut chunk[..n as usize];
+        target
+            .with_space(|space| read_translated(space, at, piece))
+            .ok_or(Error::Invalid)??;
+        copy_to_user(buf + done, piece)?;
+        done += n;
+    }
+    Ok(0)
+}
+
+/// `debug_open_process(debug_authority, pid)`: returns a handle with [`DEBUG_PROCESS_RIGHTS`]
+/// (`INSPECT` included) to the live process `pid`, wherever it is. `debug_authority` must name
+/// the debug authority with `INSPECT`; with SIP on there is none, so this always fails.
+pub(super) fn debug_open_process(debug_authority: u64, pid: u64) -> Result<u64, Error> {
+    let h = handle_arg(debug_authority)?;
+    let caller = sched::current_process().ok_or(Error::BadHandle)?;
+    let authority = lookup(
+        &caller.handles.lock(),
+        h,
+        rights::INSPECT,
+        |object| match object {
+            Object::DebugAuthority(authority) => Some(authority),
+            _ => None,
+        },
+    )?;
+    let process = authority.find_process(pid).ok_or(Error::Invalid)?;
+    // The process is dropped, if this was its last reference, after the lock is released.
+    let h = caller
+        .handles
+        .lock()
+        .insert(Object::Process(process.clone()), DEBUG_PROCESS_RIGHTS);
+    drop(process);
+    Ok(u64::from(h?.0))
 }

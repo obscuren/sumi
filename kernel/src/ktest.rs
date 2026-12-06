@@ -92,20 +92,29 @@ fn check_unique_names() {
 }
 
 /// Runs the tests selected by `cmdline` and exits QEMU. Never returns.
+///
+/// With `ktest=<name>` only that test runs: a `should_panic` test passes in the panic handler;
+/// a normal one prints its `ok` line and `ktest: 1 passed` (ruling R5). Otherwise every normal
+/// test runs, and the `should_panic` tests are listed for the runner to boot one by one.
 pub fn run(cmdline: &str) -> ! {
     let selected = cmdline
         .split_whitespace()
         .find_map(|w| w.strip_prefix("ktest="));
     if let Some(name) = selected {
         check_unique_names();
-        let Some(t) = tests().iter().find(|t| t.name == name && t.should_panic) else {
-            serial_println!("ktest: no should_panic test `{name}`");
+        let Some(t) = tests().iter().find(|t| t.name == name) else {
+            serial_println!("ktest: no test `{name}`");
             qemu::exit(QemuExit::Failure);
         };
         run_one(t);
-        // Reaching here means a should_panic test returned normally.
-        serial_println!("test {} ... FAILED (did not panic)", t.name);
-        qemu::exit(QemuExit::Failure);
+        if t.should_panic {
+            // Reaching here means a should_panic test returned normally.
+            serial_println!("test {} ... FAILED (did not panic)", t.name);
+            qemu::exit(QemuExit::Failure);
+        }
+        serial_println!("test {} ... ok", t.name);
+        serial_println!("ktest: 1 passed");
+        qemu::exit(QemuExit::Success);
     }
 
     check_unique_names();

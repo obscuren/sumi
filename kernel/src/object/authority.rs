@@ -1,0 +1,296 @@
+//! The kernel's two authorities: objects whose handles allow what no user id does.
+//!
+//! - The **identity authority** ([`IdentityAuthority`]): one, made at boot ([`init`]) and given
+//!   to init. With `SPAWN_AS`, its holder spawns processes acting as any identity.
+//! - The **debug authority** ([`DebugAuthority`]): turns any pid into a process handle with
+//!   `INSPECT` (`debug_open_process`). It exists only when the kernel was booted with
+//!   `sumi.sip=off`, system integrity protection off: [`init`] makes it then and only then,
+//!   and nothing else can make one (its constructor is private to this module). So with SIP on
+//!   no handle to it can exist, and only a spawner can read a process's memory.
+//!
+//! Neither has any state: what a handle to one allows lies in its rights. What each allows is
+//! a method on it, so only code holding one (from a handle) can do it.
+
+use alloc::sync::Arc;
+
+use sumi_abi::{Error, rights};
+
+use crate::boot;
+use crate::klog::kwarn;
+use crate::object::job::Job;
+use crate::user::identity::Identity;
+use crate::user::process::Process;
+
+/// Holding it with `SPAWN_AS` allows spawning as any identity.
+#[derive(Debug)]
+pub struct IdentityAuthority {
+    _private: (),
+}
+
+/// Holding it with `INSPECT` allows opening any process with `INSPECT`. Exists only with SIP
+/// off.
+#[derive(Debug)]
+pub struct DebugAuthority {
+    _private: (),
+}
+
+impl IdentityAuthority {
+    /// The identity `uid`, `gid`, `groups` to spawn a process as; `Invalid` for more than
+    /// `MAX_GROUPS` groups.
+    pub fn identity(&self, uid: u32, gid: u32, groups: &[u32]) -> Result<Identity, Error> {
+        Identity::new(uid, gid, groups)
+    }
+}
+
+impl DebugAuthority {
+    /// The live process `pid`, wherever it is.
+    pub fn find_process(&self, pid: u64) -> Option<Arc<Process>> {
+        Job::root().find_process(pid)
+    }
+}
+
+/// The rights of init's identity-authority handle.
+pub const IDENTITY_AUTHORITY_RIGHTS: u32 = rights::SPAWN_AS | rights::DUPLICATE | rights::TRANSFER;
+
+/// The rights of init's debug-authority handle (with SIP off).
+pub const DEBUG_AUTHORITY_RIGHTS: u32 = rights::INSPECT | rights::DUPLICATE | rights::TRANSFER;
+
+static IDENTITY: spin::Once<IdentityAuthority> = spin::Once::new();
+static DEBUG: spin::Once<Option<DebugAuthority>> = spin::Once::new();
+
+/// Makes the identity authority, and the debug authority if the kernel command line turns SIP
+/// off (logging a warning then). Call once, at boot, before any process starts.
+pub fn init() {
+    IDENTITY.call_once(|| IdentityAuthority { _private: () });
+    DEBUG.call_once(|| {
+        boot::sip_off(boot::cmdline()).then(|| {
+            kwarn!(tag: "sip", "system integrity protection is off");
+            DebugAuthority { _private: () }
+        })
+    });
+}
+
+/// The identity authority.
+pub fn identity_authority() -> &'static IdentityAuthority {
+    IDENTITY.get().expect("authority: used before init")
+}
+
+/// The debug authority, if SIP is off.
+pub fn debug_authority() -> Option<&'static DebugAuthority> {
+    DEBUG.get().expect("authority: used before init").as_ref()
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use alloc::string::String;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use sumi_abi::{JOB_RIGHTS, JobLimits, KILL_BY_MANAGE};
+
+    use super::*;
+    use crate::klog;
+    use crate::ktest::ktest;
+    use crate::object::channel::{self, END_RIGHTS, Message};
+    use crate::object::handle::HandleTable;
+    use crate::object::job::Job;
+    use crate::object::memory::{MemoryObject, VMO_RIGHTS};
+    use crate::object::{DEBUG_LOG_RIGHTS, Object};
+    use crate::sched::ExitStatus;
+    use crate::user::identity::Identity;
+    use crate::user::process::{Process, spawn};
+    use crate::user::{TEST_AUTHORITY_RULES_ELF, TEST_SPAWN_AS_ELF, init_bootstrap};
+
+    const KILLED: ExitStatus = ExitStatus::Killed {
+        vector: KILL_BY_MANAGE,
+    };
+
+    fn child_job() -> alloc::sync::Arc<Job> {
+        Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job")
+    }
+
+    /// A memory object charged to `job` holding `elf`.
+    fn elf_object(job: &alloc::sync::Arc<Job>, elf: &[u8]) -> Object {
+        let vmo = MemoryObject::create(job, elf.len() as u64).expect("room for the image");
+        vmo.write(0, elf).expect("in range");
+        Object::Memory(vmo)
+    }
+
+    /// The names in init's bootstrap.
+    fn init_names() -> Vec<String> {
+        let (_, names) = init_bootstrap();
+        names
+            .split(|&b| b == 0)
+            .filter(|n| !n.is_empty())
+            .map(|n| String::from_utf8(n.to_vec()).expect("UTF-8"))
+            .collect()
+    }
+
+    /// Starts an idle copy of `authority_rules` (no handles) in `job`.
+    fn idle(job: &alloc::sync::Arc<Job>) -> (u64, alloc::sync::Arc<Process>) {
+        spawn(
+            job,
+            TEST_AUTHORITY_RULES_ELF,
+            "idle",
+            Identity::ROOT,
+            vec![],
+            b"",
+        )
+        .expect("authority_rules loads")
+    }
+
+    /// Runs `authority_rules` as root in a job of its own, beside an idle sibling, with an idle
+    /// process in another job, the identity authority without `SPAWN_AS`, and `debug` (the
+    /// debug authority) if given. Checks that it exited with 0, then that everything it and the
+    /// idle processes held was released; returns its log.
+    fn run_authority_rules(debug: Option<Object>) -> String {
+        let (job, other) = (child_job(), child_job());
+        let (sibling_pid, sibling) = idle(&job);
+        let (outside_pid, outside) = idle(&other);
+        let (ours, theirs) = channel::create(&Job::root()).expect("room for a channel");
+        let mut pids = Message::new(&Job::root(), Identity::ROOT.stamp(0), 16, 0).unwrap();
+        pids.bytes_mut()[..8].copy_from_slice(&sibling_pid.to_ne_bytes());
+        pids.bytes_mut()[8..].copy_from_slice(&outside_pid.to_ne_bytes());
+        ours.write(pids, &mut HandleTable::new(&Job::root()), &[])
+            .expect("room in the queue");
+        let mut handles = vec![
+            (Object::DebugLog, DEBUG_LOG_RIGHTS),
+            (Object::Job(job.clone()), JOB_RIGHTS),
+            (elf_object(&job, TEST_AUTHORITY_RULES_ELF), VMO_RIGHTS),
+            (
+                Object::IdentityAuthority(identity_authority()),
+                IDENTITY_AUTHORITY_RIGHTS & !rights::SPAWN_AS,
+            ),
+            (Object::Channel(theirs), END_RIGHTS),
+        ];
+        let mut names = b"debug_log\0job\0self_elf\0weak_authority\0pids\0".to_vec();
+        if let Some(debug) = debug {
+            handles.push((debug, DEBUG_AUTHORITY_RIGHTS));
+            names.extend_from_slice(b"debug_authority\0");
+        }
+        let mut status = None;
+        let log = klog::capture(|| {
+            let (_, rules) = spawn(
+                &job,
+                TEST_AUTHORITY_RULES_ELF,
+                "authority_rules",
+                Identity::ROOT,
+                handles,
+                &names,
+            )
+            .expect("authority_rules loads");
+            status = Some(rules.wait_exit());
+        });
+        assert_eq!(
+            status,
+            Some(ExitStatus::Exited(0)),
+            "number of the first check that failed; log:\n{log}"
+        );
+        // Root without INSPECT read nothing of the idle processes; they still run.
+        assert_eq!((sibling.status(), outside.status()), (None, None));
+        sibling.kill();
+        outside.kill();
+        assert_eq!((sibling.wait_exit(), outside.wait_exit()), (KILLED, KILLED));
+        drop((sibling, outside, ours));
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(other.usage(), JobLimits::default());
+        log
+    }
+
+    ktest!(sip_switch_reads_whole_words, {
+        assert!(boot::sip_off("sumi.sip=off"));
+        assert!(boot::sip_off("quiet sumi.sip=off ktest=a::b"));
+        assert!(!boot::sip_off(""));
+        assert!(!boot::sip_off("sumi.sip=on"));
+        assert!(!boot::sip_off("sumi.sip=offx xsumi.sip=off"));
+    });
+
+    ktest!(no_debug_authority_by_default, {
+        // The test boots do not turn SIP off (but the one for `debug_authority_reads_any`).
+        assert!(!boot::sip_off(boot::cmdline()), "this boot turned SIP off");
+        assert!(debug_authority().is_none());
+        assert_eq!(
+            init_names(),
+            ["debug_log", "root_job", "identity_authority"],
+            "init's bootstrap"
+        );
+        let (handles, _) = init_bootstrap();
+        assert!(
+            !handles
+                .iter()
+                .any(|(object, _)| matches!(object, Object::DebugAuthority(_)))
+        );
+        assert!(handles.iter().any(|&(ref object, rights)| {
+            matches!(object, Object::IdentityAuthority(_)) && rights == IDENTITY_AUTHORITY_RIGHTS
+        }));
+    });
+
+    ktest!(authority_rules_hold, {
+        let log = run_authority_rules(None);
+        assert!(log.contains("authority_rules rules held"), "log:\n{log}");
+        assert!(!log.contains("debug reads ok"), "log:\n{log}");
+    });
+
+    ktest!(spawn_as_sets_identity, {
+        let job = child_job();
+        let mut status = None;
+        let log = klog::capture(|| {
+            let handles = vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::Job(job.clone()), JOB_RIGHTS),
+                (elf_object(&job, TEST_SPAWN_AS_ELF), VMO_RIGHTS),
+                (
+                    Object::IdentityAuthority(identity_authority()),
+                    IDENTITY_AUTHORITY_RIGHTS,
+                ),
+            ];
+            let (_, spawner) = spawn(
+                &job,
+                TEST_SPAWN_AS_ELF,
+                "spawn_as",
+                Identity::ROOT,
+                handles,
+                b"debug_log\0job\0self_elf\0identity_authority\0",
+            )
+            .expect("spawn_as loads");
+            status = Some(spawner.wait_exit());
+        });
+        assert_eq!(
+            status,
+            Some(ExitStatus::Exited(0)),
+            "number of the first check that failed; log:\n{log}"
+        );
+        assert!(
+            log.contains("spawn_as stamp uid 1000 gid 1000 groups [100]\n"),
+            "log:\n{log}"
+        );
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    // Runs alone in a boot with `sumi.sip=off` (xtask, ruling R5); in the full run, with SIP
+    // on, it checks that there is no debug authority.
+    ktest!(debug_authority_reads_any, {
+        let Some(debug) = debug_authority() else {
+            assert!(!boot::sip_off(boot::cmdline()), "SIP is off without one");
+            assert!(!init_names().iter().any(|n| n == "debug_authority"));
+            return;
+        };
+        assert!(boot::sip_off(boot::cmdline()));
+        assert_eq!(
+            init_names(),
+            [
+                "debug_log",
+                "root_job",
+                "identity_authority",
+                "debug_authority"
+            ],
+            "init's bootstrap"
+        );
+        let log = run_authority_rules(Some(Object::DebugAuthority(debug)));
+        assert!(
+            log.contains("authority_rules debug reads ok"),
+            "log:\n{log}"
+        );
+        assert!(log.contains("authority_rules rules held"), "log:\n{log}");
+    });
+}

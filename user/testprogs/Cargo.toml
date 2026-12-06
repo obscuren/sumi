@@ -78,6 +78,18 @@ path = "src/bin/hoarder.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "authority_rules"
+path = "src/bin/authority_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "spawn_as"
+path = "src/bin/spawn_as.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-rt = { path = "../sumi-rt" }

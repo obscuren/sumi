@@ -12,6 +12,9 @@
 //! scheduler reactivates the process's address space before resuming it. The address-space
 //! lock is held for the check only, not for the copy. (More threads per process, and SMP in
 //! phase 5, will need a fault-tolerant copy instead.)
+//!
+//! Another process's memory is read differently ([`read_translated`]): through that address
+//! space's page tables and the HHDM, under its lock, never through the active address space.
 
 use core::arch::asm;
 
@@ -21,6 +24,7 @@ use x86_64::VirtAddr;
 use x86_64::structures::paging::PageTableFlags;
 
 use crate::arch::x86_64::smap_enabled;
+use crate::boot;
 use crate::mm::vmm::AddressSpace;
 use crate::sched;
 
@@ -163,6 +167,34 @@ pub fn check_user_readable(space: &AddressSpace, src: u64, len: u64) -> Result<(
 /// Takes no lock and reads only page tables.
 pub fn check_user_writable(space: &AddressSpace, dst: u64, len: u64) -> Result<(), Error> {
     check_pages(space, dst, len, PageTableFlags::WRITABLE)
+}
+
+/// Copies `dst.len()` bytes of user memory of `space` from `src` into `dst`, through the page
+/// tables of `space` (which need not be active) and the HHDM. `Fault` unless every page of the
+/// range is mapped present and user-accessible in `space`; nothing is copied then.
+///
+/// The caller holds the lock of `space` (it has `&AddressSpace` from it), so no page of the
+/// range is unmapped, nor its frame freed, during the copy. The process may still write those
+/// bytes meanwhile (it may run when this thread is preempted); the copy then sees a mix of old
+/// and new bytes.
+pub fn read_translated(space: &AddressSpace, src: u64, dst: &mut [u8]) -> Result<(), Error> {
+    check_user_readable(space, src, dst.len() as u64)?;
+    let mut done = 0;
+    while done < dst.len() {
+        let at = src + done as u64;
+        let n = (dst.len() - done).min((PAGE_SIZE - at % PAGE_SIZE) as usize);
+        // `at < USER_TOP` (checked above), so it is canonical.
+        let (phys, _) = space.translate(VirtAddr::new(at)).ok_or(Error::Fault)?;
+        let from = (boot::hhdm_offset() + phys.as_u64()) as *const u8;
+        // SAFETY: `phys..phys + n` lies in one frame mapped as user memory of `space`, which
+        // stays mapped while the caller holds its lock; the HHDM maps all of RAM, so `from` is
+        // valid for `n` bytes. The process's bytes are plain memory no Rust reference covers,
+        // so a concurrent write by it races only on their values; `dst` is kernel memory, so
+        // the ranges do not overlap.
+        unsafe { core::ptr::copy_nonoverlapping(from, dst[done..].as_mut_ptr(), n) };
+        done += n;
+    }
+    Ok(())
 }
 
 /// Checks that `start..start + len` lies below `USER_TOP` and that each of its pages is mapped

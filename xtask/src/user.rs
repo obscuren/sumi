@@ -92,6 +92,18 @@ const PROGRAMS: &[Program] = &[
         env: "SUMI_TEST_HOARDER_ELF",
         test_only: true,
     },
+    Program {
+        package: "testprogs",
+        bin: "authority_rules",
+        env: "SUMI_TEST_AUTHORITY_RULES_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "spawn_as",
+        env: "SUMI_TEST_SPAWN_AS_ELF",
+        test_only: true,
+    },
 ];
 
 /// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into

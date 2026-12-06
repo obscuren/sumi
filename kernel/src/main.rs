@@ -62,6 +62,7 @@ pub extern "C" fn kmain() -> ! {
         root.kernel_bytes >> 20,
         root.frames
     );
+    object::authority::init();
     sched::init(kmain_thread)
 }
 
@@ -72,17 +73,15 @@ fn kmain_thread() {
     ktest::run(boot::cmdline());
     #[cfg(not(feature = "ktest"))]
     {
-        // Init gets the debug log and the root job (ruling R4), by those names.
+        // Init gets the debug log, the root job and the authorities (ruling R4).
+        let (handles, names) = user::init_bootstrap();
         let (_, init) = user::process::spawn(
             &Job::root(),
             user::INIT_ELF,
             "init",
             user::identity::Identity::ROOT,
-            alloc::vec![
-                (object::Object::DebugLog, object::DEBUG_LOG_RIGHTS),
-                (object::Object::Job(Job::root()), object::JOB_RIGHTS),
-            ],
-            b"debug_log\0root_job\0",
+            handles,
+            &names,
         )
         .unwrap_or_else(|e| panic!("init: cannot load: {e:?}"));
         let status = init.wait_exit();

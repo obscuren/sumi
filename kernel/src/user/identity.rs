@@ -26,7 +26,6 @@ impl Identity {
 
     /// `uid` with primary group `gid` and supplementary `groups`; `Invalid` for more than
     /// [`MAX_GROUPS`] of them.
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests until spawn_as
     pub fn new(uid: u32, gid: u32, groups: &[u32]) -> Result<Identity, Error> {
         if groups.len() > MAX_GROUPS {
             return Err(Error::Invalid);

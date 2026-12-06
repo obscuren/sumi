@@ -138,8 +138,15 @@ fn boot_ktest(root: &Path, cmdline: &str) -> Result<qemu::Status, String> {
     Ok(status)
 }
 
+/// The test that needs system integrity protection off, run in a boot of its own (ruling R5).
+const SIP_OFF_TEST: &str = "sumi_kernel::object::authority::tests::debug_authority_reads_any";
+
+/// The kernel's warning when it boots with system integrity protection off.
+const SIP_OFF_WARNING: &str = "system integrity protection is off";
+
 /// Host tests (default members only, never `--workspace`), then the in-kernel tests: one boot
-/// for all normal tests plus one boot per `should_panic` test.
+/// for all normal tests, one boot per `should_panic` test, and one boot with SIP off for
+/// [`SIP_OFF_TEST`].
 fn test(root: &Path) -> Result<ExitCode, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let host = std::process::Command::new(&cargo)
@@ -184,6 +191,11 @@ fn test(root: &Path) -> Result<ExitCode, String> {
         }
         ok &= status.success && passed;
     }
+    let sip_off = boot_ktest(root, &format!("sumi.sip=off ktest={SIP_OFF_TEST}"))?;
+    let sip_off_passed = check_sip_off_boot(&sip_off.output)
+        .inspect_err(|e| eprintln!("xtask: SIP-off boot: {e}"))
+        .is_ok();
+    ok &= sip_off.success && sip_off_passed;
     if ok {
         println!("xtask: all tests passed");
     }
@@ -215,6 +227,22 @@ fn check_summary(output: &str) -> Result<usize, String> {
             "`ktest: {n} passed` but {ok_lines} `test <name> ... ok` lines"
         )),
         Some(n) => Ok(n),
+    }
+}
+
+/// Checks the output of the SIP-off boot: the kernel warned that SIP is off, and
+/// [`SIP_OFF_TEST`] ran alone and passed.
+fn check_sip_off_boot(output: &str) -> Result<(), String> {
+    if !output.contains(SIP_OFF_WARNING) {
+        return Err(format!("no `{SIP_OFF_WARNING}` warning"));
+    }
+    let pass = format!("test {SIP_OFF_TEST} ... ok");
+    if !output.lines().any(|l| l.trim_end() == pass) {
+        return Err(format!("no `{pass}` line"));
+    }
+    match check_summary(output)? {
+        1 => Ok(()),
+        n => Err(format!("{n} tests ran, not 1")),
     }
 }
 
@@ -253,6 +281,21 @@ mod tests {
         assert!(
             check_summary("test a::one ... ok\ntest a::two ... ok\nktest: 1 passed\n").is_err()
         );
+    }
+
+    #[test]
+    fn sip_off_boot_needs_warning_ok_line_and_one_test() {
+        let ok_line = format!("test {SIP_OFF_TEST} ... ok");
+        let good = format!("[warn] sip  {SIP_OFF_WARNING}\n{ok_line}\nktest: 1 passed\n");
+        assert_eq!(check_sip_off_boot(&good), Ok(()));
+        let no_warning = format!("{ok_line}\nktest: 1 passed\n");
+        assert!(check_sip_off_boot(&no_warning).is_err());
+        let other = format!("{SIP_OFF_WARNING}\ntest a::b ... ok\nktest: 1 passed\n");
+        assert!(check_sip_off_boot(&other).is_err(), "another test's line");
+        let failed = format!("{SIP_OFF_WARNING}\ntest {SIP_OFF_TEST} ... FAILED\n");
+        assert!(check_sip_off_boot(&failed).is_err());
+        let two = format!("{SIP_OFF_WARNING}\n{ok_line}\ntest a::b ... ok\nktest: 2 passed\n");
+        assert!(check_sip_off_boot(&two).is_err(), "more than the one test");
     }
 
     #[test]
