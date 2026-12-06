@@ -1,4 +1,4 @@
-//! Loads an ELF executable into a fresh user address space and starts it.
+//! Loads an ELF executable into a fresh user address space (`user::process` starts it).
 //!
 //! Every segment page gets a freshly allocated, zeroed frame into which the file bytes are
 //! copied (so neither alignment of the file offsets nor `memsz > filesz` needs special casing),
@@ -12,11 +12,9 @@ use sumi_elf::{ElfError, Segment};
 use x86_64::structures::paging::PageTableFlags;
 use x86_64::{PhysAddr, VirtAddr};
 
-use super::Process;
 use crate::boot;
-use crate::mm::pmm;
 use crate::mm::vmm::{AddressSpace, MapError};
-use crate::sched::{self, ThreadId};
+use crate::object::job::Job;
 
 const PAGE_SIZE: u64 = 4096;
 
@@ -31,22 +29,14 @@ pub enum LoadError {
     /// The image is not a valid executable for Sumi. A segment reaching into the stack or its
     /// guard page is reported as `SegmentNotUser`.
     Elf(ElfError),
-    /// Physical memory ran out.
+    /// Physical memory or kernel heap ran out, or the job's limits were reached.
     OutOfMemory,
 }
 
-/// Loads `elf` into a new process called `name` and starts its first thread, which enters
-/// ring 3 at the ELF entry point. Returns the thread's id (to `sched::join`). On error nothing
-/// is left allocated.
-pub fn spawn_user(elf: &[u8], name: &'static str) -> Result<ThreadId, LoadError> {
-    let (space, entry) = load(elf)?;
-    let process = Arc::new(Process { name, space });
-    Ok(sched::spawn_user(process, entry, USER_STACK_TOP))
-}
-
-/// Builds the address space for `elf` (segments and stack) without starting anything. Returns
-/// it with the entry point. On error nothing is left allocated.
-fn load(elf: &[u8]) -> Result<(AddressSpace, u64), LoadError> {
+/// Builds the address space for `elf` (segments and stack), charged to `job`, without
+/// starting anything. Returns it with the entry point. On error nothing is left allocated or
+/// charged.
+pub fn load(job: &Arc<Job>, elf: &[u8]) -> Result<(AddressSpace, u64), LoadError> {
     let image = sumi_elf::parse(elf).map_err(LoadError::Elf)?;
     // `parse` guarantees vaddr + memsz <= USER_TOP, so the sum cannot overflow.
     if image
@@ -57,7 +47,7 @@ fn load(elf: &[u8]) -> Result<(AddressSpace, u64), LoadError> {
         return Err(LoadError::Elf(ElfError::SegmentNotUser));
     }
     // Dropping `space` on an early return frees whatever was mapped so far.
-    let mut space = AddressSpace::new_user().ok_or(LoadError::OutOfMemory)?;
+    let mut space = AddressSpace::new_user(job).ok_or(LoadError::OutOfMemory)?;
     for seg in &image.segments {
         load_segment(&mut space, elf, seg)?;
     }
@@ -66,7 +56,7 @@ fn load(elf: &[u8]) -> Result<(AddressSpace, u64), LoadError> {
         | PageTableFlags::WRITABLE
         | PageTableFlags::NO_EXECUTE;
     for page in (USER_STACK_TOP - USER_STACK_SIZE..USER_STACK_TOP).step_by(PAGE_SIZE as usize) {
-        map_page(&mut space, page, alloc_zeroed()?, stack_flags)?;
+        map_new(&mut space, page, stack_flags)?;
     }
     Ok((space, image.entry))
 }
@@ -86,80 +76,66 @@ fn load_segment(space: &mut AddressSpace, elf: &[u8], seg: &Segment) -> Result<(
     let start = seg.vaddr & !(PAGE_SIZE - 1);
     let end = (seg.vaddr + seg.memsz).next_multiple_of(PAGE_SIZE);
     for page in (start..end).step_by(PAGE_SIZE as usize) {
-        let frame = alloc_zeroed()?;
+        let frame = map_new(space, page, flags)?;
         // The part of the file-backed range [vaddr, file_end) that lies in this page.
         let (lo, hi) = (page.max(seg.vaddr), (page + PAGE_SIZE).min(file_end));
         if lo < hi {
             let src = &file[(lo - seg.vaddr) as usize..(hi - seg.vaddr) as usize];
             let dst = (boot::hhdm_offset() + frame.as_u64() + (lo - page)) as *mut u8;
-            // SAFETY: the frame was just allocated (we own it) and the HHDM maps it; `lo - page
-            // + src.len() <= PAGE_SIZE`, and `src` is kernel memory distinct from the frame.
+            // SAFETY: the frame was just mapped into `space`, which is not active anywhere (the
+            // process has not started), so nothing else accesses it; the HHDM maps it.
+            // `lo - page + src.len() <= PAGE_SIZE`, and `src` is kernel memory distinct from
+            // the frame.
             unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
         }
-        map_page(space, page, frame, flags)?;
     }
     Ok(())
 }
 
-/// Allocates a zeroed frame.
-fn alloc_zeroed() -> Result<PhysAddr, LoadError> {
-    let frame = pmm::alloc_frame().ok_or(LoadError::OutOfMemory)?;
-    // SAFETY: the frame was just allocated, so nothing else references it; the HHDM maps it.
-    unsafe {
-        core::ptr::write_bytes(
-            (boot::hhdm_offset() + frame.as_u64()) as *mut u8,
-            0,
-            PAGE_SIZE as usize,
-        )
-    };
-    Ok(frame)
-}
-
-/// Maps `frame` at `page`, handing its ownership to `space`; frees it if that fails.
-fn map_page(
+/// Maps a new zeroed page (charged to the job of `space`) at `page`; returns its frame.
+fn map_new(
     space: &mut AddressSpace,
     page: u64,
-    frame: PhysAddr,
     flags: PageTableFlags,
-) -> Result<(), LoadError> {
-    space.map(VirtAddr::new(page), frame, flags).map_err(|e| {
-        pmm::free_frame(frame);
-        match e {
+) -> Result<PhysAddr, LoadError> {
+    space
+        .map_new(VirtAddr::new(page), flags)
+        .map_err(|e| match e {
             MapError::OutOfFrames => LoadError::OutOfMemory,
-            // `parse` rejects segments sharing a page and segments above USER_TOP, and
-            // `spawn_user` keeps them off the stack, so anything else is a loader bug.
+            // `parse` rejects segments sharing a page and segments above USER_TOP, and `load`
+            // keeps them off the stack, so anything else is a loader bug.
             e => panic!("loader: mapping {page:#x} failed: {e:?}"),
-        }
-    })
+        })
 }
 
 #[cfg(feature = "ktest")]
 mod tests {
     use super::*;
-    use crate::klog;
     use crate::ktest::ktest;
-    use crate::sched;
-    use crate::user::{INIT_ELF, TEST_BAD_PTR_ELF};
+    use crate::mm::pmm;
+    use crate::sched::ExitStatus;
+    use crate::user::process::{SpawnError, run_program, spawn_with_log};
+    use crate::user::{TEST_BAD_PTR_ELF, TEST_EXIT_ZERO_ELF};
 
-    ktest!(init_runs_and_exits, {
-        let mut code = None;
-        let log = klog::capture(|| {
-            let id = spawn_user(INIT_ELF, "init").expect("init loads");
-            code = Some(sched::join(id));
-        });
-        assert_eq!(code, Some(0));
-        assert!(
-            log.contains("init hello from userspace\n"),
-            "captured log:\n{log}"
+    ktest!(program_runs_and_exits, {
+        assert_eq!(
+            run_program(&Job::root(), TEST_EXIT_ZERO_ELF, "exit_zero"),
+            ExitStatus::Exited(0)
         );
     });
 
     ktest!(user_process_frees_its_memory, {
         // Warm up: the first run may allocate page tables for kernel windows (kernel stacks)
         // that stay.
-        assert_eq!(sched::join(spawn_user(INIT_ELF, "init").expect("loads")), 0);
+        assert_eq!(
+            run_program(&Job::root(), TEST_EXIT_ZERO_ELF, "exit_zero"),
+            ExitStatus::Exited(0)
+        );
         let before = pmm::free_frames();
-        assert_eq!(sched::join(spawn_user(INIT_ELF, "init").expect("loads")), 0);
+        assert_eq!(
+            run_program(&Job::root(), TEST_EXIT_ZERO_ELF, "exit_zero"),
+            ExitStatus::Exited(0)
+        );
         assert_eq!(pmm::free_frames(), before);
     });
 
@@ -170,10 +146,10 @@ mod tests {
         let (user_rx, user_ro, user_rw) = (present_user, present_user | nx, present_user | rw | nx);
         // Between them, the two images have text (R-X), rodata (R--) and data/bss (RW-).
         let mut kinds = (false, false, false);
-        for elf in [INIT_ELF, TEST_BAD_PTR_ELF] {
+        for elf in [TEST_EXIT_ZERO_ELF, TEST_BAD_PTR_ELF] {
             let image = sumi_elf::parse(elf).expect("parses");
             // Built but never run, so nothing races the checks below.
-            let (space, entry) = load(elf).expect("loads");
+            let (space, entry) = load(&Job::root(), elf).expect("loads");
             assert_eq!(entry, image.entry);
             let flags = |va: u64| {
                 let mask = present_user | rw | nx;
@@ -240,8 +216,8 @@ mod tests {
         assert_eq!(pmm::free_frames(), 0);
         // Not even a PML4.
         assert_eq!(
-            spawn_user(INIT_ELF, "init").err(),
-            Some(LoadError::OutOfMemory)
+            spawn_with_log(&Job::root(), TEST_EXIT_ZERO_ELF, "exit_zero").err(),
+            Some(SpawnError::OutOfMemory)
         );
         // Each frame more gets the load further; every failed attempt must give back all it
         // took, until there are enough.
@@ -249,7 +225,7 @@ mod tests {
         loop {
             head = give_back(head);
             given += 1;
-            match load(INIT_ELF) {
+            match load(&Job::root(), TEST_EXIT_ZERO_ELF) {
                 Err(LoadError::OutOfMemory) => assert_eq!(pmm::free_frames(), given),
                 Ok(loaded) => {
                     drop(loaded);
@@ -269,12 +245,12 @@ mod tests {
     ktest!(rejects_invalid_images, {
         let before = pmm::free_frames();
         assert_eq!(
-            spawn_user(b"\x7fELF", "bad").err(),
-            Some(LoadError::Elf(ElfError::TooShort))
+            spawn_with_log(&Job::root(), b"\x7fELF", "bad").err(),
+            Some(SpawnError::Elf(ElfError::TooShort))
         );
         assert_eq!(
-            spawn_user(&[0u8; 64], "bad").err(),
-            Some(LoadError::Elf(ElfError::BadMagic))
+            spawn_with_log(&Job::root(), &[0u8; 64], "bad").err(),
+            Some(SpawnError::Elf(ElfError::BadMagic))
         );
         assert_eq!(pmm::free_frames(), before);
     });

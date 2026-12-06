@@ -18,5 +18,78 @@ path = "src/bin/bad_ptr.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "handle_rules"
+path = "src/bin/handle_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "exit_zero"
+path = "src/bin/exit_zero.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "chan_rules"
+path = "src/bin/chan_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "wait_rules"
+path = "src/bin/wait_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "vmo_rules"
+path = "src/bin/vmo_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "spawner"
+path = "src/bin/spawner.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "spawn_rules"
+path = "src/bin/spawn_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "spin"
+path = "src/bin/spin.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "blocker"
+path = "src/bin/blocker.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "hoarder"
+path = "src/bin/hoarder.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "authority_rules"
+path = "src/bin/authority_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "spawn_as"
+path = "src/bin/spawn_as.rs"
+test = false
+bench = false
+
 [dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-rt = { path = "../sumi-rt" }

@@ -21,14 +21,16 @@
 //!
 //! An exception raised in ring 3 (other than NMI, #DF and #MC, which are not caused by the
 //! code they interrupt) ends only the faulting thread: it is logged as `<process>: killed by
-//! <exception> at <rip>` (plus CR2 for #PF) and the thread exits with code
-//! `USER_EXCEPTION_EXIT - vector`. Every other exception but #BP is a kernel bug and panics.
+//! <exception> at <rip>` (plus CR2 for #PF) and the thread ends with
+//! `ExitStatus::Killed { vector }`. Every other exception but #BP is a kernel bug and panics.
+//! A kernel #BP is reported on serial (never through the log lock) and execution continues.
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use x86_64::registers::control::Cr2;
 
+use super::serial::serial_println;
 use crate::klog::kwarn;
 use crate::sched;
 
@@ -215,11 +217,19 @@ const EXCEPTIONS: [(&str, &str); 32] = [
 static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 
 /// Called by `sumi_trap_common` with interrupts disabled (all gates are interrupt gates).
+///
+/// An interrupt that came from ring 3 is a kernel entry of a user thread: if the thread's
+/// process was killed meanwhile, the thread ends here instead of returning to ring 3 (in the
+/// state [`kill_user_thread`] describes). The timer interrupts a spinning thread every tick,
+/// so a kill reaches even a thread that never makes a system call.
 extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
     if frame.vector < 32 {
         exception(frame);
     } else {
         super::idt::dispatch(frame);
+        if frame.cs & 3 == 3 {
+            sched::exit_if_killed();
+        }
     }
 }
 
@@ -235,7 +245,9 @@ fn exception(frame: &mut TrapFrame) {
     }
     if frame.vector == BREAKPOINT {
         BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
-        kwarn!("{mnemonic} {name} at rip {:#x}", frame.rip);
+        // Serial only, without the log lock: an `int3` in code that holds it (the console,
+        // say) would otherwise deadlock.
+        serial_println!("trap: {mnemonic} {name} at rip {:#x}", frame.rip);
         return;
     }
     // Fatal exceptions are reported through the panic message alone: the panic handler writes to
@@ -253,9 +265,6 @@ fn exception(frame: &mut TrapFrame) {
     }
 }
 
-/// Exit code of a user thread killed by exception `vector`: `USER_EXCEPTION_EXIT - vector`.
-const USER_EXCEPTION_EXIT: i64 = -128;
-
 /// Ends the running user thread, which raised the exception in `frame` in ring 3.
 ///
 /// This exits from trap context in the same state as the `exit` system call does from
@@ -264,21 +273,27 @@ const USER_EXCEPTION_EXIT: i64 = -128;
 /// data point at. The trap frame left on that stack is never returned through; the stack is
 /// freed when the thread is reaped. Ring 3 holds no kernel locks, so logging is safe here.
 fn kill_user_thread(frame: &TrapFrame, cr2: Option<u64>) -> ! {
-    let (mnemonic, name) = EXCEPTIONS[frame.vector as usize];
-    // `exit` never returns, so no `Arc<Process>` may be live across it (it would never be
-    // dropped, leaking the address space): take the name and drop the reference here.
-    let process = sched::current_process()
-        .map(|p| p.name)
-        .expect("ring-3 exception in a kernel thread");
-    let rip = frame.rip;
-    match cr2 {
-        Some(cr2) => kwarn!(
-            tag: "user",
-            "{process}: killed by {mnemonic} {name} at {rip:#x}, cr2 {cr2:#x}"
-        ),
-        None => kwarn!(tag: "user", "{process}: killed by {mnemonic} {name} at {rip:#x}"),
+    kill_current_user_thread(frame.vector as u32, frame.rip, cr2)
+}
+
+/// Logs `<process>: killed by <exception> at <rip>` (plus CR2 for #PF) and ends the running user
+/// thread with `Killed { vector }`. The state requirements are those of [`kill_user_thread`].
+pub(super) fn kill_current_user_thread(vector: u32, rip: u64, cr2: Option<u64>) -> ! {
+    let (mnemonic, name) = EXCEPTIONS[vector as usize];
+    {
+        // `exit` never returns, so no `Arc<Process>` may be live across it (it would never be
+        // dropped, leaking the process): the reference is dropped at the end of this block.
+        let process = sched::current_process().expect("ring-3 exception in a kernel thread");
+        let process = &process.name;
+        match cr2 {
+            Some(cr2) => kwarn!(
+                tag: "user",
+                "{process}: killed by {mnemonic} {name} at {rip:#x}, cr2 {cr2:#x}"
+            ),
+            None => kwarn!(tag: "user", "{process}: killed by {mnemonic} {name} at {rip:#x}"),
+        }
     }
-    sched::exit(USER_EXCEPTION_EXIT - frame.vector as i64)
+    sched::exit_killed(vector)
 }
 
 impl fmt::Display for TrapFrame {
@@ -325,8 +340,12 @@ mod tests {
 
     ktest!(breakpoint_returns, {
         let before = BREAKPOINTS.load(Ordering::SeqCst);
-        x86_64::instructions::interrupts::int3();
-        x86_64::instructions::interrupts::int3();
+        // Not `nomem`: the handler changes BREAKPOINTS, which must be re-read afterwards.
+        // SAFETY: the #BP handler counts the trap and returns to the next instruction.
+        unsafe {
+            core::arch::asm!("int3");
+            core::arch::asm!("int3");
+        }
         assert_eq!(BREAKPOINTS.load(Ordering::SeqCst) - before, 2);
     });
 

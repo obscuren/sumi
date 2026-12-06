@@ -196,8 +196,13 @@ pub fn memory_map() -> &'static [&'static Entry] {
     unsafe { core::slice::from_raw_parts(r.entries as *const &Entry, r.count as usize) }
 }
 
+/// Whether `cmdline` turns system integrity protection off: it holds the word `sumi.sip=off`.
+/// Read once, at boot (see `object::authority`).
+pub fn sip_off(cmdline: &str) -> bool {
+    cmdline.split_whitespace().any(|w| w == "sumi.sip=off")
+}
+
 /// The kernel command line from `limine.conf` (empty if absent).
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))]
 pub fn cmdline() -> &'static str {
     match CMDLINE.response() {
         // SAFETY: Limine provides a NUL-terminated string.

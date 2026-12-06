@@ -1,14 +1,25 @@
 //! User processes: loading programs, the system calls they make, and the checked copies
 //! between user and kernel memory.
 
+pub mod identity;
 pub mod loader;
+pub mod process;
 pub mod syscalls;
 pub mod usercopy;
 
-use crate::mm::vmm::AddressSpace;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::object::authority::{self, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS};
+use crate::object::job::Job;
+use crate::object::memory::{MemoryObject, VMO_RIGHTS};
+use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
 
 /// The first userspace program (`user/init`), built by `cargo xtask` and embedded here.
 pub static INIT_ELF: &[u8] = include_bytes!(env!("SUMI_INIT_ELF"));
+
+/// The echo program (`user/echo`), which init starts from the memory object `echo_elf`.
+pub static ECHO_ELF: &[u8] = include_bytes!(env!("SUMI_ECHO_ELF"));
 
 /// Test fixture (`user/testprogs`): dereferences a null pointer.
 #[cfg(feature = "ktest")]
@@ -18,28 +29,120 @@ pub static TEST_FAULT_NULL_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FAULT_NUL
 #[cfg(feature = "ktest")]
 pub static TEST_BAD_PTR_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_BAD_PTR_ELF"));
 
-/// A user process: an address space and a name. Its threads each hold an `Arc` to it, dropped
-/// only when the thread is reaped (after it has exited and been switched out), so the address
-/// space is freed only once no CR3 refers to it.
-pub struct Process {
-    /// Tags the process's `debug_write` output; also its threads' name.
-    pub name: &'static str,
-    pub space: AddressSpace,
+/// Test fixture (`user/testprogs`): exercises the handle table through its debug-log handle;
+/// exits with 0 if every rule held, else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_HANDLE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HANDLE_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): exits with 0 at once.
+#[cfg(feature = "ktest")]
+pub static TEST_EXIT_ZERO_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_EXIT_ZERO_ELF"));
+
+/// Test fixture (`user/testprogs`): exercises channels; exits with 0 if every rule held, else
+/// with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_CHAN_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_CHAN_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): exercises signals and waiting; exits with 0 if every rule
+/// held, else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_WAIT_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_WAIT_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): exercises memory objects; exits with 0 if every rule held,
+/// else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_VMO_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_VMO_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): spawns `handle_rules` from a memory object and checks the
+/// process calls (ruling R3); exits with 0, with the first spawn's error code, or with the
+/// number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_SPAWNER_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SPAWNER_ELF"));
+
+/// Test fixture (`user/testprogs`): exercises the checks of `spawn`; exits with 0 if every
+/// rule held, else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_SPAWN_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SPAWN_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): spins forever without a system call.
+#[cfg(feature = "ktest")]
+pub static TEST_SPIN_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SPIN_ELF"));
+
+/// Test fixture (`user/testprogs`): blocks in `wait_one` on its bootstrap's `chan`.
+#[cfg(feature = "ktest")]
+pub static TEST_BLOCKER_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_BLOCKER_ELF"));
+
+/// Test fixture (`user/testprogs`): takes hold of handles, messages, a mapping and a wait
+/// set, writes `ready` on its bootstrap's `report`, and blocks.
+#[cfg(feature = "ktest")]
+pub static TEST_HOARDER_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HOARDER_ELF"));
+
+/// Test fixture (`user/testprogs`): checks the identity authority, job handles, `INSPECT` and
+/// the debug authority; exits with 0 if every rule held, else with the number of the first
+/// check that failed. Started without a debug log, it idles until killed.
+#[cfg(feature = "ktest")]
+pub static TEST_AUTHORITY_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_AUTHORITY_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): spawns copies of itself as other identities through the
+/// identity authority and checks their stamps (ruling R20); exits with 0 if every check held.
+#[cfg(feature = "ktest")]
+pub static TEST_SPAWN_AS_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SPAWN_AS_ELF"));
+
+/// What init is started with (ruling R4): its bootstrap handles, and their names (each
+/// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority` and `echo_elf` (a
+/// memory object holding [`ECHO_ELF`], charged to the root job), then `debug_authority` only
+/// if SIP is off (see [`authority`]). Panics if the root job has no room for the image: a boot
+/// failure, not a user-reachable path.
+pub fn init_bootstrap() -> (Vec<(Object, u32)>, Vec<u8>) {
+    let echo = MemoryObject::create(&Job::root(), ECHO_ELF.len() as u64)
+        .unwrap_or_else(|e| panic!("init: no room for the echo image: {e:?}"));
+    echo.write(0, ECHO_ELF).expect("the object holds the image");
+    let mut handles = alloc::vec![
+        (Object::DebugLog, DEBUG_LOG_RIGHTS),
+        (Object::Job(Job::root()), JOB_RIGHTS),
+        (
+            Object::IdentityAuthority(authority::identity_authority()),
+            IDENTITY_AUTHORITY_RIGHTS,
+        ),
+        (Object::Memory(echo), VMO_RIGHTS),
+    ];
+    let mut names = b"debug_log\0root_job\0identity_authority\0echo_elf\0".to_vec();
+    if let Some(debug) = authority::debug_authority() {
+        handles.push((Object::DebugAuthority(debug), DEBUG_AUTHORITY_RIGHTS));
+        names.extend_from_slice(b"debug_authority\0");
+    }
+    (handles, names)
+}
+
+/// The next process id; ids start at 1 and are never reused during a boot.
+static NEXT_PID: AtomicU64 = AtomicU64::new(1);
+
+/// A fresh process id, never handed out before.
+pub fn next_pid() -> u64 {
+    NEXT_PID.fetch_add(1, Ordering::Relaxed)
 }
 
 #[cfg(feature = "ktest")]
 mod tests {
-    use alloc::sync::Arc;
-
-    use sumi_abi::{SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD};
+    use sumi_abi::{Error, SIG_READABLE, SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD, rights};
     use x86_64::structures::paging::PageTableFlags;
     use x86_64::{PhysAddr, VirtAddr};
+
+    use alloc::sync::Arc;
 
     use super::*;
     use crate::boot;
     use crate::ktest::ktest;
     use crate::mm::pmm;
-    use crate::user::loader::spawn_user;
+    use crate::mm::vmm::AddressSpace;
+    use crate::object::handle::HandleTable;
+    use crate::object::job::Job;
+    use crate::object::memory::{self, MemoryObject};
+    use crate::object::{Object, channel, debug_log_initial};
+    use crate::sched::ExitStatus::{Exited, Killed};
+    use crate::user::identity::Identity;
+    use crate::user::process::{Process, run_program, spawn_with_log};
+    use crate::user::syscalls::SYS_TEST_IRQ_ENABLED;
     use crate::{sched, time};
 
     /// Where the test programs below are copied, and a user-readable data page after them.
@@ -113,24 +216,27 @@ mod tests {
         "   jne 9f",
         // A kernel pointer → Fault (-2).
         "   mov eax, {write}",
-        "   movabs rdi, 0xffff800000000000",
-        "   mov esi, 8",
+        "   mov edi, 1",
+        "   movabs rsi, 0xffff800000000000",
+        "   mov edx, 8",
         "   syscall",
         "   mov ecx, 5",
         "   cmp rax, -2",
         "   jne 9f",
         // Too long → Invalid (-3).
         "   mov eax, {write}",
-        "   mov edi, {flag}",
-        "   mov esi, 4097",
+        "   mov edi, 1",
+        "   mov esi, {flag}",
+        "   mov edx, 4097",
         "   syscall",
         "   mov ecx, 6",
         "   cmp rax, -3",
         "   jne 9f",
         // Readable user memory (the kernel put "abi ok" at FLAG) → len.
         "   mov eax, {write}",
-        "   mov edi, {flag}",
-        "   mov esi, 6",
+        "   mov edi, 1",
+        "   mov esi, {flag}",
+        "   mov edx, 6",
         "   syscall",
         "   mov ecx, 7",
         "   cmp rax, 6",
@@ -145,30 +251,41 @@ mod tests {
         // result of `debug_write`.
         "sumi_user_write:",
         "   mov eax, {write}",
-        "   mov edi, {flag} + 8",
-        "   mov rsi, qword ptr [{flag}]",
+        "   mov edi, 1",
+        "   mov esi, {flag} + 8",
+        "   mov rdx, qword ptr [{flag}]",
         "   syscall",
         "   mov rdi, rax",
         "   mov eax, {exit}",
         "   syscall",
         "   ud2",
         "sumi_user_write_end:",
-        // Sets RFLAGS.AC and NT, makes a system call, and exits with the bits among AC, NT
-        // and IF that `sysretq` did not leave as expected (AC and NT clear, IF set).
+        // Sets RFLAGS.AC, NT and TF, makes a system call, and exits with the bits among AC,
+        // NT, TF and IF that `sysretq` did not leave as expected (AC, NT and TF clear, IF set).
+        // `syscall` directly follows the `popfq` that sets TF: TF takes effect after the next
+        // instruction, and `syscall` masks it (SFMASK), so no single-step trap is taken. Had
+        // `sysretq` restored TF, the instruction after it would raise #DB and kill the thread.
         "sumi_user_rflags:",
-        "   pushfq",
-        "   or qword ptr [rsp], {ac_nt}",
-        "   popfq",
         "   mov eax, {yield_}",
+        "   pushfq",
+        "   or qword ptr [rsp], {ac_nt_tf}",
+        "   popfq",
         "   syscall",
         "   pushfq",
         "   pop rdi",
-        "   and rdi, {ac_nt_if}",
+        "   and rdi, {ac_nt_tf_if}",
         "   xor rdi, {if_}",
         "   mov eax, {exit}",
         "   syscall",
         "   ud2",
         "sumi_user_rflags_end:",
+        // Exits with -142.
+        "sumi_user_exit_neg:",
+        "   mov eax, {exit}",
+        "   mov rdi, -142",
+        "   syscall",
+        "   ud2",
+        "sumi_user_exit_neg_end:",
         // Exceptions in ring 3: #UD and, for a privileged instruction, #GP.
         "sumi_user_ud2:",
         "   ud2",
@@ -176,16 +293,389 @@ mod tests {
         "sumi_user_hlt:",
         "   hlt",
         "sumi_user_hlt_end:",
+        // #DE: divides by zero.
+        "sumi_user_div0:",
+        "   xor ecx, ecx",
+        "   div ecx",
+        "sumi_user_div0_end:",
+        // `int3` from ring 3 is #GP: every IDT gate has DPL 0.
+        "sumi_user_int3:",
+        "   int3",
+        "sumi_user_int3_end:",
+        // Exits with the result of the test-only system call that reports whether the system
+        // call body ran with interrupts enabled.
+        "sumi_user_irq:",
+        "   mov eax, {irq}",
+        "   syscall",
+        "   mov rdi, rax",
+        "   mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_irq_end:",
+        // Fills its stack page with 0x01 and logs the whole page with `debug_write`, again
+        // and again, until the kernel sets the byte at FLAG or LONG_WRITE_MAX writes are done.
+        // Exits with the number of writes, or with -1 if one did not return 4096.
+        "sumi_user_long_write:",
+        "   mov edi, {stack}",
+        "   mov ecx, 4096",
+        "   mov al, 1",
+        "   rep stosb",
+        "   xor ebx, ebx",
+        "1: mov eax, {write}",
+        "   mov edi, 1",
+        "   mov esi, {stack}",
+        "   mov edx, 4096",
+        "   syscall",
+        "   cmp rax, 4096",
+        "   jne 8f",
+        "   inc ebx",
+        "   cmp ebx, {max_writes}",
+        "   jae 2f",
+        "   cmp byte ptr [{flag}], 0",
+        "   je 1b",
+        "2: mov edi, ebx",
+        "   jmp 9f",
+        "8: mov rdi, -1",
+        "9: mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_long_write_end:",
+        // Writes an empty message on Handle(2); exits with the result.
+        "sumi_user_chan_send:",
+        "   mov eax, {chan_write}",
+        "   mov edi, 2",
+        "   xor esi, esi",
+        "   xor edx, edx",
+        "   xor r10d, r10d",
+        "   xor r8d, r8d",
+        "   syscall",
+        "   mov rdi, rax",
+        "   mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_chan_send_end:",
+        // Creates a one-page memory object, maps it writable at VMO_ADDR, writes to it and
+        // logs the 6 bytes at FLAG; then unmaps it and writes to it again, which must kill it
+        // with #PF. Exits with the number of the step that failed, or 4 if it was not killed.
+        "sumi_user_vmo_unmap_touch:",
+        "   mov eax, {vmo_create}",
+        "   mov edi, 4096",
+        "   syscall",
+        "   mov ecx, 1",
+        "   test rax, rax",
+        "   js 9f",
+        "   mov rdi, rax",
+        "   mov esi, {vmo_addr}",
+        "   mov edx, {map_write}",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   mov ecx, 2",
+        "   cmp rax, {vmo_addr}",
+        "   jne 9f",
+        "   mov byte ptr [{vmo_addr}], 1",
+        "   mov eax, {write}",
+        "   mov edi, 1",
+        "   mov esi, {flag}",
+        "   mov edx, 6",
+        "   syscall",
+        "   mov eax, {vmo_unmap}",
+        "   mov edi, {vmo_addr}",
+        "   syscall",
+        "   mov ecx, 3",
+        "   test rax, rax",
+        "   jnz 9f",
+        "   mov byte ptr [{vmo_addr}], 2",
+        "   mov ecx, 4",
+        "9: mov eax, {exit}",
+        "   mov edi, ecx",
+        "   syscall",
+        "   ud2",
+        "sumi_user_vmo_unmap_touch_end:",
+        // Creates a four-page memory object, maps it writable at VMO_ADDR and read-only after
+        // that, touches its first and last page, and exits with 0 without unmapping or closing
+        // anything; or exits with the number of the step that failed.
+        "sumi_user_vmo_map_exit:",
+        "   mov eax, {vmo_create}",
+        "   mov edi, 4 * 4096",
+        "   syscall",
+        "   mov ecx, 1",
+        "   test rax, rax",
+        "   js 9f",
+        "   mov rbx, rax",
+        "   mov rdi, rbx",
+        "   mov esi, {vmo_addr}",
+        "   mov edx, {map_write}",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   mov ecx, 2",
+        "   cmp rax, {vmo_addr}",
+        "   jne 9f",
+        "   mov rdi, rbx",
+        "   mov esi, {vmo_addr} + 4 * 4096",
+        "   xor edx, edx",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   mov ecx, 3",
+        "   cmp rax, {vmo_addr} + 4 * 4096",
+        "   jne 9f",
+        "   mov byte ptr [{vmo_addr}], 1",
+        "   mov byte ptr [{vmo_addr} + 4 * 4096 - 1], 2",
+        "   mov ecx, 4",
+        "   cmp byte ptr [{vmo_addr} + 8 * 4096 - 1], 2",
+        "   jne 9f",
+        "   xor ecx, ecx",
+        "9: mov eax, {exit}",
+        "   mov edi, ecx",
+        "   syscall",
+        "   ud2",
+        "sumi_user_vmo_map_exit_end:",
+        // Maps the memory object Handle(2) writable at VMO_ADDR and increments the quadword
+        // there until the kernel sets the byte at FLAG; exits with 0, or 1 if the map failed.
+        "sumi_user_vmo_counter:",
+        "   mov edi, 2",
+        "   mov esi, {vmo_addr}",
+        "   mov edx, {map_write}",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   mov edi, 1",
+        "   cmp rax, {vmo_addr}",
+        "   jne 9f",
+        "1: inc qword ptr [{vmo_addr}]",
+        "   cmp byte ptr [{flag}], 0",
+        "   je 1b",
+        "   xor edi, edi",
+        "9: mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_vmo_counter_end:",
+        // Maps the memory object Handle(2) read-only at VMO_ADDR (exits with 1 if that fails,
+        // 2 unless mapping it writable is AccessDenied), yields until the quadword there grows
+        // (exits with 3 if it never does), logs the 13 bytes at FLAG, then writes to it, which
+        // must kill it with #PF (exits with 4 if not).
+        "sumi_user_vmo_watcher:",
+        "   mov edi, 2",
+        "   mov esi, {vmo_addr}",
+        "   xor edx, edx",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   mov edi, 1",
+        "   cmp rax, {vmo_addr}",
+        "   jne 9f",
+        "   mov edi, 2",
+        "   mov esi, {vmo_addr} + 0x100000",
+        "   mov edx, {map_write}",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   mov edi, 2",
+        "   cmp rax, {access_denied}",
+        "   jne 9f",
+        "   mov rbx, qword ptr [{vmo_addr}]",
+        "   mov r12d, {watch_max}",
+        "1: mov eax, {yield_}",
+        "   syscall",
+        "   cmp qword ptr [{vmo_addr}], rbx",
+        "   ja 2f",
+        "   dec r12d",
+        "   jnz 1b",
+        "   mov edi, 3",
+        "   jmp 9f",
+        "2: mov eax, {write}",
+        "   mov edi, 1",
+        "   mov esi, {flag}",
+        "   mov edx, 13",
+        "   syscall",
+        "   mov qword ptr [{vmo_addr}], 0",
+        "   mov edi, 4",
+        "9: mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_vmo_watcher_end:",
+        // Creates a memory object of the size in the quadword at FLAG, then maps it writable at
+        // VMO_ADDR and unmaps it again and again, until the kernel sets the byte at FLAG + 8
+        // or VMO_LOOP_MAX rounds are done. Exits with the number of rounds, or -1 if a call
+        // failed.
+        "sumi_user_vmo_map_loop:",
+        "   mov eax, {vmo_create}",
+        "   mov rdi, qword ptr [{flag}]",
+        "   syscall",
+        "   test rax, rax",
+        "   js 8f",
+        "   mov rbx, rax",
+        "   xor r12d, r12d",
+        "1: mov rdi, rbx",
+        "   mov esi, {vmo_addr}",
+        "   mov edx, {map_write}",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   cmp rax, {vmo_addr}",
+        "   jne 8f",
+        "   mov eax, {vmo_unmap}",
+        "   mov edi, {vmo_addr}",
+        "   syscall",
+        "   test rax, rax",
+        "   jnz 8f",
+        "   inc r12d",
+        "   cmp r12d, {loop_max}",
+        "   jae 2f",
+        "   cmp byte ptr [{flag} + 8], 0",
+        "   je 1b",
+        "2: mov edi, r12d",
+        "   jmp 9f",
+        "8: mov rdi, -1",
+        "9: mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_vmo_map_loop_end:",
+        // Two of these run at once, each preempted in its system calls (T1). Creates a memory
+        // object of the size in the quadword at FLAG + 16, then maps and unmaps it again and
+        // again until the kernel sets the byte at FLAG + 8, or PRESERVE_ROUNDS_MAX rounds are
+        // done. Before each call it fills rbx, rbp, r12-r15, r10, r8 and r9 with patterns from
+        // the seed at FLAG, and checks after it that they, and the argument registers, are
+        // unchanged. Exits with 0; -1 if a call failed; -2 if a register changed.
+        "sumi_user_preserve:",
+        "   mov eax, {vmo_create}",
+        "   mov rdi, qword ptr [{flag} + 16]",
+        "   syscall",
+        "   test rax, rax",
+        "   js 8f",
+        "   mov qword ptr [{stack}], rax",
+        "   mov qword ptr [{stack} + 8], 0",
+        "1: call 5f",
+        "   mov rdi, qword ptr [{stack}]",
+        "   mov esi, {vmo_addr}",
+        "   mov edx, {map_write}",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   cmp rax, {vmo_addr}",
+        "   jne 8f",
+        "   call 7f",
+        "   cmp rdi, qword ptr [{stack}]",
+        "   jne 6f",
+        "   cmp rsi, {vmo_addr}",
+        "   jne 6f",
+        "   cmp rdx, {map_write}",
+        "   jne 6f",
+        "   call 5f",
+        "   mov edi, {vmo_addr}",
+        "   mov eax, {vmo_unmap}",
+        "   syscall",
+        "   test rax, rax",
+        "   jnz 8f",
+        "   call 7f",
+        "   cmp rdi, {vmo_addr}",
+        "   jne 6f",
+        "   inc qword ptr [{stack} + 8]",
+        "   cmp qword ptr [{stack} + 8], {preserve_max}",
+        "   jae 2f",
+        "   cmp byte ptr [{flag} + 8], 0",
+        "   je 1b",
+        "2: xor edi, edi",
+        "   jmp 9f",
+        // Fills the registers from the seed.
+        "5: mov r15, qword ptr [{flag}]",
+        "   lea rbx, [r15 + 1]",
+        "   lea rbp, [r15 + 2]",
+        "   lea r12, [r15 + 3]",
+        "   lea r13, [r15 + 4]",
+        "   lea r14, [r15 + 5]",
+        "   lea r10, [r15 + 6]",
+        "   lea r8, [r15 + 7]",
+        "   lea r9, [r15 + 8]",
+        "   ret",
+        // Checks them (rcx is free: `syscall` clobbers it).
+        "7: cmp r15, qword ptr [{flag}]",
+        "   jne 6f",
+        "   lea rcx, [r15 + 1]",
+        "   cmp rbx, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 2]",
+        "   cmp rbp, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 3]",
+        "   cmp r12, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 4]",
+        "   cmp r13, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 5]",
+        "   cmp r14, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 6]",
+        "   cmp r10, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 7]",
+        "   cmp r8, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 8]",
+        "   cmp r9, rcx",
+        "   jne 6f",
+        "   ret",
+        "6: mov rdi, -2",
+        "   jmp 9f",
+        "8: mov rdi, -1",
+        "9: mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_preserve_end:",
+        // Reads the message queued for Handle(2), a channel end, into its stack page: at most
+        // 64 bytes, no handles, the info after them. Exits with the result of `channel_read`.
+        "sumi_user_chan_read:",
+        "   mov eax, {chan_read}",
+        "   mov edi, 2",
+        "   mov esi, {stack}",
+        "   mov edx, 64",
+        "   mov r10d, {stack} + 64",
+        "   xor r8d, r8d",
+        "   mov r9d, {stack} + 128",
+        "   syscall",
+        "   mov rdi, rax",
+        "   mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_chan_read_end:",
         ".popsection",
         flag = const FLAG,
+        stack = const STACK_TOP - 0x1000,
         exit = const SYS_EXIT,
         yield_ = const SYS_YIELD,
         write = const SYS_DEBUG_WRITE,
-        ac_nt = const RFLAGS_AC | RFLAGS_NT,
-        ac_nt_if = const RFLAGS_AC | RFLAGS_NT | RFLAGS_IF,
+        chan_write = const sumi_abi::SYS_CHANNEL_WRITE,
+        chan_read = const sumi_abi::SYS_CHANNEL_READ,
+        vmo_create = const sumi_abi::SYS_VMO_CREATE,
+        vmo_map = const sumi_abi::SYS_VMO_MAP,
+        vmo_unmap = const sumi_abi::SYS_VMO_UNMAP,
+        map_write = const sumi_abi::MAP_WRITE,
+        vmo_addr = const VMO_ADDR,
+        access_denied = const Error::AccessDenied as i64,
+        watch_max = const WATCH_MAX,
+        loop_max = const VMO_LOOP_MAX,
+        preserve_max = const PRESERVE_ROUNDS_MAX,
+        irq = const SYS_TEST_IRQ_ENABLED,
+        max_writes = const LONG_WRITE_MAX,
+        ac_nt_tf = const RFLAGS_AC | RFLAGS_NT | RFLAGS_TF,
+        ac_nt_tf_if = const RFLAGS_AC | RFLAGS_NT | RFLAGS_TF | RFLAGS_IF,
         if_ = const RFLAGS_IF,
     );
 
+    /// Where the memory-object test programs map their objects.
+    const VMO_ADDR: u64 = 0x1000_0000;
+    /// How many times `sumi_user_vmo_watcher` yields at most, waiting for the counter.
+    const WATCH_MAX: u32 = 1_000_000;
+    /// At most this many map/unmap rounds in `large_vmo_map_keeps_ticking`.
+    const VMO_LOOP_MAX: i64 = 64;
+    /// The object `large_vmo_map_keeps_ticking` maps: 128 MiB, 32768 pages.
+    const VMO_LOOP_BYTES: u64 = 128 << 20;
+
+    /// At most this many map/unmap rounds in `preempted_syscalls_keep_registers`.
+    const PRESERVE_ROUNDS_MAX: i64 = 100_000;
+    /// The object each program in `preempted_syscalls_keep_registers` maps: 16 MiB, 4096
+    /// pages, so each call runs long enough to be preempted.
+    const PRESERVE_BYTES: u64 = 16 << 20;
+
+    /// At most this many writes in `long_debug_write_keeps_ticking`.
+    const LONG_WRITE_MAX: i64 = 64;
+
+    const RFLAGS_TF: u64 = 1 << 8;
     const RFLAGS_IF: u64 = 1 << 9;
     const RFLAGS_NT: u64 = 1 << 14;
     const RFLAGS_AC: u64 = 1 << 18;
@@ -199,10 +689,36 @@ mod tests {
         static sumi_user_write_end: u8;
         static sumi_user_rflags: u8;
         static sumi_user_rflags_end: u8;
+        static sumi_user_exit_neg: u8;
+        static sumi_user_exit_neg_end: u8;
         static sumi_user_ud2: u8;
         static sumi_user_ud2_end: u8;
         static sumi_user_hlt: u8;
         static sumi_user_hlt_end: u8;
+        static sumi_user_div0: u8;
+        static sumi_user_div0_end: u8;
+        static sumi_user_int3: u8;
+        static sumi_user_int3_end: u8;
+        static sumi_user_irq: u8;
+        static sumi_user_irq_end: u8;
+        static sumi_user_long_write: u8;
+        static sumi_user_long_write_end: u8;
+        static sumi_user_chan_send: u8;
+        static sumi_user_chan_send_end: u8;
+        static sumi_user_vmo_unmap_touch: u8;
+        static sumi_user_vmo_unmap_touch_end: u8;
+        static sumi_user_vmo_map_exit: u8;
+        static sumi_user_vmo_map_exit_end: u8;
+        static sumi_user_vmo_counter: u8;
+        static sumi_user_vmo_counter_end: u8;
+        static sumi_user_vmo_watcher: u8;
+        static sumi_user_vmo_watcher_end: u8;
+        static sumi_user_vmo_map_loop: u8;
+        static sumi_user_vmo_map_loop_end: u8;
+        static sumi_user_preserve: u8;
+        static sumi_user_preserve_end: u8;
+        static sumi_user_chan_read: u8;
+        static sumi_user_chan_read_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -210,7 +726,7 @@ mod tests {
         unsafe { core::slice::from_raw_parts(start, end.offset_from(start) as usize) }
     }
 
-    /// Maps a fresh frame holding `contents` (zero-filled after it) at `va`; returns the frame.
+    /// Maps a new page holding `contents` (zero-filled after it) at `va`; returns its frame.
     fn map_page(
         space: &mut AddressSpace,
         va: u64,
@@ -218,15 +734,11 @@ mod tests {
         flags: PageTableFlags,
     ) -> PhysAddr {
         assert!(contents.len() <= 4096);
-        let frame = pmm::alloc_frame().expect("a frame");
+        let frame = space.map_new(VirtAddr::new(va), flags).expect("map");
         let dst = (boot::hhdm_offset() + frame.as_u64()) as *mut u8;
-        // SAFETY: the frame was just allocated (we own it) and the HHDM maps all 4096 bytes;
-        // `contents` is kernel memory distinct from it.
-        unsafe {
-            core::ptr::write_bytes(dst, 0, 4096);
-            core::ptr::copy_nonoverlapping(contents.as_ptr(), dst, contents.len());
-        }
-        space.map(VirtAddr::new(va), frame, flags).expect("map");
+        // SAFETY: the frame was just mapped into `space`, which no thread runs in yet; the
+        // HHDM maps all 4096 bytes; `contents` is kernel memory distinct from it.
+        unsafe { core::ptr::copy_nonoverlapping(contents.as_ptr(), dst, contents.len()) };
         frame
     }
 
@@ -234,18 +746,54 @@ mod tests {
     /// starts with `data` and a one-page stack below STACK_TOP; returns the thread and FLAG's
     /// frame (which the kernel may write through the HHDM).
     fn spawn_code(code: &[u8], data: &[u8]) -> (sched::ThreadId, PhysAddr) {
-        let mut space = AddressSpace::new_user().expect("a PML4 frame");
+        let (id, flag, _) = spawn_code_as(code, data, Identity::ROOT, debug_log_initial());
+        (id, flag)
+    }
+
+    /// [`spawn_code`] with `identity` and the `initial` handles; also returns the pid.
+    fn spawn_code_as(
+        code: &[u8],
+        data: &[u8],
+        identity: Identity,
+        initial: impl IntoIterator<Item = (Object, u32)>,
+    ) -> (sched::ThreadId, PhysAddr, u64) {
+        spawn_code_in(&Job::root(), code, data, identity, initial)
+    }
+
+    /// [`spawn_code_as`] in `job`.
+    fn spawn_code_in(
+        job: &Arc<Job>,
+        code: &[u8],
+        data: &[u8],
+        identity: Identity,
+        initial: impl IntoIterator<Item = (Object, u32)>,
+    ) -> (sched::ThreadId, PhysAddr, u64) {
+        let (process, flag) = code_process(job, code, data, identity, initial);
+        let id = process::start_thread(&process, CODE, STACK_TOP).expect("a thread");
+        (id, flag, process.pid)
+    }
+
+    /// The process [`spawn_code_in`] starts, not started yet, and FLAG's frame.
+    fn code_process(
+        job: &Arc<Job>,
+        code: &[u8],
+        data: &[u8],
+        identity: Identity,
+        initial: impl IntoIterator<Item = (Object, u32)>,
+    ) -> (Arc<Process>, PhysAddr) {
+        let job = job.clone();
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
         let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         let nx = PageTableFlags::NO_EXECUTE;
         map_page(&mut space, CODE, code, user);
         let flag = map_page(&mut space, FLAG, data, user | nx);
         let rw = user | nx | PageTableFlags::WRITABLE;
         map_page(&mut space, STACK_TOP - 0x1000, &[], rw);
-        let process = Arc::new(Process {
-            name: "asm-test",
-            space,
-        });
-        (sched::spawn_user(process, CODE, STACK_TOP), flag)
+        let handles = HandleTable::with_initial(&job, initial).expect("room for the handles");
+        let slot = Process::reserve(&job).expect("room for a process");
+        let process =
+            Process::new(slot, "asm-test", identity, space, handles).expect("room for a process");
+        (process, flag)
     }
 
     ktest!(user_thread_is_preempted_and_resumed, {
@@ -261,32 +809,33 @@ mod tests {
         }
         // SAFETY: the flag frame is mapped in the spinner's space, which it only reads.
         unsafe { ((boot::hhdm_offset() + flag.as_u64()) as *mut u8).write_volatile(1) };
-        assert_eq!(sched::join(id), 7);
+        assert_eq!(sched::join(id), Exited(7));
     });
 
     ktest!(user_null_deref_is_killed, {
         let mut code = None;
         let log = crate::klog::capture(|| {
-            let id = spawn_user(TEST_FAULT_NULL_ELF, "fault_null").expect("fault_null loads");
-            code = Some(sched::join(id));
+            code = Some(run_program(&Job::root(), TEST_FAULT_NULL_ELF, "fault_null"));
         });
-        assert_eq!(code, Some(-128 - 14), "exit code -128 - #PF");
+        assert_eq!(code, Some(Killed { vector: 14 }), "killed by #PF");
         assert!(
             log.contains("fault_null: killed by #PF page fault at 0x4")
                 && log.contains(", cr2 0x0\n"),
             "captured log:\n{log}"
         );
         // The kernel is still in a consistent state: a new process runs to completion.
-        let init = spawn_user(INIT_ELF, "init").expect("init loads");
-        assert_eq!(sched::join(init), 0);
+        assert_eq!(
+            run_program(&Job::root(), TEST_EXIT_ZERO_ELF, "exit_zero"),
+            Exited(0)
+        );
     });
 
     ktest!(killed_process_frees_its_memory, {
         // Warm up (see `loader::tests::user_process_frees_its_memory`).
-        let fault_null = || sched::join(spawn_user(TEST_FAULT_NULL_ELF, "fault_null").unwrap());
-        assert_eq!(fault_null(), -128 - 14);
+        let fault_null = || run_program(&Job::root(), TEST_FAULT_NULL_ELF, "fault_null");
+        assert_eq!(fault_null(), Killed { vector: 14 });
         let before = pmm::free_frames();
-        assert_eq!(fault_null(), -128 - 14);
+        assert_eq!(fault_null(), Killed { vector: 14 });
         assert_eq!(pmm::free_frames(), before);
     });
 
@@ -296,6 +845,10 @@ mod tests {
         // SAFETY: as above.
         let hlt = bytes(&raw const sumi_user_hlt, &raw const sumi_user_hlt_end);
         // SAFETY: as above.
+        let div0 = bytes(&raw const sumi_user_div0, &raw const sumi_user_div0_end);
+        // SAFETY: as above.
+        let int3 = bytes(&raw const sumi_user_int3, &raw const sumi_user_int3_end);
+        // SAFETY: as above.
         let spin = bytes(&raw const sumi_user_spin, &raw const sumi_user_spin_end);
         let mut codes = None;
         let log = crate::klog::capture(|| {
@@ -303,26 +856,99 @@ mod tests {
             let (spinner, flag) = spawn_code(spin, &[]);
             let (a, _) = spawn_code(ud2, &[]);
             let (b, _) = spawn_code(hlt, &[]);
-            codes = Some((sched::join(a), sched::join(b)));
+            let (c, _) = spawn_code(div0, &[]);
+            let (d, _) = spawn_code(int3, &[]);
+            codes = Some([a, b, c, d].map(sched::join));
             // SAFETY: the flag frame is mapped in the spinner's space, which it only reads.
             unsafe { ((boot::hhdm_offset() + flag.as_u64()) as *mut u8).write_volatile(1) };
-            assert_eq!(sched::join(spinner), 7);
+            assert_eq!(sched::join(spinner), Exited(7));
         });
-        assert_eq!(codes, Some((-128 - 6, -128 - 13)));
         assert_eq!(
-            log,
-            "user asm-test: killed by #UD invalid opcode at 0x400000\n\
-             user asm-test: killed by #GP general protection at 0x400000\n"
+            codes,
+            Some([6, 13, 0, 13].map(|vector| Killed { vector })),
+            "#UD, #GP, #DE, #GP"
+        );
+        // The four die in whatever order the scheduler runs them: compare the lines as a
+        // multiset (ruling R25).
+        let mut lines: Vec<&str> = log.lines().collect();
+        lines.sort_unstable();
+        let mut expected = [
+            "user asm-test: killed by #UD invalid opcode at 0x400000",
+            "user asm-test: killed by #GP general protection at 0x400000",
+            "user asm-test: killed by #DE divide error at 0x400002",
+            "user asm-test: killed by #GP general protection at 0x400000",
+        ];
+        expected.sort_unstable();
+        assert_eq!(lines, expected, "captured log:\n{log}");
+    });
+
+    ktest!(kill_reaches_a_hand_built_process, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(&raw const sumi_user_spin, &raw const sumi_user_spin_end);
+        let (spinner, _) =
+            code_process(&Job::root(), code, &[], Identity::ROOT, debug_log_initial());
+        let id = process::start_thread(&spinner, CODE, STACK_TOP).expect("a thread");
+        // Its flag is never set: only the kill ends it.
+        spinner.kill();
+        assert_eq!(
+            sched::join(id),
+            Killed {
+                vector: sumi_abi::KILL_BY_MANAGE
+            }
+        );
+    });
+
+    ktest!(exit_and_kill_are_distinguishable, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_exit_neg,
+            &raw const sumi_user_exit_neg_end,
+        );
+        let (id, _) = spawn_code(code, &[]);
+        assert_eq!(sched::join(id), Exited(-142));
+        assert_eq!(
+            run_program(&Job::root(), TEST_FAULT_NULL_ELF, "fault_null"),
+            Killed { vector: 14 }
         );
     });
 
     ktest!(hostile_pointers_rejected, {
-        let id = spawn_user(TEST_BAD_PTR_ELF, "bad_ptr").expect("bad_ptr loads");
         assert_eq!(
-            sched::join(id),
-            0,
+            run_program(&Job::root(), TEST_BAD_PTR_ELF, "bad_ptr"),
+            Exited(0),
             "bitmask of the cases not rejected with Fault"
         );
+    });
+
+    ktest!(handle_rules_hold, {
+        assert_eq!(
+            run_program(&Job::root(), TEST_HANDLE_RULES_ELF, "handle_rules"),
+            Exited(0),
+            "number of the first handle rule that failed"
+        );
+    });
+
+    ktest!(chan_rules_hold, {
+        let job = Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED).unwrap();
+        let mut result = None;
+        let mut pid = 0;
+        let log = crate::klog::capture(|| {
+            let (spawned, process) =
+                spawn_with_log(&job, TEST_CHAN_RULES_ELF, "chan_rules").expect("chan_rules loads");
+            pid = spawned;
+            result = Some(process.wait_exit());
+        });
+        assert_eq!(
+            result,
+            Some(Exited(0)),
+            "number of the first channel rule that failed; log:\n{log}"
+        );
+        // Its messages carried its own pid.
+        assert!(
+            log.contains(&alloc::format!("chan_rules stamp pid {pid}\n")),
+            "pid {pid}; log:\n{log}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 
     ktest!(syscall_abi_preserves_registers, {
@@ -333,7 +959,11 @@ mod tests {
             let (id, _) = spawn_code(code, b"abi ok");
             exit = Some(sched::join(id));
         });
-        assert_eq!(exit, Some(0), "exit code = number of the failed check");
+        assert_eq!(
+            exit,
+            Some(Exited(0)),
+            "exit code = number of the failed check"
+        );
         assert_eq!(log, "asm-test abi ok\n");
     });
 
@@ -348,14 +978,359 @@ mod tests {
             let (id, _) = spawn_code(code, &data);
             exit = Some(sched::join(id));
         });
-        assert_eq!(exit, Some(text.len() as i64));
+        assert_eq!(exit, Some(Exited(text.len() as i64)));
         assert_eq!(log, "asm-test x\\x0akmain fake\\x1b[2J\n");
+    });
+
+    ktest!(syscalls_run_with_interrupts_on, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(&raw const sumi_user_irq, &raw const sumi_user_irq_end);
+        let (id, _) = spawn_code(code, &[]);
+        assert_eq!(
+            sched::join(id),
+            Exited(1),
+            "interrupts enabled in the system call body"
+        );
+    });
+
+    ktest!(long_debug_write_keeps_ticking, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_long_write,
+            &raw const sumi_user_long_write_end,
+        );
+        let ticks_before = time::ticks();
+        let start = time::nanos_since_boot();
+        let (id, flag) = spawn_code(code, &[]);
+        // Each write logs 4096 bytes, escaped to 16 KiB of text. Keep the program writing for
+        // at least 40 ms, so that a run of lost ticks shows against the elapsed time.
+        while time::nanos_since_boot() - start < 40_000_000 {
+            sched::yield_now();
+        }
+        // SAFETY: the flag frame is mapped in the program's space, which it only reads.
+        unsafe { ((boot::hhdm_offset() + flag.as_u64()) as *mut u8).write_volatile(1) };
+        let Exited(writes) = sched::join(id) else {
+            panic!("the writer was killed");
+        };
+        let elapsed_ms = (time::nanos_since_boot() - start) / 1_000_000;
+        let ticks = time::ticks() - ticks_before;
+        assert!(
+            (1..=LONG_WRITE_MAX).contains(&writes),
+            "exit code {writes} (-1: a write failed)"
+        );
+        // At least a quarter of the ticks expected at 250 Hz (one per 4 ms). Under TCG the
+        // serial output of one 16 KiB log line is slow enough that ticks coalesce (one per
+        // chunk of the line), which put the former half-rate bound at the edge; a log call
+        // that kept interrupts off throughout would still get almost none.
+        assert!(
+            ticks >= elapsed_ms / 16,
+            "{ticks} ticks in {elapsed_ms} ms ({writes} writes)"
+        );
+    });
+
+    ktest!(stamp_carries_groups, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_chan_send,
+            &raw const sumi_user_chan_send_end,
+        );
+        let (a, b) = channel::create(&Job::root()).expect("room for a channel");
+        let identity = Identity::new(1000, 100, &[10, 20]).unwrap();
+        let [log] = debug_log_initial();
+        let initial = [log, (Object::Channel(a), channel::END_RIGHTS)];
+        let (id, _, pid) = spawn_code_as(code, &[], identity, initial);
+        assert_eq!(sched::join(id), Exited(0), "the channel_write result");
+        let mut table = HandleTable::new(&Job::root());
+        let got = b.read(&mut table, 0, 0, |_| Ok(())).expect("a message");
+        let stamp = got.info.stamp;
+        assert_eq!(
+            (stamp.pid, stamp.uid, stamp.gid, stamp.ngroups),
+            (pid, 1000, 100, 2)
+        );
+        assert_eq!(stamp.groups[..2], [10, 20]);
+        assert!(stamp.groups[2..].iter().all(|&g| g == 0));
+    });
+
+    ktest!(channel_read_waits_out_a_space_holder, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_chan_read,
+            &raw const sumi_user_chan_read_end,
+        );
+        let job = Job::root();
+        let (end, peer) = channel::create(&job).expect("room for a channel");
+        let mut message = channel::Message::new(&job, Identity::ROOT.stamp(1), 4, 0).expect("room");
+        message.bytes_mut().copy_from_slice(b"ping");
+        let mut table = HandleTable::new(&job);
+        peer.write(message, &mut table, &[]).expect("the write");
+        // Watches the end without holding it.
+        let watch = end.watch();
+        let [log] = debug_log_initial();
+        let initial = [log, (Object::Channel(end), channel::END_RIGHTS)];
+        let (reader, _) = code_process(&job, code, &[], Identity::ROOT, initial);
+        // Hold the reader's address-space lock as a process reading its memory does
+        // (`process_read_memory`), and be preempted while holding it, while the reader calls
+        // `channel_read`. Its read must wait for the lock with interrupts on: spinning with
+        // them off, it would never be preempted, and this thread would never run again.
+        let (id, unread) = reader
+            .with_space(|_| {
+                let id = process::start_thread(&reader, CODE, STACK_TOP).expect("a thread");
+                let start = time::ticks();
+                while time::ticks() - start < 25 {
+                    sched::yield_now();
+                }
+                let unread = watch.signals().is_some_and(|s| s & SIG_READABLE != 0);
+                (id, unread)
+            })
+            .expect("the reader has its address space");
+        assert!(unread, "the read waited for the address-space lock");
+        assert_eq!(sched::join(id), Exited(0), "the channel_read result");
+        assert_eq!(watch.signals(), None, "the reader exited, closing the end");
+        drop(peer);
+    });
+
+    fn child_job() -> Arc<Job> {
+        Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED).expect("room for a job")
+    }
+
+    ktest!(vmo_rules_hold, {
+        let job = child_job();
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            result = Some(run_program(&job, TEST_VMO_RULES_ELF, "vmo_rules"));
+        });
+        assert_eq!(
+            result,
+            Some(Exited(0)),
+            "number of the first memory-object rule that failed; log:\n{log}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+        // After unmapping, the page is gone: touching it kills the process with #PF.
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_vmo_unmap_touch,
+            &raw const sumi_user_vmo_unmap_touch_end,
+        );
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            let (id, _, _) =
+                spawn_code_in(&job, code, b"mapped", Identity::ROOT, debug_log_initial());
+            result = Some(sched::join(id));
+        });
+        assert_eq!(result, Some(Killed { vector: 14 }), "log:\n{log}");
+        assert!(
+            log.contains("asm-test mapped\n")
+                && log.contains(&alloc::format!(", cr2 {VMO_ADDR:#x}\n")),
+            "it wrote to the mapping, then faulted on it; log:\n{log}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(shared_vmo_read_only, {
+        let job = child_job();
+        let vmo = MemoryObject::create(&job, 4096).expect("room for a memory object");
+        // SAFETY: taking the addresses of linker symbols.
+        let counter = bytes(
+            &raw const sumi_user_vmo_counter,
+            &raw const sumi_user_vmo_counter_end,
+        );
+        // SAFETY: as above.
+        let watcher = bytes(
+            &raw const sumi_user_vmo_watcher,
+            &raw const sumi_user_vmo_watcher_end,
+        );
+        let with_vmo = |rights| {
+            let [log] = debug_log_initial();
+            [log, (Object::Memory(vmo.clone()), rights)]
+        };
+        let mut results = None;
+        let log = crate::klog::capture(|| {
+            let (writer, stop, _) = spawn_code_in(
+                &job,
+                counter,
+                &[],
+                Identity::ROOT,
+                with_vmo(memory::VMO_RIGHTS),
+            );
+            let (reader, _, _) = spawn_code_in(
+                &job,
+                watcher,
+                b"counter moved",
+                Identity::ROOT,
+                with_vmo(rights::READ | rights::MAP),
+            );
+            let read = sched::join(reader);
+            // SAFETY: the flag frame is mapped in the writer's space, which it only reads.
+            unsafe { ((boot::hhdm_offset() + stop.as_u64()) as *mut u8).write_volatile(1) };
+            results = Some((read, sched::join(writer)));
+        });
+        assert_eq!(
+            results,
+            Some((Killed { vector: 14 }, Exited(0))),
+            "the reader is killed for writing, the writer ends normally; log:\n{log}"
+        );
+        assert!(
+            log.contains("asm-test counter moved\n")
+                && log.contains(&alloc::format!(", cr2 {VMO_ADDR:#x}\n")),
+            "the reader saw the counter move, then faulted writing it; log:\n{log}"
+        );
+        // The writer's increments are in the object.
+        let mut count = [0u8; 8];
+        vmo.read(0, &mut count).expect("in range");
+        assert!(u64::from_ne_bytes(count) > 0);
+        assert_eq!(vmo.mappings(), 0);
+        drop(vmo);
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(large_vmo_map_keeps_ticking, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_vmo_map_loop,
+            &raw const sumi_user_vmo_map_loop_end,
+        );
+        let job = child_job();
+        let mut data = VMO_LOOP_BYTES.to_le_bytes().to_vec();
+        data.push(0);
+        let ticks_before = time::ticks();
+        let start = time::nanos_since_boot();
+        let (id, flag, _) = spawn_code_in(&job, code, &data, Identity::ROOT, debug_log_initial());
+        // Each round maps and unmaps 32768 pages, work linear in the object's size (about
+        // 90 ms a round under TCG). Keep it going for at least 400 ms, several rounds, so that
+        // ticks lost while it runs show against the elapsed time.
+        while time::nanos_since_boot() - start < 400_000_000 {
+            sched::yield_now();
+        }
+        // SAFETY: the flag frame is mapped in the program's space, which it only reads.
+        unsafe { ((boot::hhdm_offset() + flag.as_u64() + 8) as *mut u8).write_volatile(1) };
+        let Exited(rounds) = sched::join(id) else {
+            panic!("the mapper was killed");
+        };
+        let elapsed_ms = (time::nanos_since_boot() - start) / 1_000_000;
+        let ticks = time::ticks() - ticks_before;
+        assert!(
+            (1..=VMO_LOOP_MAX).contains(&rounds),
+            "exit code {rounds} (-1: a call failed)"
+        );
+        // As in `long_debug_write_keeps_ticking` (ruling R9): at least a quarter of the ticks
+        // expected at 250 Hz. Mapping with interrupts off throughout would get about one tick
+        // per call, however long it ran.
+        assert!(
+            ticks >= elapsed_ms / 16,
+            "{ticks} ticks in {elapsed_ms} ms ({rounds} rounds)"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(preempted_syscalls_keep_registers, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_preserve,
+            &raw const sumi_user_preserve_end,
+        );
+        let job = child_job();
+        let start = |seed: u64| {
+            let mut data = seed.to_le_bytes().to_vec();
+            data.extend_from_slice(&0u64.to_le_bytes());
+            data.extend_from_slice(&PRESERVE_BYTES.to_le_bytes());
+            let (id, flag, _) =
+                spawn_code_in(&job, code, &data, Identity::ROOT, debug_log_initial());
+            (id, flag)
+        };
+        // Two processes with different patterns, each preempted inside its system calls, with
+        // the other (and this thread) running in between.
+        let programs = [start(0x1111_0000_0000_0000), start(0x2222_0000_0000_0000)];
+        let preempted = |id| sched::syscall_preemptions(id).is_some_and(|n| n > 0);
+        let begin = time::nanos_since_boot();
+        while !programs.iter().all(|&(id, _)| preempted(id))
+            && time::nanos_since_boot() - begin < 10_000_000_000
+        {
+            sched::yield_now();
+        }
+        let counts = programs.map(|(id, _)| sched::syscall_preemptions(id));
+        for (_, flag) in programs {
+            // SAFETY: the flag frame is mapped in the program's space, which it only reads.
+            unsafe { ((boot::hhdm_offset() + flag.as_u64() + 8) as *mut u8).write_volatile(1) };
+        }
+        for (id, _) in programs {
+            assert_eq!(
+                sched::join(id),
+                Exited(0),
+                "-1: a call failed, -2: a register changed"
+            );
+        }
+        assert!(
+            counts.iter().all(|n| n.is_some_and(|n| n > 0)),
+            "preemptions in system calls: {counts:?}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(vmo_frames_released, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_vmo_map_exit,
+            &raw const sumi_user_vmo_map_exit_end,
+        );
+        let run = |job: &Arc<Job>| {
+            let (id, _, _) = spawn_code_in(job, code, &[], Identity::ROOT, debug_log_initial());
+            sched::join(id)
+        };
+        // Warm up (see `loader::tests::user_process_frees_its_memory`).
+        assert_eq!(run(&child_job()), Exited(0), "number of the failed step");
+        let job = child_job();
+        let (frames, root) = (pmm::free_frames(), Job::root().usage());
+        assert_eq!(run(&job), Exited(0), "number of the failed step");
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+        assert_eq!(Job::root().usage(), root);
+        assert_eq!(pmm::free_frames(), frames);
     });
 
     ktest!(sysret_sanitizes_user_rflags, {
         // SAFETY: taking the addresses of linker symbols.
         let code = bytes(&raw const sumi_user_rflags, &raw const sumi_user_rflags_end);
         let (id, _) = spawn_code(code, &[]);
-        assert_eq!(sched::join(id), 0, "RFLAGS bits left wrong by sysretq");
+        assert_eq!(
+            sched::join(id),
+            Exited(0),
+            "RFLAGS bits left wrong by sysretq"
+        );
+    });
+
+    ktest!(init_echo_round_trip, {
+        // Boot as kmain does: init with its bootstrap, in the root job, as root.
+        let (handles, names) = init_bootstrap();
+        let mut spawned = None;
+        let log = crate::klog::capture(|| {
+            let (pid, init) = process::spawn(
+                &Job::root(),
+                INIT_ELF,
+                "init",
+                Identity::ROOT,
+                handles,
+                &names,
+            )
+            .expect("init loads");
+            spawned = Some((pid, init.wait_exit()));
+        });
+        let (init_pid, status) = spawned.expect("init was spawned");
+        assert_eq!(status, Exited(0), "captured log:\n{log}");
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|l| l.starts_with("init ") || l.starts_with("echo "))
+            .collect();
+        assert_eq!(lines.len(), 3, "captured log:\n{log}");
+        assert_eq!(lines[0], "init hello from userspace");
+        assert_eq!(
+            lines[1],
+            alloc::format!("echo message \"ping\" from pid {init_pid} uid 0")
+        );
+        // The echo's pid is read from init's line, which must also name its uid.
+        let reply = lines[2]
+            .strip_prefix("init reply \"pong\" from pid ")
+            .and_then(|rest| rest.strip_suffix(" uid 1000"))
+            .unwrap_or_else(|| panic!("unexpected reply line {:?}", lines[2]));
+        let echo_pid: u64 = reply.parse().expect("a pid");
+        assert!(echo_pid > init_pid, "echo started after init");
     });
 }

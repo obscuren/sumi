@@ -1,0 +1,157 @@
+//! Job system calls: `job_create`, `job_list`, `job_kill` and `job_open_process`, and the job
+//! lookup `spawn` uses.
+
+use alloc::sync::Arc;
+
+use sumi_abi::{Error, Handle, JOB_RIGHTS, JobLimits, OPENED_PROCESS_RIGHTS, rights};
+
+use super::{handle_arg, lookup};
+use crate::object::Object;
+use crate::object::handle::HandleTable;
+use crate::object::job::Job;
+use crate::sched;
+use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
+
+/// The job `h` names, if `h` holds `required`.
+pub(super) fn job(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<Job>, Error> {
+    lookup(table, h, required, |object| match object {
+        Object::Job(job) => Some(job),
+        _ => None,
+    })
+}
+
+/// The job `h` (a register) names in the caller's table, if `h` holds `required`.
+fn caller_job(h: u64, required: u32) -> Result<Arc<Job>, Error> {
+    let h = handle_arg(h)?;
+    let caller = sched::current_process().ok_or(Error::BadHandle)?;
+    job(&caller.handles.lock(), h, required)
+}
+
+/// `job_create(parent, limits)`: creates a job below `parent` (with `SPAWN`) with the limits
+/// at `limits`, and returns its handle (with [`JOB_RIGHTS`]). The job costs `parent` (see
+/// [`Job::new_child`]).
+pub(super) fn job_create(parent: u64, limits: u64) -> Result<u64, Error> {
+    let parent = caller_job(parent, rights::SPAWN)?;
+    let mut image = [0u8; size_of::<JobLimits>()];
+    copy_from_user(&mut image, limits)?;
+    let job = Job::new_child(&parent, JobLimits::from_bytes(&image))?;
+    let caller = sched::current_process().ok_or(Error::BadHandle)?;
+    // The table gets a clone, so a failed insert frees nothing under the lock; `job` is
+    // dropped (and the job with it, then) after the lock is released.
+    let h = caller
+        .handles
+        .lock()
+        .insert(Object::Job(job.clone()), JOB_RIGHTS);
+    drop(job);
+    Ok(u64::from(h?.0))
+}
+
+/// `job_list(h, pids_out, cap)`: writes the pids of the live processes in the subtree of the
+/// job `h` (with `MANAGE`) to `pids_out`, at most `cap` of them; returns how many there are.
+/// `Fault` unless `cap` pids fit in writable user memory at `pids_out`, checked first.
+pub(super) fn job_list(h: u64, pids_out: u64, cap: u64) -> Result<u64, Error> {
+    let job = caller_job(h, rights::MANAGE)?;
+    let caller = sched::current_process().ok_or(Error::BadHandle)?;
+    let len = cap.checked_mul(8).ok_or(Error::Fault)?;
+    check_user_writable(&caller.space(), pids_out, len)?;
+    list(&job, cap, |i, pid| {
+        copy_to_user(pids_out + 8 * i, &pid.to_ne_bytes())
+    })
+}
+
+/// Gives the first `cap` pids of the live processes in `job`'s subtree to `put`, with their
+/// index; returns how many there are. `put` runs with no lock held. Its first error stops the
+/// listing and is returned.
+fn list(
+    job: &Arc<Job>,
+    cap: u64,
+    mut put: impl FnMut(u64, u64) -> Result<(), Error>,
+) -> Result<u64, Error> {
+    let mut total = 0;
+    let mut result = Ok(());
+    job.for_each_pid(|pid| {
+        if total < cap && result.is_ok() {
+            result = put(total, pid);
+        }
+        total += 1;
+    });
+    result.map(|()| total)
+}
+
+/// `job_kill(h)`: kills every process in the subtree of the job `h` (with `MANAGE`). Returns 0.
+pub(super) fn job_kill(h: u64) -> Result<u64, Error> {
+    caller_job(h, rights::MANAGE)?.kill();
+    Ok(0)
+}
+
+/// `job_open_process(h, pid)`: returns a handle with [`OPENED_PROCESS_RIGHTS`] (never
+/// `INSPECT`) to the live process `pid` in the subtree of the job `h` (with `MANAGE`); `Invalid`
+/// if there is none.
+pub(super) fn job_open_process(h: u64, pid: u64) -> Result<u64, Error> {
+    let job = caller_job(h, rights::MANAGE)?;
+    let process = job.find_process(pid).ok_or(Error::Invalid)?;
+    let caller = sched::current_process().ok_or(Error::BadHandle)?;
+    // As in `job_create`: the process is dropped, if this was its last reference, unlocked.
+    let h = caller
+        .handles
+        .lock()
+        .insert(Object::Process(process.clone()), OPENED_PROCESS_RIGHTS);
+    drop(process);
+    Ok(u64::from(h?.0))
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::*;
+    use crate::ktest::ktest;
+    use crate::sched::ExitStatus;
+    use crate::user::TEST_SPIN_ELF;
+    use crate::user::identity::Identity;
+    use crate::user::process::{Process, spawn};
+
+    ktest!(job_list_counts_beyond_cap, {
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
+        let spinners: Vec<(u64, Arc<Process>)> = (0..5)
+            .map(|_| {
+                spawn(
+                    &job,
+                    TEST_SPIN_ELF,
+                    "spin",
+                    Identity::ROOT,
+                    alloc::vec![],
+                    b"",
+                )
+                .expect("spin loads")
+            })
+            .collect();
+        let mut out = [0u64; 5];
+        let total = list(&job, 2, |i, pid| {
+            out[i as usize] = pid;
+            Ok(())
+        });
+        assert_eq!(total, Ok(5));
+        assert!(
+            out[..2]
+                .iter()
+                .all(|p| spinners.iter().any(|(pid, _)| pid == p))
+        );
+        assert_ne!(out[0], out[1]);
+        assert_eq!(out[2..], [0; 3], "only two written");
+        // The first error stops the listing.
+        let mut calls = 0;
+        let failed = list(&job, 5, |_, _| {
+            calls += 1;
+            Err(Error::Fault)
+        });
+        assert_eq!((failed, calls), (Err(Error::Fault), 1));
+        for (_, spinner) in &spinners {
+            spinner.kill();
+        }
+        for (_, spinner) in &spinners {
+            assert!(matches!(spinner.wait_exit(), ExitStatus::Killed { .. }));
+        }
+        assert_eq!(list(&job, 5, |_, _| Ok(())), Ok(0));
+    });
+}

@@ -5,8 +5,10 @@
 //! and `r11` are clobbered; every other register is preserved.
 #![no_std]
 
-/// `debug_write(ptr, len)`: logs `len` (≤ [`DEBUG_WRITE_MAX`]) bytes of text; returns `len`.
-/// Control characters are shown escaped. Fails with [`Error::Fault`] if the bytes are not
+/// `debug_write(h, ptr, len)`: logs `len` (≤ [`DEBUG_WRITE_MAX`]) bytes of text through the
+/// debug-log handle `h`, which needs [`rights::WRITE`]; returns `len`. Control characters are
+/// shown escaped. Fails with [`Error::BadHandle`], [`Error::WrongType`] or
+/// [`Error::AccessDenied`] for the handle, then with [`Error::Fault`] if the bytes are not
 /// readable user memory (a range that leaves user space is `Fault` whatever `len` is), and
 /// with [`Error::Invalid`] if `len` is too large.
 pub const SYS_DEBUG_WRITE: u64 = 1;
@@ -14,9 +16,591 @@ pub const SYS_DEBUG_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
 /// `yield()`: gives up the CPU to the next ready thread; returns 0.
 pub const SYS_YIELD: u64 = 3;
+/// `handle_close(h)`: removes `h` from the caller's handle table; returns 0.
+pub const SYS_HANDLE_CLOSE: u64 = 4;
+/// `handle_duplicate(h, rights)`: a new handle to the object of `h` with `rights`, which must
+/// be a subset of the rights of `h`; `h` needs [`rights::DUPLICATE`]. Returns the new handle.
+pub const SYS_HANDLE_DUPLICATE: u64 = 5;
+/// `channel_create(out: *mut [u32; 2])`: creates a channel and writes the handles of its two
+/// ends to `out`. Both get [`rights::READ`], [`rights::WRITE`], [`rights::WAIT`] and
+/// [`rights::TRANSFER`], never [`rights::DUPLICATE`], so each end has exactly one holder.
+/// Returns 0. `Fault` if `out` is not writable user memory, `NoMemory` if the caller's job or
+/// handle table has no room.
+pub const SYS_CHANNEL_CREATE: u64 = 6;
+/// `channel_write(h, bytes, len, handles: *const u32, nhandles)`: sends a message of `len`
+/// (≤ [`MSG_MAX_BYTES`]) bytes and `nhandles` (≤ [`MSG_MAX_HANDLES`]) handles through the
+/// channel end `h`, which needs [`rights::WRITE`]; returns 0. The kernel stamps the message
+/// with the caller's identity ([`Stamp`]).
+///
+/// All or nothing: on any error nothing is sent and every listed handle stays with the
+/// caller. On success the listed handles leave the caller's table. Errors: for `h`
+/// `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` for a limit passed; `Fault` for
+/// unreadable memory; for a listed handle `BadHandle`, `AccessDenied` (no
+/// [`rights::TRANSFER`]), or `Invalid` (`h` itself, a handle listed twice, or a channel end
+/// that would end up queued inside itself: the receiving end, or an end it is queued in,
+/// however deep, up to 64 levels; deeper chains are refused too); `PeerClosed` if the other
+/// end is closed; `ShouldWait` if [`CHANNEL_QUEUE_MAX`] messages are already queued for it;
+/// `NoMemory` if the caller's job has no room for the message. A message is charged to the
+/// sender's job until it is read or freed, and is still delivered if the sender closes `h`
+/// (or exits) first.
+pub const SYS_CHANNEL_WRITE: u64 = 7;
+/// `channel_read(h, buf, buf_len, handles_out: *mut u32, handles_cap, info_out: *mut MsgInfo)`:
+/// takes the oldest message queued for the channel end `h`, which needs [`rights::READ`]:
+/// copies its bytes to `buf`, the handles it carried (now in the caller's table) to
+/// `handles_out`, and its sizes and stamp to `info_out`. Returns 0. Never blocks. A message
+/// carries at most [`MSG_MAX_HANDLES`] handles, but a bootstrap message (see [`SYS_SPAWN`])
+/// up to [`SPAWN_MAX_HANDLES`].
+///
+/// Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `ShouldWait` if nothing is
+/// queued and the other end is open, `PeerClosed` if nothing is queued and it is closed (what
+/// it wrote before closing is read first);
+/// `Invalid` if `buf_len` or `handles_cap` is too small (`info_out` still receives the sizes
+/// and the message stays queued); `Fault` if a range is not writable user memory, `NoMemory`
+/// if the caller's handle table cannot take the handles. On any error the message stays
+/// queued.
+pub const SYS_CHANNEL_READ: u64 = 8;
+/// `wait_one(h, signals, timeout_ns)`: blocks until the object of `h`, which needs
+/// [`rights::WAIT`], asserts any of `signals` (`SIG_*` bits), then returns the signals it
+/// asserts (all of them, not only those asked for). The signals are checked before blocking,
+/// so a signal that is already asserted returns at once; a wakeup that finds none of them
+/// asserted any more blocks again.
+///
+/// `timeout_ns` is relative to the call (there is no clock call yet): `0` checks once and
+/// never blocks, [`WAIT_FOREVER`] never times out, anything else gives up with `TimedOut`
+/// once that many nanoseconds have passed (to the next timer tick, 4 ms). With `signals` 0 it
+/// only waits for the timeout.
+///
+/// Errors: for `h` `BadHandle`, `WrongType` (the object has no signals: a debug log or a wait
+/// set) or `AccessDenied`; `Invalid` if `signals` does not fit 32 bits; `TimedOut`.
+pub const SYS_WAIT_ONE: u64 = 9;
+/// `waitset_create()`: creates an empty wait set, charged to the caller's job, and returns
+/// its handle, with [`rights::WAIT`], [`rights::DUPLICATE`] and [`rights::TRANSFER`].
+/// `NoMemory` if the caller's job or handle table has no room.
+pub const SYS_WAITSET_CREATE: u64 = 10;
+/// `waitset_add(ws, h, signals, key)`: adds an entry to the wait set `ws` that is ready while
+/// the object of `h` asserts any of `signals`; `waitset_wait` reports it by `key`. Both
+/// handles need [`rights::WAIT`]. Returns 0.
+///
+/// The entry follows the handle, not the object: it is reported only while `h` still names
+/// the object in the caller's handle table. Once `h` is closed or transferred, the entry is
+/// dead, is never reported, and leaves the set by itself. It does not keep its object alive,
+/// not even while a thread waits on the set. Each entry is charged to the job of the process
+/// that created the set.
+///
+/// Errors: for `ws` `BadHandle`, `WrongType` or `AccessDenied`; then the same for `h`
+/// (`WrongType` for an object without signals, a wait set included); `Invalid` if `signals`
+/// does not fit 32 bits or `key` is already in the set; `NoMemory` if the set already has
+/// [`WAITSET_MAX`] entries or the job has no room.
+pub const SYS_WAITSET_ADD: u64 = 11;
+/// `waitset_remove(ws, key)`: removes the entry with `key` from the wait set `ws`, which
+/// needs [`rights::WAIT`]. Returns 0. `Invalid` if no entry has `key` (an entry whose handle
+/// was closed or transferred is gone already).
+pub const SYS_WAITSET_REMOVE: u64 = 12;
+/// `waitset_wait(ws, out: *mut WaitResult, timeout_ns)`: blocks until an entry of the wait
+/// set `ws`, which needs [`rights::WAIT`], is ready, then writes its key and the signals its
+/// object asserts to `out` and returns 0. Entries are level-triggered: an entry stays ready
+/// until its object stops asserting the signals. When several are ready, successive calls
+/// take turns among them. `timeout_ns` is as for [`SYS_WAIT_ONE`].
+///
+/// Errors: for `ws` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not
+/// writable user memory (checked before blocking); `TimedOut`.
+pub const SYS_WAITSET_WAIT: u64 = 13;
+
+/// `vmo_create(size)`: creates a memory object of `size` bytes rounded up to a multiple of
+/// 4096 (its size from then on; it never changes). Its pages are zeroed and charged to the
+/// caller's job until the object is destroyed (when its last handle is closed and its last
+/// mapping is gone), not when it is unmapped. Returns its handle, with [`rights::READ`],
+/// [`rights::WRITE`], [`rights::MAP`], [`rights::DUPLICATE`] and [`rights::TRANSFER`], never
+/// [`rights::EXECUTE`]. `Invalid` if `size` is 0 or rounding it up overflows; `NoMemory` if
+/// the caller's job (or handle table) has no room.
+pub const SYS_VMO_CREATE: u64 = 14;
+/// `vmo_write(h, offset, ptr, len)`: copies `len` bytes from `ptr` into the memory object `h`
+/// at `offset`; `h` needs [`rights::WRITE`]. Returns 0. Errors: for `h` `BadHandle`,
+/// `WrongType` or `AccessDenied`; `Invalid` if `offset + len` passes the object's size;
+/// `Fault` if the bytes are not readable user memory (checked before anything is written).
+pub const SYS_VMO_WRITE: u64 = 15;
+/// `vmo_read(h, offset, ptr, len)`: copies `len` bytes of the memory object `h` from `offset`
+/// to `ptr`; `h` needs [`rights::READ`]. Returns 0. Errors as for [`SYS_VMO_WRITE`], with
+/// `Fault` if the destination is not writable user memory.
+pub const SYS_VMO_READ: u64 = 16;
+/// `vmo_map(h, addr, flags)`: maps the whole memory object `h` at `addr` in the caller's
+/// address space, readable, plus writable for [`MAP_WRITE`] or executable for [`MAP_EXEC`].
+/// Returns `addr`. The mapping keeps the object alive until it is unmapped, also after `h` is
+/// closed. Its record is charged to the caller's job, and so are page tables made for it.
+///
+/// Errors, in this order: for `h` `BadHandle` or `WrongType`; `Invalid` for unknown flag bits
+/// or for `MAP_WRITE | MAP_EXEC` (W^X: never both); `AccessDenied` unless `h` has
+/// [`rights::MAP`], plus [`rights::WRITE`] for `MAP_WRITE` and [`rights::EXECUTE`] for
+/// `MAP_EXEC`; `Invalid` if `addr` is not a multiple of 4096; `Fault` if the range does not lie
+/// below the top of user space; `Invalid` if any page of the range is already mapped;
+/// `NoMemory` if the caller's job has no room.
+pub const SYS_VMO_MAP: u64 = 17;
+/// `vmo_unmap(addr)`: removes the whole memory-object mapping that starts at `addr` from the
+/// caller's address space. Returns 0. `Invalid` if no mapping starts at `addr` (an address
+/// inside a mapping, or a page the program was loaded with, is not one).
+pub const SYS_VMO_UNMAP: u64 = 18;
+/// `spawn(args: *const SpawnArgs)`: starts a new process from the ELF image held in the memory
+/// object `args.elf_vmo`, in the job `args.job`. Returns the new process's id and writes a
+/// handle to it to `args.out_process`, with [`PROCESS_RIGHTS`].
+///
+/// The child starts with one handle, `Handle(1)`: a channel end ([`rights::READ`] and
+/// [`rights::WAIT`]) whose first and only message is its bootstrap: the handles listed in
+/// `args.handles`, in order, with `args.names` as the bytes (see [`SpawnArgs::names`]). The
+/// other end is closed. The message is stamped by the kernel (pid 0, uid 0, gid 0) and,
+/// unlike other messages, may carry up to [`SPAWN_MAX_HANDLES`] handles. The child acts as the
+/// caller's identity when `args.identity` is null, and as `args.identity` otherwise.
+///
+/// The listed handles move to the child all or nothing, as in [`SYS_CHANNEL_WRITE`]: on any
+/// error every one of them stays with the caller, under the same value; on success they leave
+/// the caller's table. Everything the child uses, the bootstrap message included, is charged
+/// to `args.job`.
+///
+/// Errors, in this order: `Fault` if `args` is not readable; for `args.job` `BadHandle`,
+/// `WrongType` or `AccessDenied` (it needs [`rights::SPAWN`]); for `args.elf_vmo` the same
+/// (it needs [`rights::READ`]); `Invalid` if `nhandles` passes [`SPAWN_MAX_HANDLES`],
+/// `names_len` passes [`SPAWN_NAMES_MAX`] or `name_len` passes [`SPAWN_NAME_MAX`]; `Fault` if
+/// `identity` is not null and not readable; for `identity.authority` `BadHandle`, `WrongType`
+/// or `AccessDenied` (spawning as another identity needs the identity authority with
+/// [`rights::SPAWN_AS`]); `Invalid` if `identity.ngroups` passes [`MAX_GROUPS`]; `Fault` if
+/// the handle list, the names or the name are not readable, or `out_process` is not writable; `Invalid` if the name is not UTF-8 or the names
+/// do not match the handles; for a listed handle `BadHandle`, `AccessDenied` (no
+/// [`rights::TRANSFER`]) or `Invalid` (listed twice); then, as they are met, `NoMemory` if the
+/// caller's job has no room for a copy of the image, `NoMemory` if the job has no room for
+/// another process, `Invalid` if the image is not a valid executable, `NoMemory` if the job has
+/// no room for the rest of the child, `Invalid` if the job (or a job above it) has been killed
+/// ([`SYS_JOB_KILL`]), and `NoMemory` if the caller's handle table is full.
+pub const SYS_SPAWN: u64 = 19;
+/// `process_status(h, out: *mut ProcessStatus)`: writes how the process `h` stands to `out`
+/// (a zero-padded image of [`ProcessStatus`]); returns 0. `h` needs [`rights::WAIT`]. Errors:
+/// for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not writable.
+pub const SYS_PROCESS_STATUS: u64 = 20;
+/// `process_kill(h)`: ends the process `h`, which needs [`rights::MANAGE`]; returns 0. Its
+/// status becomes killed with vector [`KILL_BY_MANAGE`] (unless it ended first). A thread
+/// blocked in a wait is woken and ends; one running in user mode ends at its next entry into
+/// the kernel, which the timer tick guarantees within a time slice. [`SIG_EXITED`] is raised
+/// once everything the process held has been released. Killing a process that has ended
+/// does nothing. Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`.
+pub const SYS_PROCESS_KILL: u64 = 21;
+/// `job_create(parent, limits: *const JobLimits)`: creates a job below the job `parent`, which
+/// needs [`rights::SPAWN`], with `limits` (each counts the new job's whole subtree, on top of
+/// every ancestor's limits). The new job costs `parent` some kernel memory, charged until it
+/// is destroyed: when its last handle is closed and its last process and child job are gone.
+/// Returns its handle, with [`JOB_RIGHTS`].
+///
+/// Errors: for `parent` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `limits` is not
+/// readable; `Invalid` if `parent` (or a job above it) has been killed; `NoMemory` if
+/// `parent` has no room for another job, the tree would grow deeper than [`JOB_DEPTH_MAX`]
+/// levels below the root job, or the caller's handle table is full.
+pub const SYS_JOB_CREATE: u64 = 22;
+/// `job_list(h, pids_out: *mut u64, cap)`: writes the pids of the live processes in the job
+/// `h` and every job below it to `pids_out`, at most `cap` of them, and returns how many there
+/// are, which may be more than `cap`. `h` needs [`rights::MANAGE`]. A process is listed from
+/// the moment it is made until it has ended and released what it held. Processes that start or
+/// end meanwhile may or may not be listed.
+///
+/// Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `cap` pids do not
+/// fit in writable user memory at `pids_out`.
+pub const SYS_JOB_LIST: u64 = 23;
+/// `job_kill(h)`: kills every process in the job `h` and every job below it, as
+/// [`SYS_PROCESS_KILL`] does, and marks those jobs killed for good: from then on, spawning into
+/// them or creating a job below them fails with `Invalid`. A spawn racing the kill either fails
+/// so or its process is killed, before it ever runs if it had not started. Killing the root
+/// job ends every process, init included. `h` needs [`rights::MANAGE`]. Returns 0. Errors: for
+/// `h` `BadHandle`, `WrongType` or `AccessDenied`.
+pub const SYS_JOB_KILL: u64 = 24;
+/// `job_open_process(h, pid)`: returns a handle to the live process `pid` in the job `h` or a
+/// job below it, with [`OPENED_PROCESS_RIGHTS`]: never [`rights::INSPECT`], whoever asks
+/// (only a spawner and the debug authority can read a process's memory). `h` needs
+/// [`rights::MANAGE`].
+///
+/// Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if no live process
+/// `pid` is in that subtree; `NoMemory` if the caller's handle table is full.
+pub const SYS_JOB_OPEN_PROCESS: u64 = 25;
+/// `process_read_memory(h, addr, buf, len)`: copies `len` bytes of the user memory of the
+/// process `h`, from `addr` in its address space, to `buf` in the caller's. `h` needs
+/// [`rights::INSPECT`]. Returns 0. Memory the process changes meanwhile may read as a mix of
+/// old and new bytes.
+///
+/// Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `buf..buf + len` is
+/// not writable user memory, or `addr..addr + len` does not lie below the top of user space;
+/// `Invalid` if the process has ended (its memory is gone); `Fault` if a page of the range is
+/// not mapped readable user memory of the process. The range is read page by page, each page
+/// checked as it is read, so a `Fault` for a page (or `Invalid` if the process ends during
+/// the call) comes after the pages before it have been written to `buf`.
+pub const SYS_PROCESS_READ_MEMORY: u64 = 26;
+/// `debug_open_process(debug_authority, pid)`: returns a handle to the live process `pid`,
+/// wherever it is, with [`DEBUG_PROCESS_RIGHTS`] ([`rights::INSPECT`] included).
+/// `debug_authority` must name the debug authority, with [`rights::INSPECT`]. That object
+/// exists only when the kernel was booted with `sumi.sip=off` (system integrity protection
+/// off); otherwise nothing can make this call succeed.
+///
+/// Errors: for `debug_authority` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if no
+/// live process `pid` exists; `NoMemory` if the caller's handle table is full.
+pub const SYS_DEBUG_OPEN_PROCESS: u64 = 27;
+
+/// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
+pub const MAP_WRITE: u64 = 1;
+/// `vmo_map` flag: map executable (needs [`rights::EXECUTE`]). Never with [`MAP_WRITE`].
+pub const MAP_EXEC: u64 = 2;
 
 /// Largest `len` accepted by `debug_write`.
 pub const DEBUG_WRITE_MAX: usize = 4096;
+
+/// Largest message payload, in bytes.
+pub const MSG_MAX_BYTES: usize = 65_536;
+/// Most handles in one message.
+pub const MSG_MAX_HANDLES: usize = 16;
+/// Most entries in a process's handle table.
+pub const HANDLE_TABLE_MAX: usize = 4096;
+/// Most messages queued at one end of a channel.
+pub const CHANNEL_QUEUE_MAX: usize = 64;
+/// Most supplementary groups in an identity.
+pub const MAX_GROUPS: usize = 16;
+/// Most handles passed to a new process at spawn.
+pub const SPAWN_MAX_HANDLES: usize = 64;
+/// Most entries in a wait set.
+pub const WAITSET_MAX: usize = 64;
+/// Longest process name, and longest name of a bootstrap handle, in bytes.
+pub const SPAWN_NAME_MAX: usize = 32;
+/// Longest [`SpawnArgs::names`]: a name of at most [`SPAWN_NAME_MAX`] bytes and its NUL for
+/// each of [`SPAWN_MAX_HANDLES`] handles.
+pub const SPAWN_NAMES_MAX: usize = SPAWN_MAX_HANDLES * (SPAWN_NAME_MAX + 1);
+
+/// The rights of the process handle `spawn` returns. Only the spawner gets `INSPECT`.
+pub const PROCESS_RIGHTS: u32 =
+    rights::WAIT | rights::MANAGE | rights::INSPECT | rights::DUPLICATE | rights::TRANSFER;
+
+/// The rights of a job handle `job_create` returns: never `INSPECT`, and no `WAIT` (a job has
+/// no signals).
+pub const JOB_RIGHTS: u32 = rights::SPAWN | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a process handle `job_open_process` returns: never `INSPECT`.
+pub const OPENED_PROCESS_RIGHTS: u32 =
+    rights::WAIT | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a process handle `debug_open_process` returns.
+pub const DEBUG_PROCESS_RIGHTS: u32 = rights::INSPECT | rights::WAIT | rights::MANAGE;
+/// Most levels of jobs below the root job.
+pub const JOB_DEPTH_MAX: usize = 32;
+
+/// A `timeout_ns` that never expires.
+pub const WAIT_FOREVER: u64 = u64::MAX;
+
+/// Signal: a channel end has a message to read.
+pub const SIG_READABLE: u32 = 1;
+/// Signal: a channel end's peer has room in its queue for another message.
+pub const SIG_WRITABLE: u32 = 2;
+/// Signal: a channel end's peer is closed. Stays asserted.
+pub const SIG_PEER_CLOSED: u32 = 4;
+/// Signal: a process has ended. Stays asserted.
+pub const SIG_EXITED: u32 = 8;
+
+/// What a handle allows its holder to do with the object. Rights only ever shrink.
+pub mod rights {
+    pub const READ: u32 = 1 << 0;
+    pub const WRITE: u32 = 1 << 1;
+    pub const MAP: u32 = 1 << 2;
+    pub const EXECUTE: u32 = 1 << 3;
+    pub const DUPLICATE: u32 = 1 << 4;
+    pub const TRANSFER: u32 = 1 << 5;
+    pub const WAIT: u32 = 1 << 6;
+    pub const INSPECT: u32 = 1 << 7;
+    pub const MANAGE: u32 = 1 << 8;
+    pub const SPAWN: u32 = 1 << 9;
+    pub const SPAWN_AS: u32 = 1 << 10;
+    /// Every defined right.
+    pub const ALL: u32 = (1 << 11) - 1;
+}
+
+/// A reference to a kernel object in the calling process's handle table.
+///
+/// The value is `(generation << 13) | (slot + 1)`: the low [`Handle::SLOT_BITS`] bits hold
+/// `slot + 1` (1..=4096; 0 and anything above 4096 name no slot) and the upper 19 bits the
+/// slot's generation, which changes each time the slot is freed, so a stale value never names
+/// a later object. A value of 0 is never valid. The kernel hands out the first handles of a
+/// process as `Handle(1)`, `Handle(2)`, and so on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Handle(pub u32);
+
+impl Handle {
+    /// Bits of a handle value holding `slot + 1`.
+    pub const SLOT_BITS: u32 = 13;
+    /// The largest generation; a slot that would pass it is retired.
+    pub const GENERATION_MAX: u32 = (1 << (32 - Self::SLOT_BITS)) - 1;
+
+    /// The handle for `slot` (< [`HANDLE_TABLE_MAX`]) at `generation` (≤ `GENERATION_MAX`).
+    pub const fn new(slot: u32, generation: u32) -> Option<Handle> {
+        if slot as usize >= HANDLE_TABLE_MAX || generation > Self::GENERATION_MAX {
+            return None;
+        }
+        Some(Handle((generation << Self::SLOT_BITS) | (slot + 1)))
+    }
+
+    /// The slot this value names, or `None` if its low bits are 0 or above 4096.
+    pub const fn slot(self) -> Option<u32> {
+        let low = self.0 & ((1 << Self::SLOT_BITS) - 1);
+        if low == 0 || low > HANDLE_TABLE_MAX as u32 {
+            None
+        } else {
+            Some(low - 1)
+        }
+    }
+
+    /// The generation part of the value.
+    pub const fn generation(self) -> u32 {
+        self.0 >> Self::SLOT_BITS
+    }
+}
+
+/// `ProcessStatus::state`: the process has not ended.
+pub const STATUS_RUNNING: u32 = 0;
+/// `ProcessStatus::state`: the process called `exit`; `code` is its exit code.
+pub const STATUS_EXITED: u32 = 1;
+/// `ProcessStatus::state`: the process was killed; `vector` says by what.
+pub const STATUS_KILLED: u32 = 2;
+/// `ProcessStatus::vector` of a process killed through a handle rather than by an exception.
+pub const KILL_BY_MANAGE: u32 = 0xFFFF_FFFF;
+
+/// How a process stands, as reported to user space.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct ProcessStatus {
+    /// `STATUS_RUNNING`, `STATUS_EXITED` or `STATUS_KILLED`.
+    pub state: u32,
+    /// The exit code, when `state` is `STATUS_EXITED`.
+    pub code: i64,
+    /// The exception vector, or `KILL_BY_MANAGE`, when `state` is `STATUS_KILLED`.
+    pub vector: u32,
+}
+
+impl ProcessStatus {
+    /// The bytes of this value as user space sees it, padding included (as zero): it has 4
+    /// bytes after `state` and 4 after `vector`. The kernel copies this image, never the value
+    /// itself, so no kernel memory leaks through padding.
+    pub fn to_bytes(&self) -> [u8; size_of::<ProcessStatus>()] {
+        let mut out = [0u8; size_of::<ProcessStatus>()];
+        let state = core::mem::offset_of!(ProcessStatus, state);
+        out[state..state + 4].copy_from_slice(&self.state.to_ne_bytes());
+        let code = core::mem::offset_of!(ProcessStatus, code);
+        out[code..code + 8].copy_from_slice(&self.code.to_ne_bytes());
+        let vector = core::mem::offset_of!(ProcessStatus, vector);
+        out[vector..vector + 4].copy_from_slice(&self.vector.to_ne_bytes());
+        out
+    }
+}
+
+/// The arguments of [`SYS_SPAWN`].
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct SpawnArgs {
+    /// The job the child goes in; needs [`rights::SPAWN`].
+    pub job: u32,
+    /// A memory object holding the child's ELF image from offset 0; needs [`rights::READ`].
+    pub elf_vmo: u32,
+    /// The handles to move to the child (at most [`SPAWN_MAX_HANDLES`]).
+    pub handles: *const u32,
+    pub nhandles: u32,
+    /// One name per listed handle, in order, each followed by a NUL byte: for example
+    /// `b"debug_log\0job\0"` for two handles. Each name has at most [`SPAWN_NAME_MAX`] bytes;
+    /// no handles, no bytes.
+    pub names: *const u8,
+    pub names_len: u32,
+    /// Null: the child acts as the caller's identity. Otherwise the identity to spawn as.
+    pub identity: *const SpawnIdentity,
+    /// The child's name (UTF-8, at most [`SPAWN_NAME_MAX`] bytes), which tags its log lines.
+    pub name: *const u8,
+    pub name_len: u32,
+    /// Where the kernel writes the new process's handle.
+    pub out_process: *mut u32,
+}
+
+impl SpawnArgs {
+    /// The value whose image (as user space laid it out) is `bytes`. The kernel copies the
+    /// image in and reads it through this, never through a pointer to user memory.
+    pub fn from_bytes(bytes: &[u8; size_of::<SpawnArgs>()]) -> SpawnArgs {
+        let u32_at = |offset: usize| {
+            let mut b = [0u8; 4];
+            b.copy_from_slice(&bytes[offset..offset + 4]);
+            u32::from_ne_bytes(b)
+        };
+        let u64_at = |offset: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[offset..offset + 8]);
+            u64::from_ne_bytes(b) as usize
+        };
+        use core::mem::offset_of;
+        SpawnArgs {
+            job: u32_at(offset_of!(SpawnArgs, job)),
+            elf_vmo: u32_at(offset_of!(SpawnArgs, elf_vmo)),
+            handles: u64_at(offset_of!(SpawnArgs, handles)) as *const u32,
+            nhandles: u32_at(offset_of!(SpawnArgs, nhandles)),
+            names: u64_at(offset_of!(SpawnArgs, names)) as *const u8,
+            names_len: u32_at(offset_of!(SpawnArgs, names_len)),
+            identity: u64_at(offset_of!(SpawnArgs, identity)) as *const SpawnIdentity,
+            name: u64_at(offset_of!(SpawnArgs, name)) as *const u8,
+            name_len: u32_at(offset_of!(SpawnArgs, name_len)),
+            out_process: u64_at(offset_of!(SpawnArgs, out_process)) as *mut u32,
+        }
+    }
+}
+
+/// An identity to spawn a process as (see [`SpawnArgs::identity`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct SpawnIdentity {
+    /// The identity authority; needs [`rights::SPAWN_AS`].
+    pub authority: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// How many of `groups` are the supplementary groups (at most [`MAX_GROUPS`]).
+    pub ngroups: u32,
+    pub groups: [u32; MAX_GROUPS],
+}
+
+impl SpawnIdentity {
+    /// The value whose image is `bytes` (see [`SpawnArgs::from_bytes`]).
+    pub fn from_bytes(bytes: &[u8; size_of::<SpawnIdentity>()]) -> SpawnIdentity {
+        let mut words = [0u32; size_of::<SpawnIdentity>() / 4];
+        for (w, b) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *w = u32::from_ne_bytes(*b);
+        }
+        let mut groups = [0u32; MAX_GROUPS];
+        groups.copy_from_slice(&words[4..]);
+        SpawnIdentity {
+            authority: words[0],
+            uid: words[1],
+            gid: words[2],
+            ngroups: words[3],
+            groups,
+        }
+    }
+}
+
+/// Resource limits of a job, or (as reported by the kernel) its usage. Each counts the job and
+/// every job below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct JobLimits {
+    /// Kernel heap memory, in bytes.
+    pub kernel_bytes: u64,
+    /// Physical 4 KiB frames.
+    pub frames: u64,
+    /// Processes.
+    pub processes: u64,
+}
+
+impl JobLimits {
+    /// No limit beyond the parent's (`u64::MAX` in every field).
+    pub const UNLIMITED: JobLimits = JobLimits {
+        kernel_bytes: u64::MAX,
+        frames: u64::MAX,
+        processes: u64::MAX,
+    };
+
+    /// The value whose image is `bytes` (see [`SpawnArgs::from_bytes`]); it has no padding.
+    pub fn from_bytes(bytes: &[u8; size_of::<JobLimits>()]) -> JobLimits {
+        let words = bytes.as_chunks::<8>().0;
+        JobLimits {
+            kernel_bytes: u64::from_ne_bytes(words[0]),
+            frames: u64::from_ne_bytes(words[1]),
+            processes: u64::from_ne_bytes(words[2]),
+        }
+    }
+}
+
+/// Who sent a message: written by the kernel from the sender's process, never by the sender.
+///
+/// It has 4 bytes of tail padding (84 bytes of fields, 88 in all); the kernel writes them as
+/// zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Stamp {
+    /// The sender's process id.
+    pub pid: u64,
+    /// The sender's user id.
+    pub uid: u32,
+    /// The sender's primary group.
+    pub gid: u32,
+    /// How many of `groups` are the sender's supplementary groups (≤ [`MAX_GROUPS`]).
+    pub ngroups: u32,
+    /// The supplementary groups; entries from `ngroups` on are zero.
+    pub groups: [u32; MAX_GROUPS],
+}
+
+/// What `channel_read` reports about a message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct MsgInfo {
+    /// Who sent it.
+    pub stamp: Stamp,
+    /// Its size in bytes.
+    pub bytes: u32,
+    /// How many handles it carries.
+    pub handles: u32,
+}
+
+impl MsgInfo {
+    /// The bytes of this value as user space sees it, padding included (as zero). The kernel
+    /// copies this image, never the value itself, so no kernel memory leaks through padding.
+    pub fn to_bytes(&self) -> [u8; size_of::<MsgInfo>()] {
+        let mut out = [0u8; size_of::<MsgInfo>()];
+        let mut put = |offset: usize, bytes: &[u8]| {
+            out[offset..offset + bytes.len()].copy_from_slice(bytes);
+        };
+        let stamp = core::mem::offset_of!(MsgInfo, stamp);
+        let s = &self.stamp;
+        put(
+            stamp + core::mem::offset_of!(Stamp, pid),
+            &s.pid.to_ne_bytes(),
+        );
+        put(
+            stamp + core::mem::offset_of!(Stamp, uid),
+            &s.uid.to_ne_bytes(),
+        );
+        put(
+            stamp + core::mem::offset_of!(Stamp, gid),
+            &s.gid.to_ne_bytes(),
+        );
+        let ngroups = core::mem::offset_of!(Stamp, ngroups);
+        put(stamp + ngroups, &s.ngroups.to_ne_bytes());
+        let groups = stamp + core::mem::offset_of!(Stamp, groups);
+        for (i, g) in s.groups.iter().enumerate() {
+            put(groups + 4 * i, &g.to_ne_bytes());
+        }
+        put(
+            core::mem::offset_of!(MsgInfo, bytes),
+            &self.bytes.to_ne_bytes(),
+        );
+        put(
+            core::mem::offset_of!(MsgInfo, handles),
+            &self.handles.to_ne_bytes(),
+        );
+        out
+    }
+}
+
+/// What `waitset_wait` reports: the ready entry's key and the signals its object asserts.
+///
+/// It has 4 bytes of tail padding (12 bytes of fields, 16 in all); the kernel writes them as
+/// zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct WaitResult {
+    pub key: u64,
+    pub signals: u32,
+}
+
+impl WaitResult {
+    /// The bytes of this value as user space sees it, padding included (as zero). The kernel
+    /// copies this image, never the value itself, so no kernel memory leaks through padding.
+    pub fn to_bytes(&self) -> [u8; size_of::<WaitResult>()] {
+        let mut out = [0u8; size_of::<WaitResult>()];
+        let key = core::mem::offset_of!(WaitResult, key);
+        out[key..key + 8].copy_from_slice(&self.key.to_ne_bytes());
+        let signals = core::mem::offset_of!(WaitResult, signals);
+        out[signals..signals + 4].copy_from_slice(&self.signals.to_ne_bytes());
+        out
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i64)]
@@ -27,6 +611,39 @@ pub enum Error {
     Fault = -2,
     /// An argument is out of range.
     Invalid = -3,
+    /// The handle is zero, unknown, closed or stale.
+    BadHandle = -4,
+    /// The handle lacks a required right, or a right asked for is not one it has.
+    AccessDenied = -5,
+    /// A limit was reached or memory ran out.
+    NoMemory = -6,
+    /// Nothing is ready, and the call does not block.
+    ShouldWait = -7,
+    /// The other end of the channel is closed.
+    PeerClosed = -8,
+    /// The deadline passed.
+    TimedOut = -9,
+    /// The handle names an object of another type.
+    WrongType = -10,
+}
+
+impl Error {
+    /// The error with this system call result, if there is one.
+    pub const fn from_code(code: i64) -> Option<Error> {
+        Some(match code {
+            -1 => Error::BadSyscall,
+            -2 => Error::Fault,
+            -3 => Error::Invalid,
+            -4 => Error::BadHandle,
+            -5 => Error::AccessDenied,
+            -6 => Error::NoMemory,
+            -7 => Error::ShouldWait,
+            -8 => Error::PeerClosed,
+            -9 => Error::TimedOut,
+            -10 => Error::WrongType,
+            _ => return None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -38,5 +655,417 @@ mod tests {
         assert_eq!(Error::BadSyscall as i64, -1);
         assert_eq!(Error::Fault as i64, -2);
         assert_eq!(Error::Invalid as i64, -3);
+        let all = [
+            (Error::BadHandle, -4),
+            (Error::AccessDenied, -5),
+            (Error::NoMemory, -6),
+            (Error::ShouldWait, -7),
+            (Error::PeerClosed, -8),
+            (Error::TimedOut, -9),
+            (Error::WrongType, -10),
+        ];
+        for (error, code) in all {
+            assert_eq!(error as i64, code);
+            assert_eq!(Error::from_code(code), Some(error));
+        }
+        assert_eq!(Error::from_code(0), None);
+        assert_eq!(Error::from_code(-11), None);
+    }
+
+    #[test]
+    fn rights_bits_are_stable() {
+        use rights::*;
+        let all = [
+            READ, WRITE, MAP, EXECUTE, DUPLICATE, TRANSFER, WAIT, INSPECT, MANAGE, SPAWN, SPAWN_AS,
+        ];
+        for (i, right) in all.into_iter().enumerate() {
+            assert_eq!(right, 1 << i);
+        }
+        assert_eq!(ALL, (1 << 11) - 1);
+    }
+
+    #[test]
+    fn limits_and_numbers_are_stable() {
+        assert_eq!(
+            (
+                MSG_MAX_BYTES,
+                MSG_MAX_HANDLES,
+                HANDLE_TABLE_MAX,
+                CHANNEL_QUEUE_MAX
+            ),
+            (65_536, 16, 4096, 64)
+        );
+        assert_eq!((MAX_GROUPS, SPAWN_MAX_HANDLES), (16, 64));
+        assert_eq!((SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD), (1, 2, 3));
+        assert_eq!((SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE), (4, 5));
+        assert_eq!(
+            (SYS_CHANNEL_CREATE, SYS_CHANNEL_WRITE, SYS_CHANNEL_READ),
+            (6, 7, 8)
+        );
+        assert_eq!(
+            (
+                SYS_WAIT_ONE,
+                SYS_WAITSET_CREATE,
+                SYS_WAITSET_ADD,
+                SYS_WAITSET_REMOVE,
+                SYS_WAITSET_WAIT
+            ),
+            (9, 10, 11, 12, 13)
+        );
+        assert_eq!(
+            (SIG_READABLE, SIG_WRITABLE, SIG_PEER_CLOSED, SIG_EXITED),
+            (1, 2, 4, 8)
+        );
+        assert_eq!((WAITSET_MAX, WAIT_FOREVER), (64, u64::MAX));
+        assert_eq!(
+            (
+                SYS_VMO_CREATE,
+                SYS_VMO_WRITE,
+                SYS_VMO_READ,
+                SYS_VMO_MAP,
+                SYS_VMO_UNMAP
+            ),
+            (14, 15, 16, 17, 18)
+        );
+        assert_eq!((MAP_WRITE, MAP_EXEC), (1, 2));
+        assert_eq!(
+            (SYS_SPAWN, SYS_PROCESS_STATUS, SYS_PROCESS_KILL),
+            (19, 20, 21)
+        );
+        assert_eq!(
+            (
+                SYS_JOB_CREATE,
+                SYS_JOB_LIST,
+                SYS_JOB_KILL,
+                SYS_JOB_OPEN_PROCESS,
+                SYS_PROCESS_READ_MEMORY,
+                SYS_DEBUG_OPEN_PROCESS
+            ),
+            (22, 23, 24, 25, 26, 27)
+        );
+        assert_eq!(JOB_DEPTH_MAX, 32);
+        assert_eq!((SPAWN_NAME_MAX, SPAWN_NAMES_MAX), (32, 64 * 33));
+        assert_eq!(
+            PROCESS_RIGHTS,
+            rights::WAIT | rights::MANAGE | rights::INSPECT | rights::DUPLICATE | rights::TRANSFER
+        );
+        // No WAIT: a job has no signals (ruling R26).
+        assert_eq!(
+            JOB_RIGHTS,
+            rights::SPAWN | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(
+            OPENED_PROCESS_RIGHTS,
+            rights::WAIT | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(
+            DEBUG_PROCESS_RIGHTS,
+            rights::INSPECT | rights::WAIT | rights::MANAGE
+        );
+        // The SIP rule: only a spawner and the debug authority hand out INSPECT.
+        assert_eq!((JOB_RIGHTS | OPENED_PROCESS_RIGHTS) & rights::INSPECT, 0);
+    }
+
+    #[test]
+    fn wait_result_layout_is_stable() {
+        use core::mem::{align_of, offset_of, size_of};
+        // 12 bytes of fields, padded to 16 (ruling R12).
+        assert_eq!((size_of::<WaitResult>(), align_of::<WaitResult>()), (16, 8));
+        assert_eq!(
+            (offset_of!(WaitResult, key), offset_of!(WaitResult, signals)),
+            (0, 8)
+        );
+        let result = WaitResult {
+            key: 0x1122_3344_5566_7788,
+            signals: 0xaabb_ccdd,
+        };
+        let bytes = result.to_bytes();
+        assert_eq!(bytes[12..16], [0; 4], "the padding is zero");
+        // SAFETY: `bytes` is a fully initialised image of a `WaitResult`, which is plain data.
+        let back: WaitResult = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        assert_eq!(back, result);
+        assert_eq!(WaitResult::default().to_bytes(), [0; 16]);
+    }
+
+    #[test]
+    fn stamp_and_msg_info_layout_is_stable() {
+        use core::mem::{align_of, offset_of, size_of};
+        // 84 bytes of fields, padded to 88 (ruling R12).
+        assert_eq!((size_of::<Stamp>(), align_of::<Stamp>()), (88, 8));
+        assert_eq!((size_of::<MsgInfo>(), align_of::<MsgInfo>()), (96, 8));
+        assert_eq!(
+            (
+                offset_of!(Stamp, pid),
+                offset_of!(Stamp, uid),
+                offset_of!(Stamp, gid),
+                offset_of!(Stamp, ngroups),
+                offset_of!(Stamp, groups)
+            ),
+            (0, 8, 12, 16, 20)
+        );
+        assert_eq!(
+            (
+                offset_of!(MsgInfo, stamp),
+                offset_of!(MsgInfo, bytes),
+                offset_of!(MsgInfo, handles)
+            ),
+            (0, 88, 92)
+        );
+    }
+
+    #[test]
+    fn msg_info_bytes_have_zero_padding() {
+        let mut groups = [0u32; MAX_GROUPS];
+        for (i, g) in groups.iter_mut().enumerate() {
+            *g = 0x0101_0101 * (i as u32 + 1);
+        }
+        let info = MsgInfo {
+            stamp: Stamp {
+                pid: 0x1122_3344_5566_7788,
+                uid: 0xaaaa_aaaa,
+                gid: 0xbbbb_bbbb,
+                ngroups: 16,
+                groups,
+            },
+            bytes: 0xcccc_cccc,
+            handles: 0xdddd_dddd,
+        };
+        let bytes = info.to_bytes();
+        // The padding at the end of the stamp is zero.
+        assert_eq!(bytes[84..88], [0; 4]);
+        // Every field round-trips through the image.
+        // SAFETY: `bytes` is a fully initialised image of a `MsgInfo`, which is plain data.
+        let back: MsgInfo = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        assert_eq!(back, info);
+        assert_eq!(MsgInfo::default().to_bytes(), [0; 96]);
+    }
+
+    #[test]
+    fn handle_encoding_is_stable() {
+        // The initial handles of a process are Handle(1), Handle(2), ...
+        assert_eq!(Handle::new(0, 0), Some(Handle(1)));
+        assert_eq!(Handle::new(1, 0), Some(Handle(2)));
+        assert_eq!(Handle::new(0, 1), Some(Handle(0x2001)));
+        let h = Handle::new(37, 1234).unwrap();
+        assert_eq!((h.slot(), h.generation()), (Some(37), 1234));
+        assert_eq!(Handle::new(HANDLE_TABLE_MAX as u32, 0), None);
+        assert_eq!(Handle::new(0, Handle::GENERATION_MAX + 1), None);
+        // Values with no slot: zero, and low bits above 4096.
+        for bad in [0, 0x2000, 0x4000, 4097, 0x1fff, 0xffff_e000] {
+            assert_eq!(Handle(bad).slot(), None, "{bad:#x}");
+        }
+    }
+
+    #[test]
+    fn slot_4095_generations_do_not_collide() {
+        // Review fix R8: slot + 1 = 0x1000 must not reach into the generation bits.
+        let a = Handle::new(4095, 0).unwrap();
+        let b = Handle::new(4095, 1).unwrap();
+        assert_ne!(a, b);
+        assert_eq!((a.slot(), a.generation()), (Some(4095), 0));
+        assert_eq!((b.slot(), b.generation()), (Some(4095), 1));
+        // Every (slot, generation) pair at the edges round-trips and none repeat.
+        let mut seen = [0u32; 8];
+        let mut n = 0;
+        for slot in [0, 4094, 4095] {
+            for generation in [0, 1, Handle::GENERATION_MAX] {
+                let h = Handle::new(slot, generation).unwrap();
+                assert_eq!((h.slot(), h.generation()), (Some(slot), generation));
+                if n < seen.len() {
+                    assert!(!seen[..n].contains(&h.0));
+                    seen[n] = h.0;
+                    n += 1;
+                }
+            }
+        }
+        assert_eq!(Handle::GENERATION_MAX, (1 << 19) - 1);
+        assert_eq!(
+            Handle::new(4095, Handle::GENERATION_MAX).unwrap().0,
+            0xffff_f000
+        );
+    }
+
+    #[test]
+    fn job_limits_layout_is_stable() {
+        assert_eq!(core::mem::size_of::<JobLimits>(), 24);
+        assert_eq!(core::mem::align_of::<JobLimits>(), 8);
+        let JobLimits {
+            kernel_bytes,
+            frames,
+            processes,
+        } = JobLimits::UNLIMITED;
+        assert_eq!(
+            (kernel_bytes, frames, processes),
+            (u64::MAX, u64::MAX, u64::MAX)
+        );
+        assert_eq!(
+            JobLimits::default(),
+            JobLimits {
+                kernel_bytes: 0,
+                frames: 0,
+                processes: 0
+            }
+        );
+        let limits = JobLimits {
+            kernel_bytes: 0x1111_2222_3333_4444,
+            frames: 5,
+            processes: u64::MAX - 1,
+        };
+        // SAFETY: `JobLimits` is three `u64`s, without padding.
+        let bytes: [u8; 24] = unsafe { core::mem::transmute(limits) };
+        assert_eq!(JobLimits::from_bytes(&bytes), limits);
+    }
+
+    #[test]
+    fn process_status_layout_is_stable() {
+        use core::mem::offset_of;
+        assert_eq!(core::mem::size_of::<ProcessStatus>(), 24);
+        assert_eq!(core::mem::align_of::<ProcessStatus>(), 8);
+        assert_eq!(
+            (
+                offset_of!(ProcessStatus, state),
+                offset_of!(ProcessStatus, code),
+                offset_of!(ProcessStatus, vector)
+            ),
+            (0, 8, 16)
+        );
+        assert_eq!(
+            (STATUS_RUNNING, STATUS_EXITED, STATUS_KILLED, KILL_BY_MANAGE),
+            (0, 1, 2, 0xFFFF_FFFF)
+        );
+    }
+
+    #[test]
+    fn process_status_bytes_have_zero_padding() {
+        // 16 bytes of fields, padded to 24 (ruling R12).
+        let status = ProcessStatus {
+            state: 0xaaaa_aaaa,
+            code: -2,
+            vector: 0xbbbb_bbbb,
+        };
+        let bytes = status.to_bytes();
+        assert_eq!(bytes[4..8], [0; 4], "padding after state");
+        assert_eq!(bytes[20..24], [0; 4], "tail padding");
+        // SAFETY: `bytes` is a fully initialised image of a `ProcessStatus`, which is plain
+        // data.
+        let back: ProcessStatus = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        assert_eq!(back, status);
+        assert_eq!(ProcessStatus::default().to_bytes(), [0; 24]);
+    }
+
+    #[test]
+    fn spawn_args_layout_is_stable() {
+        use core::mem::{align_of, offset_of, size_of};
+        assert_eq!((size_of::<SpawnArgs>(), align_of::<SpawnArgs>()), (72, 8));
+        assert_eq!(
+            [
+                offset_of!(SpawnArgs, job),
+                offset_of!(SpawnArgs, elf_vmo),
+                offset_of!(SpawnArgs, handles),
+                offset_of!(SpawnArgs, nhandles),
+                offset_of!(SpawnArgs, names),
+                offset_of!(SpawnArgs, names_len),
+                offset_of!(SpawnArgs, identity),
+                offset_of!(SpawnArgs, name),
+                offset_of!(SpawnArgs, name_len),
+                offset_of!(SpawnArgs, out_process),
+            ],
+            [0, 4, 8, 16, 24, 32, 40, 48, 56, 64]
+        );
+        assert_eq!(
+            (size_of::<SpawnIdentity>(), align_of::<SpawnIdentity>()),
+            (80, 4)
+        );
+        assert_eq!(
+            (
+                offset_of!(SpawnIdentity, authority),
+                offset_of!(SpawnIdentity, uid),
+                offset_of!(SpawnIdentity, gid),
+                offset_of!(SpawnIdentity, ngroups),
+                offset_of!(SpawnIdentity, groups)
+            ),
+            (0, 4, 8, 12, 16)
+        );
+    }
+
+    #[test]
+    fn spawn_args_round_trip_through_their_image() {
+        let args = SpawnArgs {
+            job: 0x1111_1111,
+            elf_vmo: 0x2222_2222,
+            handles: 0x3333_3333_3333_3330 as *const u32,
+            nhandles: 0x4444_4444,
+            names: 0x5555_5555_5555_5555 as *const u8,
+            names_len: 0x6666_6666,
+            identity: 0x7777_7777_7777_7770 as *const SpawnIdentity,
+            name: 0x8888_8888_8888_8888 as *const u8,
+            name_len: 0x9999_9999,
+            out_process: 0xaaaa_aaaa_aaaa_aaa0 as *mut u32,
+        };
+        // The image user space would pass: each field stored where the compiler places it,
+        // the padding left zero.
+        let mut bytes = [0u8; 72];
+        let p = bytes.as_mut_ptr().cast::<SpawnArgs>();
+        // SAFETY: `bytes` has room for a `SpawnArgs`; each write stores one field at its offset
+        // inside it, unaligned.
+        unsafe {
+            (&raw mut (*p).job).write_unaligned(args.job);
+            (&raw mut (*p).elf_vmo).write_unaligned(args.elf_vmo);
+            (&raw mut (*p).handles).write_unaligned(args.handles);
+            (&raw mut (*p).nhandles).write_unaligned(args.nhandles);
+            (&raw mut (*p).names).write_unaligned(args.names);
+            (&raw mut (*p).names_len).write_unaligned(args.names_len);
+            (&raw mut (*p).identity).write_unaligned(args.identity);
+            (&raw mut (*p).name).write_unaligned(args.name);
+            (&raw mut (*p).name_len).write_unaligned(args.name_len);
+            (&raw mut (*p).out_process).write_unaligned(args.out_process);
+        }
+        let back = SpawnArgs::from_bytes(&bytes);
+        assert_eq!(
+            (
+                back.job,
+                back.elf_vmo,
+                back.nhandles,
+                back.names_len,
+                back.name_len
+            ),
+            (
+                args.job,
+                args.elf_vmo,
+                args.nhandles,
+                args.names_len,
+                args.name_len
+            )
+        );
+        assert_eq!(
+            (
+                back.handles,
+                back.names,
+                back.identity,
+                back.name,
+                back.out_process
+            ),
+            (
+                args.handles,
+                args.names,
+                args.identity,
+                args.name,
+                args.out_process
+            )
+        );
+        let mut groups = [0u32; MAX_GROUPS];
+        for (i, g) in groups.iter_mut().enumerate() {
+            *g = 100 + i as u32;
+        }
+        let identity = SpawnIdentity {
+            authority: 7,
+            uid: 1000,
+            gid: 100,
+            ngroups: 16,
+            groups,
+        };
+        // SAFETY: as above; `SpawnIdentity` has no padding.
+        let bytes: [u8; 80] = unsafe { core::mem::transmute(identity) };
+        assert_eq!(SpawnIdentity::from_bytes(&bytes), identity);
     }
 }

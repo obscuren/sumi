@@ -1,0 +1,1003 @@
+//! Signals, blocking waits with deadlines, and wait sets.
+//!
+//! # Signals
+//!
+//! An object with signals ([`Waitable`]) asserts a set of `SIG_*` bits, computed from its
+//! state on demand ([`Waitable::signals`]). A channel end asserts `SIG_READABLE` while its
+//! inbound queue holds a message, `SIG_WRITABLE` while its peer is open with room in its
+//! queue, and `SIG_PEER_CLOSED` once its peer is closed. A process asserts `SIG_EXITED` once
+//! it has ended and released what it held.
+//!
+//! # Waiting without lost wakeups
+//!
+//! Each such object has a [`WaiterList`]: the threads waiting on it. A waiter
+//! ([`sched::block_on`]) first links a node into the list of every object it waits on, *then*
+//! checks the signals, and blocks only if none it wants is asserted. Whoever changes an
+//! object's state does so first and calls [`WaiterList::wake_all`] afterwards. So a change
+//! either comes before the check, which sees it, or its `wake_all` finds the node and wakes the
+//! waiter (or, if it has not blocked yet, makes it check again instead of blocking). A woken
+//! waiter unlinks and checks again, so a spurious wakeup only costs a check. A deadline is
+//! checked by the timer tick, which wakes the waiter; its check then reports `TimedOut`. A
+//! waiter whose process is killed is woken the same way and gives up the wait (see
+//! `sched::block_on`), so that its system call returns and the thread ends there.
+//!
+//! The nodes live on the waiting thread's kernel stack and the lists link them by raw
+//! pointer, so waiting allocates nothing. A node stays linked only while its thread is inside
+//! `block_on`; a thread that exits from there (inside its check) is unlinked by `sched` before
+//! its stack can be freed.
+//!
+//! # Wait sets
+//!
+//! A [`WaitSet`] holds up to [`WAITSET_MAX`] entries. An entry names its object through the
+//! handle it was added with, in the adding process's table, and is reported only while that
+//! handle still names it (ruling R17): once the handle is closed or transferred, the entry is
+//! dead, is never reported again, and is dropped from the set when the set is next used or a
+//! check finds it. A handle value is never reissued, so "the handle still names an object"
+//! means "it names the same object". Entries hold no reference to their object at all, so a
+//! set never keeps one alive, and they hold the adding process only weakly.
+//!
+//! A wait on a set takes a snapshot of the entries and, for its length, watches each entry's
+//! object without keeping it open ([`Watch`]: for a channel end, the channel's shared state,
+//! where its waiter list lives). It waits on all of their lists at once and on the set's own
+//! list. Adding or removing an entry bumps the set's generation (under its lock) before waking
+//! that list, and a wait whose snapshot is older starts over, so a change made between the
+//! snapshot and the wait is never missed. An entry whose object closes during a wait wakes it
+//! (a closing end wakes its own list), and the wait starts over without it.
+//!
+//! A set and its entry slots are charged to the job of the set's creator. A slot is charged
+//! for the entry and for what the entry can keep allocated: the adding process's `Arc`
+//! allocation, which its weak reference pins once the process is gone.
+//!
+//! # Locks
+//!
+//! A wait set's entries, then handle tables (checking that an entry's handle still names its
+//! object), then an object's own lock (a channel core), then waiter lists, then `sched`'s
+//! THREADS and run queue. `wake_all` is called after the object's lock is released. No
+//! waiter-list lock is taken under THREADS.
+
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::fmt;
+use core::ptr;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use sumi_abi::{Error, Handle, WAIT_FOREVER, WAITSET_MAX, rights};
+
+use super::Object;
+use super::channel::{End, EndWatch};
+use super::job::{Charge, ChargeKind, Job};
+use crate::sched::{self, ThreadId, Wake};
+use crate::sync::IrqSpinLock;
+use crate::time;
+use crate::user::process::{PROCESS_ARC_BYTES, Process};
+
+/// The most waiter lists one wait links into: every entry of a full wait set, and the set's
+/// own list.
+pub const MAX_WAIT_LISTS: usize = WAITSET_MAX + 1;
+
+/// The rights a new wait set's handle gets.
+pub const WAITSET_RIGHTS: u32 = rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+
+/// What a wait set costs, besides its entries: the `WaitSet` in its `Arc`.
+const WAITSET_BYTES: u64 = (size_of::<WaitSet>() + 2 * size_of::<usize>()) as u64;
+
+/// What each slot of a wait set's entry list is charged: the entry, and the allocation its
+/// weak reference to the adding process can keep alive once that process is gone.
+const SLOT_BYTES: u64 = size_of::<Entry>() as u64 + PROCESS_ARC_BYTES;
+
+/// The absolute deadline (nanoseconds since boot) for a system call's relative `timeout_ns`,
+/// taken once at the call's entry: `None` for [`WAIT_FOREVER`], now for 0 (check once).
+pub fn deadline_after(timeout_ns: u64) -> Option<u64> {
+    (timeout_ns != WAIT_FOREVER).then(|| time::nanos_since_boot().saturating_add(timeout_ns))
+}
+
+/// The threads waiting on one object: an intrusive list of nodes on their kernel stacks.
+pub struct WaiterList {
+    head: IrqSpinLock<NodePtr>,
+}
+
+/// A link in a [`WaiterList`]; null ends the list.
+#[derive(Clone, Copy)]
+struct NodePtr(*mut WaitNode);
+
+// SAFETY: a `NodePtr` is only followed under the lock of the list it is in, and points at a
+// node that its thread keeps alive and in place until it unlinks it under that same lock.
+unsafe impl Send for NodePtr {}
+
+/// One thread waiting on one list.
+struct WaitNode {
+    thread: ThreadId,
+    /// The list it is linked into.
+    list: *const WaiterList,
+    next: *mut WaitNode,
+}
+
+impl WaiterList {
+    pub const fn new() -> WaiterList {
+        WaiterList {
+            head: IrqSpinLock::new(NodePtr(ptr::null_mut())),
+        }
+    }
+
+    /// Wakes every thread waiting on this list; each checks its condition again. Call after
+    /// changing the state the waiters check, with the lock guarding it released.
+    pub fn wake_all(&self) {
+        let head = self.head.lock();
+        let mut at = head.0;
+        while !at.is_null() {
+            // SAFETY: a linked node stays valid and in place until it is unlinked, which needs
+            // this list's lock, held here.
+            let node = unsafe { &*at };
+            sched::wake_waiter(node.thread);
+            at = node.next;
+        }
+    }
+
+    /// How many nodes are linked.
+    #[cfg(feature = "ktest")]
+    pub fn linked_count(&self) -> usize {
+        let head = self.head.lock();
+        let (mut n, mut at) = (0, head.0);
+        while !at.is_null() {
+            n += 1;
+            // SAFETY: as in `wake_all`.
+            at = unsafe { (*at).next };
+        }
+        n
+    }
+}
+
+impl Default for WaiterList {
+    fn default() -> WaiterList {
+        WaiterList::new()
+    }
+}
+
+/// The nodes one wait links into its lists. Lives on the waiting thread's stack, in
+/// [`sched::block_on`].
+pub struct WaitNodes {
+    nodes: [WaitNode; MAX_WAIT_LISTS],
+}
+
+/// The nodes of a [`WaitNodes`] that [`WaitNodes::link`] linked, to pass to [`unlink`].
+#[derive(Clone, Copy)]
+pub struct Linked {
+    first: *mut WaitNode,
+    len: usize,
+}
+
+// SAFETY: a `Linked` is only used to unlink its nodes, by the thread whose stack they are on
+// (`sched` keeps it in that thread's record, so the thread's exit can unlink them too).
+unsafe impl Send for Linked {}
+
+impl WaitNodes {
+    pub const fn new() -> WaitNodes {
+        const UNLINKED: WaitNode = WaitNode {
+            thread: 0,
+            list: ptr::null(),
+            next: ptr::null_mut(),
+        };
+        WaitNodes {
+            nodes: [UNLINKED; MAX_WAIT_LISTS],
+        }
+    }
+
+    /// Links one node for `thread` into each of `lists` (at most [`MAX_WAIT_LISTS`]).
+    ///
+    /// # Safety
+    ///
+    /// Until the result is passed to [`unlink`], `self` must not be moved, used or dropped,
+    /// and every list in `lists` must stay alive.
+    pub unsafe fn link(&mut self, thread: ThreadId, lists: &[&WaiterList]) -> Linked {
+        assert!(lists.len() <= MAX_WAIT_LISTS, "wait: too many lists");
+        let first = self.nodes.as_mut_ptr();
+        for (i, &list) in lists.iter().enumerate() {
+            // SAFETY: `i < MAX_WAIT_LISTS`, so this is a node of `self.nodes`.
+            let node = unsafe { first.add(i) };
+            let mut head = list.head.lock();
+            // SAFETY: `node` is not linked anywhere yet, so nothing else refers to it.
+            unsafe {
+                node.write(WaitNode {
+                    thread,
+                    list: ptr::from_ref(list),
+                    next: head.0,
+                })
+            };
+            head.0 = node;
+        }
+        Linked {
+            first,
+            len: lists.len(),
+        }
+    }
+}
+
+impl Default for WaitNodes {
+    fn default() -> WaitNodes {
+        WaitNodes::new()
+    }
+}
+
+/// Unlinks the nodes [`WaitNodes::link`] linked.
+///
+/// # Safety
+///
+/// `linked` came from [`WaitNodes::link`] and has not been unlinked, and that call's
+/// requirements still hold (its nodes are in place and its lists alive).
+pub unsafe fn unlink(linked: Linked) {
+    for i in 0..linked.len {
+        // SAFETY: the first `len` nodes were linked and are still in place.
+        let node = unsafe { linked.first.add(i) };
+        // SAFETY: `list` was set by `link` and the list is alive; only this thread writes it.
+        let list = unsafe { &*(*node).list };
+        let mut head = list.head.lock();
+        let mut at: *mut *mut WaitNode = &raw mut head.0;
+        // SAFETY: under the list's lock every node linked into it is valid, and `node` is one
+        // of them, so the walk reaches it before the end of the list.
+        unsafe {
+            while *at != node {
+                assert!(!(*at).is_null(), "wait: a node is missing from its list");
+                at = &raw mut (**at).next;
+            }
+            *at = (*node).next;
+        }
+    }
+}
+
+/// A strong reference to an object with signals.
+pub enum Waitable {
+    Channel(Arc<End>),
+    Process(Arc<Process>),
+}
+
+/// An object with signals as a wait-set waiter holds it while it waits: its signals and
+/// waiter list, without keeping the object itself alive or open. (A process is held: holding
+/// it keeps only its status alive, since everything it uses is released when it ends.)
+pub enum Watch {
+    Channel(EndWatch),
+    Process(Arc<Process>),
+}
+
+impl Watch {
+    /// The signals the object asserts, or `None` once it is closed.
+    pub fn signals(&self) -> Option<u32> {
+        match self {
+            Watch::Channel(end) => end.signals(),
+            Watch::Process(process) => Some(process.signals()),
+        }
+    }
+
+    /// The threads waiting on the object.
+    pub fn waiters(&self) -> &WaiterList {
+        match self {
+            Watch::Channel(end) => end.waiters(),
+            Watch::Process(process) => process.waiters(),
+        }
+    }
+}
+
+impl Waitable {
+    /// `object` as a waitable object, or `None` if it has no signals (the debug log, a wait
+    /// set, a memory object, a job, an authority).
+    pub fn from_object(object: Object) -> Option<Waitable> {
+        match object {
+            Object::Channel(end) => Some(Waitable::Channel(end)),
+            Object::Process(process) => Some(Waitable::Process(process)),
+            Object::DebugLog
+            | Object::WaitSet(_)
+            | Object::Memory(_)
+            | Object::Job(_)
+            | Object::IdentityAuthority(_)
+            | Object::DebugAuthority(_) => None,
+        }
+    }
+
+    /// The signals the object asserts now.
+    pub fn signals(&self) -> u32 {
+        match self {
+            Waitable::Channel(end) => end.signals(),
+            Waitable::Process(process) => process.signals(),
+        }
+    }
+
+    /// The threads waiting on the object.
+    pub fn waiters(&self) -> &WaiterList {
+        match self {
+            Waitable::Channel(end) => end.waiters(),
+            Waitable::Process(process) => process.waiters(),
+        }
+    }
+
+    /// The object as a wait-set waiter watches it.
+    pub fn watch(&self) -> Watch {
+        match self {
+            Waitable::Channel(end) => Watch::Channel(end.watch()),
+            Waitable::Process(process) => Watch::Process(process.clone()),
+        }
+    }
+}
+
+/// What a wait reports when its thread's process was killed. The system call returns it, but
+/// the thread ends at the system call's return (`sched::exit_if_killed`), so user space never
+/// sees it.
+const KILLED: Error = Error::TimedOut;
+
+/// Blocks until `object` asserts any of `signals` and returns all the signals it asserts, or
+/// returns `TimedOut` once `deadline` (nanoseconds since boot) has passed with none of them
+/// asserted. `None` waits forever; a deadline already passed checks once. With `signals` 0
+/// it only waits for the deadline. A killed thread gives up at once (see [`KILLED`]).
+pub fn wait_one(object: &Waitable, signals: u32, deadline: Option<u64>) -> Result<u32, Error> {
+    loop {
+        let ready = || {
+            let asserted = object.signals();
+            (asserted & signals != 0).then_some(asserted)
+        };
+        match sched::block_on(&[object.waiters()], deadline, ready) {
+            Wake::Ready(asserted) => return Ok(asserted),
+            Wake::TimedOut => return Err(Error::TimedOut),
+            Wake::Killed => return Err(KILLED),
+            Wake::Woken => {}
+        }
+    }
+}
+
+/// A set of objects to wait on at once, each entry ready while its object asserts any of the
+/// entry's signals.
+pub struct WaitSet {
+    entries: IrqSpinLock<Entries>,
+    /// Bumped, under the entries lock, by every add and remove: a wait whose snapshot of the
+    /// entries is older starts over.
+    generation: AtomicU64,
+    /// Woken after every add and remove, so a waiter picks up the change.
+    waiters: WaiterList,
+    /// Where the next wait starts looking, so ready entries take turns.
+    next: AtomicUsize,
+    /// [`WAITSET_BYTES`], to the creator's job.
+    _charge: Charge,
+}
+
+struct Entries {
+    list: Vec<Entry>,
+    /// [`SLOT_BYTES`] per slot of `list`'s capacity, charged to the creator's job.
+    charge: Charge,
+}
+
+struct Entry {
+    /// The process whose table holds `handle`.
+    process: Weak<Process>,
+    /// The handle the entry was added through.
+    handle: Handle,
+    signals: u32,
+    key: u64,
+}
+
+impl Entry {
+    /// Whether the entry still counts: `handle` still names its object in the adding
+    /// process's table (ruling R17).
+    fn valid(&self) -> bool {
+        still_named(&self.process, self.handle)
+    }
+}
+
+/// Whether `handle` still names an object in the table of `process`. Takes that table's lock.
+///
+/// The reference upgraded here is dropped here. On one CPU with interrupts off nothing else
+/// can drop the process's other references meanwhile, so this is never the last one; under
+/// SMP it could be, and dropping a process takes none of the locks held around this call.
+fn still_named(process: &Weak<Process>, handle: Handle) -> bool {
+    process
+        .upgrade()
+        .is_some_and(|p| p.handles.lock().names(handle))
+}
+
+/// What a wait watches for the entry with `handle` in the table of `process`: `None` if the
+/// handle no longer names an object (with signals). Takes the table's lock, and drops what it
+/// took from the table after releasing it.
+fn resolve(process: &Weak<Process>, handle: Handle) -> Option<Watch> {
+    let process = process.upgrade()?;
+    let object = process.handles.lock().get(handle, 0).ok()?.0;
+    Some(Waitable::from_object(object)?.watch())
+}
+
+/// What a wait set's check found.
+enum Check {
+    /// Entry `.0` is ready: its key and the signals its object asserts.
+    Ready(usize, u64, u32),
+    /// The entries changed since the snapshot, or one has died: take a new snapshot.
+    Again,
+}
+
+impl fmt::Debug for WaitSet {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("WaitSet").finish_non_exhaustive()
+    }
+}
+
+impl WaitSet {
+    /// An empty wait set; it and its entries are charged to `job`. `NoMemory` if the job has
+    /// no room.
+    pub fn new(job: &Arc<Job>) -> Result<Arc<WaitSet>, Error> {
+        let charge = Job::charge(job, ChargeKind::KernelBytes, WAITSET_BYTES)?;
+        Ok(Arc::new(WaitSet {
+            entries: IrqSpinLock::new(Entries {
+                list: Vec::new(),
+                charge: Charge::zero(job, ChargeKind::KernelBytes),
+            }),
+            generation: AtomicU64::new(0),
+            waiters: WaiterList::new(),
+            next: AtomicUsize::new(0),
+            _charge: charge,
+        }))
+    }
+
+    /// Adds an entry for the object `handle` names in the table of `process`: ready while the
+    /// object asserts any of `signals`, reported as `key`, for as long as `handle` names it
+    /// there. The caller has checked the handle's rights. `BadHandle` if `handle` names
+    /// nothing, `WrongType` if its object has no signals; `Invalid` if `key` is in the set
+    /// already; `NoMemory` if the set holds [`WAITSET_MAX`] entries (after dropping dead
+    /// ones) or the job has no room for more.
+    pub fn add(
+        &self,
+        process: &Arc<Process>,
+        handle: Handle,
+        signals: u32,
+        key: u64,
+    ) -> Result<(), Error> {
+        // A clone, dropped after the table's lock is released.
+        let object = process.handles.lock().get(handle, 0)?.0;
+        if Waitable::from_object(object).is_none() {
+            return Err(Error::WrongType);
+        }
+        let mut entries = self.entries.lock();
+        let Entries { list, charge } = &mut *entries;
+        list.retain(Entry::valid);
+        if list.iter().any(|e| e.key == key) {
+            return Err(Error::Invalid);
+        }
+        if list.len() >= WAITSET_MAX {
+            return Err(Error::NoMemory);
+        }
+        if list.len() == list.capacity() {
+            // Grow in steps (4, 8, ..., 64 slots), each charged before it is allocated.
+            // `try_reserve_exact` makes the capacity exactly what was asked for.
+            let add = list.capacity().max(4).min(WAITSET_MAX - list.capacity());
+            let bytes = add as u64 * SLOT_BYTES;
+            charge.grow(bytes)?;
+            if list.try_reserve_exact(add).is_err() {
+                charge.shrink(bytes);
+                return Err(Error::NoMemory);
+            }
+        }
+        list.push(Entry {
+            process: Arc::downgrade(process),
+            handle,
+            signals,
+            key,
+        });
+        self.generation.fetch_add(1, Ordering::Release);
+        drop(entries);
+        self.waiters.wake_all();
+        Ok(())
+    }
+
+    /// Removes the entry with `key`; `Invalid` if there is none (a dead entry has left
+    /// already).
+    pub fn remove(&self, key: u64) -> Result<(), Error> {
+        let mut entries = self.entries.lock();
+        let list = &mut entries.list;
+        list.retain(Entry::valid);
+        let i = list
+            .iter()
+            .position(|e| e.key == key)
+            .ok_or(Error::Invalid)?;
+        list.remove(i);
+        self.generation.fetch_add(1, Ordering::Release);
+        drop(entries);
+        self.waiters.wake_all();
+        Ok(())
+    }
+
+    /// Blocks until an entry is ready and returns its key and the signals its object asserts,
+    /// or returns `TimedOut` once `deadline` has passed with none ready (as for
+    /// [`wait_one`]). When several are ready, successive waits take turns. A killed thread
+    /// gives up at once, like [`wait_one`].
+    pub fn wait(&self, deadline: Option<u64>) -> Result<(u64, u32), Error> {
+        loop {
+            // This round's snapshot of the live entries, and the generation it was taken at.
+            let mut snapshot: [Option<(Weak<Process>, Handle, u32, u64)>; WAITSET_MAX] =
+                [const { None }; WAITSET_MAX];
+            let mut n = 0;
+            let generation = {
+                let mut entries = self.entries.lock();
+                entries.list.retain(Entry::valid);
+                for e in &entries.list {
+                    snapshot[n] = Some((e.process.clone(), e.handle, e.signals, e.key));
+                    n += 1;
+                }
+                self.generation.load(Ordering::Acquire)
+            };
+            #[cfg(feature = "ktest")]
+            tests::after_snapshot();
+            // What this round watches; `None` for an entry that died since the snapshot. All
+            // of it is dropped at the end of the round, with no lock held.
+            let mut watches: [Option<Watch>; WAITSET_MAX] = [const { None }; WAITSET_MAX];
+            for (watch, (process, handle, _, _)) in
+                watches.iter_mut().zip(snapshot.iter().flatten())
+            {
+                *watch = resolve(process, *handle);
+            }
+            let mut lists = [&self.waiters; MAX_WAIT_LISTS];
+            for (list, watch) in lists[1..].iter_mut().zip(watches.iter().flatten()) {
+                *list = watch.waiters();
+            }
+            let nlists = 1 + watches.iter().flatten().count();
+            let start = self.next.load(Ordering::Relaxed);
+            let ready = || {
+                if self.generation.load(Ordering::Acquire) != generation {
+                    return Some(Check::Again);
+                }
+                for i in (0..n).map(|i| (start + i) % n) {
+                    let (Some((process, handle, signals, key)), Some(watch)) =
+                        (&snapshot[i], &watches[i])
+                    else {
+                        return Some(Check::Again);
+                    };
+                    // Reported only while its handle still names the object (R17).
+                    if !still_named(process, *handle) {
+                        return Some(Check::Again);
+                    }
+                    match watch.signals() {
+                        None => return Some(Check::Again),
+                        Some(asserted) if asserted & signals != 0 => {
+                            return Some(Check::Ready(i, *key, asserted));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                None
+            };
+            match sched::block_on(&lists[..nlists], deadline, ready) {
+                Wake::Ready(Check::Ready(i, key, asserted)) => {
+                    self.next.store(i + 1, Ordering::Relaxed);
+                    return Ok((key, asserted));
+                }
+                Wake::TimedOut => return Err(Error::TimedOut),
+                Wake::Killed => return Err(KILLED),
+                Wake::Ready(Check::Again) | Wake::Woken => {}
+            }
+        }
+    }
+
+    /// How many entries the set holds, dead ones included.
+    #[cfg(feature = "ktest")]
+    pub fn entry_count(&self) -> usize {
+        self.entries.lock().list.len()
+    }
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use alloc::sync::Arc;
+
+    use sumi_abi::{
+        Error, JobLimits, MSG_MAX_BYTES, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, WAITSET_MAX,
+    };
+
+    use super::*;
+    use crate::ktest::ktest;
+    use crate::mm::vmm::AddressSpace;
+    use crate::object::channel::{self, END_RIGHTS, End, Message};
+    use crate::object::handle::HandleTable;
+    use crate::object::job::Job;
+    use crate::object::{DEBUG_LOG_RIGHTS, Object};
+    use crate::sched::{self, ExitStatus, ThreadId, ThreadState};
+    use crate::sync::IrqSpinLock;
+    use crate::time;
+    use crate::user::TEST_WAIT_RULES_ELF;
+    use crate::user::identity::Identity;
+    use crate::user::process;
+
+    fn job() -> Arc<Job> {
+        Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job")
+    }
+
+    /// A process of `job` with no thread, to hold the handles wait-set entries are added
+    /// through.
+    fn process(job: &Arc<Job>) -> Arc<Process> {
+        let space = AddressSpace::new_user(job).expect("a PML4 frame");
+        let slot = Process::reserve(job).expect("room for a process");
+        Process::new(
+            slot,
+            "ws-test",
+            Identity::ROOT,
+            space,
+            HandleTable::new(job),
+        )
+        .expect("room for a process")
+    }
+
+    /// Puts `end` into the table of `p`; returns its handle there.
+    fn hold(p: &Process, end: Arc<End>) -> Handle {
+        p.handles
+            .lock()
+            .insert(Object::Channel(end), END_RIGHTS)
+            .expect("room for a handle")
+    }
+
+    /// Closes `h` in the table of `p`, after releasing the table's lock.
+    fn close(p: &Process, h: Handle) {
+        let closed = p.handles.lock().remove(h).expect("a handle");
+        drop(closed);
+    }
+
+    /// Writes `bytes` on `end`, charged to `job`.
+    fn write(job: &Arc<Job>, end: &End, bytes: &[u8]) {
+        let mut m = Message::new(job, Identity::ROOT.stamp(1), bytes.len(), 0).expect("room");
+        m.bytes_mut().copy_from_slice(bytes);
+        let mut t = HandleTable::new(job);
+        end.write(m, &mut t, &[]).expect("the write");
+    }
+
+    /// Yields until `done` holds; false if thread `id` exits first.
+    fn until(id: ThreadId, mut done: impl FnMut() -> bool) -> bool {
+        loop {
+            if done() {
+                return true;
+            }
+            if matches!(sched::thread_state(id), Some(ThreadState::Exited(_)) | None) {
+                return false;
+            }
+            sched::yield_now();
+        }
+    }
+
+    /// Yields until thread `id` is blocked; false if it exits first.
+    fn until_blocked(id: ThreadId) -> bool {
+        until(id, || sched::thread_state(id) == Some(ThreadState::Blocked))
+    }
+
+    /// Yields until a message is queued for `end`, then reads it; `None` if thread `id` exits
+    /// first.
+    fn next_message(id: ThreadId, end: &End) -> Option<alloc::vec::Vec<u8>> {
+        let mut t = HandleTable::new(&Job::root());
+        let mut got = None;
+        until(id, || {
+            match end.read(&mut t, MSG_MAX_BYTES, 0, |_| Ok(())) {
+                Ok(r) => {
+                    got = Some(r.bytes().to_vec());
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        got
+    }
+
+    ktest!(wait_rules_hold, {
+        let job = job();
+        let (mine, theirs) = channel::create(&job).expect("room for a channel");
+        // `theirs` moves into the program's bootstrap: the program is the end's only holder.
+        let (_, program) = process::spawn(
+            &job,
+            TEST_WAIT_RULES_ELF,
+            "wait_rules",
+            Identity::ROOT,
+            alloc::vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::Channel(theirs), END_RIGHTS),
+            ],
+            b"debug_log\0partner\0",
+        )
+        .expect("wait_rules loads");
+        let id = program.thread_id();
+        // It blocks in channel_read_blocking after writing `ready`.
+        if next_message(id, &mine).as_deref() == Some(b"ready") && until_blocked(id) {
+            write(&job, &mine, b"ping");
+            // It blocks in waitset_wait after writing `set`; closing this end wakes it.
+            if next_message(id, &mine).as_deref() == Some(b"set") && until_blocked(id) {
+                drop(mine);
+            }
+        }
+        assert_eq!(
+            program.wait_exit(),
+            ExitStatus::Exited(0),
+            "number of the first wait rule that failed"
+        );
+        drop(program);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    /// Hands objects to a kernel thread (whose entry takes no arguments).
+    static END: IrqSpinLock<Option<Arc<End>>> = IrqSpinLock::new(None);
+    static SET: IrqSpinLock<Option<Arc<WaitSet>>> = IrqSpinLock::new(None);
+
+    /// A wait result as an exit code: the signals, or the error's (negative) code.
+    fn code(result: Result<u32, Error>) -> i64 {
+        result.map_or_else(|e| e as i64, i64::from)
+    }
+
+    /// Waits without a deadline on the end in [`END`] for READABLE or PEER_CLOSED; exits with
+    /// [`code`].
+    fn wait_on_end() {
+        let end = END.lock().take().expect("an end to wait on");
+        let result = wait_one(
+            &Waitable::Channel(end),
+            SIG_READABLE | SIG_PEER_CLOSED,
+            None,
+        );
+        sched::exit(code(result))
+    }
+
+    /// Starts [`wait_on_end`] on `end` and returns once it is blocked.
+    fn spawn_waiter(end: &Arc<End>) -> ThreadId {
+        *END.lock() = Some(end.clone());
+        let id = sched::spawn_kernel(wait_on_end, "waiter").expect("a thread");
+        assert!(until_blocked(id), "the waiter ended without blocking");
+        id
+    }
+
+    ktest!(wait_returns_when_readable, {
+        let job = job();
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        let id = spawn_waiter(&b);
+        write(&job, &a, b"hi");
+        assert_eq!(
+            sched::join(id),
+            ExitStatus::Exited(i64::from(SIG_READABLE | SIG_WRITABLE))
+        );
+        // Already asserted: no blocking at all, even when polling.
+        let b = Waitable::Channel(b);
+        assert_eq!(
+            wait_one(&b, SIG_READABLE, Some(0)),
+            Ok(SIG_READABLE | SIG_WRITABLE)
+        );
+    });
+
+    ktest!(wait_wakes_on_peer_close, {
+        let job = job();
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        let id = spawn_waiter(&b);
+        drop(a);
+        assert_eq!(
+            sched::join(id),
+            ExitStatus::Exited(i64::from(SIG_PEER_CLOSED))
+        );
+    });
+
+    ktest!(woken_waiter_rechecks, {
+        let job = job();
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        let id = spawn_waiter(&b);
+        // A wakeup with nothing asserted: the waiter checks, finds nothing and blocks again.
+        b.waiters().wake_all();
+        assert_eq!(sched::thread_state(id), Some(ThreadState::Ready));
+        sched::yield_now();
+        assert!(
+            until_blocked(id),
+            "the waiter returned on a spurious wakeup"
+        );
+        write(&job, &a, b"hi");
+        assert_eq!(
+            sched::join(id),
+            ExitStatus::Exited(i64::from(SIG_READABLE | SIG_WRITABLE))
+        );
+    });
+
+    ktest!(wait_times_out, {
+        let job = job();
+        let (_a, b) = channel::create(&job).expect("room for a channel");
+        let b = Waitable::Channel(b);
+        let start = time::nanos_since_boot();
+        assert_eq!(
+            wait_one(&b, SIG_READABLE, Some(start + 20_000_000)),
+            Err(Error::TimedOut)
+        );
+        let ms = (time::nanos_since_boot() - start) / 1_000_000;
+        assert!((20..200).contains(&ms), "timed out after {ms} ms");
+        // A deadline already passed polls once.
+        assert_eq!(wait_one(&b, SIG_READABLE, Some(0)), Err(Error::TimedOut));
+        assert_eq!(wait_one(&b, SIG_WRITABLE, Some(0)), Ok(SIG_WRITABLE));
+    });
+
+    /// Waits without a deadline on the set in [`SET`]; exits with `key << 32 | signals`, or
+    /// the error's code.
+    fn wait_on_set() {
+        let set = SET.lock().take().expect("a set to wait on");
+        let code = match set.wait(None) {
+            Ok((key, signals)) => ((key << 32) | u64::from(signals)) as i64,
+            Err(e) => e as i64,
+        };
+        sched::exit(code)
+    }
+
+    ktest!(waitset_reports_the_ready_key, {
+        let job = job();
+        let (a1, b1) = channel::create(&job).expect("room for a channel");
+        let (a2, b2) = channel::create(&job).expect("room for a channel");
+        let set = WaitSet::new(&job).expect("room for a set");
+        let p = process(&job);
+        let (h1, h2) = (hold(&p, b1), hold(&p, b2));
+        set.add(&p, h1, SIG_READABLE, 7).unwrap();
+        set.add(&p, h2, SIG_READABLE, 9).unwrap();
+        *SET.lock() = Some(set.clone());
+        let id = sched::spawn_kernel(wait_on_set, "set-waiter").expect("a thread");
+        assert!(until_blocked(id), "the waiter ended without blocking");
+        write(&job, &a2, b"hi");
+        assert_eq!(
+            sched::join(id),
+            ExitStatus::Exited((9 << 32) | i64::from(SIG_READABLE | SIG_WRITABLE))
+        );
+        // Both ready: successive waits take turns.
+        write(&job, &a1, b"hi");
+        let keys = [0; 4].map(|_| set.wait(Some(0)).expect("a ready entry").0);
+        assert!(keys.contains(&7) && keys.contains(&9), "{keys:?}");
+    });
+
+    ktest!(waitset_full_is_nomemory, {
+        let job = job();
+        let (_a, b) = channel::create(&job).expect("room for a channel");
+        let p = process(&job);
+        let hb = hold(&p, b);
+        let before = job.usage();
+        let set = WaitSet::new(&job).expect("room for a set");
+        for key in 0..WAITSET_MAX as u64 {
+            set.add(&p, hb, SIG_READABLE, key).unwrap();
+        }
+        assert_eq!(set.add(&p, hb, SIG_READABLE, 1000), Err(Error::NoMemory));
+        assert_eq!(set.add(&p, hb, SIG_READABLE, 3), Err(Error::Invalid));
+        // Every slot is charged for the entry and for what it can keep allocated.
+        assert_eq!(
+            job.usage().kernel_bytes - before.kernel_bytes,
+            WAITSET_BYTES + WAITSET_MAX as u64 * SLOT_BYTES
+        );
+        set.remove(3).unwrap();
+        assert_eq!(set.remove(3), Err(Error::Invalid));
+        set.add(&p, hb, SIG_READABLE, 1000).unwrap();
+        drop(set);
+        assert_eq!(job.usage(), before, "the set and its entries are released");
+    });
+
+    ktest!(waitset_entries_do_not_keep_objects_alive, {
+        let job = job();
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        let (c, d) = channel::create(&job).expect("room for a channel");
+        let p = process(&job);
+        let (hb, hd) = (hold(&p, b), hold(&p, d));
+        let set = WaitSet::new(&job).expect("room for a set");
+        set.add(&p, hb, SIG_READABLE, 1).unwrap();
+        set.add(&p, hd, SIG_READABLE, 2).unwrap();
+        // Closing the only handle closes the end, its peer sees it, and the entry is gone.
+        close(&p, hb);
+        assert_eq!(a.signals(), SIG_PEER_CLOSED);
+        assert_eq!(set.remove(1), Err(Error::Invalid));
+        // A dead entry also leaves when a wait finds it.
+        close(&p, hd);
+        assert_eq!(c.signals(), SIG_PEER_CLOSED);
+        assert_eq!(set.wait(Some(0)), Err(Error::TimedOut));
+        assert_eq!(set.entry_count(), 0);
+        // Objects without signals cannot be added or waited on.
+        let log = p
+            .handles
+            .lock()
+            .insert(Object::DebugLog, rights::WRITE)
+            .unwrap();
+        assert_eq!(set.add(&p, log, SIG_READABLE, 3), Err(Error::WrongType));
+        assert_eq!(
+            set.add(&p, Handle(0), SIG_READABLE, 3),
+            Err(Error::BadHandle)
+        );
+        assert!(Waitable::from_object(Object::DebugLog).is_none());
+        assert!(Waitable::from_object(Object::WaitSet(set)).is_none());
+    });
+
+    ktest!(blocked_set_waiter_keeps_no_entry_open, {
+        let job = job();
+        let (c, d) = channel::create(&job).expect("room for a channel");
+        let p = process(&job);
+        let hd = hold(&p, d);
+        let set = WaitSet::new(&job).expect("room for a set");
+        set.add(&p, hd, SIG_READABLE, 1).unwrap();
+        *SET.lock() = Some(set.clone());
+        let id = sched::spawn_kernel(wait_on_set, "set-waiter").expect("a thread");
+        assert!(until_blocked(id), "the waiter ended without blocking");
+        // The waiter does not hold `d` open: closing its only handle closes it, and wakes the
+        // waiter, which drops the entry and waits on.
+        close(&p, hd);
+        assert_eq!(c.signals(), SIG_PEER_CLOSED);
+        assert!(
+            until(id, || set.entry_count() == 0
+                && sched::thread_state(id) == Some(ThreadState::Blocked)),
+            "the waiter ended"
+        );
+        let (e, f) = channel::create(&job).expect("room for a channel");
+        write(&job, &e, b"hi");
+        let hf = hold(&p, f);
+        set.add(&p, hf, SIG_READABLE, 2).unwrap();
+        assert_eq!(
+            sched::join(id),
+            ExitStatus::Exited((2 << 32) | i64::from(SIG_READABLE | SIG_WRITABLE))
+        );
+    });
+
+    static HOOK_ADD: IrqSpinLock<Option<(Arc<WaitSet>, Arc<Process>, Handle)>> =
+        IrqSpinLock::new(None);
+
+    /// Adds the entry in [`HOOK_ADD`] with key 5.
+    fn add_key_5() {
+        let (set, p, h) = HOOK_ADD.lock().take().expect("what to add");
+        set.add(&p, h, SIG_READABLE, 5).unwrap();
+    }
+
+    ktest!(waitset_sees_an_add_made_as_it_starts, {
+        let job = job();
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        write(&job, &a, b"hi");
+        let p = process(&job);
+        let hb = hold(&p, b);
+        let set = WaitSet::new(&job).expect("room for a set");
+        // A ready entry is added after the wait took its (empty) snapshot, before it waits:
+        // its wake finds nobody linked, so the wait must notice the change by itself.
+        *HOOK_ADD.lock() = Some((set.clone(), p.clone(), hb));
+        *AFTER_SNAPSHOT.lock() = Some(add_key_5);
+        let start = time::nanos_since_boot();
+        let got = set.wait(Some(start + 2_000_000_000));
+        let ms = (time::nanos_since_boot() - start) / 1_000_000;
+        assert_eq!(got, Ok((5, SIG_READABLE | SIG_WRITABLE)));
+        assert!(ms < 1000, "found only after {ms} ms, by the deadline");
+    });
+
+    ktest!(waitset_entry_follows_its_handle, {
+        let job = job();
+        let (e, f) = channel::create(&job).expect("room for a channel");
+        let (x, y) = channel::create(&job).expect("room for a channel");
+        let (p, q) = (process(&job), process(&job));
+        let hf = hold(&p, f);
+        let set = WaitSet::new(&job).expect("room for a set");
+        set.add(&p, hf, SIG_READABLE, 5).unwrap();
+        // `f` moves to another process through a channel; `hf` no longer names it.
+        let m = Message::new(&job, Identity::ROOT.stamp(1), 0, 1).unwrap();
+        x.write(m, &mut p.handles.lock(), &[hf]).unwrap();
+        let got = y
+            .read(&mut q.handles.lock(), 0, 1, |_| Ok(()))
+            .map_err(|(e, _)| e)
+            .expect("the end arrives");
+        let moved = got.handles()[0];
+        drop(got);
+        // It becomes readable, but the set never reports it, and drops the entry.
+        write(&job, &e, b"hi");
+        let (object, _) = q.handles.lock().get(moved, 0).unwrap();
+        assert_eq!(
+            Waitable::from_object(object).unwrap().signals() & SIG_READABLE,
+            SIG_READABLE
+        );
+        let start = time::nanos_since_boot();
+        assert_eq!(set.wait(Some(start + 20_000_000)), Err(Error::TimedOut));
+        assert_eq!(set.entry_count(), 0);
+    });
+
+    static LIST: WaiterList = WaiterList::new();
+
+    /// Exits from inside a wait, while linked into [`LIST`].
+    fn exit_while_linked() {
+        let _ = sched::block_on(&[&LIST], None, || -> Option<()> { sched::exit(5) });
+    }
+
+    ktest!(exit_while_waiting_unlinks, {
+        let id = sched::spawn_kernel(exit_while_linked, "exits-linked").expect("a thread");
+        // Reaping frees its stack, where its node was.
+        assert_eq!(sched::join(id), ExitStatus::Exited(5));
+        assert_eq!(LIST.linked_count(), 0);
+        LIST.wake_all();
+    });
+
+    /// Run once by the next [`WaitSet::wait`], between taking its snapshot of the entries
+    /// and waiting: a window that another thread's add or remove may fall into.
+    static AFTER_SNAPSHOT: IrqSpinLock<Option<fn()>> = IrqSpinLock::new(None);
+
+    pub(super) fn after_snapshot() {
+        let hook = AFTER_SNAPSHOT.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}

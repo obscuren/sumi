@@ -1,0 +1,821 @@
+//! Processes: what a running program holds, how it is started ([`spawn`]), how it ends, and
+//! how others see it end.
+//!
+//! # Life and death
+//!
+//! A process has one thread (phase 4). It ends when that thread exits or is killed; once the
+//! thread is reaped (`sched`), [`Process::ended`] releases everything the process held — its
+//! handles (and with them its channels, queued messages, wait sets and memory objects), its
+//! address space with its mappings, its place in its job — and only then records how it ended
+//! and raises `SIG_EXITED`. So whoever sees `SIG_EXITED` sees the job's usage back where it
+//! was, but for the process object itself: its `Arc` (with its name), which lives on while
+//! someone holds a handle to it, to read its status.
+//!
+//! # Starting
+//!
+//! [`spawn`] loads an ELF image into a new process of a job. Everything is charged and made
+//! first ([`prepare`]), the process slot (`Processes`) before anything else; the handles the
+//! child is given go in only when nothing can fail any more ([`Prepared::start`]). The child's
+//! only handle is `Handle(1)`, the reading end of its bootstrap channel, whose one message
+//! holds the handles it was given and their names.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use core::fmt;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use sumi_abi::{Error, SIG_EXITED, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, Stamp, rights};
+use sumi_elf::ElfError;
+use x86_64::instructions::interrupts;
+
+use super::identity::Identity;
+use super::loader::{self, LoadError, USER_STACK_TOP};
+use super::next_pid;
+use crate::mm::vmm::{AddressSpace, Root};
+use crate::object::Object;
+use crate::object::channel::Bootstrap;
+use crate::object::handle::HandleTable;
+use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES};
+use crate::object::wait::{self, Waitable, WaiterList};
+use crate::sched::{self, ExitStatus, UserThread};
+use crate::sync::{IrqSpinLock, SpinLock};
+
+/// The allocation of a `Process` in its `Arc`: what a `Weak<Process>` keeps allocated once
+/// the process is gone.
+pub const PROCESS_ARC_BYTES: u64 = (size_of::<Process>() + 2 * size_of::<usize>()) as u64;
+
+/// Kernel heap a process takes while it runs, besides its handle table: its entry in its job's
+/// list and its (single) thread. Released when it ends.
+const LIVE_BYTES: u64 = PID_ENTRY_BYTES + sched::USER_THREAD_BYTES;
+
+/// The rights of a new process's bootstrap end (`Handle(1)`): it can only be read.
+const BOOTSTRAP_RIGHTS: u32 = rights::READ | rights::WAIT;
+
+/// A user process: an address space, a handle table and a name, in a job.
+pub struct Process {
+    /// Unique for the whole boot.
+    pub pid: u64,
+    /// Everything the process uses is charged to this job (and its ancestors).
+    pub job: Arc<Job>,
+    /// Tags the process's `debug_write` output; at most `SPAWN_NAME_MAX` bytes.
+    pub name: String,
+    /// Who the process acts as; the kernel stamps it on every message the process sends.
+    pub identity: Identity,
+    /// The address space; `None` once the process has ended (see [`Process::space`]).
+    ///
+    /// Changed only by the process's own thread (a process has one thread in phase 4), in
+    /// `vmo_map` and `vmo_unmap`; so a system call that checks a user range and then copies
+    /// to or from it cannot race with an unmap.
+    ///
+    /// Other processes take it too, to read this one's memory ([`Process::with_space`], for
+    /// `process_read_memory`): one page at a time into a kernel buffer, holding no other lock,
+    /// and never their own address space's (ruling R21). No thread ever holds two
+    /// address-space locks: this lock spins, and on one CPU two processes reading each other
+    /// while each held its own would spin forever.
+    ///
+    /// A [`SpinLock`], which leaves interrupts on: mapping, unmapping and checking a range
+    /// take time linear in a size the user chose, and system call bodies run with interrupts
+    /// enabled. No interrupt path takes it: the scheduler switches by `root`, and a user
+    /// fault kills the thread without touching the address space (it is freed when the
+    /// thread is reaped).
+    ///
+    /// **An address-space lock is never taken with interrupts off.** Its holder can be
+    /// preempted while it holds it (a process reading this one's memory, or this process's
+    /// own thread in a long `vmo_map`). On one CPU, a thread that then spun for it with
+    /// interrupts off would never be preempted, so the holder would never run again to
+    /// release it: the CPU would hang. Interrupts are off under every [`IrqSpinLock`] (the
+    /// handle table, a channel's lock, the channel owner lock, a job's), so it is never taken
+    /// under one: system calls check user ranges before they take the handle table, or drop
+    /// it to check (`channel_read`). [`Process::space`] and [`Process::with_space`] assert
+    /// it. The reverse is fine: an [`IrqSpinLock`] may be taken while this lock is held (a
+    /// mapping charges the job, for one). This is the one statement of the rule; the other
+    /// places that rely on it point here.
+    space: SpinLock<Option<AddressSpace>>,
+    /// The PML4 of `space`, which never changes: the scheduler switches to it without the lock.
+    root: Root,
+    /// What the process can refer to; every system call that acts on an object names it here.
+    /// Emptied when the process ends.
+    pub handles: IrqSpinLock<HandleTable>,
+    /// Its thread, once made (0 before).
+    thread: AtomicU64,
+    /// Whether its thread has started, or was killed before it could (see [`Process::kill`]).
+    start: IrqSpinLock<Start>,
+    /// How it ended; `None` while it runs.
+    status: IrqSpinLock<Option<ExitStatus>>,
+    /// The threads waiting for it to end (`SIG_EXITED`).
+    waiters: WaiterList,
+    /// While it runs: the process slot (`Processes`) and [`LIVE_BYTES`] (`KernelBytes`).
+    live: IrqSpinLock<Option<[Charge; 2]>>,
+    /// The process object itself, [`PROCESS_ARC_BYTES`] plus its name, until its last
+    /// reference goes.
+    _object: Charge,
+}
+
+impl fmt::Debug for Process {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Process")
+            .field("pid", &self.pid)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How far a process's thread has come (see [`Process::kill`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    /// Made, not started.
+    Prepared,
+    /// Killed before it started: it will end as soon as it does, without entering user mode.
+    KilledEarly,
+    /// Started: a kill goes to its thread.
+    Started,
+}
+
+/// The address space of a running process, locked (see [`Process::space`]).
+pub struct Space<'a>(spin::MutexGuard<'a, Option<AddressSpace>>);
+
+impl Deref for Space<'_> {
+    type Target = AddressSpace;
+
+    fn deref(&self) -> &AddressSpace {
+        self.0.as_ref().expect("process: its address space is gone")
+    }
+}
+
+impl DerefMut for Space<'_> {
+    fn deref_mut(&mut self) -> &mut AddressSpace {
+        self.0.as_mut().expect("process: its address space is gone")
+    }
+}
+
+impl Process {
+    /// Charges a process slot (`Processes`) to `job`: the first step of making a process, so
+    /// a job with no room for one more fails before anything is loaded. `NoMemory` if it has
+    /// none.
+    pub fn reserve(job: &Arc<Job>) -> Result<Charge, Error> {
+        Job::charge(job, ChargeKind::Processes, 1)
+    }
+
+    /// A process in the job of `slot` (from [`Process::reserve`]) called `name`, acting as
+    /// `identity`, with a new pid, from an address space and a handle table charged to that
+    /// job. Its heap is charged before it is allocated: `NoMemory` if the job has no room.
+    pub fn new(
+        slot: Charge,
+        name: &str,
+        identity: Identity,
+        space: AddressSpace,
+        handles: HandleTable,
+    ) -> Result<Arc<Process>, Error> {
+        let job = slot.job().clone();
+        let live = Job::charge(&job, ChargeKind::KernelBytes, LIVE_BYTES)?;
+        let object = Job::charge(
+            &job,
+            ChargeKind::KernelBytes,
+            PROCESS_ARC_BYTES + name.len() as u64,
+        )?;
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(name.len())
+            .map_err(|_| Error::NoMemory)?;
+        owned.push_str(name);
+        let pid = next_pid();
+        Ok(Arc::new_cyclic(|me| {
+            // Found through its job from now on (its entry cannot be upgraded until this
+            // returns).
+            job.add_process(pid, me.clone());
+            Process {
+                pid,
+                job,
+                name: owned,
+                identity,
+                root: space.root(),
+                space: SpinLock::new(Some(space)),
+                handles: IrqSpinLock::new(handles),
+                thread: AtomicU64::new(0),
+                start: IrqSpinLock::new(Start::Prepared),
+                status: IrqSpinLock::new(None),
+                waiters: WaiterList::new(),
+                live: IrqSpinLock::new(Some([slot, live])),
+                _object: object,
+            }
+        }))
+    }
+
+    /// The PML4 of the process's address space, to switch to it.
+    pub fn root(&self) -> Root {
+        self.root
+    }
+
+    /// The address space, locked. Only for the process's own running thread (in its system
+    /// calls), whose process has not ended: the space goes only once that thread is reaped.
+    /// Never with interrupts off (see the `space` field): asserted.
+    pub fn space(&self) -> Space<'_> {
+        assert_interrupts_on();
+        Space(self.space.lock())
+    }
+
+    /// Runs `f` on the address space, holding its lock only meanwhile; `None` if the process
+    /// has ended and its address space is gone. For another process reading this one's memory
+    /// (see the `space` field); the process's own system calls use [`Process::space`]. Never
+    /// with interrupts off (see the `space` field): asserted.
+    pub fn with_space<R>(&self, f: impl FnOnce(&AddressSpace) -> R) -> Option<R> {
+        assert_interrupts_on();
+        self.space.lock().as_ref().map(f)
+    }
+
+    /// Its thread (0 before it has one).
+    #[cfg(feature = "ktest")]
+    pub fn thread_id(&self) -> sched::ThreadId {
+        self.thread.load(Ordering::Acquire)
+    }
+
+    /// How it ended; `None` while it runs.
+    pub fn status(&self) -> Option<ExitStatus> {
+        *self.status.lock()
+    }
+
+    /// The signals it asserts: `SIG_EXITED` once it has ended.
+    pub fn signals(&self) -> u32 {
+        if self.status().is_some() {
+            SIG_EXITED
+        } else {
+            0
+        }
+    }
+
+    /// The threads waiting for it to end.
+    pub fn waiters(&self) -> &WaiterList {
+        &self.waiters
+    }
+
+    /// Kills it: its thread ends as `Killed { vector: KILL_BY_MANAGE }` (see `sched`). Does
+    /// nothing once it has ended. A process that has not started yet is marked, and
+    /// [`Prepared::start`] starts it killed: it ends without ever entering user mode. The
+    /// `start` lock makes the two exclusive, so no kill is lost between them.
+    pub fn kill(&self) {
+        let mut start = self.start.lock();
+        match *start {
+            Start::Prepared => *start = Start::KilledEarly,
+            Start::KilledEarly => {}
+            Start::Started => sched::kill_thread(self.thread.load(Ordering::Acquire)),
+        }
+    }
+
+    /// Blocks the calling kernel thread until the process has ended; returns how.
+    pub fn wait_exit(self: &Arc<Self>) -> ExitStatus {
+        let me = Waitable::Process(self.clone());
+        wait::wait_one(&me, SIG_EXITED, None).expect("process: a kernel wait cannot fail");
+        self.status().expect("process: SIG_EXITED without a status")
+    }
+
+    /// Called by `sched` once the process's thread has been reaped: releases everything the
+    /// process holds, then records `status` and wakes the threads waiting for it to end. Runs
+    /// in a kernel thread with interrupts enabled.
+    pub fn ended(&self, status: ExitStatus) {
+        self.release();
+        *self.status.lock() = Some(status);
+        self.waiters.wake_all();
+    }
+
+    /// Releases what the process holds while it runs (see the module docs); the second call
+    /// finds nothing left. Every object is dropped after the lock that held it is released.
+    fn release(&self) {
+        let live = self.live.lock().take();
+        if live.is_some() {
+            self.job.remove_process(self.pid);
+        }
+        let handles = core::mem::replace(&mut *self.handles.lock(), HandleTable::new(&self.job));
+        drop(handles);
+        // From `ended`, interrupts are on; from `drop`, they may be off, but then no other
+        // reference to the process is left, so nobody can hold this lock.
+        let space = self.space.lock().take();
+        drop(space);
+        drop(live);
+    }
+}
+
+/// Panics unless interrupts are enabled: an address-space lock is never taken with them off
+/// (see the `space` field of [`Process`]). A plain `assert!`, not a `debug_assert!`: the kernel
+/// is built in release mode, ktests included, and the check is one `pushf`.
+fn assert_interrupts_on() {
+    assert!(
+        interrupts::are_enabled(),
+        "process: address-space lock taken with interrupts off"
+    );
+}
+
+impl Drop for Process {
+    /// A process that never ran (dropped before its thread started) still holds everything.
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Why [`spawn`] failed. Nothing it made is left allocated or charged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnError {
+    /// The image is not a valid executable for Sumi.
+    Elf(ElfError),
+    /// The name or the bootstrap names are invalid.
+    Invalid,
+    /// Memory ran out, or the job's limits were reached.
+    OutOfMemory,
+}
+
+impl From<LoadError> for SpawnError {
+    fn from(e: LoadError) -> SpawnError {
+        match e {
+            LoadError::Elf(e) => SpawnError::Elf(e),
+            LoadError::OutOfMemory => SpawnError::OutOfMemory,
+        }
+    }
+}
+
+impl From<SpawnError> for Error {
+    fn from(e: SpawnError) -> Error {
+        match e {
+            SpawnError::Elf(_) | SpawnError::Invalid => Error::Invalid,
+            SpawnError::OutOfMemory => Error::NoMemory,
+        }
+    }
+}
+
+/// The stamp on every bootstrap message: the kernel's (pid 0, uid 0, gid 0).
+fn kernel_stamp() -> Stamp {
+    Identity::ROOT.stamp(0)
+}
+
+/// Whether `names` holds `n` names, each of at most `SPAWN_NAME_MAX` bytes and followed by a
+/// NUL byte (no bytes at all for no names).
+pub fn names_match(names: &[u8], n: usize) -> bool {
+    let Some((&0, body)) = names.split_last() else {
+        return n == 0 && names.is_empty();
+    };
+    let mut count = 0;
+    for name in body.split(|&b| b == 0) {
+        if name.len() > SPAWN_NAME_MAX {
+            return false;
+        }
+        count += 1;
+    }
+    count == n
+}
+
+/// A process made by [`prepare`], with everything charged, that has not started.
+pub struct Prepared {
+    process: Arc<Process>,
+    thread: UserThread,
+    bootstrap: Bootstrap,
+}
+
+/// Makes a process of `job` from `elf`, called `name` and acting as `identity`, whose
+/// bootstrap will carry `nhandles` handles named by `names` (one per handle, each followed by
+/// a NUL), but does not start it. Charges, in this order: the process slot, the image and
+/// stack, the bootstrap channel and message, the handle table, the process, the thread's
+/// kernel stack. `Invalid` for a name over `SPAWN_NAME_MAX` bytes or names that do not match;
+/// on any error nothing is left allocated or charged.
+pub fn prepare(
+    job: &Arc<Job>,
+    elf: &[u8],
+    name: &str,
+    identity: Identity,
+    nhandles: usize,
+    names: &[u8],
+) -> Result<Prepared, SpawnError> {
+    let oom = |_| SpawnError::OutOfMemory;
+    let slot = Process::reserve(job).map_err(oom)?;
+    if name.len() > SPAWN_NAME_MAX || nhandles > SPAWN_MAX_HANDLES || !names_match(names, nhandles)
+    {
+        return Err(SpawnError::Invalid);
+    }
+    let (space, entry) = loader::load(job, elf)?;
+    // The limits were checked above, so only the job's room can fail here.
+    let bootstrap = Bootstrap::new(job, kernel_stamp(), names, nhandles).map_err(oom)?;
+    let mut handles = HandleTable::new(job);
+    handles
+        .insert(Object::Channel(bootstrap.reader()), BOOTSTRAP_RIGHTS)
+        .map_err(oom)?;
+    let process = Process::new(slot, name, identity, space, handles).map_err(oom)?;
+    let thread = sched::new_user_thread(process.clone(), entry, USER_STACK_TOP)
+        .ok_or(SpawnError::OutOfMemory)?;
+    process.thread.store(thread.id(), Ordering::Release);
+    Ok(Prepared {
+        process,
+        thread,
+        bootstrap,
+    })
+}
+
+impl Prepared {
+    /// The process, not started yet.
+    pub fn process(&self) -> &Arc<Process> {
+        &self.process
+    }
+
+    /// The commit check of a spawn: `Invalid` if the process's job, or an ancestor, has been
+    /// killed. The process is in its job's list already, so a kill this check misses kills it
+    /// (see `job`'s module docs). On error, dropping `self` releases everything.
+    pub fn check_job(&self) -> Result<(), SpawnError> {
+        if self.process.job.is_killed() {
+            return Err(SpawnError::Invalid);
+        }
+        Ok(())
+    }
+
+    /// Starts the process with `handles` (exactly as many as [`prepare`] was told) in its
+    /// bootstrap message, in order. Cannot fail. Returns its pid and the process. If it was
+    /// killed meanwhile ([`Process::kill`]), its thread starts killed and ends at once, without
+    /// entering user mode.
+    pub fn start(self, handles: impl IntoIterator<Item = (Object, u32)>) -> (u64, Arc<Process>) {
+        let Prepared {
+            process,
+            mut thread,
+            bootstrap,
+        } = self;
+        bootstrap.send(handles);
+        {
+            // Under the lock `Process::kill` takes: a kill either finds it unstarted and marks
+            // it, or finds it started and in the scheduler's table.
+            let mut start = process.start.lock();
+            if *start == Start::KilledEarly {
+                thread.kill_before_start();
+            }
+            *start = Start::Started;
+            sched::start(thread, true);
+        }
+        (process.pid, process)
+    }
+}
+
+/// Starts a process of `job` from `elf` (see [`prepare`]) with `handles`, named by `names`,
+/// in its bootstrap. Returns its pid and the process, which raises `SIG_EXITED` once it has
+/// ended and released everything. On error the handles are dropped.
+pub fn spawn(
+    job: &Arc<Job>,
+    elf: &[u8],
+    name: &str,
+    identity: Identity,
+    handles: alloc::vec::Vec<(Object, u32)>,
+    names: &[u8],
+) -> Result<(u64, Arc<Process>), SpawnError> {
+    let prepared = prepare(job, elf, name, identity, handles.len(), names)?;
+    prepared.check_job()?;
+    Ok(prepared.start(handles))
+}
+
+/// Starts `elf` in `job` as root, with the debug log as its only bootstrap handle.
+#[cfg(feature = "ktest")]
+pub fn spawn_with_log(
+    job: &Arc<Job>,
+    elf: &[u8],
+    name: &str,
+) -> Result<(u64, Arc<Process>), SpawnError> {
+    use crate::object::DEBUG_LOG_RIGHTS;
+    spawn(
+        job,
+        elf,
+        name,
+        Identity::ROOT,
+        alloc::vec![(Object::DebugLog, DEBUG_LOG_RIGHTS)],
+        b"debug_log\0",
+    )
+}
+
+/// Starts a joinable thread in `process`, made by hand with [`Process::new`] (no ELF image, no
+/// bootstrap), entering ring 3 at `rip` with stack pointer `rsp`. Marks the process started as
+/// [`Prepared::start`] does, so [`Process::kill`] reaches the thread. `None` if there is no
+/// room for the thread.
+#[cfg(feature = "ktest")]
+pub fn start_thread(process: &Arc<Process>, rip: u64, rsp: u64) -> Option<sched::ThreadId> {
+    let mut thread = sched::new_user_thread(process.clone(), rip, rsp)?;
+    process.thread.store(thread.id(), Ordering::Release);
+    // As in `Prepared::start`.
+    let mut start = process.start.lock();
+    if *start == Start::KilledEarly {
+        thread.kill_before_start();
+    }
+    *start = Start::Started;
+    Some(sched::start(thread, false))
+}
+
+/// Runs `elf` in `job` (see [`spawn_with_log`]) and waits for it to end; returns how.
+#[cfg(feature = "ktest")]
+pub fn run_program(job: &Arc<Job>, elf: &[u8], name: &str) -> ExitStatus {
+    let (_, process) = spawn_with_log(job, elf, name).expect("the program loads");
+    process.wait_exit()
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use sumi_abi::{JobLimits, KILL_BY_MANAGE, SIG_PEER_CLOSED, SIG_READABLE};
+
+    use super::*;
+    use crate::klog;
+    use crate::ktest::ktest;
+    use crate::mm::pmm;
+    use crate::object::channel::{self, END_RIGHTS, End, Message};
+    use crate::object::memory::{MemoryObject, VMO_RIGHTS};
+    use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS};
+    use crate::sched::ExitStatus::{Exited, Killed};
+    use crate::sched::ThreadState;
+    use crate::time;
+    use crate::user::{
+        TEST_BLOCKER_ELF, TEST_EXIT_ZERO_ELF, TEST_HANDLE_RULES_ELF, TEST_HOARDER_ELF,
+        TEST_SPAWN_RULES_ELF, TEST_SPAWNER_ELF, TEST_SPIN_ELF,
+    };
+
+    const KILLED: ExitStatus = Killed {
+        vector: KILL_BY_MANAGE,
+    };
+
+    fn child_job(limits: JobLimits) -> Arc<Job> {
+        Job::new_child(&Job::root(), limits).expect("room for a job")
+    }
+
+    /// A memory object charged to `job` holding `elf`.
+    fn elf_object(job: &Arc<Job>, elf: &[u8]) -> Object {
+        let vmo = MemoryObject::create(job, elf.len() as u64).expect("room for the image");
+        vmo.write(0, elf).expect("in range");
+        Object::Memory(vmo)
+    }
+
+    /// Yields until `done` holds; panics after five seconds.
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = time::nanos_since_boot();
+        while !done() {
+            assert!(
+                time::nanos_since_boot() - start < 5_000_000_000,
+                "timed out waiting until {what}"
+            );
+            sched::yield_now();
+        }
+    }
+
+    /// Waits at most a second for `process` to end; returns how it did.
+    fn wait_ended(process: &Arc<Process>) -> Option<ExitStatus> {
+        let me = Waitable::Process(process.clone());
+        wait::wait_one(&me, SIG_EXITED, wait::deadline_after(1_000_000_000)).ok()?;
+        process.status()
+    }
+
+    /// Waits until the thread of `process` is blocked.
+    fn wait_blocked(process: &Process) {
+        wait_until("the process blocks", || {
+            sched::thread_state(process.thread_id()) == Some(ThreadState::Blocked)
+        });
+    }
+
+    /// Runs the spawner in a job of its own with `job` (with `job_rights`) to spawn into;
+    /// returns how it ended and its log.
+    fn run_spawner(job: &Arc<Job>, job_rights: u32) -> (ExitStatus, alloc::string::String) {
+        let parent = child_job(JobLimits::UNLIMITED);
+        let mut status = None;
+        let log = klog::capture(|| {
+            let handles = vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::Job(job.clone()), job_rights),
+                (elf_object(&parent, TEST_HANDLE_RULES_ELF), VMO_RIGHTS),
+                (elf_object(&parent, TEST_SPIN_ELF), VMO_RIGHTS),
+            ];
+            let names = b"debug_log\0job\0elf\0spin_elf\0";
+            let (_, spawner) = spawn(
+                &parent,
+                TEST_SPAWNER_ELF,
+                "spawner",
+                Identity::ROOT,
+                handles,
+                names,
+            )
+            .expect("the spawner loads");
+            status = Some(spawner.wait_exit());
+        });
+        // Everything it held went with it, the children's process handles included.
+        assert_eq!(parent.usage(), JobLimits::default());
+        (status.expect("it ran"), log)
+    }
+
+    ktest!(user_spawns_user, {
+        let job = child_job(JobLimits::UNLIMITED);
+        let (status, log) = run_spawner(&job, JOB_RIGHTS);
+        assert_eq!(
+            status,
+            Exited(0),
+            "number of the first check that failed (negative: the spawn's error); log:\n{log}"
+        );
+        assert!(log.contains("handle_rules start"), "log:\n{log}");
+        assert!(log.contains("spawner child exited with 0"), "log:\n{log}");
+        assert!(job.pids().is_empty());
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(spawn_needs_spawn_right, {
+        let job = child_job(JobLimits::UNLIMITED);
+        let (status, log) = run_spawner(&job, JOB_RIGHTS & !rights::SPAWN);
+        assert_eq!(status, Exited(Error::AccessDenied as i64), "log:\n{log}");
+        assert!(job.pids().is_empty());
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(spawn_moves_handles_atomically, {
+        let parent = child_job(JobLimits::UNLIMITED);
+        let job = child_job(JobLimits::UNLIMITED);
+        let mut status = None;
+        let log = klog::capture(|| {
+            let handles = vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::Job(job.clone()), JOB_RIGHTS),
+                (elf_object(&parent, TEST_EXIT_ZERO_ELF), VMO_RIGHTS),
+            ];
+            let (_, rules) = spawn(
+                &parent,
+                TEST_SPAWN_RULES_ELF,
+                "spawn_rules",
+                Identity::ROOT,
+                handles,
+                b"debug_log\0job\0elf\0",
+            )
+            .expect("spawn_rules loads");
+            status = Some(rules.wait_exit());
+        });
+        assert_eq!(
+            status,
+            Some(Exited(0)),
+            "number of the first check that failed; log:\n{log}"
+        );
+        assert!(
+            log.contains("spawn_rules listed handles stayed"),
+            "log:\n{log}"
+        );
+        // No spawn succeeded, and none left anything behind.
+        assert!(job.pids().is_empty());
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(parent.usage(), JobLimits::default());
+    });
+
+    ktest!(kill_by_handle, {
+        let job = child_job(JobLimits::UNLIMITED);
+        let (pid, spinner) =
+            spawn(&job, TEST_SPIN_ELF, "spin", Identity::ROOT, vec![], b"").expect("spin loads");
+        assert_eq!(job.pids(), vec![pid]);
+        // Let it reach user mode and spin there.
+        let start = time::nanos_since_boot();
+        wait_until("the spinner has run", || {
+            time::nanos_since_boot() - start > 20_000_000
+        });
+        assert_eq!(spinner.status(), None);
+        spinner.kill();
+        // It ends at its next entry into the kernel: the timer's, within a time slice.
+        let me = Waitable::Process(spinner.clone());
+        let ended = wait::wait_one(&me, SIG_EXITED, wait::deadline_after(100_000_000));
+        assert_eq!(ended, Ok(SIG_EXITED), "killed within 100 ms");
+        drop(me);
+        assert_eq!(spinner.status(), Some(KILLED));
+        // Killing it again does nothing.
+        spinner.kill();
+        assert_eq!(spinner.status(), Some(KILLED));
+        assert!(job.pids().is_empty());
+        drop(spinner);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(kill_while_waiting, {
+        let job = child_job(JobLimits::UNLIMITED);
+        let (ours, theirs) = channel::create(&Job::root()).expect("room for a channel");
+        let (_, blocker) = spawn(
+            &job,
+            TEST_BLOCKER_ELF,
+            "blocker",
+            Identity::ROOT,
+            vec![(Object::Channel(theirs), END_RIGHTS)],
+            b"chan\0",
+        )
+        .expect("blocker loads");
+        // Blocked in `wait_one` with no deadline, on an end nothing will write to.
+        wait_blocked(&blocker);
+        blocker.kill();
+        // Woken, it leaves the wait through the system call boundary and ends there.
+        assert_eq!(wait_ended(&blocker), Some(KILLED));
+        assert_eq!(ours.signals() & SIG_PEER_CLOSED, SIG_PEER_CLOSED);
+        drop(blocker);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    /// Starts the hoarder in `job` and waits until it has taken hold of everything and blocked
+    /// in its wait set. Returns it and the end its report came through (charged to the root
+    /// job), with the report still unread.
+    fn hoard(job: &Arc<Job>) -> (Arc<Process>, Arc<End>) {
+        let (ours, theirs) = channel::create(&Job::root()).expect("room for a channel");
+        let (_, hoarder) = spawn(
+            job,
+            TEST_HOARDER_ELF,
+            "hoarder",
+            Identity::ROOT,
+            vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::Channel(theirs), END_RIGHTS),
+            ],
+            b"debug_log\0report\0",
+        )
+        .expect("the hoarder loads");
+        let report = Waitable::Channel(ours.clone());
+        let ready = wait::wait_one(&report, SIG_READABLE, wait::deadline_after(5_000_000_000));
+        assert_eq!(
+            ready.map(|s| s & SIG_READABLE),
+            Ok(SIG_READABLE),
+            "no report; the hoarder ended as {:?}",
+            hoarder.status()
+        );
+        wait_blocked(&hoarder);
+        (hoarder, ours)
+    }
+
+    /// Reads the one message queued for `end`; returns its bytes.
+    fn read_one(end: &End) -> Vec<u8> {
+        let mut table = HandleTable::new(&Job::root());
+        let received = end
+            .read(&mut table, 64, 0, |_| Ok(()))
+            .map_err(|(e, _)| e)
+            .expect("a message");
+        received.bytes().to_vec()
+    }
+
+    ktest!(exit_releases_everything, {
+        // Warm up (see `loader::tests::user_process_frees_its_memory`).
+        let (hoarder, ours) = hoard(&child_job(JobLimits::UNLIMITED));
+        hoarder.kill();
+        assert_eq!(wait_ended(&hoarder), Some(KILLED));
+        drop((hoarder, ours));
+
+        let job = child_job(JobLimits::UNLIMITED);
+        let (frames, root) = (pmm::free_frames(), Job::root().usage());
+        let (hoarder, ours) = hoard(&job);
+        let held = job.usage();
+        assert!(held.frames > 0 && held.processes == 1, "{held:?}");
+        // Blocked in `waitset_wait`, it is woken and ends.
+        hoarder.kill();
+        assert_eq!(wait_ended(&hoarder), Some(KILLED));
+        // Everything is released by the time SIG_EXITED is raised, but the process object,
+        // which goes with the last reference to it.
+        assert!(job.pids().is_empty());
+        drop(hoarder);
+        // The unread report, in a queue the hoarder never held, stays charged to its writer's
+        // job until it is read.
+        assert_eq!(
+            job.usage(),
+            JobLimits {
+                kernel_bytes: Message::cost(b"ready".len(), 0),
+                ..JobLimits::default()
+            }
+        );
+        assert_eq!(read_one(&ours), b"ready");
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(ours.signals() & SIG_PEER_CLOSED, SIG_PEER_CLOSED);
+        drop(ours);
+        assert_eq!(Job::root().usage(), root);
+        assert_eq!(pmm::free_frames(), frames);
+    });
+
+    ktest!(spawn_fails_without_a_process_slot, {
+        let job = child_job(JobLimits {
+            processes: 0,
+            ..JobLimits::UNLIMITED
+        });
+        let result = spawn_with_log(&job, TEST_EXIT_ZERO_ELF, "exit_zero");
+        assert_eq!(result.err(), Some(SpawnError::OutOfMemory));
+        assert!(job.pids().is_empty());
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(spawn_fails_without_frames_for_the_kernel_stack, {
+        // The frames the image takes (with its stack and page tables).
+        let probe = child_job(JobLimits::UNLIMITED);
+        let (space, _) = loader::load(&probe, TEST_EXIT_ZERO_ELF).expect("it loads");
+        let image = probe.usage().frames;
+        drop(space);
+        assert!(image > 0);
+        let kstack = crate::mm::kstack::STACK_SIZE / 4096;
+        // Room for the image but one frame short of the kernel stack: fails cleanly.
+        let job = child_job(JobLimits {
+            frames: image + kstack - 1,
+            ..JobLimits::UNLIMITED
+        });
+        let result = spawn_with_log(&job, TEST_EXIT_ZERO_ELF, "exit_zero");
+        assert_eq!(result.err(), Some(SpawnError::OutOfMemory));
+        assert!(job.pids().is_empty());
+        assert_eq!(job.usage(), JobLimits::default());
+        // With that frame, it runs.
+        let job = child_job(JobLimits {
+            frames: image + kstack,
+            ..JobLimits::UNLIMITED
+        });
+        assert_eq!(
+            run_program(&job, TEST_EXIT_ZERO_ELF, "exit_zero"),
+            Exited(0)
+        );
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+}

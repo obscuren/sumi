@@ -36,6 +36,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "echo"
+version = "0.1.0"
+dependencies = [
+ "sumi-rt",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -186,6 +193,7 @@ version = "0.1.0"
 name = "testprogs"
 version = "0.1.0"
 dependencies = [
+ "sumi-abi",
  "sumi-rt",
 ]
 

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 # Members are listed explicitly: cargo rejects globs that match nothing.
-members = ["xtask", "kernel", "crates/sumi-style", "crates/sumi-font", "crates/sumi-fbcon", "crates/sumi-pmm", "crates/sumi-elf", "crates/sumi-abi", "user/sumi-rt", "user/init", "user/testprogs"]
+members = ["xtask", "kernel", "crates/sumi-style", "crates/sumi-font", "crates/sumi-fbcon", "crates/sumi-pmm", "crates/sumi-elf", "crates/sumi-abi", "user/sumi-rt", "user/init", "user/echo", "user/testprogs"]
 # Host-buildable members only; the kernel and user programs are built by `cargo xtask`.
 default-members = ["xtask", "crates/sumi-style", "crates/sumi-font", "crates/sumi-fbcon", "crates/sumi-pmm", "crates/sumi-elf", "crates/sumi-abi"]
 

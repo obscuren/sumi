@@ -9,6 +9,7 @@ mod klog;
 #[cfg(feature = "ktest")]
 mod ktest;
 mod mm;
+mod object;
 mod panic;
 mod qemu;
 mod sched;
@@ -18,6 +19,7 @@ mod user;
 
 use arch::x86_64::{apic, gdt, idt, percpu, serial, syscall};
 use klog::{kinfo, kok};
+use object::job::Job;
 
 /// Kernel entry point, called by Limine on the bootstrap CPU.
 #[unsafe(no_mangle)]
@@ -53,6 +55,14 @@ pub extern "C" fn kmain() -> ! {
     apic::init();
     x86_64::instructions::interrupts::enable();
     kok!(tag: "apic", "timer {} Hz", apic::TIMER_HZ);
+    let root = Job::init_root().limits();
+    kok!(
+        tag: "job",
+        "root job: {} MiB kernel heap, {} frames",
+        root.kernel_bytes >> 20,
+        root.frames
+    );
+    object::authority::init();
     sched::init(kmain_thread)
 }
 
@@ -63,9 +73,21 @@ fn kmain_thread() {
     ktest::run(boot::cmdline());
     #[cfg(not(feature = "ktest"))]
     {
-        let init = user::loader::spawn_user(user::INIT_ELF, "init")
-            .unwrap_or_else(|e| panic!("init: cannot load: {e:?}"));
-        let code = sched::join(init);
-        kinfo!(tag: "kmain", "init: exited with {code}");
+        // Init gets the debug log, the root job and the authorities (ruling R4).
+        let (handles, names) = user::init_bootstrap();
+        let (_, init) = user::process::spawn(
+            &Job::root(),
+            user::INIT_ELF,
+            "init",
+            user::identity::Identity::ROOT,
+            handles,
+            &names,
+        )
+        .unwrap_or_else(|e| panic!("init: cannot load: {e:?}"));
+        let status = init.wait_exit();
+        match status {
+            sched::ExitStatus::Exited(code) => kinfo!(tag: "kmain", "init: exited with {code}"),
+            killed => kinfo!(tag: "kmain", "init: ended with {killed:?}"),
+        }
     }
 }

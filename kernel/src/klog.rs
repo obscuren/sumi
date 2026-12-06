@@ -11,6 +11,11 @@
 //! spaces, the tag padded to [`TAG_WIDTH`], a space, the message, and an optional status word
 //! at column [`STATUS_COL`]. The log never allocates, so it works before the heap exists. Serial
 //! and framebuffer output share one [`IrqSpinLock`].
+//!
+//! A message is formatted outside the lock and emitted in lines of at most [`WRAP_CHARS`]
+//! characters, each continuation line with the same time and tag, and the status word (if any)
+//! on the last. The lock is taken once per line, so interrupts are never held off for longer
+//! than drawing one line, however long the message.
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -73,6 +78,8 @@ pub const TIME_WIDTH: usize = 7;
 pub const TAG_WIDTH: usize = 8;
 /// Column (0-based) where the status word starts, unless the message reaches it.
 pub const STATUS_COL: usize = 74;
+/// The most characters of a message on one log line; a longer message wraps onto more lines.
+pub const WRAP_CHARS: usize = 160;
 
 /// A colour of the boot log: the terminal foreground, one of the 16 terminal colours, or the seal.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -291,9 +298,55 @@ pub fn log_ok(module: &str, args: fmt::Arguments) {
 }
 
 fn emit(level: Level, ok: bool, module: &str, args: fmt::Arguments) {
-    let tag = module.rsplit("::").next().unwrap_or(module);
-    let status = Status::of(level, ok);
-    let nanos = crate::time::nanos_since_boot();
+    let mut lines = Lines {
+        buf: [0; WRAP_CHARS * 4],
+        len: 0,
+        chars: 0,
+        nanos: crate::time::nanos_since_boot(),
+        tag: module.rsplit("::").next().unwrap_or(module),
+    };
+    let _ = lines.write_fmt(args);
+    lines.flush(Status::of(level, ok));
+}
+
+/// Formats a message into lines of at most [`WRAP_CHARS`] characters, emitting each full line
+/// as the next character arrives (so a message of exactly `WRAP_CHARS` is one line).
+struct Lines<'a> {
+    /// UTF-8 text of the current line: at most `WRAP_CHARS` characters of up to 4 bytes.
+    buf: [u8; WRAP_CHARS * 4],
+    len: usize,
+    chars: usize,
+    nanos: u64,
+    tag: &'a str,
+}
+
+impl Lines<'_> {
+    /// Emits the current line (even if empty) and starts a new one.
+    fn flush(&mut self, status: Option<Status>) {
+        // `buf[..len]` holds only whole characters copied from `&str`s.
+        let text = core::str::from_utf8(&self.buf[..self.len]).unwrap_or("");
+        emit_line(self.nanos, self.tag, text, status);
+        self.len = 0;
+        self.chars = 0;
+    }
+}
+
+impl fmt::Write for Lines<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for c in s.chars() {
+            if self.chars == WRAP_CHARS {
+                self.flush(None);
+            }
+            self.len += c.encode_utf8(&mut self.buf[self.len..]).len();
+            self.chars += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Writes one line to every output, holding the log lock (and so interrupts off) only for it.
+fn emit_line(nanos: u64, tag: &str, text: &str, status: Option<Status>) {
+    let args = format_args!("{text}");
     let mut sink = SINK.lock();
 
     write_line(&mut SerialOut, nanos, tag, args, status);
@@ -303,7 +356,7 @@ fn emit(level: Level, ok: bool, module: &str, args: fmt::Arguments) {
 
     #[cfg(feature = "ktest")]
     if let Some(buf) = sink.capture.as_mut() {
-        let _ = writeln!(buf, "{tag} {args}");
+        let _ = writeln!(buf, "{tag} {text}");
     }
 }
 
@@ -434,6 +487,23 @@ mod tests {
             crate::klog::kok!(tag: "cap", "three");
         });
         assert_eq!(out, "cap one 1\ncap two\ncap three\n");
+    });
+
+    ktest!(long_messages_wrap_at_160_characters, {
+        assert_eq!(WRAP_CHARS, 160);
+        // 401 characters; the first line break falls inside the run of two-byte 'é's.
+        let msg = alloc::format!("{}{}", "é".repeat(170), "x".repeat(231));
+        let out = capture(|| crate::klog::kinfo!(tag: "wrap", "{msg}"));
+        let expected = alloc::format!(
+            "wrap {}\nwrap {}{}\nwrap {}\n",
+            "é".repeat(160),
+            "é".repeat(10),
+            "x".repeat(150),
+            "x".repeat(81)
+        );
+        assert_eq!(out, expected);
+        // An empty message is still one line.
+        assert_eq!(capture(|| crate::klog::kinfo!(tag: "wrap", "")), "wrap \n");
     });
 
     ktest!(prefix_formats_zero, {

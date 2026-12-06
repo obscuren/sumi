@@ -1,0 +1,333 @@
+//! The per-process handle table.
+//!
+//! A table is a vector of slots, each with a generation. A handle value carries the slot and
+//! the generation it was issued at (see [`Handle`]); a lookup checks both, so a value that was
+//! closed (or whose object moved elsewhere) names nothing, even after its slot is reused.
+//! Freeing a slot bumps its generation; a slot whose generation would pass
+//! [`Handle::GENERATION_MAX`] is retired and never used again, so no stale value can become
+//! valid again. Slots are never removed, so the table never exceeds [`HANDLE_TABLE_MAX`]
+//! slots, retired ones included.
+//!
+//! The slot vector grows in steps (doubling, from 4 slots), and each step is charged to the
+//! process's job (`KernelBytes`) before it is allocated; the charge goes with the table.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use sumi_abi::{Error, HANDLE_TABLE_MAX, Handle, rights};
+
+use super::Object;
+use super::job::{Charge, ChargeKind, Job};
+
+/// End of the free list.
+const NONE: u32 = u32::MAX;
+
+enum State {
+    /// Unused; holds the next free slot.
+    Free {
+        next: u32,
+    },
+    Used {
+        object: Object,
+        rights: u32,
+    },
+    /// Its generation ran out; never reused.
+    Retired,
+}
+
+struct Slot {
+    /// The generation a handle must carry to name this slot's current (or next) object.
+    generation: u32,
+    state: State,
+}
+
+pub struct HandleTable {
+    slots: Vec<Slot>,
+    /// Head of the free list (a slot index), or `NONE`.
+    free: u32,
+    /// The capacity of `slots`, in bytes, charged to the job.
+    charge: Charge,
+}
+
+impl HandleTable {
+    /// An empty table whose growth is charged to `job`.
+    pub fn new(job: &Arc<Job>) -> Self {
+        HandleTable {
+            slots: Vec::new(),
+            free: NONE,
+            charge: Charge::zero(job, ChargeKind::KernelBytes),
+        }
+    }
+
+    /// A table charged to `job` holding `initial`, in order: the first entry is `Handle(1)`,
+    /// the second `Handle(2)`, and so on. The objects move into the table, never copied, so a
+    /// channel end keeps its single holder. `NoMemory` if they do not fit (the objects are
+    /// dropped then).
+    #[cfg(feature = "ktest")]
+    pub fn with_initial(
+        job: &Arc<Job>,
+        initial: impl IntoIterator<Item = (Object, u32)>,
+    ) -> Result<HandleTable, Error> {
+        let mut table = HandleTable::new(job);
+        for (object, rights) in initial {
+            table.insert(object, rights)?;
+        }
+        Ok(table)
+    }
+
+    /// Adds `object` with `rights`; returns its handle. A fresh table hands out `Handle(1)`,
+    /// `Handle(2)`, ... in order. `NoMemory` once [`HANDLE_TABLE_MAX`] slots are in use or
+    /// retired, or if the table cannot grow.
+    pub fn insert(&mut self, object: Object, rights: u32) -> Result<Handle, Error> {
+        let used = State::Used { object, rights };
+        let index = if self.free != NONE {
+            let index = self.free;
+            let slot = &mut self.slots[index as usize];
+            let State::Free { next } = slot.state else {
+                unreachable!("the free list holds only free slots");
+            };
+            self.free = next;
+            slot.state = used;
+            index
+        } else {
+            if self.slots.len() >= HANDLE_TABLE_MAX {
+                return Err(Error::NoMemory);
+            }
+            self.reserve_one()?;
+            self.slots.push(Slot {
+                generation: 0,
+                state: used,
+            });
+            (self.slots.len() - 1) as u32
+        };
+        let generation = self.slots[index as usize].generation;
+        // `index < HANDLE_TABLE_MAX` and `generation <= GENERATION_MAX` by construction.
+        Ok(Handle::new(index, generation).expect("a slot's own handle is encodable"))
+    }
+
+    /// Makes room for one more slot, growing the vector by a step (charged first) if it is
+    /// full. Only called below [`HANDLE_TABLE_MAX`] slots.
+    fn reserve_one(&mut self) -> Result<(), Error> {
+        let capacity = self.slots.capacity();
+        if self.slots.len() < capacity {
+            return Ok(());
+        }
+        let add = capacity.max(4).min(HANDLE_TABLE_MAX - capacity);
+        let bytes = (add * size_of::<Slot>()) as u64;
+        self.charge.grow(bytes)?;
+        if self.slots.try_reserve_exact(add).is_err() {
+            self.charge.shrink(bytes);
+            return Err(Error::NoMemory);
+        }
+        Ok(())
+    }
+
+    /// The used slot `h` names, if its generation is current.
+    fn slot(&self, h: Handle) -> Result<&Slot, Error> {
+        let slot = self
+            .slots
+            .get(h.slot().ok_or(Error::BadHandle)? as usize)
+            .ok_or(Error::BadHandle)?;
+        match slot.state {
+            State::Used { .. } if slot.generation == h.generation() => Ok(slot),
+            _ => Err(Error::BadHandle),
+        }
+    }
+
+    /// The object of `h` and its rights, if `h` holds all of `required`: `BadHandle` for a
+    /// value that is zero, unknown, closed or stale; `AccessDenied` if a right is missing.
+    pub fn get(&self, h: Handle, required: u32) -> Result<(Object, u32), Error> {
+        let State::Used { object, rights } = &self.slot(h)?.state else {
+            unreachable!("`slot` returns used slots");
+        };
+        if rights & required != required {
+            return Err(Error::AccessDenied);
+        }
+        Ok((object.clone(), *rights))
+    }
+
+    /// Whether `h` names an object (its slot is in use at `h`'s generation). A handle value
+    /// is never reissued, so while this holds, `h` names the object it was issued for.
+    pub fn names(&self, h: Handle) -> bool {
+        self.slot(h).is_ok()
+    }
+
+    /// Closes `h`; returns what it held.
+    pub fn remove(&mut self, h: Handle) -> Result<(Object, u32), Error> {
+        self.slot(h)?;
+        let index = h.slot().ok_or(Error::BadHandle)?;
+        let slot = &mut self.slots[index as usize];
+        let next_generation = slot.generation + 1;
+        let (state, free) = if next_generation > Handle::GENERATION_MAX {
+            (State::Retired, self.free)
+        } else {
+            slot.generation = next_generation;
+            (State::Free { next: self.free }, index)
+        };
+        self.free = free;
+        match core::mem::replace(&mut slot.state, state) {
+            State::Used { object, rights } => Ok((object, rights)),
+            _ => unreachable!("`slot` returns used slots"),
+        }
+    }
+
+    /// A new handle to the object of `h` with `new_rights`. `h` needs `DUPLICATE`, and
+    /// `new_rights` must be a subset of its rights (`AccessDenied` otherwise), so rights
+    /// never grow.
+    pub fn duplicate(&mut self, h: Handle, new_rights: u32) -> Result<Handle, Error> {
+        let (object, have) = self.get(h, rights::DUPLICATE)?;
+        if new_rights & !have != 0 {
+            return Err(Error::AccessDenied);
+        }
+        self.insert(object, new_rights)
+    }
+
+    /// Test hook: sets the generation of the slot `h` names (and so invalidates `h`).
+    #[cfg(feature = "ktest")]
+    fn set_generation(&mut self, slot: u32, generation: u32) {
+        self.slots[slot as usize].generation = generation;
+    }
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use sumi_abi::JobLimits;
+
+    use super::*;
+    use crate::ktest::ktest;
+
+    const W: u32 = rights::WRITE | rights::DUPLICATE;
+
+    /// A table charged to the root job.
+    fn table() -> HandleTable {
+        HandleTable::new(&Job::root())
+    }
+
+    ktest!(handles_start_at_one, {
+        let mut t = table();
+        assert_eq!(t.insert(Object::DebugLog, W), Ok(Handle(1)));
+        assert_eq!(t.insert(Object::DebugLog, W), Ok(Handle(2)));
+        assert_eq!(t.get(Handle(0), 0).err(), Some(Error::BadHandle));
+        assert_eq!(t.get(Handle(3), 0).err(), Some(Error::BadHandle));
+    });
+
+    ktest!(get_checks_rights, {
+        let mut t = table();
+        let h = t.insert(Object::DebugLog, rights::WRITE).unwrap();
+        assert!(t.get(h, rights::WRITE).is_ok());
+        assert_eq!(
+            t.get(h, rights::WRITE | rights::READ).err(),
+            Some(Error::AccessDenied)
+        );
+        assert_eq!(t.duplicate(h, rights::WRITE), Err(Error::AccessDenied));
+    });
+
+    ktest!(duplicate_never_adds_rights, {
+        let mut t = table();
+        let h = t.insert(Object::DebugLog, W).unwrap();
+        assert_eq!(
+            t.duplicate(h, rights::WRITE | rights::INSPECT),
+            Err(Error::AccessDenied)
+        );
+        let d = t.duplicate(h, rights::WRITE).unwrap();
+        assert_eq!(t.get(d, 0).unwrap().1, rights::WRITE);
+    });
+
+    ktest!(slot_is_reused_with_a_new_generation, {
+        let mut t = table();
+        let a = t.insert(Object::DebugLog, W).unwrap();
+        t.remove(a).unwrap();
+        let b = t.insert(Object::DebugLog, W).unwrap();
+        assert_eq!(a.slot(), b.slot());
+        assert_ne!(a, b);
+        assert_eq!(t.get(a, 0).err(), Some(Error::BadHandle));
+        assert_eq!(t.remove(a).err(), Some(Error::BadHandle));
+        assert!(t.get(b, W).is_ok());
+    });
+
+    ktest!(slot_4095_generations_stay_distinct, {
+        // Slot 4095 is where `slot + 1` reaches the first bit above the slot field.
+        let mut t = table();
+        let mut last = Handle(0);
+        for _ in 0..HANDLE_TABLE_MAX {
+            last = t.insert(Object::DebugLog, W).unwrap();
+        }
+        assert_eq!(last.slot(), Some(4095));
+        assert_eq!(t.insert(Object::DebugLog, W), Err(Error::NoMemory));
+        t.remove(last).unwrap();
+        let again = t.insert(Object::DebugLog, W).unwrap();
+        assert_eq!(again.slot(), Some(4095));
+        assert_eq!((last.generation(), again.generation()), (0, 1));
+        assert_ne!(last, again);
+        assert_eq!(t.get(last, 0).err(), Some(Error::BadHandle));
+        assert!(t.get(again, 0).is_ok());
+        // Generation 0's value is not generation 1's, for any slot.
+        assert_ne!(Handle::new(4095, 0), Handle::new(4095, 1));
+    });
+
+    ktest!(slot_is_retired_when_its_generation_runs_out, {
+        let mut t = table();
+        let first = t.insert(Object::DebugLog, W).unwrap();
+        assert_eq!(first, Handle(1));
+        t.set_generation(0, Handle::GENERATION_MAX);
+        let last = Handle::new(0, Handle::GENERATION_MAX).unwrap();
+        assert_eq!(t.get(first, 0).err(), Some(Error::BadHandle));
+        assert!(t.get(last, 0).is_ok());
+        // Closing it would wrap the generation: the slot is retired, not reused.
+        t.remove(last).unwrap();
+        let next = t.insert(Object::DebugLog, W).unwrap();
+        assert_eq!(next, Handle(2));
+        assert_eq!(t.get(last, 0).err(), Some(Error::BadHandle));
+        assert_eq!(t.get(first, 0).err(), Some(Error::BadHandle));
+        // The wrapped generation 0 of the retired slot never becomes valid again.
+        assert_eq!(t.get(Handle(1), 0).err(), Some(Error::BadHandle));
+        // Retired slots still count against the table size.
+        let mut free = 0;
+        while t.insert(Object::DebugLog, W).is_ok() {
+            free += 1;
+        }
+        assert_eq!(free, HANDLE_TABLE_MAX - 2);
+    });
+
+    ktest!(table_is_bounded_without_a_panic, {
+        let mut t = table();
+        for _ in 0..HANDLE_TABLE_MAX {
+            t.insert(Object::DebugLog, W).unwrap();
+        }
+        assert_eq!(t.insert(Object::DebugLog, W), Err(Error::NoMemory));
+        assert_eq!(t.duplicate(Handle(1), W), Err(Error::NoMemory));
+        t.remove(Handle(7)).unwrap();
+        assert!(t.insert(Object::DebugLog, W).is_ok());
+    });
+
+    ktest!(table_growth_is_charged, {
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let mut t = HandleTable::new(&job);
+        assert_eq!(job.usage().kernel_bytes, 0);
+        t.insert(Object::DebugLog, W).unwrap();
+        let one = job.usage().kernel_bytes;
+        assert!(one > 0);
+        for _ in 0..100 {
+            t.insert(Object::DebugLog, W).unwrap();
+        }
+        assert!(job.usage().kernel_bytes > one);
+        drop(t);
+        assert_eq!(job.usage().kernel_bytes, 0);
+        // A job with no room: the table cannot grow, and nothing stays charged.
+        let tight = Job::new_child(
+            &Job::root(),
+            JobLimits {
+                kernel_bytes: 0,
+                ..JobLimits::UNLIMITED
+            },
+        )
+        .unwrap();
+        let mut t = HandleTable::new(&tight);
+        assert_eq!(t.insert(Object::DebugLog, W), Err(Error::NoMemory));
+        assert_eq!(
+            HandleTable::with_initial(&tight, [(Object::DebugLog, W)]).err(),
+            Some(Error::NoMemory)
+        );
+        assert_eq!(tight.usage().kernel_bytes, 0);
+    });
+}

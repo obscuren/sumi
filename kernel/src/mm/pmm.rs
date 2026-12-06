@@ -74,7 +74,7 @@ pub fn free_frame(frame: PhysAddr) {
     }
 }
 
-#[cfg(feature = "ktest")]
+/// Number of free frames.
 pub fn free_frames() -> usize {
     with(|a| a.free_frames())
 }

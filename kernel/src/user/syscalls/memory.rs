@@ -1,0 +1,156 @@
+//! Memory-object system calls.
+
+use alloc::sync::Arc;
+
+use sumi_abi::{Error, Handle, MAP_EXEC, MAP_WRITE, rights};
+use sumi_elf::USER_TOP;
+use x86_64::VirtAddr;
+
+use super::{handle_arg, lookup};
+use crate::mm::vmm::{Access, MapError};
+use crate::object::Object;
+use crate::object::handle::HandleTable;
+use crate::object::memory::{MemoryObject, VMO_RIGHTS};
+use crate::sched;
+use crate::user::usercopy::{
+    check_user_readable, check_user_writable, copy_from_user, copy_to_user,
+};
+
+/// The memory object `h` names, if `h` holds `required`.
+fn memory_object(
+    table: &HandleTable,
+    h: Handle,
+    required: u32,
+) -> Result<Arc<MemoryObject>, Error> {
+    lookup(table, h, required, |object| match object {
+        Object::Memory(vmo) => Some(vmo),
+        _ => None,
+    })
+}
+
+/// Bytes copied between user memory and a memory object per step, through a buffer on the
+/// kernel stack.
+const VMO_COPY_CHUNK: usize = 4096;
+
+/// `vmo_create(size)`: creates a memory object of `size` bytes (rounded up to whole pages),
+/// charged to the caller's job, and returns its handle (with [`VMO_RIGHTS`]).
+pub(super) fn vmo_create(size: u64) -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let vmo = MemoryObject::create(&process.job, size)?;
+    // The table gets a clone, so a failed insert frees nothing under the lock; `vmo` is
+    // dropped (and the object with it, then) after the lock is released.
+    let h = process
+        .handles
+        .lock()
+        .insert(Object::Memory(vmo.clone()), VMO_RIGHTS);
+    drop(vmo);
+    Ok(u64::from(h?.0))
+}
+
+/// `vmo_write(h, offset, ptr, len)`: copies `len` user bytes at `ptr` into the memory object
+/// `h` at `offset`. Returns 0.
+///
+/// Order of checks: `h` (`BadHandle`, `WrongType`, `AccessDenied` without `WRITE`); the range
+/// in the object (`Invalid`); the user range (`Fault`). Nothing is written unless all pass, and
+/// then all of it is (the user range cannot be unmapped meanwhile; see `usercopy`).
+pub(super) fn vmo_write(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let vmo = memory_object(&process.handles.lock(), h, rights::WRITE)?;
+    vmo.check_range(offset, len)?;
+    check_user_readable(&process.space(), ptr, len)?;
+    let mut buf = [0u8; VMO_COPY_CHUNK];
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(VMO_COPY_CHUNK as u64);
+        let chunk = &mut buf[..n as usize];
+        copy_from_user(chunk, ptr + done)?;
+        vmo.write(offset + done, chunk)?;
+        done += n;
+    }
+    Ok(0)
+}
+
+/// `vmo_read(h, offset, ptr, len)`: copies `len` bytes of the memory object `h` from `offset`
+/// to user memory at `ptr`. Returns 0. Checks as for [`vmo_write`], with `READ`, and the user
+/// range writable.
+pub(super) fn vmo_read(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let vmo = memory_object(&process.handles.lock(), h, rights::READ)?;
+    vmo.check_range(offset, len)?;
+    check_user_writable(&process.space(), ptr, len)?;
+    let mut buf = [0u8; VMO_COPY_CHUNK];
+    let mut done = 0;
+    while done < len {
+        let n = (len - done).min(VMO_COPY_CHUNK as u64);
+        let chunk = &mut buf[..n as usize];
+        vmo.read(offset + done, chunk)?;
+        copy_to_user(ptr + done, chunk)?;
+        done += n;
+    }
+    Ok(0)
+}
+
+/// `vmo_map(h, addr, flags)`: maps the whole memory object `h` at `addr` in the caller's
+/// address space (see [`AddressSpace::map_object`](crate::mm::vmm::AddressSpace::map_object)).
+/// Returns `addr`.
+///
+/// Order of checks: `h` (`BadHandle`, `WrongType`); `flags` (`Invalid` for unknown bits and
+/// for `MAP_WRITE | MAP_EXEC`, whatever the rights); the rights (`AccessDenied`: `MAP`, plus
+/// `WRITE` for `MAP_WRITE`, `EXECUTE` for `MAP_EXEC`); `addr` not page aligned (`Invalid`);
+/// the range not below `USER_TOP` (`Fault`); a page of it already mapped (`Invalid`); no room
+/// in the job (`NoMemory`).
+pub(super) fn vmo_map(h: u64, addr: u64, flags: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    // Not `lookup`, which checks the rights right after the type: here the flags come in
+    // between (type, then flags, then rights). A clone; the table still holds the object, so
+    // dropping it here tears nothing down.
+    let (object, have) = process.handles.lock().get(h, 0)?;
+    let Object::Memory(vmo) = object else {
+        return Err(Error::WrongType);
+    };
+    let (access, required) = match flags {
+        0 => (Access::Read, rights::MAP),
+        MAP_WRITE => (Access::ReadWrite, rights::MAP | rights::WRITE),
+        MAP_EXEC => (Access::ReadExecute, rights::MAP | rights::EXECUTE),
+        _ => return Err(Error::Invalid),
+    };
+    if have & required != required {
+        return Err(Error::AccessDenied);
+    }
+    if !addr.is_multiple_of(4096) {
+        return Err(Error::Invalid);
+    }
+    match addr.checked_add(vmo.size()) {
+        Some(end) if end <= USER_TOP => {}
+        _ => return Err(Error::Fault),
+    }
+    // `addr < USER_TOP`, so it is canonical.
+    let result = process
+        .space()
+        .map_object(VirtAddr::new(addr), &vmo, access);
+    match result {
+        Ok(()) => Ok(addr),
+        Err(MapError::OutOfFrames | MapError::OutOfMemory) => Err(Error::NoMemory),
+        Err(MapError::NotUserAddress) => Err(Error::Fault),
+        Err(MapError::AlreadyMapped | MapError::Unaligned | MapError::HugePage) => {
+            Err(Error::Invalid)
+        }
+    }
+}
+
+/// `vmo_unmap(addr)`: removes the memory-object mapping that starts at `addr` from the
+/// caller's address space. Returns 0; `Invalid` if no mapping starts there.
+pub(super) fn vmo_unmap(addr: u64) -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::Invalid)?;
+    let addr = VirtAddr::try_new(addr).map_err(|_| Error::Invalid)?;
+    let vmo = process
+        .space()
+        .unmap_object(addr)
+        .map_err(|_| Error::Invalid)?;
+    // After the lock is released: this may be the object's last reference.
+    drop(vmo);
+    Ok(0)
+}

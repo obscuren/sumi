@@ -126,7 +126,8 @@ fn set_ist(ist: u8, top: VirtAddr) {
 pub fn init_ist_stacks() {
     for ist in [NMI_IST, MACHINE_CHECK_IST] {
         assert!(ist_top(ist).is_null(), "gdt: IST{ist} already set");
-        set_ist(ist, crate::mm::kstack::alloc().top());
+        let stack = crate::mm::kstack::alloc().expect("gdt: no memory for an IST stack");
+        set_ist(ist, stack.top());
     }
 }
 
