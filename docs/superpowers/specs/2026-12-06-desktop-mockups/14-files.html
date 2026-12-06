@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Sumi mockup — Files</title>
+<link rel="stylesheet" href="sumi.css"></head>
+<body><div class="screen">
+<div class="win" style="left:60px;top:40px;width:960px;height:820px">
+<div class="title"><span>Terminal — ~/src/sumi</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="termarea sunken"><div class="grid"><span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo xtask run
+<span class="c2">   Compiling</span> sumi-kernel v0.1.0
+<span class="c2">    Finished</span> `dev` profile in 6.02s
+<span class="c8">qemu: booting target/sumi/esp …</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo xtask test
+<span class="c8">qemu: running 14 kernel tests</span>
+test mem::frames_alloc_free ......... <span class="c2">ok</span>
+test mem::paging_map_unmap .......... <span class="c2">ok</span>
+test sched::preempt_two_threads ..... <span class="c2">ok</span>
+test ipc::stamp_has_sender_pid ...... <span class="c1">FAILED</span>
+test ipc::handle_rights_narrow ...... <span class="c2">ok</span>
+
+<span class="c1">failures:</span>
+  ipc::stamp_has_sender_pid: expected pid 7, got 0
+     at kernel/src/ipc/stamp.rs:42
+
+<span class="c1">13 passed; 1 failed</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ vi kernel/src/ipc/stamp.rs
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ <span class="cur"> </span></div></div></div><div class="win active" style="left:240px;top:60px;width:1400px;height:940px">
+<div class="title"><span class="sq"></span><span>Files — /home/jeff/src/sumi</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="menubar"><span>File</span><span>Edit</span><span>View</span><span>Go</span><span>Tools</span><span>Help</span></div>
+<div class="ftb"><span class="b raised">◀ Back</span><span class="b raised dis">▶</span><span class="b raised">▲ Up</span><span class="sep"></span>
+<span class="b raised">New folder</span><span class="b raised">Copy</span><span class="b raised">Paste</span><span class="b raised">Delete</span><span class="sep"></span>
+<span class="b raised">Details ▾</span><span class="filter"><span>Filter</span><span class="f sunken"></span></span></div>
+<div class="addr"><span>Address</span><span class="f sunken">/home/jeff/src/sumi</span><span class="btn raised">Go</span></div>
+<div class="fbody"><div class="nav sunken"><div class="h">Places</div><div class="r"><i class="ico dir"></i>Home</div><div class="r"><i class="ico dir"></i>Documents</div><div class="r"><i class="ico dir"></i>Downloads</div><div class="r"><i class="ico dir"></i>Pictures</div><div class="r"><i class="ico dir"></i>Programs</div><div class="r"><i class="ico dir"></i>Trash</div><div class="h" style="margin-top:6px">Folders</div><div class="r" style="padding-left:6px"><span class="bx">–</span><i class="ico dir"></i>jeff</div><div class="r" style="padding-left:20px"><span class="bx">+</span><i class="ico dir"></i>Documents</div><div class="r" style="padding-left:20px"><span class="bx">+</span><i class="ico dir"></i>Downloads</div><div class="r" style="padding-left:20px"><span class="bx">–</span><i class="ico dir"></i>src</div><div class="r" style="padding-left:34px"><span class="bx">+</span><i class="ico dir"></i>notes</div><div class="r sel" style="padding-left:34px"><span class="bx">+</span><i class="ico dir"></i>sumi</div><div class="h" style="margin-top:6px">This computer</div><div class="r"><i class="ico file"></i>Disk · 8 GiB</div><div class="r"><i class="ico file"></i>USB stick · 16 GiB</div></div><div class="fmain sunken"><table class="tbl"><tr><th style="width:42%">Name ▲</th><th style="text-align:right">Size</th><th>Type</th><th>Modified</th></tr><tr><td class="n"><i class="ico dir"></i>crates</td><td class="r"></td><td class="d">Folder</td><td class="d">today 13:58</td></tr><tr><td class="n"><i class="ico dir"></i>docs</td><td class="r"></td><td class="d">Folder</td><td class="d">today 11:20</td></tr><tr class=sel><td class="n"><i class="ico dir"></i>kernel</td><td class="r"></td><td class="d">Folder</td><td class="d">today 14:01</td></tr><tr><td class="n"><i class="ico dir"></i>user</td><td class="r"></td><td class="d">Folder</td><td class="d">yesterday 22:40</td></tr><tr><td class="n"><i class="ico dir"></i>xtask</td><td class="r"></td><td class="d">Folder</td><td class="d">Thu 4 Dec</td></tr><tr><td class="n"><i class="ico file"></i>Cargo.lock</td><td class="r">18.2 KiB</td><td class="d">Lock file</td><td class="d">today 09:12</td></tr><tr><td class="n"><i class="ico file"></i>Cargo.toml</td><td class="r">1.1 KiB</td><td class="d">TOML</td><td class="d">today 09:12</td></tr><tr><td class="n"><i class="ico file"></i>LICENSE</td><td class="r">1.1 KiB</td><td class="d">Text</td><td class="d">Mon 1 Dec</td></tr><tr><td class="n"><i class="ico file"></i>README.md</td><td class="r">3.4 KiB</td><td class="d">Markdown</td><td class="d">yesterday 18:05</td></tr><tr><td class="n"><i class="ico file"></i>rust-toolchain.toml</td><td class="r">92 B</td><td class="d">TOML</td><td class="d">Mon 1 Dec</td></tr></table></div></div>
+<div class="fsb"><span class="sunken" style="flex:1">10 items · kernel selected</span><span class="sunken">5.1 GiB free</span></div>
+</div><div class="bar">
+<span class="bbtn start raised"><span class="sq"></span>Sumi</span>
+<span class="desks sunken"><span class="on has">1</span><span class="has">2</span><span class="">3</span><span class="">4</span></span>
+<span class="bbtn win-btn raised">Terminal — ~/src/sumi</span><span class="bbtn win-btn raised on">Files — /home/jeff/src/sumi</span>
+<span class="tray sunken" title="tray">
+<svg width="16" height="16" viewBox="0 0 16 16"><path d="M2 13h2v1H2zM6 10h2v4H6zM10 6h2v8h-2zM14 2h1v12h-1z" fill="#262624"/></svg>
+<svg width="16" height="16" viewBox="0 0 16 16"><rect x="2" y="4" width="11" height="8" fill="none" stroke="#262624"/><rect x="13" y="6" width="2" height="4" fill="#262624"/><rect x="4" y="6" width="6" height="4" fill="#262624"/></svg>
+</span>
+<span class="clock sunken">jeff · Sat 6 Dec · 14:02</span>
+</div>
+</div></body></html>

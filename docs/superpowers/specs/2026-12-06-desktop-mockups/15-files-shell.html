@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Sumi mockup — Files: command line and shell pane</title>
+<link rel="stylesheet" href="sumi.css"></head>
+<body><div class="screen">
+<div class="win" style="left:60px;top:40px;width:960px;height:820px">
+<div class="title"><span>Terminal — ~/src/sumi</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="termarea sunken"><div class="grid"><span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo xtask run
+<span class="c2">   Compiling</span> sumi-kernel v0.1.0
+<span class="c2">    Finished</span> `dev` profile in 6.02s
+<span class="c8">qemu: booting target/sumi/esp …</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo xtask test
+<span class="c8">qemu: running 14 kernel tests</span>
+test mem::frames_alloc_free ......... <span class="c2">ok</span>
+test mem::paging_map_unmap .......... <span class="c2">ok</span>
+test sched::preempt_two_threads ..... <span class="c2">ok</span>
+test ipc::stamp_has_sender_pid ...... <span class="c1">FAILED</span>
+test ipc::handle_rights_narrow ...... <span class="c2">ok</span>
+
+<span class="c1">failures:</span>
+  ipc::stamp_has_sender_pid: expected pid 7, got 0
+     at kernel/src/ipc/stamp.rs:42
+
+<span class="c1">13 passed; 1 failed</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ vi kernel/src/ipc/stamp.rs
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ <span class="cur"> </span></div></div></div><div class="win active" style="left:240px;top:60px;width:1400px;height:1000px">
+<div class="title"><span class="sq"></span><span>Files — /home/jeff/src/sumi/kernel/src/ipc</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="menubar"><span>File</span><span>Edit</span><span>View</span><span>Go</span><span>Tools</span><span>Help</span></div>
+<div class="ftb"><span class="b raised">◀ Back</span><span class="b raised dis">▶</span><span class="b raised">▲ Up</span><span class="sep"></span>
+<span class="b raised">New folder</span><span class="b raised">Copy</span><span class="b raised">Paste</span><span class="b raised">Delete</span><span class="sep"></span>
+<span class="b raised">Details ▾</span><span class="filter"><span>Filter</span><span class="f sunken">*.rs</span></span></div>
+<div class="addr"><span>Address</span><span class="f sunken">sh<span style="opacity:.6">▏</span></span><span class="btn raised">Go</span></div>
+<div class="fbody"><div class="nav sunken"><div class="h">Whole namespace</div><div class="r" style="padding-left:6px"><span class="bx">–</span><i class="ico dir"></i>/</div><div class="r dim" style="padding-left:20px"><span class="bx">+</span><i class="ico dir"></i>apps</div><div class="r dim" style="padding-left:20px"><span class="bx">+</span><i class="ico dir"></i>dev</div><div class="r" style="padding-left:20px"><span class="bx">–</span><i class="ico dir"></i>home</div><div class="r" style="padding-left:34px"><span class="bx">–</span><i class="ico dir"></i>jeff</div><div class="r" style="padding-left:48px"><span class="bx">–</span><i class="ico dir"></i>src</div><div class="r" style="padding-left:62px"><span class="bx">–</span><i class="ico dir"></i>sumi</div><div class="r" style="padding-left:76px"><span class="bx">–</span><i class="ico dir"></i>kernel</div><div class="r" style="padding-left:90px"><span class="bx">–</span><i class="ico dir"></i>src</div><div class="r sel" style="padding-left:104px"><span class="bx">+</span><i class="ico dir"></i>ipc</div><div class="r dim" style="padding-left:20px"><span class="bx">+</span><i class="ico dir"></i>svc</div><div class="r dim" style="padding-left:20px"><span class="bx">+</span><i class="ico dir"></i>sys</div></div><div class="fmain sunken"><table class="tbl"><tr><th style="width:42%">Name ▲</th><th style="text-align:right">Size</th><th>Type</th><th>Modified</th><th>Owner</th><th>Mode</th></tr><tr><td class="n"><i class="ico file"></i>channel.rs</td><td class="r">9.4 KiB</td><td class="d">Rust</td><td class="d">today 11:02</td><td class="d mono">jeff</td><td class="d mono">rw-r--r--</td></tr><tr><td class="n"><i class="ico file"></i>handle.rs</td><td class="r">5.7 KiB</td><td class="d">Rust</td><td class="d">today 11:40</td><td class="d mono">jeff</td><td class="d mono">rw-r--r--</td></tr><tr><td class="n"><i class="ico file"></i>mod.rs</td><td class="r">812 B</td><td class="d">Rust</td><td class="d">yesterday 22:40</td><td class="d mono">jeff</td><td class="d mono">rw-r--r--</td></tr><tr class=sel><td class="n"><i class="ico file"></i>stamp.rs</td><td class="r">6.8 KiB</td><td class="d">Rust</td><td class="d">today 14:01</td><td class="d mono">jeff</td><td class="d mono">rw-r--r--</td></tr></table></div></div><div class="fshell raised"><div class="hd"><b>Shell</b><span>follows this folder</span><span>·</span><span class="mono" style="font-size:12px">$sel</span><span>= stamp.rs</span><span class="mono" style="margin-left:auto;font-size:12px">Super+J</span><i class="raised">×</i></div>
+<div class="termarea sunken" style="margin:0 3px 3px;padding:6px 8px"><div class="grid"><span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi/kernel/src/ipc</span> $ git status --short .
+ <span class="c1">M</span> stamp.rs
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi/kernel/src/ipc</span> $ wc -l $sel
+  212 stamp.rs
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi/kernel/src/ipc</span> $ cd ..          <span class="c8"># the file list moves along</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi/kernel/src</span> $ cd ipc
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi/kernel/src/ipc</span> $ <span class="cur"> </span></div></div></div>
+<div class="fsb"><span class="sunken" style="flex:1">4 of 6 items match *.rs · stamp.rs selected (6.8 KiB)</span><span class="sunken">5.1 GiB free</span></div>
+</div><div class="drop" style="left:309px;top:181px;width:640px">
+<div class="r hl"><span class="mono">sh</span><span>Open a shell here, in this window</span><span class="k">Enter</span></div>
+<div class="r"><span class="mono">sh</span><span>Open a shell here, in a new terminal window</span><span class="k">Shift+Enter</span></div>
+<div class="g">Programs: run here, with the selection as <span class="mono">$sel</span></div>
+<div class="r"><span class="mono">sha256sum $sel</span><span class="k">Tab completes</span></div>
+<div class="r"><span class="mono">shred $sel</span></div></div><div class="bar">
+<span class="bbtn start raised"><span class="sq"></span>Sumi</span>
+<span class="desks sunken"><span class="on has">1</span><span class="has">2</span><span class="">3</span><span class="">4</span></span>
+<span class="bbtn win-btn raised">Terminal — ~/src/sumi</span><span class="bbtn win-btn raised on">Files — …/kernel/src/ipc</span>
+<span class="tray sunken" title="tray">
+<svg width="16" height="16" viewBox="0 0 16 16"><path d="M2 13h2v1H2zM6 10h2v4H6zM10 6h2v8h-2zM14 2h1v12h-1z" fill="#262624"/></svg>
+<svg width="16" height="16" viewBox="0 0 16 16"><rect x="2" y="4" width="11" height="8" fill="none" stroke="#262624"/><rect x="13" y="6" width="2" height="4" fill="#262624"/><rect x="4" y="6" width="6" height="4" fill="#262624"/></svg>
+</span>
+<span class="clock sunken">jeff · Sat 6 Dec · 14:02</span>
+</div>
+</div></body></html>

@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Sumi mockup — Files: two panes, actions, file operations</title>
+<link rel="stylesheet" href="sumi.css"></head>
+<body><div class="screen">
+<div class="win" style="left:60px;top:40px;width:960px;height:820px">
+<div class="title"><span>Terminal — ~/src/sumi</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="termarea sunken"><div class="grid"><span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo xtask run
+<span class="c2">   Compiling</span> sumi-kernel v0.1.0
+<span class="c2">    Finished</span> `dev` profile in 6.02s
+<span class="c8">qemu: booting target/sumi/esp …</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ cargo xtask test
+<span class="c8">qemu: running 14 kernel tests</span>
+test mem::frames_alloc_free ......... <span class="c2">ok</span>
+test mem::paging_map_unmap .......... <span class="c2">ok</span>
+test sched::preempt_two_threads ..... <span class="c2">ok</span>
+test ipc::stamp_has_sender_pid ...... <span class="c1">FAILED</span>
+test ipc::handle_rights_narrow ...... <span class="c2">ok</span>
+
+<span class="c1">failures:</span>
+  ipc::stamp_has_sender_pid: expected pid 7, got 0
+     at kernel/src/ipc/stamp.rs:42
+
+<span class="c1">13 passed; 1 failed</span>
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ vi kernel/src/ipc/stamp.rs
+<span class="c4">jeff@sumi</span> <span class="c8">~/src/sumi</span> $ <span class="cur"> </span></div></div></div><div class="win active" style="left:240px;top:60px;width:1400px;height:940px">
+<div class="title"><span class="sq"></span><span>Files — /home/jeff/src/sumi</span><span class="btns"><i class="raised">_</i><i class="raised">□</i><i class="raised">×</i></span></div>
+<div class="menubar"><span>File</span><span>Edit</span><span>View</span><span>Go</span><span>Tools</span><span>Help</span></div>
+<div class="ftb"><span class="b raised">◀ Back</span><span class="b raised dis">▶</span><span class="b raised">▲ Up</span><span class="sep"></span>
+<span class="b raised">New folder</span><span class="b raised">Copy</span><span class="b raised">Paste</span><span class="b raised">Delete</span><span class="sep"></span>
+<span class="b raised">Details ▾</span><span class="filter"><span>Filter</span><span class="f sunken"></span></span></div>
+<div class="addr"><span>Address</span><span class="f sunken">/home/jeff/src/sumi</span><span class="btn raised">Go</span></div>
+<div class="fbody"><div class="fmain sunken focus"><div class="ph">/home/jeff/src/sumi</div><table class="tbl"><tr><th style="width:42%">Name ▲</th><th style="text-align:right">Size</th><th>Type</th><th>Modified</th></tr><tr><td class="n"><i class="ico dir"></i>crates</td><td class="r"></td><td class="d">Folder</td><td class="d">today 13:58</td></tr><tr class=sel><td class="n"><i class="ico dir"></i>docs</td><td class="r"></td><td class="d">Folder</td><td class="d">today 11:20</td></tr><tr><td class="n"><i class="ico dir"></i>kernel</td><td class="r"></td><td class="d">Folder</td><td class="d">today 14:01</td></tr><tr><td class="n"><i class="ico file"></i>README.md</td><td class="r">3.4 KiB</td><td class="d">Markdown</td><td class="d">yesterday 18:05</td></tr><tr><td class="n"><i class="ico file"></i>Cargo.toml</td><td class="r">1.1 KiB</td><td class="d">TOML</td><td class="d">today 09:12</td></tr></table></div><div class="fmain sunken"><div class="ph">/media/usb</div><table class="tbl"><tr><th style="width:42%">Name ▲</th><th style="text-align:right">Size</th><th>Type</th><th>Modified</th></tr><tr><td class="n"><i class="ico dir"></i>backup</td><td class="r"></td><td class="d">Folder</td><td class="d">Sun 30 Nov</td></tr><tr><td class="n"><i class="ico dir"></i>photos</td><td class="r"></td><td class="d">Folder</td><td class="d">Sat 29 Nov</td></tr><tr><td class="n"><i class="ico dir"></i>sumi-docs</td><td class="r"></td><td class="d">Folder</td><td class="d">today 14:05</td></tr></table></div></div>
+<div class="fsb"><span class="sunken" style="flex:1">Two panes (Super+\) · Tab switches pane · F5 copies to the other pane</span><span class="sunken">5.1 GiB free · USB 11.8 GiB free</span></div>
+</div><div class="menu" style="left:420px;top:262px">
+<div class="it">Open</div><div class="it">Open with<span class="arrow">▶</span></div><div class="it">Open a shell here</div><hr>
+<div class="it">Cut</div><div class="it">Copy</div><div class="it">Copy to other pane<span class="k">F5</span></div><div class="it">Copy path</div>
+<div class="it">Rename<span class="k">F2</span></div><div class="it">Delete</div><hr>
+<div class="it hl">Actions<span class="arrow">▶</span></div><hr><div class="it">Properties</div></div>
+<div class="menu" style="left:655px;top:483px">
+<div class="it">Pack as .tar.zst</div><div class="it">Count lines</div><div class="it">Check links</div><hr>
+<div class="it" style="color:var(--ink-dim)">Open the actions folder</div></div><div class="win" style="left:1250px;top:780px;width:560px;height:200px">
+<div class="title"><span>File operations</span><span class="btns"><i class="raised">_</i><i class="raised">×</i></span></div>
+<div style="padding:10px 10px 0;display:flex;flex-direction:column;gap:6px;flex:1">
+<div>Copying <b style="font-weight:600">docs</b> to <span class="mono">/media/usb/sumi-docs</span> — 41 of 112 files</div>
+<div class="pbar sunken" style="width:100%;height:14px;background:var(--paper);padding:2px"><i style="width:37%"></i></div>
+<div style="color:var(--ink-dim)">About 20 s left · 3 files already there: asked once, “Keep both” for all</div>
+<div style="color:var(--ink-dim)">Done: <span class="mono">notes/</span> → <span class="mono">~/archive</span> (same disk: instant, blocks shared)</div>
+</div><div style="flex:none;display:flex;gap:8px;justify-content:flex-end;padding:6px 4px 4px"><span class="btn raised">Pause</span><span class="btn raised">Cancel</span></div></div><div class="bar">
+<span class="bbtn start raised"><span class="sq"></span>Sumi</span>
+<span class="desks sunken"><span class="on has">1</span><span class="has">2</span><span class="">3</span><span class="">4</span></span>
+<span class="bbtn win-btn raised">Terminal — ~/src/sumi</span><span class="bbtn win-btn raised on">Files — /home/jeff/src/sumi</span><span class="bbtn win-btn raised">File operations</span>
+<span class="tray sunken" title="tray">
+<svg width="16" height="16" viewBox="0 0 16 16"><path d="M2 13h2v1H2zM6 10h2v4H6zM10 6h2v8h-2zM14 2h1v12h-1z" fill="#262624"/></svg>
+<svg width="16" height="16" viewBox="0 0 16 16"><rect x="2" y="4" width="11" height="8" fill="none" stroke="#262624"/><rect x="13" y="6" width="2" height="4" fill="#262624"/><rect x="4" y="6" width="6" height="4" fill="#262624"/></svg>
+</span>
+<span class="clock sunken">jeff · Sat 6 Dec · 14:02</span>
+</div>
+</div></body></html>
