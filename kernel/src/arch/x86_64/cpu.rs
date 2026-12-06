@@ -49,7 +49,7 @@ pub fn init_core(index: u32, apic_id: u32) -> bool {
             kwarn!(tag: "cpu", "SMEP {}, SMAP {}", on(smep), on(smap));
         }
     } else if percpu::get(0).is_some_and(|core0| core0.smap() != smap) {
-        kwarn!(tag: "cpu", "core {index}: SMAP {}, unlike core 0: left out", on(smap));
+        kwarn!(tag: "cpu", "APIC id {apic_id}: SMAP {}, unlike core 0", on(smap));
         return false;
     }
     true

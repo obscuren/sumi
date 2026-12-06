@@ -4,8 +4,13 @@
 //! # Start-up
 //!
 //! The bootloader parks every application processor (AP) and lists them in its MP response.
-//! [`start_aps`] numbers them densely from 1 (core 0 is the bootstrap core) and starts them
-//! one at a time at [`ap_entry`], each on a fresh guarded kernel stack. The entry sets
+//! [`start_aps`] starts them one at a time at [`ap_entry`], each on a fresh guarded kernel
+//! stack. Each start is an attempt with its own slot in the start-up records (`AP_STACKS`,
+//! `AP_STATES`, ...), and offers the AP the next free core index: core indices stay dense
+//! (core 0 is the bootstrap core, the APs that come up are 1, 2, ... with no gap), because an
+//! AP that fails gives its index to the next one. An AP that reports in late still finds its
+//! own slot, sees that core 0 gave up on it, and parks before it touches anything shared (it
+//! never registers, so its index cannot collide with the AP that took it over). The entry sets
 //! `EFER.NXE` (the kernel's page tables use the NX bit), loads the kernel's page tables and
 //! switches to that stack; then [`ap_main`] sets the core up in this order:
 //! 1. `cpu::init_core`: its GDT, TSS and guarded IST stacks, the shared IDT, CR4, its `PerCpu`
@@ -18,9 +23,10 @@
 //!    switches to its idle thread, which enables interrupts.
 //!
 //! Core 0 waits up to [`AP_START_TIMEOUT_NS`] for each to report in; one that does not is
-//! logged as failed and stays out for good, even if it reports in later (it then parks
-//! itself). Cores beyond `MAX_CPUS` are left parked in the bootloader. Each AP's boot stack is
-//! abandoned once it switches to its idle thread, and never freed.
+//! logged (by APIC id) as failed and stays out for good, even if it reports in later (it then
+//! parks itself). Once `MAX_CPUS` cores are up, or after [`MAX_AP_STARTS`] attempts, the rest
+//! are left parked in the bootloader. Each AP's boot stack is abandoned once it switches to its
+//! idle thread (or parks), and never freed.
 //!
 //! # IPIs
 //!
@@ -68,22 +74,37 @@ pub const AP_START_TIMEOUT_NS: u64 = 5_000_000_000;
 const CALL_TIMEOUT_NS: u64 = 10_000_000_000;
 /// How long a panic waits for the other cores to stop before it reports anyway.
 const HALT_TIMEOUT_NS: u64 = 1_000_000_000;
+/// The most APs core 0 tries to start (successful or not): the size of the start-up records.
+pub const MAX_AP_STARTS: usize = 2 * MAX_CPUS;
+
+/// Nanoseconds since `begin` (a `time::nanos_since_boot()` reading), 0 if the clock reads
+/// earlier: the thread may have moved to a core whose clock is slightly behind.
+fn since(begin: u64) -> u64 {
+    time::nanos_since_boot().saturating_sub(begin)
+}
 
 /// The number of cores that came up (1 until [`start_aps`] has run).
 static CORES: AtomicU32 = AtomicU32::new(1);
 
 /// The kernel's PML4, which an AP loads first. Written by core 0 before it starts any AP.
 static AP_CR3: AtomicU64 = AtomicU64::new(0);
-/// Each AP's boot stack top, by core index. Written by core 0 before it starts that AP.
-static AP_STACKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-/// `time::nanos_since_boot()` on core 0 when it started each AP, by core index.
-static AP_STARTED_AT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-/// Each AP's start-up state, by core index (see the constants below).
-static AP_STATES: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(NOT_STARTED) }; MAX_CPUS];
+// The start-up records, by slot (one per start attempt; the AP finds its slot in its
+// `MpInfo`'s `extra_argument`). Written by core 0 before it starts the AP of that slot.
+
+/// The AP's boot stack top.
+static AP_STACKS: [AtomicU64; MAX_AP_STARTS] = [const { AtomicU64::new(0) }; MAX_AP_STARTS];
+/// The core index offered to the AP (it becomes that core if it comes up in time).
+static AP_INDICES: [AtomicU32; MAX_AP_STARTS] = [const { AtomicU32::new(0) }; MAX_AP_STARTS];
+/// `time::nanos_since_boot()` on core 0 when it started the AP.
+static AP_STARTED_AT: [AtomicU64; MAX_AP_STARTS] = [const { AtomicU64::new(0) }; MAX_AP_STARTS];
+/// The AP's start-up state (see the constants below).
+static AP_STATES: [AtomicU8; MAX_AP_STARTS] = [const { AtomicU8::new(NOT_STARTED) }; MAX_AP_STARTS];
 
 const NOT_STARTED: u8 = 0;
 /// Core 0 started it and waits for it.
 const STARTING: u8 = 1;
+/// As [`STARTING`], but it is to leave itself out (ktest builds, [`TEST_FAIL_STARTS`]).
+const TEST_LEAVE_OUT: u8 = 6;
 /// It reported in in time, and is registering.
 const JOINING: u8 = 2;
 /// It is registered: it runs threads.
@@ -103,12 +124,6 @@ pub fn cores() -> u32 {
 #[derive(Clone, Copy)]
 struct CoreSet(u64);
 
-impl CoreSet {
-    fn insert(&mut self, index: u32) {
-        self.0 |= 1 << index;
-    }
-}
-
 impl fmt::Display for CoreSet {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let mut sep = "";
@@ -118,6 +133,23 @@ impl fmt::Display for CoreSet {
         }
         Ok(())
     }
+}
+
+/// The kernel command-line word that makes [`start_aps`] fail its first two starts (ktest
+/// builds): core 0 gives up on the first AP before it even starts it (as if it had timed out),
+/// and the second leaves itself out (as if its SMAP support differed). The next APs take the
+/// indices from 1 on.
+#[cfg(feature = "ktest")]
+pub const TEST_FAIL_STARTS: &str = "sumi.test_ap_fail";
+
+/// Whether this boot fails the first two starts on purpose ([`TEST_FAIL_STARTS`]).
+fn failing_starts() -> bool {
+    #[cfg(feature = "ktest")]
+    return boot::cmdline()
+        .split_whitespace()
+        .any(|w| w == TEST_FAIL_STARTS);
+    #[cfg(not(feature = "ktest"))]
+    false
 }
 
 /// Starts every other core the bootloader found (see the module docs) and installs the IPI
@@ -137,64 +169,138 @@ pub fn start_aps() {
         "smp: core 0 is not the bootstrap processor"
     );
     AP_CR3.store(vmm::kernel_pml4().as_u64(), Ordering::Relaxed);
-    let (mut up, mut failed, mut parked) = (CoreSet(0), CoreSet(0), 0);
-    let mut next = 1;
+    let fail_on_purpose = failing_starts();
+    let mut numbering = Numbering::new();
     for info in mp.cpus.iter().filter(|i| i.lapic_id != mp.bsp_lapic_id) {
-        if next as usize >= MAX_CPUS {
-            parked += 1;
+        let Some((slot, index)) = numbering.next_start() else {
+            numbering.park();
             continue;
-        }
-        if start(next, info) {
-            up.insert(next);
-        } else {
-            failed.insert(next);
-        }
-        next += 1;
+        };
+        let up = start(slot, index, info, fail_on_purpose && slot < 2);
+        numbering.started(up);
     }
+    let up = numbering.up();
     // Release: whoever reads the count (Acquire) finds those cores registered.
     CORES.store(1 + up.0.count_ones(), Ordering::Release);
     if up.0 != 0 {
         kok!(tag: "cpu", "cores {up} up");
-    } else if failed.0 == 0 {
+    } else if numbering.failed == 0 {
         kok!(tag: "cpu", "no other cores");
     }
-    if failed.0 != 0 {
-        kwarn!(tag: "cpu", "cores {failed} did not come up");
+    if numbering.failed != 0 {
+        kwarn!(tag: "cpu", "{} cores did not come up", numbering.failed);
     }
-    if parked != 0 {
-        kwarn!(tag: "cpu", "{parked} cores beyond {MAX_CPUS} left parked");
+    if numbering.parked != 0 {
+        kwarn!(tag: "cpu", "{} cores left parked", numbering.parked);
     }
 }
 
-/// Starts the AP the bootloader describes in `info` as core `index` and waits for it to come
-/// up. Returns whether it did.
-fn start(index: u32, info: &'static MpInfo) -> bool {
-    let i = index as usize;
+/// How [`start_aps`] numbers the APs: each start gets the next slot, and offers the next free
+/// core index, which only a start that succeeds uses up. So the cores that come up are
+/// numbered 1, 2, ... without a gap, whichever starts fail.
+struct Numbering {
+    /// Start attempts so far (the next slot).
+    starts: usize,
+    /// Cores up, core 0 included (the next index).
+    cores: u32,
+    failed: usize,
+    parked: usize,
+}
+
+impl Numbering {
+    fn new() -> Numbering {
+        Numbering {
+            starts: 0,
+            cores: 1,
+            failed: 0,
+            parked: 0,
+        }
+    }
+
+    /// The slot and core index of the next start, or `None` if `MAX_CPUS` cores are up or
+    /// every slot is used: the AP stays parked.
+    fn next_start(&self) -> Option<(usize, u32)> {
+        ((self.cores as usize) < MAX_CPUS && self.starts < MAX_AP_STARTS)
+            .then_some((self.starts, self.cores))
+    }
+
+    /// Records the outcome of the start [`Numbering::next_start`] gave.
+    fn started(&mut self, up: bool) {
+        self.starts += 1;
+        if up {
+            self.cores += 1;
+        } else {
+            self.failed += 1;
+        }
+    }
+
+    /// Records an AP left parked.
+    fn park(&mut self) {
+        self.parked += 1;
+    }
+
+    /// The APs' indices that came up: 1 up to the number of cores, without a gap.
+    fn up(&self) -> CoreSet {
+        // `cores` is 1 to `MAX_CPUS` (64): the low `cores` bits, but core 0's.
+        CoreSet(u64::MAX >> (64 - self.cores) & !1)
+    }
+}
+
+/// Starts the AP the bootloader describes in `info`, from start-up slot `slot`, as core
+/// `index`, and waits for it to come up. Returns whether it did. With `fail` (a ktest boot
+/// with [`TEST_FAIL_STARTS`]), slot 0 is given up on before it starts and slot 1 leaves itself
+/// out.
+fn start(slot: usize, index: u32, info: &'static MpInfo, fail: bool) -> bool {
+    let apic_id = info.lapic_id;
     let Some(stack) = kstack::alloc() else {
-        kwarn!(tag: "cpu", "core {index}: no memory for its boot stack");
+        kwarn!(tag: "cpu", "APIC id {apic_id}: no memory for a boot stack");
         return false;
     };
     // The AP runs on it until it switches to its idle thread, and a late AP may still start on
     // it: it is never freed (`KernelStack` has no destructor; dropping it leaks the stack).
-    AP_STACKS[i].store(stack.top().as_u64(), Ordering::Relaxed);
-    AP_STATES[i].store(STARTING, Ordering::Relaxed);
-    AP_STARTED_AT[i].store(time::nanos_since_boot(), Ordering::Relaxed);
+    AP_STACKS[slot].store(stack.top().as_u64(), Ordering::Relaxed);
+    AP_INDICES[slot].store(index, Ordering::Relaxed);
+    // On purpose: as if it had timed out before it reported in.
+    let given_up = fail && slot == 0;
+    AP_STATES[slot].store(
+        match (given_up, fail && slot == 1) {
+            (true, _) => FAILED,
+            (_, true) => TEST_LEAVE_OUT,
+            _ => STARTING,
+        },
+        Ordering::Relaxed,
+    );
+    AP_STARTED_AT[slot].store(time::nanos_since_boot(), Ordering::Relaxed);
     // SAFETY: `ap_entry` starts from the bootloader's AP state (see its docs); each AP is
     // started once, as the loop in `start_aps` visits it once. The stores above are ordered
     // before the start (its Release store).
-    unsafe { info.start(ap_entry, u64::from(index)) };
+    unsafe { info.start(ap_entry, slot as u64) };
     let begin = time::nanos_since_boot();
     loop {
         // Acquire: pairs with the AP's Release stores, so its `PerCpu` is registered once UP.
-        match AP_STATES[i].load(Ordering::Acquire) {
+        match AP_STATES[slot].load(Ordering::Acquire) {
             UP => return true,
-            LEFT_OUT => return false,
-            STARTING if time::nanos_since_boot() - begin >= AP_START_TIMEOUT_NS => {
-                // It may report in at this very moment: whoever moves it on from STARTING wins.
-                if AP_STATES[i]
-                    .compare_exchange(STARTING, FAILED, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
+            LEFT_OUT => {
+                kwarn!(tag: "cpu", "APIC id {apic_id}: left out");
+                return false;
+            }
+            FAILED => {
+                kwarn!(tag: "cpu", "APIC id {apic_id}: given up on (test)");
+                return false;
+            }
+            STARTING | TEST_LEAVE_OUT if since(begin) >= AP_START_TIMEOUT_NS => {
+                // It may report in at this very moment: whoever moves it on first wins.
+                let state = AP_STATES[slot].load(Ordering::Acquire);
+                if (state == STARTING || state == TEST_LEAVE_OUT)
+                    && AP_STATES[slot]
+                        .compare_exchange(state, FAILED, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
                 {
+                    kwarn!(
+                        tag: "cpu",
+                        "APIC id {apic_id}: did not report in within {} s",
+                        AP_START_TIMEOUT_NS / 1_000_000_000
+                    );
                     return false;
                 }
             }
@@ -204,11 +310,12 @@ fn start(index: u32, info: &'static MpInfo) -> bool {
     }
 }
 
-/// Where an AP starts: RDI points at its `MpInfo`, whose `extra_argument` is its core index;
+/// Where an AP starts: RDI points at its `MpInfo`, whose `extra_argument` is its slot;
 /// it runs on a small bootloader stack, in the bootloader's GDT and page tables, interrupts
 /// off. Sets `EFER.NXE` (the kernel's page tables use bit 63, reserved without it), loads the
 /// kernel's PML4 (which maps everything the bootloader's did, and the kernel's own windows),
-/// switches to the boot stack core 0 allocated for it and calls `ap_main(info, index)`.
+/// switches to the boot stack core 0 allocated for it and calls `ap_main(info, slot)` (with the
+/// direction flag clear, as the Rust ABI requires).
 #[unsafe(naked)]
 unsafe extern "C" fn ap_entry(info: *const MpInfo) -> ! {
     naked_asm!(
@@ -223,6 +330,7 @@ unsafe extern "C" fn ap_entry(info: *const MpInfo) -> ! {
         // A page-aligned top, so RSP is 16-byte aligned at the call.
         "mov rsp, [rax + rsi * 8]",
         "xor ebp, ebp",
+        "cld",
         "call {main}",
         "ud2",
         nxe = const 1 << 11,
@@ -233,29 +341,42 @@ unsafe extern "C" fn ap_entry(info: *const MpInfo) -> ! {
     )
 }
 
-/// The AP's set-up, on its boot stack (see the module docs). Never returns.
-extern "C" fn ap_main(info: *const MpInfo, index: u64) -> ! {
+/// The AP's set-up, on its boot stack, from start-up slot `slot` (see the module docs). Never
+/// returns.
+extern "C" fn ap_main(info: *const MpInfo, slot: u64) -> ! {
     // SAFETY: the bootloader passes this AP's own `MpInfo`, which lives for good.
     let apic_id = unsafe { (*info).lapic_id };
-    let index = index as u32;
-    let i = index as usize;
-    if !cpu::init_core(index, apic_id) {
+    let slot = slot as usize;
+    // Core 0 stored these before it started this AP (ordered by `MpInfo::start`).
+    let index = AP_INDICES[slot].load(Ordering::Relaxed);
+    let state = &AP_STATES[slot];
+    // Late (core 0 gave up on it, and may have offered its index to another AP): it parks
+    // before it sets anything up. (Checked again when it reports in.)
+    let first = state.load(Ordering::Acquire);
+    if first != STARTING && first != TEST_LEAVE_OUT {
+        park();
+    }
+    if !cpu::init_core(index, apic_id) || first == TEST_LEAVE_OUT {
         // Release: pairs with core 0's Acquire load (nothing to publish but the state).
-        let _ =
-            AP_STATES[i].compare_exchange(STARTING, LEFT_OUT, Ordering::Release, Ordering::Relaxed);
+        let _ = state.compare_exchange(first, LEFT_OUT, Ordering::Release, Ordering::Relaxed);
+        park();
+    }
+    if state.load(Ordering::Acquire) != STARTING {
+        // Core 0 gave up meanwhile: nothing shared is set up yet (its `PerCpu` is not
+        // registered).
         park();
     }
     sched::init_ap();
     apic::init_ap();
     let now = time::nanos_since_boot();
-    let started_at = AP_STARTED_AT[i].load(Ordering::Relaxed);
+    let started_at = AP_STARTED_AT[slot].load(Ordering::Relaxed);
     if now < started_at {
         kwarn!(
             tag: "cpu",
             "core {index}: its clock reads {now} ns, before the {started_at} ns core 0 started it at"
         );
     }
-    if AP_STATES[i]
+    if state
         .compare_exchange(STARTING, JOINING, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
@@ -264,7 +385,7 @@ extern "C" fn ap_main(info: *const MpInfo, index: u64) -> ! {
     }
     percpu::register();
     // Release: core 0 (Acquire) finds this core registered once it sees UP.
-    AP_STATES[i].store(UP, Ordering::Release);
+    state.store(UP, Ordering::Release);
     sched::run_ap()
 }
 
@@ -327,11 +448,17 @@ pub fn call_on(cpu: u32, f: fn(usize) -> usize, arg: usize) -> usize {
     let mailbox = &MAILBOXES[cpu as usize];
     // Callers aimed at one core take turns. A caller holding the mailbox may be preempted,
     // so this waits with interrupts on, like a `SpinLock`.
+    let begin = time::nanos_since_boot();
     while mailbox
         .claimed
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
+        assert!(
+            since(begin) < CALL_TIMEOUT_NS,
+            "smp::call_on: core {cpu}'s mailbox stayed busy for {} s",
+            CALL_TIMEOUT_NS / 1_000_000_000
+        );
         core::hint::spin_loop();
     }
     mailbox.arg.store(arg, Ordering::Relaxed);
@@ -345,7 +472,7 @@ pub fn call_on(cpu: u32, f: fn(usize) -> usize, arg: usize) -> usize {
     // Acquire: pairs with the handler's Release, so `result` is the call's.
     while !mailbox.done.load(Ordering::Acquire) {
         assert!(
-            time::nanos_since_boot() - begin < CALL_TIMEOUT_NS,
+            since(begin) < CALL_TIMEOUT_NS,
             "smp::call_on: core {cpu} did not run the call within {} s",
             CALL_TIMEOUT_NS / 1_000_000_000
         );
@@ -426,9 +553,7 @@ pub fn stop_other_cores() -> (u64, u64) {
         }
     });
     let begin = time::nanos_since_boot();
-    while HALTED.load(Ordering::SeqCst) & others != others
-        && time::nanos_since_boot() - begin < HALT_TIMEOUT_NS
-    {
+    while HALTED.load(Ordering::SeqCst) & others != others && since(begin) < HALT_TIMEOUT_NS {
         core::hint::spin_loop();
     }
     let halted = HALTED.load(Ordering::SeqCst) & others;
@@ -508,7 +633,7 @@ mod tests {
         assert_eq!(cores(), 4);
         let before: [usize; 4] = core::array::from_fn(|c| call_on(c as u32, ticks_here, 0));
         let start = time::nanos_since_boot();
-        while time::nanos_since_boot() - start < 100_000_000 {
+        while since(start) < 100_000_000 {
             core::hint::spin_loop();
         }
         for c in 1..4 {
@@ -530,7 +655,7 @@ mod tests {
         for c in (0..4).filter(|&c| c != me) {
             while count(c) == before[c] {
                 assert!(
-                    time::nanos_since_boot() - start < 5_000_000_000,
+                    since(start) < 5_000_000_000,
                     "core {c} took no reschedule IPI"
                 );
                 core::hint::spin_loop();
@@ -543,7 +668,7 @@ mod tests {
         apic::send_ipi(one.apic_id(), VECTOR_RESCHEDULE);
         while count(2) == before {
             assert!(
-                time::nanos_since_boot() - start < 5_000_000_000,
+                since(start) < 5_000_000_000,
                 "core 2 took no reschedule IPI"
             );
             core::hint::spin_loop();
@@ -574,13 +699,88 @@ mod tests {
         let start = time::nanos_since_boot();
         while !matches!(sched::thread_state(id), Some(sched::ThreadState::Exited(_))) {
             assert!(
-                time::nanos_since_boot() - start < 10_000_000_000,
+                since(start) < 10_000_000_000,
                 "the thread spawned on core 1 did not finish"
             );
             sched::sleep(1_000_000);
         }
         assert_eq!(sched::join(id), ExitStatus::Exited(0));
         assert_eq!(RAN_ON.load(Ordering::SeqCst), 1);
+    });
+
+    /// Whether this boot fails the first two AP starts on purpose.
+    fn failing() -> bool {
+        crate::boot::cmdline()
+            .split_whitespace()
+            .any(|w| w == TEST_FAIL_STARTS)
+    }
+
+    // Run in every boot, and in a boot of its own with `sumi.test_ap_fail` (xtask), where the
+    // first AP is given up on (it starts late and must stay out) and the second leaves itself
+    // out: the third comes up, as core 1.
+    ktest!(core_indices_stay_dense, {
+        let expected = if failing() { 2 } else { 4 };
+        assert_eq!(cores(), expected, "QEMU runs -smp 4");
+        let mut apic_ids = [u32::MAX; MAX_CPUS];
+        for c in 0..cores() {
+            let cpu = percpu::get(c).unwrap_or_else(|| panic!("core {c} is not up"));
+            assert_eq!(cpu.index(), c);
+            assert!(!apic_ids.contains(&cpu.apic_id()), "APIC id listed twice");
+            apic_ids[c as usize] = cpu.apic_id();
+            assert_eq!(call_on(c, whoami, 0), c as usize, "call_on({c})");
+        }
+        for c in cores()..MAX_CPUS as u32 {
+            assert!(percpu::get(c).is_none(), "core {c} is up past cores()");
+        }
+        if failing() {
+            let mp = crate::boot::mp().expect("an MP response");
+            let aps: alloc::vec::Vec<u32> = mp
+                .cpus
+                .iter()
+                .map(|i| i.lapic_id)
+                .filter(|&id| id != mp.bsp_lapic_id)
+                .collect();
+            let states = |slot: usize| AP_STATES[slot].load(Ordering::SeqCst);
+            assert_eq!(aps.len(), 3);
+            assert_eq!([states(0), states(1), states(2)], [FAILED, LEFT_OUT, UP]);
+            // Index 1 was offered to each in turn; the third took it.
+            let indices: [u32; 3] = core::array::from_fn(|s| AP_INDICES[s].load(Ordering::SeqCst));
+            assert_eq!(indices, [1, 1, 1]);
+            // Neither failed AP is registered; the third is core 1.
+            assert!(!apic_ids.contains(&aps[0]) && !apic_ids.contains(&aps[1]));
+            assert_eq!(apic_ids[1], aps[2]);
+        }
+    });
+
+    ktest!(numbering_skips_no_index, {
+        let mut n = Numbering::new();
+        let mut offered = alloc::vec::Vec::new();
+        for up in [false, true, false, false, true, true] {
+            let (slot, index) = n.next_start().expect("room");
+            offered.push((slot, index));
+            n.started(up);
+        }
+        assert_eq!(
+            offered,
+            [(0, 1), (1, 1), (2, 2), (3, 2), (4, 2), (5, 3)],
+            "(slot, index) of each start"
+        );
+        assert_eq!(alloc::format!("{}", n.up()), "1 2 3");
+        assert_eq!(n.failed, 3);
+        // MAX_CPUS cores up: the rest stay parked.
+        let mut full = Numbering::new();
+        while full.next_start().is_some() {
+            full.started(true);
+        }
+        assert_eq!(full.cores as usize, MAX_CPUS);
+        assert_eq!(full.up().0, !1, "cores 1 to 63");
+        // Every slot used up by failures: the rest stay parked too.
+        let mut failing = Numbering::new();
+        while failing.next_start().is_some() {
+            failing.started(false);
+        }
+        assert_eq!(failing.starts, MAX_AP_STARTS);
+        assert_eq!(failing.up().0, 0);
     });
 
     ktest!(smp1_smoke, {
@@ -620,7 +820,7 @@ mod tests {
         SPAMMING.store(true, Ordering::SeqCst);
         let start = time::nanos_since_boot();
         let mut i = 0usize;
-        while time::nanos_since_boot() - start < 5_000_000_000 {
+        while since(start) < 5_000_000_000 {
             kinfo!(tag: "spam", "core 2 writes line {i}");
             i += 1;
         }
@@ -641,7 +841,7 @@ mod tests {
         let start = time::nanos_since_boot();
         while !SPAMMING.load(Ordering::SeqCst) {
             assert!(
-                time::nanos_since_boot() - start < 10_000_000_000,
+                since(start) < 10_000_000_000,
                 "core 2 never started writing"
             );
             sched::sleep(1_000_000);

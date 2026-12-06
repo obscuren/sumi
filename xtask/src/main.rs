@@ -158,10 +158,20 @@ const SIP_OFF_WARNING: &str = "system integrity protection is off";
 /// The test run alone in a boot on a single core, so the single-core path keeps working.
 const SMP1_TEST: &str = "sumi_kernel::arch::x86_64::smp::tests::smp1_smoke";
 
+/// The test run alone in a boot whose first two AP starts fail on purpose ([`AP_FAIL_FLAG`]):
+/// the cores that come up still have dense indices.
+const AP_FAIL_TEST: &str = "sumi_kernel::arch::x86_64::smp::tests::core_indices_stay_dense";
+
+/// The kernel command-line word that fails the first two AP starts (ktest builds).
+const AP_FAIL_FLAG: &str = "sumi.test_ap_fail";
+
+/// The kernel's warning for the AP it gave up on in that boot.
+const AP_FAIL_WARNING: &str = "given up on (test)";
+
 /// Host tests (default members only, never `--workspace`), kernel clippy (warnings are errors),
 /// then the in-kernel tests: one boot for all normal tests, one boot per `should_panic` test,
-/// one boot with SIP off for [`SIP_OFF_TEST`], and one single-core boot for [`SMP1_TEST`]. All
-/// but the last run on [`qemu::CORES`] cores.
+/// one boot with SIP off for [`SIP_OFF_TEST`], one with failed AP starts for [`AP_FAIL_TEST`],
+/// and one single-core boot for [`SMP1_TEST`]. All but the last run on [`qemu::CORES`] cores.
 fn test(root: &Path) -> Result<ExitCode, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let host = std::process::Command::new(&cargo)
@@ -219,6 +229,15 @@ fn test(root: &Path) -> Result<ExitCode, String> {
         .inspect_err(|e| eprintln!("xtask: SIP-off boot: {e}"))
         .is_ok();
     ok &= sip_off.success && sip_off_passed;
+    let ap_fail = boot_ktest(
+        root,
+        &format!("{AP_FAIL_FLAG} ktest={AP_FAIL_TEST}"),
+        qemu::CORES,
+    )?;
+    let ap_fail_passed = check_ap_fail_boot(&ap_fail.output)
+        .inspect_err(|e| eprintln!("xtask: failed-AP boot: {e}"))
+        .is_ok();
+    ok &= ap_fail.success && ap_fail_passed;
     let smp1 = boot_ktest(root, &format!("ktest={SMP1_TEST}"), 1)?;
     let smp1_passed = check_alone(&smp1.output, SMP1_TEST)
         .inspect_err(|e| eprintln!("xtask: -smp 1 boot: {e}"))
@@ -265,6 +284,15 @@ fn check_sip_off_boot(output: &str) -> Result<(), String> {
         return Err(format!("no `{SIP_OFF_WARNING}` warning"));
     }
     check_alone(output, SIP_OFF_TEST)
+}
+
+/// Checks the output of the failed-AP boot: the kernel gave up on an AP, and [`AP_FAIL_TEST`]
+/// ran alone and passed.
+fn check_ap_fail_boot(output: &str) -> Result<(), String> {
+    if !output.contains(AP_FAIL_WARNING) {
+        return Err(format!("no `{AP_FAIL_WARNING}` warning"));
+    }
+    check_alone(output, AP_FAIL_TEST)
 }
 
 /// Checks the output of a `ktest=<name>` boot of a normal test: `name` ran alone and passed.
@@ -354,6 +382,17 @@ mod tests {
         );
         let failed = format!("test {SMP1_TEST} ... FAILED\n");
         assert!(check_alone(&failed, SMP1_TEST).is_err());
+    }
+
+    #[test]
+    fn ap_fail_boot_needs_warning_and_ok_line() {
+        let ok_line = format!("test {AP_FAIL_TEST} ... ok");
+        let good = format!("cpu  APIC id 1: {AP_FAIL_WARNING}\n{ok_line}\nktest: 1 passed\n");
+        assert_eq!(check_ap_fail_boot(&good), Ok(()));
+        let no_warning = format!("{ok_line}\nktest: 1 passed\n");
+        assert!(check_ap_fail_boot(&no_warning).is_err());
+        let failed = format!("{AP_FAIL_WARNING}\ntest {AP_FAIL_TEST} ... FAILED\n");
+        assert!(check_ap_fail_boot(&failed).is_err());
     }
 
     #[test]
