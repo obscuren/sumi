@@ -33,14 +33,23 @@ fn span(regions: &[Region]) -> Option<(u64, u64)> {
         .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
 }
 
-/// Number of `u64` words the bitmap for `regions` needs.
-pub fn bitmap_words_needed(regions: &[Region]) -> usize {
+/// Words per bit-plane (one bit per frame in the span).
+fn plane_words(regions: &[Region]) -> usize {
     span(regions).map_or(0, |(lo, hi)| (hi - lo).div_ceil(64) as usize)
 }
 
-/// Tracks free frames in `[lowest, highest)`. Bit set = frame used.
+/// Number of `u64` words the storage for `regions` needs: a "used" plane followed by a
+/// "managed" plane (frames that lie inside a usable region), so holes can never be freed.
+pub fn bitmap_words_needed(regions: &[Region]) -> usize {
+    2 * plane_words(regions)
+}
+
+/// Tracks free frames in `[lowest, highest)`. Used plane: bit set = frame used (holes are
+/// permanently used). Managed plane: bit set = frame belongs to a usable region.
 pub struct FrameAllocator<'a> {
     bitmap: &'a mut [u64],
+    /// Words per plane; the managed plane starts at this offset.
+    plane: usize,
     base: u64,
     frames: u64,
     free: usize,
@@ -56,9 +65,12 @@ impl<'a> FrameAllocator<'a> {
             bitmap.len() >= bitmap_words_needed(regions),
             "pmm bitmap too small"
         );
-        bitmap.fill(u64::MAX);
+        let plane = plane_words(regions);
+        bitmap[..plane].fill(u64::MAX);
+        bitmap[plane..2 * plane].fill(0);
         let mut a = Self {
             bitmap,
+            plane,
             base,
             frames,
             free: 0,
@@ -68,6 +80,7 @@ impl<'a> FrameAllocator<'a> {
             for f in first..last {
                 let i = f - base;
                 let (w, b) = ((i / 64) as usize, i % 64);
+                a.bitmap[plane + w] |= 1 << b;
                 if a.bitmap[w] & (1 << b) != 0 {
                     a.bitmap[w] &= !(1 << b);
                     a.free += 1;
@@ -124,6 +137,9 @@ impl<'a> FrameAllocator<'a> {
         }
         let i = f - self.base;
         let (w, b) = ((i / 64) as usize, i % 64);
+        if self.bitmap[self.plane + w] & (1 << b) == 0 {
+            return Err(FreeError::NotManaged);
+        }
         if self.bitmap[w] & (1 << b) == 0 {
             return Err(FreeError::NotAllocated);
         }
@@ -229,6 +245,19 @@ mod tests {
         assert_eq!(a.free(0x1000), Err(FreeError::NotManaged));
         assert_eq!(a.free(0x90000), Err(FreeError::NotManaged));
         assert_eq!(a.free(0x10800), Err(FreeError::NotAligned));
+    }
+
+    #[test]
+    fn free_hole_is_error() {
+        let regions = [r(0x1000, 0x2000), r(0x8000, 0x2000)];
+        let (mut bm, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        assert_eq!(a.free(0x4000), Err(FreeError::NotManaged));
+        a.reserve(0x4000, 0x1000); // reserve never frees a hole either
+        assert_eq!(a.free_frames(), 4);
+        let all = drain(&mut a);
+        assert_eq!(all, [0x1000, 0x2000, 0x8000, 0x9000]);
+        assert!(all.iter().all(|f| !(0x3000..0x8000).contains(f)));
     }
 
     #[test]
