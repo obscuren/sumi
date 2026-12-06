@@ -4,6 +4,18 @@
 //! it pushes a dummy error code where the CPU pushes none, then the vector number — and jumps to
 //! `sumi_trap_common`, which saves the 15 general-purpose registers so that the stack holds a
 //! [`TrapFrame`], calls [`trap_dispatch`], restores the registers and returns with `iretq`.
+//!
+//! # GS base
+//!
+//! In the kernel, `IA32_GS_BASE` points at the CPU's `PerCpu`; in ring 3 it holds the user
+//! value and the `PerCpu` pointer waits in `IA32_KERNEL_GS_BASE`. So a trap from ring 3 (saved
+//! `CS & 3 != 0`) runs `swapgs` on entry and again just before its `iretq`; a trap from ring 0
+//! does neither. (An NMI or #MC that lands in the few kernel instructions between a `swapgs`
+//! and the ring change sees the user GS base; both are fatal and their handlers never touch
+//! per-CPU data.)
+//!
+//! Every trap also clears `RFLAGS.AC` before running Rust: ring 3 can set AC, and a kernel
+//! running with AC set would have SMAP switched off. `iretq` restores the interrupted value.
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -79,6 +91,12 @@ core::arch::global_asm!(
     ".endr",
     "",
     "sumi_trap_common:",
+    // From ring 3 (saved CS at 24(%rsp), above vector, error code and RIP)? Switch to the
+    // kernel GS base.
+    "    testb $3, 24(%rsp)",
+    "    jz 2f",
+    "    swapgs",
+    "2:",
     "    pushq %rax",
     "    pushq %rbx",
     "    pushq %rcx",
@@ -95,6 +113,9 @@ core::arch::global_asm!(
     "    pushq %r14",
     "    pushq %r15",
     "    cld",
+    "    pushfq",
+    "    andq $-0x40001, (%rsp)", // clear RFLAGS.AC (bit 18)
+    "    popfq",
     "    movq %rsp, %rdi",
     "    movq %rsp, %rbx",
     "    andq $-16, %rsp",
@@ -116,6 +137,11 @@ core::arch::global_asm!(
     "    popq %rbx",
     "    popq %rax",
     "    addq $16, %rsp", // drop vector and error code
+    // Returning to ring 3 (saved CS at 8(%rsp), above RIP)? Restore the user GS base.
+    "    testb $3, 8(%rsp)",
+    "    jz 3f",
+    "    swapgs",
+    "3:",
     "    iretq",
     ".popsection",
     dispatch = sym trap_dispatch,
@@ -134,9 +160,11 @@ pub fn stub_address(vector: u8) -> u64 {
     unsafe { TRAP_STUBS[usize::from(vector)] }
 }
 
+pub const NMI: u64 = 2;
 pub const BREAKPOINT: u64 = 3;
 pub const DOUBLE_FAULT: u64 = 8;
 pub const PAGE_FAULT: u64 = 14;
+pub const MACHINE_CHECK: u64 = 18;
 
 /// Mnemonic and name of each architecturally defined exception (Intel SDM Vol. 3A, Table 6-1;
 /// 28–30 are AMD-defined).

@@ -2,6 +2,7 @@
 
 mod image;
 mod qemu;
+mod user;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

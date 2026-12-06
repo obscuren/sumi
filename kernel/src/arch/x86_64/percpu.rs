@@ -4,9 +4,10 @@
 //! first field points at itself, so `mov reg, gs:[0]` yields its address. Only the bootstrap CPU
 //! exists in this plan (SMP is phase 5).
 //!
-//! The syscall entry (Task 12) uses `swapgs` and addresses the first three fields by fixed
-//! offset (`gs:[8]`, `gs:[16]`); the `const` asserts below pin them. Until then the kernel never
-//! executes `swapgs` and never reloads the GS selector (that would reset the base).
+//! The syscall entry runs `swapgs` and addresses fields by fixed offset (`gs:[8]`, `gs:[16]`);
+//! the `const` asserts below pin them. The trap path and the first entry into ring 3 swap the
+//! GS base too (see `trap.rs`). The kernel never reloads the GS selector (that would reset the
+//! base).
 
 use alloc::boxed::Box;
 use core::mem::offset_of;
@@ -25,7 +26,7 @@ pub struct PerCpu {
     /// Top of the running thread's kernel stack (`gs:[8]`): the syscall entry switches to it.
     kernel_rsp: AtomicU64,
     /// The syscall entry parks the user stack pointer here (`gs:[16]`).
-    #[allow(dead_code)] // written by the syscall entry (Task 12)
+    #[allow(dead_code)] // only touched by the syscall entry's assembly
     user_rsp_scratch: AtomicU64,
     #[allow(dead_code)] // read by SMP code (phase 5)
     cpu_id: u32,
@@ -35,11 +36,16 @@ pub struct PerCpu {
     pub run_queue: IrqSpinLock<RunQueue>,
 }
 
-// Fixed by the syscall entry's `gs:[..]` operands (Task 12). The atomics have the in-memory
+/// `gs:` offset of the running thread's kernel stack top (used by the syscall entry).
+pub const KERNEL_RSP_OFFSET: usize = 8;
+/// `gs:` offset of the syscall entry's user stack pointer scratch slot.
+pub const USER_RSP_SCRATCH_OFFSET: usize = 16;
+
+// Fixed by the syscall entry's `gs:[..]` operands. The atomics have the in-memory
 // representation of `u64`.
 const _: () = assert!(offset_of!(PerCpu, self_ptr) == 0);
-const _: () = assert!(offset_of!(PerCpu, kernel_rsp) == 8);
-const _: () = assert!(offset_of!(PerCpu, user_rsp_scratch) == 16);
+const _: () = assert!(offset_of!(PerCpu, kernel_rsp) == KERNEL_RSP_OFFSET);
+const _: () = assert!(offset_of!(PerCpu, user_rsp_scratch) == USER_RSP_SCRATCH_OFFSET);
 
 impl PerCpu {
     /// Records the top of the running thread's kernel stack (the scheduler, on every switch).

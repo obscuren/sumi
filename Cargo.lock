@@ -69,6 +69,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "init"
+version = "0.1.0"
+dependencies = [
+ "sumi-rt",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -123,6 +130,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-abi"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-elf"
 version = "0.1.0"
 
@@ -148,6 +159,8 @@ version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "spin",
+ "sumi-abi",
+ "sumi-elf",
  "sumi-fbcon",
  "sumi-pmm",
  "sumi-style",
@@ -157,6 +170,13 @@ dependencies = [
 [[package]]
 name = "sumi-pmm"
 version = "0.1.0"
+
+[[package]]
+name = "sumi-rt"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+]
 
 [[package]]
 name = "sumi-style"

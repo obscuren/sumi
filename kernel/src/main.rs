@@ -14,8 +14,9 @@ mod qemu;
 mod sched;
 mod sync;
 mod time;
+mod user;
 
-use arch::x86_64::{apic, gdt, idt, percpu, serial};
+use arch::x86_64::{apic, gdt, idt, percpu, serial, syscall};
 use klog::kinfo;
 
 /// Kernel entry point, called by Limine on the bootstrap CPU.
@@ -46,7 +47,10 @@ pub extern "C" fn kmain() -> ! {
     mm::pmm::init();
     mm::vmm::init();
     mm::heap::init();
+    gdt::init_ist_stacks();
+    kinfo!(tag: "cpu", "NMI and #MC on guarded IST stacks");
     percpu::init_bsp();
+    syscall::init();
     apic::init();
     x86_64::instructions::interrupts::enable();
     kinfo!(tag: "apic", "timer {} Hz", apic::TIMER_HZ);
@@ -58,4 +62,11 @@ pub extern "C" fn kmain() -> ! {
 fn kmain_thread() {
     #[cfg(feature = "ktest")]
     ktest::run(boot::cmdline());
+    #[cfg(not(feature = "ktest"))]
+    {
+        let init = user::loader::spawn_user(user::INIT_ELF, "init")
+            .unwrap_or_else(|e| panic!("init: cannot load: {e:?}"));
+        let code = sched::join(init);
+        kinfo!(tag: "kmain", "init: exited with {code}");
+    }
 }

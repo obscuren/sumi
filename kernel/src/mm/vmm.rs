@@ -2,6 +2,10 @@
 //!
 //! Every address space shares the kernel half: `init` pre-allocates all 256 upper-half PML4
 //! entries, so later kernel mappings land in tables that every address space already points at.
+//!
+//! A user address space owns its lower half: the page tables there and every frame mapped
+//! there are freed when it is dropped. The shared kernel half is never touched by a user
+//! address space (`map` refuses addresses at or above `USER_TOP`).
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,6 +16,8 @@ use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
 };
 use x86_64::{PhysAddr, VirtAddr};
+
+use sumi_elf::USER_TOP;
 
 use crate::boot;
 use crate::klog::kinfo;
@@ -35,11 +41,17 @@ pub enum MapError {
     OutOfFrames,
     /// A huge page covers the address, so it cannot be mapped at 4 KiB granularity.
     HugePage,
+    /// A user address space was asked to map an address at or above `USER_TOP` (the shared
+    /// kernel half).
+    NotUserAddress,
 }
 
 /// One virtual address space, identified by its PML4 frame.
 pub struct AddressSpace {
     pml4: PhysFrame,
+    /// A user address space (from [`AddressSpace::new_user`]): maps only below `USER_TOP` and
+    /// frees its lower half on drop. The kernel address space is never dropped.
+    user: bool,
 }
 
 /// Hands out page-table frames from the physical frame allocator.
@@ -53,6 +65,8 @@ unsafe impl FrameAllocator<Size4KiB> for PmmFrames {
 }
 
 static KERNEL: spin::Once<IrqSpinLock<AddressSpace>> = spin::Once::new();
+/// The kernel PML4's physical address, readable without the [`KERNEL`] lock (it never changes).
+static KERNEL_PML4: AtomicU64 = AtomicU64::new(0);
 static MMIO_NEXT: AtomicU64 = AtomicU64::new(MMIO_BASE);
 
 /// Pointer to the page table held in physical frame `phys`, through the HHDM.
@@ -96,8 +110,9 @@ pub fn init() {
             );
         }
     }
-    let space = AddressSpace { pml4 };
+    let space = AddressSpace { pml4, user: false };
     space.activate();
+    KERNEL_PML4.store(pml4.start_address().as_u64(), Ordering::Relaxed);
     KERNEL.call_once(|| IrqSpinLock::new(space));
     kinfo!(tag: "vmm", "kernel address space ready");
 }
@@ -107,9 +122,24 @@ pub fn kernel() -> &'static IrqSpinLock<AddressSpace> {
     KERNEL.get().expect("vmm: used before init")
 }
 
+/// Makes `space` — or, for `None`, the kernel address space — the active one, unless it already
+/// is. The scheduler calls this on every switch, so a kernel thread never keeps a user address
+/// space (that may be freed later) in CR3.
+pub fn switch_to(space: Option<&AddressSpace>) {
+    let target = match space {
+        Some(s) => s.pml4,
+        None => PhysFrame::containing_address(PhysAddr::new(KERNEL_PML4.load(Ordering::Relaxed))),
+    };
+    if Cr3::read().0 != target {
+        // SAFETY: `target` is a live PML4 (the kernel's, or one owned by `space`, which the
+        // caller keeps alive while it is active); every PML4 shares the kernel half, so the
+        // running code and data stay mapped.
+        unsafe { Cr3::write(target, Cr3Flags::empty()) };
+    }
+}
+
 impl AddressSpace {
     /// A fresh user address space: empty lower half, kernel half shared with the kernel.
-    #[allow(dead_code)] // first used by user processes (Task 12)
     pub fn new_user() -> AddressSpace {
         let pml4 = alloc_table();
         let kernel = kernel().lock();
@@ -124,7 +154,7 @@ impl AddressSpace {
         for i in 256..512 {
             new[i] = k[i].clone();
         }
-        AddressSpace { pml4 }
+        AddressSpace { pml4, user: true }
     }
 
     fn mapper(&mut self) -> OffsetPageTable<'_> {
@@ -141,12 +171,19 @@ impl AddressSpace {
 
     /// Maps the 4 KiB page at `virt` to the frame at `phys`. Intermediate tables are created as
     /// needed and become user accessible when `flags` contains `USER_ACCESSIBLE`.
+    ///
+    /// In a user address space `virt` must lie below `USER_TOP`, and the frame becomes owned by
+    /// the address space (freed when it is dropped). Panics if `virt` or `phys` is not page
+    /// aligned: never pass an unchecked user-supplied address.
     pub fn map(
         &mut self,
         virt: VirtAddr,
         phys: PhysAddr,
         flags: PageTableFlags,
     ) -> Result<(), MapError> {
+        if self.user && virt.as_u64() >= USER_TOP {
+            return Err(MapError::NotUserAddress);
+        }
         let page = Page::<Size4KiB>::from_start_address(virt).expect("vmm: unaligned virt");
         let frame = PhysFrame::from_start_address(phys).expect("vmm: unaligned phys");
         let parent = PageTableFlags::PRESENT
@@ -187,7 +224,6 @@ impl AddressSpace {
     }
 
     /// The physical address `virt` maps to, with the flags of the leaf entry.
-    #[allow(dead_code)] // first non-test use: user-pointer validation (Task 12)
     pub fn translate(&self, virt: VirtAddr) -> Option<(PhysAddr, PageTableFlags)> {
         let indices = [
             virt.p4_index(),
@@ -231,10 +267,51 @@ impl AddressSpace {
         unsafe { Cr3::write(self.pml4, Cr3Flags::empty()) };
     }
 
+    /// Whether this address space is the one in CR3.
+    pub fn is_active(&self) -> bool {
+        Cr3::read().0 == self.pml4
+    }
+
     #[cfg(feature = "ktest")]
     fn table(&self) -> &PageTable {
         // SAFETY: the PML4 is mapped by the HHDM; tests only read it while no mapping changes.
         unsafe { &*table_ptr(self.pml4.start_address()) }
+    }
+}
+
+impl Drop for AddressSpace {
+    /// Frees the lower half — every mapped frame and every page table below `USER_TOP` — and
+    /// the PML4. The shared kernel half (PML4 entries 256–511) is left alone.
+    fn drop(&mut self) {
+        assert!(self.user, "vmm: the kernel address space is never dropped");
+        assert!(!self.is_active(), "vmm: dropping the active address space");
+        let pml4 = self.pml4.start_address();
+        free_lower_tables(pml4, 4, 0..256);
+        pmm::free_frame(pml4);
+    }
+}
+
+/// Frees what the entries `range` of the level-`level` table at `table` point to: for level 1
+/// the mapped frames, otherwise the lower-level tables and (recursively) everything below them.
+fn free_lower_tables(table: PhysAddr, level: u8, range: core::ops::Range<usize>) {
+    for i in range {
+        // SAFETY: `table` is a page table owned by an address space being dropped, so nothing
+        // else uses it; the HHDM maps it. The entry is copied out, no reference is kept.
+        let (flags, next) = unsafe {
+            let table = &*table_ptr(table);
+            (table[i].flags(), table[i].addr())
+        };
+        if !flags.contains(PageTableFlags::PRESENT) {
+            continue;
+        }
+        assert!(
+            level == 1 || !flags.contains(PageTableFlags::HUGE_PAGE),
+            "vmm: huge page in a user address space"
+        );
+        if level > 1 {
+            free_lower_tables(next, level - 1, 0..512);
+        }
+        pmm::free_frame(next);
     }
 }
 
@@ -304,6 +381,27 @@ mod tests {
         // The range straddles a page boundary, so the next page is mapped too.
         let (pa2, _) = k.translate(va + 0x1000u64).expect("second page mapped");
         assert_eq!(pa2, PhysAddr::new(0xFED0_1123));
+    });
+
+    ktest!(user_space_maps_only_below_user_top, {
+        let mut user = AddressSpace::new_user();
+        let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let frame = pmm::alloc_frame().expect("a frame");
+        // USER_TOP itself is not canonical; the kernel half starts at 0xFFFF_8000_0000_0000.
+        for va in [0xFFFF_8000_0000_0000, 0xFFFF_C000_0000_0000] {
+            assert_eq!(
+                user.map(VirtAddr::new(va), frame, flags),
+                Err(MapError::NotUserAddress)
+            );
+        }
+        // Below USER_TOP the frame is taken over (and freed with the address space).
+        user.map(VirtAddr::new(USER_TOP - 0x1000), frame, flags)
+            .expect("map below USER_TOP");
+        assert_eq!(
+            user.translate(VirtAddr::new(USER_TOP - 0x1000))
+                .map(|t| t.0),
+            Some(frame)
+        );
     });
 
     ktest!(user_space_shares_kernel_half, {

@@ -23,10 +23,13 @@ pub fn build(root: &Path, cmdline: &str, ktest: bool) -> Result<(), String> {
     if cmdline.contains(['\n', '\r']) {
         return Err("the kernel command line must not contain a newline".into());
     }
+    let init = crate::user::build(root)?;
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut build = Command::new(&cargo);
     build
         .current_dir(root)
+        // The kernel embeds the first userspace program (`include_bytes!`).
+        .env("SUMI_INIT_ELF", &init)
         .env(
             "RUSTFLAGS",
             "-C code-model=kernel -C relocation-model=static",

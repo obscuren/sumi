@@ -27,9 +27,7 @@ use x86_64::structures::tss::TaskStateSegment;
 
 pub const KERNEL_CS: SegmentSelector = SegmentSelector(0x08);
 pub const KERNEL_DS: SegmentSelector = SegmentSelector(0x10);
-#[allow(dead_code)] // used by syscall/sysret (Task 12)
 pub const USER_DS: SegmentSelector = SegmentSelector(0x18 | 3);
-#[allow(dead_code)] // used by syscall/sysret (Task 12)
 pub const USER_CS: SegmentSelector = SegmentSelector(0x20 | 3);
 pub const TSS_SEL: SegmentSelector = SegmentSelector(0x28);
 
@@ -39,6 +37,11 @@ pub const TSS_SEL: SegmentSelector = SegmentSelector(0x28);
 /// `EntryOptions::set_stack_index` takes the zero-based index, i.e. 0 for IST1; we write the
 /// gate ourselves in `idt.rs` and so use the hardware number.)
 pub const DOUBLE_FAULT_IST: u8 = 1;
+/// Hardware IST number of the NMI gate. An NMI can arrive anywhere, including in the syscall
+/// entry before it has left the user stack, so it always switches to a known-good stack.
+pub const NMI_IST: u8 = 2;
+/// Hardware IST number of the machine-check gate (same reasoning as [`NMI_IST`]).
+pub const MACHINE_CHECK_IST: u8 = 3;
 
 const DOUBLE_FAULT_STACK_SIZE: usize = 16 * 1024;
 
@@ -73,14 +76,7 @@ pub fn init() {
     assert!(!GDT.is_completed(), "gdt::init called twice");
     let gdt = GDT.call_once(|| {
         let stack_top = DOUBLE_FAULT_STACK.0.get() as u64 + DOUBLE_FAULT_STACK_SIZE as u64;
-        // SAFETY: the TSS is not loaded yet and this closure runs once, so nothing else accesses
-        // it. The IST array of the packed TSS is unaligned: write through a raw pointer with
-        // `write_unaligned`, never via a reference.
-        unsafe {
-            let ist = (&raw mut (*TSS.0.get()).interrupt_stack_table).cast::<VirtAddr>();
-            ist.add(usize::from(DOUBLE_FAULT_IST) - 1)
-                .write_unaligned(VirtAddr::new(stack_top));
-        }
+        set_ist(DOUBLE_FAULT_IST, VirtAddr::new(stack_top));
 
         let mut gdt = GlobalDescriptorTable::new();
         let kcs = gdt.append(Descriptor::kernel_code_segment());
@@ -113,6 +109,38 @@ pub fn init() {
     }
 }
 
+/// Writes `top` into the TSS slot of hardware IST number `ist` (1..=7).
+fn set_ist(ist: u8, top: VirtAddr) {
+    assert!((1..=7).contains(&ist));
+    // SAFETY: see `impl Sync for Tss`; the IST array of the packed TSS is unaligned, hence
+    // `write_unaligned` through a raw pointer.
+    unsafe {
+        let slots = (&raw mut (*TSS.0.get()).interrupt_stack_table).cast::<VirtAddr>();
+        slots.add(usize::from(ist) - 1).write_unaligned(top);
+    }
+}
+
+/// Gives the NMI and machine-check gates their own guarded stacks (IST2, IST3). Call once, as
+/// soon as kernel stacks can be allocated (after the heap); until then those IST slots are 0 and
+/// an NMI or #MC escalates to a double fault. The stacks are never freed.
+pub fn init_ist_stacks() {
+    for ist in [NMI_IST, MACHINE_CHECK_IST] {
+        assert!(ist_top(ist).is_null(), "gdt: IST{ist} already set");
+        set_ist(ist, crate::mm::kstack::alloc().top());
+    }
+}
+
+/// The stack top in the TSS slot of hardware IST number `ist` (1..=7).
+fn ist_top(ist: u8) -> VirtAddr {
+    // SAFETY: as in `set_ist`, but a read.
+    unsafe {
+        (&raw const (*TSS.0.get()).interrupt_stack_table)
+            .cast::<VirtAddr>()
+            .add(usize::from(ist) - 1)
+            .read_unaligned()
+    }
+}
+
 /// Sets `TSS.rsp0`, the stack the CPU switches to on an interrupt or exception from ring 3.
 pub fn set_kernel_stack(top: u64) {
     // SAFETY: see `impl Sync for Tss`; the field is unaligned (packed TSS), hence
@@ -135,6 +163,21 @@ mod tests {
         // SAFETY: `str` only reads the task register.
         unsafe { core::arch::asm!("str {0:x}", out(reg) tr, options(nomem, nostack)) };
         assert_eq!(tr, TSS_SEL.0);
+    });
+
+    ktest!(nmi_and_mc_stacks_are_guarded, {
+        let k = crate::mm::vmm::kernel();
+        let tops = [NMI_IST, MACHINE_CHECK_IST].map(ist_top);
+        assert_ne!(tops[0], tops[1]);
+        for top in tops {
+            assert!(!top.is_null(), "IST stack not set");
+            assert!(
+                k.lock().translate(top - 8u64).is_some(),
+                "stack top unmapped"
+            );
+            let guard = top - crate::mm::kstack::STACK_SIZE - 1u64;
+            assert!(k.lock().translate(guard).is_none(), "guard page mapped");
+        }
     });
 
     ktest!(set_kernel_stack_writes_rsp0, {

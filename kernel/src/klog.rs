@@ -34,11 +34,18 @@ impl Level {
 
 struct Sink {
     console: Option<TextConsole<'static>>,
+    /// While `capture` runs: every line logged, as `<tag> <message>\n`.
+    #[cfg(feature = "ktest")]
+    capture: Option<alloc::string::String>,
 }
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-static SINK: IrqSpinLock<Sink> = IrqSpinLock::new(Sink { console: None });
+static SINK: IrqSpinLock<Sink> = IrqSpinLock::new(Sink {
+    console: None,
+    #[cfg(feature = "ktest")]
+    capture: None,
+});
 
 /// Writes `[    1.234567] ` (seconds right-aligned to 5, microseconds to 6 digits).
 pub fn format_prefix(nanos: u64, out: &mut impl fmt::Write) -> fmt::Result {
@@ -141,6 +148,27 @@ pub fn log(level: Level, module: &str, args: fmt::Arguments) {
         let _ = con.write_fmt(args);
         let _ = con.write_str("\n");
     }
+
+    #[cfg(feature = "ktest")]
+    if let Some(buf) = sink.capture.as_mut() {
+        let _ = writeln!(buf, "{tag} {args}");
+    }
+}
+
+/// Runs `f` and returns every line logged meanwhile (by any thread), each as
+/// `<tag> <message>\n`, without timestamps or colors. Not reentrant.
+#[cfg(feature = "ktest")]
+pub fn capture<F: FnOnce()>(f: F) -> alloc::string::String {
+    {
+        let mut sink = SINK.lock();
+        assert!(sink.capture.is_none(), "klog::capture is not reentrant");
+        sink.capture = Some(alloc::string::String::new());
+    }
+    f();
+    SINK.lock()
+        .capture
+        .take()
+        .expect("klog: capture buffer vanished")
 }
 
 /// Prints a panic message on the framebuffer in `ERROR`. Never blocks: if the log lock is held
@@ -210,6 +238,14 @@ mod tests {
         format_prefix(nanos, &mut b).unwrap();
         b
     }
+
+    ktest!(capture_collects_lines, {
+        let out = capture(|| {
+            crate::klog::kinfo!(tag: "cap", "one {}", 1);
+            crate::klog::kwarn!(tag: "cap", "two");
+        });
+        assert_eq!(out, "cap one 1\ncap two\n");
+    });
 
     ktest!(prefix_formats_zero, {
         let b = prefix(0);

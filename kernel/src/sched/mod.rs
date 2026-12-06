@@ -21,6 +21,17 @@
 //! A new thread's first switch "returns" into `context`'s trampoline, which calls
 //! [`thread_start`].
 //!
+//! # Address spaces
+//!
+//! `schedule` activates the incoming thread's address space before switching: its process's
+//! for a user thread, the kernel's for a kernel thread (only when CR3 differs). So no thread
+//! ever runs on another process's page tables, and once a user thread has switched out for the
+//! last time no CPU's CR3 refers to its address space any more, which may then be freed.
+//!
+//! A user thread starts as a kernel thread whose entry, [`user_thread_start`], drops to ring 3.
+//! In ring 3 it is preempted by the timer like any other thread (through the trap path); in a
+//! system call it runs with interrupts disabled and switches only by yielding or exiting.
+//!
 //! After every switch the incoming thread runs [`finish_switch`] (at the end of `schedule`, or
 //! first thing in `thread_start`). If the outgoing thread was exiting, only then is it marked
 //! `Exited` and its joiner woken: from that point nothing runs on its stack any more, so the
@@ -35,17 +46,19 @@ mod thread;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use x86_64::instructions::interrupts;
 
 use crate::arch::x86_64::apic::TIMER_HZ;
 use crate::arch::x86_64::percpu::{self, PerCpu};
-use crate::arch::x86_64::{context, gdt};
+use crate::arch::x86_64::{context, gdt, syscall};
 use crate::klog::kinfo;
-use crate::mm::kstack;
+use crate::mm::{kstack, vmm};
 use crate::sync::IrqSpinLock;
 use crate::time;
+use crate::user::Process;
 use thread::Thread;
 pub use thread::{ThreadId, ThreadState};
 
@@ -154,7 +167,8 @@ pub fn init(main: fn()) -> ! {
 /// interrupts disabled). `entry` is the thread's `fn()`.
 extern "C" fn thread_start(entry: usize) -> ! {
     finish_switch();
-    // SAFETY: every `Thread::new` caller in this module passes a `fn()` cast to `usize`.
+    // SAFETY: every `Thread::new(.., thread_start, arg)` in this module passes a `fn()` cast
+    // to `usize` as `arg`.
     let entry = unsafe { core::mem::transmute::<usize, fn()>(entry) };
     interrupts::enable();
     entry();
@@ -232,6 +246,8 @@ fn schedule(why: Switch) {
         let n = thread_mut(&mut threads, next);
         n.state = ThreadState::Running;
         let (top, new_rsp) = (n.kstack_top(), n.saved_rsp);
+        // `next`'s process outlives this activation: it is only dropped when `next` is reaped.
+        vmm::switch_to(n.process.as_deref().map(|p| &p.space));
         cpu.current.store(next, Ordering::Relaxed);
         gdt::set_kernel_stack(top);
         cpu.set_kernel_rsp(top);
@@ -272,7 +288,7 @@ fn wake(threads: &mut BTreeMap<ThreadId, Box<Thread>>, cpu: &PerCpu, id: ThreadI
 
 /// Creates a kernel thread running `entry` and queues it on this CPU. Returning from `entry`
 /// is `exit(0)`. The thread stays in the table until someone [`join`]s it.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests; userspace from Task 12
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
 pub fn spawn_kernel(entry: fn(), name: &'static str) -> ThreadId {
     let t = Thread::new(name, thread_start, entry as usize);
     let id = t.id;
@@ -283,8 +299,45 @@ pub fn spawn_kernel(entry: fn(), name: &'static str) -> ThreadId {
     id
 }
 
+/// Where a new user thread enters ring 3.
+struct UserEntry {
+    rip: u64,
+    rsp: u64,
+}
+
+/// Creates a thread that runs in `process`, entering ring 3 at `rip` with stack pointer `rsp`,
+/// and queues it on this CPU. The thread stays in the table until someone [`join`]s it.
+pub fn spawn_user(process: Arc<Process>, rip: u64, rsp: u64) -> ThreadId {
+    let entry = Box::into_raw(Box::new(UserEntry { rip, rsp }));
+    let mut t = Thread::new(process.name, user_thread_start, entry as usize);
+    t.process = Some(process);
+    let id = t.id;
+    let cpu = percpu::current();
+    let mut threads = THREADS.lock();
+    threads.insert(id, t);
+    cpu.run_queue.lock().ready.push_back(id);
+    id
+}
+
+/// Entry of every user thread (interrupts disabled, its process's address space active).
+/// `entry` is the `Box<UserEntry>` leaked by [`spawn_user`].
+extern "C" fn user_thread_start(entry: usize) -> ! {
+    finish_switch();
+    // SAFETY: `spawn_user` passes a pointer from `Box::into_raw`, and this runs once per thread.
+    let UserEntry { rip, rsp } = *unsafe { Box::from_raw(entry as *mut UserEntry) };
+    // SAFETY: interrupts are disabled and the GS base is the kernel's (we are in the kernel,
+    // switched in by `schedule`), which also activated this thread's address space and set the
+    // kernel stack top in the TSS and per-CPU data. The loader chose `rip`/`rsp` in that space.
+    unsafe { syscall::enter_user(rip, rsp) }
+}
+
+/// The process of the running thread (`None` for a kernel thread).
+pub fn current_process() -> Option<Arc<Process>> {
+    let id = percpu::current().current_thread();
+    thread_mut(&mut THREADS.lock(), id).process.clone()
+}
+
 /// Gives the CPU to the next ready thread, if any; the caller goes to the back of the queue.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests; the yield syscall (Task 12)
 pub fn yield_now() {
     let _irq = IrqOff::new();
     schedule(Switch::Yield);
@@ -303,9 +356,8 @@ pub fn exit(code: i64) -> ! {
     unreachable!("an exited thread was switched back in")
 }
 
-/// Blocks until thread `id` has exited, reaps it (freeing its kernel stack) and returns its exit
-/// code. A thread can be joined once, by one thread.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests; userspace from Task 12
+/// Blocks until thread `id` has exited, reaps it (freeing its kernel stack and dropping its
+/// process reference) and returns its exit code. A thread can be joined once, by one thread.
 pub fn join(id: ThreadId) -> i64 {
     loop {
         let irq = IrqOff::new();
@@ -323,7 +375,8 @@ pub fn join(id: ThreadId) -> i64 {
             let reaped = threads.remove(&id).expect("join: thread vanished");
             drop(threads);
             drop(irq);
-            // It is off its stack for good (see `finish_switch`), so the stack can go.
+            // It is off its stack for good (see `finish_switch`), so the stack can go; and it
+            // was switched out, so no CR3 refers to its address space any more.
             kstack::free(reaped.into_kstack());
             return code;
         }
