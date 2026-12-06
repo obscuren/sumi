@@ -36,10 +36,13 @@ pub const SYS_CHANNEL_CREATE: u64 = 6;
 /// caller. On success the listed handles leave the caller's table. Errors: for `h`
 /// `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` for a limit passed; `Fault` for
 /// unreadable memory; for a listed handle `BadHandle`, `AccessDenied` (no
-/// [`rights::TRANSFER`]), or `Invalid` (`h` itself, or a handle listed twice); `PeerClosed` if
-/// the other end is closed; `ShouldWait` if [`CHANNEL_QUEUE_MAX`] messages are already queued;
+/// [`rights::TRANSFER`]), or `Invalid` (`h` itself, a handle listed twice, or a channel end
+/// that would end up queued inside itself: the receiving end, or an end it is queued in,
+/// however deep, up to 64 levels; deeper chains are refused too); `PeerClosed` if the other
+/// end is closed; `ShouldWait` if [`CHANNEL_QUEUE_MAX`] messages are already queued for it;
 /// `NoMemory` if the caller's job has no room for the message. A message is charged to the
-/// sender's job until it is read.
+/// sender's job until it is read or freed, and is still delivered if the sender closes `h`
+/// (or exits) first.
 pub const SYS_CHANNEL_WRITE: u64 = 7;
 /// `channel_read(h, buf, buf_len, handles_out: *mut u32, handles_cap, info_out: *mut MsgInfo)`:
 /// takes the oldest message queued for the channel end `h`, which needs [`rights::READ`]:
@@ -47,7 +50,8 @@ pub const SYS_CHANNEL_WRITE: u64 = 7;
 /// `handles_out`, and its sizes and stamp to `info_out`. Returns 0. Never blocks.
 ///
 /// Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `ShouldWait` if nothing is
-/// queued and the other end is open, `PeerClosed` if nothing is queued and it is closed;
+/// queued and the other end is open, `PeerClosed` if nothing is queued and it is closed (what
+/// it wrote before closing is read first);
 /// `Invalid` if `buf_len` or `handles_cap` is too small (`info_out` still receives the sizes
 /// and the message stays queued); `Fault` if a range is not writable user memory, `NoMemory`
 /// if the caller's handle table cannot take the handles. On any error the message stays

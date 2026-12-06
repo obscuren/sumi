@@ -7,34 +7,48 @@
 //!
 //! # Rules
 //!
+//! - **Queues.** Each end has an inbound queue of at most [`CHANNEL_QUEUE_MAX`] messages: what
+//!   its peer wrote, oldest first.
 //! - **All or nothing.** A write checks every listed handle (it exists, has `TRANSFER`, is not
-//!   the end being written on, is listed once), the limits, the peer, the queue space and the
-//!   job charge before anything moves; only then do the handles leave the writer's table. A
-//!   read checks the sizes, the caller's buffers and the room in the reader's table before the
-//!   message leaves the queue.
+//!   the end being written on, is listed once, and would not make an end hold itself; see
+//!   below), the limits, the peer, the queue space and the job charge before anything moves;
+//!   only then do the handles leave the writer's table. A read checks the sizes, the caller's
+//!   buffers and the room in the reader's table before the message leaves the queue.
 //! - **Accounting.** A channel (its shared state and both ends) is charged to the creator's
-//!   job; a message (payload, handle slots and list entry) to the writer's job, until it is
-//!   read. Each end's queue holds at most [`CHANNEL_QUEUE_MAX`] messages.
-//! - **Closing.** When an end closes (its last reference is dropped), every message still
-//!   queued in either direction is freed: those it wrote, which its peer had not read, and
-//!   those written to it. A write to a closed peer is `PeerClosed`, and so is a read of an
-//!   empty queue whose writer has closed.
+//!   job; a message (payload, handle slots and list entry) to the writer's job until it is
+//!   read or freed, even if the writer has exited by then.
+//! - **Closing.** When an end closes (its last reference is dropped), its inbound queue is
+//!   freed (nobody can read it any more). What it wrote stays in its peer's queue: the peer
+//!   reads all of it, and only then gets `PeerClosed`. A write to a closed peer is
+//!   `PeerClosed`.
 //!
-//! # No leaks, no recursion
+//! # Ownership, cycles and teardown
 //!
-//! Ends never carry `DUPLICATE`, so each end has exactly one holder at a time: a handle table
-//! or a queued message. An end can only be put into a message while it sits in a table, and
-//! the end written on must be in a table too, so the "is queued behind" relation between ends
-//! never forms a cycle, except an end written on itself, which `write` refuses. In particular
-//! an end sent to its own peer (sitting in the queue the peer reads) is freed when either end
-//! of the pair closes, since a close frees both directions.
+//! Ends never carry `DUPLICATE`, so each end has exactly one owner at a time: a handle-table
+//! slot, or a message in some end's inbound queue. The second kind is recorded per end, as
+//! "in flight in inbound queue `s` of channel `c`" (`State::owners`), set when a write queues
+//! the end and cleared when a read moves it into a table or the end closes.
+//!
+//! An end's inbound queue is freed when that end closes, so an end E queued in R's inbound
+//! queue lives as long as R. A write that would make an end (transitively) own itself would
+//! leak it, so it is refused: writing E into the queue of R is `Invalid` if R is E, or if
+//! R's chain of owners (R in flight in Z's queue, Z in flight in ...) reaches E. The walk
+//! stops after [`MAX_OWNER_DEPTH`] owners; a deeper chain is `Invalid` too. Plain bytes and
+//! non-channel handles need no walk.
 //!
 //! Ends hold their channel's shared state ([`Core`]) strongly and never each other, so an
 //! end's memory is freed when it closes. Messages can nest channel ends to any depth, so
 //! closing one tears the nest down iteratively ([`teardown`]), never by recursion.
+//!
+//! # Locks
+//!
+//! Handle table, then [`TRANSFER`], then channel cores, then the heap. `TRANSFER` serialises
+//! every change of an end's owner (writes and reads); the walk takes one core lock at a
+//! time. Several core locks are only ever held together under `TRANSFER`; closing an end
+//! takes its own core lock alone, so core locks cannot deadlock.
 
 use alloc::collections::LinkedList;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -49,6 +63,12 @@ use crate::sync::IrqSpinLock;
 
 /// The rights each end of a new channel gets. Never `DUPLICATE`: an end has one holder.
 pub const END_RIGHTS: u32 = rights::READ | rights::WRITE | rights::WAIT | rights::TRANSFER;
+
+/// The most owners the cycle check walks above the receiving end; a deeper chain is refused.
+pub const MAX_OWNER_DEPTH: usize = 64;
+
+/// Serialises every change of an end's owner, so the cycle check sees a stable chain.
+static TRANSFER: IrqSpinLock<()> = IrqSpinLock::new(());
 
 /// What the shared state of a channel costs: the `Core` in its `Arc`.
 const CORE_BYTES: u64 = (size_of::<Core>() + 2 * size_of::<usize>()) as u64;
@@ -66,11 +86,18 @@ struct Core {
 }
 
 struct State {
-    /// `queues[s]`: the messages written on end `s`, oldest first, which end `1 - s` reads.
+    /// `queues[s]`: the inbound queue of end `s`, oldest first (written on end `1 - s`).
     queues: [LinkedList<Message>; 2],
     /// Whether end `s` is still open.
     open: [bool; 2],
+    /// `owners[s]`: where end `s` is in flight, as (channel, side) of the inbound queue that
+    /// holds it, or `None` while a handle table holds it (or it is closed). Changed only
+    /// under [`TRANSFER`].
+    owners: [Option<Owner>; 2],
 }
+
+/// An inbound queue an end is in flight in: that of side `.1` of channel `.0`.
+type Owner = (Weak<Core>, usize);
 
 /// One end of a channel. It closes when its last reference is dropped.
 pub struct End {
@@ -169,6 +196,7 @@ pub fn create(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
         state: IrqSpinLock::new(State {
             queues: [LinkedList::new(), LinkedList::new()],
             open: [true, true],
+            owners: [None, None],
         }),
         _charge: core,
     });
@@ -187,13 +215,14 @@ impl End {
         1 - self.side
     }
 
-    /// Queues `message` for the peer, moving the `handles` from `table` (the writer's, locked
-    /// by the caller) into it. All or nothing: on any error nothing is queued, every handle
-    /// stays in `table` and the message is dropped (releasing its charge).
+    /// Queues `message` in the peer's inbound queue, moving the `handles` from `table` (the
+    /// writer's, locked by the caller) into it. All or nothing: on any error nothing is
+    /// queued, every handle stays in `table` and the message is dropped (releasing its charge).
     ///
     /// Errors: `Invalid` for more handles than the message has room for, a handle listed
-    /// twice, or a handle naming this end; `BadHandle` or `AccessDenied` (no `TRANSFER`) for
-    /// a listed handle; `PeerClosed`; `ShouldWait` if the queue is full.
+    /// twice, a handle naming this end, or an end that would come to own itself (see the
+    /// module docs); `BadHandle` or `AccessDenied` (no `TRANSFER`) for a listed handle;
+    /// `PeerClosed`; `ShouldWait` if the peer's queue is full.
     pub fn write(
         &self,
         message: Message,
@@ -203,36 +232,44 @@ impl End {
         if handles.len() > message.room {
             return Err(Error::Invalid);
         }
+        let peer = self.peer();
+        let _transfer = TRANSFER.lock();
         for (i, &h) in handles.iter().enumerate() {
             // A clone; the table keeps the object, so dropping it here tears nothing down.
             let (object, _) = table.get(h, rights::TRANSFER)?;
-            if let Object::Channel(end) = &object
-                && core::ptr::eq(&**end, self)
-            {
-                return Err(Error::Invalid);
-            }
             if handles[..i].contains(&h) {
                 return Err(Error::Invalid);
+            }
+            if let Object::Channel(end) = &object {
+                if core::ptr::eq(&**end, self) {
+                    return Err(Error::Invalid);
+                }
+                check_no_cycle(&self.core, peer, end)?;
             }
         }
         // The queue entry is allocated before the channel lock is taken.
         let mut entry = LinkedList::new();
         entry.push_back(message);
         let mut state = self.core.state.lock();
-        if !state.open[self.peer()] {
+        if !state.open[peer] {
             return Err(Error::PeerClosed);
         }
-        if state.queues[self.side].len() >= CHANNEL_QUEUE_MAX {
+        if state.queues[peer].len() >= CHANNEL_QUEUE_MAX {
             return Err(Error::ShouldWait);
         }
         // Everything is checked, and `table` stays locked: the handles move.
         let message = entry.front_mut().expect("the entry holds the message");
         for &h in handles {
             let moved = table.remove(h).expect("checked above, under the same lock");
+            if let Object::Channel(end) = &moved.0 {
+                // Another channel's core (this end and its peer were refused above); nesting
+                // core locks is allowed under TRANSFER.
+                end.core.state.lock().owners[end.side] = Some((Arc::downgrade(&self.core), peer));
+            }
             // Within the room reserved by `Message::new`, so this does not allocate.
             message.handles.push(moved);
         }
-        state.queues[self.side].append(&mut entry);
+        state.queues[peer].append(&mut entry);
         Ok(())
     }
 
@@ -251,9 +288,10 @@ impl End {
         handles_cap: usize,
         check: impl FnOnce(&MsgInfo) -> Result<(), Error>,
     ) -> Result<Received, (Error, Option<MsgInfo>)> {
+        let _transfer = TRANSFER.lock();
         let mut state = self.core.state.lock();
         let peer = self.peer();
-        let Some(message) = state.queues[peer].front() else {
+        let Some(message) = state.queues[self.side].front() else {
             let empty = if state.open[peer] {
                 Error::ShouldWait
             } else {
@@ -280,12 +318,17 @@ impl End {
                 }
             }
         }
-        let mut message = state.queues[peer]
+        let mut message = state.queues[self.side]
             .pop_front()
             .expect("the queue held this message above");
         drop(state);
-        // `table` holds clones of every handle now, so these drops tear nothing down.
-        message.handles.clear();
+        // `table` holds clones of every handle now, so these drops tear nothing down. The
+        // channel ends among them are no longer in flight.
+        for (object, _) in message.handles.drain(..) {
+            if let Object::Channel(end) = object {
+                end.core.state.lock().owners[end.side] = None;
+            }
+        }
         Ok(Received {
             info,
             message,
@@ -293,15 +336,13 @@ impl End {
         })
     }
 
-    /// Marks this end closed and takes every message queued in either direction: once it is
-    /// closed, nobody can read them.
+    /// Marks this end closed and takes its inbound queue: once it is closed, nobody can read
+    /// it. What it wrote stays with its peer.
     fn close(&self) -> LinkedList<Message> {
         let mut state = self.core.state.lock();
         state.open[self.side] = false;
-        let [a, b] = &mut state.queues;
-        let mut taken = core::mem::take(a);
-        taken.append(b);
-        taken
+        state.owners[self.side] = None;
+        core::mem::take(&mut state.queues[self.side])
     }
 }
 
@@ -309,6 +350,26 @@ impl Drop for End {
     fn drop(&mut self) {
         teardown(self.close());
     }
+}
+
+/// `Invalid` if putting `moving` into inbound queue `side` of `core` would make it own itself:
+/// that queue's end is `moving`, or is in flight (transitively) inside `moving`'s own queue.
+/// Walks at most [`MAX_OWNER_DEPTH`] owners; a longer chain is `Invalid` too. Call under
+/// [`TRANSFER`], with no core lock held.
+fn check_no_cycle(core: &Arc<Core>, side: usize, moving: &End) -> Result<(), Error> {
+    let mut at = (core.clone(), side);
+    for _ in 0..=MAX_OWNER_DEPTH {
+        if Arc::ptr_eq(&at.0, &moving.core) && at.1 == moving.side {
+            return Err(Error::Invalid);
+        }
+        let owner = at.0.state.lock().owners[at.1].clone();
+        // An owner that is gone is being torn down, and its queue with it: the chain ends.
+        match owner.and_then(|(core, side)| Some((core.upgrade()?, side))) {
+            Some(next) => at = next,
+            None => return Ok(()),
+        }
+    }
+    Err(Error::Invalid)
 }
 
 /// Frees `pending` and everything queued behind the channel ends in it, iteratively: an end
@@ -501,39 +562,104 @@ mod tests {
         let job = job();
         let mut t = warm_table(&job);
         let before = job.usage();
-        // b sent through a (into the queue b reads), then a closed.
+        let close = |t: &mut HandleTable, h: Handle| drop(t.remove(h).unwrap());
+        // b written on a lands in b's own inbound queue: refused, and b stays.
         let (ha, hb) = channel(&job, &mut t);
-        end(&t, ha)
-            .write(message(&job, b"cycle", 1), &mut t, &[hb])
-            .unwrap();
-        assert_eq!(t.get(hb, 0).err(), Some(Error::BadHandle));
-        assert!(job.usage().kernel_bytes > before.kernel_bytes);
-        let closed = t.remove(ha).unwrap();
-        drop(closed);
-        assert_eq!(job.usage().kernel_bytes, before.kernel_bytes);
-        // The same with a closed the other way round: b sent through a, both ends of a second
-        // channel sent through b... and the receiving end closed.
-        let (ha, hb) = channel(&job, &mut t);
-        let (hc, hd) = channel(&job, &mut t);
-        end(&t, hb)
-            .write(message(&job, b"", 2), &mut t, &[hc, hd])
-            .unwrap();
-        end(&t, ha)
-            .write(message(&job, b"", 1), &mut t, &[hb])
-            .unwrap();
-        let closed = t.remove(ha).unwrap();
-        drop(closed);
-        assert_eq!(job.usage(), before);
-        // An end written on itself is refused, so it cannot hold itself.
-        let (ha, hb) = channel(&job, &mut t);
+        assert_eq!(
+            end(&t, ha).write(message(&job, b"", 1), &mut t, &[hb]),
+            Err(Error::Invalid)
+        );
+        // An end written on itself: refused.
         assert_eq!(
             end(&t, ha).write(message(&job, b"", 1), &mut t, &[ha]),
             Err(Error::Invalid)
         );
-        for h in [ha, hb] {
-            let closed = t.remove(h).unwrap();
-            drop(closed);
+        assert!(t.get(ha, 0).is_ok() && t.get(hb, 0).is_ok());
+        // Across channels: d into b's queue (written on a), then b into d's queue (written on
+        // c) would make b and d hold each other.
+        let (hc, hd) = channel(&job, &mut t);
+        end(&t, ha)
+            .write(message(&job, b"", 1), &mut t, &[hd])
+            .unwrap();
+        let usage = job.usage();
+        assert_eq!(
+            end(&t, hc).write(message(&job, b"", 1), &mut t, &[hb]),
+            Err(Error::Invalid)
+        );
+        assert!(t.get(hb, 0).is_ok(), "b stays with the writer");
+        assert_eq!(job.usage(), usage);
+        // The legitimate nesting (d inside b's queue) is freed once a and b close.
+        close(&mut t, ha);
+        assert!(job.usage().kernel_bytes < usage.kernel_bytes);
+        close(&mut t, hb);
+        close(&mut t, hc);
+        assert_eq!(job.usage().kernel_bytes, before.kernel_bytes);
+        assert_eq!(job.usage(), before);
+    });
+
+    ktest!(cycle_check_walks_and_is_bounded, {
+        let job = job();
+        let mut t = warm_table(&job);
+        // A chain two deep: q sits in v's queue (written on u); writing v on p would put v in
+        // q's queue, so q and v would hold each other.
+        let (p, q) = channel(&job, &mut t);
+        let (u, v) = channel(&job, &mut t);
+        end(&t, u)
+            .write(message(&job, b"", 1), &mut t, &[q])
+            .unwrap();
+        assert_eq!(
+            end(&t, p).write(message(&job, b"", 1), &mut t, &[v]),
+            Err(Error::Invalid)
+        );
+        assert!(t.get(v, 0).is_ok());
+        // A chain 70 deep: the receiving end of the first channel sits inside the receiving
+        // end of the second, and so on. Writing an end on the first channel would need a
+        // walk past MAX_OWNER_DEPTH: refused, though plain bytes still go through.
+        let (first_w, first_r) = channel(&job, &mut t);
+        let mut r = first_r;
+        for _ in 0..70 {
+            let (nw, nr) = channel(&job, &mut t);
+            end(&t, nw)
+                .write(message(&job, b"", 1), &mut t, &[r])
+                .unwrap();
+            drop(t.remove(nw).unwrap());
+            r = nr;
         }
+        let (x, _) = channel(&job, &mut t);
+        assert_eq!(
+            end(&t, first_w).write(message(&job, b"", 1), &mut t, &[x]),
+            Err(Error::Invalid)
+        );
+        assert!(t.get(x, 0).is_ok());
+        assert_eq!(
+            end(&t, first_w).write(message(&job, b"ok", 0), &mut t, &[]),
+            Ok(())
+        );
+    });
+
+    ktest!(write_then_close_is_delivered, {
+        let job = job();
+        let mut t = warm_table(&job);
+        let before = job.usage();
+        let (ha, hb) = channel(&job, &mut t);
+        let log = t.insert(Object::DebugLog, LOG).unwrap();
+        end(&t, ha)
+            .write(message(&job, b"last words", 1), &mut t, &[log])
+            .unwrap();
+        drop(t.remove(ha).unwrap());
+        let b = end(&t, hb);
+        let got = read_all(&b, &mut t).unwrap();
+        assert_eq!(got.bytes(), b"last words");
+        assert_eq!(got.info.handles, 1);
+        let received = got.handles()[0];
+        let (object, rights) = t.get(received, 0).unwrap();
+        assert!(matches!(object, Object::DebugLog));
+        assert_eq!(rights, LOG);
+        drop(got);
+        assert_eq!(read_all(&b, &mut t).err(), Some(Error::PeerClosed));
+        drop(b);
+        drop(t.remove(hb).unwrap());
+        drop(t.remove(received).unwrap());
         assert_eq!(job.usage(), before);
     });
 

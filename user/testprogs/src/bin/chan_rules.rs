@@ -317,20 +317,39 @@ fn main() -> i64 {
     check!(29, handle_close(q) == Ok(()));
     check!(29, channel_write(p, b"x", &[]) == Err(Error::PeerClosed));
     check!(29, read(p, &mut buf, &mut hs) == Err(Error::PeerClosed));
-    // Unread messages go with the end that wrote them.
-    check!(30, channel_write(b, b"lost", &[]) == Ok(()));
+    // What an end wrote before it closed is still delivered; then the read is PeerClosed.
+    let Ok(y) = log_handle() else {
+        return 30;
+    };
+    check!(30, channel_write(b, b"kept", &[y]) == Ok(()));
     check!(30, handle_close(b) == Ok(()));
+    check!(30, channel_write(a, b"x", &[]) == Err(Error::PeerClosed));
+    let Ok(info) = read(a, &mut buf, &mut hs) else {
+        return 30;
+    };
+    check!(
+        30,
+        (info.bytes, info.handles) == (4, 1) && &buf[..4] == b"kept"
+    );
+    check!(30, alive(hs[0]));
     check!(30, read(a, &mut buf, &mut hs) == Err(Error::PeerClosed));
     check!(30, handle_close(p) == Ok(()));
 
-    // An end sent through its peer (so it sits in the very queue it reads) is fine; closing
-    // the peer frees both (`channel_cycles_do_not_leak` checks the memory).
+    // Cycles are refused when written: an end into its own inbound queue (written on its
+    // peer), and across channels (g into e's queue, then e into g's).
     let Ok((c, e)) = channel_create() else {
         return 31;
     };
-    check!(31, channel_write(c, b"", &[e]) == Ok(()));
+    check!(31, channel_write(c, b"", &[e]) == Err(Error::Invalid));
+    let Ok((f, g)) = channel_create() else {
+        return 31;
+    };
+    check!(31, channel_write(c, b"", &[g]) == Ok(()));
+    check!(31, channel_write(f, b"", &[e]) == Err(Error::Invalid));
+    check!(31, handle_close(e) == Ok(()));
     check!(31, handle_close(c) == Ok(()));
-    check!(31, handle_close(e) == Err(Error::BadHandle));
+    check!(31, handle_close(f) == Ok(()));
+    check!(31, handle_close(g) == Err(Error::BadHandle));
     check!(32, handle_close(a) == Ok(()));
     0
 }
