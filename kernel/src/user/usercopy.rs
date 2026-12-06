@@ -304,7 +304,9 @@ mod tests {
         let mut back = [0u8; 8];
         let read = copy_from(&space, &mut back, 0x40_4ffc);
         let denied = copy_to(&space, 0x40_0000, &[9]);
-        vmm::switch_to(None);
+        // SAFETY: interrupts are off; the test space was loaded by `activate` (it never joined
+        // its set of active cores), so there is nothing to leave: back to the kernel's.
+        unsafe { vmm::switch_to(None, None) };
         interrupts::enable();
         assert_eq!((res, read, denied), (Ok(()), Ok(()), Err(Error::Fault)));
         assert_eq!(back, [1, 2, 3, 4, 5, 6, 7, 8]);
@@ -349,7 +351,9 @@ mod tests {
         interrupts::disable();
         space.activate();
         let res = copy_from(&space, &mut buf, 0x40_0ffc);
-        vmm::switch_to(None);
+        // SAFETY: interrupts are off; the test space was loaded by `activate` (it never joined
+        // its set of active cores), so there is nothing to leave: back to the kernel's.
+        unsafe { vmm::switch_to(None, None) };
         interrupts::enable();
         assert_eq!(res, Ok(()));
         assert_eq!(buf, [0x11, 0x11, 0x11, 0x11, 0x22, 0x22, 0x22, 0x22]);

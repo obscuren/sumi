@@ -91,6 +91,9 @@ pub struct Process {
     /// it. The reverse is fine: an [`IrqSpinLock`] may be taken while this lock is held (a
     /// mapping charges the job, for one). This is the one statement of the rule; the other
     /// places that rely on it point here.
+    ///
+    /// `vmo_unmap` holds it while it waits for the unmap's TLB shootdown, with interrupts on:
+    /// a core spinning for it still takes the shootdown IPI, so the wait ends (see `tlb`).
     space: SpinLock<Option<AddressSpace>>,
     /// The PML4 of `space`, which never changes: the scheduler switches to it without the lock.
     root: Root,

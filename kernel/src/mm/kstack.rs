@@ -8,9 +8,10 @@
 
 use alloc::vec::Vec;
 
-use x86_64::VirtAddr;
 use x86_64::structures::paging::PageTableFlags;
+use x86_64::{PhysAddr, VirtAddr};
 
+use crate::arch::x86_64::tlb;
 use crate::mm::{pmm, vmm};
 use crate::sync::IrqSpinLock;
 
@@ -20,6 +21,8 @@ const WINDOW_END: u64 = 0xFFFF_F000_0000_0000;
 const PAGE_SIZE: u64 = 4096;
 const GUARD_SIZE: u64 = PAGE_SIZE;
 pub const STACK_SIZE: u64 = 64 << 10;
+/// Pages of a stack.
+const STACK_PAGES: usize = (STACK_SIZE / PAGE_SIZE) as usize;
 const SLOT_SIZE: u64 = GUARD_SIZE + STACK_SIZE;
 
 /// A mapped kernel stack. Only [`alloc`] creates one, so [`free`] can never be handed a forged
@@ -84,7 +87,10 @@ pub fn alloc() -> Option<KernelStack> {
             mapped += PAGE_SIZE;
         }
         if mapped < STACK_SIZE {
-            // Roll back: give back the pages mapped so far, then the slot.
+            // Roll back: give back the pages mapped so far, then the slot. No shootdown: they
+            // were mapped a moment ago by this core alone and never used, and no other code
+            // has their addresses, so no other core has translated them. (The local flush in
+            // `unmap` covers this core.)
             for off in (0..mapped).step_by(PAGE_SIZE as usize) {
                 let frame = k
                     .unmap(VirtAddr::new(bottom + off))
@@ -108,7 +114,10 @@ pub fn in_window(addr: VirtAddr) -> bool {
     (WINDOW_BASE..WINDOW_END).contains(&addr.as_u64())
 }
 
-/// Unmaps a kernel stack, returns its frames and makes its slot reusable.
+/// Unmaps a kernel stack, returns its frames and makes its slot reusable. The stack is unmapped
+/// under the kernel address space's lock, which is released before every core is shot down
+/// (`tlb::shootdown` waits with interrupts on); only then do the frames and the slot go back,
+/// so no core still reaches them through a stale translation. Call with interrupts on.
 pub fn free(stack: KernelStack) {
     let top = stack.top.as_u64();
     assert!(
@@ -118,14 +127,18 @@ pub fn free(stack: KernelStack) {
     );
     let slot = (top - WINDOW_BASE) / SLOT_SIZE - 1;
     let bottom = top - STACK_SIZE;
+    let mut frames = [PhysAddr::zero(); STACK_PAGES];
     {
         let mut k = vmm::kernel().lock();
-        for off in (0..STACK_SIZE).step_by(PAGE_SIZE as usize) {
-            let frame = k
-                .unmap(VirtAddr::new(bottom + off))
+        for (i, frame) in frames.iter_mut().enumerate() {
+            *frame = k
+                .unmap(VirtAddr::new(bottom + i as u64 * PAGE_SIZE))
                 .expect("kstack: stack page not mapped");
-            pmm::free_frame(frame);
         }
+    }
+    tlb::shootdown(tlb::all_cores(), VirtAddr::new(bottom)..VirtAddr::new(top));
+    for frame in frames {
+        pmm::free_frame(frame);
     }
     SLOTS.lock().free.push(slot);
 }

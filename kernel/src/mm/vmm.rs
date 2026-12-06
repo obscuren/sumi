@@ -18,10 +18,18 @@
 //! else can be put in a user address space: the raw [`AddressSpace::map`] and
 //! [`AddressSpace::unmap`] are for the kernel address space only, so every frame a user
 //! address space maps is either its own and charged, or a memory object's.
+//!
+//! An unmap is complete only once no core still translates the old pages (`tlb`). A user
+//! address space keeps the set of cores that have it loaded ([`switch_to`] maintains it), and
+//! [`AddressSpace::unmap_object`] and its teardown shoot those cores down before the object or
+//! any page table can go; a kernel page that is freed (`kstack::free`) is shot down on every
+//! core.
 
 use alloc::collections::LinkedList;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::ops::Range;
+use core::ptr::NonNull;
+use core::sync::atomic::{self, AtomicU64, Ordering};
 
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::registers::model_specific::{Efer, EferFlags};
@@ -33,6 +41,7 @@ use x86_64::{PhysAddr, VirtAddr};
 
 use sumi_elf::USER_TOP;
 
+use crate::arch::x86_64::{percpu, tlb};
 use crate::boot;
 use crate::klog::kok;
 use crate::mm::pmm;
@@ -85,9 +94,32 @@ pub struct AddressSpace {
     /// tables and the pages from `map_new`). `None` for the kernel address space, which is
     /// never dropped.
     frames: Option<Charge>,
+    /// The cores that have this address space loaded (user address spaces only; see
+    /// [`Active`]).
+    active: Option<Active>,
     /// The memory objects mapped here (user address spaces only).
     mappings: LinkedList<Mapping>,
 }
+
+/// The set of cores that have a user address space loaded: bit `i` for core `i`, kept by
+/// [`switch_to`]. A core joins (sets its bit) *before* it loads the address space into CR3 and
+/// leaves (clears it) *after* it has loaded another one; Sumi uses no PCIDs and maps no user
+/// page global, so a core that has left holds no translation of the address space. An unmap
+/// reads the set ([`AddressSpace::active_cores`]) after changing the page tables, and shoots
+/// down every core in it (`tlb::shootdown`).
+///
+/// The mask is in an allocation of its own, which never moves while the address space lives
+/// (the address space itself moves, into its process), so that the scheduler reaches it through
+/// a [`Root`] without the address-space lock. An `Arc`, not a `Box`: a `Box` would claim unique
+/// access to the mask whenever the address space is borrowed mutably, while other cores update
+/// it. Its kernel heap ([`ACTIVE_BYTES`]) is charged to the address space's job.
+struct Active {
+    cores: Arc<AtomicU64>,
+    _charge: Charge,
+}
+
+/// The kernel heap of an address space's [`Active`] mask: an `Arc` allocation of one `u64`.
+const ACTIVE_BYTES: u64 = (size_of::<AtomicU64>() + 2 * size_of::<usize>()) as u64;
 
 /// What a memory-object mapping allows besides reading. Never writing and executing both
 /// (W^X).
@@ -109,9 +141,21 @@ struct Mapping {
 /// The kernel heap one mapping record takes: its list entry.
 const MAPPING_BYTES: u64 = entry_bytes::<Mapping>();
 
-/// The PML4 of an address space, to make it the active one with [`switch_to`].
+/// The PML4 of a user address space and its set of active cores, to make it the active one
+/// with [`switch_to`]. Valid while that address space lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Root(PhysFrame);
+pub struct Root {
+    pml4: PhysFrame,
+    /// The address space's [`Active`] mask, an atomic in an `Arc` the address space owns.
+    active: NonNull<AtomicU64>,
+}
+
+// SAFETY: a `Root` only carries addresses: the PML4 frame's, and that of an atomic that it is
+// only ever used to update atomically (by `switch_to`, under its caller's guarantee that the
+// address space is alive). Any core may hold it and use it so.
+unsafe impl Send for Root {}
+// SAFETY: as for `Send`: shared use is atomic updates of the mask only.
+unsafe impl Sync for Root {}
 
 /// Hands out page-table frames from the physical frame allocator, each charged first to
 /// `charge` (if any).
@@ -188,6 +232,7 @@ pub fn init() {
     let space = AddressSpace {
         pml4,
         frames: None,
+        active: None,
         mappings: LinkedList::new(),
     };
     space.activate();
@@ -209,20 +254,49 @@ pub fn kernel() -> &'static IrqSpinLock<AddressSpace> {
     KERNEL.get().expect("vmm: used before init")
 }
 
-/// Makes the address space with `root` — or, for `None`, the kernel address space — the
-/// active one, unless it already is. The scheduler calls this on every switch, so a kernel
-/// thread never keeps a user address space (that may be freed later) in CR3. The caller keeps
-/// the address space of `root` alive while it is active.
-pub fn switch_to(root: Option<Root>) {
-    let target = match root {
-        Some(Root(pml4)) => pml4,
+/// Makes the address space with root `to` — or, for `None`, the kernel address space — the
+/// active one on the running core, unless it already is; `from` is the one the outgoing thread
+/// ran on (`None` for a kernel thread). The scheduler calls this on every switch, so a kernel
+/// thread never keeps a user address space (that may be freed later) in CR3.
+///
+/// The running core joins `to`'s set of active cores *before* it writes CR3, and leaves
+/// `from`'s *after* (see [`Active`]): an unmap that reads the set and misses this core finds
+/// its page-table change already made when this core first walks the new tables.
+///
+/// # Safety
+///
+/// Interrupts are off. `from` and `to` come from address spaces that are alive (the caller
+/// keeps them alive while they are active), and `from` is the user address space the running
+/// core has loaded, if any.
+pub unsafe fn switch_to(from: Option<Root>, to: Option<Root>) {
+    let target = match to {
+        Some(root) => root.pml4,
         None => PhysFrame::containing_address(PhysAddr::new(KERNEL_PML4.load(Ordering::Relaxed))),
     };
+    let bit = 1u64 << percpu::index();
+    if let Some(to) = to
+        && from != Some(to)
+    {
+        // SAFETY: the caller keeps the address space alive, and with it its mask.
+        let active = unsafe { to.active.as_ref() };
+        // SeqCst, a locked read-modify-write: the bit is visible to every core before this
+        // core loads CR3 and walks the tables (it pairs with the fence of `active_cores`).
+        active.fetch_or(bit, Ordering::SeqCst);
+    }
     if Cr3::read().0 != target {
         // SAFETY: `target` is a live PML4 (the kernel's, or one owned by an address space the
         // caller keeps alive while it is active); every PML4 shares the kernel half, so the
         // running code and data stay mapped.
         unsafe { Cr3::write(target, Cr3Flags::empty()) };
+    }
+    if let Some(from) = from
+        && Some(from) != to
+    {
+        // SAFETY: as above.
+        let active = unsafe { from.active.as_ref() };
+        // After the CR3 write (serializing; the asm is a compiler barrier too): this core
+        // holds no translation of `from` any more once another core can see the bit clear.
+        active.fetch_and(!bit, Ordering::Release);
     }
 }
 
@@ -231,7 +305,8 @@ impl AddressSpace {
     /// kernel. `None` if there is no free frame for its PML4, or the job has no room for it.
     pub fn new_user(job: &Arc<Job>) -> Option<AddressSpace> {
         let charge = Job::charge(job, ChargeKind::Frames, 1).ok()?;
-        // On `None` the charge is dropped, released.
+        let active_charge = Job::charge(job, ChargeKind::KernelBytes, ACTIVE_BYTES).ok()?;
+        // On `None` the charges are dropped, released.
         let pml4 = try_alloc_table()?;
         let kernel = kernel().lock();
         // SAFETY: `pml4` is freshly allocated (no other reference); the kernel PML4 is only
@@ -248,6 +323,10 @@ impl AddressSpace {
         Some(AddressSpace {
             pml4,
             frames: Some(charge),
+            active: Some(Active {
+                cores: Arc::new(AtomicU64::new(0)),
+                _charge: active_charge,
+            }),
             mappings: LinkedList::new(),
         })
     }
@@ -256,9 +335,37 @@ impl AddressSpace {
         self.frames.is_some()
     }
 
-    /// The PML4, for [`switch_to`]; it never changes.
+    /// The PML4 and the set of active cores, for [`switch_to`]; it never changes. User
+    /// address spaces only (the kernel's is `switch_to(_, None)`).
     pub fn root(&self) -> Root {
-        Root(self.pml4)
+        let active = self
+            .active
+            .as_ref()
+            .expect("vmm: root of the kernel address space");
+        Root {
+            pml4: self.pml4,
+            active: NonNull::from(&*active.cores),
+        }
+    }
+
+    /// The cores that have this address space loaded, for a shootdown after a page-table
+    /// change (0 for the kernel address space, whose changes go to every core). The fence
+    /// orders the change before the read: a core that joins later (see [`switch_to`]) walks
+    /// the changed tables, and a core this read misses has not loaded them yet.
+    fn active_cores(&self) -> u64 {
+        atomic::fence(Ordering::SeqCst);
+        self.active
+            .as_ref()
+            .map_or(0, |a| a.cores.load(Ordering::SeqCst))
+    }
+
+    /// Marks this address space active on the cores of `mask` as well (ktest builds): as if
+    /// they had it loaded, so that an unmap shoots them down.
+    #[cfg(feature = "ktest")]
+    pub fn mark_active(&self, mask: u64) {
+        if let Some(active) = &self.active {
+            active.cores.fetch_or(mask, Ordering::SeqCst);
+        }
     }
 
     /// The page tables under `pml4`, the PML4 frame of an address space; the exclusive borrow
@@ -459,9 +566,14 @@ impl AddressSpace {
     }
 
     /// Removes the memory-object mapping that starts at `start`: takes its pages out of the
-    /// page tables (flushing their TLB entries), drops its record and returns the object,
-    /// whose frames are untouched. `NotMapped` if no mapping starts at `start` (pages the
-    /// address space owns are never unmapped this way).
+    /// page tables, shoots them down on every core that has this address space loaded
+    /// (`tlb::shootdown`, which waits until each has), then drops its record and returns the
+    /// object, whose frames are untouched. So the object can die only once no core still
+    /// translates to its frames. `NotMapped` if no mapping starts at `start` (pages the address
+    /// space owns are never unmapped this way).
+    ///
+    /// Waits for the shootdown with interrupts on: called under the address-space lock, which
+    /// is never taken with interrupts off (see `tlb`'s docs).
     pub fn unmap_object(&mut self, start: VirtAddr) -> Result<Arc<MemoryObject>, UnmapError> {
         let start = start.as_u64();
         let i = self
@@ -473,6 +585,9 @@ impl AddressSpace {
         let mapping = tail.pop_front().expect("vmm: the mapping found above");
         self.mappings.append(&mut tail);
         self.unmap_pages(&mapping);
+        // `start + size <= USER_TOP` (checked when it was mapped), so both are canonical.
+        let range = VirtAddr::new(start)..VirtAddr::new(start + mapping.object.object().size());
+        tlb::shootdown(self.active_cores(), range);
         Ok(mapping.object.object().clone())
     }
 
@@ -547,25 +662,43 @@ impl Drop for AddressSpace {
     /// the lower half — the address space's own pages and every page table below `USER_TOP` —
     /// and the PML4. The shared kernel half (PML4 entries 256–511) is left alone. The frames'
     /// charge is released right after (when the field is dropped).
+    ///
+    /// Between taking the pages out and freeing anything (the objects' last references
+    /// included), it shoots the lower half down on the cores that still have the address space
+    /// loaded. There are normally none (its threads switched out before they were reaped), and
+    /// then it waits for nothing: a process dropped with interrupts off (see
+    /// `Process::release`) has no thread left that could have loaded it.
     fn drop(&mut self) {
         assert!(
             self.is_user(),
             "vmm: the kernel address space is never dropped"
         );
         assert!(!self.is_active(), "vmm: dropping the active address space");
-        for mapping in core::mem::take(&mut self.mappings) {
-            self.unmap_pages(&mapping);
+        let mappings = core::mem::take(&mut self.mappings);
+        for mapping in &mappings {
+            self.unmap_pages(mapping);
         }
+        let active = self.active_cores();
+        if active != 0 {
+            tlb::shootdown(active, user_half());
+        }
+        drop(mappings);
         let pml4 = self.pml4.start_address();
         free_lower_tables(pml4, 4, 0..256);
         pmm::free_frame(pml4);
     }
 }
 
+/// The whole lower half, as a range for `tlb::shootdown`. It ends at the half's last byte, as
+/// `USER_TOP` itself is not canonical; the shootdown flushes whole pages, the last one included.
+fn user_half() -> Range<VirtAddr> {
+    VirtAddr::zero()..VirtAddr::new(USER_TOP - 1)
+}
+
 /// Frees what the entries `range` of the level-`level` table at `table` point to: for level 1
 /// the mapped frames (only the address space's own are left by then), otherwise the
 /// lower-level tables and (recursively) everything below them.
-fn free_lower_tables(table: PhysAddr, level: u8, range: core::ops::Range<usize>) {
+fn free_lower_tables(table: PhysAddr, level: u8, range: Range<usize>) {
     for i in range {
         // SAFETY: `table` is a page table owned by an address space being dropped, so nothing
         // else uses it; the HHDM maps it. The entry is copied out, no reference is kept.
@@ -610,6 +743,22 @@ pub fn map_mmio(phys: PhysAddr, len: usize) -> VirtAddr {
             .expect("vmm: MMIO mapping failed");
     }
     VirtAddr::new(base + (phys - start))
+}
+
+/// Points the kernel page at `virt` (mapped) at the frame `phys` instead, and returns the
+/// frame it mapped (ktest builds): unmaps and maps under the kernel lock, releases it, then
+/// shoots down every core, so that none still reads the old frame through a stale translation.
+#[cfg(feature = "ktest")]
+pub fn remap_kernel_page(virt: VirtAddr, phys: PhysAddr) -> PhysAddr {
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+    let old = {
+        let mut k = kernel().lock();
+        let old = k.unmap(virt).expect("vmm: remap of an unmapped page");
+        k.map(virt, phys, flags).expect("vmm: remap");
+        old
+    };
+    tlb::shootdown(tlb::all_cores(), virt..virt + PAGE_SIZE);
+    old
 }
 
 #[cfg(feature = "ktest")]
@@ -798,7 +947,7 @@ mod tests {
         assert_eq!(owner.usage().frames, 2);
         assert_eq!(
             (mapper.usage().frames, mapper.usage().kernel_bytes),
-            (2 * 4, 2 * MAPPING_BYTES)
+            (2 * 4, 2 * (MAPPING_BYTES + ACTIVE_BYTES))
         );
         // No mapping over another, whoever owns the page.
         let over =
@@ -828,7 +977,10 @@ mod tests {
         assert_eq!(a.translate(at_a + 0x1000u64), None);
         assert_eq!(pmm::free_frames(), frames_before);
         assert_eq!(owner.usage().frames, 2);
-        assert_eq!(mapper.usage().kernel_bytes, MAPPING_BYTES);
+        assert_eq!(
+            mapper.usage().kernel_bytes,
+            MAPPING_BYTES + 2 * ACTIVE_BYTES
+        );
         assert_eq!(vmo.mappings(), 1);
         // Dropping a space with the object still mapped frees its tables, not the object's
         // frames.
@@ -880,7 +1032,8 @@ mod tests {
             Err(MapError::OutOfMemory)
         );
         assert_eq!(space.translate(at), None);
-        assert_eq!(no_heap.usage().kernel_bytes, 0);
+        // Only the space's mask of active cores.
+        assert_eq!(no_heap.usage().kernel_bytes, ACTIVE_BYTES);
         drop(space);
         // Room for the tables of the first page but not for the second page's table: the
         // object straddles a 2 MiB boundary, so its pages need different PTs. The first page
@@ -902,7 +1055,7 @@ mod tests {
         assert_eq!(space.translate(at), None);
         assert_eq!(space.translate(at + 0x1000u64), None);
         assert_eq!(vmo.mappings(), 0);
-        assert_eq!(tight.usage().kernel_bytes, 0);
+        assert_eq!(tight.usage().kernel_bytes, ACTIVE_BYTES);
         assert_eq!(tight.usage().frames, 4);
         drop(space);
         assert_eq!(tight.usage(), JobLimits::default());

@@ -1,0 +1,490 @@
+//! TLB shootdown: before a frame or a virtual range is reused, every core that may still hold a
+//! translation of it drops that translation.
+//!
+//! # Who may hold a translation
+//!
+//! - **User pages:** only the cores that have the address space loaded, its set of active
+//!   cores (`vmm::switch_to` keeps it: a core joins before it loads the address space and
+//!   leaves after it has loaded another). Sumi uses no PCIDs and maps no user page global, so a
+//!   core that has left holds none.
+//! - **Kernel pages:** any core (the kernel half is shared): [`all_cores`].
+//!
+//! # A shootdown
+//!
+//! [`shootdown`] runs after the page tables have changed. It flushes the range on the running
+//! core if that core is in the mask, then posts the range to every other core of the mask and
+//! sends it [`VECTOR_SHOOTDOWN`], then waits until each has acknowledged. A target flushes the
+//! range page by page (`invlpg`), or its whole TLB past [`SHOOTDOWN_FULL_FLUSH_PAGES`] pages.
+//! Only once `shootdown` has returned may the caller reuse the frames or the range.
+//!
+//! **Mailboxes.** Each core has one, holding one request at a time. An initiator claims a
+//! target's mailbox, writes the range and the address of its acknowledgement mask (a local of
+//! its `shootdown` call), then sends the IPI. The target's handler copies the request out,
+//! frees the mailbox, flushes, and only then clears its bit in the initiator's mask. So a second
+//! initiator aimed at the same core waits for the mailbox, and no request is overwritten; and
+//! every request has its own IPI, sent after it was posted, so none is lost when two IPIs of
+//! the vector merge (one that finds the mailbox empty does nothing).
+//!
+//! # Why it cannot deadlock
+//!
+//! A core acknowledges in its interrupt handler, which takes no lock and waits for nothing. So
+//! an acknowledgement is held up only while the target has interrupts off, and every stretch
+//! with interrupts off ends: it waits only for `IrqSpinLock`s (whose holders have interrupts
+//! off too, and do not wait for this), or for a switching core's hand-off. What would break this
+//! is waiting for acknowledgements with interrupts off, so [`shootdown`] asserts that interrupts
+//! are on, while it claims mailboxes and while it waits. With interrupts on:
+//! - it holds no `IrqSpinLock` (every holder has interrupts off), so a target is never stuck
+//!   spinning for a lock the initiator holds. The kernel address space's lock is one:
+//!   `kstack::free` unmaps under it, releases it, then shoots down.
+//! - it serves the shootdowns aimed at its own core while it waits. Two cores shooting down to
+//!   each other at once each acknowledge the other's request in their handler.
+//!
+//! **The non-IRQ `SpinLock`.** The one in the kernel is a process's address-space lock, which
+//! `vmo_unmap` holds while `AddressSpace::unmap_object` shoots down (the address space must not
+//! change between the unmap and its shootdown). That is safe for the same reason: it is never
+//! taken, or spun for, with interrupts off (`Process::space` and `Process::with_space` assert
+//! it), so a core spinning for it still takes the shootdown IPI and acknowledges; the holder's
+//! wait ends, and it releases the lock. Holding it only delays the threads that want it, as any
+//! long work under it does. No count of held `SpinLock`s is kept to assert it away: a holder may
+//! be preempted and resumed on another core, so a per-core count would be wrong, and the lock
+//! becomes a sleeping lock (task 6) anyway.
+
+use core::ops::Range;
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+
+use x86_64::VirtAddr;
+use x86_64::instructions::{interrupts, tlb};
+use x86_64::registers::control::{Cr4, Cr4Flags};
+
+use super::apic;
+use super::percpu::{self, MAX_CPUS};
+use super::trap::TrapFrame;
+use crate::sync::IrqOff;
+use crate::time;
+
+/// "Flush the range in your mailbox."
+pub const VECTOR_SHOOTDOWN: u8 = 0xF1;
+/// Past this many pages, a core flushes its whole TLB rather than page by page.
+pub const SHOOTDOWN_FULL_FLUSH_PAGES: u64 = 32;
+/// How long [`shootdown`] waits for a mailbox, and for the acknowledgements, before it panics.
+const SHOOTDOWN_TIMEOUT_NS: u64 = 10_000_000_000;
+
+const PAGE_SIZE: u64 = 4096;
+
+/// A core's shootdown mailbox: one request at a time (see the module docs).
+struct Mailbox {
+    /// Claimed by an initiator; freed by the target once it has copied the request out.
+    busy: AtomicBool,
+    /// The first page of the range.
+    start: AtomicU64,
+    /// The range's length in pages.
+    pages: AtomicU64,
+    /// The initiator's acknowledgement mask; set last, so non-null means "posted". The target
+    /// takes it (null again) and clears its own bit in it once it has flushed.
+    ack: AtomicPtr<AtomicU64>,
+}
+
+static MAILBOXES: [Mailbox; MAX_CPUS] = [const {
+    Mailbox {
+        busy: AtomicBool::new(false),
+        start: AtomicU64::new(0),
+        pages: AtomicU64::new(0),
+        ack: AtomicPtr::new(ptr::null_mut()),
+    }
+}; MAX_CPUS];
+
+/// Requests each core has served (ktest builds).
+#[cfg(feature = "ktest")]
+static SERVED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// The start address [`WATCHED`] counts requests for (ktest builds; `u64::MAX`: none).
+#[cfg(feature = "ktest")]
+static WATCH: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Requests starting at [`WATCH`] each core has acknowledged (ktest builds).
+#[cfg(feature = "ktest")]
+static WATCHED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Every core that has come up, as a mask: the targets of a kernel unmap.
+pub fn all_cores() -> u64 {
+    let mut mask = 0;
+    percpu::for_each(|cpu| mask |= 1 << cpu.index());
+    mask
+}
+
+/// Nanoseconds since `begin` (0 if the clock reads earlier: the thread may have moved to a core
+/// whose clock is slightly behind).
+fn since(begin: u64) -> u64 {
+    time::nanos_since_boot().saturating_sub(begin)
+}
+
+/// The pages of `range`: its first page, and how many pages it touches.
+fn pages_of(range: &Range<VirtAddr>) -> (u64, u64) {
+    let start = range.start.align_down(PAGE_SIZE).as_u64();
+    let end = range.end.as_u64();
+    if end <= start {
+        return (start, 0);
+    }
+    (start, (end - start).div_ceil(PAGE_SIZE))
+}
+
+/// Drops the running core's translations of `pages` pages from `start`: page by page, or all
+/// of them past [`SHOOTDOWN_FULL_FLUSH_PAGES`]. Interrupts off (the CR4 toggle must not be
+/// interrupted halfway).
+fn flush_local(start: u64, pages: u64) {
+    if pages > SHOOTDOWN_FULL_FLUSH_PAGES {
+        let cr4 = Cr4::read();
+        if cr4.contains(Cr4Flags::PAGE_GLOBAL) {
+            // Turning global pages off and on drops every translation, global ones included
+            // (the bootloader's kernel mappings may be global).
+            // SAFETY: only the PGE bit changes, and back; nothing depends on it in between.
+            unsafe {
+                Cr4::write(cr4 - Cr4Flags::PAGE_GLOBAL);
+                Cr4::write(cr4);
+            }
+        } else {
+            tlb::flush_all();
+        }
+    } else {
+        for i in 0..pages {
+            tlb::flush(VirtAddr::new(start + i * PAGE_SIZE));
+        }
+    }
+}
+
+/// Drops every translation of `range` on the cores of `mask`, the running one included, and
+/// returns once each has. Call it after changing the page tables, and reuse the frames or the
+/// range only after it returns. Must be called with interrupts on, and so holding no
+/// `IrqSpinLock` (see the module docs): asserted. Panics if a core does not acknowledge within
+/// [`SHOOTDOWN_TIMEOUT_NS`]. Cores of `mask` that are not up are skipped (they run nothing).
+pub fn shootdown(mask: u64, range: Range<VirtAddr>) {
+    assert!(
+        interrupts::are_enabled(),
+        "tlb: shootdown with interrupts off (or an IrqSpinLock held)"
+    );
+    let (start, pages) = pages_of(&range);
+    if pages == 0 {
+        return;
+    }
+    // The cores yet to acknowledge, by bit. It lives until every bit is clear (below).
+    let pending = AtomicU64::new(0);
+    let others = {
+        // "The running core" holds only while the thread cannot move.
+        let _irq = IrqOff::new();
+        let me = percpu::index();
+        if mask & 1 << me != 0 {
+            flush_local(start, pages);
+        }
+        mask & !(1 << me)
+    };
+    // The thread may move from here on, even onto a target: it then sends that IPI to its own
+    // core, and serves it while it waits (with interrupts on).
+    for target in (0..MAX_CPUS as u32).filter(|&c| others & 1 << c != 0) {
+        if let Some(cpu) = percpu::get(target) {
+            post(target, cpu.apic_id(), start, pages, &pending);
+        }
+    }
+    let begin = time::nanos_since_boot();
+    // Acquire: pairs with each target's Release, after its flush.
+    while pending.load(Ordering::Acquire) != 0 {
+        assert!(
+            since(begin) < SHOOTDOWN_TIMEOUT_NS,
+            "tlb: cores {} did not acknowledge a shootdown within {} s",
+            super::smp::display_cores(pending.load(Ordering::Relaxed)),
+            SHOOTDOWN_TIMEOUT_NS / 1_000_000_000
+        );
+        core::hint::spin_loop();
+    }
+}
+
+/// Posts the range to core `target` (APIC id `apic_id`), with `pending` to acknowledge in, and
+/// sends it the IPI. Waits, interrupts on, while another initiator's request is in its mailbox.
+fn post(target: u32, apic_id: u32, start: u64, pages: u64, pending: &AtomicU64) {
+    let mailbox = &MAILBOXES[target as usize];
+    let begin = time::nanos_since_boot();
+    // Acquire: pairs with the handler's Release when it freed the mailbox, so its reads of
+    // the previous request happen before the writes below.
+    while mailbox
+        .busy
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        assert!(
+            since(begin) < SHOOTDOWN_TIMEOUT_NS,
+            "tlb: core {target}'s shootdown mailbox stayed busy for {} s",
+            SHOOTDOWN_TIMEOUT_NS / 1_000_000_000
+        );
+        core::hint::spin_loop();
+    }
+    mailbox.start.store(start, Ordering::Relaxed);
+    mailbox.pages.store(pages, Ordering::Relaxed);
+    // The bit is set before the request is posted, so the target's clear comes after it.
+    pending.fetch_or(1 << target, Ordering::Relaxed);
+    // Release: the handler (Acquire) sees the range and the bit. The IPI is sent after this
+    // store (the APIC register write is an uncached store, which x86 does not reorder with
+    // older stores), so the handler finds the request posted.
+    mailbox
+        .ack
+        .store(ptr::from_ref(pending).cast_mut(), Ordering::Release);
+    apic::send_ipi(apic_id, VECTOR_SHOOTDOWN);
+}
+
+/// The [`VECTOR_SHOOTDOWN`] handler (interrupts off): serves the request in this core's
+/// mailbox, if any.
+pub fn shootdown_interrupt(_frame: &mut TrapFrame) {
+    let me = percpu::index();
+    let mailbox = &MAILBOXES[me as usize];
+    // Acquire: pairs with the initiator's Release, so the range is its.
+    let ack = mailbox.ack.swap(ptr::null_mut(), Ordering::Acquire);
+    if !ack.is_null() {
+        let start = mailbox.start.load(Ordering::Relaxed);
+        let pages = mailbox.pages.load(Ordering::Relaxed);
+        // Release: the reads above happen before the next initiator's writes.
+        mailbox.busy.store(false, Ordering::Release);
+        flush_local(start, pages);
+        #[cfg(feature = "ktest")]
+        {
+            SERVED[me as usize].fetch_add(1, Ordering::Relaxed);
+            if start == WATCH.load(Ordering::Relaxed) {
+                WATCHED[me as usize].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // SAFETY: the initiator's `shootdown` waits until its mask is 0, so the mask (a local
+        // of that call) is alive until this clears the last bit; like an `Arc` count's
+        // decrement, nothing touches it after that one operation.
+        let ack = unsafe { &*ack };
+        // Release: the flush (serializing) and the counts above come before the initiator,
+        // seeing the bit clear (Acquire), reuses anything.
+        ack.fetch_and(!(1 << me), Ordering::Release);
+    }
+    apic::eoi();
+}
+
+/// Counts requests for `addr` from now on (ktest builds): [`watched`].
+#[cfg(feature = "ktest")]
+pub fn watch(addr: VirtAddr) {
+    WATCH.store(addr.as_u64(), Ordering::SeqCst);
+}
+
+/// Stops counting requests for the watched address (ktest builds).
+#[cfg(feature = "ktest")]
+pub fn unwatch() {
+    WATCH.store(u64::MAX, Ordering::SeqCst);
+}
+
+/// Requests for the watched address `core` has acknowledged (ktest builds).
+#[cfg(feature = "ktest")]
+pub fn watched(core: u32) -> u64 {
+    WATCHED[core as usize].load(Ordering::SeqCst)
+}
+
+/// Requests `core` has served (ktest builds).
+#[cfg(feature = "ktest")]
+pub fn served(core: u32) -> u64 {
+    SERVED[core as usize].load(Ordering::SeqCst)
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use core::ops::Range;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use sumi_abi::JobLimits;
+    use x86_64::instructions::interrupts;
+    use x86_64::structures::paging::PageTableFlags;
+    use x86_64::{PhysAddr, VirtAddr};
+
+    use super::*;
+    use crate::arch::x86_64::smp;
+    use crate::boot;
+    use crate::ktest::ktest;
+    use crate::mm::pmm;
+    use crate::mm::vmm::{self, Access, AddressSpace};
+    use crate::object::handle::HandleTable;
+    use crate::object::job::Job;
+    use crate::object::memory::MemoryObject;
+    use crate::sched::{self, ExitStatus, ThreadId, ThreadState};
+    use crate::time;
+    use crate::user::identity::Identity;
+    use crate::user::process::Process;
+
+    /// A kernel page no other code maps (the `vmm` tests use the start of this region).
+    const TEST_PAGE: u64 = 0xFFFF_C000_0010_0000;
+
+    /// The running core and another one. The test threads here never block in between, and
+    /// nothing moves a thread that runs (a thread moves only when woken from another core), so
+    /// "the running core" holds for the test.
+    fn me_and_other() -> (u32, u32) {
+        assert_eq!(smp::cores(), 4, "QEMU runs -smp 4");
+        let me = interrupts::without_interrupts(percpu::index);
+        (me, if me == 1 { 2 } else { 1 })
+    }
+
+    fn since(begin: u64) -> u64 {
+        time::nanos_since_boot().saturating_sub(begin)
+    }
+
+    /// Fills the frame at `frame` with `byte`, through the HHDM.
+    fn fill(frame: PhysAddr, byte: u8) {
+        // SAFETY: the test allocated the frame and nothing else uses it; the HHDM maps it.
+        unsafe {
+            core::ptr::write_bytes(
+                (boot::hhdm_offset() + frame.as_u64()) as *mut u8,
+                byte,
+                PAGE_SIZE as usize,
+            )
+        };
+    }
+
+    /// Reads the byte at `addr` (for `smp::call_on`).
+    fn read_byte(addr: usize) -> usize {
+        // SAFETY: the test keeps a page mapped at `addr` while it calls this.
+        usize::from(unsafe { (addr as *const u8).read_volatile() })
+    }
+
+    ktest!(shootdown_reaches_other_core, {
+        let (_, other) = me_and_other();
+        let v = VirtAddr::new(TEST_PAGE);
+        let x = pmm::alloc_frame().expect("a frame");
+        let y = pmm::alloc_frame().expect("a frame");
+        fill(x, 0xAA);
+        fill(y, 0xBB);
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        vmm::kernel().lock().map(v, x, flags).expect("map");
+        // The other core reads V: its TLB now maps V to X.
+        assert_eq!(smp::call_on(other, read_byte, v.as_u64() as usize), 0xAA);
+        assert_eq!(vmm::remap_kernel_page(v, y), x);
+        assert_eq!(
+            smp::call_on(other, read_byte, v.as_u64() as usize),
+            0xBB,
+            "core {other} read the old frame through a stale TLB entry"
+        );
+        let back = vmm::kernel().lock().unmap(v);
+        assert_eq!(back, Ok(y));
+        shootdown(all_cores(), v..v + PAGE_SIZE);
+        pmm::free_frame(x);
+        pmm::free_frame(y);
+    });
+
+    /// Shootdowns each side of [`crossed_shootdowns`] sends.
+    const ROUNDS: u32 = 200;
+    /// The core the remote side aims at.
+    static PEER: AtomicU32 = AtomicU32::new(0);
+    /// Both sides start together.
+    static GO: AtomicBool = AtomicBool::new(false);
+
+    /// The range of round `i` from `base`: one page, or (every other round) more than
+    /// [`SHOOTDOWN_FULL_FLUSH_PAGES`], which targets flush whole. Nothing is mapped there.
+    fn round_range(base: u64, i: u32) -> Range<VirtAddr> {
+        let pages = if i.is_multiple_of(2) {
+            1
+        } else {
+            2 * SHOOTDOWN_FULL_FLUSH_PAGES
+        };
+        VirtAddr::new(base)..VirtAddr::new(base + pages * PAGE_SIZE)
+    }
+
+    /// The remote side: on the core it was spawned on, [`ROUNDS`] shootdowns aimed at `PEER`.
+    fn remote_rounds() {
+        let peer = PEER.load(Ordering::SeqCst);
+        let begin = time::nanos_since_boot();
+        while !GO.load(Ordering::SeqCst) {
+            assert!(since(begin) < 10_000_000_000, "crossed: never started");
+            core::hint::spin_loop();
+        }
+        for i in 0..ROUNDS {
+            shootdown(1 << peer, round_range(TEST_PAGE + 0x10_0000, i));
+        }
+    }
+
+    fn spawn_remote(_: usize) -> usize {
+        sched::spawn_kernel(remote_rounds, "crossed").expect("a thread") as usize
+    }
+
+    // Review Focus 3: two cores shooting down to each other at once do not deadlock. Each waits
+    // with interrupts on, so it serves the other's request while it waits for its own.
+    ktest!(crossed_shootdowns, {
+        let (me, other) = me_and_other();
+        PEER.store(me, Ordering::SeqCst);
+        GO.store(false, Ordering::SeqCst);
+        let before = (served(me), served(other));
+        // Queued on, and run by, the other core (it is made ready there).
+        let id = smp::call_on(other, spawn_remote, 0) as ThreadId;
+        let begin = time::nanos_since_boot();
+        GO.store(true, Ordering::SeqCst);
+        for i in 0..ROUNDS {
+            shootdown(1 << other, round_range(TEST_PAGE, i));
+        }
+        // Joined only once it has exited, so the join does not block (a wake-up from the other
+        // core would move this thread there).
+        while !matches!(sched::thread_state(id), Some(ThreadState::Exited(_))) {
+            assert!(
+                since(begin) < 10_000_000_000,
+                "crossed shootdowns did not finish within 10 s"
+            );
+            sched::sleep(1_000_000);
+        }
+        assert_eq!(sched::join(id), ExitStatus::Exited(0));
+        assert!(since(begin) < 10_000_000_000, "took longer than 10 s");
+        // Each core served at least the other's rounds (kernel-stack frees meanwhile add more).
+        let (mine, theirs) = (served(me) - before.0, served(other) - before.1);
+        assert!(mine >= u64::from(ROUNDS), "core {me} served only {mine}");
+        assert!(
+            theirs >= u64::from(ROUNDS),
+            "core {other} served only {theirs}"
+        );
+    });
+
+    /// Acknowledgements of requests for the watched address, by core, since `before`.
+    fn watched_since(before: &[u64; MAX_CPUS]) -> [u64; MAX_CPUS] {
+        core::array::from_fn(|c| watched(c as u32) - before[c])
+    }
+
+    ktest!(user_unmap_shoots_down, {
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
+        let space = AddressSpace::new_user(&job).expect("a PML4 frame");
+        let slot = Process::reserve(&job).expect("room for a process");
+        let process = Process::new(
+            slot,
+            "shootdown",
+            Identity::ROOT,
+            space,
+            HandleTable::new(&job),
+        )
+        .expect("room for a process");
+        let vmo = MemoryObject::create(&job, 0x2000).expect("room for a memory object");
+        let at = VirtAddr::new(0x1000_0000);
+        process
+            .space()
+            .map_object(at, &vmo, Access::ReadWrite)
+            .expect("map");
+        // Active on this core and another (the test hook: no thread of it runs anywhere).
+        let (me, other) = me_and_other();
+        let mask = 1 << me | 1 << other;
+        process.space().mark_active(mask);
+        watch(at);
+        let before: [u64; MAX_CPUS] = core::array::from_fn(|c| watched(c as u32));
+        // What `vmo_unmap` does.
+        let back = process.space().unmap_object(at).expect("mapped");
+        drop(back);
+        let acks = watched_since(&before);
+        let shown = &acks[..4];
+        assert_eq!(acks[other as usize], 1, "core {other}: {shown:?}");
+        assert_eq!(acks.iter().sum::<u64>(), 1, "only core {other}: {shown:?}");
+        // The teardown (a process released with its space still active, by the hook) shoots
+        // down the whole lower half, which starts at 0.
+        process
+            .space()
+            .map_object(at, &vmo, Access::Read)
+            .expect("map");
+        watch(VirtAddr::zero());
+        let before: [u64; MAX_CPUS] = core::array::from_fn(|c| watched(c as u32));
+        drop(process);
+        let acks = watched_since(&before);
+        let shown = &acks[..4];
+        assert_eq!(acks[other as usize], 1, "teardown, core {other}: {shown:?}");
+        assert_eq!(acks.iter().sum::<u64>(), 1, "teardown: {shown:?}");
+        unwatch();
+        drop(vmo);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+}

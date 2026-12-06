@@ -8,6 +8,7 @@ pub mod pit;
 pub mod serial;
 pub mod smp;
 pub mod syscall;
+pub mod tlb;
 pub mod trap;
 
 use core::arch::x86_64::{__cpuid, __cpuid_count};

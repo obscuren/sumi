@@ -32,6 +32,7 @@
 //!
 //! Each kind has its own vector; the handlers run with interrupts off and take no sleeping lock:
 //! - [`VECTOR_RESCHEDULE`]: look at the run queue now (`sched::reschedule_interrupt`).
+//! - [`tlb::VECTOR_SHOOTDOWN`]: flush the range in this core's shootdown mailbox (`tlb`).
 //! - [`VECTOR_CALL`]: run the function [`call_on`] posted in this core's mailbox.
 //! - [`VECTOR_HALT`]: stop for good.
 //!
@@ -53,7 +54,7 @@ use x86_64::instructions::{hlt, interrupts};
 
 use super::percpu::{self, MAX_CPUS};
 use super::trap::TrapFrame;
-use super::{apic, cpu, idt};
+use super::{apic, cpu, idt, tlb};
 use crate::boot::{self, MpInfo};
 use crate::klog::{kok, kwarn};
 use crate::mm::{kstack, vmm};
@@ -159,6 +160,7 @@ pub fn start_aps() {
     idt::register(VECTOR_RESCHEDULE, reschedule_interrupt);
     idt::register(VECTOR_CALL, call_interrupt);
     idt::register(VECTOR_HALT, halt_interrupt);
+    idt::register(tlb::VECTOR_SHOOTDOWN, tlb::shootdown_interrupt);
     let Some(mp) = boot::mp() else {
         kwarn!(tag: "cpu", "no MP response from the bootloader: core 0 runs alone");
         return;

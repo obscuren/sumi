@@ -58,7 +58,10 @@
 //! `schedule` activates the incoming thread's address space before switching: its process's
 //! for a user thread, the kernel's for a kernel thread (only when CR3 differs). So no thread
 //! ever runs on another process's page tables, and once a user thread has switched out for the
-//! last time no CPU's CR3 refers to its address space any more, which may then be freed.
+//! last time no CPU's CR3 refers to its address space any more, which may then be freed. The
+//! switch also keeps each user address space's set of active cores, which TLB shootdowns aim
+//! at (`vmm::switch_to`): a core joins the incoming one before it loads CR3, and leaves the
+//! outgoing one after.
 //!
 //! A user thread starts as a kernel thread whose entry, [`user_thread_start`], drops to ring 3.
 //! It is preempted by the timer like any other thread: in ring 3 through the trap path (with
@@ -528,9 +531,15 @@ fn switch_to(cpu: &PerCpu, cur: &Thread, next: Arc<Thread>) {
         s.state = ThreadState::Running;
         s.last_cpu = cpu.index();
     }
-    // `next`'s process outlives this activation: it is dropped only with the thread, after it
-    // has been reaped.
-    vmm::switch_to(next.process.as_deref().map(|p| p.root()));
+    // SAFETY: interrupts are off. Each thread's process outlives the thread's activations: it
+    // is dropped only with the thread, after it has been reaped; and `cur`'s address space is
+    // the one loaded here (every switch loads the incoming thread's).
+    unsafe {
+        vmm::switch_to(
+            cur.process.as_deref().map(|p| p.root()),
+            next.process.as_deref().map(|p| p.root()),
+        )
+    };
     let top = next.kstack_top();
     gdt::set_kernel_stack(top);
     cpu.set_kernel_rsp(top);
