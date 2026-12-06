@@ -1,15 +1,20 @@
 //! Kernel objects, and the per-process handle tables that name them.
 
+pub mod channel;
 pub mod handle;
 pub mod job;
 
+use alloc::sync::Arc;
+
 use sumi_abi::rights;
 
-/// What a handle refers to. Later phases add the other kinds (channels, memory, jobs...).
+/// What a handle refers to. Later tasks add the other kinds (memory, jobs, processes...).
 #[derive(Clone, Debug)]
 pub enum Object {
     /// The kernel's debug log; `WRITE` lets the holder log text tagged with its name.
     DebugLog,
+    /// One end of a channel.
+    Channel(Arc<channel::End>),
 }
 
 /// The handles every program started by the kernel (init, the test programs) gets: a debug-log

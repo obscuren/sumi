@@ -76,6 +76,7 @@ fn kmain_thread() {
             &Job::root(),
             user::INIT_ELF,
             "init",
+            user::identity::Identity::ROOT,
             &object::debug_log_initial(),
         )
         .unwrap_or_else(|e| panic!("init: cannot load: {e:?}"));

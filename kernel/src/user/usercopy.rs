@@ -1,10 +1,10 @@
-//! Checked copies from user memory: the only kernel code that touches user pages.
+//! Checked copies between user and kernel memory: the only kernel code that touches user pages.
 //!
 //! A user range is accepted only if it lies entirely below `USER_TOP` (without overflowing) and
-//! every page in it is mapped present and user-accessible in the current process's address
-//! space. The copy then runs between `stac` and `clac`, the only window in which SMAP lets the
-//! kernel read user pages. Copying zero bytes always succeeds and touches no page, whatever the
-//! address.
+//! every page in it is mapped present and user-accessible (and, to be written, writable) in the
+//! current process's address space. The copy then runs between `stac` and `clac`, the only
+//! window in which SMAP lets the kernel touch user pages. Copying zero bytes always succeeds and
+//! touches no page, whatever the address.
 //!
 //! The check and the copy cannot race with an unmap: nothing unmaps user pages yet. A system
 //! call may be preempted between them, but its process has only this one thread, and the
@@ -33,6 +33,40 @@ pub fn copy_from_user(dst: &mut [u8], src: u64) -> Result<(), Error> {
     }
     let process = sched::current_process().ok_or(Error::Fault)?;
     copy_from(&process.space, dst, src)
+}
+
+/// Copies `src` to user address `dst` of the running thread's process. Fails with
+/// `Error::Fault` if the range is not writable user memory or the running thread is a kernel
+/// thread.
+pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), Error> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let process = sched::current_process().ok_or(Error::Fault)?;
+    copy_to(&process.space, dst, src)
+}
+
+/// [`copy_to_user`] into `space`, which must be the active address space, of at least one byte
+/// (the caller handles empty copies).
+fn copy_to(space: &AddressSpace, dst: u64, src: &[u8]) -> Result<(), Error> {
+    debug_assert!(!src.is_empty(), "usercopy: empty copies return early");
+    check_user_writable(space, dst, src.len() as u64)?;
+    assert!(space.is_active(), "usercopy: address space is not active");
+    let smap = smap_enabled();
+    // SAFETY: every page of `dst..dst + len` is mapped present, user-accessible and writable in
+    // the active address space (checked above, and nothing can unmap it meanwhile — see the
+    // module docs), so the writes are valid; `src` is kernel memory, so the ranges do not
+    // overlap. `stac`/`clac` as in `copy_from`.
+    unsafe {
+        if smap {
+            asm!("stac", options(nostack));
+        }
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, src.len());
+        if smap {
+            asm!("clac", options(nostack));
+        }
+    }
+    Ok(())
 }
 
 /// [`copy_from_user`] from `space`, which must be the active address space, of at least one
@@ -75,13 +109,32 @@ pub fn check_user_bounds(src: u64, len: u64) -> Result<(), Error> {
 /// Checks that `src..src + len` lies below `USER_TOP` and that each of its pages is mapped
 /// present and user-accessible in `space`. An empty range always passes.
 fn check_user_range(space: &AddressSpace, src: u64, len: u64) -> Result<(), Error> {
+    check_pages(space, src, len, PageTableFlags::empty())
+}
+
+/// Like the check before a read, plus every page writable: `Fault` unless [`copy_to_user`]
+/// into `dst..dst + len` of `space` would succeed. Lets a caller check a range before it
+/// commits to anything (nothing unmaps user pages meanwhile; see the module docs). Takes no
+/// lock and reads only page tables.
+pub fn check_user_writable(space: &AddressSpace, dst: u64, len: u64) -> Result<(), Error> {
+    check_pages(space, dst, len, PageTableFlags::WRITABLE)
+}
+
+/// Checks that `start..start + len` lies below `USER_TOP` and that each of its pages is mapped
+/// present, user-accessible and with `extra`, in `space`. An empty range always passes.
+fn check_pages(
+    space: &AddressSpace,
+    start: u64,
+    len: u64,
+    extra: PageTableFlags,
+) -> Result<(), Error> {
     if len == 0 {
         return Ok(());
     }
-    check_user_bounds(src, len)?;
-    let end = src + len;
-    let required = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-    let mut page = src & !(PAGE_SIZE - 1);
+    check_user_bounds(start, len)?;
+    let end = start + len;
+    let required = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | extra;
+    let mut page = start & !(PAGE_SIZE - 1);
     while page < end {
         // `page < USER_TOP`, so it is canonical.
         match space.translate(VirtAddr::new(page)) {
@@ -146,6 +199,36 @@ mod tests {
         assert_eq!(copy_from(&space, &mut buf, 0x40_2000), Err(Error::Fault));
         // A kernel thread has no user memory at all.
         assert_eq!(copy_from_user(&mut buf, 0x40_0000), Err(Error::Fault));
+        assert_eq!(copy_to_user(0x40_0000, &buf), Err(Error::Fault));
+    });
+
+    ktest!(usercopy_writes_only_writable_pages, {
+        let mut space = test_space();
+        let rw = USER_RO | PageTableFlags::WRITABLE;
+        space.map_new(VirtAddr::new(0x40_4000), rw).expect("map");
+        space.map_new(VirtAddr::new(0x40_5000), rw).expect("map");
+        let ok = |dst: u64, len: u64| check_user_writable(&space, dst, len);
+        assert_eq!(ok(0x40_4000, 0x2000), Ok(()));
+        assert_eq!(ok(0x40_0000, 1), Err(Error::Fault), "read-only");
+        assert_eq!(
+            ok(0x40_3fff, 2),
+            Err(Error::Fault),
+            "starts on a kernel page"
+        );
+        assert_eq!(ok(0x40_5fff, 2), Err(Error::Fault), "runs past the mapping");
+        assert_eq!(ok(0x40_3000, 0), Ok(()), "empty");
+        assert_eq!(ok(USER_TOP - 1, 2), Err(Error::Fault), "crosses USER_TOP");
+        // Copies there land, across the page boundary.
+        interrupts::disable();
+        space.activate();
+        let res = copy_to(&space, 0x40_4ffc, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut back = [0u8; 8];
+        let read = copy_from(&space, &mut back, 0x40_4ffc);
+        let denied = copy_to(&space, 0x40_0000, &[9]);
+        vmm::switch_to(None);
+        interrupts::enable();
+        assert_eq!((res, read, denied), (Ok(()), Ok(()), Err(Error::Fault)));
+        assert_eq!(back, [1, 2, 3, 4, 5, 6, 7, 8]);
     });
 
     ktest!(usercopy_of_nothing_touches_no_page, {
@@ -163,6 +246,8 @@ mod tests {
             assert_eq!(check_user_bounds(src, 0), Ok(()), "src {src:#x}");
             // Not even from a kernel thread, which has no user memory at all.
             assert_eq!(copy_from_user(&mut [], src), Ok(()), "src {src:#x}");
+            assert_eq!(copy_to_user(src, &[]), Ok(()), "src {src:#x}");
+            assert_eq!(check_user_writable(&space, src, 0), Ok(()), "src {src:#x}");
         }
     });
 

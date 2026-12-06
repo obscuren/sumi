@@ -9,8 +9,11 @@
 use core::arch::{asm, naked_asm};
 use core::fmt::{self, Write};
 
-pub use sumi_abi::{Error, Handle, rights};
-use sumi_abi::{SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_YIELD};
+pub use sumi_abi::{Error, Handle, MsgInfo, Stamp, rights};
+use sumi_abi::{
+    SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_DEBUG_WRITE, SYS_EXIT,
+    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_YIELD,
+};
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
 /// clearing `rbp` ends frame-pointer walks, and the `call` gives `start` the ABI's alignment.
@@ -72,6 +75,31 @@ fn syscall3(nr: u64, a: u64, b: u64, c: u64) -> i64 {
     result
 }
 
+/// Makes system call `nr` with six arguments; returns the raw result. The kernel may write
+/// the user memory the arguments name.
+fn syscall6(nr: u64, args: [u64; 6]) -> i64 {
+    let result;
+    // SAFETY: the kernel only touches user memory named by the arguments, and only after
+    // checking the range. `syscall` clobbers rcx and r11 and preserves every other register
+    // but rax. Not `readonly`: the kernel may write memory the arguments name.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr => result,
+            in("rdi") args[0],
+            in("rsi") args[1],
+            in("rdx") args[2],
+            in("r10") args[3],
+            in("r8") args[4],
+            in("r9") args[5],
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        )
+    };
+    result
+}
+
 /// Logs `s` through the debug-log handle `h` (tagged with the process name). Text longer than
 /// the kernel's limit is truncated.
 pub fn debug_write(h: Handle, s: &str) -> Result<(), Error> {
@@ -94,6 +122,77 @@ pub fn handle_close(h: Handle) -> Result<(), Error> {
 pub fn handle_duplicate(h: Handle, rights: u32) -> Result<Handle, Error> {
     let new = check(syscall3(SYS_HANDLE_DUPLICATE, h.0 as u64, rights as u64, 0))?;
     u32::try_from(new).map(Handle).map_err(|_| Error::Invalid)
+}
+
+/// Creates a channel; returns the handles of its two ends.
+pub fn channel_create() -> Result<(Handle, Handle), Error> {
+    let mut out = [0u32; 2];
+    check(channel_create_raw(out.as_mut_ptr() as u64))?;
+    Ok((Handle(out[0]), Handle(out[1])))
+}
+
+/// The raw `channel_create(out)` system call: returns 0 or a negative [`Error`] code.
+pub fn channel_create_raw(out: u64) -> i64 {
+    syscall6(SYS_CHANNEL_CREATE, [out, 0, 0, 0, 0, 0])
+}
+
+/// Sends `bytes` and `handles` through the channel end `h`. On success the handles are no
+/// longer this process's; on error nothing was sent and they all still are.
+pub fn channel_write(h: Handle, bytes: &[u8], handles: &[Handle]) -> Result<(), Error> {
+    check(channel_write_raw(
+        h,
+        bytes.as_ptr() as u64,
+        bytes.len() as u64,
+        handles.as_ptr() as u64,
+        handles.len() as u64,
+    ))
+    .map(|_| ())
+}
+
+/// The raw `channel_write(h, bytes, len, handles, nhandles)` system call, with any arguments
+/// (the kernel checks them): returns 0 or a negative [`Error`] code.
+pub fn channel_write_raw(h: Handle, bytes: u64, len: u64, handles: u64, nhandles: u64) -> i64 {
+    syscall6(
+        SYS_CHANNEL_WRITE,
+        [h.0 as u64, bytes, len, handles, nhandles, 0],
+    )
+}
+
+/// Takes the oldest message queued for the channel end `h`: its bytes go to the start of
+/// `buf`, its handles (now this process's) to the start of `handles`, and its sizes and stamp
+/// to `info`. Never blocks: `ShouldWait` if nothing is queued. If `buf` or `handles` is too
+/// small the result is `Invalid`, `info` still gets the sizes, and the message stays queued.
+pub fn channel_read(
+    h: Handle,
+    buf: &mut [u8],
+    handles: &mut [Handle],
+    info: &mut MsgInfo,
+) -> Result<(), Error> {
+    check(channel_read_raw(
+        h,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        handles.as_mut_ptr() as u64,
+        handles.len() as u64,
+        info as *mut MsgInfo as u64,
+    ))
+    .map(|_| ())
+}
+
+/// The raw `channel_read(h, buf, buf_len, handles, handles_cap, info)` system call, with any
+/// arguments (the kernel checks them): returns 0 or a negative [`Error`] code.
+pub fn channel_read_raw(
+    h: Handle,
+    buf: u64,
+    buf_len: u64,
+    handles: u64,
+    handles_cap: u64,
+    info: u64,
+) -> i64 {
+    syscall6(
+        SYS_CHANNEL_READ,
+        [h.0 as u64, buf, buf_len, handles, handles_cap, info],
+    )
 }
 
 /// Ends the process with `code`.

@@ -1,15 +1,19 @@
 //! The system call handlers (numbers and errors from `sumi-abi`).
 
+use alloc::sync::Arc;
 use core::fmt;
 
 use sumi_abi::{
-    DEBUG_WRITE_MAX, Error, Handle, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE,
+    DEBUG_WRITE_MAX, Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, SYS_CHANNEL_CREATE,
+    SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE,
     SYS_HANDLE_DUPLICATE, SYS_YIELD, rights,
 };
 
-use super::usercopy::{check_user_bounds, copy_from_user};
+use super::usercopy::{check_user_bounds, check_user_writable, copy_from_user, copy_to_user};
 use crate::klog::{self, Level};
 use crate::object::Object;
+use crate::object::channel::{self, END_RIGHTS, End, Message};
+use crate::object::handle::HandleTable;
 use crate::sched;
 
 /// Test-only system call (ktest builds): returns 1 if the system call body runs with
@@ -24,6 +28,9 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_DEBUG_WRITE => debug_write(args[0], args[1], args[2]),
         SYS_HANDLE_CLOSE => handle_close(args[0]),
         SYS_HANDLE_DUPLICATE => handle_duplicate(args[0], args[1]),
+        SYS_CHANNEL_CREATE => channel_create(args[0]),
+        SYS_CHANNEL_WRITE => channel_write(args[0], args[1], args[2], args[3], args[4]),
+        SYS_CHANNEL_READ => channel_read(args),
         SYS_EXIT => sched::exit(args[0] as i64),
         SYS_YIELD => {
             sched::yield_now();
@@ -34,7 +41,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         _ => Err(Error::BadSyscall),
     };
     match result {
-        // Results are small (at most DEBUG_WRITE_MAX, or a 32-bit handle), so they stay
+        // Results are small (at most DEBUG_WRITE_MAX, a 32-bit handle, or 0), so they stay
         // non-negative.
         Ok(value) => value as i64,
         Err(e) => e as i64,
@@ -48,6 +55,33 @@ fn handle_arg(value: u64) -> Result<Handle, Error> {
         .map_err(|_| Error::BadHandle)
 }
 
+/// The object `h` names in `table`, as picked by `kind`, if `h` holds all of `required`:
+/// `BadHandle` for no such handle, `WrongType` if `kind` does not accept the object, then
+/// `AccessDenied` if a right is missing. The type is checked before the rights, so using a
+/// handle for the wrong kind of call is always `WrongType`.
+fn lookup<T>(
+    table: &HandleTable,
+    h: Handle,
+    required: u32,
+    kind: impl FnOnce(Object) -> Option<T>,
+) -> Result<T, Error> {
+    // A clone; if it is dropped here (wrong type), the table still holds the object.
+    let (object, have) = table.get(h, 0)?;
+    let object = kind(object).ok_or(Error::WrongType)?;
+    if have & required != required {
+        return Err(Error::AccessDenied);
+    }
+    Ok(object)
+}
+
+/// The channel end `h` names, if `h` holds `required`.
+fn channel_end(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<End>, Error> {
+    lookup(table, h, required, |object| match object {
+        Object::Channel(end) => Some(end),
+        _ => None,
+    })
+}
+
 /// `debug_write(h, ptr, len)`: logs the bytes at `ptr` at Info level, tagged with the process
 /// name, made safe for one log line by [`Sanitized`]. Returns `len`.
 ///
@@ -58,8 +92,15 @@ fn handle_arg(value: u64) -> Result<Handle, Error> {
 fn debug_write(h: u64, ptr: u64, len: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
-    let (object, _) = process.handles.lock().get(h, rights::WRITE)?;
-    let Object::DebugLog = object;
+    lookup(
+        &process.handles.lock(),
+        h,
+        rights::WRITE,
+        |object| match object {
+            Object::DebugLog => Some(()),
+            _ => None,
+        },
+    )?;
     check_user_bounds(ptr, len)?;
     if len > DEBUG_WRITE_MAX as u64 {
         return Err(Error::Invalid);
@@ -93,6 +134,122 @@ fn handle_duplicate(h: u64, new_rights: u64) -> Result<u64, Error> {
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let new = process.handles.lock().duplicate(h, new_rights)?;
     Ok(u64::from(new.0))
+}
+
+/// `channel_create(out)`: creates a channel charged to the caller's job, puts both ends in its
+/// table and writes their handles to `out` (two `u32`s). Returns 0. All or nothing: on error
+/// no handle is left in the table and nothing stays charged.
+fn channel_create(out: u64) -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::Fault)?;
+    let mut values = [0u8; 8];
+    check_user_writable(&process.space, out, values.len() as u64)?;
+    let (a, b) = channel::create(&process.job)?;
+    let mut table = process.handles.lock();
+    // The table gets clones, so if an insert fails, dropping what it held tears nothing
+    // down under the lock; `a` and `b` are dropped after it.
+    let pair = table
+        .insert(Object::Channel(a.clone()), END_RIGHTS)
+        .and_then(
+            |ha| match table.insert(Object::Channel(b.clone()), END_RIGHTS) {
+                Ok(hb) => Ok((ha, hb)),
+                Err(e) => {
+                    let _ = table.remove(ha);
+                    Err(e)
+                }
+            },
+        );
+    drop(table);
+    let (ha, hb) = pair?;
+    values[..4].copy_from_slice(&ha.0.to_ne_bytes());
+    values[4..].copy_from_slice(&hb.0.to_ne_bytes());
+    if let Err(e) = copy_to_user(out, &values) {
+        // Checked above, so not expected; undo rather than leave handles the caller never saw.
+        let mut table = process.handles.lock();
+        let removed = [table.remove(ha), table.remove(hb)];
+        drop(table);
+        drop(removed);
+        return Err(e);
+    }
+    Ok(0)
+}
+
+/// `channel_write(h, bytes, len, handles, nhandles)`: sends a message through the channel end
+/// `h` (see [`End::write`] for the all-or-nothing rules). Returns 0.
+///
+/// Order of checks: `h` (`BadHandle`, `WrongType`, `AccessDenied`); the limits (`Invalid`);
+/// the handle list and the payload (`Fault`); the job's room for the message (`NoMemory`);
+/// then, under the handle-table lock, `h` again and everything [`End::write`] checks.
+fn channel_write(h: u64, bytes: u64, len: u64, handles: u64, nhandles: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    // Early, so a misused handle is reported before anything else.
+    channel_end(&process.handles.lock(), h, rights::WRITE)?;
+    if len > MSG_MAX_BYTES as u64 || nhandles > MSG_MAX_HANDLES as u64 {
+        return Err(Error::Invalid);
+    }
+    let (len, nhandles) = (len as usize, nhandles as usize);
+    let mut raw = [0u8; 4 * MSG_MAX_HANDLES];
+    copy_from_user(&mut raw[..4 * nhandles], handles)?;
+    let mut list = [Handle(0); MSG_MAX_HANDLES];
+    for (h, value) in list.iter_mut().zip(raw.as_chunks::<4>().0) {
+        *h = Handle(u32::from_ne_bytes(*value));
+    }
+    let stamp = process.identity.stamp(process.pid);
+    let mut message = Message::new(&process.job, stamp, len, nhandles)?;
+    copy_from_user(message.bytes_mut(), bytes)?;
+    let mut table = process.handles.lock();
+    // On error the message, which holds no handles yet, is dropped under the lock: that only
+    // frees its memory and releases its charge.
+    let result = channel_end(&table, h, rights::WRITE)
+        .and_then(|end| end.write(message, &mut table, &list[..nhandles]));
+    drop(table);
+    result.map(|()| 0)
+}
+
+/// `channel_read(h, buf, buf_len, handles_out, handles_cap, info_out)`: takes the oldest
+/// message queued for the channel end `h` (see [`End::read`]). Returns 0.
+///
+/// The ranges the message will be copied to are checked (`Fault`) before it leaves the queue,
+/// so the copies after cannot fail (nothing unmaps user pages; see `usercopy`). `info_out`
+/// receives a zero-padded image of the [`MsgInfo`], also when the result is `Invalid` for a
+/// buffer that is too small.
+fn channel_read(args: [u64; 6]) -> Result<u64, Error> {
+    let [h, buf, buf_len, handles_out, handles_cap, info_out] = args;
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let space = &process.space;
+    let mut table = process.handles.lock();
+    let end = channel_end(&table, h, rights::READ)?;
+    let result = end.read(&mut table, buf_len as usize, handles_cap as usize, |info| {
+        check_user_writable(space, buf, u64::from(info.bytes))?;
+        check_user_writable(space, handles_out, 4 * u64::from(info.handles))?;
+        check_user_writable(space, info_out, size_of::<MsgInfo>() as u64)
+    });
+    drop(table);
+    drop(end);
+    match result {
+        Ok(received) => {
+            let mut raw = [0u8; 4 * MSG_MAX_HANDLES];
+            for (dst, h) in raw
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(received.handles())
+            {
+                *dst = h.0.to_ne_bytes();
+            }
+            copy_to_user(buf, received.bytes())?;
+            copy_to_user(handles_out, &raw[..4 * received.handles().len()])?;
+            copy_to_user(info_out, &received.info.to_bytes())?;
+            // Dropping `received` releases the message's charge: it has been read.
+            Ok(0)
+        }
+        Err((e, Some(info))) => {
+            copy_to_user(info_out, &info.to_bytes())?;
+            Err(e)
+        }
+        Err((e, None)) => Err(e),
+    }
 }
 
 /// Displays user bytes as text that cannot break out of its log line: each invalid UTF-8
@@ -138,13 +295,24 @@ mod tests {
         assert_eq!(dispatch(999, [0; 6]), Error::BadSyscall as i64);
         // A kernel thread has no process, so no handles: every handle is bad. (The argument
         // checks behind a valid handle are covered by the user-mode tests.)
-        for nr in [SYS_DEBUG_WRITE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE] {
+        for nr in [
+            SYS_DEBUG_WRITE,
+            SYS_HANDLE_CLOSE,
+            SYS_HANDLE_DUPLICATE,
+            SYS_CHANNEL_WRITE,
+            SYS_CHANNEL_READ,
+        ] {
             assert_eq!(
                 dispatch(nr, [1, 0x40_0000, 1, 0, 0, 0]),
                 Error::BadHandle as i64,
                 "call {nr}"
             );
         }
+        // `channel_create` takes no handle; a kernel thread has no memory to write them to.
+        assert_eq!(
+            dispatch(SYS_CHANNEL_CREATE, [0x40_0000, 0, 0, 0, 0, 0]),
+            Error::Fault as i64
+        );
         // Handle values that do not fit 32 bits are bad whatever the process.
         assert_eq!(
             dispatch(SYS_DEBUG_WRITE, [1 << 32, 0x40_0000, 1, 0, 0, 0]),

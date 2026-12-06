@@ -51,7 +51,7 @@ const KERNEL_HEAP_RESERVE: u64 = 8 << 20;
 const KERNEL_FRAME_RESERVE: u64 = 1024;
 
 /// The heap a linked-list entry holding a `T` takes: two links and the element.
-const fn entry_bytes<T>() -> u64 {
+pub const fn entry_bytes<T>() -> u64 {
     size_of::<(usize, usize, T)>() as u64
 }
 
@@ -295,6 +295,7 @@ mod tests {
     use crate::object::debug_log_initial;
     use crate::sched::{self, ExitStatus};
     use crate::user::TEST_EXIT_ZERO_ELF;
+    use crate::user::identity::Identity;
     use crate::user::loader::{LoadError, spawn_user};
 
     const UNLIMITED: JobLimits = JobLimits::UNLIMITED;
@@ -309,7 +310,13 @@ mod tests {
     }
 
     fn spawn_exit_zero(job: &Arc<Job>) -> Result<sched::ThreadId, LoadError> {
-        spawn_user(job, TEST_EXIT_ZERO_ELF, "exit_zero", &debug_log_initial())
+        spawn_user(
+            job,
+            TEST_EXIT_ZERO_ELF,
+            "exit_zero",
+            Identity::ROOT,
+            &debug_log_initial(),
+        )
     }
 
     ktest!(charges_reach_ancestors, {

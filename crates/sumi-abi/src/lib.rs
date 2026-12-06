@@ -21,6 +21,38 @@ pub const SYS_HANDLE_CLOSE: u64 = 4;
 /// `handle_duplicate(h, rights)`: a new handle to the object of `h` with `rights`, which must
 /// be a subset of the rights of `h`; `h` needs [`rights::DUPLICATE`]. Returns the new handle.
 pub const SYS_HANDLE_DUPLICATE: u64 = 5;
+/// `channel_create(out: *mut [u32; 2])`: creates a channel and writes the handles of its two
+/// ends to `out`. Both get [`rights::READ`], [`rights::WRITE`], [`rights::WAIT`] and
+/// [`rights::TRANSFER`], never [`rights::DUPLICATE`], so each end has exactly one holder.
+/// Returns 0. `Fault` if `out` is not writable user memory, `NoMemory` if the caller's job or
+/// handle table has no room.
+pub const SYS_CHANNEL_CREATE: u64 = 6;
+/// `channel_write(h, bytes, len, handles: *const u32, nhandles)`: sends a message of `len`
+/// (≤ [`MSG_MAX_BYTES`]) bytes and `nhandles` (≤ [`MSG_MAX_HANDLES`]) handles through the
+/// channel end `h`, which needs [`rights::WRITE`]; returns 0. The kernel stamps the message
+/// with the caller's identity ([`Stamp`]).
+///
+/// All or nothing: on any error nothing is sent and every listed handle stays with the
+/// caller. On success the listed handles leave the caller's table. Errors: for `h`
+/// `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` for a limit passed; `Fault` for
+/// unreadable memory; for a listed handle `BadHandle`, `AccessDenied` (no
+/// [`rights::TRANSFER`]), or `Invalid` (`h` itself, or a handle listed twice); `PeerClosed` if
+/// the other end is closed; `ShouldWait` if [`CHANNEL_QUEUE_MAX`] messages are already queued;
+/// `NoMemory` if the caller's job has no room for the message. A message is charged to the
+/// sender's job until it is read.
+pub const SYS_CHANNEL_WRITE: u64 = 7;
+/// `channel_read(h, buf, buf_len, handles_out: *mut u32, handles_cap, info_out: *mut MsgInfo)`:
+/// takes the oldest message queued for the channel end `h`, which needs [`rights::READ`]:
+/// copies its bytes to `buf`, the handles it carried (now in the caller's table) to
+/// `handles_out`, and its sizes and stamp to `info_out`. Returns 0. Never blocks.
+///
+/// Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `ShouldWait` if nothing is
+/// queued and the other end is open, `PeerClosed` if nothing is queued and it is closed;
+/// `Invalid` if `buf_len` or `handles_cap` is too small (`info_out` still receives the sizes
+/// and the message stays queued); `Fault` if a range is not writable user memory, `NoMemory`
+/// if the caller's handle table cannot take the handles. On any error the message stays
+/// queued.
+pub const SYS_CHANNEL_READ: u64 = 8;
 
 /// Largest `len` accepted by `debug_write`.
 pub const DEBUG_WRITE_MAX: usize = 4096;
@@ -139,6 +171,77 @@ impl JobLimits {
     };
 }
 
+/// Who sent a message: written by the kernel from the sender's process, never by the sender.
+///
+/// It has 4 bytes of tail padding (84 bytes of fields, 88 in all); the kernel writes them as
+/// zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Stamp {
+    /// The sender's process id.
+    pub pid: u64,
+    /// The sender's user id.
+    pub uid: u32,
+    /// The sender's primary group.
+    pub gid: u32,
+    /// How many of `groups` are the sender's supplementary groups (≤ [`MAX_GROUPS`]).
+    pub ngroups: u32,
+    /// The supplementary groups; entries from `ngroups` on are zero.
+    pub groups: [u32; MAX_GROUPS],
+}
+
+/// What `channel_read` reports about a message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct MsgInfo {
+    /// Who sent it.
+    pub stamp: Stamp,
+    /// Its size in bytes.
+    pub bytes: u32,
+    /// How many handles it carries.
+    pub handles: u32,
+}
+
+impl MsgInfo {
+    /// The bytes of this value as user space sees it, padding included (as zero). The kernel
+    /// copies this image, never the value itself, so no kernel memory leaks through padding.
+    pub fn to_bytes(&self) -> [u8; size_of::<MsgInfo>()] {
+        let mut out = [0u8; size_of::<MsgInfo>()];
+        let mut put = |offset: usize, bytes: &[u8]| {
+            out[offset..offset + bytes.len()].copy_from_slice(bytes);
+        };
+        let stamp = core::mem::offset_of!(MsgInfo, stamp);
+        let s = &self.stamp;
+        put(
+            stamp + core::mem::offset_of!(Stamp, pid),
+            &s.pid.to_ne_bytes(),
+        );
+        put(
+            stamp + core::mem::offset_of!(Stamp, uid),
+            &s.uid.to_ne_bytes(),
+        );
+        put(
+            stamp + core::mem::offset_of!(Stamp, gid),
+            &s.gid.to_ne_bytes(),
+        );
+        let ngroups = core::mem::offset_of!(Stamp, ngroups);
+        put(stamp + ngroups, &s.ngroups.to_ne_bytes());
+        let groups = stamp + core::mem::offset_of!(Stamp, groups);
+        for (i, g) in s.groups.iter().enumerate() {
+            put(groups + 4 * i, &g.to_ne_bytes());
+        }
+        put(
+            core::mem::offset_of!(MsgInfo, bytes),
+            &self.bytes.to_ne_bytes(),
+        );
+        put(
+            core::mem::offset_of!(MsgInfo, handles),
+            &self.handles.to_ne_bytes(),
+        );
+        out
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i64)]
 pub enum Error {
@@ -235,6 +338,63 @@ mod tests {
         assert_eq!((MAX_GROUPS, SPAWN_MAX_HANDLES), (16, 64));
         assert_eq!((SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD), (1, 2, 3));
         assert_eq!((SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE), (4, 5));
+        assert_eq!(
+            (SYS_CHANNEL_CREATE, SYS_CHANNEL_WRITE, SYS_CHANNEL_READ),
+            (6, 7, 8)
+        );
+    }
+
+    #[test]
+    fn stamp_and_msg_info_layout_is_stable() {
+        use core::mem::{align_of, offset_of, size_of};
+        // 84 bytes of fields, padded to 88 (ruling R12).
+        assert_eq!((size_of::<Stamp>(), align_of::<Stamp>()), (88, 8));
+        assert_eq!((size_of::<MsgInfo>(), align_of::<MsgInfo>()), (96, 8));
+        assert_eq!(
+            (
+                offset_of!(Stamp, pid),
+                offset_of!(Stamp, uid),
+                offset_of!(Stamp, gid),
+                offset_of!(Stamp, ngroups),
+                offset_of!(Stamp, groups)
+            ),
+            (0, 8, 12, 16, 20)
+        );
+        assert_eq!(
+            (
+                offset_of!(MsgInfo, stamp),
+                offset_of!(MsgInfo, bytes),
+                offset_of!(MsgInfo, handles)
+            ),
+            (0, 88, 92)
+        );
+    }
+
+    #[test]
+    fn msg_info_bytes_have_zero_padding() {
+        let mut groups = [0u32; MAX_GROUPS];
+        for (i, g) in groups.iter_mut().enumerate() {
+            *g = 0x0101_0101 * (i as u32 + 1);
+        }
+        let info = MsgInfo {
+            stamp: Stamp {
+                pid: 0x1122_3344_5566_7788,
+                uid: 0xaaaa_aaaa,
+                gid: 0xbbbb_bbbb,
+                ngroups: 16,
+                groups,
+            },
+            bytes: 0xcccc_cccc,
+            handles: 0xdddd_dddd,
+        };
+        let bytes = info.to_bytes();
+        // The padding at the end of the stamp is zero.
+        assert_eq!(bytes[84..88], [0; 4]);
+        // Every field round-trips through the image.
+        // SAFETY: `bytes` is a fully initialised image of a `MsgInfo`, which is plain data.
+        let back: MsgInfo = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        assert_eq!(back, info);
+        assert_eq!(MsgInfo::default().to_bytes(), [0; 96]);
     }
 
     #[test]

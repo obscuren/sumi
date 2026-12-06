@@ -1,6 +1,7 @@
 //! User processes: loading programs, the system calls they make, and the checked copies
 //! between user and kernel memory.
 
+pub mod identity;
 pub mod loader;
 pub mod syscalls;
 pub mod usercopy;
@@ -15,6 +16,7 @@ use crate::object::handle::HandleTable;
 use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES};
 use crate::sched;
 use crate::sync::IrqSpinLock;
+use identity::Identity;
 
 /// The first userspace program (`user/init`), built by `cargo xtask` and embedded here.
 pub static INIT_ELF: &[u8] = include_bytes!(env!("SUMI_INIT_ELF"));
@@ -35,6 +37,11 @@ pub static TEST_HANDLE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HANDLE_
 /// Test fixture (`user/testprogs`): exits with 0 at once.
 #[cfg(feature = "ktest")]
 pub static TEST_EXIT_ZERO_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_EXIT_ZERO_ELF"));
+
+/// Test fixture (`user/testprogs`): exercises channels; exits with 0 if every rule held, else
+/// with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_CHAN_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_CHAN_RULES_ELF"));
 
 /// The next process id; ids start at 1 and are never reused during a boot.
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
@@ -60,6 +67,8 @@ pub struct Process {
     pub job: Arc<Job>,
     /// Tags the process's `debug_write` output; also its threads' name.
     pub name: &'static str,
+    /// Who the process acts as; the kernel stamps it on every message the process sends.
+    pub identity: Identity,
     pub space: AddressSpace,
     /// What the process can refer to; every system call that acts on an object names it here.
     pub handles: IrqSpinLock<HandleTable>,
@@ -68,12 +77,13 @@ pub struct Process {
 }
 
 impl Process {
-    /// A process of `job` with a new pid, from an address space and a handle table charged to
-    /// that job; the process itself is charged before it is allocated. `NoMemory` if the job
-    /// has no room for it.
+    /// A process of `job` acting as `identity`, with a new pid, from an address space and a
+    /// handle table charged to that job; the process itself is charged before it is
+    /// allocated. `NoMemory` if the job has no room for it.
     pub fn new(
         job: &Arc<Job>,
         name: &'static str,
+        identity: Identity,
         space: AddressSpace,
         handles: HandleTable,
     ) -> Result<Arc<Process>, Error> {
@@ -87,6 +97,7 @@ impl Process {
             pid,
             job: job.clone(),
             name,
+            identity,
             space,
             handles: IrqSpinLock::new(handles),
             _charges: charges,
@@ -110,8 +121,9 @@ mod tests {
     use crate::boot;
     use crate::ktest::ktest;
     use crate::mm::pmm;
-    use crate::object::debug_log_initial;
+    use crate::object::{Object, channel, debug_log_initial};
     use crate::sched::ExitStatus::{Exited, Killed};
+    use crate::user::identity::Identity;
     use crate::user::loader::spawn_user;
     use crate::user::syscalls::SYS_TEST_IRQ_ENABLED;
     use crate::{sched, time};
@@ -311,12 +323,27 @@ mod tests {
         "   syscall",
         "   ud2",
         "sumi_user_long_write_end:",
+        // Writes an empty message on Handle(2); exits with the result.
+        "sumi_user_chan_send:",
+        "   mov eax, {chan_write}",
+        "   mov edi, 2",
+        "   xor esi, esi",
+        "   xor edx, edx",
+        "   xor r10d, r10d",
+        "   xor r8d, r8d",
+        "   syscall",
+        "   mov rdi, rax",
+        "   mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_chan_send_end:",
         ".popsection",
         flag = const FLAG,
         stack = const STACK_TOP - 0x1000,
         exit = const SYS_EXIT,
         yield_ = const SYS_YIELD,
         write = const SYS_DEBUG_WRITE,
+        chan_write = const sumi_abi::SYS_CHANNEL_WRITE,
         irq = const SYS_TEST_IRQ_ENABLED,
         max_writes = const LONG_WRITE_MAX,
         ac_nt_tf = const RFLAGS_AC | RFLAGS_NT | RFLAGS_TF,
@@ -355,6 +382,8 @@ mod tests {
         static sumi_user_irq_end: u8;
         static sumi_user_long_write: u8;
         static sumi_user_long_write_end: u8;
+        static sumi_user_chan_send: u8;
+        static sumi_user_chan_send_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -382,6 +411,17 @@ mod tests {
     /// starts with `data` and a one-page stack below STACK_TOP; returns the thread and FLAG's
     /// frame (which the kernel may write through the HHDM).
     fn spawn_code(code: &[u8], data: &[u8]) -> (sched::ThreadId, PhysAddr) {
+        let (id, flag, _) = spawn_code_as(code, data, Identity::ROOT, &debug_log_initial());
+        (id, flag)
+    }
+
+    /// [`spawn_code`] with `identity` and the `initial` handles; also returns the pid.
+    fn spawn_code_as(
+        code: &[u8],
+        data: &[u8],
+        identity: Identity,
+        initial: &[(Object, u32)],
+    ) -> (sched::ThreadId, PhysAddr, u64) {
         let job = Job::root();
         let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
         let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
@@ -390,12 +430,14 @@ mod tests {
         let flag = map_page(&mut space, FLAG, data, user | nx);
         let rw = user | nx | PageTableFlags::WRITABLE;
         map_page(&mut space, STACK_TOP - 0x1000, &[], rw);
-        let handles =
-            HandleTable::with_initial(&job, &debug_log_initial()).expect("room for the log handle");
-        let process = Process::new(&job, "asm-test", space, handles).expect("room for a process");
+        let handles = HandleTable::with_initial(&job, initial).expect("room for the handles");
+        let process =
+            Process::new(&job, "asm-test", identity, space, handles).expect("room for a process");
+        let pid = process.pid;
         (
             sched::spawn_user(process, CODE, STACK_TOP).expect("a thread"),
             flag,
+            pid,
         )
     }
 
@@ -422,6 +464,7 @@ mod tests {
                 &Job::root(),
                 TEST_FAULT_NULL_ELF,
                 "fault_null",
+                Identity::ROOT,
                 &debug_log_initial(),
             )
             .expect("fault_null loads");
@@ -434,8 +477,14 @@ mod tests {
             "captured log:\n{log}"
         );
         // The kernel is still in a consistent state: a new process runs to completion.
-        let init =
-            spawn_user(&Job::root(), INIT_ELF, "init", &debug_log_initial()).expect("init loads");
+        let init = spawn_user(
+            &Job::root(),
+            INIT_ELF,
+            "init",
+            Identity::ROOT,
+            &debug_log_initial(),
+        )
+        .expect("init loads");
         assert_eq!(sched::join(init), Exited(0));
     });
 
@@ -447,6 +496,7 @@ mod tests {
                     &Job::root(),
                     TEST_FAULT_NULL_ELF,
                     "fault_null",
+                    Identity::ROOT,
                     &debug_log_initial(),
                 )
                 .unwrap(),
@@ -508,6 +558,7 @@ mod tests {
             &Job::root(),
             TEST_FAULT_NULL_ELF,
             "fault_null",
+            Identity::ROOT,
             &debug_log_initial(),
         )
         .expect("fault_null loads");
@@ -519,6 +570,7 @@ mod tests {
             &Job::root(),
             TEST_BAD_PTR_ELF,
             "bad_ptr",
+            Identity::ROOT,
             &debug_log_initial(),
         )
         .expect("bad_ptr loads");
@@ -534,6 +586,7 @@ mod tests {
             &Job::root(),
             TEST_HANDLE_RULES_ELF,
             "handle_rules",
+            Identity::ROOT,
             &crate::object::debug_log_initial(),
         )
         .expect("handle_rules loads");
@@ -542,6 +595,35 @@ mod tests {
             Exited(0),
             "number of the first handle rule that failed"
         );
+    });
+
+    ktest!(chan_rules_hold, {
+        let job = Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED).unwrap();
+        let mut result = None;
+        let mut pid = 0;
+        let log = crate::klog::capture(|| {
+            let id = spawn_user(
+                &job,
+                TEST_CHAN_RULES_ELF,
+                "chan_rules",
+                Identity::ROOT,
+                &debug_log_initial(),
+            )
+            .expect("chan_rules loads");
+            pid = job.pids()[0];
+            result = Some(sched::join(id));
+        });
+        assert_eq!(
+            result,
+            Some(Exited(0)),
+            "number of the first channel rule that failed; log:\n{log}"
+        );
+        // Its messages carried its own pid.
+        assert!(
+            log.contains(&alloc::format!("chan_rules stamp pid {pid}\n")),
+            "pid {pid}; log:\n{log}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 
     ktest!(syscall_abi_preserves_registers, {
@@ -619,6 +701,31 @@ mod tests {
             ticks >= elapsed_ms / 16,
             "{ticks} ticks in {elapsed_ms} ms ({writes} writes)"
         );
+    });
+
+    ktest!(stamp_carries_groups, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_chan_send,
+            &raw const sumi_user_chan_send_end,
+        );
+        let (a, b) = channel::create(&Job::root()).expect("room for a channel");
+        let identity = Identity::new(1000, 100, &[10, 20]).unwrap();
+        let initial = [
+            debug_log_initial()[0].clone(),
+            (Object::Channel(a), channel::END_RIGHTS),
+        ];
+        let (id, _, pid) = spawn_code_as(code, &[], identity, &initial);
+        assert_eq!(sched::join(id), Exited(0), "the channel_write result");
+        let mut table = HandleTable::new(&Job::root());
+        let got = b.read(&mut table, 0, 0, |_| Ok(())).expect("a message");
+        let stamp = got.info.stamp;
+        assert_eq!(
+            (stamp.pid, stamp.uid, stamp.gid, stamp.ngroups),
+            (pid, 1000, 100, 2)
+        );
+        assert_eq!(stamp.groups[..2], [10, 20]);
+        assert!(stamp.groups[2..].iter().all(|&g| g == 0));
     });
 
     ktest!(sysret_sanitizes_user_rflags, {

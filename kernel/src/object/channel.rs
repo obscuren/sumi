@@ -1,0 +1,618 @@
+//! Channels: the only IPC in Sumi.
+//!
+//! A channel has two ends. A message written on one end is read from the other, oldest first:
+//! up to [`MSG_MAX_BYTES`] bytes and [`MSG_MAX_HANDLES`] handles, which leave the writer's
+//! handle table and enter the reader's. The kernel stamps every message with the writer's
+//! identity ([`Stamp`]); the writer has no say in it.
+//!
+//! # Rules
+//!
+//! - **All or nothing.** A write checks every listed handle (it exists, has `TRANSFER`, is not
+//!   the end being written on, is listed once), the limits, the peer, the queue space and the
+//!   job charge before anything moves; only then do the handles leave the writer's table. A
+//!   read checks the sizes, the caller's buffers and the room in the reader's table before the
+//!   message leaves the queue.
+//! - **Accounting.** A channel (its shared state and both ends) is charged to the creator's
+//!   job; a message (payload, handle slots and list entry) to the writer's job, until it is
+//!   read. Each end's queue holds at most [`CHANNEL_QUEUE_MAX`] messages.
+//! - **Closing.** When an end closes (its last reference is dropped), every message still
+//!   queued in either direction is freed: those it wrote, which its peer had not read, and
+//!   those written to it. A write to a closed peer is `PeerClosed`, and so is a read of an
+//!   empty queue whose writer has closed.
+//!
+//! # No leaks, no recursion
+//!
+//! Ends never carry `DUPLICATE`, so each end has exactly one holder at a time: a handle table
+//! or a queued message. An end can only be put into a message while it sits in a table, and
+//! the end written on must be in a table too, so the "is queued behind" relation between ends
+//! never forms a cycle, except an end written on itself, which `write` refuses. In particular
+//! an end sent to its own peer (sitting in the queue the peer reads) is freed when either end
+//! of the pair closes, since a close frees both directions.
+//!
+//! Ends hold their channel's shared state ([`Core`]) strongly and never each other, so an
+//! end's memory is freed when it closes. Messages can nest channel ends to any depth, so
+//! closing one tears the nest down iteratively ([`teardown`]), never by recursion.
+
+use alloc::collections::LinkedList;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+
+use sumi_abi::{
+    CHANNEL_QUEUE_MAX, Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, Stamp, rights,
+};
+
+use super::Object;
+use super::handle::HandleTable;
+use super::job::{Charge, ChargeKind, Job, entry_bytes};
+use crate::sync::IrqSpinLock;
+
+/// The rights each end of a new channel gets. Never `DUPLICATE`: an end has one holder.
+pub const END_RIGHTS: u32 = rights::READ | rights::WRITE | rights::WAIT | rights::TRANSFER;
+
+/// What the shared state of a channel costs: the `Core` in its `Arc`.
+const CORE_BYTES: u64 = (size_of::<Core>() + 2 * size_of::<usize>()) as u64;
+/// What each end costs: the `End` in its `Arc`.
+pub const END_BYTES: u64 = (size_of::<End>() + 2 * size_of::<usize>()) as u64;
+/// What a message costs besides its payload: its entry in a queue, and per handle a slot.
+const MESSAGE_BYTES: u64 = entry_bytes::<Message>();
+const HANDLE_SLOT_BYTES: u64 = size_of::<(Object, u32)>() as u64;
+
+/// The state both ends of a channel share.
+struct Core {
+    state: IrqSpinLock<State>,
+    /// [`CORE_BYTES`], to the creator's job.
+    _charge: Charge,
+}
+
+struct State {
+    /// `queues[s]`: the messages written on end `s`, oldest first, which end `1 - s` reads.
+    queues: [LinkedList<Message>; 2],
+    /// Whether end `s` is still open.
+    open: [bool; 2],
+}
+
+/// One end of a channel. It closes when its last reference is dropped.
+pub struct End {
+    core: Arc<Core>,
+    /// 0 or 1.
+    side: usize,
+    /// [`END_BYTES`], to the creator's job.
+    _charge: Charge,
+}
+
+impl fmt::Debug for End {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("End")
+            .field("side", &self.side)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A message: built and charged by the writer's side, then queued by [`End::write`].
+pub struct Message {
+    stamp: Stamp,
+    bytes: Vec<u8>,
+    /// The handles it carries; room for `room` was charged and allocated.
+    handles: Vec<(Object, u32)>,
+    room: usize,
+    /// Payload, handle slots and queue entry, to the writer's job.
+    _charge: Charge,
+}
+
+impl Message {
+    /// A zero-filled message of `len` bytes with room for `nhandles` handles, stamped with
+    /// `stamp`, charged to `job` before anything is allocated. `Invalid` past
+    /// [`MSG_MAX_BYTES`] or [`MSG_MAX_HANDLES`]; `NoMemory` if the job has no room.
+    pub fn new(job: &Arc<Job>, stamp: Stamp, len: usize, nhandles: usize) -> Result<Self, Error> {
+        if len > MSG_MAX_BYTES || nhandles > MSG_MAX_HANDLES {
+            return Err(Error::Invalid);
+        }
+        let cost = MESSAGE_BYTES + len as u64 + nhandles as u64 * HANDLE_SLOT_BYTES;
+        let charge = Job::charge(job, ChargeKind::KernelBytes, cost)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
+        bytes.resize(len, 0);
+        let mut handles = Vec::new();
+        handles
+            .try_reserve_exact(nhandles)
+            .map_err(|_| Error::NoMemory)?;
+        Ok(Message {
+            stamp,
+            bytes,
+            handles,
+            room: nhandles,
+            _charge: charge,
+        })
+    }
+
+    /// The payload, to fill in before writing.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+
+    fn info(&self) -> MsgInfo {
+        MsgInfo {
+            stamp: self.stamp,
+            bytes: self.bytes.len() as u32,
+            handles: self.handles.len() as u32,
+        }
+    }
+}
+
+/// A message taken by [`End::read`]. Its handles are already in the reader's table; its bytes
+/// stay charged to the writer's job until this is dropped.
+pub struct Received {
+    pub info: MsgInfo,
+    message: Message,
+    handles: [Handle; MSG_MAX_HANDLES],
+}
+
+impl Received {
+    pub fn bytes(&self) -> &[u8] {
+        &self.message.bytes
+    }
+
+    /// The reader's new handles, in the order they were written.
+    pub fn handles(&self) -> &[Handle] {
+        &self.handles[..self.info.handles as usize]
+    }
+}
+
+/// Creates a channel, charged to `job`; returns its two ends. `NoMemory` if the job has no
+/// room.
+pub fn create(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
+    let core = Job::charge(job, ChargeKind::KernelBytes, CORE_BYTES)?;
+    let a = Job::charge(job, ChargeKind::KernelBytes, END_BYTES)?;
+    let b = Job::charge(job, ChargeKind::KernelBytes, END_BYTES)?;
+    let core = Arc::new(Core {
+        state: IrqSpinLock::new(State {
+            queues: [LinkedList::new(), LinkedList::new()],
+            open: [true, true],
+        }),
+        _charge: core,
+    });
+    let end = |side, charge| {
+        Arc::new(End {
+            core: core.clone(),
+            side,
+            _charge: charge,
+        })
+    };
+    Ok((end(0, a), end(1, b)))
+}
+
+impl End {
+    fn peer(&self) -> usize {
+        1 - self.side
+    }
+
+    /// Queues `message` for the peer, moving the `handles` from `table` (the writer's, locked
+    /// by the caller) into it. All or nothing: on any error nothing is queued, every handle
+    /// stays in `table` and the message is dropped (releasing its charge).
+    ///
+    /// Errors: `Invalid` for more handles than the message has room for, a handle listed
+    /// twice, or a handle naming this end; `BadHandle` or `AccessDenied` (no `TRANSFER`) for
+    /// a listed handle; `PeerClosed`; `ShouldWait` if the queue is full.
+    pub fn write(
+        &self,
+        message: Message,
+        table: &mut HandleTable,
+        handles: &[Handle],
+    ) -> Result<(), Error> {
+        if handles.len() > message.room {
+            return Err(Error::Invalid);
+        }
+        for (i, &h) in handles.iter().enumerate() {
+            // A clone; the table keeps the object, so dropping it here tears nothing down.
+            let (object, _) = table.get(h, rights::TRANSFER)?;
+            if let Object::Channel(end) = &object
+                && core::ptr::eq(&**end, self)
+            {
+                return Err(Error::Invalid);
+            }
+            if handles[..i].contains(&h) {
+                return Err(Error::Invalid);
+            }
+        }
+        // The queue entry is allocated before the channel lock is taken.
+        let mut entry = LinkedList::new();
+        entry.push_back(message);
+        let mut state = self.core.state.lock();
+        if !state.open[self.peer()] {
+            return Err(Error::PeerClosed);
+        }
+        if state.queues[self.side].len() >= CHANNEL_QUEUE_MAX {
+            return Err(Error::ShouldWait);
+        }
+        // Everything is checked, and `table` stays locked: the handles move.
+        let message = entry.front_mut().expect("the entry holds the message");
+        for &h in handles {
+            let moved = table.remove(h).expect("checked above, under the same lock");
+            // Within the room reserved by `Message::new`, so this does not allocate.
+            message.handles.push(moved);
+        }
+        state.queues[self.side].append(&mut entry);
+        Ok(())
+    }
+
+    /// Takes the oldest message queued for this end, putting its handles into `table` (the
+    /// reader's, locked by the caller). All or nothing: on any error the message stays queued
+    /// and `table` is as it was.
+    ///
+    /// Errors: `ShouldWait` if nothing is queued and the peer is open, `PeerClosed` if it is
+    /// closed; `Invalid`, with the message's info, if it has more than `buf_len` bytes or
+    /// `handles_cap` handles; then whatever `check` returns for the info (the caller checks
+    /// its buffers there); `NoMemory` if `table` cannot take the handles.
+    pub fn read(
+        &self,
+        table: &mut HandleTable,
+        buf_len: usize,
+        handles_cap: usize,
+        check: impl FnOnce(&MsgInfo) -> Result<(), Error>,
+    ) -> Result<Received, (Error, Option<MsgInfo>)> {
+        let mut state = self.core.state.lock();
+        let peer = self.peer();
+        let Some(message) = state.queues[peer].front() else {
+            let empty = if state.open[peer] {
+                Error::ShouldWait
+            } else {
+                Error::PeerClosed
+            };
+            return Err((empty, None));
+        };
+        let info = message.info();
+        if message.bytes.len() > buf_len || message.handles.len() > handles_cap {
+            return Err((Error::Invalid, Some(info)));
+        }
+        check(&info).map_err(|e| (e, None))?;
+        let mut handles = [Handle(0); MSG_MAX_HANDLES];
+        for (i, (object, rights)) in message.handles.iter().enumerate() {
+            match table.insert(object.clone(), *rights) {
+                Ok(h) => handles[i] = h,
+                Err(e) => {
+                    // Take back what went in. These are clones of objects the message still
+                    // holds, so dropping them tears nothing down.
+                    for &h in &handles[..i] {
+                        let _ = table.remove(h);
+                    }
+                    return Err((e, None));
+                }
+            }
+        }
+        let mut message = state.queues[peer]
+            .pop_front()
+            .expect("the queue held this message above");
+        drop(state);
+        // `table` holds clones of every handle now, so these drops tear nothing down.
+        message.handles.clear();
+        Ok(Received {
+            info,
+            message,
+            handles,
+        })
+    }
+
+    /// Marks this end closed and takes every message queued in either direction: once it is
+    /// closed, nobody can read them.
+    fn close(&self) -> LinkedList<Message> {
+        let mut state = self.core.state.lock();
+        state.open[self.side] = false;
+        let [a, b] = &mut state.queues;
+        let mut taken = core::mem::take(a);
+        taken.append(b);
+        taken
+    }
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        teardown(self.close());
+    }
+}
+
+/// Frees `pending` and everything queued behind the channel ends in it, iteratively: an end
+/// whose last reference is in a message is opened up here (its queues join `pending`) before
+/// it is dropped, so its own `drop` finds nothing left to free and never recurses.
+fn teardown(mut pending: LinkedList<Message>) {
+    while let Some(mut message) = pending.pop_front() {
+        for (object, _) in message.handles.drain(..) {
+            if let Object::Channel(end) = object
+                && let Some(end) = Arc::into_inner(end)
+            {
+                pending.append(&mut end.close());
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use alloc::vec::Vec;
+
+    use sumi_abi::{CHANNEL_QUEUE_MAX, JobLimits, MSG_MAX_BYTES, MSG_MAX_HANDLES};
+
+    use super::*;
+    use crate::ktest::ktest;
+    use crate::user::identity::Identity;
+
+    const LOG: u32 = rights::WRITE | rights::TRANSFER;
+
+    fn job() -> Arc<Job> {
+        Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job")
+    }
+
+    /// A table charged to `job` that already has room for 64 handles, so its growth (which
+    /// it keeps, by design) does not show in the job's usage later (ruling R13).
+    fn warm_table(job: &Arc<Job>) -> HandleTable {
+        let mut t = HandleTable::new(job);
+        let hs: Vec<Handle> = (0..64)
+            .map(|_| t.insert(Object::DebugLog, LOG).unwrap())
+            .collect();
+        for h in hs {
+            t.remove(h).unwrap();
+        }
+        t
+    }
+
+    fn stamp() -> Stamp {
+        Identity::ROOT.stamp(1)
+    }
+
+    /// A message from `job` holding `bytes`, with room for `nhandles` handles.
+    fn message(job: &Arc<Job>, bytes: &[u8], nhandles: usize) -> Message {
+        let mut m = Message::new(job, stamp(), bytes.len(), nhandles).expect("room");
+        m.bytes_mut().copy_from_slice(bytes);
+        m
+    }
+
+    /// The channel end `h` names in `t`.
+    fn end(t: &HandleTable, h: Handle) -> Arc<End> {
+        match t.get(h, 0).expect("a handle").0 {
+            Object::Channel(end) => end,
+            other => panic!("not a channel: {other:?}"),
+        }
+    }
+
+    /// Puts both ends of a new channel of `job` into `t`.
+    fn channel(job: &Arc<Job>, t: &mut HandleTable) -> (Handle, Handle) {
+        let (a, b) = create(job).expect("room for a channel");
+        let ha = t.insert(Object::Channel(a), END_RIGHTS).unwrap();
+        let hb = t.insert(Object::Channel(b), END_RIGHTS).unwrap();
+        (ha, hb)
+    }
+
+    fn read_all(end: &End, t: &mut HandleTable) -> Result<Received, Error> {
+        end.read(t, MSG_MAX_BYTES, MSG_MAX_HANDLES, |_| Ok(()))
+            .map_err(|(e, _)| e)
+    }
+
+    ktest!(round_trip_moves_handles, {
+        let job = job();
+        let mut t = warm_table(&job);
+        let (ha, hb) = channel(&job, &mut t);
+        let log = t.insert(Object::DebugLog, LOG).unwrap();
+        end(&t, ha)
+            .write(message(&job, b"hi", 1), &mut t, &[log])
+            .unwrap();
+        assert_eq!(t.get(log, 0).err(), Some(Error::BadHandle));
+        let got = read_all(&end(&t, hb), &mut t).unwrap();
+        assert_eq!((got.info.bytes, got.info.handles), (2, 1));
+        assert_eq!(got.bytes(), b"hi");
+        assert_eq!(got.info.stamp, stamp());
+        let (object, rights) = t.get(got.handles()[0], 0).unwrap();
+        assert!(matches!(object, Object::DebugLog));
+        assert_eq!(rights, LOG);
+    });
+
+    ktest!(failed_write_is_atomic, {
+        // Drives the kernel channel API on a pre-grown table (ruling R13).
+        let job = job();
+        let mut t = warm_table(&job);
+        let (ha, hb) = channel(&job, &mut t);
+        let a = end(&t, ha);
+        let valid = t.insert(Object::DebugLog, LOG).unwrap();
+        let stale = t.insert(Object::DebugLog, LOG).unwrap();
+        t.remove(stale).unwrap();
+        let no_transfer = t.insert(Object::DebugLog, rights::WRITE).unwrap();
+        let before = job.usage();
+        let unchanged = |t: &HandleTable, job: &Arc<Job>, usage: JobLimits| {
+            assert!(t.get(valid, LOG).is_ok(), "the valid handle stays");
+            assert!(t.get(no_transfer, rights::WRITE).is_ok());
+            assert_eq!(job.usage(), usage);
+        };
+        // A valid handle and a stale one.
+        assert_eq!(
+            a.write(message(&job, b"x", 2), &mut t, &[valid, stale]),
+            Err(Error::BadHandle)
+        );
+        unchanged(&t, &job, before);
+        // A handle without TRANSFER.
+        assert_eq!(
+            a.write(message(&job, b"x", 2), &mut t, &[valid, no_transfer]),
+            Err(Error::AccessDenied)
+        );
+        unchanged(&t, &job, before);
+        // The end itself, and a handle listed twice.
+        assert_eq!(
+            a.write(message(&job, b"x", 2), &mut t, &[valid, ha]),
+            Err(Error::Invalid)
+        );
+        assert!(t.get(ha, 0).is_ok());
+        assert_eq!(
+            a.write(message(&job, b"x", 2), &mut t, &[valid, valid]),
+            Err(Error::Invalid)
+        );
+        unchanged(&t, &job, before);
+        // More handles than the message has room for, and the limits.
+        assert_eq!(
+            a.write(message(&job, b"x", 1), &mut t, &[valid, valid]),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            Message::new(&job, stamp(), MSG_MAX_BYTES + 1, 0).err(),
+            Some(Error::Invalid)
+        );
+        assert_eq!(
+            Message::new(&job, stamp(), 0, MSG_MAX_HANDLES + 1).err(),
+            Some(Error::Invalid)
+        );
+        unchanged(&t, &job, before);
+        // No room in the job for the message.
+        let tight = Job::new_child(
+            &job,
+            JobLimits {
+                kernel_bytes: 100,
+                ..JobLimits::UNLIMITED
+            },
+        )
+        .unwrap();
+        let before = job.usage();
+        assert_eq!(
+            Message::new(&tight, stamp(), 1000, 0).err(),
+            Some(Error::NoMemory)
+        );
+        unchanged(&t, &job, before);
+        // A full queue.
+        for _ in 0..CHANNEL_QUEUE_MAX {
+            a.write(message(&job, b"q", 0), &mut t, &[]).unwrap();
+        }
+        let full = job.usage();
+        assert_eq!(
+            a.write(message(&job, b"x", 1), &mut t, &[valid]),
+            Err(Error::ShouldWait)
+        );
+        unchanged(&t, &job, full);
+        // The peer closed (which also frees what it had not read).
+        let closed = t.remove(hb).unwrap();
+        drop(closed);
+        assert_eq!(job.usage().kernel_bytes, before.kernel_bytes - END_BYTES);
+        let closed = job.usage();
+        assert_eq!(
+            a.write(message(&job, b"x", 1), &mut t, &[valid]),
+            Err(Error::PeerClosed)
+        );
+        unchanged(&t, &job, closed);
+        drop(tight);
+    });
+
+    ktest!(channel_cycles_do_not_leak, {
+        // Drives the kernel channel API on a pre-grown table (ruling R13).
+        let job = job();
+        let mut t = warm_table(&job);
+        let before = job.usage();
+        // b sent through a (into the queue b reads), then a closed.
+        let (ha, hb) = channel(&job, &mut t);
+        end(&t, ha)
+            .write(message(&job, b"cycle", 1), &mut t, &[hb])
+            .unwrap();
+        assert_eq!(t.get(hb, 0).err(), Some(Error::BadHandle));
+        assert!(job.usage().kernel_bytes > before.kernel_bytes);
+        let closed = t.remove(ha).unwrap();
+        drop(closed);
+        assert_eq!(job.usage().kernel_bytes, before.kernel_bytes);
+        // The same with a closed the other way round: b sent through a, both ends of a second
+        // channel sent through b... and the receiving end closed.
+        let (ha, hb) = channel(&job, &mut t);
+        let (hc, hd) = channel(&job, &mut t);
+        end(&t, hb)
+            .write(message(&job, b"", 2), &mut t, &[hc, hd])
+            .unwrap();
+        end(&t, ha)
+            .write(message(&job, b"", 1), &mut t, &[hb])
+            .unwrap();
+        let closed = t.remove(ha).unwrap();
+        drop(closed);
+        assert_eq!(job.usage(), before);
+        // An end written on itself is refused, so it cannot hold itself.
+        let (ha, hb) = channel(&job, &mut t);
+        assert_eq!(
+            end(&t, ha).write(message(&job, b"", 1), &mut t, &[ha]),
+            Err(Error::Invalid)
+        );
+        for h in [ha, hb] {
+            let closed = t.remove(h).unwrap();
+            drop(closed);
+        }
+        assert_eq!(job.usage(), before);
+    });
+
+    ktest!(deep_nesting_drops_without_recursion, {
+        // Each channel carries both ends of the one before it, 5000 deep. Dropping that
+        // recursively would overflow the kernel stack; teardown must be iterative.
+        let job = job();
+        let mut t = warm_table(&job);
+        let before = job.usage();
+        let (mut ha, mut hb) = channel(&job, &mut t);
+        for _ in 0..5000 {
+            let (na, nb) = channel(&job, &mut t);
+            end(&t, na)
+                .write(message(&job, b"", 2), &mut t, &[ha, hb])
+                .unwrap();
+            (ha, hb) = (na, nb);
+        }
+        let closed = [t.remove(ha).unwrap(), t.remove(hb).unwrap()];
+        drop(closed);
+        assert_eq!(job.usage(), before);
+    });
+
+    ktest!(read_is_all_or_nothing, {
+        let job = job();
+        let mut t = warm_table(&job);
+        let (ha, hb) = channel(&job, &mut t);
+        let (a, b) = (end(&t, ha), end(&t, hb));
+        let log = t.insert(Object::DebugLog, LOG).unwrap();
+        a.write(message(&job, b"0123456789", 1), &mut t, &[log])
+            .unwrap();
+        // Too small: Invalid with the sizes; the message stays.
+        let Err((Error::Invalid, Some(info))) = b.read(&mut t, 9, 1, |_| Ok(())) else {
+            panic!("a 9-byte buffer took a 10-byte message");
+        };
+        assert_eq!((info.bytes, info.handles, info.stamp), (10, 1, stamp()));
+        let Err((Error::Invalid, Some(_))) = b.read(&mut t, 10, 0, |_| Ok(())) else {
+            panic!("no handle room took a handle");
+        };
+        // The caller's check of its buffers fails: its error, and the message stays.
+        let Err((Error::Fault, None)) = b.read(&mut t, 10, 1, |_| Err(Error::Fault)) else {
+            panic!("the check was ignored");
+        };
+        // The reader's table cannot take the handle: NoMemory, nothing inserted, and it
+        // stays.
+        let tight = Job::new_child(
+            &job,
+            JobLimits {
+                kernel_bytes: 0,
+                ..JobLimits::UNLIMITED
+            },
+        )
+        .unwrap();
+        let mut full = HandleTable::new(&tight);
+        let Err((Error::NoMemory, None)) = b.read(&mut full, 10, 1, |_| Ok(())) else {
+            panic!("a table with no room took a handle");
+        };
+        drop(full);
+        let got = read_all(&b, &mut t).unwrap();
+        assert_eq!(got.bytes(), b"0123456789");
+        assert!(t.get(got.handles()[0], rights::WRITE).is_ok());
+        let Err((Error::ShouldWait, None)) = b.read(&mut t, 10, 1, |_| Ok(())) else {
+            panic!("read from an empty queue");
+        };
+    });
+
+    ktest!(message_is_charged_until_read, {
+        let job = job();
+        let mut t = warm_table(&job);
+        let (ha, hb) = channel(&job, &mut t);
+        let before = job.usage();
+        end(&t, ha)
+            .write(message(&job, &[7; 1000], 0), &mut t, &[])
+            .unwrap();
+        let queued = job.usage().kernel_bytes - before.kernel_bytes;
+        assert!(queued >= 1000, "{queued}");
+        let got = read_all(&end(&t, hb), &mut t).unwrap();
+        // Charged until the reader is done with the bytes.
+        assert_eq!(job.usage().kernel_bytes - before.kernel_bytes, queued);
+        drop(got);
+        assert_eq!(job.usage(), before);
+    });
+}
