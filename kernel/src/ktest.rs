@@ -28,7 +28,7 @@ macro_rules! ktest {
             #[used]
             #[unsafe(link_section = ".ktest")]
             static TEST: $crate::ktest::KTest = $crate::ktest::KTest {
-                name: stringify!($name),
+                name: concat!(module_path!(), "::", stringify!($name)),
                 should_panic: $sp,
                 f: run,
             };
@@ -60,23 +60,35 @@ fn run_one(t: &'static KTest) {
     CURRENT.store(core::ptr::null_mut(), Ordering::SeqCst);
 }
 
+/// Fails the boot if two tests share a name (selection by name would be ambiguous).
+fn check_unique_names() {
+    let all = tests();
+    for (i, a) in all.iter().enumerate() {
+        if all[..i].iter().any(|b| b.name == a.name) {
+            serial_println!("ktest: duplicate test name `{}`", a.name);
+            qemu::exit(QemuExit::Failure);
+        }
+    }
+}
+
 /// Runs the tests selected by `cmdline` and exits QEMU. Never returns.
 pub fn run(cmdline: &str) -> ! {
     let selected = cmdline.split_whitespace().find_map(|w| w.strip_prefix("ktest="));
     if let Some(name) = selected {
-        let Some(t) = tests().iter().find(|t| t.name == name) else {
-            serial_println!("ktest: no such test `{name}`");
+        check_unique_names();
+        let Some(t) = tests().iter().find(|t| t.name == name && t.should_panic) else {
+            serial_println!("ktest: no should_panic test `{name}`");
             qemu::exit(QemuExit::Failure);
         };
         run_one(t);
-        // Reaching here means the test returned normally.
-        if t.should_panic {
-            serial_println!("test {} ... FAILED (did not panic)", t.name);
-            qemu::exit(QemuExit::Failure);
-        }
-        serial_println!("test {} ... ok", t.name);
-        qemu::exit(QemuExit::Success);
+        // Reaching here means a should_panic test returned normally.
+        serial_println!("test {} ... FAILED (did not panic)", t.name);
+        qemu::exit(QemuExit::Failure);
     }
+
+    check_unique_names();
+    let should_panic = tests().iter().filter(|t| t.should_panic).count();
+    serial_println!("ktest: should_panic_count {should_panic}");
 
     for t in tests().iter().filter(|t| t.should_panic) {
         serial_println!("ktest: should_panic {}", t.name);

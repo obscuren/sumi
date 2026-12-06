@@ -65,7 +65,14 @@ const TEST_TIMEOUT: u64 = 120;
 /// Boots the ktest kernel once with `cmdline`; returns whether it exited successfully and its output.
 fn boot_ktest(root: &std::path::Path, cmdline: &str) -> Result<qemu::Status, String> {
     image::build(root, cmdline, true)?;
-    qemu::run(root, qemu::Mode::Test, true, Some(TEST_TIMEOUT))
+    let status = qemu::run(root, qemu::Mode::Test, true, Some(TEST_TIMEOUT))?;
+    if !status.success {
+        match status.code {
+            Some(c) => eprintln!("xtask: boot (cmdline `{cmdline}`) exited with code {c}"),
+            None => eprintln!("xtask: boot (cmdline `{cmdline}`) timed out after {TEST_TIMEOUT}s"),
+        }
+    }
+    Ok(status)
 }
 
 /// Host tests (default members only, never `--workspace`), then the in-kernel tests: one boot
@@ -83,8 +90,23 @@ fn test(root: &std::path::Path) -> Result<ExitCode, String> {
 
     let full = boot_ktest(root, "")?;
     let mut ok = full.success;
+    let lines: Vec<&str> = full.output.lines().map(str::trim_end).collect();
     let should_panic: Vec<&str> =
-        full.output.lines().filter_map(|l| l.strip_prefix("ktest: should_panic ")).collect();
+        lines.iter().filter_map(|l| l.strip_prefix("ktest: should_panic ")).collect();
+    let expected = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("ktest: should_panic_count ")?.trim().parse::<usize>().ok());
+    if expected != Some(should_panic.len()) {
+        eprintln!(
+            "xtask: should_panic count mismatch (kernel said {expected:?}, parsed {})",
+            should_panic.len()
+        );
+        ok = false;
+    }
+    if !lines.iter().any(|l| l.strip_prefix("ktest: ").is_some_and(|r| r.ends_with(" passed") && r[..r.len() - 7].trim().parse::<usize>().is_ok())) {
+        eprintln!("xtask: missing `ktest: <n> passed` summary line");
+        ok = false;
+    }
     for name in should_panic {
         ok &= boot_ktest(root, &format!("ktest={name}"))?.success;
     }
