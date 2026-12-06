@@ -4,39 +4,31 @@ The foundations plan (phases 1–3) was merged into `main` on 2026-12-06 after a
 
 **When planning a phase, add its section here to the plan's pre-flight scan.**
 
-## Phase 4: IPC, handles, memory objects
+## Phase 4: IPC, handles, memory objects — done
 
-**Syscall bodies run with IF=0 (ruling R28c).**
-- `klog` holds its sink lock with interrupts off while it writes serial and the framebuffer.
-- One `debug_write` of 4 KiB can expand to about 16 KiB of escaped text. On real hardware that is about 1.4 s with interrupts off.
-- Fix: re-enable interrupts inside syscall bodies, format log text outside the lock, or rate-limit.
+Closed by phase 4 (branch `phase4`); kept here as a record.
 
-**Exit status needs structure.**
-- A kill writes `-128 - vector` (and `Error::Fault` on the syscall path). A program can `exit(-142)` and look exactly like a #PF kill.
-- The syscall-path kill also uses a different message from the trap-path kill.
-
-**OOM on the spawn path still panics.**
-- `kstack::alloc` and the `Box<Thread>` panic when memory runs out.
-- Fix this before userspace can spawn processes.
-
-**`vmm::map`/`unmap` panic on unaligned addresses.**
-- Before map syscalls exist, add `MapError::Unaligned`.
-- `UnmapError::InvalidFrameAddress → None` hides bugs.
-- `vmm::init` has no guard against a second call.
-- Tests are missing for AlreadyMapped and for `map_mmio` with length 0.
-
-**Smaller items**
-- The #BP handler logs through `kwarn!`, which takes the klog lock. An `int3` inside console code would deadlock. Use `try_lock` or serial.
-- The breakpoint test uses `int3()` with `nomem`.
-- Duplicated code:
-  - `sched::spawn_user` repeats `spawn_kernel`'s tail.
-  - The `len == 0` early return in usercopy appears twice.
-  - `IrqOff` repeats `IrqSpinGuard`'s IF save/restore.
-- The TF bit in the sysret RFLAGS mask is untested. Only #PF, #UD and #GP have user-fault tests; add #DE and `int3`→#GP.
-- A failing host `cargo test` skips the kernel tests without saying so.
-- The ktest slice is built from two separate statics (a pointer-provenance question).
+- **Done (d0043ff).** Syscall bodies run with interrupts on (ruling R28c); `klog` holds its sink lock for one line at a time. (Phase 6 carries the slow serial; see there.)
+- **Done (588daa7).** Exit status has structure (`ExitStatus::{Exited, Killed}`), the trap and syscall kill paths log the same message, the spawn path returns errors instead of panicking on OOM, and `vmm::map`/`unmap` return `MapError::Unaligned`. `vmm::init` asserts it runs once.
+- **Done (d0043ff).** The smaller items: #BP logs through serial only; the breakpoint test drops `nomem`; the `len == 0` duplicate and the `IrqOff` duplicate are gone; #DE, `int3` and the TF bit have tests; `xtask test` says when host tests failed; the ktest slice provenance is fixed. (`sched::spawn_user` is gone since the phase 4 final review.)
+- **Left over, moved to "Dev tooling":** `UnmapError` still folds `InvalidFrameAddress` into `NotMapped`, and no test covers `map_mmio` with length 0 (it asserts).
 
 ## Phase 5: SMP
+
+**Carried from phase 4** (its final review; see `.superpowers/sdd/2026-12-06-sumi-phase4-ipc/progress.md`):
+- **Fault-tolerant copy-out.** `channel_read` copies to user memory after the message left its queue, and `spawn` writes the process handle (`kernel/src/user/syscalls/process.rs`, the `copy_to_user(out, ..)` after `start`) after the commit. Both rely on the ranges, checked before, staying mapped: true while a process has one thread. Once threads can unmap, a fault there must not lose the message or the handle.
+- **`still_named` may drop the last `Arc<Process>`** under SMP (a wait-set readiness check), so a process could be torn down inside it.
+- **The address-space `SpinLock` should become a sleeping lock** once processes have several threads (it spins while a preempted holder waits for the CPU). Its rule stays: never taken with interrupts off (the `space` field of `Process`).
+- **The channel cycle walk may drop the last channel reference** under the global owner lock (`OWNER_LOCK`) under SMP. No teardown work happens there today, so it is safe, but it is a drop under an interrupts-off lock.
+- **Deadline scanning needs a timer queue.** When the earliest deadline passes, the scheduler scans the whole thread table.
+- **Relative timeouts (ruling R16).** `wait_one` and `waitset_wait` take a timeout relative to the call because there is no clock syscall. An absolute clock syscall would change that ABI.
+- **The global owner lock is taken by every channel read and write.** Take it only when a message carries channel ends.
+- **`wait_one` holds a strong `Arc<End>` while blocked.** With one thread per process nobody else can close the end meanwhile; with several threads this breaks the reasoning of ruling R15 (waits never keep an object open).
+- **FPU/SSE/MXCSR state and the user FS/GS base are not context-switched.** (Moved here from "Before phase 6"; one entry.) This must land before untrusted or concurrent programs run:
+  - Without it, state leaks across processes.
+  - One process can also get another killed through #MF or #XM.
+  - Today every program is built soft-float, so nothing can trigger this.
+- **Kernel-target clippy is not run** by the host build (`cargo clippy --all-targets` skips the kernel crate). It runs clean of errors now, with a few old warnings (`klog.rs`, `kstack.rs`, `wait.rs`); add it to `xtask test` or CI.
 
 **Per-CPU state**
 
@@ -78,14 +70,19 @@ Also:
 
 ## Before phase 6: untrusted or concurrent user programs
 
-**FPU/SSE/MXCSR state and the user FS/GS base are not context-switched.** This must land before untrusted or concurrent programs run:
-- Without it, state leaks across processes.
-- One process can also get another killed through #MF or #XM.
-- Today every program is built soft-float, so nothing can trigger this.
+- **Moved to phase 5:** FPU/SSE/MXCSR and FS/GS context switching (see there).
+- **Done (f9f4109, phase 4 Task 7).** `AddressSpace::drop` no longer frees every lower-half frame: address spaces record their memory-object mappings, and dropping one unmaps object pages without freeing them.
+- **Mostly done (cbbee11, phase 4 Task 8).** Thread detach: every process started by `user::process::spawn` runs detached and the reaper thread reaps it. Left: kernel threads (`spawn_kernel`) are still joinable only, so `kmain` still leaves a zombie when it returns.
 
-**`AddressSpace::drop` frees every frame mapped in the lower half.** That breaks as soon as memory is shared or MMIO is mapped into a process.
+## Phase 6: services
 
-**There is no thread detach.** Unjoined threads stay zombies; for example, `kmain` leaves a 64 KiB zombie.
+**Carried from phase 4** (its final review):
+- **W^X across mappings.** W^X holds per mapping only. Once `EXECUTE` can be granted (spawn from a memory object, ELF in memory objects), one object could be mapped RW in one space and RX in another.
+- **`klog` costs about 16 ms per line on real serial** (a 115200-baud UART). Logging needs buffered or interrupt-driven serial.
+- **Root-job `MANAGE` (ruling R24).** `job_kill(root)` is allowed and ends every process, init included. The process service must guard who gets `MANAGE` on the root job.
+- **A `sumi_rt::call` request/reply helper** for the synchronous call path of spec §3.4.
+- **`Bootstrap::take` with duplicate names** (`sumi-rt`) only ever finds the first entry with a name, so a second handle passed under the same name can never be taken (it is closed with the rest at exit). Decide whether spawn refuses duplicate names.
+- **Job "suspend" (spec §3.5) is not built.**
 
 ## Phase 7: consoles
 
@@ -117,5 +114,7 @@ Also:
 - If xtask is SIGKILLed during a boot, its QEMU child can outlive the ESP lock.
 
 **Comments**: the `pit.rs` `MAX_POLLS` comment overclaims the timing.
+
+**vmm (left over from phase 4)**: `UnmapError` folds `InvalidFrameAddress` into `NotMapped`, which hides bugs; no test covers `map_mmio` with length 0 (it asserts).
 
 **Test vectors**: ktests permanently register vectors 0x40, 0x42 and 0xc8. Don't reuse them.
