@@ -9,8 +9,8 @@
 use core::arch::{asm, naked_asm};
 use core::fmt::{self, Write};
 
-pub use sumi_abi::Error;
-use sumi_abi::{SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD};
+pub use sumi_abi::{Error, Handle, rights};
+use sumi_abi::{SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_YIELD};
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
 /// clearing `rbp` ends frame-pointer walks, and the `call` gives `start` the ABI's alignment.
@@ -38,31 +38,62 @@ extern "C" fn start() -> ! {
     exit(unsafe { main() })
 }
 
-/// Logs `s` through the kernel's debug log (tagged with the process name). Text longer than
-/// the kernel's limit is truncated.
-pub fn debug_write(s: &str) {
-    let len = s.len().min(sumi_abi::DEBUG_WRITE_MAX);
-    debug_write_raw(s.as_ptr() as u64, len as u64);
+/// The debug-log handle every program started by the kernel gets, with `WRITE`, `DUPLICATE`
+/// and `TRANSFER`.
+pub const DEBUG_LOG: Handle = Handle(1);
+
+/// Turns a system call result into `Ok(value)` or the [`Error`] it names.
+fn check(result: i64) -> Result<u64, Error> {
+    if result >= 0 {
+        Ok(result as u64)
+    } else {
+        Err(Error::from_code(result).unwrap_or(Error::Invalid))
+    }
 }
 
-/// The raw `debug_write(ptr, len)` system call, with any arguments (the kernel checks them):
-/// returns `len`, or a negative [`Error`] code.
-pub fn debug_write_raw(ptr: u64, len: u64) -> i64 {
+/// Makes system call `nr` with up to three arguments; returns the raw result.
+fn syscall3(nr: u64, a: u64, b: u64, c: u64) -> i64 {
     let result;
-    // SAFETY: the kernel only reads user memory, and only after checking the range. `syscall`
-    // clobbers rcx and r11 and preserves every other register but rax.
+    // SAFETY: the kernel only reads user memory named by the arguments, and only after
+    // checking the range. `syscall` clobbers rcx and r11 and preserves every other register
+    // but rax.
     unsafe {
         asm!(
             "syscall",
-            inlateout("rax") SYS_DEBUG_WRITE => result,
-            in("rdi") ptr,
-            in("rsi") len,
+            inlateout("rax") nr => result,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack, readonly),
         )
     };
     result
+}
+
+/// Logs `s` through the debug-log handle `h` (tagged with the process name). Text longer than
+/// the kernel's limit is truncated.
+pub fn debug_write(h: Handle, s: &str) -> Result<(), Error> {
+    let len = s.len().min(sumi_abi::DEBUG_WRITE_MAX);
+    check(debug_write_raw(h, s.as_ptr() as u64, len as u64)).map(|_| ())
+}
+
+/// The raw `debug_write(h, ptr, len)` system call, with any arguments (the kernel checks
+/// them): returns `len`, or a negative [`Error`] code.
+pub fn debug_write_raw(h: Handle, ptr: u64, len: u64) -> i64 {
+    syscall3(SYS_DEBUG_WRITE, h.0 as u64, ptr, len)
+}
+
+/// Removes `h` from this process's handle table.
+pub fn handle_close(h: Handle) -> Result<(), Error> {
+    check(syscall3(SYS_HANDLE_CLOSE, h.0 as u64, 0, 0)).map(|_| ())
+}
+
+/// A new handle to the object of `h`, with `rights` (a subset of the rights of `h`).
+pub fn handle_duplicate(h: Handle, rights: u32) -> Result<Handle, Error> {
+    let new = check(syscall3(SYS_HANDLE_DUPLICATE, h.0 as u64, rights as u64, 0))?;
+    u32::try_from(new).map(Handle).map_err(|_| Error::Invalid)
 }
 
 /// Ends the process with `code`.
@@ -121,6 +152,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     };
     let _ = write!(out, "panic: {}", info.message());
     // Only whole characters were copied, so the prefix is valid UTF-8.
-    debug_write(core::str::from_utf8(&out.buf[..out.len]).unwrap_or("panic"));
+    let _ = debug_write(
+        DEBUG_LOG,
+        core::str::from_utf8(&out.buf[..out.len]).unwrap_or("panic"),
+    );
     exit(101)
 }

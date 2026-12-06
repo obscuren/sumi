@@ -32,6 +32,12 @@ const PROGRAMS: &[Program] = &[
         env: "SUMI_TEST_BAD_PTR_ELF",
         test_only: true,
     },
+    Program {
+        package: "testprogs",
+        bin: "handle_rules",
+        env: "SUMI_TEST_HANDLE_RULES_ELF",
+        test_only: true,
+    },
 ];
 
 /// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into

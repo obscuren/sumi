@@ -18,5 +18,12 @@ path = "src/bin/bad_ptr.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "handle_rules"
+path = "src/bin/handle_rules.rs"
+test = false
+bench = false
+
 [dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-rt = { path = "../sumi-rt" }

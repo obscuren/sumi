@@ -16,7 +16,10 @@ use super::Process;
 use crate::boot;
 use crate::mm::pmm;
 use crate::mm::vmm::{AddressSpace, MapError};
+use crate::object::Object;
+use crate::object::handle::HandleTable;
 use crate::sched::{self, ThreadId};
+use crate::sync::IrqSpinLock;
 
 const PAGE_SIZE: u64 = 4096;
 
@@ -38,9 +41,26 @@ pub enum LoadError {
 /// Loads `elf` into a new process called `name` and starts its first thread, which enters
 /// ring 3 at the ELF entry point. Returns the thread's id (to `sched::join`). On error nothing
 /// is left allocated; no memory for the thread's kernel stack is `OutOfMemory` too.
-pub fn spawn_user(elf: &[u8], name: &'static str) -> Result<ThreadId, LoadError> {
+///
+/// The process starts with the `initial` handles, in order: the first is `Handle(1)`, the
+/// second `Handle(2)`, and so on.
+pub fn spawn_user(
+    elf: &[u8],
+    name: &'static str,
+    initial: &[(Object, u32)],
+) -> Result<ThreadId, LoadError> {
     let (space, entry) = load(elf)?;
-    let process = Arc::new(Process { name, space });
+    let mut handles = HandleTable::new();
+    for (object, rights) in initial {
+        handles
+            .insert(object.clone(), *rights)
+            .map_err(|_| LoadError::OutOfMemory)?;
+    }
+    let process = Arc::new(Process {
+        name,
+        space,
+        handles: IrqSpinLock::new(handles),
+    });
     sched::spawn_user(process, entry, USER_STACK_TOP).ok_or(LoadError::OutOfMemory)
 }
 
@@ -138,13 +158,14 @@ mod tests {
     use super::*;
     use crate::klog;
     use crate::ktest::ktest;
+    use crate::object::debug_log_initial;
     use crate::sched::{self, ExitStatus};
     use crate::user::{INIT_ELF, TEST_BAD_PTR_ELF};
 
     ktest!(init_runs_and_exits, {
         let mut code = None;
         let log = klog::capture(|| {
-            let id = spawn_user(INIT_ELF, "init").expect("init loads");
+            let id = spawn_user(INIT_ELF, "init", &debug_log_initial()).expect("init loads");
             code = Some(sched::join(id));
         });
         assert_eq!(code, Some(ExitStatus::Exited(0)));
@@ -158,12 +179,12 @@ mod tests {
         // Warm up: the first run may allocate page tables for kernel windows (kernel stacks)
         // that stay.
         assert_eq!(
-            sched::join(spawn_user(INIT_ELF, "init").expect("loads")),
+            sched::join(spawn_user(INIT_ELF, "init", &debug_log_initial()).expect("loads")),
             ExitStatus::Exited(0)
         );
         let before = pmm::free_frames();
         assert_eq!(
-            sched::join(spawn_user(INIT_ELF, "init").expect("loads")),
+            sched::join(spawn_user(INIT_ELF, "init", &debug_log_initial()).expect("loads")),
             ExitStatus::Exited(0)
         );
         assert_eq!(pmm::free_frames(), before);
@@ -246,7 +267,7 @@ mod tests {
         assert_eq!(pmm::free_frames(), 0);
         // Not even a PML4.
         assert_eq!(
-            spawn_user(INIT_ELF, "init").err(),
+            spawn_user(INIT_ELF, "init", &debug_log_initial()).err(),
             Some(LoadError::OutOfMemory)
         );
         // Each frame more gets the load further; every failed attempt must give back all it
@@ -275,11 +296,11 @@ mod tests {
     ktest!(rejects_invalid_images, {
         let before = pmm::free_frames();
         assert_eq!(
-            spawn_user(b"\x7fELF", "bad").err(),
+            spawn_user(b"\x7fELF", "bad", &debug_log_initial()).err(),
             Some(LoadError::Elf(ElfError::TooShort))
         );
         assert_eq!(
-            spawn_user(&[0u8; 64], "bad").err(),
+            spawn_user(&[0u8; 64], "bad", &debug_log_initial()).err(),
             Some(LoadError::Elf(ElfError::BadMagic))
         );
         assert_eq!(pmm::free_frames(), before);

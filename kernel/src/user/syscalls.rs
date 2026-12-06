@@ -2,10 +2,14 @@
 
 use core::fmt;
 
-use sumi_abi::{DEBUG_WRITE_MAX, Error, SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD};
+use sumi_abi::{
+    DEBUG_WRITE_MAX, Error, Handle, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE,
+    SYS_HANDLE_DUPLICATE, SYS_YIELD, rights,
+};
 
 use super::usercopy::{check_user_bounds, copy_from_user};
 use crate::klog::{self, Level};
+use crate::object::Object;
 use crate::sched;
 
 /// Test-only system call (ktest builds): returns 1 if the system call body runs with
@@ -17,7 +21,9 @@ pub const SYS_TEST_IRQ_ENABLED: u64 = 0xFFFF_0001;
 /// RAX: ≥ 0 on success, a negative [`Error`] otherwise. Called with interrupts enabled.
 pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
     let result = match nr {
-        SYS_DEBUG_WRITE => debug_write(args[0], args[1]),
+        SYS_DEBUG_WRITE => debug_write(args[0], args[1], args[2]),
+        SYS_HANDLE_CLOSE => handle_close(args[0]),
+        SYS_HANDLE_DUPLICATE => handle_duplicate(args[0], args[1]),
         SYS_EXIT => sched::exit(args[0] as i64),
         SYS_YIELD => {
             sched::yield_now();
@@ -28,18 +34,32 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         _ => Err(Error::BadSyscall),
     };
     match result {
-        // Results are small (at most DEBUG_WRITE_MAX), so they stay non-negative.
+        // Results are small (at most DEBUG_WRITE_MAX, or a 32-bit handle), so they stay
+        // non-negative.
         Ok(value) => value as i64,
         Err(e) => e as i64,
     }
 }
 
-/// `debug_write(ptr, len)`: logs the bytes at `ptr` at Info level, tagged with the process
+/// A handle value from a register: anything that does not fit 32 bits names nothing.
+fn handle_arg(value: u64) -> Result<Handle, Error> {
+    u32::try_from(value)
+        .map(Handle)
+        .map_err(|_| Error::BadHandle)
+}
+
+/// `debug_write(h, ptr, len)`: logs the bytes at `ptr` at Info level, tagged with the process
 /// name, made safe for one log line by [`Sanitized`]. Returns `len`.
 ///
-/// A range that leaves user space is `Fault` whatever its length; a user range longer than
-/// `DEBUG_WRITE_MAX` is `Invalid`; a range that is not readable user memory is `Fault`.
-fn debug_write(ptr: u64, len: u64) -> Result<u64, Error> {
+/// `h` must be a debug-log handle with `WRITE` (`BadHandle`, `WrongType`, `AccessDenied`),
+/// checked before the pointer. A range that leaves user space is `Fault` whatever its length;
+/// a user range longer than `DEBUG_WRITE_MAX` is `Invalid`; a range that is not readable user
+/// memory is `Fault`.
+fn debug_write(h: u64, ptr: u64, len: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let (object, _) = process.handles.lock().get(h, rights::WRITE)?;
+    let Object::DebugLog = object;
     check_user_bounds(ptr, len)?;
     if len > DEBUG_WRITE_MAX as u64 {
         return Err(Error::Invalid);
@@ -47,13 +67,32 @@ fn debug_write(ptr: u64, len: u64) -> Result<u64, Error> {
     let mut buf = [0u8; DEBUG_WRITE_MAX];
     let text = &mut buf[..len as usize];
     copy_from_user(text, ptr)?;
-    let process = sched::current_process().ok_or(Error::Fault)?;
     klog::log(
         Level::Info,
         process.name,
         format_args!("{}", Sanitized(text)),
     );
     Ok(len)
+}
+
+/// `handle_close(h)`: removes `h` from the caller's table. Returns 0.
+fn handle_close(h: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    // Dropped after the lock is released: closing an object may run its teardown.
+    let closed = process.handles.lock().remove(h)?;
+    drop(closed);
+    Ok(0)
+}
+
+/// `handle_duplicate(h, rights)`: returns a new handle to the object of `h` with `rights`.
+fn handle_duplicate(h: u64, new_rights: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    // Rights are 32 bits; a value with bits above them asks for rights `h` cannot have.
+    let new_rights = u32::try_from(new_rights).map_err(|_| Error::AccessDenied)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let new = process.handles.lock().duplicate(h, new_rights)?;
+    Ok(u64::from(new.0))
 }
 
 /// Displays user bytes as text that cannot break out of its log line: each invalid UTF-8
@@ -97,27 +136,19 @@ mod tests {
     ktest!(syscall_errors, {
         assert_eq!(dispatch(0, [0; 6]), Error::BadSyscall as i64);
         assert_eq!(dispatch(999, [0; 6]), Error::BadSyscall as i64);
-        let too_long = DEBUG_WRITE_MAX as u64 + 1;
-        assert_eq!(
-            dispatch(SYS_DEBUG_WRITE, [0x40_0000, too_long, 0, 0, 0, 0]),
-            Error::Invalid as i64
-        );
-        // A range that leaves user space is a bad pointer whatever its length.
-        for (ptr, len) in [
-            (0xffff_8000_0000_0000, too_long),
-            (0x7FFF_FFFF_F000, 0x2000),
-            (u64::MAX - 8, 16),
-        ] {
+        // A kernel thread has no process, so no handles: every handle is bad. (The argument
+        // checks behind a valid handle are covered by the user-mode tests.)
+        for nr in [SYS_DEBUG_WRITE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE] {
             assert_eq!(
-                dispatch(SYS_DEBUG_WRITE, [ptr, len, 0, 0, 0, 0]),
-                Error::Fault as i64,
-                "ptr {ptr:#x}, len {len:#x}"
+                dispatch(nr, [1, 0x40_0000, 1, 0, 0, 0]),
+                Error::BadHandle as i64,
+                "call {nr}"
             );
         }
-        // From a kernel thread there is no user memory to read.
+        // Handle values that do not fit 32 bits are bad whatever the process.
         assert_eq!(
-            dispatch(SYS_DEBUG_WRITE, [0x40_0000, 1, 0, 0, 0, 0]),
-            Error::Fault as i64
+            dispatch(SYS_DEBUG_WRITE, [1 << 32, 0x40_0000, 1, 0, 0, 0]),
+            Error::BadHandle as i64
         );
     });
 

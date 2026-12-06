@@ -6,7 +6,7 @@
 
 use core::sync::atomic::{AtomicI64, Ordering};
 
-use sumi_rt::{Error, debug_write_raw};
+use sumi_rt::{DEBUG_LOG, Error, debug_write_raw};
 
 /// `(ptr, len)` arguments to `debug_write`.
 const CASES: [(u64, u64); 5] = [
@@ -29,7 +29,7 @@ static RESULTS: [AtomicI64; CASES.len()] = [const { AtomicI64::new(0) }; CASES.l
 #[unsafe(no_mangle)]
 fn main() -> i64 {
     for (result, &(ptr, len)) in RESULTS.iter().zip(&CASES) {
-        result.store(debug_write_raw(ptr, len), Ordering::Relaxed);
+        result.store(debug_write_raw(DEBUG_LOG, ptr, len), Ordering::Relaxed);
     }
     let mut failed = 0;
     for (i, result) in RESULTS.iter().enumerate() {

@@ -6,6 +6,8 @@ pub mod syscalls;
 pub mod usercopy;
 
 use crate::mm::vmm::AddressSpace;
+use crate::object::handle::HandleTable;
+use crate::sync::IrqSpinLock;
 
 /// The first userspace program (`user/init`), built by `cargo xtask` and embedded here.
 pub static INIT_ELF: &[u8] = include_bytes!(env!("SUMI_INIT_ELF"));
@@ -18,6 +20,11 @@ pub static TEST_FAULT_NULL_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FAULT_NUL
 #[cfg(feature = "ktest")]
 pub static TEST_BAD_PTR_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_BAD_PTR_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises the handle table through its debug-log handle;
+/// exits with 0 if every rule held, else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_HANDLE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HANDLE_RULES_ELF"));
+
 /// A user process: an address space and a name. Its threads each hold an `Arc` to it, dropped
 /// only when the thread is reaped (after it has exited and been switched out), so the address
 /// space is freed only once no CR3 refers to it.
@@ -25,6 +32,8 @@ pub struct Process {
     /// Tags the process's `debug_write` output; also its threads' name.
     pub name: &'static str,
     pub space: AddressSpace,
+    /// What the process can refer to; every system call that acts on an object names it here.
+    pub handles: IrqSpinLock<HandleTable>,
 }
 
 #[cfg(feature = "ktest")]
@@ -39,6 +48,7 @@ mod tests {
     use crate::boot;
     use crate::ktest::ktest;
     use crate::mm::pmm;
+    use crate::object::debug_log_initial;
     use crate::sched::ExitStatus::{Exited, Killed};
     use crate::user::loader::spawn_user;
     use crate::user::syscalls::SYS_TEST_IRQ_ENABLED;
@@ -115,24 +125,27 @@ mod tests {
         "   jne 9f",
         // A kernel pointer → Fault (-2).
         "   mov eax, {write}",
-        "   movabs rdi, 0xffff800000000000",
-        "   mov esi, 8",
+        "   mov edi, 1",
+        "   movabs rsi, 0xffff800000000000",
+        "   mov edx, 8",
         "   syscall",
         "   mov ecx, 5",
         "   cmp rax, -2",
         "   jne 9f",
         // Too long → Invalid (-3).
         "   mov eax, {write}",
-        "   mov edi, {flag}",
-        "   mov esi, 4097",
+        "   mov edi, 1",
+        "   mov esi, {flag}",
+        "   mov edx, 4097",
         "   syscall",
         "   mov ecx, 6",
         "   cmp rax, -3",
         "   jne 9f",
         // Readable user memory (the kernel put "abi ok" at FLAG) → len.
         "   mov eax, {write}",
-        "   mov edi, {flag}",
-        "   mov esi, 6",
+        "   mov edi, 1",
+        "   mov esi, {flag}",
+        "   mov edx, 6",
         "   syscall",
         "   mov ecx, 7",
         "   cmp rax, 6",
@@ -147,8 +160,9 @@ mod tests {
         // result of `debug_write`.
         "sumi_user_write:",
         "   mov eax, {write}",
-        "   mov edi, {flag} + 8",
-        "   mov rsi, qword ptr [{flag}]",
+        "   mov edi, 1",
+        "   mov esi, {flag} + 8",
+        "   mov rdx, qword ptr [{flag}]",
         "   syscall",
         "   mov rdi, rax",
         "   mov eax, {exit}",
@@ -217,8 +231,9 @@ mod tests {
         "   rep stosb",
         "   xor ebx, ebx",
         "1: mov eax, {write}",
-        "   mov edi, {stack}",
-        "   mov esi, 4096",
+        "   mov edi, 1",
+        "   mov esi, {stack}",
+        "   mov edx, 4096",
         "   syscall",
         "   cmp rax, 4096",
         "   jne 8f",
@@ -316,9 +331,16 @@ mod tests {
         let flag = map_page(&mut space, FLAG, data, user | nx);
         let rw = user | nx | PageTableFlags::WRITABLE;
         map_page(&mut space, STACK_TOP - 0x1000, &[], rw);
+        let mut handles = HandleTable::new();
+        for (object, rights) in debug_log_initial() {
+            handles
+                .insert(object, rights)
+                .expect("room for the log handle");
+        }
         let process = Arc::new(Process {
             name: "asm-test",
             space,
+            handles: IrqSpinLock::new(handles),
         });
         (
             sched::spawn_user(process, CODE, STACK_TOP).expect("a thread"),
@@ -345,7 +367,8 @@ mod tests {
     ktest!(user_null_deref_is_killed, {
         let mut code = None;
         let log = crate::klog::capture(|| {
-            let id = spawn_user(TEST_FAULT_NULL_ELF, "fault_null").expect("fault_null loads");
+            let id = spawn_user(TEST_FAULT_NULL_ELF, "fault_null", &debug_log_initial())
+                .expect("fault_null loads");
             code = Some(sched::join(id));
         });
         assert_eq!(code, Some(Killed { vector: 14 }), "killed by #PF");
@@ -355,13 +378,17 @@ mod tests {
             "captured log:\n{log}"
         );
         // The kernel is still in a consistent state: a new process runs to completion.
-        let init = spawn_user(INIT_ELF, "init").expect("init loads");
+        let init = spawn_user(INIT_ELF, "init", &debug_log_initial()).expect("init loads");
         assert_eq!(sched::join(init), Exited(0));
     });
 
     ktest!(killed_process_frees_its_memory, {
         // Warm up (see `loader::tests::user_process_frees_its_memory`).
-        let fault_null = || sched::join(spawn_user(TEST_FAULT_NULL_ELF, "fault_null").unwrap());
+        let fault_null = || {
+            sched::join(
+                spawn_user(TEST_FAULT_NULL_ELF, "fault_null", &debug_log_initial()).unwrap(),
+            )
+        };
         assert_eq!(fault_null(), Killed { vector: 14 });
         let before = pmm::free_frames();
         assert_eq!(fault_null(), Killed { vector: 14 });
@@ -414,16 +441,32 @@ mod tests {
         );
         let (id, _) = spawn_code(code, &[]);
         assert_eq!(sched::join(id), Exited(-142));
-        let id = spawn_user(TEST_FAULT_NULL_ELF, "fault_null").expect("fault_null loads");
+        let id = spawn_user(TEST_FAULT_NULL_ELF, "fault_null", &debug_log_initial())
+            .expect("fault_null loads");
         assert_eq!(sched::join(id), Killed { vector: 14 });
     });
 
     ktest!(hostile_pointers_rejected, {
-        let id = spawn_user(TEST_BAD_PTR_ELF, "bad_ptr").expect("bad_ptr loads");
+        let id =
+            spawn_user(TEST_BAD_PTR_ELF, "bad_ptr", &debug_log_initial()).expect("bad_ptr loads");
         assert_eq!(
             sched::join(id),
             Exited(0),
             "bitmask of the cases not rejected with Fault"
+        );
+    });
+
+    ktest!(handle_rules_hold, {
+        let id = spawn_user(
+            TEST_HANDLE_RULES_ELF,
+            "handle_rules",
+            &crate::object::debug_log_initial(),
+        )
+        .expect("handle_rules loads");
+        assert_eq!(
+            sched::join(id),
+            Exited(0),
+            "number of the first handle rule that failed"
         );
     });
 
@@ -494,9 +537,12 @@ mod tests {
             (1..=LONG_WRITE_MAX).contains(&writes),
             "exit code {writes} (-1: a write failed)"
         );
-        // At least half the ticks expected at 250 Hz (one per 4 ms).
+        // At least a quarter of the ticks expected at 250 Hz (one per 4 ms). Under TCG the
+        // serial output of one 16 KiB log line is slow enough that ticks coalesce (one per
+        // chunk of the line), which put the former half-rate bound at the edge; a log call
+        // that kept interrupts off throughout would still get almost none.
         assert!(
-            ticks >= elapsed_ms / 8,
+            ticks >= elapsed_ms / 16,
             "{ticks} ticks in {elapsed_ms} ms ({writes} writes)"
         );
     });

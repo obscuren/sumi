@@ -9,6 +9,7 @@ mod klog;
 #[cfg(feature = "ktest")]
 mod ktest;
 mod mm;
+mod object;
 mod panic;
 mod qemu;
 mod sched;
@@ -63,7 +64,7 @@ fn kmain_thread() {
     ktest::run(boot::cmdline());
     #[cfg(not(feature = "ktest"))]
     {
-        let init = user::loader::spawn_user(user::INIT_ELF, "init")
+        let init = user::loader::spawn_user(user::INIT_ELF, "init", &object::debug_log_initial())
             .unwrap_or_else(|e| panic!("init: cannot load: {e:?}"));
         let status = sched::join(init);
         kinfo!(tag: "kmain", "init: ended with {status:?}");

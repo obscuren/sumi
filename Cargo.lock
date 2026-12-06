@@ -186,6 +186,7 @@ version = "0.1.0"
 name = "testprogs"
 version = "0.1.0"
 dependencies = [
+ "sumi-abi",
  "sumi-rt",
 ]
 
