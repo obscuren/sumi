@@ -255,7 +255,11 @@ mod tests {
 
     ktest!(segments_loaded, {
         assert_eq!(CS::get_reg(), KERNEL_CS);
-        assert_eq!(SS::get_reg(), KERNEL_DS);
+        // An interrupt from ring 3 loads a null SS (long mode, on a change of privilege), and
+        // a context switch does not save SS: a kernel thread switched in from such an
+        // interrupt runs on with it, which is valid at CPL 0. Any other selector is wrong.
+        let ss = SS::get_reg();
+        assert!(ss == KERNEL_DS || ss == SegmentSelector(0), "SS is {ss:?}");
         let tr: u16;
         // SAFETY: `str` only reads the task register.
         unsafe { core::arch::asm!("str {0:x}", out(reg) tr, options(nomem, nostack)) };

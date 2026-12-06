@@ -114,6 +114,9 @@ pub struct Thread {
     /// Times the timer preempted it in a system call body.
     #[cfg(feature = "ktest")]
     pub syscall_preemptions: AtomicU32,
+    /// Core 0's tick count when its deadline last woke it (`sched::wake_expired`).
+    #[cfg(feature = "ktest")]
+    pub deadline_woken_at: AtomicU64,
 }
 
 // SAFETY: every field but the two cells is `Sync` (a lock or an atomic) or never changes. The
@@ -189,6 +192,8 @@ impl Thread {
             in_syscall: AtomicBool::new(false),
             #[cfg(feature = "ktest")]
             syscall_preemptions: AtomicU32::new(0),
+            #[cfg(feature = "ktest")]
+            deadline_woken_at: AtomicU64::new(0),
         }))
     }
 
@@ -258,10 +263,13 @@ impl Thread {
 
 impl Drop for Thread {
     /// A thread that never started (or was never reaped, which only a test does) still owns
-    /// its stack.
+    /// its stack: it is freed, then its charge released, before the other fields (its process
+    /// among them) are dropped.
     fn drop(&mut self) {
-        if let Some(kstack) = self.stack.get_mut().kstack.take() {
+        let stack = self.stack.get_mut();
+        if let Some(kstack) = stack.kstack.take() {
             kstack::free(kstack);
         }
+        drop(stack.charge.take());
     }
 }

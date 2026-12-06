@@ -510,6 +510,8 @@ fn wake_expired() {
             Some(d) if s.wait.blocked && d <= now => {
                 s.wait.blocked = false;
                 make_ready(t, &mut s);
+                #[cfg(feature = "ktest")]
+                t.deadline_woken_at.store(time::ticks(), Ordering::Relaxed);
             }
             Some(d) if s.wait.blocked => next = next.min(d),
             _ => {}
@@ -860,7 +862,9 @@ fn end(status: ExitStatus) -> ! {
 }
 
 /// Blocks until thread `id` (not a detached one) has exited, reaps it (see the module docs)
-/// and returns how it ended. A thread can be joined once, by one thread.
+/// and returns how it ended. A thread can be joined once, by one thread. Only kernel threads
+/// join, and they are never killed: a killed caller panics (its waits would return at once,
+/// forever).
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
 pub fn join(id: ThreadId) -> ExitStatus {
     let me = me();
@@ -885,8 +889,10 @@ pub fn join(id: ThreadId) -> ExitStatus {
             None
         };
         // Woken through `wake_waiter` by `finish_switch` once the target has exited.
-        if let Wake::Ready(()) = block_on(&[], None, exited) {
-            return reap(target);
+        match block_on(&[], None, exited) {
+            Wake::Ready(()) => return reap(target),
+            Wake::Killed => panic!("join: thread {} was killed while joining", me.id),
+            Wake::TimedOut | Wake::Woken => {}
         }
     }
 }
@@ -1164,24 +1170,39 @@ mod tests {
         assert_eq!(ROUNDS_LOG.lock().as_slice(), b"abcabcabc");
     });
 
-    /// Of the sleeper's waits: the most ticks between a deadline's tick and the sleeper
-    /// running again.
+    /// Of the sleeper's waits: the most ticks between the tick its deadline woke it in and
+    /// the tick it ran in, and how many waits its deadline ended.
     static WORST_LATENESS: AtomicU64 = AtomicU64::new(0);
-    const SLEEPS: usize = 5;
+    static DEADLINE_WAKES: AtomicU64 = AtomicU64::new(0);
+    const SLEEPS: u64 = 5;
 
-    /// Waits [`SLEEPS`] times for a deadline a few ticks ahead; records how late it ran.
+    /// Waits [`SLEEPS`] times for a deadline mid-slice of the thread running meanwhile;
+    /// records how late it ran after its deadline woke it.
     fn sleeper() {
         let period = 1_000_000_000 / u64::from(TIMER_HZ);
+        let me = current();
         for _ in 0..SLEEPS {
-            let (t0, n0) =
-                interrupts::without_interrupts(|| (time::ticks(), time::nanos_since_boot()));
-            let deadline = n0 + 3 * period;
-            // Ticks come every `period` after one within `period` of `n0`: the first at or
-            // after the deadline is at most this one.
-            let deadline_tick = t0 + 1 + (deadline - n0).div_ceil(period);
-            let _ = block_on(&[], Some(deadline), || None::<()>);
-            let late = time::ticks().saturating_sub(deadline_tick);
-            WORST_LATENESS.fetch_max(late, Ordering::SeqCst);
+            // Start just after a tick T. Blocking resets the slice, so the spinner's slices
+            // end at ticks T+2, T+4, ...; a deadline half a period after T+2 is first seen at
+            // T+3, mid-slice, where only a preemption for the higher level runs this thread at
+            // once (without it, it would run at T+4).
+            let (t, start) = (time::ticks(), time::nanos_since_boot());
+            while time::ticks() == t && time::nanos_since_boot() - start < 100_000_000 {
+                core::hint::spin_loop();
+            }
+            let deadline = time::nanos_since_boot() + 2 * period + period / 2;
+            me.deadline_woken_at.store(0, Ordering::SeqCst);
+            // Interrupts stay off from the wake-up to the tick count read here, so no later
+            // tick can slip in between.
+            let ran_at = interrupts::without_interrupts(|| {
+                let _ = block_on(&[], Some(deadline), || None::<()>);
+                time::ticks()
+            });
+            let woken_at = me.deadline_woken_at.load(Ordering::SeqCst);
+            if woken_at != 0 {
+                DEADLINE_WAKES.fetch_add(1, Ordering::SeqCst);
+                WORST_LATENESS.fetch_max(ran_at - woken_at, Ordering::SeqCst);
+            }
         }
     }
 
@@ -1194,6 +1215,7 @@ mod tests {
         use crate::user::process;
 
         WORST_LATENESS.store(0, Ordering::SeqCst);
+        DEADLINE_WAKES.store(0, Ordering::SeqCst);
         let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
         // Runs at the default user level, and only a tick takes the CPU from it.
         let (_, spinner) = process::spawn(&job, TEST_SPIN_ELF, "spin", Identity::ROOT, vec![], b"")
@@ -1210,10 +1232,11 @@ mod tests {
         );
         drop(spinner);
         assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(DEADLINE_WAKES.load(Ordering::SeqCst), SLEEPS);
         let late = WORST_LATENESS.load(Ordering::SeqCst);
-        assert!(
-            late <= 1,
-            "the kernel thread ran {late} ticks after its deadline"
+        assert_eq!(
+            late, 0,
+            "the kernel thread ran {late} ticks after the tick its deadline woke it in"
         );
     });
 
