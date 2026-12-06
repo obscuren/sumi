@@ -12,3 +12,7 @@ bench = false
 
 [dependencies]
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
+
+[features]
+# In-kernel test harness: boots, runs the `ktest!` tests and exits QEMU.
+ktest = []

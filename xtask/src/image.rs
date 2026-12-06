@@ -13,13 +13,21 @@ fn run(cmd: &mut Command) -> Result<(), String> {
     if status.success() { Ok(()) } else { Err(format!("{cmd:?} failed with {status}")) }
 }
 
-pub fn build(root: &Path, cmdline: &str) -> Result<(), String> {
+pub fn build(root: &Path, cmdline: &str, ktest: bool) -> Result<(), String> {
+    if cmdline.contains(['\n', '\r']) {
+        return Err("the kernel command line must not contain a newline".into());
+    }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    run(Command::new(&cargo)
+    let mut build = Command::new(&cargo);
+    build
         .current_dir(root)
         .env("RUSTFLAGS", "-C code-model=kernel -C relocation-model=static")
         .args(["build", "-p", "sumi-kernel", "--target", "x86_64-unknown-none", "--release"])
-        .args(["--target-dir", "target/kernel"]))?;
+        .args(["--target-dir", "target/kernel"]);
+    if ktest {
+        build.args(["--features", "ktest"]);
+    }
+    run(&mut build)?;
 
     let limine = root.join("target/limine");
     if !limine.exists() {

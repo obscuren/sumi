@@ -35,3 +35,28 @@ pub fn write_bytes(bytes: &[u8]) {
         write_byte(b);
     }
 }
+
+/// Zero-sized `fmt::Write` sink over COM1.
+pub struct Writer;
+
+impl core::fmt::Write for Writer {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        write_bytes(s.as_bytes());
+        Ok(())
+    }
+}
+
+#[doc(hidden)]
+pub fn _print(args: core::fmt::Arguments) {
+    use core::fmt::Write;
+    let _ = Writer.write_fmt(args);
+}
+
+/// Prints formatted text to the serial port.
+macro_rules! serial_println {
+    ($($arg:tt)*) => {{
+        $crate::arch::x86_64::serial::_print(format_args!($($arg)*));
+        $crate::arch::x86_64::serial::write_bytes(b"\n");
+    }};
+}
+pub(crate) use serial_println;
