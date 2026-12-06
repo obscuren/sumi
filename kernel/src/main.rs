@@ -11,17 +11,20 @@ mod qemu;
 mod sync;
 mod time;
 
-use arch::x86_64::serial;
+use arch::x86_64::{gdt, idt, serial};
 use klog::kinfo;
 
 /// Kernel entry point, called by Limine on the bootstrap CPU.
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain() -> ! {
     serial::init();
+    gdt::init();
+    idt::init();
     assert!(boot::BASE_REVISION.is_supported());
     let (hz, from_limine) = time::init();
     klog::init();
     kinfo!(tag: "kmain", "Sumi {}", env!("CARGO_PKG_VERSION"));
+    kinfo!(tag: "cpu", "GDT, TSS and IDT loaded (#DF on IST1)");
     let (mut usable, mut regions) = (0u64, 0u64);
     for e in boot::memory_map() {
         if e.kind == boot::memmap::USABLE {
