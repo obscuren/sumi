@@ -1,8 +1,8 @@
 //! Exercises signals, `wait_one` and wait sets through the system calls. Exits with 0 if every
 //! rule held, otherwise with the number of the first check that failed.
 //!
-//! It starts with the debug log as `Handle(1)` and a channel end as `Handle(2)`, whose peer
-//! the kernel test holds. After the checks that need no partner it blocks on that end twice,
+//! Its bootstrap passes the debug log as `debug_log` and a channel end as `partner`, whose
+//! peer the kernel test holds. After the checks that need no partner it blocks on that end twice,
 //! each time after writing a message, so the test knows when to act:
 //! - it writes `ready`, then blocks in `channel_read_blocking` until the test writes `ping`;
 //! - it writes `set`, then blocks in `waitset_wait` until the test closes its end.
@@ -11,8 +11,8 @@
 
 use sumi_abi::{CHANNEL_QUEUE_MAX, WAITSET_MAX};
 use sumi_rt::{
-    DEBUG_LOG, Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, WAIT_FOREVER,
-    WaitResult, channel_create, channel_read, channel_read_blocking, channel_write, handle_close,
+    Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, WAIT_FOREVER, WaitResult,
+    bootstrap, channel_create, channel_read, channel_read_blocking, channel_write, handle_close,
     handle_duplicate, rights, wait_one, wait_one_raw, waitset_add, waitset_add_raw, waitset_create,
     waitset_remove, waitset_wait, waitset_wait_raw,
 };
@@ -24,9 +24,6 @@ macro_rules! check {
         }
     };
 }
-
-/// The channel end the kernel test holds the peer of.
-const PARTNER: Handle = Handle(2);
 
 /// A kernel address: never user memory.
 const KERNEL_PTR: u64 = 0xffff_8000_0000_0000;
@@ -45,11 +42,12 @@ fn drain(h: Handle) {
 
 #[unsafe(no_mangle)]
 fn main() -> i64 {
+    let mut boot = bootstrap();
+    let (Some(log), Some(partner)) = (boot.take("debug_log"), boot.take("partner")) else {
+        return 100;
+    };
     // Objects without signals.
-    check!(
-        1,
-        wait_one(DEBUG_LOG, SIG_READABLE, 0) == Err(Error::WrongType)
-    );
+    check!(1, wait_one(log, SIG_READABLE, 0) == Err(Error::WrongType));
     let Ok((a, b)) = channel_create() else {
         return 2;
     };
@@ -116,11 +114,11 @@ fn main() -> i64 {
     );
     check!(
         32,
-        waitset_add(ws, DEBUG_LOG, SIG_READABLE, 1) == Err(Error::WrongType)
+        waitset_add(ws, log, SIG_READABLE, 1) == Err(Error::WrongType)
     );
     check!(
         33,
-        waitset_add(DEBUG_LOG, a, SIG_READABLE, 1) == Err(Error::WrongType)
+        waitset_add(log, a, SIG_READABLE, 1) == Err(Error::WrongType)
     );
     check!(
         34,
@@ -175,11 +173,11 @@ fn main() -> i64 {
     check!(55, handle_close(ws).is_ok() && handle_close(a).is_ok());
 
     // Blocking on the partner: the test writes `ping` once this blocks.
-    check!(60, channel_write(PARTNER, b"ready", &[]).is_ok());
+    check!(60, channel_write(partner, b"ready", &[]).is_ok());
     let mut info = MsgInfo::default();
     check!(
         61,
-        channel_read_blocking(PARTNER, &mut buf, &mut [], &mut info).is_ok()
+        channel_read_blocking(partner, &mut buf, &mut [], &mut info).is_ok()
     );
     check!(62, &buf[..info.bytes as usize] == b"ping");
     // Blocking in a wait set: the test closes its end once this blocks.
@@ -188,9 +186,9 @@ fn main() -> i64 {
     };
     check!(
         64,
-        waitset_add(ws, PARTNER, SIG_READABLE | SIG_PEER_CLOSED, 42).is_ok()
+        waitset_add(ws, partner, SIG_READABLE | SIG_PEER_CLOSED, 42).is_ok()
     );
-    check!(65, channel_write(PARTNER, b"set", &[]).is_ok());
+    check!(65, channel_write(partner, b"set", &[]).is_ok());
     check!(
         66,
         waitset_wait(ws, WAIT_FOREVER)
@@ -201,7 +199,7 @@ fn main() -> i64 {
     );
     check!(
         67,
-        channel_read_blocking(PARTNER, &mut buf, &mut [], &mut info) == Err(Error::PeerClosed)
+        channel_read_blocking(partner, &mut buf, &mut [], &mut info) == Err(Error::PeerClosed)
     );
     0
 }

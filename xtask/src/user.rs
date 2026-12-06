@@ -62,6 +62,36 @@ const PROGRAMS: &[Program] = &[
         env: "SUMI_TEST_VMO_RULES_ELF",
         test_only: true,
     },
+    Program {
+        package: "testprogs",
+        bin: "spawner",
+        env: "SUMI_TEST_SPAWNER_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "spawn_rules",
+        env: "SUMI_TEST_SPAWN_RULES_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "spin",
+        env: "SUMI_TEST_SPIN_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "blocker",
+        env: "SUMI_TEST_BLOCKER_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "hoarder",
+        env: "SUMI_TEST_HOARDER_ELF",
+        test_only: true,
+    },
 ];
 
 /// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into

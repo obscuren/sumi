@@ -139,13 +139,20 @@ unsafe extern "C" fn syscall_entry() {
 }
 
 /// Runs one system call with interrupts enabled and returns its result for RAX, with
-/// interrupts disabled again (see the module documentation).
+/// interrupts disabled again (see the module documentation). If the thread's process was
+/// killed meanwhile, the thread ends here instead, once the call has returned and dropped
+/// everything it held.
 extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) -> i64 {
     // The frame is on this thread's kernel stack: from here on, an interrupt is an ordinary
     // kernel-mode interrupt.
     interrupts::enable();
+    #[cfg(feature = "ktest")]
+    crate::sched::set_in_syscall(true);
     let result = run(frame);
+    #[cfg(feature = "ktest")]
+    crate::sched::set_in_syscall(false);
     interrupts::disable();
+    crate::sched::exit_if_killed();
     result
 }
 

@@ -9,15 +9,19 @@
 use core::arch::{asm, naked_asm};
 use core::fmt::{self, Write};
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 pub use sumi_abi::{
-    Error, Handle, MAP_EXEC, MAP_WRITE, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
-    SIG_WRITABLE, Stamp, WAIT_FOREVER, WaitResult, rights,
+    Error, Handle, KILL_BY_MANAGE, MAP_EXEC, MAP_WRITE, MsgInfo, ProcessStatus, SIG_EXITED,
+    SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING,
+    SpawnArgs, SpawnIdentity, Stamp, WAIT_FOREVER, WaitResult, rights,
 };
 use sumi_abi::{
-    SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_DEBUG_WRITE, SYS_EXIT,
-    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ,
-    SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
-    SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD,
+    SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
+    SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_PROCESS_KILL,
+    SYS_PROCESS_STATUS, SYS_SPAWN, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP,
+    SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE,
+    SYS_WAITSET_WAIT, SYS_YIELD,
 };
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
@@ -46,9 +50,55 @@ extern "C" fn start() -> ! {
     exit(unsafe { main() })
 }
 
-/// The debug-log handle every program started by the kernel gets, with `WRITE`, `DUPLICATE`
-/// and `TRANSFER`.
-pub const DEBUG_LOG: Handle = Handle(1);
+/// The channel end every process starts with, holding its bootstrap message.
+const BOOTSTRAP: Handle = Handle(1);
+
+/// The handles a process was started with, by name (see [`bootstrap`]).
+pub struct Bootstrap {
+    handles: [Handle; SPAWN_MAX_HANDLES],
+    count: usize,
+    names: [u8; SPAWN_NAMES_MAX],
+    names_len: usize,
+}
+
+/// Reads the bootstrap message the process was started with (the handles its spawner passed,
+/// with their names) and closes the channel end that held it. Call it once, at the start: a
+/// later call finds nothing and returns an empty [`Bootstrap`].
+pub fn bootstrap() -> Bootstrap {
+    let mut boot = Bootstrap {
+        handles: [Handle(0); SPAWN_MAX_HANDLES],
+        count: 0,
+        names: [0; SPAWN_NAMES_MAX],
+        names_len: 0,
+    };
+    let mut info = MsgInfo::default();
+    if channel_read(BOOTSTRAP, &mut boot.names, &mut boot.handles, &mut info).is_ok() {
+        boot.count = info.handles as usize;
+        boot.names_len = info.bytes as usize;
+        let _ = handle_close(BOOTSTRAP);
+    }
+    boot
+}
+
+impl Bootstrap {
+    /// Takes the handle passed as `name`, once: `None` if there is none (or it was taken).
+    /// Taking `debug_log` also makes it the handle the panic handler reports through.
+    pub fn take(&mut self, name: &str) -> Option<Handle> {
+        let names = self.names[..self.names_len].split(|&b| b == 0);
+        let i = names.take(self.count).position(|n| n == name.as_bytes())?;
+        let h = core::mem::replace(&mut self.handles[i], Handle(0));
+        if h.0 == 0 {
+            return None;
+        }
+        if name == "debug_log" {
+            PANIC_LOG.store(h.0, Ordering::Relaxed);
+        }
+        Some(h)
+    }
+}
+
+/// The debug-log handle the panic handler writes to (0: none), set by [`Bootstrap::take`].
+static PANIC_LOG: AtomicU32 = AtomicU32::new(0);
 
 /// Turns a system call result into `Ok(value)` or the [`Error`] it names.
 fn check(result: i64) -> Result<u64, Error> {
@@ -329,6 +379,63 @@ pub fn vmo_unmap(addr: u64) -> Result<(), Error> {
     check(syscall6(SYS_VMO_UNMAP, [addr, 0, 0, 0, 0, 0])).map(|_| ())
 }
 
+/// Starts a process running the ELF image in the memory object `elf`, in `job`, named `name`,
+/// with `handles` (which leave this process) under `names` (one per handle, each followed by a
+/// NUL byte). It acts as `identity`, or as this process's identity for `None`. Returns its
+/// pid and a handle to it. On error every handle stays with this process.
+pub fn spawn(
+    job: Handle,
+    elf: Handle,
+    handles: &[Handle],
+    names: &[u8],
+    name: &str,
+    identity: Option<&SpawnIdentity>,
+) -> Result<(u64, Handle), Error> {
+    let mut process = 0u32;
+    let args = SpawnArgs {
+        job: job.0,
+        elf_vmo: elf.0,
+        handles: handles.as_ptr().cast(),
+        nhandles: handles.len() as u32,
+        names: names.as_ptr(),
+        names_len: names.len() as u32,
+        identity: identity.map_or(core::ptr::null(), |i| i as *const SpawnIdentity),
+        name: name.as_ptr(),
+        name_len: name.len() as u32,
+        out_process: &mut process,
+    };
+    let pid = check(spawn_raw(&args as *const SpawnArgs as u64))?;
+    Ok((pid, Handle(process)))
+}
+
+/// The raw `spawn(args)` system call, with any argument: returns the pid or a negative
+/// [`Error`] code.
+pub fn spawn_raw(args: u64) -> i64 {
+    syscall6(SYS_SPAWN, [args, 0, 0, 0, 0, 0])
+}
+
+/// How the process `h` stands.
+pub fn process_status(h: Handle) -> Result<ProcessStatus, Error> {
+    let mut out = ProcessStatus::default();
+    check(syscall6(
+        SYS_PROCESS_STATUS,
+        [
+            h.0 as u64,
+            &mut out as *mut ProcessStatus as u64,
+            0,
+            0,
+            0,
+            0,
+        ],
+    ))?;
+    Ok(out)
+}
+
+/// Ends the process `h`.
+pub fn process_kill(h: Handle) -> Result<(), Error> {
+    check(syscall6(SYS_PROCESS_KILL, [h.0 as u64, 0, 0, 0, 0, 0])).map(|_| ())
+}
+
 /// Ends the process with `code`.
 pub fn exit(code: i64) -> ! {
     // SAFETY: `exit` never returns to user mode.
@@ -386,7 +493,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     let _ = write!(out, "panic: {}", info.message());
     // Only whole characters were copied, so the prefix is valid UTF-8.
     let _ = debug_write(
-        DEBUG_LOG,
+        Handle(PANIC_LOG.load(Ordering::Relaxed)),
         core::str::from_utf8(&out.buf[..out.len]).unwrap_or("panic"),
     );
     exit(101)

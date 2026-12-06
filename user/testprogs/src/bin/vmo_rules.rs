@@ -8,7 +8,7 @@
 #![no_main]
 
 use sumi_rt::{
-    DEBUG_LOG, Error, Handle, MAP_EXEC, MAP_WRITE, channel_create, handle_close, handle_duplicate,
+    Error, Handle, MAP_EXEC, MAP_WRITE, bootstrap, channel_create, handle_close, handle_duplicate,
     rights, vmo_create, vmo_map, vmo_read, vmo_read_raw, vmo_unmap, vmo_write, vmo_write_raw,
 };
 
@@ -44,6 +44,9 @@ fn poke(addr: u64, value: u8) {
 
 #[unsafe(no_mangle)]
 fn main() -> i64 {
+    let Some(log) = bootstrap().take("debug_log") else {
+        return 100;
+    };
     // Sizes: 0 and an overflowing round-up are invalid; more than the job allows is NoMemory.
     check!(1, vmo_create(0) == Err(Error::Invalid));
     check!(2, vmo_create(u64::MAX) == Err(Error::Invalid));
@@ -149,10 +152,7 @@ fn main() -> i64 {
     check!(57, vmo_map(small, A - 0x1000, 0) == Ok(A - 0x1000));
 
     // Wrong types.
-    check!(
-        58,
-        vmo_read(DEBUG_LOG, 0, &mut one) == Err(Error::WrongType)
-    );
+    check!(58, vmo_read(log, 0, &mut one) == Err(Error::WrongType));
     let Ok((end, peer)) = channel_create() else {
         return 59;
     };

@@ -217,11 +217,19 @@ const EXCEPTIONS: [(&str, &str); 32] = [
 static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 
 /// Called by `sumi_trap_common` with interrupts disabled (all gates are interrupt gates).
+///
+/// An interrupt that came from ring 3 is a kernel entry of a user thread: if the thread's
+/// process was killed meanwhile, the thread ends here instead of returning to ring 3 (in the
+/// state [`kill_user_thread`] describes). The timer interrupts a spinning thread every tick,
+/// so a kill reaches even a thread that never makes a system call.
 extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
     if frame.vector < 32 {
         exception(frame);
     } else {
         super::idt::dispatch(frame);
+        if frame.cs & 3 == 3 {
+            sched::exit_if_killed();
+        }
     }
 }
 
@@ -272,19 +280,20 @@ fn kill_user_thread(frame: &TrapFrame, cr2: Option<u64>) -> ! {
 /// thread with `Killed { vector }`. The state requirements are those of [`kill_user_thread`].
 pub(super) fn kill_current_user_thread(vector: u32, rip: u64, cr2: Option<u64>) -> ! {
     let (mnemonic, name) = EXCEPTIONS[vector as usize];
-    // `exit` never returns, so no `Arc<Process>` may be live across it (it would never be
-    // dropped, leaking the address space): take the name and drop the reference here.
-    let process = sched::current_process()
-        .map(|p| p.name)
-        .expect("ring-3 exception in a kernel thread");
-    match cr2 {
-        Some(cr2) => kwarn!(
-            tag: "user",
-            "{process}: killed by {mnemonic} {name} at {rip:#x}, cr2 {cr2:#x}"
-        ),
-        None => kwarn!(tag: "user", "{process}: killed by {mnemonic} {name} at {rip:#x}"),
+    {
+        // `exit` never returns, so no `Arc<Process>` may be live across it (it would never be
+        // dropped, leaking the process): the reference is dropped at the end of this block.
+        let process = sched::current_process().expect("ring-3 exception in a kernel thread");
+        let process = &process.name;
+        match cr2 {
+            Some(cr2) => kwarn!(
+                tag: "user",
+                "{process}: killed by {mnemonic} {name} at {rip:#x}, cr2 {cr2:#x}"
+            ),
+            None => kwarn!(tag: "user", "{process}: killed by {mnemonic} {name} at {rip:#x}"),
+        }
     }
-    sched::kill(vector)
+    sched::exit_killed(vector)
 }
 
 impl fmt::Display for TrapFrame {

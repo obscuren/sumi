@@ -34,7 +34,7 @@ pub fn copy_from_user(dst: &mut [u8], src: u64) -> Result<(), Error> {
         return Ok(());
     }
     let process = sched::current_process().ok_or(Error::Fault)?;
-    ready_to_read(&process.space.lock(), src, dst.len() as u64)?;
+    ready_to_read(&process.space(), src, dst.len() as u64)?;
     // SAFETY: just checked in the running process's active address space, which only this
     // thread changes (see the module docs).
     unsafe { read_user(dst, src) };
@@ -49,7 +49,7 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), Error> {
         return Ok(());
     }
     let process = sched::current_process().ok_or(Error::Fault)?;
-    ready_to_write(&process.space.lock(), dst, src.len() as u64)?;
+    ready_to_write(&process.space(), dst, src.len() as u64)?;
     // SAFETY: just checked in the running process's active address space, which only this
     // thread changes (see the module docs).
     unsafe { write_user(dst, src) };

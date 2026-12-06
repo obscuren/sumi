@@ -72,15 +72,20 @@ fn kmain_thread() {
     ktest::run(boot::cmdline());
     #[cfg(not(feature = "ktest"))]
     {
-        let init = user::loader::spawn_user(
+        // Init gets the debug log and the root job (ruling R4), by those names.
+        let (_, init) = user::process::spawn(
             &Job::root(),
             user::INIT_ELF,
             "init",
             user::identity::Identity::ROOT,
-            &object::debug_log_initial(),
+            alloc::vec![
+                (object::Object::DebugLog, object::DEBUG_LOG_RIGHTS),
+                (object::Object::Job(Job::root()), object::JOB_RIGHTS),
+            ],
+            b"debug_log\0root_job\0",
         )
         .unwrap_or_else(|e| panic!("init: cannot load: {e:?}"));
-        let status = sched::join(init);
+        let status = init.wait_exit();
         kinfo!(tag: "kmain", "init: ended with {status:?}");
     }
 }

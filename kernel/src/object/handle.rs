@@ -60,11 +60,17 @@ impl HandleTable {
     }
 
     /// A table charged to `job` holding `initial`, in order: the first entry is `Handle(1)`,
-    /// the second `Handle(2)`, and so on. `NoMemory` if they do not fit.
-    pub fn with_initial(job: &Arc<Job>, initial: &[(Object, u32)]) -> Result<HandleTable, Error> {
+    /// the second `Handle(2)`, and so on. The objects move into the table, never copied, so a
+    /// channel end keeps its single holder. `NoMemory` if they do not fit (the objects are
+    /// dropped then).
+    #[cfg(feature = "ktest")]
+    pub fn with_initial(
+        job: &Arc<Job>,
+        initial: impl IntoIterator<Item = (Object, u32)>,
+    ) -> Result<HandleTable, Error> {
         let mut table = HandleTable::new(job);
         for (object, rights) in initial {
-            table.insert(object.clone(), *rights)?;
+            table.insert(object, rights)?;
         }
         Ok(table)
     }
@@ -319,7 +325,7 @@ mod tests {
         let mut t = HandleTable::new(&tight);
         assert_eq!(t.insert(Object::DebugLog, W), Err(Error::NoMemory));
         assert_eq!(
-            HandleTable::with_initial(&tight, &[(Object::DebugLog, W)]).err(),
+            HandleTable::with_initial(&tight, [(Object::DebugLog, W)]).err(),
             Some(Error::NoMemory)
         );
         assert_eq!(tight.usage().kernel_bytes, 0);

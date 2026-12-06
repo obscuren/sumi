@@ -3,20 +3,11 @@
 
 pub mod identity;
 pub mod loader;
+pub mod process;
 pub mod syscalls;
 pub mod usercopy;
 
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-
-use sumi_abi::Error;
-
-use crate::mm::vmm::{AddressSpace, Root};
-use crate::object::handle::HandleTable;
-use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES};
-use crate::sched;
-use crate::sync::{IrqSpinLock, SpinLock};
-use identity::Identity;
 
 /// The first userspace program (`user/init`), built by `cargo xtask` and embedded here.
 pub static INIT_ELF: &[u8] = include_bytes!(env!("SUMI_INIT_ELF"));
@@ -53,6 +44,30 @@ pub static TEST_WAIT_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_WAIT_RULE
 #[cfg(feature = "ktest")]
 pub static TEST_VMO_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_VMO_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): spawns `handle_rules` from a memory object and checks the
+/// process calls (ruling R3); exits with 0, with the first spawn's error code, or with the
+/// number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_SPAWNER_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SPAWNER_ELF"));
+
+/// Test fixture (`user/testprogs`): exercises the checks of `spawn`; exits with 0 if every
+/// rule held, else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_SPAWN_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SPAWN_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): spins forever without a system call.
+#[cfg(feature = "ktest")]
+pub static TEST_SPIN_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SPIN_ELF"));
+
+/// Test fixture (`user/testprogs`): blocks in `wait_one` on its bootstrap's `chan`.
+#[cfg(feature = "ktest")]
+pub static TEST_BLOCKER_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_BLOCKER_ELF"));
+
+/// Test fixture (`user/testprogs`): takes hold of handles, messages, a mapping and a wait
+/// set, writes `ready` on its bootstrap's `report`, and blocks.
+#[cfg(feature = "ktest")]
+pub static TEST_HOARDER_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HOARDER_ELF"));
+
 /// The next process id; ids start at 1 and are never reused during a boot.
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 
@@ -61,102 +76,26 @@ pub fn next_pid() -> u64 {
     NEXT_PID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The allocation of a `Process` in its `Arc`: what a `Weak<Process>` keeps allocated once
-/// the process is gone.
-pub const PROCESS_ARC_BYTES: u64 = (size_of::<Process>() + 2 * size_of::<usize>()) as u64;
-
-/// Kernel heap a process takes besides its handle table: the `Process` in its `Arc`, its entry
-/// in its job's list, and its (single) thread.
-const PROCESS_BYTES: u64 = PROCESS_ARC_BYTES + PID_ENTRY_BYTES + sched::USER_THREAD_BYTES;
-
-/// A user process: an address space, a handle table and a name, in a job. Its threads each
-/// hold an `Arc` to it, dropped only when the thread is reaped (after it has exited and been
-/// switched out), so the address space is freed only once no CR3 refers to it.
-pub struct Process {
-    /// Unique for the whole boot.
-    pub pid: u64,
-    /// Everything the process uses is charged to this job (and its ancestors).
-    pub job: Arc<Job>,
-    /// Tags the process's `debug_write` output; also its threads' name.
-    pub name: &'static str,
-    /// Who the process acts as; the kernel stamps it on every message the process sends.
-    pub identity: Identity,
-    /// Changed only by the process's own thread (a process has one thread in phase 4), in
-    /// `vmo_map` and `vmo_unmap`; so a system call that checks a user range and then copies
-    /// to or from it cannot race with an unmap. Taken after the handle table, never before.
-    ///
-    /// A [`SpinLock`], which leaves interrupts on: mapping, unmapping and checking a range
-    /// take time linear in a size the user chose, and system call bodies run with interrupts
-    /// enabled. No interrupt path takes it: the scheduler switches by `root`, and a user
-    /// fault kills the thread without touching the address space (it is freed when the
-    /// process is reaped).
-    pub space: SpinLock<AddressSpace>,
-    /// The PML4 of `space`, which never changes: the scheduler switches to it without the lock.
-    root: Root,
-    /// What the process can refer to; every system call that acts on an object names it here.
-    pub handles: IrqSpinLock<HandleTable>,
-    /// The process itself (`Processes`) and its [`PROCESS_BYTES`] (`KernelBytes`).
-    _charges: [Charge; 2],
-}
-
-impl Process {
-    /// A process of `job` acting as `identity`, with a new pid, from an address space and a
-    /// handle table charged to that job; the process itself is charged before it is
-    /// allocated. `NoMemory` if the job has no room for it.
-    pub fn new(
-        job: &Arc<Job>,
-        name: &'static str,
-        identity: Identity,
-        space: AddressSpace,
-        handles: HandleTable,
-    ) -> Result<Arc<Process>, Error> {
-        let charges = [
-            Job::charge(job, ChargeKind::Processes, 1)?,
-            Job::charge(job, ChargeKind::KernelBytes, PROCESS_BYTES)?,
-        ];
-        let pid = next_pid();
-        job.add_process(pid);
-        Ok(Arc::new(Process {
-            pid,
-            job: job.clone(),
-            name,
-            identity,
-            root: space.root(),
-            space: SpinLock::new(space),
-            handles: IrqSpinLock::new(handles),
-            _charges: charges,
-        }))
-    }
-}
-
-impl Process {
-    /// The PML4 of the process's address space, to switch to it.
-    pub fn root(&self) -> Root {
-        self.root
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        self.job.remove_process(self.pid);
-    }
-}
-
 #[cfg(feature = "ktest")]
 mod tests {
-    use sumi_abi::{SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD, rights};
+    use sumi_abi::{Error, SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD, rights};
     use x86_64::structures::paging::PageTableFlags;
     use x86_64::{PhysAddr, VirtAddr};
+
+    use alloc::sync::Arc;
 
     use super::*;
     use crate::boot;
     use crate::ktest::ktest;
     use crate::mm::pmm;
+    use crate::mm::vmm::AddressSpace;
+    use crate::object::handle::HandleTable;
+    use crate::object::job::Job;
     use crate::object::memory::{self, MemoryObject};
     use crate::object::{Object, channel, debug_log_initial};
     use crate::sched::ExitStatus::{Exited, Killed};
     use crate::user::identity::Identity;
-    use crate::user::loader::spawn_user;
+    use crate::user::process::{Process, run_program, spawn_with_log};
     use crate::user::syscalls::SYS_TEST_IRQ_ENABLED;
     use crate::{sched, time};
 
@@ -541,6 +480,97 @@ mod tests {
         "   syscall",
         "   ud2",
         "sumi_user_vmo_map_loop_end:",
+        // Two of these run at once, each preempted in its system calls (T1). Creates a memory
+        // object of the size in the quadword at FLAG + 16, then maps and unmaps it again and
+        // again until the kernel sets the byte at FLAG + 8, or PRESERVE_ROUNDS_MAX rounds are
+        // done. Before each call it fills rbx, rbp, r12-r15, r10, r8 and r9 with patterns from
+        // the seed at FLAG, and checks after it that they, and the argument registers, are
+        // unchanged. Exits with 0; -1 if a call failed; -2 if a register changed.
+        "sumi_user_preserve:",
+        "   mov eax, {vmo_create}",
+        "   mov rdi, qword ptr [{flag} + 16]",
+        "   syscall",
+        "   test rax, rax",
+        "   js 8f",
+        "   mov qword ptr [{stack}], rax",
+        "   mov qword ptr [{stack} + 8], 0",
+        "1: call 5f",
+        "   mov rdi, qword ptr [{stack}]",
+        "   mov esi, {vmo_addr}",
+        "   mov edx, {map_write}",
+        "   mov eax, {vmo_map}",
+        "   syscall",
+        "   cmp rax, {vmo_addr}",
+        "   jne 8f",
+        "   call 7f",
+        "   cmp rdi, qword ptr [{stack}]",
+        "   jne 6f",
+        "   cmp rsi, {vmo_addr}",
+        "   jne 6f",
+        "   cmp rdx, {map_write}",
+        "   jne 6f",
+        "   call 5f",
+        "   mov edi, {vmo_addr}",
+        "   mov eax, {vmo_unmap}",
+        "   syscall",
+        "   test rax, rax",
+        "   jnz 8f",
+        "   call 7f",
+        "   cmp rdi, {vmo_addr}",
+        "   jne 6f",
+        "   inc qword ptr [{stack} + 8]",
+        "   cmp qword ptr [{stack} + 8], {preserve_max}",
+        "   jae 2f",
+        "   cmp byte ptr [{flag} + 8], 0",
+        "   je 1b",
+        "2: xor edi, edi",
+        "   jmp 9f",
+        // Fills the registers from the seed.
+        "5: mov r15, qword ptr [{flag}]",
+        "   lea rbx, [r15 + 1]",
+        "   lea rbp, [r15 + 2]",
+        "   lea r12, [r15 + 3]",
+        "   lea r13, [r15 + 4]",
+        "   lea r14, [r15 + 5]",
+        "   lea r10, [r15 + 6]",
+        "   lea r8, [r15 + 7]",
+        "   lea r9, [r15 + 8]",
+        "   ret",
+        // Checks them (rcx is free: `syscall` clobbers it).
+        "7: cmp r15, qword ptr [{flag}]",
+        "   jne 6f",
+        "   lea rcx, [r15 + 1]",
+        "   cmp rbx, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 2]",
+        "   cmp rbp, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 3]",
+        "   cmp r12, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 4]",
+        "   cmp r13, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 5]",
+        "   cmp r14, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 6]",
+        "   cmp r10, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 7]",
+        "   cmp r8, rcx",
+        "   jne 6f",
+        "   lea rcx, [r15 + 8]",
+        "   cmp r9, rcx",
+        "   jne 6f",
+        "   ret",
+        "6: mov rdi, -2",
+        "   jmp 9f",
+        "8: mov rdi, -1",
+        "9: mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_preserve_end:",
         ".popsection",
         flag = const FLAG,
         stack = const STACK_TOP - 0x1000,
@@ -556,6 +586,7 @@ mod tests {
         access_denied = const Error::AccessDenied as i64,
         watch_max = const WATCH_MAX,
         loop_max = const VMO_LOOP_MAX,
+        preserve_max = const PRESERVE_ROUNDS_MAX,
         irq = const SYS_TEST_IRQ_ENABLED,
         max_writes = const LONG_WRITE_MAX,
         ac_nt_tf = const RFLAGS_AC | RFLAGS_NT | RFLAGS_TF,
@@ -571,6 +602,12 @@ mod tests {
     const VMO_LOOP_MAX: i64 = 64;
     /// The object `large_vmo_map_keeps_ticking` maps: 128 MiB, 32768 pages.
     const VMO_LOOP_BYTES: u64 = 128 << 20;
+
+    /// At most this many map/unmap rounds in `preempted_syscalls_keep_registers`.
+    const PRESERVE_ROUNDS_MAX: i64 = 100_000;
+    /// The object each program in `preempted_syscalls_keep_registers` maps: 16 MiB, 4096
+    /// pages, so each call runs long enough to be preempted.
+    const PRESERVE_BYTES: u64 = 16 << 20;
 
     /// At most this many writes in `long_debug_write_keeps_ticking`.
     const LONG_WRITE_MAX: i64 = 64;
@@ -615,6 +652,8 @@ mod tests {
         static sumi_user_vmo_watcher_end: u8;
         static sumi_user_vmo_map_loop: u8;
         static sumi_user_vmo_map_loop_end: u8;
+        static sumi_user_preserve: u8;
+        static sumi_user_preserve_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -642,7 +681,7 @@ mod tests {
     /// starts with `data` and a one-page stack below STACK_TOP; returns the thread and FLAG's
     /// frame (which the kernel may write through the HHDM).
     fn spawn_code(code: &[u8], data: &[u8]) -> (sched::ThreadId, PhysAddr) {
-        let (id, flag, _) = spawn_code_as(code, data, Identity::ROOT, &debug_log_initial());
+        let (id, flag, _) = spawn_code_as(code, data, Identity::ROOT, debug_log_initial());
         (id, flag)
     }
 
@@ -651,7 +690,7 @@ mod tests {
         code: &[u8],
         data: &[u8],
         identity: Identity,
-        initial: &[(Object, u32)],
+        initial: impl IntoIterator<Item = (Object, u32)>,
     ) -> (sched::ThreadId, PhysAddr, u64) {
         spawn_code_in(&Job::root(), code, data, identity, initial)
     }
@@ -662,7 +701,7 @@ mod tests {
         code: &[u8],
         data: &[u8],
         identity: Identity,
-        initial: &[(Object, u32)],
+        initial: impl IntoIterator<Item = (Object, u32)>,
     ) -> (sched::ThreadId, PhysAddr, u64) {
         let job = job.clone();
         let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
@@ -673,8 +712,9 @@ mod tests {
         let rw = user | nx | PageTableFlags::WRITABLE;
         map_page(&mut space, STACK_TOP - 0x1000, &[], rw);
         let handles = HandleTable::with_initial(&job, initial).expect("room for the handles");
+        let slot = Process::reserve(&job).expect("room for a process");
         let process =
-            Process::new(&job, "asm-test", identity, space, handles).expect("room for a process");
+            Process::new(slot, "asm-test", identity, space, handles).expect("room for a process");
         let pid = process.pid;
         (
             sched::spawn_user(process, CODE, STACK_TOP).expect("a thread"),
@@ -702,15 +742,7 @@ mod tests {
     ktest!(user_null_deref_is_killed, {
         let mut code = None;
         let log = crate::klog::capture(|| {
-            let id = spawn_user(
-                &Job::root(),
-                TEST_FAULT_NULL_ELF,
-                "fault_null",
-                Identity::ROOT,
-                &debug_log_initial(),
-            )
-            .expect("fault_null loads");
-            code = Some(sched::join(id));
+            code = Some(run_program(&Job::root(), TEST_FAULT_NULL_ELF, "fault_null"));
         });
         assert_eq!(code, Some(Killed { vector: 14 }), "killed by #PF");
         assert!(
@@ -719,31 +751,12 @@ mod tests {
             "captured log:\n{log}"
         );
         // The kernel is still in a consistent state: a new process runs to completion.
-        let init = spawn_user(
-            &Job::root(),
-            INIT_ELF,
-            "init",
-            Identity::ROOT,
-            &debug_log_initial(),
-        )
-        .expect("init loads");
-        assert_eq!(sched::join(init), Exited(0));
+        assert_eq!(run_program(&Job::root(), INIT_ELF, "init"), Exited(0));
     });
 
     ktest!(killed_process_frees_its_memory, {
         // Warm up (see `loader::tests::user_process_frees_its_memory`).
-        let fault_null = || {
-            sched::join(
-                spawn_user(
-                    &Job::root(),
-                    TEST_FAULT_NULL_ELF,
-                    "fault_null",
-                    Identity::ROOT,
-                    &debug_log_initial(),
-                )
-                .unwrap(),
-            )
-        };
+        let fault_null = || run_program(&Job::root(), TEST_FAULT_NULL_ELF, "fault_null");
         assert_eq!(fault_null(), Killed { vector: 14 });
         let before = pmm::free_frames();
         assert_eq!(fault_null(), Killed { vector: 14 });
@@ -796,44 +809,23 @@ mod tests {
         );
         let (id, _) = spawn_code(code, &[]);
         assert_eq!(sched::join(id), Exited(-142));
-        let id = spawn_user(
-            &Job::root(),
-            TEST_FAULT_NULL_ELF,
-            "fault_null",
-            Identity::ROOT,
-            &debug_log_initial(),
-        )
-        .expect("fault_null loads");
-        assert_eq!(sched::join(id), Killed { vector: 14 });
+        assert_eq!(
+            run_program(&Job::root(), TEST_FAULT_NULL_ELF, "fault_null"),
+            Killed { vector: 14 }
+        );
     });
 
     ktest!(hostile_pointers_rejected, {
-        let id = spawn_user(
-            &Job::root(),
-            TEST_BAD_PTR_ELF,
-            "bad_ptr",
-            Identity::ROOT,
-            &debug_log_initial(),
-        )
-        .expect("bad_ptr loads");
         assert_eq!(
-            sched::join(id),
+            run_program(&Job::root(), TEST_BAD_PTR_ELF, "bad_ptr"),
             Exited(0),
             "bitmask of the cases not rejected with Fault"
         );
     });
 
     ktest!(handle_rules_hold, {
-        let id = spawn_user(
-            &Job::root(),
-            TEST_HANDLE_RULES_ELF,
-            "handle_rules",
-            Identity::ROOT,
-            &crate::object::debug_log_initial(),
-        )
-        .expect("handle_rules loads");
         assert_eq!(
-            sched::join(id),
+            run_program(&Job::root(), TEST_HANDLE_RULES_ELF, "handle_rules"),
             Exited(0),
             "number of the first handle rule that failed"
         );
@@ -844,16 +836,10 @@ mod tests {
         let mut result = None;
         let mut pid = 0;
         let log = crate::klog::capture(|| {
-            let id = spawn_user(
-                &job,
-                TEST_CHAN_RULES_ELF,
-                "chan_rules",
-                Identity::ROOT,
-                &debug_log_initial(),
-            )
-            .expect("chan_rules loads");
-            pid = job.pids()[0];
-            result = Some(sched::join(id));
+            let (spawned, process) =
+                spawn_with_log(&job, TEST_CHAN_RULES_ELF, "chan_rules").expect("chan_rules loads");
+            pid = spawned;
+            result = Some(process.wait_exit());
         });
         assert_eq!(
             result,
@@ -953,11 +939,9 @@ mod tests {
         );
         let (a, b) = channel::create(&Job::root()).expect("room for a channel");
         let identity = Identity::new(1000, 100, &[10, 20]).unwrap();
-        let initial = [
-            debug_log_initial()[0].clone(),
-            (Object::Channel(a), channel::END_RIGHTS),
-        ];
-        let (id, _, pid) = spawn_code_as(code, &[], identity, &initial);
+        let [log] = debug_log_initial();
+        let initial = [log, (Object::Channel(a), channel::END_RIGHTS)];
+        let (id, _, pid) = spawn_code_as(code, &[], identity, initial);
         assert_eq!(sched::join(id), Exited(0), "the channel_write result");
         let mut table = HandleTable::new(&Job::root());
         let got = b.read(&mut table, 0, 0, |_| Ok(())).expect("a message");
@@ -978,15 +962,7 @@ mod tests {
         let job = child_job();
         let mut result = None;
         let log = crate::klog::capture(|| {
-            let id = spawn_user(
-                &job,
-                TEST_VMO_RULES_ELF,
-                "vmo_rules",
-                Identity::ROOT,
-                &debug_log_initial(),
-            )
-            .expect("vmo_rules loads");
-            result = Some(sched::join(id));
+            result = Some(run_program(&job, TEST_VMO_RULES_ELF, "vmo_rules"));
         });
         assert_eq!(
             result,
@@ -1003,7 +979,7 @@ mod tests {
         let mut result = None;
         let log = crate::klog::capture(|| {
             let (id, _, _) =
-                spawn_code_in(&job, code, b"mapped", Identity::ROOT, &debug_log_initial());
+                spawn_code_in(&job, code, b"mapped", Identity::ROOT, debug_log_initial());
             result = Some(sched::join(id));
         });
         assert_eq!(result, Some(Killed { vector: 14 }), "log:\n{log}");
@@ -1029,10 +1005,8 @@ mod tests {
             &raw const sumi_user_vmo_watcher_end,
         );
         let with_vmo = |rights| {
-            [
-                debug_log_initial()[0].clone(),
-                (Object::Memory(vmo.clone()), rights),
-            ]
+            let [log] = debug_log_initial();
+            [log, (Object::Memory(vmo.clone()), rights)]
         };
         let mut results = None;
         let log = crate::klog::capture(|| {
@@ -1041,14 +1015,14 @@ mod tests {
                 counter,
                 &[],
                 Identity::ROOT,
-                &with_vmo(memory::VMO_RIGHTS),
+                with_vmo(memory::VMO_RIGHTS),
             );
             let (reader, _, _) = spawn_code_in(
                 &job,
                 watcher,
                 b"counter moved",
                 Identity::ROOT,
-                &with_vmo(rights::READ | rights::MAP),
+                with_vmo(rights::READ | rights::MAP),
             );
             let read = sched::join(reader);
             // SAFETY: the flag frame is mapped in the writer's space, which it only reads.
@@ -1085,7 +1059,7 @@ mod tests {
         data.push(0);
         let ticks_before = time::ticks();
         let start = time::nanos_since_boot();
-        let (id, flag, _) = spawn_code_in(&job, code, &data, Identity::ROOT, &debug_log_initial());
+        let (id, flag, _) = spawn_code_in(&job, code, &data, Identity::ROOT, debug_log_initial());
         // Each round maps and unmaps 32768 pages, work linear in the object's size (about
         // 90 ms a round under TCG). Keep it going for at least 400 ms, several rounds, so that
         // ticks lost while it runs show against the elapsed time.
@@ -1113,6 +1087,50 @@ mod tests {
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 
+    ktest!(preempted_syscalls_keep_registers, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_preserve,
+            &raw const sumi_user_preserve_end,
+        );
+        let job = child_job();
+        let start = |seed: u64| {
+            let mut data = seed.to_le_bytes().to_vec();
+            data.extend_from_slice(&0u64.to_le_bytes());
+            data.extend_from_slice(&PRESERVE_BYTES.to_le_bytes());
+            let (id, flag, _) =
+                spawn_code_in(&job, code, &data, Identity::ROOT, debug_log_initial());
+            (id, flag)
+        };
+        // Two processes with different patterns, each preempted inside its system calls, with
+        // the other (and this thread) running in between.
+        let programs = [start(0x1111_0000_0000_0000), start(0x2222_0000_0000_0000)];
+        let preempted = |id| sched::syscall_preemptions(id).is_some_and(|n| n > 0);
+        let begin = time::nanos_since_boot();
+        while !programs.iter().all(|&(id, _)| preempted(id))
+            && time::nanos_since_boot() - begin < 10_000_000_000
+        {
+            sched::yield_now();
+        }
+        let counts = programs.map(|(id, _)| sched::syscall_preemptions(id));
+        for (_, flag) in programs {
+            // SAFETY: the flag frame is mapped in the program's space, which it only reads.
+            unsafe { ((boot::hhdm_offset() + flag.as_u64() + 8) as *mut u8).write_volatile(1) };
+        }
+        for (id, _) in programs {
+            assert_eq!(
+                sched::join(id),
+                Exited(0),
+                "-1: a call failed, -2: a register changed"
+            );
+        }
+        assert!(
+            counts.iter().all(|n| n.is_some_and(|n| n > 0)),
+            "preemptions in system calls: {counts:?}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
     ktest!(vmo_frames_released, {
         // SAFETY: taking the addresses of linker symbols.
         let code = bytes(
@@ -1120,7 +1138,7 @@ mod tests {
             &raw const sumi_user_vmo_map_exit_end,
         );
         let run = |job: &Arc<Job>| {
-            let (id, _, _) = spawn_code_in(job, code, &[], Identity::ROOT, &debug_log_initial());
+            let (id, _, _) = spawn_code_in(job, code, &[], Identity::ROOT, debug_log_initial());
             sched::join(id)
         };
         // Warm up (see `loader::tests::user_process_frees_its_memory`).

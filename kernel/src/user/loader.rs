@@ -1,4 +1,4 @@
-//! Loads an ELF executable into a fresh user address space and starts it.
+//! Loads an ELF executable into a fresh user address space (`user::process` starts it).
 //!
 //! Every segment page gets a freshly allocated, zeroed frame into which the file bytes are
 //! copied (so neither alignment of the file offsets nor `memsz > filesz` needs special casing),
@@ -12,14 +12,9 @@ use sumi_elf::{ElfError, Segment};
 use x86_64::structures::paging::PageTableFlags;
 use x86_64::{PhysAddr, VirtAddr};
 
-use super::Process;
-use super::identity::Identity;
 use crate::boot;
 use crate::mm::vmm::{AddressSpace, MapError};
-use crate::object::Object;
-use crate::object::handle::HandleTable;
 use crate::object::job::Job;
-use crate::sched::{self, ThreadId};
 
 const PAGE_SIZE: u64 = 4096;
 
@@ -38,34 +33,10 @@ pub enum LoadError {
     OutOfMemory,
 }
 
-/// Loads `elf` into a new process called `name` in `job` and starts its first thread, which
-/// enters ring 3 at the ELF entry point. Returns the thread's id (to `sched::join`).
-///
-/// Everything the process uses is charged to `job` (and its ancestors) before it is allocated:
-/// the process itself, its page tables and pages, its handle table and its thread's kernel
-/// stack. If memory or the job's room runs out, the result is `OutOfMemory`, and nothing is
-/// left allocated or charged.
-///
-/// The process acts as `identity`, and starts with the `initial` handles, in order: the first
-/// is `Handle(1)`, the second `Handle(2)`, and so on.
-pub fn spawn_user(
-    job: &Arc<Job>,
-    elf: &[u8],
-    name: &'static str,
-    identity: Identity,
-    initial: &[(Object, u32)],
-) -> Result<ThreadId, LoadError> {
-    let (space, entry) = load(job, elf)?;
-    let handles = HandleTable::with_initial(job, initial).map_err(|_| LoadError::OutOfMemory)?;
-    let process =
-        Process::new(job, name, identity, space, handles).map_err(|_| LoadError::OutOfMemory)?;
-    sched::spawn_user(process, entry, USER_STACK_TOP).ok_or(LoadError::OutOfMemory)
-}
-
 /// Builds the address space for `elf` (segments and stack), charged to `job`, without
 /// starting anything. Returns it with the entry point. On error nothing is left allocated or
 /// charged.
-fn load(job: &Arc<Job>, elf: &[u8]) -> Result<(AddressSpace, u64), LoadError> {
+pub fn load(job: &Arc<Job>, elf: &[u8]) -> Result<(AddressSpace, u64), LoadError> {
     let image = sumi_elf::parse(elf).map_err(LoadError::Elf)?;
     // `parse` guarantees vaddr + memsz <= USER_TOP, so the sum cannot overflow.
     if image
@@ -143,23 +114,13 @@ mod tests {
     use crate::klog;
     use crate::ktest::ktest;
     use crate::mm::pmm;
-    use crate::object::debug_log_initial;
-    use crate::sched::{self, ExitStatus};
+    use crate::sched::ExitStatus;
+    use crate::user::process::{SpawnError, run_program, spawn_with_log};
     use crate::user::{INIT_ELF, TEST_BAD_PTR_ELF};
 
     ktest!(init_runs_and_exits, {
         let mut code = None;
-        let log = klog::capture(|| {
-            let id = spawn_user(
-                &Job::root(),
-                INIT_ELF,
-                "init",
-                Identity::ROOT,
-                &debug_log_initial(),
-            )
-            .expect("init loads");
-            code = Some(sched::join(id));
-        });
+        let log = klog::capture(|| code = Some(run_program(&Job::root(), INIT_ELF, "init")));
         assert_eq!(code, Some(ExitStatus::Exited(0)));
         assert!(
             log.contains("init hello from userspace\n"),
@@ -171,30 +132,12 @@ mod tests {
         // Warm up: the first run may allocate page tables for kernel windows (kernel stacks)
         // that stay.
         assert_eq!(
-            sched::join(
-                spawn_user(
-                    &Job::root(),
-                    INIT_ELF,
-                    "init",
-                    Identity::ROOT,
-                    &debug_log_initial()
-                )
-                .expect("loads")
-            ),
+            run_program(&Job::root(), INIT_ELF, "init"),
             ExitStatus::Exited(0)
         );
         let before = pmm::free_frames();
         assert_eq!(
-            sched::join(
-                spawn_user(
-                    &Job::root(),
-                    INIT_ELF,
-                    "init",
-                    Identity::ROOT,
-                    &debug_log_initial()
-                )
-                .expect("loads")
-            ),
+            run_program(&Job::root(), INIT_ELF, "init"),
             ExitStatus::Exited(0)
         );
         assert_eq!(pmm::free_frames(), before);
@@ -277,15 +220,8 @@ mod tests {
         assert_eq!(pmm::free_frames(), 0);
         // Not even a PML4.
         assert_eq!(
-            spawn_user(
-                &Job::root(),
-                INIT_ELF,
-                "init",
-                Identity::ROOT,
-                &debug_log_initial()
-            )
-            .err(),
-            Some(LoadError::OutOfMemory)
+            spawn_with_log(&Job::root(), INIT_ELF, "init").err(),
+            Some(SpawnError::OutOfMemory)
         );
         // Each frame more gets the load further; every failed attempt must give back all it
         // took, until there are enough.
@@ -313,26 +249,12 @@ mod tests {
     ktest!(rejects_invalid_images, {
         let before = pmm::free_frames();
         assert_eq!(
-            spawn_user(
-                &Job::root(),
-                b"\x7fELF",
-                "bad",
-                Identity::ROOT,
-                &debug_log_initial()
-            )
-            .err(),
-            Some(LoadError::Elf(ElfError::TooShort))
+            spawn_with_log(&Job::root(), b"\x7fELF", "bad").err(),
+            Some(SpawnError::Elf(ElfError::TooShort))
         );
         assert_eq!(
-            spawn_user(
-                &Job::root(),
-                &[0u8; 64],
-                "bad",
-                Identity::ROOT,
-                &debug_log_initial()
-            )
-            .err(),
-            Some(LoadError::Elf(ElfError::BadMagic))
+            spawn_with_log(&Job::root(), &[0u8; 64], "bad").err(),
+            Some(SpawnError::Elf(ElfError::BadMagic))
         );
         assert_eq!(pmm::free_frames(), before);
     });

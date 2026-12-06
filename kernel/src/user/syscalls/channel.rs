@@ -1,0 +1,144 @@
+//! Channel system calls.
+
+use alloc::sync::Arc;
+
+use sumi_abi::{Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, SPAWN_MAX_HANDLES, rights};
+
+use super::{handle_arg, lookup};
+use crate::object::Object;
+use crate::object::channel::{self, END_RIGHTS, End, Message};
+use crate::object::handle::HandleTable;
+use crate::sched;
+use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
+
+/// The channel end `h` names, if `h` holds `required`.
+fn channel_end(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<End>, Error> {
+    lookup(table, h, required, |object| match object {
+        Object::Channel(end) => Some(end),
+        _ => None,
+    })
+}
+
+/// `channel_create(out)`: creates a channel charged to the caller's job, puts both ends in its
+/// table and writes their handles to `out` (two `u32`s). Returns 0. All or nothing: on error
+/// no handle is left in the table and nothing stays charged.
+pub(super) fn channel_create(out: u64) -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::Fault)?;
+    let mut values = [0u8; 8];
+    check_user_writable(&process.space(), out, values.len() as u64)?;
+    let (a, b) = channel::create(&process.job)?;
+    let mut table = process.handles.lock();
+    // The table gets clones, so if an insert fails, dropping what it held tears nothing
+    // down under the lock; `a` and `b` are dropped after it.
+    let pair = table
+        .insert(Object::Channel(a.clone()), END_RIGHTS)
+        .and_then(
+            |ha| match table.insert(Object::Channel(b.clone()), END_RIGHTS) {
+                Ok(hb) => Ok((ha, hb)),
+                Err(e) => {
+                    let _ = table.remove(ha);
+                    Err(e)
+                }
+            },
+        );
+    drop(table);
+    let (ha, hb) = pair?;
+    values[..4].copy_from_slice(&ha.0.to_ne_bytes());
+    values[4..].copy_from_slice(&hb.0.to_ne_bytes());
+    if let Err(e) = copy_to_user(out, &values) {
+        // Checked above, so not expected; undo rather than leave handles the caller never saw.
+        let mut table = process.handles.lock();
+        let removed = [table.remove(ha), table.remove(hb)];
+        drop(table);
+        drop(removed);
+        return Err(e);
+    }
+    Ok(0)
+}
+
+/// `channel_write(h, bytes, len, handles, nhandles)`: sends a message through the channel end
+/// `h` (see [`End::write`] for the all-or-nothing rules). Returns 0.
+///
+/// Order of checks: `h` (`BadHandle`, `WrongType`, `AccessDenied`); the limits (`Invalid`);
+/// the handle list and the payload (`Fault`); the job's room for the message (`NoMemory`);
+/// then, under the handle-table lock, `h` again and everything [`End::write`] checks.
+pub(super) fn channel_write(
+    h: u64,
+    bytes: u64,
+    len: u64,
+    handles: u64,
+    nhandles: u64,
+) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    // Early, so a misused handle is reported before anything else.
+    channel_end(&process.handles.lock(), h, rights::WRITE)?;
+    if len > MSG_MAX_BYTES as u64 || nhandles > MSG_MAX_HANDLES as u64 {
+        return Err(Error::Invalid);
+    }
+    let (len, nhandles) = (len as usize, nhandles as usize);
+    let mut raw = [0u8; 4 * MSG_MAX_HANDLES];
+    copy_from_user(&mut raw[..4 * nhandles], handles)?;
+    let mut list = [Handle(0); MSG_MAX_HANDLES];
+    for (h, value) in list.iter_mut().zip(raw.as_chunks::<4>().0) {
+        *h = Handle(u32::from_ne_bytes(*value));
+    }
+    let stamp = process.identity.stamp(process.pid);
+    let mut message = Message::new(&process.job, stamp, len, nhandles)?;
+    copy_from_user(message.bytes_mut(), bytes)?;
+    let mut table = process.handles.lock();
+    // On error the message, which holds no handles yet, is dropped under the lock: that only
+    // frees its memory and releases its charge.
+    let result = channel_end(&table, h, rights::WRITE)
+        .and_then(|end| end.write(message, &mut table, &list[..nhandles]));
+    drop(table);
+    result.map(|()| 0)
+}
+
+/// `channel_read(h, buf, buf_len, handles_out, handles_cap, info_out)`: takes the oldest
+/// message queued for the channel end `h` (see [`End::read`]). Returns 0.
+///
+/// The ranges the message will be copied to are checked (`Fault`) before it leaves the queue,
+/// so the copies after cannot fail (only this thread could unmap them; see `usercopy`).
+/// `info_out` receives a zero-padded image of the [`MsgInfo`], also when the result is
+/// `Invalid` for a buffer that is too small.
+pub(super) fn channel_read(args: [u64; 6]) -> Result<u64, Error> {
+    let [h, buf, buf_len, handles_out, handles_cap, info_out] = args;
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let mut table = process.handles.lock();
+    let end = channel_end(&table, h, rights::READ)?;
+    let result = end.read(&mut table, buf_len as usize, handles_cap as usize, |info| {
+        // Under the handle-table lock, which comes before the address space's.
+        let space = process.space();
+        check_user_writable(&space, buf, u64::from(info.bytes))?;
+        check_user_writable(&space, handles_out, 4 * u64::from(info.handles))?;
+        check_user_writable(&space, info_out, size_of::<MsgInfo>() as u64)
+    });
+    drop(table);
+    drop(end);
+    match result {
+        Ok(received) => {
+            // A bootstrap message may carry up to `SPAWN_MAX_HANDLES`.
+            let mut raw = [0u8; 4 * SPAWN_MAX_HANDLES];
+            for (dst, h) in raw
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(received.handles())
+            {
+                *dst = h.0.to_ne_bytes();
+            }
+            copy_to_user(buf, received.bytes())?;
+            copy_to_user(handles_out, &raw[..4 * received.handles().len()])?;
+            copy_to_user(info_out, &received.info.to_bytes())?;
+            // Dropping `received` releases the message's charge: it has been read.
+            Ok(0)
+        }
+        Err((e, Some(info))) => {
+            copy_to_user(info_out, &info.to_bytes())?;
+            Err(e)
+        }
+        Err((e, None)) => Err(e),
+    }
+}

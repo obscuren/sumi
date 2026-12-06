@@ -6,10 +6,11 @@
 #![no_main]
 
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use sumi_abi::{CHANNEL_QUEUE_MAX, MAX_GROUPS, MSG_MAX_BYTES, MSG_MAX_HANDLES, Stamp};
 use sumi_rt::{
-    DEBUG_LOG, Error, Handle, MsgInfo, channel_create, channel_create_raw, channel_read,
+    Error, Handle, MsgInfo, bootstrap, channel_create, channel_create_raw, channel_read,
     channel_read_raw, channel_write, channel_write_raw, debug_write, handle_close,
     handle_duplicate, rights,
 };
@@ -31,9 +32,16 @@ static BIG: Big = Big(UnsafeCell::new([0; MSG_MAX_BYTES + 1]));
 /// A kernel address: never user memory.
 const KERNEL_PTR: u64 = 0xffff_8000_0000_0000;
 
+/// The debug-log handle from the bootstrap.
+static LOG: AtomicU32 = AtomicU32::new(0);
+
+fn log() -> Handle {
+    Handle(LOG.load(Ordering::Relaxed))
+}
+
 /// A debug-log handle that can be sent (`WRITE | TRANSFER`).
 fn log_handle() -> Result<Handle, Error> {
-    handle_duplicate(DEBUG_LOG, rights::WRITE | rights::TRANSFER)
+    handle_duplicate(log(), rights::WRITE | rights::TRANSFER)
 }
 
 /// Whether the debug-log handle `h` is still ours, checked without logging anything: reading
@@ -66,15 +74,19 @@ fn log_pid(pid: u64) {
     let start = 10 + i;
     text.copy_within(start.., 10);
     let len = text.len() - i;
-    let _ = debug_write(DEBUG_LOG, core::str::from_utf8(&text[..len]).unwrap_or("?"));
+    let _ = debug_write(log(), core::str::from_utf8(&text[..len]).unwrap_or("?"));
 }
 
 #[unsafe(no_mangle)]
 fn main() -> i64 {
+    let Some(boot_log) = bootstrap().take("debug_log") else {
+        return 100;
+    };
+    LOG.store(boot_log.0, Ordering::Relaxed);
     let Ok((a, b)) = channel_create() else {
         return 1;
     };
-    check!(1, a != b && a != DEBUG_LOG && b != DEBUG_LOG);
+    check!(1, a != b && a != log() && b != log());
     let mut buf = [0u8; 128];
     let mut hs = [Handle(0); MSG_MAX_HANDLES];
 
@@ -219,7 +231,7 @@ fn main() -> i64 {
     );
     check!(18, alive(x));
     // A handle without TRANSFER cannot be sent.
-    let Ok(w) = handle_duplicate(DEBUG_LOG, rights::WRITE) else {
+    let Ok(w) = handle_duplicate(log(), rights::WRITE) else {
         return 19;
     };
     check!(
@@ -286,14 +298,8 @@ fn main() -> i64 {
     check!(25, alive(hs[0]) && !alive(x));
 
     // Wrong types, both ways.
-    check!(
-        26,
-        read(DEBUG_LOG, &mut buf, &mut hs) == Err(Error::WrongType)
-    );
-    check!(
-        26,
-        channel_write(DEBUG_LOG, b"x", &[]) == Err(Error::WrongType)
-    );
+    check!(26, read(log(), &mut buf, &mut hs) == Err(Error::WrongType));
+    check!(26, channel_write(log(), b"x", &[]) == Err(Error::WrongType));
     check!(26, debug_write(a, "x") == Err(Error::WrongType));
 
     // A channel end travels through a channel and still works.

@@ -48,6 +48,36 @@ path = "src/bin/vmo_rules.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "spawner"
+path = "src/bin/spawner.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "spawn_rules"
+path = "src/bin/spawn_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "spin"
+path = "src/bin/spin.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "blocker"
+path = "src/bin/blocker.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "hoarder"
+path = "src/bin/hoarder.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-rt = { path = "../sumi-rt" }

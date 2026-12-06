@@ -1,0 +1,184 @@
+//! Process system calls: `spawn`, `process_status` and `process_kill`.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use sumi_abi::{
+    Error, Handle, PROCESS_RIGHTS, ProcessStatus, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX,
+    SPAWN_NAMES_MAX, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity,
+    rights,
+};
+
+use super::{handle_arg, job, lookup};
+use crate::object::Object;
+use crate::object::handle::HandleTable;
+use crate::object::job::{Charge, ChargeKind, Job};
+use crate::object::memory::MemoryObject;
+use crate::sched::{self, ExitStatus};
+use crate::user::process::{self, Process, names_match};
+use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
+
+/// The process `h` names, if `h` holds `required`.
+fn process_object(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<Process>, Error> {
+    lookup(table, h, required, |object| match object {
+        Object::Process(process) => Some(process),
+        _ => None,
+    })
+}
+
+/// Checks the handles `list` names in `table` for moving to a new process: each must exist
+/// (`BadHandle`), hold `TRANSFER` (`AccessDenied`) and be listed once (`Invalid`), checked
+/// handle by handle in order.
+fn check_listed(table: &HandleTable, list: &[Handle]) -> Result<(), Error> {
+    for (i, &h) in list.iter().enumerate() {
+        // A clone; the table keeps the object, so dropping it here tears nothing down.
+        table.get(h, rights::TRANSFER)?;
+        if list[..i].contains(&h) {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(())
+}
+
+/// `spawn(args)`: starts a process from an ELF image in a memory object, moving the listed
+/// handles into its bootstrap message (see `sumi_abi::SYS_SPAWN` for the rules and the order
+/// of the checks). Returns the new pid and writes the process handle to `args.out_process`.
+///
+/// Everything that can fail is done first, with the caller's table untouched: the arguments
+/// are copied in and checked, the image is copied out of its memory object, and the child is
+/// made with everything charged ([`process::prepare`]). Then, under the caller's table lock,
+/// the process handle goes in and the listed handles come out, and the child starts; nothing
+/// can fail after the handle is in.
+pub(super) fn spawn(args: u64) -> Result<u64, Error> {
+    let caller = sched::current_process().ok_or(Error::Fault)?;
+    let mut image = [0u8; size_of::<SpawnArgs>()];
+    copy_from_user(&mut image, args)?;
+    let args = SpawnArgs::from_bytes(&image);
+    let (job, elf_vmo) = {
+        let table = caller.handles.lock();
+        let job = job::job(&table, Handle(args.job), rights::SPAWN)?;
+        let elf_vmo = lookup(
+            &table,
+            Handle(args.elf_vmo),
+            rights::READ,
+            |object| match object {
+                Object::Memory(vmo) => Some(vmo),
+                _ => None,
+            },
+        )?;
+        (job, elf_vmo)
+    };
+    let (nhandles, names_len, name_len) = (
+        args.nhandles as usize,
+        args.names_len as usize,
+        args.name_len as usize,
+    );
+    if nhandles > SPAWN_MAX_HANDLES || names_len > SPAWN_NAMES_MAX || name_len > SPAWN_NAME_MAX {
+        return Err(Error::Invalid);
+    }
+    if !args.identity.is_null() {
+        let mut identity = [0u8; size_of::<SpawnIdentity>()];
+        copy_from_user(&mut identity, args.identity as u64)?;
+        // Spawning as another identity needs the identity authority, which comes in phase 6.
+        return Err(Error::AccessDenied);
+    }
+    let mut raw = [0u8; 4 * SPAWN_MAX_HANDLES];
+    copy_from_user(&mut raw[..4 * nhandles], args.handles as u64)?;
+    let mut list = [Handle(0); SPAWN_MAX_HANDLES];
+    for (h, value) in list.iter_mut().zip(raw.as_chunks::<4>().0) {
+        *h = Handle(u32::from_ne_bytes(*value));
+    }
+    let list = &list[..nhandles];
+    let mut names = [0u8; SPAWN_NAMES_MAX];
+    let names = &mut names[..names_len];
+    copy_from_user(names, args.names as u64)?;
+    let mut name = [0u8; SPAWN_NAME_MAX];
+    let name = &mut name[..name_len];
+    copy_from_user(name, args.name as u64)?;
+    let out = args.out_process as u64;
+    check_user_writable(&caller.space(), out, 4)?;
+    let name = core::str::from_utf8(name).map_err(|_| Error::Invalid)?;
+    if !names_match(names, nhandles) {
+        return Err(Error::Invalid);
+    }
+    check_listed(&caller.handles.lock(), list)?;
+
+    let (elf_charge, elf) = copy_image(&caller.job, &elf_vmo)?;
+    drop(elf_vmo);
+    let prepared = process::prepare(&job, &elf, name, caller.identity, nhandles, names)?;
+    drop(elf);
+    drop(elf_charge);
+
+    // Room for the moved handles, so taking them out of the table allocates nothing.
+    let mut moved: [Option<(Object, u32)>; SPAWN_MAX_HANDLES] = [const { None }; SPAWN_MAX_HANDLES];
+    let child = Object::Process(prepared.process().clone());
+    let mut table = caller.handles.lock();
+    // Under the lock nothing else changes the table, but check again rather than rely on it.
+    let handle = check_listed(&table, list).and_then(|()| table.insert(child, PROCESS_RIGHTS));
+    let handle = match handle {
+        Ok(handle) => handle,
+        Err(e) => {
+            drop(table);
+            // Unstarted, the child releases everything it was charged.
+            drop(prepared);
+            return Err(e);
+        }
+    };
+    for (slot, &h) in moved.iter_mut().zip(list) {
+        *slot = Some(table.remove(h).expect("checked above, under the same lock"));
+    }
+    drop(table);
+    let (pid, _) = prepared.start(moved.into_iter().flatten());
+    // `out` was checked writable above, and only this thread changes this address space, so
+    // this does not fail.
+    copy_to_user(out, &handle.0.to_ne_bytes())?;
+    Ok(pid)
+}
+
+/// The image in `vmo` (all of it), copied into a buffer charged to `job` (the caller's) as
+/// kernel bytes, with the charge. `NoMemory` if the job or the heap has no room.
+fn copy_image(job: &Arc<Job>, vmo: &MemoryObject) -> Result<(Charge, Vec<u8>), Error> {
+    let size = usize::try_from(vmo.size()).map_err(|_| Error::NoMemory)?;
+    let charge = Job::charge(job, ChargeKind::KernelBytes, size as u64)?;
+    let mut elf = Vec::new();
+    elf.try_reserve_exact(size).map_err(|_| Error::NoMemory)?;
+    elf.resize(size, 0);
+    vmo.read(0, &mut elf)?;
+    Ok((charge, elf))
+}
+
+/// `process_status(h, out)`: writes a zero-padded image of how the process `h` (with `WAIT`)
+/// stands to `out`. Returns 0.
+pub(super) fn process_status(h: u64, out: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let caller = sched::current_process().ok_or(Error::BadHandle)?;
+    let process = process_object(&caller.handles.lock(), h, rights::WAIT)?;
+    let status = match process.status() {
+        None => ProcessStatus {
+            state: STATUS_RUNNING,
+            ..ProcessStatus::default()
+        },
+        Some(ExitStatus::Exited(code)) => ProcessStatus {
+            state: STATUS_EXITED,
+            code,
+            ..ProcessStatus::default()
+        },
+        Some(ExitStatus::Killed { vector }) => ProcessStatus {
+            state: STATUS_KILLED,
+            vector,
+            ..ProcessStatus::default()
+        },
+    };
+    copy_to_user(out, &status.to_bytes())?;
+    Ok(0)
+}
+
+/// `process_kill(h)`: kills the process `h` (with `MANAGE`): its thread ends as
+/// `Killed { vector: KILL_BY_MANAGE }` unless it has ended already. Returns 0.
+pub(super) fn process_kill(h: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let caller = sched::current_process().ok_or(Error::BadHandle)?;
+    let process = process_object(&caller.handles.lock(), h, rights::MANAGE)?;
+    process.kill();
+    Ok(0)
+}

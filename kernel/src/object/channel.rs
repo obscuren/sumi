@@ -61,7 +61,7 @@ use core::fmt;
 
 use sumi_abi::{
     CHANNEL_QUEUE_MAX, Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, SIG_PEER_CLOSED,
-    SIG_READABLE, SIG_WRITABLE, Stamp, rights,
+    SIG_READABLE, SIG_WRITABLE, SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, Stamp, rights,
 };
 
 use super::Object;
@@ -146,8 +146,17 @@ impl Message {
         if len > MSG_MAX_BYTES || nhandles > MSG_MAX_HANDLES {
             return Err(Error::Invalid);
         }
-        let cost = MESSAGE_BYTES + len as u64 + nhandles as u64 * HANDLE_SLOT_BYTES;
-        let charge = Job::charge(job, ChargeKind::KernelBytes, cost)?;
+        Message::alloc(job, stamp, len, nhandles)
+    }
+
+    /// What a message of `len` bytes with room for `nhandles` handles is charged.
+    pub const fn cost(len: usize, nhandles: usize) -> u64 {
+        MESSAGE_BYTES + len as u64 + nhandles as u64 * HANDLE_SLOT_BYTES
+    }
+
+    /// [`Message::new`] without the limits (the caller keeps to its own).
+    fn alloc(job: &Arc<Job>, stamp: Stamp, len: usize, nhandles: usize) -> Result<Self, Error> {
+        let charge = Job::charge(job, ChargeKind::KernelBytes, Message::cost(len, nhandles))?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
         bytes.resize(len, 0);
@@ -183,7 +192,8 @@ impl Message {
 pub struct Received {
     pub info: MsgInfo,
     message: Message,
-    handles: [Handle; MSG_MAX_HANDLES],
+    /// Room for a bootstrap message's handles, the most any message carries.
+    handles: [Handle; SPAWN_MAX_HANDLES],
 }
 
 impl Received {
@@ -338,7 +348,7 @@ impl End {
             return Err((Error::Invalid, Some(info)));
         }
         check(&info).map_err(|e| (e, None))?;
-        let mut handles = [Handle(0); MSG_MAX_HANDLES];
+        let mut handles = [Handle(0); SPAWN_MAX_HANDLES];
         for (i, (object, rights)) in message.handles.iter().enumerate() {
             match table.insert(object.clone(), *rights) {
                 Ok(h) => handles[i] = h,
@@ -396,6 +406,79 @@ impl End {
 impl Drop for End {
     fn drop(&mut self) {
         teardown(self.close());
+    }
+}
+
+/// The bootstrap channel of a new process: a channel whose reading end the process gets as
+/// `Handle(1)`, with one message queued for it. It is built, and everything charged, before
+/// the process starts ([`Bootstrap::new`]); the handles go in only when nothing can fail any
+/// more ([`Bootstrap::send`]). The writing end is closed then, so the message is the only one
+/// the process will ever read from it.
+pub struct Bootstrap {
+    reader: Arc<End>,
+    /// Never written through: held only so that it closes when the bootstrap is dropped.
+    _writer: Arc<End>,
+    /// Queued in a list entry of its own, allocated in advance.
+    entry: LinkedList<Message>,
+}
+
+impl Bootstrap {
+    /// A channel charged to `job` and a message for it stamped `stamp`, holding `names` with
+    /// room for `nhandles` handles, also charged to `job`. A bootstrap message may carry up to
+    /// [`SPAWN_MAX_HANDLES`] handles and [`SPAWN_NAMES_MAX`] bytes (`Invalid` past them).
+    /// `NoMemory` if the job has no room; nothing stays charged then.
+    pub fn new(
+        job: &Arc<Job>,
+        stamp: Stamp,
+        names: &[u8],
+        nhandles: usize,
+    ) -> Result<Bootstrap, Error> {
+        if nhandles > SPAWN_MAX_HANDLES || names.len() > SPAWN_NAMES_MAX {
+            return Err(Error::Invalid);
+        }
+        let mut message = Message::alloc(job, stamp, names.len(), nhandles)?;
+        message.bytes.copy_from_slice(names);
+        let (reader, writer) = create(job)?;
+        let mut entry = LinkedList::new();
+        entry.push_back(message);
+        Ok(Bootstrap {
+            reader,
+            _writer: writer,
+            entry,
+        })
+    }
+
+    /// The end the new process reads its bootstrap from.
+    pub fn reader(&self) -> Arc<End> {
+        self.reader.clone()
+    }
+
+    /// Queues the message for the reader with `handles` in it, in order, and closes the
+    /// writing end. Allocates nothing and cannot fail. The handles must fit the room
+    /// [`Bootstrap::new`] made; channel ends among them are in flight in the reader's queue
+    /// from now on. The reader is a new end nothing else holds, so no end can come to own
+    /// itself here.
+    pub fn send(mut self, handles: impl IntoIterator<Item = (Object, u32)>) {
+        let reader = &self.reader;
+        {
+            let _transfer = TRANSFER.lock();
+            let message = self.entry.front_mut().expect("the entry holds the message");
+            for (object, rights) in handles {
+                assert!(
+                    message.handles.len() < message.room,
+                    "channel: more bootstrap handles than room"
+                );
+                if let Object::Channel(end) = &object {
+                    end.core.state.lock().owners[end.side] =
+                        Some((Arc::downgrade(&reader.core), reader.side));
+                }
+                message.handles.push((object, rights));
+            }
+            let mut state = reader.core.state.lock();
+            state.queues[reader.side].append(&mut self.entry);
+        }
+        // `self` drops here: the writer closes (the reader sees its peer closed once it has
+        // read the message), and the reader's other holder, the process's table, stays.
     }
 }
 

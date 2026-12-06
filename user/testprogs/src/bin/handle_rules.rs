@@ -1,11 +1,11 @@
-//! Exercises the handle table through the debug-log handle every started program gets as
-//! `DEBUG_LOG`. Exits with 0 if every rule held, otherwise with the number of the first check
+//! Exercises the handle table through the debug-log handle its bootstrap passes as
+//! `debug_log`. Exits with 0 if every rule held, otherwise with the number of the first check
 //! that failed.
 #![no_std]
 #![no_main]
 
 use sumi_abi::{HANDLE_TABLE_MAX, Handle, rights};
-use sumi_rt::{DEBUG_LOG, Error, debug_write, handle_close, handle_duplicate};
+use sumi_rt::{Error, bootstrap, debug_write, handle_close, handle_duplicate};
 
 macro_rules! check {
     ($n:expr, $cond:expr) => {
@@ -17,6 +17,9 @@ macro_rules! check {
 
 #[unsafe(no_mangle)]
 fn main() -> i64 {
+    let Some(log) = bootstrap().take("debug_log") else {
+        return 100;
+    };
     // No handle, and values that can never name a slot.
     check!(1, debug_write(Handle(0), "x") == Err(Error::BadHandle));
     for bad in [0x2000, 4097, 0x1fff_e000, 0xffff_ffff] {
@@ -24,13 +27,13 @@ fn main() -> i64 {
         check!(2, handle_close(Handle(bad)) == Err(Error::BadHandle));
     }
     // The initial handle works, and has the rights it was given.
-    check!(3, debug_write(DEBUG_LOG, "handle_rules start") == Ok(()));
+    check!(3, debug_write(log, "handle_rules start") == Ok(()));
 
     // A duplicate with WRITE only writes, but cannot be duplicated again.
-    let Ok(w) = handle_duplicate(DEBUG_LOG, rights::WRITE) else {
+    let Ok(w) = handle_duplicate(log, rights::WRITE) else {
         return 4;
     };
-    check!(4, w != DEBUG_LOG);
+    check!(4, w != log);
     check!(5, debug_write(w, "via duplicate") == Ok(()));
     check!(
         6,
@@ -39,14 +42,14 @@ fn main() -> i64 {
     // Rights never grow: INSPECT was not on the original.
     check!(
         7,
-        handle_duplicate(DEBUG_LOG, rights::INSPECT) == Err(Error::AccessDenied)
+        handle_duplicate(log, rights::INSPECT) == Err(Error::AccessDenied)
     );
     check!(
         8,
-        handle_duplicate(DEBUG_LOG, rights::WRITE | rights::INSPECT) == Err(Error::AccessDenied)
+        handle_duplicate(log, rights::WRITE | rights::INSPECT) == Err(Error::AccessDenied)
     );
     // A handle without WRITE cannot write.
-    let Ok(d) = handle_duplicate(DEBUG_LOG, rights::DUPLICATE) else {
+    let Ok(d) = handle_duplicate(log, rights::DUPLICATE) else {
         return 9;
     };
     check!(9, debug_write(d, "no") == Err(Error::AccessDenied));
@@ -62,11 +65,11 @@ fn main() -> i64 {
 
     // stale_handle_after_slot_reuse: the slot of a closed handle is reused, and the old value
     // must not reach the new object.
-    let Ok(a) = handle_duplicate(DEBUG_LOG, rights::WRITE) else {
+    let Ok(a) = handle_duplicate(log, rights::WRITE) else {
         return 12;
     };
     check!(12, handle_close(a) == Ok(()));
-    let Ok(b) = handle_duplicate(DEBUG_LOG, rights::WRITE) else {
+    let Ok(b) = handle_duplicate(log, rights::WRITE) else {
         return 13;
     };
     check!(13, a.slot() == b.slot());
@@ -80,11 +83,11 @@ fn main() -> i64 {
     check!(15, debug_write(b, "fresh") == Ok(()));
 
     // The table fills up: NoMemory, not a kill, and not a stale or wrong handle. Open now:
-    // DEBUG_LOG, d and b.
+    // the debug log, d and b.
     let mut open = 3;
     let mut last = None;
     while open < HANDLE_TABLE_MAX + 2 {
-        match handle_duplicate(DEBUG_LOG, rights::WRITE) {
+        match handle_duplicate(log, rights::WRITE) {
             Ok(h) => {
                 open += 1;
                 last = Some(h);
@@ -98,14 +101,14 @@ fn main() -> i64 {
     check!(17, open == HANDLE_TABLE_MAX);
     check!(
         18,
-        handle_duplicate(DEBUG_LOG, rights::WRITE) == Err(Error::NoMemory)
+        handle_duplicate(log, rights::WRITE) == Err(Error::NoMemory)
     );
-    check!(19, debug_write(DEBUG_LOG, "table full") == Ok(()));
+    check!(19, debug_write(log, "table full") == Ok(()));
     // Closing one makes room again.
     let Some(last) = last else {
         return 20;
     };
     check!(20, handle_close(last) == Ok(()));
-    check!(21, handle_duplicate(DEBUG_LOG, rights::WRITE).is_ok());
+    check!(21, handle_duplicate(log, rights::WRITE).is_ok());
     0
 }

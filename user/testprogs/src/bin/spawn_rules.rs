@@ -1,0 +1,176 @@
+//! Exercises the argument and rights checks of `spawn`, above all that a failed spawn leaves
+//! every listed handle with the caller (`spawn_moves_handles_atomically`). Its bootstrap
+//! passes `debug_log`, `job` and `elf` (a memory object holding a valid image). No spawn here
+//! succeeds. Exits with 0 if every check held, otherwise with the number of the first that
+//! failed; logs `listed handles stayed` once the stale-handle case has passed.
+#![no_std]
+#![no_main]
+
+use sumi_abi::{SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, SpawnArgs};
+use sumi_rt::{
+    Error, Handle, SpawnIdentity, bootstrap, debug_write, handle_close, handle_duplicate, rights,
+    spawn, spawn_raw, vmo_create, vmo_write,
+};
+
+macro_rules! check {
+    ($n:expr, $cond:expr) => {
+        if !$cond {
+            return $n;
+        }
+    };
+}
+
+/// A kernel address: never user memory.
+const KERNEL_PTR: u64 = 0xffff_8000_0000_0000;
+
+#[unsafe(no_mangle)]
+fn main() -> i64 {
+    let mut boot = bootstrap();
+    let (Some(log), Some(job), Some(elf)) =
+        (boot.take("debug_log"), boot.take("job"), boot.take("elf"))
+    else {
+        return 100;
+    };
+    let send = || handle_duplicate(log, rights::WRITE | rights::TRANSFER);
+    let (Ok(a), Ok(stale)) = (send(), send()) else {
+        return 101;
+    };
+    check!(1, handle_close(stale) == Ok(()));
+
+    // A stale handle in the list: BadHandle, and the other one is still ours.
+    check!(
+        2,
+        spawn(job, elf, &[a, stale], b"a\0b\0", "x", None) == Err(Error::BadHandle)
+    );
+    check!(3, debug_write(a, "listed handles stayed") == Ok(()));
+    // Listed twice: Invalid.
+    check!(
+        4,
+        spawn(job, elf, &[a, a], b"a\0a\0", "x", None) == Err(Error::Invalid)
+    );
+    // Without TRANSFER: AccessDenied, and `a` stays.
+    let Ok(stuck) = handle_duplicate(log, rights::WRITE) else {
+        return 5;
+    };
+    check!(
+        5,
+        spawn(job, elf, &[a, stuck], b"a\0b\0", "x", None) == Err(Error::AccessDenied)
+    );
+    check!(
+        5,
+        debug_write(stuck, "") == Ok(()) && debug_write(a, "") == Ok(())
+    );
+
+    // Names must match the handles: one per handle, each followed by a NUL.
+    for names in [&b"a"[..], b"a\0b\0", b"", b"\0\0"] {
+        check!(
+            6,
+            spawn(job, elf, &[a], names, "x", None) == Err(Error::Invalid)
+        );
+    }
+    let long = [b'n'; SPAWN_NAME_MAX + 1];
+    let mut long_names = [0u8; SPAWN_NAME_MAX + 2];
+    long_names[..SPAWN_NAME_MAX + 1].copy_from_slice(&long);
+    check!(
+        7,
+        spawn(job, elf, &[a], &long_names, "x", None) == Err(Error::Invalid)
+    );
+    // The process name: at most SPAWN_NAME_MAX bytes of UTF-8.
+    let long_name = core::str::from_utf8(&long).unwrap_or("");
+    check!(
+        8,
+        spawn(job, elf, &[], &[], long_name, None) == Err(Error::Invalid)
+    );
+    let mut process = 0u32;
+    let mut args = SpawnArgs {
+        job: job.0,
+        elf_vmo: elf.0,
+        handles: core::ptr::null(),
+        nhandles: 0,
+        names: core::ptr::null(),
+        names_len: 0,
+        identity: core::ptr::null(),
+        name: b"\xff".as_ptr(),
+        name_len: 1,
+        out_process: &mut process,
+    };
+    check!(
+        9,
+        spawn_raw(&args as *const _ as u64) == Error::Invalid as i64
+    );
+    // Limits and pointers.
+    args.name = b"x".as_ptr();
+    args.nhandles = SPAWN_MAX_HANDLES as u32 + 1;
+    check!(
+        10,
+        spawn_raw(&args as *const _ as u64) == Error::Invalid as i64
+    );
+    args.nhandles = 1;
+    args.handles = KERNEL_PTR as *const u32;
+    args.names = b"a\0".as_ptr();
+    args.names_len = 2;
+    check!(
+        11,
+        spawn_raw(&args as *const _ as u64) == Error::Fault as i64
+    );
+    args.nhandles = 0;
+    args.names_len = 0;
+    args.out_process = KERNEL_PTR as *mut u32;
+    check!(
+        12,
+        spawn_raw(&args as *const _ as u64) == Error::Fault as i64
+    );
+    check!(13, spawn_raw(KERNEL_PTR) == Error::Fault as i64);
+    check!(13, spawn_raw(0) == Error::Fault as i64);
+
+    // Spawning as another identity needs the identity authority, which nobody has yet.
+    let identity = SpawnIdentity {
+        uid: 1000,
+        gid: 1000,
+        ..SpawnIdentity::default()
+    };
+    check!(
+        14,
+        spawn(job, elf, &[a], b"a\0", "x", Some(&identity)) == Err(Error::AccessDenied)
+    );
+
+    // The job needs SPAWN, the image READ; each must be of its own type.
+    let Ok(no_spawn) = handle_duplicate(job, rights::MANAGE | rights::DUPLICATE) else {
+        return 15;
+    };
+    check!(
+        15,
+        spawn(no_spawn, elf, &[a], b"a\0", "x", None) == Err(Error::AccessDenied)
+    );
+    let Ok(no_read) = handle_duplicate(elf, rights::MAP) else {
+        return 16;
+    };
+    check!(
+        16,
+        spawn(job, no_read, &[a], b"a\0", "x", None) == Err(Error::AccessDenied)
+    );
+    check!(
+        17,
+        spawn(elf, elf, &[], &[], "x", None) == Err(Error::WrongType)
+    );
+    check!(
+        17,
+        spawn(job, log, &[], &[], "x", None) == Err(Error::WrongType)
+    );
+    check!(
+        18,
+        spawn(Handle(0), elf, &[], &[], "x", None) == Err(Error::BadHandle)
+    );
+    // A memory object that holds no executable.
+    let Ok(junk) = vmo_create(4096) else {
+        return 19;
+    };
+    check!(19, vmo_write(junk, 0, b"\x7fELF").is_ok());
+    check!(
+        20,
+        spawn(job, junk, &[a], b"a\0", "x", None) == Err(Error::Invalid)
+    );
+    // After all that, `a` is still ours.
+    check!(21, debug_write(a, "") == Ok(()));
+    0
+}

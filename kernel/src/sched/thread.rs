@@ -8,7 +8,7 @@ use crate::arch::x86_64::context;
 use crate::mm::kstack::{self, KernelStack};
 use crate::object::job::Charge;
 use crate::object::wait::Linked;
-use crate::user::Process;
+use crate::user::process::Process;
 
 pub type ThreadId = u64;
 
@@ -19,7 +19,8 @@ pub enum ThreadState {
     Running,
     /// Waiting to be woken (in `join` or `block_on`).
     Blocked,
-    /// Finished with this status and off its stack; waiting to be reaped by `join`.
+    /// Finished with this status and off its stack; waiting to be reaped (by `join`, or by
+    /// the reaper for a detached thread).
     Exited(ExitStatus),
 }
 
@@ -28,8 +29,8 @@ pub enum ThreadState {
 pub enum ExitStatus {
     /// It called `exit` with this code.
     Exited(i64),
-    /// The kernel killed it for exception `vector` (a user exception, or the fault `sysret`
-    /// would have raised).
+    /// The kernel killed it: for exception `vector` (a user exception, or the fault `sysret`
+    /// would have raised), or through a process handle (`vector` is `KILL_BY_MANAGE`).
     Killed { vector: u32 },
 }
 
@@ -59,7 +60,17 @@ pub struct Thread {
     pub saved_rsp: u64,
     /// The thread waiting in `join` for this one to exit.
     pub joiner: Option<ThreadId>,
+    /// Reaped by the reaper thread once it has exited, never joined.
+    pub detached: bool,
+    /// Its process was killed: it ends at its next kernel entry or exit, and no wait blocks it.
+    pub kill: bool,
     pub wait: WaitState,
+    /// In a system call body (ktest builds: see `sched::syscall_preemptions`).
+    #[cfg(feature = "ktest")]
+    pub in_syscall: bool,
+    /// Times the timer preempted it in a system call body.
+    #[cfg(feature = "ktest")]
+    pub syscall_preemptions: u32,
     /// The user process this thread runs in (`None` for kernel threads). The scheduler
     /// activates its address space whenever the thread is switched in; the reference is
     /// dropped only when the thread is reaped, after it has `Exited`.
@@ -88,7 +99,13 @@ impl Thread {
             state: ThreadState::Ready,
             saved_rsp,
             joiner: None,
+            detached: false,
+            kill: false,
             wait: WaitState::default(),
+            #[cfg(feature = "ktest")]
+            in_syscall: false,
+            #[cfg(feature = "ktest")]
+            syscall_preemptions: 0,
             process: None,
             kstack,
             kstack_charge: None,
@@ -99,17 +116,29 @@ impl Thread {
         self.kstack.top().as_u64()
     }
 
-    /// Consumes an exited thread, handing back its kernel stack to free and the charge for it
-    /// (to drop once it is freed). Its process reference is dropped here (freeing the process
-    /// if this was the last one).
-    pub fn into_kstack(self) -> (KernelStack, Option<Charge>) {
-        assert!(
-            matches!(self.state, ThreadState::Exited(_)),
-            "thread {} ({}) reaped while {:?}",
-            self.id,
-            self.name,
-            self.state
-        );
-        (self.kstack, self.kstack_charge)
+    /// Consumes an exited thread, handing back how it ended, its kernel stack to free, the
+    /// charge for that stack (to drop once it is freed) and its process.
+    pub fn into_parts(
+        self,
+    ) -> (
+        ExitStatus,
+        KernelStack,
+        Option<Charge>,
+        Option<Arc<Process>>,
+    ) {
+        let ThreadState::Exited(status) = self.state else {
+            panic!(
+                "thread {} ({}) reaped while {:?}",
+                self.id, self.name, self.state
+            );
+        };
+        (status, self.kstack, self.kstack_charge, self.process)
+    }
+
+    /// Consumes a thread that never ran, handing back its kernel stack to free, the charge
+    /// for it and its process.
+    pub fn into_unstarted(self) -> (KernelStack, Option<Charge>, Option<Arc<Process>>) {
+        debug_assert_eq!(self.state, ThreadState::Ready);
+        (self.kstack, self.kstack_charge, self.process)
     }
 }

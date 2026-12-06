@@ -47,7 +47,9 @@ pub const SYS_CHANNEL_WRITE: u64 = 7;
 /// `channel_read(h, buf, buf_len, handles_out: *mut u32, handles_cap, info_out: *mut MsgInfo)`:
 /// takes the oldest message queued for the channel end `h`, which needs [`rights::READ`]:
 /// copies its bytes to `buf`, the handles it carried (now in the caller's table) to
-/// `handles_out`, and its sizes and stamp to `info_out`. Returns 0. Never blocks.
+/// `handles_out`, and its sizes and stamp to `info_out`. Returns 0. Never blocks. A message
+/// carries at most [`MSG_MAX_HANDLES`] handles, but a bootstrap message (see [`SYS_SPAWN`])
+/// up to [`SPAWN_MAX_HANDLES`].
 ///
 /// Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `ShouldWait` if nothing is
 /// queued and the other end is open, `PeerClosed` if nothing is queued and it is closed (what
@@ -137,6 +139,46 @@ pub const SYS_VMO_MAP: u64 = 17;
 /// caller's address space. Returns 0. `Invalid` if no mapping starts at `addr` (an address
 /// inside a mapping, or a page the program was loaded with, is not one).
 pub const SYS_VMO_UNMAP: u64 = 18;
+/// `spawn(args: *const SpawnArgs)`: starts a new process from the ELF image held in the memory
+/// object `args.elf_vmo`, in the job `args.job`. Returns the new process's id and writes a
+/// handle to it to `args.out_process`, with [`PROCESS_RIGHTS`].
+///
+/// The child starts with one handle, `Handle(1)`: a channel end ([`rights::READ`] and
+/// [`rights::WAIT`]) whose first and only message is its bootstrap: the handles listed in
+/// `args.handles`, in order, with `args.names` as the bytes (see [`SpawnArgs::names`]). The
+/// other end is closed. The message is stamped by the kernel (pid 0, uid 0, gid 0) and,
+/// unlike other messages, may carry up to [`SPAWN_MAX_HANDLES`] handles. The child acts as the
+/// caller's identity when `args.identity` is null.
+///
+/// The listed handles move to the child all or nothing, as in [`SYS_CHANNEL_WRITE`]: on any
+/// error every one of them stays with the caller, under the same value; on success they leave
+/// the caller's table. Everything the child uses, the bootstrap message included, is charged
+/// to `args.job`.
+///
+/// Errors, in this order: `Fault` if `args` is not readable; for `args.job` `BadHandle`,
+/// `WrongType` or `AccessDenied` (it needs [`rights::SPAWN`]); for `args.elf_vmo` the same
+/// (it needs [`rights::READ`]); `Invalid` if `nhandles` passes [`SPAWN_MAX_HANDLES`],
+/// `names_len` passes [`SPAWN_NAMES_MAX`] or `name_len` passes [`SPAWN_NAME_MAX`]; `Fault` if
+/// `identity` is not null and not readable, then `AccessDenied` (spawning as another identity
+/// needs the identity authority); `Fault` if the handle list, the names or the name are not
+/// readable, or `out_process` is not writable; `Invalid` if the name is not UTF-8 or the names
+/// do not match the handles; for a listed handle `BadHandle`, `AccessDenied` (no
+/// [`rights::TRANSFER`]) or `Invalid` (listed twice); then, as they are met, `NoMemory` if the
+/// caller's job has no room for a copy of the image, `NoMemory` if the job has no room for
+/// another process, `Invalid` if the image is not a valid executable, `NoMemory` if the job has
+/// no room for the rest of the child, and `NoMemory` if the caller's handle table is full.
+pub const SYS_SPAWN: u64 = 19;
+/// `process_status(h, out: *mut ProcessStatus)`: writes how the process `h` stands to `out`
+/// (a zero-padded image of [`ProcessStatus`]); returns 0. `h` needs [`rights::WAIT`]. Errors:
+/// for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not writable.
+pub const SYS_PROCESS_STATUS: u64 = 20;
+/// `process_kill(h)`: ends the process `h`, which needs [`rights::MANAGE`]; returns 0. Its
+/// status becomes killed with vector [`KILL_BY_MANAGE`] (unless it ended first). A thread
+/// blocked in a wait is woken and ends; one running in user mode ends at its next entry into
+/// the kernel, which the timer tick guarantees within a time slice. [`SIG_EXITED`] is raised
+/// once everything the process held has been released. Killing a process that has ended
+/// does nothing. Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`.
+pub const SYS_PROCESS_KILL: u64 = 21;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -160,6 +202,15 @@ pub const MAX_GROUPS: usize = 16;
 pub const SPAWN_MAX_HANDLES: usize = 64;
 /// Most entries in a wait set.
 pub const WAITSET_MAX: usize = 64;
+/// Longest process name, and longest name of a bootstrap handle, in bytes.
+pub const SPAWN_NAME_MAX: usize = 32;
+/// Longest [`SpawnArgs::names`]: a name of at most [`SPAWN_NAME_MAX`] bytes and its NUL for
+/// each of [`SPAWN_MAX_HANDLES`] handles.
+pub const SPAWN_NAMES_MAX: usize = SPAWN_MAX_HANDLES * (SPAWN_NAME_MAX + 1);
+
+/// The rights of the process handle `spawn` returns. Only the spawner gets `INSPECT`.
+pub const PROCESS_RIGHTS: u32 =
+    rights::WAIT | rights::MANAGE | rights::INSPECT | rights::DUPLICATE | rights::TRANSFER;
 
 /// A `timeout_ns` that never expires.
 pub const WAIT_FOREVER: u64 = u64::MAX;
@@ -250,6 +301,109 @@ pub struct ProcessStatus {
     pub code: i64,
     /// The exception vector, or `KILL_BY_MANAGE`, when `state` is `STATUS_KILLED`.
     pub vector: u32,
+}
+
+impl ProcessStatus {
+    /// The bytes of this value as user space sees it, padding included (as zero): it has 4
+    /// bytes after `state` and 4 after `vector`. The kernel copies this image, never the value
+    /// itself, so no kernel memory leaks through padding.
+    pub fn to_bytes(&self) -> [u8; size_of::<ProcessStatus>()] {
+        let mut out = [0u8; size_of::<ProcessStatus>()];
+        let state = core::mem::offset_of!(ProcessStatus, state);
+        out[state..state + 4].copy_from_slice(&self.state.to_ne_bytes());
+        let code = core::mem::offset_of!(ProcessStatus, code);
+        out[code..code + 8].copy_from_slice(&self.code.to_ne_bytes());
+        let vector = core::mem::offset_of!(ProcessStatus, vector);
+        out[vector..vector + 4].copy_from_slice(&self.vector.to_ne_bytes());
+        out
+    }
+}
+
+/// The arguments of [`SYS_SPAWN`].
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct SpawnArgs {
+    /// The job the child goes in; needs [`rights::SPAWN`].
+    pub job: u32,
+    /// A memory object holding the child's ELF image from offset 0; needs [`rights::READ`].
+    pub elf_vmo: u32,
+    /// The handles to move to the child (at most [`SPAWN_MAX_HANDLES`]).
+    pub handles: *const u32,
+    pub nhandles: u32,
+    /// One name per listed handle, in order, each followed by a NUL byte: for example
+    /// `b"debug_log\0job\0"` for two handles. Each name has at most [`SPAWN_NAME_MAX`] bytes;
+    /// no handles, no bytes.
+    pub names: *const u8,
+    pub names_len: u32,
+    /// Null: the child acts as the caller's identity. Otherwise the identity to spawn as.
+    pub identity: *const SpawnIdentity,
+    /// The child's name (UTF-8, at most [`SPAWN_NAME_MAX`] bytes), which tags its log lines.
+    pub name: *const u8,
+    pub name_len: u32,
+    /// Where the kernel writes the new process's handle.
+    pub out_process: *mut u32,
+}
+
+impl SpawnArgs {
+    /// The value whose image (as user space laid it out) is `bytes`. The kernel copies the
+    /// image in and reads it through this, never through a pointer to user memory.
+    pub fn from_bytes(bytes: &[u8; size_of::<SpawnArgs>()]) -> SpawnArgs {
+        let u32_at = |offset: usize| {
+            let mut b = [0u8; 4];
+            b.copy_from_slice(&bytes[offset..offset + 4]);
+            u32::from_ne_bytes(b)
+        };
+        let u64_at = |offset: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[offset..offset + 8]);
+            u64::from_ne_bytes(b) as usize
+        };
+        use core::mem::offset_of;
+        SpawnArgs {
+            job: u32_at(offset_of!(SpawnArgs, job)),
+            elf_vmo: u32_at(offset_of!(SpawnArgs, elf_vmo)),
+            handles: u64_at(offset_of!(SpawnArgs, handles)) as *const u32,
+            nhandles: u32_at(offset_of!(SpawnArgs, nhandles)),
+            names: u64_at(offset_of!(SpawnArgs, names)) as *const u8,
+            names_len: u32_at(offset_of!(SpawnArgs, names_len)),
+            identity: u64_at(offset_of!(SpawnArgs, identity)) as *const SpawnIdentity,
+            name: u64_at(offset_of!(SpawnArgs, name)) as *const u8,
+            name_len: u32_at(offset_of!(SpawnArgs, name_len)),
+            out_process: u64_at(offset_of!(SpawnArgs, out_process)) as *mut u32,
+        }
+    }
+}
+
+/// An identity to spawn a process as (see [`SpawnArgs::identity`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct SpawnIdentity {
+    /// The identity authority; needs [`rights::SPAWN_AS`].
+    pub authority: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// How many of `groups` are the supplementary groups (at most [`MAX_GROUPS`]).
+    pub ngroups: u32,
+    pub groups: [u32; MAX_GROUPS],
+}
+
+impl SpawnIdentity {
+    /// The value whose image is `bytes` (see [`SpawnArgs::from_bytes`]).
+    pub fn from_bytes(bytes: &[u8; size_of::<SpawnIdentity>()]) -> SpawnIdentity {
+        let mut words = [0u32; size_of::<SpawnIdentity>() / 4];
+        for (w, b) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *w = u32::from_ne_bytes(*b);
+        }
+        let mut groups = [0u32; MAX_GROUPS];
+        groups.copy_from_slice(&words[4..]);
+        SpawnIdentity {
+            authority: words[0],
+            uid: words[1],
+            gid: words[2],
+            ngroups: words[3],
+            groups,
+        }
+    }
 }
 
 /// Resource limits of a job, or (as reported by the kernel) its usage. Each counts the job and
@@ -495,6 +649,15 @@ mod tests {
             (14, 15, 16, 17, 18)
         );
         assert_eq!((MAP_WRITE, MAP_EXEC), (1, 2));
+        assert_eq!(
+            (SYS_SPAWN, SYS_PROCESS_STATUS, SYS_PROCESS_KILL),
+            (19, 20, 21)
+        );
+        assert_eq!((SPAWN_NAME_MAX, SPAWN_NAMES_MAX), (32, 64 * 33));
+        assert_eq!(
+            PROCESS_RIGHTS,
+            rights::WAIT | rights::MANAGE | rights::INSPECT | rights::DUPLICATE | rights::TRANSFER
+        );
     }
 
     #[test]
@@ -641,11 +804,154 @@ mod tests {
 
     #[test]
     fn process_status_layout_is_stable() {
+        use core::mem::offset_of;
         assert_eq!(core::mem::size_of::<ProcessStatus>(), 24);
         assert_eq!(core::mem::align_of::<ProcessStatus>(), 8);
+        assert_eq!(
+            (
+                offset_of!(ProcessStatus, state),
+                offset_of!(ProcessStatus, code),
+                offset_of!(ProcessStatus, vector)
+            ),
+            (0, 8, 16)
+        );
         assert_eq!(
             (STATUS_RUNNING, STATUS_EXITED, STATUS_KILLED, KILL_BY_MANAGE),
             (0, 1, 2, 0xFFFF_FFFF)
         );
+    }
+
+    #[test]
+    fn process_status_bytes_have_zero_padding() {
+        // 16 bytes of fields, padded to 24 (ruling R12).
+        let status = ProcessStatus {
+            state: 0xaaaa_aaaa,
+            code: -2,
+            vector: 0xbbbb_bbbb,
+        };
+        let bytes = status.to_bytes();
+        assert_eq!(bytes[4..8], [0; 4], "padding after state");
+        assert_eq!(bytes[20..24], [0; 4], "tail padding");
+        // SAFETY: `bytes` is a fully initialised image of a `ProcessStatus`, which is plain
+        // data.
+        let back: ProcessStatus = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        assert_eq!(back, status);
+        assert_eq!(ProcessStatus::default().to_bytes(), [0; 24]);
+    }
+
+    #[test]
+    fn spawn_args_layout_is_stable() {
+        use core::mem::{align_of, offset_of, size_of};
+        assert_eq!((size_of::<SpawnArgs>(), align_of::<SpawnArgs>()), (72, 8));
+        assert_eq!(
+            [
+                offset_of!(SpawnArgs, job),
+                offset_of!(SpawnArgs, elf_vmo),
+                offset_of!(SpawnArgs, handles),
+                offset_of!(SpawnArgs, nhandles),
+                offset_of!(SpawnArgs, names),
+                offset_of!(SpawnArgs, names_len),
+                offset_of!(SpawnArgs, identity),
+                offset_of!(SpawnArgs, name),
+                offset_of!(SpawnArgs, name_len),
+                offset_of!(SpawnArgs, out_process),
+            ],
+            [0, 4, 8, 16, 24, 32, 40, 48, 56, 64]
+        );
+        assert_eq!(
+            (size_of::<SpawnIdentity>(), align_of::<SpawnIdentity>()),
+            (80, 4)
+        );
+        assert_eq!(
+            (
+                offset_of!(SpawnIdentity, authority),
+                offset_of!(SpawnIdentity, uid),
+                offset_of!(SpawnIdentity, gid),
+                offset_of!(SpawnIdentity, ngroups),
+                offset_of!(SpawnIdentity, groups)
+            ),
+            (0, 4, 8, 12, 16)
+        );
+    }
+
+    #[test]
+    fn spawn_args_round_trip_through_their_image() {
+        let args = SpawnArgs {
+            job: 0x1111_1111,
+            elf_vmo: 0x2222_2222,
+            handles: 0x3333_3333_3333_3330 as *const u32,
+            nhandles: 0x4444_4444,
+            names: 0x5555_5555_5555_5555 as *const u8,
+            names_len: 0x6666_6666,
+            identity: 0x7777_7777_7777_7770 as *const SpawnIdentity,
+            name: 0x8888_8888_8888_8888 as *const u8,
+            name_len: 0x9999_9999,
+            out_process: 0xaaaa_aaaa_aaaa_aaa0 as *mut u32,
+        };
+        // The image user space would pass: each field stored where the compiler places it,
+        // the padding left zero.
+        let mut bytes = [0u8; 72];
+        let p = bytes.as_mut_ptr().cast::<SpawnArgs>();
+        // SAFETY: `bytes` has room for a `SpawnArgs`; each write stores one field at its offset
+        // inside it, unaligned.
+        unsafe {
+            (&raw mut (*p).job).write_unaligned(args.job);
+            (&raw mut (*p).elf_vmo).write_unaligned(args.elf_vmo);
+            (&raw mut (*p).handles).write_unaligned(args.handles);
+            (&raw mut (*p).nhandles).write_unaligned(args.nhandles);
+            (&raw mut (*p).names).write_unaligned(args.names);
+            (&raw mut (*p).names_len).write_unaligned(args.names_len);
+            (&raw mut (*p).identity).write_unaligned(args.identity);
+            (&raw mut (*p).name).write_unaligned(args.name);
+            (&raw mut (*p).name_len).write_unaligned(args.name_len);
+            (&raw mut (*p).out_process).write_unaligned(args.out_process);
+        }
+        let back = SpawnArgs::from_bytes(&bytes);
+        assert_eq!(
+            (
+                back.job,
+                back.elf_vmo,
+                back.nhandles,
+                back.names_len,
+                back.name_len
+            ),
+            (
+                args.job,
+                args.elf_vmo,
+                args.nhandles,
+                args.names_len,
+                args.name_len
+            )
+        );
+        assert_eq!(
+            (
+                back.handles,
+                back.names,
+                back.identity,
+                back.name,
+                back.out_process
+            ),
+            (
+                args.handles,
+                args.names,
+                args.identity,
+                args.name,
+                args.out_process
+            )
+        );
+        let mut groups = [0u32; MAX_GROUPS];
+        for (i, g) in groups.iter_mut().enumerate() {
+            *g = 100 + i as u32;
+        }
+        let identity = SpawnIdentity {
+            authority: 7,
+            uid: 1000,
+            gid: 100,
+            ngroups: 16,
+            groups,
+        };
+        // SAFETY: as above; `SpawnIdentity` has no padding.
+        let bytes: [u8; 80] = unsafe { core::mem::transmute(identity) };
+        assert_eq!(SpawnIdentity::from_bytes(&bytes), identity);
     }
 }

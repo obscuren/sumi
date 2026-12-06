@@ -5,7 +5,8 @@
 //! An object with signals ([`Waitable`]) asserts a set of `SIG_*` bits, computed from its
 //! state on demand ([`Waitable::signals`]). A channel end asserts `SIG_READABLE` while its
 //! inbound queue holds a message, `SIG_WRITABLE` while its peer is open with room in its
-//! queue, and `SIG_PEER_CLOSED` once its peer is closed.
+//! queue, and `SIG_PEER_CLOSED` once its peer is closed. A process asserts `SIG_EXITED` once
+//! it has ended and released what it held.
 //!
 //! # Waiting without lost wakeups
 //!
@@ -16,7 +17,9 @@
 //! either comes before the check, which sees it, or its `wake_all` finds the node and wakes the
 //! waiter (or, if it has not blocked yet, makes it check again instead of blocking). A woken
 //! waiter unlinks and checks again, so a spurious wakeup only costs a check. A deadline is
-//! checked by the timer tick, which wakes the waiter; its check then reports `TimedOut`.
+//! checked by the timer tick, which wakes the waiter; its check then reports `TimedOut`. A
+//! waiter whose process is killed is woken the same way and gives up the wait (see
+//! `sched::block_on`), so that its system call returns and the thread ends there.
 //!
 //! The nodes live on the waiting thread's kernel stack and the lists link them by raw
 //! pointer, so waiting allocates nothing. A node stays linked only while its thread is inside
@@ -66,7 +69,7 @@ use super::job::{Charge, ChargeKind, Job};
 use crate::sched::{self, ThreadId, Wake};
 use crate::sync::IrqSpinLock;
 use crate::time;
-use crate::user::{PROCESS_ARC_BYTES, Process};
+use crate::user::process::{PROCESS_ARC_BYTES, Process};
 
 /// The most waiter lists one wait links into: every entry of a full wait set, and the set's
 /// own list.
@@ -244,12 +247,15 @@ pub unsafe fn unlink(linked: Linked) {
 /// A strong reference to an object with signals.
 pub enum Waitable {
     Channel(Arc<End>),
+    Process(Arc<Process>),
 }
 
 /// An object with signals as a wait-set waiter holds it while it waits: its signals and
-/// waiter list, without keeping the object itself alive or open.
+/// waiter list, without keeping the object itself alive or open. (A process is held: holding
+/// it keeps only its status alive, since everything it uses is released when it ends.)
 pub enum Watch {
     Channel(EndWatch),
+    Process(Arc<Process>),
 }
 
 impl Watch {
@@ -257,6 +263,7 @@ impl Watch {
     pub fn signals(&self) -> Option<u32> {
         match self {
             Watch::Channel(end) => end.signals(),
+            Watch::Process(process) => Some(process.signals()),
         }
     }
 
@@ -264,17 +271,19 @@ impl Watch {
     pub fn waiters(&self) -> &WaiterList {
         match self {
             Watch::Channel(end) => end.waiters(),
+            Watch::Process(process) => process.waiters(),
         }
     }
 }
 
 impl Waitable {
     /// `object` as a waitable object, or `None` if it has no signals (the debug log, a wait
-    /// set).
+    /// set, a memory object, a job).
     pub fn from_object(object: Object) -> Option<Waitable> {
         match object {
             Object::Channel(end) => Some(Waitable::Channel(end)),
-            Object::DebugLog | Object::WaitSet(_) | Object::Memory(_) => None,
+            Object::Process(process) => Some(Waitable::Process(process)),
+            Object::DebugLog | Object::WaitSet(_) | Object::Memory(_) | Object::Job(_) => None,
         }
     }
 
@@ -282,6 +291,7 @@ impl Waitable {
     pub fn signals(&self) -> u32 {
         match self {
             Waitable::Channel(end) => end.signals(),
+            Waitable::Process(process) => process.signals(),
         }
     }
 
@@ -289,6 +299,7 @@ impl Waitable {
     pub fn waiters(&self) -> &WaiterList {
         match self {
             Waitable::Channel(end) => end.waiters(),
+            Waitable::Process(process) => process.waiters(),
         }
     }
 
@@ -296,14 +307,20 @@ impl Waitable {
     pub fn watch(&self) -> Watch {
         match self {
             Waitable::Channel(end) => Watch::Channel(end.watch()),
+            Waitable::Process(process) => Watch::Process(process.clone()),
         }
     }
 }
 
+/// What a wait reports when its thread's process was killed. The system call returns it, but
+/// the thread ends at the system call's return (`sched::exit_if_killed`), so user space never
+/// sees it.
+const KILLED: Error = Error::TimedOut;
+
 /// Blocks until `object` asserts any of `signals` and returns all the signals it asserts, or
 /// returns `TimedOut` once `deadline` (nanoseconds since boot) has passed with none of them
 /// asserted. `None` waits forever; a deadline already passed checks once. With `signals` 0
-/// it only waits for the deadline.
+/// it only waits for the deadline. A killed thread gives up at once (see [`KILLED`]).
 pub fn wait_one(object: &Waitable, signals: u32, deadline: Option<u64>) -> Result<u32, Error> {
     loop {
         let ready = || {
@@ -313,6 +330,7 @@ pub fn wait_one(object: &Waitable, signals: u32, deadline: Option<u64>) -> Resul
         match sched::block_on(&[object.waiters()], deadline, ready) {
             Wake::Ready(asserted) => return Ok(asserted),
             Wake::TimedOut => return Err(Error::TimedOut),
+            Wake::Killed => return Err(KILLED),
             Wake::Woken => {}
         }
     }
@@ -476,7 +494,8 @@ impl WaitSet {
 
     /// Blocks until an entry is ready and returns its key and the signals its object asserts,
     /// or returns `TimedOut` once `deadline` has passed with none ready (as for
-    /// [`wait_one`]). When several are ready, successive waits take turns.
+    /// [`wait_one`]). When several are ready, successive waits take turns. A killed thread
+    /// gives up at once, like [`wait_one`].
     pub fn wait(&self, deadline: Option<u64>) -> Result<(u64, u32), Error> {
         loop {
             // This round's snapshot of the live entries, and the generation it was taken at.
@@ -538,6 +557,7 @@ impl WaitSet {
                     return Ok((key, asserted));
                 }
                 Wake::TimedOut => return Err(Error::TimedOut),
+                Wake::Killed => return Err(KILLED),
                 Wake::Ready(Check::Again) | Wake::Woken => {}
             }
         }
@@ -564,13 +584,13 @@ mod tests {
     use crate::object::channel::{self, END_RIGHTS, End, Message};
     use crate::object::handle::HandleTable;
     use crate::object::job::Job;
-    use crate::object::{Object, debug_log_initial};
+    use crate::object::{DEBUG_LOG_RIGHTS, Object};
     use crate::sched::{self, ExitStatus, ThreadId, ThreadState};
     use crate::sync::IrqSpinLock;
     use crate::time;
     use crate::user::TEST_WAIT_RULES_ELF;
     use crate::user::identity::Identity;
-    use crate::user::loader::spawn_user;
+    use crate::user::process;
 
     fn job() -> Arc<Job> {
         Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job")
@@ -580,8 +600,15 @@ mod tests {
     /// through.
     fn process(job: &Arc<Job>) -> Arc<Process> {
         let space = AddressSpace::new_user(job).expect("a PML4 frame");
-        Process::new(job, "ws-test", Identity::ROOT, space, HandleTable::new(job))
-            .expect("room for a process")
+        let slot = Process::reserve(job).expect("room for a process");
+        Process::new(
+            slot,
+            "ws-test",
+            Identity::ROOT,
+            space,
+            HandleTable::new(job),
+        )
+        .expect("room for a process")
     }
 
     /// Puts `end` into the table of `p`; returns its handle there.
@@ -644,22 +671,20 @@ mod tests {
     ktest!(wait_rules_hold, {
         let job = job();
         let (mine, theirs) = channel::create(&job).expect("room for a channel");
-        let id = {
-            // The program's table gets a clone of `theirs`; this one goes at the end of the
-            // block, so the program is the end's only holder.
-            let initial = [
-                debug_log_initial()[0].clone(),
+        // `theirs` moves into the program's bootstrap: the program is the end's only holder.
+        let (_, program) = process::spawn(
+            &job,
+            TEST_WAIT_RULES_ELF,
+            "wait_rules",
+            Identity::ROOT,
+            alloc::vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
                 (Object::Channel(theirs), END_RIGHTS),
-            ];
-            spawn_user(
-                &job,
-                TEST_WAIT_RULES_ELF,
-                "wait_rules",
-                Identity::ROOT,
-                &initial,
-            )
-            .expect("wait_rules loads")
-        };
+            ],
+            b"debug_log\0partner\0",
+        )
+        .expect("wait_rules loads");
+        let id = program.thread_id();
         // It blocks in channel_read_blocking after writing `ready`.
         if next_message(id, &mine).as_deref() == Some(b"ready") && until_blocked(id) {
             write(&job, &mine, b"ping");
@@ -669,10 +694,11 @@ mod tests {
             }
         }
         assert_eq!(
-            sched::join(id),
+            program.wait_exit(),
             ExitStatus::Exited(0),
             "number of the first wait rule that failed"
         );
+        drop(program);
         assert_eq!(job.usage(), JobLimits::default());
     });
 

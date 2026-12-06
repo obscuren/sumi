@@ -27,6 +27,7 @@
 use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_abi::{Error, JobLimits};
@@ -74,6 +75,14 @@ pub struct Job {
     lists: IrqSpinLock<Lists>,
     /// What this job costs its parent (`None` for the root).
     _cost: Option<Charge>,
+}
+
+impl fmt::Debug for Job {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Job")
+            .field("usage", &self.usage())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The processes and child jobs of a job; each entry is paid for by what it names.
@@ -143,7 +152,6 @@ impl Job {
     }
 
     /// Current usage of this job's subtree.
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
     pub fn usage(&self) -> JobLimits {
         let [kernel_bytes, frames, processes] =
             self.usage.each_ref().map(|u| u.load(Ordering::Acquire));
@@ -297,11 +305,11 @@ mod tests {
     use super::*;
     use crate::ktest::ktest;
     use crate::mm::pmm;
-    use crate::object::debug_log_initial;
-    use crate::sched::{self, ExitStatus};
+    use crate::object::{DEBUG_LOG_RIGHTS, Object};
+    use crate::sched::ExitStatus;
     use crate::user::TEST_EXIT_ZERO_ELF;
     use crate::user::identity::Identity;
-    use crate::user::loader::{LoadError, spawn_user};
+    use crate::user::process::{self, Process, SpawnError, spawn_with_log};
 
     const UNLIMITED: JobLimits = JobLimits::UNLIMITED;
     const ZERO: JobLimits = JobLimits {
@@ -314,14 +322,8 @@ mod tests {
         Job::new_child(parent, limits).expect("room for a job")
     }
 
-    fn spawn_exit_zero(job: &Arc<Job>) -> Result<sched::ThreadId, LoadError> {
-        spawn_user(
-            job,
-            TEST_EXIT_ZERO_ELF,
-            "exit_zero",
-            Identity::ROOT,
-            &debug_log_initial(),
-        )
+    fn spawn_exit_zero(job: &Arc<Job>) -> Result<(u64, Arc<Process>), SpawnError> {
+        spawn_with_log(job, TEST_EXIT_ZERO_ELF, "exit_zero")
     }
 
     ktest!(charges_reach_ancestors, {
@@ -380,7 +382,7 @@ mod tests {
             },
         );
         let frames = pmm::free_frames();
-        assert_eq!(spawn_exit_zero(&job).err(), Some(LoadError::OutOfMemory));
+        assert_eq!(spawn_exit_zero(&job).err(), Some(SpawnError::OutOfMemory));
         assert_eq!(job.usage(), ZERO);
         assert!(job.pids().is_empty());
         assert_eq!(pmm::free_frames(), frames);
@@ -407,9 +409,9 @@ mod tests {
             Job::charge(&a, ChargeKind::Frames, 1).err(),
             Some(Error::NoMemory)
         );
-        assert_eq!(spawn_exit_zero(&a).err(), Some(LoadError::OutOfMemory));
-        let id = spawn_exit_zero(&b).expect("the sibling still has room");
-        assert_eq!(sched::join(id), ExitStatus::Exited(0));
+        assert_eq!(spawn_exit_zero(&a).err(), Some(SpawnError::OutOfMemory));
+        let (_, process) = spawn_exit_zero(&b).expect("the sibling still has room");
+        assert_eq!(process.wait_exit(), ExitStatus::Exited(0));
         drop(full);
         assert_eq!(a.usage(), ZERO);
     });
@@ -418,14 +420,27 @@ mod tests {
         let root = Job::root();
         let job = child(&root, UNLIMITED);
         let (before, root_before) = (job.usage(), root.usage());
-        let id = spawn_exit_zero(&job).expect("exit_zero loads");
-        // Until it is joined the process exists, whether or not it has run yet.
-        let running = job.usage();
-        assert_eq!(running.processes, 1);
+        let prepared = process::prepare(
+            &job,
+            TEST_EXIT_ZERO_ELF,
+            "exit_zero",
+            Identity::ROOT,
+            1,
+            b"debug_log\0",
+        )
+        .expect("exit_zero loads");
+        // Before it starts, everything it will use is charged.
+        let ready = job.usage();
+        assert_eq!(ready.processes, 1);
         // At least its kernel stack and its user stack, and its handle table.
-        assert!(running.frames >= 32, "{running:?}");
-        assert!(running.kernel_bytes > 0, "{running:?}");
-        assert_eq!(sched::join(id), ExitStatus::Exited(0));
+        assert!(ready.frames >= 32, "{ready:?}");
+        assert!(ready.kernel_bytes > 0, "{ready:?}");
+        let (_, process) = prepared.start([(Object::DebugLog, DEBUG_LOG_RIGHTS)]);
+        assert_eq!(process.wait_exit(), ExitStatus::Exited(0));
+        // Once it has ended, only the process object is left, until it is dropped.
+        assert_eq!(job.usage().processes, 0);
+        assert_eq!(job.usage().frames, 0);
+        drop(process);
         assert_eq!(job.usage(), before);
         assert_eq!(root.usage(), root_before);
     });
@@ -434,12 +449,10 @@ mod tests {
         let job = child(&Job::root(), UNLIMITED);
         let mut last = 0;
         for _ in 0..50 {
-            let id = spawn_exit_zero(&job).expect("exit_zero loads");
-            let pids = job.pids();
-            assert_eq!(pids.len(), 1);
-            assert!(pids[0] > last, "pid {} after {last}", pids[0]);
-            last = pids[0];
-            assert_eq!(sched::join(id), ExitStatus::Exited(0));
+            let (pid, process) = spawn_exit_zero(&job).expect("exit_zero loads");
+            assert!(pid > last, "pid {pid} after {last}");
+            last = pid;
+            assert_eq!(process.wait_exit(), ExitStatus::Exited(0));
             assert!(job.pids().is_empty());
         }
     });
