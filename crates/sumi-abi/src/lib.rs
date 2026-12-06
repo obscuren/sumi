@@ -57,6 +57,50 @@ pub const SYS_CHANNEL_WRITE: u64 = 7;
 /// if the caller's handle table cannot take the handles. On any error the message stays
 /// queued.
 pub const SYS_CHANNEL_READ: u64 = 8;
+/// `wait_one(h, signals, timeout_ns)`: blocks until the object of `h`, which needs
+/// [`rights::WAIT`], asserts any of `signals` (`SIG_*` bits), then returns the signals it
+/// asserts (all of them, not only those asked for). The signals are checked before blocking,
+/// so a signal that is already asserted returns at once; a wakeup that finds none of them
+/// asserted any more blocks again.
+///
+/// `timeout_ns` is relative to the call (there is no clock call yet): `0` checks once and
+/// never blocks, [`WAIT_FOREVER`] never times out, anything else gives up with `TimedOut`
+/// once that many nanoseconds have passed (to the next timer tick, 4 ms). With `signals` 0 it
+/// only waits for the timeout.
+///
+/// Errors: for `h` `BadHandle`, `WrongType` (the object has no signals: a debug log or a wait
+/// set) or `AccessDenied`; `Invalid` if `signals` does not fit 32 bits; `TimedOut`.
+pub const SYS_WAIT_ONE: u64 = 9;
+/// `waitset_create()`: creates an empty wait set, charged to the caller's job, and returns
+/// its handle, with [`rights::WAIT`], [`rights::DUPLICATE`] and [`rights::TRANSFER`].
+/// `NoMemory` if the caller's job or handle table has no room.
+pub const SYS_WAITSET_CREATE: u64 = 10;
+/// `waitset_add(ws, h, signals, key)`: adds an entry to the wait set `ws` that is ready while
+/// the object of `h` asserts any of `signals`; `waitset_wait` reports it by `key`. Both
+/// handles need [`rights::WAIT`]. Returns 0.
+///
+/// An entry does not keep its object alive: once the object is destroyed (its last handle
+/// closed), the entry leaves the set by itself. Each entry is charged to the job of the
+/// process that created the set.
+///
+/// Errors: for `ws` `BadHandle`, `WrongType` or `AccessDenied`; then the same for `h`
+/// (`WrongType` for an object without signals, a wait set included); `Invalid` if `signals`
+/// does not fit 32 bits or `key` is already in the set; `NoMemory` if the set already has
+/// [`WAITSET_MAX`] entries or the job has no room.
+pub const SYS_WAITSET_ADD: u64 = 11;
+/// `waitset_remove(ws, key)`: removes the entry with `key` from the wait set `ws`, which
+/// needs [`rights::WAIT`]. Returns 0. `Invalid` if no entry has `key` (an entry whose object
+/// was destroyed is gone already).
+pub const SYS_WAITSET_REMOVE: u64 = 12;
+/// `waitset_wait(ws, out: *mut WaitResult, timeout_ns)`: blocks until an entry of the wait
+/// set `ws`, which needs [`rights::WAIT`], is ready, then writes its key and the signals its
+/// object asserts to `out` and returns 0. Entries are level-triggered: an entry stays ready
+/// until its object stops asserting the signals. When several are ready, successive calls
+/// take turns among them. `timeout_ns` is as for [`SYS_WAIT_ONE`].
+///
+/// Errors: for `ws` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not
+/// writable user memory (checked before blocking); `TimedOut`.
+pub const SYS_WAITSET_WAIT: u64 = 13;
 
 /// Largest `len` accepted by `debug_write`.
 pub const DEBUG_WRITE_MAX: usize = 4096;
@@ -73,6 +117,20 @@ pub const CHANNEL_QUEUE_MAX: usize = 64;
 pub const MAX_GROUPS: usize = 16;
 /// Most handles passed to a new process at spawn.
 pub const SPAWN_MAX_HANDLES: usize = 64;
+/// Most entries in a wait set.
+pub const WAITSET_MAX: usize = 64;
+
+/// A `timeout_ns` that never expires.
+pub const WAIT_FOREVER: u64 = u64::MAX;
+
+/// Signal: a channel end has a message to read.
+pub const SIG_READABLE: u32 = 1;
+/// Signal: a channel end's peer has room in its queue for another message.
+pub const SIG_WRITABLE: u32 = 2;
+/// Signal: a channel end's peer is closed. Stays asserted.
+pub const SIG_PEER_CLOSED: u32 = 4;
+/// Signal: a process has ended. Stays asserted.
+pub const SIG_EXITED: u32 = 8;
 
 /// What a handle allows its holder to do with the object. Rights only ever shrink.
 pub mod rights {
@@ -246,6 +304,30 @@ impl MsgInfo {
     }
 }
 
+/// What `waitset_wait` reports: the ready entry's key and the signals its object asserts.
+///
+/// It has 4 bytes of tail padding (12 bytes of fields, 16 in all); the kernel writes them as
+/// zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct WaitResult {
+    pub key: u64,
+    pub signals: u32,
+}
+
+impl WaitResult {
+    /// The bytes of this value as user space sees it, padding included (as zero). The kernel
+    /// copies this image, never the value itself, so no kernel memory leaks through padding.
+    pub fn to_bytes(&self) -> [u8; size_of::<WaitResult>()] {
+        let mut out = [0u8; size_of::<WaitResult>()];
+        let key = core::mem::offset_of!(WaitResult, key);
+        out[key..key + 8].copy_from_slice(&self.key.to_ne_bytes());
+        let signals = core::mem::offset_of!(WaitResult, signals);
+        out[signals..signals + 4].copy_from_slice(&self.signals.to_ne_bytes());
+        out
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i64)]
 pub enum Error {
@@ -346,6 +428,42 @@ mod tests {
             (SYS_CHANNEL_CREATE, SYS_CHANNEL_WRITE, SYS_CHANNEL_READ),
             (6, 7, 8)
         );
+        assert_eq!(
+            (
+                SYS_WAIT_ONE,
+                SYS_WAITSET_CREATE,
+                SYS_WAITSET_ADD,
+                SYS_WAITSET_REMOVE,
+                SYS_WAITSET_WAIT
+            ),
+            (9, 10, 11, 12, 13)
+        );
+        assert_eq!(
+            (SIG_READABLE, SIG_WRITABLE, SIG_PEER_CLOSED, SIG_EXITED),
+            (1, 2, 4, 8)
+        );
+        assert_eq!((WAITSET_MAX, WAIT_FOREVER), (64, u64::MAX));
+    }
+
+    #[test]
+    fn wait_result_layout_is_stable() {
+        use core::mem::{align_of, offset_of, size_of};
+        // 12 bytes of fields, padded to 16 (ruling R12).
+        assert_eq!((size_of::<WaitResult>(), align_of::<WaitResult>()), (16, 8));
+        assert_eq!(
+            (offset_of!(WaitResult, key), offset_of!(WaitResult, signals)),
+            (0, 8)
+        );
+        let result = WaitResult {
+            key: 0x1122_3344_5566_7788,
+            signals: 0xaabb_ccdd,
+        };
+        let bytes = result.to_bytes();
+        assert_eq!(bytes[12..16], [0; 4], "the padding is zero");
+        // SAFETY: `bytes` is a fully initialised image of a `WaitResult`, which is plain data.
+        let back: WaitResult = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        assert_eq!(back, result);
+        assert_eq!(WaitResult::default().to_bytes(), [0; 16]);
     }
 
     #[test]

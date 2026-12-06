@@ -43,6 +43,11 @@ pub static TEST_EXIT_ZERO_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_EXIT_ZERO_
 #[cfg(feature = "ktest")]
 pub static TEST_CHAN_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_CHAN_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises signals and waiting; exits with 0 if every rule
+/// held, else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_WAIT_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_WAIT_RULES_ELF"));
+
 /// The next process id; ids start at 1 and are never reused during a boot.
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 

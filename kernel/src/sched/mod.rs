@@ -40,17 +40,24 @@
 //! `Exited` and its joiner woken: from that point nothing runs on its stack any more, so the
 //! reaper in [`join`] may free it.
 //!
+//! # Waiting
+//!
+//! [`block_on`] blocks the running thread on waiter lists (`object::wait`) until a check
+//! passes, with an optional deadline that [`tick`] enforces. [`WaiterList::wake_all`] wakes
+//! the threads on a list through [`wake_waiter`]. A thread that exits while linked into lists
+//! is unlinked in [`end`], before its stack can be freed.
+//!
 //! # Locks
 //!
-//! Order: [`THREADS`] before a CPU's `run_queue`. Both are `IrqSpinLock`s, so a timer tick can
-//! never interrupt a holder (on the same CPU) and deadlock against it.
+//! Order: waiter lists, then [`THREADS`], then a CPU's `run_queue`. All are `IrqSpinLock`s,
+//! so a timer tick can never interrupt a holder (on the same CPU) and deadlock against it.
 
 mod thread;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use x86_64::instructions::interrupts;
 
@@ -60,10 +67,12 @@ use crate::arch::x86_64::{context, gdt, syscall};
 use crate::klog::kok;
 use crate::mm::{kstack, vmm};
 use crate::object::job::{ChargeKind, Job};
+use crate::object::wait::{self, WaitNodes, WaiterList};
 use crate::sync::{IrqOff, IrqSpinLock};
 use crate::time;
 use crate::user::Process;
 use thread::Thread;
+use thread::WaitState;
 pub use thread::{ExitStatus, ThreadId, ThreadState};
 
 /// Time slice in timer ticks (8 ms at 250 Hz).
@@ -84,6 +93,11 @@ const KSTACK_FRAMES: u64 = kstack::STACK_SIZE / 4096;
 /// Every thread that has not been reaped, by id. Boxed so a thread's `saved_rsp` stays put
 /// while `context::switch` writes it outside the lock.
 static THREADS: IrqSpinLock<BTreeMap<ThreadId, Box<Thread>>> = IrqSpinLock::new(BTreeMap::new());
+
+/// No thread blocked in [`block_on`] has a deadline before this (nanoseconds since boot;
+/// `u64::MAX`: none). It may be earlier than the true minimum (a thread woken before its
+/// deadline does not raise it), which only costs [`tick`] a scan. Written under [`THREADS`].
+static NEXT_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Per-CPU scheduler state (lives in `PerCpu::run_queue`).
 pub struct RunQueue {
@@ -186,9 +200,10 @@ fn idle_loop() {
     }
 }
 
-/// The timer tick hook (interrupt context, IF clear): preempts the running thread once its
-/// slice is used up.
+/// The timer tick hook (interrupt context, IF clear): wakes waiters whose deadline has passed,
+/// and preempts the running thread once its slice is used up.
 fn tick() {
+    wake_expired();
     let cpu = percpu::current();
     let expired = {
         let mut rq = cpu.run_queue.lock();
@@ -274,12 +289,119 @@ fn finish_switch() {
     }
 }
 
+/// Wakes every thread blocked in [`block_on`] whose deadline has passed, and recomputes
+/// [`NEXT_DEADLINE`]. Interrupts disabled.
+fn wake_expired() {
+    let now = time::nanos_since_boot();
+    if now < NEXT_DEADLINE.load(Ordering::Relaxed) {
+        return;
+    }
+    let cpu = percpu::current();
+    let mut threads = THREADS.lock();
+    let mut rq = cpu.run_queue.lock();
+    let mut next = u64::MAX;
+    for t in threads.values_mut() {
+        match t.wait.deadline {
+            Some(d) if t.wait.blocked && d <= now => {
+                t.wait.blocked = false;
+                t.state = ThreadState::Ready;
+                rq.ready.push_back(t.id);
+            }
+            Some(d) if t.wait.blocked => next = next.min(d),
+            _ => {}
+        }
+    }
+    NEXT_DEADLINE.store(next, Ordering::Relaxed);
+}
+
 /// Makes a Blocked thread Ready and queues it on `cpu`.
 fn wake(threads: &mut BTreeMap<ThreadId, Box<Thread>>, cpu: &PerCpu, id: ThreadId) {
     let t = thread_mut(threads, id);
     debug_assert_eq!(t.state, ThreadState::Blocked);
     t.state = ThreadState::Ready;
     cpu.run_queue.lock().ready.push_back(id);
+}
+
+/// How [`block_on`] returned.
+pub enum Wake<R> {
+    /// The check returned this.
+    Ready(R),
+    /// The deadline had passed, and the check returned `None`.
+    TimedOut,
+    /// The thread was woken (through a list, or by its deadline), or a wakeup arrived before
+    /// it blocked. The caller checks again by calling `block_on` again.
+    Woken,
+}
+
+/// Waits on `lists` (at most `wait::MAX_WAIT_LISTS`) until woken, unless `ready` returns
+/// something first: links the running thread into every list, then calls `ready`, then
+/// blocks only if it returned `None` and no wakeup has arrived since the thread linked. So a
+/// change that `ready` would see is never missed, as long as whoever makes it calls
+/// [`WaiterList::wake_all`] on one of `lists` afterwards (see `object::wait`).
+///
+/// `deadline` is in nanoseconds since boot; the timer tick wakes the thread once it has
+/// passed. If it has passed already, `ready` is called once without linking or blocking.
+/// `ready` runs with interrupts disabled, so it must not block.
+pub fn block_on<R>(
+    lists: &[&WaiterList],
+    deadline: Option<u64>,
+    ready: impl FnOnce() -> Option<R>,
+) -> Wake<R> {
+    let _irq = IrqOff::new();
+    if deadline.is_some_and(|d| time::nanos_since_boot() >= d) {
+        return ready().map_or(Wake::TimedOut, Wake::Ready);
+    }
+    let me = percpu::current().current_thread();
+    let mut nodes = WaitNodes::new();
+    // SAFETY: `nodes` stays in this frame, untouched, until `unlink` below, and `lists` is
+    // borrowed for this whole call. If the thread exits in between (from inside `ready`),
+    // `end` unlinks the nodes first, using the record made here; the lists are still alive
+    // then, since nothing on the stack of a thread that exits is dropped.
+    let linked = unsafe { nodes.link(me, lists) };
+    thread_mut(&mut THREADS.lock(), me).wait = WaitState {
+        linked: Some(linked),
+        deadline,
+        ..WaitState::default()
+    };
+    let woke = match ready() {
+        Some(r) => Wake::Ready(r),
+        None => {
+            let mut threads = THREADS.lock();
+            let t = thread_mut(&mut threads, me);
+            if !t.wait.pending {
+                t.state = ThreadState::Blocked;
+                t.wait.blocked = true;
+                if let Some(d) = deadline {
+                    NEXT_DEADLINE.fetch_min(d, Ordering::Relaxed);
+                }
+                drop(threads);
+                // Woken by `wake_waiter` or `wake_expired`.
+                schedule(Switch::Block);
+            }
+            Wake::Woken
+        }
+    };
+    let linked = core::mem::take(&mut thread_mut(&mut THREADS.lock(), me).wait).linked;
+    // SAFETY: linked above and not unlinked since: only `end` would, and this thread has not
+    // exited. `nodes` has not been touched.
+    unsafe { wait::unlink(linked.expect("sched: the wait record was lost")) };
+    woke
+}
+
+/// Wakes thread `id` if it is blocked in [`block_on`]. If it is in `block_on` but has not
+/// blocked yet, it checks again instead of blocking. Does nothing to a thread that is not
+/// waiting, or is gone.
+pub fn wake_waiter(id: ThreadId) {
+    let mut threads = THREADS.lock();
+    let Some(t) = threads.get_mut(&id) else {
+        return;
+    };
+    if t.wait.blocked {
+        t.wait.blocked = false;
+        wake(&mut threads, percpu::current(), id);
+    } else if t.wait.linked.is_some() {
+        t.wait.pending = true;
+    }
 }
 
 /// Creates a kernel thread running `entry` and queues it on this CPU. Returning from `entry`
@@ -369,11 +491,16 @@ pub fn kill(vector: u32) -> ! {
 fn end(status: ExitStatus) -> ! {
     interrupts::disable();
     let cpu = percpu::current();
-    assert_ne!(
-        cpu.current_thread(),
-        cpu.run_queue.lock().idle,
-        "the idle thread cannot exit"
-    );
+    let me = cpu.current_thread();
+    assert_ne!(me, cpu.run_queue.lock().idle, "the idle thread cannot exit");
+    // Exiting from inside a wait: its nodes are on this stack, which the reaper frees, so
+    // they leave their lists now.
+    let linked = core::mem::take(&mut thread_mut(&mut THREADS.lock(), me).wait).linked;
+    if let Some(linked) = linked {
+        // SAFETY: recorded by `block_on`, which linked these nodes and has not unlinked them;
+        // they are on this stack, still in place, and their lists are alive (see `block_on`).
+        unsafe { wait::unlink(linked) };
+    }
     schedule(Switch::Exit(status));
     unreachable!("an exited thread was switched back in")
 }
@@ -422,6 +549,12 @@ pub fn join(id: ThreadId) -> ExitStatus {
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
 pub fn live_threads() -> usize {
     THREADS.lock().len()
+}
+
+/// The state of thread `id`, or `None` once it has been reaped.
+#[cfg(feature = "ktest")]
+pub fn thread_state(id: ThreadId) -> Option<ThreadState> {
+    THREADS.lock().get(&id).map(|t| t.state)
 }
 
 #[cfg(feature = "ktest")]

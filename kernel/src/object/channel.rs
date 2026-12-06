@@ -21,6 +21,12 @@
 //!   freed (nobody can read it any more). What it wrote stays in its peer's queue: the peer
 //!   reads all of it, and only then gets `PeerClosed`. A write to a closed peer is
 //!   `PeerClosed`.
+//! - **Signals.** An end asserts `SIG_READABLE` while its inbound queue is not empty,
+//!   `SIG_WRITABLE` while its peer is open and the peer's queue has room, and
+//!   `SIG_PEER_CLOSED` once the peer is closed. Each end has a waiter list in the shared state;
+//!   every change that can raise a signal wakes it, after the channel lock is released: a write
+//!   wakes the peer's waiters (readable), a read that frees a slot in a full queue wakes the
+//!   peer's (writable), and a close wakes the peer's (peer closed).
 //!
 //! # Ownership, cycles and teardown
 //!
@@ -42,7 +48,8 @@
 //!
 //! # Locks
 //!
-//! Handle table, then [`TRANSFER`], then channel cores, then the heap. `TRANSFER` serialises
+//! Handle table, then [`TRANSFER`], then channel cores, then waiter lists (see `wait`), then
+//! the heap. `TRANSFER` serialises
 //! every change of an end's owner (writes and reads); the walk takes one core lock at a
 //! time. Several core locks are only ever held together under `TRANSFER`; closing an end
 //! takes its own core lock alone, so core locks cannot deadlock.
@@ -53,12 +60,14 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use sumi_abi::{
-    CHANNEL_QUEUE_MAX, Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, Stamp, rights,
+    CHANNEL_QUEUE_MAX, Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, SIG_PEER_CLOSED,
+    SIG_READABLE, SIG_WRITABLE, Stamp, rights,
 };
 
 use super::Object;
 use super::handle::HandleTable;
 use super::job::{Charge, ChargeKind, Job, entry_bytes};
+use super::wait::WaiterList;
 use crate::sync::IrqSpinLock;
 
 /// The rights each end of a new channel gets. Never `DUPLICATE`: an end has one holder.
@@ -81,6 +90,8 @@ const HANDLE_SLOT_BYTES: u64 = size_of::<(Object, u32)>() as u64;
 /// The state both ends of a channel share.
 struct Core {
     state: IrqSpinLock<State>,
+    /// `waiters[s]`: the threads waiting on end `s`.
+    waiters: [WaiterList; 2],
     /// [`CORE_BYTES`], to the creator's job.
     _charge: Charge,
 }
@@ -198,6 +209,7 @@ pub fn create(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
             open: [true, true],
             owners: [None, None],
         }),
+        waiters: [WaiterList::new(), WaiterList::new()],
         _charge: core,
     });
     let end = |side, charge| {
@@ -213,6 +225,27 @@ pub fn create(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
 impl End {
     fn peer(&self) -> usize {
         1 - self.side
+    }
+
+    /// The signals this end asserts now (see the module docs).
+    pub fn signals(&self) -> u32 {
+        let state = self.core.state.lock();
+        let peer = self.peer();
+        let mut signals = 0;
+        if !state.queues[self.side].is_empty() {
+            signals |= SIG_READABLE;
+        }
+        if !state.open[peer] {
+            signals |= SIG_PEER_CLOSED;
+        } else if state.queues[peer].len() < CHANNEL_QUEUE_MAX {
+            signals |= SIG_WRITABLE;
+        }
+        signals
+    }
+
+    /// The threads waiting on this end.
+    pub fn waiters(&self) -> &WaiterList {
+        &self.core.waiters[self.side]
     }
 
     /// Queues `message` in the peer's inbound queue, moving the `handles` from `table` (the
@@ -270,6 +303,9 @@ impl End {
             message.handles.push(moved);
         }
         state.queues[peer].append(&mut entry);
+        drop(state);
+        // The peer is readable now.
+        self.core.waiters[peer].wake_all();
         Ok(())
     }
 
@@ -318,10 +354,15 @@ impl End {
                 }
             }
         }
+        let was_full = state.queues[self.side].len() >= CHANNEL_QUEUE_MAX;
         let mut message = state.queues[self.side]
             .pop_front()
             .expect("the queue held this message above");
         drop(state);
+        if was_full {
+            // The peer is writable again.
+            self.core.waiters[peer].wake_all();
+        }
         // `table` holds clones of every handle now, so these drops tear nothing down. The
         // channel ends among them are no longer in flight.
         for (object, _) in message.handles.drain(..) {
@@ -337,12 +378,17 @@ impl End {
     }
 
     /// Marks this end closed and takes its inbound queue: once it is closed, nobody can read
-    /// it. What it wrote stays with its peer.
+    /// it. What it wrote stays with its peer, whose waiters are woken (peer closed).
     fn close(&self) -> LinkedList<Message> {
         let mut state = self.core.state.lock();
-        state.open[self.side] = false;
+        let was_open = core::mem::replace(&mut state.open[self.side], false);
         state.owners[self.side] = None;
-        core::mem::take(&mut state.queues[self.side])
+        let queue = core::mem::take(&mut state.queues[self.side]);
+        drop(state);
+        if was_open {
+            self.core.waiters[self.peer()].wake_all();
+        }
+        queue
     }
 }
 

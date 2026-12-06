@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::x86_64::context;
 use crate::mm::kstack::{self, KernelStack};
 use crate::object::job::Charge;
+use crate::object::wait::Linked;
 use crate::user::Process;
 
 pub type ThreadId = u64;
@@ -16,7 +17,7 @@ pub enum ThreadState {
     /// In a run queue (the idle thread is Ready whenever it is not running, but never queued).
     Ready,
     Running,
-    /// Waiting to be woken (e.g. in `join`).
+    /// Waiting to be woken (in `join` or `block_on`).
     Blocked,
     /// Finished with this status and off its stack; waiting to be reaped by `join`.
     Exited(ExitStatus),
@@ -32,6 +33,21 @@ pub enum ExitStatus {
     Killed { vector: u32 },
 }
 
+/// A thread's part in a wait (`sched::block_on`); the default outside one.
+#[derive(Default)]
+pub struct WaitState {
+    /// The nodes it has linked into waiter lists, which are on its stack: unlinked when the
+    /// wait ends, or when the thread exits while linked.
+    pub linked: Option<Linked>,
+    /// When the timer tick wakes it, in nanoseconds since boot; `None` for never.
+    pub deadline: Option<u64>,
+    /// It is Blocked in the wait (not checking its condition).
+    pub blocked: bool,
+    /// A wakeup arrived while it was linked but not blocked: it checks again instead of
+    /// blocking.
+    pub pending: bool,
+}
+
 /// Ids start at 1; 0 means "no thread" in per-CPU fields.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -43,6 +59,7 @@ pub struct Thread {
     pub saved_rsp: u64,
     /// The thread waiting in `join` for this one to exit.
     pub joiner: Option<ThreadId>,
+    pub wait: WaitState,
     /// The user process this thread runs in (`None` for kernel threads). The scheduler
     /// activates its address space whenever the thread is switched in; the reference is
     /// dropped only when the thread is reaped, after it has `Exited`.
@@ -71,6 +88,7 @@ impl Thread {
             state: ThreadState::Ready,
             saved_rsp,
             joiner: None,
+            wait: WaitState::default(),
             process: None,
             kstack,
             kstack_charge: None,

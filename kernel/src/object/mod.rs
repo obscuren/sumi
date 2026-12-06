@@ -3,6 +3,7 @@
 pub mod channel;
 pub mod handle;
 pub mod job;
+pub mod wait;
 
 use alloc::sync::Arc;
 
@@ -15,6 +16,8 @@ pub enum Object {
     DebugLog,
     /// One end of a channel.
     Channel(Arc<channel::End>),
+    /// A set of objects to wait on at once.
+    WaitSet(Arc<wait::WaitSet>),
 }
 
 /// The handles every program started by the kernel (init, the test programs) gets: a debug-log

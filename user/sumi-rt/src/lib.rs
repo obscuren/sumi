@@ -9,10 +9,14 @@
 use core::arch::{asm, naked_asm};
 use core::fmt::{self, Write};
 
-pub use sumi_abi::{Error, Handle, MsgInfo, Stamp, rights};
+pub use sumi_abi::{
+    Error, Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, Stamp,
+    WAIT_FOREVER, WaitResult, rights,
+};
 use sumi_abi::{
     SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_DEBUG_WRITE, SYS_EXIT,
-    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_YIELD,
+    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
+    SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD,
 };
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
@@ -193,6 +197,84 @@ pub fn channel_read_raw(
         SYS_CHANNEL_READ,
         [h.0 as u64, buf, buf_len, handles, handles_cap, info],
     )
+}
+
+/// Like [`channel_read`], but blocks while nothing is queued and the peer is open: waits for
+/// [`SIG_READABLE`] or [`SIG_PEER_CLOSED`], then reads. `PeerClosed` once the peer is closed
+/// and everything it wrote has been read.
+pub fn channel_read_blocking(
+    h: Handle,
+    buf: &mut [u8],
+    handles: &mut [Handle],
+    info: &mut MsgInfo,
+) -> Result<(), Error> {
+    loop {
+        match channel_read(h, buf, handles, info) {
+            Err(Error::ShouldWait) => {
+                wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)?;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Blocks until the object of `h` asserts any of `signals`, or `timeout_ns` nanoseconds have
+/// passed (`TimedOut`; 0 checks once, [`WAIT_FOREVER`] never times out). Returns the signals
+/// the object asserts.
+pub fn wait_one(h: Handle, signals: u32, timeout_ns: u64) -> Result<u32, Error> {
+    let observed = check(wait_one_raw(h, signals as u64, timeout_ns))?;
+    Ok(observed as u32)
+}
+
+/// The raw `wait_one(h, signals, timeout_ns)` system call, with any arguments: returns the
+/// signals or a negative [`Error`] code.
+pub fn wait_one_raw(h: Handle, signals: u64, timeout_ns: u64) -> i64 {
+    // Not `readonly` (as `syscall3` is): other processes run while this one blocks.
+    syscall6(SYS_WAIT_ONE, [h.0 as u64, signals, timeout_ns, 0, 0, 0])
+}
+
+/// Creates an empty wait set; returns its handle.
+pub fn waitset_create() -> Result<Handle, Error> {
+    let h = check(syscall6(SYS_WAITSET_CREATE, [0; 6]))?;
+    u32::try_from(h).map(Handle).map_err(|_| Error::Invalid)
+}
+
+/// Adds an entry to the wait set `ws`: ready while the object of `h` asserts any of
+/// `signals`, reported as `key`. The entry leaves the set by itself once the object is gone.
+pub fn waitset_add(ws: Handle, h: Handle, signals: u32, key: u64) -> Result<(), Error> {
+    check(waitset_add_raw(ws, h, signals as u64, key)).map(|_| ())
+}
+
+/// The raw `waitset_add(ws, h, signals, key)` system call: returns 0 or a negative [`Error`]
+/// code.
+pub fn waitset_add_raw(ws: Handle, h: Handle, signals: u64, key: u64) -> i64 {
+    syscall6(
+        SYS_WAITSET_ADD,
+        [ws.0 as u64, h.0 as u64, signals, key, 0, 0],
+    )
+}
+
+/// Removes the entry with `key` from the wait set `ws`.
+pub fn waitset_remove(ws: Handle, key: u64) -> Result<(), Error> {
+    check(syscall6(SYS_WAITSET_REMOVE, [ws.0 as u64, key, 0, 0, 0, 0])).map(|_| ())
+}
+
+/// Blocks until an entry of the wait set `ws` is ready, or `timeout_ns` nanoseconds have
+/// passed (as for [`wait_one`]); returns the entry's key and its object's signals.
+pub fn waitset_wait(ws: Handle, timeout_ns: u64) -> Result<WaitResult, Error> {
+    let mut out = WaitResult::default();
+    check(waitset_wait_raw(
+        ws,
+        &mut out as *mut WaitResult as u64,
+        timeout_ns,
+    ))?;
+    Ok(out)
+}
+
+/// The raw `waitset_wait(ws, out, timeout_ns)` system call, with any arguments: returns 0 or
+/// a negative [`Error`] code.
+pub fn waitset_wait_raw(ws: Handle, out: u64, timeout_ns: u64) -> i64 {
+    syscall6(SYS_WAITSET_WAIT, [ws.0 as u64, out, timeout_ns, 0, 0, 0])
 }
 
 /// Ends the process with `code`.

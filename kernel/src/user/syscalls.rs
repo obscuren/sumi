@@ -6,7 +6,8 @@ use core::fmt;
 use sumi_abi::{
     DEBUG_WRITE_MAX, Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, SYS_CHANNEL_CREATE,
     SYS_CHANNEL_READ, SYS_CHANNEL_WRITE, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE,
-    SYS_HANDLE_DUPLICATE, SYS_YIELD, rights,
+    SYS_HANDLE_DUPLICATE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE,
+    SYS_WAITSET_WAIT, SYS_YIELD, WaitResult, rights,
 };
 
 use super::usercopy::{check_user_bounds, check_user_writable, copy_from_user, copy_to_user};
@@ -14,6 +15,7 @@ use crate::klog::{self, Level};
 use crate::object::Object;
 use crate::object::channel::{self, END_RIGHTS, End, Message};
 use crate::object::handle::HandleTable;
+use crate::object::wait::{self, WAITSET_RIGHTS, WaitSet, Waitable};
 use crate::sched;
 
 /// Test-only system call (ktest builds): returns 1 if the system call body runs with
@@ -31,6 +33,11 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_CHANNEL_CREATE => channel_create(args[0]),
         SYS_CHANNEL_WRITE => channel_write(args[0], args[1], args[2], args[3], args[4]),
         SYS_CHANNEL_READ => channel_read(args),
+        SYS_WAIT_ONE => wait_one(args[0], args[1], args[2]),
+        SYS_WAITSET_CREATE => waitset_create(),
+        SYS_WAITSET_ADD => waitset_add(args[0], args[1], args[2], args[3]),
+        SYS_WAITSET_REMOVE => waitset_remove(args[0], args[1]),
+        SYS_WAITSET_WAIT => waitset_wait(args[0], args[1], args[2]),
         SYS_EXIT => sched::exit(args[0] as i64),
         SYS_YIELD => {
             sched::yield_now();
@@ -41,8 +48,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         _ => Err(Error::BadSyscall),
     };
     match result {
-        // Results are small (at most DEBUG_WRITE_MAX, a 32-bit handle, or 0), so they stay
-        // non-negative.
+        // Results are small (at most DEBUG_WRITE_MAX, a 32-bit handle or signal set, or 0),
+        // so they stay non-negative.
         Ok(value) => value as i64,
         Err(e) => e as i64,
     }
@@ -80,6 +87,24 @@ fn channel_end(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<End>
         Object::Channel(end) => Some(end),
         _ => None,
     })
+}
+
+/// The object `h` names if it has signals, and `h` holds `required`.
+fn waitable(table: &HandleTable, h: Handle, required: u32) -> Result<Waitable, Error> {
+    lookup(table, h, required, Waitable::from_object)
+}
+
+/// The wait set `h` names, if `h` holds `required`.
+fn wait_set(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<WaitSet>, Error> {
+    lookup(table, h, required, |object| match object {
+        Object::WaitSet(set) => Some(set),
+        _ => None,
+    })
+}
+
+/// A signal set from a register: `Invalid` if it does not fit 32 bits.
+fn signals_arg(value: u64) -> Result<u32, Error> {
+    u32::try_from(value).map_err(|_| Error::Invalid)
 }
 
 /// `debug_write(h, ptr, len)`: logs the bytes at `ptr` at Info level, tagged with the process
@@ -252,6 +277,72 @@ fn channel_read(args: [u64; 6]) -> Result<u64, Error> {
     }
 }
 
+/// `wait_one(h, signals, timeout_ns)`: blocks until the object of `h` asserts any of
+/// `signals`; returns the signals it asserts. The deadline is taken from `timeout_ns` at entry
+/// (see [`wait::deadline_after`]). No lock is held while blocked; the object is held by a
+/// strong reference for the wait.
+fn wait_one(h: u64, signals: u64, timeout_ns: u64) -> Result<u64, Error> {
+    let deadline = wait::deadline_after(timeout_ns);
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let object = waitable(&process.handles.lock(), h, rights::WAIT)?;
+    let signals = signals_arg(signals)?;
+    wait::wait_one(&object, signals, deadline).map(u64::from)
+}
+
+/// `waitset_create()`: creates a wait set charged to the caller's job and returns its handle
+/// (with [`WAITSET_RIGHTS`]).
+fn waitset_create() -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let set = WaitSet::new(&process.job)?;
+    // The table gets a clone, so a failed insert frees nothing under the lock.
+    let h = process
+        .handles
+        .lock()
+        .insert(Object::WaitSet(set.clone()), WAITSET_RIGHTS);
+    drop(set);
+    Ok(u64::from(h?.0))
+}
+
+/// `waitset_add(ws, h, signals, key)`: adds an entry for the object of `h` to the wait set
+/// `ws` (see [`WaitSet::add`]). Both need `WAIT`; `ws` is checked first. Returns 0.
+fn waitset_add(ws: u64, h: u64, signals: u64, key: u64) -> Result<u64, Error> {
+    let ws = handle_arg(ws)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let (set, object) = {
+        let table = process.handles.lock();
+        let set = wait_set(&table, ws, rights::WAIT)?;
+        // Clones; the table keeps both, so dropping them on an error tears nothing down.
+        (set, waitable(&table, handle_arg(h)?, rights::WAIT)?)
+    };
+    set.add(&object, signals_arg(signals)?, key)?;
+    Ok(0)
+}
+
+/// `waitset_remove(ws, key)`: removes the entry with `key` from the wait set `ws`, which
+/// needs `WAIT`. Returns 0.
+fn waitset_remove(ws: u64, key: u64) -> Result<u64, Error> {
+    let ws = handle_arg(ws)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let set = wait_set(&process.handles.lock(), ws, rights::WAIT)?;
+    set.remove(key)?;
+    Ok(0)
+}
+
+/// `waitset_wait(ws, out, timeout_ns)`: blocks until an entry of the wait set `ws` is ready,
+/// then writes a zero-padded image of its [`WaitResult`] to `out`. Returns 0. `out` is checked
+/// before blocking (`Fault`); the deadline is taken at entry, as for `wait_one`.
+fn waitset_wait(ws: u64, out: u64, timeout_ns: u64) -> Result<u64, Error> {
+    let deadline = wait::deadline_after(timeout_ns);
+    let ws = handle_arg(ws)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let set = wait_set(&process.handles.lock(), ws, rights::WAIT)?;
+    check_user_writable(&process.space, out, size_of::<WaitResult>() as u64)?;
+    let (key, signals) = set.wait(deadline)?;
+    copy_to_user(out, &WaitResult { key, signals }.to_bytes())?;
+    Ok(0)
+}
+
 /// Displays user bytes as text that cannot break out of its log line: each invalid UTF-8
 /// sequence becomes U+FFFD, C0 control characters (including `\n`, `\r` and ESC) and DEL are
 /// shown as `\xNN`, and C1 control characters as `\u{NN}`. So user text can neither start a
@@ -293,14 +384,20 @@ mod tests {
     ktest!(syscall_errors, {
         assert_eq!(dispatch(0, [0; 6]), Error::BadSyscall as i64);
         assert_eq!(dispatch(999, [0; 6]), Error::BadSyscall as i64);
-        // A kernel thread has no process, so no handles: every handle is bad. (The argument
-        // checks behind a valid handle are covered by the user-mode tests.)
+        // A kernel thread has no process, so no handles: every handle is bad, and
+        // `waitset_create` has no table to put one in. (The argument checks behind a valid
+        // handle are covered by the user-mode tests.)
         for nr in [
             SYS_DEBUG_WRITE,
             SYS_HANDLE_CLOSE,
             SYS_HANDLE_DUPLICATE,
             SYS_CHANNEL_WRITE,
             SYS_CHANNEL_READ,
+            SYS_WAIT_ONE,
+            SYS_WAITSET_CREATE,
+            SYS_WAITSET_ADD,
+            SYS_WAITSET_REMOVE,
+            SYS_WAITSET_WAIT,
         ] {
             assert_eq!(
                 dispatch(nr, [1, 0x40_0000, 1, 0, 0, 0]),

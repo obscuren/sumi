@@ -50,6 +50,12 @@ const PROGRAMS: &[Program] = &[
         env: "SUMI_TEST_CHAN_RULES_ELF",
         test_only: true,
     },
+    Program {
+        package: "testprogs",
+        bin: "wait_rules",
+        env: "SUMI_TEST_WAIT_RULES_ELF",
+        test_only: true,
+    },
 ];
 
 /// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into
