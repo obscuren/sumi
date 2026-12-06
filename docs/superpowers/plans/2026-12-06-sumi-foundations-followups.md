@@ -105,7 +105,6 @@ Also:
 
 **When there is no framebuffer**, the banner isn't the first log line.
 
-**Swap the placeholder style values** in `sumi-style` for the approved palette (`docs/superpowers/specs/2026-12-06-desktop-design.md`). This could also be done earlier as a small standalone change.
 
 ## Dev tooling (any time)
 
