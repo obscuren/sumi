@@ -62,9 +62,12 @@ pub struct CoreTables {
 }
 
 // SAFETY: a core's tables are written only by that core: `fill` before they are loaded, then
-// `set_rsp0` (an 8-byte store) on the core that runs on them, with the CPU itself reading
-// `rsp0` and the IST slots only on that core. Other cores at most read them (tests, through
-// `rsp0`/`ist_top`), and no Rust reference into the cells is ever formed.
+// `set_rsp0` (an 8-byte store) on the core that runs on them. `rsp0` is read only on the
+// owning core too (by the CPU, and by `rsp0()` in tests with interrupts off), so its write and
+// reads never race. The IST slots are not written after `fill`, so `ist_top` may read them from
+// anywhere. The only Rust reference into the cells is the `&'static GlobalDescriptorTable` that
+// `load` forms for `lgdt`, after `fill` and while no code writes the GDT (only the CPU sets
+// the TSS descriptor's busy bit, through `ltr`).
 unsafe impl Sync for CoreTables {}
 
 impl CoreTables {
@@ -232,6 +235,10 @@ pub fn init_core() -> &'static CoreTables {
 /// Sets the running core's `TSS.rsp0`, the stack the CPU switches to on an interrupt or
 /// exception from ring 3. Call with interrupts disabled (the TSS must be this core's).
 pub fn set_kernel_stack(top: u64) {
+    debug_assert!(
+        !x86_64::instructions::interrupts::are_enabled(),
+        "gdt::set_kernel_stack with interrupts on"
+    );
     percpu::current().tables().set_rsp0(top);
 }
 

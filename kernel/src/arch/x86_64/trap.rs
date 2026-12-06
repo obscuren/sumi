@@ -21,6 +21,13 @@
 //! `iretq` exactly when it swapped on entry. Every other vector is either masked in those
 //! windows (interrupts are off) or cannot occur there (no faulting instruction).
 //!
+//! That includes #DB, which therefore has no IST stack and takes the common entry: the kernel
+//! never programs the debug registers (DR0–DR7), so no breakpoint can hit kernel code, and
+//! single-stepping never reaches it. `syscall` clears TF through SFMASK, interrupt and
+//! exception delivery clear it, and the `sysretq` path clears it from the user's RFLAGS (a
+//! user TF can only trap after the return, in ring 3). Using debug registers in the kernel
+//! would need an IST stack and the paranoid entry for #DB too.
+//!
 //! Every trap also clears `RFLAGS.AC` before running Rust: ring 3 can set AC, and a kernel
 //! running with AC set would have SMAP switched off. `iretq` restores the interrupted value.
 //!
