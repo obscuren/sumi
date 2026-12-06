@@ -23,12 +23,14 @@
 //! code they interrupt) ends only the faulting thread: it is logged as `<process>: killed by
 //! <exception> at <rip>` (plus CR2 for #PF) and the thread exits with code
 //! `USER_EXCEPTION_EXIT - vector`. Every other exception but #BP is a kernel bug and panics.
+//! A kernel #BP is reported on serial (never through the log lock) and execution continues.
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use x86_64::registers::control::Cr2;
 
+use super::serial::serial_println;
 use crate::klog::kwarn;
 use crate::sched;
 
@@ -235,7 +237,9 @@ fn exception(frame: &mut TrapFrame) {
     }
     if frame.vector == BREAKPOINT {
         BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
-        kwarn!("{mnemonic} {name} at rip {:#x}", frame.rip);
+        // Serial only, without the log lock: an `int3` in code that holds it (the console,
+        // say) would otherwise deadlock.
+        serial_println!("trap: {mnemonic} {name} at rip {:#x}", frame.rip);
         return;
     }
     // Fatal exceptions are reported through the panic message alone: the panic handler writes to
@@ -325,8 +329,12 @@ mod tests {
 
     ktest!(breakpoint_returns, {
         let before = BREAKPOINTS.load(Ordering::SeqCst);
-        x86_64::instructions::interrupts::int3();
-        x86_64::instructions::interrupts::int3();
+        // Not `nomem`: the handler changes BREAKPOINTS, which must be re-read afterwards.
+        // SAFETY: the #BP handler counts the trap and returns to the next instruction.
+        unsafe {
+            core::arch::asm!("int3");
+            core::arch::asm!("int3");
+        }
         assert_eq!(BREAKPOINTS.load(Ordering::SeqCst) - before, 2);
     });
 

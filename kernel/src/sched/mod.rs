@@ -29,10 +29,11 @@
 //! last time no CPU's CR3 refers to its address space any more, which may then be freed.
 //!
 //! A user thread starts as a kernel thread whose entry, [`user_thread_start`], drops to ring 3.
-//! In ring 3 it is preempted by the timer like any other thread (through the trap path); in a
-//! system call it runs with interrupts disabled and switches only by yielding or exiting. An
-//! exception in ring 3 makes it exit from the trap handler, in the same state as the `exit`
-//! system call (see `arch::x86_64::trap`).
+//! It is preempted by the timer like any other thread: in ring 3 through the trap path (with
+//! `swapgs`), and in a system call body, which runs with interrupts enabled, as an ordinary
+//! kernel-mode preemption (no `swapgs`: the saved CS is ring 0). An exception in ring 3 makes
+//! it exit from the trap handler, in the same state as the `exit` system call (see
+//! `arch::x86_64::trap`).
 //!
 //! After every switch the incoming thread runs [`finish_switch`] (at the end of `schedule`, or
 //! first thing in `thread_start`). If the outgoing thread was exiting, only then is it marked
@@ -58,7 +59,7 @@ use crate::arch::x86_64::percpu::{self, PerCpu};
 use crate::arch::x86_64::{context, gdt, syscall};
 use crate::klog::kok;
 use crate::mm::{kstack, vmm};
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqOff, IrqSpinLock};
 use crate::time;
 use crate::user::Process;
 use thread::Thread;
@@ -103,28 +104,6 @@ enum Switch {
     /// The caller already marked itself Blocked; someone else will wake it.
     Block,
     Exit(i64),
-}
-
-/// Disables interrupts until dropped, then restores the previous state. May be held across a
-/// switch: it lives on the thread's own stack.
-struct IrqOff {
-    was_enabled: bool,
-}
-
-impl IrqOff {
-    fn new() -> Self {
-        let was_enabled = interrupts::are_enabled();
-        interrupts::disable();
-        IrqOff { was_enabled }
-    }
-}
-
-impl Drop for IrqOff {
-    fn drop(&mut self) {
-        if self.was_enabled {
-            interrupts::enable();
-        }
-    }
 }
 
 fn thread_mut(threads: &mut BTreeMap<ThreadId, Box<Thread>>, id: ThreadId) -> &mut Thread {
@@ -292,7 +271,11 @@ fn wake(threads: &mut BTreeMap<ThreadId, Box<Thread>>, cpu: &PerCpu, id: ThreadI
 /// is `exit(0)`. The thread stays in the table until someone [`join`]s it.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
 pub fn spawn_kernel(entry: fn(), name: &'static str) -> ThreadId {
-    let t = Thread::new(name, thread_start, entry as usize);
+    enqueue_new(Thread::new(name, thread_start, entry as usize))
+}
+
+/// Adds the new thread `t` to the table and queues it on this CPU.
+fn enqueue_new(t: Box<Thread>) -> ThreadId {
     let id = t.id;
     let cpu = percpu::current();
     let mut threads = THREADS.lock();
@@ -313,12 +296,7 @@ pub fn spawn_user(process: Arc<Process>, rip: u64, rsp: u64) -> ThreadId {
     let entry = Box::into_raw(Box::new(UserEntry { rip, rsp }));
     let mut t = Thread::new(process.name, user_thread_start, entry as usize);
     t.process = Some(process);
-    let id = t.id;
-    let cpu = percpu::current();
-    let mut threads = THREADS.lock();
-    threads.insert(id, t);
-    cpu.run_queue.lock().ready.push_back(id);
-    id
+    enqueue_new(t)
 }
 
 /// Entry of every user thread (interrupts disabled, its process's address space active).

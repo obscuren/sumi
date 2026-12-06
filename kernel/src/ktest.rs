@@ -47,18 +47,24 @@ macro_rules! ktest {
 }
 pub(crate) use ktest;
 
+// Linker symbols, never called or passed across an FFI boundary.
+#[allow(improper_ctypes)]
 unsafe extern "C" {
-    static __ktest_start: u8;
-    static __ktest_end: u8;
+    /// The `.ktest` section, as a typed array whose length only the linker knows: it ends at
+    /// `__ktest_end`.
+    static __ktest_start: [KTest; 0];
+    static __ktest_end: [KTest; 0];
 }
 
 fn tests() -> &'static [KTest] {
-    // SAFETY: the linker places only `KTest` statics (8-byte aligned) between the two symbols.
-    unsafe {
-        let start = core::ptr::addr_of!(__ktest_start).cast::<KTest>();
-        let end = core::ptr::addr_of!(__ktest_end).cast::<KTest>();
-        core::slice::from_raw_parts(start, end.offset_from(start) as usize)
-    }
+    let start = (&raw const __ktest_start).cast::<KTest>();
+    // Only the end's address is used, never a pointer derived from it: the slice is built from
+    // `__ktest_start` alone.
+    let bytes = (&raw const __ktest_end).addr() - start.addr();
+    // SAFETY: the linker places only `KTest` statics (8-byte aligned, from `ktest!`) between
+    // the two symbols, so `start` begins `bytes / size_of::<KTest>()` initialised, immutable
+    // `KTest`s that live for the whole run.
+    unsafe { core::slice::from_raw_parts(start, bytes / size_of::<KTest>()) }
 }
 
 /// The test currently executing, read by the panic handler.

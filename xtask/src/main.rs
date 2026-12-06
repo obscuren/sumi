@@ -148,6 +148,7 @@ fn test(root: &Path) -> Result<ExitCode, String> {
         .status()
         .map_err(|e| format!("failed to run cargo test: {e}"))?;
     if !host.success() {
+        eprintln!("xtask: host tests failed, kernel tests skipped");
         return Ok(ExitCode::FAILURE);
     }
 

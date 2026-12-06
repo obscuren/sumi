@@ -1,10 +1,37 @@
-//! Interrupt-safe spin lock.
+//! Interrupt-safe spin lock and the interrupt save/restore guard it is built on.
 
 use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 
 use x86_64::instructions::interrupts;
+
+/// Disables interrupts until dropped, then restores the state they were in before.
+///
+/// Not `Send`: the state it restores belongs to the CPU that created it. It may be held across
+/// a context switch: it lives on the thread's own stack, and the thread resumes on the same CPU.
+pub struct IrqOff {
+    was_enabled: bool,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl IrqOff {
+    pub fn new() -> Self {
+        let was_enabled = interrupts::are_enabled();
+        interrupts::disable();
+        IrqOff {
+            was_enabled,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl Drop for IrqOff {
+    fn drop(&mut self) {
+        if self.was_enabled {
+            interrupts::enable();
+        }
+    }
+}
 
 /// A spin lock that disables interrupts while held, so an interrupt handler on the same CPU
 /// can never deadlock against the code it interrupted.
@@ -14,12 +41,11 @@ pub struct IrqSpinLock<T> {
 
 /// Guard returned by [`IrqSpinLock::lock`]; restores the previous interrupt state on drop.
 ///
-/// Not `Send`: the interrupt state it restores belongs to the CPU that took the lock, so the
-/// guard must be dropped on that CPU.
+/// Fields drop in declaration order: the lock is released before interrupts are restored, so
+/// no handler can observe a held lock. Not `Send` (through [`IrqOff`]).
 pub struct IrqSpinGuard<'a, T> {
-    guard: ManuallyDrop<spin::MutexGuard<'a, T>>,
-    was_enabled: bool,
-    _not_send: PhantomData<*mut ()>,
+    guard: spin::MutexGuard<'a, T>,
+    _irq: IrqOff,
 }
 
 impl<T> IrqSpinLock<T> {
@@ -30,32 +56,20 @@ impl<T> IrqSpinLock<T> {
     }
 
     pub fn lock(&self) -> IrqSpinGuard<'_, T> {
-        let was_enabled = interrupts::are_enabled();
-        interrupts::disable();
+        let irq = IrqOff::new();
         IrqSpinGuard {
-            guard: ManuallyDrop::new(self.inner.lock()),
-            was_enabled,
-            _not_send: PhantomData,
+            guard: self.inner.lock(),
+            _irq: irq,
         }
     }
 
     /// Like `lock`, but returns `None` instead of spinning if the lock is held.
     pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
-        let was_enabled = interrupts::are_enabled();
-        interrupts::disable();
-        match self.inner.try_lock() {
-            Some(g) => Some(IrqSpinGuard {
-                guard: ManuallyDrop::new(g),
-                was_enabled,
-                _not_send: PhantomData,
-            }),
-            None => {
-                if was_enabled {
-                    interrupts::enable();
-                }
-                None
-            }
-        }
+        let irq = IrqOff::new();
+        // On `None`, dropping `irq` restores the interrupt state.
+        self.inner
+            .try_lock()
+            .map(|guard| IrqSpinGuard { guard, _irq: irq })
     }
 }
 
@@ -69,17 +83,6 @@ impl<T> Deref for IrqSpinGuard<'_, T> {
 impl<T> DerefMut for IrqSpinGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.guard
-    }
-}
-
-impl<T> Drop for IrqSpinGuard<'_, T> {
-    fn drop(&mut self) {
-        // SAFETY: `guard` is dropped exactly once, here, and never used afterwards. It is
-        // released before interrupts are re-enabled so no handler can observe a held lock.
-        unsafe { ManuallyDrop::drop(&mut self.guard) };
-        if self.was_enabled {
-            interrupts::enable();
-        }
     }
 }
 
@@ -102,6 +105,26 @@ mod tests {
         }
         assert_eq!(interrupts::are_enabled(), before);
         assert_eq!(*lock.lock(), 6);
+    });
+
+    ktest!(irq_off_nests_and_restores, {
+        let was_enabled = interrupts::are_enabled();
+        interrupts::enable();
+        {
+            let _outer = IrqOff::new();
+            {
+                let _inner = IrqOff::new();
+                assert!(!interrupts::are_enabled());
+            }
+            assert!(
+                !interrupts::are_enabled(),
+                "the inner guard restores the outer's state (off)"
+            );
+        }
+        assert!(interrupts::are_enabled());
+        if !was_enabled {
+            interrupts::disable();
+        }
     });
 
     ktest!(irq_lock_restores_enabled_state, {

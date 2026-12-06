@@ -8,8 +8,13 @@ use super::usercopy::{check_user_bounds, copy_from_user};
 use crate::klog::{self, Level};
 use crate::sched;
 
+/// Test-only system call (ktest builds): returns 1 if the system call body runs with
+/// interrupts enabled, else 0.
+#[cfg(feature = "ktest")]
+pub const SYS_TEST_IRQ_ENABLED: u64 = 0xFFFF_0001;
+
 /// Runs system call `nr` with `args` (rdi, rsi, rdx, r10, r8, r9) and returns the value for
-/// RAX: ≥ 0 on success, a negative [`Error`] otherwise. Called with interrupts disabled.
+/// RAX: ≥ 0 on success, a negative [`Error`] otherwise. Called with interrupts enabled.
 pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
     let result = match nr {
         SYS_DEBUG_WRITE => debug_write(args[0], args[1]),
@@ -18,6 +23,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
             sched::yield_now();
             Ok(0)
         }
+        #[cfg(feature = "ktest")]
+        SYS_TEST_IRQ_ENABLED => Ok(x86_64::instructions::interrupts::are_enabled() as u64),
         _ => Err(Error::BadSyscall),
     };
     match result {

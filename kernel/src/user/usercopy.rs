@@ -6,9 +6,10 @@
 //! kernel read user pages. Copying zero bytes always succeeds and touches no page, whatever the
 //! address.
 //!
-//! The check and the copy cannot race with an unmap: system calls run with interrupts disabled
-//! on a single CPU, and nothing unmaps user pages yet. (SMP, phase 5, will need a
-//! fault-tolerant copy instead.)
+//! The check and the copy cannot race with an unmap: nothing unmaps user pages yet. A system
+//! call may be preempted between them, but its process has only this one thread, and the
+//! scheduler reactivates the process's address space before resuming it. (Unmapping, and SMP
+//! in phase 5, will need a fault-tolerant copy instead.)
 
 use core::arch::asm;
 
@@ -34,11 +35,10 @@ pub fn copy_from_user(dst: &mut [u8], src: u64) -> Result<(), Error> {
     copy_from(&process.space, dst, src)
 }
 
-/// [`copy_from_user`] from `space`, which must be the active address space.
+/// [`copy_from_user`] from `space`, which must be the active address space, of at least one
+/// byte (the caller handles empty copies).
 fn copy_from(space: &AddressSpace, dst: &mut [u8], src: u64) -> Result<(), Error> {
-    if dst.is_empty() {
-        return Ok(());
-    }
+    debug_assert!(!dst.is_empty(), "usercopy: empty copies return early");
     check_user_range(space, src, dst.len() as u64)?;
     assert!(space.is_active(), "usercopy: address space is not active");
     let smap = smap_enabled();
@@ -149,7 +149,7 @@ mod tests {
 
     ktest!(usercopy_of_nothing_touches_no_page, {
         let space = test_space();
-        // The space is not even active: an empty copy must not look at any address.
+        // The space is not even active: an empty range must not look at any address.
         for src in [
             0x40_2000,
             0x40_2ffc,
@@ -158,12 +158,11 @@ mod tests {
             0xffff_8000_0000_0000,
             u64::MAX,
         ] {
-            assert_eq!(copy_from(&space, &mut [], src), Ok(()), "src {src:#x}");
             assert_eq!(check_user_range(&space, src, 0), Ok(()), "src {src:#x}");
             assert_eq!(check_user_bounds(src, 0), Ok(()), "src {src:#x}");
+            // Not even from a kernel thread, which has no user memory at all.
+            assert_eq!(copy_from_user(&mut [], src), Ok(()), "src {src:#x}");
         }
-        // Not even from a kernel thread.
-        assert_eq!(copy_from_user(&mut [], 0x40_2000), Ok(()));
     });
 
     ktest!(user_bounds, {

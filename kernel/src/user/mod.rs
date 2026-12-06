@@ -40,6 +40,7 @@ mod tests {
     use crate::ktest::ktest;
     use crate::mm::pmm;
     use crate::user::loader::spawn_user;
+    use crate::user::syscalls::SYS_TEST_IRQ_ENABLED;
     use crate::{sched, time};
 
     /// Where the test programs below are copied, and a user-readable data page after them.
@@ -153,17 +154,20 @@ mod tests {
         "   syscall",
         "   ud2",
         "sumi_user_write_end:",
-        // Sets RFLAGS.AC and NT, makes a system call, and exits with the bits among AC, NT
-        // and IF that `sysretq` did not leave as expected (AC and NT clear, IF set).
+        // Sets RFLAGS.AC, NT and TF, makes a system call, and exits with the bits among AC,
+        // NT, TF and IF that `sysretq` did not leave as expected (AC, NT and TF clear, IF set).
+        // `syscall` directly follows the `popfq` that sets TF: TF takes effect after the next
+        // instruction, and `syscall` masks it (SFMASK), so no single-step trap is taken. Had
+        // `sysretq` restored TF, the instruction after it would raise #DB and kill the thread.
         "sumi_user_rflags:",
-        "   pushfq",
-        "   or qword ptr [rsp], {ac_nt}",
-        "   popfq",
         "   mov eax, {yield_}",
+        "   pushfq",
+        "   or qword ptr [rsp], {ac_nt_tf}",
+        "   popfq",
         "   syscall",
         "   pushfq",
         "   pop rdi",
-        "   and rdi, {ac_nt_if}",
+        "   and rdi, {ac_nt_tf_if}",
         "   xor rdi, {if_}",
         "   mov eax, {exit}",
         "   syscall",
@@ -176,16 +180,69 @@ mod tests {
         "sumi_user_hlt:",
         "   hlt",
         "sumi_user_hlt_end:",
+        // #DE: divides by zero.
+        "sumi_user_div0:",
+        "   xor ecx, ecx",
+        "   div ecx",
+        "sumi_user_div0_end:",
+        // `int3` from ring 3 is #GP: every IDT gate has DPL 0.
+        "sumi_user_int3:",
+        "   int3",
+        "sumi_user_int3_end:",
+        // Exits with the result of the test-only system call that reports whether the system
+        // call body ran with interrupts enabled.
+        "sumi_user_irq:",
+        "   mov eax, {irq}",
+        "   syscall",
+        "   mov rdi, rax",
+        "   mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_irq_end:",
+        // Fills its stack page with 0x01 and logs the whole page with `debug_write`, again
+        // and again, until the kernel sets the byte at FLAG or LONG_WRITE_MAX writes are done.
+        // Exits with the number of writes, or with -1 if one did not return 4096.
+        "sumi_user_long_write:",
+        "   mov edi, {stack}",
+        "   mov ecx, 4096",
+        "   mov al, 1",
+        "   rep stosb",
+        "   xor ebx, ebx",
+        "1: mov eax, {write}",
+        "   mov edi, {stack}",
+        "   mov esi, 4096",
+        "   syscall",
+        "   cmp rax, 4096",
+        "   jne 8f",
+        "   inc ebx",
+        "   cmp ebx, {max_writes}",
+        "   jae 2f",
+        "   cmp byte ptr [{flag}], 0",
+        "   je 1b",
+        "2: mov edi, ebx",
+        "   jmp 9f",
+        "8: mov rdi, -1",
+        "9: mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_long_write_end:",
         ".popsection",
         flag = const FLAG,
+        stack = const STACK_TOP - 0x1000,
         exit = const SYS_EXIT,
         yield_ = const SYS_YIELD,
         write = const SYS_DEBUG_WRITE,
-        ac_nt = const RFLAGS_AC | RFLAGS_NT,
-        ac_nt_if = const RFLAGS_AC | RFLAGS_NT | RFLAGS_IF,
+        irq = const SYS_TEST_IRQ_ENABLED,
+        max_writes = const LONG_WRITE_MAX,
+        ac_nt_tf = const RFLAGS_AC | RFLAGS_NT | RFLAGS_TF,
+        ac_nt_tf_if = const RFLAGS_AC | RFLAGS_NT | RFLAGS_TF | RFLAGS_IF,
         if_ = const RFLAGS_IF,
     );
 
+    /// At most this many writes in `long_debug_write_keeps_ticking`.
+    const LONG_WRITE_MAX: i64 = 64;
+
+    const RFLAGS_TF: u64 = 1 << 8;
     const RFLAGS_IF: u64 = 1 << 9;
     const RFLAGS_NT: u64 = 1 << 14;
     const RFLAGS_AC: u64 = 1 << 18;
@@ -203,6 +260,14 @@ mod tests {
         static sumi_user_ud2_end: u8;
         static sumi_user_hlt: u8;
         static sumi_user_hlt_end: u8;
+        static sumi_user_div0: u8;
+        static sumi_user_div0_end: u8;
+        static sumi_user_int3: u8;
+        static sumi_user_int3_end: u8;
+        static sumi_user_irq: u8;
+        static sumi_user_irq_end: u8;
+        static sumi_user_long_write: u8;
+        static sumi_user_long_write_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -296,6 +361,10 @@ mod tests {
         // SAFETY: as above.
         let hlt = bytes(&raw const sumi_user_hlt, &raw const sumi_user_hlt_end);
         // SAFETY: as above.
+        let div0 = bytes(&raw const sumi_user_div0, &raw const sumi_user_div0_end);
+        // SAFETY: as above.
+        let int3 = bytes(&raw const sumi_user_int3, &raw const sumi_user_int3_end);
+        // SAFETY: as above.
         let spin = bytes(&raw const sumi_user_spin, &raw const sumi_user_spin_end);
         let mut codes = None;
         let log = crate::klog::capture(|| {
@@ -303,15 +372,19 @@ mod tests {
             let (spinner, flag) = spawn_code(spin, &[]);
             let (a, _) = spawn_code(ud2, &[]);
             let (b, _) = spawn_code(hlt, &[]);
-            codes = Some((sched::join(a), sched::join(b)));
+            let (c, _) = spawn_code(div0, &[]);
+            let (d, _) = spawn_code(int3, &[]);
+            codes = Some([a, b, c, d].map(sched::join));
             // SAFETY: the flag frame is mapped in the spinner's space, which it only reads.
             unsafe { ((boot::hhdm_offset() + flag.as_u64()) as *mut u8).write_volatile(1) };
             assert_eq!(sched::join(spinner), 7);
         });
-        assert_eq!(codes, Some((-128 - 6, -128 - 13)));
+        assert_eq!(codes, Some([-128 - 6, -128 - 13, -128, -128 - 13]));
         assert_eq!(
             log,
             "user asm-test: killed by #UD invalid opcode at 0x400000\n\
+             user asm-test: killed by #GP general protection at 0x400000\n\
+             user asm-test: killed by #DE divide error at 0x400002\n\
              user asm-test: killed by #GP general protection at 0x400000\n"
         );
     });
@@ -350,6 +423,47 @@ mod tests {
         });
         assert_eq!(exit, Some(text.len() as i64));
         assert_eq!(log, "asm-test x\\x0akmain fake\\x1b[2J\n");
+    });
+
+    ktest!(syscalls_run_with_interrupts_on, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(&raw const sumi_user_irq, &raw const sumi_user_irq_end);
+        let (id, _) = spawn_code(code, &[]);
+        assert_eq!(
+            sched::join(id),
+            1,
+            "interrupts enabled in the system call body"
+        );
+    });
+
+    ktest!(long_debug_write_keeps_ticking, {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_long_write,
+            &raw const sumi_user_long_write_end,
+        );
+        let ticks_before = time::ticks();
+        let start = time::nanos_since_boot();
+        let (id, flag) = spawn_code(code, &[]);
+        // Each write logs 4096 bytes, escaped to 16 KiB of text. Keep the program writing for
+        // at least 40 ms, so that a run of lost ticks shows against the elapsed time.
+        while time::nanos_since_boot() - start < 40_000_000 {
+            sched::yield_now();
+        }
+        // SAFETY: the flag frame is mapped in the program's space, which it only reads.
+        unsafe { ((boot::hhdm_offset() + flag.as_u64()) as *mut u8).write_volatile(1) };
+        let writes = sched::join(id);
+        let elapsed_ms = (time::nanos_since_boot() - start) / 1_000_000;
+        let ticks = time::ticks() - ticks_before;
+        assert!(
+            (1..=LONG_WRITE_MAX).contains(&writes),
+            "exit code {writes} (-1: a write failed)"
+        );
+        // At least half the ticks expected at 250 Hz (one per 4 ms).
+        assert!(
+            ticks >= elapsed_ms / 8,
+            "{ticks} ticks in {elapsed_ms} ms ({writes} writes)"
+        );
     });
 
     ktest!(sysret_sanitizes_user_rflags, {

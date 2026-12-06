@@ -3,10 +3,18 @@
 //! `syscall` arrives in [`syscall_entry`] in ring 0 with the user's RSP and GS base, RCX = the
 //! user RIP, R11 = the user RFLAGS, and RFLAGS masked by `SFMASK` (IF, DF, TF, AC and NT
 //! clear). The entry swaps to the kernel GS base, parks the user RSP in the per-CPU scratch
-//! slot, switches to the running thread's kernel stack, pushes a [`SyscallFrame`] and calls
-//! [`syscall_dispatch`]. Interrupts stay disabled for the whole system call (IF is masked and
-//! nothing re-enables it), so neither the gap before the stack switch nor the per-CPU scratch
-//! slot can be disturbed by an interrupt; NMI and #MC have their own IST stacks.
+//! slot, switches to the running thread's kernel stack, pushes a [`SyscallFrame`] (the user
+//! RSP first, so the scratch slot is free again) and calls [`syscall_dispatch`].
+//!
+//! # Interrupts
+//!
+//! Interrupts stay disabled from `syscall` until the frame is built, so neither the gap before
+//! the stack switch (still on the user stack, with the kernel GS base) nor the scratch slot can
+//! be disturbed; NMI and #MC have their own IST stacks. [`syscall_dispatch`] then enables
+//! interrupts for the system call body, which can be preempted like any kernel code: the timer
+//! trap sees a ring-0 CS and does no `swapgs`, and the thread resumes on its own kernel stack.
+//! Before returning, `syscall_dispatch` disables them again for the exit path, which runs on
+//! the user stack after `pop rsp` and with the user GS base after `swapgs`.
 //!
 //! Every register but RAX (the result), RCX and R11 is returned to the user unchanged: the
 //! callee-saved ones are preserved by the Rust ABI, the rest are reloaded from the frame. The
@@ -18,6 +26,7 @@ use core::mem::offset_of;
 use sumi_abi::Error;
 use sumi_elf::USER_TOP;
 use x86_64::VirtAddr;
+use x86_64::instructions::interrupts;
 use x86_64::registers::model_specific::{Efer, EferFlags, KernelGsBase, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 
@@ -132,8 +141,18 @@ unsafe extern "C" fn syscall_entry() {
     )
 }
 
-/// Runs one system call (interrupts disabled) and returns its result for RAX.
+/// Runs one system call with interrupts enabled and returns its result for RAX, with
+/// interrupts disabled again (see the module documentation).
 extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) -> i64 {
+    // The frame is on this thread's kernel stack: from here on, an interrupt is an ordinary
+    // kernel-mode interrupt.
+    interrupts::enable();
+    let result = run(frame);
+    interrupts::disable();
+    result
+}
+
+fn run(frame: &SyscallFrame) -> i64 {
     if frame.rip >= USER_TOP {
         // `syscall` was the last instruction below USER_TOP: the return address is not
         // canonical, so the thread cannot be resumed.
