@@ -196,6 +196,14 @@ pub fn init() {
     kok!(tag: "vmm", "kernel address space ready");
 }
 
+/// The physical address of the kernel address space's PML4 (what a core loads into CR3 to
+/// run on the kernel's page tables).
+pub fn kernel_pml4() -> PhysAddr {
+    let pml4 = KERNEL_PML4.load(Ordering::Relaxed);
+    assert!(pml4 != 0, "vmm: used before init");
+    PhysAddr::new(pml4)
+}
+
 /// The kernel address space.
 pub fn kernel() -> &'static IrqSpinLock<AddressSpace> {
     KERNEL.get().expect("vmm: used before init")

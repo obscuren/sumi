@@ -167,8 +167,9 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Called by the panic handler after it printed the panic message.
-pub fn on_panic(info: &PanicInfo) -> ! {
+/// Called by the panic handler after it printed the panic message; `others_stopped` says
+/// whether every other core stopped first (a `should_panic` test fails if one did not).
+pub fn on_panic(info: &PanicInfo, others_stopped: bool) -> ! {
     let cur = CURRENT.load(Ordering::SeqCst);
     if cur.is_null() {
         serial_println!("ktest: panic outside a test");
@@ -184,6 +185,10 @@ pub fn on_panic(info: &PanicInfo) -> ! {
                 "test {} ... FAILED (panic message lacks `{expected}`)",
                 t.name
             );
+            qemu::exit(QemuExit::Failure);
+        }
+        if !others_stopped {
+            serial_println!("test {} ... FAILED (other cores still running)", t.name);
             qemu::exit(QemuExit::Failure);
         }
         serial_println!("test {} ... ok (panicked as expected)", t.name);

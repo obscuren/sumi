@@ -20,8 +20,14 @@ pub fn cpuid_apic_id() -> u32 {
 /// 5. the `syscall` MSRs.
 ///
 /// Its local APIC timer and idle thread come afterwards. Call once per core, with interrupts
-/// disabled, after the heap is up; the bootstrap core is core 0.
-pub fn init_core(index: u32, apic_id: u32) {
+/// disabled, after the heap is up; the bootstrap core is core 0, and is registered here (see
+/// `percpu::register`); another core registers once it reports in (`smp`).
+///
+/// Returns whether the core can run threads: `false` (logged) if its SMAP support differs
+/// from core 0's. User copies read the SMAP flag of the core they start on and may move to
+/// another core, so every core that runs threads must agree; such a core is left out.
+#[must_use]
+pub fn init_core(index: u32, apic_id: u32) -> bool {
     assert!(
         !interrupts::are_enabled(),
         "cpu::init_core with interrupts on"
@@ -36,12 +42,15 @@ pub fn init_core(index: u32, apic_id: u32) {
     syscall::init();
     let on = |b: bool| if b { "on" } else { "off (unsupported)" };
     if index == 0 {
+        percpu::register();
         if smep && smap {
             kok!(tag: "cpu", "SMEP on, SMAP on");
         } else {
             kwarn!(tag: "cpu", "SMEP {}, SMAP {}", on(smep), on(smap));
         }
     } else if percpu::get(0).is_some_and(|core0| core0.smap() != smap) {
-        kwarn!(tag: "cpu", "core {index}: SMAP {}, unlike core 0", on(smap));
+        kwarn!(tag: "cpu", "core {index}: SMAP {}, unlike core 0: left out", on(smap));
+        return false;
     }
+    true
 }

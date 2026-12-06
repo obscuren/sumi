@@ -37,12 +37,17 @@ pub fn init() -> (u64, bool) {
 }
 
 /// Nanoseconds since [`init`] (0 before it ran).
+///
+/// Every core reads its own TSC, which is assumed invariant and synchronised across cores
+/// (`smp` warns about a core whose clock reads behind core 0's when it starts). A core whose
+/// TSC reads slightly below core 0's boot value gets 0, not a wrapped-around huge value, so the
+/// clock never jumps far ahead and back.
 pub fn nanos_since_boot() -> u64 {
     let hz = TSC_HZ.load(Ordering::Acquire);
     if hz == 0 {
         return 0;
     }
-    let ticks = rdtsc().wrapping_sub(BOOT_TSC.load(Ordering::Relaxed));
+    let ticks = rdtsc().saturating_sub(BOOT_TSC.load(Ordering::Relaxed));
     (ticks as u128 * NANOS_PER_SEC / hz as u128) as u64
 }
 

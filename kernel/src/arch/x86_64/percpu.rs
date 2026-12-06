@@ -20,6 +20,7 @@
 
 use alloc::boxed::Box;
 use core::mem::offset_of;
+use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use x86_64::VirtAddr;
@@ -84,7 +85,6 @@ impl PerCpu {
     }
 
     /// The core's local APIC id.
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later by IPIs)
     pub fn apic_id(&self) -> u32 {
         self.apic_id
     }
@@ -146,9 +146,10 @@ impl PerCpu {
 static CPUS: [AtomicPtr<PerCpu>; MAX_CPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
 
-/// Allocates the running core's [`PerCpu`], registers it as core `index` and points
-/// `IA32_GS_BASE` at it. Call once per core, after the heap is initialised, after the core's
-/// tables are loaded (loading them resets the GS base) and before anything calls [`current`].
+/// Allocates the running core's [`PerCpu`] as core `index` and points `IA32_GS_BASE` at it.
+/// Call once per core, after the heap is initialised, after the core's tables are loaded
+/// (loading them resets the GS base) and before anything calls [`current`]. Other cores find it
+/// (through [`get`] and [`for_each`]) only once [`register`] has run.
 pub fn init(index: u32, apic_id: u32, smap: bool, tables: &'static CoreTables) {
     assert!(
         (index as usize) < MAX_CPUS,
@@ -174,15 +175,22 @@ pub fn init(index: u32, apic_id: u32, smap: bool, tables: &'static CoreTables) {
     }));
     cpu.self_ptr = cpu;
     let ptr: *mut PerCpu = cpu;
+    GsBase::write(VirtAddr::from_ptr(ptr));
+}
+
+/// Makes the running core's [`PerCpu`] (set up by [`init`]) known to every core, as core
+/// `current().index()`: the core has come up. Call once per core.
+pub fn register() {
+    let cpu = current();
+    let index = cpu.index;
     // Release: whoever finds the pointer through `get`/`for_each` (Acquire) sees the fields.
     let registered = CPUS[index as usize].compare_exchange(
         core::ptr::null_mut(),
-        ptr,
+        ptr::from_ref(cpu).cast_mut(),
         Ordering::Release,
         Ordering::Relaxed,
     );
     assert!(registered.is_ok(), "percpu: core {index} registered twice");
-    GsBase::write(VirtAddr::from_ptr(ptr));
 }
 
 /// This core's [`PerCpu`]. Must not be called before [`init`] ran on this core (GS base 0 →
@@ -214,20 +222,18 @@ pub fn try_current() -> Option<&'static PerCpu> {
 
 /// The running core's index. The thread may move to another core as soon as it can be
 /// switched out, so the result is only "this core" while interrupts are disabled.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later by SMP)
 pub fn index() -> u32 {
     current().index()
 }
 
-/// Core `index`'s [`PerCpu`], if that core came up.
+/// Core `index`'s [`PerCpu`], if that core came up (registered).
 pub fn get(index: u32) -> Option<&'static PerCpu> {
     let p = CPUS.get(index as usize)?.load(Ordering::Acquire);
     // SAFETY: non-null pointers in `CPUS` come from `Box::leak` in `init`: valid, never freed.
     (!p.is_null()).then(|| unsafe { &*p })
 }
 
-/// Calls `f` for every core that came up, in index order.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later by SMP)
+/// Calls `f` for every core that came up (registered), in index order.
 pub fn for_each(f: impl FnMut(&'static PerCpu)) {
     (0..MAX_CPUS as u32).filter_map(get).for_each(f);
 }
@@ -244,10 +250,16 @@ mod tests {
     });
 
     ktest!(bootstrap_core_is_core_0, {
+        // Core 0 is the processor the bootloader started the kernel on.
+        let core0 = get(0).expect("core 0 is up");
+        if let Some(mp) = crate::boot::mp() {
+            assert_eq!(core0.apic_id(), mp.bsp_lapic_id);
+        }
+        // Whichever core this thread runs on, its `PerCpu` is the registered one, and knows
+        // the core's APIC id.
         x86_64::instructions::interrupts::without_interrupts(|| {
-            assert_eq!(index(), 0);
             let cpu = current();
-            assert!(core::ptr::eq(get(0).expect("core 0 is up"), cpu));
+            assert!(core::ptr::eq(get(index()).expect("this core is up"), cpu));
             assert_eq!(cpu.apic_id(), crate::arch::x86_64::cpu::cpuid_apic_id());
         });
         let mut seen = 0u64;

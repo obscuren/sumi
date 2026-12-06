@@ -6,6 +6,12 @@
 //! threads by id ([`THREADS`], weak references) serves lookups by id; switching, waking and
 //! finding the current thread never take it.
 //!
+//! The bootstrap core starts the scheduler with [`init`]; every other core with [`init_ap`]
+//! and [`run_ap`] (see `arch::x86_64::smp`), and then runs the same loop on its own queue. A
+//! new or woken thread is queued on the core that makes it ready, so a kernel thread spawned on
+//! another core (say, in a function `smp::call_on` runs there) runs there. (Placing threads on
+//! other cores, and stealing, come later.)
+//!
 //! # Priorities
 //!
 //! User threads run at levels 0 (lowest) to 31; a process's first thread starts at
@@ -34,8 +40,9 @@
 //! switch to a thread waits while its `on_cpu` is set (an Acquire load), a wait bounded by the
 //! few instructions left of the other core's switch; a core stealing work skips such threads.
 //!
-//! Preemption happens *inside* the timer interrupt: the tick hook runs on the interrupted
-//! thread's kernel stack with IF clear and calls `schedule`. The preempted thread later resumes
+//! Preemption happens *inside* an interrupt: the timer tick, or a reschedule IPI from another
+//! core ([`reschedule_interrupt`]), runs on the interrupted thread's kernel stack with IF clear
+//! and calls `schedule` through [`preempt`]. The preempted thread later resumes
 //! there, returns through the interrupt handler and `iretq` restores its interrupt flag. A
 //! thread that switched away in `yield_now` or `block_on` resumes in `schedule` and restores IF
 //! itself: interrupt state saved by an `IrqOff` belongs to the thread, and `context::switch`
@@ -110,7 +117,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use sumi_abi::KILL_BY_MANAGE;
 use x86_64::instructions::interrupts;
@@ -171,6 +178,9 @@ pub struct CoreSched {
     slice_ticks: AtomicU32,
     /// The thread this core just switched away from, for [`finish_switch`] (null otherwise).
     prev: AtomicPtr<Thread>,
+    /// A reschedule IPI asked this core to look at its run queue now; [`preempt`] does, and
+    /// clears it.
+    check_now: AtomicBool,
 }
 
 impl CoreSched {
@@ -179,6 +189,7 @@ impl CoreSched {
             idle: AtomicPtr::new(ptr::null_mut()),
             slice_ticks: AtomicU32::new(0),
             prev: AtomicPtr::new(ptr::null_mut()),
+            check_now: AtomicBool::new(false),
         }
     }
 
@@ -238,8 +249,7 @@ pub fn lookup(id: ThreadId) -> Option<Arc<Thread>> {
 pub fn init(main: fn()) -> ! {
     interrupts::disable();
     let cpu = percpu::current();
-    let idle = Thread::new_idle(thread_start, idle_loop as fn() as usize)
-        .expect("sched: no memory for the idle thread");
+    install_idle(cpu);
     let new_kernel = |name, entry: fn()| {
         Thread::new(
             name,
@@ -253,14 +263,6 @@ pub fn init(main: fn()) -> ! {
     };
     let reaper = new_kernel("reaper", reaper_loop);
     let first = new_kernel("kmain", main);
-    let core = cpu.core_sched();
-    assert!(
-        core.idle.load(Ordering::Relaxed).is_null(),
-        "sched::init called twice"
-    );
-    register(&idle);
-    core.idle
-        .store(Arc::as_ptr(&idle).cast_mut(), Ordering::Relaxed);
     enqueue_new(reaper);
     register(&first);
     {
@@ -275,12 +277,73 @@ pub fn init(main: fn()) -> ! {
     let rsp = unsafe { first.saved_rsp() };
     gdt::set_kernel_stack(top);
     cpu.set_kernel_rsp(top);
-    // Their own references keep them alive.
-    drop((idle, first));
+    // Its own reference keeps it alive.
+    drop(first);
     time::on_tick(tick);
     kok!(tag: "sched", "preemptive, {} ms slice, priority levels 0-{KERNEL_PRIORITY}", SLICE_TICKS * 1000 / TIMER_HZ);
     let mut boot_rsp = 0u64;
     // SAFETY: interrupts are disabled; `rsp` was built by `init_stack` on a freshly allocated
+    // stack; `boot_rsp` is a valid slot for the (never used) boot context.
+    unsafe { context::switch(&mut boot_rsp, rsp) };
+    unreachable!("the boot context is never resumed")
+}
+
+/// Makes core `cpu`'s idle thread (the running core's, interrupts disabled) and returns it.
+/// It is registered and keeps itself alive (an idle thread is never reaped).
+fn install_idle(cpu: &'static PerCpu) -> &'static Thread {
+    let core = cpu.core_sched();
+    assert!(
+        core.idle.load(Ordering::Relaxed).is_null(),
+        "sched: core {} already has an idle thread",
+        cpu.index()
+    );
+    let idle = Thread::new_idle(thread_start, idle_loop as fn() as usize)
+        .expect("sched: no memory for an idle thread");
+    register(&idle);
+    core.idle
+        .store(Arc::as_ptr(&idle).cast_mut(), Ordering::Relaxed);
+    // Its own reference (from `register`) keeps it alive, and an idle thread never exits.
+    drop(idle);
+    core.idle()
+}
+
+/// Starts the scheduler on a core other than the bootstrap core, which runs this with
+/// interrupts disabled after `cpu::init_core`: its new idle thread becomes its running thread,
+/// so the timer tick (which needs one) may start on it; [`run_ap`] then switches to it.
+pub fn init_ap() {
+    assert!(
+        !interrupts::are_enabled(),
+        "sched::init_ap with interrupts on"
+    );
+    let cpu = percpu::current();
+    let idle = install_idle(cpu);
+    {
+        let mut s = idle.sched.lock();
+        s.state = ThreadState::Running;
+        s.last_cpu = cpu.index();
+    }
+    idle.on_cpu.store(true, Ordering::Relaxed);
+    cpu.set_current_thread(idle);
+    let top = idle.kstack_top();
+    gdt::set_kernel_stack(top);
+    cpu.set_kernel_rsp(top);
+}
+
+/// Enters the idle thread [`init_ap`] made the running core's current thread, which enables
+/// interrupts and runs the idle loop: the core takes interrupts and runs whatever is queued on
+/// it. The boot stack is abandoned. Never returns.
+pub fn run_ap() -> ! {
+    assert!(
+        !interrupts::are_enabled(),
+        "sched::run_ap with interrupts on"
+    );
+    let idle = me();
+    assert!(idle.idle, "sched::run_ap without init_ap");
+    // SAFETY: the idle thread is new and has never run: nothing else switches to it or writes
+    // its saved stack pointer.
+    let rsp = unsafe { idle.saved_rsp() };
+    let mut boot_rsp = 0u64;
+    // SAFETY: interrupts are disabled; `rsp` was built by `init_stack` on the idle thread's
     // stack; `boot_rsp` is a valid slot for the (never used) boot context.
     unsafe { context::switch(&mut boot_rsp, rsp) };
     unreachable!("the boot context is never resumed")
@@ -353,14 +416,43 @@ fn reap(t: Arc<Thread>) -> ExitStatus {
 /// and preempts the running thread once its slice is used up or a higher level is ready.
 fn tick() {
     wake_expired();
+    // The idle thread uses no slice.
+    let slice_used = !me().idle
+        && percpu::current()
+            .core_sched()
+            .slice_ticks
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+            >= SLICE_TICKS;
+    preempt(slice_used);
+}
+
+/// Reschedule IPIs each core has taken (ktest builds).
+#[cfg(feature = "ktest")]
+pub static RESCHEDULE_IPIS: [core::sync::atomic::AtomicU64; percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; percpu::MAX_CPUS];
+
+/// The reschedule IPI's handler (interrupt context, IF clear, after EOI): another core asks
+/// this one to look at its run queue now. Marks it, then preempts the running thread through
+/// the tick's own path if a higher level is ready.
+pub fn reschedule_interrupt() {
     let cpu = percpu::current();
+    #[cfg(feature = "ktest")]
+    RESCHEDULE_IPIS[cpu.index() as usize].fetch_add(1, Ordering::Relaxed);
+    cpu.core_sched().check_now.store(true, Ordering::Relaxed);
+    preempt(false);
+}
+
+/// The preemption point of an interrupt (interrupt context, IF clear): switches away from the
+/// running thread if `slice_used`, or if a higher level than its own is ready on this core.
+fn preempt(slice_used: bool) {
+    let cpu = percpu::current();
+    cpu.core_sched().check_now.store(false, Ordering::Relaxed);
     let cur = me();
     // The idle thread is not preempted: it checks the queue after every interrupt itself.
     if cur.idle {
         return;
     }
-    let slice_used =
-        cpu.core_sched().slice_ticks.fetch_add(1, Ordering::Relaxed) + 1 >= SLICE_TICKS;
     let priority = cur.sched.lock().priority;
     let outranked = cpu
         .run_queue()

@@ -339,6 +339,14 @@ mod tests {
             .collect();
         FAR_DEADLINE.store(time::nanos_since_boot() + 1_000_000_000, Ordering::SeqCst);
         until_all_blocked(&far);
+        // The precondition: they all wait in the queue of the core this thread runs (and
+        // measures) on, else the measurement would prove nothing.
+        let queued =
+            interrupts::without_interrupts(|| percpu::current().timer_queue().lock().len());
+        assert_eq!(
+            queued, 200,
+            "the far waiters are not all in this core's timer queue"
+        );
         let crowded = expiring_tick_cycles();
         assert!(
             time::nanos_since_boot() < FAR_DEADLINE.load(Ordering::SeqCst),

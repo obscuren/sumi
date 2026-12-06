@@ -86,7 +86,13 @@ fn run() -> Result<ExitCode, String> {
         }
         "run" => {
             image::build(&root, &cmdline, false)?;
-            let status = qemu::run(&root, qemu::Mode::Interactive, headless, timeout)?;
+            let status = qemu::run(
+                &root,
+                qemu::Mode::Interactive,
+                headless,
+                timeout,
+                qemu::CORES,
+            )?;
             Ok(if status.success {
                 ExitCode::SUCCESS
             } else {
@@ -125,14 +131,19 @@ fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String
 /// Seconds each test boot may take (QEMU under TCG is slow).
 const TEST_TIMEOUT: u64 = 120;
 
-/// Boots the ktest kernel once with `cmdline`; returns whether it exited successfully and its output.
-fn boot_ktest(root: &Path, cmdline: &str) -> Result<qemu::Status, String> {
+/// Boots the ktest kernel once with `cmdline` on `cores` cores; returns whether it exited
+/// successfully and its output.
+fn boot_ktest(root: &Path, cmdline: &str, cores: u32) -> Result<qemu::Status, String> {
     image::build(root, cmdline, true)?;
-    let status = qemu::run(root, qemu::Mode::Test, true, Some(TEST_TIMEOUT))?;
+    let status = qemu::run(root, qemu::Mode::Test, true, Some(TEST_TIMEOUT), cores)?;
     if !status.success {
         match status.code {
-            Some(c) => eprintln!("xtask: boot (cmdline `{cmdline}`) exited with code {c}"),
-            None => eprintln!("xtask: boot (cmdline `{cmdline}`) timed out after {TEST_TIMEOUT}s"),
+            Some(c) => {
+                eprintln!("xtask: boot (cmdline `{cmdline}`, -smp {cores}) exited with code {c}")
+            }
+            None => eprintln!(
+                "xtask: boot (cmdline `{cmdline}`, -smp {cores}) timed out after {TEST_TIMEOUT}s"
+            ),
         }
     }
     Ok(status)
@@ -144,9 +155,13 @@ const SIP_OFF_TEST: &str = "sumi_kernel::object::authority::tests::debug_authori
 /// The kernel's warning when it boots with system integrity protection off.
 const SIP_OFF_WARNING: &str = "system integrity protection is off";
 
+/// The test run alone in a boot on a single core, so the single-core path keeps working.
+const SMP1_TEST: &str = "sumi_kernel::arch::x86_64::smp::tests::smp1_smoke";
+
 /// Host tests (default members only, never `--workspace`), kernel clippy (warnings are errors),
 /// then the in-kernel tests: one boot for all normal tests, one boot per `should_panic` test,
-/// and one boot with SIP off for [`SIP_OFF_TEST`].
+/// one boot with SIP off for [`SIP_OFF_TEST`], and one single-core boot for [`SMP1_TEST`]. All
+/// but the last run on [`qemu::CORES`] cores.
 fn test(root: &Path) -> Result<ExitCode, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let host = std::process::Command::new(&cargo)
@@ -163,7 +178,7 @@ fn test(root: &Path) -> Result<ExitCode, String> {
         return Ok(ExitCode::FAILURE);
     }
 
-    let full = boot_ktest(root, "")?;
+    let full = boot_ktest(root, "", qemu::CORES)?;
     let mut ok = full.success;
     let lines: Vec<&str> = full.output.lines().map(str::trim_end).collect();
     let should_panic: Vec<&str> = lines
@@ -188,18 +203,27 @@ fn test(root: &Path) -> Result<ExitCode, String> {
         ok = false;
     }
     for name in should_panic {
-        let status = boot_ktest(root, &format!("ktest={name}"))?;
+        let status = boot_ktest(root, &format!("ktest={name}"), qemu::CORES)?;
         let passed = panicked_as_expected(&status.output, name);
         if status.success && !passed {
             eprintln!("xtask: `{name}` exited successfully but did not report passing");
         }
         ok &= status.success && passed;
     }
-    let sip_off = boot_ktest(root, &format!("sumi.sip=off ktest={SIP_OFF_TEST}"))?;
+    let sip_off = boot_ktest(
+        root,
+        &format!("sumi.sip=off ktest={SIP_OFF_TEST}"),
+        qemu::CORES,
+    )?;
     let sip_off_passed = check_sip_off_boot(&sip_off.output)
         .inspect_err(|e| eprintln!("xtask: SIP-off boot: {e}"))
         .is_ok();
     ok &= sip_off.success && sip_off_passed;
+    let smp1 = boot_ktest(root, &format!("ktest={SMP1_TEST}"), 1)?;
+    let smp1_passed = check_alone(&smp1.output, SMP1_TEST)
+        .inspect_err(|e| eprintln!("xtask: -smp 1 boot: {e}"))
+        .is_ok();
+    ok &= smp1.success && smp1_passed;
     if ok {
         println!("xtask: all tests passed");
     }
@@ -240,7 +264,12 @@ fn check_sip_off_boot(output: &str) -> Result<(), String> {
     if !output.contains(SIP_OFF_WARNING) {
         return Err(format!("no `{SIP_OFF_WARNING}` warning"));
     }
-    let pass = format!("test {SIP_OFF_TEST} ... ok");
+    check_alone(output, SIP_OFF_TEST)
+}
+
+/// Checks the output of a `ktest=<name>` boot of a normal test: `name` ran alone and passed.
+fn check_alone(output: &str, name: &str) -> Result<(), String> {
+    let pass = format!("test {name} ... ok");
     if !output.lines().any(|l| l.trim_end() == pass) {
         return Err(format!("no `{pass}` line"));
     }
@@ -300,6 +329,31 @@ mod tests {
         assert!(check_sip_off_boot(&failed).is_err());
         let two = format!("{SIP_OFF_WARNING}\n{ok_line}\ntest a::b ... ok\nktest: 2 passed\n");
         assert!(check_sip_off_boot(&two).is_err(), "more than the one test");
+    }
+
+    #[test]
+    fn smp1_boot_needs_its_ok_line_and_one_test() {
+        let ok_line = format!("test {SMP1_TEST} ... ok");
+        assert_eq!(
+            check_alone(&format!("{ok_line}\nktest: 1 passed\n"), SMP1_TEST),
+            Ok(())
+        );
+        assert!(
+            check_alone("ktest: 1 passed\n", SMP1_TEST).is_err(),
+            "no ok line"
+        );
+        let other = "test a::b ... ok\nktest: 1 passed\n";
+        assert!(
+            check_alone(other, SMP1_TEST).is_err(),
+            "another test's line"
+        );
+        let two = format!("{ok_line}\ntest a::b ... ok\nktest: 2 passed\n");
+        assert!(
+            check_alone(&two, SMP1_TEST).is_err(),
+            "more than the one test"
+        );
+        let failed = format!("test {SMP1_TEST} ... FAILED\n");
+        assert!(check_alone(&failed, SMP1_TEST).is_err());
     }
 
     #[test]

@@ -1,6 +1,10 @@
-//! Local APIC (xAPIC MMIO mode) and its periodic timer; also silences the legacy 8259 PICs.
+//! Local APIC (xAPIC MMIO mode): its periodic timer and inter-processor interrupts; also
+//! silences the legacy 8259 PICs.
+//!
+//! Every core's local APIC answers at the same physical (and so virtual) address: an access
+//! always reaches the running core's own APIC.
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use x86_64::PhysAddr;
 use x86_64::instructions::port::Port;
@@ -10,6 +14,7 @@ use super::idt;
 use super::trap::TrapFrame;
 use crate::klog::kok;
 use crate::mm::vmm;
+use crate::sync::IrqOff;
 use crate::time;
 
 /// Timer interrupt rate.
@@ -26,6 +31,8 @@ const APIC_BASE_ENABLE: u64 = 1 << 11;
 const APIC_BASE_X2APIC: u64 = 1 << 10;
 
 const REG_EOI: usize = 0xB0;
+const REG_ICR_LOW: usize = 0x300;
+const REG_ICR_HIGH: usize = 0x310;
 const REG_SPURIOUS: usize = 0xF0;
 const REG_LVT_TIMER: usize = 0x320;
 const REG_TIMER_INITIAL: usize = 0x380;
@@ -40,8 +47,23 @@ const LVT_PERIODIC: u32 = 1 << 17;
 const DIVIDE_BY_16: u32 = 0b0011;
 const CALIBRATION_NANOS: u64 = 10_000_000;
 
+/// ICR: delivery mode NMI (the vector is ignored).
+const ICR_NMI: u32 = 0b100 << 8;
+/// ICR: the previous IPI has not been accepted yet (read-only).
+const ICR_PENDING: u32 = 1 << 12;
+/// ICR: level assert (required for every delivery mode but INIT de-assert).
+const ICR_ASSERT: u32 = 1 << 14;
+/// ICR destination shorthand: every core but the sender.
+const ICR_ALL_BUT_SELF: u32 = 0b11 << 18;
+/// How many times [`send`] polls for the previous IPI to be accepted before sending anyway.
+const ICR_POLLS: u32 = 1_000_000;
+
 /// Virtual address of the mapped register page (null before `init`).
 static BASE: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Physical address of the register page, as the bootstrap core found it (0 before `init`).
+/// Relaxed: written once, before any other core is started.
+static BASE_PHYS: AtomicU64 = AtomicU64::new(0);
 
 /// The timer's initial count for [`TIMER_HZ`] at divide-by-16, from the bootstrap core's
 /// calibration (0 before `init`). Relaxed: written once, before any other core is started, and
@@ -91,19 +113,15 @@ fn spurious_interrupt(_frame: &mut TrapFrame) {}
 
 /// The timer's initial count for [`TIMER_HZ`] (divide-by-16), as calibrated by [`init`] on the
 /// bootstrap core. The other cores reuse it.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later by SMP)
 pub fn timer_initial_count() -> u32 {
     INITIAL_COUNT.load(Ordering::Relaxed)
 }
 
-/// Initialises the Local APIC and starts the periodic timer at [`TIMER_HZ`]. Call after
-/// `vmm::init` and `cpu::init_core`, with interrupts disabled; the caller enables interrupts.
-pub fn init() {
-    mask_legacy_pics();
-
+/// The physical address of the running core's local APIC registers, after checking that the
+/// APIC is enabled and in xAPIC mode (Sumi drives it through the MMIO page).
+fn base_phys() -> PhysAddr {
     // SAFETY: IA32_APIC_BASE exists on every CPU with a Local APIC (x86_64 always has one).
     let msr = unsafe { Msr::new(IA32_APIC_BASE).read() };
-    // Sumi drives the local APIC in xAPIC mode, through the MMIO page.
     assert!(
         msr & APIC_BASE_ENABLE != 0,
         "apic: the local APIC is disabled (IA32_APIC_BASE {msr:#x})"
@@ -112,13 +130,34 @@ pub fn init() {
         msr & APIC_BASE_X2APIC == 0,
         "apic: the local APIC is in x2APIC mode (IA32_APIC_BASE {msr:#x})"
     );
-    let phys = PhysAddr::new(msr & APIC_BASE_MASK);
+    PhysAddr::new(msr & APIC_BASE_MASK)
+}
+
+/// Software-enables the running core's local APIC, with the spurious vector.
+fn enable() {
+    write(REG_SPURIOUS, SPURIOUS_ENABLE | u32::from(SPURIOUS_VECTOR));
+}
+
+/// Starts the running core's timer, periodic at [`TIMER_HZ`] with the calibrated count.
+fn start_timer(initial: u32) {
+    write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
+    write(REG_LVT_TIMER, LVT_PERIODIC | u32::from(TIMER_VECTOR));
+    write(REG_TIMER_INITIAL, initial);
+}
+
+/// Initialises the Local APIC and starts the periodic timer at [`TIMER_HZ`]. Call after
+/// `vmm::init` and `cpu::init_core`, with interrupts disabled; the caller enables interrupts.
+pub fn init() {
+    mask_legacy_pics();
+
+    let phys = base_phys();
     let virt = vmm::map_mmio(phys, 0x1000);
+    BASE_PHYS.store(phys.as_u64(), Ordering::Relaxed);
     BASE.store(virt.as_mut_ptr(), Ordering::Relaxed);
 
     idt::register(TIMER_VECTOR, timer_interrupt);
     idt::register(SPURIOUS_VECTOR, spurious_interrupt);
-    write(REG_SPURIOUS, SPURIOUS_ENABLE | u32::from(SPURIOUS_VECTOR));
+    enable();
 
     // Calibrate: one-shot countdown from the maximum over 10 ms of TSC-measured time.
     write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
@@ -141,9 +180,56 @@ pub fn init() {
         "apic: timer calibration counted {elapsed_ticks} in 10 ms"
     );
     INITIAL_COUNT.store(initial, Ordering::Relaxed);
-    write(REG_LVT_TIMER, LVT_PERIODIC | u32::from(TIMER_VECTOR));
-    write(REG_TIMER_INITIAL, initial);
+    start_timer(initial);
     kok!(tag: "apic", "base {:#x}, timer count {} per tick (div 16)", phys.as_u64(), initial);
+}
+
+/// Initialises the local APIC of a core other than the bootstrap core, after [`init`] ran on
+/// that one, and starts its timer with the bootstrap core's calibration. Call with interrupts
+/// disabled, once the core's scheduler is ready for a tick (`sched::init_ap`).
+pub fn init_ap() {
+    let phys = base_phys();
+    assert_eq!(
+        phys.as_u64(),
+        BASE_PHYS.load(Ordering::Relaxed),
+        "apic: this core's registers are not where the bootstrap core's are"
+    );
+    enable();
+    start_timer(timer_initial_count());
+}
+
+/// Writes the ICR: `low` (vector, delivery mode, shorthand) for destination APIC id `dest`.
+/// Waits (bounded) until the previous IPI was accepted first. Interrupts are off meanwhile, so
+/// an interrupt handler sending an IPI cannot slip in between the two halves.
+fn send(dest: u32, low: u32) {
+    let _irq = IrqOff::new();
+    for _ in 0..ICR_POLLS {
+        if read(REG_ICR_LOW) & ICR_PENDING == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    write(REG_ICR_HIGH, dest << 24);
+    // Writing the low half sends the IPI.
+    write(REG_ICR_LOW, low);
+}
+
+/// Sends interrupt `vector` (fixed delivery) to the core with local APIC id `apic_id`.
+pub fn send_ipi(apic_id: u32, vector: u8) {
+    send(apic_id, ICR_ASSERT | u32::from(vector));
+}
+
+/// Sends interrupt `vector` (fixed delivery) to every core but the running one, including
+/// cores the kernel does not run on (they keep it pending: their interrupts are off).
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later by shootdowns)
+pub fn send_ipi_all_but_self(vector: u8) {
+    send(0, ICR_ASSERT | ICR_ALL_BUT_SELF | u32::from(vector));
+}
+
+/// Sends a non-maskable interrupt to the core with local APIC id `apic_id`: it arrives even
+/// while that core has interrupts disabled.
+pub fn send_nmi(apic_id: u32) {
+    send(apic_id, ICR_ASSERT | ICR_NMI);
 }
 
 #[cfg(feature = "ktest")]

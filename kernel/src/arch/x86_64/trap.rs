@@ -13,6 +13,9 @@
 //! `CS & 3 != 0`) runs `swapgs` on entry and again just before its `iretq`; a trap from ring 0
 //! does neither.
 //!
+//! An NMI is also how a panic stops the other cores (`smp::stop_other_cores`): once that has
+//! begun, the NMI handler halts the core before anything else.
+//!
 //! NMI and #MC can also land in the few kernel instructions between a `swapgs` and the ring
 //! change (the syscall entry and exit, the trap exit, `enter_user`), where the saved CS is ring
 //! 0 but the user GS base is active. Their entry is therefore paranoid: it reads
@@ -279,6 +282,10 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
 }
 
 fn exception(frame: &mut TrapFrame) {
+    // A panic on another core stops this one with an NMI: it halts here for good.
+    if frame.vector == NMI {
+        super::smp::halt_if_stopping();
+    }
     // Read CR2 first: a fault taken while reporting would overwrite it.
     let cr2 = (frame.vector == PAGE_FAULT).then(Cr2::read_raw);
     let (mnemonic, name) = EXCEPTIONS[frame.vector as usize];
@@ -423,8 +430,9 @@ mod tests {
 
     // An NMI in the few kernel instructions after a `swapgs` towards ring 3 (here: an `int 2`
     // right after one) finds the user GS base with a ring-0 CS. The NMI entry must switch to
-    // the kernel GS base anyway: the panic message names the core, read from per-CPU data.
-    ktest!(should_panic(expected = "NMI non-maskable interrupt on core 0") nmi_in_swapgs_window_finds_percpu, {
+    // the kernel GS base anyway: the panic message names the core, read from per-CPU data
+    // (whichever core the test runs on; without per-CPU data it would name none).
+    ktest!(should_panic(expected = "NMI non-maskable interrupt on core ") nmi_in_swapgs_window_finds_percpu, {
         x86_64::instructions::interrupts::disable();
         // SAFETY: deliberately enters the NMI gate with the user GS base (0) active; the
         // handler panics and never returns here.

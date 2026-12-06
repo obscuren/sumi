@@ -28,8 +28,12 @@ pub struct Status {
     pub output: String,
 }
 
-/// The QEMU command shared by every mode (machine, serial, firmware and the ESP).
-fn base_command(root: &Path) -> Command {
+/// The number of cores QEMU gives the machine, but for the single-core test boot.
+pub const CORES: u32 = 4;
+
+/// The QEMU command shared by every mode (machine, serial, firmware and the ESP), for a
+/// machine with `cores` cores.
+fn base_command(root: &Path, cores: u32) -> Command {
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.current_dir(root)
         .args([
@@ -40,7 +44,7 @@ fn base_command(root: &Path) -> Command {
             "-m",
             "512M",
             "-smp",
-            "4",
+            &cores.to_string(),
             // Multi-threaded TCG: the vCPUs run truly in parallel on host threads, so races
             // between cores can show.
             "-accel",
@@ -81,7 +85,7 @@ pub fn screenshot(root: &Path, out: &Path, after: u64) -> Result<(), String> {
     let sock = root.join("target/sumi/monitor.sock");
     let _ = std::fs::remove_file(&sock);
 
-    let mut cmd = base_command(root);
+    let mut cmd = base_command(root, CORES);
     cmd.args(["-display", "none"])
         .arg("-monitor")
         .arg(format!("unix:{},server,nowait", sock.display()))
@@ -130,8 +134,9 @@ pub fn run(
     mode: Mode,
     headless: bool,
     timeout: Option<u64>,
+    cores: u32,
 ) -> Result<Status, String> {
-    let mut cmd = base_command(root);
+    let mut cmd = base_command(root, cores);
     if mode == Mode::Test || headless {
         cmd.args(["-display", "none"]);
     }

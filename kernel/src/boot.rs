@@ -6,6 +6,7 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 const COMMON_MAGIC: [u64; 2] = [0xc7b1dd30df4c8b88, 0x0a82e883a194f07b];
 
@@ -112,6 +113,67 @@ struct TscResponse {
     frequency: u64,
 }
 
+/// One processor, as the MP response describes it (`limine_mp_info`). Lives in
+/// bootloader-reclaimable memory, which the kernel never reclaims.
+#[repr(C)]
+pub struct MpInfo {
+    /// The ACPI processor UID.
+    _processor_id: u32,
+    /// Its local APIC id.
+    pub lapic_id: u32,
+    _reserved: u64,
+    /// Where the processor jumps once this is written (it polls the field).
+    goto_address: AtomicU64,
+    /// Free for the kernel; the processor finds it in its `MpInfo`.
+    extra_argument: AtomicU64,
+}
+
+/// The offset of [`MpInfo`]'s `extra_argument`, for the AP entry's assembly.
+pub const MP_INFO_EXTRA_ARGUMENT: usize = core::mem::offset_of!(MpInfo, extra_argument);
+
+impl MpInfo {
+    /// Starts the processor at `entry`, with `arg` in its `extra_argument`: it enters `entry`
+    /// with RDI pointing at this `MpInfo`, on a small bootloader stack, in the bootloader's
+    /// GDT and page tables, with interrupts disabled.
+    ///
+    /// # Safety
+    ///
+    /// Called at most once per processor (never for the bootstrap processor); `entry` must be
+    /// able to start from that state.
+    pub unsafe fn start(&self, entry: unsafe extern "C" fn(*const MpInfo) -> !, arg: u64) {
+        self.extra_argument.store(arg, Ordering::Relaxed);
+        // Release: the processor reads `extra_argument` (and whatever the caller prepared for
+        // it) only after it saw this write.
+        self.goto_address
+            .store(entry as *const () as u64, Ordering::Release);
+    }
+}
+
+#[repr(C)]
+struct MpResponse {
+    revision: u64,
+    flags: u32,
+    bsp_lapic_id: u32,
+    cpu_count: u64,
+    cpus: *const &'static MpInfo,
+}
+
+/// The MP request (`limine_mp_request`): unlike the others it ends in a flags word.
+#[repr(C)]
+struct MpRequest {
+    request: Request<MpResponse>,
+    /// Bit 0 would ask for x2APIC mode; Sumi drives the local APIC in xAPIC mode.
+    flags: u64,
+}
+
+/// The processors the bootloader found.
+pub struct Mp {
+    /// The bootstrap processor's local APIC id.
+    pub bsp_lapic_id: u32,
+    /// Every processor, the bootstrap processor included.
+    pub cpus: &'static [&'static MpInfo],
+}
+
 /// Base revision tag; the bootloader zeroes the last word when the revision is supported.
 #[repr(C)]
 pub struct BaseRevision(UnsafeCell<[u64; 3]>);
@@ -169,6 +231,13 @@ static CMDLINE: Request<CmdlineResponse> = Request::new([0x4b161536e598651e, 0xb
 static TSC_FREQUENCY: Request<TscResponse> = Request::new([0x10f2ee1d87d195e4, 0xf747a2b78f6ddb31]);
 
 #[used]
+#[unsafe(link_section = ".requests")]
+static MP: MpRequest = MpRequest {
+    request: Request::new([0x95a67b819a1b857e, 0xa0b61b723b6a73e0]),
+    flags: 0,
+};
+
+#[used]
 #[unsafe(link_section = ".requests_end_marker")]
 static REQUESTS_END: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];
 
@@ -216,4 +285,16 @@ pub fn cmdline() -> &'static str {
 /// TSC frequency in Hz, if the bootloader could determine it.
 pub fn tsc_frequency() -> Option<u64> {
     TSC_FREQUENCY.response().map(|r| r.frequency)
+}
+
+/// The processors the bootloader found, if it answered the MP request.
+pub fn mp() -> Option<Mp> {
+    let r = MP.request.response()?;
+    // SAFETY: the response holds `cpu_count` valid `MpInfo` pointers, which live for the whole
+    // kernel lifetime; `&MpInfo` has pointer layout.
+    let cpus = unsafe { core::slice::from_raw_parts(r.cpus, r.cpu_count as usize) };
+    Some(Mp {
+        bsp_lapic_id: r.bsp_lapic_id,
+        cpus,
+    })
 }

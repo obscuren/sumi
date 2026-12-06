@@ -17,7 +17,7 @@ mod sync;
 mod time;
 mod user;
 
-use arch::x86_64::{apic, cpu, gdt, idt, serial};
+use arch::x86_64::{apic, cpu, gdt, idt, serial, smp};
 use klog::{kinfo, kok};
 use object::job::Job;
 
@@ -48,7 +48,10 @@ pub extern "C" fn kmain() -> ! {
     mm::pmm::init();
     mm::vmm::init();
     mm::heap::init();
-    cpu::init_core(0, cpu::cpuid_apic_id());
+    assert!(
+        cpu::init_core(0, cpu::cpuid_apic_id()),
+        "core 0 cannot run threads"
+    );
     apic::init();
     x86_64::instructions::interrupts::enable();
     kok!(tag: "apic", "timer {} Hz", apic::TIMER_HZ);
@@ -63,9 +66,10 @@ pub extern "C" fn kmain() -> ! {
     sched::init(kmain_thread)
 }
 
-/// The rest of the boot flow, as the first kernel thread (on a guarded kernel stack). When it
-/// returns, only the idle thread is left.
+/// The rest of the boot flow, as the first kernel thread (on a guarded kernel stack): starts the
+/// other cores, then the tests or init. When it returns, only the idle threads are left.
 fn kmain_thread() {
+    smp::start_aps();
     #[cfg(feature = "ktest")]
     ktest::run(boot::cmdline());
     #[cfg(not(feature = "ktest"))]

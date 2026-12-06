@@ -1,23 +1,35 @@
 //! The kernel panic handler.
 //!
 //! A panic stops the machine: the handler disables interrupts first, so the timer can no longer
-//! preempt the panicking thread and nothing else (user threads included) runs on a broken
-//! kernel. (SMP, phase 5, must also stop the other CPUs.)
+//! preempt the panicking thread, then stops every other core (`smp::stop_other_cores`, with an
+//! NMI), so nothing else (user threads included) runs on a broken kernel and the report comes
+//! out whole. Only then does it print. A panic on a second core meanwhile halts that core: the
+//! first panic is the one reported.
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use x86_64::instructions::interrupts;
 
-use crate::arch::x86_64::serial::serial_println;
+use crate::arch::x86_64::serial::{self, serial_println};
+use crate::arch::x86_64::{cpu, smp};
 
-/// Set by the first panic; a panic while it is handled is reported and stops at once.
-static PANICKING: AtomicBool = AtomicBool::new(false);
+/// No core is panicking.
+const NONE: u32 = u32::MAX;
+
+/// The local APIC id of the core that panicked first ([`NONE`] before). By APIC id, which
+/// CPUID gives on any core at any time, even before its per-CPU data exists.
+static PANICKING: AtomicU32 = AtomicU32::new(NONE);
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     interrupts::disable();
-    if PANICKING.swap(true, Ordering::SeqCst) {
+    let me = cpu::cpuid_apic_id();
+    if let Err(first) = PANICKING.compare_exchange(NONE, me, Ordering::SeqCst, Ordering::SeqCst) {
+        if first != me {
+            // Another core panicked first: it reports, and stops this one.
+            smp::halt_here();
+        }
         // Printing the message may be what panicked: print nothing of it. The newline ends any
         // partly printed first message.
         serial_println!("\nPANIC (nested)");
@@ -26,10 +38,18 @@ fn panic(info: &PanicInfo) -> ! {
         #[cfg(not(feature = "ktest"))]
         halt();
     }
+    let (stopped, running) = smp::stop_other_cores();
+    if stopped | running != 0 {
+        // A stopped core may have been in the middle of a line: start a fresh one.
+        serial::write_bytes(b"\n");
+    }
     serial_println!("PANIC: {info}");
+    if running != 0 {
+        serial_println!("panic: cores {} did not stop", smp::display_cores(running));
+    }
     crate::klog::panic_print(format_args!("PANIC: {info}"));
     #[cfg(feature = "ktest")]
-    crate::ktest::on_panic(info);
+    crate::ktest::on_panic(info, running == 0);
     #[cfg(not(feature = "ktest"))]
     halt();
 }

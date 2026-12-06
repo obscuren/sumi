@@ -6,6 +6,7 @@ pub mod idt;
 pub mod percpu;
 pub mod pit;
 pub mod serial;
+pub mod smp;
 pub mod syscall;
 pub mod trap;
 
@@ -34,7 +35,9 @@ fn enable_smep_smap() -> (bool, bool) {
 }
 
 /// Whether SMAP is on for the running core, i.e. user memory accesses must be wrapped in
-/// `stac`/`clac`. (Cores are expected to agree; `cpu::init_core` logs one that does not.)
+/// `stac`/`clac`. Every core that runs threads agrees with core 0 (`cpu::init_core` leaves out
+/// a core that does not), so the answer holds even if the thread moves to another core right
+/// after reading it.
 pub fn smap_enabled() -> bool {
     percpu::current().smap()
 }
