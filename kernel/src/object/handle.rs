@@ -140,6 +140,12 @@ impl HandleTable {
         Ok((object.clone(), *rights))
     }
 
+    /// Whether `h` names an object (its slot is in use at `h`'s generation). A handle value
+    /// is never reissued, so while this holds, `h` names the object it was issued for.
+    pub fn names(&self, h: Handle) -> bool {
+        self.slot(h).is_ok()
+    }
+
     /// Closes `h`; returns what it held.
     pub fn remove(&mut self, h: Handle) -> Result<(Object, u32), Error> {
         self.slot(h)?;

@@ -229,23 +229,21 @@ impl End {
 
     /// The signals this end asserts now (see the module docs).
     pub fn signals(&self) -> u32 {
-        let state = self.core.state.lock();
-        let peer = self.peer();
-        let mut signals = 0;
-        if !state.queues[self.side].is_empty() {
-            signals |= SIG_READABLE;
-        }
-        if !state.open[peer] {
-            signals |= SIG_PEER_CLOSED;
-        } else if state.queues[peer].len() < CHANNEL_QUEUE_MAX {
-            signals |= SIG_WRITABLE;
-        }
-        signals
+        signals(&self.core.state.lock(), self.side)
     }
 
     /// The threads waiting on this end.
     pub fn waiters(&self) -> &WaiterList {
         &self.core.waiters[self.side]
+    }
+
+    /// What a wait-set waiter holds of this end while it waits: its signals and waiter list,
+    /// without keeping the end open.
+    pub fn watch(&self) -> EndWatch {
+        EndWatch {
+            core: self.core.clone(),
+            side: self.side,
+        }
     }
 
     /// Queues `message` in the peer's inbound queue, moving the `handles` from `table` (the
@@ -378,7 +376,9 @@ impl End {
     }
 
     /// Marks this end closed and takes its inbound queue: once it is closed, nobody can read
-    /// it. What it wrote stays with its peer, whose waiters are woken (peer closed).
+    /// it. What it wrote stays with its peer, whose waiters are woken (peer closed). Its own
+    /// waiters are woken too: only wait-set waiters, which watch it without holding it, can
+    /// be on its list now, and they drop it.
     fn close(&self) -> LinkedList<Message> {
         let mut state = self.core.state.lock();
         let was_open = core::mem::replace(&mut state.open[self.side], false);
@@ -387,6 +387,7 @@ impl End {
         drop(state);
         if was_open {
             self.core.waiters[self.peer()].wake_all();
+            self.core.waiters[self.side].wake_all();
         }
         queue
     }
@@ -395,6 +396,43 @@ impl End {
 impl Drop for End {
     fn drop(&mut self) {
         teardown(self.close());
+    }
+}
+
+/// The signals end `side` asserts, from its channel's state.
+fn signals(state: &State, side: usize) -> u32 {
+    let peer = 1 - side;
+    let mut signals = 0;
+    if !state.queues[side].is_empty() {
+        signals |= SIG_READABLE;
+    }
+    if !state.open[peer] {
+        signals |= SIG_PEER_CLOSED;
+    } else if state.queues[peer].len() < CHANNEL_QUEUE_MAX {
+        signals |= SIG_WRITABLE;
+    }
+    signals
+}
+
+/// A channel end as a wait-set waiter sees it for the length of a wait ([`End::watch`]): it
+/// keeps the channel's shared state, and so the end's waiter list, alive, but not the end,
+/// which still closes when its last holder lets go. The state is charged to the channel's
+/// creator for as long as it lives.
+pub struct EndWatch {
+    core: Arc<Core>,
+    side: usize,
+}
+
+impl EndWatch {
+    /// The signals the end asserts, or `None` once it is closed.
+    pub fn signals(&self) -> Option<u32> {
+        let state = self.core.state.lock();
+        state.open[self.side].then(|| signals(&state, self.side))
+    }
+
+    /// The threads waiting on the end.
+    pub fn waiters(&self) -> &WaiterList {
+        &self.core.waiters[self.side]
     }
 }
 

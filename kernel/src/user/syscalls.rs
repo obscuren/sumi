@@ -305,17 +305,21 @@ fn waitset_create() -> Result<u64, Error> {
 }
 
 /// `waitset_add(ws, h, signals, key)`: adds an entry for the object of `h` to the wait set
-/// `ws` (see [`WaitSet::add`]). Both need `WAIT`; `ws` is checked first. Returns 0.
+/// `ws` (see [`WaitSet::add`]), reported only while `h` names that object in the caller's
+/// table. Both need `WAIT`; `ws` is checked first. Returns 0.
 fn waitset_add(ws: u64, h: u64, signals: u64, key: u64) -> Result<u64, Error> {
     let ws = handle_arg(ws)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
-    let (set, object) = {
+    let h = handle_arg(h)?;
+    let set = {
         let table = process.handles.lock();
+        // Clones; the table keeps both objects, so dropping them here tears nothing down.
         let set = wait_set(&table, ws, rights::WAIT)?;
-        // Clones; the table keeps both, so dropping them on an error tears nothing down.
-        (set, waitable(&table, handle_arg(h)?, rights::WAIT)?)
+        waitable(&table, h, rights::WAIT)?;
+        set
     };
-    set.add(&object, signals_arg(signals)?, key)?;
+    // The entry names the object through `h` in this process's table (ruling R17).
+    set.add(&process, h, signals_arg(signals)?, key)?;
     Ok(0)
 }
 

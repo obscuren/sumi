@@ -79,9 +79,11 @@ pub const SYS_WAITSET_CREATE: u64 = 10;
 /// the object of `h` asserts any of `signals`; `waitset_wait` reports it by `key`. Both
 /// handles need [`rights::WAIT`]. Returns 0.
 ///
-/// An entry does not keep its object alive: once the object is destroyed (its last handle
-/// closed), the entry leaves the set by itself. Each entry is charged to the job of the
-/// process that created the set.
+/// The entry follows the handle, not the object: it is reported only while `h` still names
+/// the object in the caller's handle table. Once `h` is closed or transferred, the entry is
+/// dead, is never reported, and leaves the set by itself. It does not keep its object alive,
+/// not even while a thread waits on the set. Each entry is charged to the job of the process
+/// that created the set.
 ///
 /// Errors: for `ws` `BadHandle`, `WrongType` or `AccessDenied`; then the same for `h`
 /// (`WrongType` for an object without signals, a wait set included); `Invalid` if `signals`

@@ -56,11 +56,13 @@ pub fn next_pid() -> u64 {
     NEXT_PID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The allocation of a `Process` in its `Arc`: what a `Weak<Process>` keeps allocated once
+/// the process is gone.
+pub const PROCESS_ARC_BYTES: u64 = (size_of::<Process>() + 2 * size_of::<usize>()) as u64;
+
 /// Kernel heap a process takes besides its handle table: the `Process` in its `Arc`, its entry
 /// in its job's list, and its (single) thread.
-const PROCESS_BYTES: u64 = (size_of::<Process>() + 2 * size_of::<usize>()) as u64
-    + PID_ENTRY_BYTES
-    + sched::USER_THREAD_BYTES;
+const PROCESS_BYTES: u64 = PROCESS_ARC_BYTES + PID_ENTRY_BYTES + sched::USER_THREAD_BYTES;
 
 /// A user process: an address space, a handle table and a name, in a job. Its threads each
 /// hold an `Arc` to it, dropped only when the thread is reaped (after it has exited and been
