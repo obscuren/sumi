@@ -47,3 +47,38 @@ pub fn enable_smep_smap() {
 pub fn smap_enabled() -> bool {
     SMAP.load(Ordering::Relaxed)
 }
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use x86_64::VirtAddr;
+    use x86_64::instructions::interrupts;
+    use x86_64::structures::paging::PageTableFlags;
+
+    use crate::boot;
+    use crate::ktest::ktest;
+    use crate::mm::pmm;
+    use crate::mm::vmm::{self, AddressSpace};
+
+    ktest!(should_panic(expected = "error code 0x11, cr2 0x400000") smep_blocks_kernel_exec_of_user_page, {
+        let mut space = AddressSpace::new_user().expect("a PML4 frame");
+        let frame = pmm::alloc_frame().expect("a frame");
+        // SAFETY: the frame was just allocated; the HHDM maps it.
+        unsafe { ((boot::hhdm_offset() + frame.as_u64()) as *mut u8).write_volatile(0xc3) }; // ret
+        let va = VirtAddr::new(0x40_0000);
+        let user_exec = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        space.map(va, frame, user_exec).expect("map");
+        // No preemption while the user address space is active (see the SMAP test in
+        // `user::usercopy`).
+        interrupts::disable();
+        space.activate();
+        // SAFETY: `va` is mapped executable and holds a `ret`, a valid function body.
+        let f = unsafe { core::mem::transmute::<*const (), extern "C" fn()>(va.as_ptr()) };
+        // With SMEP this supervisor instruction fetch from a user page faults: error code 0x11
+        // (present, instruction fetch, supervisor).
+        f();
+        // Without SMEP the call returns; restore the kernel address space and return, so the
+        // test fails as "did not panic".
+        vmm::kernel().lock().activate();
+        interrupts::enable();
+    });
+}

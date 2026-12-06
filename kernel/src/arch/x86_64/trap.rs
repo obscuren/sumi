@@ -336,7 +336,7 @@ mod tests {
         }
     });
 
-    ktest!(should_panic double_fault_on_ist, {
+    ktest!(should_panic(expected = "#DF double fault") double_fault_on_ist, {
         // With RSP pointing at unmapped memory, the push faults (#PF) and delivering that #PF
         // faults again on the same stack: #DF. Its gate switches to IST1, so the handler runs
         // and panics ("double fault") instead of the CPU triple-faulting.
@@ -344,7 +344,7 @@ mod tests {
         unsafe { core::arch::asm!("mov rsp, 0x10000", "push rax", options(noreturn)) };
     });
 
-    ktest!(should_panic page_fault_panics, {
+    ktest!(should_panic(expected = "error code 0x0, cr2 0xdead0000") page_fault_panics, {
         // The lower half is unmapped (Limine maps only the HHDM and the kernel in the upper half).
         // SAFETY: deliberately faults; the #PF handler panics and never returns here.
         unsafe { core::ptr::read_volatile(0xdead_0000 as *const u64) };

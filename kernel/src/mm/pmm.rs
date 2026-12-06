@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(free_frames(), before);
     });
 
-    ktest!(should_panic pmm_double_free_panics, {
+    ktest!(should_panic(expected = "frame is not allocated (double free?)") pmm_double_free_panics, {
         let f = alloc_frame().expect("a frame");
         free_frame(f);
         free_frame(f);

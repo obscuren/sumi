@@ -173,7 +173,6 @@ static TSC_FREQUENCY: Request<TscResponse> = Request::new([0x10f2ee1d87d195e4, 0
 static REQUESTS_END: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];
 
 /// Offset of the higher-half direct map, as reported by the bootloader.
-#[allow(dead_code)]
 pub fn hhdm_offset() -> u64 {
     HHDM.response()
         .expect("Limine HHDM response missing")
@@ -181,7 +180,6 @@ pub fn hhdm_offset() -> u64 {
 }
 
 /// First framebuffer handed over by the bootloader, if any.
-#[allow(dead_code)]
 pub fn framebuffer() -> Option<&'static Framebuffer> {
     let r = FRAMEBUFFER.response()?;
     if r.count == 0 {
@@ -192,7 +190,6 @@ pub fn framebuffer() -> Option<&'static Framebuffer> {
 }
 
 /// The physical memory map.
-#[allow(dead_code)]
 pub fn memory_map() -> &'static [&'static Entry] {
     let r = MEMMAP.response().expect("Limine memmap response missing");
     // SAFETY: the response holds `count` valid entry pointers; `&Entry` has pointer layout.
@@ -200,7 +197,7 @@ pub fn memory_map() -> &'static [&'static Entry] {
 }
 
 /// The kernel command line from `limine.conf` (empty if absent).
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))]
 pub fn cmdline() -> &'static str {
     match CMDLINE.response() {
         // SAFETY: Limine provides a NUL-terminated string.
@@ -212,7 +209,6 @@ pub fn cmdline() -> &'static str {
 }
 
 /// TSC frequency in Hz, if the bootloader could determine it.
-#[allow(dead_code)]
 pub fn tsc_frequency() -> Option<u64> {
     TSC_FREQUENCY.response().map(|r| r.frequency)
 }

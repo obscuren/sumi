@@ -67,7 +67,11 @@ pub fn build(root: &Path, cmdline: &str, ktest: bool) -> Result<(), String> {
 
     let sumi = root.join("target/sumi");
     let esp = sumi.join("esp");
-    let _ = fs::remove_dir_all(&esp);
+    match fs::remove_dir_all(&esp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot remove {}: {e}", esp.display())),
+    }
     let io = |e: std::io::Error| e.to_string();
     fs::create_dir_all(esp.join("EFI/BOOT")).map_err(io)?;
     fs::create_dir_all(esp.join("boot/limine")).map_err(io)?;
