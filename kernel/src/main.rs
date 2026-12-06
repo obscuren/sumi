@@ -14,7 +14,7 @@ mod qemu;
 mod sync;
 mod time;
 
-use arch::x86_64::{gdt, idt, serial};
+use arch::x86_64::{apic, gdt, idt, serial};
 use klog::kinfo;
 
 /// Kernel entry point, called by Limine on the bootstrap CPU.
@@ -45,12 +45,16 @@ pub extern "C" fn kmain() -> ! {
     mm::pmm::init();
     mm::vmm::init();
     mm::heap::init();
+    apic::init();
+    x86_64::instructions::interrupts::enable();
+    kinfo!(tag: "apic", "timer {} Hz", apic::TIMER_HZ);
     #[cfg(feature = "ktest")]
     ktest::run(boot::cmdline());
     #[cfg(not(feature = "ktest"))]
     halt_forever()
 }
 
+/// Idles with interrupts enabled; the timer wakes the CPU every tick.
 #[cfg(not(feature = "ktest"))]
 fn halt_forever() -> ! {
     loop {

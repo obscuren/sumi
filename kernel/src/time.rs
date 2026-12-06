@@ -1,8 +1,12 @@
 //! Monotonic time since boot, based on the TSC.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 const NANOS_PER_SEC: u128 = 1_000_000_000;
+
+static TICKS: AtomicU64 = AtomicU64::new(0);
+/// The tick hook as a `fn()` address; 0 = none.
+static TICK_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
@@ -38,6 +42,33 @@ pub fn nanos_since_boot() -> u64 {
     (ticks as u128 * NANOS_PER_SEC / hz as u128) as u64
 }
 
+/// Timer interrupts since the APIC timer started.
+pub fn ticks() -> u64 {
+    TICKS.load(Ordering::Relaxed)
+}
+
+/// Installs the (single) hook run on every timer tick, in interrupt context after EOI.
+/// Replaces any earlier hook.
+#[allow(dead_code)] // first used by the scheduler (Task 10)
+pub fn on_tick(f: fn()) {
+    TICK_HOOK.store(f as usize, Ordering::Release);
+}
+
+/// Called by the timer interrupt handler: counts the tick.
+pub(crate) fn count_tick() {
+    TICKS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Called by the timer interrupt handler after EOI: runs the hook, if any.
+pub(crate) fn run_tick_hook() {
+    let addr = TICK_HOOK.load(Ordering::Acquire);
+    if addr != 0 {
+        // SAFETY: the only non-zero values stored are `fn()` pointers (see `on_tick`).
+        let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(addr) };
+        f();
+    }
+}
+
 #[cfg(feature = "ktest")]
 mod tests {
     use super::*;
@@ -57,5 +88,21 @@ mod tests {
             assert!(diff * 10 <= l, "PIT estimate {pit} Hz vs Limine {l} Hz");
         }
         assert!(pit > 0);
+    });
+
+    ktest!(timer_ticks, {
+        use x86_64::instructions::interrupts;
+        let was_enabled = interrupts::are_enabled();
+        interrupts::enable();
+        let t0 = ticks();
+        let start = nanos_since_boot();
+        while nanos_since_boot() - start < 100_000_000 {
+            core::hint::spin_loop();
+        }
+        let n = ticks() - t0;
+        if !was_enabled {
+            interrupts::disable();
+        }
+        assert!(n >= 5, "only {n} timer ticks in 100 ms");
     });
 }

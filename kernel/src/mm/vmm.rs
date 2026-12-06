@@ -240,7 +240,6 @@ impl AddressSpace {
 
 /// Maps `len` bytes of device memory at `phys` uncached and returns the matching virtual
 /// address. Unaligned `phys`/`len` map the whole covering pages.
-#[allow(dead_code)] // first used by the Local APIC (Task 9)
 pub fn map_mmio(phys: PhysAddr, len: usize) -> VirtAddr {
     assert!(len > 0, "vmm: empty MMIO mapping");
     let start = phys.align_down(PAGE_SIZE);

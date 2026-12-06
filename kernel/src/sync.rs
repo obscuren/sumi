@@ -96,4 +96,25 @@ mod tests {
         assert_eq!(interrupts::are_enabled(), before);
         assert_eq!(*lock.lock(), 6);
     });
+
+    ktest!(irq_lock_restores_enabled_state, {
+        use x86_64::instructions::interrupts;
+        let was_enabled = interrupts::are_enabled();
+        interrupts::enable();
+        let lock = IrqSpinLock::new(0u32);
+        {
+            let _g = lock.lock();
+            assert!(
+                !interrupts::are_enabled(),
+                "interrupts must be off while held"
+            );
+        }
+        assert!(
+            interrupts::are_enabled(),
+            "interrupts must be re-enabled after drop"
+        );
+        if !was_enabled {
+            interrupts::disable();
+        }
+    });
 }

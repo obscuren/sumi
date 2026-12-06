@@ -1,7 +1,10 @@
 //! Kernel heap: a fixed, eagerly mapped region behind `linked_list_allocator`.
 
+use core::alloc::{GlobalAlloc, Layout};
+
 use linked_list_allocator::LockedHeap;
 use x86_64::VirtAddr;
+use x86_64::instructions::interrupts;
 use x86_64::structures::paging::PageTableFlags;
 
 use crate::klog::kinfo;
@@ -10,11 +13,30 @@ use crate::mm::{pmm, vmm};
 pub const HEAP_START: u64 = 0xFFFF_E000_0000_0000;
 pub const HEAP_SIZE: u64 = 16 << 20;
 
-// `LockedHeap`'s spin lock does not disable interrupts. That is fine while interrupts are off
-// (until Task 9); once interrupt handlers may allocate, this must become IRQ-safe
-// (revisited in Tasks 9/10).
+/// `LockedHeap`'s spin lock does not disable interrupts, so an interrupt handler allocating
+/// while the interrupted code holds the heap lock would deadlock. This wrapper runs every
+/// operation with interrupts disabled (the previous IF state is restored afterwards).
+struct IrqSafeHeap(LockedHeap);
+
+// SAFETY: every method delegates to `LockedHeap`, which upholds the `GlobalAlloc` contract;
+// disabling interrupts around the call only adds mutual exclusion against handlers.
+unsafe impl GlobalAlloc for IrqSafeHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded under the caller's `GlobalAlloc::alloc` contract.
+        interrupts::without_interrupts(|| unsafe { self.0.alloc(layout) })
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forwarded under the caller's `GlobalAlloc::dealloc` contract.
+        interrupts::without_interrupts(|| unsafe { self.0.dealloc(ptr, layout) })
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: forwarded under the caller's `GlobalAlloc::realloc` contract.
+        interrupts::without_interrupts(|| unsafe { self.0.realloc(ptr, layout, new_size) })
+    }
+}
+
 #[global_allocator]
-static ALLOCATOR: LockedHeap = LockedHeap::empty();
+static ALLOCATOR: IrqSafeHeap = IrqSafeHeap(LockedHeap::empty());
 
 /// Maps the whole heap region and hands it to the allocator.
 pub fn init() {
@@ -30,9 +52,12 @@ pub fn init() {
     // SAFETY: the region was just mapped writable, is used by nothing else, and `init` runs
     // once, before the first allocation.
     unsafe {
-        ALLOCATOR
-            .lock()
-            .init(HEAP_START as *mut u8, HEAP_SIZE as usize)
+        interrupts::without_interrupts(|| {
+            ALLOCATOR
+                .0
+                .lock()
+                .init(HEAP_START as *mut u8, HEAP_SIZE as usize)
+        })
     };
     kinfo!(tag: "heap", "{} MiB at {:#x}", HEAP_SIZE >> 20, HEAP_START);
 }

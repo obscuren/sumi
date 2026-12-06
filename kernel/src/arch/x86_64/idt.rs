@@ -87,7 +87,6 @@ pub fn init() {
 
 /// Installs `handler` for `vector`. Panics if `vector` < 32 (exceptions are handled in
 /// `trap.rs`) or if the vector already has a handler.
-#[allow(dead_code)] // first used by the APIC timer (Task 9)
 pub fn register(vector: u8, handler: Handler) {
     assert!(
         vector >= 32,
