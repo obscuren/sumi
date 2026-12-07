@@ -730,7 +730,8 @@ pub fn yield_now() {
 
 /// Locks for the threads of one process, built on [`futex_wait`] and [`futex_wake`].
 pub mod sync {
-    use core::cell::UnsafeCell;
+    use core::cell::{Cell, UnsafeCell};
+    use core::marker::PhantomData;
     use core::ops::{Deref, DerefMut};
     use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -759,9 +760,36 @@ pub mod sync {
     unsafe impl<T: Send> Sync for Mutex<T> {}
 
     /// Access to a [`Mutex`]'s value while it is held; unlocks when dropped.
+    ///
+    /// It is `Sync` only if `T` is (and `Send` if `T` is): a shared guard hands out `&T`
+    /// through `Deref`, so sharing it between threads shares the value itself. The
+    /// `&'a Mutex<T>` alone would make it `Sync` whenever `T: Send` (`Mutex<T>` is `Sync`
+    /// then), letting two threads reach a `Cell` at once (the std bug rust-lang/rust#41622);
+    /// the marker ties both auto traits to `&'a mut T` instead. Checked at compile time
+    /// below.
     pub struct MutexGuard<'a, T> {
         mutex: &'a Mutex<T>,
+        _marker: PhantomData<&'a mut T>,
     }
+
+    /// Compile-time checks of the guard's auto traits. A type that is `Sync` gets two impls
+    /// of `AmbiguousIfSync`, so naming its `check` without picking one fails to compile;
+    /// a type that is not gets exactly one.
+    const _: () = {
+        trait AmbiguousIfSync<A> {
+            fn check() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+        fn is_sync<T: Sync>() {}
+        fn is_send<T: Send>() {}
+        // A guard over a `Cell` (`Send`, not `Sync`) is not `Sync`...
+        let _ = <MutexGuard<'static, Cell<u32>> as AmbiguousIfSync<_>>::check;
+        // ...though it is `Send`, and a guard over a `Sync` value is both.
+        let _ = is_send::<MutexGuard<'static, Cell<u32>>>;
+        let _ = is_sync::<MutexGuard<'static, u32>>;
+        let _ = is_send::<MutexGuard<'static, u32>>;
+    };
 
     impl<T> Mutex<T> {
         /// An unlocked mutex holding `value`.
@@ -782,7 +810,12 @@ pub mod sync {
                 Ordering::Acquire,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return MutexGuard { mutex: self },
+                Ok(_) => {
+                    return MutexGuard {
+                        mutex: self,
+                        _marker: PhantomData,
+                    };
+                }
                 Err(seen) => seen,
             };
             // Held: mark it contended (so its unlock wakes a waiter), taking it if it was
@@ -797,7 +830,10 @@ pub mod sync {
                 let _ = futex_wait(&self.state, CONTENDED, WAIT_FOREVER);
                 seen = self.state.swap(CONTENDED, Ordering::Acquire);
             }
-            MutexGuard { mutex: self }
+            MutexGuard {
+                mutex: self,
+                _marker: PhantomData,
+            }
         }
     }
 
