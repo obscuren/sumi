@@ -383,8 +383,8 @@ Threads in `port_wait` form a line; only the first may take a packet, and one le
 **W5. A sleeping thread's deadline survives migration.**
 The deadline node is queued at most once, in the core it slept on, and leaves that queue before the wait returns, removed from whichever core the thread now runs on.
 *Why:* a node left behind on a freed stack would corrupt the queue.
-*Where:* `insert`, `remove` kernel/src/sched/timer.rs:174, :334.
-*Checked by:* `stolen_thread_keeps_deadline`, `early_wake_unlinks_timer`. **tested**
+*Where:* `insert`, `remove_node` kernel/src/sched/timer.rs:251, :286.
+*Checked by:* `stolen_thread_keeps_deadline`, `early_wake_unlinks_timer`, `heap_random_ops_match_a_model`. **tested**
 
 **W6. A stale timer fire is harmless.**
 Every set or cancel bumps the timer's generation; a fire acts, and a notify posts, only if the generation still matches. The timer queue never keeps a closed timer alive.

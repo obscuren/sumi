@@ -2,12 +2,21 @@
 //! objects (`object::timer`).
 //!
 //! Each core has a [`TimerQueue`] in its `PerCpu`, holding the [`TimerNode`]s queued *on that
-//! core*, sorted by deadline (earliest first; equal deadlines in the order they came). The timer
-//! tick looks at the head only ([`TimerQueue::expire`]): it takes off every node whose deadline
-//! has passed, then stops. So a tick costs the same however many deadlines wait, and nothing
-//! ever walks a list of all of them. A node is inserted by walking from the tail
-//! ([`TimerQueue::insert`]), so a deadline later than every queued one (the usual case) links in
-//! one step; an earlier one walks back past the later ones (pre-flight F9).
+//! core* in a binary min-heap, ordered by deadline (earliest first; equal deadlines in the order
+//! they came). The timer tick looks at the root only ([`TimerQueue::expire`]): it takes off
+//! every node whose deadline has passed, then stops. So a tick costs the same however many
+//! deadlines wait, and nothing ever walks a list of all of them.
+//!
+//! The heap is *intrusive*: each node links to its parent and its two children, and the queue
+//! holds only the root and the count. It is a complete binary tree: position `k` (1-based) is
+//! reached from the root by the bits of `k` below its top bit (0 left, 1 right). Inserting a
+//! node ([`TimerQueue::insert`]) links it at position `len + 1` and sifts it up; removing one
+//! (`TimerQueue::remove_node`), wherever it is, moves the node at position `len` into its
+//! place and sifts that up or down. Both take O(log n) link steps, so no deadline makes
+//! another one's insert or removal walk past the rest with interrupts off. A node is moved by
+//! relinking (swapping its links with its neighbour's), never by copying, since its owner holds
+//! a pointer to it: the node pointer is a timer's O(1) place in the heap, and neither
+//! `block_on` nor the tick ever allocates or fails (an array heap would have to grow).
 //!
 //! # Thread nodes
 //!
@@ -71,8 +80,8 @@ enum Target {
 }
 
 /// One deadline in a core's [`TimerQueue`]: a waiting thread's, or a timer object's. Its
-/// `prev`, `next` and `linked` are only touched under the lock of the queue it was inserted
-/// into.
+/// `seq`, `linked`, `parent`, `left` and `right` are only touched under the lock of the queue
+/// it was inserted into.
 pub struct TimerNode {
     /// Nanoseconds since boot.
     deadline: u64,
@@ -83,10 +92,15 @@ pub struct TimerNode {
     /// owner's behalf, under that queue's lock) and read afterwards only by the owner (the
     /// waiting thread, or whoever holds the timer's lock).
     cpu: u32,
+    /// Its arrival in its queue (from [`TimerQueue::insert`]): of two equal deadlines, the
+    /// lower `seq` leaves first.
+    seq: u64,
     /// In its queue (cleared when the tick expires it or its owner takes it out).
     linked: bool,
-    prev: *mut TimerNode,
-    next: *mut TimerNode,
+    /// Its parent in the heap (null at the root), and its children (null where there is none).
+    parent: *mut TimerNode,
+    left: *mut TimerNode,
+    right: *mut TimerNode,
 }
 
 impl TimerNode {
@@ -106,9 +120,11 @@ impl TimerNode {
             target,
             generation: 0,
             cpu: 0,
+            seq: 0,
             linked: false,
-            prev: ptr::null_mut(),
-            next: ptr::null_mut(),
+            parent: ptr::null_mut(),
+            left: ptr::null_mut(),
+            right: ptr::null_mut(),
         }
     }
 }
@@ -137,14 +153,41 @@ impl Fired {
     }
 }
 
-/// A core's deadlines: an intrusive doubly linked list of [`TimerNode`]s, sorted by deadline.
-/// Lives in an `IrqSpinLock` in the core's `PerCpu`.
+/// Link steps taken by [`TimerQueue::insert`] and `TimerQueue::remove_node` on every core
+/// (ktest builds): one per link followed down to a position, and one per sift.
+#[cfg(feature = "ktest")]
+static HEAP_STEPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Counts one link step ([`HEAP_STEPS`]; nothing outside ktest builds).
+#[inline(always)]
+fn heap_step() {
+    // Relaxed: a count only a test reads, paired with no other access.
+    #[cfg(feature = "ktest")]
+    HEAP_STEPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `a` leaves before `b`: the earlier deadline, or on equal deadlines the earlier
+/// arrival.
+///
+/// # Safety
+///
+/// Both are valid, and their `deadline` and `seq` are not being written (they are linked in a
+/// queue whose lock the caller holds).
+unsafe fn less(a: *const TimerNode, b: *const TimerNode) -> bool {
+    // SAFETY: the caller's guarantees.
+    unsafe { ((*a).deadline, (*a).seq) < ((*b).deadline, (*b).seq) }
+}
+
+/// A core's deadlines: an intrusive binary min-heap of [`TimerNode`]s, by deadline then
+/// arrival (see the module docs). Lives in an `IrqSpinLock` in the core's `PerCpu`.
 pub struct TimerQueue {
     /// The core this queue belongs to (recorded in every node inserted).
     cpu: u32,
-    head: *mut TimerNode,
-    tail: *mut TimerNode,
+    /// The earliest node (null when empty).
+    root: *mut TimerNode,
     len: usize,
+    /// The `seq` the next node inserted gets.
+    next_seq: u64,
 }
 
 // SAFETY: the raw pointers are nodes that their owners keep valid and in place while they are
@@ -157,14 +200,48 @@ impl TimerQueue {
     pub const fn new(cpu: u32) -> TimerQueue {
         TimerQueue {
             cpu,
-            head: ptr::null_mut(),
-            tail: ptr::null_mut(),
+            root: ptr::null_mut(),
             len: 0,
+            next_seq: 0,
         }
     }
 
-    /// Links `node` in deadline order, after any node with the same deadline, walking from the
-    /// tail, and records this queue's core in it.
+    /// The earliest deadline queued, if any.
+    #[cfg_attr(
+        not(feature = "ktest"),
+        expect(
+            dead_code,
+            reason = "the tick reads it once expiry is deferred (Task 3)"
+        )
+    )]
+    pub fn peek_deadline(&self) -> Option<u64> {
+        // SAFETY: the root is linked here, so valid under our lock.
+        (!self.root.is_null()).then(|| unsafe { (*self.root).deadline })
+    }
+
+    /// The node at position `k` (1-based, at most `len`): from the root, the bits of `k` below
+    /// its top bit, highest first, pick the left (0) or right (1) child. One link step per
+    /// level.
+    fn at(&self, k: usize) -> *mut TimerNode {
+        debug_assert!(k >= 1 && k <= self.len);
+        let mut node = self.root;
+        for bit in (0..k.ilog2()).rev() {
+            heap_step();
+            // SAFETY: positions up to `len` all hold a node (the tree is complete), and every
+            // node on the way to one is linked here, so valid under our lock.
+            node = unsafe {
+                if (k >> bit) & 1 == 0 {
+                    (*node).left
+                } else {
+                    (*node).right
+                }
+            };
+        }
+        node
+    }
+
+    /// Links `node` in at position `len + 1`, sifts it up into deadline-then-arrival order,
+    /// and records this queue's core in it. O(log n) link steps.
     ///
     /// # Safety
     ///
@@ -173,78 +250,204 @@ impl TimerQueue {
     /// until then too.
     pub unsafe fn insert(&mut self, node: *mut TimerNode) {
         // SAFETY: `node` is valid and not linked (the caller's contract), so nothing else
-        // touches it; every node reached from `tail` is linked here, valid under our lock.
+        // touches it; every node reached from the root is linked here, valid under our lock.
         unsafe {
             assert!(!(*node).linked, "timer: a node queued twice");
-            let deadline = (*node).deadline;
-            let mut prev = self.tail;
-            while !prev.is_null() && (*prev).deadline > deadline {
-                prev = (*prev).prev;
-            }
-            let next = if prev.is_null() {
-                self.head
-            } else {
-                (*prev).next
-            };
             (*node).cpu = self.cpu;
             (*node).linked = true;
-            (*node).prev = prev;
-            (*node).next = next;
-            if prev.is_null() {
-                self.head = node;
+            (*node).seq = self.next_seq;
+            self.next_seq += 1;
+            (*node).left = ptr::null_mut();
+            (*node).right = ptr::null_mut();
+            let k = self.len + 1;
+            if k == 1 {
+                (*node).parent = ptr::null_mut();
+                self.root = node;
             } else {
-                (*prev).next = node;
+                let parent = self.at(k / 2);
+                (*node).parent = parent;
+                if k.is_multiple_of(2) {
+                    (*parent).left = node;
+                } else {
+                    (*parent).right = node;
+                }
             }
-            if next.is_null() {
-                self.tail = node;
-            } else {
-                (*next).prev = node;
-            }
+            self.len = k;
+            self.sift_up(node);
         }
-        self.len += 1;
     }
 
-    /// Unlinks `node`, which is linked in this queue.
+    /// Takes `node` out of this queue, wherever it is in the heap: the node at position `len`
+    /// takes its place and sifts up or down. O(log n) link steps.
     ///
     /// # Safety
     ///
     /// `node` is linked here (so valid, under our lock).
-    unsafe fn unlink(&mut self, node: *mut TimerNode) {
-        // SAFETY: `node` and its neighbours are linked here: valid under our lock.
+    unsafe fn remove_node(&mut self, node: *mut TimerNode) {
+        // SAFETY: `node` and every node reached from the root are linked here: valid under
+        // our lock.
         unsafe {
-            let (prev, next) = ((*node).prev, (*node).next);
-            if prev.is_null() {
-                self.head = next;
+            let last = self.at(self.len);
+            // Detach the last position (possibly `node` itself, or one of its children).
+            let up = (*last).parent;
+            if up.is_null() {
+                self.root = ptr::null_mut();
+            } else if ptr::eq((*up).left, last) {
+                (*up).left = ptr::null_mut();
             } else {
-                (*prev).next = next;
+                (*up).right = ptr::null_mut();
             }
-            if next.is_null() {
-                self.tail = prev;
-            } else {
-                (*next).prev = prev;
+            self.len -= 1;
+            if !ptr::eq(last, node) {
+                // `last` takes `node`'s links, read after the detaching above so that it never
+                // becomes its own child.
+                let (parent, left, right) = ((*node).parent, (*node).left, (*node).right);
+                (*last).parent = parent;
+                (*last).left = left;
+                (*last).right = right;
+                self.replace_child(parent, node, last);
+                if !left.is_null() {
+                    (*left).parent = last;
+                }
+                if !right.is_null() {
+                    (*right).parent = last;
+                }
+                if !parent.is_null() && less(last, parent) {
+                    self.sift_up(last);
+                } else {
+                    self.sift_down(last);
+                }
             }
             (*node).linked = false;
-            (*node).prev = ptr::null_mut();
-            (*node).next = ptr::null_mut();
+            (*node).parent = ptr::null_mut();
+            (*node).left = ptr::null_mut();
+            (*node).right = ptr::null_mut();
         }
-        self.len -= 1;
     }
 
-    /// Takes nodes whose deadline is at or before `now` off the head of the queue: calls `f`
+    /// Points `parent`'s link to `old` (or the root, if `parent` is null) at `new` instead.
+    ///
+    /// # Safety
+    ///
+    /// `parent` is null or linked here, and is `old`'s parent.
+    unsafe fn replace_child(
+        &mut self,
+        parent: *mut TimerNode,
+        old: *mut TimerNode,
+        new: *mut TimerNode,
+    ) {
+        if parent.is_null() {
+            self.root = new;
+            return;
+        }
+        // SAFETY: linked here (the caller's contract), so valid under our lock.
+        unsafe {
+            if ptr::eq((*parent).left, old) {
+                (*parent).left = new;
+            } else {
+                (*parent).right = new;
+            }
+        }
+    }
+
+    /// Swaps `node` with its parent by relinking the two and their neighbours: `node` takes
+    /// its parent's place, and the parent `node`'s. One link step.
+    ///
+    /// # Safety
+    ///
+    /// `node` is linked here and has a parent.
+    unsafe fn swap_with_parent(&mut self, node: *mut TimerNode) {
+        heap_step();
+        // SAFETY: `node`, its parent, grandparent, children and sibling are all null or
+        // linked here, so valid under our lock.
+        unsafe {
+            let parent = (*node).parent;
+            let (left, right) = ((*node).left, (*node).right);
+            let grand = (*parent).parent;
+            self.replace_child(grand, parent, node);
+            (*node).parent = grand;
+            if ptr::eq((*parent).left, node) {
+                let sibling = (*parent).right;
+                (*node).left = parent;
+                (*node).right = sibling;
+                if !sibling.is_null() {
+                    (*sibling).parent = node;
+                }
+            } else {
+                let sibling = (*parent).left;
+                (*node).left = sibling;
+                (*node).right = parent;
+                // A right child always has a left sibling (the tree is complete).
+                (*sibling).parent = node;
+            }
+            (*parent).parent = node;
+            (*parent).left = left;
+            (*parent).right = right;
+            if !left.is_null() {
+                (*left).parent = parent;
+            }
+            if !right.is_null() {
+                (*right).parent = parent;
+            }
+        }
+    }
+
+    /// Moves `node` up while it leaves before its parent.
+    ///
+    /// # Safety
+    ///
+    /// `node` is linked here.
+    unsafe fn sift_up(&mut self, node: *mut TimerNode) {
+        // SAFETY: `node` and its parents are linked here, so valid under our lock.
+        unsafe {
+            while !(*node).parent.is_null() && less(node, (*node).parent) {
+                self.swap_with_parent(node);
+            }
+        }
+    }
+
+    /// Moves `node` down while a child leaves before it, swapping it with the earlier child.
+    ///
+    /// # Safety
+    ///
+    /// `node` is linked here.
+    unsafe fn sift_down(&mut self, node: *mut TimerNode) {
+        // SAFETY: `node` and its children are linked here, so valid under our lock.
+        unsafe {
+            loop {
+                let (left, right) = ((*node).left, (*node).right);
+                // The tree is complete: no left child, no children.
+                if left.is_null() {
+                    break;
+                }
+                let child = if !right.is_null() && less(right, left) {
+                    right
+                } else {
+                    left
+                };
+                if !less(child, node) {
+                    break;
+                }
+                self.swap_with_parent(child);
+            }
+        }
+    }
+
+    /// Takes nodes whose deadline is at or before `now` off the root of the heap: calls `f`
     /// with each thread's, still holding the queue's lock (so the thread cannot leave its wait
     /// meanwhile), and stops at the first timer object's, which it returns to be delivered
-    /// once the lock is released ([`Fired::deliver`]). `None` once the head's deadline is still
+    /// once the lock is released ([`Fired::deliver`]). `None` once the root's deadline is still
     /// to come (or the queue is empty). For the timer tick: interrupts are off, and `f` must not
     /// allocate or block. Neither does this (copying a `Weak` only counts).
     pub fn expire(&mut self, now: u64, mut f: impl FnMut(&Thread)) -> Option<Fired> {
-        while !self.head.is_null() {
-            let node = self.head;
-            // SAFETY: the head is linked here, so valid under our lock.
+        while !self.root.is_null() {
+            let node = self.root;
+            // SAFETY: the root is linked here, so valid under our lock.
             if unsafe { (*node).deadline } > now {
                 break;
             }
             // SAFETY: as above.
-            unsafe { self.unlink(node) };
+            unsafe { self.remove_node(node) };
             // SAFETY: as above: unlinked just now, under our lock, so still valid.
             match unsafe { &(*node).target } {
                 // SAFETY: its thread is alive: it is still inside `block_on`, which it cannot
@@ -266,21 +469,14 @@ impl TimerQueue {
     /// Whether no node is queued.
     #[cfg(feature = "ktest")]
     pub fn is_empty(&self) -> bool {
-        self.head.is_null()
+        self.root.is_null()
     }
 
-    /// Whether `node` is queued here (ktest builds).
+    /// Whether `node` is queued here (ktest builds): looks at every position, so it never
+    /// follows `node`'s own links, which another queue's lock may guard.
     #[cfg(feature = "ktest")]
     pub fn contains(&self, node: *const TimerNode) -> bool {
-        let mut at = self.head;
-        while !at.is_null() {
-            if ptr::eq(at, node) {
-                return true;
-            }
-            // SAFETY: linked here, so valid under our lock.
-            at = unsafe { (*at).next };
-        }
-        false
+        (1..=self.len).any(|k| ptr::eq(self.at(k), node))
     }
 }
 
@@ -319,7 +515,7 @@ unsafe fn take_out(node: *mut TimerNode) {
     // SAFETY: `linked` is only written under this lock, which we hold.
     if unsafe { (*node).linked } {
         // SAFETY: it is linked in this queue (it records it) and valid (the caller's contract).
-        unsafe { queue.unlink(node) };
+        unsafe { queue.remove_node(node) };
     }
 }
 
@@ -404,26 +600,28 @@ pub unsafe fn take_as_tick(node: *mut TimerNode) -> Option<Fired> {
         if !(*node).linked {
             return None;
         }
-        queue.unlink(node);
+        queue.remove_node(node);
         Some(fired(node))
     }
 }
 
 #[cfg(feature = "ktest")]
 mod tests {
+    use alloc::sync::{Arc, Weak};
     use alloc::vec::Vec;
+    use core::ptr;
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     use x86_64::instructions::interrupts;
 
-    use super::{TimerNode, TimerQueue};
+    use super::{HEAP_STEPS, TimerNode, TimerQueue, less};
     use crate::arch::x86_64::percpu;
     use crate::klog::kinfo;
     use crate::ktest::ktest;
     use crate::object::wait::WaiterList;
     use crate::sched::{
-        ExitStatus, ThreadId, ThreadState, Wake, block_on, exit, join, occupy_other_cores, sleep,
-        spawn_kernel, spawn_kernel_on, this_core, thread_state, tick, yield_now,
+        ExitStatus, Thread, ThreadId, ThreadState, Wake, block_on, exit, join, occupy_other_cores,
+        sleep, spawn_kernel, spawn_kernel_on, this_core, thread_state, tick, yield_now,
     };
     use crate::time;
 
@@ -599,20 +797,25 @@ mod tests {
     }
 
     ktest!(insert_keeps_deadline_order, {
-        // Deadlines later, earlier, equal and in between, inserted from the tail: the queue
-        // stays sorted, equal deadlines in the order they came, and both directions agree.
+        // Deadlines later, earlier, equal and in between: the heap keeps its shape and order,
+        // and the nodes leave by deadline, equal deadlines in the order they came.
         let deadlines = [50, 60, 60, 10, 70, 60, 5, 5, 65, 100, 1, 60];
         let mut nodes: Vec<TimerNode> = deadlines
             .iter()
-            .map(|_| TimerNode::for_timer(alloc::sync::Weak::new()))
+            .map(|_| TimerNode::for_timer(Weak::new()))
             .collect();
+        let base = nodes.as_mut_ptr();
         let mut queue = TimerQueue::new(99);
-        for (i, (node, &d)) in nodes.iter_mut().zip(&deadlines).enumerate() {
-            node.deadline = d;
-            node.generation = i as u64;
+        for (i, &d) in deadlines.iter().enumerate() {
             // SAFETY: new and not linked; `nodes` is not touched again until the queue is
-            // emptied below, and never reallocated.
-            unsafe { queue.insert(node) };
+            // emptied below, and never reallocated, so `base` stays valid.
+            unsafe {
+                let node = base.add(i);
+                (*node).deadline = d;
+                (*node).generation = i as u64;
+                queue.insert(node);
+            }
+            check_heap(&queue);
         }
         assert_eq!(queue.len(), deadlines.len());
         let mut sorted: Vec<(u64, u64)> = deadlines
@@ -621,22 +824,11 @@ mod tests {
             .map(|(i, &d)| (d, i as u64))
             .collect();
         sorted.sort();
-        // Backwards from the tail matches forwards from the head.
-        let mut back = Vec::new();
-        let mut at = queue.tail;
-        while !at.is_null() {
-            // SAFETY: linked in `queue`, which only this thread uses.
-            unsafe {
-                back.push(((*at).deadline, (*at).generation));
-                at = (*at).prev;
-            }
-        }
-        back.reverse();
-        assert_eq!(back, sorted);
-        // Expiring up to 60 takes the head in order, and leaves the rest linked both ways.
+        // Expiring up to 60 takes the earliest in order, and leaves the rest in shape.
         let mut taken = Vec::new();
         while let Some(fired) = queue.expire(60, |_| unreachable!("no thread nodes")) {
             taken.push(fired.generation);
+            check_heap(&queue);
         }
         let upto: Vec<u64> = sorted
             .iter()
@@ -645,19 +837,283 @@ mod tests {
             .collect();
         assert_eq!(taken, upto);
         assert_eq!(queue.len(), deadlines.len() - upto.len());
-        // SAFETY: the tail is linked; this thread alone uses the queue.
-        assert_eq!(unsafe { (*queue.tail).deadline }, 100);
-        // A later deadline goes after the tail.
-        let mut last = TimerNode::for_timer(alloc::sync::Weak::new());
+        assert_eq!(queue.peek_deadline(), Some(65));
+        // A later deadline than every queued one leaves last.
+        let mut last = TimerNode::for_timer(Weak::new());
         last.deadline = 1000;
-        // SAFETY: as above.
+        last.generation = 1000;
+        // SAFETY: as above; `last` stays in this frame until the queue is emptied.
         unsafe { queue.insert(&mut last) };
-        assert!(core::ptr::eq(queue.tail, &last));
+        check_heap(&queue);
+        let mut rest = Vec::new();
+        while let Some(fired) = queue.expire(u64::MAX, |_| unreachable!("no thread nodes")) {
+            rest.push(fired.generation);
+        }
+        assert_eq!(rest.last(), Some(&1000));
+        assert!(queue.is_empty() && queue.root.is_null() && queue.peek_deadline().is_none());
+        drop(nodes);
+    });
+
+    /// The entry of the threads `heap_orders_by_deadline_then_arrival` makes, which are never
+    /// started.
+    extern "C" fn never_runs(_: usize) -> ! {
+        unreachable!("timer: a test thread that is never started ran")
+    }
+
+    /// Checks `queue`'s shape: each node's parent link points back at its parent, no node
+    /// comes before its parent (by deadline, then arrival), position `k` holds a node for
+    /// every `k` up to `len` and for none past it (so the tree is complete), and every node is
+    /// marked linked on the queue's core.
+    fn check_heap(queue: &TimerQueue) {
+        /// The nodes below and at `node`, which is at position `k` under `parent`.
+        ///
+        /// # Safety
+        ///
+        /// `node` is null or linked in `queue`, which only this thread uses.
+        unsafe fn walk(
+            queue: &TimerQueue,
+            node: *mut TimerNode,
+            parent: *mut TimerNode,
+            k: usize,
+        ) -> usize {
+            if node.is_null() {
+                assert!(
+                    k > queue.len,
+                    "timer: no node at position {k} of {}",
+                    queue.len
+                );
+                return 0;
+            }
+            assert!(
+                k <= queue.len,
+                "timer: a node at position {k} of {}",
+                queue.len
+            );
+            // SAFETY: linked in `queue` (the caller's contract), as are its children.
+            unsafe {
+                assert!(
+                    ptr::eq((*node).parent, parent),
+                    "timer: a parent link is wrong"
+                );
+                assert!((*node).linked && (*node).cpu == queue.cpu);
+                assert!(
+                    parent.is_null() || !less(node, parent),
+                    "timer: a node comes before its parent"
+                );
+                1 + walk(queue, (*node).left, node, 2 * k)
+                    + walk(queue, (*node).right, node, 2 * k + 1)
+            }
+        }
+        // SAFETY: the root is null or linked in `queue`.
+        let count = unsafe { walk(queue, queue.root, ptr::null_mut(), 1) };
+        assert_eq!(count, queue.len, "timer: the heap lost or gained a node");
+    }
+
+    /// The next number of a xorshift64 generator.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    ktest!(heap_orders_by_deadline_then_arrival, {
+        let deadlines = [50, 10, 30, 10, 20];
+        let threads: Vec<Arc<Thread>> = deadlines
+            .iter()
+            .map(|_| Thread::new("heap", never_runs, 0, 0).expect("a kernel stack"))
+            .collect();
+        let mut nodes: Vec<TimerNode> = threads
+            .iter()
+            .zip(&deadlines)
+            .map(|(t, &d)| TimerNode::new(t, d))
+            .collect();
+        let base = nodes.as_mut_ptr();
+        let mut queue = TimerQueue::new(0);
+        for i in 0..nodes.len() {
+            // SAFETY: new and not linked; `nodes` is not touched until the queue is empty,
+            // and its threads outlive it.
+            unsafe { queue.insert(base.add(i)) };
+            check_heap(&queue);
+        }
+        assert_eq!(queue.peek_deadline(), Some(10));
+        let mut order = Vec::new();
+        assert!(queue.expire(u64::MAX, |t| order.push(t.id)).is_none());
+        let want: Vec<ThreadId> = [1, 3, 4, 2, 0].iter().map(|&i| threads[i].id).collect();
+        assert_eq!(order, want, "not by deadline, then arrival");
+        assert!(queue.is_empty() && queue.peek_deadline().is_none());
+        drop(nodes);
+        drop(threads);
+    });
+
+    ktest!(heap_removes_any_node, {
+        const N: u64 = 64;
+        let mut nodes: Vec<TimerNode> = (0..N)
+            .map(|i| {
+                let mut node = TimerNode::for_timer(Weak::new());
+                node.deadline = i * 7 % N;
+                node.generation = i;
+                node
+            })
+            .collect();
+        let base = nodes.as_mut_ptr();
+        let mut queue = TimerQueue::new(0);
+        for i in 0..N as usize {
+            // SAFETY: new and not linked; `nodes` is not touched until the queue is empty.
+            unsafe { queue.insert(base.add(i)) };
+            assert_eq!(queue.len(), i + 1);
+        }
+        check_heap(&queue);
+        let mut left = N as usize;
+        for i in (0..N as usize).step_by(3) {
+            // SAFETY: linked in `queue` (inserted above, not removed since).
+            unsafe {
+                queue.remove_node(base.add(i));
+                assert!(!(*base.add(i)).linked);
+            }
+            left -= 1;
+            assert_eq!(queue.len(), left);
+            check_heap(&queue);
+        }
+        let mut out = Vec::new();
+        while let Some(fired) = queue.expire(u64::MAX, |_| unreachable!("no thread nodes")) {
+            out.push(fired.generation * 7 % N);
+            left -= 1;
+            assert_eq!(queue.len(), left);
+            check_heap(&queue);
+        }
+        // The deadlines are distinct (7 and 64 are coprime): the rest come out sorted.
+        let want: Vec<u64> = {
+            let mut want: Vec<u64> = (0..N).filter(|i| i % 3 != 0).map(|i| i * 7 % N).collect();
+            want.sort();
+            want
+        };
+        assert_eq!(out, want);
+        assert!(queue.is_empty());
+        drop(nodes);
+    });
+
+    ktest!(heap_random_ops_match_a_model, {
+        const POOL: usize = 128;
+        const OPS: usize = 10_000;
+        let mut nodes: Vec<TimerNode> = (0..POOL)
+            .map(|i| {
+                let mut node = TimerNode::for_timer(Weak::new());
+                node.generation = i as u64;
+                node
+            })
+            .collect();
+        let base = nodes.as_mut_ptr();
+        let mut queue = TimerQueue::new(0);
+        // The queued nodes as (deadline, seq, index into `nodes`), sorted; and the free ones.
+        let mut model: Vec<(u64, u64, usize)> = Vec::new();
+        let mut free: Vec<usize> = (0..POOL).collect();
+        let mut rng = 0x2545_f491_4f6c_dd1d_u64;
+        let (mut inserted, mut removed, mut popped) = (0, 0, 0);
+        for op in 0..OPS {
+            let r = xorshift(&mut rng);
+            // Grows for a thousand operations, then shrinks for a thousand, and so on.
+            let insert = if (op / 1000) % 2 == 0 {
+                !r.is_multiple_of(3)
+            } else {
+                r.is_multiple_of(3)
+            };
+            if insert && !free.is_empty() {
+                let i = free.swap_remove(xorshift(&mut rng) as usize % free.len());
+                // Few distinct deadlines, so equal ones are common.
+                let deadline = xorshift(&mut rng) % 64;
+                let node = base.wrapping_add(i);
+                // SAFETY: free, so not linked; `nodes` is not touched until the end.
+                let seq = unsafe {
+                    (*node).deadline = deadline;
+                    queue.insert(node);
+                    (*node).seq
+                };
+                let at = model.partition_point(|&(d, s, _)| (d, s) < (deadline, seq));
+                model.insert(at, (deadline, seq, i));
+                inserted += 1;
+            } else if !insert && !model.is_empty() && r & 8 == 0 {
+                let (_, _, i) = model.remove(xorshift(&mut rng) as usize % model.len());
+                // SAFETY: in the model, so linked in `queue`.
+                unsafe { queue.remove_node(base.wrapping_add(i)) };
+                free.push(i);
+                removed += 1;
+            } else if !insert && !model.is_empty() {
+                let fired = queue
+                    .expire(u64::MAX, |_| unreachable!("no thread nodes"))
+                    .expect("the minimum");
+                let (_, _, i) = model.remove(0);
+                assert_eq!(fired.generation, i as u64, "popped the wrong node");
+                free.push(i);
+                popped += 1;
+            }
+            assert_eq!(queue.peek_deadline(), model.first().map(|&(d, _, _)| d));
+            assert_eq!(queue.len(), model.len());
+            check_heap(&queue);
+        }
+        kinfo!(tag: "timer", "heap model: {inserted} inserts, {removed} removes, {popped} pops");
+        assert!(inserted > 1000 && removed > 1000 && popped > 1000);
         while queue
             .expire(u64::MAX, |_| unreachable!("no thread nodes"))
             .is_some()
         {}
-        assert!(queue.is_empty() && queue.tail.is_null());
+        drop(nodes);
+    });
+
+    ktest!(heap_insert_is_logarithmic, {
+        const N: usize = 4096;
+        // 4096 = 2^12: a node at the bottom is 12 links below the root.
+        const BOUND: u64 = 2 * 13;
+        let mut nodes: Vec<TimerNode> = (0..=N)
+            .map(|i| {
+                let mut node = TimerNode::for_timer(Weak::new());
+                node.deadline = 1000 + i as u64;
+                node
+            })
+            .collect();
+        let base = nodes.as_mut_ptr();
+        let mut queue = TimerQueue::new(0);
+        for i in 0..N {
+            // SAFETY: new and not linked; `nodes` is not touched until the queue is empty.
+            unsafe { queue.insert(base.add(i)) };
+        }
+        check_heap(&queue);
+        // SAFETY: in bounds (the last of `nodes`), not yet linked.
+        let extra = unsafe { base.add(N) };
+        // The least of five, with interrupts off: other cores' queues bump the same counter.
+        let (mut insert, mut remove) = (u64::MAX, u64::MAX);
+        for _ in 0..5 {
+            let (i, r) = interrupts::without_interrupts(|| {
+                // SAFETY: not linked (taken out again below each time).
+                unsafe { (*extra).deadline = 0 };
+                // Relaxed: a count only this test reads; other cores' bumps only add.
+                let s0 = HEAP_STEPS.load(Ordering::Relaxed);
+                // SAFETY: as above. The earliest deadline: it sifts up from the bottom to the
+                // root.
+                unsafe { queue.insert(extra) };
+                let s1 = HEAP_STEPS.load(Ordering::Relaxed);
+                assert!(ptr::eq(queue.root, extra));
+                // SAFETY: linked just now. The root: the last node moves into its place and
+                // sifts down to the bottom.
+                unsafe { queue.remove_node(extra) };
+                let s2 = HEAP_STEPS.load(Ordering::Relaxed);
+                (s1 - s0, s2 - s1)
+            });
+            insert = insert.min(i);
+            remove = remove.min(r);
+        }
+        check_heap(&queue);
+        kinfo!(tag: "timer", "a heap of {N}: an insert takes {insert} link steps, a removal {remove}");
+        assert!(insert <= BOUND && remove <= BOUND, "not logarithmic");
+        // The counter counts: each walks at least the 12 links down to the bottom.
+        assert!(
+            insert >= 12 && remove >= 12,
+            "the step counter does not count"
+        );
+        while queue
+            .expire(u64::MAX, |_| unreachable!("no thread nodes"))
+            .is_some()
+        {}
         drop(nodes);
     });
 
