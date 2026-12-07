@@ -9,6 +9,7 @@ use sumi_proto::dir::NODE;
 use sumi_proto::input::{BUTTON, InputEvent, KEY, MAX_EVENTS, REL};
 use sumi_proto::{BUSY, NOT_FOUND, UNAVAILABLE, UNSUPPORTED, from_error, kind};
 
+use crate::reader::{Motion, Summary, key_name};
 use crate::{Dropping, Keys, Mouse, Nodes, PENDING_MAX};
 
 const KBD: usize = 0;
@@ -275,4 +276,116 @@ fn the_queue_is_bounded_and_a_full_one_is_logged_once() {
     // Out-of-range nodes are nothing.
     assert_eq!(n.push(7, key(4, 1, 0)), None);
     assert_eq!(n.reader(7), None);
+}
+
+#[test]
+fn key_names() {
+    assert_eq!(key_name(0x04), Some("a"));
+    assert_eq!(key_name(0x1D), Some("z"));
+    assert_eq!(key_name(0x1E), Some("1"));
+    assert_eq!(key_name(0x26), Some("9"));
+    assert_eq!(key_name(0x27), Some("0"));
+    assert_eq!(key_name(0x28), Some("enter"));
+    assert_eq!(key_name(0x2C), Some("space"));
+    let arrows = [
+        (0x4F, "right"),
+        (0x50, "left"),
+        (0x51, "down"),
+        (0x52, "up"),
+    ];
+    for (usage, name) in arrows {
+        assert_eq!(key_name(usage), Some(name));
+    }
+    let modifiers = [
+        (0xE0, "left-ctrl"),
+        (0xE1, "left-shift"),
+        (0xE2, "left-alt"),
+        (0xE4, "right-ctrl"),
+        (0xE5, "right-shift"),
+        (0xE6, "right-alt"),
+    ];
+    for (usage, name) in modifiers {
+        assert_eq!(key_name(usage), Some(name));
+    }
+    // Everything else has no name (the reader shows the usage): every usage is total.
+    let named = (0..=u16::MAX).filter(|&u| key_name(u).is_some()).count();
+    assert_eq!(named, 26 + 10 + 2 + 4 + 6);
+    for usage in [
+        0,
+        3,
+        0x29,
+        0x2B,
+        0x2D,
+        0x4E,
+        0x53,
+        0xE3,
+        0xE7,
+        0x100,
+        u16::MAX,
+    ] {
+        assert_eq!(key_name(usage), None, "usage {usage:#x}");
+    }
+}
+
+#[test]
+fn motion_sums_an_interval() {
+    let ev = |kind, code, value| InputEvent {
+        time_ns: 0,
+        kind,
+        code,
+        value,
+    };
+    let mut m = Motion::new();
+    // Nothing counted: nothing to report.
+    assert_eq!(m.take(), None);
+    // The wheel, unknown codes and keys are ignored.
+    assert!(!m.add(&ev(REL, 2, 3)));
+    assert!(!m.add(&ev(REL, 9, 3)));
+    assert!(!m.add(&ev(BUTTON, 0, 1)));
+    assert!(!m.add(&ev(BUTTON, 4, 1)));
+    assert!(!m.add(&ev(KEY, 4, 1)));
+    assert_eq!(m.take(), None);
+    assert!(m.add(&ev(REL, 0, 10)));
+    assert!(m.add(&ev(REL, 1, -5)));
+    assert!(m.add(&ev(REL, 0, 3)));
+    assert!(m.add(&ev(BUTTON, 1, 1)));
+    assert!(m.add(&ev(BUTTON, 3, 1)));
+    assert_eq!(
+        m.take(),
+        Some(Summary {
+            dx: 13,
+            dy: -5,
+            buttons: 0b101
+        })
+    );
+    assert_eq!(m.take(), None);
+    // A button change alone reports; a button released in the interval was held in it, one
+    // still held counts in the next.
+    assert!(m.add(&ev(BUTTON, 1, 0)));
+    assert_eq!(
+        m.take(),
+        Some(Summary {
+            dx: 0,
+            dy: 0,
+            buttons: 0b101
+        })
+    );
+    assert!(m.add(&ev(BUTTON, 2, 1)));
+    assert!(m.add(&ev(BUTTON, 3, 0)));
+    assert_eq!(m.take().map(|s| s.buttons), Some(0b110));
+    // A click within one interval shows.
+    assert!(m.add(&ev(BUTTON, 1, 1)));
+    assert!(m.add(&ev(BUTTON, 1, 0)));
+    assert_eq!(m.take().map(|s| s.buttons), Some(0b011));
+    assert!(m.add(&ev(BUTTON, 2, 0)));
+    assert_eq!(m.take().map(|s| s.buttons), Some(0b010));
+    assert!(m.add(&ev(REL, 0, 1)));
+    assert_eq!(m.take().map(|s| s.buttons), Some(0));
+    // The sums saturate.
+    m.add(&ev(REL, 0, i32::MAX));
+    m.add(&ev(REL, 0, i32::MAX));
+    m.add(&ev(REL, 1, i32::MIN));
+    m.add(&ev(REL, 1, -1));
+    let s = m.take().unwrap();
+    assert_eq!((s.dx, s.dy), (i32::MAX, i32::MIN));
 }

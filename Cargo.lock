@@ -52,6 +52,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "devdemo"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-input",
+ "sumi-proto",
+ "sumi-rt",
+]
+
+[[package]]
 name = "echo"
 version = "0.1.0"
 dependencies = [

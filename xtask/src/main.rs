@@ -200,7 +200,8 @@ const BLK_UP: qemu::Step = qemu::Step::Seen {
 /// The normal boot check's script (non-test kernel and ramdisk): the ramdisk, the namespace
 /// service (`ma`) that init (`mizu`) starts, the `cores` demo that the `apps` supervisor
 /// starts from `etc/services.conf`, and (in any order) the device manager's PS/2 and virtio
-/// disk drivers.
+/// disk drivers and the `devdemo` lines that show the disk read through `/dev/blk0` and a
+/// call to `/svc/echo`.
 const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "initrd",
@@ -213,6 +214,14 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     I8042_BOUND,
     BLK_BOUND,
     BLK_UP,
+    qemu::Step::Seen {
+        tag: "devdemo",
+        text: "blk0: 8192 sectors",
+    },
+    qemu::Step::Seen {
+        tag: "devdemo",
+        text: "echo replied",
+    },
     qemu::Step::Expect {
         tag: "cores",
         text: "counter 400000 exact",

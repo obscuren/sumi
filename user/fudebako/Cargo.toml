@@ -16,8 +16,8 @@ bench = false
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-config = { path = "../../crates/sumi-config" }
+sumi-pci = { path = "../../crates/sumi-pci" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../sumi-rt" }
 sumi-supervise = { path = "../../crates/sumi-supervise" }
-sumi-pci = { path = "../../crates/sumi-pci" }
 sumi-virtio = { path = "../../crates/sumi-virtio" }

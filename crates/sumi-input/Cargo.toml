@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 # What an input driver decides above its device's bytes (spec §13.3; review fix round 1): key
-# and button state, and the one-reader, queue and drop-once rules of its input nodes. `no_std`
-# + `alloc`, no system calls: `sumi-rt`'s `InputServer` and the drivers do the wiring.
+# and button state, and the one-reader, queue and drop-once rules of its input nodes; and, for a
+# reader, key names and summed mouse motion. `no_std` + `alloc`, no system calls: `sumi-rt`'s
+# `InputServer`, the drivers and `devdemo` do the wiring.
 
 [dependencies]
 sumi-abi = { path = "../sumi-abi" }

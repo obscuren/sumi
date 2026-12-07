@@ -1,0 +1,19 @@
+[package]
+name = "devdemo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The phase 6 demo (spec §12.3): reads the disk, calls echo, and logs keys and mouse motion.
+
+[[bin]]
+name = "devdemo"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-input = { path = "../../crates/sumi-input" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../sumi-rt" }

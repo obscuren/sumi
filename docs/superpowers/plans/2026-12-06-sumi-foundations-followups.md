@@ -42,8 +42,8 @@ Closed by phase 5 (branch `phase5`); kept here as a record. Commits are on that 
 **Left open on purpose: moved to a later phase** (the spec's non-goals, §2 and §8.4)
 - **Real-time scheduling** (deadlines, CPU budgets, reservations) → when audio or video arrive (no phase yet; after the desktop, phases 8–9). Nothing needs timing guarantees before then, and it needs its own design.
 - **Priority inheritance for mutexes** → with real-time scheduling. Today a low-priority holder can delay a high-priority waiter (priority inversion), for example on a user futex mutex (`sumi_rt::Mutex`) or on the address-space lock between a process's own threads. Job ceilings do *not* bound this: a program can be given level 31 by the default ceiling and use it to keep a low-priority holder off every core. What phase 5 guarantees instead (controller ruling S21, from the final review): **no user priority can stall the kernel's own threads through a lock.** The one sleeping kernel lock a kernel thread waits for that user threads hold is a process's address-space lock (the reaper takes it to release an ended process), and a thread holding *another* process's address-space lock (`Process::with_space`, i.e. `process_read_memory`) runs at the kernel's level (32) from before it takes the lock until after it lets go: a priority ceiling for that one lock (`sched::raise_ceiling`), not inheritance. A process's own threads never hold their own lock when the reaper needs it (it releases a process only after all its threads are reaped), and a killed holder runs at 32 anyway. General priority inheritance (user futex mutexes, user-vs-user waits on any lock) stays a non-goal until real-time scheduling.
-- **Futexes shared between processes** → phase 6 or later, when a service needs one. Processes synchronise through channels; shared futexes (keyed by memory object and offset) can be added without changing the private ones.
-- **Thread affinity (pinning)** → when a driver or a benchmark needs it (phase 6 drivers at the earliest). The scheduler places and steals freely; nothing needs pinning yet.
+- **Futexes shared between processes** → phase 7 or later, when a service needs one (moved on by phase 6, pre-flight F44: its services are single-threaded event loops and talk over channels). Processes synchronise through channels; shared futexes (keyed by memory object and offset) can be added without changing the private ones.
+- **Thread affinity (pinning)** → phase 16 or later, when a driver or a benchmark needs it (moved on by phase 6, pre-flight F44: every device interrupt goes to core 0, and no phase 6 driver needs pinning). The scheduler places and steals freely; nothing needs pinning yet.
 - **AVX-512 state** → phase 7 (the `std` port, which decides how user code gets SSE) or phase 16 (real hardware). XCR0 enables x87, SSE and AVX only; AVX-512 would grow every thread's save area, and QEMU TCG does not model it.
 - **User-mode `wrfsbase`/`wrgsbase` (CR4.FSGSBASE)** → phase 7 (the `std` port), if the cost of a `set_fs_base` call matters there. It would let user code set the GS base, which every kernel entry would then have to distrust; `set_fs_base` covers TLS meanwhile.
 - **Tickless idle, CPU frequency, power management, hotplug** → phase 16 (real hardware). Under QEMU a 250 Hz tick costs nothing that matters.
@@ -54,11 +54,11 @@ Closed by phase 5 (branch `phase5`); kept here as a record. Commits are on that 
 - `set_priority` now tells the thread's core (883c33d), but no test checks that raising a ready thread, or lowering a running one on another core, reschedules within less than a tick. The tick bounds it anyway.
 - After `set_priority` on a thread popped but not yet running, the core's published `running` level is stale until it runs (at most a tick). No idle core is kicked when the `on_cpu` rule forces `last_cpu` (also within a tick).
 - ~~`TimerQueue::insert` walks from the head~~ **Done in phase 6 Task 2 (pre-flight F9):** it walks from the tail, so a later deadline (the common case) is O(1). Left: timer objects (phase 6) let one program queue many deadlines on a core, and a hostile descending order still costs O(n) per insert with interrupts off on that core. A heap or a timer wheel when that matters.
-- `WaiterList::for_each_waiter` is still `pub`; only `object::wait` itself calls it.
+- `WaiterList::for_each_waiter` is still `pub`; only `object::wait` itself calls it. (Phase 6 touched `wait.rs` and left it: harmless.)
 - The AP clock check is one-sided: it warns only if an AP's clock reads behind core 0's start time.
 - `idt::dispatch` takes the global `HANDLERS` `IrqSpinLock` on every interrupt of every core. An atomic per-vector table would avoid the shared line; not measurable under TCG.
 - A late AP may register its idle thread in `THREADS` in the window between the second `STARTING` check and the `JOINING` CAS. The leak is bounded (one idle thread) and causes no collision.
-- `no_drop_under_spinlock` covers only `WaitSet::remove`; `mutex_hands_off_in_order` is weak against barging; `mutex_across_cores` keeps a core index across a switch (test code only).
+- ~~`no_drop_under_spinlock` covers only `WaitSet::remove`~~ **Done in phase 6 Task 1 (pre-flight F5):** wait sets are gone, and it now covers `notify`'s upgrade of a port whose last other reference goes meanwhile. Left: `mutex_hands_off_in_order` is weak against barging; `mutex_across_cores` keeps a core index across a switch (test code only).
 - `sched/mod.rs` is about 2300 lines; its ktest helpers could move to `sched/testing.rs`.
 - `switch_handoff_stress` cannot detect the removal of the `on_cpu` rule; the argument for the rule is kept in the module docs.
 - `tick_check_steals_from_a_busy_core`: `assert!(!hog_done)` is vacuous; the 8 ms bound has about 2× margin under TCG (it held through the soak); the third spinner's placement relies on the `least_loaded` tie-break.
@@ -76,23 +76,94 @@ Closed by phase 5 (branch `phase5`); kept here as a record. Commits are on that 
 
 - **Done in phase 5:** FPU/SSE/MXCSR and FS base context switching (see there).
 - **Done (f9f4109, phase 4 Task 7).** `AddressSpace::drop` no longer frees every lower-half frame: address spaces record their memory-object mappings, and dropping one unmaps object pages without freeing them.
-- **Mostly done (cbbee11, phase 4 Task 8).** Thread detach: every process started by `user::process::spawn` runs detached and the reaper thread reaps it. Left: kernel threads (`spawn_kernel`) are still joinable only, so `kmain` still leaves a zombie when it returns.
+- **Done (cbbee11, phase 4 Task 8; the rest moot since phase 6).** Thread detach: every process started by `user::process::spawn` runs detached and the reaper thread reaps it. Kernel threads (`spawn_kernel`) are still joinable only, so `kmain` would leave a zombie if it returned; since phase 6 (pre-flight F44) `kmain_thread` waits for `mizu`, which never exits, so it never returns. If `mizu` ever ends, the boot is over anyway (the boot check fails on it).
 
-## Phase 6: services
+## Phase 6: services — done
 
-**Carried from phase 4** (its final review):
-- **W^X across mappings.** W^X holds per mapping only. Once `EXECUTE` can be granted (spawn from a memory object, ELF in memory objects), one object could be mapped RW in one space and RX in another.
-- **`klog` costs about 16 ms per line on real serial** (a 115200-baud UART). Logging needs buffered or interrupt-driven serial.
-- **Root-job `MANAGE` (ruling R24).** `job_kill(root)` is allowed and ends every process, init included. The process service must guard who gets `MANAGE` on the root job.
-- **A `sumi_rt::call` request/reply helper** for the synchronous call path of spec §3.4.
-- **`Bootstrap::take` with duplicate names** (`sumi-rt`) only ever finds the first entry with a name, so a second handle passed under the same name can never be taken (it is closed with the rest at exit). Decide whether spawn refuses duplicate names.
-- **Job "suspend" (spec §3.5) is not built.**
+Closed by phase 6 (branch `phase6`); kept here as a record. Commits are on that branch.
 
-**Found in phase 6 Task 2** (timers; review fix round 1):
-- **Interrupt-context latency of a post is bounded only by job charge.** A timer's fire (and, from Task 5, an interrupt object's post) runs `notify` in interrupt context. Two costs there grow with what a user can pile up:
+**Carried from phase 4** (its final review)
+- **Done (ca76579; the pin half in 673020e).** W^X across mappings (spec §8.3): a memory object counts its writable mappings, executable mappings and pins under one leaf lock (`Uses`), and refuses an executable mapping while a writable one or a pin exists, a writable one (or a write) while an executable one does, and a pin while an executable mapping does. Check and count are one step, so two spaces mapping at once cannot both pass.
+- **Done (ca76579).** The root job cannot be killed (spec §8.4, ruling R24): `job_kill(root)` is refused. `mizu` holds the root job and never passes it on; everything else lives below `system`.
+- **Done (08b10d5; the deadline on the success path in 17fffb4).** `sumi_rt::call` (spec §10.2): a fresh per-process `txid`, stale replies discarded with their handles closed, and the deadline checked after every message, so a channel that never runs dry still times out.
+- **Done (ca76579).** Spawn refuses duplicate bootstrap names (spec §8.5), checked before any handle moves.
+- **Done (ca76579).** `job_usage` (spec §8.6), copied out from a `JobLimits` byte image (`to_bytes`, ruling R12); supervisors read it after each exit.
+
+**Carried from phase 5** (moved to phase 6 by its plan; pre-flight §5)
+- **Done (0ee7bd1).** Wait sets are retired; their tests and `hoarder` moved to ports, and `no_drop_under_spinlock` now covers `notify`'s port upgrade (F5).
+- **Done (7699d4f).** `TimerQueue::insert` walks from the tail (F9); the hostile descending order is under "Phase 6: services — deferred".
+- **Moved on** (F44, each with its reason, recorded in the phase 5 lists above): shared futexes → phase 7 or later; thread affinity → phase 16 or later; the `kmain` zombie is moot (`kmain_thread` waits for `mizu`, which never exits).
+- **Kept on phase 7** (F33): `spawn_thread`'s stacks are still never reclaimed; `vm::map_anywhere` is a separate allocator from `VM_BASE`.
+
+**Fixed along the way**
+- **Done (b2ec51e).** The `rearm_across_cores` flake: a test-only hook parks the tick's fire between taking a timer and checking its generation, so the re-arm race happens every run instead of by luck (the cause was timing under host load, not the kernel).
+
+## Phase 6: services — deferred
+
+**Moved to a later phase** (spec §16, with its reasons)
+- **`klog` on real serial** (about 16 ms a line at 115200 baud) → phase 16 (see there).
+- **Job suspend** (spec §3.5) → phase 7 (see there).
+- **An admin check on `/svc/devices` `Restart`** → phase 7, once accounts exist (see there).
+- **ECAM, an IOMMU, spreading interrupts across cores, the I/O permission bitmap** (spec §6) → phase 16 (see there).
+- **A per-process handle limit above 4096, or per-job handle quotas**, for services with many clients (spec §11.5): `ma`'s split budgets (spec §11.5) keep its table from filling meanwhile. No phase yet: when a service needs more clients than `ma`'s pools allow.
+- **A charge that allocates no frames**, to replace deposits (spec §7.2): `ma` takes a deposit (real pages) from a client's quota for each derived view. No phase yet.
+- **A watch protocol on directories** instead of open-and-retry (spec §13.1): clients of a restarted service or driver poll with `open_wait`. With the VFS (phase 10) or the desktop's Devices window (phase 8), whichever comes first.
+
+**Kernel**
+- **The most important item: handle slots retire for good after about 524 000 reuses** (Task 10, ledger). With LIFO reuse of free slots, a slot's generation runs out, and the slot is retired, after about 2^19 reuses; so `ma`'s rule "its handle table never fills" (spec §11.5) stops holding after roughly 256 million handles have passed through `ma`, which one unprivileged client can drive (open and close in a loop). Needs a kernel answer: wider generations, FIFO reuse of free slots, or recycling retired slots once nothing can name them.
+- **Interrupt-context latency of a post is bounded only by job charge** (Task 2, b75c524). A timer's fire, and an interrupt object's post (Task 5), run `notify` in interrupt context. Two costs there grow with what a user can pile up:
   - if the port it upgraded loses its last other reference meanwhile, `Port::drop` runs in the tick and frees every queued user packet with interrupts off;
-  - `notify` restarts its walk from the head after each batch of 16 posts, O(n²/16) for an object with many observations.
+  - `notify` restarts its walk from the head after each batch of 16 posts, O(n²/16) for an object with many observations (processes and threads too, Task 1).
   Sound (pre-flight F4), but a program can stretch one core's interrupts-off time. Fix sketch, not built: when interrupts are off, `Port::drop` appends its user list to a global `IrqSpinLock<LinkedList<UserPacket>>` that the reaper drains (an O(1) splice); `notify` keeps its place across batches, or splits armed and posted observations into two lists.
+- **A hostile descending order of timer deadlines** still costs O(n) per `TimerQueue::insert` with interrupts off (pre-flight F9): timer objects let one program queue many deadlines on a core. A heap or a timer wheel when it matters.
+- **Untested last-`Arc<Timer>` drop inside the tick's fire** (Task 2, b75c524). Sketch: a ktest hook right after the fire upgrades its `Weak<Timer>`, closing the last handle there.
+- **`wait.rs` is about 1500 lines** (Task 1, 7b2c1a1): the observation half could move to an `observe.rs`.
+- **Ports and observations, test gaps** (Task 1, 7b2c1a1): no test of spawn's cancel of a moved handle's observations; the old `wait_rules` checks of a ring-3 kernel pointer (`Fault`) and of `reserved == 0` were lost with wait sets and not rewritten for `port_wait`.
+- **Channel notify race test covers only write → read → observe** (Task 3, 2abc848): the `WRITABLE` withdraw and close notifies take the same path untested.
+- **A killed job is reported `Invalid` even when its quota is also full** (Task 3, 2abc848): `vmo_create_charged` checks the kill first. Spec §7 is silent; harmless.
+- **W^X tests** (Task 4, ca76579): no concurrent W^X ktest (it would guard a future refactor of the single check-and-count); `grant_execute`'s `WrongType` path is untested; the `Uses` decrements are unchecked (a wrap fails safe: it refuses).
+- **`acpi::bytes` makes one permanent uncached `map_mmio` per read** (Task 5, 7fa0f53): a huge XSDT could exhaust the MMIO window (a boot assert), and a table straddling the HHDM gets an uncached alias. Map each table once, or cap the root's entries.
+- **MAXPHYADDR ignores the memory-encryption reduction** (Task 6, 17074bb): AMD SME/SEV (`Fn8000_001F` EBX[11:6]) and Intel TME-MK lower the usable physical address width. Real hardware only (phase 16).
+- **`unmap_object` and address-space teardown walk a user-sized physical mapping with no kill check** (Task 6, 17074bb): completion is required there, so the walk's length is bounded only by the mapping's size (itself bounded by the MMIO object and the job).
+- **ECAM** (Task 6, 17074bb): the MCFG window joins `kernel_owns` once the kernel adopts ECAM; until then an authority holder may map it (spec-acceptable, §6.5/§6.6: the kernel uses port I/O for configuration).
+- **No ktest of the real overflow rejection inside `ioapic::add`** (Task 6, 17074bb): a MADT whose `gsi_base + lines` overflows is rejected, but only the arithmetic is tested.
+- **DMA bookkeeping uncharged** (Task 6, 17074bb): a DMA object's pins `Vec` keeps spare capacity, and its `CLAIMED` entry is not charged. Bounded by the pins.
+- **A rejected I/O APIC's `map_mmio` mapping leaks at boot** (Task 6, 17074bb). Once, bounded.
+- **Comment wraps** (Task 6, 17074bb): odd short wraps at `dma.rs` ~15–17 and `memory.rs` ~767.
+- **Module pages are never reclaimed** (Task 7, abc3dcb): the ramdisk stays resident twice (its module pages and `mizu`'s copy, about 1.2 MiB). Needs `pmm` support for reclaiming a module.
+- **The `rearm_across_cores` fix leaves small margins** (flake fix, b2ec51e): its 1 s re-arm deadline at `timer.rs` ~609 is the last timing margin (use a far deadline); `REARMED_ON` is recorded before `set`, across a preemption point (harmless); the comment at `timer.rs` ~636–638 overclaims ("neither is queued again"); it could also assert that the stale fire posts no observation.
+
+**User runtime and protocols**
+- **`vm::map_anywhere` with a size smaller than the object wedges the bump pointer** (Task 8, 17fffb4): document it or return `Invalid`.
+- **`ended_within` duplicates `ended`** (Task 8, 17fffb4): `ended` could call `ended_within(p, 30)`.
+- **`DeviceInfo::check` does not tie `n_mmio` to the memory-BAR count** (Task 8, 17fffb4): `fudebako` is trusted to build it right.
+- **The heap's `GROW_TRIES` and its post-loop retry read unclearly** (Task 8, 17fffb4).
+- **The `call_rules` flood test is probabilistic** (Task 8, 17fffb4): it caught the success-path mutation in 7 of 8 boots; it can only false-pass on broken code.
+- **A node connection to a service also answers service requests** (Task 11, e94d465): a `NODE` open (now only on `outgoing`, ca3c3a0) gives a connection the service's handler also serves; harmless, since only the supervisor gets one.
+- **`serve::Server`'s stall-and-retry path is untested** (Task 11, e94d465).
+- **Small helpers are duplicated across programs** (Task 11, e94d465): close-all, sleep, open-kind dispatch. A few lines each; could move to `sumi-rt`.
+
+**The namespace service (`ma`, `sumi-ns`)**
+- **Split `sumi-ns`'s `tests.rs`** (Task 10, bd90147): about 1600 lines.
+- **`ns_rules` check 43 uses admin as the live owner** (Task 10, bd90147): the host test covers the rule with a real scope holder.
+- **A failed reply write on the admin or a scope connection is dropped and logged while the caller waits** (Task 10, bd90147): the caller (`ns::status_call`, with a deadline since Task 10's fix round) times out; it can only happen if the caller filled its own queue or job.
+- **A parent view's deposit is freed while derived views keep its nodes alive** (Task 10, ruled): a charging inaccuracy, not a DoS, since `ma`'s heap is bounded by the live-node budgets (spec §11.5). Tie deposits to node lifetime later.
+- **Byte charges understate `ma`'s real heap by 1.33–1.63×** (Task 10, bd90147): all budgets full is about 24 MiB of the 32 MiB job, so it fits; document it or scale the per-node charge.
+- **`State::check`'s +1 slack is not tied to `/boot`** (Task 10, bd90147): the invariant check allows one unpaid mount without checking it is `/boot`'s.
+
+**Supervisors and configuration**
+- **A child's keep must lie inside a parent's keep** (Task 9, 0327695): a known restriction, stricter than spec §12.3 (an ancestor keep such as `ns = /` copying the parent's view is refused). No planned config needs it.
+
+**The device manager and drivers**
+- **`fudebako` waits out `Busy` inside its loop** (Tasks 12 and 13, ed13ef3 and ea6cf5a): `retry_busy` blocks the single loop for up to 2 s per create (about 8 s for `i8042`'s four objects), so `/svc/devices` and other drivers' exits go unserved meanwhile. Bounded and spec-allowed; make it timer-driven (the `Children` restart timer). After 2 s the device is not logged "given up" as §13.1 words it: the start failure counts as a crash, so the policy retries and gives up only at its cap (more lenient than the spec, harmless).
+- **A stopped driver is listed as `GAVE_UP`** (Task 12, 9ecaa73): the devices protocol has no `STOPPED` state. Add one for phase 8's Devices window.
+- **Residual input-path gaps in `i8042`** (Task 12, 9ecaa73): keystrokes typed during the mouse bring-up are dropped, and a lost break leaves the key down, so its next make is reported as an autorepeat (value 2); a mouse hot-plug (`AA 00`) is fed to the mouse decoder, which takes 0xAA as a packet start and gives one garbage packet.
+- **Non-virtio PCI matches are logged and not started** (Task 13, ea6cf5a): §13.1's generic PCI path; virtio is the only one needed now.
+- **`sumi-virtio`** (912360b): `Caps::parse` checks a capability's length before its BAR, so a capability naming BAR 6 or 7 fails the parse instead of being ignored (virtio §4.1.4; stricter); a device queue size of 0 becomes 1 instead of "queue unavailable"; `SplitQueue::new` panics on a misaligned page (a programming error, kept and documented).
+
+**Tests and tooling**
+- **The target clippy warning in `fpu_tls.rs`** (`is_multiple_of`, from phase 5): user programs' clippy is not part of `xtask test`, so it was never caught. Fix it and run target clippy in the suite.
+- **The comment at `sumi-initrd` `tests.rs` ~333 says "last slash"** where the split takes the first slash that leaves a short enough name (Task 7, abc3dcb).
 
 ## Phase 7: consoles
 
@@ -112,6 +183,12 @@ Closed by phase 5 (branch `phase5`); kept here as a record. Commits are on that 
 
 **When there is no framebuffer**, the banner isn't the first log line.
 
+**Moved here from phase 6** (spec §16)
+- **Job suspend** (spec §3.5) is not built. Its first users are the shell's job control (Ctrl+Z) and the debugger; nothing in phase 6 needed it.
+- **An admin check on `/svc/devices` `Restart`**, once accounts exist (spec §13.1). In phase 6 anyone whose namespace holds `/svc/devices` may restart a driver.
+
+**Found in phase 6**: the console font has no glyph for `→` or `…`, which `fudebako` and `devdemo` log (`fudebako  i8042 → /dev/kbd0 /dev/mouse0`, `devdemo  blk0: 8192 sectors, sector 0 "SUMI…"`): the framebuffer shows a replacement mark; serial shows them.
+
 
 ## Phase 16: real hardware
 
@@ -120,6 +197,11 @@ Closed by phase 5 (branch `phase5`); kept here as a record. Commits are on that 
 - **#XM delivery is untested (ruling S18).** TCG never raises #XM; an unmasked SSE exception only sets the flag. Test it on KVM or hardware. Also make `simd_fault_kills_only_its_process` accept `Killed { vector: 19 }` or `Exited(2)` under TCG, so a QEMU that does deliver #XM still passes.
 - **Intel null-selector behaviour.** Fixed in phase 5 (1befd73) by loading null DS/ES/FS/GS. Verify on hardware that a ring-3 `iretq` keeps the FS base.
 - **TSC.** The clock assumes an invariant TSC synchronised across cores (spec §5.1); the AP check only warns. Revisit with the target PC.
+
+**Moved here from phase 6** (spec §16)
+- **`klog` costs about 16 ms per line on real serial** (a 115200-baud UART). QEMU's UART is not rate-limited, so the cost never shows in the VM; buffering it means a second log path through panics, best built with the real machine in front of us.
+- **ECAM, an IOMMU, spreading interrupts across cores, the I/O permission bitmap** (services spec §6). Without an IOMMU, `fudebako` and every driver can reach all physical memory through DMA, so they are trusted system code.
+- **MAXPHYADDR and memory encryption** (see "Phase 6: services — deferred", Kernel).
 
 ## Dev tooling (any time)
 

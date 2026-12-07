@@ -90,6 +90,12 @@ const PROGRAMS: &[Program] = &[
         initrd: Some(("bin/virtio-blk", Ramdisk::All)),
     },
     Program {
+        package: "devdemo",
+        bin: "devdemo",
+        embed: None,
+        initrd: Some(("bin/devdemo", Ramdisk::All)),
+    },
+    Program {
         package: "testprogs",
         bin: "fault_null",
         embed: Some("SUMI_TEST_FAULT_NULL_ELF"),

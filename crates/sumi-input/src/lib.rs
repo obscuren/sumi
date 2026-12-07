@@ -6,6 +6,8 @@
 //! - [`Nodes`]: a driver's input nodes and the connections to them: which open makes a node
 //!   connection or a reader, one reader per node (`BUSY` for another), events queued between
 //!   flushes, and a drop logged once per episode.
+//! - [`reader`]: the reading side, what a reader of the events makes of them (a key's name,
+//!   mouse motion summed over an interval).
 //!
 //! Its own crate rather than `sumi-ps2` (a PS/2 byte decoder, which knows nothing of the input
 //! protocol) or `sumi-proto` (the wire encoding only): every input driver (virtio-input, USB
@@ -16,6 +18,8 @@ extern crate alloc;
 
 #[cfg(test)]
 extern crate std;
+
+pub mod reader;
 
 #[cfg(test)]
 mod tests;

@@ -1,3 +1,6 @@
+//! Host tests of the configuration grammar: every key and kind, every error with its line
+//! number, the checks across nodes, random input, and the configurations the ramdisks ship.
+
 use super::*;
 use alloc::string::ToString;
 use alloc::vec;
@@ -609,7 +612,7 @@ fn errors_far_down_name_their_line() {
 fn shipped_configs_load() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
     let names: Vec<&str> = normal.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["fudebako", "apps", "echo", "cores"]);
+    assert_eq!(names, ["fudebako", "apps", "echo", "devdemo", "cores"]);
     // The device manager as spec §12.3 gives it, in both configurations.
     let test = load(include_str!("../../../user/testconf/services.conf")).unwrap();
     for config in [&normal, &test] {
@@ -629,6 +632,13 @@ fn shipped_configs_load() {
     }
     let apps = &normal.nodes[1];
     assert_eq!(apps.limits.max_priority, Some(16), "ruling F42");
+    // The demo as spec §12.3 gives it: it sees the devices and echo, nothing else.
+    let devdemo = &normal.nodes[3];
+    assert_eq!(devdemo.parent.as_deref(), Some("apps"));
+    assert_eq!(devdemo.program.as_deref(), Some("/boot/bin/devdemo"));
+    assert_eq!(devdemo.restart, Restart::Never);
+    assert_eq!(devdemo.ns, ["/dev", "/svc/echo"]);
+    assert!(devdemo.publish.is_empty() && devdemo.bind.is_none() && devdemo.grants.is_empty());
     let top: Vec<&str> = test.children_of(ROOT).map(|n| n.name.as_str()).collect();
     assert_eq!(top, ["fudebako", "crashy", "tests", "flaky"]);
     for name in &top[1..] {
