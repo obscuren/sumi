@@ -91,9 +91,10 @@ async fn unknown_commands_are_red_even_while_typing() {
     let pieces = hl.pieces("nosuchcmdfude arg", 3);
     assert_eq!(pieces[0], (red, "nosuchcmdfude".to_owned()));
     // A known command is not.
-    let pieces = hl.pieces("echo hi | nosuchcmdfude", 2);
+    // (The cursor's stage, the second, is underlined.)
+    let pieces = hl.pieces("echo hi | nosuchcmdfude", 23);
     assert_eq!(pieces[0], (command, "echo".to_owned()));
-    assert!(pieces.contains(&(red, "nosuchcmdfude".to_owned())), "{pieces:?}");
+    assert!(pieces.contains(&(red.underline(), "nosuchcmdfude".to_owned())), "{pieces:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -9,6 +9,8 @@ pub struct Stage {
     pub range: Range<usize>,
     /// Its words, as written (quotes kept).
     pub words: Vec<String>,
+    /// Each word's byte range in the line.
+    pub spans: Vec<Range<usize>>,
 }
 
 fn is_separator(op: &str) -> bool {
@@ -35,12 +37,43 @@ pub fn stages(line: &str) -> Vec<Stage> {
                     Some(st) => {
                         st.range.end = e;
                         st.words.push(word);
+                        st.spans.push(s..e);
                     }
-                    None => cur = Some(Stage { range: s..e, words: vec![word] }),
+                    None => cur = Some(Stage { range: s..e, words: vec![word], spans: std::iter::once(s..e).collect() }),
                 }
             }
         }
     }
     out.extend(cur);
     out
+}
+
+/// Where Alt+→ goes from `cursor`: the start of the next stage, or the end.
+#[must_use]
+pub fn next_stage(line: &str, cursor: usize) -> usize {
+    stages(line)
+        .iter()
+        .map(|s| s.range.start)
+        .find(|&start| start > cursor)
+        .unwrap_or(line.len())
+}
+
+/// Where Alt+← goes from `cursor`: the start of this stage, or of the one
+/// before if already there.
+#[must_use]
+pub fn previous_stage(line: &str, cursor: usize) -> usize {
+    stages(line)
+        .iter()
+        .map(|s| s.range.start)
+        .rfind(|&start| start < cursor)
+        .unwrap_or(0)
+}
+
+/// The stage the cursor is in (or right after), if any.
+#[must_use]
+pub fn stage_at(line: &str, cursor: usize) -> Option<Stage> {
+    stages(line)
+        .into_iter()
+        .rfind(|s| s.range.start <= cursor)
+        .filter(|s| cursor <= s.range.end || line[s.range.end..cursor].trim().is_empty())
 }

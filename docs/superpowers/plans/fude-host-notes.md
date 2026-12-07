@@ -16,7 +16,7 @@ Status: 2026-12-07. Fude is built on brush (decision: Fude spec `2026-12-06-fude
           BASH_PATH=/opt/homebrew/bin/bash cargo +1.98 test -p brush-shell --test brush-compat-tests
 
       With GNU bash 5.3.20(1)-release: 3614 cases, 2757 passed, **1 failed**, 856 known to fail, 54 skipped. The one failure is an *unexpected success*: "empty PATH entry is passed to the command as the working directory" (`brush-shell/tests/cases/compat/path_search.yaml`) is marked as a known failure, but on macOS it passes by accident. It copies `/usr/bin/env` and runs the copy, and macOS kills a copied system binary (SIGKILL, status 137), so both shells exit 1 with no output and match. It's a quirk of the macOS host, not a brush problem, and not patched.
-  - Fude: `cd fude && cargo test` (2 tests: the launcher seam, both pass).
+  - Fude: `cd fude && cargo test`: 41 tests in 7 files (launcher, prompt, editor, peek, narrow, search, stages), all pass; `cargo clippy --all-targets` clean.
 - Running it: `cd fude && cargo run` gives an interactive shell with brush's own line editor; `cargo run -- -c 'CMDS'` runs commands. `FUDE_LOG_LAUNCHES=1` prints every program the launcher starts.
 
 ## Where code goes
@@ -34,7 +34,6 @@ Status: 2026-12-07. Fude is built on brush (decision: Fude spec `2026-12-06-fude
 
 ## Known on the host
 
-- The default prompt shows `fude-0.6$`: `\v` is hard-wired to brush-core's version. Fude's own prompt replaces it later.
 - Typed-ahead input sent before the editor starts is dropped (raw-mode switch); normal typing is fine.
 
 ## Deferred to phase 7
@@ -44,8 +43,7 @@ Status: 2026-12-07. Fude is built on brush (decision: Fude spec `2026-12-06-fude
 - A `target_os = "sumi"` branch in brush's platform layer (`brush-core/src/sys.rs`) and its cfgs (a Sumi patch).
 - Pipes between pipeline stages, and the terminal protocol for the line editor.
 - Job control: children from `from_future` have no pid, so `$!`, `jobs -p`, `kill` and Ctrl-Z don't reach them; needs a small brush patch to give such children an ID.
-- reedline as the editor (fish-style hints, menus), after brush's own `vt` editor.
-- Fude's features: peek, the prompt, `only` (narrowing).
+- reedline on Sumi: it needs the terminal protocol above (the host features below are built and tested on macOS).
 
 ## Fude features on the host
 
@@ -85,3 +83,11 @@ Spec: Fude spec §1–4. Choices the spec doesn't settle are marked [proposal].
 ### 5. Ctrl+R history search
 - Ctrl+R opens a list over Fude's history, searched with the whole line as the query. Typing narrows it, ↑/↓ or Ctrl+R move, and Enter puts the command in the line without running it.
 - Matching is fuzzy: query characters in order, case ignored. [proposal] Scoring: runs of matching characters, word starts and a whole-substring match score higher, and gaps cost a little. A command run in this folder gets +100 and recency up to +30. Duplicates collapse to their best entry. Each row says where the command ran ("here", or the folder).
+
+### 6. Completions with descriptions; moving by stage
+- Tab completions carry a short description, shown dimmed; with descriptions reedline's menu becomes one column. For a command name: a builtin's own short description (brush's help text), `function`, `alias for …`, `keyword`, or `in <folder>` for a program on `PATH`. For a flag (a word starting with `-`): the command's completion file.
+- [proposal] Completion files: `~/.config/fude/completions/<command>` (`$XDG_CONFIG_HOME`; `$FUDE_COMPLETIONS` overrides the folder). One line per flag: its names, then two or more spaces or a tab, then the description; `#` starts a comment. Flags in the file that brush didn't offer are added. Fude's own builtins describe theirs (`always -r`). On Sumi, tools would generate these from their argument parsers.
+- brush offers no command names for the first word after `|`, `;` or `&&`; Fude completes that word as if its stage were the whole line and moves the result back into place (Fude-side, no brush patch).
+- Moving by stage: [proposal] Alt+→ goes to the start of the next stage (or the end of the line), Alt+← to the start of this stage, or of the one before when already there. Stages are the simple commands between `|`, `|&`, `||`, `&&`, `;`, `&` and parentheses, from brush's tokenizer.
+- [proposal] The stage highlight is an underline over the stage under the cursor, only when the line has more than one stage; colours stay as in §2.
+- Tests: `fude/tests/stages.rs` (splitting, jumps, underline, command and flag descriptions, file parsing).

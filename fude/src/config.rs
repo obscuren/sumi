@@ -5,6 +5,15 @@ use std::path::{Path, PathBuf};
 
 use brush_core::ShellExtensions;
 
+/// Fude's config folder: `$XDG_CONFIG_HOME/fude`, else `~/.config/fude`.
+#[must_use]
+pub fn config_dir() -> Option<PathBuf> {
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+        return Some(Path::new(&x).join("fude"));
+    }
+    std::env::var_os("HOME").map(|h| Path::new(&h).join(".config/fude"))
+}
+
 /// Where the init file is: `$FUDE_INIT` if set, else
 /// `$XDG_CONFIG_HOME/fude/init`, else `~/.config/fude/init`.
 #[must_use]

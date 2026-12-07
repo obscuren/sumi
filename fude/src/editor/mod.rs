@@ -11,8 +11,9 @@ mod highlight;
 pub mod peek;
 mod hint;
 pub mod search;
+pub mod stage_keys;
 mod validate;
-pub(crate) mod complete;
+pub mod complete;
 
 pub use highlight::{FudeHighlighter, style_for};
 pub use hint::{FudeHinter, markers};
@@ -113,6 +114,7 @@ impl ReedlineBackend {
             let _ = rl_history.save(HistoryItem::from_command_line(e.command.clone()));
         }
 
+        let mirror = stage_keys::Mirror::default();
         let menu = ColumnarMenu::default()
             .with_name(COMPLETION_MENU)
             .with_marker("")
@@ -131,7 +133,7 @@ impl ReedlineBackend {
                     None => hinter,
                 }
             }))
-            .with_highlighter(Box::new(FudeHighlighter::new(shell.clone())))
+            .with_highlighter(Box::new(FudeHighlighter::new(shell.clone()).with_mirror(mirror.clone())))
             .with_validator(Box::new(FudeValidator::new(shell.clone())))
             .with_completer(Box::new(complete::FudeCompleter::new(shell.clone())))
             .with_quick_completions(true)
@@ -148,7 +150,7 @@ impl ReedlineBackend {
                 ),
                 completer: Box::new(search::HistorySearch::new(shell.clone(), history.clone())),
             })
-            .with_edit_mode(Box::new(Emacs::new(key_bindings())))
+            .with_edit_mode(Box::new(stage_keys::StageKeys::new(Emacs::new(key_bindings()), mirror)))
             .use_bracketed_paste(true);
 
         Ok(Self { editor, history, tracker })
