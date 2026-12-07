@@ -411,14 +411,14 @@ mod tests {
     });
 
     ktest!(close_while_other_thread_waits, {
-        // `wait_one` through a closed handle, `waitset_wait` through a closed wait set, and
+        // `wait_one` through a closed handle, `port_wait` through a closed port, and
         // `wait_one` through a handle moved out in a message: each ends with `BadHandle`.
         let job = child_job(JobLimits::UNLIMITED);
         let p = start_mode(&job, TEST_THREAD_RULES_ELF, "close");
         assert_eq!(
             ended_within(&p, 30 * SECOND),
             Some(ExitStatus::Exited(0)),
-            "10+, 20+, 30+: the wait_one, waitset_wait and moved case failed"
+            "10+, 20+, 30+: the wait_one, port_wait and moved case failed"
         );
         drop(p);
         assert_eq!(job.usage(), JobLimits::default());

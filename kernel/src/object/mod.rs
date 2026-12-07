@@ -6,6 +6,7 @@ pub mod futex;
 pub mod handle;
 pub mod job;
 pub mod memory;
+pub mod port;
 pub mod wait;
 
 use alloc::sync::Arc;
@@ -22,8 +23,8 @@ pub enum Object {
     DebugLog,
     /// One end of a channel.
     Channel(Arc<channel::End>),
-    /// A set of objects to wait on at once.
-    WaitSet(Arc<wait::WaitSet>),
+    /// A port: a queue of packets, posted by observations (`wait_async`) or queued by hand.
+    Port(Arc<port::Port>),
     /// A memory object.
     Memory(Arc<memory::MemoryObject>),
     /// A job; `SPAWN` lets the holder start processes in it.

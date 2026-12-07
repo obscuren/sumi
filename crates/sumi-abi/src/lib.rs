@@ -24,8 +24,9 @@ pub const SYS_EXIT: u64 = 2;
 /// `yield()`: gives up the CPU to the next ready thread; returns 0.
 pub const SYS_YIELD: u64 = 3;
 /// `handle_close(h)`: removes `h` from the caller's handle table; returns 0. Threads waiting
-/// through `h` ([`SYS_WAIT_ONE`], or [`SYS_WAITSET_WAIT`] on a wait set) wake and get
-/// `BadHandle`; wait-set entries added through `h` die (see [`SYS_WAITSET_ADD`]).
+/// through `h` ([`SYS_WAIT_ONE`], or [`SYS_PORT_WAIT`] on a port) wake and get `BadHandle`;
+/// the observations made through `h` are cancelled, and a packet one of them queued that
+/// nobody has read yet is taken back out of its port (see [`SYS_WAIT_ASYNC`]).
 pub const SYS_HANDLE_CLOSE: u64 = 4;
 /// `handle_duplicate(h, rights)`: a new handle to the object of `h` with `rights`, which must
 /// be a subset of the rights of `h`; `h` needs [`rights::DUPLICATE`]. Returns the new handle.
@@ -87,46 +88,13 @@ pub const SYS_CHANNEL_READ: u64 = 8;
 /// closes as soon as its last holder lets go, whoever is waiting on it.
 ///
 /// Errors: for `h` `BadHandle` (also once `h` no longer names the object, as above),
-/// `WrongType` (the object has no signals: a debug log or a wait set) or `AccessDenied`;
+/// `WrongType` (the object has no signals: a debug log, a memory object, a job) or
+/// `AccessDenied`;
 /// `Invalid` if `signals` does not fit 32 bits; `TimedOut`.
 pub const SYS_WAIT_ONE: u64 = 9;
-/// `waitset_create()`: creates an empty wait set, charged to the caller's job, and returns
-/// its handle, with [`rights::WAIT`], [`rights::DUPLICATE`] and [`rights::TRANSFER`].
-/// `NoMemory` if the caller's job or handle table has no room.
-pub const SYS_WAITSET_CREATE: u64 = 10;
-/// `waitset_add(ws, h, signals, key)`: adds an entry to the wait set `ws` that is ready while
-/// the object of `h` asserts any of `signals`; `waitset_wait` reports it by `key`. Both
-/// handles need [`rights::WAIT`]. Returns 0.
-///
-/// The entry follows the handle, not the object: it is reported only while `h` still names
-/// the object in the caller's handle table. Once `h` is closed or transferred, the entry is
-/// dead, is never reported, and leaves the set by itself. It does not keep its object alive,
-/// not even while a thread waits on the set. Each entry is charged to the job of the process
-/// that created the set.
-///
-/// Errors: for `ws` `BadHandle`, `WrongType` or `AccessDenied`; then the same for `h`
-/// (`WrongType` for an object without signals, a wait set included); `Invalid` if `signals`
-/// does not fit 32 bits or `key` is already in the set; `NoMemory` if the set already has
-/// [`WAITSET_MAX`] entries or the job has no room.
-pub const SYS_WAITSET_ADD: u64 = 11;
-/// `waitset_remove(ws, key)`: removes the entry with `key` from the wait set `ws`, which
-/// needs [`rights::WAIT`]. Returns 0. `Invalid` if no entry has `key` (an entry whose handle
-/// was closed or transferred is gone already).
-pub const SYS_WAITSET_REMOVE: u64 = 12;
-/// `waitset_wait(ws, out: *mut WaitResult, deadline_ns)`: blocks until an entry of the wait
-/// set `ws`, which needs [`rights::WAIT`], is ready, then writes its key and the signals its
-/// object asserts to `out` and returns 0. Entries are level-triggered: an entry stays ready
-/// until its object stops asserting the signals. When several are ready, successive calls
-/// take turns among them. `deadline_ns` is as for [`SYS_WAIT_ONE`]: absolute, on the
-/// [`SYS_CLOCK_GET`] clock; any time already past polls once; [`WAIT_FOREVER`] never times out.
-///
-/// Like [`SYS_WAIT_ONE`], the wait follows the handle `ws`: if another thread closes `ws` or
-/// moves it out while this one waits, the wait ends with `BadHandle`.
-///
-/// Errors: for `ws` `BadHandle` (also once `ws` no longer names the set, as above),
-/// `WrongType` or `AccessDenied`; `Fault` if `out` is not writable user memory (checked
-/// before blocking); `TimedOut`.
-pub const SYS_WAITSET_WAIT: u64 = 13;
+// 10..=13 were the wait-set calls (`waitset_create`, `waitset_add`, `waitset_remove`,
+// `waitset_wait`), retired in phase 6 for ports ([`SYS_PORT_CREATE`] and on). They return
+// `BadSyscall` and are never reused.
 
 /// `vmo_create(size)`: creates a memory object of `size` bytes rounded up to a multiple of
 /// 4096 (its size from then on; it never changes). Its pages are zeroed and charged to the
@@ -365,6 +333,55 @@ pub const SYS_CLOCK_GET: u64 = 36;
 /// answer may be stale as soon as it returns: for tests and diagnostics. It acts on the caller
 /// alone and needs no handle; it never fails.
 pub const SYS_CPU_CURRENT: u64 = 37;
+/// `port_create()`: creates an empty port, a queue of [`Packet`]s, charged to the caller's
+/// job, and returns its handle, with [`PORT_RIGHTS`]. A port asserts [`SIG_READABLE`] while
+/// it holds a packet. It has no cap on how many objects post to it: every observation
+/// ([`SYS_WAIT_ASYNC`]) and every user packet ([`SYS_PORT_QUEUE`]) is charged to the job that
+/// asked for it. `NoMemory` if the caller's job or handle table has no room.
+pub const SYS_PORT_CREATE: u64 = 38;
+/// `port_wait(port, deadline_ns, out: *mut Packet)`: takes the oldest packet queued in
+/// `port`, which needs [`rights::READ`], writes it to `out` and returns 0; with none queued it
+/// blocks until one arrives. Each packet goes to exactly one caller, however many wait on the
+/// port. `deadline_ns` is as for [`SYS_WAIT_ONE`]: absolute, on the [`SYS_CLOCK_GET`] clock;
+/// any time already past, `0` included, takes a packet only if one is queued;
+/// [`WAIT_FOREVER`] never times out.
+///
+/// Like [`SYS_WAIT_ONE`], the wait follows the handle: if another thread closes `port` or
+/// moves it out while this one waits, the wait ends with `BadHandle`. If writing the packet to
+/// `out` faults, the packet stays at the head of the queue and the call returns `Fault`:
+/// nothing is lost.
+///
+/// Errors: for `port` `BadHandle` (also once `port` no longer names the port, as above),
+/// `WrongType` or `AccessDenied`; `TimedOut`; `Fault` if `out` is not writable user memory.
+pub const SYS_PORT_WAIT: u64 = 39;
+/// `port_queue(port, packet: *const Packet)`: queues a copy of `packet` in `port`, which needs
+/// [`rights::WRITE`], as a user packet: its `kind` is set to [`PACKET_USER`] and its reserved
+/// word to 0. Returns 0. The packet is charged to the caller's job until it is read or the
+/// port is destroyed.
+///
+/// Errors: for `port` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `packet` is not
+/// readable user memory; `NoMemory` if the caller's job has no room.
+pub const SYS_PORT_QUEUE: u64 = 40;
+/// `wait_async(h, signals, port, key)`: a one-shot observation of the object of `h`: the first
+/// time it asserts any of `signals` (`SIG_*` bits), a [`PACKET_SIGNAL`] packet with `key` is
+/// queued in `port` (`data[0]` the signals asked for, `data[1]` every signal the object
+/// asserted then, `data[2]` the [`SYS_CLOCK_GET`] clock then). If one is asserted already, the
+/// packet is queued at once. Then the observation is gone: to keep watching, call it again
+/// after handling the packet. Returns 0.
+///
+/// The observation follows the handle, not the object: when `h` is closed or moved out of the
+/// caller's table (written into a channel, passed at spawn, or dropped when the process ends),
+/// the observation is cancelled, and a packet it queued that nobody has read yet is taken back
+/// out of `port`. It keeps neither the object nor the port open; once the port is destroyed,
+/// it is freed. It is charged to the caller's job until its packet is read or it is
+/// cancelled. Posting never fails: the packet is part of the observation.
+///
+/// Errors: for `h` `BadHandle`, `WrongType` (an object without signals, or a port) or
+/// `AccessDenied` (no [`rights::WAIT`]); for `port` `BadHandle`, `WrongType` or
+/// `AccessDenied` (no [`rights::WRITE`]); `Invalid` if `signals` is 0 or does not fit 32 bits;
+/// `NoMemory` if `h` already has 64 observations, armed or with a packet not read yet, or the
+/// caller's job has no room.
+pub const SYS_WAIT_ASYNC: u64 = 41;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -386,8 +403,6 @@ pub const CHANNEL_QUEUE_MAX: usize = 64;
 pub const MAX_GROUPS: usize = 16;
 /// Most handles passed to a new process at spawn.
 pub const SPAWN_MAX_HANDLES: usize = 64;
-/// Most entries in a wait set.
-pub const WAITSET_MAX: usize = 64;
 /// Longest process name, and longest name of a bootstrap handle, in bytes.
 pub const SPAWN_NAME_MAX: usize = 32;
 /// Longest [`SpawnArgs::names`]: a name of at most [`SPAWN_NAME_MAX`] bytes and its NUL for
@@ -408,6 +423,9 @@ pub const OPENED_PROCESS_RIGHTS: u32 =
 pub const DEBUG_PROCESS_RIGHTS: u32 = rights::INSPECT | rights::WAIT | rights::MANAGE;
 /// The rights of a thread handle `thread_create` and `thread_self` return.
 pub const THREAD_RIGHTS: u32 = rights::WAIT | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a port handle `port_create` returns.
+pub const PORT_RIGHTS: u32 =
+    rights::READ | rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
 
 /// The lowest thread priority.
 pub const PRIORITY_MIN: u64 = 0;
@@ -421,7 +439,7 @@ pub const JOB_DEPTH_MAX: usize = 32;
 /// A wait `deadline_ns` that never comes: the wait never times out.
 pub const WAIT_FOREVER: u64 = u64::MAX;
 
-/// Signal: a channel end has a message to read.
+/// Signal: a channel end has a message to read, or a port holds a packet.
 pub const SIG_READABLE: u32 = 1;
 /// Signal: a channel end's peer has room in its queue for another message.
 pub const SIG_WRITABLE: u32 = 2;
@@ -430,6 +448,11 @@ pub const SIG_PEER_CLOSED: u32 = 4;
 /// Signal: a process or a thread has ended (and what it held has been released). Stays
 /// asserted.
 pub const SIG_EXITED: u32 = 8;
+
+/// [`Packet::kind`] of a packet an observation posted ([`SYS_WAIT_ASYNC`]).
+pub const PACKET_SIGNAL: u32 = 1;
+/// [`Packet::kind`] of a packet queued by [`SYS_PORT_QUEUE`].
+pub const PACKET_USER: u32 = 2;
 
 /// What a handle allows its holder to do with the object. Rights only ever shrink.
 pub mod rights {
@@ -729,27 +752,62 @@ impl MsgInfo {
     }
 }
 
-/// What `waitset_wait` reports: the ready entry's key and the signals its object asserts.
-///
-/// It has 4 bytes of tail padding (12 bytes of fields, 16 in all); the kernel writes them as
-/// zero.
+/// What `port_wait` takes from a port: 48 bytes, with no padding but the reserved word, which
+/// the kernel writes as zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
-pub struct WaitResult {
+pub struct Packet {
+    /// The key the observation or the queued packet was given.
     pub key: u64,
-    pub signals: u32,
+    /// [`PACKET_SIGNAL`] or [`PACKET_USER`].
+    pub kind: u32,
+    /// Zero.
+    pub reserved: u32,
+    /// For [`PACKET_SIGNAL`]: the signals asked for, the signals asserted at posting, the clock
+    /// at posting, 0. For [`PACKET_USER`]: as queued.
+    pub data: [u64; 4],
 }
 
-impl WaitResult {
-    /// The bytes of this value as user space sees it, padding included (as zero). The kernel
-    /// copies this image, never the value itself, so no kernel memory leaks through padding.
-    pub fn to_bytes(&self) -> [u8; size_of::<WaitResult>()] {
-        let mut out = [0u8; size_of::<WaitResult>()];
-        let key = core::mem::offset_of!(WaitResult, key);
+impl Packet {
+    /// The bytes of this value as user space sees it, the reserved word written as zero.
+    pub fn to_bytes(&self) -> [u8; size_of::<Packet>()] {
+        let mut out = [0u8; size_of::<Packet>()];
+        let key = core::mem::offset_of!(Packet, key);
         out[key..key + 8].copy_from_slice(&self.key.to_ne_bytes());
-        let signals = core::mem::offset_of!(WaitResult, signals);
-        out[signals..signals + 4].copy_from_slice(&self.signals.to_ne_bytes());
+        let kind = core::mem::offset_of!(Packet, kind);
+        out[kind..kind + 4].copy_from_slice(&self.kind.to_ne_bytes());
+        let data = core::mem::offset_of!(Packet, data);
+        for (i, d) in self.data.iter().enumerate() {
+            out[data + 8 * i..data + 8 * i + 8].copy_from_slice(&d.to_ne_bytes());
+        }
         out
+    }
+
+    /// The packet whose image (as [`to_bytes`](Packet::to_bytes) writes it) is `bytes`; every
+    /// field is read, the reserved word included.
+    pub fn from_bytes(bytes: &[u8; size_of::<Packet>()]) -> Packet {
+        let u64_at = |offset: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[offset..offset + 8]);
+            u64::from_ne_bytes(b)
+        };
+        let u32_at = |offset: usize| {
+            let mut b = [0u8; 4];
+            b.copy_from_slice(&bytes[offset..offset + 4]);
+            u32::from_ne_bytes(b)
+        };
+        let data = core::mem::offset_of!(Packet, data);
+        Packet {
+            key: u64_at(core::mem::offset_of!(Packet, key)),
+            kind: u32_at(core::mem::offset_of!(Packet, kind)),
+            reserved: u32_at(core::mem::offset_of!(Packet, reserved)),
+            data: [
+                u64_at(data),
+                u64_at(data + 8),
+                u64_at(data + 16),
+                u64_at(data + 24),
+            ],
+        }
     }
 }
 
@@ -857,21 +915,13 @@ mod tests {
             (SYS_CHANNEL_CREATE, SYS_CHANNEL_WRITE, SYS_CHANNEL_READ),
             (6, 7, 8)
         );
-        assert_eq!(
-            (
-                SYS_WAIT_ONE,
-                SYS_WAITSET_CREATE,
-                SYS_WAITSET_ADD,
-                SYS_WAITSET_REMOVE,
-                SYS_WAITSET_WAIT
-            ),
-            (9, 10, 11, 12, 13)
-        );
+        // 10..=13 were the wait-set calls, retired in phase 6 and never reused.
+        assert_eq!(SYS_WAIT_ONE, 9);
         assert_eq!(
             (SIG_READABLE, SIG_WRITABLE, SIG_PEER_CLOSED, SIG_EXITED),
             (1, 2, 4, 8)
         );
-        assert_eq!((WAITSET_MAX, WAIT_FOREVER), (64, u64::MAX));
+        assert_eq!(WAIT_FOREVER, u64::MAX);
         assert_eq!(
             (
                 SYS_VMO_CREATE,
@@ -911,6 +961,20 @@ mod tests {
         assert_eq!(SYS_SET_FS_BASE, 33);
         assert_eq!((SYS_FUTEX_WAIT, SYS_FUTEX_WAKE), (34, 35));
         assert_eq!((SYS_CLOCK_GET, SYS_CPU_CURRENT), (36, 37));
+        assert_eq!(
+            (
+                SYS_PORT_CREATE,
+                SYS_PORT_WAIT,
+                SYS_PORT_QUEUE,
+                SYS_WAIT_ASYNC
+            ),
+            (38, 39, 40, 41)
+        );
+        assert_eq!((PACKET_SIGNAL, PACKET_USER), (1, 2));
+        assert_eq!(
+            PORT_RIGHTS,
+            rights::READ | rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER
+        );
         assert_eq!((PRIORITY_MIN, PRIORITY_DEFAULT, PRIORITY_MAX), (0, 16, 31));
         assert_eq!(
             THREAD_RIGHTS,
@@ -940,24 +1004,50 @@ mod tests {
     }
 
     #[test]
-    fn wait_result_layout_is_stable() {
+    fn packet_layout_is_stable() {
         use core::mem::{align_of, offset_of, size_of};
-        // 12 bytes of fields, padded to 16 (ruling R12).
-        assert_eq!((size_of::<WaitResult>(), align_of::<WaitResult>()), (16, 8));
+        // 48 bytes, no padding but the reserved word (ruling R12).
+        assert_eq!((size_of::<Packet>(), align_of::<Packet>()), (48, 8));
         assert_eq!(
-            (offset_of!(WaitResult, key), offset_of!(WaitResult, signals)),
-            (0, 8)
+            (
+                offset_of!(Packet, key),
+                offset_of!(Packet, kind),
+                offset_of!(Packet, reserved),
+                offset_of!(Packet, data)
+            ),
+            (0, 8, 12, 16)
         );
-        let result = WaitResult {
+    }
+
+    #[test]
+    fn packet_bytes_round_trip_with_zero_padding() {
+        let packet = Packet {
             key: 0x1122_3344_5566_7788,
-            signals: 0xaabb_ccdd,
+            kind: PACKET_SIGNAL,
+            reserved: 0xdead_beef,
+            data: [1, 0xaaaa_aaaa_aaaa_aaaa, u64::MAX, 4],
         };
-        let bytes = result.to_bytes();
-        assert_eq!(bytes[12..16], [0; 4], "the padding is zero");
-        // SAFETY: `bytes` is a fully initialised image of a `WaitResult`, which is plain data.
-        let back: WaitResult = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
-        assert_eq!(back, result);
-        assert_eq!(WaitResult::default().to_bytes(), [0; 16]);
+        let bytes = packet.to_bytes();
+        assert_eq!(
+            bytes[12..16],
+            [0; 4],
+            "the reserved word is written as zero"
+        );
+        // SAFETY: `bytes` is a fully initialised image of a `Packet`, which is plain data.
+        let back: Packet = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        assert_eq!(
+            back,
+            Packet {
+                reserved: 0,
+                ..packet
+            }
+        );
+        assert_eq!(Packet::from_bytes(&bytes), back);
+        // `from_bytes` reads every byte, the reserved word included.
+        let mut raw = bytes;
+        raw[12..16].copy_from_slice(&7u32.to_ne_bytes());
+        assert_eq!(Packet::from_bytes(&raw).reserved, 7);
+        assert_eq!(Packet::default().to_bytes(), [0; 48]);
     }
 
     #[test]

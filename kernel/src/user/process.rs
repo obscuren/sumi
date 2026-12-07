@@ -24,8 +24,8 @@
 //! exit, as `Killed { vector: KILL_BY_MANAGE }`), and no new thread starts
 //! (`thread_create` gives `Invalid`). The thread that caused it ends with its own status.
 //! Once the last thread is reaped (`sched`), [`Process::thread_reaped`] releases everything
-//! the process held — its handles (and with them its channels, queued messages, wait sets and
-//! memory objects), its address space with its mappings, its place in its job — and only then
+//! the process held — its handles (and with them its channels, queued messages, ports, the
+//! observations made through its handles, and memory objects), its address space with its mappings, its place in its job — and only then
 //! records how it ended and raises `SIG_EXITED`. So the address space outlives every thread
 //! that could run on it, and whoever sees `SIG_EXITED` sees the job's usage back where it was,
 //! but for the process object itself: its `Arc` (with its name), which lives on while someone
@@ -72,7 +72,7 @@ use crate::object::Object;
 use crate::object::channel::Bootstrap;
 use crate::object::handle::HandleTable;
 use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES, entry_bytes, remove_first};
-use crate::object::wait::{self, ExitSignal, Waitable, WaiterList};
+use crate::object::wait::{self, ExitSignal, Freed, ObserverList, Waitable, WaiterList};
 use crate::sched::{self, ExitStatus, Thread, ThreadId, UserThread};
 use crate::sync::{IrqSpinLock, Mutex, MutexGuard};
 
@@ -346,14 +346,26 @@ impl Process {
     }
 
     /// Closes `h` in the process's table (`handle_close`); `BadHandle` if it names nothing.
-    /// Wakes the threads waiting on its object: a wait through `h` ends with `BadHandle` (see
-    /// `wait::wait_handle`), and a wait-set entry added through it is dropped. The object is
-    /// dropped last, with no lock held: it may be its last reference.
+    /// Cancels the observations made through `h`, under the table's lock (see
+    /// `wait::cancel_observers`), and wakes the threads waiting on its object: a wait through
+    /// `h` ends with `BadHandle` (see `wait::wait_handle`). What the cancel freed and the
+    /// object are dropped last, with no lock held: either may hold a last reference.
     pub fn close_handle(&self, h: Handle) -> Result<(), Error> {
-        let (object, _) = self.handles.lock().remove(h)?;
+        let (object, freed) = {
+            let mut table = self.handles.lock();
+            let (object, _) = table.remove(h)?;
+            let freed = wait::cancel_observers(&object, self.pid, h);
+            (object, freed)
+        };
+        drop(freed);
         wait::wake_waiters_of(&object);
         drop(object);
         Ok(())
+    }
+
+    /// The observations of the process (`wait_async` for `SIG_EXITED`).
+    pub fn observers(&self) -> &Arc<ObserverList> {
+        self.end.observers()
     }
 
     /// Its first thread (ktest builds; 0 before it has started).
@@ -513,7 +525,18 @@ impl Process {
         if live.is_some() {
             self.job.remove_process(self.pid);
         }
-        let handles = core::mem::replace(&mut *self.handles.lock(), HandleTable::new(&self.job));
+        // Every handle leaves the table: the observations made through them are cancelled
+        // under its lock (see `wait::cancel_observers`), and everything is dropped after it.
+        let mut freed = Freed::new();
+        let handles = {
+            let mut table = self.handles.lock();
+            let handles = core::mem::replace(&mut *table, HandleTable::new(&self.job));
+            handles.for_each(|h, object| {
+                freed.append(wait::cancel_observers(object, self.pid, h));
+            });
+            handles
+        };
+        drop(freed);
         drop(handles);
         let space = self.space.lock().take();
         drop(space);
@@ -1020,7 +1043,7 @@ mod tests {
     });
 
     /// Starts the hoarder in `job` and waits until it has taken hold of everything and blocked
-    /// in its wait set. Returns it and the end its report came through (charged to the root
+    /// in `port_wait`. Returns it and the end its report came through (charged to the root
     /// job), with the report still unread.
     fn hoard(job: &Arc<Job>) -> (Arc<Process>, Arc<End>) {
         let (ours, theirs) = channel::create(&Job::root()).expect("room for a channel");
@@ -1070,7 +1093,7 @@ mod tests {
         let (hoarder, ours) = hoard(&job);
         let held = job.usage();
         assert!(held.frames > 0 && held.processes == 1, "{held:?}");
-        // Blocked in `waitset_wait`, it is woken and ends.
+        // Blocked in `port_wait`, it is woken and ends.
         hoarder.kill();
         assert_eq!(wait_ended(&hoarder), Some(KILLED));
         // Everything is released by the time SIG_EXITED is raised, but the process object,

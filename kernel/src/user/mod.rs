@@ -153,6 +153,11 @@ pub static TEST_FUTEX_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FUTEX_RU
 #[cfg(feature = "ktest")]
 pub static TEST_THREAD_STORM_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_THREAD_STORM_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises ports, `wait_async` and signal packets
+/// (`debug_log`, `job` and `exit_zero`, an image it spawns).
+#[cfg(feature = "ktest")]
+pub static TEST_PORT_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_PORT_RULES_ELF"));
+
 /// What init is started with (ruling R4): its bootstrap handles, and their names (each
 /// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority`, `echo_elf` and
 /// `cores_elf` (memory objects holding [`ECHO_ELF`] and [`CORES_ELF`], charged to the root

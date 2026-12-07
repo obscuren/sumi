@@ -166,6 +166,17 @@ impl HandleTable {
         )
     }
 
+    /// Calls `f` with every handle in the table and its object.
+    pub fn for_each(&self, mut f: impl FnMut(Handle, &Object)) {
+        for (index, slot) in self.slots.iter().enumerate() {
+            if let State::Used { object, .. } = &slot.state {
+                let h = Handle::new(index as u32, slot.generation)
+                    .expect("a slot's own handle is encodable");
+                f(h, object);
+            }
+        }
+    }
+
     /// Closes `h`; returns what it held.
     pub fn remove(&mut self, h: Handle) -> Result<(Object, u32), Error> {
         self.slot(h)?;

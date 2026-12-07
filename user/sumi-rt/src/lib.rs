@@ -13,20 +13,20 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub use sumi_abi::{
     DEBUG_PROCESS_RIGHTS, Error, Handle, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, MAP_EXEC,
-    MAP_WRITE, MAX_GROUPS, MsgInfo, OPENED_PROCESS_RIGHTS, PRIORITY_DEFAULT, PRIORITY_MAX,
-    PRIORITY_MIN, PROCESS_RIGHTS, ProcessStatus, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
-    SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp,
-    THREAD_RIGHTS, WAIT_FOREVER, WaitResult, rights,
+    MAP_WRITE, MAX_GROUPS, MsgInfo, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS,
+    PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet, ProcessStatus,
+    SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED,
+    STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS, WAIT_FOREVER, rights,
 };
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
     SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE,
-    SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY,
-    SYS_PROCESS_STATUS, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
-    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_VMO_CREATE, SYS_VMO_MAP,
-    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
-    SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD,
+    SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PORT_CREATE, SYS_PORT_QUEUE,
+    SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SET_FS_BASE,
+    SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
+    SYS_THREAD_STATUS, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE,
+    SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
@@ -341,7 +341,7 @@ pub fn futex_wake_raw(addr: u64, count: u64) -> i64 {
     syscall6(SYS_FUTEX_WAKE, [addr, count, 0, 0, 0, 0])
 }
 
-/// The deadline `ns` nanoseconds from now, for [`wait_one`] and [`waitset_wait`]. Saturates:
+/// The deadline `ns` nanoseconds from now, for [`wait_one`] and [`port_wait`]. Saturates:
 /// a deadline too far away to count becomes [`WAIT_FOREVER`].
 pub fn deadline_after(ns: u64) -> u64 {
     clock_get().saturating_add(ns)
@@ -362,48 +362,56 @@ pub fn wait_one_raw(h: Handle, signals: u64, deadline_ns: u64) -> i64 {
     syscall6(SYS_WAIT_ONE, [h.0 as u64, signals, deadline_ns, 0, 0, 0])
 }
 
-/// Creates an empty wait set; returns its handle.
-pub fn waitset_create() -> Result<Handle, Error> {
-    let h = check(syscall6(SYS_WAITSET_CREATE, [0; 6]))?;
-    u32::try_from(h).map(Handle).map_err(|_| Error::Invalid)
+/// Creates a port (with [`PORT_RIGHTS`]); returns its handle.
+pub fn port_create() -> Result<Handle, Error> {
+    handle(syscall6(SYS_PORT_CREATE, [0; 6]))
 }
 
-/// Adds an entry to the wait set `ws`: ready while the object of `h` asserts any of
-/// `signals`, reported as `key`. The entry leaves the set by itself once the object is gone.
-pub fn waitset_add(ws: Handle, h: Handle, signals: u32, key: u64) -> Result<(), Error> {
-    check(waitset_add_raw(ws, h, signals as u64, key)).map(|_| ())
-}
-
-/// The raw `waitset_add(ws, h, signals, key)` system call: returns 0 or a negative [`Error`]
-/// code.
-pub fn waitset_add_raw(ws: Handle, h: Handle, signals: u64, key: u64) -> i64 {
-    syscall6(
-        SYS_WAITSET_ADD,
-        [ws.0 as u64, h.0 as u64, signals, key, 0, 0],
-    )
-}
-
-/// Removes the entry with `key` from the wait set `ws`.
-pub fn waitset_remove(ws: Handle, key: u64) -> Result<(), Error> {
-    check(syscall6(SYS_WAITSET_REMOVE, [ws.0 as u64, key, 0, 0, 0, 0])).map(|_| ())
-}
-
-/// Blocks until an entry of the wait set `ws` is ready, or the clock reaches `deadline_ns`
-/// (as for [`wait_one`]); returns the entry's key and its object's signals.
-pub fn waitset_wait(ws: Handle, deadline_ns: u64) -> Result<WaitResult, Error> {
-    let mut out = WaitResult::default();
-    check(waitset_wait_raw(
-        ws,
-        &mut out as *mut WaitResult as u64,
+/// Takes the oldest packet queued in `port`, blocking until one is queued or the clock reaches
+/// `deadline_ns` (`TimedOut`; as for [`wait_one`]). Several threads may wait on one port; each
+/// packet goes to one of them.
+pub fn port_wait(port: Handle, deadline_ns: u64) -> Result<Packet, Error> {
+    let mut out = Packet::default();
+    check(port_wait_raw(
+        port,
         deadline_ns,
+        &mut out as *mut Packet as u64,
     ))?;
     Ok(out)
 }
 
-/// The raw `waitset_wait(ws, out, deadline_ns)` system call, with any arguments: returns 0 or
-/// a negative [`Error`] code.
-pub fn waitset_wait_raw(ws: Handle, out: u64, deadline_ns: u64) -> i64 {
-    syscall6(SYS_WAITSET_WAIT, [ws.0 as u64, out, deadline_ns, 0, 0, 0])
+/// The raw `port_wait(port, deadline_ns, out)` system call, with any arguments: returns 0 or a
+/// negative [`Error`] code.
+pub fn port_wait_raw(port: Handle, deadline_ns: u64, out: u64) -> i64 {
+    // Not `readonly`: other threads run while this one blocks, and the kernel writes `out`.
+    syscall6(SYS_PORT_WAIT, [port.0 as u64, deadline_ns, out, 0, 0, 0])
+}
+
+/// Queues a copy of `packet` in `port` as a user packet (its `kind` becomes [`PACKET_USER`]).
+/// It is charged to this process's job until it is read or the port is destroyed.
+pub fn port_queue(port: Handle, packet: &Packet) -> Result<(), Error> {
+    check(syscall6(
+        SYS_PORT_QUEUE,
+        [port.0 as u64, packet as *const Packet as u64, 0, 0, 0, 0],
+    ))
+    .map(|_| ())
+}
+
+/// Asks for one packet in `port`, with `key`, the first time the object of `h` asserts any of
+/// `signals` (at once if it does already). One-shot: call it again after handling the packet
+/// to keep watching. The observation follows `h`: closing `h`, or moving it away, cancels it
+/// and takes its packet back out of the port if nobody has read it yet.
+pub fn wait_async(h: Handle, signals: u32, port: Handle, key: u64) -> Result<(), Error> {
+    check(wait_async_raw(h, u64::from(signals), port, key)).map(|_| ())
+}
+
+/// The raw `wait_async(h, signals, port, key)` system call, with any arguments: returns 0 or a
+/// negative [`Error`] code.
+pub fn wait_async_raw(h: Handle, signals: u64, port: Handle, key: u64) -> i64 {
+    syscall6(
+        SYS_WAIT_ASYNC,
+        [h.0 as u64, signals, port.0 as u64, key, 0, 0],
+    )
 }
 
 /// Creates a memory object of `size` bytes (rounded up to 4096), zeroed; returns its handle.

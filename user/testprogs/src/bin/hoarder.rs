@@ -4,7 +4,8 @@
 //! - a channel whose two ends it holds, with three messages queued that carry handles (a debug
 //!   log, the memory object, and an end of a second channel);
 //! - more debug-log handles, for at least ten handles in all;
-//! - a wait set, in which it blocks with no deadline.
+//! - a port, with an observation of a channel end aimed at it, in which it blocks with no
+//!   deadline.
 //!
 //! Its bootstrap passes `debug_log` and `report`, a channel end whose peer the kernel test
 //! holds; it writes `ready` there just before it blocks. Exits with the number of the step
@@ -14,7 +15,7 @@
 
 use sumi_rt::{
     Handle, MAP_WRITE, SIG_READABLE, WAIT_FOREVER, bootstrap, channel_create, channel_write,
-    handle_duplicate, rights, vmo_create, vmo_map, waitset_add, waitset_create, waitset_wait,
+    handle_duplicate, port_create, port_wait, rights, vmo_create, vmo_map, wait_async,
 };
 
 /// Where the memory object is mapped.
@@ -50,22 +51,22 @@ fn main() -> i64 {
             return 6;
         }
     }
-    // Held now: log, report, vmo, a, b and d; four more make ten, and the wait set eleven.
+    // Held now: log, report, vmo, a, b and d; four more make ten, and the port eleven.
     for _ in 0..4 {
         if handle_duplicate(log, rights::WRITE).is_err() {
             return 7;
         }
     }
-    let Ok(ws) = waitset_create() else {
+    let Ok(port) = port_create() else {
         return 8;
     };
-    if waitset_add(ws, d, SIG_READABLE, 1).is_err() {
+    if wait_async(d, SIG_READABLE, port, 1).is_err() {
         return 9;
     }
     if channel_write(report, b"ready", &[]).is_err() {
         return 10;
     }
     // Nothing ever makes `d` readable: its peer is in flight in `_b`'s queue.
-    let _ = waitset_wait(ws, WAIT_FOREVER);
+    let _ = port_wait(port, WAIT_FOREVER);
     99
 }

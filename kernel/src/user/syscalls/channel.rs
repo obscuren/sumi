@@ -8,7 +8,7 @@ use super::{handle_arg, lookup};
 use crate::object::Object;
 use crate::object::channel::{self, END_RIGHTS, End, Message, OwnerChain};
 use crate::object::handle::HandleTable;
-use crate::object::wait;
+use crate::object::wait::{self, Freed};
 use crate::sched;
 use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
 
@@ -103,7 +103,18 @@ pub(super) fn channel_write(
     // frees its memory and releases its charge.
     let result = channel_end(&table, h, rights::WRITE)
         .and_then(|end| end.write_keeping(message, &mut table, &list[..nhandles], &mut chain));
+    // The handles left the table: the observations made through them are cancelled under its
+    // lock (not under the channel's, which `write_keeping` held), and freed after it.
+    let mut freed = Freed::new();
+    if result.is_ok() {
+        for (object, &moved) in moving.iter().zip(&list[..nhandles]) {
+            if let Some(object) = object {
+                freed.append(wait::cancel_observers(object, process.pid, moved));
+            }
+        }
+    }
     drop(table);
+    drop(freed);
     if result.is_ok() {
         // The handles left the table: a wait through one of them ends (`BadHandle`).
         for object in moving.iter().flatten() {

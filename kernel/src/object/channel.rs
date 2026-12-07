@@ -27,10 +27,11 @@
 //!   `PeerClosed`.
 //! - **Signals.** An end asserts `SIG_READABLE` while its inbound queue is not empty,
 //!   `SIG_WRITABLE` while its peer is open and the peer's queue has room, and
-//!   `SIG_PEER_CLOSED` once the peer is closed. Each end has a waiter list in the shared state;
-//!   every change that can raise a signal wakes it, after the channel lock is released: a write
-//!   wakes the peer's waiters (readable), a read that frees a slot in a full queue wakes the
-//!   peer's (writable), and a close wakes the peer's (peer closed).
+//!   `SIG_PEER_CLOSED` once the peer is closed. Each end has a waiter list and an observer list
+//!   (`wait_async`, see `wait`) in the shared state; every change that can raise a signal wakes
+//!   the one and notifies the other, after the channel lock is released: a write those of the
+//!   peer (readable), a read that frees a slot in a full queue the peer's (writable), and a
+//!   close the peer's (peer closed).
 //!
 //! # Ownership, cycles and teardown
 //!
@@ -87,7 +88,7 @@ use x86_64::instructions::interrupts;
 use super::Object;
 use super::handle::HandleTable;
 use super::job::{Charge, ChargeKind, Job, entry_bytes};
-use super::wait::WaiterList;
+use super::wait::{OBSERVER_LIST_BYTES, ObserverList, WaiterList};
 use crate::sync::{IrqSpinGuard, IrqSpinLock};
 
 /// The rights each end of a new channel gets. Never `DUPLICATE`: an end has one holder.
@@ -127,8 +128,10 @@ fn lock_owners() -> IrqSpinGuard<'static, ()> {
     OWNER_LOCK.lock()
 }
 
-/// What the shared state of a channel costs: the `Core` in its `Arc`.
-const CORE_BYTES: u64 = (size_of::<Core>() + 2 * size_of::<usize>()) as u64;
+/// What the shared state of a channel costs: the `Core` in its `Arc`, and its two observer
+/// lists.
+const CORE_BYTES: u64 =
+    (size_of::<Core>() + 2 * size_of::<usize>()) as u64 + 2 * OBSERVER_LIST_BYTES;
 /// What each end costs: the `End` in its `Arc`.
 pub const END_BYTES: u64 = (size_of::<End>() + 2 * size_of::<usize>()) as u64;
 /// What a message costs besides its payload bytes: its entry in a queue, the `Arc` that shares
@@ -143,6 +146,9 @@ struct Core {
     state: IrqSpinLock<State>,
     /// `waiters[s]`: the threads waiting on end `s`.
     waiters: [WaiterList; 2],
+    /// `observers[s]`: the observations of end `s` (shared: an observation keeps its list
+    /// alive, not the channel).
+    observers: [Arc<ObserverList>; 2],
     /// [`CORE_BYTES`], to the creator's job.
     _charge: Charge,
 }
@@ -303,6 +309,7 @@ pub fn create(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
             owners: [None, None],
         }),
         waiters: [WaiterList::new(), WaiterList::new()],
+        observers: [ObserverList::new(), ObserverList::new()],
         _charge: core,
     });
     let end = |side, charge| {
@@ -330,8 +337,13 @@ impl End {
         &self.core.waiters[self.side]
     }
 
-    /// What a wait-set waiter holds of this end while it waits: its signals and waiter list,
-    /// without keeping the end open.
+    /// The observations of this end.
+    pub fn observers(&self) -> &Arc<ObserverList> {
+        &self.core.observers[self.side]
+    }
+
+    /// What a waiter through a handle holds of this end while it waits: its signals and
+    /// waiter list, without keeping the end open.
     pub fn watch(&self) -> EndWatch {
         EndWatch {
             core: self.core.clone(),
@@ -422,9 +434,11 @@ impl End {
             message.handles.push(moved);
         }
         state.queues[peer].append(&mut entry);
+        let asserted = signals(&state, peer);
         drop(state);
         // The peer is readable now.
         self.core.waiters[peer].wake_all();
+        self.core.observers[peer].notify(asserted);
         Ok(())
     }
 
@@ -527,10 +541,12 @@ impl End {
         let mut message = state.queues[self.side]
             .pop_front()
             .expect("the queue held this message above");
+        let asserted = signals(&state, peer);
         drop(state);
         if was_full {
             // The peer is writable again.
             self.core.waiters[peer].wake_all();
+            self.core.observers[peer].notify(asserted);
         }
         // `table` (locked by the caller) holds clones of every handle now, so these drops tear
         // nothing down. The channel ends among them are no longer in flight; `owners` is held
@@ -574,18 +590,21 @@ impl End {
     }
 
     /// Marks this end closed and takes its inbound queue: once it is closed, nobody can read
-    /// it. What it wrote stays with its peer, whose waiters are woken (peer closed). Its own
-    /// waiters are woken too: only waiters that watch it without holding it can be on its
-    /// list now (wait-set waiters, and `wait_one` waiters through `wait::wait_handle`), and
-    /// they find it closed (a wait set drops the entry, `wait_handle` returns `BadHandle`).
+    /// it. What it wrote stays with its peer, whose waiters are woken and observations
+    /// notified (peer closed). Its own waiters are woken too: only waiters that watch it
+    /// without holding it can be on its list now (`wait_one` waiters through
+    /// `wait::wait_handle`), and they find it closed (`BadHandle`). Its own observations were
+    /// all cancelled when the handles they were made through left their tables.
     fn close(&self) -> LinkedList<Message> {
         let mut state = self.core.state.lock();
         let was_open = core::mem::replace(&mut state.open[self.side], false);
         state.owners[self.side] = None;
         let queue = core::mem::take(&mut state.queues[self.side]);
+        let asserted = signals(&state, self.peer());
         drop(state);
         if was_open {
             self.core.waiters[self.peer()].wake_all();
+            self.core.observers[self.peer()].notify(asserted);
             self.core.waiters[self.side].wake_all();
         }
         queue
@@ -694,7 +713,7 @@ fn signals(state: &State, side: usize) -> u32 {
     signals
 }
 
-/// A channel end as a wait-set waiter sees it for the length of a wait ([`End::watch`]): it
+/// A channel end as a waiter through a handle sees it for the length of a wait ([`End::watch`]): it
 /// keeps the channel's shared state, and so the end's waiter list, alive, but not the end,
 /// which still closes when its last holder lets go. The state is charged to the channel's
 /// creator for as long as it lives.

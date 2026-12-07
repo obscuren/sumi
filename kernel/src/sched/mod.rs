@@ -182,13 +182,15 @@
 //!
 //! # Locks
 //!
-//! The full order (controller ruling S13), outermost first, in two chains:
-//! 1. waiter lists (futex buckets among them), then a core's timer queue, then a thread's own
-//!    lock (`Thread::sched`), then a core's run queue (and the reaper's queue);
+//! The full order (controller ruling S13, merged with phase 6's observations and ports, ruling
+//! F47), outermost first, in two chains:
+//! 1. a process's handle table, then an observer list, then a port's queue (`object::wait`'s
+//!    "Locks"), then waiter lists (futex buckets among them), then a core's timer queue, then
+//!    a thread's own lock (`Thread::sched`), then a core's run queue (and the reaper's queue);
 //! 2. a process's list of threads (`process`'s "Life and death"), then the registry
 //!    ([`THREADS`]), a thread's own lock and a core's run queue, in that order. The list's
-//!    lock also nests the process's handle-table lock: `Process::start_created` puts a new
-//!    thread's handle in under it.
+//!    lock also nests the process's handle-table lock, only to insert: `Process::start_created`
+//!    puts a new thread's handle in under it. No cancel of observations runs under it.
 //!
 //! Waiter lists and timer queues never nest with a process's list of threads, in either
 //! direction. A process starts its threads ([`start`]) and kills them ([`kill`]) under its
@@ -197,7 +199,7 @@
 //! timer-queue locks, and never two run-queue locks (stealing takes the victim's queue lock
 //! alone, then the thread's and its own). All are `IrqSpinLock`s, so a timer tick can never
 //! interrupt a holder (on the same CPU) and deadlock against it. No last reference to a thread
-//! is dropped under any of them.
+//! (or a process, channel end, memory object or port) is dropped under any of them.
 
 mod runqueue;
 mod thread;

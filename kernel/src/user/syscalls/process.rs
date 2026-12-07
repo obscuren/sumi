@@ -19,7 +19,7 @@ use crate::object::Object;
 use crate::object::handle::HandleTable;
 use crate::object::job::{Charge, ChargeKind, Job};
 use crate::object::memory::MemoryObject;
-use crate::object::wait;
+use crate::object::wait::{self, Freed};
 use crate::sched::{self, ExitStatus};
 use crate::user::identity::Identity;
 use crate::user::process::{self, Process, names_match};
@@ -150,10 +150,16 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
         drop(prepared);
         return Err(e);
     }
+    // The handles leave the table: the observations made through them are cancelled under its
+    // lock, and freed after it.
+    let mut freed = Freed::new();
     for (slot, &h) in moved.iter_mut().zip(list) {
-        *slot = Some(table.remove(h).expect("checked above, under the same lock"));
+        let (object, rights) = table.remove(h).expect("checked above, under the same lock");
+        freed.append(wait::cancel_observers(&object, caller.pid, h));
+        *slot = Some((object, rights));
     }
     drop(table);
+    drop(freed);
     // The handles left the table: a wait through one of them ends (`BadHandle`).
     for (object, _) in moved.iter().flatten() {
         wait::wake_waiters_of(object);

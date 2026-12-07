@@ -17,9 +17,8 @@ use sumi_rt::{
     Error, Handle, MsgInfo, ProcessStatus, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
     STATUS_EXITED, STATUS_RUNNING, ThreadHandle, WAIT_FOREVER, bootstrap, channel_create,
     channel_read_blocking, channel_write, clock_get, cpu_current, deadline_after, handle_close,
-    handle_duplicate, rights, spawn_thread, thread_create_raw, thread_exit, thread_self,
-    thread_set_priority, thread_status, wait_one, waitset_add, waitset_create, waitset_wait,
-    yield_now,
+    handle_duplicate, port_create, port_wait, rights, spawn_thread, thread_create_raw, thread_exit,
+    thread_self, thread_set_priority, thread_status, wait_one, yield_now,
 };
 
 macro_rules! check {
@@ -370,7 +369,7 @@ fn while_waiting(
 }
 
 /// Closing (or moving) a handle another thread waits through ends that wait with `BadHandle`:
-/// `wait_one` on a channel end closed, `waitset_wait` on a wait set closed, and `wait_one` on
+/// `wait_one` on a channel end closed, `port_wait` on a port closed, and `wait_one` on
 /// a channel end moved out in a `channel_write`. Exits with 0 if all held.
 fn close() -> i64 {
     let five_s = || deadline_after(5_000_000_000);
@@ -383,12 +382,13 @@ fn close() -> i64 {
     }) {
         return 10 + e;
     }
-    // waitset_wait, the set closed.
-    let (Ok(ws), Ok((b, _b_peer))) = (waitset_create(), channel_create()) else {
+    // port_wait, the port closed (ruling S16, carried over to ports).
+    let Ok(port) = port_create() else {
         return 2;
     };
-    check!(3, waitset_add(ws, b, SIG_READABLE, 1) == Ok(()));
-    if let Err(e) = while_waiting(ws, Action::Close, || waitset_wait(ws, five_s()).map(|_| ())) {
+    if let Err(e) = while_waiting(port, Action::Close, || {
+        port_wait(port, five_s()).map(|_| ())
+    }) {
         return 20 + e;
     }
     // wait_one, the handle moved out.
