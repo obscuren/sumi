@@ -81,3 +81,7 @@ Spec: Fude spec §1–4. Choices the spec doesn't settle are marked [proposal].
 - The `◇` marker: each narrowed stage shows `◇` and its items as written (`◇ .`, `◇ ~/p net`) in teal after the line, next to any suggestion. [proposal] It is drawn in the suggestion area, so it shows while the cursor is at the end of the line. → never inserts it.
 - Never pretending: macOS can't enforce any of this. `only` says "narrowing not enforced on this host" each time it runs, and so does `reach`. A rule says it on the command's own stderr at each launch. Peeks stay quiet. Each launch record carries the narrowing it would have had (`LaunchRecord::narrowing`, `by_rule`), which is what the tests check through a fake launcher.
 - On Sumi (phase 7 and later): the launcher turns the narrowing into the handles given at spawn: folders need per-process namespaces (phase 6) and files, `net` needs networking (phase 11).
+
+### 5. Ctrl+R history search
+- Ctrl+R opens a list over Fude's history, searched with the whole line as the query. Typing narrows it, ↑/↓ or Ctrl+R move, and Enter puts the command in the line without running it.
+- Matching is fuzzy: query characters in order, case ignored. [proposal] Scoring: runs of matching characters, word starts and a whole-substring match score higher, and gaps cost a little. A command run in this folder gets +100 and recency up to +30. Duplicates collapse to their best entry. Each row says where the command ran ("here", or the folder).

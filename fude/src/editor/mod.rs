@@ -10,6 +10,7 @@
 mod highlight;
 pub mod peek;
 mod hint;
+pub mod search;
 mod validate;
 pub(crate) mod complete;
 
@@ -73,6 +74,14 @@ fn key_bindings() -> reedline::Keybindings {
     );
     kb.add_binding(KeyModifiers::SHIFT, KeyCode::BackTab, ReedlineEvent::MenuPrevious);
     kb.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('r'),
+        ReedlineEvent::UntilFound(vec![
+            ReedlineEvent::Menu(search::SEARCH_MENU.to_owned()),
+            ReedlineEvent::MenuNext,
+        ]),
+    );
+    kb.add_binding(
         KeyModifiers::ALT,
         KeyCode::Enter,
         ReedlineEvent::ExecuteHostCommand(peek::PEEK_COMMAND.to_owned()),
@@ -127,6 +136,18 @@ impl ReedlineBackend {
             .with_completer(Box::new(complete::FudeCompleter::new(shell.clone())))
             .with_quick_completions(true)
             .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
+            .with_menu(ReedlineMenu::WithCompleter {
+                menu: Box::new(
+                    reedline::ListMenu::default()
+                        .with_name(search::SEARCH_MENU)
+                        .with_input_mode(reedline::InputMode::FullBuffer)
+                        .with_marker("search: ")
+                        .with_page_size(10)
+                        .with_description_text_style(nu_ansi_term::Style::new().fg(crate::style::term::DIM))
+                        .with_selected_text_style(nu_ansi_term::Style::new().bold().reverse()),
+                ),
+                completer: Box::new(search::HistorySearch::new(shell.clone(), history.clone())),
+            })
             .with_edit_mode(Box::new(Emacs::new(key_bindings())))
             .use_bracketed_paste(true);
 

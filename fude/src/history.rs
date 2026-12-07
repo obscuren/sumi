@@ -123,3 +123,78 @@ impl History {
             .map(|e| e.command.as_str())
     }
 }
+
+/// How well `query` matches `text`, fuzzily: every query character must
+/// appear in order (case ignored). Runs of matching characters, matches at the
+/// start of words and a whole-substring match score higher; gaps cost a little.
+#[must_use]
+pub fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let mut qi = 0;
+    let mut score = 0i64;
+    let mut last: Option<usize> = None;
+    for (i, &c) in t.iter().enumerate() {
+        if qi < q.len() && c == q[qi] {
+            score += 10;
+            match last {
+                Some(l) if l + 1 == i => score += 15,
+                Some(l) => score -= i64::try_from((i - l - 1).min(10)).unwrap_or(10),
+                None => {}
+            }
+            let word_start = i == 0 || matches!(t[i - 1], ' ' | '/' | '-' | '_' | '.' | '|');
+            if word_start {
+                score += 10;
+            }
+            last = Some(i);
+            qi += 1;
+        }
+    }
+    if qi < q.len() {
+        return None;
+    }
+    if text.to_lowercase().contains(&query.to_lowercase()) {
+        score += 50;
+    }
+    Some(score)
+}
+
+/// A search result: a command and where it was last run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// The command.
+    pub command: String,
+    /// The folder it was last run in.
+    pub folder: String,
+}
+
+impl History {
+    /// Fuzzy search (Ctrl+R): the best `limit` distinct commands matching
+    /// `query`, favouring ones run in `folder`, then newer ones.
+    #[must_use]
+    pub fn search(&self, query: &str, folder: &str, limit: usize) -> Vec<Found> {
+        let n = self.entries.len().max(1);
+        let mut best: std::collections::HashMap<&str, (i64, usize, &str)> = std::collections::HashMap::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            let Some(s) = fuzzy_score(query.trim(), &e.command) else { continue };
+            let here = if e.folder == folder { 100 } else { 0 };
+            // Up to 30 points for being recent.
+            let recent = i64::try_from(i * 30 / n).unwrap_or(30);
+            let total = s + here + recent;
+            let slot = best.entry(e.command.as_str()).or_insert((total, i, e.folder.as_str()));
+            if total > slot.0 || (total == slot.0 && i > slot.1) {
+                *slot = (total, i, e.folder.as_str());
+            }
+        }
+        let mut found: Vec<_> = best.into_iter().collect();
+        found.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(b.1.1.cmp(&a.1.1)));
+        found
+            .into_iter()
+            .take(limit)
+            .map(|(c, (_, _, f))| Found { command: c.to_owned(), folder: f.to_owned() })
+            .collect()
+    }
+}
