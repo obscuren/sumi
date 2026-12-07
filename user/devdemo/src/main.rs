@@ -16,8 +16,14 @@
 //!      every 500 ms, as `mouse dx dy, buttons b` (b: the buttons held during the interval,
 //!      bit 0 left, 1 right, 2 middle): the first event of an interval arms the timer for
 //!      500 ms later, and its packet logs the sum. The wheel is not shown.
-//!    - a connection the driver closed (it restarted) is opened again, as spec §13.1 asks of
-//!      clients.
+//!    - a connection the driver closed (it restarted, `PeerClosed`) is opened again, as spec
+//!      §13.1 asks of clients, waiting up to 10 s for it to reappear.
+//!    - a device is never given up on: one that cannot be opened (at start or after its
+//!      driver closed it) or watched is tried again later, on a retry timer, after 1 s,
+//!      doubling up to 32 s, for as long as the demo runs.
+//!    - any other read error (the demo's own trouble, such as a full handle table or job) is
+//!      logged and leaves the connection as it is: it is watched again after the same
+//!      backoff, not at once, so a lasting error cannot make the loop spin.
 //!
 //! Every step that fails is logged and skipped; the loop runs with whatever opened. It
 //! serves nothing (no `outgoing`), so it has no opens to admit. It never busy-loops: each
@@ -36,6 +42,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
+use alloc::vec::Vec;
 
 use sumi_abi::MSG_MAX_HANDLES;
 use sumi_input::reader::{Motion, key_name};
@@ -47,8 +54,9 @@ use sumi_proto::{OK, Status};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, WAIT_FOREVER, bootstrap,
-    call, channel_read, deadline_after, debug_format, debug_write, handle_close, handle_duplicate,
-    ns, port_create, port_wait, rights, timer_create, timer_set, vmo_create, vmo_read, wait_async,
+    call, channel_read, clock_get, deadline_after, debug_format, debug_write, handle_close,
+    handle_duplicate, ns, port_create, port_wait, rights, timer_create, timer_set, vmo_create,
+    vmo_read, wait_async,
 };
 
 const MS: u64 = 1_000_000;
@@ -61,10 +69,15 @@ const ANSWER_NS: u64 = 10 * SECOND;
 const SUMMARY_NS: u64 = 500 * MS;
 /// The most input messages read per packet before the connection is watched again.
 const READS_PER_WAKE: usize = 64;
+/// The first wait before a device is tried again (opened, or watched after a read error), and
+/// the most that wait grows to, doubling after each try that fails.
+const RETRY_FIRST_NS: u64 = SECOND;
+const RETRY_MAX_NS: u64 = 32 * SECOND;
 /// Port keys.
 const KEY_TIMER: u64 = 0;
 const KEY_KBD: u64 = 1;
 const KEY_MOUSE: u64 = 2;
+const KEY_RETRY: u64 = 3;
 const PAGE: u64 = 4096;
 
 fn close(handles: &[Handle]) {
@@ -134,7 +147,10 @@ fn disk(conn: Handle) -> Result<(u64, [u8; 4]), String> {
                     .id
             }
             Err(e) => {
-                // Not sent: the duplicate is still ours.
+                // If `call` failed before its write, the duplicate is still ours. If it failed
+                // after (no reply in time, or the driver closed), the duplicate moved with the
+                // request: its value names nothing here any more, and the slot's generation
+                // makes this close `BadHandle`, never a close of another object.
                 close(&[dup]);
                 return Err(format!("AttachVmo: {e}"));
             }
@@ -175,16 +191,21 @@ struct Device {
     path: &'static str,
     key: u64,
     conn: Option<Handle>,
+    /// When to try it again, if it waits for that: open it if it has no connection, else
+    /// watch its connection again (after a read error).
+    retry_at: Option<u64>,
+    /// The wait before the next try, if this one fails.
+    backoff: u64,
 }
 
 impl Device {
-    /// Watches the connection on `port`; on failure logs it and lets the connection go.
-    fn watch(&mut self, log: Handle, port: Handle) {
-        let Some(conn) = self.conn else { return };
-        if let Err(e) = wait_async(conn, SIG_READABLE | SIG_PEER_CLOSED, port, self.key) {
-            let _ = debug_format(log, format_args!("cannot watch {}: {e:?}", self.path));
-            close(&[conn]);
-            self.conn = None;
+    fn new(path: &'static str, key: u64) -> Device {
+        Device {
+            path,
+            key,
+            conn: None,
+            retry_at: None,
+            backoff: RETRY_FIRST_NS,
         }
     }
 }
@@ -198,20 +219,101 @@ struct Demo {
     /// Whether the timer is armed for the current motion interval.
     timer_armed: bool,
     motion: Motion,
+    devices: [Device; 2],
+    /// The timer that tries lost or stalled devices again, and whether it is watched (a
+    /// packet is one-shot).
+    retry_timer: Handle,
+    retry_watched: bool,
+    /// The buffer input messages are read into, reused for every read.
+    buf: Vec<u8>,
 }
 
 impl Demo {
-    /// Reads the messages queued on `dev` (at most [`READS_PER_WAKE`]), logging keys and
-    /// summing motion; then watches it again, or opens it again if its driver closed it.
-    fn input(&mut self, dev: &mut Device) {
+    /// Watches device `i`'s connection on the port; if that fails, logs it, lets the
+    /// connection go and tries again later.
+    fn watch(&mut self, i: usize) {
+        let dev = &mut self.devices[i];
         let Some(conn) = dev.conn else { return };
-        let mut buf = vec![0u8; HEADER_LEN + 1 + 16 * input::MAX_EVENTS];
+        if let Err(e) = wait_async(conn, SIG_READABLE | SIG_PEER_CLOSED, self.port, dev.key) {
+            let _ = debug_format(self.log, format_args!("cannot watch {}: {e:?}", dev.path));
+            close(&[conn]);
+            dev.conn = None;
+            self.later(i);
+        }
+    }
+
+    /// Tries device `i` again after its backoff (which then doubles, up to
+    /// [`RETRY_MAX_NS`]).
+    fn later(&mut self, i: usize) {
+        let dev = &mut self.devices[i];
+        dev.retry_at = Some(clock_get().saturating_add(dev.backoff));
+        dev.backoff = (dev.backoff * 2).min(RETRY_MAX_NS);
+        self.arm_retry();
+    }
+
+    /// Sets the retry timer to the earliest try due, and watches it.
+    fn arm_retry(&mut self) {
+        let Some(at) = self.devices.iter().filter_map(|d| d.retry_at).min() else {
+            return;
+        };
+        let armed = timer_set(self.retry_timer, at).and_then(|()| {
+            if !self.retry_watched {
+                wait_async(self.retry_timer, SIG_SIGNALED, self.port, KEY_RETRY)?;
+                self.retry_watched = true;
+            }
+            Ok(())
+        });
+        if let Err(e) = armed {
+            let _ = debug_format(self.log, format_args!("retry timer: {e:?}"));
+        }
+    }
+
+    /// The retry timer fired: tries every device whose time has come. One with no connection
+    /// is opened (one attempt, no waiting for it to appear); one whose read failed is watched
+    /// again.
+    fn retry(&mut self) {
+        self.retry_watched = false;
+        let now = clock_get();
+        for i in 0..self.devices.len() {
+            let dev = &mut self.devices[i];
+            if dev.retry_at.is_none_or(|at| at > now) {
+                continue;
+            }
+            dev.retry_at = None;
+            if dev.conn.is_some() {
+                self.watch(i);
+                continue;
+            }
+            match ns::open(self.view, dev.path, 0, deadline_after(ANSWER_NS)) {
+                Ok((conn, _)) => {
+                    dev.conn = Some(conn);
+                    dev.backoff = RETRY_FIRST_NS;
+                    let _ = debug_format(self.log, format_args!("{} open again", dev.path));
+                    self.watch(i);
+                }
+                Err(_) => self.later(i),
+            }
+        }
+        self.arm_retry();
+    }
+
+    /// Reads the messages queued on device `i` (at most [`READS_PER_WAKE`]), logging keys and
+    /// summing motion; then watches it again, or opens it again if its driver closed it.
+    fn input(&mut self, i: usize) {
+        let Some(conn) = self.devices[i].conn else {
+            return;
+        };
+        let path = self.devices[i].path;
+        // Taken for the loop (`event` needs `self`), and put back after: no allocation.
+        let mut buf = core::mem::take(&mut self.buf);
         let mut handles = [Handle(0); MSG_MAX_HANDLES];
         let mut closed = false;
+        let mut failed = false;
         for _ in 0..READS_PER_WAKE {
             let mut info = MsgInfo::default();
             match channel_read(conn, &mut buf, &mut handles, &mut info) {
                 Ok(()) => {
+                    self.devices[i].backoff = RETRY_FIRST_NS;
                     close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
                     let msg = &buf[..(info.bytes as usize).min(buf.len())];
                     match Events::decode(msg) {
@@ -219,7 +321,7 @@ impl Demo {
                         Err(s) => {
                             let _ = debug_format(
                                 self.log,
-                                format_args!("{}: not an Events message: {}", dev.path, st(s)),
+                                format_args!("{path}: not an Events message: {}", st(s)),
                             );
                         }
                     }
@@ -229,22 +331,36 @@ impl Demo {
                     closed = true;
                     break;
                 }
+                // Its own trouble, not the driver's: the connection stays, and is watched
+                // again only after a backoff (a lasting error must not make the loop spin).
                 Err(e) => {
-                    let _ = debug_format(self.log, format_args!("{}: read: {e:?}", dev.path));
-                    closed = true;
+                    let _ = debug_format(
+                        self.log,
+                        format_args!(
+                            "{path}: read: {e:?}; reading again in {} ms",
+                            self.devices[i].backoff / MS
+                        ),
+                    );
+                    failed = true;
                     break;
                 }
             }
         }
+        self.buf = buf;
         if closed {
             close(&[conn]);
-            let _ = debug_format(
-                self.log,
-                format_args!("{} closed; opening it again", dev.path),
-            );
-            dev.conn = open(self.log, self.view, dev.path);
+            let _ = debug_format(self.log, format_args!("{path} closed; opening it again"));
+            self.devices[i].conn = open(self.log, self.view, path);
+            if self.devices[i].conn.is_none() {
+                self.later(i);
+                return;
+            }
+            self.devices[i].backoff = RETRY_FIRST_NS;
+        } else if failed {
+            self.later(i);
+            return;
         }
-        dev.watch(self.log, self.port);
+        self.watch(i);
     }
 
     /// One input event: a key press or release is logged; motion and buttons are summed.
@@ -287,21 +403,19 @@ fn main() -> i64 {
         let _ = debug_write(log, "no ns");
         return 1;
     };
-    let (Ok(port), Ok(timer)) = (port_create(), timer_create()) else {
+    let (Ok(port), Ok(timer), Ok(retry_timer)) = (port_create(), timer_create(), timer_create())
+    else {
         let _ = debug_write(log, "no port or timer");
         return 2;
     };
 
-    let mut kbd = Device {
-        path: "/dev/kbd0",
-        key: KEY_KBD,
-        conn: open(log, view, "/dev/kbd0"),
-    };
-    let mut mouse = Device {
-        path: "/dev/mouse0",
-        key: KEY_MOUSE,
-        conn: open(log, view, "/dev/mouse0"),
-    };
+    let mut devices = [
+        Device::new("/dev/kbd0", KEY_KBD),
+        Device::new("/dev/mouse0", KEY_MOUSE),
+    ];
+    for dev in &mut devices {
+        dev.conn = open(log, view, dev.path);
+    }
     if let Some(blk) = open(log, view, "/dev/blk0") {
         let _ = match disk(blk) {
             Ok((sectors, head)) => {
@@ -333,9 +447,18 @@ fn main() -> i64 {
         timer,
         timer_armed: false,
         motion: Motion::new(),
+        devices,
+        retry_timer,
+        retry_watched: false,
+        buf: vec![0u8; HEADER_LEN + 1 + 16 * input::MAX_EVENTS],
     };
-    kbd.watch(log, port);
-    mouse.watch(log, port);
+    for i in 0..demo.devices.len() {
+        if demo.devices[i].conn.is_some() {
+            demo.watch(i);
+        } else {
+            demo.later(i);
+        }
+    }
     loop {
         let packet = match port_wait(port, WAIT_FOREVER) {
             Ok(p) => p,
@@ -346,9 +469,12 @@ fn main() -> i64 {
         };
         match packet.key {
             KEY_TIMER => demo.summary(),
-            KEY_KBD => demo.input(&mut kbd),
-            KEY_MOUSE => demo.input(&mut mouse),
-            _ => {}
+            KEY_RETRY => demo.retry(),
+            key => {
+                if let Some(i) = demo.devices.iter().position(|d| d.key == key) {
+                    demo.input(i);
+                }
+            }
         }
     }
 }

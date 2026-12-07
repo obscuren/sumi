@@ -290,6 +290,9 @@ mod tests {
     use crate::user::process as user_process;
 
     const SECOND: u64 = 1_000_000_000;
+    /// The deadline of an arming whose fire the test makes itself (`take_as_tick`, a parked
+    /// fire): far enough that the tick never fires it first, however slow the host is.
+    const FAR: u64 = 3600 * SECOND;
 
     /// How long a fire pauses between leaving its queue and taking the timer's lock (busy, in
     /// nanoseconds; 0 not at all), to widen the window a re-arm can fall into.
@@ -419,7 +422,7 @@ mod tests {
             .lock()
             .insert(Object::Timer(timer.clone()), TIMER_RIGHTS)
             .expect("room for a handle");
-        timer.set(time::nanos_since_boot() + SECOND);
+        timer.set(time::nanos_since_boot() + FAR);
         let cpu = timer.queued_on().expect("armed: queued");
         let queue = percpu::get(cpu).expect("its core").timer_queue();
         let node = timer.node.get();
@@ -449,9 +452,9 @@ mod tests {
         let timer = Timer::new(&job).expect("room for a timer");
         // Armed, then taken out as the tick takes it at its deadline; re-armed (as from another
         // core) before that fire is delivered: the stale fire leaves the signal clear.
-        timer.set(time::nanos_since_boot() + SECOND);
+        timer.set(time::nanos_since_boot() + FAR);
         let stale = take_as_tick(&timer).expect("armed: queued");
-        timer.set(time::nanos_since_boot() + SECOND);
+        timer.set(time::nanos_since_boot() + FAR);
         deliver(stale);
         assert_eq!(timer.signals(), 0, "a stale fire asserted the signal");
         assert!(timer.queued_on().is_some(), "the re-arm left its queue");
@@ -467,13 +470,13 @@ mod tests {
         assert_eq!(timer.queued_on(), None);
         // The fire of the current arming asserts it (what the tick does at the deadline), and
         // it stays asserted.
-        timer.set(time::nanos_since_boot() + SECOND);
+        timer.set(time::nanos_since_boot() + FAR);
         let current = take_as_tick(&timer).expect("armed: queued");
         deliver(current);
         assert_eq!(timer.signals(), SIG_SIGNALED);
         assert_eq!(timer.signals(), SIG_SIGNALED);
         // A fire whose timer is gone does nothing.
-        timer.set(time::nanos_since_boot() + SECOND);
+        timer.set(time::nanos_since_boot() + FAR);
         let orphan = take_as_tick(&timer).expect("armed: queued");
         drop(timer);
         deliver(orphan);
@@ -504,7 +507,7 @@ mod tests {
             .insert(Object::Timer(timer.clone()), TIMER_RIGHTS)
             .expect("room for a handle");
         let object = Object::Timer(timer.clone());
-        timer.set(time::nanos_since_boot() + SECOND);
+        timer.set(time::nanos_since_boot() + FAR);
         *HELD_FIRE.lock() = Some(take_as_tick(&timer).expect("armed: queued"));
         RELEASE.store(false, Ordering::SeqCst);
         HOLD.store(true, Ordering::SeqCst);
@@ -521,7 +524,7 @@ mod tests {
             sched::sleep(1_000_000);
         }
         // In the window: the signal is asserted, then re-armed away, and observed afresh.
-        timer.set(time::nanos_since_boot() + SECOND);
+        timer.set(time::nanos_since_boot() + FAR);
         assert_eq!(timer.signals(), 0);
         observe(&object, &p, h, SIG_SIGNALED, &port, 7, &job).expect("room");
         // Still in the window, so the fire's notify comes after the re-arm and the observe.
@@ -606,7 +609,7 @@ mod tests {
         if code == 0 {
             REARMED_ON.store(sched::this_core(), Ordering::SeqCst);
             if REARM_SETS.load(Ordering::SeqCst) {
-                timer.set(time::nanos_since_boot() + SECOND);
+                timer.set(time::nanos_since_boot() + FAR);
             } else {
                 timer.cancel();
             }
