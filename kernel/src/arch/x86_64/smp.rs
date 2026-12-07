@@ -45,7 +45,8 @@
 //! fixed-vector interrupt, so the stop is a non-maskable interrupt: the NMI handler halts the
 //! core once [`HALTING`] is set ([`halt_if_stopping`]). A halted core stays where it was,
 //! holding whatever locks it held: the panic path takes none it could wait for (serial output
-//! is lock-free; the framebuffer is skipped if its lock is held).
+//! is lock-free; the log lock is taken over once every other core confirmed it halted, and
+//! the framebuffer skipped if one did not).
 
 use core::arch::naked_asm;
 use core::fmt;

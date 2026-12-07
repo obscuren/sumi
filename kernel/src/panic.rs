@@ -3,8 +3,10 @@
 //! A panic stops the machine: the handler disables interrupts first, so the timer can no longer
 //! preempt the panicking thread, then stops every other core (`smp::stop_other_cores`, with an
 //! NMI), so nothing else (user threads included) runs on a broken kernel and the report comes
-//! out whole. Only then does it print. A panic on a second core meanwhile halts that core: the
-//! first panic is the one reported.
+//! out whole. Only then does it print: on serial, then on the screen (`klog::panic_print`),
+//! which takes the log lock over from a halted holder and the framebuffer back from whoever
+//! has it. A panic on a second core meanwhile halts that core: the first panic is the one
+//! reported.
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -47,9 +49,18 @@ fn panic(info: &PanicInfo) -> ! {
     if running != 0 {
         serial_println!("panic: cores {} did not stop", smp::display_cores(running));
     }
-    crate::klog::panic_print(format_args!("PANIC: {info}"));
+    // Every other core confirmed it halted (or there is none): a log lock held by one of them,
+    // or by this core, is never released, so the screen output may take it.
+    let _screen = crate::klog::panic_print(format_args!("PANIC: {info}"), running == 0);
     #[cfg(feature = "ktest")]
-    crate::ktest::on_panic(info, running == 0);
+    {
+        serial_println!(
+            "panic: {} of {} characters on screen",
+            _screen.cells,
+            _screen.chars
+        );
+        crate::ktest::on_panic(info, running == 0, _screen.whole());
+    }
     #[cfg(not(feature = "ktest"))]
     halt();
 }
