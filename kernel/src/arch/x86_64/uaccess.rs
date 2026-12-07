@@ -164,7 +164,6 @@ pub unsafe fn copy_out(dst: u64, src: *const u8, len: usize) -> Result<(), Fault
 /// Reads the 32-bit word at user address `addr`, which must be 4-byte aligned (so the word
 /// lies in one page). `Fault` if it is not aligned, does not lie in user space, or is not
 /// readable user memory.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // the futex calls use it (Task 11)
 pub fn read_u32(addr: u64) -> Result<u32, Fault> {
     if !addr.is_multiple_of(4) {
         return Err(Fault);

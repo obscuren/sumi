@@ -170,6 +170,12 @@ const PROGRAMS: &[Program] = &[
         env: "SUMI_TEST_PRIO_SPIN_ELF",
         test_only: true,
     },
+    Program {
+        package: "testprogs",
+        bin: "futex_rules",
+        env: "SUMI_TEST_FUTEX_RULES_ELF",
+        test_only: true,
+    },
 ];
 
 /// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into

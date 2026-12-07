@@ -2,6 +2,7 @@
 
 pub mod authority;
 pub mod channel;
+pub mod futex;
 pub mod handle;
 pub mod job;
 pub mod memory;

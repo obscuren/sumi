@@ -12,11 +12,11 @@ use core::fmt;
 use sumi_abi::{
     DEBUG_WRITE_MAX, Error, Handle, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
-    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST,
-    SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
-    SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF,
-    SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ,
-    SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
+    SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE,
+    SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY,
+    SYS_PROCESS_STATUS, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_VMO_CREATE, SYS_VMO_MAP,
+    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
     SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD, rights,
 };
 
@@ -30,7 +30,9 @@ use self::memory::{vmo_create, vmo_map, vmo_read, vmo_unmap, vmo_write};
 use self::process::{
     debug_open_process, process_kill, process_read_memory, process_status, set_fs_base, spawn,
 };
-use self::thread::{thread_create, thread_self, thread_set_priority, thread_status};
+use self::thread::{
+    futex_wait, futex_wake, thread_create, thread_self, thread_set_priority, thread_status,
+};
 use super::usercopy::{check_user_bounds, copy_from_user};
 use crate::klog::{self, Level};
 use crate::object::Object;
@@ -84,14 +86,16 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_THREAD_SELF => thread_self(),
         SYS_THREAD_STATUS => thread_status(args[0], args[1]),
         SYS_THREAD_SET_PRIORITY => thread_set_priority(args[0], args[1]),
+        SYS_FUTEX_WAIT => futex_wait(args[0], args[1], args[2]),
+        SYS_FUTEX_WAKE => futex_wake(args[0], args[1]),
         #[cfg(feature = "ktest")]
         SYS_TEST_IRQ_ENABLED => Ok(x86_64::instructions::interrupts::are_enabled() as u64),
         _ => Err(Error::BadSyscall),
     };
     match result {
         // Results are small (at most DEBUG_WRITE_MAX, a 32-bit handle or signal set, a user
-        // address below USER_TOP, a pid, a count of processes, nanoseconds since boot (below
-        // 2^63 for 292 years), or 0), so they stay non-negative.
+        // address below USER_TOP, a pid, a count of processes or of threads woken, nanoseconds
+        // since boot (below 2^63 for 292 years), or 0), so they stay non-negative.
         Ok(value) => value as i64,
         Err(e) => e as i64,
     }
@@ -258,6 +262,15 @@ mod tests {
         // `spawn` reads its arguments first; a kernel thread has no memory to read them from.
         assert_eq!(
             dispatch(SYS_SPAWN, [0x40_0000, 0, 0, 0, 0, 0]),
+            Error::Fault as i64
+        );
+        // The futex calls take no handle; a kernel thread has no user memory.
+        assert_eq!(
+            dispatch(SYS_FUTEX_WAIT, [0x40_0000, 0, 0, 0, 0, 0]),
+            Error::Fault as i64
+        );
+        assert_eq!(
+            dispatch(SYS_FUTEX_WAKE, [0x40_0000, 1, 0, 0, 0, 0]),
             Error::Fault as i64
         );
         // `vmo_unmap` takes no handle; a kernel thread has no mapping to remove.

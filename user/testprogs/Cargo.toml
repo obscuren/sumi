@@ -150,6 +150,12 @@ path = "src/bin/prio_spin.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "futex_rules"
+path = "src/bin/futex_rules.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-rt = { path = "../sumi-rt" }

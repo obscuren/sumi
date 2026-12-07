@@ -321,6 +321,32 @@ pub const SYS_THREAD_SET_PRIORITY: u64 = 32;
 /// (at or above the top of user space, `0x0000_8000_0000_0000`, which includes every
 /// non-canonical and kernel-half address); the FS base is unchanged then.
 pub const SYS_SET_FS_BASE: u64 = 33;
+/// `futex_wait(addr, expected, deadline_ns)`: blocks while the 32-bit word at `addr` in the
+/// caller's memory holds `expected`, until another thread of the process wakes it with
+/// [`SYS_FUTEX_WAKE`] on the same address, then returns 0. If the word does not hold
+/// `expected` it returns `ValueChanged` at once. Reading the word and starting to wait are
+/// one step as far as [`SYS_FUTEX_WAKE`] is concerned: a wake made after the word changed
+/// (by a thread that changes the word, then wakes) always finds this thread, so no wakeup is
+/// lost between the check and the wait. A futex belongs to its process: only the process's
+/// own threads can wake it. A return of 0 means a wake chose this thread; the word may have
+/// changed again since, so the caller checks it.
+///
+/// `deadline_ns` is as for [`SYS_WAIT_ONE`]: absolute, on the [`SYS_CLOCK_GET`] clock; any
+/// time already past checks the word once and never blocks; [`WAIT_FOREVER`] never times
+/// out. It acts on the caller alone and needs no handle.
+///
+/// Errors: `Invalid` if `addr` is not 4-byte aligned or not a user address (at or above the
+/// top of user space, `0x0000_8000_0000_0000`), or `expected` does not fit 32 bits; `Fault` if
+/// the word is not readable user memory; `ValueChanged`; `TimedOut` (a wake that arrives as
+/// the deadline passes counts: the call returns 0 then).
+pub const SYS_FUTEX_WAIT: u64 = 34;
+/// `futex_wake(addr, count)`: wakes up to `count` threads of the caller's process waiting in
+/// [`SYS_FUTEX_WAIT`] on `addr`, oldest first, and returns how many it woke (0 if none
+/// waits). Each woken thread's `futex_wait` returns 0. It reads no memory and acts on the
+/// caller alone; it needs no handle.
+///
+/// Errors: `Invalid` if `addr` is not 4-byte aligned or not a user address.
+pub const SYS_FUTEX_WAKE: u64 = 35;
 /// `clock_get()`: returns the nanoseconds since boot on the kernel's monotonic clock, the
 /// clock that wait deadlines are given on (see [`SYS_WAIT_ONE`]). It never goes backwards, on
 /// one core or across cores. It acts on the caller alone and needs no handle; it never fails.
@@ -741,6 +767,8 @@ pub enum Error {
     TimedOut = -9,
     /// The handle names an object of another type.
     WrongType = -10,
+    /// The futex word does not hold the expected value (`futex_wait`).
+    ValueChanged = -11,
 }
 
 impl Error {
@@ -757,6 +785,7 @@ impl Error {
             -8 => Error::PeerClosed,
             -9 => Error::TimedOut,
             -10 => Error::WrongType,
+            -11 => Error::ValueChanged,
             _ => return None,
         })
     }
@@ -779,13 +808,14 @@ mod tests {
             (Error::PeerClosed, -8),
             (Error::TimedOut, -9),
             (Error::WrongType, -10),
+            (Error::ValueChanged, -11),
         ];
         for (error, code) in all {
             assert_eq!(error as i64, code);
             assert_eq!(Error::from_code(code), Some(error));
         }
         assert_eq!(Error::from_code(0), None);
-        assert_eq!(Error::from_code(-11), None);
+        assert_eq!(Error::from_code(-12), None);
     }
 
     #[test]
@@ -870,6 +900,7 @@ mod tests {
             (28, 29, 30, 31, 32)
         );
         assert_eq!(SYS_SET_FS_BASE, 33);
+        assert_eq!((SYS_FUTEX_WAIT, SYS_FUTEX_WAKE), (34, 35));
         assert_eq!((SYS_CLOCK_GET, SYS_CPU_CURRENT), (36, 37));
         assert_eq!((PRIORITY_MIN, PRIORITY_DEFAULT, PRIORITY_MAX), (0, 16, 31));
         assert_eq!(

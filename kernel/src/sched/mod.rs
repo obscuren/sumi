@@ -164,14 +164,20 @@
 //! unlinked in [`end`], before its stack can be freed. The waiter and the waker may be on
 //! different cores; the woken thread is placed by [`place`].
 //!
+//! A futex wait (`object::futex`) keeps its own waiter node in a futex bucket, linked before
+//! it calls [`block_on`] with no lists: a wake unlinks the node and calls [`wake_waiter`], and
+//! the wait's check is "my node was unlinked". The futex wait unlinks its node, if a wake has
+//! not, before it returns, so no thread reaches its end with one still linked.
+//!
 //! The kernel's sleeping lock (`sync::Mutex`, the address-space lock) blocks through
 //! [`block_on_unkillable`]; every lock here spins (with interrupts off) and is held only for a
 //! few steps.
 //!
 //! # Locks
 //!
-//! Order: waiter lists, then a core's timer queue, then a thread's own lock (`Thread::sched`),
-//! then a core's run queue (and the reaper's queue). Never two threads' locks at once, never
+//! Order: waiter lists (futex buckets among them), then a core's timer queue, then a thread's
+//! own lock (`Thread::sched`), then a core's run queue (and the reaper's queue). Never two
+//! threads' locks at once, never
 //! two timer-queue locks, and never two run-queue locks (stealing takes the victim's queue
 //! lock alone, then the thread's and its own). The registry ([`THREADS`]) is taken alone, or
 //! under a process's list of threads, which comes before it and before every lock here: a

@@ -1,9 +1,10 @@
 //! Thread system calls: `thread_create`, `thread_exit` (in `dispatch`), `thread_self`,
-//! `thread_status`, `thread_set_priority`.
+//! `thread_status`, `thread_set_priority`, and the futex calls `futex_wait` and `futex_wake`.
 //!
 //! A thread handle names a user thread ([`Object::Thread`]); it never names a kernel thread.
 //! What a thread's end does to its process is `Process`'s business (see `process`'s "Life and
-//! death"); how a priority is applied is the scheduler's (`sched::set_priority`).
+//! death"); how a priority is applied is the scheduler's (`sched::set_priority`); how futexes
+//! wait and wake is `object::futex`'s.
 
 use alloc::sync::Arc;
 
@@ -12,8 +13,8 @@ use sumi_elf::USER_TOP;
 
 use super::process::status_image;
 use super::{handle_arg, lookup};
-use crate::object::Object;
 use crate::object::handle::HandleTable;
+use crate::object::{Object, futex, wait};
 use crate::sched::{self, Thread};
 use crate::user::usercopy::copy_to_user;
 
@@ -104,6 +105,26 @@ pub(crate) fn set_priority(thread: &Arc<Thread>, priority: u64) -> Result<(), Er
     }
     sched::set_priority(thread, priority as u8);
     Ok(())
+}
+
+/// `futex_wait(addr, expected, deadline_ns)`: waits on the futex at `addr` of the caller's
+/// process while its word holds `expected` (see `sumi_abi::SYS_FUTEX_WAIT` and
+/// [`futex::wait`]). Returns 0 once woken. Caller-only: it reads the caller's own memory and
+/// needs no handle. `Invalid` if `expected` does not fit 32 bits; `Fault` for a kernel thread,
+/// which has no user memory.
+pub(super) fn futex_wait(addr: u64, expected: u64, deadline_ns: u64) -> Result<u64, Error> {
+    let expected = u32::try_from(expected).map_err(|_| Error::Invalid)?;
+    let pid = sched::current_process().ok_or(Error::Fault)?.pid;
+    futex::wait(pid, addr, expected, wait::deadline_arg(deadline_ns))?;
+    Ok(0)
+}
+
+/// `futex_wake(addr, count)`: wakes up to `count` threads of the caller's process waiting on
+/// the futex at `addr`, oldest first, and returns how many it woke (see
+/// `sumi_abi::SYS_FUTEX_WAKE` and [`futex::wake`]). Caller-only. `Fault` for a kernel thread.
+pub(super) fn futex_wake(addr: u64, count: u64) -> Result<u64, Error> {
+    let pid = sched::current_process().ok_or(Error::Fault)?.pid;
+    futex::wake(pid, addr, count)
 }
 
 #[cfg(feature = "ktest")]

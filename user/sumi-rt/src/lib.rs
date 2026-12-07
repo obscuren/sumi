@@ -21,11 +21,11 @@ pub use sumi_abi::{
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
-    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST,
-    SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
-    SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF,
-    SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ,
-    SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
+    SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE,
+    SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY,
+    SYS_PROCESS_STATUS, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_VMO_CREATE, SYS_VMO_MAP,
+    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
     SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD,
 };
 
@@ -307,6 +307,38 @@ pub fn cpu_current() -> u32 {
 /// FS base unchanged) if `addr` is not a user address.
 pub fn set_fs_base(addr: u64) -> Result<(), Error> {
     check(syscall3(SYS_SET_FS_BASE, addr, 0, 0)).map(|_| ())
+}
+
+/// Blocks while `word` holds `expected`, until another thread of this process wakes it with
+/// [`futex_wake`], or the clock reaches `deadline_ns` (`TimedOut`; as for [`wait_one`]).
+/// `ValueChanged` at once if `word` does not hold `expected`. A return of `Ok` means a wake
+/// chose this thread; the word may have changed again since, so check it.
+pub fn futex_wait(word: &AtomicU32, expected: u32, deadline_ns: u64) -> Result<(), Error> {
+    check(futex_wait_raw(
+        word.as_ptr() as u64,
+        u64::from(expected),
+        deadline_ns,
+    ))
+    .map(|_| ())
+}
+
+/// The raw `futex_wait(addr, expected, deadline_ns)` system call, with any arguments: returns
+/// 0 or a negative [`Error`] code.
+pub fn futex_wait_raw(addr: u64, expected: u64, deadline_ns: u64) -> i64 {
+    // Not `readonly` (as `syscall3` is): other threads change memory while this one blocks.
+    syscall6(SYS_FUTEX_WAIT, [addr, expected, deadline_ns, 0, 0, 0])
+}
+
+/// Wakes up to `count` threads of this process waiting in [`futex_wait`] on `word`, oldest
+/// first; returns how many it woke.
+pub fn futex_wake(word: &AtomicU32, count: u64) -> Result<u64, Error> {
+    check(futex_wake_raw(word.as_ptr() as u64, count))
+}
+
+/// The raw `futex_wake(addr, count)` system call, with any arguments: returns the number woken
+/// or a negative [`Error`] code.
+pub fn futex_wake_raw(addr: u64, count: u64) -> i64 {
+    syscall6(SYS_FUTEX_WAKE, [addr, count, 0, 0, 0, 0])
 }
 
 /// The deadline `ns` nanoseconds from now, for [`wait_one`] and [`waitset_wait`]. Saturates:
@@ -694,6 +726,106 @@ pub fn yield_now() {
             options(nostack),
         )
     };
+}
+
+/// Locks for the threads of one process, built on [`futex_wait`] and [`futex_wake`].
+pub mod sync {
+    use core::cell::UnsafeCell;
+    use core::ops::{Deref, DerefMut};
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::{WAIT_FOREVER, futex_wait, futex_wake};
+
+    /// Unlocked.
+    const UNLOCKED: u32 = 0;
+    /// Locked, and no thread waits for it (as far as the holder knows).
+    const LOCKED: u32 = 1;
+    /// Locked, and a thread may be waiting for it: the unlock wakes one.
+    const CONTENDED: u32 = 2;
+
+    /// A mutual-exclusion lock protecting a `T`, for the threads of one process. Uncontended
+    /// locking and unlocking stay in user mode; a thread that finds it held sleeps in
+    /// [`futex_wait`] until an unlock wakes it (a three-state lock word: unlocked, locked,
+    /// locked with waiters). Not fair, and not reentrant: a thread that locks it twice waits
+    /// forever.
+    pub struct Mutex<T> {
+        state: AtomicU32,
+        value: UnsafeCell<T>,
+    }
+
+    // SAFETY: the lock hands out access to the value to one thread at a time (on any core):
+    // the Acquire that takes it pairs with the Release that gave it up, so each holder sees
+    // everything the previous one wrote. Sending the value between threads needs `T: Send`.
+    unsafe impl<T: Send> Sync for Mutex<T> {}
+
+    /// Access to a [`Mutex`]'s value while it is held; unlocks when dropped.
+    pub struct MutexGuard<'a, T> {
+        mutex: &'a Mutex<T>,
+    }
+
+    impl<T> Mutex<T> {
+        /// An unlocked mutex holding `value`.
+        pub const fn new(value: T) -> Mutex<T> {
+            Mutex {
+                state: AtomicU32::new(UNLOCKED),
+                value: UnsafeCell::new(value),
+            }
+        }
+
+        /// Waits until the lock is free and takes it.
+        pub fn lock(&self) -> MutexGuard<'_, T> {
+            // Acquire (here and on every swap below): taking the lock must see what the last
+            // holder wrote before its Release.
+            let mut seen = match self.state.compare_exchange(
+                UNLOCKED,
+                LOCKED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return MutexGuard { mutex: self },
+                Err(seen) => seen,
+            };
+            // Held: mark it contended (so its unlock wakes a waiter), taking it if it was
+            // freed meanwhile. A thread that takes it this way marks it contended too, which
+            // may cost one needless wake: never a missed one.
+            if seen != CONTENDED {
+                seen = self.state.swap(CONTENDED, Ordering::Acquire);
+            }
+            while seen != UNLOCKED {
+                // Any error (`ValueChanged`: unlocked or changed meanwhile) just means: try
+                // again.
+                let _ = futex_wait(&self.state, CONTENDED, WAIT_FOREVER);
+                seen = self.state.swap(CONTENDED, Ordering::Acquire);
+            }
+            MutexGuard { mutex: self }
+        }
+    }
+
+    impl<T> Drop for MutexGuard<'_, T> {
+        fn drop(&mut self) {
+            // Release: the next holder sees everything written under the lock.
+            if self.mutex.state.swap(UNLOCKED, Ordering::Release) == CONTENDED {
+                let _ = futex_wake(&self.mutex.state, 1);
+            }
+        }
+    }
+
+    impl<T> Deref for MutexGuard<'_, T> {
+        type Target = T;
+
+        fn deref(&self) -> &T {
+            // SAFETY: the guard holds the lock, so no other thread has access to the value.
+            unsafe { &*self.mutex.value.get() }
+        }
+    }
+
+    impl<T> DerefMut for MutexGuard<'_, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            // SAFETY: as in `deref`, and `&mut self` makes this the only access through the
+            // guard.
+            unsafe { &mut *self.mutex.value.get() }
+        }
+    }
 }
 
 /// Formats into a fixed buffer (no allocator), dropping whatever does not fit.

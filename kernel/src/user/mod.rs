@@ -139,6 +139,11 @@ pub static TEST_THREAD_RACE_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_THREAD_R
 #[cfg(feature = "ktest")]
 pub static TEST_PRIO_SPIN_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_PRIO_SPIN_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises futexes and the `sumi-rt` mutex (`rules`,
+/// `mutex`, `pingpong` or `kill`, as its bootstrap names, with a `ctl` channel to the test).
+#[cfg(feature = "ktest")]
+pub static TEST_FUTEX_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FUTEX_RULES_ELF"));
+
 /// What init is started with (ruling R4): its bootstrap handles, and their names (each
 /// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority` and `echo_elf` (a
 /// memory object holding [`ECHO_ELF`], charged to the root job), then `debug_authority` only

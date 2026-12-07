@@ -72,6 +72,18 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Reads the 32-bit word at user address `addr` of the running thread's process with one
+/// load. `Fault` if `addr` is not 4-byte aligned, does not lie in user space or is not
+/// readable user memory, or the running thread is a kernel thread. Takes no lock, maps
+/// nothing and never sleeps (a fault on the load resumes at its fixup): fine with interrupts
+/// off and under spinning locks, where the futex calls read their word.
+pub fn read_u32(addr: u64) -> Result<u32, Error> {
+    if !own_space_active() {
+        return Err(Error::Fault);
+    }
+    Ok(uaccess::read_u32(addr)?)
+}
+
 /// Whether the running thread is a user thread, whose copies go through the active address
 /// space: asserted to be its own process's (the scheduler activates it before the thread runs,
 /// on whichever core; a copy through another would read or write the wrong process). `false`
