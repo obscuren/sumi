@@ -484,7 +484,9 @@ pub const SYS_IOPORT_WRITE: u64 = 49;
 /// the caller's job.
 ///
 /// Errors: for `hw` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if `phys` or `size`
-/// is not a multiple of 4096, `size` is 0, or the range does not lie below 2^52;
+/// is not a multiple of 4096, `size` is 0, or the range does not lie below both 2^52 and
+/// 2^MAXPHYADDR, the machine's physical address width (CPUID leaf 0x8000_0008; 36 bits where
+/// the leaf is absent);
 /// `AccessDenied` if it overlaps memory the kernel owns (RAM, as the boot memory map lists it:
 /// usable, bootloader-reclaimable, kernel and modules, ACPI tables and NVS, the framebuffer;
 /// the local APIC's page; an I/O APIC's page); `Busy` if it overlaps a live physical object;

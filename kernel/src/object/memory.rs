@@ -14,12 +14,18 @@
 //!
 //! A *physical* object ([`MemoryObject::create_physical`], `mmio_create`, spec §6.5) names a
 //! fixed range of device memory instead: it owns no frames, and frees none when it dies. Its
-//! range never overlaps memory the kernel owns (RAM as the boot memory map lists it, the local
-//! APIC's page, the I/O APICs' pages: `AccessDenied`), and at most one live physical object
-//! holds a page ([`CLAIMED`], `Busy`). It is charged as kernel bytes only (its record). It is
-//! mapped uncached (`vmm`), never executable; the kernel never copies to or from it
-//! (`vmo_read`, `vmo_write` are `Invalid`), since device registers are accessed through the
-//! mapping with the widths the device needs; and it cannot be pinned for DMA.
+//! range lies below the machine's physical address limit ([`physical_end`]: a page-table
+//! entry past MAXPHYADDR has reserved bits set), never overlaps memory the kernel owns (RAM as
+//! the boot memory map lists it, the local APIC's page, every I/O APIC's page, a rejected one's
+//! too: `AccessDenied`), and at most one live physical object holds a page ([`CLAIMED`],
+//! `Busy`). It is charged as kernel bytes only (its record). It is mapped uncached (`vmm`),
+//! never executable, and cannot be pinned for DMA. The kernel does not copy to or from the
+//! object itself: `vmo_read` and `vmo_write` are `Invalid` (device registers are accessed
+//! through a mapping, with the widths the device needs), and `process_read_memory`
+//! (`usercopy::read_translated`, which reads through the HHDM) refuses its pages. A system
+//! call that copies a user buffer the caller mapped from it (`copy_from_user`, as in
+//! `channel_write`) goes through the caller's own uncached mapping, as the caller's own
+//! access would.
 //!
 //! # W^X across mappings
 //!
@@ -44,7 +50,7 @@ use core::ops::Range;
 use sumi_abi::{Error, rights};
 use x86_64::PhysAddr;
 
-use crate::arch::x86_64::{apic, ioapic};
+use crate::arch::x86_64::{apic, cpu, ioapic};
 use crate::boot;
 use crate::mm::pmm;
 use crate::mm::vmm::Access;
@@ -63,6 +69,14 @@ const VMO_BYTES: u64 = (size_of::<MemoryObject>() + 2 * size_of::<usize>()) as u
 
 /// Physical objects lie below this address (spec §6.5): the most a page-table entry can name.
 const PHYSICAL_LIMIT: u64 = 1 << 52;
+
+/// The end of the physical addresses a physical object may name: [`PHYSICAL_LIMIT`], or the
+/// machine's MAXPHYADDR if lower (`cpu::physical_address_bits`). A page-table entry naming a
+/// frame at or above `1 << MAXPHYADDR` has reserved bits set, and the kernel's own accesses
+/// through it (a user copy) would take a fault it does not resume from.
+fn physical_end() -> u64 {
+    PHYSICAL_LIMIT.min(1u64 << cpu::physical_address_bits().min(52))
+}
 
 /// The ranges (`start..end`, page aligned) live physical objects hold: at most one holder per
 /// page. A leaf lock; an `IrqSpinLock` because a physical object can be dropped with
@@ -118,7 +132,8 @@ impl MemoryObject {
 
     /// A physical object for the device memory `phys .. phys + size`, its record charged to
     /// `job` (see the module docs). `Invalid` unless `phys` and `size` are multiples of 4096,
-    /// `size` > 0 and the range ends at or below 2^52; `AccessDenied` if it overlaps memory the
+    /// `size` > 0 and the range ends at or below 2^52 and the machine's physical address limit
+    /// (2^MAXPHYADDR, [`physical_end`]); `AccessDenied` if it overlaps memory the
     /// kernel owns; `NoMemory` if `job` has no room; `Busy` if it overlaps a live physical
     /// object's range.
     pub fn create_physical(job: &Arc<Job>, phys: u64, size: u64) -> Result<Arc<Self>, Error> {
@@ -126,7 +141,7 @@ impl MemoryObject {
             return Err(Error::Invalid);
         }
         let range = match phys.checked_add(size) {
-            Some(end) if end <= PHYSICAL_LIMIT => phys..end,
+            Some(end) if end <= physical_end() => phys..end,
             _ => return Err(Error::Invalid),
         };
         if kernel_owns(&range) {
@@ -411,7 +426,8 @@ fn hhdm(frame: PhysAddr) -> *mut u8 {
 
 /// Whether `range` overlaps memory the kernel owns (spec §6.5): a memory-map entry of a kind
 /// that is RAM to the kernel (usable, bootloader-reclaimable, kernel and modules, ACPI
-/// reclaimable or NVS, framebuffer), the local APIC's register page or an I/O APIC's.
+/// reclaimable or NVS, framebuffer), the local APIC's register page or an I/O APIC's (one
+/// `ioapic::add` rejected included).
 fn kernel_owns(range: &Range<u64>) -> bool {
     use boot::memmap::{
         ACPI_NVS, ACPI_RECLAIMABLE, BOOTLOADER_RECLAIMABLE, EXECUTABLE_AND_MODULES, FRAMEBUFFER,
@@ -439,8 +455,9 @@ fn kernel_owns(range: &Range<u64>) -> bool {
     if overlaps(page(apic::registers_phys()), PAGE_SIZE) {
         return true;
     }
+    // Every I/O APIC the firmware listed, a rejected one's too.
     let mut ioapic = false;
-    ioapic::each(|info| ioapic |= overlaps(page(info.address), PAGE_SIZE));
+    ioapic::each_address(|address| ioapic |= overlaps(page(address), PAGE_SIZE));
     ioapic
 }
 
@@ -747,6 +764,22 @@ mod tests {
             create(u64::MAX - PAGE_SIZE + 1, PAGE_SIZE),
             Some(Error::Invalid)
         );
+        // The machine's own bound, MAXPHYADDR: a range that reaches it
+        // would map with reserved PTE bits set. Its last page below is fine; at it, or across
+        // it, is not.
+        let bits = cpu::physical_address_bits();
+        assert!((36..=52).contains(&bits), "MAXPHYADDR {bits}");
+        let limit = 1u64 << bits;
+        assert_eq!(
+            create(limit, PAGE_SIZE),
+            Some(Error::Invalid),
+            "MAXPHYADDR {bits}"
+        );
+        assert_eq!(
+            create(limit - PAGE_SIZE, 2 * PAGE_SIZE),
+            Some(Error::Invalid)
+        );
+        assert_eq!(create(limit - PAGE_SIZE, PAGE_SIZE), None);
         // The local APIC and every I/O APIC, alone or reached into.
         let lapic = apic::registers_phys() & !(PAGE_SIZE - 1);
         assert_eq!(create(lapic, PAGE_SIZE), Some(Error::AccessDenied));
@@ -755,7 +788,7 @@ mod tests {
             Some(Error::AccessDenied)
         );
         let mut ioapics = Vec::new();
-        ioapic::each(|info| ioapics.push(info.address & !(PAGE_SIZE - 1)));
+        ioapic::each_address(|address| ioapics.push(address & !(PAGE_SIZE - 1)));
         assert!(!ioapics.is_empty());
         for address in ioapics {
             assert_eq!(create(address, PAGE_SIZE), Some(Error::AccessDenied));
@@ -785,6 +818,21 @@ mod tests {
             }
         }
         // Nothing was charged.
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(rejected_ioapic_page_refused, {
+        // An I/O APIC `ioapic::add` rejected (its GSIs pass u32::MAX) stays the kernel's: its
+        // register page is refused like a used one's. Far above RAM, below MAXPHYADDR (≥ 36).
+        let job = job(JobLimits::UNLIMITED);
+        let address = 0xF_0000_0000;
+        let create = || MemoryObject::create_physical(&job, address, PAGE_SIZE).err();
+        assert_eq!(create(), None, "free before");
+        ioapic::reject_for_test(address + 0x20);
+        let refused = create();
+        ioapic::forget_rejected_for_test(address + 0x20);
+        assert_eq!(refused, Some(Error::AccessDenied));
+        assert_eq!(create(), None, "free after");
         assert_eq!(job.usage(), JobLimits::default());
     });
 

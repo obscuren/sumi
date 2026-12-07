@@ -88,6 +88,12 @@ impl Controller {
 static CONTROLLERS: IrqSpinLock<[Option<Controller>; MAX_IOAPICS]> =
     IrqSpinLock::new([const { None }; MAX_IOAPICS]);
 
+/// The register pages' addresses of I/O APICs [`add`] rejected: left masked and not driven,
+/// but still the kernel's (`memory::kernel_owns` refuses them to physical objects). A leaf
+/// lock, never taken with [`CONTROLLERS`] held.
+static REJECTED: IrqSpinLock<[Option<u64>; MAX_IOAPICS]> =
+    IrqSpinLock::new([const { None }; MAX_IOAPICS]);
+
 /// The APIC id every device interrupt is delivered to: the bootstrap core's (core 0). Relaxed:
 /// written once in `acpi::init`, before any entry is programmed.
 static DESTINATION: AtomicU32 = AtomicU32::new(0);
@@ -123,6 +129,8 @@ pub fn add(id: u8, address: u64, gsi_base: u32, destination: u32) -> Result<Info
     let info = controller.info;
     // Its last GSI must fit 32 bits: a firmware table could put the base near `u32::MAX`.
     if gsi_base.checked_add(info.lines - 1).is_none() {
+        drop(controllers);
+        reject(address);
         return Err(info);
     }
     *slot = Some(controller);
@@ -133,6 +141,43 @@ pub fn add(id: u8, address: u64, gsi_base: u32, destination: u32) -> Result<Info
 pub fn each(mut f: impl FnMut(Info)) {
     for c in CONTROLLERS.lock().iter().flatten() {
         f(c.info);
+    }
+}
+
+/// Records the I/O APIC at `address` as rejected. Boot only (and ktests); panics if more than
+/// [`MAX_IOAPICS`] are.
+fn reject(address: u64) {
+    let mut rejected = REJECTED.lock();
+    let slot = rejected
+        .iter_mut()
+        .find(|a| a.is_none())
+        .expect("ioapic: more I/O APICs than the kernel drives");
+    *slot = Some(address);
+}
+
+/// Calls `f` with the register address of every I/O APIC the firmware listed: those in use
+/// and those [`add`] rejected.
+pub fn each_address(mut f: impl FnMut(u64)) {
+    each(|info| f(info.address));
+    for address in REJECTED.lock().iter().flatten() {
+        f(*address);
+    }
+}
+
+/// Records an I/O APIC at `address` as rejected, as [`add`] does (ktest builds): nothing is
+/// mapped or masked.
+#[cfg(feature = "ktest")]
+pub fn reject_for_test(address: u64) {
+    reject(address);
+}
+
+/// Forgets a rejection [`reject_for_test`] recorded (ktest builds).
+#[cfg(feature = "ktest")]
+pub fn forget_rejected_for_test(address: u64) {
+    for slot in REJECTED.lock().iter_mut() {
+        if *slot == Some(address) {
+            *slot = None;
+        }
     }
 }
 

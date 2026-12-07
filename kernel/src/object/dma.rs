@@ -12,7 +12,9 @@
 //! # Quarantine
 //!
 //! When a DMA object dies (its last handle closed), it first clears Bus Master Enable in the
-//! function's PCI command register, which stops every DMA of the device, and reads the
+//! function's PCI command register (one read-modify-write under the PCI lock,
+//! `pci::config_update`, so no concurrent write is undone), which stops every DMA of the
+//! device, and reads the
 //! register back so the write has reached the device; only then does it release its pins.
 //! So a driver that dies with I/O in flight can never have its device write into frames that
 //! were freed and reused (Review Focus 3). The device manager keeps a handle of its own to
@@ -164,13 +166,10 @@ impl Drop for Dma {
     /// then the function free for a new DMA object.
     fn drop(&mut self) {
         let bdf = u64::from(self.bdf);
-        let command = pci::config_read(bdf, pci::COMMAND, 2).expect("dma: a function's command");
-        pci::config_write(
-            bdf,
-            pci::COMMAND,
-            2,
-            u64::from(command & !pci::COMMAND_BUS_MASTER),
-        )
+        // One step: a concurrent `pci_config_write` to the register is not undone.
+        pci::config_update(bdf, pci::COMMAND, 2, |command| {
+            command & !pci::COMMAND_BUS_MASTER
+        })
         .expect("dma: a function's command");
         // A configuration write is not posted, but read it back anyway: once the read returns,
         // the device has taken the write.

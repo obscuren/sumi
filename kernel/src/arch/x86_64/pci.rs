@@ -10,8 +10,9 @@
 //!
 //! # Locks
 //!
-//! [`CONFIG`] is a leaf: nothing is taken under it. It is an `IrqSpinLock` like every short
-//! kernel lock; a DMA object's teardown takes it (`object::dma`).
+//! [`CONFIG`] is a leaf: nothing is taken under it (nor by [`config_update`]'s function). It
+//! is an `IrqSpinLock` like every short kernel lock; a DMA object's teardown takes it
+//! (`object::dma`).
 
 use sumi_abi::Error;
 use x86_64::instructions::port::Port;
@@ -84,6 +85,39 @@ pub fn config_write(bdf: u64, offset: u64, width: u64, value: u64) -> Result<(),
     Ok(())
 }
 
+/// Replaces the `width` bytes at `offset` of function `bdf`'s configuration space with
+/// `f(old)` (its low `width` bytes) as one step: no other access comes between the read and the
+/// write, so a concurrent write's bits are not lost. Returns the old value; `Invalid` as
+/// [`address`] says.
+pub fn config_update(
+    bdf: u64,
+    offset: u64,
+    width: u64,
+    f: impl FnOnce(u32) -> u32,
+) -> Result<u32, Error> {
+    let (address, data) = address(bdf, offset, width)?;
+    let mask = u32::MAX >> (32 - 8 * width);
+    let _guard = CONFIG.lock();
+    // SAFETY: as in `config_read` and `config_write`, both steps under one hold of `CONFIG`;
+    // `f` runs under it, but takes no lock (`CONFIG` is a leaf) and touches no port.
+    unsafe {
+        Port::<u32>::new(ADDRESS_PORT).write(address);
+        let old = match width {
+            1 => u32::from(Port::<u8>::new(data).read()),
+            2 => u32::from(Port::<u16>::new(data).read()),
+            _ => Port::<u32>::new(data).read(),
+        };
+        let new = f(old) & mask;
+        Port::<u32>::new(ADDRESS_PORT).write(address);
+        match width {
+            1 => Port::<u8>::new(data).write(new as u8),
+            2 => Port::<u16>::new(data).write(new as u16),
+            _ => Port::<u32>::new(data).write(new),
+        }
+        Ok(old)
+    }
+}
+
 #[cfg(feature = "ktest")]
 mod tests {
     use super::*;
@@ -104,6 +138,23 @@ mod tests {
         assert_eq!(config_read(u64::MAX, 0, 2), Err(Error::Invalid));
         assert_eq!(config_write(0, 0x40, 2, 0x1_0000), Err(Error::Invalid));
         assert_eq!(config_write(0, 0x41, 2, 0), Err(Error::Invalid));
+        assert_eq!(config_update(0, 2, 4, |v| v), Err(Error::Invalid));
+        assert_eq!(config_update(0x1_0000, 0, 2, |v| v), Err(Error::Invalid));
+        // An update reads, then writes the low bytes of what `f` returns: the disk's (00:03.0)
+        // command register, its Bus Master Enable bit flipped and flipped back.
+        let disk = 0x18;
+        let before = config_read(disk, COMMAND, 2).expect("readable");
+        let flip = |v: u32| (v ^ COMMAND_BUS_MASTER) | 0xFFFF_0000;
+        assert_eq!(config_update(disk, COMMAND, 2, flip), Ok(before));
+        assert_eq!(
+            config_read(disk, COMMAND, 2),
+            Ok(before ^ COMMAND_BUS_MASTER)
+        );
+        assert_eq!(
+            config_update(disk, COMMAND, 2, flip),
+            Ok(before ^ COMMAND_BUS_MASTER)
+        );
+        assert_eq!(config_read(disk, COMMAND, 2), Ok(before));
         // A function that is not there reads as all ones (bus 15, device 31).
         assert_eq!(config_read(0x0FF8, 0, 2), Ok(0xFFFF));
         assert_eq!(config_read(0x0FF8, 0, 4), Ok(0xFFFF_FFFF));

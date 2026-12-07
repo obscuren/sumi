@@ -25,8 +25,10 @@
 //! does anything at all. Correctness never depends on them: another thread may unmap the range
 //! right after the check, and the copy is what copes with that.
 //!
-//! Another process's memory is read differently ([`read_translated`]): through that address
-//! space's page tables and the HHDM, under its lock, never through the active address space.
+//! Another process's memory is read differently ([`read_translated`], for
+//! `process_read_memory`): through that address space's page tables and the HHDM, under its
+//! lock, never through the active address space. So it refuses device memory, which the HHDM
+//! need not map.
 
 use sumi_abi::Error;
 use sumi_elf::USER_TOP;

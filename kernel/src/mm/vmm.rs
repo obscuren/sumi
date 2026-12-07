@@ -58,6 +58,11 @@ const MMIO_END: u64 = 0xFFFF_E000_0000_0000;
 /// Physical address bits of a page-table entry.
 const ENTRY_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 
+/// How many pages [`AddressSpace::map_object`] walks between checks for a kill of the calling
+/// thread: an object can be as large as its creator's quota (or, a physical one, its range),
+/// and a killed thread must not finish a walk of a size user code chose (S22).
+const KILL_CHECK_PAGES: u64 = 512;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapError {
     /// The page already has a mapping.
@@ -78,6 +83,9 @@ pub enum MapError {
     /// somewhere and this mapping would be writable, or the reverse (W^X across mappings; see
     /// `memory`).
     WriteExecute,
+    /// The calling thread was killed while it mapped a memory object (checked every
+    /// [`KILL_CHECK_PAGES`] pages).
+    Killed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,7 +538,8 @@ impl AddressSpace {
     /// already (by a memory object or by the address space itself), `WriteExecute` if the
     /// object would be writable and executable at once (it counts the mapping from here on,
     /// see [`MemoryObject::mapped`]), `OutOfMemory` if the job has no room for the mapping's
-    /// record, and `OutOfFrames` if it has none for a page table. On error nothing is mapped,
+    /// record, `OutOfFrames` if it has none for a page table, and `Killed` if the calling thread
+    /// is killed meanwhile (checked every [`KILL_CHECK_PAGES`] pages). On error nothing is mapped,
     /// the record is gone (and the object no longer counts it) and its charge released; page
     /// tables created on the way stay with the address space (as for `map_new`). The pages
     /// mapped before the error are shot down on every core that has the address space loaded,
@@ -556,8 +565,15 @@ impl AddressSpace {
         // `start + i * PAGE_SIZE < USER_TOP`, so each page address is canonical.
         let page = |i: u64| VirtAddr::new(start + i * PAGE_SIZE);
         let pages = object.page_count();
-        if (0..pages).any(|i| self.translate(page(i)).is_some()) {
-            return Err(MapError::AlreadyMapped);
+        // Every walk over the pages stops for a kill (S22): an object can be very large.
+        let killed_at = |i: u64| i.is_multiple_of(KILL_CHECK_PAGES) && crate::sched::killed();
+        for i in 0..pages {
+            if killed_at(i) {
+                return Err(MapError::Killed);
+            }
+            if self.translate(page(i)).is_some() {
+                return Err(MapError::AlreadyMapped);
+            }
         }
         // Counted before any page is mapped: from here on no other space can map the object
         // so that it is writable and executable at once. On error it is dropped (with `entry`
@@ -585,7 +601,16 @@ impl AddressSpace {
             flags |= PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH;
         }
         for i in 0..pages {
-            if let Err(e) = self.map_page(page(i), object.frame(i), flags) {
+            #[cfg(feature = "ktest")]
+            if i == KILL_MAP_AT.load(Ordering::SeqCst) {
+                crate::sched::kill(&crate::sched::current());
+            }
+            let mapped = if killed_at(i) {
+                Err(MapError::Killed)
+            } else {
+                self.map_page(page(i), object.frame(i), flags)
+            };
+            if let Err(e) = mapped {
                 for done in 0..i {
                     self.unmap_page(page(done))
                         .expect("vmm: a page just mapped is mapped");
@@ -798,6 +823,11 @@ pub fn remap_kernel_page(virt: VirtAddr, phys: PhysAddr) -> PhysAddr {
     old
 }
 
+/// The page at which [`AddressSpace::map_object`] kills the calling thread (ktest builds;
+/// `u64::MAX` for none): a kill that arrives while it maps.
+#[cfg(feature = "ktest")]
+pub static KILL_MAP_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
 #[cfg(feature = "ktest")]
 mod tests {
     use super::*;
@@ -951,6 +981,54 @@ mod tests {
         assert_eq!(k.translate(va), None);
         drop(k);
         pmm::free_frame(frame);
+    });
+
+    /// What `killed_mapper` saw: each map's result, the pages left mapped after it, and the
+    /// object's mapping count; then whether the job was clean at the end.
+    type MapOutcome = (Result<(), MapError>, usize, usize);
+    static KILLED_MAP: IrqSpinLock<Option<[MapOutcome; 2]>> = IrqSpinLock::new(None);
+    static KILLED_MAP_CLEAN: AtomicU64 = AtomicU64::new(0);
+
+    fn killed_mapper() {
+        const PAGES: u64 = 2048;
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        // Device memory far above RAM, below MAXPHYADDR (at least 36 bits).
+        let object = MemoryObject::create_physical(&job, 0xE_0000_0000, PAGES * PAGE_SIZE)
+            .expect("a free range");
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
+        let at = 0x1000_0000;
+        let mut outcome = [(Ok(()), 0, 0); 2];
+        // Killed while mapping page 700; then, already killed, before the first page.
+        for slot in &mut outcome {
+            KILL_MAP_AT.store(700, Ordering::SeqCst);
+            let result = space.map_object(VirtAddr::new(at), &object, Access::Read);
+            KILL_MAP_AT.store(u64::MAX, Ordering::SeqCst);
+            let left = (0..PAGES)
+                .filter(|i| space.translate(VirtAddr::new(at + i * PAGE_SIZE)).is_some())
+                .count();
+            *slot = (result, left, object.mappings());
+        }
+        *KILLED_MAP.lock() = Some(outcome);
+        drop((space, object));
+        let clean = job.usage() == JobLimits::default();
+        KILLED_MAP_CLEAN.store(u64::from(clean) + 1, Ordering::SeqCst);
+    }
+
+    ktest!(map_object_stops_when_killed, {
+        // A kill reaches `map_object` within 512 pages (S22): the pages mapped so far come out
+        // again (and are shot down) as on any other failure, and nothing stays counted.
+        let id = crate::sched::spawn_kernel(killed_mapper, "killed-mapper").expect("a thread");
+        crate::sched::join_within(id, 60_000_000_000);
+        let outcome = KILLED_MAP.lock().take().expect("the mapper reported");
+        assert_eq!(
+            outcome,
+            [(Err(MapError::Killed), 0, 0), (Err(MapError::Killed), 0, 0)]
+        );
+        assert_eq!(
+            KILLED_MAP_CLEAN.load(Ordering::SeqCst),
+            2,
+            "the job is clean"
+        );
     });
 
     ktest!(mapped_objects_stay_the_objects, {

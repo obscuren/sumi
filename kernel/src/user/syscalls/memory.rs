@@ -206,6 +206,7 @@ pub(super) fn vmo_map(h: u64, addr: u64, flags: u64) -> Result<u64, Error> {
         Ok(()) => Ok(addr),
         Err(MapError::OutOfFrames | MapError::OutOfMemory) => Err(Error::NoMemory),
         Err(MapError::NotUserAddress) => Err(Error::Fault),
+        Err(MapError::Killed) => Err(wait::KILLED),
         Err(
             MapError::AlreadyMapped
             | MapError::Unaligned

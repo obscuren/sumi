@@ -1,6 +1,7 @@
 //! Per-core start-up: what each core sets up for itself before it can run threads.
 
 use core::arch::x86_64::__cpuid;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use x86_64::instructions::interrupts;
 
@@ -10,6 +11,27 @@ use crate::klog::{kok, kwarn};
 /// The running core's initial local APIC id (CPUID leaf 1, EBX bits 31..24): its xAPIC id.
 pub fn cpuid_apic_id() -> u32 {
     __cpuid(1).ebx >> 24
+}
+
+/// The width of a physical address on this machine (MAXPHYADDR), read once at boot by core 0
+/// (`init_core`): 0 until then. Relaxed: written once, before any user code runs.
+static PHYSICAL_ADDRESS_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// MAXPHYADDR as CPUID reports it (leaf 0x8000_0008, EAX bits 7..0), or 36 if that leaf is
+/// absent (the architectural default, Intel SDM vol. 3A §4.1.4).
+fn read_physical_address_bits() -> u32 {
+    if __cpuid(0x8000_0000).eax >= 0x8000_0008 {
+        __cpuid(0x8000_0008).eax & 0xFF
+    } else {
+        36
+    }
+}
+
+/// How many bits a physical address has on this machine (MAXPHYADDR, read at boot; 0 before
+/// core 0 is set up). A page-table entry that names a frame at or above `1 << bits` has
+/// reserved bits set: any access through it faults with RSVD.
+pub fn physical_address_bits() -> u32 {
+    PHYSICAL_ADDRESS_BITS.load(Ordering::Relaxed)
 }
 
 /// Whether the kernel runs under QEMU's TCG emulation (ktest builds): CPUID reports a
@@ -54,6 +76,7 @@ pub fn init_core(index: u32, apic_id: u32) -> bool {
     idt::load();
     if index == 0 {
         kok!(tag: "cpu", "#DF, NMI and #MC on guarded IST stacks");
+        PHYSICAL_ADDRESS_BITS.store(read_physical_address_bits(), Ordering::Relaxed);
     }
     enable_write_protect();
     let (smep, smap) = enable_smep_smap();
