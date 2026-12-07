@@ -35,8 +35,8 @@
 //!   the one and notifies the other, after the channel lock is released: a write those of the
 //!   peer (readable), a read that frees a slot in a full queue the peer's (writable), and a
 //!   close the peer's (peer closed). A write or read runs under the caller's handle-table lock,
-//!   so it wakes at once but returns its notify ([`Notify`]), which the caller fires once it
-//!   has released every lock (see `wait`'s "Dropping what a post upgraded"). Another thread
+//!   which keeps interrupts off, so it does neither there: it returns both ([`Notify`]), and
+//!   the caller fires them once it has released every lock (see [`Notify`]). Another thread
 //!   may withdraw a signal before that notify runs (a read empties the queue the write
 //!   filled), so a notify posts what the end asserts when it posts, read again under the
 //!   observer list's lock ([`EndWatch::notify`]), never what it asserted at the change.
@@ -416,8 +416,9 @@ impl End {
     /// is dropped (releasing its charge).
     /// Takes [`OWNER_LOCK`] only if a listed handle names a channel end. The channel states
     /// the cycle check walked go into `chain`, which the caller drops after it has released
-    /// the table's lock (see the module docs). Returns the notify of the peer's observations,
-    /// which the caller fires after releasing the table's lock (and everything else).
+    /// the table's lock (see the module docs). Returns the wake of the peer's waiters and the
+    /// notify of its observations, which the caller fires after releasing the table's lock
+    /// (and everything else).
     ///
     /// Errors: `Invalid` for more handles than the message has room for, a handle listed
     /// twice, a handle naming this end, or an end that would come to own itself (see the
@@ -486,8 +487,8 @@ impl End {
         }
         state.queues[peer].append(&mut entry);
         drop(state);
-        // The peer is readable now.
-        self.core.waiters[peer].wake_all();
+        // The peer is readable now: its waiters are woken, and its observations notified, when
+        // the caller fires this, past the table's lock.
         Ok(Notify::end(self.watch_peer()))
     }
 
@@ -531,8 +532,9 @@ impl End {
     /// clones), so nobody, not even a waiter, sees it gone meanwhile. `table` keeps any room it
     /// grew to (a table never shrinks; see `handle`).
     ///
-    /// With the message, returns the notify of the peer's observations (writable again, if the
-    /// queue was full), which the caller fires after releasing the table's lock.
+    /// With the message, returns the wake of the peer's waiters and the notify of its
+    /// observations (writable again, if the queue was full), which the caller fires after
+    /// releasing the table's lock.
     ///
     /// `Ok(None)` if `peeked` is no longer at the head: another thread of the reader's process
     /// took it meanwhile (only a read takes a message off the queue, and `peeked` keeps its
@@ -588,15 +590,13 @@ impl End {
             take_back(table, &handles[..n]);
             return Err(e);
         }
-        let peer = self.peer();
         let was_full = state.queues[self.side].len() >= CHANNEL_QUEUE_MAX;
         let mut message = state.queues[self.side]
             .pop_front()
             .expect("the queue held this message above");
         drop(state);
         let notify = if was_full {
-            // The peer is writable again.
-            self.core.waiters[peer].wake_all();
+            // The peer is writable again: woken and notified when the caller fires this.
             Notify::end(self.watch_peer())
         } else {
             Notify::none()

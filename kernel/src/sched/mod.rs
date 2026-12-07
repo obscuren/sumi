@@ -179,8 +179,11 @@
 //!
 //! A futex wait (`object::futex`) keeps its own waiter node in a futex bucket, linked before
 //! it calls [`block_on`] with no lists: a wake unlinks the node and calls [`wake_waiter`], and
-//! the wait's check is "my node was unlinked". The futex wait unlinks its node, if a wake has
-//! not, before it returns, so no thread reaches its end with one still linked.
+//! the wait's check is "my node was unlinked". A port's takers (`object::port`) are woken the
+//! same way, one at a time, when a packet comes; each also links into its port's waiter list
+//! of takers while it blocks, through which a handle leaving a table wakes them all. The futex
+//! wait unlinks its node, if a wake has not, before it returns, so no thread reaches its end
+//! with one still linked.
 //!
 //! The kernel's sleeping lock (`sync::Mutex`, the address-space lock) blocks through
 //! [`block_on_unkillable`]; every lock here spins (with interrupts off) and is held only for a

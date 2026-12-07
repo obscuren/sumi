@@ -28,6 +28,9 @@
 //! oldest taker still waiting. The ruling "taken versus cancelled" (see `wait`) is untouched:
 //! a packet leaves the queue only when its taker has copied it out. Threads waiting for the
 //! port's signal (`wait_one`) are a separate list, [`Port::waiters`], woken as for any object.
+//! A handle to the port leaving a table wakes every taker, so that each checks its handle
+//! again; for that, and only that, the takers are also on a waiter list of their own, woken in
+//! batches like any other ([`Port::wake_all`]), never by a walk of the line.
 //!
 //! **A port that dies** frees its user packets and nothing else: it never walks its signal
 //! packets, which stay linked to each other in memory nobody reads any more. Their
@@ -36,9 +39,12 @@
 //!
 //! **Locks.** A port's lock comes after observer lists and before waiter lists (see `wait`'s
 //! "Locks"). No interrupt takes it: posts come from threads (the deferred-work thread among
-//! them, see `sched::deferred`). A port's teardown frees its user packets and drops their
-//! charges, so it runs only in thread context with interrupts on and no spinning lock held
-//! (asserted in all builds), never under an observer list's lock (asserted in ktest builds).
+//! them, see `sched::deferred`). Every hold is constant work (a post, a take, a withdrawal, a
+//! user packet queued, a taker joining or leaving the line, waking its first taker), so a
+//! deferred-work thread posting to a port never waits on its lock for long (invariant L7). A
+//! port's teardown frees its user packets and drops their charges, so it runs only in thread
+//! context with interrupts on and no spinning lock held (asserted in all builds), never under
+//! an observer list's lock (asserted in ktest builds).
 
 use alloc::collections::LinkedList;
 use alloc::sync::Arc;
@@ -64,6 +70,11 @@ pub const PACKET_BYTES: u64 = entry_bytes::<UserPacket>();
 pub struct Port {
     queue: IrqSpinLock<Queue>,
     waiters: WaiterList,
+    /// The takers again, as a waiter list: each links into it for the length of each block,
+    /// so that a handle to the port leaving a table can wake them all in batches
+    /// ([`Port::wake_all`]) without walking the line under the port's lock. A packet wakes
+    /// only the first taker, through the line.
+    takers: WaiterList,
     /// [`PORT_BYTES`], to the job of the process that created it.
     _charge: Charge,
 }
@@ -268,6 +279,7 @@ impl Port {
                 last_taker: ptr::null_mut(),
             }),
             waiters: WaiterList::new(),
+            takers: WaiterList::new(),
             _charge: charge,
         }))
     }
@@ -289,18 +301,14 @@ impl Port {
 
     /// Wakes every thread waiting on the port: those waiting for its signal and every taker,
     /// each of which checks its handle again. Called when a handle to it leaves a table
-    /// (`wait::wake_waiters_of`).
+    /// (`wait::wake_waiters_of`), with no lock held. Both are waiter lists, woken in batches
+    /// ([`WaiterList::wake_all`]), and the port's lock is not taken: so no lock is held for
+    /// longer than a batch, however many threads users park in `port_wait` (invariant L7),
+    /// and a deferred-work thread posting to the port meanwhile waits on its lock for no
+    /// longer than a post or a take.
     pub fn wake_all(&self) {
         self.waiters.wake_all();
-        let q = self.queue.lock();
-        let mut at = q.first_taker;
-        while !at.is_null() {
-            // SAFETY: a linked taker is in place and its thread alive, under the port's lock.
-            unsafe {
-                sched::wake_waiter(&*(*at).thread);
-                at = (*at).next;
-            }
-        }
+        self.takers.wake_all();
     }
 
     /// Queues `packet` as a user packet (`kind` [`PACKET_USER`], reserved word 0), charged
@@ -497,8 +505,12 @@ impl Port {
 
     /// The wait of [`wait_through`](Port::wait_through) and [`wait`](Port::wait): joins the
     /// line of takers, waits for its turn and a packet, and leaves the line, waking the next
-    /// taker if a packet is still queued (see "Oldest waiter first"). Takers are woken one at a
-    /// time (`sched::wake_waiter`), so the wait links into no waiter list.
+    /// taker if a packet is still queued (see "Oldest waiter first"). Packets wake takers one
+    /// at a time, through the line (`sched::wake_waiter`); each block also links into the
+    /// takers' waiter list, through which a handle leaving a table wakes them all
+    /// ([`wake_all`](Port::wake_all)), and every check confirms the handle first, after that
+    /// link: so a handle that leaves either is gone at the check or its wake finds the link
+    /// (see `wait`'s "Waiting without lost wakeups").
     fn wait_checking(
         &self,
         deadline: Option<u64>,
@@ -523,7 +535,7 @@ impl Port {
                 }
                 self.take(taker, out)
             };
-            match sched::block_on(&[], deadline, ready) {
+            match sched::block_on(&[&self.takers], deadline, ready) {
                 Wake::Ready(result) => break result,
                 Wake::TimedOut => break Err(Error::TimedOut),
                 Wake::Killed => break Err(KILLED),
@@ -552,7 +564,7 @@ impl Port {
         let (mut n, mut at) = (0, q.first_taker);
         while !at.is_null() {
             n += 1;
-            // SAFETY: as in `wake_all`.
+            // SAFETY: a linked taker is in place, under the port's lock.
             at = unsafe { (*at).next };
         }
         n

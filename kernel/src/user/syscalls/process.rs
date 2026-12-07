@@ -19,8 +19,9 @@ use crate::object::Object;
 use crate::object::handle::HandleTable;
 use crate::object::job::{Charge, ChargeKind, Job};
 use crate::object::memory::MemoryObject;
-use crate::object::wait::{self, Freed};
+use crate::object::wait;
 use crate::sched::{self, ExitStatus};
+use crate::sync::IrqSpinGuard;
 use crate::user::identity::Identity;
 use crate::user::process::{self, Process, names_match};
 use crate::user::usercopy::{
@@ -122,8 +123,6 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     drop(elf);
     drop(elf_charge);
 
-    // Room for the moved handles, so taking them out of the table allocates nothing.
-    let mut moved: [Option<(Object, u32)>; SPAWN_MAX_HANDLES] = [const { None }; SPAWN_MAX_HANDLES];
     let child = Object::Process(prepared.process().clone());
     let mut table = caller.handles.lock();
     // Under the lock nothing else changes the table, but check again rather than rely on it.
@@ -150,22 +149,31 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
         drop(prepared);
         return Err(e);
     }
-    // The handles leave the table: the observations made through them are cancelled under its
-    // lock, and freed after it.
-    let mut freed = Freed::new();
-    for (slot, &h) in moved.iter_mut().zip(list) {
-        let (object, rights) = table.remove(h).expect("checked above, under the same lock");
-        freed.append(wait::cancel_observers(&object, caller.pid, h));
-        *slot = Some((object, rights));
-    }
-    drop(table);
-    drop(freed);
-    // The handles left the table: a wait through one of them ends (`BadHandle`).
-    for (object, _) in moved.iter().flatten() {
-        wait::wake_waiters_of(object);
-    }
+    let moved = move_out(caller.pid, table, list);
     let (pid, _) = prepared.start(moved.into_iter().flatten());
     Ok(pid)
+}
+
+/// The handles `list` names (checked) leave `table`, the locked table of process `pid`, for a
+/// new process; returns them, in order. The lock is released here. Then, with no lock held,
+/// the observations made through them are cancelled and the threads waiting through them
+/// woken, handle by handle (`wait::handle_left`): cancelling them all under the table's lock
+/// would keep interrupts off for up to 64 walks of observer lists.
+pub(crate) fn move_out(
+    pid: u64,
+    mut table: IrqSpinGuard<'_, HandleTable>,
+    list: &[Handle],
+) -> [Option<(Object, u32)>; SPAWN_MAX_HANDLES] {
+    // Room for the moved handles, so taking them out of the table allocates nothing.
+    let mut moved: [Option<(Object, u32)>; SPAWN_MAX_HANDLES] = [const { None }; SPAWN_MAX_HANDLES];
+    for (slot, &h) in moved.iter_mut().zip(list) {
+        *slot = Some(table.remove(h).expect("checked above, under the same lock"));
+    }
+    drop(table);
+    for ((object, _), &h) in moved.iter().flatten().zip(list) {
+        wait::handle_left(object, pid, h);
+    }
+    moved
 }
 
 /// The identity a spawn asks for with the [`SpawnIdentity`] at `at`: `Fault` if it is not

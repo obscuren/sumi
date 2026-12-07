@@ -8,8 +8,9 @@ use super::{handle_arg, lookup};
 use crate::object::Object;
 use crate::object::channel::{self, END_RIGHTS, End, Message, OwnerChain};
 use crate::object::handle::HandleTable;
-use crate::object::wait::{self, Freed, Notify};
+use crate::object::wait::{self, Notify};
 use crate::sched;
+use crate::user::process::Process;
 use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
 
 /// The channel end `h` names, if `h` holds `required`.
@@ -94,13 +95,30 @@ pub(super) fn channel_write(
     let stamp = process.identity.stamp(process.pid, process.job.app());
     let mut message = Message::new(&end, stamp, len, nhandles)?;
     copy_from_user(message.bytes_mut(), bytes)?;
+    let result = write_from(&process, h, &end, message, &list[..nhandles]);
+    drop(end);
+    result.map(|()| 0)
+}
+
+/// The part of `channel_write` under `process`'s handle-table lock, and after it: writes
+/// `message` (made for `end`) through `h`, which named `end` when the message was made, moving
+/// the handles `list` names from the table into it (see [`End::write_keeping`]). Then, with no
+/// lock held, cancels the observations made through the moved handles and wakes the threads
+/// waiting through them (`wait::handle_left`), and fires the write's wake and notify.
+pub(crate) fn write_from(
+    process: &Process,
+    h: Handle,
+    end: &Arc<End>,
+    message: Message,
+    list: &[Handle],
+) -> Result<(), Error> {
     // Declared before the lock, so dropped after it is released: the channel states the
     // cycle check walked, and clones of the listed objects (to wake their waiters once their
     // handles have moved out). Any of them may be the last reference by then.
     let mut chain = OwnerChain::new();
     let mut moving: [Option<Object>; MSG_MAX_HANDLES] = [const { None }; MSG_MAX_HANDLES];
     let mut table = process.handles.lock();
-    for (object, &h) in moving.iter_mut().zip(&list[..nhandles]) {
+    for (object, &h) in moving.iter_mut().zip(list) {
         *object = table.get(h, 0).ok().map(|(object, _)| object);
     }
     // On error the message, which holds no handles yet, is dropped under the lock: that only
@@ -110,37 +128,31 @@ pub(super) fn channel_write(
     // end found again is a clone of what the table holds, so dropping it here frees nothing.
     let result = channel_end(&table, h, rights::WRITE)
         .and_then(|again| {
-            if Arc::ptr_eq(&again, &end) {
+            if Arc::ptr_eq(&again, end) {
                 Ok(again)
             } else {
                 Err(Error::BadHandle)
             }
         })
-        .and_then(|end| end.write_keeping(message, &mut table, &list[..nhandles], &mut chain));
-    // The handles left the table: the observations made through them are cancelled under its
-    // lock (not under the channel's, which `write_keeping` held), and freed after it.
-    let mut freed = Freed::new();
+        .and_then(|end| end.write_keeping(message, &mut table, list, &mut chain));
+    drop(table);
+    // No lock is held any more. The handles left the table: the observations made through them
+    // are cancelled, one handle at a time (not under the table's lock, where 16 cancels would
+    // keep interrupts off for 16 walks of observer lists), and a wait through one of them ends
+    // (`BadHandle`). Done before the call returns, so no packet for a moved handle is left
+    // once it has.
     if result.is_ok() {
-        for (object, &moved) in moving.iter().zip(&list[..nhandles]) {
+        for (object, &moved) in moving.iter().zip(list) {
             if let Some(object) = object {
-                freed.append(wait::cancel_observers(object, process.pid, moved));
+                wait::handle_left(object, process.pid, moved);
             }
         }
     }
-    drop(table);
-    drop(freed);
-    // No lock is held any more: the peer's observations are notified (readable).
+    // The peer's waiters are woken and its observations notified (readable).
     let result = result.map(Notify::fire);
-    if result.is_ok() {
-        // The handles left the table: a wait through one of them ends (`BadHandle`).
-        for object in moving.iter().flatten() {
-            wait::wake_waiters_of(object);
-        }
-    }
     drop(moving);
     drop(chain);
-    drop(end);
-    result.map(|()| 0)
+    result
 }
 
 /// `channel_read(h, buf, buf_len, handles_out, handles_cap, info_out)`: takes the oldest

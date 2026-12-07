@@ -72,9 +72,10 @@
 //!   table and is reported only while that value names its object. When the handle leaves the
 //!   table (closed, moved into a message, passed at spawn, or dropped with its process's
 //!   table), its observations are cancelled ([`cancel_observers`]) and a packet one of them
-//!   has queued, unread, is taken back out of its port. So a port never reports a packet for
-//!   a handle that no longer names its object (Review Focus 2). A handle value is never
-//!   reissued, so "the handle still names an object" means "it names the same object".
+//!   has queued, unread, is taken back out of its port, before the call that took the handle
+//!   out returns. So once it has, a port never reports a packet for a handle that no longer
+//!   names its object (Review Focus 2). A handle value is never reissued, so "the handle
+//!   still names an object" means "it names the same object".
 //! - **An observation keeps nothing open.** It holds no reference to its object, only its
 //!   object's observer list (which a list keeps alive, not the object), the owner's pid, and
 //!   a weak reference to its port. A port that dies frees its queue; its observations become
@@ -162,16 +163,18 @@
 //! (to mask) and its core's pending list, and kicks the same way. No observer list, port queue,
 //! timer lock, job's lists lock, job accounts lock or other waiter list is taken there.
 //!
-//! No handle table or channel owner lock (`channel`'s `OWNER_LOCK`) is held while notifying: a
-//! channel write or read defers its notify past them ([`Notify`]). An object's own state lock
-//! (a channel's core, an exit status, a timer's state) is never held while an observer list, a
-//! port's queue or a waiter list is taken: `wake_all` and `notify` are called after it is
-//! released. It may be taken under an observer list's lock: a notify (and `observe`'s check)
-//! reads the object's signals there, and lets go of it before it takes a port's lock. A
-//! process's list of threads nests the handle table only to insert a thread's handle; no cancel
-//! runs under it. Cancels run under the handle table they take the handle out of (closing,
-//! moving, spawning) or, at a process's end, after its table was emptied under its lock, with
-//! no table lock held, one handle at a time. No last reference to anything is dropped under any
+//! No handle table or channel owner lock (`channel`'s `OWNER_LOCK`) is held while waking or
+//! notifying: a channel write or read defers its wake and notify past them ([`Notify`]). An
+//! object's own state lock (a channel's core, an exit status, a timer's state) is never held
+//! while an observer list, a port's queue or a waiter list is taken: `wake_all` and `notify`
+//! are called after it is released. It may be taken under an observer list's lock: a notify
+//! (and `observe`'s check) reads the object's signals there, and lets go of it before it takes
+//! a port's lock. A process's list of threads nests the handle table only to insert a thread's
+//! handle; no cancel runs under it. A close cancels under the handle table it takes the handle
+//! out of (one handle, one walk); a message or a spawn that moves handles, and a process's end,
+//! take them out under the table's lock and cancel after letting go of it, one handle at a
+//! time ([`handle_left`], `Process::release`), so no hold of a table's lock grows with how
+//! many handles a call moves (invariant L7). No last reference to anything is dropped under any
 //! of these locks, nor in interrupt context (see "Dropping what a post upgraded"): not to a
 //! process, channel end, memory object, thread or port; nor to a timer, whose teardown takes a
 //! timer queue's lock; nor to an interrupt, whose teardown takes the irq table's; nor to a DMA
@@ -826,11 +829,15 @@ fn signals_of(object: &Object) -> u32 {
     }
 }
 
-/// A notify of a channel end's observations deferred until its caller holds no spinning
-/// lock: a change made under a handle table's lock (a channel write or read) returns one, and
-/// its caller fires it after releasing that lock (see "Dropping what a post upgraded"). It
-/// posts what the end asserts when it is fired ([`EndWatch::notify`]), not at the change. Must
-/// be fired: dropping one unfired is a bug (asserted).
+/// The wake of a channel end's waiters and the notify of its observations, deferred until
+/// its caller holds no spinning lock: a change made under a handle table's lock (a channel
+/// write or read) returns one, and its caller fires it after releasing that lock. Neither
+/// runs under the table's lock, which keeps interrupts off: the wake takes the waiters off
+/// their list in batches, letting go of the list's lock between them, but a table's lock held
+/// around it would keep interrupts off for all of them (invariant L7); and a notify may drop
+/// the last reference to a port (see "Dropping what a post upgraded"). It posts what the end
+/// asserts when it is fired ([`EndWatch::notify`]), not at the change. Must be fired: dropping
+/// one unfired is a bug (asserted).
 #[must_use = "fire it once no spinning lock is held"]
 pub struct Notify {
     end: Option<EndWatch>,
@@ -842,16 +849,18 @@ impl Notify {
         Notify { end: None }
     }
 
-    /// A notify of the observations of the end `end` watches. Takes no lock and allocates
-    /// nothing, so it may be made under any lock.
+    /// A wake and notify of the waiters and observations of the end `end` watches. Takes no
+    /// lock and allocates nothing, so it may be made under any lock.
     pub fn end(end: EndWatch) -> Notify {
         Notify { end: Some(end) }
     }
 
-    /// Notifies the end's observations ([`EndWatch::notify`]: interrupts must be on, so no
-    /// spinning lock is held), then lets go of the end's channel.
+    /// Wakes the end's waiters ([`WaiterList::wake_all`]), notifies its observations
+    /// ([`EndWatch::notify`]: interrupts must be on, so no spinning lock is held), then lets
+    /// go of the end's channel.
     pub fn fire(mut self) {
         if let Some(end) = self.end.take() {
+            end.waiters().wake_all();
             #[cfg(feature = "ktest")]
             tests::hold_before_fire();
             end.notify();
@@ -971,7 +980,6 @@ pub fn observer_lock_held() -> bool {
 #[must_use = "dropping it frees the observations; drop it once no spinning lock is held"]
 pub struct Freed {
     first: *mut Observer,
-    last: *mut Observer,
 }
 
 impl Freed {
@@ -979,7 +987,6 @@ impl Freed {
     pub const fn new() -> Freed {
         Freed {
             first: ptr::null_mut(),
-            last: ptr::null_mut(),
         }
     }
 
@@ -991,27 +998,7 @@ impl Freed {
     unsafe fn push(&mut self, obs: *mut Observer) {
         // SAFETY: the caller's guarantee: nobody else touches `obs` any more.
         unsafe { (*(*obs).links.get()).next = self.first };
-        if self.first.is_null() {
-            self.last = obs;
-        }
         self.first = obs;
-    }
-
-    /// Takes over everything `other` holds.
-    pub fn append(&mut self, mut other: Freed) {
-        if other.first.is_null() {
-            return;
-        }
-        if self.first.is_null() {
-            self.first = other.first;
-        } else {
-            // SAFETY: `self.last` is the last observation of this chain, which nothing else
-            // reaches.
-            unsafe { (*(*self.last).links.get()).next = other.first };
-        }
-        self.last = other.last;
-        other.first = ptr::null_mut();
-        other.last = ptr::null_mut();
     }
 }
 
@@ -1436,6 +1423,17 @@ pub fn cancel_observers(object: &Object, owner_pid: u64, handle: Handle) -> Free
         Some(list) => list.cancel(owner_pid, handle),
         None => Freed::new(),
     }
+}
+
+/// Ends what a handle that has left the table of process `pid` (moved into a message or a new
+/// process) still has going, once that table's lock has been let go: cancels the observations
+/// made through it ([`cancel_observers`], one walk of one observer list), frees what that
+/// cancelled, and wakes the threads waiting on its object ([`wake_waiters_of`]: a wait through
+/// it ends with `BadHandle`). Called handle by handle with no lock held, so that no hold of a
+/// table's lock grows with how many handles a call moves (invariant L7).
+pub fn handle_left(object: &Object, pid: u64, handle: Handle) {
+    drop(cancel_observers(object, pid, handle));
+    wake_waiters_of(object);
 }
 
 /// Frees the observation whose packet a `port_wait` took (`Port::take`): takes it off its

@@ -1,6 +1,6 @@
 //! The system call handlers (numbers and errors from `sumi-abi`).
 
-mod channel;
+pub(crate) mod channel;
 mod handle;
 pub(crate) mod hw;
 mod job;

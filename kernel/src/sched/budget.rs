@@ -11,7 +11,8 @@
 //! - the timer heap's link steps and sifts (`TimerQueue::insert` and `remove_node`) and each
 //!   node `TimerQueue::take_due` looks at;
 //! - each observation the walks of an observer list pass (`ObserverList::notify`, `cancel`,
-//!   `observe`), and each packet `Port::post` links.
+//!   `observe`), and each packet `Port::post` links;
+//! - each node a futex wake's walk of its bucket visits (`futex::wake`).
 //!
 //! [`measure`] counts the steps a stretch of code takes on its core, with interrupts off. The
 //! timer tick and the device-interrupt handler measure their own interrupts-off work and keep
@@ -26,7 +27,12 @@
 //! waiters a wake takes off a list). The test [`interrupts_off_budget`](tests) fills every limit
 //! at once, with threads waiting on the objects it fires, and checks all three;
 //! `teardown_cancels_handle_by_handle` checks a process's teardown against the same hold
-//! budget.
+//! budget. The system calls that used to walk what users hold with a lock held are checked in
+//! a thread [`measure_holds_here`] names: a futex wake (`futex_wake_holds_bounded`), closing a
+//! port's handle under its takers (`port_close_wakes_in_batches`), a channel write and read
+//! under the table's lock (`channel_wakes_outside_the_table_lock`, at most a wake's batch) and
+//! a message or spawn moving handles (`moving_handles_cancels_outside_the_table_lock`, at most
+//! one walk of an observer list).
 
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -190,26 +196,34 @@ mod tests {
     use core::sync::atomic::AtomicUsize;
 
     use sumi_abi::{
-        Error, Handle, IRQ_RIGHTS, JobLimits, PACKET_SIGNAL, PACKET_USER, PORT_USER_PACKETS_MAX,
-        Packet, SIG_READABLE, SIG_SIGNALED, TIMER_RIGHTS, TIMERS_PER_PROCESS,
+        CHANNEL_QUEUE_MAX, Error, Handle, IRQ_RIGHTS, JobLimits, MSG_MAX_BYTES, MSG_MAX_HANDLES,
+        PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS, PORT_USER_PACKETS_MAX, Packet, SIG_READABLE,
+        SIG_SIGNALED, SIG_WRITABLE, SPAWN_MAX_HANDLES, TIMER_RIGHTS, TIMERS_PER_PROCESS,
     };
 
     use super::*;
     use crate::arch::x86_64::apic;
     use crate::ktest::ktest;
     use crate::object::Object;
+    use crate::object::channel::{self, End, Message};
+    use crate::object::handle::HandleTable;
     use crate::object::irq::Irq;
     use crate::object::job::Job;
     use crate::object::port::Port;
     use crate::object::timer::Timer;
-    use crate::object::wait::tests::{job, process};
-    use crate::object::wait::{OBSERVERS_PER_HANDLE, Waitable, deadline_after, observe, wait_one};
+    use crate::object::wait::tests::{hold, job, process};
+    use crate::object::wait::{
+        OBSERVERS_PER_HANDLE, WAKE_BATCH, Waitable, deadline_after, observe, wait_one,
+    };
     use crate::sched::deferred::DEFERRED_BATCH;
     use crate::sched::deferred::tests::{hold_before_deliver, release, wait_held};
     use crate::sched::{self, tick_trace};
     use crate::sync::IrqSpinLock;
     use crate::time;
+    use crate::user::identity::Identity;
     use crate::user::process::Process;
+    use crate::user::syscalls::channel::write_from;
+    use crate::user::syscalls::process::move_out;
 
     const SECOND: u64 = 1_000_000_000;
     /// How far ahead `interrupts_off_budget` arms its timers, with interrupts off.
@@ -232,9 +246,11 @@ mod tests {
     /// may take steps under one lock, so a wake that took them all in one hold of the timer's
     /// waiter list would break the budget.
     const TIMER_WAITERS: usize = DEFERRED_HOLD_BUDGET as usize + 64;
-    /// Threads waiting for the signal of the port that timer 0's observations post to: a post
-    /// that woke them under the observer list's lock would take 16 x 256 steps in one hold.
-    const PORT_WAITERS: usize = 256;
+    /// Threads waiting for the signal of the port that timer 0's observations post to: more
+    /// than a deferred-work thread may take steps under one lock, so a post that woke them
+    /// under the observer list's lock (its first post wakes them all) would break the budget
+    /// on its own.
+    const PORT_WAITERS: usize = DEFERRED_HOLD_BUDGET as usize + 64;
     /// How long a waiter waits at most: far past the test's own bounds, so that one never
     /// woken shows as a failure rather than a hang.
     const WAITER_NS: u64 = 300 * SECOND;
@@ -580,6 +596,263 @@ mod tests {
             "every observation was cancelled"
         );
         drop((timer, port));
+        until_released(&job);
+    });
+
+    /// Threads parked on one object in the system-call tests below: far more than a wake may
+    /// take off a list in one hold.
+    const PARKED: usize = 256;
+
+    /// A port, and the process and handle to wait through.
+    type Through = (Arc<Port>, Arc<Process>, Handle);
+    /// What the port takers wait on.
+    static TAKE_FROM: IrqSpinLock<Option<Through>> = IrqSpinLock::new(None);
+    /// Takers whose wait ended with `BadHandle`, and those whose wait ended otherwise.
+    static BAD_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static NOT_BAD: AtomicUsize = AtomicUsize::new(0);
+
+    /// A taker: `port_wait` (as `Port::wait_through`) on the port in [`TAKE_FROM`].
+    fn port_taker() {
+        let (port, p, h) = TAKE_FROM.lock().clone().expect("a port to wait on");
+        let result = port.wait_through(&p, h, deadline_after(WAITER_NS), |_| Ok(()));
+        drop((port, p));
+        // SeqCst: read by the test thread once it has seen every taker counted.
+        match result {
+            Err(Error::BadHandle) => BAD_HANDLE.fetch_add(1, Ordering::SeqCst),
+            _ => NOT_BAD.fetch_add(1, Ordering::SeqCst),
+        };
+    }
+
+    ktest!(port_close_wakes_in_batches, {
+        // 256 threads in `port_wait` through one handle. Closing the handle wakes them all
+        // (each finds its handle gone), without holding any lock, the port's included, for
+        // more than a batch of `WAKE_BATCH` of them: a deferred-work thread posting to the
+        // port meanwhile never waits on its lock for longer than that.
+        let job = job();
+        let p = process(&job);
+        let port = Port::new(&job).expect("room for a port");
+        let h = p
+            .handles
+            .lock()
+            .insert(Object::Port(port.clone()), PORT_RIGHTS)
+            .expect("room for a handle");
+        *TAKE_FROM.lock() = Some((port.clone(), p.clone(), h));
+        BAD_HANDLE.store(0, Ordering::SeqCst);
+        NOT_BAD.store(0, Ordering::SeqCst);
+        let takers: Vec<_> = (0..PARKED)
+            .map(|_| sched::spawn_kernel(port_taker, "budget-taker").expect("room"))
+            .collect();
+        spin_until(60 * SECOND, "the takers did not all queue up", || {
+            port.takers() == PARKED
+        });
+        reset_max_hold();
+        measure_holds_here(true);
+        p.close_handle(h).expect("the handle is open");
+        measure_holds_here(false);
+        let hold = max_hold();
+        spin_until(60 * SECOND, "the takers did not all wake", || {
+            BAD_HANDLE.load(Ordering::SeqCst) + NOT_BAD.load(Ordering::SeqCst) == PARKED
+        });
+        crate::klog::kinfo!(
+            tag: "budget",
+            "closing a port handle with {PARKED} takers held a lock for at most {hold} steps"
+        );
+        assert_eq!(
+            BAD_HANDLE.load(Ordering::SeqCst),
+            PARKED,
+            "every taker saw its handle go"
+        );
+        assert!(
+            (1..=WAKE_BATCH as u64).contains(&hold),
+            "closing the handle held a lock for {hold} steps"
+        );
+        for id in takers {
+            sched::join(id);
+        }
+        let parked = TAKE_FROM.lock().take();
+        drop(parked);
+        drop((port, p));
+        until_released(&job);
+    });
+
+    /// What the channel waiters wait on, and for which signal.
+    static WAIT_END: IrqSpinLock<Option<(Arc<End>, u32)>> = IrqSpinLock::new(None);
+
+    /// A waiter thread: `wait_one` on the end in [`WAIT_END`] for its signal.
+    fn wait_end() {
+        let (end, signal) = WAIT_END.lock().clone().expect("an end to wait on");
+        let result = wait_one(&Waitable::Channel(end), signal, deadline_after(WAITER_NS));
+        waited(result, signal);
+    }
+
+    /// Parks [`PARKED`] threads in `wait_one` on `end` for `signal`; returns them once all are
+    /// linked.
+    fn park_on(end: &Arc<End>, signal: u32) -> Vec<sched::ThreadId> {
+        *WAIT_END.lock() = Some((end.clone(), signal));
+        WOKEN.store(0, Ordering::SeqCst);
+        FAILED.store(0, Ordering::SeqCst);
+        let ids = (0..PARKED)
+            .map(|_| sched::spawn_kernel(wait_end, "budget-end-waiter").expect("room"))
+            .collect();
+        spin_until(60 * SECOND, "the waiters did not all link", || {
+            end.waiters().linked_count() == PARKED
+        });
+        ids
+    }
+
+    /// Waits until every parked thread has woken with its signal, and joins them.
+    fn all_woke(ids: Vec<sched::ThreadId>) {
+        spin_until(60 * SECOND, "the waiters did not all wake", || {
+            WOKEN.load(Ordering::SeqCst) + FAILED.load(Ordering::SeqCst) == PARKED
+        });
+        assert_eq!(FAILED.load(Ordering::SeqCst), 0, "a waiter was not woken");
+        for id in ids {
+            sched::join(id);
+        }
+        let parked = WAIT_END.lock().take();
+        drop(parked);
+    }
+
+    /// A message of `bytes` and room for `handles` handles, to write on `end`.
+    fn message(end: &End, handles: usize) -> Message {
+        Message::new(end, Identity::ROOT.stamp(1, 1), 4, handles).expect("room for a message")
+    }
+
+    ktest!(channel_wakes_outside_the_table_lock, {
+        // A channel write and read run under the caller's handle-table lock, which keeps
+        // interrupts off. With 256 threads waiting on the end they make readable (a write) or
+        // writable (a read from a full queue), neither may hold that lock, or any other, for
+        // more than one batch of the wake (`WAKE_BATCH`).
+        let job = job();
+        let p = process(&job);
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        let ha = hold(&p, a.clone());
+        let hb = hold(&p, b.clone());
+
+        let readers = park_on(&b, SIG_READABLE);
+        reset_max_hold();
+        measure_holds_here(true);
+        write_from(&p, ha, &a, message(&a, 0), &[]).expect("the write");
+        measure_holds_here(false);
+        let write_hold = max_hold();
+        all_woke(readers);
+
+        // Fill b's queue (it holds one message), then read one from it: a is writable again.
+        for _ in 1..CHANNEL_QUEUE_MAX {
+            write_from(&p, ha, &a, message(&a, 0), &[]).expect("room in the queue");
+        }
+        let writers = park_on(&a, SIG_WRITABLE);
+        let peeked = b.peek(MSG_MAX_BYTES, 0).expect("a message");
+        reset_max_hold();
+        measure_holds_here(true);
+        let mut table = p.handles.lock();
+        let taken = b.take(&mut table, &peeked, |_, _| Ok(()));
+        drop(table);
+        let (received, notify) = taken.expect("the read").expect("still the head");
+        notify.fire();
+        measure_holds_here(false);
+        let read_hold = max_hold();
+        drop((received, peeked));
+        all_woke(writers);
+
+        crate::klog::kinfo!(
+            tag: "budget",
+            "with {PARKED} waiters on a channel end: a write held a lock for at most {write_hold} steps, a read {read_hold}"
+        );
+        for hold in [write_hold, read_hold] {
+            assert!(
+                (1..=WAKE_BATCH as u64).contains(&hold),
+                "a channel call held a lock for {hold} steps"
+            );
+        }
+        for h in [ha, hb] {
+            p.close_handle(h).expect("the handle is open");
+        }
+        drop((a, b, p));
+        until_released(&job);
+    });
+
+    ktest!(moving_handles_cancels_outside_the_table_lock, {
+        // A message moves 16 handles to one timer, which hold the timer's full 1024
+        // observations; a spawn moves 64, to four such timers. The observations go with the
+        // handles, but no lock is held for more than one walk of an observer list: cancelling
+        // them all under the sender's table lock would hold it for 16 (or 64) walks.
+        let job = job();
+        let p = process(&job);
+        let port = Port::new(&job).expect("room for a port");
+        let timers: Vec<Arc<Timer>> = (0..4)
+            .map(|_| Timer::new(&job, &p.timers).expect("room for a timer"))
+            .collect();
+        let mut handles: Vec<Handle> = Vec::new();
+        for (i, timer) in timers.iter().enumerate() {
+            let object = Object::Timer(timer.clone());
+            let first_key = i * OBSERVERS_PER_OBJECT;
+            handles.extend(observe_full(
+                &p,
+                &job,
+                &object,
+                TIMER_RIGHTS,
+                &port,
+                first_key,
+            ));
+        }
+        assert_eq!(handles.len(), SPAWN_MAX_HANDLES);
+
+        // A message: the first timer's 16 handles.
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        let ha = hold(&p, a.clone());
+        let in_message = &handles[..MSG_MAX_HANDLES];
+        reset_max_hold();
+        measure_holds_here(true);
+        write_from(&p, ha, &a, message(&a, MSG_MAX_HANDLES), in_message).expect("the write");
+        measure_holds_here(false);
+        let message_hold = max_hold();
+        assert_eq!(
+            timers[0].observers().len(),
+            0,
+            "the message's handles kept observations"
+        );
+        let mut table = HandleTable::new(&job);
+        let received = b
+            .read(&mut table, MSG_MAX_BYTES, MSG_MAX_HANDLES)
+            .expect("the message");
+        drop((received, table));
+
+        // A spawn: 64 handles, put back first (the first 16 moved away with the message).
+        let object = Object::Timer(timers[0].clone());
+        let again = observe_full(&p, &job, &object, TIMER_RIGHTS, &port, 0);
+        drop(object);
+        handles.splice(..MSG_MAX_HANDLES, again);
+        reset_max_hold();
+        measure_holds_here(true);
+        let moved = move_out(p.pid, p.handles.lock(), &handles);
+        measure_holds_here(false);
+        let spawn_hold = max_hold();
+        for timer in &timers {
+            assert_eq!(
+                timer.observers().len(),
+                0,
+                "a spawn's handles kept observations"
+            );
+        }
+        drop(moved);
+
+        crate::klog::kinfo!(
+            tag: "budget",
+            "moving handles with full observer lists held a lock for at most {message_hold} steps (message), {spawn_hold} (spawn)"
+        );
+        for hold in [message_hold, spawn_hold] {
+            assert!(
+                hold <= DEFERRED_HOLD_BUDGET,
+                "moving handles held a lock for {hold} steps"
+            );
+            assert!(
+                hold >= OBSERVERS_PER_OBJECT as u64,
+                "a cancel's walk was not counted ({hold} steps)"
+            );
+        }
+        p.close_handle(ha).expect("the handle is open");
+        drop((a, b, timers, port, p));
         until_released(&job);
     });
 }
