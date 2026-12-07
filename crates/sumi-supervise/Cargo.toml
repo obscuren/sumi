@@ -1,0 +1,11 @@
+[package]
+name = "sumi-supervise"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The supervisor policy state machine (spec §12.4). `no_std` + `alloc`, no system calls:
+# `mizu`, `bunchin` and `fudebako` feed it exits and the time and apply its actions.
+
+[dependencies]
+sumi-config = { path = "../sumi-config" }

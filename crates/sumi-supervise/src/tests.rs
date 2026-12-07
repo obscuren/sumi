@@ -1,0 +1,266 @@
+use super::*;
+use Action::{Escalate, GiveUp, Start, Stop};
+use ChildState::{Running, Stopped, Waiting};
+use alloc::vec;
+
+const MS: u64 = 1_000_000;
+const S: u64 = 1_000 * MS;
+
+/// Spec §12.3's defaults: 5 restarts in 60 s, backoff from 100 ms to 5 s.
+const DEFAULT: Policy = Policy {
+    max_restarts: 5,
+    window_ns: 60 * S,
+    backoff_min_ns: 100 * MS,
+    backoff_max_ns: 5 * S,
+};
+
+fn child(restart: Restart) -> (ChildSpec, Policy) {
+    (ChildSpec { restart }, DEFAULT)
+}
+
+fn supervisor(restarts: &[Restart], escalates: bool) -> Supervisor {
+    let mut s = Supervisor::new(restarts.iter().map(|&r| child(r)).collect(), escalates);
+    let starts: Vec<Action> = (0..restarts.len()).map(Start).collect();
+    assert_eq!(s.start(0), starts);
+    s
+}
+
+/// Crashes child `i` at `now` and runs the clock to its restart; returns the restart's time.
+#[track_caller]
+fn crash_and_restart(s: &mut Supervisor, i: usize, now: u64, delay: u64) -> u64 {
+    assert_eq!(s.exited(i, Ended::Crash, now), []);
+    assert_eq!(s.state(i), Waiting { until: now + delay });
+    assert_eq!(s.next_deadline(), Some(now + delay));
+    assert_eq!(s.tick(now + delay - 1), []);
+    assert_eq!(s.tick(now + delay), [Start(i)]);
+    assert_eq!(s.state(i), Running);
+    now + delay
+}
+
+#[test]
+fn backoff_sequence() {
+    let mut s = supervisor(&[Restart::Always], false);
+    let mut now = 0;
+    for (n, delay) in [100, 200, 400, 800, 1600].into_iter().enumerate() {
+        now = crash_and_restart(&mut s, 0, now, delay * MS);
+        assert_eq!(s.restarts(0), n as u32 + 1);
+    }
+}
+
+#[test]
+fn backoff_stops_at_its_maximum() {
+    let policy = Policy {
+        max_restarts: 10,
+        ..DEFAULT
+    };
+    let mut s = Supervisor::new(
+        vec![(
+            ChildSpec {
+                restart: Restart::Always,
+            },
+            policy,
+        )],
+        false,
+    );
+    assert_eq!(s.start(0), [Start(0)]);
+    let mut now = 0;
+    for delay in [100, 200, 400, 800, 1600, 3200, 5000, 5000, 5000, 5000] {
+        now = crash_and_restart(&mut s, 0, now, delay * MS);
+    }
+    assert_eq!(s.exited(0, Ended::Crash, now), [GiveUp(0)]);
+}
+
+#[test]
+fn cap_root_gives_up() {
+    let mut s = supervisor(&[Restart::Always, Restart::Always], false);
+    let mut now = 0;
+    for delay in [100, 200, 400, 800, 1600] {
+        now = crash_and_restart(&mut s, 0, now, delay * MS);
+    }
+    // The 6th crash within 60 s.
+    assert_eq!(s.exited(0, Ended::Crash, now), [GiveUp(0)]);
+    assert_eq!(s.state(0), ChildState::GaveUp);
+    assert_eq!(s.restarts(0), 5);
+    assert_eq!(s.next_deadline(), None);
+    // The other child keeps running, and is still restarted.
+    assert_eq!(s.state(1), Running);
+    crash_and_restart(&mut s, 1, now, 100 * MS);
+    // A given-up child stays given up.
+    assert_eq!(s.exited(0, Ended::Crash, now), []);
+    assert_eq!(s.tick(now + 60 * S), []);
+    assert_eq!(s.state(0), ChildState::GaveUp);
+}
+
+#[test]
+fn cap_escalates() {
+    let r = Restart::Always;
+    let mut s = supervisor(&[r, r, Restart::Never, r, r], true);
+    // Child 2 ended for good; child 4 is waiting for a restart.
+    assert_eq!(s.exited(2, Ended::Clean, 0), []);
+    let mut now = 0;
+    for delay in [100, 200, 400, 800, 1600] {
+        now = crash_and_restart(&mut s, 1, now, delay * MS);
+    }
+    assert_eq!(s.exited(4, Ended::Crash, now), []);
+    assert_eq!(s.exited(1, Ended::Crash, now), [Stop(3), Stop(0), Escalate]);
+    assert_eq!(s.state(1), ChildState::GaveUp);
+    for i in [0, 2, 3, 4] {
+        assert_eq!(s.state(i), Stopped, "child {i}");
+    }
+    // Once escalated, nothing more happens: the supervisor exits.
+    assert_eq!(s.next_deadline(), None);
+    assert_eq!(s.tick(now + 60 * S), []);
+    assert_eq!(s.exited(0, Ended::Crash, now), []);
+}
+
+#[test]
+fn window_slides() {
+    let mut s = supervisor(&[Restart::Always], false);
+    let mut now = 0;
+    let mut crashes = 0;
+    while now + 13 * S <= 600 * S {
+        let crash = now + 13 * S;
+        assert_eq!(s.exited(0, Ended::Crash, crash), []);
+        let Waiting { until } = s.state(0) else {
+            panic!("gave up after {crashes} crashes: {:?}", s.state(0));
+        };
+        assert!(s.restarts(0) <= 5);
+        assert_eq!(s.tick(until), [Start(0)]);
+        now = crash;
+        crashes += 1;
+    }
+    assert_eq!(crashes, 46);
+}
+
+#[test]
+fn on_crash_clean_exit_stays_down() {
+    let mut s = supervisor(&[Restart::OnCrash, Restart::OnCrash], false);
+    assert_eq!(s.exited(0, Ended::Clean, 5 * MS), []);
+    assert_eq!(s.state(0), Stopped);
+    assert_eq!(s.next_deadline(), None);
+    assert_eq!(s.tick(10 * S), []);
+    // A crash is restarted.
+    crash_and_restart(&mut s, 1, 5 * MS, 100 * MS);
+}
+
+#[test]
+fn never_stays_down() {
+    let mut s = supervisor(&[Restart::Never, Restart::Never], false);
+    assert_eq!(s.exited(0, Ended::Crash, 0), []);
+    assert_eq!(s.exited(1, Ended::Clean, 0), []);
+    assert_eq!((s.state(0), s.state(1)), (Stopped, Stopped));
+    assert_eq!(s.next_deadline(), None);
+    assert_eq!(s.tick(10 * S), []);
+    assert_eq!(s.restarts(0), 0);
+}
+
+#[test]
+fn always_restarts_clean_exit() {
+    let mut s = supervisor(&[Restart::Always], false);
+    assert_eq!(s.exited(0, Ended::Clean, 7 * MS), []);
+    assert_eq!(s.state(0), Waiting { until: 107 * MS });
+    assert_eq!(s.tick(107 * MS), [Start(0)]);
+}
+
+#[test]
+fn next_deadline_is_the_earliest_pending_restart() {
+    let r = Restart::Always;
+    let mut s = supervisor(&[r, r, r], false);
+    assert_eq!(s.next_deadline(), None);
+    assert_eq!(s.exited(0, Ended::Crash, 30 * MS), []); // until 130 ms
+    assert_eq!(s.exited(1, Ended::Crash, 0), []); // until 100 ms
+    assert_eq!(s.next_deadline(), Some(100 * MS));
+    assert_eq!(s.tick(99 * MS), []);
+    assert_eq!(s.tick(100 * MS), [Start(1)]);
+    assert_eq!(s.next_deadline(), Some(130 * MS));
+    // Several due at once start in deadline order.
+    assert_eq!(s.exited(2, Ended::Crash, 20 * MS), []); // until 120 ms
+    assert_eq!(s.tick(200 * MS), [Start(2), Start(0)]);
+    assert_eq!(s.next_deadline(), None);
+}
+
+#[test]
+fn exits_of_children_not_running_are_ignored() {
+    let mut s = supervisor(&[Restart::Always], false);
+    assert_eq!(s.exited(0, Ended::Crash, 0), []);
+    // A second exit report for an instance already handled changes nothing.
+    assert_eq!(s.exited(0, Ended::Crash, 0), []);
+    assert_eq!(s.state(0), Waiting { until: 100 * MS });
+    assert_eq!(s.restarts(0), 1);
+    // Out of range.
+    assert_eq!(s.exited(7, Ended::Crash, 0), []);
+    assert_eq!(s.state(7), Stopped);
+    assert_eq!(s.restarts(7), 0);
+}
+
+#[test]
+fn start_twice_starts_nothing_more() {
+    let mut s = supervisor(&[Restart::Always], false);
+    assert_eq!(s.start(1), []);
+}
+
+#[test]
+fn zero_restarts_allowed_gives_up_at_once() {
+    let policy = Policy {
+        max_restarts: 0,
+        ..DEFAULT
+    };
+    let mut s = Supervisor::new(
+        vec![(
+            ChildSpec {
+                restart: Restart::Always,
+            },
+            policy,
+        )],
+        false,
+    );
+    assert_eq!(s.start(0), [Start(0)]);
+    assert_eq!(s.exited(0, Ended::Crash, 0), [GiveUp(0)]);
+}
+
+#[test]
+fn extreme_policies_do_not_overflow() {
+    let policy = Policy {
+        max_restarts: 200,
+        window_ns: u64::MAX,
+        backoff_min_ns: u64::MAX / 2,
+        backoff_max_ns: u64::MAX,
+    };
+    let mut s = Supervisor::new(
+        vec![(
+            ChildSpec {
+                restart: Restart::Always,
+            },
+            policy,
+        )],
+        false,
+    );
+    s.start(0);
+    let mut now = u64::MAX - 10;
+    for _ in 0..200 {
+        assert_eq!(s.exited(0, Ended::Crash, now), []);
+        assert_eq!(s.state(0), Waiting { until: u64::MAX });
+        assert_eq!(s.tick(u64::MAX), [Start(0)]);
+        now = u64::MAX;
+    }
+    assert_eq!(s.exited(0, Ended::Crash, now), [GiveUp(0)]);
+}
+
+#[test]
+fn policy_from_a_config_node() {
+    let config = sumi_config::parse(
+        "[service a]\nmax_restarts = 3\nwindow_s = 30\nbackoff_min_ms = 50\nbackoff_max_ms = 800\n\
+         \n[service b]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        Policy::from_node(&config.nodes[0]),
+        Policy {
+            max_restarts: 3,
+            window_ns: 30 * S,
+            backoff_min_ns: 50 * MS,
+            backoff_max_ns: 800 * MS
+        }
+    );
+    assert_eq!(Policy::from_node(&config.nodes[1]), DEFAULT);
+}

@@ -1,0 +1,797 @@
+//! The service configuration, `etc/services.conf` (design spec §12.3), and the driver
+//! configuration, `etc/drivers.conf` (§13.1): one line grammar.
+//!
+//! ```text
+//! # A comment: a line whose first non-blank character is `#`.
+//! [kind name]
+//! key = value
+//! ```
+//!
+//! Kinds are `service`, `supervisor` and `driver`. A list value is space-separated. Blank
+//! lines are ignored, and spaces (and tabs) around words and `=` do not matter.
+//!
+//! [`parse`] checks the grammar: section headers, names (1–32 bytes of `[a-z0-9-]`), which
+//! keys a kind takes, each key at most once per section, and every value's form (paths
+//! follow `sumi-proto`'s rules and start with `/`). [`Config::check`] then applies
+//! services.conf's rules between nodes and [`Config::check_drivers`] drivers.conf's. Each
+//! error carries the 1-based line it is about. Any error stops the whole file (§12.3).
+//!
+//! The text is untrusted: malformed input is a [`ConfigError`], never a panic, an index out of
+//! bounds or an unbounded loop (every loop walks the input once, or a list built from it).
+//!
+//! `no_std` + `alloc`, no system calls: `mizu`, `bunchin` and `fudebako` share it.
+#![no_std]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+use sumi_abi::{JobLimits, PRIORITY_MAX};
+
+/// The root supervisor's node name: the `parent` of the top of the tree.
+pub const ROOT: &str = "mizu";
+/// The namespace service's name: `mizu` starts it itself (§12.5), so no node may take it.
+pub const NAMESPACE: &str = "ma";
+/// Where programs come from: a node's `program` lies below it.
+pub const BOOT: &str = "/boot";
+/// Where drivers publish: a driver's `publish` paths lie below it.
+pub const DEV: &str = "/dev";
+/// The longest node name, in bytes.
+pub const NAME_LEN_MAX: usize = 32;
+/// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
+pub const KEEP_MAX: usize = 64;
+
+/// `max_restarts` when not given.
+pub const DEFAULT_MAX_RESTARTS: u32 = 5;
+/// `window_s` when not given.
+pub const DEFAULT_WINDOW_S: u32 = 60;
+/// `backoff_min_ms` when not given.
+pub const DEFAULT_BACKOFF_MIN_MS: u32 = 100;
+/// `backoff_max_ms` when not given.
+pub const DEFAULT_BACKOFF_MAX_MS: u32 = 5000;
+
+/// An error in a configuration: the 1-based line it is about and why. Displayed as
+/// `<line>: <reason>`, so `mizu` logs `services.conf:{error}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    pub line: u32,
+    pub reason: String,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.line, self.reason)
+    }
+}
+
+fn error<T>(line: u32, reason: String) -> Result<T, ConfigError> {
+    Err(ConfigError { line, reason })
+}
+
+/// What a node is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    /// A program the supervisor starts (services.conf).
+    #[default]
+    Service,
+    /// A `bunchin` supervising the nodes whose `parent` it is (services.conf).
+    Supervisor,
+    /// A driver `fudebako` starts for a matching device (drivers.conf).
+    Driver,
+}
+
+impl Kind {
+    fn word(self) -> &'static str {
+        match self {
+            Kind::Service => "service",
+            Kind::Supervisor => "supervisor",
+            Kind::Driver => "driver",
+        }
+    }
+}
+
+/// When an ended child is started again (§12.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Restart {
+    /// After any end.
+    Always,
+    /// After it was killed or exited with a nonzero code. The default for services and
+    /// supervisors.
+    #[default]
+    OnCrash,
+    /// Never.
+    Never,
+}
+
+/// A handle a node is given beyond the usual ones (§12.2 step 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grant {
+    /// A handle to its own job, to spawn into.
+    Job,
+    /// The hardware authority (`mizu`'s direct children only).
+    HardwareAuthority,
+    /// The identity authority (`mizu`'s direct children only).
+    IdentityAuthority,
+}
+
+impl Grant {
+    fn word(self) -> &'static str {
+        match self {
+            Grant::Job => "job",
+            Grant::HardwareAuthority => "hardware_authority",
+            Grant::IdentityAuthority => "identity_authority",
+        }
+    }
+}
+
+/// The devices a driver is for (§13.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Match {
+    /// `pci:vvvv:dddd`: a PCI function with this vendor and device id (4 hex digits each).
+    Pci { vendor: u16, device: u16 },
+    /// `isa:name`: a fixed ISA device the device manager knows by name.
+    Isa(String),
+}
+
+/// A node's job limits (`limits = kernel_bytes:8M frames:8192 …`); `None` = not given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// Kernel memory in bytes; the only size, so the only item taking `K` (KiB) or `M` (MiB).
+    pub kernel_bytes: Option<u64>,
+    pub frames: Option<u64>,
+    pub processes: Option<u64>,
+    pub threads: Option<u64>,
+    /// At most [`PRIORITY_MAX`].
+    pub max_priority: Option<u64>,
+}
+
+impl Limits {
+    /// The limits for `job_create`; what is not given is `u64::MAX` (no limit beyond the
+    /// parent's).
+    pub fn to_job_limits(&self) -> JobLimits {
+        let or_none = |v: Option<u64>| v.unwrap_or(u64::MAX);
+        JobLimits {
+            kernel_bytes: or_none(self.kernel_bytes),
+            frames: or_none(self.frames),
+            processes: or_none(self.processes),
+            threads: or_none(self.threads),
+            max_priority: or_none(self.max_priority),
+        }
+    }
+}
+
+/// The lines of the keys [`Config::check`] and [`Config::check_drivers`] can complain about,
+/// so their errors point at the key; 0 = not given (the error names the section's line).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyLines {
+    pub parent: u32,
+    pub program: u32,
+    pub ns: u32,
+    pub bind: u32,
+    pub publish: u32,
+    pub grants: u32,
+}
+
+/// One section of a configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Node {
+    pub kind: Kind,
+    pub name: String,
+    /// The line of its `[kind name]` header.
+    pub line: u32,
+    /// `mizu` or a supervisor's name (services.conf); a driver has none.
+    pub parent: Option<String>,
+    /// The ELF to start, a path below `/boot` (a supervisor runs `bunchin`, so it has none).
+    pub program: Option<String>,
+    pub restart: Restart,
+    pub max_restarts: u32,
+    pub window_s: u32,
+    pub backoff_min_ms: u32,
+    pub backoff_max_ms: u32,
+    /// The paths its view keeps from its parent's (§12.2 step 2), as written: a supervisor's
+    /// implicit `/boot` is not in it ([`Node::view_keeps`] adds it).
+    pub ns: Vec<String>,
+    /// The bind scope it is given, as `ns_bind`.
+    pub bind: Option<String>,
+    /// `(node, path)` pairs. A service's `publish = /svc/x` is `("", "/svc/x")`; a driver's
+    /// `kbd:/dev/kbd0` is `("kbd", "/dev/kbd0")`.
+    pub publish: Vec<(String, String)>,
+    pub grants: Vec<Grant>,
+    pub limits: Limits,
+    /// A driver's `match`.
+    pub matches: Option<Match>,
+    pub key_lines: KeyLines,
+}
+
+impl Node {
+    /// The paths to keep when deriving its view (`Derive`'s `keep` list): its `ns`, and for a
+    /// supervisor `/boot` too (§12.2 step 6), but only when no `ns` path already covers it
+    /// (ruling F34: a supervisor that lists `/boot`, or `/`, must not get `/boot` a second
+    /// time, which `Derive` would refuse as nested keep paths).
+    pub fn view_keeps(&self) -> Vec<&str> {
+        let mut keeps: Vec<&str> = self.ns.iter().map(String::as_str).collect();
+        if self.kind == Kind::Supervisor && !self.ns.iter().any(|p| inside(BOOT, p)) {
+            keeps.push(BOOT);
+        }
+        keeps
+    }
+
+    /// The line of a key, or the section's when the key was not given.
+    fn at(&self, key_line: u32) -> u32 {
+        if key_line == 0 { self.line } else { key_line }
+    }
+}
+
+/// A parsed configuration: its sections in file order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Config {
+    pub nodes: Vec<Node>,
+}
+
+/// Is `path` at or below `scope`? Both are checked absolute paths.
+fn inside(path: &str, scope: &str) -> bool {
+    scope == "/" || path == scope || path.strip_prefix(scope).is_some_and(|r| r.starts_with('/'))
+}
+
+/// Is `path` strictly below `scope`?
+fn below(path: &str, scope: &str) -> bool {
+    path != scope && inside(path, scope)
+}
+
+/// A node name: 1–32 bytes of `[a-z0-9-]`.
+fn valid_name(name: &str) -> bool {
+    (1..=NAME_LEN_MAX).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The keys of the grammar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Parent,
+    Program,
+    Restart,
+    MaxRestarts,
+    WindowS,
+    BackoffMinMs,
+    BackoffMaxMs,
+    Ns,
+    Bind,
+    Publish,
+    Grants,
+    Limits,
+    Match,
+}
+
+impl Key {
+    const ALL: [(&'static str, Key); 13] = [
+        ("parent", Key::Parent),
+        ("program", Key::Program),
+        ("restart", Key::Restart),
+        ("max_restarts", Key::MaxRestarts),
+        ("window_s", Key::WindowS),
+        ("backoff_min_ms", Key::BackoffMinMs),
+        ("backoff_max_ms", Key::BackoffMaxMs),
+        ("ns", Key::Ns),
+        ("bind", Key::Bind),
+        ("publish", Key::Publish),
+        ("grants", Key::Grants),
+        ("limits", Key::Limits),
+        ("match", Key::Match),
+    ];
+
+    fn from_word(word: &str) -> Option<Key> {
+        Key::ALL.iter().find(|(w, _)| *w == word).map(|&(_, k)| k)
+    }
+
+    /// Whether a section of `kind` takes this key. A supervisor runs `bunchin`, so it has no
+    /// `program`; only drivers `match`; drivers get an empty namespace and no grants. A driver
+    /// takes `parent` in the grammar only so that `check_drivers` can name the line.
+    fn allowed(self, kind: Kind) -> bool {
+        match (self, kind) {
+            (Key::Match, k) => k == Kind::Driver,
+            (Key::Program, k) => k != Kind::Supervisor,
+            (Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
+            _ => true,
+        }
+    }
+}
+
+/// An absolute path by `sumi-proto`'s rules (§10.3): `/`, or `/` and valid components.
+fn path(value: &str) -> Result<String, String> {
+    if value.starts_with('/') && sumi_proto::path::check(value, true).is_ok() {
+        Ok(value.to_string())
+    } else {
+        Err(format!("bad path \"{value}\""))
+    }
+}
+
+/// Exactly one absolute path.
+fn one_path(key: &str, value: &str) -> Result<String, String> {
+    let mut words = value.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some(p), None) => path(p),
+        _ => Err(format!("{key} takes one path")),
+    }
+}
+
+/// A decimal number without sign; `None` on anything else or overflow. Bounded by the length.
+fn number(digits: &str) -> Option<u64> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.bytes().try_fold(0u64, |acc, b| {
+        acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))
+    })
+}
+
+fn number_u32(key: &str, value: &str) -> Result<u32, String> {
+    number(value)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| format!("bad value \"{value}\" for {key}"))
+}
+
+fn restart(value: &str) -> Result<Restart, String> {
+    match value {
+        "always" => Ok(Restart::Always),
+        "on-crash" => Ok(Restart::OnCrash),
+        "never" => Ok(Restart::Never),
+        _ => Err(format!(
+            "bad restart \"{value}\" (always, on-crash or never)"
+        )),
+    }
+}
+
+fn grants(value: &str) -> Result<Vec<Grant>, String> {
+    let mut grants = Vec::new();
+    for word in value.split_whitespace() {
+        let grant = [
+            Grant::Job,
+            Grant::HardwareAuthority,
+            Grant::IdentityAuthority,
+        ]
+        .into_iter()
+        .find(|g| g.word() == word)
+        .ok_or_else(|| format!("unknown grant \"{word}\""))?;
+        if grants.contains(&grant) {
+            return Err(format!("duplicate grant {word}"));
+        }
+        grants.push(grant);
+    }
+    Ok(grants)
+}
+
+fn limits(value: &str) -> Result<Limits, String> {
+    let mut limits = Limits::default();
+    for item in value.split_whitespace() {
+        let bad = || format!("bad limits item \"{item}\"");
+        let (key, amount) = item.split_once(':').ok_or_else(bad)?;
+        let (slot, sizes) = match key {
+            "kernel_bytes" => (&mut limits.kernel_bytes, true),
+            "frames" => (&mut limits.frames, false),
+            "processes" => (&mut limits.processes, false),
+            "threads" => (&mut limits.threads, false),
+            "max_priority" => (&mut limits.max_priority, false),
+            _ => return Err(bad()),
+        };
+        let (digits, unit) = match amount.as_bytes().last() {
+            Some(b'K') if sizes => (&amount[..amount.len() - 1], 1 << 10),
+            Some(b'M') if sizes => (&amount[..amount.len() - 1], 1 << 20),
+            _ => (amount, 1),
+        };
+        let n = number(digits)
+            .and_then(|n| n.checked_mul(unit))
+            .ok_or_else(bad)?;
+        if key == "max_priority" && n > PRIORITY_MAX {
+            return Err(bad());
+        }
+        if slot.is_some() {
+            return Err(format!("duplicate limits item \"{item}\""));
+        }
+        *slot = Some(n);
+    }
+    Ok(limits)
+}
+
+fn match_(value: &str) -> Result<Match, String> {
+    let bad = || format!("bad match \"{value}\" (pci:vvvv:dddd or isa:name)");
+    let hex4 = |s: &str| {
+        if s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            u16::from_str_radix(s, 16).ok()
+        } else {
+            None
+        }
+    };
+    if let Some(ids) = value.strip_prefix("pci:") {
+        let (vendor, device) = ids.split_once(':').ok_or_else(bad)?;
+        match (hex4(vendor), hex4(device)) {
+            (Some(vendor), Some(device)) => Ok(Match::Pci { vendor, device }),
+            _ => Err(bad()),
+        }
+    } else if let Some(name) = value.strip_prefix("isa:") {
+        if valid_name(name) {
+            Ok(Match::Isa(name.to_string()))
+        } else {
+            Err(bad())
+        }
+    } else {
+        Err(bad())
+    }
+}
+
+/// A service's or supervisor's `publish`: one path, as `("", path)`. A driver's: one or more
+/// `node:path` pairs, `node` a valid path component.
+fn publish(kind: Kind, value: &str) -> Result<Vec<(String, String)>, String> {
+    if kind != Kind::Driver {
+        return Ok(vec![(String::new(), one_path("publish", value)?)]);
+    }
+    let mut pairs = Vec::new();
+    for item in value.split_whitespace() {
+        let bad = || format!("bad publish item \"{item}\" (node:/path)");
+        let (node, p) = item.split_once(':').ok_or_else(bad)?;
+        if sumi_proto::path::check_name(node).is_err() {
+            return Err(bad());
+        }
+        pairs.push((node.to_string(), path(p).map_err(|_| bad())?));
+    }
+    Ok(pairs)
+}
+
+/// Sets `key` on `node` from `value`; the reason on a bad value.
+fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> {
+    let lines = &mut node.key_lines;
+    match key {
+        Key::Parent => {
+            if !valid_name(value) {
+                return Err(format!("bad parent name \"{value}\""));
+            }
+            node.parent = Some(value.to_string());
+            lines.parent = line;
+        }
+        Key::Program => {
+            node.program = Some(one_path("program", value)?);
+            lines.program = line;
+        }
+        Key::Restart => node.restart = restart(value)?,
+        Key::MaxRestarts => node.max_restarts = number_u32("max_restarts", value)?,
+        Key::WindowS => {
+            node.window_s = number_u32("window_s", value)?;
+            if node.window_s == 0 {
+                return Err("window_s must be at least 1".to_string());
+            }
+        }
+        Key::BackoffMinMs => node.backoff_min_ms = number_u32("backoff_min_ms", value)?,
+        Key::BackoffMaxMs => node.backoff_max_ms = number_u32("backoff_max_ms", value)?,
+        Key::Ns => {
+            node.ns = value
+                .split_whitespace()
+                .map(path)
+                .collect::<Result<_, _>>()?;
+            lines.ns = line;
+        }
+        Key::Bind => {
+            node.bind = Some(one_path("bind", value)?);
+            lines.bind = line;
+        }
+        Key::Publish => {
+            node.publish = publish(node.kind, value)?;
+            lines.publish = line;
+        }
+        Key::Grants => {
+            node.grants = grants(value)?;
+            lines.grants = line;
+        }
+        Key::Limits => node.limits = limits(value)?,
+        Key::Match => node.matches = Some(match_(value)?),
+    }
+    Ok(())
+}
+
+/// A new section from its header's inside (between `[` and `]`).
+fn section(inner: &str, line: u32) -> Result<Node, ConfigError> {
+    let mut words = inner.split_whitespace();
+    let (Some(kind), Some(name), None) = (words.next(), words.next(), words.next()) else {
+        return error(
+            line,
+            format!("bad section header \"[{inner}]\" (expected [kind name])"),
+        );
+    };
+    let kind = match kind {
+        "service" => Kind::Service,
+        "supervisor" => Kind::Supervisor,
+        "driver" => Kind::Driver,
+        _ => return error(line, format!("unknown kind \"{kind}\"")),
+    };
+    if !valid_name(name) {
+        return error(
+            line,
+            format!("bad name \"{name}\" (1-32 bytes of a-z, 0-9 and -)"),
+        );
+    }
+    Ok(Node {
+        kind,
+        name: name.to_string(),
+        line,
+        restart: if kind == Kind::Driver {
+            Restart::Always
+        } else {
+            Restart::OnCrash
+        },
+        max_restarts: DEFAULT_MAX_RESTARTS,
+        window_s: DEFAULT_WINDOW_S,
+        backoff_min_ms: DEFAULT_BACKOFF_MIN_MS,
+        backoff_max_ms: DEFAULT_BACKOFF_MAX_MS,
+        ..Node::default()
+    })
+}
+
+/// Checks a finished section on its own.
+fn finish(node: &Node) -> Result<(), ConfigError> {
+    if node.backoff_min_ms > node.backoff_max_ms {
+        return error(
+            node.line,
+            "backoff_min_ms is above backoff_max_ms".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Parses a configuration (the grammar only; see [`Config::check`] and
+/// [`Config::check_drivers`] for the rules between nodes).
+pub fn parse(text: &str) -> Result<Config, ConfigError> {
+    let mut nodes: Vec<Node> = Vec::new();
+    // The keys the current section has set (bit = index in `Key::ALL`).
+    let mut seen: u32 = 0;
+    for (index, raw) in text.lines().enumerate() {
+        let line = u32::try_from(index).map_or(u32::MAX, |i| i.saturating_add(1));
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            let Some(inner) = rest.strip_suffix(']') else {
+                return error(
+                    line,
+                    format!("bad section header \"{trimmed}\" (expected [kind name])"),
+                );
+            };
+            if let Some(last) = nodes.last() {
+                finish(last)?;
+            }
+            nodes.push(section(inner, line)?);
+            seen = 0;
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            return error(
+                line,
+                "expected \"key = value\" or \"[kind name]\"".to_string(),
+            );
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.is_empty() {
+            return error(
+                line,
+                "expected \"key = value\" or \"[kind name]\"".to_string(),
+            );
+        }
+        let Some(node) = nodes.last_mut() else {
+            return error(line, format!("key \"{key}\" outside a section"));
+        };
+        let Some(k) = Key::from_word(key) else {
+            return error(line, format!("unknown key \"{key}\""));
+        };
+        if !k.allowed(node.kind) {
+            return error(
+                line,
+                format!("key \"{key}\" is not allowed in a {}", node.kind.word()),
+            );
+        }
+        let bit = 1u32 << Key::ALL.iter().position(|&(_, x)| x == k).unwrap_or(0);
+        if seen & bit != 0 {
+            return error(line, format!("duplicate key \"{key}\""));
+        }
+        seen |= bit;
+        if value.is_empty() {
+            return error(line, format!("missing value for \"{key}\""));
+        }
+        if let Err(reason) = set(node, k, value, line) {
+            return error(line, reason);
+        }
+    }
+    if let Some(last) = nodes.last() {
+        finish(last)?;
+    }
+    Ok(Config { nodes })
+}
+
+/// Where a node's parent stands, for [`Config::check`].
+enum Parent<'a> {
+    /// `mizu`: the whole system view, and the root bind scope.
+    Root,
+    Supervisor(&'a Node),
+}
+
+impl Config {
+    /// services.conf's rules (§12.3), with `root_scope` as `mizu`'s bind scope (`/`):
+    /// - only kinds `service` and `supervisor`; names unique, and neither `ma` (`mizu` starts
+    ///   it itself) nor `mizu`;
+    /// - `parent` is `mizu` or a supervisor defined earlier;
+    /// - a service has a `program`, and every `program` lies below `/boot`;
+    /// - `grants` other than `job` only for `mizu`'s direct children;
+    /// - a node's view keeps ([`Node::view_keeps`]) at most 64 paths, none inside another
+    ///   (`Derive` refuses nested keeps), each inside its parent's view (`mizu`'s is the whole
+    ///   system view);
+    /// - `bind` at or below, and each `publish` path below, the parent's bind scope.
+    pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
+        for (at, node) in self.nodes.iter().enumerate() {
+            let earlier = &self.nodes[..at];
+            check_name(node, earlier)?;
+            if node.kind == Kind::Driver {
+                return error(node.line, "a driver belongs in drivers.conf".to_string());
+            }
+            let parent_line = node.at(node.key_lines.parent);
+            let parent = match node.parent.as_deref() {
+                None => return error(node.line, "missing parent".to_string()),
+                Some(ROOT) => Parent::Root,
+                Some(name) if name == node.name => {
+                    return error(parent_line, "a node cannot be its own parent".to_string());
+                }
+                Some(name) => match earlier.iter().find(|n| n.name == name) {
+                    Some(p) if p.kind == Kind::Supervisor => Parent::Supervisor(p),
+                    Some(_) => {
+                        return error(
+                            parent_line,
+                            format!("parent \"{name}\" is not a supervisor"),
+                        );
+                    }
+                    None if self.nodes[at + 1..].iter().any(|n| n.name == name) => {
+                        return error(parent_line, format!("parent \"{name}\" is defined later"));
+                    }
+                    None => return error(parent_line, format!("unknown parent \"{name}\"")),
+                },
+            };
+            if node.kind == Kind::Service && node.program.is_none() {
+                return error(node.line, "missing program".to_string());
+            }
+            check_program(node)?;
+            if let Parent::Supervisor(_) = parent
+                && let Some(g) = node.grants.iter().find(|&&g| g != Grant::Job)
+            {
+                return error(
+                    node.at(node.key_lines.grants),
+                    format!("grant {} is only for {ROOT}'s direct children", g.word()),
+                );
+            }
+            check_keeps(node, &parent)?;
+            let (scope_owner, scope) = match parent {
+                Parent::Root => (ROOT, Some(root_scope)),
+                Parent::Supervisor(p) => (p.name.as_str(), p.bind.as_deref()),
+            };
+            if let Some(bind) = &node.bind
+                && !scope.is_some_and(|s| inside(bind, s))
+            {
+                return error(
+                    node.at(node.key_lines.bind),
+                    format!("bind scope \"{bind}\" is not inside {scope_owner}'s bind scope"),
+                );
+            }
+            for (_, path) in &node.publish {
+                if !scope.is_some_and(|s| below(path, s)) {
+                    return error(
+                        node.at(node.key_lines.publish),
+                        format!("publish path \"{path}\" is not below {scope_owner}'s bind scope"),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// drivers.conf's rules (§13.1): only kind `driver`, names unique, no `parent`, a `match`
+    /// and a `program` (below `/boot`), and every `publish` path below `/dev`.
+    pub fn check_drivers(&self) -> Result<(), ConfigError> {
+        for (at, node) in self.nodes.iter().enumerate() {
+            if node.kind != Kind::Driver {
+                return error(node.line, "only drivers belong in drivers.conf".to_string());
+            }
+            check_name(node, &self.nodes[..at])?;
+            if node.parent.is_some() {
+                return error(
+                    node.at(node.key_lines.parent),
+                    "a driver has no parent".to_string(),
+                );
+            }
+            if node.matches.is_none() {
+                return error(node.line, "missing match".to_string());
+            }
+            if node.program.is_none() {
+                return error(node.line, "missing program".to_string());
+            }
+            check_program(node)?;
+            for (_, path) in &node.publish {
+                if !below(path, DEV) {
+                    return error(
+                        node.at(node.key_lines.publish),
+                        format!("publish path \"{path}\" is not below {DEV}/"),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The nodes whose `parent` is `name`, in file order.
+    pub fn children_of<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
+        self.nodes
+            .iter()
+            .filter(move |n| n.parent.as_deref() == Some(name))
+    }
+}
+
+/// A node's name: valid (again: a `Config` need not come from `parse`), not reserved, and not
+/// taken by an earlier node.
+fn check_name(node: &Node, earlier: &[Node]) -> Result<(), ConfigError> {
+    let name = &node.name;
+    if !valid_name(name) {
+        return error(
+            node.line,
+            format!("bad name \"{name}\" (1-32 bytes of a-z, 0-9 and -)"),
+        );
+    }
+    if name == NAMESPACE || name == ROOT {
+        return error(node.line, format!("the name \"{name}\" is reserved"));
+    }
+    if earlier.iter().any(|n| n.name == *name) {
+        return error(node.line, format!("duplicate name \"{name}\""));
+    }
+    Ok(())
+}
+
+fn check_program(node: &Node) -> Result<(), ConfigError> {
+    match &node.program {
+        Some(p) if !below(p, BOOT) => error(
+            node.at(node.key_lines.program),
+            format!("program \"{p}\" is not under {BOOT}/"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// The node's view: at most [`KEEP_MAX`] keeps, none inside another, each in its parent's view.
+fn check_keeps(node: &Node, parent: &Parent<'_>) -> Result<(), ConfigError> {
+    let line = node.at(node.key_lines.ns);
+    let keeps = node.view_keeps();
+    if keeps.len() > KEEP_MAX {
+        return error(line, format!("too many ns paths (at most {KEEP_MAX})"));
+    }
+    for (i, a) in keeps.iter().enumerate() {
+        for b in &keeps[..i] {
+            if inside(a, b) || inside(b, a) {
+                return error(
+                    line,
+                    format!("ns paths \"{b}\" and \"{a}\": one lies inside the other"),
+                );
+            }
+        }
+    }
+    if let Parent::Supervisor(p) = parent {
+        let view = p.view_keeps();
+        if let Some(outside) = keeps.iter().find(|k| !view.iter().any(|v| inside(k, v))) {
+            return error(
+                line,
+                format!("ns path \"{outside}\" is not in {}'s view", p.name),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

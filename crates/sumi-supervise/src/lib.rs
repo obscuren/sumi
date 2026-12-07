@@ -1,0 +1,273 @@
+//! The supervisor policy state machine (design spec §12.1, §12.4).
+//!
+//! A [`Supervisor`] is fed "child `i` ended (how)" ([`Supervisor::exited`]) and "the time is
+//! now" ([`Supervisor::tick`]) and answers with [`Action`]s for its caller to apply in order.
+//! It knows nothing about system calls or clocks: times are nanoseconds on whatever monotonic
+//! clock the caller uses, and the caller arms one timer at [`Supervisor::next_deadline`].
+//! `mizu`, `bunchin` and `fudebako` all drive it.
+//!
+//! - **Policy:** an ended child is restarted after any end (`always`), after a crash
+//!   (`on-crash`: killed or a nonzero exit code; the caller decides which [`Ended`] it was),
+//!   or never.
+//! - **Backoff:** the n-th restart within the window waits
+//!   `min(backoff_min × 2^(n−1), backoff_max)`.
+//! - **The cap:** a restart is counted at the end that caused it. If a child ends while
+//!   `max_restarts` restarts already lie within the last `window` (a sliding window), the
+//!   supervisor gives up on it instead.
+//! - **Escalation:** a supervisor that `escalates` answers giving up with `Stop(j)` for every
+//!   other running child, in reverse start (index) order, then [`Action::Escalate`]; its
+//!   caller then exits with [`EXIT_ESCALATE`], and nothing more happens. Otherwise (the root,
+//!   the device manager) it answers [`Action::GiveUp`] and the other children carry on.
+//!
+//! Every input is accepted: an out-of-range index or the end of a child that is not running
+//! does nothing, and time arithmetic saturates.
+#![no_std]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+use alloc::vec::Vec;
+pub use sumi_config::Restart;
+
+/// The exit code of a supervisor that escalates (§12.4): its own supervisor sees a crash.
+pub const EXIT_ESCALATE: i64 = 3;
+
+const NS_PER_MS: u64 = 1_000_000;
+const NS_PER_S: u64 = 1_000_000_000;
+
+/// When a child is restarted and when its supervisor gives up on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+    /// The most restarts within `window_ns`; one more end gives up.
+    pub max_restarts: u32,
+    pub window_ns: u64,
+    pub backoff_min_ns: u64,
+    pub backoff_max_ns: u64,
+}
+
+impl Policy {
+    /// A configuration node's policy (`max_restarts`, `window_s`, `backoff_*_ms`).
+    pub fn from_node(node: &sumi_config::Node) -> Policy {
+        Policy {
+            max_restarts: node.max_restarts,
+            window_ns: u64::from(node.window_s) * NS_PER_S,
+            backoff_min_ns: u64::from(node.backoff_min_ms) * NS_PER_MS,
+            backoff_max_ns: u64::from(node.backoff_max_ms) * NS_PER_MS,
+        }
+    }
+
+    /// The wait before the `n`-th restart within the window (`n` ≥ 1).
+    fn backoff(&self, n: usize) -> u64 {
+        let doubled = u32::try_from(n.saturating_sub(1))
+            .ok()
+            .and_then(|shift| 1u64.checked_shl(shift))
+            .and_then(|factor| self.backoff_min_ns.checked_mul(factor))
+            .unwrap_or(u64::MAX);
+        doubled.min(self.backoff_max_ns)
+    }
+}
+
+/// What a child is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChildSpec {
+    pub restart: Restart,
+}
+
+/// How a child's instance ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// It exited with code 0.
+    Clean,
+    /// It was killed or exited with a nonzero code.
+    Crash,
+}
+
+/// Where a child stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildState {
+    Running,
+    /// Ended; restarted by the first [`Supervisor::tick`] at or after `until`.
+    Waiting {
+        until: u64,
+    },
+    /// Ended and not restarted (its policy, or stopped by an escalation).
+    Stopped,
+    /// Ended too often: its supervisor gave up on it.
+    GaveUp,
+}
+
+/// What the caller does, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Start child `i` (a fresh instance).
+    Start(usize),
+    /// Stop child `i` (kill its job and wait for it to end).
+    Stop(usize),
+    /// Child `i` stays down; log it. The others carry on.
+    GiveUp(usize),
+    /// Exit with [`EXIT_ESCALATE`]; every other child has been stopped first.
+    Escalate,
+}
+
+struct Child {
+    spec: ChildSpec,
+    policy: Policy,
+    state: ChildState,
+    /// When each restart within the window was decided (the end that caused it); at most
+    /// `max_restarts` entries.
+    restarts: Vec<u64>,
+}
+
+/// One supervisor's children and their state. See the crate documentation.
+pub struct Supervisor {
+    children: Vec<Child>,
+    escalates: bool,
+    started: bool,
+    /// It escalated: it stopped everything and answers nothing more.
+    escalated: bool,
+}
+
+impl Supervisor {
+    /// A supervisor of these children, in start order. `escalates`: whether giving up on a
+    /// child stops the rest and escalates (`bunchin`) or only gives up on it (`mizu`,
+    /// `fudebako`).
+    pub fn new(policy_per_child: Vec<(ChildSpec, Policy)>, escalates: bool) -> Supervisor {
+        let children = policy_per_child
+            .into_iter()
+            .map(|(spec, policy)| Child {
+                spec,
+                policy,
+                state: ChildState::Stopped,
+                restarts: Vec::new(),
+            })
+            .collect();
+        Supervisor {
+            children,
+            escalates,
+            started: false,
+            escalated: false,
+        }
+    }
+
+    /// Starts every child, in order. Only the first call does anything.
+    pub fn start(&mut self, _now: u64) -> Vec<Action> {
+        if self.started {
+            return Vec::new();
+        }
+        self.started = true;
+        self.children
+            .iter_mut()
+            .enumerate()
+            .map(|(i, c)| {
+                c.state = ChildState::Running;
+                Action::Start(i)
+            })
+            .collect()
+    }
+
+    /// Child `i`'s instance ended at `now`. Nothing if it was not running.
+    pub fn exited(&mut self, i: usize, how: Ended, now: u64) -> Vec<Action> {
+        if self.escalated {
+            return Vec::new();
+        }
+        let Some(child) = self.children.get_mut(i) else {
+            return Vec::new();
+        };
+        if child.state != ChildState::Running {
+            return Vec::new();
+        }
+        let restart = match child.spec.restart {
+            Restart::Always => true,
+            Restart::OnCrash => how == Ended::Crash,
+            Restart::Never => false,
+        };
+        if !restart {
+            child.state = ChildState::Stopped;
+            return Vec::new();
+        }
+        let window = child.policy.window_ns;
+        child.restarts.retain(|&t| now.saturating_sub(t) < window);
+        if child.restarts.len() >= child.policy.max_restarts as usize {
+            child.state = ChildState::GaveUp;
+            return self.give_up(i);
+        }
+        child.restarts.push(now);
+        let delay = child.policy.backoff(child.restarts.len());
+        child.state = ChildState::Waiting {
+            until: now.saturating_add(delay),
+        };
+        Vec::new()
+    }
+
+    /// The actions for giving up on child `i`.
+    fn give_up(&mut self, i: usize) -> Vec<Action> {
+        if !self.escalates {
+            return [Action::GiveUp(i)].into();
+        }
+        self.escalated = true;
+        let mut actions = Vec::new();
+        for (j, c) in self.children.iter_mut().enumerate().rev() {
+            match c.state {
+                ChildState::Running if j != i => {
+                    actions.push(Action::Stop(j));
+                    c.state = ChildState::Stopped;
+                }
+                // A pending restart is dropped.
+                ChildState::Waiting { .. } => c.state = ChildState::Stopped,
+                _ => {}
+            }
+        }
+        actions.push(Action::Escalate);
+        actions
+    }
+
+    /// The time is `now`: starts every child whose restart is due, earliest first.
+    pub fn tick(&mut self, now: u64) -> Vec<Action> {
+        let mut due: Vec<(u64, usize)> = self
+            .children
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| match c.state {
+                ChildState::Waiting { until } if until <= now => Some((until, i)),
+                _ => None,
+            })
+            .collect();
+        due.sort_unstable();
+        due.into_iter()
+            .map(|(_, i)| {
+                self.children[i].state = ChildState::Running;
+                Action::Start(i)
+            })
+            .collect()
+    }
+
+    /// The earliest pending restart, for the caller's timer; `None` if there is none.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.children
+            .iter()
+            .filter_map(|c| match c.state {
+                ChildState::Waiting { until } => Some(until),
+                _ => None,
+            })
+            .min()
+    }
+
+    /// Child `i`'s state (`Stopped` for an index out of range).
+    pub fn state(&self, i: usize) -> ChildState {
+        self.children
+            .get(i)
+            .map_or(ChildState::Stopped, |c| c.state)
+    }
+
+    /// Child `i`'s restarts counted in the window at its last end, the pending one included:
+    /// the `n` of "restart n of max" (0 for an index out of range).
+    pub fn restarts(&self, i: usize) -> u32 {
+        self.children
+            .get(i)
+            .map_or(0, |c| u32::try_from(c.restarts.len()).unwrap_or(u32::MAX))
+    }
+}
+
+#[cfg(test)]
+mod tests;

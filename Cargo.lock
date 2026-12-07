@@ -153,6 +153,14 @@ name = "sumi-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-config"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+]
+
+[[package]]
 name = "sumi-elf"
 version = "0.1.0"
 
@@ -215,6 +223,13 @@ dependencies = [
 [[package]]
 name = "sumi-style"
 version = "0.1.0"
+
+[[package]]
+name = "sumi-supervise"
+version = "0.1.0"
+dependencies = [
+ "sumi-config",
+]
 
 [[package]]
 name = "testprogs"

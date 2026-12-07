@@ -1,0 +1,12 @@
+[package]
+name = "sumi-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The service configuration grammar (`etc/services.conf`, `etc/drivers.conf`; spec §12.3,
+# §13.1). `no_std` + `alloc`, no system calls: `mizu`, `bunchin` and `fudebako` parse with it.
+
+[dependencies]
+sumi-abi = { path = "../sumi-abi" }
+sumi-proto = { path = "../sumi-proto" }
