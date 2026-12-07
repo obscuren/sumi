@@ -46,6 +46,8 @@ pub struct TextConsole<'a> {
     bg: Rgb,
     margin_x: usize,
     margin_y: usize,
+    /// Glyphs drawn since the console was made (wrapping).
+    drawn: usize,
 }
 
 impl<'a> TextConsole<'a> {
@@ -63,6 +65,7 @@ impl<'a> TextConsole<'a> {
             bg,
             margin_x,
             margin_y,
+            drawn: 0,
         };
         if c.cols > 0 && c.rows > 0 {
             let (x0, w) = (c.margin_x, c.cols * CELL_W);
@@ -85,6 +88,27 @@ impl<'a> TextConsole<'a> {
 
     pub fn set_fg(&mut self, fg: Rgb) {
         self.fg = fg;
+    }
+
+    /// The number of glyphs drawn since the console was made (wrapping): one per printable
+    /// character written, none for control characters.
+    pub fn cells_drawn(&self) -> usize {
+        self.drawn
+    }
+
+    /// Repairs a cursor that a cut-off write may have left out of range, then moves to the
+    /// start of a new line unless the cursor is already at the start of one. For a writer that
+    /// takes over a console in an unknown state (the kernel's panic path): every write after
+    /// it stays within the surface.
+    pub fn start_fresh_line(&mut self) {
+        if self.cols == 0 || self.rows == 0 {
+            return;
+        }
+        self.row = self.row.min(self.rows - 1);
+        self.col = self.col.min(self.cols);
+        if self.col != 0 {
+            self.newline();
+        }
     }
 
     pub fn write_str(&mut self, s: &str) {
@@ -142,6 +166,7 @@ impl<'a> TextConsole<'a> {
                 self.surface.pixels[base + gx] = fmt.encode(px);
             }
         }
+        self.drawn = self.drawn.wrapping_add(1);
     }
 
     fn scroll(&mut self) {
@@ -400,6 +425,59 @@ mod tests {
     }
 
     #[test]
+    fn counts_cells_drawn() {
+        let (w, _) = dims();
+        let mut p = buf(w);
+        let mut c = console(&mut p, w, FMT);
+        assert_eq!(c.cells_drawn(), 0);
+        // Newlines, tabs and other control characters draw nothing; wrapping and scrolling
+        // do not change the count.
+        c.write_str("AB\n\tC\rDEFGHIJ\n\n\nK");
+        assert_eq!(c.cells_drawn(), 11);
+    }
+
+    #[test]
+    fn fresh_line_repairs_a_half_updated_cursor() {
+        let (w, _) = dims();
+        let mut p = buf(w);
+        let mut c = console(&mut p, w, FMT);
+        // A write cut off between `row += 1` and the scroll that clamps it: the row is one past
+        // the last.
+        c.row = c.rows;
+        c.col = 3;
+        c.start_fresh_line();
+        assert_eq!((c.col, c.row), (0, c.rows - 1));
+        c.write_str("A");
+        assert_eq!(c.cells_drawn(), 1);
+        assert!(
+            cell(&p, w, 0, 2).iter().any(|&x| x != bg_px()),
+            "drawn on the last row"
+        );
+        // Any out-of-range cursor ends up in range.
+        let mut c = console(&mut p, w, FMT);
+        (c.col, c.row) = (usize::MAX, usize::MAX);
+        c.start_fresh_line();
+        assert_eq!((c.col, c.row), (0, c.rows - 1));
+    }
+
+    #[test]
+    fn fresh_line_starts_a_new_line_only_mid_line() {
+        let (w, _) = dims();
+        let mut p = buf(w);
+        let mut c = console(&mut p, w, FMT);
+        c.start_fresh_line();
+        assert_eq!((c.col, c.row), (0, 0), "already at the start of a line");
+        c.write_str("AB");
+        c.start_fresh_line();
+        assert_eq!((c.col, c.row), (0, 1));
+        // A line filled to the last column is mid-line too.
+        c.write_str("AAAAAA");
+        assert_eq!(c.col, c.cols);
+        c.start_fresh_line();
+        assert_eq!((c.col, c.row), (0, 2));
+    }
+
+    #[test]
     fn degenerate_surface_is_noop() {
         let mut p = vec![SENTINEL; 10 * 10];
         let mut c = TextConsole::new(
@@ -417,6 +495,8 @@ mod tests {
         );
         assert_eq!((c.cols(), c.rows()), (0, 0));
         c.write_str("hello\nworld\t!");
+        c.start_fresh_line();
+        assert_eq!(c.cells_drawn(), 0);
         assert!(p.iter().all(|&x| x == SENTINEL));
     }
 }

@@ -168,8 +168,9 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Called by the panic handler after it printed the panic message; `others_stopped` says
-/// whether every other core stopped first (a `should_panic` test fails if one did not).
-pub fn on_panic(info: &PanicInfo, others_stopped: bool) -> ! {
+/// whether every other core stopped first, and `on_screen` whether the whole message was drawn
+/// on the framebuffer (a `should_panic` test fails if either is false).
+pub fn on_panic(info: &PanicInfo, others_stopped: bool, on_screen: bool) -> ! {
     let cur = CURRENT.load(Ordering::SeqCst);
     if cur.is_null() {
         serial_println!("ktest: panic outside a test");
@@ -189,6 +190,10 @@ pub fn on_panic(info: &PanicInfo, others_stopped: bool) -> ! {
         }
         if !others_stopped {
             serial_println!("test {} ... FAILED (other cores still running)", t.name);
+            qemu::exit(QemuExit::Failure);
+        }
+        if !on_screen {
+            serial_println!("test {} ... FAILED (panic not on screen)", t.name);
             qemu::exit(QemuExit::Failure);
         }
         serial_println!("test {} ... ok (panicked as expected)", t.name);

@@ -19,6 +19,8 @@ pub enum Mode {
 
 /// Exit code QEMU reports when the kernel wrote `QemuExit::Success` to the debug-exit port.
 const EXIT_SUCCESS: i32 = 33;
+/// Exit code QEMU reports when the kernel wrote `QemuExit::Failure` to the debug-exit port.
+pub const EXIT_FAILURE: i32 = 35;
 
 /// Result of a QEMU run. In `Interactive` mode `success` is true on exit code 0 or when the
 /// timeout killed it; in `Test` mode only on exit code 33 (a timeout is a failure).

@@ -160,6 +160,64 @@ static SINK: IrqSpinLock<Sink> = IrqSpinLock::new(Sink {
     capture: None,
 });
 
+/// The kernel's own mapping of the framebuffer, kept for the kernel's lifetime apart from the
+/// console, so that a panic can always take the screen back ([`panic_print`]).
+///
+/// Phase 7 hands the framebuffer to a display manager and takes the console away
+/// (`SINK.console` becomes `None`). That handover must leave this mapping in place: a panic
+/// always takes the screen back through it.
+#[derive(Clone, Copy)]
+struct KeptFramebuffer {
+    /// Virtual address of the kernel's (Limine's HHDM) mapping, 4-byte aligned.
+    address: usize,
+    width: usize,
+    height: usize,
+    /// Pixels per row (the pitch / 4).
+    stride: usize,
+    format: PixelFormat,
+}
+
+/// Set once by [`init`] when a supported framebuffer exists; never cleared.
+static KEPT_FRAMEBUFFER: spin::Once<KeptFramebuffer> = spin::Once::new();
+
+impl KeptFramebuffer {
+    /// Paints the whole screen in the terminal background (the padding too, not just the text
+    /// area) and returns a fresh console over it.
+    ///
+    /// # Safety
+    ///
+    /// No other live view of the pixels may be used while the console is: either nothing else
+    /// has one (the first call, from [`init`]), or every other holder never runs again (the
+    /// panic path, once the other cores are halted: it never returns to code that draws).
+    unsafe fn console(self) -> TextConsole<'static> {
+        // SAFETY: Limine maps `pitch * height` bytes at `address` (writable, in the HHDM) for
+        // the lifetime of the kernel, and the kernel never unmaps it; exclusivity is the
+        // caller's contract.
+        let pixels = unsafe {
+            core::slice::from_raw_parts_mut(self.address as *mut u32, self.stride * self.height)
+        };
+        let bg = (TERM_BG.0 as u32) << self.format.red_shift
+            | (TERM_BG.1 as u32) << self.format.green_shift
+            | (TERM_BG.2 as u32) << self.format.blue_shift;
+        for row in pixels.chunks_exact_mut(self.stride).take(self.height) {
+            row[..self.width].fill(bg);
+        }
+        TextConsole::new(
+            Surface {
+                pixels,
+                width: self.width,
+                height: self.height,
+                stride: self.stride,
+                format: self.format,
+            },
+            BOOT_LOG_PADDING_X_PX,
+            BOOT_LOG_PADDING_Y_PX,
+            TERM_FG,
+            TERM_BG,
+        )
+    }
+}
+
 /// Writes `  1.234` (seconds since boot, 3 decimals, right-aligned to [`TIME_WIDTH`]).
 pub fn format_prefix(nanos: u64, out: &mut impl fmt::Write) -> fmt::Result {
     write!(
@@ -222,8 +280,7 @@ pub fn init() {
     if INITIALIZED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let fb = crate::boot::framebuffer();
-    let console = fb.and_then(|fb| {
+    let kept = crate::boot::framebuffer().and_then(|fb| {
         let ok = fb.bpp == 32
             && fb.red_mask_size == 8
             && fb.green_mask_size == 8
@@ -232,42 +289,26 @@ pub fn init() {
         if !ok {
             return None;
         }
-        debug_assert!((fb.address as usize).is_multiple_of(4));
-        let stride = (fb.pitch / 4) as usize;
-        let height = fb.height as usize;
-        // SAFETY: Limine maps `pitch * height` bytes at `address` (writable, in the HHDM) for the
-        // lifetime of the kernel; `init` runs at most once (INITIALIZED guard), so this is the only
-        // mutable view of it, owned by the SINK lock from here on.
-        let pixels =
-            unsafe { core::slice::from_raw_parts_mut(fb.address as *mut u32, stride * height) };
-        let format = PixelFormat {
-            red_shift: fb.red_mask_shift,
-            green_shift: fb.green_mask_shift,
-            blue_shift: fb.blue_mask_shift,
-        };
-        // Paint the whole screen (not just the console area) so the padding is term_bg too, not
-        // firmware black.
-        let bg = (TERM_BG.0 as u32) << format.red_shift
-            | (TERM_BG.1 as u32) << format.green_shift
-            | (TERM_BG.2 as u32) << format.blue_shift;
-        let width = fb.width as usize;
-        for row in pixels.chunks_exact_mut(stride).take(height) {
-            row[..width].fill(bg);
-        }
-        Some(TextConsole::new(
-            Surface {
-                pixels,
-                width,
-                height,
-                stride,
-                format,
+        assert!(
+            (fb.address as usize).is_multiple_of(4),
+            "klog: framebuffer not 4-byte aligned"
+        );
+        Some(*KEPT_FRAMEBUFFER.call_once(|| KeptFramebuffer {
+            address: fb.address as usize,
+            width: fb.width as usize,
+            height: fb.height as usize,
+            stride: (fb.pitch / 4) as usize,
+            format: PixelFormat {
+                red_shift: fb.red_mask_shift,
+                green_shift: fb.green_mask_shift,
+                blue_shift: fb.blue_mask_shift,
             },
-            BOOT_LOG_PADDING_X_PX,
-            BOOT_LOG_PADDING_Y_PX,
-            TERM_FG,
-            TERM_BG,
-        ))
+        }))
     });
+    // SAFETY: `init` runs at most once (INITIALIZED guard), so this is the only console over the
+    // mapping, owned by the SINK lock from here on (the panic path's is the one exception, see
+    // `KeptFramebuffer::console`).
+    let console = kept.map(|fb| unsafe { fb.console() });
     let have_console = console.is_some();
     {
         let mut sink = SINK.lock();
@@ -376,15 +417,91 @@ pub fn capture<F: FnOnce()>(f: F) -> alloc::string::String {
         .expect("klog: capture buffer vanished")
 }
 
-/// Prints a panic message on the framebuffer in terminal red (ANSI 1). Never blocks: if the log
-/// lock is held (the panic happened while logging) the framebuffer is skipped.
-pub fn panic_print(args: fmt::Arguments) {
-    if let Some(mut sink) = SINK.try_lock()
-        && let Some(con) = sink.console.as_mut()
-    {
-        con.color(Color::Ansi(1));
-        let _ = con.write_fmt(args);
-        con.write_str("\n");
+/// Takes the log lock and never lets it go, leaving interrupts off (ktest builds): for a core
+/// that is to hold it when a panic comes.
+#[cfg(feature = "ktest")]
+pub fn hold_lock_for_test() {
+    core::mem::forget(SINK.lock());
+}
+
+/// What the panic path put on the screen: `cells` glyphs drawn for a message of `chars`
+/// printable characters (both 0 if it drew nothing).
+#[derive(Clone, Copy, Debug)]
+pub struct PanicScreen {
+    pub cells: usize,
+    pub chars: usize,
+}
+
+impl PanicScreen {
+    /// Whether every character of the message was drawn.
+    pub fn whole(self) -> bool {
+        self.chars > 0 && self.cells == self.chars
+    }
+}
+
+/// Counts the printable characters (one console cell each) written to it.
+struct Printable(usize);
+
+impl fmt::Write for Printable {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0 += s.chars().filter(|c| !c.is_control()).count();
+        Ok(())
+    }
+}
+
+/// Prints a panic message on the framebuffer in terminal red (ANSI 1), on a line of its own.
+/// For the panic handler, with interrupts off; never allocates and never waits.
+///
+/// `others_halted` says that every other core is halted for good (`smp::stop_other_cores`
+/// saw each one confirm). Then a held log lock is taken anyway: its holder is this core, in a
+/// panic that never returns to it, or a halted core, so nobody would ever release it. If a
+/// core did not confirm, a held lock is left alone and nothing is drawn (serial still has the
+/// report).
+///
+/// The console's cursor may be half-updated (the panic may have cut a write short); it is
+/// repaired first ([`TextConsole::start_fresh_line`]). Without a console (handed over to a
+/// display manager), the panic takes the screen back through the kept mapping
+/// ([`KeptFramebuffer`]). Without a supported framebuffer it draws nothing.
+pub fn panic_print(args: fmt::Arguments, others_halted: bool) -> PanicScreen {
+    const NOTHING: PanicScreen = PanicScreen { cells: 0, chars: 0 };
+    let sink = match SINK.try_lock() {
+        Some(sink) => Some(sink),
+        // SAFETY: every other core is halted for good, and this one never returns from the
+        // panic: the holder never touches the sink again, and no core can take it meanwhile.
+        None if others_halted => unsafe { SINK.steal() },
+        None => None,
+    };
+    let Some(mut sink) = sink else {
+        return NOTHING;
+    };
+    if let Some(con) = sink.console.as_mut() {
+        con.start_fresh_line();
+        return draw_panic(con, args);
+    }
+    match KEPT_FRAMEBUFFER.get() {
+        Some(fb) => {
+            // SAFETY: with the console gone the kernel holds no other view of the pixels (a
+            // display manager draws through its own mapping, not a kernel reference; at worst,
+            // on a core that did not stop, the screen is garbled). We hold the sink, so no
+            // other panic-path console exists, and this one ends with the panic.
+            let mut con = unsafe { fb.console() };
+            draw_panic(&mut con, args)
+        }
+        None => NOTHING,
+    }
+}
+
+/// Draws the panic message in terminal red, then a newline.
+fn draw_panic(con: &mut TextConsole, args: fmt::Arguments) -> PanicScreen {
+    let mut chars = Printable(0);
+    let _ = chars.write_fmt(args);
+    let before = con.cells_drawn();
+    con.color(Color::Ansi(1));
+    let _ = con.write_fmt(args);
+    con.write_str("\n");
+    PanicScreen {
+        cells: con.cells_drawn().wrapping_sub(before),
+        chars: chars.0,
     }
 }
 
@@ -479,6 +596,56 @@ mod tests {
         format_prefix(nanos, &mut s).unwrap();
         s
     }
+
+    // A panic reaches the screen however the log was left (`ktest::on_panic` fails a
+    // should_panic test whose message was not drawn whole).
+
+    ktest!(should_panic(expected = "panic with the log lock held here") panic_with_log_lock_held, {
+        let _sink = SINK.lock();
+        panic!("panic with the log lock held here");
+    });
+
+    /// Set by [`hold_log_lock`] once it holds the log lock.
+    static HOLDING: AtomicBool = AtomicBool::new(false);
+
+    /// Takes the log lock and spins with it (interrupts off) until the panic halts this core.
+    fn hold_log_lock() {
+        let _sink = SINK.lock();
+        HOLDING.store(true, Ordering::SeqCst);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    ktest!(should_panic(expected = "panic with the log lock held elsewhere") panic_with_log_lock_held_elsewhere, {
+        // Queued on another core than this one (read with interrupts off), so the holder does
+        // not spin on the core this thread runs on. Should this thread move to the holder's
+        // core later, an idle core steals it from there (the holder's core is busy).
+        assert!(
+            crate::arch::x86_64::smp::cores() >= 2,
+            "needs a second core for the holder"
+        );
+        let there = {
+            let _irq = crate::sync::IrqOff::new();
+            (crate::arch::x86_64::percpu::index() + 1) % crate::arch::x86_64::smp::cores()
+        };
+        crate::sched::spawn_kernel_on(there, hold_log_lock, "log-holder").expect("a thread");
+        let begin = crate::time::nanos_since_boot();
+        while !HOLDING.load(Ordering::SeqCst) {
+            assert!(
+                crate::time::nanos_since_boot().saturating_sub(begin) < 60_000_000_000,
+                "the holder never took the log lock"
+            );
+            crate::sched::sleep(1_000_000);
+        }
+        panic!("panic with the log lock held elsewhere");
+    });
+
+    ktest!(should_panic(expected = "panic after the console was handed over") panic_after_console_handover, {
+        // What phase 7's handover of the framebuffer to a display manager will do.
+        SINK.lock().console = None;
+        panic!("panic after the console was handed over");
+    });
 
     ktest!(capture_collects_lines, {
         let out = capture(|| {

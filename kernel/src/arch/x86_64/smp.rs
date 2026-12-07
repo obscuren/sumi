@@ -43,14 +43,18 @@
 //! else runs on a broken kernel and the panic report comes out whole. A core spinning with
 //! interrupts off (in an interrupt handler, or holding an `IrqSpinLock`) never takes a
 //! fixed-vector interrupt, so the stop is a non-maskable interrupt: the NMI handler halts the
-//! core once [`HALTING`] is set ([`halt_if_stopping`]). A halted core stays where it was,
+//! core once [`HALTING`] is set ([`halt_if_stopping`]). An AP still starting gets no NMI (it
+//! is not registered): it checks [`HALTING`] itself when it starts and right after it
+//! registers, and counts as running while it is in between ([`AP_UNREGISTERED`]). A halted
+//! core stays where it was,
 //! holding whatever locks it held: the panic path takes none it could wait for (serial output
-//! is lock-free; the framebuffer is skipped if its lock is held).
+//! is lock-free; the log lock is taken over once every other core confirmed it halted, and
+//! the framebuffer is skipped if its lock is held and a core did not confirm).
 
 use core::arch::naked_asm;
 use core::fmt;
 use core::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
 
 use x86_64::instructions::{hlt, interrupts};
@@ -103,6 +107,15 @@ static AP_INDICES: [AtomicU32; MAX_AP_STARTS] = [const { AtomicU32::new(0) }; MA
 static AP_STARTED_AT: [AtomicU64; MAX_AP_STARTS] = [const { AtomicU64::new(0) }; MAX_AP_STARTS];
 /// The AP's start-up state (see the constants below).
 static AP_STATES: [AtomicU8; MAX_AP_STARTS] = [const { AtomicU8::new(NOT_STARTED) }; MAX_AP_STARTS];
+/// The AP's local APIC id.
+static AP_APIC_IDS: [AtomicU32; MAX_AP_STARTS] = [const { AtomicU32::new(0) }; MAX_AP_STARTS];
+/// Whether the AP runs kernel code without being registered: from the start of `ap_main` until
+/// it parks or is about to register. Set and cleared by the AP itself, whatever core 0 thinks
+/// of it (a core given up on may still be in a log line). No NMI reaches such a core (a panic
+/// finds the cores it stops among the registered ones), and it may log (`cpu::init_core`,
+/// `ap_main`): [`stop_other_cores`] counts it as running until it clears this.
+static AP_UNREGISTERED: [AtomicBool; MAX_AP_STARTS] =
+    [const { AtomicBool::new(false) }; MAX_AP_STARTS];
 
 const NOT_STARTED: u8 = 0;
 /// Core 0 started it and waits for it.
@@ -117,6 +130,33 @@ const UP: u8 = 3;
 const FAILED: u8 = 4;
 /// It left itself out (its SMAP support differs from core 0's).
 const LEFT_OUT: u8 = 5;
+
+/// The kernel command-line word (ktest builds) that makes core 0 panic while the first AP
+/// starts, in one of two ways: `=hold`, while the AP, not yet registered, holds the log lock;
+/// `=late`, while the AP, about to register, waits for the panic before it does.
+#[cfg(feature = "ktest")]
+pub const TEST_AP_PANIC: &str = "sumi.test_ap_panic";
+/// The panic message of `sumi.test_ap_panic=hold`.
+#[cfg(feature = "ktest")]
+const TEST_AP_PANIC_HOLD: &str = "smp: panic while a starting core holds the log lock";
+/// The panic message of `sumi.test_ap_panic=late`.
+#[cfg(feature = "ktest")]
+const TEST_AP_PANIC_LATE: &str = "smp: panic while a starting core waits to register";
+/// The boot's [`TEST_AP_PANIC`] mode: 0 (none), [`TEST_HOLD`] or [`TEST_LATE`]. Written by
+/// core 0 before it starts any AP (ordered by the start).
+#[cfg(feature = "ktest")]
+static TEST_AP_PANIC_MODE: AtomicU8 = AtomicU8::new(0);
+#[cfg(feature = "ktest")]
+const TEST_HOLD: u8 = 1;
+#[cfg(feature = "ktest")]
+const TEST_LATE: u8 = 2;
+/// Set by the first AP once it is where its [`TEST_AP_PANIC`] mode wants the panic.
+#[cfg(feature = "ktest")]
+static TEST_AP_READY: AtomicBool = AtomicBool::new(false);
+/// Set by [`stop_other_cores`] once it has chosen the cores it stops (ktest builds): a core
+/// that registers after this is not among them.
+#[cfg(feature = "ktest")]
+static STOP_SET_TAKEN: AtomicBool = AtomicBool::new(false);
 
 /// The number of cores that came up, the bootstrap core included.
 pub fn cores() -> u32 {
@@ -173,6 +213,19 @@ pub fn start_aps() {
         "smp: core 0 is not the bootstrap processor"
     );
     AP_CR3.store(vmm::kernel_pml4().as_u64(), Ordering::Relaxed);
+    #[cfg(feature = "ktest")]
+    {
+        let mode = boot::cmdline()
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix(TEST_AP_PANIC)?.strip_prefix('='));
+        let mode = match mode {
+            Some("hold") => TEST_HOLD,
+            Some("late") => TEST_LATE,
+            _ => 0,
+        };
+        // Relaxed: ordered before the first AP's start (its Release store).
+        TEST_AP_PANIC_MODE.store(mode, Ordering::Relaxed);
+    }
     let fail_on_purpose = failing_starts();
     let mut numbering = Numbering::new();
     for info in mp.cpus.iter().filter(|i| i.lapic_id != mp.bsp_lapic_id) {
@@ -264,6 +317,7 @@ fn start(slot: usize, index: u32, info: &'static MpInfo, fail: bool) -> bool {
     // it: it is never freed (`KernelStack` has no destructor; dropping it leaks the stack).
     AP_STACKS[slot].store(stack.top().as_u64(), Ordering::Relaxed);
     AP_INDICES[slot].store(index, Ordering::Relaxed);
+    AP_APIC_IDS[slot].store(apic_id, Ordering::Relaxed);
     // On purpose: as if it had timed out before it reported in.
     let given_up = fail && slot == 0;
     AP_STATES[slot].store(
@@ -281,6 +335,30 @@ fn start(slot: usize, index: u32, info: &'static MpInfo, fail: bool) -> bool {
     unsafe { info.start(ap_entry, slot as u64) };
     let begin = time::nanos_since_boot();
     loop {
+        #[cfg(feature = "ktest")]
+        if slot == 0 {
+            match TEST_AP_PANIC_MODE.load(Ordering::Relaxed) {
+                0 => {}
+                mode => {
+                    if TEST_AP_READY.load(Ordering::SeqCst) {
+                        panic!(
+                            "{}",
+                            if mode == TEST_HOLD {
+                                TEST_AP_PANIC_HOLD
+                            } else {
+                                TEST_AP_PANIC_LATE
+                            }
+                        );
+                    }
+                    assert!(
+                        since(begin) < 60_000_000_000,
+                        "smp: the test AP never got ready"
+                    );
+                    core::hint::spin_loop();
+                    continue;
+                }
+            }
+        }
         // Acquire: pairs with the AP's Release stores, so its `PerCpu` is registered once UP.
         match AP_STATES[slot].load(Ordering::Acquire) {
             UP => return true,
@@ -351,6 +429,26 @@ extern "C" fn ap_main(info: *const MpInfo, slot: u64) -> ! {
     // SAFETY: the bootloader passes this AP's own `MpInfo`, which lives for good.
     let apic_id = unsafe { (*info).lapic_id };
     let slot = slot as usize;
+    // Until it registers, no panic can stop this core with an NMI: it says it runs instead, and
+    // a panic counts it as running until it parks or is about to register. SeqCst store, then
+    // a fence, then the load: against the panic's store of HALTING, fence, then its loads of
+    // this flag (`stop_other_cores`), either the panic sees the flag, or this core sees
+    // HALTING and parks before it logs anything.
+    AP_UNREGISTERED[slot].store(true, Ordering::SeqCst);
+    fence(Ordering::SeqCst);
+    if HALTING.load(Ordering::SeqCst) {
+        leave(slot);
+    }
+    #[cfg(feature = "ktest")]
+    if slot == 0 && TEST_AP_PANIC_MODE.load(Ordering::Relaxed) == TEST_HOLD {
+        // As if the panic came while this core logged before registering (the clock warning
+        // below, or the SMAP one in `cpu::init_core`); it never lets go.
+        crate::klog::hold_lock_for_test();
+        TEST_AP_READY.store(true, Ordering::SeqCst);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
     // Core 0 stored these before it started this AP (ordered by `MpInfo::start`).
     let index = AP_INDICES[slot].load(Ordering::Relaxed);
     let state = &AP_STATES[slot];
@@ -358,17 +456,17 @@ extern "C" fn ap_main(info: *const MpInfo, slot: u64) -> ! {
     // before it sets anything up. (Checked again when it reports in.)
     let first = state.load(Ordering::Acquire);
     if first != STARTING && first != TEST_LEAVE_OUT {
-        park();
+        leave(slot);
     }
     if !cpu::init_core(index, apic_id) || first == TEST_LEAVE_OUT {
         // Release: pairs with core 0's Acquire load (nothing to publish but the state).
         let _ = state.compare_exchange(first, LEFT_OUT, Ordering::Release, Ordering::Relaxed);
-        park();
+        leave(slot);
     }
     if state.load(Ordering::Acquire) != STARTING {
         // Core 0 gave up meanwhile: nothing shared is set up yet (its `PerCpu` is not
         // registered).
-        park();
+        leave(slot);
     }
     sched::init_ap();
     apic::init_ap();
@@ -386,12 +484,40 @@ extern "C" fn ap_main(info: *const MpInfo, slot: u64) -> ! {
         .is_err()
     {
         // Core 0 gave up waiting for it: it stays out.
-        park();
+        leave(slot);
+    }
+    // Release: a panic that sees the flag clear (Acquire) sees everything this core did
+    // unregistered as done, its log lines included. From here to the check after
+    // `register` it takes no lock.
+    AP_UNREGISTERED[slot].store(false, Ordering::Release);
+    #[cfg(feature = "ktest")]
+    if slot == 0 && TEST_AP_PANIC_MODE.load(Ordering::Relaxed) == TEST_LATE {
+        // Registers only once a panic has chosen the cores it stops: too late to be among them.
+        TEST_AP_READY.store(true, Ordering::SeqCst);
+        while !STOP_SET_TAKEN.load(Ordering::SeqCst) {
+            core::hint::spin_loop();
+        }
     }
     percpu::register();
+    // A panic may have chosen the cores it stops before this core registered, and then sends
+    // it no NMI. The fences order the registration before the load of HALTING here, and the
+    // panic's store of HALTING before its walk of the registered cores: either the panic
+    // finds this core (and stops it), or this core sees HALTING and stops itself.
+    fence(Ordering::SeqCst);
+    if HALTING.load(Ordering::SeqCst) {
+        halt_here();
+    }
     // Release: core 0 (Acquire) finds this core registered once it sees UP.
     state.store(UP, Ordering::Release);
     sched::run_ap()
+}
+
+/// Parks an AP that has not registered (a core left out, given up on, or starting while a
+/// panic stops the cores), clearing its [`AP_UNREGISTERED`] flag first: it runs nothing more.
+fn leave(slot: usize) -> ! {
+    // Release: as where `ap_main` clears it before registering.
+    AP_UNREGISTERED[slot].store(false, Ordering::Release);
+    park()
 }
 
 /// Stops the running core for good, with interrupts off (a core left out).
@@ -569,12 +695,23 @@ fn halt_interrupt(_frame: &mut TrapFrame) {
     halt_here()
 }
 
-/// Stops every other core that came up: sends each an NMI, which halts it (see the module
-/// docs), and waits (at most [`HALT_TIMEOUT_NS`]) until they have all halted. For the panic
-/// handler (interrupts off). Returns `(stopped, running)`: the cores that halted, and those
-/// still running when the wait ended.
+/// Stops every other core: sends each registered one an NMI, which halts it (see the module
+/// docs), and waits (at most [`HALT_TIMEOUT_NS`]) until they have all halted and no AP runs
+/// unregistered ([`AP_UNREGISTERED`]; such a core parks itself once it sees [`HALTING`]). For
+/// the panic handler (interrupts off). Returns `(stopped, running)`: the cores that halted,
+/// and those still running when the wait ended, unregistered APs included (by the index they
+/// were offered). `running == 0` means no other core runs kernel code any more:
+///
+/// - a registered core is stopped by the NMI or, if it registered after the walk below, by
+///   its own check of [`HALTING`] right after registering (`ap_main`);
+/// - an unregistered AP either is seen running here, or sees [`HALTING`] and parks before it
+///   does anything (`ap_main`'s first check); it clears its flag only when it parks or is
+///   about to register, past its last log line.
 pub fn stop_other_cores() -> (u64, u64) {
     HALTING.store(true, Ordering::SeqCst);
+    // Pairs with the fences in `ap_main`: the store above comes before the loads below of the
+    // registered cores and of the unregistered flags.
+    fence(Ordering::SeqCst);
     let me = cpu::cpuid_apic_id();
     let mut others = 0u64;
     percpu::for_each(|cpu| {
@@ -583,12 +720,59 @@ pub fn stop_other_cores() -> (u64, u64) {
             apic::send_nmi(cpu.apic_id());
         }
     });
+    #[cfg(feature = "ktest")]
+    STOP_SET_TAKEN.store(true, Ordering::SeqCst);
     let begin = time::nanos_since_boot();
-    while HALTED.load(Ordering::SeqCst) & others != others && since(begin) < HALT_TIMEOUT_NS {
+    loop {
+        let halted = HALTED.load(Ordering::SeqCst) & others;
+        let unregistered = unregistered_aps(me);
+        if halted == others && unregistered == 0 || since(begin) >= HALT_TIMEOUT_NS {
+            return (halted, others & !halted | unregistered);
+        }
         core::hint::spin_loop();
     }
-    let halted = HALTED.load(Ordering::SeqCst) & others;
-    (halted, others & !halted)
+}
+
+/// The APs other than the one with APIC id `me` that run unregistered, by the core index they
+/// were offered.
+fn unregistered_aps(me: u32) -> u64 {
+    let mut cores = 0;
+    for slot in 0..MAX_AP_STARTS {
+        // Acquire: pairs with the AP's Release clear, so a clear flag means it is past its
+        // last log line. (The index and APIC id were stored before the AP started; the AP set
+        // its flag after it read them.)
+        if AP_UNREGISTERED[slot].load(Ordering::Acquire)
+            && AP_APIC_IDS[slot].load(Ordering::Relaxed) != me
+        {
+            cores |= 1 << AP_INDICES[slot].load(Ordering::Relaxed);
+        }
+    }
+    cores
+}
+
+/// In a `sumi.test_ap_panic=late` boot (ktest builds), called by the panic handler after it
+/// reported: waits (at most 10 s) to see what the AP that registered after the stop did, and
+/// says so on serial. Otherwise does nothing.
+#[cfg(feature = "ktest")]
+pub fn test_report_late_core() {
+    if TEST_AP_PANIC_MODE.load(Ordering::Relaxed) != TEST_LATE {
+        return;
+    }
+    let index = AP_INDICES[0].load(Ordering::Relaxed);
+    let begin = time::nanos_since_boot();
+    let outcome = loop {
+        if HALTED.load(Ordering::SeqCst) & 1 << index != 0 {
+            break "halted itself";
+        }
+        if AP_STATES[0].load(Ordering::Acquire) == UP {
+            break "ran on after the panic";
+        }
+        if since(begin) >= 10_000_000_000 {
+            break "did neither within 10 s";
+        }
+        core::hint::spin_loop();
+    };
+    crate::arch::x86_64::serial::serial_println!("smp: the late core {outcome}");
 }
 
 /// Displays a set of core indices (a mask), as `1 2 3`.

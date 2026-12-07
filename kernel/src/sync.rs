@@ -76,6 +76,25 @@ impl<T> IrqSpinLock<T> {
         self.inner.get_mut()
     }
 
+    /// Takes the lock whether or not it is held, without spinning: for the panic handler alone.
+    /// `None` only if another core took it in between, which the contract below rules out.
+    ///
+    /// # Safety
+    ///
+    /// Whoever holds the lock must never touch the value again: it is the calling core, in a
+    /// panic that never returns to the holder, or a core halted for good. Then the holder's
+    /// guard is dead, and the returned one is the only live view of the value. Every other
+    /// core must be halted, so none can take the lock meanwhile.
+    pub unsafe fn steal(&self) -> Option<IrqSpinGuard<'_, T>> {
+        let irq = IrqOff::new();
+        // SAFETY: by the caller's contract the holder (if any) never uses its guard again, so
+        // releasing the lock on its behalf leaves no live access to the value.
+        unsafe { self.inner.force_unlock() };
+        self.inner
+            .try_lock()
+            .map(|guard| IrqSpinGuard { guard, _irq: irq })
+    }
+
     /// Like `lock`, but returns `None` instead of spinning if the lock is held.
     pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
         let irq = IrqOff::new();
