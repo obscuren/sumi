@@ -158,6 +158,11 @@ pub static TEST_THREAD_STORM_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_THREAD_
 #[cfg(feature = "ktest")]
 pub static TEST_PORT_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_PORT_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises timers, directly and through a port
+/// (`debug_log`).
+#[cfg(feature = "ktest")]
+pub static TEST_TIMER_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TIMER_RULES_ELF"));
+
 /// What init is started with (ruling R4): its bootstrap handles, and their names (each
 /// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority`, `echo_elf` and
 /// `cores_elf` (memory objects holding [`ECHO_ELF`] and [`CORES_ELF`], charged to the root

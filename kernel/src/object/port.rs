@@ -584,7 +584,7 @@ mod tests {
     use crate::object::wait::tests::{code, exited_within, hold, job, process, write};
     use crate::object::wait::{self, Waitable, deadline_after, observe, observers_of};
     use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
-    use crate::sched::{self, ExitStatus, ThreadId};
+    use crate::sched::{self, ExitStatus, ThreadId, ThreadState};
     use crate::time;
     use crate::user::identity::Identity;
     use crate::user::process;
@@ -796,12 +796,14 @@ mod tests {
         sched::exit(result.map_or_else(|e| e as i64, |p| p.key as i64))
     }
 
-    /// Starts a [`fifo_taker`] and returns once it is the `n`th in line.
+    /// Starts a [`fifo_taker`] and returns once it is the `n`th in line and blocked (so a
+    /// packet queued next wakes it, rather than being found by its first check, and the no-herd
+    /// count in [`port_wait_oldest_first`] sees exactly one wake).
     fn line_up(n: usize) -> ThreadId {
         let port = FIFO.lock().clone().expect("a port");
         let id = sched::spawn_kernel(fifo_taker, "fifo-taker").expect("a thread");
         let start = time::nanos_since_boot();
-        while port.takers() < n {
+        while port.takers() < n || sched::thread_state(id) != Some(ThreadState::Blocked) {
             assert!(
                 time::nanos_since_boot() - start < 5_000_000_000,
                 "taker {n} never lined up"

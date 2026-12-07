@@ -194,6 +194,12 @@ const PROGRAMS: &[Program] = &[
         env: "SUMI_TEST_PORT_RULES_ELF",
         test_only: true,
     },
+    Program {
+        package: "testprogs",
+        bin: "timer_rules",
+        env: "SUMI_TEST_TIMER_RULES_ELF",
+        test_only: true,
+    },
 ];
 
 /// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into

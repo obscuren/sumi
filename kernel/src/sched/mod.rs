@@ -182,8 +182,8 @@
 //!
 //! # Locks
 //!
-//! The full order (controller ruling S13, merged with phase 6's observations and ports, ruling
-//! F47), outermost first, in two chains:
+//! The full order (controller ruling S13, merged with phase 6's observations, ports and timers,
+//! ruling F47), outermost first, in two chains and a side chain:
 //! 1. a process's handle table, then an observer list, then a port's queue (`object::wait`'s
 //!    "Locks"), then waiter lists (futex buckets among them), then a core's timer queue, then
 //!    a thread's own lock (`Thread::sched`), then a core's run queue (and the reaper's queue).
@@ -192,7 +192,12 @@
 //! 2. a process's list of threads (`process`'s "Life and death"), then the registry
 //!    ([`THREADS`]), a thread's own lock and a core's run queue, in that order. The list's
 //!    lock also nests the process's handle-table lock, only to insert: `Process::start_created`
-//!    puts a new thread's handle in under it. No cancel of observations runs under it.
+//!    puts a new thread's handle in under it. No cancel of observations runs under it;
+//! 3. a timer object's own lock, then a core's timer queue (`object::timer`: arming and
+//!    disarming take one queue lock at a time under it). The tick fires a timer object with no
+//!    queue lock held ([`timer`]'s "Timer-object nodes"), so it takes the timer's lock, then
+//!    waiter lists, an observer list and a port's queue, in the order of chain 1, from nothing
+//!    held.
 //!
 //! Waiter lists and timer queues never nest with a process's list of threads, in either
 //! direction. A process starts its threads ([`start`]) and kills them ([`kill`]) under its
@@ -201,13 +206,14 @@
 //! timer-queue locks, and never two run-queue locks (stealing takes the victim's queue lock
 //! alone, then the thread's and its own). All are `IrqSpinLock`s, so a timer tick can never
 //! interrupt a holder (on the same CPU) and deadlock against it. No last reference to a thread
-//! (or a process, channel end, memory object or port) is dropped under any of them: a notify
-//! that may drop the last reference to a port runs with none held (`object::wait`'s
-//! `Notify` and `ObserverList::notify_unlocked`, which asserts interrupts are on).
+//! (or a process, channel end, memory object, port or timer) is dropped under any of them: a
+//! notify that may drop the last reference to a port runs with none held (`object::wait`'s
+//! `Notify` and `ObserverList::notify_unlocked`, which asserts interrupts are on; from the
+//! tick, `ObserverList::notify_from_interrupt`).
 
 mod runqueue;
 mod thread;
-mod timer;
+pub(crate) mod timer;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -1020,10 +1026,28 @@ fn finish_switch() {
     }
 }
 
-/// Wakes the threads that blocked on this core with a deadline that has passed: only the head
-/// of this core's timer queue is looked at (see [`timer`]). Interrupts disabled.
+/// Wakes the threads that blocked on this core with a deadline that has passed, and fires the
+/// timer objects armed on this core whose deadline has passed: only the head of this core's
+/// timer queue is looked at (see [`timer`]). Interrupts disabled (the tick).
+///
+/// Threads are woken under the queue's lock. A timer object is taken out one at a time, and
+/// fired once the queue's lock is released ([`timer::Fired::deliver`]): its fire takes the
+/// timer's lock (which comes before a queue's), then wakes its waiters and posts its
+/// observations, with no lock held here. That runs in interrupt context, which holds no lock:
+/// every lock an interrupt path takes is an `IrqSpinLock`, so the interrupted code holds none
+/// on this core (see `object::timer`'s "Firing from the tick"). The loop ends: only this core
+/// inserts into its queue, and it is busy here.
 fn wake_expired() {
     let now = time::nanos_since_boot();
+    // `expire_some` has released the queue's lock when it returns.
+    while let Some(fired) = expire_some(now) {
+        fired.deliver();
+    }
+}
+
+/// Takes expired nodes off this core's timer queue, waking their threads, up to the first
+/// timer object's, which it returns (see [`wake_expired`]).
+fn expire_some(now: u64) -> Option<timer::Fired> {
     // Lock order: the timer queue, then each thread's lock, then this core's run queue.
     percpu::current().timer_queue().lock().expire(now, |t| {
         let mut s = t.sched.lock();
@@ -1042,7 +1066,7 @@ fn wake_expired() {
             }
             place(t, &mut s, Placing::Woken);
         }
-    });
+    })
 }
 
 /// How [`block_on`] returned.

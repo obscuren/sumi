@@ -1,0 +1,499 @@
+//! Timers: deadlines turned into a signal (`timer_create`, `timer_set`, `timer_cancel`).
+//!
+//! A [`Timer`] asserts `SIG_SIGNALED` once the deadline it was armed with ([`Timer::set`]) has
+//! passed, and keeps it until it is set again or cancelled ([`Timer::cancel`]). A service loop
+//! waits for several deadlines through one port: one observation (`wait_async`) per timer.
+//!
+//! # Arming
+//!
+//! An armed timer sits in the per-core timer queue of the core that armed it (`sched::timer`),
+//! as a node that is part of the timer ([`TimerNode::for_timer`]) and holds it only weakly
+//! (a `Weak<Timer>`): the queue never keeps a timer alive, and the timer's `Drop` (its last
+//! reference gone, its last handle closed) takes the node out. Arming allocates nothing.
+//!
+//! `set` and `cancel` run under the timer's own lock. Each bumps the timer's **generation**,
+//! takes the node out of the queue it was in (`sched::timer::disarm`, the core recorded in the
+//! node), and `set` then inserts it into the running core's queue (`arm`) with its deadline and
+//! the new generation. One queue lock at a time, under the timer's lock: so a timer is never
+//! queued twice, and re-arming an armed timer, from any core, at any moment, is an ordinary
+//! unlink and insert, never the queue's "queued twice" assert (pre-flight F8). A deadline
+//! already past is not queued: `set` asserts the signal at once.
+//!
+//! # Firing from the tick
+//!
+//! The tick of the core whose queue holds the node takes it out under that queue's lock,
+//! copying its `Weak` and the generation it was armed with, releases the lock, and only then
+//! fires it ([`fire`]): upgrade the `Weak` (a timer that is gone fires nothing), take the
+//! timer's lock, and assert `SIG_SIGNALED` only if the generation still matches; then, with
+//! that lock released, wake the timer's waiters and post its observations. A `set` or `cancel`
+//! that came between the take and the fire changed the generation, so a stale fire does
+//! nothing: a re-arm that races a fire on another core never leaves the signal asserted for
+//! the old deadline.
+//!
+//! The fire runs in interrupt context (the tick), so it follows the global rule for posting:
+//! it never allocates, blocks or fails, and takes only `IrqSpinLock`s that fit the lock order.
+//! Why that is sound there:
+//! - **No lock is held.** Every lock an interrupt path takes is an `IrqSpinLock`, which keeps
+//!   interrupts off while held, so the code the tick interrupted holds none of them on this
+//!   core; the tick itself has released its queue's lock. So the timer's lock, the waiter
+//!   list, the observer list, a port's queue, threads' and run queues' locks are taken in their
+//!   order from nothing held, as a system call would. The notify goes through
+//!   `ObserverList::notify_from_interrupt`, the interrupt-context twin of `notify_unlocked`
+//!   (which asserts interrupts *on*, for thread context, and so cannot serve here).
+//! - **What a fire may drop last is safe to drop in interrupt context** (pre-flight F4): the
+//!   upgraded `Arc<Timer>` (another core may close the last handle meanwhile), a port the
+//!   notify upgraded, and observations freed because their port is gone. Their teardowns take
+//!   only `IrqSpinLock`s (a timer queue, a job's lists) and the heap, whose lock also keeps
+//!   interrupts off, and release charges (atomics). None of them holds a process, a channel
+//!   end, a memory object or a thread: a timer holds its waiter list, its observer list and
+//!   its charge; a port its packets and charges; an observation its list, a weak port and its
+//!   charge, and names its owner by pid (so `Process::drop`'s interrupts-on assert is never
+//!   reached). All of it is dropped after every lock is released, never under one.
+//!
+//! # Locks
+//!
+//! A timer's own lock comes before a core's timer queue (the side chain "timer state → timer
+//! queue" of `sched`'s "Locks"), and is never held while a waiter list, an observer list or a
+//! port is taken. A timer is in the list of objects whose last reference is never dropped
+//! under a spinning lock: its `Drop` takes a timer queue's lock.
+
+use alloc::sync::{Arc, Weak};
+use core::cell::UnsafeCell;
+use core::fmt;
+
+use sumi_abi::{Error, SIG_SIGNALED};
+
+use super::job::{Charge, ChargeKind, Job};
+use super::wait::{OBSERVER_LIST_BYTES, ObserverList, WaiterList};
+use crate::sched::timer::{self as queue, TimerNode};
+use crate::sync::IrqSpinLock;
+use crate::time;
+
+/// What a [`Timer`] is charged: itself in its `Arc`, and its observer list.
+pub const TIMER_BYTES: u64 =
+    (size_of::<Timer>() + 2 * size_of::<usize>()) as u64 + OBSERVER_LIST_BYTES;
+
+/// A deadline turned into `SIG_SIGNALED` (see the module docs).
+pub struct Timer {
+    state: IrqSpinLock<State>,
+    /// Its place in a core's timer queue. Its deadline and generation are written only while
+    /// it is in no queue, under `state`'s lock; its links under the lock of the queue it is in
+    /// (see `sched::timer`'s "Timer-object nodes").
+    node: UnsafeCell<TimerNode>,
+    waiters: WaiterList,
+    /// The observations of the timer (`wait_async` for `SIG_SIGNALED`).
+    observers: Arc<ObserverList>,
+    /// [`TIMER_BYTES`], to the job of the process that created it.
+    _charge: Charge,
+}
+
+/// A timer's state; under its lock.
+struct State {
+    /// Bumped by every `set` and `cancel`; a fire of another generation is stale.
+    generation: u64,
+    /// `SIG_SIGNALED` is asserted.
+    fired: bool,
+}
+
+// SAFETY: `node` is the only field without its own synchronisation. Its deadline and
+// generation are written only under `state`'s lock while it is in no queue, and read only by a
+// queue's holder while it is linked there; its links only under the lock of the queue it is
+// in; its `cpu` only under `state`'s lock (or in `Drop`, with the only reference). So any core
+// may hold and share a `Timer`.
+unsafe impl Send for Timer {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for Timer {}
+
+impl fmt::Debug for Timer {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Timer").finish_non_exhaustive()
+    }
+}
+
+impl Timer {
+    /// A disarmed timer, charged ([`TIMER_BYTES`]) to `job`.
+    pub fn new(job: &Arc<Job>) -> Result<Arc<Timer>, Error> {
+        let charge = Job::charge(job, ChargeKind::KernelBytes, TIMER_BYTES)?;
+        Ok(Arc::new_cyclic(|me| Timer {
+            state: IrqSpinLock::new(State {
+                generation: 0,
+                fired: false,
+            }),
+            node: UnsafeCell::new(TimerNode::for_timer(me.clone())),
+            waiters: WaiterList::new(),
+            observers: ObserverList::new(),
+            _charge: charge,
+        }))
+    }
+
+    /// Clears `SIG_SIGNALED` and arms the timer for `deadline` (absolute, nanoseconds since
+    /// boot), replacing any deadline it had. A deadline already past asserts the signal at
+    /// once (waking the waiters and posting the observations, with no lock held: call it with
+    /// interrupts on and no spinning lock held, as a system call does).
+    pub fn set(&self, deadline: u64) {
+        let now = time::nanos_since_boot();
+        let node = self.node.get();
+        let fired = {
+            let mut s = self.state.lock();
+            s.generation += 1;
+            // SAFETY: under the timer's lock, which serialises every arm and disarm; no queue,
+            // thread or run-queue lock is held.
+            unsafe { queue::disarm(node) };
+            s.fired = deadline <= now;
+            if !s.fired {
+                // SAFETY: as above; disarmed just now, and `Drop` disarms it before the node
+                // goes. Interrupts are off: the timer's lock is held.
+                unsafe { queue::arm(node, deadline, s.generation) };
+            }
+            s.fired
+        };
+        if fired {
+            self.waiters.wake_all();
+            self.observers.notify_unlocked(SIG_SIGNALED);
+        }
+    }
+
+    /// Disarms the timer and clears `SIG_SIGNALED`.
+    pub fn cancel(&self) {
+        let mut s = self.state.lock();
+        s.generation += 1;
+        s.fired = false;
+        // SAFETY: as in `set`.
+        unsafe { queue::disarm(self.node.get()) };
+    }
+
+    /// `SIG_SIGNALED` while fired.
+    pub fn signals(&self) -> u32 {
+        if self.state.lock().fired {
+            SIG_SIGNALED
+        } else {
+            0
+        }
+    }
+
+    /// The threads waiting for its signal.
+    pub fn waiters(&self) -> &WaiterList {
+        &self.waiters
+    }
+
+    /// The observations waiting for its signal.
+    pub fn observers(&self) -> &Arc<ObserverList> {
+        &self.observers
+    }
+
+    /// The core whose timer queue holds it, if it is armed (ktest builds).
+    #[cfg(feature = "ktest")]
+    pub fn queued_on(&self) -> Option<u32> {
+        let _s = self.state.lock();
+        // SAFETY: under the timer's lock (see `set`).
+        unsafe { queue::queued_on(self.node.get()) }
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        // Out of its queue before the node goes. The tick may have taken it out already, and
+        // may still deliver that fire: its `Weak` no longer upgrades.
+        // SAFETY: the last reference, so nothing else arms or disarms it; no timer must be
+        // dropped under a queue, thread or run-queue lock (see "Locks").
+        unsafe { queue::disarm(self.node.get()) };
+    }
+}
+
+/// Fires `timer` for the arming of `generation` (the tick, through `sched::timer::Fired`, once
+/// its queue's lock is released): asserts `SIG_SIGNALED` if the timer is still alive and still
+/// armed with that generation, then wakes its waiters and posts its observations. Interrupt
+/// context, holding no lock (see "Firing from the tick").
+pub fn fire(timer: &Weak<Timer>, generation: u64) {
+    #[cfg(feature = "ktest")]
+    tests::fire_delay();
+    let Some(timer) = timer.upgrade() else {
+        return;
+    };
+    let fired = {
+        let mut s = timer.state.lock();
+        let current = s.generation == generation && !s.fired;
+        s.fired |= current;
+        current
+    };
+    #[cfg(feature = "ktest")]
+    tests::count(fired);
+    if fired {
+        timer.waiters.wake_all();
+        timer.observers.notify_from_interrupt(SIG_SIGNALED);
+    }
+    // Possibly the last reference (its last handle closed meanwhile): safe here (see "Firing
+    // from the tick").
+    drop(timer);
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    use sumi_abi::{Error, JobLimits, SIG_EXITED, SIG_SIGNALED, TIMER_RIGHTS};
+    use x86_64::instructions::interrupts;
+
+    use super::*;
+    use crate::arch::x86_64::{percpu, smp};
+    use crate::klog::kinfo;
+    use crate::ktest::ktest;
+    use crate::object::wait::tests::{job, process};
+    use crate::object::wait::{self, Waitable, deadline_after};
+    use crate::object::{DEBUG_LOG_RIGHTS, Object};
+    use crate::sched::timer::Fired;
+    use crate::sched::{self, ExitStatus, ThreadId};
+    use crate::user::TEST_TIMER_RULES_ELF;
+    use crate::user::identity::Identity;
+    use crate::user::process as user_process;
+
+    const SECOND: u64 = 1_000_000_000;
+
+    /// How long a fire pauses between leaving its queue and taking the timer's lock (busy, in
+    /// nanoseconds; 0 not at all), to widen the window a re-arm can fall into.
+    static FIRE_DELAY_NS: AtomicU64 = AtomicU64::new(0);
+    /// Fires that asserted the signal, and fires of a live timer whose generation was stale.
+    static FIRED: AtomicU32 = AtomicU32::new(0);
+    static STALE: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn fire_delay() {
+        let ns = FIRE_DELAY_NS.load(Ordering::Relaxed);
+        if ns != 0 {
+            let start = time::nanos_since_boot();
+            while time::nanos_since_boot() - start < ns {
+                core::hint::spin_loop();
+            }
+        }
+    }
+
+    pub(super) fn count(fired: bool) {
+        if fired {
+            FIRED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            STALE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Delivers `fired` as the tick does: interrupts off, no lock held.
+    fn deliver(fired: Fired) {
+        interrupts::without_interrupts(|| fired.deliver());
+    }
+
+    /// Takes the node of `timer` out of its queue as the tick would on its deadline.
+    fn take_as_tick(timer: &Timer) -> Option<Fired> {
+        let _s = timer.state.lock();
+        // SAFETY: under the timer's lock (see `Timer::set`).
+        unsafe { queue::take_as_tick(timer.node.get()) }
+    }
+
+    ktest!(timer_rules_hold, {
+        let job = job();
+        let (_, program) = user_process::spawn(
+            &job,
+            TEST_TIMER_RULES_ELF,
+            "timer_rules",
+            Identity::ROOT,
+            alloc::vec![(Object::DebugLog, DEBUG_LOG_RIGHTS)],
+            b"debug_log\0",
+        )
+        .expect("timer_rules loads");
+        let ended = wait::wait_one(
+            &Waitable::Process(program.clone()),
+            SIG_EXITED,
+            deadline_after(120 * SECOND),
+        );
+        assert_eq!(ended, Ok(SIG_EXITED), "timer_rules did not end in time");
+        assert_eq!(
+            program.status(),
+            Some(ExitStatus::Exited(0)),
+            "number of the first timer rule that failed"
+        );
+        drop(program);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(closed_armed_timer_unlinks, {
+        let job = job();
+        let p = process(&job);
+        let start = job.usage();
+        let timer = Timer::new(&job).expect("room for a timer");
+        let h = p
+            .handles
+            .lock()
+            .insert(Object::Timer(timer.clone()), TIMER_RIGHTS)
+            .expect("room for a handle");
+        timer.set(time::nanos_since_boot() + SECOND);
+        let cpu = timer.queued_on().expect("armed: queued");
+        let queue = percpu::get(cpu).expect("its core").timer_queue();
+        let node = timer.node.get();
+        assert!(queue.lock().contains(node));
+        // Keeps the allocation, so the node's address cannot be reused by another node.
+        let weak = Arc::downgrade(&timer);
+        drop(timer);
+        // The last handle.
+        p.close_handle(h).expect("the handle is open");
+        assert!(
+            weak.upgrade().is_none(),
+            "the timer outlived its last handle"
+        );
+        assert!(
+            !queue.lock().contains(node),
+            "the closed timer is still queued"
+        );
+        drop(weak);
+        // Only the handle table's growth is left, on top of where it started.
+        assert_eq!(job.usage().frames, start.frames);
+        drop(p);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(stale_fire_ignored, {
+        let job = job();
+        let timer = Timer::new(&job).expect("room for a timer");
+        // Armed, then taken out as the tick takes it at its deadline; re-armed (as from another
+        // core) before that fire is delivered: the stale fire leaves the signal clear.
+        timer.set(time::nanos_since_boot() + SECOND);
+        let stale = take_as_tick(&timer).expect("armed: queued");
+        timer.set(time::nanos_since_boot() + SECOND);
+        deliver(stale);
+        assert_eq!(timer.signals(), 0, "a stale fire asserted the signal");
+        assert!(timer.queued_on().is_some(), "the re-arm left its queue");
+        // Cancelled in between: the same.
+        let stale = take_as_tick(&timer).expect("armed: queued");
+        timer.cancel();
+        deliver(stale);
+        assert_eq!(
+            timer.signals(),
+            0,
+            "a fire after cancel asserted the signal"
+        );
+        assert_eq!(timer.queued_on(), None);
+        // The fire of the current arming asserts it (what the tick does at the deadline), and
+        // it stays asserted.
+        timer.set(time::nanos_since_boot() + SECOND);
+        let current = take_as_tick(&timer).expect("armed: queued");
+        deliver(current);
+        assert_eq!(timer.signals(), SIG_SIGNALED);
+        assert_eq!(timer.signals(), SIG_SIGNALED);
+        // A fire whose timer is gone does nothing.
+        timer.set(time::nanos_since_boot() + SECOND);
+        let orphan = take_as_tick(&timer).expect("armed: queued");
+        drop(timer);
+        deliver(orphan);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    /// The timer the threads of [`rearm_across_cores`] re-arm.
+    static STORM: IrqSpinLock<Option<Arc<Timer>>> = IrqSpinLock::new(None);
+    /// How many times each storm thread sets or cancels it.
+    const STORM_ROUNDS: u64 = 3000;
+
+    /// Sets [`STORM`] to deadlines from just past to 2 ms ahead, or cancels it, over and over,
+    /// pausing now and then so that ticks (and their fires) fall in between.
+    fn storm() {
+        let timer = STORM.lock().clone().expect("a timer");
+        // Each thread starts the pattern at its own step.
+        let me = u64::from(interrupts::without_interrupts(percpu::index));
+        for i in 0..STORM_ROUNDS {
+            match (i + me) % 5 {
+                4 => timer.cancel(),
+                k => timer.set(time::nanos_since_boot() + (k * 500_000).saturating_sub(500_000)),
+            }
+            if i % 64 == 0 {
+                sched::sleep(1_000_000);
+            }
+        }
+        drop(timer);
+        sched::exit(0)
+    }
+
+    ktest!(rearm_across_cores, {
+        let job = job();
+        let timer = Timer::new(&job).expect("room for a timer");
+        *STORM.lock() = Some(timer.clone());
+        FIRED.store(0, Ordering::SeqCst);
+        STALE.store(0, Ordering::SeqCst);
+        // A fire lingers between leaving its queue and taking the timer's lock, so the other
+        // cores' re-arms fall into that window (and the generation must catch them).
+        FIRE_DELAY_NS.store(300_000, Ordering::SeqCst);
+        let ids: Vec<ThreadId> = (0..smp::cores())
+            .map(|cpu| sched::spawn_kernel_on(cpu, storm, "timer-storm").expect("a thread"))
+            .collect();
+        for id in ids {
+            assert_eq!(sched::join_within(id, 120 * SECOND), ExitStatus::Exited(0));
+        }
+        FIRE_DELAY_NS.store(0, Ordering::SeqCst);
+        STORM.lock().take();
+        let (fired, stale) = (FIRED.load(Ordering::SeqCst), STALE.load(Ordering::SeqCst));
+        kinfo!(tag: "timer", "re-arm storm: {fired} fires, {stale} stale fires ignored");
+        // The race this test is for: a re-arm or cancel between a fire's take and its delivery.
+        // (Fires that land are counted only for the log: the check below proves one.)
+        assert!(stale > 0, "no re-arm raced a fire");
+        // Whatever the storm left, a cancel leaves the timer in no queue, and a new deadline
+        // fires once.
+        timer.cancel();
+        let node = timer.node.get();
+        for cpu in 0..smp::cores() {
+            let queue = percpu::get(cpu).expect("a core").timer_queue();
+            assert!(!queue.lock().contains(node), "a cancelled timer is queued");
+        }
+        assert_eq!(timer.signals(), 0);
+        timer.set(time::nanos_since_boot() + 5_000_000);
+        let woke = wait::wait_one(
+            &Waitable::Timer(timer.clone()),
+            SIG_SIGNALED,
+            deadline_after(2 * SECOND),
+        );
+        assert_eq!(woke, Ok(SIG_SIGNALED));
+        assert_eq!(timer.queued_on(), None, "a fired timer is still queued");
+        drop(timer);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(wait_one_through_closed_timer_handle, {
+        // A wait through a handle to a timer ends with `BadHandle` once the handle is closed,
+        // and lets go of the timer.
+        let job = job();
+        let p = process(&job);
+        let timer = Timer::new(&job).expect("room for a timer");
+        let h = p
+            .handles
+            .lock()
+            .insert(Object::Timer(timer.clone()), TIMER_RIGHTS)
+            .expect("room for a handle");
+        let weak = Arc::downgrade(&timer);
+        drop(timer);
+        *CLOSER.lock() = Some((p.clone(), h));
+        let id = sched::spawn_kernel(close_soon, "timer-closer").expect("a thread");
+        let deadline = time::nanos_since_boot() + 10 * SECOND;
+        let result = wait::wait_handle(&p, h, SIG_SIGNALED, Some(deadline));
+        assert_eq!(result, Err(Error::BadHandle));
+        // Woken by the close, not by its deadline (whose check would also see the handle gone).
+        assert!(
+            time::nanos_since_boot() < deadline,
+            "the close did not wake the wait"
+        );
+        assert_eq!(sched::join_within(id, 10 * SECOND), ExitStatus::Exited(0));
+        assert!(weak.upgrade().is_none(), "the wait kept the timer");
+        // Dropped after the lock (a process must not be let go of under one).
+        let closer = CLOSER.lock().take();
+        drop(closer);
+        drop(p);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    /// The handle [`close_soon`] closes, and its process.
+    static CLOSER: IrqSpinLock<Option<(Arc<crate::user::process::Process>, sumi_abi::Handle)>> =
+        IrqSpinLock::new(None);
+
+    /// Closes the handle in [`CLOSER`] after 20 ms.
+    fn close_soon() {
+        sched::sleep(20_000_000);
+        let (p, h) = CLOSER.lock().clone().expect("a handle");
+        p.close_handle(h).expect("the handle is open");
+        drop(p);
+        sched::exit(0)
+    }
+}

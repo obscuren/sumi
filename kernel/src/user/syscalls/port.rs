@@ -1,14 +1,16 @@
-//! Port system calls, and `wait_async`, which turns a signal into a packet in a port.
+//! Port system calls, `wait_async`, which turns a signal into a packet in a port, and the
+//! timer system calls, whose signal a port usually carries.
 
 use alloc::sync::Arc;
 
-use sumi_abi::{Error, Handle, PORT_RIGHTS, Packet, rights};
+use sumi_abi::{Error, Handle, PORT_RIGHTS, Packet, TIMER_RIGHTS, rights};
 
 use super::handle::signals_arg;
 use super::{handle_arg, lookup};
 use crate::object::Object;
 use crate::object::handle::HandleTable;
 use crate::object::port::Port;
+use crate::object::timer::Timer;
 use crate::object::wait;
 use crate::sched;
 use crate::user::usercopy::{copy_from_user, copy_to_user};
@@ -95,4 +97,51 @@ pub(super) fn wait_async(h: u64, signals: u64, port: u64, key: u64) -> Result<u6
     // With no lock held: another thread may have closed `h` or `port` meanwhile.
     drop((object, port));
     result.map(|()| 0)
+}
+
+/// The timer `h` names, if `h` holds `required`.
+fn timer_of(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<Timer>, Error> {
+    lookup(table, h, required, |object| match object {
+        Object::Timer(timer) => Some(timer),
+        _ => None,
+    })
+}
+
+/// `timer_create()`: creates a disarmed timer charged to the caller's job and returns its
+/// handle (with [`TIMER_RIGHTS`]).
+pub(super) fn timer_create() -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let timer = Timer::new(&process.job)?;
+    // The table gets a clone, so a failed insert frees nothing under the lock.
+    let h = process
+        .handles
+        .lock()
+        .insert(Object::Timer(timer.clone()), TIMER_RIGHTS);
+    drop(timer);
+    Ok(u64::from(h?.0))
+}
+
+/// `timer_set(timer, deadline_ns)`: arms the timer for `deadline_ns` (absolute, on the
+/// `clock_get` clock), replacing any deadline it had, and clears its signal; a deadline
+/// already past asserts it at once ([`Timer::set`]). Returns 0.
+pub(super) fn timer_set(timer: u64, deadline_ns: u64) -> Result<u64, Error> {
+    let h = handle_arg(timer)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let timer = timer_of(&process.handles.lock(), h, rights::WRITE)?;
+    // With no lock held: it may notify, and another thread may have closed `timer` meanwhile.
+    timer.set(deadline_ns);
+    drop(timer);
+    Ok(0)
+}
+
+/// `timer_cancel(timer)`: disarms the timer and clears its signal ([`Timer::cancel`]). Returns
+/// 0.
+pub(super) fn timer_cancel(timer: u64) -> Result<u64, Error> {
+    let h = handle_arg(timer)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let timer = timer_of(&process.handles.lock(), h, rights::WRITE)?;
+    timer.cancel();
+    // With no lock held: another thread may have closed `timer` meanwhile.
+    drop(timer);
+    Ok(0)
 }

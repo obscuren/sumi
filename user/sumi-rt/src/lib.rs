@@ -15,8 +15,9 @@ pub use sumi_abi::{
     DEBUG_PROCESS_RIGHTS, Error, Handle, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, MAP_EXEC,
     MAP_WRITE, MAX_GROUPS, MsgInfo, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS,
     PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet, ProcessStatus,
-    SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED,
-    STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS, WAIT_FOREVER, rights,
+    SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE, STATUS_EXITED,
+    STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS, TIMER_RIGHTS,
+    WAIT_FOREVER, rights,
 };
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
@@ -25,8 +26,9 @@ use sumi_abi::{
     SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PORT_CREATE, SYS_PORT_QUEUE,
     SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SET_FS_BASE,
     SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
-    SYS_THREAD_STATUS, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE,
-    SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE,
+    SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE,
+    SYS_YIELD,
 };
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
@@ -413,6 +415,27 @@ pub fn wait_async_raw(h: Handle, signals: u64, port: Handle, key: u64) -> i64 {
         SYS_WAIT_ASYNC,
         [h.0 as u64, signals, port.0 as u64, key, 0, 0],
     )
+}
+
+/// Creates a timer (with [`TIMER_RIGHTS`]), disarmed; returns its handle.
+pub fn timer_create() -> Result<Handle, Error> {
+    handle(syscall6(SYS_TIMER_CREATE, [0; 6]))
+}
+
+/// Arms timer `t` for `deadline_ns` (on the [`clock_get`] clock), replacing any deadline it
+/// had, and clears [`SIG_SIGNALED`]: the timer asserts it at the first tick at or after the
+/// deadline, at once if that has passed, and keeps it until set again or cancelled.
+pub fn timer_set(t: Handle, deadline_ns: u64) -> Result<(), Error> {
+    check(syscall6(
+        SYS_TIMER_SET,
+        [t.0 as u64, deadline_ns, 0, 0, 0, 0],
+    ))
+    .map(|_| ())
+}
+
+/// Disarms timer `t` and clears [`SIG_SIGNALED`].
+pub fn timer_cancel(t: Handle) -> Result<(), Error> {
+    check(syscall6(SYS_TIMER_CANCEL, [t.0 as u64, 0, 0, 0, 0, 0])).map(|_| ())
 }
 
 /// Creates a memory object of `size` bytes (rounded up to 4096), zeroed; returns its handle.

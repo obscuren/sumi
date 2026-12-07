@@ -53,7 +53,7 @@ Closed by phase 5 (branch `phase5`); kept here as a record. Commits are on that 
 - No test pins the paranoid-entry no-swap branch (an NMI from ring 0 with the kernel GS base, `int 2`). The swap branch is tested (`nmi_in_swapgs_window_finds_percpu`); the other is the plain path.
 - `set_priority` now tells the thread's core (883c33d), but no test checks that raising a ready thread, or lowering a running one on another core, reschedules within less than a tick. The tick bounds it anyway.
 - After `set_priority` on a thread popped but not yet running, the core's published `running` level is stale until it runs (at most a tick). No idle core is kicked when the `on_cpu` rule forces `last_cpu` (also within a tick).
-- `TimerQueue::insert` walks from the head, O(n) with interrupts off. Fine at this scale; a walk from the tail would make the common case (a later deadline) O(1).
+- ~~`TimerQueue::insert` walks from the head~~ **Done in phase 6 Task 2 (pre-flight F9):** it walks from the tail, so a later deadline (the common case) is O(1). Left: timer objects (phase 6) let one program queue many deadlines on a core, and a hostile descending order still costs O(n) per insert with interrupts off on that core. A heap or a timer wheel when that matters.
 - `WaiterList::for_each_waiter` is still `pub`; only `object::wait` itself calls it.
 - The AP clock check is one-sided: it warns only if an AP's clock reads behind core 0's start time.
 - `idt::dispatch` takes the global `HANDLERS` `IrqSpinLock` on every interrupt of every core. An atomic per-vector table would avoid the shared line; not measurable under TCG.

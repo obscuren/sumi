@@ -7,6 +7,7 @@ pub mod handle;
 pub mod job;
 pub mod memory;
 pub mod port;
+pub mod timer;
 pub mod wait;
 
 use alloc::sync::Arc;
@@ -25,6 +26,8 @@ pub enum Object {
     Channel(Arc<channel::End>),
     /// A port: a queue of packets, posted by observations (`wait_async`) or queued by hand.
     Port(Arc<port::Port>),
+    /// A timer; it asserts `SIG_SIGNALED` once its deadline has passed.
+    Timer(Arc<timer::Timer>),
     /// A memory object.
     Memory(Arc<memory::MemoryObject>),
     /// A job; `SPAWN` lets the holder start processes in it.

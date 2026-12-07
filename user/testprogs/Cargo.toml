@@ -168,6 +168,12 @@ path = "src/bin/port_rules.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "timer_rules"
+path = "src/bin/timer_rules.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-rt = { path = "../sumi-rt" }

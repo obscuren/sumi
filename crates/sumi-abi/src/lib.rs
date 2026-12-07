@@ -386,6 +386,25 @@ pub const SYS_PORT_QUEUE: u64 = 40;
 /// caller's job has no room. An observation whose port has been destroyed does not count: it
 /// is freed then and there.
 pub const SYS_WAIT_ASYNC: u64 = 41;
+/// `timer_create()`: creates a timer, disarmed, charged to the caller's job, and returns its
+/// handle, with [`TIMER_RIGHTS`]. A timer turns a deadline into a signal: once its deadline
+/// has passed it asserts [`SIG_SIGNALED`] until it is set again or cancelled. So a loop can
+/// wait for several deadlines through one port ([`SYS_WAIT_ASYNC`]). `NoMemory` if the
+/// caller's job or handle table has no room.
+pub const SYS_TIMER_CREATE: u64 = 42;
+/// `timer_set(timer, deadline_ns)`: clears [`SIG_SIGNALED`] and arms the timer, which needs
+/// [`rights::WRITE`], for `deadline_ns` (absolute, on the [`SYS_CLOCK_GET`] clock), replacing
+/// any deadline it had. It fires at the first timer tick (4 ms) at or after the deadline,
+/// asserting [`SIG_SIGNALED`]; a deadline already past (`0` included) asserts it at once.
+/// [`WAIT_FOREVER`] never fires. Returns 0.
+///
+/// Errors: for `timer` `BadHandle`, `WrongType` or `AccessDenied`.
+pub const SYS_TIMER_SET: u64 = 43;
+/// `timer_cancel(timer)`: disarms the timer, which needs [`rights::WRITE`], and clears
+/// [`SIG_SIGNALED`]. Returns 0. A timer that is not armed stays so.
+///
+/// Errors: for `timer` `BadHandle`, `WrongType` or `AccessDenied`.
+pub const SYS_TIMER_CANCEL: u64 = 44;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -430,6 +449,8 @@ pub const THREAD_RIGHTS: u32 = rights::WAIT | rights::MANAGE | rights::DUPLICATE
 /// The rights of a port handle `port_create` returns.
 pub const PORT_RIGHTS: u32 =
     rights::READ | rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a timer handle `timer_create` returns.
+pub const TIMER_RIGHTS: u32 = rights::WAIT | rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
 
 /// The lowest thread priority.
 pub const PRIORITY_MIN: u64 = 0;
@@ -452,6 +473,9 @@ pub const SIG_PEER_CLOSED: u32 = 4;
 /// Signal: a process or a thread has ended (and what it held has been released). Stays
 /// asserted.
 pub const SIG_EXITED: u32 = 8;
+/// Signal: a timer's deadline has passed ([`SYS_TIMER_SET`]). Stays asserted until the timer
+/// is set again or cancelled.
+pub const SIG_SIGNALED: u32 = 16;
 
 /// [`Packet::kind`] of a packet an observation posted ([`SYS_WAIT_ASYNC`]).
 pub const PACKET_SIGNAL: u32 = 1;
@@ -973,6 +997,15 @@ mod tests {
                 SYS_WAIT_ASYNC
             ),
             (38, 39, 40, 41)
+        );
+        assert_eq!(
+            (SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_TIMER_CANCEL),
+            (42, 43, 44)
+        );
+        assert_eq!(SIG_SIGNALED, 16);
+        assert_eq!(
+            TIMER_RIGHTS,
+            rights::WAIT | rights::WRITE | rights::DUPLICATE | rights::TRANSFER
         );
         assert_eq!((PACKET_SIGNAL, PACKET_USER), (1, 2));
         assert_eq!(

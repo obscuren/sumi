@@ -8,7 +8,9 @@
 //! inbound queue holds a message, `SIG_WRITABLE` while its peer is open with room in its
 //! queue, and `SIG_PEER_CLOSED` once its peer is closed. A process asserts `SIG_EXITED` once
 //! it has ended and released what it held, and a thread once it has ended and been reaped
-//! ([`ExitSignal`]). A port asserts `SIG_READABLE` while it holds a packet (`port`).
+//! ([`ExitSignal`]). A port asserts `SIG_READABLE` while it holds a packet (`port`), and a
+//! timer `SIG_SIGNALED` once its deadline has passed, until it is set again or cancelled
+//! (`timer`).
 //!
 //! # Waiting without lost wakeups
 //!
@@ -41,8 +43,8 @@
 //! ([`wake_waiters_of`]): a wait through that handle ends with `BadHandle`, and the object
 //! closes when its last holder lets go, whoever else is waiting on it. A wait on a port
 //! through a handle (`port_wait`) checks its handle the same way (ruling S16); it holds the
-//! port itself, which a close ends at once. (The kernel's own waits, [`wait_one`], hold the
-//! object they wait on.)
+//! port itself, which a close ends at once. A wait on a timer holds the timer the same way.
+//! (The kernel's own waits, [`wait_one`], hold the object they wait on.)
 //!
 //! # Observations
 //!
@@ -53,7 +55,7 @@
 //! cancelled. Its packet is part of it, allocated and charged ([`OBSERVER_BYTES`], to the
 //! caller's job) by `wait_async`, so posting links it into the port's queue and never
 //! allocates or fails: it runs wherever `wake_all` runs, interrupt handlers and the timer tick
-//! included.
+//! included. (A timer's fire posts from the tick: see `timer`'s "Firing from the tick".)
 //!
 //! The rules of observations are the rules wait-set entries had (rulings R15 and R17), which
 //! they replace:
@@ -100,28 +102,41 @@
 //! lock and drops it after (in batches of [`NOTIFY_BATCH`]). And so that it does not run under
 //! any other spinning lock either, `notify` is never called with one held, in thread context:
 //! a change made under a handle table's lock (a channel write or read) returns a [`Notify`]
-//! that its caller fires once it has released every lock, and every other caller
-//! ([`ObserverList::notify_unlocked`]) asserts that interrupts are on. A late notify is safe:
-//! "link, then check" holds whenever it runs. A cancel that takes a packet back moves the port
-//! it upgraded into the observation it frees, and its caller frees those ([`Freed`]) once it
-//! holds no spinning lock. `notify` never upgrades anything else: an observation names its
-//! owner by pid, so posting never touches a process, whose teardown needs interrupts on.
+//! that its caller fires once it has released every lock, and every other caller in thread
+//! context ([`ObserverList::notify_unlocked`]) asserts that interrupts are on. A late notify is
+//! safe: "link, then check" holds whenever it runs.
+//!
+//! In interrupt context (the timer tick firing a timer, `timer::fire`) the notify goes through
+//! [`ObserverList::notify_from_interrupt`], which asserts interrupts are *off*: an interrupt
+//! handler holds no spinning lock of the code it interrupted (every lock an interrupt path
+//! takes is an `IrqSpinLock`, which keeps interrupts off while held), and calls it after
+//! releasing its own. What it may drop last there (a port, an observation freed with its
+//! charge) takes only `IrqSpinLock`s and the heap to tear down, which is safe in interrupt
+//! context (pre-flight F4); posting never touches a process, whose teardown is not.
+//!
+//! A cancel that takes a packet back moves the port it upgraded into the observation it frees,
+//! and its caller frees those ([`Freed`]) once it holds no spinning lock. `notify` never
+//! upgrades anything else: an observation names its owner by pid, so posting never touches a
+//! process, whose teardown needs interrupts on.
 //!
 //! # Locks
 //!
-//! Outermost first: a process's handle table, then an observer list, then a port's queue, then
-//! waiter lists (futex buckets among them), then a core's timer queue, a thread's own lock and
-//! a core's run queue (`sched`). A port's lock also nests a taker's thread lock and a run
-//! queue's (`port`'s "Oldest waiter first"). No handle table or channel owner lock
+//! Outermost first (pre-flight F47): a process's handle table, then an observer list, then a
+//! port's queue, then waiter lists (futex buckets among them), then a core's timer queue, a
+//! thread's own lock and a core's run queue (`sched`). One side chain here: a timer's own lock
+//! comes before a core's timer queue (`timer`), and is never held while a waiter list, an
+//! observer list or a port's queue is taken. A port's lock also nests a taker's thread lock and
+//! a run queue's (`port`'s "Oldest waiter first"). No handle table or channel owner lock
 //! (`channel`'s `OWNER_LOCK`) is held while notifying: a channel write or read defers its
-//! notify past them ([`Notify`]). An object's own state
-//! lock (a channel's core, an exit status) is never held while an observer list, a port's queue
-//! or a waiter list is taken: `wake_all` and `notify` are called after it is released. A
-//! process's list of threads nests the handle table only to insert a thread's handle; no
-//! cancel runs under it. Cancels run under the handle table they take the handle out of
-//! (closing, moving, spawning) or, at a process's end, under its table's lock after the table
-//! was emptied. No last reference to a process, channel end, memory object, thread or port is
-//! dropped under any of these locks (see "Dropping what a post upgraded").
+//! notify past them ([`Notify`]). An object's own state lock (a channel's core, an exit status)
+//! is never held while an observer list, a port's queue or a waiter list is taken: `wake_all`
+//! and `notify` are called after it is released. A process's list of threads nests the handle
+//! table only to insert a thread's handle; no cancel runs under it. Cancels run under the
+//! handle table they take the handle out of (closing, moving, spawning) or, at a process's
+//! end, under its table's lock after the table was emptied. No last reference to a process,
+//! channel end, memory object, thread or port is dropped under any of these locks (see
+//! "Dropping what a post upgraded"); nor to a timer, whose teardown takes a timer queue's
+//! lock.
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -137,6 +152,7 @@ use super::Object;
 use super::channel::{End, EndWatch};
 use super::job::{Charge, ChargeKind, Job};
 use super::port::{PORT_BYTES, PacketLink, Port};
+use super::timer::Timer;
 use crate::sched::{self, ExitStatus, Thread, Wake};
 use crate::sync::{IrqSpinGuard, IrqSpinLock};
 use crate::time;
@@ -400,19 +416,21 @@ pub enum Waitable {
     Process(Arc<Process>),
     Thread(Arc<Thread>),
     Port(Arc<Port>),
+    Timer(Arc<Timer>),
 }
 
 /// An object with signals as a waiter through a handle ([`wait_handle`]) holds it while it
 /// waits: its signals and waiter list, without keeping the object itself alive or open. (A
 /// process or a thread is held, since its waiter list is part of it: holding it keeps only its
 /// status alive, since everything it uses is released when it ends, and closing a handle to
-/// one closes nothing. A port is held too: a close of the handle ends the wait at once, which
-/// lets go of it.)
+/// one closes nothing. A port or a timer is held too: a close of the handle ends the wait at
+/// once, which lets go of it.)
 pub enum Watch {
     Channel(EndWatch),
     Process(Arc<Process>),
     Thread(Arc<Thread>),
     Port(Arc<Port>),
+    Timer(Arc<Timer>),
 }
 
 impl Watch {
@@ -423,6 +441,7 @@ impl Watch {
             Watch::Process(process) => Some(process.signals()),
             Watch::Thread(thread) => Some(thread.exit_signal().signals()),
             Watch::Port(port) => Some(port.signals()),
+            Watch::Timer(timer) => Some(timer.signals()),
         }
     }
 
@@ -433,6 +452,7 @@ impl Watch {
             Watch::Process(process) => process.waiters(),
             Watch::Thread(thread) => thread.exit_signal().waiters(),
             Watch::Port(port) => port.waiters(),
+            Watch::Timer(timer) => timer.waiters(),
         }
     }
 }
@@ -446,6 +466,7 @@ impl Waitable {
             Object::Process(process) => Some(Waitable::Process(process)),
             Object::Thread(thread) => Some(Waitable::Thread(thread)),
             Object::Port(port) => Some(Waitable::Port(port)),
+            Object::Timer(timer) => Some(Waitable::Timer(timer)),
             Object::DebugLog
             | Object::Memory(_)
             | Object::Job(_)
@@ -461,6 +482,7 @@ impl Waitable {
             Waitable::Process(process) => process.signals(),
             Waitable::Thread(thread) => thread.exit_signal().signals(),
             Waitable::Port(port) => port.signals(),
+            Waitable::Timer(timer) => timer.signals(),
         }
     }
 
@@ -471,6 +493,7 @@ impl Waitable {
             Waitable::Process(process) => process.waiters(),
             Waitable::Thread(thread) => thread.exit_signal().waiters(),
             Waitable::Port(port) => port.waiters(),
+            Waitable::Timer(timer) => timer.waiters(),
         }
     }
 
@@ -481,6 +504,7 @@ impl Waitable {
             Waitable::Process(process) => Watch::Process(process.clone()),
             Waitable::Thread(thread) => Watch::Thread(thread.clone()),
             Waitable::Port(port) => Watch::Port(port.clone()),
+            Waitable::Timer(timer) => Watch::Timer(timer.clone()),
         }
     }
 }
@@ -533,6 +557,7 @@ pub fn wake_waiters_of(object: &Object) {
         Object::Process(process) => process.waiters().wake_all(),
         Object::Thread(thread) => thread.exit_signal().waiters().wake_all(),
         Object::Port(port) => port.wake_all(),
+        Object::Timer(timer) => timer.waiters().wake_all(),
         Object::DebugLog
         | Object::Memory(_)
         | Object::Job(_)
@@ -575,14 +600,15 @@ pub fn wait_handle(
     }
 }
 
-/// The observer list of `object`, if it can be observed: a channel end, a process or a thread.
-/// `None` for everything else, a port included (a port posting into a port would need rules
-/// against cycles, and nothing needs it).
+/// The observer list of `object`, if it can be observed: a channel end, a process, a thread or
+/// a timer. `None` for everything else, a port included (a port posting into a port would need
+/// rules against cycles, and nothing needs it).
 pub fn observers_of(object: &Object) -> Option<&Arc<ObserverList>> {
     match object {
         Object::Channel(end) => Some(end.observers()),
         Object::Process(process) => Some(process.observers()),
         Object::Thread(thread) => Some(thread.exit_signal().observers()),
+        Object::Timer(timer) => Some(timer.observers()),
         Object::Port(_)
         | Object::DebugLog
         | Object::Memory(_)
@@ -599,6 +625,7 @@ fn signals_of(object: &Object) -> u32 {
         Object::Process(process) => process.signals(),
         Object::Thread(thread) => thread.exit_signal().signals(),
         Object::Port(port) => port.signals(),
+        Object::Timer(timer) => timer.signals(),
         Object::DebugLog
         | Object::Memory(_)
         | Object::Job(_)
@@ -840,14 +867,28 @@ impl ObserverList {
         self.notify(asserted);
     }
 
+    /// [`notify`](ObserverList::notify) from an interrupt handler or the timer tick (asserted:
+    /// interrupts are off), after it has released every lock of its own. It holds no spinning
+    /// lock then: the code it interrupted holds none on this core, since every lock an
+    /// interrupt path takes is an `IrqSpinLock`. What it drops last (a port it upgraded, an
+    /// observation it freed) is safe to tear down in interrupt context (see "Dropping what a
+    /// post upgraded").
+    pub fn notify_from_interrupt(&self, asserted: u32) {
+        assert!(
+            !interrupts::are_enabled(),
+            "wait: an interrupt-context notify with interrupts on"
+        );
+        self.notify(asserted);
+    }
+
     /// Posts every armed observation that asks for any of `asserted` (the signals the object
     /// asserts now): marks it posted and links its packet into its port, or frees it if its
     /// port is gone. Called wherever the object's `wake_all` is, after its own lock is
-    /// released and never under another spinning lock in thread context (use
-    /// [`notify_unlocked`](ObserverList::notify_unlocked) or a [`Notify`] there); interrupt
-    /// handlers and the timer tick may call it: it never allocates, blocks or fails, and takes
-    /// only spinning locks.
-    pub fn notify(&self, asserted: u32) {
+    /// released and never under another spinning lock: in thread context through
+    /// [`notify_unlocked`](ObserverList::notify_unlocked) or a [`Notify`], in interrupt
+    /// context through [`notify_from_interrupt`](ObserverList::notify_from_interrupt). It never
+    /// allocates, blocks or fails, and takes only spinning locks.
+    fn notify(&self, asserted: u32) {
         if asserted == 0 {
             return;
         }

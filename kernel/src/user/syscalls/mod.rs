@@ -17,15 +17,18 @@ use sumi_abi::{
     SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PORT_CREATE, SYS_PORT_QUEUE,
     SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SET_FS_BASE,
     SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
-    SYS_THREAD_STATUS, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE,
-    SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD, rights,
+    SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE,
+    SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE,
+    SYS_YIELD, rights,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
 use self::handle::{handle_close, handle_duplicate, wait_one};
 use self::job::{job_create, job_kill, job_list, job_open_process};
 use self::memory::{vmo_create, vmo_map, vmo_read, vmo_unmap, vmo_write};
-use self::port::{port_create, port_queue, port_wait, wait_async};
+use self::port::{
+    port_create, port_queue, port_wait, timer_cancel, timer_create, timer_set, wait_async,
+};
 use self::process::{
     debug_open_process, process_kill, process_read_memory, process_status, set_fs_base, spawn,
 };
@@ -81,6 +84,9 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_PORT_WAIT => port_wait(args[0], args[1], args[2]),
         SYS_PORT_QUEUE => port_queue(args[0], args[1]),
         SYS_WAIT_ASYNC => wait_async(args[0], args[1], args[2], args[3]),
+        SYS_TIMER_CREATE => timer_create(),
+        SYS_TIMER_SET => timer_set(args[0], args[1]),
+        SYS_TIMER_CANCEL => timer_cancel(args[0]),
         SYS_THREAD_CREATE => thread_create(args[0], args[1], args[2]),
         SYS_THREAD_EXIT => sched::exit(args[0] as i64),
         SYS_THREAD_SELF => thread_self(),
@@ -222,7 +228,8 @@ mod tests {
             assert_eq!(dispatch(nr, [1, 0, 0, 0, 0, 0]), Error::BadSyscall as i64);
         }
         // A kernel thread has no process, so no handles: every handle is bad, and
-        // `port_create`, `thread_create` and `thread_self` have no table to put one in.
+        // `port_create`, `timer_create`, `thread_create` and `thread_self` have no table to put
+        // one in.
         // (The argument checks behind a valid handle are covered by the user-mode tests.)
         for nr in [
             SYS_DEBUG_WRITE,
@@ -235,6 +242,9 @@ mod tests {
             SYS_PORT_WAIT,
             SYS_PORT_QUEUE,
             SYS_WAIT_ASYNC,
+            SYS_TIMER_CREATE,
+            SYS_TIMER_SET,
+            SYS_TIMER_CANCEL,
             SYS_VMO_CREATE,
             SYS_VMO_WRITE,
             SYS_VMO_READ,
