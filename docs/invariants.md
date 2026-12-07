@@ -2,7 +2,9 @@
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of:** commit `72d1c96` on `phase6`, 2026-12-07: phase 6 complete (tasks 1–14, the final review's fix wave), with `main` merged in (the kernel panic-path fixes and the vendored brush). Line numbers drift; the function name is the stable anchor.
+**As of:** commit `4fc3cc6` on `hardening`, 2026-12-07: the hardening round before phase 7 (tasks 1–8b: 64-bit handle values, deferred interrupt work with hard limits and a timer heap, job reserves and apps, driver restart as a capability, and the remaining user-sized walks with interrupts off bounded), on top of phase 6 complete (`72d1c96`). Line numbers drift; the function name is the stable anchor.
+
+**Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
 **Status words**
 
@@ -20,12 +22,14 @@ The rules that must always hold for Sumi to be correct and safe, in one place. E
 ## Words used below
 
 - **Handle**: a number a process uses to name a kernel object, valid only in that process's own handle table. Each handle carries **rights** (READ, WRITE, MAP, EXECUTE, DUPLICATE, TRANSFER, WAIT, INSPECT, MANAGE, SPAWN, HARDWARE, APP…). Without a handle a process cannot name an object at all.
-- **Job**: a node in a tree of resource containers. Every process is in exactly one job; a job's limits and counters cover everything below it. The **root job** is the top.
+- **Job**: a node in a tree of resource containers. Every process is in exactly one job; a job's limits and counters cover everything below it. The **root job** is the top. A job's limits are **caps** (the most it may use); its **reserves** are below them.
+- **Reserve**: a guaranteed minimum of frames or kernel bytes for a job, beside its cap. It is claimed at the job's parent, and passed up the tree, when the job is made (refused if it does not fit), so nothing outside the job can take it and a charge inside it never fails (J9). A job's **claim** is its own charges plus, for each child, the larger of the child's claim and the child's reserve; *usage* is still what it really uses.
 - **Memory object (VMO)**: a fixed-size set of pages that can be mapped into one or more address spaces. A **physical** memory object names device memory (MMIO) instead of RAM.
 - **Channel**: a pair of connected **ends**. A message is bytes plus handles. The kernel writes a **stamp** (sender pid, app, uid, gid, groups) on every message.
 - **App**: a group of jobs counted as one client by services. A job is made either as a new app (its id is the app's id) or inside its parent's app; the root job is an app. Starting one needs the APP right on the parent job's handle.
 - **Port**: a queue of **packets**. `wait_async` asks for one packet in a port when an object raises a **signal** (readable, peer closed, exited, signaled…). That request is an **observation**.
 - **Level**: a thread priority. User threads use 0–31; the kernel's own threads run at 32.
+- **Deferred-work thread**: one kernel thread per core (`deferred`, at level 32) that does the work interrupts used to: it takes due timers off its core's timer queue, fires them, posts interrupt objects, wakes waiters and drops what that took a reference to, with interrupts on and in bounded batches (S13). The tick and device interrupts only look, mark and wake it.
 - **IrqSpinLock**: a spin lock that keeps interrupts off on its core while held. **Mutex**: the kernel's sleeping lock (used for address spaces).
 - **Hardware authority**: the one kernel object whose HARDWARE right allows creating interrupt, I/O-port, MMIO and DMA objects.
 - **Services** (phase 6): `mizu` = init and root supervisor; `ma` = the namespace service that resolves paths; `bunchin` = a supervisor; `fudebako` = the device manager that starts drivers.
@@ -735,7 +739,7 @@ What the design deliberately does not protect against. Each is a known hole, not
 
 ## Open gaps
 
-Rules that hold today only by convention, or that no test checks, and known ways to break a rule's intent. These are the first candidates for an assert, a test, a fuzzer or a design decision. Items (a)–(c) are on the phase 7 design agenda in docs/superpowers/plans/2026-12-06-sumi-foundations-followups.md ("Phase 7: consoles", "Design agenda").
+Rules that hold today only by convention, or that no test checks, and known ways to break a rule's intent. These are the first candidates for an assert, a test, a fuzzer or a design decision. The four holes of the phase 7 design agenda (handle slots that retire, interrupt-context `notify` cost, caps that were not reservations, a driver restart anyone could ask for) were closed by the hardening round (H3, H8; S13, L7, W2, W7, W8; J9–J11, V5, V6; D6, N10); what that round left open is listed here and in docs/superpowers/plans/2026-12-06-sumi-foundations-followups.md ("Phase 7: consoles").
 
 - S1: no per-core reference across a switch. **Convention.**
 - S7: no lock held across a switch. **Convention.**
@@ -752,6 +756,11 @@ Rules that hold today only by convention, or that no test checks, and known ways
 - N6: `ma` ending stops the system; nothing ends it on purpose to check. **Untested.**
 - N7: `State::check` ("no unpaid mount besides `/boot`") is a `debug_assert!`: it runs in host tests, not in `ma`.
 - N9: `serve::Server`'s stall-and-retry loop: no boot reaches it (follow-ups, "User runtime and protocols").
+- N10: services decide by capability, never by uid or groups. **Convention**, review only.
+- N5, D6: every `/admin/devices` control connection reaches `fudebako` as an open `ma` forwarded on its node connection, so they all count for `ma`'s app: together at most 64, shared by every holder of the path. Harmless while only `tests` and `selftest` have it; to be fixed before the privilege service hands out the path (follow-ups, "Phase 7: consoles").
+- D6: `fudebako`'s decision of what each kind of connection may do is checked only at ring 3, by `selftest`'s `devices_split` and `grant_once`; no host test goes through every request on every kind.
+- V5: `reserves_fit` sums the shipped reserves against hand copies of the root's pools under QEMU's 512 MiB (98 000 frames, 56 MiB), and `MIZU_RESERVE_*` is a margin over a measurement, with no check of `mizu`'s use at run time. It counts exact reserves and exact caps only: a share (`%`) reserve, a share cap and the default 50% cap are not checked against the pools or against each other (the config check refuses only a reserve above a cap of the same form).
+- L7: `preempt`'s interrupts-off work is shown constant in the number of cores by reading only; `interrupts_off_budget` does not measure it.
 - D1: "exactly its device": nothing checks it.
 - D4, D5: the odd-notify refusal and the bring-up order are not tested.
 - **L7 beyond these locks.** L7 counts steps under waiter lists, futex buckets, observer lists, ports, the deferred-work thread and interrupt context, and the handle-table holds of the calls that wake or move handles; no other spinning lock has been audited or measured. Known: a handle table that grows copies its slots (up to `HANDLE_TABLE_MAX`, 4096) and allocates with its lock held, a bounded stretch with interrupts off that is not counted in steps; a channel write's cycle check walks at most 64 owners under `OWNER_LOCK`. Also, a futex wake's whole walk (interrupts on between batches) still grows with every waiter hashed to its bucket, of any process, as in Linux: another program can slow a wake, though not stall a core. The rest of "L7 outside the deferred-work thread" (futex buckets, `Port::wake_all`, cancels and wakes under a sender's table lock) was closed by Task 8b of the hardening round.

@@ -6,7 +6,7 @@ Related documents:
 - Desktop design: `2026-12-06-desktop-design.md`, §9.2, §9.4, §9.7 and §10.
 - Open phase-4 follow-ups: `../plans/2026-12-06-sumi-foundations-followups.md`.
 
-Tags used below: [decided] is the owner's decision; [proposal] is the designer's proposal; [builder] is left to the builder.
+Tags used below: [decided] is the owner's decision; [proposal] is the designer's proposal; [builder] is left to the builder; [as built] records what a later build changed or settled (added after it, with the design and commit it came from).
 
 ## 1. Intent and why
 
@@ -97,12 +97,15 @@ Later phases bring the other objects: interrupt, I/O port range, MMIO region and
   - A spawner receives the new process's handle *with* `INSPECT`, so you can debug what you start.
   - Nothing else grants `INSPECT`. Being root does not grant it.
   - Services that must stay private, such as the keyring, are started by init, which never hands that handle on.
+- [as built: hardening spec §2, 12a003b] **A handle value is 64 bits.** Its low 16 bits hold `slot + 1`, the next 47 the slot's generation, and bit 63 is always clear, so a handle returned by a system call is always a non-negative result and the "negative is an error" rule stays (`Handle(pub u64)`, `SLOT_BITS` 16, `GENERATION_BITS` 47). Value 0 is never valid, and any value with bit 63 set names nothing (`BadHandle`). Everything that carries a handle widened with it: system call arguments and results, message handle arrays (`*const u64`, at most 16), `SpawnArgs`, `SpawnIdentity`'s authority, `channel_create`'s output pair, `sumi-rt`, `sumi-proto` and `sumi-ns`. The table still holds at most 4096 handles; 16 bits leave room to raise that without another ABI change. Freeing a slot bumps its generation, and a slot whose generation runs out is retired for good, but only as a backstop: at a million messages a second, each carrying 16 handles its server closes, a group of 16 slots lasts about 4.5 years. Before, with 19 bits of generation, one client could retire a server's whole table in about 134 M garbage messages.
+- [as built: hardening spec §4.6, 4defd7e] **A new right, `rights::APP`** (bit 12; `rights::ALL` is now bits 0–12), on a job handle allows `job_create` with `JOB_NEW_APP`, which starts a new *app* (below, §3.5). A job made through a handle with `APP` gets a handle with it (`APP_JOB_RIGHTS`), one made through a handle without it gets `JOB_RIGHTS`, so rights still only shrink. Init's `root_job` carries it.
 
 ### 3.4 Channels and the identity stamp [proposal; stamp contents decided]
 
 - **Message.** A message is up to N bytes plus up to M handles [builder: e.g. 64 KiB and 16 handles; desktop §10 item 5 needs several].
 - **Queues.** Each channel end has a bounded queue [builder: size]. Sending to a full queue returns an error, or blocks if the call asks to block. The kernel never allocates without bound because of user actions.
 - **Stamp.** On every message the kernel writes the sender's **process id, user id, primary group and supplementary groups** into a header the sender cannot write [decided, OS design §5.2, desktop §9.7]. The receiver reads it alongside the payload.
+  - [as built: hardening spec §4.6, 4defd7e] The stamp also carries the sender's **app id** (`Stamp { pid: u64, app: u64, uid, gid, ngroups, groups }`, 96 bytes; `MsgInfo` 104). A kernel-sent message carries app 0, as it carries pid 0. Services count their per-client allowances by it, because counted per process they are escapable by starting more processes. `sumi-proto`'s `on_behalf_of` carries the app after the pid. The uid, gid and groups are for the file system's owner/group/mode checks and the coming privilege service only: other services decide by the connection a client holds, never by user or group (hardening spec §5.5; `docs/invariants.md` N10).
 - **Call/reply.** There is a synchronous call path: send a message plus a fresh reply channel end, then block for the reply. Its mechanics are [builder].
 - **Copying.** Payloads are copied through the kernel. Bulk data travels through memory objects.
 
@@ -125,6 +128,10 @@ Later phases bring the other objects: interrupt, I/O port range, MMIO region and
 - **Identity checks on ending a process.** The kernel only checks the job handle. The process service applies the Unix rule on top of that: the same user, or admin, may end a process.
 - **Process ids.** They are 64-bit and never reused during a boot, so a stamped pid and `kill <pid>` can never refer to a different, later process.
 - **Limits used by phase 4 itself.** Default limits live in init's configuration. Phase 4 needs only the mechanism and a test that one job running out of memory leaves its siblings unaffected.
+- [as built: hardening spec §4, 0432fe4, 4defd7e] **Reserves, caps in force, and apps.**
+  - A job may hold a **reserve** of frames and of kernel bytes beside its caps (`JobLimits` is 7 words: `kernel_bytes`, `frames`, `processes`, `threads`, `max_priority`, `reserve_kernel_bytes`, `reserve_frames`). A job's claim is its own charges plus, for each child, the larger of the child's claim and its reserve; a charge passes up only what its job's larger-of rises by, under one global leaf lock, and must keep every claim it reaches within that job's cap. So creating a job whose reserve does not fit is `NoMemory`, a charge inside a reserve never fails, nothing else can take reserved memory, and caps may sum past the machine. The reserve is given back when the job is destroyed.
+  - **`job_info(job, out)`** (`SYS_JOB_INFO`, 60; needs `MANAGE`) reports the caps in force: for each resource the lowest of the job's own cap and every ancestor's, and the job's own reserves.
+  - **Apps.** Every job belongs to an app. `job_create(parent, limits, flags)` with `JOB_NEW_APP` starts a new one (needs `rights::APP` on `parent`), whose id is the new job's id (never reused in a boot); without it the job is in its parent's app; the root job is an app. Supervisors start each child as an app, and the kernel stamps the sender's app on every message (§3.4).
 
 ### 3.6 Identity [proposal]
 

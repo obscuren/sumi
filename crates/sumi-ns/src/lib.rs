@@ -73,7 +73,9 @@ pub const SCOPE_HANDLES_PER_APP: usize = 128;
 /// `admin`, the port and the first `/boot` mount (4), a message's handles while `ma` handles
 /// it (16), a deposit's quota and memory object (2), and `own_pid`'s channel pair at start
 /// (2): 24 of 4096 − 3072 − 128 − 384 = 512, so live handles can never fill the table.
-/// Slots the kernel retires (a generation run out) still can (spec §11.5 as built).
+/// A slot the kernel retires (its 47-bit generation run out) stays out of use, but that is a
+/// backstop of years: about 4.5 years for a group of 16 slots at a million 16-handle garbage
+/// messages a second (hardening spec §2; invariant H3).
 pub const OWN_HANDLES: usize = HANDLE_TABLE - CLIENT_HANDLES - ADMIN_HANDLES - SCOPE_HANDLES;
 const _: () = assert!(OWN_HANDLES >= 4 + sumi_abi::MSG_MAX_HANDLES + 2 + 2);
 /// The largest derived view, in bytes of [`Namespace::view_size`] (16 pages); a larger one is
