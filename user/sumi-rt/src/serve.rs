@@ -4,11 +4,11 @@
 //! A [`Server`] watches its `outgoing` end (the mount connection the namespace service
 //! forwards opens into) and every connection it accepted on one port, one packet at a time,
 //! and hands its [`Handler`] the opens and the requests:
-//! - **Opens** (on `outgoing`, or on an accepted connection): the path is checked
-//!   ([`sumi_proto::path`], no leading `/`), a malformed open is answered `BAD_MESSAGE`, and
-//!   the handler decides. `on_behalf_of` reaches the handler only for opens that arrived on
-//!   `outgoing`, whose other end only the namespace service holds; anywhere else any client
-//!   could have written it.
+//! - **Opens** (on `outgoing`, or on an accepted connection) are admitted by `sumi-ns`'s
+//!   [`Admission`] (host-tested there): the path is checked ([`sumi_proto::path`], no leading
+//!   `/`), a malformed open is answered `BAD_MESSAGE`, and the handler decides.
+//!   `on_behalf_of` reaches the handler only for opens that arrived on `outgoing`, whose other
+//!   end only the namespace service holds; anywhere else any client could have written it.
 //! - **Caps** (spec §10.2): at most [`CONNECTIONS_PER_PID`] connections per client pid (the
 //!   trusted `on_behalf_of` on `outgoing`, the stamp elsewhere); beyond that `NoMemory`.
 //! - **Shedding** (spec §7.4): a connection whose reply write fails (`ShouldWait`: the
@@ -24,10 +24,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
-use sumi_proto::dir::{self, OnOpen, Open};
+use sumi_proto::dir::{self, OnOpen};
 use sumi_proto::header::Header;
-use sumi_proto::{BAD_MESSAGE, OK, Status, from_error, path};
+use sumi_proto::{OK, Status};
 
+pub use sumi_ns::admission::Admission;
 pub use sumi_ns::{CONNECTIONS_PER_PID, PerPid};
 
 use crate::{
@@ -119,7 +120,7 @@ pub struct Server {
     /// `None` once the namespace service has closed it (the mount was replaced or unbound).
     outgoing: Option<Handle>,
     conns: BTreeMap<u64, Conn>,
-    per_pid: PerPid,
+    admission: Admission,
     next: u64,
     buf: Vec<u8>,
 }
@@ -138,7 +139,7 @@ impl Server {
             port,
             outgoing: Some(outgoing),
             conns: BTreeMap::new(),
-            per_pid: PerPid::new(CONNECTIONS_PER_PID),
+            admission: Admission::new(),
             next: KEY_BASE + 1,
             buf: vec![0u8; MSG_MAX_BYTES],
         })
@@ -154,12 +155,15 @@ impl Server {
         self.conns.len()
     }
 
-    /// Serves forever: waits on the port and dispatches every packet (packets of other keys
-    /// are dropped).
-    pub fn run(mut self, handler: &mut impl Handler) -> ! {
+    /// Serves until the port fails: waits on it and dispatches every packet (packets of
+    /// other keys are dropped). A port that fails once (its handle is bad, or the process is
+    /// out of memory) would fail every time, so this returns its error instead of spinning;
+    /// the program logs it and exits.
+    pub fn run(mut self, handler: &mut impl Handler) -> Error {
         loop {
-            if let Ok(packet) = port_wait(self.port, WAIT_FOREVER) {
-                self.dispatch(&packet, handler);
+            match port_wait(self.port, WAIT_FOREVER) {
+                Ok(packet) => self.dispatch(&packet, handler),
+                Err(e) => return e,
             }
         }
     }
@@ -216,7 +220,7 @@ impl Server {
             Some(conn) => {
                 if let Some(c) = self.conns.remove(&conn) {
                     let _ = handle_close(c.end);
-                    self.per_pid.remove(c.pid);
+                    self.admission.closed(c.pid);
                     handler.closed(conn);
                 }
             }
@@ -252,43 +256,26 @@ impl Server {
         handles: &[Handle],
         handler: &mut impl Handler,
     ) {
+        // Nothing to answer on without a server end.
         let Some((&end, extra)) = handles.split_first() else {
             return;
         };
         close_all(extra);
-        let open = match Open::decode(msg) {
-            Ok(open) if extra.is_empty() => open,
-            _ => {
-                let _ = on_open(end, BAD_MESSAGE, 0);
-                return;
-            }
-        };
-        if let Err(status) = path::check(open.path, false) {
-            let _ = on_open(end, status, 0);
-            return;
-        }
-        let on_behalf_of = if from.is_none() {
-            open.on_behalf_of
-        } else {
-            None
-        };
-        let pid = on_behalf_of.as_ref().map_or(info.stamp.pid, |s| s.pid);
-        if !self.per_pid.try_add(pid) {
-            let _ = on_open(end, from_error(Error::NoMemory), 0);
-            return;
-        }
         let conn = self.next;
-        let request = OpenRequest {
-            from,
-            conn,
-            path: open.path,
-            flags: open.flags,
-            on_behalf_of: on_behalf_of.as_ref(),
-        };
-        let kind = match handler.open(&request) {
-            Ok(kind) => kind,
+        let admitted =
+            self.admission
+                .open(msg, handles.len(), from.is_none(), &info.stamp, |open| {
+                    handler.open(&OpenRequest {
+                        from,
+                        conn,
+                        path: open.path,
+                        flags: open.flags,
+                        on_behalf_of: open.on_behalf_of.as_ref(),
+                    })
+                });
+        let (open, kind) = match admitted {
+            Ok(admitted) => admitted,
             Err(status) => {
-                self.per_pid.remove(pid);
                 let _ = on_open(end, status, 0);
                 return;
             }
@@ -296,11 +283,11 @@ impl Server {
         self.next += 1;
         if on_open(end, OK, kind).is_err() {
             // `end` is closed.
-            self.per_pid.remove(pid);
+            self.admission.closed(open.pid);
             handler.closed(conn);
             return;
         }
-        self.conns.insert(conn, Conn { end, pid });
+        self.conns.insert(conn, Conn { end, pid: open.pid });
         if wait_async(end, SIG_READABLE | SIG_PEER_CLOSED, self.port, conn).is_err() {
             self.drop_end(Some(conn), handler);
         }

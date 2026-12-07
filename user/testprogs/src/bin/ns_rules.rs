@@ -20,7 +20,11 @@
 //! 8. `ma_survives_garbage` (Review Focus 4): 200 malformed messages on one connection, each
 //!    answered with its error (or, for an `Open` without a server end, nothing); that
 //!    connection still lists `/`, and `/boot/hello` still opens and answers `Stat`
-//!    (70–89).
+//!    (70–83).
+//! 9. The serving helper's trust gate (review fix round 1), through `ns_bootstub`'s `WHO`:
+//!    `/boot/hello`, forwarded by `ma` into the stub's `outgoing`, was opened for this
+//!    program's pid; an `Open` with a forged `on_behalf_of` written straight to that accepted
+//!    connection is opened for nobody (84–87).
 //!
 //! Bootstrap: `debug_log`, `admin`.
 //!
@@ -42,6 +46,7 @@ use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::{
     BAD_MESSAGE, BAD_PATH, NOT_FOUND, Status, UNAVAILABLE, UNSUPPORTED, from_error, kind,
 };
+use sumi_rt::Stamp;
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, WAIT_FOREVER, bootstrap,
     call, channel_create, channel_read, channel_write, deadline_after, debug_format, handle_close,
@@ -55,6 +60,10 @@ const SECOND: u64 = 1_000 * MS;
 const ANSWER_NS: u64 = 20 * SECOND;
 /// Malformed messages in `ma_survives_garbage`.
 const GARBAGE: usize = 200;
+/// `ns_bootstub`'s test-only request: who was this connection opened for?
+const WHO: u32 = 0x7f01;
+/// A pid no process has, for a forged `on_behalf_of`.
+const FORGED: u64 = 0xF0F0;
 
 /// The debug-log handle.
 static LOG: AtomicU32 = AtomicU32::new(0);
@@ -230,7 +239,7 @@ fn main() -> i64 {
 
 fn run(admin: Handle, me: u64) -> i64 {
     // 1. Listing.
-    let listing = ns::read_dir(admin);
+    let listing = ns::read_dir(admin, deadline());
     check!(10, listing.is_ok(), "read_dir: {listing:?}");
     let names: Vec<String> = listing
         .unwrap_or_default()
@@ -383,7 +392,7 @@ fn run(admin: Handle, me: u64) -> i64 {
     if code != 0 {
         return code;
     }
-    let listing = ns::read_dir(second);
+    let listing = ns::read_dir(second, deadline());
     check!(
         80,
         listing.as_ref().is_ok_and(|l| l.len() == 3),
@@ -419,8 +428,89 @@ fn run(admin: Handle, me: u64) -> i64 {
         }),
         "Stat reply {stat:?}"
     );
-    close(&[hello, second, x2_server, admin]);
+
+    // 9. The serving helper's trust gate.
+    let who = opened_for(hello);
+    check!(
+        84,
+        who == Ok(Some(me)),
+        "/boot/hello opened for {who:?}, me {me}"
+    );
+    let forged = forged_open(hello);
+    check!(85, forged.is_ok(), "forged open: {:?}", forged.err());
+    let Ok(forged) = forged else { return 85 };
+    let who = opened_for(forged);
+    check!(86, who == Ok(None), "forged open opened for {who:?}");
+    // The stub's own bookkeeping: its first connection is unchanged.
+    let who = opened_for(hello);
+    check!(
+        87,
+        who == Ok(Some(me)),
+        "/boot/hello now opened for {who:?}"
+    );
+    close(&[forged, hello, second, x2_server, admin]);
     0
+}
+
+/// Asks `ns_bootstub`, on its connection `conn`, whom the server said `conn` was opened for.
+fn opened_for(conn: Handle) -> Result<Option<u64>, Status> {
+    let mut request = raw(WHO, 0, &[]);
+    let mut reply = [0u8; 64];
+    let info =
+        call(conn, &mut request, &[], &mut reply, &mut [], deadline()).map_err(from_error)?;
+    let bytes = &reply[..(info.bytes as usize).min(reply.len())];
+    let header = Header::decode(bytes)?;
+    if header.status != 0 {
+        return Err(header.status);
+    }
+    match bytes.get(HEADER_LEN..HEADER_LEN + 9) {
+        Some([0, ..]) => Ok(None),
+        Some([1, pid @ ..]) => Ok(Some(u64::from_le_bytes(
+            pid.try_into().map_err(|_| BAD_MESSAGE)?,
+        ))),
+        _ => Err(BAD_MESSAGE),
+    }
+}
+
+/// Writes an `Open("hello")` claiming to be on behalf of [`FORGED`] straight to `conn`, one of
+/// `ns_bootstub`'s accepted connections (not its `outgoing`): the new connection, once
+/// `OnOpen` says it was opened.
+fn forged_open(conn: Handle) -> Result<Handle, Status> {
+    let stamp = Stamp {
+        pid: FORGED,
+        uid: 0,
+        gid: 0,
+        ngroups: 0,
+        groups: [0; sumi_rt::MAX_GROUPS],
+    };
+    let mut msg = vec![0u8; 256];
+    let n = Open {
+        flags: 0,
+        path: "hello",
+        on_behalf_of: Some(stamp),
+    }
+    .encode(&mut msg)?;
+    msg.truncate(n);
+    let (client, end) = channel_create().map_err(from_error)?;
+    if let Err(e) = channel_write(conn, &msg, &[end]) {
+        close(&[client, end]);
+        return Err(from_error(e));
+    }
+    let answer = read(client, deadline()).map_err(from_error).and_then(|m| {
+        close(&m.handles);
+        OnOpen::decode(&m.bytes)
+    });
+    match answer {
+        Ok(OnOpen { status: 0, kind }) if kind == kind::FILE => Ok(client),
+        Ok(OnOpen { status, .. }) => {
+            close(&[client]);
+            Err(if status == 0 { BAD_MESSAGE } else { status })
+        }
+        Err(status) => {
+            close(&[client]);
+            Err(status)
+        }
+    }
 }
 
 /// One malformed message for `ma_survives_garbage`: its bytes, how many fresh channel ends it

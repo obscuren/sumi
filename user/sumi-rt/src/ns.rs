@@ -289,7 +289,10 @@ pub fn bind_scope(conn: Handle, scope: &str) -> Result<Handle, Status> {
 }
 
 /// Every entry of the directory `dir` connects to: `(name, kind)`, in the server's order.
-pub fn read_dir(dir: Handle) -> Result<Vec<(String, u32)>, Status> {
+/// Each page's answer must come by `deadline_ns` (absolute; `WAIT_FOREVER` for none):
+/// `dir` may be any server's directory, not only `ma`'s, so a server that never answers
+/// ends in `TimedOut` rather than a hang.
+pub fn read_dir(dir: Handle, deadline_ns: u64) -> Result<Vec<(String, u32)>, Status> {
     let mut entries = Vec::new();
     let mut cursor = 0;
     let mut reply = vec![0u8; HEADER_LEN + 6 + dir::READ_DIR_MAX];
@@ -303,7 +306,7 @@ pub fn read_dir(dir: Handle) -> Result<Vec<(String, u32)>, Status> {
             &[],
             &mut reply,
             &mut reply_handles,
-            WAIT_FOREVER,
+            deadline_ns,
         )
         .map_err(from_error)?;
         close(&reply_handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);

@@ -27,6 +27,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod admission;
 pub mod server;
 #[cfg(test)]
 mod tests;
@@ -42,8 +43,38 @@ use sumi_proto::{Status, dir, from_error, kind, path};
 /// The most connections a service accepts from one client pid (spec §10.2); also `ma`'s cap
 /// per pid on directory connections and on derived views (spec §11.5).
 pub const CONNECTIONS_PER_PID: usize = 64;
-/// The most client connections `ma` holds in all (spec §11.5).
-pub const MAX_CLIENT_CONNECTIONS: usize = 3072;
+/// The handles a process's table holds (spec §11.5).
+pub const HANDLE_TABLE: usize = 4096;
+/// The most handles `ma` keeps for clients in all (spec §11.5's 3072 "client connections"):
+/// their directory connections, their derived views' connections, and the add mounts those
+/// views hold.
+pub const CLIENT_HANDLES: usize = 3072;
+/// The most of [`CLIENT_HANDLES`] one client pid may hold (a ruled limit, review fix round 1:
+/// 64 views of 14 adds would be 960, so a handful of pids could fill the pool).
+pub const CLIENT_HANDLES_PER_PID: usize = 512;
+/// The most handles `ma` keeps for scope holders (init and whoever it gave a scope; spec
+/// §11.3): their scope connections, the mounts they bind, and the connections and views they
+/// open and derive through a connection with a scope. A pool of their own, so that clients
+/// filling theirs cannot stop init from binding, or a supervisor from rebinding a restarted
+/// service (a ruled limit, review fix round 1).
+pub const SCOPE_HANDLES: usize = 512;
+/// What is left of the table for `ma`'s own handles, which no pool covers: `debug_log`,
+/// `admin`, the port and the first `/boot` mount (4), a message's handles while `ma` handles
+/// it (16), a deposit's quota and memory object (2), and `own_pid`'s channel pair at start
+/// (2): 24 of 512, so the table can never fill.
+pub const OWN_HANDLES: usize = HANDLE_TABLE - CLIENT_HANDLES - SCOPE_HANDLES;
+const _: () = assert!(OWN_HANDLES >= 4 + sumi_abi::MSG_MAX_HANDLES + 2 + 2);
+/// The largest derived view, in bytes of [`Namespace::view_size`] (16 pages); a larger one is
+/// `NoMemory`. Spec §11.5 is silent on it: a ruled limit (review fix round 1), so that one
+/// derive cannot make `ma` allocate much of its heap, which a deposit, charged to the client's
+/// job, does not limit.
+pub const VIEW_SIZE_MAX: usize = 16 * 4096;
+/// The most bytes all derived views paid for from the client pool may hold (a ruled limit,
+/// review fix round 1: `ma`'s job has 8192 frames, spec §11.5).
+pub const CLIENT_VIEW_BYTES: usize = 12 << 20;
+/// The same for views derived by scope holders; with [`CLIENT_VIEW_BYTES`], 16 MiB of `ma`'s
+/// heap for views in all.
+pub const SCOPE_VIEW_BYTES: usize = 4 << 20;
 /// The most `keep` paths of a derive.
 pub const MAX_KEEP: usize = dir::MAX_KEEP;
 /// The most `add` paths of a derive.
@@ -111,6 +142,8 @@ pub enum NsError {
     /// More keep or add paths than a derive may carry; `BAD_MESSAGE` (the wire refuses them
     /// too).
     BadMessage,
+    /// A derived view larger than [`VIEW_SIZE_MAX`]; `NoMemory`.
+    NoMemory,
 }
 
 impl NsError {
@@ -123,6 +156,7 @@ impl NsError {
             NsError::AccessDenied => from_error(Error::AccessDenied),
             NsError::Unavailable => sumi_proto::UNAVAILABLE,
             NsError::BadMessage => sumi_proto::BAD_MESSAGE,
+            NsError::NoMemory => from_error(Error::NoMemory),
         }
     }
 }
@@ -638,6 +672,10 @@ impl Namespace {
             targets.push(node);
         }
 
+        let expected = derived_size(&keeps, &adds);
+        if expected > VIEW_SIZE_MAX {
+            return Err(NsError::NoMemory);
+        }
         if keeps.first().is_some_and(|k| k.is_empty()) {
             // `/`: the same root, linked.
             self.retain(from_root);
@@ -679,6 +717,9 @@ impl Namespace {
             let node = self.create(dir, last, kind, &mut size);
             self.mounts.insert(mount, node);
         }
+        // What was measured before is what was made.
+        #[cfg(test)]
+        assert_eq!(size, expected);
         Ok(ViewId(self.views.insert(View { root, size })))
     }
 
@@ -763,6 +804,44 @@ impl Namespace {
     }
 }
 
+/// What [`Namespace::derive`] will add up for a view made of `keeps` and `adds` (checked:
+/// no path lies inside another, and only a `/` keep is empty), before it makes anything: the
+/// view, its root, a directory per distinct component above a path's last, and a node per add
+/// (kept nodes are linked, so only their names count). At most 78 paths, sorted once.
+fn derived_size(keeps: &[Vec<&str>], adds: &[Vec<&str>]) -> usize {
+    if keeps.first().is_some_and(|k| k.is_empty()) {
+        return VIEW_BYTES;
+    }
+    let mut paths: Vec<(&[&str], bool)> = keeps
+        .iter()
+        .map(|k| (k.as_slice(), false))
+        .chain(adds.iter().map(|a| (a.as_slice(), true)))
+        .collect();
+    paths.sort_unstable();
+    let mut size = VIEW_BYTES + NODE_BYTES;
+    let mut previous: &[&str] = &[];
+    for (comps, add) in paths {
+        let Some((last, above)) = comps.split_last() else {
+            continue;
+        };
+        // In sorted order, the directories a path shares with any earlier one are those it
+        // shares with the one just before (no path lies inside another, so they are the
+        // components the two have in common).
+        let shared = above
+            .iter()
+            .zip(previous)
+            .take_while(|(a, b)| a == b)
+            .count();
+        size += above[shared..]
+            .iter()
+            .map(|name| NODE_BYTES + name.len())
+            .sum::<usize>();
+        size += last.len() + if add { NODE_BYTES } else { 0 };
+        previous = above;
+    }
+    size
+}
+
 /// What a walk that reached a mount returns: the mount and the components after it, or
 /// `Unavailable` if it is dead.
 fn mount_rest(mount: Option<MountId>, rest: &[&str]) -> Result<Resolved, NsError> {
@@ -792,17 +871,30 @@ impl PerPid {
 
     /// Counts one more for `pid`, unless it is at the cap (`false`).
     pub fn try_add(&mut self, pid: u64) -> bool {
-        if self.count(pid) >= self.cap {
+        self.try_add_n(pid, 1)
+    }
+
+    /// Counts `n` more for `pid`, unless that passes the cap (`false`, nothing counted).
+    pub fn try_add_n(&mut self, pid: u64, n: usize) -> bool {
+        if n == 0 {
+            return true;
+        }
+        if n > self.cap - self.count(pid).min(self.cap) {
             return false;
         }
-        *self.counts.entry(pid).or_insert(0) += 1;
+        *self.counts.entry(pid).or_insert(0) += n;
         true
     }
 
     /// Counts one less for `pid` (nothing if it has none).
     pub fn remove(&mut self, pid: u64) {
+        self.remove_n(pid, 1);
+    }
+
+    /// Counts `n` less for `pid` (down to none).
+    pub fn remove_n(&mut self, pid: u64, n: usize) {
         if let Some(count) = self.counts.get_mut(&pid) {
-            *count -= 1;
+            *count = count.saturating_sub(n);
             if *count == 0 {
                 self.counts.remove(&pid);
             }

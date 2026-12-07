@@ -7,11 +7,18 @@
 //! `/boot`); `admin`, the server end of init's system-view connection (scope `/`).
 //!
 //! - **Connections** are watched under their [`ConnId`]: one message is read per packet, then
-//!   the connection is watched again, so a busy client cannot starve the others. A reply
-//!   whose write fails sheds the connection (spec §7.4).
+//!   the connection is watched again, so a busy client cannot starve the others.
 //! - **Mounts** are watched under their [`MountId`] with [`MOUNT_KEY`] set: whatever a server
 //!   writes into its mount connection is read and discarded, its handles closed; its
 //!   `PEER_CLOSED` makes the mount dead.
+//! - **Failures** of a read, a reply or a watch go by [`State::on_failure`] and
+//!   [`mount_failure`] (review fix round 1). A connection or mount whose other side is gone is
+//!   closed; a client whose reply cannot be written is shed (spec §7.4), but init's admin
+//!   connection and scope holders' never are (their reply is lost, and logged). Anything else
+//!   is `ma`'s own trouble (a read that cannot take its handles, a watch out of memory): it is
+//!   logged and the connection or mount **stalls**: its message stays queued, nothing watches
+//!   it, and it is watched again once `ma` has let go of something (closed a handle, freed a
+//!   deposit), so a stall never spins.
 //! - **Deposits** (spec §7.2) are charged memory objects mapped read-only with
 //!   `vm::map_anywhere`, their handles (and the quota) closed; `vm::unmap` frees one when its
 //!   view goes.
@@ -23,18 +30,18 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
-use sumi_ns::server::{DepositId, Deposits, Effect, State};
+use sumi_ns::server::{DepositId, Deposits, Effect, Next, Op, State, mount_failure};
 use sumi_ns::{ConnId, MountId};
 use sumi_proto::{OK, Status, UNAVAILABLE, from_error};
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, bootstrap, channel_read,
-    channel_write, debug_write, handle_close, own_pid, port_create, port_wait, serve, vm,
-    vmo_create_charged, wait_async,
+    channel_write, debug_format, debug_write, handle_close, own_pid, port_create, port_wait, serve,
+    vm, vmo_create_charged, wait_async,
 };
 
 /// Set in the port key of a mount; a connection's key is its id alone (ids are counters far
@@ -46,6 +53,7 @@ const PAGE: u64 = 4096;
 
 /// The deposits `ma` holds: their mappings.
 struct Charged {
+    log: Handle,
     next: u64,
     held: BTreeMap<DepositId, (u64, u64)>,
 }
@@ -74,22 +82,116 @@ impl Deposits for Charged {
 
 impl Charged {
     fn free(&mut self, id: DepositId) {
-        if let Some((addr, size)) = self.held.remove(&id) {
-            let _ = vm::unmap(addr, size);
+        if let Some((addr, size)) = self.held.remove(&id)
+            && let Err(e) = vm::unmap(addr, size)
+        {
+            // The mapping stays (its memory is the client's job's, until `ma` ends).
+            let _ = debug_format(
+                self.log,
+                format_args!(
+                    "deposit {}: unmap {addr:#x}+{size:#x} failed: {e:?}",
+                    id.raw()
+                ),
+            );
         }
     }
 }
 
 struct Ma {
+    log: Handle,
     state: State,
     port: Handle,
     conns: BTreeMap<ConnId, Handle>,
     mounts: BTreeMap<MountId, Handle>,
     deposits: Charged,
+    /// The port keys of stalled connections and mounts (see the module docs).
+    stalled: BTreeSet<u64>,
+    /// Whether `ma` let go of something since stalled ones were last watched again.
+    released: bool,
     buf: Vec<u8>,
 }
 
+/// The port key of `mount`.
+fn mount_key(mount: MountId) -> u64 {
+    mount.raw() | MOUNT_KEY
+}
+
 impl Ma {
+    fn log(&self, args: core::fmt::Arguments) {
+        let _ = debug_format(self.log, args);
+    }
+
+    /// `op` on connection `conn` failed with `error`: what the state says that means.
+    fn conn_failed(&mut self, conn: ConnId, op: Op, error: Error) -> Vec<Effect> {
+        match self.state.on_failure(conn, op, error) {
+            Next::Shed => self.shed(conn),
+            Next::Carry => {
+                if op == Op::Write {
+                    self.log(format_args!(
+                        "reply to connection {} lost: {error:?}",
+                        conn.raw()
+                    ));
+                }
+                Vec::new()
+            }
+            Next::Stall => {
+                self.log(format_args!(
+                    "connection {} stalls: {op:?} {error:?}",
+                    conn.raw()
+                ));
+                self.stalled.insert(conn.raw());
+                Vec::new()
+            }
+        }
+    }
+
+    /// `op` on the channel of `mount` failed with `error`.
+    fn mount_failed(&mut self, mount: MountId, op: Op, error: Error) -> Vec<Effect> {
+        match mount_failure(op, error) {
+            Next::Shed => self.mount_gone(mount),
+            Next::Carry => Vec::new(),
+            Next::Stall => {
+                self.log(format_args!(
+                    "mount {} stalls: {op:?} {error:?}",
+                    mount.raw()
+                ));
+                self.stalled.insert(mount_key(mount));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Watches stalled connections and mounts again, if `ma` let go of something since they
+    /// stalled (one that fails again stalls again, without letting go of anything).
+    fn retry(&mut self) {
+        if !self.released || self.stalled.is_empty() {
+            return;
+        }
+        self.released = false;
+        for key in core::mem::take(&mut self.stalled) {
+            let effects = if key & MOUNT_KEY != 0 {
+                let mount = MountId::new(key & !MOUNT_KEY);
+                match self.mounts.get(&mount) {
+                    Some(&h) => match wait_async(h, WATCH, self.port, key) {
+                        Ok(()) => Vec::new(),
+                        Err(e) => self.mount_failed(mount, Op::Watch, e),
+                    },
+                    None => Vec::new(),
+                }
+            } else {
+                let conn = ConnId::new(key);
+                match self.conns.get(&conn) {
+                    Some(&end) => match wait_async(end, WATCH, self.port, key) {
+                        Ok(()) => Vec::new(),
+                        Err(e) => self.conn_failed(conn, Op::Watch, e),
+                    },
+                    None => Vec::new(),
+                }
+            };
+            self.apply(effects);
+        }
+    }
+
     /// Applies `effects` in order, and those that their failures cause.
     fn apply(&mut self, effects: Vec<Effect>) {
         let mut queue: VecDeque<Effect> = effects.into();
@@ -99,9 +201,9 @@ impl Ma {
             match effect {
                 Effect::Send { conn, bytes } => {
                     if let Some(&end) = self.conns.get(&conn)
-                        && channel_write(end, &bytes, &[]).is_err()
+                        && let Err(e) = channel_write(end, &bytes, &[])
                     {
-                        queue.extend(self.shed(conn));
+                        queue.extend(self.conn_failed(conn, Op::Write, e));
                     }
                 }
                 Effect::OnOpen { end, status, kind } => {
@@ -111,13 +213,14 @@ impl Ma {
                     if let Some(kind) = kind
                         && serve::on_open(end, OK, kind).is_err()
                     {
-                        // `end` is closed.
+                        // `end` is closed: the connection never was.
+                        self.released = true;
                         queue.extend(self.state.conn_closed(conn));
                         continue;
                     }
                     self.conns.insert(conn, end);
-                    if wait_async(end, WATCH, self.port, conn.raw()).is_err() {
-                        queue.extend(self.shed(conn));
+                    if let Err(e) = wait_async(end, WATCH, self.port, conn.raw()) {
+                        queue.extend(self.conn_failed(conn, Op::Watch, e));
                     }
                 }
                 Effect::Forward { mount, bytes, end } => {
@@ -126,24 +229,30 @@ impl Ma {
                         .get(&mount)
                         .is_some_and(|&h| channel_write(h, &bytes, &[end]).is_ok());
                     if !sent {
+                        self.released = true;
                         let _ = serve::on_open(end, UNAVAILABLE, 0);
                     }
                 }
                 Effect::Mount { mount, node } => {
                     self.mounts.insert(mount, node);
-                    if wait_async(node, WATCH, self.port, mount.raw() | MOUNT_KEY).is_err() {
-                        queue.extend(self.mount_gone(mount));
+                    if let Err(e) = wait_async(node, WATCH, self.port, mount_key(mount)) {
+                        queue.extend(self.mount_failed(mount, Op::Watch, e));
                     }
                 }
                 Effect::Unmount(mount) => {
                     if let Some(h) = self.mounts.remove(&mount) {
+                        self.released = true;
                         let _ = handle_close(h);
                     }
                 }
                 Effect::Close(h) => {
+                    self.released = true;
                     let _ = handle_close(h);
                 }
-                Effect::FreeDeposit(id) => self.deposits.free(id),
+                Effect::FreeDeposit(id) => {
+                    self.released = true;
+                    self.deposits.free(id);
+                }
             }
         }
     }
@@ -151,16 +260,20 @@ impl Ma {
     /// Closes the connection `conn`; what that does to the state.
     fn shed(&mut self, conn: ConnId) -> Vec<Effect> {
         if let Some(end) = self.conns.remove(&conn) {
+            self.released = true;
             let _ = handle_close(end);
         }
+        self.stalled.remove(&conn.raw());
         self.state.conn_closed(conn)
     }
 
     /// Closes the channel of `mount`, whose server is gone; what that does to the state.
     fn mount_gone(&mut self, mount: MountId) -> Vec<Effect> {
         if let Some(h) = self.mounts.remove(&mount) {
+            self.released = true;
             let _ = handle_close(h);
         }
+        self.stalled.remove(&mount_key(mount));
         self.state.mount_closed(mount)
     }
 
@@ -184,17 +297,19 @@ impl Ma {
                 );
                 self.apply(effects);
             }
-            Err(Error::ShouldWait) => {}
-            // `PeerClosed`: the client is gone (the buffers fit any message).
-            Err(_) => {
-                let effects = self.shed(conn);
-                return self.apply(effects);
+            Err(e) => {
+                let effects = self.conn_failed(conn, Op::Read, e);
+                self.apply(effects);
+                // Shed, or stalled: not watched again now.
+                if !self.conns.contains_key(&conn) || self.stalled.contains(&conn.raw()) {
+                    return;
+                }
             }
         }
         if let Some(&end) = self.conns.get(&conn)
-            && wait_async(end, WATCH, self.port, conn.raw()).is_err()
+            && let Err(e) = wait_async(end, WATCH, self.port, conn.raw())
         {
-            let effects = self.shed(conn);
+            let effects = self.conn_failed(conn, Op::Watch, e);
             self.apply(effects);
         }
     }
@@ -209,19 +324,23 @@ impl Ma {
         match channel_read(h, &mut self.buf, &mut handles, &mut info) {
             Ok(()) => {
                 for &h in &handles[..(info.handles as usize).min(MSG_MAX_HANDLES)] {
+                    self.released = true;
                     let _ = handle_close(h);
                 }
             }
-            Err(Error::ShouldWait) => {}
-            Err(_) => {
-                let effects = self.mount_gone(mount);
-                return self.apply(effects);
+            Err(e) => {
+                let effects = self.mount_failed(mount, Op::Read, e);
+                self.apply(effects);
+                // Dead, or stalled: not watched again now.
+                if !self.mounts.contains_key(&mount) || self.stalled.contains(&mount_key(mount)) {
+                    return;
+                }
             }
         }
         if let Some(&h) = self.mounts.get(&mount)
-            && wait_async(h, WATCH, self.port, mount.raw() | MOUNT_KEY).is_err()
+            && let Err(e) = wait_async(h, WATCH, self.port, mount_key(mount))
         {
-            let effects = self.mount_gone(mount);
+            let effects = self.mount_failed(mount, Op::Watch, e);
             self.apply(effects);
         }
     }
@@ -242,14 +361,18 @@ fn main() -> i64 {
         return 3;
     };
     let mut ma = Ma {
+        log,
         state: State::new(pid),
         port,
         conns: BTreeMap::new(),
         mounts: BTreeMap::new(),
         deposits: Charged {
+            log,
             next: 1,
             held: BTreeMap::new(),
         },
+        stalled: BTreeSet::new(),
+        released: false,
         buf: vec![0u8; MSG_MAX_BYTES],
     };
     let admin_id = ma.state.admin();
@@ -271,5 +394,6 @@ fn main() -> i64 {
         } else {
             ma.connection(ConnId::new(packet.key));
         }
+        ma.retry();
     }
 }
