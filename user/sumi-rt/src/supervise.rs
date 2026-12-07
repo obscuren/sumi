@@ -19,15 +19,17 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::fmt;
 
-use sumi_abi::{APP_JOB_RIGHTS, HARDWARE_AUTHORITY_RIGHTS, JOB_NEW_APP, JOB_RIGHTS};
-use sumi_config::{Grant, Kind, Node};
+use sumi_abi::{APP_JOB_RIGHTS, HARDWARE_AUTHORITY_RIGHTS, JOB_NEW_APP, JOB_RIGHTS, JobLimits};
+use sumi_config::{
+    DEFAULT_CHILD_SHARE, Grant, Kind, Node, SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES,
+};
 use sumi_proto::{Status, dir, from_error};
 use sumi_supervise::{Action, ChildSpec, ChildState, Ended, Policy, Supervisor};
 
 use crate::{
     Error, Handle, KILL_BY_MANAGE, Packet, ProcessStatus, SIG_EXITED, SIG_SIGNALED, STATUS_EXITED,
     STATUS_KILLED, channel_create, channel_write, clock_get, deadline_after, debug_format, file,
-    handle_close, handle_duplicate, job_create, job_kill, job_usage, ns, process_status,
+    handle_close, handle_duplicate, job_create, job_info, job_kill, job_usage, ns, process_status,
     quota_create, rights, spawn, timer_cancel, timer_create, timer_set, wait_async, wait_one,
 };
 
@@ -49,6 +51,14 @@ const LOG_RIGHTS: u32 = rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
 const IDENTITY_RIGHTS: u32 = rights::SPAWN_AS | rights::DUPLICATE | rights::TRANSFER;
 /// What a supervisor keeps of a child's process handle (spec §12.2 step 8).
 const PROCESS_KEPT: u32 = rights::WAIT | rights::MANAGE;
+/// The limits of a child's own leaf job ([`Node::runs_in_leaf`], hardening spec §4.5): no caps
+/// beyond its job's, and a reserve, so the children it starts cannot fill its job's cap from
+/// under it.
+const LEAF_LIMITS: JobLimits = JobLimits {
+    reserve_frames: SELF_RESERVE_FRAMES,
+    reserve_kernel_bytes: SELF_RESERVE_KERNEL_BYTES,
+    ..JobLimits::UNLIMITED
+};
 
 /// What a supervisor starts its children with.
 pub struct Ctx<'a> {
@@ -96,7 +106,8 @@ impl Ctx<'_> {
 pub struct Running {
     /// Its pid.
     pub pid: u64,
-    /// Its job (fresh for each instance).
+    /// Its job (fresh for each instance). A child that runs in a leaf job of its own
+    /// ([`Node::runs_in_leaf`]) runs below this one, which killing this one ends too.
     pub job: Handle,
     /// Its process, with `WAIT | MANAGE` only.
     pub process: Handle,
@@ -217,12 +228,17 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
     result
 }
 
-/// Starts an instance of `node` (spec §12.2): a fresh job below `ctx.job`; a view derived
-/// from `ctx.view` keeping [`Node::view_keeps`], passed as `ns` (only for a child that is an
-/// app of its own, [`Ctx::new_apps`]: one in its supervisor's app gets no `ns`); its `publish` paths bound through `ctx.scope`
-/// before it runs; a bind-scope connection for its `bind`; its grants (every supervisor gets
-/// `job`); a supervisor's `name`; then it is spawned as `node.name` from its program, its
-/// process handle reduced to `WAIT | MANAGE` and its exit watched on `ctx.port` under `key`.
+/// Starts an instance of `node` (spec §12.2): a fresh job below `ctx.job`, its `limits`
+/// resolved against `ctx.job`'s caps in force (a missing frames or kernel-bytes cap is
+/// [`DEFAULT_CHILD_SHARE`] percent of it), and for a supervisor or a `grants = job` node a
+/// reserved leaf job below that one, which its process runs in (hardening spec §4.5); a view
+/// derived from `ctx.view` keeping [`Node::view_keeps`], passed as `ns` (only for a child that
+/// is an app of its own, [`Ctx::new_apps`]: one in its supervisor's app gets no `ns`); its
+/// `publish` paths bound through `ctx.scope` before it runs; a bind-scope connection for its
+/// `bind`; its grants (every supervisor gets `job`, naming its job, not its leaf); a
+/// supervisor's `name`; then it is spawned as `node.name` from its program (into its leaf if
+/// it has one), its process handle reduced to `WAIT | MANAGE` and its exit watched on
+/// `ctx.port` under `key`.
 ///
 /// `extra` are more bootstrap handles from the caller (Task 12's `device`), given away
 /// whatever happens: they go to the child or are closed.
@@ -242,30 +258,42 @@ pub fn start_child(
         handles: Vec::new(),
         names: Vec::new(),
     };
-    let mut job = None;
-    let result = start_steps(ctx, node, &mut boot, &mut job);
-    let failed = |boot: &Bootstrap, job: Option<Handle>, e: StartError| {
+    let mut jobs = Jobs {
+        job: None,
+        leaf: None,
+    };
+    let result = start_steps(ctx, node, &mut boot, &mut jobs);
+    let failed = |boot: &Bootstrap, jobs: Jobs, e: StartError| {
         close(&boot.handles);
         close(&extra.iter().map(|&(_, h)| h).collect::<Vec<_>>());
-        if let Some(job) = job {
-            let _ = job_kill(job);
-            close(&[job]);
-        }
+        jobs.discard();
         Err(e)
     };
-    let (job, elf) = match (result, job) {
+    let (job, elf) = match (result, jobs.job) {
         (Ok(elf), Some(job)) => (job, elf),
-        (Err(e), job) => return failed(&boot, job, e),
+        (Err(e), _) => return failed(&boot, jobs, e),
         (Ok(elf), None) => {
             close(&[elf]);
-            return failed(&boot, None, kernel("job")(Error::Invalid));
+            return failed(&boot, jobs, kernel("job")(Error::Invalid));
         }
     };
     for &(name, h) in extra {
         boot.push(name, h);
     }
-    let spawned = spawn(job, elf, &boot.handles, &boot.names, &node.name, None);
+    // Into its leaf if it has one: the leaf's handle is needed no more (the process holds the
+    // leaf, and `job` names its parent).
+    let spawned = spawn(
+        jobs.leaf.unwrap_or(job),
+        elf,
+        &boot.handles,
+        &boot.names,
+        &node.name,
+        None,
+    );
     close(&[elf]);
+    if let Some(leaf) = jobs.leaf {
+        close(&[leaf]);
+    }
     let (pid, process) = match spawned {
         Ok(spawned) => spawned,
         // On an error every handle stays with us.
@@ -298,19 +326,49 @@ pub fn start_child(
     }
 }
 
-/// Spec §12.2 steps 1–7 (but the spawn): fills `boot` and `job`; returns the ELF.
+/// The jobs [`start_steps`] made for an instance: its job, and its leaf job if it has one.
+struct Jobs {
+    job: Option<Handle>,
+    leaf: Option<Handle>,
+}
+
+impl Jobs {
+    /// A start failed: kills and closes both (killing the job ends the leaf too).
+    fn discard(self) {
+        if let Some(job) = self.job {
+            let _ = job_kill(job);
+            close(&[job]);
+        }
+        if let Some(leaf) = self.leaf {
+            close(&[leaf]);
+        }
+    }
+}
+
+/// Spec §12.2 steps 1–7 (but the spawn): fills `boot` and `jobs`; returns the ELF.
 fn start_steps(
     ctx: &Ctx,
     node: &Node,
     boot: &mut Bootstrap,
-    job: &mut Option<Handle>,
+    jobs: &mut Jobs,
 ) -> Result<Handle, StartError> {
     let log = handle_duplicate(ctx.log, LOG_RIGHTS).map_err(kernel("debug_log"))?;
     boot.push("debug_log", log);
-    // 1. A fresh job: a new app if this supervisor starts apps (see `Ctx::new_apps`).
+    // 1. A fresh job: a new app if this supervisor starts apps (see `Ctx::new_apps`). Shares
+    // and the default cap resolve against this supervisor's caps in force (hardening §4.4,
+    // §4.5), never against "no limit beyond the parent's".
+    let in_force = job_info(ctx.job).map_err(kernel("job"))?;
+    let limits = node
+        .limits
+        .to_job_limits(&in_force, Some(DEFAULT_CHILD_SHARE));
     let flags = if ctx.new_apps { JOB_NEW_APP } else { 0 };
-    let j = job_create(ctx.job, &node.limits.to_job_limits(), flags).map_err(kernel("job"))?;
-    *job = Some(j);
+    let j = job_create(ctx.job, &limits, flags).map_err(kernel("job"))?;
+    jobs.job = Some(j);
+    // 1a. A supervisor's or a `grants = job` node's own leaf job, in its job's app: its
+    // process runs there, on a reserve the children it starts cannot take.
+    if node.runs_in_leaf() {
+        jobs.leaf = Some(job_create(j, &LEAF_LIMITS, 0).map_err(kernel("leaf"))?);
+    }
     // 2. The view: none for a child in its supervisor's app (see `Ctx::new_apps`), which must
     // hold no connection to `ma` that could use up that app's allowances there.
     if ctx.new_apps {
@@ -370,7 +428,8 @@ fn start_steps(
     }
     // 5. Grants. A supervisor's `job` holds `APP` (it starts its children as apps); any
     // other child's only if the config says `app` (hardening §4.6), so it cannot mint apps.
-    if node.kind == Kind::Supervisor || node.grants.contains(&Grant::Job) {
+    // It names the job, not the leaf: the child makes its children's jobs beside its leaf.
+    if node.runs_in_leaf() {
         let rights = if node.kind == Kind::Supervisor || node.grants.contains(&Grant::App) {
             APP_JOB_RIGHTS
         } else {

@@ -14,5 +14,6 @@ bench = false
 sumi-bootfs = { path = "../../crates/sumi-bootfs" }
 sumi-config = { path = "../../crates/sumi-config" }
 sumi-initrd = { path = "../../crates/sumi-initrd" }
+sumi-ns = { path = "../../crates/sumi-ns" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../sumi-rt" }

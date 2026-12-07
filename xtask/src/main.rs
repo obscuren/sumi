@@ -494,6 +494,13 @@ fn normal_boot_check(place: &Place, image: &image::Image) -> Result<(), String> 
 /// mouse through the QEMU monitor (200 ms apart, `qemu::MONITOR_GAP`), and its `input` check
 /// expects exactly that; once it has restarted `i8042` and reads `/dev/kbd0` again, xtask types
 /// `c`.
+///
+/// The attack "one app takes its supervisor down" (hardening spec §4.5): `hog` fills all of
+/// `hogs` but the reserve of the leaf job `bunchin` runs in, so `hogcrash`'s restarts cannot
+/// be spawned (`NoMemory`), and `bunchin` still restarts it, gives up on it, stops `hog` and
+/// escalates (exit 3). The boot fails at once if `hogs` runs out of memory itself (exit 101) or
+/// is killed, or if a start of `hogcrash` fails at a step `bunchin` pays for itself: without
+/// its leaf's reserve that is where it fails (`program: NoMemory`), and it still escalates.
 const SERVICES_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "ma",
@@ -518,6 +525,24 @@ const SERVICES_BOOT: &[qemu::Step] = &[
     qemu::Step::Seen {
         tag: "mizu",
         text: "gave up on crashy",
+    },
+    qemu::Step::Seen {
+        tag: "hog",
+        text: "full at",
+    },
+    // `hog` fills `hogs` within a few milliseconds, and `hogcrash`'s restarts come 500 and
+    // 1000 ms later: they cannot even be spawned, which a failed start counts as a crash.
+    qemu::Step::Seen {
+        tag: "hogs",
+        text: "hogcrash crashed (not started); gave up, escalating",
+    },
+    qemu::Step::Seen {
+        tag: "hogs",
+        text: "stopped hog",
+    },
+    qemu::Step::Seen {
+        tag: "mizu",
+        text: "hogs crashed (exited with 3)",
     },
     I8042_BOUND,
     BLK_BOUND,
@@ -549,9 +574,10 @@ const SERVICES_BOOT: &[qemu::Step] = &[
 ];
 
 /// Lines that fail the services boot at once (besides [`SERVICES_FAIL_ON`]): `selftest`
-/// failing, and `flaky` ending other than by escalating (`bunchin`'s exit codes: 1 a bootstrap
+/// failing, `flaky` ending other than by escalating (`bunchin`'s exit codes: 1 a bootstrap
 /// handle missing, 2 no name, 4 no config, 5 no port or timer, 6 the port failed; 101 a panic
-/// or out of memory; or killed).
+/// or out of memory; or killed), and `hogs` running out of memory or killed, or out of memory
+/// for its own steps of a start.
 const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("selftest", "FAILED"),
     ("mizu", "flaky crashed (exited with 1)"),
@@ -561,6 +587,14 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("mizu", "flaky crashed (exited with 6)"),
     ("mizu", "flaky crashed (exited with 101)"),
     ("mizu", "flaky crashed (killed"),
+    ("mizu", "hogs crashed (exited with 101)"),
+    ("mizu", "hogs crashed (killed"),
+    // The steps of a start that `bunchin` pays for itself (its handle table, its quotas): with
+    // `hog` filling `hogs`, only its leaf's reserve lets them succeed, so a start may fail only
+    // where the child's own job pays (`job`, `spawn`).
+    ("hogs", "cannot start hogcrash: debug_log"),
+    ("hogs", "cannot start hogcrash: derive"),
+    ("hogs", "cannot start hogcrash: program"),
 ];
 
 /// Seconds the services boot may take.

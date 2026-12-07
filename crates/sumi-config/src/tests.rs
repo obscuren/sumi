@@ -132,11 +132,12 @@ fn example_parses_to_the_expected_nodes() {
             bind: Some("/dev".into()),
             publish: vec![(String::new(), "/svc/devices".into())],
             limits: Limits {
-                kernel_bytes: Some(8 << 20),
-                frames: Some(8192),
+                kernel_bytes: Some(Amount::Exact(8 << 20)),
+                frames: Some(Amount::Exact(8192)),
                 processes: Some(16),
                 threads: Some(64),
                 max_priority: Some(24),
+                ..Limits::default()
             },
             ..node(Kind::Service, "fudebako", 2)
         },
@@ -241,8 +242,9 @@ fn children_in_file_order() {
 #[test]
 fn limits_to_job_limits() {
     let config = parse(EXAMPLE).unwrap();
+    let in_force = JobLimits::UNLIMITED;
     assert_eq!(
-        config.nodes[0].limits.to_job_limits(),
+        config.nodes[0].limits.to_job_limits(&in_force, None),
         JobLimits {
             kernel_bytes: 8 << 20,
             frames: 8192,
@@ -253,15 +255,152 @@ fn limits_to_job_limits() {
             reserve_frames: 0,
         }
     );
-    assert_eq!(config.nodes[1].limits.to_job_limits(), JobLimits::UNLIMITED);
+    assert_eq!(
+        config.nodes[1].limits.to_job_limits(&in_force, None),
+        JobLimits::UNLIMITED
+    );
     let config = parse("[service a]\nlimits = kernel_bytes:12K\n").unwrap();
     assert_eq!(
-        config.nodes[0].limits.to_job_limits(),
+        config.nodes[0].limits.to_job_limits(&in_force, None),
         JobLimits {
             kernel_bytes: 12 << 10,
             ..JobLimits::UNLIMITED
         }
     );
+}
+
+#[test]
+fn limits_take_percentages() {
+    let config = parse("[service a]\nlimits = frames:75% kernel_bytes:50%\n").unwrap();
+    let limits = config.nodes[0].limits;
+    assert_eq!(limits.frames, Some(Amount::Percent(75)));
+    assert_eq!(limits.kernel_bytes, Some(Amount::Percent(50)));
+    let config = parse("[service a]\nlimits = frames:100% kernel_bytes:1%\n").unwrap();
+    let limits = config.nodes[0].limits;
+    assert_eq!(limits.frames, Some(Amount::Percent(100)));
+    assert_eq!(limits.kernel_bytes, Some(Amount::Percent(1)));
+    for item in [
+        "frames:0%",
+        "frames:101%",
+        "frames:%",
+        "frames:%%",
+        "frames:50%%",
+        "kernel_bytes:5M%",
+        "kernel_bytes:50%M",
+        "max_priority:50%",
+        "processes:50%",
+        "threads:50%",
+        "frames:18446744073709551616%",
+    ] {
+        fails(parse(&format!("[service a]\n\nlimits = {item}\n")), 3, item);
+    }
+}
+
+#[test]
+fn reserve_items_parse() {
+    let text = "[service a]\nlimits = reserve_frames:512 reserve_kernel_bytes:1M\n";
+    let limits = parse(text).unwrap().nodes[0].limits;
+    assert_eq!(limits.reserve_frames, Some(Amount::Exact(512)));
+    assert_eq!(limits.reserve_kernel_bytes, Some(Amount::Exact(1 << 20)));
+    assert_eq!(limits.frames, None);
+    let text = "[service a]\nlimits = reserve_frames:10% reserve_kernel_bytes:256K\n";
+    let limits = parse(text).unwrap().nodes[0].limits;
+    assert_eq!(limits.reserve_frames, Some(Amount::Percent(10)));
+    assert_eq!(limits.reserve_kernel_bytes, Some(Amount::Exact(256 << 10)));
+    for (item, why) in [
+        ("reserve_frames:8K", "reserve_frames:8K"),
+        ("reserve_frames:0%", "reserve_frames:0%"),
+        ("reserve_kernel_bytes:8G", "reserve_kernel_bytes:8G"),
+        (
+            "reserve_frames:1 reserve_frames:2",
+            "duplicate limits item \"reserve_frames:2\"",
+        ),
+    ] {
+        fails(parse(&format!("[service a]\nlimits = {item}\n")), 2, why);
+    }
+}
+
+#[test]
+fn exact_reserve_above_cap_is_refused() {
+    // services.conf: the error names the `limits` line.
+    for limits in [
+        "frames:100 reserve_frames:101",
+        "kernel_bytes:1M reserve_kernel_bytes:2M",
+        "frames:10% reserve_frames:20%",
+    ] {
+        let text =
+            format!("[service a]\nparent = mizu\nprogram = /boot/bin/a\nlimits = {limits}\n");
+        fails(load(&text), 4, "above");
+    }
+    // drivers.conf too.
+    let text = "[driver d]\nmatch = isa:i8042\nprogram = /boot/bin/d\n\
+                limits = frames:64 reserve_frames:65\n";
+    fails(load_drivers(text), 4, "above");
+    // At the cap, without a cap, or not comparable before the job is made: accepted.
+    for limits in [
+        "frames:100 reserve_frames:100",
+        "reserve_frames:100000 reserve_kernel_bytes:1M",
+        "frames:50% reserve_frames:100",
+        "frames:100 reserve_frames:50%",
+        "kernel_bytes:20% reserve_kernel_bytes:20%",
+    ] {
+        let text =
+            format!("[service a]\nparent = mizu\nprogram = /boot/bin/a\nlimits = {limits}\n");
+        load(&text).unwrap();
+    }
+}
+
+/// Review Focus 5: a `%` resolves against the cap in force (what `job_info` reports, never
+/// `u64::MAX`), a missing cap takes the default share of it, and a missing reserve is 0.
+#[test]
+fn percent_resolves_against_the_cap_in_force() {
+    let in_force = JobLimits {
+        frames: 1000,
+        kernel_bytes: 4 << 20,
+        ..JobLimits::UNLIMITED
+    };
+    let resolve = |limits: &str, share: Option<u8>| {
+        parse(&format!("[service a]\nlimits = {limits}\n"))
+            .unwrap()
+            .nodes[0]
+            .limits
+            .to_job_limits(&in_force, share)
+    };
+    let got = resolve("frames:75% kernel_bytes:50%", None);
+    assert_eq!((got.frames, got.kernel_bytes), (750, 2 << 20));
+    assert_eq!(resolve("frames:100%", None).frames, 1000);
+    assert_eq!(resolve("frames:1%", None).frames, 10);
+    // Floored: 1000 × 33 / 100 = 330, and 4 MiB × 33 / 100 = 1 384 120.32.
+    let got = resolve("frames:33% kernel_bytes:33%", None);
+    assert_eq!((got.frames, got.kernel_bytes), (330, 1_384_120));
+    // Missing: the default share when given, else no limit beyond the parent's.
+    let got = resolve("processes:4", Some(DEFAULT_CHILD_SHARE));
+    assert_eq!((got.frames, got.kernel_bytes), (500, 2 << 20));
+    let got = resolve("processes:4", None);
+    assert_eq!((got.frames, got.kernel_bytes), (u64::MAX, u64::MAX));
+    // An exact cap is taken as it is, whatever the share.
+    assert_eq!(resolve("frames:2000", Some(50)).frames, 2000);
+    // Reserves: a share of the same kind's cap in force, or exact, or 0.
+    let got = resolve("reserve_frames:10% reserve_kernel_bytes:256K", Some(50));
+    assert_eq!(
+        (got.reserve_frames, got.reserve_kernel_bytes),
+        (100, 256 << 10)
+    );
+    let got = resolve("frames:10", Some(50));
+    assert_eq!((got.reserve_frames, got.reserve_kernel_bytes), (0, 0));
+    // The rest are not shares.
+    let got = resolve("processes:4 threads:8 max_priority:16", Some(50));
+    assert_eq!((got.processes, got.threads, got.max_priority), (4, 8, 16));
+    // No overflow at the largest cap in force (in `u128`).
+    let huge = JobLimits::UNLIMITED;
+    let limits = Limits {
+        frames: Some(Amount::Percent(100)),
+        kernel_bytes: Some(Amount::Percent(99)),
+        ..Limits::default()
+    };
+    let got = limits.to_job_limits(&huge, None);
+    assert_eq!(got.frames, u64::MAX);
+    assert_eq!(got.kernel_bytes, (u128::from(u64::MAX) * 99 / 100) as u64);
 }
 
 #[test]
@@ -657,7 +796,13 @@ fn shipped_configs_load() {
             [(String::new(), "/svc/devices".to_string())]
         );
         assert_eq!(fudebako.limits.max_priority, Some(24), "ruling F42");
-        assert_eq!(fudebako.limits.kernel_bytes, Some(8 << 20));
+        assert_eq!(fudebako.limits.kernel_bytes, Some(Amount::Exact(8 << 20)));
+        // Its own leaf's reserve and its drivers' (512 + 64 + 512 frames), with margin.
+        assert_eq!(fudebako.limits.reserve_frames, Some(Amount::Exact(2048)));
+        assert_eq!(
+            fudebako.limits.reserve_kernel_bytes,
+            Some(Amount::Exact(4 << 20))
+        );
     }
     let apps = &normal.nodes[1];
     assert_eq!(apps.limits.max_priority, Some(16), "ruling F42");
@@ -669,7 +814,7 @@ fn shipped_configs_load() {
     assert_eq!(devdemo.ns, ["/dev", "/svc/echo"]);
     assert!(devdemo.publish.is_empty() && devdemo.bind.is_none() && devdemo.grants.is_empty());
     let top: Vec<&str> = test.children_of(ROOT).map(|n| n.name.as_str()).collect();
-    assert_eq!(top, ["fudebako", "crashy", "tests", "flaky"]);
+    assert_eq!(top, ["fudebako", "crashy", "tests", "flaky", "hogs"]);
     for name in &top[1..] {
         let node = test.nodes.iter().find(|n| n.name == *name).unwrap();
         assert_eq!(node.limits.max_priority, Some(16), "{name}: ruling F42");
@@ -688,8 +833,18 @@ fn shipped_configs_load() {
     // `flaky` keeps nothing itself, so its view is the implicit `/boot` alone.
     let flaky = test.nodes.iter().find(|n| n.name == "flaky").unwrap();
     assert_eq!(flaky.view_keeps(), ["/boot"]);
+    // The attack "one app takes its supervisor down": `hog` may take all of `hogs`.
+    let hogs: Vec<&Node> = test.children_of("hogs").collect();
+    let names: Vec<&str> = hogs.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["hog", "hogcrash"]);
+    assert_eq!(hogs[0].limits.frames, Some(Amount::Percent(100)));
+    assert_eq!(hogs[0].limits.kernel_bytes, Some(Amount::Percent(100)));
+    // `selftest`'s `default_cap_and_frames_cap` reads the default share: no frames cap.
+    let selftest = test.nodes.iter().find(|n| n.name == "selftest").unwrap();
+    assert_eq!(selftest.limits.frames, None);
+    let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
     for config in [&normal, &test] {
-        caps_leave_room(config);
+        reserves_fit(config, &drivers).unwrap();
         // No shipped node may start apps of its own (hardening §4.6, decided: `selftest` and
         // `fudebako` included).
         for node in &config.nodes {
@@ -698,37 +853,143 @@ fn shipped_configs_load() {
     }
 }
 
-/// `ma`'s job limits (spec §11.5; `mizu`'s `MA_LIMITS`): frames, then kernel bytes.
-const MA_CAPS: (u64, u64) = (8192, 8 << 20);
 /// The root job's pools under QEMU's 512 MiB (the boot logs `root job: 56 MiB kernel heap,
 /// 98562 frames`; the frames vary a little with the ramdisk's size), rounded down.
 const ROOT_FRAMES: u64 = 98_000;
 const ROOT_KERNEL_BYTES: u64 = 56 << 20;
-/// What the caps must leave of the root's pools for `mizu` itself and the `system` job's own
-/// charges (measured: about 520 frames and well under 1 MiB of kernel bytes).
-const MIZU_ROOM: (u64, u64) = (8192, 8 << 20);
 
-/// A job limit is a cap, not a reservation (final review I1, spec §12.3 as built): every
-/// child of `mizu` has a frames and a kernel-bytes cap, and with `ma`'s the caps sum to less
-/// than the root's pools, less room for `mizu`. Then no job filling its cap can take what `ma`
-/// or `mizu`, which are never restarted, still need.
-fn caps_leave_room(config: &Config) {
-    let (mut frames, mut bytes) = MA_CAPS;
-    for node in config.children_of(ROOT) {
-        let (Some(f), Some(b)) = (node.limits.frames, node.limits.kernel_bytes) else {
-            panic!("{}: no frames or kernel_bytes limit", node.name);
-        };
+/// An amount when it is exact; a share is known only once the job is made.
+fn exact(amount: Option<Amount>) -> u64 {
+    match amount {
+        Some(Amount::Exact(n)) => n,
+        _ => 0,
+    }
+}
+
+/// What a node's job claims at its parent at the least, `(frames, kernel bytes)`: the larger
+/// of its own exact reserve and its leaf's reserve plus its children's floors (hardening spec
+/// §4.2: a job claims the larger of its claim and its reserve at its parent).
+fn floor(node: &Node, children: &[&Node], config: &Config, drivers: &Config) -> (u64, u64) {
+    let (frames, bytes) = inner_floor(node, children, config, drivers);
+    (
+        frames.max(exact(node.limits.reserve_frames)),
+        bytes.max(exact(node.limits.reserve_kernel_bytes)),
+    )
+}
+
+/// What a node's own job claims inside itself at the least: its leaf's reserve and its
+/// children's floors.
+fn inner_floor(node: &Node, children: &[&Node], config: &Config, drivers: &Config) -> (u64, u64) {
+    let (mut frames, mut bytes) = if node.runs_in_leaf() {
+        (SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES)
+    } else {
+        (0, 0)
+    };
+    for child in children {
+        let grandchildren = children_of(child, config, drivers);
+        let (f, b) = floor(child, &grandchildren, config, drivers);
         frames += f;
         bytes += b;
     }
-    assert!(
-        frames <= ROOT_FRAMES - MIZU_ROOM.0,
-        "the caps sum to {frames} frames"
+    (frames, bytes)
+}
+
+/// A node's children: its config children, and for `fudebako` the drivers.
+fn children_of<'a>(node: &Node, config: &'a Config, drivers: &'a Config) -> Vec<&'a Node> {
+    if node.kind == Kind::Driver {
+        return Vec::new();
+    }
+    let name = Some(node.name.as_str());
+    let mut children: Vec<&Node> = config
+        .nodes
+        .iter()
+        .filter(|n| n.parent.as_deref() == name)
+        .collect();
+    if node.name == "fudebako" {
+        children.extend(&drivers.nodes);
+    }
+    children
+}
+
+/// The reserves fit (hardening spec §4.3; replaces the caps that had to sum below the root's
+/// pools). At the root, under QEMU's 512 MiB: `ma`'s reserve (`ma_reserve()`, from its
+/// budgets), `mizu`'s, every node's exact reserve, every supervisor's and `grants = job`
+/// node's own leaf, and every driver's reserve, all summed (no nesting assumed), fit the
+/// pools. And for every node with an exact cap, its own leaf's reserve and its children's
+/// floors fit that cap, else making the last child's job would be refused.
+fn reserves_fit(config: &Config, drivers: &Config) -> Result<(), String> {
+    let (ma_frames, ma_bytes) = sumi_ns::ma_reserve();
+    let (mut frames, mut bytes) = (
+        ma_frames + MIZU_RESERVE_FRAMES,
+        ma_bytes + MIZU_RESERVE_KERNEL_BYTES,
     );
-    assert!(
-        bytes <= ROOT_KERNEL_BYTES - MIZU_ROOM.1,
-        "the caps sum to {bytes} kernel bytes"
-    );
+    for node in config.nodes.iter().chain(&drivers.nodes) {
+        frames += exact(node.limits.reserve_frames);
+        bytes += exact(node.limits.reserve_kernel_bytes);
+        if node.runs_in_leaf() {
+            frames += SELF_RESERVE_FRAMES;
+            bytes += SELF_RESERVE_KERNEL_BYTES;
+        }
+    }
+    if frames > ROOT_FRAMES {
+        return Err(format!("the reserves sum to {frames} frames"));
+    }
+    if bytes > ROOT_KERNEL_BYTES {
+        return Err(format!("the reserves sum to {bytes} kernel bytes"));
+    }
+    for node in config.nodes.iter().chain(&drivers.nodes) {
+        let children = children_of(node, config, drivers);
+        let (f, b) = inner_floor(node, &children, config, drivers);
+        if let Some(Amount::Exact(cap)) = node.limits.frames
+            && f > cap
+        {
+            return Err(format!(
+                "{}: {f} frames reserved inside a cap of {cap}",
+                node.name
+            ));
+        }
+        if let Some(Amount::Exact(cap)) = node.limits.kernel_bytes
+            && b > cap
+        {
+            return Err(format!(
+                "{}: {b} kernel bytes reserved inside a cap of {cap}",
+                node.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `reserves_fit` catches what it is for: a reserve sum past the pools, and a cap that cannot
+/// hold its children's reserves.
+#[test]
+fn reserves_fit_catches_what_does_not() {
+    let drivers = load_drivers(DRIVERS).unwrap();
+    let fits = |text: &str| reserves_fit(&load(text).unwrap(), &drivers).is_ok();
+    assert!(fits(
+        "[supervisor s]\nparent = mizu\nlimits = frames:1024 kernel_bytes:2M\n"
+    ));
+    // The leaf alone does not fit the cap.
+    assert!(!fits(
+        "[supervisor s]\nparent = mizu\nlimits = frames:511\n"
+    ));
+    assert!(!fits(
+        "[supervisor s]\nparent = mizu\nlimits = kernel_bytes:1023K\n"
+    ));
+    // A child's reserve and the leaf do not fit.
+    assert!(!fits(
+        "[supervisor s]\nparent = mizu\nlimits = frames:1024\n\n\
+         [service a]\nparent = s\nprogram = /boot/bin/a\nlimits = reserve_frames:513\n"
+    ));
+    // A child supervisor's leaf counts at its parent.
+    assert!(!fits(
+        "[supervisor s]\nparent = mizu\nlimits = frames:1023\n\n\
+         [supervisor t]\nparent = s\n"
+    ));
+    // Past the pools.
+    assert!(!fits(
+        "[service a]\nparent = mizu\nprogram = /boot/bin/a\nlimits = reserve_frames:90000\n"
+    ));
 }
 
 /// The shipped drivers.conf loads and gives the PS/2 driver as Task 12 needs it, and the
@@ -749,7 +1010,12 @@ fn shipped_drivers_conf_loads() {
     assert_eq!(blk.program.as_deref(), Some("/boot/bin/virtio-blk"));
     assert_eq!(blk.publish, [("blk".to_string(), "/dev/blk0".to_string())]);
     assert_eq!(blk.limits.max_priority, Some(20));
-    assert_eq!(blk.limits.frames, Some(1024));
+    assert_eq!(blk.limits.frames, Some(Amount::Exact(1024)));
+    assert_eq!(blk.limits.reserve_frames, Some(Amount::Exact(512)));
+    assert_eq!(
+        blk.limits.reserve_kernel_bytes,
+        Some(Amount::Exact(1 << 20))
+    );
     assert_eq!(blk.restart, Restart::Always);
     assert!(blk.view_keeps().is_empty());
     let i8042 = &drivers.nodes[0];
@@ -763,6 +1029,11 @@ fn shipped_drivers_conf_loads() {
         ]
     );
     assert_eq!(i8042.limits.max_priority, Some(24), "ruling F42");
+    assert_eq!(i8042.limits.reserve_frames, Some(Amount::Exact(64)));
+    assert_eq!(
+        i8042.limits.reserve_kernel_bytes,
+        Some(Amount::Exact(256 << 10))
+    );
     assert_eq!(i8042.restart, Restart::Always);
     // A driver gets an empty namespace.
     assert!(i8042.view_keeps().is_empty());
@@ -858,7 +1129,9 @@ fn exercise(text: &str) -> bool {
             for n in &config.nodes {
                 let _ = config.children_of(&n.name).count();
                 let _ = n.view_keeps();
-                let _ = n.limits.to_job_limits();
+                let _ = n
+                    .limits
+                    .to_job_limits(&JobLimits::UNLIMITED, Some(DEFAULT_CHILD_SHARE));
             }
             true
         }
@@ -920,6 +1193,10 @@ fn random_texts_never_panic() {
         "processes",
         "threads",
         "max_priority",
+        "reserve_frames",
+        "reserve_kernel_bytes",
+        "50%",
+        "%",
         "8M",
         "12K",
         "0",

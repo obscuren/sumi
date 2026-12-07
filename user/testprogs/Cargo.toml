@@ -241,6 +241,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "hog"
+path = "src/bin/hog.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "job_rules"
 path = "src/bin/job_rules.rs"
 test = false

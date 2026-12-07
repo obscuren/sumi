@@ -350,6 +350,12 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        bin: "hog",
+        embed: None,
+        initrd: Some(("bin/hog", Ramdisk::TestOnly)),
+    },
+    Program {
+        package: "testprogs",
         bin: "keeper",
         embed: None,
         initrd: Some(("bin/keeper", Ramdisk::TestOnly)),

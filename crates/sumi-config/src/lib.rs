@@ -58,6 +58,19 @@ pub const DEFAULT_BACKOFF_MIN_MS: u32 = 100;
 /// `backoff_max_ms` when not given.
 pub const DEFAULT_BACKOFF_MAX_MS: u32 = 5000;
 
+/// The share of its supervisor's cap in force (percent) a child's job gets for `frames` or
+/// `kernel_bytes` when its `limits` give none (hardening spec §4.5).
+pub const DEFAULT_CHILD_SHARE: u8 = 50;
+/// The reserve of a supervisor's own leaf job, and of a `grants = job` node's (hardening spec
+/// §4.5): its process runs there, so children that fill the node's cap cannot starve it.
+pub const SELF_RESERVE_FRAMES: u64 = 512;
+pub const SELF_RESERVE_KERNEL_BYTES: u64 = 1 << 20;
+/// `mizu`'s reserve (hardening spec §4.3): it runs in the root job itself, so the `system` job
+/// is capped at what the root has left less this. Measured: about 520 frames and under 1 MiB
+/// of kernel bytes, so about 4× margin.
+pub const MIZU_RESERVE_FRAMES: u64 = 2048;
+pub const MIZU_RESERVE_KERNEL_BYTES: u64 = 4 << 20;
+
 /// An error in a configuration: the 1-based line it is about and why. Displayed as
 /// `<line>: <reason>`, so `mizu` logs `services.conf:{error}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,12 +159,44 @@ pub enum Match {
     Isa(String),
 }
 
-/// A node's job limits (`limits = kernel_bytes:8M frames:8192 …`); `None` = not given.
+/// A frames or kernel-bytes amount in `limits`: exact (`frames:8192`), or a share of the same
+/// kind's cap in force at the parent when the job is made (`frames:75%`, hardening spec §4.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Amount {
+    Exact(u64),
+    /// 1 to 100 percent.
+    Percent(u8),
+}
+
+impl Amount {
+    /// The amount against `in_force`, the same kind's cap in force at the parent: a share is
+    /// `floor(in_force × p / 100)`, computed in `u128` so it never overflows.
+    pub fn of(self, in_force: u64) -> u64 {
+        match self {
+            Amount::Exact(n) => n,
+            Amount::Percent(p) => share(in_force, p),
+        }
+    }
+}
+
+/// `floor(in_force × percent / 100)`; at most `in_force` for a percent of at most 100.
+fn share(in_force: u64, percent: u8) -> u64 {
+    let n = u128::from(in_force) * u128::from(percent) / 100;
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// A node's job limits (`limits = kernel_bytes:8M frames:75% reserve_frames:512 …`); `None` =
+/// not given.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
-    /// Kernel memory in bytes; the only size, so the only item taking `K` (KiB) or `M` (MiB).
-    pub kernel_bytes: Option<u64>,
-    pub frames: Option<u64>,
+    /// Kernel memory in bytes. The sizes (this and `reserve_kernel_bytes`) are the only items
+    /// taking `K` (KiB) or `M` (MiB).
+    pub kernel_bytes: Option<Amount>,
+    pub frames: Option<Amount>,
+    /// What the job reserves at its parent (hardening spec §4.2): a share is of the same
+    /// kind's cap in force.
+    pub reserve_kernel_bytes: Option<Amount>,
+    pub reserve_frames: Option<Amount>,
     pub processes: Option<u64>,
     pub threads: Option<u64>,
     /// At most [`PRIORITY_MAX`].
@@ -159,18 +204,26 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The limits for `job_create`; what is not given is `u64::MAX` (no limit beyond the
-    /// parent's), and no reserve.
-    pub fn to_job_limits(&self) -> JobLimits {
+    /// The limits for `job_create` below a parent whose caps in force (`job_info`) are
+    /// `in_force`. A share resolves against the same kind's cap in force. A missing `frames` or
+    /// `kernel_bytes` is `default_share` of the cap in force when given, else `u64::MAX` (no
+    /// limit beyond the parent's), as is any other missing cap. A missing reserve is 0.
+    pub fn to_job_limits(&self, in_force: &JobLimits, default_share: Option<u8>) -> JobLimits {
+        let cap = |amount: Option<Amount>, in_force: u64| match (amount, default_share) {
+            (Some(a), _) => a.of(in_force),
+            (None, Some(p)) => share(in_force, p),
+            (None, None) => u64::MAX,
+        };
+        let reserve = |amount: Option<Amount>, in_force: u64| amount.map_or(0, |a| a.of(in_force));
         let or_none = |v: Option<u64>| v.unwrap_or(u64::MAX);
         JobLimits {
-            kernel_bytes: or_none(self.kernel_bytes),
-            frames: or_none(self.frames),
+            kernel_bytes: cap(self.kernel_bytes, in_force.kernel_bytes),
+            frames: cap(self.frames, in_force.frames),
             processes: or_none(self.processes),
             threads: or_none(self.threads),
             max_priority: or_none(self.max_priority),
-            reserve_kernel_bytes: 0,
-            reserve_frames: 0,
+            reserve_kernel_bytes: reserve(self.reserve_kernel_bytes, in_force.kernel_bytes),
+            reserve_frames: reserve(self.reserve_frames, in_force.frames),
         }
     }
 }
@@ -185,6 +238,7 @@ pub struct KeyLines {
     pub bind: u32,
     pub publish: u32,
     pub grants: u32,
+    pub limits: u32,
 }
 
 /// One section of a configuration.
@@ -229,6 +283,13 @@ impl Node {
             keeps.push(BOOT);
         }
         keeps
+    }
+
+    /// Whether its process runs in a reserved leaf job of its own below its job (hardening
+    /// spec §4.5): a supervisor's, and a `grants = job` node's (it makes jobs below its own,
+    /// which could fill its cap). Its `job` handle still names its job.
+    pub fn runs_in_leaf(&self) -> bool {
+        self.kind == Kind::Supervisor || self.grants.contains(&Grant::Job)
     }
 
     /// The line of a key, or the section's when the key was not given.
@@ -385,30 +446,61 @@ fn limits(value: &str) -> Result<Limits, String> {
     let mut limits = Limits::default();
     for item in value.split_whitespace() {
         let bad = || format!("bad limits item \"{item}\"");
-        let (key, amount) = item.split_once(':').ok_or_else(bad)?;
-        let (slot, sizes) = match key {
-            "kernel_bytes" => (&mut limits.kernel_bytes, true),
-            "frames" => (&mut limits.frames, false),
-            "processes" => (&mut limits.processes, false),
-            "threads" => (&mut limits.threads, false),
-            "max_priority" => (&mut limits.max_priority, false),
+        let (key, text) = item.split_once(':').ok_or_else(bad)?;
+        // Sizes take `K` and `M`; frames and kernel bytes (caps and reserves) take `%`.
+        let (sizes, shares) = match key {
+            "kernel_bytes" | "reserve_kernel_bytes" => (true, true),
+            "frames" | "reserve_frames" => (false, true),
+            "processes" | "threads" | "max_priority" => (false, false),
             _ => return Err(bad()),
         };
-        let (digits, unit) = match amount.as_bytes().last() {
-            Some(b'K') if sizes => (&amount[..amount.len() - 1], 1 << 10),
-            Some(b'M') if sizes => (&amount[..amount.len() - 1], 1 << 20),
-            _ => (amount, 1),
+        let amount = match text.strip_suffix('%') {
+            Some(digits) if shares => match number(digits) {
+                Some(p @ 1..=100) => Amount::Percent(p as u8),
+                _ => return Err(bad()),
+            },
+            _ => {
+                let (digits, unit) = match text.as_bytes().last() {
+                    Some(b'K') if sizes => (&text[..text.len() - 1], 1 << 10),
+                    Some(b'M') if sizes => (&text[..text.len() - 1], 1 << 20),
+                    _ => (text, 1),
+                };
+                let n = number(digits)
+                    .and_then(|n| n.checked_mul(unit))
+                    .ok_or_else(bad)?;
+                if key == "max_priority" && n > PRIORITY_MAX {
+                    return Err(bad());
+                }
+                Amount::Exact(n)
+            }
         };
-        let n = number(digits)
-            .and_then(|n| n.checked_mul(unit))
-            .ok_or_else(bad)?;
-        if key == "max_priority" && n > PRIORITY_MAX {
-            return Err(bad());
-        }
+        let duplicate = || format!("duplicate limits item \"{item}\"");
+        let slot = match key {
+            "kernel_bytes" => &mut limits.kernel_bytes,
+            "frames" => &mut limits.frames,
+            "reserve_kernel_bytes" => &mut limits.reserve_kernel_bytes,
+            "reserve_frames" => &mut limits.reserve_frames,
+            _ => {
+                // A count: never a share (refused above), so always exact.
+                let Amount::Exact(n) = amount else {
+                    return Err(bad());
+                };
+                let slot = match key {
+                    "processes" => &mut limits.processes,
+                    "threads" => &mut limits.threads,
+                    _ => &mut limits.max_priority,
+                };
+                if slot.is_some() {
+                    return Err(duplicate());
+                }
+                *slot = Some(n);
+                continue;
+            }
+        };
         if slot.is_some() {
-            return Err(format!("duplicate limits item \"{item}\""));
+            return Err(duplicate());
         }
-        *slot = Some(n);
+        *slot = Some(amount);
     }
     Ok(limits)
 }
@@ -506,7 +598,10 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
             node.grants = grants(value)?;
             lines.grants = line;
         }
-        Key::Limits => node.limits = limits(value)?,
+        Key::Limits => {
+            node.limits = limits(value)?;
+            lines.limits = line;
+        }
         Key::Match => node.matches = Some(match_(value)?),
     }
     Ok(())
@@ -645,6 +740,7 @@ impl Config {
     /// - a service has a `program`, and every `program` lies below `/boot`;
     /// - `grants` other than `job` and `app` only for `mizu`'s direct children (`app` needs
     ///   `job` in the same list, checked as it is parsed);
+    /// - no reserve above the same node's cap of its kind (when both are exact, or both shares);
     /// - a node's view keeps ([`Node::view_keeps`]) at most 64 paths, none inside another
     ///   (`Derive` refuses nested keeps), each inside its parent's view (`mizu`'s is the whole
     ///   system view);
@@ -685,6 +781,7 @@ impl Config {
                 return error(node.line, "missing program".to_string());
             }
             check_program(node)?;
+            check_reserves(node)?;
             if let Parent::Supervisor(_) = parent
                 && let Some(g) = node
                     .grants
@@ -723,7 +820,8 @@ impl Config {
     }
 
     /// drivers.conf's rules (§13.1): only kind `driver`, names unique, no `parent`, a `match`
-    /// and a `program` (below `/boot`), and every `publish` path below `/dev`.
+    /// and a `program` (below `/boot`), no reserve above its cap (as in [`Config::check`]), and
+    /// every `publish` path below `/dev`.
     pub fn check_drivers(&self) -> Result<(), ConfigError> {
         for (at, node) in self.nodes.iter().enumerate() {
             if node.kind != Kind::Driver {
@@ -743,6 +841,7 @@ impl Config {
                 return error(node.line, "missing program".to_string());
             }
             check_program(node)?;
+            check_reserves(node)?;
             for (_, path) in &node.publish {
                 if !below(path, DEV) {
                     return error(
@@ -791,6 +890,30 @@ fn check_program(node: &Node) -> Result<(), ConfigError> {
         ),
         _ => Ok(()),
     }
+}
+
+/// No reserve above the node's own cap of its kind where both are known before the job is
+/// made: both exact, or both shares (of the same cap in force). The kernel refuses the job
+/// (`Invalid`) otherwise; a config is refused earlier, naming its `limits` line.
+fn check_reserves(node: &Node) -> Result<(), ConfigError> {
+    let l = &node.limits;
+    for (reserve, cap, kind) in [
+        (l.reserve_frames, l.frames, "frames"),
+        (l.reserve_kernel_bytes, l.kernel_bytes, "kernel_bytes"),
+    ] {
+        let above = match (reserve, cap) {
+            (Some(Amount::Exact(r)), Some(Amount::Exact(c))) => r > c,
+            (Some(Amount::Percent(r)), Some(Amount::Percent(c))) => r > c,
+            _ => false,
+        };
+        if above {
+            return error(
+                node.at(node.key_lines.limits),
+                format!("reserve_{kind} is above the {kind} cap"),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The node's `publish` paths: none equal to, inside or above another of its own or one of an

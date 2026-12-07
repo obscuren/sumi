@@ -166,6 +166,7 @@ dependencies = [
  "sumi-bootfs",
  "sumi-config",
  "sumi-initrd",
+ "sumi-ns",
  "sumi-proto",
  "sumi-rt",
 ]
@@ -230,6 +231,7 @@ name = "sumi-config"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-ns",
  "sumi-proto",
 ]
 

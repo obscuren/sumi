@@ -72,13 +72,15 @@
 //!     running again (a new pid) with 1 restart within 10 s; `/dev/kbd0` opens again, and
 //!     (fix round 1: the new interrupts deliver) after `selftest  ready for input after
 //!     restart` xtask's `sendkey c` arrives as KEY 0x06 down and up within 30 s.
-//! 17. `frames_cap` (final review I1: a job limit is a cap, not a reservation): this program
-//!     makes memory objects (4 MiB, then 64 KiB, then single pages) until `NoMemory`. What
-//!     it got is at most the `tests` job's `frames` cap (read from `/boot/etc/services.conf`)
-//!     and at least that cap less [`TESTS_OTHERS_MAX`]: the cap, not the root's pool, ran
-//!     out. With the job still full, a `/boot` file opens through `ma` and `mizu` answers its
-//!     `Stat`; after it lets go, `/svc/echo` opens through `ma` and echoes. Every wait has a
-//!     deadline; nothing is timed.
+//! 17. `default_cap_and_frames_cap` (hardening spec §4.5: a child without caps of its own gets
+//!     half of its supervisor's; final review I1: a job limit is a cap): this program's job
+//!     (`job`, whose `job_info` gives its cap in force) has a `frames` cap of exactly half the
+//!     `tests` job's (read from `/boot/etc/services.conf`), since its config gives none. It
+//!     makes memory objects (4 MiB, then 64 KiB, then single pages) until `NoMemory`. What it
+//!     got is at most that cap and at least that cap less [`OTHERS_MAX`]: its own cap, not a
+//!     pool above it, ran out. With the job still full, a `/boot` file opens through `ma` and
+//!     `mizu` answers its `Stat`; after it lets go, `/svc/echo` opens through `ma` and echoes.
+//!     Every wait has a deadline; nothing is timed.
 //!
 //! Bootstrap: `debug_log`, `ns` (`/boot /svc /dev`), `job` (its own).
 //!
@@ -110,7 +112,7 @@ use sumi_rt::{
     Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
     SIG_SIGNALED, STATUS_EXITED, Stamp, bootstrap, call, channel_create, channel_read,
     channel_write, clock_get, deadline_after, debug_format, debug_write, file, handle_close,
-    handle_duplicate, job_create, job_kill, ns, port_create, port_wait, process_status,
+    handle_duplicate, job_create, job_info, job_kill, ns, port_create, port_wait, process_status,
     quota_create, quota_used, rights, spawn, timer_create, timer_set, vmo_create, vmo_read,
     vmo_write, wait_async, wait_one,
 };
@@ -163,17 +165,18 @@ const BLK_MAX_CLIENTS: usize = 8;
 const WRITE_SECTOR: u64 = 100;
 /// `txid`s of the requests the disk checks send themselves (`call` counts from 1 up).
 const TXID_BASE: u32 = 0x8000_0000;
-/// The sizes of the memory objects `frames_cap` fills its job with, largest first.
+/// The sizes of the memory objects `default_cap_and_frames_cap` fills its job with, largest
+/// first.
 const FILL_SIZES: [u64; 3] = [4 << 20, 64 << 10, PAGE as u64];
-/// The most memory objects `frames_cap` makes (the `tests` cap, 256 MiB, is 64 of 4 MiB and
-/// fewer than 64 of each smaller size).
+/// The most memory objects `default_cap_and_frames_cap` makes (its cap, 128 MiB, is 32 of
+/// 4 MiB and fewer than 64 of each smaller size).
 const FILL_MAX: usize = 1024;
-/// The most the rest of the `tests` job (its supervisor, `echo`, `keeper` and this program
-/// before it fills the job) may hold while `frames_cap` runs, in frames: measured at about
-/// 340.
-const TESTS_OTHERS_MAX: u64 = 4096;
-/// Heap `frames_cap` makes sure of before it fills the job: the heap cannot grow while the
-/// job is full, and a heap that cannot grow ends the program.
+/// The most the rest of this program's job may hold while `default_cap_and_frames_cap` runs,
+/// in frames: only this program itself shares it now (in its leaf job; the jobs it made for
+/// earlier checks are gone).
+const OTHERS_MAX: u64 = 1024;
+/// Heap `default_cap_and_frames_cap` makes sure of before it fills the job: the heap cannot
+/// grow while the job is full, and a heap that cannot grow ends the program.
 const FILL_HEAP_ROOM: usize = 256 << 10;
 /// How many messages `garbage_handles` sends, each with [`MSG_MAX_HANDLES`] handles.
 const GARBAGE_ROUNDS: usize = 4096;
@@ -1485,7 +1488,7 @@ fn driver_restart(env: &Env) -> Result<(), String> {
     result
 }
 
-/// The `tests` job's `frames` cap, from the configuration in `/boot`.
+/// The `tests` job's exact `frames` cap, from the configuration in `/boot`.
 fn tests_frames(env: &Env) -> Result<u64, String> {
     let conf = open(env, "/boot/etc/services.conf")?;
     let text = file::read_all(conf, 64 << 10, deadline());
@@ -1497,8 +1500,11 @@ fn tests_frames(env: &Env) -> Result<u64, String> {
         .nodes
         .iter()
         .find(|n| n.name == "tests")
-        .and_then(|n| n.limits.frames)
-        .ok_or_else(|| "services.conf: `tests` has no frames limit".to_string())
+        .and_then(|n| match n.limits.frames {
+            Some(sumi_config::Amount::Exact(frames)) => Some(frames),
+            _ => None,
+        })
+        .ok_or_else(|| "services.conf: `tests` has no exact frames limit".to_string())
 }
 
 /// Makes memory objects of [`FILL_SIZES`] until `NoMemory`, into `held`: the frames they
@@ -1525,8 +1531,18 @@ fn fill(held: &mut Vec<Handle>) -> Result<u64, String> {
     Ok(frames)
 }
 
-fn frames_cap(env: &Env) -> Result<(), String> {
-    let cap = tests_frames(env)?;
+fn default_cap_and_frames_cap(env: &Env) -> Result<(), String> {
+    let tests_cap = tests_frames(env)?;
+    let cap = job_info(env.job)
+        .map_err(|e| format!("job_info: {e:?}"))?
+        .frames;
+    let _ = debug_format(
+        env.log,
+        format_args!("default_cap_and_frames_cap: cap {cap} frames, `tests` {tests_cap}"),
+    );
+    ensure(cap == tests_cap / 2, || {
+        format!("a cap of {cap} frames, not half the `tests` cap of {tests_cap}")
+    })?;
     // The heap's room first (it never shrinks: what is freed is reused), and `held`'s.
     drop(core::hint::black_box(Vec::<u8>::with_capacity(
         FILL_HEAP_ROOM,
@@ -1545,15 +1561,14 @@ fn frames_cap(env: &Env) -> Result<(), String> {
     let frames = full?;
     let _ = debug_format(
         env.log,
-        format_args!("frames_cap: NoMemory after {frames} frames; the `tests` cap is {cap}"),
+        format_args!("default_cap_and_frames_cap: NoMemory after {frames} frames"),
     );
     ensure(frames <= cap, || {
-        format!("{frames} frames, more than the `tests` cap of {cap}")
+        format!("{frames} frames, more than the cap of {cap}")
     })?;
-    ensure(frames + TESTS_OTHERS_MAX >= cap, || {
+    ensure(frames + OTHERS_MAX >= cap, || {
         format!(
-            "NoMemory after {frames} frames, short of the `tests` cap of {cap}: a pool \
-             above it ran out"
+            "NoMemory after {frames} frames, short of the cap of {cap}: a pool above it ran out"
         )
     })?;
     // Let go: `ma` and `echo` (whose job was full too) still answer.
@@ -1599,7 +1614,7 @@ fn main() -> i64 {
         ("kbd_busy", kbd_busy),
         ("node_refused", node_refused),
         ("driver_restart", driver_restart),
-        ("frames_cap", frames_cap),
+        ("default_cap_and_frames_cap", default_cap_and_frames_cap),
     ];
     let mut failed: Vec<&str> = Vec::new();
     for (name, check) in checks {
