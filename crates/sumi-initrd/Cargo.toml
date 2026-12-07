@@ -1,0 +1,12 @@
+[package]
+name = "sumi-initrd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[features]
+# The archive writer (`Writer`), for xtask on the host.
+std = []
+

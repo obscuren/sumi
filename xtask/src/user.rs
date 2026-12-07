@@ -1,241 +1,281 @@
-//! Builds the userspace programs in `user/` (static, non-PIE ELF executables).
+//! Builds the userspace programs in `user/` (static, non-PIE ELF executables): those the
+//! kernel embeds in ktest builds (test fixtures) and those packed into the ramdisk.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// A userspace binary the kernel embeds (`include_bytes!(env!(..))`).
+/// Which ramdisks hold a program.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ramdisk {
+    /// Every ramdisk.
+    All,
+    /// Only the ramdisk of test builds (test services).
+    #[allow(dead_code, reason = "the test services of later tasks use it")]
+    TestOnly,
+}
+
+/// A userspace program and where its ELF goes (pre-flight ruling F27).
 struct Program {
     package: &'static str,
     bin: &'static str,
-    /// The environment variable through which the kernel build finds the ELF.
-    env: &'static str,
-    /// Only embedded in ktest builds (a test fixture).
-    test_only: bool,
+    /// The environment variable through which a ktest kernel build embeds the ELF
+    /// (`include_bytes!(env!(..))`); non-test kernels embed no program.
+    embed: Option<&'static str>,
+    /// Its path in the ramdisk, and which ramdisks hold it.
+    initrd: Option<(&'static str, Ramdisk)>,
+}
+
+impl Program {
+    fn embedded(&self, ktest: bool) -> Option<&'static str> {
+        self.embed.filter(|_| ktest)
+    }
+
+    fn in_ramdisk(&self, ktest: bool) -> Option<&'static str> {
+        match self.initrd {
+            Some((path, Ramdisk::All)) => Some(path),
+            Some((path, Ramdisk::TestOnly)) if ktest => Some(path),
+            _ => None,
+        }
+    }
 }
 
 const PROGRAMS: &[Program] = &[
     Program {
-        package: "init",
-        bin: "init",
-        env: "SUMI_INIT_ELF",
-        test_only: false,
+        package: "mizu",
+        bin: "mizu",
+        embed: None,
+        initrd: Some(("bin/mizu", Ramdisk::All)),
     },
     Program {
         package: "echo",
         bin: "echo",
-        env: "SUMI_ECHO_ELF",
-        test_only: false,
+        embed: None,
+        initrd: Some(("bin/echo", Ramdisk::All)),
     },
     Program {
         package: "cores",
         bin: "cores",
-        env: "SUMI_CORES_ELF",
-        test_only: false,
+        // `cores_demo_counts_exact` runs the embedded copy.
+        embed: Some("SUMI_CORES_ELF"),
+        initrd: Some(("bin/cores", Ramdisk::All)),
     },
     Program {
         package: "testprogs",
         bin: "fault_null",
-        env: "SUMI_TEST_FAULT_NULL_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_FAULT_NULL_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "bad_ptr",
-        env: "SUMI_TEST_BAD_PTR_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_BAD_PTR_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "handle_rules",
-        env: "SUMI_TEST_HANDLE_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_HANDLE_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "exit_zero",
-        env: "SUMI_TEST_EXIT_ZERO_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_EXIT_ZERO_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "chan_rules",
-        env: "SUMI_TEST_CHAN_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_CHAN_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "wait_rules",
-        env: "SUMI_TEST_WAIT_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_WAIT_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "vmo_rules",
-        env: "SUMI_TEST_VMO_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_VMO_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "spawner",
-        env: "SUMI_TEST_SPAWNER_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_SPAWNER_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "spawn_rules",
-        env: "SUMI_TEST_SPAWN_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_SPAWN_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "spin",
-        env: "SUMI_TEST_SPIN_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_SPIN_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "blocker",
-        env: "SUMI_TEST_BLOCKER_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_BLOCKER_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "hoarder",
-        env: "SUMI_TEST_HOARDER_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_HOARDER_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "authority_rules",
-        env: "SUMI_TEST_AUTHORITY_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_AUTHORITY_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "spawn_as",
-        env: "SUMI_TEST_SPAWN_AS_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_SPAWN_AS_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "pingpong",
-        env: "SUMI_TEST_PINGPONG_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_PINGPONG_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "chan_storm",
-        env: "SUMI_TEST_CHAN_STORM_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_CHAN_STORM_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "copy_fault",
-        env: "SUMI_TEST_COPY_FAULT_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_COPY_FAULT_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "read_fault",
-        env: "SUMI_TEST_READ_FAULT_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_READ_FAULT_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "spawn_fault",
-        env: "SUMI_TEST_SPAWN_FAULT_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_SPAWN_FAULT_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "fpu_tls",
-        env: "SUMI_TEST_FPU_TLS_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_FPU_TLS_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "simd_fault",
-        env: "SUMI_TEST_SIMD_FAULT_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_SIMD_FAULT_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "thread_rules",
-        env: "SUMI_TEST_THREAD_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_THREAD_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "thread_race",
-        env: "SUMI_TEST_THREAD_RACE_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_THREAD_RACE_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "prio_spin",
-        env: "SUMI_TEST_PRIO_SPIN_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_PRIO_SPIN_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "futex_rules",
-        env: "SUMI_TEST_FUTEX_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_FUTEX_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "thread_storm",
-        env: "SUMI_TEST_THREAD_STORM_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_THREAD_STORM_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "port_rules",
-        env: "SUMI_TEST_PORT_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_PORT_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "timer_rules",
-        env: "SUMI_TEST_TIMER_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_TIMER_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "quota_rules",
-        env: "SUMI_TEST_QUOTA_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_QUOTA_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "wx_rules",
-        env: "SUMI_TEST_WX_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_WX_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "irq_rules",
-        env: "SUMI_TEST_IRQ_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_IRQ_RULES_ELF"),
+        initrd: None,
     },
     Program {
         package: "testprogs",
         bin: "hw_rules",
-        env: "SUMI_TEST_HW_RULES_ELF",
-        test_only: true,
+        embed: Some("SUMI_TEST_HW_RULES_ELF"),
+        initrd: None,
     },
 ];
 
-/// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into
-/// `target/user`. Returns, for each, the environment variable the kernel build reads and the
-/// path of the ELF.
+/// Built programs: `(name, ELF path)` pairs.
+pub type Elfs = Vec<(&'static str, PathBuf)>;
+
+/// The built programs: what the kernel build embeds, and what goes into the ramdisk.
+pub struct Built {
+    /// `(environment variable, ELF path)` for each embedded program.
+    pub embedded: Elfs,
+    /// `(ramdisk path, ELF path)` for each ramdisk program.
+    pub ramdisk: Elfs,
+}
+
+/// Builds the programs of a kernel build (`ktest` or not) into `target/user`: the ones it
+/// embeds (ktest builds only) and the ones its ramdisk holds.
 ///
 /// `x86_64-unknown-none` defaults to static-pie (an `ET_DYN` image, which the kernel's ELF
 /// loader rejects), so programs are built with `-C relocation-model=static`, and linked at
 /// `0x400000` by `user/sumi-rt/user.ld`. They are built without debuginfo (the workspace
-/// release profile has it on), so the images embedded in the kernel stay small.
-pub fn build(root: &Path, ktest: bool) -> Result<Vec<(&'static str, PathBuf)>, String> {
-    let programs: Vec<&Program> = PROGRAMS.iter().filter(|p| ktest || !p.test_only).collect();
+/// release profile has it on), so the kernel image and the ramdisk stay small.
+pub fn build(root: &Path, ktest: bool) -> Result<Built, String> {
+    let programs: Vec<&Program> = PROGRAMS
+        .iter()
+        .filter(|p| p.embedded(ktest).is_some() || p.in_ramdisk(ktest).is_some())
+        .collect();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let script = root.join("user/sumi-rt/user.ld");
     let mut cmd = Command::new(&cargo);
@@ -266,5 +306,14 @@ pub fn build(root: &Path, ktest: bool) -> Result<Vec<(&'static str, PathBuf)>, S
         return Err(format!("{cmd:?} failed with {status}"));
     }
     let out = root.join("target/user/x86_64-unknown-none/release");
-    Ok(programs.iter().map(|p| (p.env, out.join(p.bin))).collect())
+    Ok(Built {
+        embedded: programs
+            .iter()
+            .filter_map(|p| Some((p.embedded(ktest)?, out.join(p.bin))))
+            .collect(),
+        ramdisk: programs
+            .iter()
+            .filter_map(|p| Some((p.in_ramdisk(ktest)?, out.join(p.bin))))
+            .collect(),
+    })
 }

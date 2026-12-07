@@ -116,6 +116,45 @@ struct RsdpResponse {
     address: u64,
 }
 
+/// `limine_uuid`.
+#[repr(C)]
+struct Uuid {
+    _a: u32,
+    _b: u16,
+    _c: u16,
+    _d: [u8; 8],
+}
+
+/// `limine_file`: a file the bootloader loaded (here: a module). Lives in
+/// bootloader-reclaimable memory, which the kernel never reclaims.
+#[repr(C)]
+struct File {
+    _revision: u64,
+    /// Where the file is: an HHDM address, at least 4 KiB aligned. Its pages hold nothing else.
+    address: u64,
+    size: u64,
+    /// Its path in the volume, with a leading `/`.
+    path: *const c_char,
+    _string: *const c_char,
+    _media_type: u32,
+    _unused: u32,
+    _tftp_ip: u32,
+    _tftp_port: u32,
+    _partition_index: u32,
+    _mbr_disk_id: u32,
+    _gpt_disk_uuid: Uuid,
+    _gpt_part_uuid: Uuid,
+    _part_uuid: Uuid,
+}
+
+/// `limine_module_response`: the modules of the boot entry (`module_path:` in `limine.conf`).
+#[repr(C)]
+struct ModuleResponse {
+    revision: u64,
+    count: u64,
+    modules: *const *const File,
+}
+
 #[repr(C)]
 struct TscResponse {
     revision: u64,
@@ -243,6 +282,12 @@ static TSC_FREQUENCY: Request<TscResponse> = Request::new([0x10f2ee1d87d195e4, 0
 #[unsafe(link_section = ".requests")]
 static RSDP: Request<RsdpResponse> = Request::new([0xc5e77b6b397e7b43, 0x27637845accdcf3c]);
 
+/// The module request, at revision 0 (no internal modules): the response lists the modules
+/// `limine.conf` names.
+#[used]
+#[unsafe(link_section = ".requests")]
+static MODULES: Request<ModuleResponse> = Request::new([0x3e7e279702be32af, 0xca1c4f3bd1280cee]);
+
 #[used]
 #[unsafe(link_section = ".requests")]
 static MP: MpRequest = MpRequest {
@@ -304,6 +349,50 @@ pub fn rsdp_phys() -> Option<u64> {
         return None;
     }
     Some(address.checked_sub(hhdm_offset()).unwrap_or(address))
+}
+
+/// A module the bootloader loaded.
+pub struct Module {
+    /// Its path in the boot volume, with a leading `/` (`/boot/sumi.initrd`).
+    pub path: &'static str,
+    /// Its contents. Its pages hold nothing else, lie in memory the kernel never allocates
+    /// or hands out (executable-and-modules), and are never written.
+    pub bytes: &'static [u8],
+}
+
+/// The modules the bootloader loaded, in `limine.conf` order (none if it gave no response).
+/// A module whose path is not UTF-8 is listed with an empty path.
+pub fn modules() -> impl Iterator<Item = Module> {
+    let files: &[*const File] = match MODULES.response() {
+        // SAFETY: the response holds `count` valid file pointers, in bootloader-reclaimable
+        // memory that lives for the whole kernel lifetime.
+        Some(r) if !r.modules.is_null() => unsafe {
+            core::slice::from_raw_parts(r.modules, r.count as usize)
+        },
+        _ => &[],
+    };
+    files.iter().map(|&file| {
+        // SAFETY: each pointer names a valid `limine_file` that lives as long as the kernel.
+        let file = unsafe { &*file };
+        let path = if file.path.is_null() {
+            ""
+        } else {
+            // SAFETY: Limine provides a NUL-terminated path that lives as long as the kernel.
+            unsafe { CStr::from_ptr(file.path) }.to_str().unwrap_or("")
+        };
+        // An HHDM address in every base revision; one below the HHDM is taken as physical.
+        let hhdm = hhdm_offset();
+        let address = if file.address >= hhdm {
+            file.address
+        } else {
+            file.address + hhdm
+        };
+        // SAFETY: Limine loaded `size` bytes at `address`, mapped through the HHDM (as
+        // executable-and-modules memory) for the whole kernel lifetime; nothing writes them.
+        let bytes =
+            unsafe { core::slice::from_raw_parts(address as *const u8, file.size as usize) };
+        Module { path, bytes }
+    })
 }
 
 /// TSC frequency in Hz, if the bootloader could determine it.

@@ -167,7 +167,9 @@ mod tests {
     use crate::sched::ExitStatus;
     use crate::user::identity::Identity;
     use crate::user::process::{Process, spawn};
-    use crate::user::{TEST_AUTHORITY_RULES_ELF, TEST_SPAWN_AS_ELF, init_bootstrap};
+    use crate::user::{
+        INITRD_RIGHTS, TEST_AUTHORITY_RULES_ELF, TEST_SPAWN_AS_ELF, init_bootstrap, initrd,
+    };
 
     const KILLED: ExitStatus = ExitStatus::Killed {
         vector: KILL_BY_MANAGE,
@@ -186,7 +188,7 @@ mod tests {
 
     /// The names in init's bootstrap.
     fn init_names() -> Vec<String> {
-        let (_, names) = init_bootstrap();
+        let (_, names) = init_bootstrap(initrd().0);
         names
             .split(|&b| b == 0)
             .filter(|n| !n.is_empty())
@@ -284,12 +286,11 @@ mod tests {
                 "root_job",
                 "identity_authority",
                 "hardware_authority",
-                "echo_elf",
-                "cores_elf"
+                "initrd"
             ],
             "init's bootstrap"
         );
-        let (handles, _) = init_bootstrap();
+        let (handles, _) = init_bootstrap(initrd().0);
         assert!(
             !handles
                 .iter()
@@ -302,6 +303,11 @@ mod tests {
             matches!(object, Object::HardwareAuthority(_))
                 && rights == sumi_abi::HARDWARE_AUTHORITY_RIGHTS
         }));
+        // The ramdisk: readable and mappable, never writable.
+        assert!(handles.iter().any(|&(ref object, rights)| {
+            matches!(object, Object::Memory(_)) && rights == INITRD_RIGHTS
+        }));
+        assert_eq!(INITRD_RIGHTS & sumi_abi::rights::WRITE, 0);
     });
 
     ktest!(authority_rules_hold, {
@@ -362,8 +368,7 @@ mod tests {
                 "root_job",
                 "identity_authority",
                 "hardware_authority",
-                "echo_elf",
-                "cores_elf",
+                "initrd",
                 "debug_authority"
             ],
             "init's bootstrap"

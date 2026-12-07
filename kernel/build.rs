@@ -2,11 +2,13 @@ fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     println!("cargo:rustc-link-arg=-T{dir}/linker.ld");
     println!("cargo:rerun-if-changed=linker.ld");
-    // The kernel embeds userspace programs (the test fixtures only with the `ktest` feature);
-    // `cargo xtask` builds them and passes their paths in these variables.
-    let mut embedded = vec!["SUMI_INIT_ELF"];
+    // A ktest kernel embeds userspace programs (test fixtures); `cargo xtask` builds them and
+    // passes their paths in these variables. A normal kernel embeds none: it starts init from
+    // the ramdisk.
+    let mut embedded = vec![];
     if std::env::var_os("CARGO_FEATURE_KTEST").is_some() {
         embedded.extend([
+            "SUMI_CORES_ELF",
             "SUMI_TEST_FAULT_NULL_ELF",
             "SUMI_TEST_BAD_PTR_ELF",
             "SUMI_TEST_HANDLE_RULES_ELF",

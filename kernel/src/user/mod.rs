@@ -7,24 +7,22 @@ pub mod process;
 pub mod syscalls;
 pub mod usercopy;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use sumi_abi::HARDWARE_AUTHORITY_RIGHTS;
+use sumi_abi::{HARDWARE_AUTHORITY_RIGHTS, rights};
+use sumi_initrd::Archive;
 
+use crate::boot;
 use crate::object::authority::{self, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS};
 use crate::object::job::Job;
-use crate::object::memory::{MemoryObject, VMO_RIGHTS};
+use crate::object::memory::MemoryObject;
 use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
 
-/// The first userspace program (`user/init`), built by `cargo xtask` and embedded here.
-pub static INIT_ELF: &[u8] = include_bytes!(env!("SUMI_INIT_ELF"));
-
-/// The echo program (`user/echo`), which init starts from the memory object `echo_elf`.
-pub static ECHO_ELF: &[u8] = include_bytes!(env!("SUMI_ECHO_ELF"));
-
-/// The cores demo (`user/cores`), which init starts from the memory object `cores_elf` after
-/// echo: one thread per core adding to a counter under a futex mutex.
+/// Test fixture: the cores demo (`user/cores`, also `bin/cores` in the ramdisk): one thread
+/// per core adding to a counter under a futex mutex.
+#[cfg(feature = "ktest")]
 pub static CORES_ELF: &[u8] = include_bytes!(env!("SUMI_CORES_ELF"));
 
 /// Test fixture (`user/testprogs`): dereferences a null pointer.
@@ -188,20 +186,40 @@ pub static TEST_IRQ_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_IRQ_RULES_
 #[cfg(feature = "ktest")]
 pub static TEST_HW_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HW_RULES_ELF"));
 
-/// What init is started with (ruling R4): its bootstrap handles, and their names (each
-/// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority`,
-/// `hardware_authority`, `echo_elf` and `cores_elf` (memory objects holding [`ECHO_ELF`] and
-/// [`CORES_ELF`], charged to the root job), then `debug_authority` only if SIP is off (see [`authority`]). Panics if the root job
-/// has no room for the images: a boot failure, not a user-reachable path.
-pub fn init_bootstrap() -> (Vec<(Object, u32)>, Vec<u8>) {
-    let image = |name: &str, elf: &[u8]| {
-        let vmo = MemoryObject::create(&Job::root(), elf.len() as u64)
-            .unwrap_or_else(|e| panic!("init: no room for the {name} image: {e:?}"));
-        vmo.write(0, elf).expect("the object holds the image");
-        vmo
-    };
-    let echo = image("echo", ECHO_ELF);
-    let cores = image("cores", CORES_ELF);
+/// The rights of init's `initrd` handle (spec §8.2): it can read, map and pass the ramdisk on,
+/// never write it.
+pub const INITRD_RIGHTS: u32 = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
+
+/// The ramdisk module's path ends in this.
+const INITRD_SUFFIX: &str = "/sumi.initrd";
+
+/// The bytes of the ramdisk module, the one whose path ends in `/sumi.initrd`, if the
+/// bootloader loaded it.
+pub fn initrd_module() -> Option<&'static [u8]> {
+    boot::modules()
+        .find(|m| m.path.ends_with(INITRD_SUFFIX))
+        .map(|m| m.bytes)
+}
+
+/// The initial ramdisk (spec §8.1): a copy of the module in a memory object charged to the
+/// root job (for init's `initrd` handle), and the archive over the module's bytes. Panics if
+/// the bootloader loaded no ramdisk or the root job has no room for the copy: a boot failure,
+/// not a user-reachable path.
+pub fn initrd() -> (Arc<MemoryObject>, Archive<'static>) {
+    let bytes = initrd_module().unwrap_or_else(|| panic!("no initrd module"));
+    let object = MemoryObject::create(&Job::root(), bytes.len() as u64)
+        .unwrap_or_else(|e| panic!("initrd: cannot copy the ramdisk into memory: {e:?}"));
+    object
+        .write(0, bytes)
+        .expect("the object holds the ramdisk");
+    (object, Archive::new(bytes))
+}
+
+/// What init is started with (ruling R4, spec §8.2): its bootstrap handles, and their names
+/// (each followed by a NUL). They are `debug_log`, `root_job`, `identity_authority`,
+/// `hardware_authority`, `initrd` (the ramdisk's memory object `initrd`, with
+/// [`INITRD_RIGHTS`]), then `debug_authority` only if SIP is off (see [`authority`]).
+pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>) {
     let mut handles = alloc::vec![
         (Object::DebugLog, DEBUG_LOG_RIGHTS),
         (Object::Job(Job::root()), JOB_RIGHTS),
@@ -213,12 +231,10 @@ pub fn init_bootstrap() -> (Vec<(Object, u32)>, Vec<u8>) {
             Object::HardwareAuthority(authority::hardware_authority()),
             HARDWARE_AUTHORITY_RIGHTS,
         ),
-        (Object::Memory(echo), VMO_RIGHTS),
-        (Object::Memory(cores), VMO_RIGHTS),
+        (Object::Memory(initrd), INITRD_RIGHTS),
     ];
     let mut names =
-        b"debug_log\0root_job\0identity_authority\0hardware_authority\0echo_elf\0cores_elf\0"
-            .to_vec();
+        b"debug_log\0root_job\0identity_authority\0hardware_authority\0initrd\0".to_vec();
     if let Some(debug) = authority::debug_authority() {
         handles.push((Object::DebugAuthority(debug), DEBUG_AUTHORITY_RIGHTS));
         names.extend_from_slice(b"debug_authority\0");
@@ -234,8 +250,7 @@ pub mod test_hooks {
     use crate::object::{Object, authority};
     use crate::user::process::Process;
 
-    /// The hardware authority, with the rights init gets, for a test program's bootstrap
-    /// (until init passes it on, Task 7).
+    /// The hardware authority, with the rights init gets, for a test program's bootstrap.
     pub fn hardware_authority() -> (Object, u32) {
         (
             Object::HardwareAuthority(authority::hardware_authority()),
@@ -1955,43 +1970,58 @@ mod tests {
         );
     });
 
+    ktest!(initrd_module_present, {
+        // The bootloader loaded the ramdisk, and its programs are there; `bin/mizu` is an ELF
+        // the loader accepts.
+        let module = initrd_module().expect("the ramdisk module is loaded");
+        let (object, archive) = initrd();
+        let elf = archive.find("bin/mizu").expect("bin/mizu in the ramdisk");
+        sumi_elf::parse(elf).expect("bin/mizu is an ELF the loader accepts");
+        for path in ["bin/echo", "bin/cores"] {
+            assert!(archive.find(path).is_some(), "{path} in the ramdisk");
+        }
+        // The memory object holds a copy of the whole module.
+        assert!(object.size() >= module.len() as u64);
+        let mut copy = alloc::vec![0u8; module.len()];
+        object.read(0, &mut copy).expect("in range");
+        assert!(copy == module, "the object holds the ramdisk");
+    });
+
     ktest!(init_echo_round_trip, {
-        // Boot as kmain does: init with its bootstrap, in the root job, as root.
-        let (handles, names) = init_bootstrap();
+        // Boot as kmain does: mizu from the ramdisk, with its bootstrap, in the root job, as
+        // root. (Task 11 deletes this test: mizu becomes a supervisor that never exits.)
+        let (initrd, archive) = initrd();
+        let elf = archive.find("bin/mizu").expect("bin/mizu in the ramdisk");
+        let (handles, names) = init_bootstrap(initrd);
         let mut spawned = None;
         let log = crate::klog::capture(|| {
-            let (pid, init) = process::spawn(
-                &Job::root(),
-                INIT_ELF,
-                "init",
-                Identity::ROOT,
-                handles,
-                &names,
-            )
-            .expect("init loads");
-            spawned = Some((pid, init.wait_exit()));
+            let (pid, mizu) =
+                process::spawn(&Job::root(), elf, "mizu", Identity::ROOT, handles, &names)
+                    .expect("mizu loads");
+            spawned = Some((pid, mizu.wait_exit()));
         });
-        let (init_pid, status) = spawned.expect("init was spawned");
+        let (mizu_pid, status) = spawned.expect("mizu was spawned");
         assert_eq!(status, Exited(0), "captured log:\n{log}");
         let lines: Vec<&str> = log
             .lines()
-            .filter(|l| l.starts_with("init ") || l.starts_with("echo "))
+            .filter(|l| l.starts_with("mizu ") || l.starts_with("echo "))
             .collect();
         assert_eq!(lines.len(), 4, "captured log:\n{log}");
-        assert_eq!(lines[0], "init hello from userspace");
+        assert_eq!(lines[0], "mizu hello from userspace");
         assert_eq!(
             lines[1],
-            alloc::format!("echo message \"ping\" from pid {init_pid} uid 0")
+            alloc::format!("echo message \"ping\" from pid {mizu_pid} uid 0")
         );
-        // The echo's pid is read from init's line, which must also name its uid.
+        // The echo's pid is read from mizu's line, which must also name its uid.
         let reply = lines[2]
-            .strip_prefix("init reply \"pong\" from pid ")
+            .strip_prefix("mizu reply \"pong\" from pid ")
             .and_then(|rest| rest.strip_suffix(" uid 1000"))
             .unwrap_or_else(|| panic!("unexpected reply line {:?}", lines[2]));
         let echo_pid: u64 = reply.parse().expect("a pid");
-        assert!(echo_pid > init_pid, "echo started after init");
-        // Then the cores demo, which logs its own line (see `cores_demo_counts_exact`).
-        assert_eq!(lines[3], "init cores exited with 0", "captured log:\n{log}");
+        assert!(echo_pid > mizu_pid, "echo started after mizu");
+        // Then the cores demo (from the ramdisk too), which logs its own line (see
+        // `cores_demo_counts_exact`).
+        assert_eq!(lines[3], "mizu cores exited with 0", "captured log:\n{log}");
         assert!(
             log.lines()
                 .any(|l| l.starts_with("cores 4 threads on cores ")

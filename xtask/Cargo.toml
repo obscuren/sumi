@@ -4,3 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+
+[dependencies]
+sumi-initrd = { path = "../crates/sumi-initrd", features = ["std"] }

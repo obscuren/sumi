@@ -178,6 +178,61 @@ fn boot_ktest(root: &Path, cmdline: &str, cores: u32) -> Result<qemu::Status, St
     Ok(status)
 }
 
+/// The normal boot check's script (non-test kernel and ramdisk): the ramdisk, then init
+/// (`mizu`) exchanging a message with `echo` and running the `cores` demo, as phase 5's init
+/// did.
+const NORMAL_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "initrd",
+        text: " files, ",
+    },
+    qemu::Step::Expect {
+        tag: "mizu",
+        text: "hello from userspace",
+    },
+    qemu::Step::Expect {
+        tag: "echo",
+        text: "message \"ping\" from pid ",
+    },
+    qemu::Step::Expect {
+        tag: "mizu",
+        text: "reply \"pong\" from pid ",
+    },
+    qemu::Step::Expect {
+        tag: "cores",
+        text: "counter 400000 exact",
+    },
+    qemu::Step::Expect {
+        tag: "mizu",
+        text: "cores exited with 0",
+    },
+    qemu::Step::Expect {
+        tag: "kmain",
+        text: "mizu: exited with 0",
+    },
+];
+
+/// Lines that fail the normal boot check at once (besides a `PANIC` line).
+const NORMAL_BOOT_FAIL_ON: &[(&str, &str)] = &[
+    ("kmain", "mizu: ended with"),
+    ("mizu", "cores killed by vector"),
+];
+
+/// Seconds the normal boot check may take.
+const NORMAL_BOOT_TIMEOUT: u64 = 120;
+
+/// Boots the normal (non-test) kernel and ramdisk and checks [`NORMAL_BOOT`].
+fn normal_boot_check(root: &Path) -> Result<(), String> {
+    image::build(root, "", false)?;
+    write_disk(root, true)?;
+    qemu::run_until(
+        qemu::headless_command(root, qemu::CORES),
+        NORMAL_BOOT,
+        NORMAL_BOOT_FAIL_ON,
+        std::time::Duration::from_secs(NORMAL_BOOT_TIMEOUT),
+    )
+}
+
 /// The test that needs system integrity protection off, run in a boot of its own (ruling R5).
 const SIP_OFF_TEST: &str = "sumi_kernel::object::authority::tests::debug_authority_reads_any";
 
@@ -198,7 +253,8 @@ const AP_FAIL_FLAG: &str = "sumi.test_ap_fail";
 const AP_FAIL_WARNING: &str = "given up on (test)";
 
 /// Host tests (default members only, never `--workspace`), kernel clippy (warnings are errors),
-/// then the in-kernel tests: one boot for all normal tests, one boot per `should_panic` test,
+/// the normal boot check ([`NORMAL_BOOT`]), then the in-kernel tests: one boot for all normal
+/// tests, one boot per `should_panic` test,
 /// one boot with SIP off for [`SIP_OFF_TEST`], one with failed AP starts for [`AP_FAIL_TEST`],
 /// and one single-core boot for [`SMP1_TEST`]. All but the last run on [`qemu::CORES`] cores.
 fn test(root: &Path) -> Result<ExitCode, String> {
@@ -217,8 +273,15 @@ fn test(root: &Path) -> Result<ExitCode, String> {
         return Ok(ExitCode::FAILURE);
     }
 
+    let mut ok = normal_boot_check(root)
+        .inspect_err(|e| eprintln!("xtask: normal boot check failed: {e}"))
+        .is_ok();
+    if ok {
+        println!("xtask: normal boot check passed");
+    }
+
     let full = boot_ktest(root, "", qemu::CORES)?;
-    let mut ok = full.success;
+    ok &= full.success;
     let lines: Vec<&str> = full.output.lines().map(str::trim_end).collect();
     let should_panic: Vec<&str> = lines
         .iter()

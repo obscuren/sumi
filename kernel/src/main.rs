@@ -69,28 +69,44 @@ pub extern "C" fn kmain() -> ! {
 }
 
 /// The rest of the boot flow, as the first kernel thread (on a guarded kernel stack): starts the
-/// other cores, then the tests or init. When it returns, only the idle threads are left.
+/// other cores, then the tests or init (`mizu`, from the ramdisk). When it returns, only the
+/// idle threads are left.
 fn kmain_thread() {
     smp::start_aps();
     #[cfg(feature = "ktest")]
     ktest::run(boot::cmdline());
     #[cfg(not(feature = "ktest"))]
     {
-        // Init gets the debug log, the root job and the authorities (ruling R4).
-        let (handles, names) = user::init_bootstrap();
+        let (initrd, archive) = user::initrd();
+        let mizu = archive
+            .find("bin/mizu")
+            .unwrap_or_else(|| panic!("initrd has no bin/mizu"));
+        let files = archive
+            .entries()
+            .map_while(Result::ok)
+            .filter(|e| e.kind == sumi_initrd::EntryKind::File)
+            .count();
+        kok!(
+            tag: "initrd",
+            "{} files, {} KiB",
+            files,
+            archive.bytes().len().div_ceil(1024)
+        );
+        // Init gets the debug log, the root job, the authorities and the ramdisk (spec §8.2).
+        let (handles, names) = user::init_bootstrap(initrd);
         let (_, init) = user::process::spawn(
             &Job::root(),
-            user::INIT_ELF,
-            "init",
+            mizu,
+            "mizu",
             user::identity::Identity::ROOT,
             handles,
             &names,
         )
-        .unwrap_or_else(|e| panic!("init: cannot load: {e:?}"));
+        .unwrap_or_else(|e| panic!("mizu: cannot load: {e:?}"));
         let status = init.wait_exit();
         match status {
-            sched::ExitStatus::Exited(code) => kinfo!(tag: "kmain", "init: exited with {code}"),
-            killed => kinfo!(tag: "kmain", "init: ended with {killed:?}"),
+            sched::ExitStatus::Exited(code) => kinfo!(tag: "kmain", "mizu: exited with {code}"),
+            killed => kinfo!(tag: "kmain", "mizu: ended with {killed:?}"),
         }
     }
 }

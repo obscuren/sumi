@@ -83,13 +83,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "init"
-version = "0.1.0"
-dependencies = [
- "sumi-rt",
-]
-
-[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -111,6 +104,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
 dependencies = [
  "scopeguard",
+]
+
+[[package]]
+name = "mizu"
+version = "0.1.0"
+dependencies = [
+ "sumi-initrd",
+ "sumi-rt",
 ]
 
 [[package]]
@@ -172,6 +173,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-initrd"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-kernel"
 version = "0.1.0"
 dependencies = [
@@ -181,6 +186,7 @@ dependencies = [
  "sumi-acpi",
  "sumi-elf",
  "sumi-fbcon",
+ "sumi-initrd",
  "sumi-pmm",
  "sumi-style",
  "x86_64",
@@ -240,3 +246,6 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "sumi-initrd",
+]
