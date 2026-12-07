@@ -73,7 +73,7 @@ use crate::object::channel::Bootstrap;
 use crate::object::handle::HandleTable;
 use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES, entry_bytes, remove_first};
 use crate::object::timer::{TIMER_COUNT_BYTES, TimerCount};
-use crate::object::wait::{self, ExitSignal, Freed, ObserverList, Waitable, WaiterList};
+use crate::object::wait::{self, ExitSignal, ObserverList, Waitable, WaiterList};
 use crate::sched::{self, ExitStatus, Thread, ThreadId, UserThread};
 use crate::sync::{IrqSpinLock, Mutex, MutexGuard};
 
@@ -531,18 +531,16 @@ impl Process {
         if live.is_some() {
             self.job.remove_process(self.pid);
         }
-        // Every handle leaves the table: the observations made through them are cancelled
-        // under its lock (see `wait::cancel_observers`), and everything is dropped after it.
-        let mut freed = Freed::new();
-        let handles = {
-            let mut table = self.handles.lock();
-            let handles = core::mem::replace(&mut *table, HandleTable::new(&self.job));
-            handles.for_each(|h, object| {
-                freed.append(wait::cancel_observers(object, self.pid, h));
-            });
-            handles
-        };
-        drop(freed);
+        // Every handle leaves the table at once, under its lock; the table that replaces it
+        // stays empty (the process's threads have all ended and a thread made now is refused,
+        // see `start_created`; or nothing holds the process any more). Then the observations made through each handle are cancelled,
+        // handle by handle, with no table lock held (see `wait::cancel_observers`): each cancel
+        // is one walk of one observer list, so no stretch with interrupts off grows with how
+        // many handles the process held (invariant L7). And everything is dropped after.
+        let handles = core::mem::replace(&mut *self.handles.lock(), HandleTable::new(&self.job));
+        handles.for_each(|h, object| {
+            drop(wait::cancel_observers(object, self.pid, h));
+        });
         drop(handles);
         let space = self.space.lock().take();
         drop(space);

@@ -339,9 +339,12 @@ impl Port {
     }
 
     /// Links the packet of the observation `obs`, set to `packet`, at the tail of the queue and
-    /// wakes the first taker and the threads waiting for the port's signal. Never allocates or
-    /// fails. Called by `ObserverList::notify`, under the observation's list's lock, holding
-    /// this port.
+    /// wakes the first taker (one thread: constant work). Never allocates or fails. Called by
+    /// `ObserverList::notify`, under the observation's list's lock, holding this port; the
+    /// threads waiting for the port's signal are woken by `notify` once it has let go of that
+    /// lock ([`WaiterList::wake_all`] of [`waiters`](Port::waiters)), so no walk of a waiter
+    /// list, which grows with how many threads users park on the port, runs under an observer
+    /// list's lock (invariant L7).
     ///
     /// # Safety
     ///
@@ -371,7 +374,6 @@ impl Port {
             q.last = obs;
             q.wake_first_taker();
         }
-        self.waiters.wake_all();
     }
 
     /// Takes the packet of the observation `obs` back out of the queue if it is still there;

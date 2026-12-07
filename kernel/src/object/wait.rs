@@ -20,7 +20,12 @@
 //! object's state does so first and calls [`WaiterList::wake_all`] afterwards. So a change
 //! either comes before the check, which sees it, or its `wake_all` finds the node and wakes the
 //! waiter (or, if it has not blocked yet, makes it check again instead of blocking). A woken
-//! waiter unlinks and checks again, so a spurious wakeup only costs a check. A deadline is
+//! waiter unlinks and checks again, so a spurious wakeup only costs a check. `wake_all` takes
+//! the waiters off the list in batches of at most [`WAKE_BATCH`], letting go of the list's lock
+//! between batches, and only those linked before it began: one that links meanwhile links after
+//! the change, so its check sees it (see [`WaiterList::wake_all`]). Linking and unlinking are
+//! constant work, so no hold of a waiter list's lock grows with how many threads wait on it
+//! (invariant L7). A deadline is
 //! absolute (nanoseconds since boot, the clock `clock_get` returns) and kept in its core's
 //! timer queue (`sched::timer`): once the tick sees it due, the core's deferred-work thread
 //! (`sched::deferred`) wakes the waiter, whose check then reports `TimedOut`. A waiter whose process is killed is woken the same way and gives
@@ -160,13 +165,13 @@
 //! reads the object's signals there, and lets go of it before it takes a port's lock. A
 //! process's list of threads nests the handle table only to insert a thread's handle; no cancel
 //! runs under it. Cancels run under the handle table they take the handle out of (closing,
-//! moving, spawning) or, at a process's end, under its table's lock after the table was
-//! emptied. No last reference to anything is dropped under any of these locks, nor in
-//! interrupt context (see "Dropping what a post upgraded"): not to a process, channel end,
-//! memory object, thread or port; nor to a timer, whose teardown takes a timer queue's lock;
-//! nor to an interrupt, whose teardown takes the irq table's; nor to a DMA object, whose
-//! teardown takes the PCI configuration lock and releases memory objects. Ports, timers and
-//! interrupt objects assert it in their `Drop` (interrupts are on).
+//! moving, spawning) or, at a process's end, after its table was emptied under its lock, with
+//! no table lock held, one handle at a time. No last reference to anything is dropped under any
+//! of these locks, nor in interrupt context (see "Dropping what a post upgraded"): not to a
+//! process, channel end, memory object, thread or port; nor to a timer, whose teardown takes a
+//! timer queue's lock; nor to an interrupt, whose teardown takes the irq table's; nor to a DMA
+//! object, whose teardown takes the PCI configuration lock and releases memory objects. Ports,
+//! timers and interrupt objects assert it in their `Drop` (interrupts are on).
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -225,51 +230,146 @@ pub fn deadline_after(ns: u64) -> Option<u64> {
     deadline_arg(time::nanos_since_boot().saturating_add(ns))
 }
 
-/// The threads waiting on one object: an intrusive list of nodes on their kernel stacks.
+/// The most waiters a wake takes off a [`WaiterList`] in one hold of its lock
+/// ([`WaiterList::wake_all`]): the deferred-work thread's batch (`sched::deferred`).
+pub const WAKE_BATCH: usize = sched::deferred::DEFERRED_BATCH;
+
+/// The threads waiting on one object: an intrusive list of nodes on their kernel stacks,
+/// newest first. A node links at the front and leaves from wherever it is, in constant work
+/// either way; a wake takes nodes from the back, oldest first.
 pub struct WaiterList {
-    head: IrqSpinLock<NodePtr>,
+    nodes: IrqSpinLock<Nodes>,
 }
 
-/// A link in a [`WaiterList`]; null ends the list.
-#[derive(Clone, Copy)]
-struct NodePtr(*mut WaitNode);
+/// A [`WaiterList`]'s nodes and its count of wakes, guarded by its lock.
+struct Nodes {
+    /// The newest node; null if the list is empty.
+    first: *mut WaitNode,
+    /// The oldest node; null if the list is empty.
+    last: *mut WaitNode,
+    /// How many wakes have begun on the list. A node records it as it links, so a wake can
+    /// tell the nodes linked before it began from those linked since (see
+    /// [`WaiterList::wake_all`]).
+    wakes: u64,
+}
 
-// SAFETY: a `NodePtr` is only followed under the lock of the list it is in, and points at a
-// node that its thread keeps alive and in place until it unlinks it under that same lock.
-unsafe impl Send for NodePtr {}
+// SAFETY: the node pointers are only followed under the lock of the list they are in, and
+// point at nodes that their threads keep alive and in place until they unlink them under that
+// same lock (or a wake takes them off under it).
+unsafe impl Send for Nodes {}
+
+impl Nodes {
+    /// Takes `node` off the list.
+    ///
+    /// # Safety
+    ///
+    /// `node` is on this list, whose lock is held.
+    unsafe fn remove(&mut self, node: *mut WaitNode) {
+        // SAFETY: the caller's guarantee: `node` and its neighbours are on this list, and
+        // valid under its lock.
+        unsafe {
+            let (prev, next) = ((*node).prev, (*node).next);
+            if prev.is_null() {
+                self.first = next;
+            } else {
+                (*prev).next = next;
+            }
+            if next.is_null() {
+                self.last = prev;
+            } else {
+                (*next).prev = prev;
+            }
+            (*node).linked = false;
+        }
+    }
+}
 
 /// One thread waiting on one list.
 struct WaitNode {
-    /// The waiting thread, alive while the node is linked: it unlinks the node before it can
-    /// exit (see `sched::block_on`).
+    /// The waiting thread, alive while the node is on its list: it takes the node off (or
+    /// finds a wake took it off) under the list's lock before it can exit (see
+    /// `sched::block_on`).
     thread: *const Thread,
     /// The list it is linked into.
     list: *const WaiterList,
+    /// The next newer node; null for the newest.
+    prev: *mut WaitNode,
+    /// The next older node; null for the oldest.
     next: *mut WaitNode,
+    /// The list's count of wakes when it linked.
+    wakes: u64,
+    /// Whether it is on its list: [`unlink`] takes it off only if no wake has.
+    linked: bool,
 }
 
 impl WaiterList {
     pub const fn new() -> WaiterList {
         WaiterList {
-            head: IrqSpinLock::new(NodePtr(ptr::null_mut())),
+            nodes: IrqSpinLock::new(Nodes {
+                first: ptr::null_mut(),
+                last: ptr::null_mut(),
+                wakes: 0,
+            }),
         }
     }
 
-    /// Wakes every thread waiting on this list; each checks its condition again. Call after
-    /// changing the state the waiters check, with the lock guarding it released.
+    /// Wakes every thread that was waiting on this list when the call began; each checks its
+    /// condition again. Call after changing the state the waiters check, with the lock
+    /// guarding it released.
+    ///
+    /// The waiters are taken off the list and woken oldest first, at most [`WAKE_BATCH`] per
+    /// hold of the list's lock, which is let go between batches: so one hold does constant
+    /// work however many threads users park on one object (invariant L7), and a deferred-work
+    /// thread's wakes (a timer's fire, an interrupt's delivery, a port's posts) stay within its
+    /// budget. Only the waiters linked before this call began are taken: their nodes record an
+    /// older count of wakes than the one it bumps, and lie behind every node linked since.
+    ///
+    /// No waiter misses the change for it. One linked before the call is taken off and woken
+    /// by one of its batches, unless it has left on its own first (its check saw the change,
+    /// or its deadline passed). One that links after the call began, between two batches or
+    /// during one, links under the list's lock after this call bumped the count under it, and
+    /// so after the change, which the caller made before calling: its check, which comes after
+    /// its link (see "Waiting without lost wakeups"), sees the change. So it needs no wake, and
+    /// leaving it on the list costs nothing; a waiter that keeps coming back cannot keep the
+    /// call going either.
     pub fn wake_all(&self) {
-        self.for_each_waiter(sched::wake_waiter);
+        let mut nodes = self.nodes.lock();
+        let began = nodes.wakes;
+        nodes.wakes += 1;
+        loop {
+            for _ in 0..WAKE_BATCH {
+                let at = nodes.last;
+                // SAFETY: a node on the list is valid under its lock, held here.
+                if at.is_null() || unsafe { (*at).wakes } > began {
+                    return;
+                }
+                #[cfg(feature = "ktest")]
+                sched::budget::step();
+                // SAFETY: `at` is on this list, whose lock is held. Its thread is alive: it
+                // cannot leave its wait before it takes this lock to unlink, and then finds
+                // the node already off the list and leaves it alone.
+                unsafe {
+                    nodes.remove(at);
+                    sched::wake_waiter(&*(*at).thread);
+                }
+            }
+            // Between batches the lock is free: interrupts come back on (unless the caller
+            // holds another spinning lock), and the waiters can link and leave.
+            drop(nodes);
+            nodes = self.nodes.lock();
+        }
     }
 
-    /// Calls `f` for every thread waiting on this list, holding the list's lock.
+    /// Calls `f` for every thread waiting on this list, holding the list's lock: for a list
+    /// with at most one waiter (a deferred-work thread's own, `sched::deferred::kick`).
     pub fn for_each_waiter(&self, mut f: impl FnMut(&Thread)) {
-        let head = self.head.lock();
-        let mut at = head.0;
+        let nodes = self.nodes.lock();
+        let mut at = nodes.first;
         while !at.is_null() {
             #[cfg(feature = "ktest")]
             sched::budget::step();
-            // SAFETY: a linked node stays valid and in place until it is unlinked, which needs
-            // this list's lock, held here.
+            // SAFETY: a linked node stays valid and in place until it is taken off the list,
+            // which needs this list's lock, held here.
             let node = unsafe { &*at };
             // SAFETY: its thread is alive while the node is linked (see `WaitNode::thread`).
             f(unsafe { &*node.thread });
@@ -280,11 +380,11 @@ impl WaiterList {
     /// How many nodes are linked.
     #[cfg(feature = "ktest")]
     pub fn linked_count(&self) -> usize {
-        let head = self.head.lock();
-        let (mut n, mut at) = (0, head.0);
+        let nodes = self.nodes.lock();
+        let (mut n, mut at) = (0, nodes.first);
         while !at.is_null() {
             n += 1;
-            // SAFETY: as in `wake_all`.
+            // SAFETY: as in `for_each_waiter`.
             at = unsafe { (*at).next };
         }
         n
@@ -319,14 +419,18 @@ impl WaitNodes {
         const UNLINKED: WaitNode = WaitNode {
             thread: ptr::null(),
             list: ptr::null(),
+            prev: ptr::null_mut(),
             next: ptr::null_mut(),
+            wakes: 0,
+            linked: false,
         };
         WaitNodes {
             nodes: [UNLINKED; MAX_NODES],
         }
     }
 
-    /// Links one node for `thread` into each of `lists` (at most [`MAX_WAIT_LISTS`]).
+    /// Links one node for `thread` into each of `lists` (at most [`MAX_WAIT_LISTS`]), at the
+    /// front.
     ///
     /// # Safety
     ///
@@ -338,16 +442,25 @@ impl WaitNodes {
         for (i, &list) in lists.iter().enumerate() {
             // SAFETY: `i < MAX_NODES`, so this is a node of `self.nodes`.
             let node = unsafe { first.add(i) };
-            let mut head = list.head.lock();
-            // SAFETY: `node` is not linked anywhere yet, so nothing else refers to it.
+            let mut nodes = list.nodes.lock();
+            // SAFETY: `node` is not linked anywhere yet, so nothing else refers to it; the
+            // list's nodes are ours under its lock.
             unsafe {
                 node.write(WaitNode {
                     thread: ptr::from_ref(thread),
                     list: ptr::from_ref(list),
-                    next: head.0,
-                })
-            };
-            head.0 = node;
+                    prev: ptr::null_mut(),
+                    next: nodes.first,
+                    wakes: nodes.wakes,
+                    linked: true,
+                });
+                if nodes.first.is_null() {
+                    nodes.last = node;
+                } else {
+                    (*nodes.first).prev = node;
+                }
+            }
+            nodes.first = node;
         }
         Linked {
             first,
@@ -362,7 +475,8 @@ impl Default for WaitNodes {
     }
 }
 
-/// Unlinks the nodes [`WaitNodes::link`] linked.
+/// Unlinks the nodes [`WaitNodes::link`] linked, those a wake has not taken off already.
+/// Constant work per node.
 ///
 /// # Safety
 ///
@@ -374,16 +488,13 @@ pub unsafe fn unlink(linked: Linked) {
         let node = unsafe { linked.first.add(i) };
         // SAFETY: `list` was set by `link` and the list is alive; only this thread writes it.
         let list = unsafe { &*(*node).list };
-        let mut head = list.head.lock();
-        let mut at: *mut *mut WaitNode = &raw mut head.0;
-        // SAFETY: under the list's lock every node linked into it is valid, and `node` is one
-        // of them, so the walk reaches it before the end of the list.
+        let mut nodes = list.nodes.lock();
+        // SAFETY: `linked` is only written under the list's lock, held here; if it is set, the
+        // node is on this list.
         unsafe {
-            while *at != node {
-                assert!(!(*at).is_null(), "wait: a node is missing from its list");
-                at = &raw mut (**at).next;
+            if (*node).linked {
+                nodes.remove(node);
             }
-            *at = (*node).next;
         }
     }
 }
@@ -949,7 +1060,8 @@ impl ObserverList {
 
     /// Posts every armed observation that asks for any of the signals the object asserts now:
     /// marks it posted and links its packet into its port (`data[1]` those signals), or frees
-    /// it if its port is gone. Called wherever the object's `wake_all` is, after its own lock is
+    /// it if its port is gone; then, past the list's lock, wakes the threads waiting for those
+    /// ports' signal. Called wherever the object's `wake_all` is, after its own lock is
     /// released, in thread context and never under a spinning lock (asserted: interrupts are
     /// on), through [`notify_unlocked`](ObserverList::notify_unlocked) or a [`Notify`]; a
     /// timer's fire and an interrupt's post call it from a deferred-work thread. It never
@@ -1048,6 +1160,17 @@ impl ObserverList {
                 !at.is_null()
             };
             drop(freed);
+            // The threads waiting for the posted ports' signal, woken past the list's lock
+            // (`Port::post` does not): a port's waiters are as many as users park there, and
+            // `wake_all` takes them in batches, letting go of their list's lock between
+            // batches. Each port once; the packets are queued already, so a waiter that links
+            // from now on sees them.
+            for (i, port) in kept.iter().enumerate() {
+                let Some(port) = port else { break };
+                if !kept[..i].iter().flatten().any(|k| Arc::ptr_eq(k, port)) {
+                    port.waiters().wake_all();
+                }
+            }
             #[cfg(feature = "ktest")]
             tests::before_drop_kept(self, &kept);
             drop(kept);
@@ -1065,6 +1188,8 @@ impl ObserverList {
         let mut list = self.lock();
         let mut at = list.head.first;
         while !at.is_null() {
+            #[cfg(feature = "ktest")]
+            sched::budget::step();
             // SAFETY: as in `notify`.
             let (next, state) = unsafe {
                 let links = &*(*at).links.get();
@@ -1230,6 +1355,8 @@ pub fn observe(
             let mut live = 0;
             let mut at = list.head.first;
             while !at.is_null() {
+                #[cfg(feature = "ktest")]
+                sched::budget::step();
                 // SAFETY: as in `notify`.
                 let o = unsafe { &*at };
                 // SAFETY: as in `notify`.
@@ -1279,8 +1406,12 @@ pub fn observe(
 /// process, or dropped with the process's table): an armed one goes, and a posted one whose
 /// packet is still queued in its port goes with its packet (Review Focus 2). One whose packet
 /// a reader has taken is left to that reader, which consumes it. Call after the handle has
-/// left the table, under the table's lock (so no `observe` through it can be under way), never
-/// under an object's own lock; drop the result once no spinning lock is held.
+/// left the table under the table's lock, either still holding it or once it has been let go:
+/// an `observe` holds that lock from its check that the handle names the object until it has
+/// linked, so once the handle has left, none through it is under way and none can begin (a
+/// handle value is never reissued). Never under an object's own lock; drop the result once no
+/// spinning lock is held. One walk of the object's observer list (at most
+/// [`OBSERVERS_PER_OBJECT`] observations).
 pub fn cancel_observers(object: &Object, owner_pid: u64, handle: Handle) -> Freed {
     match observers_of(object) {
         Some(list) => list.cancel(owner_pid, handle),
