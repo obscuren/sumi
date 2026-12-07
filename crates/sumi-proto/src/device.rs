@@ -15,6 +15,14 @@ pub const ISA_NAME_MAX: usize = 16;
 /// The number of PCI base address registers.
 pub const BARS: usize = 6;
 
+/// The largest encoded [`DeviceInfo`] (a PCI one with every option is under 400 bytes): the
+/// buffer the device manager encodes into and a driver reads into.
+pub const DEVICE_INFO_MAX: usize = 512;
+
+/// The dwords of a PCI function's configuration space a driver is given: the first 256 bytes
+/// (the header and the capability list).
+pub const PCI_CONFIG_DWORDS: usize = 64;
+
 /// The short name of an ISA device (`i8042`): 1 to [`ISA_NAME_MAX`] bytes of UTF-8, held
 /// inline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,15 +52,23 @@ impl IsaName {
 }
 
 /// Where the device sits.
+// A PCI function's 256 bytes of configuration space make it much larger than an ISA name;
+// there is one per driver start, so the size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bus {
     /// A PCI function: `bdf` is `bus << 8 | device << 3 | function`; `class` is the class
     /// code, subclass and programming interface (`class << 16 | subclass << 8 | prog_if`).
+    /// `config` is its configuration space as the device manager read it before starting the
+    /// driver (dword `i` at offset `4 i`): a driver has no configuration access of its own,
+    /// and finds its capabilities (virtio's structures, MSI-X) here. Like the device, it is
+    /// untrusted.
     Pci {
         bdf: u16,
         vendor: u16,
         device: u16,
         class: u32,
+        config: [u32; PCI_CONFIG_DWORDS],
     },
     /// An ISA device at fixed resources, by name.
     Isa { name: IsaName },
@@ -134,12 +150,16 @@ impl<'a> Body<'a> for DeviceInfo {
                 vendor,
                 device,
                 class,
+                config,
             } => {
                 w.u8(PCI)?;
                 w.u16(*bdf)?;
                 w.u16(*vendor)?;
                 w.u16(*device)?;
                 w.u32(*class)?;
+                for dword in config {
+                    w.u32(*dword)?;
+                }
             }
             Bus::Isa { name } => {
                 w.u8(ISA)?;
@@ -173,12 +193,20 @@ impl<'a> Body<'a> for DeviceInfo {
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
         let bus = match r.u8()? {
-            PCI => Bus::Pci {
-                bdf: r.u16()?,
-                vendor: r.u16()?,
-                device: r.u16()?,
-                class: r.u32()?,
-            },
+            PCI => {
+                let (bdf, vendor, device, class) = (r.u16()?, r.u16()?, r.u16()?, r.u32()?);
+                let mut config = [0; PCI_CONFIG_DWORDS];
+                for dword in &mut config {
+                    *dword = r.u32()?;
+                }
+                Bus::Pci {
+                    bdf,
+                    vendor,
+                    device,
+                    class,
+                    config,
+                }
+            }
             ISA => Bus::Isa {
                 name: IsaName::new(r.str8(ISA_NAME_MAX)?).ok_or(BAD_MESSAGE)?,
             },

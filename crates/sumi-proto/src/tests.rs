@@ -891,6 +891,8 @@ fn device_info_pci() -> DeviceInfo {
             vendor: 0x1af4,
             device: 0x1042,
             class: 0x01_00_00,
+            // Every dword distinct, so a swapped or dropped one shows.
+            config: core::array::from_fn(|i| 0x1042_1af4 ^ (i as u32).wrapping_mul(0x9E37_79B9)),
         },
         bars,
         msix: Some(Msix {
@@ -913,6 +915,10 @@ fn device_info_pci() -> DeviceInfo {
 #[test]
 fn device_info() {
     check_message!(50, DeviceInfo, device_info_pci());
+    // The largest one fits the buffers both ends use.
+    let mut big = vec![0u8; 4096];
+    let n = device_info_pci().encode(&mut big).expect("encodes");
+    assert!(n <= crate::device::DEVICE_INFO_MAX, "{n} bytes");
     let isa = DeviceInfo {
         bus: Bus::Isa {
             name: IsaName::new("i8042").expect("a short name"),

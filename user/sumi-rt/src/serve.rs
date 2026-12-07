@@ -186,6 +186,16 @@ impl Server {
         channel_write(c.end, bytes, &[])
     }
 
+    /// Writes `reply`, which the handler made after its request was dispatched (a request it
+    /// answers when it completes, such as a block read the device finished), on the accepted
+    /// connection `conn`, as a reply from [`Handler::request`] is written: a failure sheds the
+    /// connection and tells `handler`; a connection that is gone drops it (its handles are
+    /// closed). Then watches stalled channels again if the server let go of something.
+    pub fn send_reply(&mut self, conn: u64, reply: Reply, handler: &mut impl Handler) {
+        self.reply(conn, reply, handler);
+        self.retry(handler);
+    }
+
     /// Serves until the port fails: waits on it and dispatches every packet (packets of
     /// other keys are dropped). A port that fails once (its handle is bad, or the process is
     /// out of memory) would fail every time, so this returns its error instead of spinning;

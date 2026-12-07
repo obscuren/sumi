@@ -19,21 +19,34 @@
 //!    least 3 pages, and back at 0 within 1 s of closing the connection (polled every 10 ms;
 //!    ruling F37).
 //!
-//! 6. `devices_list`: `/svc/devices` `List` shows `i8042` running (`isa i8042`) with 0
-//!    restarts.
-//! 7. `input` (driven by xtask through QEMU's monitor): opens `/dev/kbd0` and `/dev/mouse0`,
-//!    logs `selftest  ready for input`, and within 30 s receives xtask's `sendkey a`,
-//!    `sendkey shift-b`, `mouse_move 10 -5`, `mouse_button 1` and `mouse_button 0`: KEY 0x04
-//!    down and up; KEY 0xE1 (left shift) down, 0x05 down, then 0x05 up and 0xE1 up in either
-//!    order; REL x events summing to 10 and REL y to −5 (QEMU may split a move over several
-//!    packets); BUTTON 1 down then up. Nothing else.
-//! 8. `kbd_busy`: while `input`'s reader of `/dev/kbd0` is open, a second open is `BUSY`.
-//! 9. `node_refused` (review fix round 1: a node connection is the supervisor's, asked for
-//!    on `outgoing` only): a `NODE` open of `/dev/kbd0` or `/boot/etc` through the namespace
-//!    is `ACCESS_DENIED` (`ma` does not forward it), and so is one sent straight to a service
-//!    on a connection it accepted: the reader of `/dev/kbd0` (the driver), `/svc/echo` and
-//!    `/boot/etc` (`mizu`).
-//! 10. `driver_restart` (carried item 1: a restart re-creates the interrupts, which may be
+//! 6. `devices_list`: `/svc/devices` `List` shows `i8042` running (`isa i8042`) and
+//!    `virtio-blk` running (`pci 00:03.0 1af4:1042`), each with 0 restarts.
+//! 7. `disk_info` (the disk is `/dev/blk0`, the 4 MiB image xtask writes: sector `n` starts
+//!    with `SUMI` and `n`): `GetInfo` is 8192 sectors of 512 bytes, not read-only.
+//! 8. `disk_read`: sector 7 reads `SUMI` and 7.
+//! 9. `disk_write_flush`: a pattern written to sector 100, `Flush`, read back.
+//! 10. `disk_rules`: a read at offset 100 is `Invalid`; 16 reads of 64 KiB in flight on one
+//!     connection (more than the queue holds at once) all complete with the disk's bytes;
+//!     with 8 connections open a ninth open is `BUSY`.
+//! 11. `blk_driver_restart_mid_io` (Review Focus 3): 16 reads of 64 KiB sent without
+//!     waiting, then `Restart { name: "virtio-blk" }` on `/svc/devices`; every reply that
+//!     comes is a success with the disk's bytes, until the connection closes; `/dev/blk0`
+//!     opens again (within 10 s) and sector 7 reads right; `List` shows it running with a new
+//!     pid and 1 restart. No bound on how long anything takes (the Mac may be busy), only the
+//!     deadlines that end a wait.
+//! 12. `input` (driven by xtask through QEMU's monitor): opens `/dev/kbd0` and `/dev/mouse0`,
+//!     logs `selftest  ready for input`, and within 30 s receives xtask's `sendkey a`,
+//!     `sendkey shift-b`, `mouse_move 10 -5`, `mouse_button 1` and `mouse_button 0`: KEY 0x04
+//!     down and up; KEY 0xE1 (left shift) down, 0x05 down, then 0x05 up and 0xE1 up in either
+//!     order; REL x events summing to 10 and REL y to −5 (QEMU may split a move over several
+//!     packets); BUTTON 1 down then up. Nothing else.
+//! 13. `kbd_busy`: while `input`'s reader of `/dev/kbd0` is open, a second open is `BUSY`.
+//! 14. `node_refused` (review fix round 1: a node connection is the supervisor's, asked for
+//!     on `outgoing` only): a `NODE` open of `/dev/kbd0` or `/boot/etc` through the namespace
+//!     is `ACCESS_DENIED` (`ma` does not forward it), and so is one sent straight to a service
+//!     on a connection it accepted: the reader of `/dev/kbd0` (the driver), `/svc/echo` and
+//!     `/boot/etc` (`mizu`).
+//! 15. `driver_restart` (carried item 1: a restart re-creates the interrupts, which may be
 //!     `Busy` for a moment): `Restart { name: "i8042" }` on `/svc/devices`; `List` shows it
 //!     running again (a new pid) with 1 restart within 10 s; `/dev/kbd0` opens again, and
 //!     (fix round 1: the new interrupts deliver) after `selftest  ready for input after
@@ -54,6 +67,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use sumi_abi::MSG_MAX_HANDLES;
+use sumi_proto::block::{self, AttachVmo, Attached, Flush, GetInfo, Info, Io};
 use sumi_proto::devices::{self, List, ListReply, Restart};
 use sumi_proto::dir;
 use sumi_proto::echo::Echo;
@@ -64,10 +78,10 @@ use sumi_proto::{BAD_PATH, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, from_error,
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, JobLimits, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
-    STATUS_EXITED, bootstrap, call, channel_create, channel_read, clock_get, deadline_after,
-    debug_format, debug_write, file, handle_close, handle_duplicate, job_create, job_kill, ns,
-    port_create, port_wait, process_status, quota_create, quota_used, rights, spawn, timer_create,
-    timer_set, vmo_read, wait_async, wait_one,
+    STATUS_EXITED, bootstrap, call, channel_create, channel_read, channel_write, clock_get,
+    deadline_after, debug_format, debug_write, file, handle_close, handle_duplicate, job_create,
+    job_kill, ns, port_create, port_wait, process_status, quota_create, quota_used, rights, spawn,
+    timer_create, timer_set, vmo_create, vmo_read, vmo_write, wait_async, wait_one,
 };
 
 const MS: u64 = 1_000_000;
@@ -96,6 +110,21 @@ const KEEP_QUOTA_PAGES: u64 = 4;
 const INPUT_NS: u64 = 30 * SECOND;
 /// How long `driver_restart` waits for the driver to run again.
 const RESTART_NS: u64 = 10 * SECOND;
+/// The virtio disk xtask writes: 8192 sectors, sector `n` starting with `SUMI` and `n`.
+const DISK_SECTORS: u64 = 8192;
+const SECTOR: usize = 512;
+/// One 64 KiB read (the most one request moves), in sectors.
+const IO_SECTORS: u32 = 128;
+const IO_BYTES: usize = IO_SECTORS as usize * SECTOR;
+/// How many 64 KiB reads `disk_rules` and `blk_driver_restart_mid_io` keep in flight (one
+/// client's cap; more than the device's 64-entry queue holds at once).
+const READS_IN_FLIGHT: usize = 16;
+/// The most clients the disk serves at once.
+const BLK_MAX_CLIENTS: usize = 8;
+/// The sector `disk_write_flush` writes.
+const WRITE_SECTOR: u64 = 100;
+/// `txid`s of the requests the disk checks send themselves (`call` counts from 1 up).
+const TXID_BASE: u32 = 0x8000_0000;
 /// HID usages (page 7) `input` expects.
 const USAGE_A: u16 = 0x04;
 const USAGE_B: u16 = 0x05;
@@ -518,7 +547,361 @@ fn devices_list(env: &Env) -> Result<(), String> {
     })?;
     ensure(d.2 == devices::RUNNING && d.3 == 0 && d.4 != 0, || {
         format!("i8042 is not running with 0 restarts: {d:?}")
+    })?;
+    let d = driver(&drivers, "virtio-blk")?;
+    ensure(d.1 == "pci 00:03.0 1af4:1042", || {
+        format!("virtio-blk's device is {:?}", d.1)
+    })?;
+    ensure(d.2 == devices::RUNNING && d.3 == 0 && d.4 != 0, || {
+        format!("virtio-blk is not running with 0 restarts: {d:?}")
     })
+}
+
+/// A connection to `/dev/blk0` with one attached memory object of `bytes` bytes (this
+/// process keeps a handle to read and write it).
+struct Blk {
+    conn: Handle,
+    vmo: Handle,
+    id: u32,
+}
+
+impl Blk {
+    /// Opens `/dev/blk0` (until `end`, while it is not there yet) and attaches a new object of
+    /// `bytes` bytes.
+    fn open(env: &Env, bytes: usize, end: u64) -> Result<Blk, String> {
+        let (conn, _) = ns::open_wait(env.view, "/dev/blk0", 0, end)
+            .map_err(|s| format!("open /dev/blk0: {}", st(s)))?;
+        let attached = (|| {
+            let vmo = vmo_create(bytes as u64).map_err(|e| format!("vmo: {e:?}"))?;
+            let id = attach(conn, vmo);
+            match id {
+                Ok(id) => Ok((vmo, id)),
+                Err(e) => {
+                    close(&[vmo]);
+                    Err(e)
+                }
+            }
+        })();
+        match attached {
+            Ok((vmo, id)) => Ok(Blk { conn, vmo, id }),
+            Err(e) => {
+                close(&[conn]);
+                Err(e)
+            }
+        }
+    }
+
+    /// A `Read` or `Write` of `count` sectors from `sector` at `offset` in the object: its
+    /// status.
+    fn io(&self, ordinal: u32, offset: u64, sector: u64, count: u32) -> Result<Status, String> {
+        let io = Io {
+            id: self.id,
+            offset,
+            sector,
+            count,
+        };
+        let mut request = [0u8; 64];
+        let n = io
+            .encode(ordinal, &mut request)
+            .map_err(|s| format!("encode Io: {}", st(s)))?;
+        blk_status(self.conn, &mut request[..n])
+    }
+
+    /// The object's bytes at `offset`.
+    fn bytes(&self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+        let mut buf = vec![0u8; len];
+        vmo_read(self.vmo, offset, &mut buf).map_err(|e| format!("vmo_read: {e:?}"))?;
+        Ok(buf)
+    }
+}
+
+impl Drop for Blk {
+    fn drop(&mut self) {
+        close(&[self.conn, self.vmo]);
+    }
+}
+
+/// `call` of `request` (no handles) on the disk connection `conn`: the reply's status.
+fn blk_status(conn: Handle, request: &mut [u8]) -> Result<Status, String> {
+    let mut reply = [0u8; 64];
+    let info = call(conn, request, &[], &mut reply, &mut [], deadline())
+        .map_err(|e| format!("block request: {e:?}"))?;
+    Header::decode(&reply[..(info.bytes as usize).min(reply.len())])
+        .map(|h| h.status)
+        .map_err(|s| format!("block reply: {}", st(s)))
+}
+
+/// Attaches (a duplicate of) `vmo` on the disk connection `conn`: its id.
+fn attach(conn: Handle, vmo: Handle) -> Result<u32, String> {
+    let dup = handle_duplicate(vmo, rights::READ | rights::WRITE | rights::TRANSFER)
+        .map_err(|e| format!("duplicate: {e:?}"))?;
+    let mut request = [0u8; HEADER_LEN];
+    let n = AttachVmo
+        .encode(&mut request)
+        .map_err(|s| format!("encode AttachVmo: {}", st(s)))?;
+    let mut reply = [0u8; 64];
+    let info = call(
+        conn,
+        &mut request[..n],
+        &[dup],
+        &mut reply,
+        &mut [],
+        deadline(),
+    );
+    let info = match info {
+        Ok(i) => i,
+        Err(e) => {
+            // Not sent: the duplicate is still ours.
+            close(&[dup]);
+            return Err(format!("AttachVmo: {e:?}"));
+        }
+    };
+    let reply = &reply[..(info.bytes as usize).min(reply.len())];
+    match Attached::decode(reply) {
+        Ok(a) => Ok(a.id),
+        Err(_) => Err(format!(
+            "AttachVmo: {}",
+            st(Header::decode(reply).map_or(BAD_PATH, |h| h.status))
+        )),
+    }
+}
+
+/// Whether `bytes` (read from sector `first` on) are the disk's own: each sector starts with
+/// `SUMI` and its number, and the rest is zero.
+fn disk_bytes(first: u64, bytes: &[u8]) -> Result<(), String> {
+    for (i, sector) in bytes.chunks(SECTOR).enumerate() {
+        let n = first + i as u64;
+        let mut want = [0u8; SECTOR];
+        want[..4].copy_from_slice(b"SUMI");
+        want[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+        ensure(sector == &want[..sector.len()], || {
+            format!("sector {n} reads {:x?}", &sector[..8.min(sector.len())])
+        })?;
+    }
+    Ok(())
+}
+
+fn disk_info(env: &Env) -> Result<(), String> {
+    let (conn, _) = ns::open_wait(env.view, "/dev/blk0", 0, deadline())
+        .map_err(|s| format!("open /dev/blk0: {}", st(s)))?;
+    let result = (|| {
+        let mut request = [0u8; HEADER_LEN];
+        let n = GetInfo
+            .encode(&mut request)
+            .map_err(|s| format!("encode GetInfo: {}", st(s)))?;
+        let mut reply = [0u8; 64];
+        let info = call(
+            conn,
+            &mut request[..n],
+            &[],
+            &mut reply,
+            &mut [],
+            deadline(),
+        )
+        .map_err(|e| format!("GetInfo: {e:?}"))?;
+        let info = Info::decode(&reply[..(info.bytes as usize).min(reply.len())])
+            .map_err(|s| format!("GetInfo reply: {}", st(s)))?;
+        let want = Info {
+            sectors: DISK_SECTORS,
+            sector_size: SECTOR as u32,
+            read_only: false,
+        };
+        ensure(info == want, || format!("GetInfo: {info:?}"))
+    })();
+    close(&[conn]);
+    result
+}
+
+fn disk_read(env: &Env) -> Result<(), String> {
+    let blk = Blk::open(env, PAGE, deadline())?;
+    let status = blk.io(block::READ, 0, 7, 1)?;
+    ensure(status == OK, || format!("read sector 7: {}", st(status)))?;
+    let bytes = blk.bytes(0, 8)?;
+    ensure(
+        bytes[..4] == *b"SUMI" && bytes[4..8] == 7u32.to_le_bytes(),
+        || format!("sector 7 reads {bytes:x?}"),
+    )
+}
+
+fn disk_write_flush(env: &Env) -> Result<(), String> {
+    let blk = Blk::open(env, 2 * PAGE, deadline())?;
+    let pattern: Vec<u8> = (0..SECTOR).map(|i| (i * 13 + 5) as u8).collect();
+    vmo_write(blk.vmo, 0, &pattern).map_err(|e| format!("vmo_write: {e:?}"))?;
+    let status = blk.io(block::WRITE, 0, WRITE_SECTOR, 1)?;
+    ensure(status == OK, || format!("write sector 100: {}", st(status)))?;
+    let mut flush = [0u8; HEADER_LEN];
+    let n = Flush
+        .encode(&mut flush)
+        .map_err(|s| format!("encode Flush: {}", st(s)))?;
+    let status = blk_status(blk.conn, &mut flush[..n])?;
+    ensure(status == OK, || format!("flush: {}", st(status)))?;
+    // Into the object's second page, so the read is not the write's leftovers.
+    let status = blk.io(block::READ, PAGE as u64, WRITE_SECTOR, 1)?;
+    ensure(status == OK, || format!("read sector 100: {}", st(status)))?;
+    let back = blk.bytes(PAGE as u64, SECTOR)?;
+    ensure(back == pattern, || {
+        format!("sector 100 reads back {:x?}", &back[..8])
+    })
+}
+
+/// Sends `READS_IN_FLIGHT` reads of 64 KiB on `blk` without waiting: read `i` takes sectors
+/// `first + 128 i` on into the object at `64 KiB × i`, with `txid` `TXID_BASE + i`.
+fn send_reads(blk: &Blk, first: u64) -> Result<(), String> {
+    for i in 0..READS_IN_FLIGHT {
+        let io = Io {
+            id: blk.id,
+            offset: (i * IO_BYTES) as u64,
+            sector: first + i as u64 * u64::from(IO_SECTORS),
+            count: IO_SECTORS,
+        };
+        let mut request = [0u8; 64];
+        let n = io
+            .encode(block::READ, &mut request)
+            .map_err(|s| format!("encode Io: {}", st(s)))?;
+        sumi_proto::header::set_txid(&mut request, TXID_BASE + i as u32)
+            .map_err(|s| format!("txid: {}", st(s)))?;
+        channel_write(blk.conn, &request[..n], &[]).map_err(|e| format!("read {i}: {e:?}"))?;
+    }
+    Ok(())
+}
+
+/// The next reply on `conn` (waiting until `end`): its header, or `None` once the connection
+/// is closed.
+fn next_reply(conn: Handle, end: u64) -> Result<Option<Header>, String> {
+    let mut buf = [0u8; 64];
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let mut info = MsgInfo::default();
+    loop {
+        match channel_read(conn, &mut buf, &mut handles, &mut info) {
+            Ok(()) => {
+                close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
+                let msg = &buf[..(info.bytes as usize).min(buf.len())];
+                return Header::decode(msg)
+                    .map(Some)
+                    .map_err(|s| format!("a reply: {}", st(s)));
+            }
+            Err(Error::PeerClosed) => return Ok(None),
+            Err(Error::ShouldWait) => {
+                wait_one(conn, SIG_READABLE | SIG_PEER_CLOSED, end)
+                    .map_err(|e| format!("{e:?} waiting for a reply"))?;
+            }
+            Err(e) => return Err(format!("read a reply: {e:?}")),
+        }
+    }
+}
+
+/// Whether read `i` of [`send_reads`] (from sector `first`) landed in `blk`'s object.
+fn check_read(blk: &Blk, first: u64, i: usize) -> Result<(), String> {
+    let bytes = blk.bytes((i * IO_BYTES) as u64, IO_BYTES)?;
+    disk_bytes(first + i as u64 * u64::from(IO_SECTORS), &bytes)
+        .map_err(|e| format!("read {i}: {e}"))
+}
+
+fn disk_rules(env: &Env) -> Result<(), String> {
+    let blk = Blk::open(env, READS_IN_FLIGHT * IO_BYTES, deadline())?;
+    // An offset that is not a multiple of 512.
+    let status = blk.io(block::READ, 100, 7, 1)?;
+    let invalid = from_error(Error::Invalid);
+    ensure(status == invalid, || {
+        format!("a read at offset 100: {}, not Invalid", st(status))
+    })?;
+    // 16 reads of 64 KiB in flight on one connection: more than the queue holds at once.
+    let first = 1024;
+    send_reads(&blk, first)?;
+    let mut seen = Vec::new();
+    while seen.len() < READS_IN_FLIGHT {
+        let header = next_reply(blk.conn, deadline())?.ok_or("the disk closed the connection")?;
+        let i = header.txid.wrapping_sub(TXID_BASE) as usize;
+        ensure(i < READS_IN_FLIGHT && !seen.contains(&i), || {
+            format!("an unexpected reply {header:?}")
+        })?;
+        ensure(header.status == OK, || {
+            format!("read {i}: {}", st(header.status))
+        })?;
+        seen.push(i);
+    }
+    for i in 0..READS_IN_FLIGHT {
+        check_read(&blk, first, i)?;
+    }
+    drop(blk);
+    // With 8 connections open, a ninth is BUSY.
+    let mut conns = Vec::new();
+    let opened = (|| {
+        for i in 0..BLK_MAX_CLIENTS {
+            let (conn, _) = ns::open(env.view, "/dev/blk0", 0, deadline())
+                .map_err(|s| format!("connection {i}: {}", st(s)))?;
+            conns.push(conn);
+        }
+        match ns::open(env.view, "/dev/blk0", 0, deadline()) {
+            Err(BUSY) => Ok(()),
+            Ok((conn, _)) => {
+                close(&[conn]);
+                Err("a ninth connection was let in".to_string())
+            }
+            Err(s) => Err(format!("a ninth connection: {}", st(s))),
+        }
+    })();
+    close(&conns);
+    opened
+}
+
+fn blk_driver_restart_mid_io(env: &Env) -> Result<(), String> {
+    let ctl = open(env, "/svc/devices")?;
+    let result = (|| {
+        let before = driver(&list_drivers(ctl)?, "virtio-blk")?.clone();
+        let blk = Blk::open(env, READS_IN_FLIGHT * IO_BYTES, deadline())?;
+        let first = 4096;
+        send_reads(&blk, first)?;
+        let mut request = vec![0u8; HEADER_LEN + 1 + 10];
+        let n = Restart { name: "virtio-blk" }
+            .encode(&mut request)
+            .map_err(|s| format!("encode Restart: {}", st(s)))?;
+        let mut reply = [0u8; HEADER_LEN];
+        let info = call(ctl, &mut request[..n], &[], &mut reply, &mut [], deadline())
+            .map_err(|e| format!("Restart: {e:?}"))?;
+        let status = Header::decode(&reply[..(info.bytes as usize).min(HEADER_LEN)])
+            .map_or(BAD_PATH, |h| h.status);
+        ensure(status == OK, || format!("Restart: {}", st(status)))?;
+        // Each read either succeeds (with the right data) or the connection closes first.
+        let mut done = Vec::new();
+        while let Some(header) = next_reply(blk.conn, deadline())? {
+            let i = header.txid.wrapping_sub(TXID_BASE) as usize;
+            ensure(i < READS_IN_FLIGHT && !done.contains(&i), || {
+                format!("an unexpected reply {header:?}")
+            })?;
+            ensure(header.status == OK, || {
+                format!("read {i}: {}", st(header.status))
+            })?;
+            check_read(&blk, first, i)?;
+            done.push(i);
+        }
+        drop(blk);
+        // The restarted driver serves again.
+        let blk = Blk::open(env, PAGE, deadline_after(RESTART_NS))
+            .map_err(|e| format!("after the restart: {e}"))?;
+        let status = blk.io(block::READ, 0, 7, 1)?;
+        ensure(status == OK, || {
+            format!("read sector 7 after the restart: {}", st(status))
+        })?;
+        disk_bytes(7, &blk.bytes(0, SECTOR)?)?;
+        let after = driver(&list_drivers(ctl)?, "virtio-blk")?.clone();
+        ensure(
+            after.2 == devices::RUNNING && after.3 == 1 && after.4 != before.4,
+            || format!("virtio-blk after the restart: {after:?} (before: {before:?})"),
+        )?;
+        let _ = debug_format(
+            env.log,
+            format_args!(
+                "virtio-blk restarted: pid {} -> {}, {} of {READS_IN_FLIGHT} reads done first",
+                before.4,
+                after.4,
+                done.len()
+            ),
+        );
+        Ok(())
+    })();
+    close(&[ctl]);
+    result
 }
 
 /// Reads every `Events` message queued on `conn` into `into`; `Err` on anything else.
@@ -786,13 +1169,18 @@ fn main() -> i64 {
         job,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 10] = [
+    let checks: [(&str, Check); 15] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
         ("echo_call", echo_call),
         ("crashy_backoff_and_give_up", crashy_backoff_and_give_up),
         ("quota_keeper", quota_keeper),
         ("devices_list", devices_list),
+        ("disk_info", disk_info),
+        ("disk_read", disk_read),
+        ("disk_write_flush", disk_write_flush),
+        ("disk_rules", disk_rules),
+        ("blk_driver_restart_mid_io", blk_driver_restart_mid_io),
         ("input", input),
         ("kbd_busy", kbd_busy),
         ("node_refused", node_refused),

@@ -649,12 +649,27 @@ fn shipped_configs_load() {
     assert_eq!(flaky.view_keeps(), ["/boot"]);
 }
 
-/// The shipped drivers.conf loads and gives the PS/2 driver as Task 12 needs it.
+/// The shipped drivers.conf loads and gives the PS/2 driver as Task 12 needs it, and the
+/// virtio disk's driver as Task 13 does.
 #[test]
 fn shipped_drivers_conf_loads() {
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
     let names: Vec<&str> = drivers.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["i8042"]);
+    assert_eq!(names, ["i8042", "virtio-blk"]);
+    let blk = &drivers.nodes[1];
+    assert_eq!(
+        blk.matches,
+        Some(Match::Pci {
+            vendor: 0x1af4,
+            device: 0x1042
+        })
+    );
+    assert_eq!(blk.program.as_deref(), Some("/boot/bin/virtio-blk"));
+    assert_eq!(blk.publish, [("blk".to_string(), "/dev/blk0".to_string())]);
+    assert_eq!(blk.limits.max_priority, Some(20));
+    assert_eq!(blk.limits.frames, Some(1024));
+    assert_eq!(blk.restart, Restart::Always);
+    assert!(blk.view_keeps().is_empty());
     let i8042 = &drivers.nodes[0];
     assert_eq!(i8042.matches, Some(Match::Isa("i8042".to_string())));
     assert_eq!(i8042.program.as_deref(), Some("/boot/bin/i8042"));

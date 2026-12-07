@@ -36,13 +36,22 @@ const MSIX_CAP_LEN: u16 = 12;
 /// The highest BAR index; virtio reserves 6 and 7.
 const LAST_BAR: u8 = 5;
 
-/// A structure inside a BAR: `length` bytes at `offset`.
+/// A structure inside a BAR: `length` bytes at `offset`. Both come from the device: check
+/// [`Region::fits`] against the BAR's size before mapping or touching it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
     /// The BAR index, 0–5.
     pub bar: u8,
     pub offset: u32,
     pub length: u32,
+}
+
+impl Region {
+    /// Whether the region lies inside a BAR of `bar_size` bytes (`offset + length <=
+    /// bar_size`, computed without overflow).
+    pub fn fits(&self, bar_size: u64) -> bool {
+        u64::from(self.offset) + u64::from(self.length) <= bar_size
+    }
 }
 
 /// The MSI-X capability.
@@ -60,6 +69,10 @@ pub struct Msix {
 }
 
 /// Where a modern virtio device keeps its configuration structures, and its MSI-X table.
+///
+/// Every value comes from the device and is untrusted: a driver checks each region against
+/// its BAR ([`Region::fits`]) and computes a queue's notify address with
+/// [`Caps::notify_at`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
     pub common: Region,
@@ -72,6 +85,17 @@ pub struct Caps {
 }
 
 impl Caps {
+    /// Where, in the notify region's BAR, the driver writes (16 bits) to notify the queue whose
+    /// `queue_notify_off` is `queue_notify_off`: `notify.offset + queue_notify_off ×
+    /// notify_off_multiplier`, or `None` unless the 2 bytes there lie inside the notify region
+    /// (computed in `u64`, so nothing wraps). The region itself must still fit its BAR.
+    pub fn notify_at(&self, queue_notify_off: u16) -> Option<u64> {
+        // At most (2^16 − 1) × (2^32 − 1) + 2 < 2^49: no overflow.
+        let within = u64::from(queue_notify_off) * u64::from(self.notify_off_multiplier);
+        (within + 2 <= u64::from(self.notify.length))
+            .then(|| u64::from(self.notify.offset) + within)
+    }
+
     /// Walks the function's capability list. `read_config(offset)` returns the configuration
     /// dword at `offset`, which is always a multiple of 4.
     ///
@@ -250,6 +274,42 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn regions_must_fit_their_bar() {
+        assert!(region(4, 0, 0x1000).fits(0x4000));
+        assert!(region(4, 0x3000, 0x1000).fits(0x4000));
+        assert!(region(4, 0, 0).fits(0));
+        assert!(!region(4, 0x3000, 0x1001).fits(0x4000));
+        assert!(!region(4, 0x4000, 1).fits(0x4000));
+        // No wrap: u32::MAX + u32::MAX is computed in u64.
+        assert!(!region(4, u32::MAX, u32::MAX).fits(u64::from(u32::MAX)));
+        assert!(region(4, u32::MAX, u32::MAX).fits(2 * u64::from(u32::MAX)));
+    }
+
+    #[test]
+    fn notify_addresses_are_checked() {
+        let caps = parse(&QEMU_VIRTIO_BLK).expect("parses");
+        // QEMU: multiplier 4, a 4 KiB notify region at 0x3000.
+        assert_eq!(caps.notify_at(0), Some(0x3000));
+        assert_eq!(caps.notify_at(3), Some(0x300C));
+        // The last 2 bytes of the region, and one past.
+        assert_eq!(caps.notify_at(1023), Some(0x3FFC));
+        let mut caps = caps;
+        caps.notify_off_multiplier = 2;
+        assert_eq!(caps.notify_at(2047), Some(0x3FFE));
+        assert_eq!(caps.notify_at(2048), None);
+        // A huge multiplier or offset never wraps.
+        caps.notify_off_multiplier = u32::MAX;
+        assert_eq!(caps.notify_at(u16::MAX), None);
+        assert_eq!(caps.notify_at(0), Some(0x3000));
+        caps.notify = region(4, u32::MAX, u32::MAX);
+        caps.notify_off_multiplier = 0;
+        assert_eq!(caps.notify_at(7), Some(u64::from(u32::MAX)));
+        // A region shorter than one 16-bit write.
+        caps.notify = region(4, 0, 1);
+        assert_eq!(caps.notify_at(0), None);
     }
 
     #[test]

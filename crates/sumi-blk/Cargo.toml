@@ -1,0 +1,15 @@
+[package]
+name = "sumi-blk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# What a block driver decides above its device (spec §13.5): the block protocol's connection,
+# client and attachment rules, request checks, the FIFO of requests waiting for the queue, and
+# virtio-blk requests as descriptor chains over `sumi-virtio`'s split queue. `no_std` +
+# `alloc`, no system calls: the `virtio-blk` driver does the wiring.
+
+[dependencies]
+sumi-abi = { path = "../sumi-abi" }
+sumi-proto = { path = "../sumi-proto" }
+sumi-virtio = { path = "../sumi-virtio" }

@@ -6,6 +6,8 @@
 //!   volatile accessors), [`Irq`] (arm on a port, acknowledge) and [`Dma`] (pin a memory
 //!   object, get its pages' addresses).
 //! - [`raise_priority`]: a driver runs at its job's ceiling.
+//! - [`VirtioCommon`]: a virtio device's common configuration registers in an [`Mmio`]
+//!   region, for `sumi_virtio::reset` (the one reset; ruling F39).
 //! - [`InputServer`]: serves input nodes (`kbd`, `mouse`) in the input protocol (spec §13.3).
 //!
 //! **The interrupt loop** (spec §6.3) is: a packet for the interrupt → [`Irq::ack`] → service
@@ -18,7 +20,7 @@ use alloc::vec::Vec;
 
 use sumi_abi::MSG_MAX_HANDLES;
 use sumi_input::{Dropping, Nodes};
-use sumi_proto::device::DeviceInfo;
+use sumi_proto::device::{DEVICE_INFO_MAX, DeviceInfo};
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::input::{Events, InputEvent, MAX_EVENTS};
 use sumi_proto::{Status, UNSUPPORTED};
@@ -45,9 +47,6 @@ pub struct DeviceHandles {
     pub dma: Option<Dma>,
     pub io: Vec<IoPorts>,
 }
-
-/// The largest `DeviceInfo` message (it is about 100 bytes).
-const DEVICE_INFO_MAX: usize = 512;
 
 /// Takes the bootstrap handle `device` (from `boot`) and reads its one message: the device's
 /// [`DeviceInfo`] and its handles, sorted. The channel is closed. `BadHandle` if there is no
@@ -193,6 +192,18 @@ impl Mmio {
         }
     }
 
+    /// Maps the MMIO object `vmo` of `size` bytes for the length of `f` only, and leaves the
+    /// handle open (and the caller's) either way: for `fudebako`, which resets a device through
+    /// the object it then hands to the driver (a second object over the same range is `Busy`).
+    pub fn with_mapped<R>(vmo: Handle, size: u64, f: impl FnOnce(&Mmio) -> R) -> Result<R, Error> {
+        let base = vm::map_anywhere(vmo, size, MAP_WRITE)?;
+        // Not dropped: its `Drop` would close the handle, which stays the caller's.
+        let mmio = core::mem::ManuallyDrop::new(Mmio { vmo, base, size });
+        let result = f(&mmio);
+        let _ = vm::unmap(base, size);
+        Ok(result)
+    }
+
     /// The region's size in bytes.
     pub fn size(&self) -> u64 {
         self.size
@@ -251,6 +262,73 @@ impl Drop for Mmio {
     fn drop(&mut self) {
         let _ = vm::unmap(self.base, self.size);
         close(&[self.vmo]);
+    }
+}
+
+/// A virtio device's common configuration structure inside a mapped region, for
+/// [`sumi_virtio::reset`] (spec §13.1, §13.5; ruling F39: the one reset, used by `fudebako`
+/// and the drivers).
+pub struct VirtioCommon<'a> {
+    mmio: &'a Mmio,
+    offset: u64,
+}
+
+impl<'a> VirtioCommon<'a> {
+    /// The structure at `offset` in `mmio`, if a whole one
+    /// ([`sumi_virtio::common::LEN`] bytes) lies inside the mapping.
+    pub fn new(mmio: &'a Mmio, offset: u64) -> Option<VirtioCommon<'a>> {
+        let end = offset.checked_add(u64::from(sumi_virtio::common::LEN))?;
+        (end <= mmio.size()).then_some(VirtioCommon { mmio, offset })
+    }
+
+    /// The register at `reg` (a [`sumi_virtio::common`] offset): inside the mapping, as `new`
+    /// checked.
+    pub fn at(&self, reg: u64) -> u64 {
+        self.offset + reg
+    }
+
+    pub fn read8(&self, reg: u64) -> Result<u8, Error> {
+        self.mmio.read8(self.at(reg))
+    }
+
+    pub fn read16(&self, reg: u64) -> Result<u16, Error> {
+        self.mmio.read16(self.at(reg))
+    }
+
+    pub fn read32(&self, reg: u64) -> Result<u32, Error> {
+        self.mmio.read32(self.at(reg))
+    }
+
+    pub fn write8(&self, reg: u64, value: u8) -> Result<(), Error> {
+        self.mmio.write8(self.at(reg), value)
+    }
+
+    pub fn write16(&self, reg: u64, value: u16) -> Result<(), Error> {
+        self.mmio.write16(self.at(reg), value)
+    }
+
+    pub fn write32(&self, reg: u64, value: u32) -> Result<(), Error> {
+        self.mmio.write32(self.at(reg), value)
+    }
+
+    /// Writes a 64-bit register as two 32-bit halves, low first (virtio 1.x §4.1.3.1).
+    pub fn write64(&self, reg: u64, value: u64) -> Result<(), Error> {
+        // The halves of a u64.
+        self.write32(reg, value as u32)?;
+        self.write32(reg + 4, (value >> 32) as u32)
+    }
+}
+
+impl sumi_virtio::CommonCfg for VirtioCommon<'_> {
+    fn device_status(&self) -> u8 {
+        // Inside the mapping (checked by `new`), so it cannot fail; were it to, a status that
+        // is not 0 makes the reset time out rather than pass.
+        self.read8(sumi_virtio::common::DEVICE_STATUS)
+            .unwrap_or(0xFF)
+    }
+
+    fn set_device_status(&self, status: u8) {
+        let _ = self.write8(sumi_virtio::common::DEVICE_STATUS, status);
     }
 }
 

@@ -187,9 +187,20 @@ const I8042_BOUND: qemu::Step = qemu::Step::Seen {
     text: "i8042 → /dev/kbd0 /dev/mouse0",
 };
 
+/// The lines the device manager and the disk driver log once the virtio disk is up and bound.
+const BLK_BOUND: qemu::Step = qemu::Step::Seen {
+    tag: "fudebako",
+    text: "virtio-blk → /dev/blk0",
+};
+const BLK_UP: qemu::Step = qemu::Step::Seen {
+    tag: "virtio-blk",
+    text: "blk0: 8192 sectors of 512 bytes",
+};
+
 /// The normal boot check's script (non-test kernel and ramdisk): the ramdisk, the namespace
 /// service (`ma`) that init (`mizu`) starts, the `cores` demo that the `apps` supervisor
-/// starts from `etc/services.conf`, and (in any order) the device manager's PS/2 driver.
+/// starts from `etc/services.conf`, and (in any order) the device manager's PS/2 and virtio
+/// disk drivers.
 const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "initrd",
@@ -200,6 +211,8 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         text: "namespace up",
     },
     I8042_BOUND,
+    BLK_BOUND,
+    BLK_UP,
     qemu::Step::Expect {
         tag: "cores",
         text: "counter 400000 exact",
@@ -268,6 +281,13 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         text: "gave up on crashy",
     },
     I8042_BOUND,
+    BLK_BOUND,
+    BLK_UP,
+    // Review Focus 3: the disk driver restarted in mid-I/O serves again.
+    qemu::Step::Seen {
+        tag: "selftest",
+        text: "blk_driver_restart_mid_io passed",
+    },
     qemu::Step::Expect {
         tag: "selftest",
         text: "ready for input",

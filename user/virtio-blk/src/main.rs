@@ -1,0 +1,533 @@
+//! The virtio block device driver (`virtio-blk`, spec §13.5), started by `fudebako` for
+//! `pci:1af4:1042`.
+//!
+//! Bootstrap: `debug_log`; `outgoing` (its node `blk` is opened through it); `device` (the
+//! `DeviceInfo` message: an MMIO object per memory BAR, the MSI interrupt, the DMA object;
+//! `fudebako` has reset the device and turned bus mastering on).
+//!
+//! 1. **Finding the device:** its virtio structures and MSI-X table, from the configuration
+//!    space `DeviceInfo` carries (`sumi_virtio::pci::Caps`); its memory BARs, mapped. Every
+//!    region the device names is checked against its BAR before it is touched, and the notify
+//!    address with overflow checks (carried item 1: the device is untrusted).
+//! 2. **Bring-up** (virtio 1.x §3.1.1): reset (`sumi_virtio::reset`, the one reset of ruling
+//!    F39); ACKNOWLEDGE; DRIVER; features: `VERSION_1` (required), `FLUSH` and `RO` when
+//!    offered; FEATURES_OK, read back; queue 0 of `min(64, queue_size)` entries, its rings in
+//!    one DMA-pinned page and the request headers in a second; MSI-X entry 0 written from
+//!    `DeviceInfo.msi` and unmasked, `queue_msix_vector = 0` (read back),
+//!    `config_msix_vector = NO_VECTOR`; the queue enabled; DRIVER_OK. Logs `blk0: N sectors of
+//!    512 bytes`. A device that refuses any step gets FAILED and the driver exits with code 2.
+//! 3. **Serving** `blk` on `outgoing` (`serve::Server`; the rules are `sumi-blk`'s,
+//!    host-tested): raises its thread to its job's ceiling, arms the interrupt, and only then
+//!    reads `outgoing`. Requests that go to the device are answered when they complete, in
+//!    completion order ([`Server::send_reply`]).
+//! 4. **The loop** (spec §6.3): an interrupt's packet → acknowledge → take every finished
+//!    request (replies, objects to unpin) → send waiting requests → notify → re-arm.
+//!
+//! Exit codes: 1 a bootstrap handle is missing or the device is not a virtio block device's;
+//! 2 the device refused its bring-up; 3 no port, memory or server; 4 the port failed.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+
+use sumi_blk::{Blk, Disk, MAX_OBJECT_BYTES, QUEUE_SIZE, Release, SECTOR, negotiate};
+use sumi_proto::device::{BARS, BarKind, Bus, DeviceInfo};
+use sumi_proto::{Status, from_error};
+use sumi_rt::driver::{Dma, Irq, Mmio, VirtioCommon, raise_priority, take_device};
+use sumi_rt::serve::{self, Handler, OpenRequest, Server};
+use sumi_rt::{
+    Error, Handle, MAP_WRITE, MsgInfo, WAIT_FOREVER, bootstrap, clock_get, deadline_after,
+    debug_format, debug_write, handle_close, port_create, port_wait, vm, vmo_create,
+};
+use sumi_virtio::pci::{Caps, Region};
+use sumi_virtio::queue::{PAGE, SplitQueue};
+use sumi_virtio::{NO_VECTOR, common, status};
+
+const MS: u64 = 1_000_000;
+/// How long the device may take to reset.
+const RESET_NS: u64 = 100 * MS;
+/// The port key of the queue's interrupt; the server's keys are from `serve::KEY_BASE` up.
+const KEY_IRQ: u64 = 1;
+/// The device configuration's `capacity` (64 bits, in 512-byte sectors).
+const CAPACITY: u64 = 0;
+/// How often the device configuration is read again while it changes under the reader.
+const GENERATION_TRIES: usize = 8;
+/// An MSI-X table entry: message address (low, high), data, vector control (bit 0: masked).
+const MSIX_ENTRY: u64 = 16;
+
+fn close(handles: &[Handle]) {
+    for &h in handles {
+        let _ = handle_close(h);
+    }
+}
+
+/// Why the bring-up stopped.
+struct Refused(&'static str);
+
+impl From<Error> for Refused {
+    fn from(_: Error) -> Refused {
+        Refused("a register access failed")
+    }
+}
+
+/// The device's mapped memory BARs, by BAR index.
+struct Bars {
+    mapped: [Option<Mmio>; BARS],
+}
+
+impl Bars {
+    /// Maps the MMIO objects `mmio` (one per memory BAR of `info`, in BAR order).
+    fn map(info: &DeviceInfo, mmio: Vec<Handle>) -> Result<Bars, Error> {
+        let mut mapped: [Option<Mmio>; BARS] = Default::default();
+        let mut objects = mmio.into_iter();
+        let mut result = Ok(());
+        for (bar, slot) in info.bars.iter().zip(&mut mapped) {
+            if !matches!(bar.kind, BarKind::Mem32 | BarKind::Mem64) {
+                continue;
+            }
+            let Some(vmo) = objects.next() else {
+                result = Err(Error::Invalid);
+                break;
+            };
+            // `fudebako` made the object the BAR's size rounded up to a page.
+            let size = bar.size.checked_next_multiple_of(PAGE as u64);
+            match size.ok_or(Error::Invalid).and_then(|s| Mmio::map(vmo, s)) {
+                Ok(m) => *slot = Some(m),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        // Any object left over (a message that miscounted) is closed.
+        let rest: Vec<Handle> = objects.collect();
+        close(&rest);
+        result.map(|()| Bars { mapped })
+    }
+
+    /// The mapped BAR holding `region` and the region's offset in it, if the region lies
+    /// inside the BAR and is at least `min` bytes long.
+    fn region(&self, region: &Region, min: u32) -> Option<(&Mmio, u64)> {
+        let mmio = self.mapped.get(usize::from(region.bar))?.as_ref()?;
+        (region.fits(mmio.size()) && region.length >= min)
+            .then_some((mmio, u64::from(region.offset)))
+    }
+}
+
+/// The device after bring-up.
+struct Device<'a> {
+    /// The register that notifies queue 0, and its offset there.
+    notify: (&'a Mmio, u64),
+    disk: Disk,
+}
+
+/// The common configuration's `device_status`.
+fn device_status(common: &VirtioCommon) -> Result<u8, Error> {
+    common.read8(common::DEVICE_STATUS)
+}
+
+/// Sets `bits` in `device_status`.
+fn add_status(common: &VirtioCommon, bits: u8) -> Result<(), Error> {
+    let now = device_status(common)?;
+    common.write8(common::DEVICE_STATUS, now | bits)
+}
+
+/// The 64-bit feature word the device offers.
+fn offered_features(common: &VirtioCommon) -> Result<u64, Error> {
+    common.write32(common::DEVICE_FEATURE_SELECT, 0)?;
+    let low = common.read32(common::DEVICE_FEATURE)?;
+    common.write32(common::DEVICE_FEATURE_SELECT, 1)?;
+    let high = common.read32(common::DEVICE_FEATURE)?;
+    Ok(u64::from(high) << 32 | u64::from(low))
+}
+
+/// Writes the 64-bit feature word the driver accepts.
+fn accept_features(common: &VirtioCommon, features: u64) -> Result<(), Error> {
+    common.write32(common::DRIVER_FEATURE_SELECT, 0)?;
+    // The halves of a u64.
+    common.write32(common::DRIVER_FEATURE, features as u32)?;
+    common.write32(common::DRIVER_FEATURE_SELECT, 1)?;
+    common.write32(common::DRIVER_FEATURE, (features >> 32) as u32)
+}
+
+/// Reads the 64-bit `capacity` at `offset` of the device configuration in `mmio`, again while
+/// `config_generation` changes under the read (at most [`GENERATION_TRIES`] times).
+fn capacity(common: &VirtioCommon, mmio: &Mmio, offset: u64) -> Result<u64, Refused> {
+    for _ in 0..GENERATION_TRIES {
+        let before = common.read8(common::CONFIG_GENERATION)?;
+        let low = mmio.read32(offset + CAPACITY)?;
+        let high = mmio.read32(offset + CAPACITY + 4)?;
+        if common.read8(common::CONFIG_GENERATION)? == before {
+            return Ok(u64::from(high) << 32 | u64::from(low));
+        }
+    }
+    Err(Refused("its configuration never settles"))
+}
+
+/// Brings the device up (see the module docs): its features negotiated, its queue 0 of
+/// `min(64, queue_size)` entries laid out in `page` (which the device reaches at `phys`), its
+/// MSI-X entry 0 aimed at `info.msi`. The device and its queue.
+fn bring_up<'a>(
+    bars: &'a Bars,
+    caps: &Caps,
+    info: &DeviceInfo,
+    page: &'static mut [u8; PAGE],
+    phys: u64,
+) -> Result<(Device<'a>, SplitQueue<'static>), Refused> {
+    let (mmio, offset) = bars
+        .region(&caps.common, common::LEN)
+        .ok_or(Refused("no common configuration inside its BAR"))?;
+    let common = VirtioCommon::new(mmio, offset).ok_or(Refused("no common configuration"))?;
+    sumi_virtio::reset(&common, clock_get, deadline_after(RESET_NS))
+        .map_err(|_| Refused("it does not reset"))?;
+    let result = set_up(&common, bars, caps, info, page, phys);
+    match result {
+        Ok((notify, disk, queue)) => Ok((Device { notify, disk }, queue)),
+        Err(why) => {
+            let _ = add_status(&common, status::FAILED);
+            Err(why)
+        }
+    }
+}
+
+/// The steps of [`bring_up`] after the reset, on `common` (see there).
+#[allow(clippy::type_complexity)]
+fn set_up<'a>(
+    common: &VirtioCommon,
+    bars: &'a Bars,
+    caps: &Caps,
+    info: &DeviceInfo,
+    page: &'static mut [u8; PAGE],
+    phys: u64,
+) -> Result<((&'a Mmio, u64), Disk, SplitQueue<'static>), Refused> {
+    add_status(common, status::ACKNOWLEDGE)?;
+    add_status(common, status::DRIVER)?;
+    let features = negotiate(offered_features(common)?).ok_or(Refused("not modern"))?;
+    accept_features(common, features)?;
+    add_status(common, status::FEATURES_OK)?;
+    if device_status(common)? & status::FEATURES_OK == 0 {
+        return Err(Refused("it refuses the features"));
+    }
+    // Queue 0: its size, rings and interrupt.
+    common.write16(common::QUEUE_SELECT, 0)?;
+    let offered = common.read16(common::QUEUE_SIZE)?;
+    if offered == 0 {
+        return Err(Refused("it has no queue 0"));
+    }
+    // A power of two no larger than either (the queue rounds down).
+    let queue = SplitQueue::new(offered.min(QUEUE_SIZE), page, phys);
+    common.write16(common::QUEUE_SIZE, queue.size())?;
+    common.write64(common::QUEUE_DESC, queue.desc_phys())?;
+    common.write64(common::QUEUE_DRIVER, queue.avail_phys())?;
+    common.write64(common::QUEUE_DEVICE, queue.used_phys())?;
+    msix_entry(bars, caps, info)?;
+    common.write16(common::QUEUE_MSIX_VECTOR, 0)?;
+    if common.read16(common::QUEUE_MSIX_VECTOR)? != 0 {
+        return Err(Refused("it takes no MSI-X vector for the queue"));
+    }
+    common.write16(common::CONFIG_MSIX_VECTOR, NO_VECTOR)?;
+    let notify_off = common.read16(common::QUEUE_NOTIFY_OFF)?;
+    let notify = caps
+        .notify_at(notify_off)
+        .and_then(|at| Some((bars.region(&caps.notify, 2)?.0, at)))
+        .ok_or(Refused("its notify address lies outside the notify region"))?;
+    let (device, at) = bars
+        .region(&caps.device, 8)
+        .ok_or(Refused("no device configuration inside its BAR"))?;
+    common.write16(common::QUEUE_ENABLE, 1)?;
+    add_status(common, status::DRIVER_OK)?;
+    let sectors = capacity(common, device, at)?;
+    Ok((notify, Disk::new(sectors, features), queue))
+}
+
+/// Writes MSI-X table entry 0 with `info.msi`'s message and unmasks it.
+fn msix_entry(bars: &Bars, caps: &Caps, info: &DeviceInfo) -> Result<(), Refused> {
+    let msi = info.msi.ok_or(Refused("no MSI message"))?;
+    let table = Region {
+        bar: caps.msix.table_bar,
+        offset: caps.msix.table_offset,
+        // Entry 0 only.
+        length: MSIX_ENTRY as u32,
+    };
+    let (mmio, at) = bars
+        .region(&table, MSIX_ENTRY as u32)
+        .ok_or(Refused("its MSI-X table lies outside its BAR"))?;
+    // The halves of the address.
+    mmio.write32(at, msi.address as u32)?;
+    mmio.write32(at + 4, (msi.address >> 32) as u32)?;
+    mmio.write32(at + 8, msi.data)?;
+    mmio.write32(at + 12, 0)?;
+    Ok(())
+}
+
+/// What the server hands requests to: the block rules over the device.
+struct Driver<'a> {
+    blk: Blk<'a, Handle>,
+    dma: &'a Dma,
+    replies: Vec<sumi_blk::Reply>,
+    release: Vec<Release<Handle>>,
+    log: Handle,
+    /// An unpin failed (logged once).
+    unpin_failed: bool,
+}
+
+impl Driver<'_> {
+    /// Lets go of every released object: unpins (pinned ones) and closes it.
+    fn release_all(&mut self) {
+        for r in self.release.drain(..) {
+            let h = match r {
+                Release::Close(h) => h,
+                Release::Unpin(h) => {
+                    if let Err(e) = self.dma.unpin(h)
+                        && !core::mem::replace(&mut self.unpin_failed, true)
+                    {
+                        let _ = debug_format(self.log, format_args!("unpin failed: {e:?}"));
+                    }
+                    h
+                }
+            };
+            let _ = handle_close(h);
+        }
+    }
+}
+
+impl Handler for Driver<'_> {
+    fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
+        self.blk.open(open.from, open.conn, open.path, open.flags)
+    }
+
+    fn request(
+        &mut self,
+        conn: u64,
+        msg: &[u8],
+        _: &MsgInfo,
+        handles: &[Handle],
+    ) -> Option<serve::Reply> {
+        let dma = self.dma;
+        // At most MAX_OBJECT_BYTES: a larger object is the kernel's `Invalid`.
+        let pin = |&vmo: &Handle| dma.pin(vmo, MAX_OBJECT_BYTES).map_err(from_error);
+        let reply = self
+            .blk
+            .request(conn, msg, handles.to_vec(), pin, &mut self.release);
+        self.release_all();
+        reply.map(|bytes| serve::Reply {
+            bytes,
+            handles: Vec::new(),
+        })
+    }
+
+    fn closed(&mut self, conn: u64) {
+        self.blk.closed(conn, &mut self.release);
+        self.release_all();
+    }
+}
+
+/// Sends waiting requests to the device (notifying it), then the replies of finished ones,
+/// and lets go of what they released. Bounded: replies can only come from `complete` (passed
+/// in by the caller first) or, never in practice, from `pump`; a reply that sheds a
+/// connection makes no new ones.
+fn settle(server: &mut Server, driver: &mut Driver, device: &Device) {
+    for _ in 0..4 {
+        if driver.blk.pump(&mut driver.replies, &mut driver.release) {
+            let (mmio, at) = device.notify;
+            // Queue 0's index; the address was checked at bring-up.
+            let _ = mmio.write16(at, 0);
+        }
+        driver.release_all();
+        let replies = core::mem::take(&mut driver.replies);
+        if replies.is_empty() {
+            return;
+        }
+        for r in replies {
+            let reply = serve::Reply {
+                bytes: r.bytes,
+                handles: Vec::new(),
+            };
+            server.send_reply(r.conn, reply, driver);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+fn main() -> i64 {
+    let mut boot = bootstrap();
+    let Some(log) = boot.take("debug_log") else {
+        return 1;
+    };
+    let Some(outgoing) = boot.take("outgoing") else {
+        let _ = debug_write(log, "missing outgoing");
+        return 1;
+    };
+    let (info, handles) = match take_device(&mut boot) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("no device: {e:?}"));
+            return 1;
+        }
+    };
+    let config = match info.bus {
+        Bus::Pci {
+            vendor: 0x1af4,
+            device: 0x1042,
+            config,
+            ..
+        } => config,
+        _ => {
+            let _ = debug_write(log, "not a virtio block device");
+            return 1;
+        }
+    };
+    let mut irqs = handles.irqs.into_iter();
+    let (Some(irq), None, Some(dma)) = (irqs.next(), irqs.next(), handles.dma) else {
+        let _ = debug_write(log, "not one interrupt and a DMA object");
+        return 1;
+    };
+    let caps = match Caps::parse(|offset| config[usize::from(offset / 4)]) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("capabilities: {e:?}"));
+            return 1;
+        }
+    };
+    let bars = match Bars::map(&info, handles.mmio) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("cannot map the BARs: {e:?}"));
+            return 3;
+        }
+    };
+    // The queue's page and the request headers' page, pinned for the device.
+    let Some((pages, phys)) = queue_pages(&dma) else {
+        let _ = debug_write(log, "no memory for the queue");
+        return 3;
+    };
+    let (queue_page, header_page) = pages;
+    let (device, queue) = match bring_up(&bars, &caps, &info, queue_page, phys[0]) {
+        Ok(d) => d,
+        Err(Refused(why)) => {
+            let _ = debug_format(log, format_args!("device refused: {why}"));
+            return 2;
+        }
+    };
+    let _ = debug_format(
+        log,
+        format_args!(
+            "blk0: {} sectors of {SECTOR} bytes{}",
+            device.disk.sectors,
+            if device.disk.read_only {
+                ", read-only"
+            } else {
+                ""
+            }
+        ),
+    );
+    if let Err(e) = raise_priority() {
+        let _ = debug_format(log, format_args!("cannot raise priority: {e:?}"));
+    }
+    serve_disk(
+        log,
+        outgoing,
+        irq,
+        &dma,
+        &device,
+        queue,
+        header_page,
+        phys[1],
+    )
+}
+
+/// Two pages for the queue and the request headers: mapped, and pinned to `dma`. Their
+/// memory and physical addresses, or `None`.
+#[allow(clippy::type_complexity)]
+fn queue_pages(
+    dma: &Dma,
+) -> Option<((&'static mut [u8; PAGE], &'static mut [u8; PAGE]), [u64; 2])> {
+    let size = 2 * PAGE as u64;
+    let vmo = vmo_create(size).ok()?;
+    let mapped = vm::map_anywhere(vmo, size, MAP_WRITE);
+    let pinned = mapped.and_then(|_| dma.pin(vmo, size));
+    let (Ok(base), Ok(phys)) = (mapped, pinned) else {
+        close(&[vmo]);
+        return None;
+    };
+    let [first, second] = phys[..] else {
+        close(&[vmo]);
+        return None;
+    };
+    // The object stays mapped and pinned for the driver's life (its handle is never closed).
+    // SAFETY: `base` is the start of a fresh, writable, page-aligned 8 KiB mapping that is
+    // never unmapped, and nothing else in the program refers to it: the two halves are
+    // disjoint pages, each borrowed once, for the rest of the program. The device reaches
+    // them by DMA, which `SplitQueue` and `Blk` allow for (volatile accesses).
+    let pages = unsafe {
+        (
+            &mut *(base as *mut [u8; PAGE]),
+            &mut *((base + PAGE as u64) as *mut [u8; PAGE]),
+        )
+    };
+    Some((pages, [first, second]))
+}
+
+/// Serves the disk until the port fails (see the module docs).
+#[allow(clippy::too_many_arguments)]
+fn serve_disk(
+    log: Handle,
+    outgoing: Handle,
+    irq: Irq,
+    dma: &Dma,
+    device: &Device,
+    queue: SplitQueue<'static>,
+    header_page: &'static mut [u8; PAGE],
+    header_phys: u64,
+) -> i64 {
+    let Ok(port) = port_create() else {
+        let _ = debug_write(log, "no port");
+        return 3;
+    };
+    if let Err(e) = irq.arm(port, KEY_IRQ) {
+        let _ = debug_format(log, format_args!("cannot watch the interrupt: {e:?}"));
+        return 3;
+    }
+    let mut server = match Server::new(port, outgoing) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("cannot serve: {e:?}"));
+            return 3;
+        }
+    };
+    server.set_log(log);
+    let mut driver = Driver {
+        blk: Blk::new(device.disk, queue, header_page, header_phys),
+        dma,
+        replies: Vec::new(),
+        release: Vec::new(),
+        log,
+        unpin_failed: false,
+    };
+    loop {
+        let packet = match port_wait(port, WAIT_FOREVER) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = debug_format(log, format_args!("port_wait failed: {e:?}"));
+                return 4;
+            }
+        };
+        if packet.key == KEY_IRQ {
+            // Acknowledge, service, re-arm (spec §6.3).
+            let _ = irq.ack();
+            driver
+                .blk
+                .complete(&mut driver.replies, &mut driver.release);
+            settle(&mut server, &mut driver, device);
+            if let Err(e) = irq.arm(port, KEY_IRQ) {
+                let _ = debug_format(log, format_args!("cannot re-arm: {e:?}"));
+                return 4;
+            }
+        } else if server.owns(packet.key) {
+            server.dispatch(&packet, &mut driver);
+            settle(&mut server, &mut driver, device);
+        }
+    }
+}

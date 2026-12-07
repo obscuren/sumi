@@ -496,8 +496,11 @@ pub trait Hooks {
     /// Child `i`'s new instance runs.
     fn started(&mut self, _ctx: &Ctx, _i: usize, _node: &Node) {}
 
-    /// Child `i`'s instance has ended and been cleaned up ([`after_exit`]), or its start
-    /// failed after [`Hooks::before_start`] succeeded.
+    /// Child `i`'s instance has ended, or its start failed after [`Hooks::before_start`]
+    /// succeeded. Called before its job is cleaned up ([`after_exit`] waits for the job to
+    /// hold nothing): what the supervisor kept for the instance goes first, since it may hold
+    /// charges of the job (`fudebako` closes the driver's DMA object here, releasing the pins
+    /// charged to the driver's job).
     fn ended(&mut self, _ctx: &Ctx, _i: usize, _node: &Node) {}
 }
 
@@ -634,8 +637,10 @@ impl Children {
         hooks: &mut impl Hooks,
     ) -> Vec<Action> {
         let name = &self.nodes[i].name;
-        let status = after_exit(ctx, name, running);
+        // Before the job is cleaned up: what the supervisor kept for the instance may hold
+        // charges of the job (`fudebako`'s DMA object holds the driver's pins).
         hooks.ended(ctx, i, &self.nodes[i]);
+        let status = after_exit(ctx, name, running);
         let how = ended(&status);
         // The backoff counts from here: after the instance ended and its job was cleaned up.
         let now = clock_get();
@@ -704,8 +709,8 @@ impl Children {
                 Action::Stop(i) => {
                     if let Some(running) = self.running[i].take() {
                         stop(&running);
-                        let status = after_exit(ctx, &self.nodes[i].name, running);
                         hooks.ended(ctx, i, &self.nodes[i]);
+                        let status = after_exit(ctx, &self.nodes[i].name, running);
                         ctx.log(format_args!(
                             "stopped {} ({})",
                             self.nodes[i].name,

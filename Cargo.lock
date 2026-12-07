@@ -90,6 +90,7 @@ dependencies = [
  "sumi-proto",
  "sumi-rt",
  "sumi-supervise",
+ "sumi-virtio",
 ]
 
 [[package]]
@@ -197,6 +198,15 @@ name = "sumi-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-blk"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+ "sumi-virtio",
+]
+
+[[package]]
 name = "sumi-bootfs"
 version = "0.1.0"
 dependencies = [
@@ -294,6 +304,7 @@ dependencies = [
  "sumi-ns",
  "sumi-proto",
  "sumi-supervise",
+ "sumi-virtio",
 ]
 
 [[package]]
@@ -327,6 +338,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
+]
+
+[[package]]
+name = "virtio-blk"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-blk",
+ "sumi-proto",
+ "sumi-rt",
+ "sumi-virtio",
 ]
 
 [[package]]

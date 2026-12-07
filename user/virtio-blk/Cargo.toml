@@ -1,0 +1,20 @@
+[package]
+name = "virtio-blk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The virtio block device driver (spec §13.5).
+
+[[bin]]
+name = "virtio-blk"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-blk = { path = "../../crates/sumi-blk" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../sumi-rt" }
+sumi-virtio = { path = "../../crates/sumi-virtio" }

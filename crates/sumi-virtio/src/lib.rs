@@ -32,6 +32,57 @@ pub enum VirtioError {
 /// The offset of `device_status` (8 bits) in the common configuration structure.
 pub const DEVICE_STATUS: usize = 0x14;
 
+/// The common configuration structure's registers (virtio 1.x §4.1.4.3), as byte offsets in
+/// it, with their widths.
+pub mod common {
+    /// `device_feature_select` (32): which 32 feature bits `DEVICE_FEATURE` shows.
+    pub const DEVICE_FEATURE_SELECT: u64 = 0x00;
+    /// `device_feature` (32, read-only).
+    pub const DEVICE_FEATURE: u64 = 0x04;
+    /// `driver_feature_select` (32).
+    pub const DRIVER_FEATURE_SELECT: u64 = 0x08;
+    /// `driver_feature` (32).
+    pub const DRIVER_FEATURE: u64 = 0x0C;
+    /// `config_msix_vector` (16).
+    pub const CONFIG_MSIX_VECTOR: u64 = 0x10;
+    /// `device_status` (8): [`DEVICE_STATUS`](crate::DEVICE_STATUS).
+    pub const DEVICE_STATUS: u64 = 0x14;
+    /// `config_generation` (8, read-only).
+    pub const CONFIG_GENERATION: u64 = 0x15;
+    /// `queue_select` (16): the queue the registers below are about.
+    pub const QUEUE_SELECT: u64 = 0x16;
+    /// `queue_size` (16).
+    pub const QUEUE_SIZE: u64 = 0x18;
+    /// `queue_msix_vector` (16).
+    pub const QUEUE_MSIX_VECTOR: u64 = 0x1A;
+    /// `queue_enable` (16).
+    pub const QUEUE_ENABLE: u64 = 0x1C;
+    /// `queue_notify_off` (16, read-only).
+    pub const QUEUE_NOTIFY_OFF: u64 = 0x1E;
+    /// `queue_desc`, `queue_driver`, `queue_device` (64 each, written as two 32-bit halves,
+    /// low first).
+    pub const QUEUE_DESC: u64 = 0x20;
+    pub const QUEUE_DRIVER: u64 = 0x28;
+    pub const QUEUE_DEVICE: u64 = 0x30;
+    /// The structure's length (virtio 1.0): a common region shorter than this is unusable.
+    pub const LEN: u32 = 0x38;
+}
+
+/// `device_status` bits (virtio 1.x §2.1).
+pub mod status {
+    pub const ACKNOWLEDGE: u8 = 1;
+    pub const DRIVER: u8 = 2;
+    pub const DRIVER_OK: u8 = 4;
+    pub const FEATURES_OK: u8 = 8;
+    pub const FAILED: u8 = 0x80;
+}
+
+/// Feature bit 32: the device is modern (virtio 1.x); a driver of this crate needs it.
+pub const F_VERSION_1: u64 = 1 << 32;
+
+/// The MSI-X vector that means "none" (`config_msix_vector`, `queue_msix_vector`).
+pub const NO_VECTOR: u16 = 0xFFFF;
+
 /// The virtio common configuration registers that this crate uses, as the caller reaches them
 /// (a fake on the host; a mapped `Mmio` region in a driver).
 pub trait CommonCfg {

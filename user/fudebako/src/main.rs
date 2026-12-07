@@ -8,19 +8,29 @@
 //!
 //! 1. Reads `/boot/etc/drivers.conf` (`sumi_config::parse`, `check_drivers`). On an error it
 //!    logs `drivers.conf:N: reason`, starts no driver, and still serves `/svc/devices`.
-//! 2. Enumerates PCI and logs every function it finds ([`pci`]); Task 13 matches drivers
-//!    against them. `isa:i8042` matches the PS/2 controller, assumed at its fixed ports (the
-//!    driver's own self-test decides whether it is there).
+//! 2. Enumerates PCI and logs every function it finds ([`pci`]). `pci:VVVV:DDDD` matches the
+//!    first function with that vendor and device id; only modern virtio functions (vendor
+//!    0x1af4, devices 0x1040–0x107f) are driven (any other is logged and not started).
+//!    `isa:i8042` matches the PS/2 controller, assumed at its fixed ports (the driver's own
+//!    self-test decides whether it is there).
 //! 3. Supervises the matched drivers (`sumi_rt::supervise`, not escalating). Before each
-//!    start it builds the device's objects (for `isa:i8042`: I/O ports 0x60 and 0x64, one
-//!    object each, and ISA interrupts 1 and 12), retrying `Busy` from any create call (the
+//!    start it builds the device's objects, retrying `Busy` from any create call (the
 //!    previous instance's objects may still be closing; carried item 1) every 50 ms, doubling,
-//!    for up to 2 s. The driver gets an empty namespace, `outgoing`, and `device`: a channel
-//!    holding one `DeviceInfo` message with the objects. Its `publish` pairs are bound before
-//!    it runs (`Open(node, NODE)` on its outgoing channel, then `ns::bind`), and the line
-//!    `fudebako  i8042 → /dev/kbd0 /dev/mouse0` logged once it runs. When an instance ends,
-//!    the objects `fudebako` kept for it are closed (Task 13's DMA object); its policy
-//!    restarts it with fresh ones.
+//!    for up to 2 s:
+//!    - `isa:i8042`: I/O ports 0x60 and 0x64, one object each, and ISA interrupts 1 and 12.
+//!    - A virtio function ([`virtio_objects`]): its DMA object first (kept; the driver gets a
+//!      `WRITE | TRANSFER` duplicate), its configuration space, its BARs sized with decoding
+//!      off, an MMIO object per memory BAR, one MSI interrupt, MSI-X on, the device reset
+//!      (spec §13.1: `device_status` 0, read back until 0 within 100 ms), and only then
+//!      memory decoding, bus mastering and INTx-disable in its command register.
+//!
+//!    The driver gets an empty namespace, `outgoing`, and `device`: a channel holding one
+//!    `DeviceInfo` message with the objects. Its `publish` pairs are bound before it runs
+//!    (`Open(node, NODE)` on its outgoing channel, then `ns::bind`), and the line `fudebako
+//!    i8042 → /dev/kbd0 /dev/mouse0` logged once it runs. When an instance ends, the DMA
+//!    object `fudebako` kept for it is closed before anything else (the kernel turns bus
+//!    mastering off, then releases the pins; Review Focus 3), then its job is cleaned up; its
+//!    policy restarts it with fresh objects (and a freshly reset device).
 //! 4. Serves `/svc/devices` on `outgoing` (`serve::Server`): `Open("")` gives a control
 //!    connection; `List` answers each driver's name, device, state, restart count and pid;
 //!    `Restart { name }` kills the driver's job (its policy brings it back).
@@ -41,20 +51,23 @@ use alloc::vec::Vec;
 
 use sumi_abi::MSG_MAX_BYTES;
 use sumi_config::{Match, Node};
-use sumi_proto::device::{BARS, Bar, Bus, DeviceInfo, IsaName};
+use sumi_proto::device::{BARS, Bar, BarKind, Bus, DEVICE_INFO_MAX, DeviceInfo, IsaName, Msix};
 use sumi_proto::devices::{
     self, DriverEntry, GAVE_UP, LIST, ListReply, RESTART, RESTARTING, RUNNING, Restart,
 };
 use sumi_proto::header::{Header, set_txid};
 use sumi_proto::{NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error, kind};
+use sumi_rt::driver::{Mmio, VirtioCommon};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, Hooks, REQUEST_NS, StartError, StatusName, sleep};
 use sumi_rt::{
-    Error, Handle, IRQ_ISA, MsgInfo, WAIT_FOREVER, bootstrap, channel_create, channel_write,
-    clock_get, deadline_after, debug_format, debug_write, file, handle_close, ioport_create,
-    irq_create, ns, port_create, port_wait,
+    Error, Handle, IRQ_ISA, IRQ_MSI, MsgInfo, WAIT_FOREVER, bootstrap, channel_create,
+    channel_write, clock_get, deadline_after, debug_format, debug_write, dma_create, file,
+    handle_close, handle_duplicate, ioport_create, irq_create, mmio_create, ns, port_create,
+    port_wait, rights,
 };
 use sumi_supervise::{BusyRetry, ChildState};
+use sumi_virtio::pci::Caps;
 
 /// Where the driver configuration is, in its view.
 const CONFIG: &str = "/boot/etc/drivers.conf";
@@ -68,8 +81,6 @@ const I8042_DATA: u16 = 0x60;
 const I8042_COMMAND: u16 = 0x64;
 const I8042_KEYBOARD_IRQ: u64 = 1;
 const I8042_MOUSE_IRQ: u64 = 12;
-/// The largest `DeviceInfo` message (it is about 100 bytes).
-const DEVICE_INFO_MAX: usize = 512;
 
 fn close(handles: &[Handle]) {
     for &h in handles {
@@ -77,18 +88,31 @@ fn close(handles: &[Handle]) {
     }
 }
 
+/// virtio's PCI vendor id, and its modern (virtio 1.x) device ids.
+const VIRTIO_VENDOR: u16 = 0x1af4;
+const VIRTIO_MODERN: core::ops::RangeInclusive<u16> = 0x1040..=0x107f;
+/// How long a virtio device may take to reset.
+const RESET_NS: u64 = 100_000_000;
+/// A page.
+const PAGE: u64 = 4096;
+
 /// A device a driver drives.
 #[derive(Clone, Copy, Debug)]
 enum Device {
     /// The PS/2 controller (`isa:i8042`).
     I8042,
+    /// A modern virtio PCI function.
+    Virtio(pci::Function),
 }
 
 impl Device {
-    /// How `List` shows it.
-    fn describe(&self) -> &'static str {
+    /// How `List` shows it: `isa i8042`, `pci 00:03.0 1af4:1042`.
+    fn describe(&self) -> String {
         match self {
-            Device::I8042 => "isa i8042",
+            Device::I8042 => String::from("isa i8042"),
+            Device::Virtio(f) => {
+                format!("pci {} {:04x}:{:04x}", pci::Bdf(f.bdf), f.vendor, f.device)
+            }
         }
     }
 }
@@ -162,6 +186,136 @@ fn i8042_objects(ctx: &Ctx, hw: Handle) -> Result<(DeviceInfo, Vec<Handle>), Err
     Ok((info, made))
 }
 
+/// Resets the virtio device whose BARs are `bars` and whose structures `caps` describes
+/// (spec §13.1; the one reset, `sumi_virtio::reset`), through a short-lived mapping of the
+/// MMIO object `objects` holds for the BAR of its common configuration (the object the driver
+/// gets: a second one over the same range would be `Busy`). `Invalid` if that structure does
+/// not lie inside a memory BAR; `TimedOut` if the device is not reset within 100 ms.
+fn virtio_reset(
+    bars: &[pci::Bar; BARS],
+    objects: &[Option<Handle>; BARS],
+    caps: &Caps,
+) -> Result<(), Error> {
+    let region = caps.common;
+    let i = usize::from(region.bar);
+    let (Some(bar), Some(Some(object))) = (bars.get(i), objects.get(i)) else {
+        return Err(Error::Invalid);
+    };
+    // The region is the device's word: it must fit its BAR and hold the whole structure.
+    if !region.fits(bar.size) || region.length < sumi_virtio::common::LEN {
+        return Err(Error::Invalid);
+    }
+    let size = bar
+        .size
+        .checked_next_multiple_of(PAGE)
+        .ok_or(Error::Invalid)?;
+    Mmio::with_mapped(*object, size, |mmio| {
+        let common = VirtioCommon::new(mmio, u64::from(region.offset)).ok_or(Error::Invalid)?;
+        sumi_virtio::reset(&common, clock_get, deadline_after(RESET_NS))
+            .map_err(|_| Error::TimedOut)
+    })?
+}
+
+/// A virtio function's objects (spec §13.1), in `DeviceInfo` order: an MMIO object per memory
+/// BAR, the MSI interrupt, a `WRITE | TRANSFER` duplicate of the DMA object; and the DMA
+/// object `fudebako` keeps. The steps:
+/// 1. The DMA object, first: once it exists, the previous instance's is gone (its quarantine
+///    done), so nothing else writes the command register while the steps below do.
+/// 2. The configuration space (for the driver: `Bus::Pci`'s `config`), and its virtio and
+///    MSI-X capabilities ([`Caps::parse`]).
+/// 3. The BARs, sized with decoding off ([`pci::size_bars`]); an MMIO object per memory BAR
+///    (page-aligned; its size rounded up to a page).
+/// 4. One MSI interrupt; MSI-X on, its function mask off.
+/// 5. Memory decoding on (bus mastering still off), the device reset through the MMIO object
+///    of step 3 ([`virtio_reset`]: it forgets any queue a previous driver set up), and only
+///    then bus mastering and INTx-disable on.
+fn virtio_objects(
+    ctx: &Ctx,
+    hw: Handle,
+    f: &pci::Function,
+) -> Result<(DeviceInfo, Vec<Handle>, Handle), Error> {
+    let what = format!("DMA object of {}", pci::Bdf(f.bdf));
+    let dma = retry_busy(ctx, &what, || dma_create(hw, f.bdf))?;
+    let mut made = Vec::new();
+    let result = (|| {
+        let config = pci::config(hw, f.bdf)?;
+        let caps = Caps::parse(|offset| config[usize::from(offset / 4)]).map_err(|e| {
+            ctx.log(format_args!("{}: capabilities: {e:?}", pci::Bdf(f.bdf)));
+            Error::Invalid
+        })?;
+        let bars = pci::size_bars(hw, f.bdf)?;
+        let mut described = [Bar::default(); BARS];
+        let mut objects = [None; BARS];
+        for ((bar, d), object) in bars.iter().zip(&mut described).zip(&mut objects) {
+            *d = Bar {
+                kind: bar.kind,
+                size: bar.size,
+            };
+            if !matches!(bar.kind, BarKind::Mem32 | BarKind::Mem64) {
+                continue;
+            }
+            let size = bar
+                .size
+                .checked_next_multiple_of(PAGE)
+                .ok_or(Error::Invalid)?;
+            if !bar.base.is_multiple_of(PAGE) {
+                ctx.log(format_args!(
+                    "{}: a BAR at {:#x}",
+                    pci::Bdf(f.bdf),
+                    bar.base
+                ));
+                return Err(Error::Invalid);
+            }
+            let mmio = mmio_create(hw, bar.base, size)?;
+            made.push(mmio);
+            *object = Some(mmio);
+        }
+        let n_mmio = made.len();
+        let (irq, msi) = retry_busy(ctx, "MSI interrupt", || irq_create(hw, IRQ_MSI, 0))?;
+        made.push(irq);
+        pci::msix_enable(hw, f.bdf, caps.msix.cap)?;
+        pci::command_set(hw, f.bdf, pci::COMMAND_MEMORY)?;
+        virtio_reset(&bars, &objects, &caps).inspect_err(|e| {
+            ctx.log(format_args!("{}: reset: {e:?}", pci::Bdf(f.bdf)));
+        })?;
+        pci::command_set(
+            hw,
+            f.bdf,
+            pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE,
+        )?;
+        made.push(handle_duplicate(dma, rights::WRITE | rights::TRANSFER)?);
+        Ok(DeviceInfo {
+            bus: Bus::Pci {
+                bdf: f.bdf,
+                vendor: f.vendor,
+                device: f.device,
+                class: f.class,
+                config,
+            },
+            bars: described,
+            msix: Some(Msix {
+                bar: caps.msix.table_bar,
+                offset: caps.msix.table_offset,
+                entries: caps.msix.entries,
+            }),
+            msi,
+            // At most 6 MMIO objects, one interrupt.
+            n_mmio: n_mmio as u8,
+            n_irq: 1,
+            has_dma: true,
+            n_io: 0,
+        })
+    })();
+    match result {
+        Ok(info) => Ok((info, made, dma)),
+        Err(e) => {
+            close(&made);
+            close(&[dma]);
+            Err(e)
+        }
+    }
+}
+
 /// The `device` channel a driver starts with: one queued `DeviceInfo` message carrying
 /// `handles` (given away whatever happens). Returns the driver's end.
 fn device_channel(info: &DeviceInfo, handles: &[Handle]) -> Result<Handle, Error> {
@@ -196,8 +350,9 @@ struct Drivers {
     hw: Handle,
     /// Per driver (as `Children` numbers them).
     devices: Vec<Device>,
-    /// The objects kept per driver while an instance runs, closed when it ends (Task 13's DMA
-    /// object; none for the PS/2 controller, whose objects all go to the driver).
+    /// The objects kept per driver while an instance runs, closed when it ends: a virtio
+    /// function's DMA object; none for the PS/2 controller, whose objects all go to the
+    /// driver.
     kept: Vec<Vec<Handle>>,
 }
 
@@ -212,11 +367,29 @@ impl Hooks for Drivers {
             step: "device",
             status: from_error(e),
         };
-        let (info, handles) = match self.devices.get(i) {
-            Some(Device::I8042) => i8042_objects(ctx, self.hw).map_err(failed)?,
+        let (info, handles, kept) = match self.devices.get(i) {
+            Some(Device::I8042) => {
+                let (info, handles) = i8042_objects(ctx, self.hw).map_err(failed)?;
+                (info, handles, None)
+            }
+            Some(Device::Virtio(f)) => {
+                let (info, handles, dma) = virtio_objects(ctx, self.hw, f).map_err(failed)?;
+                (info, handles, Some(dma))
+            }
             None => return Err(failed(Error::Invalid)),
         };
-        let device = device_channel(&info, &handles).map_err(failed)?;
+        let device = match device_channel(&info, &handles) {
+            Ok(d) => d,
+            Err(e) => {
+                close(kept.as_slice());
+                return Err(failed(e));
+            }
+        };
+        if let Some(slot) = self.kept.get_mut(i) {
+            slot.extend(kept);
+        } else {
+            close(kept.as_slice());
+        }
         Ok(vec![("device", device)])
     }
 
@@ -225,8 +398,12 @@ impl Hooks for Drivers {
         ctx.log(format_args!("{} → {}", node.name, paths.join(" ")));
     }
 
+    /// Before the instance's job is cleaned up: the DMA object goes first (the driver's own
+    /// duplicate died with it), so the kernel turns bus mastering off and releases the pins
+    /// (charged to the driver's job) now; then whatever else was kept.
     fn ended(&mut self, _ctx: &Ctx, i: usize, _node: &Node) {
         if let Some(kept) = self.kept.get_mut(i) {
+            // The DMA object is the only one kept, and so the first.
             close(kept);
             kept.clear();
         }
@@ -242,12 +419,13 @@ struct Control<'a> {
 
 impl Control<'_> {
     fn list(&self, header: &Header) -> Reply {
+        let described: Vec<String> = self.drivers.devices.iter().map(Device::describe).collect();
         // `devices` is numbered as the children are.
-        let entries = (self.drivers.devices.iter().enumerate())
+        let entries = (described.iter().enumerate())
             .filter_map(|(i, device)| Some((i, device, self.children.node(i)?)))
             .map(|(i, device, node)| DriverEntry {
                 name: &node.name,
-                device: device.describe(),
+                device,
                 state: match self.children.state(i) {
                     ChildState::Running => RUNNING,
                     ChildState::Waiting { .. } => RESTARTING,
@@ -345,16 +523,21 @@ fn matched(log: Handle, nodes: Vec<Node>, found: &[pci::Function]) -> (Vec<Node>
             Some(Match::Pci { vendor, device }) => {
                 let here = found
                     .iter()
-                    .any(|f| f.vendor == *vendor && f.device == *device);
-                let _ = debug_format(
-                    log,
-                    format_args!(
-                        "{}: pci {vendor:04x}:{device:04x} {}; PCI drivers are not started yet",
-                        node.name,
-                        if here { "found" } else { "not found" }
-                    ),
-                );
-                None
+                    .find(|f| f.vendor == *vendor && f.device == *device);
+                let why = match here {
+                    Some(f) if f.vendor == VIRTIO_VENDOR && VIRTIO_MODERN.contains(&f.device) => {
+                        None
+                    }
+                    Some(_) => Some("found; only modern virtio devices are driven"),
+                    None => Some("not found"),
+                };
+                if let Some(why) = why {
+                    let _ = debug_format(
+                        log,
+                        format_args!("{}: pci {vendor:04x}:{device:04x} {why}", node.name),
+                    );
+                }
+                here.filter(|_| why.is_none()).map(|f| Device::Virtio(*f))
             }
             None => None,
         };
