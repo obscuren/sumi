@@ -8,7 +8,7 @@ use super::{handle_arg, lookup};
 use crate::object::Object;
 use crate::object::channel::{self, END_RIGHTS, End, Message, OwnerChain};
 use crate::object::handle::HandleTable;
-use crate::object::wait::{self, Freed};
+use crate::object::wait::{self, Freed, Notify};
 use crate::sched;
 use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
 
@@ -115,6 +115,8 @@ pub(super) fn channel_write(
     }
     drop(table);
     drop(freed);
+    // No lock is held any more: the peer's observations are notified (readable).
+    let result = result.map(Notify::fire);
     if result.is_ok() {
         // The handles left the table: a wait through one of them ends (`BadHandle`).
         for object in moving.iter().flatten() {
@@ -184,8 +186,10 @@ pub(super) fn channel_read(args: [u64; 6]) -> Result<u64, Error> {
         drop(table);
         drop(end);
         match taken {
-            // Dropping `received` releases the message's charge: it has been read.
-            Ok(Some(received)) => {
+            // Dropping `received` releases the message's charge: it has been read. No lock is
+            // held any more: the writer's observations are notified (writable again).
+            Ok(Some((received, notify))) => {
+                notify.fire();
                 drop(received);
                 return Ok(0);
             }

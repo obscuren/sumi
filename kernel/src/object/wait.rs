@@ -74,9 +74,10 @@
 //!   once if one is asserted. Every place that calls `wake_all` after a state change calls
 //!   [`ObserverList::notify`] too, after the object's own lock is released. So, as for
 //!   waiters, a change either comes before the check or its notify finds the observation.
-//! - **Bounded.** At most [`OBSERVERS_PER_HANDLE`] live (armed or posted) observations per
-//!   handle (`NoMemory` beyond), so a loop that re-arms without consuming meets a clear
-//!   error.
+//! - **Bounded.** At most [`OBSERVERS_PER_HANDLE`] live observations per handle (`NoMemory`
+//!   beyond), so a loop that re-arms without consuming meets a clear error. Live means armed
+//!   or posted, with its port still there: [`observe`] frees the handle's dead ones (port
+//!   gone) as it counts.
 //!
 //! **Who frees an observation.** Its state (armed, posted) and its place on its object's list
 //! are guarded by that list's lock; its place in a port's queue by the port's lock. Whoever
@@ -94,19 +95,26 @@
 //!
 //! `notify` upgrades an observation's weak reference to its port, to link the packet, and may
 //! meanwhile see the port's other references go, making the upgraded one the last. A port's
-//! teardown takes the port's lock and frees its user packets, so it must not run under the
-//! observer list's lock: `notify` keeps what it upgraded past that lock and drops it after (in
-//! batches of [`NOTIFY_BATCH`]). A cancel that takes a packet back moves the port it upgraded
-//! into the observation it frees, and its caller frees those ([`Freed`]) once it holds no
-//! spinning lock. `notify` never upgrades anything else: an observation names its owner by
-//! pid, so posting never touches a process, whose teardown needs interrupts on.
+//! teardown frees its user packets and releases charges (possibly a job's last reference), so
+//! it must not run under the observer list's lock: `notify` keeps what it upgraded past that
+//! lock and drops it after (in batches of [`NOTIFY_BATCH`]). And so that it does not run under
+//! any other spinning lock either, `notify` is never called with one held, in thread context:
+//! a change made under a handle table's lock (a channel write or read) returns a [`Notify`]
+//! that its caller fires once it has released every lock, and every other caller
+//! ([`ObserverList::notify_unlocked`]) asserts that interrupts are on. A late notify is safe:
+//! "link, then check" holds whenever it runs. A cancel that takes a packet back moves the port
+//! it upgraded into the observation it frees, and its caller frees those ([`Freed`]) once it
+//! holds no spinning lock. `notify` never upgrades anything else: an observation names its
+//! owner by pid, so posting never touches a process, whose teardown needs interrupts on.
 //!
 //! # Locks
 //!
 //! Outermost first: a process's handle table, then an observer list, then a port's queue, then
 //! waiter lists (futex buckets among them), then a core's timer queue, a thread's own lock and
-//! a core's run queue (`sched`). A channel write or read may hold the channel owner lock
-//! (`channel`'s `OWNER_LOCK`, after the handle table) while it notifies. An object's own state
+//! a core's run queue (`sched`). A port's lock also nests a taker's thread lock and a run
+//! queue's (`port`'s "Oldest waiter first"). No handle table or channel owner lock
+//! (`channel`'s `OWNER_LOCK`) is held while notifying: a channel write or read defers its
+//! notify past them ([`Notify`]). An object's own state
 //! lock (a channel's core, an exit status) is never held while an observer list, a port's queue
 //! or a waiter list is taken: `wake_all` and `notify` are called after it is released. A
 //! process's list of threads nests the handle table only to insert a thread's handle; no
@@ -123,6 +131,7 @@ use core::ptr;
 use core::sync::atomic::Ordering;
 
 use sumi_abi::{Error, Handle, PACKET_SIGNAL, Packet, SIG_EXITED, WAIT_FOREVER};
+use x86_64::instructions::interrupts;
 
 use super::Object;
 use super::channel::{End, EndWatch};
@@ -381,7 +390,7 @@ impl ExitSignal {
     pub fn raise(&self, status: ExitStatus) {
         self.status.lock().get_or_insert(status);
         self.waiters.wake_all();
-        self.observers.notify(SIG_EXITED);
+        self.observers.notify_unlocked(SIG_EXITED);
     }
 }
 
@@ -523,7 +532,7 @@ pub fn wake_waiters_of(object: &Object) {
         Object::Channel(end) => end.waiters().wake_all(),
         Object::Process(process) => process.waiters().wake_all(),
         Object::Thread(thread) => thread.exit_signal().waiters().wake_all(),
-        Object::Port(port) => port.waiters().wake_all(),
+        Object::Port(port) => port.wake_all(),
         Object::DebugLog
         | Object::Memory(_)
         | Object::Job(_)
@@ -595,6 +604,52 @@ fn signals_of(object: &Object) -> u32 {
         | Object::Job(_)
         | Object::IdentityAuthority(_)
         | Object::DebugAuthority(_) => 0,
+    }
+}
+
+/// A notify deferred until its caller holds no spinning lock: a change made under a handle
+/// table's lock (a channel write or read) returns one, and its caller fires it after releasing
+/// that lock (see "Dropping what a post upgraded"). Must be fired: dropping one unfired is a
+/// bug (asserted).
+#[must_use = "fire it once no spinning lock is held"]
+pub struct Notify {
+    list: Option<Arc<ObserverList>>,
+    asserted: u32,
+}
+
+impl Notify {
+    /// Nothing to notify.
+    pub const fn none() -> Notify {
+        Notify {
+            list: None,
+            asserted: 0,
+        }
+    }
+
+    /// A notify of `list` with `asserted`. Clones `list` (no allocation), so it may be made
+    /// under any lock.
+    pub fn new(list: &Arc<ObserverList>, asserted: u32) -> Notify {
+        Notify {
+            list: Some(list.clone()),
+            asserted,
+        }
+    }
+
+    /// Notifies the list ([`ObserverList::notify_unlocked`]: interrupts must be on, so no
+    /// spinning lock is held), then lets go of it.
+    pub fn fire(mut self) {
+        if let Some(list) = self.list.take() {
+            list.notify_unlocked(self.asserted);
+        }
+    }
+}
+
+impl Drop for Notify {
+    fn drop(&mut self) {
+        assert!(
+            self.list.is_none(),
+            "wait: a deferred notify was never fired"
+        );
     }
 }
 
@@ -774,11 +829,24 @@ impl ObserverList {
         }
     }
 
+    /// [`notify`](ObserverList::notify) from a thread holding no spinning lock (asserted:
+    /// interrupts are on), so the last reference to a port it upgraded is never dropped under
+    /// one (see "Dropping what a post upgraded").
+    pub fn notify_unlocked(&self, asserted: u32) {
+        assert!(
+            interrupts::are_enabled(),
+            "wait: notify under a spinning lock"
+        );
+        self.notify(asserted);
+    }
+
     /// Posts every armed observation that asks for any of `asserted` (the signals the object
     /// asserts now): marks it posted and links its packet into its port, or frees it if its
     /// port is gone. Called wherever the object's `wake_all` is, after its own lock is
-    /// released, interrupt handlers and the timer tick included: it never allocates, blocks or
-    /// fails, and takes only spinning locks.
+    /// released and never under another spinning lock in thread context (use
+    /// [`notify_unlocked`](ObserverList::notify_unlocked) or a [`Notify`] there); interrupt
+    /// handlers and the timer tick may call it: it never allocates, blocks or fails, and takes
+    /// only spinning locks.
     pub fn notify(&self, asserted: u32) {
         if asserted == 0 {
             return;
@@ -979,7 +1047,8 @@ unsafe fn remove(head: &mut Head, obs: *mut Observer) {
 ///
 /// Links first, then checks the signals, posting at once if one is asserted. `WrongType` if
 /// `object` cannot be observed (see [`observers_of`]); `NoMemory` if `job` has no room or the
-/// handle has [`OBSERVERS_PER_HANDLE`] live observations already; `BadHandle` if `handle` no
+/// handle has [`OBSERVERS_PER_HANDLE`] live observations already (its observations whose port
+/// is gone are freed as they are counted, and do not count); `BadHandle` if `handle` no
 /// longer names it (another thread closed or moved it meanwhile).
 pub fn observe(
     object: &Object,
@@ -1008,6 +1077,8 @@ pub fn observe(
         port: Arc::downgrade(port),
         _charge: charge,
     }));
+    // Dropped after the locks: the dead observations the count below frees.
+    let mut dead = Freed::new();
     let linked = {
         // Under the owner's table lock, so a close (or move) of `handle` comes either before,
         // and this sees it gone, or after, and its cancel finds the observation.
@@ -1021,11 +1092,24 @@ pub fn observe(
             while !at.is_null() {
                 // SAFETY: as in `notify`.
                 let o = unsafe { &*at };
-                if o.owner == owner.pid && o.handle == handle {
-                    live += 1;
-                }
                 // SAFETY: as in `notify`.
-                at = unsafe { (*o.links.get()).next };
+                let next = unsafe { (*o.links.get()).next };
+                if o.owner == owner.pid && o.handle == handle {
+                    if o.port.strong_count() == 0 {
+                        // Its port is gone: armed, it can never post; posted, nobody can read
+                        // the packet, and nobody walks the dead port's queue. It does not
+                        // count, and goes now.
+                        // SAFETY: on this list, whose lock is held; once off it, nothing
+                        // reaches it (see "Who frees an observation").
+                        unsafe {
+                            remove(&mut list.head, at);
+                            dead.push(at);
+                        }
+                    } else {
+                        live += 1;
+                    }
+                }
+                at = next;
             }
             if live >= OBSERVERS_PER_HANDLE {
                 Err(Error::NoMemory)
@@ -1036,6 +1120,7 @@ pub fn observe(
             }
         }
     };
+    drop(dead);
     if let Err(e) = linked {
         // SAFETY: never linked anywhere: only this function knows it.
         drop(unsafe { Box::from_raw(obs) });
@@ -1044,7 +1129,7 @@ pub fn observe(
     // Link, then check: a change after the link notifies the list and finds it.
     let asserted = signals_of(object);
     if asserted & signals != 0 {
-        list.notify(asserted);
+        list.notify_unlocked(asserted);
     }
     Ok(())
 }

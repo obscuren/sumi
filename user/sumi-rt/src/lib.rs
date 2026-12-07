@@ -369,7 +369,8 @@ pub fn port_create() -> Result<Handle, Error> {
 
 /// Takes the oldest packet queued in `port`, blocking until one is queued or the clock reaches
 /// `deadline_ns` (`TimedOut`; as for [`wait_one`]). Several threads may wait on one port; each
-/// packet goes to one of them.
+/// packet goes to one of them, oldest waiter first (only that thread is woken). A waiter that
+/// times out, faults or is killed takes nothing: the packet goes to the next.
 pub fn port_wait(port: Handle, deadline_ns: u64) -> Result<Packet, Error> {
     let mut out = Packet::default();
     check(port_wait_raw(

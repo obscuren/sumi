@@ -31,7 +31,9 @@
 //!   (`wait_async`, see `wait`) in the shared state; every change that can raise a signal wakes
 //!   the one and notifies the other, after the channel lock is released: a write those of the
 //!   peer (readable), a read that frees a slot in a full queue the peer's (writable), and a
-//!   close the peer's (peer closed).
+//!   close the peer's (peer closed). A write or read runs under the caller's handle-table lock,
+//!   so it wakes at once but returns its notify ([`Notify`]), which the caller fires once it
+//!   has released every lock (see `wait`'s "Dropping what a post upgraded").
 //!
 //! # Ownership, cycles and teardown
 //!
@@ -88,7 +90,7 @@ use x86_64::instructions::interrupts;
 use super::Object;
 use super::handle::HandleTable;
 use super::job::{Charge, ChargeKind, Job, entry_bytes};
-use super::wait::{OBSERVER_LIST_BYTES, ObserverList, WaiterList};
+use super::wait::{Notify, OBSERVER_LIST_BYTES, ObserverList, WaiterList};
 use crate::sync::{IrqSpinGuard, IrqSpinLock};
 
 /// The rights each end of a new channel gets. Never `DUPLICATE`: an end has one holder.
@@ -363,6 +365,7 @@ impl End {
     ) -> Result<(), Error> {
         let mut chain = OwnerChain::new();
         self.write_keeping(message, table, handles, &mut chain)
+            .map(Notify::fire)
     }
 
     /// Queues `message` in the peer's inbound queue, moving the `handles` from `table` (the
@@ -370,7 +373,8 @@ impl End {
     /// queued, every handle stays in `table` and the message is dropped (releasing its charge).
     /// Takes [`OWNER_LOCK`] only if a listed handle names a channel end. The channel states
     /// the cycle check walked go into `chain`, which the caller drops after it has released
-    /// the table's lock (see the module docs).
+    /// the table's lock (see the module docs). Returns the notify of the peer's observations,
+    /// which the caller fires after releasing the table's lock (and everything else).
     ///
     /// Errors: `Invalid` for more handles than the message has room for, a handle listed
     /// twice, a handle naming this end, or an end that would come to own itself (see the
@@ -382,7 +386,7 @@ impl End {
         table: &mut HandleTable,
         handles: &[Handle],
         chain: &mut OwnerChain,
-    ) -> Result<(), Error> {
+    ) -> Result<Notify, Error> {
         if handles.len() > message.room {
             return Err(Error::Invalid);
         }
@@ -438,8 +442,7 @@ impl End {
         drop(state);
         // The peer is readable now.
         self.core.waiters[peer].wake_all();
-        self.core.observers[peer].notify(asserted);
-        Ok(())
+        Ok(Notify::new(&self.core.observers[peer], asserted))
     }
 
     /// Looks at the oldest message queued for this end, without taking it: the first step of a
@@ -482,6 +485,9 @@ impl End {
     /// clones), so nobody, not even a waiter, sees it gone meanwhile. `table` keeps any room it
     /// grew to (a table never shrinks; see `handle`).
     ///
+    /// With the message, returns the notify of the peer's observations (writable again, if the
+    /// queue was full), which the caller fires after releasing the table's lock.
+    ///
     /// `Ok(None)` if `peeked` is no longer at the head: another thread of the reader's process
     /// took it meanwhile (only a read takes a message off the queue, and `peeked` keeps its
     /// payload, by which the message is known, alive). The caller peeks again.
@@ -490,7 +496,7 @@ impl End {
         table: &mut HandleTable,
         peeked: &Peeked,
         report: impl FnOnce(&MsgInfo, &[Handle]) -> Result<(), Error>,
-    ) -> Result<Option<Received>, Error> {
+    ) -> Result<Option<(Received, Notify)>, Error> {
         // [`OWNER_LOCK`] only if the message at the head carries channel ends. It comes before
         // core locks, so: look; if it is needed, let go, take it and look again (the head may
         // have changed meanwhile). At most twice round.
@@ -543,11 +549,13 @@ impl End {
             .expect("the queue held this message above");
         let asserted = signals(&state, peer);
         drop(state);
-        if was_full {
+        let notify = if was_full {
             // The peer is writable again.
             self.core.waiters[peer].wake_all();
-            self.core.observers[peer].notify(asserted);
-        }
+            Notify::new(&self.core.observers[peer], asserted)
+        } else {
+            Notify::none()
+        };
         // `table` (locked by the caller) holds clones of every handle now, so these drops tear
         // nothing down. The channel ends among them are no longer in flight; `owners` is held
         // if there are any.
@@ -557,11 +565,14 @@ impl End {
             }
         }
         drop(owners);
-        Ok(Some(Received {
-            info,
-            message,
-            handles,
-        }))
+        Ok(Some((
+            Received {
+                info,
+                message,
+                handles,
+            },
+            notify,
+        )))
     }
 
     /// Takes the oldest message queued for this end, putting its handles into `table` (the
@@ -581,7 +592,10 @@ impl End {
         for _ in 0..READ_ROUNDS_MAX {
             let peeked = self.peek(buf_len, handles_cap)?;
             match self.take(table, &peeked, |_, _| Ok(())) {
-                Ok(Some(received)) => return Ok(received),
+                Ok(Some((received, notify))) => {
+                    notify.fire();
+                    return Ok(received);
+                }
                 Ok(None) => continue,
                 Err(e) => return Err((e, None)),
             }
@@ -604,7 +618,7 @@ impl End {
         drop(state);
         if was_open {
             self.core.waiters[self.peer()].wake_all();
-            self.core.observers[self.peer()].notify(asserted);
+            self.core.observers[self.peer()].notify_unlocked(asserted);
             self.core.waiters[self.side].wake_all();
         }
         queue

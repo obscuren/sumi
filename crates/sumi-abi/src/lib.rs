@@ -342,7 +342,10 @@ pub const SYS_PORT_CREATE: u64 = 38;
 /// `port_wait(port, deadline_ns, out: *mut Packet)`: takes the oldest packet queued in
 /// `port`, which needs [`rights::READ`], writes it to `out` and returns 0; with none queued it
 /// blocks until one arrives. Each packet goes to exactly one caller, however many wait on the
-/// port. `deadline_ns` is as for [`SYS_WAIT_ONE`]: absolute, on the [`SYS_CLOCK_GET`] clock;
+/// port, and callers are served oldest first: the thread that has waited longest takes the
+/// next packet, and only it is woken for it. A caller that stops waiting (its deadline
+/// passes, it is killed, or writing `out` faults) takes nothing, and the packet goes to the
+/// next. `deadline_ns` is as for [`SYS_WAIT_ONE`]: absolute, on the [`SYS_CLOCK_GET`] clock;
 /// any time already past, `0` included, takes a packet only if one is queued;
 /// [`WAIT_FOREVER`] never times out.
 ///
@@ -380,7 +383,8 @@ pub const SYS_PORT_QUEUE: u64 = 40;
 /// `AccessDenied` (no [`rights::WAIT`]); for `port` `BadHandle`, `WrongType` or
 /// `AccessDenied` (no [`rights::WRITE`]); `Invalid` if `signals` is 0 or does not fit 32 bits;
 /// `NoMemory` if `h` already has 64 observations, armed or with a packet not read yet, or the
-/// caller's job has no room.
+/// caller's job has no room. An observation whose port has been destroyed does not count: it
+/// is freed then and there.
 pub const SYS_WAIT_ASYNC: u64 = 41;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).

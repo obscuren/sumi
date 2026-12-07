@@ -186,7 +186,9 @@
 //! F47), outermost first, in two chains:
 //! 1. a process's handle table, then an observer list, then a port's queue (`object::wait`'s
 //!    "Locks"), then waiter lists (futex buckets among them), then a core's timer queue, then
-//!    a thread's own lock (`Thread::sched`), then a core's run queue (and the reaper's queue);
+//!    a thread's own lock (`Thread::sched`), then a core's run queue (and the reaper's queue).
+//!    A port's queue also wakes its first taker (`object::port`'s "Oldest waiter first")
+//!    directly: that thread's own lock and a run queue, under the port's;
 //! 2. a process's list of threads (`process`'s "Life and death"), then the registry
 //!    ([`THREADS`]), a thread's own lock and a core's run queue, in that order. The list's
 //!    lock also nests the process's handle-table lock, only to insert: `Process::start_created`
@@ -199,7 +201,9 @@
 //! timer-queue locks, and never two run-queue locks (stealing takes the victim's queue lock
 //! alone, then the thread's and its own). All are `IrqSpinLock`s, so a timer tick can never
 //! interrupt a holder (on the same CPU) and deadlock against it. No last reference to a thread
-//! (or a process, channel end, memory object or port) is dropped under any of them.
+//! (or a process, channel end, memory object or port) is dropped under any of them: a notify
+//! that may drop the last reference to a port runs with none held (`object::wait`'s
+//! `Notify` and `ObserverList::notify_unlocked`, which asserts interrupts are on).
 
 mod runqueue;
 mod thread;

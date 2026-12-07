@@ -17,6 +17,16 @@
 //! has left, a signal packet's observation is freed by the reader (`wait::consume`), after the
 //! port's lock is dropped, while the reader still holds the port.
 //!
+//! **Oldest waiter first.** The threads in `port_wait` queue up in the port as *takers* (a node
+//! on each one's kernel stack, linked under the port's lock), oldest first, and only the first
+//! taker may take a packet. Queueing a packet wakes that one taker and nobody else (no herd);
+//! a taker that leaves, whether with a packet or without (deadline, kill, closed handle,
+//! `Fault`), wakes the next one if a packet is still queued. So a packet is never handed to a
+//! thread that then gives up: it stays queued until a taker has copied it out, and goes to the
+//! oldest taker still waiting. The ruling "taken versus cancelled" (see `wait`) is untouched:
+//! a packet leaves the queue only when its taker has copied it out. Threads waiting for the
+//! port's signal (`wait_one`) are a separate list, [`Port::waiters`], woken as for any object.
+//!
 //! **A port that dies** frees its user packets and nothing else: it never walks its signal
 //! packets, which stay linked to each other in memory nobody reads any more. Their
 //! observations are freed by whoever next takes them off their object's list (a cancel, which
@@ -35,7 +45,7 @@ use sumi_abi::{Error, Handle, PACKET_USER, Packet};
 
 use super::job::{Charge, ChargeKind, Job, entry_bytes};
 use super::wait::{self, KILLED, Observer, WaiterList};
-use crate::sched::{self, Wake};
+use crate::sched::{self, Thread, Wake};
 use crate::sync::IrqSpinLock;
 use crate::user::process::Process;
 
@@ -45,7 +55,7 @@ pub const PORT_BYTES: u64 = (size_of::<Port>() + 2 * size_of::<usize>()) as u64;
 /// What a queued user packet is charged: its node in the port's list.
 pub const PACKET_BYTES: u64 = entry_bytes::<UserPacket>();
 
-/// A queue of packets, and the threads waiting for one.
+/// A queue of packets, and the threads waiting for one or for its signal.
 pub struct Port {
     queue: IrqSpinLock<Queue>,
     waiters: WaiterList,
@@ -62,12 +72,27 @@ struct Queue {
     user: LinkedList<UserPacket>,
     /// The sequence number of the next packet queued.
     next_seq: u64,
+    /// The oldest and newest taker: the threads in `port_wait`, oldest first (see "Oldest
+    /// waiter first").
+    first_taker: *mut Taker,
+    last_taker: *mut Taker,
 }
 
 // SAFETY: the observation pointers are followed only under the port's lock, and point at
 // observations that stay alive while their packets are linked here (see "Who frees an
-// observation" in `wait`); a dead port never follows them.
+// observation" in `wait`); a dead port never follows them. The taker pointers are followed
+// only under the port's lock, and point at nodes their threads keep in place, and alive, until
+// they unlink them under that lock.
 unsafe impl Send for Queue {}
+
+/// A thread in `port_wait`, in its port's line of takers: a node on its kernel stack, linked
+/// under the port's lock for the length of the wait ([`Port::wait_checking`]).
+struct Taker {
+    /// The waiting thread, alive while the node is linked.
+    thread: *const Thread,
+    prev: *mut Taker,
+    next: *mut Taker,
+}
 
 /// A user packet in a port.
 struct UserPacket {
@@ -162,6 +187,59 @@ impl Queue {
     fn is_empty(&self) -> bool {
         self.first.is_null() && self.user.is_empty()
     }
+
+    /// Links `taker` at the end of the line.
+    ///
+    /// # Safety
+    ///
+    /// `taker` is in place and alive, and on no line, until [`remove_taker`] unlinks it.
+    ///
+    /// [`remove_taker`]: Queue::remove_taker
+    unsafe fn push_taker(&mut self, taker: *mut Taker) {
+        // SAFETY: the caller's guarantees; the line's nodes are ours under the port's lock.
+        unsafe {
+            (*taker).prev = self.last_taker;
+            (*taker).next = ptr::null_mut();
+            if self.last_taker.is_null() {
+                self.first_taker = taker;
+            } else {
+                (*self.last_taker).next = taker;
+            }
+        }
+        self.last_taker = taker;
+    }
+
+    /// Unlinks `taker` from the line.
+    ///
+    /// # Safety
+    ///
+    /// `taker` is on this port's line.
+    unsafe fn remove_taker(&mut self, taker: *mut Taker) {
+        // SAFETY: the caller's guarantee: `taker` and its neighbours are on the line, under
+        // the port's lock.
+        unsafe {
+            let (prev, next) = ((*taker).prev, (*taker).next);
+            if prev.is_null() {
+                self.first_taker = next;
+            } else {
+                (*prev).next = next;
+            }
+            if next.is_null() {
+                self.last_taker = prev;
+            } else {
+                (*next).prev = prev;
+            }
+        }
+    }
+
+    /// Wakes the first taker if a packet is queued: its turn (see "Oldest waiter first").
+    /// Takes that thread's lock and a run queue's, which come after the port's.
+    fn wake_first_taker(&self) {
+        if !self.first_taker.is_null() && !self.is_empty() {
+            // SAFETY: a linked taker's thread is alive (see `Taker::thread`).
+            sched::wake_waiter(unsafe { &*(*self.first_taker).thread });
+        }
+    }
 }
 
 impl fmt::Debug for Port {
@@ -180,6 +258,8 @@ impl Port {
                 last: ptr::null_mut(),
                 user: LinkedList::new(),
                 next_seq: 0,
+                first_taker: ptr::null_mut(),
+                last_taker: ptr::null_mut(),
             }),
             waiters: WaiterList::new(),
             _charge: charge,
@@ -195,9 +275,26 @@ impl Port {
         }
     }
 
-    /// The threads waiting on it (`port_wait`, and `wait_one` for `SIG_READABLE`).
+    /// The threads waiting for its signal (`wait_one` for `SIG_READABLE`). The threads in
+    /// `port_wait` wait in its line of takers instead (see "Oldest waiter first").
     pub fn waiters(&self) -> &WaiterList {
         &self.waiters
+    }
+
+    /// Wakes every thread waiting on the port: those waiting for its signal and every taker,
+    /// each of which checks its handle again. Called when a handle to it leaves a table
+    /// (`wait::wake_waiters_of`).
+    pub fn wake_all(&self) {
+        self.waiters.wake_all();
+        let q = self.queue.lock();
+        let mut at = q.first_taker;
+        while !at.is_null() {
+            // SAFETY: a linked taker is in place and its thread alive, under the port's lock.
+            unsafe {
+                sched::wake_waiter(&*(*at).thread);
+                at = (*at).next;
+            }
+        }
     }
 
     /// Queues `packet` as a user packet (`kind` [`PACKET_USER`], reserved word 0), charged
@@ -223,13 +320,14 @@ impl Port {
             }
             q.next_seq += 1;
             q.user.append(&mut one);
+            q.wake_first_taker();
         }
         self.waiters.wake_all();
         Ok(())
     }
 
     /// Links the packet of the observation `obs`, set to `packet`, at the tail of the queue and
-    /// wakes the waiters. Never allocates or fails. Called by `ObserverList::notify`, under the
+    /// wakes the first taker and the threads waiting for the port's signal. Never allocates or fails. Called by `ObserverList::notify`, under the
     /// observation's list's lock, holding this port.
     ///
     /// # Safety
@@ -256,6 +354,7 @@ impl Port {
             }
             q.next_seq += 1;
             q.last = obs;
+            q.wake_first_taker();
         }
         self.waiters.wake_all();
     }
@@ -280,14 +379,23 @@ impl Port {
         true
     }
 
-    /// Copies the oldest packet out through `out`, under the port's lock, and takes it off the
-    /// queue if that succeeded. `None` if the queue is empty; `Some(Err(..))`, with the packet
-    /// still at the head, if `out` failed.
+    /// If `taker` is the first in line, copies the oldest packet out through `out`, under the
+    /// port's lock, and takes it off the queue if that succeeded. `None` if the queue is empty
+    /// or another taker is first; `Some(Err(..))`, with the packet still at the head, if `out`
+    /// failed.
     fn take(
         &self,
+        taker: *mut Taker,
         out: &mut impl FnMut(&Packet) -> Result<(), Error>,
     ) -> Option<Result<Taken, Error>> {
         let mut q = self.queue.lock();
+        if q.first_taker != taker {
+            return None;
+        }
+        #[cfg(feature = "ktest")]
+        if !q.is_empty() && tests::give_up_first() {
+            return Some(Err(Error::TimedOut));
+        }
         // SAFETY: a queued signal packet's observation is live; the port's lock is held.
         let signal = (!q.first.is_null()).then(|| unsafe { link(q.first).seq });
         let user = q.user.front().map(|p| p.seq);
@@ -370,30 +478,67 @@ impl Port {
         Ok(got)
     }
 
+    /// The wait of [`wait_through`](Port::wait_through) and [`wait`](Port::wait): joins the
+    /// line of takers, waits for its turn and a packet, and leaves the line, waking the next
+    /// taker if a packet is still queued (see "Oldest waiter first"). Takers are woken one at a
+    /// time (`sched::wake_waiter`), so the wait links into no waiter list.
     fn wait_checking(
         &self,
         deadline: Option<u64>,
         out: &mut impl FnMut(&Packet) -> Result<(), Error>,
         named: impl Fn() -> bool,
     ) -> Result<(), Error> {
-        loop {
+        let me = sched::current();
+        let mut node = Taker {
+            thread: Arc::as_ptr(&me),
+            prev: ptr::null_mut(),
+            next: ptr::null_mut(),
+        };
+        let taker: *mut Taker = &raw mut node;
+        // SAFETY: `node` stays in this frame, untouched but through `taker`, until it is
+        // unlinked below, which every way out of the loop reaches (this thread holds `me`, so
+        // it is alive meanwhile).
+        unsafe { self.queue.lock().push_taker(taker) };
+        let result = loop {
             let ready = || {
                 if !named() {
                     return Some(Err(Error::BadHandle));
                 }
-                self.take(out)
+                self.take(taker, out)
             };
-            match sched::block_on(&[&self.waiters], deadline, ready) {
-                Wake::Ready(Ok(taken)) => {
-                    self.finish(taken);
-                    return Ok(());
+            match sched::block_on(&[], deadline, ready) {
+                Wake::Ready(result) => break result,
+                Wake::TimedOut => break Err(Error::TimedOut),
+                Wake::Killed => break Err(KILLED),
+                Wake::Woken => {
+                    #[cfg(feature = "ktest")]
+                    tests::woken(self);
                 }
-                Wake::Ready(Err(e)) => return Err(e),
-                Wake::TimedOut => return Err(Error::TimedOut),
-                Wake::Killed => return Err(KILLED),
-                Wake::Woken => {}
             }
+        };
+        {
+            let mut q = self.queue.lock();
+            // SAFETY: linked above, and only this thread unlinks it.
+            unsafe { q.remove_taker(taker) };
+            q.wake_first_taker();
         }
+        drop(me);
+        let taken = result?;
+        self.finish(taken);
+        Ok(())
+    }
+
+    /// How many threads are in the line of takers (ktest builds).
+    #[cfg(feature = "ktest")]
+    pub fn takers(&self) -> usize {
+        let q = self.queue.lock();
+        let (mut n, mut at) = (0, q.first_taker);
+        while !at.is_null() {
+            n += 1;
+            // SAFETY: as in `wake_all`.
+            at = unsafe { (*at).next };
+        }
+        n
     }
 
     /// How many packets are queued (ktest builds).
@@ -454,6 +599,25 @@ mod tests {
     static IN_WINDOW: AtomicBool = AtomicBool::new(false);
     /// Ends a [`HOLD`].
     static RELEASE: AtomicBool = AtomicBool::new(false);
+
+    /// Makes the next first taker that finds a packet queued give up instead of taking it, as
+    /// if its deadline had passed just then (`TimedOut`).
+    static GIVE_UP: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn give_up_first() -> bool {
+        GIVE_UP.swap(false, Ordering::SeqCst)
+    }
+
+    /// How many times a taker of the port in [`FIFO`] was woken.
+    static WOKEN: AtomicU32 = AtomicU32::new(0);
+
+    /// Counts a taker of `port` woken, if `port` is the one in [`FIFO`].
+    pub(super) fn woken(port: &Port) {
+        let fifo = FIFO.lock();
+        if fifo.as_ref().is_some_and(|p| ptr::eq(Arc::as_ptr(p), port)) {
+            WOKEN.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     pub(super) fn consume_delay() {
         match CONSUME_DELAY_NS.load(Ordering::SeqCst) {
@@ -621,6 +785,91 @@ mod tests {
         assert_eq!(job.usage(), JobLimits::default());
     });
 
+    /// The port the takers of [`port_wait_oldest_first`] wait on.
+    static FIFO: IrqSpinLock<Option<Arc<Port>>> = IrqSpinLock::new(None);
+
+    /// Takes one packet from [`FIFO`] (10 s deadline); exits with its key, or the error's code.
+    fn fifo_taker() {
+        let port = FIFO.lock().clone().expect("a port");
+        let result = port.wait(deadline_after(10_000_000_000));
+        drop(port);
+        sched::exit(result.map_or_else(|e| e as i64, |p| p.key as i64))
+    }
+
+    /// Starts a [`fifo_taker`] and returns once it is the `n`th in line.
+    fn line_up(n: usize) -> ThreadId {
+        let port = FIFO.lock().clone().expect("a port");
+        let id = sched::spawn_kernel(fifo_taker, "fifo-taker").expect("a thread");
+        let start = time::nanos_since_boot();
+        while port.takers() < n {
+            assert!(
+                time::nanos_since_boot() - start < 5_000_000_000,
+                "taker {n} never lined up"
+            );
+            sched::sleep(1_000_000);
+        }
+        id
+    }
+
+    ktest!(port_wait_oldest_first, {
+        let job = job();
+        let port = Port::new(&job).expect("room for a port");
+        *FIFO.lock() = Some(port.clone());
+        for round in 0..3 {
+            // Three takers line up one at a time; three packets then go to them in order.
+            let ids: Vec<ThreadId> = (1..=3).map(line_up).collect();
+            for key in 1..=3 {
+                port.queue_user(&job, user(key)).unwrap();
+            }
+            for (key, id) in (1..).zip(ids) {
+                assert_eq!(
+                    sched::join_within(id, 15_000_000_000),
+                    ExitStatus::Exited(key),
+                    "round {round}: taker {key} got another packet"
+                );
+            }
+        }
+        // Only the oldest is woken: with one packet for three takers, the other two sleep on.
+        let ids: Vec<ThreadId> = (1..=3).map(line_up).collect();
+        WOKEN.store(0, Ordering::SeqCst);
+        port.queue_user(&job, user(1)).unwrap();
+        assert_eq!(
+            sched::join_within(ids[0], 15_000_000_000),
+            ExitStatus::Exited(1)
+        );
+        // Time for any other taker woken to run and count itself.
+        sched::sleep(50_000_000);
+        assert_eq!(WOKEN.load(Ordering::SeqCst), 1, "more than one taker woke");
+        assert_eq!(port.takers(), 2);
+        for key in 2..=3 {
+            port.queue_user(&job, user(key)).unwrap();
+        }
+        for (key, &id) in (2..).zip(&ids[1..]) {
+            assert_eq!(
+                sched::join_within(id, 15_000_000_000),
+                ExitStatus::Exited(key)
+            );
+        }
+        // The first taker gives up just as a packet is queued (as if its deadline passed): it
+        // passes its turn on, and the packet goes to the next in line.
+        let (first, second) = (line_up(1), line_up(2));
+        GIVE_UP.store(true, Ordering::SeqCst);
+        port.queue_user(&job, user(7)).unwrap();
+        assert_eq!(
+            sched::join_within(first, 15_000_000_000),
+            ExitStatus::Exited(Error::TimedOut as i64)
+        );
+        assert_eq!(
+            sched::join_within(second, 15_000_000_000),
+            ExitStatus::Exited(7)
+        );
+        assert!(!GIVE_UP.load(Ordering::SeqCst));
+        assert_eq!((port.len(), port.takers()), (0, 0));
+        FIFO.lock().take();
+        drop(port);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
     ktest!(many_observers_one_port, {
         let job = job();
         let p = process(&job);
@@ -688,6 +937,38 @@ mod tests {
         drop(p);
         assert_eq!(job.usage(), JobLimits::default());
         assert_eq!(writes.usage(), JobLimits::default());
+    });
+
+    ktest!(dead_observations_do_not_count, {
+        let job = job();
+        let p = process(&job);
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        let hb = hold(&p, b.clone());
+        let object = Object::Channel(b.clone());
+        let before = job.usage();
+        let old = Port::new(&job).expect("room for a port");
+        for key in 0..wait::OBSERVERS_PER_HANDLE as u64 {
+            observe(&object, &p, hb, SIG_READABLE, &old, key, &job).unwrap();
+        }
+        let full = observe(&object, &p, hb, SIG_READABLE, &old, 99, &job);
+        assert_eq!(full, Err(Error::NoMemory));
+        // With the port gone its observations are dead: the next observe frees them, and they
+        // leave the whole cap to new ones.
+        drop(old);
+        let new = Port::new(&job).expect("room for a port");
+        for key in 0..wait::OBSERVERS_PER_HANDLE as u64 {
+            observe(&object, &p, hb, SIG_READABLE, &new, key, &job).unwrap();
+        }
+        let len = observers_of(&object).unwrap().len();
+        assert_eq!(len, wait::OBSERVERS_PER_HANDLE);
+        let full = observe(&object, &p, hb, SIG_READABLE, &new, 99, &job);
+        assert_eq!(full, Err(Error::NoMemory));
+        drop(new);
+        let charged = wait::OBSERVERS_PER_HANDLE as u64 * wait::OBSERVER_BYTES;
+        assert_eq!(job.usage().kernel_bytes, before.kernel_bytes + charged);
+        drop((a, b, object));
+        drop(p);
+        assert_eq!(job.usage(), JobLimits::default());
     });
 
     /// A port, a process and its handle to the port.
