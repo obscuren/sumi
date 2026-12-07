@@ -165,10 +165,11 @@
 //! passes, with an optional deadline: an absolute time in nanoseconds since boot
 //! (`time::nanos_since_boot`, the clock `clock_get` returns). [`WaiterList::wake_all`] wakes
 //! the threads on a list through [`wake_waiter`]. A thread that blocks with a deadline also
-//! goes into its core's timer queue ([`timer`]), whose head [`tick`] checks; a thread woken
-//! before its deadline takes itself out of that queue again (from whichever core it then runs
-//! on: the node records its queue's core). A thread that exits while linked into lists is
-//! unlinked in [`end`], before its stack can be freed. The waiter and the waker may be on
+//! goes into its core's timer queue ([`timer`]), whose head [`tick`] looks at: once it is due,
+//! the tick kicks the core's deferred-work thread ([`deferred`]), which wakes the thread. A
+//! thread woken before its deadline takes itself out of that queue again (from whichever core it
+//! then runs on: the node records its queue's core). A thread that exits while linked into lists
+//! is unlinked in [`end`], before its stack can be freed. The waiter and the waker may be on
 //! different cores; the woken thread is placed by [`place`].
 //!
 //! A futex wait (`object::futex`) keeps its own waiter node in a futex bucket, linked before
@@ -194,20 +195,30 @@
 //!    lock also nests the process's handle-table lock, only to insert: `Process::start_created`
 //!    puts a new thread's handle in under it. No cancel of observations runs under it;
 //! 3. a timer object's own lock, then a core's timer queue (`object::timer`: arming and
-//!    disarming take one queue lock at a time under it). The tick fires a timer object with no
-//!    queue lock held ([`timer`]'s "Timer-object nodes"), so it takes the timer's lock, then
-//!    waiter lists, an observer list and a port's queue, in the order of chain 1, from nothing
-//!    held;
+//!    disarming take one queue lock at a time under it). The deferred-work thread fires a timer
+//!    object with no queue lock held ([`timer`]'s "Timer-object nodes"), so it takes the
+//!    timer's lock, then waiter lists, an observer list and a port's queue, in the order of
+//!    chain 1, from nothing held;
 //! 4. the irq table, then the I/O APIC's lock, then the vector pool (`object::irq`: creating
-//!    and dropping an interrupt object). A device interrupt's handler copies its owner out of
-//!    the table and releases it before firing, so the fire takes the I/O APIC's lock (masking
-//!    a level-triggered line), then waiter lists, an observer list and a port's queue, in the
-//!    order of chain 1, from nothing held;
+//!    and dropping an interrupt object). A device interrupt looks its owner up and fires it
+//!    under the table's lock: it masks a level-triggered line (the I/O APIC's lock) and lists
+//!    the object on its core's pending list (a leaf), then kicks the deferred-work thread (its
+//!    waiter list, then a thread's own lock and a run queue, as in chain 1). The deferred-work
+//!    thread delivers it from nothing held: the table's lock alone (to clear its pending
+//!    flag), then waiter lists, an observer list and a port's queue, in the order of chain 1;
 //! 5. a DMA object's list of pins, then a memory object's uses lock (`object::dma`: pinning
 //!    checks and counts the pin under both). The uses lock is a leaf, otherwise taken alone
 //!    (mapping, unmapping and writing a memory object, releasing a pin); so are the PCI
 //!    configuration lock, the physical-range claims, the I/O port claims, the rejected I/O
 //!    APIC pages and the per-function DMA table.
+//!
+//! **Interrupt context** takes few of them ([`deferred`]): the tick takes its own core's timer
+//! queue (to look at the root, released at once) and, to kick, its deferred-work thread's
+//! waiter list, a thread's own lock and a run queue (the scheduler's own locks, preempting,
+//! too); a device interrupt takes the irq table (to look its owner up), the I/O APIC's lock (to
+//! mask) and its core's pending list, and kicks the same way; a reschedule IPI takes only the
+//! scheduler's. No observer list, port queue, timer object's lock or any other waiter list is
+//! ever taken in interrupt context, and nothing is torn down there.
 //!
 //! Waiter lists and timer queues never nest with a process's list of threads, in either
 //! direction. A process starts its threads ([`start`]) and kills them ([`kill`]) under its
@@ -215,12 +226,14 @@
 //! taken alone, or under a process's list. Never two threads' locks at once, never two
 //! timer-queue locks, and never two run-queue locks (stealing takes the victim's queue lock
 //! alone, then the thread's and its own). All are `IrqSpinLock`s, so a timer tick can never
-//! interrupt a holder (on the same CPU) and deadlock against it. No last reference to a thread
-//! (or a process, channel end, memory object, port, timer, interrupt or DMA object) is dropped
-//! under any of them: a notify that may drop the last reference to a port runs with none held
-//! (`object::wait`'s `Notify` and `ObserverList::notify_unlocked`, which asserts interrupts
-//! are on; from the tick or a device interrupt, `ObserverList::notify_from_interrupt_if`).
+//! interrupt a holder (on the same CPU) and deadlock against it. No last reference to anything
+//! (a thread, process, channel end, memory object, port, timer, interrupt or DMA object) is
+//! dropped under any of them, nor in interrupt context: a notify that may drop the last
+//! reference to a port runs with none held and interrupts on (`object::wait`'s `Notify` and
+//! `ObserverList::notify`, which asserts it), and ports, timers and interrupt objects assert
+//! interrupts are on in their `Drop`.
 
+pub(crate) mod deferred;
 mod runqueue;
 mod thread;
 pub(crate) mod timer;
@@ -426,9 +439,8 @@ enum Placing {
     New,
     /// A thread woken from a wait.
     Woken,
-    /// A new kernel thread for a test, queued on this core (ktest builds: see
-    /// [`spawn_kernel_on`]).
-    #[cfg(feature = "ktest")]
+    /// Queued on this core: a deferred-work thread, new ([`deferred::create`]) or kicked by
+    /// its core ([`deferred::kick`]), or a new kernel thread for a test ([`spawn_kernel_on`]).
     On(u32),
 }
 
@@ -448,7 +460,6 @@ fn place(t: &Thread, s: &mut SchedState, why: Placing) {
         match why {
             Placing::New => least_loaded(here.index()),
             Placing::Woken => wake_target(here.index(), s.last_cpu, s.priority),
-            #[cfg(feature = "ktest")]
             Placing::On(cpu) => cpu,
         }
     };
@@ -653,6 +664,7 @@ pub fn init(main: fn()) -> ! {
     // Published first: `place` must not see this core as idle (nothing else is up yet).
     queue(cpu).set_running(KERNEL_PRIORITY);
     enqueue_new(reaper, Placing::New);
+    deferred::create(cpu.index());
     register(&first);
     {
         let mut s = first.sched.lock();
@@ -698,7 +710,9 @@ fn install_idle(cpu: &'static PerCpu) -> &'static Thread {
 
 /// Starts the scheduler on a core other than the bootstrap core, which runs this with
 /// interrupts disabled after `cpu::init_core`: its new idle thread becomes its running thread,
-/// so the timer tick (which needs one) may start on it; [`run_ap`] then switches to it.
+/// so the timer tick (which needs one) may start on it. Its deferred-work thread is made later,
+/// by [`run_ap`], once the core is registered (a thread can only be placed on a registered
+/// core).
 pub fn init_ap() {
     assert!(
         !interrupts::are_enabled(),
@@ -718,9 +732,11 @@ pub fn init_ap() {
     cpu.set_kernel_rsp(top);
 }
 
-/// Enters the idle thread [`init_ap`] made the running core's current thread, which enables
-/// interrupts and runs the idle loop: the core takes interrupts and runs whatever is queued on
-/// it. The boot stack is abandoned. Never returns.
+/// Makes the running core's deferred-work thread (the core is registered now, so the thread
+/// can be queued on it), then enters the idle thread [`init_ap`] made the core's current
+/// thread, which enables interrupts and runs the idle loop: the core takes interrupts and runs
+/// whatever is queued on it, its deferred-work thread first. The boot stack is abandoned.
+/// Never returns.
 pub fn run_ap() -> ! {
     assert!(
         !interrupts::are_enabled(),
@@ -728,6 +744,7 @@ pub fn run_ap() -> ! {
     );
     let idle = me();
     assert!(idle.idle, "sched::run_ap without init_ap");
+    deferred::create(percpu::index());
     // SAFETY: the idle thread is new and has never run: nothing else switches to it or writes
     // its saved stack pointer.
     let rsp = unsafe { idle.saved_rsp() };
@@ -814,10 +831,25 @@ fn reap(t: Arc<Thread>) -> ExitStatus {
     status
 }
 
-/// The timer tick hook (interrupt context, IF clear): wakes waiters whose deadline has passed,
-/// and preempts the running thread once its slice is used up or a higher level is ready.
+/// The timer tick hook (interrupt context, IF clear): kicks this core's deferred-work thread if
+/// the earliest deadline in its timer queue has passed (constant work: it only looks at the
+/// root; the thread wakes the waiters and fires the timers, see [`deferred`]), and preempts the
+/// running thread once its slice is used up or a higher level is ready.
 fn tick() {
-    wake_expired();
+    let cpu = percpu::current();
+    #[cfg(feature = "ktest")]
+    tick_trace::enter();
+    let now = time::nanos_since_boot();
+    let due = cpu
+        .timer_queue()
+        .lock()
+        .peek_deadline()
+        .is_some_and(|d| d <= now);
+    if due {
+        deferred::kick(cpu.index());
+    }
+    #[cfg(feature = "ktest")]
+    tick_trace::leave();
     // The idle thread uses no slice.
     let slice_used = !me().idle
         && percpu::current()
@@ -827,6 +859,62 @@ fn tick() {
             + 1
             >= SLICE_TICKS;
     preempt(slice_used);
+}
+
+/// What the tick's deadline check does on each core (ktest builds), for `tick_only_kicks`:
+/// kicks, deadline wakes and timer fires are counted only while a core runs that check.
+#[cfg(feature = "ktest")]
+pub(crate) mod tick_trace {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use x86_64::instructions::interrupts;
+
+    use crate::arch::x86_64::percpu::{self, MAX_CPUS};
+
+    /// Something the tick's deadline check could do.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Did {
+        /// Kicked the deferred-work thread (`deferred::kick`).
+        Kick = 0,
+        /// Woke a thread whose deadline passed (`wake_deadline`).
+        Wake = 1,
+        /// Fired a timer object (`timer::Fired::deliver`).
+        Fire = 2,
+    }
+
+    /// Each core is in its tick's deadline check. Relaxed throughout: set, cleared and read
+    /// by its own core, with interrupts off.
+    static IN_TICK: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+    /// What each core's check did, by [`Did`]; read by a test on the same core.
+    static COUNTS: [[AtomicU64; 3]; MAX_CPUS] =
+        [const { [const { AtomicU64::new(0) }; 3] }; MAX_CPUS];
+
+    /// The running core enters its tick's deadline check (interrupts off).
+    pub(super) fn enter() {
+        IN_TICK[percpu::index() as usize].store(true, Ordering::Relaxed);
+    }
+
+    /// The running core leaves its tick's deadline check (interrupts off).
+    pub(super) fn leave() {
+        IN_TICK[percpu::index() as usize].store(false, Ordering::Relaxed);
+    }
+
+    /// Counts `did` if the running core is in its tick's deadline check.
+    pub(crate) fn note(did: Did) {
+        interrupts::without_interrupts(|| {
+            let core = percpu::index() as usize;
+            if IN_TICK[core].load(Ordering::Relaxed) {
+                COUNTS[core][did as usize].fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    }
+
+    /// What core `core`'s tick checks have done so far: kicks, wakes and fires.
+    pub(crate) fn counts(core: u32) -> [u64; 3] {
+        COUNTS[core as usize]
+            .each_ref()
+            .map(|c| c.load(Ordering::Relaxed))
+    }
 }
 
 /// Reschedule IPIs each core has taken (ktest builds).
@@ -1036,47 +1124,30 @@ fn finish_switch() {
     }
 }
 
-/// Wakes the threads that blocked on this core with a deadline that has passed, and fires the
-/// timer objects armed on this core whose deadline has passed: only the head of this core's
-/// timer queue is looked at (see [`timer`]). Interrupts disabled (the tick).
-///
-/// Threads are woken under the queue's lock. A timer object is taken out one at a time, and
-/// fired once the queue's lock is released ([`timer::Fired::deliver`]): its fire takes the
-/// timer's lock (which comes before a queue's), then wakes its waiters and posts its
-/// observations, with no lock held here. That runs in interrupt context, which holds no lock:
-/// every lock an interrupt path takes is an `IrqSpinLock`, so the interrupted code holds none
-/// on this core (see `object::timer`'s "Firing from the tick"). The loop ends: only this core
-/// inserts into its queue, and it is busy here.
-fn wake_expired() {
-    let now = time::nanos_since_boot();
-    // `expire_some` has released the queue's lock when it returns.
-    while let Some(fired) = expire_some(now) {
-        fired.deliver();
-    }
-}
-
-/// Takes expired nodes off this core's timer queue, waking their threads, up to the first
-/// timer object's, which it returns (see [`wake_expired`]).
-fn expire_some(now: u64) -> Option<timer::Fired> {
-    // Lock order: the timer queue, then each thread's lock, then this core's run queue.
-    percpu::current().timer_queue().lock().expire(now, |t| {
-        let mut s = t.sched.lock();
-        // Not blocked: woken through a list (or killed) meanwhile; it is on its way out of the
-        // wait and will find its node gone.
-        if s.wait.blocked {
-            s.wait.blocked = false;
-            #[cfg(feature = "ktest")]
-            {
-                let cpu = percpu::current();
-                // Relaxed: under the thread's lock; read by the thread itself once it runs
-                // again (after the run-queue hand-off), or by a test after it has ended.
-                t.deadline_woken_at.store(cpu.ticks(), Ordering::Relaxed);
-                t.deadline_woken_on.store(cpu.index(), Ordering::Relaxed);
-                t.wakes.fetch_add(1, Ordering::Relaxed);
-            }
-            place(t, &mut s, Placing::Woken);
+/// Wakes thread `t`, whose deadline in core `cpu`'s timer queue has passed, if it is still
+/// blocked: called by the deferred-work thread under that queue's lock, which it takes before
+/// the thread's own (and then a run queue's).
+fn wake_deadline(t: &Thread, cpu: u32) {
+    #[cfg(feature = "ktest")]
+    tick_trace::note(tick_trace::Did::Wake);
+    let mut s = t.sched.lock();
+    // Not blocked: woken through a list (or killed) meanwhile; it is on its way out of the
+    // wait and will find its node gone.
+    if s.wait.blocked {
+        s.wait.blocked = false;
+        #[cfg(feature = "ktest")]
+        {
+            let ticks = percpu::get(cpu).map_or(0, PerCpu::ticks);
+            // Relaxed: under the thread's lock; read by the thread itself once it runs again
+            // (after the run-queue hand-off), or by a test after it has ended.
+            t.deadline_woken_at.store(ticks, Ordering::Relaxed);
+            t.deadline_woken_on.store(cpu, Ordering::Relaxed);
+            t.wakes.fetch_add(1, Ordering::Relaxed);
         }
-    })
+        #[cfg(not(feature = "ktest"))]
+        let _ = cpu;
+        place(t, &mut s, Placing::Woken);
+    }
 }
 
 /// How [`block_on`] returned.
@@ -1179,7 +1250,7 @@ fn wait_on<R>(
             }
             drop(s);
             drop(queue);
-            // Woken by `wake_waiter`, `kill_thread` or `wake_expired`.
+            // Woken by `wake_waiter`, `kill_thread` or `wake_deadline`.
             schedule(Switch::Block);
         }
         Wake::Woken
@@ -1200,17 +1271,24 @@ fn wait_on<R>(
 /// blocked yet, it checks again instead of blocking. Does nothing to a thread that is not
 /// waiting.
 pub fn wake_waiter(t: &Thread) {
-    wake_if_waiting(t, &mut t.sched.lock());
+    wake_if_waiting(t, &mut t.sched.lock(), Placing::Woken);
 }
 
-/// [`wake_waiter`] for thread `t`, whose locked state `s` is.
-fn wake_if_waiting(t: &Thread, s: &mut SchedState) {
+/// [`wake_waiter`], but a thread it wakes is queued on core `cpu`: a deferred-work thread
+/// kicked by its core ([`deferred::kick`]).
+fn wake_waiter_on(t: &Thread, cpu: u32) {
+    wake_if_waiting(t, &mut t.sched.lock(), Placing::On(cpu));
+}
+
+/// [`wake_waiter`] for thread `t`, whose locked state `s` is, placed for `why` if it was
+/// blocked.
+fn wake_if_waiting(t: &Thread, s: &mut SchedState, why: Placing) {
     if s.wait.blocked {
         assert_eq!(s.state, ThreadState::Blocked, "sched: a waiter not blocked");
         s.wait.blocked = false;
         #[cfg(feature = "ktest")]
         t.wakes.fetch_add(1, Ordering::Relaxed);
-        place(t, s, Placing::Woken);
+        place(t, s, why);
     } else if s.wait.linked.is_some() {
         s.wait.pending = true;
     }
@@ -1236,7 +1314,7 @@ pub fn kill(t: &Thread) {
     if !t.idle {
         relevel(t, &mut s, KERNEL_PRIORITY, here);
     }
-    wake_if_waiting(t, &mut s);
+    wake_if_waiting(t, &mut s, Placing::Woken);
     // Interrupts are off: "this core" is stable. While the thread is Running, `last_cpu` is
     // the core running it.
     if s.state == ThreadState::Running
@@ -2513,6 +2591,100 @@ mod tests {
             running_after, running_before,
             "its core published a new level"
         );
+    });
+
+    /// The deadline of [`tick_sleeper`]'s wait.
+    static TICK_DEADLINE: AtomicU64 = AtomicU64::new(0);
+
+    /// Waits once for [`TICK_DEADLINE`]; exits 1 if its deadline woke it.
+    fn tick_sleeper() {
+        let deadline = TICK_DEADLINE.load(Ordering::SeqCst);
+        let woke = block_on(&[], Some(deadline), || None::<()>);
+        exit(i64::from(
+            matches!(woke, Wake::Woken) && time::nanos_since_boot() >= deadline,
+        ))
+    }
+
+    /// Calls the tick on this core, as its timer interrupt would (interrupts off; this core's
+    /// tick hook is paused), and returns what its deadline check did: kicks, wakes, fires.
+    fn traced_tick() -> [u64; 3] {
+        // Each measured tick starts a fresh slice, so the tick never switches away.
+        yield_now();
+        interrupts::without_interrupts(|| {
+            let here = percpu::index();
+            let before = tick_trace::counts(here);
+            tick();
+            let after = tick_trace::counts(here);
+            [0, 1, 2].map(|i| after[i] - before[i])
+        })
+    }
+
+    ktest!(tick_only_kicks, {
+        use sumi_abi::{JobLimits, SIG_SIGNALED};
+
+        use crate::object::timer::Timer;
+        use crate::object::wait::{self, Waitable};
+
+        // On this core only: the others are kept busy (nothing moves the threads here, and no
+        // core steals the deferred-work thread), and this core's tick hook is paused, so the
+        // only ticks here are the ones this test calls.
+        let occupied = occupy_other_cores();
+        let here = occupied.core();
+        let paused = time::pause_tick_hook_here();
+        assert_eq!(paused.core(), here);
+        // Nothing due: the tick neither kicks nor wakes nor fires.
+        assert_eq!(
+            traced_tick(),
+            [0, 0, 0],
+            "a tick with nothing due did something"
+        );
+        // A thread blocked here and a timer armed here, both due by now.
+        let deadline = time::nanos_since_boot() + 50_000_000;
+        TICK_DEADLINE.store(deadline, Ordering::SeqCst);
+        let id = spawn_kernel_on(here, tick_sleeper, "tick-sleeper").expect("a thread");
+        let start = time::nanos_since_boot();
+        while thread_state(id) != Some(ThreadState::Blocked) {
+            assert!(
+                time::nanos_since_boot().saturating_sub(start) < 1_000_000_000,
+                "the sleeper did not block"
+            );
+            yield_now();
+        }
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
+        let timer = Timer::new(&job).expect("room for a timer");
+        timer.set(deadline);
+        assert_eq!(timer.queued_on(), Some(here), "armed on this core");
+        while time::nanos_since_boot() <= deadline {
+            core::hint::spin_loop();
+        }
+        // The tick that finds them due kicks the deferred-work thread, once, and does nothing
+        // else: the thread is still blocked and the timer has not fired.
+        let did = traced_tick();
+        assert_eq!(
+            did,
+            [1, 0, 0],
+            "a due tick did [kicks, wakes, fires] {did:?}"
+        );
+        assert_eq!(thread_state(id), Some(ThreadState::Blocked));
+        assert_eq!(timer.signals(), 0, "the tick fired the timer");
+        // The deferred-work thread (queued here) does it once this thread blocks.
+        assert_eq!(join(id), ExitStatus::Exited(1), "its deadline woke it");
+        let woke = wait::wait_one(
+            &Waitable::Timer(timer.clone()),
+            SIG_SIGNALED,
+            Some(time::nanos_since_boot() + 2_000_000_000),
+        );
+        assert_eq!(woke, Ok(SIG_SIGNALED));
+        // Nothing due again.
+        assert_eq!(
+            traced_tick(),
+            [0, 0, 0],
+            "a tick with nothing due did something"
+        );
+        drop(paused);
+        drop(occupied);
+        drop(timer);
+        assert_eq!(job.usage(), JobLimits::default());
     });
 
     ktest!(current_without_global_lock, {

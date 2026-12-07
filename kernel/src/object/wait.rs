@@ -21,9 +21,9 @@
 //! either comes before the check, which sees it, or its `wake_all` finds the node and wakes the
 //! waiter (or, if it has not blocked yet, makes it check again instead of blocking). A woken
 //! waiter unlinks and checks again, so a spurious wakeup only costs a check. A deadline is
-//! absolute (nanoseconds since boot, the clock `clock_get` returns) and checked by the timer
-//! tick through its core's timer queue (`sched::timer`), which wakes the waiter; its check
-//! then reports `TimedOut`. A waiter whose process is killed is woken the same way and gives
+//! absolute (nanoseconds since boot, the clock `clock_get` returns) and kept in its core's
+//! timer queue (`sched::timer`): once the tick sees it due, the core's deferred-work thread
+//! (`sched::deferred`) wakes the waiter, whose check then reports `TimedOut`. A waiter whose process is killed is woken the same way and gives
 //! up the wait (see `sched::block_on`), so that its system call returns and the thread ends
 //! there.
 //!
@@ -54,9 +54,9 @@
 //! stays there, *armed* or *posted*, until it is consumed (`port_wait` returned its packet) or
 //! cancelled. Its packet is part of it, allocated and charged ([`OBSERVER_BYTES`], to the
 //! caller's job) by `wait_async`, so posting links it into the port's queue and never
-//! allocates or fails: it runs wherever `wake_all` runs, interrupt handlers and the timer tick
-//! included. (A timer's fire posts from the tick: see `timer`'s "Firing from the tick"; an
-//! interrupt's from its handler: see `irq`'s "Delivery".)
+//! allocates or fails. Posting always runs in thread context, with interrupts on: a timer's
+//! fire and an interrupt's post run in their core's deferred-work thread (`sched::deferred`;
+//! `timer`'s "Firing", `irq`'s "Delivery"), never in the tick or a device's handler.
 //!
 //! The rules of observations are the rules wait-set entries had (rulings R15 and R17), which
 //! they replace:
@@ -101,28 +101,20 @@
 //! teardown frees its user packets and releases charges (possibly a job's last reference), so
 //! it must not run under the observer list's lock: `notify` keeps what it upgraded past that
 //! lock and drops it after (in batches of [`NOTIFY_BATCH`]). And so that it does not run under
-//! any other spinning lock either, `notify` is never called with one held, in thread context:
-//! a change made under a handle table's lock (a channel write or read) returns a [`Notify`]
-//! that its caller fires once it has released every lock, and every other caller in thread
-//! context ([`ObserverList::notify_unlocked`]) asserts that interrupts are on. A late notify is
-//! safe for the lost-wakeup rule: "link, then check" holds whenever it runs. But a signal can
-//! be withdrawn between the change and its notify (a read empties the channel queue a write
-//! filled, a write fills the queue a read made room in, a timer is set again), and a packet
-//! must report what its object asserted when it was posted (spec §5.3). So every notify of an
-//! object whose signals can be withdrawn reads them again under the list's lock and posts only
-//! what still stands: a channel end's ([`EndWatch::notify`], and [`observe`]'s check), a
+//! any other spinning lock, nor in interrupt context, `notify` is only ever called in thread
+//! context with no spinning lock held, and asserts that interrupts are on: a change made under
+//! a handle table's lock (a channel write or read) returns a [`Notify`] that its caller fires
+//! once it has released every lock, every other caller ([`ObserverList::notify_unlocked`])
+//! holds none, and a timer's fire and an interrupt's post run in a deferred-work thread. A late
+//! notify is safe for the lost-wakeup rule: "link, then check" holds whenever it runs. But a
+//! signal can be withdrawn between the change and its notify (a read empties the channel queue
+//! a write filled, a write fills the queue a read made room in, a timer is set again), and a
+//! packet must report what its object asserted when it was posted (spec §5.3). So every notify
+//! of an object whose signals can be withdrawn reads them again under the list's lock and posts
+//! only what still stands: a channel end's ([`EndWatch::notify`], and [`observe`]'s check), a
 //! timer's (its generation, `_if` forms) and an interrupt's (its signal, which an ack clears;
-//! `irq`'s "Stale posts"). Only an exit signal, which stays raised for good,
-//! posts what it was given.
-//!
-//! In interrupt context (the timer tick firing a timer, `timer::fire`, or a device interrupt,
-//! `irq::Irq::fire`) the notify goes through
-//! [`ObserverList::notify_from_interrupt_if`], which asserts interrupts are *off*: an interrupt
-//! handler holds no spinning lock of the code it interrupted (every lock an interrupt path
-//! takes is an `IrqSpinLock`, which keeps interrupts off while held), and calls it after
-//! releasing its own. What it may drop last there (a port, an observation freed with its
-//! charge) takes only `IrqSpinLock`s and the heap to tear down, which is safe in interrupt
-//! context (pre-flight F4); posting never touches a process, whose teardown is not.
+//! `irq`'s "Stale posts"). Only an exit signal, which stays raised for good, posts what it was
+//! given.
 //!
 //! A cancel that takes a packet back moves the port it upgraded into the observation it frees,
 //! and its caller frees those ([`Freed`]) once it holds no spinning lock. `notify` never
@@ -136,30 +128,40 @@
 //! thread's own lock and a core's run queue (`sched`). Side chains: a timer's own lock comes
 //! before a core's timer queue (`timer`), and is never held while a waiter list, an observer
 //! list or a port's queue is taken; the irq table comes before the I/O APIC's lock, which comes
-//! before the vector pool's (`irq`), and none of them is held while a waiter list, an observer
-//! list or a port's queue is taken; a DMA object's list of pins comes before a memory object's
-//! uses lock (`dma`, `memory`: a pin is checked and counted under both), and neither is held
-//! while anything else is taken. The uses lock, the PCI configuration lock (`pci`), the
-//! physical-range claims (`memory`), the I/O port claims (`ioport`), the rejected I/O APIC
-//! pages (`ioapic`) and the per-function DMA table (`dma`) are leaves. So is a job's lists lock
-//! (`job`): only `Weak` upgrades and list edits (which may allocate) happen under it. It is also
-//! taken in interrupt context: a port, interrupt or observation torn down in the tick or a device's
-//! handler can release a charge that holds a job's last `Arc`, and `Drop for Job` then takes the
-//! parent's lists lock (`job`'s `Drop`; `timer`'s "What a fire may drop last"). A port's lock also
-//! nests a taker's thread lock and a run queue's (`port`'s "Oldest waiter first"). No handle table
-//! or channel owner lock (`channel`'s `OWNER_LOCK`) is held while notifying: a channel write or
-//! read defers its notify past them ([`Notify`]). An object's own state lock (a channel's core, an
-//! exit status, a timer's state) is never held while an observer list, a port's queue or a waiter
-//! list is taken: `wake_all` and `notify` are called after it is released. It may be taken under an
-//! observer list's lock: a notify (and `observe`'s check) reads the object's signals there, and
-//! lets go of it before it takes a port's lock. A process's list of threads nests the handle table
-//! only to insert a thread's handle; no cancel runs under it. Cancels run under the handle table
-//! they take the handle out of (closing, moving, spawning) or, at a process's end, under its
-//! table's lock after the table was emptied. No last reference to a process, channel end, memory
-//! object, thread or port is dropped under any of these locks (see "Dropping what a post
-//! upgraded"); nor to a timer, whose teardown takes a timer queue's lock, nor to an interrupt,
-//! whose teardown takes the irq table's, nor to a DMA object, whose teardown takes the PCI
-//! configuration lock and releases memory objects.
+//! before the vector pool's (`irq`), and none of them is held while an observer list or a
+//! port's queue is taken (a device interrupt kicks its core's deferred-work thread under the
+//! table's lock: that thread's waiter list, then a thread's own lock and a run queue); a DMA
+//! object's list of pins comes before a memory object's uses lock (`dma`, `memory`: a pin is
+//! checked and counted under both), and neither is held while anything else is taken. The
+//! uses lock, the PCI configuration lock (`pci`), the physical-range claims (`memory`), the I/O
+//! port claims (`ioport`), the rejected I/O APIC pages (`ioapic`), the per-function DMA table
+//! (`dma`), a core's pending-interrupt list (`sched::deferred`) and a job's lists lock (`job`)
+//! are leaves; under the job's lists lock only `Weak` upgrades and list edits (which may
+//! allocate) happen. A port's lock also nests a taker's thread lock and a run queue's (`port`'s
+//! "Oldest waiter first").
+//!
+//! **Interrupt context** takes none of these but the scheduler's and the irq side chain's
+//! (`sched`'s "Locks"): the tick takes its own core's timer queue, only to look at the root,
+//! and the deferred-work thread's waiter list (with a thread's own lock and a run queue) to
+//! kick it; a device interrupt takes the irq table (to look its owner up), the I/O APIC's lock
+//! (to mask) and its core's pending list, and kicks the same way. No observer list, port queue,
+//! timer lock, job's lists lock or other waiter list is taken there.
+//!
+//! No handle table or channel owner lock (`channel`'s `OWNER_LOCK`) is held while notifying: a
+//! channel write or read defers its notify past them ([`Notify`]). An object's own state lock
+//! (a channel's core, an exit status, a timer's state) is never held while an observer list, a
+//! port's queue or a waiter list is taken: `wake_all` and `notify` are called after it is
+//! released. It may be taken under an observer list's lock: a notify (and `observe`'s check)
+//! reads the object's signals there, and lets go of it before it takes a port's lock. A
+//! process's list of threads nests the handle table only to insert a thread's handle; no cancel
+//! runs under it. Cancels run under the handle table they take the handle out of (closing,
+//! moving, spawning) or, at a process's end, under its table's lock after the table was
+//! emptied. No last reference to anything is dropped under any of these locks, nor in
+//! interrupt context (see "Dropping what a post upgraded"): not to a process, channel end,
+//! memory object, thread or port; nor to a timer, whose teardown takes a timer queue's lock;
+//! nor to an interrupt, whose teardown takes the irq table's; nor to a DMA object, whose
+//! teardown takes the PCI configuration lock and releases memory objects. Ports, timers and
+//! interrupt objects assert it in their `Drop` (interrupts are on).
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -923,39 +925,15 @@ impl ObserverList {
     /// says the object asserts, read under the list's lock (see
     /// [`notify`](ObserverList::notify)).
     pub fn notify_unlocked_with(&self, current: impl Fn() -> u32) {
-        assert!(
-            interrupts::are_enabled(),
-            "wait: notify under a spinning lock"
-        );
         self.notify(current);
-    }
-
-    /// [`notify`](ObserverList::notify) from an interrupt handler or the timer tick (asserted:
-    /// interrupts are off), after it has released every lock of its own. It holds no spinning
-    /// lock then: the code it interrupted holds none on this core, since every lock an
-    /// interrupt path takes is an `IrqSpinLock`. What it drops last (a port it upgraded, an
-    /// observation it freed) is safe to tear down in interrupt context (see "Dropping what a
-    /// post upgraded").
-    ///
-    /// It posts only while `still` holds, checked under the list's lock (see
-    /// [`notify`](ObserverList::notify)).
-    pub fn notify_from_interrupt_if(&self, asserted: u32, still: impl Fn() -> bool) {
-        assert!(
-            !interrupts::are_enabled(),
-            "wait: an interrupt-context notify with interrupts on"
-        );
-        if asserted != 0 {
-            self.notify(|| if still() { asserted } else { 0 });
-        }
     }
 
     /// Posts every armed observation that asks for any of the signals the object asserts now:
     /// marks it posted and links its packet into its port (`data[1]` those signals), or frees
     /// it if its port is gone. Called wherever the object's `wake_all` is, after its own lock is
-    /// released and never under another spinning lock: in thread context through
-    /// [`notify_unlocked`](ObserverList::notify_unlocked) or a [`Notify`], in interrupt
-    /// context through
-    /// [`notify_from_interrupt_if`](ObserverList::notify_from_interrupt_if). It never
+    /// released, in thread context and never under a spinning lock (asserted: interrupts are
+    /// on), through [`notify_unlocked`](ObserverList::notify_unlocked) or a [`Notify`]; a
+    /// timer's fire and an interrupt's post call it from a deferred-work thread. It never
     /// allocates, blocks or fails, and takes only spinning locks.
     ///
     /// `current` gives the signals the object asserts now. It is called under the list's
@@ -967,6 +945,12 @@ impl ObserverList {
     /// lock (a channel's core, a timer's state, an exit status), which comes after an observer
     /// list (see "Locks"), and returns 0 if nothing is to be posted.
     fn notify(&self, current: impl Fn() -> u32) {
+        #[cfg(feature = "ktest")]
+        tests::notifying(self);
+        assert!(
+            interrupts::are_enabled(),
+            "wait: notify under a spinning lock or in interrupt context"
+        );
         let now = time::nanos_since_boot();
         loop {
             // Dropped after the list's lock: a port upgraded here may become the last
@@ -1302,7 +1286,7 @@ pub(super) unsafe fn consume(obs: *mut Observer) {
 #[cfg(feature = "ktest")]
 pub(crate) mod tests {
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
     use sumi_abi::{Error, JobLimits, MSG_MAX_BYTES, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE};
 
@@ -1350,6 +1334,42 @@ pub(crate) mod tests {
             sched::sleep(1_000_000);
         }
         FIRE_IN_WINDOW.store(false, Ordering::SeqCst);
+    }
+
+    /// The observer list (its address) whose notifies [`notifying`] records; 0 for none.
+    static WATCHED: AtomicUsize = AtomicUsize::new(0);
+    /// Whether interrupts were on in the last notify of [`WATCHED`]'s list: [`NOT_SEEN`],
+    /// [`SEEN_OFF`] or [`SEEN_ON`].
+    static WATCHED_IRQS: AtomicU32 = AtomicU32::new(NOT_SEEN);
+    pub(crate) const NOT_SEEN: u32 = 0;
+    pub(crate) const SEEN_OFF: u32 = 1;
+    pub(crate) const SEEN_ON: u32 = 2;
+
+    /// Records, for a notify of `list`, whether interrupts are on, if `list` is watched
+    /// ([`watch_notifies`]).
+    pub(super) fn notifying(list: &ObserverList) {
+        if WATCHED.load(Ordering::SeqCst) == ptr::from_ref(list).addr() {
+            let seen = if interrupts::are_enabled() {
+                SEEN_ON
+            } else {
+                SEEN_OFF
+            };
+            WATCHED_IRQS.store(seen, Ordering::SeqCst);
+        }
+    }
+
+    /// Watches the notifies of `list` from now on (one list at a time): [`watched_notify`]
+    /// tells whether interrupts were on in the last one.
+    pub(crate) fn watch_notifies(list: &ObserverList) {
+        WATCHED_IRQS.store(NOT_SEEN, Ordering::SeqCst);
+        WATCHED.store(ptr::from_ref(list).addr(), Ordering::SeqCst);
+    }
+
+    /// Whether interrupts were on in the last notify of the watched list ([`NOT_SEEN`],
+    /// [`SEEN_OFF`], [`SEEN_ON`]); stops watching.
+    pub(crate) fn watched_notify() -> u32 {
+        WATCHED.store(0, Ordering::SeqCst);
+        WATCHED_IRQS.load(Ordering::SeqCst)
     }
 
     pub(crate) fn withdrawn() -> u32 {

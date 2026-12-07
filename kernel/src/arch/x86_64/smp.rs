@@ -20,7 +20,8 @@
 //! 4. The clock check: its `time::nanos_since_boot()` must not read behind the time core 0
 //!    started it at (the TSC is assumed synchronised; a core behind is logged).
 //! 5. It reports in and registers its `PerCpu` (`percpu::register`), then `sched::run_ap`
-//!    switches to its idle thread, which enables interrupts.
+//!    makes its deferred-work thread and switches to its idle thread, which enables
+//!    interrupts.
 //!
 //! Core 0 waits up to [`AP_START_TIMEOUT_NS`] for each to report in; one that does not is
 //! logged (by APIC id) as failed and stays out for good, even if it reports in later (it then

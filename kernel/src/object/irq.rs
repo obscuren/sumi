@@ -9,62 +9,75 @@
 //!
 //! Every device vector has the one generic handler [`device_interrupt`], registered at boot
 //! ([`init`]). It looks the vector up in [`TABLE`], which holds each owner only weakly (a
-//! `Weak<Irq>`, pre-flight F21): it copies the `Weak` out, releases the table's lock, upgrades
-//! it and calls [`Irq::fire`]; a vector with no live owner is counted as spurious. Then it
-//! sends the local APIC its EOI in both cases.
+//! `Weak<Irq>`, pre-flight F21), and, still holding the table's lock, upgrades it and fires it
+//! ([`Irq::fire`]); a vector with no live owner is counted as spurious. Then it sends the local
+//! APIC its EOI in both cases.
 //!
-//! `fire` masks a level-triggered line, counts the interrupt, asserts `SIG_SIGNALED`, then
-//! wakes the waiters and posts the observations. [`Irq::ack`] clears the signal, takes the
-//! count and unmasks a level-triggered line. Interrupts that arrive while the signal is
-//! asserted are counted, not queued: they coalesce. The order of those steps loses nothing:
+//! `fire` (interrupt context) does constant work: it masks a level-triggered line, counts the
+//! interrupt, asserts `SIG_SIGNALED`, and marks the object pending; if it was not pending yet,
+//! it lists it on its core's pending list and kicks that core's deferred-work thread
+//! (`sched::deferred::queue_irq`). The thread later takes it off the list and delivers it
+//! ([`Irq::deliver`], thread context, interrupts on): it clears the pending flag, then wakes the
+//! waiters and posts the observations. [`Irq::ack`] clears the signal, takes the count and
+//! unmasks a level-triggered line. Interrupts that arrive while the signal is asserted are
+//! counted, not queued: they coalesce, and an object is listed at most once however many
+//! arrive before it is delivered. The order of those steps loses nothing:
 //! - `fire` counts before it asserts and `ack` clears before it takes the count (all
 //!   `SeqCst`). So an interrupt whose assert came before an ack's clear is in that ack's
 //!   count, and one whose assert came after it leaves the signal asserted for the next.
 //! - `fire` masks before it asserts and `ack` unmasks after it clears, so a level-triggered
 //!   line is never left masked with the signal clear: the last mask is followed by an assert
 //!   that only a later ack (which unmasks) can clear.
+//! - `fire` asserts before it marks the object pending, and `deliver` clears the mark before it
+//!   wakes and notifies: so an interrupt that found the object pending (and did not list it)
+//!   asserted before that clear, and the wake and notify after it see its signal; one that
+//!   came after the clear lists the object again.
+//!
+//! **No interrupt drops an interrupt object.** The handler holds the `Arc` it upgraded, and the
+//! object's last handle may close meanwhile on another core: that `Arc` must never be the last
+//! one dropped in interrupt context (`Drop` asserts interrupts are on). If the object was not
+//! pending, the `Arc` moves into the pending list, and the deferred-work thread drops it. If it
+//! was, the handler drops its `Arc` while still holding the table's lock, and it is not the
+//! last: the pending flag changes only under the table's lock (set by `fire`, cleared by
+//! `deliver`), and while it is set the list, or the deferred-work thread that took the object
+//! off it and has not cleared it yet, holds another `Arc`.
 //!
 //! # Stale posts
 //!
-//! `fire` notifies after asserting, with no lock held. An `ack` and a fresh `wait_async` (on
-//! another core) can fall in between: the fire's notify would then find the new observation
-//! armed and post a signal the interrupt no longer asserts (spec §5.3: `data[1]` is what the
-//! object asserted *when posted*). So the notify checks the signal again under the observer
-//! list's lock (`notify_from_interrupt_if`): an observation linked after the ack was linked
+//! `deliver` notifies after the signal was asserted, with no lock held. An `ack` and a fresh
+//! `wait_async` (on another core) can fall in between: the notify would then find the new
+//! observation armed and post a signal the interrupt no longer asserts (spec §5.3: `data[1]`
+//! is what the object asserted *when posted*). So the notify checks the signal again under the
+//! observer list's lock (`notify_unlocked_if`): an observation linked after the ack was linked
 //! under that lock after the ack's clear, so a notify that finds it sees the clear and posts
 //! nothing. The interrupt is not lost: if it came after the ack, its own assert stands, and
-//! the observation posted at once (link, then check) or the fire's notify posts it.
-//!
-//! # Interrupt context
-//!
-//! `fire` runs in interrupt context, on core 0 (or the core of a ktest's self-IPI), so it
-//! follows the global rule for posting: it never allocates, blocks or fails, and takes only
-//! `IrqSpinLock`s that fit the lock order (the I/O APIC's, a waiter list, an observer list, a
-//! port's queue, threads' and run queues' locks), from nothing held. The handler may hold the
-//! last reference to the `Irq` (its last handle closed on another core meanwhile), so
-//! [`Irq`]'s `Drop` may run there too: it takes only `IrqSpinLock`s (the table, the I/O APIC,
-//! the vector pool) and frees heap memory and a job charge, which is safe in interrupt context
-//! (pre-flight F4, F21). An `Irq` holds no process, channel end, memory object or thread.
+//! the observation posted at once (link, then check) or a later delivery posts it.
 //!
 //! # Locks
 //!
 //! The side chain "irq table → I/O APIC → vector pool" (pre-flight F47): creating and dropping
-//! an `Irq` take them in that order. The handler releases the table's lock before it fires, so
-//! `fire` (and a `Drop` inside it) take the table's lock from nothing held. An `Irq` is in the
-//! list of objects whose last reference is never dropped under a spinning lock.
+//! an `Irq` take them in that order. The handler holds the table's lock while it fires, and
+//! under it the I/O APIC's (masking) and its core's pending list, then the deferred-work
+//! thread's waiter list, a thread's own lock and a run queue (the kick): it never drops a last
+//! reference there (see "Delivery"). `deliver` takes the table's lock alone, then the waiter
+//! list, the observer list and ports' queues from nothing held. An `Irq` is in the list of
+//! objects whose last reference is never dropped under a spinning lock or in interrupt context:
+//! its `Drop` takes the table's lock, and asserts interrupts are on.
 
 use alloc::sync::{Arc, Weak};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use sumi_abi::{Error, MsiInfo, SIG_SIGNALED};
+use x86_64::instructions::interrupts;
 
 use super::job::{Charge, ChargeKind, Job};
 use super::wait::{OBSERVER_LIST_BYTES, ObserverList, WaiterList};
 use crate::arch::x86_64::trap::TrapFrame;
 use crate::arch::x86_64::vectors::{self, DEVICE_VECTORS};
 use crate::arch::x86_64::{acpi, apic, idt, ioapic, percpu};
-use crate::sync::IrqSpinLock;
+use crate::sched::deferred;
+use crate::sync::{IrqSpinGuard, IrqSpinLock};
 
 /// What an [`Irq`] is charged: itself in its `Arc`, and its observer list.
 pub const IRQ_BYTES: u64 = (size_of::<Irq>() + 2 * size_of::<usize>()) as u64 + OBSERVER_LIST_BYTES;
@@ -89,6 +102,9 @@ pub struct Irq {
     count: AtomicU32,
     /// `SIG_SIGNALED` is asserted.
     signaled: AtomicBool,
+    /// Listed on a core's pending list, or taken off it and not delivered yet: written only
+    /// under [`TABLE`]'s lock (see "Delivery").
+    pending: AtomicBool,
     waiters: WaiterList,
     /// The observations of the interrupt (`wait_async` for `SIG_SIGNALED`).
     observers: Arc<ObserverList>,
@@ -116,8 +132,12 @@ struct Slot {
 
 /// The owner of each device vector, by its index in the pool. A slot is taken from the moment
 /// its vector is allocated until the owner's `Drop`, so a GSI is held until its line is masked.
+/// Its lock also guards every object's `pending` flag (see "Delivery").
 static TABLE: IrqSpinLock<[Option<Slot>; DEVICE_VECTORS]> =
     IrqSpinLock::new([const { None }; DEVICE_VECTORS]);
+
+/// [`TABLE`], locked.
+type Table<'a> = IrqSpinGuard<'a, [Option<Slot>; DEVICE_VECTORS]>;
 
 /// Device interrupts that found no owner.
 static SPURIOUS: AtomicU64 = AtomicU64::new(0);
@@ -133,21 +153,19 @@ pub fn init() {
 /// The handler of every device vector: fires its owner, if it has one, then EOI.
 fn device_interrupt(frame: &mut TrapFrame) {
     // The stub pushes the vector it was entered through: a device vector, < 256.
-    deliver(frame.vector as u8);
+    handle(frame.vector as u8);
     apic::eoi();
 }
 
 /// Fires the owner of `vector`, or counts it as spurious. Interrupt context, no lock held.
-fn deliver(vector: u8) {
-    let weak =
-        vectors::index(vector).and_then(|i| TABLE.lock()[i].as_ref().map(|slot| slot.irq.clone()));
-    // The table's lock is released: `fire`, and a `Drop` of the last reference, take it.
-    match weak.as_ref().and_then(Weak::upgrade) {
-        Some(irq) => {
-            irq.fire();
-            // Possibly the last reference: safe here (see "Interrupt context").
-            drop(irq);
-        }
+fn handle(vector: u8) {
+    let table = TABLE.lock();
+    let owner = vectors::index(vector)
+        .and_then(|i| table[i].as_ref())
+        .and_then(|slot| slot.irq.upgrade());
+    match owner {
+        // Under the table's lock: see "Delivery".
+        Some(irq) => Irq::fire(irq, &table),
         None => {
             SPURIOUS.fetch_add(1, Ordering::Relaxed);
         }
@@ -208,6 +226,7 @@ impl Irq {
             source,
             count: AtomicU32::new(0),
             signaled: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
             waiters: WaiterList::new(),
             observers: ObserverList::new(),
             _charge: charge,
@@ -256,20 +275,38 @@ impl Irq {
     }
 
     /// Counts an interrupt and asserts `SIG_SIGNALED` (masking a level-triggered line first),
-    /// then wakes the waiters and posts the observations. Interrupt context, no lock held (see
-    /// "Delivery" and "Stale posts").
-    fn fire(&self) {
-        if let Source::Isa { gsi, level: true } = self.source {
+    /// then marks the object pending and, if it was not, lists it on the running core's pending
+    /// list and kicks that core's deferred-work thread, which delivers it ([`Irq::deliver`]).
+    /// Interrupt context, under the table's lock (`_table`), which guards the pending flag; the
+    /// `Arc` the handler upgraded is never the last one dropped here (see "Delivery").
+    fn fire(irq: Arc<Irq>, _table: &Table<'_>) {
+        if let Source::Isa { gsi, level: true } = irq.source {
             ioapic::mask(gsi);
         }
-        self.count.fetch_add(1, Ordering::SeqCst);
-        self.signaled.store(true, Ordering::SeqCst);
-        #[cfg(feature = "ktest")]
-        tests::hold_after_assert();
+        irq.count.fetch_add(1, Ordering::SeqCst);
+        irq.signaled.store(true, Ordering::SeqCst);
+        if irq.pending.swap(true, Ordering::SeqCst) {
+            // Listed already, or taken by a deferred-work thread that has not cleared the flag
+            // (it needs this lock to): either holds another `Arc`, so this is not the last.
+            drop(irq);
+        } else {
+            deferred::queue_irq(percpu::index(), irq);
+        }
+    }
+
+    /// Delivers the interrupts that arrived since the object was listed (the deferred-work
+    /// thread, thread context, interrupts on, no lock held): clears the pending flag, then
+    /// wakes the waiters and posts the observations, if the signal still stands (see "Stale
+    /// posts").
+    pub fn deliver(&self) {
+        {
+            let _table = TABLE.lock();
+            self.pending.store(false, Ordering::SeqCst);
+        }
         self.waiters.wake_all();
         // Unless acknowledged since: checked again under the observer list's lock.
         self.observers
-            .notify_from_interrupt_if(SIG_SIGNALED, || self.signaled.load(Ordering::SeqCst));
+            .notify_unlocked_if(SIG_SIGNALED, || self.signaled.load(Ordering::SeqCst));
     }
 
     /// Clears `SIG_SIGNALED`, unmasks a level-triggered line, and returns how many interrupts
@@ -304,9 +341,14 @@ impl Irq {
 }
 
 impl Drop for Irq {
-    /// Masks the line, gives the vector (and the GSI) back. May run in interrupt context (see
-    /// "Interrupt context"): only `IrqSpinLock`s, in the order table → I/O APIC → vector pool.
+    /// Masks the line, gives the vector (and the GSI) back: in the order table → I/O APIC →
+    /// vector pool. Never in interrupt context or under a spinning lock (asserted; see
+    /// "Delivery").
     fn drop(&mut self) {
+        assert!(
+            interrupts::are_enabled(),
+            "irq: dropped under a spinning lock or in interrupt context"
+        );
         let mut table = TABLE.lock();
         if let Source::Isa { gsi, .. } = self.source {
             ioapic::mask(gsi);
@@ -320,12 +362,12 @@ impl Drop for Irq {
     }
 }
 
-/// Delivers `vector` as its handler does, without the EOI (ktest builds). Call with interrupts
+/// Handles `vector` as its handler does, without the EOI (ktest builds). Call with interrupts
 /// off and no lock held, as an interrupt handler runs.
 #[cfg(feature = "ktest")]
 pub fn fire_for_test(vector: u8) {
-    assert!(!x86_64::instructions::interrupts::are_enabled());
-    deliver(vector);
+    assert!(!interrupts::are_enabled());
+    handle(vector);
 }
 
 /// How many device interrupts found no owner (ktest builds).
@@ -337,7 +379,7 @@ pub fn spurious() -> u64 {
 #[cfg(feature = "ktest")]
 mod tests {
     use alloc::vec::Vec;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::Ordering;
 
     use sumi_abi::{IRQ_MSI, IRQ_RIGHTS, JobLimits, PACKET_SIGNAL, SIG_EXITED};
     use x86_64::instructions::interrupts;
@@ -346,9 +388,10 @@ mod tests {
     use crate::arch::x86_64::smp;
     use crate::ktest::ktest;
     use crate::object::port::Port;
-    use crate::object::wait::tests::{job, process};
+    use crate::object::wait::tests::{SEEN_ON, job, process, watch_notifies, watched_notify};
     use crate::object::wait::{self, Waitable, deadline_after, observe};
     use crate::object::{DEBUG_LOG_RIGHTS, Object};
+    use crate::sched::deferred::tests::{hold_before_deliver, release, wait_held};
     use crate::sched::{self, ExitStatus};
     use crate::time;
     use crate::user::identity::Identity;
@@ -358,23 +401,28 @@ mod tests {
 
     const SECOND: u64 = 1_000_000_000;
 
-    /// Makes the next fire pause between its assert and its wake and notify, until [`RELEASE`]
-    /// is set (at most 5 s), with [`IN_WINDOW`] set meanwhile.
-    static HOLD: AtomicBool = AtomicBool::new(false);
-    static IN_WINDOW: AtomicBool = AtomicBool::new(false);
-    static RELEASE: AtomicBool = AtomicBool::new(false);
-
-    pub(super) fn hold_after_assert() {
-        if HOLD.swap(false, Ordering::SeqCst) {
-            IN_WINDOW.store(true, Ordering::SeqCst);
-            let start = time::nanos_since_boot();
-            while !RELEASE.swap(false, Ordering::SeqCst)
-                && time::nanos_since_boot() - start < 5 * SECOND
-            {
-                core::hint::spin_loop();
-            }
-            IN_WINDOW.store(false, Ordering::SeqCst);
+    /// Waits (at most 5 s) until `irq` has `refs` strong references: the deferred-work thread
+    /// that delivered its interrupts has dropped the one it held.
+    fn settle(irq: &Arc<Irq>, refs: usize) {
+        let start = time::nanos_since_boot();
+        while Arc::strong_count(irq) != refs {
+            assert!(
+                time::nanos_since_boot() - start < 5 * SECOND,
+                "a deferred-work thread kept the interrupt object"
+            );
+            sched::yield_now();
         }
+    }
+
+    /// Fires `vector` as its handler does, on this core, with that core's deferred-work thread
+    /// set to stop at its gate once it has taken the object; returns the core.
+    fn fire_held_here(vector: u8) -> u32 {
+        interrupts::without_interrupts(|| {
+            let cpu = percpu::index();
+            hold_before_deliver(cpu);
+            fire_for_test(vector);
+            cpu
+        })
     }
 
     /// Waits (at most 1 s) for `irq` to assert `SIG_SIGNALED`.
@@ -442,6 +490,7 @@ mod tests {
         assert_eq!(irq.ack(), 1);
         assert_eq!(irq.signals(), 0);
         assert_eq!(irq.ack(), 0);
+        settle(&irq, 1);
         drop(irq);
         assert_eq!(vectors::free_count(), free, "the vector was not freed");
         // Round-robin: the next one is another vector.
@@ -496,6 +545,7 @@ mod tests {
         assert_eq!(ioapic::is_masked(GSI), Some(false), "ack unmasks the line");
         // One holder per GSI.
         assert_eq!(Irq::new_level_for_test(GSI).err(), Some(Error::Busy));
+        settle(&irq, 1);
         drop(irq);
         assert_eq!(ioapic::is_masked(GSI), Some(true), "drop masks the line");
         let again = Irq::new_level_for_test(GSI).expect("free again");
@@ -558,24 +608,15 @@ mod tests {
             core::hint::spin_loop();
         }
         assert_eq!(irq.ack(), 1);
+        settle(&irq, 1);
         drop(irq);
         assert_eq!(job.usage(), JobLimits::default());
     });
 
-    /// The interrupt [`fire_held`] fires.
-    static HELD_VECTOR: AtomicU32 = AtomicU32::new(0);
-
-    /// Fires the vector in [`HELD_VECTOR`] as its handler does.
-    fn fire_held() {
-        let vector = HELD_VECTOR.load(Ordering::SeqCst) as u8;
-        interrupts::without_interrupts(|| fire_for_test(vector));
-        sched::exit(0)
-    }
-
     ktest!(irq_stale_fire_posts_nothing, {
-        // A fire asserts the signal and notifies after; an ack and a new observation in
-        // between must not get the old fire's packet: the notify checks the signal again under
-        // the observer list's lock.
+        // An interrupt asserts the signal, and its deferred-work thread notifies later; an ack
+        // and a new observation in between must not get the old interrupt's packet: the notify
+        // checks the signal again under the observer list's lock.
         let job = job();
         let p = process(&job);
         let port = Port::new(&job).expect("room for a port");
@@ -586,68 +627,137 @@ mod tests {
             .insert(Object::Irq(irq.clone()), IRQ_RIGHTS)
             .expect("room for a handle");
         let object = Object::Irq(irq.clone());
-        HELD_VECTOR.store(u32::from(irq.vector()), Ordering::SeqCst);
-        RELEASE.store(false, Ordering::SeqCst);
-        HOLD.store(true, Ordering::SeqCst);
-        // On another core, with interrupts off in the window, as the handler would be.
-        let here = interrupts::without_interrupts(percpu::index);
-        let there = (here + 1) % smp::cores();
-        let id = sched::spawn_kernel_on(there, fire_held, "irq-fire").expect("a thread");
-        let start = time::nanos_since_boot();
-        while !IN_WINDOW.load(Ordering::SeqCst) {
-            assert!(
-                time::nanos_since_boot() - start < 5 * SECOND,
-                "the fire never reached its window"
-            );
-            sched::sleep(1_000_000);
-        }
-        // In the window: asserted, then acknowledged, then observed afresh.
+        let refs = Arc::strong_count(&irq);
+        let cpu = fire_held_here(irq.vector());
+        wait_held(cpu);
+        // Held between the take and the delivery: asserted, then acknowledged, then observed
+        // afresh.
         assert_eq!(irq.signals(), SIG_SIGNALED);
         assert_eq!(irq.ack(), 1);
         observe(&object, &p, h, SIG_SIGNALED, &port, 7, &job).expect("room");
-        assert!(
-            IN_WINDOW.load(Ordering::SeqCst),
-            "the fire left its window early"
-        );
-        RELEASE.store(true, Ordering::SeqCst);
-        assert_eq!(sched::join_within(id, 10 * SECOND), ExitStatus::Exited(0));
-        assert!(!IN_WINDOW.load(Ordering::SeqCst));
-        assert_eq!(port.len(), 0, "a stale fire posted a packet");
+        release(cpu);
+        settle(&irq, refs);
+        assert_eq!(port.len(), 0, "a stale interrupt posted a packet");
         assert_eq!(irq.signals(), 0);
         // The observation is still armed, and the next interrupt posts it.
         interrupts::without_interrupts(|| fire_for_test(irq.vector()));
-        let got = port.wait(Some(0)).expect("the next fire posts");
+        let got = port
+            .wait(deadline_after(5 * SECOND))
+            .expect("the next interrupt posts");
         assert_eq!((got.key, got.kind), (7, PACKET_SIGNAL));
         assert_eq!(got.data[1], u64::from(SIG_SIGNALED));
         assert_eq!(irq.ack(), 1);
+        settle(&irq, refs);
         drop(object);
         p.close_handle(h).expect("the handle is open");
         drop((irq, port, p));
         assert_eq!(job.usage(), JobLimits::default());
     });
 
-    ktest!(irq_closed_while_handler_holds_it, {
-        // The handler can hold the last reference: the `Drop` then runs in interrupt context,
-        // and takes the table's lock the handler has released.
+    ktest!(irq_posts_from_the_deferred_thread, {
+        // On a vector it allocates (never the kernel's own): the deferred-work thread posts the
+        // observation's packet with interrupts on, and a second interrupt that arrives before
+        // it delivers is counted but not listed again.
         let job = job();
+        let p = process(&job);
+        let port = Port::new(&job).expect("room for a port");
         let irq = Irq::new_msi(&job).expect("a free vector");
         let vector = irq.vector();
-        let weak = Arc::downgrade(&irq);
-        let free = vectors::free_count();
-        interrupts::without_interrupts(|| {
-            // The upgrade the handler makes, then the last other reference goes.
-            let held = weak.upgrade().expect("alive");
-            drop(irq);
-            held.fire();
-            drop(held);
+        let h = p
+            .handles
+            .lock()
+            .insert(Object::Irq(irq.clone()), IRQ_RIGHTS)
+            .expect("room for a handle");
+        let object = Object::Irq(irq.clone());
+        observe(&object, &p, h, SIG_SIGNALED, &port, 3, &job).expect("room");
+        let refs = Arc::strong_count(&irq);
+        watch_notifies(irq.observers());
+        // A real interrupt (a self-IPI), taken on this core as interrupts come back on.
+        let cpu = interrupts::without_interrupts(|| {
+            let cpu = percpu::index();
+            hold_before_deliver(cpu);
+            apic::send_self_ipi(vector);
+            cpu
         });
+        wait_held(cpu);
+        assert_eq!(irq.signals(), SIG_SIGNALED);
+        assert_eq!(
+            port.len(),
+            0,
+            "posted before the deferred-work thread delivered"
+        );
+        // A second interrupt while the first is taken and not yet delivered.
+        apic::send_self_ipi(vector);
+        let start = time::nanos_since_boot();
+        while irq.count.load(Ordering::SeqCst) < 2 {
+            assert!(
+                time::nanos_since_boot() - start < SECOND,
+                "the second self-IPI did not arrive"
+            );
+            core::hint::spin_loop();
+        }
+        let listed: usize = (0..smp::cores()).map(deferred::listed).sum();
+        assert_eq!(
+            listed, 0,
+            "an interrupt object pending already was listed again"
+        );
+        release(cpu);
+        let got = port
+            .wait(deadline_after(5 * SECOND))
+            .expect("the deferred-work thread posts");
+        assert_eq!((got.key, got.kind), (3, PACKET_SIGNAL));
+        assert_eq!(got.data[1], u64::from(SIG_SIGNALED));
+        assert_eq!(watched_notify(), SEEN_ON, "posted with interrupts off");
+        assert_eq!(irq.ack(), 2);
+        settle(&irq, refs);
+        assert_eq!(port.len(), 0, "delivered twice");
+        drop(object);
+        p.close_handle(h).expect("the handle is open");
+        drop((irq, port, p));
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(irq_closed_while_pending, {
+        // An interrupt arrives, and the last handle closes before the deferred-work thread
+        // delivers it: the thread holds the last reference, and the object drops there, with
+        // interrupts on (its `Drop` asserts it). The vector is free again.
+        let job = job();
+        let p = process(&job);
+        let irq = Irq::new_msi(&job).expect("a free vector");
+        let vector = irq.vector();
+        let h = p
+            .handles
+            .lock()
+            .insert(Object::Irq(irq.clone()), IRQ_RIGHTS)
+            .expect("room for a handle");
+        let weak = Arc::downgrade(&irq);
+        drop(irq);
+        let free = vectors::free_count();
+        let cpu = fire_held_here(vector);
+        wait_held(cpu);
+        p.close_handle(h).expect("the handle is open");
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "only the deferred-work thread holds it"
+        );
+        assert_eq!(vectors::free_count(), free, "the vector was freed early");
+        release(cpu);
+        let start = time::nanos_since_boot();
+        while vectors::free_count() == free {
+            assert!(
+                time::nanos_since_boot() - start < 5 * SECOND,
+                "the deferred-work thread never dropped the object"
+            );
+            sched::yield_now();
+        }
         assert!(weak.upgrade().is_none());
         assert_eq!(vectors::free_count(), free + 1);
         // A late interrupt on the vector finds no owner.
         let before = spurious();
         interrupts::without_interrupts(|| fire_for_test(vector));
         assert_eq!(spurious(), before + 1);
-        drop(weak);
+        drop((weak, p));
         assert_eq!(job.usage(), JobLimits::default());
     });
 }

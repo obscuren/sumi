@@ -307,6 +307,12 @@ It is raised before asking for the lock and drops back only after releasing it; 
 *Where:* `raise_ceiling` sched/mod.rs:1372; `with_space` process.rs:338.
 *Checked by:* `space_lock_holder_does_not_stall_reaper`. **tested**
 
+**S13. Each core has a deferred-work thread at level 32, and interrupts do only constant work.**
+The tick looks at its core's timer-queue head and, if that deadline has passed, kicks the core's deferred-work thread (kernel thread `deferred`); a device interrupt masks a level-triggered line, counts, asserts the signal, lists its interrupt object once on its core's pending list and kicks. Waking waiters, posting observations, firing timers and dropping ports, timers and interrupt objects happen only in that thread (or other threads), with interrupts on, and the thread takes at most `DEFERRED_BATCH` (16) due nodes per hold of a timer-queue lock. The thread works on its core's queue and list by index, so it is correct on whichever core it runs.
+*Why:* an interrupt handler that walks observer lists or tears objects down runs unbounded work with interrupts off, and a last reference dropped there can take locks an interrupt must never take.
+*Where:* `deferred::kick`, `deferred::queue_irq` and the thread's loop (`run`, `work`) kernel/src/sched/deferred.rs; `tick` sched/mod.rs; `Irq::fire` irq.rs.
+*Checked by:* `tick_only_kicks`, `timer_posts_with_interrupts_on`, `irq_posts_from_the_deferred_thread`, `stale_fire_after_deferral`, `port_closed_mid_batch`. **tested**
+
 ## 7. Locks
 
 **L1. An IrqSpinLock keeps interrupts off while held, and every lock taken from an interrupt is one.**
@@ -333,24 +339,26 @@ Each lock takes a ticket; unlock serves the next ticket before waking; a killed 
 *Where:* `Mutex::lock`, `unlock` sync.rs:193, :221.
 *Checked by:* `mutex_hands_off_in_order`, `mutex_across_cores`. **tested**
 
-**L5. The last reference to a heavy object is never dropped under a spin lock.**
-Processes, channel ends, memory objects and threads are moved out and dropped after unlocking. Ports, timers and interrupt objects may be dropped in an interrupt, because their teardown takes only IrqSpinLocks and the heap.
+**L5. The last reference to a heavy object is never dropped under a spin lock or in interrupt context.**
+Processes, channel ends, memory objects and threads are moved out and dropped after unlocking. No last reference to anything is dropped in interrupt context: what a fire or a post upgraded is dropped by the deferred-work thread (S13), and an interrupt that finds its object already pending drops its duplicate reference under the irq table's lock, where it is provably not the last. Ports, timers and interrupt objects assert interrupts are on in their `Drop`, in all builds.
 *Why:* teardown frees memory, shoots down TLBs and takes other locks.
-*Where:* asserts in `Process::drop` process.rs:564, `End::drop` channel.rs:673, `Port::drop` port.rs:564 (ktest builds only), `Notify::drop` wait.rs:723.
-*Checked by:* `no_drop_under_spinlock`, `irq_closed_while_handler_holds_it`. **tested**
+*Where:* asserts in `Process::drop` process.rs, `End::drop` channel.rs, `Port::drop` port.rs, `Timer::drop` timer.rs, `Irq::drop` irq.rs, `Notify::drop` wait.rs; `Irq::fire` irq.rs.
+*Checked by:* `no_drop_under_spinlock`, `irq_closed_while_pending`, `port_closed_mid_batch`. **tested**
 
 **L6. Lock order** (outermost first; take only in this direction, never two of the same kind).
 
 1. A process's handle table → an observer list → a port's queue → waiter lists (futex buckets count as waiter lists) → a core's timer queue → a thread's own lock → a core's run queue (and the reaper's queue). A port's queue also nests a taker's thread lock and a run queue, to wake its first taker.
 2. A process's list of threads → the thread registry → a thread's own lock → a run queue. The list also nests the process's handle table, only to insert a new thread's handle; no cancel runs under it.
 3. A timer object's own lock → one core's timer queue. The timer's lock is never held while a waiter list, an observer list or a port's queue is taken.
-4. The irq table → the I/O APIC's lock → the vector pool. None of them is held while a waiter list, an observer list or a port's queue is taken.
+4. The irq table → the I/O APIC's lock → the vector pool. A device interrupt also holds the irq table while it lists its object on its core's pending list and kicks the deferred-work thread (that thread's waiter list → a thread's own lock → a run queue). The table is never held while an observer list, a port's queue or any other waiter list is taken.
 5. A DMA object's list of pins → a memory object's uses lock. Neither is held while anything else is taken.
-6. Leaves (nothing is taken under them): the memory object's uses lock (`Uses`), the PCI configuration lock, the physical-range claims, the I/O port claims, the rejected I/O APIC pages, the per-function DMA table, and a job's lists lock. Under the job's lists lock only `Weak` upgrades and list edits (which may allocate) happen. It is also taken in interrupt context: a port, interrupt or observation torn down in the tick or a device handler can release a charge holding a job's last `Arc`, and `Drop for Job` then takes the parent's lists lock.
+6. Leaves (nothing is taken under them): the memory object's uses lock (`Uses`), the PCI configuration lock, the physical-range claims, the I/O port claims, the rejected I/O APIC pages, the per-function DMA table, a core's pending-interrupt list, and a job's lists lock. Under the job's lists lock only `Weak` upgrades and list edits (which may allocate) happen.
 7. An object's own state lock (a channel's core, an exit status, a timer's state) is never held while an observer list, a port's queue or a waiter list is taken. It may be taken under an observer list's lock (a notify reads the signals there) and is let go before a port's lock.
 8. The sleeping Mutex comes before any IrqSpinLock, never after.
 
 Never: two run queues, two thread locks, two timer queues, two futex buckets; a timer queue under a thread or run-queue lock; a waiter list or timer queue together with a process's list of threads, in either direction; a handle table or the channel owner lock held while notifying observers (writes return a `Notify` that is fired after unlocking).
+
+In interrupt context only these are taken: the tick takes its own core's timer queue (to look at the head, released at once) and, to kick, its deferred-work thread's waiter list, a thread's own lock and a run queue; a device interrupt takes the irq table, the I/O APIC's lock and its core's pending-interrupt list, and kicks the same way; the scheduler's own locks. No observer list, port queue, timer object's lock, job's lists lock or other waiter list is taken there, and nothing is torn down there.
 *Why:* two paths taking the same two locks in opposite orders deadlock two cores.
 *Where:* stated in object/wait.rs:132 ("Locks", the merged list) and kernel/src/sched/mod.rs:183. **convention** (no lock-order checker)
 
@@ -365,8 +373,9 @@ A waiter links itself into the object's waiter list, then checks the signals, an
 **W2. An observation posts at most one packet, never a stale one, and is freed exactly once.**
 `wait_async` links the observation, then checks, and posts at once if the signal is already set. The packet is part of the observation, so posting never allocates or fails. A notify re-reads the signals under the list's lock, so a signal already withdrawn is not posted. At most 64 live observations per handle. Exactly one party frees each observation, decided under a lock.
 *Why:* otherwise signals are lost, a job's usage grows without bound, or memory is freed twice.
-*Where:* `observe`, `notify`, `cancel` wait.rs:1177, :969, :1052; `post` port.rs:338.
-*Checked by:* `many_observers_one_port`, `dead_port_frees_observations`, `late_write_notify_posts_current_signals`. **tested** (How long a notify may run with interrupts off: see "Open gaps".)
+A notify runs only in thread context with interrupts on (asserted); timer fires and interrupts are posted by the deferred-work thread (S13).
+*Where:* `observe`, `notify`, `cancel` wait.rs; `post` port.rs.
+*Checked by:* `many_observers_one_port`, `dead_port_frees_observations`, `late_write_notify_posts_current_signals`, `timer_posts_with_interrupts_on`. **tested**
 
 **W3. Each port packet goes to exactly one taker, oldest taker first; a faulting copy loses nothing.**
 Threads in `port_wait` form a line; only the first may take a packet, and one leaving for any reason wakes the next if a packet remains. Packets come out oldest first. A packet is copied out before it leaves the queue; if the copy faults it stays at the head. User packets are charged to the queuing job until read.
@@ -383,14 +392,14 @@ Threads in `port_wait` form a line; only the first may take a packet, and one le
 **W5. A sleeping thread's deadline survives migration.**
 The deadline node is queued at most once, in the core it slept on, and leaves that queue before the wait returns, removed from whichever core the thread now runs on.
 *Why:* a node left behind on a freed stack would corrupt the queue.
-*Where:* `insert`, `remove_node` kernel/src/sched/timer.rs:251, :286.
+*Where:* `TimerQueue::insert`, `TimerQueue::remove_node` and the free function `remove` kernel/src/sched/timer.rs.
 *Checked by:* `stolen_thread_keeps_deadline`, `early_wake_unlinks_timer`, `heap_random_ops_match_a_model`. **tested**
 
 **W6. A stale timer fire is harmless.**
-Every set or cancel bumps the timer's generation; a fire acts, and a notify posts, only if the generation still matches. The timer queue never keeps a closed timer alive.
+Every set or cancel bumps the timer's generation; a fire acts, and a notify posts, only if the generation still matches. This holds across the deferral too: a timer set again or cancelled after the deferred-work thread took its node, but before it delivered the fire, posts nothing for the old deadline. The timer queue never keeps a closed timer alive.
 *Why:* a re-arm racing a fire on another core would otherwise signal the old deadline.
-*Where:* `set`, `fire` kernel/src/object/timer.rs:151, :240.
-*Checked by:* `stale_fire_posts_nothing`, `rearm_across_cores`, `closed_armed_timer_unlinks`. **tested**
+*Where:* `set`, `fire` kernel/src/object/timer.rs.
+*Checked by:* `stale_fire_posts_nothing`, `stale_fire_after_deferral`, `rearm_across_cores`, `closed_armed_timer_unlinks`. **tested**
 
 ## 9. Hardware
 
@@ -424,16 +433,16 @@ Every I/O APIC entry starts masked and is unmasked only when an interrupt object
 *Checked by:* `level_line_masked_until_ack`, `irq_rules`. **tested**
 
 **X6. No interrupt is lost and none is reported twice.**
-`fire` counts, then sets the signal; `ack` clears the signal, then takes the count. An interrupt between `ack` and the driver re-arming leaves the signal set, so re-arming posts at once. A late notify re-checks the signal, so an acknowledged interrupt posts nothing.
+`fire` counts, then sets the signal; `ack` clears the signal, then takes the count. An interrupt between `ack` and the driver re-arming leaves the signal set, so re-arming posts at once. `fire` sets the signal before it marks the object pending, and `deliver` (the deferred-work thread) clears the mark before it wakes and notifies, so an interrupt that found its object already listed is seen by that delivery. A late notify re-checks the signal, so an acknowledged interrupt posts nothing.
 *Why:* a driver would otherwise wait forever, or service a phantom interrupt.
-*Where:* `fire`, `ack` irq.rs:261–284.
-*Checked by:* `irq_between_ack_and_rearm` (an `irq_rules` check), `irq_stale_fire_posts_nothing`. **tested**
+*Where:* `fire`, `deliver`, `ack` irq.rs.
+*Checked by:* `irq_between_ack_and_rearm` (an `irq_rules` check), `irq_stale_fire_posts_nothing`, `irq_posts_from_the_deferred_thread`. **tested**
 
 **X7. Every device vector gets its EOI, and a freed vector is not reused soon.**
-EOI is sent even for a vector with no owner. Vectors are handed out round-robin. The vector table holds owners weakly, so a late interrupt never reaches a new owner or keeps an object alive. The interrupt path never allocates or blocks.
+EOI is sent even for a vector with no owner. Vectors are handed out round-robin. The vector table holds owners weakly, so a late interrupt never reaches a new owner or keeps an object alive. The interrupt path never allocates or blocks: the pending-interrupt list it lists an object on is a fixed array of one slot per device vector.
 *Why:* a missing EOI blocks the timer on that core; a reused vector misdelivers.
-*Where:* `device_interrupt` irq.rs:134; kernel/src/arch/x86_64/vectors.rs.
-*Checked by:* `unknown_vector_eoi`, `msi_irq_self_ipi`, `irq_closed_while_handler_holds_it`. "Never allocates" is not checked. **tested**
+*Where:* `device_interrupt` irq.rs; `queue_irq` kernel/src/sched/deferred.rs; kernel/src/arch/x86_64/vectors.rs.
+*Checked by:* `unknown_vector_eoi`, `msi_irq_self_ipi`, `irq_closed_while_pending`; `irq_posts_from_the_deferred_thread` for the listing (an object is listed once). "Never allocates" is not asserted. **tested**
 
 **X8. PCI configuration access is atomic and kernel-only.**
 Only the kernel touches ports 0xCF8–0xCFF, and each access, including read-modify-write, happens under one lock.
@@ -670,13 +679,12 @@ Rules that hold today only by convention, or that no test checks, and known ways
 - X8: PCI configuration lock atomicity. No concurrency test.
 - B2: a missing ramdisk or `bin/mizu` panics at boot; no boot tests it.
 - B4: the second-core and nested panic paths. Untested.
-- L5: the `Port::drop` assert runs in ktest builds only.
 - W3: `port_wait` copies its packet to user memory with interrupts off. Like the futex word read, this relies on the fault-tolerant copy taking no lock.
 - N6: `ma` ending stops the system; nothing ends it on purpose to check. **Untested.**
 - N7: `State::check` ("no unpaid mount besides `/boot`") is a `debug_assert!`: it runs in host tests, not in `ma`.
 - N9: `serve::Server`'s stall-and-retry loop: no boot reaches it (follow-ups, "User runtime and protocols").
 - D1: "exactly its device": nothing checks it.
 - D4, D5: the odd-notify refusal and the bring-up order are not tested.
-- **Interrupt-context `notify` cost (W2).** `notify` restarts its walk from the list head after every 16 posts, about n²/32 list steps for n observations. One process can hold 64 × 4096 = 262 144 observations on one timer, about 2 × 10^9 steps with interrupts off in one tick; with the 24 MiB `kernel_bytes` caps (V5), still about 2 × 10^8. A bounded stall, not a hang: agenda item (b).
+- **Interrupt-context `notify` cost (W2).** Closed by S13 (no notify runs in interrupt context; the deferred-work thread posts with interrupts on, preemptible between batches) and the hardening round's limits on observations (Task 4).
 - **Caps, not reservations (V5).** `ma` and `mizu` keep their memory only because the caps beside them sum to less than the root's pools, sized for QEMU's 512 MiB and pinned against hand-copied numbers. A smaller machine or a bigger ramdisk needs the numbers revisited, and a leak in one app can end the `apps` supervisor. Agenda item (c): reservations, or `ma` and `mizu` pre-growing their heaps, and per-app caps.
 - **`devdemo`'s retry paths.** Its retry after a lost device and after a read error other than `PeerClosed` is reached by no boot (the normal boot runs only its happy path), and if its own timer or watch call fails, retries wait for the next event. A demo only; not on the design agenda (follow-ups, "Left after the final review's fix wave").

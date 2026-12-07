@@ -133,8 +133,8 @@ pub struct Thread {
     /// Times the timer preempted it in a system call body.
     #[cfg(feature = "ktest")]
     pub syscall_preemptions: AtomicU32,
-    /// When its deadline last woke it (`sched::wake_expired`, through a core's timer queue):
-    /// that core's tick count, and the core.
+    /// When its deadline last woke it (`sched::wake_deadline`, the deferred-work thread of a
+    /// core whose timer queue held it): that core's tick count, and the core.
     #[cfg(feature = "ktest")]
     pub deadline_woken_at: AtomicU64,
     #[cfg(feature = "ktest")]

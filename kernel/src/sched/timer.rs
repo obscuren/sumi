@@ -3,9 +3,11 @@
 //!
 //! Each core has a [`TimerQueue`] in its `PerCpu`, holding the [`TimerNode`]s queued *on that
 //! core* in a binary min-heap, ordered by deadline (earliest first; equal deadlines in the order
-//! they came). The timer tick looks at the root only ([`TimerQueue::expire`]): it takes off
-//! every node whose deadline has passed, then stops. So a tick costs the same however many
-//! deadlines wait, and nothing ever walks a list of all of them.
+//! they came). The timer tick only looks at the root ([`TimerQueue::peek_deadline`]): if its
+//! deadline has passed, it kicks the core's deferred-work thread (`sched::deferred`), which
+//! takes the due nodes off in batches of at most [`DEFERRED_BATCH`] ([`TimerQueue::take_due`]).
+//! So a tick costs the same however many deadlines wait, and nothing ever walks a list of all
+//! of them.
 //!
 //! The heap is *intrusive*: each node links to its parent and its two children, and the queue
 //! holds only the root and the count. It is a complete binary tree: position `k` (1-based) is
@@ -16,22 +18,24 @@
 //! another one's insert or removal walk past the rest with interrupts off. A node is moved by
 //! relinking (swapping its links with its neighbour's), never by copying, since its owner holds
 //! a pointer to it: the node pointer is a timer's O(1) place in the heap, and neither
-//! `block_on` nor the tick ever allocates or fails (an array heap would have to grow).
+//! `block_on` nor the deferred-work thread ever allocates or fails (an array heap would have to
+//! grow).
 //!
 //! # Thread nodes
 //!
 //! A thread's node lives in its `block_on` frame, on its kernel stack, and the thread's wait
-//! record (`WaitState::timer`) points at it: queueing allocates nothing, so neither blocking nor
-//! the tick (interrupt context) can fail. The node records the core whose queue it is in, so the
-//! thread can take it out of that queue from whichever core it runs on once woken ([`remove`]):
-//! a thread woken early may be picked up by another core.
+//! record (`WaitState::timer`) points at it: queueing allocates nothing, so blocking cannot
+//! fail. The node records the core whose queue it is in, so the thread can take it out of that
+//! queue from whichever core it runs on once woken ([`remove`]): a thread woken early may be
+//! picked up by another core.
 //!
 //! A thread's node is linked only while its thread is inside `block_on`. It is inserted as the
-//! thread blocks, and leaves its queue either through the tick that expires it or through the
-//! thread itself, under that queue's lock, before `block_on` returns. So under a queue's lock
-//! every thread node in it is valid and in place, and its thread is alive (its own reference
-//! lasts until it is reaped, which needs it to have left `block_on` and exited). The tick wakes
-//! an expired thread under the queue's lock, so the thread cannot leave its wait meanwhile.
+//! thread blocks, and leaves its queue either through the deferred-work thread taking it as due
+//! or through the thread itself, under that queue's lock, before `block_on` returns. So under a
+//! queue's lock every thread node in it is valid and in place, and its thread is alive (its own
+//! reference lasts until it is reaped, which needs it to have left `block_on` and exited). The
+//! deferred-work thread wakes a due thread under the queue's lock, so the thread cannot leave
+//! its wait meanwhile.
 //!
 //! # Timer-object nodes
 //!
@@ -44,10 +48,10 @@
 //! "queued twice" assert in [`TimerQueue::insert`] is out of reach of a user re-arming a timer.
 //! The timer's `Drop` disarms it, so under a queue's lock every timer node in it is valid.
 //!
-//! The tick takes a fired timer node out *one at a time*: under the queue's lock it unlinks the
-//! node and copies its `Weak` and generation ([`Fired`]); then, with the lock released, it
-//! delivers the fire ([`Fired::deliver`], `object::timer::fire`), which upgrades the timer,
-//! asserts its signal if the generation still matches, wakes its waiters and posts its
+//! The deferred-work thread takes a due timer node out under the queue's lock, unlinking it and
+//! copying its `Weak` and generation ([`Fired`]); then, with the lock released and interrupts
+//! on, it delivers the fire ([`Fired::deliver`], `object::timer::fire`), which upgrades the
+//! timer, asserts its signal if the generation still matches, wakes its waiters and posts its
 //! observations. A re-arm or cancel bumps the generation, so a fire that raced it (taken out of
 //! the queue just before) does nothing.
 //!
@@ -57,16 +61,18 @@
 //! `sched`'s "Locks"):
 //! waiter lists → a core's timer queue → a thread's own lock → a core's run queue,
 //! with one side chain: a timer object's own lock → a core's timer queue.
-//! The tick wakes expired threads while holding its queue's lock (taking each thread's lock,
-//! then its own core's run queue), and delivers a timer's fire with no lock held; `block_on`
-//! takes its core's queue lock before its own lock when it blocks with a deadline, and takes a
-//! queue lock with no other lock held to remove its node; `arm` and `disarm` take one queue lock
-//! at a time under the timer's lock. No path holds two timer-queue locks, or takes one under a
-//! thread's lock or a run queue's lock.
+//! The tick takes its own core's queue lock only to look at the root, and releases it before it
+//! kicks the deferred-work thread. That thread wakes due threads while holding the queue's lock
+//! (taking each thread's lock, then a run queue's), and delivers a timer's fire with no lock
+//! held; `block_on` takes its core's queue lock before its own lock when it blocks with a
+//! deadline, and takes a queue lock with no other lock held to remove its node; `arm` and
+//! `disarm` take one queue lock at a time under the timer's lock. No path holds two timer-queue
+//! locks, or takes one under a thread's lock or a run queue's lock.
 
 use alloc::sync::Weak;
 use core::ptr;
 
+use super::deferred::DEFERRED_BATCH;
 use super::thread::Thread;
 use crate::arch::x86_64::percpu;
 use crate::object::timer::{self, Timer};
@@ -95,7 +101,8 @@ pub struct TimerNode {
     /// Its arrival in its queue (from [`TimerQueue::insert`]): of two equal deadlines, the
     /// lower `seq` leaves first.
     seq: u64,
-    /// In its queue (cleared when the tick expires it or its owner takes it out).
+    /// In its queue (cleared when the deferred-work thread takes it as due or its owner takes it
+    /// out).
     linked: bool,
     /// Its parent in the heap (null at the root), and its children (null where there is none).
     parent: *mut TimerNode,
@@ -137,8 +144,9 @@ pub struct TimerRef(pub *mut TimerNode);
 // node (through `remove`, which takes the right queue's lock).
 unsafe impl Send for TimerRef {}
 
-/// A timer object's node the tick took out of its queue: the timer, weakly, and the generation
-/// it was armed with. Delivered ([`Fired::deliver`]) once the queue's lock is released.
+/// A timer object's node the deferred-work thread took out of its queue as due: the timer,
+/// weakly, and the generation it was armed with. Delivered ([`Fired::deliver`]) once the
+/// queue's lock is released.
 pub struct Fired {
     timer: Weak<Timer>,
     generation: u64,
@@ -146,9 +154,11 @@ pub struct Fired {
 
 impl Fired {
     /// Fires the timer if it is still alive and still armed with this generation
-    /// (`object::timer::fire`). Takes the timer's lock, then wakes and notifies: call it with
-    /// no lock held (interrupt context included).
+    /// (`object::timer::fire`). Takes the timer's lock, then wakes and notifies: call it in
+    /// thread context (the deferred-work thread), with no lock held and interrupts on.
     pub fn deliver(self) {
+        #[cfg(feature = "ktest")]
+        super::tick_trace::note(super::tick_trace::Did::Fire);
         timer::fire(&self.timer, self.generation);
     }
 }
@@ -206,14 +216,7 @@ impl TimerQueue {
         }
     }
 
-    /// The earliest deadline queued, if any.
-    #[cfg_attr(
-        not(feature = "ktest"),
-        expect(
-            dead_code,
-            reason = "the tick reads it once expiry is deferred (Task 3)"
-        )
-    )]
+    /// The earliest deadline queued, if any: all the tick looks at.
     pub fn peek_deadline(&self) -> Option<u64> {
         // SAFETY: the root is linked here, so valid under our lock.
         (!self.root.is_null()).then(|| unsafe { (*self.root).deadline })
@@ -246,7 +249,7 @@ impl TimerQueue {
     /// # Safety
     ///
     /// `node` is valid and not linked, and stays valid and in place until it leaves the queue
-    /// ([`TimerQueue::expire`], [`remove`] or [`disarm`]); a thread's node's thread is alive
+    /// ([`TimerQueue::take_due`], [`remove`] or [`disarm`]); a thread's node's thread is alive
     /// until then too.
     pub unsafe fn insert(&mut self, node: *mut TimerNode) {
         // SAFETY: `node` is valid and not linked (the caller's contract), so nothing else
@@ -433,31 +436,48 @@ impl TimerQueue {
         }
     }
 
-    /// Takes nodes whose deadline is at or before `now` off the root of the heap: calls `f`
-    /// with each thread's, still holding the queue's lock (so the thread cannot leave its wait
-    /// meanwhile), and stops at the first timer object's, which it returns to be delivered
-    /// once the lock is released ([`Fired::deliver`]). `None` once the root's deadline is still
-    /// to come (or the queue is empty). For the timer tick: interrupts are off, and `f` must not
-    /// allocate or block. Neither does this (copying a `Weak` only counts).
-    pub fn expire(&mut self, now: u64, mut f: impl FnMut(&Thread)) -> Option<Fired> {
+    /// Takes up to [`DEFERRED_BATCH`] nodes whose deadline is at or before `now` off the root of
+    /// the heap, earliest first: calls `wake` with each thread's, still holding the queue's lock
+    /// (so the thread cannot leave its wait meanwhile), and copies each timer object's into the
+    /// next free slot of `fired`, to be delivered once the lock is released
+    /// ([`Fired::deliver`]). Returns whether more nodes are due (the batch ended full with the
+    /// root still due). For the deferred-work thread, under the queue's lock (interrupts off):
+    /// `wake` must not allocate or block, and neither does this (copying a `Weak` only counts).
+    /// `fired` starts empty; thread and timer nodes both count towards the batch.
+    pub fn take_due(
+        &mut self,
+        now: u64,
+        mut wake: impl FnMut(&Thread),
+        fired: &mut [Option<Fired>; DEFERRED_BATCH],
+    ) -> bool {
+        let mut taken = 0;
+        let mut timers = 0;
         while !self.root.is_null() {
             let node = self.root;
             // SAFETY: the root is linked here, so valid under our lock.
             if unsafe { (*node).deadline } > now {
-                break;
+                return false;
+            }
+            if taken == DEFERRED_BATCH {
+                return true;
             }
             // SAFETY: as above.
             unsafe { self.remove_node(node) };
+            taken += 1;
             // SAFETY: as above: unlinked just now, under our lock, so still valid.
             match unsafe { &(*node).target } {
                 // SAFETY: its thread is alive: it is still inside `block_on`, which it cannot
                 // leave without taking this queue's lock, held here (see "Thread nodes").
-                Target::Thread(thread) => f(unsafe { &**thread }),
-                // SAFETY: a timer node is valid while linked, and was until just now.
-                Target::Timer(_) => return Some(unsafe { fired(node) }),
+                Target::Thread(thread) => wake(unsafe { &**thread }),
+                Target::Timer(_) => {
+                    debug_assert!(fired[timers].is_none(), "timer: `fired` was not empty");
+                    // SAFETY: a timer node is valid while linked, and was until just now.
+                    fired[timers] = Some(unsafe { fired_from(node) });
+                    timers += 1;
+                }
             }
         }
-        None
+        false
     }
 
     /// How many nodes are queued.
@@ -480,13 +500,13 @@ impl TimerQueue {
     }
 }
 
-/// What the tick delivers for the timer node `node`.
+/// What the deferred-work thread delivers for the timer node `node`.
 ///
 /// # Safety
 ///
 /// `node` is a timer object's node, and valid; the caller holds the lock of the queue it was
 /// in, and has just taken it out.
-unsafe fn fired(node: *mut TimerNode) -> Fired {
+unsafe fn fired_from(node: *mut TimerNode) -> Fired {
     // SAFETY: the caller's guarantees; the fields are not written while we hold that lock
     // (a re-arm takes the node out under it first).
     match unsafe { &(*node).target } {
@@ -520,7 +540,7 @@ unsafe fn take_out(node: *mut TimerNode) {
 }
 
 /// Takes a thread's `node` out of the queue it was inserted into, if it is still there (the
-/// tick may have expired it already): the queue of the core it records, whichever core runs
+/// deferred-work thread may have taken it as due already): the queue of the core it records, whichever core runs
 /// this. Takes that queue's lock; the caller holds no thread or run-queue lock.
 ///
 /// # Safety
@@ -534,7 +554,7 @@ pub unsafe fn remove(node: *mut TimerNode) {
 }
 
 /// Takes a timer object's `node` out of the queue it was last inserted into, if it is still
-/// there (the tick may have taken it out already). Takes that queue's lock. A node never
+/// there (the deferred-work thread may have taken it out already). Takes that queue's lock. A node never
 /// armed records core 0, which is always up, and is not linked.
 ///
 /// # Safety
@@ -582,14 +602,14 @@ pub unsafe fn queued_on(node: *mut TimerNode) -> Option<u32> {
     unsafe { (*node).linked }.then_some(cpu)
 }
 
-/// Takes a timer object's `node` out of its queue as the tick would on its deadline (ktest
-/// builds): what the tick would deliver, or `None` if it is not queued.
+/// Takes a timer object's `node` out of its queue as the deferred-work thread would once it is
+/// due (ktest builds): what that thread would deliver, or `None` if it is not queued.
 ///
 /// # Safety
 ///
 /// As for [`disarm`].
 #[cfg(feature = "ktest")]
-pub unsafe fn take_as_tick(node: *mut TimerNode) -> Option<Fired> {
+pub unsafe fn take_as_due(node: *mut TimerNode) -> Option<Fired> {
     // SAFETY: the caller's guarantees, as in `take_out`.
     let cpu = unsafe { (*node).cpu };
     let core = percpu::get(cpu).expect("timer: a node recorded a core that is not up");
@@ -601,7 +621,7 @@ pub unsafe fn take_as_tick(node: *mut TimerNode) -> Option<Fired> {
             return None;
         }
         queue.remove_node(node);
-        Some(fired(node))
+        Some(fired_from(node))
     }
 }
 
@@ -614,7 +634,7 @@ mod tests {
 
     use x86_64::instructions::interrupts;
 
-    use super::{HEAP_STEPS, TimerNode, TimerQueue, less};
+    use super::{DEFERRED_BATCH, HEAP_STEPS, TimerNode, TimerQueue, less};
     use crate::arch::x86_64::percpu;
     use crate::klog::kinfo;
     use crate::ktest::ktest;
@@ -628,7 +648,7 @@ mod tests {
     /// The far waiters of `timer_queue_no_scan` wait on this list until this deadline.
     static FAR: WaiterList = WaiterList::new();
     static FAR_DEADLINE: AtomicU64 = AtomicU64::new(0);
-    /// The deadline of the thread whose expiry `timer_queue_no_scan` times.
+    /// The deadline of the thread whose due tick `timer_queue_no_scan` times.
     static SHORT_DEADLINE: AtomicU64 = AtomicU64::new(0);
 
     /// Waits once on [`FAR`] with [`FAR_DEADLINE`]; exits 1 if woken before it, 2 after it.
@@ -692,10 +712,10 @@ mod tests {
     }
 
     /// TSC cycles of one `tick()` on core `here` (the running one, which keeps it: see
-    /// `timer_queue_no_scan`) that wakes one thread whose deadline has passed, and that blocked
-    /// on `here`: the least of five. The core's tick hook must be paused (the test calls `tick`
-    /// itself).
-    fn expiring_tick_cycles(here: u32) -> u64 {
+    /// `timer_queue_no_scan`) that finds the deadline of one thread that blocked on `here`
+    /// passed, and so kicks the core's deferred-work thread, which wakes it: the least of five.
+    /// The core's tick hook must be paused (the test calls `tick` itself).
+    fn due_tick_cycles(here: u32) -> u64 {
         let mut best = u64::MAX;
         for _ in 0..5 {
             let deadline = time::nanos_since_boot() + 2_000_000;
@@ -715,11 +735,7 @@ mod tests {
                 tick();
                 time::rdtsc().saturating_sub(t0)
             });
-            assert_eq!(
-                thread_state(id),
-                Some(ThreadState::Ready),
-                "the tick did not wake the thread whose deadline passed"
-            );
+            // The deferred-work thread wakes it (this thread blocks, so it runs here).
             assert_eq!(join(id), ExitStatus::Exited(0));
             best = best.min(cycles);
         }
@@ -729,13 +745,13 @@ mod tests {
     ktest!(timer_queue_no_scan, {
         // Everything runs, and blocks, on this core (ruling 6): the others are kept busy, so
         // none goes idle to take a waiter, and nothing here outranks what they run. Only the
-        // test's own `tick()` calls expire deadlines on this core, so the tick it times is the
+        // test's own `tick()` calls look at this core's deadlines, so the tick it times is the
         // one that finds the deadline passed.
         let occupied = occupy_other_cores();
         let here = occupied.core();
         let paused = time::pause_tick_hook_here();
         assert_eq!(paused.core(), here);
-        let alone = expiring_tick_cycles(here);
+        let alone = due_tick_cycles(here);
         // 200 threads blocked with a deadline a second ahead (queued, not yet run: this thread
         // keeps the CPU until it yields).
         let far: Vec<ThreadId> = (0..200)
@@ -751,7 +767,7 @@ mod tests {
             queued, 200,
             "the far waiters are not all in this core's timer queue"
         );
-        let crowded = expiring_tick_cycles(here);
+        let crowded = due_tick_cycles(here);
         assert!(
             time::nanos_since_boot() < FAR_DEADLINE.load(Ordering::SeqCst),
             "measuring took past the far deadline"
@@ -768,7 +784,7 @@ mod tests {
         drop(paused);
         drop(occupied);
         let step = tsc_step();
-        kinfo!(tag: "timer", "an expiring tick: {alone} cycles alone, {crowded} with 200 timed waiters (TSC step {step})");
+        kinfo!(tag: "timer", "a due tick: {alone} cycles alone, {crowded} with 200 timed waiters (TSC step {step})");
         assert!(
             crowded < 4 * alone.max(step),
             "a tick costs {crowded} cycles with 200 timed waiters, {alone} without"
@@ -794,6 +810,22 @@ mod tests {
         } else {
             2
         })
+    }
+
+    /// One [`TimerQueue::take_due`] at `now` of a queue of timer nodes only, as the
+    /// deferred-work thread takes a batch: the generations of the fires it took, in order, and
+    /// whether more are due. Checks the batch bound: at most [`DEFERRED_BATCH`], and a full
+    /// batch whenever more are due.
+    fn take_batch(queue: &mut TimerQueue, now: u64) -> (Vec<u64>, bool) {
+        let mut fired = [const { None }; DEFERRED_BATCH];
+        let more = queue.take_due(now, |_| unreachable!("no thread nodes"), &mut fired);
+        let taken: Vec<u64> = fired.into_iter().flatten().map(|f| f.generation).collect();
+        assert!(taken.len() <= DEFERRED_BATCH);
+        assert!(
+            !more || taken.len() == DEFERRED_BATCH,
+            "a short batch left due nodes"
+        );
+        (taken, more)
     }
 
     ktest!(insert_keeps_deadline_order, {
@@ -824,11 +856,15 @@ mod tests {
             .map(|(i, &d)| (d, i as u64))
             .collect();
         sorted.sort();
-        // Expiring up to 60 takes the earliest in order, and leaves the rest in shape.
+        // Taking what is due at 60 takes the earliest in order, and leaves the rest in shape.
         let mut taken = Vec::new();
-        while let Some(fired) = queue.expire(60, |_| unreachable!("no thread nodes")) {
-            taken.push(fired.generation);
+        loop {
+            let (batch, more) = take_batch(&mut queue, 60);
+            taken.extend(batch);
             check_heap(&queue);
+            if !more {
+                break;
+            }
         }
         let upto: Vec<u64> = sorted
             .iter()
@@ -846,8 +882,12 @@ mod tests {
         unsafe { queue.insert(&mut last) };
         check_heap(&queue);
         let mut rest = Vec::new();
-        while let Some(fired) = queue.expire(u64::MAX, |_| unreachable!("no thread nodes")) {
-            rest.push(fired.generation);
+        loop {
+            let (batch, more) = take_batch(&mut queue, u64::MAX);
+            rest.extend(batch);
+            if !more {
+                break;
+            }
         }
         assert_eq!(rest.last(), Some(&1000));
         assert!(queue.is_empty() && queue.root.is_null() && queue.peek_deadline().is_none());
@@ -938,7 +978,12 @@ mod tests {
         }
         assert_eq!(queue.peek_deadline(), Some(10));
         let mut order = Vec::new();
-        assert!(queue.expire(u64::MAX, |t| order.push(t.id)).is_none());
+        let mut fired = [const { None }; DEFERRED_BATCH];
+        assert!(!queue.take_due(u64::MAX, |t| order.push(t.id), &mut fired));
+        assert!(
+            fired.iter().all(Option::is_none),
+            "a thread node fired as a timer's"
+        );
         let want: Vec<ThreadId> = [1, 3, 4, 2, 0].iter().map(|&i| threads[i].id).collect();
         assert_eq!(order, want, "not by deadline, then arrival");
         assert!(queue.is_empty() && queue.peek_deadline().is_none());
@@ -976,11 +1021,15 @@ mod tests {
             check_heap(&queue);
         }
         let mut out = Vec::new();
-        while let Some(fired) = queue.expire(u64::MAX, |_| unreachable!("no thread nodes")) {
-            out.push(fired.generation * 7 % N);
-            left -= 1;
+        loop {
+            let (batch, more) = take_batch(&mut queue, u64::MAX);
+            out.extend(batch.iter().map(|g| g * 7 % N));
+            left -= batch.len();
             assert_eq!(queue.len(), left);
             check_heap(&queue);
+            if !more {
+                break;
+            }
         }
         // The deadlines are distinct (7 and 64 are coprime): the rest come out sorted.
         let want: Vec<u64> = {
@@ -1039,13 +1088,18 @@ mod tests {
                 free.push(i);
                 removed += 1;
             } else if !insert && !model.is_empty() {
-                let fired = queue
-                    .expire(u64::MAX, |_| unreachable!("no thread nodes"))
-                    .expect("the minimum");
-                let (_, _, i) = model.remove(0);
-                assert_eq!(fired.generation, i as u64, "popped the wrong node");
-                free.push(i);
-                popped += 1;
+                // Everything due at the earliest deadline, oldest first, a batch at most.
+                let earliest = model[0].0;
+                let (batch, more) = take_batch(&mut queue, earliest);
+                let due = model.iter().take_while(|&&(d, _, _)| d == earliest).count();
+                assert_eq!(batch.len(), due.min(DEFERRED_BATCH), "a wrong batch size");
+                assert_eq!(more, due > DEFERRED_BATCH, "a wrong `more`");
+                for g in batch {
+                    let (_, _, i) = model.remove(0);
+                    assert_eq!(g, i as u64, "popped the wrong node");
+                    free.push(i);
+                    popped += 1;
+                }
             }
             assert_eq!(queue.peek_deadline(), model.first().map(|&(d, _, _)| d));
             assert_eq!(queue.len(), model.len());
@@ -1053,10 +1107,7 @@ mod tests {
         }
         kinfo!(tag: "timer", "heap model: {inserted} inserts, {removed} removes, {popped} pops");
         assert!(inserted > 1000 && removed > 1000 && popped > 1000);
-        while queue
-            .expire(u64::MAX, |_| unreachable!("no thread nodes"))
-            .is_some()
-        {}
+        while take_batch(&mut queue, u64::MAX).1 {}
         drop(nodes);
     });
 
@@ -1110,10 +1161,7 @@ mod tests {
             insert >= 12 && remove >= 12,
             "the step counter does not count"
         );
-        while queue
-            .expire(u64::MAX, |_| unreachable!("no thread nodes"))
-            .is_some()
-        {}
+        while take_batch(&mut queue, u64::MAX).1 {}
         drop(nodes);
     });
 

@@ -33,8 +33,10 @@
 //! finds the port gone). So a cancel never races a teardown over the links.
 //!
 //! **Locks.** A port's lock comes after observer lists and before waiter lists (see `wait`'s
-//! "Locks"). A port's teardown takes only its own `IrqSpinLock` and frees memory, so it may run
-//! in interrupt context, but never under an observer list's lock (asserted in ktest builds).
+//! "Locks"). No interrupt takes it: posts come from threads (the deferred-work thread among
+//! them, see `sched::deferred`). A port's teardown frees its user packets and drops their
+//! charges, so it runs only in thread context with interrupts on and no spinning lock held
+//! (asserted in all builds), never under an observer list's lock (asserted in ktest builds).
 
 use alloc::collections::LinkedList;
 use alloc::sync::Arc;
@@ -42,6 +44,7 @@ use core::fmt;
 use core::ptr;
 
 use sumi_abi::{Error, Handle, PACKET_USER, Packet};
+use x86_64::instructions::interrupts;
 
 use super::job::{Charge, ChargeKind, Job, entry_bytes};
 use super::wait::{self, KILLED, Observer, WaiterList};
@@ -558,8 +561,13 @@ impl Port {
 
 impl Drop for Port {
     fn drop(&mut self) {
-        // Its teardown may take the last references to user packets' jobs; it must not run
-        // under an observer list's lock (see `wait`'s "Dropping what a post upgraded").
+        // Its teardown may take the last references to user packets' jobs: never in interrupt
+        // context or under a spinning lock (see "Locks").
+        assert!(
+            interrupts::are_enabled(),
+            "port: dropped under a spinning lock or in interrupt context"
+        );
+        // Nor under an observer list's lock (see `wait`'s "Dropping what a post upgraded").
         #[cfg(feature = "ktest")]
         assert!(
             !wait::observer_lock_held(),
@@ -576,15 +584,21 @@ mod tests {
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-    use sumi_abi::{Error, JobLimits, PACKET_SIGNAL, Packet, SIG_EXITED, SIG_READABLE};
+    use sumi_abi::{
+        Error, JobLimits, PACKET_SIGNAL, Packet, SIG_EXITED, SIG_READABLE, SIG_SIGNALED,
+        TIMER_RIGHTS,
+    };
 
     use super::*;
     use crate::ktest::ktest;
     use crate::object::channel;
     use crate::object::memory::{MemoryObject, VMO_RIGHTS};
+    use crate::object::timer::Timer;
     use crate::object::wait::tests::{code, exited_within, hold, job, process, write};
     use crate::object::wait::{self, Waitable, deadline_after, observe, observers_of};
     use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
+    use crate::sched::deferred::DEFERRED_BATCH;
+    use crate::sched::deferred::tests::{hold_before_deliver, release, wait_held};
     use crate::sched::{self, ExitStatus, ThreadId, ThreadState};
     use crate::time;
     use crate::user::identity::Identity;
@@ -1109,5 +1123,88 @@ mod tests {
             "close_races_port_wait: {ROUNDS} rounds: {read} read ({skipped} with the close \
              in the window), {withdrawn} taken back by the close"
         );
+    });
+
+    ktest!(port_closed_mid_batch, {
+        // Review Focus 3: 64 timers due at once, each observed on one port that also holds
+        // 100 user packets. The deferred-work thread delivers its first batch, takes its
+        // second and stops at its gate; the port's last handle closes; the thread goes on and
+        // posts the rest to a dead port. Every drop happens with interrupts on (asserted), and
+        // the job's usage returns to where it started.
+        const TIMERS: usize = 64;
+        const USER_PACKETS: usize = 100;
+        let job = job();
+        let p = process(&job);
+        let port = Port::new(&job).expect("room for a port");
+        let hp = p
+            .handles
+            .lock()
+            .insert(Object::Port(port.clone()), sumi_abi::PORT_RIGHTS)
+            .expect("room for a handle");
+        for key in 0..USER_PACKETS as u64 {
+            port.queue_user(&job, user(key)).expect("room for a packet");
+        }
+        let timers: Vec<(Arc<Timer>, Handle)> = (0..TIMERS as u64)
+            .map(|key| {
+                let timer = Timer::new(&job).expect("room for a timer");
+                let h = p
+                    .handles
+                    .lock()
+                    .insert(Object::Timer(timer.clone()), TIMER_RIGHTS)
+                    .expect("room for a handle");
+                observe(
+                    &Object::Timer(timer.clone()),
+                    &p,
+                    h,
+                    SIG_SIGNALED,
+                    &port,
+                    key,
+                    &job,
+                )
+                .expect("room");
+                (timer, h)
+            })
+            .collect();
+        // All due at the same deadline, on this core's queue.
+        let cpu = interrupts::without_interrupts(|| {
+            let cpu = crate::arch::x86_64::percpu::index();
+            hold_before_deliver(cpu);
+            let deadline = time::nanos_since_boot() + 20_000_000;
+            for (timer, _) in &timers {
+                timer.set(deadline);
+            }
+            cpu
+        });
+        // Held after the first take; let it deliver that batch and stop after the second.
+        wait_held(cpu);
+        hold_before_deliver(cpu);
+        wait_held(cpu);
+        assert_eq!(
+            port.len(),
+            USER_PACKETS + DEFERRED_BATCH,
+            "the first batch posted"
+        );
+        let weak = Arc::downgrade(&port);
+        drop(port);
+        p.close_handle(hp).expect("the handle is open");
+        assert!(
+            weak.upgrade().is_none(),
+            "the port outlived its last handle"
+        );
+        release(cpu);
+        let begun = time::nanos_since_boot();
+        while timers.iter().any(|(timer, _)| timer.signals() == 0) {
+            assert!(
+                time::nanos_since_boot() - begun < 5_000_000_000,
+                "the deferred-work thread did not fire every timer"
+            );
+            sched::sleep(1_000_000);
+        }
+        for (timer, h) in timers {
+            p.close_handle(h).expect("the handle is open");
+            drop(timer);
+        }
+        drop(p);
+        assert_eq!(job.usage(), JobLimits::default());
     });
 }

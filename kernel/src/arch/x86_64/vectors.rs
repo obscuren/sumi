@@ -11,8 +11,8 @@
 //! # Locks
 //!
 //! An `IrqSpinLock`, the last of the side chain "irq table → I/O APIC → vector pool": an
-//! interrupt object's teardown (possibly in interrupt context) frees its vector under the irq
-//! table's lock.
+//! interrupt object's teardown (in thread context, interrupts on) frees its vector under the
+//! irq table's lock.
 
 use crate::sync::IrqSpinLock;
 

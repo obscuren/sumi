@@ -72,6 +72,13 @@
 //! `Drop` takes the lock of the list it is in. Entries are taken in increasing order of a key
 //! (the pid, or the child's address), so a walk visits once every entry present throughout,
 //! whatever is added or removed meanwhile.
+//!
+//! # Locks
+//!
+//! A job's lists lock is a leaf: nothing is taken under it, and nothing is dropped under it
+//! but the entry being unlinked. It is never taken in interrupt context: the drops that unlink
+//! a process or a child job (and release the charges that hold a job) all run in thread
+//! context, the deferred-work thread's among them (`sched::deferred`). Charging takes no lock.
 
 use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
