@@ -11,13 +11,13 @@ use crate::object::wait::{self, WAITSET_RIGHTS, WaitSet, Waitable};
 use crate::sched;
 use crate::user::usercopy::{check_user_writable, copy_to_user};
 
-/// `handle_close(h)`: removes `h` from the caller's table. Returns 0.
+/// `handle_close(h)`: removes `h` from the caller's table and wakes the threads waiting on its
+/// object (a wait through `h`, by another thread, ends with `BadHandle`; see
+/// `Process::close_handle`). Returns 0.
 pub(super) fn handle_close(h: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
-    // Dropped after the lock is released: closing an object may run its teardown.
-    let closed = process.handles.lock().remove(h)?;
-    drop(closed);
+    process.close_handle(h)?;
     Ok(0)
 }
 
@@ -51,15 +51,19 @@ fn signals_arg(value: u64) -> Result<u32, Error> {
 
 /// `wait_one(h, signals, deadline_ns)`: blocks until the object of `h` asserts any of
 /// `signals`; returns the signals it asserts. `deadline_ns` is absolute, on the `clock_get`
-/// clock (see [`wait::deadline_arg`]). No lock is held while blocked; the object is held by a
-/// strong reference for the wait.
+/// clock (see [`wait::deadline_arg`]). No lock is held while blocked, and the wait does not
+/// keep the object open: it waits through `h`, and ends with `BadHandle` once `h` no longer
+/// names the object (closed or moved out by another thread; see [`wait::wait_handle`]).
 pub(super) fn wait_one(h: u64, signals: u64, deadline_ns: u64) -> Result<u64, Error> {
     let deadline = wait::deadline_arg(deadline_ns);
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
+    // Only the checks of the handle's type and rights; dropped with no lock held (another
+    // thread may have closed `h` meanwhile, making this the last reference).
     let object = waitable(&process.handles.lock(), h, rights::WAIT)?;
+    drop(object);
     let signals = signals_arg(signals)?;
-    wait::wait_one(&object, signals, deadline).map(u64::from)
+    wait::wait_handle(&process, h, signals, deadline).map(u64::from)
 }
 
 /// `waitset_create()`: creates a wait set charged to the caller's job and returns its handle

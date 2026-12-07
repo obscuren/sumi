@@ -3,7 +3,10 @@
 //!
 //! # Life and death
 //!
-//! A process has one thread (phase 4). It ends when that thread exits or is killed; once the
+//! A process has one thread until `thread_create` exists (later in phase 5); that thread runs
+//! on whichever core the scheduler gives it, and other processes' threads act on the process
+//! from other cores at the same time (kill it, wait for it, read its memory, close the
+//! handles they hold to it). It ends when its thread exits or is killed; once the
 //! thread is reaped (`sched`), [`Process::ended`] releases everything the process held — its
 //! handles (and with them its channels, queued messages, wait sets and memory objects), its
 //! address space with its mappings, its place in its job — and only then records how it ended
@@ -25,7 +28,7 @@ use core::fmt;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use sumi_abi::{Error, SIG_EXITED, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, Stamp, rights};
+use sumi_abi::{Error, Handle, SIG_EXITED, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, Stamp, rights};
 use sumi_elf::ElfError;
 use x86_64::instructions::interrupts;
 
@@ -39,14 +42,14 @@ use crate::object::handle::HandleTable;
 use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES};
 use crate::object::wait::{self, Waitable, WaiterList};
 use crate::sched::{self, ExitStatus, UserThread};
-use crate::sync::{IrqSpinLock, SpinLock};
+use crate::sync::{IrqSpinLock, Mutex, MutexGuard};
 
 /// The allocation of a `Process` in its `Arc`: what a `Weak<Process>` keeps allocated once
 /// the process is gone.
 pub const PROCESS_ARC_BYTES: u64 = (size_of::<Process>() + 2 * size_of::<usize>()) as u64;
 
 /// Kernel heap a process takes while it runs, besides its handle table: its entry in its job's
-/// list and its (single) thread. Released when it ends.
+/// list and its first thread. Released when it ends.
 const LIVE_BYTES: u64 = PID_ENTRY_BYTES + sched::USER_THREAD_BYTES;
 
 /// The rights of a new process's bootstrap end (`Handle(1)`): it can only be read.
@@ -64,37 +67,36 @@ pub struct Process {
     pub identity: Identity,
     /// The address space; `None` once the process has ended (see [`Process::space`]).
     ///
-    /// Changed only by the process's own thread (a process has one thread in phase 4), in
-    /// `vmo_map` and `vmo_unmap`; so a system call that checks a user range and then copies
-    /// to or from it cannot race with an unmap.
+    /// Changed only by the process's own threads, in `vmo_map` and `vmo_unmap` (one thread
+    /// until `thread_create` exists, so for now a system call that checks a user range and
+    /// then copies to or from it cannot race with an unmap; see `usercopy`).
     ///
-    /// Other processes take it too, to read this one's memory ([`Process::with_space`], for
-    /// `process_read_memory`): one page at a time into a kernel buffer, holding no other lock,
-    /// and never their own address space's (ruling R21). No thread ever holds two
-    /// address-space locks: this lock spins, and on one CPU two processes reading each other
-    /// while each held its own would spin forever.
+    /// Other processes take it too, on any core, to read this one's memory
+    /// ([`Process::with_space`], for `process_read_memory`): one page at a time into a kernel
+    /// buffer, holding no other lock, and never their own address space's (ruling R21). No
+    /// thread ever holds two address-space locks: two processes reading each other while each
+    /// held its own would wait for each other forever.
     ///
-    /// A [`SpinLock`], which leaves interrupts on: mapping, unmapping and checking a range
-    /// take time linear in a size the user chose, and system call bodies run with interrupts
-    /// enabled. No interrupt path takes it: the scheduler switches by `root`, and a user
-    /// fault kills the thread without touching the address space (it is freed when the
+    /// A sleeping lock ([`Mutex`]): a thread that finds it held blocks until it is its turn
+    /// (first come, first served) instead of spinning. Its holder runs with interrupts on and
+    /// may be preempted, or block, while it holds it: mapping, unmapping and checking a range
+    /// take time linear in a size the user chose, and `vmo_unmap` waits under it for the
+    /// unmap's TLB shootdown (the address space must not change between the unmap and its
+    /// shootdown; see `tlb`). A waiter that spun would hold its core meanwhile, and under
+    /// strict priorities a waiter of higher priority on the holder's core would never let the
+    /// holder run again. No interrupt path takes it: the scheduler switches by `root`, and a
+    /// user fault kills the thread without touching the address space (it is freed when the
     /// thread is reaped).
     ///
-    /// **An address-space lock is never taken with interrupts off.** Its holder can be
-    /// preempted while it holds it (a process reading this one's memory, or this process's
-    /// own thread in a long `vmo_map`). On one CPU, a thread that then spun for it with
-    /// interrupts off would never be preempted, so the holder would never run again to
-    /// release it: the CPU would hang. Interrupts are off under every [`IrqSpinLock`] (the
-    /// handle table, a channel's lock, the channel owner lock, a job's), so it is never taken
-    /// under one: system calls check user ranges before they take the handle table, or drop
-    /// it to check (`channel_read`). [`Process::space`] and [`Process::with_space`] assert
-    /// it. The reverse is fine: an [`IrqSpinLock`] may be taken while this lock is held (a
-    /// mapping charges the job, for one). This is the one statement of the rule; the other
-    /// places that rely on it point here.
-    ///
-    /// `vmo_unmap` holds it while it waits for the unmap's TLB shootdown, with interrupts on:
-    /// a core spinning for it still takes the shootdown IPI, so the wait ends (see `tlb`).
-    space: SpinLock<Option<AddressSpace>>,
+    /// **An address-space lock is never taken with interrupts off.** A waiter blocks, and a
+    /// holder may block, neither of which is allowed with interrupts off. Interrupts are off
+    /// under every [`IrqSpinLock`] (the handle table, a channel's lock, the channel owner
+    /// lock, a job's), so it is never taken under one: system calls check user ranges before
+    /// they take the handle table, or drop it to check (`channel_read`). [`Process::space`]
+    /// and [`Process::with_space`] assert it. The reverse is fine: an [`IrqSpinLock`] may be
+    /// taken while this lock is held (a mapping charges the job, for one). This is the one
+    /// statement of the rule; the other places that rely on it point here.
+    space: Mutex<Option<AddressSpace>>,
     /// The PML4 of `space`, which never changes: the scheduler switches to it without the lock.
     root: Root,
     /// What the process can refer to; every system call that acts on an object names it here.
@@ -136,7 +138,7 @@ enum Start {
 }
 
 /// The address space of a running process, locked (see [`Process::space`]).
-pub struct Space<'a>(spin::MutexGuard<'a, Option<AddressSpace>>);
+pub struct Space<'a>(MutexGuard<'a, Option<AddressSpace>>);
 
 impl Deref for Space<'_> {
     type Target = AddressSpace;
@@ -193,7 +195,7 @@ impl Process {
                 name: owned,
                 identity,
                 root: space.root(),
-                space: SpinLock::new(Some(space)),
+                space: Mutex::new(Some(space)),
                 handles: IrqSpinLock::new(handles),
                 thread: AtomicU64::new(0),
                 start: IrqSpinLock::new(Start::Prepared),
@@ -225,6 +227,17 @@ impl Process {
     pub fn with_space<R>(&self, f: impl FnOnce(&AddressSpace) -> R) -> Option<R> {
         assert_interrupts_on();
         self.space.lock().as_ref().map(f)
+    }
+
+    /// Closes `h` in the process's table (`handle_close`); `BadHandle` if it names nothing.
+    /// Wakes the threads waiting on its object: a wait through `h` ends with `BadHandle` (see
+    /// `wait::wait_handle`), and a wait-set entry added through it is dropped. The object is
+    /// dropped last, with no lock held: it may be its last reference.
+    pub fn close_handle(&self, h: Handle) -> Result<(), Error> {
+        let (object, _) = self.handles.lock().remove(h)?;
+        wait::wake_waiters_of(&object);
+        drop(object);
+        Ok(())
     }
 
     /// Its thread (0 before it has one).
@@ -289,6 +302,7 @@ impl Process {
 
     /// Releases what the process holds while it runs (see the module docs); the second call
     /// finds nothing left. Every object is dropped after the lock that held it is released.
+    /// Interrupts are on (from `ended`, and asserted by `drop`).
     fn release(&self) {
         let live = self.live.lock().take();
         if live.is_some() {
@@ -296,8 +310,6 @@ impl Process {
         }
         let handles = core::mem::replace(&mut *self.handles.lock(), HandleTable::new(&self.job));
         drop(handles);
-        // From `ended`, interrupts are on; from `drop`, they may be off, but then no other
-        // reference to the process is left, so nobody can hold this lock.
         let space = self.space.lock().take();
         drop(space);
         drop(live);
@@ -316,7 +328,15 @@ fn assert_interrupts_on() {
 
 impl Drop for Process {
     /// A process that never ran (dropped before its thread started) still holds everything.
+    /// Its teardown frees memory and shoots down TLB entries (`tlb`), so it runs with
+    /// interrupts on, never under a spinning lock: whoever might drop the last reference to a
+    /// process under one moves it out and drops it after unlocking. Asserted (a real `assert!`:
+    /// the kernel is built without debug assertions, and the check is one `pushf`).
     fn drop(&mut self) {
+        assert!(
+            interrupts::are_enabled(),
+            "process: torn down with interrupts off"
+        );
         self.release();
     }
 }
@@ -519,6 +539,7 @@ pub fn run_program(job: &Arc<Job>, elf: &[u8], name: &str) -> ExitStatus {
 mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
+    use core::sync::atomic::AtomicBool;
 
     use sumi_abi::{JobLimits, KILL_BY_MANAGE, SIG_PEER_CLOSED, SIG_READABLE};
 
@@ -787,6 +808,90 @@ mod tests {
         drop(ours);
         assert_eq!(Job::root().usage(), root);
         assert_eq!(pmm::free_frames(), frames);
+    });
+
+    /// The process whose address-space lock [`space_holder`] and [`space_taker`] take.
+    static SPACE_OF: IrqSpinLock<Option<Arc<Process>>> = IrqSpinLock::new(None);
+    /// Set by the holder once it holds the lock; it lets go once `RELEASE` is set.
+    static HOLDING: AtomicBool = AtomicBool::new(false);
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    /// Set by the taker once it has the lock.
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+
+    /// Thread A: holds the address-space lock, blocking 20 ms at a time (with a deadline),
+    /// until told to let go (at most 5 s).
+    fn space_holder() {
+        let p = SPACE_OF.lock().clone().expect("a process");
+        let space = p.space();
+        HOLDING.store(true, Ordering::SeqCst);
+        let start = time::nanos_since_boot();
+        while !RELEASE.load(Ordering::SeqCst)
+            && time::nanos_since_boot().saturating_sub(start) < 5_000_000_000
+        {
+            sched::sleep(20_000_000);
+        }
+        drop(space);
+        drop(p);
+    }
+
+    /// Thread B: takes the address-space lock A holds.
+    fn space_taker() {
+        let p = SPACE_OF.lock().clone().expect("a process");
+        let space = p.space();
+        TAKEN.store(true, Ordering::SeqCst);
+        drop(space);
+        drop(p);
+    }
+
+    /// A process of `job` with no thread.
+    fn bare_process(job: &Arc<Job>) -> Arc<Process> {
+        let space = AddressSpace::new_user(job).expect("a PML4 frame");
+        let slot = Process::reserve(job).expect("room for a process");
+        Process::new(slot, "bare", Identity::ROOT, space, HandleTable::new(job))
+            .expect("room for a process")
+    }
+
+    ktest!(space_mutex_sleeps, {
+        let job = child_job(JobLimits::UNLIMITED);
+        let p = bare_process(&job);
+        for flag in [&HOLDING, &RELEASE, &TAKEN] {
+            flag.store(false, Ordering::SeqCst);
+        }
+        *SPACE_OF.lock() = Some(p.clone());
+        let a = sched::spawn_kernel(space_holder, "space-a").expect("a thread");
+        wait_until("A holds the lock", || HOLDING.load(Ordering::SeqCst));
+        let b = sched::spawn_kernel(space_taker, "space-b").expect("a thread");
+        // Sampled from this (third) thread while A holds the lock: B sleeps for it.
+        let start = time::nanos_since_boot();
+        let mut blocked = false;
+        while time::nanos_since_boot().saturating_sub(start) < 2_000_000_000 {
+            if sched::thread_state(b) == Some(ThreadState::Blocked) {
+                blocked = true;
+                break;
+            }
+            sched::sleep(1_000_000);
+        }
+        // And stays asleep: nothing wakes it while A holds the lock.
+        let mut samples = [None; 5];
+        for s in &mut samples {
+            sched::sleep(1_000_000);
+            *s = sched::thread_state(b);
+        }
+        let taken_early = TAKEN.load(Ordering::SeqCst);
+        RELEASE.store(true, Ordering::SeqCst);
+        assert_eq!(sched::join(a), Exited(0));
+        assert_eq!(sched::join(b), Exited(0));
+        let p_held = SPACE_OF.lock().take();
+        drop(p_held);
+        assert!(blocked, "B never blocked waiting for the lock");
+        assert!(
+            samples.iter().all(|&s| s == Some(ThreadState::Blocked)),
+            "B woke while A held the lock: {samples:?}"
+        );
+        assert!(!taken_early, "B took the lock while A held it");
+        assert!(TAKEN.load(Ordering::SeqCst), "B took the lock after A");
+        drop(p);
+        assert_eq!(job.usage(), JobLimits::default());
     });
 
     ktest!(spawn_fails_without_a_process_slot, {

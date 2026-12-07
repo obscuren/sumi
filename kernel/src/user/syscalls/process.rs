@@ -15,6 +15,7 @@ use crate::object::Object;
 use crate::object::handle::HandleTable;
 use crate::object::job::{Charge, ChargeKind, Job};
 use crate::object::memory::MemoryObject;
+use crate::object::wait;
 use crate::sched::{self, ExitStatus};
 use crate::user::identity::Identity;
 use crate::user::process::{self, Process, names_match};
@@ -134,9 +135,13 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
         *slot = Some(table.remove(h).expect("checked above, under the same lock"));
     }
     drop(table);
+    // The handles left the table: a wait through one of them ends (`BadHandle`).
+    for (object, _) in moved.iter().flatten() {
+        wait::wake_waiters_of(object);
+    }
     let (pid, _) = prepared.start(moved.into_iter().flatten());
-    // `out` was checked writable above, and only this thread changes this address space, so
-    // this does not fail.
+    // `out` was checked writable above, and only the process's own threads (one, for now)
+    // change this address space (see `usercopy`), so this does not fail.
     copy_to_user(out, &handle.0.to_ne_bytes())?;
     Ok(pid)
 }

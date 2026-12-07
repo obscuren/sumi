@@ -40,15 +40,14 @@
 //! - it serves the shootdowns aimed at its own core while it waits. Two cores shooting down to
 //!   each other at once each acknowledge the other's request in their handler.
 //!
-//! **The non-IRQ `SpinLock`.** The one in the kernel is a process's address-space lock, which
-//! `vmo_unmap` holds while `AddressSpace::unmap_object` shoots down (the address space must not
-//! change between the unmap and its shootdown). That is safe for the same reason: it is never
-//! taken, or spun for, with interrupts off (`Process::space` and `Process::with_space` assert
-//! it), so a core spinning for it still takes the shootdown IPI and acknowledges; the holder's
-//! wait ends, and it releases the lock. Holding it only delays the threads that want it, as any
-//! long work under it does. No count of held `SpinLock`s is kept to assert it away: a holder may
-//! be preempted and resumed on another core, so a per-core count would be wrong, and the lock
-//! becomes a sleeping lock (task 6) anyway.
+//! **Waiting under a sleeping lock.** A shootdown is waited for with interrupts on and no
+//! spinning lock held: no `IrqSpinLock` (asserted, through the interrupt flag) and no other
+//! spin lock (the kernel has none). It may be waited for under a sleeping lock
+//! (`sync::Mutex`): `vmo_unmap` holds the process's address-space lock while
+//! `AddressSpace::unmap_object` shoots down, since the address space must not change between
+//! the unmap and its shootdown. That cannot hold anyone up past the wait: a thread that wants
+//! the lock meanwhile blocks (it does not spin), so its core runs something else and takes the
+//! shootdown IPI as any core does; the wait ends, and the holder releases the lock.
 
 use core::ops::Range;
 use core::ptr;

@@ -88,10 +88,13 @@
 //!
 //! [`kill_thread`] marks a user thread killed and wakes it if it is blocked in [`block_on`],
 //! which never blocks a killed thread (it returns [`Wake::Killed`], and the system call
-//! returns). The thread ends with `Killed { vector: KILL_BY_MANAGE }` at its next kernel exit
-//! or entry ([`exit_if_killed`]): returning from a system call, or a timer interrupt in ring 3,
-//! so within one tick even if it never makes a system call. It never ends from inside a
-//! system call body, where references it holds on its stack would never be dropped.
+//! returns). The one wait a kill does not end is [`block_on_unkillable`], a kernel
+//! `sync::Mutex` waiting for its turn: the kill only wakes it, it blocks again, and the system
+//! call returns once it has had the lock. The thread ends with
+//! `Killed { vector: KILL_BY_MANAGE }` at its next kernel exit or entry ([`exit_if_killed`]):
+//! returning from a system call, or a timer interrupt in ring 3, so within one tick even if it
+//! never makes a system call. It never ends from inside a system call body, where references
+//! it holds on its stack would never be dropped.
 //!
 //! # Waiting
 //!
@@ -101,7 +104,12 @@
 //! the threads on a list through [`wake_waiter`]. A thread that blocks with a deadline also
 //! goes into its core's timer queue ([`timer`]), whose head [`tick`] checks; a thread woken
 //! before its deadline takes itself out of that queue again. A thread that exits while linked
-//! into lists is unlinked in [`end`], before its stack can be freed.
+//! into lists is unlinked in [`end`], before its stack can be freed. The waiter and the waker
+//! may be on different cores; a woken thread is queued on the waker's core.
+//!
+//! The kernel's sleeping lock (`sync::Mutex`, the address-space lock) blocks through
+//! [`block_on_unkillable`]; every lock here spins (with interrupts off) and is held only for a
+//! few steps.
 //!
 //! # Locks
 //!
@@ -653,6 +661,25 @@ pub fn block_on<R>(
     deadline: Option<u64>,
     ready: impl FnOnce() -> Option<R>,
 ) -> Wake<R> {
+    wait_on(lists, deadline, true, ready)
+}
+
+/// [`block_on`] without a deadline, for a wait that is bounded by other means and that its
+/// caller cannot give up (a kernel `sync::Mutex`): a killed thread blocks like any other, and a
+/// kill only wakes it, like a wakeup through a list ([`Wake::Woken`]). Never returns
+/// [`Wake::Killed`] or [`Wake::TimedOut`]. The thread ends at its next system call return, as
+/// for any kill.
+pub fn block_on_unkillable<R>(lists: &[&WaiterList], ready: impl FnOnce() -> Option<R>) -> Wake<R> {
+    wait_on(lists, None, false, ready)
+}
+
+/// [`block_on`], which a kill ends only if `killable`.
+fn wait_on<R>(
+    lists: &[&WaiterList],
+    deadline: Option<u64>,
+    killable: bool,
+    ready: impl FnOnce() -> Option<R>,
+) -> Wake<R> {
     // Held across the switch: the thread resumes with interrupts off, wherever it resumes.
     let _irq = IrqOff::new();
     if deadline.is_some_and(|d| time::nanos_since_boot() >= d) {
@@ -676,7 +703,7 @@ pub fn block_on<R>(
             linked: Some(linked),
             ..WaitState::default()
         };
-        s.kill
+        killable && s.kill
     };
     let woke = if killed {
         Wake::Killed

@@ -51,11 +51,23 @@
 //!
 //! Handle table, then [`OWNER_LOCK`], then channel cores, then waiter lists (see `wait`), then
 //! the heap. `OWNER_LOCK` serialises every change that puts an end in flight or takes it out
-//! into a table (writes, reads, bootstrap sends), so the cycle check sees a stable chain; the
-//! walk takes one core lock at a time. Several core locks are only ever held together under
-//! `OWNER_LOCK`; closing an end takes its own core lock alone, so core locks cannot deadlock.
-//! All of these turn interrupts off, so no address-space lock is taken under any of them (see
-//! the `space` field of `Process`).
+//! into a table (writes and reads of messages that carry channel ends, bootstrap sends), so the
+//! cycle check sees a stable chain; the walk takes one core lock at a time. A message that
+//! carries no channel end changes no chain, so its write and read take only the channel's own
+//! core lock, and channels used on different cores at once do not contend for a global lock.
+//! A read looks at the head of its queue first, and only if that message carries ends does it
+//! release the core lock, take `OWNER_LOCK` and look again. Several core locks are only ever
+//! held together under `OWNER_LOCK`; closing an end takes its own core lock alone, so core
+//! locks cannot deadlock. All of these turn interrupts off, so no address-space lock is taken
+//! under any of them (see the `space` field of `Process`).
+//!
+//! Any thread may write, read or close any end it holds, on any core, at the same time as the
+//! threads at the other end. So nothing here drops the last reference to an end, or to a
+//! channel's shared state, under a spinning lock (the handle table, `OWNER_LOCK`, a core lock):
+//! the ends a write inspects are clones of what the caller's locked table holds, and the
+//! shared states the cycle walk upgrades (each may become the last reference, if its ends
+//! close on another core meanwhile) are kept in an [`OwnerChain`] that the caller drops after
+//! unlocking. An end's teardown asserts that interrupts are on.
 
 use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
@@ -66,12 +78,13 @@ use sumi_abi::{
     CHANNEL_QUEUE_MAX, Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, SIG_PEER_CLOSED,
     SIG_READABLE, SIG_WRITABLE, SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, Stamp, rights,
 };
+use x86_64::instructions::interrupts;
 
 use super::Object;
 use super::handle::HandleTable;
 use super::job::{Charge, ChargeKind, Job, entry_bytes};
 use super::wait::WaiterList;
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinGuard, IrqSpinLock};
 
 /// The rights each end of a new channel gets. Never `DUPLICATE`: an end has one holder.
 pub const END_RIGHTS: u32 = rights::READ | rights::WRITE | rights::WAIT | rights::TRANSFER;
@@ -83,6 +96,17 @@ pub const MAX_OWNER_DEPTH: usize = 64;
 /// check sees a stable chain of owners (see the module docs). Named for what it guards, not to
 /// be confused with the `TRANSFER` right.
 static OWNER_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
+
+/// How many times [`OWNER_LOCK`] has been taken (ktest builds).
+#[cfg(feature = "ktest")]
+static OWNER_LOCKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Takes [`OWNER_LOCK`] (and counts it, in ktest builds).
+fn lock_owners() -> IrqSpinGuard<'static, ()> {
+    #[cfg(feature = "ktest")]
+    OWNER_LOCKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    OWNER_LOCK.lock()
+}
 
 /// What the shared state of a channel costs: the `Core` in its `Arc`.
 const CORE_BYTES: u64 = (size_of::<Core>() + 2 * size_of::<usize>()) as u64;
@@ -186,6 +210,13 @@ impl Message {
         &mut self.bytes
     }
 
+    /// Whether it carries a channel end.
+    fn carries_ends(&self) -> bool {
+        self.handles
+            .iter()
+            .any(|(object, _)| matches!(object, Object::Channel(_)))
+    }
+
     fn info(&self) -> MsgInfo {
         MsgInfo {
             stamp: self.stamp,
@@ -264,25 +295,44 @@ impl End {
         }
     }
 
-    /// Queues `message` in the peer's inbound queue, moving the `handles` from `table` (the
-    /// writer's, locked by the caller) into it. All or nothing: on any error nothing is
-    /// queued, every handle stays in `table` and the message is dropped (releasing its charge).
-    ///
-    /// Errors: `Invalid` for more handles than the message has room for, a handle listed
-    /// twice, a handle naming this end, or an end that would come to own itself (see the
-    /// module docs); `BadHandle` or `AccessDenied` (no `TRANSFER`) for a listed handle;
-    /// `PeerClosed`; `ShouldWait` if the peer's queue is full.
+    /// [`End::write_keeping`] for a table no other thread can reach (one that is not behind a
+    /// lock): what the cycle check kept is dropped here.
     pub fn write(
         &self,
         message: Message,
         table: &mut HandleTable,
         handles: &[Handle],
     ) -> Result<(), Error> {
+        let mut chain = OwnerChain::new();
+        self.write_keeping(message, table, handles, &mut chain)
+    }
+
+    /// Queues `message` in the peer's inbound queue, moving the `handles` from `table` (the
+    /// writer's, locked by the caller) into it. All or nothing: on any error nothing is
+    /// queued, every handle stays in `table` and the message is dropped (releasing its charge).
+    /// Takes [`OWNER_LOCK`] only if a listed handle names a channel end. The channel states
+    /// the cycle check walked go into `chain`, which the caller drops after it has released
+    /// the table's lock (see the module docs).
+    ///
+    /// Errors: `Invalid` for more handles than the message has room for, a handle listed
+    /// twice, a handle naming this end, or an end that would come to own itself (see the
+    /// module docs); `BadHandle` or `AccessDenied` (no `TRANSFER`) for a listed handle;
+    /// `PeerClosed`; `ShouldWait` if the peer's queue is full.
+    pub fn write_keeping(
+        &self,
+        message: Message,
+        table: &mut HandleTable,
+        handles: &[Handle],
+        chain: &mut OwnerChain,
+    ) -> Result<(), Error> {
         if handles.len() > message.room {
             return Err(Error::Invalid);
         }
         let peer = self.peer();
-        let _owners = OWNER_LOCK.lock();
+        // `table` is locked by the caller, so what its handles name cannot change from here on.
+        let moves_ends = handles.iter().any(|&h| table.names_channel(h));
+        let _owners = moves_ends.then(lock_owners);
+        let mut walked = false;
         for (i, &h) in handles.iter().enumerate() {
             // A clone; the table keeps the object, so dropping it here tears nothing down.
             let (object, _) = table.get(h, rights::TRANSFER)?;
@@ -293,7 +343,14 @@ impl End {
                 if core::ptr::eq(&**end, self) {
                     return Err(Error::Invalid);
                 }
-                check_no_cycle(&self.core, peer, end)?;
+                // The chain above the receiving queue is the same for every end: walk it once.
+                if !walked {
+                    owner_chain(&self.core, peer, chain)?;
+                    walked = true;
+                }
+                if chain.holds(end) {
+                    return Err(Error::Invalid);
+                }
             }
         }
         // The queue entry is allocated before the channel lock is taken.
@@ -340,8 +397,21 @@ impl End {
         handles_cap: usize,
         check: impl FnOnce(&MsgInfo) -> Result<(), Error>,
     ) -> Result<Received, (Error, Option<MsgInfo>)> {
-        let _owners = OWNER_LOCK.lock();
-        let mut state = self.core.state.lock();
+        // [`OWNER_LOCK`] only if the message at the head carries channel ends. It comes before
+        // core locks, so: look; if it is needed, let go, take it and look again (the head may
+        // have changed meanwhile). At most twice round.
+        let mut owners = None;
+        let mut state = loop {
+            let state = self.core.state.lock();
+            let carries_ends = state.queues[self.side]
+                .front()
+                .is_some_and(Message::carries_ends);
+            if owners.is_some() || !carries_ends {
+                break state;
+            }
+            drop(state);
+            owners = Some(lock_owners());
+        };
         let peer = self.peer();
         let Some(message) = state.queues[self.side].front() else {
             let empty = if state.open[peer] {
@@ -379,13 +449,15 @@ impl End {
             // The peer is writable again.
             self.core.waiters[peer].wake_all();
         }
-        // `table` holds clones of every handle now, so these drops tear nothing down. The
-        // channel ends among them are no longer in flight.
+        // `table` (locked by the caller) holds clones of every handle now, so these drops tear
+        // nothing down. The channel ends among them are no longer in flight; `owners` is held
+        // if there are any.
         for (object, _) in message.handles.drain(..) {
             if let Object::Channel(end) = object {
                 end.core.state.lock().owners[end.side] = None;
             }
         }
+        drop(owners);
         Ok(Received {
             info,
             message,
@@ -412,7 +484,15 @@ impl End {
 }
 
 impl Drop for End {
+    /// Closing an end tears down what is queued for it, other processes' ends and memory
+    /// objects included, whose teardown needs interrupts on; so an end is never closed under a
+    /// spinning lock. Asserted (a real `assert!`: the kernel is built without debug
+    /// assertions).
     fn drop(&mut self) {
+        assert!(
+            interrupts::are_enabled(),
+            "channel: end closed with interrupts off"
+        );
         teardown(self.close());
     }
 }
@@ -469,7 +549,7 @@ impl Bootstrap {
     pub fn send(mut self, handles: impl IntoIterator<Item = (Object, u32)>) {
         let reader = &self.reader;
         {
-            let _owners = OWNER_LOCK.lock();
+            let _owners = lock_owners();
             let message = self.entry.front_mut().expect("the entry holds the message");
             for (object, rights) in handles {
                 assert!(
@@ -527,24 +607,64 @@ impl EndWatch {
     }
 }
 
-/// `Invalid` if putting `moving` into inbound queue `side` of `core` would make it own itself:
-/// that queue's end is `moving`, or is in flight (transitively) inside `moving`'s own queue.
-/// Walks at most [`MAX_OWNER_DEPTH`] owners; a longer chain is `Invalid` too. Call under
-/// [`OWNER_LOCK`], with no core lock held.
-fn check_no_cycle(core: &Arc<Core>, side: usize, moving: &End) -> Result<(), Error> {
-    let mut at = (core.clone(), side);
-    for _ in 0..=MAX_OWNER_DEPTH {
-        if Arc::ptr_eq(&at.0, &moving.core) && at.1 == moving.side {
-            return Err(Error::Invalid);
-        }
-        let owner = at.0.state.lock().owners[at.1].clone();
-        // An owner that is gone is being torn down, and its queue with it: the chain ends.
-        match owner.and_then(|(core, side)| Some((core.upgrade()?, side))) {
-            Some(next) => at = next,
-            None => return Ok(()),
+/// The inbound queues a write's cycle check walked (see [`owner_chain`]): it holds their
+/// channels' shared states, one of which may turn out to be the last reference to its state
+/// (its ends closing on another core meanwhile). Dropped by the writer once it holds no
+/// spinning lock (see [`End::write_keeping`]).
+pub struct OwnerChain {
+    /// The queues, from the receiving one up; `None` past the end of the chain.
+    links: [Option<(Arc<Core>, usize)>; MAX_OWNER_DEPTH + 1],
+    /// The owner past [`MAX_OWNER_DEPTH`], if the chain is that long (kept, not dropped, too).
+    beyond: Option<(Arc<Core>, usize)>,
+}
+
+impl OwnerChain {
+    pub const fn new() -> OwnerChain {
+        OwnerChain {
+            links: [const { None }; MAX_OWNER_DEPTH + 1],
+            beyond: None,
         }
     }
-    Err(Error::Invalid)
+
+    /// Whether `end`'s inbound queue is on the chain: putting `end` into the first queue would
+    /// make it own itself.
+    fn holds(&self, end: &End) -> bool {
+        self.links
+            .iter()
+            .flatten()
+            .any(|(core, side)| Arc::ptr_eq(core, &end.core) && *side == end.side)
+    }
+}
+
+impl Default for OwnerChain {
+    fn default() -> OwnerChain {
+        OwnerChain::new()
+    }
+}
+
+/// Fills `chain` with inbound queue `side` of `core` and the chain of its owners: the queue
+/// that queue's end is in flight in, the queue that one's end is in flight in, and so on. An
+/// end put into the first queue would own itself if its own queue is on the chain. Walks at
+/// most [`MAX_OWNER_DEPTH`] owners; a longer chain is `Invalid`. Call under [`OWNER_LOCK`],
+/// with no core lock held; every shared state it upgrades stays in `chain`.
+fn owner_chain(core: &Arc<Core>, side: usize, chain: &mut OwnerChain) -> Result<(), Error> {
+    let mut next = Some((core.clone(), side));
+    for link in &mut chain.links {
+        let Some(at) = next.take() else {
+            return Ok(());
+        };
+        let owner = at.0.state.lock().owners[at.1].clone();
+        // An owner that is gone is being torn down, and its queue with it: the chain ends.
+        next = owner.and_then(|(core, side)| Some((core.upgrade()?, side)));
+        *link = Some(at);
+    }
+    match next {
+        None => Ok(()),
+        Some(beyond) => {
+            chain.beyond = Some(beyond);
+            Err(Error::Invalid)
+        }
+    }
 }
 
 /// Frees `pending` and everything queued behind the channel ends in it, iteratively: an end
@@ -898,6 +1018,30 @@ mod tests {
         let Err((Error::ShouldWait, None)) = b.read(&mut t, 10, 1, |_| Ok(())) else {
             panic!("read from an empty queue");
         };
+    });
+
+    ktest!(owner_lock_only_with_ends, {
+        use core::sync::atomic::Ordering;
+        let job = job();
+        let mut t = warm_table(&job);
+        let (ha, hb) = channel(&job, &mut t);
+        let (a, b) = (end(&t, ha), end(&t, hb));
+        let log = t.insert(Object::DebugLog, LOG).unwrap();
+        let before = OWNER_LOCKS.load(Ordering::SeqCst);
+        // Plain messages, and messages carrying no channel end, move no end: no owner lock.
+        for _ in 0..100 {
+            a.write(message(&job, b"plain", 0), &mut t, &[]).unwrap();
+            assert_eq!(read_all(&b, &mut t).unwrap().bytes(), b"plain");
+        }
+        a.write(message(&job, b"log", 1), &mut t, &[log]).unwrap();
+        assert_eq!(read_all(&b, &mut t).unwrap().info.handles, 1);
+        assert_eq!(OWNER_LOCKS.load(Ordering::SeqCst) - before, 0);
+        // A message carrying an end takes it, on the write and on the read.
+        let (hc, _hd) = channel(&job, &mut t);
+        a.write(message(&job, b"", 1), &mut t, &[hc]).unwrap();
+        let got = read_all(&b, &mut t).unwrap();
+        assert_eq!(got.info.handles, 1);
+        assert!(OWNER_LOCKS.load(Ordering::SeqCst) - before >= 2);
     });
 
     ktest!(message_is_charged_until_read, {

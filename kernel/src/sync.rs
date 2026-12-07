@@ -1,10 +1,15 @@
-//! Interrupt-safe spin lock and the interrupt save/restore guard it is built on; and a plain
-//! spin lock, for data no interrupt path touches that is held for long work.
+//! Interrupt-safe spin lock and the interrupt save/restore guard it is built on; and a
+//! sleeping lock ([`Mutex`]), for data no interrupt path touches that is held for long work.
 
+use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use x86_64::instructions::interrupts;
+
+use crate::object::wait::WaiterList;
+use crate::sched::{self, Wake};
 
 /// Disables interrupts until dropped, then restores the state they were in before.
 ///
@@ -94,31 +99,137 @@ impl<T> DerefMut for IrqSpinGuard<'_, T> {
     }
 }
 
-/// A spin lock that leaves interrupts as they are: its holder can be interrupted, and
-/// preempted, while it holds it. For data that is held for work too long to do with
-/// interrupts off (such as work linear in a size a user chose), and that **no interrupt path
-/// ever takes**: an interrupt handler that took it on the CPU holding it would spin forever.
-/// A thread that finds it held spins until the holder has run again (the timer preempts the
-/// spinner), so it suits data that one thread uses almost always alone.
+/// A sleeping lock: a thread that finds it held blocks (`sched::block_on_unkillable`) until
+/// it is its turn, instead of spinning. For data held for long work, or across a wait, that
+/// no interrupt path touches: the address-space lock (the `space` field of `Process`).
 ///
-/// Never take it with interrupts off (under an [`IrqSpinLock`], say) if its holder can be
-/// preempted while holding it, which is the point of this lock: on one CPU the spinner would
-/// never be preempted, and the holder would never run again to release it. The address-space
-/// lock states this as its rule (the `space` field of `Process`).
-pub struct SpinLock<T> {
-    inner: spin::Mutex<T>,
+/// **Why it sleeps.** Its holder runs with interrupts on and can be preempted, or block,
+/// while it holds it. Under strict priorities a thread that spun for it on the holder's core
+/// would never let a lower-priority holder run again; and a core spinning for it would sit
+/// out a whole wait of the holder's (a TLB shootdown, say). A sleeping waiter gives its core
+/// to whoever can run.
+///
+/// **FIFO hand-off.** Each [`lock`](Mutex::lock) takes a ticket; the lock serves tickets in
+/// order. Unlocking serves the next ticket and wakes the waiters: ownership passes at once to
+/// the oldest waiter, before it has even run again, so a thread that comes along meanwhile
+/// (on another core, say) takes a later ticket and cannot barge in ahead of it. Every waiter
+/// wakes and checks its ticket; only the one served goes on, the others block again. (A
+/// handful of waiters at most, in practice: the threads of one process and the processes
+/// reading its memory.)
+///
+/// **No lost wakeup.** A waiter links into the lock's waiter list *before* it checks whether
+/// its ticket is served, and blocks only if it is not (see `object::wait`). Unlocking serves
+/// the next ticket *before* it wakes the list. The list's lock orders the two: either the
+/// wake takes it after the waiter linked, and finds the waiter, or before, and then the
+/// waiter's check comes after the new ticket was served, and sees it. It does not matter which
+/// cores they run on.
+///
+/// **A killed waiter keeps its place.** [`lock`](Mutex::lock) cannot fail: its callers have
+/// nowhere to report a lock they did not get. So a kill does not end the wait: it wakes the
+/// waiter, which finds its ticket not yet served and blocks again (it does not spin). Every
+/// holder lets go within its system call, so the killed waiter then gets the lock, finishes
+/// its system call body and ends at its return (`sched::exit_if_killed`). No ticket is ever
+/// abandoned, and no hand-off lost.
+///
+/// Rules: never take it with interrupts off (asserted: a holder may block, and a waiter
+/// blocks), and so never under an [`IrqSpinLock`]. An [`IrqSpinLock`] may be taken while it
+/// is held. It is not reentrant: a thread that takes it twice waits for itself forever.
+pub struct Mutex<T> {
+    /// The next ticket to hand out.
+    next: AtomicU64,
+    /// The ticket that holds the lock (or may take it, if nobody holds that ticket yet).
+    serving: AtomicU64,
+    /// The threads waiting for their ticket.
+    waiters: WaiterList,
+    value: UnsafeCell<T>,
 }
 
-impl<T> SpinLock<T> {
+// SAFETY: the value is reached only through a `MutexGuard`, and the tickets give one guard at
+// a time (on whichever core); the Release/Acquire pair on `serving` orders one holder's
+// accesses before the next holder's. `T: Send` because the value moves between the threads
+// that hold the lock in turn.
+unsafe impl<T: Send> Sync for Mutex<T> {}
+// SAFETY: as for `Sync`; the lock itself is plain atomics and a waiter list.
+unsafe impl<T: Send> Send for Mutex<T> {}
+
+/// Holds a [`Mutex`]; unlocks it when dropped. Not `Send`: the thread that locked it unlocks
+/// it.
+pub struct MutexGuard<'a, T> {
+    mutex: &'a Mutex<T>,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            inner: spin::Mutex::new(value),
+            next: AtomicU64::new(0),
+            serving: AtomicU64::new(0),
+            waiters: WaiterList::new(),
+            value: UnsafeCell::new(value),
         }
     }
 
-    /// Spins until the lock is free and takes it; interrupts stay as they were.
-    pub fn lock(&self) -> spin::MutexGuard<'_, T> {
-        self.inner.lock()
+    /// Takes the lock, blocking while other threads hold it or have waited for it longer (see
+    /// the type's docs). Panics if interrupts are off.
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        assert!(
+            interrupts::are_enabled(),
+            "sync: Mutex locked with interrupts off"
+        );
+        // Relaxed: only the ticket's uniqueness matters here; what the holder wrote is
+        // ordered by `serving` (below).
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        // Acquire, paired with the Release in `unlock`: the previous holder's writes are
+        // visible once its unlock is seen.
+        let mine = || (self.serving.load(Ordering::Acquire) == ticket).then_some(());
+        if mine().is_none() {
+            #[cfg(feature = "ktest")]
+            MUTEX_WAITS.fetch_add(1, Ordering::Relaxed);
+            // Woken by `unlock` (every waiter, which checks its ticket again), or by a kill
+            // (see the type's docs). Never `TimedOut` or `Killed`.
+            while !matches!(
+                sched::block_on_unkillable(&[&self.waiters], mine),
+                Wake::Ready(())
+            ) {}
+        }
+        MutexGuard {
+            mutex: self,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Serves the next ticket, then wakes the waiters (see the type's docs).
+    fn unlock(&self) {
+        // Release, paired with the Acquire in `lock`: this holder's writes are visible to the
+        // next. Before the wake: the waiter whose ticket this serves either sees it in its
+        // check or is linked by the time the wake walks the list.
+        self.serving.fetch_add(1, Ordering::Release);
+        self.waiters.wake_all();
+    }
+}
+
+/// Times [`Mutex::lock`] found the lock taken and waited (ktest builds).
+#[cfg(feature = "ktest")]
+pub static MUTEX_WAITS: AtomicU64 = AtomicU64::new(0);
+
+impl<T> Deref for MutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: this guard's ticket holds the lock, so no other guard exists.
+        unsafe { &*self.mutex.value.get() }
+    }
+}
+
+impl<T> DerefMut for MutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: as in `deref`, and `&mut self` makes this the only use of the guard.
+        unsafe { &mut *self.mutex.value.get() }
+    }
+}
+
+impl<T> Drop for MutexGuard<'_, T> {
+    fn drop(&mut self) {
+        self.mutex.unlock();
     }
 }
 
@@ -126,6 +237,120 @@ impl<T> SpinLock<T> {
 mod tests {
     use super::*;
     use crate::ktest::ktest;
+    use crate::sched::{ExitStatus, ThreadId, ThreadState};
+    use crate::time;
+
+    /// The order in which the waiters of `mutex_hands_off_in_order` got the lock.
+    static ORDER: Mutex<alloc::vec::Vec<u8>> = Mutex::new(alloc::vec::Vec::new());
+
+    /// Takes [`ORDER`] and records `who`.
+    fn take_and_record(who: u8) {
+        ORDER.lock().push(who);
+    }
+
+    /// Sleeps until thread `id` is blocked (at most 5 s); whether it is.
+    fn until_blocked(id: ThreadId) -> bool {
+        let start = time::nanos_since_boot();
+        while time::nanos_since_boot().saturating_sub(start) < 5_000_000_000 {
+            if sched::thread_state(id) == Some(ThreadState::Blocked) {
+                return true;
+            }
+            sched::sleep(1_000_000);
+        }
+        false
+    }
+
+    /// Sleeps until thread `id` has exited (at most `ns`), then joins it.
+    fn join_within(id: ThreadId, ns: u64) -> ExitStatus {
+        let start = time::nanos_since_boot();
+        while !matches!(sched::thread_state(id), Some(ThreadState::Exited(_))) {
+            assert!(
+                time::nanos_since_boot().saturating_sub(start) < ns,
+                "thread {id} did not exit in time"
+            );
+            sched::sleep(1_000_000);
+        }
+        sched::join(id)
+    }
+
+    ktest!(mutex_hands_off_in_order, {
+        let held = {
+            let mut order = ORDER.lock();
+            order.clear();
+            order.reserve(3);
+            order
+        };
+        // Three waiters queue up behind this thread, in this order.
+        let entries: [fn(); 3] = [
+            || take_and_record(b'1'),
+            || take_and_record(b'2'),
+            || take_and_record(b'3'),
+        ];
+        let ids = entries.map(|entry| {
+            let id = sched::spawn_kernel(entry, "mutex-waiter").expect("a thread");
+            assert!(until_blocked(id), "a waiter did not block");
+            id
+        });
+        // A kill wakes the second, which keeps its place and blocks again (it does not spin).
+        sched::kill_thread(ids[1]);
+        assert!(
+            until_blocked(ids[1]),
+            "the killed waiter did not block again"
+        );
+        drop(held);
+        for id in ids {
+            assert_eq!(join_within(id, 5_000_000_000), ExitStatus::Exited(0));
+        }
+        assert_eq!(ORDER.lock().as_slice(), b"123");
+    });
+
+    /// What the threads of `mutex_across_cores` count, under the lock.
+    static COUNTED: Mutex<u64> = Mutex::new(0);
+    const INCREMENTS: u64 = 500;
+
+    /// Adds [`INCREMENTS`] to [`COUNTED`], one at a time, each a read, a pause and a write.
+    fn count() {
+        for _ in 0..INCREMENTS {
+            let mut n = COUNTED.lock();
+            let seen = *n;
+            for _ in 0..100 {
+                core::hint::spin_loop();
+            }
+            *n = seen + 1;
+        }
+    }
+
+    fn spawn_counter(_: usize) -> usize {
+        sched::spawn_kernel(count, "mutex-counter").expect("a thread") as usize
+    }
+
+    ktest!(mutex_across_cores, {
+        use crate::arch::x86_64::{percpu, smp};
+
+        let cores = smp::cores();
+        assert!(cores >= 2, "needs two cores");
+        *COUNTED.lock() = 0;
+        let waits = MUTEX_WAITS.load(Ordering::Relaxed);
+        let me = interrupts::without_interrupts(percpu::index);
+        // One counter queued on, and run by, every core.
+        let ids: alloc::vec::Vec<ThreadId> = (0..cores)
+            .map(|c| {
+                if c == me {
+                    spawn_counter(0) as ThreadId
+                } else {
+                    smp::call_on(c, spawn_counter, 0) as ThreadId
+                }
+            })
+            .collect();
+        for id in ids {
+            assert_eq!(join_within(id, 60_000_000_000), ExitStatus::Exited(0));
+        }
+        assert_eq!(*COUNTED.lock(), u64::from(cores) * INCREMENTS);
+        assert!(
+            MUTEX_WAITS.load(Ordering::Relaxed) > waits,
+            "the counters never contended"
+        );
+    });
 
     ktest!(irq_lock_restores_state, {
         use x86_64::instructions::interrupts;
@@ -141,21 +366,6 @@ mod tests {
         }
         assert_eq!(interrupts::are_enabled(), before);
         assert_eq!(*lock.lock(), 6);
-    });
-
-    ktest!(spin_lock_leaves_interrupts_on, {
-        let was_enabled = interrupts::are_enabled();
-        interrupts::enable();
-        let lock = SpinLock::new(1u32);
-        {
-            let mut g = lock.lock();
-            assert!(interrupts::are_enabled(), "interrupts stay on while held");
-            *g += 1;
-        }
-        assert_eq!(*lock.lock(), 2);
-        if !was_enabled {
-            interrupts::disable();
-        }
     });
 
     ktest!(irq_off_nests_and_restores, {

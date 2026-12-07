@@ -26,7 +26,29 @@
 //! The nodes live on the waiting thread's kernel stack and the lists link them by raw
 //! pointer, so waiting allocates nothing. A node stays linked only while its thread is inside
 //! `block_on`; a thread that exits from there (inside its check) is unlinked by `sched` before
-//! its stack can be freed.
+//! its stack can be freed. The waiter and whoever changes the object may run on different
+//! cores; the list's lock orders the link before the wake or the change before the check.
+//!
+//! # Waits never keep an object open
+//!
+//! A wait through a handle, the `wait_one` system call ([`wait_handle`]), holds what a
+//! wait-set waiter holds ([`Watch`]: for a channel end, the channel's shared state, not the
+//! end), plus the handle it was given, and every check first confirms that the handle still
+//! names the object (rulings R15 and R17, applied to single waits). Closing a handle, or
+//! moving it out of the table (into a message or a new process), wakes the object's waiters
+//! ([`wake_waiters_of`]): a wait through that handle ends with `BadHandle`, and the object
+//! closes when its last holder lets go, whoever else is waiting on it. (The kernel's own waits,
+//! [`wait_one`], hold the object they wait on.)
+//!
+//! # Dropping what a check upgraded
+//!
+//! Every check of whether a handle still names an object upgrades a weak reference to the
+//! process whose table holds it ([`still_named`]). Meanwhile another core may drop that
+//! process's other references, so the upgraded one can be the last, and a process's teardown
+//! does work that needs interrupts on (it frees memory and shoots down TLB entries). Checks
+//! run under the wait set's lock or inside `block_on`'s check, both with interrupts off, so
+//! `still_named` hands the reference to its caller, which keeps it in a fixed array
+//! ([`Upgraded`]) and drops it once interrupts are on again and no spinning lock is held.
 //!
 //! # Wait sets
 //!
@@ -56,7 +78,8 @@
 //! object), then an object's own lock (a channel core), then waiter lists, then a core's timer
 //! queue, a thread's own lock and a core's run queue (`sched`). `wake_all` is called after the
 //! object's lock is released. No waiter-list lock is taken under a timer queue's or a thread's
-//! lock.
+//! lock. No last reference to a process, channel end, memory object or thread is dropped under
+//! any of these (see "Dropping what a check upgraded").
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -271,9 +294,11 @@ pub enum Waitable {
     Process(Arc<Process>),
 }
 
-/// An object with signals as a wait-set waiter holds it while it waits: its signals and
-/// waiter list, without keeping the object itself alive or open. (A process is held: holding
-/// it keeps only its status alive, since everything it uses is released when it ends.)
+/// An object with signals as a waiter through a handle (a wait set's, or [`wait_handle`])
+/// holds it while it waits: its signals and waiter list, without keeping the object itself
+/// alive or open. (A process is held, since its waiter list is part of it: holding it keeps
+/// only its status alive, since everything it uses is released when it ends, and closing a
+/// handle to a process closes nothing.)
 pub enum Watch {
     Channel(EndWatch),
     Process(Arc<Process>),
@@ -396,32 +421,106 @@ struct Entry {
 /// An [`Entry`] as a wait round copied it: its process, handle, signals and key.
 type Snapshot = (Weak<Process>, Handle, u32, u64);
 
-impl Entry {
-    /// Whether the entry still counts: `handle` still names its object in the adding
-    /// process's table (ruling R17).
-    fn valid(&self) -> bool {
-        still_named(&self.process, self.handle)
+/// The processes the checks of one pass over a wait set's entries upgraded (at most one per
+/// entry), dropped by the caller once it holds no spinning lock and has interrupts on (see
+/// "Dropping what a check upgraded").
+type Upgraded = [Option<Arc<Process>>; WAITSET_MAX];
+
+/// Drops the entries of `list` (at most [`WAITSET_MAX`]) that no longer count: whose handle no
+/// longer names their object in the adding process's table (ruling R17). The processes the
+/// checks upgraded go into `kept`.
+fn retain_valid(list: &mut Vec<Entry>, kept: &mut Upgraded) {
+    let mut slots = kept.iter_mut();
+    list.retain(|e| {
+        let (named, process) = still_named(&e.process, e.handle);
+        *slots.next().expect("wait: more entries than WAITSET_MAX") = process;
+        named
+    });
+}
+
+/// Whether `handle` still names an object in the table of `process`, and the reference to
+/// `process` upgraded for the check, if any: the caller drops it, after releasing any spinning
+/// lock it holds and with interrupts on, since it may be the last (see "Dropping what a check
+/// upgraded"). Takes the table's lock.
+#[must_use]
+fn still_named(process: &Weak<Process>, handle: Handle) -> (bool, Option<Arc<Process>>) {
+    let Some(process) = process.upgrade() else {
+        return (false, None);
+    };
+    #[cfg(feature = "ktest")]
+    tests::after_upgrade();
+    (names(&process, handle), Some(process))
+}
+
+/// Whether `handle` names an object in the table of `process`. Takes that table's lock.
+fn names(process: &Process, handle: Handle) -> bool {
+    process.handles.lock().names(handle)
+}
+
+/// What a wait watches for the object `handle` names in the table of `process`: `None` if
+/// the handle names nothing (or an object without signals). Takes the table's lock, and drops
+/// what it took from the table after releasing it.
+fn resolve_in(process: &Process, handle: Handle) -> Option<Watch> {
+    let object = process.handles.lock().get(handle, 0).ok()?.0;
+    Some(Waitable::from_object(object)?.watch())
+}
+
+/// [`resolve_in`] for the entry with `handle` in the table of `process`. Called with no lock
+/// held and interrupts on: the upgraded process is dropped here.
+fn resolve(process: &Weak<Process>, handle: Handle) -> Option<Watch> {
+    let process = process.upgrade()?;
+    resolve_in(&process, handle)
+}
+
+/// Wakes the threads waiting on `object`, if it has signals. Called when a handle to it leaves
+/// a table (closed, or moved into a message or a new process): a wait through that handle ends
+/// with `BadHandle` ([`wait_handle`]), and a wait set drops the entry added through it. Call
+/// after the handle left the table, with no lock held.
+pub fn wake_waiters_of(object: &Object) {
+    match object {
+        Object::Channel(end) => end.waiters().wake_all(),
+        Object::Process(process) => process.waiters().wake_all(),
+        Object::DebugLog
+        | Object::WaitSet(_)
+        | Object::Memory(_)
+        | Object::Job(_)
+        | Object::IdentityAuthority(_)
+        | Object::DebugAuthority(_) => {}
     }
 }
 
-/// Whether `handle` still names an object in the table of `process`. Takes that table's lock.
-///
-/// The reference upgraded here is dropped here. On one CPU with interrupts off nothing else
-/// can drop the process's other references meanwhile, so this is never the last one; under
-/// SMP it could be, and dropping a process takes none of the locks held around this call.
-fn still_named(process: &Weak<Process>, handle: Handle) -> bool {
-    process
-        .upgrade()
-        .is_some_and(|p| p.handles.lock().names(handle))
-}
-
-/// What a wait watches for the entry with `handle` in the table of `process`: `None` if the
-/// handle no longer names an object (with signals). Takes the table's lock, and drops what it
-/// took from the table after releasing it.
-fn resolve(process: &Weak<Process>, handle: Handle) -> Option<Watch> {
-    let process = process.upgrade()?;
-    let object = process.handles.lock().get(handle, 0).ok()?.0;
-    Some(Waitable::from_object(object)?.watch())
+/// [`wait_one`] through `handle` in the table of `process` (the `wait_one` system call, for a
+/// thread of `process`, which keeps it alive), without keeping the object open (see "Waits
+/// never keep an object open"): it waits on the object's [`Watch`], and each check first
+/// confirms that `handle` still names it. `BadHandle` if it does not (any more), at the start
+/// or once a close or move of the handle wakes the wait. The caller has checked the handle's
+/// type and rights.
+pub fn wait_handle(
+    process: &Process,
+    handle: Handle,
+    signals: u32,
+    deadline: Option<u64>,
+) -> Result<u32, Error> {
+    let watch = resolve_in(process, handle).ok_or(Error::BadHandle)?;
+    loop {
+        let ready = || {
+            if !names(process, handle) {
+                return Some(Err(Error::BadHandle));
+            }
+            match watch.signals() {
+                // Closed: its last holder let go, so the handle is gone by now too.
+                None => Some(Err(Error::BadHandle)),
+                Some(asserted) if asserted & signals != 0 => Some(Ok(asserted)),
+                Some(_) => None,
+            }
+        };
+        match sched::block_on(&[watch.waiters()], deadline, ready) {
+            Wake::Ready(result) => return result,
+            Wake::TimedOut => return Err(Error::TimedOut),
+            Wake::Killed => return Err(KILLED),
+            Wake::Woken => {}
+        }
+    }
 }
 
 /// What a wait set's check found.
@@ -473,9 +572,11 @@ impl WaitSet {
         if Waitable::from_object(object).is_none() {
             return Err(Error::WrongType);
         }
+        // Declared before the lock, so dropped after it is released (on every return).
+        let mut kept: Upgraded = [const { None }; WAITSET_MAX];
         let mut entries = self.entries.lock();
         let Entries { list, charge } = &mut *entries;
-        list.retain(Entry::valid);
+        retain_valid(list, &mut kept);
         if list.iter().any(|e| e.key == key) {
             return Err(Error::Invalid);
         }
@@ -508,9 +609,11 @@ impl WaitSet {
     /// Removes the entry with `key`; `Invalid` if there is none (a dead entry has left
     /// already).
     pub fn remove(&self, key: u64) -> Result<(), Error> {
+        // Declared before the lock, so dropped after it is released (on every return).
+        let mut kept: Upgraded = [const { None }; WAITSET_MAX];
         let mut entries = self.entries.lock();
         let list = &mut entries.list;
-        list.retain(Entry::valid);
+        retain_valid(list, &mut kept);
         let i = list
             .iter()
             .position(|e| e.key == key)
@@ -531,9 +634,13 @@ impl WaitSet {
             // This round's snapshot of the live entries, and the generation it was taken at.
             let mut snapshot: [Option<Snapshot>; WAITSET_MAX] = [const { None }; WAITSET_MAX];
             let mut n = 0;
+            // What the checks upgraded, under the entries lock and in `ready` (interrupts
+            // off): dropped at the end of the round.
+            let mut kept: Upgraded = [const { None }; WAITSET_MAX];
+            let mut checked: Upgraded = [const { None }; WAITSET_MAX];
             let generation = {
                 let mut entries = self.entries.lock();
-                entries.list.retain(Entry::valid);
+                retain_valid(&mut entries.list, &mut kept);
                 for e in &entries.list {
                     snapshot[n] = Some((e.process.clone(), e.handle, e.signals, e.key));
                     n += 1;
@@ -543,7 +650,7 @@ impl WaitSet {
             #[cfg(feature = "ktest")]
             tests::after_snapshot();
             // What this round watches; `None` for an entry that died since the snapshot. All
-            // of it is dropped at the end of the round, with no lock held.
+            // of it is dropped at the end of the round, with no lock held and interrupts on.
             let mut watches: [Option<Watch>; WAITSET_MAX] = [const { None }; WAITSET_MAX];
             for (watch, (process, handle, _, _)) in
                 watches.iter_mut().zip(snapshot.iter().flatten())
@@ -567,7 +674,9 @@ impl WaitSet {
                         return Some(Check::Again);
                     };
                     // Reported only while its handle still names the object (R17).
-                    if !still_named(process, *handle) {
+                    let (named, upgraded) = still_named(process, *handle);
+                    checked[i] = upgraded;
+                    if !named {
                         return Some(Check::Again);
                     }
                     match watch.signals() {
@@ -983,7 +1092,11 @@ mod tests {
         set.add(&p, hf, SIG_READABLE, 5).unwrap();
         // `f` moves to another process through a channel; `hf` no longer names it.
         let m = Message::new(&job, Identity::ROOT.stamp(1), 0, 1).unwrap();
-        x.write(m, &mut p.handles.lock(), &[hf]).unwrap();
+        // The table is locked: what the cycle check kept is dropped after it is released.
+        let mut chain = channel::OwnerChain::new();
+        x.write_keeping(m, &mut p.handles.lock(), &[hf], &mut chain)
+            .unwrap();
+        drop(chain);
         let got = y
             .read(&mut q.handles.lock(), 0, 1, |_| Ok(()))
             .map_err(|(e, _)| e)
@@ -1015,6 +1128,120 @@ mod tests {
         assert_eq!(sched::join(id), ExitStatus::Exited(5));
         assert_eq!(LIST.linked_count(), 0);
         LIST.wake_all();
+    });
+
+    /// Hands a process and a handle in its table to a kernel thread.
+    static WAIT_IN: IrqSpinLock<Option<(Arc<Process>, Handle)>> = IrqSpinLock::new(None);
+    static CLOSE_IN: IrqSpinLock<Option<(Arc<Process>, Handle)>> = IrqSpinLock::new(None);
+
+    /// Waits, without a deadline, through the handle in [`WAIT_IN`] (as `wait_one` does for a
+    /// user thread of that process) for READABLE; exits with [`code`].
+    fn wait_through_handle() {
+        let (p, h) = WAIT_IN.lock().take().expect("a handle to wait through");
+        let result = wait_handle(&p, h, SIG_READABLE, None);
+        drop(p);
+        sched::exit(code(result))
+    }
+
+    /// Closes the handle in [`CLOSE_IN`] (as `handle_close` does for a user thread of that
+    /// process).
+    fn close_from_thread() {
+        let (p, h) = CLOSE_IN.lock().take().expect("a handle to close");
+        p.close_handle(h).expect("the handle is open");
+    }
+
+    /// Sleeps until thread `id` has exited, at most `ns`; whether it did.
+    fn exited_within(id: ThreadId, ns: u64) -> bool {
+        let start = time::nanos_since_boot();
+        loop {
+            match sched::thread_state(id) {
+                Some(ThreadState::Exited(_)) | None => return true,
+                _ if time::nanos_since_boot().saturating_sub(start) >= ns => return false,
+                _ => sched::sleep(1_000_000),
+            }
+        }
+    }
+
+    ktest!(close_wakes_waiter, {
+        let job = job();
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        // A kernel helper process; `b` is in its table only.
+        let p = process(&job);
+        let hb = hold(&p, b);
+        *WAIT_IN.lock() = Some((p.clone(), hb));
+        let waiter = sched::spawn_kernel(wait_through_handle, "handle-waiter").expect("a thread");
+        assert!(until_blocked(waiter), "the waiter ended without blocking");
+        // Another thread closes the handle the waiter waits through.
+        *CLOSE_IN.lock() = Some((p.clone(), hb));
+        let closer = sched::spawn_kernel(close_from_thread, "closer").expect("a thread");
+        assert!(exited_within(closer, 2_000_000_000), "the close hung");
+        assert_eq!(sched::join(closer), ExitStatus::Exited(0));
+        assert!(
+            exited_within(waiter, 2_000_000_000),
+            "closing the handle did not end the wait"
+        );
+        assert_eq!(
+            sched::join(waiter),
+            ExitStatus::Exited(code(Err(Error::BadHandle)))
+        );
+        // The waiter did not keep the end open.
+        assert_eq!(a.signals() & SIG_PEER_CLOSED, SIG_PEER_CLOSED);
+        drop(p);
+        drop(a);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(close_wakes_waiter_while_the_object_stays_open, {
+        let job = job();
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        let p = process(&job);
+        // The kernel keeps `b` open: closing the handle closes nothing, so only the close's
+        // own wake can end the wait.
+        let hb = hold(&p, b.clone());
+        *WAIT_IN.lock() = Some((p.clone(), hb));
+        let waiter = sched::spawn_kernel(wait_through_handle, "handle-waiter").expect("a thread");
+        assert!(until_blocked(waiter), "the waiter ended without blocking");
+        p.close_handle(hb).expect("the handle is open");
+        assert!(
+            exited_within(waiter, 2_000_000_000),
+            "closing the handle did not end the wait"
+        );
+        assert_eq!(
+            sched::join(waiter),
+            ExitStatus::Exited(code(Err(Error::BadHandle)))
+        );
+        assert_eq!(a.signals() & SIG_PEER_CLOSED, 0, "b is still open");
+        drop(b);
+        assert_eq!(a.signals() & SIG_PEER_CLOSED, SIG_PEER_CLOSED);
+    });
+
+    /// Dropped right after `still_named` has upgraded its weak reference (once armed).
+    static DROP_AFTER_UPGRADE: IrqSpinLock<Option<Arc<Process>>> = IrqSpinLock::new(None);
+
+    pub(super) fn after_upgrade() {
+        let p = DROP_AFTER_UPGRADE.lock().take();
+        drop(p);
+    }
+
+    ktest!(no_drop_under_spinlock, {
+        let job = job();
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        let p = process(&job);
+        let hb = hold(&p, b);
+        let set = WaitSet::new(&job).expect("room for a set");
+        set.add(&p, hb, SIG_READABLE, 1).unwrap();
+        let weak = Arc::downgrade(&p);
+        // The set holds `p` weakly. Its last other reference goes right after `still_named`
+        // upgrades, inside `remove`'s check of the entries under the set's IrqSpinLock: the
+        // upgraded reference becomes the last. Its teardown asserts that interrupts are on.
+        *DROP_AFTER_UPGRADE.lock() = Some(p);
+        assert_eq!(set.remove(1), Ok(()));
+        assert!(DROP_AFTER_UPGRADE.lock().is_none(), "the hook ran");
+        assert!(weak.upgrade().is_none(), "the process was torn down");
+        assert_eq!(a.signals() & SIG_PEER_CLOSED, SIG_PEER_CLOSED);
+        assert!(job.pids().is_empty());
+        drop((set, a));
+        assert_eq!(job.usage(), JobLimits::default());
     });
 
     /// Run once by the next [`WaitSet::wait`], between taking its snapshot of the entries

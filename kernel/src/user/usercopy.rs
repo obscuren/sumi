@@ -6,14 +6,17 @@
 //! window in which SMAP lets the kernel touch user pages. Copying zero bytes always succeeds and
 //! touches no page, whatever the address.
 //!
-//! The check and the copy cannot race with an unmap: only a process's own thread changes its
-//! address space (`vmo_unmap`), and a process has only this one thread, which is busy with
-//! the copy. A system call may be preempted between the check and the copy, but the
-//! scheduler reactivates the process's address space before resuming it. The address-space
-//! lock is held for the check only, not for the copy, and is never taken with interrupts off,
-//! so never under an `IrqSpinLock` (see the `space` field of `Process`): call these functions
-//! with no such lock held. (More threads per process, and SMP in phase 5, will need a
-//! fault-tolerant copy instead.)
+//! The check and the copy cannot race with an unmap: only a process's own threads change its
+//! address space (`vmo_unmap`), and until `thread_create` exists a process has one thread,
+//! the one busy with the copy. Other processes, on other cores, only read the address space
+//! (`process_read_memory`, through its lock), and the thread itself may move between cores:
+//! it may be preempted between the check and the copy and resumed on another core, but the
+//! scheduler activates the process's address space before resuming it there. The
+//! address-space lock is held for the check only, not for the copy, and is never taken with
+//! interrupts off, so never under an `IrqSpinLock` (see the `space` field of `Process`): call
+//! these functions with no such lock held. Once a process has several threads, an unmap on
+//! another core can race with a copy, so that needs a fault-tolerant copy (the next step of
+//! phase 5) instead of this check.
 //!
 //! Another process's memory is read differently ([`read_translated`]): through that address
 //! space's page tables and the HHDM, under its lock, never through the active address space.

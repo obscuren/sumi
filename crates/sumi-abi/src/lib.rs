@@ -16,7 +16,9 @@ pub const SYS_DEBUG_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
 /// `yield()`: gives up the CPU to the next ready thread; returns 0.
 pub const SYS_YIELD: u64 = 3;
-/// `handle_close(h)`: removes `h` from the caller's handle table; returns 0.
+/// `handle_close(h)`: removes `h` from the caller's handle table; returns 0. Threads waiting
+/// through `h` ([`SYS_WAIT_ONE`]) wake and get `BadHandle`; wait-set entries added through `h`
+/// die (see [`SYS_WAITSET_ADD`]).
 pub const SYS_HANDLE_CLOSE: u64 = 4;
 /// `handle_duplicate(h, rights)`: a new handle to the object of `h` with `rights`, which must
 /// be a subset of the rights of `h`; `h` needs [`rights::DUPLICATE`]. Returns the new handle.
@@ -70,8 +72,14 @@ pub const SYS_CHANNEL_READ: u64 = 8;
 /// ms). Any time already past, `0` included, checks once and never blocks; [`WAIT_FOREVER`]
 /// never times out. With `signals` 0 it only waits for the deadline.
 ///
-/// Errors: for `h` `BadHandle`, `WrongType` (the object has no signals: a debug log or a wait
-/// set) or `AccessDenied`; `Invalid` if `signals` does not fit 32 bits; `TimedOut`.
+/// The wait follows the handle, not the object, and does not keep the object open: if `h`
+/// stops naming it while the thread waits (another thread closes `h`, or moves it out with
+/// [`SYS_CHANNEL_WRITE`] or [`SYS_SPAWN`]), the wait ends with `BadHandle`, and a channel end
+/// closes as soon as its last holder lets go, whoever is waiting on it.
+///
+/// Errors: for `h` `BadHandle` (also once `h` no longer names the object, as above),
+/// `WrongType` (the object has no signals: a debug log or a wait set) or `AccessDenied`;
+/// `Invalid` if `signals` does not fit 32 bits; `TimedOut`.
 pub const SYS_WAIT_ONE: u64 = 9;
 /// `waitset_create()`: creates an empty wait set, charged to the caller's job, and returns
 /// its handle, with [`rights::WAIT`], [`rights::DUPLICATE`] and [`rights::TRANSFER`].

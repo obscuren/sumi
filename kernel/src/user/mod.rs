@@ -1074,8 +1074,8 @@ mod tests {
         let (reader, _) = code_process(&job, code, &[], Identity::ROOT, initial);
         // Hold the reader's address-space lock as a process reading its memory does
         // (`process_read_memory`), and be preempted while holding it, while the reader calls
-        // `channel_read`. Its read must wait for the lock with interrupts on: spinning with
-        // them off, it would never be preempted, and this thread would never run again.
+        // `channel_read`. Its read must wait for the lock with interrupts on (it sleeps): a
+        // wait with them off would never let this thread run again to release it.
         let (id, unread) = reader
             .with_space(|_| {
                 let id = process::start_thread(&reader, CODE, STACK_TOP).expect("a thread");

@@ -6,8 +6,9 @@ use sumi_abi::{Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, SPAWN_MAX
 
 use super::{handle_arg, lookup};
 use crate::object::Object;
-use crate::object::channel::{self, END_RIGHTS, End, Message};
+use crate::object::channel::{self, END_RIGHTS, End, Message, OwnerChain};
 use crate::object::handle::HandleTable;
+use crate::object::wait;
 use crate::sched;
 use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
 
@@ -86,12 +87,28 @@ pub(super) fn channel_write(
     let stamp = process.identity.stamp(process.pid);
     let mut message = Message::new(&process.job, stamp, len, nhandles)?;
     copy_from_user(message.bytes_mut(), bytes)?;
+    // Declared before the lock, so dropped after it is released: the channel states the
+    // cycle check walked, and clones of the listed objects (to wake their waiters once their
+    // handles have moved out). Any of them may be the last reference by then.
+    let mut chain = OwnerChain::new();
+    let mut moving: [Option<Object>; MSG_MAX_HANDLES] = [const { None }; MSG_MAX_HANDLES];
     let mut table = process.handles.lock();
+    for (object, &h) in moving.iter_mut().zip(&list[..nhandles]) {
+        *object = table.get(h, 0).ok().map(|(object, _)| object);
+    }
     // On error the message, which holds no handles yet, is dropped under the lock: that only
     // frees its memory and releases its charge.
     let result = channel_end(&table, h, rights::WRITE)
-        .and_then(|end| end.write(message, &mut table, &list[..nhandles]));
+        .and_then(|end| end.write_keeping(message, &mut table, &list[..nhandles], &mut chain));
     drop(table);
+    if result.is_ok() {
+        // The handles left the table: a wait through one of them ends (`BadHandle`).
+        for object in moving.iter().flatten() {
+            wait::wake_waiters_of(object);
+        }
+    }
+    drop(moving);
+    drop(chain);
     result.map(|()| 0)
 }
 
@@ -99,7 +116,8 @@ pub(super) fn channel_write(
 /// message queued for the channel end `h` (see [`End::read`]). Returns 0.
 ///
 /// The ranges the message will be copied to are checked (`Fault`) before it leaves the queue,
-/// so the copies after cannot fail (only this thread could unmap them; see `usercopy`).
+/// so the copies after cannot fail (only the process's own threads unmap, and it has one; see
+/// `usercopy`).
 /// `info_out` receives a zero-padded image of the [`MsgInfo`], also when the result is
 /// `Invalid` for a buffer that is too small.
 ///

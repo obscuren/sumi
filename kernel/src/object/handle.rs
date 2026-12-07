@@ -152,6 +152,20 @@ impl HandleTable {
         self.slot(h).is_ok()
     }
 
+    /// Whether `h` names a channel end.
+    pub fn names_channel(&self, h: Handle) -> bool {
+        matches!(
+            self.slot(h),
+            Ok(Slot {
+                state: State::Used {
+                    object: Object::Channel(_),
+                    ..
+                },
+                ..
+            })
+        )
+    }
+
     /// Closes `h`; returns what it held.
     pub fn remove(&mut self, h: Handle) -> Result<(Object, u32), Error> {
         self.slot(h)?;
