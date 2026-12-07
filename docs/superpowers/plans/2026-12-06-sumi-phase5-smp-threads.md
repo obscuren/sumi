@@ -42,7 +42,7 @@ All Global Constraints of `docs/superpowers/plans/2026-12-06-sumi-foundations.md
   2. a thread's own lock;
   3. a core's run-queue lock.
 
-  A second run-queue lock is taken only by stealing, in core-index order.
+  Never two run-queue locks at once, stealing included: a steal takes the victim's run-queue lock alone, then the stolen thread's lock and its own run-queue lock. (Corrected after the final review: an earlier draft said stealing took a second run-queue lock in core-index order; the code never did.)
 - **Constants** (`sumi-abi` unless marked kernel):
 
 | Name | Value | Name | Value |

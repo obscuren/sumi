@@ -93,8 +93,10 @@ static WORD: AtomicU32 = AtomicU32::new(5);
 static GATE: AtomicU32 = AtomicU32::new(0);
 /// A word nobody waits on.
 static OTHER: AtomicU32 = AtomicU32::new(0);
-/// How many of the three waiters have returned from `futex_wait`.
+/// How many of the three waiters have returned from `futex_wait` and noted their index.
 static WOKEN: AtomicU32 = AtomicU32::new(0);
+/// The next free slot of [`WOKEN_ORDER`]; a waiter takes one before it counts in [`WOKEN`].
+static WOKEN_SLOT: AtomicU32 = AtomicU32::new(0);
 /// The index of each waiter in the order they returned from `futex_wait` (`u32::MAX`: none
 /// yet).
 static WOKEN_ORDER: [AtomicU32; 3] = [const { AtomicU32::new(u32::MAX) }; 3];
@@ -103,8 +105,11 @@ static WOKEN_ORDER: [AtomicU32; 3] = [const { AtomicU32::new(u32::MAX) }; 3];
 /// 30 s), then notes its index in [`WOKEN_ORDER`]; exits with 0 once woken, else with 1.
 extern "C" fn gate_waiter(index: usize) -> ! {
     let woke = futex_wait(&GATE, 0, deadline_after(30 * SECOND));
-    let slot = WOKEN.fetch_add(1, Ordering::SeqCst) as usize;
+    // The index is stored before the waiter counts as woken: once `WOKEN` reaches 2 (the
+    // third still blocked), slots 0 and 1 are both filled.
+    let slot = WOKEN_SLOT.fetch_add(1, Ordering::SeqCst) as usize;
     WOKEN_ORDER[slot].store(index as u32, Ordering::SeqCst);
+    WOKEN.fetch_add(1, Ordering::SeqCst);
     thread_exit(if woke.is_ok() { 0 } else { 1 })
 }
 

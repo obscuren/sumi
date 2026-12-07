@@ -449,6 +449,11 @@ mod tests {
         let ms = (time::nanos_since_boot() - start_ns) / 1_000_000;
         let refused = process::REFUSED_ENDING.load(Ordering::Relaxed) - refused;
         kinfo!(tag: "user", "create_racing_exit: {CREATE_ROUNDS} rounds in {ms} ms, {refused} creates refused as the process was ending");
+        // The race must be hit, or the test proves nothing (198 to 200 of 200 rounds so far).
+        assert!(
+            refused > 0,
+            "no create was refused as its process was ending"
+        );
     });
 
     /// Rounds of [`exit_while_sibling_in_syscall`].
@@ -472,6 +477,8 @@ mod tests {
         }
         let in_syscall = sched::KILLED_IN_SYSCALL.load(Ordering::Relaxed) - in_syscall;
         kinfo!(tag: "user", "exit_while_sibling_in_syscall: {SYSCALL_ROUNDS} rounds, thread A killed in a system call in {in_syscall}");
+        // The race must be hit, or the test proves nothing (20 of 20 rounds so far).
+        assert!(in_syscall > 0, "no thread was killed inside a system call");
     });
 
     ktest!(unmap_race_faults_cleanly, {
