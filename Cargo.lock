@@ -255,6 +255,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-virtio"
+version = "0.1.0"
+
+[[package]]
 name = "testprogs"
 version = "0.1.0"
 dependencies = [
