@@ -272,10 +272,14 @@ fn normal_boot_check(root: &Path) -> Result<(), String> {
 }
 
 /// The services boot's script (spec §15.3): `selftest`'s checks pass, and `mizu` gives up on
-/// `crashy` (its restart cap) and on `flaky` (the supervisor whose child escalated), in any
-/// order. Once `selftest` reads the input devices, xtask types and moves the mouse through
-/// the QEMU monitor (200 ms apart, `qemu::MONITOR_GAP`), and its `input` check expects
-/// exactly that; once it has restarted `i8042` and reads `/dev/kbd0` again, xtask types `c`.
+/// `crashy` (its restart cap) and on `flaky` (the supervisor whose child escalated), in any order.
+/// The escalation is checked end to end (spec §12.4, final review I2): `flaky` gives up on
+/// `alwayscrash`, stops its other child `echo2` (the `Stop` path) and exits with `EXIT_ESCALATE`
+/// (3), which is the code `mizu` sees; `flaky` ending any other way fails at once
+/// ([`SERVICES_BOOT_FAIL_ON`]). Once `selftest` reads the input devices, xtask types and moves the
+/// mouse through the QEMU monitor (200 ms apart, `qemu::MONITOR_GAP`), and its `input` check
+/// expects exactly that; once it has restarted `i8042` and reads `/dev/kbd0` again, xtask types
+/// `c`.
 const SERVICES_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "ma",
@@ -284,6 +288,18 @@ const SERVICES_BOOT: &[qemu::Step] = &[
     qemu::Step::Seen {
         tag: "mizu",
         text: "gave up on flaky",
+    },
+    qemu::Step::Seen {
+        tag: "flaky",
+        text: "alwayscrash crashed (exited with 1); gave up, escalating",
+    },
+    qemu::Step::Seen {
+        tag: "flaky",
+        text: "stopped echo2",
+    },
+    qemu::Step::Seen {
+        tag: "mizu",
+        text: "flaky crashed (exited with 3)",
     },
     qemu::Step::Seen {
         tag: "mizu",
@@ -318,8 +334,20 @@ const SERVICES_BOOT: &[qemu::Step] = &[
     },
 ];
 
-/// Lines that fail the services boot at once (besides [`SERVICES_FAIL_ON`]).
-const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[("selftest", "FAILED")];
+/// Lines that fail the services boot at once (besides [`SERVICES_FAIL_ON`]): `selftest`
+/// failing, and `flaky` ending other than by escalating (`bunchin`'s exit codes: 1 a bootstrap
+/// handle missing, 2 no name, 4 no config, 5 no port or timer, 6 the port failed; 101 a panic
+/// or out of memory; or killed).
+const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
+    ("selftest", "FAILED"),
+    ("mizu", "flaky crashed (exited with 1)"),
+    ("mizu", "flaky crashed (exited with 2)"),
+    ("mizu", "flaky crashed (exited with 4)"),
+    ("mizu", "flaky crashed (exited with 5)"),
+    ("mizu", "flaky crashed (exited with 6)"),
+    ("mizu", "flaky crashed (exited with 101)"),
+    ("mizu", "flaky crashed (killed"),
+];
 
 /// Seconds the services boot may take.
 const SERVICES_BOOT_TIMEOUT: u64 = 300;

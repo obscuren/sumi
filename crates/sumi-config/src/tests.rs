@@ -652,11 +652,49 @@ fn shipped_configs_load() {
     );
     let tests: Vec<&str> = test.children_of("tests").map(|n| n.name.as_str()).collect();
     assert_eq!(tests, ["echo", "keeper", "selftest"]);
+    // Its second child runs until `flaky` gives up on the first, so the escalation's `Stop`
+    // path runs (final review I2).
     let flaky: Vec<&str> = test.children_of("flaky").map(|n| n.name.as_str()).collect();
-    assert_eq!(flaky, ["alwayscrash"]);
+    assert_eq!(flaky, ["alwayscrash", "echo2"]);
     // `flaky` keeps nothing itself, so its view is the implicit `/boot` alone.
     let flaky = test.nodes.iter().find(|n| n.name == "flaky").unwrap();
     assert_eq!(flaky.view_keeps(), ["/boot"]);
+    for config in [&normal, &test] {
+        caps_leave_room(config);
+    }
+}
+
+/// `ma`'s job limits (spec §11.5; `mizu`'s `MA_LIMITS`): frames, then kernel bytes.
+const MA_CAPS: (u64, u64) = (8192, 8 << 20);
+/// The root job's pools under QEMU's 512 MiB (the boot logs `root job: 56 MiB kernel heap,
+/// 98562 frames`; the frames vary a little with the ramdisk's size), rounded down.
+const ROOT_FRAMES: u64 = 98_000;
+const ROOT_KERNEL_BYTES: u64 = 56 << 20;
+/// What the caps must leave of the root's pools for `mizu` itself and the `system` job's own
+/// charges (measured: about 520 frames and well under 1 MiB of kernel bytes).
+const MIZU_ROOM: (u64, u64) = (8192, 8 << 20);
+
+/// A job limit is a cap, not a reservation (final review I1, spec §12.3 as built): every
+/// child of `mizu` has a frames and a kernel-bytes cap, and with `ma`'s the caps sum to less
+/// than the root's pools, less room for `mizu`. Then no job filling its cap can take what `ma`
+/// or `mizu`, which are never restarted, still need.
+fn caps_leave_room(config: &Config) {
+    let (mut frames, mut bytes) = MA_CAPS;
+    for node in config.children_of(ROOT) {
+        let (Some(f), Some(b)) = (node.limits.frames, node.limits.kernel_bytes) else {
+            panic!("{}: no frames or kernel_bytes limit", node.name);
+        };
+        frames += f;
+        bytes += b;
+    }
+    assert!(
+        frames <= ROOT_FRAMES - MIZU_ROOM.0,
+        "the caps sum to {frames} frames"
+    );
+    assert!(
+        bytes <= ROOT_KERNEL_BYTES - MIZU_ROOM.1,
+        "the caps sum to {bytes} kernel bytes"
+    );
 }
 
 /// The shipped drivers.conf loads and gives the PS/2 driver as Task 12 needs it, and the

@@ -345,6 +345,7 @@ name = "testprogs"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-config",
  "sumi-proto",
  "sumi-rt",
 ]

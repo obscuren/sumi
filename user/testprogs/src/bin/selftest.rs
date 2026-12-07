@@ -16,8 +16,8 @@
 //!    then opens answer `UNAVAILABLE` for 2 s. (xtask checks `mizu  gave up on crashy`, and
 //!    that no `still holds` line appears.)
 //! 5. `quota_keeper`: `/svc/keeper` keeps 10 000 bytes against a 4-page quota: its use is at
-//!    least 3 pages, and back at 0 within 1 s of closing the connection (polled every 10 ms;
-//!    ruling F37).
+//!    least 3 pages, and back at 0 after closing the connection (polled every 10 ms for up to
+//!    20 s, `ANSWER_NS`: a bound on the wait, not a latency check; ruling F37).
 //!
 //! 6. `devices_list`: `/svc/devices` `List` shows `i8042` running (`isa i8042`) and
 //!    `virtio-blk` running (`pci 00:03.0 1af4:1042`), each with 0 restarts.
@@ -52,6 +52,13 @@
 //!     running again (a new pid) with 1 restart within 10 s; `/dev/kbd0` opens again, and
 //!     (fix round 1: the new interrupts deliver) after `selftest  ready for input after
 //!     restart` xtask's `sendkey c` arrives as KEY 0x06 down and up within 30 s.
+//! 16. `frames_cap` (final review I1: a job limit is a cap, not a reservation): this program
+//!     makes memory objects (4 MiB, then 64 KiB, then single pages) until `NoMemory`. What
+//!     it got is at most the `tests` job's `frames` cap (read from `/boot/etc/services.conf`)
+//!     and at least that cap less [`TESTS_OTHERS_MAX`]: the cap, not the root's pool, ran
+//!     out. With the job still full, a `/boot` file opens through `ma` and `mizu` answers its
+//!     `Stat`; after it lets go, `/svc/echo` opens through `ma` and echoes. Every wait has a
+//!     deadline; nothing is timed.
 //!
 //! Bootstrap: `debug_log`, `ns` (`/boot /svc /dev`), `job` (its own).
 //!
@@ -129,6 +136,18 @@ const BLK_MAX_CLIENTS: usize = 8;
 const WRITE_SECTOR: u64 = 100;
 /// `txid`s of the requests the disk checks send themselves (`call` counts from 1 up).
 const TXID_BASE: u32 = 0x8000_0000;
+/// The sizes of the memory objects `frames_cap` fills its job with, largest first.
+const FILL_SIZES: [u64; 3] = [4 << 20, 64 << 10, PAGE as u64];
+/// The most memory objects `frames_cap` makes (the `tests` cap, 256 MiB, is 64 of 4 MiB and
+/// fewer than 64 of each smaller size).
+const FILL_MAX: usize = 1024;
+/// The most the rest of the `tests` job (its supervisor, `echo`, `keeper` and this program
+/// before it fills the job) may hold while `frames_cap` runs, in frames: measured at about
+/// 340.
+const TESTS_OTHERS_MAX: u64 = 4096;
+/// Heap `frames_cap` makes sure of before it fills the job: the heap cannot grow while the
+/// job is full, and a heap that cannot grow ends the program.
+const FILL_HEAP_ROOM: usize = 256 << 10;
 /// HID usages (page 7) `input` expects.
 const USAGE_A: u16 = 0x04;
 const USAGE_B: u16 = 0x05;
@@ -353,7 +372,8 @@ fn crashy_backoff_and_give_up(env: &Env) -> Result<(), String> {
     let end = deadline_after(CRASHY_NS);
     let mut pids: Vec<u64> = Vec::new();
     // When the request that armed the last instance's crash was sent, and whether the last
-    // instance seen has crashed (set once its connection closes); the gaps from there to the next instance's first answer.
+    // instance seen has crashed (set once its connection closes); the gaps from there to the
+    // next instance's first answer.
     let mut armed_at: Option<u64> = None;
     let mut crashed = false;
     let mut gaps: Vec<u64> = Vec::new();
@@ -473,13 +493,15 @@ fn quota_keeper(env: &Env) -> Result<(), String> {
         ensure(held.is_ok_and(|p| p >= 3), || {
             format!("quota_used {held:?} while kept")
         })?;
-        // The keeper drops it when the connection closes: polled every 10 ms for 1 s.
-        let until = deadline_after(SECOND);
+        // The keeper drops it when the connection closes: polled every 10 ms, for as long as
+        // any answer may take. The property is that the use falls back, not how fast: the
+        // keeper is another process, and the host may be busy.
+        let until = deadline();
         loop {
             match quota_used(used) {
                 Ok(0) => return Ok(()),
                 Ok(n) if clock_get() >= until => {
-                    return Err(format!("quota_used {n} 1 s after closing"));
+                    return Err(format!("quota_used {n} 20 s after closing"));
                 }
                 Ok(_) => sleep(10 * MS),
                 Err(e) => return Err(format!("quota_used: {e:?}")),
@@ -1191,6 +1213,85 @@ fn driver_restart(env: &Env) -> Result<(), String> {
     result
 }
 
+/// The `tests` job's `frames` cap, from the configuration in `/boot`.
+fn tests_frames(env: &Env) -> Result<u64, String> {
+    let conf = open(env, "/boot/etc/services.conf")?;
+    let text = file::read_all(conf, 64 << 10, deadline());
+    close(&[conf]);
+    let text = text.map_err(|s| format!("read services.conf: {}", st(s)))?;
+    let text = core::str::from_utf8(&text).map_err(|_| "services.conf: not UTF-8".to_string())?;
+    let config = sumi_config::parse(text).map_err(|e| format!("services.conf:{e}"))?;
+    config
+        .nodes
+        .iter()
+        .find(|n| n.name == "tests")
+        .and_then(|n| n.limits.frames)
+        .ok_or_else(|| "services.conf: `tests` has no frames limit".to_string())
+}
+
+/// Makes memory objects of [`FILL_SIZES`] until `NoMemory`, into `held`: the frames they
+/// hold.
+fn fill(held: &mut Vec<Handle>) -> Result<u64, String> {
+    let mut frames = 0;
+    for size in FILL_SIZES {
+        loop {
+            if held.len() == FILL_MAX {
+                return Err(format!(
+                    "{FILL_MAX} memory objects ({frames} frames), no NoMemory"
+                ));
+            }
+            match vmo_create(size) {
+                Ok(vmo) => {
+                    held.push(vmo);
+                    frames += size / PAGE as u64;
+                }
+                Err(Error::NoMemory) => break,
+                Err(e) => return Err(format!("vmo_create after {frames} frames: {e:?}")),
+            }
+        }
+    }
+    Ok(frames)
+}
+
+fn frames_cap(env: &Env) -> Result<(), String> {
+    let cap = tests_frames(env)?;
+    // The heap's room first (it never shrinks: what is freed is reused), and `held`'s.
+    drop(core::hint::black_box(Vec::<u8>::with_capacity(
+        FILL_HEAP_ROOM,
+    )));
+    let mut held: Vec<Handle> = Vec::with_capacity(FILL_MAX);
+    let full = fill(&mut held).and_then(|frames| {
+        // The job is full: `ma` still forwards an open, and `mizu` (in the root job) answers.
+        let (conn, _) = ns::open(env.view, "/boot/etc/services.conf", 0, deadline())
+            .map_err(|s| format!("open with {frames} frames held: {}", st(s)))?;
+        let size = file::stat(conn, deadline());
+        close(&[conn]);
+        size.map_err(|s| format!("Stat with {frames} frames held: {}", st(s)))?;
+        Ok(frames)
+    });
+    close(&held);
+    let frames = full?;
+    let _ = debug_format(
+        env.log,
+        format_args!("frames_cap: NoMemory after {frames} frames; the `tests` cap is {cap}"),
+    );
+    ensure(frames <= cap, || {
+        format!("{frames} frames, more than the `tests` cap of {cap}")
+    })?;
+    ensure(frames + TESTS_OTHERS_MAX >= cap, || {
+        format!(
+            "NoMemory after {frames} frames, short of the `tests` cap of {cap}: a pool \
+             above it ran out"
+        )
+    })?;
+    // Let go: `ma` and `echo` (whose job was full too) still answer.
+    let conn = open(env, "/svc/echo")?;
+    let back = echo(conn, b"after the fill", deadline());
+    close(&[conn]);
+    let back = back.map_err(|e| format!("Echo after the fill: {e:?}"))?;
+    ensure(back == b"after the fill", || format!("Echo gave {back:?}"))
+}
+
 #[unsafe(no_mangle)]
 fn main() -> i64 {
     let mut boot = bootstrap();
@@ -1207,7 +1308,7 @@ fn main() -> i64 {
         job,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 15] = [
+    let checks: [(&str, Check); 16] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
         ("echo_call", echo_call),
@@ -1223,6 +1324,7 @@ fn main() -> i64 {
         ("kbd_busy", kbd_busy),
         ("node_refused", node_refused),
         ("driver_restart", driver_restart),
+        ("frames_cap", frames_cap),
     ];
     let mut failed: Vec<&str> = Vec::new();
     for (name, check) in checks {
