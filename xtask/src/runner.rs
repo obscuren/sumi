@@ -199,10 +199,21 @@ mod tests {
     use std::time::Duration;
 
     /// A task that records how many tasks run at once (the most in `peak`) and returns `n`.
-    fn counted<'a>(n: u32, now: &'a AtomicUsize, peak: &'a AtomicUsize, ms: u64) -> Task<'a, u32> {
+    /// It first waits (at most 10 s) until `gather` tasks run at once, counting itself.
+    fn counted<'a>(
+        n: u32,
+        now: &'a AtomicUsize,
+        peak: &'a AtomicUsize,
+        ms: u64,
+        gather: usize,
+    ) -> Task<'a, u32> {
         Box::new(move |_| {
             let running = now.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(running, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while now.load(Ordering::SeqCst) < gather && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             std::thread::sleep(Duration::from_millis(ms));
             now.fetch_sub(1, Ordering::SeqCst);
             n
@@ -214,9 +225,14 @@ mod tests {
         for jobs in [1, 2, 3] {
             let now = AtomicUsize::new(0);
             let peak = AtomicUsize::new(0);
-            // Later tasks finish first: results still come back in submission order.
+            // Later tasks finish first: results still come back in submission order. The
+            // first `jobs` tasks wait until all of them run, so the runner must start that
+            // many at once (on a loaded host too); `peak` then shows it starts no more.
             let tasks = (0..8u32)
-                .map(|n| counted(n, &now, &peak, 40 - 4 * n as u64))
+                .map(|n| {
+                    let gather = if (n as usize) < jobs { jobs } else { 0 };
+                    counted(n, &now, &peak, 40 - 4 * u64::from(n), gather)
+                })
                 .collect();
             let mut got = Vec::new();
             run(jobs, tasks, |r| got.push(r.unwrap()));

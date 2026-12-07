@@ -532,8 +532,9 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         tag: "hog",
         text: "full at",
     },
-    // `hog` fills `hogs` within a few milliseconds, and `hogcrash`'s restarts come 500 and
-    // 1000 ms later: they cannot even be started, which a failed start counts as a crash.
+    // `hog` fills `hogs` within a few milliseconds, and `hogcrash`'s restarts come 500 ms
+    // after its first exit and a further 1000 ms after that (1.5 s in all): they cannot even
+    // be started, which a failed start counts as a crash.
     qemu::Step::Seen {
         tag: "hogs",
         text: "hogcrash crashed (not started); gave up, escalating",

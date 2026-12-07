@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -197,9 +197,7 @@ pub fn screenshot(root: &Path, out: &Path, after: u64) -> Result<(), String> {
         .arg(format!("unix:{},server,nowait", sock.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to start qemu: {e}"))?;
+    let child = KillOnDrop::spawn(&mut cmd)?;
     let result = (|| {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut mon = loop {
@@ -229,8 +227,7 @@ pub fn screenshot(root: &Path, out: &Path, after: u64) -> Result<(), String> {
         let _ = mon.write_all(b"quit\n");
         Ok(())
     })();
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     let _ = std::fs::remove_file(&sock);
     result
 }
@@ -248,20 +245,52 @@ pub fn run(
     if headless {
         cmd.args(["-display", "none"]);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to start qemu: {e}"))?;
+    // Killed when this returns, whichever way.
+    let mut child = KillOnDrop::spawn(&mut cmd)?;
     let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s));
     loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             return Ok(status.success());
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            let _ = child.kill();
-            let _ = child.wait();
             return Ok(true);
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A QEMU child that is killed (and waited for) when dropped, however its owner leaves: a
+/// boot task that panics or returns early (an `on_line` or console panic, a failed `try_wait`)
+/// would otherwise leave QEMU running at full speed beside the other boots, since a
+/// [`Child`] does not kill on drop.
+struct KillOnDrop(Child);
+
+impl KillOnDrop {
+    fn spawn(cmd: &mut Command) -> Result<KillOnDrop, String> {
+        cmd.spawn()
+            .map(KillOnDrop)
+            .map_err(|e| format!("failed to start qemu: {e}"))
+    }
+}
+
+impl std::ops::Deref for KillOnDrop {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for KillOnDrop {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        // Errors only mean it has already exited and been reaped.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -283,9 +312,7 @@ pub fn run_test(
     cmd.args(["-display", "none"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to start qemu: {e}"))?;
+    let mut child = KillOnDrop::spawn(&mut cmd)?;
     let out = child.stdout.take().ok_or("qemu has no stdout")?;
     let (tx, rx) = mpsc::channel();
     // Ends when QEMU's stdout closes (it exited or was killed).
@@ -316,11 +343,11 @@ pub fn run_test(
             break status.code();
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
             break None;
         }
     };
+    // Killed if it still runs (the timeout), so that its stdout closes.
+    drop(child);
     // What QEMU wrote before it ended.
     let _ = reader.join();
     for line in rx.try_iter() {
@@ -630,9 +657,7 @@ pub fn run_until(
         }
     }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to start qemu: {e}"))?;
+    let mut child = KillOnDrop::spawn(&mut cmd)?;
     let out = child.stdout.take().ok_or("qemu has no stdout")?;
     let (tx, rx) = mpsc::channel();
     // Ends when QEMU's stdout closes (it exited or was killed).
@@ -701,8 +726,8 @@ pub fn run_until(
         }
     };
     drop(connected);
-    let _ = child.kill();
-    let _ = child.wait();
+    // Killed, so that its stdout closes and the reader ends.
+    drop(child);
     let _ = reader.join();
     if let Some(path) = monitor {
         let _ = std::fs::remove_file(path);
@@ -749,6 +774,28 @@ mod tests {
         assert!(
             args.contains(&"if=none,id=disk0,format=raw,file=target/sumi/boots/a/disk.img".into())
         );
+    }
+
+    #[test]
+    fn a_child_is_killed_when_its_owner_panics() {
+        // A long-running child, owned by code that panics (as a boot task's `on_line` may):
+        // the guard kills it on the way out, so nothing is left running.
+        let pid = std::sync::Mutex::new(None);
+        let unwound = std::panic::catch_unwind(|| {
+            let child = KillOnDrop::spawn(Command::new("sleep").arg("30")).expect("sleep runs");
+            *pid.lock().unwrap() = Some(child.id());
+            panic!("a boot task panicked");
+        });
+        assert!(unwound.is_err());
+        let pid = pid.into_inner().unwrap().expect("the child started");
+        // `kill -0` succeeds only for a process that still exists (it was also reaped).
+        let alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill runs")
+            .success();
+        assert!(!alive, "the child {pid} outlived its owner");
     }
 
     #[test]
