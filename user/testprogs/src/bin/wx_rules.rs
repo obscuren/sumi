@@ -8,6 +8,8 @@
 //! - `executor` (the object, with `READ | MAP`, to which the test adds `EXECUTE`): says
 //!   `handle` with the handle's value; on `refuse` finds `MAP_EXEC` refused and says
 //!   `refused`; on `accept` maps it executable and says `mapped`; on `end` exits.
+//!   `dma_pinned_not_executable` runs the executor alone: the kernel pins the object for DMA
+//!   instead of a writer mapping it.
 //!
 //! Exits with 0 if every check held, otherwise with the number of the first that failed.
 #![no_std]

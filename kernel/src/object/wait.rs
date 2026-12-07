@@ -137,7 +137,11 @@
 //! before a core's timer queue (`timer`), and is never held while a waiter list, an observer
 //! list or a port's queue is taken; the irq table comes before the I/O APIC's lock, which comes
 //! before the vector pool's (`irq`), and none of them is held while a waiter list, an observer
-//! list or a port's queue is taken. A port's lock also nests a taker's thread lock and
+//! list or a port's queue is taken; a DMA object's list of pins comes before a memory object's
+//! uses lock (`dma`, `memory`: a pin is checked and counted under both), and neither is held
+//! while anything else is taken. The uses lock, the PCI configuration lock (`pci`), the
+//! physical-range claims (`memory`) and the per-function DMA table (`dma`) are leaves. A
+//! port's lock also nests a taker's thread lock and
 //! a run queue's (`port`'s "Oldest waiter first"). No handle table or channel owner lock
 //! (`channel`'s `OWNER_LOCK`) is held while notifying: a channel write or read defers its
 //! notify past them ([`Notify`]). An object's own state lock (a channel's core, an exit status,
@@ -150,7 +154,8 @@
 //! end, under its table's lock after the table was emptied. No last reference to a process,
 //! channel end, memory object, thread or port is dropped under any of these locks (see
 //! "Dropping what a post upgraded"); nor to a timer, whose teardown takes a timer queue's
-//! lock, nor to an interrupt, whose teardown takes the irq table's.
+//! lock, nor to an interrupt, whose teardown takes the irq table's, nor to a DMA object, whose
+//! teardown takes the PCI configuration lock and releases memory objects.
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -478,7 +483,7 @@ impl Watch {
 
 impl Waitable {
     /// `object` as a waitable object, or `None` if it has no signals (the debug log, I/O ports,
-    /// a memory object, a quota, a job, an authority).
+    /// a DMA object, a memory object, a quota, a job, an authority).
     pub fn from_object(object: Object) -> Option<Waitable> {
         match object {
             Object::Channel(end) => Some(Waitable::Channel(end)),
@@ -489,6 +494,7 @@ impl Waitable {
             Object::Irq(irq) => Some(Waitable::Irq(irq)),
             Object::DebugLog
             | Object::IoPorts(_)
+            | Object::Dma(_)
             | Object::HardwareAuthority(_)
             | Object::Memory(_)
             | Object::Quota(_)
@@ -587,6 +593,7 @@ pub fn wake_waiters_of(object: &Object) {
         Object::Irq(irq) => irq.waiters().wake_all(),
         Object::DebugLog
         | Object::IoPorts(_)
+        | Object::Dma(_)
         | Object::HardwareAuthority(_)
         | Object::Memory(_)
         | Object::Quota(_)
@@ -642,6 +649,7 @@ pub fn observers_of(object: &Object) -> Option<&Arc<ObserverList>> {
         Object::Irq(irq) => Some(irq.observers()),
         Object::Port(_)
         | Object::IoPorts(_)
+        | Object::Dma(_)
         | Object::HardwareAuthority(_)
         | Object::DebugLog
         | Object::Memory(_)
@@ -663,6 +671,7 @@ fn signals_of(object: &Object) -> u32 {
         Object::Irq(irq) => irq.signals(),
         Object::DebugLog
         | Object::IoPorts(_)
+        | Object::Dma(_)
         | Object::HardwareAuthority(_)
         | Object::Memory(_)
         | Object::Quota(_)

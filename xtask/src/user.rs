@@ -218,6 +218,12 @@ const PROGRAMS: &[Program] = &[
         env: "SUMI_TEST_IRQ_RULES_ELF",
         test_only: true,
     },
+    Program {
+        package: "testprogs",
+        bin: "hw_rules",
+        env: "SUMI_TEST_HW_RULES_ELF",
+        test_only: true,
+    },
 ];
 
 /// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into

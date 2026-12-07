@@ -86,6 +86,7 @@ fn run() -> Result<ExitCode, String> {
         }
         "run" => {
             image::build(&root, &cmdline, false)?;
+            write_disk(&root, false)?;
             let status = qemu::run(
                 &root,
                 qemu::Mode::Interactive,
@@ -123,9 +124,36 @@ fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String
     let root = workspace_root();
     let _lock = lock_esp(&root)?;
     image::build(&root, "", false)?;
+    write_disk(&root, false)?;
     qemu::screenshot(&root, &out, after)?;
     println!("xtask: wrote {}", out.display());
     Ok(ExitCode::SUCCESS)
+}
+
+/// The virtio disk's size: 4 MiB, 8192 sectors.
+const DISK_BYTES: usize = 4 << 20;
+/// A disk sector.
+const SECTOR: usize = 512;
+
+/// The virtio disk's contents: sector `n` begins with `SUMI` and `n` as a little-endian `u32`,
+/// and the rest is zero.
+fn disk_image() -> Vec<u8> {
+    let mut disk = vec![0u8; DISK_BYTES];
+    for (n, sector) in disk.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
+        sector[..4].copy_from_slice(b"SUMI");
+        sector[4..8].copy_from_slice(&(n as u32).to_le_bytes());
+    }
+    disk
+}
+
+/// Writes the virtio disk's image ([`qemu::DISK_IMAGE`]): afresh if `fresh` (before every
+/// test boot), else only if it is missing (`run` keeps what an earlier run wrote).
+fn write_disk(root: &Path, fresh: bool) -> Result<(), String> {
+    let path = root.join(qemu::DISK_IMAGE);
+    if !fresh && path.exists() {
+        return Ok(());
+    }
+    fs::write(&path, disk_image()).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Seconds each test boot may take (QEMU under TCG is slow).
@@ -135,6 +163,7 @@ const TEST_TIMEOUT: u64 = 120;
 /// successfully and its output.
 fn boot_ktest(root: &Path, cmdline: &str, cores: u32) -> Result<qemu::Status, String> {
     image::build(root, cmdline, true)?;
+    write_disk(root, true)?;
     let status = qemu::run(root, qemu::Mode::Test, true, Some(TEST_TIMEOUT), cores)?;
     if !status.success {
         match status.code {
@@ -320,6 +349,18 @@ mod tests {
 
     const FULL: &str =
         "ktest: should_panic_count 0\ntest a::one ... ok\ntest a::two ... ok\nktest: 2 passed\n";
+
+    #[test]
+    fn disk_sectors_are_numbered() {
+        let disk = disk_image();
+        assert_eq!(disk.len(), 8192 * SECTOR);
+        for n in [0usize, 7, 100, 8191] {
+            let sector = &disk[n * SECTOR..(n + 1) * SECTOR];
+            assert_eq!(&sector[..4], b"SUMI");
+            assert_eq!(sector[4..8], (n as u32).to_le_bytes());
+            assert!(sector[8..].iter().all(|&b| b == 0));
+        }
+    }
 
     #[test]
     fn summary_matching_ok_lines_passes() {

@@ -180,6 +180,11 @@ fn main() -> i64 {
         irq_create(hw, IRQ_ISA, 16).err() == Some(Error::Invalid)
     );
     check!(32, irq_create(hw, 2, 0).err() == Some(Error::Invalid));
+    // A line number that is 1 in its low byte: refused whole, not truncated to line 1.
+    check!(
+        29,
+        irq_create_raw(hw, IRQ_ISA, 0x101, 0) == Error::Invalid as i64
+    );
     // One holder per line; free again once closed.
     check!(33, irq_create(hw, IRQ_ISA, 1).err() == Some(Error::Busy));
     check!(34, handle_close(kbd).is_ok());

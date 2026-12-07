@@ -34,7 +34,8 @@ const RESERVED: [Range<u64>; 6] = [
 ];
 
 /// One bit per port: held by a live [`IoPorts`]. A leaf lock (never taken in interrupt
-/// context, but an `IrqSpinLock` like every short kernel lock).
+/// context, but an `IrqSpinLock` like every short kernel lock), held for a word-at-a-time
+/// pass over a range ([`words`]).
 static CLAIMED: IrqSpinLock<[u64; (PORTS / 64) as usize]> =
     IrqSpinLock::new([0; (PORTS / 64) as usize]);
 
@@ -73,14 +74,11 @@ impl IoPorts {
         let charge = Job::charge(job, ChargeKind::KernelBytes, IOPORTS_BYTES)?;
         {
             let mut claimed = CLAIMED.lock();
-            if range
-                .clone()
-                .any(|p| claimed[(p / 64) as usize] & (1 << (p % 64)) != 0)
-            {
+            if words(&range).any(|(w, mask)| claimed[w] & mask != 0) {
                 return Err(Error::Busy);
             }
-            for p in range.clone() {
-                claimed[(p / 64) as usize] |= 1 << (p % 64);
+            for (w, mask) in words(&range) {
+                claimed[w] |= mask;
             }
         }
         // Checked above: both fit 16 bits (`count` ≤ 0x10000 - `base`, and a count of 0x10000
@@ -143,16 +141,33 @@ impl IoPorts {
 
 impl Drop for IoPorts {
     fn drop(&mut self) {
-        let mut claimed = CLAIMED.lock();
         let base = u64::from(self.base);
-        for p in base..base + u64::from(self.count) {
-            claimed[(p / 64) as usize] &= !(1 << (p % 64));
+        let range = base..base + u64::from(self.count);
+        let mut claimed = CLAIMED.lock();
+        for (w, mask) in words(&range) {
+            claimed[w] &= !mask;
         }
     }
 }
 
+/// The words of [`CLAIMED`] that `range` (non-empty, within the ports) touches, each with the
+/// mask of its bits in the range: a whole range is tested or set a word at a time, at most
+/// 1025 steps with interrupts off, not one per port.
+fn words(range: &Range<u64>) -> impl Iterator<Item = (usize, u64)> {
+    let (start, end) = (range.start, range.end);
+    (start / 64..end.div_ceil(64)).map(move |w| {
+        let lo = start.max(w * 64) - w * 64;
+        let hi = end.min(w * 64 + 64) - w * 64;
+        // Bits lo..hi of the word, 0 <= lo < hi <= 64.
+        let mask = (u64::MAX >> (64 - (hi - lo))) << lo;
+        (w as usize, mask)
+    })
+}
+
 #[cfg(feature = "ktest")]
 mod tests {
+    use alloc::vec::Vec;
+
     use sumi_abi::JobLimits;
 
     use super::*;
@@ -185,6 +200,27 @@ mod tests {
         assert_eq!(IoPorts::new(&job, 0xFFFF, 1).err(), Some(Error::Busy));
         drop(top);
         assert_eq!(IoPorts::new(&job, 0xFFFF, 1).map(|_| ()), Ok(()));
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(ioport_claims_by_word, {
+        // The masks: within a word, across words, whole words, the last port.
+        let masks = |start: u64, end: u64| words(&(start..end)).collect::<Vec<_>>();
+        assert_eq!(masks(0x60, 0x61), [(1, 1 << 32)]);
+        assert_eq!(masks(0x3E, 0x42), [(0, 0b11 << 62), (1, 0b11)]);
+        assert_eq!(masks(0x40, 0xC0), [(1, u64::MAX), (2, u64::MAX)]);
+        assert_eq!(masks(0xFFFF, 0x1_0000), [(1023, 1 << 63)]);
+        assert_eq!(masks(0, 64), [(0, u64::MAX)]);
+        // A wide range claims every port in it, and frees them all again.
+        let job = job();
+        let wide = IoPorts::new(&job, 0x1000, 0xF000).expect("free ports");
+        for (base, count) in [(0x1000, 1), (0x8001, 1), (0xFFFF, 1), (0xFF0, 0x20)] {
+            assert_eq!(IoPorts::new(&job, base, count).err(), Some(Error::Busy));
+        }
+        let below = IoPorts::new(&job, 0xFC0, 0x40).expect("just below");
+        drop((wide, below));
+        let again = IoPorts::new(&job, 0xD00, 0xF300).expect("all free again");
+        drop(again);
         assert_eq!(job.usage(), JobLimits::default());
     });
 }

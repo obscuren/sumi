@@ -81,6 +81,13 @@ pub fn free_frames() -> usize {
     with(|a| a.free_frames())
 }
 
+/// Whether `frame` is allocated: handed out and not freed since (ktest builds; false for a
+/// frame the allocator does not manage).
+#[cfg(feature = "ktest")]
+pub fn is_allocated(frame: PhysAddr) -> bool {
+    with(|a| a.is_allocated(frame.as_u64()))
+}
+
 #[cfg(feature = "ktest")]
 mod tests {
     use super::*;
@@ -96,7 +103,9 @@ mod tests {
             p.write_volatile(0xdead_beef_cafe_f00d);
             assert_eq!(p.read_volatile(), 0xdead_beef_cafe_f00d);
         }
+        assert!(is_allocated(f));
         free_frame(f);
+        assert!(!is_allocated(f));
         assert_eq!(free_frames(), before);
     });
 

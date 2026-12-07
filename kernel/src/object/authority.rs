@@ -2,7 +2,8 @@
 //!
 //! - The **hardware authority** ([`HardwareAuthority`]): one, made at boot ([`init`]) and given
 //!   to init, which passes it to the device manager alone. With `HARDWARE`, its holder creates
-//!   hardware objects: interrupts and I/O ports (spec §6.1).
+//!   hardware objects (interrupts, I/O ports, MMIO and DMA objects) and reaches PCI
+//!   configuration space (spec §6.1).
 //! - The **identity authority** ([`IdentityAuthority`]): one, made at boot ([`init`]) and given
 //!   to init. With `SPAWN_AS`, its holder spawns processes acting as any identity.
 //! - The **debug authority** ([`DebugAuthority`]): turns any pid into a process handle with
@@ -18,11 +19,14 @@ use alloc::sync::Arc;
 
 use sumi_abi::{Error, rights};
 
+use crate::arch::x86_64::pci;
 use crate::boot;
 use crate::klog::kwarn;
+use crate::object::dma::Dma;
 use crate::object::ioport::IoPorts;
 use crate::object::irq::Irq;
 use crate::object::job::Job;
+use crate::object::memory::MemoryObject;
 use crate::user::identity::Identity;
 use crate::user::process::Process;
 
@@ -52,6 +56,35 @@ impl HardwareAuthority {
     /// The I/O ports `base .. base + count`, charged to `job` ([`IoPorts::new`]).
     pub fn ioports(&self, job: &Arc<Job>, base: u64, count: u64) -> Result<Arc<IoPorts>, Error> {
         IoPorts::new(job, base, count)
+    }
+
+    /// A physical memory object for the device memory `phys .. phys + size`, charged to `job`
+    /// ([`MemoryObject::create_physical`]).
+    pub fn mmio(&self, job: &Arc<Job>, phys: u64, size: u64) -> Result<Arc<MemoryObject>, Error> {
+        MemoryObject::create_physical(job, phys, size)
+    }
+
+    /// Reads `width` bytes at `offset` of function `bdf`'s PCI configuration space
+    /// ([`pci::config_read`]).
+    pub fn pci_config_read(&self, bdf: u64, offset: u64, width: u64) -> Result<u32, Error> {
+        pci::config_read(bdf, offset, width)
+    }
+
+    /// Writes `width` bytes of `value` at `offset` of function `bdf`'s PCI configuration space
+    /// ([`pci::config_write`]).
+    pub fn pci_config_write(
+        &self,
+        bdf: u64,
+        offset: u64,
+        width: u64,
+        value: u64,
+    ) -> Result<(), Error> {
+        pci::config_write(bdf, offset, width, value)
+    }
+
+    /// The DMA object of PCI function `bdf`, charged to `job` ([`Dma::create`]).
+    pub fn dma(&self, job: &Arc<Job>, bdf: u64) -> Result<Arc<Dma>, Error> {
+        Dma::create(job, bdf)
     }
 }
 

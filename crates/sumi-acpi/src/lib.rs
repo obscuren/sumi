@@ -468,6 +468,10 @@ mod tests {
         mem[last + 1] = 0;
         fix_all(&mut mem);
         assert_eq!(parse(&mem).err(), Some(AcpiError::BadTable));
+        // Nor is an entry of length 1, shorter than its own type and length bytes.
+        mem[last + 1] = 1;
+        fix_all(&mut mem);
+        assert_eq!(parse(&mem).err(), Some(AcpiError::BadTable));
         // An unreadable root table.
         let mut mem = image(false);
         mem[24..32].copy_from_slice(&0x1000u64.to_le_bytes());

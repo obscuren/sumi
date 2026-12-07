@@ -158,6 +158,19 @@ impl<'a> FrameAllocator<'a> {
     pub fn free_frames(&self) -> usize {
         self.free
     }
+
+    /// Whether the frame at `addr` (any address inside it) is one this allocator manages and
+    /// has handed out (or reserved), and not freed since. False for frames it does not manage,
+    /// holes between regions included.
+    pub fn is_allocated(&self, addr: u64) -> bool {
+        let f = addr / FRAME_SIZE;
+        if f < self.base || f >= self.base + self.frames {
+            return false;
+        }
+        let i = f - self.base;
+        let (w, b) = ((i / 64) as usize, i % 64);
+        self.bitmap[self.plane + w] & (1 << b) != 0 && self.bitmap[w] & (1 << b) != 0
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +244,28 @@ mod tests {
         assert_eq!(a.free(all[1]), Ok(()));
         assert_eq!(a.free_frames(), 1);
         assert_eq!(a.alloc(), Some(all[1]));
+    }
+
+    #[test]
+    fn is_allocated_follows_alloc_and_free() {
+        // Two regions with a hole between them.
+        let regions = [r(0x1000, 0x2000), r(0x5000, 0x1000)];
+        let (mut bm, _) = make(&regions);
+        let mut a = FrameAllocator::new(&regions, &mut bm);
+        for addr in [0x1000, 0x2000, 0x5000] {
+            assert!(!a.is_allocated(addr), "{addr:#x} starts free");
+        }
+        let f = a.alloc().unwrap();
+        assert!(a.is_allocated(f));
+        assert!(a.is_allocated(f + 0x123), "any address inside the frame");
+        a.free(f).unwrap();
+        assert!(!a.is_allocated(f));
+        a.reserve(0x5000, 0x1000);
+        assert!(a.is_allocated(0x5000), "reserved counts as handed out");
+        // Frames it does not manage: frame 0, the hole, past the end, far away.
+        for addr in [0, 0x3000, 0x4000, 0x6000, u64::MAX] {
+            assert!(!a.is_allocated(addr), "{addr:#x} is not managed");
+        }
     }
 
     #[test]

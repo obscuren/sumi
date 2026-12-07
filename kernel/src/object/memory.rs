@@ -10,26 +10,41 @@
 //! (`vmo_create_charged`) is charged to the quota's job instead, and holds its pages of the
 //! quota until it is destroyed (see `quota`).
 //!
+//! # Physical objects
+//!
+//! A *physical* object ([`MemoryObject::create_physical`], `mmio_create`, spec §6.5) names a
+//! fixed range of device memory instead: it owns no frames, and frees none when it dies. Its
+//! range never overlaps memory the kernel owns (RAM as the boot memory map lists it, the local
+//! APIC's page, the I/O APICs' pages: `AccessDenied`), and at most one live physical object
+//! holds a page ([`CLAIMED`], `Busy`). It is charged as kernel bytes only (its record). It is
+//! mapped uncached (`vmm`), never executable; the kernel never copies to or from it
+//! (`vmo_read`, `vmo_write` are `Invalid`), since device registers are accessed through the
+//! mapping with the widths the device needs; and it cannot be pinned for DMA.
+//!
 //! # W^X across mappings
 //!
 //! No object is ever writable and executable at once, in one address space or across several
 //! (spec §8.3). Each object counts its mappings, its writable mappings (and writes under way,
-//! [`Writer`]) and its executable ones, under a lock of its own ([`Uses`]): a writable mapping
-//! or a write is refused while an executable mapping exists, and an executable mapping while
-//! a writable one or a write does. Checking and counting are one step under that lock, so two
-//! spaces mapping an object at the same time cannot both pass. A mapping leaves the counts only
-//! once its pages are out of every TLB (see [`MappedObject`]), so a stale writable translation
-//! never meets a new executable one.
+//! [`Writer`]), its executable ones and its DMA pins ([`Pinned`]: a device may write it), under
+//! a lock of its own ([`Uses`]): a writable mapping or a write is refused while an executable
+//! mapping exists, an executable mapping while a writable one, a write or a pin does, and a pin
+//! while an executable mapping does. Checking and counting are one step under that lock, so
+//! two spaces mapping an object at the same time (or a mapping and a pin) cannot both pass. A
+//! mapping leaves the counts only once its pages are out of every TLB (see [`MappedObject`]),
+//! so a stale writable translation never meets a new executable one.
 //!
 //! The lock is a leaf: nothing is taken under it. It is an `IrqSpinLock` because an address
-//! space can be dropped, its mappings with it, with interrupts off.
+//! space can be dropped, its mappings with it, with interrupts off. A DMA object takes it
+//! under its own list of pins (`dma`).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use sumi_abi::{Error, rights};
 use x86_64::PhysAddr;
 
+use crate::arch::x86_64::{apic, ioapic};
 use crate::boot;
 use crate::mm::pmm;
 use crate::mm::vmm::Access;
@@ -46,21 +61,38 @@ pub const VMO_RIGHTS: u32 =
 /// The heap an object takes besides its list of frames: the object in its `Arc`.
 const VMO_BYTES: u64 = (size_of::<MemoryObject>() + 2 * size_of::<usize>()) as u64;
 
-/// A fixed-size set of zeroed pages.
+/// Physical objects lie below this address (spec §6.5): the most a page-table entry can name.
+const PHYSICAL_LIMIT: u64 = 1 << 52;
+
+/// The ranges (`start..end`, page aligned) live physical objects hold: at most one holder per
+/// page. A leaf lock; an `IrqSpinLock` because a physical object can be dropped with
+/// interrupts off (with an address space that maps it).
+static CLAIMED: IrqSpinLock<Vec<Range<u64>>> = IrqSpinLock::new(Vec::new());
+
+/// A fixed-size set of zeroed pages, or a fixed range of device memory (see the module docs).
 pub struct MemoryObject {
-    /// One frame per page, in order; owned by the object and freed when it is dropped.
-    frames: Vec<PhysAddr>,
-    /// Its mappings and writes, for W^X across mappings (see the module docs).
+    kind: Kind,
+    /// Its mappings, writes and pins, for W^X across mappings (see the module docs).
     uses: IrqSpinLock<Uses>,
-    /// The frames (`Frames`) and the heap the object takes (`KernelBytes`).
-    _charges: [Charge; 2],
+    /// The frames (`Frames`), for an object with pages of its own.
+    _frames_charge: Option<Charge>,
+    /// The heap the object takes (`KernelBytes`).
+    _heap_charge: Charge,
     /// Its pages of the quota it was made against, if any; given back after the charges.
     _quota: Option<QuotaPages>,
 }
 
+/// What a memory object's pages are.
+enum Kind {
+    /// Frames of its own, one per page, in order; freed when it is dropped.
+    Paged(Vec<PhysAddr>),
+    /// `pages` pages of device memory from `base`, claimed in [`CLAIMED`] while it lives.
+    Physical { base: PhysAddr, pages: u64 },
+}
+
 /// What holds a memory object besides its handles, counted under its lock (see the module
-/// docs). Each count is bounded by kernel memory: a mapping has a charged record, and a
-/// write runs on a thread.
+/// docs). Each count is bounded by kernel memory: a mapping and a pin have a charged record,
+/// and a write runs on a thread.
 #[derive(Default)]
 struct Uses {
     /// The address-space mappings that hold the object.
@@ -69,6 +101,8 @@ struct Uses {
     writable: usize,
     /// Its executable mappings.
     executable: usize,
+    /// Its DMA pins ([`Pinned`]).
+    pinned: usize,
 }
 
 impl MemoryObject {
@@ -80,6 +114,48 @@ impl MemoryObject {
         let frames_charge = Job::charge(job, ChargeKind::Frames, pages)?;
         let heap_charge = Job::charge(job, ChargeKind::KernelBytes, heap_bytes(pages))?;
         MemoryObject::fill(pages, [frames_charge, heap_charge], None)
+    }
+
+    /// A physical object for the device memory `phys .. phys + size`, its record charged to
+    /// `job` (see the module docs). `Invalid` unless `phys` and `size` are multiples of 4096,
+    /// `size` > 0 and the range ends at or below 2^52; `AccessDenied` if it overlaps memory the
+    /// kernel owns; `NoMemory` if `job` has no room; `Busy` if it overlaps a live physical
+    /// object's range.
+    pub fn create_physical(job: &Arc<Job>, phys: u64, size: u64) -> Result<Arc<Self>, Error> {
+        if size == 0 || !phys.is_multiple_of(PAGE_SIZE) || !size.is_multiple_of(PAGE_SIZE) {
+            return Err(Error::Invalid);
+        }
+        let range = match phys.checked_add(size) {
+            Some(end) if end <= PHYSICAL_LIMIT => phys..end,
+            _ => return Err(Error::Invalid),
+        };
+        if kernel_owns(&range) {
+            return Err(Error::AccessDenied);
+        }
+        let heap_charge = Job::charge(job, ChargeKind::KernelBytes, VMO_BYTES)?;
+        {
+            let mut claimed = CLAIMED.lock();
+            if claimed
+                .iter()
+                .any(|c| c.start < range.end && range.start < c.end)
+            {
+                return Err(Error::Busy);
+            }
+            // Room first, so the push cannot fail: the list only ever grows to the most
+            // physical objects alive at once, each charged.
+            claimed.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            claimed.push(range);
+        }
+        Ok(Arc::new(MemoryObject {
+            kind: Kind::Physical {
+                base: PhysAddr::new(phys),
+                pages: size / PAGE_SIZE,
+            },
+            uses: IrqSpinLock::new(Uses::default()),
+            _frames_charge: None,
+            _heap_charge: heap_charge,
+            _quota: None,
+        }))
     }
 
     /// A memory object of `size` bytes, as [`MemoryObject::create`] makes, made against
@@ -111,7 +187,7 @@ impl MemoryObject {
     /// `NoMemory` if memory ran out; the frames taken so far are freed then.
     fn fill(
         pages: u64,
-        charges: [Charge; 2],
+        [frames_charge, heap_charge]: [Charge; 2],
         quota: Option<QuotaPages>,
     ) -> Result<Arc<MemoryObject>, Error> {
         let mut frames = Vec::new();
@@ -131,22 +207,50 @@ impl MemoryObject {
             frames.push(frame);
         }
         Ok(Arc::new(MemoryObject {
-            frames,
+            kind: Kind::Paged(frames),
             uses: IrqSpinLock::new(Uses::default()),
-            _charges: charges,
+            _frames_charge: Some(frames_charge),
+            _heap_charge: heap_charge,
             _quota: quota,
         }))
     }
 
-    /// The size in bytes, a multiple of 4096.
-    pub fn size(&self) -> u64 {
-        self.frames.len() as u64 * PAGE_SIZE
+    /// How many pages it has.
+    pub fn page_count(&self) -> u64 {
+        match &self.kind {
+            Kind::Paged(frames) => frames.len() as u64,
+            Kind::Physical { pages, .. } => *pages,
+        }
     }
 
-    /// The frames, one per page in order, for an address space to map. They stay the
-    /// object's: whoever maps them must unmap them before dropping its reference.
-    pub fn frames(&self) -> &[PhysAddr] {
-        &self.frames
+    /// The size in bytes, a multiple of 4096 (below 2^52 for a physical object, and within
+    /// the machine's memory for any other, so it cannot overflow).
+    pub fn size(&self) -> u64 {
+        self.page_count() * PAGE_SIZE
+    }
+
+    /// The physical address of page `page` (< [`page_count`](Self::page_count)), for an
+    /// address space to map. A frame stays the object's: whoever maps it must unmap it before
+    /// dropping its reference.
+    pub fn frame(&self, page: u64) -> PhysAddr {
+        assert!(page < self.page_count(), "memory: page out of range");
+        match &self.kind {
+            Kind::Paged(frames) => frames[page as usize],
+            Kind::Physical { base, .. } => *base + page * PAGE_SIZE,
+        }
+    }
+
+    /// Whether it is a physical object (device memory, see the module docs).
+    pub fn is_physical(&self) -> bool {
+        matches!(self.kind, Kind::Physical { .. })
+    }
+
+    /// Its own frames, one per page in order; `None` for a physical object.
+    fn own_frames(&self) -> Option<&[PhysAddr]> {
+        match &self.kind {
+            Kind::Paged(frames) => Some(frames),
+            Kind::Physical { .. } => None,
+        }
     }
 
     /// How many mappings hold the object now.
@@ -155,18 +259,27 @@ impl MemoryObject {
         self.uses.lock().mappings
     }
 
+    /// How many DMA pins hold the object now (ktest builds).
+    #[cfg(feature = "ktest")]
+    pub fn pins(&self) -> usize {
+        self.uses.lock().pinned
+    }
+
     /// Records a new mapping of the object that allows `access` (see [`MappedObject`]), unless
     /// it would make the object writable and executable at once (see the module docs):
-    /// `Invalid` for `ReadExecute` while the object has a writable mapping anywhere or a write
-    /// is under way, and for `ReadWrite` while it has an executable mapping anywhere. The
-    /// check and the count are one step under the object's lock.
+    /// `Invalid` for `ReadExecute` while the object has a writable mapping anywhere, a write
+    /// is under way or a DMA pin holds it, or if it is physical, and for `ReadWrite` while it
+    /// has an executable mapping anywhere. The check and the count are one step under the
+    /// object's lock.
     pub fn mapped(self: &Arc<Self>, access: Access) -> Result<MappedObject, Error> {
         let mut uses = self.uses.lock();
         match access {
             Access::Read => {}
             Access::ReadWrite if uses.executable > 0 => return Err(Error::Invalid),
             Access::ReadWrite => uses.writable += 1,
-            Access::ReadExecute if uses.writable > 0 => return Err(Error::Invalid),
+            Access::ReadExecute if uses.writable > 0 || uses.pinned > 0 || self.is_physical() => {
+                return Err(Error::Invalid);
+            }
             Access::ReadExecute => uses.executable += 1,
         }
         uses.mappings += 1;
@@ -177,10 +290,31 @@ impl MemoryObject {
         })
     }
 
+    /// Pins the object for a device's DMA (`dma`): `Invalid` if it is physical or has an
+    /// executable mapping anywhere. Until the returned [`Pinned`] is dropped the object lives,
+    /// with its frames, and cannot be mapped executable (see the module docs). The check and
+    /// the count are one step under the object's lock.
+    pub fn pin(self: &Arc<Self>) -> Result<Pinned, Error> {
+        if self.is_physical() {
+            return Err(Error::Invalid);
+        }
+        let mut uses = self.uses.lock();
+        if uses.executable > 0 {
+            return Err(Error::Invalid);
+        }
+        uses.pinned += 1;
+        drop(uses);
+        Ok(Pinned(self.clone()))
+    }
+
     /// Starts writing to the object from the kernel side: `Invalid` while it has an
-    /// executable mapping anywhere. Until the returned [`Writer`] is dropped the object counts
-    /// as writable, so it cannot be mapped executable meanwhile (see the module docs).
+    /// executable mapping anywhere, or if it is physical. Until the returned [`Writer`] is
+    /// dropped the object counts as writable, so it cannot be mapped executable meanwhile (see
+    /// the module docs).
     pub fn writer(&self) -> Result<Writer<'_>, Error> {
+        if self.is_physical() {
+            return Err(Error::Invalid);
+        }
         let mut uses = self.uses.lock();
         if uses.executable > 0 {
             return Err(Error::Invalid);
@@ -189,8 +323,13 @@ impl MemoryObject {
         Ok(Writer(self))
     }
 
-    /// Checks that `offset..offset + len` lies inside the object: `Invalid` if not.
+    /// Checks that the kernel may copy `offset..offset + len` of the object: `Invalid` if it
+    /// does not lie inside the object, or if the object is physical (device memory is accessed
+    /// through mappings only).
     pub fn check_range(&self, offset: u64, len: u64) -> Result<(), Error> {
+        if self.is_physical() {
+            return Err(Error::Invalid);
+        }
         match offset.checked_add(len) {
             Some(end) if end <= self.size() => Ok(()),
             _ => Err(Error::Invalid),
@@ -217,14 +356,13 @@ impl MemoryObject {
         Ok(())
     }
 
-    /// Splits `offset..offset + len` (inside the object) at page boundaries; calls `f` with
-    /// each piece's address through the HHDM and its range within `0..len`.
-    fn for_each_piece(
-        &self,
-        offset: u64,
-        len: usize,
-        mut f: impl FnMut(*mut u8, core::ops::Range<usize>),
-    ) {
+    /// Splits `offset..offset + len` (inside the object, which is not physical: see
+    /// [`check_range`](Self::check_range)) at page boundaries; calls `f` with each piece's
+    /// address through the HHDM and its range within `0..len`.
+    fn for_each_piece(&self, offset: u64, len: usize, mut f: impl FnMut(*mut u8, Range<usize>)) {
+        let frames = self
+            .own_frames()
+            .expect("memory: the kernel copies only objects with frames of their own");
         let mut done = 0;
         while done < len {
             let at = offset + done as u64;
@@ -232,7 +370,7 @@ impl MemoryObject {
             let n = (len - done).min((PAGE_SIZE - within) as usize);
             // SAFETY: (pointer arithmetic only) `within < PAGE_SIZE`, so the address stays
             // inside the frame.
-            let ptr = unsafe { hhdm(self.frames[page as usize]).add(within as usize) };
+            let ptr = unsafe { hhdm(frames[page as usize]).add(within as usize) };
             f(ptr, done..done + n);
             done += n;
         }
@@ -243,6 +381,7 @@ impl core::fmt::Debug for MemoryObject {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         f.debug_struct("MemoryObject")
             .field("size", &self.size())
+            .field("physical", &self.is_physical())
             .finish_non_exhaustive()
     }
 }
@@ -270,17 +409,82 @@ fn hhdm(frame: PhysAddr) -> *mut u8 {
     (boot::hhdm_offset() + frame.as_u64()) as *mut u8
 }
 
+/// Whether `range` overlaps memory the kernel owns (spec §6.5): a memory-map entry of a kind
+/// that is RAM to the kernel (usable, bootloader-reclaimable, kernel and modules, ACPI
+/// reclaimable or NVS, framebuffer), the local APIC's register page or an I/O APIC's.
+fn kernel_owns(range: &Range<u64>) -> bool {
+    use boot::memmap::{
+        ACPI_NVS, ACPI_RECLAIMABLE, BOOTLOADER_RECLAIMABLE, EXECUTABLE_AND_MODULES, FRAMEBUFFER,
+        USABLE,
+    };
+    const OWNED: [u64; 6] = [
+        USABLE,
+        BOOTLOADER_RECLAIMABLE,
+        EXECUTABLE_AND_MODULES,
+        ACPI_RECLAIMABLE,
+        ACPI_NVS,
+        FRAMEBUFFER,
+    ];
+    let overlaps = |start: u64, len: u64| {
+        let end = start.saturating_add(len);
+        start < range.end && range.start < end
+    };
+    if boot::memory_map()
+        .iter()
+        .any(|e| OWNED.contains(&e.kind) && overlaps(e.base, e.length))
+    {
+        return true;
+    }
+    let page = |address: u64| address & !(PAGE_SIZE - 1);
+    if overlaps(page(apic::registers_phys()), PAGE_SIZE) {
+        return true;
+    }
+    let mut ioapic = false;
+    ioapic::each(|info| ioapic |= overlaps(page(info.address), PAGE_SIZE));
+    ioapic
+}
+
 impl Drop for MemoryObject {
-    /// Frees the frames. No mapping is left: each one holds the object.
+    /// Frees the frames, or gives a physical object's range back. No mapping is left: each
+    /// one holds the object; nor a pin, which holds it too.
     fn drop(&mut self) {
         debug_assert_eq!(
             self.uses.get_mut().mappings,
             0,
             "memory: dropped while mapped"
         );
-        for &frame in &self.frames {
-            pmm::free_frame(frame);
+        match &self.kind {
+            Kind::Paged(frames) => {
+                for &frame in frames {
+                    pmm::free_frame(frame);
+                }
+            }
+            Kind::Physical { base, .. } => {
+                let mut claimed = CLAIMED.lock();
+                let i = claimed
+                    .iter()
+                    .position(|c| c.start == base.as_u64())
+                    .expect("memory: a physical object's range is claimed");
+                claimed.swap_remove(i);
+            }
         }
+    }
+}
+
+/// A DMA pin of a memory object ([`MemoryObject::pin`]): it holds the object, which counts it
+/// in its uses while it lives, so the object cannot be mapped executable meanwhile.
+pub struct Pinned(Arc<MemoryObject>);
+
+impl Pinned {
+    /// The object.
+    pub fn object(&self) -> &Arc<MemoryObject> {
+        &self.0
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        self.0.uses.lock().pinned -= 1;
     }
 }
 
@@ -438,6 +642,150 @@ mod tests {
         drop(large);
         assert_eq!(client.usage(), JobLimits::default());
         assert_eq!(pmm::free_frames(), free);
+    });
+
+    ktest!(mmio_mapping_uncached, {
+        use x86_64::VirtAddr;
+        use x86_64::structures::paging::PageTableFlags;
+
+        use crate::arch::x86_64::pci;
+        use crate::mm::vmm::{AddressSpace, MapError};
+        use crate::object::dma::tests::DISK;
+        use crate::user::usercopy::read_translated;
+
+        // The virtio disk's BAR 4: device memory no live object holds.
+        let low = pci::config_read(DISK, 0x20, 4).expect("BAR 4");
+        let high = pci::config_read(DISK, 0x24, 4).expect("BAR 5");
+        let bar = (u64::from(high) << 32) | u64::from(low & !0xF);
+        assert!(
+            bar != 0 && bar.is_multiple_of(PAGE_SIZE),
+            "BAR 4 at {bar:#x}"
+        );
+        let job = job(JobLimits::UNLIMITED);
+        let free = pmm::free_frames();
+        let mmio = MemoryObject::create_physical(&job, bar, 2 * PAGE_SIZE).expect("not held");
+        assert!(mmio.is_physical());
+        assert_eq!(
+            (mmio.size(), mmio.frame(1).as_u64()),
+            (8192, bar + PAGE_SIZE)
+        );
+        assert_eq!(
+            pmm::free_frames(),
+            free,
+            "a physical object takes no frames"
+        );
+        assert_eq!(job.usage().frames, 0);
+        assert!(job.usage().kernel_bytes >= VMO_BYTES);
+        // One holder per page; RAM is the kernel's.
+        assert_eq!(
+            MemoryObject::create_physical(&job, bar + PAGE_SIZE, PAGE_SIZE).err(),
+            Some(Error::Busy)
+        );
+        assert_eq!(
+            MemoryObject::create_physical(&job, 0x10_0000, PAGE_SIZE).err(),
+            Some(Error::AccessDenied)
+        );
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
+        let at = VirtAddr::new(0x1000_0000);
+        space
+            .map_object(at, &mmio, Access::ReadWrite)
+            .expect("mapped");
+        // Uncached, and the device's own pages.
+        let uncached = PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH;
+        for i in 0..2 {
+            let (pa, flags) = space.translate(at + i * PAGE_SIZE).expect("mapped");
+            assert_eq!(pa.as_u64(), bar + i * PAGE_SIZE);
+            assert!(flags.contains(uncached), "page {i}: {flags:?}");
+            assert!(flags.contains(PageTableFlags::NO_EXECUTE));
+        }
+        // Never executable, never copied by the kernel, never pinned; and a reader of the
+        // process's memory does not read device registers through it.
+        let mut other = AddressSpace::new_user(&job).expect("a PML4 frame");
+        assert_eq!(
+            other.map_object(at, &mmio, Access::ReadExecute),
+            Err(MapError::WriteExecute)
+        );
+        let mut buf = [0u8; 4];
+        assert_eq!(mmio.read(0, &mut buf), Err(Error::Invalid));
+        assert_eq!(mmio.write(0, &buf), Err(Error::Invalid));
+        assert_eq!(mmio.pin().err(), Some(Error::Invalid));
+        assert_eq!(
+            read_translated(&space, at.as_u64(), &mut buf),
+            Err(Error::Fault)
+        );
+        // An object with frames of its own is mapped cached, and read through.
+        let paged = MemoryObject::create(&job, PAGE_SIZE).expect("room");
+        paged.write(0, b"ram!").unwrap();
+        let ram = VirtAddr::new(0x2000_0000);
+        space.map_object(ram, &paged, Access::Read).expect("mapped");
+        let (_, flags) = space.translate(ram).expect("mapped");
+        assert!(!flags.intersects(uncached));
+        assert_eq!(read_translated(&space, ram.as_u64(), &mut buf), Ok(()));
+        assert_eq!(&buf, b"ram!");
+        // Unmapped and closed, its pages are free again; none was ever given to the allocator.
+        drop((space, other, paged));
+        assert_eq!(mmio.mappings(), 0);
+        drop(mmio);
+        let again = MemoryObject::create_physical(&job, bar, PAGE_SIZE).expect("free again");
+        drop(again);
+        assert_eq!(pmm::free_frames(), free);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(physical_ranges_checked, {
+        let job = job(JobLimits::UNLIMITED);
+        let create = |phys: u64, size: u64| MemoryObject::create_physical(&job, phys, size).err();
+        // Alignment, size, the 2^52 bound, overflow.
+        assert_eq!(create(0x1_0000_0008, PAGE_SIZE), Some(Error::Invalid));
+        assert_eq!(create(0x1_0000_0000, 100), Some(Error::Invalid));
+        assert_eq!(create(0x1_0000_0000, 0), Some(Error::Invalid));
+        assert_eq!(
+            create(PHYSICAL_LIMIT - PAGE_SIZE, 2 * PAGE_SIZE),
+            Some(Error::Invalid)
+        );
+        assert_eq!(
+            create(u64::MAX - PAGE_SIZE + 1, PAGE_SIZE),
+            Some(Error::Invalid)
+        );
+        // The local APIC and every I/O APIC, alone or reached into.
+        let lapic = apic::registers_phys() & !(PAGE_SIZE - 1);
+        assert_eq!(create(lapic, PAGE_SIZE), Some(Error::AccessDenied));
+        assert_eq!(
+            create(lapic - PAGE_SIZE, 2 * PAGE_SIZE),
+            Some(Error::AccessDenied)
+        );
+        let mut ioapics = Vec::new();
+        ioapic::each(|info| ioapics.push(info.address & !(PAGE_SIZE - 1)));
+        assert!(!ioapics.is_empty());
+        for address in ioapics {
+            assert_eq!(create(address, PAGE_SIZE), Some(Error::AccessDenied));
+        }
+        // Every memory-map entry the kernel owns, at its first and last page.
+        for e in boot::memory_map() {
+            let owned = [
+                boot::memmap::USABLE,
+                boot::memmap::BOOTLOADER_RECLAIMABLE,
+                boot::memmap::EXECUTABLE_AND_MODULES,
+                boot::memmap::ACPI_RECLAIMABLE,
+                boot::memmap::ACPI_NVS,
+                boot::memmap::FRAMEBUFFER,
+            ];
+            if !owned.contains(&e.kind) || e.length < PAGE_SIZE {
+                continue;
+            }
+            let first = e.base & !(PAGE_SIZE - 1);
+            let last = (e.base + e.length - 1) & !(PAGE_SIZE - 1);
+            for page in [first, last] {
+                assert_eq!(
+                    create(page, PAGE_SIZE),
+                    Some(Error::AccessDenied),
+                    "kind {} at {page:#x}",
+                    e.kind
+                );
+            }
+        }
+        // Nothing was charged.
+        assert_eq!(job.usage(), JobLimits::default());
     });
 
     ktest!(vmo_limit_fails_cleanly, {

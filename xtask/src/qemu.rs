@@ -31,8 +31,8 @@ pub struct Status {
 /// The number of cores QEMU gives the machine, but for the single-core test boot.
 pub const CORES: u32 = 4;
 
-/// The QEMU command shared by every mode (machine, serial, firmware and the ESP), for a
-/// machine with `cores` cores.
+/// The QEMU command shared by every mode (machine, serial, firmware, the ESP and the virtio
+/// disk), for a machine with `cores` cores.
 fn base_command(root: &Path, cores: u32) -> Command {
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.current_dir(root)
@@ -61,9 +61,26 @@ fn base_command(root: &Path, cores: u32) -> Command {
             "-drive",
             "if=pflash,format=raw,file=target/sumi/ovmf-vars.fd",
         ])
-        .args(["-drive", "format=raw,file=fat:rw:target/sumi/esp"]);
+        // The ESP as an IDE disk that the firmware boots first, and the virtio disk always at
+        // 00:03.0, without the legacy interface (modern virtio only).
+        .args([
+            "-drive",
+            "if=none,id=esp,format=raw,file=fat:rw:target/sumi/esp",
+        ])
+        .args(["-device", "ide-hd,drive=esp,bootindex=0"])
+        .args([
+            "-drive",
+            &format!("if=none,id=disk0,format=raw,file={DISK_IMAGE}"),
+        ])
+        .args([
+            "-device",
+            "virtio-blk-pci,drive=disk0,disable-legacy=on,addr=0x3",
+        ]);
     cmd
 }
+
+/// The virtio disk's image, relative to the workspace root (see `main::write_disk`).
+pub const DISK_IMAGE: &str = "target/sumi/disk.img";
 
 /// Boots headless with a QEMU monitor, waits `after` seconds, saves a PNG screendump of the
 /// display to `out` and quits QEMU.

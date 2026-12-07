@@ -10,7 +10,7 @@ use x86_64::{PhysAddr, VirtAddr};
 
 use super::{ioapic, percpu};
 use crate::boot;
-use crate::klog::kok;
+use crate::klog::{kok, kwarn};
 use crate::mm::vmm;
 
 /// How an ISA interrupt line is wired.
@@ -72,16 +72,29 @@ pub fn init() {
     let destination = percpu::get(0).expect("core 0").apic_id();
     let mut found = 0;
     for io in madt.ioapics() {
-        let info = ioapic::add(io.id, u64::from(io.address), io.gsi_base, destination);
-        kok!(
-            tag: "acpi",
-            "ioapic {} at {:#x}, gsi {}-{}",
-            info.id,
-            info.address,
-            info.gsi_base,
-            info.gsi_base + info.lines - 1
-        );
-        found += 1;
+        match ioapic::add(io.id, u64::from(io.address), io.gsi_base, destination) {
+            Ok(info) => {
+                // `add` checked that the last GSI fits.
+                let last = info.gsi_base + (info.lines - 1);
+                kok!(
+                    tag: "acpi",
+                    "ioapic {} at {:#x}, gsi {}-{}",
+                    info.id,
+                    info.address,
+                    info.gsi_base,
+                    last
+                );
+                found += 1;
+            }
+            Err(info) => kwarn!(
+                tag: "acpi",
+                "ioapic {} at {:#x}: gsi base {} with {} lines passes the last GSI; ignored",
+                info.id,
+                info.address,
+                info.gsi_base,
+                info.lines
+            ),
+        }
     }
     assert!(found > 0, "acpi: the MADT lists no I/O APIC");
     let mut isa: [IsaRoute; 16] = core::array::from_fn(|line| IsaRoute {

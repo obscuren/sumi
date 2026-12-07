@@ -88,6 +88,12 @@ fn write(reg: usize, value: u32) {
     unsafe { base.add(reg).cast::<u32>().write_volatile(value) }
 }
 
+/// The physical address of the local APIC's register page (the same on every core), as the
+/// bootstrap core found it; 0 before [`init`]. Kernel-owned memory: refused to MMIO objects.
+pub fn registers_phys() -> u64 {
+    BASE_PHYS.load(Ordering::Relaxed)
+}
+
 /// Signals end-of-interrupt for the interrupt being serviced.
 pub fn eoi() {
     write(REG_EOI, 0);

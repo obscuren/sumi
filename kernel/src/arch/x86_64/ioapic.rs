@@ -94,8 +94,9 @@ static DESTINATION: AtomicU32 = AtomicU32::new(0);
 
 /// Maps the I/O APIC `id` at physical `address` serving GSIs from `gsi_base`, masks every
 /// entry, and returns what it found. Every interrupt routed through it later goes to the core
-/// with APIC id `destination`. Boot only; panics if there are more than [`MAX_IOAPICS`].
-pub fn add(id: u8, address: u64, gsi_base: u32, destination: u32) -> Info {
+/// with APIC id `destination`. `Err` (with what it found) if its GSIs would pass `u32::MAX`:
+/// it is left masked and not used. Boot only; panics if there are more than [`MAX_IOAPICS`].
+pub fn add(id: u8, address: u64, gsi_base: u32, destination: u32) -> Result<Info, Info> {
     DESTINATION.store(destination, Ordering::Relaxed);
     let base = vmm::map_mmio(PhysAddr::new(address), 0x1000).as_u64();
     let mut controllers = CONTROLLERS.lock();
@@ -114,17 +115,21 @@ pub fn add(id: u8, address: u64, gsi_base: u32, destination: u32) -> Info {
     };
     // Bits 16..24 of the version register: the highest redirection entry's index.
     controller.info.lines = ((controller.read(REG_VERSION) >> 16) & 0xff) + 1;
+    // Masked by index, before the GSIs are known to be sound: a rejected controller raises
+    // nothing either.
     for i in 0..controller.info.lines {
-        let (low, _) = controller.entry(gsi_base + i);
-        controller.write(low, ENTRY_MASKED);
+        controller.write(REG_REDIRECTION + 2 * i, ENTRY_MASKED);
     }
     let info = controller.info;
+    // Its last GSI must fit 32 bits: a firmware table could put the base near `u32::MAX`.
+    if gsi_base.checked_add(info.lines - 1).is_none() {
+        return Err(info);
+    }
     *slot = Some(controller);
-    info
+    Ok(info)
 }
 
 /// Calls `f` for each I/O APIC.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and Task 6's MMIO)
 pub fn each(mut f: impl FnMut(Info)) {
     for c in CONTROLLERS.lock().iter().flatten() {
         f(c.info);

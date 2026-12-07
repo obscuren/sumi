@@ -6,6 +6,7 @@ pub mod fpu;
 pub mod gdt;
 pub mod idt;
 pub mod ioapic;
+pub mod pci;
 pub mod percpu;
 pub mod pit;
 pub mod serial;

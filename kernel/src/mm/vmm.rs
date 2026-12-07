@@ -520,8 +520,9 @@ impl AddressSpace {
     }
 
     /// Maps the whole memory object `object` at `start` (user address spaces only), readable
-    /// by user code, plus writable or executable as `access` says. Each page maps the object's
-    /// frame, which stays the object's; the mapping holds the object until it is removed by
+    /// by user code, plus writable or executable as `access` says; a physical object (device
+    /// memory) uncached, with `NO_CACHE | WRITE_THROUGH`. Each page maps the object's frame,
+    /// which stays the object's; the mapping holds the object until it is removed by
     /// [`unmap_object`](Self::unmap_object) or the address space is dropped.
     ///
     /// Fails with `Unaligned` if `start` is not page aligned, `NotUserAddress` if the range
@@ -553,8 +554,9 @@ impl AddressSpace {
             _ => return Err(MapError::NotUserAddress),
         }
         // `start + i * PAGE_SIZE < USER_TOP`, so each page address is canonical.
-        let page = |i: usize| VirtAddr::new(start + i as u64 * PAGE_SIZE);
-        if (0..object.frames().len()).any(|i| self.translate(page(i)).is_some()) {
+        let page = |i: u64| VirtAddr::new(start + i * PAGE_SIZE);
+        let pages = object.page_count();
+        if (0..pages).any(|i| self.translate(page(i)).is_some()) {
             return Err(MapError::AlreadyMapped);
         }
         // Counted before any page is mapped: from here on no other space can map the object
@@ -571,15 +573,19 @@ impl AddressSpace {
             object: mapped,
             _charge: charge,
         });
-        let flags = PageTableFlags::PRESENT
+        let mut flags = PageTableFlags::PRESENT
             | PageTableFlags::USER_ACCESSIBLE
             | match access {
                 Access::Read => PageTableFlags::NO_EXECUTE,
                 Access::ReadWrite => PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
                 Access::ReadExecute => PageTableFlags::empty(),
             };
-        for (i, &frame) in object.frames().iter().enumerate() {
-            if let Err(e) = self.map_page(page(i), frame, flags) {
+        if object.is_physical() {
+            // Device memory: uncached, so every access reaches the device in order.
+            flags |= PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH;
+        }
+        for i in 0..pages {
+            if let Err(e) = self.map_page(page(i), object.frame(i), flags) {
                 for done in 0..i {
                     self.unmap_page(page(done))
                         .expect("vmm: a page just mapped is mapped");
@@ -624,8 +630,8 @@ impl AddressSpace {
 
     /// Takes the pages of `mapping` out of the page tables.
     fn unmap_pages(&mut self, mapping: &Mapping) {
-        for i in 0..mapping.object.object().frames().len() {
-            let page = VirtAddr::new(mapping.start + i as u64 * PAGE_SIZE);
+        for i in 0..mapping.object.object().page_count() {
+            let page = VirtAddr::new(mapping.start + i * PAGE_SIZE);
             self.unmap_page(page)
                 .expect("vmm: a memory-object mapping stays mapped");
         }
@@ -962,8 +968,8 @@ mod tests {
         // Both map the object's own frames, with the flags asked for.
         let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         let mask = user | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
-        for (i, &frame) in vmo.frames().iter().enumerate() {
-            let off = i as u64 * 0x1000;
+        for i in 0..vmo.page_count() {
+            let (frame, off) = (vmo.frame(i), i * 0x1000);
             let (pa, f) = a.translate(at_a + off).expect("mapped");
             assert_eq!((pa, f & mask), (frame, mask));
             let (pa, f) = b.translate(at_b + off).expect("mapped");

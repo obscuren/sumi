@@ -12,23 +12,24 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub use sumi_abi::{
-    DEBUG_PROCESS_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle, IOPORT_RIGHTS, IRQ_ISA,
-    IRQ_MSI, IRQ_RIGHTS, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, MAP_EXEC, MAP_WRITE, MAX_GROUPS,
-    MsgInfo, MsiInfo, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS,
-    PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet, ProcessStatus,
-    QUOTA_RIGHTS, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE,
-    STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS,
-    TIMER_RIGHTS, WAIT_FOREVER, rights,
+    DEBUG_PROCESS_RIGHTS, DMA_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle, IOPORT_RIGHTS,
+    IRQ_ISA, IRQ_MSI, IRQ_RIGHTS, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, MAP_EXEC, MAP_WRITE,
+    MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER,
+    PORT_RIGHTS, PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet,
+    ProcessStatus, QUOTA_RIGHTS, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
+    SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp,
+    THREAD_RIGHTS, TIMER_RIGHTS, WAIT_FOREVER, rights,
 };
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
-    SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
-    SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE,
-    SYS_IOPORT_READ, SYS_IOPORT_WRITE, SYS_IRQ_ACK, SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_KILL,
-    SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_PORT_CREATE, SYS_PORT_QUEUE,
-    SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE,
-    SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
-    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
+    SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_DMA_CREATE,
+    SYS_DMA_PIN, SYS_DMA_UNPIN, SYS_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE,
+    SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE, SYS_IOPORT_READ, SYS_IOPORT_WRITE, SYS_IRQ_ACK,
+    SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS,
+    SYS_JOB_USAGE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
+    SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
+    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE,
+    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
     SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
     SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
@@ -503,6 +504,103 @@ pub fn ioport_write(io: Handle, port: u16, width: u8, value: u32) -> Result<(), 
             0,
             0,
         ],
+    ))
+    .map(|_| ())
+}
+
+/// Creates a physical memory object for the device memory `phys .. phys + size` (both
+/// multiples of 4096) through the hardware authority `hw` (which needs [`rights::HARDWARE`]).
+/// Its handle has [`MMIO_RIGHTS`]: map it with [`vmo_map`] (uncached) and access the device's
+/// registers through the mapping.
+pub fn mmio_create(hw: Handle, phys: u64, size: u64) -> Result<Handle, Error> {
+    handle(syscall6(
+        SYS_MMIO_CREATE,
+        [hw.0 as u64, phys, size, 0, 0, 0],
+    ))
+}
+
+/// Reads `width` bytes (1, 2 or 4) at `offset` of the PCI configuration space of function
+/// `bdf` (`bus << 8 | device << 3 | function`), through the hardware authority `hw`.
+pub fn pci_config_read(hw: Handle, bdf: u16, offset: u8, width: u8) -> Result<u32, Error> {
+    let value = check(pci_config_read_raw(
+        hw,
+        u64::from(bdf),
+        u64::from(offset),
+        u64::from(width),
+    ))?;
+    u32::try_from(value).map_err(|_| Error::Invalid)
+}
+
+/// The raw `pci_config_read(hw, bdf, offset, width)` system call, with any arguments: returns
+/// the value or a negative [`Error`] code.
+pub fn pci_config_read_raw(hw: Handle, bdf: u64, offset: u64, width: u64) -> i64 {
+    syscall6(SYS_PCI_CONFIG_READ, [hw.0 as u64, bdf, offset, width, 0, 0])
+}
+
+/// Writes the low `width` bytes (1, 2 or 4) of `value` at `offset` of the PCI configuration
+/// space of function `bdf`, through the hardware authority `hw`.
+pub fn pci_config_write(
+    hw: Handle,
+    bdf: u16,
+    offset: u8,
+    width: u8,
+    value: u32,
+) -> Result<(), Error> {
+    check(pci_config_write_raw(
+        hw,
+        u64::from(bdf),
+        u64::from(offset),
+        u64::from(width),
+        u64::from(value),
+    ))
+    .map(|_| ())
+}
+
+/// The raw `pci_config_write(hw, bdf, offset, width, value)` system call, with any arguments:
+/// returns 0 or a negative [`Error`] code.
+pub fn pci_config_write_raw(hw: Handle, bdf: u64, offset: u64, width: u64, value: u64) -> i64 {
+    syscall6(
+        SYS_PCI_CONFIG_WRITE,
+        [hw.0 as u64, bdf, offset, width, value, 0],
+    )
+}
+
+/// Creates the DMA object of PCI function `bdf` through the hardware authority `hw`; its
+/// handle has [`DMA_RIGHTS`]. When its last handle is closed, the kernel turns the function's
+/// bus mastering off before it releases the pins.
+pub fn dma_create(hw: Handle, bdf: u16) -> Result<Handle, Error> {
+    handle(dma_create_raw(hw, u64::from(bdf)))
+}
+
+/// The raw `dma_create(hw, bdf)` system call, with any arguments: returns a handle value or a
+/// negative [`Error`] code.
+pub fn dma_create_raw(hw: Handle, bdf: u64) -> i64 {
+    syscall6(SYS_DMA_CREATE, [hw.0 as u64, bdf, 0, 0, 0, 0])
+}
+
+/// Pins the memory object `vmo` to the DMA object `dma` and writes the physical address of
+/// each of its pages to `out`; returns how many pages it has. `Invalid` if `out` is too short.
+pub fn dma_pin(dma: Handle, vmo: Handle, out: &mut [u64]) -> Result<usize, Error> {
+    let pages = check(dma_pin_raw(
+        dma,
+        vmo,
+        out.as_mut_ptr() as u64,
+        out.len() as u64,
+    ))?;
+    usize::try_from(pages).map_err(|_| Error::Invalid)
+}
+
+/// The raw `dma_pin(dma, vmo, out, max)` system call, with any arguments: returns the number of
+/// pages or a negative [`Error`] code.
+pub fn dma_pin_raw(dma: Handle, vmo: Handle, out: u64, max: u64) -> i64 {
+    syscall6(SYS_DMA_PIN, [dma.0 as u64, vmo.0 as u64, out, max, 0, 0])
+}
+
+/// Releases the pin of `vmo` on the DMA object `dma`.
+pub fn dma_unpin(dma: Handle, vmo: Handle) -> Result<(), Error> {
+    check(syscall6(
+        SYS_DMA_UNPIN,
+        [dma.0 as u64, vmo.0 as u64, 0, 0, 0, 0],
     ))
     .map(|_| ())
 }

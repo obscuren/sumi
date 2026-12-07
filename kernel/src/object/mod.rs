@@ -2,6 +2,7 @@
 
 pub mod authority;
 pub mod channel;
+pub mod dma;
 pub mod futex;
 pub mod handle;
 pub mod ioport;
@@ -36,6 +37,8 @@ pub enum Object {
     Irq(Arc<irq::Irq>),
     /// A range of I/O ports.
     IoPorts(Arc<ioport::IoPorts>),
+    /// A PCI function's DMA object: memory objects pinned for its device.
+    Dma(Arc<dma::Dma>),
     /// A memory object.
     Memory(Arc<memory::MemoryObject>),
     /// A quota: `WRITE` lets the holder create memory objects charged to the job that made it.

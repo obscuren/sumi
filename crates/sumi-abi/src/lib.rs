@@ -107,8 +107,9 @@ pub const SYS_WAIT_ONE: u64 = 9;
 pub const SYS_VMO_CREATE: u64 = 14;
 /// `vmo_write(h, offset, ptr, len)`: copies `len` bytes from `ptr` into the memory object `h`
 /// at `offset`; `h` needs [`rights::WRITE`]. Returns 0. Errors: for `h` `BadHandle`,
-/// `WrongType` or `AccessDenied`; `Invalid` if `offset + len` passes the object's size, or
-/// while the object is mapped executable anywhere (W^X across mappings: see [`SYS_VMO_MAP`]);
+/// `WrongType` or `AccessDenied`; `Invalid` if `offset + len` passes the object's size, if
+/// the object is physical ([`SYS_MMIO_CREATE`]), or while it is mapped executable anywhere
+/// (W^X across mappings: see [`SYS_VMO_MAP`]);
 /// `Fault` if the bytes are not readable user memory. That is checked before anything is
 /// written, but if another thread unmaps them during the call, the copy stops there with
 /// `Fault` and the object keeps what was written before it. Likewise if the caller's process is
@@ -123,7 +124,8 @@ pub const SYS_VMO_READ: u64 = 16;
 /// `vmo_map(h, addr, flags)`: maps the whole memory object `h` at `addr` in the caller's
 /// address space, readable, plus writable for [`MAP_WRITE`] or executable for [`MAP_EXEC`].
 /// Returns `addr`. The mapping keeps the object alive until it is unmapped, also after `h` is
-/// closed. Its record is charged to the caller's job, and so are page tables made for it.
+/// closed. Its record is charged to the caller's job, and so are page tables made for it. A
+/// physical object ([`SYS_MMIO_CREATE`]) is mapped uncached.
 ///
 /// Errors, in this order: for `h` `BadHandle` or `WrongType`; `Invalid` for unknown flag bits
 /// or for `MAP_WRITE | MAP_EXEC` (W^X: never both); `AccessDenied` unless `h` has
@@ -133,7 +135,8 @@ pub const SYS_VMO_READ: u64 = 16;
 /// `Invalid` for `MAP_EXEC` while the object is mapped writable anywhere (in any process) or
 /// a [`SYS_VMO_WRITE`] to it is under way, and for `MAP_WRITE` while it is mapped executable
 /// anywhere (W^X across mappings: no object is ever writable and executable at once);
-/// `NoMemory` if the caller's job has no room.
+/// `Invalid` for `MAP_EXEC` while the object is pinned for DMA ([`SYS_DMA_PIN`]), or if it is
+/// physical; `NoMemory` if the caller's job has no room.
 pub const SYS_VMO_MAP: u64 = 17;
 /// `vmo_unmap(addr)`: removes the whole memory-object mapping that starts at `addr` from the
 /// caller's address space. Returns 0. `Invalid` if no mapping starts at `addr` (an address
@@ -469,6 +472,76 @@ pub const SYS_IOPORT_READ: u64 = 48;
 /// Errors: for `io` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` for another width,
 /// a port outside the range, or a value that does not fit `width` bytes.
 pub const SYS_IOPORT_WRITE: u64 = 49;
+/// `mmio_create(hw, phys, size)`: creates a *physical* memory object for the device memory
+/// `phys .. phys + size` and returns its handle, with [`MMIO_RIGHTS`] (never `EXECUTE`, never
+/// `DUPLICATE`). `hw` is the hardware authority, with [`rights::HARDWARE`]. At most one live
+/// object holds a page of device memory.
+///
+/// The object names fixed physical pages and owns no memory: it is mapped with [`SYS_VMO_MAP`]
+/// (uncached, so every access reaches the device; never [`MAP_EXEC`]) and read and written
+/// through that mapping, with the widths the device needs. [`SYS_VMO_READ`],
+/// [`SYS_VMO_WRITE`] and [`SYS_DMA_PIN`] on it are `Invalid`. Only its record is charged to
+/// the caller's job.
+///
+/// Errors: for `hw` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if `phys` or `size`
+/// is not a multiple of 4096, `size` is 0, or the range does not lie below 2^52;
+/// `AccessDenied` if it overlaps memory the kernel owns (RAM, as the boot memory map lists it:
+/// usable, bootloader-reclaimable, kernel and modules, ACPI tables and NVS, the framebuffer;
+/// the local APIC's page; an I/O APIC's page); `Busy` if it overlaps a live physical object;
+/// `NoMemory` if the caller's job or handle table has no room.
+pub const SYS_MMIO_CREATE: u64 = 50;
+/// `pci_config_read(hw, bdf, offset, width)`: reads `width` bytes (1, 2 or 4) at `offset` of
+/// the PCI configuration space of function `bdf` (`bus << 8 | device << 3 | function`) and
+/// returns the value. `hw` is the hardware authority, with [`rights::HARDWARE`]. The kernel
+/// does the address write and the data access as one step, so callers never interleave.
+/// Only the first 256 bytes are reachable (the legacy mechanism).
+///
+/// Errors: for `hw` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if `bdf` passes
+/// 0xFFFF, `offset` is 256 or more or not a multiple of `width`, or `width` is not 1, 2 or 4.
+pub const SYS_PCI_CONFIG_READ: u64 = 51;
+/// `pci_config_write(hw, bdf, offset, width, value)`: writes the low `width` bytes of `value`
+/// at `offset` of function `bdf`'s configuration space, as [`SYS_PCI_CONFIG_READ`] reads.
+/// Returns 0.
+///
+/// Errors: as for [`SYS_PCI_CONFIG_READ`], and `Invalid` if `value` does not fit `width`
+/// bytes.
+pub const SYS_PCI_CONFIG_WRITE: u64 = 52;
+/// `dma_create(hw, bdf)`: creates a DMA object for PCI function `bdf` and returns its handle,
+/// with [`DMA_RIGHTS`]. `hw` is the hardware authority, with [`rights::HARDWARE`]. It holds
+/// the memory objects pinned to it ([`SYS_DMA_PIN`]) for the function's device to read and
+/// write.
+///
+/// **Quarantine:** when its last handle is closed, the kernel first clears Bus Master Enable
+/// in the function's PCI command register (stopping the device's DMA), and only then releases
+/// every pin. So a device can never write into memory that was freed and reused.
+///
+/// Errors: for `hw` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if `bdf` passes
+/// 0xFFFF; `Busy` while a live DMA object exists for the function; `NoMemory` if the caller's
+/// job or handle table has no room.
+pub const SYS_DMA_CREATE: u64 = 53;
+/// `dma_pin(dma, vmo, out: *mut u64, max)`: pins the whole memory object `vmo` to the DMA
+/// object `dma` and writes the physical address of each of its pages, in order, to `out`
+/// (one `u64` per page). Returns the number of pages. `dma` needs [`rights::WRITE`], `vmo`
+/// [`rights::READ`] and [`rights::WRITE`]. A pinned object stays alive, with its pages, while
+/// it is pinned, even once every handle and mapping is gone; it cannot be mapped executable
+/// meanwhile ([`SYS_VMO_MAP`] with [`MAP_EXEC`] is `Invalid`). The pin's record is charged to
+/// the caller's job.
+///
+/// The addresses are written before the pin is made: if writing them faults, nothing is
+/// pinned and the call returns `Fault`.
+///
+/// Errors: for `dma` and then `vmo` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if
+/// `vmo` is a physical object ([`SYS_MMIO_CREATE`]), has more pages than `max`, is mapped
+/// executable anywhere, or is already pinned to `dma`; `NoMemory` if the caller's job has no
+/// room; `Fault` as above.
+pub const SYS_DMA_PIN: u64 = 54;
+/// `dma_unpin(dma, vmo)`: releases the pin of the memory object `vmo` on the DMA object `dma`,
+/// which needs [`rights::WRITE`]. Returns 0. The caller stops the device from using its pages
+/// first.
+///
+/// Errors: for `dma` and then `vmo` `BadHandle` or `WrongType`, and `AccessDenied` for `dma`;
+/// `Invalid` if `vmo` is not pinned to `dma`.
+pub const SYS_DMA_UNPIN: u64 = 55;
 /// `quota_create(max_pages)`: creates a quota bound to the caller's own job: the right to
 /// charge up to `max_pages` pages of memory objects to that job ([`SYS_VMO_CREATE_CHARGED`]).
 /// Returns its handle, with [`QUOTA_RIGHTS`]. A client hands it to a service (keeping, if it
@@ -555,6 +628,13 @@ pub const QUOTA_RIGHTS: u32 = rights::READ | rights::WRITE | rights::DUPLICATE |
 pub const IRQ_RIGHTS: u32 = rights::WAIT | rights::WRITE | rights::TRANSFER;
 /// The rights of an I/O port handle `ioport_create` returns.
 pub const IOPORT_RIGHTS: u32 = rights::READ | rights::WRITE | rights::TRANSFER;
+/// The rights of a physical memory object's handle, as `mmio_create` returns it: never
+/// `EXECUTE`, and no `DUPLICATE`, so a device's registers have one holder.
+pub const MMIO_RIGHTS: u32 = rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER;
+/// The rights of a DMA object's handle, as `dma_create` returns it. `DUPLICATE`: the device
+/// manager keeps its own handle and gives the driver a duplicate, so the pins outlive a
+/// driver's death until the device manager lets go.
+pub const DMA_RIGHTS: u32 = rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
 /// The rights of the hardware authority's handle, which init is given and passes to the device
 /// manager.
 pub const HARDWARE_AUTHORITY_RIGHTS: u32 = rights::HARDWARE | rights::DUPLICATE | rights::TRANSFER;
@@ -1039,7 +1119,8 @@ pub enum Error {
     WrongType = -10,
     /// The futex word does not hold the expected value (`futex_wait`).
     ValueChanged = -11,
-    /// A live object already holds the resource (an interrupt line, an I/O port).
+    /// A live object already holds the resource (an interrupt line, an I/O port, a page of
+    /// device memory, a PCI function's DMA).
     Busy = -12,
 }
 
@@ -1191,6 +1272,25 @@ mod tests {
                 SYS_IOPORT_WRITE
             ),
             (45, 46, 47, 48, 49)
+        );
+        assert_eq!(
+            (
+                SYS_MMIO_CREATE,
+                SYS_PCI_CONFIG_READ,
+                SYS_PCI_CONFIG_WRITE,
+                SYS_DMA_CREATE,
+                SYS_DMA_PIN,
+                SYS_DMA_UNPIN
+            ),
+            (50, 51, 52, 53, 54, 55)
+        );
+        assert_eq!(
+            MMIO_RIGHTS,
+            rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER
+        );
+        assert_eq!(
+            DMA_RIGHTS,
+            rights::WRITE | rights::DUPLICATE | rights::TRANSFER
         );
         assert_eq!((IRQ_ISA, IRQ_MSI), (0, 1));
         assert_eq!(IRQ_RIGHTS, rights::WAIT | rights::WRITE | rights::TRANSFER);

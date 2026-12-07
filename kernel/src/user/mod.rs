@@ -182,6 +182,12 @@ pub static TEST_WX_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_WX_RULES_EL
 #[cfg(feature = "ktest")]
 pub static TEST_IRQ_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_IRQ_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises MMIO objects, PCI configuration access and DMA
+/// objects on QEMU's virtio disk (`debug_log`, `hardware_authority`); exits with 0 if every
+/// rule held.
+#[cfg(feature = "ktest")]
+pub static TEST_HW_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HW_RULES_ELF"));
+
 /// What init is started with (ruling R4): its bootstrap handles, and their names (each
 /// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority`,
 /// `hardware_authority`, `echo_elf` and `cores_elf` (memory objects holding [`ECHO_ELF`] and
@@ -1720,6 +1726,65 @@ mod tests {
         assert_eq!(vmo.mappings(), 0);
         assert_eq!(vmo.write(0, b"k"), Ok(()));
         drop((writer, executor, writer_ctl, executor_ctl, vmo));
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(dma_pinned_not_executable, {
+        // P9: an object pinned for DMA is never mapped executable (a device may write it), and
+        // an object mapped executable is never pinned. The `wx_rules` executor is given EXECUTE
+        // through the test hook and tries `MAP_EXEC` while the kernel pins and unpins.
+        use crate::object::dma::Dma;
+        use crate::object::dma::tests::ABSENT;
+
+        let job = child_job();
+        let vmo = MemoryObject::create(&job, 4096).expect("room for a memory object");
+        let dma = Dma::create(&job, ABSENT).expect("the function is free");
+        let (ours, theirs) = channel::create(&job).expect("room for a channel");
+        let (_, executor) = process::spawn(
+            &job,
+            TEST_WX_RULES_ELF,
+            "executor",
+            Identity::ROOT,
+            alloc::vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::Channel(theirs), channel::END_RIGHTS),
+                (Object::Memory(vmo.clone()), rights::READ | rights::MAP),
+            ],
+            b"debug_log\0ctl\0executor\0",
+        )
+        .expect("wx_rules loads");
+        let said = |expected: &[u8]| {
+            assert_eq!(
+                receive(&ours).as_deref(),
+                Some(expected),
+                "executor {:?} (the number of its first failed check)",
+                executor.status()
+            );
+        };
+        let report = receive(&ours).expect("the executor reports its handle");
+        assert_eq!((report.len(), &report[..6]), (10, &b"handle"[..]));
+        let h = Handle(u32::from_le_bytes(report[6..].try_into().unwrap()));
+        assert_eq!(test_hooks::grant_execute(&executor, h), Ok(()));
+        // Pinned: `MAP_EXEC` is refused.
+        dma.pin(&vmo, &job).expect("pinned");
+        send(&ours, b"refuse");
+        said(b"refused");
+        // Unpinned: it may be executable.
+        dma.unpin(&vmo).expect("pinned");
+        send(&ours, b"accept");
+        said(b"mapped");
+        // Mapped executable: it cannot be pinned.
+        assert_eq!(dma.pin(&vmo, &job), Err(Error::Invalid));
+        assert_eq!(vmo.pins(), 0);
+        send(&ours, b"end");
+        assert_eq!(
+            ended(&executor),
+            Some(Exited(0)),
+            "the executor's first failed check"
+        );
+        // Its mapping is gone with it: the object can be pinned again.
+        assert_eq!(dma.pin(&vmo, &job), Ok(()));
+        drop((executor, ours, dma, vmo));
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 
