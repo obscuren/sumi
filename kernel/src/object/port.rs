@@ -327,8 +327,9 @@ impl Port {
     }
 
     /// Links the packet of the observation `obs`, set to `packet`, at the tail of the queue and
-    /// wakes the first taker and the threads waiting for the port's signal. Never allocates or fails. Called by `ObserverList::notify`, under the
-    /// observation's list's lock, holding this port.
+    /// wakes the first taker and the threads waiting for the port's signal. Never allocates or
+    /// fails. Called by `ObserverList::notify`, under the observation's list's lock, holding
+    /// this port.
     ///
     /// # Safety
     ///
@@ -1028,8 +1029,9 @@ mod tests {
         // Each round: a packet posted for an observation; a reader takes it while the
         // observation's handle is closed. Even rounds close inside the reader's window between
         // take and consume (the cancel must leave the observation to the reader); odd rounds
-        // close after giving the reader a varying head start, and either may come first. A user packet queued after
-        // the close ends the reader's wait if the cancel took the signal packet back.
+        // close after giving the reader a varying head start, and either may come first. A
+        // user packet queued after the close ends the reader's wait if the cancel took the
+        // signal packet back.
         const ROUNDS: u32 = 40;
         let job = job();
         let (mut read, mut withdrawn, mut skipped) = (0, 0, 0);

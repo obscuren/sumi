@@ -141,21 +141,25 @@
 //! uses lock (`dma`, `memory`: a pin is checked and counted under both), and neither is held
 //! while anything else is taken. The uses lock, the PCI configuration lock (`pci`), the
 //! physical-range claims (`memory`), the I/O port claims (`ioport`), the rejected I/O APIC
-//! pages (`ioapic`) and the per-function DMA table (`dma`) are leaves. A port's lock also
-//! nests a taker's thread lock and a run queue's (`port`'s "Oldest waiter first"). No handle table or channel owner lock
-//! (`channel`'s `OWNER_LOCK`) is held while notifying: a channel write or read defers its
-//! notify past them ([`Notify`]). An object's own state lock (a channel's core, an exit status,
-//! a timer's state) is never held while an observer list, a port's queue or a waiter list is
-//! taken: `wake_all` and `notify` are called after it is released. It may be taken under an
+//! pages (`ioapic`) and the per-function DMA table (`dma`) are leaves. So is a job's lists lock
+//! (`job`): only `Weak` upgrades and list edits (which may allocate) happen under it. It is also
+//! taken in interrupt context: a port, interrupt or observation torn down in the tick or a device's
+//! handler can release a charge that holds a job's last `Arc`, and `Drop for Job` then takes the
+//! parent's lists lock (`job`'s `Drop`; `timer`'s "What a fire may drop last"). A port's lock also
+//! nests a taker's thread lock and a run queue's (`port`'s "Oldest waiter first"). No handle table
+//! or channel owner lock (`channel`'s `OWNER_LOCK`) is held while notifying: a channel write or
+//! read defers its notify past them ([`Notify`]). An object's own state lock (a channel's core, an
+//! exit status, a timer's state) is never held while an observer list, a port's queue or a waiter
+//! list is taken: `wake_all` and `notify` are called after it is released. It may be taken under an
 //! observer list's lock: a notify (and `observe`'s check) reads the object's signals there, and
-//! lets go of it before it takes a port's lock. A process's list of threads nests the handle
-//! table only to insert a thread's handle; no cancel runs under it. Cancels run under the
-//! handle table they take the handle out of (closing, moving, spawning) or, at a process's
-//! end, under its table's lock after the table was emptied. No last reference to a process,
-//! channel end, memory object, thread or port is dropped under any of these locks (see
-//! "Dropping what a post upgraded"); nor to a timer, whose teardown takes a timer queue's
-//! lock, nor to an interrupt, whose teardown takes the irq table's, nor to a DMA object, whose
-//! teardown takes the PCI configuration lock and releases memory objects.
+//! lets go of it before it takes a port's lock. A process's list of threads nests the handle table
+//! only to insert a thread's handle; no cancel runs under it. Cancels run under the handle table
+//! they take the handle out of (closing, moving, spawning) or, at a process's end, under its
+//! table's lock after the table was emptied. No last reference to a process, channel end, memory
+//! object, thread or port is dropped under any of these locks (see "Dropping what a post
+//! upgraded"); nor to a timer, whose teardown takes a timer queue's lock, nor to an interrupt,
+//! whose teardown takes the irq table's, nor to a DMA object, whose teardown takes the PCI
+//! configuration lock and releases memory objects.
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};

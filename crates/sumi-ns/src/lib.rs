@@ -69,7 +69,8 @@ pub const SCOPE_HANDLES_PER_PID: usize = 128;
 /// What is left of the table for `ma`'s own handles, which no pool covers: `debug_log`,
 /// `admin`, the port and the first `/boot` mount (4), a message's handles while `ma` handles
 /// it (16), a deposit's quota and memory object (2), and `own_pid`'s channel pair at start
-/// (2): 24 of 4096 − 3072 − 128 − 384 = 512, so the table can never fill.
+/// (2): 24 of 4096 − 3072 − 128 − 384 = 512, so live handles can never fill the table.
+/// Slots the kernel retires (a generation run out) still can (spec §11.5 as built).
 pub const OWN_HANDLES: usize = HANDLE_TABLE - CLIENT_HANDLES - ADMIN_HANDLES - SCOPE_HANDLES;
 const _: () = assert!(OWN_HANDLES >= 4 + sumi_abi::MSG_MAX_HANDLES + 2 + 2);
 /// The largest derived view, in bytes of [`Namespace::view_size`] (16 pages); a larger one is

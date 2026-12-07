@@ -379,13 +379,15 @@ The namespace service adds `Derive`, `Bind`, `Unbind` and `BindScope` on view co
 ### 11.5 What it serves and holds [proposal]
 - Started by `mizu` itself, first and outside the config (§12.5), in a job with fixed limits (`kernel_bytes` 8 MiB, `frames` 8192, `processes` 1, `threads` 1, `max_priority` 24), with: `debug_log`; `boot`, a node connection to init's `/boot` server; `admin`, the server end of init's system-view connection (scope `/`).
 - Per client process (by stamped pid) it accepts at most 64 connections to its own directories and 64 derived views, and at most 3072 client connections in all; beyond that, `NoMemory`. A service's handle table holds 4096 handles, so these caps are what keep clients from filling it (§16 records the general problem). An open that `ma` receives stamped with its own pid (forwarded to itself through a mount) counts against its `on_behalf_of` pid.
-- [as built: Task 10 review rulings; `sumi_ns`'s constants] **Every handle `ma` keeps for someone is paid from a pool**, so its 4096-entry table never fills:
+- [as built: Task 10 review rulings; `sumi_ns`'s constants] **Every handle `ma` keeps for someone is paid from a pool**, so the handles it keeps never fill its 4096-entry table:
   - **clients:** 3072 in all, at most 512 per pid: their directory connections, their derived views' connections and the `add` mounts those views hold (a derived view costs 1 + its adds);
   - **init's admin connection:** a pool of its own, 128: the scope connections it gives out, the mounts it binds, the connections and views it makes there;
   - **other scope holders** (supervisors, the device manager): 384 in all, at most 128 per pid;
   - **`ma`'s own:** the 512 left (`debug_log`, `admin`, its port, the first `/boot` mount, a message's handles while it handles it, a deposit's quota and memory object).
 
   The pool is split because a single one lets clients exhaust it and lock init out of `Bind` (and a supervisor out of rebinding a restarted service), which is what these caps exist to prevent. Only the admin connection and init's `/boot` mount cost nothing; **no other mount is ever unpaid**: a bind or rebind whose payer is at its cap is `NoMemory` and leaves the old mount as it was, except that a payer at its cap may rebind its own mount in place (the charge moves to the new mount), so a restarted service can return under its name.
+
+  [as built: final review I4] **The pools bound live handles only; the table can still fill.** A handle slot whose 19-bit generation runs out (about 524 000 reuses) is retired for good, and a message brings up to 16 handles that `ma` closes when the message is malformed. So about 16.8 M garbage messages retire the 512 slots of `ma`'s own headroom (the pools' guarantee breaks), and about 134 M retire the whole table, after which every open is `NoMemory` and `ma` stalls for good. Every long-lived server is exposed the same way, `mizu`'s `/boot` server included. Not a memory-safety hole and not reachable by anything on main (every program comes from the ramdisk); the kernel fix is the first item of phase 7's design (follow-ups, "Phase 6: services — deferred", Kernel).
 - [as built: Task 10 review rulings] **`ma`'s heap is bounded by its own caps**, not by client deposits (its death is unrecoverable, §11.7): a derived view is at most 64 KiB of `view_size` (16 pages; `NoMemory` beyond), and the bytes of live nodes and views are counted, per pool, until each node is freed (a node outlives its view while another view links it): clients 12 MiB in all and at most 2 MiB per pid, init 2 MiB, other scope holders 2 MiB; a derive or bind past them is `NoMemory`.
 - [as built: Task 10 ruling] **A view's deposit (§11.4) is freed when its last connection closes**, even while views derived from it keep its nodes alive: the client stops paying for nodes it still makes `ma` hold, up to its 2 MiB share. A charging inaccuracy, not a denial of service (the node budget above bounds the heap); tying deposits to node lifetime is a follow-up.
 - It never trusts a message: every request is decoded by `sumi-proto` and any decode error is answered `BAD_MESSAGE` (or, for an `Open`, ends with closing the server end).
@@ -439,7 +441,8 @@ window_s = 60
 ns = /boot /svc /dev
 bind = /svc
 # As built (pre-flight F42): below the drivers' level, so a busy app cannot starve a driver.
-limits = max_priority:16
+# As built (final review I1): frames and kernel bytes capped too (see below).
+limits = kernel_bytes:24M frames:65536 max_priority:16
 
 [service echo]
 parent = apps
@@ -462,6 +465,12 @@ restart = never
 - Kinds: `service`, `supervisor`. Names are unique, 1–32 bytes of `[a-z0-9-]`. `parent` names `mizu` or an earlier `supervisor`.
 - Keys: `parent`, `program` (services; a `/boot` path), `restart` (`always`, `on-crash`, `never`; default `on-crash`), `max_restarts` (default 5), `window_s` (default 60), `backoff_min_ms` (default 100), `backoff_max_ms` (default 5000), `ns` (paths kept from the parent's view), `bind` (a bind scope at or below the parent's), `publish` (a path inside the parent's bind scope), `grants` (`job`; `hardware_authority` and `identity_authority` for root's direct children only), `limits` (`kernel_bytes`, `frames`, `processes`, `threads`, `max_priority`; sizes accept `K` and `M`). `ma` is not in the config: `mizu` starts it before reading the file (§12.5).
 - A supervisor's `ns` and `bind` must cover what its children ask for. That is checked when the config is loaded, not when a child starts.
+- [as built: final review I1] **A job limit is a cap, not a reservation**, so every child of `mizu` has a `frames` and a `kernel_bytes` cap. A charge is raised on every ancestor up to the root, and the root's pools (the kernel heap less 8 MiB: 56 MiB; the frames free at boot less 1024: about 98 500 under QEMU's 512 MiB) are shared by everything. `ma`'s own limits (§11.5) therefore guarantee it nothing: an app that took the root's frames or kernel bytes first (a leak is enough) would make `ma`'s next heap chunk fail, and `ma`'s death stops the system (§11.7); `mizu`'s heap is charged to the root and would fail the same way. The caps are sized so that, with `ma`'s, they sum to less than the root's pools and leave room for `mizu` itself (measured: about 520 frames and well under 1 MiB of kernel bytes):
+  - `etc/services.conf`: `apps` 65 536 frames and 24 MiB, beside `ma`'s and `fudebako`'s 8192 frames and 8 MiB each: 81 920 frames and 40 MiB in all.
+  - The test configuration (§15.3): `tests` 65 536 frames and 24 MiB, `crashy` and `flaky` 2048 frames and 2 MiB each: 86 016 frames and 44 MiB in all.
+  - `sumi-config`'s host test checks both sums against the root's pools less 8192 frames and 8 MiB for `mizu`; `selftest`'s `frames_cap` fills `tests` to its cap and checks that `NoMemory` came from that cap and that `ma` and `mizu` still answer.
+
+  A cap protects only what lies outside it: inside `apps`, the children share its cap with each other and with their supervisor, so a leak there can end the `apps` supervisor (which `mizu` restarts, killing the subtree). The numbers are sized for QEMU's 512 MiB; a smaller machine needs smaller caps. The real fix, a guaranteed minimum (a reservation) for the services that cannot be restarted, or `ma` and `mizu` growing their heaps to their caps' bound at start, is a phase 7 design item (follow-ups, phase 7's design agenda).
 - **Any error stops the whole config**: unknown key or kind, duplicate name, unknown parent, a child asking for more than its parent has. `mizu` logs the line and the reason (`mizu  services.conf:14: unknown key "restrat"`), starts nothing from the config (the namespace service and `/boot` are already up), and waits. A half-started system is harder to understand than a stopped one.
 
 ### 12.4 Restarts, backoff, giving up and escalating [decided: policy, backoff, cap, escalation; numbers proposal]

@@ -20,8 +20,8 @@
 //! 3. **The loop** (spec §6.3): an interrupt's packet → acknowledge → read the data port
 //!    while the status register's bit 0 is set, routing each byte by bit 5 to the mouse's or
 //!    the keyboard's decoder (`sumi-ps2`) → the events (`sumi-input`) to the readers →
-//!    re-arm. A key's make while it is down is value 2 (autorepeat). The wheel is passed on with the device's
-//!    sign (positive: rolled toward the user, scrolling down, like y).
+//!    re-arm. A key's make while it is down is value 2 (autorepeat). The wheel is passed on
+//!    with the device's sign (positive: rolled toward the user, scrolling down, like y).
 //!
 //! Exit codes: 1 a bootstrap handle is missing or the device is not a PS/2 controller; 2 the
 //! controller does not answer; 3 no port or server; 4 the port failed.

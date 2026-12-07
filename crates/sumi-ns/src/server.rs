@@ -16,8 +16,10 @@
 //! - **Caps** (spec §11.5): per client pid, [`CONNECTIONS_PER_PID`] directory connections
 //!   (`Open`, `BindScope`) and as many derived views. Beyond them, `NoMemory`.
 //! - **Handles** (review fix rounds 1 and 2): every handle `ma` keeps for someone is paid
-//!   from a pool, so that its table never fills ([`OWN_HANDLES`](crate::OWN_HANDLES) has the
-//!   arithmetic). A request on the admin connection is paid from [`ADMIN_HANDLES`], init's
+//!   from a pool, so that the handles it keeps never fill its table
+//!   ([`OWN_HANDLES`](crate::OWN_HANDLES) has the arithmetic). That bounds live handles only:
+//!   slots the kernel retires when their generation runs out can still fill it (spec §11.5
+//!   as built; the follow-ups' first kernel item). A request on the admin connection is paid from [`ADMIN_HANDLES`], init's
 //!   own; one on another connection with a bind scope from [`SCOPE_HANDLES`], at most
 //!   [`SCOPE_HANDLES_PER_PID`] per pid; any other from [`CLIENT_HANDLES`], at most
 //!   [`CLIENT_HANDLES_PER_PID`] per pid. A derived view costs its connection and its adds

@@ -97,6 +97,7 @@ Closed by phase 6 (branch `phase6`); kept here as a record. Commits are on that 
 
 **Fixed along the way**
 - **Done (b2ec51e).** The `rearm_across_cores` flake: a test-only hook parks the tick's fire between taking a timer and checking its generation, so the re-arm race happens every run instead of by luck (the cause was timing under host load, not the kernel).
+- **Done (final fix wave, minor 8).** Timer ktests that make a fire themselves (`take_as_tick`, a parked fire) arm with a far deadline (`FAR`, an hour) instead of 1 s, so a loaded host can no longer let the real tick fire the timer first: `closed_armed_timer_unlinks`, `stale_fire_ignored`, `stale_fire_posts_nothing` (its re-arm in the window could post to the armed observation before `port.len() == 0`) and `rearm_across_cores` (the margin at ~609 these follow-ups listed).
 
 ## Phase 6: services — deferred
 
@@ -110,10 +111,20 @@ Closed by phase 6 (branch `phase6`); kept here as a record. Commits are on that 
 - **A watch protocol on directories** instead of open-and-retry (spec §13.1): clients of a restarted service or driver poll with `open_wait`. With the VFS (phase 10) or the desktop's Devices window (phase 8), whichever comes first.
 
 **Kernel**
-- **The most important item: handle slots retire for good after about 524 000 reuses** (Task 10, ledger). With LIFO reuse of free slots, a slot's generation runs out, and the slot is retired, after about 2^19 reuses; so `ma`'s rule "its handle table never fills" (spec §11.5) stops holding after roughly 256 million handles have passed through `ma`, which one unprivileged client can drive (open and close in a loop). Needs a kernel answer: wider generations, FIFO reuse of free slots, or recycling retired slots once nothing can name them.
-- **Interrupt-context latency of a post is bounded only by job charge** (Task 2, b75c524). A timer's fire, and an interrupt object's post (Task 5), run `notify` in interrupt context. Two costs there grow with what a user can pile up:
+- **The most important item: handle slots retire for good, and one program can drive any long-lived server there** (Task 10, ledger; numbers corrected by the final review, I4). A slot's generation has 19 bits (`object/handle.rs`: `GENERATION_MAX` = 2^19 − 1, `SLOT_BITS` 13): after about 524 000 reuses the slot is retired for good, and with LIFO reuse of free slots one slot wears out before the next is touched. A message carries up to 16 handles, and a server reads each client message with a 16-handle buffer and closes what a malformed one brought, so **one garbage message reuses 16 slots**:
+  - about **16.8 M** garbage messages (512 slots × 2^19 / 16) retire the 512 slots of `ma`'s `OWN_HANDLES` headroom, which breaks its pools' guarantee (spec §11.5);
+  - about **134 M** (about 4080 slots × 2^19 / 16) retire its whole table. From then on every `channel_read` that carries a handle is `NoMemory`, and every `Open` carries one: `ma` stalls for good, and since it neither exits nor restarts, nothing notices;
+  - at the 10–100 µs per message a TCG guest manages, that is minutes for the first and hours for the second; on real hardware, minutes.
+  - **Every long-lived server is exposed**, not only `ma`: each reads client messages through `serve::Server` (serve.rs ~277) the same way. That includes **`mizu`'s `/boot` server**: any process whose view has `/boot` can do it on a `/boot` file connection, and once `mizu`'s table is retired it can neither serve `/boot` nor start or restart anything. `fudebako`, the drivers and `echo` likewise.
+  - Benign use gets there too: every open through `ma` reuses one of its slots, and open-and-retry (`open_wait`) is how a client waits for a restarted service. About 2 × 10^9 opens over `ma`'s life: about 8 months at 100 opens/s, irrelevant now, real for the desktop.
+
+  Not a memory-safety hole (a retired slot stays retired; no stale value revives) and not a crash (servers stall with `NoMemory`; `ma`'s stall does not spin); nothing on main runs a hostile program, since every program comes from the ramdisk. **It must be fixed before phase 7 runs programs that are not in the ramdisk.** FIFO reuse only levels the wear (the table then dies at once after about 2 × 10^9 handles) and is no fix. The options, a kernel ABI decision for the phase 7 design (agenda item a): wider handle values (64-bit: syscall arguments and returns are already `u64`; message handle arrays and `Packet.key` users would change), per-process tables that can be replaced, or recycling retired slots under an epoch that user space acknowledges.
+- **Interrupt-context latency of a post is bounded only by kernel-byte pools** (Task 2, b75c524; bound corrected by the final review, minor 11). A timer's fire, and an interrupt object's post (Task 5), run `notify` in interrupt context. Two costs there grow with what a user can pile up:
   - if the port it upgraded loses its last other reference meanwhile, `Port::drop` runs in the tick and frees every queued user packet with interrupts off;
-  - `notify` restarts its walk from the head after each batch of 16 posts, O(n²/16) for an object with many observations (processes and threads too, Task 1).
+  - `notify` restarts its walk from the head after each batch of 16 posts (wait.rs ~965–1030), about n²/32 list steps for an object with n observations (processes and threads too, Task 1).
+
+  How large n gets: one process can hold up to 64 × 4096 = **262 144 observations on one timer** (4096 duplicate handles, 64 observations each), about **2 × 10^9 list steps** with interrupts off, in one tick, on one core. Before the fix wave nothing below the root capped kernel bytes for apps, so only the root's 56 MiB pool bounded it. Since the final fix wave (I1) every child of `mizu` has a `kernel_bytes` cap: `apps` (and `tests`) 24 MiB, at roughly 300 bytes per observation about 80 000 observations, so still about **2 × 10^8 steps** (seconds to minutes of one core with interrupts off under TCG; other cores' TLB shootdowns and wake-ups toward it stall with it). A bounded stall, not a hang, but it needs a hostile program, so it needs a decision before phase 7 (design agenda item b).
+
   Sound (pre-flight F4), but a program can stretch one core's interrupts-off time. Fix sketch, not built: when interrupts are off, `Port::drop` appends its user list to a global `IrqSpinLock<LinkedList<UserPacket>>` that the reaper drains (an O(1) splice); `notify` keeps its place across batches, or splits armed and posted observations into two lists.
 - **A hostile descending order of timer deadlines** still costs O(n) per `TimerQueue::insert` with interrupts off (pre-flight F9): timer objects let one program queue many deadlines on a core. A heap or a timer wheel when it matters.
 - **Untested last-`Arc<Timer>` drop inside the tick's fire** (Task 2, b75c524). Sketch: a ktest hook right after the fire upgrades its `Weak<Timer>`, closing the last handle there.
@@ -131,7 +142,7 @@ Closed by phase 6 (branch `phase6`); kept here as a record. Commits are on that 
 - **A rejected I/O APIC's `map_mmio` mapping leaks at boot** (Task 6, 17074bb). Once, bounded.
 - **Comment wraps** (Task 6, 17074bb): odd short wraps at `dma.rs` ~15–17 and `memory.rs` ~767.
 - **Module pages are never reclaimed** (Task 7, abc3dcb): the ramdisk stays resident twice (its module pages and `mizu`'s copy, about 1.2 MiB). Needs `pmm` support for reclaiming a module.
-- **The `rearm_across_cores` fix leaves small margins** (flake fix, b2ec51e): its 1 s re-arm deadline at `timer.rs` ~609 is the last timing margin (use a far deadline); `REARMED_ON` is recorded before `set`, across a preemption point (harmless); the comment at `timer.rs` ~636–638 overclaims ("neither is queued again"); it could also assert that the stale fire posts no observation.
+- **The `rearm_across_cores` fix leaves small nits** (flake fix, b2ec51e): `REARMED_ON` is recorded before `set`, across a preemption point (harmless); the comment at `timer.rs` ~636–638 overclaims ("neither is queued again"); it could also assert that the stale fire posts no observation. (Its 1 s re-arm deadline is fixed: see "Fixed along the way".)
 
 **User runtime and protocols**
 - **`vm::map_anywhere` with a size smaller than the object wedges the bump pointer** (Task 8, 17fffb4): document it or return `Invalid`.
@@ -146,7 +157,7 @@ Closed by phase 6 (branch `phase6`); kept here as a record. Commits are on that 
 **The namespace service (`ma`, `sumi-ns`)**
 - **Split `sumi-ns`'s `tests.rs`** (Task 10, bd90147): about 1600 lines.
 - **`ns_rules` check 43 uses admin as the live owner** (Task 10, bd90147): the host test covers the rule with a real scope holder.
-- **A failed reply write on the admin or a scope connection is dropped and logged while the caller waits** (Task 10, bd90147): the caller (`ns::status_call`, with a deadline since Task 10's fix round) times out; it can only happen if the caller filled its own queue or job.
+- **A failed reply write on the admin or a scope connection is dropped and logged while the caller waits** (Task 10, bd90147): the caller (`ns::status_call`, with a deadline since Task 11, a80fd5e) times out; it can only happen if the caller filled its own queue or job.
 - **A parent view's deposit is freed while derived views keep its nodes alive** (Task 10, ruled): a charging inaccuracy, not a DoS, since `ma`'s heap is bounded by the live-node budgets (spec §11.5). Tie deposits to node lifetime later.
 - **Byte charges understate `ma`'s real heap by 1.33–1.63×** (Task 10, bd90147): all budgets full is about 24 MiB of the 32 MiB job, so it fits; document it or scale the per-node charge.
 - **`State::check`'s +1 slack is not tied to `/boot`** (Task 10, bd90147): the invariant check allows one unpaid mount without checking it is `/boot`'s.
@@ -158,6 +169,7 @@ Closed by phase 6 (branch `phase6`); kept here as a record. Commits are on that 
 - **`fudebako` waits out `Busy` inside its loop** (Tasks 12 and 13, ed13ef3 and ea6cf5a): `retry_busy` blocks the single loop for up to 2 s per create (about 8 s for `i8042`'s four objects), so `/svc/devices` and other drivers' exits go unserved meanwhile. Bounded and spec-allowed; make it timer-driven (the `Children` restart timer). After 2 s the device is not logged "given up" as §13.1 words it: the start failure counts as a crash, so the policy retries and gives up only at its cap (more lenient than the spec, harmless).
 - **A stopped driver is listed as `GAVE_UP`** (Task 12, 9ecaa73): the devices protocol has no `STOPPED` state. Add one for phase 8's Devices window.
 - **Residual input-path gaps in `i8042`** (Task 12, 9ecaa73): keystrokes typed during the mouse bring-up are dropped, and a lost break leaves the key down, so its next make is reported as an autorepeat (value 2); a mouse hot-plug (`AA 00`) is fed to the mouse decoder, which takes 0xAA as a packet start and gives one garbage packet.
+- **`i8042`'s keyboard-stall log line can mislead** (Task 12 fix round, task-12-rereview-1): on a keyboard-only stall the final line says the rest "waits for the next interrupt", but with the controller's output buffer still full IRQ1 gives no new edge, so only an IRQ12 (or nothing) resumes the keyboard. It needs 9 `port_queue` failures in a row and 4.6 KB of continuous controller output, so it is practically unreachable, and it is logged, not silent. Wording at most.
 - **Non-virtio PCI matches are logged and not started** (Task 13, ea6cf5a): §13.1's generic PCI path; virtio is the only one needed now.
 - **`sumi-virtio`** (912360b): `Caps::parse` checks a capability's length before its BAR, so a capability naming BAR 6 or 7 fails the parse instead of being ignored (virtio §4.1.4; stricter); a device queue size of 0 becomes 1 instead of "queue unavailable"; `SplitQueue::new` panics on a misaligned page (a programming error, kept and documented).
 
@@ -166,6 +178,14 @@ Closed by phase 6 (branch `phase6`); kept here as a record. Commits are on that 
 - **The comment at `sumi-initrd` `tests.rs` ~333 says "last slash"** where the split takes the first slash that leaves a short enough name (Task 7, abc3dcb).
 
 ## Phase 7: consoles
+
+**Design agenda (owner talk before phase 7).** From the phase 6 final review (Recommendation 2): each is a decision for the owner, not a builder, and must be settled before the shell runs programs that are not in the ramdisk.
+- **(a) Handle-value width, or slot recycling.** One program can retire any long-lived server's handle table, `ma`'s and `mizu`'s `/boot` server's included (see "Phase 6: services — deferred", Kernel, the first item): wider handle values, replaceable per-process tables, or recycling retired slots under an epoch user space acknowledges.
+- **(b) The `notify` restart cost, or a per-object observation cap.** `notify` in interrupt context costs about n²/32 list steps for n observations, still about 2 × 10^8 with the 24 MiB `kernel_bytes` caps (same section, the second item): keep its place across batches (a cursor, or posted observations moved to a second list), or cap live observations per object (e.g. 1024, `NoMemory` past it; no planned object has more than a handful of observers).
+- **(c) Memory reservations for `ma` and `mizu`, or pre-grown heaps.** A job limit is a cap, not a reservation (spec §12.3 as built): since the final fix wave the services that cannot be restarted keep their memory only because the caps of everything beside them sum to less than the root's pools, sized for QEMU's 512 MiB. The real fix: a guaranteed minimum per job, or `ma` and `mizu` growing their heaps to their caps' bound at start. Decide too whether each app gets its own cap inside `apps` (today a leak in one app can end the `apps` supervisor, which `mizu` then restarts).
+- **(d) The `Restart` admin check** on `/svc/devices` (below, "Moved here from phase 6"), once accounts exist.
+
+**Host tests: `cargo test`, not `cargo test --workspace`** (final review, Recommendation 3). `cargo test --workspace` does not build on the host: `sumi-rt` (and every user program on it) is target-only, with x86 `asm!`. The host check is plain `cargo test`, which runs the workspace's `default-members` (the `crates/sumi-*` and xtask); `cargo xtask test` runs exactly that. Either make `--workspace` work (exclude the target-only crates) or word the instructions as `cargo test`.
 
 **The framebuffer's surface contract is not validated.** Check `width <= stride`, the shift ranges, and `2*margin` overflow. A quirky framebuffer would panic at boot.
 
