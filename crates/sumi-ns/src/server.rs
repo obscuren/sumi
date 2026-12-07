@@ -15,18 +15,21 @@
 //!   pid (forwarded to itself through a mount) is its `on_behalf_of`'s.
 //! - **Caps** (spec §11.5): per client pid, [`CONNECTIONS_PER_PID`] directory connections
 //!   (`Open`, `BindScope`) and as many derived views. Beyond them, `NoMemory`.
-//! - **Handles** (review fix round 1): every handle `ma` keeps for someone is paid from a
-//!   pool, so that its table never fills ([`OWN_HANDLES`](crate::OWN_HANDLES) has the
-//!   arithmetic). A request on a connection with a bind scope (init's, and those it gave
-//!   out) is paid from [`SCOPE_HANDLES`]; any other from [`CLIENT_HANDLES`], at most
-//!   [`CLIENT_HANDLES_PER_PID`] of them per pid. A derived view costs its connection and its
-//!   adds (`1 + adds`), a bind its mount (a rebind in place trades one for another). Only the
+//! - **Handles** (review fix rounds 1 and 2): every handle `ma` keeps for someone is paid
+//!   from a pool, so that its table never fills ([`OWN_HANDLES`](crate::OWN_HANDLES) has the
+//!   arithmetic). A request on the admin connection is paid from [`ADMIN_HANDLES`], init's
+//!   own; one on another connection with a bind scope from [`SCOPE_HANDLES`], at most
+//!   [`SCOPE_HANDLES_PER_PID`] per pid; any other from [`CLIENT_HANDLES`], at most
+//!   [`CLIENT_HANDLES_PER_PID`] per pid. A derived view costs its connection and its adds
+//!   (`1 + adds`), a bind its mount (a rebind in place trades one for another). Only the
 //!   admin connection and the `/boot` mount cost nothing. Beyond a pool, `NoMemory`.
 //! - **Views** live while any of their connections does; a derived view holds a deposit from
 //!   the requester's quota, `max(1, ceil(view_size / 4096))` pages, freed with it. Its size is
-//!   at most [`VIEW_SIZE_MAX`](crate::VIEW_SIZE_MAX), and the views of each pool at most
-//!   [`CLIENT_VIEW_BYTES`] or [`SCOPE_VIEW_BYTES`] in all (ruled limits; spec §11.5 is
-//!   silent); beyond, `NoMemory`.
+//!   at most [`VIEW_SIZE_MAX`](crate::VIEW_SIZE_MAX).
+//! - **Heap** (review fix round 2): the nodes and views each pool's requests make are counted
+//!   for its [`Account`] until they are freed (a node outlives its view while another view
+//!   links it), at most [`CLIENT_NODE_BYTES`], [`ADMIN_NODE_BYTES`] or [`SCOPE_NODE_BYTES`]
+//!   (ruled limits; spec §11.5 is silent); a derive or a bind past them is `NoMemory`.
 //! - **Failures** of `ma`'s own system calls on a connection: [`State::on_failure`] says what
 //!   they mean. Only a client that is gone is shed, or one whose reply cannot be written
 //!   (spec §7.4), and never init's or a scope holder's but for `PeerClosed`.
@@ -42,8 +45,9 @@ use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{BAD_MESSAGE, OK, Status, UNSUPPORTED, from_error, kind, path};
 
 use crate::{
-    CLIENT_HANDLES, CLIENT_HANDLES_PER_PID, CLIENT_VIEW_BYTES, CONNECTIONS_PER_PID, ConnId,
-    MountId, Namespace, NodeId, PerPid, Resolved, SCOPE_HANDLES, SCOPE_VIEW_BYTES, ViewId, within,
+    ADMIN_HANDLES, ADMIN_NODE_BYTES, Account, CLIENT_HANDLES, CLIENT_HANDLES_PER_PID,
+    CLIENT_NODE_BYTES, CONNECTIONS_PER_PID, ConnId, MountId, Namespace, NodeId, PerPid, Resolved,
+    SCOPE_HANDLES, SCOPE_HANDLES_PER_PID, SCOPE_NODE_BYTES, ViewId, within,
 };
 
 const PAGE: usize = 4096;
@@ -113,10 +117,24 @@ pub enum Effect {
 enum Pool {
     /// `ma`'s own: the admin connection and the `/boot` mount.
     Own,
-    /// Scope holders': [`SCOPE_HANDLES`].
+    /// Init's, for what it asks for on the admin connection: [`ADMIN_HANDLES`].
+    Admin,
+    /// The other scope holders': [`SCOPE_HANDLES`], [`SCOPE_HANDLES_PER_PID`] per pid.
     Scope,
     /// Clients': [`CLIENT_HANDLES`], [`CLIENT_HANDLES_PER_PID`] per pid.
     Client,
+}
+
+impl Pool {
+    /// The account the nodes its requests make count for, and that account's limit.
+    fn account(self) -> (Account, usize) {
+        match self {
+            Pool::Own => (Account::OWN, usize::MAX),
+            Pool::Admin => (Account::ADMIN, ADMIN_NODE_BYTES),
+            Pool::Scope => (Account::SCOPE, SCOPE_NODE_BYTES),
+            Pool::Client => (Account::CLIENT, CLIENT_NODE_BYTES),
+        }
+    }
 }
 
 /// Who pays for something `ma` keeps: a pool, and the pid it counts for.
@@ -149,19 +167,20 @@ struct ViewInfo {
     /// Its live connections.
     conns: usize,
     deposit: DepositId,
-    /// Who pays for it (counted against its pid's views and its pool's view bytes).
+    /// Who pays for it (counted against its pid's views).
     payer: Payer,
-    /// Its size.
-    bytes: usize,
 }
 
-/// What `ma` holds, by pool (for tests and logs).
+/// What `ma` holds, by pool: handles, and the live bytes of the nodes and views made (for
+/// tests and logs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     pub client_handles: usize,
+    pub admin_handles: usize,
     pub scope_handles: usize,
-    pub client_view_bytes: usize,
-    pub scope_view_bytes: usize,
+    pub client_bytes: usize,
+    pub admin_bytes: usize,
+    pub scope_bytes: usize,
 }
 
 /// A system call `ma` made on a connection or a mount channel.
@@ -213,6 +232,9 @@ pub struct State {
     derived: PerPid,
     /// Client handles per pid.
     held: PerPid,
+    /// Scope-pool handles per pid.
+    scope_held: PerPid,
+    /// The handle counts (the byte counts are the tree's).
     usage: Usage,
     next_conn: u64,
     next_mount: u64,
@@ -270,6 +292,7 @@ impl State {
             dirs: PerPid::new(CONNECTIONS_PER_PID),
             derived: PerPid::new(CONNECTIONS_PER_PID),
             held: PerPid::new(CLIENT_HANDLES_PER_PID),
+            scope_held: PerPid::new(SCOPE_HANDLES_PER_PID),
             usage: Usage::default(),
             next_conn: 1,
             next_mount: 1,
@@ -283,7 +306,12 @@ impl State {
 
     /// What `ma` holds for others, by pool.
     pub fn usage(&self) -> Usage {
-        self.usage
+        Usage {
+            client_bytes: self.ns.bytes(Account::CLIENT),
+            admin_bytes: self.ns.bytes(Account::ADMIN),
+            scope_bytes: self.ns.bytes(Account::SCOPE),
+            ..self.usage
+        }
     }
 
     /// Whether `conn` is one `ma` never sheds unless its client is gone: the admin connection
@@ -312,13 +340,16 @@ impl State {
     }
 
     /// Who pays for what a request on `c` stamped `stamp` (with the trusted client `client`)
-    /// makes `ma` keep: the scope pool on a connection with a scope, unless the request came
-    /// through a mount (stamped with `ma`'s own pid), which is its client's.
+    /// makes `ma` keep: init's pool on the admin connection (the only one that is `ma`'s
+    /// own), the scope pool on another with a scope, unless the request came through a mount
+    /// (stamped with `ma`'s own pid), which is its client's.
     fn payer(&self, c: &Conn, stamp: &Stamp, client: &Stamp) -> Payer {
-        let pool = if c.scope.is_some() && stamp.pid != self.own_pid {
-            Pool::Scope
-        } else {
-            Pool::Client
+        let forwarded = stamp.pid == self.own_pid;
+        let pool = match (c.payer.pool, &c.scope) {
+            _ if forwarded => Pool::Client,
+            (Pool::Own, Some(_)) => Pool::Admin,
+            (_, Some(_)) => Pool::Scope,
+            (_, None) => Pool::Client,
         };
         Payer {
             pool,
@@ -330,8 +361,17 @@ impl State {
     fn take(&mut self, payer: Payer, n: usize) -> bool {
         match payer.pool {
             Pool::Own => true,
+            Pool::Admin => {
+                if self.usage.admin_handles + n > ADMIN_HANDLES {
+                    return false;
+                }
+                self.usage.admin_handles += n;
+                true
+            }
             Pool::Scope => {
-                if self.usage.scope_handles + n > SCOPE_HANDLES {
+                if self.usage.scope_handles + n > SCOPE_HANDLES
+                    || !self.scope_held.try_add_n(payer.pid, n)
+                {
                     return false;
                 }
                 self.usage.scope_handles += n;
@@ -353,7 +393,11 @@ impl State {
     fn give_back(&mut self, payer: Payer, n: usize) {
         let used = match payer.pool {
             Pool::Own => return,
-            Pool::Scope => &mut self.usage.scope_handles,
+            Pool::Admin => &mut self.usage.admin_handles,
+            Pool::Scope => {
+                self.scope_held.remove_n(payer.pid, n);
+                &mut self.usage.scope_handles
+            }
             Pool::Client => {
                 self.held.remove_n(payer.pid, n);
                 &mut self.usage.client_handles
@@ -361,30 +405,6 @@ impl State {
         };
         debug_assert!(*used >= n, "giving back more than was taken");
         *used = used.saturating_sub(n);
-    }
-
-    /// Room for a view of `bytes` paid by `payer`: counted if so.
-    fn take_bytes(&mut self, payer: Payer, bytes: usize) -> bool {
-        let (used, max) = match payer.pool {
-            Pool::Own => return true,
-            Pool::Scope => (&mut self.usage.scope_view_bytes, SCOPE_VIEW_BYTES),
-            Pool::Client => (&mut self.usage.client_view_bytes, CLIENT_VIEW_BYTES),
-        };
-        if *used + bytes > max {
-            return false;
-        }
-        *used += bytes;
-        true
-    }
-
-    fn give_back_bytes(&mut self, payer: Payer, bytes: usize) {
-        let used = match payer.pool {
-            Pool::Own => return,
-            Pool::Scope => &mut self.usage.scope_view_bytes,
-            Pool::Client => &mut self.usage.client_view_bytes,
-        };
-        debug_assert!(*used >= bytes, "giving back more than was taken");
-        *used = used.saturating_sub(bytes);
     }
 
     /// `ma` closes the channel of `mount`: what it held is given back.
@@ -664,27 +684,24 @@ impl State {
             .copied()
             .zip(mounts.iter().copied())
             .collect();
-        let view = match self.ns.derive(c.view, &request.keep, &add) {
+        let (account, limit) = payer.pool.account();
+        let view = match self
+            .ns
+            .derive_for(c.view, &request.keep, &add, account, limit)
+        {
             Ok(view) => view,
             Err(e) => {
                 out.close(handles);
                 return refuse(self, out, e.status());
             }
         };
-        let bytes = self.ns.view_size(view);
-        if !self.take_bytes(payer, bytes) {
-            // The view's only live mounts are the adds, not adopted yet: close their handles
-            // instead.
-            self.ns.release_view(view);
-            out.close(handles);
-            return refuse(self, out, no_memory());
-        }
-        let pages = bytes.div_ceil(PAGE).max(1) as u64;
+        let pages = self.ns.view_size(view).div_ceil(PAGE).max(1) as u64;
         let deposit = match deposits.take(quota, pages) {
             Ok(d) => d,
             Err(status) => {
+                // The view's only live mounts are the adds, not adopted yet: close their
+                // handles instead.
                 self.ns.release_view(view);
-                self.give_back_bytes(payer, bytes);
                 out.close(&[end]);
                 out.close(adds);
                 return refuse(self, out, status);
@@ -700,7 +717,6 @@ impl State {
                 conns: 0,
                 deposit,
                 payer,
-                bytes,
             },
         );
         let root = self.ns.root(view).unwrap_or(c.node);
@@ -748,7 +764,11 @@ impl State {
             return out.status(conn, header, no_memory());
         }
         let mount = self.mount_id();
-        match self.ns.bind(c.view, scope, conn, request.path, mount) {
+        let (account, limit) = payer.pool.account();
+        match self
+            .ns
+            .bind_for(c.view, scope, conn, request.path, mount, account, limit)
+        {
             Ok(old) => {
                 let unmount = old.map(|old| self.unmount(old));
                 // A replacement takes the room its old mount just gave back. (`/boot`'s first
@@ -868,10 +888,9 @@ impl State {
         if let Some(info) = self.views.get_mut(&c.view) {
             info.conns -= 1;
             if info.conns == 0 {
-                let (deposit, payer, bytes) = (info.deposit, info.payer, info.bytes);
+                let (deposit, payer) = (info.deposit, info.payer);
                 self.views.remove(&c.view);
                 self.derived.remove(payer.pid);
-                self.give_back_bytes(payer, bytes);
                 for mount in self.ns.release_view(c.view) {
                     out.push(self.unmount(mount));
                 }

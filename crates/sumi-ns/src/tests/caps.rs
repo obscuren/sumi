@@ -13,14 +13,15 @@ use sumi_proto::{OK, Status, from_error, kind};
 
 use crate::server::{Effect, Next, Op, State, Usage, mount_failure};
 use crate::{
-    CLIENT_HANDLES, CLIENT_HANDLES_PER_PID, CLIENT_VIEW_BYTES, CONNECTIONS_PER_PID, ConnId,
-    HANDLE_TABLE, MAX_ADD, MountId, Namespace, NsError, SCOPE_HANDLES, VIEW_SIZE_MAX,
+    ADMIN_HANDLES, Account, CLIENT_HANDLES, CLIENT_HANDLES_PER_PID, CLIENT_NODE_BYTES,
+    CONNECTIONS_PER_PID, ConnId, HANDLE_TABLE, MAX_ADD, MountId, Namespace, NsError, SCOPE_HANDLES,
+    SCOPE_HANDLES_PER_PID, VIEW_SIZE_MAX,
 };
 
 use super::handler::{
     CLIENT, Fixture, MA, Rng, bind_msg, derive_msg, fixture, open_msg, scope_msg, stamp, unbind_msg,
 };
-use super::m;
+use super::{c, m};
 
 /// Init's pid (`MA` is `ma`'s own).
 const INIT: u64 = MA + 1;
@@ -76,7 +77,7 @@ fn the_pools_leave_ma_room_in_its_handle_table() {
     // `ma`'s own handles (debug_log, admin, port, the /boot mount, a message's 16 in flight,
     // a deposit's quota and memory object, own_pid's channel pair) fit in what is left.
     let own = 4 + 16 + 2 + 2;
-    assert!(CLIENT_HANDLES + SCOPE_HANDLES + own < HANDLE_TABLE);
+    assert!(CLIENT_HANDLES + ADMIN_HANDLES + SCOPE_HANDLES + own < HANDLE_TABLE);
     assert_eq!(CLIENT_HANDLES, 3072);
     assert_eq!(HANDLE_TABLE, 4096);
 }
@@ -116,7 +117,7 @@ fn derive_adds_count_against_the_handle_caps() {
     assert!(refused > 0);
     let usage = f.st.usage();
     assert_eq!(usage.client_handles, views.len() * per_view);
-    assert!(usage.client_handles + usage.scope_handles + 24 < HANDLE_TABLE);
+    assert!(usage.client_handles + usage.admin_handles + usage.scope_handles + 24 < HANDLE_TABLE);
     // The client pool is (nearly) full: one more such derive, from anyone, is refused.
     let (status, _) = derive(&mut f, plain, 999, &["/svc"], &add);
     assert_eq!(status, no_memory());
@@ -209,8 +210,9 @@ fn scope_holders_have_a_pool_of_their_own() {
     assert_eq!(status, OK);
     f.open_dir(scope, "/svc", INIT);
 
-    // Its pool is bounded too: binds fill it, an unbind makes room.
-    let used = f.st.usage().scope_handles;
+    // Init's own pool (what it asks for on the admin connection) is bounded too: binds fill
+    // it, an unbind makes room.
+    let used = f.st.usage().admin_handles;
     let mut bound = 0;
     loop {
         let node = f.hs.take(1);
@@ -222,9 +224,9 @@ fn scope_holders_have_a_pool_of_their_own() {
             break;
         }
         bound += 1;
-        assert!(bound <= SCOPE_HANDLES);
+        assert!(bound <= ADMIN_HANDLES);
     }
-    assert_eq!(used + bound, SCOPE_HANDLES);
+    assert_eq!(used + bound, ADMIN_HANDLES);
     let (status, _) = f.status_call(f.admin, &unbind_msg("/svc/b0"), INIT, &[]);
     assert_eq!(status, OK);
     let node = f.hs.take(1);
@@ -239,7 +241,7 @@ fn scope_holders_have_a_pool_of_their_own() {
         effects.as_slice(),
         [Effect::Mount { .. }, Effect::Unmount(_)]
     ));
-    assert_eq!(f.st.usage().scope_handles, SCOPE_HANDLES);
+    assert_eq!(f.st.usage().admin_handles, ADMIN_HANDLES);
     let node = f.hs.take(1);
     let (status, _) = f.status_call(f.admin, &bind_msg("/svc/new"), INIT, &node);
     assert_eq!(status, no_memory());
@@ -260,6 +262,7 @@ fn an_open_forwarded_through_a_scope_connection_is_the_clients() {
     let after = f.st.usage();
     assert_eq!(after.client_handles, before.client_handles + 1);
     assert_eq!(after.scope_handles, before.scope_handles);
+    assert_eq!(after.admin_handles, before.admin_handles);
 }
 
 /// A path of `n` components `a` below `/{top}`.
@@ -323,30 +326,24 @@ fn derived_view_bytes_are_budgeted() {
         if views.len() % CONNECTIONS_PER_PID == 0 {
             pid += 1;
         }
-        assert!(f.st.usage().client_view_bytes <= CLIENT_VIEW_BYTES);
+        assert!(f.st.usage().client_bytes <= CLIENT_NODE_BYTES);
     }
     let usage = f.st.usage();
-    let size = usage.client_view_bytes / views.len();
-    assert!(
-        usage.client_view_bytes + size > CLIENT_VIEW_BYTES,
-        "{usage:?}"
-    );
+    let size = usage.client_bytes / views.len();
+    assert!(usage.client_bytes + size > CLIENT_NODE_BYTES, "{usage:?}");
     // A spawner's derive through its scope connection still works.
     let (status, _) = derive(&mut f, admin, INIT, &[], &[&p]);
     assert_eq!(status, OK);
     // A view going gives its bytes back.
     let gone = views.pop().unwrap();
     let _ = f.st.conn_closed(gone);
-    assert_eq!(
-        f.st.usage().client_view_bytes,
-        usage.client_view_bytes - size
-    );
+    assert_eq!(f.st.usage().client_bytes, usage.client_bytes - size);
     let (status, _) = derive(&mut f, plain, pid + 1, &[], &[&p]);
     assert_eq!(status, OK);
     for view in views {
         let _ = f.st.conn_closed(view);
     }
-    assert_eq!(f.st.usage().client_view_bytes, size);
+    assert_eq!(f.st.usage().client_bytes, size);
 }
 
 #[test]
@@ -391,6 +388,10 @@ fn a_failed_call_sheds_only_a_client_that_is_gone() {
     assert_eq!(mount_failure(Op::Watch, broke), Next::Stall);
 }
 
+fn not_ma(pid: u64) -> u64 {
+    if pid == MA { CLIENT } else { pid }
+}
+
 /// Seeded random requests that succeed and fail: after each, what the pools count is exactly
 /// the connections and mounts `ma` holds (all but the admin connection and the first `/boot`
 /// mount); once everything is closed, nothing.
@@ -416,6 +417,7 @@ fn the_pools_count_exactly_what_ma_holds() {
                 f.send(on, &open_msg(0, &path, obo), pid, &end)
             }
             2 => {
+                let pid = not_ma(pid);
                 let n = rng.below(4);
                 let add: Vec<String> = (0..n).map(|i| format!("/n{i}{}", rng.path())).collect();
                 let add: Vec<&str> = add.iter().map(String::as_str).collect();
@@ -427,14 +429,15 @@ fn the_pools_count_exactly_what_ma_holds() {
                 let h = f.hs.take(2 + n);
                 f.send(on, &derive_msg(&keep, &add), pid, &h)
             }
+            // Only an `Open` is ever stamped with `ma`'s own pid (forwarded through a mount).
             3 => {
                 let h = f.hs.take(1);
-                f.send(on, &bind_msg(&format!("/svc{path}")), pid, &h)
+                f.send(on, &bind_msg(&format!("/svc{path}")), not_ma(pid), &h)
             }
-            4 => f.send(on, &unbind_msg(&format!("/svc{path}")), pid, &[]),
+            4 => f.send(on, &unbind_msg(&format!("/svc{path}")), not_ma(pid), &[]),
             5 => {
                 let h = f.hs.take(1);
-                f.send(on, &scope_msg("/svc"), pid, &h)
+                f.send(on, &scope_msg("/svc"), not_ma(pid), &h)
             }
             6 | 7 if conns.len() > 1 => {
                 let conn = conns.swap_remove(rng.below(conns.len()));
@@ -455,9 +458,14 @@ fn the_pools_count_exactly_what_ma_holds() {
                 _ => {}
             }
         }
+        assert_eq!(
+            f.st.namespace().audit_bytes(),
+            f.st.namespace().all_bytes(),
+            "step {step}"
+        );
         let usage = f.st.usage();
         assert_eq!(
-            usage.client_handles + usage.scope_handles,
+            usage.client_handles + usage.admin_handles + usage.scope_handles,
             conns.len() + mounts.len(),
             "step {step}: {effects:?}"
         );
@@ -472,5 +480,189 @@ fn the_pools_count_exactly_what_ma_holds() {
     for mount in mounts {
         let _ = f.st.mount_closed(mount);
     }
-    assert_eq!(f.st.usage(), Usage::default());
+    // Only the system view's nodes outlive it all (binds leave dead nodes behind).
+    let usage = f.st.usage();
+    assert_eq!(
+        Usage {
+            admin_bytes: 0,
+            scope_bytes: 0,
+            ..usage
+        },
+        Usage::default()
+    );
+}
+
+/// The clients' account, as `ma` uses it.
+const CLIENTS: Account = Account::CLIENT;
+
+/// The reviewer's pinning chain: derive a view from the last one, keeping everything it holds
+/// and adding a deep path, then release the last one; `(keep, add)` for step `(k, m)`.
+fn chain_step(k: usize, m: usize) -> (Vec<String>, String) {
+    let mut keep: Vec<String> = (0..k).map(|j| format!("/c{j}")).collect();
+    keep.extend((0..m).map(|i| format!("/c{k}/i{i}")));
+    let mut add = format!("/c{k}/i{m}");
+    for _ in 0..340 {
+        add.push_str("/a");
+    }
+    (keep, add)
+}
+
+#[test]
+fn a_chain_of_derives_cannot_pin_bytes_past_the_budget() {
+    let (mut ns, sys) = Namespace::new();
+    let (nodes, base) = (ns.node_count(), ns.bytes(CLIENTS));
+    let mut prev = sys;
+    let mut steps = 0;
+    let mut refused = false;
+    'chain: for k in 0..10 {
+        for m_ in 0..50 {
+            let (keep, add) = chain_step(k, m_);
+            let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+            let add = [(add.as_str(), m(steps as u64 + 1))];
+            match ns.derive_for(prev, &keep, &add, CLIENTS, CLIENT_NODE_BYTES) {
+                Ok(view) => {
+                    assert!(ns.bytes(CLIENTS) <= CLIENT_NODE_BYTES);
+                    if prev != sys {
+                        // Nothing is freed: the new view links all of it.
+                        let _ = ns.release_view(prev);
+                    }
+                    prev = view;
+                    steps += 1;
+                }
+                Err(e) => {
+                    assert_eq!(e, NsError::NoMemory);
+                    refused = true;
+                    break 'chain;
+                }
+            }
+        }
+    }
+    assert!(refused, "the chain ran {steps} steps unrefused");
+    // The budget is (nearly) full of bytes that one live view pins.
+    assert!(ns.bytes(CLIENTS) + VIEW_SIZE_MAX > CLIENT_NODE_BYTES);
+    assert_eq!(ns.audit_bytes(), ns.all_bytes());
+    // Released, it all comes back.
+    let _ = ns.release_view(prev);
+    assert_eq!((ns.node_count(), ns.bytes(CLIENTS)), (nodes, base));
+    assert_eq!(ns.audit_bytes(), ns.all_bytes());
+}
+
+#[test]
+fn a_chain_of_derives_through_ma_is_refused_at_the_budget() {
+    let mut f = fixture();
+    let plain = f.plain;
+    let mut prev = plain;
+    let mut steps = 0;
+    let mut refused = false;
+    'chain: for k in 0..10 {
+        for m_ in 0..50 {
+            let (keep, add) = chain_step(k, m_);
+            let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+            let (status, view) = derive(&mut f, prev, CLIENT, &keep, &[&add]);
+            let Some(view) = view else {
+                assert_eq!(status, no_memory());
+                refused = true;
+                break 'chain;
+            };
+            if prev != plain {
+                let _ = f.st.conn_closed(prev);
+            }
+            prev = view;
+            steps += 1;
+            assert!(f.st.usage().client_bytes <= CLIENT_NODE_BYTES);
+        }
+    }
+    assert!(refused, "the chain ran {steps} steps unrefused");
+    assert!(f.st.usage().client_bytes + VIEW_SIZE_MAX > CLIENT_NODE_BYTES);
+    // Closing the last view frees every node, mount and byte of the chain.
+    let effects = f.st.conn_closed(prev);
+    let unmounts = effects
+        .iter()
+        .filter(|e| matches!(e, Effect::Unmount(_)))
+        .count();
+    assert_eq!(unmounts, steps);
+    let usage = f.st.usage();
+    assert_eq!((usage.client_bytes, usage.client_handles), (0, 0));
+}
+
+#[test]
+fn binds_are_charged_and_refused_at_their_budget() {
+    let (mut ns, sys) = Namespace::new();
+    let account = Account::SCOPE;
+    let limit = 64 << 10;
+    let nodes = ns.node_count();
+    let mut bound = 0;
+    loop {
+        let path = deep(&format!("svc/b{bound}"), 40);
+        let before = ns.node_count();
+        match ns.bind_for(sys, "/", c(1), &path, m(bound + 1), account, limit) {
+            Ok(None) => bound += 1,
+            other => {
+                assert_eq!(other, Err(NsError::NoMemory));
+                // A refused bind made nothing.
+                assert_eq!(ns.node_count(), before);
+                break;
+            }
+        }
+        assert!(ns.bytes(account) <= limit);
+    }
+    assert!(bound > 0);
+    assert!(nodes < ns.node_count());
+    let held = ns.node_count();
+    // A rebind in place makes nothing, so it works at the budget.
+    let path = deep("svc/b0", 40);
+    assert_eq!(
+        ns.bind_for(sys, "/", c(1), &path, m(999), account, limit),
+        Ok(Some(m(1)))
+    );
+    assert_eq!(ns.node_count(), held);
+    assert_eq!(ns.audit_bytes(), ns.all_bytes());
+}
+
+#[test]
+fn a_scope_holder_is_capped_and_init_keeps_room() {
+    let mut f = fixture();
+    // Init gives four holders /svc scopes.
+    let mut scopes = Vec::new();
+    for _ in 0..4 {
+        let end = f.hs.take(1);
+        let (status, effects) = f.status_call(f.admin, &scope_msg("/svc"), INIT, &end);
+        assert_eq!(status, OK);
+        let [Effect::Accept { conn, .. }] = effects.as_slice() else {
+            panic!("{effects:?}")
+        };
+        scopes.push(*conn);
+    }
+    // Each holder binds until refused: at its own cap, or once the pool is full.
+    let mut made = Vec::new();
+    for (i, &scope) in scopes.iter().enumerate() {
+        let pid = 50 + i as u64;
+        let mut bound = 0;
+        loop {
+            let node = f.hs.take(1);
+            let path = format!("/svc/h{i}/b{bound}");
+            let (status, effects) = f.status_call(scope, &bind_msg(&path), pid, &node);
+            if status != OK {
+                assert_eq!(status, no_memory());
+                assert_eq!(effects, [Effect::Close(node[0])]);
+                break;
+            }
+            bound += 1;
+        }
+        made.push(bound);
+    }
+    assert_eq!(made[0], SCOPE_HANDLES_PER_PID, "{made:?}");
+    assert_eq!(f.st.usage().scope_handles, SCOPE_HANDLES);
+    assert!(made[3] < SCOPE_HANDLES_PER_PID, "{made:?}");
+    // Init still binds, gives out scopes, opens and derives on the admin connection.
+    let node = f.hs.take(1);
+    let (status, _) = f.status_call(f.admin, &bind_msg("/svc/init"), INIT, &node);
+    assert_eq!(status, OK);
+    let end = f.hs.take(1);
+    let (status, _) = f.status_call(f.admin, &scope_msg("/dev"), INIT, &end);
+    assert_eq!(status, OK);
+    f.open_dir(f.admin, "/svc", INIT);
+    let admin = f.admin;
+    let (status, _) = derive(&mut f, admin, INIT, &["/svc"], &["/x"]);
+    assert_eq!(status, OK);
 }

@@ -52,29 +52,43 @@ pub const CLIENT_HANDLES: usize = 3072;
 /// The most of [`CLIENT_HANDLES`] one client pid may hold (a ruled limit, review fix round 1:
 /// 64 views of 14 adds would be 960, so a handful of pids could fill the pool).
 pub const CLIENT_HANDLES_PER_PID: usize = 512;
-/// The most handles `ma` keeps for scope holders (init and whoever it gave a scope; spec
-/// §11.3): their scope connections, the mounts they bind, and the connections and views they
-/// open and derive through a connection with a scope. A pool of their own, so that clients
-/// filling theirs cannot stop init from binding, or a supervisor from rebinding a restarted
-/// service (a ruled limit, review fix round 1).
-pub const SCOPE_HANDLES: usize = 512;
+/// The most handles `ma` keeps for what init asks for on its admin connection: the scope
+/// connections it gives out, the mounts it binds, and the connections and views it opens and
+/// derives there. A pool of init's own, so that neither clients nor other scope holders can
+/// stop init from binding, giving out scopes or spawning (ruled limits, review fix rounds 1
+/// and 2).
+pub const ADMIN_HANDLES: usize = 128;
+/// The most handles `ma` keeps for the other scope holders (supervisors, the device manager:
+/// whoever init gave a scope; spec §11.3), for what they ask for on a connection with a scope:
+/// the mounts they bind, the narrower scopes, connections and views they make there. Clients
+/// filling theirs cannot stop a supervisor from rebinding a restarted service.
+pub const SCOPE_HANDLES: usize = 384;
+/// The most of [`SCOPE_HANDLES`] one scope holder pid may hold: three holders can fill the
+/// pool, one cannot (a ruled limit, review fix round 2).
+pub const SCOPE_HANDLES_PER_PID: usize = 128;
 /// What is left of the table for `ma`'s own handles, which no pool covers: `debug_log`,
 /// `admin`, the port and the first `/boot` mount (4), a message's handles while `ma` handles
 /// it (16), a deposit's quota and memory object (2), and `own_pid`'s channel pair at start
-/// (2): 24 of 512, so the table can never fill.
-pub const OWN_HANDLES: usize = HANDLE_TABLE - CLIENT_HANDLES - SCOPE_HANDLES;
+/// (2): 24 of 4096 − 3072 − 128 − 384 = 512, so the table can never fill.
+pub const OWN_HANDLES: usize = HANDLE_TABLE - CLIENT_HANDLES - ADMIN_HANDLES - SCOPE_HANDLES;
 const _: () = assert!(OWN_HANDLES >= 4 + sumi_abi::MSG_MAX_HANDLES + 2 + 2);
 /// The largest derived view, in bytes of [`Namespace::view_size`] (16 pages); a larger one is
 /// `NoMemory`. Spec §11.5 is silent on it: a ruled limit (review fix round 1), so that one
 /// derive cannot make `ma` allocate much of its heap, which a deposit, charged to the client's
 /// job, does not limit.
 pub const VIEW_SIZE_MAX: usize = 16 * 4096;
-/// The most bytes all derived views paid for from the client pool may hold (a ruled limit,
-/// review fix round 1: `ma`'s job has 8192 frames, spec §11.5).
-pub const CLIENT_VIEW_BYTES: usize = 12 << 20;
-/// The same for views derived by scope holders; with [`CLIENT_VIEW_BYTES`], 16 MiB of `ma`'s
-/// heap for views in all.
-pub const SCOPE_VIEW_BYTES: usize = 4 << 20;
+/// The most bytes of live nodes and views that clients' derives may have made (a ruled limit,
+/// review fix rounds 1 and 2: `ma`'s job has 8192 frames, spec §11.5). Counted by
+/// [`Account`]: a node's bytes stay counted until the node itself is freed, however many
+/// views link it, so deriving from a view and closing it cannot pin bytes the budget no
+/// longer sees.
+pub const CLIENT_NODE_BYTES: usize = 12 << 20;
+/// The same for what init makes on its admin connection: its derived views and the system
+/// view's nodes its binds create (which stay, dead, after an unbind).
+pub const ADMIN_NODE_BYTES: usize = 2 << 20;
+/// The same for the other scope holders' derived views and binds. With the two above, 16 MiB
+/// of `ma`'s heap for nodes in all, besides the system view's first few.
+pub const SCOPE_NODE_BYTES: usize = 2 << 20;
 /// The most `keep` paths of a derive.
 pub const MAX_KEEP: usize = dir::MAX_KEEP;
 /// The most `add` paths of a derive.
@@ -87,6 +101,31 @@ const VIEW_BYTES: usize = 128;
 /// child list (with the list's growth slack) and the allocator's overhead. Generous, so the
 /// deposit covers at least what `ma` holds (spec §7.2).
 const NODE_BYTES: usize = 160;
+
+/// Whom the bytes of a node or a view count for: an index below [`ACCOUNTS`] (larger ones
+/// count as the last). [`Namespace::bytes`] gives what each account holds live; a node's
+/// bytes leave its account only when the node is freed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Account(pub u8);
+
+/// How many [`Account`]s a namespace counts.
+pub const ACCOUNTS: usize = 4;
+
+impl Account {
+    /// `ma`'s own: the system view's first nodes, `/boot`, and whatever is made through the
+    /// plain [`Namespace::bind`] and [`Namespace::derive`].
+    pub const OWN: Account = Account(0);
+    /// What init makes on its admin connection.
+    pub const ADMIN: Account = Account(1);
+    /// What the other scope holders make.
+    pub const SCOPE: Account = Account(2);
+    /// What clients make.
+    pub const CLIENT: Account = Account(3);
+
+    fn index(self) -> usize {
+        (self.0 as usize).min(ACCOUNTS - 1)
+    }
+}
 
 /// A view, as [`Namespace`] hands it out. Stale ids (of released views) name nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -287,12 +326,19 @@ struct Node {
     kind: NodeKind,
     /// The directories and views that link it.
     refs: u32,
+    /// Whom its bytes count for.
+    account: Account,
+    /// Its bytes: [`NODE_BYTES`], its name, and the names of the nodes linked into it that
+    /// it did not create (a derive's kept nodes).
+    bytes: usize,
 }
 
 struct View {
     root: NodeId,
     /// What `ma` holds for it, in bytes (its own nodes; linked nodes are their makers').
     size: usize,
+    /// Whom its own record counts for ([`VIEW_BYTES`]; none for the system view).
+    account: Account,
 }
 
 /// The namespace tree: every view and node (see the crate docs).
@@ -302,6 +348,8 @@ pub struct Namespace {
     system: ViewId,
     /// The node each live mount sits in.
     mounts: BTreeMap<MountId, NodeId>,
+    /// The live bytes of each [`Account`].
+    bytes: [usize; ACCOUNTS],
 }
 
 /// The components of a path that [`path::check`] accepts (`leading`: a leading `/` is
@@ -339,27 +387,79 @@ impl Namespace {
     /// A namespace holding only the system view, with empty `svc` and `dev` directories.
     pub fn new() -> (Namespace, ViewId) {
         let mut nodes = Slab::new();
-        let mut dir = || {
+        let mut dir = |name: &str| {
             NodeId(nodes.insert(Node {
                 kind: NodeKind::Dir(Vec::new()),
                 refs: 1,
+                account: Account::OWN,
+                bytes: NODE_BYTES + name.len(),
             }))
         };
-        let (dev, svc) = (dir(), dir());
+        let (dev, svc) = (dir("dev"), dir("svc"));
         let root = NodeId(nodes.insert(Node {
             kind: NodeKind::Dir(vec![("dev".into(), dev), ("svc".into(), svc)]),
             refs: 1,
+            account: Account::OWN,
+            bytes: NODE_BYTES,
         }));
         let mut views = Slab::new();
         let size = VIEW_BYTES + 3 * NODE_BYTES + 6;
-        let system = ViewId(views.insert(View { root, size }));
+        let system = ViewId(views.insert(View {
+            root,
+            size,
+            account: Account::OWN,
+        }));
+        let mut bytes = [0; ACCOUNTS];
+        bytes[Account::OWN.index()] = size;
         let ns = Namespace {
             nodes,
             views,
             system,
             mounts: BTreeMap::new(),
+            bytes,
         };
         (ns, system)
+    }
+
+    /// The live bytes of `account`: its nodes and its views' records.
+    pub fn bytes(&self, account: Account) -> usize {
+        self.bytes[account.index()]
+    }
+
+    /// The live bytes of every account.
+    pub fn all_bytes(&self) -> [usize; ACCOUNTS] {
+        self.bytes
+    }
+
+    /// The live bytes of every account, recounted from the nodes and views (tests check it
+    /// against [`Namespace::all_bytes`]).
+    #[cfg(test)]
+    pub fn audit_bytes(&self) -> [usize; ACCOUNTS] {
+        let mut bytes = [0; ACCOUNTS];
+        for node in self.nodes.slots.iter().filter_map(|s| s.value.as_ref()) {
+            bytes[node.account.index()] += node.bytes;
+        }
+        for view in self.views.slots.iter().filter_map(|s| s.value.as_ref()) {
+            bytes[view.account.index()] += VIEW_BYTES;
+        }
+        bytes
+    }
+
+    fn charge(&mut self, account: Account, bytes: usize) {
+        self.bytes[account.index()] += bytes;
+    }
+
+    fn uncharge(&mut self, account: Account, bytes: usize) {
+        let held = &mut self.bytes[account.index()];
+        debug_assert!(*held >= bytes, "uncharging more than was charged");
+        *held = held.saturating_sub(bytes);
+    }
+
+    /// Whether `account` has room for `bytes` more below `limit`.
+    fn room(&self, account: Account, bytes: usize, limit: usize) -> bool {
+        self.bytes(account)
+            .checked_add(bytes)
+            .is_some_and(|total| total <= limit)
     }
 
     /// The system view.
@@ -401,31 +501,58 @@ impl Namespace {
         self.children(id).is_some()
     }
 
-    /// Links `child` into the directory `dir` as `name` (which it does not have yet).
-    fn link(&mut self, dir: NodeId, name: &str, child: NodeId) {
+    /// Links `child` into the directory `dir` as `name` (which it does not have yet); the
+    /// name's bytes are `dir`'s if `charged`.
+    fn link(&mut self, dir: NodeId, name: &str, child: NodeId, charged: bool) {
+        let mut charge = None;
         if let Some(Node {
             kind: NodeKind::Dir(children),
+            account,
+            bytes,
             ..
         }) = self.nodes.get_mut(dir.0)
             && let Err(i) = children.binary_search_by(|(n, _)| n.as_str().cmp(name))
         {
             children.insert(i, (name.into(), child));
+            if charged {
+                *bytes += name.len();
+                charge = Some(*account);
+            }
+        }
+        if let Some(account) = charge {
+            self.charge(account, name.len());
         }
     }
 
-    /// A new node of `kind` linked into `dir` as `name`; adds its cost to `size`.
-    fn create(&mut self, dir: NodeId, name: &str, kind: NodeKind, size: &mut usize) -> NodeId {
-        let id = NodeId(self.nodes.insert(Node { kind, refs: 1 }));
-        self.link(dir, name, id);
-        *size += NODE_BYTES + name.len();
+    /// A new node of `kind`, counted for `account`, linked into `dir` as `name`; adds its cost
+    /// to `size`.
+    fn create(
+        &mut self,
+        dir: NodeId,
+        name: &str,
+        kind: NodeKind,
+        account: Account,
+        size: &mut usize,
+    ) -> NodeId {
+        let bytes = NODE_BYTES + name.len();
+        let id = NodeId(self.nodes.insert(Node {
+            kind,
+            refs: 1,
+            account,
+            bytes,
+        }));
+        self.link(dir, name, id, false);
+        self.charge(account, bytes);
+        *size += bytes;
         id
     }
 
-    /// The directory `name` in `dir`, created if missing (the caller knows it is not a mount).
-    fn dir_in(&mut self, dir: NodeId, name: &str, size: &mut usize) -> NodeId {
+    /// The directory `name` in `dir`, created for `account` if missing (the caller knows it
+    /// is not a mount).
+    fn dir_in(&mut self, dir: NodeId, name: &str, account: Account, size: &mut usize) -> NodeId {
         match self.child(dir, name) {
             Some(id) => id,
-            None => self.create(dir, name, NodeKind::Dir(Vec::new()), size),
+            None => self.create(dir, name, NodeKind::Dir(Vec::new()), account, size),
         }
     }
 
@@ -514,6 +641,23 @@ impl Namespace {
         path: &str,
         mount: MountId,
     ) -> Result<Option<MountId>, NsError> {
+        self.bind_for(view, scope, owner, path, mount, Account::OWN, usize::MAX)
+    }
+
+    /// [`Namespace::bind`], counting the nodes it creates (the directories above the mount
+    /// and the mount node) for `account`: `NoMemory`, with nothing made, if they would take
+    /// it past `limit`. A rebind in place creates nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_for(
+        &mut self,
+        view: ViewId,
+        scope: &str,
+        owner: ConnId,
+        path: &str,
+        mount: MountId,
+        account: Account,
+        limit: usize,
+    ) -> Result<Option<MountId>, NsError> {
         let comps = self.bind_checks(view, scope, path)?;
         match self.find_mount(&comps)? {
             Ok(node) => {
@@ -540,17 +684,22 @@ impl Namespace {
                 Ok(old)
             }
             Err((mut dir, have)) => {
+                let new = &comps[have..];
+                let (last, above) = new.split_last().ok_or(NsError::BadPath)?;
+                let cost = new.iter().map(|name| NODE_BYTES + name.len()).sum();
+                if !self.room(account, cost, limit) {
+                    return Err(NsError::NoMemory);
+                }
                 // The view's size is not tracked: the system view is `ma`'s own.
                 let mut size = 0;
-                let (last, above) = comps[have..].split_last().ok_or(NsError::BadPath)?;
                 for name in above {
-                    dir = self.create(dir, name, NodeKind::Dir(Vec::new()), &mut size);
+                    dir = self.create(dir, name, NodeKind::Dir(Vec::new()), account, &mut size);
                 }
                 let kind = NodeKind::Mount {
                     mount: Some(mount),
                     owner: Some(owner),
                 };
-                let node = self.create(dir, last, kind, &mut size);
+                let node = self.create(dir, last, kind, account, &mut size);
                 self.mounts.insert(mount, node);
                 Ok(None)
             }
@@ -638,6 +787,21 @@ impl Namespace {
         keep: &[&str],
         add: &[(&str, MountId)],
     ) -> Result<ViewId, NsError> {
+        self.derive_for(from, keep, add, Account::OWN, usize::MAX)
+    }
+
+    /// [`Namespace::derive`], counting the view and the nodes it creates for `account`:
+    /// `NoMemory`, with nothing made, if they would take it past `limit`. Kept nodes stay
+    /// their makers'; so do this view's nodes after it is released, for as long as another
+    /// view links them.
+    pub fn derive_for(
+        &mut self,
+        from: ViewId,
+        keep: &[&str],
+        add: &[(&str, MountId)],
+        account: Account,
+        limit: usize,
+    ) -> Result<ViewId, NsError> {
         if keep.len() > MAX_KEEP || add.len() > MAX_ADD {
             return Err(NsError::BadMessage);
         }
@@ -673,15 +837,19 @@ impl Namespace {
         }
 
         let expected = derived_size(&keeps, &adds);
-        if expected > VIEW_SIZE_MAX {
+        if expected > VIEW_SIZE_MAX || !self.room(account, expected, limit) {
             return Err(NsError::NoMemory);
         }
+        #[cfg(test)]
+        let before = self.bytes(account);
+        self.charge(account, VIEW_BYTES);
         if keeps.first().is_some_and(|k| k.is_empty()) {
             // `/`: the same root, linked.
             self.retain(from_root);
             let view = self.views.insert(View {
                 root: from_root,
                 size: VIEW_BYTES,
+                account,
             });
             return Ok(ViewId(view));
         }
@@ -689,7 +857,10 @@ impl Namespace {
         let root = NodeId(self.nodes.insert(Node {
             kind: NodeKind::Dir(Vec::new()),
             refs: 1,
+            account,
+            bytes: NODE_BYTES,
         }));
+        self.charge(account, NODE_BYTES);
         for (comps, target) in keeps.iter().zip(targets) {
             // Never the root here: a root keep goes alone (it overlaps everything).
             let Some((last, above)) = comps.split_last() else {
@@ -697,9 +868,9 @@ impl Namespace {
             };
             let dir = above
                 .iter()
-                .fold(root, |dir, name| self.dir_in(dir, name, &mut size));
+                .fold(root, |dir, name| self.dir_in(dir, name, account, &mut size));
             self.retain(target);
-            self.link(dir, last, target);
+            self.link(dir, last, target, true);
             size += last.len();
         }
         for (comps, &(_, mount)) in adds.iter().zip(add) {
@@ -709,18 +880,22 @@ impl Namespace {
             };
             let dir = above
                 .iter()
-                .fold(root, |dir, name| self.dir_in(dir, name, &mut size));
+                .fold(root, |dir, name| self.dir_in(dir, name, account, &mut size));
             let kind = NodeKind::Mount {
                 mount: Some(mount),
                 owner: None,
             };
-            let node = self.create(dir, last, kind, &mut size);
+            let node = self.create(dir, last, kind, account, &mut size);
             self.mounts.insert(mount, node);
         }
-        // What was measured before is what was made.
+        // What was measured before is what was made, and charged.
         #[cfg(test)]
-        assert_eq!(size, expected);
-        Ok(ViewId(self.views.insert(View { root, size })))
+        assert_eq!((size, self.bytes(account) - before), (expected, expected));
+        Ok(ViewId(self.views.insert(View {
+            root,
+            size,
+            account,
+        })))
     }
 
     fn retain(&mut self, node: NodeId) {
@@ -775,9 +950,10 @@ impl Namespace {
         if view == self.system {
             return Vec::new();
         }
-        let Some(View { root, .. }) = self.views.remove(view.0) else {
+        let Some(View { root, account, .. }) = self.views.remove(view.0) else {
             return Vec::new();
         };
+        self.uncharge(account, VIEW_BYTES);
         let mut freed = Vec::new();
         let mut stack = vec![root];
         // Each step drops one link; there are finitely many.
@@ -789,15 +965,20 @@ impl Namespace {
             if node.refs > 0 {
                 continue;
             }
-            match self.nodes.remove(id.0).map(|n| n.kind) {
-                Some(NodeKind::Dir(children)) => stack.extend(children.into_iter().map(|(_, c)| c)),
-                Some(NodeKind::Mount {
+            let Some(node) = self.nodes.remove(id.0) else {
+                continue;
+            };
+            // Its bytes leave its account only now, whoever made it.
+            self.uncharge(node.account, node.bytes);
+            match node.kind {
+                NodeKind::Dir(children) => stack.extend(children.into_iter().map(|(_, c)| c)),
+                NodeKind::Mount {
                     mount: Some(mount), ..
-                }) => {
+                } => {
                     self.mounts.remove(&mount);
                     freed.push(mount);
                 }
-                _ => {}
+                NodeKind::Mount { mount: None, .. } => {}
             }
         }
         freed
