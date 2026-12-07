@@ -397,13 +397,13 @@ impl Job {
         amount: u64,
         killed: Error,
     ) -> Result<Charge, Error> {
-        // Charge, then check, in this order. The flags are stored and loaded `SeqCst`, and
-        // the charge's usage updates (its last steps, after the claim) are `AcqRel`
-        // read-modify-writes, so the check cannot move above the charge. In the single order of `SeqCst` operations either a flag's store comes first
-        // and the check sees it (the charge is dropped, released, on the way out), or the
-        // check comes first, and the charge, sequenced before it, was made before the kill
-        // marked the job: like any charge made before a kill, it lasts until what it pays for
-        // goes. Checking first would let a charge land any time after the kill.
+        // Charge, then check, in this order. The flags are stored and loaded `SeqCst`, and the
+        // charge's usage updates (its last steps, after the claim) are `AcqRel` read-modify-writes,
+        // so the check cannot move above the charge. In the single order of `SeqCst` operations
+        // either a flag's store comes first and the check sees it (the charge is dropped, released,
+        // on the way out), or the check comes first, and the charge, sequenced before it, was made
+        // before the kill marked the job: like any charge made before a kill, it lasts until what
+        // it pays for goes. Checking first would let a charge land any time after the kill.
         let charge = Job::charge(job, kind, amount)?;
         if job.is_killed() {
             return Err(killed);
@@ -1441,8 +1441,10 @@ mod tests {
                     .expect("room for a thread")
             })
             .collect();
+        // Bounded: a storm thread stuck (a lost wakeup, say) fails here, by name, rather than
+        // stalling the boot until its timeout.
         for id in threads {
-            crate::sched::join(id);
+            crate::sched::join_within(id, 60_000_000_000);
         }
         let parked = STORM.lock().take();
         drop(parked);

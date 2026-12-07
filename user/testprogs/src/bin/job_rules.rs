@@ -201,26 +201,26 @@ fn run(log: Handle, job: Handle) -> Result<(), i64> {
     // `job_info` needs MANAGE, like `job_usage`.
     let read_only = handle_duplicate(job, rights::READ).map_err(|_| 17)?;
     check!(18, job_info(read_only) == Err(Error::AccessDenied));
-    check!(18, job_usage(read_only) == Err(Error::AccessDenied));
-    let spawn_only = handle_duplicate(job, rights::SPAWN).map_err(|_| 17)?;
-    check!(19, job_info(spawn_only) == Err(Error::AccessDenied));
+    check!(19, job_usage(read_only) == Err(Error::AccessDenied));
+    let spawn_only = handle_duplicate(job, rights::SPAWN).map_err(|_| 20)?;
+    check!(21, job_info(spawn_only) == Err(Error::AccessDenied));
     close(&[read_only, spawn_only]);
-    check!(20, job_info(log) == Err(Error::WrongType));
-    check!(21, job_info_raw(job, KERNEL_PTR) == Error::Fault as i64);
-    check!(21, job_info_raw(job, 0x40_0000) == Error::Fault as i64);
+    check!(22, job_info(log) == Err(Error::WrongType));
+    check!(23, job_info_raw(job, KERNEL_PTR) == Error::Fault as i64);
+    check!(24, job_info_raw(job, 0x40_0000) == Error::Fault as i64);
 
     // Both write 56 bytes, a `JobLimits` image, and leave the 57th byte alone. A usage has no
     // ceiling and no reserves: those read 0.
     let mut buf = [FILL; 64];
-    check!(22, job_usage_raw(a, buf.as_mut_ptr() as u64) == 0);
-    check!(23, buf[56..].iter().all(|&b| b == FILL));
-    check!(24, buf[32..56].iter().all(|&b| b == 0));
-    let mut buf = [FILL; 64];
-    check!(25, job_info_raw(a, buf.as_mut_ptr() as u64) == 0);
+    check!(25, job_usage_raw(a, buf.as_mut_ptr() as u64) == 0);
     check!(26, buf[56..].iter().all(|&b| b == FILL));
-    let image: &[u8; 56] = buf[..56].try_into().map_err(|_| 27)?;
+    check!(27, buf[32..56].iter().all(|&b| b == 0));
+    let mut buf = [FILL; 64];
+    check!(28, job_info_raw(a, buf.as_mut_ptr() as u64) == 0);
+    check!(29, buf[56..].iter().all(|&b| b == FILL));
+    let image: &[u8; 56] = buf[..56].try_into().map_err(|_| 30)?;
     check!(
-        27,
+        31,
         JobLimits::from_bytes(image)
             == JobLimits {
                 kernel_bytes: KERNEL_BYTES,
@@ -233,32 +233,32 @@ fn run(log: Handle, job: Handle) -> Result<(), i64> {
     // Apps (hardening §4.6): the test's `job` handle has no `APP`, so it cannot start one.
     let plain = JobLimits::UNLIMITED;
     check!(
-        28,
+        32,
         job_create(job, &plain, JOB_NEW_APP).map(close_one) == Err(Error::AccessDenied)
     );
     // Without the flag it makes a job (in the test's app), whose handle has no `APP` either:
     // a holder without it never gets it back by nesting jobs.
-    let inner = job_create(job, &plain, 0).map_err(|_| 29)?;
+    let inner = job_create(job, &plain, 0).map_err(|_| 33)?;
     check!(
-        30,
+        34,
         handle_duplicate(inner, APP_JOB_RIGHTS).map(close_one) == Err(Error::AccessDenied)
     );
     check!(
-        31,
+        35,
         job_create(inner, &plain, JOB_NEW_APP).map(close_one) == Err(Error::AccessDenied)
     );
     close(&[inner]);
     // Unknown flag bits are Invalid, with or without `JOB_NEW_APP`.
     check!(
-        32,
+        36,
         job_create(job, &plain, 2).map(close_one) == Err(Error::Invalid)
     );
     check!(
-        32,
+        37,
         job_create(job, &plain, 2 | JOB_NEW_APP).map(close_one) == Err(Error::Invalid)
     );
     check!(
-        32,
+        38,
         job_create(job, &plain, 1 << 63).map(close_one) == Err(Error::Invalid)
     );
     Ok(())

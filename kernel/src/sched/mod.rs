@@ -520,7 +520,7 @@ fn least_loaded(here: u32) -> u32 {
 ///
 /// If the waker is `last`'s own deferred-work thread, running there (a deadline that passed, a
 /// timer's fire, an interrupt's delivery), what counts is what `last` runs once that thread
-/// blocks again, as soon as its batch is done: the highest level queued there. Counting the
+/// blocks again, once it has drained its queues: the highest level queued there. Counting the
 /// deferred-work thread itself, which runs at [`KERNEL_PRIORITY`], would send every thread it
 /// wakes to another core whenever one is idle, and onto a core that only looks idle (one in a
 /// long stretch with interrupts off) for as long as that lasts.
@@ -1205,10 +1205,13 @@ pub enum Wake<R> {
 }
 
 /// Waits on `lists` (at most `wait::MAX_WAIT_LISTS`) until woken, unless `ready` returns
-/// something first: links the running thread into every list, then calls `ready`, then
-/// blocks only if it returned `None` and no wakeup has arrived since the thread linked. So a
-/// change that `ready` would see is never missed, as long as whoever makes it calls
-/// [`WaiterList::wake_all`] on one of `lists` afterwards (see `object::wait`).
+/// something first: records the wait in the running thread's state, links the thread into
+/// every list, then calls `ready`, then blocks only if it returned `None` and no wakeup has
+/// arrived since the thread linked. The record comes before the link: a wake takes a node off
+/// its list and leaves its only trace in that record, so a node found before the record
+/// existed would be taken off with nothing noted (see `wait_on`). So a change that `ready`
+/// would see is never missed, as long as whoever makes it calls [`WaiterList::wake_all`] on
+/// one of `lists` afterwards (see `object::wait`).
 ///
 /// `deadline` is absolute, in nanoseconds since boot; the timer tick of the core the thread
 /// blocked on wakes it once it has passed (see [`timer`]). If it has passed already, `ready`
@@ -2103,7 +2106,9 @@ mod tests {
     static RACE_RESULT: AtomicU32 = AtomicU32::new(0);
 
     fn race_waiter() {
-        let deadline = time::nanos_since_boot() + 5_000_000_000;
+        // Far past the test's own bound on reaching the link (10 s), so that only a lost
+        // wakeup reaches it.
+        let deadline = time::nanos_since_boot() + 30_000_000_000;
         loop {
             let ready = || (RACE_STATE.load(Ordering::SeqCst) == 2).then_some(());
             match block_on(&[&RACE_LIST], Some(deadline), ready) {
@@ -2134,10 +2139,10 @@ mod tests {
         // A thread whose sleep ends is woken by its core's deferred-work thread, which runs at
         // the thread's level or above while it wakes it. The woken thread still goes back to
         // the core it slept on (nothing else runs there), not to an idle core: the deferred-work
-        // thread blocks again as soon as its batch is done. The other cores are idle meanwhile
-        // (this thread waits in `join`). Before that rule every sleep moved (0 of 20); with it,
-        // 15 to 20 of 20 stay in 200 runs (an idle core's tick may still steal the thread
-        // while the deferred-work thread finishes its batch), so half is the bar.
+        // thread blocks again once it has drained its queues. The other cores are idle
+        // meanwhile (this thread waits in `join`). Before that rule every sleep moved (0 of 20);
+        // with it, 15 to 20 of 20 stay in 200 runs (an idle core's tick may still steal the
+        // thread while the deferred-work thread drains its queues), so half is the bar.
         assert!(smp::cores() >= 2, "needs two cores");
         STAYED.store(0, Ordering::SeqCst);
         let here = interrupts::without_interrupts(percpu::index);
@@ -2159,7 +2164,8 @@ mod tests {
         // go, the waiter checks, finds nothing it wants and blocks; then the change it wants
         // is made and the list woken again. If the first wake was lost (the thread had no
         // wait record yet), the waiter blocked with no node on the list, the second wake does
-        // not find it, and only its deadline ends the wait.
+        // not find it, and only its deadline ends the wait: which the waiter's ktest-only
+        // `deadline_woken_at` records, so no timing tells the two apart.
         assert!(smp::cores() >= 2, "needs two cores");
         RACE_STATE.store(0, Ordering::SeqCst);
         RACE_RESULT.store(0, Ordering::SeqCst);
@@ -2168,6 +2174,7 @@ mod tests {
         let here = interrupts::without_interrupts(percpu::index);
         let id = spawn_kernel_on((here + 1) % smp::cores(), race_waiter, "link-race")
             .expect("room for a thread");
+        let waiter = lookup(id).expect("the waiter is registered");
         let start = time::nanos_since_boot();
         while !LINK_HELD.load(Ordering::SeqCst) {
             assert!(
@@ -2189,16 +2196,15 @@ mod tests {
             "the waiter ended before its change"
         );
         RACE_STATE.store(2, Ordering::SeqCst);
-        let woken_at = time::nanos_since_boot();
         RACE_LIST.wake_all();
         join(id);
-        // Its deadline also ends in a last check that sees the change: only the time tells a
-        // wake from the deadline.
-        let ms = (time::nanos_since_boot() - woken_at) / 1_000_000;
+        // Its deadline also ends in a last check that sees the change, so the result alone
+        // cannot tell a wake from the deadline; `wake_deadline` records the latter.
         assert_eq!(RACE_RESULT.load(Ordering::SeqCst), 1, "the waiter gave up");
-        assert!(
-            ms < 2_000,
-            "the waiter ended {ms} ms after its change: by its deadline (a lost wakeup)"
+        let at = waiter.deadline_woken_at.load(Ordering::SeqCst);
+        assert_eq!(
+            at, 0,
+            "the waiter was woken by its deadline (at tick {at}), not by the wake: a lost wakeup"
         );
     });
 

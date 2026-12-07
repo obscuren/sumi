@@ -221,8 +221,15 @@ impl TimerQueue {
     /// The node at position `k` (1-based, at most `len`): from the root, the bits of `k` below
     /// its top bit, highest first, pick the left (0) or right (1) child. One link step per
     /// level.
+    ///
+    /// Panics unless `1 <= k <= len`: past that the walk would follow null links. Checked in
+    /// every build, a compare next to the walk.
     fn at(&self, k: usize) -> *mut TimerNode {
-        debug_assert!(k >= 1 && k <= self.len);
+        assert!(
+            k >= 1 && k <= self.len,
+            "timer: heap position {k} of {}",
+            self.len
+        );
         let mut node = self.root;
         for bit in (0..k.ilog2()).rev() {
             heap_step();
@@ -538,8 +545,8 @@ unsafe fn take_out(node: *mut TimerNode) {
 }
 
 /// Takes a thread's `node` out of the queue it was inserted into, if it is still there (the
-/// deferred-work thread may have taken it as due already): the queue of the core it records, whichever core runs
-/// this. Takes that queue's lock; the caller holds no thread or run-queue lock.
+/// deferred-work thread may have taken it as due already): the queue of the core it records,
+/// whichever core runs this. Takes that queue's lock; the caller holds no thread or run-queue lock.
 ///
 /// # Safety
 ///
@@ -551,8 +558,8 @@ pub unsafe fn remove(node: *mut TimerNode) {
     unsafe { take_out(node) };
 }
 
-/// Takes a timer object's `node` out of the queue it was last inserted into, if it is still
-/// there (the deferred-work thread may have taken it out already). Takes that queue's lock. A node never
+/// Takes a timer object's `node` out of the queue it was last inserted into, if it is still there
+/// (the deferred-work thread may have taken it out already). Takes that queue's lock. A node never
 /// armed records core 0, which is always up, and is not linked.
 ///
 /// # Safety
@@ -1037,6 +1044,46 @@ mod tests {
             want
         };
         assert_eq!(out, want);
+        assert!(queue.is_empty());
+        drop(nodes);
+    });
+
+    ktest!(heap_remove_sifts_the_last_node_up, {
+        // Positions 1 to 6 hold 0; 100, 10; 101, 102, 11. Removing 101 (position 4, under
+        // 100) moves the last node, 11 (from under 10, the other subtree), into its place,
+        // where it comes before its new parent: `remove_node` must sift it up, past 100 to
+        // position 2. Sifting it down instead would leave 11 under 100.
+        let deadlines = [0, 100, 10, 101, 102, 11];
+        let mut nodes: Vec<TimerNode> = deadlines
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| {
+                let mut node = TimerNode::for_timer(Weak::new());
+                node.deadline = d;
+                node.generation = i as u64;
+                node
+            })
+            .collect();
+        let base = nodes.as_mut_ptr();
+        let mut queue = TimerQueue::new(0);
+        for i in 0..nodes.len() {
+            // SAFETY: new and not linked; `nodes` is not touched until the queue is empty.
+            unsafe { queue.insert(base.add(i)) };
+        }
+        check_heap(&queue);
+        // SAFETY: positions up to `len` are linked in `queue`.
+        let at = |queue: &TimerQueue, k: usize| unsafe { (*queue.at(k)).deadline };
+        let laid_out: Vec<u64> = (1..=deadlines.len()).map(|k| at(&queue, k)).collect();
+        assert_eq!(
+            laid_out, deadlines,
+            "the heap is not laid out as the test needs"
+        );
+        // SAFETY: linked in `queue` (inserted above, not removed since).
+        unsafe { queue.remove_node(base.add(3)) };
+        check_heap(&queue);
+        assert_eq!(at(&queue, 2), 11, "the moved node was not sifted up");
+        assert_eq!(at(&queue, 4), 100, "its old parent did not move down");
+        while take_batch(&mut queue, u64::MAX).1 {}
         assert!(queue.is_empty());
         drop(nodes);
     });

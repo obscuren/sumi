@@ -304,7 +304,13 @@ impl Irq {
     /// thread, thread context, interrupts on, no lock held): clears the pending flag, then
     /// wakes the waiters and posts the observations, if the signal still stands (see "Stale
     /// posts").
-    pub fn deliver(&self) {
+    ///
+    /// Only for the holder of the reference popped off a core's pending list (`deferred::work`
+    /// and tests that stand in for it): clearing the flag while the object is still listed
+    /// would let the next interrupt list it a second time, breaking the pending ring's "never
+    /// fills" argument (one entry per object), and the ring's assert would then fire in
+    /// interrupt context.
+    pub(crate) fn deliver(&self) {
         {
             let _table = TABLE.lock();
             self.pending.store(false, Ordering::SeqCst);

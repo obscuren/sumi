@@ -9,16 +9,19 @@
 //!    `/boot/bin/nschild` into a job below this one's): it sees `NOT_FOUND` for `/boot` and
 //!    `/dev`, `BAD_PATH` for `/svc/../boot`, and an `Echo` through `/svc/echo` comes back.
 //! 3. `echo_call`: `call` on `/svc/echo` returns the bytes.
-//! 3a. `app_allowance` (hardening spec §4.6: allowances are per app): `job_create` of
-//!     `job` with `JOB_NEW_APP` is `AccessDenied` (this program's `job` has no `APP`). Then
-//!     `opener` (`/boot/bin/opener`) is spawned twice, each into its own job made below `job`
-//!     without the flag, so both are in this program's app, each with a view keeping
-//!     `/svc/echo`. The first opens `/svc/echo` until refused (or 100 times) and keeps the
-//!     connections: it gets 1 to 64 (this program closed its own echo connections first). The
-//!     second, while the first holds them, gets 0: the echo service's 64 are the app's, not
-//!     each process's. Once both have ended, the second runs again (a new `opener` in a new
-//!     job of the app) and gets at least 1 (tried up to [`AGAIN_TRIES`] times, 100 ms apart,
-//!     while the echo service reads the first one's closed connections).
+//!
+//!    3a. `app_allowance` (hardening spec §4.6: allowances are per app): `job_create` of
+//!    `job` with `JOB_NEW_APP` is `AccessDenied` (this program's `job` has no `APP`). Then
+//!    `opener` (`/boot/bin/opener`) is spawned twice, each into its own job made below `job`
+//!    without the flag, so both are in this program's app, each with a view keeping
+//!    `/svc/echo`. The first opens `/svc/echo` until refused (or 100 times) and keeps the
+//!    connections: it gets 1 to 64 (this program closed its own echo connections first). The
+//!    second, while the first holds them, gets at most what the first left of 64 (no more
+//!    than 0 once `echo` has read this program's earlier closes, which may still be under
+//!    way): the echo service's 64 are the app's, not each process's (counted per process,
+//!    each would get 64). Once both have ended, the second runs again (a new `opener` in a new
+//!    job of the app) and gets at least 1 (tried up to [`AGAIN_TRIES`] times, 100 ms apart,
+//!    while the echo service reads the first one's closed connections).
 //! 4. `crashy_backoff_and_give_up` (Review Focus 5): `/svc/crashy`, reopened after each
 //!    `PEER_CLOSED`, answers with exactly 4 distinct pids; from the request that arms each
 //!    instance's crash to the next instance's first answer is at least 150, 250 and 450 ms
@@ -36,18 +39,20 @@
 //!
 //! 7. `devices_list`: `/svc/devices` `List` shows `i8042` running (`isa i8042`) and
 //!    `virtio-blk` running (`pci 00:03.0 1af4:1042`), each with 0 restarts.
-//! 7a. `devices_split` (hardening spec §5: `/svc/devices` only lists): on `/svc/devices`,
-//!     `Restart { name: "i8042" }` and `Grant { name: "i8042", action: ACTION_RESTART }` are
-//!     `ACCESS_DENIED`, and `List` still shows `i8042` running with its pid unchanged; the
-//!     control node is not reachable through the listing mount (`/svc/devices/admin` is
-//!     `NOT_FOUND`).
+//!
+//!    7a. `devices_split` (hardening spec §5: `/svc/devices` only lists): on `/svc/devices`,
+//!    `Restart { name: "i8042" }` and `Grant { name: "i8042", action: ACTION_RESTART }` are
+//!    `ACCESS_DENIED`, and `List` still shows `i8042` running with its pid unchanged; the
+//!    control node is not reachable through the listing mount (`/svc/devices/admin` is
+//!    `NOT_FOUND`).
 //! 8. `disk_info` (the disk is `/dev/blk0`, the 4 MiB image xtask writes: sector `n` starts
 //!    with `SUMI` and `n`): `GetInfo` is 8192 sectors of 512 bytes, not read-only.
-//! 8a. `drivers_in_fudebako_app` (the task 6 ruling: `fudebako` starts its drivers without
-//!     `JOB_NEW_APP`, since it holds no `APP`): the stamp on `/dev/blk0`'s `GetInfo` reply
-//!     (the `virtio-blk` driver, the pid `List` shows) has the app of the stamp on
-//!     `/svc/devices`' `List` reply (`fudebako`), from another pid; `/svc/echo`'s reply is
-//!     from another app (each supervised service is an app of its own).
+//!
+//!    8a. `drivers_in_fudebako_app` (the task 6 ruling: `fudebako` starts its drivers without
+//!    `JOB_NEW_APP`, since it holds no `APP`): the stamp on `/dev/blk0`'s `GetInfo` reply
+//!    (the `virtio-blk` driver, the pid `List` shows) has the app of the stamp on
+//!    `/svc/devices`' `List` reply (`fudebako`), from another pid; `/svc/echo`'s reply is
+//!    from another app (each supervised service is an app of its own).
 //! 9. `disk_read`: sector 7 reads `SUMI` and 7.
 //! 10. `disk_write_flush`: a pattern written to sector 100, `Flush`, read back.
 //! 11. `disk_rules`: a read at offset 100 is `Invalid`; 16 reads of 64 KiB in flight on one
@@ -85,7 +90,11 @@
 //!     got is at most that cap and at least that cap less [`OTHERS_MAX`]: its own cap, not a
 //!     pool above it, ran out. With the job still full, a `/boot` file opens through `ma` and
 //!     `mizu` answers its `Stat`; after it lets go, `/svc/echo` opens through `ma` and echoes.
-//!     Every wait has a deadline; nothing is timed.
+//!     Every wait has a deadline; nothing is timed. Only this program's own job is filled
+//!     (phase 6's `frames_cap` filled the whole `tests` cap, `echo`'s job included): that a
+//!     full supervisor-level cap leaves the supervisor working is the `hogs` boot's check now
+//!     (`hog` fills `hogs`; its supervisor still restarts `hogcrash`, gives up, stops `hog`
+//!     and escalates, and `mizu` sees it end).
 //! 18. `grant_once` (hardening spec §5.2: a grant restarts its driver once). On
 //!     `/admin/devices`: `Grant` with action 2 is `UNSUPPORTED`, for a driver `nope`
 //!     `NOT_FOUND`. Then grants at this app's connection cap (`fudebako` counts a grant for
@@ -546,7 +555,10 @@ fn app_allowance(env: &Env) -> Result<(), String> {
         ensure((1..=ECHO_PER_APP).contains(&one), || {
             format!("the first opener got {one} connections")
         })?;
-        ensure(two == 0, || {
+        // Together within one allowance: counted per process they would get 64 each. Not
+        // `two == 0`: `echo` may not yet have seen an earlier connection of this app close
+        // when the first opener opens, and that one's slot comes free during the second.
+        ensure(one + two <= ECHO_PER_APP, || {
             format!("the second opener got {two} beside the first's {one}: per process?")
         })?;
         // Room again once the first let go.
@@ -1681,7 +1693,7 @@ fn default_cap_and_frames_cap(env: &Env) -> Result<(), String> {
             "NoMemory after {frames} frames, short of the cap of {cap}: a pool above it ran out"
         )
     })?;
-    // Let go: `ma` and `echo` (whose job was full too) still answer.
+    // Let go: `ma` and `echo` (only this program's job was full) still answer.
     let conn = open(env, "/svc/echo")?;
     let back = echo(conn, b"after the fill", deadline());
     close(&[conn]);
@@ -1877,8 +1889,8 @@ fn grant_once(env: &Env) -> Result<(), String> {
     close(&held);
     held.clear();
     close(&[admin]);
-    // One grant is used; the others go.
-    let granted = grants.pop();
+    // One grant is used; the others go (all of them, if a step failed).
+    let granted = if result.is_ok() { grants.pop() } else { None };
     close(&grants);
     result?;
     let granted = granted.ok_or_else(|| "no grant".to_string())?;

@@ -146,8 +146,10 @@ const CORE_BYTES: u64 =
     (size_of::<Core>() + 2 * size_of::<usize>()) as u64 + 2 * OBSERVER_LIST_BYTES;
 /// What each end costs: the `End` in its `Arc`.
 pub const END_BYTES: u64 = (size_of::<End>() + 2 * size_of::<usize>()) as u64;
-/// What a channel costs its creator with no message queued: its shared state and both ends
-/// (for the test that bounds what one handle costs; `create` charges the parts).
+/// What a channel costs its creator with no message queued: its shared state and both ends.
+/// `create` charges the parts (each end keeps its own charge); the tests, and the one that
+/// bounds what a handle costs, use this sum, and `failed_write_is_atomic` pins it to what
+/// `create` charges.
 #[cfg(feature = "ktest")]
 pub const CHANNEL_BYTES: u64 = CORE_BYTES + 2 * END_BYTES;
 /// What a message costs besides its payload bytes: its entry in a queue, the `Arc` that shares
@@ -1058,13 +1060,18 @@ mod tests {
         let tight = Job::new_child(
             &job,
             JobLimits {
-                kernel_bytes: CORE_BYTES + 2 * END_BYTES,
+                kernel_bytes: CHANNEL_BYTES,
                 ..JobLimits::UNLIMITED
             },
             false,
         )
         .unwrap();
         let tight_ends = create(&tight).expect("room for the channel");
+        assert_eq!(
+            tight.usage().kernel_bytes,
+            CHANNEL_BYTES,
+            "`create` charges other than `CHANNEL_BYTES`"
+        );
         let before = job.usage();
         assert_eq!(
             Message::new(&tight_ends.0, stamp(), 1, 0).err(),
@@ -1321,7 +1328,7 @@ mod tests {
         let ja = Job::new_child(
             &Job::root(),
             JobLimits {
-                kernel_bytes: CORE_BYTES + 2 * END_BYTES + 3 * each + slack,
+                kernel_bytes: CHANNEL_BYTES + 3 * each + slack,
                 ..JobLimits::UNLIMITED
             },
             false,
