@@ -243,11 +243,12 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
 /// `extra` are more bootstrap handles from the caller (Task 12's `device`), given away
 /// whatever happens: they go to the child or are closed.
 ///
-/// Publishing (ruling F38): a pair with an empty node (`("", "/svc/x")`) binds the client end
-/// of the child's `outgoing` channel; a pair with a node (`("kbd", "/dev/kbd0")`) sends
-/// `Open(node, NODE)` with a fresh channel's server end on that client end (pipelined: the
-/// child answers once it runs) and binds the new connection. A child with only node pairs has
-/// the client end closed once its opens are written.
+/// Publishing (ruling F38, hardening spec §5): a pair with a node (`("kbd", "/dev/kbd0")`)
+/// sends `Open(node, NODE)` with a fresh channel's server end on the client end of the child's
+/// `outgoing` channel (pipelined: the child answers once it runs) and binds the new
+/// connection; every node pair goes first, in order. Then the pair with an empty node
+/// (`("", "/svc/x")`, at most one) binds that client end itself. A child with only node pairs
+/// has the client end closed once its opens are written.
 pub fn start_child(
     ctx: &Ctx,
     node: &Node,
@@ -391,29 +392,24 @@ fn start_steps(
         })?;
         let (client, server) = channel_create().map_err(kernel("publish"))?;
         boot.push("outgoing", server);
-        let mut client = Some(client);
-        for (name, path) in &node.publish {
-            let result = if name.is_empty() {
-                match client.take() {
-                    Some(c) => ns::bind(scope, path, c, deadline_after(REQUEST_NS)),
-                    // Only one such pair exists (sumi-config gives a service one path).
-                    None => Err(sumi_proto::BAD_PATH),
-                }
-            } else {
-                match client {
-                    Some(c) => publish_node(c, scope, name, path),
-                    None => Err(sumi_proto::BAD_PATH),
-                }
-            };
-            if let Err(status) = result {
-                if let Some(c) = client {
-                    close(&[c]);
-                }
-                return Err(protocol("publish")(status));
+        // Node pairs first, while `client` is still ours to write their opens on; then the
+        // bare path (sumi-config allows at most one), which binds `client` itself.
+        let nodes = node.publish.iter().filter(|(name, _)| !name.is_empty());
+        let bare = node.publish.iter().find(|(name, _)| name.is_empty());
+        let mut result = Ok(());
+        for (name, path) in nodes {
+            result = publish_node(client, scope, name, path);
+            if result.is_err() {
+                break;
             }
         }
-        if let Some(c) = client {
-            close(&[c]);
+        match (result, bare) {
+            (Ok(()), Some((_, path))) => ns::bind(scope, path, client, deadline_after(REQUEST_NS))
+                .map_err(protocol("publish"))?,
+            (result, _) => {
+                close(&[client]);
+                result.map_err(protocol("publish"))?;
+            }
         }
     }
     // 4. Its bind scope.

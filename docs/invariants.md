@@ -612,6 +612,12 @@ In `serve::Server` (every service but `ma`): a failed reply write sheds that cli
 *Where:* `serve_failure` crates/sumi-ns/src/admission.rs:39; `Server::failed`, `retry` user/sumi-rt/src/serve.rs:231, :259; `State::on_failure` crates/sumi-ns/src/server.rs:346 and `retry` user/ma/src/main.rs:166.
 *Checked by:* `serve_failures`, `a_failed_call_sheds_only_a_client_that_is_gone` (the decisions). No boot reaches a stall. **tested** (the stall-and-retry loop **untested**)
 
+**N10. Services decide by capability; only the privilege service (when it exists) decides by user and group; the file system's owner/group/mode checks are the planned exception.**
+A service decides what a client may do by the connection it holds (how it was opened, and what the namespace let the client reach), never by the uid, gid or groups in the stamp. No service compares a uid with 0 or treats root as special. The privilege service, which arrives with accounts, is to be the one place that maps users and groups to capabilities (for drivers, by handing out `/admin/devices` grants by its policy); the file system's owner/group/mode checks will be the one planned exception (hardening spec §5).
+*Why:* a power hidden behind "uid 0" is ambient authority: everything running as root would hold it, and nothing could hold it narrowly. A connection can be given, narrowed and taken away one at a time.
+*Where:* every service's handler (`fudebako`'s `Control` user/fudebako/src/main.rs, `mizu`, `ma`, the drivers, `echo`, `keeper`); none of them reads `Stamp::uid`, `gid` or `groups`.
+*Checked by:* nothing; review only. **convention**
+
 **V1. Supervisors restart by policy, back off and give up.**
 Policies `always`, `on-crash` (killed or a nonzero exit) and `never`. The n-th restart within the window waits min(100 ms × 2^(n−1), 5 s) by default; if a child ends while `max_restarts` restarts (default 5) already lie within the window (default 60 s, sliding), the supervisor gives up on it. A start that fails counts as a crash, so a crash loop ends at the cap. Backoff is measured from after the old job has drained.
 *Why:* prevents restart storms.
@@ -651,13 +657,13 @@ When a `bunchin` gives up on a child, it stops every other running child (in rev
 **D1. Each driver gets exactly its device and nothing else.**
 `fudebako` creates that device's objects (I/O ports and ISA interrupts for `i8042`; MMIO per memory BAR, one MSI interrupt and a DMA duplicate for a virtio function) and passes them in one `device` message, with no namespace (no `ns` connection, J11) and its `outgoing`: no authority, no PCI configuration access, no other job. A `drivers.conf` section takes no `grants` or `ns`.
 *Why:* a driver bug must not reach other devices.
-*Where:* `i8042_objects`, `virtio_objects` user/fudebako/src/main.rs:156, :232; the drivers' context (no authority) :597; `Key::allowed` (no `ns`, `bind` or `grants` for a driver) crates/sumi-config/src/lib.rs:367.
+*Where:* `i8042_objects`, `virtio_objects` user/fudebako/src/main.rs:187, :263; the drivers' context (no authority) :801; `Key::allowed` (no `ns`, `bind` or `grants` for a driver) crates/sumi-config/src/lib.rs:367.
 *Checked by:* the kernel's one-holder rule (X2); `selftest` `devices_list` shows each driver on its device. Nothing checks "exactly". **untested**
 
 **D2. A driver restart cannot let a device write into stale memory.**
 `fudebako` keeps its own DMA handle for each driver instance. When the instance ends, that handle is closed before anything else (X9: bus mastering off, then the pins released). The next instance's objects are built with its DMA object first (`Busy` until the old one is gone), and the device is reset before bus mastering is turned on again.
 *Why:* the next instance's device could otherwise DMA into old queue addresses.
-*Where:* the `ended` hook user/fudebako/src/main.rs:405; `virtio_objects` :232; `Dma::drop` kernel/src/object/dma.rs:164.
+*Where:* the `ended` hook user/fudebako/src/main.rs:436; `virtio_objects` :263; `Dma::drop` kernel/src/object/dma.rs:164.
 *Checked by:* `dma_quarantine_order`, `dma_survives_one_handle`, `selftest` `blk_driver_restart_mid_io` (a restart in mid-I/O: every reply is right, and the disk serves again). **tested**
 
 **D3. An input node has one reader, and input queues are bounded.**
@@ -675,8 +681,14 @@ Every region the device names (its virtio structures, the MSI-X table) must fit 
 **D5. PCI bring-up goes in a safe order, and BARs are sized with decoding off.**
 For a virtio function, `fudebako` creates the DMA object first (so the previous instance's quarantine is done and nothing else writes the command register), sizes the BARs with memory and I/O decoding and bus mastering off (each BAR written all-ones, read back, restored; a 64-bit BAR takes the next register; a 64-bit BAR 5 is refused), maps the memory BARs, turns MSI-X on, turns memory decoding on, resets the device (status 0, read back within 100 ms), and only then turns on bus mastering and INTx-disable.
 *Why:* a device decoding a half-written address, or mastering the bus before it is reset, could write anywhere.
-*Where:* `virtio_objects`, `virtio_reset` user/fudebako/src/main.rs:232, :194; `size_bars` user/fudebako/src/pci.rs:152; `size_all` crates/sumi-pci/src/lib.rs:37; `reset` crates/sumi-virtio/src/lib.rs:103.
+*Where:* `virtio_objects`, `virtio_reset` user/fudebako/src/main.rs:263, :225; `size_bars` user/fudebako/src/pci.rs:152; `size_all` crates/sumi-pci/src/lib.rs:37; `reset` crates/sumi-virtio/src/lib.rs:103.
 *Checked by:* `qemus_virtio_blk_layout`, `a_64_bit_bar_5_is_refused_not_truncated`, `an_io_bar_decodes_16_bits`, `absent_bars_are_none`, `an_error_ends_sizing`, `random_registers_never_panic` (sumi-pci); `reset_times_out_on_a_device_that_never_clears` and the other reset tests (sumi-virtio). Every boot runs the order, and `blk_driver_restart_mid_io` runs it again, but nothing checks the order itself. Sizing and reset **tested**; order **untested**
+
+**D6. Restarting a driver needs the control connection or a grant from it; `/svc/devices` only lists.**
+`fudebako` decides what a connection may do by how it was opened. One opened at `/svc/devices` (an open of `""` on its `outgoing`) may only `List`: `Restart` and `Grant` are `ACCESS_DENIED`. The control node is a `NODE` open of `admin` on `outgoing`, which only its supervisor can send (N8); `mizu` binds it at `/admin/devices` before `fudebako` runs, and only opens of `""` on it (what `ma` forwards for `/admin/devices`) are accepted, as control connections. Any other open on `outgoing`, `/svc/devices/admin` included, is `NOT_FOUND`. A control connection may `List`, `Restart` and `Grant { name, action }` (only `ACTION_RESTART`): a grant is a new channel whose server end `fudebako` serves (`Server::adopt`, counted for the requester's app, so `NoMemory` at that app's cap with both ends closed). A grant allows exactly one successful `Restart` of its driver; every other request, and any `Restart` after that one, is `ACCESS_DENIED`. It outlives the control connection it came from. No view in the normal configuration keeps `/`, `/admin` or `/admin/devices`, so there only a driver's own policy restarts it. `fudebako` reads no uid or gid (N10).
+*Why:* anyone whose view has `/svc/devices` (every app's) could otherwise kill any driver, and each restart counts toward the driver's cap, so a few calls would make `fudebako` give up on it for good.
+*Where:* `Access`, `Control` (`open`, `request`, `grant`, `granted`) and `serve_grants` user/fudebako/src/main.rs:447, :479, :669; node pairs published before the bare path in `start_steps` user/sumi-rt/src/supervise.rs:387; a service's node pairs in `publish` crates/sumi-config/src/lib.rs:539; `fudebako`'s `publish` in user/conf/services.conf and user/testconf/services.conf.
+*Checked by:* `admin_devices_is_in_no_shipped_view`, `service_publish_takes_node_pairs`, `shipped_configs_load` (host); `selftest` `devices_split` (`Restart` and `Grant` on `/svc/devices` are `ACCESS_DENIED`, the driver keeps its pid, `/svc/devices/admin` is `NOT_FOUND`), `grant_once` (a grant restarts `i8042` once, after its control connection closed, and refuses everything else; 4096 grants refused at the app's cap leave `fudebako` room, which a refusal path leaking its ends fails; grants count for the app and are given back when closed), `blk_driver_restart_mid_io` and `driver_restart` (through `/admin/devices`). **tested**
 
 **P1. Every message is untrusted and fully decoded.**
 Hand-written decoders return errors and never panic, index out of range or loop without bound. Services answer `BAD_MESSAGE` (an `Open` without a server end gets nothing). `sumi_rt::call` discards a reply with an unexpected transaction id and closes its handles.
@@ -711,8 +723,7 @@ What the design deliberately does not protect against. Each is a known hole, not
 11. **Some checks compile out.** "Memory object dropped while mapped", "job charge released twice" and `ma`'s "no unpaid mount besides `/boot`" are `debug_assert`s, inactive in kernel and user builds; they hold by construction.
 12. **SMAP and SMEP depend on the CPU.** Without them the kernel warns and runs unprotected.
 13. **Bind scopes are trusted.** Whoever holds a scope may bind anything under it.
-14. **No admin check on `/svc/devices` `Restart`** in phase 6. Anyone whose view holds it can restart drivers, and each restart counts toward the driver's cap. Phase 7 design agenda item d, once accounts exist.
-15. **All services run as uid 0** in phase 6: every supervisor spawns with its own identity, and nobody is given the identity authority.
+14. **All services run as uid 0** in phase 6: every supervisor spawns with its own identity, and nobody is given the identity authority.
 
 ## Open gaps
 

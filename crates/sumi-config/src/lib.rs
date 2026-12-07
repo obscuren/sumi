@@ -263,7 +263,8 @@ pub struct Node {
     /// The bind scope it is given, as `ns_bind`.
     pub bind: Option<String>,
     /// `(node, path)` pairs. A service's `publish = /svc/x` is `("", "/svc/x")`; a driver's
-    /// `kbd:/dev/kbd0` is `("kbd", "/dev/kbd0")`.
+    /// `kbd:/dev/kbd0` is `("kbd", "/dev/kbd0")`. A service may list node pairs beside at most
+    /// one bare path (`/svc/devices admin:/admin/devices`).
     pub publish: Vec<(String, String)>,
     pub grants: Vec<Grant>,
     pub limits: Limits,
@@ -531,20 +532,35 @@ fn match_(value: &str) -> Result<Match, String> {
     }
 }
 
-/// A service's or supervisor's `publish`: one path, as `("", path)`. A driver's: one or more
-/// `node:path` pairs, `node` a valid path component.
+/// A supervisor's `publish`: one path, as `("", path)`. A driver's: one or more `node:path`
+/// pairs, `node` a valid path component. A service's: one or more items, each a `node:path`
+/// pair or a bare path (one starting with `/`, as `("", path)`), at most one of them bare
+/// (hardening spec §5: `publish = /svc/devices admin:/admin/devices`), in the order written.
 fn publish(kind: Kind, value: &str) -> Result<Vec<(String, String)>, String> {
-    if kind != Kind::Driver {
+    if kind == Kind::Supervisor {
         return Ok(vec![(String::new(), one_path("publish", value)?)]);
     }
     let mut pairs = Vec::new();
     for item in value.split_whitespace() {
+        if kind == Kind::Service && item.starts_with('/') {
+            if pairs
+                .iter()
+                .any(|(node, _): &(String, String)| node.is_empty())
+            {
+                return Err("publish takes at most one bare path".to_string());
+            }
+            pairs.push((String::new(), path(item)?));
+            continue;
+        }
         let bad = || format!("bad publish item \"{item}\" (node:/path)");
         let (node, p) = item.split_once(':').ok_or_else(bad)?;
         if sumi_proto::path::check_name(node).is_err() {
             return Err(bad());
         }
         pairs.push((node.to_string(), path(p).map_err(|_| bad())?));
+    }
+    if kind == Kind::Service && pairs.is_empty() {
+        return Err("publish takes at least one path".to_string());
     }
     Ok(pairs)
 }

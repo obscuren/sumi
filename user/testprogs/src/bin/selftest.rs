@@ -36,6 +36,11 @@
 //!
 //! 7. `devices_list`: `/svc/devices` `List` shows `i8042` running (`isa i8042`) and
 //!    `virtio-blk` running (`pci 00:03.0 1af4:1042`), each with 0 restarts.
+//! 7a. `devices_split` (hardening spec §5: `/svc/devices` only lists): on `/svc/devices`,
+//!     `Restart { name: "i8042" }` and `Grant { name: "i8042", action: ACTION_RESTART }` are
+//!     `ACCESS_DENIED`, and `List` still shows `i8042` running with its pid unchanged; the
+//!     control node is not reachable through the listing mount (`/svc/devices/admin` is
+//!     `NOT_FOUND`).
 //! 8. `disk_info` (the disk is `/dev/blk0`, the 4 MiB image xtask writes: sector `n` starts
 //!    with `SUMI` and `n`): `GetInfo` is 8192 sectors of 512 bytes, not read-only.
 //! 8a. `drivers_in_fudebako_app` (the task 6 ruling: `fudebako` starts its drivers without
@@ -50,7 +55,7 @@
 //!     with 8 connections open a ninth open is `BUSY`.
 //! 12. `blk_driver_restart_mid_io` (Review Focus 3): 16 reads of 64 KiB sent without
 //!     waiting on each of 8 connections, then `Restart { name: "virtio-blk" }` on
-//!     `/svc/devices`; every reply that comes is a success with the disk's bytes, until its
+//!     `/admin/devices`; every reply that comes is a success with the disk's bytes, until its
 //!     connection closes; `/dev/blk0` opens again (within 10 s) and sector 7 reads right;
 //!     `List` shows it running with a new pid and exactly as many restarts as were asked. If
 //!     every read finished before the kill, again, at most 3 times in all. No bound on how
@@ -68,7 +73,7 @@
 //!     on a connection it accepted: the reader of `/dev/kbd0` (the driver), `/svc/echo` and
 //!     `/boot/etc` (`mizu`).
 //! 16. `driver_restart` (carried item 1: a restart re-creates the interrupts, which may be
-//!     `Busy` for a moment): `Restart { name: "i8042" }` on `/svc/devices`; `List` shows it
+//!     `Busy` for a moment): `Restart { name: "i8042" }` on `/admin/devices`; `List` shows it
 //!     running again (a new pid) with 1 restart within 10 s; `/dev/kbd0` opens again, and
 //!     (fix round 1: the new interrupts deliver) after `selftest  ready for input after
 //!     restart` xtask's `sendkey c` arrives as KEY 0x06 down and up within 30 s.
@@ -81,8 +86,27 @@
 //!     pool above it, ran out. With the job still full, a `/boot` file opens through `ma` and
 //!     `mizu` answers its `Stat`; after it lets go, `/svc/echo` opens through `ma` and echoes.
 //!     Every wait has a deadline; nothing is timed.
+//! 18. `grant_once` (hardening spec §5.2: a grant restarts its driver once). On
+//!     `/admin/devices`: `Grant` with action 2 is `UNSUPPORTED`, for a driver `nope`
+//!     `NOT_FOUND`. Then grants at this app's connection cap (`fudebako` counts a grant for
+//!     the requester's app, `Server::adopt`): this program holds `/svc/devices` connections
+//!     until the 65th open is refused (`NoMemory`; exactly 64 held, opening on while
+//!     `fudebako` reads closes of earlier ones); [`GRANT_REFUSALS`] grants are then each
+//!     `NoMemory` with no handle, and [`ROOM_PROBES`] more `/admin/devices` connections still
+//!     open (had the refusals kept their channels, `fudebako`'s handle table would be full
+//!     from about the 2000th on, and it would stall on those opens: checked by making the
+//!     refusal path leak both ends). With the `/svc/devices` connections closed (and a `List`
+//!     behind the closes, so `fudebako` has read them), 64 `Grant { "i8042",
+//!     ACTION_RESTART }` in a row are each `OK` with one handle. A 65th grant and another
+//!     `/svc/devices` open are refused `NoMemory`: grants count for the app. One grant is
+//!     kept, the others and the admin connection closed (the grant outlives it). On the
+//!     grant: `Restart { "virtio-blk" }`, `List` and `Grant` are
+//!     `ACCESS_DENIED`; `Restart { "i8042" }` is `OK`, and `List` on a new admin connection
+//!     shows `i8042` running with a new pid within 10 s; a second `Restart { "i8042" }` on
+//!     the grant is `ACCESS_DENIED`. Last, with the grant and every connection closed, this
+//!     app again gets exactly 64 `/svc/devices` connections: nothing stayed counted.
 //!
-//! Bootstrap: `debug_log`, `ns` (`/boot /svc /dev`), `job` (its own).
+//! Bootstrap: `debug_log`, `ns` (`/boot /svc /dev /admin/devices`), `job` (its own).
 //!
 //! Exit codes: 0 every check passed; 1 one failed; 2 a bootstrap handle is missing.
 #![no_std]
@@ -98,7 +122,7 @@ use core::cell::Cell;
 
 use sumi_abi::MSG_MAX_HANDLES;
 use sumi_proto::block::{self, AttachVmo, Attached, Flush, GetInfo, Info, Io};
-use sumi_proto::devices::{self, List, ListReply, Restart};
+use sumi_proto::devices::{self, ACTION_RESTART, Grant, List, ListReply, Restart};
 use sumi_proto::dir;
 use sumi_proto::echo::Echo;
 use sumi_proto::header::{HEADER_LEN, Header};
@@ -107,6 +131,7 @@ use sumi_proto::keeper::Keep;
 use sumi_proto::{
     BAD_PATH, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error, kind,
 };
+use sumi_rt::serve::CONNECTIONS_PER_APP;
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
@@ -178,6 +203,12 @@ const OTHERS_MAX: u64 = 1024;
 /// Heap `default_cap_and_frames_cap` makes sure of before it fills the job: the heap cannot
 /// grow while the job is full, and a heap that cannot grow ends the program.
 const FILL_HEAP_ROOM: usize = 256 << 10;
+/// How many grants `grant_once` asks for at its app's connection cap, each refused: as many
+/// as `fudebako`'s whole handle table holds (`HANDLE_TABLE_MAX`).
+const GRANT_REFUSALS: usize = 4096;
+/// How many more control connections `grant_once` opens after the refusals, to see that
+/// `fudebako` still has room in its handle table.
+const ROOM_PROBES: usize = 32;
 /// How many messages `garbage_handles` sends, each with [`MSG_MAX_HANDLES`] handles.
 const GARBAGE_ROUNDS: usize = 4096;
 /// An ordinal no protocol has.
@@ -740,7 +771,7 @@ fn garbage_handles(env: &Env) -> Result<(), String> {
 /// One driver as `List` shows it: name, device, state, restarts, pid.
 type Driver = (String, String, u32, u32, u64);
 
-/// `List` on a connection to `/svc/devices`.
+/// `List` on a connection to `/svc/devices` or `/admin/devices`.
 fn list_drivers(conn: Handle) -> Result<Vec<Driver>, String> {
     let mut request = [0u8; HEADER_LEN];
     let n = List
@@ -806,6 +837,85 @@ fn devices_list(env: &Env) -> Result<(), String> {
     ensure(d.2 == devices::RUNNING && d.3 == 0 && d.4 != 0, || {
         format!("virtio-blk is not running with 0 restarts: {d:?}")
     })
+}
+
+/// The status of the reply to the request `encode` writes (whole, with its header) on `conn`,
+/// and the handles it brought.
+fn status_of(
+    conn: Handle,
+    what: &str,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+) -> Result<(Status, Vec<Handle>), String> {
+    let mut request = vec![0u8; HEADER_LEN + 64];
+    let n = encode(&mut request).map_err(|s| format!("encode {what}: {}", st(s)))?;
+    let mut reply = vec![0u8; sumi_abi::MSG_MAX_BYTES];
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let info = call(
+        conn,
+        &mut request[..n],
+        &[],
+        &mut reply,
+        &mut handles,
+        deadline(),
+    )
+    .map_err(|e| format!("{what}: {e:?}"))?;
+    let handles = handles[..(info.handles as usize).min(MSG_MAX_HANDLES)].to_vec();
+    match Header::decode(&reply[..(info.bytes as usize).min(reply.len())]) {
+        Ok(header) => Ok((header.status, handles)),
+        Err(s) => {
+            close(&handles);
+            Err(format!("{what} reply: {}", st(s)))
+        }
+    }
+}
+
+/// Fails unless the request `encode` writes on `conn` is answered `want` with no handle.
+fn expect_status(
+    conn: Handle,
+    what: &str,
+    want: Status,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+) -> Result<(), String> {
+    let (status, handles) = status_of(conn, what, encode)?;
+    close(&handles);
+    ensure(status == want && handles.is_empty(), || {
+        format!(
+            "{what}: {} with {} handles, not {}",
+            st(status),
+            handles.len(),
+            st(want)
+        )
+    })
+}
+
+fn devices_split(env: &Env) -> Result<(), String> {
+    let denied = from_error(Error::AccessDenied);
+    let conn = open(env, "/svc/devices")?;
+    let result = (|| {
+        let before = driver(&list_drivers(conn)?, "i8042")?.clone();
+        expect_status(conn, "Restart on /svc/devices", denied, |b| {
+            Restart { name: "i8042" }.encode(b)
+        })?;
+        let grant = Grant {
+            name: "i8042",
+            action: ACTION_RESTART,
+        };
+        expect_status(conn, "Grant on /svc/devices", denied, |b| grant.encode(b))?;
+        let after = driver(&list_drivers(conn)?, "i8042")?.clone();
+        ensure(after == before && after.2 == devices::RUNNING, || {
+            format!("i8042 after the refused restart: {after:?} (before: {before:?})")
+        })
+    })();
+    close(&[conn]);
+    result?;
+    match ns::open(env.view, "/svc/devices/admin", 0, deadline()) {
+        Err(NOT_FOUND) => Ok(()),
+        Ok((c, _)) => {
+            close(&[c]);
+            Err("/svc/devices/admin opened".to_string())
+        }
+        Err(s) => Err(format!("/svc/devices/admin: {}, not NOT_FOUND", st(s))),
+    }
 }
 
 /// A connection to `/dev/blk0` with one attached memory object of `bytes` bytes (this
@@ -1157,7 +1267,7 @@ fn disk_rules(env: &Env) -> Result<(), String> {
 /// Should every read still finish first (a fast host), it tries again, at most
 /// `RESTART_ATTEMPTS` times in all (under the driver's `max_restarts`, 5).
 fn blk_driver_restart_mid_io(env: &Env) -> Result<(), String> {
-    let ctl = open(env, "/svc/devices")?;
+    let ctl = open(env, "/admin/devices")?;
     let result = (|| {
         let mut before = driver(&list_drivers(ctl)?, "virtio-blk")?.clone();
         ensure(before.3 == 0, || {
@@ -1439,7 +1549,7 @@ fn key_c(env: &Env, kbd: Handle, end: u64) -> Result<(), String> {
 }
 
 fn driver_restart(env: &Env) -> Result<(), String> {
-    let conn = open(env, "/svc/devices")?;
+    let conn = open(env, "/admin/devices")?;
     let result = (|| {
         let before = driver(&list_drivers(conn)?, "i8042")?.clone();
         let mut request = vec![0u8; HEADER_LEN + 1 + 5];
@@ -1579,6 +1689,208 @@ fn default_cap_and_frames_cap(env: &Env) -> Result<(), String> {
     ensure(back == b"after the fill", || format!("Echo gave {back:?}"))
 }
 
+/// Opens `/svc/devices` until this app holds exactly [`CONNECTIONS_PER_APP`] connections to
+/// `fudebako` and the next open is refused `NoMemory`, adding them to `held`. A refusal below
+/// the cap is retried every 50 ms until the deadline (`fudebako` has not yet read the close of
+/// an earlier connection); more than the cap fails.
+fn fill_devices(env: &Env, held: &mut Vec<Handle>) -> Result<(), String> {
+    let no_memory = from_error(Error::NoMemory);
+    let end = deadline();
+    loop {
+        match ns::open(env.view, "/svc/devices", 0, deadline()) {
+            Ok((conn, _)) => {
+                held.push(conn);
+                ensure(held.len() <= CONNECTIONS_PER_APP, || {
+                    format!("{} connections to /svc/devices from one app", held.len())
+                })?;
+            }
+            Err(s) if s == no_memory && held.len() == CONNECTIONS_PER_APP => return Ok(()),
+            Err(s) if s == no_memory && clock_get() < end => sleep(50 * MS),
+            Err(s) => {
+                return Err(format!(
+                    "open /svc/devices with {} held: {}",
+                    held.len(),
+                    st(s)
+                ));
+            }
+        }
+    }
+}
+
+/// A grant for `i8042`'s restart, asked for on `admin`: `Ok` with its channel, or the status
+/// it was refused with.
+fn ask_grant(admin: Handle) -> Result<Result<Handle, Status>, String> {
+    let grant = Grant {
+        name: "i8042",
+        action: ACTION_RESTART,
+    };
+    let (status, handles) = status_of(admin, "Grant", |b| grant.encode(b))?;
+    match (status, handles.as_slice()) {
+        (OK, &[granted]) => Ok(Ok(granted)),
+        (status, []) if status != OK => Ok(Err(status)),
+        _ => {
+            close(&handles);
+            Err(format!(
+                "Grant: {} with {} handles",
+                st(status),
+                handles.len()
+            ))
+        }
+    }
+}
+
+/// `grant_once`'s part at the cap, on the admin connection `admin`, with `held` filled to the
+/// cap: [`GRANT_REFUSALS`] refusals; then, with `held` closed, the app's whole allowance in
+/// grants (into `grants`), and refusals past it.
+fn grant_at_cap(
+    env: &Env,
+    admin: Handle,
+    held: &mut Vec<Handle>,
+    grants: &mut Vec<Handle>,
+) -> Result<(), String> {
+    let no_memory = from_error(Error::NoMemory);
+    for i in 0..GRANT_REFUSALS {
+        match ask_grant(admin)? {
+            Err(s) if s == no_memory => {}
+            Err(s) => return Err(format!("refusal {i}: {}", st(s))),
+            Ok(granted) => {
+                close(&[granted]);
+                return Err(format!("refusal {i}: a grant beyond the cap"));
+            }
+        }
+    }
+    // `fudebako` still has room: had the refusals kept their channels (two handles each), its
+    // handle table would be full, and it could not take the server end of another connection
+    // (it would stall on the open, which then times out here).
+    let mut probes = Vec::new();
+    let probed = (0..ROOM_PROBES).try_for_each(|i| {
+        let (conn, _) = ns::open(env.view, "/admin/devices", 0, deadline())
+            .map_err(|s| format!("control connection {i} after the refusals: {}", st(s)))?;
+        probes.push(conn);
+        Ok::<(), String>(())
+    });
+    close(&probes);
+    probed?;
+    // `fudebako` reads the closes before the `List` that follows them on its port: then the
+    // app has its whole allowance again.
+    close(held);
+    held.clear();
+    list_drivers(admin)?;
+    for i in 0..CONNECTIONS_PER_APP {
+        match ask_grant(admin)? {
+            Ok(granted) => grants.push(granted),
+            Err(s) => {
+                return Err(format!(
+                    "grant {i} with the app's allowance free: {}",
+                    st(s)
+                ));
+            }
+        }
+    }
+    // Past the allowance again, for grants and connections alike: grants count for the app.
+    match ask_grant(admin)? {
+        Err(s) if s == no_memory => {}
+        Err(s) => return Err(format!("grant past the allowance: {}", st(s))),
+        Ok(granted) => {
+            close(&[granted]);
+            return Err("a grant past the allowance".to_string());
+        }
+    }
+    match ns::open(env.view, "/svc/devices", 0, deadline()) {
+        Err(s) if s == no_memory => Ok(()),
+        Ok((conn, _)) => {
+            close(&[conn]);
+            Err(format!("a connection beside {CONNECTIONS_PER_APP} grants"))
+        }
+        Err(s) => Err(format!("open beside the grants: {}", st(s))),
+    }
+}
+
+/// `grant_once`'s use of the grant `granted` (the admin connection it came from is closed).
+fn use_grant(env: &Env, granted: Handle) -> Result<(), String> {
+    let denied = from_error(Error::AccessDenied);
+    let admin = open(env, "/admin/devices")?;
+    let result = (|| {
+        let before = driver(&list_drivers(admin)?, "i8042")?.clone();
+        expect_status(granted, "Restart virtio-blk on the grant", denied, |b| {
+            Restart { name: "virtio-blk" }.encode(b)
+        })?;
+        expect_status(granted, "List on the grant", denied, |b| List.encode(b))?;
+        let again = Grant {
+            name: "i8042",
+            action: ACTION_RESTART,
+        };
+        expect_status(granted, "Grant on the grant", denied, |b| again.encode(b))?;
+        let restart = Restart { name: "i8042" };
+        expect_status(granted, "Restart i8042 on the grant", OK, |b| {
+            restart.encode(b)
+        })?;
+        // Polled every 50 ms until it runs again as a new instance.
+        let end = deadline_after(RESTART_NS);
+        let after = loop {
+            let now = driver(&list_drivers(admin)?, "i8042")?.clone();
+            if now.2 == devices::RUNNING && now.4 != before.4 {
+                break now;
+            }
+            if clock_get() >= end {
+                return Err(format!("i8042 not running again after 10 s: {now:?}"));
+            }
+            sleep(50 * MS);
+        };
+        let _ = debug_format(
+            env.log,
+            format_args!(
+                "grant_once: i8042 restarted: pid {} -> {}",
+                before.4, after.4
+            ),
+        );
+        expect_status(granted, "a second Restart on the grant", denied, |b| {
+            restart.encode(b)
+        })
+    })();
+    close(&[admin]);
+    result
+}
+
+fn grant_once(env: &Env) -> Result<(), String> {
+    let admin = open(env, "/admin/devices")?;
+    let mut held = Vec::new();
+    let mut grants = Vec::new();
+    let result = (|| {
+        expect_status(admin, "Grant with action 2", UNSUPPORTED, |b| {
+            Grant {
+                name: "i8042",
+                action: 2,
+            }
+            .encode(b)
+        })?;
+        expect_status(admin, "Grant for nope", NOT_FOUND, |b| {
+            Grant {
+                name: "nope",
+                action: ACTION_RESTART,
+            }
+            .encode(b)
+        })?;
+        fill_devices(env, &mut held)?;
+        grant_at_cap(env, admin, &mut held, &mut grants)
+    })();
+    close(&held);
+    held.clear();
+    close(&[admin]);
+    // One grant is used; the others go.
+    let granted = grants.pop();
+    close(&grants);
+    result?;
+    let granted = granted.ok_or_else(|| "no grant".to_string())?;
+    let used = use_grant(env, granted);
+    close(&[granted]);
+    used?;
+    // Nothing stayed counted: the app's whole allowance again.
+    let filled = fill_devices(env, &mut held);
+    close(&held);
+    filled
+}
+
 #[unsafe(no_mangle)]
 fn main() -> i64 {
     let mut boot = bootstrap();
@@ -1595,7 +1907,7 @@ fn main() -> i64 {
         job,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 19] = [
+    let checks: [(&str, Check); 21] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
         ("echo_call", echo_call),
@@ -1604,6 +1916,7 @@ fn main() -> i64 {
         ("quota_keeper", quota_keeper),
         ("garbage_handles", garbage_handles),
         ("devices_list", devices_list),
+        ("devices_split", devices_split),
         ("disk_info", disk_info),
         ("drivers_in_fudebako_app", drivers_in_fudebako_app),
         ("disk_read", disk_read),
@@ -1615,6 +1928,7 @@ fn main() -> i64 {
         ("node_refused", node_refused),
         ("driver_restart", driver_restart),
         ("default_cap_and_frames_cap", default_cap_and_frames_cap),
+        ("grant_once", grant_once),
     ];
     let mut failed: Vec<&str> = Vec::new();
     for (name, check) in checks {

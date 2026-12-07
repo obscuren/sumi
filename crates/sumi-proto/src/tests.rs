@@ -9,7 +9,7 @@ use sumi_abi::{Error, MAX_GROUPS, MSG_MAX_BYTES, MsiInfo, Stamp};
 
 use crate::block::{self, AttachVmo, Attached, DetachVmo, Flush, GetInfo, Info, Io};
 use crate::device::{Bar, BarKind, Bus, DEVICE_INFO, DeviceInfo, IsaName, Msix};
-use crate::devices::{self, DriverEntry, List, ListReply, Restart};
+use crate::devices::{self, DriverEntry, Grant, List, ListReply, Restart};
 use crate::dir::{
     self, Bind, BindScope, Derive, Entry, OnOpen, Open, ReadDir, ReadDirReply, Unbind,
 };
@@ -256,7 +256,11 @@ fn ordinals() {
         [0x300, 0x301, 0x302, 0x303, 0x304, 0x305]
     );
     assert_eq!(DEVICE_INFO, 0x400);
-    assert_eq!([devices::LIST, devices::RESTART], [0x500, 0x501]);
+    assert_eq!(
+        [devices::LIST, devices::RESTART, devices::GRANT],
+        [0x500, 0x501, 0x502]
+    );
+    assert_eq!(devices::ACTION_RESTART, 1);
     assert_eq!(crate::echo::ECHO, 0x600);
     assert_eq!(
         [crate::keeper::KEEP, crate::keeper::HOW_MUCH],
@@ -386,6 +390,14 @@ fn every_message_has_its_ordinal() {
     assert_eq!(
         one(&|b| Restart { name: "i8042" }.encode(b)),
         devices::RESTART
+    );
+    assert_eq!(
+        one(&|b| Grant {
+            name: "i8042",
+            action: devices::ACTION_RESTART
+        }
+        .encode(b)),
+        devices::GRANT
     );
     assert_eq!(one(&|b| Echo { bytes: b"hi" }.encode(b)), crate::echo::ECHO);
     assert_eq!(
@@ -1007,6 +1019,23 @@ fn devices_control() {
         }
     );
     check_message!(63, Restart, Restart { name: "virtio-blk" });
+    check_message!(
+        64,
+        Grant,
+        Grant {
+            name: "i8042",
+            action: devices::ACTION_RESTART
+        }
+    );
+    // Any action decodes: the device manager decides which it supports.
+    check_message!(
+        65,
+        Grant,
+        Grant {
+            name: "virtio-blk",
+            action: u32::MAX
+        }
+    );
     let mut buf = vec![0u8; 4096];
     let bad_state = ListReply {
         entries: vec![DriverEntry {

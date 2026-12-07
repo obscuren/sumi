@@ -4,10 +4,11 @@
 //!
 //! Bootstrap: `debug_log`; `ns` (its view: `/boot`); `ns_bind` (its bind scope, `/dev`);
 //! `job` (its own; drivers' jobs go below it); `hardware_authority`; `outgoing` (published at
-//! `/svc/devices`).
+//! `/svc/devices`, and its node `admin` at `/admin/devices`).
 //!
 //! 1. Reads `/boot/etc/drivers.conf` (`sumi_config::parse`, `check_drivers`). On an error it
-//!    logs `drivers.conf:N: reason`, starts no driver, and still serves `/svc/devices`.
+//!    logs `drivers.conf:N: reason`, starts no driver, and still serves `/svc/devices` and
+//!    `/admin/devices`.
 //! 2. Enumerates PCI and logs every function it finds ([`pci`]). `pci:VVVV:DDDD` matches the
 //!    first function with that vendor and device id; only modern virtio functions (vendor
 //!    0x1af4, devices 0x1040–0x107f) are driven (any other is logged and not started).
@@ -32,9 +33,34 @@
 //!    object `fudebako` kept for it is closed before anything else (the kernel turns bus
 //!    mastering off, then releases the pins; Review Focus 3), then its job is cleaned up; its
 //!    policy restarts it with fresh objects (and a freshly reset device).
-//! 4. Serves `/svc/devices` on `outgoing` (`serve::Server`): `Open("")` gives a control
-//!    connection; `List` answers each driver's name, device, state, restart count and pid;
-//!    `Restart { name }` kills the driver's job (its policy brings it back).
+//! 4. Serves its protocol on `outgoing` (`serve::Server`; hardening spec §5). What a connection
+//!    may do is decided by how it was opened ([`Access`]), never by who holds it: `fudebako`
+//!    reads no uid or gid, and holding the connection is the permission.
+//!    - **List** (`Open("")` on `outgoing`: `/svc/devices`, which any view may keep): `List`
+//!      answers each driver's name, device, state, restart count and pid. `Restart` and
+//!      `Grant` are `ACCESS_DENIED`.
+//!    - **The control node** (`Open("admin", NODE)` on `outgoing`, which only its supervisor
+//!      can send: `ma` forwards no `NODE` open, and a service admits one only on `outgoing`),
+//!      which `mizu` binds at `/admin/devices` before `fudebako` runs. An `Open("")` on it
+//!      (what `ma` forwards for `/admin/devices`) makes a control connection; any other open
+//!      or request on it is `NOT_FOUND`. Any other open on `outgoing` (`/svc/devices/admin`
+//!      included) is `NOT_FOUND`.
+//!    - **Control** (`/admin/devices`, which no view of the normal configuration keeps):
+//!      `List`; `Restart { name }` kills the driver's job (its policy brings it back); and
+//!      `Grant { name, action }` (only `ACTION_RESTART`, else `UNSUPPORTED`; an unknown driver
+//!      `NOT_FOUND`) makes a channel, serves its server end as a grant (`Server::adopt`,
+//!      counted for the requester's app like an open, so `NoMemory` at that app's cap, with
+//!      both ends closed) and replies `OK` with the client end.
+//!    - **A grant**: one `Restart` of its driver. Every other request, and any `Restart` once
+//!      one has succeeded, is `ACCESS_DENIED` (a restart that found no running instance,
+//!      `UNAVAILABLE`, spends nothing). A grant is a capability of its own: closing the
+//!      control connection it came from does not end it.
+//!
+//!    Control connections are opened by `ma` on the node connection, so they count for
+//!    `ma`'s app. Restarting drivers needs `/admin/devices` or a grant: nothing in the normal
+//!    configuration has either, so there drivers are restarted only by their policy (or a
+//!    reboot) until the privilege service, its policy file and its prompt arrive with accounts
+//!    (hardening spec §5.4).
 //!
 //! Exit codes (it returns only if it cannot go on): 1 a bootstrap handle is missing; 2 no
 //! port, timer or server; 3 the port failed.
@@ -45,6 +71,7 @@ extern crate alloc;
 
 mod pci;
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -54,10 +81,11 @@ use sumi_abi::MSG_MAX_BYTES;
 use sumi_config::{Match, Node};
 use sumi_proto::device::{BARS, Bar, BarKind, Bus, DEVICE_INFO_MAX, DeviceInfo, IsaName, Msix};
 use sumi_proto::devices::{
-    self, DriverEntry, GAVE_UP, LIST, ListReply, RESTART, RESTARTING, RUNNING, Restart,
+    self, ACTION_RESTART, DriverEntry, GAVE_UP, GRANT, Grant, LIST, ListReply, RESTART, RESTARTING,
+    RUNNING, Restart,
 };
 use sumi_proto::header::{Header, set_txid};
-use sumi_proto::{NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error, kind};
+use sumi_proto::{NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, dir, from_error, kind};
 use sumi_rt::driver::{Mmio, VirtioCommon};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, Hooks, REQUEST_NS, StartError, StatusName, sleep};
@@ -74,9 +102,11 @@ use sumi_virtio::pci::Caps;
 const CONFIG: &str = "/boot/etc/drivers.conf";
 /// The largest configuration it reads.
 const CONFIG_MAX: usize = 64 << 10;
-/// Its drivers' port keys start here (the restart timer's is this one); the `/svc/devices`
-/// server's from `serve::KEY_BASE` up.
+/// Its drivers' port keys start here (the restart timer's is this one); the server's (for
+/// `/svc/devices`, `/admin/devices` and grants) from `serve::KEY_BASE` up.
 const CHILDREN_KEY: u64 = 1;
+/// The control node's name on `outgoing` (`publish = … admin:/admin/devices`).
+const ADMIN_NODE: &str = "admin";
 /// The PS/2 controller's data and command/status ports, and its keyboard and mouse lines.
 const I8042_DATA: u16 = 0x60;
 const I8042_COMMAND: u16 = 0x64;
@@ -412,11 +442,44 @@ impl Hooks for Drivers {
     }
 }
 
-/// The `/svc/devices` control protocol's handler: every connection it accepts is a control
-/// connection (spec §13.1).
+/// What a connection may do, by how it was opened (see the module docs, item 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    /// `/svc/devices`: `List` only.
+    List,
+    /// The control node its supervisor bound at `/admin/devices`: opens of `""` only.
+    AdminNode,
+    /// `/admin/devices`: `List`, `Restart` and `Grant`.
+    Admin,
+    /// One `Restart` of the driver `driver` (as `Children` numbers them), until `spent`.
+    Granted { driver: usize, spent: bool },
+}
+
+/// A grant [`Control::request`] made: the main loop serves its `server` end
+/// ([`Server::adopt`], which the handler cannot reach) and answers the request `header` on
+/// `conn` with `client`, or with the error, both ends closed.
+struct PendingGrant {
+    conn: u64,
+    header: Header,
+    driver: usize,
+    /// The requester's app, which the grant counts for.
+    app: u64,
+    server: Handle,
+    client: Handle,
+}
+
+/// The connections' state, kept across packets.
+#[derive(Default)]
+struct Connections {
+    access: BTreeMap<u64, Access>,
+    pending: Vec<PendingGrant>,
+}
+
+/// The protocol's handler (see the module docs, item 4).
 struct Control<'a> {
     children: &'a mut Children,
     drivers: &'a Drivers,
+    conns: &'a mut Connections,
 }
 
 impl Control<'_> {
@@ -454,46 +517,177 @@ impl Control<'_> {
         }
     }
 
-    /// Kills the driver `name`'s running instance; `UNAVAILABLE` if none runs.
-    fn restart(&mut self, name: &str) -> Status {
-        let named = |i: &usize| self.children.node(*i).is_some_and(|n| n.name == name);
-        let Some(i) = (0..self.children.len()).find(named) else {
-            return NOT_FOUND;
-        };
+    /// The driver `name`'s number.
+    fn driver(&self, name: &str) -> Option<usize> {
+        (0..self.children.len()).find(|&i| self.children.node(i).is_some_and(|n| n.name == name))
+    }
+
+    /// Kills the driver `i`'s running instance; `UNAVAILABLE` if none runs.
+    fn restart(&mut self, i: usize) -> Status {
         if self.children.kill(i) {
             OK
         } else {
             UNAVAILABLE
         }
     }
+
+    /// `Grant` on the control connection `conn`: checks it and makes the grant's channel, which
+    /// the main loop serves and answers with ([`PendingGrant`]); `Err` with the status to
+    /// answer at once.
+    fn grant(&mut self, conn: u64, header: &Header, msg: &[u8], app: u64) -> Result<(), Status> {
+        let grant = Grant::decode(msg)?;
+        if grant.action != ACTION_RESTART {
+            return Err(UNSUPPORTED);
+        }
+        let driver = self.driver(grant.name).ok_or(NOT_FOUND)?;
+        let (server, client) = channel_create().map_err(from_error)?;
+        self.conns.pending.push(PendingGrant {
+            conn,
+            header: *header,
+            driver,
+            app,
+            server,
+            client,
+        });
+        Ok(())
+    }
+
+    /// A request on the grant `conn` for the driver `driver`: one `Restart` of it, unless
+    /// `spent`.
+    fn granted(
+        &mut self,
+        conn: u64,
+        header: &Header,
+        msg: &[u8],
+        driver: usize,
+        spent: bool,
+    ) -> Status {
+        if header.ordinal != RESTART || spent {
+            return from_error(Error::AccessDenied);
+        }
+        let named = |r: Restart<'_>| self.children.node(driver).is_some_and(|n| n.name == r.name);
+        match Restart::decode(msg) {
+            Ok(r) if named(r) => {
+                let status = self.restart(driver);
+                // A restart that found nothing to kill did nothing: the grant stays.
+                if status == OK {
+                    self.conns.access.insert(
+                        conn,
+                        Access::Granted {
+                            driver,
+                            spent: true,
+                        },
+                    );
+                }
+                status
+            }
+            Ok(_) => from_error(Error::AccessDenied),
+            Err(status) => status,
+        }
+    }
+
+    /// A request on a control connection.
+    fn admin(&mut self, conn: u64, header: &Header, msg: &[u8], info: &MsgInfo) -> Option<Reply> {
+        let status = match header.ordinal {
+            LIST => match devices::List::decode(msg) {
+                Ok(_) => return Some(self.list(header)),
+                Err(status) => status,
+            },
+            RESTART => match Restart::decode(msg) {
+                Ok(r) => match self.driver(r.name) {
+                    Some(i) => self.restart(i),
+                    None => NOT_FOUND,
+                },
+                Err(status) => status,
+            },
+            // Answered by the main loop once the grant is served.
+            GRANT => match self.grant(conn, header, msg, info.stamp.app) {
+                Ok(()) => return None,
+                Err(status) => status,
+            },
+            _ => UNSUPPORTED,
+        };
+        Some(Reply::status(header, status))
+    }
 }
 
 impl Handler for Control<'_> {
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
-        match (open.from, open.path) {
-            (None, "") => Ok(kind::SERVICE),
-            (None, _) => Err(NOT_FOUND),
-            (Some(_), _) => Err(UNSUPPORTED),
-        }
+        let node = open.flags & dir::NODE != 0;
+        let access = match (open.from, open.path, node) {
+            (None, "", false) => Access::List,
+            // Only its supervisor sends a `NODE` open on `outgoing`, and on its own behalf.
+            (None, ADMIN_NODE, true) if open.on_behalf_of.is_none() => Access::AdminNode,
+            (None, _, _) => return Err(NOT_FOUND),
+            // `NODE` never gets here (`Admission` refuses it on an accepted connection).
+            (Some(from), path, _) => match self.conns.access.get(&from) {
+                Some(Access::AdminNode) if path.is_empty() => Access::Admin,
+                Some(Access::AdminNode) => return Err(NOT_FOUND),
+                _ => return Err(UNSUPPORTED),
+            },
+        };
+        self.conns.access.insert(open.conn, access);
+        Ok(kind::SERVICE)
     }
 
-    fn request(&mut self, _: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+    fn request(
+        &mut self,
+        conn: u64,
+        msg: &[u8],
+        info: &MsgInfo,
+        handles: &[Handle],
+    ) -> Option<Reply> {
         close(handles);
         let header = Header::decode(msg).ok()?;
-        Some(match header.ordinal {
-            LIST => match devices::List::decode(msg) {
-                Ok(_) => self.list(&header),
-                Err(status) => Reply::status(&header, status),
+        let denied = from_error(Error::AccessDenied);
+        let status = match self.conns.access.get(&conn).copied() {
+            Some(Access::List) => match header.ordinal {
+                LIST => match devices::List::decode(msg) {
+                    Ok(_) => return Some(self.list(&header)),
+                    Err(status) => status,
+                },
+                RESTART | GRANT => denied,
+                _ => UNSUPPORTED,
             },
-            RESTART => match Restart::decode(msg) {
-                Ok(r) => {
-                    let status = self.restart(r.name);
-                    Reply::status(&header, status)
+            Some(Access::Admin) => return self.admin(conn, &header, msg, info),
+            Some(Access::Granted { driver, spent }) => {
+                self.granted(conn, &header, msg, driver, spent)
+            }
+            Some(Access::AdminNode) | None => NOT_FOUND,
+        };
+        Some(Reply::status(&header, status))
+    }
+
+    fn closed(&mut self, conn: u64) {
+        self.conns.access.remove(&conn);
+    }
+}
+
+/// Serves and answers the grants the last request made (see [`PendingGrant`]): a grant whose
+/// server end cannot be served (its requester's app is at its cap: `NoMemory`) is answered
+/// with that error, both ends closed, and counts for nothing.
+fn serve_grants(server: &mut Server, control: &mut Control<'_>) {
+    for grant in core::mem::take(&mut control.conns.pending) {
+        let reply = match server.adopt(grant.server, grant.app) {
+            Ok(key) => {
+                let access = Access::Granted {
+                    driver: grant.driver,
+                    spent: false,
+                };
+                control.conns.access.insert(key, access);
+                Reply {
+                    handles: vec![grant.client],
+                    ..Reply::status(&grant.header, OK)
                 }
-                Err(status) => Reply::status(&header, status),
-            },
-            _ => Reply::status(&header, UNSUPPORTED),
-        })
+            }
+            Err(e) => {
+                close(&[grant.server, grant.client]);
+                Reply::status(&grant.header, from_error(e))
+            }
+        };
+        // A requester that is gone takes the client end with it (closed), and the grant ends
+        // when its server end reads `PEER_CLOSED`.
+        server.send_reply(grant.conn, reply, control);
     }
 }
 
@@ -574,9 +768,9 @@ fn main() -> i64 {
         let _ = debug_write(log, "no port");
         return 2;
     };
-    // Opens of /svc/devices wait in `outgoing` until the loop below runs.
+    // Opens of /svc/devices and the control node wait in `outgoing` until the loop below runs.
     let Ok(mut server) = Server::new(port, outgoing) else {
-        let _ = debug_write(log, "cannot serve /svc/devices");
+        let _ = debug_write(log, "cannot serve /svc/devices and /admin/devices");
         return 2;
     };
     server.set_log(log);
@@ -614,6 +808,7 @@ fn main() -> i64 {
     };
     // `fudebako` never escalates.
     let _ = children.start_with(&ctx, &mut drivers);
+    let mut conns = Connections::default();
 
     loop {
         let packet = match port_wait(port, WAIT_FOREVER) {
@@ -627,8 +822,10 @@ fn main() -> i64 {
             let mut control = Control {
                 children: &mut children,
                 drivers: &drivers,
+                conns: &mut conns,
             };
             server.dispatch(&packet, &mut control);
+            serve_grants(&mut server, &mut control);
         } else if children.owns(packet.key) {
             let _ = children.packet_with(&ctx, &packet, &mut drivers);
         }

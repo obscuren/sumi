@@ -1,5 +1,6 @@
-//! The device manager's control protocol (spec §13.1), on a connection to `/svc/devices`:
-//! [`List`] the drivers, [`Restart`] one.
+//! The device manager's protocol (spec §13.1, hardening spec §5): [`List`] the drivers on a
+//! connection to `/svc/devices`; on the control connection (`/admin/devices`) also [`Restart`]
+//! one, or [`Grant`] a channel that may restart one driver once.
 
 use alloc::vec::Vec;
 
@@ -10,6 +11,11 @@ use crate::{BAD_MESSAGE, NAME_MAX, Status};
 pub const LIST: u32 = 0x500;
 /// [`Restart`] (answered by a bare status header).
 pub const RESTART: u32 = 0x501;
+/// [`Grant`] (answered by a status header, with one handle on `OK`).
+pub const GRANT: u32 = 0x502;
+
+/// A [`Grant`]'s action: one [`Restart`] of its driver.
+pub const ACTION_RESTART: u32 = 1;
 
 /// A driver's state: running.
 pub const RUNNING: u32 = 1;
@@ -113,3 +119,33 @@ impl<'a> Body<'a> for Restart<'a> {
 }
 
 codec!(Restart<'a>);
+
+/// Asks for a new channel that may do `action` to the driver `name`, once (hardening spec
+/// §5.2). Answered by a status header carrying, on `OK`, the client end of that channel and
+/// nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grant<'a> {
+    /// At most [`NAME_MAX`] bytes.
+    pub name: &'a str,
+    /// [`ACTION_RESTART`]; any value decodes (the device manager answers one it does not
+    /// support `UNSUPPORTED`).
+    pub action: u32,
+}
+
+impl<'a> Body<'a> for Grant<'a> {
+    const ORDINAL: u32 = GRANT;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.str8(self.name, NAME_MAX)?;
+        w.u32(self.action)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(Grant {
+            name: r.str8(NAME_MAX)?,
+            action: r.u32()?,
+        })
+    }
+}
+
+codec!(Grant<'a>);

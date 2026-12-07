@@ -468,7 +468,7 @@ fn malformed_lines() {
     fails(
         parse("[service a]\npublish = /svc/a /svc/b\n"),
         2,
-        "one path",
+        "one bare path",
     );
     fails(parse("[driver d]\npublish = /dev/kbd0\n"), 2, "publish");
     fails(parse("[driver d]\npublish = :/dev/kbd0\n"), 2, "publish");
@@ -793,7 +793,10 @@ fn shipped_configs_load() {
         assert_eq!(fudebako.bind.as_deref(), Some("/dev"));
         assert_eq!(
             fudebako.publish,
-            [(String::new(), "/svc/devices".to_string())]
+            [
+                (String::new(), "/svc/devices".to_string()),
+                ("admin".to_string(), "/admin/devices".to_string())
+            ]
         );
         assert_eq!(fudebako.limits.max_priority, Some(24), "ruling F42");
         assert_eq!(fudebako.limits.kernel_bytes, Some(Amount::Exact(8 << 20)));
@@ -1037,6 +1040,96 @@ fn shipped_drivers_conf_loads() {
     assert_eq!(i8042.restart, Restart::Always);
     // A driver gets an empty namespace.
     assert!(i8042.view_keeps().is_empty());
+}
+
+/// A service's `publish` may hold node pairs beside at most one bare path (hardening spec §5:
+/// the device manager's control node).
+#[test]
+fn service_publish_takes_node_pairs() {
+    let text = "[service fudebako]\nparent = mizu\nprogram = /boot/bin/fudebako\n\
+                publish = /svc/devices admin:/admin/devices\n";
+    let config = load(text).unwrap();
+    assert_eq!(
+        config.nodes[0].publish,
+        [
+            (String::new(), "/svc/devices".to_string()),
+            ("admin".to_string(), "/admin/devices".to_string())
+        ]
+    );
+    // Node pairs alone, and the bare path anywhere in the list.
+    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = n:/svc/n m:/svc/m\n";
+    assert_eq!(
+        load(text).unwrap().nodes[0].publish,
+        [
+            ("n".to_string(), "/svc/n".to_string()),
+            ("m".to_string(), "/svc/m".to_string())
+        ]
+    );
+    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = n:/svc/n /svc/a\n";
+    assert_eq!(
+        load(text).unwrap().nodes[0].publish,
+        [
+            ("n".to_string(), "/svc/n".to_string()),
+            (String::new(), "/svc/a".to_string())
+        ]
+    );
+    // Two bare paths are refused.
+    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/a /svc/b\n";
+    fails(load(text), 4, "one bare path");
+    let text =
+        "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/a n:/svc/n /svc/b\n";
+    fails(load(text), 4, "one bare path");
+    // A bad pair or path, and an empty list.
+    for value in [":/svc/n", "n:svc/n", "a/b:/svc/n", "n:", "svc/a", ""] {
+        let text =
+            format!("[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = {value}\n");
+        assert!(load(&text).is_err(), "{value:?} loaded");
+    }
+    // A supervisor still publishes one path.
+    fails(
+        load("[supervisor s]\nparent = mizu\npublish = /svc/s n:/svc/n\n"),
+        3,
+        "publish takes one path",
+    );
+    // Each path lies below the parent's bind scope, and none overlaps another.
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\npublish = /svc/a n:/dev/n\n";
+    fails(
+        load(&under_supervisor("bind = /svc", child)),
+        8,
+        "bind scope",
+    );
+    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/a n:/svc/a/n\n";
+    fails(load(text), 4, "overlap");
+}
+
+/// The control connection (`/admin/devices`, hardening spec §5) is in no view of the normal
+/// configuration: no node keeps `/`, `/admin` or the path itself, and only `fudebako`
+/// publishes it.
+#[test]
+fn admin_devices_is_in_no_shipped_view() {
+    const ADMIN: &str = "/admin/devices";
+    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    for node in &normal.nodes {
+        if let Some(k) = node.view_keeps().into_iter().find(|k| inside(ADMIN, k)) {
+            panic!("{}'s view keeps {k}, which holds {ADMIN}", node.name);
+        }
+    }
+    let publishers: Vec<&str> = normal
+        .nodes
+        .iter()
+        .filter(|n| n.publish.iter().any(|(_, p)| inside(p, ADMIN)))
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(publishers, ["fudebako"]);
+    // The test configuration gives it to `tests` and `selftest` only.
+    let test = load(include_str!("../../../user/testconf/services.conf")).unwrap();
+    let holders: Vec<&str> = test
+        .nodes
+        .iter()
+        .filter(|n| n.view_keeps().into_iter().any(|k| inside(ADMIN, k)))
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(holders, ["tests", "selftest"]);
 }
 
 #[test]
