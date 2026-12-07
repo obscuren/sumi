@@ -177,6 +177,15 @@ Closed by phase 6 (branch `phase6`); kept here as a record. Commits are on that 
 - **The target clippy warning in `fpu_tls.rs`** (`is_multiple_of`, from phase 5): user programs' clippy is not part of `xtask test`, so it was never caught. Fix it and run target clippy in the suite.
 - **The comment at `sumi-initrd` `tests.rs` ~333 says "last slash"** where the split takes the first slash that leaves a short enough name (Task 7, abc3dcb).
 
+**Left after the final review's fix wave** (final-fix re-review, db72619; small, none blocks anything)
+- **`caps_leave_room` checks hand copies** (`crates/sumi-config` tests.rs ~668–675): `ma`'s limits, the root's frames and the kernel heap size are copied by hand, so a change at the source is not caught. Take them from the source (export the constants) or derive them. Also `selftest.rs` ~145 says "about 340" frames where 411 was measured.
+- **Wording that overstates:**
+  - this file's line on `ma`'s budgets still says they keep its handle table from filling; the handle-slot item under "Kernel" is the truth;
+  - spec §11.5 (~line 390) says "every open is `NoMemory`", but when `ma` cannot read, the client gets no answer before its deadline;
+  - the xtask doc comment at `main.rs` ~278 says escalation breakage "fails at once", which holds only for the listed exit codes and the first `flaky` instance.
+- **A 124-column line** at `crates/sumi-ns/src/server.rs:22`.
+- **`devdemo`'s retries wait for the next event** if its own timer `set` or watch call fails (`main.rs` ~255–271). A demo only.
+
 ## Phase 7: consoles
 
 **Design agenda (owner talk before phase 7).** From the phase 6 final review (Recommendation 2): each is a decision for the owner, not a builder, and must be settled before the shell runs programs that are not in the ramdisk.
