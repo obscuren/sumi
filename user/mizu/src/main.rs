@@ -54,6 +54,8 @@ const MA_LIMITS: JobLimits = JobLimits {
     processes: 1,
     threads: 1,
     max_priority: 24,
+    reserve_kernel_bytes: 0,
+    reserve_frames: 0,
 };
 /// The rights of the memory objects `GetVmo` hands out: a copy, never writable.
 const COPY_RIGHTS: u32 = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;

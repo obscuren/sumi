@@ -191,16 +191,21 @@ pub const SYS_PROCESS_STATUS: u64 = 20;
 /// for `h` `BadHandle`, `WrongType` or `AccessDenied`.
 pub const SYS_PROCESS_KILL: u64 = 21;
 /// `job_create(parent, limits: *const JobLimits)`: creates a job below the job `parent`, which
-/// needs [`rights::SPAWN`], with `limits` (each counts the new job's whole subtree, on top of
-/// every ancestor's limits; the priority ceiling is the lowest of its own and every
-/// ancestor's). The new job costs `parent` some kernel memory, charged until it
-/// is destroyed: when its last handle is closed and its last process and child job are gone.
-/// Returns its handle, with [`JOB_RIGHTS`].
+/// needs [`rights::SPAWN`], with `limits` (each cap counts the new job's whole subtree, on top
+/// of every ancestor's caps; the priority ceiling is the lowest of its own and every
+/// ancestor's). Its reserves ([`JobLimits::reserve_kernel_bytes`], [`JobLimits::reserve_frames`])
+/// are set aside at `parent` and every job above it as the job is made, for good, until it is
+/// destroyed: a charge inside them never fails, and nothing else can take them. The new job
+/// costs `parent` some kernel memory, charged until it is destroyed: when its last handle is
+/// closed and its last process and child job are gone. Returns its handle, with
+/// [`JOB_RIGHTS`].
 ///
 /// Errors: for `parent` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `limits` is not
-/// readable; `Invalid` if `parent` (or a job above it) has been killed; `NoMemory` if
-/// `parent` has no room for another job, the tree would grow deeper than [`JOB_DEPTH_MAX`]
-/// levels below the root job, or the caller's handle table is full.
+/// readable; `Invalid` if `parent` (or a job above it) has been killed, or if a reserve is
+/// above the new job's own cap for that kind; `NoMemory` if `parent` has no room for another
+/// job or its reserves do not fit (at `parent` or any job above it, the root's pools
+/// included), the tree would grow deeper than [`JOB_DEPTH_MAX`] levels below the root job, or
+/// the caller's handle table is full.
 pub const SYS_JOB_CREATE: u64 = 22;
 /// `job_list(h, pids_out: *mut u64, cap)`: writes the pids of the live processes in the job
 /// `h` and every job below it to `pids_out`, at most `cap` of them, and returns how many there
@@ -579,13 +584,24 @@ pub const SYS_QUOTA_USED: u64 = 57;
 pub const SYS_VMO_CREATE_CHARGED: u64 = 58;
 /// `job_usage(job, out: *mut JobLimits)`: writes the current usage of the job `job` and every
 /// job below it, as the kernel counts it, to `out`, as an image of [`JobLimits`]: kernel
-/// bytes, frames, processes and threads. `max_priority` is a ceiling, not a usage, and reads
-/// 0. `job` needs [`rights::MANAGE`]. Returns 0. A supervisor uses it to check that a child's
-/// job is empty once the child has ended.
+/// bytes, frames, processes and threads, in real use (what is reserved but not used does not
+/// count). `max_priority` is a ceiling, not a usage, and the reserves are not usages either:
+/// all three read 0. `job` needs [`rights::MANAGE`]. Returns 0. A supervisor uses it to check
+/// that a child's job is empty once the child has ended.
 ///
 /// Errors: for `job` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not
 /// writable user memory.
 pub const SYS_JOB_USAGE: u64 = 59;
+/// `job_info(job, out: *mut JobLimits)`: writes the caps in force for the job `job` to `out`,
+/// as an image of [`JobLimits`]: each of kernel bytes, frames, processes and threads the lowest
+/// of the job's own cap and every ancestor's (so the root job's pools at most), and
+/// `max_priority` the ceiling in force; and the job's own two reserves, as `job_create` was
+/// given them. `job` needs [`rights::MANAGE`]. Returns 0. A supervisor uses it to size a
+/// child's caps against its own.
+///
+/// Errors: for `job` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not
+/// writable user memory.
+pub const SYS_JOB_INFO: u64 = 60;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -898,9 +914,10 @@ impl SpawnIdentity {
     }
 }
 
-/// Resource limits of a job, or (as reported by the kernel) its usage. Each limit counts the
-/// job and every job below it, on top of every ancestor's limits; `u64::MAX` means no limit
-/// beyond the parent's.
+/// Resource limits of a job, or (as reported by the kernel) its usage or its caps in force.
+/// Each cap counts the job and every job below it, on top of every ancestor's caps; `u64::MAX`
+/// means no cap beyond the parent's. Each reserve is set aside for the job's subtree at every
+/// job above it; 0 means none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct JobLimits {
@@ -918,20 +935,29 @@ pub struct JobLimits {
     /// the root job's is [`PRIORITY_MAX`]. Lowering it does not lower threads already above
     /// it. Not a usage: reported as 0 there.
     pub max_priority: u64,
+    /// Kernel heap memory reserved for the job's subtree, in bytes: charges to the subtree up
+    /// to it never fail for want of room above the job, and no other job can take it. At most
+    /// `kernel_bytes`. Not a usage: reported as 0 there.
+    pub reserve_kernel_bytes: u64,
+    /// Frames reserved for the job's subtree, like `reserve_kernel_bytes`. At most `frames`.
+    /// Not a usage: reported as 0 there.
+    pub reserve_frames: u64,
 }
 
 impl JobLimits {
-    /// No limit beyond the parent's (`u64::MAX` in every field).
+    /// No cap beyond the parent's (`u64::MAX` in every cap and the ceiling), and no reserve.
     pub const UNLIMITED: JobLimits = JobLimits {
         kernel_bytes: u64::MAX,
         frames: u64::MAX,
         processes: u64::MAX,
         threads: u64::MAX,
         max_priority: u64::MAX,
+        reserve_kernel_bytes: 0,
+        reserve_frames: 0,
     };
 
-    /// The image of the value (ruling R12): its five words in order, as `job_usage` writes
-    /// it. It has no padding.
+    /// The image of the value (ruling R12): its seven words in order, as `job_usage` and
+    /// `job_info` write it. It has no padding.
     pub fn to_bytes(&self) -> [u8; size_of::<JobLimits>()] {
         let mut out = [0u8; size_of::<JobLimits>()];
         let words = [
@@ -940,6 +966,8 @@ impl JobLimits {
             self.processes,
             self.threads,
             self.max_priority,
+            self.reserve_kernel_bytes,
+            self.reserve_frames,
         ];
         for (chunk, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
             *chunk = word.to_ne_bytes();
@@ -956,6 +984,8 @@ impl JobLimits {
             processes: u64::from_ne_bytes(words[2]),
             threads: u64::from_ne_bytes(words[3]),
             max_priority: u64::from_ne_bytes(words[4]),
+            reserve_kernel_bytes: u64::from_ne_bytes(words[5]),
+            reserve_frames: u64::from_ne_bytes(words[6]),
         }
     }
 }
@@ -1354,9 +1384,10 @@ mod tests {
                 SYS_QUOTA_CREATE,
                 SYS_QUOTA_USED,
                 SYS_VMO_CREATE_CHARGED,
-                SYS_JOB_USAGE
+                SYS_JOB_USAGE,
+                SYS_JOB_INFO
             ),
-            (56, 57, 58, 59)
+            (56, 57, 58, 59, 60)
         );
         assert_eq!(
             QUOTA_RIGHTS,
@@ -1599,7 +1630,7 @@ mod tests {
     #[test]
     fn job_limits_layout_is_stable() {
         use core::mem::offset_of;
-        assert_eq!(core::mem::size_of::<JobLimits>(), 40);
+        assert_eq!(core::mem::size_of::<JobLimits>(), 56);
         assert_eq!(core::mem::align_of::<JobLimits>(), 8);
         assert_eq!(
             (
@@ -1607,9 +1638,11 @@ mod tests {
                 offset_of!(JobLimits, frames),
                 offset_of!(JobLimits, processes),
                 offset_of!(JobLimits, threads),
-                offset_of!(JobLimits, max_priority)
+                offset_of!(JobLimits, max_priority),
+                offset_of!(JobLimits, reserve_kernel_bytes),
+                offset_of!(JobLimits, reserve_frames)
             ),
-            (0, 8, 16, 24, 32)
+            (0, 8, 16, 24, 32, 40, 48)
         );
         let JobLimits {
             kernel_bytes,
@@ -1617,11 +1650,14 @@ mod tests {
             processes,
             threads,
             max_priority,
+            reserve_kernel_bytes,
+            reserve_frames,
         } = JobLimits::UNLIMITED;
         assert_eq!(
             (kernel_bytes, frames, processes, threads, max_priority),
             (u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX)
         );
+        assert_eq!((reserve_kernel_bytes, reserve_frames), (0, 0), "no reserve");
         assert_eq!(
             JobLimits::default(),
             JobLimits {
@@ -1629,7 +1665,9 @@ mod tests {
                 frames: 0,
                 processes: 0,
                 threads: 0,
-                max_priority: 0
+                max_priority: 0,
+                reserve_kernel_bytes: 0,
+                reserve_frames: 0,
             }
         );
         let limits = JobLimits {
@@ -1638,14 +1676,16 @@ mod tests {
             processes: u64::MAX - 1,
             threads: 3,
             max_priority: 20,
+            reserve_kernel_bytes: 0x5555_6666,
+            reserve_frames: 4,
         };
-        // SAFETY: `JobLimits` is five `u64`s, without padding.
-        let bytes: [u8; 40] = unsafe { core::mem::transmute(limits) };
+        // SAFETY: `JobLimits` is seven `u64`s, without padding.
+        let bytes: [u8; 56] = unsafe { core::mem::transmute(limits) };
         assert_eq!(JobLimits::from_bytes(&bytes), limits);
         // `to_bytes` writes the same image, which reads back as the value (ruling R12).
         assert_eq!(limits.to_bytes(), bytes);
         assert_eq!(JobLimits::from_bytes(&limits.to_bytes()), limits);
-        assert_eq!(JobLimits::default().to_bytes(), [0; 40]);
+        assert_eq!(JobLimits::default().to_bytes(), [0; 56]);
     }
 
     #[test]

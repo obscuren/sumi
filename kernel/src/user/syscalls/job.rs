@@ -1,5 +1,5 @@
-//! Job system calls: `job_create`, `job_list`, `job_kill`, `job_open_process` and
-//! `job_usage`, and the job lookup `spawn` uses.
+//! Job system calls: `job_create`, `job_list`, `job_kill`, `job_open_process`, `job_usage`
+//! and `job_info`, and the job lookup `spawn` uses.
 
 use alloc::sync::Arc;
 
@@ -28,9 +28,10 @@ fn caller_job(h: u64, required: u32) -> Result<Arc<Job>, Error> {
 }
 
 /// `job_create(parent, limits)`: creates a job below `parent` (with `SPAWN`) with the
-/// [`JobLimits`] image at `limits` (all 40 bytes: its limits on kernel bytes, frames, processes
-/// and threads, and its priority ceiling), and returns its handle (with [`JOB_RIGHTS`]). The
-/// job costs `parent` (see [`Job::new_child`]).
+/// [`JobLimits`] image at `limits` (all 56 bytes: its caps on kernel bytes, frames, processes
+/// and threads, its priority ceiling, and its reserves of kernel bytes and frames), and returns
+/// its handle (with [`JOB_RIGHTS`]). The job costs `parent`, and its reserves are claimed at
+/// `parent` and above (see [`Job::new_child`]).
 pub(super) fn job_create(parent: u64, limits: u64) -> Result<u64, Error> {
     let parent = caller_job(parent, rights::SPAWN)?;
     let mut image = [0u8; size_of::<JobLimits>()];
@@ -91,11 +92,20 @@ pub(super) fn job_kill(h: u64) -> Result<u64, Error> {
 }
 
 /// `job_usage(h, out)`: writes the usage of the subtree of the job `h` (with `MANAGE`) to
-/// `out`, as the image of a [`JobLimits`] (`max_priority` 0: a ceiling is no usage). Returns 0;
-/// `Fault` if `out` is not writable.
+/// `out`, as the image of a [`JobLimits`] (`max_priority` and the reserves 0: neither a
+/// ceiling nor a reserve is a usage). Returns 0; `Fault` if `out` is not writable.
 pub(super) fn job_usage(h: u64, out: u64) -> Result<u64, Error> {
     let job = caller_job(h, rights::MANAGE)?;
     copy_to_user(out, &job.usage().to_bytes())?;
+    Ok(0)
+}
+
+/// `job_info(h, out)`: writes the caps in force for the job `h` (with `MANAGE`) and its own
+/// reserves to `out`, as the image of a [`JobLimits`] ([`Job::caps_in_force`]). Returns 0;
+/// `Fault` if `out` is not writable.
+pub(super) fn job_info(h: u64, out: u64) -> Result<u64, Error> {
+    let job = caller_job(h, rights::MANAGE)?;
+    copy_to_user(out, &job.caps_in_force().to_bytes())?;
     Ok(0)
 }
 

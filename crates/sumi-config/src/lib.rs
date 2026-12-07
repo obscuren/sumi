@@ -155,7 +155,7 @@ pub struct Limits {
 
 impl Limits {
     /// The limits for `job_create`; what is not given is `u64::MAX` (no limit beyond the
-    /// parent's).
+    /// parent's), and no reserve.
     pub fn to_job_limits(&self) -> JobLimits {
         let or_none = |v: Option<u64>| v.unwrap_or(u64::MAX);
         JobLimits {
@@ -164,6 +164,8 @@ impl Limits {
             processes: or_none(self.processes),
             threads: or_none(self.threads),
             max_priority: or_none(self.max_priority),
+            reserve_kernel_bytes: 0,
+            reserve_frames: 0,
         }
     }
 }

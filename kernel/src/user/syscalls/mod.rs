@@ -16,7 +16,7 @@ use sumi_abi::{
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_DMA_CREATE,
     SYS_DMA_PIN, SYS_DMA_UNPIN, SYS_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE,
     SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE, SYS_IOPORT_READ, SYS_IOPORT_WRITE, SYS_IRQ_ACK,
-    SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS,
+    SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_INFO, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS,
     SYS_JOB_USAGE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
     SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
     SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE,
@@ -31,7 +31,7 @@ use self::hw::{
     dma_create, dma_pin, dma_unpin, ioport_create, ioport_read, ioport_write, irq_ack, irq_create,
     mmio_create, pci_config_read, pci_config_write,
 };
-use self::job::{job_create, job_kill, job_list, job_open_process, job_usage};
+use self::job::{job_create, job_info, job_kill, job_list, job_open_process, job_usage};
 use self::memory::{
     quota_create, quota_used, vmo_create, vmo_create_charged, vmo_map, vmo_read, vmo_unmap,
     vmo_write,
@@ -112,6 +112,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_QUOTA_USED => quota_used(args[0]),
         SYS_VMO_CREATE_CHARGED => vmo_create_charged(args[0], args[1]),
         SYS_JOB_USAGE => job_usage(args[0], args[1]),
+        SYS_JOB_INFO => job_info(args[0], args[1]),
         SYS_THREAD_CREATE => thread_create(args[0], args[1], args[2]),
         SYS_THREAD_EXIT => sched::exit(args[0] as i64),
         SYS_THREAD_SELF => thread_self(),
@@ -308,6 +309,7 @@ mod tests {
             SYS_JOB_KILL,
             SYS_JOB_OPEN_PROCESS,
             SYS_JOB_USAGE,
+            SYS_JOB_INFO,
             SYS_PROCESS_READ_MEMORY,
             SYS_DEBUG_OPEN_PROCESS,
             SYS_THREAD_CREATE,

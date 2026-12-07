@@ -145,9 +145,11 @@
 //! checked and counted under both), and neither is held while anything else is taken. The
 //! uses lock, the PCI configuration lock (`pci`), the physical-range claims (`memory`), the I/O
 //! port claims (`ioport`), the rejected I/O APIC pages (`ioapic`), the per-function DMA table
-//! (`dma`), a core's pending-interrupt list (`sched::deferred`) and a job's lists lock (`job`)
-//! are leaves; under the job's lists lock only `Weak` upgrades and list edits (which may
-//! allocate) happen. A port's lock also nests a taker's thread lock and a run queue's (`port`'s
+//! (`dma`), a core's pending-interrupt list (`sched::deferred`), a job's lists lock (`job`)
+//! and the job accounts lock (`job::ACCOUNTS`, taken by every charge and release, from under
+//! any of these) are leaves; under the job's lists lock only `Weak` upgrades and list edits
+//! (which may allocate) happen, and under the accounts lock only one walk of the claims up or
+//! down the job chain. A port's lock also nests a taker's thread lock and a run queue's (`port`'s
 //! "Oldest waiter first").
 //!
 //! **Interrupt context** takes none of these but the scheduler's and the irq side chain's
@@ -155,7 +157,7 @@
 //! and the deferred-work thread's waiter list (with a thread's own lock and a run queue) to
 //! kick it; a device interrupt takes the irq table (to look its owner up), the I/O APIC's lock
 //! (to mask) and its core's pending list, and kicks the same way. No observer list, port queue,
-//! timer lock, job's lists lock or other waiter list is taken there.
+//! timer lock, job's lists lock, job accounts lock or other waiter list is taken there.
 //!
 //! No handle table or channel owner lock (`channel`'s `OWNER_LOCK`) is held while notifying: a
 //! channel write or read defers its notify past them ([`Notify`]). An object's own state lock

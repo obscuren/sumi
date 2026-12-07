@@ -185,34 +185,34 @@ Every access goes through `copy_in`/`copy_out`, which refuse ranges not below `U
 
 ## 5. Jobs, quotas and process lifetime
 
-**J1. Every kernel allocation for a process is charged first, to its job and all ancestors, and released exactly once.**
-Handle tables, channels, messages, memory, page tables, kernel stacks, threads, process slots, packets: each is charged up the job chain before it is allocated. Each level is raised only within its limit; if any level refuses, nothing stays charged and the call returns `NoMemory`. The charge lives in the object and is released when it dies.
-*Why:* one job could otherwise exhaust the machine or panic the kernel on out-of-memory.
-*Where:* `Job::charge`, `raise`, `Drop for Charge` kernel/src/object/job.rs:253, :438, :564.
-*Checked by:* `charges_reach_ancestors`, `limit_fails_cleanly`, `sibling_unaffected`, `spawn_then_exit_restores_usage`, `exit_releases_everything`. **tested**
+**J1. Every kernel allocation for a process is charged first, to its job's claim and every ancestor's usage, and released exactly once.**
+Handle tables, channels, messages, memory, page tables, kernel stacks, threads, process slots, packets: each is charged before it is allocated. A charge raises the job's *claim* (its direct charges plus, for each child job, the larger of the child's claim and the child's reserve) and passes up only what the job's larger-of rises by, stopping at the first level that passes nothing; at every level reached the claim must stay within that job's cap (the root's is the pool). The walk is a check pass, then an apply pass, both under one global leaf lock (`job::ACCOUNTS`, an IrqSpinLock, at most 33 levels each), so a refusal changes nothing and the call returns `NoMemory`. The *usage* (real use, what `job_usage` reports) is then raised at every level to the root; a claim is never below the usage, so a cap holds both. The charge lives in the object and is released when it dies, walking the same way down.
+*Why:* one job could otherwise exhaust the machine or panic the kernel on out-of-memory. A per-level compare-and-swap could not undo a raise when a higher level refuses, since the larger-of makes what a level passes up depend on where it stood.
+*Where:* `Job::charge`, `raise`, `raise_claimed`, `lower_claimed`, `Drop for Charge` kernel/src/object/job.rs:327, :560, :599, :636, :763.
+*Checked by:* `charges_reach_ancestors`, `limit_fails_cleanly`, `sibling_unaffected`, `spawn_then_exit_restores_usage`, `exit_releases_everything`, `claimed_passes_only_the_excess`, `concurrent_charges_keep_claimed_exact` (four cores, 40 000 charge/release pairs at four jobs with reserves: every claim and usage back where it started). **tested**
 
 **J2. The kernel keeps a reserve no user can take.**
 The root job's limits are the kernel heap minus 8 MiB and the free frames at boot minus 1024.
 *Why:* user actions could otherwise make the kernel's own allocations fail.
-*Where:* `init_root` job.rs:186.
+*Where:* `init_root` job.rs:234.
 *Checked by:* nothing. **untested**
 
 **J3. A killed job stays killed.**
 Killing a job marks it and its whole subtree killed for good and kills their processes. After that no spawn commits into it, no child job is created under it, and charges from outside (quotas, messages) are refused. A spawn racing the kill is either killed by it or refused at commit.
 *Why:* a process could otherwise escape `kill`.
-*Where:* `kill`, `new_child`, `charge_live` job.rs:421, :207, :267; `check_job` process.rs:684.
+*Where:* `kill`, `new_child`, `charge_live` job.rs:541, :260, :341; `check_job` process.rs:684.
 *Checked by:* `job_kill_ends_subtree`, `kill_between_prepare_and_commit`. **tested**
 
 **J4. The root job cannot be killed.**
 `job_kill` on it is `AccessDenied`, whoever holds it.
 *Why:* it would end every process, init included.
-*Where:* `job_kill` kernel/src/user/syscalls/job.rs:84.
+*Where:* `job_kill` kernel/src/user/syscalls/job.rs:85.
 *Checked by:* `root_job_kill_denied`. **tested**
 
 **J5. A job handle reaches only its own subtree, and spawning needs one with SPAWN.**
 A program given no job handle cannot create processes. The job tree is at most 32 deep.
 *Why:* process creation would otherwise be ambient, and job holders could reach unrelated processes.
-*Where:* `job`, `job_open_process` syscalls/job.rs:16, :105; `find_process` job.rs:407.
+*Where:* `job`, `job_open_process` syscalls/job.rs:16, :115; `find_process` job.rs:527.
 *Checked by:* `spawn_needs_spawn_right`, `find_process_stays_in_the_subtree`, `job_depth_is_bounded`. **tested**
 
 **J6. A failed spawn leaves nothing behind; a child gets only what it was given.**
@@ -232,6 +232,18 @@ A quota handle lets its holder (a service) create memory charged to the quota's 
 *Why:* a service could otherwise bill arbitrary jobs.
 *Where:* `quota_create` kernel/src/user/syscalls/memory.rs:79; `reserve` kernel/src/object/quota.rs:72.
 *Checked by:* `quota_rules`, `charged_vmo_rules`. **tested**
+
+**J9. A charge inside a job's reserve never fails, and no other job can take reserved memory.**
+A job may have reserves of kernel bytes and frames (`JobLimits::reserve_kernel_bytes`, `reserve_frames`), each at most its own cap (`Invalid` otherwise). They are claimed at its parent, and passed up as any charge is, when the job is made: `NoMemory` if they do not fit anywhere up the chain, with nothing changed. While the job's claim stays inside its reserve it passes nothing up, so no level above can refuse it; and the parent's claim already counts the whole reserve, so siblings cannot take it. The reserve stays claimed until the job itself is destroyed, after its processes have exited, and is then given back exactly. Caps are not reservations and may sum past the machine.
+*Why:* `ma`, `mizu`, `fudebako` and the drivers must keep the memory they need whatever the apps beside them do (hardening spec §4), without caps hand-picked to sum below the pools.
+*Where:* `raise_claimed`, `new_child`, `Drop for Job` kernel/src/object/job.rs:599, :260, :696; `job_create` kernel/src/user/syscalls/job.rs.
+*Checked by:* `charge_inside_reserve_never_fails`, `claimed_passes_only_the_excess`, `reserve_refused_when_it_does_not_fit`, `reserve_above_its_cap_is_invalid`, `caps_may_sum_past_the_pool`, `reserve_released_with_the_job`, `concurrent_charges_keep_claimed_exact` (no charge inside a reserve refused), `job_rules` (ring 3). **tested**
+
+**J10. `job_info` reports the caps in force.**
+`job_info` (with `MANAGE`) writes, for each of kernel bytes, frames, processes and threads, the lowest of the job's own cap and every ancestor's, so "no cap beyond the parent's" (`u64::MAX`) resolves up the chain to at most the root's pools; `max_priority` is the ceiling in force; the reserves are the job's own. It writes exactly one 56-byte `JobLimits` image, as `job_usage` does.
+*Why:* a supervisor sizing a child's caps (fractions like `frames:75%`) must resolve them against what is really available, never against `u64::MAX`.
+*Where:* `caps_in_force` kernel/src/object/job.rs:381; `job_info` kernel/src/user/syscalls/job.rs:106.
+*Checked by:* `job_info_reports_cap_in_force`, `job_rules` (ring 3: a fresh job's caps capped by its parent's, `MANAGE` needed, 56 bytes written and the 57th left alone). **tested**
 
 ## 6. Cores, scheduling and threads
 
@@ -352,13 +364,13 @@ Processes, channel ends, memory objects and threads are moved out and dropped af
 3. A timer object's own lock → one core's timer queue. The timer's lock is never held while a waiter list, an observer list or a port's queue is taken.
 4. The irq table → the I/O APIC's lock → the vector pool. A device interrupt also holds the irq table while it lists its object on its core's pending list and kicks the deferred-work thread (that thread's waiter list → a thread's own lock → a run queue). The table is never held while an observer list, a port's queue or any other waiter list is taken.
 5. A DMA object's list of pins → a memory object's uses lock. Neither is held while anything else is taken.
-6. Leaves (nothing is taken under them): the memory object's uses lock (`Uses`), the PCI configuration lock, the physical-range claims, the I/O port claims, the rejected I/O APIC pages, the per-function DMA table, a core's pending-interrupt list, and a job's lists lock. Under the job's lists lock only `Weak` upgrades and list edits (which may allocate) happen.
+6. Leaves (nothing is taken under them): the memory object's uses lock (`Uses`), the PCI configuration lock, the physical-range claims, the I/O port claims, the rejected I/O APIC pages, the per-function DMA table, a core's pending-interrupt list, a job's lists lock, and the job accounts lock (`job::ACCOUNTS`). Under the job's lists lock only `Weak` upgrades and list edits (which may allocate) happen. Under `ACCOUNTS` only one walk of the claims up (or down) the job chain happens, at most 33 levels, allocating and dropping nothing; it is taken from under any other lock (every charge and release), never together with a job's lists lock, and never in interrupt context.
 7. An object's own state lock (a channel's core, an exit status, a timer's state) is never held while an observer list, a port's queue or a waiter list is taken. It may be taken under an observer list's lock (a notify reads the signals there) and is let go before a port's lock.
 8. The sleeping Mutex comes before any IrqSpinLock, never after.
 
 Never: two run queues, two thread locks, two timer queues, two futex buckets; a timer queue under a thread or run-queue lock; a waiter list or timer queue together with a process's list of threads, in either direction; a handle table or the channel owner lock held while notifying observers (writes return a `Notify` that is fired after unlocking).
 
-In interrupt context only these are taken: the tick takes its own core's timer queue (to look at the head, released at once) and, to kick, its deferred-work thread's waiter list, a thread's own lock and a run queue; a device interrupt takes the irq table, the I/O APIC's lock and its core's pending-interrupt list, and kicks the same way; the scheduler's own locks. No observer list, port queue, timer object's lock, job's lists lock or other waiter list is taken there, and nothing is torn down there.
+In interrupt context only these are taken: the tick takes its own core's timer queue (to look at the head, released at once) and, to kick, its deferred-work thread's waiter list, a thread's own lock and a run queue; a device interrupt takes the irq table, the I/O APIC's lock and its core's pending-interrupt list, and kicks the same way; the scheduler's own locks. No observer list, port queue, timer object's lock, job's lists lock, job accounts lock or other waiter list is taken there, and nothing is torn down there.
 *Why:* two paths taking the same two locks in opposite orders deadlock two cores.
 *Where:* stated in object/wait.rs ("Locks", the merged list) and kernel/src/sched/mod.rs ("Locks"). **convention** (no lock-order checker)
 

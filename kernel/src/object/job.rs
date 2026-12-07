@@ -2,20 +2,43 @@
 //!
 //! # Accounting
 //!
-//! Each job counts the usage of its whole subtree, one counter per [`ChargeKind`]. Whatever
-//! the kernel allocates on behalf of a process is charged *before* it is allocated, to the
-//! process's job and to every ancestor, by [`Job::charge`]; if any of them would pass its
-//! limit, nothing is charged and the caller gets `NoMemory` without allocating. The returned
-//! [`Charge`] lives inside the object it pays for and releases exactly what it holds when it
-//! is dropped, so every charge is released once, when its object dies. A charge holds its job,
-//! so a job outlives everything charged to it.
+//! Whatever the kernel allocates on behalf of a process is charged *before* it is allocated,
+//! to the process's job, by [`Job::charge`]; if the charge does not fit, nothing is charged and
+//! the caller gets `NoMemory` without allocating. The returned [`Charge`] lives inside the
+//! object it pays for and releases exactly what it holds when it is dropped, so every charge is
+//! released once, when its object dies. A charge holds its job, so a job outlives everything
+//! charged to it.
 //!
-//! Charging is lock-free: each level's counter is raised by compare-exchange only while it
-//! stays within that level's limit, and if a level refuses, the levels below it that were
-//! already raised are lowered again. A counter therefore never passes its limit, and it can
-//! be taken from under any lock.
+//! Each job keeps two counters per [`ChargeKind`] (spec §4.2):
+//! - its **usage**, the real use of its whole subtree, raised and lowered at every level to the
+//!   root by every charge and release; it is what `job_usage` reports;
+//! - its **claim** (`claimed`): its direct charges plus, for each child job, the larger of the
+//!   child's claim and the child's **reserve** (`JobLimits::reserve_kernel_bytes` and
+//!   `reserve_frames`; 0 for processes and threads). It is what the job's cap limits.
 //!
-//! The root job's limits leave a reserve of kernel heap and frames for the kernel itself (see
+//! A charge of `a` at a job raises its claim by `a`; it passes up to the parent only what the
+//! job's larger-of (its claim or its reserve) rises by, which is nothing while it stays inside
+//! its reserve; and so on up, stopping at the first level where nothing is passed. At every
+//! level reached the claim must stay within that job's cap (the root's cap is the pool), or
+//! the charge is refused and nothing changes. A release walks the same way down. Making a job
+//! with a reserve is the same walk, of the reserve, starting at its parent; refused if it does
+//! not fit (`NoMemory`), and `Invalid` if a reserve is above the job's own cap for its kind.
+//! Destroying the job walks the reserve back down, once everything charged inside it is gone.
+//! So a charge inside a job's reserve never fails for want of room above the job, no other job
+//! can take reserved memory, and caps may sum past the machine. A claim is never below the
+//! usage, so a cap holds the usage too.
+//!
+//! The claim walk runs under one global lock, [`ACCOUNTS`], a leaf `IrqSpinLock`: a check
+//! pass up the levels the charge reaches, then an apply pass, so a refusal has nothing to undo.
+//! A per-level compare-and-swap could not undo a raise when a higher level refuses: another
+//! charge may have moved the level meanwhile, and the larger-of makes the amount passed up
+//! depend on where it stood. Each pass is at most [`JOB_DEPTH_MAX`] + 1 levels, and nothing
+//! is taken, allocated or dropped under the lock, so a charge can be made under any other
+//! lock, with interrupts off, and in the deferred-work thread. The usages are atomics,
+//! updated past the lock after the claim was granted and before it is given back, so a usage
+//! never passes its job's claim at rest.
+//!
+//! The root job's limits leave some kernel heap and frames for the kernel itself (see
 //! [`Job::init_root`]), so user actions can exhaust neither.
 //!
 //! Every user thread, a process's first one included, is one unit of `Threads`, charged with
@@ -78,7 +101,11 @@
 //! A job's lists lock is a leaf: nothing is taken under it, and nothing is dropped under it
 //! but the entry being unlinked. It is never taken in interrupt context: the drops that unlink
 //! a process or a child job (and release the charges that hold a job) all run in thread
-//! context, the deferred-work thread's among them (`sched::deferred`). Charging takes no lock.
+//! context, the deferred-work thread's among them (`sched::deferred`).
+//!
+//! [`ACCOUNTS`] is a leaf too, and is never held together with a job's lists lock: charging
+//! and releasing take it alone, for one walk of the claims (see "Accounting"), from under
+//! whatever their caller holds. No charge is made or released in interrupt context.
 
 use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
@@ -133,13 +160,21 @@ pub struct Job {
     parent: Option<Arc<Job>>,
     /// Levels below the root (which is 0); at most [`JOB_DEPTH_MAX`].
     depth: usize,
-    /// Indexed by `ChargeKind as usize`; `u64::MAX` is no limit beyond the parent's.
+    /// The caps, indexed by `ChargeKind as usize`; `u64::MAX` is no cap beyond the parent's.
+    /// Each limits the job's claim (see "Accounting" in the module docs).
     limits: [u64; KINDS],
     /// The job's own priority ceiling (`u64::MAX`: the parent's); see
     /// [`Job::effective_max_priority`].
     max_priority: u64,
     /// Usage of the whole subtree, indexed like `limits`.
     usage: [AtomicU64; KINDS],
+    /// The job's own reserves, indexed like `limits` (0 for processes and threads), each at
+    /// most its cap; claimed at the parent from before the job is made until it is dropped.
+    reserve: [u64; KINDS],
+    /// The job's claims, indexed like `limits`: its direct charges plus, for each child, the
+    /// larger of the child's claim and its reserve. Changed only under [`ACCOUNTS`] (see
+    /// "Accounting" in the module docs).
+    claimed: [AtomicU64; KINDS],
     /// Set by [`Job::kill`], while it holds `lists`' lock, and never cleared; read without a
     /// lock (see "Killing" in the module docs).
     killed: AtomicBool,
@@ -165,6 +200,10 @@ struct Lists {
 
 static ROOT: spin::Once<Arc<Job>> = spin::Once::new();
 
+/// Serialises every walk of the claims (see "Accounting" in the module docs). A leaf: nothing
+/// is taken, allocated or dropped under it.
+static ACCOUNTS: IrqSpinLock<()> = IrqSpinLock::new(());
+
 impl Job {
     fn new(parent: Option<Arc<Job>>, limits: JobLimits, cost: Option<Charge>) -> Job {
         Job {
@@ -178,6 +217,8 @@ impl Job {
             ],
             max_priority: limits.max_priority,
             usage: [const { AtomicU64::new(0) }; KINDS],
+            reserve: [limits.reserve_kernel_bytes, limits.reserve_frames, 0, 0],
+            claimed: [const { AtomicU64::new(0) }; KINDS],
             killed: AtomicBool::new(false),
             lists: IrqSpinLock::new(Lists {
                 processes: LinkedList::new(),
@@ -198,6 +239,8 @@ impl Job {
             processes: u64::MAX,
             threads: u64::MAX,
             max_priority: PRIORITY_MAX,
+            reserve_kernel_bytes: 0,
+            reserve_frames: 0,
         };
         ROOT.call_once(|| Arc::new(Job::new(None, limits, None)))
     }
@@ -207,18 +250,39 @@ impl Job {
         ROOT.get().expect("job: used before init_root").clone()
     }
 
-    /// A new job below `parent` with `limits` (each counts the new job's whole subtree, on top
-    /// of every ancestor's limit). It costs `parent` [`JOB_BYTES`], charged before anything is
-    /// allocated. `Invalid` if `parent` or an ancestor has been killed; `NoMemory` if the cost
-    /// does not fit, or if `parent` is [`JOB_DEPTH_MAX`] levels below the root already.
+    /// A new job below `parent` with `limits` (each cap counts the new job's whole subtree, on
+    /// top of every ancestor's cap). It costs `parent` [`JOB_BYTES`], charged before anything
+    /// is allocated, and its reserves are claimed at `parent` (and passed up from there as any
+    /// charge is) until it is dropped. `Invalid` if `parent` or an ancestor has been killed,
+    /// or if a reserve is above the new job's own cap for its kind; `NoMemory` if the cost or
+    /// a reserve does not fit, or if `parent` is [`JOB_DEPTH_MAX`] levels below the root
+    /// already.
     pub fn new_child(parent: &Arc<Job>, limits: JobLimits) -> Result<Arc<Job>, Error> {
         if parent.is_killed() {
+            return Err(Error::Invalid);
+        }
+        if limits.reserve_kernel_bytes > limits.kernel_bytes
+            || limits.reserve_frames > limits.frames
+        {
             return Err(Error::Invalid);
         }
         if parent.depth >= JOB_DEPTH_MAX {
             return Err(Error::NoMemory);
         }
         let cost = Job::charge(parent, ChargeKind::KernelBytes, JOB_BYTES)?;
+        // The reserves, before the job exists: from here on its `Drop` gives them back.
+        let reserves = [
+            (ChargeKind::KernelBytes, limits.reserve_kernel_bytes),
+            (ChargeKind::Frames, limits.reserve_frames),
+        ];
+        for (i, &(kind, amount)) in reserves.iter().enumerate() {
+            if let Err(e) = parent.raise_claimed(kind, amount) {
+                for &(kind, amount) in &reserves[..i] {
+                    parent.lower_claimed(kind, amount);
+                }
+                return Err(e);
+            }
+        }
         let child = Arc::new(Job::new(Some(parent.clone()), limits, Some(cost)));
         parent
             .lists
@@ -228,7 +292,8 @@ impl Job {
         // Listed first, then checked again (see the module docs): a kill that this check
         // misses walks `parent`'s children later and marks this one.
         if parent.is_killed() {
-            // Dropped with no lock held; it leaves the list again and releases its cost.
+            // Dropped with no lock held; it leaves the list again and releases its cost and
+            // its reserves.
             drop(child);
             return Err(Error::Invalid);
         }
@@ -255,8 +320,10 @@ impl Job {
         false
     }
 
-    /// Charges `amount` of `kind` to `job` and every ancestor, or to none of them: `NoMemory`
-    /// if any would pass its limit. Dropping the returned charge releases it.
+    /// Charges `amount` of `kind` to `job`: its claim and the claims the walk reaches, then the
+    /// usage of `job` and every ancestor; or nothing, `NoMemory`, if a claim would pass its
+    /// job's cap (see "Accounting" in the module docs). Dropping the returned charge releases
+    /// it.
     pub fn charge(job: &Arc<Job>, kind: ChargeKind, amount: u64) -> Result<Charge, Error> {
         job.raise(kind, amount)?;
         Ok(Charge {
@@ -278,8 +345,8 @@ impl Job {
         killed: Error,
     ) -> Result<Charge, Error> {
         // Charge, then check, in this order. The flags are stored and loaded `SeqCst`, and
-        // the charge's counter updates are `AcqRel`, so the check cannot move above the
-        // charge. In the single order of `SeqCst` operations either a flag's store comes first
+        // the charge's usage updates (its last steps, after the claim) are `AcqRel`
+        // read-modify-writes, so the check cannot move above the charge. In the single order of `SeqCst` operations either a flag's store comes first
         // and the check sees it (the charge is dropped, released, on the way out), or the
         // check comes first, and the charge, sequenced before it, was made before the kill
         // marked the job: like any charge made before a kill, it lasts until what it pays for
@@ -301,6 +368,50 @@ impl Job {
             processes,
             threads,
             max_priority: 0,
+            reserve_kernel_bytes: 0,
+            reserve_frames: 0,
+        }
+    }
+
+    /// The caps in force for this job (what `job_info` reports): each of kernel bytes, frames,
+    /// processes and threads the lowest of its own cap and every ancestor's (so at most the
+    /// root's pools; `u64::MAX`, "the parent's", never wins against them), `max_priority` the
+    /// ceiling in force ([`Job::effective_max_priority`]), and the job's own two reserves.
+    /// Walks at most [`JOB_DEPTH_MAX`] levels.
+    pub fn caps_in_force(&self) -> JobLimits {
+        let mut caps = self.limits;
+        let mut level = self.parent.as_deref();
+        while let Some(job) = level {
+            for (cap, &theirs) in caps.iter_mut().zip(&job.limits) {
+                *cap = (*cap).min(theirs);
+            }
+            level = job.parent.as_deref();
+        }
+        let [kernel_bytes, frames, processes, threads] = caps;
+        JobLimits {
+            kernel_bytes,
+            frames,
+            processes,
+            threads,
+            max_priority: u64::from(self.effective_max_priority()),
+            reserve_kernel_bytes: self.reserve[ChargeKind::KernelBytes as usize],
+            reserve_frames: self.reserve[ChargeKind::Frames as usize],
+        }
+    }
+
+    /// This job's claims (see "Accounting" in the module docs), in the fields of the usages;
+    /// the rest 0. Read under [`ACCOUNTS`], so all four are of one instant.
+    #[cfg(feature = "ktest")]
+    pub fn claimed(&self) -> JobLimits {
+        let _accounts = ACCOUNTS.lock();
+        let [kernel_bytes, frames, processes, threads] =
+            self.claimed.each_ref().map(|c| c.load(Ordering::Relaxed));
+        JobLimits {
+            kernel_bytes,
+            frames,
+            processes,
+            threads,
+            ..JobLimits::default()
         }
     }
 
@@ -313,6 +424,8 @@ impl Job {
             processes,
             threads,
             max_priority: self.max_priority,
+            reserve_kernel_bytes: self.reserve[ChargeKind::KernelBytes as usize],
+            reserve_frames: self.reserve[ChargeKind::Frames as usize],
         }
     }
 
@@ -441,30 +554,26 @@ impl Job {
         });
     }
 
-    /// Adds `amount` to the `kind` counter of this job and of every ancestor, or to none.
+    /// Charges `amount` of `kind` to this job: its claim and every claim the walk reaches
+    /// ([`raise_claimed`](Job::raise_claimed)), then its usage and every ancestor's. Nothing
+    /// changes if the claim is refused (`NoMemory`).
     fn raise(&self, kind: ChargeKind, amount: u64) -> Result<(), Error> {
+        self.raise_claimed(kind, amount)?;
         let k = kind as usize;
         let mut level = Some(self);
         while let Some(job) = level {
-            let limit = job.limits[k];
-            let raised = job.usage[k].fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| {
-                u.checked_add(amount).filter(|&n| n <= limit)
-            });
-            if raised.is_err() {
-                // Lower the levels below `job` again.
-                let mut below = self;
-                while !core::ptr::eq(below, job) {
-                    below.usage[k].fetch_sub(amount, Ordering::AcqRel);
-                    below = below.parent.as_deref().expect("`job` is an ancestor");
-                }
-                return Err(Error::NoMemory);
-            }
+            // AcqRel: `charge_live`'s check must not move above the charge (see there). It
+            // cannot overflow: the usage is at most the claim, which the walk kept within the
+            // cap.
+            job.usage[k].fetch_add(amount, Ordering::AcqRel);
             level = job.parent.as_deref();
         }
         Ok(())
     }
 
-    /// Takes `amount` off the `kind` counter of this job and of every ancestor.
+    /// Releases `amount` of `kind` from this job: its usage and every ancestor's, then the
+    /// claims ([`lower_claimed`](Job::lower_claimed)), in the reverse order of
+    /// [`raise`](Job::raise).
     fn lower(&self, kind: ChargeKind, amount: u64) {
         let k = kind as usize;
         let mut level = Some(self);
@@ -472,6 +581,80 @@ impl Job {
             let before = job.usage[k].fetch_sub(amount, Ordering::AcqRel);
             debug_assert!(before >= amount, "job: {kind:?} released more than charged");
             level = job.parent.as_deref();
+        }
+        self.lower_claimed(kind, amount);
+    }
+
+    /// The larger of a job's claim of `kind` (at index `k`) and its reserve: what it claims of
+    /// its parent.
+    fn held(&self, k: usize, claimed: u64) -> u64 {
+        claimed.max(self.reserve[k])
+    }
+
+    /// Raises this job's claim of `kind` by `amount`, and each ancestor's by what the level
+    /// below passes up (the rise of its larger-of claim and reserve), up to the first level
+    /// that passes nothing; or changes nothing, `NoMemory`, if a level reached would pass its
+    /// cap. Under [`ACCOUNTS`]: a check pass, then the same walk applying it. At most
+    /// [`JOB_DEPTH_MAX`] + 1 levels each.
+    fn raise_claimed(&self, kind: ChargeKind, amount: u64) -> Result<(), Error> {
+        if amount == 0 {
+            return Ok(());
+        }
+        let k = kind as usize;
+        let _accounts = ACCOUNTS.lock();
+        // Relaxed throughout: every claim is read and written under `ACCOUNTS`, which orders
+        // them (only `Drop`'s check reads one without it, when no writer is left).
+        let walk = |apply: bool| {
+            let mut job = self;
+            let mut rise = amount;
+            loop {
+                let claimed = job.claimed[k].load(Ordering::Relaxed);
+                let new = claimed
+                    .checked_add(rise)
+                    .filter(|&n| n <= job.limits[k])
+                    .ok_or(Error::NoMemory)?;
+                if apply {
+                    job.claimed[k].store(new, Ordering::Relaxed);
+                }
+                let Some(parent) = job.parent.as_deref() else {
+                    return Ok(());
+                };
+                rise = job.held(k, new) - job.held(k, claimed);
+                if rise == 0 {
+                    return Ok(());
+                }
+                job = parent;
+            }
+        };
+        walk(false)?;
+        walk(true)
+    }
+
+    /// Lowers this job's claim of `kind` by `amount`, and each ancestor's by what the level
+    /// below gives back (the fall of its larger-of claim and reserve), down to the first level
+    /// that gives back nothing. Under [`ACCOUNTS`]; at most [`JOB_DEPTH_MAX`] + 1 levels.
+    fn lower_claimed(&self, kind: ChargeKind, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        let k = kind as usize;
+        let _accounts = ACCOUNTS.lock();
+        let mut job = self;
+        let mut fall = amount;
+        loop {
+            // Relaxed: as in `raise_claimed`.
+            let claimed = job.claimed[k].load(Ordering::Relaxed);
+            debug_assert!(claimed >= fall, "job: {kind:?} claim released below zero");
+            let new = claimed.saturating_sub(fall);
+            job.claimed[k].store(new, Ordering::Relaxed);
+            let Some(parent) = job.parent.as_deref() else {
+                return;
+            };
+            fall = job.held(k, claimed) - job.held(k, new);
+            if fall == 0 {
+                return;
+            }
+            job = parent;
         }
     }
 }
@@ -521,9 +704,18 @@ impl Drop for Job {
             JobLimits::default(),
             "job: dropped while charged"
         );
+        debug_assert!(
+            self.claimed.iter().all(|c| c.load(Ordering::Relaxed) == 0),
+            "job: dropped while claimed"
+        );
         if let Some(parent) = &self.parent {
             let me: *const Job = self;
             remove_first(&mut parent.lists.lock().children, |w| w.as_ptr() == me);
+            // With nothing charged inside it, the job claims exactly its reserves of its
+            // parent: give them back (`new_child` claimed them).
+            for kind in [ChargeKind::KernelBytes, ChargeKind::Frames] {
+                parent.lower_claimed(kind, self.reserve[kind as usize]);
+            }
         }
     }
 }
@@ -596,6 +788,8 @@ mod tests {
         processes: 0,
         threads: 0,
         max_priority: 0,
+        reserve_kernel_bytes: 0,
+        reserve_frames: 0,
     };
 
     fn child(parent: &Arc<Job>, limits: JobLimits) -> Arc<Job> {
@@ -921,6 +1115,289 @@ mod tests {
             Job::root().usage().kernel_bytes,
             before - JOB_DEPTH_MAX as u64 * JOB_BYTES
         );
+    });
+
+    /// `UNLIMITED` with a cap and a reserve of frames.
+    fn frames(cap: u64, reserve: u64) -> JobLimits {
+        JobLimits {
+            frames: cap,
+            reserve_frames: reserve,
+            ..UNLIMITED
+        }
+    }
+
+    ktest!(charge_inside_reserve_never_fails, {
+        // P has 100 frames; A reserves 30 of them. B, beside A with no reserve, gets exactly
+        // the other 70; A still gets all of its 30, and no more.
+        let p = child(&Job::root(), frames(100, 0));
+        let a = child(&p, frames(u64::MAX, 30));
+        let b = child(&p, UNLIMITED);
+        let mut held = Vec::new();
+        while let Ok(charge) = Job::charge(&b, ChargeKind::Frames, 1) {
+            held.push(charge);
+            assert!(held.len() <= 100, "B passed P's cap");
+        }
+        assert_eq!(held.len(), 70, "B got what A does not reserve");
+        for i in 0..30 {
+            let charge = Job::charge(&a, ChargeKind::Frames, 1);
+            held.push(
+                charge.unwrap_or_else(|e| panic!("A's charge {i} inside its reserve: {e:?}")),
+            );
+        }
+        assert_eq!(
+            Job::charge(&a, ChargeKind::Frames, 1).err(),
+            Some(Error::NoMemory)
+        );
+        assert_eq!((p.claimed().frames, p.usage().frames), (100, 100));
+        drop(held);
+        assert_eq!((p.claimed().frames, p.usage().frames), (30, 0));
+    });
+
+    ktest!(claimed_passes_only_the_excess, {
+        // A reserves 10 below P: P's claim rises by 10 when A is made, by nothing while A
+        // charges inside its reserve, and by the excess past it. P's usage is the real use.
+        let p = child(&Job::root(), UNLIMITED);
+        let start = (p.claimed().frames, p.usage().frames);
+        assert_eq!(start, (0, 0));
+        let a = child(&p, frames(u64::MAX, 10));
+        assert_eq!((p.claimed().frames, p.usage().frames), (10, 0));
+        assert_eq!(a.claimed().frames, 0);
+        let four = Job::charge(&a, ChargeKind::Frames, 4).unwrap();
+        assert_eq!((a.claimed().frames, a.usage().frames), (4, 4));
+        assert_eq!((p.claimed().frames, p.usage().frames), (10, 4));
+        let ten = Job::charge(&a, ChargeKind::Frames, 10).unwrap();
+        assert_eq!((a.claimed().frames, a.usage().frames), (14, 14));
+        assert_eq!((p.claimed().frames, p.usage().frames), (14, 14));
+        // Releasing walks it back the same way.
+        drop(ten);
+        assert_eq!((p.claimed().frames, p.usage().frames), (10, 4));
+        drop(four);
+        assert_eq!((p.claimed().frames, p.usage().frames), (10, 0));
+        drop(a);
+        assert_eq!((p.claimed().frames, p.usage().frames), start);
+    });
+
+    ktest!(reserve_refused_when_it_does_not_fit, {
+        // P has 50 frames, 40 of them used: a reserve of 20 does not fit, and the refusal
+        // changes nothing at P.
+        let p = child(&Job::root(), frames(50, 0));
+        let used = Job::charge(&p, ChargeKind::Frames, 40).unwrap();
+        let before = (p.claimed(), p.usage());
+        assert_eq!(
+            Job::new_child(&p, frames(u64::MAX, 20)).err(),
+            Some(Error::NoMemory)
+        );
+        assert_eq!((p.claimed(), p.usage()), before);
+        // Nor does one of kernel bytes past the pools, and that refusal changes nothing
+        // either; 10 frames still fit.
+        let pool = Job::root().limits().kernel_bytes;
+        let kernel = JobLimits {
+            reserve_kernel_bytes: pool,
+            ..UNLIMITED
+        };
+        assert_eq!(Job::new_child(&p, kernel).err(), Some(Error::NoMemory));
+        assert_eq!((p.claimed(), p.usage()), before);
+        let ten = child(&p, frames(u64::MAX, 10));
+        assert_eq!(p.claimed().frames, 50);
+        drop((ten, used));
+    });
+
+    ktest!(reserve_above_its_cap_is_invalid, {
+        assert_eq!(
+            Job::new_child(&Job::root(), frames(10, 11)).err(),
+            Some(Error::Invalid)
+        );
+        let kernel = JobLimits {
+            kernel_bytes: 4096,
+            reserve_kernel_bytes: 4097,
+            ..UNLIMITED
+        };
+        assert_eq!(
+            Job::new_child(&Job::root(), kernel).err(),
+            Some(Error::Invalid)
+        );
+        // Equal is fine.
+        child(&Job::root(), frames(10, 10));
+    });
+
+    ktest!(caps_may_sum_past_the_pool, {
+        // Caps are not reservations: two jobs may each be capped at the whole pool.
+        let pool = Job::root().limits().frames;
+        let a = child(&Job::root(), frames(pool, 0));
+        let b = child(&Job::root(), frames(pool, 0));
+        assert_eq!((a.limits().frames, b.limits().frames), (pool, pool));
+    });
+
+    ktest!(reserve_released_with_the_job, {
+        // Review Focus 4: a reserved job whose processes have all exited keeps its reserve
+        // claimed at its parent until the job itself is destroyed, then gives back exactly that.
+        let p = child(&Job::root(), UNLIMITED);
+        let start = (p.claimed(), p.usage());
+        const KERNEL: u64 = 1 << 20;
+        let a = child(
+            &p,
+            JobLimits {
+                reserve_kernel_bytes: KERNEL,
+                ..frames(u64::MAX, 30)
+            },
+        );
+        let reserved = |p: &Arc<Job>| {
+            let claimed = p.claimed();
+            assert_eq!(claimed.frames, start.0.frames + 30, "the reserve stays");
+            assert_eq!(
+                claimed.kernel_bytes,
+                start.0.kernel_bytes + JOB_BYTES + KERNEL,
+                "the reserve and A's cost"
+            );
+        };
+        reserved(&p);
+        let (_, process) = spawn_exit_zero(&a).expect("exit_zero loads");
+        assert_eq!(process.wait_exit(), ExitStatus::Exited(0));
+        assert_eq!(a.usage().frames, 0, "the process's frames are released");
+        reserved(&p);
+        drop(process);
+        assert_eq!(a.usage(), ZERO, "everything the process held is released");
+        reserved(&p);
+        drop(a);
+        assert_eq!((p.claimed(), p.usage()), start);
+    });
+
+    ktest!(job_info_reports_cap_in_force, {
+        // Review Focus 5 (kernel half): "no cap beyond the parent's" (u64::MAX) resolves to the
+        // cap in force up the chain, never to u64::MAX; the root's pools are the top.
+        let root = Job::root().limits();
+        let j1 = child(&Job::root(), frames(1000, 0));
+        let j2 = child(&j1, UNLIMITED);
+        let j3 = child(&j2, frames(600, 0));
+        for (job, frames) in [(&j1, 1000), (&j2, 1000), (&j3, 600)] {
+            let caps = job.caps_in_force();
+            assert_eq!(
+                caps,
+                JobLimits {
+                    kernel_bytes: root.kernel_bytes,
+                    frames,
+                    processes: root.processes,
+                    threads: root.threads,
+                    max_priority: PRIORITY_MAX,
+                    reserve_kernel_bytes: 0,
+                    reserve_frames: 0,
+                }
+            );
+        }
+        // The reserves are the job's own.
+        let j4 = child(&j3, frames(u64::MAX, 7));
+        assert_eq!(j4.caps_in_force().reserve_frames, 7);
+        assert_eq!(j4.caps_in_force().frames, 600);
+        assert_eq!(Job::root().caps_in_force(), root);
+    });
+
+    /// The jobs of `concurrent_charges_keep_claimed_exact`: the open top T, reserved A and A1
+    /// below it, open C beside A.
+    static STORM: IrqSpinLock<Option<[Arc<Job>; 4]>> = IrqSpinLock::new(None);
+    /// Seeds for the storm threads, one each.
+    static STORM_SEED: AtomicU64 = AtomicU64::new(0);
+    /// Charges refused inside a reserve (none may be), and outside one.
+    static RESERVED_REFUSED: AtomicU64 = AtomicU64::new(0);
+    static OPEN_REFUSED: AtomicU64 = AtomicU64::new(0);
+    /// Charge/release pairs per storm thread.
+    const STORM_PAIRS: usize = 10_000;
+    /// Kernel bytes charged per unit of a frame-sized amount.
+    const KERNEL_UNIT: u64 = 64;
+
+    /// The next number of a xorshift64 generator.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// A storm thread: [`STORM_PAIRS`] charges of random kinds and sizes at random jobs of
+    /// [`STORM`], each released one charge later (so each thread holds at most two). At A and
+    /// A1 at most 3 units each, so the eight held at once fit A's reserve; at T and C up to
+    /// 24, which their room cannot always take.
+    fn charge_storm() {
+        let jobs = STORM.lock().clone().expect("a tree");
+        // SeqCst: only a distinct seed per thread matters.
+        let seed = STORM_SEED.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut previous = None;
+        for _ in 0..STORM_PAIRS {
+            let r = xorshift(&mut rng);
+            let i = (r % 4) as usize;
+            let reserved = i == 1 || i == 2;
+            let units = 1 + (r >> 8) % if reserved { 3 } else { 24 };
+            let (kind, amount) = if (r >> 20) & 1 == 0 {
+                (ChargeKind::Frames, units)
+            } else {
+                (ChargeKind::KernelBytes, units * KERNEL_UNIT)
+            };
+            let charge = match Job::charge(&jobs[i], kind, amount) {
+                Ok(charge) => Some(charge),
+                Err(_) => {
+                    let refused = if reserved {
+                        &RESERVED_REFUSED
+                    } else {
+                        &OPEN_REFUSED
+                    };
+                    refused.fetch_add(1, Ordering::SeqCst);
+                    None
+                }
+            };
+            drop(core::mem::replace(&mut previous, charge));
+        }
+    }
+
+    ktest!(concurrent_charges_keep_claimed_exact, {
+        // Four threads on four cores charge and release at once at four jobs of a tree with
+        // reserves (frames, and kernel bytes in units of 64):
+        //   T: 88 units, no reserve; A below T: cap = reserve = 40 units (plus its child's
+        //   cost in kernel bytes); A1 below A: reserve 8 units; C below T: no cap, no reserve.
+        // A's subtree claims at most 8 x 3 + 8 = 32 units, inside its reserve, so no charge at
+        // A or A1 may fail; T and C share the 48 units T has left, and do run out. Afterwards
+        // every claim and usage is back where it started.
+        let units = |n: u64| (n, n * KERNEL_UNIT);
+        let caps = |(frames, kernel): (u64, u64), (rf, rk): (u64, u64)| JobLimits {
+            frames,
+            kernel_bytes: kernel,
+            reserve_frames: rf,
+            reserve_kernel_bytes: rk,
+            ..UNLIMITED
+        };
+        let (t88, a40, a1) = (units(88), units(40), units(8));
+        let t = child(&Job::root(), caps((t88.0, t88.1 + 3 * JOB_BYTES), (0, 0)));
+        let a_cap = (a40.0, a40.1 + JOB_BYTES);
+        let a = child(&t, caps(a_cap, a_cap));
+        let a1 = child(&a, caps((u64::MAX, u64::MAX), a1));
+        let c = child(&t, UNLIMITED);
+        let jobs = [t, a, a1, c];
+        let before = jobs.each_ref().map(|j| (j.claimed(), j.usage()));
+        *STORM.lock() = Some(jobs.clone());
+        RESERVED_REFUSED.store(0, Ordering::SeqCst);
+        OPEN_REFUSED.store(0, Ordering::SeqCst);
+        let cores = crate::arch::x86_64::smp::cores();
+        let threads: Vec<_> = (0..4)
+            .map(|i| {
+                crate::sched::spawn_kernel_on(i % cores, charge_storm, "charge-storm")
+                    .expect("room for a thread")
+            })
+            .collect();
+        for id in threads {
+            crate::sched::join(id);
+        }
+        let parked = STORM.lock().take();
+        drop(parked);
+        let (reserved, open) = (
+            RESERVED_REFUSED.load(Ordering::SeqCst),
+            OPEN_REFUSED.load(Ordering::SeqCst),
+        );
+        crate::klog::kinfo!(
+            tag: "job",
+            "charge storm: {} pairs, {open} refused outside a reserve, {reserved} inside",
+            4 * STORM_PAIRS
+        );
+        assert_eq!(reserved, 0, "a charge inside a reserve was refused");
+        assert_eq!(jobs.each_ref().map(|j| (j.claimed(), j.usage())), before);
     });
 
     ktest!(pids_never_repeat, {

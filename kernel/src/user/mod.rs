@@ -169,6 +169,11 @@ pub static TEST_TIMER_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TIMER_RU
 #[cfg(feature = "ktest")]
 pub static TEST_QUOTA_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_QUOTA_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises job caps, reserves and `job_info` in the job it
+/// is given (`debug_log` and `job`).
+#[cfg(feature = "ktest")]
+pub static TEST_JOB_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_JOB_RULES_ELF"));
+
 /// Test fixture (`user/testprogs`): one side of the W^X-across-mappings test, stepped by the
 /// test through `ctl`: the `writer`, which maps the object writable, or the `executor`, which
 /// is given `EXECUTE` and maps it executable once it may.
@@ -1557,6 +1562,45 @@ mod tests {
     fn child_job() -> Arc<Job> {
         Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED).expect("room for a job")
     }
+
+    ktest!(job_rules_hold, {
+        // Caps, reserves and `job_info` from ring 3 (see `job_rules`' exit codes), in an empty
+        // job of its own with caps of 1 MiB of kernel bytes and 1000 frames. Every job it makes
+        // there is gone once it has ended: the job's usage and claims are back to nothing.
+        let job = Job::new_child(
+            &Job::root(),
+            sumi_abi::JobLimits {
+                kernel_bytes: 1 << 20,
+                frames: 1000,
+                ..sumi_abi::JobLimits::UNLIMITED
+            },
+        )
+        .expect("room for a job");
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            let (_, process) = process::spawn(
+                &child_job(),
+                TEST_JOB_RULES_ELF,
+                "job_rules",
+                Identity::ROOT,
+                alloc::vec![
+                    (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                    // READ only so that it can make a READ-only duplicate.
+                    (Object::Job(job.clone()), JOB_RIGHTS | rights::READ),
+                ],
+                b"debug_log\0job\0",
+            )
+            .expect("job_rules loads");
+            result = Some(process.wait_exit());
+        });
+        assert_eq!(
+            result,
+            Some(Exited(0)),
+            "number of the first job rule that failed; log:\n{log}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+        assert_eq!(job.claimed(), sumi_abi::JobLimits::default());
+    });
 
     ktest!(vmo_rules_hold, {
         let job = child_job();

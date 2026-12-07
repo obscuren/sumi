@@ -43,7 +43,7 @@ use sumi_abi::{
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_DMA_CREATE,
     SYS_DMA_PIN, SYS_DMA_UNPIN, SYS_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE,
     SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE, SYS_IOPORT_READ, SYS_IOPORT_WRITE, SYS_IRQ_ACK,
-    SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS,
+    SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_INFO, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS,
     SYS_JOB_USAGE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
     SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
     SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE,
@@ -789,7 +789,8 @@ pub fn job_kill(h: Handle) -> Result<(), Error> {
 }
 
 /// The current usage of the job `h` (which needs [`rights::MANAGE`]) and the jobs below it:
-/// kernel bytes, frames, processes and threads (`max_priority` reads 0).
+/// kernel bytes, frames, processes and threads, in real use (`max_priority` and the reserves
+/// read 0).
 pub fn job_usage(h: Handle) -> Result<JobLimits, Error> {
     let mut out = [0u8; size_of::<JobLimits>()];
     check(job_usage_raw(h, out.as_mut_ptr() as u64))?;
@@ -800,6 +801,20 @@ pub fn job_usage(h: Handle) -> Result<JobLimits, Error> {
 /// [`Error`] code.
 pub fn job_usage_raw(h: Handle, out: u64) -> i64 {
     syscall6(SYS_JOB_USAGE, [h.0, out, 0, 0, 0, 0])
+}
+
+/// The caps in force for the job `h` (which needs [`rights::MANAGE`]): each the lowest of its
+/// own and every ancestor's, the ceiling in force, and the job's own reserves.
+pub fn job_info(h: Handle) -> Result<JobLimits, Error> {
+    let mut out = [0u8; size_of::<JobLimits>()];
+    check(job_info_raw(h, out.as_mut_ptr() as u64))?;
+    Ok(JobLimits::from_bytes(&out))
+}
+
+/// The raw `job_info(h, out)` system call, with any arguments: returns 0 or a negative
+/// [`Error`] code.
+pub fn job_info_raw(h: Handle, out: u64) -> i64 {
+    syscall6(SYS_JOB_INFO, [h.0, out, 0, 0, 0, 0])
 }
 
 /// A handle (with [`OPENED_PROCESS_RIGHTS`], never `INSPECT`) to the process `pid` in the job

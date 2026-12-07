@@ -271,6 +271,12 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        bin: "job_rules",
+        embed: Some("SUMI_TEST_JOB_RULES_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
         bin: "wx_rules",
         embed: Some("SUMI_TEST_WX_RULES_ELF"),
         initrd: None,

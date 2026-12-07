@@ -1,0 +1,246 @@
+//! Exercises job caps, reserves and `job_info` through the system calls. Exits with 0 if every
+//! rule held, otherwise with the number of the first check that failed.
+//!
+//! Its bootstrap passes `debug_log` and `job`: an empty job the kernel test made below the root
+//! job, with caps of [`KERNEL_BYTES`] and [`FRAMES`] and no others, given with `MANAGE`,
+//! `SPAWN`, `DUPLICATE` and `READ` (the last only so that a `READ`-only duplicate can be made).
+//! Every job it makes there is closed before it exits, so the test can check that the job's
+//! usage and claims are back to nothing.
+#![no_std]
+#![no_main]
+
+use sumi_rt::{
+    Error, Handle, JobLimits, PRIORITY_MAX, bootstrap, handle_close, handle_duplicate, job_create,
+    job_info, job_info_raw, job_usage, job_usage_raw, rights,
+};
+
+macro_rules! check {
+    ($n:expr, $cond:expr) => {
+        if !$cond {
+            return Err($n);
+        }
+    };
+}
+
+/// The caps of the job the test passes.
+const KERNEL_BYTES: u64 = 1 << 20;
+const FRAMES: u64 = 1000;
+
+/// A kernel address: never user memory.
+const KERNEL_PTR: u64 = 0xffff_8000_0000_0000;
+
+/// What a buffer is filled with before a call writes into it.
+const FILL: u8 = 0xa5;
+
+#[unsafe(no_mangle)]
+fn main() -> i64 {
+    let mut boot = bootstrap();
+    let (Some(log), Some(job)) = (boot.take("debug_log"), boot.take("job")) else {
+        return 100;
+    };
+    match run(log, job) {
+        Ok(()) => 0,
+        Err(n) => n,
+    }
+}
+
+/// Makes a job below `parent` with `limits`.
+fn create(parent: Handle, limits: JobLimits) -> Result<Handle, Error> {
+    job_create(parent, &limits)
+}
+
+fn close(handles: &[Handle]) {
+    for &h in handles {
+        let _ = handle_close(h);
+    }
+}
+
+fn run(log: Handle, job: Handle) -> Result<(), i64> {
+    // The test's job: its own caps, the root's (no cap) for processes and threads, the root's
+    // ceiling, no reserve.
+    check_info(job, 1, |info| {
+        info == JobLimits {
+            kernel_bytes: KERNEL_BYTES,
+            frames: FRAMES,
+            processes: u64::MAX,
+            threads: u64::MAX,
+            max_priority: PRIORITY_MAX,
+            reserve_kernel_bytes: 0,
+            reserve_frames: 0,
+        }
+    })?;
+
+    // A fresh job reports what it was given, capped by its parent: frames above the parent's
+    // read as the parent's, "no cap" as the parent's cap in force.
+    let given = JobLimits {
+        kernel_bytes: u64::MAX,
+        frames: 5000,
+        processes: 4,
+        threads: u64::MAX,
+        max_priority: 20,
+        reserve_kernel_bytes: 4096,
+        reserve_frames: 10,
+    };
+    let a = create(job, given).map_err(|_| 2)?;
+    check_info(a, 3, |info| {
+        info == JobLimits {
+            kernel_bytes: KERNEL_BYTES,
+            frames: FRAMES,
+            ..given
+        }
+    })?;
+    // One level further down, below a parent whose own frames cap is above its grandparent's.
+    let below = create(
+        a,
+        JobLimits {
+            frames: 300,
+            max_priority: 25,
+            ..JobLimits::UNLIMITED
+        },
+    )
+    .map_err(|_| 4)?;
+    check_info(below, 5, |info| {
+        info == JobLimits {
+            kernel_bytes: KERNEL_BYTES,
+            frames: 300,
+            processes: 4,
+            threads: u64::MAX,
+            max_priority: 20,
+            reserve_kernel_bytes: 0,
+            reserve_frames: 0,
+        }
+    })?;
+    close(&[below]);
+
+    // A reserve above the job's own cap for that kind is Invalid, whatever is left.
+    check!(
+        6,
+        create(
+            job,
+            JobLimits {
+                frames: 10,
+                reserve_frames: 11,
+                ..JobLimits::UNLIMITED
+            },
+        )
+        .map(close_one)
+            == Err(Error::Invalid)
+    );
+    check!(
+        7,
+        create(
+            job,
+            JobLimits {
+                kernel_bytes: 4096,
+                reserve_kernel_bytes: 4097,
+                ..JobLimits::UNLIMITED
+            },
+        )
+        .map(close_one)
+            == Err(Error::Invalid)
+    );
+    // A reserve equal to the job's own cap is fine.
+    let exact = create(
+        job,
+        JobLimits {
+            frames: 10,
+            reserve_frames: 10,
+            ..JobLimits::UNLIMITED
+        },
+    )
+    .map_err(|_| 8)?;
+    close(&[exact]);
+
+    // A reserve larger than the parent has left is NoMemory. `a` holds 10 of the 1000 frames:
+    // 990 are left; after 600 more, 390.
+    let reserve = |frames| {
+        create(
+            job,
+            JobLimits {
+                reserve_frames: frames,
+                ..JobLimits::UNLIMITED
+            },
+        )
+    };
+    check!(
+        9,
+        reserve(FRAMES + 1).map(close_one) == Err(Error::NoMemory)
+    );
+    let six = reserve(600).map_err(|_| 10)?;
+    check!(11, reserve(391).map(close_one) == Err(Error::NoMemory));
+    let rest = reserve(390).map_err(|_| 12)?;
+    check!(13, reserve(1).map(close_one) == Err(Error::NoMemory));
+    // A job's own charges fit inside its reserve: a child below `rest` reserving all of it.
+    let inner = create(
+        rest,
+        JobLimits {
+            reserve_frames: 390,
+            ..JobLimits::UNLIMITED
+        },
+    )
+    .map_err(|_| 14)?;
+    close(&[inner]);
+    // Closing a reserved job gives its reserve back.
+    close(&[rest]);
+    let again = reserve(390).map_err(|_| 15)?;
+    close(&[again, six]);
+    // The kernel-bytes reserve counts against the kernel-bytes cap the same way.
+    check!(
+        16,
+        create(
+            job,
+            JobLimits {
+                reserve_kernel_bytes: KERNEL_BYTES + 1,
+                ..JobLimits::UNLIMITED
+            },
+        )
+        .map(close_one)
+            == Err(Error::NoMemory)
+    );
+
+    // `job_info` needs MANAGE, like `job_usage`.
+    let read_only = handle_duplicate(job, rights::READ).map_err(|_| 17)?;
+    check!(18, job_info(read_only) == Err(Error::AccessDenied));
+    check!(18, job_usage(read_only) == Err(Error::AccessDenied));
+    let spawn_only = handle_duplicate(job, rights::SPAWN).map_err(|_| 17)?;
+    check!(19, job_info(spawn_only) == Err(Error::AccessDenied));
+    close(&[read_only, spawn_only]);
+    check!(20, job_info(log) == Err(Error::WrongType));
+    check!(21, job_info_raw(job, KERNEL_PTR) == Error::Fault as i64);
+    check!(21, job_info_raw(job, 0x40_0000) == Error::Fault as i64);
+
+    // Both write 56 bytes, a `JobLimits` image, and leave the 57th byte alone. A usage has no
+    // ceiling and no reserves: those read 0.
+    let mut buf = [FILL; 64];
+    check!(22, job_usage_raw(a, buf.as_mut_ptr() as u64) == 0);
+    check!(23, buf[56..].iter().all(|&b| b == FILL));
+    check!(24, buf[32..56].iter().all(|&b| b == 0));
+    let mut buf = [FILL; 64];
+    check!(25, job_info_raw(a, buf.as_mut_ptr() as u64) == 0);
+    check!(26, buf[56..].iter().all(|&b| b == FILL));
+    let image: &[u8; 56] = buf[..56].try_into().map_err(|_| 27)?;
+    check!(
+        27,
+        JobLimits::from_bytes(image)
+            == JobLimits {
+                kernel_bytes: KERNEL_BYTES,
+                frames: FRAMES,
+                ..given
+            }
+    );
+    close(&[a]);
+    Ok(())
+}
+
+/// Closes a handle `job_create` made by mistake, so a failed check leaves nothing behind.
+fn close_one(h: Handle) {
+    close(&[h]);
+}
+
+/// `Err(n)` unless `job_info` of `h` succeeds and `ok` accepts it.
+fn check_info(h: Handle, n: i64, ok: impl FnOnce(JobLimits) -> bool) -> Result<(), i64> {
+    match job_info(h) {
+        Ok(info) if ok(info) => Ok(()),
+        _ => Err(n),
+    }
+}

@@ -249,6 +249,8 @@ fn limits_to_job_limits() {
             processes: 16,
             threads: 64,
             max_priority: 24,
+            reserve_kernel_bytes: 0,
+            reserve_frames: 0,
         }
     );
     assert_eq!(config.nodes[1].limits.to_job_limits(), JobLimits::UNLIMITED);

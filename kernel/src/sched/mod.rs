@@ -210,15 +210,18 @@
 //!    checks and counts the pin under both). The uses lock is a leaf, otherwise taken alone
 //!    (mapping, unmapping and writing a memory object, releasing a pin); so are the PCI
 //!    configuration lock, the physical-range claims, the I/O port claims, the rejected I/O
-//!    APIC pages and the per-function DMA table.
+//!    APIC pages and the per-function DMA table. The job accounts lock (`object::job`'s
+//!    `ACCOUNTS`) is a leaf taken by every charge and release, from under any lock here: one
+//!    walk of the claims up or down the job chain, at most 33 levels, nothing taken, allocated
+//!    or dropped under it.
 //!
 //! **Interrupt context** takes few of them ([`deferred`]): the tick takes its own core's timer
 //! queue (to look at the root, released at once) and, to kick, its deferred-work thread's
 //! waiter list, a thread's own lock and a run queue (the scheduler's own locks, preempting,
 //! too); a device interrupt takes the irq table (to look its owner up), the I/O APIC's lock (to
 //! mask) and its core's pending list, and kicks the same way; a reschedule IPI takes only the
-//! scheduler's. No observer list, port queue, timer object's lock or any other waiter list is
-//! ever taken in interrupt context, and nothing is torn down there.
+//! scheduler's. No observer list, port queue, timer object's lock, job accounts lock or any
+//! other waiter list is ever taken in interrupt context, and nothing is torn down there.
 //!
 //! Waiter lists and timer queues never nest with a process's list of threads, in either
 //! direction. A process starts its threads ([`start`]) and kills them ([`kill`]) under its
