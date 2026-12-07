@@ -1,3 +1,6 @@
+//! Host tests of the PS/2 decoders: every key of the set 1 table, the `E0`/`E1` sequences,
+//! mouse packets with and without a wheel, resynchronisation, and random bytes.
+
 use super::*;
 use std::vec::Vec;
 

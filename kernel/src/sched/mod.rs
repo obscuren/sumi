@@ -206,7 +206,8 @@
 //! 5. a DMA object's list of pins, then a memory object's uses lock (`object::dma`: pinning
 //!    checks and counts the pin under both). The uses lock is a leaf, otherwise taken alone
 //!    (mapping, unmapping and writing a memory object, releasing a pin); so are the PCI
-//!    configuration lock, the physical-range claims and the per-function DMA table.
+//!    configuration lock, the physical-range claims, the I/O port claims, the rejected I/O
+//!    APIC pages and the per-function DMA table.
 //!
 //! Waiter lists and timer queues never nest with a process's list of threads, in either
 //! direction. A process starts its threads ([`start`]) and kills them ([`kill`]) under its

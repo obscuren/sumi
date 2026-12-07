@@ -140,9 +140,9 @@
 //! list or a port's queue is taken; a DMA object's list of pins comes before a memory object's
 //! uses lock (`dma`, `memory`: a pin is checked and counted under both), and neither is held
 //! while anything else is taken. The uses lock, the PCI configuration lock (`pci`), the
-//! physical-range claims (`memory`) and the per-function DMA table (`dma`) are leaves. A
-//! port's lock also nests a taker's thread lock and
-//! a run queue's (`port`'s "Oldest waiter first"). No handle table or channel owner lock
+//! physical-range claims (`memory`), the I/O port claims (`ioport`), the rejected I/O APIC
+//! pages (`ioapic`) and the per-function DMA table (`dma`) are leaves. A port's lock also
+//! nests a taker's thread lock and a run queue's (`port`'s "Oldest waiter first"). No handle table or channel owner lock
 //! (`channel`'s `OWNER_LOCK`) is held while notifying: a channel write or read defers its
 //! notify past them ([`Notify`]). An object's own state lock (a channel's core, an exit status,
 //! a timer's state) is never held while an observer list, a port's queue or a waiter list is

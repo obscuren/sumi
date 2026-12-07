@@ -1,3 +1,6 @@
+//! Everything that is x86_64-specific: descriptor tables, interrupts and the APICs, cores,
+//! paging support, the FPU, serial, and the platform's ACPI, I/O APIC and PCI access.
+
 pub mod acpi;
 pub mod apic;
 pub mod context;

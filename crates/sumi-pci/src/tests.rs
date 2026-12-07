@@ -1,3 +1,6 @@
+//! Host tests of BAR sizing against a fake configuration space: QEMU's virtio-blk layout, I/O
+//! BARs, absent ones, a 64-bit BAR 5 (no upper half), an access error, and random registers.
+
 use super::*;
 use core::cell::RefCell;
 use std::vec::Vec;

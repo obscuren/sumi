@@ -1,3 +1,6 @@
+//! Host tests of the `/boot` tree: building it from an archive (non-canonical and clashing
+//! paths skipped and reported), the file and directory protocols it answers, and random input.
+
 use super::*;
 use std::format;
 use std::vec::Vec;

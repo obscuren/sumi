@@ -1,3 +1,6 @@
+//! Host tests of the supervisor policy with a fake clock: policies, backoff, the sliding
+//! window, giving up and escalation, and the `Busy` retry's backoff.
+
 use super::*;
 use Action::{Escalate, GiveUp, Start, Stop};
 use ChildState::{Running, Stopped, Waiting};

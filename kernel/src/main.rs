@@ -1,3 +1,8 @@
+//! The Sumi kernel: [`kmain`] brings up the bootstrap core (descriptor tables, memory, time,
+//! interrupts, the I/O APICs from ACPI, the hardware authority, the scheduler), then
+//! [`kmain_thread`] starts the other cores and either runs the kernel tests (feature `ktest`) or
+//! starts init, `mizu`, from the initial ramdisk with the root job and the authorities (design
+//! spec §8.1, §8.2) and waits for it, which never ends.
 #![no_std]
 #![no_main]
 

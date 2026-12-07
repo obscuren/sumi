@@ -1,3 +1,6 @@
+//! Links the kernel with `linker.ld`, and passes on the paths of the user programs a ktest
+//! kernel embeds (set by `cargo xtask`).
+
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     println!("cargo:rustc-link-arg=-T{dir}/linker.ld");

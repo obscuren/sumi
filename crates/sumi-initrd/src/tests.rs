@@ -1,3 +1,6 @@
+//! Host tests of the ustar reader and writer: round trips, every truncation and bad field,
+//! the archive length, and random bytes and mutations that must not panic.
+
 use std::string::String;
 use std::vec::Vec;
 use std::{format, vec};
