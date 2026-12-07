@@ -28,9 +28,16 @@
 //!    order; REL x events summing to 10 and REL y to −5 (QEMU may split a move over several
 //!    packets); BUTTON 1 down then up. Nothing else.
 //! 8. `kbd_busy`: while `input`'s reader of `/dev/kbd0` is open, a second open is `BUSY`.
-//! 9. `driver_restart` (carried item 1: a restart re-creates the interrupts, which may be
-//!    `Busy` for a moment): `Restart { name: "i8042" }` on `/svc/devices`; `List` shows it
-//!    running again (a new pid) with 1 restart within 10 s, and `/dev/kbd0` opens again.
+//! 9. `node_refused` (review fix round 1: a node connection is the supervisor's, asked for
+//!    on `outgoing` only): a `NODE` open of `/dev/kbd0` or `/boot/etc` through the namespace
+//!    is `ACCESS_DENIED` (`ma` does not forward it), and so is one sent straight to a service
+//!    on a connection it accepted: the reader of `/dev/kbd0` (the driver), `/svc/echo` and
+//!    `/boot/etc` (`mizu`).
+//! 10. `driver_restart` (carried item 1: a restart re-creates the interrupts, which may be
+//!     `Busy` for a moment): `Restart { name: "i8042" }` on `/svc/devices`; `List` shows it
+//!     running again (a new pid) with 1 restart within 10 s; `/dev/kbd0` opens again, and
+//!     (fix round 1: the new interrupts deliver) after `selftest  ready for input after
+//!     restart` xtask's `sendkey c` arrives as KEY 0x06 down and up within 30 s.
 //!
 //! Bootstrap: `debug_log`, `ns` (`/boot /svc /dev`), `job` (its own).
 //!
@@ -48,6 +55,7 @@ use core::cell::Cell;
 
 use sumi_abi::MSG_MAX_HANDLES;
 use sumi_proto::devices::{self, List, ListReply, Restart};
+use sumi_proto::dir;
 use sumi_proto::echo::Echo;
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::input::{self, Events, InputEvent};
@@ -92,6 +100,7 @@ const RESTART_NS: u64 = 10 * SECOND;
 const USAGE_A: u16 = 0x04;
 const USAGE_B: u16 = 0x05;
 const USAGE_LEFT_SHIFT: u16 = 0xE1;
+const USAGE_C: u16 = 0x06;
 
 /// What a check needs.
 struct Env {
@@ -655,6 +664,62 @@ fn kbd_busy(env: &Env) -> Result<(), String> {
     }
 }
 
+fn node_refused(env: &Env) -> Result<(), String> {
+    let denied = from_error(Error::AccessDenied);
+    let refused =
+        |conn: Handle, path: &str, what: &str| match ns::open(conn, path, dir::NODE, deadline()) {
+            Err(s) if s == denied => Ok(()),
+            Err(s) => Err(format!("NODE open of {what}: {}, not ACCESS_DENIED", st(s))),
+            Ok((conn, _)) => {
+                close(&[conn]);
+                Err(format!("NODE open of {what} was let in"))
+            }
+        };
+    // Through the namespace: `ma` refuses it for a mount.
+    refused(env.view, "/dev/kbd0", "/dev/kbd0")?;
+    refused(env.view, "/boot/etc", "/boot/etc")?;
+    // Straight to the services, on connections they accepted.
+    for (path, inner) in [
+        ("/dev/kbd0", ""),
+        ("/svc/echo", ""),
+        ("/boot/etc", "services.conf"),
+    ] {
+        let conn = open(env, path)?;
+        let result = refused(conn, inner, &format!("{inner:?} on {path}"));
+        close(&[conn]);
+        result?;
+    }
+    Ok(())
+}
+
+/// Reads `/dev/kbd0` (opened as `kbd`) until xtask's `sendkey c` (KEY 0x06 down, then up) or
+/// `end`.
+fn key_c(env: &Env, kbd: Handle, end: u64) -> Result<(), String> {
+    let port = port_create().map_err(|e| format!("port: {e:?}"))?;
+    let result = (|| {
+        let _ = debug_write(env.log, "ready for input after restart");
+        let mut keys = Vec::new();
+        while keys.len() < 2 {
+            wait_async(kbd, SIG_READABLE | SIG_PEER_CLOSED, port, 1)
+                .map_err(|e| format!("watch: {e:?}"))?;
+            let packet = port_wait(port, end)
+                .map_err(|e| format!("{e:?} waiting for sendkey c: keys {keys:x?}"))?;
+            let mut events = Vec::new();
+            read_events(kbd, &mut events)?;
+            if packet.data[1] & u64::from(SIG_PEER_CLOSED) != 0 && events.is_empty() {
+                return Err("kbd0 closed".to_string());
+            }
+            keys.extend(events.iter().map(|e| (e.kind, e.code, e.value)));
+        }
+        let want = [(input::KEY, USAGE_C, 1), (input::KEY, USAGE_C, 0)];
+        ensure(keys == want, || {
+            format!("unexpected keys after the restart {keys:x?}")
+        })
+    })();
+    close(&[port]);
+    result
+}
+
 fn driver_restart(env: &Env) -> Result<(), String> {
     let conn = open(env, "/svc/devices")?;
     let result = (|| {
@@ -693,12 +758,13 @@ fn driver_restart(env: &Env) -> Result<(), String> {
         })?;
         let (kbd, _) = ns::open_wait(env.view, "/dev/kbd0", 0, deadline_after(RESTART_NS))
             .map_err(|s| format!("open /dev/kbd0 after the restart: {}", st(s)))?;
-        close(&[kbd]);
         let _ = debug_format(
             env.log,
             format_args!("i8042 restarted: pid {} -> {}", before.4, after.4),
         );
-        Ok(())
+        let typed = key_c(env, kbd, deadline_after(INPUT_NS));
+        close(&[kbd]);
+        typed
     })();
     close(&[conn]);
     result
@@ -720,7 +786,7 @@ fn main() -> i64 {
         job,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 9] = [
+    let checks: [(&str, Check); 10] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
         ("echo_call", echo_call),
@@ -729,6 +795,7 @@ fn main() -> i64 {
         ("devices_list", devices_list),
         ("input", input),
         ("kbd_busy", kbd_busy),
+        ("node_refused", node_refused),
         ("driver_restart", driver_restart),
     ];
     let mut failed: Vec<&str> = Vec::new();

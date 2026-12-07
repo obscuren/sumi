@@ -253,7 +253,7 @@ fn normal_boot_check(root: &Path) -> Result<(), String> {
 /// `crashy` (its restart cap) and on `flaky` (the supervisor whose child escalated), in any
 /// order. Once `selftest` reads the input devices, xtask types and moves the mouse through
 /// the QEMU monitor (200 ms apart, `qemu::MONITOR_GAP`), and its `input` check expects
-/// exactly that.
+/// exactly that; once it has restarted `i8042` and reads `/dev/kbd0` again, xtask types `c`.
 const SERVICES_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "ma",
@@ -277,6 +277,12 @@ const SERVICES_BOOT: &[qemu::Step] = &[
     qemu::Step::Monitor("mouse_move 10 -5"),
     qemu::Step::Monitor("mouse_button 1"),
     qemu::Step::Monitor("mouse_button 0"),
+    // After `driver_restart` restarts i8042: its new interrupts deliver.
+    qemu::Step::Expect {
+        tag: "selftest",
+        text: "ready for input after restart",
+    },
+    qemu::Step::Monitor("sendkey c"),
     qemu::Step::Expect {
         tag: "selftest",
         text: "all checks passed",
