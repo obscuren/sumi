@@ -52,8 +52,11 @@ fn check_listed(table: &HandleTable, list: &[Handle]) -> Result<(), Error> {
 /// Everything that can fail is done first, with the caller's table untouched: the arguments
 /// are copied in and checked, the image is copied out of its memory object, and the child is
 /// made with everything charged ([`process::prepare`]). Then, under the caller's table lock,
-/// the process handle goes in and the listed handles come out, and the child starts; nothing
-/// can fail after the handle is in.
+/// the process handle goes in and its value is written to `args.out_process`: the commit
+/// point (see `usercopy`). If that write faults (another thread unmapped the page since the
+/// early check), the handle comes out again under the same lock and the child, which never
+/// ran, is dropped: `Fault`, with nothing changed. Otherwise the listed handles come out and
+/// the child starts; nothing can fail after that.
 pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     let caller = sched::current_process().ok_or(Error::Fault)?;
     let mut image = [0u8; size_of::<SpawnArgs>()];
@@ -100,6 +103,8 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     let name = &mut name[..name_len];
     copy_from_user(name, args.name as u64)?;
     let out = args.out_process as u64;
+    // Early, so a bad pointer costs no child; the write at the commit point copes if the page
+    // goes meanwhile.
     check_user_writable(&caller.space(), out, 4)?;
     let name = core::str::from_utf8(name).map_err(|_| Error::Invalid)?;
     if !names_match(names, nhandles) {
@@ -131,6 +136,16 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
             return Err(e);
         }
     };
+    if let Err(e) = copy_to_user(out, &handle.0.to_ne_bytes()) {
+        // `prepared` holds the process, so this is not its last reference.
+        let removed = table.remove(handle);
+        drop(table);
+        drop(removed);
+        // Never started, the child releases everything it was charged (with interrupts on,
+        // as its teardown needs).
+        drop(prepared);
+        return Err(e);
+    }
     for (slot, &h) in moved.iter_mut().zip(list) {
         *slot = Some(table.remove(h).expect("checked above, under the same lock"));
     }
@@ -140,9 +155,6 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
         wait::wake_waiters_of(object);
     }
     let (pid, _) = prepared.start(moved.into_iter().flatten());
-    // `out` was checked writable above, and only the process's own threads (one, for now)
-    // change this address space (see `usercopy`), so this does not fail.
-    copy_to_user(out, &handle.0.to_ne_bytes())?;
     Ok(pid)
 }
 
@@ -227,9 +239,9 @@ const READ_CHUNK: u64 = 4096;
 /// Order of checks: `h`; the caller's buffer and the target range's bounds (`Fault`); the
 /// target still has its address space (`Invalid`). Then it copies page by page (ruling R21):
 /// each page is checked mapped readable (`Fault`) and copied into a kernel buffer under the
-/// target's address-space lock, which is released before the buffer goes to the caller (whose
-/// own lock `copy_to_user` takes). So the target's lock is held for one page at a time, and no
-/// thread ever holds two address-space locks.
+/// target's address-space lock, which is released before the buffer goes to the caller. So the
+/// target's lock is held for one page at a time, and no thread ever holds two address-space
+/// locks (`copy_to_user` takes none).
 pub(super) fn process_read_memory(h: u64, addr: u64, buf: u64, len: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let caller = sched::current_process().ok_or(Error::BadHandle)?;

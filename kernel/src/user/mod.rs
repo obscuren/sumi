@@ -98,6 +98,21 @@ pub static TEST_PINGPONG_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_PINGPONG_EL
 #[cfg(feature = "ktest")]
 pub static TEST_CHAN_STORM_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_CHAN_STORM_ELF"));
 
+/// Test fixture (`user/testprogs`): hands system calls unmapped and read-only user ranges; exits
+/// with 0 if each was `Fault`, else with the number of the first case that was not.
+#[cfg(feature = "ktest")]
+pub static TEST_COPY_FAULT_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_COPY_FAULT_ELF"));
+
+/// Test fixture (`user/testprogs`): reads channel messages into unmapped memory; exits with 0
+/// if no message or handle was lost, else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_READ_FAULT_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_READ_FAULT_ELF"));
+
+/// Test fixture (`user/testprogs`): spawns with `out_process` unmapped; exits with 0 if the
+/// spawn was `Fault` and started nothing, else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_SPAWN_FAULT_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SPAWN_FAULT_ELF"));
+
 /// What init is started with (ruling R4): its bootstrap handles, and their names (each
 /// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority` and `echo_elf` (a
 /// memory object holding [`ECHO_ELF`], charged to the root job), then `debug_authority` only
@@ -938,6 +953,36 @@ mod tests {
         );
     });
 
+    ktest!(copy_fault_returns_fault, {
+        use crate::arch::x86_64::uaccess;
+        use crate::user::usercopy::PageChecksOff;
+        let job = Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED).unwrap();
+        // Without the early page checks every case reaches its copy, which faults in the
+        // kernel: the fixup must turn each fault into `Fault`, once per case.
+        let checks_off = PageChecksOff::new();
+        let before = uaccess::fixups();
+        let status = run_program(&job, TEST_COPY_FAULT_ELF, "copy_fault");
+        let fixups = uaccess::fixups() - before;
+        drop(checks_off);
+        assert_eq!(status, Exited(0), "number of the first case not `Fault`");
+        assert_eq!(fixups, 4, "faults resumed at a fixup");
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(channel_read_fault_keeps_message, {
+        let job = Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED).unwrap();
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            result = Some(run_program(&job, TEST_READ_FAULT_ELF, "read_fault"));
+        });
+        assert_eq!(
+            result,
+            Some(Exited(0)),
+            "number of the first check that failed; log:\n{log}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
     ktest!(handle_rules_hold, {
         assert_eq!(
             run_program(&Job::root(), TEST_HANDLE_RULES_ELF, "handle_rules"),
@@ -1059,7 +1104,7 @@ mod tests {
         let (id, _, pid) = spawn_code_as(code, &[], identity, initial);
         assert_eq!(sched::join(id), Exited(0), "the channel_write result");
         let mut table = HandleTable::new(&Job::root());
-        let got = b.read(&mut table, 0, 0, |_| Ok(())).expect("a message");
+        let got = b.read(&mut table, 0, 0).expect("a message");
         let stamp = got.info.stamp;
         assert_eq!(
             (stamp.pid, stamp.uid, stamp.gid, stamp.ngroups),
@@ -1069,7 +1114,7 @@ mod tests {
         assert!(stamp.groups[2..].iter().all(|&g| g == 0));
     });
 
-    ktest!(channel_read_waits_out_a_space_holder, {
+    ktest!(channel_read_takes_no_space_lock, {
         // SAFETY: taking the addresses of linker symbols.
         let code = bytes(
             &raw const sumi_user_chan_read,
@@ -1088,20 +1133,21 @@ mod tests {
         let (reader, _) = code_process(&job, code, &[], Identity::ROOT, initial);
         // Hold the reader's address-space lock as a process reading its memory does
         // (`process_read_memory`), and be preempted while holding it, while the reader calls
-        // `channel_read`. Its read must wait for the lock with interrupts on (it sleeps): a
-        // wait with them off would never let this thread run again to release it.
-        let (id, unread) = reader
+        // `channel_read`. The read takes no address-space lock (its copies are fault-tolerant
+        // and take no lock; see `usercopy`), so it completes meanwhile, under the channel and
+        // handle-table locks, with interrupts off for the small writes.
+        let (id, read) = reader
             .with_space(|_| {
                 let id = process::start_thread(&reader, CODE, STACK_TOP).expect("a thread");
                 let start = time::ticks();
-                while time::ticks().saturating_sub(start) < 25 {
+                let readable = || watch.signals().is_some_and(|s| s & SIG_READABLE != 0);
+                while readable() && time::ticks().saturating_sub(start) < 250 {
                     sched::sleep(NAP_NS);
                 }
-                let unread = watch.signals().is_some_and(|s| s & SIG_READABLE != 0);
-                (id, unread)
+                (id, !readable())
             })
             .expect("the reader has its address space");
-        assert!(unread, "the read waited for the address-space lock");
+        assert!(read, "the read waited for the address-space lock");
         assert_eq!(sched::join(id), Exited(0), "the channel_read result");
         assert_eq!(watch.signals(), None, "the reader exited, closing the end");
         drop(peer);

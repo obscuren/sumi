@@ -10,10 +10,11 @@ pub mod smp;
 pub mod syscall;
 pub mod tlb;
 pub mod trap;
+pub mod uaccess;
 
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 
-use x86_64::registers::control::{Cr4, Cr4Flags};
+use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
 
 /// Sets CR4.SMEP (the kernel cannot execute user pages) and CR4.SMAP (the kernel cannot touch
 /// user pages outside `stac`/`clac`) on the running core, for each feature CPUID reports.
@@ -29,10 +30,20 @@ fn enable_smep_smap() -> (bool, bool) {
     let mut flags = Cr4Flags::empty();
     flags.set(Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION, smep);
     flags.set(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION, smap);
-    // SAFETY: the kernel never executes user pages, and touches user memory only in `usercopy`,
+    // SAFETY: the kernel never executes user pages, and touches user memory only in `uaccess`,
     // which brackets the access with `stac`/`clac` when `smap_enabled()`.
     unsafe { Cr4::update(|f| f.insert(flags)) };
     (smep, smap)
+}
+
+/// Sets CR0.WP on the running core, so that a kernel write to a read-only page faults as a
+/// user write would. `uaccess` relies on it: a copy to a read-only user page must fault (and
+/// return `Fault`), never write through. Limine already sets it; this makes it a rule of the
+/// kernel's own. Part of `cpu::init_core`.
+fn enable_write_protect() {
+    // SAFETY: the kernel never writes to its own read-only pages (its code and read-only data),
+    // so faulting on such a write changes nothing for correct code.
+    unsafe { Cr0::update(|f| f.insert(Cr0Flags::WRITE_PROTECT)) };
 }
 
 /// Whether SMAP is on for the running core, i.e. user memory accesses must be wrapped in

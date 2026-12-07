@@ -795,14 +795,12 @@ mod tests {
     fn next_message(id: ThreadId, end: &End) -> Option<alloc::vec::Vec<u8>> {
         let mut t = HandleTable::new(&Job::root());
         let mut got = None;
-        until(id, || {
-            match end.read(&mut t, MSG_MAX_BYTES, 0, |_| Ok(())) {
-                Ok(r) => {
-                    got = Some(r.bytes().to_vec());
-                    true
-                }
-                Err(_) => false,
+        until(id, || match end.read(&mut t, MSG_MAX_BYTES, 0) {
+            Ok(r) => {
+                got = Some(r.bytes().to_vec());
+                true
             }
+            Err(_) => false,
         });
         got
     }
@@ -1106,7 +1104,7 @@ mod tests {
             .unwrap();
         drop(chain);
         let got = y
-            .read(&mut q.handles.lock(), 0, 1, |_| Ok(()))
+            .read(&mut q.handles.lock(), 0, 1)
             .map_err(|(e, _)| e)
             .expect("the end arrives");
         let moved = got.handles()[0];

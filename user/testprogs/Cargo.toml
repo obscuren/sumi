@@ -102,6 +102,24 @@ path = "src/bin/chan_storm.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "copy_fault"
+path = "src/bin/copy_fault.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "read_fault"
+path = "src/bin/read_fault.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "spawn_fault"
+path = "src/bin/spawn_fault.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-rt = { path = "../sumi-rt" }

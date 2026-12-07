@@ -25,6 +25,10 @@ SECTIONS
         __ktest_start = .;
         KEEP(*(.ktest))
         __ktest_end = .;
+        . = ALIGN(8);
+        __uaccess_fixup_start = .;
+        KEEP(*(.uaccess_fixup))
+        __uaccess_fixup_end = .;
     } :rodata
 
     . = ALIGN(4096);

@@ -12,8 +12,12 @@
 //! - **All or nothing.** A write checks every listed handle (it exists, has `TRANSFER`, is not
 //!   the end being written on, is listed once, and would not make an end hold itself; see
 //!   below), the limits, the peer, the queue space and the job charge before anything moves;
-//!   only then do the handles leave the writer's table. A read checks the sizes, the caller's
-//!   buffers and the room in the reader's table before the message leaves the queue.
+//!   only then do the handles leave the writer's table. A read is two steps: it looks at the
+//!   head of the queue ([`End::peek`]: the sizes, and the payload, which the caller copies out
+//!   with no lock held while the message stays queued), then takes the message if it is still
+//!   the head ([`End::take`]): its handles go into the reader's table, the caller reports to
+//!   its memory under the locks, and only then does the message leave the queue. If the table
+//!   has no room or the report fails, the message stays, whole, at the head.
 //! - **Accounting.** A channel (its shared state and both ends) is charged to the creator's
 //!   job; a message (payload, handle slots and list entry) to the writer's job until it is
 //!   read or freed, even if the writer has exited by then.
@@ -123,8 +127,11 @@ fn lock_owners() -> IrqSpinGuard<'static, ()> {
 const CORE_BYTES: u64 = (size_of::<Core>() + 2 * size_of::<usize>()) as u64;
 /// What each end costs: the `End` in its `Arc`.
 pub const END_BYTES: u64 = (size_of::<End>() + 2 * size_of::<usize>()) as u64;
-/// What a message costs besides its payload: its entry in a queue, and per handle a slot.
-const MESSAGE_BYTES: u64 = entry_bytes::<Message>();
+/// What a message costs besides its payload bytes: its entry in a queue, the `Arc` that shares
+/// its payload, and per handle a slot.
+const MESSAGE_BYTES: u64 = entry_bytes::<Message>() + PAYLOAD_BYTES;
+/// The `Vec` of a message's payload in its `Arc`.
+const PAYLOAD_BYTES: u64 = (size_of::<Vec<u8>>() + 2 * size_of::<usize>()) as u64;
 const HANDLE_SLOT_BYTES: u64 = size_of::<(Object, u32)>() as u64;
 
 /// The state both ends of a channel share.
@@ -173,7 +180,10 @@ impl fmt::Debug for End {
 /// A message: built and charged by the writer's side, then queued by [`End::write`].
 pub struct Message {
     stamp: Stamp,
-    bytes: Vec<u8>,
+    /// The payload. Shared, and never changed, once the message is queued: a reader copies it
+    /// out with no lock held while the message is still queued ([`End::peek`]), and knows the
+    /// message by it ([`End::take`]).
+    bytes: Arc<Vec<u8>>,
     /// The handles it carries; room for `room` was charged and allocated.
     handles: Vec<(Object, u32)>,
     room: usize,
@@ -209,7 +219,8 @@ impl Message {
             .map_err(|_| Error::NoMemory)?;
         Ok(Message {
             stamp,
-            bytes,
+            // A small allocation, charged above (`PAYLOAD_BYTES`), as other kernel objects are.
+            bytes: Arc::new(bytes),
             handles,
             room: nhandles,
             _charge: charge,
@@ -218,7 +229,8 @@ impl Message {
 
     /// The payload, to fill in before writing.
     pub fn bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.bytes
+        Arc::get_mut(&mut self.bytes)
+            .expect("channel: a message's payload is shared only once queued")
     }
 
     /// Whether it carries a channel end.
@@ -237,8 +249,24 @@ impl Message {
     }
 }
 
-/// A message taken by [`End::read`]. Its handles are already in the reader's table; its bytes
-/// stay charged to the writer's job until this is dropped.
+/// The message at the head of an end's inbound queue, as [`End::peek`] found it: its payload,
+/// which stays readable with no lock held (it never changes), and by which [`End::take`] knows
+/// the message.
+pub struct Peeked {
+    bytes: Arc<Vec<u8>>,
+}
+
+impl Peeked {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// A message taken by [`End::take`] (or [`End::read`]). Its handles are already in the
+/// reader's table; its bytes stay charged to the writer's job until this is dropped, which the
+/// reader does once it holds no lock. A system call reports the message through `take`'s
+/// `report`; kernel readers (in tests) look at it here.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))]
 pub struct Received {
     pub info: MsgInfo,
     message: Message,
@@ -246,6 +274,7 @@ pub struct Received {
     handles: [Handle; SPAWN_MAX_HANDLES],
 }
 
+#[cfg(feature = "ktest")]
 impl Received {
     pub fn bytes(&self) -> &[u8] {
         &self.message.bytes
@@ -395,21 +424,55 @@ impl End {
         Ok(())
     }
 
-    /// Takes the oldest message queued for this end, putting its handles into `table` (the
-    /// reader's, locked by the caller). All or nothing: on any error the message stays queued
-    /// and `table` is as it was.
+    /// Looks at the oldest message queued for this end, without taking it: the first step of a
+    /// read, which copies the payload out with no lock held before anything changes (see
+    /// [`End::take`]). Takes only the channel's lock.
     ///
     /// Errors: `ShouldWait` if nothing is queued and the peer is open, `PeerClosed` if it is
     /// closed; `Invalid`, with the message's info, if it has more than `buf_len` bytes or
-    /// `handles_cap` handles; then whatever `check` returns for the info (the caller checks
-    /// its buffers there); `NoMemory` if `table` cannot take the handles.
-    pub fn read(
+    /// `handles_cap` handles.
+    pub fn peek(
         &self,
-        table: &mut HandleTable,
         buf_len: usize,
         handles_cap: usize,
-        check: impl FnOnce(&MsgInfo) -> Result<(), Error>,
-    ) -> Result<Received, (Error, Option<MsgInfo>)> {
+    ) -> Result<Peeked, (Error, Option<MsgInfo>)> {
+        let state = self.core.state.lock();
+        let Some(message) = state.queues[self.side].front() else {
+            let empty = if state.open[self.peer()] {
+                Error::ShouldWait
+            } else {
+                Error::PeerClosed
+            };
+            return Err((empty, None));
+        };
+        let info = message.info();
+        if message.bytes.len() > buf_len || message.handles.len() > handles_cap {
+            return Err((Error::Invalid, Some(info)));
+        }
+        Ok(Peeked {
+            bytes: message.bytes.clone(),
+        })
+    }
+
+    /// Takes the message `peeked` found, if it is still the oldest queued for this end: puts
+    /// its handles into `table` (the reader's, locked by the caller), then calls `report` with
+    /// its info and the new handles, and only if that succeeds takes it off the queue. This is
+    /// the commit point of a read: `report` writes the small results to the reader's memory
+    /// under these locks (`channel_read`). All or nothing: if a handle does not fit (`NoMemory`)
+    /// or `report` fails (its error), the handles come out of `table` again and the message
+    /// stays at the head of its queue, holding its handles all along (the table only ever got
+    /// clones), so nobody, not even a waiter, sees it gone meanwhile. `table` keeps any room it
+    /// grew to (a table never shrinks; see `handle`).
+    ///
+    /// `Ok(None)` if `peeked` is no longer at the head: another thread of the reader's process
+    /// took it meanwhile (only a read takes a message off the queue, and `peeked` keeps its
+    /// payload, by which the message is known, alive). The caller peeks again.
+    pub fn take(
+        &self,
+        table: &mut HandleTable,
+        peeked: &Peeked,
+        report: impl FnOnce(&MsgInfo, &[Handle]) -> Result<(), Error>,
+    ) -> Result<Option<Received>, Error> {
         // [`OWNER_LOCK`] only if the message at the head carries channel ends. It comes before
         // core locks, so: look; if it is needed, let go, take it and look again (the head may
         // have changed meanwhile). At most twice round.
@@ -425,34 +488,37 @@ impl End {
             drop(state);
             owners = Some(lock_owners());
         };
-        let peer = self.peer();
         let Some(message) = state.queues[self.side].front() else {
-            let empty = if state.open[peer] {
-                Error::ShouldWait
-            } else {
-                Error::PeerClosed
-            };
-            return Err((empty, None));
+            return Ok(None);
         };
-        let info = message.info();
-        if message.bytes.len() > buf_len || message.handles.len() > handles_cap {
-            return Err((Error::Invalid, Some(info)));
+        if !Arc::ptr_eq(&message.bytes, &peeked.bytes) {
+            return Ok(None);
         }
-        check(&info).map_err(|e| (e, None))?;
+        // The message `peek` checked the sizes of.
+        let info = message.info();
+        let n = message.handles.len();
         let mut handles = [Handle(0); SPAWN_MAX_HANDLES];
+        // Takes back what went in. These are clones of objects the message still holds, so
+        // dropping them tears nothing down.
+        let take_back = |table: &mut HandleTable, inserted: &[Handle]| {
+            for &h in inserted {
+                let _ = table.remove(h);
+            }
+        };
         for (i, (object, rights)) in message.handles.iter().enumerate() {
             match table.insert(object.clone(), *rights) {
                 Ok(h) => handles[i] = h,
                 Err(e) => {
-                    // Take back what went in. These are clones of objects the message still
-                    // holds, so dropping them tears nothing down.
-                    for &h in &handles[..i] {
-                        let _ = table.remove(h);
-                    }
-                    return Err((e, None));
+                    take_back(table, &handles[..i]);
+                    return Err(e);
                 }
             }
         }
+        if let Err(e) = report(&info, &handles[..n]) {
+            take_back(table, &handles[..n]);
+            return Err(e);
+        }
+        let peer = self.peer();
         let was_full = state.queues[self.side].len() >= CHANNEL_QUEUE_MAX;
         let mut message = state.queues[self.side]
             .pop_front()
@@ -471,11 +537,34 @@ impl End {
             }
         }
         drop(owners);
-        Ok(Received {
+        Ok(Some(Received {
             info,
             message,
             handles,
-        })
+        }))
+    }
+
+    /// Takes the oldest message queued for this end, putting its handles into `table` (the
+    /// reader's, locked by the caller): [`End::peek`], then [`End::take`] with nothing to
+    /// report, for readers in the kernel (ktest builds; system calls read in steps, see
+    /// `channel_read`). All or nothing, with the errors of both.
+    #[cfg(feature = "ktest")]
+    pub fn read(
+        &self,
+        table: &mut HandleTable,
+        buf_len: usize,
+        handles_cap: usize,
+    ) -> Result<Received, (Error, Option<MsgInfo>)> {
+        // Round again only if another thread took the message peeked at: each round is a
+        // message read.
+        loop {
+            let peeked = self.peek(buf_len, handles_cap)?;
+            match self.take(table, &peeked, |_, _| Ok(())) {
+                Ok(Some(received)) => return Ok(received),
+                Ok(None) => continue,
+                Err(e) => return Err((e, None)),
+            }
+        }
     }
 
     /// Marks this end closed and takes its inbound queue: once it is closed, nobody can read
@@ -539,7 +628,7 @@ impl Bootstrap {
             return Err(Error::Invalid);
         }
         let mut message = Message::alloc(job, stamp, names.len(), nhandles)?;
-        message.bytes.copy_from_slice(names);
+        message.bytes_mut().copy_from_slice(names);
         let (reader, writer) = create(job)?;
         let mut entry = LinkedList::new();
         entry.push_back(message);
@@ -753,7 +842,7 @@ mod tests {
     }
 
     fn read_all(end: &End, t: &mut HandleTable) -> Result<Received, Error> {
-        end.read(t, MSG_MAX_BYTES, MSG_MAX_HANDLES, |_| Ok(()))
+        end.read(t, MSG_MAX_BYTES, MSG_MAX_HANDLES)
             .map_err(|(e, _)| e)
     }
 
@@ -997,22 +1086,20 @@ mod tests {
         let (ha, hb) = channel(&job, &mut t);
         let (a, b) = (end(&t, ha), end(&t, hb));
         let log = t.insert(Object::DebugLog, LOG).unwrap();
-        a.write(message(&job, b"0123456789", 1), &mut t, &[log])
+        let (hc, hd) = channel(&job, &mut t);
+        a.write(message(&job, b"0123456789", 2), &mut t, &[log, hc])
             .unwrap();
         // Too small: Invalid with the sizes; the message stays.
-        let Err((Error::Invalid, Some(info))) = b.read(&mut t, 9, 1, |_| Ok(())) else {
+        let Err((Error::Invalid, Some(info))) = b.peek(9, 2) else {
             panic!("a 9-byte buffer took a 10-byte message");
         };
-        assert_eq!((info.bytes, info.handles, info.stamp), (10, 1, stamp()));
-        let Err((Error::Invalid, Some(_))) = b.read(&mut t, 10, 0, |_| Ok(())) else {
-            panic!("no handle room took a handle");
+        assert_eq!((info.bytes, info.handles, info.stamp), (10, 2, stamp()));
+        let Err((Error::Invalid, Some(_))) = b.peek(10, 1) else {
+            panic!("room for one handle took two");
         };
-        // The caller's check of its buffers fails: its error, and the message stays.
-        let Err((Error::Fault, None)) = b.read(&mut t, 10, 1, |_| Err(Error::Fault)) else {
-            panic!("the check was ignored");
-        };
-        // The reader's table cannot take the handle: NoMemory, nothing inserted, and it
-        // stays.
+        let peeked = b.peek(10, 2).unwrap_or_else(|_| panic!("the message fits"));
+        assert_eq!(peeked.bytes(), b"0123456789");
+        // A table with no room at all (made before the usage is taken: a job is charged too).
         let tight = Job::new_child(
             &job,
             JobLimits {
@@ -1022,14 +1109,45 @@ mod tests {
         )
         .unwrap();
         let mut full = HandleTable::new(&tight);
-        let Err((Error::NoMemory, None)) = b.read(&mut full, 10, 1, |_| Ok(())) else {
-            panic!("a table with no room took a handle");
-        };
+        // The report fails (the reader's memory faulted): its error; the handles that went in
+        // come out again, the message stays first, still readable, and nothing changed in the
+        // job's usage.
+        let usage = job.usage();
+        let mut seen = [Handle(0); 2];
+        let failed = b.take(&mut t, &peeked, |info, handles| {
+            assert_eq!((info.bytes, info.handles), (10, 2));
+            seen.copy_from_slice(handles);
+            Err(Error::Fault)
+        });
+        assert_eq!(failed.err(), Some(Error::Fault));
+        for h in seen {
+            assert_eq!(
+                t.get(h, 0).err(),
+                Some(Error::BadHandle),
+                "{h:?} was taken back"
+            );
+        }
+        assert_eq!(b.signals() & SIG_READABLE, SIG_READABLE);
+        assert_eq!(job.usage(), usage);
+        // The reader's table cannot take the handles: NoMemory, nothing inserted, and it
+        // stays.
+        let no_room = b.take(&mut full, &peeked, |_, _| panic!("nothing to report"));
+        assert_eq!(no_room.err(), Some(Error::NoMemory));
+        assert_eq!(job.usage(), usage);
         drop(full);
+        // Taken by someone else meanwhile: `None`, and nothing changes.
         let got = read_all(&b, &mut t).unwrap();
         assert_eq!(got.bytes(), b"0123456789");
         assert!(t.get(got.handles()[0], rights::WRITE).is_ok());
-        let Err((Error::ShouldWait, None)) = b.read(&mut t, 10, 1, |_| Ok(())) else {
+        let usage = job.usage();
+        let stale = b.take(&mut t, &peeked, |_, _| panic!("nothing to report"));
+        assert!(matches!(stale, Ok(None)));
+        assert_eq!(job.usage(), usage);
+        // The end that travelled works where it landed.
+        let c = end(&t, got.handles()[1]);
+        c.write(message(&job, b"hi", 0), &mut t, &[]).unwrap();
+        assert_eq!(read_all(&end(&t, hd), &mut t).unwrap().bytes(), b"hi");
+        let Err((Error::ShouldWait, None)) = b.peek(10, 1) else {
             panic!("read from an empty queue");
         };
     });

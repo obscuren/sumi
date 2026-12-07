@@ -51,8 +51,9 @@ pub(super) fn vmo_create(size: u64) -> Result<u64, Error> {
 /// `h` at `offset`. Returns 0.
 ///
 /// Order of checks: `h` (`BadHandle`, `WrongType`, `AccessDenied` without `WRITE`); the range
-/// in the object (`Invalid`); the user range (`Fault`). Nothing is written unless all pass, and
-/// then all of it is (the user range cannot be unmapped meanwhile; see `usercopy`).
+/// in the object (`Invalid`); the user range (`Fault`). Nothing is written unless all pass. If
+/// another thread unmaps the user range meanwhile, the copy stops there with `Fault`, and the
+/// object keeps what was written before it.
 pub(super) fn vmo_write(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;

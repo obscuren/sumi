@@ -59,7 +59,8 @@ pub const SYS_CHANNEL_WRITE: u64 = 7;
 /// `Invalid` if `buf_len` or `handles_cap` is too small (`info_out` still receives the sizes
 /// and the message stays queued); `Fault` if a range is not writable user memory, `NoMemory`
 /// if the caller's handle table cannot take the handles. On any error the message stays
-/// queued.
+/// queued, with its handles. After a `Fault`, part of `buf` or `handles_out` may have been
+/// written; a handle value written then names nothing.
 pub const SYS_CHANNEL_READ: u64 = 8;
 /// `wait_one(h, signals, deadline_ns)`: blocks until the object of `h`, which needs
 /// [`rights::WAIT`], asserts any of `signals` (`SIG_*` bits), then returns the signals it
@@ -177,7 +178,9 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// caller's job has no room for a copy of the image, `NoMemory` if the job has no room for
 /// another process, `Invalid` if the image is not a valid executable, `NoMemory` if the job has
 /// no room for the rest of the child, `Invalid` if the job (or a job above it) has been killed
-/// ([`SYS_JOB_KILL`]), and `NoMemory` if the caller's handle table is full.
+/// ([`SYS_JOB_KILL`]), `NoMemory` if the caller's handle table is full, and `Fault` if
+/// `out_process` stopped being writable since it was checked (another thread unmapped it).
+/// On any error no process starts.
 pub const SYS_SPAWN: u64 = 19;
 /// `process_status(h, out: *mut ProcessStatus)`: writes how the process `h` stands to `out`
 /// (a zero-padded image of [`ProcessStatus`]); returns 0. `h` needs [`rights::WAIT`]. Errors:

@@ -122,6 +122,24 @@ const PROGRAMS: &[Program] = &[
         env: "SUMI_TEST_CHAN_STORM_ELF",
         test_only: true,
     },
+    Program {
+        package: "testprogs",
+        bin: "copy_fault",
+        env: "SUMI_TEST_COPY_FAULT_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "read_fault",
+        env: "SUMI_TEST_READ_FAULT_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "spawn_fault",
+        env: "SUMI_TEST_SPAWN_FAULT_ELF",
+        test_only: true,
+    },
 ];
 
 /// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into

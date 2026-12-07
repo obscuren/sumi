@@ -67,9 +67,10 @@ pub struct Process {
     pub identity: Identity,
     /// The address space; `None` once the process has ended (see [`Process::space`]).
     ///
-    /// Changed only by the process's own threads, in `vmo_map` and `vmo_unmap` (one thread
-    /// until `thread_create` exists, so for now a system call that checks a user range and
-    /// then copies to or from it cannot race with an unmap; see `usercopy`).
+    /// Changed only by the process's own threads, in `vmo_map` and `vmo_unmap`. A system call
+    /// that copies to or from user memory does not hold it: the copy is fault-tolerant, so an
+    /// unmap by another thread of the process at the same time makes it return `Fault`, never
+    /// crash (see `uaccess` and the commit-point rule in `usercopy`).
     ///
     /// Other processes take it too, on any core, to read this one's memory
     /// ([`Process::with_space`], for `process_read_memory`): one page at a time into a kernel
@@ -91,9 +92,10 @@ pub struct Process {
     /// **An address-space lock is never taken with interrupts off.** A waiter blocks, and a
     /// holder may block, neither of which is allowed with interrupts off. Interrupts are off
     /// under every [`IrqSpinLock`] (the handle table, a channel's lock, the channel owner
-    /// lock, a job's), so it is never taken under one: system calls check user ranges before
-    /// they take the handle table, or drop it to check (`channel_read`). [`Process::space`]
-    /// and [`Process::with_space`] assert it. The reverse is fine: an [`IrqSpinLock`] may be
+    /// lock, a job's), so it is never taken under one: system calls check user ranges early,
+    /// before they take the handle table, and the copies themselves (`usercopy`) take no lock
+    /// at all, so they may run under one. [`Process::space`] and [`Process::with_space`]
+    /// assert it. The reverse is fine: an [`IrqSpinLock`] may be
     /// taken while this lock is held (a mapping charges the job, for one). This is the one
     /// statement of the rule; the other places that rely on it point here.
     space: Mutex<Option<AddressSpace>>,
@@ -578,7 +580,8 @@ mod tests {
     use crate::time;
     use crate::user::{
         TEST_BLOCKER_ELF, TEST_CHAN_STORM_ELF, TEST_EXIT_ZERO_ELF, TEST_HANDLE_RULES_ELF,
-        TEST_HOARDER_ELF, TEST_PINGPONG_ELF, TEST_SPAWN_RULES_ELF, TEST_SPAWNER_ELF, TEST_SPIN_ELF,
+        TEST_HOARDER_ELF, TEST_PINGPONG_ELF, TEST_SPAWN_FAULT_ELF, TEST_SPAWN_RULES_ELF,
+        TEST_SPAWNER_ELF, TEST_SPIN_ELF,
     };
 
     const KILLED: ExitStatus = Killed {
@@ -741,6 +744,50 @@ mod tests {
         assert_eq!(parent.usage(), JobLimits::default());
     });
 
+    ktest!(spawn_fault_starts_nothing, {
+        use crate::user::usercopy::PageChecksOff;
+        let parent = child_job(JobLimits::UNLIMITED);
+        let job = child_job(JobLimits::UNLIMITED);
+        let mut status = None;
+        // Without the early check of `out_process`, the spawn faults only when it writes the
+        // child's handle, under the table lock, before the child starts.
+        let checks_off = PageChecksOff::new();
+        let log = klog::capture(|| {
+            let handles = vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::Job(job.clone()), JOB_RIGHTS),
+                // A child that ran would spin until killed, so it would still be listed.
+                (elf_object(&parent, TEST_SPIN_ELF), VMO_RIGHTS),
+            ];
+            let (_, faulter) = spawn(
+                &parent,
+                TEST_SPAWN_FAULT_ELF,
+                "spawn_fault",
+                Identity::ROOT,
+                handles,
+                b"debug_log\0job\0elf\0",
+            )
+            .expect("spawn_fault loads");
+            status = Some(faulter.wait_exit());
+        });
+        drop(checks_off);
+        let started = job.pids();
+        // Tidy up after a failure (a child that started runs until killed).
+        job.kill();
+        assert!(started.is_empty(), "the child started: {started:?}");
+        assert_eq!(
+            status,
+            Some(Exited(0)),
+            "number of the first check that failed; log:\n{log}"
+        );
+        assert!(
+            log.contains("spawn_fault listed handle stayed"),
+            "log:\n{log}"
+        );
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(parent.usage(), JobLimits::default());
+    });
+
     ktest!(kill_by_handle, {
         let job = child_job(JobLimits::UNLIMITED);
         let (pid, spinner) =
@@ -822,7 +869,7 @@ mod tests {
     fn read_one(end: &End) -> Vec<u8> {
         let mut table = HandleTable::new(&Job::root());
         let received = end
-            .read(&mut table, 64, 0, |_| Ok(()))
+            .read(&mut table, 64, 0)
             .map_err(|(e, _)| e)
             .expect("a message");
         received.bytes().to_vec()

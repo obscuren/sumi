@@ -2,7 +2,7 @@
 
 use alloc::sync::Arc;
 
-use sumi_abi::{Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, SPAWN_MAX_HANDLES, rights};
+use sumi_abi::{Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, SPAWN_MAX_HANDLES, rights};
 
 use super::{handle_arg, lookup};
 use crate::object::Object;
@@ -23,38 +23,41 @@ fn channel_end(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<End>
 /// `channel_create(out)`: creates a channel charged to the caller's job, puts both ends in its
 /// table and writes their handles to `out` (two `u32`s). Returns 0. All or nothing: on error
 /// no handle is left in the table and nothing stays charged.
+///
+/// `out` is checked first, so a bad pointer costs no channel; the handle values are written
+/// under the table lock that put them in (the commit-point rule, see `usercopy`), so if
+/// another thread unmapped `out` meanwhile, they come out again under the same lock before
+/// any other thread of the process can use them.
 pub(super) fn channel_create(out: u64) -> Result<u64, Error> {
     let process = sched::current_process().ok_or(Error::Fault)?;
-    let mut values = [0u8; 8];
-    check_user_writable(&process.space(), out, values.len() as u64)?;
+    check_user_writable(&process.space(), out, 8)?;
     let (a, b) = channel::create(&process.job)?;
     let mut table = process.handles.lock();
-    // The table gets clones, so if an insert fails, dropping what it held tears nothing
-    // down under the lock; `a` and `b` are dropped after it.
-    let pair = table
+    // The table gets clones, so whatever it drops tears nothing down under the lock; `a` and
+    // `b` are dropped after it.
+    let mut removed = [None, None];
+    let result = table
         .insert(Object::Channel(a.clone()), END_RIGHTS)
         .and_then(
             |ha| match table.insert(Object::Channel(b.clone()), END_RIGHTS) {
                 Ok(hb) => Ok((ha, hb)),
                 Err(e) => {
-                    let _ = table.remove(ha);
+                    removed[0] = table.remove(ha).ok();
                     Err(e)
                 }
             },
-        );
+        )
+        .and_then(|(ha, hb)| {
+            let mut values = [0u8; 8];
+            values[..4].copy_from_slice(&ha.0.to_ne_bytes());
+            values[4..].copy_from_slice(&hb.0.to_ne_bytes());
+            copy_to_user(out, &values).inspect_err(|_| {
+                removed = [table.remove(ha).ok(), table.remove(hb).ok()];
+            })
+        });
     drop(table);
-    let (ha, hb) = pair?;
-    values[..4].copy_from_slice(&ha.0.to_ne_bytes());
-    values[4..].copy_from_slice(&hb.0.to_ne_bytes());
-    if let Err(e) = copy_to_user(out, &values) {
-        // Checked above, so not expected; undo rather than leave handles the caller never saw.
-        let mut table = process.handles.lock();
-        let removed = [table.remove(ha), table.remove(hb)];
-        drop(table);
-        drop(removed);
-        return Err(e);
-    }
-    Ok(0)
+    drop(removed);
+    result.map(|()| 0)
 }
 
 /// `channel_write(h, bytes, len, handles, nhandles)`: sends a message through the channel end
@@ -113,76 +116,69 @@ pub(super) fn channel_write(
 }
 
 /// `channel_read(h, buf, buf_len, handles_out, handles_cap, info_out)`: takes the oldest
-/// message queued for the channel end `h` (see [`End::read`]). Returns 0.
+/// message queued for the channel end `h` (see [`End::peek`] and [`End::take`]). Returns 0.
 ///
-/// The ranges the message will be copied to are checked (`Fault`) before it leaves the queue,
-/// so the copies after cannot fail (only the process's own threads unmap, and it has one; see
-/// `usercopy`).
+/// Follows the commit-point rule (see `usercopy`), so a fault on any of the three ranges,
+/// even one another thread unmaps meanwhile, loses nothing:
+/// 1. Under the handle-table and channel locks, it looks at the head message and keeps its
+///    payload (which never changes), then lets go.
+/// 2. With no lock held, it copies the payload to `buf`. A fault returns `Fault` with nothing
+///    changed (part of `buf` may have been written).
+/// 3. Under the locks again, if the head is still that message, its handles go into the table
+///    and their values and the [`MsgInfo`] are written to `handles_out` and `info_out` (a few
+///    hundred bytes at most, so with interrupts off), and only then does the message leave the
+///    queue. If that write faults, the handles come out of the table again (a value written
+///    names nothing) and the message stays at the head: `Fault`. If another thread of the
+///    process read the message meanwhile, it starts again at 1, so each round is a message
+///    read.
+///
 /// `info_out` receives a zero-padded image of the [`MsgInfo`], also when the result is
 /// `Invalid` for a buffer that is too small.
 ///
-/// The ranges are checked with no lock held: an address-space lock is never taken with
-/// interrupts off (see the `space` field of `Process`), and the handle-table and channel
-/// locks turn them off. So the read is tried with what has been checked so far; if the
-/// message at the head needs more, the locks are dropped, its ranges are checked, and the read
-/// is tried again. The message stays queued meanwhile. Checked sizes only grow, up to the most
-/// a message can carry, so the retries end.
+/// [`MsgInfo`]: sumi_abi::MsgInfo
 pub(super) fn channel_read(args: [u64; 6]) -> Result<u64, Error> {
     let [h, buf, buf_len, handles_out, handles_cap, info_out] = args;
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
-    // The sizes (bytes, handles) whose ranges, and `info_out`, are known to be writable.
-    let mut checked: Option<(u32, u32)> = None;
-    let result = loop {
-        let mut unchecked = None;
+    loop {
+        let peeked = {
+            let table = process.handles.lock();
+            let end = channel_end(&table, h, rights::READ)?;
+            let peeked = end.peek(buf_len as usize, handles_cap as usize);
+            drop(table);
+            drop(end);
+            peeked
+        };
+        let peeked = match peeked {
+            Ok(peeked) => peeked,
+            Err((e, Some(info))) => {
+                copy_to_user(info_out, &info.to_bytes())?;
+                return Err(e);
+            }
+            Err((e, None)) => return Err(e),
+        };
+        copy_to_user(buf, peeked.bytes())?;
         let mut table = process.handles.lock();
         let end = channel_end(&table, h, rights::READ)?;
-        let result = end.read(&mut table, buf_len as usize, handles_cap as usize, |info| {
-            match checked {
-                Some((bytes, handles)) if info.bytes <= bytes && info.handles <= handles => Ok(()),
-                _ => {
-                    // Not an answer: the read is tried again once the ranges are checked.
-                    unchecked = Some((info.bytes, info.handles));
-                    Err(Error::Fault)
-                }
+        let taken = end.take(&mut table, &peeked, |info, handles| {
+            // A bootstrap message may carry up to `SPAWN_MAX_HANDLES`.
+            let mut raw = [0u8; 4 * SPAWN_MAX_HANDLES];
+            for (dst, h) in raw.as_chunks_mut::<4>().0.iter_mut().zip(handles) {
+                *dst = h.0.to_ne_bytes();
             }
+            copy_to_user(handles_out, &raw[..4 * handles.len()])?;
+            copy_to_user(info_out, &info.to_bytes())
         });
         drop(table);
         drop(end);
-        let Some((bytes, handles)) = unchecked else {
-            break result;
-        };
-        // No lock held: interrupts are on.
-        let space = process.space();
-        check_user_writable(&space, buf, u64::from(bytes))?;
-        check_user_writable(&space, handles_out, 4 * u64::from(handles))?;
-        check_user_writable(&space, info_out, size_of::<MsgInfo>() as u64)?;
-        drop(space);
-        let (old_bytes, old_handles) = checked.unwrap_or((0, 0));
-        checked = Some((bytes.max(old_bytes), handles.max(old_handles)));
-    };
-    match result {
-        Ok(received) => {
-            // A bootstrap message may carry up to `SPAWN_MAX_HANDLES`.
-            let mut raw = [0u8; 4 * SPAWN_MAX_HANDLES];
-            for (dst, h) in raw
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(received.handles())
-            {
-                *dst = h.0.to_ne_bytes();
-            }
-            copy_to_user(buf, received.bytes())?;
-            copy_to_user(handles_out, &raw[..4 * received.handles().len()])?;
-            copy_to_user(info_out, &received.info.to_bytes())?;
+        match taken {
             // Dropping `received` releases the message's charge: it has been read.
-            Ok(0)
+            Ok(Some(received)) => {
+                drop(received);
+                return Ok(0);
+            }
+            Ok(None) => continue,
+            Err(e) => return Err(e),
         }
-        Err((e, Some(info))) => {
-            copy_to_user(info_out, &info.to_bytes())?;
-            Err(e)
-        }
-        Err((e, None)) => Err(e),
     }
 }

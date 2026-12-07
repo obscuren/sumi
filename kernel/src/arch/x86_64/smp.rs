@@ -830,7 +830,7 @@ mod tests {
         };
         let receive = |at: &Arc<channel::End>, table: &mut HandleTable| {
             let got = at
-                .read(table, MSG_MAX_BYTES, MSG_MAX_HANDLES, |_| Ok(()))
+                .read(table, MSG_MAX_BYTES, MSG_MAX_HANDLES)
                 .map_err(|(e, _)| e)
                 .expect("a message is queued");
             alloc::vec::Vec::from(got.bytes())

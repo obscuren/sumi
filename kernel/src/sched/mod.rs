@@ -541,6 +541,12 @@ pub fn current_process() -> Option<Arc<Process>> {
     me().process.clone()
 }
 
+/// Whether the running thread is a user thread (it has a process). Takes no lock and touches
+/// no reference count, so it is fine under spinning locks.
+pub fn current_is_user() -> bool {
+    me().process.is_some()
+}
+
 /// Thread `id`, unless it has been reaped.
 pub fn lookup(id: ThreadId) -> Option<Arc<Thread>> {
     let weak = THREADS.lock().get(&id).cloned();
