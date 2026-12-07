@@ -13,6 +13,7 @@ test = false
 bench = false
 
 [dependencies]
+sumi-input = { path = "../../crates/sumi-input" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-ps2 = { path = "../../crates/sumi-ps2" }
 sumi-rt = { path = "../sumi-rt" }

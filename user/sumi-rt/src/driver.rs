@@ -13,15 +13,15 @@
 //! servicing means an interrupt that arrives meanwhile raises the signal again, and the
 //! re-armed observation posts at once: nothing is lost.
 
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use sumi_abi::MSG_MAX_HANDLES;
+use sumi_input::{Dropping, Nodes};
 use sumi_proto::device::DeviceInfo;
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::input::{Events, InputEvent, MAX_EVENTS};
-use sumi_proto::{BUSY, NOT_FOUND, Status, UNAVAILABLE, UNSUPPORTED, dir, kind};
+use sumi_proto::{Status, UNSUPPORTED};
 
 use crate::serve::{Handler, OpenRequest, Reply, Server};
 use crate::{
@@ -278,67 +278,21 @@ pub fn raise_priority() -> Result<u64, Error> {
     result
 }
 
-/// The most events an [`InputServer`] holds for one node between flushes; more are dropped.
-const PENDING_MAX: usize = 1024;
-
-/// One input node an [`InputServer`] serves.
-struct Node {
-    name: &'static str,
-    /// Its one reader's connection key, if a reader is connected.
-    reader: Option<u64>,
-    /// Events pushed since the last flush.
-    pending: Vec<InputEvent>,
-    /// Whether events are being dropped (logged once per burst).
-    dropping: bool,
-}
-
-/// What a connection the server accepted is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Conn {
-    /// A node connection (opened with `NODE`; what the device manager binds at the node's
-    /// path): opens on it with an empty path make readers of node `usize`.
-    Node(usize),
-    /// The reader of node `usize`.
-    Reader(usize),
-}
-
-/// The [`Handler`] part of an [`InputServer`].
+/// The [`Handler`] part of an [`InputServer`]: [`Nodes`] decides.
 struct Input {
-    nodes: Vec<Node>,
-    conns: BTreeMap<u64, Conn>,
+    nodes: Nodes,
     log: Handle,
+}
+
+impl Input {
+    fn log(&self, name: &str, why: Dropping) {
+        let _ = debug_format(self.log, format_args!("{name}: {why}"));
+    }
 }
 
 impl Handler for Input {
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
-        let node = match open.from {
-            // On `outgoing` (the device manager publishing): by name.
-            None => self
-                .nodes
-                .iter()
-                .position(|n| n.name == open.path)
-                .ok_or(NOT_FOUND)?,
-            Some(conn) => match self.conns.get(&conn) {
-                Some(&Conn::Node(i)) if open.path.is_empty() => i,
-                Some(Conn::Node(_)) => return Err(NOT_FOUND),
-                Some(Conn::Reader(_)) => return Err(UNSUPPORTED),
-                None => return Err(UNAVAILABLE),
-            },
-        };
-        if open.flags & dir::NODE != 0 {
-            self.conns.insert(open.conn, Conn::Node(node));
-            return Ok(kind::SERVICE);
-        }
-        // One reader at a time (spec §13.3): keystrokes include passwords.
-        let n = &mut self.nodes[node];
-        if n.reader.is_some() {
-            return Err(BUSY);
-        }
-        n.reader = Some(open.conn);
-        n.pending.clear();
-        n.dropping = false;
-        self.conns.insert(open.conn, Conn::Reader(node));
-        Ok(kind::SERVICE)
+        self.nodes.open(open.from, open.conn, open.path, open.flags)
     }
 
     fn request(&mut self, _: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
@@ -349,27 +303,21 @@ impl Handler for Input {
     }
 
     fn closed(&mut self, conn: u64) {
-        if let Some(Conn::Reader(i)) = self.conns.remove(&conn)
-            && let Some(n) = self.nodes.get_mut(i)
-            && n.reader == Some(conn)
-        {
-            n.reader = None;
-            n.pending.clear();
-        }
+        self.nodes.closed(conn);
     }
 }
 
 /// Serves a driver's input nodes (spec §13.3) on its `outgoing` channel through
-/// [`Server`](crate::serve::Server):
-/// - **Opens** on `outgoing` name a node (`kbd`); with `NODE` they make the node connection
-///   the device manager binds at the node's path, and an empty-path open on that connection
-///   (what the namespace service forwards for `/dev/kbd0`) makes a reader. Each node has at
-///   most one live reader: another open is `OnOpen { BUSY }` until the reader's channel
-///   closes. Requests are `UNSUPPORTED`.
+/// [`Server`](crate::serve::Server); the rules are [`sumi_input::Nodes`]'s (host-tested):
+/// - **Opens** on `outgoing` name a node (`kbd`); with `NODE` (only there) they make the node
+///   connection the device manager binds at the node's path, and an empty-path open on that
+///   connection (what the namespace service forwards for `/dev/kbd0`) makes a reader. Each
+///   node has at most one live reader: another open is `OnOpen { BUSY }` until the reader's
+///   channel closes. Requests are `UNSUPPORTED`.
 /// - **Events** are [`push`](InputServer::push)ed as the device produces them and written by
 ///   [`flush`](InputServer::flush) in `Events` messages of up to 64. A node without a reader
 ///   drops them. A reader whose queue is full (or whose job cannot pay for the message)
-///   misses them: the drop is logged once per burst, and the connection stays open. Only
+///   misses them: the drop is logged once per episode, and the connection stays open. Only
 ///   `PEER_CLOSED` closes a connection or `outgoing`; the server's own trouble stalls it
 ///   ([`Server`](crate::serve::Server)'s rules, Task 11).
 pub struct InputServer {
@@ -393,16 +341,7 @@ impl InputServer {
         Ok(InputServer {
             server,
             input: Input {
-                nodes: names
-                    .iter()
-                    .map(|&name| Node {
-                        name,
-                        reader: None,
-                        pending: Vec::new(),
-                        dropping: false,
-                    })
-                    .collect(),
-                conns: BTreeMap::new(),
+                nodes: Nodes::new(names),
                 log,
             },
             buf: vec![0u8; HEADER_LEN + 1 + 16 * MAX_EVENTS],
@@ -420,53 +359,28 @@ impl InputServer {
     }
 
     /// Queues `event` for node `node`'s reader until the next [`InputServer::flush`]; dropped
-    /// if it has none (or too many are queued).
+    /// if it has none, and (logged once) if too many are queued.
     pub fn push(&mut self, node: usize, event: InputEvent) {
-        if let Some(n) = self.input.nodes.get_mut(node)
-            && n.reader.is_some()
-            && n.pending.len() < PENDING_MAX
-        {
-            n.pending.push(event);
+        if let Some((name, why)) = self.input.nodes.push(node, event) {
+            self.input.log(name, why);
         }
     }
 
     /// Writes every queued event to its reader, in messages of up to 64.
     pub fn flush(&mut self) {
-        for node in &mut self.input.nodes {
-            let Some(conn) = node.reader else {
-                node.pending.clear();
-                continue;
-            };
-            let pending = core::mem::take(&mut node.pending);
-            for chunk in pending.chunks(MAX_EVENTS) {
-                let sent = Events {
-                    events: chunk.to_vec(),
+        let (server, buf, log) = (&self.server, &mut self.buf, self.input.log);
+        self.input.nodes.flush(
+            |reader, events| {
+                let n = Events {
+                    events: events.to_vec(),
                 }
-                .encode(&mut self.buf)
-                .map_err(|_| Error::Invalid)
-                .and_then(|n| self.server.send_event(conn, &self.buf[..n]));
-                match sent {
-                    Ok(()) => node.dropping = false,
-                    // Gone: its `PEER_CLOSED` ends the connection.
-                    Err(Error::PeerClosed) => break,
-                    Err(e) => {
-                        if !node.dropping {
-                            node.dropping = true;
-                            let _ = debug_format(
-                                self.input.log,
-                                format_args!(
-                                    "{}: reader cannot take events ({e:?}); dropping them",
-                                    node.name
-                                ),
-                            );
-                        }
-                        break;
-                    }
-                }
-            }
-            // Reuse the allocation.
-            node.pending = pending;
-            node.pending.clear();
-        }
+                .encode(buf)
+                .map_err(|_| Error::Invalid)?;
+                server.send_event(reader, &buf[..n])
+            },
+            |name, why| {
+                let _ = debug_format(log, format_args!("{name}: {why}"));
+            },
+        );
     }
 }

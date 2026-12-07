@@ -1,0 +1,13 @@
+[package]
+name = "sumi-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# What an input driver decides above its device's bytes (spec §13.3; review fix round 1): key
+# and button state, and the one-reader, queue and drop-once rules of its input nodes. `no_std`
+# + `alloc`, no system calls: `sumi-rt`'s `InputServer` and the drivers do the wiring.
+
+[dependencies]
+sumi-abi = { path = "../sumi-abi" }
+sumi-proto = { path = "../sumi-proto" }

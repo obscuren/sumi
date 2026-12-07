@@ -107,6 +107,7 @@ dependencies = [
 name = "i8042"
 version = "0.1.0"
 dependencies = [
+ "sumi-input",
  "sumi-proto",
  "sumi-ps2",
  "sumi-rt",
@@ -236,6 +237,14 @@ name = "sumi-initrd"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-input"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+]
+
+[[package]]
 name = "sumi-kernel"
 version = "0.1.0"
 dependencies = [
@@ -281,6 +290,7 @@ dependencies = [
  "linked_list_allocator",
  "sumi-abi",
  "sumi-config",
+ "sumi-input",
  "sumi-ns",
  "sumi-proto",
  "sumi-supervise",

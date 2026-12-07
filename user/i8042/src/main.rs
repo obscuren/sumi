@@ -19,8 +19,8 @@
 //!    that came early waited instead of meeting a half-configured controller.
 //! 3. **The loop** (spec §6.3): an interrupt's packet → acknowledge → read the data port
 //!    while the status register's bit 0 is set, routing each byte by bit 5 to the mouse's or
-//!    the keyboard's decoder (`sumi-ps2`) → the events to the readers → re-arm. A key's make
-//!    while it is down is value 2 (autorepeat). The wheel is passed on with the device's
+//!    the keyboard's decoder (`sumi-ps2`) → the events (`sumi-input`) to the readers →
+//!    re-arm. A key's make while it is down is value 2 (autorepeat). The wheel is passed on with the device's
 //!    sign (positive: rolled toward the user, scrolling down, like y).
 //!
 //! Exit codes: 1 a bootstrap handle is missing or the device is not a PS/2 controller; 2 the
@@ -30,8 +30,8 @@
 
 extern crate alloc;
 
+use sumi_input::{Keys, Mouse};
 use sumi_proto::device::Bus;
-use sumi_proto::input::{BUTTON, InputEvent, KEY, REL};
 use sumi_ps2::{KeyDecoder, MouseDecoder, MousePacket};
 use sumi_rt::driver::{InputServer, IoPorts, Irq, raise_priority, take_device};
 use sumi_rt::{
@@ -89,6 +89,8 @@ const KEY_MORE: u64 = 2;
 /// The most bytes one drain reads before it lets the loop serve opens (and queues
 /// [`KEY_MORE`] to come back).
 const DRAIN_MAX: usize = 512;
+/// How many more drain rounds run in place when [`KEY_MORE`] cannot be queued.
+const INLINE_ROUNDS: usize = 8;
 
 /// The input nodes, by index.
 const NODES: [&str; 2] = ["kbd", "mouse"];
@@ -241,12 +243,12 @@ struct Driver {
     keys: KeyDecoder,
     /// `None` without a mouse.
     mouse: Option<MouseDecoder>,
-    /// The HID usages held down (for autorepeat).
-    down: [u64; 4],
-    /// The mouse's buttons in its last packet.
-    buttons: u8,
+    /// The keys held down (for autorepeat) and the mouse's buttons (`sumi-input`).
+    down: Keys,
+    buttons: Mouse,
     server: InputServer,
     port: Handle,
+    log: Handle,
 }
 
 impl Driver {
@@ -257,30 +259,10 @@ impl Driver {
         if byte == ACK || byte == RESEND {
             return;
         }
-        let Some((usage, down)) = self.keys.feed(byte) else {
-            return;
-        };
-        // Usages are below 256 (page 7).
-        let (word, bit) = (usize::from(usage >> 6) & 3, 1u64 << (usage & 63));
-        let value = match (down, self.down[word] & bit != 0) {
-            (true, true) => 2,
-            (true, false) => 1,
-            (false, _) => 0,
-        };
-        if down {
-            self.down[word] |= bit;
-        } else {
-            self.down[word] &= !bit;
+        if let Some((usage, down)) = self.keys.feed(byte) {
+            let event = self.down.event(usage, down, time_ns);
+            self.server.push(KBD, event);
         }
-        self.server.push(
-            KBD,
-            InputEvent {
-                time_ns,
-                kind: KEY,
-                code: usage,
-                value,
-            },
-        );
     }
 
     /// A mouse byte.
@@ -294,35 +276,53 @@ impl Driver {
             wheel,
             buttons,
         } = packet;
-        let event = |kind, code, value| InputEvent {
+        let events = self.buttons.events(
+            i32::from(dx),
+            i32::from(dy),
+            i32::from(wheel),
+            buttons,
             time_ns,
-            kind,
-            code,
-            value,
-        };
-        for (code, delta) in [
-            (0, i32::from(dx)),
-            (1, i32::from(dy)),
-            (2, i32::from(wheel)),
-        ] {
-            if delta != 0 {
-                self.server.push(MOUSE, event(REL, code, delta));
-            }
+        );
+        for event in events {
+            self.server.push(MOUSE, event);
         }
-        // Bit 0 left (code 1), bit 1 right (2), bit 2 middle (3).
-        for (bit, code) in [(1u8, 1u16), (2, 2), (4, 3)] {
-            if (buttons ^ self.buttons) & bit != 0 {
-                self.server
-                    .push(MOUSE, event(BUTTON, code, i32::from(buttons & bit != 0)));
-            }
-        }
-        self.buttons = buttons;
     }
 
     /// Reads the data port while the controller has a byte, routing each by the status
     /// register's bit 5; then writes the events. At most [`DRAIN_MAX`] bytes, then a
-    /// [`KEY_MORE`] packet brings the loop back.
+    /// [`KEY_MORE`] packet brings the loop back. If that packet cannot be queued (the port is
+    /// full or cannot be paid for), the failure is logged and the drain goes on here, at most
+    /// [`INLINE_ROUNDS`] more rounds: bytes left in the controller raise no new interrupt, so
+    /// waiting for one would lose them.
     fn drain(&mut self) {
+        for _ in 0..=INLINE_ROUNDS {
+            if !self.drain_round() {
+                return;
+            }
+            let packet = Packet {
+                key: KEY_MORE,
+                kind: PACKET_USER,
+                ..Packet::default()
+            };
+            match port_queue(self.port, &packet) {
+                Ok(()) => return,
+                Err(e) => {
+                    let _ = debug_format(
+                        self.log,
+                        format_args!("cannot queue a drain ({e:?}); draining on"),
+                    );
+                }
+            }
+        }
+        let _ = debug_write(
+            self.log,
+            "still more after the inline rounds; the rest waits for the next interrupt",
+        );
+    }
+
+    /// One drain round: at most [`DRAIN_MAX`] bytes, then the events written. Whether the
+    /// controller may have more.
+    fn drain_round(&mut self) -> bool {
         let mut more = true;
         for _ in 0..DRAIN_MAX {
             // Its own objects, with their rights: a read cannot fail, but if one did, the
@@ -347,14 +347,7 @@ impl Driver {
             }
         }
         self.server.flush();
-        if more {
-            let packet = Packet {
-                key: KEY_MORE,
-                kind: PACKET_USER,
-                ..Packet::default()
-            };
-            let _ = port_queue(self.port, &packet);
-        }
+        more
     }
 }
 
@@ -442,10 +435,11 @@ fn main() -> i64 {
         controller,
         keys: KeyDecoder::new(),
         mouse: mouse.ok().map(MouseDecoder::new),
-        down: [0; 4],
-        buttons: 0,
+        down: Keys::new(),
+        buttons: Mouse::new(),
         server,
         port,
+        log,
     };
     let irq = |key: u64| -> &Irq {
         if key == KEY_KEYBOARD {
