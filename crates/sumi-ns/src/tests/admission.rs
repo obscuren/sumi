@@ -10,7 +10,8 @@ use sumi_proto::header::HEADER_LEN;
 use sumi_proto::{BAD_MESSAGE, BAD_PATH, NOT_FOUND, Status, from_error, kind};
 
 use crate::CONNECTIONS_PER_PID;
-use crate::admission::Admission;
+use crate::admission::{Admission, serve_failure};
+use crate::server::{Next, Op};
 
 use super::handler::{open_msg, stamp};
 
@@ -105,4 +106,48 @@ fn a_refused_open_counts_for_nothing() {
         assert!(!asked.get());
     }
     assert_eq!(a.count(CLIENT), 0);
+}
+
+/// Carried item 6: only `PEER_CLOSED` ends `outgoing`; the service's own trouble stalls a
+/// channel (never closes it); a client that cannot take its reply is shed.
+#[test]
+fn serve_failures() {
+    let errors = [
+        Error::NoMemory,
+        Error::Invalid,
+        Error::BadHandle,
+        Error::AccessDenied,
+        Error::ShouldWait,
+        Error::TimedOut,
+        Error::PeerClosed,
+    ];
+    for op in [Op::Read, Op::Write, Op::Watch] {
+        for e in errors {
+            let outgoing = serve_failure(op, true, e);
+            if e == Error::PeerClosed {
+                assert_eq!(outgoing, Next::Shed, "{op:?} {e:?}");
+            } else {
+                assert_ne!(outgoing, Next::Shed, "outgoing closed on {op:?} {e:?}");
+            }
+        }
+    }
+    assert_eq!(serve_failure(Op::Read, true, Error::NoMemory), Next::Stall);
+    assert_eq!(serve_failure(Op::Read, false, Error::NoMemory), Next::Stall);
+    assert_eq!(
+        serve_failure(Op::Watch, false, Error::NoMemory),
+        Next::Stall
+    );
+    assert_eq!(
+        serve_failure(Op::Read, false, Error::ShouldWait),
+        Next::Carry
+    );
+    assert_eq!(
+        serve_failure(Op::Read, false, Error::PeerClosed),
+        Next::Shed
+    );
+    assert_eq!(
+        serve_failure(Op::Write, false, Error::ShouldWait),
+        Next::Shed
+    );
+    assert_eq!(serve_failure(Op::Write, false, Error::NoMemory), Next::Shed);
 }

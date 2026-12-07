@@ -5,8 +5,11 @@
 //!   that channel's `OnOpen`, so the connection it returns speaks the opened node's protocol.
 //! - [`derive`], [`bind`], [`unbind`] and [`bind_scope`] are requests with a bare status reply,
 //!   made with [`call`](crate::call)'s two halves so that the handles they give away are
-//!   closed if the request could not be sent. They wait without a deadline: the namespace
-//!   service answers at once, and its end closing ends the wait (`PeerClosed`).
+//!   closed if the request could not be sent. Each waits for its reply until a deadline
+//!   (carried item 7): the namespace service answers at once, but a supervisor must not hang
+//!   on a service that is gone wrong, and a lost reply (`ma` logs a reply it could not write
+//!   to a scope holder) would otherwise be waited for forever. A late reply is discarded by
+//!   the next request on the connection, as `call` discards stale replies.
 //! - Errors are protocol statuses: the service's, or a kernel [`Error`]'s code
 //!   ([`from_error`]).
 //!
@@ -160,10 +163,15 @@ pub fn open_wait(
     }
 }
 
-/// Sends the request `msg` (a whole message) with `handles` on `conn` and waits for its bare
-/// status reply. The handles are given away whatever happens: closed if the request could not
-/// be sent.
-fn status_call(conn: Handle, msg: &mut [u8], handles: &[Handle]) -> Result<(), Status> {
+/// Sends the request `msg` (a whole message) with `handles` on `conn` and waits until
+/// `deadline_ns` for its bare status reply (`TimedOut`'s status after it). The handles are given
+/// away whatever happens: closed if the request could not be sent.
+fn status_call(
+    conn: Handle,
+    msg: &mut [u8],
+    handles: &[Handle],
+    deadline_ns: u64,
+) -> Result<(), Status> {
     let txid = match send(conn, msg, handles) {
         Ok(txid) => txid,
         Err(e) => {
@@ -174,7 +182,7 @@ fn status_call(conn: Handle, msg: &mut [u8], handles: &[Handle]) -> Result<(), S
     let mut reply = [0u8; HEADER_LEN];
     let mut reply_handles = [Handle(0); MSG_MAX_HANDLES];
     let info =
-        wait_reply(conn, txid, &mut reply, &mut reply_handles, WAIT_FOREVER).map_err(from_error)?;
+        wait_reply(conn, txid, &mut reply, &mut reply_handles, deadline_ns).map_err(from_error)?;
     close(&reply_handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
     let header = Header::decode(&reply[..(info.bytes as usize).min(HEADER_LEN)])?;
     if header.status == OK {
@@ -213,12 +221,13 @@ fn paths_len<'a>(paths: impl Iterator<Item = &'a str>) -> usize {
 /// paths linked live, each `add` path mounted to its node connection in the new view only
 /// (spec §11.4). The deposit is taken from `quota`. Returns a connection to the new view's
 /// root (its `ns` handle for a child). `quota` and the add connections are given away
-/// whatever happens.
+/// whatever happens. The reply must come by `deadline_ns`.
 pub fn derive(
     view: Handle,
     keep: &[&str],
     add: &[(&str, Handle)],
     quota: Handle,
+    deadline_ns: u64,
 ) -> Result<Handle, Status> {
     let given: Vec<Handle> = core::iter::once(quota)
         .chain(add.iter().map(|&(_, h)| h))
@@ -238,7 +247,7 @@ pub fn derive(
     };
     let len = paths_len(keep.iter().chain(&request.add).copied());
     let result = encoded(len, |b| request.encode(b), &handles)
-        .and_then(|mut msg| status_call(view, &mut msg, &handles));
+        .and_then(|mut msg| status_call(view, &mut msg, &handles, deadline_ns));
     match result {
         Ok(()) => Ok(client),
         Err(status) => {
@@ -249,36 +258,38 @@ pub fn derive(
 }
 
 /// Mounts the node connection `node` at `path` in the view `conn` connects to, through its
-/// bind scope (spec §11.3). `node` is given away whatever happens.
-pub fn bind(conn: Handle, path: &str, node: Handle) -> Result<(), Status> {
+/// bind scope (spec §11.3). `node` is given away whatever happens. The reply must come by
+/// `deadline_ns`.
+pub fn bind(conn: Handle, path: &str, node: Handle, deadline_ns: u64) -> Result<(), Status> {
     let mut msg = encoded(
         paths_len(core::iter::once(path)),
         |b| Bind { path }.encode(b),
         &[node],
     )?;
-    status_call(conn, &mut msg, &[node])
+    status_call(conn, &mut msg, &[node], deadline_ns)
 }
 
-/// Closes the mount at `path` (bound through `conn`), leaving its node dead.
-pub fn unbind(conn: Handle, path: &str) -> Result<(), Status> {
+/// Closes the mount at `path` (bound through `conn`), leaving its node dead. The reply must
+/// come by `deadline_ns`.
+pub fn unbind(conn: Handle, path: &str, deadline_ns: u64) -> Result<(), Status> {
     let mut msg = encoded(
         paths_len(core::iter::once(path)),
         |b| Unbind { path }.encode(b),
         &[],
     )?;
-    status_call(conn, &mut msg, &[])
+    status_call(conn, &mut msg, &[], deadline_ns)
 }
 
 /// A new connection to the same view with the narrower bind scope `scope` (at or below
-/// `conn`'s).
-pub fn bind_scope(conn: Handle, scope: &str) -> Result<Handle, Status> {
+/// `conn`'s). The reply must come by `deadline_ns`.
+pub fn bind_scope(conn: Handle, scope: &str, deadline_ns: u64) -> Result<Handle, Status> {
     let (client, server) = channel_create().map_err(from_error)?;
     let result = encoded(
         paths_len(core::iter::once(scope)),
         |b| BindScope { scope }.encode(b),
         &[server],
     )
-    .and_then(|mut msg| status_call(conn, &mut msg, &[server]));
+    .and_then(|mut msg| status_call(conn, &mut msg, &[server], deadline_ns));
     match result {
         Ok(()) => Ok(client),
         Err(status) => {

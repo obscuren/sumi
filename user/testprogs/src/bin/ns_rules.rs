@@ -252,7 +252,7 @@ fn run(admin: Handle, me: u64) -> i64 {
     let Some((x_client, x_server)) = node_pair() else {
         return 2;
     };
-    let bound = ns::bind(admin, "/svc/x", x_client);
+    let bound = ns::bind(admin, "/svc/x", x_client, deadline());
     check!(12, bound.is_ok(), "bind /svc/x: {bound:?}");
     let second = ns::open(admin, "", 0, deadline());
     check!(
@@ -286,7 +286,7 @@ fn run(admin: Handle, me: u64) -> i64 {
     let Ok(watch) = handle_duplicate(quota, rights::READ) else {
         return 20;
     };
-    let view = ns::derive(admin, &["/svc/x"], &[], quota);
+    let view = ns::derive(admin, &["/svc/x"], &[], quota, deadline());
     check!(21, view.is_ok(), "derive: {view:?}");
     let Ok(view) = view else { return 21 };
     let hello = ns::open(view, "/boot/hello", 0, deadline());
@@ -321,7 +321,7 @@ fn run(admin: Handle, me: u64) -> i64 {
     let Ok(empty) = quota_create(0) else {
         return 30;
     };
-    let none = ns::derive(admin, &["/svc/x"], &[], empty);
+    let none = ns::derive(admin, &["/svc/x"], &[], empty, deadline());
     check!(
         31,
         none.err() == Some(from_error(Error::NoMemory)),
@@ -329,26 +329,26 @@ fn run(admin: Handle, me: u64) -> i64 {
     );
 
     // 5. Scopes.
-    let s1 = ns::bind_scope(admin, "/svc");
+    let s1 = ns::bind_scope(admin, "/svc", deadline());
     check!(40, s1.is_ok(), "bind_scope /svc: {s1:?}");
     let Ok(s1) = s1 else { return 40 };
     let Some((y, y_server)) = node_pair() else {
         return 2;
     };
-    let outside = ns::bind(s1, "/dev/y", y);
+    let outside = ns::bind(s1, "/dev/y", y, deadline());
     check!(
         41,
         outside.err() == Some(from_error(Error::AccessDenied)),
         "bind /dev/y: {outside:?}"
     );
     close(&[y_server]);
-    let s2 = ns::bind_scope(admin, "/svc");
+    let s2 = ns::bind_scope(admin, "/svc", deadline());
     check!(42, s2.is_ok(), "second bind_scope /svc: {s2:?}");
     let Ok(s2) = s2 else { return 42 };
     let Some((z, z_server)) = node_pair() else {
         return 2;
     };
-    let taken = ns::bind(s2, "/svc/x", z);
+    let taken = ns::bind(s2, "/svc/x", z, deadline());
     check!(
         43,
         taken.err() == Some(from_error(Error::AccessDenied)),
@@ -380,7 +380,7 @@ fn run(admin: Handle, me: u64) -> i64 {
     let Some((x2_client, x2_server)) = node_pair() else {
         return 2;
     };
-    let rebound = ns::bind(admin, "/svc/x", x2_client);
+    let rebound = ns::bind(admin, "/svc/x", x2_client, deadline());
     check!(61, rebound.is_ok(), "rebind /svc/x: {rebound:?}");
     let x = open_served(second, "/svc/x", x2_server);
     check!(62, x.is_ok(), "/svc/x rebound: {:?}", x.err());

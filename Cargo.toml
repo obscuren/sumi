@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 # Members are listed explicitly: cargo rejects globs that match nothing.
-members = ["xtask", "kernel", "crates/sumi-style", "crates/sumi-font", "crates/sumi-fbcon", "crates/sumi-pmm", "crates/sumi-elf", "crates/sumi-abi", "crates/sumi-acpi", "crates/sumi-initrd", "crates/sumi-proto", "crates/sumi-config", "crates/sumi-supervise", "crates/sumi-ns", "crates/sumi-ps2", "crates/sumi-virtio", "crates/sumi-bootfs", "user/sumi-rt", "user/mizu", "user/ma", "user/echo", "user/cores", "user/testprogs"]
+members = ["xtask", "kernel", "crates/sumi-style", "crates/sumi-font", "crates/sumi-fbcon", "crates/sumi-pmm", "crates/sumi-elf", "crates/sumi-abi", "crates/sumi-acpi", "crates/sumi-initrd", "crates/sumi-proto", "crates/sumi-config", "crates/sumi-supervise", "crates/sumi-ns", "crates/sumi-ps2", "crates/sumi-virtio", "crates/sumi-bootfs", "user/sumi-rt", "user/mizu", "user/bunchin", "user/ma", "user/echo", "user/cores", "user/testprogs"]
 # Host-buildable members only; the kernel and user programs are built by `cargo xtask`.
 default-members = ["xtask", "crates/sumi-style", "crates/sumi-font", "crates/sumi-fbcon", "crates/sumi-pmm", "crates/sumi-elf", "crates/sumi-abi", "crates/sumi-acpi", "crates/sumi-initrd", "crates/sumi-proto", "crates/sumi-config", "crates/sumi-supervise", "crates/sumi-ns", "crates/sumi-ps2", "crates/sumi-virtio", "crates/sumi-bootfs"]
 

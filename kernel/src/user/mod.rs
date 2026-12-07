@@ -2002,7 +2002,13 @@ mod tests {
         let (object, archive) = initrd();
         let elf = archive.find("bin/mizu").expect("bin/mizu in the ramdisk");
         sumi_elf::parse(elf).expect("bin/mizu is an ELF the loader accepts");
-        for path in ["bin/echo", "bin/cores"] {
+        for path in [
+            "bin/ma",
+            "bin/bunchin",
+            "bin/echo",
+            "bin/cores",
+            "etc/services.conf",
+        ] {
             assert!(archive.find(path).is_some(), "{path} in the ramdisk");
         }
         // The memory object holds a copy of the whole module.
@@ -2010,49 +2016,6 @@ mod tests {
         let mut copy = alloc::vec![0u8; module.len()];
         object.read(0, &mut copy).expect("in range");
         assert!(copy == module, "the object holds the ramdisk");
-    });
-
-    ktest!(init_echo_round_trip, {
-        // Boot as kmain does: mizu from the ramdisk, with its bootstrap, in the root job, as
-        // root. (Task 11 deletes this test: mizu becomes a supervisor that never exits.)
-        let (initrd, archive) = initrd();
-        let elf = archive.find("bin/mizu").expect("bin/mizu in the ramdisk");
-        let (handles, names) = init_bootstrap(initrd);
-        let mut spawned = None;
-        let log = crate::klog::capture(|| {
-            let (pid, mizu) =
-                process::spawn(&Job::root(), elf, "mizu", Identity::ROOT, handles, &names)
-                    .expect("mizu loads");
-            spawned = Some((pid, mizu.wait_exit()));
-        });
-        let (mizu_pid, status) = spawned.expect("mizu was spawned");
-        assert_eq!(status, Exited(0), "captured log:\n{log}");
-        let lines: Vec<&str> = log
-            .lines()
-            .filter(|l| l.starts_with("mizu ") || l.starts_with("echo "))
-            .collect();
-        assert_eq!(lines.len(), 4, "captured log:\n{log}");
-        assert_eq!(lines[0], "mizu hello from userspace");
-        assert_eq!(
-            lines[1],
-            alloc::format!("echo message \"ping\" from pid {mizu_pid} uid 0")
-        );
-        // The echo's pid is read from mizu's line, which must also name its uid.
-        let reply = lines[2]
-            .strip_prefix("mizu reply \"pong\" from pid ")
-            .and_then(|rest| rest.strip_suffix(" uid 1000"))
-            .unwrap_or_else(|| panic!("unexpected reply line {:?}", lines[2]));
-        let echo_pid: u64 = reply.parse().expect("a pid");
-        assert!(echo_pid > mizu_pid, "echo started after mizu");
-        // Then the cores demo (from the ramdisk too), which logs its own line (see
-        // `cores_demo_counts_exact`).
-        assert_eq!(lines[3], "mizu cores exited with 0", "captured log:\n{log}");
-        assert!(
-            log.lines()
-                .any(|l| l.starts_with("cores 4 threads on cores ")
-                    && l.ends_with(", counter 400000 exact")),
-            "captured log:\n{log}"
-        );
     });
 
     ktest!(cores_demo_counts_exact, {

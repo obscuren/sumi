@@ -1,0 +1,625 @@
+//! Starting and supervising children (spec §12.2, §12.4), shared by `mizu`, `bunchin` and
+//! (Task 12) `fudebako`. The policy is `sumi-supervise`'s [`Supervisor`]; this module makes
+//! its system calls and its log lines.
+//!
+//! - [`start_child`] does spec §12.2's steps for one configuration node, in order, all before
+//!   the child runs.
+//! - [`stop`] kills a child's job and waits for it to end; [`after_exit`] cleans up after an
+//!   instance (its job must hold nothing within 1 s, else the `still holds` line).
+//! - [`Children`] is the loop helper: one supervisor's children on the caller's port, one
+//!   timer set to [`Supervisor::next_deadline`], and the [`Action`]s applied in order.
+//!
+//! Every request to the namespace service or to `/boot` waits at most [`REQUEST_NS`]: a
+//! supervisor must not hang on a service gone wrong. A step that fails is a [`StartError`],
+//! which the loop treats as a crash of that child (so it follows the restart policy).
+
+use alloc::string::ToString;
+use alloc::vec::Vec;
+use core::fmt;
+
+use sumi_abi::{HARDWARE_AUTHORITY_RIGHTS, JOB_RIGHTS};
+use sumi_config::{Grant, Kind, Node};
+use sumi_proto::{Status, dir, from_error};
+use sumi_supervise::{Action, ChildSpec, ChildState, Ended, Policy, Supervisor};
+
+use crate::{
+    Error, Handle, KILL_BY_MANAGE, Packet, ProcessStatus, SIG_EXITED, SIG_SIGNALED, STATUS_EXITED,
+    STATUS_KILLED, channel_create, channel_write, clock_get, deadline_after, debug_format, file,
+    handle_close, handle_duplicate, job_create, job_kill, job_usage, ns, process_status,
+    quota_create, rights, spawn, timer_cancel, timer_create, timer_set, wait_async, wait_one,
+};
+
+const MS: u64 = 1_000_000;
+/// How long one request to the namespace service or `/boot` may take (carried item 7).
+pub const REQUEST_NS: u64 = 5_000 * MS;
+/// How long [`stop`] waits for a killed child to end.
+const STOP_NS: u64 = 1_000 * MS;
+/// How long [`after_exit`] waits for an ended instance's job to hold nothing, and how often
+/// it looks (ruling F37).
+const DRAIN_NS: u64 = 1_000 * MS;
+const DRAIN_POLL_NS: u64 = 20 * MS;
+/// The quota a child's view deposit is taken from: `ma` refuses a view larger than 16 pages.
+const VIEW_QUOTA_PAGES: u64 = 16;
+const PAGE: u64 = 4096;
+/// The rights of a child's `debug_log`: it may pass duplicates on to its own children.
+const LOG_RIGHTS: u32 = rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a child's identity authority (`SPAWN_AS`, passed on as `mizu` holds it).
+const IDENTITY_RIGHTS: u32 = rights::SPAWN_AS | rights::DUPLICATE | rights::TRANSFER;
+/// What a supervisor keeps of a child's process handle (spec §12.2 step 8).
+const PROCESS_KEPT: u32 = rights::WAIT | rights::MANAGE;
+
+/// What a supervisor starts its children with.
+pub struct Ctx<'a> {
+    /// Its debug log: it logs through it, and each child gets a duplicate.
+    pub log: Handle,
+    /// The job its children's jobs are made below (`SPAWN`).
+    pub job: Handle,
+    /// A connection to its own view's root: children's views are derived from it, and
+    /// programs are read from its `/boot`.
+    pub view: Handle,
+    /// Its bind-scope connection, if it has one: `publish` and children's `bind` go through it.
+    pub scope: Option<Handle>,
+    /// The port children's exits are watched on.
+    pub port: Handle,
+    /// The authorities it may pass to its direct children (`mizu` only).
+    pub hardware_authority: Option<Handle>,
+    pub identity_authority: Option<Handle>,
+    /// Where programs come from instead of `/boot` (`mizu`, which serves `/boot` itself and so
+    /// cannot ask itself while it waits): a memory object holding the file at a `/boot` path.
+    pub elf: Option<&'a ProgramSource<'a>>,
+}
+
+/// Where a supervisor's programs come from instead of `/boot` ([`Ctx::elf`]): a memory object
+/// holding the file at a `/boot` path.
+pub type ProgramSource<'a> = dyn Fn(&str) -> Result<Handle, Error> + 'a;
+
+impl Ctx<'_> {
+    /// Logs a line through the supervisor's debug log.
+    pub fn log(&self, args: fmt::Arguments) {
+        let _ = debug_format(self.log, args);
+    }
+}
+
+/// A running instance of a child.
+#[derive(Debug)]
+pub struct Running {
+    /// Its job (fresh for each instance).
+    pub job: Handle,
+    /// Its process, with `WAIT | MANAGE` only.
+    pub process: Handle,
+    /// The port key its exit is watched under.
+    pub key: u64,
+}
+
+/// Why a child could not be started: the step of spec §12.2 that failed, and its status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartError {
+    pub step: &'static str,
+    pub status: Status,
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.step, StatusName(self.status))
+    }
+}
+
+/// A status by name, for log lines.
+pub struct StatusName(pub Status);
+
+impl fmt::Display for StatusName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self.0 {
+            sumi_proto::NOT_FOUND => "NOT_FOUND",
+            sumi_proto::NOT_DIR => "NOT_DIR",
+            sumi_proto::UNSUPPORTED => "UNSUPPORTED",
+            sumi_proto::UNAVAILABLE => "UNAVAILABLE",
+            sumi_proto::BAD_PATH => "BAD_PATH",
+            sumi_proto::IO => "IO",
+            sumi_proto::BAD_MESSAGE => "BAD_MESSAGE",
+            sumi_proto::BUSY => "BUSY",
+            code => {
+                return match Error::from_code(i64::from(code)) {
+                    Some(e) => write!(f, "{e:?}"),
+                    None => write!(f, "status {code}"),
+                };
+            }
+        };
+        f.write_str(name)
+    }
+}
+
+/// How an instance ended, for log lines: `exited with 1`, `killed by 14`, `killed`.
+pub struct How(pub ProcessStatus);
+
+impl fmt::Display for How {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            s if s.state == STATUS_EXITED => write!(f, "exited with {}", s.code),
+            s if s.state == STATUS_KILLED && s.vector == KILL_BY_MANAGE => f.write_str("killed"),
+            s if s.state == STATUS_KILLED => write!(f, "killed by {}", s.vector),
+            _ => f.write_str("status unknown"),
+        }
+    }
+}
+
+/// Whether an instance that ended so was a crash (killed, or a nonzero exit code).
+pub fn ended(status: &ProcessStatus) -> Ended {
+    if status.state == STATUS_EXITED && status.code == 0 {
+        Ended::Clean
+    } else {
+        Ended::Crash
+    }
+}
+
+fn close(handles: &[Handle]) {
+    for &h in handles {
+        let _ = handle_close(h);
+    }
+}
+
+/// The handles a child is spawned with, under their names; closed if the start fails.
+struct Bootstrap {
+    handles: Vec<Handle>,
+    names: Vec<u8>,
+}
+
+impl Bootstrap {
+    fn push(&mut self, name: &str, h: Handle) {
+        self.handles.push(h);
+        self.names.extend_from_slice(name.as_bytes());
+        self.names.push(0);
+    }
+}
+
+/// A step of [`start_child`] failed with the kernel error `e`.
+fn kernel(step: &'static str) -> impl Fn(Error) -> StartError {
+    move |e| StartError {
+        step,
+        status: from_error(e),
+    }
+}
+
+/// A step of [`start_child`] failed with `status`.
+fn protocol(step: &'static str) -> impl Fn(Status) -> StartError {
+    move |status| StartError { step, status }
+}
+
+/// The ELF of `path` (below `/boot`) as a memory object: through `ctx.elf`, or with `GetVmo`
+/// from `ctx.view`'s `/boot`, paid for from a quota of the supervisor's sized to the file.
+fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
+    if let Some(elf) = ctx.elf {
+        return elf(path).map_err(kernel("program"));
+    }
+    let (conn, _) =
+        ns::open(ctx.view, path, 0, deadline_after(REQUEST_NS)).map_err(protocol("program"))?;
+    let result = (|| {
+        let size = file::stat(conn, deadline_after(REQUEST_NS)).map_err(protocol("program"))?;
+        let quota = quota_create(size.div_ceil(PAGE).max(1)).map_err(kernel("program"))?;
+        file::get_vmo(conn, quota, deadline_after(REQUEST_NS))
+            .map(|(vmo, _)| vmo)
+            .map_err(protocol("program"))
+    })();
+    close(&[conn]);
+    result
+}
+
+/// Starts an instance of `node` (spec §12.2): a fresh job below `ctx.job`; a view derived
+/// from `ctx.view` keeping [`Node::view_keeps`]; its `publish` paths bound through `ctx.scope`
+/// before it runs; a bind-scope connection for its `bind`; its grants (every supervisor gets
+/// `job`); a supervisor's `name`; then it is spawned as `node.name` from its program, its
+/// process handle reduced to `WAIT | MANAGE` and its exit watched on `ctx.port` under `key`.
+///
+/// `extra` are more bootstrap handles from the caller (Task 12's `device`), given away
+/// whatever happens: they go to the child or are closed.
+///
+/// Publishing (ruling F38): a pair with an empty node (`("", "/svc/x")`) binds the client end
+/// of the child's `outgoing` channel; a pair with a node (`("kbd", "/dev/kbd0")`) sends
+/// `Open(node, NODE)` with a fresh channel's server end on that client end (pipelined: the
+/// child answers once it runs) and binds the new connection. A child with only node pairs has
+/// the client end closed once its opens are written.
+pub fn start_child(
+    ctx: &Ctx,
+    node: &Node,
+    key: u64,
+    extra: &[(&str, Handle)],
+) -> Result<Running, StartError> {
+    let mut boot = Bootstrap {
+        handles: Vec::new(),
+        names: Vec::new(),
+    };
+    let mut job = None;
+    let result = start_steps(ctx, node, &mut boot, &mut job);
+    let failed = |boot: &Bootstrap, job: Option<Handle>, e: StartError| {
+        close(&boot.handles);
+        close(&extra.iter().map(|&(_, h)| h).collect::<Vec<_>>());
+        if let Some(job) = job {
+            let _ = job_kill(job);
+            close(&[job]);
+        }
+        Err(e)
+    };
+    let (job, elf) = match (result, job) {
+        (Ok(elf), Some(job)) => (job, elf),
+        (Err(e), job) => return failed(&boot, job, e),
+        (Ok(elf), None) => {
+            close(&[elf]);
+            return failed(&boot, None, kernel("job")(Error::Invalid));
+        }
+    };
+    for &(name, h) in extra {
+        boot.push(name, h);
+    }
+    let spawned = spawn(job, elf, &boot.handles, &boot.names, &node.name, None);
+    close(&[elf]);
+    let process = match spawned {
+        Ok((_, process)) => process,
+        // On an error every handle stays with us.
+        Err(e) => {
+            close(&boot.handles);
+            let _ = job_kill(job);
+            close(&[job]);
+            return Err(kernel("spawn")(e));
+        }
+    };
+    // From here on the child runs: a failure kills it.
+    let kept = handle_duplicate(process, PROCESS_KEPT);
+    close(&[process]);
+    let watched = kept.and_then(|p| wait_async(p, SIG_EXITED, ctx.port, key).map(|()| p));
+    match watched {
+        Ok(process) => Ok(Running { job, process, key }),
+        Err(e) => {
+            if let Ok(p) = kept {
+                close(&[p]);
+            }
+            let _ = job_kill(job);
+            close(&[job]);
+            Err(kernel("watch")(e))
+        }
+    }
+}
+
+/// Spec §12.2 steps 1–7 (but the spawn): fills `boot` and `job`; returns the ELF.
+fn start_steps(
+    ctx: &Ctx,
+    node: &Node,
+    boot: &mut Bootstrap,
+    job: &mut Option<Handle>,
+) -> Result<Handle, StartError> {
+    let log = handle_duplicate(ctx.log, LOG_RIGHTS).map_err(kernel("debug_log"))?;
+    boot.push("debug_log", log);
+    // 1. A fresh job.
+    let j = job_create(ctx.job, &node.limits.to_job_limits()).map_err(kernel("job"))?;
+    *job = Some(j);
+    // 2. The view.
+    let quota = quota_create(VIEW_QUOTA_PAGES).map_err(kernel("derive"))?;
+    let view = ns::derive(
+        ctx.view,
+        &node.view_keeps(),
+        &[],
+        quota,
+        deadline_after(REQUEST_NS),
+    )
+    .map_err(protocol("derive"))?;
+    boot.push("ns", view);
+    // 3. Publish, before it runs.
+    if !node.publish.is_empty() {
+        let scope = ctx.scope.ok_or(StartError {
+            step: "publish",
+            status: from_error(Error::AccessDenied),
+        })?;
+        let (client, server) = channel_create().map_err(kernel("publish"))?;
+        boot.push("outgoing", server);
+        let mut client = Some(client);
+        for (name, path) in &node.publish {
+            let result = if name.is_empty() {
+                match client.take() {
+                    Some(c) => ns::bind(scope, path, c, deadline_after(REQUEST_NS)),
+                    // Only one such pair exists (sumi-config gives a service one path).
+                    None => Err(sumi_proto::BAD_PATH),
+                }
+            } else {
+                match client {
+                    Some(c) => publish_node(c, scope, name, path),
+                    None => Err(sumi_proto::BAD_PATH),
+                }
+            };
+            if let Err(status) = result {
+                if let Some(c) = client {
+                    close(&[c]);
+                }
+                return Err(protocol("publish")(status));
+            }
+        }
+        if let Some(c) = client {
+            close(&[c]);
+        }
+    }
+    // 4. Its bind scope.
+    if let Some(bind) = &node.bind {
+        let scope = ctx.scope.ok_or(StartError {
+            step: "bind",
+            status: from_error(Error::AccessDenied),
+        })?;
+        let conn =
+            ns::bind_scope(scope, bind, deadline_after(REQUEST_NS)).map_err(protocol("bind"))?;
+        boot.push("ns_bind", conn);
+    }
+    // 5. Grants.
+    if node.kind == Kind::Supervisor || node.grants.contains(&Grant::Job) {
+        let own = handle_duplicate(j, JOB_RIGHTS).map_err(kernel("grants"))?;
+        boot.push("job", own);
+    }
+    for (grant, held, rights, name) in [
+        (
+            Grant::HardwareAuthority,
+            ctx.hardware_authority,
+            HARDWARE_AUTHORITY_RIGHTS,
+            "hardware_authority",
+        ),
+        (
+            Grant::IdentityAuthority,
+            ctx.identity_authority,
+            IDENTITY_RIGHTS,
+            "identity_authority",
+        ),
+    ] {
+        if node.grants.contains(&grant) {
+            let held = held.ok_or(StartError {
+                step: "grants",
+                status: from_error(Error::AccessDenied),
+            })?;
+            let h = handle_duplicate(held, rights).map_err(kernel("grants"))?;
+            boot.push(name, h);
+        }
+    }
+    // 6. A supervisor's name.
+    if node.kind == Kind::Supervisor {
+        let (ours, theirs) = channel_create().map_err(kernel("name"))?;
+        let written = channel_write(ours, node.name.as_bytes(), &[]);
+        close(&[ours]);
+        if let Err(e) = written {
+            close(&[theirs]);
+            return Err(kernel("name")(e));
+        }
+        boot.push("name", theirs);
+    }
+    // 7. The ELF (a supervisor runs `bunchin`).
+    let path = match (&node.program, node.kind) {
+        (Some(p), _) => p.as_str(),
+        (None, Kind::Supervisor) => BUNCHIN,
+        (None, _) => {
+            return Err(StartError {
+                step: "program",
+                status: sumi_proto::NOT_FOUND,
+            });
+        }
+    };
+    program(ctx, path)
+}
+
+/// The supervisor program, which every `[supervisor]` node runs.
+pub const BUNCHIN: &str = "/boot/bin/bunchin";
+
+/// Publishes the node `name` of a driver at `path` (ruling F38): sends `Open(name, NODE)` with
+/// a fresh channel's server end on `outgoing` (the child's mount connection, pipelined) and
+/// binds the new connection's client end at `path` through `scope`.
+fn publish_node(outgoing: Handle, scope: Handle, name: &str, path: &str) -> Result<(), Status> {
+    let (client, server) = channel_create().map_err(from_error)?;
+    let mut buf = alloc::vec![0u8; sumi_proto::HEADER_LEN + 7 + name.len()];
+    let sent = dir::Open {
+        flags: dir::NODE,
+        path: name,
+        on_behalf_of: None,
+    }
+    .encode(&mut buf)
+    .and_then(|n| channel_write(outgoing, &buf[..n], &[server]).map_err(from_error));
+    if let Err(status) = sent {
+        close(&[client, server]);
+        return Err(status);
+    }
+    ns::bind(scope, path, client, deadline_after(REQUEST_NS))
+}
+
+/// Stops a running instance: kills its job (everything it started dies with it) and waits up
+/// to 1 s for it to end. Then call [`after_exit`].
+pub fn stop(running: &Running) {
+    let _ = job_kill(running.job);
+    let _ = wait_one(running.process, SIG_EXITED, deadline_after(STOP_NS));
+}
+
+/// Cleans up after an instance of `name` has ended (spec §12.4): kills its job (whatever it
+/// left running there ends too), polls the job's usage every 20 ms for up to 1 s until no
+/// process, thread or frame is left (teardown can trail the exit on another core), logs
+/// `<name>'s job still holds …` if something is (kernel bytes shown, not checked), and closes
+/// the job and the process handle. Returns how the instance ended.
+pub fn after_exit(ctx: &Ctx, name: &str, running: Running) -> ProcessStatus {
+    let _ = job_kill(running.job);
+    let deadline = deadline_after(DRAIN_NS);
+    let usage = loop {
+        let usage = job_usage(running.job);
+        match usage {
+            Ok(u) if u.processes == 0 && u.threads == 0 && u.frames == 0 => break usage,
+            _ if clock_get() >= deadline => break usage,
+            _ => sleep(DRAIN_POLL_NS),
+        }
+    };
+    match usage {
+        Ok(u) if u.processes != 0 || u.threads != 0 || u.frames != 0 => ctx.log(format_args!(
+            "{name}'s job still holds {} processes, {} threads, {} frames ({} kernel bytes) after exit",
+            u.processes, u.threads, u.frames, u.kernel_bytes
+        )),
+        Ok(_) => {}
+        Err(e) => ctx.log(format_args!("{name}'s job usage unreadable: {e:?}")),
+    }
+    let status = process_status(running.process).unwrap_or_default();
+    close(&[running.job, running.process]);
+    status
+}
+
+/// Sleeps for `ns` on a timer of its own.
+fn sleep(ns: u64) {
+    if let Ok(t) = timer_create() {
+        if timer_set(t, deadline_after(ns)).is_ok() {
+            let _ = wait_one(t, SIG_SIGNALED, deadline_after(ns + STOP_NS));
+        }
+        close(&[t]);
+    }
+}
+
+/// What the caller of [`Children`] does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Continue,
+    /// The supervisor gave up on a child and stopped the rest: exit with
+    /// [`EXIT_ESCALATE`](sumi_supervise::EXIT_ESCALATE).
+    Escalate,
+}
+
+/// One supervisor's children (the loop helper; see the module docs). Its port keys are
+/// `key_base` (its timer) and `key_base + 1 + i` (child `i`'s exit).
+pub struct Children {
+    nodes: Vec<Node>,
+    supervisor: Supervisor,
+    running: Vec<Option<Running>>,
+    timer: Handle,
+    /// Whether the timer is watched (a packet is one-shot).
+    timer_watched: bool,
+    key_base: u64,
+}
+
+impl Children {
+    /// The children `nodes`, in start order, watched on `port` from `key_base`. `escalates`:
+    /// giving up on one stops the rest and escalates (`bunchin`), else it only gives up on it
+    /// (`mizu`, `fudebako`).
+    pub fn new(nodes: Vec<Node>, escalates: bool, key_base: u64) -> Result<Children, Error> {
+        let timer = timer_create()?;
+        let specs = nodes
+            .iter()
+            .map(|n| (ChildSpec { restart: n.restart }, Policy::from_node(n)))
+            .collect();
+        Ok(Children {
+            running: nodes.iter().map(|_| None).collect(),
+            nodes,
+            supervisor: Supervisor::new(specs, escalates),
+            timer,
+            timer_watched: false,
+            key_base,
+        })
+    }
+
+    /// Whether the packet key `key` is one of its own.
+    pub fn owns(&self, key: u64) -> bool {
+        key >= self.key_base && key - self.key_base <= self.nodes.len() as u64
+    }
+
+    /// Starts every child, in order.
+    pub fn start(&mut self, ctx: &Ctx) -> Outcome {
+        let actions = self.supervisor.start(clock_get());
+        self.apply(ctx, actions)
+    }
+
+    /// Handles one of its packets ([`Children::owns`]): a child's exit, or the timer.
+    pub fn packet(&mut self, ctx: &Ctx, packet: &Packet) -> Outcome {
+        let actions = if packet.key == self.key_base {
+            self.timer_watched = false;
+            self.supervisor.tick(clock_get())
+        } else {
+            let i = (packet.key - self.key_base - 1) as usize;
+            match self.running.get_mut(i).and_then(Option::take) {
+                Some(running) => self.exited(ctx, i, running),
+                None => Vec::new(),
+            }
+        };
+        self.apply(ctx, actions)
+    }
+
+    /// Child `i`'s instance ended: cleans up, logs, and asks the policy.
+    fn exited(&mut self, ctx: &Ctx, i: usize, running: Running) -> Vec<Action> {
+        let name = &self.nodes[i].name;
+        let status = after_exit(ctx, name, running);
+        let how = ended(&status);
+        // The backoff counts from here: after the instance ended and its job was cleaned up.
+        let now = clock_get();
+        let actions = self.supervisor.exited(i, how, now);
+        self.log_end(ctx, i, &How(status).to_string(), how, now);
+        actions
+    }
+
+    /// Logs what the policy made of child `i`'s end (`how` it ended).
+    fn log_end(&self, ctx: &Ctx, i: usize, how: &str, ended: Ended, now: u64) {
+        let name = &self.nodes[i].name;
+        let verb = if ended == Ended::Crash {
+            "crashed"
+        } else {
+            "ended"
+        };
+        match self.supervisor.state(i) {
+            ChildState::Waiting { until } => ctx.log(format_args!(
+                "{name} {verb} ({how}); restart {} of {} in {} ms",
+                self.supervisor.restarts(i),
+                self.nodes[i].max_restarts,
+                until.saturating_sub(now) / MS
+            )),
+            ChildState::Stopped => ctx.log(format_args!("{name} {verb} ({how}); not restarted")),
+            // Logged with the action.
+            ChildState::GaveUp | ChildState::Running => {}
+        }
+    }
+
+    /// Applies `actions` in order, and those their failures cause.
+    fn apply(&mut self, ctx: &Ctx, actions: Vec<Action>) -> Outcome {
+        let mut queue: alloc::collections::VecDeque<Action> = actions.into();
+        // Each round either ends, or a start failed and the policy answered: a failed start
+        // counts as a restart, so the cap ends the chain.
+        while let Some(action) = queue.pop_front() {
+            match action {
+                Action::Start(i) => {
+                    let key = self.key_base + 1 + i as u64;
+                    match start_child(ctx, &self.nodes[i], key, &[]) {
+                        Ok(running) => self.running[i] = Some(running),
+                        Err(e) => {
+                            ctx.log(format_args!("cannot start {}: {e}", self.nodes[i].name));
+                            let now = clock_get();
+                            let more = self.supervisor.exited(i, Ended::Crash, now);
+                            self.log_end(ctx, i, "not started", Ended::Crash, now);
+                            queue.extend(more);
+                        }
+                    }
+                }
+                Action::Stop(i) => {
+                    if let Some(running) = self.running[i].take() {
+                        stop(&running);
+                        let status = after_exit(ctx, &self.nodes[i].name, running);
+                        ctx.log(format_args!(
+                            "stopped {} ({})",
+                            self.nodes[i].name,
+                            How(status)
+                        ));
+                    }
+                }
+                Action::GiveUp(i) => ctx.log(format_args!("gave up on {}", self.nodes[i].name)),
+                Action::Escalate => return Outcome::Escalate,
+            }
+        }
+        self.arm(ctx.port);
+        Outcome::Continue
+    }
+
+    /// Sets the timer to the earliest pending restart (or cancels it) and watches it on
+    /// `port`.
+    fn arm(&mut self, port: Handle) {
+        match self.supervisor.next_deadline() {
+            Some(deadline) => {
+                let _ = timer_set(self.timer, deadline);
+                if !self.timer_watched {
+                    self.timer_watched =
+                        wait_async(self.timer, SIG_SIGNALED, port, self.key_base).is_ok();
+                }
+            }
+            None => {
+                let _ = timer_cancel(self.timer);
+            }
+        }
+    }
+}

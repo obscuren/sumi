@@ -81,11 +81,11 @@ fn run() -> Result<ExitCode, String> {
     let _lock = lock_esp(&root)?;
     match cmd.as_str() {
         "build" => {
-            image::build(&root, &cmdline, false)?;
+            image::build(&root, &cmdline, false, false)?;
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
-            image::build(&root, &cmdline, false)?;
+            image::build(&root, &cmdline, false, false)?;
             write_disk(&root, false)?;
             let status = qemu::run(
                 &root,
@@ -123,7 +123,7 @@ fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String
     }
     let root = workspace_root();
     let _lock = lock_esp(&root)?;
-    image::build(&root, "", false)?;
+    image::build(&root, "", false, false)?;
     write_disk(&root, false)?;
     qemu::screenshot(&root, &out, after)?;
     println!("xtask: wrote {}", out.display());
@@ -162,7 +162,7 @@ const TEST_TIMEOUT: u64 = 120;
 /// Boots the ktest kernel once with `cmdline` on `cores` cores; returns whether it exited
 /// successfully and its output.
 fn boot_ktest(root: &Path, cmdline: &str, cores: u32) -> Result<qemu::Status, String> {
-    image::build(root, cmdline, true)?;
+    image::build(root, cmdline, true, false)?;
     write_disk(root, true)?;
     let status = qemu::run(root, qemu::Mode::Test, true, Some(TEST_TIMEOUT), cores)?;
     if !status.success {
@@ -178,58 +178,110 @@ fn boot_ktest(root: &Path, cmdline: &str, cores: u32) -> Result<qemu::Status, St
     Ok(status)
 }
 
-/// The normal boot check's script (non-test kernel and ramdisk): the ramdisk, then init
-/// (`mizu`) exchanging a message with `echo` and running the `cores` demo, as phase 5's init
-/// did.
+/// The normal boot check's script (non-test kernel and ramdisk): the ramdisk, the namespace
+/// service (`ma`) that init (`mizu`) starts, and the `cores` demo that the `apps` supervisor
+/// starts from `etc/services.conf`.
 const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "initrd",
         text: " files, ",
     },
     qemu::Step::Expect {
-        tag: "mizu",
-        text: "hello from userspace",
-    },
-    qemu::Step::Expect {
-        tag: "echo",
-        text: "message \"ping\" from pid ",
-    },
-    qemu::Step::Expect {
-        tag: "mizu",
-        text: "reply \"pong\" from pid ",
+        tag: "ma",
+        text: "namespace up",
     },
     qemu::Step::Expect {
         tag: "cores",
         text: "counter 400000 exact",
     },
-    qemu::Step::Expect {
-        tag: "mizu",
-        text: "cores exited with 0",
-    },
-    qemu::Step::Expect {
-        tag: "kmain",
-        text: "mizu: exited with 0",
-    },
 ];
 
-/// Lines that fail the normal boot check at once (besides a `PANIC` line).
-const NORMAL_BOOT_FAIL_ON: &[(&str, &str)] = &[
+/// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `mizu`
+/// never ends (carry 3), `ma` ending stops the system (spec §11.7), a config error starts
+/// nothing, and a job that holds anything after its process exited leaks.
+const SERVICES_FAIL_ON: &[(&str, &str)] = &[
+    ("kmain", "mizu: exited with"),
     ("kmain", "mizu: ended with"),
-    ("mizu", "cores killed by vector"),
+    ("mizu", "namespace service ma ended"),
+    ("mizu", "services.conf:"),
+    ("", "still holds"),
 ];
+
+/// Lines that fail the normal boot check at once (besides [`SERVICES_FAIL_ON`]): no shipped
+/// service crashes, fails to start or is given up on.
+const NORMAL_BOOT_FAIL_ON: &[(&str, &str)] = &[
+    ("", " crashed ("),
+    ("", "cannot start "),
+    ("", "gave up on "),
+];
+
+/// `SERVICES_FAIL_ON` and `extra`.
+fn fail_on(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    SERVICES_FAIL_ON.iter().chain(extra).copied().collect()
+}
 
 /// Seconds the normal boot check may take.
 const NORMAL_BOOT_TIMEOUT: u64 = 120;
 
 /// Boots the normal (non-test) kernel and ramdisk and checks [`NORMAL_BOOT`].
 fn normal_boot_check(root: &Path) -> Result<(), String> {
-    image::build(root, "", false)?;
+    image::build(root, "", false, false)?;
     write_disk(root, true)?;
     qemu::run_until(
         qemu::headless_command(root, qemu::CORES),
         NORMAL_BOOT,
-        NORMAL_BOOT_FAIL_ON,
+        &fail_on(NORMAL_BOOT_FAIL_ON),
         std::time::Duration::from_secs(NORMAL_BOOT_TIMEOUT),
+        None,
+    )
+}
+
+/// The services boot's script (spec §15.3): `selftest`'s checks pass, and `mizu` gives up on
+/// `crashy` (its restart cap) and on `flaky` (the supervisor whose child escalated), in any
+/// order.
+const SERVICES_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "ma",
+        text: "namespace up",
+    },
+    qemu::Step::Seen {
+        tag: "mizu",
+        text: "gave up on flaky",
+    },
+    qemu::Step::Seen {
+        tag: "mizu",
+        text: "gave up on crashy",
+    },
+    qemu::Step::Expect {
+        tag: "selftest",
+        text: "all checks passed",
+    },
+];
+
+/// Lines that fail the services boot at once (besides [`SERVICES_FAIL_ON`]).
+const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[("selftest", "FAILED")];
+
+/// Seconds the services boot may take.
+const SERVICES_BOOT_TIMEOUT: u64 = 300;
+
+/// The services boot's QEMU monitor socket (for `Step::Monitor`).
+const MONITOR_SOCKET: &str = "target/sumi/mon.sock";
+
+/// Boots the normal kernel with the test ramdisk (`user/testconf/services.conf` and the test
+/// services) and a fresh disk, and checks [`SERVICES_BOOT`].
+fn services_boot_check(root: &Path) -> Result<(), String> {
+    image::build(root, "", false, true)?;
+    write_disk(root, true)?;
+    let monitor = root.join(MONITOR_SOCKET);
+    let mut cmd = qemu::headless_command(root, qemu::CORES);
+    cmd.arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()));
+    qemu::run_until(
+        cmd,
+        SERVICES_BOOT,
+        &fail_on(SERVICES_BOOT_FAIL_ON),
+        std::time::Duration::from_secs(SERVICES_BOOT_TIMEOUT),
+        Some(&monitor),
     )
 }
 
@@ -253,7 +305,7 @@ const AP_FAIL_FLAG: &str = "sumi.test_ap_fail";
 const AP_FAIL_WARNING: &str = "given up on (test)";
 
 /// Host tests (default members only, never `--workspace`), kernel clippy (warnings are errors),
-/// the normal boot check ([`NORMAL_BOOT`]), then the in-kernel tests: one boot for all normal
+/// the normal boot check ([`NORMAL_BOOT`]), the services boot ([`SERVICES_BOOT`]), then the in-kernel tests: one boot for all normal
 /// tests, one boot per `should_panic` test,
 /// one boot with SIP off for [`SIP_OFF_TEST`], one with failed AP starts for [`AP_FAIL_TEST`],
 /// and one single-core boot for [`SMP1_TEST`]. All but the last run on [`qemu::CORES`] cores.
@@ -279,6 +331,13 @@ fn test(root: &Path) -> Result<ExitCode, String> {
     if ok {
         println!("xtask: normal boot check passed");
     }
+    let services = services_boot_check(root)
+        .inspect_err(|e| eprintln!("xtask: services boot failed: {e}"))
+        .is_ok();
+    if services {
+        println!("xtask: services boot passed");
+    }
+    ok &= services;
 
     let full = boot_ktest(root, "", qemu::CORES)?;
     ok &= full.success;

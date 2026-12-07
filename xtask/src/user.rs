@@ -9,8 +9,7 @@ use std::process::Command;
 enum Ramdisk {
     /// Every ramdisk.
     All,
-    /// Only the ramdisk of test builds (test services).
-    #[allow(dead_code, reason = "the test services of later tasks use it")]
+    /// Only the services boot's test ramdisk (test services).
     TestOnly,
 }
 
@@ -30,10 +29,10 @@ impl Program {
         self.embed.filter(|_| ktest)
     }
 
-    fn in_ramdisk(&self, ktest: bool) -> Option<&'static str> {
+    fn in_ramdisk(&self, test_ramdisk: bool) -> Option<&'static str> {
         match self.initrd {
             Some((path, Ramdisk::All)) => Some(path),
-            Some((path, Ramdisk::TestOnly)) if ktest => Some(path),
+            Some((path, Ramdisk::TestOnly)) if test_ramdisk => Some(path),
             _ => None,
         }
     }
@@ -62,9 +61,15 @@ const PROGRAMS: &[Program] = &[
     Program {
         package: "ma",
         bin: "ma",
-        // `ns_end_to_end` runs the embedded copy; `mizu` starts it from the ramdisk (Task 11).
+        // `ns_end_to_end` runs the embedded copy; `mizu` starts it from the ramdisk.
         embed: Some("SUMI_MA_ELF"),
         initrd: Some(("bin/ma", Ramdisk::All)),
+    },
+    Program {
+        package: "bunchin",
+        bin: "bunchin",
+        embed: None,
+        initrd: Some(("bin/bunchin", Ramdisk::All)),
     },
     Program {
         package: "testprogs",
@@ -282,6 +287,37 @@ const PROGRAMS: &[Program] = &[
         embed: Some("SUMI_TEST_NS_BOOTSTUB_ELF"),
         initrd: None,
     },
+    // The services boot's test services (`user/testconf/services.conf`).
+    Program {
+        package: "testprogs",
+        bin: "selftest",
+        embed: None,
+        initrd: Some(("bin/selftest", Ramdisk::TestOnly)),
+    },
+    Program {
+        package: "testprogs",
+        bin: "nschild",
+        embed: None,
+        initrd: Some(("bin/nschild", Ramdisk::TestOnly)),
+    },
+    Program {
+        package: "testprogs",
+        bin: "crashy",
+        embed: None,
+        initrd: Some(("bin/crashy", Ramdisk::TestOnly)),
+    },
+    Program {
+        package: "testprogs",
+        bin: "alwayscrash",
+        embed: None,
+        initrd: Some(("bin/alwayscrash", Ramdisk::TestOnly)),
+    },
+    Program {
+        package: "testprogs",
+        bin: "keeper",
+        embed: None,
+        initrd: Some(("bin/keeper", Ramdisk::TestOnly)),
+    },
 ];
 
 /// Built programs: `(name, ELF path)` pairs.
@@ -296,16 +332,17 @@ pub struct Built {
 }
 
 /// Builds the programs of a kernel build (`ktest` or not) into `target/user`: the ones it
-/// embeds (ktest builds only) and the ones its ramdisk holds.
+/// embeds (ktest builds only) and the ones its ramdisk holds (with the test services if
+/// `test_ramdisk`).
 ///
 /// `x86_64-unknown-none` defaults to static-pie (an `ET_DYN` image, which the kernel's ELF
 /// loader rejects), so programs are built with `-C relocation-model=static`, and linked at
 /// `0x400000` by `user/sumi-rt/user.ld`. They are built without debuginfo (the workspace
 /// release profile has it on), so the kernel image and the ramdisk stay small.
-pub fn build(root: &Path, ktest: bool) -> Result<Built, String> {
+pub fn build(root: &Path, ktest: bool, test_ramdisk: bool) -> Result<Built, String> {
     let programs: Vec<&Program> = PROGRAMS
         .iter()
-        .filter(|p| p.embedded(ktest).is_some() || p.in_ramdisk(ktest).is_some())
+        .filter(|p| p.embedded(ktest).is_some() || p.in_ramdisk(test_ramdisk).is_some())
         .collect();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let script = root.join("user/sumi-rt/user.ld");
@@ -323,6 +360,7 @@ pub fn build(root: &Path, ktest: bool) -> Result<Built, String> {
         .args(["build", "--target", "x86_64-unknown-none", "--release"])
         .args(["--target-dir", "target/user"]);
     let mut packages: Vec<&str> = programs.iter().map(|p| p.package).collect();
+    packages.sort_unstable();
     packages.dedup();
     for package in packages {
         cmd.args(["-p", package]);
@@ -344,7 +382,7 @@ pub fn build(root: &Path, ktest: bool) -> Result<Built, String> {
             .collect(),
         ramdisk: programs
             .iter()
-            .filter_map(|p| Some((p.in_ramdisk(ktest)?, out.join(p.bin))))
+            .filter_map(|p| Some((p.in_ramdisk(test_ramdisk)?, out.join(p.bin))))
             .collect(),
     })
 }

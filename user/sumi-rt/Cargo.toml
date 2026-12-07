@@ -10,6 +10,8 @@ bench = false
 
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-config = { path = "../../crates/sumi-config" }
+sumi-supervise = { path = "../../crates/sumi-supervise" }
 sumi-ns = { path = "../../crates/sumi-ns" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 # The heap's free list (`heap`); without the default `use_spin`: `sumi-rt`'s futex mutex

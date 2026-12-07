@@ -1,0 +1,120 @@
+//! The supervisor (`bunchin`, spec §12.1, §12.4): one program, run once per `[supervisor]`
+//! node below `mizu`, spawned under its node's name (so its log lines carry that tag).
+//!
+//! Bootstrap: `debug_log`; `ns` (its view, which always keeps `/boot`); `ns_bind` (its bind
+//! scope, if the config gives it one); `job` (its own job, its children's go below it);
+//! `name` (a channel holding one message: its node name).
+//!
+//! It reads `/boot/etc/services.conf` through its view, supervises the nodes whose `parent`
+//! is its name (`sumi_rt::supervise`, escalating), and when it gives up on a child stops the
+//! rest and exits with `EXIT_ESCALATE` (3): its own supervisor sees a crash and applies its
+//! policy to the whole subtree.
+//!
+//! Exit codes: 1 a bootstrap handle is missing; 2 no name; 3 it escalated; 4 the config did
+//! not load; 5 no port or timer; 6 the port failed.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use sumi_rt::supervise::{Children, Ctx, Outcome, REQUEST_NS, StatusName};
+use sumi_rt::{
+    MsgInfo, WAIT_FOREVER, bootstrap, channel_read, deadline_after, debug_format, debug_write,
+    exit, file, handle_close, ns, port_create, port_wait,
+};
+use sumi_supervise::EXIT_ESCALATE;
+
+/// Where the configuration is, in its view.
+const CONFIG: &str = "/boot/etc/services.conf";
+/// The largest configuration it reads.
+const CONFIG_MAX: usize = 64 << 10;
+/// Its children's port keys start here (the timer's is this one).
+const CHILDREN_KEY: u64 = 1;
+
+/// Its node name, from the `name` channel's one message.
+fn node_name(ch: sumi_rt::Handle) -> Option<String> {
+    let mut buf = [0u8; sumi_config::NAME_LEN_MAX];
+    let mut info = MsgInfo::default();
+    let read = channel_read(ch, &mut buf, &mut [], &mut info);
+    let _ = handle_close(ch);
+    read.ok()?;
+    let name = core::str::from_utf8(buf.get(..info.bytes as usize)?).ok()?;
+    Some(String::from(name))
+}
+
+/// The nodes it supervises, from the configuration in its view.
+fn children_of(view: sumi_rt::Handle, name: &str) -> Result<Vec<sumi_config::Node>, String> {
+    let (conn, _) = ns::open(view, CONFIG, 0, deadline_after(REQUEST_NS))
+        .map_err(|s| format!("{CONFIG}: {}", StatusName(s)))?;
+    let text = file::read_all(conn, CONFIG_MAX, deadline_after(REQUEST_NS));
+    let _ = handle_close(conn);
+    let text = text.map_err(|s| format!("{CONFIG}: {}", StatusName(s)))?;
+    let text = core::str::from_utf8(&text).map_err(|_| format!("{CONFIG}: not UTF-8"))?;
+    let config = sumi_config::parse(text)
+        .and_then(|c| c.check("/").map(|()| c))
+        .map_err(|e| format!("services.conf:{e}"))?;
+    Ok(config.children_of(name).cloned().collect())
+}
+
+#[unsafe(no_mangle)]
+fn main() -> i64 {
+    let mut boot = bootstrap();
+    let Some(log) = boot.take("debug_log") else {
+        return 1;
+    };
+    let (Some(view), Some(job), Some(name)) =
+        (boot.take("ns"), boot.take("job"), boot.take("name"))
+    else {
+        let _ = debug_write(log, "missing ns, job or name");
+        return 1;
+    };
+    let scope = boot.take("ns_bind");
+    let Some(name) = node_name(name) else {
+        let _ = debug_write(log, "no name");
+        return 2;
+    };
+    let nodes = match children_of(view, &name) {
+        Ok(nodes) => nodes,
+        Err(why) => {
+            let _ = debug_format(log, format_args!("{why}"));
+            return 4;
+        }
+    };
+    let Ok(port) = port_create() else {
+        let _ = debug_write(log, "no port");
+        return 5;
+    };
+    let ctx = Ctx {
+        log,
+        job,
+        view,
+        scope,
+        port,
+        hardware_authority: None,
+        identity_authority: None,
+        elf: None,
+    };
+    let Ok(mut children) = Children::new(nodes, true, CHILDREN_KEY) else {
+        let _ = debug_write(log, "no timer");
+        return 5;
+    };
+    if children.start(&ctx) == Outcome::Escalate {
+        exit(EXIT_ESCALATE);
+    }
+    loop {
+        let packet = match port_wait(port, WAIT_FOREVER) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = debug_format(log, format_args!("port_wait failed: {e:?}"));
+                return 6;
+            }
+        };
+        if children.owns(packet.key) && children.packet(&ctx, &packet) == Outcome::Escalate {
+            exit(EXIT_ESCALATE);
+        }
+    }
+}

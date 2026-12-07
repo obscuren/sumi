@@ -11,5 +11,8 @@ test = false
 bench = false
 
 [dependencies]
-sumi-rt = { path = "../sumi-rt" }
+sumi-bootfs = { path = "../../crates/sumi-bootfs" }
+sumi-config = { path = "../../crates/sumi-config" }
 sumi-initrd = { path = "../../crates/sumi-initrd" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../sumi-rt" }

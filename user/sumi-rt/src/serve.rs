@@ -14,12 +14,19 @@
 //! - **Shedding** (spec §7.4): a connection whose reply write fails (`ShouldWait`: the
 //!   client's queue is full; `NoMemory`: its job cannot pay; or its peer is gone) is closed
 //!   and the handler told.
+//! - **Failures** are decided by `sumi-ns`'s [`serve_failure`] (host-tested there; carried
+//!   item 6): only `PEER_CLOSED` closes `outgoing` or a connection on a read or watch. A read
+//!   or watch that fails for the service's own trouble (`NoMemory`: its handle table is full,
+//!   or it cannot pay for the watch) is logged ([`Server::set_log`]) and **stalls** that
+//!   channel: its message stays queued and nothing watches it until the server has let go of
+//!   something (closed a connection or handles it was sent), when stalled channels are watched
+//!   again. So a stall never spins.
 //!
 //! The server uses the port keys from [`KEY_BASE`] up; a program may watch other things on
 //! the same port with keys below it and pass the server only its own packets
 //! ([`Server::owns`], [`Server::dispatch`]).
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -28,12 +35,13 @@ use sumi_proto::dir::{self, OnOpen};
 use sumi_proto::header::Header;
 use sumi_proto::{OK, Status};
 
-pub use sumi_ns::admission::Admission;
+pub use sumi_ns::admission::{Admission, serve_failure};
+pub use sumi_ns::server::{Next, Op};
 pub use sumi_ns::{CONNECTIONS_PER_PID, PerPid};
 
 use crate::{
     Error, Handle, MsgInfo, Packet, SIG_PEER_CLOSED, SIG_READABLE, Stamp, WAIT_FOREVER,
-    channel_read, channel_write, handle_close, port_wait, wait_async,
+    channel_read, channel_write, debug_format, handle_close, port_wait, wait_async,
 };
 
 /// The first port key a [`Server`] uses (bit 62); `outgoing` is watched under it, and its
@@ -123,6 +131,12 @@ pub struct Server {
     admission: Admission,
     next: u64,
     buf: Vec<u8>,
+    /// The keys of stalled channels (see the module docs).
+    stalled: BTreeSet<u64>,
+    /// Whether the server let go of something since stalled channels were last watched again.
+    released: bool,
+    /// Where stalls are logged (none: not logged).
+    log: Option<Handle>,
 }
 
 fn close_all(handles: &[Handle]) {
@@ -142,7 +156,15 @@ impl Server {
             admission: Admission::new(),
             next: KEY_BASE + 1,
             buf: vec![0u8; MSG_MAX_BYTES],
+            stalled: BTreeSet::new(),
+            released: false,
+            log: None,
         })
+    }
+
+    /// Logs the server's own trouble (a stalled channel) through `log`.
+    pub fn set_log(&mut self, log: Handle) {
+        self.log = Some(log);
     }
 
     /// Whether the packet key `key` is the server's.
@@ -170,19 +192,68 @@ impl Server {
 
     /// Handles one packet of the server's ([`Server::owns`]): reads at most one message from
     /// the connection it names and watches the connection again, or drops the connection if
-    /// it is gone.
+    /// it is gone, or stalls it (see the module docs). Then watches stalled channels again if
+    /// the server let go of something.
     pub fn dispatch(&mut self, packet: &Packet, handler: &mut impl Handler) {
-        let key = packet.key;
-        let (end, from) = if key == KEY_BASE {
-            match self.outgoing {
-                Some(end) => (end, None),
-                None => return,
-            }
+        self.dispatch_one(packet.key, handler);
+        self.retry(handler);
+    }
+
+    /// The channel of `key`: its end and where it came from (`None`: `outgoing`).
+    fn end(&self, key: u64) -> Option<(Handle, Option<u64>)> {
+        if key == KEY_BASE {
+            self.outgoing.map(|end| (end, None))
         } else {
-            match self.conns.get(&key) {
-                Some(c) => (c.end, Some(key)),
-                None => return,
+            self.conns.get(&key).map(|c| (c.end, Some(key)))
+        }
+    }
+
+    /// What a failed `op` with `error` on the channel `from` does (see [`serve_failure`]).
+    fn failed(&mut self, from: Option<u64>, op: Op, error: Error, handler: &mut impl Handler) {
+        match serve_failure(op, from.is_none(), error) {
+            Next::Shed => self.drop_end(from, handler),
+            Next::Carry => {}
+            Next::Stall => {
+                let key = from.unwrap_or(KEY_BASE);
+                if let Some(log) = self.log {
+                    let _ = debug_format(
+                        log,
+                        format_args!("connection {key:#x} stalls: {op:?} {error:?}"),
+                    );
+                }
+                self.stalled.insert(key);
             }
+        }
+    }
+
+    /// Watches the channel of `key` again; a failure goes by [`Server::failed`].
+    fn watch(&mut self, key: u64, handler: &mut impl Handler) {
+        if let Some((end, from)) = self.end(key)
+            && let Err(e) = wait_async(end, SIG_READABLE | SIG_PEER_CLOSED, self.port, key)
+        {
+            self.failed(from, Op::Watch, e, handler);
+        }
+    }
+
+    /// Watches stalled channels again, if the server let go of something since they stalled
+    /// (one that fails again stalls again, without letting go of anything).
+    fn retry(&mut self, handler: &mut impl Handler) {
+        if !self.released || self.stalled.is_empty() {
+            return;
+        }
+        self.released = false;
+        for key in core::mem::take(&mut self.stalled) {
+            self.watch(key, handler);
+        }
+    }
+
+    fn dispatch_one(&mut self, key: u64, handler: &mut impl Handler) {
+        // A stalled channel is watched again by `retry` alone.
+        if self.stalled.contains(&key) {
+            return;
+        }
+        let Some((end, from)) = self.end(key) else {
+            return;
         };
         let mut handles = [Handle(0); MSG_MAX_HANDLES];
         let mut info = MsgInfo::default();
@@ -194,23 +265,22 @@ impl Server {
                 self.message(from, &msg[..len], &info, handles, handler);
                 self.buf = msg;
             }
-            // Spurious: nothing queued, the peer still there.
-            Err(Error::ShouldWait) => {}
-            // Gone (`PeerClosed`), or unreadable.
-            Err(_) => return self.drop_end(from, handler),
+            Err(e) => {
+                self.failed(from, Op::Read, e, handler);
+                // Gone, or stalled: not watched again now.
+                if self.end(key).is_none() || self.stalled.contains(&key) {
+                    return;
+                }
+            }
         }
-        // The message may have shed the connection.
-        let still = match from {
-            None => self.outgoing.is_some(),
-            Some(conn) => self.conns.contains_key(&conn),
-        };
-        if still && wait_async(end, SIG_READABLE | SIG_PEER_CLOSED, self.port, key).is_err() {
-            self.drop_end(from, handler);
-        }
+        // The message may have shed the connection (then there is nothing to watch).
+        self.watch(key, handler);
     }
 
     /// Closes `outgoing` (`None`) or the connection `from`, telling the handler.
     fn drop_end(&mut self, from: Option<u64>, handler: &mut impl Handler) {
+        self.released = true;
+        self.stalled.remove(&from.unwrap_or(KEY_BASE));
         match from {
             None => {
                 if let Some(end) = self.outgoing.take() {
@@ -239,8 +309,13 @@ impl Server {
         match (from, is_open) {
             (_, true) => self.open(from, msg, info, handles, handler),
             // Only opens come on `outgoing`.
-            (None, false) => close_all(handles),
+            (None, false) => {
+                self.released |= !handles.is_empty();
+                close_all(handles);
+            }
             (Some(conn), false) => {
+                // The handler keeps or closes them: either way, worth a retry of stalled ones.
+                self.released |= !handles.is_empty();
                 if let Some(reply) = handler.request(conn, msg, info, handles) {
                     self.reply(conn, reply, handler);
                 }
@@ -260,6 +335,7 @@ impl Server {
         let Some((&end, extra)) = handles.split_first() else {
             return;
         };
+        self.released |= !extra.is_empty();
         close_all(extra);
         let conn = self.next;
         let admitted =
@@ -276,6 +352,7 @@ impl Server {
         let (open, kind) = match admitted {
             Ok(admitted) => admitted,
             Err(status) => {
+                self.released = true;
                 let _ = on_open(end, status, 0);
                 return;
             }
@@ -283,14 +360,13 @@ impl Server {
         self.next += 1;
         if on_open(end, OK, kind).is_err() {
             // `end` is closed.
+            self.released = true;
             self.admission.closed(open.pid);
             handler.closed(conn);
             return;
         }
         self.conns.insert(conn, Conn { end, pid: open.pid });
-        if wait_async(end, SIG_READABLE | SIG_PEER_CLOSED, self.port, conn).is_err() {
-            self.drop_end(Some(conn), handler);
-        }
+        self.watch(conn, handler);
     }
 
     /// Writes `reply` on `conn`; sheds the connection if that fails.
@@ -299,9 +375,10 @@ impl Server {
             close_all(&reply.handles);
             return;
         };
-        if channel_write(c.end, &reply.bytes, &reply.handles).is_err() {
+        if let Err(e) = channel_write(c.end, &reply.bytes, &reply.handles) {
+            self.released |= !reply.handles.is_empty();
             close_all(&reply.handles);
-            self.drop_end(Some(conn), handler);
+            self.failed(Some(conn), Op::Write, e, handler);
         }
     }
 }

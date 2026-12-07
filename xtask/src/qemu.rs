@@ -223,6 +223,98 @@ pub fn run(
 pub enum Step<'a> {
     /// Wait for a log line with this tag (empty: any) whose message contains `text`.
     Expect { tag: &'a str, text: &'a str },
+    /// Like `Expect`, but in any order: met by a matching line at any time during the run,
+    /// before or after the steps around it. The script is done when every step is met.
+    Seen { tag: &'a str, text: &'a str },
+    /// Send this command to the QEMU monitor (HMP) once the steps before it are met; the
+    /// run needs a monitor socket.
+    #[allow(dead_code, reason = "Task 12's input boot drives the monitor")]
+    Monitor(&'a str),
+}
+
+/// A QEMU human monitor (HMP) on a unix socket (`-monitor unix:<path>,server,nowait`).
+pub struct Monitor {
+    stream: std::os::unix::net::UnixStream,
+}
+
+/// How long [`Monitor::connect`] waits for QEMU to open its socket, and a command for its
+/// answer.
+const MONITOR_WAIT: Duration = Duration::from_secs(10);
+
+/// The monitor's prompt, after its greeting and after each command's answer.
+const MONITOR_PROMPT: &str = "(qemu) ";
+
+impl Monitor {
+    /// Connects to the monitor at `path`, retrying until QEMU has opened it (for up to 10 s),
+    /// and reads its greeting.
+    pub fn connect(path: &Path) -> Result<Monitor, String> {
+        Self::connect_within(path, MONITOR_WAIT)
+    }
+
+    /// [`Monitor::connect`], waiting up to `wait` for the socket.
+    fn connect_within(path: &Path, wait: Duration) -> Result<Monitor, String> {
+        let deadline = Instant::now() + wait;
+        let stream = loop {
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(s) => break s,
+                Err(e) if Instant::now() >= deadline => {
+                    return Err(format!(
+                        "cannot connect to the QEMU monitor {}: {e}",
+                        path.display()
+                    ));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        let mut monitor = Monitor { stream };
+        monitor.until_prompt()?;
+        Ok(monitor)
+    }
+
+    /// Sends `command` (one line) and returns the monitor's answer, up to its next prompt
+    /// (ANSI stripped; the echoed command included).
+    pub fn command(&mut self, command: &str) -> Result<String, String> {
+        use std::io::Write;
+        if command.contains(['\n', '\r']) {
+            return Err(format!("a monitor command is one line: {command:?}"));
+        }
+        self.stream
+            .write_all(format!("{command}\n").as_bytes())
+            .map_err(|e| format!("monitor: cannot send {command:?}: {e}"))?;
+        self.until_prompt()
+    }
+
+    /// Reads until the prompt (for up to 10 s); what came before it.
+    fn until_prompt(&mut self) -> Result<String, String> {
+        use std::io::Read;
+        let deadline = Instant::now() + MONITOR_WAIT;
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let text = strip_ansi(&String::from_utf8_lossy(&got));
+            if let Some(answer) = text.strip_suffix(MONITOR_PROMPT) {
+                return Ok(answer.to_owned());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("monitor: no prompt after {text:?}"));
+            }
+            self.stream
+                .set_read_timeout(Some(left))
+                .map_err(|e| format!("monitor: {e}"))?;
+            match self.stream.read(&mut buf) {
+                Ok(0) => return Err("monitor: QEMU closed the socket".into()),
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("monitor: {e}")),
+            }
+        }
+    }
 }
 
 /// How many serial lines a failed boot check quotes.
@@ -297,16 +389,29 @@ enum Progress {
 /// Walks a boot check's script over serial lines (the pure part of [`run_until`]).
 struct Script<'a> {
     steps: &'a [Step<'a>],
+    /// The next ordered step (`Expect` or `Monitor`).
     next: usize,
+    /// Which steps are met (the `Seen` ones in any order).
+    met: Vec<bool>,
     fail_on: &'a [(&'a str, &'a str)],
 }
 
 impl<'a> Script<'a> {
     fn new(steps: &'a [Step<'a>], fail_on: &'a [(&'a str, &'a str)]) -> Self {
-        Self {
+        let mut script = Self {
             steps,
             next: 0,
+            met: vec![false; steps.len()],
             fail_on,
+        };
+        script.skip_met();
+        script
+    }
+
+    /// Moves `next` past the `Seen` steps (met or not: they do not hold the order up).
+    fn skip_met(&mut self) {
+        while let Some(Step::Seen { .. }) = self.steps.get(self.next) {
+            self.next += 1;
         }
     }
 
@@ -322,42 +427,89 @@ impl<'a> Script<'a> {
         {
             return Progress::Failed(format!("line matched ({tag:?}, {text:?}): {}", line.trim()));
         }
+        for (i, step) in self.steps.iter().enumerate() {
+            if let Step::Seen { tag, text } = step
+                && matches(line, tag, text)
+            {
+                self.met[i] = true;
+            }
+        }
         if let Some(Step::Expect { tag, text }) = self.steps.get(self.next)
             && matches(line, tag, text)
         {
+            self.met[self.next] = true;
             self.next += 1;
+            self.skip_met();
         }
         self.progress()
     }
 
+    /// The monitor command the script has reached, if any; the caller sends it and calls
+    /// [`Script::sent`].
+    fn monitor_command(&self) -> Option<&'a str> {
+        match self.steps.get(self.next) {
+            Some(Step::Monitor(command)) => Some(command),
+            _ => None,
+        }
+    }
+
+    /// The monitor command [`Script::monitor_command`] gave was sent.
+    fn sent(&mut self) {
+        if self.monitor_command().is_some() {
+            self.met[self.next] = true;
+            self.next += 1;
+            self.skip_met();
+        }
+    }
+
     fn progress(&self) -> Progress {
-        if self.next == self.steps.len() {
+        if self.met.iter().all(|&m| m) {
             Progress::Done
         } else {
             Progress::Waiting
         }
     }
 
-    /// The step the script waits for, for an error.
+    /// The steps the script waits for, for an error.
     fn waiting_for(&self) -> String {
-        match self.steps.get(self.next) {
-            Some(step) => format!("step {} {step:?}", self.next + 1),
-            None => "nothing".into(),
+        let waiting: Vec<String> = self
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|&(i, step)| {
+                !self.met[i] && (i == self.next || matches!(step, Step::Seen { .. }))
+            })
+            .map(|(i, step)| format!("step {} {step:?}", i + 1))
+            .collect();
+        if waiting.is_empty() {
+            "nothing".into()
+        } else {
+            waiting.join(", ")
         }
     }
 }
 
 /// Runs a boot check: starts `cmd` (a QEMU command, e.g. [`headless_command`]), streams its
-/// serial output line by line (echoed, ANSI stripped for matching), and walks `script` in
-/// order. Fails at once on a `PANIC` line or a line matching any `fail_on` `(tag, text)`, if
-/// QEMU exits first, or after `timeout`; the error names the step it was waiting for and
-/// quotes the last 40 lines. QEMU is killed when done.
+/// serial output line by line (echoed, ANSI stripped for matching), and walks `script`: the
+/// `Expect` and `Monitor` steps in order, the `Seen` steps in any. `Monitor` steps go to the
+/// QEMU monitor at `monitor` (a unix socket `cmd` opens; connected to at the first such step).
+/// Fails at once on a `PANIC` line or a line matching any `fail_on` `(tag, text)`, if QEMU
+/// exits first, if a monitor command fails, or after `timeout`; the error names the steps it
+/// was waiting for and quotes the last 40 lines. QEMU is killed when done.
 pub fn run_until(
     mut cmd: Command,
     script: &[Step],
     fail_on: &[(&str, &str)],
     timeout: Duration,
+    monitor: Option<&Path>,
 ) -> Result<(), String> {
+    if let Some(path) = monitor {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
+        }
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -377,7 +529,27 @@ pub fn run_until(
     let deadline = Instant::now() + timeout;
     let mut script = Script::new(script, fail_on);
     let mut last: VecDeque<String> = VecDeque::with_capacity(QUOTED_LINES);
+    let mut connected: Option<Monitor> = None;
     let result = loop {
+        if let Some(command) = script.monitor_command() {
+            let sent = match (&mut connected, monitor) {
+                (Some(m), _) => m.command(command),
+                (None, Some(path)) => Monitor::connect(path).and_then(|mut m| {
+                    let answer = m.command(command);
+                    connected = Some(m);
+                    answer
+                }),
+                (None, None) => Err("a Monitor step, but no monitor socket".into()),
+            };
+            match sent {
+                Ok(answer) => {
+                    println!("xtask: monitor {command:?}: {}", answer.trim());
+                    script.sent();
+                    continue;
+                }
+                Err(e) => break Err(e),
+            }
+        }
         if script.progress() == Progress::Done {
             break Ok(());
         }
@@ -401,9 +573,13 @@ pub fn run_until(
             break Err(why);
         }
     };
+    drop(connected);
     let _ = child.kill();
     let _ = child.wait();
     let _ = reader.join();
+    if let Some(path) = monitor {
+        let _ = std::fs::remove_file(path);
+    }
     result.map_err(|why| {
         let quoted: Vec<&str> = last.iter().map(String::as_str).collect();
         format!(
@@ -512,5 +688,144 @@ mod tests {
             s.feed("  1.000  bunchin  job still holds 3 pages"),
             Progress::Failed(_)
         ));
+    }
+
+    #[test]
+    fn seen_steps_are_met_in_any_order() {
+        let steps: &[Step] = &[
+            Step::Seen {
+                tag: "mizu",
+                text: "gave up on flaky",
+            },
+            Step::Expect {
+                tag: "selftest",
+                text: "all checks passed",
+            },
+            Step::Seen {
+                tag: "mizu",
+                text: "gave up on crashy",
+            },
+        ];
+        // The later `Seen` before everything, the `Expect` next, the first `Seen` last.
+        let mut s = Script::new(steps, &[]);
+        assert_eq!(
+            s.feed("  1.000  mizu     gave up on crashy"),
+            Progress::Waiting
+        );
+        assert_eq!(
+            s.feed("  2.000  selftest all checks passed"),
+            Progress::Waiting
+        );
+        assert_eq!(
+            s.waiting_for(),
+            "step 1 Seen { tag: \"mizu\", text: \"gave up on flaky\" }"
+        );
+        assert_eq!(
+            s.feed("  3.000  bunchin  gave up on flaky"),
+            Progress::Waiting,
+            "wrong tag"
+        );
+        assert_eq!(s.feed("  4.000  mizu     gave up on flaky"), Progress::Done);
+        // `Expect` steps stay ordered among themselves.
+        let steps: &[Step] = &[
+            Step::Expect {
+                tag: "a",
+                text: "1",
+            },
+            Step::Seen {
+                tag: "b",
+                text: "x",
+            },
+            Step::Expect {
+                tag: "a",
+                text: "2",
+            },
+        ];
+        let mut s = Script::new(steps, &[]);
+        assert_eq!(s.feed("  0.100  a  2"), Progress::Waiting);
+        assert_eq!(s.feed("  0.200  a  1"), Progress::Waiting);
+        assert_eq!(s.feed("  0.300  b  x"), Progress::Waiting);
+        assert!(s.waiting_for().starts_with("step 3"));
+        assert_eq!(s.feed("  0.400  a  2"), Progress::Done);
+    }
+
+    #[test]
+    fn monitor_steps_come_in_order() {
+        let steps: &[Step] = &[
+            Step::Expect {
+                tag: "a",
+                text: "up",
+            },
+            Step::Monitor("sendkey a"),
+            Step::Seen {
+                tag: "b",
+                text: "x",
+            },
+            Step::Monitor("sendkey b"),
+            Step::Expect {
+                tag: "a",
+                text: "got",
+            },
+        ];
+        let mut s = Script::new(steps, &[]);
+        assert_eq!(s.monitor_command(), None);
+        assert_eq!(s.feed("  0.100  a  got"), Progress::Waiting, "not yet");
+        assert_eq!(s.feed("  0.200  a  up"), Progress::Waiting);
+        assert_eq!(s.monitor_command(), Some("sendkey a"));
+        s.sent();
+        // The `Seen` step does not hold the next command up.
+        assert_eq!(s.monitor_command(), Some("sendkey b"));
+        s.sent();
+        assert_eq!(s.monitor_command(), None);
+        assert_eq!(s.feed("  0.300  a  got"), Progress::Waiting, "b x unseen");
+        assert_eq!(s.feed("  0.400  b  x"), Progress::Done);
+    }
+
+    #[test]
+    fn monitor_speaks_hmp_over_the_socket() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("sumi-xtask-mon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mon.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        // A fake QEMU: a greeting and a prompt (with the escapes QEMU sends), then for each
+        // line an echo, an answer and a prompt; the answer arrives in pieces.
+        let qemu = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(b"QEMU 10.0.0 monitor - type 'help' for more information\r\n\x1b[K(qemu) ")
+                .unwrap();
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            let mut commands = Vec::new();
+            while s.read(&mut byte).unwrap_or(0) == 1 {
+                if byte[0] != b'\n' {
+                    line.push(byte[0]);
+                    continue;
+                }
+                let command = String::from_utf8(std::mem::take(&mut line)).unwrap();
+                s.write_all(format!("{command}\r\n").as_bytes()).unwrap();
+                s.write_all(b"VM status: ").unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                s.write_all(b"running\r\n(qemu) ").unwrap();
+                commands.push(command);
+            }
+            commands
+        });
+        let mut m = Monitor::connect(&path).unwrap();
+        let answer = m.command("info status").unwrap();
+        assert!(answer.contains("VM status: running"), "{answer:?}");
+        assert!(m.command("info status").unwrap().contains("running"));
+        assert!(m.command("two\nlines").is_err());
+        drop(m);
+        assert_eq!(qemu.join().unwrap(), ["info status", "info status"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        // No socket: refused within the bounded wait.
+        let missing = std::env::temp_dir().join("sumi-xtask-no-such-monitor.sock");
+        let started = Instant::now();
+        assert!(Monitor::connect_within(&missing, Duration::from_millis(200)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

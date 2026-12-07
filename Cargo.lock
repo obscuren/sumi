@@ -21,6 +21,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "bunchin"
+version = "0.1.0"
+dependencies = [
+ "sumi-config",
+ "sumi-rt",
+ "sumi-supervise",
+]
+
+[[package]]
 name = "const_fn"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -46,6 +55,7 @@ dependencies = [
 name = "echo"
 version = "0.1.0"
 dependencies = [
+ "sumi-proto",
  "sumi-rt",
 ]
 
@@ -120,7 +130,10 @@ dependencies = [
 name = "mizu"
 version = "0.1.0"
 dependencies = [
+ "sumi-bootfs",
+ "sumi-config",
  "sumi-initrd",
+ "sumi-proto",
  "sumi-rt",
 ]
 
@@ -247,8 +260,10 @@ version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "sumi-abi",
+ "sumi-config",
  "sumi-ns",
  "sumi-proto",
+ "sumi-supervise",
 ]
 
 [[package]]

@@ -1,171 +1,372 @@
-//! Init (`mizu`), the first userspace program, started by the kernel from the ramdisk. For now
-//! it does what phase 5's init did, with its programs read from the ramdisk: starts `echo` as
-//! uid 1000 in a limited child job, exchanges a stamped message with it, and waits for it to
-//! exit; then starts the `cores` demo in the same job, waits for it, and logs its exit code.
+//! Init (`mizu`, spec §12.5): the first userspace program, started by the kernel from the
+//! ramdisk, and the root supervisor. It never exits.
+//!
+//! 1. Takes its bootstrap handles and maps the ramdisk (sized from the archive itself,
+//!    `sumi_initrd::archive_len`).
+//! 2. Creates the `system` job; everything else lives below it.
+//! 3. Serves `/boot` (`sumi-bootfs`'s tree of the ramdisk) on the node connection it gives the
+//!    namespace service, through `sumi_rt::serve::Server`.
+//! 4. Starts `ma` in a job below `system` (spec §11.5's limits) with `boot` and `admin`, and
+//!    keeps `admin`'s client end as its own system-view connection (scope `/`). `ma` is never
+//!    restarted (§11.7): when it ends, `mizu` logs it, kills `system` and waits forever.
+//! 5. Parses `etc/services.conf`; on an error logs `services.conf:N: reason` and starts
+//!    nothing from it.
+//! 6. Starts its direct children in config order (`sumi_rt::supervise`, never escalating),
+//!    then runs its loop on one port: `/boot` requests, children's exits, `ma`'s exit and the
+//!    restart timer.
+//!
+//! Exit codes (it returns only if it cannot go on): 1 a bootstrap handle is missing; 2 the
+//! ramdisk cannot be mapped; 3 no port, job, timer or `/boot` server; 4 the port failed.
 #![no_std]
 #![no_main]
 
-use sumi_initrd::Archive;
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use sumi_bootfs::{NodeId, Response, Tree, get_vmo_reply, status_reply};
+use sumi_config::{BOOT, ROOT};
+use sumi_initrd::{Archive, BLOCK};
+use sumi_proto::header::Header;
+use sumi_proto::{BAD_MESSAGE, Status, dir, from_error};
+use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
+use sumi_rt::supervise::{Children, Ctx, How};
 use sumi_rt::{
-    Error, Handle, JobLimits, MsgInfo, SIG_EXITED, STATUS_EXITED, SpawnIdentity, WAIT_FOREVER,
-    bootstrap, channel_create, channel_read_blocking, channel_write, debug_format, debug_write,
-    handle_duplicate, job_create, process_status, rights, spawn, vm, vmo_create, vmo_read,
-    vmo_write, wait_one,
+    Error, Handle, JobLimits, MsgInfo, Packet, SIG_EXITED, WAIT_FOREVER, bootstrap, channel_create,
+    debug_format, debug_write, handle_close, handle_duplicate, job_create, job_kill, port_create,
+    port_wait, process_status, rights, spawn, vm, vmo_create, vmo_create_charged, vmo_read,
+    vmo_write, wait_async,
 };
 
-/// The most pages a ramdisk may have (1 GiB), which bounds the size search.
-const INITRD_MAX_PAGES: u64 = 1 << 18;
-
 const PAGE: u64 = 4096;
+/// The largest ramdisk `mizu` maps (1 GiB).
+const INITRD_MAX: usize = 1 << 30;
+/// `ma`'s exit is watched under this key; the children from [`CHILDREN_KEY`] up, and the
+/// `/boot` server from `serve::KEY_BASE` up.
+const MA_KEY: u64 = 1;
+const CHILDREN_KEY: u64 = 0x100;
+/// The namespace service's job (spec §11.5).
+const MA_LIMITS: JobLimits = JobLimits {
+    kernel_bytes: 8 << 20,
+    frames: 8192,
+    processes: 1,
+    threads: 1,
+    max_priority: 24,
+};
+/// The rights of the memory objects `GetVmo` hands out: a copy, never writable.
+const COPY_RIGHTS: u32 = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a debug-log handle a child gets.
+const LOG_RIGHTS: u32 = rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
 
-/// The size of the memory object `h` in bytes (a whole number of pages), found by reading one
-/// byte at page boundaries: reading at or past the end is refused. Needs [`rights::READ`].
-fn object_size(h: Handle) -> Result<u64, Error> {
-    let past = |page: u64| vmo_read(h, page * PAGE, &mut [0u8; 1]).is_err();
-    if past(0) {
-        return Err(Error::Invalid);
+fn close(handles: &[Handle]) {
+    for &h in handles {
+        let _ = handle_close(h);
     }
-    // `lo` pages are known to lie inside, `hi` pages to reach past the end.
-    let mut hi = 1;
-    while !past(hi) {
-        hi *= 2;
-        if hi > INITRD_MAX_PAGES {
-            return Err(Error::Invalid);
-        }
-    }
-    let mut lo = hi / 2;
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if past(mid) {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    Ok(hi * PAGE)
 }
 
-/// Maps the ramdisk object `initrd` read-only (wherever [`vm::map_anywhere`] puts it) and
-/// returns its archive.
-fn map_initrd(initrd: Handle) -> Result<Archive<'static>, Error> {
-    let size = object_size(initrd)?;
+/// Maps the ramdisk object `initrd` read-only and returns its bytes. Its length comes from
+/// the archive's own headers (carried item 4); the object must end at that length rounded up
+/// to a page (nothing readable past it), so the mapping covers exactly the object.
+fn map_initrd(initrd: Handle) -> Result<&'static [u8], Error> {
+    let len = sumi_initrd::archive_len(
+        |at, block: &mut [u8; BLOCK]| vmo_read(initrd, at as u64, block).is_ok(),
+        INITRD_MAX,
+    )
+    .map_err(|_| Error::Invalid)?;
+    let size = (len as u64).next_multiple_of(PAGE);
+    if vmo_read(initrd, size, &mut [0u8; 1]).is_ok() {
+        // The object is larger than its archive: the mapping would not cover it.
+        return Err(Error::Invalid);
+    }
     let base = vm::map_anywhere(initrd, size, 0)?;
     // SAFETY: the object's `size` bytes are mapped readable at `base` from here on (mizu never
     // unmaps them), and the handle lacks WRITE, so no one changes them through it.
-    let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, size as usize) };
-    Ok(Archive::new(bytes))
+    Ok(unsafe { core::slice::from_raw_parts(base as *const u8, size as usize) })
 }
 
-/// A fresh memory object holding the ramdisk file `path`, to spawn from.
-fn program(archive: &Archive, path: &str) -> Result<Handle, Error> {
-    let elf = archive.find(path).ok_or(Error::Invalid)?;
-    let vmo = vmo_create(elf.len() as u64)?;
-    vmo_write(vmo, 0, elf)?;
+/// The `/boot` server's handler: the tree, and what each connection is a connection to.
+struct Boot<'a> {
+    tree: &'a Tree<'static>,
+    /// Each accepted connection's node, and whether it is a node connection (`NODE`).
+    conns: BTreeMap<u64, (NodeId, bool)>,
+}
+
+impl Handler for Boot<'_> {
+    fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
+        let from = match open.from {
+            None => Tree::root(),
+            Some(conn) => self.conns.get(&conn).map_or(Tree::root(), |&(n, _)| n),
+        };
+        let node = self.tree.lookup(from, open.path)?;
+        self.conns
+            .insert(open.conn, (node, open.flags & dir::NODE != 0));
+        Ok(self.tree.kind(node))
+    }
+
+    fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
+        let Some(&(node, node_conn)) = self.conns.get(&conn) else {
+            close(handles);
+            return None;
+        };
+        let bytes = match self.tree.request(node, node_conn, msg) {
+            Response::Reply(bytes) => {
+                close(handles);
+                bytes
+            }
+            Response::GetVmo { header, data } => return Some(get_vmo(&header, data, handles)),
+        };
+        Some(Reply {
+            bytes,
+            handles: Vec::new(),
+        })
+    }
+
+    fn closed(&mut self, conn: u64) {
+        self.conns.remove(&conn);
+    }
+}
+
+/// Answers a `GetVmo` for `data`: a copy in a memory object charged to the quota that came
+/// with it (closed either way).
+fn get_vmo(header: &Header, data: &[u8], handles: &[Handle]) -> Reply {
+    let status = |s: Status| Reply {
+        bytes: status_reply(header, s),
+        handles: Vec::new(),
+    };
+    let &[quota] = handles else {
+        close(handles);
+        return status(BAD_MESSAGE);
+    };
+    let vmo = vmo_create_charged(quota, (data.len() as u64).max(1));
+    close(&[quota]);
+    let copy = vmo.and_then(|vmo| {
+        let made = vmo_write(vmo, 0, data).and_then(|()| handle_duplicate(vmo, COPY_RIGHTS));
+        close(&[vmo]);
+        made
+    });
+    match copy {
+        Ok(copy) => Reply {
+            bytes: get_vmo_reply(header, data.len() as u64),
+            handles: vec![copy],
+        },
+        Err(e) => status(from_error(e)),
+    }
+}
+
+/// A fresh memory object holding the ramdisk file at `path` (a `/boot` path), to spawn from.
+fn program(tree: &Tree, path: &str) -> Result<Handle, Error> {
+    let rest = path
+        .strip_prefix(BOOT)
+        .and_then(|r| r.strip_prefix('/'))
+        .ok_or(Error::Invalid)?;
+    let data = tree
+        .lookup(Tree::root(), rest)
+        .ok()
+        .and_then(|n| tree.file(n))
+        .ok_or(Error::Invalid)?;
+    let vmo = vmo_create((data.len() as u64).max(1))?;
+    if let Err(e) = vmo_write(vmo, 0, data) {
+        close(&[vmo]);
+        return Err(e);
+    }
     Ok(vmo)
+}
+
+/// Starts the namespace service (spec §11.5): in a job of its own below `system`, with
+/// `debug_log`, `boot` and `admin`. Returns its process (`WAIT | MANAGE`), watched for its
+/// exit on `port`.
+fn start_ma(
+    tree: &Tree,
+    log: Handle,
+    system: Handle,
+    port: Handle,
+    boot: Handle,
+    admin: Handle,
+) -> Result<Handle, Error> {
+    let elf = program(tree, "/boot/bin/ma");
+    let job = job_create(system, &MA_LIMITS);
+    let child_log = handle_duplicate(log, LOG_RIGHTS);
+    let (elf, job, child_log) = match (elf, job, child_log) {
+        (Ok(e), Ok(j), Ok(l)) => (e, j, l),
+        (e, j, l) => {
+            for h in [e, j, l].into_iter().flatten() {
+                close(&[h]);
+            }
+            close(&[boot, admin]);
+            return Err(Error::NoMemory);
+        }
+    };
+    let spawned = spawn(
+        job,
+        elf,
+        &[child_log, boot, admin],
+        b"debug_log\0boot\0admin\0",
+        "ma",
+        None,
+    );
+    close(&[elf]);
+    let process = match spawned {
+        Ok((_, p)) => p,
+        Err(e) => {
+            close(&[child_log, boot, admin, job]);
+            return Err(e);
+        }
+    };
+    // `ma`'s job is closed: it ends with `ma`, and `system` covers it.
+    close(&[job]);
+    let kept = handle_duplicate(process, rights::WAIT | rights::MANAGE);
+    close(&[process]);
+    let kept = kept?;
+    wait_async(kept, SIG_EXITED, port, MA_KEY)?;
+    Ok(kept)
+}
+
+/// `etc/services.conf`'s direct children of `mizu`; nothing (and the error logged) if it
+/// does not load.
+fn config(tree: &Tree, log: Handle) -> Vec<sumi_config::Node> {
+    let text = tree
+        .lookup(Tree::root(), "etc/services.conf")
+        .ok()
+        .and_then(|n| tree.file(n))
+        .map(core::str::from_utf8);
+    let config = match text {
+        Some(Ok(text)) => sumi_config::parse(text).and_then(|c| c.check("/").map(|()| c)),
+        Some(Err(_)) => {
+            let _ = debug_write(log, "services.conf: not UTF-8");
+            return Vec::new();
+        }
+        None => {
+            let _ = debug_write(log, "services.conf: missing");
+            return Vec::new();
+        }
+    };
+    match config {
+        Ok(config) => config.children_of(ROOT).cloned().collect(),
+        Err(e) => {
+            let _ = debug_format(log, format_args!("services.conf:{e}"));
+            Vec::new()
+        }
+    }
+}
+
+/// The namespace service ended: every view is gone and nothing can rebuild them (§11.7).
+/// Logs it, kills `system` and waits forever, so the boot log stays readable.
+fn ma_ended(log: Handle, ma: Handle, system: Handle, port: Handle) -> ! {
+    let status = process_status(ma).unwrap_or_default();
+    let _ = debug_format(
+        log,
+        format_args!(
+            "namespace service ma ended ({}); system stopped",
+            How(status)
+        ),
+    );
+    let _ = job_kill(system);
+    // Watches are one-shot and none is renewed: the packets left run out.
+    loop {
+        let _ = port_wait(port, WAIT_FOREVER);
+    }
 }
 
 #[unsafe(no_mangle)]
 fn main() -> i64 {
     let mut boot = bootstrap();
-    let (Some(log), Some(root), Some(authority), Some(initrd)) = (
+    let (Some(log), Some(root), Some(identity), Some(hardware), Some(initrd)) = (
         boot.take("debug_log"),
         boot.take("root_job"),
         boot.take("identity_authority"),
+        boot.take("hardware_authority"),
         boot.take("initrd"),
     ) else {
         return 1;
     };
-    let _ = debug_write(log, "hello from userspace");
-    let Ok(archive) = map_initrd(initrd) else {
-        return 14;
+    let bytes = match map_initrd(initrd) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("cannot map the ramdisk: {e:?}"));
+            return 2;
+        }
     };
-    let (Ok(echo_elf), Ok(cores_elf)) = (
-        program(&archive, "bin/echo"),
-        program(&archive, "bin/cores"),
-    ) else {
-        return 15;
-    };
+    let archive = Archive::new(bytes);
+    let (tree, skipped) = Tree::from_archive(&archive);
+    for s in &skipped {
+        let _ = debug_format(
+            log,
+            format_args!("/boot: skipped \"{}\": {}", s.path, s.why),
+        );
+    }
+    let _ = debug_format(log, format_args!("serving /boot: {} files", tree.files()));
 
-    let limits = JobLimits {
-        kernel_bytes: 1 << 20,
-        frames: 256,
-        processes: 4,
-        ..JobLimits::UNLIMITED
-    };
-    let Ok(job) = job_create(root, &limits) else {
-        return 2;
-    };
-    let Ok((ours, theirs)) = channel_create() else {
+    let (Ok(system), Ok(port), Ok((boot_client, boot_server)), Ok((admin_client, admin_server))) = (
+        job_create(root, &JobLimits::UNLIMITED),
+        port_create(),
+        channel_create(),
+        channel_create(),
+    ) else {
+        let _ = debug_write(log, "no system job, port or channels");
         return 3;
     };
-    // The child gets its own debug-log handle; ours stays here.
-    let Ok(child_log) = handle_duplicate(log, rights::WRITE | rights::TRANSFER) else {
-        return 4;
+    let Ok(mut server) = Server::new(port, boot_server) else {
+        let _ = debug_write(log, "cannot serve /boot");
+        return 3;
     };
-    let identity = SpawnIdentity {
-        authority: authority.0,
-        uid: 1000,
-        gid: 1000,
-        ..SpawnIdentity::default()
-    };
-    let Ok((_, echo)) = spawn(
-        job,
-        echo_elf,
-        &[child_log, theirs],
-        b"debug_log\0peer\0",
-        "echo",
-        Some(&identity),
-    ) else {
-        return 5;
+    server.set_log(log);
+    let mut handler = Boot {
+        tree: &tree,
+        conns: BTreeMap::new(),
     };
 
-    if channel_write(ours, b"ping", &[]).is_err() {
-        return 6;
-    }
-    let mut buf = [0u8; 64];
-    let mut info = MsgInfo::default();
-    if channel_read_blocking(ours, &mut buf, &mut [], &mut info).is_err() {
-        return 7;
-    }
-    let text = core::str::from_utf8(&buf[..info.bytes as usize]).unwrap_or("?");
-    let _ = debug_format(
+    let ma = match start_ma(&tree, log, system, port, boot_client, admin_server) {
+        Ok(ma) => ma,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("cannot start ma: {e:?}; system stopped"));
+            let _ = job_kill(system);
+            loop {
+                let _ = port_wait(port, WAIT_FOREVER);
+            }
+        }
+    };
+
+    let nodes = config(&tree, log);
+    let elf = |path: &str| program(&tree, path);
+    let ctx = Ctx {
         log,
-        format_args!(
-            "reply \"{text}\" from pid {} uid {}",
-            info.stamp.pid, info.stamp.uid
-        ),
-    );
-
-    if wait_one(echo, SIG_EXITED, WAIT_FOREVER).is_err() {
-        return 8;
-    }
-
-    // The cores demo, as uid 1000 in the same job, with a debug-log handle of its own.
-    let Ok(cores_log) = handle_duplicate(log, rights::WRITE | rights::TRANSFER) else {
-        return 9;
+        job: system,
+        view: admin_client,
+        scope: Some(admin_client),
+        port,
+        hardware_authority: Some(hardware),
+        identity_authority: Some(identity),
+        elf: Some(&elf),
     };
-    let Ok((_, cores)) = spawn(
-        job,
-        cores_elf,
-        &[cores_log],
-        b"debug_log\0",
-        "cores",
-        Some(&identity),
-    ) else {
-        return 10;
+    let mut children = match Children::new(nodes, false, CHILDREN_KEY) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("cannot supervise: {e:?}"));
+            let _ = job_kill(system);
+            return 3;
+        }
     };
-    if wait_one(cores, SIG_EXITED, WAIT_FOREVER).is_err() {
-        return 11;
-    }
-    match process_status(cores) {
-        Ok(s) if s.state == STATUS_EXITED => {
-            let _ = debug_format(log, format_args!("cores exited with {}", s.code));
-            0
+    // `mizu` never escalates.
+    let _ = children.start(&ctx);
+
+    loop {
+        let packet: Packet = match port_wait(port, WAIT_FOREVER) {
+            Ok(p) => p,
+            // A port that fails once fails every time: nothing can be supervised any more.
+            Err(e) => {
+                let _ = debug_format(log, format_args!("port_wait failed: {e:?}; system stopped"));
+                let _ = job_kill(system);
+                return 4;
+            }
+        };
+        if server.owns(packet.key) {
+            server.dispatch(&packet, &mut handler);
+        } else if packet.key == MA_KEY {
+            ma_ended(log, ma, system, port);
+        } else if children.owns(packet.key) {
+            let _ = children.packet(&ctx, &packet);
         }
-        Ok(s) => {
-            let _ = debug_format(log, format_args!("cores killed by vector {}", s.vector));
-            12
-        }
-        Err(_) => 13,
     }
 }

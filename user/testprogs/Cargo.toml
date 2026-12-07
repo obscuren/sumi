@@ -210,6 +210,36 @@ path = "src/bin/ns_bootstub.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "crashy"
+path = "src/bin/crashy.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "alwayscrash"
+path = "src/bin/alwayscrash.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "keeper"
+path = "src/bin/keeper.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "nschild"
+path = "src/bin/nschild.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "selftest"
+path = "src/bin/selftest.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-proto = { path = "../../crates/sumi-proto" }

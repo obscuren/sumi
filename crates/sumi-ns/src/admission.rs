@@ -11,12 +11,36 @@
 //!   [`CONNECTIONS_PER_PID`] connections per pid; beyond that `NoMemory`, before the handler is
 //!   asked. A refusal by the handler counts for nothing; a connection that closes later (or
 //!   whose `OnOpen` could not be written) is given back with [`Admission::closed`].
+//! - **Failures** ([`serve_failure`], carried item 6): what a failed read, reply or watch
+//!   means for `outgoing` or a connection. Only `PEER_CLOSED` ends `outgoing`.
 
 use sumi_abi::{Error, Stamp};
 use sumi_proto::dir::Open;
 use sumi_proto::{BAD_MESSAGE, Status, from_error, path};
 
+use crate::server::{Next, Op};
 use crate::{CONNECTIONS_PER_PID, PerPid};
+
+/// What a failed `op` with `error` means for the serving helper's `outgoing` (`on_outgoing`)
+/// or one of its connections (Task 10's carried item 6, as `ma` decides for its own):
+/// - `PeerClosed`: the other side is gone; close it (`Shed`). This is the only end of
+///   `outgoing`, the mount connection the namespace service forwards every open into: a
+///   service that closed it for anything else would vanish from the namespace while it runs.
+/// - A read that found nothing (`ShouldWait`) is spurious: `Carry` on.
+/// - A reply that cannot be written (the client's queue is full, its job cannot pay, …) sheds
+///   the client's connection (spec §10.2, §7.4). Nothing is ever written on `outgoing`.
+/// - Anything else (`NoMemory` for a read whose handles do not fit the service's table, or a
+///   watch the service cannot pay for) is the service's own trouble: `Stall`, its message left
+///   queued and the channel watched again only once the service has let go of something, so
+///   this is no busy loop.
+pub fn serve_failure(op: Op, on_outgoing: bool, error: Error) -> Next {
+    match (op, error) {
+        (_, Error::PeerClosed) => Next::Shed,
+        (Op::Read, Error::ShouldWait) => Next::Carry,
+        (Op::Write, _) if !on_outgoing => Next::Shed,
+        _ => Next::Stall,
+    }
+}
 
 /// An open that passed admission.
 #[derive(Clone, Copy, Debug)]

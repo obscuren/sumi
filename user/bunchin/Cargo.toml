@@ -1,0 +1,18 @@
+[package]
+name = "bunchin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The supervisor (spec §12.1): one program, run once per `[supervisor]` node below `mizu`.
+
+[[bin]]
+name = "bunchin"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-config = { path = "../../crates/sumi-config" }
+sumi-supervise = { path = "../../crates/sumi-supervise" }
+sumi-rt = { path = "../sumi-rt" }
