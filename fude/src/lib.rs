@@ -7,6 +7,8 @@
 pub mod backend;
 pub mod capture;
 pub mod config;
+pub mod editor;
+pub mod history;
 pub mod launcher;
 pub mod prompt;
 pub mod style;
@@ -59,6 +61,17 @@ pub async fn build_shell<SE: brush_core::ShellExtensions>(
     if options.interactive {
         // brush's own editor (the fallback) shows the same default prompt.
         let _ = shell.set_env_global("PS1", brush_core::ShellVariable::new(prompt::default_ps1()));
+        // Keep brush's own history file out of the user's home; Fude keeps its
+        // own history (with folders) next to it.
+        if std::env::var_os("HISTFILE").is_none()
+            && let Some(dir) = history::default_path().and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        {
+            let file = dir.join("brush_history");
+            let _ = shell.set_env_global(
+                "HISTFILE",
+                brush_core::ShellVariable::new(file.to_string_lossy().into_owned()),
+            );
+        }
     }
     Ok(shell)
 }

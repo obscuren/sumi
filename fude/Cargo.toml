@@ -17,8 +17,10 @@ path = "src/main.rs"
 [dependencies]
 brush-core = { path = "../third_party/brush/brush-core" }
 brush-builtins = { path = "../third_party/brush/brush-builtins" }
-# brush's own line editor (vt) for now; reedline comes later.
-brush-interactive = { path = "../third_party/brush/brush-interactive", features = ["vt"] }
+# Fude's editor is reedline (src/editor); brush's own (vt) is the fallback.
+brush-interactive = { path = "../third_party/brush/brush-interactive", features = ["vt", "highlighting", "completion"] }
+brush-parser = { path = "../third_party/brush/brush-parser" }
+reedline = "0.53.0"
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync", "time"] }
 hostname = "0.4.2"
 nu-ansi-term = "0.50.3"

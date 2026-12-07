@@ -1,15 +1,17 @@
 //! The `fude` binary: brush, run with Fude's extensions.
 //!
 //! `fude` reads commands interactively, or runs `fude -c 'COMMANDS'`.
-//! Interactive shells run `~/.config/fude/init` first. Set `FUDE_LOG_LAUNCHES=1`
+//! Interactive shells run `~/.config/fude/init` first and edit with reedline
+//! (`FUDE_EDITOR=brush` picks brush's own editor). Set `FUDE_LOG_LAUNCHES=1`
 //! to see each program Fude's launcher starts.
 
 use std::io::IsTerminal as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use brush_core::extensions::DefaultProcessLauncher;
 use brush_interactive::{InteractiveShell, ShellError, UIOptions, VtInputBackend};
 use fude::backend::FudeBackend;
+use fude::editor::ReedlineBackend;
 use fude::launcher::{LaunchLog, LoggingLauncher};
 use fude::{FudeExtensions, ShellOptions};
 use tokio::sync::Mutex;
@@ -64,12 +66,34 @@ async fn run(command: Option<String>) -> Result<u8, ShellError> {
         let _ = shell.lock().await.run_dash_c_command(command).await?;
     } else {
         let ui_options = UIOptions::default();
-        let vt = VtInputBackend::default().with_ui_options(&ui_options);
-        vt.install_key_bindings(&mut *shell.lock().await);
-        let mut input = FudeBackend::new(vt);
-        InteractiveShell::new(&shell, &mut input, &(&ui_options).into())?
-            .run_interactively()
-            .await?;
+        let use_brush_editor = !interactive
+            || std::env::var_os("FUDE_EDITOR").is_some_and(|v| v == "brush");
+        let reedline = if use_brush_editor {
+            None
+        } else {
+            let history = fude::history::default_path()
+                .map_or_else(fude::history::History::in_memory, fude::history::History::load);
+            match ReedlineBackend::new(&shell, Arc::new(StdMutex::new(history))) {
+                Ok(backend) => Some(backend),
+                Err(e) => {
+                    eprintln!("fude: line editor unavailable ({e}); using the basic one");
+                    None
+                }
+            }
+        };
+        if let Some(backend) = reedline {
+            let mut input = FudeBackend::new(backend);
+            InteractiveShell::new(&shell, &mut input, &(&ui_options).into())?
+                .run_interactively()
+                .await?;
+        } else {
+            let vt = VtInputBackend::default().with_ui_options(&ui_options);
+            vt.install_key_bindings(&mut *shell.lock().await);
+            let mut input = FudeBackend::new(vt);
+            InteractiveShell::new(&shell, &mut input, &(&ui_options).into())?
+                .run_interactively()
+                .await?;
+        }
     }
 
     let status = shell.lock().await.last_exit_status();

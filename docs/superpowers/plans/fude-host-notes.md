@@ -57,3 +57,10 @@ Spec: Fude spec §1–4. Choices the spec doesn't settle are marked [proposal].
 - Options, off by default. [proposal] They are variables: `FUDE_PROMPT_GIT=1` adds the branch, read from `.git/HEAD`, so no `git` program is needed. `FUDE_PROMPT_STATUS=1` adds a non-zero exit code in red.
 - Config: `~/.config/fude/init` (or `$XDG_CONFIG_HOME/fude/init`), run as a Fude script; bash's profile and rc files are never read. [proposal] `FUDE_INIT=path` overrides the location. Init runs only for interactive shells, not for `fude -c` or scripts, as with bash's rc.
 - brush's own editor (the fallback) gets the same default through `PS1`.
+
+### 2. The editor
+- Fude's own reedline backend (`fude/src/editor/`), behind the same prompt wrapper. brush's `vt` editor stays as the fallback: `FUDE_EDITOR=brush`, a non-terminal stdin, or when reedline can't start.
+- Suggestions: history first, then the first completion that extends the word at the end. Shown dimmed; → or End accepts the whole suggestion, Ctrl+→ one word.
+- History: Fude keeps its own, with the folder each command ran in, so suggestions prefer this folder. [proposal] It lives in `~/.local/share/fude/history` (`$XDG_DATA_HOME`), one `folder<TAB>command` per line, with escapes. brush's `HISTFILE` is pointed next to it (`brush_history`) so nothing is written to `~/.brush_history` or bash's history.
+- Colours: brush's highlighter mapped to Sumi colours: commands blue, keywords magenta, strings green, unknown commands red. Unlike brush, Fude checks the word still being typed, so it is red until it names a command, as in fish. Each command in a pipeline or list is checked, through a Sumi patch to brush's highlighter (SUMI.md).
+- Enter on incomplete input (open quote, `do` without `done`, trailing `|`) continues on a new line.

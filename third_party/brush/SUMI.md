@@ -33,4 +33,4 @@ on its own, separate from Sumi patches.
 
 Every change to files here is listed, newest last, with the commit that made it.
 
-- (none yet)
+- `d2ff784` brush-interactive `highlighting.rs`: after a separator (`|`, `&&`, `;`, …) or a keyword that starts a command list (`then`, `do`, …), the next word is classified as a command again. Upstream classified only the first command word of the whole line, so in `a | nosuchcmd` the second command wasn't checked (Fude colours unknown commands red). Adds a test. Candidate for upstreaming.
