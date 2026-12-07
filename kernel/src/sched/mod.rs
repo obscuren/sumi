@@ -15,7 +15,9 @@
 //! - a **new** thread goes to the core with the fewest ready threads (a racy read of the
 //!   counters each core publishes; ties go to an idle core, then to the running one);
 //! - a **woken** thread goes back to the core it last ran on, unless that core runs something
-//!   of its level or higher while another core is idle: then it goes to the idle core;
+//!   of its level or higher while another core is idle: then it goes to the idle core. A core
+//!   whose own deferred-work thread wakes the thread counts as running what it will run once
+//!   that thread blocks again (see [`wake_target`]);
 //! - if the chosen core runs a lower level than the thread's, it is told to look at its queue:
 //!   another core gets a reschedule IPI; the running core itself preempts at the end of the
 //!   interrupt or system call it is in ([`preempt_if_asked`], through `CoreSched::check_now`).
@@ -467,7 +469,7 @@ fn place(t: &Thread, s: &mut SchedState, why: Placing) {
     } else {
         match why {
             Placing::New => least_loaded(here.index()),
-            Placing::Woken => wake_target(here.index(), s.last_cpu, s.priority),
+            Placing::Woken => wake_target(here, s.last_cpu, s.priority),
             Placing::On(cpu) => cpu,
         }
     };
@@ -511,11 +513,26 @@ fn least_loaded(here: u32) -> u32 {
 
 /// The core for a thread of `level` woken from a wait, that last ran on core `last`: `last`,
 /// unless it runs `level` or higher while another core is idle (with nothing queued): then the
-/// first such core from `here` on.
-fn wake_target(here: u32, last: u32, level: u8) -> u32 {
-    let busy = percpu::get(last).is_none_or(|cpu| !cpu.core_sched().runs_below(level));
+/// first such core from `here` (the running core) on.
+///
+/// If the waker is `last`'s own deferred-work thread, running there (a deadline that passed, a
+/// timer's fire, an interrupt's delivery), what counts is what `last` runs once that thread
+/// blocks again, as soon as its batch is done: the highest level queued there. Counting the
+/// deferred-work thread itself, which runs at [`KERNEL_PRIORITY`], would send every thread it
+/// wakes to another core whenever one is idle, and onto a core that only looks idle (one in a
+/// long stretch with interrupts off) for as long as that lasts.
+fn wake_target(here: &PerCpu, last: u32, level: u8) -> u32 {
+    let busy = percpu::get(last).is_none_or(|cpu| {
+        let core = cpu.core_sched();
+        if ptr::eq(cpu, here) && deferred::runs_its_own(here) {
+            let highest = core.highest_ready.load(Ordering::Relaxed);
+            highest != NO_LEVEL && highest >= level
+        } else {
+            !core.runs_below(level)
+        }
+    });
     if busy
-        && let Some(idle) = cores_from(here).find(|cpu| {
+        && let Some(idle) = cores_from(here.index()).find(|cpu| {
             let core = cpu.core_sched();
             core.runs_idle() && core.ready.load(Ordering::Relaxed) == 0
         })
@@ -2093,6 +2110,44 @@ mod tests {
             }
         }
     }
+
+    /// Of [`stay_sleeper`]'s sleeps, how many ended on the core the sleep began on.
+    static STAYED: AtomicU32 = AtomicU32::new(0);
+    const STAY_SLEEPS: u32 = 20;
+
+    /// Sleeps 1 ms [`STAY_SLEEPS`] times, counting in [`STAYED`] the sleeps it woke from on the
+    /// core it slept on.
+    fn stay_sleeper() {
+        for _ in 0..STAY_SLEEPS {
+            let before = interrupts::without_interrupts(percpu::index);
+            sleep(1_000_000);
+            if interrupts::without_interrupts(percpu::index) == before {
+                STAYED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    ktest!(deadline_wake_stays_on_its_core, {
+        // A thread whose sleep ends is woken by its core's deferred-work thread, which runs at
+        // the thread's level or above while it wakes it. The woken thread still goes back to
+        // the core it slept on (nothing else runs there), not to an idle core: the deferred-work
+        // thread blocks again as soon as its batch is done. The other cores are idle meanwhile
+        // (this thread waits in `join`). Before that rule every sleep moved (0 of 20); with it,
+        // 15 to 20 of 20 stay in 200 runs (an idle core's tick may still steal the thread
+        // while the deferred-work thread finishes its batch), so half is the bar.
+        assert!(smp::cores() >= 2, "needs two cores");
+        STAYED.store(0, Ordering::SeqCst);
+        let here = interrupts::without_interrupts(percpu::index);
+        let id = spawn_kernel_on((here + 1) % smp::cores(), stay_sleeper, "stay-sleeper")
+            .expect("room for a thread");
+        join(id);
+        let stayed = STAYED.load(Ordering::SeqCst);
+        crate::klog::kinfo!(tag: "sched", "{stayed} of {STAY_SLEEPS} sleeps woke on the core they slept on");
+        assert!(
+            stayed >= STAY_SLEEPS / 2,
+            "only {stayed} of {STAY_SLEEPS} sleeps woke on the core they slept on"
+        );
+    });
 
     ktest!(wake_between_link_and_record, {
         // A wake that takes a waiter's node off its list just after the waiter linked it must

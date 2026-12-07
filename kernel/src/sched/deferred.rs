@@ -32,6 +32,14 @@
 //! while the thread is busy only sets the flag, and the thread goes round again before it
 //! blocks.
 //!
+//! # Placing what it wakes
+//!
+//! The thread runs at [`KERNEL_PRIORITY`], at or above the level of every thread it wakes, but
+//! only until its batch is done. So a thread it wakes on its own core is placed as if the core
+//! ran what it will run once the deferred-work thread blocks again ([`runs_its_own`], used by
+//! `sched::wake_target`): it goes back to the core it last ran on, as it did when the tick woke
+//! it, not to whichever core is idle.
+//!
 //! # Locks
 //!
 //! A kick takes the core's waiter list, then the thread's own lock and a run queue's (placing
@@ -45,7 +53,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use x86_64::instructions::interrupts;
 
 use super::{KERNEL_PRIORITY, Placing, Thread, Wake, block_on, enqueue_new, finish_switch};
-use crate::arch::x86_64::percpu::{self, MAX_CPUS};
+use crate::arch::x86_64::percpu::{self, MAX_CPUS, PerCpu};
 use crate::arch::x86_64::vectors::DEVICE_VECTORS;
 use crate::object::irq::Irq;
 use crate::object::wait::WaiterList;
@@ -136,17 +144,27 @@ pub fn create(cpu: u32) {
     assert!((cpu as usize) < MAX_CPUS, "deferred: no core {cpu}");
     let t = Thread::new("deferred", deferred_start, cpu as usize, KERNEL_PRIORITY)
         .unwrap_or_else(|| panic!("deferred: no memory for core {cpu}'s thread"));
-    #[cfg(feature = "ktest")]
     THREADS[cpu as usize].store(Arc::as_ptr(&t).cast_mut(), Ordering::SeqCst);
     // It never exits, so it is never joined or reaped.
     enqueue_new(t, Placing::On(cpu));
 }
 
-/// Every core's deferred-work thread (ktest builds), by core index; null until made. Its
-/// threads never exit, so a pointer here always names one.
-#[cfg(feature = "ktest")]
+/// Every core's deferred-work thread, by core index; null until made. Its threads never exit,
+/// so a pointer here always names one. Only compared, never followed.
 static THREADS: [core::sync::atomic::AtomicPtr<Thread>; MAX_CPUS] =
     [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
+
+/// Whether the running core (`cpu`, with interrupts off) runs its own deferred-work thread: a
+/// thread it wakes is placed as if the core ran what it will run once that thread blocks again
+/// (`sched::wake_target`).
+pub(super) fn runs_its_own(cpu: &PerCpu) -> bool {
+    // Relaxed: written once, before the thread first runs (and so before it can be the running
+    // thread anywhere); a null or another thread compares unequal.
+    core::ptr::eq(
+        THREADS[cpu.index() as usize].load(Ordering::Relaxed),
+        cpu.current_thread(),
+    )
+}
 
 /// Whether `t` is a deferred-work thread (ktest builds). Takes no lock: `sched::budget` asks
 /// it as an `IrqSpinLock` is taken.
