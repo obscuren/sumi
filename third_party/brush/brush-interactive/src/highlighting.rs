@@ -172,10 +172,18 @@ impl<'a, SE: brush_core::ShellExtensions> Highlighter<'a, SE> {
 
             for token in tokens {
                 match token {
-                    brush_parser::Token::Operator(_op, token_location) => {
+                    brush_parser::Token::Operator(op, token_location) => {
                         let start = global_offset + token_location.start.byte_offset;
                         let end = global_offset + token_location.end.byte_offset;
                         self.append_span(HighlightKind::Operator, start..end);
+                        // [Sumi patch] A command follows a separator: the next word is
+                        // classified as one (e.g. the command after `|`).
+                        if matches!(
+                            op.as_str(),
+                            "|" | "|&" | "||" | "&&" | ";" | "&" | ";;" | "\n" | "(" | ")"
+                        ) {
+                            saw_command_token = false;
+                        }
                     }
                     brush_parser::Token::Word(w, token_location) => {
                         let start_byte = token_location.start.byte_offset;
@@ -322,6 +330,16 @@ impl<'a, SE: brush_core::ShellExtensions> Highlighter<'a, SE> {
         token_range: &std::ops::Range<usize>,
         saw_command_token: &mut bool,
     ) -> HighlightKind {
+        // [Sumi patch] After a keyword that starts a command list (`then`, `do`, ...),
+        // the next word is a command again.
+        if matches!(
+            w,
+            "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{" | "time"
+        ) && self.shell.is_keyword(w)
+        {
+            *saw_command_token = false;
+            return HighlightKind::Keyword;
+        }
         if !*saw_command_token {
             if w.contains('=') {
                 HighlightKind::Assignment
@@ -390,6 +408,28 @@ impl<'a, SE: brush_core::ShellExtensions> Highlighter<'a, SE> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [Sumi patch] Each command in a pipeline or list, and after `then`/`do`, is
+    /// classified as a command.
+    #[tokio::test]
+    async fn test_highlight_commands_after_separators_and_keywords() {
+        let shell = brush_core::Shell::builder().build().await.unwrap();
+        let line = "echo a | nosuchcmd_x && if nosuchcmd_y; then nosuchcmd_z; fi";
+        let h = highlight_command(&shell, line, line.len() + 1);
+        let kinds: Vec<_> = h
+            .iter()
+            .filter(|(_, t)| t.starts_with("nosuchcmd"))
+            .map(|(k, t)| (t.to_owned(), k))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("nosuchcmd_x".to_owned(), HighlightKind::NotFoundCommand),
+                ("nosuchcmd_y".to_owned(), HighlightKind::NotFoundCommand),
+                ("nosuchcmd_z".to_owned(), HighlightKind::NotFoundCommand),
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn test_highlight_simple_command() {
