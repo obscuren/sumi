@@ -35,10 +35,10 @@ pub(super) fn memory_object(
 /// kernel stack.
 const VMO_COPY_CHUNK: usize = 4096;
 
-/// Stops a copy of [`vmo_write`] or [`vmo_read`] (or `dma_pin`'s) at a chunk boundary if the calling thread has
-/// been killed (it ends at its return, `exit_if_killed`): a killed thread runs at the kernel's
-/// level, and must not finish a copy of a size the user chose at it. Every chunk before is
-/// whole, as when the copy stops with `Fault`.
+/// Stops a copy of [`vmo_write`] or [`vmo_read`] (or `dma_pin`'s) at a chunk boundary if the
+/// calling thread has been killed (it ends at its return, `exit_if_killed`): a killed thread runs
+/// at the kernel's level, and must not finish a copy of a size the user chose at it. Every chunk
+/// before is whole, as when the copy stops with `Fault`.
 pub(super) fn stop_if_killed() -> Result<(), Error> {
     if sched::killed() {
         return Err(wait::KILLED);

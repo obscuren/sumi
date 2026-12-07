@@ -1,4 +1,9 @@
 //! Kernel heap: a fixed, eagerly mapped region behind `linked_list_allocator`.
+//!
+//! Not bounded by invariant L7 (docs/invariants.md, "Open gaps"): the allocator is first-fit
+//! over a free list that users can fragment, every allocation and free walks it with
+//! interrupts off, and its lock is an unfair test-and-set lock, not the ticket `IrqSpinLock`.
+//! An O(1) allocator behind the ticket lock is planned for phase 7.
 
 use core::alloc::{GlobalAlloc, Layout};
 

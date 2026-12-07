@@ -14,26 +14,24 @@
 //!
 //! # Waiting without lost wakeups
 //!
-//! Each such object has a [`WaiterList`]: the threads waiting on it. A waiter
-//! ([`sched::block_on`]) records its wait in its thread's state, links a node into the list of
-//! the object it waits on, *then* checks the signals, and blocks only if none it wants is
-//! asserted and no wakeup was noted in that record since. The record comes before the link:
-//! a wake takes the node off the list, and its only trace is in the record (see
-//! [`WaitNodes::link`]). Whoever changes an object's state does so first and calls
-//! [`WaiterList::wake_all`] afterwards. So a change either comes before the check, which sees
-//! it, or its `wake_all` finds the node and wakes the waiter (or, if it has not blocked yet,
-//! makes it check again instead of blocking). A woken
-//! waiter unlinks and checks again, so a spurious wakeup only costs a check. `wake_all` takes
-//! the waiters off the list in batches of at most [`WAKE_BATCH`], letting go of the list's lock
-//! between batches, and only those linked before it began: one that links meanwhile links after
-//! the change, so its check sees it (see [`WaiterList::wake_all`]). Linking and unlinking are
-//! constant work, so no hold of a waiter list's lock grows with how many threads wait on it
-//! (invariant L7). A deadline is absolute (nanoseconds since boot, the clock `clock_get`
-//! returns) and kept in its core's
-//! timer queue (`sched::timer`): once the tick sees it due, the core's deferred-work thread
-//! (`sched::deferred`) wakes the waiter, whose check then reports `TimedOut`. A waiter whose process is killed is woken the same way and gives
-//! up the wait (see `sched::block_on`), so that its system call returns and the thread ends
-//! there.
+//! Each such object has a [`WaiterList`]: the threads waiting on it. A waiter ([`sched::block_on`])
+//! records its wait in its thread's state, links a node into the list of the object it waits on,
+//! *then* checks the signals, and blocks only if none it wants is asserted and no wakeup was noted
+//! in that record since. The record comes before the link: a wake takes the node off the list, and
+//! its only trace is in the record (see [`WaitNodes::link`]). Whoever changes an object's state
+//! does so first and calls [`WaiterList::wake_all`] afterwards. So a change either comes before the
+//! check, which sees it, or its `wake_all` finds the node and wakes the waiter (or, if it has not
+//! blocked yet, makes it check again instead of blocking). A woken waiter unlinks and checks again,
+//! so a spurious wakeup only costs a check. `wake_all` takes the waiters off the list in batches of
+//! at most [`WAKE_BATCH`], letting go of the list's lock between batches, and only those linked
+//! before it began: one that links meanwhile links after the change, so its check sees it (see
+//! [`WaiterList::wake_all`]). Linking and unlinking are constant work, so no hold of a waiter
+//! list's lock grows with how many threads wait on it (invariant L7). A deadline is absolute
+//! (nanoseconds since boot, the clock `clock_get` returns) and kept in its core's timer queue
+//! (`sched::timer`): once the tick sees it due, the core's deferred-work thread (`sched::deferred`)
+//! wakes the waiter, whose check then reports `TimedOut`. A waiter whose process is killed is woken
+//! the same way and gives up the wait (see `sched::block_on`), so that its system call returns and
+//! the thread ends there.
 //!
 //! The nodes live on the waiting thread's kernel stack and the lists link them by raw
 //! pointer, so waiting allocates nothing. A node stays linked only while its thread is inside
@@ -1079,7 +1077,7 @@ impl ObserverList {
     /// `current` gives the signals the object asserts now. It is called under the list's
     /// lock, each time that is taken and the list is not empty, before anything is posted, so
     /// a signal withdrawn between the change and its notify (a read that emptied a channel's
-    /// queue, a timer re-armed, see `timer`'s "Firing from the tick") is not posted: an
+    /// queue, a timer re-armed, see `timer`'s "Firing") is not posted: an
     /// observation linked after the withdrawal is linked under this lock after it, so a notify
     /// that finds it there finds the signal gone too. `current` may take the object's own state
     /// lock (a channel's core, a timer's state, an exit status), which comes after an observer

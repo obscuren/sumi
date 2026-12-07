@@ -120,8 +120,8 @@ static IDENTITY: spin::Once<IdentityAuthority> = spin::Once::new();
 static HARDWARE: spin::Once<HardwareAuthority> = spin::Once::new();
 static DEBUG: spin::Once<Option<DebugAuthority>> = spin::Once::new();
 
-/// Makes the identity and hardware authorities, and the debug authority if the kernel command line turns SIP
-/// off (logging a warning then). Call once, at boot, before any process starts.
+/// Makes the identity and hardware authorities, and the debug authority if the kernel command line
+/// turns SIP off (logging a warning then). Call once, at boot, before any process starts.
 pub fn init() {
     IDENTITY.call_once(|| IdentityAuthority { _private: () });
     HARDWARE.call_once(|| HardwareAuthority { _private: () });

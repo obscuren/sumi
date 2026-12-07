@@ -20,16 +20,16 @@
 //!   `Killed { vector: KILL_BY_MANAGE }`;
 //! - its last live thread calls `thread_exit(code)`: `Exited(code)`.
 //!
-//! Then every other live thread is killed (`sched::kill`: it ends at its next kernel entry or
-//! exit, as `Killed { vector: KILL_BY_MANAGE }`), and no new thread starts
-//! (`thread_create` gives `Invalid`). The thread that caused it ends with its own status.
-//! Once the last thread is reaped (`sched`), [`Process::thread_reaped`] releases everything
-//! the process held — its handles (and with them its channels, queued messages, ports, the
-//! observations made through its handles, and memory objects), its address space with its mappings, its place in its job — and only then
-//! records how it ended and raises `SIG_EXITED`. So the address space outlives every thread
-//! that could run on it, and whoever sees `SIG_EXITED` sees the job's usage back where it was,
-//! but for the process object itself: its `Arc` (with its name), which lives on while someone
-//! holds a handle to it (or to one of its threads), to read its status.
+//! Then every other live thread is killed (`sched::kill`: it ends at its next kernel entry or exit,
+//! as `Killed { vector: KILL_BY_MANAGE }`), and no new thread starts (`thread_create` gives
+//! `Invalid`). The thread that caused it ends with its own status. Once the last thread is reaped
+//! (`sched`), [`Process::thread_reaped`] releases everything the process held — its handles (and
+//! with them its channels, queued messages, ports, the observations made through its handles, and
+//! memory objects), its address space with its mappings, its place in its job — and only then
+//! records how it ended and raises `SIG_EXITED`. So the address space outlives every thread that
+//! could run on it, and whoever sees `SIG_EXITED` sees the job's usage back where it was, but for
+//! the process object itself: its `Arc` (with its name), which lives on while someone holds a
+//! handle to it (or to one of its threads), to read its status.
 //!
 //! The list's lock comes before the registry, every thread's own lock and every run queue,
 //! and it nests the process's handle-table lock ([`Process::start_created`] puts a new
@@ -531,12 +531,13 @@ impl Process {
         if live.is_some() {
             self.job.remove_process(self.pid);
         }
-        // Every handle leaves the table at once, under its lock; the table that replaces it
-        // stays empty (the process's threads have all ended and a thread made now is refused,
-        // see `start_created`; or nothing holds the process any more). Then the observations made through each handle are cancelled,
-        // handle by handle, with no table lock held (see `wait::cancel_observers`): each cancel
-        // is one walk of one observer list, so no stretch with interrupts off grows with how
-        // many handles the process held (invariant L7). And everything is dropped after.
+        // Every handle leaves the table at once, under its lock; the table that replaces it stays
+        // empty (the process's threads have all ended and a thread made now is refused, see
+        // `start_created`; or nothing holds the process any more). Then the observations made
+        // through each handle are cancelled, handle by handle, with no table lock held (see
+        // `wait::cancel_observers`): each cancel is one walk of one observer list, so no stretch
+        // with interrupts off grows with how many handles the process held (invariant L7). And
+        // everything is dropped after.
         let handles = core::mem::replace(&mut *self.handles.lock(), HandleTable::new(&self.job));
         handles.for_each(|h, object| {
             drop(wait::cancel_observers(object, self.pid, h));

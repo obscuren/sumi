@@ -21,7 +21,9 @@
 //!
 //! The thread is not pinned: it works on its core's queue and pending list by index, so it is
 //! correct wherever it runs. It starts on its core, and a kick wakes it there (where the work
-//! was noticed); like any thread, an idle core may then take it from a busy one.
+//! was noticed); like any thread, an idle core may then take it from a busy one, and it then
+//! does this core's work at level 32 on that one. Accepted for now: every hold stays bounded,
+//! but one core's timers can keep another busy (invariant S13 and "Open gaps").
 //!
 //! # Waking
 //!
@@ -35,8 +37,9 @@
 //! # Placing what it wakes
 //!
 //! The thread runs at [`KERNEL_PRIORITY`], at or above the level of every thread it wakes, but
-//! only until its batch is done. So a thread it wakes on its own core is placed as if the core
-//! ran what it will run once the deferred-work thread blocks again ([`runs_its_own`], used by
+//! only until it has drained its queues (every due timer and every pending interrupt object, in
+//! batches; see `work`). So a thread it wakes on its own core is placed as if the core ran
+//! what it will run once the deferred-work thread blocks again ([`runs_its_own`], used by
 //! `sched::wake_target`): it goes back to the core it last ran on, as it did when the tick woke
 //! it, not to whichever core is idle.
 //!

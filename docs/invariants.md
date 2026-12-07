@@ -2,7 +2,7 @@
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of:** commit `4fc3cc6` on `hardening`, 2026-12-07: the hardening round before phase 7 (tasks 1–8b: 64-bit handle values, deferred interrupt work with hard limits and a timer heap, job reserves and apps, driver restart as a capability, and the remaining user-sized walks with interrupts off bounded), on top of phase 6 complete (`72d1c96`). Line numbers drift; the function name is the stable anchor.
+**As of:** commit `b282fe1` and the final review's fix wave on `hardening`, 2026-12-08: the hardening round before phase 7 (tasks 1–8b: 64-bit handle values, deferred interrupt work with hard limits and a timer heap, job reserves and apps, driver restart as a capability, the remaining user-sized walks with interrupts off bounded, and fair interrupts-off locks), on top of phase 6 complete (`72d1c96`). Line numbers drift; the function name is the stable anchor.
 
 **Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
@@ -54,13 +54,13 @@ Every system call that touches a kernel object names it by a handle in the calle
 **H2. Rights only shrink.**
 Duplicating needs DUPLICATE and can only keep or drop rights. Moving a handle through a channel or into a spawn keeps its rights exactly. No call adds a right (the only `grant` exists in test builds). A new job's handle gets APP only if the parent's handle had it (`APP_JOB_RIGHTS`, else `JOB_RIGHTS`), so a handle without APP never leads to one with it, however deep its holder nests jobs.
 *Why:* a narrowed handle (read-only, no INSPECT, no APP) could otherwise be widened back.
-*Where:* `duplicate` handle.rs:204; `job_create` kernel/src/user/syscalls/job.rs.
-*Checked by:* `duplicate_never_adds_rights`, `handle_rules`, `chan_rules`, `authority_rules`, `job_rules` (checks 29–31: a job made through a handle without APP has none, and cannot start an app). **tested**
+*Where:* `duplicate` handle.rs:204; `job_create` kernel/src/user/syscalls/job.rs:41.
+*Checked by:* `duplicate_never_adds_rights`, `handle_rules`, `chan_rules`, `authority_rules`, `job_rules` (checks 33–35: a job made through a handle without APP has none, and cannot start an app). **tested**
 
 **H3. A closed handle value never names anything again.**
 A value is 64 bits: `slot + 1` in its low 16 bits, the slot's 47-bit generation above them, and bit 63 always clear (H8). Freeing a slot bumps the generation. A slot that runs out of generations is retired for good, as a backstop only: at a million messages a second, each carrying 16 handles its server closes, one group of 16 slots lasts about 4.5 years, and the whole table centuries. Value 0 is never valid.
 *Why:* a stale value would otherwise reach whatever object later took the slot.
-*Where:* `Handle::new` crates/sumi-abi/src/lib.rs:724; `slot`, `remove` handle.rs:128, :183.
+*Where:* `Handle::new` crates/sumi-abi/src/lib.rs:780; `slot`, `remove` handle.rs:128, :183.
 *Checked by:* `slot_is_reused_with_a_new_generation`, `slot_is_retired_when_its_generation_runs_out`, `generation_passes_19_bits`, `high_generation_values_survive_the_result_path`, `handle_rules`, `selftest` `garbage_handles` (`ma` closes 65 536 garbage handles and still opens `/svc/echo`). **tested**
 
 **H4. A handle table is bounded and paid for.**
@@ -91,7 +91,7 @@ Reading another process's memory needs INSPECT on a handle to it. Only `spawn` r
 **H8. A handle value never sets bit 63, so it is always a non-negative system call result.**
 A value holds 16 bits of slot and 47 of generation (16 + 47 = 63, asserted at compile time), and a slot's generation never passes 2^47 − 1. A system call returns its result in RAX, where a non-negative value is a value and a negative one an `Error`: a call that returns a handle, even at the largest generation, is never read as an error. Coming in, any 64-bit value is taken as an argument; one with bit 63 set names nothing (`BadHandle`).
 *Why:* a handle that read as an error would be lost: the caller would see a failure while the handle sat in its table.
-*Where:* `Handle::new` and the `const` assertion after `impl Handle` crates/sumi-abi/src/lib.rs:724, :750; `result_to_rax` kernel/src/user/syscalls/mod.rs:142.
+*Where:* `Handle::new` and the `const` assertion after `impl Handle` crates/sumi-abi/src/lib.rs:780, :806; `result_to_rax` kernel/src/user/syscalls/mod.rs:142.
 *Checked by:* `largest_handle_value_is_non_negative` (host), `high_generation_values_survive_the_result_path`. **tested**
 
 ## 2. Identity
@@ -105,19 +105,19 @@ The kernel builds each message's stamp from the writing process's own pid and id
 **I2. Identity is fixed at spawn.**
 A child inherits its spawner's identity, and gets a different one only if the spawner holds the identity authority (given to init) with SPAWN_AS. Nothing changes a running process's identity.
 *Why:* otherwise any program could make root-stamped requests.
-*Where:* `spawn_identity` syscalls/process.rs:175; set once in `Process::new` process.rs:251.
+*Where:* `spawn_identity` syscalls/process.rs:183; set once in `Process::new` process.rs:251.
 *Checked by:* `spawn_as_sets_identity`, `authority_rules`, `spawn_rules`. **tested**
 
 **I3. Pids are never reused during a boot.**
 64-bit, from a counter that only goes up.
 *Why:* a stamped pid or `kill <pid>` could otherwise hit a later, different process.
-*Where:* `next_pid` kernel/src/user/mod.rs:303.
+*Where:* `next_pid` kernel/src/user/mod.rs:309.
 *Checked by:* `pids_never_repeat`. **tested**
 
 **I4. The stamp carries the sender's app.**
 Every stamp holds the app of the sender's job (`Stamp::app`, beside its pid); a kernel-sent message carries app 0, as it carries pid 0. Services count their allowances by it (N5, N7), so it is as unforgeable as the pid (I1). `on_behalf_of` carries the client's app the same way, and is trusted only where N4 says.
 *Why:* allowances counted per process are escapable by starting more processes; the app is what the kernel knows about a program as a whole (hardening spec §4.6).
-*Where:* `Identity::stamp` kernel/src/user/identity.rs:45; `channel_write` syscalls/channel.rs:94 (`process.job.app()`); `Open` crates/sumi-proto/src/dir.rs.
+*Where:* `Identity::stamp` kernel/src/user/identity.rs:45; `channel_write` syscalls/channel.rs:72 (`process.job.app()`); `Open` crates/sumi-proto/src/dir.rs.
 *Checked by:* `stamp_carries_the_app` (a process in a job inside app A is stamped with A's id and its own pid), `chan_rules` (check 8), `dir_open_carries_the_app`, `selftest` `drivers_in_fudebako_app`. **tested**
 
 ## 3. Channels
@@ -125,7 +125,7 @@ Every stamp holds the app of the sender's job (`Stamp::app`, beside its pid); a 
 **C1. Messages and queues are bounded.**
 A message holds at most 64 KiB and 16 handles; each end's inbound queue at most 64 messages. Beyond that a write returns `Invalid` or `ShouldWait`; nothing queues without bound.
 *Why:* a sender could otherwise exhaust kernel memory through IPC.
-*Where:* `Message::new` channel.rs:222; queue-full check :468.
+*Where:* `Message::new` channel.rs:228; queue-full check :475.
 *Checked by:* `chan_rules`, `chan_storm`. **tested**
 
 **C2. Writes and reads are all or nothing (the commit-point rule).**
@@ -137,19 +137,19 @@ A write queues the whole message with all its handles, or leaves everything with
 **C3. A channel end has exactly one holder and never owns itself.**
 Ends never carry DUPLICATE, so each lives in one place: a handle table or a queued message. A write that would put an end into its own queue, directly or through a chain of queued ends, is refused, as are chains deeper than 64. Nested ends are torn down without recursion.
 *Why:* a self-owning end leaks forever; deep nesting could overflow the kernel stack.
-*Where:* cycle check channel.rs:448; `owner_chain` :843; `teardown` :866.
+*Where:* cycle check channel.rs:460; `owner_chain` :849; `teardown` :872.
 *Checked by:* `channel_cycles_do_not_leak`, `deep_nesting_drops_without_recursion`. **tested**
 
 **C4. Closing an end delivers what was sent, then reports peer-closed.**
 What an end wrote before closing stays queued for the peer; the peer reads all of it and only then sees PeerClosed. Writing to a closed peer is `PeerClosed`.
 *Why:* messages sent just before a crash would otherwise vanish.
-*Where:* `close`, `Drop for End`, `signals` channel.rs:653, :668, :756.
+*Where:* `close`, `Drop for End`, `signals` channel.rs:653, :674, :760.
 *Checked by:* `write_then_close_is_delivered`, `wait_wakes_on_peer_close`. **tested**
 
 **C5. Queued messages are paid for by the job that created the channel.**
 Whichever end wrote it, a queued message is charged to the creator's job until read or until the channel dies. A write fails `NoMemory` if that job is at its limit or killed.
 *Why:* a client that never reads replies would otherwise make the service's job pay.
-*Where:* `Message::new` → `charge_live(end.creator())` channel.rs:222.
+*Where:* `Message::new` → `charge_live(end.creator())` channel.rs:233.
 *Checked by:* `message_charged_to_creator`, `message_is_charged_until_read`. **tested**
 
 ## 4. Memory
@@ -200,31 +200,31 @@ Every access goes through `copy_in`/`copy_out`, which refuse ranges not below `U
 **J1. Every kernel allocation for a process is charged first, to its job's claim and every ancestor's usage, and released exactly once.**
 Handle tables, channels, messages, memory, page tables, kernel stacks, threads, process slots, packets: each is charged before it is allocated. A charge raises the job's *claim* (its direct charges plus, for each child job, the larger of the child's claim and the child's reserve) and passes up only what the job's larger-of rises by, stopping at the first level that passes nothing; at every level reached the claim must stay within that job's cap (the root's is the pool). The walk is a check pass, then an apply pass, both under one global leaf lock (`job::ACCOUNTS`, an IrqSpinLock, at most 33 levels each), so a refusal changes nothing and the call returns `NoMemory`. The *usage* (real use, what `job_usage` reports) is then raised at every level to the root; a claim is never below the usage, so a cap holds both. The charge lives in the object and is released when it dies, walking the same way down.
 *Why:* one job could otherwise exhaust the machine or panic the kernel on out-of-memory. A per-level compare-and-swap could not undo a raise when a higher level refuses, since the larger-of makes what a level passes up depend on where it stood.
-*Where:* `Job::charge`, `raise`, `raise_claimed`, `lower_claimed`, `Drop for Charge` kernel/src/object/job.rs:327, :560, :599, :636, :763.
+*Where:* `Job::charge`, `raise`, `raise_claimed`, `lower_claimed`, `Drop for Charge` kernel/src/object/job.rs:380, :613, :652, :689, :816.
 *Checked by:* `charges_reach_ancestors`, `limit_fails_cleanly`, `sibling_unaffected`, `spawn_then_exit_restores_usage`, `exit_releases_everything`, `claimed_passes_only_the_excess`, `concurrent_charges_keep_claimed_exact` (four cores, 40 000 charge/release pairs at four jobs with reserves: every claim and usage back where it started). **tested**
 
 **J2. The kernel keeps a reserve no user can take.**
 The root job's limits are the kernel heap minus 8 MiB and the free frames at boot minus 1024.
 *Why:* user actions could otherwise make the kernel's own allocations fail.
-*Where:* `init_root` job.rs:234.
+*Where:* `init_root` job.rs:269.
 *Checked by:* nothing. **untested**
 
 **J3. A killed job stays killed.**
 Killing a job marks it and its whole subtree killed for good and kills their processes. After that no spawn commits into it, no child job is created under it, and charges from outside (quotas, messages) are refused. A spawn racing the kill is either killed by it or refused at commit.
 *Why:* a process could otherwise escape `kill`.
-*Where:* `kill`, `new_child`, `charge_live` job.rs:541, :260, :341; `check_job` process.rs:684.
+*Where:* `kill`, `new_child`, `charge_live` job.rs:594, :298, :394; `check_job` process.rs:689.
 *Checked by:* `job_kill_ends_subtree`, `kill_between_prepare_and_commit`. **tested**
 
 **J4. The root job cannot be killed.**
 `job_kill` on it is `AccessDenied`, whoever holds it.
 *Why:* it would end every process, init included.
-*Where:* `job_kill` kernel/src/user/syscalls/job.rs:85.
+*Where:* `job_kill` kernel/src/user/syscalls/job.rs:109.
 *Checked by:* `root_job_kill_denied`. **tested**
 
 **J5. A job handle reaches only its own subtree, and spawning needs one with SPAWN.**
 A program given no job handle cannot create processes. The job tree is at most 32 deep.
 *Why:* process creation would otherwise be ambient, and job holders could reach unrelated processes.
-*Where:* `job`, `job_open_process` syscalls/job.rs:16, :115; `find_process` job.rs:527.
+*Where:* `job`, `job_open_process` syscalls/job.rs:16, :139; `find_process` job.rs:580.
 *Checked by:* `spawn_needs_spawn_right`, `find_process_stays_in_the_subtree`, `job_depth_is_bounded`. **tested**
 
 **J6. A failed spawn leaves nothing behind; a child gets only what it was given.**
@@ -236,7 +236,7 @@ Everything is built and charged first; only after the commit (the process handle
 **J7. A process ends once, honestly, and releases everything before it reports "exited".**
 The first of exit, user fault, kill, or last thread exiting decides its status, and user code can only produce "exited". All its other threads are then killed; no new thread can start. Only when the last thread is reaped are its handles, address space and job place released, and then `SIG_EXITED` is raised.
 *Why:* a watcher could otherwise see "exited" while memory is still charged, or a thread run user code after its process's status is set.
-*Where:* `begin_ending`, `thread_reaped`, `release` process.rs:187, :484, :523.
+*Where:* `begin_ending`, `thread_reaped`, `release` process.rs:191, :490, :529.
 *Checked by:* `exit_and_kill_are_distinguishable`, `create_racing_exit`, `exit_while_sibling_in_syscall`, `exit_releases_everything`. **tested**
 
 **J8. A quota charges only the job that made it, and never beyond its limit.**
@@ -248,27 +248,27 @@ A quota handle lets its holder (a service) create memory charged to the quota's 
 **J9. A charge inside a job's reserve never fails, and no other job can take reserved memory.**
 A job may have reserves of kernel bytes and frames (`JobLimits::reserve_kernel_bytes`, `reserve_frames`), each at most its own cap (`Invalid` otherwise). They are claimed at its parent, and passed up as any charge is, when the job is made: `NoMemory` if they do not fit anywhere up the chain, with nothing changed. While the job's claim stays inside its reserve it passes nothing up, so no level above can refuse it; and the parent's claim already counts the whole reserve, so siblings cannot take it. The reserve stays claimed until the job itself is destroyed, after its processes have exited, and is then given back exactly. Caps are not reservations and may sum past the machine.
 *Why:* `ma`, `mizu`, `fudebako` and the drivers must keep the memory they need whatever the apps beside them do (hardening spec §4), without caps hand-picked to sum below the pools.
-*Where:* `raise_claimed`, `new_child`, `Drop for Job` kernel/src/object/job.rs:599, :260, :696; `job_create` kernel/src/user/syscalls/job.rs.
+*Where:* `raise_claimed`, `new_child`, `Drop for Job` kernel/src/object/job.rs:652, :298, :749; `job_create` kernel/src/user/syscalls/job.rs:41.
 *Checked by:* `charge_inside_reserve_never_fails`, `claimed_passes_only_the_excess`, `reserve_refused_when_it_does_not_fit`, `reserve_above_its_cap_is_invalid`, `caps_may_sum_past_the_pool`, `reserve_released_with_the_job`, `concurrent_charges_keep_claimed_exact` (no charge inside a reserve refused), `job_rules` (ring 3). **tested**
 
 **J10. `job_info` reports the caps in force.**
 `job_info` (with `MANAGE`) writes, for each of kernel bytes, frames, processes and threads, the lowest of the job's own cap and every ancestor's, so "no cap beyond the parent's" (`u64::MAX`) resolves up the chain to at most the root's pools; `max_priority` is the ceiling in force; the reserves are the job's own. It writes exactly one 56-byte `JobLimits` image, as `job_usage` does.
 *Why:* a supervisor sizing a child's caps (fractions like `frames:75%`) must resolve them against what is really available, never against `u64::MAX`.
-*Where:* `caps_in_force` kernel/src/object/job.rs:381; `job_info` kernel/src/user/syscalls/job.rs:106.
+*Where:* `caps_in_force` kernel/src/object/job.rs:434; `job_info` kernel/src/user/syscalls/job.rs:130.
 *Checked by:* `job_info_reports_cap_in_force`, `job_rules` (ring 3: a fresh job's caps capped by its parent's, `MANAGE` needed, 56 bytes written and the 57th left alone). **tested**
 
 **J11. Every job belongs to an app; only a handle with APP starts a new one.**
 `job_create(parent, limits, flags)`: with `JOB_NEW_APP` the job starts a new app, whose id is its own job id (from a counter that only goes up, the root's 1, never reused in a boot), and the parent's handle must hold APP (`AccessDenied`, checked after the handle's type and SPAWN); without the flag it is in its parent's app; other flag bits are `Invalid`. Init's `root_job` has APP. Supervisors start each child as a new app (`mizu`, `bunchin`); a child's `job` handle carries APP only for a supervisor or with the `app` grant (which needs `job`). `fudebako` holds no APP and starts its drivers inside its own app (`Ctx::new_apps` false). A child in its supervisor's app gets no `ns` connection (`start_steps` derives it no view), so it holds no connection to `ma` through which it could use up its supervisor's per-app allowances there and stop the supervisor from starting anything; a driver started with one exits (`holds_no_namespace`).
 *Why:* services count allowances per app (N5, N7); counted per job instead, a program holding a job handle would make sub-jobs, each with a fresh allowance.
-*Where:* `job_create` kernel/src/user/syscalls/job.rs; `Job::new_child`, `Job::new` kernel/src/object/job.rs; `start_steps`, `Ctx::new_apps` user/sumi-rt/src/supervise.rs; `holds_no_namespace` user/sumi-rt/src/driver.rs (called first by `i8042` and `virtio-blk`); `grants` crates/sumi-config/src/lib.rs.
-*Checked by:* `apps_follow_the_flag`, `job_rules` (checks 28–32), `no_debug_authority_by_default` (init's `root_job` rights), `app_grant_needs_job`, `selftest` `app_allowance` (no APP in its `job`; two processes of one app share the echo service's 64) and `drivers_in_fudebako_app`; both boots (a driver given an `ns` connection exits, so `fudebako` logs `crashed (` and the device checks fail). **tested**
+*Where:* `job_create` kernel/src/user/syscalls/job.rs:41; `Job::new_child`, `Job::new` kernel/src/object/job.rs; `start_steps`, `Ctx::new_apps` user/sumi-rt/src/supervise.rs; `holds_no_namespace` user/sumi-rt/src/driver.rs (called first by `i8042` and `virtio-blk`); `grants` crates/sumi-config/src/lib.rs.
+*Checked by:* `apps_follow_the_flag`, `job_rules` (checks 32–38), `no_debug_authority_by_default` (init's `root_job` rights), `app_grant_needs_job`, `selftest` `app_allowance` (no APP in its `job`; two processes of one app share the echo service's 64) and `drivers_in_fudebako_app`; both boots (a driver given an `ns` connection exits, so `fudebako` logs `crashed (` and the device checks fail). **tested**
 
 ## 6. Cores, scheduling and threads
 
 **S1. No code keeps a reference to "the current core" across a point where the thread may switch.**
 A thread can move to another core whenever it is switched out, so per-core data is read with interrupts off around the lookup.
 *Why:* the thread would otherwise use another core's run queue, timer queue or TSS.
-*Where:* rule at kernel/src/arch/x86_64/percpu.rs:13; `me()` kernel/src/sched/mod.rs:596.
+*Where:* rule at kernel/src/arch/x86_64/percpu.rs:13; `me()` kernel/src/sched/mod.rs:635.
 *Checked by:* nothing. **convention**
 
 **S2. Core numbers are dense, 0..n, and a core that fails to start never joins.**
@@ -286,59 +286,59 @@ User threads run at 0–31; kernel threads (the reaper among them) at 32. No cal
 **S4. No thread rises above its job's ceiling.**
 The effective ceiling is the lowest along the job chain. Setting a priority above it is `AccessDenied`.
 *Why:* a program could otherwise starve other jobs.
-*Where:* `effective_max_priority` job.rs:315.
+*Where:* `effective_max_priority` job.rs:488.
 *Checked by:* `priority_ceiling_is_the_lowest_of_the_chain`, `thread_rules`. **tested**
 
 **S5. The highest ready level runs; a ready thread waits at most one tick behind a lower level.**
 A wake onto a core running something lower tells that core at once (an IPI or a flag checked at the end of the current interrupt or call), and on every tick a busy core steals higher-level work from others.
 *Why:* otherwise priorities invert across cores.
-*Where:* `place`, `pull`, `tick`, `preempt` sched/mod.rs:438, :513, :819, :863.
+*Where:* `place`, `pull`, `tick`, `preempt` sched/mod.rs:463, :552, :866, :991.
 *Checked by:* `priority_runs_highest_first`, `priority_wakes_within_a_tick`, `tick_check_steals_from_a_busy_core`. **tested**
 
 **S6. No core runs a thread before its registers are saved.**
 A thread's `on_cpu` flag stays set until the next thread on that core has finished switching. While set, the thread can be queued only on that core, and another core switching to it waits for the flag to clear.
 *Why:* a thread could otherwise resume on another core from a half-saved stack.
-*Where:* `place`, `switch_to`, `finish_switch` sched/mod.rs:438, :939, :1005; `steal_above` runqueue.rs:120.
+*Where:* `place`, `switch_to`, `finish_switch` sched/mod.rs:463, :1067, :1133; `steal_above` runqueue.rs:120.
 *Checked by:* `switch_handoff_stress`. **tested**
 
 **S7. No lock is held across a context switch, and switches happen with interrupts off.**
 Interrupt state belongs to the thread (saved with its registers), not to the core.
 *Why:* a lock held across a switch deadlocks the next thread.
-*Where:* `schedule` sched/mod.rs:887 (asserts interrupts off); kernel/src/arch/x86_64/context.rs:89.
+*Where:* `schedule` sched/mod.rs:1015 (asserts interrupts off); kernel/src/arch/x86_64/context.rs:89.
 *Checked by:* the interrupt half is asserted; "no lock held" is not checked. **convention** (half)
 
 **S8. A thread is in at most one run queue; a steal holds one run-queue lock at a time.**
 Queue links are part of the thread, so queueing never allocates and a wake from an interrupt cannot fail. Queuing twice panics.
 *Why:* double queueing corrupts queues; two run-queue locks could deadlock two stealing cores.
-*Where:* `push` runqueue.rs:69; the steal in `pull` sched/mod.rs:530.
+*Where:* `push` runqueue.rs:69; the steal in `pull` sched/mod.rs:552.
 *Checked by:* `runqueue_levels_and_steal`, `thread_storm_survives`. **tested**
 
 **S9. FPU/SIMD state and FS/GS base live in the thread, saved on every switch.**
 Nothing is cached per core; new threads start from the default state; the kernel itself never uses floating point. A floating-point fault kills only its own process.
 *Why:* otherwise state leaks between processes (LazyFP-style) or is lost on migration.
-*Where:* `switch_to` sched/mod.rs:982; `save_user_context` kernel/src/sched/thread.rs:334.
+*Where:* `switch_to` sched/mod.rs:1067; `save_user_context` kernel/src/sched/thread.rs:334.
 *Checked by:* `fpu_state_is_per_process`, `simd_fault_kills_only_its_process`. **tested**
 
 **S10. A kernel stack is freed only after its thread has left it for good.**
 A thread becomes "exited" only once the next thread has switched in; it is reaped after that; its stack is unmapped, shot down on every core, then freed; `SIG_EXITED` is raised last. A thread ending inside a wait unlinks its wait nodes first.
 *Why:* otherwise a stack in use is freed, or a wait node dangles.
-*Where:* `finish_switch`, `reap`, `end` sched/mod.rs:1005, :789, :1661.
+*Where:* `finish_switch`, `reap`, `end` sched/mod.rs:1133, :834, :1794.
 *Checked by:* `exited_threads_are_reaped`, `exit_while_waiting_unlinks`, `kstack_guard_is_unmapped`. **tested**
 
 **S11. A kill takes effect only at a kernel boundary, at level 32, on any core.**
 A killed thread is raised to 32, woken if blocked, and IPI'd if running elsewhere. It ends at system-call entry or exit or on an interrupt from user mode, never in the middle of a call body that still holds references. A killed thread never blocks in a killable wait.
 *Why:* otherwise a kill is lost, starved, or leaks a call's references.
-*Where:* `kill`, `exit_if_killed`, `wait_on` sched/mod.rs:1224, :1266, :1126.
+*Where:* `kill`, `exit_if_killed`, `wait_on` sched/mod.rs:1357, :1399, :1240.
 *Checked by:* `kill_reaches_other_core`, `kill_while_waiting`, `kill_while_futex_waiting`. **tested**
 
 **S12. A thread holding another process's address-space lock runs at level 32.**
 It is raised before asking for the lock and drops back only after releasing it; this path is the only way to that lock.
 *Why:* a low-level holder preempted everywhere would otherwise block the reaper, which needs that lock.
-*Where:* `raise_ceiling` sched/mod.rs:1372; `with_space` process.rs:338.
+*Where:* `raise_ceiling` sched/mod.rs:1505; `with_space` process.rs:338.
 *Checked by:* `space_lock_holder_does_not_stall_reaper`. **tested**
 
 **S13. Each core has a deferred-work thread at level 32, and interrupts do only constant work.**
-The tick looks at its core's timer-queue head and, if that deadline has passed, kicks the core's deferred-work thread (kernel thread `deferred`); a device interrupt masks a level-triggered line, counts, asserts the signal, lists its interrupt object once on its core's pending list and kicks. Waking waiters, posting observations, firing timers and dropping ports, timers and interrupt objects happen only in that thread (or other threads), with interrupts on, and the thread takes at most `DEFERRED_BATCH` (16) due nodes per hold of a timer-queue lock. The thread works on its core's queue and list by index, so it is correct on whichever core it runs.
+The tick looks at its core's timer-queue head and, if that deadline has passed, kicks the core's deferred-work thread (kernel thread `deferred`); a device interrupt masks a level-triggered line, counts, asserts the signal, lists its interrupt object once on its core's pending list and kicks. Waking waiters, posting observations, firing timers and dropping ports, timers and interrupt objects happen only in that thread (or other threads), with interrupts on, and the thread takes at most `DEFERRED_BATCH` (16) due nodes per hold of a timer-queue lock. The thread works on its core's queue and list by index, so it is correct on whichever core it runs. It is not pinned: an idle core may take it from a busy one, and then core X's timers and interrupt objects are worked at level 32 on core Y, and what it wakes there is placed as by any other waker (`runs_its_own` is false on Y). That is accepted for now: every hold stays bounded (L7) and nothing is reached by the running core's index; the cost is that users on one core who keep arming timers that are almost due can keep another core busy at level 32 (see "Open gaps").
 A thread the deferred-work thread wakes on its own core (a deadline passed, a timer fired, an interrupt delivered) is placed as if that core already ran what it will run once the deferred-work thread blocks again (its highest queued level), not the deferred-work thread itself: so it goes back to the core it last ran on, as a wake from the tick did before the thread existed, rather than to whichever core is idle or only looks idle (one spinning with interrupts off, as `panic_halts_other_cores`'s core 2 does for 5 s).
 *Why:* an interrupt handler that walks observer lists or tears objects down runs unbounded work with interrupts off, and a last reference dropped there can take locks an interrupt must never take. Counting the deferred-work thread would move almost every timed-out or timer-woken thread off its core, and could park it for seconds on a core that cannot take a reschedule.
 *Where:* `deferred::kick`, `deferred::queue_irq` and the thread's loop (`run`, `work`) kernel/src/sched/deferred.rs; `tick` sched/mod.rs; `Irq::fire` irq.rs; `wake_target` sched/mod.rs with `deferred::runs_its_own`.
@@ -355,13 +355,13 @@ So an interrupt handler may assume the code it interrupted holds no spin lock on
 **L2. Nothing sleeps with interrupts off.**
 The sleeping Mutex is never taken with interrupts off, so never under an IrqSpinLock (the reverse is fine). System calls run with interrupts on.
 *Why:* a thread blocking under a spin lock deadlocks every core that wants it.
-*Where:* `Mutex::lock` sync.rs (asserts); `assert_interrupts_on` process.rs:550.
+*Where:* `Mutex::lock` sync.rs (asserts); `assert_interrupts_on` process.rs:555.
 *Checked by:* `space_mutex_sleeps`, `syscalls_run_with_interrupts_on`. **tested**
 
 **L3. A thread never holds two address-space locks.**
 Reading another process's memory copies one page at a time under that process's lock only.
 *Why:* two processes reading each other would deadlock.
-*Where:* rule at process.rs:114; partly guarded by the `space()` assert at :317.
+*Where:* rule at process.rs:114; partly guarded by the `space()` assert at :321.
 *Checked by:* nothing. **convention**
 
 **L4. The Mutex is first-come first-served and loses no hand-off.**
@@ -393,14 +393,14 @@ In interrupt context only these are taken: the tick takes its own core's timer q
 *Why:* two paths taking the same two locks in opposite orders deadlock two cores.
 *Where:* stated in object/wait.rs ("Locks", the merged list) and kernel/src/sched/mod.rs ("Locks"). **convention** (no lock-order checker)
 
-**L7. Whatever users hold, interrupts stay off for at most a constant number of steps: in interrupt context, in the deferred-work thread, and under any waiter list's (futex buckets included), observer list's or port's lock in any thread, whether holding it or waiting for it (at most one hold per other core: the locks are fair); and no system call wakes waiters, or cancels more than one handle's observations, under a handle table's lock.**
+**L7. Whatever users hold, interrupts stay off for at most a constant number of steps: in interrupt context, in the deferred-work thread, and under any waiter list's (futex buckets included), observer list's or port's lock in any thread, whether holding it or waiting for it (at most one hold per other core: the locks are fair); and no system call wakes waiters, or cancels more than one handle's observations, under a handle table's lock. One known exception: the kernel heap, whose allocations and frees walk a free list users can fragment, with interrupts off, under an unfair lock (see "Open gaps").**
 Counted in loop iterations ("steps"), never in time. The timer tick's deadline check takes at most 8 steps (it looks at the root of its core's timer heap and kicks); a device interrupt's handler at most 8 (it masks, counts, asserts, lists its object once and kicks). The rest of the tick, `preempt`, grows only with the number of cores: `pull` scans the cores, `steal_above` skips at most the threads still switching out (each is placed on its own core, so a victim's queue holds about one), and the run-queue operations are bit scans of a level mask. No hold of any of these locks, by any thread (the deferred-work thread's included), takes more than 1088 steps: one walk of a full observer list (at most 1024, W2) plus a heap operation's worth (a batch of at most 16 nodes from a heap of O(log n) depth). The same holds for a handle table's lock in the calls named below, except while the table grows: then it also copies its slots, a stretch bounded by `HANDLE_TABLE_MAX` (4096) but not by 1088 (see "Open gaps").
 - **Waiter lists.** A wake takes waiters off a list at most 16 per hold of its lock, letting go of it between batches (W1); linking and unlinking are constant work. A post does not wake the port's waiters under the observer list's lock: `notify` wakes them once it has let go.
 - **Futex buckets.** A wake walks its bucket at most 16 nodes per hold, holding its place with a node of its own between batches, and wakes only waiters linked before it began (W4). A wait's check and link, and a leave, are constant work.
 - **Ports.** Every hold of a port's lock is constant work: a post, a take, a withdrawal, a user packet queued, a taker joining or leaving the line, waking the first taker. A handle to a port leaving a table wakes its takers through a waiter list of their own, in batches, never by walking the line under the port's lock; so a deferred-work thread posting to a port waits on its lock for at most one such hold per other core (see "Waiting for a lock").
 - **Waiting for a lock.** Every lock above is an `IrqSpinLock`, which serves cores in the order they asked (L1). A core waiting for one spins with interrupts off for at most the holds of the cores ahead of it, one per other core (a core waits for one lock at a time, and never for one it holds), each within the bound above. So a wake that takes a list's or a bucket's lock again at once after a gap, or threads using a port in a loop, cannot keep another core waiting for longer: with a test-and-set lock they could, for as long as the walk or the loop lasts.
 - **Handle tables.** A channel write or read wakes the peer's waiters (and notifies its observations) after the caller's table lock is released (`Notify`). A message or a spawn takes its handles out under the sender's table lock and cancels their observations after releasing it, handle by handle; a process's teardown empties its table under the lock and cancels the same way; a close cancels its one handle under the lock, one walk of one observer list.
-Everything users can make large is capped: observations per object (W2), user packets per port (W7), timers per process (W8). What is not covered is listed under "Open gaps" ("L7 beyond these locks").
+Everything users can make large is capped: observations per object (W2), user packets per port (W7), timers per process (W8). Not covered: the kernel heap's walk and lock, a handle table's growth, `OWNER_LOCK`, the futex wake's whole walk, `preempt` (shown by reading only) and every other spinning lock; they are listed once, under "Open gaps" ("L7 beyond these locks").
 *Why:* an interrupt or a lock hold that grows with what a user holds lets one program stall a core, and every thread on it, for as long as it likes.
 *Where:* `IrqSpinLock::lock` sync.rs; `check_deadlines` sched/mod.rs; `Irq::fire` irq.rs; `TimerQueue::take_due` sched/timer.rs; `ObserverList::notify` (the port wakes past the lock), `WaiterList::wake_all`, `Notify::fire` and `handle_left` wait.rs; `wake` futex.rs; `Port::wake_all` port.rs; `write_from` user/syscalls/channel.rs; `move_out` user/syscalls/process.rs; `Process::release` process.rs; `preempt`, `pull`, `steal_above` sched/mod.rs and runqueue.rs. The step counters, `measure` and the per-hold count of a deferred-work thread (or of one thread a test names) are in `sched::budget` (ktest builds), with the budgets `TICK_STEP_BUDGET`, `IRQ_STEP_BUDGET` and `DEFERRED_HOLD_BUDGET`.
 *Checked by:* `interrupts_off_budget` (every limit full at once: 1024 timers due at one instant on one core, the first observed 1024 times on one port, with 1152 threads in `wait_one` on that timer and 1152 on that port, each enough to break the budget on its own if woken in one hold; an interrupt object observed 1024 times on a port holding 4096 user packets; real ticks and a real self-IPI measured, then the drain, in which every waiter wakes), `teardown_cancels_handle_by_handle` (a process whose 16 handles to one timer hold its full 1024 observations: its teardown holds no lock for more than one walk), `futex_wake_holds_bounded` (256 waiters in one bucket: at most 16 steps per hold, where a walk in one hold took 256), `port_close_wakes_in_batches` (closing a handle with 256 takers: at most 16, was 256), `channel_wakes_outside_the_table_lock` (a write and a read with 256 waiters on the end they wake: at most 16 each, was 256), `moving_handles_cancels_outside_the_table_lock` (a message moving 16 handles and a spawn moving 64, carrying full observer lists: one walk, 1024, where cancelling under the table's lock took 8704 and 34816), `heap_insert_is_logarithmic`, `irq_lock_is_fair` (a waiter is passed over by at most 1 hold of a core that takes the lock again at once; 33 to 36 with the old test-and-set lock). **tested** (`preempt` by reading only: it is not measured)
@@ -415,7 +415,7 @@ A wake takes off the list only the waiters linked before it began, at most 16 pe
 *Checked by:* `wait_rules`, `woken_waiter_rechecks`, `wake_between_link_and_record` (a wake forced in just after the link, by a ktest hook: the waiter is still woken by its change, not its deadline), `mutex_across_cores`, `interrupts_off_budget` (1408 waiters on two objects, each woken in batches: all wake). **tested**
 
 **W2. An observation posts at most one packet, never a stale one, and is freed exactly once.**
-`wait_async` links the observation, then checks, and posts at once if the signal is already set. The packet is part of the observation, so posting never allocates or fails. A notify re-reads the signals under the list's lock, so a signal already withdrawn is not posted. At most 64 live observations per handle, and at most 1024 per object through all its handles (`wait_async` past either: `NoMemory`); observations whose port is gone do not count, and `wait_async` frees them as it counts. So no object's observer list ever holds more than 1024. Exactly one party frees each observation, decided under a lock.
+`wait_async` links the observation, then checks, and posts at once if the signal is already set. The packet is part of the observation, so posting never allocates or fails. A notify re-reads the signals under the list's lock, so a signal already withdrawn is not posted. It posts at most 16 observations per hold of the list's lock and starts again from the head after each batch, with no cutoff at the observations there when it began (unlike `wake_all`, W1, and the futex wake, W4): each hold is bounded (L7), but an observation consumed and re-armed on another core meanwhile can be posted again by the same notify, so threads that keep doing so can stretch one notify, and the deferred-work thread running it, at level 32 (see "Open gaps"). At most 64 live observations per handle, and at most 1024 per object through all its handles (`wait_async` past either: `NoMemory`); observations whose port is gone do not count, and `wait_async` frees them as it counts. So no object's observer list ever holds more than 1024. Exactly one party frees each observation, decided under a lock.
 *Why:* otherwise signals are lost, a job's usage grows without bound, or memory is freed twice.
 A notify runs only in thread context with interrupts on (asserted); timer fires and interrupts are posted by the deferred-work thread (S13).
 *Where:* `observe`, `notify`, `cancel` wait.rs (the per-object count is `ObserverList`'s `live`, kept under the list's lock); `post` port.rs.
@@ -424,7 +424,7 @@ A notify runs only in thread context with interrupts on (asserted); timer fires 
 **W3. Each port packet goes to exactly one taker, oldest taker first; a faulting copy loses nothing.**
 Threads in `port_wait` form a line; only the first may take a packet, and one leaving for any reason wakes the next if a packet remains. Packets come out oldest first. A packet is copied out before it leaves the queue; if the copy faults it stays at the head. User packets are charged to the queuing job until read.
 *Why:* otherwise packets are lost, a waiter starves, or a bad pointer destroys a packet.
-*Where:* `wake_first_taker`, `take`, `wait_checking` kernel/src/object/port.rs:237, :387, :486.
+*Where:* `wake_first_taker`, `take`, `wait_checking` kernel/src/object/port.rs:256, :415, :518.
 *Checked by:* `port_wait_oldest_first`, `port_wait_many_threads`, `user_packet_charged`. **tested**
 
 **W4. A futex's check and enqueue are one step against wake.**
@@ -469,13 +469,13 @@ Interrupt, I/O-port, MMIO and DMA objects and PCI configuration access all requi
 **X2. Each piece of hardware has at most one holder.**
 At most one live object per interrupt line, I/O port, MMIO page, and PCI function's DMA; a second claim is `Busy` until the first object is destroyed. Interrupt and MMIO handles carry no DUPLICATE.
 *Why:* two drivers would otherwise fight over one device.
-*Where:* `Irq::create` kernel/src/object/irq.rs:185; `IoPorts::new` kernel/src/object/ioport.rs:63; `create_physical` memory.rs:139; `Dma::create` kernel/src/object/dma.rs:93.
+*Where:* `Irq::create` kernel/src/object/irq.rs:207; `IoPorts::new` kernel/src/object/ioport.rs:63; `create_physical` memory.rs:139; `Dma::create` kernel/src/object/dma.rs:93.
 *Checked by:* `irq_rules` (ISA 1 twice), `hw_rules`, `ioport_claims_by_word`. **tested**
 
 **X3. Kernel-owned hardware is refused to everyone.**
 ISA lines 0, 2, 4; the PIC, PIT, COM1, PCI-configuration and QEMU debug-exit ports; RAM, the local APIC page and every I/O APIC page. Range checks use 64-bit arithmetic so nothing wraps past them.
 *Why:* a driver could otherwise reprogram the timer, end the VM, or map kernel memory.
-*Where:* `new_isa` irq.rs:161; ioport.rs:27; `kernel_owns` memory.rs:431; `check` ioport.rs:95.
+*Where:* `new_isa` irq.rs:183; ioport.rs:27; `kernel_owns` memory.rs:431; `check` ioport.rs:95.
 *Checked by:* `irq_rules`, `ioport_ranges`, `physical_ranges_checked`, `rejected_ioapic_page_refused`. Gap: ISA refusal is by line number, not GSI. **tested**
 
 **X4. Device memory is uncached, never executable, never pinned, never copied by the kernel.**
@@ -486,7 +486,7 @@ ISA lines 0, 2, 4; the PIC, PIT, COM1, PCI-configuration and QEMU debug-exit por
 **X5. Interrupt lines are masked unless owned; a level-triggered line stays masked until acknowledged.**
 Every I/O APIC entry starts masked and is unmasked only when an interrupt object routes it. A level-triggered line is masked as it fires and unmasked by `irq_ack`. Destroying the object masks it again.
 *Why:* an unowned line could storm; a level line would re-fire forever before the user-space driver runs.
-*Where:* kernel/src/arch/x86_64/ioapic.rs:125; `fire`, `ack`, `Drop` irq.rs:261, :277, :306.
+*Where:* kernel/src/arch/x86_64/ioapic.rs:125; `fire`, `ack`, `Drop` irq.rs:286, :326, :355.
 *Checked by:* `level_line_masked_until_ack`, `irq_rules`. **tested**
 
 **X6. No interrupt is lost and none is reported twice.**
@@ -524,7 +524,7 @@ ACPI's MADT (to route interrupts) and the ramdisk's tar archive (to find `bin/mi
 **B2. The ramdisk is read-only to everyone.**
 The kernel copies it into a memory object charged to the root job and gives init a handle without WRITE (`READ | MAP | DUPLICATE | TRANSFER`). It starts `bin/mizu` from it; a missing ramdisk or `bin/mizu` is a boot panic. `mizu` hands out only copies (`GetVmo`, never writable).
 *Why:* init must not be able to change the programs everyone else is started from.
-*Where:* `initrd`, `INITRD_RIGHTS` kernel/src/user/mod.rs:233, :216; `kmain_thread` kernel/src/main.rs:87.
+*Where:* `initrd`, `INITRD_RIGHTS` kernel/src/user/mod.rs:233, :221; `kmain_thread` kernel/src/main.rs:79.
 *Checked by:* `initrd_module_present` (the copy holds the module; the programs are there), `no_debug_authority_by_default` (init's `initrd` rights lack WRITE). The two boot panics are not tested. **tested**
 
 **B3. Init starts with exactly its bootstrap set.**
@@ -537,7 +537,7 @@ The kernel copies it into a memory object charged to the root job and gives init
 Interrupts off; other cores stopped with an NMI (which reaches a core spinning with interrupts off), and the panic waits up to 1 s for each to confirm it halted; then it prints on serial, then on the screen. A second panicking core halts silently; a nested panic prints one line. The panic path waits on no lock: it takes the log lock only by trying, or by force once every other core is halted (B6).
 *Why:* otherwise the report is garbled or threads keep running on a broken kernel.
 *Where:* `panic` kernel/src/panic.rs:26; `stop_other_cores` smp.rs:710 (`HALT_TIMEOUT_NS` :84).
-*Checked by:* `panic_halts_other_cores`, `panic_disables_interrupts`; every should_panic boot fails unless every other core confirmed it stopped (`ktest::on_panic` kernel/src/ktest.rs:173). Second-core and nested paths **untested**. **tested**
+*Checked by:* `panic_halts_other_cores`, `panic_disables_interrupts`; every should_panic boot fails unless every other core confirmed it stopped (`ktest::on_panic` kernel/src/ktest.rs:215). Second-core and nested paths **untested**. **tested**
 
 **B5. NMI and machine-check entry find the right per-core data even mid-`swapgs`.**
 Their entry checks the GS base itself instead of trusting the mode it came from.
@@ -549,18 +549,18 @@ Their entry checks the GS base itself instead of trusting the mode it came from.
 Once every other core has confirmed it halted, the panic takes the log lock even if it is held: its holder is this core, in a panic that never returns to it, or a halted core, so nobody would ever release it; a core halted while waiting its turn for it leaves a ticket nobody will take, and the panic skips that too. If any core did not confirm, a held lock is left alone and only serial has the report. Serial output does not depend on the log lock.
 *Why:* a panic that came while logging (on this core, or on one halted mid-line) would otherwise draw nothing, and the user would see a frozen screen with no reason.
 *Where:* `panic_print` kernel/src/klog.rs:465; `IrqSpinLock::steal` kernel/src/sync.rs (serves a ticket of its own, skipping the holder's and any halted waiter's); `panic` panic.rs:26 (passes `running == 0`).
-*Checked by:* should_panic boots `panic_with_log_lock_held` (this core holds it) and `panic_with_log_lock_held_elsewhere` (a core halted while holding it); the `sumi.test_ap_panic=hold` boot (a starting core holds it and cannot confirm: the panic must draw nothing, `panic: 0 of 0 characters on screen`; `check_ap_panic_boot` xtask/src/main.rs:697). Every should_panic boot fails unless its message was drawn whole (`ktest::on_panic`). `irq_lock_steal_skips_waiters` (a lock held by a forgotten guard, with a waiter's ticket nobody will take: `steal` takes it at once, and the lock is free after). **tested**
+*Checked by:* should_panic boots `panic_with_log_lock_held` (this core holds it) and `panic_with_log_lock_held_elsewhere` (a core halted while holding it); the `sumi.test_ap_panic=hold` boot (a starting core holds it and cannot confirm: the panic must draw nothing, `panic: 0 of 0 characters on screen`; `check_ap_panic_boot` xtask/src/main.rs:733). Every should_panic boot fails unless its message was drawn whole (`ktest::on_panic`). `irq_lock_steal_skips_waiters` (a lock held by a forgotten guard, with a waiter's ticket nobody will take: `steal` takes it at once, and the lock is free after). **tested**
 
 **B7. A starting core counts as running until it registers, and a core that registers too late halts itself.**
 An AP that runs kernel code before it registers (it may log) cannot be reached by the panic's NMIs, so it sets a flag first and the panic counts it as running until it parks or is about to register. An AP that sees the panic before that parks at once. An AP that registers after the panic chose which cores to stop checks for the panic right after registering and halts itself. The fences on both sides make one of the two sides see the other.
 *Why:* otherwise B6 could take the log lock from a core that is still running, or a late core could run threads on a panicked kernel.
 *Where:* `ap_main` kernel/src/arch/x86_64/smp.rs:428 (`AP_UNREGISTERED`, the check after `percpu::register`); `stop_other_cores`, `unregistered_aps` smp.rs:710, :738; `halt_here` :679.
-*Checked by:* the boots `sumi.test_ap_panic=hold` (`panic: cores 1 did not stop`) and `sumi.test_ap_panic=late` (`smp: the late core halted itself`, no core left running), both through `check_ap_panic_boot` xtask/src/main.rs:697. **tested**
+*Checked by:* the boots `sumi.test_ap_panic=hold` (`panic: cores 1 did not stop`) and `sumi.test_ap_panic=late` (`smp: the late core halted itself`, no core left running), both through `check_ap_panic_boot` xtask/src/main.rs:733. **tested**
 
 **B8. The kernel keeps its own framebuffer mapping for life.**
 The framebuffer's description (address of the kernel's mapping, size, stride, pixel format) is kept apart from the console, set once at boot and never cleared, and the kernel never unmaps it. A panic with no console (handed over to a display manager in phase 7) builds a fresh console over it and takes the screen back. Phase 7's handover must leave this mapping in place.
 *Why:* once a display manager owns the screen, a panic would otherwise draw nothing at all.
-*Where:* `KEPT_FRAMEBUFFER`, `KeptFramebuffer::console` kernel/src/klog.rs:181, :192; set in `init` :296; used by `panic_print` :481.
+*Where:* `KEPT_FRAMEBUFFER`, `KeptFramebuffer::console` kernel/src/klog.rs:181, :192; set in `init` :279; used by `panic_print` :465.
 *Checked by:* should_panic boot `panic_after_console_handover` (the console set to `None`, the panic still drawn whole). That the handover keeps the mapping is phase 7's to honour. **tested**
 
 **B9. The console counts the cells it draws and repairs a half-updated cursor.**
@@ -580,49 +580,49 @@ UTF-8, at most 1024 bytes, components 1–255 bytes without NUL; no `.`, `..`, e
 **N2. A derived view can only narrow.**
 A child's view (`Derive`) holds only nodes of `ma`'s own tree kept from the parent's view (linked live, not copied; a path inside a mount is `NOT_FOUND`), plus mounts the parent adds from its own connections. An `add` inside a kept path is `BAD_PATH`. Derived views never have a bind scope, so nothing is ever bound into one. The requester pays a deposit from its own quota, at least one page; `ma` closes the quota and keeps none.
 *Why:* a spawner could otherwise hand a child more than it has, or make `ma` hold memory at its own cost.
-*Where:* `Namespace::derive` crates/sumi-ns/src/lib.rs:863; `State::derive` crates/sumi-ns/src/server.rs:687; the deposit, `Charged::take` user/ma/src/main.rs:62.
+*Where:* `Namespace::derive` crates/sumi-ns/src/lib.rs:890; `State::derive` crates/sumi-ns/src/server.rs:690; the deposit, `Charged::take` user/ma/src/main.rs:62.
 *Checked by:* `a_derived_view_cannot_reach_what_its_parent_could_not`, `keep_of_a_path_inside_a_mount_is_not_found`, `add_inside_a_kept_path_is_bad_path`, `bind_on_a_derived_view_is_denied`, `derive_takes_a_deposit_and_frees_it_with_the_view`, `derive_pays_for_the_views_size`, `ns_rules` (checks 3–4), `selftest` `narrowing`. **tested**
 
 **N3. Only a scope holder binds names, only within its scope; a mount belongs to whoever bound it.**
 `Bind` and `Unbind` work only on a connection with a bind scope, and only below it: `fudebako` has `/dev`, supervisors the `bind` path their config names (`/svc`). `BindScope` can only narrow a scope. Only the binding connection may rebind or unbind its mount; when it closes, the name stays as a dead, ownerless node that a later bind by anyone whose scope covers it revives.
 *Why:* a service could otherwise hijack `/dev/kbd0` and capture keystrokes.
-*Where:* `Namespace::bind`, `unbind`, `owner_closed` crates/sumi-ns/src/lib.rs:709, :792, :835; `State::bind_scope` server.rs:876.
+*Where:* `Namespace::bind`, `unbind`, `owner_closed` crates/sumi-ns/src/lib.rs:736, :819, :862; `State::bind_scope` server.rs:879.
 *Checked by:* `bind_outside_its_scope_is_denied`, `a_rebind_by_another_owner_is_denied_until_the_owner_closes`, `unbind_leaves_a_dead_node_that_a_later_bind_revives`, `a_mount_whose_server_closed_is_dead_until_rebound`, `bind_unbind_and_scopes`, `ns_rules` (checks 5, 7). **tested**
 
 **N4. `on_behalf_of` is trusted only on a mount connection.**
 `ma` stamps the opener on every open it forwards into a mount (an open forwarded to `ma` itself counts for its `on_behalf_of`). A server trusts the field only on its `outgoing`, whose other end only `ma` holds; on any connection it accepted, the field is dropped before its handler sees the open.
 *Why:* anywhere else any client could write it and impersonate another.
-*Where:* `Admission::open` crates/sumi-ns/src/admission.rs:85; `State::open` server.rs:592.
+*Where:* `Admission::open` crates/sumi-ns/src/admission.rs:85; `State::open` server.rs:595.
 *Checked by:* `an_open_on_outgoing_passes_the_stamp_ma_forwarded`, `a_forged_on_behalf_of_on_an_accepted_connection_is_dropped`, `an_open_forwarded_to_ma_itself_counts_for_its_on_behalf_of`, `ns_rules` (checks 2, 9). **tested**
 
 **N5. `ma` never blocks on a server and bounds what clients make it hold.**
 A forward that fails (the server is gone, its queue is full, it has no memory) is answered `UNAVAILABLE` by `ma` itself. Anything a server writes into its mount connection is read and discarded, its handles closed; `PEER_CLOSED` makes the mount dead. Per client app at most 64 directory connections and 64 derived views (`CONNECTIONS_PER_APP`; the app the kernel stamps, I4, or a forwarded open's `on_behalf_of`'s, so a program's processes and sub-jobs share them); at most 3072 client handles in all (N7). Every service's serving helper (`sumi_ns::admission`, `sumi-rt`'s `Server`) accepts at most the same 64 connections per client app, adopted ones included. `ma` is single-threaded and reads one message per packet, so one busy client cannot starve the others.
 *Why:* everyone depends on `ma`; one bad server or client must not stall or exhaust it.
-*Where:* `State::open` crates/sumi-ns/src/server.rs:592; `mount_failure` server.rs:226; `ma`'s `apply` and `mount` user/ma/src/main.rs:196, :318.
+*Where:* `State::open` crates/sumi-ns/src/server.rs:595; `mount_failure` server.rs:226; `ma`'s `apply` and `mount` user/ma/src/main.rs:196, :318.
 *Checked by:* `a_mount_whose_server_closed_answers_unavailable`, `directory_connections_per_app_are_capped`, `client_connections_are_capped_in_all`, `views_per_app_are_capped`, `one_app_gets_one_allowance`, `adopted_connections_share_the_allowance`, `the_per_app_cap_refuses_the_65th`, `selftest` `app_allowance`, `ns_rules` (checks 6–8); the kernel half (C5). **tested**
 
 **N6. `ma` is never restarted; if it ends, the system stops.**
 `mizu` starts it first, outside the config, in a job with fixed limits (`MA_LIMITS`: `sumi_ns::MA_CAP_KERNEL_BYTES` 8 MiB, `MA_CAP_FRAMES` 8192, 1 process, 1 thread, level 24) and the reserve `sumi_ns::ma_reserve()` (7066 frames, 5 MiB; V5), so its memory is its own. If it ends, `mizu` logs `namespace service ma ended … system stopped`, kills the `system` job and waits forever.
 *Why:* every namespace handle dies with it and nothing could rebuild them consistently.
-*Where:* `start_ma`, `ma_ended` user/mizu/src/main.rs:237, :314; `MA_LIMITS` :58.
+*Where:* `start_ma`, `ma_ended` user/mizu/src/main.rs:236, :313; `MA_LIMITS` :57.
 *Checked by:* nothing ends `ma` on purpose; both boots fail at once on that log line, which shows only that `ma` stayed up. **untested**
 
 **N7. Every handle and heap byte `ma` keeps for someone is paid from a pool.**
 Handles: clients 3072 in all, at most 512 per app (`CLIENT_HANDLES_PER_APP`; a derived view costs 1 + its adds); init's admin connection 128; other scope holders 384 in all, at most 128 per app (`SCOPE_HANDLES_PER_APP`); 512 left for `ma`'s own (its bootstrap handles, a message's 16 handles while it handles it, a deposit's quota and memory object). Only the admin connection and the `/boot` mount are unpaid; a bind whose payer is at its cap is `NoMemory` and leaves the old mount, except that a payer at its cap may rebind its own mount in place. Heap: a derived view is at most 64 KiB (16 pages); the bytes of live nodes and views are counted until each node is freed: clients 12 MiB in all and at most 2 MiB per app (`CLIENT_NODE_BYTES_PER_APP`), init 2 MiB, other scope holders 2 MiB. `ma_reserve()` derives `ma`'s reserve from these budgets (frames ×1.6, kernel bytes at `KERNEL_BYTES_PER_HANDLE_MAX` = 1024 a handle).
 *Why:* one pool would let clients lock init out of `Bind` and supervisors out of rebinding a restarted service; `ma`'s heap must stay bounded because its death is unrecoverable (N6).
-*Where:* the constants crates/sumi-ns/src/lib.rs:45–95 (the 512 left asserted at compile time, :75); `State::take` server.rs:375; `State::check` server.rs:525 ("no unpaid mount besides `/boot`", a `debug_assert!`, so it runs in host tests, not in `ma`).
+*Where:* the constants crates/sumi-ns/src/lib.rs:45–95 (the 512 left asserted at compile time, :75); `State::take` server.rs:378; `State::check` server.rs:525 ("no unpaid mount besides `/boot`", a `debug_assert!`, so it runs in host tests, not in `ma`).
 *Checked by:* `the_pools_leave_ma_room_in_its_handle_table`, `the_pools_count_exactly_what_ma_holds`, `derive_adds_count_against_the_handle_caps`, `scope_holders_have_a_pool_of_their_own`, `a_scope_holder_is_capped_and_init_keeps_room`, `a_rebind_by_another_app_at_its_cap_is_refused`, `binds_are_charged_and_refused_at_their_budget`, `a_views_size_is_capped`, `derived_view_bytes_are_budgeted`, `one_client_app_is_capped_at_its_share_of_the_bytes`, `views_and_handles_are_counted_per_app`, `ma_reserve_covers_its_budgets`, `per_handle_bound_holds`, `a_chain_of_derives_cannot_pin_bytes_past_the_budget`. **tested**
 
 **N8. A `NODE` open is accepted only on `outgoing`, and `ma` forwards none.**
 A service admits a `NODE` open only on its `outgoing`, where its supervisor asks for the node to bind; on any connection it accepted, the open is `ACCESS_DENIED` before its handler sees it. `ma` refuses a `NODE` open that resolves into a mount, from anyone, with `ACCESS_DENIED` (a `NODE` open of one of `ma`'s own directories is served as a plain one).
 *Why:* forwarded, a client's `NODE` open would arrive on `outgoing` and be trusted; with a node connection a client could open past the caps (for example a second reader of an input node).
-*Where:* `Admission::open` crates/sumi-ns/src/admission.rs:85; `State::open` crates/sumi-ns/src/server.rs:592 (the refusal at :625).
+*Where:* `Admission::open` crates/sumi-ns/src/admission.rs:85; `State::open` crates/sumi-ns/src/server.rs:595 (the refusal at :629).
 *Checked by:* `a_node_open_is_admitted_only_on_outgoing`, `a_node_open_into_a_mount_is_refused_not_forwarded`, `selftest` `node_refused`. **tested**
 
 **N9. A service ends `outgoing` only on `PEER_CLOSED`, and its own trouble stalls instead of spinning.**
 In `serve::Server` (every service but `ma`): a failed reply write sheds that client's connection; a read that finds nothing carries on; only `PEER_CLOSED` closes `outgoing` or a connection. A read or watch that fails for the service's own trouble (`NoMemory`: its table or job is full) is logged and stalls that channel: its message stays queued, nothing watches it, and it is watched again only after the server has let go of something. `ma` follows the same rules for itself, except that it never sheds init's or a scope holder's connection but for `PEER_CLOSED`.
 *Why:* a service that closed `outgoing` for anything else would vanish from the namespace while it runs; one that retried at once would busy-loop.
-*Where:* `serve_failure` crates/sumi-ns/src/admission.rs:39; `Server::failed`, `retry` user/sumi-rt/src/serve.rs:231, :259; `State::on_failure` crates/sumi-ns/src/server.rs:346 and `retry` user/ma/src/main.rs:166.
+*Where:* `serve_failure` crates/sumi-ns/src/admission.rs:39; `Server::failed`, `retry` user/sumi-rt/src/serve.rs:253, :281; `State::on_failure` crates/sumi-ns/src/server.rs:346 and `retry` user/ma/src/main.rs:166.
 *Checked by:* `serve_failures`, `a_failed_call_sheds_only_a_client_that_is_gone` (the decisions). No boot reaches a stall. **tested** (the stall-and-retry loop **untested**)
 
 **N10. Services decide by capability; only the privilege service (when it exists) decides by user and group; the file system's owner/group/mode checks are the planned exception.**
@@ -634,32 +634,32 @@ A service decides what a client may do by the connection it holds (how it was op
 **V1. Supervisors restart by policy, back off and give up.**
 Policies `always`, `on-crash` (killed or a nonzero exit) and `never`. The n-th restart within the window waits min(100 ms × 2^(n−1), 5 s) by default; if a child ends while `max_restarts` restarts (default 5) already lie within the window (default 60 s, sliding), the supervisor gives up on it. A start that fails counts as a crash, so a crash loop ends at the cap. Backoff is measured from after the old job has drained.
 *Why:* prevents restart storms.
-*Where:* `Supervisor::exited`, `Policy::backoff` crates/sumi-supervise/src/lib.rs:206, :97; the defaults crates/sumi-config/src/lib.rs:50–59; `Children` user/sumi-rt/src/supervise.rs:598.
+*Where:* `Supervisor::exited`, `Policy::backoff` crates/sumi-supervise/src/lib.rs:206, :97; the defaults crates/sumi-config/src/lib.rs:50–59; `Children` user/sumi-rt/src/supervise.rs:610.
 *Checked by:* `backoff_sequence`, `backoff_stops_at_its_maximum`, `cap_root_gives_up`, `window_slides`, `on_crash_clean_exit_stays_down`, `never_stays_down`, `always_restarts_clean_exit`, `selftest` `crashy_backoff_and_give_up` (lower bounds only), the services boot (`mizu  gave up on crashy`); the normal boot fails on any `crashed (` or `gave up on` line. **tested**
 
 **V2. Every instance runs in a fresh job, which must be empty after it exits.**
 After an instance ends, its supervisor kills its job and polls the job's usage every 20 ms for up to 1 s; if processes, threads or frames remain it logs `<name>'s job still holds …`, and both boots fail on that line. Kernel bytes are shown, not checked.
 *Why:* catches leaks on the restart path.
-*Where:* `after_exit` user/sumi-rt/src/supervise.rs:522; `SERVICES_FAIL_ON` xtask/src/main.rs:448.
+*Where:* `after_exit` user/sumi-rt/src/supervise.rs:534; `SERVICES_FAIL_ON` xtask/src/main.rs:448.
 *Checked by:* kernel `job_usage` (`spawn_then_exit_restores_usage`); every restart in the services boot (crashy, flaky, the driver restarts) passes through it. **tested**
 
 **V3. The config is all or nothing and never widens authority.**
 Any error in `services.conf` starts nothing from it (`mizu` logs `services.conf:N: reason`); the same for `drivers.conf` and `fudebako`. A child's `ns` must lie inside its parent's view, its `bind` and `publish` inside its parent's bind scope; authorities go only to `mizu`'s direct children. A keep inside a keep is refused (stricter than the spec). The text is untrusted: errors, never panics.
 *Why:* a half-started system is hard to reason about; authority must not grow down the tree.
-*Where:* `parse`, `Config::check`, `check_drivers` crates/sumi-config/src/lib.rs:661, :752, :825; `config` user/mizu/src/main.rs:286.
+*Where:* `parse`, `Config::check`, `check_drivers` crates/sumi-config/src/lib.rs:677, :752, :841; `config` user/mizu/src/main.rs:285.
 *Checked by:* `authority_grants_only_below_mizu`, `ns_inside_the_parents_view`, `bind_inside_the_parents_bind_scope`, `publish_inside_the_parents_bind_scope`, `nested_keep_paths_are_refused`, `drivers_conf_rules`, `random_texts_never_panic`, `shipped_configs_load`; both boots fail on `mizu  services.conf:`. **tested**
 
 **V4. A supervisor that gives up escalates; init and the device manager do not.**
 When a `bunchin` gives up on a child, it stops every other running child (in reverse start order: kill its job, wait up to 1 s, clean up, log `stopped <name>`) and exits with code 3, so its own supervisor sees a crash and applies its policy. `mizu` and `fudebako` give up on that child only, and the rest carry on.
 *Why:* stops one bad subtree from taking the system down, while a supervisor whose subtree is broken is itself restarted.
-*Where:* `Supervisor::exited` crates/sumi-supervise/src/lib.rs:206 (`Stop` :249, `Escalate` :257); `EXIT_ESCALATE` :37; `Children::apply` user/sumi-rt/src/supervise.rs:754 (`Stop` :784); user/bunchin/src/main.rs:105, :116.
-*Checked by:* `cap_escalates`; the services boot (`flaky  alwayscrash crashed (exited with 1); gave up, escalating`, `flaky  stopped echo2`, `mizu  flaky crashed (exited with 3)`), which fails at once if `flaky` ends with any other `bunchin` code (1, 2, 4, 5, 6, 101) or is killed (`SERVICES_BOOT`, `SERVICES_BOOT_FAIL_ON` xtask/src/main.rs:497, :555). Only the first `flaky` instance's exit code is seen. **tested**
+*Where:* `Supervisor::exited` crates/sumi-supervise/src/lib.rs:206 (`Stop` :249, `Escalate` :257); `EXIT_ESCALATE` :37; `Children::apply` user/sumi-rt/src/supervise.rs:766 (`Stop` :796); user/bunchin/src/main.rs:105, :116.
+*Checked by:* `cap_escalates`; the services boot (`flaky  alwayscrash crashed (exited with 1); gave up, escalating`, `flaky  stopped echo2`, `mizu  flaky crashed (exited with 3)`), which fails at once if `flaky` ends with any other `bunchin` code (1, 2, 4, 5, 6, 101) or is killed (`SERVICES_BOOT`, `SERVICES_BOOT_FAIL_ON` xtask/src/main.rs:497, :583). Only the first `flaky` instance's exit code is seen. **tested**
 
 **V5. The services that are never restarted keep memory by reservation.**
 `ma`, `mizu`, `fudebako` and the drivers are never restarted on purpose, so each holds a reserve (J9) that nothing beside it can take, and caps may sum past the machine. `ma`'s job reserves `sumi_ns::ma_reserve()` (7066 frames, 5 MiB), derived from its budgets (N7). `mizu` runs in the root job itself and so cannot have a reserved leaf job: it makes `system` with frames and kernel bytes capped at what the root has left less `MIZU_RESERVE_*` (2048 frames, 4 MiB; measured about 520 frames and under 1 MiB), so everything below `system` together leaves `mizu` that much. `fudebako` reserves 2048 frames and 4 MiB in its config (its own leaf's 512 frames and 1 MiB, V6, plus its drivers' 576 frames, with margin); `i8042` reserves 64 frames and 256 KiB, `virtio-blk` 512 frames and 1 MiB, inside `fudebako`'s job. A config is refused if a node's exact reserve is above its exact cap of the same kind (or a share reserve above a share cap).
 *Why:* one leaking app could otherwise take the root's frames or kernel bytes, and with them `ma`'s next heap chunk; `ma` and `mizu` then stop and the boot ends. Caps that had to sum below the root's pools were fragile and wasted memory on a big machine.
-*Where:* `MA_LIMITS`, `system_limits` user/mizu/src/main.rs:58, :220; `MIZU_RESERVE_FRAMES` crates/sumi-config/src/lib.rs:71; `check_reserves` lib.rs:898; `ma_reserve` crates/sumi-ns/src/lib.rs:114; user/conf/services.conf (`fudebako`), user/conf/drivers.conf, user/testconf/services.conf.
-*Checked by:* `reserves_fit` (crates/sumi-config/src/tests.rs:914, run by `shipped_configs_load` on both configs with the shipped drivers.conf: `ma_reserve()`, `MIZU_RESERVE_*`, every exact reserve, every leaf's and every driver's reserve sum to at most the root's pools under QEMU's 512 MiB, 98 000 frames and 56 MiB, a hand copy; and every exact cap holds its own leaf's reserve and its children's), `reserves_fit_catches_what_does_not`, `exact_reserve_above_cap_is_refused`, `ma_reserve_covers_its_budgets`, the reservation ktests (J9). **tested**
+*Where:* `MA_LIMITS`, `system_limits` user/mizu/src/main.rs:57, :219; `MIZU_RESERVE_FRAMES` crates/sumi-config/src/lib.rs:71; `check_reserves` lib.rs:914; `ma_reserve` crates/sumi-ns/src/lib.rs:114; user/conf/services.conf (`fudebako`), user/conf/drivers.conf, user/testconf/services.conf.
+*Checked by:* `reserves_fit` (crates/sumi-config/src/tests.rs:923, run by `shipped_configs_load` on both configs with the shipped drivers.conf: `ma_reserve()`, `MIZU_RESERVE_*`, every exact reserve, every leaf's and every driver's reserve sum to at most the root's pools under QEMU's 512 MiB, 98 000 frames and 56 MiB, a hand copy; and every exact cap holds its own leaf's reserve and its children's), `reserves_fit_catches_what_does_not`, `exact_reserve_above_cap_is_refused`, `ma_reserve_covers_its_budgets`, the reservation ktests (J9). **tested**
 
 **V6. Each child of a supervisor has a cap (50% of its supervisor's by default), and a supervisor's own process runs in a reserved leaf job.**
 `start_steps` first does the steps the supervisor pays for itself (its debug-log duplicate, the program's ELF, the view), then reads its job's caps in force (`job_info`, J10) and makes each child's job with the node's `limits` resolved against them: `frames:75%` is `floor(cap in force × 75 / 100)` of the same kind, a reserve share likewise, and a missing `frames` or `kernel_bytes` cap is `DEFAULT_CHILD_SHARE` (50) percent of the cap in force, never "no limit beyond the parent's". For a supervisor or a `grants = job` node it then makes a leaf job below the child's job, with no caps of its own and a reserve of `SELF_RESERVE_FRAMES` (512) and `SELF_RESERVE_KERNEL_BYTES` (1 MiB), in the child's app; the process is spawned into the leaf and the leaf's handle closed. The child's `job` handle and the supervisor's `Running::job` name the child's job, so killing it ends the leaf too. Drivers get no leaf (`fudebako` is a supervisor in this sense: it gets one). So children that fill their supervisor's cap, in frames or in kernel bytes, cannot take what the supervisor itself needs to restart, give up, stop and escalate; a start then fails only at the steps its job pays for (`job`, `leaf`, `spawn`).
@@ -698,9 +698,9 @@ For a virtio function, `fudebako` creates the DMA object first (so the previous 
 *Checked by:* `qemus_virtio_blk_layout`, `a_64_bit_bar_5_is_refused_not_truncated`, `an_io_bar_decodes_16_bits`, `absent_bars_are_none`, `an_error_ends_sizing`, `random_registers_never_panic` (sumi-pci); `reset_times_out_on_a_device_that_never_clears` and the other reset tests (sumi-virtio). Every boot runs the order, and `blk_driver_restart_mid_io` runs it again, but nothing checks the order itself. Sizing and reset **tested**; order **untested**
 
 **D6. Restarting a driver needs the control connection or a grant from it; `/svc/devices` only lists.**
-`fudebako` decides what a connection may do by how it was opened. One opened at `/svc/devices` (an open of `""` on its `outgoing`) may only `List`: `Restart` and `Grant` are `ACCESS_DENIED`. The control node is a `NODE` open of `admin` on `outgoing`, which only its supervisor can send (N8); `mizu` binds it at `/admin/devices` before `fudebako` runs, and only opens of `""` on it (what `ma` forwards for `/admin/devices`) are accepted, as control connections. Any other open on `outgoing`, `/svc/devices/admin` included, is `NOT_FOUND`. A control connection may `List`, `Restart` and `Grant { name, action }` (only `ACTION_RESTART`): a grant is a new channel whose server end `fudebako` serves (`Server::adopt`, counted for the requester's app, so `NoMemory` at that app's cap with both ends closed). A grant allows exactly one successful `Restart` of its driver; every other request, and any `Restart` after that one, is `ACCESS_DENIED`. It outlives the control connection it came from. No view in the normal configuration keeps `/`, `/admin` or `/admin/devices`, so there only a driver's own policy restarts it. `fudebako` reads no uid or gid (N10).
+`fudebako` decides what a connection may do by how it was opened. One opened at `/svc/devices` (an open of `""` on its `outgoing`) may only `List`: `Restart` and `Grant` are `ACCESS_DENIED`. The control node is a `NODE` open of `admin` on `outgoing`, which only its supervisor can send (N8); `mizu` binds it at `/admin/devices` before `fudebako` runs, and only opens of `""` on it (what `ma` forwards for `/admin/devices`) are accepted, as control connections. Any other open on `outgoing`, `/svc/devices/admin` included, is `NOT_FOUND`. A control connection may `List`, `Restart` and `Grant { name, action }` (only `ACTION_RESTART`): a grant is a new channel whose server end `fudebako` serves (`Server::adopt`, counted for the requester's app, so `NoMemory` at that app's cap with both ends closed). A grant allows exactly one successful `Restart` of its driver. Any other request, a `Restart` naming another driver, and any `Restart` once one has succeeded are `ACCESS_DENIED`; a malformed `Restart` gets its decode status (`BAD_MESSAGE`), and a `Restart` that finds the driver not running gets `UNAVAILABLE`, and neither spends the grant. It outlives the control connection it came from. No view in the normal configuration keeps `/`, `/admin` or `/admin/devices`, so there only a driver's own policy restarts it. `fudebako` reads no uid or gid (N10).
 *Why:* anyone whose view has `/svc/devices` (every app's) could otherwise kill any driver, and each restart counts toward the driver's cap, so a few calls would make `fudebako` give up on it for good.
-*Where:* `Access`, `Control` (`open`, `request`, `grant`, `granted`) and `serve_grants` user/fudebako/src/main.rs:447, :479, :669; node pairs published before the bare path in `start_steps` user/sumi-rt/src/supervise.rs:387; a service's node pairs in `publish` crates/sumi-config/src/lib.rs:539; `fudebako`'s `publish` in user/conf/services.conf and user/testconf/services.conf.
+*Where:* `Access`, `Control` (`open`, `request`, `grant`, `granted`) and `serve_grants` user/fudebako/src/main.rs:448, :480, :670; node pairs published before the bare path in `start_steps` user/sumi-rt/src/supervise.rs:360; a service's node pairs in `publish` crates/sumi-config/src/lib.rs:539; `fudebako`'s `publish` in user/conf/services.conf and user/testconf/services.conf.
 *Checked by:* `admin_devices_is_in_no_shipped_view`, `service_publish_takes_node_pairs`, `shipped_configs_load` (host); `selftest` `devices_split` (`Restart` and `Grant` on `/svc/devices` are `ACCESS_DENIED`, the driver keeps its pid, `/svc/devices/admin` is `NOT_FOUND`), `grant_once` (a grant restarts `i8042` once, after its control connection closed, and refuses everything else; 4096 grants refused at the app's cap leave `fudebako` room, which a refusal path leaking its ends fails; grants count for the app and are given back when closed), `blk_driver_restart_mid_io` and `driver_restart` (through `/admin/devices`). **tested**
 
 **P1. Every message is untrusted and fully decoded.**
@@ -761,8 +761,17 @@ Rules that hold today only by convention, or that no test checks, and known ways
 - N5, D6: every `/admin/devices` control connection reaches `fudebako` as an open `ma` forwarded on its node connection, so they all count for `ma`'s app: together at most 64, shared by every holder of the path. Harmless while only `tests` and `selftest` have it; to be fixed before the privilege service hands out the path (follow-ups, "Phase 7: consoles").
 - D6: `fudebako`'s decision of what each kind of connection may do is checked only at ring 3, by `selftest`'s `devices_split` and `grant_once`; no host test goes through every request on every kind.
 - V5: `reserves_fit` sums the shipped reserves against hand copies of the root's pools under QEMU's 512 MiB (98 000 frames, 56 MiB), and `MIZU_RESERVE_*` is a margin over a measurement, with no check of `mizu`'s use at run time. It counts exact reserves and exact caps only: a share (`%`) reserve, a share cap and the default 50% cap are not checked against the pools or against each other (the config check refuses only a reserve above a cap of the same form).
-- L7: `preempt`'s interrupts-off work is shown constant in the number of cores by reading only; `interrupts_off_budget` does not measure it.
 - D1: "exactly its device": nothing checks it.
 - D4, D5: the odd-notify refusal and the bring-up order are not tested.
-- **L7 beyond these locks.** L7 counts steps under waiter lists, futex buckets, observer lists, ports, the deferred-work thread and interrupt context, and the handle-table holds of the calls that wake or move handles; no other spinning lock has been audited or measured. A wait for one of these locks is bounded by one hold per other core, so it grows with the number of cores (not with anything users hold); and under a hypervisor that deschedules a virtual core while it waits its turn, every core queued behind it waits too (the known weakness of ticket locks, which Linux's paravirtual queued spinlocks work around); neither is measured. Known: a handle table that grows copies its slots (up to `HANDLE_TABLE_MAX`, 4096) and allocates with its lock held, a bounded stretch with interrupts off that is not counted in steps; a channel write's cycle check walks at most 64 owners under `OWNER_LOCK`. Also, a futex wake's whole walk (interrupts on between batches) still grows with every waiter hashed to its bucket, of any process, as in Linux: another program can slow a wake, though not stall a core. The rest of "L7 outside the deferred-work thread" (futex buckets, `Port::wake_all`, cancels and wakes under a sender's table lock) was closed by Task 8b of the hardening round.
+- **L7 beyond these locks.** L7 counts steps under waiter lists, futex buckets, observer lists, ports, the deferred-work thread and interrupt context, and the handle-table holds of the calls that wake or move handles. Everything else it leaves, in one list (the follow-ups file points here):
+  - **The kernel heap** (`kernel/src/mm/heap.rs`, `linked_list_allocator` 0.10). It is first-fit over a free list: an allocation walks the holes until one fits, a free walks to its place to merge, so both grow with the number of holes, and users drive that number (charged kernel objects, such as channels, observations or ports, made by the thousand and every other one closed leave tens of thousands of holes, bounded only by the `kernel_bytes` caps). Every allocation and free runs that walk with interrupts off (`IrqSafeHeap`), from any thread, the deferred-work thread included (it frees ports with their packets, observations and timers), and under its own lock, a test-and-set spin lock (`spinning_top`), not the ticket lock, so a waiter can be passed over without bound. A bounded stall that needs a hostile program, not a hang; the one known user-driven interrupts-off cost left. Planned for phase 7: an O(1) allocator (size classes for the fixed-size kernel objects, or TLSF) behind the ticket `IrqSpinLock` (follow-ups, "Left open by the hardening round").
+  - A handle table that grows copies its slots (up to `HANDLE_TABLE_MAX`, 4096) and allocates with its lock held: a bounded stretch with interrupts off, not counted in steps.
+  - A channel write's cycle check walks at most 64 owners under `OWNER_LOCK`.
+  - A futex wake's whole walk (interrupts on between batches) still grows with every waiter hashed to its bucket, of any process, as in Linux: another program can slow a wake, though not stall a core.
+  - `preempt`'s interrupts-off work is shown constant in the number of cores by reading only; `interrupts_off_budget` does not measure it. No other spinning lock has been audited or measured.
+  - A wait for one of the covered locks is bounded by one hold per other core, so it grows with the number of cores (not with anything users hold); under a hypervisor that deschedules a virtual core while it waits its turn, every core queued behind it waits too (the known weakness of ticket locks, which Linux's paravirtual queued spinlocks work around). Neither is measured.
+  - The deferred-work thread is not pinned (S13): stolen by another core, it does its core's timer and interrupt work at level 32 there, so one core's users who keep arming timers that are almost due can keep another core busy. Pin it, or keep stating why that is acceptable.
+  - A notify has no "linked before it began" cutoff (W2): each hold is bounded, but one notify's whole length, run at level 32 by the deferred-work thread for a timer or an interrupt, is not bounded by the observations present when it began. Give observations the cutoff `wake_all` uses, or keep this note.
+
+  The rest of "L7 outside the deferred-work thread" (futex buckets, `Port::wake_all`, cancels and wakes under a sender's table lock) was closed by Task 8b of the hardening round.
 - **`devdemo`'s retry paths.** Its retry after a lost device and after a read error other than `PeerClosed` is reached by no boot (the normal boot runs only its happy path), and if its own timer or watch call fails, retries wait for the next event. A demo only; not on the design agenda (follow-ups, "Left after the final review's fix wave").

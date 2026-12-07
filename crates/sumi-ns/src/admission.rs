@@ -12,9 +12,10 @@
 //!   `outgoing`. On an accepted connection it is `ACCESS_DENIED`, before the handler is asked.
 //! - **Who counts:** the app (hardening spec §4.6) of that trusted `on_behalf_of`, else of the
 //!   message's stamp: a program's processes and sub-jobs share one allowance. At most
-//!   [`CONNECTIONS_PER_APP`] connections per app, [adopted](Admission::adopt) ones included;
-//!   beyond that `NoMemory`, before the handler is asked. A refusal by the handler counts for nothing; a connection that closes later (or
-//!   whose `OnOpen` could not be written) is given back with [`Admission::closed`].
+//!   [`CONNECTIONS_PER_APP`] connections per app, [adopted](Admission::adopt) ones included; beyond
+//!   that `NoMemory`, before the handler is asked. A refusal by the handler counts for nothing; a
+//!   connection that closes later (or whose `OnOpen` could not be written) is given back with
+//!   [`Admission::closed`].
 //! - **Failures** ([`serve_failure`], carried item 6): what a failed read, reply or watch
 //!   means for `outgoing` or a connection. Only `PEER_CLOSED` ends `outgoing`.
 

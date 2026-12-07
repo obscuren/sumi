@@ -51,10 +51,11 @@
 //!      `NOT_FOUND`) makes a channel, serves its server end as a grant (`Server::adopt`,
 //!      counted for the requester's app like an open, so `NoMemory` at that app's cap, with
 //!      both ends closed) and replies `OK` with the client end.
-//!    - **A grant**: one `Restart` of its driver. Every other request, and any `Restart` once
-//!      one has succeeded, is `ACCESS_DENIED` (a restart that found no running instance,
-//!      `UNAVAILABLE`, spends nothing). A grant is a capability of its own: closing the
-//!      control connection it came from does not end it.
+//!    - **A grant**: one `Restart` of its driver. Any other request, a `Restart` naming another
+//!      driver, and any `Restart` once one has succeeded are `ACCESS_DENIED`; a malformed
+//!      `Restart` gets its decode status, and a restart that found no running instance
+//!      `UNAVAILABLE`, and neither spends the grant. A grant is a capability of its own:
+//!      closing the control connection it came from does not end it.
 //!
 //!    Control connections are opened by `ma` on the node connection, so they count for
 //!    `ma`'s app. Restarting drivers needs `/admin/devices` or a grant: nothing in the normal

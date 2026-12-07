@@ -357,7 +357,8 @@ mod tests {
             (0..i64::from(crate::arch::x86_64::smp::cores())).contains(&cpu),
             "cpu_current gave {cpu}"
         );
-        // Handle values that do not fit 32 bits are bad whatever the process.
+        // A handle value whose slot bits are 0 (here `1 << 32`: generation 65 536, slot bits
+        // 0) names no slot, so it is bad whatever the process.
         assert_eq!(
             dispatch(SYS_DEBUG_WRITE, [1 << 32, 0x40_0000, 1, 0, 0, 0]),
             Error::BadHandle as i64

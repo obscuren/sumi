@@ -231,18 +231,18 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
 
 /// Starts an instance of `node` (spec §12.2). First what the supervisor pays for itself: its
 /// program's ELF (step 7) and its view (step 2). Then the rest, which `ctx.job` pays for: a
-/// fresh job below `ctx.job`, its `limits`
-/// resolved against `ctx.job`'s caps in force (a missing frames or kernel-bytes cap is
-/// [`DEFAULT_CHILD_SHARE`] percent of it), and for a supervisor or a `grants = job` node a
-/// reserved leaf job below that one, which its process runs in (hardening spec §4.5). So with
-/// `ctx.job` full, a start fails only where the child's job pays, and the supervisor's leaf
-/// reserve is what its own steps run on. The view is derived from `ctx.view` keeping
-/// [`Node::view_keeps`] and passed as `ns` (only for a child that is an app of its own,
-/// [`Ctx::new_apps`]: one in its supervisor's app gets no `ns`). Then its `publish` paths bound through `ctx.scope` before it runs; a bind-scope connection for its
-/// `bind`; its grants (every supervisor gets `job`, naming its job, not its leaf); a
-/// supervisor's `name`; then it is spawned as `node.name` from its program (into its leaf if
-/// it has one), its process handle reduced to `WAIT | MANAGE` and its exit watched on
-/// `ctx.port` under `key`.
+/// fresh job below `ctx.job`, its `limits` resolved against `ctx.job`'s caps in force (a
+/// missing frames or kernel-bytes cap is [`DEFAULT_CHILD_SHARE`] percent of it), and for a
+/// supervisor or a `grants = job` node a reserved leaf job below that one, which its process
+/// runs in (hardening spec §4.5). So with `ctx.job` full, a start fails only where the child's
+/// job pays, and the supervisor's leaf reserve is what its own steps run on. The view is
+/// derived from `ctx.view` keeping [`Node::view_keeps`] and passed as `ns` (only for a child
+/// that is an app of its own, [`Ctx::new_apps`]: one in its supervisor's app gets no `ns`).
+/// Then its `publish` paths bound through `ctx.scope` before it runs; a bind-scope connection
+/// for its `bind`; its grants (every supervisor gets `job`, naming its job, not its leaf); a
+/// supervisor's `name`; then it is spawned as `node.name` from its program (into its leaf if it
+/// has one), its process handle reduced to `WAIT | MANAGE` and its exit watched on `ctx.port`
+/// under `key`.
 ///
 /// `extra` are more bootstrap handles from the caller (Task 12's `device`), given away
 /// whatever happens: they go to the child or are closed.
