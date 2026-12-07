@@ -186,6 +186,19 @@ path = "src/bin/irq_rules.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "heap_rules"
+path = "src/bin/heap_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "call_rules"
+path = "src/bin/call_rules.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../sumi-rt" }

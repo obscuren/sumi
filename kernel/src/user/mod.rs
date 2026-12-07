@@ -186,6 +186,17 @@ pub static TEST_IRQ_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_IRQ_RULES_
 #[cfg(feature = "ktest")]
 pub static TEST_HW_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HW_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises `sumi-rt`'s heap and address allocator
+/// (`debug_log`, `job` and `elf`, its own image, for the child it starts in a small job);
+/// exits with 0 if every rule held.
+#[cfg(feature = "ktest")]
+pub static TEST_HEAP_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HEAP_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): exercises `sumi_rt::call` between two of its threads
+/// (`debug_log`); exits with 0 if every rule held.
+#[cfg(feature = "ktest")]
+pub static TEST_CALL_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_CALL_RULES_ELF"));
+
 /// The rights of init's `initrd` handle (spec §8.2): it can read, map and pass the ramdisk on,
 /// never write it.
 pub const INITRD_RIGHTS: u32 = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
@@ -2064,6 +2075,82 @@ mod tests {
         if crate::arch::x86_64::smp::cores() >= 2 {
             assert!(seen.len() >= 2, "the threads ran on one core: {seen:?}");
         }
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    /// Waits at most `seconds` for `process` to end; how it did.
+    fn ended_within(process: &Arc<Process>, seconds: u64) -> Option<ExitStatus> {
+        let me = Waitable::Process(process.clone());
+        wait::wait_one(
+            &me,
+            SIG_EXITED,
+            wait::deadline_after(seconds * 1_000_000_000),
+        )
+        .ok()?;
+        process.status()
+    }
+
+    ktest!(heap_rules_hold, {
+        // `sumi-rt`'s heap and address allocator (spec §10.1), checked by `heap_rules` in
+        // ring 3 (see its exit codes). It reads its own job's usage and starts a child in a
+        // job of 64 frames there (pre-flight ruling F32), which runs out of memory: the child
+        // logs `out of memory` and ends with 101.
+        let job = child_job();
+        let elf = MemoryObject::create(&job, TEST_HEAP_RULES_ELF.len() as u64)
+            .expect("room for the image");
+        elf.write(0, TEST_HEAP_RULES_ELF).expect("in range");
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            let (_, program) = process::spawn(
+                &job,
+                TEST_HEAP_RULES_ELF,
+                "heap_rules",
+                Identity::ROOT,
+                alloc::vec![
+                    (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                    (Object::Job(job.clone()), rights::MANAGE | rights::SPAWN),
+                    (Object::Memory(elf), memory::VMO_RIGHTS),
+                ],
+                b"debug_log\0job\0elf\0",
+            )
+            .expect("heap_rules loads");
+            status = Some(ended_within(&program, 120));
+        });
+        assert_eq!(
+            status,
+            Some(Some(Exited(0))),
+            "heap_rules failed (its exit code names the check) or did not end within 120 s; \
+             captured log:\n{log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "heap_oom out of memory"),
+            "the child logged no `out of memory`; captured log:\n{log}"
+        );
+        if let Some(line) = log.lines().find(|l| l.starts_with("heap_rules ")) {
+            crate::klog::kinfo!(tag: "user", "heap_rules_hold: {line:?}");
+        }
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(call_rules_hold, {
+        // `sumi_rt::call` (spec §10.2), checked by `call_rules` between two of its threads:
+        // replies matched by txid, the deadline, late replies discarded with their handles.
+        let job = child_job();
+        let (_, program) = process::spawn(
+            &job,
+            TEST_CALL_RULES_ELF,
+            "call_rules",
+            Identity::ROOT,
+            alloc::vec![(Object::DebugLog, DEBUG_LOG_RIGHTS)],
+            b"debug_log\0",
+        )
+        .expect("call_rules loads");
+        assert_eq!(
+            ended_within(&program, 60),
+            Some(Exited(0)),
+            "call_rules failed (its exit code names the check) or did not end within 60 s"
+        );
+        drop(program);
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 }

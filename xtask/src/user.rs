@@ -251,6 +251,18 @@ const PROGRAMS: &[Program] = &[
         embed: Some("SUMI_TEST_HW_RULES_ELF"),
         initrd: None,
     },
+    Program {
+        package: "testprogs",
+        bin: "heap_rules",
+        embed: Some("SUMI_TEST_HEAP_RULES_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "call_rules",
+        embed: Some("SUMI_TEST_CALL_RULES_ELF"),
+        initrd: None,
+    },
 ];
 
 /// Built programs: `(name, ELF path)` pairs.

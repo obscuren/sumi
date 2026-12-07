@@ -1,0 +1,1063 @@
+//! Host tests: every message encodes and decodes to itself, every truncation of every encoding
+//! is `BAD_MESSAGE`, 10 000 seeded random inputs per decoder never panic, and the path rules.
+
+use std::string::String;
+use std::vec;
+use std::vec::Vec;
+
+use sumi_abi::{Error, MAX_GROUPS, MSG_MAX_BYTES, MsiInfo, Stamp};
+
+use crate::block::{self, AttachVmo, Attached, DetachVmo, Flush, GetInfo, Info, Io};
+use crate::device::{Bar, BarKind, Bus, DEVICE_INFO, DeviceInfo, IsaName, Msix};
+use crate::devices::{self, DriverEntry, List, ListReply, Restart};
+use crate::dir::{
+    self, Bind, BindScope, Derive, Entry, OnOpen, Open, ReadDir, ReadDirReply, Unbind,
+};
+use crate::echo::Echo;
+use crate::file::{GetVmo, GetVmoReply, Read, ReadReply, Stat, StatReply};
+use crate::header::{self, HEADER_LEN, Header};
+use crate::input::{self, Events, InputEvent};
+use crate::keeper::{HowMuch, HowMuchReply, Keep};
+use crate::{BAD_MESSAGE, BAD_PATH, NAME_MAX, OK, PATH_MAX, Status, from_error, kind, path};
+
+/// xorshift64*: deterministic, so a failure reproduces.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn bytes(&mut self, len: usize) -> Vec<u8> {
+        (0..len).map(|_| self.next() as u8).collect()
+    }
+}
+
+/// Random inputs per decoder.
+const FUZZ_INPUTS: usize = 10_000;
+
+/// The checks every message gets, given its encoder and a decoder that says whether the bytes
+/// decode to the original message:
+/// - it encodes, and decodes to itself;
+/// - every truncation of the encoding, and the encoding with a byte more, is `BAD_MESSAGE`;
+/// - encoding into any buffer too small fails, never writing past it;
+/// - [`FUZZ_INPUTS`] seeded random inputs (random bytes, the right header with a random body,
+///   and the encoding with random bytes changed, cut or extended) never panic.
+fn check(
+    seed: u64,
+    encode: impl Fn(&mut [u8]) -> Result<usize, Status>,
+    decodes_back: impl Fn(&[u8]) -> Result<bool, Status>,
+) {
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let n = encode(&mut buf).expect("the message encodes");
+    let encoding = buf[..n].to_vec();
+    assert!(n >= HEADER_LEN);
+    assert_eq!(decodes_back(&encoding), Ok(true), "decodes to itself");
+    for len in 0..n {
+        assert_eq!(
+            decodes_back(&encoding[..len]),
+            Err(BAD_MESSAGE),
+            "truncated to {len} of {n} bytes"
+        );
+    }
+    let mut longer = encoding.clone();
+    longer.push(0);
+    assert_eq!(decodes_back(&longer), Err(BAD_MESSAGE), "a trailing byte");
+    for len in 0..n {
+        // Guard bytes after the buffer show that nothing is written past it.
+        let mut small = vec![0xAAu8; len + 8];
+        assert!(
+            encode(&mut small[..len]).is_err(),
+            "{len} bytes are too few"
+        );
+        assert!(small[len..].iter().all(|&b| b == 0xAA));
+    }
+    let header = Header::decode(&encoding).expect("the encoding has a header");
+    let mut rng = Rng(seed);
+    for i in 0..FUZZ_INPUTS {
+        let input = match i % 3 {
+            0 => {
+                let len = rng.below(300);
+                rng.bytes(len)
+            }
+            1 => {
+                let mut input = vec![0u8; HEADER_LEN];
+                header.encode(&mut input).expect("room for a header");
+                let len = rng.below(300);
+                input.extend(rng.bytes(len));
+                input
+            }
+            _ => {
+                let mut input = encoding.clone();
+                for _ in 0..1 + rng.below(4) {
+                    let at = rng.below(input.len());
+                    input[at] = match rng.below(3) {
+                        0 => 0,
+                        1 => 0xFF,
+                        _ => rng.next() as u8,
+                    };
+                }
+                match rng.below(4) {
+                    0 => input.truncate(rng.below(input.len() + 1)),
+                    1 => {
+                        let len = rng.below(16);
+                        input.extend(rng.bytes(len));
+                    }
+                    _ => {}
+                }
+                input
+            }
+        };
+        let _ = decodes_back(&input);
+    }
+}
+
+/// [`check`] for a message of type `$ty` (whose `encode` takes only the buffer).
+macro_rules! check_message {
+    ($seed:expr, $ty:ident, $msg:expr) => {{
+        let msg = $msg;
+        check(
+            $seed,
+            |b| msg.encode(b),
+            |b| $ty::decode(b).map(|d| d == msg),
+        );
+    }};
+}
+
+fn stamp() -> Stamp {
+    let mut groups = [0u32; MAX_GROUPS];
+    groups[..3].copy_from_slice(&[100, 200, 300]);
+    Stamp {
+        pid: 42,
+        uid: 1000,
+        gid: 1000,
+        ngroups: 3,
+        groups,
+    }
+}
+
+/// A path of `len` bytes: 100-byte components and a shorter last one.
+fn long_path(len: usize) -> String {
+    let mut p = String::new();
+    while p.len() < len {
+        if !p.is_empty() {
+            p.push('/');
+        }
+        let n = (len - p.len()).min(100);
+        p.extend(std::iter::repeat_n('p', n));
+    }
+    assert_eq!(p.len(), len);
+    p
+}
+
+#[test]
+fn header_round_trip_and_truncations() {
+    let h = Header {
+        txid: 0xDEAD_BEEF,
+        ordinal: 0x303,
+        status: -106,
+        flags: 0,
+    };
+    let mut buf = [0u8; HEADER_LEN];
+    assert_eq!(h.encode(&mut buf), Ok(HEADER_LEN));
+    // Little-endian, in field order.
+    assert_eq!(&buf[..4], &0xDEAD_BEEFu32.to_le_bytes());
+    assert_eq!(&buf[4..8], &0x303u32.to_le_bytes());
+    assert_eq!(&buf[8..12], &(-106i32).to_le_bytes());
+    assert_eq!(Header::decode(&buf), Ok(h));
+    for len in 0..HEADER_LEN {
+        assert_eq!(Header::decode(&buf[..len]), Err(BAD_MESSAGE));
+        assert!(h.encode(&mut [0u8; HEADER_LEN][..len]).is_err());
+    }
+    // The header of a longer message: the body is not the header's business.
+    let mut long = buf.to_vec();
+    long.extend([1, 2, 3]);
+    assert_eq!(Header::decode(&long), Ok(h));
+    // A reply keeps the request's txid and ordinal.
+    let reply = h.reply(OK);
+    assert_eq!(
+        (reply.txid, reply.ordinal, reply.status),
+        (h.txid, h.ordinal, OK)
+    );
+    // `set_txid` rewrites the first four bytes.
+    header::set_txid(&mut buf, 7).expect("room");
+    assert_eq!(Header::decode(&buf).map(|h| h.txid), Ok(7));
+    assert_eq!(header::set_txid(&mut [0u8; 3], 7), Err(BAD_MESSAGE));
+    let mut rng = Rng(0x5EED_0001);
+    for _ in 0..FUZZ_INPUTS {
+        let len = rng.below(40);
+        let _ = Header::decode(&rng.bytes(len));
+    }
+}
+
+#[test]
+fn status_codes() {
+    assert_eq!(OK, 0);
+    assert_eq!(
+        [
+            crate::NOT_FOUND,
+            crate::NOT_DIR,
+            crate::UNSUPPORTED,
+            crate::UNAVAILABLE,
+            crate::BAD_PATH,
+            crate::IO,
+            crate::BAD_MESSAGE,
+            crate::BUSY
+        ],
+        [-100, -101, -102, -103, -104, -105, -106, -107]
+    );
+    assert_eq!(from_error(Error::BadSyscall), -1);
+    assert_eq!(from_error(Error::NoMemory), -6);
+    assert_eq!(from_error(Error::Busy), -12);
+    assert_eq!(
+        [kind::DIR, kind::FILE, kind::SERVICE, kind::REMOTE],
+        [1, 2, 3, 4]
+    );
+    assert_eq!((PATH_MAX, NAME_MAX), (1024, 255));
+    assert_eq!(dir::NODE, 1);
+}
+
+#[test]
+fn ordinals() {
+    assert_eq!(
+        [
+            dir::OPEN,
+            dir::READ_DIR,
+            dir::DERIVE,
+            dir::BIND,
+            dir::UNBIND,
+            dir::BIND_SCOPE,
+            dir::ON_OPEN
+        ],
+        [1, 2, 3, 4, 5, 6, 0x100]
+    );
+    assert_eq!(
+        [crate::file::STAT, crate::file::READ, crate::file::GET_VMO],
+        [0x10, 0x11, 0x12]
+    );
+    assert_eq!(input::EVENTS, 0x200);
+    assert_eq!(
+        [
+            block::GET_INFO,
+            block::ATTACH_VMO,
+            block::DETACH_VMO,
+            block::READ,
+            block::WRITE,
+            block::FLUSH
+        ],
+        [0x300, 0x301, 0x302, 0x303, 0x304, 0x305]
+    );
+    assert_eq!(DEVICE_INFO, 0x400);
+    assert_eq!([devices::LIST, devices::RESTART], [0x500, 0x501]);
+    assert_eq!(crate::echo::ECHO, 0x600);
+    assert_eq!(
+        [crate::keeper::KEEP, crate::keeper::HOW_MUCH],
+        [0x700, 0x701]
+    );
+    assert_eq!(input::MAX_EVENTS, 64);
+    assert_eq!([input::KEY, input::REL, input::BUTTON], [1, 2, 3]);
+    assert_eq!(block::MAX_SECTORS_PER_IO, 128);
+    assert_eq!(
+        [devices::RUNNING, devices::RESTARTING, devices::GAVE_UP],
+        [1, 2, 3]
+    );
+    assert_eq!((dir::MAX_KEEP, dir::MAX_ADD), (64, 14));
+}
+
+#[test]
+fn every_message_has_its_ordinal() {
+    // Encodes one message and reads its header back.
+    let one = |enc: &dyn Fn(&mut [u8]) -> Result<usize, Status>| {
+        let mut b = vec![0u8; MSG_MAX_BYTES];
+        enc(&mut b).expect("encodes");
+        let h = Header::decode(&b).expect("a header");
+        assert_eq!(
+            (h.txid, h.flags),
+            (0, 0),
+            "requests and events go out with txid 0"
+        );
+        h.ordinal
+    };
+    assert_eq!(
+        one(&|b| Open {
+            flags: 0,
+            path: "",
+            on_behalf_of: None
+        }
+        .encode(b)),
+        dir::OPEN
+    );
+    assert_eq!(
+        one(&|b| OnOpen {
+            status: OK,
+            kind: kind::DIR
+        }
+        .encode(b)),
+        dir::ON_OPEN
+    );
+    assert_eq!(one(&|b| ReadDir { cursor: 1 }.encode(b)), dir::READ_DIR);
+    assert_eq!(
+        one(&|b| ReadDirReply {
+            next_cursor: 0,
+            entries: vec![]
+        }
+        .encode(b)),
+        dir::READ_DIR
+    );
+    assert_eq!(
+        one(&|b| Derive {
+            keep: vec!["/"],
+            add: vec![]
+        }
+        .encode(b)),
+        dir::DERIVE
+    );
+    assert_eq!(one(&|b| Bind { path: "/svc/x" }.encode(b)), dir::BIND);
+    assert_eq!(one(&|b| Unbind { path: "/svc/x" }.encode(b)), dir::UNBIND);
+    assert_eq!(
+        one(&|b| BindScope { scope: "/svc" }.encode(b)),
+        dir::BIND_SCOPE
+    );
+    assert_eq!(one(&|b| Stat.encode(b)), crate::file::STAT);
+    assert_eq!(
+        one(&|b| StatReply {
+            size: 1,
+            kind: kind::FILE
+        }
+        .encode(b)),
+        crate::file::STAT
+    );
+    assert_eq!(
+        one(&|b| Read { offset: 0, len: 1 }.encode(b)),
+        crate::file::READ
+    );
+    assert_eq!(
+        one(&|b| ReadReply { bytes: b"x" }.encode(b)),
+        crate::file::READ
+    );
+    assert_eq!(one(&|b| GetVmo.encode(b)), crate::file::GET_VMO);
+    assert_eq!(
+        one(&|b| GetVmoReply { size: 1 }.encode(b)),
+        crate::file::GET_VMO
+    );
+    assert_eq!(
+        one(&|b| Events {
+            events: vec![InputEvent::default()]
+        }
+        .encode(b)),
+        input::EVENTS
+    );
+    assert_eq!(one(&|b| GetInfo.encode(b)), block::GET_INFO);
+    assert_eq!(
+        one(&|b| Info {
+            sectors: 1,
+            sector_size: 512,
+            read_only: false
+        }
+        .encode(b)),
+        block::GET_INFO
+    );
+    assert_eq!(one(&|b| AttachVmo.encode(b)), block::ATTACH_VMO);
+    assert_eq!(one(&|b| Attached { id: 1 }.encode(b)), block::ATTACH_VMO);
+    assert_eq!(one(&|b| DetachVmo { id: 1 }.encode(b)), block::DETACH_VMO);
+    let io = Io {
+        id: 1,
+        offset: 0,
+        sector: 0,
+        count: 1,
+    };
+    assert_eq!(one(&|b| io.encode(block::READ, b)), block::READ);
+    assert_eq!(one(&|b| io.encode(block::WRITE, b)), block::WRITE);
+    assert_eq!(one(&|b| Flush.encode(b)), block::FLUSH);
+    assert_eq!(one(&|b| device_info_pci().encode(b)), DEVICE_INFO);
+    assert_eq!(one(&|b| List.encode(b)), devices::LIST);
+    assert_eq!(
+        one(&|b| ListReply { entries: vec![] }.encode(b)),
+        devices::LIST
+    );
+    assert_eq!(
+        one(&|b| Restart { name: "i8042" }.encode(b)),
+        devices::RESTART
+    );
+    assert_eq!(one(&|b| Echo { bytes: b"hi" }.encode(b)), crate::echo::ECHO);
+    assert_eq!(
+        one(&|b| Keep { bytes: b"hi" }.encode(b)),
+        crate::keeper::KEEP
+    );
+    assert_eq!(one(&|b| HowMuch.encode(b)), crate::keeper::HOW_MUCH);
+    assert_eq!(
+        one(&|b| HowMuchReply { pages: 3 }.encode(b)),
+        crate::keeper::HOW_MUCH
+    );
+}
+
+#[test]
+fn a_message_of_another_ordinal_is_bad() {
+    let mut buf = [0u8; 64];
+    let n = Stat.encode(&mut buf).expect("encodes");
+    assert_eq!(GetVmo::decode(&buf[..n]), Err(BAD_MESSAGE));
+    assert_eq!(Stat::decode(&buf[..n]), Ok(Stat));
+    // Header flags are reserved: nonzero is a bad message.
+    let mut flagged = buf;
+    flagged[12] = 1;
+    assert_eq!(Stat::decode(&flagged[..n]), Err(BAD_MESSAGE));
+    // The status and txid are the sender's business.
+    let mut replied = buf;
+    header::set_txid(&mut replied, 99).expect("room");
+    replied[8..12].copy_from_slice(&(-5i32).to_le_bytes());
+    assert_eq!(Stat::decode(&replied[..n]), Ok(Stat));
+}
+
+#[test]
+fn dir_open() {
+    check_message!(
+        1,
+        Open,
+        Open {
+            flags: 0,
+            path: "",
+            on_behalf_of: None
+        }
+    );
+    check_message!(
+        2,
+        Open,
+        Open {
+            flags: dir::NODE,
+            path: "svc/echo",
+            on_behalf_of: Some(stamp())
+        }
+    );
+    let long = long_path(PATH_MAX);
+    check_message!(
+        3,
+        Open,
+        Open {
+            flags: 0,
+            path: long.as_str(),
+            on_behalf_of: None
+        }
+    );
+    let mut all_groups = stamp();
+    all_groups.ngroups = MAX_GROUPS as u32;
+    all_groups.groups = [7; MAX_GROUPS];
+    check_message!(
+        4,
+        Open,
+        Open {
+            flags: 0,
+            path: "/a",
+            on_behalf_of: Some(all_groups)
+        }
+    );
+    let mut buf = vec![0u8; 4096];
+    // Unknown flag bits, a path over PATH_MAX and more groups than a stamp holds are bad.
+    assert_eq!(
+        Open {
+            flags: 2,
+            path: "a",
+            on_behalf_of: None
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let too_long = long_path(PATH_MAX + 1);
+    assert_eq!(
+        Open {
+            flags: 0,
+            path: too_long.as_str(),
+            on_behalf_of: None
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let mut bad = stamp();
+    bad.ngroups = MAX_GROUPS as u32 + 1;
+    assert_eq!(
+        Open {
+            flags: 0,
+            path: "a",
+            on_behalf_of: Some(bad)
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let n = Open {
+        flags: dir::NODE,
+        path: "abc",
+        on_behalf_of: None,
+    }
+    .encode(&mut buf)
+    .expect("encodes");
+    // Find the flags word (the first body word) and set an unknown bit.
+    let mut unknown = buf[..n].to_vec();
+    unknown[HEADER_LEN] |= 0x80;
+    assert_eq!(Open::decode(&unknown), Err(BAD_MESSAGE));
+    // Invalid UTF-8 in the path.
+    let mut invalid = buf[..n].to_vec();
+    let at = n - 1;
+    invalid[at] = 0xFF;
+    assert_eq!(Open::decode(&invalid), Err(BAD_MESSAGE));
+    assert_eq!(Open::HANDLES, 1);
+}
+
+#[test]
+fn dir_on_open() {
+    check_message!(
+        5,
+        OnOpen,
+        OnOpen {
+            status: OK,
+            kind: kind::SERVICE
+        }
+    );
+    check_message!(
+        6,
+        OnOpen,
+        OnOpen {
+            status: crate::NOT_FOUND,
+            kind: 0
+        }
+    );
+    let mut buf = [0u8; 64];
+    let n = OnOpen {
+        status: crate::BUSY,
+        kind: 0,
+    }
+    .encode(&mut buf)
+    .expect("encodes");
+    // The status travels in the header.
+    assert_eq!(Header::decode(&buf[..n]).map(|h| h.status), Ok(crate::BUSY));
+    assert_eq!(
+        OnOpen {
+            status: OK,
+            kind: 9
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+}
+
+#[test]
+fn dir_read_dir() {
+    check_message!(7, ReadDir, ReadDir { cursor: 0 });
+    check_message!(8, ReadDir, ReadDir { cursor: u32::MAX });
+    check_message!(
+        9,
+        ReadDirReply,
+        ReadDirReply {
+            next_cursor: 0,
+            entries: vec![]
+        }
+    );
+    check_message!(
+        10,
+        ReadDirReply,
+        ReadDirReply {
+            next_cursor: 3,
+            entries: vec![
+                Entry {
+                    kind: kind::DIR,
+                    name: "bin"
+                },
+                Entry {
+                    kind: kind::FILE,
+                    name: "services.conf"
+                },
+                Entry {
+                    kind: kind::REMOTE,
+                    name: "x"
+                },
+            ],
+        }
+    );
+    let max_name: String = std::iter::repeat_n('n', NAME_MAX).collect();
+    check_message!(
+        11,
+        ReadDirReply,
+        ReadDirReply {
+            next_cursor: 1,
+            entries: vec![Entry {
+                kind: kind::SERVICE,
+                name: &max_name
+            }]
+        }
+    );
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    for bad in ["", ".", "..", "a/b", "a\0", &"n".repeat(NAME_MAX + 1)] {
+        let reply = ReadDirReply {
+            next_cursor: 0,
+            entries: vec![Entry {
+                kind: kind::FILE,
+                name: bad,
+            }],
+        };
+        assert_eq!(reply.encode(&mut buf), Err(BAD_MESSAGE), "name {bad:?}");
+    }
+    let reply = ReadDirReply {
+        next_cursor: 0,
+        entries: vec![Entry { kind: 0, name: "a" }],
+    };
+    assert_eq!(reply.encode(&mut buf), Err(BAD_MESSAGE));
+    // At most READ_DIR_MAX bytes of entries.
+    let names: Vec<String> = (0..dir::READ_DIR_MAX)
+        .map(|i| std::format!("{i:04}"))
+        .collect();
+    let fit = dir::READ_DIR_MAX / (4 + dir::ENTRY_OVERHEAD);
+    let entries = |n: usize| -> Vec<Entry<'_>> {
+        names[..n]
+            .iter()
+            .map(|name| Entry {
+                kind: kind::FILE,
+                name,
+            })
+            .collect()
+    };
+    assert!(
+        ReadDirReply {
+            next_cursor: 0,
+            entries: entries(fit)
+        }
+        .encode(&mut buf)
+        .is_ok()
+    );
+    assert_eq!(
+        ReadDirReply {
+            next_cursor: 0,
+            entries: entries(fit + 1)
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+}
+
+#[test]
+fn dir_derive() {
+    check_message!(
+        12,
+        Derive,
+        Derive {
+            keep: vec![],
+            add: vec![]
+        }
+    );
+    check_message!(
+        13,
+        Derive,
+        Derive {
+            keep: vec!["/"],
+            add: vec!["/svc/echo"]
+        }
+    );
+    let keeps: Vec<String> = (0..dir::MAX_KEEP).map(|i| std::format!("/k{i}")).collect();
+    let adds: Vec<String> = (0..dir::MAX_ADD).map(|i| std::format!("/a{i}")).collect();
+    let keep: Vec<&str> = keeps.iter().map(String::as_str).collect();
+    let add: Vec<&str> = adds.iter().map(String::as_str).collect();
+    let full = Derive {
+        keep: keep.clone(),
+        add: add.clone(),
+    };
+    check_message!(14, Derive, full.clone());
+    assert_eq!(full.handles(), 2 + dir::MAX_ADD);
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let mut more_keep = keep.clone();
+    more_keep.push("/k");
+    assert_eq!(
+        Derive {
+            keep: more_keep,
+            add: vec![]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let mut more_add = add.clone();
+    more_add.push("/a");
+    assert_eq!(
+        Derive {
+            keep: vec![],
+            add: more_add
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    // A decoder meets a count over the limit without looking further.
+    let n = Derive {
+        keep: vec![],
+        add: vec![],
+    }
+    .encode(&mut buf)
+    .expect("encodes");
+    let mut over = buf[..n].to_vec();
+    over[HEADER_LEN] = 65;
+    assert_eq!(Derive::decode(&over), Err(BAD_MESSAGE));
+}
+
+#[test]
+fn dir_bind_unbind_scope() {
+    check_message!(15, Bind, Bind { path: "/svc/echo" });
+    check_message!(16, Unbind, Unbind { path: "/dev/kbd0" });
+    check_message!(17, BindScope, BindScope { scope: "/svc" });
+    check_message!(18, Bind, Bind { path: "" });
+    assert_eq!(
+        (Bind::HANDLES, Unbind::HANDLES, BindScope::HANDLES),
+        (1, 0, 1)
+    );
+}
+
+#[test]
+fn file_messages() {
+    check_message!(20, Stat, Stat);
+    check_message!(
+        21,
+        StatReply,
+        StatReply {
+            size: u64::MAX,
+            kind: kind::FILE
+        }
+    );
+    check_message!(
+        22,
+        Read,
+        Read {
+            offset: 1 << 40,
+            len: 32 << 10
+        }
+    );
+    check_message!(23, ReadReply, ReadReply { bytes: b"" });
+    let full = vec![0x5Au8; crate::file::READ_MAX];
+    check_message!(24, ReadReply, ReadReply { bytes: &full });
+    check_message!(25, GetVmo, GetVmo);
+    check_message!(26, GetVmoReply, GetVmoReply { size: 8192 });
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let over = vec![0u8; crate::file::READ_MAX + 1];
+    assert_eq!(
+        ReadReply { bytes: &over }.encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!((GetVmo::HANDLES, GetVmoReply::HANDLES), (1, 1));
+}
+
+#[test]
+fn input_events() {
+    let event = InputEvent {
+        time_ns: 123_456_789,
+        kind: input::KEY,
+        code: 0x04,
+        value: 1,
+    };
+    check_message!(
+        30,
+        Events,
+        Events {
+            events: vec![event]
+        }
+    );
+    let many: Vec<InputEvent> = (0..input::MAX_EVENTS)
+        .map(|i| InputEvent {
+            time_ns: i as u64,
+            kind: input::REL,
+            code: 1,
+            value: -(i as i32),
+        })
+        .collect();
+    check_message!(
+        31,
+        Events,
+        Events {
+            events: many.clone()
+        }
+    );
+    let mut buf = vec![0u8; 4096];
+    assert_eq!(Events { events: vec![] }.encode(&mut buf), Err(BAD_MESSAGE));
+    let mut more = many;
+    more.push(event);
+    assert_eq!(Events { events: more }.encode(&mut buf), Err(BAD_MESSAGE));
+    // Each event is 16 bytes on the wire.
+    let one = Events {
+        events: vec![event],
+    }
+    .encode(&mut buf)
+    .expect("encodes");
+    let two = Events {
+        events: vec![event, event],
+    }
+    .encode(&mut buf)
+    .expect("encodes");
+    assert_eq!(two - one, 16);
+}
+
+#[test]
+fn block_messages() {
+    check_message!(40, GetInfo, GetInfo);
+    check_message!(
+        41,
+        Info,
+        Info {
+            sectors: 8192,
+            sector_size: 512,
+            read_only: true
+        }
+    );
+    check_message!(42, AttachVmo, AttachVmo);
+    check_message!(43, Attached, Attached { id: 7 });
+    check_message!(44, DetachVmo, DetachVmo { id: 7 });
+    check_message!(45, Flush, Flush);
+    assert_eq!(AttachVmo::HANDLES, 1);
+    for (seed, ordinal) in [(46, block::READ), (47, block::WRITE)] {
+        let io = Io {
+            id: 3,
+            offset: 4096,
+            sector: 1 << 33,
+            count: block::MAX_SECTORS_PER_IO,
+        };
+        check(
+            seed,
+            |b| io.encode(ordinal, b),
+            |b| Io::decode(b).map(|d| d == io),
+        );
+    }
+    let io = Io {
+        id: 1,
+        offset: 0,
+        sector: 0,
+        count: 1,
+    };
+    let mut buf = [0u8; 64];
+    assert_eq!(io.encode(block::FLUSH, &mut buf), Err(BAD_MESSAGE));
+    // A boolean is 0 or 1.
+    let n = Info {
+        sectors: 1,
+        sector_size: 512,
+        read_only: true,
+    }
+    .encode(&mut buf)
+    .expect("ok");
+    let mut two = buf[..n].to_vec();
+    let last = two.len() - 1;
+    two[last] = 2;
+    assert_eq!(Info::decode(&two), Err(BAD_MESSAGE));
+}
+
+fn device_info_pci() -> DeviceInfo {
+    let mut bars = [Bar::default(); 6];
+    bars[1] = Bar {
+        kind: BarKind::Mem32,
+        size: 4096,
+    };
+    bars[4] = Bar {
+        kind: BarKind::Mem64,
+        size: 16 << 10,
+    };
+    bars[5] = Bar {
+        kind: BarKind::Io,
+        size: 32,
+    };
+    DeviceInfo {
+        bus: Bus::Pci {
+            bdf: 0x0018,
+            vendor: 0x1af4,
+            device: 0x1042,
+            class: 0x01_00_00,
+        },
+        bars,
+        msix: Some(Msix {
+            bar: 1,
+            offset: 0x800,
+            entries: 2,
+        }),
+        msi: Some(MsiInfo {
+            address: 0xFEE0_0000,
+            data: 0x50,
+            reserved: 0,
+        }),
+        n_mmio: 2,
+        n_irq: 1,
+        has_dma: true,
+        n_io: 0,
+    }
+}
+
+#[test]
+fn device_info() {
+    check_message!(50, DeviceInfo, device_info_pci());
+    let isa = DeviceInfo {
+        bus: Bus::Isa {
+            name: IsaName::new("i8042").expect("a short name"),
+        },
+        bars: [Bar::default(); 6],
+        msix: None,
+        msi: None,
+        n_mmio: 0,
+        n_irq: 2,
+        has_dma: false,
+        n_io: 2,
+    };
+    check_message!(51, DeviceInfo, isa);
+    assert_eq!(device_info_pci().handles(), 4);
+    assert_eq!(isa.handles(), 4);
+    assert_eq!(
+        IsaName::new("i8042").map(|n| n.as_str() == "i8042"),
+        Some(true)
+    );
+    assert!(IsaName::new("").is_none());
+    assert!(IsaName::new(&"x".repeat(crate::device::ISA_NAME_MAX + 1)).is_none());
+    let mut buf = vec![0u8; 4096];
+    // More handles than a message carries.
+    let mut too_many = isa;
+    too_many.n_io = 15;
+    assert_eq!(too_many.encode(&mut buf), Err(BAD_MESSAGE));
+    // An MSI-X table in a BAR that does not exist.
+    let mut bad_bar = device_info_pci();
+    bad_bar.msix = Some(Msix {
+        bar: 6,
+        offset: 0,
+        entries: 1,
+    });
+    assert_eq!(bad_bar.encode(&mut buf), Err(BAD_MESSAGE));
+}
+
+#[test]
+fn devices_control() {
+    check_message!(60, List, List);
+    check_message!(61, ListReply, ListReply { entries: vec![] });
+    check_message!(
+        62,
+        ListReply,
+        ListReply {
+            entries: vec![
+                DriverEntry {
+                    name: "i8042",
+                    device: "isa i8042",
+                    state: devices::RUNNING,
+                    restarts: 0,
+                    pid: 9
+                },
+                DriverEntry {
+                    name: "virtio-blk",
+                    device: "pci 00:03.0 1af4:1042",
+                    state: devices::GAVE_UP,
+                    restarts: 5,
+                    pid: 0
+                },
+            ],
+        }
+    );
+    check_message!(63, Restart, Restart { name: "virtio-blk" });
+    let mut buf = vec![0u8; 4096];
+    let bad_state = ListReply {
+        entries: vec![DriverEntry {
+            name: "a",
+            device: "b",
+            state: 4,
+            restarts: 0,
+            pid: 0,
+        }],
+    };
+    assert_eq!(bad_state.encode(&mut buf), Err(BAD_MESSAGE));
+}
+
+#[test]
+fn echo_and_keeper() {
+    check_message!(70, Echo, Echo { bytes: b"" });
+    check_message!(
+        71,
+        Echo,
+        Echo {
+            bytes: b"hello, ma"
+        }
+    );
+    check_message!(
+        72,
+        Keep,
+        Keep {
+            bytes: &[9u8; 10_000]
+        }
+    );
+    check_message!(73, HowMuch, HowMuch);
+    check_message!(74, HowMuchReply, HowMuchReply { pages: 3 });
+    assert_eq!(Keep::HANDLES, 1);
+}
+
+#[test]
+fn path_accepts() {
+    let parts = |p: &str, slash: bool| -> Vec<String> {
+        path::check(p, slash)
+            .unwrap_or_else(|e| panic!("{p:?} refused: {e}"))
+            .map(String::from)
+            .collect()
+    };
+    assert_eq!(parts("a/b", false), ["a", "b"]);
+    assert_eq!(parts("/a/b", true), ["a", "b"]);
+    assert_eq!(parts("", false), Vec::<String>::new());
+    assert_eq!(parts("", true), Vec::<String>::new());
+    assert_eq!(parts("/", true), Vec::<String>::new());
+    assert_eq!(parts("...", false), ["..."]);
+    assert_eq!(parts(".a/b.", false), [".a", "b."]);
+    let long = long_path(PATH_MAX);
+    assert_eq!(
+        path::check(&long, false).map(Iterator::count).ok(),
+        Some(11)
+    );
+    let max_name = "n".repeat(NAME_MAX);
+    assert_eq!(parts(&max_name, false), std::slice::from_ref(&max_name));
+    assert_eq!(path::check_nonempty("a", false).map(Iterator::count), Ok(1));
+    assert_eq!(
+        path::check_bytes(b"/svc/x", true).map(Iterator::count),
+        Ok(2)
+    );
+    assert_eq!(path::check_name("echo"), Ok(()));
+}
+
+#[test]
+fn path_rejects() {
+    let refused = |p: &str, slash: bool| path::check(p, slash).err();
+    // The leading slash only where allowed, and only one.
+    assert_eq!(refused("/a/b", false), Some(BAD_PATH));
+    assert_eq!(refused("/", false), Some(BAD_PATH));
+    assert_eq!(refused("//a", true), Some(BAD_PATH));
+    for p in [
+        "a//b", "a/", "/a/", ".", "..", "a/../b", "a/./b", "./a", "a/..", "a\0b", "\0",
+    ] {
+        assert_eq!(refused(p, false), Some(BAD_PATH), "{p:?}");
+        assert_eq!(refused(p, true), Some(BAD_PATH), "{p:?} (slash allowed)");
+    }
+    assert_eq!(refused(&"n".repeat(NAME_MAX + 1), false), Some(BAD_PATH));
+    assert_eq!(
+        refused(&std::format!("a/{}/b", "n".repeat(256)), false),
+        Some(BAD_PATH)
+    );
+    assert_eq!(refused(&long_path(PATH_MAX + 1), false), Some(BAD_PATH));
+    // A path that must name something: not the empty path, nor the root.
+    assert_eq!(path::check_nonempty("", false).err(), Some(BAD_PATH));
+    assert_eq!(path::check_nonempty("", true).err(), Some(BAD_PATH));
+    assert_eq!(path::check_nonempty("/", true).err(), Some(BAD_PATH));
+    // Invalid UTF-8.
+    assert_eq!(path::check_bytes(b"a/\xFF", false).err(), Some(BAD_PATH));
+    assert_eq!(path::check_bytes(b"\xC3", false).err(), Some(BAD_PATH));
+    // A name is one component.
+    for name in ["", ".", "..", "a/b", "a\0"] {
+        assert_eq!(path::check_name(name), Err(BAD_PATH), "{name:?}");
+    }
+    let mut rng = Rng(0x5EED_0002);
+    let alphabet = b"ab./\0\xFF";
+    for _ in 0..FUZZ_INPUTS {
+        let len = rng.below(40);
+        let bytes: Vec<u8> = (0..len)
+            .map(|_| alphabet[rng.below(alphabet.len())])
+            .collect();
+        let slash = rng.below(2) == 0;
+        if let Ok(parts) = path::check_bytes(&bytes, slash) {
+            // Whatever is accepted splits into valid names.
+            for part in parts {
+                assert_eq!(path::check_name(part), Ok(()));
+            }
+        }
+    }
+}

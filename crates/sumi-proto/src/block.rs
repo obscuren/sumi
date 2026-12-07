@@ -1,0 +1,159 @@
+//! The block protocol (spec §13.5), on a connection to `/dev/blk0`. Requests are asynchronous:
+//! replies come in completion order, matched by `txid`. [`READ`] and [`WRITE`] share [`Io`];
+//! [`DetachVmo`], [`Io`] and [`Flush`] are answered by a bare status header.
+
+use crate::header::{Body, Header, Reader, Writer, codec, empty_message};
+use crate::{BAD_MESSAGE, Status};
+
+/// [`GetInfo`] and its reply [`Info`].
+pub const GET_INFO: u32 = 0x300;
+/// [`AttachVmo`] and its reply [`Attached`].
+pub const ATTACH_VMO: u32 = 0x301;
+/// [`DetachVmo`].
+pub const DETACH_VMO: u32 = 0x302;
+/// [`Io`]: read sectors into an attached object.
+pub const READ: u32 = 0x303;
+/// [`Io`]: write sectors from an attached object.
+pub const WRITE: u32 = 0x304;
+/// [`Flush`].
+pub const FLUSH: u32 = 0x305;
+
+/// The most sectors one [`Io`] moves (64 KiB).
+pub const MAX_SECTORS_PER_IO: u32 = 128;
+
+empty_message!(
+    /// Asks for the disk's geometry. Answered by [`Info`].
+    GetInfo = GET_INFO
+);
+
+/// The reply to [`GetInfo`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub sectors: u64,
+    pub sector_size: u32,
+    pub read_only: bool,
+}
+
+impl<'a> Body<'a> for Info {
+    const ORDINAL: u32 = GET_INFO;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u64(self.sectors)?;
+        w.u32(self.sector_size)?;
+        w.bool(self.read_only)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(Info {
+            sectors: r.u64()?,
+            sector_size: r.u32()?,
+            read_only: r.bool()?,
+        })
+    }
+}
+
+codec!(Info);
+
+empty_message!(
+    /// Attaches the memory object it carries (one handle, with `READ | WRITE`): the driver
+    /// pins it for DMA. Answered by [`Attached`].
+    AttachVmo = ATTACH_VMO
+);
+
+impl AttachVmo {
+    /// The handles it carries: the memory object.
+    pub const HANDLES: usize = 1;
+}
+
+/// The reply to [`AttachVmo`]: the id [`Io`] names the object by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attached {
+    pub id: u32,
+}
+
+impl<'a> Body<'a> for Attached {
+    const ORDINAL: u32 = ATTACH_VMO;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u32(self.id)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(Attached { id: r.u32()? })
+    }
+}
+
+codec!(Attached);
+
+/// Detaches (unpins) the object attached as `id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetachVmo {
+    pub id: u32,
+}
+
+impl<'a> Body<'a> for DetachVmo {
+    const ORDINAL: u32 = DETACH_VMO;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u32(self.id)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(DetachVmo { id: r.u32()? })
+    }
+}
+
+codec!(DetachVmo);
+
+/// A [`READ`] or [`WRITE`] of `count` sectors (1 to [`MAX_SECTORS_PER_IO`]) from `sector`,
+/// into or out of the attached object `id` at byte `offset` (a multiple of 512, with
+/// `offset + count × 512` inside the object). The ranges are the driver's to check
+/// (`Invalid`); the decoder checks only the form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Io {
+    pub id: u32,
+    pub offset: u64,
+    pub sector: u64,
+    pub count: u32,
+}
+
+impl Io {
+    /// Writes the whole message, a [`READ`] or a [`WRITE`] as `ordinal` says (anything else is
+    /// [`BAD_MESSAGE`]), header `txid` 0, to the start of `buf`; returns its length.
+    pub fn encode(&self, ordinal: u32, buf: &mut [u8]) -> Result<usize, Status> {
+        if ordinal != READ && ordinal != WRITE {
+            return Err(BAD_MESSAGE);
+        }
+        let mut w = Writer::new(buf);
+        w.header(&Header::new(ordinal))?;
+        w.u32(self.id)?;
+        w.u32(self.count)?;
+        w.u64(self.offset)?;
+        w.u64(self.sector)?;
+        Ok(w.len())
+    }
+
+    /// The [`READ`] or [`WRITE`] in `buf` (the whole of it; its header says which);
+    /// [`BAD_MESSAGE`] if it is anything else.
+    pub fn decode(buf: &[u8]) -> Result<Io, Status> {
+        let mut r = Reader::new(buf);
+        let header = r.header()?;
+        if (header.ordinal != READ && header.ordinal != WRITE) || header.flags != 0 {
+            return Err(BAD_MESSAGE);
+        }
+        let (id, count) = (r.u32()?, r.u32()?);
+        let (offset, sector) = (r.u64()?, r.u64()?);
+        r.end()?;
+        Ok(Io {
+            id,
+            offset,
+            sector,
+            count,
+        })
+    }
+}
+
+empty_message!(
+    /// Flushes the disk's write cache.
+    Flush = FLUSH
+);

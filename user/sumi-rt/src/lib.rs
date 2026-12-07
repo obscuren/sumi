@@ -1,10 +1,20 @@
-//! The Sumi userspace runtime: the `_start` entry point, system call wrappers and the panic
-//! handler.
+//! The Sumi userspace runtime: the `_start` entry point, system call wrappers, the panic
+//! handler, the heap ([`heap`], the global allocator), an allocator of addresses for mappings
+//! ([`vm`]) and the request-reply helper ([`call`]).
 //!
 //! A program links this crate, is `#![no_std]` + `#![no_main]`, and defines
 //! `#[unsafe(no_mangle)] fn main() -> i64`; its return value becomes the exit code. Programs are
-//! linked with `user.ld` (xtask passes it), non-PIE.
+//! linked with `user.ld` (xtask passes it), non-PIE. A program that wants `Vec`, `Box` and the
+//! like declares `extern crate alloc;`.
 #![no_std]
+
+extern crate alloc;
+
+mod call;
+pub mod heap;
+pub mod vm;
+
+pub use call::call;
 
 use core::arch::{asm, naked_asm};
 use core::fmt::{self, Write};
@@ -174,8 +184,8 @@ pub fn debug_write(h: Handle, s: &str) -> Result<(), Error> {
     check(debug_write_raw(h, s.as_ptr() as u64, len as u64)).map(|_| ())
 }
 
-/// Logs the formatted `args` through `h` like [`debug_write`], built in a fixed buffer (there
-/// is no allocator): `debug_format(h, format_args!("pid {pid}"))`.
+/// Logs the formatted `args` through `h` like [`debug_write`], built in a fixed buffer (it
+/// does not allocate): `debug_format(h, format_args!("pid {pid}"))`.
 pub fn debug_format(h: Handle, args: fmt::Arguments) -> Result<(), Error> {
     let mut out = Truncating {
         buf: [0; 256],
@@ -1102,7 +1112,7 @@ pub mod sync {
     }
 }
 
-/// Formats into a fixed buffer (no allocator), dropping whatever does not fit.
+/// Formats into a fixed buffer (without allocating), dropping whatever does not fit.
 struct Truncating {
     buf: [u8; 256],
     len: usize,
@@ -1121,6 +1131,13 @@ impl Write for Truncating {
         }
         Ok(())
     }
+}
+
+/// Logs `out of memory` through the panic log handle and ends the process with 101: what the
+/// heap does when it cannot grow.
+pub(crate) fn out_of_memory() -> ! {
+    let _ = debug_write(Handle(PANIC_LOG.load(Ordering::Relaxed)), "out of memory");
+    exit(101)
 }
 
 #[panic_handler]

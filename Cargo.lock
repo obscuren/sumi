@@ -197,10 +197,19 @@ name = "sumi-pmm"
 version = "0.1.0"
 
 [[package]]
-name = "sumi-rt"
+name = "sumi-proto"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+]
+
+[[package]]
+name = "sumi-rt"
+version = "0.1.0"
+dependencies = [
+ "linked_list_allocator",
+ "sumi-abi",
+ "sumi-proto",
 ]
 
 [[package]]
@@ -212,6 +221,7 @@ name = "testprogs"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-proto",
  "sumi-rt",
 ]
 

@@ -10,3 +10,7 @@ bench = false
 
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+# The heap's free list (`heap`); without the default `use_spin`: `sumi-rt`'s futex mutex
+# guards it.
+linked_list_allocator = { version = "0.10.6", default-features = false }
