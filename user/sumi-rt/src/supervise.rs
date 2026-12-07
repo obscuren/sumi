@@ -59,9 +59,11 @@ pub struct Ctx<'a> {
     /// Whether each child's job starts a new app of its own (`JOB_NEW_APP`, hardening §4.6),
     /// which needs `APP` on `job`: `true` for `mizu` and `bunchin`, whose `job` holds it.
     /// `false` for `fudebako`: a supervisor without `APP` must not mint apps (its `job` has
-    /// none, and `job_create` would refuse), and its drivers lose nothing by running inside
-    /// its app, since they get an empty namespace and never use `ma`. Never a fallback: a
-    /// supervisor that says `true` without `APP` fails every start, visibly.
+    /// none, and `job_create` would refuse), so its children run inside its own app. Such a
+    /// child gets **no `ns` connection** ([`start_child`] derives it no view): `ma` counts
+    /// allowances per app, and a connection of its own would let it use up its supervisor's,
+    /// after which the supervisor could no longer derive views to start anything. Never a
+    /// fallback: a supervisor that says `true` without `APP` fails every start, visibly.
     pub new_apps: bool,
     /// A connection to its own view's root: children's views are derived from it, and
     /// programs are read from its `/boot`.
@@ -216,7 +218,8 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
 }
 
 /// Starts an instance of `node` (spec §12.2): a fresh job below `ctx.job`; a view derived
-/// from `ctx.view` keeping [`Node::view_keeps`]; its `publish` paths bound through `ctx.scope`
+/// from `ctx.view` keeping [`Node::view_keeps`], passed as `ns` (only for a child that is an
+/// app of its own, [`Ctx::new_apps`]: one in its supervisor's app gets no `ns`); its `publish` paths bound through `ctx.scope`
 /// before it runs; a bind-scope connection for its `bind`; its grants (every supervisor gets
 /// `job`); a supervisor's `name`; then it is spawned as `node.name` from its program, its
 /// process handle reduced to `WAIT | MANAGE` and its exit watched on `ctx.port` under `key`.
@@ -308,17 +311,20 @@ fn start_steps(
     let flags = if ctx.new_apps { JOB_NEW_APP } else { 0 };
     let j = job_create(ctx.job, &node.limits.to_job_limits(), flags).map_err(kernel("job"))?;
     *job = Some(j);
-    // 2. The view.
-    let quota = quota_create(VIEW_QUOTA_PAGES).map_err(kernel("derive"))?;
-    let view = ns::derive(
-        ctx.view,
-        &node.view_keeps(),
-        &[],
-        quota,
-        deadline_after(REQUEST_NS),
-    )
-    .map_err(protocol("derive"))?;
-    boot.push("ns", view);
+    // 2. The view: none for a child in its supervisor's app (see `Ctx::new_apps`), which must
+    // hold no connection to `ma` that could use up that app's allowances there.
+    if ctx.new_apps {
+        let quota = quota_create(VIEW_QUOTA_PAGES).map_err(kernel("derive"))?;
+        let view = ns::derive(
+            ctx.view,
+            &node.view_keeps(),
+            &[],
+            quota,
+            deadline_after(REQUEST_NS),
+        )
+        .map_err(protocol("derive"))?;
+        boot.push("ns", view);
+    }
     // 3. Publish, before it runs.
     if !node.publish.is_empty() {
         let scope = ctx.scope.ok_or(StartError {

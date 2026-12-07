@@ -23,7 +23,8 @@
 //!    re-arm. A key's make while it is down is value 2 (autorepeat). The wheel is passed on
 //!    with the device's sign (positive: rolled toward the user, scrolling down, like y).
 //!
-//! Exit codes: 1 a bootstrap handle is missing or the device is not a PS/2 controller; 2 the
+//! Exit codes: 1 a bootstrap handle is missing (or an `ns` one is there: a driver must have
+//! none) or the device is not a PS/2 controller; 2 the
 //! controller does not answer; 3 no port or server; 4 the port failed.
 #![no_std]
 #![no_main]
@@ -33,7 +34,7 @@ extern crate alloc;
 use sumi_input::{Keys, Mouse};
 use sumi_proto::device::Bus;
 use sumi_ps2::{KeyDecoder, MouseDecoder, MousePacket};
-use sumi_rt::driver::{InputServer, IoPorts, Irq, raise_priority, take_device};
+use sumi_rt::driver::{InputServer, IoPorts, Irq, holds_no_namespace, raise_priority, take_device};
 use sumi_rt::{
     Handle, PACKET_USER, Packet, WAIT_FOREVER, bootstrap, clock_get, debug_format, debug_write,
     port_create, port_queue, port_wait,
@@ -357,6 +358,13 @@ fn main() -> i64 {
     let Some(log) = boot.take("debug_log") else {
         return 1;
     };
+    if !holds_no_namespace(&mut boot) {
+        let _ = debug_write(
+            log,
+            "started with an ns connection: a driver must have none",
+        );
+        return 1;
+    }
     let Some(outgoing) = boot.take("outgoing") else {
         let _ = debug_write(log, "missing outgoing");
         return 1;

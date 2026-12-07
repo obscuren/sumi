@@ -1,5 +1,7 @@
 //! The driver library (spec §13.2): what every driver `fudebako` starts needs.
 //!
+//! - [`holds_no_namespace`]: a driver runs inside `fudebako`'s app and is started with no
+//!   `ns` connection; one that finds one exits.
 //! - [`take_device`] reads the `device` bootstrap channel's one [`DeviceInfo`] message and
 //!   sorts the handles it carries ([`DeviceHandles`]).
 //! - The resources: [`IoPorts`] (reads and writes by width), [`Mmio`] (a mapped region with
@@ -46,6 +48,21 @@ pub struct DeviceHandles {
     pub irqs: Vec<Irq>,
     pub dma: Option<Dma>,
     pub io: Vec<IoPorts>,
+}
+
+/// Whether the driver was started with no `ns` connection, as it must be (task 6 fix round 1):
+/// it runs inside its supervisor's app (`supervise::Ctx::new_apps` is `false` for
+/// `fudebako`), and a connection to `ma` of its own could use up that app's allowances there,
+/// so that `fudebako` could no longer derive views to start drivers. A driver that finds one
+/// logs it and exits, so both boots fail. An `ns` handle it was given is closed.
+pub fn holds_no_namespace(boot: &mut Bootstrap) -> bool {
+    match boot.take("ns") {
+        Some(ns) => {
+            close(&[ns]);
+            false
+        }
+        None => true,
+    }
 }
 
 /// Takes the bootstrap handle `device` (from `boot`) and reads its one message: the device's

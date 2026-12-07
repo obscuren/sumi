@@ -23,7 +23,8 @@
 //! 4. **The loop** (spec §6.3): an interrupt's packet → acknowledge → take every finished
 //!    request (replies, objects to unpin) → send waiting requests → notify → re-arm.
 //!
-//! Exit codes: 1 a bootstrap handle is missing or the device is not a virtio block device's;
+//! Exit codes: 1 a bootstrap handle is missing (or an `ns` one is there: a driver must have
+//! none) or the device is not a virtio block device's;
 //! 2 the device refused its bring-up; 3 no port, memory or server; 4 the port failed.
 #![no_std]
 #![no_main]
@@ -35,7 +36,9 @@ use alloc::vec::Vec;
 use sumi_blk::{Blk, Disk, MAX_OBJECT_BYTES, QUEUE_SIZE, Release, SECTOR, negotiate};
 use sumi_proto::device::{BARS, BarKind, Bus, DeviceInfo};
 use sumi_proto::{Status, from_error};
-use sumi_rt::driver::{Dma, Irq, Mmio, VirtioCommon, raise_priority, take_device};
+use sumi_rt::driver::{
+    Dma, Irq, Mmio, VirtioCommon, holds_no_namespace, raise_priority, take_device,
+};
 use sumi_rt::serve::{self, Handler, OpenRequest, Server};
 use sumi_rt::{
     Error, Handle, MAP_WRITE, MsgInfo, WAIT_FOREVER, bootstrap, clock_get, deadline_after,
@@ -372,6 +375,13 @@ fn main() -> i64 {
     let Some(log) = boot.take("debug_log") else {
         return 1;
     };
+    if !holds_no_namespace(&mut boot) {
+        let _ = debug_write(
+            log,
+            "started with an ns connection: a driver must have none",
+        );
+        return 1;
+    }
     let Some(outgoing) = boot.take("outgoing") else {
         let _ = debug_write(log, "missing outgoing");
         return 1;

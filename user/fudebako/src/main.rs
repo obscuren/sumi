@@ -24,7 +24,8 @@
 //!      (spec §13.1: `device_status` 0, read back until 0 within 100 ms), and only then
 //!      memory decoding, bus mastering and INTx-disable in its command register.
 //!
-//!    The driver gets an empty namespace, `outgoing`, and `device`: a channel holding one
+//!    The driver gets no namespace (no `ns`: it runs inside `fudebako`'s app, see
+//!    `supervise::Ctx::new_apps`), `outgoing`, and `device`: a channel holding one
 //!    `DeviceInfo` message with the objects. Its `publish` pairs are bound before it runs
 //!    (`Open(node, NODE)` on its outgoing channel, then `ns::bind`), and the line `fudebako
 //!    i8042 → /dev/kbd0 /dev/mouse0` logged once it runs. When an instance ends, the DMA
@@ -597,7 +598,7 @@ fn main() -> i64 {
     let ctx = Ctx {
         log,
         job,
-        // No `APP`: drivers run inside `fudebako`'s app (see `Ctx::new_apps`).
+        // No `APP`: drivers run inside `fudebako`'s app, with no `ns` (see `Ctx::new_apps`).
         new_apps: false,
         view,
         scope: Some(scope),
