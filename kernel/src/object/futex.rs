@@ -42,7 +42,10 @@
 //! and the wake took the bucket's lock before the waiter did), so it needs no wake, and
 //! nothing can keep a wake going for ever. So no hold of a bucket's lock grows with how many
 //! threads wait there (invariant L7); the whole walk does, with interrupts on between batches,
-//! as Linux's does under its bucket's lock.
+//! as Linux's does under its bucket's lock. A wake takes the lock again at once after each
+//! gap, but the lock is fair (`IrqSpinLock` serves cores in the order they asked): a core
+//! that asked for it meanwhile goes first, so its wait, interrupts off, is at most one batch
+//! per other core, not the rest of the walk.
 //!
 //! # Leaving a wait
 //!
@@ -237,6 +240,18 @@ impl FutexBucket {
         }
         (matching, all)
     }
+
+    /// How many place-holders (of wakes between batches) the bucket holds.
+    #[cfg(feature = "ktest")]
+    fn places(&self) -> usize {
+        let (mut places, mut at) = (0, self.head);
+        // SAFETY: as in `count`.
+        while let Some(node) = unsafe { at.as_ref() } {
+            places += usize::from(node.place);
+            at = node.next;
+        }
+        places
+    }
 }
 
 /// The bucket of the futex at `addr` in process `pid`.
@@ -402,6 +417,8 @@ pub fn wake(pid: u64, addr: u64, count: u64) -> Result<u64, Error> {
             // waiters unlink only their own nodes).
             unsafe { b.insert_before(at, place) };
             drop(b);
+            #[cfg(feature = "ktest")]
+            tests::in_gap(pid, addr);
             b = bucket.lock();
             // SAFETY: linked above, under this lock again: its successor is linked here or
             // null.
@@ -755,5 +772,174 @@ mod tests {
         }
         drop((p, ctl));
         assert_eq!(job.usage(), JobLimits::default());
+    });
+    /// The pid `futex_place_holder_gap` parks its waiters under (no process has it).
+    const GAP_PID: u64 = u64::MAX - 3;
+    /// Addresses whose next wake stops in its first gap between batches, with its
+    /// place-holder linked, until [`GAP_RELEASE`] (0: a free slot); how many wakes stopped.
+    static GAP_HOLD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static GAP_ARRIVED: AtomicUsize = AtomicUsize::new(0);
+    static GAP_RELEASE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    /// The hook in [`wake`]'s gap, with no lock held and its place-holder linked: a wake of
+    /// [`GAP_PID`] at an address in [`GAP_HOLD`] takes it out of the slot (so it stops only
+    /// once) and waits for [`GAP_RELEASE`].
+    pub(super) fn in_gap(pid: u64, addr: u64) {
+        if pid != GAP_PID {
+            return;
+        }
+        // SeqCst throughout: the test thread reads these while the wakes run.
+        for slot in &GAP_HOLD {
+            if slot
+                .compare_exchange(addr, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                GAP_ARRIVED.fetch_add(1, Ordering::SeqCst);
+                while !GAP_RELEASE.load(Ordering::SeqCst) {
+                    core::hint::spin_loop();
+                }
+                return;
+            }
+        }
+    }
+
+    /// `futex_place_holder_gap`'s waiters: the address of each, by spawn order, and how each
+    /// wait ended (0 not yet, 1 woken, 2 killed, 3 otherwise).
+    static GAP_ADDR: IrqSpinLock<Vec<u64>> = IrqSpinLock::new(Vec::new());
+    static GAP_NEXT: AtomicUsize = AtomicUsize::new(0);
+    static GAP_ENDED: IrqSpinLock<Vec<u8>> = IrqSpinLock::new(Vec::new());
+    /// The word the gap's waiters check (always 0, so they all wait).
+    static GAP_WORD: AtomicU32 = AtomicU32::new(0);
+    /// What the two held wakes returned (`u64::MAX`: not yet, or an error).
+    static GAP_WOKE: [AtomicU64; 2] = [const { AtomicU64::new(u64::MAX) }; 2];
+
+    /// A waiter of `futex_place_holder_gap`: waits on the next address of [`GAP_ADDR`], at
+    /// most 120 s, and records how the wait ended.
+    fn gap_waiter() {
+        let i = GAP_NEXT.fetch_add(1, Ordering::SeqCst);
+        let addr = GAP_ADDR.lock()[i];
+        let ended = match wait_kernel(
+            GAP_PID,
+            addr,
+            &GAP_WORD,
+            0,
+            wait::deadline_after(120 * SECOND),
+        ) {
+            Ok(()) => 1,
+            Err(e) if e == wait::KILLED => 2,
+            Err(_) => 3,
+        };
+        GAP_ENDED.lock()[i] = ended;
+    }
+
+    /// The address of each of the two held wakes.
+    static GAP_WAKE_ADDR: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// Wakes every waiter at the address of held wake `n` ([`GAP_WAKE_ADDR`]).
+    fn gap_wake(n: usize) {
+        let addr = GAP_WAKE_ADDR[n].load(Ordering::SeqCst);
+        let woke = wake(GAP_PID, addr, u64::MAX).unwrap_or(u64::MAX);
+        GAP_WOKE[n].store(woke, Ordering::SeqCst);
+    }
+
+    /// Polls `done` every millisecond, at most 30 s; panics with `what` if it never holds.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = time::nanos_since_boot() + 30 * SECOND;
+        while !done() {
+            assert!(time::nanos_since_boot() < deadline, "{what}");
+            sched::sleep(1_000_000);
+        }
+    }
+
+    ktest!(futex_place_holder_gap, {
+        // While a wake has let go of the bucket between batches, its place-holder stays linked
+        // in a list other cores change: waiters on both sides of it leave (killed), and a
+        // second wake walks up to it, stops in its own gap with its place-holder next to it,
+        // and then crosses it. Every waiter linked before a wake began must be woken exactly
+        // once or have left, no node (a waiter's, on a stack that is gone once it leaves) may
+        // be reached after it left, and no place-holder may stay linked.
+        //
+        // The bucket, in link order: 15 waiters on `b` (`B`), one on `c` (`L`), one on `a`
+        // (`K`), then 20 on `a` and 20 on `b`, alternating. Wake X (of `a`) visits the first
+        // 16 (none its own) and stops with its place-holder before `K`. Wake Z (of `b`) wakes
+        // the 15 `B`, steps over `L` and stops with its place-holder before X's. Then `L` (before
+        // both place-holders) and `K` (after them) are killed and leave; both wakes go on at
+        // once, on two cores, crossing each other's place-holders at every later batch.
+        assert!(smp::cores() >= 3, "needs three cores");
+        let target = bucket(GAP_PID, 0x1000);
+        let [a, b, c]: [u64; 3] = colliding(GAP_PID, target, 3).try_into().unwrap();
+        let mut order = vec![b; 15];
+        order.extend([c, a]);
+        for _ in 0..20 {
+            order.extend([a, b]);
+        }
+        let (l_at, k_at) = (15, 16);
+        *GAP_ADDR.lock() = order.clone();
+        *GAP_ENDED.lock() = vec![0; order.len()];
+        GAP_NEXT.store(0, Ordering::SeqCst);
+        GAP_ARRIVED.store(0, Ordering::SeqCst);
+        GAP_RELEASE.store(false, Ordering::SeqCst);
+        GAP_WAKE_ADDR[0].store(a, Ordering::SeqCst);
+        GAP_WAKE_ADDR[1].store(b, Ordering::SeqCst);
+        for woke in &GAP_WOKE {
+            woke.store(u64::MAX, Ordering::SeqCst);
+        }
+        // One at a time, each linked before the next starts, so the bucket holds them in
+        // this order.
+        let mut linked = [0usize; 3];
+        let ids: Vec<_> = order
+            .iter()
+            .map(|&addr| {
+                let id = sched::spawn_kernel(gap_waiter, "futex-gap").expect("room");
+                let n = &mut linked[[a, b, c].iter().position(|&x| x == addr).unwrap()];
+                *n += 1;
+                await_waiters(GAP_PID, &[addr], *n);
+                id
+            })
+            .collect();
+
+        let here = x86_64::instructions::interrupts::without_interrupts(
+            crate::arch::x86_64::percpu::index,
+        );
+        let other = |k: u32| (here + k) % smp::cores();
+        GAP_HOLD[0].store(a, Ordering::SeqCst);
+        GAP_HOLD[1].store(b, Ordering::SeqCst);
+        let x = sched::spawn_kernel_on(other(1), || gap_wake(0), "futex-gap-x").expect("room");
+        until("wake X never reached its gap", || {
+            GAP_ARRIVED.load(Ordering::SeqCst) == 1
+        });
+        let z = sched::spawn_kernel_on(other(2), || gap_wake(1), "futex-gap-z").expect("room");
+        until("wake Z never reached its gap", || {
+            GAP_ARRIVED.load(Ordering::SeqCst) == 2
+        });
+        assert_eq!(target.lock().places(), 2, "both place-holders are linked");
+        assert_eq!(waiters(GAP_PID, b).0, 20, "Z woke the 15 before its gap");
+
+        // Both wakes are in their gaps: the waiters on either side of the place-holders leave.
+        for at in [l_at, k_at] {
+            sched::kill_thread(ids[at]);
+            sched::join(ids[at]);
+            assert_eq!(GAP_ENDED.lock()[at], 2, "waiter {at} was not killed");
+        }
+        GAP_RELEASE.store(true, Ordering::SeqCst);
+        sched::join(x);
+        sched::join(z);
+        assert_eq!(GAP_WOKE[0].load(Ordering::SeqCst), 20, "wake X");
+        assert_eq!(GAP_WOKE[1].load(Ordering::SeqCst), 35, "wake Z");
+        for (at, id) in ids.into_iter().enumerate() {
+            if at != l_at && at != k_at {
+                sched::join(id);
+            }
+        }
+        let ended = GAP_ENDED.lock().clone();
+        for (at, &how) in ended.iter().enumerate() {
+            let expected = if at == l_at || at == k_at { 2 } else { 1 };
+            assert_eq!(how, expected, "waiter {at} ended as {how}");
+        }
+        let left = target.lock();
+        assert_eq!(left.places(), 0, "a place-holder stayed linked");
+        for addr in [a, b, c] {
+            assert_eq!(left.count(GAP_PID, addr).0, 0, "a waiter stayed linked");
+        }
     });
 }

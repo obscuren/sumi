@@ -329,8 +329,11 @@ impl WaiterList {
     /// hold of the list's lock, which is let go between batches: so one hold does constant
     /// work however many threads users park on one object (invariant L7), and a deferred-work
     /// thread's wakes (a timer's fire, an interrupt's delivery, a port's posts) stay within its
-    /// budget. Only the waiters linked before this call began are taken: their nodes record an
-    /// older count of wakes than the one it bumps, and lie behind every node linked since.
+    /// budget. Taking the lock again at once after a gap does not shut other cores out: the
+    /// lock serves cores in the order they asked (`IrqSpinLock`), so one that wants the list
+    /// meanwhile waits for at most a batch per core ahead of it. Only the waiters linked before
+    /// this call began are taken: their nodes record an older count of wakes than the one it
+    /// bumps, and lie behind every node linked since.
     ///
     /// No waiter misses the change for it. One linked before the call is taken off and woken
     /// by one of its batches, unless it has left on its own first (its check saw the change,

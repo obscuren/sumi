@@ -40,11 +40,13 @@
 //! **Locks.** A port's lock comes after observer lists and before waiter lists (see `wait`'s
 //! "Locks"). No interrupt takes it: posts come from threads (the deferred-work thread among
 //! them, see `sched::deferred`). Every hold is constant work (a post, a take, a withdrawal, a
-//! user packet queued, a taker joining or leaving the line, waking its first taker), so a
-//! deferred-work thread posting to a port never waits on its lock for long (invariant L7). A
-//! port's teardown frees its user packets and drops their charges, so it runs only in thread
-//! context with interrupts on and no spinning lock held (asserted in all builds), never under
-//! an observer list's lock (asserted in ktest builds).
+//! user packet queued, a taker joining or leaving the line, waking its first taker), and the
+//! lock is fair (`IrqSpinLock` serves cores in the order they asked), so a deferred-work
+//! thread posting to a port waits on its lock for at most one such hold per other core,
+//! however hard other threads use the port (invariant L7). A port's teardown frees its user
+//! packets and drops their charges, so it runs only in thread context with interrupts on and
+//! no spinning lock held (asserted in all builds), never under an observer list's lock
+//! (asserted in ktest builds).
 
 use alloc::collections::LinkedList;
 use alloc::sync::Arc;
@@ -303,9 +305,11 @@ impl Port {
     /// each of which checks its handle again. Called when a handle to it leaves a table
     /// (`wait::wake_waiters_of`), with no lock held. Both are waiter lists, woken in batches
     /// ([`WaiterList::wake_all`]), and the port's lock is not taken: so no lock is held for
-    /// longer than a batch, however many threads users park in `port_wait` (invariant L7),
-    /// and a deferred-work thread posting to the port meanwhile waits on its lock for no
-    /// longer than a post or a take.
+    /// longer than a batch, however many threads users park in `port_wait` (invariant L7).
+    /// A deferred-work thread posting to the port meanwhile waits on its lock for at most one
+    /// post or take per other core: every hold of it is constant work, and the lock serves
+    /// cores in the order they asked ([`IrqSpinLock`](crate::sync::IrqSpinLock)), so threads
+    /// using the port in a loop cannot keep taking it from under the poster.
     pub fn wake_all(&self) {
         self.waiters.wake_all();
         self.takers.wake_all();

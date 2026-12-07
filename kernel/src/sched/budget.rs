@@ -627,7 +627,8 @@ mod tests {
         // 256 threads in `port_wait` through one handle. Closing the handle wakes them all
         // (each finds its handle gone), without holding any lock, the port's included, for
         // more than a batch of `WAKE_BATCH` of them: a deferred-work thread posting to the
-        // port meanwhile never waits on its lock for longer than that.
+        // port meanwhile waits on its lock for at most one hold per other core (the lock is
+        // fair; `irq_lock_is_fair`).
         let job = job();
         let p = process(&job);
         let port = Port::new(&job).expect("room for a port");

@@ -4,7 +4,7 @@
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use x86_64::instructions::interrupts;
 
@@ -43,9 +43,37 @@ impl Drop for IrqOff {
 
 /// A spin lock that disables interrupts while held, so an interrupt handler on the same CPU
 /// can never deadlock against the code it interrupted.
+///
+/// **Fair: first come, first served.** It is a ticket lock: [`lock`](IrqSpinLock::lock) turns
+/// interrupts off, takes the next ticket and spins until the lock serves it; letting go serves
+/// the next ticket. So a core that comes back for the lock at once, as a wake in batches does
+/// between batches, takes a ticket behind every core already waiting, and cannot take the
+/// lock from under them however fast it is. A waiter's spin, with interrupts off, lasts at
+/// most the holds of those ahead of it: at most one per other core (a core waits for one lock
+/// at a time, with interrupts off, and never for a lock it holds), each no longer than that
+/// lock's longest hold (invariant L7). A test-and-set lock bounds no wait: a core that lets
+/// go and takes it again within a few instructions wins almost every time
+/// (`irq_lock_is_fair`).
+///
+/// **No ticket is abandoned.** [`try_lock`](IrqSpinLock::try_lock) takes a ticket only if it
+/// is the one served (the lock free and nobody waiting), so a failed try leaves nothing
+/// behind for others to wait on. Only [`steal`](IrqSpinLock::steal), for the panic path,
+/// skips tickets: their holders are halted for good.
 pub struct IrqSpinLock<T> {
-    inner: spin::Mutex<T>,
+    /// The next ticket to hand out.
+    next: AtomicU32,
+    /// The ticket that holds the lock (or may take it, if nobody holds that ticket yet).
+    serving: AtomicU32,
+    value: UnsafeCell<T>,
 }
+
+// SAFETY: the value is reached only through an `IrqSpinGuard`, and the tickets give one guard
+// at a time (on whichever core); the Release/Acquire pair on `serving` orders one holder's
+// accesses before the next holder's. `T: Send` because the value is used by one core after
+// another.
+unsafe impl<T: Send> Sync for IrqSpinLock<T> {}
+// SAFETY: as for `Sync`; the lock itself is two atomics.
+unsafe impl<T: Send> Send for IrqSpinLock<T> {}
 
 /// Guard returned by [`IrqSpinLock::lock`]; restores the previous interrupt state on drop.
 ///
@@ -56,78 +84,135 @@ pub struct IrqSpinGuard<'a, T> {
     /// dropped first, while the lock is still held.
     #[cfg(feature = "ktest")]
     _hold: crate::sched::budget::Hold,
-    guard: spin::MutexGuard<'a, T>,
+    held: Held<'a, T>,
     _irq: IrqOff,
+}
+
+/// The hold of an [`IrqSpinLock`]: serves the next ticket when dropped.
+struct Held<'a, T> {
+    lock: &'a IrqSpinLock<T>,
+}
+
+impl<T> Drop for Held<'_, T> {
+    fn drop(&mut self) {
+        // Release, paired with the Acquire in `lock` and `try_lock`: this holder's writes are
+        // visible to the next. Only the holder moves `serving`, so the add cannot race.
+        self.lock.serving.fetch_add(1, Ordering::Release);
+    }
 }
 
 impl<T> IrqSpinLock<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            inner: spin::Mutex::new(value),
+            next: AtomicU32::new(0),
+            serving: AtomicU32::new(0),
+            value: UnsafeCell::new(value),
         }
     }
 
-    pub fn lock(&self) -> IrqSpinGuard<'_, T> {
-        let irq = IrqOff::new();
-        let guard = self.inner.lock();
+    /// The guard of a hold that has begun, under `irq`.
+    fn held(&self, irq: IrqOff) -> IrqSpinGuard<'_, T> {
         IrqSpinGuard {
             #[cfg(feature = "ktest")]
             _hold: crate::sched::budget::Hold::begin(),
-            guard,
+            held: Held { lock: self },
             _irq: irq,
         }
     }
 
+    /// Takes the lock, in turn (see the type's docs), spinning with interrupts off until then.
+    pub fn lock(&self) -> IrqSpinGuard<'_, T> {
+        let irq = IrqOff::new();
+        // Relaxed: only the ticket's uniqueness matters here; what the holder wrote is ordered
+        // by `serving`. Tickets wrap, and are only ever compared for equality: fewer than 2^32
+        // can be outstanding (one per core).
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        // Acquire, paired with the Release in `Held::drop`.
+        while self.serving.load(Ordering::Acquire) != ticket {
+            core::hint::spin_loop();
+        }
+        self.held(irq)
+    }
+
+    /// [`lock`](IrqSpinLock::lock), calling `queued` once this caller holds its ticket, before
+    /// it spins; returns the guard and how many times it spun (ktest builds).
+    #[cfg(feature = "ktest")]
+    pub fn lock_counting(&self, queued: impl FnOnce()) -> (IrqSpinGuard<'_, T>, u64) {
+        let irq = IrqOff::new();
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        queued();
+        let mut spins = 0;
+        while self.serving.load(Ordering::Acquire) != ticket {
+            spins += 1;
+            core::hint::spin_loop();
+        }
+        (self.held(irq), spins)
+    }
+
     /// The value, through exclusive access to the lock (so no locking is needed).
     pub fn get_mut(&mut self) -> &mut T {
-        self.inner.get_mut()
+        self.value.get_mut()
     }
 
     /// Takes the lock whether or not it is held, without spinning: for the panic handler alone.
-    /// `None` only if another core took it in between, which the contract below rules out.
+    /// It serves a ticket of its own at once, skipping the holder's and every waiter's.
     ///
     /// # Safety
     ///
     /// Whoever holds the lock must never touch the value again: it is the calling core, in a
     /// panic that never returns to the holder, or a core halted for good. Then the holder's
     /// guard is dead, and the returned one is the only live view of the value. Every other
-    /// core must be halted, so none can take the lock meanwhile.
-    pub unsafe fn steal(&self) -> Option<IrqSpinGuard<'_, T>> {
+    /// core must be halted, so none can take the lock meanwhile, and no waiter skipped ever
+    /// runs again.
+    pub unsafe fn steal(&self) -> IrqSpinGuard<'_, T> {
         let irq = IrqOff::new();
-        // SAFETY: by the caller's contract the holder (if any) never uses its guard again, so
-        // releasing the lock on its behalf leaves no live access to the value.
-        unsafe { self.inner.force_unlock() };
-        self.inner.try_lock().map(|guard| IrqSpinGuard {
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        // By the caller's contract the holder (if any) never uses its guard again and no
+        // skipped waiter runs again, so serving this ticket leaves no other live access to the
+        // value. SeqCst: the other cores are halted, and nothing is ordered against them.
+        self.serving.store(ticket, Ordering::SeqCst);
+        IrqSpinGuard {
             #[cfg(feature = "ktest")]
             _hold: crate::sched::budget::Hold::none(),
-            guard,
+            held: Held { lock: self },
             _irq: irq,
-        })
+        }
     }
 
-    /// Like `lock`, but returns `None` instead of spinning if the lock is held.
+    /// Like `lock`, but returns `None` instead of spinning if the lock is held or another core
+    /// waits for it. Takes a ticket only if it is served at once, so a failed try leaves none
+    /// behind.
     pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
         let irq = IrqOff::new();
-        // On `None`, dropping `irq` restores the interrupt state.
-        self.inner.try_lock().map(|guard| IrqSpinGuard {
-            #[cfg(feature = "ktest")]
-            _hold: crate::sched::budget::Hold::begin(),
-            guard,
-            _irq: irq,
-        })
+        // Acquire, paired with the Release in `Held::drop`. If `next` still equals the
+        // `serving` read here, nobody holds the lock or waits, and `serving` cannot have moved
+        // since (it moves only past a ticket handed out), so the ticket taken is served.
+        let serving = self.serving.load(Ordering::Acquire);
+        self.next
+            .compare_exchange(
+                serving,
+                serving.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .ok()
+            // On `None`, dropping `irq` restores the interrupt state.
+            .map(|_| self.held(irq))
     }
 }
 
 impl<T> Deref for IrqSpinGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        &self.guard
+        // SAFETY: this guard's ticket holds the lock, so no other guard exists.
+        unsafe { &*self.held.lock.value.get() }
     }
 }
 
 impl<T> DerefMut for IrqSpinGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        &mut self.guard
+        // SAFETY: as in `deref`, and `&mut self` makes this the only use of the guard.
+        unsafe { &mut *self.held.lock.value.get() }
     }
 }
 
@@ -360,6 +445,111 @@ mod tests {
         assert!(
             MUTEX_WAITS.load(Ordering::Relaxed) > waits,
             "the counters never contended"
+        );
+    });
+
+    /// The lock `irq_lock_is_fair` contends for; the holds [`fair_hog`] has begun under it;
+    /// whether it should stop.
+    static FAIR: IrqSpinLock<()> = IrqSpinLock::new(());
+    static HOG_HOLDS: AtomicU64 = AtomicU64::new(0);
+    static HOG_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    /// Spins per hold of [`fair_hog`], and how often the test thread takes the lock.
+    const HOG_HOLD: u32 = 64;
+    const FAIR_TRIALS: u32 = 2000;
+
+    /// Takes [`FAIR`] again as soon as it has let go of it, as a wake in batches does, until
+    /// [`HOG_STOP`]; counts each hold in [`HOG_HOLDS`] as it begins.
+    fn fair_hog() {
+        while !HOG_STOP.load(Ordering::SeqCst) {
+            let held = FAIR.lock();
+            HOG_HOLDS.fetch_add(1, Ordering::SeqCst);
+            for _ in 0..HOG_HOLD {
+                core::hint::spin_loop();
+            }
+            drop(held);
+        }
+    }
+
+    ktest!(irq_lock_is_fair, {
+        // One core takes a lock again as soon as it lets go of it, as a wake in batches does
+        // between batches; another wants it. Once the second waits its turn, the first may
+        // begin at most one more hold before it: otherwise the second spins, interrupts off,
+        // for as many holds as the first cares to take (invariant L7). Counted in holds, not
+        // time.
+        use crate::arch::x86_64::{percpu, smp};
+        assert!(smp::cores() >= 2, "needs two cores");
+        HOG_STOP.store(false, Ordering::SeqCst);
+        HOG_HOLDS.store(0, Ordering::SeqCst);
+        let here = interrupts::without_interrupts(percpu::index);
+        let hog = sched::spawn_kernel_on((here + 1) % smp::cores(), fair_hog, "fair-hog")
+            .expect("a thread");
+        while HOG_HOLDS.load(Ordering::SeqCst) < 100 {
+            sched::sleep(1_000_000);
+        }
+        let (mut most_overtaken, mut most_spins, mut overtaken_total) = (0, 0, 0);
+        for _ in 0..FAIR_TRIALS {
+            let mut seen = 0;
+            let (held, spins) = FAIR.lock_counting(|| seen = HOG_HOLDS.load(Ordering::SeqCst));
+            let overtaken = HOG_HOLDS.load(Ordering::SeqCst) - seen;
+            drop(held);
+            most_overtaken = most_overtaken.max(overtaken);
+            overtaken_total += overtaken;
+            most_spins = most_spins.max(spins);
+            for _ in 0..HOG_HOLD {
+                core::hint::spin_loop();
+            }
+        }
+        HOG_STOP.store(true, Ordering::SeqCst);
+        assert_eq!(
+            sched::join_within(hog, 5_000_000_000),
+            ExitStatus::Exited(0)
+        );
+        crate::klog::kinfo!(tag: "sync", "{FAIR_TRIALS} takes against a hog: at most {most_overtaken} of its holds began while one waited ({overtaken_total} in all), at most {most_spins} spins");
+        assert!(
+            most_overtaken <= 1,
+            "{most_overtaken} holds began while a waiter waited its turn"
+        );
+    });
+
+    ktest!(irq_try_lock_leaves_no_ticket, {
+        // A failed try takes no ticket: had it taken one and walked away, the lock would wait
+        // for it for ever once let go.
+        let lock = IrqSpinLock::new(0u32);
+        let held = lock.lock();
+        for _ in 0..3 {
+            assert!(lock.try_lock().is_none(), "taken while held");
+        }
+        drop(held);
+        *lock.try_lock().expect("free, with no ticket in the way") += 1;
+        *lock.lock() += 1;
+        assert_eq!(*lock.lock(), 2);
+        assert_eq!(
+            lock.next.load(Ordering::SeqCst),
+            lock.serving.load(Ordering::SeqCst)
+        );
+    });
+
+    ktest!(irq_lock_steal_skips_waiters, {
+        // The panic path takes a lock from a holder that will never let go, past waiters that
+        // will never run (both halted): it must not wait for either.
+        let before = interrupts::are_enabled();
+        let lock = IrqSpinLock::new(7u32);
+        // The forgotten guard's interrupt state goes with it: this guard restores the state.
+        let irq = IrqOff::new();
+        core::mem::forget(lock.lock());
+        // A waiter's ticket, as a core halted while spinning would leave it.
+        lock.next.fetch_add(1, Ordering::SeqCst);
+        assert!(lock.try_lock().is_none());
+        // SAFETY: the holder's guard was forgotten and the "waiter" is no thread at all.
+        let mut stolen = unsafe { lock.steal() };
+        *stolen += 1;
+        drop(stolen);
+        assert_eq!(*lock.try_lock().expect("free after the stolen hold"), 8);
+        drop(irq);
+        assert_eq!(
+            interrupts::are_enabled(),
+            before,
+            "interrupts left as they were"
         );
     });
 

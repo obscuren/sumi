@@ -468,7 +468,7 @@ pub fn panic_print(args: fmt::Arguments, others_halted: bool) -> PanicScreen {
         Some(sink) => Some(sink),
         // SAFETY: every other core is halted for good, and this one never returns from the
         // panic: the holder never touches the sink again, and no core can take it meanwhile.
-        None if others_halted => unsafe { SINK.steal() },
+        None if others_halted => Some(unsafe { SINK.steal() }),
         None => None,
     };
     let Some(mut sink) = sink else {
