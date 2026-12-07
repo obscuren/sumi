@@ -13,9 +13,9 @@ use sumi_proto::{OK, Status, from_error, kind};
 
 use crate::server::{Effect, Next, Op, State, Usage, mount_failure};
 use crate::{
-    ADMIN_HANDLES, Account, CLIENT_HANDLES, CLIENT_HANDLES_PER_PID, CLIENT_NODE_BYTES,
-    CONNECTIONS_PER_PID, ConnId, HANDLE_TABLE, MAX_ADD, MountId, Namespace, NsError, SCOPE_HANDLES,
-    SCOPE_HANDLES_PER_PID, VIEW_SIZE_MAX,
+    ADMIN_HANDLES, Account, Budget, CLIENT_HANDLES, CLIENT_HANDLES_PER_PID, CLIENT_NODE_BYTES,
+    CLIENT_NODE_BYTES_PER_PID, CONNECTIONS_PER_PID, ConnId, HANDLE_TABLE, MAX_ADD, MountId,
+    Namespace, NsError, SCOPE_HANDLES, SCOPE_HANDLES_PER_PID, VIEW_SIZE_MAX,
 };
 
 use super::handler::{
@@ -323,7 +323,8 @@ fn derived_view_bytes_are_budgeted() {
             break;
         };
         views.push(view);
-        if views.len() % CONNECTIONS_PER_PID == 0 {
+        // 16 views of about 63 KiB: within a pid's 2 MiB.
+        if views.len() % 16 == 0 {
             pid += 1;
         }
         assert!(f.st.usage().client_bytes <= CLIENT_NODE_BYTES);
@@ -519,7 +520,13 @@ fn a_chain_of_derives_cannot_pin_bytes_past_the_budget() {
             let (keep, add) = chain_step(k, m_);
             let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
             let add = [(add.as_str(), m(steps as u64 + 1))];
-            match ns.derive_for(prev, &keep, &add, CLIENTS, CLIENT_NODE_BYTES) {
+            let budget = Budget {
+                account: CLIENTS,
+                pid: 1,
+                limit: CLIENT_NODE_BYTES,
+                per_pid: CLIENT_NODE_BYTES,
+            };
+            match ns.derive_for(prev, &keep, &add, budget) {
                 Ok(view) => {
                     assert!(ns.bytes(CLIENTS) <= CLIENT_NODE_BYTES);
                     if prev != sys {
@@ -569,11 +576,12 @@ fn a_chain_of_derives_through_ma_is_refused_at_the_budget() {
             }
             prev = view;
             steps += 1;
-            assert!(f.st.usage().client_bytes <= CLIENT_NODE_BYTES);
+            assert!(f.st.usage().client_bytes <= CLIENT_NODE_BYTES_PER_PID);
         }
     }
     assert!(refused, "the chain ran {steps} steps unrefused");
-    assert!(f.st.usage().client_bytes + VIEW_SIZE_MAX > CLIENT_NODE_BYTES);
+    // One pid: refused at its own share of the budget.
+    assert!(f.st.usage().client_bytes + VIEW_SIZE_MAX > CLIENT_NODE_BYTES_PER_PID);
     // Closing the last view frees every node, mount and byte of the chain.
     let effects = f.st.conn_closed(prev);
     let unmounts = effects
@@ -590,12 +598,18 @@ fn binds_are_charged_and_refused_at_their_budget() {
     let (mut ns, sys) = Namespace::new();
     let account = Account::SCOPE;
     let limit = 64 << 10;
+    let budget = Budget {
+        account,
+        pid: 1,
+        limit,
+        per_pid: limit,
+    };
     let nodes = ns.node_count();
     let mut bound = 0;
     loop {
         let path = deep(&format!("svc/b{bound}"), 40);
         let before = ns.node_count();
-        match ns.bind_for(sys, "/", c(1), &path, m(bound + 1), account, limit) {
+        match ns.bind_for(sys, "/", c(1), &path, m(bound + 1), budget) {
             Ok(None) => bound += 1,
             other => {
                 assert_eq!(other, Err(NsError::NoMemory));
@@ -612,7 +626,7 @@ fn binds_are_charged_and_refused_at_their_budget() {
     // A rebind in place makes nothing, so it works at the budget.
     let path = deep("svc/b0", 40);
     assert_eq!(
-        ns.bind_for(sys, "/", c(1), &path, m(999), account, limit),
+        ns.bind_for(sys, "/", c(1), &path, m(999), budget),
         Ok(Some(m(1)))
     );
     assert_eq!(ns.node_count(), held);
@@ -664,5 +678,99 @@ fn a_scope_holder_is_capped_and_init_keeps_room() {
     f.open_dir(f.admin, "/svc", INIT);
     let admin = f.admin;
     let (status, _) = derive(&mut f, admin, INIT, &["/svc"], &["/x"]);
+    assert_eq!(status, OK);
+}
+
+/// The re-review's cross-process rebind: init gives a `/svc/x` scope that two pids share. X
+/// binds fresh paths, paid by X; Y, at its own cap, rebinds them in place. Y is refused and
+/// the old mounts stay X's, so every mount `ma` holds but `/boot` is paid for.
+#[test]
+fn a_rebind_by_another_pid_at_its_cap_is_refused() {
+    let mut f = fixture();
+    let (x, y) = (50, 51);
+    let end = f.hs.take(1);
+    let (status, effects) = f.status_call(f.admin, &scope_msg("/svc/x"), INIT, &end);
+    assert_eq!(status, OK);
+    let [Effect::Accept { conn: scope, .. }] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+    let scope = *scope;
+    let mut mounts = BTreeSet::new();
+    let mut bind = |f: &mut Fixture, path: &str, pid: u64| {
+        let node = f.hs.take(1);
+        let (status, effects) = f.status_call(scope, &bind_msg(path), pid, &node);
+        for e in &effects {
+            match e {
+                Effect::Mount { mount, .. } => assert!(mounts.insert(*mount)),
+                Effect::Unmount(mount) => assert!(mounts.remove(mount)),
+                Effect::Close(h) => assert_eq!(*h, node[0], "{effects:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        (status, mounts.len())
+    };
+    // Y fills its cap.
+    let mut n = 0;
+    while bind(&mut f, &format!("/svc/x/y{n}"), y).0 == OK {
+        n += 1;
+    }
+    assert_eq!(n, SCOPE_HANDLES_PER_PID);
+    let mut fresh = 0;
+    for _ in 0..200 {
+        let mut bound = Vec::new();
+        let mut held;
+        loop {
+            let path = format!("/svc/x/p{fresh}");
+            let (status, count) = bind(&mut f, &path, x);
+            held = count;
+            if status != OK {
+                break;
+            }
+            fresh += 1;
+            bound.push(path);
+        }
+        for path in &bound {
+            let (status, count) = bind(&mut f, path, y);
+            assert_eq!(status, no_memory());
+            held = count;
+        }
+        // Paid: the plain and scope connections, and every mount but `/boot`.
+        let usage = f.st.usage();
+        let paid = usage.client_handles + usage.admin_handles + usage.scope_handles;
+        assert_eq!(paid, 2 + held);
+        assert_eq!(f.st.namespace().mount_count(), held + 1);
+        if bound.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(fresh, SCOPE_HANDLES_PER_PID, "X's own cap");
+    // X, at its cap, may still rebind its own mount in place: one handle for another.
+    let (status, _) = bind(&mut f, "/svc/x/p0", x);
+    assert_eq!(status, OK);
+}
+
+#[test]
+fn one_client_pid_is_capped_at_its_share_of_the_bytes() {
+    let mut f = fixture();
+    let plain = f.plain;
+    let p = deep("a", 400);
+    let mut views = 0;
+    loop {
+        let (status, view) = derive(&mut f, plain, CLIENT, &[], &[&p]);
+        if view.is_none() {
+            assert_eq!(status, no_memory());
+            break;
+        }
+        views += 1;
+        assert!(
+            views < CONNECTIONS_PER_PID,
+            "refused by its byte share, not its view cap"
+        );
+    }
+    let usage = f.st.usage();
+    assert!(usage.client_bytes <= CLIENT_NODE_BYTES_PER_PID);
+    assert!(usage.client_bytes + VIEW_SIZE_MAX > CLIENT_NODE_BYTES_PER_PID);
+    // Another pid still derives.
+    let (status, _) = derive(&mut f, plain, CLIENT + 1, &[], &[&p]);
     assert_eq!(status, OK);
 }

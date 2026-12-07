@@ -45,9 +45,10 @@ use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{BAD_MESSAGE, OK, Status, UNSUPPORTED, from_error, kind, path};
 
 use crate::{
-    ADMIN_HANDLES, ADMIN_NODE_BYTES, Account, CLIENT_HANDLES, CLIENT_HANDLES_PER_PID,
-    CLIENT_NODE_BYTES, CONNECTIONS_PER_PID, ConnId, MountId, Namespace, NodeId, PerPid, Resolved,
-    SCOPE_HANDLES, SCOPE_HANDLES_PER_PID, SCOPE_NODE_BYTES, ViewId, within,
+    ADMIN_HANDLES, ADMIN_NODE_BYTES, Account, Budget, CLIENT_HANDLES, CLIENT_HANDLES_PER_PID,
+    CLIENT_NODE_BYTES, CLIENT_NODE_BYTES_PER_PID, CONNECTIONS_PER_PID, ConnId, MountId, Namespace,
+    NodeId, PerPid, Resolved, SCOPE_HANDLES, SCOPE_HANDLES_PER_PID, SCOPE_NODE_BYTES, ViewId,
+    within,
 };
 
 const PAGE: usize = 4096;
@@ -125,14 +126,25 @@ enum Pool {
     Client,
 }
 
-impl Pool {
-    /// The account the nodes its requests make count for, and that account's limit.
-    fn account(self) -> (Account, usize) {
-        match self {
-            Pool::Own => (Account::OWN, usize::MAX),
-            Pool::Admin => (Account::ADMIN, ADMIN_NODE_BYTES),
-            Pool::Scope => (Account::SCOPE, SCOPE_NODE_BYTES),
-            Pool::Client => (Account::CLIENT, CLIENT_NODE_BYTES),
+impl Payer {
+    /// What the nodes and views its requests make may take: its pool's account and limit,
+    /// and, for a client, at most [`CLIENT_NODE_BYTES_PER_PID`] of it for its pid.
+    fn budget(self) -> Budget {
+        let (account, limit, per_pid) = match self.pool {
+            Pool::Own => return Budget::unlimited(Account::OWN),
+            Pool::Admin => (Account::ADMIN, ADMIN_NODE_BYTES, ADMIN_NODE_BYTES),
+            Pool::Scope => (Account::SCOPE, SCOPE_NODE_BYTES, SCOPE_NODE_BYTES),
+            Pool::Client => (
+                Account::CLIENT,
+                CLIENT_NODE_BYTES,
+                CLIENT_NODE_BYTES_PER_PID,
+            ),
+        };
+        Budget {
+            account,
+            pid: self.pid,
+            limit,
+            per_pid,
         }
     }
 }
@@ -501,7 +513,34 @@ impl State {
                 out.status(conn, &header, UNSUPPORTED);
             }
         }
+        self.check();
         out.0
+    }
+
+    /// The handle invariant (review fix round 3): every mount the tree holds is paid for in
+    /// `mounts` but init's first `/boot`, so mount handles held = mounts paid + at most 1.
+    /// Host test builds also recount every pool from the connections and mounts.
+    fn check(&self) {
+        debug_assert!(
+            self.ns.mount_count() <= self.mounts.len() + 1,
+            "an unpaid mount besides /boot"
+        );
+        #[cfg(test)]
+        {
+            let mut usage = Usage::default();
+            let payers = self.conns.values().map(|c| c.payer);
+            for payer in payers.chain(self.mounts.values().copied()) {
+                match payer.pool {
+                    Pool::Own => assert_eq!(payer, OWN),
+                    Pool::Admin => usage.admin_handles += 1,
+                    Pool::Scope => usage.scope_handles += 1,
+                    Pool::Client => usage.client_handles += 1,
+                }
+            }
+            assert_eq!(usage, self.usage, "the pools miscount");
+            assert!(self.mounts.values().all(|p| p.pool != Pool::Own));
+            assert!(self.mounts.keys().all(|&m| self.ns.is_mounted(m)));
+        }
     }
 
     /// Whether `c`'s node is its view's root.
@@ -684,10 +723,9 @@ impl State {
             .copied()
             .zip(mounts.iter().copied())
             .collect();
-        let (account, limit) = payer.pool.account();
         let view = match self
             .ns
-            .derive_for(c.view, &request.keep, &add, account, limit)
+            .derive_for(c.view, &request.keep, &add, payer.budget())
         {
             Ok(view) => view,
             Err(e) => {
@@ -753,38 +791,42 @@ impl State {
             return out.status(conn, header, from_error(Error::AccessDenied));
         };
         let payer = self.payer(c, stamp, stamp);
-        // A bind over a live mount replaces its channel (if it is allowed to): one handle for
-        // another, so it needs no room.
-        let replaces = matches!(
-            self.ns.resolve(c.view, request.path),
-            Ok(Resolved::Mount { rest, .. }) if rest.is_empty()
-        );
-        if !replaces && !self.take(payer, 1) {
+        // A bind over a live mount replaces its channel (if it is allowed to). Every mount but
+        // init's first `/boot` is paid for (review fix round 3): the new one is paid by this
+        // request's payer, who must have room, unless the old one was the same payer's, whose
+        // charge then passes to the new one. Refused, the old mount is untouched.
+        let replaced = match self.ns.resolve(c.view, request.path) {
+            Ok(Resolved::Mount { mount, rest }) if rest.is_empty() => Some(mount),
+            _ => None,
+        };
+        let same_payer = replaced.is_some_and(|old| self.mounts.get(&old) == Some(&payer));
+        if !same_payer && !self.take(payer, 1) {
             out.close(handles);
             return out.status(conn, header, no_memory());
         }
         let mount = self.mount_id();
-        let (account, limit) = payer.pool.account();
         match self
             .ns
-            .bind_for(c.view, scope, conn, request.path, mount, account, limit)
+            .bind_for(c.view, scope, conn, request.path, mount, payer.budget())
         {
             Ok(old) => {
-                let unmount = old.map(|old| self.unmount(old));
-                // A replacement takes the room its old mount just gave back. (`/boot`'s first
-                // mount cost nothing; if the pool is full, neither does its replacement.)
-                let payer = if replaces && !self.take(payer, 1) {
-                    OWN
-                } else {
-                    payer
-                };
+                debug_assert!(!same_payer || old == replaced, "resolve and bind disagree");
+                let unmount = old.map(|old| {
+                    if same_payer {
+                        // Its charge is the new mount's now.
+                        self.mounts.remove(&old);
+                        Effect::Unmount(old)
+                    } else {
+                        self.unmount(old)
+                    }
+                });
                 self.mounts.insert(mount, payer);
                 out.0.push(Effect::Mount { mount, node });
                 out.0.extend(unmount);
                 out.status(conn, header, OK);
             }
             Err(e) => {
-                if !replaces {
+                if !same_payer {
                     self.give_back(payer, 1);
                 }
                 out.close(handles);
@@ -897,6 +939,7 @@ impl State {
                 out.push(Effect::FreeDeposit(deposit));
             }
         }
+        self.check();
         out
     }
 
@@ -908,6 +951,8 @@ impl State {
             return Vec::new();
         }
         self.ns.mount_dead(mount);
-        vec![self.unmount(mount)]
+        let out = vec![self.unmount(mount)];
+        self.check();
+        out
     }
 }
