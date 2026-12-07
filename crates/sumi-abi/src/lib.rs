@@ -107,7 +107,8 @@ pub const SYS_WAIT_ONE: u64 = 9;
 pub const SYS_VMO_CREATE: u64 = 14;
 /// `vmo_write(h, offset, ptr, len)`: copies `len` bytes from `ptr` into the memory object `h`
 /// at `offset`; `h` needs [`rights::WRITE`]. Returns 0. Errors: for `h` `BadHandle`,
-/// `WrongType` or `AccessDenied`; `Invalid` if `offset + len` passes the object's size;
+/// `WrongType` or `AccessDenied`; `Invalid` if `offset + len` passes the object's size, or
+/// while the object is mapped executable anywhere (W^X across mappings: see [`SYS_VMO_MAP`]);
 /// `Fault` if the bytes are not readable user memory. That is checked before anything is
 /// written, but if another thread unmaps them during the call, the copy stops there with
 /// `Fault` and the object keeps what was written before it. Likewise if the caller's process is
@@ -129,6 +130,9 @@ pub const SYS_VMO_READ: u64 = 16;
 /// [`rights::MAP`], plus [`rights::WRITE`] for `MAP_WRITE` and [`rights::EXECUTE`] for
 /// `MAP_EXEC`; `Invalid` if `addr` is not a multiple of 4096; `Fault` if the range does not lie
 /// below the top of user space; `Invalid` if any page of the range is already mapped;
+/// `Invalid` for `MAP_EXEC` while the object is mapped writable anywhere (in any process) or
+/// a [`SYS_VMO_WRITE`] to it is under way, and for `MAP_WRITE` while it is mapped executable
+/// anywhere (W^X across mappings: no object is ever writable and executable at once);
 /// `NoMemory` if the caller's job has no room.
 pub const SYS_VMO_MAP: u64 = 17;
 /// `vmo_unmap(addr)`: removes the whole memory-object mapping that starts at `addr` from the
@@ -159,7 +163,8 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// or `AccessDenied` (spawning as another identity needs the identity authority with
 /// [`rights::SPAWN_AS`]); `Invalid` if `identity.ngroups` passes [`MAX_GROUPS`]; `Fault` if
 /// the handle list, the names or the name are not readable, or `out_process` is not
-/// writable; `Invalid` if the name is not UTF-8 or the names do not match the handles; for a
+/// writable; `Invalid` if the name is not UTF-8, the names do not match the handles, or two
+/// handles have the same name (checked before any handle moves); for a
 /// listed handle `BadHandle`, `AccessDenied` (no
 /// [`rights::TRANSFER`]) or `Invalid` (listed twice); then, as they are met, `NoMemory` if the
 /// caller's job has no room for a copy of the image, `NoMemory` if the job has no room for
@@ -206,9 +211,10 @@ pub const SYS_JOB_LIST: u64 = 23;
 /// `job_kill(h)`: kills every process in the job `h` and every job below it, as
 /// [`SYS_PROCESS_KILL`] does, and marks those jobs killed for good: from then on, spawning into
 /// them or creating a job below them fails with `Invalid`. A spawn racing the kill either fails
-/// so or its process is killed, before it ever runs if it had not started. Killing the root
-/// job ends every process, init included. `h` needs [`rights::MANAGE`]. Returns 0. Errors: for
-/// `h` `BadHandle`, `WrongType` or `AccessDenied`.
+/// so or its process is killed, before it ever runs if it had not started. `h` needs
+/// [`rights::MANAGE`]. Returns 0. Errors: for `h` `BadHandle`, `WrongType` or
+/// `AccessDenied`; `AccessDenied` if `h` is the root job, whoever holds it (killing every
+/// process, init included, has no legitimate use).
 pub const SYS_JOB_KILL: u64 = 24;
 /// `job_open_process(h, pid)`: returns a handle to the live process `pid` in the job `h` or a
 /// job below it, with [`OPENED_PROCESS_RIGHTS`]: never [`rights::INSPECT`], whoever asks
@@ -430,6 +436,15 @@ pub const SYS_QUOTA_USED: u64 = 57;
 /// remaining pages, the quota's job's limits or the machine are short, or the caller's handle
 /// table has no room.
 pub const SYS_VMO_CREATE_CHARGED: u64 = 58;
+/// `job_usage(job, out: *mut JobLimits)`: writes the current usage of the job `job` and every
+/// job below it, as the kernel counts it, to `out`, as an image of [`JobLimits`]: kernel
+/// bytes, frames, processes and threads. `max_priority` is a ceiling, not a usage, and reads
+/// 0. `job` needs [`rights::MANAGE`]. Returns 0. A supervisor uses it to check that a child's
+/// job is empty once the child has ended.
+///
+/// Errors: for `job` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not
+/// writable user memory.
+pub const SYS_JOB_USAGE: u64 = 59;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -722,6 +737,23 @@ impl JobLimits {
         threads: u64::MAX,
         max_priority: u64::MAX,
     };
+
+    /// The image of the value (ruling R12): its five words in order, as `job_usage` writes
+    /// it. It has no padding.
+    pub fn to_bytes(&self) -> [u8; size_of::<JobLimits>()] {
+        let mut out = [0u8; size_of::<JobLimits>()];
+        let words = [
+            self.kernel_bytes,
+            self.frames,
+            self.processes,
+            self.threads,
+            self.max_priority,
+        ];
+        for (chunk, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+            *chunk = word.to_ne_bytes();
+        }
+        out
+    }
 
     /// The value whose image is `bytes` (see [`SpawnArgs::from_bytes`]); it has no padding.
     pub fn from_bytes(bytes: &[u8; size_of::<JobLimits>()]) -> JobLimits {
@@ -1030,8 +1062,13 @@ mod tests {
             (42, 43, 44)
         );
         assert_eq!(
-            (SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_VMO_CREATE_CHARGED),
-            (56, 57, 58)
+            (
+                SYS_QUOTA_CREATE,
+                SYS_QUOTA_USED,
+                SYS_VMO_CREATE_CHARGED,
+                SYS_JOB_USAGE
+            ),
+            (56, 57, 58, 59)
         );
         assert_eq!(
             QUOTA_RIGHTS,
@@ -1266,6 +1303,10 @@ mod tests {
         // SAFETY: `JobLimits` is five `u64`s, without padding.
         let bytes: [u8; 40] = unsafe { core::mem::transmute(limits) };
         assert_eq!(JobLimits::from_bytes(&bytes), limits);
+        // `to_bytes` writes the same image, which reads back as the value (ruling R12).
+        assert_eq!(limits.to_bytes(), bytes);
+        assert_eq!(JobLimits::from_bytes(&limits.to_bytes()), limits);
+        assert_eq!(JobLimits::default().to_bytes(), [0; 40]);
     }
 
     #[test]

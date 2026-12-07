@@ -169,6 +169,12 @@ pub static TEST_TIMER_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TIMER_RU
 #[cfg(feature = "ktest")]
 pub static TEST_QUOTA_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_QUOTA_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): one side of the W^X-across-mappings test, stepped by the
+/// test through `ctl`: the `writer`, which maps the object writable, or the `executor`, which
+/// is given `EXECUTE` and maps it executable once it may.
+#[cfg(feature = "ktest")]
+pub static TEST_WX_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_WX_RULES_ELF"));
+
 /// What init is started with (ruling R4): its bootstrap handles, and their names (each
 /// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority`, `echo_elf` and
 /// `cores_elf` (memory objects holding [`ECHO_ELF`] and [`CORES_ELF`], charged to the root
@@ -201,6 +207,27 @@ pub fn init_bootstrap() -> (Vec<(Object, u32)>, Vec<u8>) {
     (handles, names)
 }
 
+/// Hooks for kernel tests into what no system call allows (ktest builds only).
+#[cfg(feature = "ktest")]
+pub mod test_hooks {
+    use sumi_abi::{Error, Handle, rights};
+
+    use crate::object::Object;
+    use crate::user::process::Process;
+
+    /// Adds `EXECUTE` to the memory-object handle `handle` of `process`, which nothing in this
+    /// phase hands out (spec §8.3): so the tests can reach W^X across mappings. `BadHandle` if
+    /// `handle` names nothing there, `WrongType` if it names no memory object.
+    pub fn grant_execute(process: &Process, handle: Handle) -> Result<(), Error> {
+        process
+            .handles
+            .lock()
+            .grant(handle, rights::EXECUTE, |object| {
+                matches!(object, Object::Memory(_))
+            })
+    }
+}
+
 /// The next process id; ids start at 1 and are never reused during a boot.
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 
@@ -211,7 +238,10 @@ pub fn next_pid() -> u64 {
 
 #[cfg(feature = "ktest")]
 mod tests {
-    use sumi_abi::{Error, SIG_READABLE, SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD, rights};
+    use sumi_abi::{
+        Error, Handle, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SYS_DEBUG_WRITE, SYS_EXIT,
+        SYS_YIELD, rights,
+    };
     use x86_64::structures::paging::PageTableFlags;
     use x86_64::{PhysAddr, VirtAddr};
 
@@ -222,11 +252,13 @@ mod tests {
     use crate::ktest::ktest;
     use crate::mm::pmm;
     use crate::mm::vmm::AddressSpace;
+    use crate::object::channel::{End, Message};
     use crate::object::handle::HandleTable;
     use crate::object::job::Job;
     use crate::object::memory::{self, MemoryObject};
+    use crate::object::wait::{self, Waitable};
     use crate::object::{Object, channel, debug_log_initial};
-    use crate::sched::ExitStatus::{Exited, Killed};
+    use crate::sched::ExitStatus::{self, Exited, Killed};
     use crate::user::identity::Identity;
     use crate::user::process::{Process, run_program, spawn_with_log};
     use crate::user::syscalls::SYS_TEST_IRQ_ENABLED;
@@ -739,6 +771,16 @@ mod tests {
         "   syscall",
         "   ud2",
         "sumi_user_read_memory_end:",
+        // Calls `job_kill` on Handle(2) and exits with its result.
+        "sumi_user_job_kill:",
+        "   mov eax, {job_kill}",
+        "   mov edi, 2",
+        "   syscall",
+        "   mov rdi, rax",
+        "   mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_job_kill_end:",
         ".popsection",
         flag = const FLAG,
         stack = const STACK_TOP - 0x1000,
@@ -748,6 +790,7 @@ mod tests {
         chan_write = const sumi_abi::SYS_CHANNEL_WRITE,
         chan_read = const sumi_abi::SYS_CHANNEL_READ,
         read_memory = const sumi_abi::SYS_PROCESS_READ_MEMORY,
+        job_kill = const sumi_abi::SYS_JOB_KILL,
         vmo_create = const sumi_abi::SYS_VMO_CREATE,
         vmo_map = const sumi_abi::SYS_VMO_MAP,
         vmo_unmap = const sumi_abi::SYS_VMO_UNMAP,
@@ -828,6 +871,8 @@ mod tests {
         static sumi_user_chan_read_end: u8;
         static sumi_user_read_memory: u8;
         static sumi_user_read_memory_end: u8;
+        static sumi_user_job_kill: u8;
+        static sumi_user_job_kill_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -1448,7 +1493,20 @@ mod tests {
         let job = child_job();
         let mut result = None;
         let log = crate::klog::capture(|| {
-            result = Some(run_program(&job, TEST_VMO_RULES_ELF, "vmo_rules"));
+            // Its own job, with MANAGE, for `job_usage`.
+            let (_, process) = process::spawn(
+                &job,
+                TEST_VMO_RULES_ELF,
+                "vmo_rules",
+                Identity::ROOT,
+                alloc::vec![
+                    (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                    (Object::Job(job.clone()), JOB_RIGHTS),
+                ],
+                b"debug_log\0job\0",
+            )
+            .expect("vmo_rules loads");
+            result = Some(process.wait_exit());
         });
         assert_eq!(
             result,
@@ -1531,6 +1589,168 @@ mod tests {
         assert!(u64::from_ne_bytes(count) > 0);
         assert_eq!(vmo.mappings(), 0);
         drop(vmo);
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    /// Waits at most 30 s for a message on `end`; its bytes, or `None` if none came (its peer
+    /// ended).
+    fn receive(end: &Arc<End>) -> Option<Vec<u8>> {
+        let readable = Waitable::Channel(end.clone());
+        let ready = wait::wait_one(
+            &readable,
+            SIG_READABLE | SIG_PEER_CLOSED,
+            wait::deadline_after(30_000_000_000),
+        );
+        drop(readable);
+        ready.ok().filter(|s| s & SIG_READABLE != 0)?;
+        let got = end.read(&mut HandleTable::new(&Job::root()), 64, 0).ok()?;
+        Some(got.bytes().to_vec())
+    }
+
+    /// Writes `bytes` to `end`.
+    fn send(end: &End, bytes: &[u8]) {
+        let mut m = Message::new(end, Identity::ROOT.stamp(0), bytes.len(), 0).expect("room");
+        m.bytes_mut().copy_from_slice(bytes);
+        end.write(m, &mut HandleTable::new(&Job::root()), &[])
+            .expect("the peer is open");
+    }
+
+    /// Waits at most 30 s for `process` to end; how it did.
+    fn ended(process: &Arc<Process>) -> Option<ExitStatus> {
+        let me = Waitable::Process(process.clone());
+        wait::wait_one(&me, SIG_EXITED, wait::deadline_after(30_000_000_000)).ok()?;
+        process.status()
+    }
+
+    ktest!(wx_across_mappings, {
+        // One object, two processes: the writer maps it writable; the executor is given
+        // EXECUTE through the test hook (nothing else hands it out) and tries to map it
+        // executable. Both are stepped through a channel each (see `wx_rules`).
+        let job = child_job();
+        let vmo = MemoryObject::create(&job, 4096).expect("room for a memory object");
+        let start = |role: &str, rights| {
+            let (ours, theirs) = channel::create(&job).expect("room for a channel");
+            let mut names = b"debug_log\0ctl\0".to_vec();
+            names.extend_from_slice(role.as_bytes());
+            names.push(0);
+            let handles = alloc::vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::Channel(theirs), channel::END_RIGHTS),
+                (Object::Memory(vmo.clone()), rights),
+            ];
+            let (_, process) = process::spawn(
+                &job,
+                TEST_WX_RULES_ELF,
+                role,
+                Identity::ROOT,
+                handles,
+                &names,
+            )
+            .expect("wx_rules loads");
+            (process, ours)
+        };
+        let (writer, writer_ctl) = start("writer", memory::VMO_RIGHTS);
+        let (executor, executor_ctl) = start("executor", rights::READ | rights::MAP);
+        let said = |end: &Arc<End>, expected: &[u8]| {
+            let got = receive(end);
+            assert_eq!(
+                got.as_deref(),
+                Some(expected),
+                "writer {:?}, executor {:?} (the number of the first check that failed)",
+                writer.status(),
+                executor.status()
+            );
+        };
+        said(&writer_ctl, b"mapped");
+        let report = receive(&executor_ctl).expect("the executor reports its handle");
+        assert_eq!((report.len(), &report[..6]), (10, &b"handle"[..]));
+        let h = Handle(u32::from_le_bytes(report[6..].try_into().unwrap()));
+        assert_eq!(test_hooks::grant_execute(&executor, h), Ok(()));
+        // The hook adds EXECUTE to memory objects only, and to handles that exist.
+        assert_eq!(
+            test_hooks::grant_execute(&executor, Handle(0x7ff)),
+            Err(Error::BadHandle)
+        );
+        // Mapped writable in the writer's space: not executable in the executor's.
+        send(&executor_ctl, b"refuse");
+        said(&executor_ctl, b"refused");
+        // Once the writer has unmapped it, it may be executable.
+        send(&writer_ctl, b"unmap");
+        said(&writer_ctl, b"unmapped");
+        send(&executor_ctl, b"accept");
+        said(&executor_ctl, b"mapped");
+        // Mapped executable: neither the writer's `MAP_WRITE` nor its `vmo_write` (the writer
+        // checks both), nor a write from the kernel.
+        send(&writer_ctl, b"check");
+        assert_eq!(
+            ended(&writer),
+            Some(Exited(0)),
+            "the writer's first failed check"
+        );
+        assert_eq!(vmo.write(0, b"k"), Err(Error::Invalid));
+        send(&executor_ctl, b"end");
+        assert_eq!(
+            ended(&executor),
+            Some(Exited(0)),
+            "the executor's first failed check"
+        );
+        // Every mapping is gone with its process: writable again.
+        assert_eq!(vmo.mappings(), 0);
+        assert_eq!(vmo.write(0, b"k"), Ok(()));
+        drop((writer, executor, writer_ctl, executor_ctl, vmo));
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(root_job_kill_denied, {
+        // A process of a job of its own that runs throughout, and every process of the tree
+        // now: none is killed.
+        let job = child_job();
+        let (_, spinner) = process::spawn(
+            &job,
+            TEST_SPIN_ELF,
+            "spin",
+            Identity::ROOT,
+            alloc::vec![],
+            b"",
+        )
+        .expect("spin loads");
+        let mut pids = Vec::new();
+        Job::root().for_each_pid(|pid| pids.push(pid));
+        let live: Vec<Arc<Process>> = pids
+            .iter()
+            .filter_map(|&pid| Job::root().find_process(pid))
+            .collect();
+        assert!(live.iter().any(|p| Arc::ptr_eq(p, &spinner)));
+        // A ring-3 program given the root job, with every right a job handle has.
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_job_kill,
+            &raw const sumi_user_job_kill_end,
+        );
+        let [log] = debug_log_initial();
+        let (id, _, _) = spawn_code_in(
+            &job,
+            code,
+            &[],
+            Identity::ROOT,
+            [log, (Object::Job(Job::root()), JOB_RIGHTS)],
+        );
+        assert_eq!(sched::join(id), Exited(Error::AccessDenied as i64));
+        assert!(!Job::root().is_killed() && !job.is_killed());
+        for process in &live {
+            assert_ne!(
+                process.status(),
+                Some(Killed {
+                    vector: sumi_abi::KILL_BY_MANAGE
+                }),
+                "process {} was killed",
+                process.pid
+            );
+        }
+        assert_eq!(spinner.status(), None, "the spinner still runs");
+        spinner.kill();
+        spinner.wait_exit();
+        drop((live, spinner));
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 

@@ -74,6 +74,10 @@ pub enum MapError {
     NotUserAddress,
     /// The virtual or the physical address is not 4 KiB aligned.
     Unaligned,
+    /// The memory object would be writable and executable at once: it is mapped executable
+    /// somewhere and this mapping would be writable, or the reverse (W^X across mappings; see
+    /// `memory`).
+    WriteExecute,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +126,8 @@ struct Active {
 const ACTIVE_BYTES: u64 = (size_of::<AtomicU64>() + 2 * size_of::<usize>()) as u64;
 
 /// What a memory-object mapping allows besides reading. Never writing and executing both
-/// (W^X).
+/// (W^X), nor, across mappings, one object writable in one and executable in another (see
+/// `memory`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Read,
@@ -521,9 +526,11 @@ impl AddressSpace {
     ///
     /// Fails with `Unaligned` if `start` is not page aligned, `NotUserAddress` if the range
     /// does not end at or below `USER_TOP`, `AlreadyMapped` if any page of it is mapped
-    /// already (by a memory object or by the address space itself), `OutOfMemory` if the job
-    /// has no room for the mapping's record, and `OutOfFrames` if it has none for a page
-    /// table. On error nothing is mapped, the record is gone and its charge released; page
+    /// already (by a memory object or by the address space itself), `WriteExecute` if the
+    /// object would be writable and executable at once (it counts the mapping from here on,
+    /// see [`MemoryObject::mapped`]), `OutOfMemory` if the job has no room for the mapping's
+    /// record, and `OutOfFrames` if it has none for a page table. On error nothing is mapped,
+    /// the record is gone (and the object no longer counts it) and its charge released; page
     /// tables created on the way stay with the address space (as for `map_new`). The pages
     /// mapped before the error are shot down on every core that has the address space loaded,
     /// as any unmap is, so it is called with interrupts on (under the address-space lock, which
@@ -550,6 +557,10 @@ impl AddressSpace {
         if (0..object.frames().len()).any(|i| self.translate(page(i)).is_some()) {
             return Err(MapError::AlreadyMapped);
         }
+        // Counted before any page is mapped: from here on no other space can map the object
+        // so that it is writable and executable at once. On error it is dropped (with `entry`
+        // once that holds it) after the pages are out again.
+        let mapped = object.mapped(access).map_err(|_| MapError::WriteExecute)?;
         let charge = Job::charge(frames.job(), ChargeKind::KernelBytes, MAPPING_BYTES)
             .map_err(|_| MapError::OutOfMemory)?;
         // The list entry is allocated here, after its charge; it joins `mappings` once every
@@ -557,7 +568,7 @@ impl AddressSpace {
         let mut entry = LinkedList::new();
         entry.push_back(Mapping {
             start,
-            object: object.mapped(),
+            object: mapped,
             _charge: charge,
         });
         let flags = PageTableFlags::PRESENT
@@ -587,9 +598,10 @@ impl AddressSpace {
     /// Removes the memory-object mapping that starts at `start`: takes its pages out of the
     /// page tables, shoots them down on every core that has this address space loaded
     /// (`tlb::shootdown`, which waits until each has), then drops its record and returns the
-    /// object, whose frames are untouched. So the object can die only once no core still
-    /// translates to its frames. `NotMapped` if no mapping starts at `start` (pages the address
-    /// space owns are never unmapped this way).
+    /// object, whose frames are untouched. So the object can die, and stop counting the
+    /// mapping as writable or executable (see `memory`), only once no core still translates
+    /// to its frames. `NotMapped` if no mapping starts at `start` (pages the address space
+    /// owns are never unmapped this way).
     ///
     /// Waits for the shootdown with interrupts on: called under the address-space lock, which
     /// is never taken with interrupts off (see `tlb`'s docs).
@@ -787,7 +799,7 @@ mod tests {
     use crate::ktest::ktest;
     use crate::mm::pmm;
     use crate::object::memory::MemoryObject;
-    use sumi_abi::JobLimits;
+    use sumi_abi::{Error, JobLimits};
 
     ktest!(map_translate_unmap, {
         let va = VirtAddr::new(0xFFFF_C000_0000_0000);
@@ -957,9 +969,15 @@ mod tests {
             let (pa, f) = b.translate(at_b + off).expect("mapped");
             assert_eq!((pa, f & mask), (frame, user | PageTableFlags::NO_EXECUTE));
         }
+        // Executable elsewhere while `a` maps it writable: refused (W^X across mappings), and
+        // nothing is left of the attempt.
         let mut c = AddressSpace::new_user(&mapper).expect("a PML4 frame");
-        c.map_object(at_a, &vmo, Access::ReadExecute).unwrap();
-        assert_eq!(c.translate(at_a).map(|(_, f)| f & mask), Some(user));
+        assert_eq!(
+            c.map_object(at_a, &vmo, Access::ReadExecute),
+            Err(MapError::WriteExecute)
+        );
+        assert_eq!(c.translate(at_a), None);
+        assert_eq!(vmo.mappings(), 2);
         drop(c);
         // The object pays for its frames; each mapping space pays for its tables and its
         // records.
@@ -1014,6 +1032,77 @@ mod tests {
         drop(vmo);
         assert_eq!(owner.usage(), JobLimits::default());
         assert_eq!(pmm::free_frames(), free);
+    });
+
+    ktest!(object_wx_across_spaces, {
+        let owner = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let vmo = MemoryObject::create(&owner, 0x2000).expect("room");
+        let mut a = AddressSpace::new_user(&owner).expect("a PML4 frame");
+        let mut b = AddressSpace::new_user(&owner).expect("a PML4 frame");
+        let at = VirtAddr::new(0x1000_0000);
+        // Writable in `a`: not executable in `b`; readable is fine.
+        a.map_object(at, &vmo, Access::ReadWrite).unwrap();
+        assert_eq!(
+            b.map_object(at, &vmo, Access::ReadExecute),
+            Err(MapError::WriteExecute)
+        );
+        assert_eq!(b.translate(at), None);
+        b.map_object(at, &vmo, Access::Read).unwrap();
+        b.unmap_object(at).unwrap();
+        // Once `a` has unmapped it, `b` maps it executable, with the flags for that.
+        a.unmap_object(at).unwrap();
+        b.map_object(at, &vmo, Access::ReadExecute).unwrap();
+        let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let mask = user | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        assert_eq!(b.translate(at).map(|(_, f)| f & mask), Some(user));
+        // Now neither a writable mapping anywhere nor a write from the kernel side.
+        assert_eq!(
+            a.map_object(at, &vmo, Access::ReadWrite),
+            Err(MapError::WriteExecute)
+        );
+        assert_eq!(a.translate(at), None);
+        assert_eq!(vmo.write(0, b"x"), Err(Error::Invalid));
+        assert!(vmo.writer().is_err());
+        // Executable twice is fine; the object stays executable until the last such
+        // mapping goes, with its space.
+        a.map_object(at, &vmo, Access::ReadExecute).unwrap();
+        b.unmap_object(at).unwrap();
+        assert_eq!(vmo.write(0, b"x"), Err(Error::Invalid));
+        drop(a);
+        assert_eq!(vmo.mappings(), 0);
+        assert_eq!(vmo.write(0, b"x"), Ok(()));
+        // A write under way counts as writable: no executable mapping meanwhile.
+        let writer = vmo.writer().expect("not executable");
+        assert_eq!(
+            b.map_object(at, &vmo, Access::ReadExecute),
+            Err(MapError::WriteExecute)
+        );
+        writer.write(1, b"y").unwrap();
+        drop(writer);
+        // A writable mapping that failed (no room for its second page's table) counts for
+        // nothing afterwards.
+        let tight = Job::new_child(
+            &Job::root(),
+            JobLimits {
+                frames: 4,
+                ..JobLimits::UNLIMITED
+            },
+        )
+        .unwrap();
+        let mut c = AddressSpace::new_user(&tight).expect("a PML4 frame");
+        assert_eq!(
+            c.map_object(VirtAddr::new(0x1F_F000), &vmo, Access::ReadWrite),
+            Err(MapError::OutOfFrames)
+        );
+        b.map_object(at, &vmo, Access::ReadExecute).unwrap();
+        drop((b, c));
+        assert_eq!(vmo.mappings(), 0);
+        let mut got = [0u8; 2];
+        vmo.read(0, &mut got).unwrap();
+        assert_eq!(&got, b"xy");
+        drop(vmo);
+        assert_eq!(owner.usage(), JobLimits::default());
+        assert_eq!(tight.usage(), JobLimits::default());
     });
 
     ktest!(object_dies_with_its_last_mapping, {

@@ -1,5 +1,6 @@
-//! Exercises memory objects through the system calls. Exits with 0 if every rule held,
-//! otherwise with the number of the first check that failed.
+//! Exercises memory objects through the system calls, and `job_usage` through them. Its
+//! bootstrap passes `debug_log` and `job`, its own job (with `MANAGE`). Exits with 0 if every
+//! rule held, otherwise with the number of the first check that failed.
 //!
 //! What a mapping must refuse by faulting (touching a page after `vmo_unmap`, writing through
 //! a read-only mapping) kills the process, so the kernel tests check those in programs of
@@ -9,7 +10,8 @@
 
 use sumi_rt::{
     Error, Handle, MAP_EXEC, MAP_WRITE, bootstrap, channel_create, handle_close, handle_duplicate,
-    rights, vmo_create, vmo_map, vmo_read, vmo_read_raw, vmo_unmap, vmo_write, vmo_write_raw,
+    job_usage, job_usage_raw, rights, vmo_create, vmo_map, vmo_read, vmo_read_raw, vmo_unmap,
+    vmo_write, vmo_write_raw,
 };
 
 macro_rules! check {
@@ -44,7 +46,8 @@ fn poke(addr: u64, value: u8) {
 
 #[unsafe(no_mangle)]
 fn main() -> i64 {
-    let Some(log) = bootstrap().take("debug_log") else {
+    let mut boot = bootstrap();
+    let (Some(log), Some(job)) = (boot.take("debug_log"), boot.take("job")) else {
         return 100;
     };
     // Sizes: 0 and an overflowing round-up are invalid; more than the job allows is NoMemory.
@@ -187,5 +190,30 @@ fn main() -> i64 {
     check!(76, peek(A - 0x1000) == 7);
     check!(77, vmo_unmap(A) == Ok(()));
     check!(78, peek(B + 2) == b'!');
+
+    // job_usage: a two-page object made in this job shows in its usage as two frames, and
+    // goes again once closed. Nothing else here takes frames meanwhile (the stack is mapped
+    // whole at the start, and handle tables are kernel heap).
+    let Ok(before) = job_usage(job) else {
+        return 80;
+    };
+    check!(81, before.processes == 1 && before.max_priority == 0);
+    let Ok(two) = vmo_create(2 * 4096) else {
+        return 82;
+    };
+    check!(
+        83,
+        job_usage(job).map(|u| u.frames) == Ok(before.frames + 2)
+    );
+    check!(84, handle_close(two) == Ok(()));
+    check!(85, job_usage(job).map(|u| u.frames) == Ok(before.frames));
+    // It needs MANAGE, a job, and writable memory for the result.
+    let Ok(no_manage) = handle_duplicate(job, rights::SPAWN | rights::DUPLICATE) else {
+        return 86;
+    };
+    check!(87, job_usage(no_manage) == Err(Error::AccessDenied));
+    check!(88, job_usage(log) == Err(Error::WrongType));
+    check!(89, job_usage_raw(job, KERNEL_PTR) == Error::Fault as i64);
+    check!(90, job_usage_raw(job, 0x40_0000) == Error::Fault as i64);
     0
 }

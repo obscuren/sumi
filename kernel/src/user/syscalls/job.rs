@@ -1,5 +1,5 @@
-//! Job system calls: `job_create`, `job_list`, `job_kill` and `job_open_process`, and the job
-//! lookup `spawn` uses.
+//! Job system calls: `job_create`, `job_list`, `job_kill`, `job_open_process` and
+//! `job_usage`, and the job lookup `spawn` uses.
 
 use alloc::sync::Arc;
 
@@ -80,8 +80,22 @@ fn list(
 }
 
 /// `job_kill(h)`: kills every process in the subtree of the job `h` (with `MANAGE`). Returns 0.
+/// `AccessDenied` for the root job, whoever holds it (spec §8.4).
 pub(super) fn job_kill(h: u64) -> Result<u64, Error> {
-    caller_job(h, rights::MANAGE)?.kill();
+    let job = caller_job(h, rights::MANAGE)?;
+    if job.is_root() {
+        return Err(Error::AccessDenied);
+    }
+    job.kill();
+    Ok(0)
+}
+
+/// `job_usage(h, out)`: writes the usage of the subtree of the job `h` (with `MANAGE`) to
+/// `out`, as the image of a [`JobLimits`] (`max_priority` 0: a ceiling is no usage). Returns 0;
+/// `Fault` if `out` is not writable.
+pub(super) fn job_usage(h: u64, out: u64) -> Result<u64, Error> {
+    let job = caller_job(h, rights::MANAGE)?;
+    copy_to_user(out, &job.usage().to_bytes())?;
     Ok(0)
 }
 

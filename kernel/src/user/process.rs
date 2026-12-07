@@ -604,20 +604,27 @@ fn kernel_stamp() -> Stamp {
     Identity::ROOT.stamp(0)
 }
 
-/// Whether `names` holds `n` names, each of at most `SPAWN_NAME_MAX` bytes and followed by a
-/// NUL byte (no bytes at all for no names).
+/// Whether `names` holds `n` distinct names, each of at most `SPAWN_NAME_MAX` bytes and
+/// followed by a NUL byte (no bytes at all for no names). Callers check `n` against
+/// `SPAWN_MAX_HANDLES` first.
 pub fn names_match(names: &[u8], n: usize) -> bool {
     let Some((&0, body)) = names.split_last() else {
         return n == 0 && names.is_empty();
     };
+    let names = || body.split(|&b| b == 0);
     let mut count = 0;
-    for name in body.split(|&b| b == 0) {
+    for name in names() {
         if name.len() > SPAWN_NAME_MAX {
             return false;
         }
         count += 1;
     }
+    // No name twice (spec §8.5): `Bootstrap::take` could never take the second handle. Only
+    // once there are `n` names, so the comparison is quadratic in at most `SPAWN_MAX_HANDLES`.
     count == n
+        && names()
+            .enumerate()
+            .all(|(i, name)| !names().take(i).any(|earlier| earlier == name))
 }
 
 /// A process made by [`prepare`], with everything charged (its first thread included), that
@@ -912,6 +919,17 @@ mod tests {
         assert_eq!(status, Exited(Error::AccessDenied as i64), "log:\n{log}");
         assert!(job.pids().is_empty());
         assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(names_match_counts_and_differ, {
+        assert!(names_match(b"", 0));
+        assert!(names_match(b"a\0bc\0\0", 3), "one empty name is a name");
+        assert!(!names_match(b"a\0b\0", 1) && !names_match(b"a\0b", 2));
+        // No name twice, wherever the two are.
+        assert!(!names_match(b"a\0a\0", 2));
+        assert!(!names_match(b"x\0a\0y\0a\0", 4));
+        assert!(!names_match(b"\0\0", 2));
+        assert!(names_match(b"a\0ab\0b\0", 3));
     });
 
     ktest!(spawn_moves_handles_atomically, {

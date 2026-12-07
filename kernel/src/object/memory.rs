@@ -9,18 +9,33 @@
 //! the object). Unmapping releases nothing of the object's. An object made against a quota
 //! (`vmo_create_charged`) is charged to the quota's job instead, and holds its pages of the
 //! quota until it is destroyed (see `quota`).
+//!
+//! # W^X across mappings
+//!
+//! No object is ever writable and executable at once, in one address space or across several
+//! (spec §8.3). Each object counts its mappings, its writable mappings (and writes under way,
+//! [`Writer`]) and its executable ones, under a lock of its own ([`Uses`]): a writable mapping
+//! or a write is refused while an executable mapping exists, and an executable mapping while
+//! a writable one or a write does. Checking and counting are one step under that lock, so two
+//! spaces mapping an object at the same time cannot both pass. A mapping leaves the counts only
+//! once its pages are out of every TLB (see [`MappedObject`]), so a stale writable translation
+//! never meets a new executable one.
+//!
+//! The lock is a leaf: nothing is taken under it. It is an `IrqSpinLock` because an address
+//! space can be dropped, its mappings with it, with interrupts off.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sumi_abi::{Error, rights};
 use x86_64::PhysAddr;
 
 use crate::boot;
 use crate::mm::pmm;
+use crate::mm::vmm::Access;
 use crate::object::job::{Charge, ChargeKind, Job};
 use crate::object::quota::{Quota, QuotaPages};
+use crate::sync::IrqSpinLock;
 
 const PAGE_SIZE: u64 = 4096;
 
@@ -35,12 +50,25 @@ const VMO_BYTES: u64 = (size_of::<MemoryObject>() + 2 * size_of::<usize>()) as u
 pub struct MemoryObject {
     /// One frame per page, in order; owned by the object and freed when it is dropped.
     frames: Vec<PhysAddr>,
-    /// How many address-space mappings hold the object.
-    mappings: AtomicUsize,
+    /// Its mappings and writes, for W^X across mappings (see the module docs).
+    uses: IrqSpinLock<Uses>,
     /// The frames (`Frames`) and the heap the object takes (`KernelBytes`).
     _charges: [Charge; 2],
     /// Its pages of the quota it was made against, if any; given back after the charges.
     _quota: Option<QuotaPages>,
+}
+
+/// What holds a memory object besides its handles, counted under its lock (see the module
+/// docs). Each count is bounded by kernel memory: a mapping has a charged record, and a
+/// write runs on a thread.
+#[derive(Default)]
+struct Uses {
+    /// The address-space mappings that hold the object.
+    mappings: usize,
+    /// Its writable mappings, and the writes under way ([`Writer`]).
+    writable: usize,
+    /// Its executable mappings.
+    executable: usize,
 }
 
 impl MemoryObject {
@@ -66,6 +94,12 @@ impl MemoryObject {
         // `Job::charge_live`).
         if job.is_killed() {
             return Err(Error::Invalid);
+        }
+        // More than the root job could ever hold fails at the charge anyway. Refused before the
+        // reservation, so the pages a quota holds for objects still being made stay bounded
+        // (`quota_used` reports them: see `syscalls::dispatch`).
+        if pages > Job::root().limits().frames {
+            return Err(Error::NoMemory);
         }
         let reserved = quota.reserve(pages)?;
         let frames_charge = Job::charge_live(job, ChargeKind::Frames, pages, Error::Invalid)?;
@@ -98,7 +132,7 @@ impl MemoryObject {
         }
         Ok(Arc::new(MemoryObject {
             frames,
-            mappings: AtomicUsize::new(0),
+            uses: IrqSpinLock::new(Uses::default()),
             _charges: charges,
             _quota: quota,
         }))
@@ -117,13 +151,41 @@ impl MemoryObject {
 
     /// How many mappings hold the object now.
     pub fn mappings(&self) -> usize {
-        self.mappings.load(Ordering::Acquire)
+        self.uses.lock().mappings
     }
 
-    /// Records a new mapping of the object (see [`MappedObject`]).
-    pub fn mapped(self: &Arc<Self>) -> MappedObject {
-        self.mappings.fetch_add(1, Ordering::AcqRel);
-        MappedObject(self.clone())
+    /// Records a new mapping of the object that allows `access` (see [`MappedObject`]), unless
+    /// it would make the object writable and executable at once (see the module docs):
+    /// `Invalid` for `ReadExecute` while the object has a writable mapping anywhere or a write
+    /// is under way, and for `ReadWrite` while it has an executable mapping anywhere. The
+    /// check and the count are one step under the object's lock.
+    pub fn mapped(self: &Arc<Self>, access: Access) -> Result<MappedObject, Error> {
+        let mut uses = self.uses.lock();
+        match access {
+            Access::Read => {}
+            Access::ReadWrite if uses.executable > 0 => return Err(Error::Invalid),
+            Access::ReadWrite => uses.writable += 1,
+            Access::ReadExecute if uses.writable > 0 => return Err(Error::Invalid),
+            Access::ReadExecute => uses.executable += 1,
+        }
+        uses.mappings += 1;
+        drop(uses);
+        Ok(MappedObject {
+            object: self.clone(),
+            access,
+        })
+    }
+
+    /// Starts writing to the object from the kernel side: `Invalid` while it has an
+    /// executable mapping anywhere. Until the returned [`Writer`] is dropped the object counts
+    /// as writable, so it cannot be mapped executable meanwhile (see the module docs).
+    pub fn writer(&self) -> Result<Writer<'_>, Error> {
+        let mut uses = self.uses.lock();
+        if uses.executable > 0 {
+            return Err(Error::Invalid);
+        }
+        uses.writable += 1;
+        Ok(Writer(self))
     }
 
     /// Checks that `offset..offset + len` lies inside the object: `Invalid` if not.
@@ -134,20 +196,11 @@ impl MemoryObject {
         }
     }
 
-    /// Copies `src` into the object at `offset`; `Invalid` if that passes its size.
-    ///
-    /// The pages may be mapped and in use by user threads meanwhile; they see the old bytes or
-    /// the new ones (possibly a mix, never a fault).
+    /// Copies `src` into the object at `offset`: `Invalid` if that passes its size, or while
+    /// the object has an executable mapping (see [`writer`](Self::writer)).
     pub fn write(&self, offset: u64, src: &[u8]) -> Result<(), Error> {
         self.check_range(offset, src.len() as u64)?;
-        self.for_each_piece(offset, src.len(), |at, range| {
-            // SAFETY: `at` points at `range.len()` bytes inside one of the object's frames
-            // (mapped by the HHDM); `src` is kernel memory, distinct from every frame. User
-            // threads may access the frame concurrently: those bytes are plain memory that no
-            // Rust reference covers.
-            unsafe { core::ptr::copy_nonoverlapping(src[range.clone()].as_ptr(), at, range.len()) }
-        });
-        Ok(())
+        self.writer()?.write(offset, src)
     }
 
     /// Copies from the object at `offset` into `dst`; `Invalid` if that passes its size.
@@ -219,26 +272,71 @@ fn hhdm(frame: PhysAddr) -> *mut u8 {
 impl Drop for MemoryObject {
     /// Frees the frames. No mapping is left: each one holds the object.
     fn drop(&mut self) {
-        debug_assert_eq!(self.mappings(), 0, "memory: dropped while mapped");
+        debug_assert_eq!(
+            self.uses.get_mut().mappings,
+            0,
+            "memory: dropped while mapped"
+        );
         for &frame in &self.frames {
             pmm::free_frame(frame);
         }
     }
 }
 
-/// A memory object held by one mapping: counted in [`MemoryObject::mappings`] while it lives.
-pub struct MappedObject(Arc<MemoryObject>);
+/// A memory object held by one mapping that allows `access`: counted in the object's uses
+/// while it lives ([`MemoryObject::mapped`]). The address space drops it only once the
+/// mapping's pages are out of its page tables and shot down on every core (or were never
+/// mapped), so the object stops counting as writable or executable only once nothing
+/// translates to it so.
+pub struct MappedObject {
+    object: Arc<MemoryObject>,
+    access: Access,
+}
 
 impl MappedObject {
     /// The object.
     pub fn object(&self) -> &Arc<MemoryObject> {
-        &self.0
+        &self.object
     }
 }
 
 impl Drop for MappedObject {
     fn drop(&mut self) {
-        self.0.mappings.fetch_sub(1, Ordering::AcqRel);
+        let mut uses = self.object.uses.lock();
+        uses.mappings -= 1;
+        match self.access {
+            Access::Read => {}
+            Access::ReadWrite => uses.writable -= 1,
+            Access::ReadExecute => uses.executable -= 1,
+        }
+    }
+}
+
+/// A write to a memory object under way: the object counts as writable while it lives, so it
+/// cannot be mapped executable meanwhile ([`MemoryObject::writer`]).
+pub struct Writer<'a>(&'a MemoryObject);
+
+impl Writer<'_> {
+    /// Copies `src` into the object at `offset`; `Invalid` if that passes its size.
+    ///
+    /// The pages may be mapped and in use by user threads meanwhile; they see the old bytes or
+    /// the new ones (possibly a mix, never a fault).
+    pub fn write(&self, offset: u64, src: &[u8]) -> Result<(), Error> {
+        self.0.check_range(offset, src.len() as u64)?;
+        self.0.for_each_piece(offset, src.len(), |at, range| {
+            // SAFETY: `at` points at `range.len()` bytes inside one of the object's frames
+            // (mapped by the HHDM); `src` is kernel memory, distinct from every frame. User
+            // threads may access the frame concurrently: those bytes are plain memory that no
+            // Rust reference covers.
+            unsafe { core::ptr::copy_nonoverlapping(src[range.clone()].as_ptr(), at, range.len()) }
+        });
+        Ok(())
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        self.0.uses.lock().writable -= 1;
     }
 }
 

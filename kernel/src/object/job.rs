@@ -48,15 +48,23 @@
 //! processes. No process starts in a killed subtree afterwards (ruling R22): a spawn registers
 //! its process in its job's list first ([`Job::add_process`], when the process is made) and
 //! checks [`Job::is_killed`] (the job and its ancestors) only at its commit; `kill` sets each
-//! flag under the job's list lock before walking that list. Both sides take the same locks, so
-//! either the check sees the flag and the spawn fails, or the process was in the list before
-//! the walk began, and the walk kills it (before it starts, if need be: see
-//! `Process::kill`). `job_create` does the same: the new job is listed first, then checked.
+//! job's flag while it holds that job's list lock, then walks that list. The flag is an atomic,
+//! so the check reads it without a lock; the store's place inside the lock is what pairs it
+//! with the spawn. Either the spawn's insertion into the list (under the same lock) came
+//! first, and the walk, which takes the lock after the store, finds the process and kills it
+//! (before it starts, if need be: see `Process::kill`); or the store came first, and the
+//! release of the lock after it happens before the insertion, so before the check, which then
+//! sees the flag and fails the spawn. `job_create` does the same: the new job is listed first,
+//! then checked.
+//!
+//! The root job cannot be killed by a system call (`job_kill` refuses it, spec §8.4); the
+//! kernel never kills it either.
 //!
 //! A killed job takes no new charges where a charge can come from outside it: a quota's
 //! memory objects (`quota`) and the messages queued in a channel it created (`channel`) are
 //! charged by [`Job::charge_live`], which refuses a killed job. Everything else is charged by
-//! its own processes, which the kill ends.
+//! its own processes, which the kill ends. A channel write checks for each message, so the
+//! check takes no lock: it reads each ancestor's flag.
 //!
 //! Walks down the subtree ([`Job::kill`], [`Job::for_each_pid`], [`Job::find_process`]) take a
 //! job's list a few entries at a time ([`BATCH`]) under its lock, and do their work after
@@ -68,7 +76,7 @@
 use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sumi_abi::{Error, JOB_DEPTH_MAX, JobLimits, PRIORITY_MAX};
 
@@ -125,6 +133,9 @@ pub struct Job {
     max_priority: u64,
     /// Usage of the whole subtree, indexed like `limits`.
     usage: [AtomicU64; KINDS],
+    /// Set by [`Job::kill`], while it holds `lists`' lock, and never cleared; read without a
+    /// lock (see "Killing" in the module docs).
+    killed: AtomicBool,
     lists: IrqSpinLock<Lists>,
     /// What this job costs its parent (`None` for the root).
     _cost: Option<Charge>,
@@ -140,8 +151,6 @@ impl fmt::Debug for Job {
 
 /// The processes and child jobs of a job; each entry is paid for by what it names.
 struct Lists {
-    /// Set by [`Job::kill`], never cleared.
-    killed: bool,
     /// The live processes in this job (not in its children), with their pids.
     processes: LinkedList<(u64, Weak<Process>)>,
     children: LinkedList<Weak<Job>>,
@@ -162,8 +171,8 @@ impl Job {
             ],
             max_priority: limits.max_priority,
             usage: [const { AtomicU64::new(0) }; KINDS],
+            killed: AtomicBool::new(false),
             lists: IrqSpinLock::new(Lists {
-                killed: false,
                 processes: LinkedList::new(),
                 children: LinkedList::new(),
             }),
@@ -219,12 +228,19 @@ impl Job {
         Ok(child)
     }
 
-    /// Whether this job or an ancestor has been killed ([`Job::kill`]). Takes each job's list
-    /// lock in turn, never two at once.
+    /// Whether this is the root job.
+    pub fn is_root(&self) -> bool {
+        self.parent.is_none()
+    }
+
+    /// Whether this job or an ancestor has been killed ([`Job::kill`]). Takes no lock (see
+    /// "Killing" in the module docs).
     pub fn is_killed(&self) -> bool {
         let mut level = Some(self);
         while let Some(job) = level {
-            if job.lists.lock().killed {
+            // SeqCst: pairs with the store in `kill` (see `charge_live`); a spawn's check is
+            // ordered by the list lock besides.
+            if job.killed.load(Ordering::SeqCst) {
                 return true;
             }
             level = job.parent.as_deref();
@@ -247,12 +263,20 @@ impl Job {
     /// `job` or an ancestor has been. Checked after charging, so a charge that succeeds was
     /// made before the kill marked the job (a kill marks it before anything else), and one
     /// made later is released again at once. `NoMemory` if it does not fit, killed or not.
+    /// Takes no lock.
     pub fn charge_live(
         job: &Arc<Job>,
         kind: ChargeKind,
         amount: u64,
         killed: Error,
     ) -> Result<Charge, Error> {
+        // Charge, then check, in this order. The flags are stored and loaded `SeqCst`, and
+        // the charge's counter updates are `AcqRel`, so the check cannot move above the
+        // charge. In the single order of `SeqCst` operations either a flag's store comes first
+        // and the check sees it (the charge is dropped, released, on the way out), or the
+        // check comes first, and the charge, sequenced before it, was made before the kill
+        // marked the job: like any charge made before a kill, it lasts until what it pays for
+        // goes. Checking first would let a charge land any time after the kill.
         let charge = Job::charge(job, kind, amount)?;
         if job.is_killed() {
             return Err(killed);
@@ -396,7 +420,12 @@ impl Job {
     /// docs).
     pub fn kill(self: &Arc<Self>) {
         self.for_each_job(&mut |job| {
-            job.lists.lock().killed = true;
+            {
+                let _lists = job.lists.lock();
+                // Under the list's lock, which is what pairs it with a spawn's check (see
+                // "Killing" in the module docs). SeqCst: see `charge_live`.
+                job.killed.store(true, Ordering::SeqCst);
+            }
             job.for_each_own_entry(&mut |_, process| {
                 if let Some(process) = process.upgrade() {
                     process.kill();

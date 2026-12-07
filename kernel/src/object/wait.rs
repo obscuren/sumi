@@ -921,13 +921,13 @@ impl ObserverList {
     /// allocates, blocks or fails, and takes only spinning locks.
     ///
     /// `current` gives the signals the object asserts now. It is called under the list's
-    /// lock, each time that is taken, before anything is posted, so a signal withdrawn between
-    /// the change and its notify (a read that emptied a channel's queue, a timer re-armed,
-    /// see `timer`'s "Firing from the tick") is not posted: an observation linked after the
-    /// withdrawal is linked under this lock after it, so a notify that finds it there finds
-    /// the signal gone too. `current` may take the object's own state lock (a channel's core,
-    /// a timer's state, an exit status), which comes after an observer list (see "Locks"),
-    /// and returns 0 if nothing is to be posted.
+    /// lock, each time that is taken and the list is not empty, before anything is posted, so
+    /// a signal withdrawn between the change and its notify (a read that emptied a channel's
+    /// queue, a timer re-armed, see `timer`'s "Firing from the tick") is not posted: an
+    /// observation linked after the withdrawal is linked under this lock after it, so a notify
+    /// that finds it there finds the signal gone too. `current` may take the object's own state
+    /// lock (a channel's core, a timer's state, an exit status), which comes after an observer
+    /// list (see "Locks"), and returns 0 if nothing is to be posted.
     fn notify(&self, current: impl Fn() -> u32) {
         let now = time::nanos_since_boot();
         loop {
@@ -938,8 +938,10 @@ impl ObserverList {
             let full = {
                 let mut list = self.lock();
                 let mut n = 0;
-                // Under the list's lock: a withdrawn signal is not posted (see `current`).
-                let asserted = current();
+                // Under the list's lock: a withdrawn signal is not posted (see `current`). An
+                // empty list has nothing to post, so `current`, which may take the object's
+                // own lock (a channel's core, on every write), is not called then.
+                let asserted = if list.head.0.is_null() { 0 } else { current() };
                 let mut at = if asserted != 0 {
                     list.head.0
                 } else {

@@ -104,8 +104,18 @@ pub(super) fn channel_write(
         *object = table.get(h, 0).ok().map(|(object, _)| object);
     }
     // On error the message, which holds no handles yet, is dropped under the lock: that only
-    // frees its memory and releases its charge.
+    // frees its memory and releases its charge. `h` must still name the end the message was
+    // charged for (its channel's creator pays): a handle value is never reissued, so it does,
+    // but a different end would be `BadHandle`, never a message charged to the wrong job. The
+    // end found again is a clone of what the table holds, so dropping it here frees nothing.
     let result = channel_end(&table, h, rights::WRITE)
+        .and_then(|again| {
+            if Arc::ptr_eq(&again, &end) {
+                Ok(again)
+            } else {
+                Err(Error::BadHandle)
+            }
+        })
         .and_then(|end| end.write_keeping(message, &mut table, &list[..nhandles], &mut chain));
     // The handles left the table: the observations made through them are cancelled under its
     // lock (not under the channel's, which `write_keeping` held), and freed after it.

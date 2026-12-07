@@ -68,6 +68,19 @@ fn main() -> i64 {
             spawn(job, elf, &[a], names, "x", None) == Err(Error::Invalid)
         );
     }
+    // Two handles under one name: Invalid (`Bootstrap::take` could never take the second),
+    // checked before anything moves, so both are still ours.
+    let (Ok(first), Ok(second)) = (send(), send()) else {
+        return 22;
+    };
+    check!(
+        22,
+        spawn(job, elf, &[first, second], b"a\0a\0", "x", None) == Err(Error::Invalid)
+    );
+    check!(
+        23,
+        handle_close(first) == Ok(()) && handle_close(second) == Ok(())
+    );
     let long = [b'n'; SPAWN_NAME_MAX + 1];
     let mut long_names = [0u8; SPAWN_NAME_MAX + 2];
     long_names[..SPAWN_NAME_MAX + 1].copy_from_slice(&long);

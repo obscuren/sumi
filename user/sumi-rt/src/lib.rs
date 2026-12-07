@@ -23,10 +23,10 @@ use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
     SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE,
-    SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PORT_CREATE, SYS_PORT_QUEUE,
-    SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE,
-    SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
-    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
+    SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_PORT_CREATE,
+    SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
+    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE,
+    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
     SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
     SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
@@ -89,7 +89,9 @@ pub fn bootstrap() -> Bootstrap {
 
 impl Bootstrap {
     /// Takes the handle passed as `name`, once: `None` if there is none (or it was taken).
-    /// Taking `debug_log` also makes it the handle the panic handler reports through.
+    /// Names are unique: `spawn` refuses two handles under one name (`Invalid`), so a name
+    /// names one handle. Taking `debug_log` also makes it the handle the panic handler reports
+    /// through.
     pub fn take(&mut self, name: &str) -> Option<Handle> {
         let names = self.names[..self.names_len].split(|&b| b == 0);
         let i = names.take(self.count).position(|n| n == name.as_bytes())?;
@@ -598,9 +600,23 @@ pub fn job_list_raw(h: Handle, pids_out: u64, cap: u64) -> i64 {
     syscall6(SYS_JOB_LIST, [h.0 as u64, pids_out, cap, 0, 0, 0])
 }
 
-/// Kills every process in the job `h` and the jobs below it.
+/// Kills every process in the job `h` and the jobs below it. `AccessDenied` for the root job.
 pub fn job_kill(h: Handle) -> Result<(), Error> {
     check(syscall6(SYS_JOB_KILL, [h.0 as u64, 0, 0, 0, 0, 0])).map(|_| ())
+}
+
+/// The current usage of the job `h` (which needs [`rights::MANAGE`]) and the jobs below it:
+/// kernel bytes, frames, processes and threads (`max_priority` reads 0).
+pub fn job_usage(h: Handle) -> Result<JobLimits, Error> {
+    let mut out = [0u8; size_of::<JobLimits>()];
+    check(job_usage_raw(h, out.as_mut_ptr() as u64))?;
+    Ok(JobLimits::from_bytes(&out))
+}
+
+/// The raw `job_usage(h, out)` system call, with any arguments: returns 0 or a negative
+/// [`Error`] code.
+pub fn job_usage_raw(h: Handle, out: u64) -> i64 {
+    syscall6(SYS_JOB_USAGE, [h.0 as u64, out, 0, 0, 0, 0])
 }
 
 /// A handle (with [`OPENED_PROCESS_RIGHTS`], never `INSPECT`) to the process `pid` in the job

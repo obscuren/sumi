@@ -207,6 +207,28 @@ impl HandleTable {
         self.insert(object, new_rights)
     }
 
+    /// Test hook (ktest builds only; rights never grow otherwise): adds `extra` to the rights
+    /// of `h`, if `pick` accepts its object. `BadHandle` if `h` names nothing, `WrongType` if
+    /// `pick` refuses the object.
+    #[cfg(feature = "ktest")]
+    pub fn grant(
+        &mut self,
+        h: Handle,
+        extra: u32,
+        pick: impl FnOnce(&Object) -> bool,
+    ) -> Result<(), Error> {
+        self.slot(h)?;
+        let index = h.slot().ok_or(Error::BadHandle)?;
+        let State::Used { object, rights } = &mut self.slots[index as usize].state else {
+            unreachable!("`slot` returns used slots");
+        };
+        if !pick(object) {
+            return Err(Error::WrongType);
+        }
+        *rights |= extra;
+        Ok(())
+    }
+
     /// Test hook: sets the generation of the slot `h` names (and so invalidates `h`).
     #[cfg(feature = "ktest")]
     fn set_generation(&mut self, slot: u32, generation: u32) {

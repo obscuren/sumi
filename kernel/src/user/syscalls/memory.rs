@@ -113,15 +113,18 @@ pub(super) fn vmo_create_charged(h: u64, size: u64) -> Result<u64, Error> {
 /// `h` at `offset`. Returns 0.
 ///
 /// Order of checks: `h` (`BadHandle`, `WrongType`, `AccessDenied` without `WRITE`); the range
-/// in the object (`Invalid`); the user range (`Fault`). Nothing is written unless all pass. If
-/// another thread unmaps the user range meanwhile, the copy stops there with `Fault`, and the
-/// object keeps what was written before it; if the caller is killed meanwhile, the copy stops
-/// at the next chunk, and the object keeps the chunks written before.
+/// in the object (`Invalid`); an executable mapping of the object anywhere (`Invalid`: W^X
+/// across mappings, see `memory`); the user range (`Fault`). Nothing is written unless all
+/// pass. The object counts as writable for the whole copy, so it cannot be mapped executable
+/// meanwhile. If another thread unmaps the user range meanwhile, the copy stops there with
+/// `Fault`, and the object keeps what was written before it; if the caller is killed
+/// meanwhile, the copy stops at the next chunk, and the object keeps the chunks written before.
 pub(super) fn vmo_write(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let vmo = memory_object(&process.handles.lock(), h, rights::WRITE)?;
     vmo.check_range(offset, len)?;
+    let writer = vmo.writer()?;
     check_user_readable(&process.space(), ptr, len)?;
     let mut buf = [0u8; VMO_COPY_CHUNK];
     let mut done = 0;
@@ -130,7 +133,7 @@ pub(super) fn vmo_write(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, 
         let n = (len - done).min(VMO_COPY_CHUNK as u64);
         let chunk = &mut buf[..n as usize];
         copy_from_user(chunk, ptr + done)?;
-        vmo.write(offset + done, chunk)?;
+        writer.write(offset + done, chunk)?;
         done += n;
     }
     Ok(0)
@@ -165,8 +168,10 @@ pub(super) fn vmo_read(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, E
 /// Order of checks: `h` (`BadHandle`, `WrongType`); `flags` (`Invalid` for unknown bits and
 /// for `MAP_WRITE | MAP_EXEC`, whatever the rights); the rights (`AccessDenied`: `MAP`, plus
 /// `WRITE` for `MAP_WRITE`, `EXECUTE` for `MAP_EXEC`); `addr` not page aligned (`Invalid`);
-/// the range not below `USER_TOP` (`Fault`); a page of it already mapped (`Invalid`); no room
-/// in the job (`NoMemory`).
+/// the range not below `USER_TOP` (`Fault`); a page of it already mapped (`Invalid`); the
+/// object writable and executable at once (`Invalid`: `MAP_EXEC` while it is mapped writable
+/// anywhere or a `vmo_write` to it is under way, `MAP_WRITE` while it is mapped executable
+/// anywhere; see `memory`); no room in the job (`NoMemory`).
 pub(super) fn vmo_map(h: u64, addr: u64, flags: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
@@ -201,9 +206,12 @@ pub(super) fn vmo_map(h: u64, addr: u64, flags: u64) -> Result<u64, Error> {
         Ok(()) => Ok(addr),
         Err(MapError::OutOfFrames | MapError::OutOfMemory) => Err(Error::NoMemory),
         Err(MapError::NotUserAddress) => Err(Error::Fault),
-        Err(MapError::AlreadyMapped | MapError::Unaligned | MapError::HugePage) => {
-            Err(Error::Invalid)
-        }
+        Err(
+            MapError::AlreadyMapped
+            | MapError::Unaligned
+            | MapError::HugePage
+            | MapError::WriteExecute,
+        ) => Err(Error::Invalid),
     }
 }
 
