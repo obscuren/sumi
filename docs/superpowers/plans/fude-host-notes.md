@@ -16,7 +16,7 @@ Status: 2026-12-07. Fude is built on brush (decision: Fude spec `2026-12-06-fude
           BASH_PATH=/opt/homebrew/bin/bash cargo +1.98 test -p brush-shell --test brush-compat-tests
 
       With GNU bash 5.3.20(1)-release: 3614 cases, 2757 passed, **1 failed**, 856 known to fail, 54 skipped. The one failure is an *unexpected success*: "empty PATH entry is passed to the command as the working directory" (`brush-shell/tests/cases/compat/path_search.yaml`) is marked as a known failure, but on macOS it passes by accident. It copies `/usr/bin/env` and runs the copy, and macOS kills a copied system binary (SIGKILL, status 137), so both shells exit 1 with no output and match. It's a quirk of the macOS host, not a brush problem, and not patched.
-  - Fude: `cd fude && cargo test`: 41 tests in 7 files (launcher, prompt, editor, peek, narrow, search, stages), all pass; `cargo clippy --all-targets` clean.
+  - Fude: `cd fude && cargo test`: 42 tests in 7 files (launcher, prompt, editor, peek, narrow, search, stages), all pass; `cargo clippy --all-targets` clean.
 - Running it: `cd fude && cargo run` gives an interactive shell with brush's own line editor; `cargo run -- -c 'CMDS'` runs commands. `FUDE_LOG_LAUNCHES=1` prints every program the launcher starts.
 
 ## Where code goes
@@ -66,6 +66,7 @@ Spec: Fude spec §1–4. Choices the spec doesn't settle are marked [proposal].
 ### 3. Peek
 - Alt+Enter runs the line as typed and prints its first screenful under it, between a dim `── peek ──` header and a footer: "more output not shown", "still running after 3 s; stopped", or a red exit code. No other key or event runs it, and nothing is added to either history.
 - [proposal] The run uses a copy of the shell, so `cd` and assignments in the line don't stick. stdin is the null device, stderr is shown with the output, and the limit is 3 s.
+- Alt+Enter closes an open completion menu first, and peek clears everything below the line before printing: reedline hands over without erasing the menu it drew, so output used to land on top of it.
 - [proposal] reedline can't draw below a line it keeps editing, so the line being edited is drawn again under the output, cursor where it was.
 - A peek that is cut short (time out or screen full) stops the programs it started. Fude's launcher sees each launch carry a marker variable (`__FUDE_PEEK`, stripped before launch), records those pids and kills them. brush's `kill_external_commands_on_drop` doesn't reach them, because brush waits for externals in detached tasks. On Sumi the same tracking maps to the process handles the launcher holds.
 - The launcher is now `FudeLauncher` (log, peek tracking; the narrowing policy comes next).

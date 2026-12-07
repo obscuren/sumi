@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use brush_core::extensions::DefaultProcessLauncher;
 use fude::capture::capture;
 use fude::launcher::{FudeLauncher, LaunchLog};
-use fude::editor::peek::{PEEK_COMMAND, lines_for, render};
+use fude::editor::peek::{PEEK_COMMAND, binding, frame, lines_for, render};
 use reedline::{KeyCode, KeyModifiers, ReedlineEvent};
 
 const T: Duration = Duration::from_secs(3);
@@ -17,15 +17,24 @@ fn alt_enter_is_peek_and_nothing_else_runs_it() {
     let kb = fude::editor::key_bindings_for_test();
     assert_eq!(
         kb.find_binding(KeyModifiers::ALT, KeyCode::Enter),
-        Some(ReedlineEvent::ExecuteHostCommand(PEEK_COMMAND.to_owned()))
+        Some(binding())
+    );
+    // It closes an open completion menu first.
+    assert_eq!(
+        binding(),
+        ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::ExecuteHostCommand(PEEK_COMMAND.to_owned())])
     );
     // Only that one key sends it.
-    let peeks = kb
-        .get_keybindings()
-        .values()
-        .filter(|e| **e == ReedlineEvent::ExecuteHostCommand(PEEK_COMMAND.to_owned()))
-        .count();
+    let peeks = kb.get_keybindings().values().filter(|e| **e == binding()).count();
     assert_eq!(peeks, 1);
+}
+
+#[test]
+fn peek_clears_what_was_drawn_below_the_line_before_printing() {
+    let c = fude::capture::Captured { text: String::from("Cargo.lock\n"), ..Default::default() };
+    let f = frame(1, &c);
+    assert!(f.starts_with("\n\r\n\x1b[J"), "{f:?}");
+    assert!(f.ends_with(&render(&c)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

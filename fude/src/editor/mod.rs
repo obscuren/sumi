@@ -85,7 +85,7 @@ fn key_bindings() -> reedline::Keybindings {
     kb.add_binding(
         KeyModifiers::ALT,
         KeyCode::Enter,
-        ReedlineEvent::ExecuteHostCommand(peek::PEEK_COMMAND.to_owned()),
+        peek::binding(),
     );
     kb
 }
@@ -182,7 +182,7 @@ impl ReedlineBackend {
         // Move below the rest of the line being edited, then print.
         let after = &line[self.editor.current_insertion_point().min(line.len())..];
         let mut out = std::io::stdout();
-        let _ = write!(out, "{}\r\n{}", "\n".repeat(after.matches('\n').count()), peek::render(&captured));
+        let _ = write!(out, "{}", peek::frame(after.matches('\n').count(), &captured));
         let _ = out.flush();
     }
 }

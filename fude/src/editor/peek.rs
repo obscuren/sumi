@@ -25,6 +25,22 @@ pub fn lines_for(rows: u16) -> usize {
     usize::from(rows).saturating_sub(4).max(3)
 }
 
+/// What Alt+Enter sends: close the completion menu (if open), then peek.
+#[must_use]
+pub fn binding() -> reedline::ReedlineEvent {
+    use reedline::ReedlineEvent;
+    ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::ExecuteHostCommand(PEEK_COMMAND.to_owned())])
+}
+
+/// What peek prints, from the cursor in the line being edited: down past the
+/// `lines_after` lines below it, then clear the rest of the screen (a
+/// completion menu drawn under the line, which reedline doesn't erase before
+/// handing over), then the result.
+#[must_use]
+pub fn frame(lines_after: usize, c: &Captured) -> String {
+    format!("{}\r\n\x1b[J{}", "\n".repeat(lines_after), render(c))
+}
+
 /// Draws a peek's result: a dim header, the output, and a dim footer that says
 /// what's missing (more output, a run cut short) or how it failed.
 #[must_use]
