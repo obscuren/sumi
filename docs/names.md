@@ -1,33 +1,43 @@
 # Sumi names
 
-Sumi (墨) is the ink of Japanese ink painting, sumi-e. The style draws on it: shades of grey from one diluted ink, with a single red seal (desktop design §2). The major programs are named after the painter's tools.
+Sumi (墨) is the ink of Japanese ink painting, sumi-e. The style draws on it: shades of grey from one diluted ink, with a single red seal (desktop design §2).
 
-| Program | Name | Meaning | Why it fits |
+## The rule [decided, 2026-12-07]
+
+- **System services are named for what they do**: short, lowercase, ending in `d` when they run in the background (`dispd`, `privd`). A message such as "dispd crashed; restarting" must say what broke.
+- **Programs you run are plain words** (`bootlog`, `devctl`).
+- **Drivers keep their hardware names** (`i8042`, `virtio-blk`); demo and test programs keep descriptive names (`devdemo`, `selftest`).
+- **An ink-painting name is kept only where it is a product's identity** that people type or talk about. Even then, menus and windows say what the thing is (Suzuri's menu entry is "Terminal").
+
+Why: the owner found ink names for services "vague and arbitrary" ("Gaku has crashed", "Shuin is requesting permission for X") and asked to name them for what they are (phase 7 design talk, `superpowers/specs/2026-12-07-sumi-consoles-design.md` §4).
+
+## Products with ink names
+
+| Product | Name | Meaning | Shown in menus as |
 |---|---|---|---|
-| Shell | **Fude** (筆) | brush | What you write commands with. The command is `fude`. |
-| Terminal | **Suzuri** (硯) | inkstone | The surface where brush and ink meet. |
-| Windowing system | **Kami** (紙) | paper | The surface everything is painted on. |
-| File system | **Kura** (蔵) | storehouse | Where valuables are kept safe; fits an integrity-first file system. |
-| File explorer | **Tana** (棚) | shelf | How you browse the storehouse. |
-| Keyring and identity | **Hanko** (判子) | personal seal | A seal is a signature in Japan; it echoes the red seal in the logo. |
+| Shell | **Fude** (筆), command `fude` | brush | Fude |
+| Windowing system | **Kami** (紙) | paper | (not in menus) |
+| File system | **Kura** (蔵) | storehouse | (not in menus) |
+| Terminal app | **Suzuri** (硯) | inkstone | Terminal |
 
-Owner-approved on 2026-12-06.
+Owner-approved on 2026-12-06; narrowed to these four on 2026-12-07. Tana (file explorer) and Hanko (keyring and identity) were dropped: the file explorer is **Files**, the keyring will be **`keyringd`**.
 
-## Provisional names (phase 6) — PROVISIONAL, for the owner to settle
+## System services and commands
 
-Chosen by the designer while the owner was away (phase 6 design, `superpowers/specs/2026-12-06-sumi-services-design.md` §12.6). The code uses them, so a different choice is a rename.
+| What | Name | Since |
+|---|---|---|
+| Init (first process, root supervisor) | `init` (was `mizu`) | phase 6, renamed in phase 7 |
+| Supervisor | `supervisor` (was `bunchin`); each instance logs under its node's name, e.g. `apps` | phase 6, renamed in phase 7 |
+| Namespace service | `nsd` (was `ma`) | phase 6, renamed in phase 7 |
+| Device manager | `devd` (was `fudebako`) | phase 6, renamed in phase 7 |
+| Display manager | `dispd` | phase 7 |
+| Console (one per screen; also the F12 log screen) | `consoled` | phase 7 |
+| Accounts service | `accountd` | phase 7 |
+| Session service (login) | `logind` | phase 7 |
+| Privilege service | `privd` | phase 7 |
+| RAM file service (`/tmp`, home folders) | `ramfsd` | phase 7 |
+| Keyring | `keyringd` | later |
+| Kept boot log and panic report | `bootlog` (command) | phase 7 |
+| Driver status and restart | `devctl` (command) | phase 7 |
 
-| Program | Name | Meaning | Why it fits |
-|---|---|---|---|
-| Init (first process, root supervisor) | **Mizu** (水) PROVISIONAL | water | The first thing poured onto the inkstone; nothing starts without it. |
-| Supervisor | **Bunchin** (文鎮) PROVISIONAL | paperweight | Keeps the sheet steady while you work, as a supervisor keeps services running. |
-| Namespace service | **Ma** (間) PROVISIONAL | the space between things in a composition | Each process's namespace is the space it is given to see. (If two letters are too short as a command, *Yohaku* (余白), the deliberate blank space, says the same.) |
-| Device manager | **Fudebako** (筆箱) PROVISIONAL | brush box | Holds every tool in its own slot, as the device manager holds every driver and its device. |
-
-**Proposed rule, also provisional:** drivers keep their hardware names (`i8042`, `virtio-blk`), because there will be many and the hardware name is what anyone searches for; demo and test programs keep descriptive names (`devdemo`, `selftest`).
-
-## Naming new programs
-
-- Every major program gets a name from the same world: the tools, materials and craft of ink painting and calligraphy.
-- Names are short, easy to type and pronounce, and written in lowercase as commands (`fude`, `kura`).
-- A program's name is settled with the owner in its design talk, before its spec is written.
+The phase 6 renames are a mechanical change early in phase 7 (consoles spec §4); until then the code still uses the old names.
