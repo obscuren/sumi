@@ -57,7 +57,8 @@ async fn run(command: Option<String>) -> Result<u8, ShellError> {
     let tracker: Arc<dyn fude::launcher::ProcessTracker> = Arc::new(launcher.clone());
     let options = ShellOptions { interactive, command_mode: command.is_some() };
 
-    let mut shell = fude::build_shell::<FudeExtensions>(&options, launcher).await?;
+    let policy = fude::builtins::HasPolicy::policy(&launcher).clone();
+    let mut shell = fude::build_fude_shell::<FudeExtensions>(&options, launcher).await?;
     if interactive && let Some(init) = fude::config::init_path() {
         fude::config::load_init(&mut shell, &init).await;
     }
@@ -74,7 +75,7 @@ async fn run(command: Option<String>) -> Result<u8, ShellError> {
         } else {
             let history = fude::history::default_path()
                 .map_or_else(fude::history::History::in_memory, fude::history::History::load);
-            match ReedlineBackend::new(&shell, Arc::new(StdMutex::new(history)), Some(tracker)) {
+            match ReedlineBackend::new(&shell, Arc::new(StdMutex::new(history)), Some(tracker), Some(policy)) {
                 Ok(backend) => Some(backend),
                 Err(e) => {
                     eprintln!("fude: line editor unavailable ({e}); using the basic one");

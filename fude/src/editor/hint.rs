@@ -8,7 +8,8 @@ use nu_ansi_term::Style;
 
 use super::with_shell;
 use crate::history::History;
-use crate::style::term::DIM;
+use crate::narrow::{Policy, SharedPolicy};
+use crate::style::term::{DIM, TEAL};
 
 /// The suggestion a completion gives for `line`: the rest of the first
 /// candidate, if it extends the word being completed.
@@ -30,13 +31,35 @@ pub fn completion_hint(line: &str, completions: &brush_core::completion::Complet
 pub struct FudeHinter<SE: brush_core::ShellExtensions> {
     shell: ShellRef<SE>,
     history: Arc<Mutex<History>>,
+    policy: Option<SharedPolicy>,
     current: String,
+}
+
+/// The `◇` markers for the narrowed commands in `line` (by `only` or a rule),
+/// e.g. `◇ .`; several are joined with `  `.
+#[must_use]
+pub fn markers(line: &str, policy: &Policy) -> String {
+    crate::stages::stages(line)
+        .iter()
+        .filter_map(|st| {
+            let words: Vec<&str> = st.words.iter().map(String::as_str).collect();
+            policy.marker(&words)
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
 }
 
 impl<SE: brush_core::ShellExtensions> FudeHinter<SE> {
     /// A hinter for `shell`, suggesting from `history`.
     pub const fn new(shell: ShellRef<SE>, history: Arc<Mutex<History>>) -> Self {
-        Self { shell, history, current: String::new() }
+        Self { shell, history, policy: None, current: String::new() }
+    }
+
+    /// Also shows the `◇` marker for narrowed commands, from `policy`.
+    #[must_use]
+    pub fn with_policy(mut self, policy: SharedPolicy) -> Self {
+        self.policy = Some(policy);
+        self
     }
 
     /// Works out the suggestion for `line` with the cursor at `pos`.
@@ -77,11 +100,24 @@ impl<SE: brush_core::ShellExtensions> reedline::Hinter for FudeHinter<SE> {
         _cwd: &str,
     ) -> String {
         self.current = self.suggestion(line, pos);
-        if use_ansi_coloring && !self.current.is_empty() {
+        let marker = match &self.policy {
+            Some(p) if pos == line.len() => markers(line, &crate::narrow::lock(p)),
+            _ => String::new(),
+        };
+        let mut shown = if use_ansi_coloring && !self.current.is_empty() {
             Style::new().fg(DIM).paint(&self.current).to_string()
         } else {
             self.current.clone()
+        };
+        if !marker.is_empty() {
+            let marker = format!("  {marker}");
+            if use_ansi_coloring {
+                shown.push_str(&Style::new().fg(TEAL).paint(marker).to_string());
+            } else {
+                shown.push_str(&marker);
+            }
         }
+        shown
     }
 
     fn complete_hint(&self) -> String {

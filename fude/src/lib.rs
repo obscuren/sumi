@@ -5,12 +5,15 @@
 //! brush's `ShellExtensions` seam, and adds its own prompt, editor and builtins.
 
 pub mod backend;
+pub mod builtins;
 pub mod capture;
 pub mod config;
 pub mod editor;
 pub mod history;
 pub mod launcher;
+pub mod narrow;
 pub mod prompt;
+pub mod stages;
 pub mod style;
 
 use brush_builtins::ShellBuilderExt as _;
@@ -35,8 +38,23 @@ pub struct ShellOptions {
     pub command_mode: bool,
 }
 
-/// Builds a Fude shell with the given launcher. bash's profile and rc files are
-/// never read; Fude's init file is loaded separately ([`config::load_init`]).
+/// Builds a Fude shell with Fude's launcher and builtins (`only`, `reach`,
+/// `profile`, `always`).
+///
+/// # Errors
+///
+/// If brush can't build the shell.
+pub async fn build_fude_shell<SE: brush_core::ShellExtensions>(
+    options: &ShellOptions,
+    launcher: SE::ProcessLauncher,
+) -> Result<brush_core::Shell<SE>, brush_core::Error>
+where
+    SE::ProcessLauncher: builtins::HasPolicy,
+{
+    build_shell_with(options, launcher, builtins::registrations::<SE>()).await
+}
+
+/// Builds a shell with brush's builtins only (for tests with other launchers).
 ///
 /// # Errors
 ///
@@ -44,6 +62,20 @@ pub struct ShellOptions {
 pub async fn build_shell<SE: brush_core::ShellExtensions>(
     options: &ShellOptions,
     launcher: SE::ProcessLauncher,
+) -> Result<brush_core::Shell<SE>, brush_core::Error> {
+    build_shell_with(options, launcher, Vec::new()).await
+}
+
+/// Builds a Fude shell with the given launcher and extra builtins. bash's profile and rc files are
+/// never read; Fude's init file is loaded separately ([`config::load_init`]).
+///
+/// # Errors
+///
+/// If brush can't build the shell.
+async fn build_shell_with<SE: brush_core::ShellExtensions>(
+    options: &ShellOptions,
+    launcher: SE::ProcessLauncher,
+    extra: Vec<(String, brush_core::builtins::Registration<SE>)>,
 ) -> Result<brush_core::Shell<SE>, brush_core::Error> {
     let mut shell = brush_core::Shell::builder_with_extensions::<SE>()
         .interactive(options.interactive)
@@ -56,6 +88,7 @@ pub async fn build_shell<SE: brush_core::ShellExtensions>(
         .shell_version(env!("CARGO_PKG_VERSION").to_string())
         .process_launcher(launcher)
         .default_builtins(brush_builtins::BuiltinSet::BashMode)
+        .builtins(extra)
         .build()
         .await?;
     if options.interactive {

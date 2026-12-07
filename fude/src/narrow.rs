@@ -1,0 +1,272 @@
+//! Narrowing: giving a command only what is listed (Fude spec §3).
+//!
+//! - `only <what> -- <command>` gives the command exactly the listed folders,
+//!   the network (`net`) and, always, the terminal it runs in.
+//! - `profile NAME = <what>` names a set, used as `only @NAME -- …`.
+//! - `always CMD… = <what>` narrows every run of those commands.
+//! - `reach <command>` shows what a command would get.
+//!
+//! On the host nothing can be enforced: macOS processes reach whatever the
+//! account can. Fude says so every time narrowing would apply, records what the
+//! command would have got, and runs it normally. On Sumi the launcher gives the
+//! program exactly these handles at spawn.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// The variable carrying an explicit `only` to the launcher (stripped before launch).
+pub const ONLY_VAR: &str = "__FUDE_ONLY";
+
+/// The marker for a narrowed command.
+pub const MARK: char = '◇';
+
+/// What a narrowed command is given (besides its terminal, which it always gets).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Narrowing {
+    /// Folders, absolute.
+    pub folders: Vec<PathBuf>,
+    /// Whether it gets the network.
+    pub net: bool,
+}
+
+impl Narrowing {
+    /// Encodes for [`ONLY_VAR`]: `net` or `-`, then one folder per line.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let mut s = String::from(if self.net { "net" } else { "-" });
+        for f in &self.folders {
+            s.push('\n');
+            s.push_str(&f.to_string_lossy());
+        }
+        s
+    }
+
+    /// Decodes what [`Self::encode`] made.
+    #[must_use]
+    pub fn decode(s: &str) -> Option<Self> {
+        let mut lines = s.split('\n');
+        let net = match lines.next()? {
+            "net" => true,
+            "-" => false,
+            _ => return None,
+        };
+        Some(Self { folders: lines.map(PathBuf::from).collect(), net })
+    }
+
+    /// A one-line description: `◇ /a /b net`, always ending with the terminal.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut s = String::from(MARK);
+        for f in &self.folders {
+            let _ = write!(s, " {}", f.display());
+        }
+        if self.net {
+            s.push_str(" net");
+        }
+        s.push_str(" +terminal");
+        s
+    }
+}
+
+/// A user rule: `always CMD… = ITEMS…`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    /// Command names it applies to.
+    pub commands: Vec<String>,
+    /// What they get, as written.
+    pub items: Vec<String>,
+}
+
+/// Profiles and rules, shared by the builtins, the launcher and the editor.
+#[derive(Clone, Debug, Default)]
+pub struct Policy {
+    profiles: BTreeMap<String, Vec<String>>,
+    rules: Vec<Rule>,
+}
+
+/// The policy as Fude's parts share it.
+pub type SharedPolicy = Arc<Mutex<Policy>>;
+
+/// Locks a shared policy (a poisoned lock still holds a usable policy).
+pub fn lock(p: &SharedPolicy) -> std::sync::MutexGuard<'_, Policy> {
+    p.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Joins `path` to `base` and removes `.` and `..` without touching the disk.
+#[must_use]
+pub fn absolute(base: &Path, path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() { path.to_owned() } else { base.join(path) };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Splits `only`'s words at the first `--` into what to give and the command.
+///
+/// # Errors
+///
+/// When there is no `--` or no command after it.
+pub fn split_only(args: &[String]) -> Result<(&[String], &[String]), String> {
+    let Some(dd) = args.iter().position(|a| a == "--") else {
+        return Err(String::from("usage: only <folders|net|@profile>... -- <command> [args...]"));
+    };
+    let (what, rest) = (&args[..dd], &args[dd + 1..]);
+    if rest.is_empty() {
+        return Err(String::from("only: no command after --"));
+    }
+    Ok((what, rest))
+}
+
+impl Policy {
+    /// Defines (or replaces) a profile.
+    pub fn set_profile(&mut self, name: &str, items: Vec<String>) {
+        self.profiles.insert(name.to_owned(), items);
+    }
+
+    /// The profiles, by name.
+    #[must_use]
+    pub const fn profiles(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.profiles
+    }
+
+    /// Adds a rule; a later rule for the same command replaces the earlier one.
+    pub fn add_rule(&mut self, rule: Rule) {
+        for existing in &mut self.rules {
+            existing.commands.retain(|c| !rule.commands.contains(c));
+        }
+        self.rules.retain(|r| !r.commands.is_empty());
+        self.rules.push(rule);
+    }
+
+    /// Removes the rules for `command`; returns whether there were any.
+    pub fn remove_rule(&mut self, command: &str) -> bool {
+        let before = self.rules.iter().map(|r| r.commands.len()).sum::<usize>();
+        for r in &mut self.rules {
+            r.commands.retain(|c| c != command);
+        }
+        self.rules.retain(|r| !r.commands.is_empty());
+        before != self.rules.iter().map(|r| r.commands.len()).sum::<usize>()
+    }
+
+    /// The rules, in the order written.
+    #[must_use]
+    pub fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    /// The rule for a command (by name, or the last part of its path).
+    #[must_use]
+    pub fn rule_for(&self, command: &str) -> Option<&Rule> {
+        let name = Path::new(command).file_name().and_then(|n| n.to_str()).unwrap_or(command);
+        self.rules.iter().rev().find(|r| r.commands.iter().any(|c| c == name))
+    }
+
+    /// Resolves items (`net`, `@profile`, folders) against `cwd`.
+    ///
+    /// # Errors
+    ///
+    /// For an unknown or self-referencing profile.
+    pub fn resolve(&self, items: &[String], cwd: &Path) -> Result<Narrowing, String> {
+        let mut n = Narrowing::default();
+        self.resolve_into(items, cwd, &mut n, &mut Vec::new())?;
+        Ok(n)
+    }
+
+    fn resolve_into(
+        &self,
+        items: &[String],
+        cwd: &Path,
+        n: &mut Narrowing,
+        seen: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for item in items {
+            if item == "net" {
+                n.net = true;
+            } else if let Some(name) = item.strip_prefix('@') {
+                if seen.iter().any(|s| s == name) {
+                    return Err(format!("profile @{name} refers to itself"));
+                }
+                let Some(sub) = self.profiles.get(name) else {
+                    return Err(format!("no profile @{name}"));
+                };
+                seen.push(name.to_owned());
+                self.resolve_into(sub, cwd, n, seen)?;
+                seen.pop();
+            } else {
+                let folder = absolute(cwd, Path::new(item));
+                if !n.folders.contains(&folder) {
+                    n.folders.push(folder);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What `words` (a command line, already split) would be given, run in
+    /// `cwd`: an explicit `only`, a rule, or `None` for everything.
+    ///
+    /// # Errors
+    ///
+    /// For a malformed `only` or a bad profile.
+    pub fn reach(&self, words: &[String], cwd: &Path) -> Result<Option<(String, Narrowing, String)>, String> {
+        let Some(first) = words.first() else {
+            return Ok(None);
+        };
+        if first == "only" {
+            let (what, cmd) = split_only(&words[1..])?;
+            let n = self.resolve(what, cwd)?;
+            return Ok(Some((cmd[0].clone(), n, format!("only {}", what.join(" ")))));
+        }
+        match self.rule_for(first) {
+            Some(rule) => {
+                let n = self.resolve(&rule.items, cwd)?;
+                let why = format!("rule: always {} = {}", rule.commands.join(" "), rule.items.join(" "));
+                Ok(Some((first.clone(), n, why)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The marker shown in the line for a command whose first word is `first`
+    /// (and whose words after `only` are `rest`), e.g. `◇ .`; items as written.
+    #[must_use]
+    pub fn marker(&self, words: &[&str]) -> Option<String> {
+        let first = *words.first()?;
+        let items: Vec<String> = if first == "only" {
+            let dd = words.iter().position(|w| *w == "--")?;
+            words[1..dd].iter().map(|s| (*s).to_owned()).collect()
+        } else {
+            self.rule_for(first)?.items.clone()
+        };
+        let mut s = String::from(MARK);
+        if items.is_empty() {
+            s.push_str(" terminal only");
+        }
+        for i in items {
+            s.push(' ');
+            s.push_str(&i);
+        }
+        Some(s)
+    }
+}
+
+/// Quotes a word so the shell reads it back as exactly that word.
+#[must_use]
+pub fn quote(word: &str) -> String {
+    if !word.is_empty()
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c))
+    {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}

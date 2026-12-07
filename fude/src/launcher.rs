@@ -3,7 +3,9 @@
 //! On the host it wraps another launcher (brush's default one) and:
 //! - records every request in a [`LaunchLog`] (and prints it with
 //!   `FUDE_LOG_LAUNCHES=1`);
-//! - tracks the processes a peek starts, so a peek cut short can stop them.
+//! - tracks the processes a peek starts, so a peek cut short can stop them;
+//! - applies narrowing (`only`, and the user's `always` rules): on the host it
+//!   records what the program would get and says it isn't enforced.
 //!
 //! In phase 7 the Sumi launcher goes here.
 
@@ -12,7 +14,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use brush_core::extensions::ProcessLauncher;
+use brush_core::openfiles::OpenFiles;
 use brush_core::processes::{ChildProcess, LaunchRequest};
+
+use crate::builtins::HasPolicy;
+use crate::narrow::{self, Narrowing, ONLY_VAR, SharedPolicy};
 
 /// The variable that marks launches made for a peek (stripped before launch).
 pub const PEEK_VAR: &str = "__FUDE_PEEK";
@@ -41,6 +47,10 @@ pub struct LaunchRecord {
     pub working_dir: PathBuf,
     /// Whether it was started by a peek.
     pub peek: bool,
+    /// What it was narrowed to (not enforced on the host), if anything.
+    pub narrowing: Option<Narrowing>,
+    /// Whether that came from a rule (`always`) rather than `only`.
+    pub by_rule: bool,
 }
 
 /// A shared, append-only list of launch records. Clones share the list.
@@ -87,13 +97,14 @@ pub struct FudeLauncher<L> {
     log: LaunchLog,
     echo: bool,
     shared: Arc<Mutex<Shared>>,
+    policy: SharedPolicy,
 }
 
 impl<L: ProcessLauncher> FudeLauncher<L> {
     /// Wraps `inner`, recording into `log`; with `echo`, also prints each launch.
     #[must_use]
     pub fn new(inner: L, log: LaunchLog, echo: bool) -> Self {
-        Self { inner, log, echo, shared: Arc::default() }
+        Self { inner, log, echo, shared: Arc::default(), policy: SharedPolicy::default() }
     }
 
     /// The log this launcher records into.
@@ -102,17 +113,47 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
         &self.log
     }
 
-    /// Takes Fude's own markers out of the request; returns the peek id, if any.
+    /// Takes Fude's own markers out of the request, works out its narrowing,
+    /// and records it. Returns the peek id, if any.
     fn prepare(&self, kind: LaunchKind, request: &mut LaunchRequest) -> Option<u64> {
         let mut peek = None;
+        let mut only = None;
         request.env.retain(|(name, value)| {
             if name == PEEK_VAR {
                 peek = value.parse().ok();
+                false
+            } else if name == ONLY_VAR {
+                only = Narrowing::decode(value);
                 false
             } else {
                 true
             }
         });
+        // An explicit `only` wins; otherwise the user's rule for this command.
+        let by_rule = only.is_none();
+        let mut notice = None;
+        let narrowing = only.or_else(|| {
+            let policy = narrow::lock(&self.policy);
+            let rule = policy.rule_for(&request.argv0)?;
+            let n = policy.resolve(&rule.items, &request.working_dir).ok()?;
+            // Never pretend: say each time a rule would have applied.
+            notice = Some(format!(
+                "fude: {}: rule `always {} = {}` not enforced on this host (on Sumi it would get {})\n",
+                request.argv0,
+                rule.commands.join(" "),
+                rule.items.join(" "),
+                n.describe()
+            ));
+            Some(n)
+        });
+        // The notice goes where the command's own errors go; a peek stays quiet.
+        if let (Some(text), None) = (notice, peek)
+            && let Some(mut err) = request.open_files.remove_fd(OpenFiles::STDERR_FD)
+        {
+            let _ = std::io::Write::write_all(&mut err, text.as_bytes());
+            let _ = std::io::Write::flush(&mut err);
+            request.open_files.set_fd(OpenFiles::STDERR_FD, err);
+        }
         let record = LaunchRecord {
             kind,
             program: request.program.clone(),
@@ -120,12 +161,20 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
             args: request.args.clone(),
             working_dir: request.working_dir.clone(),
             peek: peek.is_some(),
+            by_rule: by_rule && narrowing.is_some(),
+            narrowing,
         };
         if self.echo {
             eprintln!("fude: {:?} {} {:?}", record.kind, record.program.display(), record.args);
         }
         self.log.push(record);
         peek
+    }
+}
+
+impl<L> HasPolicy for FudeLauncher<L> {
+    fn policy(&self) -> &SharedPolicy {
+        &self.policy
     }
 }
 

@@ -14,7 +14,7 @@ mod validate;
 pub(crate) mod complete;
 
 pub use highlight::{FudeHighlighter, style_for};
-pub use hint::FudeHinter;
+pub use hint::{FudeHinter, markers};
 pub use validate::FudeValidator;
 
 /// For tests: the suggestion a completion of `line` gives.
@@ -89,11 +89,13 @@ pub fn key_bindings_for_test() -> reedline::Keybindings {
 
 impl ReedlineBackend {
     /// Builds the editor for `shell`, with `history` as Fude's history. With a
-    /// `tracker` (Fude's launcher), a peek cut short stops what it started.
+    /// `tracker` (Fude's launcher), a peek cut short stops what it started; with
+    /// a `policy`, narrowed commands are marked `◇` in the line.
     pub fn new<SE: brush_core::ShellExtensions>(
         shell: &ShellRef<SE>,
         history: Arc<Mutex<History>>,
         tracker: Option<Arc<dyn ProcessTracker>>,
+        policy: Option<crate::narrow::SharedPolicy>,
     ) -> Result<Self, ShellError> {
         // reedline keeps its own in-memory history for ↑/↓; seed it from Fude's.
         let mut rl_history = FileBackedHistory::new(10_000)
@@ -113,7 +115,13 @@ impl ReedlineBackend {
 
         let editor = Reedline::create()
             .with_history(Box::new(rl_history))
-            .with_hinter(Box::new(FudeHinter::new(shell.clone(), history.clone())))
+            .with_hinter(Box::new({
+                let hinter = FudeHinter::new(shell.clone(), history.clone());
+                match policy {
+                    Some(p) => hinter.with_policy(p),
+                    None => hinter,
+                }
+            }))
             .with_highlighter(Box::new(FudeHighlighter::new(shell.clone())))
             .with_validator(Box::new(FudeValidator::new(shell.clone())))
             .with_completer(Box::new(complete::FudeCompleter::new(shell.clone())))
