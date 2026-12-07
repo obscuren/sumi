@@ -239,7 +239,7 @@ impl Drop for Timer {
 /// context, holding no lock (see "Firing from the tick").
 pub fn fire(timer: &Weak<Timer>, generation: u64) {
     #[cfg(feature = "ktest")]
-    tests::fire_delay();
+    let parked = tests::fire_delay(timer);
     let Some(timer) = timer.upgrade() else {
         return;
     };
@@ -250,7 +250,7 @@ pub fn fire(timer: &Weak<Timer>, generation: u64) {
         current
     };
     #[cfg(feature = "ktest")]
-    tests::count(fired);
+    tests::count(fired, parked);
     #[cfg(feature = "ktest")]
     tests::hold_after_check(fired);
     if fired {
@@ -270,7 +270,7 @@ pub fn fire(timer: &Weak<Timer>, generation: u64) {
 mod tests {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
     use sumi_abi::{Error, JobLimits, PACKET_SIGNAL, SIG_EXITED, SIG_SIGNALED, TIMER_RIGHTS};
     use x86_64::instructions::interrupts;
@@ -298,7 +298,37 @@ mod tests {
     static FIRED: AtomicU32 = AtomicU32::new(0);
     static STALE: AtomicU32 = AtomicU32::new(0);
 
-    pub(super) fn fire_delay() {
+    /// The timer (its address) whose next fire parks between leaving its queue and taking the
+    /// timer's lock, until [`UNPARK`] is set (at most 5 s), with [`PARKED`] set meanwhile and
+    /// its core in [`PARKED_ON`]; 0 for none.
+    static PARK_FOR: AtomicUsize = AtomicUsize::new(0);
+    static PARKED: AtomicBool = AtomicBool::new(false);
+    static PARKED_ON: AtomicU32 = AtomicU32::new(u32::MAX);
+    static UNPARK: AtomicBool = AtomicBool::new(false);
+    /// What the parked fire did once it went on: [`NOT_YET`], [`WENT_STALE`] or [`ASSERTED`].
+    static PARKED_OUTCOME: AtomicU32 = AtomicU32::new(NOT_YET);
+    const NOT_YET: u32 = 0;
+    const WENT_STALE: u32 = 1;
+    const ASSERTED: u32 = 2;
+
+    /// The ktest pause of a fire of `timer`, before it takes the timer's lock: parked if it is
+    /// [`PARK_FOR`]'s timer (returns true), then [`FIRE_DELAY_NS`].
+    pub(super) fn fire_delay(timer: &Weak<Timer>) -> bool {
+        let me = timer.as_ptr() as usize;
+        let parked = PARK_FOR
+            .compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        if parked {
+            PARKED_ON.store(percpu::index(), Ordering::SeqCst);
+            PARKED.store(true, Ordering::SeqCst);
+            let start = time::nanos_since_boot();
+            while !UNPARK.swap(false, Ordering::SeqCst)
+                && time::nanos_since_boot() - start < 5 * SECOND
+            {
+                core::hint::spin_loop();
+            }
+            PARKED.store(false, Ordering::SeqCst);
+        }
         let ns = FIRE_DELAY_NS.load(Ordering::Relaxed);
         if ns != 0 {
             let start = time::nanos_since_boot();
@@ -306,6 +336,7 @@ mod tests {
                 core::hint::spin_loop();
             }
         }
+        parked
     }
 
     /// Makes the next fire that asserts the signal pause, between its check and its wake and
@@ -327,11 +358,16 @@ mod tests {
         }
     }
 
-    pub(super) fn count(fired: bool) {
+    /// Counts a fire of a live timer; `parked`: it was the parked fire (see [`fire_delay`]).
+    pub(super) fn count(fired: bool, parked: bool) {
         if fired {
             FIRED.fetch_add(1, Ordering::Relaxed);
         } else {
             STALE.fetch_add(1, Ordering::Relaxed);
+        }
+        if parked {
+            let outcome = if fired { ASSERTED } else { WENT_STALE };
+            PARKED_OUTCOME.store(outcome, Ordering::SeqCst);
         }
     }
 
@@ -538,14 +574,154 @@ mod tests {
         sched::exit(0)
     }
 
+    /// Whether [`rearm_in_window`] sets the timer (true) or cancels it.
+    static REARM_SETS: AtomicBool = AtomicBool::new(false);
+    /// [`rearm_in_window`] is spinning.
+    static REARMER_READY: AtomicBool = AtomicBool::new(false);
+    /// [`rearm_in_window`] is done.
+    static REARMER_DONE: AtomicBool = AtomicBool::new(false);
+    /// The core [`rearm_in_window`] re-armed from.
+    static REARMED_ON: AtomicU32 = AtomicU32::new(u32::MAX);
+    /// [`rearm_in_window`]'s exit codes but 0.
+    const NEVER_PARKED: i64 = 1;
+    const LEFT_EARLY: i64 = 2;
+
+    /// Spins (never blocking, so it stays running on a core of its own) until a fire of
+    /// [`STORM`] is parked in its window on another core, then sets or cancels the timer
+    /// ([`REARM_SETS`]) and lets the fire go on. Exits 0, or [`NEVER_PARKED`] if no fire
+    /// parked within 5 s, or [`LEFT_EARLY`] if the fire left its window before the re-arm was
+    /// done.
+    fn rearm_in_window() {
+        let timer = STORM.lock().clone().expect("a timer");
+        REARMER_READY.store(true, Ordering::SeqCst);
+        let start = time::nanos_since_boot();
+        let mut code = 0;
+        while !PARKED.load(Ordering::SeqCst) {
+            if time::nanos_since_boot() - start >= 5 * SECOND {
+                code = NEVER_PARKED;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if code == 0 {
+            REARMED_ON.store(sched::this_core(), Ordering::SeqCst);
+            if REARM_SETS.load(Ordering::SeqCst) {
+                timer.set(time::nanos_since_boot() + SECOND);
+            } else {
+                timer.cancel();
+            }
+            // Still parked: the re-arm fell between the fire's take and its check.
+            if !PARKED.load(Ordering::SeqCst) {
+                code = LEFT_EARLY;
+            }
+            UNPARK.store(true, Ordering::SeqCst);
+        }
+        drop(timer);
+        REARMER_DONE.store(true, Ordering::SeqCst);
+        sched::exit(code)
+    }
+
+    /// Arms [`STORM`]'s timer here with a near deadline, parks its fire in the tick of this
+    /// core, and has a thread on another core set it again (`sets`) or cancel it right then: the
+    /// race of `rearm_across_cores`, made to happen. Returns the cores the fire and the re-arm
+    /// ran on.
+    fn race_one_fire(timer: &Arc<Timer>, sets: bool) -> (u32, u32) {
+        PARKED.store(false, Ordering::SeqCst);
+        UNPARK.store(false, Ordering::SeqCst);
+        PARKED_OUTCOME.store(NOT_YET, Ordering::SeqCst);
+        REARMER_READY.store(false, Ordering::SeqCst);
+        REARMER_DONE.store(false, Ordering::SeqCst);
+        REARM_SETS.store(sets, Ordering::SeqCst);
+        let there = (sched::this_core() + 1) % smp::cores();
+        let id = sched::spawn_kernel_on(there, rearm_in_window, "timer-rearm").expect("a thread");
+        // This thread spins (never blocks) until the re-armer is done, as the re-armer does:
+        // neither is queued again meanwhile, so neither moves, and the re-armer, running while
+        // this thread arms, runs on another core than the one whose tick fires the timer.
+        let wait_for = |flag: &AtomicBool, what: &str| {
+            let start = time::nanos_since_boot();
+            while !flag.load(Ordering::SeqCst) {
+                assert!(
+                    time::nanos_since_boot() - start < 10 * SECOND,
+                    "the re-armer {what}"
+                );
+                core::hint::spin_loop();
+            }
+        };
+        wait_for(&REARMER_READY, "never started");
+        PARK_FOR.store(Arc::as_ptr(timer) as usize, Ordering::SeqCst);
+        let start = time::nanos_since_boot();
+        loop {
+            timer.set(time::nanos_since_boot() + 20_000_000);
+            // Armed, unless a stall of the host longer than the deadline sent `set` down its
+            // "deadline already past" path (no fire to park): then again.
+            if timer.signals() == 0 {
+                break;
+            }
+            assert!(
+                time::nanos_since_boot() - start < 5 * SECOND,
+                "the timer could not be armed"
+            );
+        }
+        wait_for(&REARMER_DONE, "did not finish");
+        assert_eq!(
+            sched::join_within(id, 10 * SECOND),
+            ExitStatus::Exited(0),
+            "the re-armer's exit code: {NEVER_PARKED} the fire never parked, {LEFT_EARLY} it \
+             left its window before the re-arm was done"
+        );
+        // The parked fire goes on once the re-armer lets it.
+        let start = time::nanos_since_boot();
+        while PARKED_OUTCOME.load(Ordering::SeqCst) == NOT_YET {
+            assert!(
+                time::nanos_since_boot() - start < 5 * SECOND,
+                "the parked fire never went on"
+            );
+            core::hint::spin_loop();
+        }
+        assert_eq!(
+            PARKED_OUTCOME.load(Ordering::SeqCst),
+            WENT_STALE,
+            "a fire raced by a re-arm asserted the signal"
+        );
+        assert_eq!(timer.signals(), 0, "a stale fire asserted the signal");
+        // The re-armer ran while the fire's core was parked in its tick, so on another core
+        // (checked all the same), and a set there queued the timer there.
+        let fired_on = PARKED_ON.load(Ordering::SeqCst);
+        let rearmed_on = REARMED_ON.load(Ordering::SeqCst);
+        assert_ne!(fired_on, rearmed_on, "the race was not across cores");
+        if sets {
+            let queued_on = timer.queued_on().expect("the re-arm is queued");
+            assert_ne!(
+                queued_on, fired_on,
+                "the re-arm is queued on the fire's core"
+            );
+        } else {
+            assert_eq!(timer.queued_on(), None, "a cancelled timer is queued");
+        }
+        timer.cancel();
+        (fired_on, rearmed_on)
+    }
+
     ktest!(rearm_across_cores, {
+        assert!(smp::cores() > 1, "needs two cores");
         let job = job();
         let timer = Timer::new(&job).expect("room for a timer");
         *STORM.lock() = Some(timer.clone());
+        // The race this test is for, made to happen rather than hoped for: a set, then a
+        // cancel, on another core between a tick's take of the timer and its fire. The
+        // generation makes each fire a no-op.
+        for sets in [true, false] {
+            let (fired_on, rearmed_on) = race_one_fire(&timer, sets);
+            let what = if sets { "set" } else { "cancel" };
+            kinfo!(tag: "timer", "parked fire on core {fired_on}, {what} on {rearmed_on}: ignored");
+        }
+        // Then every core sets and cancels it at once, for a while: a re-arm of an armed timer
+        // from any core, at any moment, is an unlink and an insert (never "a node queued
+        // twice"). A fire lingers between leaving its queue and taking the timer's lock, so
+        // re-arms may fall into that window here too; how often depends on timing, so those
+        // fires are only counted for the log.
         FIRED.store(0, Ordering::SeqCst);
         STALE.store(0, Ordering::SeqCst);
-        // A fire lingers between leaving its queue and taking the timer's lock, so the other
-        // cores' re-arms fall into that window (and the generation must catch them).
         FIRE_DELAY_NS.store(300_000, Ordering::SeqCst);
         let ids: Vec<ThreadId> = (0..smp::cores())
             .map(|cpu| sched::spawn_kernel_on(cpu, storm, "timer-storm").expect("a thread"))
@@ -557,9 +733,6 @@ mod tests {
         STORM.lock().take();
         let (fired, stale) = (FIRED.load(Ordering::SeqCst), STALE.load(Ordering::SeqCst));
         kinfo!(tag: "timer", "re-arm storm: {fired} fires, {stale} stale fires ignored");
-        // The race this test is for: a re-arm or cancel between a fire's take and its delivery.
-        // (Fires that land are counted only for the log: the check below proves one.)
-        assert!(stale > 0, "no re-arm raced a fire");
         // Whatever the storm left, a cancel leaves the timer in no queue, and a new deadline
         // fires once.
         timer.cancel();
