@@ -163,8 +163,11 @@
 //!
 //! [`block_on`] blocks the running thread on waiter lists (`object::wait`) until a check
 //! passes, with an optional deadline: an absolute time in nanoseconds since boot
-//! (`time::nanos_since_boot`, the clock `clock_get` returns). [`WaiterList::wake_all`] wakes
-//! the threads on a list through [`wake_waiter`]. A thread that blocks with a deadline also
+//! (`time::nanos_since_boot`, the clock `clock_get` returns). [`WaiterList::wake_all`] takes
+//! the threads off a list and wakes them through [`wake_waiter`]. A waiter records its wait in
+//! its own state before its node is on any list: the wake leaves its trace only there (woken if
+//! blocked, else `pending`, so it does not block), and a node found before the record would be
+//! taken off with nothing noted (see `wait_on`). A thread that blocks with a deadline also
 //! goes into its core's timer queue ([`timer`]), whose head [`tick`] looks at: once it is due,
 //! the tick kicks the core's deferred-work thread ([`deferred`]), which wakes the thread. A
 //! thread woken before its deadline takes itself out of that queue again (from whichever core it
@@ -1225,23 +1228,35 @@ fn wait_on<R>(
     let me = me();
     assert!(lists.len() <= wait::MAX_WAIT_LISTS, "wait: too many lists");
     let mut nodes = WaitNodes::new();
+    // The wait is recorded (under the thread's lock) before any node is on a list: a wake that
+    // finds a node takes it off its list and then wakes the thread through this record
+    // (`wake_if_waiting`: `pending` if it has not blocked yet), so the record must already be
+    // there when the node can be found. The list's lock orders the two: the record is made
+    // before the link, the link before a wake finds the node, and that wake takes the thread's
+    // lock after it found it. Recorded after the link, a wake in between would take the node
+    // off and note nothing; the thread could then block with no node on the list.
+    //
     // SAFETY: `nodes` stays in this frame, untouched, until `unlink` below, and `lists` is
-    // borrowed for this whole call. If the thread exits in between (from inside `ready`),
-    // `end` unlinks the nodes first, using the record made here; the lists are still alive
-    // then, since nothing on the stack of a thread that exits is dropped.
-    let linked = unsafe { nodes.link(me, lists) };
+    // borrowed for this whole call. If the thread exits in between (from inside `ready`,
+    // after `link` returned), `end` unlinks the nodes first, using the record made here; the
+    // lists are still alive then, since nothing on the stack of a thread that exits is
+    // dropped.
+    unsafe {
+        nodes.link(me, lists, |linked| {
+            me.sched.lock().wait = WaitState {
+                linked: Some(linked),
+                ..WaitState::default()
+            };
+        });
+    }
+    #[cfg(feature = "ktest")]
+    tests::after_link(lists);
     // Its place in this core's timer queue, should it block with a deadline. Only reached
     // through raw pointers once queued, and not moved: it stays in this frame until `remove`
     // below has taken it out.
     let mut timer_node = deadline.map(|d| TimerNode::new(me, d));
-    let killed = {
-        let mut s = me.sched.lock();
-        s.wait = WaitState {
-            linked: Some(linked),
-            ..WaitState::default()
-        };
-        killable && s.kill
-    };
+    // A kill since the record was made also set `pending`.
+    let killed = killable && me.sched.lock().kill;
     let woke = if killed {
         Wake::Killed
     } else if let Some(r) = ready() {
@@ -2017,7 +2032,7 @@ impl Drop for Occupied {
 mod tests {
     use alloc::vec::Vec;
     use core::hint::black_box;
-    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
     use super::*;
     use crate::klog::kinfo;
@@ -2028,6 +2043,106 @@ mod tests {
 
     static LOG: IrqSpinLock<Vec<u8>> = IrqSpinLock::new(Vec::new());
     const ROUNDS: usize = 4;
+
+    /// The list whose next waiter `after_link` holds just after it linked (null: none).
+    static LINK_HOLD: AtomicPtr<WaiterList> = AtomicPtr::new(ptr::null_mut());
+    /// Set while a waiter is held there; cleared to let it go.
+    static LINK_HELD: AtomicBool = AtomicBool::new(false);
+
+    /// Called by `wait_on` just after it linked the waiter's nodes: holds the first waiter on
+    /// the `LINK_HOLD` list there (spinning, interrupts off) until the test lets it go, at most
+    /// 10 s.
+    pub(super) fn after_link(lists: &[&WaiterList]) {
+        let target = LINK_HOLD.load(Ordering::SeqCst);
+        if target.is_null() || !lists.iter().any(|l| ptr::eq(*l, target)) {
+            return;
+        }
+        // SeqCst throughout: the test reads `LINK_HELD` and then wakes the list; once set,
+        // this node is on the list.
+        if LINK_HOLD
+            .compare_exchange(target, ptr::null_mut(), Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        LINK_HELD.store(true, Ordering::SeqCst);
+        let start = time::nanos_since_boot();
+        while LINK_HELD.load(Ordering::SeqCst) {
+            assert!(
+                time::nanos_since_boot() - start < 10_000_000_000,
+                "sched: a waiter held after linking was never let go"
+            );
+            core::hint::spin_loop();
+        }
+    }
+
+    static RACE_LIST: WaiterList = WaiterList::new();
+    /// What the race waiter waits for: 2.
+    static RACE_STATE: AtomicU32 = AtomicU32::new(0);
+    /// How its wait ended: 1 its change seen, 2 not (a kill, or its deadline with no change).
+    static RACE_RESULT: AtomicU32 = AtomicU32::new(0);
+
+    fn race_waiter() {
+        let deadline = time::nanos_since_boot() + 5_000_000_000;
+        loop {
+            let ready = || (RACE_STATE.load(Ordering::SeqCst) == 2).then_some(());
+            match block_on(&[&RACE_LIST], Some(deadline), ready) {
+                Wake::Ready(()) => break RACE_RESULT.store(1, Ordering::SeqCst),
+                Wake::Woken => continue,
+                Wake::TimedOut | Wake::Killed => break RACE_RESULT.store(2, Ordering::SeqCst),
+            }
+        }
+    }
+
+    ktest!(wake_between_link_and_record, {
+        // A wake that takes a waiter's node off its list just after the waiter linked it must
+        // still reach the waiter. The waiter is held on another core right after its link; a
+        // change it does not want is made and the list woken, which takes the node off. Let
+        // go, the waiter checks, finds nothing it wants and blocks; then the change it wants
+        // is made and the list woken again. If the first wake was lost (the thread had no
+        // wait record yet), the waiter blocked with no node on the list, the second wake does
+        // not find it, and only its deadline ends the wait.
+        assert!(smp::cores() >= 2, "needs two cores");
+        RACE_STATE.store(0, Ordering::SeqCst);
+        RACE_RESULT.store(0, Ordering::SeqCst);
+        LINK_HELD.store(false, Ordering::SeqCst);
+        LINK_HOLD.store(ptr::from_ref(&RACE_LIST).cast_mut(), Ordering::SeqCst);
+        let here = interrupts::without_interrupts(percpu::index);
+        let id = spawn_kernel_on((here + 1) % smp::cores(), race_waiter, "link-race")
+            .expect("room for a thread");
+        let start = time::nanos_since_boot();
+        while !LINK_HELD.load(Ordering::SeqCst) {
+            assert!(
+                time::nanos_since_boot() - start < 10_000_000_000,
+                "the waiter never linked"
+            );
+            yield_now();
+        }
+        RACE_STATE.store(1, Ordering::SeqCst);
+        RACE_LIST.wake_all();
+        assert_eq!(
+            RACE_LIST.linked_count(),
+            0,
+            "the wake took the node off between the link and the record"
+        );
+        LINK_HELD.store(false, Ordering::SeqCst);
+        assert!(
+            crate::object::wait::tests::until_blocked(id),
+            "the waiter ended before its change"
+        );
+        RACE_STATE.store(2, Ordering::SeqCst);
+        let woken_at = time::nanos_since_boot();
+        RACE_LIST.wake_all();
+        join(id);
+        // Its deadline also ends in a last check that sees the change: only the time tells a
+        // wake from the deadline.
+        let ms = (time::nanos_since_boot() - woken_at) / 1_000_000;
+        assert_eq!(RACE_RESULT.load(Ordering::SeqCst), 1, "the waiter gave up");
+        assert!(
+            ms < 2_000,
+            "the waiter ended {ms} ms after its change: by its deadline (a lost wakeup)"
+        );
+    });
 
     fn append_a() {
         for _ in 0..ROUNDS {

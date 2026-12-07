@@ -15,18 +15,21 @@
 //! # Waiting without lost wakeups
 //!
 //! Each such object has a [`WaiterList`]: the threads waiting on it. A waiter
-//! ([`sched::block_on`]) first links a node into the list of the object it waits on, *then*
-//! checks the signals, and blocks only if none it wants is asserted. Whoever changes an
-//! object's state does so first and calls [`WaiterList::wake_all`] afterwards. So a change
-//! either comes before the check, which sees it, or its `wake_all` finds the node and wakes the
-//! waiter (or, if it has not blocked yet, makes it check again instead of blocking). A woken
+//! ([`sched::block_on`]) records its wait in its thread's state, links a node into the list of
+//! the object it waits on, *then* checks the signals, and blocks only if none it wants is
+//! asserted and no wakeup was noted in that record since. The record comes before the link:
+//! a wake takes the node off the list, and its only trace is in the record (see
+//! [`WaitNodes::link`]). Whoever changes an object's state does so first and calls
+//! [`WaiterList::wake_all`] afterwards. So a change either comes before the check, which sees
+//! it, or its `wake_all` finds the node and wakes the waiter (or, if it has not blocked yet,
+//! makes it check again instead of blocking). A woken
 //! waiter unlinks and checks again, so a spurious wakeup only costs a check. `wake_all` takes
 //! the waiters off the list in batches of at most [`WAKE_BATCH`], letting go of the list's lock
 //! between batches, and only those linked before it began: one that links meanwhile links after
 //! the change, so its check sees it (see [`WaiterList::wake_all`]). Linking and unlinking are
 //! constant work, so no hold of a waiter list's lock grows with how many threads wait on it
-//! (invariant L7). A deadline is
-//! absolute (nanoseconds since boot, the clock `clock_get` returns) and kept in its core's
+//! (invariant L7). A deadline is absolute (nanoseconds since boot, the clock `clock_get`
+//! returns) and kept in its core's
 //! timer queue (`sched::timer`): once the tick sees it due, the core's deferred-work thread
 //! (`sched::deferred`) wakes the waiter, whose check then reports `TimedOut`. A waiter whose process is killed is woken the same way and gives
 //! up the wait (see `sched::block_on`), so that its system call returns and the thread ends
@@ -405,7 +408,8 @@ pub struct WaitNodes {
     nodes: [WaitNode; MAX_NODES],
 }
 
-/// The nodes of a [`WaitNodes`] that [`WaitNodes::link`] linked, to pass to [`unlink`].
+/// The nodes of a [`WaitNodes`] that [`WaitNodes::link`] links (its record, handed over before
+/// it links them), to pass to [`unlink`].
 #[derive(Clone, Copy)]
 pub struct Linked {
     first: *mut WaitNode,
@@ -432,15 +436,32 @@ impl WaitNodes {
     }
 
     /// Links one node for `thread` into each of `lists` (at most [`MAX_WAIT_LISTS`]), at the
-    /// front.
+    /// front, after handing `record` the record of what it links, before any node is on a
+    /// list.
+    ///
+    /// `record` is where the waiter notes that it waits (`sched` sets the thread's wait
+    /// record). It must come first: a wake takes the node off its list, and the only trace it
+    /// leaves is in that record (a wakeup the thread finds before it blocks). A node that a
+    /// wake could find while its thread had no record would be taken off with nothing noted,
+    /// and the thread could then block with no node on the list, never to be woken.
     ///
     /// # Safety
     ///
-    /// Until the result is passed to [`unlink`], `self` must not be moved, used or dropped,
-    /// every list in `lists` must stay alive, and so must `thread`.
-    pub unsafe fn link(&mut self, thread: &Thread, lists: &[&WaiterList]) -> Linked {
+    /// Until the record is passed to [`unlink`], `self` must not be moved, used or dropped,
+    /// every list in `lists` must stay alive, and so must `thread`. The record must not be
+    /// passed to [`unlink`] before this call has returned.
+    pub unsafe fn link(
+        &mut self,
+        thread: &Thread,
+        lists: &[&WaiterList],
+        record: impl FnOnce(Linked),
+    ) {
         assert!(lists.len() <= MAX_NODES, "wait: too many lists");
         let first = self.nodes.as_mut_ptr();
+        record(Linked {
+            first,
+            len: lists.len(),
+        });
         for (i, &list) in lists.iter().enumerate() {
             // SAFETY: `i < MAX_NODES`, so this is a node of `self.nodes`.
             let node = unsafe { first.add(i) };
@@ -463,10 +484,6 @@ impl WaitNodes {
                 }
             }
             nodes.first = node;
-        }
-        Linked {
-            first,
-            len: lists.len(),
         }
     }
 }

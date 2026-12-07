@@ -383,11 +383,11 @@ Counted in loop iterations ("steps"), never in time. The timer tick's deadline c
 ## 8. Waiting
 
 **W1. Link, then check, then block: no lost wakeups.**
-A waiter links itself into the object's waiter list, then checks the signals, and blocks only if nothing it wants is set and no wake arrived since linking. Whoever changes state does so first and wakes afterwards. A woken waiter always checks again. Waiting allocates nothing.
+A waiter records its wait (under its thread's lock), then links itself into the object's waiter list, then checks the signals, and blocks only if nothing it wants is set and no wake arrived since it recorded the wait. Whoever changes state does so first and wakes afterwards. A woken waiter always checks again. Waiting allocates nothing.
+A wake takes off the list only the waiters linked before it began, at most 16 per hold of the list's lock, letting go of it between batches: a waiter that links meanwhile links after the change, so its check sees it. A node a wake takes off leaves its trace only in its thread's wait record (woken if blocked, else `pending`, so it does not block), which is why the record comes before the link: a wake between a link and a later record would take the node off and note nothing, and the waiter could block with no node on the list (the lost wakeup that hung `mutex_across_cores` after the batched wake landed).
 *Why:* a thread could otherwise sleep forever although its event happened.
-A wake takes off the list only the waiters linked before it began, at most 16 per hold of the list's lock, letting go of it between batches: a waiter that links meanwhile links after the change, so its check sees it.
-*Where:* `wait_on` sched/mod.rs; `WaiterList::wake_all`, `unlink` wait.rs.
-*Checked by:* `wait_rules`, `woken_waiter_rechecks`, `interrupts_off_budget` (1408 waiters on two objects, each woken in batches: all wake). **tested**
+*Where:* `wait_on` sched/mod.rs; `WaitNodes::link` (hands over the record before linking), `WaiterList::wake_all`, `unlink` wait.rs.
+*Checked by:* `wait_rules`, `woken_waiter_rechecks`, `wake_between_link_and_record` (a wake forced in just after the link, by a ktest hook: the waiter is still woken by its change, not its deadline), `mutex_across_cores`, `interrupts_off_budget` (1408 waiters on two objects, each woken in batches: all wake). **tested**
 
 **W2. An observation posts at most one packet, never a stale one, and is freed exactly once.**
 `wait_async` links the observation, then checks, and posts at once if the signal is already set. The packet is part of the observation, so posting never allocates or fails. A notify re-reads the signals under the list's lock, so a signal already withdrawn is not posted. At most 64 live observations per handle, and at most 1024 per object through all its handles (`wait_async` past either: `NoMemory`); observations whose port is gone do not count, and `wait_async` frees them as it counts. So no object's observer list ever holds more than 1024. Exactly one party frees each observation, decided under a lock.
