@@ -1,17 +1,17 @@
 //! The `fude` binary: brush, run with Fude's extensions.
 //!
-//! `fude` reads commands interactively (brush's own line editor), or runs
-//! `fude -c 'COMMANDS'`. Set `FUDE_LOG_LAUNCHES=1` to see each program Fude's
-//! launcher starts.
+//! `fude` reads commands interactively, or runs `fude -c 'COMMANDS'`.
+//! Interactive shells run `~/.config/fude/init` first. Set `FUDE_LOG_LAUNCHES=1`
+//! to see each program Fude's launcher starts.
 
 use std::io::IsTerminal as _;
 use std::sync::Arc;
 
-use brush_builtins::ShellBuilderExt as _;
 use brush_core::extensions::DefaultProcessLauncher;
 use brush_interactive::{InteractiveShell, ShellError, UIOptions, VtInputBackend};
+use fude::backend::FudeBackend;
 use fude::launcher::{LaunchLog, LoggingLauncher};
-use fude::{FudeExtensions, FudeShell};
+use fude::{FudeExtensions, ShellOptions};
 use tokio::sync::Mutex;
 
 fn main() {
@@ -52,26 +52,21 @@ async fn run(command: Option<String>) -> Result<u8, ShellError> {
     let interactive = command.is_none() && std::io::stdin().is_terminal();
     let echo = std::env::var_os("FUDE_LOG_LAUNCHES").is_some_and(|v| v == "1");
     let launcher = LoggingLauncher::new(DefaultProcessLauncher, LaunchLog::default(), echo);
+    let options = ShellOptions { interactive, command_mode: command.is_some() };
 
-    let shell: FudeShell = brush_core::Shell::builder_with_extensions::<FudeExtensions>()
-        .interactive(interactive)
-        .command_string_mode(command.is_some())
-        .read_commands_from_stdin(command.is_none())
-        .shell_name(String::from("fude"))
-        .shell_product_display_str(format!("fude {}", env!("CARGO_PKG_VERSION")))
-        .shell_version(env!("CARGO_PKG_VERSION").to_string())
-        .process_launcher(launcher)
-        .default_builtins(brush_builtins::BuiltinSet::BashMode)
-        .build()
-        .await?;
+    let mut shell = fude::build_shell::<FudeExtensions>(&options, launcher).await?;
+    if interactive && let Some(init) = fude::config::init_path() {
+        fude::config::load_init(&mut shell, &init).await;
+    }
     let shell = Arc::new(Mutex::new(shell));
 
     if let Some(command) = command {
         let _ = shell.lock().await.run_dash_c_command(command).await?;
     } else {
         let ui_options = UIOptions::default();
-        let mut input = VtInputBackend::default().with_ui_options(&ui_options);
-        input.install_key_bindings(&mut *shell.lock().await);
+        let vt = VtInputBackend::default().with_ui_options(&ui_options);
+        vt.install_key_bindings(&mut *shell.lock().await);
+        let mut input = FudeBackend::new(vt);
         InteractiveShell::new(&shell, &mut input, &(&ui_options).into())?
             .run_interactively()
             .await?;

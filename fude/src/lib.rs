@@ -2,17 +2,63 @@
 //!
 //! Fude is a thin Sumi layer over brush (`third_party/brush`): brush parses and
 //! runs the shell language, Fude chooses how the shell meets the OS through
-//! brush's `ShellExtensions` seam. On the host, that is brush's default
-//! platform layer, with Fude's launcher wrapped around it.
+//! brush's `ShellExtensions` seam, and adds its own prompt, editor and builtins.
 
+pub mod backend;
+pub mod capture;
+pub mod config;
 pub mod launcher;
+pub mod prompt;
+pub mod style;
 
+use brush_builtins::ShellBuilderExt as _;
 use brush_core::extensions::{DefaultErrorFormatter, DefaultProcessLauncher, ShellExtensionsImpl};
+
+/// The launcher Fude runs brush with on the host.
+pub type HostLauncher = launcher::LoggingLauncher<DefaultProcessLauncher>;
 
 /// The shell extensions Fude runs brush with on the host: brush's own
 /// launcher, wrapped in Fude's [`launcher::LoggingLauncher`].
-pub type FudeExtensions =
-    ShellExtensionsImpl<DefaultErrorFormatter, launcher::LoggingLauncher<DefaultProcessLauncher>>;
+pub type FudeExtensions = ShellExtensionsImpl<DefaultErrorFormatter, HostLauncher>;
 
 /// A brush shell running with Fude's extensions.
 pub type FudeShell = brush_core::Shell<FudeExtensions>;
+
+/// How to set up a shell.
+#[derive(Default)]
+pub struct ShellOptions {
+    /// Reading commands from a terminal.
+    pub interactive: bool,
+    /// Running a `-c` command string.
+    pub command_mode: bool,
+}
+
+/// Builds a Fude shell with the given launcher. bash's profile and rc files are
+/// never read; Fude's init file is loaded separately ([`config::load_init`]).
+///
+/// # Errors
+///
+/// If brush can't build the shell.
+pub async fn build_shell<SE: brush_core::ShellExtensions>(
+    options: &ShellOptions,
+    launcher: SE::ProcessLauncher,
+) -> Result<brush_core::Shell<SE>, brush_core::Error> {
+    let mut shell = brush_core::Shell::builder_with_extensions::<SE>()
+        .interactive(options.interactive)
+        .command_string_mode(options.command_mode)
+        .read_commands_from_stdin(!options.command_mode)
+        .profile(brush_core::ProfileLoadBehavior::Skip)
+        .rc(brush_core::RcLoadBehavior::Skip)
+        .shell_name(String::from("fude"))
+        .shell_product_display_str(format!("fude {}", env!("CARGO_PKG_VERSION")))
+        .shell_version(env!("CARGO_PKG_VERSION").to_string())
+        .process_launcher(launcher)
+        .default_builtins(brush_builtins::BuiltinSet::BashMode)
+        .build()
+        .await?;
+    if options.interactive {
+        // brush's own editor (the fallback) shows the same default prompt.
+        let _ = shell.set_env_global("PS1", brush_core::ShellVariable::new(prompt::default_ps1()));
+    }
+    Ok(shell)
+}

@@ -19,7 +19,10 @@ brush-core = { path = "../third_party/brush/brush-core" }
 brush-builtins = { path = "../third_party/brush/brush-builtins" }
 # brush's own line editor (vt) for now; reedline comes later.
 brush-interactive = { path = "../third_party/brush/brush-interactive", features = ["vt"] }
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync"] }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync", "time"] }
+hostname = "0.4.2"
+nu-ansi-term = "0.50.3"
+sumi-style = { path = "../crates/sumi-style" }
 
 [dev-dependencies]
-tokio = { version = "1.52.3", features = ["rt", "macros"] }
+tempfile = "3.27.0"

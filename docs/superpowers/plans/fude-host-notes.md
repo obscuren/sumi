@@ -46,3 +46,14 @@ Status: 2026-12-07. Fude is built on brush (decision: Fude spec `2026-12-06-fude
 - Job control: children from `from_future` have no pid, so `$!`, `jobs -p`, `kill` and Ctrl-Z don't reach them; needs a small brush patch to give such children an ID.
 - reedline as the editor (fish-style hints, menus), after brush's own `vt` editor.
 - Fude's features: peek, the prompt, `only` (narrowing).
+
+## Fude features on the host
+
+Spec: Fude spec §1–4. Choices the spec doesn't settle are marked [proposal].
+
+### 1. Prompt and config
+- Default prompt `user@host path $`: user and host in the theme's blue (`sumi_style::ANSI[4]`), the path dimmed (`ANSI[8]`), `~` for home. 24-bit ANSI escapes (`fude/src/style.rs`).
+- A `prompt` function in init replaces it; its output is the prompt. [proposal] It runs on a copy of the shell with stdin from the null device and a 2 s limit, so it can read `$?` and variables but can't change them.
+- Options, off by default. [proposal] They are variables: `FUDE_PROMPT_GIT=1` adds the branch, read from `.git/HEAD`, so no `git` program is needed. `FUDE_PROMPT_STATUS=1` adds a non-zero exit code in red.
+- Config: `~/.config/fude/init` (or `$XDG_CONFIG_HOME/fude/init`), run as a Fude script; bash's profile and rc files are never read. [proposal] `FUDE_INIT=path` overrides the location. Init runs only for interactive shells, not for `fude -c` or scripts, as with bash's rc.
+- brush's own editor (the fallback) gets the same default through `PS1`.
