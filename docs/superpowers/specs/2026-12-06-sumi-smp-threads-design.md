@@ -87,6 +87,7 @@ Two smaller choices with real alternatives:
 ### 5.1 Start-up [proposal]
 - The bootstrap core (BSP) asks Limine for the other cores (the MP request) and starts each one (AP) at a kernel entry with its own boot stack.
 - Each AP sets itself up in this order: its own GDT and TSS; the shared IDT; its own guarded IST stacks for #DF, NMI and #MC (the #DF stack becomes a guarded kernel stack, fixing the follow-up); its `PerCpu` and GS base; CR4 bits (SMEP, SMAP, OSFXSR, OSXMMEXCPT, OSXSAVE) and XCR0; the syscall MSRs (`syscall::init` runs on every core); its local APIC and timer (the BSP's calibration is reused); its idle thread. Then it reports in and enters the scheduler.
+  - *As built:* CR0.WP, SMEP/SMAP and the FPU set-up (CR0/CR4 bits and XCR0, `fpu::init_core`) come before the `PerCpu` and GS base, so the `PerCpu` records the core's SMAP flag after CR4 is set; the order is otherwise as listed (`cpu::init_core`). Harmless: nothing in between uses per-core state.
 - Core numbers are dense indices 0..n (the BSP is 0), separate from APIC ids. `MAX_CPUS = 64`, so a set of cores fits one `u64` mask. Cores beyond it are left parked, with a warning. [builder: the constant]
 - An AP that does not report in within a bounded time is logged as failed, and the system runs without it. The boot line lists the cores that came up.
 - The TSC is assumed invariant and synchronised across cores (true in QEMU). Each AP compares its TSC with the BSP's at start-up and warns if they differ by more than a bound. [builder: the bound] Real hardware (phase 16) revisits this.
@@ -126,7 +127,11 @@ These come from the follow-ups file, "Phase 5":
 
 ### 6.1 Threads in the scheduler [proposal]
 - A thread becomes an `Arc<Thread>` with its own small `IrqSpinLock` for its scheduling state (state, priority, the core it last ran on, wait state). Run queues hold `Arc<Thread>`s. The global thread table leaves the hot path: switching, waking and finding the current thread never take a global lock. A registry of threads may remain for listing and tests. [builder]
-- **Lock order:** waiter lists, then a thread's own lock, then a core's run-queue lock. A core never holds two run-queue locks at once, except when stealing, which takes them in core-index order.
+- **Lock order** (as built; controller rulings S13 and Task 10), outermost first, in two chains:
+  1. waiter lists (futex buckets among them), then a core's timer-queue lock, then a thread's own lock, then a core's run-queue lock (and the reaper's queue);
+  2. a process's thread-list lock, then the thread registry, a thread's own lock and a core's run-queue lock, in that order. The thread-list lock also nests the process's handle-table lock (`start_created` inserts a new thread's handle under it).
+
+  Waiter lists and timer queues never nest with a thread-list lock, in either direction. A core never holds two run-queue locks at once: stealing takes the victim's run-queue lock alone, then the stolen thread's lock and its own run-queue lock.
 - Kernel threads have priorities too (§6.2). Each core's idle thread runs below every level and is never queued.
 
 ### 6.2 Priorities [decided: 32 levels and job ceilings; mechanics proposal]

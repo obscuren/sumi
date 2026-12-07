@@ -31,10 +31,15 @@
 //! but for the process object itself: its `Arc` (with its name), which lives on while someone
 //! holds a handle to it (or to one of its threads), to read its status.
 //!
-//! The list's lock comes before the registry, every thread's own lock and every run queue
-//! (see `sched`'s "Locks"): a thread starts, and siblings are killed, under it. No last
-//! reference to a thread is dropped under it: a thread in `live` keeps itself alive until it
-//! is reaped, which comes only after it has left `live`.
+//! The list's lock comes before the registry, every thread's own lock and every run queue,
+//! and it nests the process's handle-table lock ([`Process::start_created`] puts a new
+//! thread's handle in under it); waiter lists, futex buckets and timer queues never nest with
+//! it, in either direction. The full order is `sched`'s "Locks": waiter lists (futex buckets
+//! among them), then a core's timer queue, then a thread's own lock, then a core's run queue;
+//! and a process's list of threads, then the registry, a thread's own lock and a core's run
+//! queue. A thread starts, and siblings are killed, under the list's lock. No last reference
+//! to a thread is dropped under it: a thread in `live` keeps itself alive until it is reaped,
+//! which comes only after it has left `live`.
 //!
 //! # Starting
 //!
@@ -631,8 +636,8 @@ impl Prepared {
 
     /// Starts the process with `handles` (exactly as many as [`prepare`] was told) in its
     /// bootstrap message, in order. Cannot fail. Returns its pid and the process. If it was
-    /// killed meanwhile ([`Process::kill`]), its first thread starts killed and ends at once, without
-    /// entering user mode.
+    /// killed meanwhile ([`Process::kill`]), its first thread starts killed and ends at once,
+    /// without entering user mode.
     pub fn start(self, handles: impl IntoIterator<Item = (Object, u32)>) -> (u64, Arc<Process>) {
         let Prepared {
             process,
@@ -728,6 +733,7 @@ mod tests {
         TEST_BLOCKER_ELF, TEST_CHAN_STORM_ELF, TEST_EXIT_ZERO_ELF, TEST_FPU_TLS_ELF,
         TEST_HANDLE_RULES_ELF, TEST_HOARDER_ELF, TEST_PINGPONG_ELF, TEST_SIMD_FAULT_ELF,
         TEST_SPAWN_FAULT_ELF, TEST_SPAWN_RULES_ELF, TEST_SPAWNER_ELF, TEST_SPIN_ELF,
+        TEST_THREAD_STORM_ELF,
     };
 
     const KILLED: ExitStatus = Killed {
@@ -1486,6 +1492,81 @@ mod tests {
         kinfo!(tag: "sched", "chan_storm: the ring ended on cores {ended:#b}");
         drop(ring);
         assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    /// Kernel stacks [`thread_storm_survives`] makes and frees before it counts free frames.
+    const STORM_WARM_STACKS: usize = 256;
+
+    ktest!(thread_storm_survives, {
+        // Spec §11: eight `thread_storm` processes of four threads each, in a ring of channels,
+        // for 20 s: channel traffic, futex mutexes, `thread_create`/join, map/unmap, and
+        // victims they start and kill, on every core at once. Each exits with 0 only if every
+        // check of its own held; then the job's usage is back at zero and no frame is lost.
+        //
+        // Warm up: the kernel-stack window's page tables stay once made, so first make and
+        // free more stacks than the storm can hold at once (8 × (4 threads + a child) + 8
+        // victims × 4 threads, plus threads not yet reaped), so that it needs no new one.
+        let warm: Vec<_> = (0..STORM_WARM_STACKS)
+            .map(|_| crate::mm::kstack::alloc().expect("room for a kernel stack"))
+            .collect();
+        warm.into_iter().for_each(crate::mm::kstack::free);
+        const RING: usize = 8;
+        let job = child_job(JobLimits::UNLIMITED);
+        let (frames, root) = (pmm::free_frames(), Job::root().usage());
+        let elf = MemoryObject::create(&job, TEST_THREAD_STORM_ELF.len() as u64)
+            .expect("room for the image");
+        elf.write(0, TEST_THREAD_STORM_ELF).expect("in range");
+        let (mut writes, mut reads): (Vec<_>, Vec<_>) = (0..RING)
+            .map(|_| {
+                let (w, r) = channel::create(&job).expect("room for a channel");
+                (Some(w), Some(r))
+            })
+            .unzip();
+        let start = time::nanos_since_boot();
+        let storm: Vec<Arc<Process>> = (0..RING)
+            .map(|i| {
+                // Process i writes channel i, and reads channel i-1.
+                let next = writes[i].take().expect("each write end once");
+                let prev = reads[(i + RING - 1) % RING]
+                    .take()
+                    .expect("each read end once");
+                spawn(
+                    &job,
+                    TEST_THREAD_STORM_ELF,
+                    "thread_storm",
+                    Identity::ROOT,
+                    vec![
+                        (Object::Channel(next), END_RIGHTS),
+                        (Object::Channel(prev), END_RIGHTS),
+                        (Object::Job(job.clone()), JOB_RIGHTS),
+                        (Object::Memory(elf.clone()), VMO_RIGHTS),
+                        (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                    ],
+                    b"next\0prev\0job\0elf\0debug_log\0",
+                )
+                .expect("thread_storm loads")
+                .1
+            })
+            .collect();
+        drop(elf);
+        for p in &storm {
+            assert_eq!(
+                wait_ended_within(p, 90_000_000_000),
+                Some(Exited(0)),
+                "a storm process failed (see its exit code's meaning in the program), or did \
+                 not end within 90 s"
+            );
+        }
+        let ms = (time::nanos_since_boot() - start) / 1_000_000;
+        let ended = storm
+            .iter()
+            .filter_map(|p| p.ended_on())
+            .fold(0u64, |m, c| m | 1 << c);
+        kinfo!(tag: "sched", "thread_storm_survives: ended after {ms} ms, on cores {ended:#b}");
+        drop(storm);
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(Job::root().usage(), root);
+        assert_eq!(pmm::free_frames(), frames);
     });
 
     ktest!(spawn_fails_without_a_process_slot, {

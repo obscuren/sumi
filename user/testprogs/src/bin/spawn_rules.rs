@@ -107,7 +107,7 @@ fn main() -> i64 {
     );
     args.nhandles = 1;
     args.handles = KERNEL_PTR as *const u32;
-    args.names = b"a\0".as_ptr();
+    args.names = c"a".as_ptr().cast();
     args.names_len = 2;
     check!(
         11,

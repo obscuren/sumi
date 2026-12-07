@@ -135,7 +135,7 @@ fn main() -> i64 {
     // Addresses: kernel half or past the top is Fault, unaligned is Invalid.
     check!(46, vmo_map(h, KERNEL_PTR, 0) == Err(Error::Fault));
     check!(47, vmo_map(h, LAST_USER_PAGE, 0) == Err(Error::Fault));
-    check!(48, vmo_map(h, u64::MAX & !0xfff, 0) == Err(Error::Fault));
+    check!(48, vmo_map(h, !0xfff, 0) == Err(Error::Fault));
     check!(49, vmo_map(h, C + 1, 0) == Err(Error::Invalid));
     check!(50, vmo_map(h, C + 0x800, 0) == Err(Error::Invalid));
 

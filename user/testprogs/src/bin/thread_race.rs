@@ -115,8 +115,9 @@ fn syscall() -> i64 {
     if spawn_thread(STACK, exit_mid_way, 0).is_err() {
         return 2;
     }
+    let (out, inn) = (&raw const OUT, &raw mut IN);
     // SAFETY: only this thread touches the buffers.
-    let (out, inn) = unsafe { (&*(&raw const OUT), &mut *(&raw mut IN)) };
+    let (out, inn) = unsafe { (&*out, &mut *inn) };
     let mut info = MsgInfo::default();
     for _ in 0..100_000 {
         check!(3, channel_write(a, out, &[]) == Ok(()));

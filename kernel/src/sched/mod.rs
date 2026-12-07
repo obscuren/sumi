@@ -142,15 +142,15 @@
 //!
 //! [`kill`] marks a user thread killed (its process ends: see `process`'s "Life and death"),
 //! raises it to [`KERNEL_PRIORITY`], and wakes it if it is blocked in [`block_on`], which
-//! never blocks a killed thread (it returns [`Wake::Killed`], and the system call returns). The one wait a kill does not end is [`block_on_unkillable`], a kernel
-//! `sync::Mutex` waiting for its turn: the kill only wakes it, it blocks again, and the system
-//! call returns once it has had the lock. The thread ends with
-//! `Killed { vector: KILL_BY_MANAGE }` at its next kernel exit or entry ([`exit_if_killed`]):
-//! returning from a system call, or an interrupt in ring 3. A thread running on another core
-//! is sent a reschedule IPI, which is such an entry if it runs in ring 3; and the timer
-//! interrupts every thread within a tick anyway. So it ends at once even if it never makes a
-//! system call. It never ends from inside a system call body, where references it holds on its
-//! stack would never be dropped.
+//! never blocks a killed thread (it returns [`Wake::Killed`], and the system call returns).
+//! The one wait a kill does not end is [`block_on_unkillable`], a kernel `sync::Mutex`
+//! waiting for its turn: the kill only wakes it, it blocks again, and the system call returns
+//! once it has had the lock. The thread ends with `Killed { vector: KILL_BY_MANAGE }` at its
+//! next kernel exit or entry ([`exit_if_killed`]): entering or returning from a system call, or
+//! an interrupt in ring 3. A thread running on another core is sent a reschedule IPI, which is
+//! such an entry if it runs in ring 3; and the timer interrupts every thread within a tick
+//! anyway. So it ends at once even if it never makes a system call. It never ends from inside a
+//! system call body, where references it holds on its stack would never be dropped.
 //!
 //! # Waiting
 //!
@@ -175,16 +175,22 @@
 //!
 //! # Locks
 //!
-//! Order: waiter lists (futex buckets among them), then a core's timer queue, then a thread's
-//! own lock (`Thread::sched`), then a core's run queue (and the reaper's queue). Never two
-//! threads' locks at once, never
-//! two timer-queue locks, and never two run-queue locks (stealing takes the victim's queue
-//! lock alone, then the thread's and its own). The registry ([`THREADS`]) is taken alone, or
-//! under a process's list of threads, which comes before it and before every lock here: a
-//! process starts its threads ([`start`]) and kills them ([`kill`]) under that list's lock,
-//! and a thread ending ([`end`]) takes it with nothing else held. All are `IrqSpinLock`s, so a
-//! timer tick can never interrupt a holder (on the same CPU) and deadlock against it. No last
-//! reference to a thread is dropped under any of them.
+//! The full order (controller ruling S13), outermost first, in two chains:
+//! 1. waiter lists (futex buckets among them), then a core's timer queue, then a thread's own
+//!    lock (`Thread::sched`), then a core's run queue (and the reaper's queue);
+//! 2. a process's list of threads (`process`'s "Life and death"), then the registry
+//!    ([`THREADS`]), a thread's own lock and a core's run queue, in that order. The list's
+//!    lock also nests the process's handle-table lock: `Process::start_created` puts a new
+//!    thread's handle in under it.
+//!
+//! Waiter lists and timer queues never nest with a process's list of threads, in either
+//! direction. A process starts its threads ([`start`]) and kills them ([`kill`]) under its
+//! list's lock, and a thread ending ([`end`]) takes it with nothing else held. The registry is
+//! taken alone, or under a process's list. Never two threads' locks at once, never two
+//! timer-queue locks, and never two run-queue locks (stealing takes the victim's queue lock
+//! alone, then the thread's and its own). All are `IrqSpinLock`s, so a timer tick can never
+//! interrupt a holder (on the same CPU) and deadlock against it. No last reference to a thread
+//! is dropped under any of them.
 
 mod runqueue;
 mod thread;

@@ -95,12 +95,16 @@ static GATE: AtomicU32 = AtomicU32::new(0);
 static OTHER: AtomicU32 = AtomicU32::new(0);
 /// How many of the three waiters have returned from `futex_wait`.
 static WOKEN: AtomicU32 = AtomicU32::new(0);
+/// The index of each waiter in the order they returned from `futex_wait` (`u32::MAX`: none
+/// yet).
+static WOKEN_ORDER: [AtomicU32; 3] = [const { AtomicU32::new(u32::MAX) }; 3];
 
-/// One of the three waiters of [`rules`]: waits on [`GATE`] while it holds 0 (at most 30 s);
-/// exits with 0 once woken, else with 1.
-extern "C" fn gate_waiter(_: usize) -> ! {
+/// Waiter `index` of the three of [`rules`]: waits on [`GATE`] while it holds 0 (at most
+/// 30 s), then notes its index in [`WOKEN_ORDER`]; exits with 0 once woken, else with 1.
+extern "C" fn gate_waiter(index: usize) -> ! {
     let woke = futex_wait(&GATE, 0, deadline_after(30 * SECOND));
-    WOKEN.fetch_add(1, Ordering::SeqCst);
+    let slot = WOKEN.fetch_add(1, Ordering::SeqCst) as usize;
+    WOKEN_ORDER[slot].store(index as u32, Ordering::SeqCst);
     thread_exit(if woke.is_ok() { 0 } else { 1 })
 }
 
@@ -149,16 +153,17 @@ fn rules(ctl: Handle) -> i64 {
     check!(23, futex_wake(&WORD, 10) == Ok(0));
     check!(24, futex_wake(&WORD, 0) == Ok(0));
 
-    // Three waiters on GATE. The kernel test tells us once it sees all three blocked.
+    // Three waiters on GATE, started one at a time: the kernel test tells us once it sees
+    // each one blocked, so they block (and are queued) in index order.
+    check!(31, report(ctl, b"waiting\0", &[&GATE]));
     let mut waiters = [ThreadHandle(Handle(0)); 3];
-    for waiter in &mut waiters {
-        match spawn_thread(STACK, gate_waiter, 0) {
+    for (index, waiter) in waiters.iter_mut().enumerate() {
+        match spawn_thread(STACK, gate_waiter, index) {
             Ok(h) => *waiter = h,
             Err(_) => return 30,
         }
+        check!(32, receive(ctl));
     }
-    check!(31, report(ctl, b"waiting\0", &[&GATE]));
-    check!(32, receive(ctl));
     // A wake of another word, or of none, wakes nobody.
     check!(33, futex_wake(&OTHER, 3) == Ok(0));
     check!(34, futex_wake(&GATE, 0) == Ok(0));
@@ -174,11 +179,16 @@ fn rules(ctl: Handle) -> i64 {
         wait_one(ctl, 0, deadline_after(20 * MS)) == Err(Error::TimedOut)
     );
     check!(38, WOKEN.load(Ordering::SeqCst) == 2);
+    // Oldest first: the two woken are waiters 0 and 1 (in either order: they may run in
+    // either order once woken), never 2.
+    let first_two = [&WOKEN_ORDER[0], &WOKEN_ORDER[1]].map(|w| w.load(Ordering::SeqCst));
+    check!(43, first_two == [0, 1] || first_two == [1, 0]);
     check!(39, futex_wake(&GATE, 1) == Ok(1));
     for waiter in waiters {
         check!(40, waiter.join() == Ok(exited(0)));
     }
     check!(41, WOKEN.load(Ordering::SeqCst) == 3);
+    check!(44, WOKEN_ORDER[2].load(Ordering::SeqCst) == 2);
     check!(42, futex_wake(&GATE, 1) == Ok(0));
     0
 }

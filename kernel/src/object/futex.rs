@@ -442,9 +442,12 @@ mod tests {
         assert_eq!(&report.bytes()[..8], b"waiting\0", "{:?}", p.status());
         let gate = words(report.bytes(), true);
         drop(report);
-        // All three are blocked on it before the program wakes any.
-        await_waiters(p.pid, &gate, 3);
-        send(&ctl, b"go");
+        // The program starts its three waiters one at a time: each is blocked on the futex
+        // (behind those before it) before the next starts, and all three before it wakes any.
+        for n in 1..=3 {
+            await_waiters(p.pid, &gate, n);
+            send(&ctl, b"go");
+        }
         assert_eq!(
             ended_within(&p, 30 * SECOND),
             Some(ExitStatus::Exited(0)),

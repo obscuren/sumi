@@ -13,64 +13,68 @@ Closed by phase 4 (branch `phase4`); kept here as a record.
 - **Done (d0043ff).** The smaller items: #BP logs through serial only; the breakpoint test drops `nomem`; the `len == 0` duplicate and the `IrqOff` duplicate are gone; #DE, `int3` and the TF bit have tests; `xtask test` says when host tests failed; the ktest slice provenance is fixed. (`sched::spawn_user` is gone since the phase 4 final review.)
 - **Left over, moved to "Dev tooling":** `UnmapError` still folds `InvalidFrameAddress` into `NotMapped`, and no test covers `map_mmio` with length 0 (it asserts).
 
-## Phase 5: SMP
+## Phase 5: SMP — done
 
-**Carried from phase 4** (its final review; see `.superpowers/sdd/2026-12-06-sumi-phase4-ipc/progress.md`):
-- **Fault-tolerant copy-out.** `channel_read` copies to user memory after the message left its queue, and `spawn` writes the process handle (`kernel/src/user/syscalls/process.rs`, the `copy_to_user(out, ..)` after `start`) after the commit. Both rely on the ranges, checked before, staying mapped: true while a process has one thread. Once threads can unmap, a fault there must not lose the message or the handle.
-- **`still_named` may drop the last `Arc<Process>`** under SMP (a wait-set readiness check), so a process could be torn down inside it.
-- **The address-space `SpinLock` should become a sleeping lock** once processes have several threads (it spins while a preempted holder waits for the CPU). Its rule stays: never taken with interrupts off (the `space` field of `Process`).
-- **The channel cycle walk may drop the last channel reference** under the global owner lock (`OWNER_LOCK`) under SMP. No teardown work happens there today, so it is safe, but it is a drop under an interrupts-off lock.
-- **Deadline scanning needs a timer queue.** When the earliest deadline passes, the scheduler scans the whole thread table.
-- **Relative timeouts (ruling R16).** `wait_one` and `waitset_wait` take a timeout relative to the call because there is no clock syscall. An absolute clock syscall would change that ABI.
-- **The global owner lock is taken by every channel read and write.** Take it only when a message carries channel ends.
-- **`wait_one` holds a strong `Arc<End>` while blocked.** With one thread per process nobody else can close the end meanwhile; with several threads this breaks the reasoning of ruling R15 (waits never keep an object open).
-- **FPU/SSE/MXCSR state and the user FS/GS base are not context-switched.** (Moved here from "Before phase 6"; one entry.) This must land before untrusted or concurrent programs run:
-  - Without it, state leaks across processes.
-  - One process can also get another killed through #MF or #XM.
-  - Today every program is built soft-float, so nothing can trigger this.
-- **Kernel-target clippy is not run** by the host build (`cargo clippy --all-targets` skips the kernel crate). It runs clean of errors now, with a few old warnings (`klog.rs`, `kstack.rs`, `wait.rs`); add it to `xtask test` or CI.
+Closed by phase 5 (branch `phase5`); kept here as a record. Commits are on that branch.
 
-**Per-CPU state**
+**Carried from phase 4**
+- **Done (f907325).** Fault-tolerant copy-out: user copies go through `uaccess` (a fault returns `Fault`), and `channel_read` and `spawn` follow a commit-point rule, so a sibling's unmap loses no message or handle.
+- **Done (1ce7ffb).** `still_named` hands the `Arc<Process>` to its caller, which drops it after the readiness check; no last reference is dropped under a spinning lock.
+- **Done (1ce7ffb).** The address-space lock is a sleeping `sync::Mutex`; it is still never taken with interrupts off.
+- **Done (1ce7ffb).** The channel cycle walk keeps the `Arc<Core>`s it visits and drops them after the owner lock.
+- **Done (778f04c).** Deadlines live in per-core timer queues; nothing scans the thread table.
+- **Done (778f04c).** `clock_get`, and wait deadlines that are absolute times on that clock (ruling R16 replaced).
+- **Done (1ce7ffb, 883c33d).** The global owner lock is taken only by a message that carries channel ends.
+- **Done (1ce7ffb).** `wait_one` holds the channel's shared state, never the `End`; closing the handle ends the wait.
+- **Done (4f558c3, 1befd73).** FPU/SSE/MXCSR state (XSAVE) and the FS base are per thread; null data selectors keep the FS base across a ring-3 `iretq`.
+- **Done (61e7952).** Kernel clippy runs in `xtask test`, warnings as errors.
 
-These all need to become per-CPU:
-- the TSS (`gdt::set_kernel_stack` writes one global TSS);
-- the #DF IST1 stack, which is a static with no guard page (make it a guarded kstack);
-- `TICKS`;
-- the SMAP flag.
+**Per-CPU state, scheduler, timekeeping, NMI, pmm, tests** — **done (61e7952 unless noted).** Per-core GDT, TSS, guarded IST stacks for #DF, NMI and #MC, ticks and SMAP flag; `syscall::init` on every core; `tss_segment_unchecked`. The switch hand-off: a thread still switching out is never run elsewhere (e41fbd3, the `on_cpu` rule in 883c33d). `TSC_HZ` is published after `BOOT_TSC`; the clock saturates (528eef0); `timer_ticks` has an upper bound; the APIC calibration asserts a non-zero count; the APIC base MSR's enable and x2APIC bits are checked; the tick hook is an `AtomicPtr`. NMI and #MC take a paranoid GS entry; why #DB needs no IST stack is in `trap.rs` (75ffb8e). `pmm::alloc` scans by word, the word boundary has tests, and `pmm::init` asserts it runs once. `logging_under_preemption` asserts the interleaving; the `kstack.rs` doc says what an overflow does and does not catch; `PerCpu.current` is private.
 
-Also:
-- `syscall::init` (CR4, STAR, LSTAR, SFMASK) must run on every AP.
-- `Descriptor::tss_segment` takes a `&'static TSS`; use `tss_segment_unchecked`.
+**Phase 5 work closed in Task 12** (the last task)
+- A thread killed while in user mode ends at its next system-call entry, before the call runs (spec §8.2), not only on the way out.
+- `ThreadHandle::join` closes the handle on every path.
+- `futex_rules` checks "oldest first" by behaviour (indexed waiters linked in a known order); `fault_kills_whole_process` waits until thread 1 is blocked.
+- The full lock order (ruling S13 plus the thread-list edges of Task 10) is in `sched`'s "Locks", `process`'s module docs and spec §6.
+- Boot order: `fpu::init_core` runs before `percpu::init` (unlike spec §5.1's list, so that `PerCpu` records the SMAP flag after CR4 is set). Harmless; noted in spec §5.1.
+- The `cores` demo runs at boot (`cores  4 threads on cores 0 1 2 3, counter 400000 exact`); `thread_storm_survives` and a 10× soak passed.
 
-**Scheduler**
-- A thread that is still switching out could be picked up and run by another CPU.
-- The sched module doc describes this; fix it with a handoff.
+**Left open on purpose: moved to a later phase** (the spec's non-goals, §2 and §8.4)
+- **Real-time scheduling** (deadlines, CPU budgets, reservations) → when audio or video arrive (no phase yet; after the desktop, phases 8–9). Nothing needs timing guarantees before then, and it needs its own design.
+- **Priority inheritance for mutexes** → with real-time scheduling. Today a low-priority holder can delay a high-priority waiter (priority inversion); job ceilings bound who can cause it.
+- **Futexes shared between processes** → phase 6 or later, when a service needs one. Processes synchronise through channels; shared futexes (keyed by memory object and offset) can be added without changing the private ones.
+- **Thread affinity (pinning)** → when a driver or a benchmark needs it (phase 6 drivers at the earliest). The scheduler places and steals freely; nothing needs pinning yet.
+- **AVX-512 state** → phase 7 (the `std` port, which decides how user code gets SSE) or phase 16 (real hardware). XCR0 enables x87, SSE and AVX only; AVX-512 would grow every thread's save area, and QEMU TCG does not model it.
+- **User-mode `wrfsbase`/`wrgsbase` (CR4.FSGSBASE)** → phase 7 (the `std` port), if the cost of a `set_fs_base` call matters there. It would let user code set the GS base, which every kernel entry would then have to distrust; `set_fs_base` covers TLS meanwhile.
+- **Tickless idle, CPU frequency, power management, hotplug** → phase 16 (real hardware). Under QEMU a 250 Hz tick costs nothing that matters.
+- **`sumi_rt::spawn_thread` never reclaims stacks** → phase 7, before the `std` port builds `std::thread` on it. A program that starts threads forever grows its address space and job charge; `thread_storm` reuses one stack by hand.
 
-**Timekeeping**
-- `time.rs` stores `TSC_HZ` before `BOOT_TSC`; swap the order.
-- `timer_ticks` has no upper bound.
-- The APIC calibration uses `.max(1)`; assert or warn instead.
-- The APIC base MSR's x2APIC and enable bits are not checked.
-- `on_tick` uses a transmute; an `AtomicPtr` would be cleaner.
-
-**NMI and #MC**
-- They run with the user GS base in a few short windows, documented at trap.rs:12–15.
-- Add a paranoid `GS_BASE` check as soon as either handler stops being fatal or touches per-CPU data.
-- #DB has no IST stack. That is safe only while the kernel never programs debug registers.
-
-**pmm**
-- `alloc` scans bit by bit.
-- Tests are missing at the 64-frame word boundary.
-- `pmm::init` silently replaces its state when called twice.
-
-**Tests and docs**
-- `logging_under_preemption` doesn't assert that the threads interleaved.
-- The `kstack.rs` doc claims more than the code guarantees.
-- `PerCpu.current` is `pub` while `kernel_rsp` is private with a setter.
+**Deferred minors from the phase 5 task reviews** (each kept as is for now, with the reason)
+- No test pins the paranoid-entry no-swap branch (an NMI from ring 0 with the kernel GS base, `int 2`). The swap branch is tested (`nmi_in_swapgs_window_finds_percpu`); the other is the plain path.
+- `set_priority` now tells the thread's core (883c33d), but no test checks that raising a ready thread, or lowering a running one on another core, reschedules within less than a tick. The tick bounds it anyway.
+- After `set_priority` on a thread popped but not yet running, the core's published `running` level is stale until it runs (at most a tick). No idle core is kicked when the `on_cpu` rule forces `last_cpu` (also within a tick).
+- `TimerQueue::insert` walks from the head, O(n) with interrupts off. Fine at this scale; a walk from the tail would make the common case (a later deadline) O(1).
+- `WaiterList::for_each_waiter` is still `pub`; only `object::wait` itself calls it.
+- The AP clock check is one-sided: it warns only if an AP's clock reads behind core 0's start time.
+- `idt::dispatch` takes the global `HANDLERS` `IrqSpinLock` on every interrupt of every core. An atomic per-vector table would avoid the shared line; not measurable under TCG.
+- A late AP may register its idle thread in `THREADS` in the window between the second `STARTING` check and the `JOINING` CAS. The leak is bounded (one idle thread) and causes no collision.
+- `no_drop_under_spinlock` covers only `WaitSet::remove`; `mutex_hands_off_in_order` is weak against barging; `mutex_across_cores` keeps a core index across a switch (test code only).
+- `sched/mod.rs` is about 2300 lines; its ktest helpers could move to `sched/testing.rs`.
+- `switch_handoff_stress` cannot detect the removal of the `on_cpu` rule; the argument for the rule is kept in the module docs.
+- `tick_check_steals_from_a_busy_core`: `assert!(!hog_done)` is vacuous; the 8 ms bound has about 2× margin under TCG (it held through the soak); the third spinner's placement relies on the `least_loaded` tie-break.
+- In `channel_read`, a losing reader's `Peeked` buffer keeps up to 64 KiB of payload uncharged for a moment; `Arc::new(bytes)` is infallible on the user path (phase 4 practice).
+- The FPU isolation tests miss the AVX upper halves, the x87 registers and tag word, and `KERNEL_GS_BASE`.
+- The Task 10 race tests (`create_racing_exit`, `exit_while_sibling_in_syscall`) do not assert that the race happened; they log `REFUSED_ENDING` and `KILLED_IN_SYSCALL`.
+- `exit_ends_all_threads` records the core each spinner started on, not the one it spins on at exit.
+- The S7 test (`spinners_at_31_do_not_stop_teardown`) kills through the kernel `Arc`, not a user handle. Equivalent: `process_kill` calls the same `Process::kill`.
+- No multi-core test covers the `map_object` rollback shootdown.
+- `futex_no_lost_wakeup` logs the cores its two threads ran on but does not assert they differ.
+- `futex_mutex_counter_exact` cannot detect a missing kernel futex: the mutex would fall back to spinning and still count exactly.
+- Checked and already fixed, so not carried: `smap_enabled()` without interrupts off (a core whose SMAP support differs is left out by `cpu::init_core`, and the doc says why the answer holds); `CoreSched::check_now` (now read by `preempt_if_asked`).
 
 ## Before phase 6: untrusted or concurrent user programs
 
-- **Moved to phase 5:** FPU/SSE/MXCSR and FS/GS context switching (see there).
+- **Done in phase 5:** FPU/SSE/MXCSR and FS base context switching (see there).
 - **Done (f9f4109, phase 4 Task 7).** `AddressSpace::drop` no longer frees every lower-half frame: address spaces record their memory-object mappings, and dropping one unmaps object pages without freeing them.
 - **Mostly done (cbbee11, phase 4 Task 8).** Thread detach: every process started by `user::process::spawn` runs detached and the reaper thread reaps it. Left: kernel threads (`spawn_kernel`) are still joinable only, so `kmain` still leaves a zombie when it returns.
 
@@ -102,6 +106,14 @@ Also:
 
 **When there is no framebuffer**, the banner isn't the first log line.
 
+
+## Phase 16: real hardware
+
+**Carried from phase 5** (QEMU TCG does not model these):
+- **AMD "SYSRET SS attributes" erratum (ruling S12).** `sysret` with a null SS can leave ring 3 with an unusable SS on AMD CPUs (Linux `X86_BUG_SYSRET_SS_ATTRS`). Reload SS with `KERNEL_DS` on a switch when it is null, as Linux does on AMD.
+- **#XM delivery is untested (ruling S18).** TCG never raises #XM; an unmasked SSE exception only sets the flag. Test it on KVM or hardware. Also make `simd_fault_kills_only_its_process` accept `Killed { vector: 19 }` or `Exited(2)` under TCG, so a QEMU that does deliver #XM still passes.
+- **Intel null-selector behaviour.** Fixed in phase 5 (1befd73) by loading null DS/ES/FS/GS. Verify on hardware that a ring-3 `iretq` keeps the FS base.
+- **TSC.** The clock assumes an invariant TSC synchronised across cores (spec §5.1); the AP check only warns. Revisit with the target PC.
 
 ## Dev tooling (any time)
 

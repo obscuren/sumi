@@ -42,12 +42,13 @@
 //! thread ends with `ExitStatus::Killed { vector }`, and so does its process, unless it was
 //! ending already; its other threads are killed (`sched::exit_killed`, and `process`'s "Life
 //! and death"). That includes #MF (16) and #XM (19), a floating-point exception the thread
-//! unmasked: its FPU/SSE state is its own (`fpu`), so the exception is its alone. Every other exception but #BP is a kernel bug and panics (#MF and #XM included:
-//! the kernel is soft-float and runs no instruction that raises them), with one exception: a
-//! kernel page fault at a fault site of `uaccess` on a user address (below `USER_TOP`), with
-//! an error code of an ordinary data access, resumes at that site's fixup, which returns
-//! `Fault` (see `uaccess`). A kernel #BP is reported on serial (never through the log lock)
-//! and execution continues.
+//! unmasked: its FPU/SSE state is its own (`fpu`), so the exception is its alone. Every other
+//! exception but #BP is a kernel bug and panics (#MF and #XM included: the kernel is
+//! soft-float and runs no instruction that raises them), with one exception: a kernel page
+//! fault at a fault site of `uaccess` on a user address (below `USER_TOP`), with an error code
+//! of an ordinary data access, resumes at that site's fixup, which returns `Fault` (see
+//! `uaccess`). A kernel #BP is reported on serial (never through the log lock) and execution
+//! continues.
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};

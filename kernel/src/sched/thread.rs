@@ -196,7 +196,7 @@ impl Thread {
 
     /// A new, Ready user thread of `parts.process`, like [`Thread::new`], with the user
     /// registers `parts.context` and its charges. `None` if there is no memory for the kernel
-    /// stack or the exit signal (everything passed in is dropped then).
+    /// stack (everything passed in is dropped then); `ExitSignal::new()` cannot fail.
     pub fn new_user(
         start: extern "C" fn(usize) -> !,
         arg: usize,

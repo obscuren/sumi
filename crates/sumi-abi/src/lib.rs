@@ -186,8 +186,9 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// `identity` is not null and not readable; for `identity.authority` `BadHandle`, `WrongType`
 /// or `AccessDenied` (spawning as another identity needs the identity authority with
 /// [`rights::SPAWN_AS`]); `Invalid` if `identity.ngroups` passes [`MAX_GROUPS`]; `Fault` if
-/// the handle list, the names or the name are not readable, or `out_process` is not writable; `Invalid` if the name is not UTF-8 or the names
-/// do not match the handles; for a listed handle `BadHandle`, `AccessDenied` (no
+/// the handle list, the names or the name are not readable, or `out_process` is not
+/// writable; `Invalid` if the name is not UTF-8 or the names do not match the handles; for a
+/// listed handle `BadHandle`, `AccessDenied` (no
 /// [`rights::TRANSFER`]) or `Invalid` (listed twice); then, as they are met, `NoMemory` if the
 /// caller's job has no room for a copy of the image, `NoMemory` if the job has no room for
 /// another process, `Invalid` if the image is not a valid executable, `NoMemory` if the job has
@@ -206,7 +207,8 @@ pub const SYS_PROCESS_STATUS: u64 = 20;
 /// and ends; one running in user mode ends at its next entry into the kernel, which the kernel
 /// forces at once (an interrupt to its core; the timer tick within a time slice anyway).
 /// [`SIG_EXITED`] is raised once its last thread has ended and everything the process held
-/// has been released. Killing a process that has ended, or is ending, does nothing. Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`.
+/// has been released. Killing a process that has ended, or is ending, does nothing. Errors:
+/// for `h` `BadHandle`, `WrongType` or `AccessDenied`.
 pub const SYS_PROCESS_KILL: u64 = 21;
 /// `job_create(parent, limits: *const JobLimits)`: creates a job below the job `parent`, which
 /// needs [`rights::SPAWN`], with `limits` (each counts the new job's whole subtree, on top of
@@ -277,7 +279,9 @@ pub const SYS_DEBUG_OPEN_PROCESS: u64 = 27;
 /// Every thread, a process's first one included, is charged to the process's job: one unit of
 /// [`JobLimits::threads`], its kernel stack's frames and some kernel memory, all released once
 /// it has ended, except the thread object itself, which stays charged while a handle to it is
-/// open. It acts on the caller alone and needs no handle; the job's limits contain it.
+/// open. An open thread handle also keeps the thread's process object charged (its fixed size,
+/// its name and its exit signal) until it is closed, even after the process has ended. It acts
+/// on the caller alone and needs no handle; the job's limits contain it.
 ///
 /// Errors: `Invalid` if `entry` or `stack_top` is not a user address (at or above the top of
 /// user space, `0x0000_8000_0000_0000`); `NoMemory` if the job has no room for another

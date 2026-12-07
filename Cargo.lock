@@ -36,6 +36,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cores"
+version = "0.1.0"
+dependencies = [
+ "sumi-rt",
+]
+
+[[package]]
 name = "echo"
 version = "0.1.0"
 dependencies = [

@@ -218,8 +218,8 @@ mod tests {
         assert_eq!(dispatch(0, [0; 6]), Error::BadSyscall as i64);
         assert_eq!(dispatch(999, [0; 6]), Error::BadSyscall as i64);
         // A kernel thread has no process, so no handles: every handle is bad, and
-        // `waitset_create`, `thread_create` and `thread_self` have no table to put one in. (The argument checks behind a valid
-        // handle are covered by the user-mode tests.)
+        // `waitset_create`, `thread_create` and `thread_self` have no table to put one in.
+        // (The argument checks behind a valid handle are covered by the user-mode tests.)
         for nr in [
             SYS_DEBUG_WRITE,
             SYS_HANDLE_CLOSE,

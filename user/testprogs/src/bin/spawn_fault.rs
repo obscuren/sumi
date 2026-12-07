@@ -40,7 +40,7 @@ fn main() -> i64 {
         elf_vmo: elf.0,
         handles: handles.as_ptr(),
         nhandles: 1,
-        names: b"debug_log\0".as_ptr(),
+        names: c"debug_log".as_ptr().cast(),
         names_len: 10,
         identity: core::ptr::null(),
         name: b"never".as_ptr(),

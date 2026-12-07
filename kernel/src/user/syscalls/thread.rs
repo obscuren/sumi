@@ -144,7 +144,7 @@ mod tests {
     use crate::object::job::Job;
     use crate::object::wait::{self, Waitable};
     use crate::object::{DEBUG_LOG_RIGHTS, Object};
-    use crate::sched::{self, ExitStatus, Thread};
+    use crate::sched::{self, ExitStatus, Thread, ThreadState};
     use crate::time;
     use crate::user::identity::Identity;
     use crate::user::process::{self, Process};
@@ -341,7 +341,16 @@ mod tests {
             other => panic!("not a thread handle: {other:?}"),
         });
         drop(threads);
-        // Thread 1 is blocked in `wait_one` when thread 2 faults.
+        // Thread 1 is blocked in `wait_one` when thread 2 faults: the kill must wake it.
+        let deadline = time::nanos_since_boot() + 5 * SECOND;
+        while sched::thread_state(one.id) != Some(ThreadState::Blocked) {
+            assert!(
+                time::nanos_since_boot() < deadline,
+                "thread 1 never blocked: {:?}",
+                sched::thread_state(one.id)
+            );
+            sched::sleep(1_000_000);
+        }
         send(&go, b"go");
         assert_eq!(
             ended_within(&p, 5 * SECOND),

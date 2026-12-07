@@ -1,22 +1,24 @@
 //! The first userspace program: starts `echo` as uid 1000 in a limited child job, exchanges a
-//! stamped message with it, and waits for it to exit.
+//! stamped message with it, and waits for it to exit; then starts the `cores` demo in the same
+//! job, waits for it, and logs its exit code.
 #![no_std]
 #![no_main]
 
 use sumi_rt::{
-    JobLimits, MsgInfo, SIG_EXITED, SpawnIdentity, WAIT_FOREVER, bootstrap, channel_create,
-    channel_read_blocking, channel_write, debug_format, debug_write, handle_duplicate, job_create,
-    rights, spawn, wait_one,
+    JobLimits, MsgInfo, SIG_EXITED, STATUS_EXITED, SpawnIdentity, WAIT_FOREVER, bootstrap,
+    channel_create, channel_read_blocking, channel_write, debug_format, debug_write,
+    handle_duplicate, job_create, process_status, rights, spawn, wait_one,
 };
 
 #[unsafe(no_mangle)]
 fn main() -> i64 {
     let mut boot = bootstrap();
-    let (Some(log), Some(root), Some(authority), Some(echo_elf)) = (
+    let (Some(log), Some(root), Some(authority), Some(echo_elf), Some(cores_elf)) = (
         boot.take("debug_log"),
         boot.take("root_job"),
         boot.take("identity_authority"),
         boot.take("echo_elf"),
+        boot.take("cores_elf"),
     ) else {
         return 1;
     };
@@ -72,8 +74,36 @@ fn main() -> i64 {
         ),
     );
 
-    match wait_one(echo, SIG_EXITED, WAIT_FOREVER) {
-        Ok(_) => 0,
-        Err(_) => 8,
+    if wait_one(echo, SIG_EXITED, WAIT_FOREVER).is_err() {
+        return 8;
+    }
+
+    // The cores demo, as uid 1000 in the same job, with a debug-log handle of its own.
+    let Ok(cores_log) = handle_duplicate(log, rights::WRITE | rights::TRANSFER) else {
+        return 9;
+    };
+    let Ok((_, cores)) = spawn(
+        job,
+        cores_elf,
+        &[cores_log],
+        b"debug_log\0",
+        "cores",
+        Some(&identity),
+    ) else {
+        return 10;
+    };
+    if wait_one(cores, SIG_EXITED, WAIT_FOREVER).is_err() {
+        return 11;
+    }
+    match process_status(cores) {
+        Ok(s) if s.state == STATUS_EXITED => {
+            let _ = debug_format(log, format_args!("cores exited with {}", s.code));
+            0
+        }
+        Ok(s) => {
+            let _ = debug_format(log, format_args!("cores killed by vector {}", s.vector));
+            12
+        }
+        Err(_) => 13,
     }
 }

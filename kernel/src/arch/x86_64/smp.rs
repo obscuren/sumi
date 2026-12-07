@@ -377,7 +377,8 @@ extern "C" fn ap_main(info: *const MpInfo, slot: u64) -> ! {
     if now < started_at {
         kwarn!(
             tag: "cpu",
-            "core {index}: its clock reads {now} ns, before the {started_at} ns core 0 started it at"
+            "core {index}: its clock reads {now} ns, before the {started_at} ns core 0 \
+             started it at"
         );
     }
     if state

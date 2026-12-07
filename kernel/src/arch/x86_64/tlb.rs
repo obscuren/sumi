@@ -20,11 +20,11 @@
 //! **Mailboxes.** Each core has one, holding one request at a time. An initiator claims a
 //! target's mailbox, writes the range and the address of its acknowledgement mask (a local of
 //! its `shootdown` call), then sends the IPI, all with interrupts off (so it is never
-//! preempted while it holds a mailbox it has not posted to). The target's handler copies the request out,
-//! frees the mailbox, flushes, and only then clears its bit in the initiator's mask. So a second
-//! initiator aimed at the same core waits for the mailbox, and no request is overwritten; and
-//! every request has its own IPI, sent after it was posted, so none is lost when two IPIs of
-//! the vector merge (one that finds the mailbox empty does nothing).
+//! preempted while it holds a mailbox it has not posted to). The target's handler copies the
+//! request out, frees the mailbox, flushes, and only then clears its bit in the initiator's
+//! mask. So a second initiator aimed at the same core waits for the mailbox, and no request is
+//! overwritten; and every request has its own IPI, sent after it was posted, so none is lost
+//! when two IPIs of the vector merge (one that finds the mailbox empty does nothing).
 //!
 //! # Why it cannot deadlock
 //!

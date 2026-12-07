@@ -27,6 +27,12 @@ const PROGRAMS: &[Program] = &[
         test_only: false,
     },
     Program {
+        package: "cores",
+        bin: "cores",
+        env: "SUMI_CORES_ELF",
+        test_only: false,
+    },
+    Program {
         package: "testprogs",
         bin: "fault_null",
         env: "SUMI_TEST_FAULT_NULL_ELF",
@@ -174,6 +180,12 @@ const PROGRAMS: &[Program] = &[
         package: "testprogs",
         bin: "futex_rules",
         env: "SUMI_TEST_FUTEX_RULES_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "thread_storm",
+        env: "SUMI_TEST_THREAD_STORM_ELF",
         test_only: true,
     },
 ];

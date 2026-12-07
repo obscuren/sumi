@@ -595,11 +595,13 @@ impl ThreadHandle {
     }
 
     /// Joins the thread: waits until it has ended ([`SIG_EXITED`]), reads how
-    /// ([`thread_status`]) and closes the handle.
+    /// ([`thread_status`]) and closes the handle, which is closed even if the wait or the read
+    /// fails.
     pub fn join(self) -> Result<ProcessStatus, Error> {
-        wait_one(self.0, SIG_EXITED, WAIT_FOREVER)?;
-        let status = thread_status(self.0)?;
-        handle_close(self.0)?;
+        let status = wait_one(self.0, SIG_EXITED, WAIT_FOREVER).and_then(|_| thread_status(self.0));
+        let closed = handle_close(self.0);
+        let status = status?;
+        closed?;
         Ok(status)
     }
 }
