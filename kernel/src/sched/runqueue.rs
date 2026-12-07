@@ -213,7 +213,7 @@ mod tests {
     }
 
     fn thread() -> Arc<Thread> {
-        Thread::new("rq-test", never_runs, 0, KERNEL_PRIORITY, None, None).expect("a thread")
+        Thread::new("rq-test", never_runs, 0, KERNEL_PRIORITY).expect("a thread")
     }
 
     ktest!(runqueue_levels_and_steal, {

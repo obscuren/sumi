@@ -12,9 +12,10 @@ use sumi_abi::{
     DEBUG_WRITE_MAX, Error, Handle, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
     SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST,
-    SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SPAWN,
-    SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE,
-    SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD, rights,
+    SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
+    SYS_SET_FS_BASE, SYS_SPAWN, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP,
+    SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE,
+    SYS_WAITSET_WAIT, SYS_YIELD, rights,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -24,7 +25,9 @@ use self::handle::{
 };
 use self::job::{job_create, job_kill, job_list, job_open_process};
 use self::memory::{vmo_create, vmo_map, vmo_read, vmo_unmap, vmo_write};
-use self::process::{debug_open_process, process_kill, process_read_memory, process_status, spawn};
+use self::process::{
+    debug_open_process, process_kill, process_read_memory, process_status, set_fs_base, spawn,
+};
 use super::usercopy::{check_user_bounds, copy_from_user};
 use crate::klog::{self, Level};
 use crate::object::Object;
@@ -70,6 +73,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
             sched::yield_now();
             Ok(0)
         }
+        SYS_SET_FS_BASE => set_fs_base(args[0]),
         SYS_CLOCK_GET => Ok(clock_get()),
         SYS_CPU_CURRENT => Ok(cpu_current()),
         #[cfg(feature = "ktest")]

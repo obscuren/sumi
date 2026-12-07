@@ -39,10 +39,14 @@
 //! An exception raised in ring 3 (other than NMI, #DF and #MC, which are not caused by the
 //! code they interrupt) ends only the faulting thread: it is logged as `<process>: killed by
 //! <exception> at <rip>` (plus CR2 for #PF) and the thread ends with
-//! `ExitStatus::Killed { vector }`. Every other exception but #BP is a kernel bug and panics,
-//! with one exception: a kernel page fault at a fault site of `uaccess` on a user address
-//! (below `USER_TOP`) resumes at that site's fixup, which returns `Fault` (see `uaccess`). A
-//! kernel #BP is reported on serial (never through the log lock) and execution continues.
+//! `ExitStatus::Killed { vector }`. That includes #MF (16) and #XM (19), a floating-point
+//! exception the thread unmasked: its FPU/SSE state is its own (`fpu`), so the exception is
+//! its alone. Every other exception but #BP is a kernel bug and panics (#MF and #XM included:
+//! the kernel is soft-float and runs no instruction that raises them), with one exception: a
+//! kernel page fault at a fault site of `uaccess` on a user address (below `USER_TOP`), with
+//! an error code of an ordinary data access, resumes at that site's fixup, which returns
+//! `Fault` (see `uaccess`). A kernel #BP is reported on serial (never through the log lock)
+//! and execution continues.
 
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -307,7 +311,7 @@ fn exception(frame: &mut TrapFrame) {
     // the page, say): resume at its fixup, which returns `Fault`. Nothing else is resumed.
     if let Some(cr2) = cr2
         && !from_user
-        && let Some(fixup) = super::uaccess::fixup(frame.rip, cr2)
+        && let Some(fixup) = super::uaccess::fixup(frame.rip, cr2, frame.error_code)
     {
         frame.rip = fixup;
         return;

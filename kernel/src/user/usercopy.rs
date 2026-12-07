@@ -48,7 +48,7 @@ pub fn copy_from_user(dst: &mut [u8], src: u64) -> Result<(), Error> {
     if dst.is_empty() {
         return Ok(());
     }
-    if !sched::current_is_user() {
+    if !own_space_active() {
         return Err(Error::Fault);
     }
     // SAFETY: `dst` is a kernel buffer, valid for writes of its length.
@@ -64,12 +64,29 @@ pub fn copy_to_user(dst: u64, src: &[u8]) -> Result<(), Error> {
     if src.is_empty() {
         return Ok(());
     }
-    if !sched::current_is_user() {
+    if !own_space_active() {
         return Err(Error::Fault);
     }
     // SAFETY: `src` is a kernel buffer, valid for reads of its length.
     unsafe { uaccess::copy_out(dst, src.as_ptr(), src.len()) }?;
     Ok(())
+}
+
+/// Whether the running thread is a user thread, whose copies go through the active address
+/// space: asserted to be its own process's (the scheduler activates it before the thread runs,
+/// on whichever core; a copy through another would read or write the wrong process). `false`
+/// for a kernel thread. Takes no lock: fine with interrupts off and under spinning locks.
+fn own_space_active() -> bool {
+    let Some(root) = sched::current_root() else {
+        return false;
+    };
+    // A switch between the two reads is harmless: whichever core the thread then runs on has
+    // its address space active.
+    assert!(
+        root.is_active(),
+        "usercopy: a user thread's copy with another address space active"
+    );
+    true
 }
 
 /// Checks that `src..src + len` lies in user space: it does not wrap around and ends at or

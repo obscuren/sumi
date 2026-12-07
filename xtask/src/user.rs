@@ -140,6 +140,18 @@ const PROGRAMS: &[Program] = &[
         env: "SUMI_TEST_SPAWN_FAULT_ELF",
         test_only: true,
     },
+    Program {
+        package: "testprogs",
+        bin: "fpu_tls",
+        env: "SUMI_TEST_FPU_TLS_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "simd_fault",
+        env: "SUMI_TEST_SIMD_FAULT_ELF",
+        test_only: true,
+    },
 ];
 
 /// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into

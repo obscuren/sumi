@@ -120,6 +120,18 @@ path = "src/bin/spawn_fault.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "fpu_tls"
+path = "src/bin/fpu_tls.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "simd_fault"
+path = "src/bin/simd_fault.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-rt = { path = "../sumi-rt" }

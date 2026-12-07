@@ -50,7 +50,9 @@ pub const PROCESS_ARC_BYTES: u64 = (size_of::<Process>() + 2 * size_of::<usize>(
 
 /// Kernel heap a process takes while it runs, besides its handle table: its entry in its job's
 /// list and its first thread. Released when it ends.
-const LIVE_BYTES: u64 = PID_ENTRY_BYTES + sched::USER_THREAD_BYTES;
+fn live_bytes() -> u64 {
+    PID_ENTRY_BYTES + sched::user_thread_bytes()
+}
 
 /// The rights of a new process's bootstrap end (`Handle(1)`): it can only be read.
 const BOOTSTRAP_RIGHTS: u32 = rights::READ | rights::WAIT;
@@ -112,7 +114,7 @@ pub struct Process {
     status: IrqSpinLock<Option<ExitStatus>>,
     /// The threads waiting for it to end (`SIG_EXITED`).
     waiters: WaiterList,
-    /// While it runs: the process slot (`Processes`) and [`LIVE_BYTES`] (`KernelBytes`).
+    /// While it runs: the process slot (`Processes`) and [`live_bytes`] (`KernelBytes`).
     live: IrqSpinLock<Option<[Charge; 2]>>,
     /// The process object itself, [`PROCESS_ARC_BYTES`] plus its name, until its last
     /// reference goes.
@@ -179,7 +181,7 @@ impl Process {
         handles: HandleTable,
     ) -> Result<Arc<Process>, Error> {
         let job = slot.job().clone();
-        let live = Job::charge(&job, ChargeKind::KernelBytes, LIVE_BYTES)?;
+        let live = Job::charge(&job, ChargeKind::KernelBytes, live_bytes())?;
         let object = Job::charge(
             &job,
             ChargeKind::KernelBytes,
@@ -567,7 +569,7 @@ mod tests {
     use sumi_abi::{JobLimits, KILL_BY_MANAGE, SIG_PEER_CLOSED, SIG_READABLE};
 
     use super::*;
-    use crate::arch::x86_64::{percpu, smp};
+    use crate::arch::x86_64::{cpu, percpu, smp};
     use crate::klog::{self, kinfo};
     use crate::ktest::ktest;
     use crate::mm::pmm;
@@ -579,9 +581,9 @@ mod tests {
     use crate::sched::ThreadState;
     use crate::time;
     use crate::user::{
-        TEST_BLOCKER_ELF, TEST_CHAN_STORM_ELF, TEST_EXIT_ZERO_ELF, TEST_HANDLE_RULES_ELF,
-        TEST_HOARDER_ELF, TEST_PINGPONG_ELF, TEST_SPAWN_FAULT_ELF, TEST_SPAWN_RULES_ELF,
-        TEST_SPAWNER_ELF, TEST_SPIN_ELF,
+        TEST_BLOCKER_ELF, TEST_CHAN_STORM_ELF, TEST_EXIT_ZERO_ELF, TEST_FPU_TLS_ELF,
+        TEST_HANDLE_RULES_ELF, TEST_HOARDER_ELF, TEST_PINGPONG_ELF, TEST_SIMD_FAULT_ELF,
+        TEST_SPAWN_FAULT_ELF, TEST_SPAWN_RULES_ELF, TEST_SPAWNER_ELF, TEST_SPIN_ELF,
     };
 
     const KILLED: ExitStatus = Killed {
@@ -1372,6 +1374,105 @@ mod tests {
             run_program(&job, TEST_EXIT_ZERO_ELF, "exit_zero"),
             Exited(0)
         );
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    /// Starts `fpu_tls` in `job` with `seed`; returns the process and the end its report
+    /// comes back on.
+    fn fpu_tls(job: &Arc<Job>, seed: u64) -> (Arc<Process>, Arc<End>) {
+        let (ours, theirs) = channel::create(job).expect("room for a channel");
+        let mut m = Message::new(job, Identity::ROOT.stamp(1), 8, 0).expect("room");
+        m.bytes_mut().copy_from_slice(&seed.to_le_bytes());
+        ours.write(m, &mut HandleTable::new(job), &[])
+            .expect("the seed");
+        let (_, process) = spawn(
+            job,
+            TEST_FPU_TLS_ELF,
+            "fpu_tls",
+            Identity::ROOT,
+            vec![
+                (Object::Channel(theirs), END_RIGHTS),
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+            ],
+            b"args\0debug_log\0",
+        )
+        .expect("fpu_tls loads");
+        (process, ours)
+    }
+
+    /// The set of cores (a bit mask) `fpu_tls` reported on `ours`, once it has exited with 0.
+    fn fpu_tls_cores(process: &Arc<Process>, ours: &End) -> u64 {
+        assert_eq!(
+            wait_ended_within(process, 120_000_000_000),
+            Some(Exited(0)),
+            "fpu_tls failed (see its exit code's meaning in the program), or did not end \
+             within 120 s"
+        );
+        let report = read_one(ours);
+        u64::from_le_bytes(report[..].try_into().expect("an 8-byte report"))
+    }
+
+    ktest!(fpu_state_is_per_process, {
+        // Spec §8.4: six processes, each with its own XMM values, MXCSR rounding bits and FS
+        // base, share four cores; each checks its state 20 000 times across yields, preemption,
+        // short sleeps and moves between cores. Equal-level busy threads on full cores need not
+        // migrate (spec §6.4), so moving is not required of each process, but across all six
+        // some thread must have been saved on one core and restored on another (ruling S6).
+        let job = child_job(JobLimits::UNLIMITED);
+        // Distinct seeds whose rounding bits (0x6000) take every value.
+        let seeds = [0x0001, 0x2002, 0x4003, 0x6004, 0x2005, 0x4006];
+        let running: Vec<_> = seeds.iter().map(|&seed| fpu_tls(&job, seed)).collect();
+        let cores: Vec<u64> = running
+            .iter()
+            .map(|(process, ours)| fpu_tls_cores(process, ours))
+            .collect();
+        let counts: Vec<u32> = cores.iter().map(|c| c.count_ones()).collect();
+        kinfo!(tag: "sched", "fpu_state_is_per_process: distinct cores per process {counts:?}");
+        assert!(
+            counts.iter().any(|&n| n >= 2),
+            "no fpu_tls process ran on two cores: {cores:#x?}"
+        );
+        drop(running);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(simd_fault_kills_only_its_process, {
+        // An unmasked SSE divide-by-zero is #XM (19), an x87 one #MF (16), in ring 3: each
+        // kills its own process through the ordinary user-fault path, while an `fpu_tls`
+        // running beside them keeps its state and exits with 0.
+        //
+        // QEMU's TCG emulation never raises #XM: it only sets MXCSR's flag, and `simd_fault`
+        // then exits with 2. Under TCG that is what the SSE case must do (the #XM path is the
+        // same code as #MF's); anywhere else it must be killed for #XM.
+        let job = child_job(JobLimits::UNLIMITED);
+        let (bystander, ours) = fpu_tls(&job, 0x6007);
+        let (_, sse) = spawn_with_log(&job, TEST_SIMD_FAULT_ELF, "simd_fault").expect("loads");
+        let (_, x87) = spawn(
+            &job,
+            TEST_SIMD_FAULT_ELF,
+            "simd_fault",
+            Identity::ROOT,
+            // Any object will do as the `x87` flag.
+            vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+            ],
+            b"debug_log\0x87\0",
+        )
+        .expect("loads");
+        let sse_expected = if cpu::under_tcg() {
+            kinfo!(tag: "user", "under QEMU TCG, which never raises #XM: the SSE case only sets ZE");
+            Exited(2)
+        } else {
+            Killed { vector: 19 }
+        };
+        assert_eq!(wait_ended_within(&sse, 10_000_000_000), Some(sse_expected));
+        assert_eq!(
+            wait_ended_within(&x87, 10_000_000_000),
+            Some(Killed { vector: 16 })
+        );
+        fpu_tls_cores(&bystander, &ours);
+        drop((bystander, ours, sse, x87));
         assert_eq!(job.usage(), JobLimits::default());
     });
 }

@@ -101,6 +101,10 @@ pub const MAX_OWNER_DEPTH: usize = 64;
 /// be confused with the `TRANSFER` right.
 static OWNER_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 
+/// Most rounds [`End::read`] (ktest builds) retries after other readers took its message.
+#[cfg(feature = "ktest")]
+const READ_ROUNDS_MAX: u32 = 1000;
+
 /// How many times the thread [`OWNER_LOCKS_BY`] names has taken [`OWNER_LOCK`] (ktest builds).
 /// Counted for one thread only, so that channel operations of other threads, on other cores,
 /// do not show in a test's count.
@@ -556,8 +560,9 @@ impl End {
         handles_cap: usize,
     ) -> Result<Received, (Error, Option<MsgInfo>)> {
         // Round again only if another thread took the message peeked at: each round is a
-        // message read.
-        loop {
+        // message read. Tests have no reader racing this one for long, so a thousand lost
+        // rounds mean a bug.
+        for _ in 0..READ_ROUNDS_MAX {
             let peeked = self.peek(buf_len, handles_cap)?;
             match self.take(table, &peeked, |_, _| Ok(())) {
                 Ok(Some(received)) => return Ok(received),
@@ -565,6 +570,7 @@ impl End {
                 Err(e) => return Err((e, None)),
             }
         }
+        panic!("channel: End::read lost {READ_ROUNDS_MAX} rounds to other readers");
     }
 
     /// Marks this end closed and takes its inbound queue: once it is closed, nobody can read

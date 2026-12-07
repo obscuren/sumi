@@ -9,11 +9,13 @@
 //! and `__uaccess_fixup_end`): an entry is a pair of addresses, `(fault site, fixup)`.
 //!
 //! The kernel's page-fault handler (`trap`) asks [`fixup`] about every page fault in ring 0.
-//! If the faulting RIP is a fault site and the faulting address (CR2) lies below `USER_TOP`, it
-//! resumes at the fixup, which clears AC (`clac`, when SMAP is on) and returns `Fault`. Every
-//! other kernel page fault still panics, a fault at a fault site on an address at or above
-//! `USER_TOP` included: the range check below should have refused that range, so it is a
-//! kernel bug.
+//! If the faulting RIP is a fault site, the faulting address (CR2) lies below `USER_TOP` and
+//! the error code is that of an ordinary data access to a page that is not present or does not
+//! allow it ([`resumable`]), it resumes at the fixup, which clears AC (`clac`, when SMAP is on)
+//! and returns `Fault`. Every other kernel page fault still panics: a fault at a fault site on
+//! an address at or above `USER_TOP` (the range check below should have refused that range, so
+//! it is a kernel bug), and one whose error code says a page table holds a reserved bit (they
+//! are corrupt) or that it was an instruction fetch.
 //!
 //! The table has two entries, so it is searched linearly; it need not be sorted.
 //!
@@ -88,14 +90,28 @@ fn entries() -> &'static [Entry] {
     }
 }
 
-/// Where a page fault in ring 0 at `rip` on address `cr2` resumes, if it is a fault of a user
-/// access this module recorded: the fixup of that fault site, provided `cr2` lies below
-/// `USER_TOP`. `None` for any other fault, which the caller treats as a kernel bug. Called by
-/// the page-fault handler with interrupts off; takes no lock.
-pub fn fixup(rip: u64, cr2: u64) -> Option<u64> {
+/// Page-fault error code bits (Intel SDM Vol. 3A, 4.7): a reserved bit was set in a
+/// paging-structure entry, and the access was an instruction fetch.
+const PF_RESERVED: u64 = 1 << 3;
+const PF_INSTRUCTION: u64 = 1 << 4;
+
+/// Whether a page fault with `error_code` on `cr2` may be a user access gone wrong, to resume
+/// at a fixup: an address below `USER_TOP`, and an ordinary data access that found the page
+/// not present or not allowing it. Not one that found a reserved bit set in a page table
+/// (corrupt tables are a kernel bug, never the user's doing), nor an instruction fetch.
+fn resumable(cr2: u64, error_code: u64) -> bool {
+    // An address at or above USER_TOP: the range check refused that range before the access,
+    // so reaching it is a kernel bug.
+    cr2 < USER_TOP && error_code & (PF_RESERVED | PF_INSTRUCTION) == 0
+}
+
+/// Where a page fault in ring 0 at `rip` on address `cr2` with `error_code` resumes, if it is a
+/// fault of a user access this module recorded: the fixup of that fault site, provided the
+/// fault is [`resumable`]. `None` for any other fault, which the caller treats as a kernel bug.
+/// Called by the page-fault handler with interrupts off; takes no lock.
+pub fn fixup(rip: u64, cr2: u64, error_code: u64) -> Option<u64> {
     let entry = entries().iter().find(|e| e.fault == rip)?;
-    if cr2 >= USER_TOP {
-        // The range check refused that range before the access; reaching it is a kernel bug.
+    if !resumable(cr2, error_code) {
         return None;
     }
     #[cfg(feature = "ktest")]
@@ -340,6 +356,26 @@ mod tests {
         assert_eq!(read_u32(0x40_0002), Err(Fault), "not aligned");
         assert_eq!(fixups(), before);
         assert_eq!(entries().len(), 2, "one fault site per routine");
+    });
+
+    ktest!(fixup_only_for_ordinary_user_faults, {
+        let site = &entries()[0];
+        // Not present (read, write), protection (write to read-only): resumed.
+        for error_code in [0b000, 0b010, 0b011, 0b001] {
+            assert!(
+                resumable(0x40_0000, error_code),
+                "error code {error_code:#x}"
+            );
+        }
+        // A reserved bit in a page table, or an instruction fetch: a kernel bug.
+        assert!(!resumable(0x40_0000, PF_RESERVED | 0b001));
+        assert!(!resumable(0x40_0000, PF_RESERVED | 0b011));
+        assert!(!resumable(0x40_0000, PF_INSTRUCTION));
+        // At or above USER_TOP: a kernel bug, whatever the error code.
+        assert!(!resumable(USER_TOP, 0));
+        // Through `fixup`: only at a fault site.
+        assert_eq!(fixup(site.fault, 0x40_0000, PF_RESERVED | 0b001), None);
+        assert_eq!(fixup(site.fault + 1, 0x40_0000, 0), None);
     });
 
     ktest!(should_panic(expected = "cr2 0x10000000") kernel_fault_outside_uaccess_still_panics, {

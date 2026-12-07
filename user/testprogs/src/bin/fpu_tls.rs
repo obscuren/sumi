@@ -1,0 +1,195 @@
+//! Checks that its FPU/SSE registers and FS base are its own, for a kernel test that runs
+//! several at once (spec §8.4). Its bootstrap passes `args`, a channel end holding one message:
+//! a seed (a `u64`, little-endian). It
+//! 1. checks that it starts from the default state (x87 control word 0x037F, MXCSR 0x1F80,
+//!    every XMM register zero);
+//! 2. maps a read-only page holding the seed at `0x5000_0000 + seed * 0x1000` and makes that
+//!    its FS base;
+//! 3. loads XMM0–XMM15 with values derived from the seed, and MXCSR with `0x1F80` plus the
+//!    seed's rounding bits (`seed & 0x6000`);
+//! 4. runs [`ROUNDS`] rounds. Every 100 it yields; every 2000 it blocks for about a tick (so
+//!    cores go idle and steal it to another core); every round it checks each XMM register,
+//!    MXCSR and an FS-relative read (`fs:[0]` must be the seed), and notes the core it runs on;
+//! 5. checks that `set_fs_base` refuses `USER_TOP` and a kernel-half address with `Invalid`,
+//!    leaving the FS base as it was.
+//!
+//! The program is soft-float: the compiler never uses the XMM registers, so values loaded by
+//! inline assembly stay there unless the kernel loses them.
+//!
+//! It then writes the set of cores it ran on (a `u64` bit mask, little-endian) back to `args`
+//! and exits with 0. Any failed check exits with its number: 1 no `args`, 2 no seed, 3 not the
+//! default state, 4 the page could not be mapped, 5 `set_fs_base` failed, 6 the short wait did
+//! not time out, 7 a register or the FS read changed, 8 a bad FS base was not `Invalid`, 9 the
+//! state changed after that, 10 the report could not be written.
+#![no_std]
+#![no_main]
+
+use core::arch::asm;
+
+use sumi_rt::{
+    Error, MsgInfo, bootstrap, channel_read_blocking, channel_write, cpu_current, deadline_after,
+    set_fs_base, vmo_create, vmo_map, vmo_write, wait_one, yield_now,
+};
+
+/// Rounds of checks.
+const ROUNDS: u32 = 20_000;
+/// Where the FS pages go: `FS_REGION + seed * 0x1000`.
+const FS_REGION: u64 = 0x5000_0000;
+/// The top of user space (`sumi_elf::USER_TOP`): the first address `set_fs_base` refuses.
+const USER_TOP: u64 = 0x0000_8000_0000_0000;
+/// MXCSR at reset (every exception masked, round to nearest).
+const DEFAULT_MXCSR: u32 = 0x1F80;
+/// The x87 control word after `FNINIT`.
+const DEFAULT_FCW: u16 = 0x037F;
+/// The short wait every 2000 rounds: about a tick (4 ms).
+const NAP_NS: u64 = 4_000_000;
+
+#[unsafe(no_mangle)]
+fn main() -> i64 {
+    let mut boot = bootstrap();
+    let Some(args) = boot.take("args") else {
+        return 1;
+    };
+    let mut buf = [0u8; 8];
+    let mut info = MsgInfo::default();
+    if channel_read_blocking(args, &mut buf, &mut [], &mut info).is_err() || info.bytes != 8 {
+        return 2;
+    }
+    let seed = u64::from_le_bytes(buf);
+    if fcw() != DEFAULT_FCW || mxcsr() != DEFAULT_MXCSR || xmm() != [(0, 0); 16] {
+        return 3;
+    }
+    let fs = FS_REGION + seed * 0x1000;
+    let mapped = vmo_create(4096).and_then(|vmo| {
+        vmo_write(vmo, 0, &seed.to_le_bytes())?;
+        vmo_map(vmo, fs, 0)
+    });
+    if mapped.is_err() {
+        return 4;
+    }
+    if set_fs_base(fs).is_err() {
+        return 5;
+    }
+    let control = DEFAULT_MXCSR | (seed as u32 & 0x6000);
+    load_xmm(seed);
+    set_mxcsr(control);
+    let mut cores = 0u64;
+    for i in 0..ROUNDS {
+        if i % 100 == 0 {
+            yield_now();
+        }
+        if i % 2000 == 1999 && wait_one(args, 0, deadline_after(NAP_NS)) != Err(Error::TimedOut) {
+            return 6;
+        }
+        if !state_holds(seed, control) {
+            return 7;
+        }
+        cores |= 1 << cpu_current();
+    }
+    if set_fs_base(USER_TOP) != Err(Error::Invalid)
+        || set_fs_base(0xFFFF_8000_0000_0000) != Err(Error::Invalid)
+    {
+        return 8;
+    }
+    if !state_holds(seed, control) {
+        return 9;
+    }
+    if channel_write(args, &cores.to_le_bytes(), &[]).is_err() {
+        return 10;
+    }
+    0
+}
+
+/// Whether every XMM register, MXCSR and the FS-relative read still hold what this process
+/// put there.
+fn state_holds(seed: u64, control: u32) -> bool {
+    let expected: [(u64, u64); 16] = core::array::from_fn(|n| expected(seed, n as u64));
+    xmm() == expected && mxcsr() == control && fs_word() == seed
+}
+
+/// The value XMM`n` holds: (low, high) quadwords, derived from the seed (splitmix64).
+fn expected(seed: u64, n: u64) -> (u64, u64) {
+    let mix = |i: u64| {
+        let mut z = seed
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(i.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    (mix(2 * n), mix(2 * n + 1))
+}
+
+/// Loads XMM0–XMM15 with the values [`expected`] gives.
+fn load_xmm(seed: u64) {
+    macro_rules! load {
+        ($($n:literal),*) => {$({
+            let (lo, hi) = expected(seed, $n);
+            // SAFETY: writes only XMM`n`, which this soft-float program never uses otherwise.
+            unsafe {
+                asm!(
+                    concat!("movq xmm", $n, ", {lo}"),
+                    concat!("pinsrq xmm", $n, ", {hi}, 1"),
+                    lo = in(reg) lo,
+                    hi = in(reg) hi,
+                    options(nostack, nomem, preserves_flags),
+                )
+            };
+        })*};
+    }
+    load!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+}
+
+/// The (low, high) quadwords of XMM0–XMM15.
+fn xmm() -> [(u64, u64); 16] {
+    macro_rules! read {
+        ($($n:literal),*) => {[$({
+            let (lo, hi): (u64, u64);
+            // SAFETY: only reads XMM`n` into general-purpose registers.
+            unsafe {
+                asm!(
+                    concat!("movq {lo}, xmm", $n),
+                    concat!("pextrq {hi}, xmm", $n, ", 1"),
+                    lo = out(reg) lo,
+                    hi = out(reg) hi,
+                    options(nostack, nomem, preserves_flags),
+                )
+            };
+            (lo, hi)
+        }),*]};
+    }
+    read!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+}
+
+fn mxcsr() -> u32 {
+    let mut value = 0u32;
+    // SAFETY: stores MXCSR into `value`.
+    unsafe {
+        asm!("stmxcsr dword ptr [{}]", in(reg) &mut value, options(nostack, preserves_flags))
+    };
+    value
+}
+
+fn set_mxcsr(value: u32) {
+    // SAFETY: `value` has only defined MXCSR bits (exception masks and rounding control).
+    unsafe {
+        asm!("ldmxcsr dword ptr [{}]", in(reg) &value, options(nostack, readonly, preserves_flags))
+    };
+}
+
+fn fcw() -> u16 {
+    let mut value = 0u16;
+    // SAFETY: stores the x87 control word into `value`.
+    unsafe { asm!("fnstcw word ptr [{}]", in(reg) &mut value, options(nostack, preserves_flags)) };
+    value
+}
+
+/// The quadword at `fs:[0]`.
+fn fs_word() -> u64 {
+    let value;
+    // SAFETY: the FS base points at the mapped page holding the seed.
+    unsafe {
+        asm!("mov {}, qword ptr fs:[0]", out(reg) value, options(nostack, readonly, preserves_flags))
+    };
+    value
+}

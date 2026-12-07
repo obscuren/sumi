@@ -150,6 +150,14 @@ pub struct Root {
     active: NonNull<AtomicU64>,
 }
 
+impl Root {
+    /// Whether this address space is the running core's active one (CR3 holds its PML4).
+    /// Takes no lock.
+    pub fn is_active(&self) -> bool {
+        Cr3::read().0 == self.pml4
+    }
+}
+
 // SAFETY: a `Root` only carries addresses: the PML4 frame's, and that of an atomic that it is
 // only ever used to update atomically (by `switch_to`, under its caller's guarantee that the
 // address space is alive). Any core may hold it and use it so.

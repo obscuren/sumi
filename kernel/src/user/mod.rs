@@ -113,6 +113,17 @@ pub static TEST_READ_FAULT_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_READ_FAUL
 #[cfg(feature = "ktest")]
 pub static TEST_SPAWN_FAULT_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SPAWN_FAULT_ELF"));
 
+/// Test fixture (`user/testprogs`): checks that its XMM registers, MXCSR and FS base survive
+/// switches and moves between cores; seeded through its `args` channel end, to which it reports
+/// the cores it ran on. Exits with 0 if every check passed.
+#[cfg(feature = "ktest")]
+pub static TEST_FPU_TLS_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FPU_TLS_ELF"));
+
+/// Test fixture (`user/testprogs`): divides by zero with the exception unmasked, on SSE (#XM),
+/// or on the x87 unit (#MF) if its bootstrap passes `x87`. Exits with 1 if it survives.
+#[cfg(feature = "ktest")]
+pub static TEST_SIMD_FAULT_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SIMD_FAULT_ELF"));
+
 /// What init is started with (ruling R4): its bootstrap handles, and their names (each
 /// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority` and `echo_elf` (a
 /// memory object holding [`ECHO_ELF`], charged to the root job), then `debug_authority` only

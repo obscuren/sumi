@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::runqueue::Link;
 use super::timer::TimerRef;
-use crate::arch::x86_64::context;
+use crate::arch::x86_64::context::{self, UserContext};
 use crate::mm::kstack::{self, KernelStack};
 use crate::object::job::Charge;
 use crate::object::wait::Linked;
@@ -111,6 +111,10 @@ pub struct Thread {
     stack: UnsafeCell<Stack>,
     /// Its place in a run queue (see `runqueue`).
     link: UnsafeCell<Link>,
+    /// A user thread's FPU/SSE state and FS/GS base (`None` for a kernel thread): saved by the
+    /// core switching it out, restored by the core switching it in after the `on_cpu`
+    /// hand-off, like `stack`, and changed only by the thread itself (`set_fs_base`).
+    user: UnsafeCell<Option<UserContext>>,
     /// In a system call body (ktest builds: see `sched::syscall_preemptions`).
     #[cfg(feature = "ktest")]
     pub in_syscall: AtomicBool,
@@ -135,36 +139,49 @@ pub struct Thread {
     pub ran_last: AtomicU32,
 }
 
-// SAFETY: every field but the two cells is `Sync` (a lock or an atomic) or never changes. The
-// cells are never touched by two cores at once: `stack` belongs to the core running the thread
-// (which `context::switch` writes on its way out), then to the core switching it in, which
-// waits for `on_cpu` to clear (Acquire, paired with the Release that clears it after the
-// write), and finally to the reaper, which takes it only once the thread has `Exited`, which
-// happens after `on_cpu` is cleared; `link` is only touched under the lock of the run queue
-// that holds the thread, and a thread is in at most one.
+// SAFETY: every field but the three cells is `Sync` (a lock or an atomic) or never changes. The
+// cells are never touched by two cores at once: `stack` and `user` belong to the core running
+// the thread (which writes them on its way out: `context::switch`, `save_user_context`), then
+// to the core switching it in, which waits for `on_cpu` to clear (Acquire, paired with the
+// Release that clears it after the writes), and finally to the reaper, which takes the stack
+// only once the thread has `Exited`, which happens after `on_cpu` is cleared; `link` is only
+// touched under the lock of the run queue that holds the thread, and a thread is in at most
+// one.
 unsafe impl Sync for Thread {}
-// SAFETY: as for `Sync`; the cells' contents (a stack, a charge, a raw link) are owned data,
-// valid on any core.
+// SAFETY: as for `Sync`; the cells' contents (a stack, a charge, a raw link, a user context)
+// are owned data, valid on any core.
 unsafe impl Send for Thread {}
 
 impl Thread {
-    /// A new, Ready thread at `priority` with its own guarded kernel stack; its first switch-in
-    /// enters `start(arg)`. `None` if there is no memory for the kernel stack (`process` and
-    /// `charge` are dropped then).
+    /// A new, Ready kernel thread at `priority` with its own guarded kernel stack; its first
+    /// switch-in enters `start(arg)`. `None` if there is no memory for the kernel stack.
     pub fn new(
         name: &'static str,
         start: extern "C" fn(usize) -> !,
         arg: usize,
         priority: u8,
-        process: Option<Arc<Process>>,
-        charge: Option<Charge>,
     ) -> Option<Arc<Thread>> {
-        Self::make(name, start, arg, priority, process, charge, false)
+        Self::make(name, start, arg, priority, None, false)
+    }
+
+    /// A new, Ready user thread of `process`, like [`Thread::new`], with the user registers
+    /// `context` and the stack's `charge`. `None` if there is no memory for the kernel stack
+    /// (everything passed in is dropped then).
+    pub fn new_user(
+        start: extern "C" fn(usize) -> !,
+        arg: usize,
+        priority: u8,
+        process: Arc<Process>,
+        charge: Charge,
+        context: UserContext,
+    ) -> Option<Arc<Thread>> {
+        let user = Some((process, charge, context));
+        Self::make("user", start, arg, priority, user, false)
     }
 
     /// A core's idle thread, entering `start(arg)` on its first switch-in.
     pub fn new_idle(start: extern "C" fn(usize) -> !, arg: usize) -> Option<Arc<Thread>> {
-        Self::make("idle", start, arg, 0, None, None, true)
+        Self::make("idle", start, arg, 0, None, true)
     }
 
     fn make(
@@ -172,10 +189,13 @@ impl Thread {
         start: extern "C" fn(usize) -> !,
         arg: usize,
         priority: u8,
-        process: Option<Arc<Process>>,
-        charge: Option<Charge>,
+        user: Option<(Arc<Process>, Charge, UserContext)>,
         idle: bool,
     ) -> Option<Arc<Thread>> {
+        let (process, charge, context) = match user {
+            Some((process, charge, context)) => (Some(process), Some(charge), Some(context)),
+            None => (None, None, None),
+        };
         let kstack = kstack::alloc()?;
         let top = kstack.top();
         // SAFETY: the stack was just allocated and mapped, and nothing else uses it.
@@ -204,6 +224,7 @@ impl Thread {
                 charge,
             }),
             link: UnsafeCell::new(Link::new()),
+            user: UnsafeCell::new(context),
             #[cfg(feature = "ktest")]
             in_syscall: AtomicBool::new(false),
             #[cfg(feature = "ktest")]
@@ -256,6 +277,53 @@ impl Thread {
     pub unsafe fn saved_rsp(&self) -> u64 {
         // SAFETY: the last write (the switch away from it) happened before `on_cpu` cleared.
         unsafe { (*self.stack.get()).saved_rsp }
+    }
+
+    /// Saves the running core's user registers into this thread's [`UserContext`], if it is a
+    /// user thread; nothing for a kernel thread.
+    ///
+    /// # Safety
+    ///
+    /// Only for the core switching the thread out, which is running it (`on_cpu` is set), with
+    /// interrupts disabled.
+    pub unsafe fn save_user_context(&self) {
+        // SAFETY: the caller's core owns the cell while it runs the thread (see `Sync`).
+        if let Some(context) = unsafe { &mut *self.user.get() } {
+            context.save();
+        }
+    }
+
+    /// Loads this thread's [`UserContext`] into the running core's registers, if it is a user
+    /// thread; nothing for a kernel thread.
+    ///
+    /// # Safety
+    ///
+    /// Only for the core switching the thread in, once its `on_cpu` was seen clear (Acquire),
+    /// with interrupts disabled.
+    pub unsafe fn restore_user_context(&self) {
+        // SAFETY: the last save (the switch away from it) happened before `on_cpu` cleared;
+        // nothing writes the cell until this core runs the thread.
+        if let Some(context) = unsafe { &*self.user.get() } {
+            context.restore();
+        }
+    }
+
+    /// Sets this thread's FS base to `base` (a user address) and loads it. `false` for a kernel
+    /// thread, which has none.
+    ///
+    /// # Safety
+    ///
+    /// Only for the thread itself, running, with interrupts disabled (so it is not switched
+    /// out, and its context not saved, meanwhile).
+    pub unsafe fn set_fs_base(&self, base: u64) -> bool {
+        // SAFETY: the running core owns the cell (see `Sync`), and nothing else on it runs.
+        match unsafe { &mut *self.user.get() } {
+            Some(context) => {
+                context.set_fs_base(base);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Takes the kernel stack and its charge, to free them.

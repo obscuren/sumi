@@ -1,5 +1,5 @@
-//! Process system calls: `spawn`, `process_status`, `process_kill`, `process_read_memory`
-//! and `debug_open_process`.
+//! Process system calls: `spawn`, `process_status`, `process_kill`, `process_read_memory`,
+//! `debug_open_process`, and the caller's own thread state: `set_fs_base`.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -9,6 +9,7 @@ use sumi_abi::{
     SPAWN_NAME_MAX, SPAWN_NAMES_MAX, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs,
     SpawnIdentity, rights,
 };
+use sumi_elf::USER_TOP;
 
 use super::{handle_arg, job, lookup};
 use crate::object::Object;
@@ -287,4 +288,19 @@ pub(super) fn debug_open_process(debug_authority: u64, pid: u64) -> Result<u64, 
         .insert(Object::Process(process.clone()), DEBUG_PROCESS_RIGHTS);
     drop(process);
     Ok(u64::from(h?.0))
+}
+
+/// `set_fs_base(addr)`: sets the calling thread's FS base (thread-local storage). Caller-only:
+/// it changes nothing but the caller's own register, so it needs no handle. `Invalid` for an
+/// address at or above `USER_TOP` (every non-canonical and kernel-half address among them),
+/// with the FS base left as it was.
+pub(super) fn set_fs_base(addr: u64) -> Result<u64, Error> {
+    if addr >= USER_TOP {
+        return Err(Error::Invalid);
+    }
+    // System calls come only from user threads, which all have an FS base.
+    if !sched::set_fs_base(addr) {
+        return Err(Error::Invalid);
+    }
+    Ok(0)
 }

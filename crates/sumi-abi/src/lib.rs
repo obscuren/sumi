@@ -59,8 +59,9 @@ pub const SYS_CHANNEL_WRITE: u64 = 7;
 /// `Invalid` if `buf_len` or `handles_cap` is too small (`info_out` still receives the sizes
 /// and the message stays queued); `Fault` if a range is not writable user memory, `NoMemory`
 /// if the caller's handle table cannot take the handles. On any error the message stays
-/// queued, with its handles. After a `Fault`, part of `buf` or `handles_out` may have been
-/// written; a handle value written then names nothing.
+/// queued, with its handles, and what `buf` holds is unspecified: part of this message, or of
+/// another one that a concurrent read on the same end took first. After a `Fault`, part of
+/// `handles_out` may have been written; a handle value written then names nothing.
 pub const SYS_CHANNEL_READ: u64 = 8;
 /// `wait_one(h, signals, deadline_ns)`: blocks until the object of `h`, which needs
 /// [`rights::WAIT`], asserts any of `signals` (`SIG_*` bits), then returns the signals it
@@ -127,7 +128,9 @@ pub const SYS_VMO_CREATE: u64 = 14;
 /// `vmo_write(h, offset, ptr, len)`: copies `len` bytes from `ptr` into the memory object `h`
 /// at `offset`; `h` needs [`rights::WRITE`]. Returns 0. Errors: for `h` `BadHandle`,
 /// `WrongType` or `AccessDenied`; `Invalid` if `offset + len` passes the object's size;
-/// `Fault` if the bytes are not readable user memory (checked before anything is written).
+/// `Fault` if the bytes are not readable user memory. That is checked before anything is
+/// written, but if another thread unmaps them during the call, the copy stops there with
+/// `Fault` and the object keeps what was written before it.
 pub const SYS_VMO_WRITE: u64 = 15;
 /// `vmo_read(h, offset, ptr, len)`: copies `len` bytes of the memory object `h` from `offset`
 /// to `ptr`; `h` needs [`rights::READ`]. Returns 0. Errors as for [`SYS_VMO_WRITE`], with
@@ -249,6 +252,13 @@ pub const SYS_PROCESS_READ_MEMORY: u64 = 26;
 /// Errors: for `debug_authority` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if no
 /// live process `pid` exists; `NoMemory` if the caller's handle table is full.
 pub const SYS_DEBUG_OPEN_PROCESS: u64 = 27;
+/// `set_fs_base(addr)`: sets the FS base of the calling thread to `addr`, for thread-local
+/// storage (an `fs:`-relative access then reads `addr + offset`). Each thread has its own FS
+/// base, kept across switches and moves between cores; a new thread starts with 0. Returns 0.
+/// It acts on the caller alone and needs no handle. `Invalid` if `addr` is not a user address
+/// (at or above the top of user space, `0x0000_8000_0000_0000`, which includes every
+/// non-canonical and kernel-half address); the FS base is unchanged then.
+pub const SYS_SET_FS_BASE: u64 = 33;
 /// `clock_get()`: returns the nanoseconds since boot on the kernel's monotonic clock, the
 /// clock that wait deadlines are given on (see [`SYS_WAIT_ONE`]). It never goes backwards, on
 /// one core or across cores. It acts on the caller alone and needs no handle; it never fails.
@@ -764,6 +774,7 @@ mod tests {
             ),
             (22, 23, 24, 25, 26, 27)
         );
+        assert_eq!(SYS_SET_FS_BASE, 33);
         assert_eq!((SYS_CLOCK_GET, SYS_CPU_CURRENT), (36, 37));
         assert_eq!(JOB_DEPTH_MAX, 32);
         assert_eq!((SPAWN_NAME_MAX, SPAWN_NAMES_MAX), (32, 64 * 33));

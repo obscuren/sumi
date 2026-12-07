@@ -4,7 +4,7 @@ use core::arch::x86_64::__cpuid;
 
 use x86_64::instructions::interrupts;
 
-use super::{enable_smep_smap, enable_write_protect, gdt, idt, percpu, syscall};
+use super::{enable_smep_smap, enable_write_protect, fpu, gdt, idt, percpu, syscall};
 use crate::klog::{kok, kwarn};
 
 /// The running core's initial local APIC id (CPUID leaf 1, EBX bits 31..24): its xAPIC id.
@@ -12,12 +12,30 @@ pub fn cpuid_apic_id() -> u32 {
     __cpuid(1).ebx >> 24
 }
 
+/// Whether the kernel runs under QEMU's TCG emulation (ktest builds): CPUID reports a
+/// hypervisor (leaf 1, ECX bit 31) whose vendor (leaf 0x4000_0000) is `TCGTCGTCGTCG`. For
+/// tests of behaviour TCG does not emulate.
+#[cfg(feature = "ktest")]
+pub fn under_tcg() -> bool {
+    if __cpuid(1).ecx & (1 << 31) == 0 {
+        return false;
+    }
+    let leaf = __cpuid(0x4000_0000);
+    let mut vendor = [0u8; 12];
+    for (i, word) in [leaf.ebx, leaf.ecx, leaf.edx].into_iter().enumerate() {
+        vendor[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    &vendor == b"TCGTCGTCGTCG"
+}
+
 /// Sets up the running core as core `index`, with local APIC id `apic_id`:
 /// 1. its own GDT and TSS, with guarded IST stacks for #DF, NMI and #MC (`gdt::init_core`);
 /// 2. the shared IDT;
 /// 3. CR0.WP, CR4.SMEP and CR4.SMAP;
-/// 4. its `PerCpu` and GS base (after CR4, so the `PerCpu` records the core's SMAP flag);
-/// 5. the `syscall` MSRs.
+/// 4. the FPU, SSE and AVX: CR0 and CR4 bits and XCR0 (`fpu::init_core`; core 0 decides XCR0
+///    and the size of a thread's save area, and every other core must agree);
+/// 5. its `PerCpu` and GS base (after CR4, so the `PerCpu` records the core's SMAP flag);
+/// 6. the `syscall` MSRs.
 ///
 /// Its local APIC timer and idle thread come afterwards. Call once per core, with interrupts
 /// disabled, after the heap is up; the bootstrap core is core 0, and is registered here (see
@@ -39,6 +57,7 @@ pub fn init_core(index: u32, apic_id: u32) -> bool {
     }
     enable_write_protect();
     let (smep, smap) = enable_smep_smap();
+    fpu::init_core(index);
     percpu::init(index, apic_id, smap, tables);
     syscall::init();
     let on = |b: bool| if b { "on" } else { "off (unsupported)" };

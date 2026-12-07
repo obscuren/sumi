@@ -101,6 +101,15 @@
 //! at (`vmm::switch_to`): a core joins the incoming one before it loads CR3, and leaves the
 //! outgoing one after.
 //!
+//! # User threads
+//!
+//! A user thread has registers that `context::switch` does not keep and the kernel never
+//! touches: its FPU/SSE/AVX state and its FS and user GS base (`context::UserContext`, spec
+//! §8.4). [`switch_to`] saves the outgoing thread's into that thread and loads the incoming
+//! one's, eagerly, on every switch (kernel threads have none). The incoming thread's are read
+//! after the `on_cpu` hand-off, like its stack pointer: a thread saved on one core is restored
+//! on whichever core runs it next, and no core keeps any of it cached.
+//!
 //! A user thread starts as a kernel thread whose entry, [`user_thread_start`], drops to ring 3.
 //! It is preempted by the timer like any other thread: in ring 3 through the trap path (with
 //! `swapgs`), and in a system call body, which runs with interrupts enabled, as an ordinary
@@ -176,9 +185,10 @@ use sumi_abi::KILL_BY_MANAGE;
 use x86_64::instructions::interrupts;
 
 use crate::arch::x86_64::apic::{self, TIMER_HZ};
+use crate::arch::x86_64::context::{self, UserContext};
 use crate::arch::x86_64::percpu::{self, PerCpu};
 use crate::arch::x86_64::smp::{self, VECTOR_RESCHEDULE};
-use crate::arch::x86_64::{context, gdt, syscall};
+use crate::arch::x86_64::{fpu, gdt, syscall};
 use crate::klog::kok;
 use crate::mm::{kstack, vmm};
 use crate::object::job::{ChargeKind, Job};
@@ -198,12 +208,18 @@ pub const SLICE_TICKS: u32 = 2;
 /// The level a process's first thread starts at.
 pub const PRIORITY_DEFAULT: u8 = 16;
 
-/// Kernel heap a user thread takes besides its kernel stack: the thread in its `Arc` and its
-/// entry record, plus an estimate of its share of a [`THREADS`] tree node. Charged to its
-/// process's job as part of the process.
-pub const USER_THREAD_BYTES: u64 =
-    (size_of::<Thread>() + 2 * size_of::<usize>() + size_of::<UserEntry>()) as u64
-        + THREAD_TABLE_SHARE;
+/// Kernel heap a user thread takes besides its kernel stack: the thread in its `Arc`, its entry
+/// record and its FPU save area (`fpu::area_size()`, plus what aligning it to
+/// `fpu::AREA_ALIGN` may waste), plus an estimate of its share of a [`THREADS`] tree node.
+/// Charged to its process's job as part of the process. Fixed once core 0 is up.
+pub fn user_thread_bytes() -> u64 {
+    (size_of::<Thread>()
+        + 2 * size_of::<usize>()
+        + size_of::<UserEntry>()
+        + fpu::area_size()
+        + (fpu::AREA_ALIGN - 1)) as u64
+        + THREAD_TABLE_SHARE
+}
 /// A B-tree node holds up to 11 threads and at least 5 (but for the root); 96 bytes per thread
 /// covers a node's ~200 bytes and the tree's inner nodes.
 const THREAD_TABLE_SHARE: u64 = 96;
@@ -541,10 +557,10 @@ pub fn current_process() -> Option<Arc<Process>> {
     me().process.clone()
 }
 
-/// Whether the running thread is a user thread (it has a process). Takes no lock and touches
-/// no reference count, so it is fine under spinning locks.
-pub fn current_is_user() -> bool {
-    me().process.is_some()
+/// The address space of the running thread's process (`None` for a kernel thread). Takes no
+/// lock and touches no reference count, so it is fine under spinning locks.
+pub fn current_root() -> Option<vmm::Root> {
+    me().process.as_deref().map(Process::root)
 }
 
 /// Thread `id`, unless it has been reaped.
@@ -561,15 +577,8 @@ pub fn init(main: fn()) -> ! {
     let cpu = percpu::current();
     install_idle(cpu);
     let new_kernel = |name, entry: fn()| {
-        Thread::new(
-            name,
-            thread_start,
-            entry as usize,
-            KERNEL_PRIORITY,
-            None,
-            None,
-        )
-        .unwrap_or_else(|| panic!("sched: no memory for the {name} thread"))
+        Thread::new(name, thread_start, entry as usize, KERNEL_PRIORITY)
+            .unwrap_or_else(|| panic!("sched: no memory for the {name} thread"))
     };
     let reaper = new_kernel("reaper", reaper_loop);
     let first = new_kernel("kmain", main);
@@ -896,6 +905,15 @@ fn switch_to(cpu: &PerCpu, cur: &Thread, next: Arc<Thread>) {
         .prev
         .store(ptr::from_ref(cur).cast_mut(), Ordering::Relaxed);
     cpu.set_current_thread(Arc::as_ptr(&next));
+    // Eager FPU switching (spec §8.4): `cur`'s user registers (FPU/SSE state, FS and user GS
+    // base) go into `cur` itself, never a per-core cache, and `next`'s come from `next`: it
+    // may last have run on another core. The kernel touches none of them in between.
+    // SAFETY: interrupts are off; `cur` runs here (its `on_cpu` is set), and `next`'s `on_cpu`
+    // was seen clear above (Acquire), so its last save is visible and nobody else touches it.
+    unsafe {
+        cur.save_user_context();
+        next.restore_user_context();
+    }
     // SAFETY: `on_cpu` was seen clear above, so nothing writes `next`'s saved stack pointer;
     // `cur` runs here (its `on_cpu` is set), so its slot is ours to write.
     let (old_rsp, new_rsp) = unsafe { (cur.saved_rsp_slot(), next.saved_rsp()) };
@@ -1221,14 +1239,7 @@ pub fn spawn_kernel_on(cpu: u32, entry: fn(), name: &'static str) -> Option<Thre
 
 /// A new kernel thread running `entry` at [`KERNEL_PRIORITY`], not yet started.
 fn new_kernel_thread(entry: fn(), name: &'static str) -> Option<Arc<Thread>> {
-    Thread::new(
-        name,
-        thread_start,
-        entry as usize,
-        KERNEL_PRIORITY,
-        None,
-        None,
-    )
+    Thread::new(name, thread_start, entry as usize, KERNEL_PRIORITY)
 }
 
 /// Gives thread `t` its own reference and adds it to the registry.
@@ -1294,22 +1305,24 @@ impl Drop for UserThread {
 }
 
 /// Makes a thread that will run in `process` at [`PRIORITY_DEFAULT`], entering ring 3 at `rip`
-/// with stack pointer `rsp`, without starting it. Its kernel stack is charged to the process's
-/// job first (its heap is part of the process's charge). `None` if there is no memory or no
-/// room in the job for its stack.
+/// with stack pointer `rsp` and the default FPU state, without starting it. Its kernel stack is
+/// charged to the process's job first (its heap, the FPU save area included, is part of the
+/// process's charge: [`user_thread_bytes`]). `None` if there is no memory or no room in the job
+/// for its stack.
 ///
 /// The kernel's own page tables for the kernel-stack window are not charged: they are shared,
 /// never freed, and bounded by the number of stacks in use at once.
 pub fn new_user_thread(process: Arc<Process>, rip: u64, rsp: u64) -> Option<UserThread> {
     let charge = Job::charge(&process.job, ChargeKind::Frames, KSTACK_FRAMES).ok()?;
+    let context = UserContext::new()?;
     let entry = Box::into_raw(Box::new(UserEntry { rip, rsp }));
-    let Some(thread) = Thread::new(
-        "user",
+    let Some(thread) = Thread::new_user(
         user_thread_start,
         entry as usize,
         PRIORITY_DEFAULT,
-        Some(process),
-        Some(charge),
+        process,
+        charge,
+        context,
     ) else {
         // SAFETY: `entry` came from `Box::into_raw` just above and no thread will run it.
         drop(unsafe { Box::from_raw(entry) });
@@ -1342,6 +1355,14 @@ extern "C" fn user_thread_start(entry: usize) -> ! {
     // switched in by `schedule`), which also activated this thread's address space and set the
     // kernel stack top in the TSS and per-CPU data. The loader chose `rip`/`rsp` in that space.
     unsafe { syscall::enter_user(rip, rsp) }
+}
+
+/// Sets the running user thread's FS base to `base`, a user address (below `USER_TOP`): kept
+/// with the thread across switches and cores. `false` if the running thread is a kernel thread.
+pub fn set_fs_base(base: u64) -> bool {
+    let _irq = IrqOff::new();
+    // SAFETY: the running thread itself, with interrupts off.
+    unsafe { me().set_fs_base(base) }
 }
 
 /// Gives the CPU to the next ready thread of the caller's level or higher, if any; the caller
