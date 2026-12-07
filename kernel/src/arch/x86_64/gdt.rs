@@ -115,7 +115,15 @@ impl CoreTables {
     }
 
     /// Loads this GDT and TSS on the running core and reloads every segment register. Resets
-    /// the GS base (reloading GS does), so it runs before the core's `PerCpu` is set up.
+    /// the FS and GS bases (reloading FS and GS does), so it runs before the core's `PerCpu`
+    /// is set up and before any thread's FS base is loaded.
+    ///
+    /// DS, ES, FS and GS get the null selector, not `KERNEL_DS`. An `iretq` to ring 3 nulls
+    /// every data segment register whose descriptor's DPL is below 3, and Intel CPUs clear
+    /// the segment base when they do so (AMD keeps it). With `KERNEL_DS` there, a core's first
+    /// `iretq` to ring 3 would zero the FS base of whatever user thread it returns to, a
+    /// thread stolen from another core with its FS base already set included. A null selector
+    /// is valid in 64-bit mode at any CPL, so that `iretq` changes nothing.
     fn load(&'static self) {
         // SAFETY: `self` is `'static` and filled; nothing writes the GDT but the CPU from here on.
         let gdt: &'static GlobalDescriptorTable = unsafe { &*self.gdt.get() };
@@ -124,14 +132,15 @@ impl CoreTables {
         // kernel data segment at KERNEL_DS and an available TSS at TSS_SEL (each core's tables
         // are loaded once, so its TSS descriptor is not yet busy). `CS::set_reg` reloads CS with
         // a far return. DS/ES/FS/GS are ignored for addressing in 64-bit mode except for the
-        // FS/GS bases, which nothing relies on yet (the per-CPU GS base is set afterwards).
+        // FS/GS bases, which nothing relies on yet (the per-CPU GS base and threads' FS bases
+        // are set afterwards); the null selector is valid for them in 64-bit mode.
         unsafe {
             CS::set_reg(KERNEL_CS);
             SS::set_reg(KERNEL_DS);
-            DS::set_reg(KERNEL_DS);
-            ES::set_reg(KERNEL_DS);
-            FS::set_reg(KERNEL_DS);
-            GS::set_reg(KERNEL_DS);
+            DS::set_reg(SegmentSelector(0));
+            ES::set_reg(SegmentSelector(0));
+            FS::set_reg(SegmentSelector(0));
+            GS::set_reg(SegmentSelector(0));
             load_tss(TSS_SEL);
         }
     }
@@ -260,6 +269,13 @@ mod tests {
         // interrupt runs on with it, which is valid at CPL 0. Any other selector is wrong.
         let ss = SS::get_reg();
         assert!(ss == KERNEL_DS || ss == SegmentSelector(0), "SS is {ss:?}");
+        // DS, ES, FS and GS are null from the start (see `CoreTables::load`), so an `iretq` to
+        // ring 3 never nulls them (which clears the FS base on Intel CPUs).
+        let null = SegmentSelector(0);
+        assert_eq!(
+            [DS::get_reg(), ES::get_reg(), FS::get_reg(), GS::get_reg()],
+            [null; 4]
+        );
         let tr: u16;
         // SAFETY: `str` only reads the task register.
         unsafe { core::arch::asm!("str {0:x}", out(reg) tr, options(nomem, nostack)) };
