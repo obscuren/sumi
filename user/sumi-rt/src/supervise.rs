@@ -2,8 +2,9 @@
 //! (Task 12) `fudebako`. The policy is `sumi-supervise`'s [`Supervisor`]; this module makes
 //! its system calls and its log lines.
 //!
-//! - [`start_child`] does spec §12.2's steps for one configuration node, in order, all before
-//!   the child runs.
+//! - [`start_child`] does spec §12.2's steps for one configuration node, all before the child
+//!   runs: those its supervisor pays for itself (the ELF, the view) first, then the rest in
+//!   order.
 //! - [`stop`] kills a child's job and waits for it to end; [`after_exit`] cleans up after an
 //!   instance (its job must hold nothing within 1 s, else the `still holds` line).
 //! - [`Children`] is the loop helper: one supervisor's children on the caller's port, one
@@ -228,13 +229,16 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
     result
 }
 
-/// Starts an instance of `node` (spec §12.2): a fresh job below `ctx.job`, its `limits`
+/// Starts an instance of `node` (spec §12.2). First what the supervisor pays for itself: its
+/// program's ELF (step 7) and its view (step 2). Then the rest, which `ctx.job` pays for: a
+/// fresh job below `ctx.job`, its `limits`
 /// resolved against `ctx.job`'s caps in force (a missing frames or kernel-bytes cap is
 /// [`DEFAULT_CHILD_SHARE`] percent of it), and for a supervisor or a `grants = job` node a
-/// reserved leaf job below that one, which its process runs in (hardening spec §4.5); a view
-/// derived from `ctx.view` keeping [`Node::view_keeps`], passed as `ns` (only for a child that
-/// is an app of its own, [`Ctx::new_apps`]: one in its supervisor's app gets no `ns`); its
-/// `publish` paths bound through `ctx.scope` before it runs; a bind-scope connection for its
+/// reserved leaf job below that one, which its process runs in (hardening spec §4.5). So with
+/// `ctx.job` full, a start fails only where the child's job pays, and the supervisor's leaf
+/// reserve is what its own steps run on. The view is derived from `ctx.view` keeping
+/// [`Node::view_keeps`] and passed as `ns` (only for a child that is an app of its own,
+/// [`Ctx::new_apps`]: one in its supervisor's app gets no `ns`). Then its `publish` paths bound through `ctx.scope` before it runs; a bind-scope connection for its
 /// `bind`; its grants (every supervisor gets `job`, naming its job, not its leaf); a
 /// supervisor's `name`; then it is spawned as `node.name` from its program (into its leaf if
 /// it has one), its process handle reduced to `WAIT | MANAGE` and its exit watched on
@@ -259,24 +263,22 @@ pub fn start_child(
         handles: Vec::new(),
         names: Vec::new(),
     };
-    let mut jobs = Jobs {
+    let mut made = Made {
+        elf: None,
         job: None,
         leaf: None,
     };
-    let result = start_steps(ctx, node, &mut boot, &mut jobs);
-    let failed = |boot: &Bootstrap, jobs: Jobs, e: StartError| {
+    let result = start_steps(ctx, node, &mut boot, &mut made);
+    let failed = |boot: &Bootstrap, made: Made, e: StartError| {
         close(&boot.handles);
         close(&extra.iter().map(|&(_, h)| h).collect::<Vec<_>>());
-        jobs.discard();
+        made.discard();
         Err(e)
     };
-    let (job, elf) = match (result, jobs.job) {
-        (Ok(elf), Some(job)) => (job, elf),
-        (Err(e), _) => return failed(&boot, jobs, e),
-        (Ok(elf), None) => {
-            close(&[elf]);
-            return failed(&boot, jobs, kernel("job")(Error::Invalid));
-        }
+    let (job, elf) = match (result, made.job, made.elf) {
+        (Ok(()), Some(job), Some(elf)) => (job, elf),
+        (Err(e), ..) => return failed(&boot, made, e),
+        (Ok(()), ..) => return failed(&boot, made, kernel("job")(Error::Invalid)),
     };
     for &(name, h) in extra {
         boot.push(name, h);
@@ -284,7 +286,7 @@ pub fn start_child(
     // Into its leaf if it has one: the leaf's handle is needed no more (the process holds the
     // leaf, and `job` names its parent).
     let spawned = spawn(
-        jobs.leaf.unwrap_or(job),
+        made.leaf.unwrap_or(job),
         elf,
         &boot.handles,
         &boot.names,
@@ -292,7 +294,7 @@ pub fn start_child(
         None,
     );
     close(&[elf]);
-    if let Some(leaf) = jobs.leaf {
+    if let Some(leaf) = made.leaf {
         close(&[leaf]);
     }
     let (pid, process) = match spawned {
@@ -327,15 +329,21 @@ pub fn start_child(
     }
 }
 
-/// The jobs [`start_steps`] made for an instance: its job, and its leaf job if it has one.
-struct Jobs {
+/// What [`start_steps`] made for an instance besides its bootstrap handles: its program's
+/// ELF, its job, and its leaf job if it has one.
+struct Made {
+    elf: Option<Handle>,
     job: Option<Handle>,
     leaf: Option<Handle>,
 }
 
-impl Jobs {
-    /// A start failed: kills and closes both (killing the job ends the leaf too).
+impl Made {
+    /// A start failed: closes the ELF, and kills and closes the jobs (killing the job ends the
+    /// leaf too).
     fn discard(self) {
+        if let Some(elf) = self.elf {
+            close(&[elf]);
+        }
         if let Some(job) = self.job {
             let _ = job_kill(job);
             close(&[job]);
@@ -346,32 +354,32 @@ impl Jobs {
     }
 }
 
-/// Spec §12.2 steps 1–7 (but the spawn): fills `boot` and `jobs`; returns the ELF.
+/// Spec §12.2 steps 1–7 (but the spawn): fills `boot` and `made`. The steps the supervisor
+/// pays for itself (its debug-log duplicate, the ELF, the view) come first, then those
+/// `ctx.job` pays for (the jobs, and the rest in order); see [`start_child`].
 fn start_steps(
     ctx: &Ctx,
     node: &Node,
     boot: &mut Bootstrap,
-    jobs: &mut Jobs,
-) -> Result<Handle, StartError> {
+    made: &mut Made,
+) -> Result<(), StartError> {
     let log = handle_duplicate(ctx.log, LOG_RIGHTS).map_err(kernel("debug_log"))?;
     boot.push("debug_log", log);
-    // 1. A fresh job: a new app if this supervisor starts apps (see `Ctx::new_apps`). Shares
-    // and the default cap resolve against this supervisor's caps in force (hardening §4.4,
-    // §4.5), never against "no limit beyond the parent's".
-    let in_force = job_info(ctx.job).map_err(kernel("job"))?;
-    let limits = node
-        .limits
-        .to_job_limits(&in_force, Some(DEFAULT_CHILD_SHARE));
-    let flags = if ctx.new_apps { JOB_NEW_APP } else { 0 };
-    let j = job_create(ctx.job, &limits, flags).map_err(kernel("job"))?;
-    jobs.job = Some(j);
-    // 1a. A supervisor's or a `grants = job` node's own leaf job, in its job's app: its
-    // process runs there, on a reserve the children it starts cannot take.
-    if node.runs_in_leaf() {
-        jobs.leaf = Some(job_create(j, &LEAF_LIMITS, 0).map_err(kernel("leaf"))?);
-    }
-    // 2. The view: none for a child in its supervisor's app (see `Ctx::new_apps`), which must
-    // hold no connection to `ma` that could use up that app's allowances there.
+    // 7. The ELF (a supervisor runs `bunchin`), first: the supervisor pays for it.
+    let path = match (&node.program, node.kind) {
+        (Some(p), _) => p.as_str(),
+        (None, Kind::Supervisor) => BUNCHIN,
+        (None, _) => {
+            return Err(StartError {
+                step: "program",
+                status: sumi_proto::NOT_FOUND,
+            });
+        }
+    };
+    made.elf = Some(program(ctx, path)?);
+    // 2. The view, which the supervisor pays for too (its quota): none for a child in its
+    // supervisor's app (see `Ctx::new_apps`), which must hold no connection to `ma` that could
+    // use up that app's allowances there.
     if ctx.new_apps {
         let quota = quota_create(VIEW_QUOTA_PAGES).map_err(kernel("derive"))?;
         let view = ns::derive(
@@ -383,6 +391,21 @@ fn start_steps(
         )
         .map_err(protocol("derive"))?;
         boot.push("ns", view);
+    }
+    // 1. A fresh job: a new app if this supervisor starts apps (see `Ctx::new_apps`). Shares
+    // and the default cap resolve against this supervisor's caps in force (hardening §4.4,
+    // §4.5), never against "no limit beyond the parent's".
+    let in_force = job_info(ctx.job).map_err(kernel("job"))?;
+    let limits = node
+        .limits
+        .to_job_limits(&in_force, Some(DEFAULT_CHILD_SHARE));
+    let flags = if ctx.new_apps { JOB_NEW_APP } else { 0 };
+    let j = job_create(ctx.job, &limits, flags).map_err(kernel("job"))?;
+    made.job = Some(j);
+    // 1a. A supervisor's or a `grants = job` node's own leaf job, in its job's app: its
+    // process runs there, on a reserve the children it starts cannot take.
+    if node.runs_in_leaf() {
+        made.leaf = Some(job_create(j, &LEAF_LIMITS, 0).map_err(kernel("leaf"))?);
     }
     // 3. Publish, before it runs.
     if !node.publish.is_empty() {
@@ -468,18 +491,7 @@ fn start_steps(
         }
         boot.push("name", theirs);
     }
-    // 7. The ELF (a supervisor runs `bunchin`).
-    let path = match (&node.program, node.kind) {
-        (Some(p), _) => p.as_str(),
-        (None, Kind::Supervisor) => BUNCHIN,
-        (None, _) => {
-            return Err(StartError {
-                step: "program",
-                status: sumi_proto::NOT_FOUND,
-            });
-        }
-    };
-    program(ctx, path)
+    Ok(())
 }
 
 /// The supervisor program, which every `[supervisor]` node runs.

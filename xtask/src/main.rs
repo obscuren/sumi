@@ -496,11 +496,13 @@ fn normal_boot_check(place: &Place, image: &image::Image) -> Result<(), String> 
 /// `c`.
 ///
 /// The attack "one app takes its supervisor down" (hardening spec §4.5): `hog` fills all of
-/// `hogs` but the reserve of the leaf job `bunchin` runs in, so `hogcrash`'s restarts cannot
-/// be spawned (`NoMemory`), and `bunchin` still restarts it, gives up on it, stops `hog` and
-/// escalates (exit 3). The boot fails at once if `hogs` runs out of memory itself (exit 101) or
-/// is killed, or if a start of `hogcrash` fails at a step `bunchin` pays for itself: without
-/// its leaf's reserve that is where it fails (`program: NoMemory`), and it still escalates.
+/// `hogs`' frames and kernel bytes but the reserve of the leaf job `bunchin` runs in, so
+/// `hogcrash`'s restarts cannot be started (`job:` or `spawn: NoMemory`), and `bunchin` still
+/// restarts it, gives up on it, stops `hog` and escalates (exit 3). The boot fails at once if
+/// `hogs` runs out of memory itself (exit 101) or is killed, or if a start of `hogcrash` fails
+/// at a step `bunchin` pays for itself, which `start_steps` runs before the child's job is
+/// made: without its leaf's frames reserve, or without its kernel-bytes reserve, that is where
+/// it fails (`program:`), and it still escalates.
 const SERVICES_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "ma",
@@ -531,7 +533,7 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         text: "full at",
     },
     // `hog` fills `hogs` within a few milliseconds, and `hogcrash`'s restarts come 500 and
-    // 1000 ms later: they cannot even be spawned, which a failed start counts as a crash.
+    // 1000 ms later: they cannot even be started, which a failed start counts as a crash.
     qemu::Step::Seen {
         tag: "hogs",
         text: "hogcrash crashed (not started); gave up, escalating",
@@ -591,7 +593,7 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("mizu", "hogs crashed (killed"),
     // The steps of a start that `bunchin` pays for itself (its handle table, its quotas): with
     // `hog` filling `hogs`, only its leaf's reserve lets them succeed, so a start may fail only
-    // where the child's own job pays (`job`, `spawn`).
+    // where `hogs`' job or the child's pays (`job`, `leaf`, `spawn`).
     ("hogs", "cannot start hogcrash: debug_log"),
     ("hogs", "cannot start hogcrash: derive"),
     ("hogs", "cannot start hogcrash: program"),
