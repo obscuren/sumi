@@ -12,7 +12,7 @@ use sumi_proto::dir::{
 };
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::{BAD_MESSAGE, BAD_PATH, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED};
-use sumi_proto::{from_error, kind};
+use sumi_proto::{PATH_MAX, from_error, kind};
 
 use crate::server::{DepositId, Deposits, Effect, State};
 use crate::{CLIENT_HANDLES, CONNECTIONS_PER_PID, ConnId, MountId};
@@ -232,7 +232,7 @@ fn open_serves_a_directory_or_forwards_into_a_mount() {
     // the client wrote is replaced.
     let end = f.hs.take(1)[0];
     let lie = Some(stamp(1));
-    let effects = f.send(f.plain, &open_msg(NODE, "/boot/bin/x", lie), CLIENT, &[end]);
+    let effects = f.send(f.plain, &open_msg(0, "/boot/bin/x", lie), CLIENT, &[end]);
     let [
         Effect::Forward {
             mount,
@@ -246,7 +246,7 @@ fn open_serves_a_directory_or_forwards_into_a_mount() {
     assert_eq!((*mount, *e), (f.boot, end));
     let fwd = Open::decode(bytes).unwrap();
     assert_eq!(fwd.path, "bin/x");
-    assert_eq!(fwd.flags, NODE);
+    assert_eq!(fwd.flags, 0);
     assert_eq!(fwd.on_behalf_of.unwrap().pid, CLIENT);
     // Missing: NOT_FOUND on the server end.
     let end = f.hs.take(1)[0];
@@ -259,6 +259,81 @@ fn open_serves_a_directory_or_forwards_into_a_mount() {
             kind: 0
         }]
     );
+}
+
+#[test]
+fn a_node_open_into_a_mount_is_refused_not_forwarded() {
+    const ACCESS_DENIED: Status = from_error(Error::AccessDenied);
+    // Node connections are for binding (spec §10.4, §11): a supervisor opens them on the
+    // `outgoing` it holds, before binding. A client asking `ma` for one through a mount would
+    // reach the service on `ma`'s mount connection, its `outgoing`, where a NODE open is
+    // trusted, so `ma` refuses it rather than forward or quietly strip it.
+    let mut f = fixture();
+    let end = f.hs.take(1)[0];
+    let effects = f.send(
+        f.plain,
+        &open_msg(NODE, "/boot/bin/x", None),
+        CLIENT,
+        &[end],
+    );
+    assert_eq!(
+        effects,
+        vec![Effect::OnOpen {
+            end,
+            status: ACCESS_DENIED,
+            kind: 0
+        }]
+    );
+    // Also of the mount's own root.
+    let end = f.hs.take(1)[0];
+    let effects = f.send(f.plain, &open_msg(NODE, "/boot", None), CLIENT, &[end]);
+    assert_eq!(
+        effects,
+        vec![Effect::OnOpen {
+            end,
+            status: ACCESS_DENIED,
+            kind: 0
+        }]
+    );
+    // A synthetic directory of `ma`'s own speaks only the directory protocol anyway: a NODE
+    // open of one is the same directory connection.
+    let end = f.hs.take(1)[0];
+    let effects = f.send(f.plain, &open_msg(NODE, "/svc", None), CLIENT, &[end]);
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Accept {
+                kind: Some(kind::DIR),
+                ..
+            }]
+        ),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_forward_with_the_longest_path_and_a_full_stamp_fits() {
+    let mut f = fixture();
+    let mut client = stamp(CLIENT);
+    client.ngroups = MAX_GROUPS as u32;
+    // The longest path a client can send that resolves into /boot: "/boot/" and the rest.
+    let rest = PATH_MAX - "/boot/".len();
+    let long = format!("/boot/{}", "a/".repeat(rest / 2) + &"a".repeat(rest % 2));
+    let long = long.trim_end_matches('/');
+    let end = f.hs.take(1)[0];
+    let effects = f.st.handle(
+        f.plain,
+        &open_msg(0, long, None),
+        &client,
+        &[end],
+        &mut f.deposits,
+    );
+    let [Effect::Forward { bytes, .. }] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+    let fwd = Open::decode(bytes).unwrap();
+    assert_eq!(fwd.path, &long["/boot/".len()..]);
+    assert_eq!(fwd.on_behalf_of.unwrap().ngroups, MAX_GROUPS as u32);
 }
 
 #[test]

@@ -7,6 +7,9 @@
 //! - **`on_behalf_of`** is passed on only for an open that arrived on `outgoing`, the mount
 //!   connection whose other end only the namespace service holds; anywhere else any client
 //!   could have written it, so it is dropped.
+//! - **`NODE`** (review fix round 1) is admitted only on `outgoing`: a node connection is for
+//!   binding (spec §10.4, §11), asked for by the supervisor that holds the service's
+//!   `outgoing`. On an accepted connection it is `ACCESS_DENIED`, before the handler is asked.
 //! - **Who counts:** that trusted `on_behalf_of`'s pid, else the message's stamp. At most
 //!   [`CONNECTIONS_PER_PID`] connections per pid; beyond that `NoMemory`, before the handler is
 //!   asked. A refusal by the handler counts for nothing; a connection that closes later (or
@@ -15,7 +18,7 @@
 //!   means for `outgoing` or a connection. Only `PEER_CLOSED` ends `outgoing`.
 
 use sumi_abi::{Error, Stamp};
-use sumi_proto::dir::Open;
+use sumi_proto::dir::{self, Open};
 use sumi_proto::{BAD_MESSAGE, Status, from_error, path};
 
 use crate::server::{Next, Op};
@@ -92,6 +95,9 @@ impl Admission {
             _ => return Err(BAD_MESSAGE),
         };
         path::check(open.path, false)?;
+        if open.flags & dir::NODE != 0 && !on_outgoing {
+            return Err(from_error(Error::AccessDenied));
+        }
         let on_behalf_of = if on_outgoing { open.on_behalf_of } else { None };
         let admitted = Admitted {
             path: open.path,

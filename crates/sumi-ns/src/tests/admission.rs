@@ -6,6 +6,7 @@ use std::vec;
 use std::vec::Vec;
 
 use sumi_abi::{Error, Stamp};
+use sumi_proto::dir::NODE;
 use sumi_proto::header::HEADER_LEN;
 use sumi_proto::{BAD_MESSAGE, BAD_PATH, NOT_FOUND, Status, from_error, kind};
 
@@ -56,6 +57,46 @@ fn a_forged_on_behalf_of_on_an_accepted_connection_is_dropped() {
     assert_eq!(pid, Ok(CLIENT));
     assert_eq!(seen, Some(None));
     assert_eq!((a.count(CLIENT), a.count(FORGED)), (1, 0));
+}
+
+/// Review fix round 1: a node connection is for binding (spec §10.4, §11), and only the
+/// supervisor holding a service's `outgoing` may ask for one there. On an accepted connection
+/// any client could, so a `NODE` open is `ACCESS_DENIED` before the handler is asked and
+/// counts for nothing.
+#[test]
+fn a_node_open_is_admitted_only_on_outgoing() {
+    let mut a = Admission::new();
+    let msg = open_msg(NODE, "kbd", None);
+    let asked = Cell::new(false);
+    let result = a.open(&msg, 1, false, &stamp(CLIENT), |_| {
+        asked.set(true);
+        Ok(kind::DIR)
+    });
+    assert_eq!(result.err(), Some(from_error(Error::AccessDenied)));
+    assert!(!asked.get());
+    assert_eq!(a.count(CLIENT), 0);
+    // Also with a forged on_behalf_of and with an empty path (a node connection's own node).
+    for msg in [
+        open_msg(NODE, "kbd", Some(stamp(MA))),
+        open_msg(NODE, "", None),
+    ] {
+        let (result, seen) = admit(&mut a, &msg, false, &stamp(CLIENT));
+        assert_eq!(result, Err(from_error(Error::AccessDenied)));
+        assert_eq!(seen, None);
+    }
+    // On outgoing the handler sees it, flags and all.
+    let flags = Cell::new(None);
+    let result = a.open(&msg, 1, true, &stamp(MA), |open| {
+        flags.set(Some(open.flags));
+        Ok(kind::DIR)
+    });
+    assert_eq!(result.map(|(open, k)| (open.pid, k)), Ok((MA, kind::DIR)));
+    assert_eq!(flags.get(), Some(NODE));
+    // A plain open on an accepted connection still passes.
+    assert_eq!(
+        admit(&mut a, &open_msg(0, "kbd", None), false, &stamp(CLIENT)).0,
+        Ok(CLIENT)
+    );
 }
 
 #[test]

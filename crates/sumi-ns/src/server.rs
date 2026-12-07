@@ -616,14 +616,20 @@ impl State {
                     kind: Some(kind::DIR),
                 });
             }
+            // A node connection is for binding (spec §10.4, §11): the supervisor that holds a
+            // service's `outgoing` asks for it there. Forwarded, a client's NODE open would
+            // arrive on the mount connection, which is that `outgoing`, and be trusted; quietly
+            // stripping it would answer something the client did not ask for. Refused.
+            Ok(Resolved::Mount { .. }) if open.flags & dir::NODE != 0 => {
+                out.refuse(end, from_error(Error::AccessDenied))
+            }
             Ok(Resolved::Mount { mount, rest }) => {
                 let forward = Open {
                     flags: open.flags,
                     path: &rest,
                     on_behalf_of: Some(client),
                 };
-                // A header, the flags, a stamp of at most 85 bytes, and the path.
-                let mut bytes = vec![0u8; 128 + rest.len()];
+                let mut bytes = vec![0u8; forward.encoded_len()];
                 match forward.encode(&mut bytes) {
                     Ok(n) => {
                         bytes.truncate(n);
