@@ -461,7 +461,7 @@ mod tests {
             )
             .expect("room for a handle");
         assert_eq!(
-            irq_create_in(&p, u64::from(hw.0), IRQ_MSI, 0, 0x40_0000),
+            irq_create_in(&p, hw.0, IRQ_MSI, 0, 0x40_0000),
             Err(Error::Fault)
         );
         assert_eq!(
@@ -470,7 +470,7 @@ mod tests {
             "the faulting create kept its vector"
         );
         assert_eq!(
-            irq_create_in(&p, u64::from(hw.0), IRQ_MSI, 0, 0),
+            irq_create_in(&p, hw.0, IRQ_MSI, 0, 0),
             Err(Error::Fault),
             "a null out_msi"
         );

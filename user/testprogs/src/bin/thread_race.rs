@@ -81,7 +81,7 @@ fn create() -> i64 {
     }
     for _ in 0..1_000_000 {
         let h = thread_create_raw(quick_exit as *const () as u64, 0x1000, 0);
-        if let Ok(h) = u32::try_from(h) {
+        if let Ok(h) = u64::try_from(h) {
             let _ = handle_close(Handle(h));
             CREATED.fetch_add(1, Ordering::SeqCst);
         }
@@ -140,7 +140,7 @@ static B_FAILED: AtomicBool = AtomicBool::new(false);
 /// Thread B of [`unmap`]: maps and unmaps [`PAGE`] [`UNMAP_ROUNDS`] times, then maps it for
 /// good.
 extern "C" fn map_unmap(_: usize) -> ! {
-    let vmo = Handle(VMO.load(Ordering::SeqCst) as u32);
+    let vmo = Handle(VMO.load(Ordering::SeqCst));
     for _ in 0..UNMAP_ROUNDS {
         if vmo_map(vmo, PAGE, MAP_WRITE) != Ok(PAGE) || vmo_unmap(PAGE).is_err() {
             B_FAILED.store(true, Ordering::SeqCst);
@@ -161,7 +161,7 @@ fn unmap() -> i64 {
     let (Ok((w, r)), Ok(vmo)) = (channel_create(), vmo_create(4096)) else {
         return 1;
     };
-    VMO.store(u64::from(vmo.0), Ordering::SeqCst);
+    VMO.store(vmo.0, Ordering::SeqCst);
     let Ok(b) = spawn_thread(STACK, map_unmap, 0) else {
         return 2;
     };
@@ -178,7 +178,7 @@ fn unmap() -> i64 {
         let mut tries = 0u32;
         loop {
             let mut info = MsgInfo::default();
-            let mut handles = [0u32; 1];
+            let mut handles = [0u64; 1];
             let got = channel_read_raw(
                 r,
                 PAGE,

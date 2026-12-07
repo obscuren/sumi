@@ -35,10 +35,10 @@ fn readable(b: Handle) -> bool {
     wait_one(b, SIG_READABLE, 0).is_ok_and(|signals| signals & SIG_READABLE != 0)
 }
 
-/// The 32-bit value at `addr`.
-fn peek_u32(addr: u64) -> u32 {
-    // SAFETY: callers pass an address inside the mapped page.
-    unsafe { core::ptr::read_volatile(addr as *const u32) }
+/// The 64-bit value at `addr`.
+fn peek_u64(addr: u64) -> u64 {
+    // SAFETY: callers pass an address inside the mapped page, 8-aligned.
+    unsafe { core::ptr::read_volatile(addr as *const u64) }
 }
 
 #[unsafe(no_mangle)]
@@ -83,13 +83,13 @@ fn main() -> i64 {
         return 103;
     };
     check!(5, channel_write(a, b"two", &[x, y]) == Ok(()));
-    let straddle = UNMAPPED - 4;
+    let straddle = UNMAPPED - 8;
     info = MsgInfo::default();
     check!(
         6,
         read_raw(b, good_buf, straddle, good_info) == Error::Fault as i64
     );
-    let landed = Handle(peek_u32(straddle));
+    let landed = Handle(peek_u64(straddle));
     check!(7, landed != Handle(0));
     check!(7, handle_close(landed) == Err(Error::BadHandle));
     check!(7, info == MsgInfo::default());

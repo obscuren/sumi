@@ -75,7 +75,7 @@ pub(crate) fn irq_create_in(
         .lock()
         .insert(Object::Irq(irq.clone()), IRQ_RIGHTS);
     drop(irq);
-    Ok(u64::from(h?.0))
+    Ok(h?.0)
 }
 
 /// The interrupt `h` names, if `h` holds `required`.
@@ -111,7 +111,7 @@ pub(super) fn ioport_create(hw: u64, base: u64, count: u64) -> Result<u64, Error
         .lock()
         .insert(Object::IoPorts(io.clone()), IOPORT_RIGHTS);
     drop(io);
-    Ok(u64::from(h?.0))
+    Ok(h?.0)
 }
 
 /// The I/O ports `h` names, if `h` holds `required`.
@@ -159,7 +159,7 @@ pub(super) fn mmio_create(hw: u64, phys: u64, size: u64) -> Result<u64, Error> {
         .lock()
         .insert(Object::Memory(vmo.clone()), MMIO_RIGHTS);
     drop(vmo);
-    Ok(u64::from(h?.0))
+    Ok(h?.0)
 }
 
 /// `pci_config_read(hw, bdf, offset, width)`: reads PCI configuration space
@@ -202,7 +202,7 @@ pub(super) fn dma_create(hw: u64, bdf: u64) -> Result<u64, Error> {
         .lock()
         .insert(Object::Dma(dma.clone()), DMA_RIGHTS);
     drop(dma);
-    Ok(u64::from(h?.0))
+    Ok(h?.0)
 }
 
 /// The DMA object `h` names, if `h` holds `required`.

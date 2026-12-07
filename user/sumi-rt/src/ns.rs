@@ -18,7 +18,7 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_abi::MSG_MAX_HANDLES;
 use sumi_proto::dir::{self, Bind, BindScope, Derive, OnOpen, Open, ReadDir, ReadDirReply, Unbind};
@@ -33,7 +33,7 @@ use crate::{
 
 /// The bootstrap `ns` handle until it is taken (0: none). [`bootstrap`](crate::bootstrap)
 /// puts it here.
-pub(crate) static ROOT: AtomicU32 = AtomicU32::new(0);
+pub(crate) static ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// How long [`open_wait`] waits between tries.
 const RETRY_NS: u64 = 50_000_000;

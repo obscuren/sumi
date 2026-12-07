@@ -38,7 +38,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_proto::dir::{self, BindScope, OnOpen, Open};
 use sumi_proto::file::{Stat, StatReply};
@@ -66,7 +66,7 @@ const WHO: u32 = 0x7f01;
 const FORGED: u64 = 0xF0F0;
 
 /// The debug-log handle.
-static LOG: AtomicU32 = AtomicU32::new(0);
+static LOG: AtomicU64 = AtomicU64::new(0);
 
 fn log(args: core::fmt::Arguments) {
     // Relaxed: single-threaded; only the handle value passes through it.

@@ -145,7 +145,7 @@ impl Bootstrap {
 }
 
 /// The debug-log handle the panic handler writes to (0: none), set by [`Bootstrap::take`].
-static PANIC_LOG: AtomicU32 = AtomicU32::new(0);
+static PANIC_LOG: AtomicU64 = AtomicU64::new(0);
 
 /// Turns a system call result into `Ok(value)` or the [`Error`] it names.
 fn check(result: i64) -> Result<u64, Error> {
@@ -227,23 +227,23 @@ pub fn debug_format(h: Handle, args: fmt::Arguments) -> Result<(), Error> {
 /// The raw `debug_write(h, ptr, len)` system call, with any arguments (the kernel checks
 /// them): returns `len`, or a negative [`Error`] code.
 pub fn debug_write_raw(h: Handle, ptr: u64, len: u64) -> i64 {
-    syscall3(SYS_DEBUG_WRITE, h.0 as u64, ptr, len)
+    syscall3(SYS_DEBUG_WRITE, h.0, ptr, len)
 }
 
 /// Removes `h` from this process's handle table.
 pub fn handle_close(h: Handle) -> Result<(), Error> {
-    check(syscall3(SYS_HANDLE_CLOSE, h.0 as u64, 0, 0)).map(|_| ())
+    check(syscall3(SYS_HANDLE_CLOSE, h.0, 0, 0)).map(|_| ())
 }
 
 /// A new handle to the object of `h`, with `rights` (a subset of the rights of `h`).
 pub fn handle_duplicate(h: Handle, rights: u32) -> Result<Handle, Error> {
-    let new = check(syscall3(SYS_HANDLE_DUPLICATE, h.0 as u64, rights as u64, 0))?;
-    u32::try_from(new).map(Handle).map_err(|_| Error::Invalid)
+    let new = check(syscall3(SYS_HANDLE_DUPLICATE, h.0, rights as u64, 0))?;
+    Ok(Handle(new))
 }
 
 /// Creates a channel; returns the handles of its two ends.
 pub fn channel_create() -> Result<(Handle, Handle), Error> {
-    let mut out = [0u32; 2];
+    let mut out = [0u64; 2];
     check(channel_create_raw(out.as_mut_ptr() as u64))?;
     Ok((Handle(out[0]), Handle(out[1])))
 }
@@ -269,10 +269,7 @@ pub fn channel_write(h: Handle, bytes: &[u8], handles: &[Handle]) -> Result<(), 
 /// The raw `channel_write(h, bytes, len, handles, nhandles)` system call, with any arguments
 /// (the kernel checks them): returns 0 or a negative [`Error`] code.
 pub fn channel_write_raw(h: Handle, bytes: u64, len: u64, handles: u64, nhandles: u64) -> i64 {
-    syscall6(
-        SYS_CHANNEL_WRITE,
-        [h.0 as u64, bytes, len, handles, nhandles, 0],
-    )
+    syscall6(SYS_CHANNEL_WRITE, [h.0, bytes, len, handles, nhandles, 0])
 }
 
 /// Takes the oldest message queued for the channel end `h`: its bytes go to the start of
@@ -308,7 +305,7 @@ pub fn channel_read_raw(
 ) -> i64 {
     syscall6(
         SYS_CHANNEL_READ,
-        [h.0 as u64, buf, buf_len, handles, handles_cap, info],
+        [h.0, buf, buf_len, handles, handles_cap, info],
     )
 }
 
@@ -413,7 +410,7 @@ pub fn wait_one(h: Handle, signals: u32, deadline_ns: u64) -> Result<u32, Error>
 /// signals or a negative [`Error`] code.
 pub fn wait_one_raw(h: Handle, signals: u64, deadline_ns: u64) -> i64 {
     // Not `readonly` (as `syscall3` is): other processes run while this one blocks.
-    syscall6(SYS_WAIT_ONE, [h.0 as u64, signals, deadline_ns, 0, 0, 0])
+    syscall6(SYS_WAIT_ONE, [h.0, signals, deadline_ns, 0, 0, 0])
 }
 
 /// Creates a port (with [`PORT_RIGHTS`]); returns its handle.
@@ -439,7 +436,7 @@ pub fn port_wait(port: Handle, deadline_ns: u64) -> Result<Packet, Error> {
 /// negative [`Error`] code.
 pub fn port_wait_raw(port: Handle, deadline_ns: u64, out: u64) -> i64 {
     // Not `readonly`: other threads run while this one blocks, and the kernel writes `out`.
-    syscall6(SYS_PORT_WAIT, [port.0 as u64, deadline_ns, out, 0, 0, 0])
+    syscall6(SYS_PORT_WAIT, [port.0, deadline_ns, out, 0, 0, 0])
 }
 
 /// Queues a copy of `packet` in `port` as a user packet (its `kind` becomes [`PACKET_USER`]).
@@ -447,7 +444,7 @@ pub fn port_wait_raw(port: Handle, deadline_ns: u64, out: u64) -> i64 {
 pub fn port_queue(port: Handle, packet: &Packet) -> Result<(), Error> {
     check(syscall6(
         SYS_PORT_QUEUE,
-        [port.0 as u64, packet as *const Packet as u64, 0, 0, 0, 0],
+        [port.0, packet as *const Packet as u64, 0, 0, 0, 0],
     ))
     .map(|_| ())
 }
@@ -463,10 +460,7 @@ pub fn wait_async(h: Handle, signals: u32, port: Handle, key: u64) -> Result<(),
 /// The raw `wait_async(h, signals, port, key)` system call, with any arguments: returns 0 or a
 /// negative [`Error`] code.
 pub fn wait_async_raw(h: Handle, signals: u64, port: Handle, key: u64) -> i64 {
-    syscall6(
-        SYS_WAIT_ASYNC,
-        [h.0 as u64, signals, port.0 as u64, key, 0, 0],
-    )
+    syscall6(SYS_WAIT_ASYNC, [h.0, signals, port.0, key, 0, 0])
 }
 
 /// Creates a timer (with [`TIMER_RIGHTS`]), disarmed; returns its handle.
@@ -478,16 +472,12 @@ pub fn timer_create() -> Result<Handle, Error> {
 /// had, and clears [`SIG_SIGNALED`]: the timer asserts it at the first tick at or after the
 /// deadline, at once if that has passed, and keeps it until set again or cancelled.
 pub fn timer_set(t: Handle, deadline_ns: u64) -> Result<(), Error> {
-    check(syscall6(
-        SYS_TIMER_SET,
-        [t.0 as u64, deadline_ns, 0, 0, 0, 0],
-    ))
-    .map(|_| ())
+    check(syscall6(SYS_TIMER_SET, [t.0, deadline_ns, 0, 0, 0, 0])).map(|_| ())
 }
 
 /// Disarms timer `t` and clears [`SIG_SIGNALED`].
 pub fn timer_cancel(t: Handle) -> Result<(), Error> {
-    check(syscall6(SYS_TIMER_CANCEL, [t.0 as u64, 0, 0, 0, 0, 0])).map(|_| ())
+    check(syscall6(SYS_TIMER_CANCEL, [t.0, 0, 0, 0, 0, 0])).map(|_| ())
 }
 
 /// Creates an interrupt object through the hardware authority `hw` (which needs
@@ -506,14 +496,14 @@ pub fn irq_create(hw: Handle, kind: u64, number: u64) -> Result<(Handle, Option<
 /// The raw `irq_create(hw, kind, number, out_msi)` system call, with any arguments: returns a
 /// handle value or a negative [`Error`] code.
 pub fn irq_create_raw(hw: Handle, kind: u64, number: u64, out_msi: u64) -> i64 {
-    syscall6(SYS_IRQ_CREATE, [hw.0 as u64, kind, number, out_msi, 0, 0])
+    syscall6(SYS_IRQ_CREATE, [hw.0, kind, number, out_msi, 0, 0])
 }
 
 /// Clears [`SIG_SIGNALED`] on the interrupt `h` (needs [`rights::WRITE`]), unmasks a
 /// level-triggered line, and returns how many interrupts arrived since the last
 /// acknowledgement.
 pub fn irq_ack(h: Handle) -> Result<u32, Error> {
-    let count = check(syscall6(SYS_IRQ_ACK, [h.0 as u64, 0, 0, 0, 0, 0]))?;
+    let count = check(syscall6(SYS_IRQ_ACK, [h.0, 0, 0, 0, 0, 0]))?;
     u32::try_from(count).map_err(|_| Error::Invalid)
 }
 
@@ -526,14 +516,14 @@ pub fn ioport_create(hw: Handle, base: u16, count: u16) -> Result<Handle, Error>
 /// The raw `ioport_create(hw, base, count)` system call, with any arguments: returns a handle
 /// value or a negative [`Error`] code.
 pub fn ioport_create_raw(hw: Handle, base: u64, count: u64) -> i64 {
-    syscall6(SYS_IOPORT_CREATE, [hw.0 as u64, base, count, 0, 0, 0])
+    syscall6(SYS_IOPORT_CREATE, [hw.0, base, count, 0, 0, 0])
 }
 
 /// Reads `width` bytes (1, 2 or 4) from I/O port `port` through `io` (needs [`rights::READ`]).
 pub fn ioport_read(io: Handle, port: u16, width: u8) -> Result<u32, Error> {
     let value = check(syscall6(
         SYS_IOPORT_READ,
-        [io.0 as u64, u64::from(port), u64::from(width), 0, 0, 0],
+        [io.0, u64::from(port), u64::from(width), 0, 0, 0],
     ))?;
     u32::try_from(value).map_err(|_| Error::Invalid)
 }
@@ -544,7 +534,7 @@ pub fn ioport_write(io: Handle, port: u16, width: u8, value: u32) -> Result<(), 
     check(syscall6(
         SYS_IOPORT_WRITE,
         [
-            io.0 as u64,
+            io.0,
             u64::from(port),
             u64::from(width),
             u64::from(value),
@@ -560,10 +550,7 @@ pub fn ioport_write(io: Handle, port: u16, width: u8, value: u32) -> Result<(), 
 /// Its handle has [`MMIO_RIGHTS`]: map it with [`vmo_map`] (uncached) and access the device's
 /// registers through the mapping.
 pub fn mmio_create(hw: Handle, phys: u64, size: u64) -> Result<Handle, Error> {
-    handle(syscall6(
-        SYS_MMIO_CREATE,
-        [hw.0 as u64, phys, size, 0, 0, 0],
-    ))
+    handle(syscall6(SYS_MMIO_CREATE, [hw.0, phys, size, 0, 0, 0]))
 }
 
 /// Reads `width` bytes (1, 2 or 4) at `offset` of the PCI configuration space of function
@@ -581,7 +568,7 @@ pub fn pci_config_read(hw: Handle, bdf: u16, offset: u8, width: u8) -> Result<u3
 /// The raw `pci_config_read(hw, bdf, offset, width)` system call, with any arguments: returns
 /// the value or a negative [`Error`] code.
 pub fn pci_config_read_raw(hw: Handle, bdf: u64, offset: u64, width: u64) -> i64 {
-    syscall6(SYS_PCI_CONFIG_READ, [hw.0 as u64, bdf, offset, width, 0, 0])
+    syscall6(SYS_PCI_CONFIG_READ, [hw.0, bdf, offset, width, 0, 0])
 }
 
 /// Writes the low `width` bytes (1, 2 or 4) of `value` at `offset` of the PCI configuration
@@ -606,10 +593,7 @@ pub fn pci_config_write(
 /// The raw `pci_config_write(hw, bdf, offset, width, value)` system call, with any arguments:
 /// returns 0 or a negative [`Error`] code.
 pub fn pci_config_write_raw(hw: Handle, bdf: u64, offset: u64, width: u64, value: u64) -> i64 {
-    syscall6(
-        SYS_PCI_CONFIG_WRITE,
-        [hw.0 as u64, bdf, offset, width, value, 0],
-    )
+    syscall6(SYS_PCI_CONFIG_WRITE, [hw.0, bdf, offset, width, value, 0])
 }
 
 /// Creates the DMA object of PCI function `bdf` through the hardware authority `hw`; its
@@ -622,7 +606,7 @@ pub fn dma_create(hw: Handle, bdf: u16) -> Result<Handle, Error> {
 /// The raw `dma_create(hw, bdf)` system call, with any arguments: returns a handle value or a
 /// negative [`Error`] code.
 pub fn dma_create_raw(hw: Handle, bdf: u64) -> i64 {
-    syscall6(SYS_DMA_CREATE, [hw.0 as u64, bdf, 0, 0, 0, 0])
+    syscall6(SYS_DMA_CREATE, [hw.0, bdf, 0, 0, 0, 0])
 }
 
 /// Pins the memory object `vmo` to the DMA object `dma` and writes the physical address of
@@ -640,22 +624,18 @@ pub fn dma_pin(dma: Handle, vmo: Handle, out: &mut [u64]) -> Result<usize, Error
 /// The raw `dma_pin(dma, vmo, out, max)` system call, with any arguments: returns the number of
 /// pages or a negative [`Error`] code.
 pub fn dma_pin_raw(dma: Handle, vmo: Handle, out: u64, max: u64) -> i64 {
-    syscall6(SYS_DMA_PIN, [dma.0 as u64, vmo.0 as u64, out, max, 0, 0])
+    syscall6(SYS_DMA_PIN, [dma.0, vmo.0, out, max, 0, 0])
 }
 
 /// Releases the pin of `vmo` on the DMA object `dma`.
 pub fn dma_unpin(dma: Handle, vmo: Handle) -> Result<(), Error> {
-    check(syscall6(
-        SYS_DMA_UNPIN,
-        [dma.0 as u64, vmo.0 as u64, 0, 0, 0, 0],
-    ))
-    .map(|_| ())
+    check(syscall6(SYS_DMA_UNPIN, [dma.0, vmo.0, 0, 0, 0, 0])).map(|_| ())
 }
 
 /// Creates a memory object of `size` bytes (rounded up to 4096), zeroed; returns its handle.
 pub fn vmo_create(size: u64) -> Result<Handle, Error> {
     let h = check(syscall6(SYS_VMO_CREATE, [size, 0, 0, 0, 0, 0]))?;
-    u32::try_from(h).map(Handle).map_err(|_| Error::Invalid)
+    Ok(Handle(h))
 }
 
 /// Creates a quota bound to this process's job: the right to charge up to `max_pages` pages
@@ -668,17 +648,14 @@ pub fn quota_create(max_pages: u64) -> Result<Handle, Error> {
 /// How many pages of quota `q` live memory objects made from it hold now (needs
 /// [`rights::READ`]).
 pub fn quota_used(q: Handle) -> Result<u64, Error> {
-    check(syscall6(SYS_QUOTA_USED, [q.0 as u64, 0, 0, 0, 0, 0]))
+    check(syscall6(SYS_QUOTA_USED, [q.0, 0, 0, 0, 0, 0]))
 }
 
 /// Like [`vmo_create`], but charged to the job of quota `q` (needs [`rights::WRITE`]) and
 /// counted against it until the object is destroyed. `NoMemory` if the quota or its job is
 /// short; `Invalid` if its job has been killed.
 pub fn vmo_create_charged(q: Handle, size: u64) -> Result<Handle, Error> {
-    handle(syscall6(
-        SYS_VMO_CREATE_CHARGED,
-        [q.0 as u64, size, 0, 0, 0, 0],
-    ))
+    handle(syscall6(SYS_VMO_CREATE_CHARGED, [q.0, size, 0, 0, 0, 0]))
 }
 
 /// Copies `bytes` into the memory object `h` at `offset`.
@@ -695,7 +672,7 @@ pub fn vmo_write(h: Handle, offset: u64, bytes: &[u8]) -> Result<(), Error> {
 /// The raw `vmo_write(h, offset, ptr, len)` system call, with any arguments: returns 0 or a
 /// negative [`Error`] code.
 pub fn vmo_write_raw(h: Handle, offset: u64, ptr: u64, len: u64) -> i64 {
-    syscall6(SYS_VMO_WRITE, [h.0 as u64, offset, ptr, len, 0, 0])
+    syscall6(SYS_VMO_WRITE, [h.0, offset, ptr, len, 0, 0])
 }
 
 /// Fills `buf` from the memory object `h`, starting at `offset`.
@@ -712,13 +689,13 @@ pub fn vmo_read(h: Handle, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
 /// The raw `vmo_read(h, offset, ptr, len)` system call, with any arguments: returns 0 or a
 /// negative [`Error`] code.
 pub fn vmo_read_raw(h: Handle, offset: u64, ptr: u64, len: u64) -> i64 {
-    syscall6(SYS_VMO_READ, [h.0 as u64, offset, ptr, len, 0, 0])
+    syscall6(SYS_VMO_READ, [h.0, offset, ptr, len, 0, 0])
 }
 
 /// Maps the whole memory object `h` at `addr` (page aligned), readable, plus writable for
 /// [`MAP_WRITE`] or executable for [`MAP_EXEC`]; returns `addr`.
 pub fn vmo_map(h: Handle, addr: u64, flags: u64) -> Result<u64, Error> {
-    check(syscall6(SYS_VMO_MAP, [h.0 as u64, addr, flags, 0, 0, 0]))
+    check(syscall6(SYS_VMO_MAP, [h.0, addr, flags, 0, 0, 0]))
 }
 
 /// Removes the memory-object mapping that starts at `addr`.
@@ -738,7 +715,7 @@ pub fn spawn(
     name: &str,
     identity: Option<&SpawnIdentity>,
 ) -> Result<(u64, Handle), Error> {
-    let mut process = 0u32;
+    let mut process = 0u64;
     let args = SpawnArgs {
         job: job.0,
         elf_vmo: elf.0,
@@ -766,27 +743,20 @@ pub fn process_status(h: Handle) -> Result<ProcessStatus, Error> {
     let mut out = ProcessStatus::default();
     check(syscall6(
         SYS_PROCESS_STATUS,
-        [
-            h.0 as u64,
-            &mut out as *mut ProcessStatus as u64,
-            0,
-            0,
-            0,
-            0,
-        ],
+        [h.0, &mut out as *mut ProcessStatus as u64, 0, 0, 0, 0],
     ))?;
     Ok(out)
 }
 
 /// Ends the process `h`.
 pub fn process_kill(h: Handle) -> Result<(), Error> {
-    check(syscall6(SYS_PROCESS_KILL, [h.0 as u64, 0, 0, 0, 0, 0])).map(|_| ())
+    check(syscall6(SYS_PROCESS_KILL, [h.0, 0, 0, 0, 0, 0])).map(|_| ())
 }
 
 /// A handle from a system call result.
 fn handle(result: i64) -> Result<Handle, Error> {
     let h = check(result)?;
-    u32::try_from(h).map(Handle).map_err(|_| Error::Invalid)
+    Ok(Handle(h))
 }
 
 /// Creates a job below `parent` with `limits`; returns its handle (with [`JOB_RIGHTS`]).
@@ -797,7 +767,7 @@ pub fn job_create(parent: Handle, limits: &JobLimits) -> Result<Handle, Error> {
 /// The raw `job_create(parent, limits)` system call, with any arguments: returns the handle or
 /// a negative [`Error`] code.
 pub fn job_create_raw(parent: Handle, limits: u64) -> i64 {
-    syscall6(SYS_JOB_CREATE, [parent.0 as u64, limits, 0, 0, 0, 0])
+    syscall6(SYS_JOB_CREATE, [parent.0, limits, 0, 0, 0, 0])
 }
 
 /// Fills the start of `pids` with the pids of the live processes in the job `h` and the jobs
@@ -809,12 +779,12 @@ pub fn job_list(h: Handle, pids: &mut [u64]) -> Result<u64, Error> {
 /// The raw `job_list(h, pids_out, cap)` system call, with any arguments: returns the count or
 /// a negative [`Error`] code.
 pub fn job_list_raw(h: Handle, pids_out: u64, cap: u64) -> i64 {
-    syscall6(SYS_JOB_LIST, [h.0 as u64, pids_out, cap, 0, 0, 0])
+    syscall6(SYS_JOB_LIST, [h.0, pids_out, cap, 0, 0, 0])
 }
 
 /// Kills every process in the job `h` and the jobs below it. `AccessDenied` for the root job.
 pub fn job_kill(h: Handle) -> Result<(), Error> {
-    check(syscall6(SYS_JOB_KILL, [h.0 as u64, 0, 0, 0, 0, 0])).map(|_| ())
+    check(syscall6(SYS_JOB_KILL, [h.0, 0, 0, 0, 0, 0])).map(|_| ())
 }
 
 /// The current usage of the job `h` (which needs [`rights::MANAGE`]) and the jobs below it:
@@ -828,16 +798,13 @@ pub fn job_usage(h: Handle) -> Result<JobLimits, Error> {
 /// The raw `job_usage(h, out)` system call, with any arguments: returns 0 or a negative
 /// [`Error`] code.
 pub fn job_usage_raw(h: Handle, out: u64) -> i64 {
-    syscall6(SYS_JOB_USAGE, [h.0 as u64, out, 0, 0, 0, 0])
+    syscall6(SYS_JOB_USAGE, [h.0, out, 0, 0, 0, 0])
 }
 
 /// A handle (with [`OPENED_PROCESS_RIGHTS`], never `INSPECT`) to the process `pid` in the job
 /// `h` or a job below it.
 pub fn job_open_process(h: Handle, pid: u64) -> Result<Handle, Error> {
-    handle(syscall6(
-        SYS_JOB_OPEN_PROCESS,
-        [h.0 as u64, pid, 0, 0, 0, 0],
-    ))
+    handle(syscall6(SYS_JOB_OPEN_PROCESS, [h.0, pid, 0, 0, 0, 0]))
 }
 
 /// Fills `buf` from the memory of the process `h` (which needs `INSPECT`) at `addr`.
@@ -854,7 +821,7 @@ pub fn process_read_memory(h: Handle, addr: u64, buf: &mut [u8]) -> Result<(), E
 /// The raw `process_read_memory(h, addr, buf, len)` system call, with any arguments: returns 0
 /// or a negative [`Error`] code.
 pub fn process_read_memory_raw(h: Handle, addr: u64, buf: u64, len: u64) -> i64 {
-    syscall6(SYS_PROCESS_READ_MEMORY, [h.0 as u64, addr, buf, len, 0, 0])
+    syscall6(SYS_PROCESS_READ_MEMORY, [h.0, addr, buf, len, 0, 0])
 }
 
 /// A handle (with [`DEBUG_PROCESS_RIGHTS`], `INSPECT` included) to any process `pid`, through
@@ -862,7 +829,7 @@ pub fn process_read_memory_raw(h: Handle, addr: u64, buf: u64, len: u64) -> i64 
 pub fn debug_open_process(debug_authority: Handle, pid: u64) -> Result<Handle, Error> {
     handle(syscall6(
         SYS_DEBUG_OPEN_PROCESS,
-        [debug_authority.0 as u64, pid, 0, 0, 0, 0],
+        [debug_authority.0, pid, 0, 0, 0, 0],
     ))
 }
 
@@ -964,14 +931,7 @@ pub fn thread_status(h: Handle) -> Result<ProcessStatus, Error> {
     let mut out = ProcessStatus::default();
     check(syscall6(
         SYS_THREAD_STATUS,
-        [
-            h.0 as u64,
-            &mut out as *mut ProcessStatus as u64,
-            0,
-            0,
-            0,
-            0,
-        ],
+        [h.0, &mut out as *mut ProcessStatus as u64, 0, 0, 0, 0],
     ))?;
     Ok(out)
 }
@@ -981,7 +941,7 @@ pub fn thread_status(h: Handle) -> Result<ProcessStatus, Error> {
 pub fn thread_set_priority(h: Handle, priority: u64) -> Result<(), Error> {
     check(syscall6(
         SYS_THREAD_SET_PRIORITY,
-        [h.0 as u64, priority, 0, 0, 0, 0],
+        [h.0, priority, 0, 0, 0, 0],
     ))
     .map(|_| ())
 }

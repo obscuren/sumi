@@ -31,13 +31,13 @@ pub const SYS_HANDLE_CLOSE: u64 = 4;
 /// `handle_duplicate(h, rights)`: a new handle to the object of `h` with `rights`, which must
 /// be a subset of the rights of `h`; `h` needs [`rights::DUPLICATE`]. Returns the new handle.
 pub const SYS_HANDLE_DUPLICATE: u64 = 5;
-/// `channel_create(out: *mut [u32; 2])`: creates a channel and writes the handles of its two
+/// `channel_create(out: *mut [u64; 2])`: creates a channel and writes the handles of its two
 /// ends to `out`. Both get [`rights::READ`], [`rights::WRITE`], [`rights::WAIT`] and
 /// [`rights::TRANSFER`], never [`rights::DUPLICATE`], so each end has exactly one holder.
 /// Returns 0. `Fault` if `out` is not writable user memory, `NoMemory` if the caller's job or
 /// handle table has no room.
 pub const SYS_CHANNEL_CREATE: u64 = 6;
-/// `channel_write(h, bytes, len, handles: *const u32, nhandles)`: sends a message of `len`
+/// `channel_write(h, bytes, len, handles: *const u64, nhandles)`: sends a message of `len`
 /// (≤ [`MSG_MAX_BYTES`]) bytes and `nhandles` (≤ [`MSG_MAX_HANDLES`]) handles through the
 /// channel end `h`, which needs [`rights::WRITE`]; returns 0. The kernel stamps the message
 /// with the caller's identity ([`Stamp`]).
@@ -55,7 +55,7 @@ pub const SYS_CHANNEL_CREATE: u64 = 6;
 /// channel, whichever end writes it, until it is read or the channel is destroyed; it is still
 /// delivered if the sender closes `h` (or exits) first.
 pub const SYS_CHANNEL_WRITE: u64 = 7;
-/// `channel_read(h, buf, buf_len, handles_out: *mut u32, handles_cap, info_out: *mut MsgInfo)`:
+/// `channel_read(h, buf, buf_len, handles_out: *mut u64, handles_cap, info_out: *mut MsgInfo)`:
 /// takes the oldest message queued for the channel end `h`, which needs [`rights::READ`]:
 /// copies its bytes to `buf`, the handles it carried (now in the caller's table) to
 /// `handles_out`, and its sizes and stamp to `info_out`. Returns 0. Never blocks. A message
@@ -698,32 +698,39 @@ pub mod rights {
 
 /// A reference to a kernel object in the calling process's handle table.
 ///
-/// The value is `(generation << 13) | (slot + 1)`: the low [`Handle::SLOT_BITS`] bits hold
-/// `slot + 1` (1..=4096; 0 and anything above 4096 name no slot) and the upper 19 bits the
-/// slot's generation, which changes each time the slot is freed, so a stale value never names
-/// a later object. A value of 0 is never valid. The kernel hands out the first handles of a
-/// process as `Handle(1)`, `Handle(2)`, and so on.
+/// The value is `(generation << 16) | (slot + 1)`: the low [`Handle::SLOT_BITS`] bits hold
+/// `slot + 1` (1..=4096; 0 and anything above 4096 name no slot), the next
+/// [`Handle::GENERATION_BITS`] the slot's generation, which changes each time the slot is
+/// freed, so a stale value never names a later object; bit 63 is always 0. A value of 0 is
+/// never valid. The kernel hands out the first handles of a process as `Handle(1)`,
+/// `Handle(2)`, and so on.
+///
+/// With bit 63 clear, every handle value is a non-negative `i64`, so a system call that
+/// returns one returns a value, never something that reads as an [`Error`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct Handle(pub u32);
+pub struct Handle(pub u64);
 
 impl Handle {
-    /// Bits of a handle value holding `slot + 1`.
-    pub const SLOT_BITS: u32 = 13;
+    /// Bits of a handle value holding `slot + 1`: room for 65 535 slots, of which
+    /// [`HANDLE_TABLE_MAX`] are used.
+    pub const SLOT_BITS: u32 = 16;
+    /// Bits of a handle value holding the generation, above the slot bits.
+    pub const GENERATION_BITS: u32 = 47;
     /// The largest generation; a slot that would pass it is retired.
-    pub const GENERATION_MAX: u32 = (1 << (32 - Self::SLOT_BITS)) - 1;
+    pub const GENERATION_MAX: u64 = (1 << Self::GENERATION_BITS) - 1;
 
     /// The handle for `slot` (< [`HANDLE_TABLE_MAX`]) at `generation` (≤ `GENERATION_MAX`).
-    pub const fn new(slot: u32, generation: u32) -> Option<Handle> {
+    pub const fn new(slot: u32, generation: u64) -> Option<Handle> {
         if slot as usize >= HANDLE_TABLE_MAX || generation > Self::GENERATION_MAX {
             return None;
         }
-        Some(Handle((generation << Self::SLOT_BITS) | (slot + 1)))
+        Some(Handle((generation << Self::SLOT_BITS) | (slot as u64 + 1)))
     }
 
     /// The slot this value names, or `None` if its low bits are 0 or above 4096.
     pub const fn slot(self) -> Option<u32> {
-        let low = self.0 & ((1 << Self::SLOT_BITS) - 1);
+        let low = (self.0 & ((1 << Self::SLOT_BITS) - 1)) as u32;
         if low == 0 || low > HANDLE_TABLE_MAX as u32 {
             None
         } else {
@@ -731,11 +738,17 @@ impl Handle {
         }
     }
 
-    /// The generation part of the value.
-    pub const fn generation(self) -> u32 {
+    /// The generation part of the value (all the bits above the slot bits; for a value
+    /// [`Handle::new`] made, at most `GENERATION_MAX`).
+    pub const fn generation(self) -> u64 {
         self.0 >> Self::SLOT_BITS
     }
 }
+
+// The slot and generation fields leave bit 63 clear, so no handle value is negative as an
+// `i64` (invariant H8).
+const _: () = assert!(Handle::SLOT_BITS + Handle::GENERATION_BITS == 63);
+const _: () = assert!(HANDLE_TABLE_MAX < 1 << Handle::SLOT_BITS);
 
 /// `ProcessStatus::state`: the process has not ended.
 pub const STATUS_RUNNING: u32 = 0;
@@ -779,11 +792,11 @@ impl ProcessStatus {
 #[repr(C)]
 pub struct SpawnArgs {
     /// The job the child goes in; needs [`rights::SPAWN`].
-    pub job: u32,
+    pub job: u64,
     /// A memory object holding the child's ELF image from offset 0; needs [`rights::READ`].
-    pub elf_vmo: u32,
+    pub elf_vmo: u64,
     /// The handles to move to the child (at most [`SPAWN_MAX_HANDLES`]).
-    pub handles: *const u32,
+    pub handles: *const u64,
     pub nhandles: u32,
     /// One name per listed handle, in order, each followed by a NUL byte: for example
     /// `b"debug_log\0job\0"` for two handles. Each name has at most [`SPAWN_NAME_MAX`] bytes;
@@ -796,7 +809,7 @@ pub struct SpawnArgs {
     pub name: *const u8,
     pub name_len: u32,
     /// Where the kernel writes the new process's handle.
-    pub out_process: *mut u32,
+    pub out_process: *mut u64,
 }
 
 impl SpawnArgs {
@@ -811,30 +824,32 @@ impl SpawnArgs {
         let u64_at = |offset: usize| {
             let mut b = [0u8; 8];
             b.copy_from_slice(&bytes[offset..offset + 8]);
-            u64::from_ne_bytes(b) as usize
+            u64::from_ne_bytes(b)
         };
         use core::mem::offset_of;
         SpawnArgs {
-            job: u32_at(offset_of!(SpawnArgs, job)),
-            elf_vmo: u32_at(offset_of!(SpawnArgs, elf_vmo)),
-            handles: u64_at(offset_of!(SpawnArgs, handles)) as *const u32,
+            job: u64_at(offset_of!(SpawnArgs, job)),
+            elf_vmo: u64_at(offset_of!(SpawnArgs, elf_vmo)),
+            handles: u64_at(offset_of!(SpawnArgs, handles)) as usize as *const u64,
             nhandles: u32_at(offset_of!(SpawnArgs, nhandles)),
-            names: u64_at(offset_of!(SpawnArgs, names)) as *const u8,
+            names: u64_at(offset_of!(SpawnArgs, names)) as usize as *const u8,
             names_len: u32_at(offset_of!(SpawnArgs, names_len)),
-            identity: u64_at(offset_of!(SpawnArgs, identity)) as *const SpawnIdentity,
-            name: u64_at(offset_of!(SpawnArgs, name)) as *const u8,
+            identity: u64_at(offset_of!(SpawnArgs, identity)) as usize as *const SpawnIdentity,
+            name: u64_at(offset_of!(SpawnArgs, name)) as usize as *const u8,
             name_len: u32_at(offset_of!(SpawnArgs, name_len)),
-            out_process: u64_at(offset_of!(SpawnArgs, out_process)) as *mut u32,
+            out_process: u64_at(offset_of!(SpawnArgs, out_process)) as usize as *mut u64,
         }
     }
 }
 
 /// An identity to spawn a process as (see [`SpawnArgs::identity`]).
+///
+/// It has 4 bytes of tail padding (84 bytes of fields, 88 in all), which the kernel ignores.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct SpawnIdentity {
     /// The identity authority; needs [`rights::SPAWN_AS`].
-    pub authority: u32,
+    pub authority: u64,
     pub uid: u32,
     pub gid: u32,
     /// How many of `groups` are the supplementary groups (at most [`MAX_GROUPS`]).
@@ -843,19 +858,25 @@ pub struct SpawnIdentity {
 }
 
 impl SpawnIdentity {
-    /// The value whose image is `bytes` (see [`SpawnArgs::from_bytes`]).
+    /// The value whose image is `bytes` (see [`SpawnArgs::from_bytes`]); the tail padding is
+    /// ignored.
     pub fn from_bytes(bytes: &[u8; size_of::<SpawnIdentity>()]) -> SpawnIdentity {
-        let mut words = [0u32; size_of::<SpawnIdentity>() / 4];
-        for (w, b) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        use core::mem::offset_of;
+        let mut authority = [0u8; 8];
+        authority.copy_from_slice(&bytes[..8]);
+        // The 32-bit fields, from `uid` to the end of `groups`.
+        let mut words = [0u32; 3 + MAX_GROUPS];
+        let fields = &bytes[offset_of!(SpawnIdentity, uid)..];
+        for (w, b) in words.iter_mut().zip(fields.as_chunks::<4>().0) {
             *w = u32::from_ne_bytes(*b);
         }
         let mut groups = [0u32; MAX_GROUPS];
-        groups.copy_from_slice(&words[4..]);
+        groups.copy_from_slice(&words[3..]);
         SpawnIdentity {
-            authority: words[0],
-            uid: words[1],
-            gid: words[2],
-            ngroups: words[3],
+            authority: u64::from_ne_bytes(authority),
+            uid: words[0],
+            gid: words[1],
+            ngroups: words[2],
             groups,
         }
     }
@@ -1492,14 +1513,40 @@ mod tests {
         // The initial handles of a process are Handle(1), Handle(2), ...
         assert_eq!(Handle::new(0, 0), Some(Handle(1)));
         assert_eq!(Handle::new(1, 0), Some(Handle(2)));
-        assert_eq!(Handle::new(0, 1), Some(Handle(0x2001)));
+        assert_eq!(Handle::new(0, 1), Some(Handle(0x1_0001)));
         let h = Handle::new(37, 1234).unwrap();
         assert_eq!((h.slot(), h.generation()), (Some(37), 1234));
         assert_eq!(Handle::new(HANDLE_TABLE_MAX as u32, 0), None);
         assert_eq!(Handle::new(0, Handle::GENERATION_MAX + 1), None);
         // Values with no slot: zero, and low bits above 4096.
-        for bad in [0, 0x2000, 0x4000, 4097, 0x1fff, 0xffff_e000] {
+        for bad in [0, 0x1001, 0x1_0000, 0xffff, 0x2_1001, 0xffff_ffff_ffff_0000] {
             assert_eq!(Handle(bad).slot(), None, "{bad:#x}");
+        }
+        assert_eq!(
+            (Handle::SLOT_BITS, Handle::GENERATION_BITS),
+            (16, 47),
+            "slot + 1 in the low 16 bits, the generation in the next 47"
+        );
+        assert_eq!(Handle::GENERATION_MAX, (1 << 47) - 1);
+        assert_eq!(
+            Handle::new(4095, Handle::GENERATION_MAX).unwrap().0,
+            0x7FFF_FFFF_FFFF_1000
+        );
+    }
+
+    #[test]
+    fn largest_handle_value_is_non_negative() {
+        // Review Focus 1: a system call returns a handle value in RAX, where a negative value
+        // is an error. Bit 63 of a handle value is never set, so even the largest one reads
+        // as a non-negative `i64`, and so as a value, never as an error.
+        let h = Handle::new(4095, Handle::GENERATION_MAX).unwrap();
+        assert_eq!(h.0 >> 63, 0);
+        assert!((h.0 as i64) > 0);
+        for slot in [0, 4095] {
+            for generation in [0, 1, Handle::GENERATION_MAX] {
+                let h = Handle::new(slot, generation).unwrap();
+                assert!((h.0 as i64) > 0, "{h:?}");
+            }
         }
     }
 
@@ -1512,24 +1559,17 @@ mod tests {
         assert_eq!((a.slot(), a.generation()), (Some(4095), 0));
         assert_eq!((b.slot(), b.generation()), (Some(4095), 1));
         // Every (slot, generation) pair at the edges round-trips and none repeat.
-        let mut seen = [0u32; 8];
+        let mut seen = [0u64; 12];
         let mut n = 0;
         for slot in [0, 4094, 4095] {
-            for generation in [0, 1, Handle::GENERATION_MAX] {
+            for generation in [0, 1, 1 << 19, Handle::GENERATION_MAX] {
                 let h = Handle::new(slot, generation).unwrap();
                 assert_eq!((h.slot(), h.generation()), (Some(slot), generation));
-                if n < seen.len() {
-                    assert!(!seen[..n].contains(&h.0));
-                    seen[n] = h.0;
-                    n += 1;
-                }
+                assert!(!seen[..n].contains(&h.0));
+                seen[n] = h.0;
+                n += 1;
             }
         }
-        assert_eq!(Handle::GENERATION_MAX, (1 << 19) - 1);
-        assert_eq!(
-            Handle::new(4095, Handle::GENERATION_MAX).unwrap().0,
-            0xffff_f000
-        );
     }
 
     #[test]
@@ -1624,7 +1664,7 @@ mod tests {
     #[test]
     fn spawn_args_layout_is_stable() {
         use core::mem::{align_of, offset_of, size_of};
-        assert_eq!((size_of::<SpawnArgs>(), align_of::<SpawnArgs>()), (72, 8));
+        assert_eq!((size_of::<SpawnArgs>(), align_of::<SpawnArgs>()), (80, 8));
         assert_eq!(
             [
                 offset_of!(SpawnArgs, job),
@@ -1638,11 +1678,11 @@ mod tests {
                 offset_of!(SpawnArgs, name_len),
                 offset_of!(SpawnArgs, out_process),
             ],
-            [0, 4, 8, 16, 24, 32, 40, 48, 56, 64]
+            [0, 8, 16, 24, 32, 40, 48, 56, 64, 72]
         );
         assert_eq!(
             (size_of::<SpawnIdentity>(), align_of::<SpawnIdentity>()),
-            (80, 4)
+            (88, 8)
         );
         assert_eq!(
             (
@@ -1652,27 +1692,27 @@ mod tests {
                 offset_of!(SpawnIdentity, ngroups),
                 offset_of!(SpawnIdentity, groups)
             ),
-            (0, 4, 8, 12, 16)
+            (0, 8, 12, 16, 20)
         );
     }
 
     #[test]
     fn spawn_args_round_trip_through_their_image() {
         let args = SpawnArgs {
-            job: 0x1111_1111,
-            elf_vmo: 0x2222_2222,
-            handles: 0x3333_3333_3333_3330 as *const u32,
+            job: 0x1111_1111_1111_1111,
+            elf_vmo: 0x2222_2222_2222_2222,
+            handles: 0x3333_3333_3333_3330 as *const u64,
             nhandles: 0x4444_4444,
             names: 0x5555_5555_5555_5555 as *const u8,
             names_len: 0x6666_6666,
             identity: 0x7777_7777_7777_7770 as *const SpawnIdentity,
             name: 0x8888_8888_8888_8888 as *const u8,
             name_len: 0x9999_9999,
-            out_process: 0xaaaa_aaaa_aaaa_aaa0 as *mut u32,
+            out_process: 0xaaaa_aaaa_aaaa_aaa0 as *mut u64,
         };
         // The image user space would pass: each field stored where the compiler places it,
         // the padding left zero.
-        let mut bytes = [0u8; 72];
+        let mut bytes = [0u8; 80];
         let p = bytes.as_mut_ptr().cast::<SpawnArgs>();
         // SAFETY: `bytes` has room for a `SpawnArgs`; each write stores one field at its offset
         // inside it, unaligned.
@@ -1726,14 +1766,25 @@ mod tests {
             *g = 100 + i as u32;
         }
         let identity = SpawnIdentity {
-            authority: 7,
+            authority: 0x1122_3344_5566_7788,
             uid: 1000,
             gid: 100,
             ngroups: 16,
             groups,
         };
-        // SAFETY: as above; `SpawnIdentity` has no padding.
-        let bytes: [u8; 80] = unsafe { core::mem::transmute(identity) };
+        // As above: each field at its offset, the tail padding left as garbage, which
+        // `from_bytes` ignores.
+        let mut bytes = [0xeeu8; 88];
+        let p = bytes.as_mut_ptr().cast::<SpawnIdentity>();
+        // SAFETY: `bytes` has room for a `SpawnIdentity`; each write stores one field at its
+        // offset inside it, unaligned.
+        unsafe {
+            (&raw mut (*p).authority).write_unaligned(identity.authority);
+            (&raw mut (*p).uid).write_unaligned(identity.uid);
+            (&raw mut (*p).gid).write_unaligned(identity.gid);
+            (&raw mut (*p).ngroups).write_unaligned(identity.ngroups);
+            (&raw mut (*p).groups).write_unaligned(identity.groups);
+        }
         assert_eq!(SpawnIdentity::from_bytes(&bytes), identity);
     }
 }

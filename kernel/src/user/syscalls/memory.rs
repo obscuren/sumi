@@ -71,7 +71,7 @@ fn insert_vmo(process: &Process, vmo: Arc<MemoryObject>) -> Result<u64, Error> {
         .lock()
         .insert(Object::Memory(vmo.clone()), VMO_RIGHTS);
     drop(vmo);
-    Ok(u64::from(h?.0))
+    Ok(h?.0)
 }
 
 /// `quota_create(max_pages)`: creates a quota for the caller's own job, its record charged to
@@ -86,7 +86,7 @@ pub(super) fn quota_create(max_pages: u64) -> Result<u64, Error> {
         .lock()
         .insert(Object::Quota(quota.clone()), QUOTA_RIGHTS);
     drop(quota);
-    Ok(u64::from(h?.0))
+    Ok(h?.0)
 }
 
 /// `quota_used(quota)`: the pages of the quota live memory objects made from it hold.

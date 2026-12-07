@@ -22,7 +22,15 @@ fn main() -> i64 {
     };
     // No handle, and values that can never name a slot.
     check!(1, debug_write(Handle(0), "x") == Err(Error::BadHandle));
-    for bad in [0x2000, 4097, 0x1fff_e000, 0xffff_ffff] {
+    for bad in [
+        0x1_0000,
+        0x2000,
+        4097,
+        0x1fff_e000,
+        0xffff_ffff,
+        0x8000_0000_0000_0002,
+        u64::MAX,
+    ] {
         check!(2, debug_write(Handle(bad), "x") == Err(Error::BadHandle));
         check!(2, handle_close(Handle(bad)) == Err(Error::BadHandle));
     }

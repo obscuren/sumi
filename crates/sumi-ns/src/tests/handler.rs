@@ -66,7 +66,7 @@ impl Deposits for FakeDeposits {
 }
 
 /// Handles carried by test messages: fresh, distinct values.
-pub(super) struct Handles(u32);
+pub(super) struct Handles(u64);
 
 impl Handles {
     pub(super) fn take(&mut self, n: usize) -> Vec<Handle> {

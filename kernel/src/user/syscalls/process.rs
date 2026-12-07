@@ -93,11 +93,11 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     } else {
         spawn_identity(&caller, args.identity as u64)?
     };
-    let mut raw = [0u8; 4 * SPAWN_MAX_HANDLES];
-    copy_from_user(&mut raw[..4 * nhandles], args.handles as u64)?;
+    let mut raw = [0u8; 8 * SPAWN_MAX_HANDLES];
+    copy_from_user(&mut raw[..8 * nhandles], args.handles as u64)?;
     let mut list = [Handle(0); SPAWN_MAX_HANDLES];
-    for (h, value) in list.iter_mut().zip(raw.as_chunks::<4>().0) {
-        *h = Handle(u32::from_ne_bytes(*value));
+    for (h, value) in list.iter_mut().zip(raw.as_chunks::<8>().0) {
+        *h = Handle(u64::from_ne_bytes(*value));
     }
     let list = &list[..nhandles];
     let mut names = [0u8; SPAWN_NAMES_MAX];
@@ -109,7 +109,7 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     let out = args.out_process as u64;
     // Early, so a bad pointer costs no child; the write at the commit point copes if the page
     // goes meanwhile.
-    check_user_writable(&caller.space(), out, 4)?;
+    check_user_writable(&caller.space(), out, 8)?;
     let name = core::str::from_utf8(name).map_err(|_| Error::Invalid)?;
     if !names_match(names, nhandles) {
         return Err(Error::Invalid);
@@ -345,7 +345,7 @@ pub(super) fn debug_open_process(debug_authority: u64, pid: u64) -> Result<u64, 
         .lock()
         .insert(Object::Process(process.clone()), DEBUG_PROCESS_RIGHTS);
     drop(process);
-    Ok(u64::from(h?.0))
+    Ok(h?.0)
 }
 
 /// `set_fs_base(addr)`: sets the calling thread's FS base (thread-local storage). Caller-only:

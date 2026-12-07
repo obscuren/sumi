@@ -4,9 +4,10 @@
 //! the generation it was issued at (see [`Handle`]); a lookup checks both, so a value that was
 //! closed (or whose object moved elsewhere) names nothing, even after its slot is reused.
 //! Freeing a slot bumps its generation; a slot whose generation would pass
-//! [`Handle::GENERATION_MAX`] is retired and never used again, so no stale value can become
-//! valid again. Slots are never removed, so the table never exceeds [`HANDLE_TABLE_MAX`]
-//! slots, retired ones included.
+//! [`Handle::GENERATION_MAX`] (2^47 - 1) is retired and never used again, so no stale value can
+//! become valid again. That is a backstop: at a million closes a second, one slot takes over
+//! four years to get there. Slots are never removed, so the table never exceeds
+//! [`HANDLE_TABLE_MAX`] slots, retired ones included.
 //!
 //! The slot vector grows in steps (doubling, from 4 slots), and each step is charged to the
 //! process's job (`KernelBytes`) before it is allocated; the charge goes with the table.
@@ -36,8 +37,9 @@ enum State {
 }
 
 struct Slot {
-    /// The generation a handle must carry to name this slot's current (or next) object.
-    generation: u32,
+    /// The generation a handle must carry to name this slot's current (or next) object; at
+    /// most [`Handle::GENERATION_MAX`].
+    generation: u64,
     state: State,
 }
 
@@ -231,7 +233,7 @@ impl HandleTable {
 
     /// Test hook: sets the generation of the slot `h` names (and so invalidates `h`).
     #[cfg(feature = "ktest")]
-    fn set_generation(&mut self, slot: u32, generation: u32) {
+    fn set_generation(&mut self, slot: u32, generation: u64) {
         self.slots[slot as usize].generation = generation;
     }
 }
@@ -334,6 +336,52 @@ mod tests {
             free += 1;
         }
         assert_eq!(free, HANDLE_TABLE_MAX - 2);
+    });
+
+    ktest!(generation_passes_19_bits, {
+        // Under the 32-bit layout a slot was retired here; now its generation goes on.
+        let mut t = table();
+        let first = t.insert(Object::DebugLog, W).unwrap();
+        t.set_generation(0, 1 << 19);
+        let h = Handle::new(0, 1 << 19).unwrap();
+        assert_eq!(t.get(first, 0).err(), Some(Error::BadHandle));
+        assert!(matches!(t.get(h, W), Ok((Object::DebugLog, W))));
+        t.remove(h).unwrap();
+        let next = t.insert(Object::DebugLog, W).unwrap();
+        assert_eq!((next.slot(), next.generation()), (Some(0), (1 << 19) + 1));
+        assert_eq!(t.get(h, 0).err(), Some(Error::BadHandle));
+        assert!(t.get(next, W).is_ok());
+    });
+
+    ktest!(high_generation_values_survive_the_result_path, {
+        // Review Focus 1: the largest generation a slot reaches gives a value that comes back
+        // from a system call as itself, never as an error, and names the object when passed
+        // back in.
+        use crate::user::syscalls::{handle_arg, result_to_rax};
+        let mut t = table();
+        t.insert(Object::DebugLog, W).unwrap();
+        t.remove(Handle(1)).unwrap();
+        t.set_generation(0, Handle::GENERATION_MAX);
+        let h = t.insert(Object::DebugLog, W).unwrap();
+        assert_eq!(
+            (h.slot(), h.generation()),
+            (Some(0), Handle::GENERATION_MAX)
+        );
+        assert_eq!(h.0 >> 63, 0);
+        let rax = result_to_rax(Ok(h.0));
+        assert_eq!(rax, h.0 as i64);
+        assert!(rax > 0);
+        assert_eq!(handle_arg(rax as u64), Ok(h));
+        assert!(t.get(handle_arg(rax as u64).unwrap(), W).is_ok());
+        // A value with bit 63 set is taken as an argument and names nothing.
+        assert_eq!(
+            t.get(handle_arg(h.0 | 1 << 63).unwrap(), 0).err(),
+            Some(Error::BadHandle)
+        );
+        // Closing it would pass the largest generation: the slot is retired.
+        t.remove(h).unwrap();
+        assert_eq!(t.insert(Object::DebugLog, W), Ok(Handle(2)));
+        assert_eq!(t.get(h, 0).err(), Some(Error::BadHandle));
     });
 
     ktest!(table_is_bounded_without_a_panic, {

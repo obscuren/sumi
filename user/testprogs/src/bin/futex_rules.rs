@@ -205,10 +205,22 @@ const INCREMENTS: u64 = 20_000;
 static COUNTER: Mutex<u64> = Mutex::new(0);
 /// The cores [`mutex`]'s threads were seen on, a bit per core.
 static CORES: AtomicU64 = AtomicU64::new(0);
+/// How many adders have started.
+static ADDERS_STARTED: AtomicU32 = AtomicU32::new(0);
 
 /// One adder of [`mutex`]: [`INCREMENTS`] increments of [`COUNTER`], each under the lock,
 /// noting the cores it runs on.
+///
+/// It counts only once every adder has started (or 10 s have passed), yielding until then: the
+/// adders contend for the lock at once, and while one waits its core stays busy, so the next
+/// adder is placed on another core. Without that, an adder could finish before the next one
+/// is made, and each new one would go to the same idle core.
 extern "C" fn adder(_: usize) -> ! {
+    ADDERS_STARTED.fetch_add(1, Ordering::SeqCst);
+    let until = deadline_after(10 * SECOND);
+    while ADDERS_STARTED.load(Ordering::SeqCst) < ADDERS as u32 && clock_get() < until {
+        yield_now();
+    }
     let mut cores = 0u64;
     for i in 0..INCREMENTS {
         let mut counter = COUNTER.lock();

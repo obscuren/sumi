@@ -1731,8 +1731,8 @@ mod tests {
         };
         said(&writer_ctl, b"mapped");
         let report = receive(&executor_ctl).expect("the executor reports its handle");
-        assert_eq!((report.len(), &report[..6]), (10, &b"handle"[..]));
-        let h = Handle(u32::from_le_bytes(report[6..].try_into().unwrap()));
+        assert_eq!((report.len(), &report[..6]), (14, &b"handle"[..]));
+        let h = Handle(u64::from_le_bytes(report[6..].try_into().unwrap()));
         assert_eq!(test_hooks::grant_execute(&executor, h), Ok(()));
         // The hook adds EXECUTE to memory objects only, and to handles that exist.
         assert_eq!(
@@ -1802,8 +1802,8 @@ mod tests {
             );
         };
         let report = receive(&ours).expect("the executor reports its handle");
-        assert_eq!((report.len(), &report[..6]), (10, &b"handle"[..]));
-        let h = Handle(u32::from_le_bytes(report[6..].try_into().unwrap()));
+        assert_eq!((report.len(), &report[..6]), (14, &b"handle"[..]));
+        let h = Handle(u64::from_le_bytes(report[6..].try_into().unwrap()));
         assert_eq!(test_hooks::grant_execute(&executor, h), Ok(()));
         // Pinned: `MAP_EXEC` is refused.
         dma.pin(&vmo, &job).expect("pinned");

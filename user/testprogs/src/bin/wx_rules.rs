@@ -95,7 +95,7 @@ fn writer(ctl: Handle, vmo: Handle) -> i64 {
 
 /// The side that is given `EXECUTE` and maps the object executable once it may.
 fn executor(ctl: Handle, vmo: Handle) -> i64 {
-    let mut report = *b"handle\0\0\0\0";
+    let mut report = *b"handle\0\0\0\0\0\0\0\0";
     report[6..].copy_from_slice(&vmo.0.to_le_bytes());
     check!(20, channel_write(ctl, &report, &[]) == Ok(()));
     // The test has added EXECUTE; the other side still maps the object writable.

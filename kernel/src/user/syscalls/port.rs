@@ -34,7 +34,7 @@ pub(super) fn port_create() -> Result<u64, Error> {
         .lock()
         .insert(Object::Port(port.clone()), PORT_RIGHTS);
     drop(port);
-    Ok(u64::from(h?.0))
+    Ok(h?.0)
 }
 
 /// `port_wait(port, deadline_ns, out)`: takes the oldest packet of the port and writes it to
@@ -118,7 +118,7 @@ pub(super) fn timer_create() -> Result<u64, Error> {
         .lock()
         .insert(Object::Timer(timer.clone()), TIMER_RIGHTS);
     drop(timer);
-    Ok(u64::from(h?.0))
+    Ok(h?.0)
 }
 
 /// `timer_set(timer, deadline_ns)`: arms the timer for `deadline_ns` (absolute, on the

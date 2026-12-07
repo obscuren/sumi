@@ -43,25 +43,25 @@ The rules that must always hold for Sumi to be correct and safe, in one place. E
 **H1. Nothing acts on an object without a handle that has the right.**
 Every system call that touches a kernel object names it by a handle in the caller's own table, and fails unless the object has the expected type and the handle holds the needed rights. The only calls without a handle act on the caller itself or charge only its own job (exit, yield, clock, the `*_create` calls).
 *Why:* otherwise any program could reach anything, and giving a child fewer handles would not limit it.
-*Where:* `lookup` kernel/src/user/syscalls/mod.rs:165; `HandleTable::get` kernel/src/object/handle.rs:139.
+*Where:* `lookup` kernel/src/user/syscalls/mod.rs:174; `HandleTable::get` kernel/src/object/handle.rs:141.
 *Checked by:* `handle_rules`, `chan_rules` (wrong types), `vmo_rules`, `get_checks_rights`. **tested**
 
 **H2. Rights only shrink.**
 Duplicating needs DUPLICATE and can only keep or drop rights. Moving a handle through a channel or into a spawn keeps its rights exactly. No call adds a right (the only `grant` exists in test builds).
 *Why:* a narrowed handle (read-only, no INSPECT) could otherwise be widened back.
-*Where:* `duplicate` handle.rs:202.
+*Where:* `duplicate` handle.rs:204.
 *Checked by:* `duplicate_never_adds_rights`, `handle_rules`, `chan_rules`, `authority_rules`. **tested**
 
 **H3. A closed handle value never names anything again.**
-A value is a table slot plus a 19-bit generation; freeing a slot bumps the generation, and a slot that runs out of generations is retired for good. Value 0 is never valid.
+A value is 64 bits: `slot + 1` in its low 16 bits, the slot's 47-bit generation above them, and bit 63 always clear (H8). Freeing a slot bumps the generation. A slot that runs out of generations is retired for good, as a backstop only: at a million messages a second, each carrying 16 handles its server closes, one group of 16 slots lasts about 4.5 years, and the whole table centuries. Value 0 is never valid.
 *Why:* a stale value would otherwise reach whatever object later took the slot.
-*Where:* `Handle::new` crates/sumi-abi/src/lib.rs:717; `slot`, `remove` handle.rs:126, :181.
-*Checked by:* `slot_is_reused_with_a_new_generation`, `slot_is_retired_when_its_generation_runs_out`, `handle_rules`. **tested** (Retired slots never come back, so a table can wear out: see "Open gaps", handle-slot retirement.)
+*Where:* `Handle::new` crates/sumi-abi/src/lib.rs:724; `slot`, `remove` handle.rs:128, :183.
+*Checked by:* `slot_is_reused_with_a_new_generation`, `slot_is_retired_when_its_generation_runs_out`, `generation_passes_19_bits`, `high_generation_values_survive_the_result_path`, `handle_rules`, `selftest` `garbage_handles` (`ma` closes 65 536 garbage handles and still opens `/svc/echo`). **tested**
 
 **H4. A handle table is bounded and paid for.**
 At most 4096 slots (retired ones count). A full table is `NoMemory`, never a panic. Each growth step is charged to the process's job before it is allocated.
 *Why:* a process could otherwise exhaust kernel memory or panic the kernel by opening handles.
-*Where:* `insert`, `reserve_one` handle.rs:81, :110.
+*Where:* `insert`, `reserve_one` handle.rs:83, :112.
 *Checked by:* `table_is_bounded_without_a_panic`, `table_growth_is_charged`. **tested**
 
 **H5. Sending a handle moves it, needs TRANSFER, and is all or nothing.**
@@ -81,6 +81,12 @@ Reading another process's memory needs INSPECT on a handle to it. Only `spawn` r
 *Why:* root or a job holder could otherwise read a secret-holding service's memory (the future keyring).
 *Where:* rights constants sumi-abi lib.rs:607–618; INSPECT check syscalls/process.rs:266; `authority::init` kernel/src/object/authority.rs:125.
 *Checked by:* `authority_rules`, `no_debug_authority_by_default`, `debug_authority_reads_any`. **tested**
+
+**H8. A handle value never sets bit 63, so it is always a non-negative system call result.**
+A value holds 16 bits of slot and 47 of generation (16 + 47 = 63, asserted at compile time), and a slot's generation never passes 2^47 − 1. A system call returns its result in RAX, where a non-negative value is a value and a negative one an `Error`: a call that returns a handle, even at the largest generation, is never read as an error. Coming in, any 64-bit value is taken as an argument; one with bit 63 set names nothing (`BadHandle`).
+*Why:* a handle that read as an error would be lost: the caller would see a failure while the handle sat in its table.
+*Where:* `Handle::new` and the `const` assertion after `impl Handle` crates/sumi-abi/src/lib.rs:724, :750; `result_to_rax` kernel/src/user/syscalls/mod.rs:142.
+*Checked by:* `largest_handle_value_is_non_negative` (host), `high_generation_values_survive_the_result_path`. **tested**
 
 ## 2. Identity
 
@@ -539,7 +545,7 @@ A forward that fails (the server is gone, its queue is full, it has no memory) i
 Handles: clients 3072 in all, at most 512 per pid (a derived view costs 1 + its adds); init's admin connection 128; other scope holders 384 in all, at most 128 per pid; 512 left for `ma`'s own (its bootstrap handles, a message's 16 handles while it handles it, a deposit's quota and memory object). Only the admin connection and the `/boot` mount are unpaid; a bind whose payer is at its cap is `NoMemory` and leaves the old mount, except that a payer at its cap may rebind its own mount in place. Heap: a derived view is at most 64 KiB (16 pages); the bytes of live nodes and views are counted until each node is freed: clients 12 MiB in all and at most 2 MiB per pid, init 2 MiB, other scope holders 2 MiB.
 *Why:* one pool would let clients lock init out of `Bind` and supervisors out of rebinding a restarted service; `ma`'s heap must stay bounded because its death is unrecoverable (N6).
 *Where:* the constants crates/sumi-ns/src/lib.rs:45–95 (the 512 left asserted at compile time, :75); `State::take` server.rs:375; `State::check` server.rs:525 ("no unpaid mount besides `/boot`", a `debug_assert!`, so it runs in host tests, not in `ma`).
-*Checked by:* `the_pools_leave_ma_room_in_its_handle_table`, `the_pools_count_exactly_what_ma_holds`, `derive_adds_count_against_the_handle_caps`, `scope_holders_have_a_pool_of_their_own`, `a_scope_holder_is_capped_and_init_keeps_room`, `a_rebind_by_another_pid_at_its_cap_is_refused`, `binds_are_charged_and_refused_at_their_budget`, `a_views_size_is_capped`, `derived_view_bytes_are_budgeted`, `one_client_pid_is_capped_at_its_share_of_the_bytes`, `a_chain_of_derives_cannot_pin_bytes_past_the_budget`. The pools bound live handles only: slots the kernel retires can still fill the table (see "Open gaps"). **tested**
+*Checked by:* `the_pools_leave_ma_room_in_its_handle_table`, `the_pools_count_exactly_what_ma_holds`, `derive_adds_count_against_the_handle_caps`, `scope_holders_have_a_pool_of_their_own`, `a_scope_holder_is_capped_and_init_keeps_room`, `a_rebind_by_another_pid_at_its_cap_is_refused`, `binds_are_charged_and_refused_at_their_budget`, `a_views_size_is_capped`, `derived_view_bytes_are_budgeted`, `one_client_pid_is_capped_at_its_share_of_the_bytes`, `a_chain_of_derives_cannot_pin_bytes_past_the_budget`. **tested**
 
 **N8. A `NODE` open is accepted only on `outgoing`, and `ma` forwards none.**
 A service admits a `NODE` open only on its `outgoing`, where its supervisor asks for the node to bind; on any connection it accepted, the open is `ACCESS_DENIED` before its handler sees it. `ma` refuses a `NODE` open that resolves into a mount, from anyone, with `ACCESS_DENIED` (a `NODE` open of one of `ma`'s own directories is served as a plain one).
@@ -671,7 +677,6 @@ Rules that hold today only by convention, or that no test checks, and known ways
 - N9: `serve::Server`'s stall-and-retry loop: no boot reaches it (follow-ups, "User runtime and protocols").
 - D1: "exactly its device": nothing checks it.
 - D4, D5: the odd-notify refusal and the bring-up order are not tested.
-- **Handle-slot retirement (H3, H4, N7).** A slot's generation has 19 bits, free slots are reused last-in first-out, and a message carries up to 16 handles that a server closes when the message is malformed. So about 16.8 M garbage messages retire the 512 slots of `ma`'s own headroom (the pools' guarantee breaks), and about 134 M retire the whole table; from then on `ma` cannot read any open (`NoMemory`) and stalls for good, unnoticed. Every long-lived server is exposed the same way: `mizu`'s `/boot` server (which then cannot start or restart anything), `fudebako`, the drivers, `echo`. Benign opens get there after about 2 × 10^9. Not a memory-safety hole; nothing on main runs a hostile program. Must be fixed before phase 7 runs programs that are not in the ramdisk: agenda item (a).
 - **Interrupt-context `notify` cost (W2).** `notify` restarts its walk from the list head after every 16 posts, about n²/32 list steps for n observations. One process can hold 64 × 4096 = 262 144 observations on one timer, about 2 × 10^9 steps with interrupts off in one tick; with the 24 MiB `kernel_bytes` caps (V5), still about 2 × 10^8. A bounded stall, not a hang: agenda item (b).
 - **Caps, not reservations (V5).** `ma` and `mizu` keep their memory only because the caps beside them sum to less than the root's pools, sized for QEMU's 512 MiB and pinned against hand-copied numbers. A smaller machine or a bigger ramdisk needs the numbers revisited, and a leak in one app can end the `apps` supervisor. Agenda item (c): reservations, or `ma` and `mizu` pre-growing their heaps, and per-app caps.
 - **`devdemo`'s retry paths.** Its retry after a lost device and after a read error other than `PeerClosed` is reached by no boot (the normal boot runs only its happy path), and if its own timer or watch call fails, retries wait for the next event. A demo only; not on the design agenda (follow-ups, "Left after the final review's fix wave").

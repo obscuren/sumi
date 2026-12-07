@@ -67,8 +67,8 @@ static COUNTER: Mutex<u64> = Mutex::new(0);
 /// The additions made to [`COUNTER`], counted outside the lock.
 static ADDED: AtomicU64 = AtomicU64::new(0);
 /// The channel ends of [`channel_worker`].
-static NEXT: AtomicU32 = AtomicU32::new(0);
-static PREV: AtomicU32 = AtomicU32::new(0);
+static NEXT: AtomicU64 = AtomicU64::new(0);
+static PREV: AtomicU64 = AtomicU64::new(0);
 /// What the workers did, for the log line and the final checks.
 static RECEIVED: AtomicU64 = AtomicU64::new(0);
 static JOINED: AtomicU64 = AtomicU64::new(0);

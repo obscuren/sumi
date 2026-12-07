@@ -123,14 +123,24 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_TEST_IRQ_ENABLED => Ok(x86_64::instructions::interrupts::are_enabled() as u64),
         _ => Err(Error::BadSyscall),
     };
+    result_to_rax(result)
+}
+
+/// The value for RAX of a system call's `result`: the value itself on success, the negative
+/// [`Error`] otherwise.
+///
+/// Every success value stays below 2^63, so it reads as a non-negative `i64` and never as an
+/// error. They are: at most DEBUG_WRITE_MAX; a handle value, whose bit 63 is always clear
+/// (`Handle`: 16 bits of slot and 47 of generation, invariant H8); a signal set, interrupt
+/// count, I/O port or PCI configuration value, or a count of pinned pages; a user address
+/// below USER_TOP; a pid; a count of processes, of threads woken or of pages a quota holds;
+/// nanoseconds since boot (below 2^63 for 292 years); or 0. A quota's count includes the pages
+/// reserved for objects still being made, before their frames are charged
+/// (`Quota::reserve`); each such object is at most as large as the root job's frame limit
+/// (`MemoryObject::create_charged`), and a thread makes one at a time, so the count stays far
+/// below 2^63.
+pub(crate) fn result_to_rax(result: Result<u64, Error>) -> i64 {
     match result {
-        // Results are small (at most DEBUG_WRITE_MAX, a 32-bit handle, signal set, interrupt
-        // count, I/O port or PCI configuration value, a count of pinned pages, a user address below USER_TOP, a pid, a count of processes,
-        // of threads woken or of pages a quota holds, nanoseconds since boot (below 2^63 for
-        // 292 years), or 0), so they stay non-negative. A quota's count includes the pages reserved for objects still being
-        // made, before their frames are charged (`Quota::reserve`); each such object is at most
-        // as large as the root job's frame limit (`MemoryObject::create_charged`), and a
-        // thread makes one at a time, so the count stays far below 2^63.
         Ok(value) => value as i64,
         Err(e) => e as i64,
     }
@@ -151,11 +161,10 @@ fn cpu_current() -> u64 {
     ))
 }
 
-/// A handle value from a register: anything that does not fit 32 bits names nothing.
-fn handle_arg(value: u64) -> Result<Handle, Error> {
-    u32::try_from(value)
-        .map(Handle)
-        .map_err(|_| Error::BadHandle)
+/// A handle value from a register. Every `u64` is taken: a value that names no slot, or
+/// carries a generation no slot has (bit 63 set, for one), is `BadHandle` at lookup.
+pub(crate) fn handle_arg(value: u64) -> Result<Handle, Error> {
+    Ok(Handle(value))
 }
 
 /// The object `h` names in `table`, as picked by `kind`, if `h` holds all of `required`:

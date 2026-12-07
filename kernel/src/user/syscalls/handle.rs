@@ -24,7 +24,7 @@ pub(super) fn handle_duplicate(h: u64, new_rights: u64) -> Result<u64, Error> {
     let new_rights = u32::try_from(new_rights).map_err(|_| Error::AccessDenied)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let new = process.handles.lock().duplicate(h, new_rights)?;
-    Ok(u64::from(new.0))
+    Ok(new.0)
 }
 
 /// The object `h` names if it has signals, and `h` holds `required`.

@@ -50,7 +50,7 @@ pub(super) fn thread_create(entry: u64, stack_top: u64, arg: u64) -> Result<u64,
     let thread = sched::new_user_thread(process.clone(), entry, stack_top, arg, priority)
         .ok_or(Error::NoMemory)?;
     let h = process.start_created(thread)?;
-    Ok(u64::from(h.0))
+    Ok(h.0)
 }
 
 /// `thread_self()`: a new handle to the calling thread, with `THREAD_RIGHTS`.
@@ -64,7 +64,7 @@ pub(super) fn thread_self() -> Result<u64, Error> {
         .lock()
         .insert(Object::Thread(me.clone()), sumi_abi::THREAD_RIGHTS);
     drop(me);
-    Ok(u64::from(h?.0))
+    Ok(h?.0)
 }
 
 /// `thread_status(h, out)`: writes a zero-padded image of how the thread `h` (with `WAIT`)

@@ -18,41 +18,46 @@
 //! 5. `quota_keeper`: `/svc/keeper` keeps 10 000 bytes against a 4-page quota: its use is at
 //!    least 3 pages, and back at 0 after closing the connection (polled every 10 ms for up to
 //!    20 s, `ANSWER_NS`: a bound on the wait, not a latency check; ruling F37).
+//! 6. `garbage_handles` (hardening spec §2): 4096 times, a header-only message with an
+//!    ordinal no protocol has (`0xDEAD`) and 16 duplicates of `debug_log` goes to `ma` on the
+//!    namespace connection, and each reply is `UNSUPPORTED` (`ma` closes the handles first).
+//!    `ma` closes 65 536 handles in all, sixteen times its whole table, and then still opens
+//!    `/svc/echo`, which echoes.
 //!
-//! 6. `devices_list`: `/svc/devices` `List` shows `i8042` running (`isa i8042`) and
+//! 7. `devices_list`: `/svc/devices` `List` shows `i8042` running (`isa i8042`) and
 //!    `virtio-blk` running (`pci 00:03.0 1af4:1042`), each with 0 restarts.
-//! 7. `disk_info` (the disk is `/dev/blk0`, the 4 MiB image xtask writes: sector `n` starts
+//! 8. `disk_info` (the disk is `/dev/blk0`, the 4 MiB image xtask writes: sector `n` starts
 //!    with `SUMI` and `n`): `GetInfo` is 8192 sectors of 512 bytes, not read-only.
-//! 8. `disk_read`: sector 7 reads `SUMI` and 7.
-//! 9. `disk_write_flush`: a pattern written to sector 100, `Flush`, read back.
-//! 10. `disk_rules`: a read at offset 100 is `Invalid`; 16 reads of 64 KiB in flight on one
+//! 9. `disk_read`: sector 7 reads `SUMI` and 7.
+//! 10. `disk_write_flush`: a pattern written to sector 100, `Flush`, read back.
+//! 11. `disk_rules`: a read at offset 100 is `Invalid`; 16 reads of 64 KiB in flight on one
 //!     connection (more than the queue holds at once) all complete with the disk's bytes;
 //!     with 8 connections open a ninth open is `BUSY`.
-//! 11. `blk_driver_restart_mid_io` (Review Focus 3): 16 reads of 64 KiB sent without
+//! 12. `blk_driver_restart_mid_io` (Review Focus 3): 16 reads of 64 KiB sent without
 //!     waiting on each of 8 connections, then `Restart { name: "virtio-blk" }` on
 //!     `/svc/devices`; every reply that comes is a success with the disk's bytes, until its
 //!     connection closes; `/dev/blk0` opens again (within 10 s) and sector 7 reads right;
 //!     `List` shows it running with a new pid and exactly as many restarts as were asked. If
 //!     every read finished before the kill, again, at most 3 times in all. No bound on how
 //!     long anything takes (the Mac may be busy), only the deadlines that end a wait.
-//! 12. `input` (driven by xtask through QEMU's monitor): opens `/dev/kbd0` and `/dev/mouse0`,
+//! 13. `input` (driven by xtask through QEMU's monitor): opens `/dev/kbd0` and `/dev/mouse0`,
 //!     logs `selftest  ready for input`, and within 30 s receives xtask's `sendkey a`,
 //!     `sendkey shift-b`, `mouse_move 10 -5`, `mouse_button 1` and `mouse_button 0`: KEY 0x04
 //!     down and up; KEY 0xE1 (left shift) down, 0x05 down, then 0x05 up and 0xE1 up in either
 //!     order; REL x events summing to 10 and REL y to −5 (QEMU may split a move over several
 //!     packets); BUTTON 1 down then up. Nothing else.
-//! 13. `kbd_busy`: while `input`'s reader of `/dev/kbd0` is open, a second open is `BUSY`.
-//! 14. `node_refused` (review fix round 1: a node connection is the supervisor's, asked for
+//! 14. `kbd_busy`: while `input`'s reader of `/dev/kbd0` is open, a second open is `BUSY`.
+//! 15. `node_refused` (review fix round 1: a node connection is the supervisor's, asked for
 //!     on `outgoing` only): a `NODE` open of `/dev/kbd0` or `/boot/etc` through the namespace
 //!     is `ACCESS_DENIED` (`ma` does not forward it), and so is one sent straight to a service
 //!     on a connection it accepted: the reader of `/dev/kbd0` (the driver), `/svc/echo` and
 //!     `/boot/etc` (`mizu`).
-//! 15. `driver_restart` (carried item 1: a restart re-creates the interrupts, which may be
+//! 16. `driver_restart` (carried item 1: a restart re-creates the interrupts, which may be
 //!     `Busy` for a moment): `Restart { name: "i8042" }` on `/svc/devices`; `List` shows it
 //!     running again (a new pid) with 1 restart within 10 s; `/dev/kbd0` opens again, and
 //!     (fix round 1: the new interrupts deliver) after `selftest  ready for input after
 //!     restart` xtask's `sendkey c` arrives as KEY 0x06 down and up within 30 s.
-//! 16. `frames_cap` (final review I1: a job limit is a cap, not a reservation): this program
+//! 17. `frames_cap` (final review I1: a job limit is a cap, not a reservation): this program
 //!     makes memory objects (4 MiB, then 64 KiB, then single pages) until `NoMemory`. What
 //!     it got is at most the `tests` job's `frames` cap (read from `/boot/etc/services.conf`)
 //!     and at least that cap less [`TESTS_OTHERS_MAX`]: the cap, not the root's pool, ran
@@ -82,7 +87,9 @@ use sumi_proto::echo::Echo;
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::input::{self, Events, InputEvent};
 use sumi_proto::keeper::Keep;
-use sumi_proto::{BAD_PATH, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, from_error, kind};
+use sumi_proto::{
+    BAD_PATH, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error, kind,
+};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, JobLimits, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
@@ -148,6 +155,10 @@ const TESTS_OTHERS_MAX: u64 = 4096;
 /// Heap `frames_cap` makes sure of before it fills the job: the heap cannot grow while the
 /// job is full, and a heap that cannot grow ends the program.
 const FILL_HEAP_ROOM: usize = 256 << 10;
+/// How many messages `garbage_handles` sends, each with [`MSG_MAX_HANDLES`] handles.
+const GARBAGE_ROUNDS: usize = 4096;
+/// An ordinal no protocol has.
+const GARBAGE_ORDINAL: u32 = 0xDEAD;
 /// HID usages (page 7) `input` expects.
 const USAGE_A: u16 = 0x04;
 const USAGE_B: u16 = 0x05;
@@ -510,6 +521,60 @@ fn quota_keeper(env: &Env) -> Result<(), String> {
     })();
     close(&[used]);
     result
+}
+
+/// Sends `ma` [`GARBAGE_ROUNDS`] messages it does not understand, each with 16 handles, then
+/// shows it still opens connections. Before 64-bit handle values, a server's slots retired
+/// after about 524 000 reuses each; this does not reach that, it shows that the server closes
+/// what it gets and goes on.
+fn garbage_handles(env: &Env) -> Result<(), String> {
+    let mut request = [0u8; HEADER_LEN];
+    let mut reply = [0u8; HEADER_LEN];
+    for round in 0..GARBAGE_ROUNDS {
+        let mut handles = [Handle(0); MSG_MAX_HANDLES];
+        for (i, h) in handles.iter_mut().enumerate() {
+            match handle_duplicate(env.log, rights::WRITE | rights::TRANSFER) {
+                Ok(dup) => *h = dup,
+                Err(e) => {
+                    close(&handles[..i]);
+                    return Err(format!("round {round}: handle_duplicate: {e:?}"));
+                }
+            }
+        }
+        Header::new(GARBAGE_ORDINAL)
+            .encode(&mut request)
+            .map_err(|s| format!("encode: {}", st(s)))?;
+        let got = call(
+            env.view,
+            &mut request,
+            &handles,
+            &mut reply,
+            &mut [],
+            deadline(),
+        );
+        let status = match got {
+            Ok(info) => {
+                Header::decode(&reply[..(info.bytes as usize).min(HEADER_LEN)]).map(|h| h.status)
+            }
+            Err(e) => {
+                // Not sent, or sent and lost: closing what may no longer be ours is harmless
+                // (a stale value names nothing).
+                close(&handles);
+                return Err(format!("round {round}: call: {e:?}"));
+            }
+        };
+        ensure(status == Ok(UNSUPPORTED), || match status {
+            Ok(s) => format!("round {round}: the reply was {}", st(s)),
+            Err(s) => format!("round {round}: a garbled reply: {}", st(s)),
+        })?;
+    }
+    let conn = ns::open(env.view, "/svc/echo", 0, deadline())
+        .map(|(conn, _)| conn)
+        .map_err(|s| format!("open /svc/echo after the garbage: {}", st(s)))?;
+    let back = echo(conn, b"after garbage", deadline());
+    close(&[conn]);
+    let back = back.map_err(|e| format!("Echo after the garbage: {e:?}"))?;
+    ensure(back == b"after garbage", || format!("Echo gave {back:?}"))
 }
 
 /// One driver as `List` shows it: name, device, state, restarts, pid.
@@ -1308,12 +1373,13 @@ fn main() -> i64 {
         job,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 16] = [
+    let checks: [(&str, Check); 17] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
         ("echo_call", echo_call),
         ("crashy_backoff_and_give_up", crashy_backoff_and_give_up),
         ("quota_keeper", quota_keeper),
+        ("garbage_handles", garbage_handles),
         ("devices_list", devices_list),
         ("disk_info", disk_info),
         ("disk_read", disk_read),

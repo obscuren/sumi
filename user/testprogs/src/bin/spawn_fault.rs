@@ -45,7 +45,7 @@ fn main() -> i64 {
         identity: core::ptr::null(),
         name: b"never".as_ptr(),
         name_len: 5,
-        out_process: UNMAPPED as *mut u32,
+        out_process: UNMAPPED as *mut u64,
     };
     check!(
         1,

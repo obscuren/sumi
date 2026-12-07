@@ -145,7 +145,7 @@ fn rules(proc: Handle) -> i64 {
 }
 
 /// The private channel the blocked threads of [`limit`] wait on, and its other end.
-static PARKED: AtomicU32 = AtomicU32::new(0);
+static PARKED: AtomicU64 = AtomicU64::new(0);
 
 /// Waits on the end in [`PARKED`] until its peer closes; exits with 0.
 extern "C" fn parked(_: usize) -> ! {
@@ -205,7 +205,7 @@ fn limit(ctl: Handle) -> i64 {
 
 /// Thread 2 of [`fault`]: waits for `go` (its argument), then dereferences null.
 extern "C" fn faulter(go: usize) -> ! {
-    let _ = wait_one(Handle(go as u32), SIG_READABLE, WAIT_FOREVER);
+    let _ = wait_one(Handle(go as u64), SIG_READABLE, WAIT_FOREVER);
     // SAFETY: deliberately faults: the process is killed with #PF.
     unsafe { core::ptr::read_volatile(core::ptr::null::<u64>()) };
     thread_exit(1)
@@ -235,7 +235,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicU32 = AtomicU32::new(0);
 static CORES: [AtomicU32; 3] = [const { AtomicU32::new(u32::MAX) }; 3];
 /// The end the blocked thread of [`exit_all`] waits on (never written).
-static BLOCK_ON: AtomicU32 = AtomicU32::new(0);
+static BLOCK_ON: AtomicU64 = AtomicU64::new(0);
 
 /// Spins in user mode (no system call) until [`STOP`], at most 2^34 rounds.
 extern "C" fn spinner(index: usize) -> ! {
@@ -293,7 +293,7 @@ fn exit_all(ctl: Handle) -> i64 {
 /// Waits for the thread named by its argument to end, checks it exited with 3, and exits with
 /// 9 (2 or 4 if something failed).
 extern "C" fn outliver(first: usize) -> ! {
-    let first = Handle(first as u32);
+    let first = Handle(first as u64);
     if wait_one(first, SIG_EXITED, deadline_after(10_000_000_000)) != Ok(SIG_EXITED) {
         thread_exit(2);
     }
@@ -323,8 +323,8 @@ enum Action {
 }
 
 /// The handle the main thread waits through, and the end [`Action::Move`] sends it through.
-static TARGET: AtomicU32 = AtomicU32::new(0);
-static MOVE_TO: AtomicU32 = AtomicU32::new(0);
+static TARGET: AtomicU64 = AtomicU64::new(0);
+static MOVE_TO: AtomicU64 = AtomicU64::new(0);
 /// Set by the main thread right before it waits.
 static WAITING: AtomicBool = AtomicBool::new(false);
 

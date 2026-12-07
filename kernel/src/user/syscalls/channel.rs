@@ -21,7 +21,7 @@ fn channel_end(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<End>
 }
 
 /// `channel_create(out)`: creates a channel charged to the caller's job, puts both ends in its
-/// table and writes their handles to `out` (two `u32`s). Returns 0. All or nothing: on error
+/// table and writes their handles to `out` (two `u64`s). Returns 0. All or nothing: on error
 /// no handle is left in the table and nothing stays charged.
 ///
 /// `out` is checked first, so a bad pointer costs no channel; the handle values are written
@@ -30,7 +30,7 @@ fn channel_end(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<End>
 /// any other thread of the process can use them.
 pub(super) fn channel_create(out: u64) -> Result<u64, Error> {
     let process = sched::current_process().ok_or(Error::Fault)?;
-    check_user_writable(&process.space(), out, 8)?;
+    check_user_writable(&process.space(), out, 16)?;
     let (a, b) = channel::create(&process.job)?;
     let mut table = process.handles.lock();
     // The table gets clones, so whatever it drops tears nothing down under the lock; `a` and
@@ -48,9 +48,9 @@ pub(super) fn channel_create(out: u64) -> Result<u64, Error> {
             },
         )
         .and_then(|(ha, hb)| {
-            let mut values = [0u8; 8];
-            values[..4].copy_from_slice(&ha.0.to_ne_bytes());
-            values[4..].copy_from_slice(&hb.0.to_ne_bytes());
+            let mut values = [0u8; 16];
+            values[..8].copy_from_slice(&ha.0.to_ne_bytes());
+            values[8..].copy_from_slice(&hb.0.to_ne_bytes());
             copy_to_user(out, &values).inspect_err(|_| {
                 removed = [table.remove(ha).ok(), table.remove(hb).ok()];
             })
@@ -85,11 +85,11 @@ pub(super) fn channel_write(
         return Err(Error::Invalid);
     }
     let (len, nhandles) = (len as usize, nhandles as usize);
-    let mut raw = [0u8; 4 * MSG_MAX_HANDLES];
-    copy_from_user(&mut raw[..4 * nhandles], handles)?;
+    let mut raw = [0u8; 8 * MSG_MAX_HANDLES];
+    copy_from_user(&mut raw[..8 * nhandles], handles)?;
     let mut list = [Handle(0); MSG_MAX_HANDLES];
-    for (h, value) in list.iter_mut().zip(raw.as_chunks::<4>().0) {
-        *h = Handle(u32::from_ne_bytes(*value));
+    for (h, value) in list.iter_mut().zip(raw.as_chunks::<8>().0) {
+        *h = Handle(u64::from_ne_bytes(*value));
     }
     let stamp = process.identity.stamp(process.pid);
     let mut message = Message::new(&end, stamp, len, nhandles)?;
@@ -191,11 +191,11 @@ pub(super) fn channel_read(args: [u64; 6]) -> Result<u64, Error> {
         let end = channel_end(&table, h, rights::READ)?;
         let taken = end.take(&mut table, &peeked, |info, handles| {
             // A bootstrap message may carry up to `SPAWN_MAX_HANDLES`.
-            let mut raw = [0u8; 4 * SPAWN_MAX_HANDLES];
-            for (dst, h) in raw.as_chunks_mut::<4>().0.iter_mut().zip(handles) {
+            let mut raw = [0u8; 8 * SPAWN_MAX_HANDLES];
+            for (dst, h) in raw.as_chunks_mut::<8>().0.iter_mut().zip(handles) {
                 *dst = h.0.to_ne_bytes();
             }
-            copy_to_user(handles_out, &raw[..4 * handles.len()])?;
+            copy_to_user(handles_out, &raw[..8 * handles.len()])?;
             copy_to_user(info_out, &info.to_bytes())
         });
         drop(table);

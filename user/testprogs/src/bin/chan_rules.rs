@@ -6,7 +6,7 @@
 #![no_main]
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_abi::{CHANNEL_QUEUE_MAX, MAX_GROUPS, MSG_MAX_BYTES, MSG_MAX_HANDLES, Stamp};
 use sumi_rt::{
@@ -33,7 +33,7 @@ static BIG: Big = Big(UnsafeCell::new([0; MSG_MAX_BYTES + 1]));
 const KERNEL_PTR: u64 = 0xffff_8000_0000_0000;
 
 /// The debug-log handle from the bootstrap.
-static LOG: AtomicU32 = AtomicU32::new(0);
+static LOG: AtomicU64 = AtomicU64::new(0);
 
 fn log() -> Handle {
     Handle(LOG.load(Ordering::Relaxed))

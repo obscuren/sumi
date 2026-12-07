@@ -16,7 +16,7 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use sumi_proto::Header;
 use sumi_proto::echo::Echo;
@@ -31,11 +31,11 @@ const MS: u64 = 1_000_000;
 const SECOND: u64 = 1_000_000_000;
 
 /// The server's channel end.
-static SERVER_END: AtomicU32 = AtomicU32::new(0);
+static SERVER_END: AtomicU64 = AtomicU64::new(0);
 /// Set to 1 (and woken) once the main thread's second call has timed out.
 static TIMED_OUT: AtomicU32 = AtomicU32::new(0);
 /// The flooders' channel end.
-static FLOOD_END: AtomicU32 = AtomicU32::new(0);
+static FLOOD_END: AtomicU64 = AtomicU64::new(0);
 /// Set to 1 (and woken) once the flooded channel's queue has been full.
 static FLOOD_FULL: AtomicU32 = AtomicU32::new(0);
 /// Set to 1 once the flooded call has returned: the flooders stop.

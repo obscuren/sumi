@@ -385,7 +385,7 @@ pub(crate) mod tests {
         let vmo = MemoryObject::create(&job, PAGES * 4096).expect("room");
         let d = hold(&p, Object::Dma(dma.clone()), DMA_RIGHTS);
         let v = hold(&p, Object::Memory(vmo.clone()), VMO_RIGHTS);
-        let (d, v) = (u64::from(d.0), u64::from(v.0));
+        let (d, v) = (d.0, v.0);
         // Too small a `max`: nothing written, nothing pinned.
         let mut calls = 0;
         let r = dma_pin_in(&p, d, v, PAGES - 1, |_, _| {
@@ -430,12 +430,12 @@ pub(crate) mod tests {
         // Rights: READ and WRITE on the memory object, WRITE on the DMA object.
         let read_only = hold(&p, Object::Memory(vmo.clone()), rights::READ);
         assert_eq!(
-            dma_pin_in(&p, d, u64::from(read_only.0), PAGES, |_, _| Ok(())),
+            dma_pin_in(&p, d, read_only.0, PAGES, |_, _| Ok(())),
             Err(Error::AccessDenied)
         );
         let weak_dma = hold(&p, Object::Dma(dma.clone()), rights::DUPLICATE);
         assert_eq!(
-            dma_pin_in(&p, u64::from(weak_dma.0), v, PAGES, |_, _| Ok(())),
+            dma_pin_in(&p, weak_dma.0, v, PAGES, |_, _| Ok(())),
             Err(Error::AccessDenied)
         );
         assert_eq!(

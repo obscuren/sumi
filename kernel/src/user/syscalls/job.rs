@@ -44,7 +44,7 @@ pub(super) fn job_create(parent: u64, limits: u64) -> Result<u64, Error> {
         .lock()
         .insert(Object::Job(job.clone()), JOB_RIGHTS);
     drop(job);
-    Ok(u64::from(h?.0))
+    Ok(h?.0)
 }
 
 /// `job_list(h, pids_out, cap)`: writes the pids of the live processes in the subtree of the
@@ -112,7 +112,7 @@ pub(super) fn job_open_process(h: u64, pid: u64) -> Result<u64, Error> {
         .lock()
         .insert(Object::Process(process.clone()), OPENED_PROCESS_RIGHTS);
     drop(process);
-    Ok(u64::from(h?.0))
+    Ok(h?.0)
 }
 
 #[cfg(feature = "ktest")]

@@ -94,7 +94,7 @@ fn main() -> i64 {
         8,
         spawn(job, elf, &[], &[], long_name, None) == Err(Error::Invalid)
     );
-    let mut process = 0u32;
+    let mut process = 0u64;
     let mut args = SpawnArgs {
         job: job.0,
         elf_vmo: elf.0,
@@ -119,7 +119,7 @@ fn main() -> i64 {
         spawn_raw(&args as *const _ as u64) == Error::Invalid as i64
     );
     args.nhandles = 1;
-    args.handles = KERNEL_PTR as *const u32;
+    args.handles = KERNEL_PTR as *const u64;
     args.names = c"a".as_ptr().cast();
     args.names_len = 2;
     check!(
@@ -128,7 +128,7 @@ fn main() -> i64 {
     );
     args.nhandles = 0;
     args.names_len = 0;
-    args.out_process = KERNEL_PTR as *mut u32;
+    args.out_process = KERNEL_PTR as *mut u64;
     check!(
         12,
         spawn_raw(&args as *const _ as u64) == Error::Fault as i64
