@@ -1,0 +1,25 @@
+# Fude (筆), Sumi's shell: the Sumi layer on top of brush (third_party/brush).
+# Host-only for now; its own workspace so the kernel workspace is unaffected.
+# See docs/superpowers/plans/fude-host-notes.md.
+[workspace]
+
+[package]
+name = "fude"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "fude"
+path = "src/main.rs"
+
+[dependencies]
+brush-core = { path = "../third_party/brush/brush-core" }
+brush-builtins = { path = "../third_party/brush/brush-builtins" }
+# brush's own line editor (vt) for now; reedline comes later.
+brush-interactive = { path = "../third_party/brush/brush-interactive", features = ["vt"] }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync"] }
+
+[dev-dependencies]
+tokio = { version = "1.52.3", features = ["rt", "macros"] }
