@@ -14,7 +14,8 @@ pub const MAX_EVENTS: usize = 64;
 
 /// A key: `code` is the USB HID usage (page 7); `value` 1 down, 0 up, 2 autorepeat.
 pub const KEY: u16 = 1;
-/// Relative motion: `code` 0 x, 1 y (down is positive), 2 wheel; `value` the delta.
+/// Relative motion: `code` 0 x, 1 y (down is positive), 2 wheel (positive: rolled toward the
+/// user, which scrolls down, like y); `value` the delta.
 pub const REL: u16 = 2;
 /// A mouse button: `code` 1 left, 2 right, 3 middle; `value` 1 down, 0 up.
 pub const BUTTON: u16 = 3;

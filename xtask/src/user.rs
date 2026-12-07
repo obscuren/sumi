@@ -72,6 +72,18 @@ const PROGRAMS: &[Program] = &[
         initrd: Some(("bin/bunchin", Ramdisk::All)),
     },
     Program {
+        package: "fudebako",
+        bin: "fudebako",
+        embed: None,
+        initrd: Some(("bin/fudebako", Ramdisk::All)),
+    },
+    Program {
+        package: "i8042",
+        bin: "i8042",
+        embed: None,
+        initrd: Some(("bin/i8042", Ramdisk::All)),
+    },
+    Program {
         package: "testprogs",
         bin: "fault_null",
         embed: Some("SUMI_TEST_FAULT_NULL_ELF"),

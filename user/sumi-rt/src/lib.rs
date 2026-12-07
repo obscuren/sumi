@@ -1,8 +1,8 @@
 //! The Sumi userspace runtime: the `_start` entry point, system call wrappers, the panic
 //! handler, the heap ([`heap`], the global allocator), an allocator of addresses for mappings
 //! ([`vm`]), the request-reply helper ([`call`]), the namespace client ([`ns`]), the file
-//! client ([`file`]), the serving helper ([`serve`]) and the child-starting code of
-//! supervisors ([`supervise`]).
+//! client ([`file`]), the serving helper ([`serve`]), the child-starting code of
+//! supervisors ([`supervise`]) and the driver library ([`driver`]).
 //!
 //! A program links this crate, is `#![no_std]` + `#![no_main]`, and defines
 //! `#[unsafe(no_mangle)] fn main() -> i64`; its return value becomes the exit code. Programs are
@@ -13,6 +13,7 @@
 extern crate alloc;
 
 mod call;
+pub mod driver;
 pub mod file;
 pub mod heap;
 pub mod ns;

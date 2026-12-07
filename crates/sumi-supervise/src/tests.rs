@@ -264,3 +264,27 @@ fn policy_from_a_config_node() {
     );
     assert_eq!(Policy::from_node(&config.nodes[1]), DEFAULT);
 }
+
+/// `fudebako`'s retry of `Busy` (spec §13.1, Task 5's carried item): 50 ms, doubling, the
+/// last wait cut to end at 2 s after the first try, then no more.
+#[test]
+fn busy_retry_backs_off_for_two_seconds() {
+    let mut retry = BusyRetry::new(10 * S);
+    let mut now = 10 * S;
+    let mut waits = Vec::new();
+    while let Some(wait) = retry.next(now) {
+        waits.push(wait / MS);
+        now += wait;
+    }
+    assert_eq!(waits, [50, 100, 200, 400, 800, 450]);
+    assert_eq!(now, 12 * S);
+    // Late calls (a slow create) only shorten what is left.
+    let mut retry = BusyRetry::new(0);
+    assert_eq!(retry.next(1_900 * MS), Some(50 * MS));
+    assert_eq!(retry.next(1_990 * MS), Some(10 * MS));
+    assert_eq!(retry.next(2 * S), None);
+    assert_eq!(retry.next(u64::MAX), None);
+    // A clock that goes backwards (it does not) saturates instead of overflowing.
+    let mut retry = BusyRetry::new(u64::MAX - MS);
+    assert_eq!(retry.next(0), Some(50 * MS));
+}

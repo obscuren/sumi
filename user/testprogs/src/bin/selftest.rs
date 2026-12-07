@@ -19,6 +19,19 @@
 //!    least 3 pages, and back at 0 within 1 s of closing the connection (polled every 10 ms;
 //!    ruling F37).
 //!
+//! 6. `devices_list`: `/svc/devices` `List` shows `i8042` running (`isa i8042`) with 0
+//!    restarts.
+//! 7. `input` (driven by xtask through QEMU's monitor): opens `/dev/kbd0` and `/dev/mouse0`,
+//!    logs `selftest  ready for input`, and within 30 s receives xtask's `sendkey a`,
+//!    `sendkey shift-b`, `mouse_move 10 -5`, `mouse_button 1` and `mouse_button 0`: KEY 0x04
+//!    down and up; KEY 0xE1 (left shift) down, 0x05 down, then 0x05 up and 0xE1 up in either
+//!    order; REL x events summing to 10 and REL y to −5 (QEMU may split a move over several
+//!    packets); BUTTON 1 down then up. Nothing else.
+//! 8. `kbd_busy`: while `input`'s reader of `/dev/kbd0` is open, a second open is `BUSY`.
+//! 9. `driver_restart` (carried item 1: a restart re-creates the interrupts, which may be
+//!    `Busy` for a moment): `Restart { name: "i8042" }` on `/svc/devices`; `List` shows it
+//!    running again (a new pid) with 1 restart within 10 s, and `/dev/kbd0` opens again.
+//!
 //! Bootstrap: `debug_log`, `ns` (`/boot /svc /dev`), `job` (its own).
 //!
 //! Exit codes: 0 every check passed; 1 one failed; 2 a bootstrap handle is missing.
@@ -31,18 +44,22 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
+use sumi_abi::MSG_MAX_HANDLES;
+use sumi_proto::devices::{self, List, ListReply, Restart};
 use sumi_proto::echo::Echo;
 use sumi_proto::header::{HEADER_LEN, Header};
+use sumi_proto::input::{self, Events, InputEvent};
 use sumi_proto::keeper::Keep;
-use sumi_proto::{BAD_PATH, NOT_FOUND, OK, Status, UNAVAILABLE, from_error, kind};
+use sumi_proto::{BAD_PATH, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, from_error, kind};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, JobLimits, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
     STATUS_EXITED, bootstrap, call, channel_create, channel_read, clock_get, deadline_after,
     debug_format, debug_write, file, handle_close, handle_duplicate, job_create, job_kill, ns,
-    process_status, quota_create, quota_used, rights, spawn, timer_create, timer_set, vmo_read,
-    wait_one,
+    port_create, port_wait, process_status, quota_create, quota_used, rights, spawn, timer_create,
+    timer_set, vmo_read, wait_async, wait_one,
 };
 
 const MS: u64 = 1_000_000;
@@ -67,12 +84,22 @@ const GIVEN_UP_NS: u64 = 2 * SECOND;
 /// The bytes the keeper keeps, and the quota they are kept against.
 const KEEP_BYTES: usize = 10_000;
 const KEEP_QUOTA_PAGES: u64 = 4;
+/// How long `input` waits for xtask's keys and mouse events (and for the devices to open).
+const INPUT_NS: u64 = 30 * SECOND;
+/// How long `driver_restart` waits for the driver to run again.
+const RESTART_NS: u64 = 10 * SECOND;
+/// HID usages (page 7) `input` expects.
+const USAGE_A: u16 = 0x04;
+const USAGE_B: u16 = 0x05;
+const USAGE_LEFT_SHIFT: u16 = 0xE1;
 
 /// What a check needs.
 struct Env {
     log: Handle,
     view: Handle,
     job: Handle,
+    /// `input`'s reader of `/dev/kbd0`, kept open for `kbd_busy` (which closes it).
+    kbd: Cell<Option<Handle>>,
 }
 
 type Check = fn(&Env) -> Result<(), String>;
@@ -421,6 +448,262 @@ fn quota_keeper(env: &Env) -> Result<(), String> {
     result
 }
 
+/// One driver as `List` shows it: name, device, state, restarts, pid.
+type Driver = (String, String, u32, u32, u64);
+
+/// `List` on a connection to `/svc/devices`.
+fn list_drivers(conn: Handle) -> Result<Vec<Driver>, String> {
+    let mut request = [0u8; HEADER_LEN];
+    let n = List
+        .encode(&mut request)
+        .map_err(|s| format!("encode List: {}", st(s)))?;
+    let mut reply = vec![0u8; sumi_abi::MSG_MAX_BYTES];
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let info = call(
+        conn,
+        &mut request[..n],
+        &[],
+        &mut reply,
+        &mut handles,
+        deadline(),
+    )
+    .map_err(|e| format!("List: {e:?}"))?;
+    close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
+    let reply = &reply[..(info.bytes as usize).min(reply.len())];
+    let header = Header::decode(reply).map_err(|s| format!("List reply: {}", st(s)))?;
+    if header.status != OK {
+        return Err(format!("List: {}", st(header.status)));
+    }
+    let list = ListReply::decode(reply).map_err(|s| format!("List reply: {}", st(s)))?;
+    Ok(list
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.name.to_string(),
+                e.device.to_string(),
+                e.state,
+                e.restarts,
+                e.pid,
+            )
+        })
+        .collect())
+}
+
+/// The driver `name` in `drivers`.
+fn driver<'a>(drivers: &'a [Driver], name: &str) -> Result<&'a Driver, String> {
+    drivers
+        .iter()
+        .find(|d| d.0 == name)
+        .ok_or_else(|| format!("no {name} in {drivers:?}"))
+}
+
+fn devices_list(env: &Env) -> Result<(), String> {
+    let conn = open(env, "/svc/devices")?;
+    let drivers = list_drivers(conn);
+    close(&[conn]);
+    let drivers = drivers?;
+    let d = driver(&drivers, "i8042")?;
+    ensure(d.1 == "isa i8042", || {
+        format!("i8042's device is {:?}", d.1)
+    })?;
+    ensure(d.2 == devices::RUNNING && d.3 == 0 && d.4 != 0, || {
+        format!("i8042 is not running with 0 restarts: {d:?}")
+    })
+}
+
+/// Reads every `Events` message queued on `conn` into `into`; `Err` on anything else.
+fn read_events(conn: Handle, into: &mut Vec<InputEvent>) -> Result<(), String> {
+    let mut buf = vec![0u8; HEADER_LEN + 1 + 16 * input::MAX_EVENTS];
+    // Bounded: a reader that never runs dry is a driver gone wrong.
+    for _ in 0..1024 {
+        let mut handles = [Handle(0); MSG_MAX_HANDLES];
+        let mut info = MsgInfo::default();
+        match channel_read(conn, &mut buf, &mut handles, &mut info) {
+            Ok(()) => {
+                close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
+                let msg = &buf[..(info.bytes as usize).min(buf.len())];
+                let events =
+                    Events::decode(msg).map_err(|s| format!("not an Events message: {}", st(s)))?;
+                into.extend(events.events);
+            }
+            Err(Error::ShouldWait) => return Ok(()),
+            Err(e) => return Err(format!("read events: {e:?}")),
+        }
+    }
+    Err("more than 1024 messages at once".to_string())
+}
+
+/// Whether the key events are xtask's `sendkey a` and `sendkey shift-b`: `Ok(false)` while
+/// they may still come, `Err` once they cannot.
+fn keys_done(keys: &[(u16, i32)]) -> Result<bool, String> {
+    let first = [
+        (USAGE_A, 1),
+        (USAGE_A, 0),
+        (USAGE_LEFT_SHIFT, 1),
+        (USAGE_B, 1),
+    ];
+    let lasts = [
+        [(USAGE_B, 0), (USAGE_LEFT_SHIFT, 0)],
+        [(USAGE_LEFT_SHIFT, 0), (USAGE_B, 0)],
+    ];
+    let fits = keys.iter().enumerate().all(|(i, k)| match i {
+        0..4 => *k == first[i],
+        4 | 5 => lasts.iter().any(|l| l[..=i - 4] == keys[4..=i]),
+        _ => false,
+    });
+    if !fits {
+        return Err(format!("unexpected keys {keys:x?}"));
+    }
+    Ok(keys.len() == 6)
+}
+
+fn input(env: &Env) -> Result<(), String> {
+    let end = deadline_after(INPUT_NS);
+    let (kbd, _) = ns::open_wait(env.view, "/dev/kbd0", 0, end)
+        .map_err(|s| format!("open /dev/kbd0: {}", st(s)))?;
+    env.kbd.set(Some(kbd));
+    let (mouse, _) = ns::open_wait(env.view, "/dev/mouse0", 0, end)
+        .map_err(|s| format!("open /dev/mouse0: {}", st(s)))?;
+    let port = match port_create() {
+        Ok(p) => p,
+        Err(e) => {
+            close(&[mouse]);
+            return Err(format!("port: {e:?}"));
+        }
+    };
+    let result = input_events(env, kbd, mouse, port, end);
+    close(&[mouse, port]);
+    result
+}
+
+/// `input`'s events, read from `kbd` and `mouse` through `port` until `end`.
+fn input_events(
+    env: &Env,
+    kbd: Handle,
+    mouse: Handle,
+    port: Handle,
+    end: u64,
+) -> Result<(), String> {
+    let watch = |h: Handle, key: u64| {
+        wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, port, key)
+            .map_err(|e| format!("watch: {e:?}"))
+    };
+    watch(kbd, 1)?;
+    watch(mouse, 2)?;
+    let _ = debug_write(env.log, "ready for input");
+    let (mut keys, mut rel, mut buttons) = (Vec::new(), (0i32, 0i32), Vec::new());
+    loop {
+        let packet = port_wait(port, end).map_err(|e| {
+            format!("{e:?} waiting for input: keys {keys:x?}, rel {rel:?}, buttons {buttons:?}")
+        })?;
+        let (conn, name) = if packet.key == 1 {
+            (kbd, "kbd0")
+        } else {
+            (mouse, "mouse0")
+        };
+        let mut events = Vec::new();
+        read_events(conn, &mut events).map_err(|e| format!("{name}: {e}"))?;
+        if packet.data[1] & u64::from(SIG_PEER_CLOSED) != 0 && events.is_empty() {
+            return Err(format!("{name} closed"));
+        }
+        for e in events {
+            match (e.kind, e.code) {
+                (input::KEY, code) if packet.key == 1 => keys.push((code, e.value)),
+                (input::REL, 0) => rel.0 += e.value,
+                (input::REL, 1) => rel.1 += e.value,
+                (input::BUTTON, code) => buttons.push((code, e.value)),
+                _ => return Err(format!("{name}: unexpected event {e:?}")),
+            }
+        }
+        let keys_in = keys_done(&keys)?;
+        ensure(
+            buttons.iter().zip([(1, 1), (1, 0)]).all(|(b, w)| *b == w) && buttons.len() <= 2,
+            || format!("unexpected buttons {buttons:?}"),
+        )?;
+        // The buttons come after the move, on the same connection: once both are in, so is
+        // every motion event.
+        if keys_in && buttons.len() == 2 {
+            ensure(rel == (10, -5), || {
+                format!("motion sums to {rel:?}, not (10, -5)")
+            })?;
+            let _ = debug_format(
+                env.log,
+                format_args!("input: keys {keys:x?}, motion {rel:?}, buttons {buttons:?}"),
+            );
+            return Ok(());
+        }
+        watch(conn, packet.key)?;
+    }
+}
+
+fn kbd_busy(env: &Env) -> Result<(), String> {
+    // `input`'s reader, or one of its own if `input` failed before opening it.
+    let first = match env.kbd.take() {
+        Some(conn) => conn,
+        None => open(env, "/dev/kbd0")?,
+    };
+    let second = ns::open(env.view, "/dev/kbd0", 0, deadline());
+    close(&[first]);
+    match second {
+        Err(BUSY) => Ok(()),
+        Ok((conn, _)) => {
+            close(&[conn]);
+            Err("a second reader of /dev/kbd0 was let in".to_string())
+        }
+        Err(s) => Err(format!("a second open of /dev/kbd0: {}", st(s))),
+    }
+}
+
+fn driver_restart(env: &Env) -> Result<(), String> {
+    let conn = open(env, "/svc/devices")?;
+    let result = (|| {
+        let before = driver(&list_drivers(conn)?, "i8042")?.clone();
+        let mut request = vec![0u8; HEADER_LEN + 1 + 5];
+        let n = Restart { name: "i8042" }
+            .encode(&mut request)
+            .map_err(|s| format!("encode Restart: {}", st(s)))?;
+        let mut reply = [0u8; HEADER_LEN];
+        let info = call(
+            conn,
+            &mut request[..n],
+            &[],
+            &mut reply,
+            &mut [],
+            deadline(),
+        )
+        .map_err(|e| format!("Restart: {e:?}"))?;
+        let status = Header::decode(&reply[..(info.bytes as usize).min(HEADER_LEN)])
+            .map_or(BAD_PATH, |h| h.status);
+        ensure(status == OK, || format!("Restart: {}", st(status)))?;
+        // Polled every 50 ms until it runs again as a new instance.
+        let end = deadline_after(RESTART_NS);
+        let after = loop {
+            let now = driver(&list_drivers(conn)?, "i8042")?.clone();
+            if now.2 == devices::RUNNING && now.4 != before.4 {
+                break now;
+            }
+            if clock_get() >= end {
+                return Err(format!("i8042 not running again after 10 s: {now:?}"));
+            }
+            sleep(50 * MS);
+        };
+        ensure(after.3 == 1, || {
+            format!("i8042 restarted with {} restarts: {after:?}", after.3)
+        })?;
+        let (kbd, _) = ns::open_wait(env.view, "/dev/kbd0", 0, deadline_after(RESTART_NS))
+            .map_err(|s| format!("open /dev/kbd0 after the restart: {}", st(s)))?;
+        close(&[kbd]);
+        let _ = debug_format(
+            env.log,
+            format_args!("i8042 restarted: pid {} -> {}", before.4, after.4),
+        );
+        Ok(())
+    })();
+    close(&[conn]);
+    result
+}
+
 #[unsafe(no_mangle)]
 fn main() -> i64 {
     let mut boot = bootstrap();
@@ -431,13 +714,22 @@ fn main() -> i64 {
         let _ = debug_write(log, "FAILED: missing ns or job");
         return 2;
     };
-    let env = Env { log, view, job };
-    let checks: [(&str, Check); 5] = [
+    let env = Env {
+        log,
+        view,
+        job,
+        kbd: Cell::new(None),
+    };
+    let checks: [(&str, Check); 9] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
         ("echo_call", echo_call),
         ("crashy_backoff_and_give_up", crashy_backoff_and_give_up),
         ("quota_keeper", quota_keeper),
+        ("devices_list", devices_list),
+        ("input", input),
+        ("kbd_busy", kbd_busy),
+        ("driver_restart", driver_restart),
     ];
     let mut failed: Vec<&str> = Vec::new();
     for (name, check) in checks {

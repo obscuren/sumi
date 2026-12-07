@@ -609,17 +609,33 @@ fn errors_far_down_name_their_line() {
 fn shipped_configs_load() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
     let names: Vec<&str> = normal.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["apps", "echo", "cores"]);
-    let apps = &normal.nodes[0];
-    assert_eq!(apps.limits.max_priority, Some(16), "ruling F42");
+    assert_eq!(names, ["fudebako", "apps", "echo", "cores"]);
+    // The device manager as spec §12.3 gives it, in both configurations.
     let test = load(include_str!("../../../user/testconf/services.conf")).unwrap();
+    for config in [&normal, &test] {
+        let fudebako = &config.nodes[0];
+        assert_eq!(fudebako.name, "fudebako");
+        assert_eq!(fudebako.parent.as_deref(), Some(ROOT));
+        assert_eq!(fudebako.program.as_deref(), Some("/boot/bin/fudebako"));
+        assert_eq!(fudebako.grants, [Grant::Job, Grant::HardwareAuthority]);
+        assert_eq!(fudebako.ns, ["/boot"]);
+        assert_eq!(fudebako.bind.as_deref(), Some("/dev"));
+        assert_eq!(
+            fudebako.publish,
+            [(String::new(), "/svc/devices".to_string())]
+        );
+        assert_eq!(fudebako.limits.max_priority, Some(24), "ruling F42");
+        assert_eq!(fudebako.limits.kernel_bytes, Some(8 << 20));
+    }
+    let apps = &normal.nodes[1];
+    assert_eq!(apps.limits.max_priority, Some(16), "ruling F42");
     let top: Vec<&str> = test.children_of(ROOT).map(|n| n.name.as_str()).collect();
-    assert_eq!(top, ["crashy", "tests", "flaky"]);
-    for name in top {
-        let node = test.nodes.iter().find(|n| n.name == name).unwrap();
+    assert_eq!(top, ["fudebako", "crashy", "tests", "flaky"]);
+    for name in &top[1..] {
+        let node = test.nodes.iter().find(|n| n.name == *name).unwrap();
         assert_eq!(node.limits.max_priority, Some(16), "{name}: ruling F42");
     }
-    let crashy = &test.nodes[0];
+    let crashy = &test.nodes[1];
     assert_eq!(
         (crashy.restart, crashy.max_restarts, crashy.window_s),
         (Restart::Always, 3, 60)
@@ -631,6 +647,28 @@ fn shipped_configs_load() {
     // `flaky` keeps nothing itself, so its view is the implicit `/boot` alone.
     let flaky = test.nodes.iter().find(|n| n.name == "flaky").unwrap();
     assert_eq!(flaky.view_keeps(), ["/boot"]);
+}
+
+/// The shipped drivers.conf loads and gives the PS/2 driver as Task 12 needs it.
+#[test]
+fn shipped_drivers_conf_loads() {
+    let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
+    let names: Vec<&str> = drivers.nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["i8042"]);
+    let i8042 = &drivers.nodes[0];
+    assert_eq!(i8042.matches, Some(Match::Isa("i8042".to_string())));
+    assert_eq!(i8042.program.as_deref(), Some("/boot/bin/i8042"));
+    assert_eq!(
+        i8042.publish,
+        [
+            ("kbd".to_string(), "/dev/kbd0".to_string()),
+            ("mouse".to_string(), "/dev/mouse0".to_string())
+        ]
+    );
+    assert_eq!(i8042.limits.max_priority, Some(24), "ruling F42");
+    assert_eq!(i8042.restart, Restart::Always);
+    // A driver gets an empty namespace.
+    assert!(i8042.view_keeps().is_empty());
 }
 
 #[test]

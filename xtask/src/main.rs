@@ -8,7 +8,7 @@ use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask screenshot <out.png> [--after <secs>]";
+const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test --boots   (only the normal boot check and the services boot)\n       cargo xtask screenshot <out.png> [--after <secs>]";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -62,9 +62,11 @@ fn run() -> Result<ExitCode, String> {
     let mut cmdline = String::new();
     let mut headless = false;
     let mut timeout = None;
+    let mut boots_only = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--cmdline" => cmdline = args.next().ok_or("--cmdline needs a value")?,
+            "--boots" => boots_only = true,
             "--headless" => headless = true,
             "--timeout" => {
                 let v = args.next().ok_or("--timeout needs a value")?;
@@ -100,6 +102,7 @@ fn run() -> Result<ExitCode, String> {
                 ExitCode::FAILURE
             })
         }
+        "test" if boots_only => boots(&root),
         "test" => test(&root),
         _ => Err(format!("unknown command `{cmd}`\n{USAGE}")),
     }
@@ -178,9 +181,15 @@ fn boot_ktest(root: &Path, cmdline: &str, cores: u32) -> Result<qemu::Status, St
     Ok(status)
 }
 
+/// The line the device manager logs once the PS/2 driver runs and its nodes are bound.
+const I8042_BOUND: qemu::Step = qemu::Step::Seen {
+    tag: "fudebako",
+    text: "i8042 → /dev/kbd0 /dev/mouse0",
+};
+
 /// The normal boot check's script (non-test kernel and ramdisk): the ramdisk, the namespace
-/// service (`ma`) that init (`mizu`) starts, and the `cores` demo that the `apps` supervisor
-/// starts from `etc/services.conf`.
+/// service (`ma`) that init (`mizu`) starts, the `cores` demo that the `apps` supervisor
+/// starts from `etc/services.conf`, and (in any order) the device manager's PS/2 driver.
 const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "initrd",
@@ -190,6 +199,7 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "ma",
         text: "namespace up",
     },
+    I8042_BOUND,
     qemu::Step::Expect {
         tag: "cores",
         text: "counter 400000 exact",
@@ -241,7 +251,9 @@ fn normal_boot_check(root: &Path) -> Result<(), String> {
 
 /// The services boot's script (spec §15.3): `selftest`'s checks pass, and `mizu` gives up on
 /// `crashy` (its restart cap) and on `flaky` (the supervisor whose child escalated), in any
-/// order.
+/// order. Once `selftest` reads the input devices, xtask types and moves the mouse through
+/// the QEMU monitor (200 ms apart, `qemu::MONITOR_GAP`), and its `input` check expects
+/// exactly that.
 const SERVICES_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "ma",
@@ -255,6 +267,16 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         tag: "mizu",
         text: "gave up on crashy",
     },
+    I8042_BOUND,
+    qemu::Step::Expect {
+        tag: "selftest",
+        text: "ready for input",
+    },
+    qemu::Step::Monitor("sendkey a"),
+    qemu::Step::Monitor("sendkey shift-b"),
+    qemu::Step::Monitor("mouse_move 10 -5"),
+    qemu::Step::Monitor("mouse_button 1"),
+    qemu::Step::Monitor("mouse_button 0"),
     qemu::Step::Expect {
         tag: "selftest",
         text: "all checks passed",
@@ -286,6 +308,28 @@ fn services_boot_check(root: &Path) -> Result<(), String> {
         std::time::Duration::from_secs(SERVICES_BOOT_TIMEOUT),
         Some(&monitor),
     )
+}
+
+/// `cargo xtask test --boots`: only the normal boot check and the services boot, for running
+/// them again and again (no host tests, no ktests).
+fn boots(root: &Path) -> Result<ExitCode, String> {
+    let normal = normal_boot_check(root)
+        .inspect_err(|e| eprintln!("xtask: normal boot check failed: {e}"))
+        .is_ok();
+    if normal {
+        println!("xtask: normal boot check passed");
+    }
+    let services = services_boot_check(root)
+        .inspect_err(|e| eprintln!("xtask: services boot failed: {e}"))
+        .is_ok();
+    if services {
+        println!("xtask: services boot passed");
+    }
+    Ok(if normal && services {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// The test that needs system integrity protection off, run in a boot of its own (ruling R5).

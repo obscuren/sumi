@@ -7,7 +7,9 @@
 //! - [`stop`] kills a child's job and waits for it to end; [`after_exit`] cleans up after an
 //!   instance (its job must hold nothing within 1 s, else the `still holds` line).
 //! - [`Children`] is the loop helper: one supervisor's children on the caller's port, one
-//!   timer set to [`Supervisor::next_deadline`], and the [`Action`]s applied in order.
+//!   timer set to [`Supervisor::next_deadline`], and the [`Action`]s applied in order. Its
+//!   [`Hooks`] let a supervisor do more around each instance (`fudebako` builds a driver's
+//!   device objects before it starts and closes what it kept after it ends).
 //!
 //! Every request to the namespace service or to `/boot` waits at most [`REQUEST_NS`]: a
 //! supervisor must not hang on a service gone wrong. A step that fails is a [`StartError`],
@@ -83,6 +85,8 @@ impl Ctx<'_> {
 /// A running instance of a child.
 #[derive(Debug)]
 pub struct Running {
+    /// Its pid.
+    pub pid: u64,
     /// Its job (fresh for each instance).
     pub job: Handle,
     /// Its process, with `WAIT | MANAGE` only.
@@ -252,8 +256,8 @@ pub fn start_child(
     }
     let spawned = spawn(job, elf, &boot.handles, &boot.names, &node.name, None);
     close(&[elf]);
-    let process = match spawned {
-        Ok((_, process)) => process,
+    let (pid, process) = match spawned {
+        Ok(spawned) => spawned,
         // On an error every handle stays with us.
         Err(e) => {
             close(&boot.handles);
@@ -267,7 +271,12 @@ pub fn start_child(
     close(&[process]);
     let watched = kept.and_then(|p| wait_async(p, SIG_EXITED, ctx.port, key).map(|()| p));
     match watched {
-        Ok(process) => Ok(Running { job, process, key }),
+        Ok(process) => Ok(Running {
+            pid,
+            job,
+            process,
+            key,
+        }),
         Err(e) => {
             if let Ok(p) = kept {
                 close(&[p]);
@@ -406,14 +415,16 @@ pub const BUNCHIN: &str = "/boot/bin/bunchin";
 /// binds the new connection's client end at `path` through `scope`.
 fn publish_node(outgoing: Handle, scope: Handle, name: &str, path: &str) -> Result<(), Status> {
     let (client, server) = channel_create().map_err(from_error)?;
-    let mut buf = alloc::vec![0u8; sumi_proto::HEADER_LEN + 7 + name.len()];
-    let sent = dir::Open {
+    let open = dir::Open {
         flags: dir::NODE,
         path: name,
         on_behalf_of: None,
-    }
-    .encode(&mut buf)
-    .and_then(|n| channel_write(outgoing, &buf[..n], &[server]).map_err(from_error));
+    };
+    // Sized by the encoder (Task 11 minor 6): `sumi-proto` pins `encoded_len` to `encode`.
+    let mut buf = alloc::vec![0u8; open.encoded_len()];
+    let sent = open
+        .encode(&mut buf)
+        .and_then(|n| channel_write(outgoing, &buf[..n], &[server]).map_err(from_error));
     if let Err(status) = sent {
         close(&[client, server]);
         return Err(status);
@@ -457,8 +468,8 @@ pub fn after_exit(ctx: &Ctx, name: &str, running: Running) -> ProcessStatus {
     status
 }
 
-/// Sleeps for `ns` on a timer of its own.
-fn sleep(ns: u64) {
+/// Sleeps for `ns` on a timer of its own (at most a second more if the timer misbehaves).
+pub fn sleep(ns: u64) {
     if let Ok(t) = timer_create() {
         if timer_set(t, deadline_after(ns)).is_ok() {
             let _ = wait_one(t, SIG_SIGNALED, deadline_after(ns + STOP_NS));
@@ -466,6 +477,34 @@ fn sleep(ns: u64) {
         close(&[t]);
     }
 }
+
+/// What a supervisor does around each instance of a child, besides spec §12.2's steps
+/// ([`Children::start_with`], [`Children::packet_with`]). `i` is the child's index, `node`
+/// its configuration.
+pub trait Hooks {
+    /// Before child `i` starts: more bootstrap handles for it (`fudebako`'s `device`), given
+    /// to [`start_child`] as `extra`. An error is a failed start (the policy's crash).
+    fn before_start(
+        &mut self,
+        _ctx: &Ctx,
+        _i: usize,
+        _node: &Node,
+    ) -> Result<Vec<(&'static str, Handle)>, StartError> {
+        Ok(Vec::new())
+    }
+
+    /// Child `i`'s new instance runs.
+    fn started(&mut self, _ctx: &Ctx, _i: usize, _node: &Node) {}
+
+    /// Child `i`'s instance has ended and been cleaned up ([`after_exit`]), or its start
+    /// failed after [`Hooks::before_start`] succeeded.
+    fn ended(&mut self, _ctx: &Ctx, _i: usize, _node: &Node) {}
+}
+
+/// No hooks: what `mizu` and `bunchin` use.
+pub struct NoHooks;
+
+impl Hooks for NoHooks {}
 
 /// What the caller of [`Children`] does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -518,29 +557,85 @@ impl Children {
 
     /// Starts every child, in order.
     pub fn start(&mut self, ctx: &Ctx) -> Outcome {
+        self.start_with(ctx, &mut NoHooks)
+    }
+
+    /// [`Children::start`] with `hooks`.
+    pub fn start_with(&mut self, ctx: &Ctx, hooks: &mut impl Hooks) -> Outcome {
         let actions = self.supervisor.start(clock_get());
-        self.apply(ctx, actions)
+        self.apply(ctx, actions, hooks)
     }
 
     /// Handles one of its packets ([`Children::owns`]): a child's exit, or the timer.
     pub fn packet(&mut self, ctx: &Ctx, packet: &Packet) -> Outcome {
+        self.packet_with(ctx, packet, &mut NoHooks)
+    }
+
+    /// [`Children::packet`] with `hooks`.
+    pub fn packet_with(&mut self, ctx: &Ctx, packet: &Packet, hooks: &mut impl Hooks) -> Outcome {
         let actions = if packet.key == self.key_base {
             self.timer_watched = false;
             self.supervisor.tick(clock_get())
         } else {
             let i = (packet.key - self.key_base - 1) as usize;
             match self.running.get_mut(i).and_then(Option::take) {
-                Some(running) => self.exited(ctx, i, running),
+                Some(running) => self.exited(ctx, i, running, hooks),
                 None => Vec::new(),
             }
         };
-        self.apply(ctx, actions)
+        self.apply(ctx, actions, hooks)
+    }
+
+    /// How many children it has.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether it has none.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Child `i`'s configuration (`None` for an index out of range).
+    pub fn node(&self, i: usize) -> Option<&Node> {
+        self.nodes.get(i)
+    }
+
+    /// Child `i`'s state (`Stopped` for an index out of range).
+    pub fn state(&self, i: usize) -> ChildState {
+        self.supervisor.state(i)
+    }
+
+    /// Child `i`'s restarts within its window ([`Supervisor::restarts`]).
+    pub fn restarts(&self, i: usize) -> u32 {
+        self.supervisor.restarts(i)
+    }
+
+    /// The pid of child `i`'s running instance.
+    pub fn pid(&self, i: usize) -> Option<u64> {
+        self.running.get(i)?.as_ref().map(|r| r.pid)
+    }
+
+    /// Kills child `i`'s running instance's job (`fudebako`'s `Restart`): its exit comes as
+    /// any other, and its policy decides what follows. `false` if none runs.
+    pub fn kill(&mut self, i: usize) -> bool {
+        match self.running.get(i) {
+            Some(Some(running)) => job_kill(running.job).is_ok(),
+            _ => false,
+        }
     }
 
     /// Child `i`'s instance ended: cleans up, logs, and asks the policy.
-    fn exited(&mut self, ctx: &Ctx, i: usize, running: Running) -> Vec<Action> {
+    fn exited(
+        &mut self,
+        ctx: &Ctx,
+        i: usize,
+        running: Running,
+        hooks: &mut impl Hooks,
+    ) -> Vec<Action> {
         let name = &self.nodes[i].name;
         let status = after_exit(ctx, name, running);
+        hooks.ended(ctx, i, &self.nodes[i]);
         let how = ended(&status);
         // The backoff counts from here: after the instance ended and its job was cleaned up.
         let now = clock_get();
@@ -576,7 +671,7 @@ impl Children {
     }
 
     /// Applies `actions` in order, and those their failures cause.
-    fn apply(&mut self, ctx: &Ctx, actions: Vec<Action>) -> Outcome {
+    fn apply(&mut self, ctx: &Ctx, actions: Vec<Action>, hooks: &mut impl Hooks) -> Outcome {
         let mut queue: alloc::collections::VecDeque<Action> = actions.into();
         // Each round either ends, or a start failed and the policy answered: a failed start
         // counts as a restart, so the cap ends the chain.
@@ -584,8 +679,19 @@ impl Children {
             match action {
                 Action::Start(i) => {
                     let key = self.key_base + 1 + i as u64;
-                    match start_child(ctx, &self.nodes[i], key, &[]) {
-                        Ok(running) => self.running[i] = Some(running),
+                    let node = &self.nodes[i];
+                    let started = hooks.before_start(ctx, i, node).and_then(|extra| {
+                        let started = start_child(ctx, node, key, &extra);
+                        if started.is_err() {
+                            hooks.ended(ctx, i, node);
+                        }
+                        started
+                    });
+                    match started {
+                        Ok(running) => {
+                            self.running[i] = Some(running);
+                            hooks.started(ctx, i, &self.nodes[i]);
+                        }
                         Err(e) => {
                             ctx.log(format_args!("cannot start {}: {e}", self.nodes[i].name));
                             let now = clock_get();
@@ -599,6 +705,7 @@ impl Children {
                     if let Some(running) = self.running[i].take() {
                         stop(&running);
                         let status = after_exit(ctx, &self.nodes[i].name, running);
+                        hooks.ended(ctx, i, &self.nodes[i]);
                         ctx.log(format_args!(
                             "stopped {} ({})",
                             self.nodes[i].name,

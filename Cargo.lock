@@ -82,6 +82,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fudebako"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-config",
+ "sumi-proto",
+ "sumi-rt",
+ "sumi-supervise",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -90,6 +101,15 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash",
+]
+
+[[package]]
+name = "i8042"
+version = "0.1.0"
+dependencies = [
+ "sumi-proto",
+ "sumi-ps2",
+ "sumi-rt",
 ]
 
 [[package]]

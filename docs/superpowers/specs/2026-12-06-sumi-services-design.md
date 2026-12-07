@@ -495,7 +495,7 @@ restart = never
 ### 13.3 The input protocol [proposal]
 - A connection to `/dev/kbd0` or `/dev/mouse0` receives **`Events`** messages (events, `txid` 0), each carrying 1–64 events of 16 bytes: `time_ns: u64`, `kind: u16`, `code: u16`, `value: i32`.
   - `KEY` (1): `code` is the USB HID usage (page 7); `value` 1 down, 0 up, 2 autorepeat (a make code for a key already down).
-  - `REL` (2): `code` 0 x, 1 y (down is positive), 2 wheel; `value` the delta.
+  - `REL` (2): `code` 0 x, 1 y (down is positive), 2 wheel (positive: rolled toward the user, which scrolls down, like y; the device's own sign); `value` the delta.
   - `BUTTON` (3): `code` 1 left, 2 right, 3 middle; `value` 1 down, 0 up.
 - **One reader at a time** [proposal]: a second open while a connection is live gets `OnOpen { BUSY }`. Keystrokes include passwords; only one process (phase 7's console) should read them. When the reader's channel closes, the next open succeeds.
 - If the reader's queue is full the driver drops events and logs once per burst; keys are never queued without bound.

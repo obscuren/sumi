@@ -227,8 +227,7 @@ pub enum Step<'a> {
     /// before or after the steps around it. The script is done when every step is met.
     Seen { tag: &'a str, text: &'a str },
     /// Send this command to the QEMU monitor (HMP) once the steps before it are met; the
-    /// run needs a monitor socket.
-    #[allow(dead_code, reason = "Task 12's input boot drives the monitor")]
+    /// run needs a monitor socket. Consecutive commands go [`MONITOR_GAP`] apart.
     Monitor(&'a str),
 }
 
@@ -240,6 +239,10 @@ pub struct Monitor {
 /// How long [`Monitor::connect`] waits for QEMU to open its socket, and a command for its
 /// answer.
 const MONITOR_WAIT: Duration = Duration::from_secs(10);
+
+/// The pause after each `Step::Monitor` command, so that input events (a `sendkey` holds its
+/// keys for 100 ms) do not overlap.
+pub const MONITOR_GAP: Duration = Duration::from_millis(200);
 
 /// The monitor's prompt, after its greeting and after each command's answer.
 const MONITOR_PROMPT: &str = "(qemu) ";
@@ -543,8 +546,15 @@ pub fn run_until(
             };
             match sent {
                 Ok(answer) => {
+                    // The monitor echoes the command as it is typed (redrawn per keystroke):
+                    // its answer is what follows the last echo.
+                    let answer = answer
+                        .rsplit_once(command)
+                        .map_or(answer.as_str(), |(_, a)| a);
                     println!("xtask: monitor {command:?}: {}", answer.trim());
                     script.sent();
+                    // Serial lines queue up meanwhile; none is lost.
+                    std::thread::sleep(MONITOR_GAP);
                     continue;
                 }
                 Err(e) => break Err(e),

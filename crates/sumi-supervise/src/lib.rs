@@ -19,6 +19,9 @@
 //!   caller then exits with [`EXIT_ESCALATE`], and nothing more happens. Otherwise (the root,
 //!   the device manager) it answers [`Action::GiveUp`] and the other children carry on.
 //!
+//! - **`Busy`:** [`BusyRetry`] paces the device manager's retries of a create call whose
+//!   resource the previous driver instance still holds (50 ms, doubling, for up to 2 s).
+//!
 //! Every input is accepted: an out-of-range index or the end of a child that is not running
 //! does nothing, and time arithmetic saturates.
 #![no_std]
@@ -35,6 +38,39 @@ pub const EXIT_ESCALATE: i64 = 3;
 
 const NS_PER_MS: u64 = 1_000_000;
 const NS_PER_S: u64 = 1_000_000_000;
+
+/// How a device manager retries a create call that says `Busy` (spec §13.1): the previous
+/// driver instance's objects may still be closing. The first retry waits 50 ms, each next one
+/// twice as long, and the last is cut so that retrying ends 2 s after the first try.
+#[derive(Clone, Copy, Debug)]
+pub struct BusyRetry {
+    end: u64,
+    wait: u64,
+}
+
+impl BusyRetry {
+    /// The first wait.
+    pub const FIRST_NS: u64 = 50 * NS_PER_MS;
+    /// How long retrying may last, from the first try.
+    pub const FOR_NS: u64 = 2 * NS_PER_S;
+
+    /// Retries of a create first tried at `now`.
+    pub const fn new(now: u64) -> BusyRetry {
+        BusyRetry {
+            end: now.saturating_add(Self::FOR_NS),
+            wait: Self::FIRST_NS,
+        }
+    }
+
+    /// The create said `Busy` again at `now`: how long to wait before the next try, or
+    /// `None` once the 2 s are over.
+    pub fn next(&mut self, now: u64) -> Option<u64> {
+        let left = self.end.checked_sub(now).filter(|&l| l > 0)?;
+        let wait = self.wait.min(left);
+        self.wait = self.wait.saturating_mul(2);
+        Some(wait)
+    }
+}
 
 /// When a child is restarted and when its supervisor gives up on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

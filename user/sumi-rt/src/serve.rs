@@ -177,6 +177,15 @@ impl Server {
         self.conns.len()
     }
 
+    /// Writes an event (a whole message, no handles) on the accepted connection `conn`
+    /// (`PeerClosed` if there is none). Unlike a reply, a failure sheds nothing: the caller
+    /// decides (an input driver drops events its reader cannot take, spec §13.3). A connection
+    /// whose client is gone ends when its `PEER_CLOSED` is read, as always.
+    pub fn send_event(&self, conn: u64, bytes: &[u8]) -> Result<(), Error> {
+        let c = self.conns.get(&conn).ok_or(Error::PeerClosed)?;
+        channel_write(c.end, bytes, &[])
+    }
+
     /// Serves until the port fails: waits on it and dispatches every packet (packets of
     /// other keys are dropped). A port that fails once (its handle is bad, or the process is
     /// out of memory) would fail every time, so this returns its error instead of spinning;

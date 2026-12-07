@@ -1,0 +1,21 @@
+[package]
+name = "fudebako"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The device manager (spec §13.1): holds the hardware authority, builds each driver its
+# device's objects, and supervises the drivers.
+
+[[bin]]
+name = "fudebako"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-config = { path = "../../crates/sumi-config" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../sumi-rt" }
+sumi-supervise = { path = "../../crates/sumi-supervise" }

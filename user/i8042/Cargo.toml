@@ -1,0 +1,18 @@
+[package]
+name = "i8042"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The PS/2 keyboard and mouse driver (spec §13.4).
+
+[[bin]]
+name = "i8042"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-ps2 = { path = "../../crates/sumi-ps2" }
+sumi-rt = { path = "../sumi-rt" }
