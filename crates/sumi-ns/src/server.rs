@@ -4,7 +4,7 @@
 //! makes no system call itself, except a deposit's, through [`Deposits`].
 //!
 //! - **Connections** are keyed by [`ConnId`]s the state hands out. Each is `{ view, node,
-//!   scope, client pid }`: a view root or a directory below one, and a bind scope only on the
+//!   scope, client app }`: a view root or a directory below one, and a bind scope only on the
 //!   admin connection and those made by `BindScope`.
 //! - **Trust:** every message is decoded by `sumi-proto` and every path checked by the tree;
 //!   any decode error is `BAD_MESSAGE`, a wrong handle count included. An `Open` is answered
@@ -12,8 +12,10 @@
 //!   everything else gets a status reply on its connection. Every handle a message carries
 //!   ends in exactly one effect that disposes of it.
 //! - **Who:** a message's client is its stamp, except that an `Open` stamped with `ma`'s own
-//!   pid (forwarded to itself through a mount) is its `on_behalf_of`'s.
-//! - **Caps** (spec §11.5): per client pid, [`CONNECTIONS_PER_PID`] directory connections
+//!   pid (forwarded to itself through a mount) is its `on_behalf_of`'s. What the client makes
+//!   `ma` keep counts for the client's app (hardening spec §4.6), so a program's processes and
+//!   sub-jobs share one allowance; `ma` recognises its own forwarded opens by pid.
+//! - **Caps** (spec §11.5): per client app, [`CONNECTIONS_PER_APP`] directory connections
 //!   (`Open`, `BindScope`) and as many derived views. Beyond them, `NoMemory`.
 //! - **Handles** (review fix rounds 1 and 2): every handle `ma` keeps for someone is paid
 //!   from a pool, so that the handles it keeps never fill its table
@@ -21,8 +23,8 @@
 //!   slots the kernel retires when their generation runs out can still fill it (spec §11.5
 //!   as built; the follow-ups' first kernel item). A request on the admin connection is paid from [`ADMIN_HANDLES`], init's
 //!   own; one on another connection with a bind scope from [`SCOPE_HANDLES`], at most
-//!   [`SCOPE_HANDLES_PER_PID`] per pid; any other from [`CLIENT_HANDLES`], at most
-//!   [`CLIENT_HANDLES_PER_PID`] per pid. A derived view costs its connection and its adds
+//!   [`SCOPE_HANDLES_PER_APP`] per app; any other from [`CLIENT_HANDLES`], at most
+//!   [`CLIENT_HANDLES_PER_APP`] per app. A derived view costs its connection and its adds
 //!   (`1 + adds`), a bind its mount (a rebind in place trades one for another). Only the
 //!   admin connection and the `/boot` mount cost nothing. Beyond a pool, `NoMemory`.
 //! - **Views** live while any of their connections does; a derived view holds a deposit from
@@ -47,9 +49,9 @@ use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{BAD_MESSAGE, OK, Status, UNSUPPORTED, from_error, kind, path};
 
 use crate::{
-    ADMIN_HANDLES, ADMIN_NODE_BYTES, Account, Budget, CLIENT_HANDLES, CLIENT_HANDLES_PER_PID,
-    CLIENT_NODE_BYTES, CLIENT_NODE_BYTES_PER_PID, CONNECTIONS_PER_PID, ConnId, MountId, Namespace,
-    NodeId, PerPid, Resolved, SCOPE_HANDLES, SCOPE_HANDLES_PER_PID, SCOPE_NODE_BYTES, ViewId,
+    ADMIN_HANDLES, ADMIN_NODE_BYTES, Account, Budget, CLIENT_HANDLES, CLIENT_HANDLES_PER_APP,
+    CLIENT_NODE_BYTES, CLIENT_NODE_BYTES_PER_APP, CONNECTIONS_PER_APP, ConnId, MountId, Namespace,
+    NodeId, PerApp, Resolved, SCOPE_HANDLES, SCOPE_HANDLES_PER_APP, SCOPE_NODE_BYTES, ViewId,
     within,
 };
 
@@ -122,45 +124,45 @@ enum Pool {
     Own,
     /// Init's, for what it asks for on the admin connection: [`ADMIN_HANDLES`].
     Admin,
-    /// The other scope holders': [`SCOPE_HANDLES`], [`SCOPE_HANDLES_PER_PID`] per pid.
+    /// The other scope holders': [`SCOPE_HANDLES`], [`SCOPE_HANDLES_PER_APP`] per app.
     Scope,
-    /// Clients': [`CLIENT_HANDLES`], [`CLIENT_HANDLES_PER_PID`] per pid.
+    /// Clients': [`CLIENT_HANDLES`], [`CLIENT_HANDLES_PER_APP`] per app.
     Client,
 }
 
 impl Payer {
     /// What the nodes and views its requests make may take: its pool's account and limit,
-    /// and, for a client, at most [`CLIENT_NODE_BYTES_PER_PID`] of it for its pid.
+    /// and, for a client, at most [`CLIENT_NODE_BYTES_PER_APP`] of it for its app.
     fn budget(self) -> Budget {
-        let (account, limit, per_pid) = match self.pool {
+        let (account, limit, per_app) = match self.pool {
             Pool::Own => return Budget::unlimited(Account::OWN),
             Pool::Admin => (Account::ADMIN, ADMIN_NODE_BYTES, ADMIN_NODE_BYTES),
             Pool::Scope => (Account::SCOPE, SCOPE_NODE_BYTES, SCOPE_NODE_BYTES),
             Pool::Client => (
                 Account::CLIENT,
                 CLIENT_NODE_BYTES,
-                CLIENT_NODE_BYTES_PER_PID,
+                CLIENT_NODE_BYTES_PER_APP,
             ),
         };
         Budget {
             account,
-            pid: self.pid,
+            app: self.app,
             limit,
-            per_pid,
+            per_app,
         }
     }
 }
 
-/// Who pays for something `ma` keeps: a pool, and the pid it counts for.
+/// Who pays for something `ma` keeps: a pool, and the app it counts for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Payer {
     pool: Pool,
-    pid: u64,
+    app: u64,
 }
 
 const OWN: Payer = Payer {
     pool: Pool::Own,
-    pid: 0,
+    app: 0,
 };
 
 #[derive(Clone)]
@@ -171,7 +173,7 @@ struct Conn {
     scope: Option<String>,
     /// Who pays for its handle.
     payer: Payer,
-    /// Whether it counts against its pid's directory connections (`Open`, `BindScope`; a
+    /// Whether it counts against its app's directory connections (`Open`, `BindScope`; a
     /// derive's connection counts as its view instead).
     dir: bool,
 }
@@ -181,7 +183,7 @@ struct ViewInfo {
     /// Its live connections.
     conns: usize,
     deposit: DepositId,
-    /// Who pays for it (counted against its pid's views).
+    /// Who pays for it (counted against its app's views).
     payer: Payer,
 }
 
@@ -240,14 +242,14 @@ pub struct State {
     views: BTreeMap<ViewId, ViewInfo>,
     /// Who pays for each mount `ma` holds (all but `/boot`).
     mounts: BTreeMap<MountId, Payer>,
-    /// Directory connections per pid.
-    dirs: PerPid,
-    /// Derived views per pid.
-    derived: PerPid,
-    /// Client handles per pid.
-    held: PerPid,
-    /// Scope-pool handles per pid.
-    scope_held: PerPid,
+    /// Directory connections per app.
+    dirs: PerApp,
+    /// Derived views per app.
+    derived: PerApp,
+    /// Client handles per app.
+    held: PerApp,
+    /// Scope-pool handles per app.
+    scope_held: PerApp,
     /// The handle counts (the byte counts are the tree's).
     usage: Usage,
     next_conn: u64,
@@ -303,10 +305,10 @@ impl State {
             conns: BTreeMap::new(),
             views: BTreeMap::new(),
             mounts: BTreeMap::new(),
-            dirs: PerPid::new(CONNECTIONS_PER_PID),
-            derived: PerPid::new(CONNECTIONS_PER_PID),
-            held: PerPid::new(CLIENT_HANDLES_PER_PID),
-            scope_held: PerPid::new(SCOPE_HANDLES_PER_PID),
+            dirs: PerApp::new(CONNECTIONS_PER_APP),
+            derived: PerApp::new(CONNECTIONS_PER_APP),
+            held: PerApp::new(CLIENT_HANDLES_PER_APP),
+            scope_held: PerApp::new(SCOPE_HANDLES_PER_APP),
             usage: Usage::default(),
             next_conn: 1,
             next_mount: 1,
@@ -367,7 +369,7 @@ impl State {
         };
         Payer {
             pool,
-            pid: client.pid,
+            app: client.app,
         }
     }
 
@@ -384,7 +386,7 @@ impl State {
             }
             Pool::Scope => {
                 if self.usage.scope_handles + n > SCOPE_HANDLES
-                    || !self.scope_held.try_add_n(payer.pid, n)
+                    || !self.scope_held.try_add_n(payer.app, n)
                 {
                     return false;
                 }
@@ -393,7 +395,7 @@ impl State {
             }
             Pool::Client => {
                 if self.usage.client_handles + n > CLIENT_HANDLES
-                    || !self.held.try_add_n(payer.pid, n)
+                    || !self.held.try_add_n(payer.app, n)
                 {
                     return false;
                 }
@@ -409,11 +411,11 @@ impl State {
             Pool::Own => return,
             Pool::Admin => &mut self.usage.admin_handles,
             Pool::Scope => {
-                self.scope_held.remove_n(payer.pid, n);
+                self.scope_held.remove_n(payer.app, n);
                 &mut self.usage.scope_handles
             }
             Pool::Client => {
-                self.held.remove_n(payer.pid, n);
+                self.held.remove_n(payer.app, n);
                 &mut self.usage.client_handles
             }
         };
@@ -551,13 +553,13 @@ impl State {
     }
 
     /// Room for one more directory connection (`Open`, `BindScope`) paid by `payer`: within
-    /// its pid's directory connections and its pool (counted in both if so).
+    /// its app's directory connections and its pool (counted in both if so).
     fn admit_dir(&mut self, payer: Payer) -> bool {
-        if !self.dirs.try_add(payer.pid) {
+        if !self.dirs.try_add(payer.app) {
             return false;
         }
         if !self.take(payer, 1) {
-            self.dirs.remove(payer.pid);
+            self.dirs.remove(payer.app);
             return false;
         }
         true
@@ -710,17 +712,17 @@ impl State {
         let payer = self.payer(c, stamp, stamp);
         // The view's connection and its adds.
         let kept = 1 + adds.len();
-        if !self.derived.try_add(payer.pid) {
+        if !self.derived.try_add(payer.app) {
             out.close(handles);
             return out.status(conn, header, no_memory());
         }
         if !self.take(payer, kept) {
-            self.derived.remove(payer.pid);
+            self.derived.remove(payer.app);
             out.close(handles);
             return out.status(conn, header, no_memory());
         }
         let refuse = |st: &mut State, out: &mut Out, status| {
-            st.derived.remove(payer.pid);
+            st.derived.remove(payer.app);
             st.give_back(payer, kept);
             out.status(conn, header, status);
         };
@@ -928,7 +930,7 @@ impl State {
         };
         self.give_back(c.payer, 1);
         if c.dir {
-            self.dirs.remove(c.payer.pid);
+            self.dirs.remove(c.payer.app);
         }
         if c.scope.is_some() {
             for mount in self.ns.owner_closed(conn) {
@@ -940,7 +942,7 @@ impl State {
             if info.conns == 0 {
                 let (deposit, payer) = (info.deposit, info.payer);
                 self.views.remove(&c.view);
-                self.derived.remove(payer.pid);
+                self.derived.remove(payer.app);
                 for mount in self.ns.release_view(c.view) {
                     out.push(self.unmount(mount));
                 }

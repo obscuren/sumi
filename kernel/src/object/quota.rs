@@ -118,7 +118,7 @@ mod tests {
     const SECOND: u64 = 1_000_000_000;
 
     fn child(parent: &Arc<Job>, limits: JobLimits) -> Arc<Job> {
-        Job::new_child(parent, limits).expect("room for a job")
+        Job::new_child(parent, limits, false).expect("room for a job")
     }
 
     /// The next step the client names on `hook`; `None` once it has ended without asking.
@@ -210,7 +210,7 @@ mod tests {
                     );
                 }
             }
-            let mut go = Message::new(&hook, Identity::ROOT.stamp(0), 2, 0).expect("room");
+            let mut go = Message::new(&hook, Identity::ROOT.stamp(0, 0), 2, 0).expect("room");
             go.bytes_mut().copy_from_slice(b"go");
             hook.write(go, &mut table, &[])
                 .expect("the client is there");

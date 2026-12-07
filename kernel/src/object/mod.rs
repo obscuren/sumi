@@ -61,9 +61,12 @@ pub enum Object {
 /// The rights of the debug-log handle the kernel gives the programs it starts.
 pub const DEBUG_LOG_RIGHTS: u32 = rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
 
-/// The rights of a job handle the kernel hands out (init's `root_job`, `job_create`): never
-/// `INSPECT`.
+/// The rights of a job handle `job_create` hands out through a parent handle without `APP`:
+/// never `INSPECT`.
 pub const JOB_RIGHTS: u32 = sumi_abi::JOB_RIGHTS;
+/// The rights of init's `root_job`, and of a job handle `job_create` hands out through a parent
+/// handle with `APP`: [`JOB_RIGHTS`] and `APP` (hardening spec §4.6).
+pub const APP_JOB_RIGHTS: u32 = sumi_abi::APP_JOB_RIGHTS;
 
 /// The handles of the programs the kernel tests start directly, without a bootstrap channel
 /// (`HandleTable::with_initial`): a debug-log handle as `Handle(1)`.

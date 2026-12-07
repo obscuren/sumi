@@ -29,14 +29,14 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub use sumi_abi::{
-    DEBUG_PROCESS_RIGHTS, DMA_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle, IOPORT_RIGHTS,
-    IRQ_ISA, IRQ_MSI, IRQ_RIGHTS, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, MAP_EXEC, MAP_WRITE,
-    MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo, OBSERVERS_PER_OBJECT, OPENED_PROCESS_RIGHTS,
-    PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS, PORT_USER_PACKETS_MAX, PRIORITY_DEFAULT, PRIORITY_MAX,
-    PRIORITY_MIN, PROCESS_RIGHTS, Packet, ProcessStatus, QUOTA_RIGHTS, SIG_EXITED, SIG_PEER_CLOSED,
-    SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING,
-    SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS, TIMER_RIGHTS, TIMERS_PER_PROCESS, WAIT_FOREVER,
-    rights,
+    APP_JOB_RIGHTS, DEBUG_PROCESS_RIGHTS, DMA_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle,
+    IOPORT_RIGHTS, IRQ_ISA, IRQ_MSI, IRQ_RIGHTS, JOB_NEW_APP, JOB_RIGHTS, JobLimits,
+    KILL_BY_MANAGE, MAP_EXEC, MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo,
+    OBSERVERS_PER_OBJECT, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS,
+    PORT_USER_PACKETS_MAX, PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet,
+    ProcessStatus, QUOTA_RIGHTS, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
+    SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp,
+    THREAD_RIGHTS, TIMER_RIGHTS, TIMERS_PER_PROCESS, WAIT_FOREVER, rights,
 };
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
@@ -760,15 +760,21 @@ fn handle(result: i64) -> Result<Handle, Error> {
     Ok(Handle(h))
 }
 
-/// Creates a job below `parent` with `limits`; returns its handle (with [`JOB_RIGHTS`]).
-pub fn job_create(parent: Handle, limits: &JobLimits) -> Result<Handle, Error> {
-    handle(job_create_raw(parent, limits as *const JobLimits as u64))
+/// Creates a job below `parent` with `limits`; returns its handle (with [`APP_JOB_RIGHTS`] if
+/// `parent` holds `APP`, else [`JOB_RIGHTS`]). `flags` is 0 (the job is in `parent`'s app) or
+/// [`JOB_NEW_APP`] (it starts a new app; `parent` needs `APP`).
+pub fn job_create(parent: Handle, limits: &JobLimits, flags: u64) -> Result<Handle, Error> {
+    handle(job_create_raw(
+        parent,
+        limits as *const JobLimits as u64,
+        flags,
+    ))
 }
 
-/// The raw `job_create(parent, limits)` system call, with any arguments: returns the handle or
-/// a negative [`Error`] code.
-pub fn job_create_raw(parent: Handle, limits: u64) -> i64 {
-    syscall6(SYS_JOB_CREATE, [parent.0, limits, 0, 0, 0, 0])
+/// The raw `job_create(parent, limits, flags)` system call, with any arguments: returns the
+/// handle or a negative [`Error`] code.
+pub fn job_create_raw(parent: Handle, limits: u64, flags: u64) -> i64 {
+    syscall6(SYS_JOB_CREATE, [parent.0, limits, flags, 0, 0, 0])
 }
 
 /// Fills the start of `pids` with the pids of the live processes in the job `h` and the jobs

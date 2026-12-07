@@ -1,5 +1,14 @@
 //! Jobs: the tree every process belongs to, with resource limits and accounting.
 //!
+//! # Apps
+//!
+//! Every job has an id ([`Job::id`]: from a counter, the root's 1, never reused in a boot) and
+//! belongs to an **app** ([`Job::app`], hardening spec §4.6): a job made as a new app (and the
+//! root) is its own, any other is in its parent's. The kernel stamps the app on every message a
+//! process sends, and services count allowances per app, so starting processes or sub-jobs
+//! inside one gets a program no fresh ones. Who may start an app (`rights::APP` on the parent's
+//! handle) is `job_create`'s check.
+//!
 //! # Accounting
 //!
 //! Whatever the kernel allocates on behalf of a process is charged *before* it is allocated,
@@ -158,6 +167,11 @@ const BATCH: usize = 8;
 /// A node of the job tree.
 pub struct Job {
     parent: Option<Arc<Job>>,
+    /// This job's id: from [`NEXT_ID`], the root's 1, never reused in a boot.
+    id: u64,
+    /// The app this job belongs to (hardening spec §4.6): its own id if it started one (the
+    /// root, or a job made with `new_app`), else its parent's app. Fixed for its life.
+    app: u64,
     /// Levels below the root (which is 0); at most [`JOB_DEPTH_MAX`].
     depth: usize,
     /// The caps, indexed by `ChargeKind as usize`; `u64::MAX` is no cap beyond the parent's.
@@ -186,6 +200,8 @@ pub struct Job {
 impl fmt::Debug for Job {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("Job")
+            .field("id", &self.id())
+            .field("app", &self.app())
             .field("usage", &self.usage())
             .finish_non_exhaustive()
     }
@@ -200,13 +216,32 @@ struct Lists {
 
 static ROOT: spin::Once<Arc<Job>> = spin::Once::new();
 
+/// The next job id. Only ever goes up (64 bits never wrap in a boot), so no id is reused; the
+/// root, made first, takes 1. `Relaxed`: only uniqueness matters, which the atomic add alone
+/// gives; nothing else is ordered by it.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Serialises every walk of the claims (see "Accounting" in the module docs). A leaf: nothing
 /// is taken, allocated or dropped under it.
 static ACCOUNTS: IrqSpinLock<()> = IrqSpinLock::new(());
 
 impl Job {
-    fn new(parent: Option<Arc<Job>>, limits: JobLimits, cost: Option<Charge>) -> Job {
+    /// A job below `parent` (none: the root), with a fresh id; it starts a new app if
+    /// `new_app` or it is the root, else it is in `parent`'s.
+    fn new(
+        parent: Option<Arc<Job>>,
+        limits: JobLimits,
+        cost: Option<Charge>,
+        new_app: bool,
+    ) -> Job {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let app = match &parent {
+            Some(p) if !new_app => p.app,
+            _ => id,
+        };
         Job {
+            id,
+            app,
             depth: parent.as_ref().map_or(0, |p| p.depth + 1),
             parent,
             limits: [
@@ -242,7 +277,7 @@ impl Job {
             reserve_kernel_bytes: 0,
             reserve_frames: 0,
         };
-        ROOT.call_once(|| Arc::new(Job::new(None, limits, None)))
+        ROOT.call_once(|| Arc::new(Job::new(None, limits, None, true)))
     }
 
     /// The root job.
@@ -257,7 +292,14 @@ impl Job {
     /// or if a reserve is above the new job's own cap for its kind; `NoMemory` if the cost or
     /// a reserve does not fit, or if `parent` is [`JOB_DEPTH_MAX`] levels below the root
     /// already.
-    pub fn new_child(parent: &Arc<Job>, limits: JobLimits) -> Result<Arc<Job>, Error> {
+    ///
+    /// With `new_app` the job starts a new app ([`Job::app`] is its own id), else it is in
+    /// `parent`'s. Whether the caller may start one (`rights::APP`) is the system call's check.
+    pub fn new_child(
+        parent: &Arc<Job>,
+        limits: JobLimits,
+        new_app: bool,
+    ) -> Result<Arc<Job>, Error> {
         if parent.is_killed() {
             return Err(Error::Invalid);
         }
@@ -283,7 +325,7 @@ impl Job {
                 return Err(e);
             }
         }
-        let child = Arc::new(Job::new(Some(parent.clone()), limits, Some(cost)));
+        let child = Arc::new(Job::new(Some(parent.clone()), limits, Some(cost), new_app));
         parent
             .lists
             .lock()
@@ -298,6 +340,17 @@ impl Job {
             return Err(Error::Invalid);
         }
         Ok(child)
+    }
+
+    /// This job's id, unique for the boot (the root's is 1).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The id of the app this job belongs to: of the job that started it (see [`Job::new`]).
+    /// The kernel stamps it on every message a process in this job sends.
+    pub fn app(&self) -> u64 {
+        self.app
     }
 
     /// Whether this is the root job.
@@ -793,7 +846,7 @@ mod tests {
     };
 
     fn child(parent: &Arc<Job>, limits: JobLimits) -> Arc<Job> {
-        Job::new_child(parent, limits).expect("room for a job")
+        Job::new_child(parent, limits, false).expect("room for a job")
     }
 
     fn spawn_exit_zero(job: &Arc<Job>) -> Result<(u64, Arc<Process>), SpawnError> {
@@ -1004,9 +1057,12 @@ mod tests {
             spawn_in(&below, TEST_EXIT_ZERO_ELF).err(),
             Some(SpawnError::Invalid)
         );
-        assert_eq!(Job::new_child(&job, UNLIMITED).err(), Some(Error::Invalid));
         assert_eq!(
-            Job::new_child(&below, UNLIMITED).err(),
+            Job::new_child(&job, UNLIMITED, false).err(),
+            Some(Error::Invalid)
+        );
+        assert_eq!(
+            Job::new_child(&below, UNLIMITED, false).err(),
             Some(Error::Invalid)
         );
         assert_eq!((job.usage(), below.usage()), (before, below_before));
@@ -1085,7 +1141,7 @@ mod tests {
         let mut chain = alloc::vec![Job::root()];
         let mut ended = None;
         for _ in 0..JOB_DEPTH_MAX + 5 {
-            match Job::new_child(chain.last().unwrap(), UNLIMITED) {
+            match Job::new_child(chain.last().unwrap(), UNLIMITED, false) {
                 Ok(job) => chain.push(job),
                 Err(e) => {
                     ended = Some(e);
@@ -1184,7 +1240,7 @@ mod tests {
         let used = Job::charge(&p, ChargeKind::Frames, 40).unwrap();
         let before = (p.claimed(), p.usage());
         assert_eq!(
-            Job::new_child(&p, frames(u64::MAX, 20)).err(),
+            Job::new_child(&p, frames(u64::MAX, 20), false).err(),
             Some(Error::NoMemory)
         );
         assert_eq!((p.claimed(), p.usage()), before);
@@ -1195,7 +1251,10 @@ mod tests {
             reserve_kernel_bytes: pool,
             ..UNLIMITED
         };
-        assert_eq!(Job::new_child(&p, kernel).err(), Some(Error::NoMemory));
+        assert_eq!(
+            Job::new_child(&p, kernel, false).err(),
+            Some(Error::NoMemory)
+        );
         assert_eq!((p.claimed(), p.usage()), before);
         let ten = child(&p, frames(u64::MAX, 10));
         assert_eq!(p.claimed().frames, 50);
@@ -1204,7 +1263,7 @@ mod tests {
 
     ktest!(reserve_above_its_cap_is_invalid, {
         assert_eq!(
-            Job::new_child(&Job::root(), frames(10, 11)).err(),
+            Job::new_child(&Job::root(), frames(10, 11), false).err(),
             Some(Error::Invalid)
         );
         let kernel = JobLimits {
@@ -1213,7 +1272,7 @@ mod tests {
             ..UNLIMITED
         };
         assert_eq!(
-            Job::new_child(&Job::root(), kernel).err(),
+            Job::new_child(&Job::root(), kernel, false).err(),
             Some(Error::Invalid)
         );
         // Equal is fine.
@@ -1398,6 +1457,31 @@ mod tests {
         );
         assert_eq!(reserved, 0, "a charge inside a reserve was refused");
         assert_eq!(jobs.each_ref().map(|j| (j.claimed(), j.usage())), before);
+    });
+
+    ktest!(apps_follow_the_flag, {
+        // The root is an app: its own.
+        let root = Job::root();
+        assert_eq!((root.id(), root.app()), (1, 1));
+        // A new app's id is its own job id; a job made without the flag is in its parent's.
+        let a = Job::new_child(&root, UNLIMITED, true).expect("room for a job");
+        assert_eq!(a.app(), a.id());
+        assert_ne!(a.id(), root.id());
+        let b = Job::new_child(&a, UNLIMITED, false).expect("room for a job");
+        assert_eq!(b.app(), a.id());
+        assert_ne!(b.id(), a.id());
+        let c = Job::new_child(&b, UNLIMITED, false).expect("room for a job");
+        assert_eq!(c.app(), a.id());
+        let plain = child(&root, UNLIMITED);
+        assert_eq!(plain.app(), root.id());
+        // Ids only go up, so none repeats, even after its job is gone.
+        let mut last = c.id().max(plain.id());
+        for i in 0..1000 {
+            let j = Job::new_child(&a, UNLIMITED, i % 2 == 0).expect("room for a job");
+            assert!(j.id() > last, "job id {} after {last}", j.id());
+            assert_eq!(j.app(), if i % 2 == 0 { j.id() } else { a.id() });
+            last = j.id();
+        }
     });
 
     ktest!(pids_never_repeat, {

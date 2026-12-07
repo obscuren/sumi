@@ -19,8 +19,11 @@
 //! an unknown view or a stale id is an error or does nothing, never a panic. Loops are bounded
 //! by the path's components (at most 512) or by the nodes that exist.
 //!
-//! [`PerPid`] is the per-client-pid connection counter both `ma` and `sumi-rt`'s serving
-//! helper use (pre-flight ruling F40).
+//! [`PerApp`] is the per-client-app connection counter both `ma` and `sumi-rt`'s serving
+//! helper use (pre-flight ruling F40; hardening spec §4.6): a client's allowances are counted
+//! by the app id the kernel stamps on its messages, so a program that starts several processes
+//! or sub-jobs inside its app still gets one allowance in all. A pid stays where a process is
+//! meant: `ma` recognising its own forwarded opens, `on_behalf_of`, log lines.
 #![no_std]
 
 extern crate alloc;
@@ -40,18 +43,18 @@ use alloc::vec::Vec;
 use sumi_abi::Error;
 use sumi_proto::{Status, dir, from_error, kind, path};
 
-/// The most connections a service accepts from one client pid (spec §10.2); also `ma`'s cap
-/// per pid on directory connections and on derived views (spec §11.5).
-pub const CONNECTIONS_PER_PID: usize = 64;
+/// The most connections a service accepts from one client app (spec §10.2, hardening §4.6);
+/// also `ma`'s cap per app on directory connections and on derived views (spec §11.5).
+pub const CONNECTIONS_PER_APP: usize = 64;
 /// The handles a process's table holds (spec §11.5).
 pub const HANDLE_TABLE: usize = 4096;
 /// The most handles `ma` keeps for clients in all (spec §11.5's 3072 "client connections"):
 /// their directory connections, their derived views' connections, and the add mounts those
 /// views hold.
 pub const CLIENT_HANDLES: usize = 3072;
-/// The most of [`CLIENT_HANDLES`] one client pid may hold (a ruled limit, review fix round 1:
-/// 64 views of 14 adds would be 960, so a handful of pids could fill the pool).
-pub const CLIENT_HANDLES_PER_PID: usize = 512;
+/// The most of [`CLIENT_HANDLES`] one client app may hold (a ruled limit, review fix round 1:
+/// 64 views of 14 adds would be 960, so a handful of apps could fill the pool).
+pub const CLIENT_HANDLES_PER_APP: usize = 512;
 /// The most handles `ma` keeps for what init asks for on its admin connection: the scope
 /// connections it gives out, the mounts it binds, and the connections and views it opens and
 /// derives there. A pool of init's own, so that neither clients nor other scope holders can
@@ -63,9 +66,9 @@ pub const ADMIN_HANDLES: usize = 128;
 /// the mounts they bind, the narrower scopes, connections and views they make there. Clients
 /// filling theirs cannot stop a supervisor from rebinding a restarted service.
 pub const SCOPE_HANDLES: usize = 384;
-/// The most of [`SCOPE_HANDLES`] one scope holder pid may hold: three holders can fill the
+/// The most of [`SCOPE_HANDLES`] one scope holder's app may hold: three holders can fill the
 /// pool, one cannot (a ruled limit, review fix round 2).
-pub const SCOPE_HANDLES_PER_PID: usize = 128;
+pub const SCOPE_HANDLES_PER_APP: usize = 128;
 /// What is left of the table for `ma`'s own handles, which no pool covers: `debug_log`,
 /// `admin`, the port and the first `/boot` mount (4), a message's handles while `ma` handles
 /// it (16), a deposit's quota and memory object (2), and `own_pid`'s channel pair at start
@@ -84,15 +87,37 @@ pub const VIEW_SIZE_MAX: usize = 16 * 4096;
 /// views link it, so deriving from a view and closing it cannot pin bytes the budget no
 /// longer sees.
 pub const CLIENT_NODE_BYTES: usize = 12 << 20;
-/// The most of [`CLIENT_NODE_BYTES`] one client pid's nodes and views may hold, so that one
-/// pid cannot take the clients' budget alone (a ruled limit, review fix round 3).
-pub const CLIENT_NODE_BYTES_PER_PID: usize = 2 << 20;
+/// The most of [`CLIENT_NODE_BYTES`] one client app's nodes and views may hold, so that one
+/// app cannot take the clients' budget alone (a ruled limit, review fix round 3).
+pub const CLIENT_NODE_BYTES_PER_APP: usize = 2 << 20;
 /// The same for what init makes on its admin connection: its derived views and the system
 /// view's nodes its binds create (which stay, dead, after an unbind).
 pub const ADMIN_NODE_BYTES: usize = 2 << 20;
 /// The same for the other scope holders' derived views and binds. With the two above, 16 MiB
 /// of `ma`'s heap for nodes in all, besides the system view's first few.
 pub const SCOPE_NODE_BYTES: usize = 2 << 20;
+/// `ma`'s frames cap (spec §11.5; `mizu`'s `MA_LIMITS`).
+pub const MA_CAP_FRAMES: u64 = 8192;
+/// `ma`'s kernel-bytes cap (spec §11.5; `mizu`'s `MA_LIMITS`).
+pub const MA_CAP_KERNEL_BYTES: u64 = 8 << 20;
+
+/// `ma`'s reserve (hardening spec §4.3), computed from its budgets above so the two cannot
+/// drift: `(frames, kernel bytes)`.
+/// - Frames: every node byte its pools allow ([`CLIENT_NODE_BYTES`], [`ADMIN_NODE_BYTES`],
+///   [`SCOPE_NODE_BYTES`]), times 1.6 because the heap's real use runs above the bytes counted
+///   (trust assumption 9), in pages, plus 512 for its image, stack and the heap's base.
+/// - Kernel bytes: a full handle table ([`HANDLE_TABLE`]) at the most one handle may cost its
+///   job ([`KERNEL_BYTES_PER_HANDLE_MAX`](sumi_abi::KERNEL_BYTES_PER_HANDLE_MAX)), plus 1 MiB
+///   for its process, thread, address space and messages in flight.
+///
+/// A host test checks both against [`MA_CAP_FRAMES`] and [`MA_CAP_KERNEL_BYTES`].
+pub const fn ma_reserve() -> (u64, u64) {
+    let node_bytes = (CLIENT_NODE_BYTES + ADMIN_NODE_BYTES + SCOPE_NODE_BYTES) as u64;
+    let frames = (node_bytes * 8 / 5).div_ceil(4096) + 512;
+    let kernel_bytes = HANDLE_TABLE as u64 * sumi_abi::KERNEL_BYTES_PER_HANDLE_MAX + (1 << 20);
+    (frames, kernel_bytes)
+}
+
 /// The most `keep` paths of a derive.
 pub const MAX_KEEP: usize = dir::MAX_KEEP;
 /// The most `add` paths of a derive.
@@ -131,45 +156,45 @@ impl Account {
     }
 }
 
-/// Whom a node's or a view's bytes count for: an [`Account`], and the pid within it.
+/// Whom a node's or a view's bytes count for: an [`Account`], and the app within it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Owner {
     pub class: Account,
-    pub pid: u64,
+    pub app: u64,
 }
 
 impl Owner {
     const OWN: Owner = Owner {
         class: Account::OWN,
-        pid: 0,
+        app: 0,
     };
 }
 
 /// What a derive or a bind may take: whom its bytes count for, and the most its account
-/// (`limit`) and its pid within the account (`per_pid`) may then hold.
+/// (`limit`) and its app within the account (`per_app`) may then hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
     pub account: Account,
-    pub pid: u64,
+    pub app: u64,
     pub limit: usize,
-    pub per_pid: usize,
+    pub per_app: usize,
 }
 
 impl Budget {
-    /// No limit, for `account` (pid 0).
+    /// No limit, for `account` (app 0).
     pub const fn unlimited(account: Account) -> Budget {
         Budget {
             account,
-            pid: 0,
+            app: 0,
             limit: usize::MAX,
-            per_pid: usize::MAX,
+            per_app: usize::MAX,
         }
     }
 
     fn owner(self) -> Owner {
         Owner {
             class: self.account,
-            pid: self.pid,
+            app: self.app,
         }
     }
 }
@@ -397,8 +422,8 @@ pub struct Namespace {
     mounts: BTreeMap<MountId, NodeId>,
     /// The live bytes of each [`Account`].
     bytes: [usize; ACCOUNTS],
-    /// The live bytes of each pid within an account (none at 0).
-    pid_bytes: BTreeMap<Owner, usize>,
+    /// The live bytes of each app within an account (none at 0).
+    app_bytes: BTreeMap<Owner, usize>,
 }
 
 /// The components of a path that [`path::check`] accepts (`leading`: a leading `/` is
@@ -466,7 +491,7 @@ impl Namespace {
             system,
             mounts: BTreeMap::new(),
             bytes,
-            pid_bytes: BTreeMap::new(),
+            app_bytes: BTreeMap::new(),
         };
         (ns, system)
     }
@@ -476,13 +501,13 @@ impl Namespace {
         self.bytes[account.index()]
     }
 
-    /// The live bytes of `pid` within `account`.
-    pub fn pid_bytes(&self, account: Account, pid: u64) -> usize {
+    /// The live bytes of `app` within `account`.
+    pub fn app_bytes(&self, account: Account, app: u64) -> usize {
         let owner = Owner {
             class: account,
-            pid,
+            app,
         };
-        self.pid_bytes.get(&owner).copied().unwrap_or(0)
+        self.app_bytes.get(&owner).copied().unwrap_or(0)
     }
 
     /// The live bytes of every account.
@@ -512,7 +537,7 @@ impl Namespace {
     fn charge(&mut self, owner: Owner, bytes: usize) {
         self.bytes[owner.class.index()] += bytes;
         if bytes > 0 {
-            *self.pid_bytes.entry(owner).or_insert(0) += bytes;
+            *self.app_bytes.entry(owner).or_insert(0) += bytes;
         }
     }
 
@@ -520,19 +545,19 @@ impl Namespace {
         let held = &mut self.bytes[owner.class.index()];
         debug_assert!(*held >= bytes, "uncharging more than was charged");
         *held = held.saturating_sub(bytes);
-        if let Some(held) = self.pid_bytes.get_mut(&owner) {
+        if let Some(held) = self.app_bytes.get_mut(&owner) {
             *held = held.saturating_sub(bytes);
             if *held == 0 {
-                self.pid_bytes.remove(&owner);
+                self.app_bytes.remove(&owner);
             }
         }
     }
 
-    /// Whether `budget` has room for `bytes` more: in its account and for its pid.
+    /// Whether `budget` has room for `bytes` more: in its account and for its app.
     fn room(&self, budget: Budget, bytes: usize) -> bool {
         let fits = |held: usize, max: usize| held.checked_add(bytes).is_some_and(|t| t <= max);
         fits(self.bytes(budget.account), budget.limit)
-            && fits(self.pid_bytes(budget.account, budget.pid), budget.per_pid)
+            && fits(self.app_bytes(budget.account, budget.app), budget.per_app)
     }
 
     /// The system view.
@@ -725,7 +750,7 @@ impl Namespace {
     }
 
     /// [`Namespace::bind`], counting the nodes it creates (the directories above the mount
-    /// and the mount node) for `budget`'s account and pid: `NoMemory`, with nothing made, if
+    /// and the mount node) for `budget`'s account and app: `NoMemory`, with nothing made, if
     /// they would take either past its limit. A rebind in place creates nothing.
     pub fn bind_for(
         &mut self,
@@ -870,7 +895,7 @@ impl Namespace {
     }
 
     /// [`Namespace::derive`], counting the view and the nodes it creates for `budget`'s
-    /// account and pid: `NoMemory`, with nothing made, if they would take either past its
+    /// account and app: `NoMemory`, with nothing made, if they would take either past its
     /// limit. Kept nodes stay their makers'; so do this view's nodes after it is released,
     /// for as long as another view links them.
     pub fn derive_for(
@@ -1115,62 +1140,62 @@ fn mount_rest(mount: Option<MountId>, rest: &[&str]) -> Result<Resolved, NsError
     })
 }
 
-/// Counts connections per client pid, up to a cap (spec §10.2, §11.5; pre-flight ruling
-/// F40). `ma` and `sumi-rt`'s serving helper both use it.
+/// Counts connections (or handles) per client app, up to a cap (spec §10.2, §11.5; pre-flight
+/// ruling F40; hardening §4.6). `ma` and `sumi-rt`'s serving helper both use it.
 #[derive(Debug)]
-pub struct PerPid {
+pub struct PerApp {
     cap: usize,
     counts: BTreeMap<u64, usize>,
 }
 
-impl PerPid {
-    /// A counter allowing `cap` per pid.
-    pub const fn new(cap: usize) -> PerPid {
-        PerPid {
+impl PerApp {
+    /// A counter allowing `cap` per app.
+    pub const fn new(cap: usize) -> PerApp {
+        PerApp {
             cap,
             counts: BTreeMap::new(),
         }
     }
 
-    /// Counts one more for `pid`, unless it is at the cap (`false`).
-    pub fn try_add(&mut self, pid: u64) -> bool {
-        self.try_add_n(pid, 1)
+    /// Counts one more for `app`, unless it is at the cap (`false`).
+    pub fn try_add(&mut self, app: u64) -> bool {
+        self.try_add_n(app, 1)
     }
 
-    /// Counts `n` more for `pid`, unless that passes the cap (`false`, nothing counted).
-    pub fn try_add_n(&mut self, pid: u64, n: usize) -> bool {
+    /// Counts `n` more for `app`, unless that passes the cap (`false`, nothing counted).
+    pub fn try_add_n(&mut self, app: u64, n: usize) -> bool {
         if n == 0 {
             return true;
         }
-        if n > self.cap - self.count(pid).min(self.cap) {
+        if n > self.cap - self.count(app).min(self.cap) {
             return false;
         }
-        *self.counts.entry(pid).or_insert(0) += n;
+        *self.counts.entry(app).or_insert(0) += n;
         true
     }
 
-    /// Counts one less for `pid` (nothing if it has none).
-    pub fn remove(&mut self, pid: u64) {
-        self.remove_n(pid, 1);
+    /// Counts one less for `app` (nothing if it has none).
+    pub fn remove(&mut self, app: u64) {
+        self.remove_n(app, 1);
     }
 
-    /// Counts `n` less for `pid` (down to none).
-    pub fn remove_n(&mut self, pid: u64, n: usize) {
-        if let Some(count) = self.counts.get_mut(&pid) {
+    /// Counts `n` less for `app` (down to none).
+    pub fn remove_n(&mut self, app: u64, n: usize) {
+        if let Some(count) = self.counts.get_mut(&app) {
             *count = count.saturating_sub(n);
             if *count == 0 {
-                self.counts.remove(&pid);
+                self.counts.remove(&app);
             }
         }
     }
 
-    /// How many `pid` has.
-    pub fn count(&self, pid: u64) -> usize {
-        self.counts.get(&pid).copied().unwrap_or(0)
+    /// How many `app` has.
+    pub fn count(&self, app: u64) -> usize {
+        self.counts.get(&app).copied().unwrap_or(0)
     }
 
-    /// How many pids have any.
-    pub fn pids(&self) -> usize {
+    /// How many apps have any.
+    pub fn apps(&self) -> usize {
         self.counts.len()
     }
 }

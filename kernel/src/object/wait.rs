@@ -1654,7 +1654,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn job() -> Arc<Job> {
-        Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job")
+        Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job")
     }
 
     /// A process of `job` with no thread, to hold the handles waits and observations go
@@ -1683,7 +1683,7 @@ pub(crate) mod tests {
     /// Writes `bytes` on `end` (charged to the job that created its channel), from a table of
     /// `job`.
     pub(crate) fn write(job: &Arc<Job>, end: &End, bytes: &[u8]) {
-        let mut m = Message::new(end, Identity::ROOT.stamp(1), bytes.len(), 0).expect("room");
+        let mut m = Message::new(end, Identity::ROOT.stamp(1, 1), bytes.len(), 0).expect("room");
         m.bytes_mut().copy_from_slice(bytes);
         let mut t = HandleTable::new(job);
         end.write(m, &mut t, &[]).expect("the write");

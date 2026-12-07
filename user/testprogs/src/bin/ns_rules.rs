@@ -478,6 +478,7 @@ fn opened_for(conn: Handle) -> Result<Option<u64>, Status> {
 fn forged_open(conn: Handle) -> Result<Handle, Status> {
     let stamp = Stamp {
         pid: FORGED,
+        app: FORGED,
         uid: 0,
         gid: 0,
         ngroups: 0,

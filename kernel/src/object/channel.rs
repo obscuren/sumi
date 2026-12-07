@@ -146,6 +146,10 @@ const CORE_BYTES: u64 =
     (size_of::<Core>() + 2 * size_of::<usize>()) as u64 + 2 * OBSERVER_LIST_BYTES;
 /// What each end costs: the `End` in its `Arc`.
 pub const END_BYTES: u64 = (size_of::<End>() + 2 * size_of::<usize>()) as u64;
+/// What a channel costs its creator with no message queued: its shared state and both ends
+/// (for the test that bounds what one handle costs; `create` charges the parts).
+#[cfg(feature = "ktest")]
+pub const CHANNEL_BYTES: u64 = CORE_BYTES + 2 * END_BYTES;
 /// What a message costs besides its payload bytes: its entry in a queue, the `Arc` that shares
 /// its payload, and per handle a slot.
 const MESSAGE_BYTES: u64 = entry_bytes::<Message>() + PAYLOAD_BYTES;
@@ -898,7 +902,7 @@ mod tests {
     const LOG: u32 = rights::WRITE | rights::TRANSFER;
 
     fn job() -> Arc<Job> {
-        Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job")
+        Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job")
     }
 
     /// A table charged to `job` that already has room for 64 handles, so its growth (which
@@ -915,7 +919,7 @@ mod tests {
     }
 
     fn stamp() -> Stamp {
-        Identity::ROOT.stamp(1)
+        Identity::ROOT.stamp(1, 1)
     }
 
     /// A message to write on `end` holding `bytes`, with room for `nhandles` handles.
@@ -957,6 +961,28 @@ mod tests {
         end.read(t, MSG_MAX_BYTES, MSG_MAX_HANDLES)
             .map_err(|(e, _)| e)
     }
+
+    ktest!(stamp_carries_the_app, {
+        // A, a new app below the root; B, a job inside A's app. A process in B is stamped
+        // with A's id as its app, and with its own pid.
+        let a = Job::new_child(&Job::root(), JobLimits::UNLIMITED, true).expect("room for a job");
+        let b = Job::new_child(&a, JobLimits::UNLIMITED, false).expect("room for a job");
+        let (ours, theirs) = create(&Job::root()).expect("room for a channel");
+        let (id, pid) = crate::user::tests::spawn_chan_send(&b, theirs);
+        assert_eq!(
+            crate::sched::join(id),
+            ExitStatus::Exited(0),
+            "the write's result"
+        );
+        let mut table = HandleTable::new(&Job::root());
+        let got = ours.read(&mut table, 0, 0).expect("a message");
+        let stamp = got.info.stamp;
+        assert_eq!((stamp.pid, stamp.app), (pid, a.id()));
+        assert_ne!(a.id(), Job::root().app());
+        // The kernel's own messages carry app 0, as they carry pid 0.
+        let kernel = Identity::ROOT.stamp(0, 0);
+        assert_eq!((kernel.pid, kernel.app), (0, 0));
+    });
 
     ktest!(round_trip_moves_handles, {
         let job = job();
@@ -1035,6 +1061,7 @@ mod tests {
                 kernel_bytes: CORE_BYTES + 2 * END_BYTES,
                 ..JobLimits::UNLIMITED
             },
+            false,
         )
         .unwrap();
         let tight_ends = create(&tight).expect("room for the channel");
@@ -1190,6 +1217,7 @@ mod tests {
                 kernel_bytes: 0,
                 ..JobLimits::UNLIMITED
             },
+            false,
         )
         .unwrap();
         let mut full = HandleTable::new(&tight);
@@ -1296,6 +1324,7 @@ mod tests {
                 kernel_bytes: CORE_BYTES + 2 * END_BYTES + 3 * each + slack,
                 ..JobLimits::UNLIMITED
             },
+            false,
         )
         .expect("room for a job");
         let jb = job();

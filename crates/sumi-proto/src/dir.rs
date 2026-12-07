@@ -51,8 +51,9 @@ pub const ENTRY_OVERHEAD: usize = 2;
 ///
 /// `on_behalf_of` is the client's stamp, set by the namespace service when it forwards an
 /// open to a mount. A server trusts it only on its mount connection (any client can write it
-/// anywhere else). On the wire a stamp holds only its first `ngroups` groups (the rest read
-/// back as 0).
+/// anywhere else). On the wire a stamp holds its pid, its app (the one services count
+/// allowances by), its uid and gid, and only its first `ngroups` groups (the rest read back
+/// as 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Open<'a> {
     /// [`NODE`] or 0.
@@ -70,10 +71,10 @@ impl Open<'_> {
     /// The bytes its encoding takes: a buffer of this size always holds it (a host test pins
     /// it to what [`Open::encode`] writes). Size a send buffer with it rather than by hand.
     pub fn encoded_len(&self) -> usize {
-        // The header, the flags, the stamp flag, the stamp (pid, uid, gid, the group count
-        // and the groups) if there is one, and the path with its two-byte length.
+        // The header, the flags, the stamp flag, the stamp (pid, app, uid, gid, the group
+        // count and the groups) if there is one, and the path with its two-byte length.
         let stamp = self.on_behalf_of.as_ref().map_or(0, |s| {
-            8 + 4 + 4 + 1 + 4 * (s.ngroups as usize).min(MAX_GROUPS)
+            8 + 8 + 4 + 4 + 1 + 4 * (s.ngroups as usize).min(MAX_GROUPS)
         });
         HEADER_LEN + 4 + 1 + stamp + 2 + self.path.len()
     }
@@ -94,6 +95,7 @@ impl<'a> Body<'a> for Open<'a> {
                 .get(..stamp.ngroups as usize)
                 .ok_or(BAD_MESSAGE)?;
             w.u64(stamp.pid)?;
+            w.u64(stamp.app)?;
             w.u32(stamp.uid)?;
             w.u32(stamp.gid)?;
             // At most MAX_GROUPS (16): fits.
@@ -111,7 +113,7 @@ impl<'a> Body<'a> for Open<'a> {
             return Err(BAD_MESSAGE);
         }
         let on_behalf_of = if r.bool()? {
-            let (pid, uid, gid) = (r.u64()?, r.u32()?, r.u32()?);
+            let (pid, app, uid, gid) = (r.u64()?, r.u64()?, r.u32()?, r.u32()?);
             let ngroups = usize::from(r.u8()?);
             if ngroups > MAX_GROUPS {
                 return Err(BAD_MESSAGE);
@@ -122,6 +124,7 @@ impl<'a> Body<'a> for Open<'a> {
             }
             Some(Stamp {
                 pid,
+                app,
                 uid,
                 gid,
                 ngroups: ngroups as u32,

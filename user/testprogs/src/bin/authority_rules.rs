@@ -218,7 +218,7 @@ fn main() -> i64 {
 
     // Job operations on a job of our own.
     let limits = JobLimits::UNLIMITED;
-    let Ok(sub) = job_create(job, &limits) else {
+    let Ok(sub) = job_create(job, &limits, 0) else {
         return 21;
     };
     check!(
@@ -231,9 +231,12 @@ fn main() -> i64 {
     };
     check!(
         23,
-        job_create(no_spawn, &limits) == Err(Error::AccessDenied)
+        job_create(no_spawn, &limits, 0) == Err(Error::AccessDenied)
     );
-    check!(24, job_create_raw(job, KERNEL_PTR) == Error::Fault as i64);
+    check!(
+        24,
+        job_create_raw(job, KERNEL_PTR, 0) == Error::Fault as i64
+    );
     let (Ok((a_pid, a)), Ok((b_pid, b))) = (
         spawn(sub, elf, &[], &[], "a", None),
         spawn(sub, elf, &[], &[], "b", None),
@@ -274,13 +277,13 @@ fn main() -> i64 {
         35,
         spawn(sub, elf, &[], &[], "late", None).map(|_| ()) == Err(Error::Invalid)
     );
-    check!(35, job_create(sub, &limits) == Err(Error::Invalid));
+    check!(35, job_create(sub, &limits, 0) == Err(Error::Invalid));
     // A job's limits hold for whoever made it.
     let none = JobLimits {
         processes: 0,
         ..JobLimits::UNLIMITED
     };
-    let Ok(empty) = job_create(job, &none) else {
+    let Ok(empty) = job_create(job, &none, 0) else {
         return 34;
     };
     check!(

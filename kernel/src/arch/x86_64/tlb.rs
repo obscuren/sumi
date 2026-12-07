@@ -568,7 +568,8 @@ mod tests {
         // only right if this thread stays on its core, which keeping the others busy ensures:
         // none goes idle to take it, and none runs a lower level (ruling 5).
         let occupied = sched::occupy_other_cores();
-        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
+        let job =
+            Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job");
         let space = AddressSpace::new_user(&job).expect("a PML4 frame");
         let slot = Process::reserve(&job).expect("room for a process");
         let process = Process::new(

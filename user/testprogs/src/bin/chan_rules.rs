@@ -118,9 +118,10 @@ fn main() -> i64 {
     // It came out of the queue.
     check!(7, read(b, &mut buf, &mut hs) == Err(Error::ShouldWait));
 
-    // The stamp: our own pid, uid 0, gid 0, no groups.
+    // The stamp: our own pid, our job's app (every job is in one, ids from 1), uid 0, gid 0,
+    // no groups.
     let stamp = info.stamp;
-    check!(8, stamp.pid != 0);
+    check!(8, stamp.pid != 0 && stamp.app != 0);
     check!(8, (stamp.uid, stamp.gid, stamp.ngroups) == (0, 0, 0));
     check!(8, stamp.groups == [0; MAX_GROUPS]);
     log_pid(stamp.pid);
@@ -128,6 +129,7 @@ fn main() -> i64 {
     let fake = MsgInfo {
         stamp: Stamp {
             pid: 999_999,
+            app: 888_888,
             uid: 4242,
             gid: 4343,
             ngroups: MAX_GROUPS as u32,

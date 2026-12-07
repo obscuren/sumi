@@ -570,7 +570,7 @@ mod tests {
     use crate::ktest::ktest;
 
     fn job(limits: JobLimits) -> Arc<Job> {
-        Job::new_child(&Job::root(), limits).expect("room for a job")
+        Job::new_child(&Job::root(), limits, false).expect("room for a job")
     }
 
     ktest!(vmo_sizes_and_charges, {

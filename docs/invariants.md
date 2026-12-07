@@ -19,10 +19,11 @@ The rules that must always hold for Sumi to be correct and safe, in one place. E
 
 ## Words used below
 
-- **Handle**: a number a process uses to name a kernel object, valid only in that process's own handle table. Each handle carries **rights** (READ, WRITE, MAP, EXECUTE, DUPLICATE, TRANSFER, WAIT, INSPECT, MANAGE, SPAWN, HARDWARE…). Without a handle a process cannot name an object at all.
+- **Handle**: a number a process uses to name a kernel object, valid only in that process's own handle table. Each handle carries **rights** (READ, WRITE, MAP, EXECUTE, DUPLICATE, TRANSFER, WAIT, INSPECT, MANAGE, SPAWN, HARDWARE, APP…). Without a handle a process cannot name an object at all.
 - **Job**: a node in a tree of resource containers. Every process is in exactly one job; a job's limits and counters cover everything below it. The **root job** is the top.
 - **Memory object (VMO)**: a fixed-size set of pages that can be mapped into one or more address spaces. A **physical** memory object names device memory (MMIO) instead of RAM.
-- **Channel**: a pair of connected **ends**. A message is bytes plus handles. The kernel writes a **stamp** (sender pid, uid, gid, groups) on every message.
+- **Channel**: a pair of connected **ends**. A message is bytes plus handles. The kernel writes a **stamp** (sender pid, app, uid, gid, groups) on every message.
+- **App**: a group of jobs counted as one client by services. A job is made either as a new app (its id is the app's id) or inside its parent's app; the root job is an app. Starting one needs the APP right on the parent job's handle.
 - **Port**: a queue of **packets**. `wait_async` asks for one packet in a port when an object raises a **signal** (readable, peer closed, exited, signaled…). That request is an **observation**.
 - **Level**: a thread priority. User threads use 0–31; the kernel's own threads run at 32.
 - **IrqSpinLock**: a spin lock that keeps interrupts off on its core while held. **Mutex**: the kernel's sleeping lock (used for address spaces).
@@ -47,10 +48,10 @@ Every system call that touches a kernel object names it by a handle in the calle
 *Checked by:* `handle_rules`, `chan_rules` (wrong types), `vmo_rules`, `get_checks_rights`. **tested**
 
 **H2. Rights only shrink.**
-Duplicating needs DUPLICATE and can only keep or drop rights. Moving a handle through a channel or into a spawn keeps its rights exactly. No call adds a right (the only `grant` exists in test builds).
-*Why:* a narrowed handle (read-only, no INSPECT) could otherwise be widened back.
-*Where:* `duplicate` handle.rs:204.
-*Checked by:* `duplicate_never_adds_rights`, `handle_rules`, `chan_rules`, `authority_rules`. **tested**
+Duplicating needs DUPLICATE and can only keep or drop rights. Moving a handle through a channel or into a spawn keeps its rights exactly. No call adds a right (the only `grant` exists in test builds). A new job's handle gets APP only if the parent's handle had it (`APP_JOB_RIGHTS`, else `JOB_RIGHTS`), so a handle without APP never leads to one with it, however deep its holder nests jobs.
+*Why:* a narrowed handle (read-only, no INSPECT, no APP) could otherwise be widened back.
+*Where:* `duplicate` handle.rs:204; `job_create` kernel/src/user/syscalls/job.rs.
+*Checked by:* `duplicate_never_adds_rights`, `handle_rules`, `chan_rules`, `authority_rules`, `job_rules` (checks 29–31: a job made through a handle without APP has none, and cannot start an app). **tested**
 
 **H3. A closed handle value never names anything again.**
 A value is 64 bits: `slot + 1` in its low 16 bits, the slot's 47-bit generation above them, and bit 63 always clear (H8). Freeing a slot bumps the generation. A slot that runs out of generations is retired for good, as a backstop only: at a million messages a second, each carrying 16 handles its server closes, one group of 16 slots lasts about 4.5 years, and the whole table centuries. Value 0 is never valid.
@@ -107,6 +108,12 @@ A child inherits its spawner's identity, and gets a different one only if the sp
 *Why:* a stamped pid or `kill <pid>` could otherwise hit a later, different process.
 *Where:* `next_pid` kernel/src/user/mod.rs:303.
 *Checked by:* `pids_never_repeat`. **tested**
+
+**I4. The stamp carries the sender's app.**
+Every stamp holds the app of the sender's job (`Stamp::app`, beside its pid); a kernel-sent message carries app 0, as it carries pid 0. Services count their allowances by it (N5, N7), so it is as unforgeable as the pid (I1). `on_behalf_of` carries the client's app the same way, and is trusted only where N4 says.
+*Why:* allowances counted per process are escapable by starting more processes; the app is what the kernel knows about a program as a whole (hardening spec §4.6).
+*Where:* `Identity::stamp` kernel/src/user/identity.rs:45; `channel_write` syscalls/channel.rs:94 (`process.job.app()`); `Open` crates/sumi-proto/src/dir.rs.
+*Checked by:* `stamp_carries_the_app` (a process in a job inside app A is stamped with A's id and its own pid), `chan_rules` (check 8), `dir_open_carries_the_app`, `selftest` `drivers_in_fudebako_app`. **tested**
 
 ## 3. Channels
 
@@ -244,6 +251,12 @@ A job may have reserves of kernel bytes and frames (`JobLimits::reserve_kernel_b
 *Why:* a supervisor sizing a child's caps (fractions like `frames:75%`) must resolve them against what is really available, never against `u64::MAX`.
 *Where:* `caps_in_force` kernel/src/object/job.rs:381; `job_info` kernel/src/user/syscalls/job.rs:106.
 *Checked by:* `job_info_reports_cap_in_force`, `job_rules` (ring 3: a fresh job's caps capped by its parent's, `MANAGE` needed, 56 bytes written and the 57th left alone). **tested**
+
+**J11. Every job belongs to an app; only a handle with APP starts a new one.**
+`job_create(parent, limits, flags)`: with `JOB_NEW_APP` the job starts a new app, whose id is its own job id (from a counter that only goes up, the root's 1, never reused in a boot), and the parent's handle must hold APP (`AccessDenied`, checked after the handle's type and SPAWN); without the flag it is in its parent's app; other flag bits are `Invalid`. Init's `root_job` has APP. Supervisors start each child as a new app (`mizu`, `bunchin`); a child's `job` handle carries APP only for a supervisor or with the `app` grant (which needs `job`). `fudebako` holds no APP and starts its drivers inside its own app: they have an empty namespace and never use `ma`.
+*Why:* services count allowances per app (N5, N7); counted per job instead, a program holding a job handle would make sub-jobs, each with a fresh allowance.
+*Where:* `job_create` kernel/src/user/syscalls/job.rs; `Job::new_child`, `Job::new` kernel/src/object/job.rs; `start_steps`, `Ctx::new_apps` user/sumi-rt/src/supervise.rs; `grants` crates/sumi-config/src/lib.rs.
+*Checked by:* `apps_follow_the_flag`, `job_rules` (checks 28–32), `no_debug_authority_by_default` (init's `root_job` rights), `app_grant_needs_job`, `selftest` `app_allowance` (no APP in its `job`; two processes of one app share the echo service's 64) and `drivers_in_fudebako_app`. **tested**
 
 ## 6. Cores, scheduling and threads
 
@@ -502,7 +515,7 @@ The kernel copies it into a memory object charged to the root job and gives init
 *Checked by:* `initrd_module_present` (the copy holds the module; the programs are there), `no_debug_authority_by_default` (init's `initrd` rights lack WRITE). The two boot panics are not tested. **tested**
 
 **B3. Init starts with exactly its bootstrap set.**
-`debug_log`, `root_job`, `identity_authority`, `hardware_authority`, `initrd`; `debug_authority` only with SIP off.
+`debug_log`, `root_job` (with `APP_JOB_RIGHTS`: init starts apps), `identity_authority`, `hardware_authority`, `initrd`; `debug_authority` only with SIP off.
 *Why:* any extra handle is ambient authority.
 *Where:* `init_bootstrap` kernel/src/user/mod.rs:247.
 *Checked by:* `no_debug_authority_by_default` (the exact names and rights), `debug_authority_reads_any` (the SIP-off boot). **tested**
@@ -570,10 +583,10 @@ A child's view (`Derive`) holds only nodes of `ma`'s own tree kept from the pare
 *Checked by:* `an_open_on_outgoing_passes_the_stamp_ma_forwarded`, `a_forged_on_behalf_of_on_an_accepted_connection_is_dropped`, `an_open_forwarded_to_ma_itself_counts_for_its_on_behalf_of`, `ns_rules` (checks 2, 9). **tested**
 
 **N5. `ma` never blocks on a server and bounds what clients make it hold.**
-A forward that fails (the server is gone, its queue is full, it has no memory) is answered `UNAVAILABLE` by `ma` itself. Anything a server writes into its mount connection is read and discarded, its handles closed; `PEER_CLOSED` makes the mount dead. Per client pid at most 64 directory connections and 64 derived views; at most 3072 client handles in all (N7). `ma` is single-threaded and reads one message per packet, so one busy client cannot starve the others.
+A forward that fails (the server is gone, its queue is full, it has no memory) is answered `UNAVAILABLE` by `ma` itself. Anything a server writes into its mount connection is read and discarded, its handles closed; `PEER_CLOSED` makes the mount dead. Per client app at most 64 directory connections and 64 derived views (`CONNECTIONS_PER_APP`; the app the kernel stamps, I4, or a forwarded open's `on_behalf_of`'s, so a program's processes and sub-jobs share them); at most 3072 client handles in all (N7). Every service's serving helper (`sumi_ns::admission`, `sumi-rt`'s `Server`) accepts at most the same 64 connections per client app, adopted ones included. `ma` is single-threaded and reads one message per packet, so one busy client cannot starve the others.
 *Why:* everyone depends on `ma`; one bad server or client must not stall or exhaust it.
 *Where:* `State::open` crates/sumi-ns/src/server.rs:592; `mount_failure` server.rs:226; `ma`'s `apply` and `mount` user/ma/src/main.rs:196, :318.
-*Checked by:* `a_mount_whose_server_closed_answers_unavailable`, `directory_connections_per_pid_are_capped`, `client_connections_are_capped_in_all`, `views_per_pid_are_capped`, `ns_rules` (checks 6–8); the kernel half (C5). **tested**
+*Checked by:* `a_mount_whose_server_closed_answers_unavailable`, `directory_connections_per_app_are_capped`, `client_connections_are_capped_in_all`, `views_per_app_are_capped`, `one_app_gets_one_allowance`, `adopted_connections_share_the_allowance`, `the_per_app_cap_refuses_the_65th`, `selftest` `app_allowance`, `ns_rules` (checks 6–8); the kernel half (C5). **tested**
 
 **N6. `ma` is never restarted; if it ends, the system stops.**
 `mizu` starts it first, outside the config, in a job with fixed limits (8 MiB kernel bytes, 8192 frames, 1 process, 1 thread, level 24). If it ends, `mizu` logs `namespace service ma ended … system stopped`, kills the `system` job and waits forever.
@@ -582,10 +595,10 @@ A forward that fails (the server is gone, its queue is full, it has no memory) i
 *Checked by:* nothing ends `ma` on purpose; both boots fail at once on that log line, which shows only that `ma` stayed up. **untested**
 
 **N7. Every handle and heap byte `ma` keeps for someone is paid from a pool.**
-Handles: clients 3072 in all, at most 512 per pid (a derived view costs 1 + its adds); init's admin connection 128; other scope holders 384 in all, at most 128 per pid; 512 left for `ma`'s own (its bootstrap handles, a message's 16 handles while it handles it, a deposit's quota and memory object). Only the admin connection and the `/boot` mount are unpaid; a bind whose payer is at its cap is `NoMemory` and leaves the old mount, except that a payer at its cap may rebind its own mount in place. Heap: a derived view is at most 64 KiB (16 pages); the bytes of live nodes and views are counted until each node is freed: clients 12 MiB in all and at most 2 MiB per pid, init 2 MiB, other scope holders 2 MiB.
+Handles: clients 3072 in all, at most 512 per app (`CLIENT_HANDLES_PER_APP`; a derived view costs 1 + its adds); init's admin connection 128; other scope holders 384 in all, at most 128 per app (`SCOPE_HANDLES_PER_APP`); 512 left for `ma`'s own (its bootstrap handles, a message's 16 handles while it handles it, a deposit's quota and memory object). Only the admin connection and the `/boot` mount are unpaid; a bind whose payer is at its cap is `NoMemory` and leaves the old mount, except that a payer at its cap may rebind its own mount in place. Heap: a derived view is at most 64 KiB (16 pages); the bytes of live nodes and views are counted until each node is freed: clients 12 MiB in all and at most 2 MiB per app (`CLIENT_NODE_BYTES_PER_APP`), init 2 MiB, other scope holders 2 MiB. `ma_reserve()` derives `ma`'s reserve from these budgets (frames ×1.6, kernel bytes at `KERNEL_BYTES_PER_HANDLE_MAX` = 1024 a handle).
 *Why:* one pool would let clients lock init out of `Bind` and supervisors out of rebinding a restarted service; `ma`'s heap must stay bounded because its death is unrecoverable (N6).
 *Where:* the constants crates/sumi-ns/src/lib.rs:45–95 (the 512 left asserted at compile time, :75); `State::take` server.rs:375; `State::check` server.rs:525 ("no unpaid mount besides `/boot`", a `debug_assert!`, so it runs in host tests, not in `ma`).
-*Checked by:* `the_pools_leave_ma_room_in_its_handle_table`, `the_pools_count_exactly_what_ma_holds`, `derive_adds_count_against_the_handle_caps`, `scope_holders_have_a_pool_of_their_own`, `a_scope_holder_is_capped_and_init_keeps_room`, `a_rebind_by_another_pid_at_its_cap_is_refused`, `binds_are_charged_and_refused_at_their_budget`, `a_views_size_is_capped`, `derived_view_bytes_are_budgeted`, `one_client_pid_is_capped_at_its_share_of_the_bytes`, `a_chain_of_derives_cannot_pin_bytes_past_the_budget`. **tested**
+*Checked by:* `the_pools_leave_ma_room_in_its_handle_table`, `the_pools_count_exactly_what_ma_holds`, `derive_adds_count_against_the_handle_caps`, `scope_holders_have_a_pool_of_their_own`, `a_scope_holder_is_capped_and_init_keeps_room`, `a_rebind_by_another_app_at_its_cap_is_refused`, `binds_are_charged_and_refused_at_their_budget`, `a_views_size_is_capped`, `derived_view_bytes_are_budgeted`, `one_client_app_is_capped_at_its_share_of_the_bytes`, `views_and_handles_are_counted_per_app`, `ma_reserve_covers_its_budgets`, `per_handle_bound_holds`, `a_chain_of_derives_cannot_pin_bytes_past_the_budget`. **tested**
 
 **N8. A `NODE` open is accepted only on `outgoing`, and `ma` forwards none.**
 A service admits a `NODE` open only on its `outgoing`, where its supervisor asks for the node to bind; on any connection it accepted, the open is `ACCESS_DENIED` before its handler sees it. `ma` refuses a `NODE` open that resolves into a mount, from anyone, with `ACCESS_DENIED` (a `NODE` open of one of `ma`'s own directories is served as a plain one).

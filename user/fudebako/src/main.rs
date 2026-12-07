@@ -597,6 +597,8 @@ fn main() -> i64 {
     let ctx = Ctx {
         log,
         job,
+        // No `APP`: drivers run inside `fudebako`'s app (see `Ctx::new_apps`).
+        new_apps: false,
         view,
         scope: Some(scope),
         port,

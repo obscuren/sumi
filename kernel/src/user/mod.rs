@@ -18,7 +18,7 @@ use crate::boot;
 use crate::object::authority::{self, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS};
 use crate::object::job::Job;
 use crate::object::memory::MemoryObject;
-use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
+use crate::object::{APP_JOB_RIGHTS, DEBUG_LOG_RIGHTS, Object};
 
 /// Test fixture: the cores demo (`user/cores`, also `bin/cores` in the ramdisk): one thread
 /// per core adding to a counter under a futex mutex.
@@ -246,13 +246,14 @@ pub fn initrd() -> (Arc<MemoryObject>, Archive<'static>) {
 }
 
 /// What init is started with (ruling R4, spec §8.2): its bootstrap handles, and their names
-/// (each followed by a NUL). They are `debug_log`, `root_job`, `identity_authority`,
-/// `hardware_authority`, `initrd` (the ramdisk's memory object `initrd`, with
+/// (each followed by a NUL). They are `debug_log`, `root_job` (with [`APP_JOB_RIGHTS`]),
+/// `identity_authority`, `hardware_authority`, `initrd` (the ramdisk's memory object `initrd`, with
 /// [`INITRD_RIGHTS`]), then `debug_authority` only if SIP is off (see [`authority`]).
 pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>) {
     let mut handles = alloc::vec![
         (Object::DebugLog, DEBUG_LOG_RIGHTS),
-        (Object::Job(Job::root()), JOB_RIGHTS),
+        // `APP`: init starts `ma` and the supervisors as apps of their own (hardening §4.6).
+        (Object::Job(Job::root()), APP_JOB_RIGHTS),
         (
             Object::IdentityAuthority(authority::identity_authority()),
             IDENTITY_AUTHORITY_RIGHTS,
@@ -310,7 +311,7 @@ pub fn next_pid() -> u64 {
 }
 
 #[cfg(feature = "ktest")]
-mod tests {
+pub(crate) mod tests {
     use sumi_abi::{
         Error, Handle, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SYS_DEBUG_WRITE, SYS_EXIT,
         SYS_YIELD, rights,
@@ -330,7 +331,7 @@ mod tests {
     use crate::object::job::Job;
     use crate::object::memory::{self, MemoryObject};
     use crate::object::wait::{self, Waitable};
-    use crate::object::{Object, channel, debug_log_initial};
+    use crate::object::{JOB_RIGHTS, Object, channel, debug_log_initial};
     use crate::sched::ExitStatus::{self, Exited, Killed};
     use crate::user::identity::Identity;
     use crate::user::process::{Process, run_program, spawn_with_log};
@@ -1000,6 +1001,21 @@ mod tests {
         (id, flag, process.pid)
     }
 
+    /// Starts a ring-3 process in `job`, as root, that writes one empty message on `end` and
+    /// exits with the result; returns its thread and its pid. For other modules' tests of
+    /// what the kernel stamps on a message.
+    pub(crate) fn spawn_chan_send(job: &Arc<Job>, end: Arc<End>) -> (sched::ThreadId, u64) {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_chan_send,
+            &raw const sumi_user_chan_send_end,
+        );
+        let [log] = debug_log_initial();
+        let initial = [log, (Object::Channel(end), channel::END_RIGHTS)];
+        let (id, _, pid) = spawn_code_in(job, code, &[], Identity::ROOT, initial);
+        (id, pid)
+    }
+
     /// The process [`spawn_code_in`] starts, not started yet, and FLAG's frame.
     fn code_process(
         job: &Arc<Job>,
@@ -1154,7 +1170,7 @@ mod tests {
     ktest!(copy_fault_returns_fault, {
         use crate::arch::x86_64::uaccess;
         use crate::user::usercopy::PageChecksOff;
-        let job = Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED).unwrap();
+        let job = Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED, false).unwrap();
         // Without the early page checks every case reaches its copy, which faults in the
         // kernel: the fixup must turn each fault into `Fault`, once per case.
         let checks_off = PageChecksOff::new();
@@ -1168,7 +1184,7 @@ mod tests {
     });
 
     ktest!(channel_read_fault_keeps_message, {
-        let job = Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED).unwrap();
+        let job = Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED, false).unwrap();
         let mut result = None;
         let log = crate::klog::capture(|| {
             result = Some(run_program(&job, TEST_READ_FAULT_ELF, "read_fault"));
@@ -1190,7 +1206,7 @@ mod tests {
     });
 
     ktest!(chan_rules_hold, {
-        let job = Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED).unwrap();
+        let job = Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED, false).unwrap();
         let mut result = None;
         let mut pid = 0;
         let log = crate::klog::capture(|| {
@@ -1321,7 +1337,7 @@ mod tests {
         let job = Job::root();
         let (end, peer) = channel::create(&job).expect("room for a channel");
         let mut message =
-            channel::Message::new(&peer, Identity::ROOT.stamp(1), 4, 0).expect("room");
+            channel::Message::new(&peer, Identity::ROOT.stamp(1, 1), 4, 0).expect("room");
         message.bytes_mut().copy_from_slice(b"ping");
         let mut table = HandleTable::new(&job);
         peer.write(message, &mut table, &[]).expect("the write");
@@ -1560,7 +1576,7 @@ mod tests {
     });
 
     fn child_job() -> Arc<Job> {
-        Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED).expect("room for a job")
+        Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED, false).expect("room for a job")
     }
 
     ktest!(job_rules_hold, {
@@ -1574,6 +1590,7 @@ mod tests {
                 frames: 1000,
                 ..sumi_abi::JobLimits::UNLIMITED
             },
+            false,
         )
         .expect("room for a job");
         let mut result = None;
@@ -1722,7 +1739,7 @@ mod tests {
 
     /// Writes `bytes` to `end`.
     fn send(end: &End, bytes: &[u8]) {
-        let mut m = Message::new(end, Identity::ROOT.stamp(0), bytes.len(), 0).expect("room");
+        let mut m = Message::new(end, Identity::ROOT.stamp(0, 0), bytes.len(), 0).expect("room");
         m.bytes_mut().copy_from_slice(bytes);
         end.write(m, &mut HandleTable::new(&Job::root()), &[])
             .expect("the peer is open");

@@ -1,6 +1,7 @@
 //! Host tests of `ma`'s request handler ([`State`]): one per rule of spec §11, hostile input
 //! included (Review Focus 4). The fixture is shared with the other handler tests.
 
+use std::collections::BTreeMap;
 use std::format;
 use std::string::String;
 use std::vec;
@@ -15,16 +16,24 @@ use sumi_proto::{BAD_MESSAGE, BAD_PATH, NOT_FOUND, OK, Status, UNAVAILABLE, UNSU
 use sumi_proto::{PATH_MAX, from_error, kind};
 
 use crate::server::{DepositId, Deposits, Effect, State};
-use crate::{CLIENT_HANDLES, CONNECTIONS_PER_PID, ConnId, MountId};
+use crate::{CLIENT_HANDLES, CONNECTIONS_PER_APP, ConnId, MountId};
 
 use super::c;
 
 pub(super) const MA: u64 = 10;
 pub(super) const CLIENT: u64 = 20;
 
+/// The stamp of process `pid` alone in its app: the app id is the pid, so a test that counts
+/// per app may name either.
 pub(super) fn stamp(pid: u64) -> Stamp {
+    stamp_in(pid, pid)
+}
+
+/// The stamp of process `pid` in app `app`.
+pub(super) fn stamp_in(pid: u64, app: u64) -> Stamp {
     Stamp {
         pid,
+        app,
         uid: 0,
         gid: 0,
         ngroups: 0,
@@ -88,6 +97,8 @@ pub(super) struct Fixture {
     pub(super) boot: MountId,
     pub(super) hs: Handles,
     pub(super) deposits: FakeDeposits,
+    /// The app of each pid that is not alone in its own (see [`stamp`]).
+    pub(super) apps: BTreeMap<u64, u64>,
 }
 
 pub(super) fn fixture() -> Fixture {
@@ -107,6 +118,7 @@ pub(super) fn fixture() -> Fixture {
         boot,
         hs,
         deposits: FakeDeposits::new(1 << 20),
+        apps: BTreeMap::new(),
     };
     let (plain, _) = f.open_dir(admin, "", CLIENT);
     f.plain = plain;
@@ -121,8 +133,9 @@ impl Fixture {
         pid: u64,
         handles: &[Handle],
     ) -> Vec<Effect> {
+        let app = self.apps.get(&pid).copied().unwrap_or(pid);
         self.st
-            .handle(conn, msg, &stamp(pid), handles, &mut self.deposits)
+            .handle(conn, msg, &stamp_in(pid, app), handles, &mut self.deposits)
     }
 
     /// Opens `path` on `conn` as `pid`, expecting a directory of `ma`: the new connection.
@@ -352,8 +365,8 @@ fn an_open_forwarded_to_ma_itself_counts_for_its_on_behalf_of() {
         panic!("{effects:?}")
     };
     assert_eq!(Open::decode(bytes).unwrap().on_behalf_of.unwrap().pid, 33);
-    // And it is pid 33's connection that counts.
-    for _ in 0..CONNECTIONS_PER_PID {
+    // And it is app 33's connection that counts (pid 33 is alone in app 33).
+    for _ in 0..CONNECTIONS_PER_APP {
         f.open_dir(f.plain, "/svc", 33);
     }
     let end = f.hs.take(1)[0];
@@ -371,11 +384,11 @@ fn an_open_forwarded_to_ma_itself_counts_for_its_on_behalf_of() {
 }
 
 #[test]
-fn directory_connections_per_pid_are_capped() {
+fn directory_connections_per_app_are_capped() {
     let mut f = fixture();
     // The fixture's plain connection is CLIENT's first.
     let mut conns = Vec::new();
-    for _ in 1..CONNECTIONS_PER_PID {
+    for _ in 1..CONNECTIONS_PER_APP {
         conns.push(f.open_dir(f.plain, "", CLIENT).0);
     }
     let end = f.hs.take(1)[0];
@@ -406,7 +419,7 @@ fn client_connections_are_capped_in_all() {
     // scope holders' pool.
     let mut opened = 0;
     while opened < CLIENT_HANDLES {
-        for _ in 0..CONNECTIONS_PER_PID.min(CLIENT_HANDLES - opened) {
+        for _ in 0..CONNECTIONS_PER_APP.min(CLIENT_HANDLES - opened) {
             f.open_dir(f.plain, "", pid);
             opened += 1;
         }
@@ -554,9 +567,9 @@ fn a_failed_derive_closes_the_new_end_and_the_adds() {
 }
 
 #[test]
-fn views_per_pid_are_capped() {
+fn views_per_app_are_capped() {
     let mut f = fixture();
-    for _ in 0..CONNECTIONS_PER_PID {
+    for _ in 0..CONNECTIONS_PER_APP {
         let h = f.hs.take(2);
         let (status, _) = f.status_call(f.admin, &derive_msg(&["/svc"], &[]), CLIENT, &h);
         assert_eq!(status, OK);
@@ -566,7 +579,7 @@ fn views_per_pid_are_capped() {
     assert_eq!(status, from_error(Error::NoMemory));
     effects.sort_by_key(|e| format!("{e:?}"));
     assert_eq!(effects, vec![Effect::Close(h[0]), Effect::Close(h[1])]);
-    assert_eq!(f.deposits.taken.len(), CONNECTIONS_PER_PID);
+    assert_eq!(f.deposits.taken.len(), CONNECTIONS_PER_APP);
 }
 
 #[test]

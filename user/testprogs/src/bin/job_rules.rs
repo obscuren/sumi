@@ -1,5 +1,5 @@
-//! Exercises job caps, reserves and `job_info` through the system calls. Exits with 0 if every
-//! rule held, otherwise with the number of the first check that failed.
+//! Exercises job caps, reserves, `job_info` and the `APP` right through the system calls. Exits
+//! with 0 if every rule held, otherwise with the number of the first check that failed.
 //!
 //! Its bootstrap passes `debug_log` and `job`: an empty job the kernel test made below the root
 //! job, with caps of [`KERNEL_BYTES`] and [`FRAMES`] and no others, given with `MANAGE`,
@@ -10,8 +10,8 @@
 #![no_main]
 
 use sumi_rt::{
-    Error, Handle, JobLimits, PRIORITY_MAX, bootstrap, handle_close, handle_duplicate, job_create,
-    job_info, job_info_raw, job_usage, job_usage_raw, rights,
+    APP_JOB_RIGHTS, Error, Handle, JOB_NEW_APP, JobLimits, PRIORITY_MAX, bootstrap, handle_close,
+    handle_duplicate, job_create, job_info, job_info_raw, job_usage, job_usage_raw, rights,
 };
 
 macro_rules! check {
@@ -46,7 +46,7 @@ fn main() -> i64 {
 
 /// Makes a job below `parent` with `limits`.
 fn create(parent: Handle, limits: JobLimits) -> Result<Handle, Error> {
-    job_create(parent, &limits)
+    job_create(parent, &limits, 0)
 }
 
 fn close(handles: &[Handle]) {
@@ -229,6 +229,38 @@ fn run(log: Handle, job: Handle) -> Result<(), i64> {
             }
     );
     close(&[a]);
+
+    // Apps (hardening §4.6): the test's `job` handle has no `APP`, so it cannot start one.
+    let plain = JobLimits::UNLIMITED;
+    check!(
+        28,
+        job_create(job, &plain, JOB_NEW_APP).map(close_one) == Err(Error::AccessDenied)
+    );
+    // Without the flag it makes a job (in the test's app), whose handle has no `APP` either:
+    // a holder without it never gets it back by nesting jobs.
+    let inner = job_create(job, &plain, 0).map_err(|_| 29)?;
+    check!(
+        30,
+        handle_duplicate(inner, APP_JOB_RIGHTS).map(close_one) == Err(Error::AccessDenied)
+    );
+    check!(
+        31,
+        job_create(inner, &plain, JOB_NEW_APP).map(close_one) == Err(Error::AccessDenied)
+    );
+    close(&[inner]);
+    // Unknown flag bits are Invalid, with or without `JOB_NEW_APP`.
+    check!(
+        32,
+        job_create(job, &plain, 2).map(close_one) == Err(Error::Invalid)
+    );
+    check!(
+        32,
+        job_create(job, &plain, 2 | JOB_NEW_APP).map(close_one) == Err(Error::Invalid)
+    );
+    check!(
+        32,
+        job_create(job, &plain, 1 << 63).map(close_one) == Err(Error::Invalid)
+    );
     Ok(())
 }
 

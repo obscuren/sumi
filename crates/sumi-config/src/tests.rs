@@ -399,6 +399,33 @@ fn authority_grants_only_below_mizu() {
     load(&under_supervisor("", child)).unwrap();
 }
 
+/// `app` (hardening §4.6) puts `APP` on the job handle `job` gives, so it means nothing alone:
+/// refused without `job` in the same list, in either order, anywhere `job` is allowed.
+#[test]
+fn app_grant_needs_job() {
+    fails(
+        load("[service a]\nparent = mizu\nprogram = /boot/bin/a\ngrants = app\n"),
+        4,
+        "grant app needs job",
+    );
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = app hardware_authority\n";
+    fails(load(&under_supervisor("", child)), 8, "grant app needs job");
+    for grants in ["job app", "app job"] {
+        let text =
+            format!("[service a]\nparent = mizu\nprogram = /boot/bin/a\ngrants = {grants}\n");
+        let config = load(&text).unwrap();
+        assert_eq!(config.nodes[0].grants.len(), 2);
+        assert!(config.nodes[0].grants.contains(&Grant::App));
+        let child = format!("[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = {grants}\n");
+        load(&under_supervisor("", &child)).unwrap();
+    }
+    fails(
+        load("[service a]\nparent = mizu\nprogram = /boot/bin/a\ngrants = job app app\n"),
+        4,
+        "duplicate grant app",
+    );
+}
+
 #[test]
 fn ns_inside_the_parents_view() {
     let child = "[service a]\nparent = s\nprogram = /boot/bin/a\nns = /dev\n";
@@ -663,6 +690,11 @@ fn shipped_configs_load() {
     assert_eq!(flaky.view_keeps(), ["/boot"]);
     for config in [&normal, &test] {
         caps_leave_room(config);
+        // No shipped node may start apps of its own (hardening §4.6, decided: `selftest` and
+        // `fudebako` included).
+        for node in &config.nodes {
+            assert!(!node.grants.contains(&Grant::App), "{} has app", node.name);
+        }
     }
 }
 

@@ -91,7 +91,7 @@ pub(super) fn channel_write(
     for (h, value) in list.iter_mut().zip(raw.as_chunks::<8>().0) {
         *h = Handle(u64::from_ne_bytes(*value));
     }
-    let stamp = process.identity.stamp(process.pid);
+    let stamp = process.identity.stamp(process.pid, process.job.app());
     let mut message = Message::new(&end, stamp, len, nhandles)?;
     copy_from_user(message.bytes_mut(), bytes)?;
     // Declared before the lock, so dropped after it is released: the channel states the

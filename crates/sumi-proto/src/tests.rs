@@ -136,6 +136,7 @@ fn stamp() -> Stamp {
     groups[..3].copy_from_slice(&[100, 200, 300]);
     Stamp {
         pid: 42,
+        app: 7,
         uid: 1000,
         gid: 1000,
         ngroups: 3,
@@ -506,6 +507,30 @@ fn dir_open() {
     invalid[at] = 0xFF;
     assert_eq!(Open::decode(&invalid), Err(BAD_MESSAGE));
     assert_eq!(Open::HANDLES, 1);
+}
+
+/// `on_behalf_of` carries the client's app (hardening §4.6) beside its pid, at full width, and
+/// a stamp cut anywhere, the app included, is `BAD_MESSAGE` (`check_message!` truncates every
+/// message above too).
+#[test]
+fn dir_open_carries_the_app() {
+    let mut client = stamp();
+    client.app = 0xfedc_ba98_7654_3210;
+    let open = Open {
+        flags: 0,
+        path: "svc/echo",
+        on_behalf_of: Some(client),
+    };
+    let mut buf = vec![0u8; open.encoded_len()];
+    let n = open.encode(&mut buf).expect("encodes");
+    let back = Open::decode(&buf[..n]).expect("decodes");
+    assert_eq!(
+        back.on_behalf_of.map(|s| (s.pid, s.app)),
+        Some((42, client.app))
+    );
+    for cut in 0..n {
+        assert_eq!(Open::decode(&buf[..cut]), Err(BAD_MESSAGE), "cut at {cut}");
+    }
 }
 
 /// `Open::encoded_len` is exactly what `encode` writes, for every path length a sender may use

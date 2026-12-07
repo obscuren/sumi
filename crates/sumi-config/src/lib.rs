@@ -116,6 +116,10 @@ pub enum Restart {
 pub enum Grant {
     /// A handle to its own job, to spawn into.
     Job,
+    /// With [`Grant::Job`] only: that handle also holds `APP`, so the node may start apps of
+    /// its own (hardening spec §4.6). Without it the handle has `JOB_RIGHTS` and every job the
+    /// node makes stays in its app.
+    App,
     /// The hardware authority (`mizu`'s direct children only).
     HardwareAuthority,
     /// The identity authority (`mizu`'s direct children only).
@@ -126,6 +130,7 @@ impl Grant {
     fn word(self) -> &'static str {
         match self {
             Grant::Job => "job",
+            Grant::App => "app",
             Grant::HardwareAuthority => "hardware_authority",
             Grant::IdentityAuthority => "identity_authority",
         }
@@ -358,6 +363,7 @@ fn grants(value: &str) -> Result<Vec<Grant>, String> {
     for word in value.split_whitespace() {
         let grant = [
             Grant::Job,
+            Grant::App,
             Grant::HardwareAuthority,
             Grant::IdentityAuthority,
         ]
@@ -368,6 +374,9 @@ fn grants(value: &str) -> Result<Vec<Grant>, String> {
             return Err(format!("duplicate grant {word}"));
         }
         grants.push(grant);
+    }
+    if grants.contains(&Grant::App) && !grants.contains(&Grant::Job) {
+        return Err("grant app needs job".to_string());
     }
     Ok(grants)
 }
@@ -634,7 +643,8 @@ impl Config {
     ///   it itself) nor `mizu`;
     /// - `parent` is `mizu` or a supervisor defined earlier;
     /// - a service has a `program`, and every `program` lies below `/boot`;
-    /// - `grants` other than `job` only for `mizu`'s direct children;
+    /// - `grants` other than `job` and `app` only for `mizu`'s direct children (`app` needs
+    ///   `job` in the same list, checked as it is parsed);
     /// - a node's view keeps ([`Node::view_keeps`]) at most 64 paths, none inside another
     ///   (`Derive` refuses nested keeps), each inside its parent's view (`mizu`'s is the whole
     ///   system view);
@@ -676,7 +686,10 @@ impl Config {
             }
             check_program(node)?;
             if let Parent::Supervisor(_) = parent
-                && let Some(g) = node.grants.iter().find(|&&g| g != Grant::Job)
+                && let Some(g) = node
+                    .grants
+                    .iter()
+                    .find(|&&g| g != Grant::Job && g != Grant::App)
             {
                 return error(
                     node.at(node.key_lines.grants),

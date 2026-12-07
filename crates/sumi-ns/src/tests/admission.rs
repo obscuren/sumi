@@ -1,5 +1,7 @@
 //! Host tests of the serving helper's open admission ([`Admission`], spec §10.2, §11.2): the
-//! `on_behalf_of` trust gate, which pid counts, and the per-pid cap.
+//! `on_behalf_of` trust gate, which app counts, and the per-app cap (hardening §4.6). The
+//! fixture's `stamp(pid)` puts each pid in an app of its own (the app id is the pid);
+//! `stamp_in` puts several in one.
 
 use std::cell::Cell;
 use std::vec;
@@ -10,11 +12,11 @@ use sumi_proto::dir::NODE;
 use sumi_proto::header::HEADER_LEN;
 use sumi_proto::{BAD_MESSAGE, BAD_PATH, NOT_FOUND, Status, from_error, kind};
 
-use crate::CONNECTIONS_PER_PID;
+use crate::CONNECTIONS_PER_APP;
 use crate::admission::{Admission, serve_failure};
 use crate::server::{Next, Op};
 
-use super::handler::{open_msg, stamp};
+use super::handler::{open_msg, stamp, stamp_in};
 
 const MA: u64 = 10;
 const CLIENT: u64 = 20;
@@ -33,7 +35,7 @@ fn admit(
         seen.set(Some(open.on_behalf_of.map(|s| s.pid)));
         Ok(kind::FILE)
     });
-    (result.map(|(open, _)| open.pid), seen.get())
+    (result.map(|(open, _)| open.app), seen.get())
 }
 
 #[test]
@@ -90,7 +92,7 @@ fn a_node_open_is_admitted_only_on_outgoing() {
         flags.set(Some(open.flags));
         Ok(kind::DIR)
     });
-    assert_eq!(result.map(|(open, k)| (open.pid, k)), Ok((MA, kind::DIR)));
+    assert_eq!(result.map(|(open, k)| (open.app, k)), Ok((MA, kind::DIR)));
     assert_eq!(flags.get(), Some(NODE));
     // A plain open on an accepted connection still passes.
     assert_eq!(
@@ -100,28 +102,83 @@ fn a_node_open_is_admitted_only_on_outgoing() {
 }
 
 #[test]
-fn the_per_pid_cap_refuses_the_65th() {
+fn the_per_app_cap_refuses_the_65th() {
     let mut a = Admission::new();
     let msg = open_msg(0, "hello", Some(stamp(33)));
-    for _ in 0..CONNECTIONS_PER_PID {
+    for _ in 0..CONNECTIONS_PER_APP {
         assert_eq!(admit(&mut a, &msg, true, &stamp(MA)).0, Ok(33));
     }
     // The 65th is refused before the handler is asked.
-    let (pid, seen) = admit(&mut a, &msg, true, &stamp(MA));
-    assert_eq!((pid, seen), (Err(from_error(Error::NoMemory)), None));
+    let (app, seen) = admit(&mut a, &msg, true, &stamp(MA));
+    assert_eq!((app, seen), (Err(from_error(Error::NoMemory)), None));
     // Others are not affected.
     assert_eq!(admit(&mut a, &msg, false, &stamp(CLIENT)).0, Ok(CLIENT));
     // A connection that closes (or whose OnOpen could not be written) makes room.
     a.closed(33);
-    assert_eq!(a.count(33), CONNECTIONS_PER_PID - 1);
+    assert_eq!(a.count(33), CONNECTIONS_PER_APP - 1);
     assert_eq!(admit(&mut a, &msg, true, &stamp(MA)).0, Ok(33));
+}
+
+/// Hardening §4.6: the allowance is the app's, not each process's. Two processes of app 7
+/// share 64 connections, whichever sends the 65th, and whether they open on an accepted
+/// connection or `ma` forwards for them on `outgoing`; app 8 is not affected.
+#[test]
+fn one_app_gets_one_allowance() {
+    let mut a = Admission::new();
+    let plain = open_msg(0, "hello", None);
+    for i in 0..CONNECTIONS_PER_APP as u64 {
+        let pid = 10 + i % 2;
+        assert_eq!(admit(&mut a, &plain, false, &stamp_in(pid, 7)).0, Ok(7));
+    }
+    assert_eq!(a.count(7), CONNECTIONS_PER_APP);
+    let no_memory = Err(from_error(Error::NoMemory));
+    for pid in [10, 11] {
+        assert_eq!(
+            admit(&mut a, &plain, false, &stamp_in(pid, 7)),
+            (no_memory, None)
+        );
+        let forwarded = open_msg(0, "hello", Some(stamp_in(pid, 7)));
+        assert_eq!(
+            admit(&mut a, &forwarded, true, &stamp(MA)),
+            (no_memory, None)
+        );
+    }
+    // Another app has its own allowance.
+    assert_eq!(admit(&mut a, &plain, false, &stamp_in(12, 8)).0, Ok(8));
+    assert_eq!(admit(&mut a, &plain, false, &stamp_in(10, 8)).0, Ok(8));
+    assert_eq!((a.count(7), a.count(8)), (CONNECTIONS_PER_APP, 2));
+    // A connection of either process closing makes room for both.
+    a.closed(7);
+    assert_eq!(admit(&mut a, &plain, false, &stamp_in(11, 7)).0, Ok(7));
+    assert_eq!(
+        admit(&mut a, &plain, false, &stamp_in(10, 7)),
+        (no_memory, None)
+    );
+}
+
+/// A connection the service hands out itself ([`Admission::adopt`]) counts for its app like an
+/// admitted open, up to the same cap, and is given back the same way.
+#[test]
+fn adopted_connections_share_the_allowance() {
+    let mut a = Admission::new();
+    let plain = open_msg(0, "hello", None);
+    for _ in 0..CONNECTIONS_PER_APP - 1 {
+        assert!(a.adopt(7));
+    }
+    assert_eq!(admit(&mut a, &plain, false, &stamp_in(10, 7)).0, Ok(7));
+    assert!(!a.adopt(7));
+    assert_eq!(a.count(7), CONNECTIONS_PER_APP);
+    assert!(a.adopt(8));
+    a.closed(7);
+    assert!(a.adopt(7));
+    assert!(!a.adopt(7));
 }
 
 #[test]
 fn a_refused_open_counts_for_nothing() {
     let mut a = Admission::new();
     let msg = open_msg(0, "nothing", None);
-    for _ in 0..2 * CONNECTIONS_PER_PID {
+    for _ in 0..2 * CONNECTIONS_PER_APP {
         let result = a.open(&msg, 1, false, &stamp(CLIENT), |_| Err(NOT_FOUND));
         assert_eq!(result.err(), Some(NOT_FOUND));
     }

@@ -605,7 +605,7 @@ impl From<SpawnError> for Error {
 
 /// The stamp on every bootstrap message: the kernel's (pid 0, uid 0, gid 0).
 fn kernel_stamp() -> Stamp {
-    Identity::ROOT.stamp(0)
+    Identity::ROOT.stamp(0, 0)
 }
 
 /// Whether `names` holds `n` distinct names, each of at most `SPAWN_NAME_MAX` bytes and
@@ -799,7 +799,7 @@ mod tests {
     };
 
     fn child_job(limits: JobLimits) -> Arc<Job> {
-        Job::new_child(&Job::root(), limits).expect("room for a job")
+        Job::new_child(&Job::root(), limits, false).expect("room for a job")
     }
 
     /// A memory object charged to `job` holding `elf`.
@@ -1337,7 +1337,7 @@ mod tests {
         .expect("blocker loads");
         set_level(&blocker, 24);
         // The go-ahead, now that it runs at 24.
-        let mut m = Message::new(&ours, Identity::ROOT.stamp(1), 2, 0).expect("room");
+        let mut m = Message::new(&ours, Identity::ROOT.stamp(1, 1), 2, 0).expect("room");
         m.bytes_mut().copy_from_slice(b"go");
         ours.write(m, &mut HandleTable::new(&job), &[])
             .expect("the go-ahead");
@@ -1695,7 +1695,7 @@ mod tests {
     /// Starts `fpu_tls` in `job` with `args` as its one message.
     fn fpu_tls_args(job: &Arc<Job>, args: &[u8]) -> (Arc<Process>, Arc<End>) {
         let (ours, theirs) = channel::create(job).expect("room for a channel");
-        let mut m = Message::new(&ours, Identity::ROOT.stamp(1), args.len(), 0).expect("room");
+        let mut m = Message::new(&ours, Identity::ROOT.stamp(1, 1), args.len(), 0).expect("room");
         m.bytes_mut().copy_from_slice(args);
         ours.write(m, &mut HandleTable::new(job), &[])
             .expect("the seed");
@@ -1803,7 +1803,7 @@ mod tests {
         drop(note);
         assert_eq!(read_one(held_end), b"hold");
         let moved = (smp::cores() >= 2).then(|| move_between_cores(held));
-        let mut m = Message::new(held_end, Identity::ROOT.stamp(1), 2, 0).expect("room");
+        let mut m = Message::new(held_end, Identity::ROOT.stamp(1, 1), 2, 0).expect("room");
         m.bytes_mut().copy_from_slice(b"go");
         held_end
             .write(m, &mut HandleTable::new(&job), &[])

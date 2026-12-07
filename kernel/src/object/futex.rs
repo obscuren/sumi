@@ -331,7 +331,8 @@ mod tests {
     /// Starts `futex_rules` in a new job, in `mode`, with a control channel; returns the job,
     /// the process and our end of the channel.
     fn start(mode: &str) -> (Arc<Job>, Arc<Process>, Arc<End>) {
-        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
+        let job =
+            Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job");
         let (ours, theirs) = channel::create(&job).expect("room for a channel");
         let mut names = Vec::from(mode.as_bytes());
         names.extend_from_slice(b"\0ctl\0debug_log\0");
@@ -371,7 +372,7 @@ mod tests {
     /// Writes `bytes` to `end`.
     fn send(end: &End, bytes: &[u8]) {
         let job = Job::root();
-        let mut m = Message::new(end, Identity::ROOT.stamp(1), bytes.len(), 0).expect("room");
+        let mut m = Message::new(end, Identity::ROOT.stamp(1, 1), bytes.len(), 0).expect("room");
         m.bytes_mut().copy_from_slice(bytes);
         end.write(m, &mut HandleTable::new(&job), &[])
             .expect("the peer is open");

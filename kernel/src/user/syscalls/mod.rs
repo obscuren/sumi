@@ -76,7 +76,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_SPAWN => spawn(args[0]),
         SYS_PROCESS_STATUS => process_status(args[0], args[1]),
         SYS_PROCESS_KILL => process_kill(args[0]),
-        SYS_JOB_CREATE => job_create(args[0], args[1]),
+        SYS_JOB_CREATE => job_create(args[0], args[1], args[2]),
         SYS_JOB_LIST => job_list(args[0], args[1], args[2]),
         SYS_JOB_KILL => job_kill(args[0]),
         SYS_JOB_OPEN_PROCESS => job_open_process(args[0], args[1]),

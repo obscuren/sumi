@@ -1006,11 +1006,13 @@ mod tests {
             ExitStatus::Exited(0)
         );
         // One channel round trip: a ping one way, a pong back.
-        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
+        let job =
+            Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job");
         let mut table = HandleTable::new(&job);
         let (a, b) = channel::create(&job).expect("room for a channel");
         let send = |from: &Arc<channel::End>, table: &mut HandleTable, bytes: &[u8]| {
-            let mut m = Message::new(from, Identity::ROOT.stamp(1), bytes.len(), 0).expect("room");
+            let mut m =
+                Message::new(from, Identity::ROOT.stamp(1, 1), bytes.len(), 0).expect("room");
             m.bytes_mut().copy_from_slice(bytes);
             from.write(m, table, &[]).expect("the peer is open");
         };

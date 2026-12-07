@@ -2456,7 +2456,8 @@ mod tests {
 
         WORST_LATENESS.store(0, Ordering::SeqCst);
         DEADLINE_WAKES.store(0, Ordering::SeqCst);
-        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
+        let job =
+            Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job");
         // The spinner and the sleeper share this core: the others are kept busy, so the new
         // spinner comes here (as few ready threads as anywhere, and this core is looked at
         // first), and nothing moves either afterwards.
@@ -2782,7 +2783,8 @@ mod tests {
             );
             yield_now();
         }
-        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
+        let job =
+            Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job");
         let timer =
             Timer::new(&job, &crate::object::timer::TimerCount::new()).expect("room for a timer");
         timer.set(deadline);

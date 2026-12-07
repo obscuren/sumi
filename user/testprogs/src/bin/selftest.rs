@@ -9,6 +9,16 @@
 //!    `/boot/bin/nschild` into a job below this one's): it sees `NOT_FOUND` for `/boot` and
 //!    `/dev`, `BAD_PATH` for `/svc/../boot`, and an `Echo` through `/svc/echo` comes back.
 //! 3. `echo_call`: `call` on `/svc/echo` returns the bytes.
+//! 3a. `app_allowance` (hardening spec §4.6: allowances are per app): `job_create` of
+//!     `job` with `JOB_NEW_APP` is `AccessDenied` (this program's `job` has no `APP`). Then
+//!     `opener` (`/boot/bin/opener`) is spawned twice, each into its own job made below `job`
+//!     without the flag, so both are in this program's app, each with a view keeping
+//!     `/svc/echo`. The first opens `/svc/echo` until refused (or 100 times) and keeps the
+//!     connections: it gets 1 to 64 (this program closed its own echo connections first). The
+//!     second, while the first holds them, gets 0: the echo service's 64 are the app's, not
+//!     each process's. Once both have ended, the second runs again (a new `opener` in a new
+//!     job of the app) and gets at least 1 (tried up to [`AGAIN_TRIES`] times, 100 ms apart,
+//!     while the echo service reads the first one's closed connections).
 //! 4. `crashy_backoff_and_give_up` (Review Focus 5): `/svc/crashy`, reopened after each
 //!    `PEER_CLOSED`, answers with exactly 4 distinct pids; from the request that arms each
 //!    instance's crash to the next instance's first answer is at least 150, 250 and 450 ms
@@ -28,6 +38,11 @@
 //!    `virtio-blk` running (`pci 00:03.0 1af4:1042`), each with 0 restarts.
 //! 8. `disk_info` (the disk is `/dev/blk0`, the 4 MiB image xtask writes: sector `n` starts
 //!    with `SUMI` and `n`): `GetInfo` is 8192 sectors of 512 bytes, not read-only.
+//! 8a. `drivers_in_fudebako_app` (the task 6 ruling: `fudebako` starts its drivers without
+//!     `JOB_NEW_APP`, since it holds no `APP`): the stamp on `/dev/blk0`'s `GetInfo` reply
+//!     (the `virtio-blk` driver, the pid `List` shows) has the app of the stamp on
+//!     `/svc/devices`' `List` reply (`fudebako`), from another pid; `/svc/echo`'s reply is
+//!     from another app (each supervised service is an app of its own).
 //! 9. `disk_read`: sector 7 reads `SUMI` and 7.
 //! 10. `disk_write_flush`: a pattern written to sector 100, `Flush`, read back.
 //! 11. `disk_rules`: a read at offset 100 is `Invalid`; 16 reads of 64 KiB in flight on one
@@ -92,11 +107,12 @@ use sumi_proto::{
 };
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
-    Error, Handle, JobLimits, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
-    STATUS_EXITED, bootstrap, call, channel_create, channel_read, channel_write, clock_get,
-    deadline_after, debug_format, debug_write, file, handle_close, handle_duplicate, job_create,
-    job_kill, ns, port_create, port_wait, process_status, quota_create, quota_used, rights, spawn,
-    timer_create, timer_set, vmo_create, vmo_read, vmo_write, wait_async, wait_one,
+    Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
+    SIG_SIGNALED, STATUS_EXITED, Stamp, bootstrap, call, channel_create, channel_read,
+    channel_write, clock_get, deadline_after, debug_format, debug_write, file, handle_close,
+    handle_duplicate, job_create, job_kill, ns, port_create, port_wait, process_status,
+    quota_create, quota_used, rights, spawn, timer_create, timer_set, vmo_create, vmo_read,
+    vmo_write, wait_async, wait_one,
 };
 
 const MS: u64 = 1_000_000;
@@ -118,6 +134,10 @@ const CRASHY_INSTANCES: usize = 4;
 const CRASHY_GAPS_MS: [u64; 3] = [150, 250, 450];
 /// How long opens must answer `UNAVAILABLE` once `crashy` is given up on.
 const GIVEN_UP_NS: u64 = 2 * SECOND;
+/// How often `app_allowance` starts the second `opener` again before giving up on room.
+const AGAIN_TRIES: usize = 20;
+/// The echo service's allowance per app (`sumi_ns::CONNECTIONS_PER_APP`).
+const ECHO_PER_APP: u32 = 64;
 /// The bytes the keeper keeps, and the quota they are kept against.
 const KEEP_BYTES: usize = 10_000;
 const KEEP_QUOTA_PAGES: u64 = 4;
@@ -285,7 +305,7 @@ fn narrowing(env: &Env) -> Result<(), String> {
         ..JobLimits::UNLIMITED
     };
     let made = (
-        job_create(env.job, &limits),
+        job_create(env.job, &limits, 0),
         channel_create(),
         handle_duplicate(env.log, rights::WRITE | rights::TRANSFER),
     );
@@ -377,6 +397,143 @@ fn echo_call(env: &Env) -> Result<(), String> {
     close(&[conn]);
     let back = back.map_err(|e| format!("Echo: {e:?}"))?;
     ensure(back == payload, || format!("Echo gave {back:?}"))
+}
+
+/// One `opener` (see `app_allowance`): its job, process and `report` channel.
+struct Opener {
+    job: Handle,
+    process: Handle,
+    report: Handle,
+}
+
+impl Opener {
+    /// Starts `opener` from `elf` in a new job below `env.job` (in this program's app), with
+    /// a view keeping `/svc/echo`.
+    fn start(env: &Env, elf: Handle) -> Result<Opener, String> {
+        let quota = quota_create(16).map_err(|e| format!("quota: {e:?}"))?;
+        let view = ns::derive(env.view, &["/svc/echo"], &[], quota, deadline())
+            .map_err(|s| format!("derive: {}", st(s)))?;
+        let limits = JobLimits {
+            processes: 1,
+            ..JobLimits::UNLIMITED
+        };
+        let made = (
+            job_create(env.job, &limits, 0),
+            channel_create(),
+            handle_duplicate(env.log, rights::WRITE | rights::TRANSFER),
+        );
+        let (Ok(job), Ok((ours, theirs)), Ok(log)) = made else {
+            let (j, c, l) = made;
+            for h in [j.ok(), l.ok()].into_iter().flatten() {
+                close(&[h]);
+            }
+            if let Ok((a, b)) = c {
+                close(&[a, b]);
+            }
+            close(&[view]);
+            return Err("no job, channel or log for opener".to_string());
+        };
+        match spawn(
+            job,
+            elf,
+            &[log, view, theirs],
+            b"debug_log\0ns\0report\0",
+            "opener",
+            None,
+        ) {
+            Ok((_, process)) => Ok(Opener {
+                job,
+                process,
+                report: ours,
+            }),
+            Err(e) => {
+                close(&[log, view, theirs, ours, job]);
+                Err(format!("spawn opener: {e:?}"))
+            }
+        }
+    }
+
+    /// How many connections to `/svc/echo` it holds, as it reports.
+    fn count(&self) -> Result<u32, String> {
+        let mut report = [0u8; 4];
+        let mut info = MsgInfo::default();
+        wait_one(self.report, SIG_READABLE | SIG_PEER_CLOSED, deadline())
+            .and_then(|_| channel_read(self.report, &mut report, &mut [], &mut info))
+            .map_err(|e| format!("no report from opener: {e:?}"))?;
+        ensure(info.bytes == 4, || {
+            format!("a report of {} bytes", info.bytes)
+        })?;
+        Ok(u32::from_le_bytes(report))
+    }
+
+    /// Closes `report`, so it exits and lets go of its connections; waits for that.
+    fn finish(self) -> Result<(), String> {
+        close(&[self.report]);
+        let exited = wait_one(self.process, SIG_EXITED, deadline())
+            .and_then(|_| process_status(self.process));
+        let _ = job_kill(self.job);
+        close(&[self.process, self.job]);
+        ensure(
+            exited.is_ok_and(|s| s.state == STATUS_EXITED && s.code == 0),
+            || format!("opener ended {exited:?}"),
+        )
+    }
+}
+
+fn app_allowance(env: &Env) -> Result<(), String> {
+    let limits = JobLimits {
+        processes: 1,
+        ..JobLimits::UNLIMITED
+    };
+    let minted = job_create(env.job, &limits, JOB_NEW_APP);
+    if let Ok(j) = minted {
+        close(&[j]);
+    }
+    ensure(minted.err() == Some(Error::AccessDenied), || {
+        format!("job_create with JOB_NEW_APP and no APP: {minted:?}")
+    })?;
+    let (elf, _) =
+        get_vmo(env, "/boot/bin/opener", None).map_err(|s| format!("GetVmo opener: {}", st(s)))?;
+    let result = (|| {
+        let first = Opener::start(env, elf)?;
+        let one = first.count();
+        let second = match Opener::start(env, elf) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = first.finish();
+                return Err(e);
+            }
+        };
+        let two = second.count();
+        let (done_first, done_second) = (first.finish(), second.finish());
+        let (one, two) = (one?, two?);
+        done_first?;
+        done_second?;
+        ensure((1..=ECHO_PER_APP).contains(&one), || {
+            format!("the first opener got {one} connections")
+        })?;
+        ensure(two == 0, || {
+            format!("the second opener got {two} beside the first's {one}: per process?")
+        })?;
+        // Room again once the first let go.
+        for attempt in 1..=AGAIN_TRIES {
+            let again = Opener::start(env, elf)?;
+            let n = again.count();
+            again.finish()?;
+            let n = n?;
+            if n >= 1 {
+                let _ = debug_format(
+                    env.log,
+                    format_args!("app_allowance: {one}, then {two}, then {n} (try {attempt})"),
+                );
+                return Ok(());
+            }
+            sleep(100 * MS);
+        }
+        Err("no room for the app after the first opener ended".to_string())
+    })();
+    close(&[elf]);
+    result
 }
 
 fn crashy_backoff_and_give_up(env: &Env) -> Result<(), String> {
@@ -807,6 +964,56 @@ fn disk_info(env: &Env) -> Result<(), String> {
     })();
     close(&[conn]);
     result
+}
+
+/// The stamp on the reply to `request` (whole, with its header) on `conn`.
+fn reply_stamp(conn: Handle, request: &mut [u8], what: &str) -> Result<Stamp, String> {
+    let mut reply = vec![0u8; sumi_abi::MSG_MAX_BYTES];
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let info = call(conn, request, &[], &mut reply, &mut handles, deadline())
+        .map_err(|e| format!("{what}: {e:?}"))?;
+    close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
+    Ok(info.stamp)
+}
+
+/// The stamp on a reply to the header-only request `encode` writes, on a connection to `path`.
+fn stamp_from(
+    env: &Env,
+    path: &str,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+) -> Result<Stamp, String> {
+    let mut request = vec![0u8; HEADER_LEN + 64];
+    let n = encode(&mut request).map_err(|s| format!("encode for {path}: {}", st(s)))?;
+    let conn = open(env, path)?;
+    let stamp = reply_stamp(conn, &mut request[..n], path);
+    close(&[conn]);
+    stamp
+}
+
+fn drivers_in_fudebako_app(env: &Env) -> Result<(), String> {
+    let fudebako = stamp_from(env, "/svc/devices", |b| List.encode(b))?;
+    let blk = stamp_from(env, "/dev/blk0", |b| GetInfo.encode(b))?;
+    let echo = stamp_from(env, "/svc/echo", |b| Echo { bytes: b"app" }.encode(b))?;
+    let conn = open(env, "/svc/devices")?;
+    let drivers = list_drivers(conn);
+    close(&[conn]);
+    let drivers = drivers?;
+    let d = driver(&drivers, "virtio-blk")?;
+    ensure(d.4 == blk.pid && blk.pid != fudebako.pid, || {
+        format!(
+            "/dev/blk0 answered from pid {}, virtio-blk is {}, fudebako {}",
+            blk.pid, d.4, fudebako.pid
+        )
+    })?;
+    ensure(blk.app == fudebako.app && fudebako.app != 0, || {
+        format!(
+            "virtio-blk is in app {}, fudebako in app {}",
+            blk.app, fudebako.app
+        )
+    })?;
+    ensure(echo.app != fudebako.app && echo.app != 0, || {
+        format!("echo is in app {}, as fudebako", echo.app)
+    })
 }
 
 fn disk_read(env: &Env) -> Result<(), String> {
@@ -1373,15 +1580,17 @@ fn main() -> i64 {
         job,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 17] = [
+    let checks: [(&str, Check); 19] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
         ("echo_call", echo_call),
+        ("app_allowance", app_allowance),
         ("crashy_backoff_and_give_up", crashy_backoff_and_give_up),
         ("quota_keeper", quota_keeper),
         ("garbage_handles", garbage_handles),
         ("devices_list", devices_list),
         ("disk_info", disk_info),
+        ("drivers_in_fudebako_app", drivers_in_fudebako_app),
         ("disk_read", disk_read),
         ("disk_write_flush", disk_write_flush),
         ("disk_rules", disk_rules),

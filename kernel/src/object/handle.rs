@@ -240,7 +240,7 @@ impl HandleTable {
 
 #[cfg(feature = "ktest")]
 mod tests {
-    use sumi_abi::JobLimits;
+    use sumi_abi::{JobLimits, KERNEL_BYTES_PER_HANDLE_MAX};
 
     use super::*;
     use crate::ktest::ktest;
@@ -395,8 +395,24 @@ mod tests {
         assert!(t.insert(Object::DebugLog, W).is_ok());
     });
 
+    ktest!(per_handle_bound_holds, {
+        // What one handle `ma` holds may cost its job at most: its table slot, an observation
+        // through it, and its half of a channel (`sumi-ns` sizes `ma`'s reserve from it).
+        let cost = size_of::<Slot>() as u64
+            + crate::object::wait::OBSERVER_BYTES
+            + crate::object::channel::CHANNEL_BYTES / 2;
+        crate::klog::kinfo!(
+            tag: "handle",
+            "one handle costs at most {cost} of {KERNEL_BYTES_PER_HANDLE_MAX} kernel bytes"
+        );
+        assert!(
+            cost <= KERNEL_BYTES_PER_HANDLE_MAX,
+            "{cost} > {KERNEL_BYTES_PER_HANDLE_MAX}"
+        );
+    });
+
     ktest!(table_growth_is_charged, {
-        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
         let mut t = HandleTable::new(&job);
         assert_eq!(job.usage().kernel_bytes, 0);
         t.insert(Object::DebugLog, W).unwrap();
@@ -415,6 +431,7 @@ mod tests {
                 kernel_bytes: 0,
                 ..JobLimits::UNLIMITED
             },
+            false,
         )
         .unwrap();
         let mut t = HandleTable::new(&tight);

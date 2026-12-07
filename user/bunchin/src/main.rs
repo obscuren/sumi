@@ -91,6 +91,8 @@ fn main() -> i64 {
     let ctx = Ctx {
         log,
         job,
+        // A supervisor's `job` holds `APP`: each child is an app of its own.
+        new_apps: true,
         view,
         scope,
         port,

@@ -908,7 +908,7 @@ mod tests {
     });
 
     ktest!(user_space_frames_are_charged, {
-        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
         let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         let free = pmm::free_frames();
         let mut user = AddressSpace::new_user(&job).expect("a PML4 frame");
@@ -932,6 +932,7 @@ mod tests {
                     frames: limit,
                     ..JobLimits::UNLIMITED
                 },
+                false,
             )
             .unwrap();
             let mut user = AddressSpace::new_user(&tight).expect("a PML4 frame");
@@ -991,7 +992,7 @@ mod tests {
 
     fn killed_mapper() {
         const PAGES: u64 = 2048;
-        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
         // Device memory far above RAM, below MAXPHYADDR (at least 36 bits).
         let object = MemoryObject::create_physical(&job, 0xE_0000_0000, PAGES * PAGE_SIZE)
             .expect("a free range");
@@ -1032,8 +1033,8 @@ mod tests {
     });
 
     ktest!(mapped_objects_stay_the_objects, {
-        let owner = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
-        let mapper = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let owner = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
+        let mapper = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
         let free = pmm::free_frames();
         let vmo = MemoryObject::create(&owner, 0x2000).expect("room");
         vmo.write(0, b"shared").unwrap();
@@ -1119,7 +1120,7 @@ mod tests {
     });
 
     ktest!(object_wx_across_spaces, {
-        let owner = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let owner = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
         let vmo = MemoryObject::create(&owner, 0x2000).expect("room");
         let mut a = AddressSpace::new_user(&owner).expect("a PML4 frame");
         let mut b = AddressSpace::new_user(&owner).expect("a PML4 frame");
@@ -1171,6 +1172,7 @@ mod tests {
                 frames: 4,
                 ..JobLimits::UNLIMITED
             },
+            false,
         )
         .unwrap();
         let mut c = AddressSpace::new_user(&tight).expect("a PML4 frame");
@@ -1190,7 +1192,7 @@ mod tests {
     });
 
     ktest!(object_dies_with_its_last_mapping, {
-        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
         let free = pmm::free_frames();
         let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
         let vmo = MemoryObject::create(&job, 0x3000).expect("room");
@@ -1206,7 +1208,7 @@ mod tests {
     });
 
     ktest!(failed_map_object_leaves_nothing_mapped, {
-        let owner = Job::new_child(&Job::root(), JobLimits::UNLIMITED).unwrap();
+        let owner = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
         let vmo = MemoryObject::create(&owner, 0x2000).expect("room");
         // No room for the record.
         let no_heap = Job::new_child(
@@ -1215,6 +1217,7 @@ mod tests {
                 kernel_bytes: MAPPING_BYTES - 1,
                 ..JobLimits::UNLIMITED
             },
+            false,
         )
         .unwrap();
         let mut space = AddressSpace::new_user(&no_heap).expect("a PML4 frame");
@@ -1236,6 +1239,7 @@ mod tests {
                 frames: 4,
                 ..JobLimits::UNLIMITED
             },
+            false,
         )
         .unwrap();
         let mut space = AddressSpace::new_user(&tight).expect("a PML4 frame");

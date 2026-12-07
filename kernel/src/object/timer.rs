@@ -444,7 +444,7 @@ mod tests {
 
     ktest!(timer_rules_hold, {
         let job = job();
-        let spawn_into = Job::new_child(&job, JobLimits::UNLIMITED).expect("room for a job");
+        let spawn_into = Job::new_child(&job, JobLimits::UNLIMITED, false).expect("room for a job");
         let image = MemoryObject::create(&job, TEST_BLOCKER_ELF.len() as u64).expect("room");
         image.write(0, TEST_BLOCKER_ELF).expect("in range");
         let (_, program) = user_process::spawn(

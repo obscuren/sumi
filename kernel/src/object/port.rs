@@ -739,7 +739,7 @@ mod tests {
     });
 
     fn job_child(job: &Arc<Job>) -> Arc<Job> {
-        Job::new_child(job, JobLimits::UNLIMITED).expect("room for a job")
+        Job::new_child(job, JobLimits::UNLIMITED, false).expect("room for a job")
     }
 
     ktest!(user_packet_charged, {
@@ -776,6 +776,7 @@ mod tests {
                 kernel_bytes: PORT_BYTES,
                 ..JobLimits::UNLIMITED
             },
+            false,
         )
         .expect("room for a job");
         let port = Port::new(&tight).expect("room for the port alone");

@@ -19,7 +19,7 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::fmt;
 
-use sumi_abi::{HARDWARE_AUTHORITY_RIGHTS, JOB_RIGHTS};
+use sumi_abi::{APP_JOB_RIGHTS, HARDWARE_AUTHORITY_RIGHTS, JOB_NEW_APP, JOB_RIGHTS};
 use sumi_config::{Grant, Kind, Node};
 use sumi_proto::{Status, dir, from_error};
 use sumi_supervise::{Action, ChildSpec, ChildState, Ended, Policy, Supervisor};
@@ -54,8 +54,15 @@ const PROCESS_KEPT: u32 = rights::WAIT | rights::MANAGE;
 pub struct Ctx<'a> {
     /// Its debug log: it logs through it, and each child gets a duplicate.
     pub log: Handle,
-    /// The job its children's jobs are made below (`SPAWN`).
+    /// The job its children's jobs are made below (`SPAWN`; and `APP` if `new_apps`).
     pub job: Handle,
+    /// Whether each child's job starts a new app of its own (`JOB_NEW_APP`, hardening §4.6),
+    /// which needs `APP` on `job`: `true` for `mizu` and `bunchin`, whose `job` holds it.
+    /// `false` for `fudebako`: a supervisor without `APP` must not mint apps (its `job` has
+    /// none, and `job_create` would refuse), and its drivers lose nothing by running inside
+    /// its app, since they get an empty namespace and never use `ma`. Never a fallback: a
+    /// supervisor that says `true` without `APP` fails every start, visibly.
+    pub new_apps: bool,
     /// A connection to its own view's root: children's views are derived from it, and
     /// programs are read from its `/boot`.
     pub view: Handle,
@@ -297,8 +304,9 @@ fn start_steps(
 ) -> Result<Handle, StartError> {
     let log = handle_duplicate(ctx.log, LOG_RIGHTS).map_err(kernel("debug_log"))?;
     boot.push("debug_log", log);
-    // 1. A fresh job.
-    let j = job_create(ctx.job, &node.limits.to_job_limits()).map_err(kernel("job"))?;
+    // 1. A fresh job: a new app if this supervisor starts apps (see `Ctx::new_apps`).
+    let flags = if ctx.new_apps { JOB_NEW_APP } else { 0 };
+    let j = job_create(ctx.job, &node.limits.to_job_limits(), flags).map_err(kernel("job"))?;
     *job = Some(j);
     // 2. The view.
     let quota = quota_create(VIEW_QUOTA_PAGES).map_err(kernel("derive"))?;
@@ -354,9 +362,15 @@ fn start_steps(
             ns::bind_scope(scope, bind, deadline_after(REQUEST_NS)).map_err(protocol("bind"))?;
         boot.push("ns_bind", conn);
     }
-    // 5. Grants.
+    // 5. Grants. A supervisor's `job` holds `APP` (it starts its children as apps); any
+    // other child's only if the config says `app` (hardening §4.6), so it cannot mint apps.
     if node.kind == Kind::Supervisor || node.grants.contains(&Grant::Job) {
-        let own = handle_duplicate(j, JOB_RIGHTS).map_err(kernel("grants"))?;
+        let rights = if node.kind == Kind::Supervisor || node.grants.contains(&Grant::App) {
+            APP_JOB_RIGHTS
+        } else {
+            JOB_RIGHTS
+        };
+        let own = handle_duplicate(j, rights).map_err(kernel("grants"))?;
         boot.push("job", own);
     }
     for (grant, held, rights, name) in [

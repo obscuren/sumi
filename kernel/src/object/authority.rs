@@ -176,7 +176,7 @@ mod tests {
     };
 
     fn child_job() -> alloc::sync::Arc<Job> {
-        Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job")
+        Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job")
     }
 
     /// A memory object charged to `job` holding `elf`.
@@ -218,7 +218,7 @@ mod tests {
         let (sibling_pid, sibling) = idle(&job);
         let (outside_pid, outside) = idle(&other);
         let (ours, theirs) = channel::create(&Job::root()).expect("room for a channel");
-        let mut pids = Message::new(&ours, Identity::ROOT.stamp(0), 16, 0).unwrap();
+        let mut pids = Message::new(&ours, Identity::ROOT.stamp(0, 0), 16, 0).unwrap();
         pids.bytes_mut()[..8].copy_from_slice(&sibling_pid.to_ne_bytes());
         pids.bytes_mut()[8..].copy_from_slice(&outside_pid.to_ne_bytes());
         ours.write(pids, &mut HandleTable::new(&Job::root()), &[])
@@ -302,6 +302,10 @@ mod tests {
         assert!(handles.iter().any(|&(ref object, rights)| {
             matches!(object, Object::HardwareAuthority(_))
                 && rights == sumi_abi::HARDWARE_AUTHORITY_RIGHTS
+        }));
+        // The root job, with `APP`: init starts apps (hardening §4.6).
+        assert!(handles.iter().any(|&(ref object, rights)| {
+            matches!(object, Object::Job(j) if j.is_root()) && rights == sumi_abi::APP_JOB_RIGHTS
         }));
         // The ramdisk: readable and mappable, never writable.
         assert!(handles.iter().any(|&(ref object, rights)| {

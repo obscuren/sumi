@@ -159,7 +159,7 @@ mod tests {
     const SECOND: u64 = 1_000_000_000;
 
     fn child_job(limits: JobLimits) -> Arc<Job> {
-        Job::new_child(&Job::root(), limits).expect("room for a job")
+        Job::new_child(&Job::root(), limits, false).expect("room for a job")
     }
 
     /// Starts `elf` as root in `job` with `handles` named by `names`.
@@ -206,7 +206,7 @@ mod tests {
     /// Writes `bytes` to `end` (charged to the job that created its channel).
     fn send(end: &End, bytes: &[u8]) {
         let job = Job::root();
-        let mut m = Message::new(end, Identity::ROOT.stamp(1), bytes.len(), 0).expect("room");
+        let mut m = Message::new(end, Identity::ROOT.stamp(1, 1), bytes.len(), 0).expect("room");
         m.bytes_mut().copy_from_slice(bytes);
         end.write(m, &mut HandleTable::new(&job), &[])
             .expect("the peer is open");

@@ -1,4 +1,4 @@
-//! Host tests: one per rule of spec §11 for the tree ([`Namespace`]) and the per-pid counter;
+//! Host tests: one per rule of spec §11 for the tree ([`Namespace`]) and the per-app counter;
 //! `ma`'s request handler ([`State`](crate::server::State)) in [`handler`] and [`caps`], and
 //! the serving helper's open admission in [`admission`].
 
@@ -7,14 +7,16 @@ use std::string::{String, ToString};
 use std::vec;
 use std::vec::Vec;
 
-use sumi_abi::Error;
+use sumi_abi::{Error, KERNEL_BYTES_PER_HANDLE_MAX};
 use sumi_proto::dir;
 use sumi_proto::{BAD_MESSAGE, BAD_PATH, NOT_FOUND, UNAVAILABLE};
 use sumi_proto::{from_error, kind};
 
 use crate::{
-    CLIENT_HANDLES, CONNECTIONS_PER_PID, ConnId, Kind, MountId, Namespace, NsError, PerPid,
-    Resolved,
+    ADMIN_NODE_BYTES, CLIENT_HANDLES, CLIENT_HANDLES_PER_APP, CLIENT_NODE_BYTES,
+    CLIENT_NODE_BYTES_PER_APP, CONNECTIONS_PER_APP, ConnId, HANDLE_TABLE, Kind, MA_CAP_FRAMES,
+    MA_CAP_KERNEL_BYTES, MountId, Namespace, NsError, PerApp, Resolved, SCOPE_HANDLES_PER_APP,
+    SCOPE_NODE_BYTES, ma_reserve,
 };
 
 fn m(n: u64) -> MountId {
@@ -582,8 +584,8 @@ fn errors_map_to_protocol_statuses() {
 }
 
 #[test]
-fn per_pid_counts_up_to_its_cap() {
-    let mut p = PerPid::new(3);
+fn per_app_counts_up_to_its_cap() {
+    let mut p = PerApp::new(3);
     assert!(p.try_add(7) && p.try_add(7) && p.try_add(7));
     assert!(!p.try_add(7));
     assert!(p.try_add(8));
@@ -594,13 +596,42 @@ fn per_pid_counts_up_to_its_cap() {
         p.remove(7);
     }
     assert_eq!(p.count(7), 0);
-    // A removal below zero does nothing, and an emptied pid leaves no entry behind.
+    // A removal below zero does nothing, and an emptied app leaves no entry behind.
     p.remove(7);
     assert_eq!(p.count(7), 0);
     p.remove(8);
-    assert_eq!(p.pids(), 0);
-    assert_eq!(CONNECTIONS_PER_PID, 64);
+    assert_eq!(p.apps(), 0);
+    assert_eq!(CONNECTIONS_PER_APP, 64);
     assert_eq!(CLIENT_HANDLES, 3072);
+    assert_eq!(
+        (
+            CLIENT_HANDLES_PER_APP,
+            SCOPE_HANDLES_PER_APP,
+            CLIENT_NODE_BYTES_PER_APP
+        ),
+        (512, 128, 2 << 20)
+    );
+}
+
+/// `ma`'s reserve (hardening §4.3, for Task 7's config) is computed from its own budgets, so
+/// the two cannot drift: frames for every node byte its pools allow, times 1.6 for the heap's
+/// understatement (trust assumption 9), and kernel bytes for a full handle table at the most
+/// one handle may cost; both within `ma`'s caps.
+#[test]
+fn ma_reserve_covers_its_budgets() {
+    let (frames, kernel_bytes) = ma_reserve();
+    let node_bytes = (CLIENT_NODE_BYTES + ADMIN_NODE_BYTES + SCOPE_NODE_BYTES) as u64;
+    assert!(frames * 4096 >= node_bytes * 8 / 5, "{frames} frames");
+    assert!(
+        kernel_bytes >= HANDLE_TABLE as u64 * KERNEL_BYTES_PER_HANDLE_MAX,
+        "{kernel_bytes} kernel bytes"
+    );
+    assert!(frames <= MA_CAP_FRAMES, "{frames} frames");
+    assert!(
+        kernel_bytes <= MA_CAP_KERNEL_BYTES,
+        "{kernel_bytes} kernel bytes"
+    );
+    assert_eq!((MA_CAP_FRAMES, MA_CAP_KERNEL_BYTES), (8192, 8 << 20));
 }
 
 mod admission;

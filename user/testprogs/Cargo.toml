@@ -235,6 +235,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "opener"
+path = "src/bin/opener.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "job_rules"
 path = "src/bin/job_rules.rs"
 test = false

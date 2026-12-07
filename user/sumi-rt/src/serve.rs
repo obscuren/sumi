@@ -9,8 +9,10 @@
 //!   `/`), a malformed open is answered `BAD_MESSAGE`, and the handler decides.
 //!   `on_behalf_of` reaches the handler only for opens that arrived on `outgoing`, whose other
 //!   end only the namespace service holds; anywhere else any client could have written it.
-//! - **Caps** (spec §10.2): at most [`CONNECTIONS_PER_PID`] connections per client pid (the
-//!   trusted `on_behalf_of` on `outgoing`, the stamp elsewhere); beyond that `NoMemory`.
+//! - **Caps** (spec §10.2, hardening §4.6): at most [`CONNECTIONS_PER_APP`] connections per
+//!   client app (the app of the trusted `on_behalf_of` on `outgoing`, of the stamp elsewhere;
+//!   connections the program hands the server with [`Server::adopt`] count too); beyond that
+//!   `NoMemory`.
 //! - **Shedding** (spec §7.4): a connection whose reply write fails (`ShouldWait`: the
 //!   client's queue is full; `NoMemory`: its job cannot pay; or its peer is gone) is closed
 //!   and the handler told.
@@ -37,7 +39,7 @@ use sumi_proto::{OK, Status};
 
 pub use sumi_ns::admission::{Admission, serve_failure};
 pub use sumi_ns::server::{Next, Op};
-pub use sumi_ns::{CONNECTIONS_PER_PID, PerPid};
+pub use sumi_ns::{CONNECTIONS_PER_APP, PerApp};
 
 use crate::{
     Error, Handle, MsgInfo, Packet, SIG_PEER_CLOSED, SIG_READABLE, Stamp, WAIT_FOREVER,
@@ -116,10 +118,11 @@ pub trait Handler {
     fn closed(&mut self, _conn: u64) {}
 }
 
-/// A connection the server accepted.
+/// A connection the server accepted (or adopted).
 struct Conn {
     end: Handle,
-    pid: u64,
+    /// The app it counts for.
+    app: u64,
 }
 
 /// The loop helper (see the module docs).
@@ -175,6 +178,25 @@ impl Server {
     /// How many connections the server holds.
     pub fn connections(&self) -> usize {
         self.conns.len()
+    }
+
+    /// Serves `end`, the server end of a connection the program made itself (no `Open` came
+    /// for it), as an accepted connection counted for `app` like an admitted open; returns its
+    /// key, which the handler sees in its requests. `NoMemory` if `app` is at its cap
+    /// ([`CONNECTIONS_PER_APP`]), or the error of watching it; on an error `end` is the
+    /// caller's still, and nothing is counted.
+    pub fn adopt(&mut self, end: Handle, app: u64) -> Result<u64, Error> {
+        if !self.admission.adopt(app) {
+            return Err(Error::NoMemory);
+        }
+        let conn = self.next;
+        if let Err(e) = wait_async(end, SIG_READABLE | SIG_PEER_CLOSED, self.port, conn) {
+            self.admission.closed(app);
+            return Err(e);
+        }
+        self.next += 1;
+        self.conns.insert(conn, Conn { end, app });
+        Ok(conn)
     }
 
     /// Writes an event (a whole message, no handles) on the accepted connection `conn`
@@ -309,7 +331,7 @@ impl Server {
             Some(conn) => {
                 if let Some(c) = self.conns.remove(&conn) {
                     let _ = handle_close(c.end);
-                    self.admission.closed(c.pid);
+                    self.admission.closed(c.app);
                     handler.closed(conn);
                 }
             }
@@ -380,11 +402,11 @@ impl Server {
         if on_open(end, OK, kind).is_err() {
             // `end` is closed.
             self.released = true;
-            self.admission.closed(open.pid);
+            self.admission.closed(open.app);
             handler.closed(conn);
             return;
         }
-        self.conns.insert(conn, Conn { end, pid: open.pid });
+        self.conns.insert(conn, Conn { end, app: open.app });
         self.watch(conn, handler);
     }
 

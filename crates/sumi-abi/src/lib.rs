@@ -190,22 +190,32 @@ pub const SYS_PROCESS_STATUS: u64 = 20;
 /// has been released. Killing a process that has ended, or is ending, does nothing. Errors:
 /// for `h` `BadHandle`, `WrongType` or `AccessDenied`.
 pub const SYS_PROCESS_KILL: u64 = 21;
-/// `job_create(parent, limits: *const JobLimits)`: creates a job below the job `parent`, which
-/// needs [`rights::SPAWN`], with `limits` (each cap counts the new job's whole subtree, on top
-/// of every ancestor's caps; the priority ceiling is the lowest of its own and every
-/// ancestor's). Its reserves ([`JobLimits::reserve_kernel_bytes`], [`JobLimits::reserve_frames`])
-/// are set aside at `parent` and every job above it as the job is made, for good, until it is
-/// destroyed: a charge inside them never fails, and nothing else can take them. The new job
-/// costs `parent` some kernel memory, charged until it is destroyed: when its last handle is
-/// closed and its last process and child job are gone. Returns its handle, with
-/// [`JOB_RIGHTS`].
+/// `job_create(parent, limits: *const JobLimits, flags)`: creates a job below the job `parent`,
+/// which needs [`rights::SPAWN`], with `limits` (each cap counts the new job's whole subtree, on
+/// top of every ancestor's caps; the priority ceiling is the lowest of its own and every
+/// ancestor's). Its reserves ([`JobLimits::reserve_kernel_bytes`],
+/// [`JobLimits::reserve_frames`]) are set aside at `parent` and every job above it as the job
+/// is made, for good, until it is destroyed: a charge inside them never fails, and nothing else
+/// can take them. The new job costs `parent` some kernel memory, charged until it is
+/// destroyed: when its last handle is closed and its last process and child job are gone.
 ///
-/// Errors: for `parent` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `limits` is not
-/// readable; `Invalid` if `parent` (or a job above it) has been killed, or if a reserve is
-/// above the new job's own cap for that kind; `NoMemory` if `parent` has no room for another
-/// job or its reserves do not fit (at `parent` or any job above it, the root's pools
-/// included), the tree would grow deeper than [`JOB_DEPTH_MAX`] levels below the root job, or
-/// the caller's handle table is full.
+/// The new job belongs to an **app**: with [`JOB_NEW_APP`] in `flags` it starts a new one,
+/// whose id is the new job's own id (never reused in a boot), which needs [`rights::APP`] on
+/// `parent`; without it, it is in `parent`'s app. The root job is an app. The kernel stamps the
+/// sender's app on every message ([`Stamp::app`]), and services count their allowances per app,
+/// so a program gets no fresh ones by starting processes or sub-jobs.
+///
+/// Returns the new job's handle: with [`APP_JOB_RIGHTS`] if `parent`'s handle holds
+/// [`rights::APP`], else with [`JOB_RIGHTS`], so a holder without `APP` can never start an app,
+/// however deep it nests jobs.
+///
+/// Errors: for `parent` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` for a bit of
+/// `flags` other than [`JOB_NEW_APP`]; `AccessDenied` for [`JOB_NEW_APP`] if `parent` lacks
+/// [`rights::APP`]; `Fault` if `limits` is not readable; `Invalid` if `parent` (or a job above
+/// it) has been killed, or if a reserve is above the new job's own cap for that kind;
+/// `NoMemory` if `parent` has no room for another job or its reserves do not fit (at `parent`
+/// or any job above it, the root's pools included), the tree would grow deeper than
+/// [`JOB_DEPTH_MAX`] levels below the root job, or the caller's handle table is full.
 pub const SYS_JOB_CREATE: u64 = 22;
 /// `job_list(h, pids_out: *mut u64, cap)`: writes the pids of the live processes in the job
 /// `h` and every job below it to `pids_out`, at most `cap` of them, and returns how many there
@@ -643,6 +653,17 @@ pub const PROCESS_RIGHTS: u32 =
 /// The rights of a job handle `job_create` returns: never `INSPECT`, and no `WAIT` (a job has
 /// no signals).
 pub const JOB_RIGHTS: u32 = rights::SPAWN | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a job handle `job_create` returns when the parent's handle holds
+/// [`rights::APP`], and of init's `root_job`: [`JOB_RIGHTS`] and `APP`.
+pub const APP_JOB_RIGHTS: u32 = JOB_RIGHTS | rights::APP;
+/// `job_create` flag: the new job starts a new app (see [`SYS_JOB_CREATE`]). Needs
+/// [`rights::APP`] on the parent's handle.
+pub const JOB_NEW_APP: u64 = 1;
+/// The most kernel bytes one handle the namespace service holds may cost its job: a table slot,
+/// an observation and half a channel (a kernel test checks it against the kernel's own
+/// sizes: 564 bytes when it was set, so the planned 512 was raised to the next power of two).
+/// `sumi-ns` sizes `ma`'s kernel-bytes reserve from it.
+pub const KERNEL_BYTES_PER_HANDLE_MAX: u64 = 1024;
 /// The rights of a process handle `job_open_process` returns: never `INSPECT`.
 pub const OPENED_PROCESS_RIGHTS: u32 =
     rights::WAIT | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER;
@@ -724,8 +745,11 @@ pub mod rights {
     pub const SPAWN_AS: u32 = 1 << 10;
     /// On the hardware authority: allows creating hardware objects.
     pub const HARDWARE: u32 = 1 << 11;
+    /// On a job: allows `job_create` with `JOB_NEW_APP`, starting a new app; and a job made
+    /// through a handle with it gets a handle with it too.
+    pub const APP: u32 = 1 << 12;
     /// Every defined right.
-    pub const ALL: u32 = (1 << 12) - 1;
+    pub const ALL: u32 = (1 << 13) - 1;
 }
 
 /// A reference to a kernel object in the calling process's handle table.
@@ -992,13 +1016,16 @@ impl JobLimits {
 
 /// Who sent a message: written by the kernel from the sender's process, never by the sender.
 ///
-/// It has 4 bytes of tail padding (84 bytes of fields, 88 in all); the kernel writes them as
+/// It has 4 bytes of tail padding (92 bytes of fields, 96 in all); the kernel writes them as
 /// zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct Stamp {
     /// The sender's process id.
     pub pid: u64,
+    /// The sender's app: the id of the job that started the app its job belongs to (see
+    /// [`SYS_JOB_CREATE`]). 0, as `pid` is, on a message the kernel sent.
+    pub app: u64,
     /// The sender's user id.
     pub uid: u32,
     /// The sender's primary group.
@@ -1034,6 +1061,10 @@ impl MsgInfo {
         put(
             stamp + core::mem::offset_of!(Stamp, pid),
             &s.pid.to_ne_bytes(),
+        );
+        put(
+            stamp + core::mem::offset_of!(Stamp, app),
+            &s.app.to_ne_bytes(),
         );
         put(
             stamp + core::mem::offset_of!(Stamp, uid),
@@ -1247,12 +1278,13 @@ mod tests {
         use rights::*;
         let all = [
             READ, WRITE, MAP, EXECUTE, DUPLICATE, TRANSFER, WAIT, INSPECT, MANAGE, SPAWN, SPAWN_AS,
-            HARDWARE,
+            HARDWARE, APP,
         ];
         for (i, right) in all.into_iter().enumerate() {
             assert_eq!(right, 1 << i);
         }
-        assert_eq!(ALL, (1 << 12) - 1);
+        assert_eq!(APP, 1 << 12);
+        assert_eq!(ALL, (1 << 13) - 1);
     }
 
     #[test]
@@ -1419,6 +1451,11 @@ mod tests {
             JOB_RIGHTS,
             rights::SPAWN | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER
         );
+        // Starting a new app takes `APP`, which only `APP_JOB_RIGHTS` carry (hardening §4.6).
+        assert_eq!(APP_JOB_RIGHTS, JOB_RIGHTS | rights::APP);
+        assert_eq!(JOB_RIGHTS & rights::APP, 0);
+        assert_eq!(JOB_NEW_APP, 1);
+        assert_eq!(KERNEL_BYTES_PER_HANDLE_MAX, 1024);
         assert_eq!(
             OPENED_PROCESS_RIGHTS,
             rights::WAIT | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER
@@ -1513,18 +1550,19 @@ mod tests {
     #[test]
     fn stamp_and_msg_info_layout_is_stable() {
         use core::mem::{align_of, offset_of, size_of};
-        // 84 bytes of fields, padded to 88 (ruling R12).
-        assert_eq!((size_of::<Stamp>(), align_of::<Stamp>()), (88, 8));
-        assert_eq!((size_of::<MsgInfo>(), align_of::<MsgInfo>()), (96, 8));
+        // 92 bytes of fields, padded to 96 (ruling R12).
+        assert_eq!((size_of::<Stamp>(), align_of::<Stamp>()), (96, 8));
+        assert_eq!((size_of::<MsgInfo>(), align_of::<MsgInfo>()), (104, 8));
         assert_eq!(
             (
                 offset_of!(Stamp, pid),
+                offset_of!(Stamp, app),
                 offset_of!(Stamp, uid),
                 offset_of!(Stamp, gid),
                 offset_of!(Stamp, ngroups),
                 offset_of!(Stamp, groups)
             ),
-            (0, 8, 12, 16, 20)
+            (0, 8, 16, 20, 24, 28)
         );
         assert_eq!(
             (
@@ -1532,7 +1570,7 @@ mod tests {
                 offset_of!(MsgInfo, bytes),
                 offset_of!(MsgInfo, handles)
             ),
-            (0, 88, 92)
+            (0, 96, 100)
         );
     }
 
@@ -1545,6 +1583,7 @@ mod tests {
         let info = MsgInfo {
             stamp: Stamp {
                 pid: 0x1122_3344_5566_7788,
+                app: 0x99aa_bbcc_ddee_ff00,
                 uid: 0xaaaa_aaaa,
                 gid: 0xbbbb_bbbb,
                 ngroups: 16,
@@ -1555,12 +1594,12 @@ mod tests {
         };
         let bytes = info.to_bytes();
         // The padding at the end of the stamp is zero.
-        assert_eq!(bytes[84..88], [0; 4]);
+        assert_eq!(bytes[92..96], [0; 4]);
         // Every field round-trips through the image.
         // SAFETY: `bytes` is a fully initialised image of a `MsgInfo`, which is plain data.
         let back: MsgInfo = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
         assert_eq!(back, info);
-        assert_eq!(MsgInfo::default().to_bytes(), [0; 96]);
+        assert_eq!(MsgInfo::default().to_bytes(), [0; 104]);
     }
 
     #[test]

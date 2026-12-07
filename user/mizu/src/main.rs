@@ -3,7 +3,8 @@
 //!
 //! 1. Takes its bootstrap handles and maps the ramdisk (sized from the archive itself,
 //!    `sumi_initrd::archive_len`).
-//! 2. Creates the `system` job; everything else lives below it.
+//! 2. Creates the `system` job, inside its own app (the root's); everything else lives below
+//!    it, `ma` and each child an app of its own (hardening spec §4.6).
 //! 3. Serves `/boot` (`sumi-bootfs`'s tree of the ramdisk) on the node connection it gives the
 //!    namespace service, through `sumi_rt::serve::Server`.
 //! 4. Starts `ma` in a job below `system` (spec §11.5's limits) with `boot` and `admin`, and
@@ -34,10 +35,10 @@ use sumi_proto::{BAD_MESSAGE, Status, UNAVAILABLE, dir, from_error};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, How};
 use sumi_rt::{
-    Error, Handle, JobLimits, MsgInfo, Packet, SIG_EXITED, WAIT_FOREVER, bootstrap, channel_create,
-    debug_format, debug_write, handle_close, handle_duplicate, job_create, job_kill, port_create,
-    port_wait, process_status, rights, spawn, vm, vmo_create, vmo_create_charged, vmo_read,
-    vmo_write, wait_async,
+    Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, Packet, SIG_EXITED, WAIT_FOREVER, bootstrap,
+    channel_create, debug_format, debug_write, handle_close, handle_duplicate, job_create,
+    job_kill, port_create, port_wait, process_status, rights, spawn, vm, vmo_create,
+    vmo_create_charged, vmo_read, vmo_write, wait_async,
 };
 
 const PAGE: u64 = 4096;
@@ -219,7 +220,8 @@ fn start_ma(
     admin: Handle,
 ) -> Result<Handle, Error> {
     let elf = program(tree, "/boot/bin/ma");
-    let job = job_create(system, &MA_LIMITS);
+    // An app of its own (hardening §4.6): `ma` counts nothing against anyone else's.
+    let job = job_create(system, &MA_LIMITS, JOB_NEW_APP);
     let child_log = handle_duplicate(log, LOG_RIGHTS);
     let (elf, job, child_log) = match (elf, job, child_log) {
         (Ok(e), Ok(j), Ok(l)) => (e, j, l),
@@ -332,7 +334,9 @@ fn main() -> i64 {
     let _ = debug_format(log, format_args!("serving /boot: {} files", tree.files()));
 
     let (Ok(system), Ok(port), Ok((boot_client, boot_server)), Ok((admin_client, admin_server))) = (
-        job_create(root, &JobLimits::UNLIMITED),
+        // In the root's app, `mizu`'s own: `system` is no app, only the jobs below it are.
+        // Its handle keeps `APP` (the root's has it), so `mizu` starts apps below it.
+        job_create(root, &JobLimits::UNLIMITED, 0),
         port_create(),
         channel_create(),
         channel_create(),
@@ -366,6 +370,8 @@ fn main() -> i64 {
     let ctx = Ctx {
         log,
         job: system,
+        // `system` holds `APP`: each child is an app of its own.
+        new_apps: true,
         view: admin_client,
         scope: Some(admin_client),
         port,

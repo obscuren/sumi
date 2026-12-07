@@ -13,9 +13,9 @@ use sumi_proto::{OK, Status, from_error, kind};
 
 use crate::server::{Effect, Next, Op, State, Usage, mount_failure};
 use crate::{
-    ADMIN_HANDLES, Account, Budget, CLIENT_HANDLES, CLIENT_HANDLES_PER_PID, CLIENT_NODE_BYTES,
-    CLIENT_NODE_BYTES_PER_PID, CONNECTIONS_PER_PID, ConnId, HANDLE_TABLE, MAX_ADD, MountId,
-    Namespace, NsError, SCOPE_HANDLES, SCOPE_HANDLES_PER_PID, VIEW_SIZE_MAX,
+    ADMIN_HANDLES, Account, Budget, CLIENT_HANDLES, CLIENT_HANDLES_PER_APP, CLIENT_NODE_BYTES,
+    CLIENT_NODE_BYTES_PER_APP, CONNECTIONS_PER_APP, ConnId, HANDLE_TABLE, MAX_ADD, MountId,
+    Namespace, NsError, SCOPE_HANDLES, SCOPE_HANDLES_PER_APP, VIEW_SIZE_MAX,
 };
 
 use super::handler::{
@@ -91,10 +91,11 @@ fn derive_adds_count_against_the_handle_caps() {
     let per_view = 1 + MAX_ADD;
     let mut views = Vec::new();
     let mut refused = 0;
-    // Eight pids, each trying 64 views of 14 adds: 15 handles a view.
+    // Eight apps (each pid alone in its own), each trying 64 views of 14 adds: 15 handles a
+    // view.
     for pid in 100..108 {
         let mut made = 0;
-        for _ in 0..CONNECTIONS_PER_PID {
+        for _ in 0..CONNECTIONS_PER_APP {
             let (status, view) = derive(&mut f, plain, pid, &["/svc"], &add);
             match view {
                 Some(view) => {
@@ -110,7 +111,7 @@ fn derive_adds_count_against_the_handle_caps() {
             assert!(usage.client_handles <= CLIENT_HANDLES, "{usage:?}");
         }
         assert!(
-            made * per_view <= CLIENT_HANDLES_PER_PID,
+            made * per_view <= CLIENT_HANDLES_PER_APP,
             "pid {pid}: {made} views"
         );
     }
@@ -149,6 +150,52 @@ fn derive_adds_count_against_the_handle_caps() {
     assert_eq!(f.st.usage().client_handles, 0);
 }
 
+/// Hardening §4.6: two processes of one app share its allowances. Alternating, they make the
+/// app's 64 views and no more; with 14 adds a view, they share its 512 client handles; another
+/// app is not affected.
+#[test]
+fn views_and_handles_are_counted_per_app() {
+    const APP: u64 = 7;
+    let (a, b) = (100, 101);
+    let mut f = fixture();
+    f.apps.insert(a, APP);
+    f.apps.insert(b, APP);
+    let plain = f.plain;
+    // Views: 64 for the app, whichever process asks.
+    let mut views = Vec::new();
+    for i in 0..CONNECTIONS_PER_APP {
+        let pid = if i % 2 == 0 { a } else { b };
+        let (status, view) = derive(&mut f, plain, pid, &["/svc"], &[]);
+        assert_eq!(status, OK, "view {i}");
+        views.push(view.expect("a view"));
+    }
+    for pid in [a, b] {
+        assert_eq!(derive(&mut f, plain, pid, &["/svc"], &[]).0, no_memory());
+    }
+    assert_eq!(derive(&mut f, plain, 102, &["/svc"], &[]).0, OK);
+    for view in views.drain(..) {
+        f.st.conn_closed(view);
+    }
+    // Handles: 15 a view, so 34 views (510 handles) and then no room for a 35th.
+    let add_paths = adds(MAX_ADD);
+    let add: Vec<&str> = add_paths.iter().map(String::as_str).collect();
+    let per_view = 1 + MAX_ADD;
+    let fit = CLIENT_HANDLES_PER_APP / per_view;
+    for i in 0..fit {
+        let pid = if i % 2 == 0 { a } else { b };
+        let (status, view) = derive(&mut f, plain, pid, &["/svc"], &add);
+        assert_eq!(status, OK, "view {i}");
+        views.push(view.expect("a view"));
+    }
+    for pid in [a, b] {
+        assert_eq!(derive(&mut f, plain, pid, &["/svc"], &add).0, no_memory());
+    }
+    assert_eq!(derive(&mut f, plain, 102, &["/svc"], &add).0, OK);
+    // Closing one view of either process makes room for the other's.
+    f.st.conn_closed(views[0]);
+    assert_eq!(derive(&mut f, plain, b, &["/svc"], &add).0, OK);
+}
+
 #[test]
 fn an_add_mount_that_dies_gives_its_handle_back() {
     let mut f = fixture();
@@ -179,7 +226,7 @@ fn scope_holders_have_a_pool_of_their_own() {
     let mut pid = 1000;
     let mut opened = 0;
     while opened < CLIENT_HANDLES {
-        for _ in 0..CONNECTIONS_PER_PID.min(CLIENT_HANDLES - opened) {
+        for _ in 0..CONNECTIONS_PER_APP.min(CLIENT_HANDLES - opened) {
             f.open_dir(f.plain, "", pid);
             opened += 1;
         }
@@ -252,7 +299,7 @@ fn an_open_forwarded_through_a_scope_connection_is_the_clients() {
     let mut f = fixture();
     let before = f.st.usage();
     // Stamped with ma's own pid: forwarded through a mount, for pid 33. Its connection is
-    // pid 33's, from the client pool, even on a connection with a scope.
+    // app 33's, from the client pool, even on a connection with a scope.
     let end = f.hs.take(1)[0];
     let effects = f.send(f.admin, &open_msg(0, "/svc", Some(stamp(33))), MA, &[end]);
     assert!(
@@ -323,7 +370,7 @@ fn derived_view_bytes_are_budgeted() {
             break;
         };
         views.push(view);
-        // 16 views of about 63 KiB: within a pid's 2 MiB.
+        // 16 views of about 63 KiB: within an app's 2 MiB.
         if views.len() % 16 == 0 {
             pid += 1;
         }
@@ -522,9 +569,9 @@ fn a_chain_of_derives_cannot_pin_bytes_past_the_budget() {
             let add = [(add.as_str(), m(steps as u64 + 1))];
             let budget = Budget {
                 account: CLIENTS,
-                pid: 1,
+                app: 1,
                 limit: CLIENT_NODE_BYTES,
-                per_pid: CLIENT_NODE_BYTES,
+                per_app: CLIENT_NODE_BYTES,
             };
             match ns.derive_for(prev, &keep, &add, budget) {
                 Ok(view) => {
@@ -576,12 +623,12 @@ fn a_chain_of_derives_through_ma_is_refused_at_the_budget() {
             }
             prev = view;
             steps += 1;
-            assert!(f.st.usage().client_bytes <= CLIENT_NODE_BYTES_PER_PID);
+            assert!(f.st.usage().client_bytes <= CLIENT_NODE_BYTES_PER_APP);
         }
     }
     assert!(refused, "the chain ran {steps} steps unrefused");
-    // One pid: refused at its own share of the budget.
-    assert!(f.st.usage().client_bytes + VIEW_SIZE_MAX > CLIENT_NODE_BYTES_PER_PID);
+    // One app: refused at its own share of the budget.
+    assert!(f.st.usage().client_bytes + VIEW_SIZE_MAX > CLIENT_NODE_BYTES_PER_APP);
     // Closing the last view frees every node, mount and byte of the chain.
     let effects = f.st.conn_closed(prev);
     let unmounts = effects
@@ -600,9 +647,9 @@ fn binds_are_charged_and_refused_at_their_budget() {
     let limit = 64 << 10;
     let budget = Budget {
         account,
-        pid: 1,
+        app: 1,
         limit,
-        per_pid: limit,
+        per_app: limit,
     };
     let nodes = ns.node_count();
     let mut bound = 0;
@@ -665,9 +712,9 @@ fn a_scope_holder_is_capped_and_init_keeps_room() {
         }
         made.push(bound);
     }
-    assert_eq!(made[0], SCOPE_HANDLES_PER_PID, "{made:?}");
+    assert_eq!(made[0], SCOPE_HANDLES_PER_APP, "{made:?}");
     assert_eq!(f.st.usage().scope_handles, SCOPE_HANDLES);
-    assert!(made[3] < SCOPE_HANDLES_PER_PID, "{made:?}");
+    assert!(made[3] < SCOPE_HANDLES_PER_APP, "{made:?}");
     // Init still binds, gives out scopes, opens and derives on the admin connection.
     let node = f.hs.take(1);
     let (status, _) = f.status_call(f.admin, &bind_msg("/svc/init"), INIT, &node);
@@ -685,7 +732,7 @@ fn a_scope_holder_is_capped_and_init_keeps_room() {
 /// binds fresh paths, paid by X; Y, at its own cap, rebinds them in place. Y is refused and
 /// the old mounts stay X's, so every mount `ma` holds but `/boot` is paid for.
 #[test]
-fn a_rebind_by_another_pid_at_its_cap_is_refused() {
+fn a_rebind_by_another_app_at_its_cap_is_refused() {
     let mut f = fixture();
     let (x, y) = (50, 51);
     let end = f.hs.take(1);
@@ -714,7 +761,7 @@ fn a_rebind_by_another_pid_at_its_cap_is_refused() {
     while bind(&mut f, &format!("/svc/x/y{n}"), y).0 == OK {
         n += 1;
     }
-    assert_eq!(n, SCOPE_HANDLES_PER_PID);
+    assert_eq!(n, SCOPE_HANDLES_PER_APP);
     let mut fresh = 0;
     for _ in 0..200 {
         let mut bound = Vec::new();
@@ -743,14 +790,14 @@ fn a_rebind_by_another_pid_at_its_cap_is_refused() {
             break;
         }
     }
-    assert_eq!(fresh, SCOPE_HANDLES_PER_PID, "X's own cap");
+    assert_eq!(fresh, SCOPE_HANDLES_PER_APP, "X's own cap");
     // X, at its cap, may still rebind its own mount in place: one handle for another.
     let (status, _) = bind(&mut f, "/svc/x/p0", x);
     assert_eq!(status, OK);
 }
 
 #[test]
-fn one_client_pid_is_capped_at_its_share_of_the_bytes() {
+fn one_client_app_is_capped_at_its_share_of_the_bytes() {
     let mut f = fixture();
     let plain = f.plain;
     let p = deep("a", 400);
@@ -763,14 +810,14 @@ fn one_client_pid_is_capped_at_its_share_of_the_bytes() {
         }
         views += 1;
         assert!(
-            views < CONNECTIONS_PER_PID,
+            views < CONNECTIONS_PER_APP,
             "refused by its byte share, not its view cap"
         );
     }
     let usage = f.st.usage();
-    assert!(usage.client_bytes <= CLIENT_NODE_BYTES_PER_PID);
-    assert!(usage.client_bytes + VIEW_SIZE_MAX > CLIENT_NODE_BYTES_PER_PID);
-    // Another pid still derives.
+    assert!(usage.client_bytes <= CLIENT_NODE_BYTES_PER_APP);
+    assert!(usage.client_bytes + VIEW_SIZE_MAX > CLIENT_NODE_BYTES_PER_APP);
+    // Another app still derives.
     let (status, _) = derive(&mut f, plain, CLIENT + 1, &[], &[&p]);
     assert_eq!(status, OK);
 }

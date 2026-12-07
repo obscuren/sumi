@@ -3,12 +3,12 @@
 
 use alloc::sync::Arc;
 
-use sumi_abi::{Error, Handle, JOB_RIGHTS, JobLimits, OPENED_PROCESS_RIGHTS, rights};
+use sumi_abi::{Error, Handle, JOB_NEW_APP, JobLimits, OPENED_PROCESS_RIGHTS, rights};
 
 use super::{handle_arg, lookup};
-use crate::object::Object;
 use crate::object::handle::HandleTable;
 use crate::object::job::Job;
+use crate::object::{APP_JOB_RIGHTS, JOB_RIGHTS, Object};
 use crate::sched;
 use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
 
@@ -27,23 +27,47 @@ fn caller_job(h: u64, required: u32) -> Result<Arc<Job>, Error> {
     job(&caller.handles.lock(), h, required)
 }
 
-/// `job_create(parent, limits)`: creates a job below `parent` (with `SPAWN`) with the
+/// `job_create(parent, limits, flags)`: creates a job below `parent` (with `SPAWN`) with the
 /// [`JobLimits`] image at `limits` (all 56 bytes: its caps on kernel bytes, frames, processes
 /// and threads, its priority ceiling, and its reserves of kernel bytes and frames), and returns
-/// its handle (with [`JOB_RIGHTS`]). The job costs `parent`, and its reserves are claimed at
-/// `parent` and above (see [`Job::new_child`]).
-pub(super) fn job_create(parent: u64, limits: u64) -> Result<u64, Error> {
-    let parent = caller_job(parent, rights::SPAWN)?;
+/// its handle. The job costs `parent`, and its reserves are claimed at `parent` and above (see
+/// [`Job::new_child`]).
+///
+/// Apps (hardening spec §4.6): with [`JOB_NEW_APP`] the job starts a new app, which needs
+/// `APP` on `parent` (`AccessDenied` otherwise, checked after the handle's type and `SPAWN`);
+/// without it the job is in `parent`'s app. Any other bit of `flags` is `Invalid`. The new
+/// handle has [`APP_JOB_RIGHTS`] if `parent`'s held `APP`, else [`JOB_RIGHTS`]: a holder
+/// without `APP` never gets it back, however deep it nests jobs.
+pub(super) fn job_create(parent: u64, limits: u64, flags: u64) -> Result<u64, Error> {
+    let h = handle_arg(parent)?;
+    let caller = sched::current_process().ok_or(Error::BadHandle)?;
+    // As `lookup` checks it (type, then `SPAWN`), keeping the rights for `APP`. The lock is
+    // released at the end of the statement, so a clone of another type drops unlocked.
+    let (object, have) = caller.handles.lock().get(h, 0)?;
+    let Object::Job(parent) = object else {
+        return Err(Error::WrongType);
+    };
+    if have & rights::SPAWN == 0 {
+        return Err(Error::AccessDenied);
+    }
+    if flags & !JOB_NEW_APP != 0 {
+        return Err(Error::Invalid);
+    }
+    let new_app = flags & JOB_NEW_APP != 0;
+    let may_app = have & rights::APP != 0;
+    if new_app && !may_app {
+        return Err(Error::AccessDenied);
+    }
     let mut image = [0u8; size_of::<JobLimits>()];
     copy_from_user(&mut image, limits)?;
-    let job = Job::new_child(&parent, JobLimits::from_bytes(&image))?;
-    let caller = sched::current_process().ok_or(Error::BadHandle)?;
+    let job = Job::new_child(&parent, JobLimits::from_bytes(&image), new_app)?;
+    let granted = if may_app { APP_JOB_RIGHTS } else { JOB_RIGHTS };
     // The table gets a clone, so a failed insert frees nothing under the lock; `job` is
     // dropped (and the job with it, then) after the lock is released.
     let h = caller
         .handles
         .lock()
-        .insert(Object::Job(job.clone()), JOB_RIGHTS);
+        .insert(Object::Job(job.clone()), granted);
     drop(job);
     Ok(h?.0)
 }
@@ -137,7 +161,8 @@ mod tests {
     use crate::user::process::{Process, spawn};
 
     ktest!(job_list_counts_beyond_cap, {
-        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
+        let job =
+            Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job");
         let spinners: Vec<(u64, Arc<Process>)> = (0..5)
             .map(|_| {
                 spawn(

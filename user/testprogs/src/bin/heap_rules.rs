@@ -180,7 +180,7 @@ fn oom(log: Handle, job: Handle, elf: Handle) -> Result<(), i64> {
         frames: 64,
         ..JobLimits::UNLIMITED
     };
-    let small = job_create(job, &limits).map_err(|_| 30)?;
+    let small = job_create(job, &limits, 0).map_err(|_| 30)?;
     let child_log = handle_duplicate(log, rights::WRITE | rights::TRANSFER).map_err(|_| 31)?;
     let (ours, marker) = channel_create().map_err(|_| 31)?;
     let spawned = spawn(
