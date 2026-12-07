@@ -28,12 +28,14 @@ pub struct Captured {
 /// Runs `script` on a copy of `shell`, keeping the first `max_lines` lines of
 /// its output. Standard input is the null device. With `merge_stderr`,
 /// standard error goes to the same capture. Gives up waiting after `timeout`.
+/// With a `tracker`, programs the run started are stopped if it is cut short.
 pub async fn capture<SE: ShellExtensions>(
     shell: &brush_core::Shell<SE>,
     script: &str,
     max_lines: usize,
     timeout: Duration,
     merge_stderr: bool,
+    tracker: Option<&dyn crate::launcher::ProcessTracker>,
 ) -> Captured {
     let (reader, writer) = match std::io::pipe() {
         Ok(p) => p,
@@ -44,6 +46,15 @@ pub async fn capture<SE: ShellExtensions>(
     let writer = Arc::new(writer);
 
     let mut copy = shell.clone();
+    // A run cut short (a peek at `tail -f`) must not leave its programs running.
+    copy.options_mut().kill_external_commands_on_drop = true;
+    // Mark its launches, so the launcher can stop them when the run is cut short.
+    let tracked = tracker.map(|t| (t, t.begin()));
+    if let Some((_, id)) = tracked {
+        let mut var = brush_core::ShellVariable::new(id.to_string());
+        var.export();
+        let _ = copy.set_env_global(crate::launcher::PEEK_VAR, var);
+    }
     let files = copy.open_files_mut();
     files.set_fd(OpenFiles::STDOUT_FD, OpenFile::PipeWriter(writer.clone()));
     if merge_stderr {
@@ -104,6 +115,9 @@ pub async fn capture<SE: ShellExtensions>(
             stop.store(true, Ordering::Relaxed);
             out.timed_out = true;
         }
+    }
+    if let Some((t, id)) = tracked {
+        t.end(id, out.timed_out || out.truncated);
     }
     if out.timed_out {
         run.abort();

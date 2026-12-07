@@ -8,6 +8,7 @@
 //! reedline can't start).
 
 mod highlight;
+pub mod peek;
 mod hint;
 mod validate;
 pub(crate) mod complete;
@@ -38,6 +39,7 @@ use reedline::{
 };
 
 use crate::history::History;
+use crate::launcher::ProcessTracker;
 
 const COMPLETION_MENU: &str = "completion_menu";
 
@@ -56,6 +58,7 @@ pub(crate) fn with_shell<SE: brush_core::ShellExtensions, R>(
 pub struct ReedlineBackend {
     editor: Reedline,
     history: Arc<Mutex<History>>,
+    tracker: Option<Arc<dyn ProcessTracker>>,
 }
 
 fn key_bindings() -> reedline::Keybindings {
@@ -69,14 +72,28 @@ fn key_bindings() -> reedline::Keybindings {
         ]),
     );
     kb.add_binding(KeyModifiers::SHIFT, KeyCode::BackTab, ReedlineEvent::MenuPrevious);
+    kb.add_binding(
+        KeyModifiers::ALT,
+        KeyCode::Enter,
+        ReedlineEvent::ExecuteHostCommand(peek::PEEK_COMMAND.to_owned()),
+    );
     kb
 }
 
+/// Fude's key bindings (for tests).
+#[doc(hidden)]
+#[must_use]
+pub fn key_bindings_for_test() -> reedline::Keybindings {
+    key_bindings()
+}
+
 impl ReedlineBackend {
-    /// Builds the editor for `shell`, with `history` as Fude's history.
+    /// Builds the editor for `shell`, with `history` as Fude's history. With a
+    /// `tracker` (Fude's launcher), a peek cut short stops what it started.
     pub fn new<SE: brush_core::ShellExtensions>(
         shell: &ShellRef<SE>,
         history: Arc<Mutex<History>>,
+        tracker: Option<Arc<dyn ProcessTracker>>,
     ) -> Result<Self, ShellError> {
         // reedline keeps its own in-memory history for ↑/↓; seed it from Fude's.
         let mut rl_history = FileBackedHistory::new(10_000)
@@ -105,7 +122,37 @@ impl ReedlineBackend {
             .with_edit_mode(Box::new(Emacs::new(key_bindings())))
             .use_bracketed_paste(true);
 
-        Ok(Self { editor, history })
+        Ok(Self { editor, history, tracker })
+    }
+}
+
+impl ReedlineBackend {
+    /// Runs the line being edited as a peek and prints its first screenful
+    /// below it; the next `read_line` draws the line again underneath.
+    async fn peek(&mut self, shell: &ShellRef<impl brush_core::ShellExtensions>) {
+        use std::io::Write as _;
+        let line = self.editor.current_buffer_contents().to_owned();
+        if line.trim().is_empty() {
+            return;
+        }
+        let rows = crossterm::terminal::size().map_or(24, |(_, rows)| rows);
+        let captured = {
+            let shell = shell.lock().await;
+            crate::capture::capture(
+                &shell,
+                &line,
+                peek::lines_for(rows),
+                peek::PEEK_TIMEOUT,
+                true,
+                self.tracker.as_deref(),
+            )
+            .await
+        };
+        // Move below the rest of the line being edited, then print.
+        let after = &line[self.editor.current_insertion_point().min(line.len())..];
+        let mut out = std::io::stdout();
+        let _ = write!(out, "{}\r\n{}", "\n".repeat(after.matches('\n').count()), peek::render(&captured));
+        let _ = out.flush();
     }
 }
 
@@ -117,21 +164,27 @@ impl InputBackend for ReedlineBackend {
         prompt: InteractivePrompt,
     ) -> Result<ReadResult, ShellError> {
         let prompt = FudePrompt(prompt);
-        let signal = self.editor.read_line(&prompt);
-        match signal {
-            Ok(Signal::Success(line)) => {
-                let folder = shell.lock().await.working_dir().to_string_lossy().into_owned();
-                self.history
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .add(&line, &folder);
-                Ok(ReadResult::Input(line))
-            }
-            Ok(Signal::CtrlC(_)) => Ok(ReadResult::Interrupted),
-            Ok(Signal::CtrlD) => Ok(ReadResult::Eof),
-            Ok(Signal::HostCommand(cmd)) => Ok(ReadResult::BoundCommand(cmd)),
-            Ok(_) => Err(ShellError::UnexpectedInputFailure),
-            Err(e) => Err(ShellError::InputError(e)),
+        loop {
+            let signal = self.editor.read_line(&prompt);
+            return match signal {
+                Ok(Signal::HostCommand(cmd)) if cmd == peek::PEEK_COMMAND => {
+                    self.peek(shell).await;
+                    continue;
+                }
+                Ok(Signal::Success(line)) => {
+                    let folder = shell.lock().await.working_dir().to_string_lossy().into_owned();
+                    self.history
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .add(&line, &folder);
+                    Ok(ReadResult::Input(line))
+                }
+                Ok(Signal::CtrlC(_)) => Ok(ReadResult::Interrupted),
+                Ok(Signal::CtrlD) => Ok(ReadResult::Eof),
+                Ok(Signal::HostCommand(cmd)) => Ok(ReadResult::BoundCommand(cmd)),
+                Ok(_) => Err(ShellError::UnexpectedInputFailure),
+                Err(e) => Err(ShellError::InputError(e)),
+            };
         }
     }
 

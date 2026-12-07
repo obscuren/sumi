@@ -1,5 +1,5 @@
 //! Proves Fude's launcher seam: brush hands every external command to Fude's
-//! `LoggingLauncher`, which records it and passes it on to the launcher it
+//! `FudeLauncher`, which records it and passes it on to the launcher it
 //! wraps (here a fake that starts nothing).
 
 use std::sync::{Arc, Mutex};
@@ -8,7 +8,7 @@ use brush_builtins::ShellBuilderExt as _;
 use brush_core::ExecutionResult;
 use brush_core::extensions::{DefaultErrorFormatter, ProcessLauncher, ShellExtensionsImpl};
 use brush_core::processes::{ChildProcess, LaunchRequest};
-use fude::launcher::{LaunchKind, LaunchLog, LoggingLauncher};
+use fude::launcher::{LaunchKind, LaunchLog, FudeLauncher};
 
 /// Starts nothing: counts the requests it gets, and reports each "process"
 /// as exiting with 7.
@@ -29,14 +29,14 @@ impl ProcessLauncher for FakeLauncher {
     }
 }
 
-type Host = ShellExtensionsImpl<DefaultErrorFormatter, LoggingLauncher<FakeLauncher>>;
+type Host = ShellExtensionsImpl<DefaultErrorFormatter, FudeLauncher<FakeLauncher>>;
 
 async fn run(script: &str) -> (LaunchLog, FakeLauncher, u8) {
     let fake = FakeLauncher::default();
     let log = LaunchLog::default();
     let mut shell = brush_core::Shell::builder_with_extensions::<Host>()
         .default_builtins(brush_builtins::BuiltinSet::BashMode)
-        .process_launcher(LoggingLauncher::new(fake.clone(), log.clone(), false))
+        .process_launcher(FudeLauncher::new(fake.clone(), log.clone(), false))
         .build()
         .await
         .unwrap();

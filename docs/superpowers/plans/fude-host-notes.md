@@ -64,3 +64,10 @@ Spec: Fude spec §1–4. Choices the spec doesn't settle are marked [proposal].
 - History: Fude keeps its own, with the folder each command ran in, so suggestions prefer this folder. [proposal] It lives in `~/.local/share/fude/history` (`$XDG_DATA_HOME`), one `folder<TAB>command` per line, with escapes. brush's `HISTFILE` is pointed next to it (`brush_history`) so nothing is written to `~/.brush_history` or bash's history.
 - Colours: brush's highlighter mapped to Sumi colours: commands blue, keywords magenta, strings green, unknown commands red. Unlike brush, Fude checks the word still being typed, so it is red until it names a command, as in fish. Each command in a pipeline or list is checked, through a Sumi patch to brush's highlighter (SUMI.md).
 - Enter on incomplete input (open quote, `do` without `done`, trailing `|`) continues on a new line.
+
+### 3. Peek
+- Alt+Enter runs the line as typed and prints its first screenful under it, between a dim `── peek ──` header and a footer: "more output not shown", "still running after 3 s; stopped", or a red exit code. No other key or event runs it, and nothing is added to either history.
+- [proposal] The run uses a copy of the shell, so `cd` and assignments in the line don't stick. stdin is the null device, stderr is shown with the output, and the limit is 3 s.
+- [proposal] reedline can't draw below a line it keeps editing, so the line being edited is drawn again under the output, cursor where it was.
+- A peek that is cut short (time out or screen full) stops the programs it started. Fude's launcher sees each launch carry a marker variable (`__FUDE_PEEK`, stripped before launch), records those pids and kills them. brush's `kill_external_commands_on_drop` doesn't reach them, because brush waits for externals in detached tasks. On Sumi the same tracking maps to the process handles the launcher holds.
+- The launcher is now `FudeLauncher` (log, peek tracking; the narrowing policy comes next).

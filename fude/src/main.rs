@@ -12,7 +12,7 @@ use brush_core::extensions::DefaultProcessLauncher;
 use brush_interactive::{InteractiveShell, ShellError, UIOptions, VtInputBackend};
 use fude::backend::FudeBackend;
 use fude::editor::ReedlineBackend;
-use fude::launcher::{LaunchLog, LoggingLauncher};
+use fude::launcher::{FudeLauncher, LaunchLog};
 use fude::{FudeExtensions, ShellOptions};
 use tokio::sync::Mutex;
 
@@ -53,7 +53,8 @@ fn usage() -> ! {
 async fn run(command: Option<String>) -> Result<u8, ShellError> {
     let interactive = command.is_none() && std::io::stdin().is_terminal();
     let echo = std::env::var_os("FUDE_LOG_LAUNCHES").is_some_and(|v| v == "1");
-    let launcher = LoggingLauncher::new(DefaultProcessLauncher, LaunchLog::default(), echo);
+    let launcher = FudeLauncher::new(DefaultProcessLauncher, LaunchLog::default(), echo);
+    let tracker: Arc<dyn fude::launcher::ProcessTracker> = Arc::new(launcher.clone());
     let options = ShellOptions { interactive, command_mode: command.is_some() };
 
     let mut shell = fude::build_shell::<FudeExtensions>(&options, launcher).await?;
@@ -73,7 +74,7 @@ async fn run(command: Option<String>) -> Result<u8, ShellError> {
         } else {
             let history = fude::history::default_path()
                 .map_or_else(fude::history::History::in_memory, fude::history::History::load);
-            match ReedlineBackend::new(&shell, Arc::new(StdMutex::new(history))) {
+            match ReedlineBackend::new(&shell, Arc::new(StdMutex::new(history)), Some(tracker)) {
                 Ok(backend) => Some(backend),
                 Err(e) => {
                     eprintln!("fude: line editor unavailable ({e}); using the basic one");

@@ -120,7 +120,7 @@ pub fn info<SE: ShellExtensions>(shell: &brush_core::Shell<SE>) -> PromptInfo {
 /// one, else the default.
 pub async fn compose<SE: ShellExtensions>(shell: &brush_core::Shell<SE>) -> String {
     if shell.funcs().get("prompt").is_some() {
-        let out = capture::capture(shell, "prompt", 200, Duration::from_secs(2), false).await;
+        let out = capture::capture(shell, "prompt", 200, Duration::from_secs(2), false, None).await;
         return out.text.trim_end_matches('\n').to_owned();
     }
     render_default(&info(shell))

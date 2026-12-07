@@ -17,10 +17,10 @@ use brush_builtins::ShellBuilderExt as _;
 use brush_core::extensions::{DefaultErrorFormatter, DefaultProcessLauncher, ShellExtensionsImpl};
 
 /// The launcher Fude runs brush with on the host.
-pub type HostLauncher = launcher::LoggingLauncher<DefaultProcessLauncher>;
+pub type HostLauncher = launcher::FudeLauncher<DefaultProcessLauncher>;
 
 /// The shell extensions Fude runs brush with on the host: brush's own
-/// launcher, wrapped in Fude's [`launcher::LoggingLauncher`].
+/// launcher, wrapped in Fude's [`launcher::FudeLauncher`].
 pub type FudeExtensions = ShellExtensionsImpl<DefaultErrorFormatter, HostLauncher>;
 
 /// A brush shell running with Fude's extensions.
