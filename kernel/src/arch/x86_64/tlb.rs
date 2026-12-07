@@ -421,7 +421,12 @@ mod tests {
     // Review Focus 3: two cores shooting down to each other at once do not deadlock. Each waits
     // with interrupts on, so it serves the other's request while it waits for its own.
     ktest!(crossed_shootdowns, {
+        // Kept busy at the kernel level, the other cores never go idle to steal this thread,
+        // and no thread outranks it here, so it stays on its core (the remote side shares its
+        // core with an occupier, taking turns at the same level, and stays there likewise).
+        let occupied = sched::occupy_other_cores();
         let (me, other) = me_and_other();
+        assert_eq!(me, occupied.core());
         PEER.store(me, Ordering::SeqCst);
         GO.store(false, Ordering::SeqCst);
         for x in LOOPS.iter().flatten() {
@@ -431,7 +436,7 @@ mod tests {
             on.store(u32::MAX, Ordering::SeqCst);
         }
         let before = (served(me), served(other));
-        // Queued on, and run by, the (idle) other core.
+        // Queued on, and run by, the other core.
         let id = sched::spawn_kernel_on(other, remote_rounds, "crossed").expect("a thread");
         let begin = time::nanos_since_boot();
         // Spinning, so this core stays busy: the remote side runs there, not here.
@@ -446,6 +451,15 @@ mod tests {
         }
         LOOPS[0][1].store(time::nanos_since_boot(), Ordering::SeqCst);
         let me_after = sched::this_core();
+        // Spinning until the remote side is done: were this core idle (this thread asleep), it
+        // could steal the remote side while it waits its turn with the occupier there.
+        while REMOTE_ON[1].load(Ordering::SeqCst) == u32::MAX {
+            assert!(
+                since(begin) < 10_000_000_000,
+                "crossed shootdowns did not finish within 10 s"
+            );
+            core::hint::spin_loop();
+        }
         assert_eq!(
             sched::join_within(id, 10_000_000_000),
             ExitStatus::Exited(0),
@@ -464,6 +478,7 @@ mod tests {
         );
         // Each core served at least the other's rounds (kernel-stack frees meanwhile add more).
         let (mine, theirs) = (served(me) - before.0, served(other) - before.1);
+        drop(occupied);
         assert!(mine >= u64::from(ROUNDS), "core {me} served only {mine}");
         assert!(
             theirs >= u64::from(ROUNDS),

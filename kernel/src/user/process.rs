@@ -558,17 +558,20 @@ pub fn run_program(job: &Arc<Job>, elf: &[u8], name: &str) -> ExitStatus {
 mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
-    use core::sync::atomic::AtomicBool;
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+
+    use x86_64::instructions::interrupts;
 
     use sumi_abi::{JobLimits, KILL_BY_MANAGE, SIG_PEER_CLOSED, SIG_READABLE};
 
     use super::*;
-    use crate::arch::x86_64::smp;
+    use crate::arch::x86_64::{percpu, smp};
     use crate::klog::{self, kinfo};
     use crate::ktest::ktest;
     use crate::mm::pmm;
     use crate::object::channel::{self, END_RIGHTS, End, Message};
     use crate::object::memory::{MemoryObject, VMO_RIGHTS};
+    use crate::object::wait::WaiterList;
     use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS};
     use crate::sched::ExitStatus::{Exited, Killed};
     use crate::sched::ThreadState;
@@ -1093,9 +1096,119 @@ mod tests {
         assert_eq!(job.usage(), JobLimits::default());
     });
 
+    /// The list the tick check's waiter W waits on, and the condition it waits for.
+    static TICK_LIST: WaiterList = WaiterList::new();
+    static TICK_GO: AtomicBool = AtomicBool::new(false);
+    /// The hog H stops once set (and after 5 s anyway).
+    static TICK_STOP: AtomicBool = AtomicBool::new(false);
+    /// The core W blocked on, and the core it ran on once woken (`u32::MAX`: not yet).
+    static TICK_BLOCKED_ON: AtomicU32 = AtomicU32::new(u32::MAX);
+    static TICK_RAN_ON: AtomicU32 = AtomicU32::new(u32::MAX);
+    /// When W ran once woken.
+    static TICK_RAN_AT: AtomicU64 = AtomicU64::new(0);
+
+    /// W: waits on [`TICK_LIST`] until [`TICK_GO`], recording the cores it blocked and ran on.
+    fn tick_waiter() {
+        // Interrupts stay off from reading the core to blocking on it, and from the wake-up to
+        // reading the core it runs on.
+        interrupts::without_interrupts(|| {
+            TICK_BLOCKED_ON.store(percpu::index(), Ordering::SeqCst);
+            while !matches!(
+                sched::block_on(&[&TICK_LIST], None, || TICK_GO
+                    .load(Ordering::SeqCst)
+                    .then_some(())),
+                sched::Wake::Ready(())
+            ) {}
+            TICK_RAN_ON.store(percpu::index(), Ordering::SeqCst);
+            TICK_RAN_AT.store(time::nanos_since_boot(), Ordering::SeqCst);
+        });
+    }
+
+    /// H: holds its core at the kernel level until [`TICK_STOP`] (at most 5 s).
+    fn tick_hog() {
+        let start = time::nanos_since_boot();
+        while !TICK_STOP.load(Ordering::SeqCst)
+            && time::nanos_since_boot().saturating_sub(start) < 5_000_000_000
+        {
+            core::hint::spin_loop();
+        }
+    }
+
+    ktest!(tick_check_steals_from_a_busy_core, {
+        // Spec §6.4: a ready thread never waits more than a tick while some core runs a lower
+        // level. Only the tick check can deliver that here:
+        // - W (at 24) is blocked on core C, which then runs H, a kernel-level hog;
+        // - spinners at 16 fill every other core, so no core is ever idle (no idle stealing);
+        // - W is woken onto C (C runs 32 >= 24 and no core is idle), where nothing is kicked
+        //   (C runs a higher level), and it would wait for H to stop;
+        // - the next tick of any spinner's core sees 24 ready elsewhere above its 16 and
+        //   steals W.
+        for flag in [&TICK_GO, &TICK_STOP] {
+            flag.store(false, Ordering::SeqCst);
+        }
+        for c in [&TICK_BLOCKED_ON, &TICK_RAN_ON] {
+            c.store(u32::MAX, Ordering::SeqCst);
+        }
+        TICK_RAN_AT.store(0, Ordering::SeqCst);
+        let tick = 1_000_000_000 / u64::from(crate::arch::x86_64::apic::TIMER_HZ);
+        // W goes to an idle core (this one is busy) and blocks there: that core is C.
+        let w = sched::spawn_kernel(tick_waiter, "tick-waiter").expect("a thread");
+        wait_until("W blocks", || {
+            sched::thread_state(w) == Some(ThreadState::Blocked)
+                && TICK_BLOCKED_ON.load(Ordering::SeqCst) != u32::MAX
+        });
+        let c = TICK_BLOCKED_ON.load(Ordering::SeqCst);
+        sched::set_priority(&sched::lookup(w).expect("W is registered"), 24);
+        // H takes C (idle: it runs H at once).
+        let h = sched::spawn_kernel_on(c, tick_hog, "tick-hog").expect("a thread");
+        wait_until("H runs on C", || sched::running_on(h) == Some(c));
+        // Three spinners at 16 on the other cores: two go to the idle ones, the third to this
+        // one (it runs whenever this thread sleeps). None goes to C, which comes after this
+        // core among the busy ones.
+        let job = child_job(JobLimits::UNLIMITED);
+        let busy = spinners(&job, smp::cores() as usize - 1);
+        for s in &busy {
+            sched::set_priority_of_process_thread(s, 16);
+        }
+        let others = every_core() & !(1 << c);
+        wait_until("the spinners fill the other cores", || {
+            busy.iter()
+                .filter_map(|s| sched::last_cpu(s.thread_id()))
+                .fold(0, |m, core| m | 1 << core)
+                == others
+        });
+        let steals = sched::STEALS.load(Ordering::Relaxed);
+        let woken_at = time::nanos_since_boot();
+        TICK_GO.store(true, Ordering::SeqCst);
+        TICK_LIST.wake_all();
+        // Sleeping: this core runs its spinner meanwhile, so no core is idle.
+        wait_until("W runs", || TICK_RAN_ON.load(Ordering::SeqCst) != u32::MAX);
+        let ran_on = TICK_RAN_ON.load(Ordering::SeqCst);
+        let waited = TICK_RAN_AT.load(Ordering::SeqCst).saturating_sub(woken_at);
+        let hog_done = TICK_STOP.swap(true, Ordering::SeqCst);
+        assert_eq!(sched::join_within(h, 10_000_000_000), Exited(0));
+        assert_eq!(sched::join_within(w, 10_000_000_000), Exited(0));
+        kill_all(&busy);
+        drop(busy);
+        assert_eq!(job.usage(), JobLimits::default());
+        kinfo!(tag: "sched", "the tick check ran W on core {ran_on} {waited} ns after its wake-up");
+        assert!(!hog_done, "H stopped first");
+        assert_ne!(ran_on, c, "W ran on C, where H runs");
+        assert!(
+            sched::STEALS.load(Ordering::Relaxed) > steals,
+            "W was not stolen"
+        );
+        assert!(
+            waited <= 2 * tick,
+            "W waited {waited} ns while cores ran level 16: more than two ticks"
+        );
+    });
+
     ktest!(kill_reaches_other_core, {
         // A spinner in ring 3 on another core never enters the kernel by itself: the kill
-        // reaches it through a reschedule IPI, and it ends within 3 ticks.
+        // reaches it through a reschedule IPI, and it ends within 3 ticks. The bound alone does
+        // not tell the IPI from a plain tick (its core's next tick, within 4 ms, would end it
+        // too): the real check is that core's `RESCHEDULE_IPIS` count going up.
         let job = child_job(JobLimits::UNLIMITED);
         let busy = spinners(&job, 1);
         let spinner = &busy[0];

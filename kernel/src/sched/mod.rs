@@ -157,9 +157,9 @@
 //! Order: waiter lists, then a core's timer queue, then a thread's own lock (`Thread::sched`),
 //! then a core's run queue (and the reaper's queue). Never two threads' locks at once, never
 //! two timer-queue locks, and never two run-queue locks (stealing takes the victim's queue
-//! lock alone, then the thread's and its own). The registry ([`THREADS`]) is taken alone. All are `IrqSpinLock`s, so a timer tick
-//! can never interrupt a holder (on the same CPU) and deadlock against it. No last reference
-//! to a thread is dropped under any of them.
+//! lock alone, then the thread's and its own). The registry ([`THREADS`]) is taken alone. All
+//! are `IrqSpinLock`s, so a timer tick can never interrupt a holder (on the same CPU) and
+//! deadlock against it. No last reference to a thread is dropped under any of them.
 
 mod runqueue;
 mod thread;
@@ -228,10 +228,12 @@ static REAP: IrqSpinLock<RunQueue> = IrqSpinLock::new(RunQueue::new());
 const NO_LEVEL: u8 = u8::MAX;
 
 /// A core's own scheduling state (in its `PerCpu`). The first four fields are touched only by
-/// that core, with interrupts disabled. The last three it publishes for the other cores'
-/// placement and stealing decisions (see "Where threads run"): they are written under its
-/// run-queue lock and read by anyone; decisions taken on them are heuristics checked again
-/// under the lock that matters, so they are Relaxed.
+/// that core, with interrupts disabled. The last three are published for the other cores'
+/// placement and stealing decisions (see "Where threads run"): they are written under the
+/// core's run-queue lock, mostly by the core itself, but `running` also by [`set_priority`] on
+/// another core (for a thread running here, under this core's queue lock), and read by anyone;
+/// decisions taken on them are heuristics checked again under the lock that matters, so they
+/// are Relaxed.
 pub struct CoreSched {
     /// The core's idle thread (null before the scheduler starts on it).
     idle: AtomicPtr<Thread>,
@@ -470,12 +472,14 @@ fn pull(cpu: &PerCpu, floor: Option<u8>) -> bool {
 #[cfg(feature = "ktest")]
 pub static HANDOFF_DELAY_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Spins for [`HANDOFF_DELAY_NS`] (interrupts are off, so bounded by the setting alone).
+/// Spins for [`HANDOFF_DELAY_NS`] if `cur`, the thread being switched away from, blocked
+/// (interrupts are off, so bounded by the setting alone). Takes `cur`'s lock only when a delay
+/// is set, so that ktest timing otherwise stays close to a normal build's.
 #[cfg(feature = "ktest")]
-fn handoff_delay() {
+fn handoff_delay(cur: &Thread) {
     // Relaxed: a setting, ordered by nothing else.
     let delay = HANDOFF_DELAY_NS.load(Ordering::Relaxed);
-    if delay != 0 {
+    if delay != 0 && cur.sched.lock().state == ThreadState::Blocked {
         let start = time::nanos_since_boot();
         while time::nanos_since_boot().saturating_sub(start) < delay {
             core::hint::spin_loop();
@@ -845,9 +849,7 @@ fn schedule(why: Switch) {
 /// switched back in (on whichever core). Interrupts disabled, no lock held.
 fn switch_to(cpu: &PerCpu, cur: &Thread, next: Arc<Thread>) {
     #[cfg(feature = "ktest")]
-    if cur.sched.lock().state == ThreadState::Blocked {
-        handoff_delay();
-    }
+    handoff_delay(cur);
     // The hand-off: no core is still switching away from `next` (Acquire, paired with the
     // Release in `finish_switch`, so its saved stack pointer is visible). By the placement rule
     // (see "Switching") this never actually waits for another core; the loop is the
