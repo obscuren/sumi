@@ -24,8 +24,8 @@ Anti-goal: a fix that moves the cliff instead of removing it (a bigger number wi
 **Problem.** A handle value is `(generation << 13) | (slot + 1)` in a `u32`: 19 bits of generation, so a slot retires after about 524 000 reuses. One client sending garbage messages with 16 handles each retires a server's whole table in about 134 M messages.
 
 **Design.**
-- `Handle` becomes `u64`: the low 16 bits hold `slot + 1`, the upper 48 the generation [decided]. `HANDLE_TABLE_MAX` stays 4096; the 16 bits leave room to raise it later without another ABI change.
-- Retirement stays, unchanged in meaning, as a backstop: at a million messages a second one group of 16 slots lasts about 9 years.
+- `Handle` becomes `u64`: the low 16 bits hold `slot + 1`, the next 47 the generation, and bit 63 is always clear [decided: 64-bit; 47 rather than 48 bits is the coordinator's ruling at planning, so a handle value is always a non-negative system call result and the existing "negative is an error" rule stays]. `HANDLE_TABLE_MAX` stays 4096; the 16 bits leave room to raise it later without another ABI change.
+- Retirement stays, unchanged in meaning, as a backstop: at a million messages a second one group of 16 slots lasts about 4.5 years, and the whole table centuries.
 - Everything that carries a handle value widens: syscall arguments and returns (already `u64` registers), message handle arrays (`*const u64`, at most 16, so 128 bytes), spawn arguments, `channel_create`'s output pair, every `sumi-rt` wrapper, `sumi-proto` and `sumi-ns` and every user program.
 - A slot's stored generation becomes `u64`.
 - This lands first, before anything else in this spec, and before the std port and the C library exist [decided].
@@ -77,16 +77,23 @@ How others do it:
    - At every level reached, claimed must stay at or under that job's `max`. At the root it must stay under the pool.
    - Creating a job with a reserve is the same walk with the reserve as the amount: it is refused when the reservation does not fit.
    - So a charge inside a job's reserve never fails, nothing else can take reserved memory, and caps may sum past the machine. `usage` still reports real use.
-   - O(depth), the shape of today's walk.
+   - O(depth), the shape of today's walk, but under one global leaf lock: a per-level compare-and-swap cannot undo a raise when a higher level refuses [planning].
 3. **Who gets a reserve** [decided; numbers builder]: `ma`, `mizu`, `fudebako` and the drivers.
    - `ma`'s is computed from its internal budgets (`sumi-ns`: client handles, node bytes, view sizes) by a host test, so the two cannot drift.
-   - `mizu`'s comes from what it measures today, with margin.
+   - `mizu`'s comes from what it measures today, with margin. `mizu` runs in the root job itself, so it cannot have a reserved leaf job: `system` is capped at what the root has left minus `mizu`'s reserve instead [planning].
    - `caps_leave_room` is replaced by a check that the reserves fit.
 4. **Caps as fractions** [decided; syntax proposal]: `limits = frames:75% kernel_bytes:50%`, resolved against the parent's cap in force when the job is made. That needs a way to read it [builder: a `job_info` call or an extension of `job_usage`]. Plain numbers keep working.
 5. **Each app alone** [decided].
    - Every child of a supervisor already runs in its own job. It now gets a default cap when the config gives none [proposal: 50% of the supervisor's].
    - The supervisor's own process runs in a small leaf job of its own with a reserve, so children that fill the supervisor's cap cannot starve it [proposal: the mechanism].
-6. **`ma`'s per-client budgets counted per job instead of per pid** [proposal, not yet confirmed by the owner]. Starting more processes then buys no more share. Needs the sender's job id in the message stamp [builder].
+6. **`ma`'s per-client allowances counted per app** [decided: in this round].
+   - Today they are per process, so a program that starts six processes gets six allowances, enough to use up `ma`'s shared pools.
+   - Per job alone is escapable: a program holding a job handle makes sub-jobs, each with a fresh allowance.
+   - So a job is created either as a new **app** or inside its parent's app. `job_create` gains a flag to start a new app, which needs a new right on the parent job handle (`rights::APP`). Without the flag the new job inherits its parent's app. The root job is an app.
+   - An app's id is the id of the job that started it, never reused in a boot. The kernel adds the sender's app id to the message stamp.
+   - Supervisors start each child as a new app. Job handles given to children do not carry `APP` unless the configuration says so, so a child cannot mint apps. The phase 7 shell's handle is decided in the console talk.
+   - `ma`'s allowances and the shared 64-connections-per-client cap (`sumi_ns::admission`) are keyed by the stamped app id. A pid stays where a process is truly meant.
+   - Tests: an app that starts several processes or sub-jobs gets one allowance in total; a child whose job handle lacks `APP` cannot start an app.
 
 ## 5. Driver restart is a capability [decided]
 
@@ -95,10 +102,10 @@ How others do it:
 **Design.**
 1. `fudebako` splits its protocol [decided]:
    - `/svc/devices` keeps `List` and live status, for anyone whose view has it;
-   - the control protocol (`Restart`, later `Stop`) moves to a separate path, `/svc/devices-admin` [proposal: name], that no view in the normal configuration includes.
+   - the control protocol (`Restart`, later `Stop`) moves to a separate path, `/admin/devices` [planning: not `/svc/devices-admin`, since every view that keeps `/svc` would include it], that no view in the normal configuration includes.
    - `fudebako` never looks at user ids: holding the connection is the permission.
 2. **Narrow grants** [proposal: built now so the privilege service has them ready]. On the control connection, `Grant { name, action }` returns a new channel that can do exactly that action to that driver, once. A second use, or any other action, is refused.
-3. The test configuration gives `/svc/devices-admin` to the test that kills a driver mid-I/O, and adds a check that a grant works once and then refuses.
+3. The test configuration gives `/admin/devices` to the test that kills a driver mid-I/O, and adds a check that a grant works once and then refuses.
 4. The privilege service, its policy file and its prompt arrive with accounts. Until then the normal configuration can restart drivers only by rebooting, which nothing needs yet.
 5. A new invariant: services decide by capability; only the privilege service (when it exists) decides by user and group. The file system's owner/group/mode checks are the planned exception.
 

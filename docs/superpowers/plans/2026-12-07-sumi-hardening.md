@@ -5,7 +5,7 @@
 **Goal:** Close the four holes only a hostile program can open (handle-table wear, user-controlled work with interrupts off, memory a neighbour can take, driver restart open to anyone), each with a test that builds the attack, before phase 7 runs programs the system did not choose.
 
 **Architecture:**
-- **Handles (Task 1):** handle values become `u64` (16 bits of `slot + 1`, 48 of generation) across the ABI, the kernel, `sumi-rt` and every program, in one commit, because the tree does not build half-converted.
+- **Handles (Task 1):** handle values become `u64` (16 bits of `slot + 1`, 47 of generation, bit 63 always clear) across the ABI, the kernel, `sumi-rt` and every program, in one commit, because the tree does not build half-converted.
 - **Interrupts-off work (Tasks 2–4):** the per-core timer queue becomes an intrusive binary heap; a per-core deferred-work thread takes over everything the tick and device interrupts used to do beyond constant work; hard limits bound every list the thread walks, and a ktest counts the steps the tick path takes.
 - **Memory (Tasks 5–7):** jobs gain a reserve beside their cap, accounted by the spec's "claimed" walk; jobs belong to *apps*, and the app id rides in every message stamp so `ma` and every service count client allowances per app; configs gain reserves and `%` caps, supervisors get a default 50% child cap and a reserved leaf job of their own.
 - **Devices (Task 8):** `fudebako` splits read-only `/svc/devices` from a control connection published where no normal view reaches, with one-shot grants.
@@ -13,7 +13,7 @@
 
 **Tech Stack:** Rust 1.98 stable (no nightly), x86_64, QEMU q35 `-smp 4` TCG. No new crates.
 
-**Spec:** `docs/superpowers/specs/2026-12-07-sumi-hardening-design.md`. Every [decided] and [proposal] item is approved by the owner. One owner ruling made after the spec replaces §4.6's "per job": **budgets are counted per app** (Task 6 has the design; the coordinator amends the spec text). Also read: the "Phase 7: consoles" design agenda (a)–(d) in `docs/superpowers/plans/2026-12-06-sumi-foundations-followups.md`, and `docs/invariants.md` (its own rules: each entry stands alone, names its enforcing function and its test, ends in a status word).
+**Spec:** `docs/superpowers/specs/2026-12-07-sumi-hardening-design.md`. Every [decided] and [proposal] item is approved by the owner. One owner ruling made after the spec replaces §4.6's "per job": **budgets are counted per app** (Task 6 has the design). Coordinator ruling: the generation is **47 bits, not 48**, so bit 63 of a handle value is always clear and the existing rule "a system call result ≥ 0 is success, negative is an error" stays unchanged (no new result convention). The spec is amended to match. Also read: the "Phase 7: consoles" design agenda (a)–(d) in `docs/superpowers/plans/2026-12-06-sumi-foundations-followups.md`, and `docs/invariants.md` (its own rules: each entry stands alone, names its enforcing function and its test, ends in a status word).
 
 ## Global Constraints
 
@@ -23,7 +23,7 @@ All Global Constraints of the phase 4, 5 and 6 plans still apply (MIT; no ambien
 - **Rust stable only.** British spelling and the existing plain voice in docs and comments.
 - **Commits** end with the line `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. One commit per task unless a step says otherwise; never push or merge (the owner does).
 - **The spec's numbers, verbatim:**
-  - a handle value's low 16 bits hold `slot + 1`, its upper 48 bits the generation; `HANDLE_TABLE_MAX` stays 4096; value 0 is never valid;
+  - a handle value's low 16 bits hold `slot + 1`, its next 47 bits the generation, bit 63 always 0; `HANDLE_TABLE_MAX` stays 4096; value 0 is never valid;
   - at most **1024** live observations per object (`wait_async` past it: `NoMemory`), and still **64** per handle;
   - at most **4096** queued user packets per port (`port_queue` past it: `ShouldWait`); signal packets are not limited;
   - at most **1024** timer objects per process (`timer_create` past it: `NoMemory`);
@@ -34,8 +34,8 @@ All Global Constraints of the phase 4, 5 and 6 plans still apply (MIT; no ambien
 
 | Item | Value |
 |---|---|
-| `Handle` | `pub struct Handle(pub u64)`; `SLOT_BITS = 16`; `GENERATION_MAX: u64 = (1 << 48) - 1` |
-| result convention | a system call result in `-4095..=-1` is an error, anything else a value (`ERROR_CODE_MAX = 4095`, `decode_result`) |
+| `Handle` | `pub struct Handle(pub u64)`; `SLOT_BITS = 16`; `GENERATION_BITS = 47`; `GENERATION_MAX: u64 = (1 << 47) - 1`; the largest value is below `1 << 63` |
+| result convention | unchanged: a result ≥ 0 is a value, a negative one an error |
 | `SYS_JOB_INFO` | 60: `job_info(job, out: *mut JobLimits) → 0` |
 | `SYS_JOB_CREATE` | gains a third argument `flags`; `JOB_NEW_APP: u64 = 1`; unknown bits `Invalid` |
 | `rights::APP` | `1 << 12`; `rights::ALL = (1 << 13) - 1`; `APP_JOB_RIGHTS = JOB_RIGHTS \| rights::APP` |
@@ -52,7 +52,7 @@ All Global Constraints of the phase 4, 5 and 6 plans still apply (MIT; no ambien
 
 ## Review Focus
 
-1. **A handle value whose generation reaches bit 63** comes back from a system call as a negative `i64`. It must be taken as the handle, never as an error. Test: `handle_values_past_bit_63_are_results` (host) and `high_generation_values_survive_the_result_path` (ktest), Task 1.
+1. **A handle value at the largest generation** must come back from a system call as a non-negative `i64` and be taken as the handle, never as an error. Test: `largest_handle_value_is_non_negative` (host) and `high_generation_values_survive_the_result_path` (ktest), Task 1.
 2. **A timer re-armed or cancelled after the tick marked it due but before the deferred-work thread delivered it** must post nothing for the old deadline. Test: `stale_fire_after_deferral`, Task 3.
 3. **A port whose last handle closes while the deferred-work thread is in the middle of posting to it** must be torn down in thread context, with every observation and user packet freed and charged back. Test: `port_closed_mid_batch`, Task 3.
 4. **A reserved job whose processes have all exited** keeps its reserve claimed at its parent until the job itself is destroyed, and then gives back exactly the reserve. Test: `reserve_released_with_the_job`, Task 5.
@@ -63,28 +63,28 @@ All Global Constraints of the phase 4, 5 and 6 plans still apply (MIT; no ambien
 ### Task 1: 64-bit handle values
 
 **Files:**
-- Modify: `crates/sumi-abi/src/lib.rs` (`Handle`, `decode_result`, syscall docs, `SpawnArgs`, `SpawnIdentity`, the layout tests); `kernel/src/object/handle.rs` (slot generation `u64`, tests); `kernel/src/user/syscalls/{mod.rs,channel.rs,process.rs}` (8-byte handle arrays, `handle_arg`, a `result_to_rax` helper out of `dispatch`); `kernel/src/user/{mod.rs,process.rs}` (test programs that parse handle values); `user/sumi-rt/src/{lib.rs,ns.rs,call.rs,serve.rs,driver.rs,file.rs,supervise.rs}`; `crates/sumi-ns/src/{server.rs,tests/*.rs}`; `crates/sumi-proto/src/{dir.rs,tests.rs}` where handle values appear; every `user/*/src` and `user/testprogs/src/bin/*.rs` that names a raw value (`grep -rn "Handle(\|AtomicU32\|\[0u32\|\*const u32\|\*mut u32" user crates kernel/src`); `docs/invariants.md`.
+- Modify: `crates/sumi-abi/src/lib.rs` (`Handle`, syscall docs, `SpawnArgs`, `SpawnIdentity`, the layout tests); `kernel/src/object/handle.rs` (slot generation `u64`, tests); `kernel/src/user/syscalls/{mod.rs,channel.rs,process.rs}` (8-byte handle arrays, `handle_arg`, a `result_to_rax` helper out of `dispatch`, unchanged in meaning); `kernel/src/user/{mod.rs,process.rs}` (test programs that parse handle values); `user/sumi-rt/src/{lib.rs,ns.rs,call.rs,serve.rs,driver.rs,file.rs,supervise.rs}`; `crates/sumi-ns/src/{server.rs,tests/*.rs}`; `crates/sumi-proto/src/{dir.rs,tests.rs}` where handle values appear; every `user/*/src` and `user/testprogs/src/bin/*.rs` that names a raw value (`grep -rn "Handle(\|AtomicU32\|\[0u32\|\*const u32\|\*mut u32" user crates kernel/src`); `docs/invariants.md`.
 - Test: `crates/sumi-abi/src/lib.rs` (host), `kernel/src/object/handle.rs` (ktests), `user/testprogs/src/bin/selftest.rs` (new check).
 
 **Interfaces:**
 - Produces (`sumi-abi`):
   - `Handle(pub u64)`, `Handle::new(slot: u32, generation: u64) -> Option<Handle>`, `slot(self) -> Option<u32>` (low 16 bits; 0 or above 4096 is `None`), `generation(self) -> u64`.
-  - `pub const ERROR_CODE_MAX: u64 = 4095;` `pub fn decode_result(raw: i64) -> Result<u64, Error>`: `Err(Error::from_code(raw).unwrap_or(Error::Invalid))` for `raw` in `-4095..=-1`, else `Ok(raw as u64)`. Why: a generation of 2^47 or more sets bit 63, so "negative is an error" no longer holds; the smallest such value as `i64` is below −61 440, far from the error range.
+  - `pub const GENERATION_BITS: u32 = 47;` with a `const` assertion that `SLOT_BITS + GENERATION_BITS == 63`, so no handle value sets bit 63 and every one is a non-negative `i64`.
   - `channel_create`'s `out` is `*mut [u64; 2]`; `channel_write`'s `handles` `*const u64`; `channel_read`'s `handles_out` `*mut u64`; `SpawnArgs` and `SpawnIdentity` as in Global Constraints.
-- Produces (kernel): `handle_arg(value: u64) -> Result<Handle, Error>` accepts any `u64` (a value with no valid slot is `BadHandle` at lookup); `fn result_to_rax(result: Result<u64, Error>) -> i64` (the end of `dispatch`), whose doc states the new convention.
-- Produces (`sumi-rt`): every wrapper takes and returns `Handle(u64)`; `check` calls `sumi_abi::decode_result`; `PANIC_LOG` and `ns::ROOT` become `AtomicU64`.
+- Produces (kernel): `handle_arg(value: u64) -> Result<Handle, Error>` accepts any `u64` (a value with no valid slot is `BadHandle` at lookup); `fn result_to_rax(result: Result<u64, Error>) -> i64` (the end of `dispatch`), whose doc states why a handle value is always non-negative.
+- Produces (`sumi-rt`): every wrapper takes and returns `Handle(u64)`; `check` is unchanged (negative is an error); `PANIC_LOG` and `ns::ROOT` become `AtomicU64`.
 
 - [ ] **Step 1: Write the failing tests.**
-  - Host (`sumi-abi`): `handle_encoding_is_stable` moves to the new layout: `Handle::new(0, 0) == Some(Handle(1))`, `Handle::new(0, 1) == Some(Handle(0x1_0001))`, `Handle::new(37, 1234)` gives back `(Some(37), 1234)`, `Handle::new(4096, 0)` and `Handle::new(0, GENERATION_MAX + 1)` are `None`, `Handle(0).slot()` and `Handle(0x1001).slot()` are `None`, `Handle::new(4095, GENERATION_MAX).unwrap().0 == 0xFFFF_FFFF_FFFF_1000`.
-  - Host, Review Focus 1, `handle_values_past_bit_63_are_results`: for `h = Handle::new(0, GENERATION_MAX).unwrap()`, `(h.0 as i64) < -(ERROR_CODE_MAX as i64)` and `decode_result(h.0 as i64) == Ok(h.0)`; `decode_result(-4) == Err(Error::BadHandle)`; `decode_result(-4095) == Err(Error::Invalid)`; `decode_result(-4096) == Ok((-4096i64) as u64)`.
+  - Host (`sumi-abi`): `handle_encoding_is_stable` moves to the new layout: `Handle::new(0, 0) == Some(Handle(1))`, `Handle::new(0, 1) == Some(Handle(0x1_0001))`, `Handle::new(37, 1234)` gives back `(Some(37), 1234)`, `Handle::new(4096, 0)` and `Handle::new(0, GENERATION_MAX + 1)` are `None`, `Handle(0).slot()` and `Handle(0x1001).slot()` are `None`, `Handle::new(4095, GENERATION_MAX).unwrap().0 == 0x7FFF_FFFF_FFFF_1000`.
+  - Host, Review Focus 1, `largest_handle_value_is_non_negative`: for `h = Handle::new(4095, GENERATION_MAX).unwrap()`, `h.0 >> 63 == 0` and `(h.0 as i64) > 0`.
   - Host: the layout tests of `SpawnArgs` (job @0, elf_vmo @8, handles @16) and `SpawnIdentity` (offsets above, size 88, `from_bytes` round-trips a value with `authority = 0x1122_3344_5566_7788`).
   - ktest `generation_passes_19_bits` (handle.rs): `set_generation(0, 1 << 19)`; the value at that generation names the object; close it and the next insert into slot 0 has generation `(1 << 19) + 1` (under the old layout the slot was retired here).
-  - ktest, Review Focus 1, `high_generation_values_survive_the_result_path` (handle.rs): `set_generation(0, GENERATION_MAX)`, insert; `h.0 >> 63 == 1`; `decode_result(result_to_rax(Ok(h.0))) == Ok(h.0)`; `handle_arg(h.0) == Ok(h)` and the table's `get(h, 0)` succeeds; closing it retires the slot (`slot_is_retired_when_its_generation_runs_out` keeps its shape with `u64`).
+  - ktest, Review Focus 1, `high_generation_values_survive_the_result_path` (handle.rs): `set_generation(0, GENERATION_MAX)`, insert; `h.0 >> 63 == 0`; `result_to_rax(Ok(h.0)) == h.0 as i64` and it is positive; `handle_arg(h.0) == Ok(h)` and the table's `get(h, 0)` succeeds; closing it retires the slot (`slot_is_retired_when_its_generation_runs_out` keeps its shape with `u64`).
   - `selftest` check `garbage_handles` (spec §2's boot test), after `quota_keeper`: on `env.view` (a connection to `ma`), 4096 times: write a 16-byte message with ordinal 0xDEAD and 16 duplicates of `env.log` (rights `WRITE | TRANSFER`), then wait for and read the reply, which must be status `UNSUPPORTED` (`sumi_ns::server` answers an unknown ordinal under a valid header that way, crates/sumi-ns/src/server.rs `_ =>` arm, and closes the 16 handles first). Afterwards `ns::open(env.view, "/svc/echo", ..)` succeeds and an `Echo` of `b"after garbage"` comes back. Logs `selftest  garbage_handles passed`.
 - [ ] **Step 2:** Run `cargo test -p sumi-abi`. Expected: FAIL (the old layout).
-- [ ] **Step 3: Implement** as in Interfaces, everywhere at once. Each `[u8; 4 * N]` handle buffer in the kernel becomes `[u8; 8 * N]` read with `u64::from_ne_bytes`; the dispatch comment "a 32-bit handle … so they stay non-negative" is replaced by the convention. `sumi-ns`'s `OWN_HANDLES` comment loses "slots the kernel retires … can still fill it" only in Task 9 (it stays true as a backstop).
+- [ ] **Step 3: Implement** as in Interfaces, everywhere at once. Each `[u8; 4 * N]` handle buffer in the kernel becomes `[u8; 8 * N]` read with `u64::from_ne_bytes`; the dispatch comment "a 32-bit handle … so they stay non-negative" is updated: a 63-bit handle value stays non-negative. `sumi-ns`'s `OWN_HANDLES` comment loses "slots the kernel retires … can still fill it" only in Task 9 (it stays true as a backstop).
 - [ ] **Step 4:** Run `cargo test`, then `cargo xtask test`. Expected: `xtask: all tests passed`; the services boot log shows `selftest  garbage_handles passed`.
-- [ ] **Step 5: Invariants.** H3: a value is `slot + 1` in its low 16 bits and a 48-bit generation; retirement stays as a backstop (about 9 years per 16-slot group at a million messages a second); add `generation_passes_19_bits`, `high_generation_values_survive_the_result_path`, `selftest` `garbage_handles` to *Checked by*. Remove the "Handle-slot retirement" open gap and the retirement caveats in H3 and N7. New entry after H7, **H8. A system call result in −4095..−1 is an error; anything else is a value**, *Where:* `decode_result` crates/sumi-abi, `result_to_rax` kernel/src/user/syscalls/mod.rs; *Checked by:* the two Review Focus 1 tests. **tested**
+- [ ] **Step 5: Invariants.** H3: a value is `slot + 1` in its low 16 bits and a 47-bit generation, bit 63 clear; retirement stays as a backstop (about 4.5 years per 16-slot group at a million messages a second); add `generation_passes_19_bits`, `high_generation_values_survive_the_result_path`, `selftest` `garbage_handles` to *Checked by*. Remove the "Handle-slot retirement" open gap and the retirement caveats in H3 and N7. New entry after H7, **H8. A handle value never sets bit 63, so it is always a non-negative system call result**, *Where:* `Handle::new` and its `const` assertion crates/sumi-abi, `result_to_rax` kernel/src/user/syscalls/mod.rs; *Checked by:* the two Review Focus 1 tests. **tested**
 - [ ] **Step 6:** Commit (`feat: 64-bit handle values`).
 
 ### Task 2: The per-core timer queue becomes a binary heap
@@ -337,7 +337,7 @@ All Global Constraints of the phase 4, 5 and 6 plans still apply (MIT; no ambien
 ### Task 9: Documents
 
 **Files:**
-- Modify: `docs/superpowers/specs/2026-12-06-sumi-services-design.md` (§11.5 budgets per app, §12.3 limits grammar with reserves and `%`, §13.1 the devices split and `/admin/devices`), `docs/superpowers/specs/2026-12-06-security-ipc-design.md` (the stamp's app id, `rights::APP`, 64-bit handles, the result convention), `docs/superpowers/plans/2026-12-06-sumi-foundations-followups.md` (agenda (a)–(d) marked built with commit hashes; anything left moved on with a reason), `docs/invariants.md` (the "As of" line, the Open gaps sweep, the Words list: *app*, *reserve*, *deferred-work thread*), `crates/sumi-ns/src/{lib.rs,server.rs}` comments that still say retired slots can fill `ma`'s table (now a 9-year backstop).
+- Modify: `docs/superpowers/specs/2026-12-06-sumi-services-design.md` (§11.5 budgets per app, §12.3 limits grammar with reserves and `%`, §13.1 the devices split and `/admin/devices`), `docs/superpowers/specs/2026-12-06-security-ipc-design.md` (the stamp's app id, `rights::APP`, 64-bit handles), `docs/superpowers/plans/2026-12-06-sumi-foundations-followups.md` (agenda (a)–(d) marked built with commit hashes; anything left moved on with a reason), `docs/invariants.md` (the "As of" line, the Open gaps sweep, the Words list: *app*, *reserve*, *deferred-work thread*), `crates/sumi-ns/src/{lib.rs,server.rs}` comments that still say retired slots can fill `ma`'s table (now a backstop of years).
 - Do not edit `docs/superpowers/specs/2026-12-07-sumi-hardening-design.md` (the coordinator amends it).
 
 - [ ] **Step 1:** For each spec section above, write what was built, in the existing voice, citing the task's commit.
