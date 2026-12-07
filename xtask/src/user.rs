@@ -152,6 +152,24 @@ const PROGRAMS: &[Program] = &[
         env: "SUMI_TEST_SIMD_FAULT_ELF",
         test_only: true,
     },
+    Program {
+        package: "testprogs",
+        bin: "thread_rules",
+        env: "SUMI_TEST_THREAD_RULES_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "thread_race",
+        env: "SUMI_TEST_THREAD_RACE_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "prio_spin",
+        env: "SUMI_TEST_PRIO_SPIN_ELF",
+        test_only: true,
+    },
 ];
 
 /// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into

@@ -130,7 +130,8 @@ pub(super) fn channel_write(
 ///    queue. If that write faults, the handles come out of the table again (a value written
 ///    names nothing) and the message stays at the head: `Fault`. If another thread of the
 ///    process read the message meanwhile, it starts again at 1, so each round is a message
-///    read.
+///    read; a thread killed meanwhile stops there instead (it ends at the system call's
+///    return).
 ///
 /// `info_out` receives a zero-padded image of the [`MsgInfo`], also when the result is
 /// `Invalid` for a buffer that is too small.
@@ -177,6 +178,10 @@ pub(super) fn channel_read(args: [u64; 6]) -> Result<u64, Error> {
                 drop(received);
                 return Ok(0);
             }
+            // Another thread of the process took the message first: try again, unless this
+            // thread was killed meanwhile. It then ends on its way out (`exit_if_killed`), so a
+            // killed thread never goes on looping on its siblings' reads.
+            Ok(None) if sched::killed() => return Err(wait::KILLED),
             Ok(None) => continue,
             Err(e) => return Err(e),
         }

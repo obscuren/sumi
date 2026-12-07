@@ -6,7 +6,8 @@
 //! state on demand ([`Waitable::signals`]). A channel end asserts `SIG_READABLE` while its
 //! inbound queue holds a message, `SIG_WRITABLE` while its peer is open with room in its
 //! queue, and `SIG_PEER_CLOSED` once its peer is closed. A process asserts `SIG_EXITED` once
-//! it has ended and released what it held.
+//! it has ended and released what it held, and a thread once it has ended and been reaped
+//! ([`ExitSignal`]).
 //!
 //! # Waiting without lost wakeups
 //!
@@ -38,7 +39,9 @@
 //! moving it out of the table (into a message or a new process), wakes the object's waiters
 //! ([`wake_waiters_of`]): a wait through that handle ends with `BadHandle`, and the object
 //! closes when its last holder lets go, whoever else is waiting on it. (The kernel's own waits,
-//! [`wait_one`], hold the object they wait on.)
+//! [`wait_one`], hold the object they wait on.) A wait on a wait set through a handle
+//! (`waitset_wait`, [`WaitSet::wait_through`]) checks its handle the same way, and closing or
+//! moving that handle wakes it too.
 //!
 //! # Dropping what a check upgraded
 //!
@@ -87,12 +90,12 @@ use core::fmt;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use sumi_abi::{Error, Handle, WAIT_FOREVER, WAITSET_MAX, rights};
+use sumi_abi::{Error, Handle, SIG_EXITED, WAIT_FOREVER, WAITSET_MAX, rights};
 
 use super::Object;
 use super::channel::{End, EndWatch};
 use super::job::{Charge, ChargeKind, Job};
-use crate::sched::{self, Thread, Wake};
+use crate::sched::{self, ExitStatus, Thread, Wake};
 use crate::sync::IrqSpinLock;
 use crate::time;
 use crate::user::process::{PROCESS_ARC_BYTES, Process};
@@ -288,20 +291,69 @@ pub unsafe fn unlink(linked: Linked) {
     }
 }
 
+/// How a process or a thread ended, and the threads waiting for it to (`SIG_EXITED`). Shared
+/// between the object and whoever ends it, so that the one raising `SIG_EXITED` can let go of
+/// the object first: whoever sees the signal then finds everything the object was charged
+/// released, but what its own handles keep (see `sched::reap` and `Process::thread_reaped`).
+pub struct ExitSignal {
+    status: IrqSpinLock<Option<ExitStatus>>,
+    waiters: WaiterList,
+}
+
+/// What an [`ExitSignal`] takes in its `Arc`.
+pub const EXIT_SIGNAL_BYTES: u64 = (size_of::<ExitSignal>() + 2 * size_of::<usize>()) as u64;
+
+impl ExitSignal {
+    /// A signal not raised yet.
+    pub fn new() -> Arc<ExitSignal> {
+        Arc::new(ExitSignal {
+            status: IrqSpinLock::new(None),
+            waiters: WaiterList::new(),
+        })
+    }
+
+    /// How it ended; `None` until [`raise`](ExitSignal::raise).
+    pub fn status(&self) -> Option<ExitStatus> {
+        *self.status.lock()
+    }
+
+    /// `SIG_EXITED` once raised.
+    pub fn signals(&self) -> u32 {
+        if self.status().is_some() {
+            SIG_EXITED
+        } else {
+            0
+        }
+    }
+
+    /// The threads waiting for it.
+    pub fn waiters(&self) -> &WaiterList {
+        &self.waiters
+    }
+
+    /// Records `status` (the first one only) and wakes the waiters.
+    pub fn raise(&self, status: ExitStatus) {
+        self.status.lock().get_or_insert(status);
+        self.waiters.wake_all();
+    }
+}
+
 /// A strong reference to an object with signals.
 pub enum Waitable {
     Channel(Arc<End>),
     Process(Arc<Process>),
+    Thread(Arc<Thread>),
 }
 
 /// An object with signals as a waiter through a handle (a wait set's, or [`wait_handle`])
 /// holds it while it waits: its signals and waiter list, without keeping the object itself
-/// alive or open. (A process is held, since its waiter list is part of it: holding it keeps
-/// only its status alive, since everything it uses is released when it ends, and closing a
-/// handle to a process closes nothing.)
+/// alive or open. (A process or a thread is held, since its waiter list is part of it: holding
+/// it keeps only its status alive, since everything it uses is released when it ends, and
+/// closing a handle to one closes nothing.)
 pub enum Watch {
     Channel(EndWatch),
     Process(Arc<Process>),
+    Thread(Arc<Thread>),
 }
 
 impl Watch {
@@ -310,6 +362,7 @@ impl Watch {
         match self {
             Watch::Channel(end) => end.signals(),
             Watch::Process(process) => Some(process.signals()),
+            Watch::Thread(thread) => Some(thread.exit_signal().signals()),
         }
     }
 
@@ -318,6 +371,7 @@ impl Watch {
         match self {
             Watch::Channel(end) => end.waiters(),
             Watch::Process(process) => process.waiters(),
+            Watch::Thread(thread) => thread.exit_signal().waiters(),
         }
     }
 }
@@ -329,6 +383,7 @@ impl Waitable {
         match object {
             Object::Channel(end) => Some(Waitable::Channel(end)),
             Object::Process(process) => Some(Waitable::Process(process)),
+            Object::Thread(thread) => Some(Waitable::Thread(thread)),
             Object::DebugLog
             | Object::WaitSet(_)
             | Object::Memory(_)
@@ -343,6 +398,7 @@ impl Waitable {
         match self {
             Waitable::Channel(end) => end.signals(),
             Waitable::Process(process) => process.signals(),
+            Waitable::Thread(thread) => thread.exit_signal().signals(),
         }
     }
 
@@ -351,6 +407,7 @@ impl Waitable {
         match self {
             Waitable::Channel(end) => end.waiters(),
             Waitable::Process(process) => process.waiters(),
+            Waitable::Thread(thread) => thread.exit_signal().waiters(),
         }
     }
 
@@ -359,6 +416,7 @@ impl Waitable {
         match self {
             Waitable::Channel(end) => Watch::Channel(end.watch()),
             Waitable::Process(process) => Watch::Process(process.clone()),
+            Waitable::Thread(thread) => Watch::Thread(thread.clone()),
         }
     }
 }
@@ -366,7 +424,7 @@ impl Waitable {
 /// What a wait reports when its thread's process was killed. The system call returns it, but
 /// the thread ends at the system call's return (`sched::exit_if_killed`), so user space never
 /// sees it.
-const KILLED: Error = Error::TimedOut;
+pub const KILLED: Error = Error::TimedOut;
 
 /// Blocks until `object` asserts any of `signals` and returns all the signals it asserts, or
 /// returns `TimedOut` once `deadline` (absolute, nanoseconds since boot) has passed with none
@@ -472,16 +530,18 @@ fn resolve(process: &Weak<Process>, handle: Handle) -> Option<Watch> {
     resolve_in(&process, handle)
 }
 
-/// Wakes the threads waiting on `object`, if it has signals. Called when a handle to it leaves
-/// a table (closed, or moved into a message or a new process): a wait through that handle ends
-/// with `BadHandle` ([`wait_handle`]), and a wait set drops the entry added through it. Call
-/// after the handle left the table, with no lock held.
+/// Wakes the threads waiting on `object`, if it has signals, or on it as a wait set. Called
+/// when a handle to it leaves a table (closed, or moved into a message or a new process): a
+/// wait through that handle ends with `BadHandle` ([`wait_handle`],
+/// [`WaitSet::wait_through`]), and a wait set drops the entry added through it. Call after the
+/// handle left the table, with no lock held.
 pub fn wake_waiters_of(object: &Object) {
     match object {
         Object::Channel(end) => end.waiters().wake_all(),
         Object::Process(process) => process.waiters().wake_all(),
+        Object::Thread(thread) => thread.exit_signal().waiters().wake_all(),
+        Object::WaitSet(set) => set.waiters.wake_all(),
         Object::DebugLog
-        | Object::WaitSet(_)
         | Object::Memory(_)
         | Object::Job(_)
         | Object::IdentityAuthority(_)
@@ -529,6 +589,9 @@ enum Check {
     Ready(usize, u64, u32),
     /// The entries changed since the snapshot, or one has died: take a new snapshot.
     Again,
+    /// The handle the wait goes through no longer names the set (see
+    /// [`WaitSet::wait_through`]).
+    Closed,
 }
 
 impl fmt::Debug for WaitSet {
@@ -629,8 +692,38 @@ impl WaitSet {
     /// or returns `TimedOut` once `deadline` has passed with none ready (as for
     /// [`wait_one`]). When several are ready, successive waits take turns. A killed thread
     /// gives up at once, like [`wait_one`].
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
     pub fn wait(&self, deadline: Option<u64>) -> Result<(u64, u32), Error> {
+        self.wait_checking(deadline, None)
+    }
+
+    /// [`WaitSet::wait`] through `handle` in the table of `process` (the `waitset_wait` system
+    /// call, for a thread of `process`), the way [`wait_handle`] waits through a handle: every
+    /// check first confirms that `handle` is still in the table, and closing or moving it
+    /// wakes the wait ([`wake_waiters_of`]), which then ends with `BadHandle`. A handle value
+    /// is never reissued, so a handle still in the table still names this set. (The wait holds
+    /// the set itself, which keeps nothing else open: a set holds no reference to its entries'
+    /// objects.)
+    pub fn wait_through(
+        &self,
+        process: &Process,
+        handle: Handle,
+        deadline: Option<u64>,
+    ) -> Result<(u64, u32), Error> {
+        self.wait_checking(deadline, Some((process, handle)))
+    }
+
+    /// [`WaitSet::wait`], through `through` if given (see [`WaitSet::wait_through`]).
+    fn wait_checking(
+        &self,
+        deadline: Option<u64>,
+        through: Option<(&Process, Handle)>,
+    ) -> Result<(u64, u32), Error> {
+        let named = || through.is_none_or(|(process, handle)| names(process, handle));
         loop {
+            if !named() {
+                return Err(Error::BadHandle);
+            }
             // This round's snapshot of the live entries, and the generation it was taken at.
             let mut snapshot: [Option<Snapshot>; WAITSET_MAX] = [const { None }; WAITSET_MAX];
             let mut n = 0;
@@ -664,6 +757,9 @@ impl WaitSet {
             let nlists = 1 + watches.iter().flatten().count();
             let start = self.next.load(Ordering::Relaxed);
             let ready = || {
+                if !named() {
+                    return Some(Check::Closed);
+                }
                 if self.generation.load(Ordering::Acquire) != generation {
                     return Some(Check::Again);
                 }
@@ -694,6 +790,7 @@ impl WaitSet {
                     self.next.store(i + 1, Ordering::Relaxed);
                     return Ok((key, asserted));
                 }
+                Wake::Ready(Check::Closed) => return Err(Error::BadHandle),
                 Wake::TimedOut => return Err(Error::TimedOut),
                 Wake::Killed => return Err(KILLED),
                 Wake::Ready(Check::Again) | Wake::Woken => {}

@@ -18,6 +18,17 @@
 //! The root job's limits leave a reserve of kernel heap and frames for the kernel itself (see
 //! [`Job::init_root`]), so user actions can exhaust neither.
 //!
+//! Every user thread, a process's first one included, is one unit of `Threads`, charged with
+//! its kernel stack and released once it is reaped (`sched::new_user_thread`).
+//!
+//! # Priority ceilings
+//!
+//! A job also has a priority ceiling (`JobLimits::max_priority`): no thread of a process in
+//! its subtree is set above the lowest ceiling of the job and its ancestors
+//! ([`Job::effective_max_priority`]; the root's is `PRIORITY_MAX`), and a process's first
+//! thread starts at that ceiling if it is below `PRIORITY_DEFAULT`. Lowering a ceiling does not
+//! move threads already above it: it is a limit on `thread_set_priority`.
+//!
 //! A job's own bookkeeping is charged too. Its lists of processes and of child jobs are linked
 //! lists, so each entry is an allocation of its own, made and freed with the process or job it
 //! names and paid for by that object's charge: a child job costs its parent [`JOB_BYTES`],
@@ -54,7 +65,7 @@ use alloc::sync::{Arc, Weak};
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use sumi_abi::{Error, JOB_DEPTH_MAX, JobLimits};
+use sumi_abi::{Error, JOB_DEPTH_MAX, JobLimits, PRIORITY_MAX};
 
 use crate::mm::{heap, pmm};
 use crate::sync::IrqSpinLock;
@@ -69,7 +80,12 @@ pub enum ChargeKind {
     Frames,
     /// Processes.
     Processes,
+    /// User threads, a process's first thread included.
+    Threads,
 }
+
+/// How many kinds of [`ChargeKind`] there are.
+const KINDS: usize = 4;
 
 /// Kernel heap kept back from the root job, for the kernel's own use.
 const KERNEL_HEAP_RESERVE: u64 = 8 << 20;
@@ -98,9 +114,12 @@ pub struct Job {
     /// Levels below the root (which is 0); at most [`JOB_DEPTH_MAX`].
     depth: usize,
     /// Indexed by `ChargeKind as usize`; `u64::MAX` is no limit beyond the parent's.
-    limits: [u64; 3],
+    limits: [u64; KINDS],
+    /// The job's own priority ceiling (`u64::MAX`: the parent's); see
+    /// [`Job::effective_max_priority`].
+    max_priority: u64,
     /// Usage of the whole subtree, indexed like `limits`.
-    usage: [AtomicU64; 3],
+    usage: [AtomicU64; KINDS],
     lists: IrqSpinLock<Lists>,
     /// What this job costs its parent (`None` for the root).
     _cost: Option<Charge>,
@@ -130,8 +149,14 @@ impl Job {
         Job {
             depth: parent.as_ref().map_or(0, |p| p.depth + 1),
             parent,
-            limits: [limits.kernel_bytes, limits.frames, limits.processes],
-            usage: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            limits: [
+                limits.kernel_bytes,
+                limits.frames,
+                limits.processes,
+                limits.threads,
+            ],
+            max_priority: limits.max_priority,
+            usage: [const { AtomicU64::new(0) }; KINDS],
             lists: IrqSpinLock::new(Lists {
                 killed: false,
                 processes: LinkedList::new(),
@@ -142,13 +167,16 @@ impl Job {
     }
 
     /// Creates the root job, with every resource left once the kernel's reserve is set aside:
-    /// the kernel heap less 8 MiB, and the frames free now less 1024. Call once, at boot.
+    /// the kernel heap less 8 MiB, and the frames free now less 1024; and the priority ceiling
+    /// `PRIORITY_MAX`. Call once, at boot.
     pub fn init_root() -> &'static Arc<Job> {
         assert!(ROOT.get().is_none(), "job: init_root called twice");
         let limits = JobLimits {
             kernel_bytes: heap::HEAP_SIZE - KERNEL_HEAP_RESERVE,
             frames: (pmm::free_frames() as u64).saturating_sub(KERNEL_FRAME_RESERVE),
             processes: u64::MAX,
+            threads: u64::MAX,
+            max_priority: PRIORITY_MAX,
         };
         ROOT.call_once(|| Arc::new(Job::new(None, limits, None)))
     }
@@ -210,25 +238,43 @@ impl Job {
         })
     }
 
-    /// Current usage of this job's subtree.
+    /// Current usage of this job's subtree (`max_priority` is not a usage: 0).
     pub fn usage(&self) -> JobLimits {
-        let [kernel_bytes, frames, processes] =
+        let [kernel_bytes, frames, processes, threads] =
             self.usage.each_ref().map(|u| u.load(Ordering::Acquire));
         JobLimits {
             kernel_bytes,
             frames,
             processes,
+            threads,
+            max_priority: 0,
         }
     }
 
     /// This job's own limits.
     pub fn limits(&self) -> JobLimits {
-        let [kernel_bytes, frames, processes] = self.limits;
+        let [kernel_bytes, frames, processes, threads] = self.limits;
         JobLimits {
             kernel_bytes,
             frames,
             processes,
+            threads,
+            max_priority: self.max_priority,
         }
+    }
+
+    /// The priority ceiling in force for this job's threads: the lowest of its own ceiling and
+    /// every ancestor's (`u64::MAX`, "the parent's", never wins against the root's
+    /// `PRIORITY_MAX`). Walks at most [`JOB_DEPTH_MAX`] levels.
+    pub fn effective_max_priority(&self) -> u8 {
+        let mut ceiling = PRIORITY_MAX;
+        let mut level = Some(self);
+        while let Some(job) = level {
+            ceiling = ceiling.min(job.max_priority);
+            level = job.parent.as_deref();
+        }
+        // At most PRIORITY_MAX (31).
+        ceiling as u8
     }
 
     /// The pids of the live processes in this job (not in its children).
@@ -398,7 +444,7 @@ fn next_batch<T, U>(
 }
 
 /// Removes the first element of `list` that `pick` selects, if any, without allocating.
-fn remove_first<T>(list: &mut LinkedList<T>, pick: impl FnMut(&T) -> bool) {
+pub fn remove_first<T>(list: &mut LinkedList<T>, pick: impl FnMut(&T) -> bool) {
     if let Some(i) = list.iter().position(pick) {
         let mut tail = list.split_off(i);
         tail.pop_front();
@@ -490,6 +536,8 @@ mod tests {
         kernel_bytes: 0,
         frames: 0,
         processes: 0,
+        threads: 0,
+        max_priority: 0,
     };
 
     fn child(parent: &Arc<Job>, limits: JobLimits) -> Arc<Job> {
@@ -516,15 +564,17 @@ mod tests {
             Job::charge(&c, ChargeKind::KernelBytes, 100).unwrap(),
             Job::charge(&c, ChargeKind::Frames, 3).unwrap(),
             Job::charge(&c, ChargeKind::Processes, 1).unwrap(),
+            Job::charge(&c, ChargeKind::Threads, 2).unwrap(),
         ];
         for (job, before) in jobs.iter().zip(before) {
             let u = job.usage();
             assert_eq!(
-                (u.kernel_bytes, u.frames, u.processes),
+                (u.kernel_bytes, u.frames, u.processes, u.threads),
                 (
                     before.kernel_bytes + 100,
                     before.frames + 3,
-                    before.processes + 1
+                    before.processes + 1,
+                    before.threads + 2
                 )
             );
         }
@@ -545,6 +595,28 @@ mod tests {
         drop(charges);
         assert_eq!(jobs.map(|j| j.usage()), before);
         assert_eq!(c.usage(), ZERO);
+    });
+
+    ktest!(priority_ceiling_is_the_lowest_of_the_chain, {
+        let ceiling = |max_priority| JobLimits {
+            max_priority,
+            ..UNLIMITED
+        };
+        assert_eq!(Job::root().effective_max_priority(), 31);
+        assert_eq!(Job::root().limits().max_priority, 31);
+        let open = child(&Job::root(), UNLIMITED);
+        assert_eq!(open.effective_max_priority(), 31, "u64::MAX: the parent's");
+        let twenty = child(&open, ceiling(20));
+        assert_eq!(twenty.effective_max_priority(), 20);
+        // A child cannot raise its ceiling above an ancestor's, only lower it.
+        assert_eq!(child(&twenty, ceiling(25)).effective_max_priority(), 20);
+        assert_eq!(child(&twenty, ceiling(10)).effective_max_priority(), 10);
+        assert_eq!(child(&twenty, UNLIMITED).effective_max_priority(), 20);
+        // Values above PRIORITY_MAX are capped by the root's.
+        assert_eq!(child(&open, ceiling(1000)).effective_max_priority(), 31);
+        assert_eq!(child(&open, ceiling(0)).effective_max_priority(), 0);
+        // A ceiling is not a usage.
+        assert_eq!(twenty.usage().max_priority, 0);
     });
 
     ktest!(limit_fails_cleanly, {

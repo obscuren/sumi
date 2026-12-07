@@ -27,9 +27,10 @@ fn caller_job(h: u64, required: u32) -> Result<Arc<Job>, Error> {
     job(&caller.handles.lock(), h, required)
 }
 
-/// `job_create(parent, limits)`: creates a job below `parent` (with `SPAWN`) with the limits
-/// at `limits`, and returns its handle (with [`JOB_RIGHTS`]). The job costs `parent` (see
-/// [`Job::new_child`]).
+/// `job_create(parent, limits)`: creates a job below `parent` (with `SPAWN`) with the
+/// [`JobLimits`] image at `limits` (all 40 bytes: its limits on kernel bytes, frames, processes
+/// and threads, and its priority ceiling), and returns its handle (with [`JOB_RIGHTS`]). The
+/// job costs `parent` (see [`Job::new_child`]).
 pub(super) fn job_create(parent: u64, limits: u64) -> Result<u64, Error> {
     let parent = caller_job(parent, rights::SPAWN)?;
     let mut image = [0u8; size_of::<JobLimits>()];

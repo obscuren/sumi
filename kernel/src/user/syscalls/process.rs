@@ -1,5 +1,6 @@
 //! Process system calls: `spawn`, `process_status`, `process_kill`, `process_read_memory`,
-//! `debug_open_process`, and the caller's own thread state: `set_fs_base`.
+//! `debug_open_process`, and the caller's own thread state: `set_fs_base`. (Thread system
+//! calls are in `thread`.)
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -201,7 +202,14 @@ pub(super) fn process_status(h: u64, out: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let caller = sched::current_process().ok_or(Error::BadHandle)?;
     let process = process_object(&caller.handles.lock(), h, rights::WAIT)?;
-    let status = match process.status() {
+    let status = status_image(process.status());
+    copy_to_user(out, &status.to_bytes())?;
+    Ok(0)
+}
+
+/// The [`ProcessStatus`] of a process or thread that ended as `status` (`None`: running).
+pub(super) fn status_image(status: Option<ExitStatus>) -> ProcessStatus {
+    match status {
         None => ProcessStatus {
             state: STATUS_RUNNING,
             ..ProcessStatus::default()
@@ -216,13 +224,12 @@ pub(super) fn process_status(h: u64, out: u64) -> Result<u64, Error> {
             vector,
             ..ProcessStatus::default()
         },
-    };
-    copy_to_user(out, &status.to_bytes())?;
-    Ok(0)
+    }
 }
 
-/// `process_kill(h)`: kills the process `h` (with `MANAGE`): its thread ends as
-/// `Killed { vector: KILL_BY_MANAGE }` unless it has ended already. Returns 0.
+/// `process_kill(h)`: kills the process `h` (with `MANAGE`): it ends as
+/// `Killed { vector: KILL_BY_MANAGE }` unless it was ending already, and every thread of it
+/// is killed (see `process`'s "Life and death"). Returns 0.
 pub(super) fn process_kill(h: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let caller = sched::current_process().ok_or(Error::BadHandle)?;

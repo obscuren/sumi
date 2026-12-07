@@ -12,13 +12,20 @@
 /// readable user memory (a range that leaves user space is `Fault` whatever `len` is), and
 /// with [`Error::Invalid`] if `len` is too large.
 pub const SYS_DEBUG_WRITE: u64 = 1;
-/// `exit(code)`: ends the calling thread with `code`. Does not return.
+/// `exit(code)`: ends the calling process with `code`: every thread of it ends, and the
+/// process ends as exited with `code` (unless it was already ending for another reason: the
+/// first cause decides how a process ends). The calling thread's own status (see
+/// [`SYS_THREAD_STATUS`]) is exited with `code`; every other thread's is killed with
+/// [`KILL_BY_MANAGE`]. A thread running in user mode on another core ends at once (the kernel
+/// interrupts it); one blocked in a wait is woken and ends. [`SIG_EXITED`] is raised on the
+/// process once its last thread has ended and everything it held has been released. It acts
+/// on the caller alone and needs no handle. Does not return.
 pub const SYS_EXIT: u64 = 2;
 /// `yield()`: gives up the CPU to the next ready thread; returns 0.
 pub const SYS_YIELD: u64 = 3;
 /// `handle_close(h)`: removes `h` from the caller's handle table; returns 0. Threads waiting
-/// through `h` ([`SYS_WAIT_ONE`]) wake and get `BadHandle`; wait-set entries added through `h`
-/// die (see [`SYS_WAITSET_ADD`]).
+/// through `h` ([`SYS_WAIT_ONE`], or [`SYS_WAITSET_WAIT`] on a wait set) wake and get
+/// `BadHandle`; wait-set entries added through `h` die (see [`SYS_WAITSET_ADD`]).
 pub const SYS_HANDLE_CLOSE: u64 = 4;
 /// `handle_duplicate(h, rights)`: a new handle to the object of `h` with `rights`, which must
 /// be a subset of the rights of `h`; `h` needs [`rights::DUPLICATE`]. Returns the new handle.
@@ -113,8 +120,12 @@ pub const SYS_WAITSET_REMOVE: u64 = 12;
 /// take turns among them. `deadline_ns` is as for [`SYS_WAIT_ONE`]: absolute, on the
 /// [`SYS_CLOCK_GET`] clock; any time already past polls once; [`WAIT_FOREVER`] never times out.
 ///
-/// Errors: for `ws` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not
-/// writable user memory (checked before blocking); `TimedOut`.
+/// Like [`SYS_WAIT_ONE`], the wait follows the handle `ws`: if another thread closes `ws` or
+/// moves it out while this one waits, the wait ends with `BadHandle`.
+///
+/// Errors: for `ws` `BadHandle` (also once `ws` no longer names the set, as above),
+/// `WrongType` or `AccessDenied`; `Fault` if `out` is not writable user memory (checked
+/// before blocking); `TimedOut`.
 pub const SYS_WAITSET_WAIT: u64 = 13;
 
 /// `vmo_create(size)`: creates a memory object of `size` bytes rounded up to a multiple of
@@ -190,15 +201,17 @@ pub const SYS_SPAWN: u64 = 19;
 /// for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not writable.
 pub const SYS_PROCESS_STATUS: u64 = 20;
 /// `process_kill(h)`: ends the process `h`, which needs [`rights::MANAGE`]; returns 0. Its
-/// status becomes killed with vector [`KILL_BY_MANAGE`] (unless it ended first). A thread
-/// blocked in a wait is woken and ends; one running in user mode ends at its next entry into
-/// the kernel, which the timer tick guarantees within a time slice. [`SIG_EXITED`] is raised
-/// once everything the process held has been released. Killing a process that has ended
-/// does nothing. Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`.
+/// status becomes killed with vector [`KILL_BY_MANAGE`] (unless it was ending already: the
+/// first cause decides), and so does each of its threads'. A thread blocked in a wait is woken
+/// and ends; one running in user mode ends at its next entry into the kernel, which the kernel
+/// forces at once (an interrupt to its core; the timer tick within a time slice anyway).
+/// [`SIG_EXITED`] is raised once its last thread has ended and everything the process held
+/// has been released. Killing a process that has ended, or is ending, does nothing. Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`.
 pub const SYS_PROCESS_KILL: u64 = 21;
 /// `job_create(parent, limits: *const JobLimits)`: creates a job below the job `parent`, which
 /// needs [`rights::SPAWN`], with `limits` (each counts the new job's whole subtree, on top of
-/// every ancestor's limits). The new job costs `parent` some kernel memory, charged until it
+/// every ancestor's limits; the priority ceiling is the lowest of its own and every
+/// ancestor's). The new job costs `parent` some kernel memory, charged until it
 /// is destroyed: when its last handle is closed and its last process and child job are gone.
 /// Returns its handle, with [`JOB_RIGHTS`].
 ///
@@ -252,6 +265,55 @@ pub const SYS_PROCESS_READ_MEMORY: u64 = 26;
 /// Errors: for `debug_authority` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if no
 /// live process `pid` exists; `NoMemory` if the caller's handle table is full.
 pub const SYS_DEBUG_OPEN_PROCESS: u64 = 27;
+/// `thread_create(entry, stack_top, arg)`: creates a thread in the calling process and starts
+/// it: it enters user mode at `entry` with its stack pointer at `stack_top` and `arg` in
+/// `rdi`, every other general-purpose register zeroed, FS and GS base 0 and a clean FPU/SSE
+/// state, at the creating thread's priority. The caller provides the stack (for example a
+/// memory object mapped writable); `stack_top` is used as given, so a function entered this
+/// way expects it 8 below a 16-byte boundary, as after a `call`. There is no way to create a
+/// thread in another process. Returns a handle to the new thread, with [`THREAD_RIGHTS`]:
+/// closing it does not stop the thread (a thread with no handle runs on, detached).
+///
+/// Every thread, a process's first one included, is charged to the process's job: one unit of
+/// [`JobLimits::threads`], its kernel stack's frames and some kernel memory, all released once
+/// it has ended, except the thread object itself, which stays charged while a handle to it is
+/// open. It acts on the caller alone and needs no handle; the job's limits contain it.
+///
+/// Errors: `Invalid` if `entry` or `stack_top` is not a user address (at or above the top of
+/// user space, `0x0000_8000_0000_0000`); `NoMemory` if the job has no room for another
+/// thread; `Invalid` if the process is ending (a thread called [`SYS_EXIT`], faulted, or the
+/// process was killed): no thread starts in a process once it is ending; `NoMemory` if the
+/// caller's handle table is full. On any error no thread starts, and nothing is left allocated
+/// or charged.
+pub const SYS_THREAD_CREATE: u64 = 28;
+/// `thread_exit(code)`: ends the calling thread only; its status (see [`SYS_THREAD_STATUS`])
+/// becomes exited with `code`. If it was the process's last thread, the process ends too, as
+/// exited with `code` (unless it was already ending). Does not return.
+pub const SYS_THREAD_EXIT: u64 = 29;
+/// `thread_self()`: returns a new handle to the calling thread, with [`THREAD_RIGHTS`] (so
+/// that, for example, the first thread can set its own priority). It acts on the caller alone.
+/// `NoMemory` if the caller's handle table is full.
+pub const SYS_THREAD_SELF: u64 = 30;
+/// `thread_status(h, out: *mut ProcessStatus)`: writes how the thread `h` stands to `out`, as
+/// a zero-padded image of [`ProcessStatus`] (the layout [`SYS_PROCESS_STATUS`] uses): running
+/// until the thread has ended and been cleaned up (when it asserts [`SIG_EXITED`]), then
+/// exited with its `thread_exit` or `exit` code, or killed by an exception's vector (the
+/// thread that faulted) or [`KILL_BY_MANAGE`] (a thread ended because its process ended).
+/// Returns 0. `h` needs [`rights::WAIT`]. Joining a thread is: wait for [`SIG_EXITED`] on its
+/// handle, read its status, close the handle.
+///
+/// Errors: for `h` `BadHandle`, `WrongType` (not a thread) or `AccessDenied`; `Fault` if `out`
+/// is not writable user memory.
+pub const SYS_THREAD_STATUS: u64 = 31;
+/// `thread_set_priority(h, priority)`: sets the priority of the thread `h`, which needs
+/// [`rights::MANAGE`]: from [`PRIORITY_MIN`] (lowest) to [`PRIORITY_MAX`]. The highest ready
+/// priority always runs; threads of one priority take turns. Returns 0. A thread of a
+/// process that is ending keeps running at the kernel's own level until it has ended.
+///
+/// Errors: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if `priority` is
+/// above [`PRIORITY_MAX`]; `AccessDenied` if it is above the ceiling of the thread's job
+/// ([`JobLimits::max_priority`]: the lowest of the job's own and every ancestor's).
+pub const SYS_THREAD_SET_PRIORITY: u64 = 32;
 /// `set_fs_base(addr)`: sets the FS base of the calling thread to `addr`, for thread-local
 /// storage (an `fs:`-relative access then reads `addr + offset`). Each thread has its own FS
 /// base, kept across switches and moves between cores; a new thread starts with 0. Returns 0.
@@ -309,6 +371,15 @@ pub const OPENED_PROCESS_RIGHTS: u32 =
     rights::WAIT | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER;
 /// The rights of a process handle `debug_open_process` returns.
 pub const DEBUG_PROCESS_RIGHTS: u32 = rights::INSPECT | rights::WAIT | rights::MANAGE;
+/// The rights of a thread handle `thread_create` and `thread_self` return.
+pub const THREAD_RIGHTS: u32 = rights::WAIT | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER;
+
+/// The lowest thread priority.
+pub const PRIORITY_MIN: u64 = 0;
+/// The priority a process's first thread starts at (or its job's ceiling, if that is lower).
+pub const PRIORITY_DEFAULT: u64 = 16;
+/// The highest thread priority, and the root job's ceiling.
+pub const PRIORITY_MAX: u64 = 31;
 /// Most levels of jobs below the root job.
 pub const JOB_DEPTH_MAX: usize = 32;
 
@@ -321,7 +392,8 @@ pub const SIG_READABLE: u32 = 1;
 pub const SIG_WRITABLE: u32 = 2;
 /// Signal: a channel end's peer is closed. Stays asserted.
 pub const SIG_PEER_CLOSED: u32 = 4;
-/// Signal: a process has ended. Stays asserted.
+/// Signal: a process or a thread has ended (and what it held has been released). Stays
+/// asserted.
 pub const SIG_EXITED: u32 = 8;
 
 /// What a handle allows its holder to do with the object. Rights only ever shrink.
@@ -506,8 +578,9 @@ impl SpawnIdentity {
     }
 }
 
-/// Resource limits of a job, or (as reported by the kernel) its usage. Each counts the job and
-/// every job below it.
+/// Resource limits of a job, or (as reported by the kernel) its usage. Each limit counts the
+/// job and every job below it, on top of every ancestor's limits; `u64::MAX` means no limit
+/// beyond the parent's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct JobLimits {
@@ -517,6 +590,14 @@ pub struct JobLimits {
     pub frames: u64,
     /// Processes.
     pub processes: u64,
+    /// Threads, a process's first thread included.
+    pub threads: u64,
+    /// The job's priority ceiling: no thread of the job, or of a job below it, can be set to a
+    /// priority above it ([`SYS_THREAD_SET_PRIORITY`]), and a process's first thread starts at
+    /// most at it. The ceiling in force is the lowest of the job's own and every ancestor's;
+    /// the root job's is [`PRIORITY_MAX`]. Lowering it does not lower threads already above
+    /// it. Not a usage: reported as 0 there.
+    pub max_priority: u64,
 }
 
 impl JobLimits {
@@ -525,6 +606,8 @@ impl JobLimits {
         kernel_bytes: u64::MAX,
         frames: u64::MAX,
         processes: u64::MAX,
+        threads: u64::MAX,
+        max_priority: u64::MAX,
     };
 
     /// The value whose image is `bytes` (see [`SpawnArgs::from_bytes`]); it has no padding.
@@ -534,6 +617,8 @@ impl JobLimits {
             kernel_bytes: u64::from_ne_bytes(words[0]),
             frames: u64::from_ne_bytes(words[1]),
             processes: u64::from_ne_bytes(words[2]),
+            threads: u64::from_ne_bytes(words[3]),
+            max_priority: u64::from_ne_bytes(words[4]),
         }
     }
 }
@@ -774,8 +859,23 @@ mod tests {
             ),
             (22, 23, 24, 25, 26, 27)
         );
+        assert_eq!(
+            (
+                SYS_THREAD_CREATE,
+                SYS_THREAD_EXIT,
+                SYS_THREAD_SELF,
+                SYS_THREAD_STATUS,
+                SYS_THREAD_SET_PRIORITY
+            ),
+            (28, 29, 30, 31, 32)
+        );
         assert_eq!(SYS_SET_FS_BASE, 33);
         assert_eq!((SYS_CLOCK_GET, SYS_CPU_CURRENT), (36, 37));
+        assert_eq!((PRIORITY_MIN, PRIORITY_DEFAULT, PRIORITY_MAX), (0, 16, 31));
+        assert_eq!(
+            THREAD_RIGHTS,
+            rights::WAIT | rights::MANAGE | rights::DUPLICATE | rights::TRANSFER
+        );
         assert_eq!(JOB_DEPTH_MAX, 32);
         assert_eq!((SPAWN_NAME_MAX, SPAWN_NAMES_MAX), (32, 64 * 33));
         assert_eq!(
@@ -920,32 +1020,49 @@ mod tests {
 
     #[test]
     fn job_limits_layout_is_stable() {
-        assert_eq!(core::mem::size_of::<JobLimits>(), 24);
+        use core::mem::offset_of;
+        assert_eq!(core::mem::size_of::<JobLimits>(), 40);
         assert_eq!(core::mem::align_of::<JobLimits>(), 8);
+        assert_eq!(
+            (
+                offset_of!(JobLimits, kernel_bytes),
+                offset_of!(JobLimits, frames),
+                offset_of!(JobLimits, processes),
+                offset_of!(JobLimits, threads),
+                offset_of!(JobLimits, max_priority)
+            ),
+            (0, 8, 16, 24, 32)
+        );
         let JobLimits {
             kernel_bytes,
             frames,
             processes,
+            threads,
+            max_priority,
         } = JobLimits::UNLIMITED;
         assert_eq!(
-            (kernel_bytes, frames, processes),
-            (u64::MAX, u64::MAX, u64::MAX)
+            (kernel_bytes, frames, processes, threads, max_priority),
+            (u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX)
         );
         assert_eq!(
             JobLimits::default(),
             JobLimits {
                 kernel_bytes: 0,
                 frames: 0,
-                processes: 0
+                processes: 0,
+                threads: 0,
+                max_priority: 0
             }
         );
         let limits = JobLimits {
             kernel_bytes: 0x1111_2222_3333_4444,
             frames: 5,
             processes: u64::MAX - 1,
+            threads: 3,
+            max_priority: 20,
         };
-        // SAFETY: `JobLimits` is three `u64`s, without padding.
-        let bytes: [u8; 24] = unsafe { core::mem::transmute(limits) };
+        // SAFETY: `JobLimits` is five `u64`s, without padding.
+        let bytes: [u8; 40] = unsafe { core::mem::transmute(limits) };
         assert_eq!(JobLimits::from_bytes(&bytes), limits);
     }
 

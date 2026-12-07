@@ -124,6 +124,21 @@ pub static TEST_FPU_TLS_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FPU_TLS_ELF"
 #[cfg(feature = "ktest")]
 pub static TEST_SIMD_FAULT_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SIMD_FAULT_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises user threads (creating, joining, detaching,
+/// statuses, priorities and job ceilings, the thread limit, and how a process ends), in the
+/// mode its bootstrap names; exits with 0 if every check held.
+#[cfg(feature = "ktest")]
+pub static TEST_THREAD_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_THREAD_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): races between the threads of one process (`create`,
+/// `syscall` or `unmap`, as its bootstrap names).
+#[cfg(feature = "ktest")]
+pub static TEST_THREAD_RACE_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_THREAD_RACE_ELF"));
+
+/// Test fixture (`user/testprogs`): sets its priority to 31 and spins for 300 ms.
+#[cfg(feature = "ktest")]
+pub static TEST_PRIO_SPIN_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_PRIO_SPIN_ELF"));
+
 /// What init is started with (ruling R4): its bootstrap handles, and their names (each
 /// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority` and `echo_elf` (a
 /// memory object holding [`ECHO_ELF`], charged to the root job), then `debug_authority` only
@@ -879,7 +894,7 @@ mod tests {
         assert_eq!(pmm::free_frames(), before);
     });
 
-    ktest!(user_exceptions_kill_only_the_thread, {
+    ktest!(user_exceptions_kill_only_their_own_process, {
         // SAFETY: taking the addresses of linker symbols.
         let ud2 = bytes(&raw const sumi_user_ud2, &raw const sumi_user_ud2_end);
         // SAFETY: as above.

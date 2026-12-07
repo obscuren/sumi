@@ -111,14 +111,16 @@ pub(super) fn waitset_remove(ws: u64, key: u64) -> Result<u64, Error> {
 
 /// `waitset_wait(ws, out, deadline_ns)`: blocks until an entry of the wait set `ws` is ready,
 /// then writes a zero-padded image of its [`WaitResult`] to `out`. Returns 0. `out` is checked
-/// before blocking (`Fault`); `deadline_ns` is as for `wait_one`.
+/// before blocking (`Fault`); `deadline_ns` is as for `wait_one`. Like `wait_one`, it waits
+/// through `ws`: once `ws` no longer names the set (closed or moved out by another thread), it
+/// ends with `BadHandle` ([`WaitSet::wait_through`]).
 pub(super) fn waitset_wait(ws: u64, out: u64, deadline_ns: u64) -> Result<u64, Error> {
     let deadline = wait::deadline_arg(deadline_ns);
     let ws = handle_arg(ws)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let set = wait_set(&process.handles.lock(), ws, rights::WAIT)?;
     check_user_writable(&process.space(), out, size_of::<WaitResult>() as u64)?;
-    let (key, signals) = set.wait(deadline)?;
+    let (key, signals) = set.wait_through(&process, ws, deadline)?;
     copy_to_user(out, &WaitResult { key, signals }.to_bytes())?;
     Ok(0)
 }

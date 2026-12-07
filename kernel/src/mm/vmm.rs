@@ -524,7 +524,10 @@ impl AddressSpace {
     /// already (by a memory object or by the address space itself), `OutOfMemory` if the job
     /// has no room for the mapping's record, and `OutOfFrames` if it has none for a page
     /// table. On error nothing is mapped, the record is gone and its charge released; page
-    /// tables created on the way stay with the address space (as for `map_new`).
+    /// tables created on the way stay with the address space (as for `map_new`). The pages
+    /// mapped before the error are shot down on every core that has the address space loaded,
+    /// as any unmap is, so it is called with interrupts on (under the address-space lock, which
+    /// is never taken with them off).
     pub fn map_object(
         &mut self,
         start: VirtAddr,
@@ -570,6 +573,10 @@ impl AddressSpace {
                     self.unmap_page(page(done))
                         .expect("vmm: a page just mapped is mapped");
                 }
+                // Another thread of the process, on another core, may have touched the pages
+                // meanwhile and cached their translations: shoot them down like any unmap
+                // (under the address-space lock, so with interrupts on; see `tlb`).
+                tlb::shootdown(self.active_cores(), page(0)..page(i));
                 return Err(e);
             }
         }

@@ -132,6 +132,24 @@ path = "src/bin/simd_fault.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "thread_rules"
+path = "src/bin/thread_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "thread_race"
+path = "src/bin/thread_race.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "prio_spin"
+path = "src/bin/prio_spin.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-rt = { path = "../sumi-rt" }

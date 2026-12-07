@@ -5,6 +5,7 @@ mod handle;
 mod job;
 mod memory;
 mod process;
+pub(crate) mod thread;
 
 use core::fmt;
 
@@ -13,9 +14,10 @@ use sumi_abi::{
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
     SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST,
     SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
-    SYS_SET_FS_BASE, SYS_SPAWN, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP,
-    SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE,
-    SYS_WAITSET_WAIT, SYS_YIELD, rights,
+    SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF,
+    SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ,
+    SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
+    SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD, rights,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -28,6 +30,7 @@ use self::memory::{vmo_create, vmo_map, vmo_read, vmo_unmap, vmo_write};
 use self::process::{
     debug_open_process, process_kill, process_read_memory, process_status, set_fs_base, spawn,
 };
+use self::thread::{thread_create, thread_self, thread_set_priority, thread_status};
 use super::usercopy::{check_user_bounds, copy_from_user};
 use crate::klog::{self, Level};
 use crate::object::Object;
@@ -68,7 +71,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_JOB_OPEN_PROCESS => job_open_process(args[0], args[1]),
         SYS_PROCESS_READ_MEMORY => process_read_memory(args[0], args[1], args[2], args[3]),
         SYS_DEBUG_OPEN_PROCESS => debug_open_process(args[0], args[1]),
-        SYS_EXIT => sched::exit(args[0] as i64),
+        SYS_EXIT => sched::exit_process(args[0] as i64),
         SYS_YIELD => {
             sched::yield_now();
             Ok(0)
@@ -76,6 +79,11 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_SET_FS_BASE => set_fs_base(args[0]),
         SYS_CLOCK_GET => Ok(clock_get()),
         SYS_CPU_CURRENT => Ok(cpu_current()),
+        SYS_THREAD_CREATE => thread_create(args[0], args[1], args[2]),
+        SYS_THREAD_EXIT => sched::exit(args[0] as i64),
+        SYS_THREAD_SELF => thread_self(),
+        SYS_THREAD_STATUS => thread_status(args[0], args[1]),
+        SYS_THREAD_SET_PRIORITY => thread_set_priority(args[0], args[1]),
         #[cfg(feature = "ktest")]
         SYS_TEST_IRQ_ENABLED => Ok(x86_64::instructions::interrupts::are_enabled() as u64),
         _ => Err(Error::BadSyscall),
@@ -206,7 +214,7 @@ mod tests {
         assert_eq!(dispatch(0, [0; 6]), Error::BadSyscall as i64);
         assert_eq!(dispatch(999, [0; 6]), Error::BadSyscall as i64);
         // A kernel thread has no process, so no handles: every handle is bad, and
-        // `waitset_create` has no table to put one in. (The argument checks behind a valid
+        // `waitset_create`, `thread_create` and `thread_self` have no table to put one in. (The argument checks behind a valid
         // handle are covered by the user-mode tests.)
         for nr in [
             SYS_DEBUG_WRITE,
@@ -231,6 +239,10 @@ mod tests {
             SYS_JOB_OPEN_PROCESS,
             SYS_PROCESS_READ_MEMORY,
             SYS_DEBUG_OPEN_PROCESS,
+            SYS_THREAD_CREATE,
+            SYS_THREAD_SELF,
+            SYS_THREAD_STATUS,
+            SYS_THREAD_SET_PRIORITY,
         ] {
             assert_eq!(
                 dispatch(nr, [1, 0x40_0000, 1, 0, 0, 0]),

@@ -37,11 +37,12 @@
 //! # Exceptions
 //!
 //! An exception raised in ring 3 (other than NMI, #DF and #MC, which are not caused by the
-//! code they interrupt) ends only the faulting thread: it is logged as `<process>: killed by
-//! <exception> at <rip>` (plus CR2 for #PF) and the thread ends with
-//! `ExitStatus::Killed { vector }`. That includes #MF (16) and #XM (19), a floating-point
-//! exception the thread unmasked: its FPU/SSE state is its own (`fpu`), so the exception is
-//! its alone. Every other exception but #BP is a kernel bug and panics (#MF and #XM included:
+//! code they interrupt) ends the faulting thread's process, and only that process (spec
+//! §8.2): it is logged as `<process>: killed by <exception> at <rip>` (plus CR2 for #PF), the
+//! thread ends with `ExitStatus::Killed { vector }`, and so does its process, unless it was
+//! ending already; its other threads are killed (`sched::exit_killed`, and `process`'s "Life
+//! and death"). That includes #MF (16) and #XM (19), a floating-point exception the thread
+//! unmasked: its FPU/SSE state is its own (`fpu`), so the exception is its alone. Every other exception but #BP is a kernel bug and panics (#MF and #XM included:
 //! the kernel is soft-float and runs no instruction that raises them), with one exception: a
 //! kernel page fault at a fault site of `uaccess` on a user address (below `USER_TOP`), with
 //! an error code of an ordinary data access, resumes at that site's fixup, which returns
@@ -351,7 +352,8 @@ impl fmt::Display for OnCore {
     }
 }
 
-/// Ends the running user thread, which raised the exception in `frame` in ring 3.
+/// Ends the running user thread, which raised the exception in `frame` in ring 3, and its
+/// process.
 ///
 /// This exits from trap context in the same state as the `exit` system call does from
 /// `syscall_entry`: the kernel GS base is active (the trap entry ran `swapgs`), interrupts are
@@ -363,7 +365,8 @@ fn kill_user_thread(frame: &TrapFrame, cr2: Option<u64>) -> ! {
 }
 
 /// Logs `<process>: killed by <exception> at <rip>` (plus CR2 for #PF) and ends the running user
-/// thread with `Killed { vector }`. The state requirements are those of [`kill_user_thread`].
+/// thread with `Killed { vector }`, and with it its process (see "Exceptions"). The state
+/// requirements are those of [`kill_user_thread`].
 pub(super) fn kill_current_user_thread(vector: u32, rip: u64, cr2: Option<u64>) -> ! {
     let (mnemonic, name) = EXCEPTIONS[vector as usize];
     {

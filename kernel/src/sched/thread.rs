@@ -2,6 +2,7 @@
 
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
+use core::fmt;
 #[cfg(feature = "ktest")]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,7 +12,7 @@ use super::timer::TimerRef;
 use crate::arch::x86_64::context::{self, UserContext};
 use crate::mm::kstack::{self, KernelStack};
 use crate::object::job::Charge;
-use crate::object::wait::Linked;
+use crate::object::wait::{ExitSignal, Linked};
 use crate::sync::IrqSpinLock;
 use crate::user::process::Process;
 
@@ -79,14 +80,18 @@ pub struct SchedState {
     pub own: Option<Arc<Thread>>,
 }
 
+/// What a user thread is charged to its process's job while it lives (see
+/// `sched::new_user_thread`): its unit of `Threads`, its kernel stack's `Frames`, and the
+/// `KernelBytes` of everything but the thread object itself. Released once it is reaped.
+pub type LiveCharges = [Charge; 3];
+
 /// The kernel stack of a thread, and where `context::switch` saved its stack pointer.
 struct Stack {
     saved_rsp: u64,
     /// Owned by the thread; taken by whoever reaps it, never while the thread runs on it.
     kstack: Option<KernelStack>,
-    /// For a user thread: `kstack`'s frames, charged to its process's job. Released once the
-    /// stack is freed.
-    charge: Option<Charge>,
+    /// For a user thread: what it is charged while it lives. Released once the stack is freed.
+    charge: Option<LiveCharges>,
 }
 
 /// Ids start at 1.
@@ -98,6 +103,9 @@ pub struct Thread {
     /// The user process this thread runs in (`None` for kernel threads). The scheduler
     /// activates its address space whenever the thread is switched in.
     pub process: Option<Arc<Process>>,
+    /// How it ended, raised once it has been reaped (`SIG_EXITED` on a thread handle); shared,
+    /// so that the reaper can let go of the thread first (see `sched::reap`).
+    exit: Arc<ExitSignal>,
     /// A core's idle thread: runs below every level, never queued, never exits.
     pub idle: bool,
     pub sched: IrqSpinLock<SchedState>,
@@ -133,6 +141,9 @@ pub struct Thread {
     /// The cores it has been switched in on, by bit.
     #[cfg(feature = "ktest")]
     pub ran_on: AtomicU64,
+    /// For a user thread: the thread object itself (`sched::thread_object_bytes`), charged to
+    /// its process's job until its last reference goes (a handle may outlive the thread).
+    _object: Option<Charge>,
     /// The core it was last switched in on (`u32::MAX`: never). Unlike `last_cpu`, which
     /// placement and stealing set to the core that will run it next.
     #[cfg(feature = "ktest")]
@@ -152,6 +163,25 @@ unsafe impl Sync for Thread {}
 // are owned data, valid on any core.
 unsafe impl Send for Thread {}
 
+impl fmt::Debug for Thread {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("Thread")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`Thread::new_user`] makes a user thread from.
+pub struct UserParts {
+    pub process: Arc<Process>,
+    /// Released when it is reaped.
+    pub live: LiveCharges,
+    /// Released with the thread object.
+    pub object: Charge,
+    pub context: UserContext,
+}
+
 impl Thread {
     /// A new, Ready kernel thread at `priority` with its own guarded kernel stack; its first
     /// switch-in enters `start(arg)`. `None` if there is no memory for the kernel stack.
@@ -164,19 +194,16 @@ impl Thread {
         Self::make(name, start, arg, priority, None, false)
     }
 
-    /// A new, Ready user thread of `process`, like [`Thread::new`], with the user registers
-    /// `context` and the stack's `charge`. `None` if there is no memory for the kernel stack
-    /// (everything passed in is dropped then).
+    /// A new, Ready user thread of `parts.process`, like [`Thread::new`], with the user
+    /// registers `parts.context` and its charges. `None` if there is no memory for the kernel
+    /// stack or the exit signal (everything passed in is dropped then).
     pub fn new_user(
         start: extern "C" fn(usize) -> !,
         arg: usize,
         priority: u8,
-        process: Arc<Process>,
-        charge: Charge,
-        context: UserContext,
+        parts: UserParts,
     ) -> Option<Arc<Thread>> {
-        let user = Some((process, charge, context));
-        Self::make("user", start, arg, priority, user, false)
+        Self::make("user", start, arg, priority, Some(parts), false)
     }
 
     /// A core's idle thread, entering `start(arg)` on its first switch-in.
@@ -189,13 +216,19 @@ impl Thread {
         start: extern "C" fn(usize) -> !,
         arg: usize,
         priority: u8,
-        user: Option<(Arc<Process>, Charge, UserContext)>,
+        user: Option<UserParts>,
         idle: bool,
     ) -> Option<Arc<Thread>> {
-        let (process, charge, context) = match user {
-            Some((process, charge, context)) => (Some(process), Some(charge), Some(context)),
-            None => (None, None, None),
+        let (process, charge, object, context) = match user {
+            Some(UserParts {
+                process,
+                live,
+                object,
+                context,
+            }) => (Some(process), Some(live), Some(object), Some(context)),
+            None => (None, None, None, None),
         };
+        let exit = ExitSignal::new();
         let kstack = kstack::alloc()?;
         let top = kstack.top();
         // SAFETY: the stack was just allocated and mapped, and nothing else uses it.
@@ -204,6 +237,7 @@ impl Thread {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             name,
             process,
+            exit,
             idle,
             sched: IrqSpinLock::new(SchedState {
                 state: ThreadState::Ready,
@@ -239,6 +273,7 @@ impl Thread {
             ran_on: AtomicU64::new(0),
             #[cfg(feature = "ktest")]
             ran_last: AtomicU32::new(u32::MAX),
+            _object: object,
         }))
     }
 
@@ -253,6 +288,11 @@ impl Thread {
             Arc::increment_strong_count(p);
             Arc::from_raw(p)
         }
+    }
+
+    /// How it ended, once reaped, and the threads waiting for that.
+    pub fn exit_signal(&self) -> &Arc<ExitSignal> {
+        &self.exit
     }
 
     pub fn kstack_top(&self) -> u64 {
@@ -326,15 +366,18 @@ impl Thread {
         }
     }
 
-    /// Takes the kernel stack and its charge, to free them.
+    /// Takes the kernel stack and the charges released with it, to free them, and frees the
+    /// user context (its FPU save area), which the charges cover too.
     ///
     /// # Safety
     ///
     /// The thread has `Exited` (it is off its stack and no core will switch to it), or it
     /// never started; and this is called once.
-    pub unsafe fn take_stack(&self) -> (KernelStack, Option<Charge>) {
-        // SAFETY: nothing else touches the cell any more (the caller's contract).
-        let stack = unsafe { &mut *self.stack.get() };
+    pub unsafe fn take_stack(&self) -> (KernelStack, Option<LiveCharges>) {
+        // SAFETY: nothing else touches the cells any more (the caller's contract): no core
+        // runs the thread, saves or restores its context, or switches to it.
+        let (stack, user) = unsafe { (&mut *self.stack.get(), &mut *self.user.get()) };
+        drop(user.take());
         let kstack = stack
             .kstack
             .take()

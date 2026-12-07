@@ -9,22 +9,24 @@
 use core::arch::{asm, naked_asm};
 use core::fmt::{self, Write};
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub use sumi_abi::{
     DEBUG_PROCESS_RIGHTS, Error, Handle, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, MAP_EXEC,
-    MAP_WRITE, MAX_GROUPS, MsgInfo, OPENED_PROCESS_RIGHTS, PROCESS_RIGHTS, ProcessStatus,
-    SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED,
-    STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp, WAIT_FOREVER, WaitResult, rights,
+    MAP_WRITE, MAX_GROUPS, MsgInfo, OPENED_PROCESS_RIGHTS, PRIORITY_DEFAULT, PRIORITY_MAX,
+    PRIORITY_MIN, PROCESS_RIGHTS, ProcessStatus, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
+    SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp,
+    THREAD_RIGHTS, WAIT_FOREVER, WaitResult, rights,
 };
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
     SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST,
     SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
-    SYS_SET_FS_BASE, SYS_SPAWN, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP,
-    SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE,
-    SYS_WAITSET_WAIT, SYS_YIELD,
+    SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF,
+    SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ,
+    SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD, SYS_WAITSET_CREATE,
+    SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD,
 };
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
@@ -549,7 +551,125 @@ pub fn debug_open_process(debug_authority: Handle, pid: u64) -> Result<Handle, E
     ))
 }
 
-/// Ends the process with `code`.
+/// A handle to a thread of this process (see [`thread_create`]). Closing it does not stop the
+/// thread: a thread with no handle runs on, detached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadHandle(pub Handle);
+
+impl ThreadHandle {
+    /// The handle itself.
+    pub fn handle(self) -> Handle {
+        self.0
+    }
+
+    /// Joins the thread: waits until it has ended ([`SIG_EXITED`]), reads how
+    /// ([`thread_status`]) and closes the handle.
+    pub fn join(self) -> Result<ProcessStatus, Error> {
+        wait_one(self.0, SIG_EXITED, WAIT_FOREVER)?;
+        let status = thread_status(self.0)?;
+        handle_close(self.0)?;
+        Ok(status)
+    }
+}
+
+/// Starts a thread of this process at `entry`, with `arg` as its argument and its stack pointer
+/// at `stack_top` (as given: 8 below a 16-byte boundary is what a function entered by a `call`
+/// expects). It runs at the calling thread's priority. Returns a handle to it.
+pub fn thread_create(
+    entry: extern "C" fn(usize) -> !,
+    stack_top: u64,
+    arg: usize,
+) -> Result<ThreadHandle, Error> {
+    handle(thread_create_raw(
+        entry as usize as u64,
+        stack_top,
+        arg as u64,
+    ))
+    .map(ThreadHandle)
+}
+
+/// The raw `thread_create(entry, stack_top, arg)` system call, with any arguments: returns the
+/// handle or a negative [`Error`] code.
+pub fn thread_create_raw(entry: u64, stack_top: u64, arg: u64) -> i64 {
+    syscall6(SYS_THREAD_CREATE, [entry, stack_top, arg, 0, 0, 0])
+}
+
+/// Where [`spawn_thread`] maps the next thread stack (each stack is followed by an unmapped
+/// guard page). Stacks are never reused.
+static NEXT_STACK: AtomicU64 = AtomicU64::new(THREAD_STACKS);
+/// The start of the region [`spawn_thread`] maps thread stacks in, far from where programs map
+/// their memory objects.
+const THREAD_STACKS: u64 = 0x6000_0000_0000;
+
+/// Starts a thread running `f(arg)` on a new stack of `stack_bytes` (rounded up to whole
+/// pages), made from a memory object mapped writable (it stays mapped, and charged, for the
+/// process's life). Returns a handle to the thread.
+pub fn spawn_thread(
+    stack_bytes: u64,
+    f: extern "C" fn(usize) -> !,
+    arg: usize,
+) -> Result<ThreadHandle, Error> {
+    let size = stack_bytes.max(1).div_ceil(4096) * 4096;
+    // Relaxed: only the addresses handed out matter, and each is handed out once.
+    let base = NEXT_STACK.fetch_add(size + 4096, Ordering::Relaxed);
+    let vmo = vmo_create(size)?;
+    let mapped = vmo_map(vmo, base, MAP_WRITE);
+    // The mapping holds the object.
+    let _ = handle_close(vmo);
+    mapped?;
+    // 8 below the top, as after a `call`.
+    thread_create(f, base + size - 8, arg).inspect_err(|_| {
+        let _ = vmo_unmap(base);
+    })
+}
+
+/// Ends the calling thread with `code`. If it is the process's last thread, the process ends
+/// too, as exited with `code`.
+pub fn thread_exit(code: i64) -> ! {
+    // SAFETY: `thread_exit` never returns to user mode.
+    unsafe {
+        asm!(
+            "syscall",
+            in("rax") SYS_THREAD_EXIT,
+            in("rdi") code,
+            options(nostack, noreturn),
+        )
+    }
+}
+
+/// A new handle to the calling thread.
+pub fn thread_self() -> Result<ThreadHandle, Error> {
+    handle(syscall6(SYS_THREAD_SELF, [0; 6])).map(ThreadHandle)
+}
+
+/// How the thread `h` stands: running until it has ended and been cleaned up.
+pub fn thread_status(h: Handle) -> Result<ProcessStatus, Error> {
+    let mut out = ProcessStatus::default();
+    check(syscall6(
+        SYS_THREAD_STATUS,
+        [
+            h.0 as u64,
+            &mut out as *mut ProcessStatus as u64,
+            0,
+            0,
+            0,
+            0,
+        ],
+    ))?;
+    Ok(out)
+}
+
+/// Sets the priority of the thread `h` ([`PRIORITY_MIN`] to [`PRIORITY_MAX`], at most its
+/// job's ceiling).
+pub fn thread_set_priority(h: Handle, priority: u64) -> Result<(), Error> {
+    check(syscall6(
+        SYS_THREAD_SET_PRIORITY,
+        [h.0 as u64, priority, 0, 0, 0, 0],
+    ))
+    .map(|_| ())
+}
+
+/// Ends the process with `code`: every thread of it ends.
 pub fn exit(code: i64) -> ! {
     // SAFETY: `exit` never returns to user mode.
     unsafe {

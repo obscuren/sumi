@@ -1,18 +1,40 @@
 //! Processes: what a running program holds, how it is started ([`spawn`]), how it ends, and
 //! how others see it end.
 //!
+//! # Threads
+//!
+//! A process starts with one thread and makes more with `thread_create`; they run on
+//! whichever cores the scheduler gives them, and other processes' threads act on the process
+//! from other cores at the same time (kill it, wait for it, read its memory, close the
+//! handles they hold to it). Its list of threads ([`ProcessThreads`], under its own lock)
+//! holds the threads that are *live* (started and not yet ending), how many are not reaped
+//! yet, and, once the process is *ending*, how it ends.
+//!
 //! # Life and death
 //!
-//! A process has one thread until `thread_create` exists (later in phase 5); that thread runs
-//! on whichever core the scheduler gives it, and other processes' threads act on the process
-//! from other cores at the same time (kill it, wait for it, read its memory, close the
-//! handles they hold to it). It ends when its thread exits or is killed; once the
-//! thread is reaped (`sched`), [`Process::ended`] releases everything the process held — its
-//! handles (and with them its channels, queued messages, wait sets and memory objects), its
-//! address space with its mappings, its place in its job — and only then records how it ended
-//! and raises `SIG_EXITED`. So whoever sees `SIG_EXITED` sees the job's usage back where it
-//! was, but for the process object itself: its `Arc` (with its name), which lives on while
-//! someone holds a handle to it, to read its status.
+//! A process begins to end, once, for the first of these (spec §8.2), which also decides how
+//! it ends:
+//! - a thread calls `exit(code)`: `Exited(code)`;
+//! - a thread faults in user mode: `Killed { vector }`;
+//! - someone kills it ([`Process::kill`], `process_kill`, `job_kill`):
+//!   `Killed { vector: KILL_BY_MANAGE }`;
+//! - its last live thread calls `thread_exit(code)`: `Exited(code)`.
+//!
+//! Then every other live thread is killed (`sched::kill`: it ends at its next kernel entry or
+//! exit, as `Killed { vector: KILL_BY_MANAGE }`), and no new thread starts
+//! (`thread_create` gives `Invalid`). The thread that caused it ends with its own status.
+//! Once the last thread is reaped (`sched`), [`Process::thread_reaped`] releases everything
+//! the process held — its handles (and with them its channels, queued messages, wait sets and
+//! memory objects), its address space with its mappings, its place in its job — and only then
+//! records how it ended and raises `SIG_EXITED`. So the address space outlives every thread
+//! that could run on it, and whoever sees `SIG_EXITED` sees the job's usage back where it was,
+//! but for the process object itself: its `Arc` (with its name), which lives on while someone
+//! holds a handle to it (or to one of its threads), to read its status.
+//!
+//! The list's lock comes before the registry, every thread's own lock and every run queue
+//! (see `sched`'s "Locks"): a thread starts, and siblings are killed, under it. No last
+//! reference to a thread is dropped under it: a thread in `live` keeps itself alive until it
+//! is reaped, which comes only after it has left `live`.
 //!
 //! # Starting
 //!
@@ -22,13 +44,18 @@
 //! only handle is `Handle(1)`, the reading end of its bootstrap channel, whose one message
 //! holds the handles it was given and their names.
 
+use alloc::collections::LinkedList;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::fmt;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "ktest")]
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use sumi_abi::{Error, Handle, SIG_EXITED, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, Stamp, rights};
+use sumi_abi::{
+    Error, Handle, KILL_BY_MANAGE, SIG_EXITED, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, Stamp,
+    THREAD_RIGHTS, rights,
+};
 use sumi_elf::ElfError;
 use x86_64::instructions::interrupts;
 
@@ -39,20 +66,22 @@ use crate::mm::vmm::{AddressSpace, Root};
 use crate::object::Object;
 use crate::object::channel::Bootstrap;
 use crate::object::handle::HandleTable;
-use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES};
-use crate::object::wait::{self, Waitable, WaiterList};
-use crate::sched::{self, ExitStatus, UserThread};
+use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES, entry_bytes, remove_first};
+use crate::object::wait::{self, ExitSignal, Waitable, WaiterList};
+use crate::sched::{self, ExitStatus, Thread, ThreadId, UserThread};
 use crate::sync::{IrqSpinLock, Mutex, MutexGuard};
 
 /// The allocation of a `Process` in its `Arc`: what a `Weak<Process>` keeps allocated once
 /// the process is gone.
 pub const PROCESS_ARC_BYTES: u64 = (size_of::<Process>() + 2 * size_of::<usize>()) as u64;
 
-/// Kernel heap a process takes while it runs, besides its handle table: its entry in its job's
-/// list and its first thread. Released when it ends.
-fn live_bytes() -> u64 {
-    PID_ENTRY_BYTES + sched::user_thread_bytes()
-}
+/// A thread's entry in its process's list of live threads (charged with the thread).
+pub const LIVE_ENTRY_BYTES: u64 = entry_bytes::<Weak<Thread>>();
+
+/// Kernel heap a process takes while it runs, besides its handle table and its threads (each
+/// charged on its own, by `sched::new_user_thread`): its entry in its job's list. Released
+/// when it ends.
+const LIVE_BYTES: u64 = PID_ENTRY_BYTES;
 
 /// The rights of a new process's bootstrap end (`Handle(1)`): it can only be read.
 const BOOTSTRAP_RIGHTS: u32 = rights::READ | rights::WAIT;
@@ -106,23 +135,72 @@ pub struct Process {
     /// What the process can refer to; every system call that acts on an object names it here.
     /// Emptied when the process ends.
     pub handles: IrqSpinLock<HandleTable>,
-    /// Its thread, once made (0 before).
-    thread: AtomicU64,
-    /// Whether its thread has started, or was killed before it could (see [`Process::kill`]).
-    start: IrqSpinLock<Start>,
-    /// How it ended; `None` while it runs.
-    status: IrqSpinLock<Option<ExitStatus>>,
-    /// The threads waiting for it to end (`SIG_EXITED`).
-    waiters: WaiterList,
-    /// While it runs: the process slot (`Processes`) and [`live_bytes`] (`KernelBytes`).
+    /// Its threads, and how it ends (see "Threads" and "Life and death").
+    threads: IrqSpinLock<ProcessThreads>,
+    /// How it ended, raised once it has (`SIG_EXITED`), and the threads waiting for that.
+    end: Arc<ExitSignal>,
+    /// While it runs: the process slot (`Processes`) and [`LIVE_BYTES`] (`KernelBytes`).
     live: IrqSpinLock<Option<[Charge; 2]>>,
-    /// The process object itself, [`PROCESS_ARC_BYTES`] plus its name, until its last
-    /// reference goes.
+    /// The process object itself, [`PROCESS_ARC_BYTES`] plus its name and its exit signal,
+    /// until its last reference goes.
     _object: Charge,
-    /// The core its thread last ran on, recorded when the thread was reaped (ktest builds;
-    /// `u32::MAX` before).
+    /// Its first thread, once started (ktest builds; 0 before).
     #[cfg(feature = "ktest")]
-    ended_on: core::sync::atomic::AtomicU32,
+    first_thread: AtomicU64,
+    /// The core its last thread last ran on, recorded when it ended (ktest builds; `u32::MAX`
+    /// before).
+    #[cfg(feature = "ktest")]
+    ended_on: AtomicU32,
+    /// Its threads reaped so far, and how many had been when it ended (ktest builds).
+    #[cfg(feature = "ktest")]
+    reaps: AtomicU32,
+    #[cfg(feature = "ktest")]
+    reaps_at_end: AtomicU32,
+}
+
+/// Threads `thread_create` made but did not start because their process was ending (ktest
+/// builds).
+#[cfg(feature = "ktest")]
+pub static REFUSED_ENDING: AtomicU64 = AtomicU64::new(0);
+
+/// A process's threads (see "Threads" in the module docs).
+struct ProcessThreads {
+    /// Its live threads: started, and not yet ending (a thread leaves as it begins to end, in
+    /// `sched::end`). Each is in the scheduler's registry and holds its own reference.
+    live: LinkedList<Weak<Thread>>,
+    /// Its threads started and not reaped yet. The process ends when this drops to 0.
+    unreaped: usize,
+    /// How it ends, once it is ending: set once, by the first cause.
+    ending: Option<ExitStatus>,
+}
+
+impl ProcessThreads {
+    /// Begins to end with `status`, unless it is ending already: kills every live thread.
+    fn begin_ending(&mut self, status: ExitStatus) {
+        if self.ending.is_some() {
+            return;
+        }
+        self.ending = Some(status);
+        for t in &self.live {
+            // Not the last reference: a live thread holds its own until it is reaped, which
+            // happens only after it has left `live`, under this lock.
+            if let Some(t) = t.upgrade() {
+                sched::kill(&t);
+            }
+        }
+    }
+
+    /// Starts `thread`, which becomes live. In a process that is ending only a thread killed
+    /// before it starts may start (asserted: it never reaches user mode).
+    fn start(&mut self, thread: UserThread, detached: bool) -> ThreadId {
+        assert!(
+            self.ending.is_none() || thread.killed(),
+            "process: a thread started in an ending process"
+        );
+        self.live.push_back(Arc::downgrade(thread.thread()));
+        self.unreaped += 1;
+        sched::start(thread, detached)
+    }
 }
 
 impl fmt::Debug for Process {
@@ -132,17 +210,6 @@ impl fmt::Debug for Process {
             .field("name", &self.name)
             .finish_non_exhaustive()
     }
-}
-
-/// How far a process's thread has come (see [`Process::kill`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Start {
-    /// Made, not started.
-    Prepared,
-    /// Killed before it started: it will end as soon as it does, without entering user mode.
-    KilledEarly,
-    /// Started: a kill goes to its thread.
-    Started,
 }
 
 /// The address space of a running process, locked (see [`Process::space`]).
@@ -181,17 +248,18 @@ impl Process {
         handles: HandleTable,
     ) -> Result<Arc<Process>, Error> {
         let job = slot.job().clone();
-        let live = Job::charge(&job, ChargeKind::KernelBytes, live_bytes())?;
+        let live = Job::charge(&job, ChargeKind::KernelBytes, LIVE_BYTES)?;
         let object = Job::charge(
             &job,
             ChargeKind::KernelBytes,
-            PROCESS_ARC_BYTES + name.len() as u64,
+            PROCESS_ARC_BYTES + name.len() as u64 + wait::EXIT_SIGNAL_BYTES,
         )?;
         let mut owned = String::new();
         owned
             .try_reserve_exact(name.len())
             .map_err(|_| Error::NoMemory)?;
         owned.push_str(name);
+        let end = ExitSignal::new();
         let pid = next_pid();
         Ok(Arc::new_cyclic(|me| {
             // Found through its job from now on (its entry cannot be upgraded until this
@@ -205,14 +273,22 @@ impl Process {
                 root: space.root(),
                 space: Mutex::new(Some(space)),
                 handles: IrqSpinLock::new(handles),
-                thread: AtomicU64::new(0),
-                start: IrqSpinLock::new(Start::Prepared),
-                status: IrqSpinLock::new(None),
-                waiters: WaiterList::new(),
+                threads: IrqSpinLock::new(ProcessThreads {
+                    live: LinkedList::new(),
+                    unreaped: 0,
+                    ending: None,
+                }),
+                end,
                 live: IrqSpinLock::new(Some([slot, live])),
                 _object: object,
                 #[cfg(feature = "ktest")]
-                ended_on: core::sync::atomic::AtomicU32::new(u32::MAX),
+                first_thread: AtomicU64::new(0),
+                #[cfg(feature = "ktest")]
+                ended_on: AtomicU32::new(u32::MAX),
+                #[cfg(feature = "ktest")]
+                reaps: AtomicU32::new(0),
+                #[cfg(feature = "ktest")]
+                reaps_at_end: AtomicU32::new(0),
             }
         }))
     }
@@ -222,8 +298,9 @@ impl Process {
         self.root
     }
 
-    /// The address space, locked. Only for the process's own running thread (in its system
-    /// calls), whose process has not ended: the space goes only once that thread is reaped.
+    /// The address space, locked. Only for the process's own running threads (in their system
+    /// calls), whose process has not ended: the space goes only once its last thread is
+    /// reaped.
     /// Never with interrupts off (see the `space` field): asserted.
     pub fn space(&self) -> Space<'_> {
         assert_interrupts_on();
@@ -250,61 +327,53 @@ impl Process {
         Ok(())
     }
 
-    /// Its thread (0 before it has one).
+    /// Its first thread (ktest builds; 0 before it has started).
     #[cfg(feature = "ktest")]
-    pub fn thread_id(&self) -> sched::ThreadId {
-        self.thread.load(Ordering::Acquire)
+    pub fn thread_id(&self) -> ThreadId {
+        self.first_thread.load(Ordering::Acquire)
     }
 
-    /// Records the core its thread last ran on (`sched`, as it reaps the thread; ktest builds).
-    #[cfg(feature = "ktest")]
-    pub fn set_ended_on(&self, cpu: u32) {
-        self.ended_on.store(cpu, Ordering::SeqCst);
-    }
-
-    /// The core its thread last ran on, once reaped (ktest builds).
+    /// The core its last thread last ran on, once it has ended (ktest builds).
     #[cfg(feature = "ktest")]
     pub fn ended_on(&self) -> Option<u32> {
         let cpu = self.ended_on.load(Ordering::SeqCst);
         (cpu != u32::MAX).then_some(cpu)
     }
 
+    /// Its threads reaped so far, and how many had been when it ended (0 before; ktest
+    /// builds).
+    #[cfg(feature = "ktest")]
+    pub fn reaps(&self) -> (u32, u32) {
+        (
+            self.reaps.load(Ordering::SeqCst),
+            self.reaps_at_end.load(Ordering::SeqCst),
+        )
+    }
+
     /// How it ended; `None` while it runs.
     pub fn status(&self) -> Option<ExitStatus> {
-        *self.status.lock()
+        self.end.status()
     }
 
     /// The signals it asserts: `SIG_EXITED` once it has ended.
     pub fn signals(&self) -> u32 {
-        if self.status().is_some() {
-            SIG_EXITED
-        } else {
-            0
-        }
+        self.end.signals()
     }
 
     /// The threads waiting for it to end.
     pub fn waiters(&self) -> &WaiterList {
-        &self.waiters
+        self.end.waiters()
     }
 
-    /// Kills it: its thread ends as `Killed { vector: KILL_BY_MANAGE }` (see `sched`). Does
-    /// nothing once it has ended. A process that has not started yet is marked, and
-    /// [`Prepared::start`] starts it killed: it ends without ever entering user mode. The
-    /// `start` lock makes the two exclusive, so no kill is lost between them.
+    /// Kills it: it begins to end as `Killed { vector: KILL_BY_MANAGE }` (see "Life and
+    /// death"), unless it is ending already, and every live thread is killed. A first thread
+    /// that has not started yet starts killed ([`Process::start_first`]): it ends without ever
+    /// entering user mode. The list's lock makes the two exclusive, so no kill is lost between
+    /// them.
     pub fn kill(&self) {
-        let started = {
-            let mut start = self.start.lock();
-            if *start == Start::Prepared {
-                *start = Start::KilledEarly;
-            }
-            *start == Start::Started
-        };
-        // Outside the lock: the reference `kill_thread` takes to the thread may turn out to be
-        // the last one. Once started, the thread is in the scheduler's registry (or reaped).
-        if started {
-            sched::kill_thread(self.thread.load(Ordering::Acquire));
-        }
+        self.threads.lock().begin_ending(ExitStatus::Killed {
+            vector: KILL_BY_MANAGE,
+        });
     }
 
     /// Blocks the calling kernel thread until the process has ended; returns how.
@@ -314,13 +383,97 @@ impl Process {
         self.status().expect("process: SIG_EXITED without a status")
     }
 
-    /// Called by `sched` once the process's thread has been reaped: releases everything the
-    /// process holds, then records `status` and wakes the threads waiting for it to end. Runs
-    /// in a kernel thread with interrupts enabled.
-    pub fn ended(&self, status: ExitStatus) {
-        self.release();
-        *self.status.lock() = Some(status);
-        self.waiters.wake_all();
+    /// Starts the process's first `thread`, `detached` (reaped by the reaper) or not (joined by
+    /// a kernel test). If the process was killed before (it is ending), the thread starts
+    /// killed: it ends without entering user mode, and the process with it.
+    fn start_first(&self, mut thread: UserThread, detached: bool) -> ThreadId {
+        let mut threads = self.threads.lock();
+        if threads.ending.is_some() {
+            thread.kill_before_start();
+        }
+        #[cfg(feature = "ktest")]
+        self.first_thread.store(thread.id(), Ordering::Release);
+        threads.start(thread, detached)
+    }
+
+    /// Starts `thread`, made by `thread_create` in this process, and gives it a handle in the
+    /// process's table with `THREAD_RIGHTS`, both under the list's lock, so no one sees the
+    /// handle before the thread has started. `Invalid` if the process is ending, `NoMemory`
+    /// if the table is full: then the thread never starts, and is dropped (with everything it
+    /// was charged) after the locks are released.
+    pub fn start_created(&self, thread: UserThread) -> Result<Handle, Error> {
+        let mut thread = Some(thread);
+        let result = {
+            let mut threads = self.threads.lock();
+            if threads.ending.is_some() {
+                #[cfg(feature = "ktest")]
+                REFUSED_ENDING.fetch_add(1, Ordering::Relaxed);
+                Err(Error::Invalid)
+            } else {
+                let t = thread.as_ref().expect("not started yet").thread().clone();
+                // A failed insert drops the clone under the lock: not the last reference
+                // (`thread` holds one).
+                let h = self.handles.lock().insert(Object::Thread(t), THREAD_RIGHTS);
+                if h.is_ok() {
+                    threads.start(thread.take().expect("not started yet"), true);
+                }
+                h
+            }
+        };
+        drop(thread);
+        result
+    }
+
+    /// Called by `sched::end` as thread `me` of this process begins to end with `status`
+    /// (interrupts disabled): it leaves the live threads; if `whole` (it called `exit`, or
+    /// faulted) or it was the last live thread, the process begins to end with `status`,
+    /// unless it was ending already (see "Life and death").
+    pub fn thread_ending(&self, me: &Thread, status: ExitStatus, whole: bool) {
+        let mut threads = self.threads.lock();
+        remove_first(&mut threads.live, |t| core::ptr::eq(t.as_ptr(), me));
+        if whole || threads.live.is_empty() {
+            threads.begin_ending(status);
+        }
+    }
+
+    /// Called by `sched` once a thread of `process`, which last ran on core `last_cpu`, has
+    /// been reaped. When it was the last one, the process ends: it releases everything it
+    /// holds, lets go of `process`, and then records how it ended and wakes the threads
+    /// waiting for that (`SIG_EXITED`). Runs in a kernel thread with interrupts enabled.
+    pub fn thread_reaped(process: Arc<Process>, last_cpu: u32) {
+        let ended = {
+            let mut threads = process.threads.lock();
+            assert!(threads.unreaped > 0, "process: a thread reaped twice");
+            threads.unreaped -= 1;
+            if threads.unreaped > 0 {
+                None
+            } else {
+                assert!(threads.live.is_empty(), "process: a live thread was reaped");
+                Some(
+                    threads
+                        .ending
+                        .expect("process: its last thread ended, it did not"),
+                )
+            }
+        };
+        #[cfg(feature = "ktest")]
+        let reaps = process.reaps.fetch_add(1, Ordering::SeqCst) + 1;
+        let Some(status) = ended else {
+            return;
+        };
+        #[cfg(feature = "ktest")]
+        {
+            process.reaps_at_end.store(reaps, Ordering::SeqCst);
+            process.ended_on.store(last_cpu, Ordering::SeqCst);
+        }
+        #[cfg(not(feature = "ktest"))]
+        let _ = last_cpu;
+        process.release();
+        let end = process.end.clone();
+        // Whoever sees `SIG_EXITED` finds this reference gone (unless a thread object, kept by
+        // a handle, still holds the process: then only its object stays charged).
+        drop(process);
+        end.raise(status);
     }
 
     /// Releases what the process holds while it runs (see the module docs); the second call
@@ -350,7 +503,8 @@ fn assert_interrupts_on() {
 }
 
 impl Drop for Process {
-    /// A process that never ran (dropped before its thread started) still holds everything.
+    /// A process that never ran (dropped before its first thread started) still holds
+    /// everything.
     /// Its teardown frees memory and shoots down TLB entries (`tlb`), so it runs with
     /// interrupts on, never under a spinning lock: whoever might drop the last reference to a
     /// process under one moves it out and drops it after unlocking. Asserted (a real `assert!`:
@@ -414,7 +568,8 @@ pub fn names_match(names: &[u8], n: usize) -> bool {
     count == n
 }
 
-/// A process made by [`prepare`], with everything charged, that has not started.
+/// A process made by [`prepare`], with everything charged (its first thread included), that
+/// has not started.
 pub struct Prepared {
     process: Arc<Process>,
     thread: UserThread,
@@ -424,9 +579,10 @@ pub struct Prepared {
 /// Makes a process of `job` from `elf`, called `name` and acting as `identity`, whose
 /// bootstrap will carry `nhandles` handles named by `names` (one per handle, each followed by
 /// a NUL), but does not start it. Charges, in this order: the process slot, the image and
-/// stack, the bootstrap channel and message, the handle table, the process, the thread's
-/// kernel stack. `Invalid` for a name over `SPAWN_NAME_MAX` bytes or names that do not match;
-/// on any error nothing is left allocated or charged.
+/// stack, the bootstrap channel and message, the handle table, the process, its first thread
+/// (`sched::new_user_thread`). That thread starts at `PRIORITY_DEFAULT`, or at the job's
+/// ceiling if that is lower. `Invalid` for a name over `SPAWN_NAME_MAX` bytes or names that do
+/// not match; on any error nothing is left allocated or charged.
 pub fn prepare(
     job: &Arc<Job>,
     elf: &[u8],
@@ -449,9 +605,7 @@ pub fn prepare(
         .insert(Object::Channel(bootstrap.reader()), BOOTSTRAP_RIGHTS)
         .map_err(oom)?;
     let process = Process::new(slot, name, identity, space, handles).map_err(oom)?;
-    let thread = sched::new_user_thread(process.clone(), entry, USER_STACK_TOP)
-        .ok_or(SpawnError::OutOfMemory)?;
-    process.thread.store(thread.id(), Ordering::Release);
+    let thread = first_thread(&process, entry, USER_STACK_TOP).ok_or(SpawnError::OutOfMemory)?;
     Ok(Prepared {
         process,
         thread,
@@ -477,25 +631,16 @@ impl Prepared {
 
     /// Starts the process with `handles` (exactly as many as [`prepare`] was told) in its
     /// bootstrap message, in order. Cannot fail. Returns its pid and the process. If it was
-    /// killed meanwhile ([`Process::kill`]), its thread starts killed and ends at once, without
+    /// killed meanwhile ([`Process::kill`]), its first thread starts killed and ends at once, without
     /// entering user mode.
     pub fn start(self, handles: impl IntoIterator<Item = (Object, u32)>) -> (u64, Arc<Process>) {
         let Prepared {
             process,
-            mut thread,
+            thread,
             bootstrap,
         } = self;
         bootstrap.send(handles);
-        {
-            // Under the lock `Process::kill` takes: a kill either finds it unstarted and marks
-            // it, or finds it started and in the scheduler's registry.
-            let mut start = process.start.lock();
-            if *start == Start::KilledEarly {
-                thread.kill_before_start();
-            }
-            *start = Start::Started;
-            sched::start(thread, true);
-        }
+        process.start_first(thread, true);
         (process.pid, process)
     }
 }
@@ -534,21 +679,20 @@ pub fn spawn_with_log(
     )
 }
 
-/// Starts a joinable thread in `process`, made by hand with [`Process::new`] (no ELF image, no
-/// bootstrap), entering ring 3 at `rip` with stack pointer `rsp`. Marks the process started as
-/// [`Prepared::start`] does, so [`Process::kill`] reaches the thread. `None` if there is no
-/// room for the thread.
+/// A process's first thread, entering ring 3 at `rip` with stack pointer `rsp`, at
+/// `PRIORITY_DEFAULT` or the job's ceiling if that is lower. `None` if there is no room.
+fn first_thread(process: &Arc<Process>, rip: u64, rsp: u64) -> Option<UserThread> {
+    let priority = sched::PRIORITY_DEFAULT.min(process.job.effective_max_priority());
+    sched::new_user_thread(process.clone(), rip, rsp, 0, priority)
+}
+
+/// Starts a joinable first thread in `process`, made by hand with [`Process::new`] (no ELF
+/// image, no bootstrap), entering ring 3 at `rip` with stack pointer `rsp`, as
+/// [`Prepared::start`] does. `None` if there is no room for the thread.
 #[cfg(feature = "ktest")]
-pub fn start_thread(process: &Arc<Process>, rip: u64, rsp: u64) -> Option<sched::ThreadId> {
-    let mut thread = sched::new_user_thread(process.clone(), rip, rsp)?;
-    process.thread.store(thread.id(), Ordering::Release);
-    // As in `Prepared::start`.
-    let mut start = process.start.lock();
-    if *start == Start::KilledEarly {
-        thread.kill_before_start();
-    }
-    *start = Start::Started;
-    Some(sched::start(thread, false))
+pub fn start_thread(process: &Arc<Process>, rip: u64, rsp: u64) -> Option<ThreadId> {
+    let thread = first_thread(process, rip, rsp)?;
+    Some(process.start_first(thread, false))
 }
 
 /// Runs `elf` in `job` (see [`spawn_with_log`]) and waits for it to end; returns how.
@@ -650,6 +794,13 @@ mod tests {
     /// Every core that is up, by bit.
     fn every_core() -> u64 {
         (1 << smp::cores()) - 1
+    }
+
+    /// Sets the level of `process`'s first thread the way `thread_set_priority` does (the
+    /// job's ceiling applies).
+    fn set_level(process: &Process, level: u64) {
+        let t = sched::lookup(process.thread_id()).expect("the process's thread is running");
+        crate::user::syscalls::thread::set_priority(&t, level).expect("a level within the ceiling");
     }
 
     /// Waits until the thread of `process` is blocked.
@@ -1090,7 +1241,7 @@ mod tests {
         let job = child_job(JobLimits::UNLIMITED);
         let busy = spinners(&job, 4);
         for s in &busy {
-            sched::set_priority_of_process_thread(s, 16);
+            set_level(s, 16);
         }
         // Spread over the cores (an idle core steals a second spinner from a busy one).
         wait_until("the spinners are on every core", || {
@@ -1109,7 +1260,7 @@ mod tests {
             b"timed\0",
         )
         .expect("blocker loads");
-        sched::set_priority_of_process_thread(&blocker, 24);
+        set_level(&blocker, 24);
         // The go-ahead, now that it runs at 24.
         let mut m = Message::new(&job, Identity::ROOT.stamp(1), 2, 0).expect("room");
         m.bytes_mut().copy_from_slice(b"go");
@@ -1217,7 +1368,7 @@ mod tests {
         let job = child_job(JobLimits::UNLIMITED);
         let busy = spinners(&job, smp::cores() as usize - 1);
         for s in &busy {
-            sched::set_priority_of_process_thread(s, 16);
+            set_level(s, 16);
         }
         let others = every_core() & !(1 << c);
         wait_until("the spinners fill the other cores", || {

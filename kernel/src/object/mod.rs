@@ -11,6 +11,7 @@ use alloc::sync::Arc;
 
 use sumi_abi::rights;
 
+use crate::sched::Thread;
 use crate::user::process::Process;
 
 /// What a handle refers to.
@@ -28,6 +29,8 @@ pub enum Object {
     Job(Arc<job::Job>),
     /// A process; it asserts `SIG_EXITED` once it has ended.
     Process(Arc<Process>),
+    /// A user thread; it asserts `SIG_EXITED` once it has ended and been reaped.
+    Thread(Arc<Thread>),
     /// The identity authority; `SPAWN_AS` lets the holder spawn as any identity.
     IdentityAuthority(&'static authority::IdentityAuthority),
     /// The debug authority (only with SIP off); `INSPECT` lets the holder open any process

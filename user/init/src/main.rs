@@ -26,6 +26,7 @@ fn main() -> i64 {
         kernel_bytes: 1 << 20,
         frames: 256,
         processes: 4,
+        ..JobLimits::UNLIMITED
     };
     let Ok(job) = job_create(root, &limits) else {
         return 2;
