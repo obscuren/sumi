@@ -64,8 +64,10 @@ pub(super) fn channel_create(out: u64) -> Result<u64, Error> {
 /// `h` (see [`End::write`] for the all-or-nothing rules). Returns 0.
 ///
 /// Order of checks: `h` (`BadHandle`, `WrongType`, `AccessDenied`); the limits (`Invalid`);
-/// the handle list and the payload (`Fault`); the job's room for the message (`NoMemory`);
-/// then, under the handle-table lock, `h` again and everything [`End::write`] checks.
+/// the handle list (`Fault`); the room for the message in the job that created the channel,
+/// which pays for it whoever writes (`NoMemory`, also if that job has been killed); the
+/// payload (`Fault`); then, under the handle-table lock, `h` again and everything
+/// [`End::write`] checks.
 pub(super) fn channel_write(
     h: u64,
     bytes: u64,
@@ -75,8 +77,10 @@ pub(super) fn channel_write(
 ) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
-    // Early, so a misused handle is reported before anything else.
-    channel_end(&process.handles.lock(), h, rights::WRITE)?;
+    // Early, so a misused handle is reported before anything else, and the message is charged
+    // to the channel's creator. Dropped with no lock held (another thread may close `h`
+    // meanwhile, making it the last reference).
+    let end = channel_end(&process.handles.lock(), h, rights::WRITE)?;
     if len > MSG_MAX_BYTES as u64 || nhandles > MSG_MAX_HANDLES as u64 {
         return Err(Error::Invalid);
     }
@@ -88,7 +92,7 @@ pub(super) fn channel_write(
         *h = Handle(u32::from_ne_bytes(*value));
     }
     let stamp = process.identity.stamp(process.pid);
-    let mut message = Message::new(&process.job, stamp, len, nhandles)?;
+    let mut message = Message::new(&end, stamp, len, nhandles)?;
     copy_from_user(message.bytes_mut(), bytes)?;
     // Declared before the lock, so dropped after it is released: the channel states the
     // cycle check walked, and clones of the listed objects (to wake their waiters once their
@@ -125,6 +129,7 @@ pub(super) fn channel_write(
     }
     drop(moving);
     drop(chain);
+    drop(end);
     result.map(|()| 0)
 }
 

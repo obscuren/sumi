@@ -53,6 +53,11 @@
 //! the walk began, and the walk kills it (before it starts, if need be: see
 //! `Process::kill`). `job_create` does the same: the new job is listed first, then checked.
 //!
+//! A killed job takes no new charges where a charge can come from outside it: a quota's
+//! memory objects (`quota`) and the messages queued in a channel it created (`channel`) are
+//! charged by [`Job::charge_live`], which refuses a killed job. Everything else is charged by
+//! its own processes, which the kill ends.
+//!
 //! Walks down the subtree ([`Job::kill`], [`Job::for_each_pid`], [`Job::find_process`]) take a
 //! job's list a few entries at a time ([`BATCH`]) under its lock, and do their work after
 //! releasing it: an object found through a weak entry may be dropped by the walk, and its
@@ -236,6 +241,23 @@ impl Job {
             kind,
             amount,
         })
+    }
+
+    /// [`Job::charge`] to a job that may have been killed: `killed` (the caller's error) if
+    /// `job` or an ancestor has been. Checked after charging, so a charge that succeeds was
+    /// made before the kill marked the job (a kill marks it before anything else), and one
+    /// made later is released again at once. `NoMemory` if it does not fit, killed or not.
+    pub fn charge_live(
+        job: &Arc<Job>,
+        kind: ChargeKind,
+        amount: u64,
+        killed: Error,
+    ) -> Result<Charge, Error> {
+        let charge = Job::charge(job, kind, amount)?;
+        if job.is_killed() {
+            return Err(killed);
+        }
+        Ok(charge)
     }
 
     /// Current usage of this job's subtree (`max_priority` is not a usage: 0).

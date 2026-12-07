@@ -825,7 +825,7 @@ mod tests {
         let mut table = HandleTable::new(&job);
         let (a, b) = channel::create(&job).expect("room for a channel");
         let send = |from: &Arc<channel::End>, table: &mut HandleTable, bytes: &[u8]| {
-            let mut m = Message::new(&job, Identity::ROOT.stamp(1), bytes.len(), 0).expect("room");
+            let mut m = Message::new(from, Identity::ROOT.stamp(1), bytes.len(), 0).expect("room");
             m.bytes_mut().copy_from_slice(bytes);
             from.write(m, table, &[]).expect("the peer is open");
         };

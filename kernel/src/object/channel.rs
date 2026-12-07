@@ -19,8 +19,11 @@
 //!   its memory under the locks, and only then does the message leave the queue. If the table
 //!   has no room or the report fails, the message stays, whole, at the head.
 //! - **Accounting.** A channel (its shared state and both ends) is charged to the creator's
-//!   job; a message (payload, handle slots and list entry) to the writer's job until it is
-//!   read or freed, even if the writer has exited by then.
+//!   job, and so is every message queued in it (payload, handle slots and list entry),
+//!   whichever end wrote it, until it is read or freed (spec §7.4): a client that creates a
+//!   connection pays for the replies it leaves unread, not the service. A write is `NoMemory`
+//!   when the creator's job has no room for the message, or has been killed (a killed job
+//!   takes no new charges, see `job`).
 //! - **Closing.** When an end closes (its last reference is dropped), its inbound queue is
 //!   freed (nobody can read it any more). What it wrote stays in its peer's queue: the peer
 //!   reads all of it, and only then gets `PeerClosed`. A write to a closed peer is
@@ -33,7 +36,10 @@
 //!   peer (readable), a read that frees a slot in a full queue the peer's (writable), and a
 //!   close the peer's (peer closed). A write or read runs under the caller's handle-table lock,
 //!   so it wakes at once but returns its notify ([`Notify`]), which the caller fires once it
-//!   has released every lock (see `wait`'s "Dropping what a post upgraded").
+//!   has released every lock (see `wait`'s "Dropping what a post upgraded"). Another thread
+//!   may withdraw a signal before that notify runs (a read empties the queue the write
+//!   filled), so a notify posts what the end asserts when it posts, read again under the
+//!   observer list's lock ([`EndWatch::notify`]), never what it asserted at the change.
 //!
 //! # Ownership, cycles and teardown
 //!
@@ -57,8 +63,12 @@
 //! # Locks
 //!
 //! Handle table, then [`OWNER_LOCK`], then channel cores, then waiter lists (see `wait`), then
-//! the heap. `OWNER_LOCK` serialises every change that puts an end in flight or takes it out
-//! into a table (writes and reads of messages that carry channel ends, bootstrap sends), so the
+//! the heap. An end's observer list comes before its channel's core too: a notify reads the
+//! end's signals under the list's lock ([`EndWatch::notify`]), and no core lock is held while
+//! an observer list is taken. `OWNER_LOCK` and observer lists are never held together.
+//!
+//! `OWNER_LOCK` serialises every change that puts an end in flight or takes it out into a
+//! table (writes and reads of messages that carry channel ends, bootstrap sends), so the
 //! cycle check sees a stable chain; the walk takes one core lock at a time. A message that
 //! carries no channel end changes no chain, so its write and read take only the channel's own
 //! core lock, and channels used on different cores at once do not contend for a global lock.
@@ -151,8 +161,8 @@ struct Core {
     /// `observers[s]`: the observations of end `s` (shared: an observation keeps its list
     /// alive, not the channel).
     observers: [Arc<ObserverList>; 2],
-    /// [`CORE_BYTES`], to the creator's job.
-    _charge: Charge,
+    /// [`CORE_BYTES`], to the creator's job: the job its messages are charged to too.
+    charge: Charge,
 }
 
 struct State {
@@ -189,7 +199,8 @@ impl fmt::Debug for End {
     }
 }
 
-/// A message: built and charged by the writer's side, then queued by [`End::write`].
+/// A message: built by the writer's side and charged to the channel's creator, then queued by
+/// [`End::write`].
 pub struct Message {
     stamp: Stamp,
     /// The payload. Shared, and never changed, once the message is queued: a reader copies it
@@ -199,19 +210,27 @@ pub struct Message {
     /// The handles it carries; room for `room` was charged and allocated.
     handles: Vec<(Object, u32)>,
     room: usize,
-    /// Payload, handle slots and queue entry, to the writer's job.
-    _charge: Charge,
+    /// Payload, handle slots and queue entry, to the job that created the channel.
+    charge: Charge,
 }
 
 impl Message {
     /// A zero-filled message of `len` bytes with room for `nhandles` handles, stamped with
-    /// `stamp`, charged to `job` before anything is allocated. `Invalid` past
-    /// [`MSG_MAX_BYTES`] or [`MSG_MAX_HANDLES`]; `NoMemory` if the job has no room.
-    pub fn new(job: &Arc<Job>, stamp: Stamp, len: usize, nhandles: usize) -> Result<Self, Error> {
+    /// `stamp`, to write on `end`: charged to the job that created `end`'s channel before
+    /// anything is allocated, whoever writes it (spec §7.4). `Invalid` past [`MSG_MAX_BYTES`]
+    /// or [`MSG_MAX_HANDLES`]; `NoMemory` if that job has no room, or has been killed.
+    pub fn new(end: &End, stamp: Stamp, len: usize, nhandles: usize) -> Result<Self, Error> {
         if len > MSG_MAX_BYTES || nhandles > MSG_MAX_HANDLES {
             return Err(Error::Invalid);
         }
-        Message::alloc(job, stamp, len, nhandles)
+        let cost = Message::cost(len, nhandles);
+        let charge = Job::charge_live(
+            end.creator(),
+            ChargeKind::KernelBytes,
+            cost,
+            Error::NoMemory,
+        )?;
+        Message::build(charge, stamp, len, nhandles)
     }
 
     /// What a message of `len` bytes with room for `nhandles` handles is charged.
@@ -219,9 +238,15 @@ impl Message {
         MESSAGE_BYTES + len as u64 + nhandles as u64 * HANDLE_SLOT_BYTES
     }
 
-    /// [`Message::new`] without the limits (the caller keeps to its own).
+    /// A message for the channel `job` is creating, without the limits (the caller keeps to
+    /// its own): a bootstrap message.
     fn alloc(job: &Arc<Job>, stamp: Stamp, len: usize, nhandles: usize) -> Result<Self, Error> {
         let charge = Job::charge(job, ChargeKind::KernelBytes, Message::cost(len, nhandles))?;
+        Message::build(charge, stamp, len, nhandles)
+    }
+
+    /// Allocates a message that `charge` already pays for.
+    fn build(charge: Charge, stamp: Stamp, len: usize, nhandles: usize) -> Result<Self, Error> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
         bytes.resize(len, 0);
@@ -235,7 +260,7 @@ impl Message {
             bytes: Arc::new(bytes),
             handles,
             room: nhandles,
-            _charge: charge,
+            charge,
         })
     }
 
@@ -275,8 +300,8 @@ impl Peeked {
 }
 
 /// A message taken by [`End::take`] (or [`End::read`]). Its handles are already in the
-/// reader's table; its bytes stay charged to the writer's job until this is dropped, which the
-/// reader does once it holds no lock. A system call reports the message through `take`'s
+/// reader's table; its bytes stay charged to the channel's creator until this is dropped,
+/// which the reader does once it holds no lock. A system call reports the message through `take`'s
 /// `report`; kernel readers (in tests) look at it here.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
 pub struct Received {
@@ -312,7 +337,7 @@ pub fn create(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
         }),
         waiters: [WaiterList::new(), WaiterList::new()],
         observers: [ObserverList::new(), ObserverList::new()],
-        _charge: core,
+        charge: core,
     });
     let end = |side, charge| {
         Arc::new(End {
@@ -344,12 +369,25 @@ impl End {
         &self.core.observers[self.side]
     }
 
+    /// The job that created the channel, which its messages are charged to.
+    pub fn creator(&self) -> &Arc<Job> {
+        self.core.charge.job()
+    }
+
     /// What a waiter through a handle holds of this end while it waits: its signals and
     /// waiter list, without keeping the end open.
     pub fn watch(&self) -> EndWatch {
         EndWatch {
             core: self.core.clone(),
             side: self.side,
+        }
+    }
+
+    /// The peer as [`End::watch`] sees it, for a notify of its observations.
+    fn watch_peer(&self) -> EndWatch {
+        EndWatch {
+            core: self.core.clone(),
+            side: self.peer(),
         }
     }
 
@@ -368,9 +406,10 @@ impl End {
             .map(Notify::fire)
     }
 
-    /// Queues `message` in the peer's inbound queue, moving the `handles` from `table` (the
-    /// writer's, locked by the caller) into it. All or nothing: on any error nothing is
-    /// queued, every handle stays in `table` and the message is dropped (releasing its charge).
+    /// Queues `message` (made for this end by [`Message::new`]) in the peer's inbound queue,
+    /// moving the `handles` from `table` (the writer's, locked by the caller) into it. All or
+    /// nothing: on any error nothing is queued, every handle stays in `table` and the message
+    /// is dropped (releasing its charge).
     /// Takes [`OWNER_LOCK`] only if a listed handle names a channel end. The channel states
     /// the cycle check walked go into `chain`, which the caller drops after it has released
     /// the table's lock (see the module docs). Returns the notify of the peer's observations,
@@ -390,6 +429,10 @@ impl End {
         if handles.len() > message.room {
             return Err(Error::Invalid);
         }
+        assert!(
+            Arc::ptr_eq(message.charge.job(), self.creator()),
+            "channel: a message charged to another job than the channel's creator"
+        );
         let peer = self.peer();
         // `table` is locked by the caller, so what its handles name cannot change from here on.
         let moves_ends = handles.iter().any(|&h| table.names_channel(h));
@@ -438,11 +481,10 @@ impl End {
             message.handles.push(moved);
         }
         state.queues[peer].append(&mut entry);
-        let asserted = signals(&state, peer);
         drop(state);
         // The peer is readable now.
         self.core.waiters[peer].wake_all();
-        Ok(Notify::new(&self.core.observers[peer], asserted))
+        Ok(Notify::end(self.watch_peer()))
     }
 
     /// Looks at the oldest message queued for this end, without taking it: the first step of a
@@ -547,12 +589,11 @@ impl End {
         let mut message = state.queues[self.side]
             .pop_front()
             .expect("the queue held this message above");
-        let asserted = signals(&state, peer);
         drop(state);
         let notify = if was_full {
             // The peer is writable again.
             self.core.waiters[peer].wake_all();
-            Notify::new(&self.core.observers[peer], asserted)
+            Notify::end(self.watch_peer())
         } else {
             Notify::none()
         };
@@ -614,11 +655,10 @@ impl End {
         let was_open = core::mem::replace(&mut state.open[self.side], false);
         state.owners[self.side] = None;
         let queue = core::mem::take(&mut state.queues[self.side]);
-        let asserted = signals(&state, self.peer());
         drop(state);
         if was_open {
             self.core.waiters[self.peer()].wake_all();
-            self.core.observers[self.peer()].notify_unlocked(asserted);
+            self.watch_peer().notify();
             self.core.waiters[self.side].wake_all();
         }
         queue
@@ -747,6 +787,17 @@ impl EndWatch {
     pub fn waiters(&self) -> &WaiterList {
         &self.core.waiters[self.side]
     }
+
+    /// Posts the end's observations for the signals it asserts now: read under the observer
+    /// list's lock, so a signal withdrawn since the change that called for this notify (a
+    /// read that emptied the queue a write filled) is not posted, and a packet's `data[1]` is
+    /// what the end asserts when it is posted (spec §5.3). Nothing once the end is closed (its
+    /// observations were cancelled with its handles). Call holding no spinning lock (see
+    /// [`ObserverList::notify_unlocked_with`]). The channel's lock is taken under the observer
+    /// list's (see the module's "Locks").
+    pub fn notify(&self) {
+        self.core.observers[self.side].notify_unlocked_with(|| self.signals().unwrap_or(0));
+    }
 }
 
 /// The inbound queues a write's cycle check walked (see [`owner_chain`]): it holds their
@@ -828,11 +879,21 @@ fn teardown(mut pending: LinkedList<Message>) {
 mod tests {
     use alloc::vec::Vec;
 
-    use sumi_abi::{CHANNEL_QUEUE_MAX, JobLimits, MSG_MAX_BYTES, MSG_MAX_HANDLES};
+    use core::sync::atomic::Ordering;
+
+    use sumi_abi::{CHANNEL_QUEUE_MAX, JobLimits, MSG_MAX_BYTES, MSG_MAX_HANDLES, PACKET_SIGNAL};
 
     use super::*;
+    use crate::arch::x86_64::{percpu, smp};
     use crate::ktest::ktest;
+    use crate::object::port::Port;
+    use crate::object::wait::observe;
+    use crate::object::wait::tests::{FIRE_HOLD_BY, FIRE_IN_WINDOW, FIRE_RELEASE, hold, process};
+    use crate::sched::ExitStatus;
+    use crate::time;
     use crate::user::identity::Identity;
+
+    const SECOND: u64 = 1_000_000_000;
 
     const LOG: u32 = rights::WRITE | rights::TRANSFER;
 
@@ -857,11 +918,23 @@ mod tests {
         Identity::ROOT.stamp(1)
     }
 
-    /// A message from `job` holding `bytes`, with room for `nhandles` handles.
-    fn message(job: &Arc<Job>, bytes: &[u8], nhandles: usize) -> Message {
-        let mut m = Message::new(job, stamp(), bytes.len(), nhandles).expect("room");
+    /// A message to write on `end` holding `bytes`, with room for `nhandles` handles.
+    fn message(end: &End, bytes: &[u8], nhandles: usize) -> Message {
+        let mut m = Message::new(end, stamp(), bytes.len(), nhandles).expect("room");
         m.bytes_mut().copy_from_slice(bytes);
         m
+    }
+
+    /// Writes `bytes` and `handles` (with room for `nhandles`) on the end `h` names in `t`.
+    fn send(
+        t: &mut HandleTable,
+        h: Handle,
+        bytes: &[u8],
+        nhandles: usize,
+        handles: &[Handle],
+    ) -> Result<(), Error> {
+        let e = end(t, h);
+        e.write(message(&e, bytes, nhandles), t, handles)
     }
 
     /// The channel end `h` names in `t`.
@@ -890,9 +963,7 @@ mod tests {
         let mut t = warm_table(&job);
         let (ha, hb) = channel(&job, &mut t);
         let log = t.insert(Object::DebugLog, LOG).unwrap();
-        end(&t, ha)
-            .write(message(&job, b"hi", 1), &mut t, &[log])
-            .unwrap();
+        send(&mut t, ha, b"hi", 1, &[log]).unwrap();
         assert_eq!(t.get(log, 0).err(), Some(Error::BadHandle));
         let got = read_all(&end(&t, hb), &mut t).unwrap();
         assert_eq!((got.info.bytes, got.info.handles), (2, 1));
@@ -921,63 +992,65 @@ mod tests {
         };
         // A valid handle and a stale one.
         assert_eq!(
-            a.write(message(&job, b"x", 2), &mut t, &[valid, stale]),
+            a.write(message(&a, b"x", 2), &mut t, &[valid, stale]),
             Err(Error::BadHandle)
         );
         unchanged(&t, &job, before);
         // A handle without TRANSFER.
         assert_eq!(
-            a.write(message(&job, b"x", 2), &mut t, &[valid, no_transfer]),
+            a.write(message(&a, b"x", 2), &mut t, &[valid, no_transfer]),
             Err(Error::AccessDenied)
         );
         unchanged(&t, &job, before);
         // The end itself, and a handle listed twice.
         assert_eq!(
-            a.write(message(&job, b"x", 2), &mut t, &[valid, ha]),
+            a.write(message(&a, b"x", 2), &mut t, &[valid, ha]),
             Err(Error::Invalid)
         );
         assert!(t.get(ha, 0).is_ok());
         assert_eq!(
-            a.write(message(&job, b"x", 2), &mut t, &[valid, valid]),
+            a.write(message(&a, b"x", 2), &mut t, &[valid, valid]),
             Err(Error::Invalid)
         );
         unchanged(&t, &job, before);
         // More handles than the message has room for, and the limits.
         assert_eq!(
-            a.write(message(&job, b"x", 1), &mut t, &[valid, valid]),
+            a.write(message(&a, b"x", 1), &mut t, &[valid, valid]),
             Err(Error::Invalid)
         );
         assert_eq!(
-            Message::new(&job, stamp(), MSG_MAX_BYTES + 1, 0).err(),
+            Message::new(&a, stamp(), MSG_MAX_BYTES + 1, 0).err(),
             Some(Error::Invalid)
         );
         assert_eq!(
-            Message::new(&job, stamp(), 0, MSG_MAX_HANDLES + 1).err(),
+            Message::new(&a, stamp(), 0, MSG_MAX_HANDLES + 1).err(),
             Some(Error::Invalid)
         );
         unchanged(&t, &job, before);
-        // No room in the job for the message.
+        // No room for the message in the job that created the channel (room for the channel
+        // alone).
         let tight = Job::new_child(
             &job,
             JobLimits {
-                kernel_bytes: 100,
+                kernel_bytes: CORE_BYTES + 2 * END_BYTES,
                 ..JobLimits::UNLIMITED
             },
         )
         .unwrap();
+        let tight_ends = create(&tight).expect("room for the channel");
         let before = job.usage();
         assert_eq!(
-            Message::new(&tight, stamp(), 1000, 0).err(),
+            Message::new(&tight_ends.0, stamp(), 1, 0).err(),
             Some(Error::NoMemory)
         );
         unchanged(&t, &job, before);
         // A full queue.
         for _ in 0..CHANNEL_QUEUE_MAX {
-            a.write(message(&job, b"q", 0), &mut t, &[]).unwrap();
+            a.write(message(&a, b"q", 0), &mut t, &[]).unwrap();
         }
         let full = job.usage();
         assert_eq!(
-            a.write(message(&job, b"x", 1), &mut t, &[valid]),
+            a.write(message(&a, b"x", 1), &mut t, &[valid]),
             Err(Error::ShouldWait)
         );
         unchanged(&t, &job, full);
@@ -987,11 +1060,11 @@ mod tests {
         assert_eq!(job.usage().kernel_bytes, before.kernel_bytes - END_BYTES);
         let closed = job.usage();
         assert_eq!(
-            a.write(message(&job, b"x", 1), &mut t, &[valid]),
+            a.write(message(&a, b"x", 1), &mut t, &[valid]),
             Err(Error::PeerClosed)
         );
         unchanged(&t, &job, closed);
-        drop(tight);
+        drop((tight_ends, tight));
     });
 
     ktest!(channel_cycles_do_not_leak, {
@@ -1002,27 +1075,16 @@ mod tests {
         let close = |t: &mut HandleTable, h: Handle| drop(t.remove(h).unwrap());
         // b written on a lands in b's own inbound queue: refused, and b stays.
         let (ha, hb) = channel(&job, &mut t);
-        assert_eq!(
-            end(&t, ha).write(message(&job, b"", 1), &mut t, &[hb]),
-            Err(Error::Invalid)
-        );
+        assert_eq!(send(&mut t, ha, b"", 1, &[hb]), Err(Error::Invalid));
         // An end written on itself: refused.
-        assert_eq!(
-            end(&t, ha).write(message(&job, b"", 1), &mut t, &[ha]),
-            Err(Error::Invalid)
-        );
+        assert_eq!(send(&mut t, ha, b"", 1, &[ha]), Err(Error::Invalid));
         assert!(t.get(ha, 0).is_ok() && t.get(hb, 0).is_ok());
         // Across channels: d into b's queue (written on a), then b into d's queue (written on
         // c) would make b and d hold each other.
         let (hc, hd) = channel(&job, &mut t);
-        end(&t, ha)
-            .write(message(&job, b"", 1), &mut t, &[hd])
-            .unwrap();
+        send(&mut t, ha, b"", 1, &[hd]).unwrap();
         let usage = job.usage();
-        assert_eq!(
-            end(&t, hc).write(message(&job, b"", 1), &mut t, &[hb]),
-            Err(Error::Invalid)
-        );
+        assert_eq!(send(&mut t, hc, b"", 1, &[hb]), Err(Error::Invalid));
         assert!(t.get(hb, 0).is_ok(), "b stays with the writer");
         assert_eq!(job.usage(), usage);
         // The legitimate nesting (d inside b's queue) is freed once a and b close.
@@ -1041,13 +1103,8 @@ mod tests {
         // q's queue, so q and v would hold each other.
         let (p, q) = channel(&job, &mut t);
         let (u, v) = channel(&job, &mut t);
-        end(&t, u)
-            .write(message(&job, b"", 1), &mut t, &[q])
-            .unwrap();
-        assert_eq!(
-            end(&t, p).write(message(&job, b"", 1), &mut t, &[v]),
-            Err(Error::Invalid)
-        );
+        send(&mut t, u, b"", 1, &[q]).unwrap();
+        assert_eq!(send(&mut t, p, b"", 1, &[v]), Err(Error::Invalid));
         assert!(t.get(v, 0).is_ok());
         // A chain 70 deep: the receiving end of the first channel sits inside the receiving
         // end of the second, and so on. Writing an end on the first channel would need a
@@ -1056,22 +1113,14 @@ mod tests {
         let mut r = first_r;
         for _ in 0..70 {
             let (nw, nr) = channel(&job, &mut t);
-            end(&t, nw)
-                .write(message(&job, b"", 1), &mut t, &[r])
-                .unwrap();
+            send(&mut t, nw, b"", 1, &[r]).unwrap();
             drop(t.remove(nw).unwrap());
             r = nr;
         }
         let (x, _) = channel(&job, &mut t);
-        assert_eq!(
-            end(&t, first_w).write(message(&job, b"", 1), &mut t, &[x]),
-            Err(Error::Invalid)
-        );
+        assert_eq!(send(&mut t, first_w, b"", 1, &[x]), Err(Error::Invalid));
         assert!(t.get(x, 0).is_ok());
-        assert_eq!(
-            end(&t, first_w).write(message(&job, b"ok", 0), &mut t, &[]),
-            Ok(())
-        );
+        assert_eq!(send(&mut t, first_w, b"ok", 0, &[]), Ok(()));
     });
 
     ktest!(write_then_close_is_delivered, {
@@ -1080,9 +1129,7 @@ mod tests {
         let before = job.usage();
         let (ha, hb) = channel(&job, &mut t);
         let log = t.insert(Object::DebugLog, LOG).unwrap();
-        end(&t, ha)
-            .write(message(&job, b"last words", 1), &mut t, &[log])
-            .unwrap();
+        send(&mut t, ha, b"last words", 1, &[log]).unwrap();
         drop(t.remove(ha).unwrap());
         let b = end(&t, hb);
         let got = read_all(&b, &mut t).unwrap();
@@ -1109,9 +1156,7 @@ mod tests {
         let (mut ha, mut hb) = channel(&job, &mut t);
         for _ in 0..5000 {
             let (na, nb) = channel(&job, &mut t);
-            end(&t, na)
-                .write(message(&job, b"", 2), &mut t, &[ha, hb])
-                .unwrap();
+            send(&mut t, na, b"", 2, &[ha, hb]).unwrap();
             (ha, hb) = (na, nb);
         }
         let closed = [t.remove(ha).unwrap(), t.remove(hb).unwrap()];
@@ -1126,7 +1171,7 @@ mod tests {
         let (a, b) = (end(&t, ha), end(&t, hb));
         let log = t.insert(Object::DebugLog, LOG).unwrap();
         let (hc, hd) = channel(&job, &mut t);
-        a.write(message(&job, b"0123456789", 2), &mut t, &[log, hc])
+        a.write(message(&a, b"0123456789", 2), &mut t, &[log, hc])
             .unwrap();
         // Too small: Invalid with the sizes; the message stays.
         let Err((Error::Invalid, Some(info))) = b.peek(9, 2) else {
@@ -1184,7 +1229,7 @@ mod tests {
         assert_eq!(job.usage(), usage);
         // The end that travelled works where it landed.
         let c = end(&t, got.handles()[1]);
-        c.write(message(&job, b"hi", 0), &mut t, &[]).unwrap();
+        c.write(message(&c, b"hi", 0), &mut t, &[]).unwrap();
         assert_eq!(read_all(&end(&t, hd), &mut t).unwrap().bytes(), b"hi");
         let Err((Error::ShouldWait, None)) = b.peek(10, 1) else {
             panic!("read from an empty queue");
@@ -1203,15 +1248,15 @@ mod tests {
         let before = OWNER_LOCKS.load(Ordering::SeqCst);
         // Plain messages, and messages carrying no channel end, move no end: no owner lock.
         for _ in 0..100 {
-            a.write(message(&job, b"plain", 0), &mut t, &[]).unwrap();
+            a.write(message(&a, b"plain", 0), &mut t, &[]).unwrap();
             assert_eq!(read_all(&b, &mut t).unwrap().bytes(), b"plain");
         }
-        a.write(message(&job, b"log", 1), &mut t, &[log]).unwrap();
+        a.write(message(&a, b"log", 1), &mut t, &[log]).unwrap();
         assert_eq!(read_all(&b, &mut t).unwrap().info.handles, 1);
         assert_eq!(OWNER_LOCKS.load(Ordering::SeqCst) - before, 0);
         // A message carrying an end takes it, on the write and on the read.
         let (hc, _hd) = channel(&job, &mut t);
-        a.write(message(&job, b"", 1), &mut t, &[hc]).unwrap();
+        a.write(message(&a, b"", 1), &mut t, &[hc]).unwrap();
         let got = read_all(&b, &mut t).unwrap();
         assert_eq!(got.info.handles, 1);
         let taken = OWNER_LOCKS.load(Ordering::SeqCst) - before;
@@ -1220,19 +1265,159 @@ mod tests {
     });
 
     ktest!(message_is_charged_until_read, {
-        let job = job();
-        let mut t = warm_table(&job);
-        let (ha, hb) = channel(&job, &mut t);
-        let before = job.usage();
-        end(&t, ha)
-            .write(message(&job, &[7; 1000], 0), &mut t, &[])
-            .unwrap();
-        let queued = job.usage().kernel_bytes - before.kernel_bytes;
+        // The writer's table is another job's: the message is charged to the channel's
+        // creator all the same (spec §7.4).
+        let (creator, writer) = (job(), job());
+        let mut t = warm_table(&writer);
+        let (a, b) = create(&creator).expect("room for a channel");
+        let (before, writer_before) = (creator.usage(), writer.usage());
+        b.write(message(&b, &[7; 1000], 0), &mut t, &[]).unwrap();
+        let queued = creator.usage().kernel_bytes - before.kernel_bytes;
         assert!(queued >= 1000, "{queued}");
-        let got = read_all(&end(&t, hb), &mut t).unwrap();
+        assert_eq!(writer.usage(), writer_before, "the writer pays nothing");
+        let got = read_all(&a, &mut t).unwrap();
         // Charged until the reader is done with the bytes.
-        assert_eq!(job.usage().kernel_bytes - before.kernel_bytes, queued);
+        assert_eq!(creator.usage().kernel_bytes - before.kernel_bytes, queued);
         drop(got);
-        assert_eq!(job.usage(), before);
+        assert_eq!(creator.usage(), before);
+        assert_eq!(writer.usage(), writer_before);
+    });
+
+    ktest!(message_charged_to_creator, {
+        const BIG: usize = MSG_MAX_BYTES;
+        let each = Message::cost(BIG, 0);
+        // Room for the channel and three 64 KiB messages, and a slack of at least three
+        // messages' overhead but less than a fourth message.
+        let slack = each / 2;
+        assert!(slack >= 3 * MESSAGE_BYTES && slack < each);
+        let ja = Job::new_child(
+            &Job::root(),
+            JobLimits {
+                kernel_bytes: CORE_BYTES + 2 * END_BYTES + 3 * each + slack,
+                ..JobLimits::UNLIMITED
+            },
+        )
+        .expect("room for a job");
+        let jb = job();
+        // JB's table, pre-grown so that its own growth does not show (ruling R13).
+        let mut tb = warm_table(&jb);
+        let (a, b) = create(&ja).expect("room for a channel");
+        let (start_a, start_b) = (ja.usage(), jb.usage());
+        // Writes through the end JB holds charge JA by each message's size, and JB nothing.
+        // Filled in place: 64 KiB would not fit on the kernel stack.
+        let big = |end: &End, fill: u8| {
+            let mut m = Message::new(end, stamp(), BIG, 0).expect("room");
+            m.bytes_mut().fill(fill);
+            m
+        };
+        for i in 1..=3 {
+            b.write(big(&b, i as u8), &mut tb, &[]).unwrap();
+            assert_eq!(ja.usage().kernel_bytes, start_a.kernel_bytes + i * each);
+            assert_eq!(jb.usage(), start_b);
+        }
+        // JA is at its limit: the fourth is refused, whoever writes.
+        assert_eq!(
+            Message::new(&b, stamp(), BIG, 0).err(),
+            Some(Error::NoMemory)
+        );
+        assert_eq!(
+            Message::new(&a, stamp(), BIG, 0).err(),
+            Some(Error::NoMemory)
+        );
+        // Reading one frees its charge once the reader is done with it: the next fits.
+        drop(read_all(&a, &mut tb).unwrap());
+        b.write(big(&b, 4), &mut tb, &[]).unwrap();
+        for _ in 0..3 {
+            drop(read_all(&a, &mut tb).unwrap());
+        }
+        // The creator's own end charges the same job.
+        a.write(message(&a, b"back", 0), &mut tb, &[]).unwrap();
+        assert_eq!(
+            ja.usage().kernel_bytes,
+            start_a.kernel_bytes + Message::cost(4, 0)
+        );
+        drop(read_all(&b, &mut tb).unwrap());
+        assert_eq!(ja.usage(), start_a);
+        // A killed creator takes no new charges, though it has room (pre-flight F14).
+        ja.kill();
+        assert_eq!(Message::new(&b, stamp(), 1, 0).err(), Some(Error::NoMemory));
+        assert_eq!(ja.usage(), start_a);
+        assert_eq!(jb.usage(), start_b);
+        // Closing both ends returns JA's usage to where it started.
+        drop((a, b));
+        assert_eq!(ja.usage(), JobLimits::default());
+    });
+
+    /// The end [`late_writer`] writes on.
+    static LATE: IrqSpinLock<Option<Arc<End>>> = IrqSpinLock::new(None);
+
+    /// Writes one message on the end in [`LATE`], its notify held back (see
+    /// `wait::tests::hold_before_fire`) until the test lets it go.
+    fn late_writer() {
+        let a = LATE.lock().take().expect("an end");
+        let job = Job::root();
+        FIRE_HOLD_BY.store(crate::sched::current_id(), Ordering::SeqCst);
+        let mut t = HandleTable::new(&job);
+        a.write(message(&a, b"late", 0), &mut t, &[])
+            .expect("the write");
+        drop((a, t));
+        crate::sched::exit(0)
+    }
+
+    ktest!(late_write_notify_posts_current_signals, {
+        // A write's notify runs after its locks are released. A read in between, then a fresh
+        // observation of READABLE, must not get a packet for the message already read: the
+        // notify posts what the end asserts when it posts (spec §5.3, `data[1]`).
+        let job = job();
+        let (a, b) = create(&job).expect("room for a channel");
+        let p = process(&job);
+        let hb = hold(&p, b.clone());
+        let port = Port::new(&job).expect("room for a port");
+        let object = Object::Channel(b.clone());
+        let mut t = HandleTable::new(&job);
+        FIRE_RELEASE.store(false, Ordering::SeqCst);
+        *LATE.lock() = Some(a.clone());
+        let here = interrupts::without_interrupts(percpu::index);
+        let there = (here + 1) % smp::cores();
+        let id =
+            crate::sched::spawn_kernel_on(there, late_writer, "late-writer").expect("a thread");
+        let start = time::nanos_since_boot();
+        while !FIRE_IN_WINDOW.load(Ordering::SeqCst) {
+            assert!(
+                time::nanos_since_boot() - start < 5 * SECOND,
+                "the write never reached its notify"
+            );
+            crate::sched::sleep(1_000_000);
+        }
+        // In the window: the message is queued, its notify not fired yet. It is read, and the
+        // end observed afresh: nothing is readable, so nothing is posted.
+        assert_eq!(read_all(&b, &mut t).unwrap().bytes(), b"late");
+        observe(&object, &p, hb, SIG_READABLE, &port, 9, &job).expect("room");
+        assert_eq!(port.len(), 0);
+        assert!(
+            FIRE_IN_WINDOW.load(Ordering::SeqCst),
+            "the notify left its window early"
+        );
+        FIRE_RELEASE.store(true, Ordering::SeqCst);
+        assert_eq!(
+            crate::sched::join_within(id, 10 * SECOND),
+            ExitStatus::Exited(0)
+        );
+        assert_eq!(
+            port.len(),
+            0,
+            "a late notify posted READABLE for an empty end"
+        );
+        // The observation is still armed: the next write posts it, with what the end asserts.
+        a.write(message(&a, b"now", 0), &mut t, &[]).unwrap();
+        let got = port.wait(Some(0)).expect("the write posts");
+        assert_eq!((got.key, got.kind), (9, PACKET_SIGNAL));
+        assert_eq!(got.data[0], u64::from(SIG_READABLE));
+        assert_eq!(got.data[1], u64::from(SIG_READABLE | SIG_WRITABLE));
+        drop(read_all(&b, &mut t).unwrap());
+        drop(object);
+        p.close_handle(hb).expect("the handle is open");
+        drop((a, b, port, p, t));
+        assert_eq!(job.usage(), JobLimits::default());
     });
 }

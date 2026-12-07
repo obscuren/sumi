@@ -488,6 +488,11 @@ mod tests {
         timer.set(time::nanos_since_boot() + SECOND);
         assert_eq!(timer.signals(), 0);
         observe(&object, &p, h, SIG_SIGNALED, &port, 7, &job).expect("room");
+        // Still in the window, so the fire's notify comes after the re-arm and the observe.
+        assert!(
+            IN_WINDOW.load(Ordering::SeqCst),
+            "the fire left its window early"
+        );
         RELEASE.store(true, Ordering::SeqCst);
         assert_eq!(sched::join_within(id, 10 * SECOND), ExitStatus::Exited(0));
         assert!(!IN_WINDOW.load(Ordering::SeqCst));

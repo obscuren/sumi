@@ -909,12 +909,13 @@ mod tests {
 
     ktest!(dead_port_frees_observations, {
         let job = job();
-        // The writes are charged elsewhere, so only the observations change `job`'s usage.
+        // The channels, and so the messages queued on them, are charged elsewhere, so only the
+        // observations change `job`'s usage.
         let writes = job_child(&Job::root());
         let p = process(&job);
         let mut ends = Vec::new();
         for _ in 0..100 {
-            let (a, b) = channel::create(&job).expect("room for a channel");
+            let (a, b) = channel::create(&writes).expect("room for a channel");
             let hb = hold(&p, b.clone());
             ends.push((a, b, hb));
         }

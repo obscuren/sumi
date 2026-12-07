@@ -6,7 +6,9 @@
 //! An object owns its frames. They and the object's own heap memory are charged to the job of
 //! the process that created it, before anything is allocated, and released when the object is
 //! destroyed: when its last handle is closed and its last mapping is gone (each mapping holds
-//! the object). Unmapping releases nothing of the object's.
+//! the object). Unmapping releases nothing of the object's. An object made against a quota
+//! (`vmo_create_charged`) is charged to the quota's job instead, and holds its pages of the
+//! quota until it is destroyed (see `quota`).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -18,6 +20,7 @@ use x86_64::PhysAddr;
 use crate::boot;
 use crate::mm::pmm;
 use crate::object::job::{Charge, ChargeKind, Job};
+use crate::object::quota::{Quota, QuotaPages};
 
 const PAGE_SIZE: u64 = 4096;
 
@@ -36,6 +39,8 @@ pub struct MemoryObject {
     mappings: AtomicUsize,
     /// The frames (`Frames`) and the heap the object takes (`KernelBytes`).
     _charges: [Charge; 2],
+    /// Its pages of the quota it was made against, if any; given back after the charges.
+    _quota: Option<QuotaPages>,
 }
 
 impl MemoryObject {
@@ -43,18 +48,38 @@ impl MemoryObject {
     /// (its frames, then its heap) before anything is allocated. `Invalid` if `size` is 0 or
     /// rounding it up overflows; `NoMemory` if the job has no room, or memory ran out.
     pub fn create(job: &Arc<Job>, size: u64) -> Result<Arc<MemoryObject>, Error> {
-        if size == 0 {
+        let pages = pages(size)?;
+        let frames_charge = Job::charge(job, ChargeKind::Frames, pages)?;
+        let heap_charge = Job::charge(job, ChargeKind::KernelBytes, heap_bytes(pages))?;
+        MemoryObject::fill(pages, [frames_charge, heap_charge], None)
+    }
+
+    /// A memory object of `size` bytes, as [`MemoryObject::create`] makes, made against
+    /// `quota` (spec §7.1): it first reserves its pages in the quota, then charges its frames
+    /// and its heap to the quota's job, before anything is allocated. `Invalid` if `size` is 0
+    /// or rounding it up overflows, or if the quota's job has been killed; `NoMemory` if the
+    /// quota, the job or the machine has no room. Nothing stays reserved or charged on error.
+    pub fn create_charged(quota: &Arc<Quota>, size: u64) -> Result<Arc<MemoryObject>, Error> {
+        let pages = pages(size)?;
+        let job = quota.job();
+        // Killed is `Invalid` whatever else is short; checked again once charged (see
+        // `Job::charge_live`).
+        if job.is_killed() {
             return Err(Error::Invalid);
         }
-        let pages = size
-            .checked_next_multiple_of(PAGE_SIZE)
-            .ok_or(Error::Invalid)?
-            / PAGE_SIZE;
-        let frames_charge = Job::charge(job, ChargeKind::Frames, pages)?;
-        // A charge of `pages` frames fits within the machine, so the list's size cannot
-        // overflow.
-        let list_bytes = pages * size_of::<PhysAddr>() as u64;
-        let heap_charge = Job::charge(job, ChargeKind::KernelBytes, VMO_BYTES + list_bytes)?;
+        let reserved = quota.reserve(pages)?;
+        let frames_charge = Job::charge_live(job, ChargeKind::Frames, pages, Error::Invalid)?;
+        let heap_charge = Job::charge(job, ChargeKind::KernelBytes, heap_bytes(pages))?;
+        MemoryObject::fill(pages, [frames_charge, heap_charge], Some(reserved))
+    }
+
+    /// Allocates and zeroes `pages` frames for a new object that `charges` already pay for.
+    /// `NoMemory` if memory ran out; the frames taken so far are freed then.
+    fn fill(
+        pages: u64,
+        charges: [Charge; 2],
+        quota: Option<QuotaPages>,
+    ) -> Result<Arc<MemoryObject>, Error> {
         let mut frames = Vec::new();
         frames
             .try_reserve_exact(pages as usize)
@@ -74,7 +99,8 @@ impl MemoryObject {
         Ok(Arc::new(MemoryObject {
             frames,
             mappings: AtomicUsize::new(0),
-            _charges: [frames_charge, heap_charge],
+            _charges: charges,
+            _quota: quota,
         }))
     }
 
@@ -167,6 +193,24 @@ impl core::fmt::Debug for MemoryObject {
     }
 }
 
+/// The pages an object of `size` bytes takes, rounded up: `Invalid` if `size` is 0 or rounding
+/// it up overflows.
+fn pages(size: u64) -> Result<u64, Error> {
+    if size == 0 {
+        return Err(Error::Invalid);
+    }
+    Ok(size
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(Error::Invalid)?
+        / PAGE_SIZE)
+}
+
+/// The heap an object of `pages` pages takes: itself and its list of frames. Charged after
+/// its `pages` frames, which fit within the machine, so this cannot overflow.
+fn heap_bytes(pages: u64) -> u64 {
+    VMO_BYTES + pages * size_of::<PhysAddr>() as u64
+}
+
 /// The address of `frame` through the HHDM.
 fn hhdm(frame: PhysAddr) -> *mut u8 {
     (boot::hhdm_offset() + frame.as_u64()) as *mut u8
@@ -242,6 +286,58 @@ mod tests {
         assert_eq!(vmo.write(8192, b""), Ok(()));
         drop(vmo);
         assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(pmm::free_frames(), free);
+    });
+
+    ktest!(charged_vmo_rules, {
+        let client = job(JobLimits {
+            frames: 4,
+            ..JobLimits::UNLIMITED
+        });
+        let free = pmm::free_frames();
+        let quota = Quota::new(&client, 3).expect("room for a quota");
+        let start = client.usage();
+        assert_eq!(
+            MemoryObject::create_charged(&quota, 0).err(),
+            Some(Error::Invalid)
+        );
+        // Charged to the quota's job, and counted in the quota.
+        let two = MemoryObject::create_charged(&quota, 2 * PAGE_SIZE).expect("two pages");
+        assert_eq!(quota.used(), 2);
+        assert_eq!(client.usage().frames, start.frames + 2);
+        assert!(client.usage().kernel_bytes >= start.kernel_bytes + VMO_BYTES);
+        // Past the quota: nothing reserved or charged.
+        let during = client.usage();
+        assert_eq!(
+            MemoryObject::create_charged(&quota, 2 * PAGE_SIZE).err(),
+            Some(Error::NoMemory)
+        );
+        assert_eq!((quota.used(), client.usage()), (2, during));
+        // Within a larger quota but past the job's limit: the reservation is given back.
+        let large = Quota::new(&client, 10).expect("room for a quota");
+        let during = client.usage();
+        assert_eq!(
+            MemoryObject::create_charged(&large, 3 * PAGE_SIZE).err(),
+            Some(Error::NoMemory)
+        );
+        assert_eq!((large.used(), client.usage()), (0, during));
+        // The object outlives its quota's last reference, still charged.
+        let weak = Arc::downgrade(&quota);
+        drop(quota);
+        assert!(weak.upgrade().is_some(), "the object holds its quota");
+        assert_eq!(client.usage(), during);
+        drop(two);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(client.usage().frames, start.frames);
+        // A killed job takes no new charges: Invalid, though it has room.
+        client.kill();
+        assert_eq!(
+            MemoryObject::create_charged(&large, PAGE_SIZE).err(),
+            Some(Error::Invalid)
+        );
+        assert_eq!(large.used(), 0);
+        drop(large);
+        assert_eq!(client.usage(), JobLimits::default());
         assert_eq!(pmm::free_frames(), free);
     });
 

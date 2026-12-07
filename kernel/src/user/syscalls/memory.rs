@@ -1,8 +1,8 @@
-//! Memory-object system calls.
+//! Memory-object system calls, and quotas, which charge memory objects to another job.
 
 use alloc::sync::Arc;
 
-use sumi_abi::{Error, Handle, MAP_EXEC, MAP_WRITE, rights};
+use sumi_abi::{Error, Handle, MAP_EXEC, MAP_WRITE, QUOTA_RIGHTS, rights};
 use sumi_elf::USER_TOP;
 use x86_64::VirtAddr;
 
@@ -11,8 +11,10 @@ use crate::mm::vmm::{Access, MapError};
 use crate::object::Object;
 use crate::object::handle::HandleTable;
 use crate::object::memory::{MemoryObject, VMO_RIGHTS};
+use crate::object::quota::Quota;
 use crate::object::wait;
 use crate::sched;
+use crate::user::process::Process;
 use crate::user::usercopy::{
     check_user_readable, check_user_writable, copy_from_user, copy_to_user,
 };
@@ -49,14 +51,62 @@ fn stop_if_killed() -> Result<(), Error> {
 pub(super) fn vmo_create(size: u64) -> Result<u64, Error> {
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let vmo = MemoryObject::create(&process.job, size)?;
-    // The table gets a clone, so a failed insert frees nothing under the lock; `vmo` is
-    // dropped (and the object with it, then) after the lock is released.
+    insert_vmo(&process, vmo)
+}
+
+/// The quota `h` names, if `h` holds `required`.
+fn quota_of(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<Quota>, Error> {
+    lookup(table, h, required, |object| match object {
+        Object::Quota(quota) => Some(quota),
+        _ => None,
+    })
+}
+
+/// Puts `vmo` into the caller's table with [`VMO_RIGHTS`]; returns its handle. The table gets
+/// a clone, so a failed insert frees nothing under the lock; `vmo` is dropped (and the object
+/// with it, then) after the lock is released.
+fn insert_vmo(process: &Process, vmo: Arc<MemoryObject>) -> Result<u64, Error> {
     let h = process
         .handles
         .lock()
         .insert(Object::Memory(vmo.clone()), VMO_RIGHTS);
     drop(vmo);
     Ok(u64::from(h?.0))
+}
+
+/// `quota_create(max_pages)`: creates a quota for the caller's own job, its record charged to
+/// that job, and returns its handle (with [`QUOTA_RIGHTS`]). Any `max_pages` is valid.
+pub(super) fn quota_create(max_pages: u64) -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let quota = Quota::new(&process.job, max_pages)?;
+    // As in `insert_vmo`: a quota's teardown releases a charge, which may be its job's last
+    // reference.
+    let h = process
+        .handles
+        .lock()
+        .insert(Object::Quota(quota.clone()), QUOTA_RIGHTS);
+    drop(quota);
+    Ok(u64::from(h?.0))
+}
+
+/// `quota_used(quota)`: the pages of the quota live memory objects made from it hold.
+pub(super) fn quota_used(h: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let quota = quota_of(&process.handles.lock(), h, rights::READ)?;
+    Ok(quota.used())
+}
+
+/// `vmo_create_charged(quota, size)`: creates a memory object of `size` bytes charged to the
+/// quota's job and counted against the quota (see [`MemoryObject::create_charged`]), and
+/// returns its handle in the caller's table (with [`VMO_RIGHTS`]).
+pub(super) fn vmo_create_charged(h: u64, size: u64) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let quota = quota_of(&process.handles.lock(), h, rights::WRITE)?;
+    let vmo = MemoryObject::create_charged(&quota, size)?;
+    drop(quota);
+    insert_vmo(&process, vmo)
 }
 
 /// `vmo_write(h, offset, ptr, len)`: copies `len` user bytes at `ptr` into the memory object

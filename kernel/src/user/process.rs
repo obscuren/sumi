@@ -1100,16 +1100,16 @@ mod tests {
         // which goes with the last reference to it.
         assert!(job.pids().is_empty());
         drop(hoarder);
-        // The unread report, in a queue the hoarder never held, stays charged to its writer's
-        // job until it is read.
-        assert_eq!(
-            job.usage(),
-            JobLimits {
-                kernel_bytes: Message::cost(b"ready".len(), 0),
-                ..JobLimits::default()
-            }
-        );
+        // The unread report, in a queue the hoarder never held, is charged to the job that
+        // created the channel (the root's, here), not the writer's (spec §7.4): the hoarder's
+        // job is empty, and the root pays until it is read.
+        assert_eq!(job.usage(), JobLimits::default());
+        let unread = Job::root().usage().kernel_bytes;
         assert_eq!(read_one(&ours), b"ready");
+        assert_eq!(
+            unread - Job::root().usage().kernel_bytes,
+            Message::cost(b"ready".len(), 0)
+        );
         assert_eq!(job.usage(), JobLimits::default());
         assert_eq!(ours.signals() & SIG_PEER_CLOSED, SIG_PEER_CLOSED);
         drop(ours);
@@ -1315,7 +1315,7 @@ mod tests {
         .expect("blocker loads");
         set_level(&blocker, 24);
         // The go-ahead, now that it runs at 24.
-        let mut m = Message::new(&job, Identity::ROOT.stamp(1), 2, 0).expect("room");
+        let mut m = Message::new(&ours, Identity::ROOT.stamp(1), 2, 0).expect("room");
         m.bytes_mut().copy_from_slice(b"go");
         ours.write(m, &mut HandleTable::new(&job), &[])
             .expect("the go-ahead");
@@ -1673,7 +1673,7 @@ mod tests {
     /// Starts `fpu_tls` in `job` with `args` as its one message.
     fn fpu_tls_args(job: &Arc<Job>, args: &[u8]) -> (Arc<Process>, Arc<End>) {
         let (ours, theirs) = channel::create(job).expect("room for a channel");
-        let mut m = Message::new(job, Identity::ROOT.stamp(1), args.len(), 0).expect("room");
+        let mut m = Message::new(&ours, Identity::ROOT.stamp(1), args.len(), 0).expect("room");
         m.bytes_mut().copy_from_slice(args);
         ours.write(m, &mut HandleTable::new(job), &[])
             .expect("the seed");
@@ -1781,7 +1781,7 @@ mod tests {
         drop(note);
         assert_eq!(read_one(held_end), b"hold");
         let moved = (smp::cores() >= 2).then(|| move_between_cores(held));
-        let mut m = Message::new(&job, Identity::ROOT.stamp(1), 2, 0).expect("room");
+        let mut m = Message::new(held_end, Identity::ROOT.stamp(1), 2, 0).expect("room");
         m.bytes_mut().copy_from_slice(b"go");
         held_end
             .write(m, &mut HandleTable::new(&job), &[])

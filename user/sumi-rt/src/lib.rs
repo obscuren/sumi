@@ -15,20 +15,20 @@ pub use sumi_abi::{
     DEBUG_PROCESS_RIGHTS, Error, Handle, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, MAP_EXEC,
     MAP_WRITE, MAX_GROUPS, MsgInfo, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS,
     PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet, ProcessStatus,
-    SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE, STATUS_EXITED,
-    STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS, TIMER_RIGHTS,
-    WAIT_FOREVER, rights,
+    QUOTA_RIGHTS, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE,
+    STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS,
+    TIMER_RIGHTS, WAIT_FOREVER, rights,
 };
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
     SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE,
     SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PORT_CREATE, SYS_PORT_QUEUE,
-    SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SET_FS_BASE,
-    SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
-    SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE,
-    SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE,
-    SYS_YIELD,
+    SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE,
+    SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
+    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
+    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
@@ -442,6 +442,29 @@ pub fn timer_cancel(t: Handle) -> Result<(), Error> {
 pub fn vmo_create(size: u64) -> Result<Handle, Error> {
     let h = check(syscall6(SYS_VMO_CREATE, [size, 0, 0, 0, 0, 0]))?;
     u32::try_from(h).map(Handle).map_err(|_| Error::Invalid)
+}
+
+/// Creates a quota bound to this process's job: the right to charge up to `max_pages` pages
+/// of memory objects to it ([`vmo_create_charged`]). Returns its handle (with
+/// [`QUOTA_RIGHTS`]); hand it, or a duplicate, to a service that keeps memory for this process.
+pub fn quota_create(max_pages: u64) -> Result<Handle, Error> {
+    handle(syscall6(SYS_QUOTA_CREATE, [max_pages, 0, 0, 0, 0, 0]))
+}
+
+/// How many pages of quota `q` live memory objects made from it hold now (needs
+/// [`rights::READ`]).
+pub fn quota_used(q: Handle) -> Result<u64, Error> {
+    check(syscall6(SYS_QUOTA_USED, [q.0 as u64, 0, 0, 0, 0, 0]))
+}
+
+/// Like [`vmo_create`], but charged to the job of quota `q` (needs [`rights::WRITE`]) and
+/// counted against it until the object is destroyed. `NoMemory` if the quota or its job is
+/// short; `Invalid` if its job has been killed.
+pub fn vmo_create_charged(q: Handle, size: u64) -> Result<Handle, Error> {
+    handle(syscall6(
+        SYS_VMO_CREATE_CHARGED,
+        [q.0 as u64, size, 0, 0, 0, 0],
+    ))
 }
 
 /// Copies `bytes` into the memory object `h` at `offset`.

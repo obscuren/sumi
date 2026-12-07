@@ -163,6 +163,12 @@ pub static TEST_PORT_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_PORT_RULE
 #[cfg(feature = "ktest")]
 pub static TEST_TIMER_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TIMER_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises quotas and charged memory objects as a client
+/// (`debug_log`, `hook`, `job` and `server`, its own image) and the server it spawns
+/// (`serve`).
+#[cfg(feature = "ktest")]
+pub static TEST_QUOTA_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_QUOTA_RULES_ELF"));
+
 /// What init is started with (ruling R4): its bootstrap handles, and their names (each
 /// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority`, `echo_elf` and
 /// `cores_elf` (memory objects holding [`ECHO_ELF`] and [`CORES_ELF`], charged to the root
@@ -1196,7 +1202,8 @@ mod tests {
         );
         let job = Job::root();
         let (end, peer) = channel::create(&job).expect("room for a channel");
-        let mut message = channel::Message::new(&job, Identity::ROOT.stamp(1), 4, 0).expect("room");
+        let mut message =
+            channel::Message::new(&peer, Identity::ROOT.stamp(1), 4, 0).expect("room");
         message.bytes_mut().copy_from_slice(b"ping");
         let mut table = HandleTable::new(&job);
         peer.write(message, &mut table, &[]).expect("the write");

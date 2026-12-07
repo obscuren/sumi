@@ -104,9 +104,14 @@
 //! a change made under a handle table's lock (a channel write or read) returns a [`Notify`]
 //! that its caller fires once it has released every lock, and every other caller in thread
 //! context ([`ObserverList::notify_unlocked`]) asserts that interrupts are on. A late notify is
-//! safe: "link, then check" holds whenever it runs. Only a signal that can be withdrawn between
-//! the change and its notify (a timer set again meanwhile) needs more: its notify checks,
-//! under the list's lock, that the signal still stands before it posts (the `_if` forms).
+//! safe for the lost-wakeup rule: "link, then check" holds whenever it runs. But a signal can
+//! be withdrawn between the change and its notify (a read empties the channel queue a write
+//! filled, a write fills the queue a read made room in, a timer is set again), and a packet
+//! must report what its object asserted when it was posted (spec §5.3). So every notify of an
+//! object whose signals can be withdrawn reads them again under the list's lock and posts only
+//! what still stands: a channel end's ([`EndWatch::notify`], and [`observe`]'s check) and a
+//! timer's (its generation, `_if` forms). Only an exit signal, which stays raised for good,
+//! posts what it was given.
 //!
 //! In interrupt context (the timer tick firing a timer, `timer::fire`) the notify goes through
 //! [`ObserverList::notify_from_interrupt_if`], which asserts interrupts are *off*: an interrupt
@@ -130,9 +135,11 @@
 //! observer list or a port's queue is taken. A port's lock also nests a taker's thread lock and
 //! a run queue's (`port`'s "Oldest waiter first"). No handle table or channel owner lock
 //! (`channel`'s `OWNER_LOCK`) is held while notifying: a channel write or read defers its
-//! notify past them ([`Notify`]). An object's own state lock (a channel's core, an exit status)
-//! is never held while an observer list, a port's queue or a waiter list is taken: `wake_all`
-//! and `notify` are called after it is released. A process's list of threads nests the handle
+//! notify past them ([`Notify`]). An object's own state lock (a channel's core, an exit status,
+//! a timer's state) is never held while an observer list, a port's queue or a waiter list is
+//! taken: `wake_all` and `notify` are called after it is released. It may be taken under an
+//! observer list's lock: a notify (and `observe`'s check) reads the object's signals there, and
+//! lets go of it before it takes a port's lock. A process's list of threads nests the handle
 //! table only to insert a thread's handle; no cancel runs under it. Cancels run under the
 //! handle table they take the handle out of (closing, moving, spawning) or, at a process's
 //! end, under its table's lock after the table was emptied. No last reference to a process,
@@ -461,7 +468,7 @@ impl Watch {
 
 impl Waitable {
     /// `object` as a waitable object, or `None` if it has no signals (the debug log, a memory
-    /// object, a job, an authority).
+    /// object, a quota, a job, an authority).
     pub fn from_object(object: Object) -> Option<Waitable> {
         match object {
             Object::Channel(end) => Some(Waitable::Channel(end)),
@@ -471,6 +478,7 @@ impl Waitable {
             Object::Timer(timer) => Some(Waitable::Timer(timer)),
             Object::DebugLog
             | Object::Memory(_)
+            | Object::Quota(_)
             | Object::Job(_)
             | Object::IdentityAuthority(_)
             | Object::DebugAuthority(_) => None,
@@ -562,6 +570,7 @@ pub fn wake_waiters_of(object: &Object) {
         Object::Timer(timer) => timer.waiters().wake_all(),
         Object::DebugLog
         | Object::Memory(_)
+        | Object::Quota(_)
         | Object::Job(_)
         | Object::IdentityAuthority(_)
         | Object::DebugAuthority(_) => {}
@@ -614,6 +623,7 @@ pub fn observers_of(object: &Object) -> Option<&Arc<ObserverList>> {
         Object::Port(_)
         | Object::DebugLog
         | Object::Memory(_)
+        | Object::Quota(_)
         | Object::Job(_)
         | Object::IdentityAuthority(_)
         | Object::DebugAuthority(_) => None,
@@ -630,45 +640,42 @@ fn signals_of(object: &Object) -> u32 {
         Object::Timer(timer) => timer.signals(),
         Object::DebugLog
         | Object::Memory(_)
+        | Object::Quota(_)
         | Object::Job(_)
         | Object::IdentityAuthority(_)
         | Object::DebugAuthority(_) => 0,
     }
 }
 
-/// A notify deferred until its caller holds no spinning lock: a change made under a handle
-/// table's lock (a channel write or read) returns one, and its caller fires it after releasing
-/// that lock (see "Dropping what a post upgraded"). Must be fired: dropping one unfired is a
-/// bug (asserted).
+/// A notify of a channel end's observations deferred until its caller holds no spinning
+/// lock: a change made under a handle table's lock (a channel write or read) returns one, and
+/// its caller fires it after releasing that lock (see "Dropping what a post upgraded"). It
+/// posts what the end asserts when it is fired ([`EndWatch::notify`]), not at the change. Must
+/// be fired: dropping one unfired is a bug (asserted).
 #[must_use = "fire it once no spinning lock is held"]
 pub struct Notify {
-    list: Option<Arc<ObserverList>>,
-    asserted: u32,
+    end: Option<EndWatch>,
 }
 
 impl Notify {
     /// Nothing to notify.
     pub const fn none() -> Notify {
-        Notify {
-            list: None,
-            asserted: 0,
-        }
+        Notify { end: None }
     }
 
-    /// A notify of `list` with `asserted`. Clones `list` (no allocation), so it may be made
-    /// under any lock.
-    pub fn new(list: &Arc<ObserverList>, asserted: u32) -> Notify {
-        Notify {
-            list: Some(list.clone()),
-            asserted,
-        }
+    /// A notify of the observations of the end `end` watches. Takes no lock and allocates
+    /// nothing, so it may be made under any lock.
+    pub fn end(end: EndWatch) -> Notify {
+        Notify { end: Some(end) }
     }
 
-    /// Notifies the list ([`ObserverList::notify_unlocked`]: interrupts must be on, so no
-    /// spinning lock is held), then lets go of it.
+    /// Notifies the end's observations ([`EndWatch::notify`]: interrupts must be on, so no
+    /// spinning lock is held), then lets go of the end's channel.
     pub fn fire(mut self) {
-        if let Some(list) = self.list.take() {
-            list.notify_unlocked(self.asserted);
+        if let Some(end) = self.end.take() {
+            #[cfg(feature = "ktest")]
+            tests::hold_before_fire();
+            end.notify();
         }
     }
 }
@@ -676,7 +683,7 @@ impl Notify {
 impl Drop for Notify {
     fn drop(&mut self) {
         assert!(
-            self.list.is_none(),
+            self.end.is_none(),
             "wait: a deferred notify was never fired"
         );
     }
@@ -860,19 +867,29 @@ impl ObserverList {
 
     /// [`notify`](ObserverList::notify) from a thread holding no spinning lock (asserted:
     /// interrupts are on), so the last reference to a port it upgraded is never dropped under
-    /// one (see "Dropping what a post upgraded").
+    /// one (see "Dropping what a post upgraded"), for an object whose `asserted` signals
+    /// cannot be withdrawn (a process or thread that has exited).
     pub fn notify_unlocked(&self, asserted: u32) {
         self.notify_unlocked_if(asserted, || true);
     }
 
-    /// [`notify_unlocked`](ObserverList::notify_unlocked) that posts only while `still` holds,
-    /// checked under the list's lock (see [`notify`](ObserverList::notify)).
+    /// [`notify_unlocked`](ObserverList::notify_unlocked) that posts `asserted` only while
+    /// `still` holds, checked under the list's lock (see [`notify`](ObserverList::notify)).
     pub fn notify_unlocked_if(&self, asserted: u32, still: impl Fn() -> bool) {
+        if asserted != 0 {
+            self.notify_unlocked_with(|| if still() { asserted } else { 0 });
+        }
+    }
+
+    /// [`notify_unlocked`](ObserverList::notify_unlocked) that posts the signals `current`
+    /// says the object asserts, read under the list's lock (see
+    /// [`notify`](ObserverList::notify)).
+    pub fn notify_unlocked_with(&self, current: impl Fn() -> u32) {
         assert!(
             interrupts::are_enabled(),
             "wait: notify under a spinning lock"
         );
-        self.notify(asserted, still);
+        self.notify(current);
     }
 
     /// [`notify`](ObserverList::notify) from an interrupt handler or the timer tick (asserted:
@@ -889,28 +906,29 @@ impl ObserverList {
             !interrupts::are_enabled(),
             "wait: an interrupt-context notify with interrupts on"
         );
-        self.notify(asserted, still);
+        if asserted != 0 {
+            self.notify(|| if still() { asserted } else { 0 });
+        }
     }
 
-    /// Posts every armed observation that asks for any of `asserted` (the signals the object
-    /// asserts now): marks it posted and links its packet into its port, or frees it if its
-    /// port is gone. Called wherever the object's `wake_all` is, after its own lock is
+    /// Posts every armed observation that asks for any of the signals the object asserts now:
+    /// marks it posted and links its packet into its port (`data[1]` those signals), or frees
+    /// it if its port is gone. Called wherever the object's `wake_all` is, after its own lock is
     /// released and never under another spinning lock: in thread context through
     /// [`notify_unlocked`](ObserverList::notify_unlocked) or a [`Notify`], in interrupt
     /// context through
     /// [`notify_from_interrupt_if`](ObserverList::notify_from_interrupt_if). It never
     /// allocates, blocks or fails, and takes only spinning locks.
     ///
-    /// `still` is checked under the list's lock, each time it is taken, before anything is
-    /// posted: once it fails, nothing more is. It says whether `asserted` is still what the
-    /// object asserts, for an object whose signal can be withdrawn between the change and its
-    /// notify (a timer re-armed meanwhile, see `timer`'s "Firing from the tick"). An observation
-    /// linked after the withdrawal is linked under this lock after the withdrawal, so a notify
-    /// that finds it there finds `still` failing too.
-    fn notify(&self, asserted: u32, still: impl Fn() -> bool) {
-        if asserted == 0 {
-            return;
-        }
+    /// `current` gives the signals the object asserts now. It is called under the list's
+    /// lock, each time that is taken, before anything is posted, so a signal withdrawn between
+    /// the change and its notify (a read that emptied a channel's queue, a timer re-armed,
+    /// see `timer`'s "Firing from the tick") is not posted: an observation linked after the
+    /// withdrawal is linked under this lock after it, so a notify that finds it there finds
+    /// the signal gone too. `current` may take the object's own state lock (a channel's core,
+    /// a timer's state, an exit status), which comes after an observer list (see "Locks"),
+    /// and returns 0 if nothing is to be posted.
+    fn notify(&self, current: impl Fn() -> u32) {
         let now = time::nanos_since_boot();
         loop {
             // Dropped after the list's lock: a port upgraded here may become the last
@@ -920,8 +938,9 @@ impl ObserverList {
             let full = {
                 let mut list = self.lock();
                 let mut n = 0;
-                // Under the list's lock: a withdrawn signal posts nothing (see `still`).
-                let mut at = if still() {
+                // Under the list's lock: a withdrawn signal is not posted (see `current`).
+                let asserted = current();
+                let mut at = if asserted != 0 {
                     list.head.0
                 } else {
                     ptr::null_mut()
@@ -1191,10 +1210,10 @@ pub fn observe(
         drop(unsafe { Box::from_raw(obs) });
         return Err(e);
     }
-    // Link, then check: a change after the link notifies the list and finds it.
-    let asserted = signals_of(object);
-    if asserted & signals != 0 {
-        list.notify_unlocked(asserted);
+    // Link, then check: a change after the link notifies the list and finds it. What is
+    // posted is read again under the list's lock: a signal withdrawn meanwhile is not.
+    if signals_of(object) & signals != 0 {
+        list.notify_unlocked_with(|| signals_of(object));
     }
     Ok(())
 }
@@ -1243,7 +1262,7 @@ pub(super) unsafe fn consume(obs: *mut Observer) {
 #[cfg(feature = "ktest")]
 pub(crate) mod tests {
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
     use sumi_abi::{Error, JobLimits, MSG_MAX_BYTES, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE};
 
@@ -1266,6 +1285,32 @@ pub(crate) mod tests {
     /// they left to the reader that had taken their packets (for race tests).
     pub(super) static WITHDRAWN: AtomicU32 = AtomicU32::new(0);
     pub(super) static SKIPPED: AtomicU32 = AtomicU32::new(0);
+
+    /// The thread whose next [`Notify`] with something to notify pauses before notifying (0:
+    /// none), until [`FIRE_RELEASE`] is set (at most 5 s), with [`FIRE_IN_WINDOW`] set
+    /// meanwhile: it widens the window between a channel change and its deferred notify.
+    pub(crate) static FIRE_HOLD_BY: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static FIRE_IN_WINDOW: AtomicBool = AtomicBool::new(false);
+    pub(crate) static FIRE_RELEASE: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn hold_before_fire() {
+        let me = sched::current_id();
+        if me == 0
+            || FIRE_HOLD_BY
+                .compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return;
+        }
+        FIRE_IN_WINDOW.store(true, Ordering::SeqCst);
+        let start = time::nanos_since_boot();
+        while !FIRE_RELEASE.swap(false, Ordering::SeqCst)
+            && time::nanos_since_boot() - start < 5_000_000_000
+        {
+            sched::sleep(1_000_000);
+        }
+        FIRE_IN_WINDOW.store(false, Ordering::SeqCst);
+    }
 
     pub(crate) fn withdrawn() -> u32 {
         WITHDRAWN.load(Ordering::SeqCst)
@@ -1332,9 +1377,10 @@ pub(crate) mod tests {
             .expect("room for a handle")
     }
 
-    /// Writes `bytes` on `end`, charged to `job`.
+    /// Writes `bytes` on `end` (charged to the job that created its channel), from a table of
+    /// `job`.
     pub(crate) fn write(job: &Arc<Job>, end: &End, bytes: &[u8]) {
-        let mut m = Message::new(job, Identity::ROOT.stamp(1), bytes.len(), 0).expect("room");
+        let mut m = Message::new(end, Identity::ROOT.stamp(1), bytes.len(), 0).expect("room");
         m.bytes_mut().copy_from_slice(bytes);
         let mut t = HandleTable::new(job);
         end.write(m, &mut t, &[]).expect("the write");

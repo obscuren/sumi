@@ -15,17 +15,20 @@ use sumi_abi::{
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
     SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE,
     SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_PORT_CREATE, SYS_PORT_QUEUE,
-    SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SET_FS_BASE,
-    SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
-    SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE,
-    SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE,
-    SYS_YIELD, rights,
+    SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE,
+    SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
+    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
+    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD, rights,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
 use self::handle::{handle_close, handle_duplicate, wait_one};
 use self::job::{job_create, job_kill, job_list, job_open_process};
-use self::memory::{vmo_create, vmo_map, vmo_read, vmo_unmap, vmo_write};
+use self::memory::{
+    quota_create, quota_used, vmo_create, vmo_create_charged, vmo_map, vmo_read, vmo_unmap,
+    vmo_write,
+};
 use self::port::{
     port_create, port_queue, port_wait, timer_cancel, timer_create, timer_set, wait_async,
 };
@@ -87,6 +90,9 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_TIMER_CREATE => timer_create(),
         SYS_TIMER_SET => timer_set(args[0], args[1]),
         SYS_TIMER_CANCEL => timer_cancel(args[0]),
+        SYS_QUOTA_CREATE => quota_create(args[0]),
+        SYS_QUOTA_USED => quota_used(args[0]),
+        SYS_VMO_CREATE_CHARGED => vmo_create_charged(args[0], args[1]),
         SYS_THREAD_CREATE => thread_create(args[0], args[1], args[2]),
         SYS_THREAD_EXIT => sched::exit(args[0] as i64),
         SYS_THREAD_SELF => thread_self(),
@@ -100,8 +106,9 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
     };
     match result {
         // Results are small (at most DEBUG_WRITE_MAX, a 32-bit handle or signal set, a user
-        // address below USER_TOP, a pid, a count of processes or of threads woken, nanoseconds
-        // since boot (below 2^63 for 292 years), or 0), so they stay non-negative.
+        // address below USER_TOP, a pid, a count of processes, of threads woken or of pages a
+        // quota's objects hold (frames that exist), nanoseconds since boot (below 2^63 for 292
+        // years), or 0), so they stay non-negative.
         Ok(value) => value as i64,
         Err(e) => e as i64,
     }
@@ -228,8 +235,8 @@ mod tests {
             assert_eq!(dispatch(nr, [1, 0, 0, 0, 0, 0]), Error::BadSyscall as i64);
         }
         // A kernel thread has no process, so no handles: every handle is bad, and
-        // `port_create`, `timer_create`, `thread_create` and `thread_self` have no table to put
-        // one in.
+        // `port_create`, `timer_create`, `quota_create`, `thread_create` and `thread_self` have
+        // no table to put one in.
         // (The argument checks behind a valid handle are covered by the user-mode tests.)
         for nr in [
             SYS_DEBUG_WRITE,
@@ -245,6 +252,9 @@ mod tests {
             SYS_TIMER_CREATE,
             SYS_TIMER_SET,
             SYS_TIMER_CANCEL,
+            SYS_QUOTA_CREATE,
+            SYS_QUOTA_USED,
+            SYS_VMO_CREATE_CHARGED,
             SYS_VMO_CREATE,
             SYS_VMO_WRITE,
             SYS_VMO_READ,

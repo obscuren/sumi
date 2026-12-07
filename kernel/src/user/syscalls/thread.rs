@@ -203,10 +203,10 @@ mod tests {
         thread.exit_signal().status()
     }
 
-    /// Writes `bytes` to `end`, charged to the root job.
+    /// Writes `bytes` to `end` (charged to the job that created its channel).
     fn send(end: &End, bytes: &[u8]) {
         let job = Job::root();
-        let mut m = Message::new(&job, Identity::ROOT.stamp(1), bytes.len(), 0).expect("room");
+        let mut m = Message::new(end, Identity::ROOT.stamp(1), bytes.len(), 0).expect("room");
         m.bytes_mut().copy_from_slice(bytes);
         end.write(m, &mut HandleTable::new(&job), &[])
             .expect("the peer is open");

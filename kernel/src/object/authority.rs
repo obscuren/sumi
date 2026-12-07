@@ -148,7 +148,7 @@ mod tests {
         let (sibling_pid, sibling) = idle(&job);
         let (outside_pid, outside) = idle(&other);
         let (ours, theirs) = channel::create(&Job::root()).expect("room for a channel");
-        let mut pids = Message::new(&Job::root(), Identity::ROOT.stamp(0), 16, 0).unwrap();
+        let mut pids = Message::new(&ours, Identity::ROOT.stamp(0), 16, 0).unwrap();
         pids.bytes_mut()[..8].copy_from_slice(&sibling_pid.to_ne_bytes());
         pids.bytes_mut()[8..].copy_from_slice(&outside_pid.to_ne_bytes());
         ours.write(pids, &mut HandleTable::new(&Job::root()), &[])

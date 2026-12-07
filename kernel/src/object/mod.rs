@@ -7,6 +7,7 @@ pub mod handle;
 pub mod job;
 pub mod memory;
 pub mod port;
+pub mod quota;
 pub mod timer;
 pub mod wait;
 
@@ -30,6 +31,8 @@ pub enum Object {
     Timer(Arc<timer::Timer>),
     /// A memory object.
     Memory(Arc<memory::MemoryObject>),
+    /// A quota: `WRITE` lets the holder create memory objects charged to the job that made it.
+    Quota(Arc<quota::Quota>),
     /// A job; `SPAWN` lets the holder start processes in it.
     Job(Arc<job::Job>),
     /// A process; it asserts `SIG_EXITED` once it has ended.

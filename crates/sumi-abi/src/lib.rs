@@ -50,9 +50,10 @@ pub const SYS_CHANNEL_CREATE: u64 = 6;
 /// that would end up queued inside itself: the receiving end, or an end it is queued in,
 /// however deep, up to 64 levels; deeper chains are refused too); `PeerClosed` if the other
 /// end is closed; `ShouldWait` if [`CHANNEL_QUEUE_MAX`] messages are already queued for it;
-/// `NoMemory` if the caller's job has no room for the message. A message is charged to the
-/// sender's job until it is read or freed, and is still delivered if the sender closes `h`
-/// (or exits) first.
+/// `NoMemory` if the job that created the channel has no room for the message, or has been
+/// killed. A message (its bytes and handle slots) is charged to the job that created the
+/// channel, whichever end writes it, until it is read or the channel is destroyed; it is still
+/// delivered if the sender closes `h` (or exits) first.
 pub const SYS_CHANNEL_WRITE: u64 = 7;
 /// `channel_read(h, buf, buf_len, handles_out: *mut u32, handles_cap, info_out: *mut MsgInfo)`:
 /// takes the oldest message queued for the channel end `h`, which needs [`rights::READ`]:
@@ -405,6 +406,30 @@ pub const SYS_TIMER_SET: u64 = 43;
 ///
 /// Errors: for `timer` `BadHandle`, `WrongType` or `AccessDenied`.
 pub const SYS_TIMER_CANCEL: u64 = 44;
+/// `quota_create(max_pages)`: creates a quota bound to the caller's own job: the right to
+/// charge up to `max_pages` pages of memory objects to that job ([`SYS_VMO_CREATE_CHARGED`]).
+/// Returns its handle, with [`QUOTA_RIGHTS`]. A client hands it to a service (keeping, if it
+/// likes, a [`rights::READ`]-only duplicate to watch [`SYS_QUOTA_USED`]), so that what the
+/// service keeps for it is paid by the client's job. Any `max_pages` is valid, 0 included (a
+/// quota that can charge nothing). Only the quota's own record is charged to the job now.
+/// `NoMemory` if the caller's job or handle table has no room.
+pub const SYS_QUOTA_CREATE: u64 = 56;
+/// `quota_used(quota)`: returns how many pages of the quota, which needs [`rights::READ`],
+/// live memory objects made from it hold now. Errors: for `quota` `BadHandle`, `WrongType` or
+/// `AccessDenied`.
+pub const SYS_QUOTA_USED: u64 = 57;
+/// `vmo_create_charged(quota, size)`: creates a memory object exactly as [`SYS_VMO_CREATE`]
+/// does, except that its pages and its record are charged to the quota's job, not the
+/// caller's, and its pages count against the quota until the object is destroyed (when its
+/// last handle is closed and its last mapping is gone, also after the quota itself is gone).
+/// `quota` needs [`rights::WRITE`]. Returns the object's handle, in the caller's table, with
+/// the rights [`SYS_VMO_CREATE`] gives.
+///
+/// Errors: for `quota` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if `size` is 0 or
+/// rounding it up overflows, or if the quota's job has been killed; `NoMemory` if the quota's
+/// remaining pages, the quota's job's limits or the machine are short, or the caller's handle
+/// table has no room.
+pub const SYS_VMO_CREATE_CHARGED: u64 = 58;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -451,6 +476,8 @@ pub const PORT_RIGHTS: u32 =
     rights::READ | rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
 /// The rights of a timer handle `timer_create` returns.
 pub const TIMER_RIGHTS: u32 = rights::WAIT | rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a quota handle `quota_create` returns.
+pub const QUOTA_RIGHTS: u32 = rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
 
 /// The lowest thread priority.
 pub const PRIORITY_MIN: u64 = 0;
@@ -1001,6 +1028,14 @@ mod tests {
         assert_eq!(
             (SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_TIMER_CANCEL),
             (42, 43, 44)
+        );
+        assert_eq!(
+            (SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_VMO_CREATE_CHARGED),
+            (56, 57, 58)
+        );
+        assert_eq!(
+            QUOTA_RIGHTS,
+            rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER
         );
         assert_eq!(SIG_SIGNALED, 16);
         assert_eq!(
