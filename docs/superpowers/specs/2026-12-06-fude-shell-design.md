@@ -1,6 +1,6 @@
 # Fude, Sumi's shell: early design
 
-Status: early design from a talk with the owner (2026-12-06). What it should be is settled; **how it is built is open** until the console design talk before phase 7 (§6).
+Status: early design from a talk with the owner (2026-12-06). What it should be is settled. How it is built was decided by the owner on 2026-12-07: option B, on brush (§6).
 Related documents:
 - OS design `2026-12-06-os-design.md` §5.4, §5.9 and §7 (phase 7: first shell).
 - Desktop design `2026-12-06-desktop-design.md` §7 (consoles, prompt look in mockup 05) and §8.13 (the Files shell pane and the host channel).
@@ -45,7 +45,11 @@ On Sumi a program reaches only the handles it is given at spawn, and Fude is wha
 ## 5. Related idea for the console talk
 Not Fude's, but started from it: a program started from a text console can **borrow that console's whole screen** (a pixel memory object plus a raw key channel from the display manager), DOS-style, with Ctrl+Alt+Fn still switching and the screen returned to the console when the program exits or crashes; optionally a scaled low resolution (e.g. 320×200) and a 256-colour palette mode. Proposed for the console design talk before phase 7; the owner liked it.
 
-## 6. How to build it [open: decide in the console talk before phase 7]
+## 6. How to build it [decided: option B, owner, 2026-12-07]
+
+**Decided: B.** Fude is built on brush (https://github.com/reubeno/brush, MIT), starting with brush's own line editor and adding `reedline` later. Why: brush keeps all OS code in one platform layer (`brush-core/src/sys.rs`), spawns external commands through a pluggable `ProcessLauncher`, and needs only a small tokio subset (`rt`, `sync`, `macros`, `io-util`, no mio) off unix. Host-side start: `docs/superpowers/plans/fude-host-notes.md`.
+
+The options as they were weighed:
 
 | | Approach | Trade-off |
 |---|---|---|
@@ -56,6 +60,5 @@ Not Fude's, but started from it: a program started from a text console can **bor
 The choice depends on the partial `std` decision (also due before phase 7), so both are taken together.
 
 ## 7. Open
-- The build approach (§6).
 - Which tools exist on day one to pipe through (`grep`, `sort`, `sed`, `awk`, …): written for Sumi, or ported once `std` allows (for example uutils). Part of the phase 7 talk.
 - How the interrupt message and job suspension are delivered (pseudo-terminal and process service, phases 6–7).
