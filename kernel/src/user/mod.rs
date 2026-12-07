@@ -708,6 +708,21 @@ mod tests {
         "   syscall",
         "   ud2",
         "sumi_user_chan_read_end:",
+        // Reads the bytes of the process Handle(2) at the address in FLAG's first 8 bytes, as
+        // many as its next 8 say (at most a page), into its own stack page. Exits with the
+        // result of `process_read_memory`.
+        "sumi_user_read_memory:",
+        "   mov eax, {read_memory}",
+        "   mov edi, 2",
+        "   mov rsi, [{flag}]",
+        "   mov edx, {stack}",
+        "   mov r10, [{flag} + 8]",
+        "   syscall",
+        "   mov rdi, rax",
+        "   mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_read_memory_end:",
         ".popsection",
         flag = const FLAG,
         stack = const STACK_TOP - 0x1000,
@@ -716,6 +731,7 @@ mod tests {
         write = const SYS_DEBUG_WRITE,
         chan_write = const sumi_abi::SYS_CHANNEL_WRITE,
         chan_read = const sumi_abi::SYS_CHANNEL_READ,
+        read_memory = const sumi_abi::SYS_PROCESS_READ_MEMORY,
         vmo_create = const sumi_abi::SYS_VMO_CREATE,
         vmo_map = const sumi_abi::SYS_VMO_MAP,
         vmo_unmap = const sumi_abi::SYS_VMO_UNMAP,
@@ -794,6 +810,8 @@ mod tests {
         static sumi_user_preserve_end: u8;
         static sumi_user_chan_read: u8;
         static sumi_user_chan_read_end: u8;
+        static sumi_user_read_memory: u8;
+        static sumi_user_read_memory_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -1197,6 +1215,212 @@ mod tests {
         assert_eq!(sched::join(id), Exited(0), "the channel_read result");
         assert_eq!(watch.signals(), None, "the reader exited, closing the end");
         drop(peer);
+    });
+
+    ktest!(space_lock_holder_does_not_stall_reaper, {
+        // Ruling S21: a thread holding another process's address-space lock runs at the
+        // kernel's level meanwhile. R, a user thread at 16, reads C's memory and is parked
+        // inside the read, holding C's lock (the hook of `process_read_memory`). Spinners at
+        // 31 then take every core, and C is killed: the reaper (at 32) waits in C's release for
+        // C's lock. Only if R runs at 32 while it holds the lock does it ever let go while the
+        // spinners spin; then C ends and its job is empty again, all before they stop.
+        use crate::user::syscalls::process::{
+            READ_MEMORY_HOLD_NS, READ_MEMORY_HOLDING, READ_MEMORY_RELEASE,
+        };
+        let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+            let start = time::nanos_since_boot();
+            while !done() {
+                assert!(
+                    time::nanos_since_boot().saturating_sub(start) < 10_000_000_000,
+                    "timed out waiting until {what}"
+                );
+                sched::sleep(NAP_NS);
+            }
+        };
+        let c_job = child_job();
+        let (_, c) = process::spawn(
+            &c_job,
+            TEST_SPIN_ELF,
+            "spin",
+            Identity::ROOT,
+            alloc::vec![],
+            b"",
+        )
+        .expect("spin loads");
+        READ_MEMORY_HOLDING.store(false, Ordering::SeqCst);
+        READ_MEMORY_RELEASE.store(false, Ordering::SeqCst);
+        READ_MEMORY_HOLD_NS.store(30_000_000_000, Ordering::SeqCst);
+        let r_job = child_job();
+        let (r, r_thread) = start_reader(&r_job, &c, loader::USER_STACK_TOP - 16, 16);
+        wait_until("R holds C's lock", &|| {
+            READ_MEMORY_HOLDING.load(Ordering::SeqCst)
+        });
+        let spin_job = child_job();
+        let cores = crate::arch::x86_64::smp::cores();
+        let spinners: Vec<Arc<Process>> = (0..cores)
+            .map(|_| {
+                let (_, s) = process::spawn(
+                    &spin_job,
+                    TEST_SPIN_ELF,
+                    "spin",
+                    Identity::ROOT,
+                    alloc::vec![],
+                    b"",
+                )
+                .expect("spin loads");
+                let t = sched::lookup(s.thread_id()).expect("the spinner runs");
+                crate::user::syscalls::thread::set_priority(&t, 31).expect("within the ceiling");
+                s
+            })
+            .collect();
+        let every_core = (1u64 << cores) - 1;
+        wait_until("the spinners are on every core", &|| {
+            spinners
+                .iter()
+                .filter_map(|s| sched::last_cpu(s.thread_id()))
+                .fold(0, |m, c| m | 1 << c)
+                == every_core
+        });
+        c.kill();
+        let killed_at = time::nanos_since_boot();
+        READ_MEMORY_RELEASE.store(true, Ordering::SeqCst);
+        let me = crate::object::wait::Waitable::Process(c.clone());
+        let ended = crate::object::wait::wait_one(
+            &me,
+            sumi_abi::SIG_EXITED,
+            crate::object::wait::deadline_after(3_000_000_000),
+        );
+        drop(me);
+        let took = time::nanos_since_boot() - killed_at;
+        let usage = c_job.usage();
+        let pids = c_job.pids();
+        let running = spinners.iter().filter(|s| s.status().is_none()).count();
+        // Tidy up before the checks, so that a failure leaves nothing spinning.
+        for s in &spinners {
+            s.kill();
+        }
+        READ_MEMORY_HOLD_NS.store(0, Ordering::SeqCst);
+        crate::klog::kinfo!(tag: "user", "space_lock_holder: C torn down {took} ns after the kill, {running} spinners still running");
+        assert_eq!(
+            ended.map(|s| s & sumi_abi::SIG_EXITED),
+            Ok(sumi_abi::SIG_EXITED),
+            "C was not torn down within 3 s while the spinners ran"
+        );
+        assert_eq!(
+            running,
+            spinners.len(),
+            "a spinner stopped before C was torn down"
+        );
+        assert_eq!(
+            c.status(),
+            Some(Killed {
+                vector: sumi_abi::KILL_BY_MANAGE
+            })
+        );
+        assert!(pids.is_empty(), "C is still listed: {pids:?}");
+        // Everything is released but the process object, which R's handle and `c` hold.
+        assert_eq!(
+            usage,
+            sumi_abi::JobLimits {
+                kernel_bytes: process::PROCESS_ARC_BYTES
+                    + "spin".len() as u64
+                    + crate::object::wait::EXIT_SIGNAL_BYTES,
+                ..sumi_abi::JobLimits::default()
+            }
+        );
+        for s in &spinners {
+            wait_until("a spinner ends", &|| s.status().is_some());
+        }
+        // R gets the CPU back once the spinners are gone; C had ended, but R's one page was
+        // read before that.
+        assert_eq!(sched::join_within(r_thread, 10_000_000_000), Exited(0));
+        drop((spinners, r, c));
+        assert_eq!(spin_job.usage(), sumi_abi::JobLimits::default());
+        assert_eq!(r_job.usage(), sumi_abi::JobLimits::default());
+        assert_eq!(c_job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    /// Starts R in `job`: a process with a handle to `target` (with `INSPECT`) as Handle(2)
+    /// that reads `len` bytes of it at `addr` (`sumi_user_read_memory`). Returns R and its
+    /// (joinable) thread.
+    fn start_reader(
+        job: &Arc<Job>,
+        target: &Arc<Process>,
+        addr: u64,
+        len: u64,
+    ) -> (Arc<Process>, sched::ThreadId) {
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_read_memory,
+            &raw const sumi_user_read_memory_end,
+        );
+        let mut data = [0u8; 16];
+        data[..8].copy_from_slice(&addr.to_le_bytes());
+        data[8..].copy_from_slice(&len.to_le_bytes());
+        let [log] = debug_log_initial();
+        let initial = [log, (Object::Process(target.clone()), rights::INSPECT)];
+        let (r, _) = code_process(job, code, &data, Identity::ROOT, initial);
+        let thread = process::start_thread(&r, CODE, STACK_TOP).expect("a thread");
+        (r, thread)
+    }
+
+    ktest!(killed_reader_stops_at_page_boundary, {
+        // Minor 2 of the final review: a thread killed inside a long copy stops at the next
+        // chunk boundary instead of finishing it at the kernel's level. R reads 32 bytes of C
+        // across a page boundary (two pages, 16 bytes each) and is parked inside the first
+        // page; R is killed, then let go: it finishes that page and stops before the second.
+        use crate::user::syscalls::process::{
+            READ_MEMORY_HOLD_NS, READ_MEMORY_HOLDING, READ_MEMORY_PAGES, READ_MEMORY_RELEASE,
+        };
+        let job = child_job();
+        let (_, c) = process::spawn(
+            &job,
+            TEST_SPIN_ELF,
+            "spin",
+            Identity::ROOT,
+            alloc::vec![],
+            b"",
+        )
+        .expect("spin loads");
+        READ_MEMORY_HOLDING.store(false, Ordering::SeqCst);
+        READ_MEMORY_RELEASE.store(false, Ordering::SeqCst);
+        READ_MEMORY_HOLD_NS.store(10_000_000_000, Ordering::SeqCst);
+        let pages = READ_MEMORY_PAGES.load(Ordering::SeqCst);
+        let (r, r_thread) = start_reader(&job, &c, loader::USER_STACK_TOP - 4096 - 16, 32);
+        let start = time::nanos_since_boot();
+        while !READ_MEMORY_HOLDING.load(Ordering::SeqCst) {
+            assert!(
+                time::nanos_since_boot().saturating_sub(start) < 10_000_000_000,
+                "R never held C's lock"
+            );
+            sched::sleep(NAP_NS);
+        }
+        r.kill();
+        READ_MEMORY_RELEASE.store(true, Ordering::SeqCst);
+        let status = sched::join_within(r_thread, 10_000_000_000);
+        let copied = READ_MEMORY_PAGES.load(Ordering::SeqCst) - pages;
+        READ_MEMORY_HOLD_NS.store(0, Ordering::SeqCst);
+        c.kill();
+        assert_eq!(
+            status,
+            Killed {
+                vector: sumi_abi::KILL_BY_MANAGE
+            }
+        );
+        assert_eq!(
+            copied, 1,
+            "R copied {copied} pages after it was killed in the first"
+        );
+        drop(r);
+        let me = crate::object::wait::Waitable::Process(c.clone());
+        crate::object::wait::wait_one(
+            &me,
+            sumi_abi::SIG_EXITED,
+            crate::object::wait::deadline_after(5_000_000_000),
+        )
+        .expect("C ends");
+        drop((me, c));
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 
     fn child_job() -> Arc<Job> {

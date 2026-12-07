@@ -4,6 +4,8 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+#[cfg(feature = "ktest")]
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sumi_abi::{
     DEBUG_PROCESS_RIGHTS, Error, Handle, PROCESS_RIGHTS, ProcessStatus, SPAWN_MAX_HANDLES,
@@ -249,7 +251,9 @@ const READ_CHUNK: u64 = 4096;
 /// each page is checked mapped readable (`Fault`) and copied into a kernel buffer under the
 /// target's address-space lock, which is released before the buffer goes to the caller. So the
 /// target's lock is held for one page at a time, and no thread ever holds two address-space
-/// locks (`copy_to_user` takes none).
+/// locks (`copy_to_user` takes none). While it holds the target's lock the caller runs at the
+/// kernel's level (`Process::with_space`, ruling S21). A caller killed meanwhile stops before
+/// the next page.
 pub(super) fn process_read_memory(h: u64, addr: u64, buf: u64, len: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let caller = sched::current_process().ok_or(Error::BadHandle)?;
@@ -260,16 +264,57 @@ pub(super) fn process_read_memory(h: u64, addr: u64, buf: u64, len: u64) -> Resu
     let mut chunk = [0u8; READ_CHUNK as usize];
     let mut done = 0;
     while done < len {
+        // A killed thread stops at the next page: it ends at its return (`exit_if_killed`).
+        if sched::killed() {
+            return Err(wait::KILLED);
+        }
         let at = addr + done;
         let n = (len - done).min(READ_CHUNK - at % READ_CHUNK);
         let piece = &mut chunk[..n as usize];
         target
-            .with_space(|space| read_translated(space, at, piece))
+            .with_space(|space| {
+                #[cfg(feature = "ktest")]
+                hold_for_test();
+                read_translated(space, at, piece)
+            })
             .ok_or(Error::Invalid)??;
         copy_to_user(buf + done, piece)?;
+        #[cfg(feature = "ktest")]
+        READ_MEMORY_PAGES.fetch_add(1, Ordering::SeqCst);
         done += n;
     }
     Ok(0)
+}
+
+/// Test hook (ktest builds): when nonzero, the next page `process_read_memory` copies holds
+/// the target's address-space lock for at most this long, napping 1 ms at a time, or until
+/// [`READ_MEMORY_RELEASE`] is set. [`READ_MEMORY_HOLDING`] is set once it holds.
+#[cfg(feature = "ktest")]
+pub static READ_MEMORY_HOLD_NS: AtomicU64 = AtomicU64::new(0);
+/// Pages `process_read_memory` has copied to its callers (ktest builds).
+#[cfg(feature = "ktest")]
+pub static READ_MEMORY_PAGES: AtomicU64 = AtomicU64::new(0);
+/// Set by the hold of [`READ_MEMORY_HOLD_NS`] once it holds the lock (ktest builds).
+#[cfg(feature = "ktest")]
+pub static READ_MEMORY_HOLDING: AtomicBool = AtomicBool::new(false);
+/// Ends the hold of [`READ_MEMORY_HOLD_NS`] early (ktest builds).
+#[cfg(feature = "ktest")]
+pub static READ_MEMORY_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// The hold of [`READ_MEMORY_HOLD_NS`], once (ktest builds).
+#[cfg(feature = "ktest")]
+fn hold_for_test() {
+    let ns = READ_MEMORY_HOLD_NS.swap(0, Ordering::SeqCst);
+    if ns == 0 {
+        return;
+    }
+    READ_MEMORY_HOLDING.store(true, Ordering::SeqCst);
+    let start = crate::time::nanos_since_boot();
+    while !READ_MEMORY_RELEASE.load(Ordering::SeqCst)
+        && crate::time::nanos_since_boot().saturating_sub(start) < ns
+    {
+        sched::sleep(1_000_000);
+    }
 }
 
 /// `debug_open_process(debug_authority, pid)`: returns a handle with [`DEBUG_PROCESS_RIGHTS`]

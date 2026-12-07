@@ -11,6 +11,7 @@ use crate::mm::vmm::{Access, MapError};
 use crate::object::Object;
 use crate::object::handle::HandleTable;
 use crate::object::memory::{MemoryObject, VMO_RIGHTS};
+use crate::object::wait;
 use crate::sched;
 use crate::user::usercopy::{
     check_user_readable, check_user_writable, copy_from_user, copy_to_user,
@@ -31,6 +32,17 @@ fn memory_object(
 /// Bytes copied between user memory and a memory object per step, through a buffer on the
 /// kernel stack.
 const VMO_COPY_CHUNK: usize = 4096;
+
+/// Stops a copy of [`vmo_write`] or [`vmo_read`] at a chunk boundary if the calling thread has
+/// been killed (it ends at its return, `exit_if_killed`): a killed thread runs at the kernel's
+/// level, and must not finish a copy of a size the user chose at it. Every chunk before is
+/// whole, as when the copy stops with `Fault`.
+fn stop_if_killed() -> Result<(), Error> {
+    if sched::killed() {
+        return Err(wait::KILLED);
+    }
+    Ok(())
+}
 
 /// `vmo_create(size)`: creates a memory object of `size` bytes (rounded up to whole pages),
 /// charged to the caller's job, and returns its handle (with [`VMO_RIGHTS`]).
@@ -53,7 +65,8 @@ pub(super) fn vmo_create(size: u64) -> Result<u64, Error> {
 /// Order of checks: `h` (`BadHandle`, `WrongType`, `AccessDenied` without `WRITE`); the range
 /// in the object (`Invalid`); the user range (`Fault`). Nothing is written unless all pass. If
 /// another thread unmaps the user range meanwhile, the copy stops there with `Fault`, and the
-/// object keeps what was written before it.
+/// object keeps what was written before it; if the caller is killed meanwhile, the copy stops
+/// at the next chunk, and the object keeps the chunks written before.
 pub(super) fn vmo_write(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
@@ -63,6 +76,7 @@ pub(super) fn vmo_write(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, 
     let mut buf = [0u8; VMO_COPY_CHUNK];
     let mut done = 0;
     while done < len {
+        stop_if_killed()?;
         let n = (len - done).min(VMO_COPY_CHUNK as u64);
         let chunk = &mut buf[..n as usize];
         copy_from_user(chunk, ptr + done)?;
@@ -84,6 +98,7 @@ pub(super) fn vmo_read(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, E
     let mut buf = [0u8; VMO_COPY_CHUNK];
     let mut done = 0;
     while done < len {
+        stop_if_killed()?;
         let n = (len - done).min(VMO_COPY_CHUNK as u64);
         let chunk = &mut buf[..n as usize];
         vmo.read(offset + done, chunk)?;

@@ -4,7 +4,7 @@ mod channel;
 mod handle;
 mod job;
 mod memory;
-mod process;
+pub(crate) mod process;
 pub(crate) mod thread;
 
 use core::fmt;

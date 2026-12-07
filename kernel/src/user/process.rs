@@ -305,10 +305,16 @@ impl Process {
 
     /// The address space, locked. Only for the process's own running threads (in their system
     /// calls), whose process has not ended: the space goes only once its last thread is
-    /// reaped.
+    /// reaped. Asserted: a user thread of another process uses [`Process::with_space`], which
+    /// raises it to the kernel's level while it holds the lock (kernel threads, at that level
+    /// already, may use either).
     /// Never with interrupts off (see the `space` field): asserted.
     pub fn space(&self) -> Space<'_> {
         assert_interrupts_on();
+        assert!(
+            sched::current_process_is_none_or(self),
+            "process: another process's address space taken without its ceiling"
+        );
         Space(self.space.lock())
     }
 
@@ -316,9 +322,24 @@ impl Process {
     /// has ended and its address space is gone. For another process reading this one's memory
     /// (see the `space` field); the process's own system calls use [`Process::space`]. Never
     /// with interrupts off (see the `space` field): asserted.
+    ///
+    /// The calling thread runs at the kernel's level from before it takes the lock until after
+    /// it lets go (`sched::raise_ceiling`, ruling S21): the reaper takes this lock to release
+    /// the process once it has ended, and a holder at a user level could be kept off every core
+    /// by threads of higher user levels, and the reaper with it, for good. Raising here rather
+    /// than at the call sites covers every user of another process's address space, since
+    /// [`Process::space`] serves only the process's own threads (and kernel threads), which
+    /// never hold it when the reaper needs it: it releases a process only once all its threads
+    /// are reaped. `f` should be short (one page, for `process_read_memory`): it runs at the
+    /// kernel's level.
     pub fn with_space<R>(&self, f: impl FnOnce(&AddressSpace) -> R) -> Option<R> {
         assert_interrupts_on();
-        self.space.lock().as_ref().map(f)
+        let ceiling = sched::raise_ceiling();
+        let result = self.space.lock().as_ref().map(f);
+        // After the lock is released (with the statement above): going back to its level
+        // takes this thread's own lock and a run queue's.
+        drop(ceiling);
+        result
     }
 
     /// Closes `h` in the process's table (`handle_close`); `BadHandle` if it names nothing.

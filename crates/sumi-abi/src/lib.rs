@@ -141,11 +141,14 @@ pub const SYS_VMO_CREATE: u64 = 14;
 /// `WrongType` or `AccessDenied`; `Invalid` if `offset + len` passes the object's size;
 /// `Fault` if the bytes are not readable user memory. That is checked before anything is
 /// written, but if another thread unmaps them during the call, the copy stops there with
-/// `Fault` and the object keeps what was written before it.
+/// `Fault` and the object keeps what was written before it. Likewise if the caller's process is
+/// killed (or ends) during the call: the copy stops after a whole 4 KiB step, and the object
+/// keeps the steps written before (whoever else maps it sees them).
 pub const SYS_VMO_WRITE: u64 = 15;
 /// `vmo_read(h, offset, ptr, len)`: copies `len` bytes of the memory object `h` from `offset`
 /// to `ptr`; `h` needs [`rights::READ`]. Returns 0. Errors as for [`SYS_VMO_WRITE`], with
-/// `Fault` if the destination is not writable user memory.
+/// `Fault` if the destination is not writable user memory; a copy stopped by an unmap or a
+/// kill leaves the steps before it written to `ptr`.
 pub const SYS_VMO_READ: u64 = 16;
 /// `vmo_map(h, addr, flags)`: maps the whole memory object `h` at `addr` in the caller's
 /// address space, readable, plus writable for [`MAP_WRITE`] or executable for [`MAP_EXEC`].
@@ -256,7 +259,9 @@ pub const SYS_JOB_OPEN_PROCESS: u64 = 25;
 /// `Invalid` if the process has ended (its memory is gone); `Fault` if a page of the range is
 /// not mapped readable user memory of the process. The range is read page by page, each page
 /// checked as it is read, so a `Fault` for a page (or `Invalid` if the process ends during
-/// the call) comes after the pages before it have been written to `buf`.
+/// the call) comes after the pages before it have been written to `buf`. If the caller's own
+/// process is killed (or ends) during the call, the copy stops at a page boundary, and the
+/// call never returns.
 pub const SYS_PROCESS_READ_MEMORY: u64 = 26;
 /// `debug_open_process(debug_authority, pid)`: returns a handle to the live process `pid`,
 /// wherever it is, with [`DEBUG_PROCESS_RIGHTS`] ([`rights::INSPECT`] included).

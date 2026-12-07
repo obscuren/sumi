@@ -66,6 +66,10 @@ pub struct SchedState {
     /// The core it last ran on. While it is Ready and queued, the core whose run queue holds it.
     pub last_cpu: u32,
     pub wait: WaitState,
+    /// While it is raised to `KERNEL_PRIORITY` for holding another process's address-space
+    /// lock (`sched::raise_ceiling`): the level it goes back to then. A `set_priority`
+    /// meanwhile changes this instead of `priority`.
+    pub ceiling: Option<u8>,
     /// Its process was killed: it ends at its next kernel entry or exit, and no wait blocks it.
     pub kill: bool,
     /// Reaped by the reaper thread once it has exited, never joined.
@@ -248,6 +252,7 @@ impl Thread {
                 detached: false,
                 joiner: None,
                 exiting: None,
+                ceiling: None,
                 own: None,
             }),
             on_cpu: AtomicBool::new(false),

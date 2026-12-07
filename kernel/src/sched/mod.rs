@@ -48,8 +48,10 @@
 //! ([`set_priority`]). Every kernel thread (the reaper, `kmain`, kernel threads that tests
 //! start) runs at [`KERNEL_PRIORITY`] (32), above every user level, so no user thread can
 //! starve the kernel's own threads; and so does a killed user thread until it has ended
-//! ([`kill`]), so no user thread can keep a process from being torn down either. The idle
-//! thread runs below every level.
+//! ([`kill`]), so no user thread can keep a process from being torn down either. A user thread
+//! holding another process's address-space lock, which the reaper may need, runs at
+//! [`KERNEL_PRIORITY`] meanwhile ([`raise_ceiling`], ruling S21), so no user level can keep it
+//! from letting go either. The idle thread runs below every level.
 //!
 //! The highest ready level always runs. A thread runs until it blocks, yields, exits, a thread
 //! of a higher level becomes ready (the next timer tick switches to it), or it has used its
@@ -199,6 +201,7 @@ mod timer;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
@@ -587,6 +590,12 @@ pub fn current_id() -> ThreadId {
 /// The process of the running thread (`None` for a kernel thread). Takes no global lock.
 pub fn current_process() -> Option<Arc<Process>> {
     me().process.clone()
+}
+
+/// Whether the running thread is a kernel thread or a thread of `p`. Takes no lock and
+/// touches no reference count.
+pub fn current_process_is_none_or(p: &Process) -> bool {
+    me().process.as_deref().is_none_or(|q| ptr::eq(q, p))
 }
 
 /// The address space of the running thread's process (`None` for a kernel thread). Takes no
@@ -1232,7 +1241,9 @@ pub fn killed() -> bool {
 /// told if it now outranks what that core runs. A running thread's core publishes the new
 /// level, and is told if a thread queued there now outranks it. If the calling thread lowered
 /// itself below the highest ready level here, it gives up the CPU. A killed thread keeps
-/// [`KERNEL_PRIORITY`] until it ends (see [`kill`]): its level is not changed.
+/// [`KERNEL_PRIORITY`] until it ends (see [`kill`]): its level is not changed; nor is an
+/// exiting or exited thread's. A thread raised by [`raise_ceiling`] keeps
+/// [`KERNEL_PRIORITY`] until it lets go of the lock, and then takes the level set last.
 pub fn set_priority(t: &Arc<Thread>, priority: u8) {
     assert!(
         priority <= KERNEL_PRIORITY,
@@ -1242,7 +1253,14 @@ pub fn set_priority(t: &Arc<Thread>, priority: u8) {
     let _irq = IrqOff::new();
     {
         let mut s = t.sched.lock();
-        if s.kill {
+        // An exiting thread is still `Running` until `finish_switch` makes it `Exited`: its
+        // core must not publish a level for it.
+        if s.kill || s.exiting.is_some() || matches!(s.state, ThreadState::Exited(_)) {
+            return;
+        }
+        if let Some(back_to) = &mut s.ceiling {
+            // Raised for an address-space lock: it takes this level once it lets go.
+            *back_to = priority;
             return;
         }
         relevel(t, &mut s, priority, percpu::current());
@@ -1282,6 +1300,87 @@ fn relevel(t: &Thread, s: &mut SchedState, priority: u8, here: &PerCpu) {
     };
     if let (true, Some(cpu)) = (kick, cpu) {
         kick_core(here, cpu);
+    }
+}
+
+/// Raises the calling thread to [`KERNEL_PRIORITY`] until the returned [`Ceiling`] is
+/// dropped (controller ruling S21): a priority ceiling for one lock, another process's
+/// address-space lock (`Process::with_space`), not general priority inheritance.
+///
+/// Why: the reaper (at [`KERNEL_PRIORITY`]) takes a process's address-space lock when the
+/// process ends (`Process::release`). A user thread of another process that held it at a low
+/// level, preempted by user threads of higher levels on every core, would never run again to
+/// let go, and nothing anywhere would be reaped. Raised, it runs as a kernel thread does, for
+/// the one page it copies under the lock.
+///
+/// Raise it *before* taking the lock: the lock's FIFO hand-off makes a waiter the holder
+/// before it has run again, so a thread that raised itself only once it had the lock could
+/// hold it unraised, queued behind higher levels. Drop the [`Ceiling`] *after* the lock is
+/// released, with no spinning lock held: going back takes this thread's own lock and a run
+/// queue's (see "Locks").
+///
+/// A kill meanwhile raises it too, for good ([`kill`]): it stays at [`KERNEL_PRIORITY`] when
+/// the ceiling is dropped. A [`set_priority`] meanwhile is recorded and applies when it is
+/// dropped. Not nested: a thread already raised gets a [`Ceiling`] that does nothing (no
+/// thread holds two address-space locks anyway). A kernel thread, at [`KERNEL_PRIORITY`]
+/// already, stays there.
+pub fn raise_ceiling() -> Ceiling {
+    let _irq = IrqOff::new();
+    let t = me();
+    let mut s = t.sched.lock();
+    if t.idle || s.ceiling.is_some() {
+        return Ceiling {
+            raised: false,
+            _not_send: PhantomData,
+        };
+    }
+    s.ceiling = Some(s.priority);
+    if s.priority < KERNEL_PRIORITY {
+        relevel(t, &mut s, KERNEL_PRIORITY, percpu::current());
+    }
+    Ceiling {
+        raised: true,
+        _not_send: PhantomData,
+    }
+}
+
+/// The calling thread's raise by [`raise_ceiling`]: dropping it puts the thread back at the
+/// level it had (or was given meanwhile), unless it was killed; if a thread queued on its
+/// core then outranks it, it gives up the CPU. Not `Send`: it belongs to the thread that
+/// raised itself. Drop it after the lock it covers is released.
+pub struct Ceiling {
+    raised: bool,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl Drop for Ceiling {
+    fn drop(&mut self) {
+        if !self.raised {
+            return;
+        }
+        let _irq = IrqOff::new();
+        let t = me();
+        let level = {
+            let mut s = t.sched.lock();
+            let back_to = s
+                .ceiling
+                .take()
+                .expect("sched: a raised thread has its level");
+            if s.kill {
+                // Killed while raised: it keeps the kernel level until it ends.
+                return;
+            }
+            if back_to != s.priority {
+                relevel(t, &mut s, back_to, percpu::current());
+            }
+            back_to
+        };
+        if queue(percpu::current())
+            .highest()
+            .is_some_and(|h| h > level)
+        {
+            schedule(Switch::Yield);
+        }
     }
 }
 
@@ -2260,6 +2359,115 @@ mod tests {
             );
         }
         drop(occupied);
+    });
+
+    /// The levels [`ceiling_killed`] saw: raised, then after its ceiling was dropped
+    /// (`u32::MAX`: not yet).
+    static CEILING_RAISED: AtomicU32 = AtomicU32::new(u32::MAX);
+    static CEILING_AFTER: AtomicU32 = AtomicU32::new(u32::MAX);
+    /// Set once the thread has been killed.
+    static CEILING_GO: AtomicBool = AtomicBool::new(false);
+
+    /// Lowers itself to 10, raises its ceiling, waits until it has been killed (at most 5 s),
+    /// drops the ceiling and records its level.
+    fn ceiling_killed() {
+        let me = current();
+        set_priority(&me, 10);
+        let ceiling = raise_ceiling();
+        CEILING_RAISED.store(u32::from(priority(&me)), Ordering::SeqCst);
+        let start = time::nanos_since_boot();
+        while !CEILING_GO.load(Ordering::SeqCst)
+            && time::nanos_since_boot().saturating_sub(start) < 5_000_000_000
+        {
+            // Once killed, the sleep returns at once (no wait blocks a killed thread).
+            sleep(1_000_000);
+        }
+        drop(ceiling);
+        CEILING_AFTER.store(u32::from(priority(&me)), Ordering::SeqCst);
+    }
+
+    ktest!(ceiling_keeps_kill_and_set_priority, {
+        // Ruling S21: a raised thread runs at the kernel's level; a `set_priority` meanwhile
+        // takes effect once the ceiling is dropped, and a kill meanwhile keeps it raised.
+        let me = current();
+        set_priority(&me, 10);
+        let ceiling = raise_ceiling();
+        let raised = priority(&me);
+        set_priority(&me, 20);
+        let after_set = priority(&me);
+        // Not nested: a second raise does nothing, and dropping it changes nothing.
+        drop(raise_ceiling());
+        let after_inner = priority(&me);
+        drop(ceiling);
+        let restored = priority(&me);
+        set_priority(&me, KERNEL_PRIORITY);
+        assert_eq!(raised, KERNEL_PRIORITY, "raised");
+        assert_eq!(after_set, KERNEL_PRIORITY, "a set_priority while raised");
+        assert_eq!(after_inner, KERNEL_PRIORITY, "a nested raise");
+        assert_eq!(restored, 20, "the level set while raised, once dropped");
+        assert!(me.sched.lock().ceiling.is_none());
+
+        CEILING_RAISED.store(u32::MAX, Ordering::SeqCst);
+        CEILING_AFTER.store(u32::MAX, Ordering::SeqCst);
+        CEILING_GO.store(false, Ordering::SeqCst);
+        let id = spawn_kernel(ceiling_killed, "ceiling-killed").expect("a thread");
+        let start = time::nanos_since_boot();
+        while CEILING_RAISED.load(Ordering::SeqCst) == u32::MAX {
+            assert!(
+                time::nanos_since_boot().saturating_sub(start) < 5_000_000_000,
+                "the thread never raised itself"
+            );
+            sleep(1_000_000);
+        }
+        let t = lookup(id).expect("registered");
+        kill(&t);
+        // Killed while raised: kept at the kernel level, and not given a level to go back to.
+        let killed_level = priority(&t);
+        drop(t);
+        CEILING_GO.store(true, Ordering::SeqCst);
+        join_within(id, 10_000_000_000);
+        assert_eq!(
+            CEILING_RAISED.load(Ordering::SeqCst),
+            u32::from(KERNEL_PRIORITY)
+        );
+        assert_eq!(killed_level, KERNEL_PRIORITY);
+        assert_eq!(
+            CEILING_AFTER.load(Ordering::SeqCst),
+            u32::from(KERNEL_PRIORITY),
+            "a thread killed while raised went back to its level"
+        );
+    });
+
+    ktest!(set_priority_skips_an_exiting_thread, {
+        // Minor 1 of the final review: a thread that has called `end` stays `Running` until
+        // the next thread's `finish_switch` makes it `Exited`; a `set_priority` meanwhile must
+        // not publish a level for it on its core. Modelled on the running test thread: marked
+        // exiting (as `end` does) under its lock, then given a level, then unmarked.
+        let me = current();
+        let running = || {
+            percpu::current()
+                .core_sched()
+                .running
+                .load(Ordering::Relaxed)
+        };
+        // Interrupts stay off throughout, so no switch can find the mark and end this thread.
+        let (before, running_before, level, running_after) = {
+            let _irq = IrqOff::new();
+            let before = priority(&me);
+            let running_before = running();
+            me.sched.lock().exiting = Some(ExitStatus::Exited(0));
+            set_priority(&me, 3);
+            let level = priority(&me);
+            let running_after = running();
+            me.sched.lock().exiting = None;
+            (before, running_before, level, running_after)
+        };
+        drop(me);
+        assert_eq!(level, before, "the level of an exiting thread changed");
+        assert_eq!(
+            running_after, running_before,
+            "its core published a new level"
+        );
     });
 
     ktest!(current_without_global_lock, {
