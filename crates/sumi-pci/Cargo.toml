@@ -1,0 +1,12 @@
+[package]
+name = "sumi-pci"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# PCI configuration-space logic for the device manager (spec §13.1): sizing a function's base
+# address registers. `no_std`, no system calls: `fudebako` passes its configuration accesses
+# in as closures.
+
+[dependencies]
+sumi-proto = { path = "../sumi-proto" }

@@ -19,4 +19,5 @@ sumi-config = { path = "../../crates/sumi-config" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../sumi-rt" }
 sumi-supervise = { path = "../../crates/sumi-supervise" }
+sumi-pci = { path = "../../crates/sumi-pci" }
 sumi-virtio = { path = "../../crates/sumi-virtio" }

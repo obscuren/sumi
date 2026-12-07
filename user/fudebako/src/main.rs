@@ -266,7 +266,8 @@ fn virtio_objects(
                 ));
                 return Err(Error::Invalid);
             }
-            let mmio = mmio_create(hw, bar.base, size)?;
+            let what = format!("MMIO at {:#x}", bar.base);
+            let mmio = retry_busy(ctx, &what, || mmio_create(hw, bar.base, size))?;
             made.push(mmio);
             *object = Some(mmio);
         }

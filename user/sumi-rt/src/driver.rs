@@ -195,12 +195,15 @@ impl Mmio {
     /// Maps the MMIO object `vmo` of `size` bytes for the length of `f` only, and leaves the
     /// handle open (and the caller's) either way: for `fudebako`, which resets a device through
     /// the object it then hands to the driver (a second object over the same range is `Busy`).
+    ///
+    /// A failed unmap is returned as the error (`f`'s result is dropped): the mapping would
+    /// keep the range claimed after the handle moves on, so the caller must not hand it over.
     pub fn with_mapped<R>(vmo: Handle, size: u64, f: impl FnOnce(&Mmio) -> R) -> Result<R, Error> {
         let base = vm::map_anywhere(vmo, size, MAP_WRITE)?;
         // Not dropped: its `Drop` would close the handle, which stays the caller's.
         let mmio = core::mem::ManuallyDrop::new(Mmio { vmo, base, size });
         let result = f(&mmio);
-        let _ = vm::unmap(base, size);
+        vm::unmap(base, size)?;
         Ok(result)
     }
 

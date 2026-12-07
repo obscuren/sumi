@@ -669,7 +669,15 @@ impl<'a, T> Blk<'a, T> {
             let Some(head) = self.queue.add(&chain[..n]) else {
                 break;
             };
+            // Cannot fail: `in_device` has the queue's size of entries and a head is below it.
+            // Were it to, the chain would sit in the queue untracked and its header slot be
+            // reused; debug builds stop here instead.
             let Some(entry) = self.in_device.get_mut(usize::from(head)) else {
+                debug_assert!(
+                    false,
+                    "head {head} past in_device's {}",
+                    self.in_device.len()
+                );
                 break;
             };
             *entry = Some((slot, req));

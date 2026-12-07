@@ -29,11 +29,12 @@
 //!     connection (more than the queue holds at once) all complete with the disk's bytes;
 //!     with 8 connections open a ninth open is `BUSY`.
 //! 11. `blk_driver_restart_mid_io` (Review Focus 3): 16 reads of 64 KiB sent without
-//!     waiting, then `Restart { name: "virtio-blk" }` on `/svc/devices`; every reply that
-//!     comes is a success with the disk's bytes, until the connection closes; `/dev/blk0`
-//!     opens again (within 10 s) and sector 7 reads right; `List` shows it running with a new
-//!     pid and 1 restart. No bound on how long anything takes (the Mac may be busy), only the
-//!     deadlines that end a wait.
+//!     waiting on each of 8 connections, then `Restart { name: "virtio-blk" }` on
+//!     `/svc/devices`; every reply that comes is a success with the disk's bytes, until its
+//!     connection closes; `/dev/blk0` opens again (within 10 s) and sector 7 reads right;
+//!     `List` shows it running with a new pid and exactly as many restarts as were asked. If
+//!     every read finished before the kill, again, at most 3 times in all. No bound on how
+//!     long anything takes (the Mac may be busy), only the deadlines that end a wait.
 //! 12. `input` (driven by xtask through QEMU's monitor): opens `/dev/kbd0` and `/dev/mouse0`,
 //!     logs `selftest  ready for input`, and within 30 s receives xtask's `sendkey a`,
 //!     `sendkey shift-b`, `mouse_move 10 -5`, `mouse_button 1` and `mouse_button 0`: KEY 0x04
@@ -110,6 +111,9 @@ const KEEP_QUOTA_PAGES: u64 = 4;
 const INPUT_NS: u64 = 30 * SECOND;
 /// How long `driver_restart` waits for the driver to run again.
 const RESTART_NS: u64 = 10 * SECOND;
+/// How many times `blk_driver_restart_mid_io` restarts the disk driver at most: until a kill
+/// cuts off a read (under the driver's `max_restarts`, 5).
+const RESTART_ATTEMPTS: usize = 3;
 /// The virtio disk xtask writes: 8192 sectors, sector `n` starting with `SUMI` and `n`.
 const DISK_SECTORS: u64 = 8192;
 const SECTOR: usize = 512;
@@ -566,11 +570,17 @@ struct Blk {
 }
 
 impl Blk {
-    /// Opens `/dev/blk0` (until `end`, while it is not there yet) and attaches a new object of
+    /// Opens `/dev/blk0` (until `end`, while it is not there yet, or `BUSY` because the driver
+    /// has not yet seen a connection this program just closed) and attaches a new object of
     /// `bytes` bytes.
     fn open(env: &Env, bytes: usize, end: u64) -> Result<Blk, String> {
-        let (conn, _) = ns::open_wait(env.view, "/dev/blk0", 0, end)
-            .map_err(|s| format!("open /dev/blk0: {}", st(s)))?;
+        let conn = loop {
+            match ns::open_wait(env.view, "/dev/blk0", 0, end) {
+                Ok((conn, _)) => break conn,
+                Err(BUSY) if clock_get() < end => sleep(10 * MS),
+                Err(s) => return Err(format!("open /dev/blk0: {}", st(s))),
+            }
+        };
         let attached = (|| {
             let vmo = vmo_create(bytes as u64).map_err(|e| format!("vmo: {e:?}"))?;
             let id = attach(conn, vmo);
@@ -845,63 +855,91 @@ fn disk_rules(env: &Env) -> Result<(), String> {
     opened
 }
 
+/// Restarts the disk driver with [`send_reads`]'s 16 reads in flight on each of the driver's 8
+/// connections (128 reads of 64 KiB: most wait in its FIFO), so the kill lands in mid-I/O.
+/// Should every read still finish first (a fast host), it tries again, at most
+/// `RESTART_ATTEMPTS` times in all (under the driver's `max_restarts`, 5).
 fn blk_driver_restart_mid_io(env: &Env) -> Result<(), String> {
     let ctl = open(env, "/svc/devices")?;
     let result = (|| {
-        let before = driver(&list_drivers(ctl)?, "virtio-blk")?.clone();
-        let blk = Blk::open(env, READS_IN_FLIGHT * IO_BYTES, deadline())?;
-        let first = 4096;
-        send_reads(&blk, first)?;
-        let mut request = vec![0u8; HEADER_LEN + 1 + 10];
-        let n = Restart { name: "virtio-blk" }
-            .encode(&mut request)
-            .map_err(|s| format!("encode Restart: {}", st(s)))?;
-        let mut reply = [0u8; HEADER_LEN];
-        let info = call(ctl, &mut request[..n], &[], &mut reply, &mut [], deadline())
-            .map_err(|e| format!("Restart: {e:?}"))?;
-        let status = Header::decode(&reply[..(info.bytes as usize).min(HEADER_LEN)])
-            .map_or(BAD_PATH, |h| h.status);
-        ensure(status == OK, || format!("Restart: {}", st(status)))?;
-        // Each read either succeeds (with the right data) or the connection closes first.
-        let mut done = Vec::new();
-        while let Some(header) = next_reply(blk.conn, deadline())? {
-            let i = header.txid.wrapping_sub(TXID_BASE) as usize;
-            ensure(i < READS_IN_FLIGHT && !done.contains(&i), || {
-                format!("an unexpected reply {header:?}")
-            })?;
-            ensure(header.status == OK, || {
-                format!("read {i}: {}", st(header.status))
-            })?;
-            check_read(&blk, first, i)?;
-            done.push(i);
-        }
-        drop(blk);
-        // The restarted driver serves again.
-        let blk = Blk::open(env, PAGE, deadline_after(RESTART_NS))
-            .map_err(|e| format!("after the restart: {e}"))?;
-        let status = blk.io(block::READ, 0, 7, 1)?;
-        ensure(status == OK, || {
-            format!("read sector 7 after the restart: {}", st(status))
+        let mut before = driver(&list_drivers(ctl)?, "virtio-blk")?.clone();
+        ensure(before.3 == 0, || {
+            format!("virtio-blk restarted already: {before:?}")
         })?;
-        disk_bytes(7, &blk.bytes(0, SECTOR)?)?;
-        let after = driver(&list_drivers(ctl)?, "virtio-blk")?.clone();
-        ensure(
-            after.2 == devices::RUNNING && after.3 == 1 && after.4 != before.4,
-            || format!("virtio-blk after the restart: {after:?} (before: {before:?})"),
-        )?;
-        let _ = debug_format(
-            env.log,
-            format_args!(
-                "virtio-blk restarted: pid {} -> {}, {} of {READS_IN_FLIGHT} reads done first",
-                before.4,
-                after.4,
-                done.len()
-            ),
-        );
+        for attempt in 1..=RESTART_ATTEMPTS {
+            let cut = restart_mid_io(env, ctl)?;
+            let after = driver(&list_drivers(ctl)?, "virtio-blk")?.clone();
+            ensure(
+                after.2 == devices::RUNNING && after.3 == attempt as u32 && after.4 != before.4,
+                || format!("virtio-blk after restart {attempt}: {after:?} (before: {before:?})"),
+            )?;
+            let _ = debug_format(
+                env.log,
+                format_args!(
+                    "virtio-blk restarted: pid {} -> {}, {cut} of {} reads cut off",
+                    before.4,
+                    after.4,
+                    BLK_MAX_CLIENTS * READS_IN_FLIGHT
+                ),
+            );
+            if cut > 0 {
+                break;
+            }
+            before = after;
+        }
         Ok(())
     })();
     close(&[ctl]);
     result
+}
+
+/// One restart of [`blk_driver_restart_mid_io`] through `ctl`: the number of reads the
+/// connections' closing cut off. Each read either succeeds (with the right data) or its
+/// connection closes first; the restarted driver then serves again.
+fn restart_mid_io(env: &Env, ctl: Handle) -> Result<usize, String> {
+    let first = 4096;
+    let mut blks = Vec::new();
+    for _ in 0..BLK_MAX_CLIENTS {
+        blks.push(Blk::open(env, READS_IN_FLIGHT * IO_BYTES, deadline())?);
+    }
+    for blk in &blks {
+        send_reads(blk, first)?;
+    }
+    let mut request = vec![0u8; HEADER_LEN + 1 + 10];
+    let n = Restart { name: "virtio-blk" }
+        .encode(&mut request)
+        .map_err(|s| format!("encode Restart: {}", st(s)))?;
+    let mut reply = [0u8; HEADER_LEN];
+    let info = call(ctl, &mut request[..n], &[], &mut reply, &mut [], deadline())
+        .map_err(|e| format!("Restart: {e:?}"))?;
+    let status = Header::decode(&reply[..(info.bytes as usize).min(HEADER_LEN)])
+        .map_or(BAD_PATH, |h| h.status);
+    ensure(status == OK, || format!("Restart: {}", st(status)))?;
+    let mut done = 0;
+    for (c, blk) in blks.iter().enumerate() {
+        let mut seen = Vec::new();
+        while let Some(header) = next_reply(blk.conn, deadline())? {
+            let i = header.txid.wrapping_sub(TXID_BASE) as usize;
+            ensure(i < READS_IN_FLIGHT && !seen.contains(&i), || {
+                format!("connection {c}: an unexpected reply {header:?}")
+            })?;
+            ensure(header.status == OK, || {
+                format!("connection {c}: read {i}: {}", st(header.status))
+            })?;
+            check_read(blk, first, i).map_err(|e| format!("connection {c}: {e}"))?;
+            seen.push(i);
+        }
+        done += seen.len();
+    }
+    drop(blks);
+    let blk = Blk::open(env, PAGE, deadline_after(RESTART_NS))
+        .map_err(|e| format!("after the restart: {e}"))?;
+    let status = blk.io(block::READ, 0, 7, 1)?;
+    ensure(status == OK, || {
+        format!("read sector 7 after the restart: {}", st(status))
+    })?;
+    disk_bytes(7, &blk.bytes(0, SECTOR)?)?;
+    Ok(BLK_MAX_CLIENTS * READS_IN_FLIGHT - done)
 }
 
 /// Reads every `Events` message queued on `conn` into `into`; `Err` on anything else.

@@ -87,6 +87,7 @@ version = "0.1.0"
 dependencies = [
  "sumi-abi",
  "sumi-config",
+ "sumi-pci",
  "sumi-proto",
  "sumi-rt",
  "sumi-supervise",
@@ -275,6 +276,13 @@ name = "sumi-ns"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-proto",
+]
+
+[[package]]
+name = "sumi-pci"
+version = "0.1.0"
+dependencies = [
  "sumi-proto",
 ]
 

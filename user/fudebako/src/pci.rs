@@ -10,7 +10,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use sumi_proto::device::{BARS, BarKind, PCI_CONFIG_DWORDS};
+use sumi_proto::device::{BARS, PCI_CONFIG_DWORDS};
 use sumi_rt::{Error, Handle, pci_config_read, pci_config_write};
 
 /// Configuration-space offsets.
@@ -19,7 +19,6 @@ const DEVICE_ID: u8 = 0x02;
 const COMMAND: u8 = 0x04;
 const CLASS_REVISION: u8 = 0x08;
 const HEADER_TYPE: u8 = 0x0E;
-const BAR0: u8 = 0x10;
 
 /// Command register bits: I/O space, memory space, bus mastering, INTx disable.
 pub const COMMAND_IO: u16 = 1 << 0;
@@ -142,79 +141,25 @@ pub fn config(hw: Handle, bdf: u16) -> Result<[u32; PCI_CONFIG_DWORDS], Error> {
     Ok(config)
 }
 
-/// A base address register: its kind, the address it decodes at, and its size (0: none).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Bar {
-    pub kind: BarKind,
-    pub base: u64,
-    pub size: u64,
-}
+pub use sumi_pci::Bar;
 
 /// Sizes `bdf`'s six base address registers: each one written all-ones and read back, then
 /// restored, with memory and I/O decoding (and bus mastering) off meanwhile, so the device
-/// never decodes a half-written address. A 64-bit memory BAR takes the next register as its
-/// upper half (that register is then `BarKind::None`). Decoding is restored afterwards, on any
-/// outcome; bus mastering stays off (it is turned on only once the device is reset).
+/// never decodes a half-written address ([`sumi_pci::size_all`]: a 64-bit memory BAR takes the
+/// next register as its upper half; a 64-bit BAR 5 is `BarKind::None`). Decoding is restored
+/// afterwards, on any outcome; bus mastering stays off (it is turned on only once the device
+/// is reset).
 pub fn size_bars(hw: Handle, bdf: u16) -> Result<[Bar; BARS], Error> {
     let command = read16(hw, bdf, COMMAND)?;
     let off = COMMAND_IO | COMMAND_MEMORY | COMMAND_BUS_MASTER;
     write16(hw, bdf, COMMAND, command & !off)?;
-    let sized = size_all(hw, bdf);
+    let sized = sumi_pci::size_all(
+        |at| read32(hw, bdf, at),
+        |at, value| write32(hw, bdf, at, value),
+    );
     let restored = write16(hw, bdf, COMMAND, command & !COMMAND_BUS_MASTER);
     let bars = sized?;
     restored?;
-    Ok(bars)
-}
-
-/// Writes all-ones to the register at `offset`, reads it back, restores `original`: the
-/// read-back value.
-fn probe(hw: Handle, bdf: u16, offset: u8, original: u32) -> Result<u32, Error> {
-    write32(hw, bdf, offset, u32::MAX)?;
-    let probed = read32(hw, bdf, offset);
-    write32(hw, bdf, offset, original)?;
-    probed
-}
-
-fn size_all(hw: Handle, bdf: u16) -> Result<[Bar; BARS], Error> {
-    let mut bars = [Bar::default(); BARS];
-    let mut i = 0;
-    while i < BARS {
-        // i < 6: the offset fits a byte.
-        let at = BAR0 + 4 * i as u8;
-        let original = read32(hw, bdf, at)?;
-        if original & 1 != 0 {
-            // I/O space: 16-bit addresses (the upper half may read back as 0).
-            let mask = probe(hw, bdf, at, original)? & !3 | 0xFFFF_0000;
-            let size = u64::from((!mask).wrapping_add(1));
-            if mask != 0xFFFF_0000 {
-                bars[i] = Bar {
-                    kind: BarKind::Io,
-                    base: u64::from(original & 0xFFFC),
-                    size,
-                };
-            }
-            i += 1;
-            continue;
-        }
-        // Memory: bits 2:1 say 32 (0) or 64 (2) bits wide.
-        let wide = (original >> 1) & 3 == 2 && i + 1 < BARS;
-        let low = probe(hw, bdf, at, original)? & !0xF;
-        let (high_original, high) = if wide {
-            let h = read32(hw, bdf, at + 4)?;
-            (h, probe(hw, bdf, at + 4, h)?)
-        } else {
-            (0, u32::MAX)
-        };
-        let mask = u64::from(high) << 32 | u64::from(low);
-        if low != 0 || (wide && high != 0) {
-            bars[i] = Bar {
-                kind: if wide { BarKind::Mem64 } else { BarKind::Mem32 },
-                base: u64::from(high_original) << 32 | u64::from(original & !0xF),
-                size: (!mask).wrapping_add(1),
-            };
-        }
-        i += if wide { 2 } else { 1 };
-    }
     Ok(bars)
 }
 

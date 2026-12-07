@@ -72,9 +72,11 @@ impl From<Error> for Refused {
     }
 }
 
-/// The device's mapped memory BARs, by BAR index.
+/// The device's mapped memory BARs, by BAR index, and the BARs' sizes (the mappings are
+/// rounded up to a page; the device's regions must fit the BAR itself).
 struct Bars {
     mapped: [Option<Mmio>; BARS],
+    sizes: [u64; BARS],
 }
 
 impl Bars {
@@ -104,14 +106,17 @@ impl Bars {
         // Any object left over (a message that miscounted) is closed.
         let rest: Vec<Handle> = objects.collect();
         close(&rest);
-        result.map(|()| Bars { mapped })
+        let sizes = info.bars.map(|b| b.size);
+        result.map(|()| Bars { mapped, sizes })
     }
 
     /// The mapped BAR holding `region` and the region's offset in it, if the region lies
-    /// inside the BAR and is at least `min` bytes long.
+    /// inside the BAR (its size, not the page-rounded mapping's: the rest of the page may be
+    /// another device's) and is at least `min` bytes long.
     fn region(&self, region: &Region, min: u32) -> Option<(&Mmio, u64)> {
-        let mmio = self.mapped.get(usize::from(region.bar))?.as_ref()?;
-        (region.fits(mmio.size()) && region.length >= min)
+        let i = usize::from(region.bar);
+        let mmio = self.mapped.get(i)?.as_ref()?;
+        (region.fits(*self.sizes.get(i)?) && region.length >= min)
             .then_some((mmio, u64::from(region.offset)))
     }
 }
@@ -233,6 +238,10 @@ fn set_up<'a>(
         .notify_at(notify_off)
         .and_then(|at| Some((bars.region(&caps.notify, 2)?.0, at)))
         .ok_or(Refused("its notify address lies outside the notify region"))?;
+    if !notify.1.is_multiple_of(2) {
+        // An odd `notify_off_multiplier` (virtio forbids it): a 16-bit write there fails.
+        return Err(Refused("its notify address is odd"));
+    }
     let (device, at) = bars
         .region(&caps.device, 8)
         .ok_or(Refused("no device configuration inside its BAR"))?;
@@ -271,6 +280,8 @@ struct Driver<'a> {
     log: Handle,
     /// An unpin failed (logged once).
     unpin_failed: bool,
+    /// A notify write failed (logged once).
+    notify_failed: bool,
 }
 
 impl Driver<'_> {
@@ -332,8 +343,13 @@ fn settle(server: &mut Server, driver: &mut Driver, device: &Device) {
     for _ in 0..4 {
         if driver.blk.pump(&mut driver.replies, &mut driver.release) {
             let (mmio, at) = device.notify;
-            // Queue 0's index; the address was checked at bring-up.
-            let _ = mmio.write16(at, 0);
+            // Queue 0's index. The address was checked at bring-up (inside the region, even),
+            // so this cannot fail; were it to, the requests would hang, so say so.
+            if let Err(e) = mmio.write16(at, 0)
+                && !core::mem::replace(&mut driver.notify_failed, true)
+            {
+                let _ = debug_format(driver.log, format_args!("notify failed: {e:?}"));
+            }
         }
         driver.release_all();
         let replies = core::mem::take(&mut driver.replies);
@@ -505,6 +521,7 @@ fn serve_disk(
         release: Vec::new(),
         log,
         unpin_failed: false,
+        notify_failed: false,
     };
     loop {
         let packet = match port_wait(port, WAIT_FOREVER) {
