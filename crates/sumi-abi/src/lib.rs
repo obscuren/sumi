@@ -372,8 +372,13 @@ pub const SYS_PORT_WAIT: u64 = 39;
 /// word to 0. Returns 0. The packet is charged to the caller's job until it is read or the
 /// port is destroyed.
 ///
+/// A port holds at most [`PORT_USER_PACKETS_MAX`] user packets; signal packets
+/// ([`SYS_WAIT_ASYNC`]) are not limited here, since each is part of an observation, which is
+/// limited already.
+///
 /// Errors: for `port` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `packet` is not
-/// readable user memory; `NoMemory` if the caller's job has no room.
+/// readable user memory; `ShouldWait` if the port holds [`PORT_USER_PACKETS_MAX`] user packets
+/// already (read one, then queue again); `NoMemory` if the caller's job has no room.
 pub const SYS_PORT_QUEUE: u64 = 40;
 /// `wait_async(h, signals, port, key)`: a one-shot observation of the object of `h`: the first
 /// time it asserts any of `signals` (`SIG_*` bits), a [`PACKET_SIGNAL`] packet with `key` is
@@ -392,15 +397,19 @@ pub const SYS_PORT_QUEUE: u64 = 40;
 /// Errors: for `h` `BadHandle`, `WrongType` (an object without signals, or a port) or
 /// `AccessDenied` (no [`rights::WAIT`]); for `port` `BadHandle`, `WrongType` or
 /// `AccessDenied` (no [`rights::WRITE`]); `Invalid` if `signals` is 0 or does not fit 32 bits;
-/// `NoMemory` if `h` already has 64 observations, armed or with a packet not read yet, or the
-/// caller's job has no room. An observation whose port has been destroyed does not count: it
-/// is freed then and there.
+/// `NoMemory` if `h` already has 64 observations, armed or with a packet not read yet, if the
+/// object already has [`OBSERVERS_PER_OBJECT`] such observations through all its handles (in
+/// every process), or if the caller's job has no room. An observation whose port has been
+/// destroyed does not count: it is freed then and there.
 pub const SYS_WAIT_ASYNC: u64 = 41;
 /// `timer_create()`: creates a timer, disarmed, charged to the caller's job, and returns its
 /// handle, with [`TIMER_RIGHTS`]. A timer turns a deadline into a signal: once its deadline
 /// has passed it asserts [`SIG_SIGNALED`] until it is set again or cancelled. So a loop can
 /// wait for several deadlines through one port ([`SYS_WAIT_ASYNC`]). `NoMemory` if the
-/// caller's job or handle table has no room.
+/// caller's job or handle table has no room, or if the caller has [`TIMERS_PER_PROCESS`]
+/// timers already. A timer counts for the process that created it until the timer is
+/// destroyed (its last handle closed), wherever its handles went meanwhile (into a message,
+/// another process).
 pub const SYS_TIMER_CREATE: u64 = 42;
 /// `timer_set(timer, deadline_ns)`: clears [`SIG_SIGNALED`] and arms the timer, which needs
 /// [`rights::WRITE`], for `deadline_ns` (absolute, on the [`SYS_CLOCK_GET`] clock), replacing
@@ -598,6 +607,13 @@ pub const CHANNEL_QUEUE_MAX: usize = 64;
 pub const MAX_GROUPS: usize = 16;
 /// Most handles passed to a new process at spawn.
 pub const SPAWN_MAX_HANDLES: usize = 64;
+/// Most live observations ([`SYS_WAIT_ASYNC`]) of one object, through all its handles: armed,
+/// or posted with a packet not read yet. Beside it, one handle may have at most 64.
+pub const OBSERVERS_PER_OBJECT: usize = 1024;
+/// Most user packets ([`SYS_PORT_QUEUE`]) queued in one port at a time.
+pub const PORT_USER_PACKETS_MAX: usize = 4096;
+/// Most timers ([`SYS_TIMER_CREATE`]) one process may have alive at a time.
+pub const TIMERS_PER_PROCESS: usize = 1024;
 /// Longest process name, and longest name of a bootstrap handle, in bytes.
 pub const SPAWN_NAME_MAX: usize = 32;
 /// Longest [`SpawnArgs::names`]: a name of at most [`SPAWN_NAME_MAX`] bytes and its NUL for
@@ -1221,6 +1237,14 @@ mod tests {
             (65_536, 16, 4096, 64)
         );
         assert_eq!((MAX_GROUPS, SPAWN_MAX_HANDLES), (16, 64));
+        assert_eq!(
+            (
+                OBSERVERS_PER_OBJECT,
+                PORT_USER_PACKETS_MAX,
+                TIMERS_PER_PROCESS
+            ),
+            (1024, 4096, 1024)
+        );
         assert_eq!((SYS_DEBUG_WRITE, SYS_EXIT, SYS_YIELD), (1, 2, 3));
         assert_eq!((SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE), (4, 5));
         assert_eq!(

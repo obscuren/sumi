@@ -233,6 +233,8 @@
 //! `ObserverList::notify`, which asserts it), and ports, timers and interrupt objects assert
 //! interrupts are on in their `Drop`.
 
+#[cfg(feature = "ktest")]
+pub(crate) mod budget;
 pub(crate) mod deferred;
 mod runqueue;
 mod thread;
@@ -838,7 +840,28 @@ fn reap(t: Arc<Thread>) -> ExitStatus {
 fn tick() {
     let cpu = percpu::current();
     #[cfg(feature = "ktest")]
+    budget::record(budget::Path::Tick, || check_deadlines(cpu));
+    #[cfg(not(feature = "ktest"))]
+    check_deadlines(cpu);
+    // The idle thread uses no slice.
+    let slice_used = !me().idle
+        && percpu::current()
+            .core_sched()
+            .slice_ticks
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+            >= SLICE_TICKS;
+    preempt(slice_used);
+}
+
+/// The tick's deadline check (interrupt context): kicks core `cpu`'s deferred-work thread if
+/// the earliest deadline in its timer queue has passed. Constant work: it looks at the root
+/// only.
+fn check_deadlines(cpu: &PerCpu) {
+    #[cfg(feature = "ktest")]
     tick_trace::enter();
+    #[cfg(feature = "ktest")]
+    budget::step();
     let now = time::nanos_since_boot();
     let due = cpu
         .timer_queue()
@@ -850,15 +873,6 @@ fn tick() {
     }
     #[cfg(feature = "ktest")]
     tick_trace::leave();
-    // The idle thread uses no slice.
-    let slice_used = !me().idle
-        && percpu::current()
-            .core_sched()
-            .slice_ticks
-            .fetch_add(1, Ordering::Relaxed)
-            + 1
-            >= SLICE_TICKS;
-    preempt(slice_used);
 }
 
 /// What the tick's deadline check does on each core (ktest builds), for `tick_only_kicks`:
@@ -2651,7 +2665,8 @@ mod tests {
             yield_now();
         }
         let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
-        let timer = Timer::new(&job).expect("room for a timer");
+        let timer =
+            Timer::new(&job, &crate::object::timer::TimerCount::new()).expect("room for a timer");
         timer.set(deadline);
         assert_eq!(timer.queued_on(), Some(here), "armed on this core");
         while time::nanos_since_boot() <= deadline {

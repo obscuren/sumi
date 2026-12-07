@@ -4,6 +4,15 @@
 //! passed, and keeps it until it is set again or cancelled ([`Timer::cancel`]). A service loop
 //! waits for several deadlines through one port: one observation (`wait_async`) per timer.
 //!
+//! # How many
+//!
+//! A process may have at most [`TIMERS_PER_PROCESS`] timers alive (invariant W8). Each process
+//! has a [`TimerCount`]; [`Timer::new`] takes one from its creator's count (`NoMemory` at the
+//! limit), and the timer gives it back only when it dies. So a timer counts for the process
+//! that made it wherever its handles went: moving timers into messages or other processes does
+//! not get past the limit. The count is an atomic, taken and given back by read-modify-writes,
+//! so it is exact across cores without a lock.
+//!
 //! # Arming
 //!
 //! An armed timer sits in the per-core timer queue of the core that armed it (`sched::timer`),
@@ -60,9 +69,9 @@
 use alloc::sync::{Arc, Weak};
 use core::cell::UnsafeCell;
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use sumi_abi::{Error, SIG_SIGNALED};
+use sumi_abi::{Error, SIG_SIGNALED, TIMERS_PER_PROCESS};
 use x86_64::instructions::interrupts;
 
 use super::job::{Charge, ChargeKind, Job};
@@ -71,9 +80,54 @@ use crate::sched::timer::{self as queue, TimerNode};
 use crate::sync::IrqSpinLock;
 use crate::time;
 
-/// What a [`Timer`] is charged: itself in its `Arc`, and its observer list.
+/// What a [`Timer`] is charged: itself in its `Arc`, its observer list, and its creator's
+/// [`TimerCount`], which it may keep allocated once the creator is gone.
 pub const TIMER_BYTES: u64 =
-    (size_of::<Timer>() + 2 * size_of::<usize>()) as u64 + OBSERVER_LIST_BYTES;
+    (size_of::<Timer>() + 2 * size_of::<usize>()) as u64 + OBSERVER_LIST_BYTES + TIMER_COUNT_BYTES;
+
+/// What a [`TimerCount`] takes in its `Arc` (charged with its process).
+pub const TIMER_COUNT_BYTES: u64 = (size_of::<TimerCount>() + 2 * size_of::<usize>()) as u64;
+
+/// How many timers a process has alive, at most [`TIMERS_PER_PROCESS`] (see "How many"):
+/// shared between the process and the timers it made, each of which holds one until it dies.
+pub struct TimerCount(AtomicUsize);
+
+impl TimerCount {
+    /// No timers yet, for a new process.
+    pub fn new() -> Arc<TimerCount> {
+        Arc::new(TimerCount(AtomicUsize::new(0)))
+    }
+
+    /// Takes one for a new timer: `NoMemory` if `count` is at [`TIMERS_PER_PROCESS`].
+    fn take(count: &Arc<TimerCount>) -> Result<TimerSlot, Error> {
+        // Relaxed: a count, exact through the read-modify-write alone; it orders no other
+        // access.
+        count
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < TIMERS_PER_PROCESS).then_some(n + 1)
+            })
+            .map_err(|_| Error::NoMemory)?;
+        Ok(TimerSlot(count.clone()))
+    }
+
+    /// How many timers are alive (ktest builds).
+    #[cfg(feature = "ktest")]
+    pub fn get(&self) -> usize {
+        // Relaxed: as in `take`.
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// One timer's place in its creator's [`TimerCount`], given back when dropped (with the timer).
+struct TimerSlot(Arc<TimerCount>);
+
+impl Drop for TimerSlot {
+    fn drop(&mut self) {
+        // Relaxed: as in `TimerCount::take`.
+        self.0.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// A deadline turned into `SIG_SIGNALED` (see the module docs).
 pub struct Timer {
@@ -90,6 +144,8 @@ pub struct Timer {
     observers: Arc<ObserverList>,
     /// [`TIMER_BYTES`], to the job of the process that created it.
     _charge: Charge,
+    /// Its place in its creator's [`TimerCount`], until it dies.
+    _slot: TimerSlot,
 }
 
 /// A timer's state; under its lock.
@@ -116,8 +172,11 @@ impl fmt::Debug for Timer {
 }
 
 impl Timer {
-    /// A disarmed timer, charged ([`TIMER_BYTES`]) to `job`.
-    pub fn new(job: &Arc<Job>) -> Result<Arc<Timer>, Error> {
+    /// A disarmed timer, charged ([`TIMER_BYTES`]) to `job`, holding one of `count` (its
+    /// creator's) until it dies. `NoMemory` if `job` has no room or `count` is at
+    /// [`TIMERS_PER_PROCESS`].
+    pub fn new(job: &Arc<Job>, count: &Arc<TimerCount>) -> Result<Arc<Timer>, Error> {
+        let slot = TimerCount::take(count)?;
         let charge = Job::charge(job, ChargeKind::KernelBytes, TIMER_BYTES)?;
         Ok(Arc::new_cyclic(|me| Timer {
             state: IrqSpinLock::new(State {
@@ -129,6 +188,7 @@ impl Timer {
             waiters: WaiterList::new(),
             observers: ObserverList::new(),
             _charge: charge,
+            _slot: slot,
         }))
     }
 
@@ -270,16 +330,17 @@ mod tests {
     use crate::arch::x86_64::{percpu, smp};
     use crate::klog::kinfo;
     use crate::ktest::ktest;
+    use crate::object::memory::{MemoryObject, VMO_RIGHTS};
     use crate::object::port::Port;
     use crate::object::wait::tests::{job, process};
     use crate::object::wait::{self, Waitable, deadline_after, observe};
-    use crate::object::{DEBUG_LOG_RIGHTS, Object};
+    use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
     use crate::sched::deferred::tests::{hold_before_deliver, release, wait_held};
     use crate::sched::timer::Fired;
     use crate::sched::{self, ExitStatus, ThreadId};
-    use crate::user::TEST_TIMER_RULES_ELF;
     use crate::user::identity::Identity;
     use crate::user::process as user_process;
+    use crate::user::{TEST_BLOCKER_ELF, TEST_TIMER_RULES_ELF};
 
     const SECOND: u64 = 1_000_000_000;
     /// The deadline of an arming whose fire the test makes itself (`take_as_due`, a parked
@@ -383,13 +444,20 @@ mod tests {
 
     ktest!(timer_rules_hold, {
         let job = job();
+        let spawn_into = Job::new_child(&job, JobLimits::UNLIMITED).expect("room for a job");
+        let image = MemoryObject::create(&job, TEST_BLOCKER_ELF.len() as u64).expect("room");
+        image.write(0, TEST_BLOCKER_ELF).expect("in range");
         let (_, program) = user_process::spawn(
             &job,
             TEST_TIMER_RULES_ELF,
             "timer_rules",
             Identity::ROOT,
-            alloc::vec![(Object::DebugLog, DEBUG_LOG_RIGHTS)],
-            b"debug_log\0",
+            alloc::vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::Job(spawn_into.clone()), JOB_RIGHTS),
+                (Object::Memory(image), VMO_RIGHTS),
+            ],
+            b"debug_log\0job\0blocker\0",
         )
         .expect("timer_rules loads");
         let ended = wait::wait_one(
@@ -404,6 +472,9 @@ mod tests {
             "number of the first timer rule that failed"
         );
         drop(program);
+        assert!(spawn_into.pids().is_empty());
+        assert_eq!(spawn_into.usage(), JobLimits::default());
+        drop(spawn_into);
         assert_eq!(job.usage(), JobLimits::default());
     });
 
@@ -411,7 +482,7 @@ mod tests {
         let job = job();
         let p = process(&job);
         let start = job.usage();
-        let timer = Timer::new(&job).expect("room for a timer");
+        let timer = Timer::new(&job, &TimerCount::new()).expect("room for a timer");
         let h = p
             .handles
             .lock()
@@ -444,7 +515,7 @@ mod tests {
 
     ktest!(stale_fire_ignored, {
         let job = job();
-        let timer = Timer::new(&job).expect("room for a timer");
+        let timer = Timer::new(&job, &TimerCount::new()).expect("room for a timer");
         // Armed, then taken out as the deferred-work thread takes it once due; re-armed (as from
         // another core) before that fire is delivered: the stale fire leaves the signal clear.
         timer.set(time::nanos_since_boot() + FAR);
@@ -495,7 +566,7 @@ mod tests {
         let job = job();
         let p = process(&job);
         let port = Port::new(&job).expect("room for a port");
-        let timer = Timer::new(&job).expect("room for a timer");
+        let timer = Timer::new(&job, &TimerCount::new()).expect("room for a timer");
         let h = p
             .handles
             .lock()
@@ -703,7 +774,7 @@ mod tests {
     ktest!(rearm_across_cores, {
         assert!(smp::cores() > 1, "needs two cores");
         let job = job();
-        let timer = Timer::new(&job).expect("room for a timer");
+        let timer = Timer::new(&job, &TimerCount::new()).expect("room for a timer");
         *STORM.lock() = Some(timer.clone());
         // The race this test is for, made to happen rather than hoped for: a set, then a
         // cancel, on another core between the deferred-work thread's take of the timer and its
@@ -757,7 +828,7 @@ mod tests {
         // and lets go of the timer.
         let job = job();
         let p = process(&job);
-        let timer = Timer::new(&job).expect("room for a timer");
+        let timer = Timer::new(&job, &TimerCount::new()).expect("room for a timer");
         let h = p
             .handles
             .lock()
@@ -803,7 +874,7 @@ mod tests {
         let job = job();
         let p = process(&job);
         let port = Port::new(&job).expect("room for a port");
-        let timer = Timer::new(&job).expect("room for a timer");
+        let timer = Timer::new(&job, &TimerCount::new()).expect("room for a timer");
         let h = p
             .handles
             .lock()
@@ -847,7 +918,7 @@ mod tests {
             let job = job();
             let p = process(&job);
             let port = Port::new(&job).expect("room for a port");
-            let timer = Timer::new(&job).expect("room for a timer");
+            let timer = Timer::new(&job, &TimerCount::new()).expect("room for a timer");
             let h = p
                 .handles
                 .lock()

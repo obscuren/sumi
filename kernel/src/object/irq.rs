@@ -153,7 +153,11 @@ pub fn init() {
 /// The handler of every device vector: fires its owner, if it has one, then EOI.
 fn device_interrupt(frame: &mut TrapFrame) {
     // The stub pushes the vector it was entered through: a device vector, < 256.
-    handle(frame.vector as u8);
+    let vector = frame.vector as u8;
+    #[cfg(feature = "ktest")]
+    crate::sched::budget::record(crate::sched::budget::Path::Irq, || handle(vector));
+    #[cfg(not(feature = "ktest"))]
+    handle(vector);
     apic::eoi();
 }
 
@@ -280,6 +284,8 @@ impl Irq {
     /// Interrupt context, under the table's lock (`_table`), which guards the pending flag; the
     /// `Arc` the handler upgraded is never the last one dropped here (see "Delivery").
     fn fire(irq: Arc<Irq>, _table: &Table<'_>) {
+        #[cfg(feature = "ktest")]
+        crate::sched::budget::step();
         if let Source::Isa { gsi, level: true } = irq.source {
             ioapic::mask(gsi);
         }

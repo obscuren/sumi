@@ -108,10 +108,11 @@ fn timer_of(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<Timer>,
 }
 
 /// `timer_create()`: creates a disarmed timer charged to the caller's job and returns its
-/// handle (with [`TIMER_RIGHTS`]).
+/// handle (with [`TIMER_RIGHTS`]). It counts for the caller until it dies (`NoMemory` past
+/// `TIMERS_PER_PROCESS`; see `timer`'s "How many").
 pub(super) fn timer_create() -> Result<u64, Error> {
     let process = sched::current_process().ok_or(Error::BadHandle)?;
-    let timer = Timer::new(&process.job)?;
+    let timer = Timer::new(&process.job, &process.timers)?;
     // The table gets a clone, so a failed insert frees nothing under the lock.
     let h = process
         .handles

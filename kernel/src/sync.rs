@@ -52,6 +52,10 @@ pub struct IrqSpinLock<T> {
 /// Fields drop in declaration order: the lock is released before interrupts are restored, so
 /// no handler can observe a held lock. Not `Send` (through [`IrqOff`]).
 pub struct IrqSpinGuard<'a, T> {
+    /// The hold's steps, measured in a deferred-work thread (ktest builds, `sched::budget`):
+    /// dropped first, while the lock is still held.
+    #[cfg(feature = "ktest")]
+    _hold: crate::sched::budget::Hold,
     guard: spin::MutexGuard<'a, T>,
     _irq: IrqOff,
 }
@@ -65,8 +69,11 @@ impl<T> IrqSpinLock<T> {
 
     pub fn lock(&self) -> IrqSpinGuard<'_, T> {
         let irq = IrqOff::new();
+        let guard = self.inner.lock();
         IrqSpinGuard {
-            guard: self.inner.lock(),
+            #[cfg(feature = "ktest")]
+            _hold: crate::sched::budget::Hold::begin(),
+            guard,
             _irq: irq,
         }
     }
@@ -90,18 +97,24 @@ impl<T> IrqSpinLock<T> {
         // SAFETY: by the caller's contract the holder (if any) never uses its guard again, so
         // releasing the lock on its behalf leaves no live access to the value.
         unsafe { self.inner.force_unlock() };
-        self.inner
-            .try_lock()
-            .map(|guard| IrqSpinGuard { guard, _irq: irq })
+        self.inner.try_lock().map(|guard| IrqSpinGuard {
+            #[cfg(feature = "ktest")]
+            _hold: crate::sched::budget::Hold::none(),
+            guard,
+            _irq: irq,
+        })
     }
 
     /// Like `lock`, but returns `None` instead of spinning if the lock is held.
     pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
         let irq = IrqOff::new();
         // On `None`, dropping `irq` restores the interrupt state.
-        self.inner
-            .try_lock()
-            .map(|guard| IrqSpinGuard { guard, _irq: irq })
+        self.inner.try_lock().map(|guard| IrqSpinGuard {
+            #[cfg(feature = "ktest")]
+            _hold: crate::sched::budget::Hold::begin(),
+            guard,
+            _irq: irq,
+        })
     }
 }
 

@@ -77,15 +77,20 @@
 //!   once if one is asserted. Every place that calls `wake_all` after a state change calls
 //!   [`ObserverList::notify`] too, after the object's own lock is released. So, as for
 //!   waiters, a change either comes before the check or its notify finds the observation.
-//! - **Bounded.** At most [`OBSERVERS_PER_HANDLE`] live observations per handle (`NoMemory`
-//!   beyond), so a loop that re-arms without consuming meets a clear error. Live means armed
-//!   or posted, with its port still there: [`observe`] frees the handle's dead ones (port
-//!   gone) as it counts.
+//! - **Bounded.** At most [`OBSERVERS_PER_HANDLE`] live observations per handle, and at most
+//!   [`OBSERVERS_PER_OBJECT`] per object through all its handles (`NoMemory` beyond either),
+//!   so a loop that re-arms without consuming meets a clear error, and no walk of an object's
+//!   list (`notify`'s, with interrupts off under the list's lock) passes more than
+//!   [`OBSERVERS_PER_OBJECT`] observations, whatever users hold (invariants W2, L7). Live
+//!   means armed or posted, with its port still there: [`observe`] walks the list and frees
+//!   every dead one (port gone, whichever handle made it) before it compares, so the list
+//!   keeps a count of what is on it ([`ObserverList`]'s `live`), which never passes the cap.
 //!
 //! **Who frees an observation.** Its state (armed, posted) and its place on its object's list
 //! are guarded by that list's lock; its place in a port's queue by the port's lock. Whoever
 //! takes it off its object's list frees it, and only these do, each under the list's lock:
 //! - `notify`, an armed one whose port is gone;
+//! - [`observe`], as it counts, any one whose port is gone (nobody can read its packet);
 //! - a cancel, an armed one, or a posted one whose packet it took back out of the port (or
 //!   whose port is gone, so that nobody can read the port's queue any more);
 //! - the `port_wait` that took its packet ([`consume`]), after dropping the port's lock.
@@ -170,7 +175,9 @@ use core::ptr;
 #[cfg(feature = "ktest")]
 use core::sync::atomic::Ordering;
 
-use sumi_abi::{Error, Handle, PACKET_SIGNAL, Packet, SIG_EXITED, WAIT_FOREVER};
+use sumi_abi::{
+    Error, Handle, OBSERVERS_PER_OBJECT, PACKET_SIGNAL, Packet, SIG_EXITED, WAIT_FOREVER,
+};
 use x86_64::instructions::interrupts;
 
 use super::Object;
@@ -259,6 +266,8 @@ impl WaiterList {
         let head = self.head.lock();
         let mut at = head.0;
         while !at.is_null() {
+            #[cfg(feature = "ktest")]
+            sched::budget::step();
             // SAFETY: a linked node stays valid and in place until it is unlinked, which needs
             // this list's lock, held here.
             let node = unsafe { &*at };
@@ -798,8 +807,15 @@ pub struct ObserverList {
     head: IrqSpinLock<Head>,
 }
 
-/// The first observation on a list (null: none).
-struct Head(*mut Observer);
+/// An observer list's state, under its lock.
+struct Head {
+    /// The first observation (null: none).
+    first: *mut Observer,
+    /// How many observations are on the list, armed or posted: at most
+    /// [`OBSERVERS_PER_OBJECT`], which [`observe`] checks (after freeing those whose port is
+    /// gone). So a walk of the list, `notify`'s included, never passes more than that many.
+    live: usize,
+}
 
 // SAFETY: the pointer is only followed under the list's lock (see `Observer`).
 unsafe impl Send for Head {}
@@ -892,7 +908,10 @@ impl ObserverList {
     /// An empty list, for a new object.
     pub fn new() -> Arc<ObserverList> {
         Arc::new(ObserverList {
-            head: IrqSpinLock::new(Head(ptr::null_mut())),
+            head: IrqSpinLock::new(Head {
+                first: ptr::null_mut(),
+                live: 0,
+            }),
         })
     }
 
@@ -963,13 +982,19 @@ impl ObserverList {
                 // Under the list's lock: a withdrawn signal is not posted (see `current`). An
                 // empty list has nothing to post, so `current`, which may take the object's
                 // own lock (a channel's core, on every write), is not called then.
-                let asserted = if list.head.0.is_null() { 0 } else { current() };
+                let asserted = if list.head.first.is_null() {
+                    0
+                } else {
+                    current()
+                };
                 let mut at = if asserted != 0 {
-                    list.head.0
+                    list.head.first
                 } else {
                     ptr::null_mut()
                 };
                 while !at.is_null() {
+                    #[cfg(feature = "ktest")]
+                    sched::budget::step();
                     // SAFETY: an observation on the list is live while the list's lock is
                     // held; its links are ours under it.
                     let (next, state) = unsafe {
@@ -1023,6 +1048,8 @@ impl ObserverList {
                 !at.is_null()
             };
             drop(freed);
+            #[cfg(feature = "ktest")]
+            tests::before_drop_kept(self, &kept);
             drop(kept);
             // A full batch: what was posted is posted now, so the next round goes on past it.
             if !full {
@@ -1036,7 +1063,7 @@ impl ObserverList {
     fn cancel(&self, owner: u64, handle: Handle) -> Freed {
         let mut freed = Freed::new();
         let mut list = self.lock();
-        let mut at = list.head.0;
+        let mut at = list.head.first;
         while !at.is_null() {
             // SAFETY: as in `notify`.
             let (next, state) = unsafe {
@@ -1090,16 +1117,18 @@ impl ObserverList {
         freed
     }
 
-    /// How many observations are on the list (ktest builds).
+    /// How many observations are on the list (ktest builds): counted, and checked against
+    /// the count the list keeps.
     #[cfg(feature = "ktest")]
     pub fn len(&self) -> usize {
         let list = self.lock();
-        let (mut n, mut at) = (0, list.head.0);
+        let (mut n, mut at) = (0, list.head.first);
         while !at.is_null() {
             n += 1;
             // SAFETY: as in `notify`.
             at = unsafe { (*(*at).links.get()).next };
         }
+        assert_eq!(n, list.head.live, "wait: an observer list miscounts");
         n
     }
 }
@@ -1115,12 +1144,13 @@ unsafe fn push(head: &mut Head, obs: *mut Observer) {
     unsafe {
         let links = &mut *(*obs).links.get();
         links.prev = ptr::null_mut();
-        links.next = head.0;
-        if !head.0.is_null() {
-            (*(*head.0).links.get()).prev = obs;
+        links.next = head.first;
+        if !head.first.is_null() {
+            (*(*head.first).links.get()).prev = obs;
         }
     }
-    head.0 = obs;
+    head.first = obs;
+    head.live += 1;
 }
 
 /// Unlinks `obs` from the list `head` belongs to.
@@ -1135,7 +1165,7 @@ unsafe fn remove(head: &mut Head, obs: *mut Observer) {
         let links = &mut *(*obs).links.get();
         let (prev, next) = (links.prev, links.next);
         if prev.is_null() {
-            head.0 = next;
+            head.first = next;
         } else {
             (*(*prev).links.get()).next = next;
         }
@@ -1145,6 +1175,7 @@ unsafe fn remove(head: &mut Head, obs: *mut Observer) {
         links.prev = ptr::null_mut();
         links.next = ptr::null_mut();
     }
+    head.live -= 1;
 }
 
 /// Makes a one-shot observation (`wait_async`): the first time `object` asserts any of
@@ -1154,10 +1185,11 @@ unsafe fn remove(head: &mut Head, obs: *mut Observer) {
 /// `job`.
 ///
 /// Links first, then checks the signals, posting at once if one is asserted. `WrongType` if
-/// `object` cannot be observed (see [`observers_of`]); `NoMemory` if `job` has no room or the
-/// handle has [`OBSERVERS_PER_HANDLE`] live observations already (its observations whose port
-/// is gone are freed as they are counted, and do not count); `BadHandle` if `handle` no
-/// longer names it (another thread closed or moved it meanwhile).
+/// `object` cannot be observed (see [`observers_of`]); `NoMemory` if `job` has no room, the
+/// handle has [`OBSERVERS_PER_HANDLE`] live observations already, or the object has
+/// [`OBSERVERS_PER_OBJECT`] (observations whose port is gone are freed as the list is walked,
+/// and do not count); `BadHandle` if `handle` no longer names it (another thread closed or
+/// moved it meanwhile). The walk passes at most [`OBSERVERS_PER_OBJECT`] observations.
 pub fn observe(
     object: &Object,
     owner: &Process,
@@ -1196,30 +1228,30 @@ pub fn observe(
         } else {
             let mut list = list.lock();
             let mut live = 0;
-            let mut at = list.head.0;
+            let mut at = list.head.first;
             while !at.is_null() {
                 // SAFETY: as in `notify`.
                 let o = unsafe { &*at };
                 // SAFETY: as in `notify`.
                 let next = unsafe { (*o.links.get()).next };
-                if o.owner == owner.pid && o.handle == handle {
-                    if o.port.strong_count() == 0 {
-                        // Its port is gone: armed, it can never post; posted, nobody can read
-                        // the packet, and nobody walks the dead port's queue. It does not
-                        // count, and goes now.
-                        // SAFETY: on this list, whose lock is held; once off it, nothing
-                        // reaches it (see "Who frees an observation").
-                        unsafe {
-                            remove(&mut list.head, at);
-                            dead.push(at);
-                        }
-                    } else {
-                        live += 1;
+                if o.port.strong_count() == 0 {
+                    // Its port is gone (whichever handle made it): armed, it can never post;
+                    // posted, nobody can read the packet, and nobody walks the dead port's
+                    // queue. It does not count, and goes now.
+                    // SAFETY: on this list, whose lock is held; once off it, nothing reaches
+                    // it (see "Who frees an observation").
+                    unsafe {
+                        remove(&mut list.head, at);
+                        dead.push(at);
                     }
+                } else if o.owner == owner.pid && o.handle == handle {
+                    live += 1;
                 }
                 at = next;
             }
-            if live >= OBSERVERS_PER_HANDLE {
+            // Both counts under this lock, so neither can be passed by observations made
+            // through other handles (or other processes) at the same time.
+            if live >= OBSERVERS_PER_HANDLE || list.head.live >= OBSERVERS_PER_OBJECT {
                 Err(Error::NoMemory)
             } else {
                 // SAFETY: under the list's lock; `obs` is new and on no list.
@@ -1288,7 +1320,10 @@ pub(crate) mod tests {
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-    use sumi_abi::{Error, JobLimits, MSG_MAX_BYTES, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE};
+    use sumi_abi::{
+        Error, JobLimits, MSG_MAX_BYTES, OBSERVERS_PER_OBJECT, SIG_PEER_CLOSED, SIG_READABLE,
+        SIG_WRITABLE,
+    };
 
     use super::*;
     use crate::arch::x86_64::percpu::{self, MAX_CPUS};
@@ -1334,6 +1369,64 @@ pub(crate) mod tests {
             sched::sleep(1_000_000);
         }
         FIRE_IN_WINDOW.store(false, Ordering::SeqCst);
+    }
+
+    /// The observer list (its address) whose next notify that posted something pauses before
+    /// it drops the ports it kept (0: none), until [`release_kept`] (at most 10 s), with
+    /// [`KEPT_HELD`] set meanwhile: so a test can close a port's last handle while a notify
+    /// holds it.
+    static HOLD_KEPT_FOR: AtomicUsize = AtomicUsize::new(0);
+    static KEPT_HELD: AtomicBool = AtomicBool::new(false);
+
+    /// The pause of a notify of `list` before it drops `kept` (see [`HOLD_KEPT_FOR`]). No lock
+    /// is held there and interrupts are on: it yields.
+    pub(super) fn before_drop_kept(list: &ObserverList, kept: &[Option<Arc<Port>>]) {
+        if !kept.iter().any(Option::is_some)
+            || HOLD_KEPT_FOR
+                .compare_exchange(
+                    ptr::from_ref(list).addr(),
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+        {
+            return;
+        }
+        KEPT_HELD.store(true, Ordering::SeqCst);
+        let start = time::nanos_since_boot();
+        while KEPT_HELD.load(Ordering::SeqCst) {
+            if time::nanos_since_boot().saturating_sub(start) >= 10_000_000_000 {
+                KEPT_HELD.store(false, Ordering::SeqCst);
+                break;
+            }
+            sched::yield_now();
+        }
+    }
+
+    /// Makes the next notify of `list` that posts something pause before it drops the ports it
+    /// kept.
+    pub(crate) fn hold_kept(list: &ObserverList) {
+        KEPT_HELD.store(false, Ordering::SeqCst);
+        HOLD_KEPT_FOR.store(ptr::from_ref(list).addr(), Ordering::SeqCst);
+    }
+
+    /// Returns once a notify pauses as [`hold_kept`] asked (at most 10 s, else panics). Spins
+    /// with `yield_now`, never sleeping (the notify may be a held core's deferred work).
+    pub(crate) fn wait_kept_held() {
+        let start = time::nanos_since_boot();
+        while !KEPT_HELD.load(Ordering::SeqCst) {
+            assert!(
+                time::nanos_since_boot().saturating_sub(start) < 10_000_000_000,
+                "wait: no notify paused before dropping what it kept"
+            );
+            sched::yield_now();
+        }
+    }
+
+    /// Lets the paused notify go on and drop what it kept.
+    pub(crate) fn release_kept() {
+        KEPT_HELD.store(false, Ordering::SeqCst);
     }
 
     /// The observer list (its address) whose notifies [`notifying`] records; 0 for none.
@@ -1748,6 +1841,58 @@ pub(crate) mod tests {
         p.close_handle(hb).expect("the handle is open");
         assert_eq!(list.len(), 0);
         drop((p, a, list));
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(observers_per_object_capped, {
+        // 17 handles to one channel end: 64 observations through each of the first 16 fill the
+        // object's 1024, and the 17th handle's first is `NoMemory`. Closing one handle cancels
+        // its 64 and makes room. Observations whose port is gone do not count, whichever handle
+        // made them.
+        let job = job();
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        let p = process(&job);
+        let object = Object::Channel(b.clone());
+        let list = observers_of(&object).expect("an end has observers").clone();
+        let handles: alloc::vec::Vec<Handle> = (0..OBSERVERS_PER_OBJECT / OBSERVERS_PER_HANDLE + 1)
+            .map(|_| hold(&p, b.clone()))
+            .collect();
+        let (&last, filled) = handles.split_last().expect("17 handles");
+        let fill = |port: &Arc<Port>, through: &[Handle]| {
+            for (i, &h) in through.iter().enumerate() {
+                for k in 0..OBSERVERS_PER_HANDLE {
+                    let key = (i * OBSERVERS_PER_HANDLE + k) as u64;
+                    observe(&object, &p, h, SIG_READABLE, port, key, &job).expect("room");
+                }
+            }
+        };
+        let port = Port::new(&job).expect("room for a port");
+        fill(&port, filled);
+        assert_eq!(list.len(), OBSERVERS_PER_OBJECT);
+        let full = observe(&object, &p, last, SIG_READABLE, &port, 9999, &job);
+        assert_eq!(full, Err(Error::NoMemory), "the object's cap");
+        p.close_handle(filled[3]).expect("the handle is open");
+        assert_eq!(list.len(), OBSERVERS_PER_OBJECT - OBSERVERS_PER_HANDLE);
+        observe(&object, &p, last, SIG_READABLE, &port, 9999, &job).expect("room again");
+        // With the port gone, all of them are dead: another 16 handles fill the cap again.
+        drop(port);
+        let port = Port::new(&job).expect("room for a port");
+        let open: alloc::vec::Vec<Handle> = handles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &h)| (i != 3).then_some(h))
+            .collect();
+        fill(&port, &open);
+        assert_eq!(list.len(), OBSERVERS_PER_OBJECT);
+        let extra = hold(&p, b.clone());
+        let full = observe(&object, &p, extra, SIG_READABLE, &port, 9999, &job);
+        assert_eq!(full, Err(Error::NoMemory), "the object's cap, again");
+        p.close_handle(extra).expect("the handle is open");
+        for h in open {
+            p.close_handle(h).expect("the handle is open");
+        }
+        assert_eq!(list.len(), 0);
+        drop((object, list, port, p, a, b));
         assert_eq!(job.usage(), JobLimits::default());
     });
 }

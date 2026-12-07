@@ -6,7 +6,9 @@
 //!   links it into the port and never allocates or fails. They form an intrusive doubly linked
 //!   list, so a cancel can take one back out from anywhere in it.
 //! - **user packets** (`port_queue`), allocated and charged ([`PACKET_BYTES`]) to the caller's
-//!   job until read or the port dies.
+//!   job until read or the port dies. At most [`PORT_USER_PACKETS_MAX`] at a time (invariant
+//!   W7): past it `queue_user` is `ShouldWait`, as a full channel is. Signal packets need no
+//!   such limit: each is part of an observation, and those are limited already.
 //!
 //! Each packet gets a sequence number when it is queued; a take picks the head of the two
 //! lists with the lower one.
@@ -43,7 +45,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::ptr;
 
-use sumi_abi::{Error, Handle, PACKET_USER, Packet};
+use sumi_abi::{Error, Handle, PACKET_USER, PORT_USER_PACKETS_MAX, Packet};
 use x86_64::instructions::interrupts;
 
 use super::job::{Charge, ChargeKind, Job, entry_bytes};
@@ -71,7 +73,8 @@ struct Queue {
     /// The oldest and newest signal packet, linked through their [`PacketLink`]s.
     first: *mut Observer,
     last: *mut Observer,
-    /// The user packets, oldest first.
+    /// The user packets, oldest first; the list keeps their count, at most
+    /// [`PORT_USER_PACKETS_MAX`].
     user: LinkedList<UserPacket>,
     /// The sequence number of the next packet queued.
     next_seq: u64,
@@ -302,7 +305,7 @@ impl Port {
 
     /// Queues `packet` as a user packet (`kind` [`PACKET_USER`], reserved word 0), charged
     /// ([`PACKET_BYTES`]) to `job` until it is read or the port dies. `NoMemory` if `job` has
-    /// no room.
+    /// no room; `ShouldWait` if the port holds [`PORT_USER_PACKETS_MAX`] user packets already.
     pub fn queue_user(&self, job: &Arc<Job>, packet: Packet) -> Result<(), Error> {
         let charge = Job::charge(job, ChargeKind::KernelBytes, PACKET_BYTES)?;
         // Allocated here, before the lock; linked under it without allocating.
@@ -318,6 +321,12 @@ impl Port {
         });
         {
             let mut q = self.queue.lock();
+            if q.user.len() >= PORT_USER_PACKETS_MAX {
+                drop(q);
+                // Freed (with its charge) with no lock held.
+                drop(one);
+                return Err(Error::ShouldWait);
+            }
             if let Some(p) = one.front_mut() {
                 p.seq = q.next_seq;
             }
@@ -339,6 +348,8 @@ impl Port {
     /// `obs` is live, posted (by the caller, under its list's lock), its port is this one, and
     /// its packet is not queued.
     pub(super) unsafe fn post(&self, obs: *mut Observer, packet: Packet) {
+        #[cfg(feature = "ktest")]
+        sched::budget::step();
         {
             let mut q = self.queue.lock();
             // SAFETY: the caller's guarantees; the port's lock is held.
@@ -573,6 +584,8 @@ impl Drop for Port {
             !wait::observer_lock_held(),
             "port: torn down under an observer list's lock"
         );
+        #[cfg(feature = "ktest")]
+        tests::dropping(self);
         // The user packets go with the queue. The signal packets still linked are left as they
         // are: their observations are freed by whoever takes them off their lists.
     }
@@ -582,7 +595,7 @@ impl Drop for Port {
 mod tests {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
     use sumi_abi::{
         Error, JobLimits, PACKET_SIGNAL, Packet, SIG_EXITED, SIG_READABLE, SIG_SIGNALED,
@@ -598,12 +611,39 @@ mod tests {
     use crate::object::wait::{self, Waitable, deadline_after, observe, observers_of};
     use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
     use crate::sched::deferred::DEFERRED_BATCH;
-    use crate::sched::deferred::tests::{hold_before_deliver, release, wait_held};
+    use crate::sched::deferred::tests::{
+        hold_before_deliver, in_deferred_thread, release, wait_held,
+    };
     use crate::sched::{self, ExitStatus, ThreadId, ThreadState};
     use crate::time;
     use crate::user::identity::Identity;
     use crate::user::process;
     use crate::user::{TEST_EXIT_ZERO_ELF, TEST_PORT_RULES_ELF};
+
+    /// The port (its address) whose teardown [`dropping`] records in [`DROPPED`]; 0 for none.
+    static DROP_WATCH: AtomicUsize = AtomicUsize::new(0);
+    /// How the watched port was torn down: [`NOT_YET`], [`IN_DEFERRED`] (in a deferred-work
+    /// thread, with interrupts on) or [`ELSEWHERE`].
+    static DROPPED: AtomicU32 = AtomicU32::new(NOT_YET);
+    const NOT_YET: u32 = 0;
+    const IN_DEFERRED: u32 = 1;
+    const ELSEWHERE: u32 = 2;
+
+    /// Records where `port` is torn down, if it is the watched one.
+    pub(super) fn dropping(port: &Port) {
+        let me = ptr::from_ref(port).addr();
+        if DROP_WATCH
+            .compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let how = if interrupts::are_enabled() && in_deferred_thread() {
+                IN_DEFERRED
+            } else {
+                ELSEWHERE
+            };
+            DROPPED.store(how, Ordering::SeqCst);
+        }
+    }
 
     /// How the reader of a signal packet pauses between taking it and consuming it, to widen
     /// the window a close can fall into: 0 not at all, [`HOLD`] until [`RELEASE`] is set (at
@@ -1146,7 +1186,7 @@ mod tests {
         }
         let timers: Vec<(Arc<Timer>, Handle)> = (0..TIMERS as u64)
             .map(|key| {
-                let timer = Timer::new(&job).expect("room for a timer");
+                let timer = Timer::new(&job, &p.timers).expect("room for a timer");
                 let h = p
                     .handles
                     .lock()
@@ -1205,6 +1245,75 @@ mod tests {
             drop(timer);
         }
         drop(p);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(port_last_dropped_by_deferred_thread, {
+        // Review Focus 3, the last reference: a timer's fire, in the deferred-work thread, has
+        // upgraded the observation's port and posted to it, and pauses holding it; the port's
+        // last handle closes meanwhile. The thread's drop of what it kept is then the port's
+        // last reference: the port is torn down there, with interrupts on, freeing its user
+        // packets and their charges, and the job's usage returns to where it started.
+        const USER_PACKETS: usize = 100;
+        let job = job();
+        let p = process(&job);
+        let port = Port::new(&job).expect("room for a port");
+        let hp = p
+            .handles
+            .lock()
+            .insert(Object::Port(port.clone()), sumi_abi::PORT_RIGHTS)
+            .expect("room for a handle");
+        for key in 0..USER_PACKETS as u64 {
+            port.queue_user(&job, user(key)).expect("room for a packet");
+        }
+        let timer = Timer::new(&job, &p.timers).expect("room for a timer");
+        let h = p
+            .handles
+            .lock()
+            .insert(Object::Timer(timer.clone()), TIMER_RIGHTS)
+            .expect("room for a handle");
+        let object = Object::Timer(timer.clone());
+        observe(&object, &p, h, SIG_SIGNALED, &port, 1, &job).expect("room");
+        let list = timer.observers().clone();
+        wait::tests::hold_kept(&list);
+        DROPPED.store(NOT_YET, Ordering::SeqCst);
+        DROP_WATCH.store(Arc::as_ptr(&port).addr(), Ordering::SeqCst);
+        timer.set(time::nanos_since_boot() + 20_000_000);
+        wait::tests::wait_kept_held();
+        assert_eq!(port.len(), USER_PACKETS + 1, "the packet was posted");
+        let weak = Arc::downgrade(&port);
+        drop(port);
+        p.close_handle(hp).expect("the handle is open");
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "only the paused notify holds the port"
+        );
+        assert_eq!(DROPPED.load(Ordering::SeqCst), NOT_YET);
+        let before = job.usage().kernel_bytes;
+        wait::tests::release_kept();
+        let start = time::nanos_since_boot();
+        while DROPPED.load(Ordering::SeqCst) == NOT_YET {
+            assert!(
+                time::nanos_since_boot() - start < 5_000_000_000,
+                "the paused notify never dropped the port"
+            );
+            sched::sleep(1_000_000);
+        }
+        assert_eq!(
+            DROPPED.load(Ordering::SeqCst),
+            IN_DEFERRED,
+            "torn down outside the deferred-work thread, or with interrupts off"
+        );
+        assert!(weak.upgrade().is_none());
+        // The port and its user packets are freed, with their charges.
+        let freed = PORT_BYTES + USER_PACKETS as u64 * PACKET_BYTES;
+        assert_eq!(job.usage().kernel_bytes, before - freed);
+        // The posted observation, its port gone, goes with its handle.
+        assert_eq!(list.len(), 1);
+        p.close_handle(h).expect("the handle is open");
+        assert_eq!(list.len(), 0);
+        drop((object, timer, list, weak, p));
         assert_eq!(job.usage(), JobLimits::default());
     });
 }

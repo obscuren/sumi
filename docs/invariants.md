@@ -343,7 +343,7 @@ Each lock takes a ticket; unlock serves the next ticket before waking; a killed 
 Processes, channel ends, memory objects and threads are moved out and dropped after unlocking. No last reference to anything is dropped in interrupt context: what a fire or a post upgraded is dropped by the deferred-work thread (S13), and an interrupt that finds its object already pending drops its duplicate reference under the irq table's lock, where it is provably not the last. Ports, timers and interrupt objects assert interrupts are on in their `Drop`, in all builds.
 *Why:* teardown frees memory, shoots down TLBs and takes other locks.
 *Where:* asserts in `Process::drop` process.rs, `End::drop` channel.rs, `Port::drop` port.rs, `Timer::drop` timer.rs, `Irq::drop` irq.rs, `Notify::drop` wait.rs; `Irq::fire` irq.rs.
-*Checked by:* `no_drop_under_spinlock`, `irq_closed_while_pending`, `port_closed_mid_batch`. **tested**
+*Checked by:* `no_drop_under_spinlock`, `irq_closed_while_pending`, `port_closed_mid_batch`, `port_last_dropped_by_deferred_thread` (the deferred-work thread drops a port's last reference). **tested**
 
 **L6. Lock order** (outermost first; take only in this direction, never two of the same kind).
 
@@ -360,7 +360,13 @@ Never: two run queues, two thread locks, two timer queues, two futex buckets; a 
 
 In interrupt context only these are taken: the tick takes its own core's timer queue (to look at the head, released at once) and, to kick, its deferred-work thread's waiter list, a thread's own lock and a run queue; a device interrupt takes the irq table, the I/O APIC's lock and its core's pending-interrupt list, and kicks the same way; the scheduler's own locks. No observer list, port queue, timer object's lock, job's lists lock or other waiter list is taken there, and nothing is torn down there.
 *Why:* two paths taking the same two locks in opposite orders deadlock two cores.
-*Where:* stated in object/wait.rs:132 ("Locks", the merged list) and kernel/src/sched/mod.rs:183. **convention** (no lock-order checker)
+*Where:* stated in object/wait.rs ("Locks", the merged list) and kernel/src/sched/mod.rs ("Locks"). **convention** (no lock-order checker)
+
+**L7. The work any stretch with interrupts off does is bounded by a constant, whatever users hold.**
+Counted in loop iterations ("steps"), never in time. The timer tick's deadline check takes at most 8 steps (it looks at the root of its core's timer heap and kicks); a device interrupt's handler at most 8 (it masks, counts, asserts, lists its object once and kicks); and the deferred-work thread holds any one spin lock for at most 1088 steps: one walk of a full observer list (at most 1024, W2) plus a heap operation's worth (a batch of at most 16 nodes from a heap of O(log n) depth). Everything users can make large is capped: observations per object (W2), user packets per port (W7), timers per process (W8).
+*Why:* an interrupt or a lock hold that grows with what a user holds lets one program stall a core, and every thread on it, for as long as it likes.
+*Where:* `check_deadlines` sched/mod.rs; `Irq::fire` irq.rs; `TimerQueue::take_due` sched/timer.rs; `ObserverList::notify` wait.rs. The step counters, `measure` and the per-hold count of a deferred-work thread are in `sched::budget` (ktest builds), with the budgets `TICK_STEP_BUDGET`, `IRQ_STEP_BUDGET` and `DEFERRED_HOLD_BUDGET`.
+*Checked by:* `interrupts_off_budget` (every limit full at once: 1024 timers due at one instant on one core, one of them observed 1024 times on a port holding 4096 user packets, and an interrupt object observed 1024 times; real ticks and a real self-IPI measured, then the drain), `heap_insert_is_logarithmic`. **tested**
 
 ## 8. Waiting
 
@@ -371,11 +377,11 @@ A waiter links itself into the object's waiter list, then checks the signals, an
 *Checked by:* `wait_rules`, `woken_waiter_rechecks`. **tested**
 
 **W2. An observation posts at most one packet, never a stale one, and is freed exactly once.**
-`wait_async` links the observation, then checks, and posts at once if the signal is already set. The packet is part of the observation, so posting never allocates or fails. A notify re-reads the signals under the list's lock, so a signal already withdrawn is not posted. At most 64 live observations per handle. Exactly one party frees each observation, decided under a lock.
+`wait_async` links the observation, then checks, and posts at once if the signal is already set. The packet is part of the observation, so posting never allocates or fails. A notify re-reads the signals under the list's lock, so a signal already withdrawn is not posted. At most 64 live observations per handle, and at most 1024 per object through all its handles (`wait_async` past either: `NoMemory`); observations whose port is gone do not count, and `wait_async` frees them as it counts. So no object's observer list ever holds more than 1024. Exactly one party frees each observation, decided under a lock.
 *Why:* otherwise signals are lost, a job's usage grows without bound, or memory is freed twice.
 A notify runs only in thread context with interrupts on (asserted); timer fires and interrupts are posted by the deferred-work thread (S13).
-*Where:* `observe`, `notify`, `cancel` wait.rs; `post` port.rs.
-*Checked by:* `many_observers_one_port`, `dead_port_frees_observations`, `late_write_notify_posts_current_signals`, `timer_posts_with_interrupts_on`. **tested**
+*Where:* `observe`, `notify`, `cancel` wait.rs (the per-object count is `ObserverList`'s `live`, kept under the list's lock); `post` port.rs.
+*Checked by:* `many_observers_one_port`, `dead_port_frees_observations`, `late_write_notify_posts_current_signals`, `timer_posts_with_interrupts_on`, `observers_per_object_capped`, `port_rules` (17 handles to one timer). **tested**
 
 **W3. Each port packet goes to exactly one taker, oldest taker first; a faulting copy loses nothing.**
 Threads in `port_wait` form a line; only the first may take a packet, and one leaving for any reason wakes the next if a packet remains. Packets come out oldest first. A packet is copied out before it leaves the queue; if the copy faults it stays at the head. User packets are charged to the queuing job until read.
@@ -400,6 +406,18 @@ Every set or cancel bumps the timer's generation; a fire acts, and a notify post
 *Why:* a re-arm racing a fire on another core would otherwise signal the old deadline.
 *Where:* `set`, `fire` kernel/src/object/timer.rs.
 *Checked by:* `stale_fire_posts_nothing`, `stale_fire_after_deferral`, `rearm_across_cores`, `closed_armed_timer_unlinks`. **tested**
+
+**W7. A port holds at most 4096 user packets.**
+`port_queue` on a port that holds 4096 user packets returns `ShouldWait`; reading one makes room for one. Signal packets are not counted: each is part of an observation, which W2 limits already.
+*Why:* a port's user packets are charged to the queuer's job, but without a cap one program could queue until its job runs dry, and a reader would face an unbounded backlog.
+*Where:* `Port::queue_user` port.rs (the count is the user list's length, checked under the port's lock).
+*Checked by:* `port_rules` (4096 succeed, the next is `ShouldWait`, one read makes room), `interrupts_off_budget`. **tested**
+
+**W8. A process has at most 1024 timer objects alive.**
+`timer_create` past 1024 returns `NoMemory`. Each process has a timer count; a timer takes one from its creator's count when it is made and gives it back only when it dies, so a timer moved into a message or another process still counts for its creator. The count is an atomic, exact across cores.
+*Why:* timers sit in the per-core timer queues; without a cap one program could fill a core's queue without bound.
+*Where:* `Timer::new`, `TimerCount` timer.rs; `Process::timers` process.rs; `timer_create` syscalls/port.rs.
+*Checked by:* `timer_rules` (1024 succeed, the next is `NoMemory`, closing one makes room, a timer passed to a child at spawn still counts until the child is killed), `interrupts_off_budget`. **tested**
 
 ## 9. Hardware
 
@@ -685,6 +703,5 @@ Rules that hold today only by convention, or that no test checks, and known ways
 - N9: `serve::Server`'s stall-and-retry loop: no boot reaches it (follow-ups, "User runtime and protocols").
 - D1: "exactly its device": nothing checks it.
 - D4, D5: the odd-notify refusal and the bring-up order are not tested.
-- **Interrupt-context `notify` cost (W2).** Closed by S13 (no notify runs in interrupt context; the deferred-work thread posts with interrupts on, preemptible between batches) and the hardening round's limits on observations (Task 4).
 - **Caps, not reservations (V5).** `ma` and `mizu` keep their memory only because the caps beside them sum to less than the root's pools, sized for QEMU's 512 MiB and pinned against hand-copied numbers. A smaller machine or a bigger ramdisk needs the numbers revisited, and a leak in one app can end the `apps` supervisor. Agenda item (c): reservations, or `ma` and `mizu` pre-growing their heaps, and per-app caps.
 - **`devdemo`'s retry paths.** Its retry after a lost device and after a read error other than `PeerClosed` is reached by no boot (the normal boot runs only its happy path), and if its own timer or watch call fails, retries wait for the next event. A demo only; not on the design agenda (follow-ups, "Left after the final review's fix wave").

@@ -10,10 +10,11 @@ use core::arch::asm;
 
 use sumi_rt::MsgInfo;
 use sumi_rt::{
-    Error, Handle, PACKET_SIGNAL, PACKET_USER, Packet, SIG_EXITED, SIG_READABLE, bootstrap,
-    channel_create, channel_read, channel_write, clock_get, deadline_after, handle_close,
-    handle_duplicate, port_create, port_queue, port_wait, port_wait_raw, rights, spawn,
-    spawn_thread, thread_exit, wait_async, wait_async_raw, wait_one,
+    Error, Handle, OBSERVERS_PER_OBJECT, PACKET_SIGNAL, PACKET_USER, PORT_USER_PACKETS_MAX, Packet,
+    SIG_EXITED, SIG_READABLE, SIG_SIGNALED, TIMER_RIGHTS, bootstrap, channel_create, channel_read,
+    channel_write, clock_get, deadline_after, handle_close, handle_duplicate, port_create,
+    port_queue, port_wait, port_wait_raw, rights, spawn, spawn_thread, thread_exit, timer_create,
+    wait_async, wait_async_raw, wait_one,
 };
 
 macro_rules! check {
@@ -271,5 +272,58 @@ fn main() -> i64 {
     check!(70, port_wait(p, 0) == Err(Error::TimedOut));
 
     check!(71, handle_close(p).is_ok());
+
+    // At most `PORT_USER_PACKETS_MAX` user packets in a port: past it `ShouldWait`, and reading
+    // one makes room for one.
+    let Ok(full) = port_create() else {
+        return 72;
+    };
+    for key in 0..PORT_USER_PACKETS_MAX as u64 {
+        check!(73, port_queue(full, &user(key, [0; 4])).is_ok());
+    }
+    check!(
+        74,
+        port_queue(full, &user(5000, [0; 4])) == Err(Error::ShouldWait)
+    );
+    check!(75, port_wait(full, 0).map(|got| got.key) == Ok(0));
+    check!(76, port_queue(full, &user(5001, [0; 4])).is_ok());
+    check!(
+        77,
+        port_queue(full, &user(5002, [0; 4])) == Err(Error::ShouldWait)
+    );
+    check!(78, handle_close(full).is_ok());
+
+    // At most `OBSERVERS_PER_OBJECT` live observations of one object, through all its handles:
+    // 17 handles to one timer, 64 observations through each of the first 16 fill it.
+    let (Ok(q), Ok(timer)) = (port_create(), timer_create()) else {
+        return 79;
+    };
+    let mut dups = [timer; OBSERVERS_PER_OBJECT / PER_HANDLE as usize + 1];
+    for dup in dups.iter_mut().skip(1) {
+        let Ok(h) = handle_duplicate(timer, TIMER_RIGHTS) else {
+            return 80;
+        };
+        *dup = h;
+    }
+    let (last, filled) = dups.split_last().expect("17 handles");
+    for (i, &h) in filled.iter().enumerate() {
+        for key in 0..PER_HANDLE {
+            check!(
+                81,
+                wait_async(h, SIG_SIGNALED, q, i as u64 * PER_HANDLE + key) == Ok(())
+            );
+        }
+    }
+    check!(
+        82,
+        wait_async(*last, SIG_SIGNALED, q, 9999) == Err(Error::NoMemory)
+    );
+    // Closing one handle cancels its 64: room again.
+    check!(83, handle_close(filled[3]).is_ok());
+    check!(84, wait_async(*last, SIG_SIGNALED, q, 9999) == Ok(()));
+    for (i, &h) in dups.iter().enumerate() {
+        check!(85, i == 3 || handle_close(h).is_ok());
+    }
+    check!(86, handle_close(q).is_ok());
     0
 }

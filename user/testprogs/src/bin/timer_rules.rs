@@ -2,13 +2,15 @@
 //! directly and through a port. Exits with 0 if every rule held, otherwise with the number of
 //! the first check that failed.
 //!
-//! Its bootstrap passes the debug log as `debug_log` (unused).
+//! Its bootstrap passes the debug log as `debug_log` (unused), a job it may spawn into as `job`,
+//! and a memory object holding the `blocker` image as `blocker`.
 #![no_std]
 #![no_main]
 
 use sumi_rt::{
-    Error, Handle, PACKET_SIGNAL, SIG_READABLE, SIG_SIGNALED, WAIT_FOREVER, clock_get,
-    deadline_after, handle_close, handle_duplicate, port_create, port_wait, rights, timer_cancel,
+    Error, Handle, PACKET_SIGNAL, SIG_EXITED, SIG_READABLE, SIG_SIGNALED, TIMERS_PER_PROCESS,
+    WAIT_FOREVER, bootstrap, channel_create, clock_get, deadline_after, handle_close,
+    handle_duplicate, port_create, port_wait, process_kill, rights, spawn, timer_cancel,
     timer_create, timer_set, wait_async, wait_one,
 };
 
@@ -32,8 +34,72 @@ fn signaled(t: Handle) -> bool {
     wait_one(t, SIG_SIGNALED, 0).is_ok_and(|s| s & SIG_SIGNALED != 0)
 }
 
+/// At most [`TIMERS_PER_PROCESS`] timers alive: past it `NoMemory`, and closing one makes
+/// room for one. A timer moved into another process (through that process's bootstrap
+/// channel) still counts for this one until it is destroyed. Returns 0, or the number of the
+/// check that failed.
+fn timers_per_process(job: Handle, blocker: Handle) -> i64 {
+    // Run first: this program holds no timer yet, so all of them are free.
+    let mut timers = [Handle(0); TIMERS_PER_PROCESS];
+    for t in &mut timers {
+        let Ok(h) = timer_create() else {
+            return 101;
+        };
+        *t = h;
+    }
+    check!(102, timer_create() == Err(Error::NoMemory));
+    check!(103, handle_close(timers[0]).is_ok());
+    let Ok(t) = timer_create() else {
+        return 104;
+    };
+    timers[0] = t;
+    check!(105, timer_create() == Err(Error::NoMemory));
+    // Moved into a child, which blocks holding it: it still counts here.
+    let Ok((chan, peer)) = channel_create() else {
+        return 106;
+    };
+    let Ok((_, child)) = spawn(
+        job,
+        blocker,
+        &[chan, timers[0]],
+        b"chan\0timer\0",
+        "blocker",
+        None,
+    ) else {
+        return 107;
+    };
+    check!(108, timer_create() == Err(Error::NoMemory));
+    // Destroyed with the child: room again.
+    check!(109, process_kill(child).is_ok());
+    check!(
+        110,
+        wait_one(child, SIG_EXITED, deadline_after(5 * SECOND)).is_ok()
+    );
+    let Ok(t) = timer_create() else {
+        return 111;
+    };
+    timers[0] = t;
+    for t in timers {
+        check!(112, handle_close(t).is_ok());
+    }
+    check!(
+        113,
+        handle_close(child).is_ok() && handle_close(peer).is_ok()
+    );
+    0
+}
+
 #[unsafe(no_mangle)]
 fn main() -> i64 {
+    let mut boot = bootstrap();
+    let (Some(job), Some(blocker)) = (boot.take("job"), boot.take("blocker")) else {
+        return 100;
+    };
+    let limit = timers_per_process(job, blocker);
+    if limit != 0 {
+        return limit;
+    }
+
     let Ok(t) = timer_create() else {
         return 1;
     };

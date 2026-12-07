@@ -136,8 +136,28 @@ pub fn create(cpu: u32) {
     assert!((cpu as usize) < MAX_CPUS, "deferred: no core {cpu}");
     let t = Thread::new("deferred", deferred_start, cpu as usize, KERNEL_PRIORITY)
         .unwrap_or_else(|| panic!("deferred: no memory for core {cpu}'s thread"));
+    #[cfg(feature = "ktest")]
+    THREADS[cpu as usize].store(Arc::as_ptr(&t).cast_mut(), Ordering::SeqCst);
     // It never exits, so it is never joined or reaped.
     enqueue_new(t, Placing::On(cpu));
+}
+
+/// Every core's deferred-work thread (ktest builds), by core index; null until made. Its
+/// threads never exit, so a pointer here always names one.
+#[cfg(feature = "ktest")]
+static THREADS: [core::sync::atomic::AtomicPtr<Thread>; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
+
+/// Whether `t` is a deferred-work thread (ktest builds). Takes no lock: `sched::budget` asks
+/// it as an `IrqSpinLock` is taken.
+#[cfg(feature = "ktest")]
+pub fn is_deferred(t: *const Thread) -> bool {
+    // Relaxed: each entry is written once, before its thread first runs (and so before it
+    // can be the running thread anywhere).
+    !t.is_null()
+        && THREADS
+            .iter()
+            .any(|p| core::ptr::eq(p.load(Ordering::Relaxed), t))
 }
 
 /// Entry of a deferred-work thread, reached through `context`'s trampoline on its first
@@ -232,7 +252,10 @@ pub fn listed(cpu: u32) -> usize {
 pub mod tests {
     use core::sync::atomic::Ordering;
 
+    use x86_64::instructions::interrupts;
+
     use super::CORES;
+    use crate::arch::x86_64::percpu;
     use crate::sched::yield_now;
     use crate::time;
 
@@ -269,6 +292,11 @@ pub mod tests {
     /// Lets core `cpu`'s deferred-work thread go on, and opens its gate.
     pub fn release(cpu: u32) {
         CORES[cpu as usize].gate.store(OPEN, Ordering::SeqCst);
+    }
+
+    /// Whether the running thread is a deferred-work thread.
+    pub fn in_deferred_thread() -> bool {
+        interrupts::without_interrupts(|| super::is_deferred(percpu::current().current_thread()))
     }
 
     /// The gate, in core `cpu`'s deferred-work thread: stops there if armed, until released

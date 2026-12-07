@@ -72,6 +72,7 @@ use crate::object::Object;
 use crate::object::channel::Bootstrap;
 use crate::object::handle::HandleTable;
 use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES, entry_bytes, remove_first};
+use crate::object::timer::{TIMER_COUNT_BYTES, TimerCount};
 use crate::object::wait::{self, ExitSignal, Freed, ObserverList, Waitable, WaiterList};
 use crate::sched::{self, ExitStatus, Thread, ThreadId, UserThread};
 use crate::sync::{IrqSpinLock, Mutex, MutexGuard};
@@ -145,12 +146,15 @@ pub struct Process {
     pub handles: IrqSpinLock<HandleTable>,
     /// Its threads, and how it ends (see "Threads" and "Life and death").
     threads: IrqSpinLock<ProcessThreads>,
+    /// How many timers it made are alive, at most `TIMERS_PER_PROCESS`: each holds one until
+    /// it dies, wherever its handles went (`timer`'s "How many").
+    pub timers: Arc<TimerCount>,
     /// How it ended, raised once it has (`SIG_EXITED`), and the threads waiting for that.
     end: Arc<ExitSignal>,
     /// While it runs: the process slot (`Processes`) and [`LIVE_BYTES`] (`KernelBytes`).
     live: IrqSpinLock<Option<[Charge; 2]>>,
-    /// The process object itself, [`PROCESS_ARC_BYTES`] plus its name and its exit signal,
-    /// until its last reference goes.
+    /// The process object itself, [`PROCESS_ARC_BYTES`] plus its name, its exit signal and
+    /// its timer count, until its last reference goes.
     _object: Charge,
     /// Its first thread, once started (ktest builds; 0 before).
     #[cfg(feature = "ktest")]
@@ -260,7 +264,7 @@ impl Process {
         let object = Job::charge(
             &job,
             ChargeKind::KernelBytes,
-            PROCESS_ARC_BYTES + name.len() as u64 + wait::EXIT_SIGNAL_BYTES,
+            PROCESS_ARC_BYTES + name.len() as u64 + wait::EXIT_SIGNAL_BYTES + TIMER_COUNT_BYTES,
         )?;
         let mut owned = String::new();
         owned
@@ -268,6 +272,7 @@ impl Process {
             .map_err(|_| Error::NoMemory)?;
         owned.push_str(name);
         let end = ExitSignal::new();
+        let timers = TimerCount::new();
         let pid = next_pid();
         Ok(Arc::new_cyclic(|me| {
             // Found through its job from now on (its entry cannot be upgraded until this
@@ -287,6 +292,7 @@ impl Process {
                     ending: None,
                 }),
                 end,
+                timers,
                 live: IrqSpinLock::new(Some([slot, live])),
                 _object: object,
                 #[cfg(feature = "ktest")]

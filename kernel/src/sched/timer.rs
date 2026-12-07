@@ -163,17 +163,13 @@ impl Fired {
     }
 }
 
-/// Link steps taken by [`TimerQueue::insert`] and `TimerQueue::remove_node` on every core
-/// (ktest builds): one per link followed down to a position, and one per sift.
-#[cfg(feature = "ktest")]
-static HEAP_STEPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Counts one link step ([`HEAP_STEPS`]; nothing outside ktest builds).
+/// Counts one link step of [`TimerQueue::insert`] or `TimerQueue::remove_node` (one per link
+/// followed down to a position, and one per sift) as a step of the interrupts-off budget
+/// (`sched::budget`, ktest builds; nothing otherwise).
 #[inline(always)]
 fn heap_step() {
-    // Relaxed: a count only a test reads, paired with no other access.
     #[cfg(feature = "ktest")]
-    HEAP_STEPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    super::budget::step();
 }
 
 /// Whether `a` leaves before `b`: the earlier deadline, or on equal deadlines the earlier
@@ -453,6 +449,8 @@ impl TimerQueue {
         let mut taken = 0;
         let mut timers = 0;
         while !self.root.is_null() {
+            #[cfg(feature = "ktest")]
+            super::budget::step();
             let node = self.root;
             // SAFETY: the root is linked here, so valid under our lock.
             if unsafe { (*node).deadline } > now {
@@ -634,11 +632,12 @@ mod tests {
 
     use x86_64::instructions::interrupts;
 
-    use super::{DEFERRED_BATCH, HEAP_STEPS, TimerNode, TimerQueue, less};
+    use super::{DEFERRED_BATCH, TimerNode, TimerQueue, less};
     use crate::arch::x86_64::percpu;
     use crate::klog::kinfo;
     use crate::ktest::ktest;
     use crate::object::wait::WaiterList;
+    use crate::sched::budget;
     use crate::sched::{
         ExitStatus, Thread, ThreadId, ThreadState, Wake, block_on, exit, join, occupy_other_cores,
         sleep, spawn_kernel, spawn_kernel_on, this_core, thread_state, tick, yield_now,
@@ -1131,28 +1130,15 @@ mod tests {
         check_heap(&queue);
         // SAFETY: in bounds (the last of `nodes`), not yet linked.
         let extra = unsafe { base.add(N) };
-        // The least of five, with interrupts off: other cores' queues bump the same counter.
-        let (mut insert, mut remove) = (u64::MAX, u64::MAX);
-        for _ in 0..5 {
-            let (i, r) = interrupts::without_interrupts(|| {
-                // SAFETY: not linked (taken out again below each time).
-                unsafe { (*extra).deadline = 0 };
-                // Relaxed: a count only this test reads; other cores' bumps only add.
-                let s0 = HEAP_STEPS.load(Ordering::Relaxed);
-                // SAFETY: as above. The earliest deadline: it sifts up from the bottom to the
-                // root.
-                unsafe { queue.insert(extra) };
-                let s1 = HEAP_STEPS.load(Ordering::Relaxed);
-                assert!(ptr::eq(queue.root, extra));
-                // SAFETY: linked just now. The root: the last node moves into its place and
-                // sifts down to the bottom.
-                unsafe { queue.remove_node(extra) };
-                let s2 = HEAP_STEPS.load(Ordering::Relaxed);
-                (s1 - s0, s2 - s1)
-            });
-            insert = insert.min(i);
-            remove = remove.min(r);
-        }
+        // SAFETY: not linked.
+        unsafe { (*extra).deadline = 0 };
+        // Counted on this core alone, with interrupts off (`budget::measure`).
+        // SAFETY: as above. The earliest deadline: it sifts up from the bottom to the root.
+        let ((), insert) = budget::measure(|| unsafe { queue.insert(extra) });
+        assert!(ptr::eq(queue.root, extra));
+        // SAFETY: linked just now. The root: the last node moves into its place and sifts down
+        // to the bottom.
+        let ((), remove) = budget::measure(|| unsafe { queue.remove_node(extra) });
         check_heap(&queue);
         kinfo!(tag: "timer", "a heap of {N}: an insert takes {insert} link steps, a removal {remove}");
         assert!(insert <= BOUND && remove <= BOUND, "not logarithmic");
