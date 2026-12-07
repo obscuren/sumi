@@ -1,14 +1,18 @@
-//! Build and run orchestration for Sumi: `cargo xtask <build|run|test>`.
+//! Build and run orchestration for Sumi: `cargo xtask <build|run|test|ktest|screenshot>`.
 
 mod image;
 mod qemu;
+mod runner;
 mod user;
 
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test --boots   (only the normal boot check and the services boot)\n       cargo xtask screenshot <out.png> [--after <secs>]";
+use qemu::{Console, Files};
+
+const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal boot check and the services boot)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -19,8 +23,10 @@ fn workspace_root() -> PathBuf {
 
 /// Takes `target/sumi/xtask.lock` exclusively, waiting for any other xtask run to release it.
 ///
-/// Every run rebuilds and boots the one shared `target/sumi/esp`, so concurrent runs would boot
-/// each other's images. Held until the returned file is dropped, i.e. across a whole command.
+/// Every run rebuilds the kernel into one shared target directory and boots from the shared
+/// `target/sumi/esp` or the boot directories under `target/sumi/boots`, so concurrent runs would
+/// boot each other's images. Held until the returned file is dropped, i.e. across a whole
+/// command (its parallel boots included).
 fn lock_esp(root: &Path) -> Result<File, String> {
     let dir = root.join("target/sumi");
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -59,14 +65,19 @@ fn run() -> Result<ExitCode, String> {
     if cmd == "screenshot" {
         return screenshot(args);
     }
+    if cmd == "ktest" {
+        return ktest(args);
+    }
     let mut cmdline = String::new();
     let mut headless = false;
     let mut timeout = None;
     let mut boots_only = false;
+    let mut jobs_flag = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--cmdline" => cmdline = args.next().ok_or("--cmdline needs a value")?,
             "--boots" => boots_only = true,
+            "--jobs" => jobs_flag = Some(args.next().ok_or("--jobs needs a value")?),
             "--headless" => headless = true,
             "--timeout" => {
                 let v = args.next().ok_or("--timeout needs a value")?;
@@ -79,6 +90,19 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
+    let jobs = if cmd == "test" {
+        let env = match std::env::var(JOBS_VAR) {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(e) => return Err(format!("{JOBS_VAR}: {e}")),
+        };
+        parse_jobs(jobs_flag.as_deref(), env.as_deref())?
+    } else if jobs_flag.is_some() {
+        return Err(format!("--jobs is for `cargo xtask test`\n{USAGE}"));
+    } else {
+        1
+    };
+
     let root = workspace_root();
     let _lock = lock_esp(&root)?;
     match cmd.as_str() {
@@ -88,22 +112,17 @@ fn run() -> Result<ExitCode, String> {
         }
         "run" => {
             image::build(&root, &cmdline, false, false)?;
-            write_disk(&root, false)?;
-            let status = qemu::run(
-                &root,
-                qemu::Mode::Interactive,
-                headless,
-                timeout,
-                qemu::CORES,
-            )?;
-            Ok(if status.success {
+            let files = Files::shared();
+            write_disk(&root.join(&files.disk), false)?;
+            let success = qemu::run(&root, &files, headless, timeout)?;
+            Ok(if success {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
             })
         }
-        "test" if boots_only => boots(&root),
-        "test" => test(&root),
+        "test" if boots_only => boots(&root, jobs),
+        "test" => test(&root, jobs),
         _ => Err(format!("unknown command `{cmd}`\n{USAGE}")),
     }
 }
@@ -127,7 +146,7 @@ fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String
     let root = workspace_root();
     let _lock = lock_esp(&root)?;
     image::build(&root, "", false, false)?;
-    write_disk(&root, false)?;
+    write_disk(&root.join(qemu::DISK_IMAGE), false)?;
     qemu::screenshot(&root, &out, after)?;
     println!("xtask: wrote {}", out.display());
     Ok(ExitCode::SUCCESS)
@@ -149,33 +168,227 @@ fn disk_image() -> Vec<u8> {
     disk
 }
 
-/// Writes the virtio disk's image ([`qemu::DISK_IMAGE`]): afresh if `fresh` (before every
-/// test boot), else only if it is missing (`run` keeps what an earlier run wrote).
-fn write_disk(root: &Path, fresh: bool) -> Result<(), String> {
-    let path = root.join(qemu::DISK_IMAGE);
+/// Writes the virtio disk's image at `path`: afresh if `fresh` (before every test boot), else
+/// only if it is missing (`run` keeps what an earlier run wrote to [`qemu::DISK_IMAGE`]).
+fn write_disk(path: &Path, fresh: bool) -> Result<(), String> {
     if !fresh && path.exists() {
         return Ok(());
     }
-    fs::write(&path, disk_image()).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    fs::write(path, disk_image()).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Seconds each test boot may take (QEMU under TCG is slow).
 const TEST_TIMEOUT: u64 = 120;
 
-/// Boots the ktest kernel once with `cmdline` on `cores` cores; returns whether it exited
-/// successfully and its output.
-fn boot_ktest(root: &Path, cmdline: &str, cores: u32) -> Result<qemu::Status, String> {
-    image::build(root, cmdline, true, false)?;
-    write_disk(root, true)?;
-    let status = qemu::run(root, qemu::Mode::Test, true, Some(TEST_TIMEOUT), cores)?;
+/// The environment variable that sets how many test boots run at once (`--jobs` wins).
+const JOBS_VAR: &str = "SUMI_TEST_JOBS";
+
+/// How many test boots run at once unless `--jobs` or [`JOBS_VAR`] says otherwise.
+const DEFAULT_JOBS: usize = 3;
+
+/// How many test boots run at once: the `--jobs` value if given, else [`JOBS_VAR`]'s (unset or
+/// empty: [`DEFAULT_JOBS`]); at least 1.
+fn parse_jobs(flag: Option<&str>, env: Option<&str>) -> Result<usize, String> {
+    let (value, from) = match (flag, env) {
+        (Some(v), _) => (v, "--jobs"),
+        (None, Some(v)) if !v.trim().is_empty() => (v, JOBS_VAR),
+        _ => return Ok(DEFAULT_JOBS),
+    };
+    match value.trim().parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!(
+            "bad {from} value `{value}`: a number of boots, at least 1"
+        )),
+    }
+}
+
+/// Where each test boot keeps its own files ([`Files::in_dir`]), in a directory named after
+/// the boot, relative to the workspace root.
+const BOOTS_DIR: &str = "target/sumi/boots";
+
+/// A boot name for the boot of the test `test`: `prefix` and the test's path without the
+/// crate (`::` as `.`; anything but letters, digits, `_`, `-` and `.` as `_`), so that it can
+/// name a directory QEMU takes ([`Files`]).
+fn boot_name(prefix: &str, test: &str) -> String {
+    let path = test.strip_prefix("sumi_kernel::").unwrap_or(test);
+    let path: String = path
+        .replace("::", ".")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{prefix}.{path}")
+}
+
+/// The files of the boot `name` in its own directory under [`BOOTS_DIR`] (made if missing),
+/// with a fresh virtio disk.
+fn boot_files(root: &Path, name: &str) -> Result<Files, String> {
+    let dir = Path::new(BOOTS_DIR).join(name);
+    fs::create_dir_all(root.join(&dir))
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let files = Files::in_dir(&dir);
+    write_disk(&root.join(&files.disk), true)?;
+    Ok(files)
+}
+
+/// A line a test boot's report prints.
+enum Message {
+    /// To stdout.
+    Out(String),
+    /// To stderr.
+    Err(String),
+}
+
+/// What a test boot reports once it is done, printed in order with the others ([`run_boots`]).
+struct Outcome {
+    name: String,
+    took: Duration,
+    /// The boot's serial output, if kept rather than echoed as it came.
+    transcript: String,
+    messages: Vec<Message>,
+    ok: bool,
+}
+
+impl Outcome {
+    /// A line for stdout.
+    fn pass(&mut self, line: String) {
+        self.messages.push(Message::Out(line));
+    }
+
+    /// A line for stderr that does not decide the outcome by itself.
+    fn note(&mut self, line: String) {
+        self.messages.push(Message::Err(line));
+    }
+
+    /// A line for stderr, and the boot failed.
+    fn fail(&mut self, line: String) {
+        self.note(line);
+        self.ok = false;
+    }
+
+    /// Prints the transcript, the messages and the time the boot took.
+    fn print(&self) {
+        print!("{}", self.transcript);
+        for m in &self.messages {
+            match m {
+                Message::Out(line) => println!("{line}"),
+                Message::Err(line) => eprintln!("{line}"),
+            }
+        }
+        println!("xtask: {} took {:.1}s", self.name, self.took.as_secs_f64());
+    }
+}
+
+/// A test boot for [`run_boots`].
+type BootTask<'a> = runner::Task<'a, Outcome>;
+
+/// Where a test boot runs: the workspace root, its own files ([`boot_files`]) and where its
+/// serial output goes.
+struct Place<'a> {
+    root: &'a Path,
+    files: Files,
+    console: Console,
+}
+
+/// The check of a test boot ([`boot`]).
+trait Check<'a>:
+    FnOnce(&runner::Spawner<'_, 'a, Outcome>, &Place, &mut Outcome) -> Result<(), String> + Send + 'a
+{
+}
+
+impl<'a, F> Check<'a> for F where
+    F: FnOnce(&runner::Spawner<'_, 'a, Outcome>, &Place, &mut Outcome) -> Result<(), String>
+        + Send
+        + 'a
+{
+}
+
+/// A test boot named `name`: `check` boots it in its [`Place`] and records its result in the
+/// outcome. An error from `check` (the files, QEMU not starting) fails the boot with that
+/// error. The serial output is echoed as it comes if `live`, else kept for the report.
+fn boot<'a>(root: &'a Path, live: bool, name: String, check: impl Check<'a>) -> BootTask<'a> {
+    Box::new(move |spawner| {
+        let started = Instant::now();
+        let console = if live {
+            Console::live()
+        } else {
+            Console::kept()
+        };
+        let mut outcome = Outcome {
+            name,
+            took: Duration::ZERO,
+            transcript: String::new(),
+            messages: Vec::new(),
+            ok: true,
+        };
+        let result = boot_files(root, &outcome.name).and_then(|files| {
+            let place = Place {
+                root,
+                files,
+                console: console.clone(),
+            };
+            check(spawner, &place, &mut outcome)
+        });
+        if let Err(e) = result {
+            outcome.fail(format!("xtask: {e}"));
+        }
+        outcome.transcript = console.take();
+        outcome.took = started.elapsed();
+        outcome
+    })
+}
+
+/// Runs `tasks` (and the boots they add) at most `jobs` at a time and prints each one's report
+/// in order as soon as it and those before it are done; whether all passed.
+fn run_boots(jobs: usize, tasks: Vec<BootTask<'_>>) -> bool {
+    let mut ok = true;
+    runner::run(jobs, tasks, |result| match result {
+        Ok(outcome) => {
+            outcome.print();
+            ok &= outcome.ok;
+        }
+        Err(e) => {
+            eprintln!("xtask: a test boot {e}");
+            ok = false;
+        }
+    });
+    ok
+}
+
+/// Boots `image` with `cmdline` on `cores` cores in `place`, for up to `timeout` seconds,
+/// passing each serial line to `on_line`; returns whether it exited successfully and its
+/// output, and notes in `outcome` how it failed.
+fn boot_ktest(
+    place: &Place,
+    image: &image::Image,
+    cmdline: &str,
+    cores: u32,
+    timeout: u64,
+    outcome: &mut Outcome,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<qemu::Status, String> {
+    image::assemble(place.root, image, cmdline, &place.files)?;
+    let status = qemu::run_test(
+        place.root,
+        &place.files,
+        timeout,
+        cores,
+        &place.console,
+        on_line,
+    )?;
     if !status.success {
         match status.code {
-            Some(c) => {
-                eprintln!("xtask: boot (cmdline `{cmdline}`, -smp {cores}) exited with code {c}")
-            }
-            None => eprintln!(
-                "xtask: boot (cmdline `{cmdline}`, -smp {cores}) timed out after {TEST_TIMEOUT}s"
-            ),
+            Some(c) => outcome.note(format!(
+                "xtask: boot (cmdline `{cmdline}`, -smp {cores}) exited with code {c}"
+            )),
+            None => outcome.note(format!(
+                "xtask: boot (cmdline `{cmdline}`, -smp {cores}) timed out after {timeout}s"
+            )),
         }
     }
     Ok(status)
@@ -258,16 +471,17 @@ fn fail_on(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'stati
 /// Seconds the normal boot check may take.
 const NORMAL_BOOT_TIMEOUT: u64 = 120;
 
-/// Boots the normal (non-test) kernel and ramdisk and checks [`NORMAL_BOOT`].
-fn normal_boot_check(root: &Path) -> Result<(), String> {
-    image::build(root, "", false, false)?;
-    write_disk(root, true)?;
+/// Boots the normal (non-test) kernel and ramdisk (`image`) in `place` and checks
+/// [`NORMAL_BOOT`].
+fn normal_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    image::assemble(place.root, image, "", &place.files)?;
     qemu::run_until(
-        qemu::headless_command(root, qemu::CORES),
+        qemu::headless_command(place.root, &place.files, qemu::CORES),
         NORMAL_BOOT,
         &fail_on(NORMAL_BOOT_FAIL_ON),
-        std::time::Duration::from_secs(NORMAL_BOOT_TIMEOUT),
+        Duration::from_secs(NORMAL_BOOT_TIMEOUT),
         None,
+        &place.console,
     )
 }
 
@@ -352,47 +566,81 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
 /// Seconds the services boot may take.
 const SERVICES_BOOT_TIMEOUT: u64 = 300;
 
-/// The services boot's QEMU monitor socket (for `Step::Monitor`).
-const MONITOR_SOCKET: &str = "target/sumi/mon.sock";
+/// The services boot's QEMU monitor socket (for `Step::Monitor`), in its boot directory.
+const MONITOR_SOCKET: &str = "mon.sock";
 
-/// Boots the normal kernel with the test ramdisk (`user/testconf/services.conf` and the test
-/// services) and a fresh disk, and checks [`SERVICES_BOOT`].
-fn services_boot_check(root: &Path) -> Result<(), String> {
-    image::build(root, "", false, true)?;
-    write_disk(root, true)?;
-    let monitor = root.join(MONITOR_SOCKET);
-    let mut cmd = qemu::headless_command(root, qemu::CORES);
+/// Boots the normal kernel with the test ramdisk (`image`: `user/testconf/services.conf` and
+/// the test services) in `place` with a fresh disk, and checks [`SERVICES_BOOT`].
+fn services_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    image::assemble(place.root, image, "", &place.files)?;
+    let dir = place
+        .files
+        .esp
+        .parent()
+        .expect("a boot's ESP is in its directory");
+    let monitor = place.root.join(dir).join(MONITOR_SOCKET);
+    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
     cmd.arg("-monitor")
         .arg(format!("unix:{},server,nowait", monitor.display()));
     qemu::run_until(
         cmd,
         SERVICES_BOOT,
         &fail_on(SERVICES_BOOT_FAIL_ON),
-        std::time::Duration::from_secs(SERVICES_BOOT_TIMEOUT),
+        Duration::from_secs(SERVICES_BOOT_TIMEOUT),
         Some(&monitor),
+        &place.console,
     )
 }
 
-/// `cargo xtask test --boots`: only the normal boot check and the services boot, for running
-/// them again and again (no host tests, no ktests).
-fn boots(root: &Path) -> Result<ExitCode, String> {
-    let normal = normal_boot_check(root)
-        .inspect_err(|e| eprintln!("xtask: normal boot check failed: {e}"))
-        .is_ok();
-    if normal {
-        println!("xtask: normal boot check passed");
-    }
-    let services = services_boot_check(root)
-        .inspect_err(|e| eprintln!("xtask: services boot failed: {e}"))
-        .is_ok();
-    if services {
-        println!("xtask: services boot passed");
-    }
-    Ok(if normal && services {
+/// The normal boot check ([`normal_boot_check`]) and the services boot
+/// ([`services_boot_check`]) as test boots.
+fn service_boots<'a>(
+    root: &'a Path,
+    live: bool,
+    normal: &'a image::Image,
+    services: &'a image::Image,
+) -> Vec<BootTask<'a>> {
+    vec![
+        boot(root, live, "normal".into(), move |_, place, o| {
+            match normal_boot_check(place, normal) {
+                Ok(()) => o.pass("xtask: normal boot check passed".into()),
+                Err(e) => o.fail(format!("xtask: normal boot check failed: {e}")),
+            }
+            Ok(())
+        }),
+        boot(root, live, "services".into(), move |_, place, o| {
+            match services_boot_check(place, services) {
+                Ok(()) => o.pass("xtask: services boot passed".into()),
+                Err(e) => o.fail(format!("xtask: services boot failed: {e}")),
+            }
+            Ok(())
+        }),
+    ]
+}
+
+/// `cargo xtask test --boots`: only the normal boot check and the services boot (at most
+/// `jobs` at once), for running them again and again (no host tests, no ktests).
+fn boots(root: &Path, jobs: usize) -> Result<ExitCode, String> {
+    let started = Instant::now();
+    let normal = image::compile(root, false, false)?;
+    let services = image::compile(root, false, true)?;
+    let boots_started = Instant::now();
+    let ok = run_boots(jobs, service_boots(root, jobs == 1, &normal, &services));
+    print_took(started, boots_started, jobs);
+    Ok(if ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Prints how long the whole command took since `started`, and its boots since `boots_started`.
+fn print_took(started: Instant, boots_started: Instant, jobs: usize) {
+    println!(
+        "xtask: test took {:.1}s (boots {:.1}s with {jobs} jobs)",
+        started.elapsed().as_secs_f64(),
+        boots_started.elapsed().as_secs_f64()
+    );
 }
 
 /// The test that needs system integrity protection off, run in a boot of its own (ruling R5).
@@ -423,17 +671,22 @@ const AP_PANIC_FLAG: &str = "sumi.test_ap_panic";
 const AP_PANIC_HOLD_MESSAGE: &str = "smp: panic while a starting core holds the log lock";
 const AP_PANIC_LATE_MESSAGE: &str = "smp: panic while a starting core waits to register";
 
-/// Boots the ktest kernel with `cmdline` on [`qemu::CORES`] cores for a panic that comes
-/// before any test runs: such a boot ends in the harness's failure exit (`ktest: panic outside
-/// a test`), which is what [`check_ap_panic_boot`] expects.
-fn boot_ap_panic(root: &Path, cmdline: &str) -> Result<qemu::Status, String> {
-    image::build(root, cmdline, true, false)?;
-    qemu::run(
-        root,
-        qemu::Mode::Test,
-        true,
-        Some(TEST_TIMEOUT),
+/// Boots the ktest kernel (`image`) with `cmdline` on [`qemu::CORES`] cores in `place` for a
+/// panic that comes before any test runs: such a boot ends in the harness's failure exit
+/// (`ktest: panic outside a test`), which is what [`check_ap_panic_boot`] expects.
+fn boot_ap_panic(
+    place: &Place,
+    image: &image::Image,
+    cmdline: &str,
+) -> Result<qemu::Status, String> {
+    image::assemble(place.root, image, cmdline, &place.files)?;
+    qemu::run_test(
+        place.root,
+        &place.files,
+        TEST_TIMEOUT,
         qemu::CORES,
+        &place.console,
+        &mut |_| {},
     )
 }
 
@@ -484,12 +737,15 @@ fn check_ap_panic_boot(output: &str, code: Option<i32>, hold: bool) -> Result<()
 }
 
 /// Host tests (default members only, never `--workspace`), kernel clippy (warnings are errors),
-/// the normal boot check ([`NORMAL_BOOT`]), the services boot ([`SERVICES_BOOT`]), then the in-kernel tests: one boot for all normal
-/// tests, one boot per `should_panic` test,
-/// one boot with SIP off for [`SIP_OFF_TEST`], one with failed AP starts for [`AP_FAIL_TEST`],
-/// two that panic while an AP starts ([`AP_PANIC_FLAG`]), and one single-core boot for
-/// [`SMP1_TEST`]. All but the last run on [`qemu::CORES`] cores.
-fn test(root: &Path) -> Result<ExitCode, String> {
+/// the kernel and ramdisk builds, then the boots, at most `jobs` at once, each from its own
+/// files ([`BOOTS_DIR`]), reported in this order: the normal boot check ([`NORMAL_BOOT`]), the
+/// services boot ([`SERVICES_BOOT`]), one boot for all normal in-kernel tests, one boot per
+/// `should_panic` test (started as soon as the full boot has listed them), one boot with SIP off
+/// for [`SIP_OFF_TEST`], one with failed AP starts for [`AP_FAIL_TEST`], two that panic while an
+/// AP starts ([`AP_PANIC_FLAG`]), and one single-core boot for [`SMP1_TEST`]. All but the last
+/// run on [`qemu::CORES`] cores.
+fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
+    let started = Instant::now();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let host = std::process::Command::new(&cargo)
         .current_dir(root)
@@ -505,89 +761,144 @@ fn test(root: &Path) -> Result<ExitCode, String> {
         return Ok(ExitCode::FAILURE);
     }
 
-    let mut ok = normal_boot_check(root)
-        .inspect_err(|e| eprintln!("xtask: normal boot check failed: {e}"))
-        .is_ok();
-    if ok {
-        println!("xtask: normal boot check passed");
-    }
-    let services = services_boot_check(root)
-        .inspect_err(|e| eprintln!("xtask: services boot failed: {e}"))
-        .is_ok();
-    if services {
-        println!("xtask: services boot passed");
-    }
-    ok &= services;
+    // Every build first, one after another; the boots only put the images on their ESPs.
+    let normal = image::compile(root, false, false)?;
+    let services = image::compile(root, false, true)?;
+    let kt = image::compile(root, true, false)?;
+    let kt = &kt;
+    let live = jobs == 1;
 
-    let full = boot_ktest(root, "", qemu::CORES)?;
-    ok &= full.success;
-    let lines: Vec<&str> = full.output.lines().map(str::trim_end).collect();
-    let should_panic: Vec<&str> = lines
-        .iter()
-        .filter_map(|l| l.strip_prefix("ktest: should_panic "))
-        .collect();
-    let expected = lines.iter().find_map(|l| {
-        l.strip_prefix("ktest: should_panic_count ")?
-            .trim()
-            .parse::<usize>()
-            .ok()
-    });
-    if expected != Some(should_panic.len()) {
-        eprintln!(
-            "xtask: should_panic count mismatch (kernel said {expected:?}, parsed {})",
-            should_panic.len()
-        );
-        ok = false;
-    }
-    if let Err(e) = check_summary(&full.output) {
-        eprintln!("xtask: {e}");
-        ok = false;
-    }
-    for name in should_panic {
-        let status = boot_ktest(root, &format!("ktest={name}"), qemu::CORES)?;
-        let passed = panicked_as_expected(&status.output, name);
-        if status.success && !passed {
-            eprintln!("xtask: `{name}` exited successfully but did not report passing");
+    let mut tasks = service_boots(root, live, &normal, &services);
+    tasks.push(boot(root, live, "ktests".into(), move |spawner, place, o| {
+        // The kernel lists the `should_panic` tests before it runs any: each one's boot is
+        // added as soon as its line comes, to run beside this one.
+        let mut add = |line: &str| {
+            if let Some(name) = line.trim_end().strip_prefix("ktest: should_panic ") {
+                spawner.submit(should_panic_boot(root, live, kt, name.to_owned()));
+            }
+        };
+        let full = boot_ktest(place, kt, "", qemu::CORES, TEST_TIMEOUT, o, &mut add)?;
+        o.ok &= full.success;
+        let lines: Vec<&str> = full.output.lines().map(str::trim_end).collect();
+        let should_panic = lines
+            .iter()
+            .filter(|l| l.starts_with("ktest: should_panic "))
+            .count();
+        let expected = lines.iter().find_map(|l| {
+            l.strip_prefix("ktest: should_panic_count ")?
+                .trim()
+                .parse::<usize>()
+                .ok()
+        });
+        if expected != Some(should_panic) {
+            o.fail(format!(
+                "xtask: should_panic count mismatch (kernel said {expected:?}, parsed {should_panic})"
+            ));
         }
-        ok &= status.success && passed;
-    }
-    let sip_off = boot_ktest(
-        root,
-        &format!("sumi.sip=off ktest={SIP_OFF_TEST}"),
-        qemu::CORES,
-    )?;
-    let sip_off_passed = check_sip_off_boot(&sip_off.output)
-        .inspect_err(|e| eprintln!("xtask: SIP-off boot: {e}"))
-        .is_ok();
-    ok &= sip_off.success && sip_off_passed;
-    let ap_fail = boot_ktest(
-        root,
-        &format!("{AP_FAIL_FLAG} ktest={AP_FAIL_TEST}"),
-        qemu::CORES,
-    )?;
-    let ap_fail_passed = check_ap_fail_boot(&ap_fail.output)
-        .inspect_err(|e| eprintln!("xtask: failed-AP boot: {e}"))
-        .is_ok();
-    ok &= ap_fail.success && ap_fail_passed;
+        if let Err(e) = check_summary(&full.output) {
+            o.fail(format!("xtask: {e}"));
+        }
+        Ok(())
+    }));
+    tasks.push(boot(root, live, "sip-off".into(), move |_, place, o| {
+        let cmdline = format!("sumi.sip=off ktest={SIP_OFF_TEST}");
+        let sip_off = boot_ktest(
+            place,
+            kt,
+            &cmdline,
+            qemu::CORES,
+            TEST_TIMEOUT,
+            o,
+            &mut |_| {},
+        )?;
+        let passed = check_sip_off_boot(&sip_off.output)
+            .inspect_err(|e| o.note(format!("xtask: SIP-off boot: {e}")))
+            .is_ok();
+        o.ok &= sip_off.success && passed;
+        Ok(())
+    }));
+    tasks.push(boot(root, live, "ap-fail".into(), move |_, place, o| {
+        let cmdline = format!("{AP_FAIL_FLAG} ktest={AP_FAIL_TEST}");
+        let ap_fail = boot_ktest(
+            place,
+            kt,
+            &cmdline,
+            qemu::CORES,
+            TEST_TIMEOUT,
+            o,
+            &mut |_| {},
+        )?;
+        let passed = check_ap_fail_boot(&ap_fail.output)
+            .inspect_err(|e| o.note(format!("xtask: failed-AP boot: {e}")))
+            .is_ok();
+        o.ok &= ap_fail.success && passed;
+        Ok(())
+    }));
     for (mode, hold) in [("hold", true), ("late", false)] {
-        let status = boot_ap_panic(root, &format!("{AP_PANIC_FLAG}={mode}"))?;
-        if let Err(e) = check_ap_panic_boot(&status.output, status.code, hold) {
-            eprintln!("xtask: start-up panic boot ({AP_PANIC_FLAG}={mode}): {e}");
-            ok = false;
-        }
+        tasks.push(boot(
+            root,
+            live,
+            format!("ap-panic-{mode}"),
+            move |_, place, o| {
+                let cmdline = format!("{AP_PANIC_FLAG}={mode}");
+                let status = boot_ap_panic(place, kt, &cmdline)?;
+                if let Err(e) = check_ap_panic_boot(&status.output, status.code, hold) {
+                    o.fail(format!("xtask: start-up panic boot ({cmdline}): {e}"));
+                }
+                Ok(())
+            },
+        ));
     }
-    let smp1 = boot_ktest(root, &format!("ktest={SMP1_TEST}"), 1)?;
-    let smp1_passed = check_alone(&smp1.output, SMP1_TEST)
-        .inspect_err(|e| eprintln!("xtask: -smp 1 boot: {e}"))
-        .is_ok();
-    ok &= smp1.success && smp1_passed;
+    tasks.push(boot(root, live, "smp1".into(), move |_, place, o| {
+        let cmdline = format!("ktest={SMP1_TEST}");
+        let smp1 = boot_ktest(place, kt, &cmdline, 1, TEST_TIMEOUT, o, &mut |_| {})?;
+        let passed = check_alone(&smp1.output, SMP1_TEST)
+            .inspect_err(|e| o.note(format!("xtask: -smp 1 boot: {e}")))
+            .is_ok();
+        o.ok &= smp1.success && passed;
+        Ok(())
+    }));
+
+    let boots_started = Instant::now();
+    let ok = run_boots(jobs, tasks);
     if ok {
         println!("xtask: all tests passed");
     }
+    print_took(started, boots_started, jobs);
     Ok(if ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    })
+}
+
+/// The boot of the `should_panic` test `name` (ktest kernel `kt`): it must exit successfully
+/// with the harness's pass line for it.
+fn should_panic_boot<'a>(
+    root: &'a Path,
+    live: bool,
+    kt: &'a image::Image,
+    name: String,
+) -> BootTask<'a> {
+    boot(root, live, boot_name("panic", &name), move |_, place, o| {
+        let cmdline = format!("ktest={name}");
+        let status = boot_ktest(
+            place,
+            kt,
+            &cmdline,
+            qemu::CORES,
+            TEST_TIMEOUT,
+            o,
+            &mut |_| {},
+        )?;
+        let passed = panicked_as_expected(&status.output, &name);
+        if status.success && !passed {
+            o.note(format!(
+                "xtask: `{name}` exited successfully but did not report passing"
+            ));
+        }
+        o.ok &= status.success && passed;
+        Ok(())
     })
 }
 
@@ -642,6 +953,98 @@ fn check_alone(output: &str, name: &str) -> Result<(), String> {
     match check_summary(output)? {
         1 => Ok(()),
         n => Err(format!("{n} tests ran, not 1")),
+    }
+}
+
+/// The kernel command-line word that runs the `ktest=<name>` test this many times in one boot.
+const REPEAT_WORD: &str = "ktest_repeat";
+
+/// Seconds each run of a repeated test may take ([`TEST_TIMEOUT`] per run).
+fn repeat_timeout(runs: u32) -> u64 {
+    TEST_TIMEOUT * u64::from(runs.max(1))
+}
+
+/// `cargo xtask ktest <name> [--repeat <n>] [--cores <c>]`: builds the ktest kernel and boots it
+/// once with `ktest=<name>` (and `ktest_repeat=<n>` unless `n` is 1) on `c` cores (default
+/// [`qemu::CORES`]); passes if the boot exits successfully and [`check_repeat`] holds.
+fn ktest(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
+    let name = args.next().ok_or(USAGE)?;
+    if name.starts_with('-') {
+        return Err(format!("`{name}`: the test's name comes first\n{USAGE}"));
+    }
+    let mut runs = 1;
+    let mut cores = qemu::CORES;
+    while let Some(arg) = args.next() {
+        let mut value = |flag: &str| -> Result<u32, String> {
+            let v = args.next().ok_or(format!("{flag} needs a value"))?;
+            v.parse::<u32>()
+                .map_err(|e| format!("bad {flag} `{v}`: {e}"))
+        };
+        match arg.as_str() {
+            "--repeat" => runs = value("--repeat")?,
+            "--cores" => cores = value("--cores")?,
+            _ => return Err(format!("unknown argument `{arg}`\n{USAGE}")),
+        }
+    }
+    if cores == 0 {
+        return Err("--cores must be at least 1".into());
+    }
+    let root = workspace_root();
+    let _lock = lock_esp(&root)?;
+    let image = image::compile(&root, true, false)?;
+    // The harness checks the count (a bad one fails the boot with its message), so it gets
+    // whatever was asked, but 1, which is the plain `ktest=<name>` boot.
+    let mut cmdline = format!("ktest={name}");
+    if runs != 1 {
+        cmdline.push_str(&format!(" {REPEAT_WORD}={runs}"));
+    }
+    let task = boot(&root, true, boot_name("ktest", &name), |_, place, o| {
+        let timeout = repeat_timeout(runs);
+        let status = boot_ktest(place, &image, &cmdline, cores, timeout, o, &mut |_| {})?;
+        let passed = check_repeat(&status.output, &name, runs)
+            .inspect_err(|e| o.note(format!("xtask: {e}")))
+            .is_ok();
+        o.ok &= status.success && passed;
+        if o.ok && runs == 1 {
+            o.pass(format!("xtask: {name} passed"));
+        } else if o.ok {
+            o.pass(format!("xtask: {name} passed {runs} times"));
+        }
+        Ok(())
+    });
+    Ok(if run_boots(1, vec![task]) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// Checks the output of a `cargo xtask ktest` boot that ran `name` `runs` times. One run: what
+/// [`check_alone`] checks, or for a `should_panic` test its pass line
+/// ([`panicked_as_expected`]). More: exactly `runs` `test <name> ... ok` lines and no other
+/// test's, the harness's `ktest: <name> passed <runs> times` line, and the summary
+/// ([`check_summary`]) for `runs` tests.
+fn check_repeat(output: &str, name: &str, runs: u32) -> Result<(), String> {
+    if runs == 1 {
+        if panicked_as_expected(output, name) {
+            return Ok(());
+        }
+        return check_alone(output, name);
+    }
+    let runs = runs as usize;
+    let pass = format!("test {name} ... ok");
+    let lines = || output.lines().map(str::trim_end);
+    let ours = lines().filter(|l| *l == pass).count();
+    if ours != runs {
+        return Err(format!("{ours} `{pass}` lines, not {runs}"));
+    }
+    let repeated = format!("ktest: {name} passed {runs} times");
+    if !lines().any(|l| l == repeated) {
+        return Err(format!("no `{repeated}` line"));
+    }
+    match check_summary(output)? {
+        n if n == runs => Ok(()),
+        n => Err(format!("{n} tests ran, not {runs}")),
     }
 }
 
@@ -785,6 +1188,96 @@ mod tests {
         assert!(
             check_ap_panic_boot(&stuck, fail, false).is_err(),
             "not stopped"
+        );
+    }
+
+    #[test]
+    fn jobs_come_from_the_flag_then_the_environment() {
+        assert_eq!(parse_jobs(None, None), Ok(DEFAULT_JOBS));
+        assert_eq!(DEFAULT_JOBS, 3);
+        assert_eq!(parse_jobs(None, Some("")), Ok(DEFAULT_JOBS), "empty: unset");
+        assert_eq!(parse_jobs(None, Some("5")), Ok(5));
+        assert_eq!(parse_jobs(Some("2"), Some("5")), Ok(2), "the flag wins");
+        assert_eq!(parse_jobs(Some("1"), None), Ok(1));
+        assert!(parse_jobs(Some("0"), None).is_err());
+        assert!(parse_jobs(Some("x"), None).is_err());
+        assert!(parse_jobs(Some("-1"), Some("4")).is_err());
+        assert!(parse_jobs(None, Some("0")).is_err());
+        let e = parse_jobs(None, Some("many")).unwrap_err();
+        assert!(e.contains(JOBS_VAR) && e.contains("many"), "{e}");
+        let e = parse_jobs(Some("0"), Some("4")).unwrap_err();
+        assert!(e.contains("--jobs"), "{e}");
+    }
+
+    #[test]
+    fn boot_names_can_name_a_directory_qemu_takes() {
+        assert_eq!(
+            boot_name(
+                "panic",
+                "sumi_kernel::mm::pmm::tests::pmm_init_twice_panics"
+            ),
+            "panic.mm.pmm.tests.pmm_init_twice_panics"
+        );
+        assert_eq!(boot_name("ktest", "a b,c:d/e"), "ktest.a_b_c_d_e");
+        let files = Files::in_dir(&Path::new(BOOTS_DIR).join(boot_name("panic", SMP1_TEST)));
+        assert!(!files.esp.to_str().unwrap().contains([':', ',']));
+    }
+
+    #[test]
+    fn one_run_is_checked_alone() {
+        let name = "a::one";
+        assert_eq!(
+            check_repeat("test a::one ... ok\nktest: 1 passed\n", name, 1),
+            Ok(())
+        );
+        assert!(
+            check_repeat("ktest: 1 passed\n", name, 1).is_err(),
+            "no ok line"
+        );
+        assert!(
+            check_repeat("test a::two ... ok\nktest: 1 passed\n", name, 1).is_err(),
+            "another test"
+        );
+        assert!(
+            check_repeat(
+                "test a::one ... ok\ntest a::one ... ok\nktest: 2 passed\n",
+                name,
+                1
+            )
+            .is_err(),
+            "an extra ok line"
+        );
+        assert!(check_repeat("test a::one ... FAILED\n", name, 1).is_err());
+        // A `should_panic` test passes on its line.
+        let panicked = "PANIC: boom\ntest a::one ... ok (panicked as expected)\n";
+        assert_eq!(check_repeat(panicked, name, 1), Ok(()));
+    }
+
+    #[test]
+    fn five_runs_need_five_ok_lines_and_the_repeat_line() {
+        let name = "a::one";
+        let ok = |n: usize| "test a::one ... ok\n".repeat(n);
+        let good = format!("{}ktest: a::one passed 5 times\nktest: 5 passed\n", ok(5));
+        assert_eq!(check_repeat(&good, name, 5), Ok(()));
+        let four = format!("{}ktest: a::one passed 5 times\nktest: 5 passed\n", ok(4));
+        assert!(check_repeat(&four, name, 5).is_err(), "an ok line missing");
+        let six = format!("{}ktest: a::one passed 5 times\nktest: 5 passed\n", ok(6));
+        assert!(check_repeat(&six, name, 5).is_err(), "an extra ok line");
+        let six_summed = format!("{}ktest: a::one passed 6 times\nktest: 6 passed\n", ok(6));
+        assert!(check_repeat(&six_summed, name, 5).is_err(), "six runs");
+        let other = format!(
+            "{}test a::two ... ok\nktest: a::one passed 5 times\nktest: 6 passed\n",
+            ok(5)
+        );
+        assert!(check_repeat(&other, name, 5).is_err(), "another test ran");
+        let no_line = format!("{}ktest: 5 passed\n", ok(5));
+        assert!(check_repeat(&no_line, name, 5).is_err(), "no repeat line");
+        let no_summary = format!("{}ktest: a::one passed 5 times\n", ok(5));
+        assert!(check_repeat(&no_summary, name, 5).is_err(), "no summary");
+        let panicked = "test a::one ... ok (panicked as expected)\n";
+        assert!(
+            check_repeat(panicked, name, 5).is_err(),
+            "a should_panic test"
         );
     }
 

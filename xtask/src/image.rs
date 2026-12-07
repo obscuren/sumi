@@ -8,6 +8,8 @@ use std::process::Command;
 
 use sumi_initrd::Writer;
 
+use crate::qemu::Files;
+
 const LIMINE_TAG: &str = "v11.2.1-binary";
 const LIMINE_URL: &str = "https://codeberg.org/Limine/Limine.git";
 const OVMF_VARS_TEMPLATE: &str = "/opt/homebrew/share/qemu/edk2-i386-vars.fd";
@@ -129,13 +131,17 @@ pub fn clippy(root: &Path) -> Result<(), String> {
     }
 }
 
-/// Builds the kernel (`ktest` or not) and the ESP; the ramdisk is the services boot's test
-/// ramdisk if `test_ramdisk` (the test services, and `user/testconf/services.conf` as
-/// `etc/services.conf`).
-pub fn build(root: &Path, cmdline: &str, ktest: bool, test_ramdisk: bool) -> Result<(), String> {
-    if cmdline.contains(['\n', '\r']) {
-        return Err("the kernel command line must not contain a newline".into());
-    }
+/// A built kernel and ramdisk, ready to be put on any number of ESPs ([`assemble`]).
+pub struct Image {
+    /// A copy of the kernel ELF that a later build of another flavour does not overwrite.
+    kernel: PathBuf,
+    initrd: Vec<u8>,
+}
+
+/// Builds the kernel (`ktest` or not) and its ramdisk (the services boot's test ramdisk if
+/// `test_ramdisk`: the test services, and `user/testconf/services.conf` as
+/// `etc/services.conf`), and fetches Limine if it is missing.
+pub fn compile(root: &Path, ktest: bool, test_ramdisk: bool) -> Result<Image, String> {
     let (mut cargo, programs) = kernel_cargo(root, "build", ktest, test_ramdisk)?;
     run(&mut cargo)?;
 
@@ -156,34 +162,74 @@ pub fn build(root: &Path, cmdline: &str, ktest: bool, test_ramdisk: bool) -> Res
             .arg(&limine))?;
     }
 
-    let sumi = root.join("target/sumi");
-    let esp = sumi.join("esp");
+    // Both flavours build to the same path: keep this one's apart. (On APFS `fs::copy` clones
+    // the file, so the copies cost no space or time.)
+    let images = root.join("target/sumi/images");
+    fs::create_dir_all(&images).map_err(|e| format!("cannot create {}: {e}", images.display()))?;
+    let kernel = images.join(if ktest {
+        "sumi-kernel.ktest"
+    } else {
+        "sumi-kernel"
+    });
+    remove_file(&kernel)?;
+    let built = root.join("target/kernel/x86_64-unknown-none/release/sumi-kernel");
+    fs::copy(&built, &kernel).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
+    Ok(Image {
+        kernel,
+        initrd: ramdisk(root, &programs, test_ramdisk)?,
+    })
+}
+
+/// Removes the file at `path` if there is one.
+fn remove_file(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove {}: {e}", path.display())),
+    }
+}
+
+/// Puts `image` with the kernel command line `cmdline` on a fresh ESP at `files.esp`, and
+/// gives `files.vars` the firmware's empty variable store if it has none yet.
+pub fn assemble(root: &Path, image: &Image, cmdline: &str, files: &Files) -> Result<(), String> {
+    if cmdline.contains(['\n', '\r']) {
+        return Err("the kernel command line must not contain a newline".into());
+    }
+    let esp = root.join(&files.esp);
     match fs::remove_dir_all(&esp) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("cannot remove {}: {e}", esp.display())),
     }
-    let io = |e: std::io::Error| e.to_string();
+    let io = |e: std::io::Error| format!("{}: {e}", esp.display());
     fs::create_dir_all(esp.join("EFI/BOOT")).map_err(io)?;
     fs::create_dir_all(esp.join("boot/limine")).map_err(io)?;
-    fs::copy(limine.join("BOOTX64.EFI"), esp.join("EFI/BOOT/BOOTX64.EFI")).map_err(io)?;
     fs::copy(
-        root.join("target/kernel/x86_64-unknown-none/release/sumi-kernel"),
-        esp.join("boot/sumi-kernel"),
+        root.join("target/limine/BOOTX64.EFI"),
+        esp.join("EFI/BOOT/BOOTX64.EFI"),
     )
     .map_err(io)?;
-    fs::write(esp.join(INITRD), ramdisk(root, &programs, test_ramdisk)?).map_err(io)?;
+    fs::copy(&image.kernel, esp.join("boot/sumi-kernel")).map_err(io)?;
+    fs::write(esp.join(INITRD), &image.initrd).map_err(io)?;
     // `module_path` as Limine v11's CONFIG.md gives it for the Limine protocol.
     let conf = format!(
         "timeout: 0\n/Sumi\n    protocol: limine\n    path: boot():/boot/sumi-kernel\n    module_path: boot():/{INITRD}\n    cmdline: {cmdline}\n"
     );
     fs::write(esp.join("boot/limine/limine.conf"), conf).map_err(io)?;
 
-    let vars = sumi.join("ovmf-vars.fd");
+    let vars = root.join(&files.vars);
     if !vars.exists() {
-        fs::copy(OVMF_VARS_TEMPLATE, &vars).map_err(io)?;
+        fs::copy(OVMF_VARS_TEMPLATE, &vars)
+            .map_err(|e| format!("cannot copy {OVMF_VARS_TEMPLATE}: {e}"))?;
     }
     Ok(())
+}
+
+/// Builds the kernel (`ktest` or not) and its ramdisk ([`compile`]) and assembles them on the
+/// shared ESP (`target/sumi/esp`, [`Files::shared`]) with `cmdline`.
+pub fn build(root: &Path, cmdline: &str, ktest: bool, test_ramdisk: bool) -> Result<(), String> {
+    let image = compile(root, ktest, test_ramdisk)?;
+    assemble(root, &image, cmdline, &Files::shared())
 }
 
 #[cfg(test)]

@@ -91,30 +91,72 @@ fn check_unique_names() {
     }
 }
 
+/// The most runs `ktest_repeat=<n>` may ask for.
+const REPEAT_MAX: u32 = 1000;
+
+/// The value of the command-line word `<key><value>` (`key` ends in `=`), if present.
+fn word<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
+    cmdline.split_whitespace().find_map(|w| w.strip_prefix(key))
+}
+
+/// The run count `ktest_repeat=<value>` asks for: 1 to [`REPEAT_MAX`].
+fn repeat_count(value: &str) -> Option<u32> {
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (1..=REPEAT_MAX).contains(n))
+}
+
 /// Runs the tests selected by `cmdline` and exits QEMU. Never returns.
 ///
 /// With `ktest=<name>` only that test runs: a `should_panic` test passes in the panic handler;
-/// a normal one prints its `ok` line and `ktest: 1 passed` (ruling R5). Otherwise every normal
-/// test runs, and the `should_panic` tests are listed for the runner to boot one by one.
+/// a normal one prints its `ok` line and `ktest: 1 passed` (ruling R5). With `ktest_repeat=<n>`
+/// as well (1 to [`REPEAT_MAX`]; a `should_panic` test only 1), a normal test runs `n` times in
+/// this boot, each run printing its `ok` line, then `ktest: <name> passed <n> times` and
+/// `ktest: <n> passed`. Otherwise every normal test runs, and the `should_panic` tests are
+/// listed for the runner to boot one by one.
 pub fn run(cmdline: &str) -> ! {
-    let selected = cmdline
-        .split_whitespace()
-        .find_map(|w| w.strip_prefix("ktest="));
+    let selected = word(cmdline, "ktest=");
+    let repeat = word(cmdline, "ktest_repeat=");
+    let runs = repeat.map(|value| {
+        repeat_count(value).unwrap_or_else(|| {
+            serial_println!("ktest: bad ktest_repeat value `{value}` (1 to {REPEAT_MAX})");
+            qemu::exit(QemuExit::Failure)
+        })
+    });
     if let Some(name) = selected {
         check_unique_names();
         let Some(t) = tests().iter().find(|t| t.name == name) else {
             serial_println!("ktest: no test `{name}`");
             qemu::exit(QemuExit::Failure);
         };
-        run_one(t);
         if t.should_panic {
+            if let Some(n) = runs.filter(|&n| n != 1) {
+                serial_println!(
+                    "ktest: `{}` is a should_panic test and ends the boot: ktest_repeat={n} refused",
+                    t.name
+                );
+                qemu::exit(QemuExit::Failure);
+            }
+            run_one(t);
             // Reaching here means a should_panic test returned normally.
             serial_println!("test {} ... FAILED (did not panic)", t.name);
             qemu::exit(QemuExit::Failure);
         }
-        serial_println!("test {} ... ok", t.name);
-        serial_println!("ktest: 1 passed");
+        let n = runs.unwrap_or(1);
+        for _ in 0..n {
+            run_one(t);
+            serial_println!("test {} ... ok", t.name);
+        }
+        if runs.is_some() {
+            serial_println!("ktest: {} passed {n} times", t.name);
+        }
+        serial_println!("ktest: {n} passed");
         qemu::exit(QemuExit::Success);
+    }
+    if let Some(value) = repeat {
+        serial_println!("ktest: ktest_repeat={value} needs ktest=<name>");
+        qemu::exit(QemuExit::Failure);
     }
 
     check_unique_names();
@@ -209,6 +251,18 @@ ktest!(harness_runs, {
 });
 ktest!(should_panic harness_catches_panic, {
     panic!("expected");
+});
+ktest!(repeat_counts_are_1_to_1000, {
+    assert_eq!(repeat_count("1"), Some(1));
+    assert_eq!(repeat_count("1000"), Some(1000));
+    assert_eq!(repeat_count("0"), None);
+    assert_eq!(repeat_count("1001"), None);
+    assert_eq!(repeat_count("-1"), None);
+    assert_eq!(repeat_count("x"), None);
+    assert_eq!(repeat_count(""), None);
+    assert_eq!(word("a ktest=x ktest_repeat=5", "ktest="), Some("x"));
+    assert_eq!(word("a ktest=x ktest_repeat=5", "ktest_repeat="), Some("5"));
+    assert_eq!(word("ktest_repeat=5", "ktest="), None);
 });
 ktest!(contains_accepts_any_needle, {
     assert!(contains(b"error code 0x1", b"code 0x1"));

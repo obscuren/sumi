@@ -2,42 +2,114 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const OVMF_CODE: &str = "/opt/homebrew/share/qemu/edk2-x86_64-code.fd";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// Serial on the terminal, display window open.
-    Interactive,
-    /// No display; used by the kernel test harness.
-    Test,
-}
 
 /// Exit code QEMU reports when the kernel wrote `QemuExit::Success` to the debug-exit port.
 const EXIT_SUCCESS: i32 = 33;
 /// Exit code QEMU reports when the kernel wrote `QemuExit::Failure` to the debug-exit port.
 pub const EXIT_FAILURE: i32 = 35;
 
-/// Result of a QEMU run. In `Interactive` mode `success` is true on exit code 0 or when the
-/// timeout killed it; in `Test` mode only on exit code 33 (a timeout is a failure).
+/// Result of a test boot ([`run_test`]).
 pub struct Status {
+    /// Whether QEMU exited with code 33 (a timeout is a failure).
     pub success: bool,
     /// QEMU's real exit code (33/35 from the kernel's debug-exit); `None` if killed by the timeout.
     pub code: Option<i32>,
-    /// Everything the kernel printed to the serial port (captured in `Test` mode only).
+    /// Everything the kernel printed to the serial port.
     pub output: String,
 }
 
 /// The number of cores QEMU gives the machine, but for the single-core test boot.
 pub const CORES: u32 = 4;
 
+/// The writable files a boot uses, relative to the workspace root: the ESP directory, the
+/// firmware's variable store and the virtio disk's image. Boots that run at the same time
+/// each have their own ([`Files::in_dir`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Files {
+    pub esp: PathBuf,
+    pub vars: PathBuf,
+    pub disk: PathBuf,
+}
+
+impl Files {
+    /// The files `build`, `run` and `screenshot` use: `target/sumi/esp`,
+    /// `target/sumi/ovmf-vars.fd` and [`DISK_IMAGE`].
+    pub fn shared() -> Files {
+        Files {
+            esp: PathBuf::from("target/sumi/esp"),
+            vars: PathBuf::from("target/sumi/ovmf-vars.fd"),
+            disk: PathBuf::from(DISK_IMAGE),
+        }
+    }
+
+    /// The files of a boot with its own directory `dir` (relative to the workspace root):
+    /// `esp`, `ovmf-vars.fd` and `disk.img` in it.
+    pub fn in_dir(dir: &Path) -> Files {
+        Files {
+            esp: dir.join("esp"),
+            vars: dir.join("ovmf-vars.fd"),
+            disk: dir.join("disk.img"),
+        }
+    }
+
+    /// A path as QEMU's `-drive` option takes it: `,` separates options and `fat:` drives take
+    /// the text after the last `:` as the directory, so neither may appear.
+    fn arg(path: &Path) -> &str {
+        let s = path.to_str().expect("boot paths are UTF-8");
+        assert!(
+            !s.contains([',', ':']),
+            "a boot path QEMU cannot take: {s:?}"
+        );
+        s
+    }
+}
+
+/// Where a boot's serial output (and the xtask lines about it) goes: echoed as it arrives
+/// (one boot at a time), or kept for the caller to print with the boot's result (boots run in
+/// parallel). Clones share the kept text.
+#[derive(Clone)]
+pub struct Console(Option<Arc<Mutex<String>>>);
+
+impl Console {
+    /// Echoes every line at once.
+    pub fn live() -> Console {
+        Console(None)
+    }
+
+    /// Keeps every line for [`Console::take`].
+    pub fn kept() -> Console {
+        Console(Some(Arc::new(Mutex::new(String::new()))))
+    }
+
+    /// Prints or keeps `line`.
+    pub fn line(&self, line: &str) {
+        match &self.0 {
+            None => println!("{line}"),
+            Some(text) => {
+                let mut text = text.lock().unwrap_or_else(|e| e.into_inner());
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+    }
+
+    /// The lines kept so far (none if live), leaving none kept.
+    pub fn take(&self) -> String {
+        self.0.as_ref().map_or_else(String::new, |text| {
+            std::mem::take(&mut *text.lock().unwrap_or_else(|e| e.into_inner()))
+        })
+    }
+}
+
 /// The QEMU command shared by every mode (machine, serial, firmware, the ESP and the virtio
-/// disk), for a machine with `cores` cores.
-fn base_command(root: &Path, cores: u32) -> Command {
+/// disk), for a machine with `cores` cores booting from `files`.
+fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.current_dir(root)
         .args([
@@ -63,18 +135,24 @@ fn base_command(root: &Path, cores: u32) -> Command {
         ])
         .args([
             "-drive",
-            "if=pflash,format=raw,file=target/sumi/ovmf-vars.fd",
+            &format!("if=pflash,format=raw,file={}", Files::arg(&files.vars)),
         ])
         // The ESP as an IDE disk that the firmware boots first, and the virtio disk always at
         // 00:03.0, without the legacy interface (modern virtio only).
         .args([
             "-drive",
-            "if=none,id=esp,format=raw,file=fat:rw:target/sumi/esp",
+            &format!(
+                "if=none,id=esp,format=raw,file=fat:rw:{}",
+                Files::arg(&files.esp)
+            ),
         ])
         .args(["-device", "ide-hd,drive=esp,bootindex=0"])
         .args([
             "-drive",
-            &format!("if=none,id=disk0,format=raw,file={DISK_IMAGE}"),
+            &format!(
+                "if=none,id=disk0,format=raw,file={}",
+                Files::arg(&files.disk)
+            ),
         ])
         .args([
             "-device",
@@ -84,13 +162,13 @@ fn base_command(root: &Path, cores: u32) -> Command {
 }
 
 /// The QEMU command for a boot check: [`base_command`] on `cores` cores, without a display.
-pub fn headless_command(root: &Path, cores: u32) -> Command {
-    let mut cmd = base_command(root, cores);
+pub fn headless_command(root: &Path, files: &Files, cores: u32) -> Command {
+    let mut cmd = base_command(root, files, cores);
     cmd.args(["-display", "none"]);
     cmd
 }
 
-/// The virtio disk's image, relative to the workspace root (see `main::write_disk`).
+/// The shared virtio disk's image, relative to the workspace root (see `main::write_disk`).
 pub const DISK_IMAGE: &str = "target/sumi/disk.img";
 
 /// Boots headless with a QEMU monitor, waits `after` seconds, saves a PNG screendump of the
@@ -113,7 +191,7 @@ pub fn screenshot(root: &Path, out: &Path, after: u64) -> Result<(), String> {
     let sock = root.join("target/sumi/monitor.sock");
     let _ = std::fs::remove_file(&sock);
 
-    let mut cmd = base_command(root, CORES);
+    let mut cmd = base_command(root, &Files::shared(), CORES);
     cmd.args(["-display", "none"])
         .arg("-monitor")
         .arg(format!("unix:{},server,nowait", sock.display()))
@@ -157,67 +235,102 @@ pub fn screenshot(root: &Path, out: &Path, after: u64) -> Result<(), String> {
     result
 }
 
+/// Boots from `files` on [`CORES`] cores with the serial port on the terminal (and a display
+/// window unless `headless`), until QEMU exits or after `timeout` seconds; whether it exited
+/// with 0 or was stopped by the timeout.
 pub fn run(
     root: &Path,
-    mode: Mode,
+    files: &Files,
     headless: bool,
     timeout: Option<u64>,
-    cores: u32,
-) -> Result<Status, String> {
-    let mut cmd = base_command(root, cores);
-    if mode == Mode::Test || headless {
+) -> Result<bool, String> {
+    let mut cmd = base_command(root, files, CORES);
+    if headless {
         cmd.args(["-display", "none"]);
-    }
-    if mode == Mode::Test {
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped());
     }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start qemu: {e}"))?;
-    // Echo serial output as it arrives while keeping a copy for the caller.
-    let reader = child.stdout.take().map(|out| {
-        std::thread::spawn(move || {
-            let mut captured = String::new();
-            for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
-                let line = String::from_utf8_lossy(&line).trim_end().to_owned();
-                println!("{line}");
-                captured.push_str(&line);
-                captured.push('\n');
-            }
-            captured
-        })
-    });
-    let finish = |reader: Option<std::thread::JoinHandle<String>>| {
-        reader
-            .map(|r| r.join().unwrap_or_default())
-            .unwrap_or_default()
-    };
     let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s));
     loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            let code = status.code();
-            let success = if mode == Mode::Test {
-                code == Some(EXIT_SUCCESS)
-            } else {
-                status.success()
-            };
-            return Ok(Status {
-                success,
-                code,
-                output: finish(reader),
-            });
+            return Ok(status.success());
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             let _ = child.kill();
             let _ = child.wait();
-            return Ok(Status {
-                success: mode != Mode::Test,
-                code: None,
-                output: finish(reader),
-            });
+            return Ok(true);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// How often [`run_test`] looks whether QEMU has exited while no serial line comes.
+const POLL: Duration = Duration::from_millis(100);
+
+/// A test boot: boots from `files` on `cores` cores without a display, until QEMU exits or
+/// after `timeout` seconds. Each serial line goes to `console` and to `on_line` as it arrives
+/// (`on_line` runs on the calling thread), and all of them are returned in the status.
+pub fn run_test(
+    root: &Path,
+    files: &Files,
+    timeout: u64,
+    cores: u32,
+    console: &Console,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<Status, String> {
+    let mut cmd = base_command(root, files, cores);
+    cmd.args(["-display", "none"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start qemu: {e}"))?;
+    let out = child.stdout.take().ok_or("qemu has no stdout")?;
+    let (tx, rx) = mpsc::channel();
+    // Ends when QEMU's stdout closes (it exited or was killed).
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&line).trim_end().to_owned();
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut output = String::new();
+    let mut take = |line: String| {
+        console.line(&line);
+        on_line(&line);
+        output.push_str(&line);
+        output.push('\n');
+    };
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    let code = loop {
+        match rx.recv_timeout(POLL) {
+            Ok(line) => take(line),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // Stdout closed: QEMU is exiting; `try_wait` sees it soon.
+            Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
+        }
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status.code();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+    };
+    // What QEMU wrote before it ended.
+    let _ = reader.join();
+    for line in rx.try_iter() {
+        take(line);
+    }
+    Ok(Status {
+        success: code == Some(EXIT_SUCCESS),
+        code,
+        output,
+    })
 }
 
 /// One step of a boot check's script ([`run_until`]).
@@ -495,7 +608,7 @@ impl<'a> Script<'a> {
 }
 
 /// Runs a boot check: starts `cmd` (a QEMU command, e.g. [`headless_command`]), streams its
-/// serial output line by line (echoed, ANSI stripped for matching), and walks `script`: the
+/// serial output line by line (to `console`, ANSI stripped for matching), and walks `script`: the
 /// `Expect` and `Monitor` steps in order, the `Seen` steps in any. `Monitor` steps go to the
 /// QEMU monitor at `monitor` (a unix socket `cmd` opens; connected to at the first such step).
 /// Fails at once on a `PANIC` line or a line matching any `fail_on` `(tag, text)`, if QEMU
@@ -507,6 +620,7 @@ pub fn run_until(
     fail_on: &[(&str, &str)],
     timeout: Duration,
     monitor: Option<&Path>,
+    console: &Console,
 ) -> Result<(), String> {
     if let Some(path) = monitor {
         match std::fs::remove_file(path) {
@@ -522,10 +636,11 @@ pub fn run_until(
     let out = child.stdout.take().ok_or("qemu has no stdout")?;
     let (tx, rx) = mpsc::channel();
     // Ends when QEMU's stdout closes (it exited or was killed).
+    let echo = console.clone();
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(out).split(b'\n').map_while(Result::ok) {
             let line = String::from_utf8_lossy(&line).trim_end().to_owned();
-            println!("{line}");
+            echo.line(&line);
             if tx.send(strip_ansi(&line)).is_err() {
                 break;
             }
@@ -553,7 +668,7 @@ pub fn run_until(
                     let answer = answer
                         .rsplit_once(command)
                         .map_or(answer.as_str(), |(_, a)| a);
-                    println!("xtask: monitor {command:?}: {}", answer.trim());
+                    console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
                     script.sent();
                     // Serial lines queue up meanwhile; none is lost.
                     std::thread::sleep(MONITOR_GAP);
@@ -606,6 +721,46 @@ pub fn run_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_boot_directory_has_its_own_files() {
+        let shared = Files::shared();
+        assert_eq!(shared.esp, Path::new("target/sumi/esp"));
+        assert_eq!(shared.vars, Path::new("target/sumi/ovmf-vars.fd"));
+        assert_eq!(shared.disk, Path::new(DISK_IMAGE));
+        let a = Files::in_dir(Path::new("target/sumi/boots/a"));
+        let b = Files::in_dir(Path::new("target/sumi/boots/b"));
+        assert_eq!(a.esp, Path::new("target/sumi/boots/a/esp"));
+        assert_eq!(a.vars, Path::new("target/sumi/boots/a/ovmf-vars.fd"));
+        assert_eq!(a.disk, Path::new("target/sumi/boots/a/disk.img"));
+        for (x, y) in [(&a.esp, &b.esp), (&a.vars, &b.vars), (&a.disk, &b.disk)] {
+            assert_ne!(x, y);
+        }
+        let args: Vec<String> = base_command(Path::new("/"), &a, 4)
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.contains(&"if=pflash,format=raw,file=target/sumi/boots/a/ovmf-vars.fd".into())
+        );
+        assert!(
+            args.contains(&"if=none,id=esp,format=raw,file=fat:rw:target/sumi/boots/a/esp".into())
+        );
+        assert!(
+            args.contains(&"if=none,id=disk0,format=raw,file=target/sumi/boots/a/disk.img".into())
+        );
+    }
+
+    #[test]
+    fn a_kept_console_keeps_lines_in_order() {
+        let console = Console::kept();
+        let other = console.clone();
+        console.line("one");
+        other.line("two");
+        assert_eq!(console.take(), "one\ntwo\n");
+        assert_eq!(other.take(), "", "taken");
+        assert_eq!(Console::live().take(), "");
+    }
 
     #[test]
     fn ansi_codes_are_stripped() {
