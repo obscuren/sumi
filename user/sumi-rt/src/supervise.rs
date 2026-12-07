@@ -486,6 +486,8 @@ pub struct Children {
     /// Whether the timer is watched (a packet is one-shot).
     timer_watched: bool,
     key_base: u64,
+    /// Whether giving up on a child escalates (its policy then emits no `GiveUp`).
+    escalates: bool,
 }
 
 impl Children {
@@ -505,6 +507,7 @@ impl Children {
             timer,
             timer_watched: false,
             key_base,
+            escalates,
         })
     }
 
@@ -562,7 +565,12 @@ impl Children {
                 until.saturating_sub(now) / MS
             )),
             ChildState::Stopped => ctx.log(format_args!("{name} {verb} ({how}); not restarted")),
-            // Logged with the action.
+            // An escalating supervisor's policy emits no `GiveUp`, only the `Stop`s and
+            // `Escalate`: the give-up is logged here.
+            ChildState::GaveUp if self.escalates => {
+                ctx.log(format_args!("{name} {verb} ({how}); gave up, escalating"))
+            }
+            // Logged with the `GiveUp` action.
             ChildState::GaveUp | ChildState::Running => {}
         }
     }

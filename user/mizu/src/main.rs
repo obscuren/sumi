@@ -30,7 +30,7 @@ use sumi_bootfs::{NodeId, Response, Tree, get_vmo_reply, status_reply};
 use sumi_config::{BOOT, ROOT};
 use sumi_initrd::{Archive, BLOCK};
 use sumi_proto::header::Header;
-use sumi_proto::{BAD_MESSAGE, Status, dir, from_error};
+use sumi_proto::{BAD_MESSAGE, Status, UNAVAILABLE, dir, from_error};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, How};
 use sumi_rt::{
@@ -66,24 +66,50 @@ fn close(handles: &[Handle]) {
     }
 }
 
-/// Maps the ramdisk object `initrd` read-only and returns its bytes. Its length comes from
-/// the archive's own headers (carried item 4); the object must end at that length rounded up
-/// to a page (nothing readable past it), so the mapping covers exactly the object.
+/// Maps the ramdisk object `initrd` read-only and returns its archive's bytes. Its length
+/// comes from the archive's own headers (carried item 4). The object may be larger (a loader
+/// or `tar` may pad it); only the archive's prefix is used.
 fn map_initrd(initrd: Handle) -> Result<&'static [u8], Error> {
     let len = sumi_initrd::archive_len(
         |at, block: &mut [u8; BLOCK]| vmo_read(initrd, at as u64, block).is_ok(),
         INITRD_MAX,
     )
     .map_err(|_| Error::Invalid)?;
-    let size = (len as u64).next_multiple_of(PAGE);
-    if vmo_read(initrd, size, &mut [0u8; 1]).is_ok() {
-        // The object is larger than its archive: the mapping would not cover it.
-        return Err(Error::Invalid);
-    }
+    // `vmo_map` maps the whole object, so the address range must hold all of it.
+    let size = mapped_size(initrd, len as u64)?;
     let base = vm::map_anywhere(initrd, size, 0)?;
-    // SAFETY: the object's `size` bytes are mapped readable at `base` from here on (mizu never
-    // unmaps them), and the handle lacks WRITE, so no one changes them through it.
-    Ok(unsafe { core::slice::from_raw_parts(base as *const u8, size as usize) })
+    // SAFETY: the object's first `size >= len` bytes are mapped readable at `base` from here
+    // on (mizu never unmaps them), and the handle lacks WRITE, so no one changes them through
+    // it.
+    Ok(unsafe { core::slice::from_raw_parts(base as *const u8, len) })
+}
+
+/// The bytes a mapping of `vmo` covers (its size rounded up to a page), given that its first
+/// `len` bytes (`len > 0`) are readable. There is no size query, so it searches for the first
+/// unreadable page: one read when the object ends within the archive's last page, at most
+/// about 2·log2(pages) reads otherwise. `Invalid` past [`INITRD_MAX`].
+fn mapped_size(vmo: Handle, len: u64) -> Result<u64, Error> {
+    let readable = |page: u64| vmo_read(vmo, page * PAGE, &mut [0u8; 1]).is_ok();
+    let max = INITRD_MAX as u64 / PAGE;
+    // Pages `..=lo` are readable, page `hi` is not.
+    let mut lo = len.saturating_sub(1) / PAGE;
+    let mut hi = lo + 1;
+    while readable(hi) {
+        if hi >= max {
+            return Err(Error::Invalid);
+        }
+        lo = hi;
+        hi = (hi * 2).min(max);
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if readable(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(hi * PAGE)
 }
 
 /// The `/boot` server's handler: the tree, and what each connection is a connection to.
@@ -97,7 +123,12 @@ impl Handler for Boot<'_> {
     fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
         let from = match open.from {
             None => Tree::root(),
-            Some(conn) => self.conns.get(&conn).map_or(Tree::root(), |&(n, _)| n),
+            // Every accepted connection is in `conns`; an unknown one is not served (it must
+            // not widen to the root).
+            Some(conn) => match self.conns.get(&conn) {
+                Some(&(n, _)) => n,
+                None => return Err(UNAVAILABLE),
+            },
         };
         let node = self.tree.lookup(from, open.path)?;
         self.conns

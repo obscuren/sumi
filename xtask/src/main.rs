@@ -197,14 +197,17 @@ const NORMAL_BOOT: &[qemu::Step] = &[
 ];
 
 /// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `mizu`
-/// never ends (carry 3), `ma` ending stops the system (spec §11.7), a config error starts
-/// nothing, and a job that holds anything after its process exited leaks.
+/// never ends (carry 3), `ma` ending or not starting stops the system (spec §11.7), a config
+/// error starts nothing, and a job that holds anything after its process exited (or whose
+/// usage cannot be read) may leak.
 const SERVICES_FAIL_ON: &[(&str, &str)] = &[
     ("kmain", "mizu: exited with"),
     ("kmain", "mizu: ended with"),
     ("mizu", "namespace service ma ended"),
     ("mizu", "services.conf:"),
+    ("mizu", "cannot start ma"),
     ("", "still holds"),
+    ("", "job usage unreadable"),
 ];
 
 /// Lines that fail the normal boot check at once (besides [`SERVICES_FAIL_ON`]): no shipped

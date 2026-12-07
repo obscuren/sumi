@@ -10,10 +10,11 @@
 //!    `/dev`, `BAD_PATH` for `/svc/../boot`, and an `Echo` through `/svc/echo` comes back.
 //! 3. `echo_call`: `call` on `/svc/echo` returns the bytes.
 //! 4. `crashy_backoff_and_give_up` (Review Focus 5): `/svc/crashy`, reopened after each
-//!    `PEER_CLOSED`, answers with exactly 4 distinct pids; the gap from each `PEER_CLOSED` to
-//!    the next instance's first answer is at least 80, 180 and 380 ms (the backoff minus
-//!    20 ms); then opens answer `UNAVAILABLE` for 2 s. (xtask checks `mizu  gave up on
-//!    crashy`, and that no `still holds` line appears.)
+//!    `PEER_CLOSED`, answers with exactly 4 distinct pids; from the request that arms each
+//!    instance's crash to the next instance's first answer is at least 150, 250 and 450 ms
+//!    (the 50 ms crash delay plus the backoff; a lower bound only, see `CRASHY_GAPS_MS`);
+//!    then opens answer `UNAVAILABLE` for 2 s. (xtask checks `mizu  gave up on crashy`, and
+//!    that no `still holds` line appears.)
 //! 5. `quota_keeper`: `/svc/keeper` keeps 10 000 bytes against a 4-page quota: its use is at
 //!    least 3 pages, and back at 0 within 1 s of closing the connection (polled every 10 ms;
 //!    ruling F37).
@@ -38,10 +39,10 @@ use sumi_proto::{BAD_PATH, NOT_FOUND, OK, Status, UNAVAILABLE, from_error, kind}
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, JobLimits, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
-    STATUS_EXITED, WAIT_FOREVER, bootstrap, call, channel_create, channel_read, clock_get,
-    deadline_after, debug_format, debug_write, file, handle_close, handle_duplicate, job_create,
-    job_kill, ns, process_status, quota_create, quota_used, rights, spawn, timer_create, timer_set,
-    vmo_read, wait_one,
+    STATUS_EXITED, bootstrap, call, channel_create, channel_read, clock_get, deadline_after,
+    debug_format, debug_write, file, handle_close, handle_duplicate, job_create, job_kill, ns,
+    process_status, quota_create, quota_used, rights, spawn, timer_create, timer_set, vmo_read,
+    wait_one,
 };
 
 const MS: u64 = 1_000_000;
@@ -53,9 +54,14 @@ const PAGE: usize = 4096;
 const CRASHY_NS: u64 = 20 * SECOND;
 /// `crashy`'s instances: the first start and three restarts.
 const CRASHY_INSTANCES: usize = 4;
-/// The least gap before each restart's first answer: the backoff (100, 200, 400 ms) minus
-/// 20 ms.
-const CRASHY_GAPS_MS: [u64; 3] = [80, 180, 380];
+/// The least time from the request that arms an instance's crash to the next instance's first
+/// answer: the crash delay (50 ms, counted from when `crashy` read the request) plus the
+/// backoff (100, 200, 400 ms, counted by the supervisor from after the exit). Every part of it
+/// happens in order after the request was sent, so this lower bound holds however the cores
+/// are scheduled, with no slack. There is no upper bound: a busy host may delay anything, and
+/// the exact backoff values are pinned by `sumi-supervise`'s host tests; the property checked
+/// here is that restarts back off.
+const CRASHY_GAPS_MS: [u64; 3] = [150, 250, 450];
 /// How long opens must answer `UNAVAILABLE` once `crashy` is given up on.
 const GIVEN_UP_NS: u64 = 2 * SECOND;
 /// The bytes the keeper keeps, and the quota they are kept against.
@@ -81,10 +87,12 @@ fn close(handles: &[Handle]) {
     }
 }
 
+/// Sleeps `ns` (bounded: at most a second more if the timer misbehaves).
 fn sleep(ns: u64) {
     if let Ok(t) = timer_create() {
-        let _ = timer_set(t, deadline_after(ns));
-        let _ = wait_one(t, SIG_SIGNALED, WAIT_FOREVER);
+        if timer_set(t, deadline_after(ns)).is_ok() {
+            let _ = wait_one(t, SIG_SIGNALED, deadline_after(ns + SECOND));
+        }
         close(&[t]);
     }
 }
@@ -275,18 +283,20 @@ fn echo_call(env: &Env) -> Result<(), String> {
 fn crashy_backoff_and_give_up(env: &Env) -> Result<(), String> {
     let end = deadline_after(CRASHY_NS);
     let mut pids: Vec<u64> = Vec::new();
-    // When the last instance's connection closed; the gaps from there to the next first
-    // answer.
-    let mut closed_at: Option<u64> = None;
+    // When the request that armed the last instance's crash was sent, and whether the last
+    // instance seen has crashed (set once its connection closes); the gaps from there to the next instance's first answer.
+    let mut armed_at: Option<u64> = None;
+    let mut crashed = false;
     let mut gaps: Vec<u64> = Vec::new();
     // Each round opens one instance's connection (or finds the service gone); bounded by
     // `end`, which every wait below is.
-    while pids.len() < CRASHY_INSTANCES || closed_at.is_none() {
+    while pids.len() < CRASHY_INSTANCES || !crashed {
         if clock_get() >= end {
             return Err(format!("only {} instances in 20 s: {pids:?}", pids.len()));
         }
         let (conn, _) = ns::open_wait(env.view, "/svc/crashy", 0, end)
             .map_err(|s| format!("open /svc/crashy after {pids:?}: {}", st(s)))?;
+        let sent = clock_get();
         match echo(conn, b"pid?", end) {
             Ok(bytes) => {
                 let answered = clock_get();
@@ -294,22 +304,21 @@ fn crashy_backoff_and_give_up(env: &Env) -> Result<(), String> {
                     .map(u64::from_le_bytes)
                     .map_err(|_| format!("an answer of {} bytes", bytes.len()))?;
                 if !pids.contains(&pid) {
+                    // A new instance's first answer: it arms its crash, 50 ms after it
+                    // read this request, so after `sent`.
                     pids.push(pid);
-                    if let Some(closed) = closed_at.take() {
-                        gaps.push(answered.saturating_sub(closed));
+                    if let Some(armed) = armed_at.replace(sent) {
+                        gaps.push(answered.saturating_sub(armed));
                     }
                 }
-                // It crashes 50 ms after its first answer.
                 let waited = wait_one(conn, SIG_PEER_CLOSED, end);
-                closed_at = Some(clock_get());
                 if waited.is_err() {
                     close(&[conn]);
                     return Err(format!("instance {pid} did not crash"));
                 }
+                crashed = true;
             }
-            Err(Error::PeerClosed) => {
-                closed_at.get_or_insert(clock_get());
-            }
+            Err(Error::PeerClosed) => crashed = true,
             Err(e) => {
                 close(&[conn]);
                 return Err(format!("Echo after {pids:?}: {e:?}"));
@@ -320,18 +329,19 @@ fn crashy_backoff_and_give_up(env: &Env) -> Result<(), String> {
     ensure(pids.len() == CRASHY_INSTANCES, || {
         format!("{} distinct instances: {pids:?}", pids.len())
     })?;
+    ensure(gaps.len() == CRASHY_GAPS_MS.len(), || {
+        format!("gaps {gaps:?}")
+    })?;
     for (i, (&gap, &least)) in gaps.iter().zip(&CRASHY_GAPS_MS).enumerate() {
         ensure(gap >= least * MS, || {
             format!(
-                "restart {} answered {} ms after the crash, before {least} ms",
+                "restart {} answered {} ms after the request that armed the crash, before \
+                 {least} ms",
                 i + 1,
                 gap / MS
             )
         })?;
     }
-    ensure(gaps.len() == CRASHY_GAPS_MS.len(), || {
-        format!("gaps {gaps:?}")
-    })?;
     let gaps_ms: Vec<u64> = gaps.iter().map(|g| g / MS).collect();
     let _ = debug_format(
         env.log,
