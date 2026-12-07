@@ -300,10 +300,9 @@ pub fn served(core: u32) -> u64 {
 #[cfg(feature = "ktest")]
 mod tests {
     use core::ops::Range;
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
     use sumi_abi::JobLimits;
-    use x86_64::instructions::interrupts;
     use x86_64::structures::paging::PageTableFlags;
     use x86_64::{PhysAddr, VirtAddr};
 
@@ -324,12 +323,12 @@ mod tests {
     /// A kernel page no other code maps (the `vmm` tests use the start of this region).
     const TEST_PAGE: u64 = 0xFFFF_C000_0010_0000;
 
-    /// The running core and another one. The test threads here never block in between, and
-    /// nothing moves a thread that runs (a thread moves only when woken from another core), so
-    /// "the running core" holds for the test.
+    /// The running core and another one. Only "the running core" at the time of the call:
+    /// each test that relies on staying there checks that it did, or keeps the other cores busy
+    /// so that nothing moves it (`sched::occupy_other_cores`).
     fn me_and_other() -> (u32, u32) {
         assert_eq!(smp::cores(), 4, "QEMU runs -smp 4");
-        let me = interrupts::without_interrupts(percpu::index);
+        let me = sched::this_core();
         (me, if me == 1 { 2 } else { 1 })
     }
 
@@ -385,6 +384,10 @@ mod tests {
     static PEER: AtomicU32 = AtomicU32::new(0);
     /// Both sides start together.
     static GO: AtomicBool = AtomicBool::new(false);
+    /// The core the remote side ran on when it started and when it finished.
+    static REMOTE_ON: [AtomicU32; 2] = [const { AtomicU32::new(u32::MAX) }; 2];
+    /// When each side's loop started and finished: `[local, remote]`, each `[start, end]`.
+    static LOOPS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
 
     /// The range of round `i` from `base`: one page, or (every other round) more than
     /// [`SHOOTDOWN_FULL_FLUSH_PAGES`], which targets flush whole. Nothing is mapped there.
@@ -397,21 +400,22 @@ mod tests {
         VirtAddr::new(base)..VirtAddr::new(base + pages * PAGE_SIZE)
     }
 
-    /// The remote side: on the core it was spawned on, [`ROUNDS`] shootdowns aimed at `PEER`.
+    /// The remote side: [`ROUNDS`] shootdowns aimed at `PEER`, recording its core and the
+    /// times its loop started and finished.
     fn remote_rounds() {
+        REMOTE_ON[0].store(sched::this_core(), Ordering::SeqCst);
         let peer = PEER.load(Ordering::SeqCst);
         let begin = time::nanos_since_boot();
         while !GO.load(Ordering::SeqCst) {
             assert!(since(begin) < 10_000_000_000, "crossed: never started");
             core::hint::spin_loop();
         }
+        LOOPS[1][0].store(time::nanos_since_boot(), Ordering::SeqCst);
         for i in 0..ROUNDS {
             shootdown(1 << peer, round_range(TEST_PAGE + 0x10_0000, i));
         }
-    }
-
-    fn spawn_remote(_: usize) -> usize {
-        sched::spawn_kernel(remote_rounds, "crossed").expect("a thread") as usize
+        LOOPS[1][1].store(time::nanos_since_boot(), Ordering::SeqCst);
+        REMOTE_ON[1].store(sched::this_core(), Ordering::SeqCst);
     }
 
     // Review Focus 3: two cores shooting down to each other at once do not deadlock. Each waits
@@ -420,25 +424,44 @@ mod tests {
         let (me, other) = me_and_other();
         PEER.store(me, Ordering::SeqCst);
         GO.store(false, Ordering::SeqCst);
+        for x in LOOPS.iter().flatten() {
+            x.store(0, Ordering::SeqCst);
+        }
+        for on in &REMOTE_ON {
+            on.store(u32::MAX, Ordering::SeqCst);
+        }
         let before = (served(me), served(other));
-        // Queued on, and run by, the other core (it is made ready there).
-        let id = smp::call_on(other, spawn_remote, 0) as ThreadId;
+        // Queued on, and run by, the (idle) other core.
+        let id = sched::spawn_kernel_on(other, remote_rounds, "crossed").expect("a thread");
         let begin = time::nanos_since_boot();
+        // Spinning, so this core stays busy: the remote side runs there, not here.
+        while REMOTE_ON[0].load(Ordering::SeqCst) == u32::MAX {
+            assert!(since(begin) < 10_000_000_000, "the remote side never ran");
+            core::hint::spin_loop();
+        }
         GO.store(true, Ordering::SeqCst);
+        LOOPS[0][0].store(time::nanos_since_boot(), Ordering::SeqCst);
         for i in 0..ROUNDS {
             shootdown(1 << other, round_range(TEST_PAGE, i));
         }
-        // Joined only once it has exited, so the join does not block (a wake-up from the other
-        // core would move this thread there).
-        while !matches!(sched::thread_state(id), Some(ThreadState::Exited(_))) {
-            assert!(
-                since(begin) < 10_000_000_000,
-                "crossed shootdowns did not finish within 10 s"
-            );
-            sched::sleep(1_000_000);
-        }
-        assert_eq!(sched::join(id), ExitStatus::Exited(0));
+        LOOPS[0][1].store(time::nanos_since_boot(), Ordering::SeqCst);
+        let me_after = sched::this_core();
+        assert_eq!(
+            sched::join_within(id, 10_000_000_000),
+            ExitStatus::Exited(0),
+            "crossed shootdowns did not finish within 10 s"
+        );
         assert!(since(begin) < 10_000_000_000, "took longer than 10 s");
+        // Crossed: each side on its own core throughout, and the two loops overlapped in time.
+        let remote = REMOTE_ON.each_ref().map(|on| on.load(Ordering::SeqCst));
+        assert_eq!((me_after, remote), (me, [other, other]), "the sides moved");
+        let [[l0, l1], [r0, r1]] = LOOPS
+            .each_ref()
+            .map(|l| l.each_ref().map(|x| x.load(Ordering::SeqCst)));
+        assert!(
+            l0.max(r0) < l1.min(r1),
+            "the loops did not overlap: local {l0}..{l1}, remote {r0}..{r1}"
+        );
         // Each core served at least the other's rounds (kernel-stack frees meanwhile add more).
         let (mine, theirs) = (served(me) - before.0, served(other) - before.1);
         assert!(mine >= u64::from(ROUNDS), "core {me} served only {mine}");
@@ -450,11 +473,14 @@ mod tests {
 
     /// The contenders of [`contended_shootdowns`] start together.
     static CONTEND_GO: AtomicBool = AtomicBool::new(false);
+    /// The cores the contenders ran on, by bit: when each started, and when each finished.
+    static CONTEND_ON: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
     /// A contender: on the core it was spawned on, [`ROUNDS`] shootdowns aimed at every other
     /// core, the test thread's core (which every contender aims at) included.
     fn contend() {
-        let me = interrupts::without_interrupts(percpu::index);
+        let me = sched::this_core();
+        CONTEND_ON[0].fetch_or(1 << me, Ordering::SeqCst);
         let begin = time::nanos_since_boot();
         while !CONTEND_GO.load(Ordering::SeqCst) {
             assert!(since(begin) < 10_000_000_000, "contended: never started");
@@ -464,10 +490,7 @@ mod tests {
         for i in 0..ROUNDS {
             shootdown(all_cores() & !(1 << me), round_range(base, i));
         }
-    }
-
-    fn spawn_contender(_: usize) -> usize {
-        sched::spawn_kernel(contend, "contender").expect("a thread") as usize
+        CONTEND_ON[1].fetch_or(1 << sched::this_core(), Ordering::SeqCst);
     }
 
     // Three cores at once shoot down to one shared target (the test thread's core) and to each
@@ -476,14 +499,27 @@ mod tests {
     ktest!(contended_shootdowns, {
         let (me, _) = me_and_other();
         CONTEND_GO.store(false, Ordering::SeqCst);
+        for on in &CONTEND_ON {
+            on.store(0, Ordering::SeqCst);
+        }
         let before: [u64; 4] = core::array::from_fn(|c| served(c as u32));
         let contenders: alloc::vec::Vec<u32> = (0..4).filter(|&c| c != me).collect();
-        // Each queued on, and run by, its own core.
+        let wanted = contenders.iter().fold(0u64, |m, &c| m | 1 << c);
+        // Each queued on, and run by, its own (idle) core.
         let ids: alloc::vec::Vec<ThreadId> = contenders
             .iter()
-            .map(|&c| smp::call_on(c, spawn_contender, 0) as ThreadId)
+            .map(|&c| sched::spawn_kernel_on(c, contend, "contender").expect("a thread"))
             .collect();
         let begin = time::nanos_since_boot();
+        // Spinning, so this core stays busy and takes none of them.
+        while CONTEND_ON[0].load(Ordering::SeqCst) != wanted {
+            assert!(
+                since(begin) < 10_000_000_000,
+                "the contenders did not all start"
+            );
+            core::hint::spin_loop();
+        }
+        assert_eq!(sched::this_core(), me, "the test thread moved");
         CONTEND_GO.store(true, Ordering::SeqCst);
         for &id in &ids {
             // Joined only once exited, so the join does not block (see `crossed_shootdowns`).
@@ -496,6 +532,9 @@ mod tests {
             }
             assert_eq!(sched::join(id), ExitStatus::Exited(0));
         }
+        // Each contender on its own core, other than the shared target, throughout.
+        let on = CONTEND_ON.each_ref().map(|o| o.load(Ordering::SeqCst));
+        assert_eq!(on, [wanted; 2], "the contenders' cores: {on:?}");
         let got: [u64; 4] = core::array::from_fn(|c| served(c as u32) - before[c]);
         // The shared target served every contender's rounds; each contender the other two's.
         assert!(got[me as usize] >= 3 * u64::from(ROUNDS), "served: {got:?}");
@@ -510,6 +549,10 @@ mod tests {
     }
 
     ktest!(user_unmap_shoots_down, {
+        // The space is marked active on this core and another; the acknowledgements counted are
+        // only right if this thread stays on its core, which keeping the others busy ensures:
+        // none goes idle to take it, and none runs a lower level (ruling 5).
+        let occupied = sched::occupy_other_cores();
         let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
         let space = AddressSpace::new_user(&job).expect("a PML4 frame");
         let slot = Process::reserve(&job).expect("room for a process");
@@ -529,6 +572,7 @@ mod tests {
             .expect("map");
         // Active on this core and another (the test hook: no thread of it runs anywhere).
         let (me, other) = me_and_other();
+        assert_eq!(me, occupied.core());
         let mask = 1 << me | 1 << other;
         process.space().mark_active(mask);
         watch(at);
@@ -554,6 +598,8 @@ mod tests {
         assert_eq!(acks[other as usize], 1, "teardown, core {other}: {shown:?}");
         assert_eq!(acks.iter().sum::<u64>(), 1, "teardown: {shown:?}");
         unwatch();
+        assert_eq!(sched::this_core(), me, "the test thread moved");
+        drop(occupied);
         drop(vmo);
         assert_eq!(job.usage(), JobLimits::default());
     });

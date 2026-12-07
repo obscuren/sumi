@@ -902,9 +902,17 @@ mod tests {
         let job = job();
         let (a, b) = channel::create(&job).expect("room for a channel");
         let id = spawn_waiter(&b);
+        let waiter = sched::lookup(id).expect("the waiter is registered");
+        let wakes = waiter.wakes.load(Ordering::SeqCst);
         // A wakeup with nothing asserted: the waiter checks, finds nothing and blocks again.
+        // It may run at once on another core, so only the wakeup itself is checked here.
         b.waiters().wake_all();
-        assert_eq!(sched::thread_state(id), Some(ThreadState::Ready));
+        assert_eq!(
+            waiter.wakes.load(Ordering::SeqCst),
+            wakes + 1,
+            "the waiter was woken"
+        );
+        drop(waiter);
         sched::yield_now();
         assert!(
             until_blocked(id),
@@ -926,7 +934,7 @@ mod tests {
             wait_one(&b, SIG_READABLE, Some(start + 20_000_000)),
             Err(Error::TimedOut)
         );
-        let ms = (time::nanos_since_boot() - start) / 1_000_000;
+        let ms = time::nanos_since_boot().saturating_sub(start) / 1_000_000;
         assert!((20..200).contains(&ms), "timed out after {ms} ms");
         // A deadline already passed polls once.
         assert_eq!(wait_one(&b, SIG_READABLE, Some(0)), Err(Error::TimedOut));
@@ -1077,7 +1085,7 @@ mod tests {
         *AFTER_SNAPSHOT.lock() = Some(add_key_5);
         let start = time::nanos_since_boot();
         let got = set.wait(Some(start + 2_000_000_000));
-        let ms = (time::nanos_since_boot() - start) / 1_000_000;
+        let ms = time::nanos_since_boot().saturating_sub(start) / 1_000_000;
         assert_eq!(got, Ok((5, SIG_READABLE | SIG_WRITABLE)));
         assert!(ms < 1000, "found only after {ms} ms, by the deadline");
     });

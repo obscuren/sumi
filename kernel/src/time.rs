@@ -58,10 +58,52 @@ pub fn ticks() -> u64 {
     percpu::get(0).map_or(0, |core0| core0.ticks())
 }
 
-/// Installs the (single) hook run on every timer tick, in interrupt context after EOI.
-/// Replaces any earlier hook. The hook runs with interrupts disabled and may context-switch.
+/// Installs the (single) hook run on every timer tick of every core, in interrupt context
+/// after EOI. Replaces any earlier hook. The hook runs with interrupts disabled and may
+/// context-switch.
 pub fn on_tick(f: fn()) {
     TICK_HOOK.store(f as *mut (), Ordering::Release);
+}
+
+/// The cores whose tick hook is paused ([`pause_tick_hook_here`], ktest builds), by bit.
+#[cfg(feature = "ktest")]
+static PAUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Pauses the tick hook on the running core until dropped (ktest builds): its ticks are still
+/// counted, but run neither the scheduler's preemption nor its timer queue. Every other core
+/// keeps its hook. Restores the core it paused even if the thread has moved meanwhile.
+#[cfg(feature = "ktest")]
+pub struct TickHookPaused {
+    core: u32,
+}
+
+/// Pauses the running core's tick hook (see [`TickHookPaused`]).
+#[cfg(feature = "ktest")]
+pub fn pause_tick_hook_here() -> TickHookPaused {
+    use x86_64::instructions::interrupts;
+    let core = interrupts::without_interrupts(percpu::index);
+    let was = PAUSED.fetch_or(1 << core, Ordering::SeqCst);
+    assert_eq!(
+        was & 1 << core,
+        0,
+        "time: core {core}'s tick hook paused twice"
+    );
+    TickHookPaused { core }
+}
+
+#[cfg(feature = "ktest")]
+impl TickHookPaused {
+    /// The core whose hook is paused.
+    pub fn core(&self) -> u32 {
+        self.core
+    }
+}
+
+#[cfg(feature = "ktest")]
+impl Drop for TickHookPaused {
+    fn drop(&mut self) {
+        PAUSED.fetch_and(!(1 << self.core), Ordering::SeqCst);
+    }
 }
 
 /// Called by the timer interrupt handler: counts the tick on the running core.
@@ -71,6 +113,10 @@ pub(crate) fn count_tick() {
 
 /// Called by the timer interrupt handler after EOI: runs the hook, if any.
 pub(crate) fn run_tick_hook() {
+    #[cfg(feature = "ktest")]
+    if PAUSED.load(Ordering::SeqCst) & 1 << percpu::index() != 0 {
+        return;
+    }
     let hook = TICK_HOOK.load(Ordering::Acquire);
     if !hook.is_null() {
         // SAFETY: the only non-null values stored are `fn()` pointers (see `on_tick`), and a
@@ -88,8 +134,8 @@ mod tests {
     ktest!(time_advances, {
         let a = nanos_since_boot();
         crate::arch::x86_64::pit::wait_ticks(1193); // ~1 ms on an independent clock
-        let b = nanos_since_boot();
-        assert!(b - a >= 500_000, "only {} ns elapsed", b - a);
+        let elapsed = nanos_since_boot().saturating_sub(a);
+        assert!(elapsed >= 500_000, "only {elapsed} ns elapsed");
     });
 
     ktest!(pit_calibration_close_to_limine, {
@@ -107,10 +153,10 @@ mod tests {
         interrupts::enable();
         let t0 = ticks();
         let start = nanos_since_boot();
-        while nanos_since_boot() - start < 100_000_000 {
+        while nanos_since_boot().saturating_sub(start) < 100_000_000 {
             core::hint::spin_loop();
         }
-        let n = ticks() - t0;
+        let n = ticks().saturating_sub(t0);
         if !was_enabled {
             interrupts::disable();
         }
@@ -128,10 +174,10 @@ mod tests {
         let ticks = || percpu::get(core).expect("the core is up").ticks();
         let t0 = ticks();
         let start = nanos_since_boot();
-        while nanos_since_boot() - start < 100_000_000 {
+        while nanos_since_boot().saturating_sub(start) < 100_000_000 {
             core::hint::spin_loop();
         }
-        let n = ticks() - t0;
+        let n = ticks().saturating_sub(t0);
         assert!(n >= 5, "core {core}: only {n} timer ticks in 100 ms");
         // `time::ticks()` is core 0's count.
         let core0 = percpu::get(0).expect("core 0 is up");

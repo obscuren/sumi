@@ -117,10 +117,22 @@ pub struct Thread {
     /// Times the timer preempted it in a system call body.
     #[cfg(feature = "ktest")]
     pub syscall_preemptions: AtomicU32,
-    /// Core 0's tick count when its deadline last woke it (`sched::wake_expired`, through its
-    /// core's timer queue).
+    /// When its deadline last woke it (`sched::wake_expired`, through a core's timer queue):
+    /// that core's tick count, and the core.
     #[cfg(feature = "ktest")]
     pub deadline_woken_at: AtomicU64,
+    #[cfg(feature = "ktest")]
+    pub deadline_woken_on: AtomicU32,
+    /// Times it was woken from a wait (through a list, a kill or its deadline).
+    #[cfg(feature = "ktest")]
+    pub wakes: AtomicU32,
+    /// The cores it has been switched in on, by bit.
+    #[cfg(feature = "ktest")]
+    pub ran_on: AtomicU64,
+    /// The core it was last switched in on (`u32::MAX`: never). Unlike `last_cpu`, which
+    /// placement and stealing set to the core that will run it next.
+    #[cfg(feature = "ktest")]
+    pub ran_last: AtomicU32,
 }
 
 // SAFETY: every field but the two cells is `Sync` (a lock or an atomic) or never changes. The
@@ -198,6 +210,14 @@ impl Thread {
             syscall_preemptions: AtomicU32::new(0),
             #[cfg(feature = "ktest")]
             deadline_woken_at: AtomicU64::new(0),
+            #[cfg(feature = "ktest")]
+            deadline_woken_on: AtomicU32::new(u32::MAX),
+            #[cfg(feature = "ktest")]
+            wakes: AtomicU32::new(0),
+            #[cfg(feature = "ktest")]
+            ran_on: AtomicU64::new(0),
+            #[cfg(feature = "ktest")]
+            ran_last: AtomicU32::new(u32::MAX),
         }))
     }
 

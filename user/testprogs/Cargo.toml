@@ -90,6 +90,18 @@ path = "src/bin/spawn_as.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "pingpong"
+path = "src/bin/pingpong.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "chan_storm"
+path = "src/bin/chan_storm.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-rt = { path = "../sumi-rt" }

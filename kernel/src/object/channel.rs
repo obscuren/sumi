@@ -97,14 +97,25 @@ pub const MAX_OWNER_DEPTH: usize = 64;
 /// be confused with the `TRANSFER` right.
 static OWNER_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
 
-/// How many times [`OWNER_LOCK`] has been taken (ktest builds).
+/// How many times the thread [`OWNER_LOCKS_BY`] names has taken [`OWNER_LOCK`] (ktest builds).
+/// Counted for one thread only, so that channel operations of other threads, on other cores,
+/// do not show in a test's count.
 #[cfg(feature = "ktest")]
 static OWNER_LOCKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The thread whose [`OWNER_LOCK`]s are counted (0: none).
+#[cfg(feature = "ktest")]
+static OWNER_LOCKS_BY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Takes [`OWNER_LOCK`] (and counts it, in ktest builds).
 fn lock_owners() -> IrqSpinGuard<'static, ()> {
     #[cfg(feature = "ktest")]
-    OWNER_LOCKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        let by = OWNER_LOCKS_BY.load(Relaxed);
+        if by != 0 && by == crate::sched::current_id() {
+            OWNER_LOCKS.fetch_add(1, Relaxed);
+        }
+    }
     OWNER_LOCK.lock()
 }
 
@@ -296,7 +307,9 @@ impl End {
     }
 
     /// [`End::write_keeping`] for a table no other thread can reach (one that is not behind a
-    /// lock): what the cycle check kept is dropped here.
+    /// lock): what the cycle check kept is dropped here. Only tests have such tables (ktest
+    /// builds); system calls write from a locked table.
+    #[cfg(feature = "ktest")]
     pub fn write(
         &self,
         message: Message,
@@ -467,8 +480,9 @@ impl End {
 
     /// Marks this end closed and takes its inbound queue: once it is closed, nobody can read
     /// it. What it wrote stays with its peer, whose waiters are woken (peer closed). Its own
-    /// waiters are woken too: only wait-set waiters, which watch it without holding it, can
-    /// be on its list now, and they drop it.
+    /// waiters are woken too: only waiters that watch it without holding it can be on its
+    /// list now (wait-set waiters, and `wait_one` waiters through `wait::wait_handle`), and
+    /// they find it closed (a wait set drops the entry, `wait_handle` returns `BadHandle`).
     fn close(&self) -> LinkedList<Message> {
         let mut state = self.core.state.lock();
         let was_open = core::mem::replace(&mut state.open[self.side], false);
@@ -1027,6 +1041,8 @@ mod tests {
         let (ha, hb) = channel(&job, &mut t);
         let (a, b) = (end(&t, ha), end(&t, hb));
         let log = t.insert(Object::DebugLog, LOG).unwrap();
+        // Counts this thread's only: channel operations on other cores do not show.
+        OWNER_LOCKS_BY.store(crate::sched::current_id(), Ordering::SeqCst);
         let before = OWNER_LOCKS.load(Ordering::SeqCst);
         // Plain messages, and messages carrying no channel end, move no end: no owner lock.
         for _ in 0..100 {
@@ -1041,7 +1057,9 @@ mod tests {
         a.write(message(&job, b"", 1), &mut t, &[hc]).unwrap();
         let got = read_all(&b, &mut t).unwrap();
         assert_eq!(got.info.handles, 1);
-        assert!(OWNER_LOCKS.load(Ordering::SeqCst) - before >= 2);
+        let taken = OWNER_LOCKS.load(Ordering::SeqCst) - before;
+        OWNER_LOCKS_BY.store(0, Ordering::SeqCst);
+        assert!(taken >= 2, "the owner lock was taken {taken} times");
     });
 
     ktest!(message_is_charged_until_read, {

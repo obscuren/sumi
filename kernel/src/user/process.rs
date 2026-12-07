@@ -115,6 +115,10 @@ pub struct Process {
     /// The process object itself, [`PROCESS_ARC_BYTES`] plus its name, until its last
     /// reference goes.
     _object: Charge,
+    /// The core its thread last ran on, recorded when the thread was reaped (ktest builds;
+    /// `u32::MAX` before).
+    #[cfg(feature = "ktest")]
+    ended_on: core::sync::atomic::AtomicU32,
 }
 
 impl fmt::Debug for Process {
@@ -203,6 +207,8 @@ impl Process {
                 waiters: WaiterList::new(),
                 live: IrqSpinLock::new(Some([slot, live])),
                 _object: object,
+                #[cfg(feature = "ktest")]
+                ended_on: core::sync::atomic::AtomicU32::new(u32::MAX),
             }
         }))
     }
@@ -244,6 +250,19 @@ impl Process {
     #[cfg(feature = "ktest")]
     pub fn thread_id(&self) -> sched::ThreadId {
         self.thread.load(Ordering::Acquire)
+    }
+
+    /// Records the core its thread last ran on (`sched`, as it reaps the thread; ktest builds).
+    #[cfg(feature = "ktest")]
+    pub fn set_ended_on(&self, cpu: u32) {
+        self.ended_on.store(cpu, Ordering::SeqCst);
+    }
+
+    /// The core its thread last ran on, once reaped (ktest builds).
+    #[cfg(feature = "ktest")]
+    pub fn ended_on(&self) -> Option<u32> {
+        let cpu = self.ended_on.load(Ordering::SeqCst);
+        (cpu != u32::MAX).then_some(cpu)
     }
 
     /// How it ended; `None` while it runs.
@@ -544,7 +563,8 @@ mod tests {
     use sumi_abi::{JobLimits, KILL_BY_MANAGE, SIG_PEER_CLOSED, SIG_READABLE};
 
     use super::*;
-    use crate::klog;
+    use crate::arch::x86_64::smp;
+    use crate::klog::{self, kinfo};
     use crate::ktest::ktest;
     use crate::mm::pmm;
     use crate::object::channel::{self, END_RIGHTS, End, Message};
@@ -554,8 +574,8 @@ mod tests {
     use crate::sched::ThreadState;
     use crate::time;
     use crate::user::{
-        TEST_BLOCKER_ELF, TEST_EXIT_ZERO_ELF, TEST_HANDLE_RULES_ELF, TEST_HOARDER_ELF,
-        TEST_SPAWN_RULES_ELF, TEST_SPAWNER_ELF, TEST_SPIN_ELF,
+        TEST_BLOCKER_ELF, TEST_CHAN_STORM_ELF, TEST_EXIT_ZERO_ELF, TEST_HANDLE_RULES_ELF,
+        TEST_HOARDER_ELF, TEST_PINGPONG_ELF, TEST_SPAWN_RULES_ELF, TEST_SPAWNER_ELF, TEST_SPIN_ELF,
     };
 
     const KILLED: ExitStatus = Killed {
@@ -579,7 +599,7 @@ mod tests {
         let start = time::nanos_since_boot();
         while !done() {
             assert!(
-                time::nanos_since_boot() - start < 5_000_000_000,
+                time::nanos_since_boot().saturating_sub(start) < 5_000_000_000,
                 "timed out waiting until {what}"
             );
             sched::sleep(1_000_000);
@@ -588,9 +608,40 @@ mod tests {
 
     /// Waits at most a second for `process` to end; returns how it did.
     fn wait_ended(process: &Arc<Process>) -> Option<ExitStatus> {
+        wait_ended_within(process, 1_000_000_000)
+    }
+
+    /// Waits at most `ns` for `process` to end; returns how it did.
+    fn wait_ended_within(process: &Arc<Process>, ns: u64) -> Option<ExitStatus> {
         let me = Waitable::Process(process.clone());
-        wait::wait_one(&me, SIG_EXITED, wait::deadline_after(1_000_000_000)).ok()?;
+        wait::wait_one(&me, SIG_EXITED, wait::deadline_after(ns)).ok()?;
         process.status()
+    }
+
+    /// Starts `n` `spin` processes in `job`.
+    fn spinners(job: &Arc<Job>, n: usize) -> Vec<Arc<Process>> {
+        (0..n)
+            .map(|_| {
+                spawn(job, TEST_SPIN_ELF, "spin", Identity::ROOT, vec![], b"")
+                    .expect("spin loads")
+                    .1
+            })
+            .collect()
+    }
+
+    /// Kills each of `spinners` and waits for it to end.
+    fn kill_all(spinners: &[Arc<Process>]) {
+        for s in spinners {
+            s.kill();
+        }
+        for s in spinners {
+            assert_eq!(wait_ended(s), Some(KILLED));
+        }
+    }
+
+    /// Every core that is up, by bit.
+    fn every_core() -> u64 {
+        (1 << smp::cores()) - 1
     }
 
     /// Waits until the thread of `process` is blocked.
@@ -695,7 +746,7 @@ mod tests {
         // Let it reach user mode and spin there.
         let start = time::nanos_since_boot();
         wait_until("the spinner has run", || {
-            time::nanos_since_boot() - start > 20_000_000
+            time::nanos_since_boot().saturating_sub(start) > 20_000_000
         });
         assert_eq!(spinner.status(), None);
         spinner.kill();
@@ -879,8 +930,8 @@ mod tests {
         }
         let taken_early = TAKEN.load(Ordering::SeqCst);
         RELEASE.store(true, Ordering::SeqCst);
-        assert_eq!(sched::join(a), Exited(0));
-        assert_eq!(sched::join(b), Exited(0));
+        assert_eq!(sched::join_within(a, 10_000_000_000), Exited(0));
+        assert_eq!(sched::join_within(b, 10_000_000_000), Exited(0));
         let p_held = SPACE_OF.lock().take();
         drop(p_held);
         assert!(blocked, "B never blocked waiting for the lock");
@@ -891,6 +942,236 @@ mod tests {
         assert!(!taken_early, "B took the lock while A held it");
         assert!(TAKEN.load(Ordering::SeqCst), "B took the lock after A");
         drop(p);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(threads_spread, {
+        // Eight spinning processes for 200 ms: each new thread goes to the least loaded core,
+        // and idle cores steal, so every core runs some.
+        let job = child_job(JobLimits::UNLIMITED);
+        let spinners = spinners(&job, 8);
+        sched::sleep(200_000_000);
+        let ran: Vec<u64> = spinners
+            .iter()
+            .map(|s| sched::ran_on(s.thread_id()).expect("the spinner is running"))
+            .collect();
+        kill_all(&spinners);
+        // Where each ended (recorded when its thread is reaped). A killed spinner that was
+        // queued may be stolen and run once more elsewhere on its way out, so this adds cores
+        // to the ones seen before the kills.
+        let ended = spinners.iter().fold(0, |m, s| {
+            m | 1 << s.ended_on().expect("the spinner's thread was reaped")
+        });
+        let all = ran.iter().fold(0, |m, r| m | r);
+        kinfo!(tag: "sched", "8 spinners ran on cores {all:#b}, ended on {ended:#b}");
+        assert_eq!(
+            all | ended,
+            every_core(),
+            "the cores the spinners ran on: {ran:?}"
+        );
+        drop(spinners);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(switch_handoff_stress, {
+        // Spec §6.3: two processes bounce 2000 messages over a channel pair, each blocking
+        // until the other's arrives: each is woken from the other's core, often while it is
+        // still switching out on its own (the `on_cpu` rule queues it there). Two spinners
+        // keep two cores busy, and this thread, at the kernel level, keeps taking its own core
+        // in bursts longer than a tick: whatever it preempts there is queued, and a core left
+        // idle by a blocked bouncer steals it, so threads keep moving between cores. The count
+        // is exact, and nothing hangs.
+        let job = child_job(JobLimits::UNLIMITED);
+        let migrations = sched::MIGRATIONS.load(Ordering::Relaxed);
+        let placed_on_cpu = sched::PLACED_ON_CPU.load(Ordering::Relaxed);
+        // Every switch away from a thread that blocked starts only after 500 µs (longer than
+        // the other bouncer takes to run and answer): the answer's wake-up from another core
+        // mostly finds the thread blocked but still on its core, its registers not yet saved.
+        sched::HANDOFF_DELAY_NS.store(500_000, Ordering::Relaxed);
+        let busy = spinners(&job, 2);
+        let (a, b) = channel::create(&job).expect("room for a channel");
+        let bouncers = [(a, &b"first\0"[..]), (b, &b"second\0"[..])].map(|(end, name)| {
+            spawn(
+                &job,
+                TEST_PINGPONG_ELF,
+                "pingpong",
+                Identity::ROOT,
+                vec![(Object::Channel(end), END_RIGHTS)],
+                name,
+            )
+            .expect("pingpong loads")
+            .1
+        });
+        let tick = 1_000_000_000 / u64::from(crate::arch::x86_64::apic::TIMER_HZ);
+        let start = time::nanos_since_boot();
+        while bouncers.iter().any(|p| p.status().is_none()) {
+            assert!(
+                time::nanos_since_boot().saturating_sub(start) < 60_000_000_000,
+                "the bouncers did not finish within 60 s"
+            );
+            // A burst of a tick and a half on this core, then a short sleep.
+            let burst = time::nanos_since_boot();
+            while time::nanos_since_boot().saturating_sub(burst) < tick + tick / 2 {
+                core::hint::spin_loop();
+            }
+            sched::sleep(1_000_000);
+        }
+        sched::HANDOFF_DELAY_NS.store(0, Ordering::Relaxed);
+        // 1000 received each.
+        for p in &bouncers {
+            assert_eq!(wait_ended(p), Some(Exited(1000)), "a bouncer failed");
+        }
+        kill_all(&busy);
+        let moved = sched::MIGRATIONS.load(Ordering::Relaxed) - migrations;
+        let placed = sched::PLACED_ON_CPU.load(Ordering::Relaxed) - placed_on_cpu;
+        kinfo!(tag: "sched", "switch_handoff_stress: {moved} migrations, {placed} woken while switching out");
+        assert!(moved > 0, "no thread changed cores");
+        assert!(placed > 0, "no wake-up found a thread still switching out");
+        drop((busy, bouncers));
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(priority_wakes_within_a_tick, {
+        // Four spinners at 16 fill the cores; a blocker at 24 waits with a deadline D. Its
+        // core's tick finds D passed within a tick and preempts the spinner there for it at
+        // once, so it runs (and reads the clock) within a tick of D, plus a tick of slack.
+        let job = child_job(JobLimits::UNLIMITED);
+        let busy = spinners(&job, 4);
+        for s in &busy {
+            sched::set_priority_of_process_thread(s, 16);
+        }
+        // Spread over the cores (an idle core steals a second spinner from a busy one).
+        wait_until("the spinners are on every core", || {
+            busy.iter()
+                .filter_map(|s| sched::last_cpu(s.thread_id()))
+                .fold(0, |m, c| m | 1 << c)
+                == every_core()
+        });
+        let (ours, theirs) = channel::create(&job).expect("room for a channel");
+        let (_, blocker) = spawn(
+            &job,
+            TEST_BLOCKER_ELF,
+            "blocker",
+            Identity::ROOT,
+            vec![(Object::Channel(theirs), END_RIGHTS)],
+            b"timed\0",
+        )
+        .expect("blocker loads");
+        sched::set_priority_of_process_thread(&blocker, 24);
+        // The go-ahead, now that it runs at 24.
+        let mut m = Message::new(&job, Identity::ROOT.stamp(1), 2, 0).expect("room");
+        m.bytes_mut().copy_from_slice(b"go");
+        ours.write(m, &mut HandleTable::new(&job), &[])
+            .expect("the go-ahead");
+        let report = Waitable::Channel(ours.clone());
+        let ready = wait::wait_one(&report, SIG_READABLE, wait::deadline_after(5_000_000_000));
+        assert_eq!(
+            ready.map(|s| s & SIG_READABLE),
+            Ok(SIG_READABLE),
+            "no report; the blocker ended as {:?}",
+            blocker.status()
+        );
+        drop(report);
+        let bytes = read_one(&ours);
+        assert_eq!(wait_ended(&blocker), Some(Exited(0)));
+        let field =
+            |i: usize| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().expect("16 bytes"));
+        let (deadline, woke) = (field(0), field(1));
+        let tick = 1_000_000_000 / u64::from(crate::arch::x86_64::apic::TIMER_HZ);
+        let late = woke.saturating_sub(deadline);
+        kinfo!(tag: "sched", "the blocker at 24 woke {late} ns after its deadline");
+        assert!(
+            woke >= deadline,
+            "woke at {woke}, before its deadline {deadline}"
+        );
+        assert!(
+            late <= 2 * tick,
+            "woke {late} ns after its deadline: more than a tick and a tick of slack"
+        );
+        kill_all(&busy);
+        drop((busy, blocker, ours));
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(kill_reaches_other_core, {
+        // A spinner in ring 3 on another core never enters the kernel by itself: the kill
+        // reaches it through a reschedule IPI, and it ends within 3 ticks.
+        let job = child_job(JobLimits::UNLIMITED);
+        let busy = spinners(&job, 1);
+        let spinner = &busy[0];
+        let mut on = None;
+        wait_until("the spinner runs on another core", || {
+            on = sched::running_on(spinner.thread_id()).filter(|&c| c != sched::this_core());
+            on.is_some()
+        });
+        let on = on.expect("the spinner's core");
+        let ipis = sched::RESCHEDULE_IPIS[on as usize].load(Ordering::Relaxed);
+        let tick = 1_000_000_000 / u64::from(crate::arch::x86_64::apic::TIMER_HZ);
+        let start = time::nanos_since_boot();
+        spinner.kill();
+        let ended = wait_ended_within(spinner, 3 * tick);
+        let took = time::nanos_since_boot().saturating_sub(start);
+        kinfo!(tag: "sched", "a kill on core {on} took {took} ns");
+        assert_eq!(ended, Some(KILLED), "not ended within 3 ticks ({took} ns)");
+        assert_eq!(
+            spinner.ended_on(),
+            Some(on),
+            "it ended on the core it ran on"
+        );
+        assert!(
+            sched::RESCHEDULE_IPIS[on as usize].load(Ordering::Relaxed) > ipis,
+            "core {on} took no reschedule IPI"
+        );
+        drop(busy);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(chan_storm, {
+        // Eight processes in a ring, each sending 500 numbered messages to the next and
+        // receiving as many from the previous (each checks its order), on every core at once.
+        const RING: usize = 8;
+        let job = child_job(JobLimits::UNLIMITED);
+        let (mut writes, mut reads): (Vec<_>, Vec<_>) = (0..RING)
+            .map(|_| {
+                let (w, r) = channel::create(&job).expect("room for a channel");
+                (Some(w), Some(r))
+            })
+            .unzip();
+        let ring: Vec<Arc<Process>> = (0..RING)
+            .map(|i| {
+                // Process i writes channel i, and reads channel i-1.
+                let next = writes[i].take().expect("each write end once");
+                let prev = reads[(i + RING - 1) % RING]
+                    .take()
+                    .expect("each read end once");
+                spawn(
+                    &job,
+                    TEST_CHAN_STORM_ELF,
+                    "chan_storm",
+                    Identity::ROOT,
+                    vec![
+                        (Object::Channel(next), END_RIGHTS),
+                        (Object::Channel(prev), END_RIGHTS),
+                    ],
+                    b"next\0prev\0",
+                )
+                .expect("chan_storm loads")
+                .1
+            })
+            .collect();
+        for p in &ring {
+            assert_eq!(
+                wait_ended_within(p, 60_000_000_000),
+                Some(Exited(500)),
+                "a ring process did not finish within 60 s, or failed"
+            );
+        }
+        let ended = ring
+            .iter()
+            .filter_map(|p| p.ended_on())
+            .fold(0u64, |m, c| m | 1 << c);
+        kinfo!(tag: "sched", "chan_storm: the ring ended on cores {ended:#b}");
+        drop(ring);
         assert_eq!(job.usage(), JobLimits::default());
     });
 

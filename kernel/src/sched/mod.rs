@@ -7,10 +7,38 @@
 //! finding the current thread never take it.
 //!
 //! The bootstrap core starts the scheduler with [`init`]; every other core with [`init_ap`]
-//! and [`run_ap`] (see `arch::x86_64::smp`), and then runs the same loop on its own queue. A
-//! new or woken thread is queued on the core that makes it ready, so a kernel thread spawned on
-//! another core (say, in a function `smp::call_on` runs there) runs there. (Placing threads on
-//! other cores, and stealing, come later.)
+//! and [`run_ap`] (see `arch::x86_64::smp`), and then runs the same loop on its own queue.
+//!
+//! # Where threads run
+//!
+//! [`place`] is the one way a thread becomes ready (spec §6.4):
+//! - a **new** thread goes to the core with the fewest ready threads (a racy read of the
+//!   counters each core publishes; ties go to an idle core, then to the running one);
+//! - a **woken** thread goes back to the core it last ran on, unless that core runs something
+//!   of its level or higher while another core is idle: then it goes to the idle core;
+//! - if the chosen core runs a lower level than the thread's, it is told to look at its queue:
+//!   another core gets a reschedule IPI; the running core itself preempts at the end of the
+//!   interrupt or system call it is in ([`preempt_if_asked`], through `CoreSched::check_now`).
+//!
+//! Each core publishes, in its `CoreSched`, its highest ready level and its number of ready
+//! threads (both updated under its run-queue lock, by [`Queue`]) and the level it runs (set
+//! under that lock as it picks its next thread, so a core queueing a thread there and reading
+//! the level under the same lock sees either the old pick, with the new thread among those
+//! still to come, or the new one). Other cores decide from these atomics alone: no core ever
+//! reads another's running thread.
+//!
+//! **Stealing** ([`pull`]) moves a ready thread from another core's queue into the running
+//! core's, which then switches to it:
+//! - a core about to go idle (blocking with nothing queued, or in its idle loop) takes the
+//!   highest-level thread it can;
+//! - on every tick (and reschedule IPI) a busy core takes a thread of a higher level than any
+//!   it has ([`preempt`]): so a ready thread never waits more than a tick while some core runs a
+//!   lower level.
+//!
+//! It only takes from a core that is running something: an idle core with a thread queued has
+//! been told so and runs it itself at once. It skips threads still switching out (`on_cpu`).
+//! It holds one run-queue lock at a time: the victim's while it takes the thread, then the
+//! thread's own lock and its own queue's lock while it queues it.
 //!
 //! # Priorities
 //!
@@ -36,9 +64,19 @@
 //! registers: a thread that yields is queued first, and a thread blocking may be woken by
 //! another core while it switches away. Each thread's `on_cpu` flag covers that gap. A core
 //! sets it on the thread it switches to; the *next* thread on that core clears it in
-//! [`finish_switch`], once the switch has saved everything (a Release store). A core about to
-//! switch to a thread waits while its `on_cpu` is set (an Acquire load), a wait bounded by the
-//! few instructions left of the other core's switch; a core stealing work skips such threads.
+//! [`finish_switch`], once the switch has saved everything (a Release store).
+//!
+//! **A thread whose `on_cpu` is set is only ever queued on the core it is on** (the core it
+//! last ran on): [`place`] reads the flag (Acquire) under the thread's lock and, if it is set,
+//! ignores every other choice; yielding queues a thread on its own core; stealing skips such
+//! threads. So no core ever waits for another core's switch: a core picks a thread from its
+//! own queue, and a thread there either is not `on_cpu` or is `on_cpu` on this very core, which
+//! means it is the running thread itself (it runs on) or the one this core switched away from,
+//! whose flag the incoming thread's `finish_switch` cleared before this core could pick again.
+//! Two cores waiting for each other's switch to finish (each picked a thread the other one was
+//! still switching out, with interrupts off on both) cannot happen. [`switch_to`] still checks
+//! the flag (Acquire) before it switches, as the hand-off that makes the saved stack pointer
+//! visible.
 //!
 //! Preemption happens *inside* an interrupt: the timer tick, or a reschedule IPI from another
 //! core ([`reschedule_interrupt`]), runs on the interrupted thread's kernel stack with IF clear
@@ -92,9 +130,11 @@
 //! `sync::Mutex` waiting for its turn: the kill only wakes it, it blocks again, and the system
 //! call returns once it has had the lock. The thread ends with
 //! `Killed { vector: KILL_BY_MANAGE }` at its next kernel exit or entry ([`exit_if_killed`]):
-//! returning from a system call, or a timer interrupt in ring 3, so within one tick even if it
-//! never makes a system call. It never ends from inside a system call body, where references
-//! it holds on its stack would never be dropped.
+//! returning from a system call, or an interrupt in ring 3. A thread running on another core
+//! is sent a reschedule IPI, which is such an entry if it runs in ring 3; and the timer
+//! interrupts every thread within a tick anyway. So it ends at once even if it never makes a
+//! system call. It never ends from inside a system call body, where references it holds on its
+//! stack would never be dropped.
 //!
 //! # Waiting
 //!
@@ -103,9 +143,10 @@
 //! (`time::nanos_since_boot`, the clock `clock_get` returns). [`WaiterList::wake_all`] wakes
 //! the threads on a list through [`wake_waiter`]. A thread that blocks with a deadline also
 //! goes into its core's timer queue ([`timer`]), whose head [`tick`] checks; a thread woken
-//! before its deadline takes itself out of that queue again. A thread that exits while linked
-//! into lists is unlinked in [`end`], before its stack can be freed. The waiter and the waker
-//! may be on different cores; a woken thread is queued on the waker's core.
+//! before its deadline takes itself out of that queue again (from whichever core it then runs
+//! on: the node records its queue's core). A thread that exits while linked into lists is
+//! unlinked in [`end`], before its stack can be freed. The waiter and the waker may be on
+//! different cores; the woken thread is placed by [`place`].
 //!
 //! The kernel's sleeping lock (`sync::Mutex`, the address-space lock) blocks through
 //! [`block_on_unkillable`]; every lock here spins (with interrupts off) and is held only for a
@@ -115,8 +156,8 @@
 //!
 //! Order: waiter lists, then a core's timer queue, then a thread's own lock (`Thread::sched`),
 //! then a core's run queue (and the reaper's queue). Never two threads' locks at once, never
-//! two timer-queue locks, and never two run-queue locks (but by a core stealing, in core-index
-//! order). The registry ([`THREADS`]) is taken alone. All are `IrqSpinLock`s, so a timer tick
+//! two timer-queue locks, and never two run-queue locks (stealing takes the victim's queue
+//! lock alone, then the thread's and its own). The registry ([`THREADS`]) is taken alone. All are `IrqSpinLock`s, so a timer tick
 //! can never interrupt a holder (on the same CPU) and deadlock against it. No last reference
 //! to a thread is dropped under any of them.
 
@@ -127,20 +168,22 @@ mod timer;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
+use core::ops::{Deref, DerefMut};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
 use sumi_abi::KILL_BY_MANAGE;
 use x86_64::instructions::interrupts;
 
-use crate::arch::x86_64::apic::TIMER_HZ;
+use crate::arch::x86_64::apic::{self, TIMER_HZ};
 use crate::arch::x86_64::percpu::{self, PerCpu};
+use crate::arch::x86_64::smp::{self, VECTOR_RESCHEDULE};
 use crate::arch::x86_64::{context, gdt, syscall};
 use crate::klog::kok;
 use crate::mm::{kstack, vmm};
 use crate::object::job::{ChargeKind, Job};
 use crate::object::wait::{self, WaitNodes, WaiterList};
-use crate::sync::{IrqOff, IrqSpinLock};
+use crate::sync::{IrqOff, IrqSpinGuard, IrqSpinLock};
 use crate::time;
 use crate::user::process::Process;
 pub use runqueue::{KERNEL_PRIORITY, RunQueue};
@@ -180,8 +223,15 @@ static REAPER: WaiterList = WaiterList::new();
 /// thread's run-queue link is free), so queueing allocates nothing.
 static REAP: IrqSpinLock<RunQueue> = IrqSpinLock::new(RunQueue::new());
 
-/// A core's own scheduling state (in its `PerCpu`). Touched only by that core, with interrupts
-/// disabled: the atomics are Relaxed.
+/// "No level": the published highest ready level of a core with nothing queued, and the
+/// published running level of a core running its idle thread (which is below every level).
+const NO_LEVEL: u8 = u8::MAX;
+
+/// A core's own scheduling state (in its `PerCpu`). The first four fields are touched only by
+/// that core, with interrupts disabled. The last three it publishes for the other cores'
+/// placement and stealing decisions (see "Where threads run"): they are written under its
+/// run-queue lock and read by anyone; decisions taken on them are heuristics checked again
+/// under the lock that matters, so they are Relaxed.
 pub struct CoreSched {
     /// The core's idle thread (null before the scheduler starts on it).
     idle: AtomicPtr<Thread>,
@@ -189,9 +239,17 @@ pub struct CoreSched {
     slice_ticks: AtomicU32,
     /// The thread this core just switched away from, for [`finish_switch`] (null otherwise).
     prev: AtomicPtr<Thread>,
-    /// A reschedule IPI asked this core to look at its run queue now; [`preempt`] does, and
-    /// clears it.
+    /// A thread of a higher level than the running one was queued here by this core itself:
+    /// preempt at the end of the current interrupt or system call ([`preempt_if_asked`]).
+    /// Cleared by [`preempt`].
     check_now: AtomicBool,
+    /// The highest level queued here ([`NO_LEVEL`]: none).
+    highest_ready: AtomicU8,
+    /// How many threads are queued here.
+    ready: AtomicU32,
+    /// The level of the thread this core runs, or has picked to run next ([`NO_LEVEL`]: its
+    /// idle thread).
+    running: AtomicU8,
 }
 
 impl CoreSched {
@@ -201,7 +259,21 @@ impl CoreSched {
             slice_ticks: AtomicU32::new(0),
             prev: AtomicPtr::new(ptr::null_mut()),
             check_now: AtomicBool::new(false),
+            highest_ready: AtomicU8::new(NO_LEVEL),
+            ready: AtomicU32::new(0),
+            running: AtomicU8::new(NO_LEVEL),
         }
+    }
+
+    /// Whether this core runs its idle thread.
+    fn runs_idle(&self) -> bool {
+        self.running.load(Ordering::Relaxed) == NO_LEVEL
+    }
+
+    /// Whether this core runs a level below `level` (its idle thread is below every level).
+    fn runs_below(&self, level: u8) -> bool {
+        let running = self.running.load(Ordering::Relaxed);
+        running == NO_LEVEL || running < level
     }
 
     /// The core's idle thread.
@@ -213,6 +285,217 @@ impl CoreSched {
         unsafe { &*idle }
     }
 }
+
+/// A core's run queue, locked. Publishes the core's highest ready level and its ready count
+/// when dropped, while the lock is still held (`Drop::drop` runs before the fields drop).
+struct Queue<'a> {
+    core: &'a CoreSched,
+    rq: IrqSpinGuard<'a, RunQueue>,
+}
+
+/// Locks core `cpu`'s run queue.
+fn queue(cpu: &PerCpu) -> Queue<'_> {
+    Queue {
+        core: cpu.core_sched(),
+        rq: cpu.run_queue().lock(),
+    }
+}
+
+impl Queue<'_> {
+    /// Publishes the level the core runs (or has just picked): under this lock, see "Where
+    /// threads run".
+    fn set_running(&self, level: u8) {
+        self.core.running.store(level, Ordering::Relaxed);
+    }
+}
+
+impl Deref for Queue<'_> {
+    type Target = RunQueue;
+    fn deref(&self) -> &RunQueue {
+        &self.rq
+    }
+}
+
+impl DerefMut for Queue<'_> {
+    fn deref_mut(&mut self) -> &mut RunQueue {
+        &mut self.rq
+    }
+}
+
+impl Drop for Queue<'_> {
+    fn drop(&mut self) {
+        let highest = self.rq.highest().unwrap_or(NO_LEVEL);
+        self.core.highest_ready.store(highest, Ordering::Relaxed);
+        // At most the number of threads, far below 2^32.
+        let ready = self.rq.ready_count() as u32;
+        self.core.ready.store(ready, Ordering::Relaxed);
+    }
+}
+
+/// The cores that are up, starting at core `first` and wrapping around (indices are dense).
+fn cores_from(first: u32) -> impl Iterator<Item = &'static PerCpu> {
+    let n = smp::cores();
+    (0..n).filter_map(move |i| percpu::get((first + i) % n))
+}
+
+/// Why a thread is made ready ([`place`]).
+#[derive(Clone, Copy)]
+enum Placing {
+    /// A thread that never ran.
+    New,
+    /// A thread woken from a wait.
+    Woken,
+    /// A new kernel thread for a test, queued on this core (ktest builds: see
+    /// [`spawn_kernel_on`]).
+    #[cfg(feature = "ktest")]
+    On(u32),
+}
+
+/// Makes thread `t`, whose locked state `s` is, Ready and queues it on a core chosen as in
+/// "Where threads run"; tells that core if it runs a lower level. Interrupts are off (`s` is
+/// held), so "this core" is stable here.
+fn place(t: &Thread, s: &mut SchedState, why: Placing) {
+    let here = percpu::current();
+    // Acquire, paired with the Release in `finish_switch`: seen clear, the thread is off its
+    // core for good. Seen set, it may still be switching out there, and only that core may
+    // queue it (see "Switching"). A stale `true` only keeps it on its last core.
+    let target = if t.on_cpu.load(Ordering::Acquire) {
+        #[cfg(feature = "ktest")]
+        PLACED_ON_CPU.fetch_add(1, Ordering::Relaxed);
+        s.last_cpu
+    } else {
+        match why {
+            Placing::New => least_loaded(here.index()),
+            Placing::Woken => wake_target(here.index(), s.last_cpu, s.priority),
+            #[cfg(feature = "ktest")]
+            Placing::On(cpu) => cpu,
+        }
+    };
+    let cpu = percpu::get(target).expect("sched: a thread placed on a core that is not up");
+    s.state = ThreadState::Ready;
+    s.last_cpu = target;
+    let kick = {
+        let mut q = queue(cpu);
+        q.push(t.arc(), s.priority);
+        // Read under its queue's lock: see "Where threads run".
+        q.core.runs_below(s.priority)
+    };
+    if kick {
+        kick_core(here, cpu);
+    }
+}
+
+/// Tells core `cpu` that a thread of a higher level than it runs is queued there: a reschedule
+/// IPI, or for the running core (`here`) a preemption at the end of the current interrupt or
+/// system call. Interrupts are off.
+fn kick_core(here: &PerCpu, cpu: &PerCpu) {
+    if ptr::eq(here, cpu) {
+        // Relaxed: set and read by this core alone, with interrupts off.
+        here.core_sched().check_now.store(true, Ordering::Relaxed);
+    } else {
+        apic::send_ipi(cpu.apic_id(), VECTOR_RESCHEDULE);
+    }
+}
+
+/// The core for a new thread: the fewest ready threads, then an idle core before a busy one,
+/// then the first from `here` on.
+fn least_loaded(here: u32) -> u32 {
+    let load = |cpu: &PerCpu| {
+        let core = cpu.core_sched();
+        (core.ready.load(Ordering::Relaxed), !core.runs_idle())
+    };
+    cores_from(here)
+        .min_by_key(|&cpu| load(cpu))
+        .map_or(here, |cpu| cpu.index())
+}
+
+/// The core for a thread of `level` woken from a wait, that last ran on core `last`: `last`,
+/// unless it runs `level` or higher while another core is idle (with nothing queued): then the
+/// first such core from `here` on.
+fn wake_target(here: u32, last: u32, level: u8) -> u32 {
+    let busy = percpu::get(last).is_none_or(|cpu| !cpu.core_sched().runs_below(level));
+    if busy
+        && let Some(idle) = cores_from(here).find(|cpu| {
+            let core = cpu.core_sched();
+            core.runs_idle() && core.ready.load(Ordering::Relaxed) == 0
+        })
+    {
+        return idle.index();
+    }
+    last
+}
+
+/// Steals a ready thread above `floor` (any level for `None`) into core `cpu`'s queue (the
+/// running core's; interrupts off), from the busy core whose published highest ready level is
+/// highest: see "Where threads run". Returns whether it took one. Holds one run-queue lock at a
+/// time.
+fn pull(cpu: &PerCpu, floor: Option<u8>) -> bool {
+    let here = cpu.index();
+    let mut victim: Option<(&PerCpu, u8)> = None;
+    for other in cores_from(here).skip(1) {
+        let core = other.core_sched();
+        let highest = core.highest_ready.load(Ordering::Relaxed);
+        if highest == NO_LEVEL || floor.is_some_and(|f| highest <= f) || core.runs_idle() {
+            continue;
+        }
+        if victim.is_none_or(|(_, best)| highest > best) {
+            victim = Some((other, highest));
+        }
+    }
+    let Some((victim, _)) = victim else {
+        return false;
+    };
+    // Checked again under its lock; skips threads still switching out.
+    let Some(t) = queue(victim).steal_above(floor) else {
+        return false;
+    };
+    // Ready and in no queue until it is in ours: a `set_priority` meanwhile finds it in no
+    // queue and only sets the level, which is read here under the thread's lock.
+    {
+        let mut s = t.sched.lock();
+        s.last_cpu = here;
+        queue(cpu).push(t.clone(), s.priority);
+    }
+    #[cfg(feature = "ktest")]
+    STEALS.fetch_add(1, Ordering::Relaxed);
+    // Not the last reference: the queue holds one.
+    drop(t);
+    true
+}
+
+/// How long [`switch_to`] waits before it switches away from a thread that blocked (ktest
+/// builds): a stress test widens the window in which a thread is blocked, so it can be woken,
+/// but still runs on its core with its registers not yet saved (see `switch_handoff_stress`).
+/// 0: no wait.
+#[cfg(feature = "ktest")]
+pub static HANDOFF_DELAY_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Spins for [`HANDOFF_DELAY_NS`] (interrupts are off, so bounded by the setting alone).
+#[cfg(feature = "ktest")]
+fn handoff_delay() {
+    // Relaxed: a setting, ordered by nothing else.
+    let delay = HANDOFF_DELAY_NS.load(Ordering::Relaxed);
+    if delay != 0 {
+        let start = time::nanos_since_boot();
+        while time::nanos_since_boot().saturating_sub(start) < delay {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Threads placed while still switching out (`on_cpu` set), so on their own core (ktest
+/// builds). This and the other ktest counters below are statistics: Relaxed, read by a test
+/// after the threads it counts have ended (a join or wait, which synchronises through locks).
+#[cfg(feature = "ktest")]
+pub static PLACED_ON_CPU: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Threads stolen from another core's queue (ktest builds).
+#[cfg(feature = "ktest")]
+pub static STEALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Times a thread was switched in on another core than the one it ran on before (ktest builds).
+#[cfg(feature = "ktest")]
+pub static MIGRATIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Why the running thread gives up the CPU.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -241,6 +524,12 @@ fn me() -> &'static Thread {
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later syscalls)
 pub fn current() -> Arc<Thread> {
     me().arc()
+}
+
+/// The running thread's id (ktest builds). Takes no lock.
+#[cfg(feature = "ktest")]
+pub fn current_id() -> ThreadId {
+    me().id
 }
 
 /// The process of the running thread (`None` for a kernel thread). Takes no global lock.
@@ -274,7 +563,9 @@ pub fn init(main: fn()) -> ! {
     };
     let reaper = new_kernel("reaper", reaper_loop);
     let first = new_kernel("kmain", main);
-    enqueue_new(reaper);
+    // Published first: `place` must not see this core as idle (nothing else is up yet).
+    queue(cpu).set_running(KERNEL_PRIORITY);
+    enqueue_new(reaper, Placing::New);
     register(&first);
     {
         let mut s = first.sched.lock();
@@ -372,16 +663,19 @@ extern "C" fn thread_start(entry: usize) -> ! {
     exit(0)
 }
 
-/// The idle thread: runs whenever nothing else is ready. Never queued, never exits.
+/// The idle thread: runs whenever nothing else is ready. Never queued, never exits. Before it
+/// halts it looks for work on the other cores ([`pull`]).
 fn idle_loop() {
     loop {
         interrupts::disable();
-        let has_work = percpu::current().run_queue().lock().highest().is_some();
+        let cpu = percpu::current();
+        let has_work = queue(cpu).highest().is_some() || pull(cpu, None);
         if has_work {
             schedule(Switch::Yield);
         } else {
             // `sti; hlt`: `sti` takes effect after the next instruction, so no interrupt (and no
-            // wake-up it causes) can slip in between the check above and `hlt`.
+            // wake-up it causes, such as a thread placed here with a reschedule IPI) can slip in
+            // between the checks above and `hlt`.
             interrupts::enable_and_hlt();
         }
     }
@@ -401,13 +695,17 @@ fn reaper_loop() {
 /// (if any) how it ended, and returns that. Runs in a kernel thread, with interrupts enabled
 /// and no lock held: the process's teardown drops its objects and its address space.
 fn reap(t: Arc<Thread>) -> ExitStatus {
-    let (status, own) = {
+    let (status, own, _last_cpu) = {
         let mut s = t.sched.lock();
         let ThreadState::Exited(status) = s.state else {
             panic!("thread {} ({}) reaped while {:?}", t.id, t.name, s.state);
         };
-        (status, s.own.take())
+        (status, s.own.take(), s.last_cpu)
     };
+    #[cfg(feature = "ktest")]
+    if let Some(process) = &t.process {
+        process.set_ended_on(_last_cpu);
+    }
     let entry = THREADS.lock().remove(&t.id);
     drop(entry);
     // SAFETY: it has exited: it is off its stack for good (see `finish_switch`), no core
@@ -443,33 +741,45 @@ fn tick() {
 pub static RESCHEDULE_IPIS: [core::sync::atomic::AtomicU64; percpu::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; percpu::MAX_CPUS];
 
-/// The reschedule IPI's handler (interrupt context, IF clear, after EOI): another core asks
-/// this one to look at its run queue now. Marks it, then preempts the running thread through
-/// the tick's own path if a higher level is ready.
+/// The reschedule IPI's handler (interrupt context, IF clear, after EOI): another core queued
+/// a thread here that outranks the running one, or killed it. Preempts the running thread
+/// through the tick's own path if a higher level is ready; the interrupt's return then ends a
+/// killed thread that was in ring 3.
 pub fn reschedule_interrupt() {
-    let cpu = percpu::current();
     #[cfg(feature = "ktest")]
-    RESCHEDULE_IPIS[cpu.index() as usize].fetch_add(1, Ordering::Relaxed);
-    cpu.core_sched().check_now.store(true, Ordering::Relaxed);
+    RESCHEDULE_IPIS[percpu::index() as usize].fetch_add(1, Ordering::Relaxed);
     preempt(false);
 }
 
-/// The preemption point of an interrupt (interrupt context, IF clear): switches away from the
-/// running thread if `slice_used`, or if a higher level than its own is ready on this core.
+/// Called at the end of every interrupt and system call (IF clear): preempts the running
+/// thread if this core queued a thread of a higher level meanwhile (`CoreSched::check_now`).
+pub fn preempt_if_asked() {
+    let Some(cpu) = percpu::try_current() else {
+        return;
+    };
+    // Relaxed: only this core touches its flag (see `kick_core`).
+    if cpu.core_sched().check_now.load(Ordering::Relaxed) {
+        preempt(false);
+    }
+}
+
+/// The preemption point of an interrupt (interrupt context, or the end of a system call; IF
+/// clear): switches away from the running thread if `slice_used`, if a higher level than its
+/// own is ready on this core, or if one is ready on another core (the tick check: it is
+/// stolen, see [`pull`]).
 fn preempt(slice_used: bool) {
     let cpu = percpu::current();
     cpu.core_sched().check_now.store(false, Ordering::Relaxed);
     let cur = me();
-    // The idle thread is not preempted: it checks the queue after every interrupt itself.
+    // The idle thread is not preempted: it checks the queues after every interrupt itself.
     if cur.idle {
         return;
     }
     let priority = cur.sched.lock().priority;
-    let outranked = cpu
-        .run_queue()
-        .lock()
-        .highest()
-        .is_some_and(|h| h > priority);
+    let local = queue(cpu).highest();
+    // A thread outranking both this one and every thread queued here, ready on another core.
+    let pulled = pull(cpu, Some(local.map_or(priority, |l| l.max(priority))));
+    let outranked = pulled || local.is_some_and(|h| h > priority);
     if slice_used || outranked {
         #[cfg(feature = "ktest")]
         if cur.in_syscall.load(Ordering::Relaxed) {
@@ -492,22 +802,30 @@ fn schedule(why: Switch) {
     let next = match why {
         Switch::Yield => {
             let mut s = cur.sched.lock();
-            let mut rq = cpu.run_queue().lock();
-            match rq.highest() {
-                Some(h) if cur.idle || h >= s.priority => {}
+            let mut q = queue(cpu);
+            let level = match q.highest() {
+                Some(h) if cur.idle || h >= s.priority => h,
                 // Nothing of its level or higher is ready: it keeps the CPU.
                 _ => return,
-            }
+            };
             s.state = ThreadState::Ready;
             if !cur.idle {
                 s.last_cpu = cpu.index();
-                rq.push(cur.arc(), s.priority);
+                q.push(cur.arc(), s.priority);
             }
+            q.set_running(level);
             // Not `cur`: something of its level or higher was queued before it.
-            rq.pop_highest().expect("a ready thread")
+            q.pop_highest().expect("a ready thread")
         }
         Switch::Block => {
-            let next = cpu.run_queue().lock().pop_highest();
+            // About to go idle: look for work on the other cores first.
+            if queue(cpu).highest().is_none() {
+                pull(cpu, None);
+            }
+            let mut q = queue(cpu);
+            q.set_running(q.highest().unwrap_or(NO_LEVEL));
+            let next = q.pop_highest();
+            drop(q);
             next.unwrap_or_else(|| cpu.core_sched().idle().arc())
         }
     };
@@ -526,8 +844,14 @@ fn schedule(why: Switch) {
 /// Switches from the running thread `cur` to `next` on core `cpu`; returns when `cur` is
 /// switched back in (on whichever core). Interrupts disabled, no lock held.
 fn switch_to(cpu: &PerCpu, cur: &Thread, next: Arc<Thread>) {
-    // The hand-off: wait until no core is still switching away from `next` (Acquire, paired
-    // with the Release in `finish_switch`, so its saved stack pointer is visible).
+    #[cfg(feature = "ktest")]
+    if cur.sched.lock().state == ThreadState::Blocked {
+        handoff_delay();
+    }
+    // The hand-off: no core is still switching away from `next` (Acquire, paired with the
+    // Release in `finish_switch`, so its saved stack pointer is visible). By the placement rule
+    // (see "Switching") this never actually waits for another core; the loop is the
+    // hand-off's memory ordering, and would wait out the few instructions of a switch.
     while next.on_cpu.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
@@ -537,6 +861,15 @@ fn switch_to(cpu: &PerCpu, cur: &Thread, next: Arc<Thread>) {
     {
         let mut s = next.sched.lock();
         s.state = ThreadState::Running;
+        #[cfg(feature = "ktest")]
+        {
+            // Relaxed: under `next`'s lock; read by tests after it has ended.
+            let before = next.ran_last.swap(cpu.index(), Ordering::Relaxed);
+            if before != u32::MAX && before != cpu.index() {
+                MIGRATIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            next.ran_on.fetch_or(1 << cpu.index(), Ordering::Relaxed);
+        }
         s.last_cpu = cpu.index();
     }
     // SAFETY: interrupts are off. Each thread's process outlives the thread's activations: it
@@ -614,20 +947,18 @@ fn wake_expired() {
         // wait and will find its node gone.
         if s.wait.blocked {
             s.wait.blocked = false;
-            make_ready(t, &mut s);
             #[cfg(feature = "ktest")]
-            t.deadline_woken_at.store(time::ticks(), Ordering::Relaxed);
+            {
+                let cpu = percpu::current();
+                // Relaxed: under the thread's lock; read by the thread itself once it runs
+                // again (after the run-queue hand-off), or by a test after it has ended.
+                t.deadline_woken_at.store(cpu.ticks(), Ordering::Relaxed);
+                t.deadline_woken_on.store(cpu.index(), Ordering::Relaxed);
+                t.wakes.fetch_add(1, Ordering::Relaxed);
+            }
+            place(t, &mut s, Placing::Woken);
         }
     });
-}
-
-/// Makes thread `t`, whose locked state `s` is, Ready and queues it on this core. (Interrupts
-/// are off: `s` is held.)
-fn make_ready(t: &Thread, s: &mut SchedState) {
-    let cpu = percpu::current();
-    s.state = ThreadState::Ready;
-    s.last_cpu = cpu.index();
-    cpu.run_queue().lock().push(t.arc(), s.priority);
 }
 
 /// How [`block_on`] returned.
@@ -759,14 +1090,18 @@ fn wake_if_waiting(t: &Thread, s: &mut SchedState) {
     if s.wait.blocked {
         assert_eq!(s.state, ThreadState::Blocked, "sched: a waiter not blocked");
         s.wait.blocked = false;
-        make_ready(t, s);
+        #[cfg(feature = "ktest")]
+        t.wakes.fetch_add(1, Ordering::Relaxed);
+        place(t, s, Placing::Woken);
     } else if s.wait.linked.is_some() {
         s.wait.pending = true;
     }
 }
 
-/// Marks user thread `id` killed (see the module docs) and wakes it if it is waiting. Does
-/// nothing to a thread that is exiting, has exited, or is gone.
+/// Marks user thread `id` killed (see the module docs) and wakes it if it is waiting; if it
+/// runs on another core, sends that core a reschedule IPI, so that a thread in ring 3 enters
+/// the kernel (and ends) at once. Does nothing to a thread that is exiting, has exited, or is
+/// gone.
 pub fn kill_thread(id: ThreadId) {
     let Some(t) = lookup(id) else {
         return;
@@ -776,6 +1111,14 @@ pub fn kill_thread(id: ThreadId) {
         if s.exiting.is_none() && !matches!(s.state, ThreadState::Exited(_)) {
             s.kill = true;
             wake_if_waiting(&t, &mut s);
+            // Interrupts are off (`s` is held): "this core" is stable. While the thread is
+            // Running, `last_cpu` is the core running it.
+            if s.state == ThreadState::Running
+                && s.last_cpu != percpu::index()
+                && let Some(cpu) = percpu::get(s.last_cpu)
+            {
+                apic::send_ipi(cpu.apic_id(), VECTOR_RESCHEDULE);
+            }
         }
     }
     drop(t);
@@ -791,8 +1134,10 @@ pub fn exit_if_killed() {
 }
 
 /// Sets thread `t`'s level (at most [`KERNEL_PRIORITY`]). A ready thread moves to the back of
-/// its new level's queue. If the calling thread lowered itself below the highest ready level,
-/// it gives up the CPU.
+/// its new level's queue, and its core is told if it now outranks what that core runs. A
+/// running thread's core publishes the new level, and is told if a thread queued there now
+/// outranks it. If the calling thread lowered itself below the highest ready level here, it
+/// gives up the CPU.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later syscalls)
 pub fn set_priority(t: &Arc<Thread>, priority: u8) {
     assert!(
@@ -801,23 +1146,35 @@ pub fn set_priority(t: &Arc<Thread>, priority: u8) {
     );
     assert!(!t.idle, "sched: the idle thread has no level");
     let _irq = IrqOff::new();
+    let here = percpu::current();
     {
         let mut s = t.sched.lock();
         s.priority = priority;
-        if s.state == ThreadState::Ready
-            && let Some(cpu) = percpu::get(s.last_cpu)
-        {
-            let mut rq = cpu.run_queue().lock();
-            // Not there: a core has just taken it to run it.
-            if let Some(queued) = rq.remove(t) {
-                rq.push(queued, priority);
+        let cpu = percpu::get(s.last_cpu);
+        let kick = match (s.state, cpu) {
+            (ThreadState::Ready, Some(cpu)) => {
+                let mut q = queue(cpu);
+                // Not there: a core has just taken it to run it (or is stealing it, and reads
+                // the new level under its lock).
+                q.remove(t).is_some_and(|queued| {
+                    q.push(queued, priority);
+                    q.core.runs_below(priority)
+                })
             }
+            // While Running, `last_cpu` is the core running it.
+            (ThreadState::Running, Some(cpu)) => {
+                let q = queue(cpu);
+                q.set_running(priority);
+                q.highest().is_some_and(|h| h > priority)
+            }
+            _ => false,
+        };
+        if let (true, Some(cpu)) = (kick, cpu) {
+            kick_core(here, cpu);
         }
     }
     let outranked = || {
-        percpu::current()
-            .run_queue()
-            .lock()
+        queue(percpu::current())
             .highest()
             .is_some_and(|h| h > priority)
     };
@@ -826,20 +1183,44 @@ pub fn set_priority(t: &Arc<Thread>, priority: u8) {
     }
 }
 
-/// Creates a kernel thread running `entry` at [`KERNEL_PRIORITY`] and queues it on this CPU.
-/// Returning from `entry` is `exit(0)`. The thread stays registered until someone [`join`]s
-/// it. `None` if there is no memory for its stack.
+/// Sets the level of `process`'s thread (ktest builds, until processes can do it themselves).
+#[cfg(feature = "ktest")]
+pub fn set_priority_of_process_thread(process: &Process, priority: u8) {
+    let t = lookup(process.thread_id()).expect("sched: the process's thread is not running");
+    set_priority(&t, priority);
+}
+
+/// Creates a kernel thread running `entry` at [`KERNEL_PRIORITY`] and places it like any new
+/// thread ([`place`]). Returning from `entry` is `exit(0)`. The thread stays registered until
+/// someone [`join`]s it. `None` if there is no memory for its stack.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
 pub fn spawn_kernel(entry: fn(), name: &'static str) -> Option<ThreadId> {
-    let t = Thread::new(
+    let t = new_kernel_thread(entry, name)?;
+    Some(enqueue_new(t, Placing::New))
+}
+
+/// [`spawn_kernel`], but queued on core `cpu` (ktest builds): where it starts, not where it
+/// stays (no affinity). A core that is idle runs it at once, and no other core steals it from
+/// there (stealing takes only from busy cores); once it runs it moves like any other thread,
+/// only when it is queued again (woken, preempted for its own level) and another core takes
+/// it.
+#[cfg(feature = "ktest")]
+pub fn spawn_kernel_on(cpu: u32, entry: fn(), name: &'static str) -> Option<ThreadId> {
+    assert!(cpu < smp::cores(), "sched: core {cpu} is not up");
+    let t = new_kernel_thread(entry, name)?;
+    Some(enqueue_new(t, Placing::On(cpu)))
+}
+
+/// A new kernel thread running `entry` at [`KERNEL_PRIORITY`], not yet started.
+fn new_kernel_thread(entry: fn(), name: &'static str) -> Option<Arc<Thread>> {
+    Thread::new(
         name,
         thread_start,
         entry as usize,
         KERNEL_PRIORITY,
         None,
         None,
-    )?;
-    Some(enqueue_new(t))
+    )
 }
 
 /// Gives thread `t` its own reference and adds it to the registry.
@@ -849,10 +1230,10 @@ fn register(t: &Arc<Thread>) {
     assert!(old.is_none(), "sched: thread {} registered twice", t.id);
 }
 
-/// Registers the new thread `t` and queues it on this CPU.
-fn enqueue_new(t: Arc<Thread>) -> ThreadId {
+/// Registers the new thread `t` and makes it ready ([`place`]).
+fn enqueue_new(t: Arc<Thread>, why: Placing) -> ThreadId {
     register(&t);
-    make_ready(&t, &mut t.sched.lock());
+    place(&t, &mut t.sched.lock(), why);
     t.id
 }
 
@@ -932,12 +1313,12 @@ pub fn new_user_thread(process: Arc<Process>, rip: u64, rsp: u64) -> Option<User
     })
 }
 
-/// Queues `t` on this CPU. A `detached` thread is reaped by the reaper once it exits; any
+/// Makes `t` ready ([`place`]). A `detached` thread is reaped by the reaper once it exits; any
 /// other stays registered until someone [`join`]s it.
 pub fn start(mut t: UserThread, detached: bool) -> ThreadId {
     let thread = t.thread.take().expect("an unstarted thread");
     thread.sched.lock().detached = detached;
-    enqueue_new(thread)
+    enqueue_new(thread, Placing::New)
 }
 
 /// Entry of every user thread (interrupts disabled, its process's address space active).
@@ -1074,11 +1455,158 @@ pub fn sleep(nanos: u64) {
     while let Wake::Woken = block_on(&[], Some(deadline), || None::<()>) {}
 }
 
+/// Sleeps until thread `id` has exited (at most `ns`, else panics), then joins it (ktest
+/// builds).
+#[cfg(feature = "ktest")]
+pub fn join_within(id: ThreadId, ns: u64) -> ExitStatus {
+    let start = time::nanos_since_boot();
+    while !matches!(thread_state(id), Some(ThreadState::Exited(_))) {
+        assert!(
+            time::nanos_since_boot().saturating_sub(start) < ns,
+            "thread {id} did not exit within {} ms",
+            ns / 1_000_000
+        );
+        sleep(1_000_000);
+    }
+    join(id)
+}
+
+/// The core thread `id` runs on, if it is running (ktest builds).
+#[cfg(feature = "ktest")]
+pub fn running_on(id: ThreadId) -> Option<u32> {
+    let t = lookup(id)?;
+    let on = {
+        let s = t.sched.lock();
+        (s.state == ThreadState::Running).then_some(s.last_cpu)
+    };
+    drop(t);
+    on
+}
+
+/// The core thread `id` last ran on, or is queued on while Ready (ktest builds).
+#[cfg(feature = "ktest")]
+pub fn last_cpu(id: ThreadId) -> Option<u32> {
+    let t = lookup(id)?;
+    let last = t.sched.lock().last_cpu;
+    drop(t);
+    Some(last)
+}
+
+/// The cores thread `id` has been switched in on, by bit (ktest builds).
+#[cfg(feature = "ktest")]
+pub fn ran_on(id: ThreadId) -> Option<u64> {
+    Some(lookup(id)?.ran_on.load(Ordering::Relaxed))
+}
+
+/// The running core's index, read with interrupts off (ktest builds): "this core" only while
+/// nothing can move the thread.
+#[cfg(feature = "ktest")]
+pub fn this_core() -> u32 {
+    interrupts::without_interrupts(percpu::index)
+}
+
+/// Kernel threads keeping every core but one busy at [`KERNEL_PRIORITY`] (ktest builds), so
+/// that a test's threads all run on the one left, in an order only that core's scheduling
+/// decides: the busy cores never go idle, so they never steal, and nothing outranks their
+/// threads, so the tick check takes nothing either. The test thread and its threads stay on
+/// their core because nothing ever moves them (no affinity: no core is ever idle to take them,
+/// and none runs a lower level). Made by [`occupy_other_cores`]; the threads stop and are
+/// joined when it is dropped.
+#[cfg(feature = "ktest")]
+pub struct Occupied {
+    core: u32,
+    threads: alloc::vec::Vec<ThreadId>,
+}
+
+/// The occupiers stop once set (and after [`OCCUPY_MAX_NS`] anyway).
+#[cfg(feature = "ktest")]
+static OCCUPY_STOP: AtomicBool = AtomicBool::new(false);
+/// The next occupier's slot in [`OCCUPY_ON`].
+#[cfg(feature = "ktest")]
+static OCCUPY_NEXT: AtomicU32 = AtomicU32::new(0);
+/// The core each occupier last saw itself on (`u32::MAX`: not yet).
+#[cfg(feature = "ktest")]
+static OCCUPY_ON: [AtomicU32; percpu::MAX_CPUS] =
+    [const { AtomicU32::new(u32::MAX) }; percpu::MAX_CPUS];
+/// The longest an occupier spins.
+#[cfg(feature = "ktest")]
+const OCCUPY_MAX_NS: u64 = 60_000_000_000;
+
+/// An occupier: spins, recording its core, until told to stop.
+#[cfg(feature = "ktest")]
+fn occupier() {
+    let slot = OCCUPY_NEXT.fetch_add(1, Ordering::SeqCst) as usize;
+    let start = time::nanos_since_boot();
+    while !OCCUPY_STOP.load(Ordering::SeqCst)
+        && time::nanos_since_boot().saturating_sub(start) < OCCUPY_MAX_NS
+    {
+        OCCUPY_ON[slot].store(this_core(), Ordering::SeqCst);
+        core::hint::spin_loop();
+    }
+}
+
+/// Occupies every core but the running one (see [`Occupied`]); returns once each of them runs
+/// an occupier. Not reentrant.
+#[cfg(feature = "ktest")]
+pub fn occupy_other_cores() -> Occupied {
+    let core = this_core();
+    OCCUPY_STOP.store(false, Ordering::SeqCst);
+    OCCUPY_NEXT.store(0, Ordering::SeqCst);
+    for on in &OCCUPY_ON {
+        on.store(u32::MAX, Ordering::SeqCst);
+    }
+    let others: alloc::vec::Vec<u32> = (0..smp::cores()).filter(|&c| c != core).collect();
+    let wanted = others.iter().fold(0u64, |m, &c| m | 1 << c);
+    // Queued on idle cores, which run them at once.
+    let threads: alloc::vec::Vec<ThreadId> = others
+        .iter()
+        .map(|&c| spawn_kernel_on(c, occupier, "occupier").expect("a thread"))
+        .collect();
+    // Spinning, not sleeping: this core stays busy, so it never takes an occupier itself.
+    let start = time::nanos_since_boot();
+    loop {
+        let seen = OCCUPY_ON[..others.len()]
+            .iter()
+            .map(|on| on.load(Ordering::SeqCst))
+            .filter(|&c| c != u32::MAX)
+            .fold(0u64, |m, c| m | 1 << c);
+        if seen == wanted {
+            break;
+        }
+        assert!(
+            time::nanos_since_boot().saturating_sub(start) < 10_000_000_000,
+            "the occupiers did not spread over the other cores (on {})",
+            smp::display_cores(seen)
+        );
+        core::hint::spin_loop();
+    }
+    assert_eq!(this_core(), core, "the occupying thread moved");
+    Occupied { core, threads }
+}
+
+#[cfg(feature = "ktest")]
+impl Occupied {
+    /// The core left free: the one the occupying thread ran on.
+    pub fn core(&self) -> u32 {
+        self.core
+    }
+}
+
+#[cfg(feature = "ktest")]
+impl Drop for Occupied {
+    fn drop(&mut self) {
+        OCCUPY_STOP.store(true, Ordering::SeqCst);
+        for &id in &self.threads {
+            assert_eq!(join_within(id, 10_000_000_000), ExitStatus::Exited(0));
+        }
+    }
+}
+
 #[cfg(feature = "ktest")]
 mod tests {
     use alloc::vec::Vec;
     use core::hint::black_box;
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
     use super::*;
     use crate::klog::kinfo;
@@ -1086,8 +1614,6 @@ mod tests {
     use crate::mm::pmm;
     use crate::sync::IrqSpinLock;
     use crate::time;
-
-    fn no_tick() {}
 
     static LOG: IrqSpinLock<Vec<u8>> = IrqSpinLock::new(Vec::new());
     const ROUNDS: usize = 4;
@@ -1107,16 +1633,21 @@ mod tests {
     }
 
     ktest!(yield_interleaves, {
-        // Timer preemption between an append and the following yield would let the other thread
-        // append twice in a row, so the tick hook is a no-op for this test: only `yield_now`
-        // switches, which makes the order deterministic.
-        time::on_tick(no_tick);
+        // Both threads run on this core (the others are kept busy), and only `yield_now`
+        // switches between them: timer preemption between an append and the following yield
+        // would let the other thread append twice in a row, so this core's tick hook is paused.
+        // That makes the order deterministic.
+        let occupied = occupy_other_cores();
+        let paused = time::pause_tick_hook_here();
+        assert_eq!(paused.core(), occupied.core());
         LOG.lock().clear();
-        let a = spawn_kernel(append_a, "append-a").expect("a thread");
-        let b = spawn_kernel(append_b, "append-b").expect("a thread");
+        let here = occupied.core();
+        let a = spawn_kernel_on(here, append_a, "append-a").expect("a thread");
+        let b = spawn_kernel_on(here, append_b, "append-b").expect("a thread");
         assert_eq!(join(a), ExitStatus::Exited(0));
         assert_eq!(join(b), ExitStatus::Exited(0));
-        time::on_tick(tick);
+        drop(paused);
+        drop(occupied);
         assert_eq!(LOG.lock().as_slice(), b"ABABABAB");
     });
 
@@ -1138,14 +1669,16 @@ mod tests {
     ktest!(preemption_without_yield, {
         STOP.store(false, Ordering::Relaxed);
         COUNT.store(0, Ordering::Relaxed);
-        // `hog` is queued first and never yields: `counter` (and this thread, to set STOP) only
-        // run if the timer preempts it.
-        let h = spawn_kernel(hog, "hog").expect("a thread");
-        let c = spawn_kernel(counter, "counter").expect("a thread");
+        // Both on this core (the others are kept busy). `hog` is queued first and never
+        // yields: `counter` (and this thread, to set STOP) only run if the timer preempts it.
+        let occupied = occupy_other_cores();
+        let h = spawn_kernel_on(occupied.core(), hog, "hog").expect("a thread");
+        let c = spawn_kernel_on(occupied.core(), counter, "counter").expect("a thread");
         assert_eq!(join(c), ExitStatus::Exited(0));
         assert_eq!(COUNT.load(Ordering::Relaxed), 1000);
         STOP.store(true, Ordering::Relaxed);
         assert_eq!(join(h), ExitStatus::Exited(0));
+        drop(occupied);
     });
 
     fn exit_42() {
@@ -1183,10 +1716,12 @@ mod tests {
 
     /// Lines each chatty thread has logged: `[a, b]`.
     static CHATTY_LINES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    /// The cores each chatty thread logged from, by bit.
+    static CHATTY_CORES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
     /// Logs at least 200 lines as chatty thread `me` (0 or 1), and goes on until the other
     /// one has logged a line too (bounded by a deadline), so that the two interleave even if
-    /// one would finish its 200 lines within a time slice.
+    /// one would finish its 200 lines before the other starts.
     fn chatty(me: usize) {
         let deadline = time::nanos_since_boot() + 10_000_000_000;
         let name = ["a", "b"][me];
@@ -1197,14 +1732,16 @@ mod tests {
         {
             kinfo!(tag: "chatty", "{name} line {i}");
             CHATTY_LINES[me].fetch_add(1, Ordering::SeqCst);
+            CHATTY_CORES[me].fetch_or(1 << this_core(), Ordering::SeqCst);
             i += 1;
         }
     }
 
     ktest!(logging_under_preemption, {
-        // Both threads hold the log lock (interrupts off) for each line and get preempted
-        // between lines; a tick while the lock is held must not deadlock.
-        for n in &CHATTY_LINES {
+        // Both threads hold the log lock (interrupts off) for each line, on two cores at once
+        // (each new thread goes to an idle core), and get preempted between lines; a tick, or
+        // the other core, while the lock is held must not deadlock.
+        for n in CHATTY_LINES.iter().chain(&CHATTY_CORES) {
             n.store(0, Ordering::SeqCst);
         }
         let start = time::nanos_since_boot();
@@ -1214,7 +1751,7 @@ mod tests {
             assert_eq!(join(a), ExitStatus::Exited(0));
             assert_eq!(join(b), ExitStatus::Exited(0));
         });
-        let secs = (time::nanos_since_boot() - start) / 1_000_000_000;
+        let secs = time::nanos_since_boot().saturating_sub(start) / 1_000_000_000;
         assert!(secs < 30, "logging took {secs} s");
         // The threads interleaved: each logged a line after the other's first one.
         let lines: Vec<&str> = log.lines().filter(|l| l.starts_with("chatty ")).collect();
@@ -1225,6 +1762,15 @@ mod tests {
             first(a) < last(b) && first(b) < last(a),
             "the threads did not interleave"
         );
+        // Across cores: each logged from a core the other never logged from (on one core, the
+        // two would share it).
+        let [ca, cb] = CHATTY_CORES.each_ref().map(|c| c.load(Ordering::SeqCst));
+        if smp::cores() > 1 {
+            assert!(
+                ca & !cb != 0 && cb & !ca != 0,
+                "the threads logged from cores {ca:#b} and {cb:#b}"
+            );
+        }
     });
 
     fn recurse(depth: u64) -> u64 {
@@ -1255,11 +1801,15 @@ mod tests {
         for r in &RAN_AS {
             r.store(0, Ordering::SeqCst);
         }
+        // Both on this core (ruling S5): the others are kept busy at the kernel level, so none
+        // goes idle to take A or B, and neither outranks what they run.
+        let occupied = occupy_other_cores();
+        let here = occupied.core();
         let (a, b) = {
             // Holds the CPU, so no tick runs A or B at the kernel level before they are lowered.
             let _irq = IrqOff::new();
-            let a = spawn_kernel(|| record_run(0), "prio-10").expect("a thread");
-            let b = spawn_kernel(|| record_run(1), "prio-20").expect("a thread");
+            let a = spawn_kernel_on(here, || record_run(0), "prio-10").expect("a thread");
+            let b = spawn_kernel_on(here, || record_run(1), "prio-20").expect("a thread");
             set_priority(&lookup(a).expect("A is registered"), 10);
             set_priority(&lookup(b).expect("B is registered"), 20);
             (a, b)
@@ -1267,6 +1817,7 @@ mod tests {
         // This thread (kernel level) blocks; B, the higher, runs first.
         assert_eq!(join(a), ExitStatus::Exited(0));
         assert_eq!(join(b), ExitStatus::Exited(0));
+        drop(occupied);
         let [a, b] = RAN_AS.each_ref().map(|r| r.load(Ordering::SeqCst));
         assert!(b != 0 && b < a, "B (20) ran as {b}, A (10) as {a}");
     });
@@ -1282,9 +1833,13 @@ mod tests {
     }
 
     ktest!(same_level_round_robin, {
-        // Only yields switch (as in `yield_interleaves`): a slice ending between a record and
-        // the yield after it would let the next thread record twice in a row.
-        time::on_tick(no_tick);
+        // All three on this core (ruling S5, as in `priority_runs_highest_first`), and only
+        // yields switch (as in `yield_interleaves`): a slice ending between a record and the
+        // yield after it would let the next thread record twice in a row.
+        let occupied = occupy_other_cores();
+        let paused = time::pause_tick_hook_here();
+        assert_eq!(paused.core(), occupied.core());
+        let here = occupied.core();
         {
             let mut log = ROUNDS_LOG.lock();
             log.clear();
@@ -1293,9 +1848,9 @@ mod tests {
         let ids = {
             let _irq = IrqOff::new();
             let ids = [
-                spawn_kernel(|| record_and_yield(b'a'), "rr-a"),
-                spawn_kernel(|| record_and_yield(b'b'), "rr-b"),
-                spawn_kernel(|| record_and_yield(b'c'), "rr-c"),
+                spawn_kernel_on(here, || record_and_yield(b'a'), "rr-a"),
+                spawn_kernel_on(here, || record_and_yield(b'b'), "rr-b"),
+                spawn_kernel_on(here, || record_and_yield(b'c'), "rr-c"),
             ]
             .map(|id| id.expect("a thread"));
             for id in ids {
@@ -1307,7 +1862,8 @@ mod tests {
         for id in ids {
             assert_eq!(join(id), ExitStatus::Exited(0));
         }
-        time::on_tick(tick);
+        drop(paused);
+        drop(occupied);
         assert_eq!(ROUNDS_LOG.lock().as_slice(), b"abcabcabc");
     });
 
@@ -1317,30 +1873,47 @@ mod tests {
     static DEADLINE_WAKES: AtomicU64 = AtomicU64::new(0);
     const SLEEPS: u64 = 5;
 
-    /// Waits [`SLEEPS`] times for a deadline mid-slice of the thread running meanwhile;
-    /// records how late it ran after its deadline woke it.
+    /// The running core and its tick count, read with interrupts off.
+    fn core_ticks() -> (u32, u64) {
+        interrupts::without_interrupts(|| {
+            let cpu = percpu::current();
+            (cpu.index(), cpu.ticks())
+        })
+    }
+
+    /// Waits [`SLEEPS`] times for a deadline mid-slice of the thread running meanwhile on its
+    /// core; records how late it ran after its deadline woke it, in that core's ticks.
     fn sleeper() {
         let period = 1_000_000_000 / u64::from(TIMER_HZ);
         let me = current();
         for _ in 0..SLEEPS {
-            // Start just after a tick T. Blocking resets the slice, so the spinner's slices
-            // end at ticks T+2, T+4, ...; a deadline half a period after T+2 is first seen at
-            // T+3, mid-slice, where only a preemption for the higher level runs this thread at
-            // once (without it, it would run at T+4).
-            let (t, start) = (time::ticks(), time::nanos_since_boot());
-            while time::ticks() == t && time::nanos_since_boot() - start < 100_000_000 {
+            // Start just after a tick T of this core. Blocking resets the slice, so the
+            // spinner's slices end at ticks T+2, T+4, ...; a deadline half a period after T+2
+            // is first seen at T+3, mid-slice, where only a preemption for the higher level
+            // runs this thread at once (without it, it would run at T+4).
+            let (now, start) = (core_ticks(), time::nanos_since_boot());
+            while core_ticks() == now
+                && time::nanos_since_boot().saturating_sub(start) < 100_000_000
+            {
                 core::hint::spin_loop();
             }
             let deadline = time::nanos_since_boot() + 2 * period + period / 2;
             me.deadline_woken_at.store(0, Ordering::SeqCst);
             // Interrupts stay off from the wake-up to the tick count read here, so no later
             // tick can slip in between.
-            let ran_at = interrupts::without_interrupts(|| {
+            let (ran_on, ran_at) = interrupts::without_interrupts(|| {
                 let _ = block_on(&[], Some(deadline), || None::<()>);
-                time::ticks()
+                core_ticks()
             });
             let woken_at = me.deadline_woken_at.load(Ordering::SeqCst);
             if woken_at != 0 {
+                // Woken by the tick of the core it blocked on, and run there (its core stays
+                // busy, the others are occupied): the two tick counts are the same core's.
+                let woken_on = me.deadline_woken_on.load(Ordering::SeqCst);
+                assert_eq!(
+                    ran_on, woken_on,
+                    "woken on core {woken_on}, ran on {ran_on}"
+                );
                 DEADLINE_WAKES.fetch_add(1, Ordering::SeqCst);
                 WORST_LATENESS.fetch_max(ran_at - woken_at, Ordering::SeqCst);
             }
@@ -1358,10 +1931,14 @@ mod tests {
         WORST_LATENESS.store(0, Ordering::SeqCst);
         DEADLINE_WAKES.store(0, Ordering::SeqCst);
         let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED).expect("room for a job");
+        // The spinner and the sleeper share this core: the others are kept busy, so the new
+        // spinner comes here (as few ready threads as anywhere, and this core is looked at
+        // first), and nothing moves either afterwards.
+        let occupied = occupy_other_cores();
         // Runs at the default user level, and only a tick takes the CPU from it.
         let (_, spinner) = process::spawn(&job, TEST_SPIN_ELF, "spin", Identity::ROOT, vec![], b"")
             .expect("spin loads");
-        let sleeper = spawn_kernel(sleeper, "sleeper").expect("a thread");
+        let sleeper = spawn_kernel_on(occupied.core(), sleeper, "sleeper").expect("a thread");
         // This thread blocks: the spinner runs whenever the sleeper waits.
         assert_eq!(join(sleeper), ExitStatus::Exited(0));
         spinner.kill();
@@ -1372,6 +1949,7 @@ mod tests {
             }
         );
         drop(spinner);
+        drop(occupied);
         assert_eq!(job.usage(), JobLimits::default());
         assert_eq!(DEADLINE_WAKES.load(Ordering::SeqCst), SLEEPS);
         let late = WORST_LATENESS.load(Ordering::SeqCst);
@@ -1379,6 +1957,137 @@ mod tests {
             late, 0,
             "the kernel thread ran {late} ticks after the tick its deadline woke it in"
         );
+    });
+
+    /// The list `stolen_thread_keeps_deadline`'s waiter first waits on.
+    static RF4_LIST: WaiterList = WaiterList::new();
+    /// The waiter's two deadlines, the times it ran again after each wait, and the cores it
+    /// blocked on and ran on: `[blocked 1, ran after 1, blocked 2, ran after 2]`.
+    static RF4_DEADLINE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static RF4_RAN_AT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static RF4_CORE: [AtomicU32; 4] = [const { AtomicU32::new(u32::MAX) }; 4];
+    /// The tick count of the core its second deadline woke it on, read as it ran again.
+    static RF4_WOKEN_AT: AtomicU64 = AtomicU64::new(0);
+
+    /// Waits on [`RF4_LIST`] with a deadline 50 ms ahead, then for a deadline 50 ms ahead
+    /// alone, recording each wait (see the statics above). Each wait must end by a wakeup.
+    fn rf4_waiter() {
+        for wait in 0..2 {
+            let deadline = time::nanos_since_boot() + 50_000_000;
+            RF4_DEADLINE[wait].store(deadline, Ordering::SeqCst);
+            let lists: &[&WaiterList] = if wait == 0 { &[&RF4_LIST] } else { &[] };
+            // Interrupts stay off from reading the core to blocking on it, and from the
+            // wake-up to reading the core it runs on: nothing moves the thread in between.
+            let woke = interrupts::without_interrupts(|| {
+                RF4_CORE[2 * wait].store(percpu::index(), Ordering::SeqCst);
+                let woke = block_on(lists, Some(deadline), || None::<()>);
+                RF4_CORE[2 * wait + 1].store(percpu::index(), Ordering::SeqCst);
+                if wait == 1 {
+                    RF4_WOKEN_AT.store(percpu::current().ticks(), Ordering::SeqCst);
+                }
+                woke
+            });
+            RF4_RAN_AT[wait].store(time::nanos_since_boot(), Ordering::SeqCst);
+            assert!(matches!(woke, Wake::Woken), "wait {wait} did not block");
+        }
+    }
+
+    ktest!(stolen_thread_keeps_deadline, {
+        // Review Focus 4. The waiter W blocks on core V with a deadline; its list wakes it
+        // early while V is busy and no core is idle, so it is queued on V; then this core (T)
+        // goes idle and steals it. It blocks again on T with a new deadline, which T's tick
+        // expires. Its first node must leave V's timer queue (the queue recorded in the node,
+        // not the core it runs on then), and it must wake exactly once per wait.
+        for x in RF4_DEADLINE.iter().chain(&RF4_RAN_AT) {
+            x.store(0, Ordering::SeqCst);
+        }
+        for c in &RF4_CORE {
+            c.store(u32::MAX, Ordering::SeqCst);
+        }
+        if smp::cores() < 2 {
+            kinfo!(tag: "sched", "one core: nothing to steal from");
+            return;
+        }
+        // Every other core runs an occupier at the kernel level; V is one of them, so W (at
+        // the kernel level too) takes turns with it there.
+        let occupied = occupy_other_cores();
+        let here = occupied.core();
+        let v = (here + 1) % smp::cores();
+        let steals = STEALS.load(Ordering::SeqCst);
+        let w = spawn_kernel_on(v, rf4_waiter, "rf4-waiter").expect("a thread");
+        let t = lookup(w).expect("W is registered");
+        // Spinning, not sleeping, until W blocks: an idle T would steal W from V's queue
+        // before it ever ran there.
+        let start = time::nanos_since_boot();
+        while !(t.sched.lock().state == ThreadState::Blocked
+            && RF4_CORE[0].load(Ordering::SeqCst) != u32::MAX)
+        {
+            assert!(
+                time::nanos_since_boot().saturating_sub(start) < 10_000_000_000,
+                "W did not block"
+            );
+            core::hint::spin_loop();
+        }
+        assert_eq!(RF4_CORE[0].load(Ordering::SeqCst), v, "W blocked on core V");
+        // Below V's occupier: woken, it waits in V's queue rather than preempting it.
+        set_priority(&t, 20);
+        t.deadline_woken_at.store(0, Ordering::SeqCst);
+        // About 10 ms in (40 ms before its deadline), its list wakes it, from this busy core.
+        let d1 = RF4_DEADLINE[0].load(Ordering::SeqCst);
+        while time::nanos_since_boot() < d1.saturating_sub(40_000_000) {
+            core::hint::spin_loop();
+        }
+        interrupts::without_interrupts(|| {
+            RF4_LIST.wake_all();
+            let s = t.sched.lock();
+            assert_eq!(
+                (s.state, s.last_cpu),
+                (ThreadState::Ready, v),
+                "woken while no core is idle, W waits in V's queue"
+            );
+        });
+        // This core goes idle (this thread joins) and steals W.
+        assert_eq!(join_within(w, 10_000_000_000), ExitStatus::Exited(0));
+        let cores = RF4_CORE.each_ref().map(|c| c.load(Ordering::SeqCst));
+        let [ran1, ran2] = RF4_RAN_AT.each_ref().map(|r| r.load(Ordering::SeqCst));
+        let d2 = RF4_DEADLINE[1].load(Ordering::SeqCst);
+        assert_eq!(
+            cores,
+            [v, here, here, here],
+            "W's cores: blocked, ran, blocked, ran"
+        );
+        assert!(
+            STEALS.load(Ordering::SeqCst) > steals,
+            "no thread was stolen"
+        );
+        assert!(
+            ran1 < d1,
+            "the first wait ended at {ran1}, after its deadline {d1}"
+        );
+        assert!(
+            ran2 >= d2,
+            "the second wait ended at {ran2}, before its deadline {d2}"
+        );
+        // Exactly once per wait: by its list, then by T's tick (not V's).
+        assert_eq!(t.wakes.load(Ordering::SeqCst), 2, "W's wakeups");
+        assert_eq!(t.deadline_woken_on.load(Ordering::SeqCst), here);
+        assert_ne!(t.deadline_woken_at.load(Ordering::SeqCst), 0);
+        assert!(
+            t.deadline_woken_at.load(Ordering::SeqCst) <= RF4_WOKEN_AT.load(Ordering::SeqCst),
+            "woken by a later tick than the one it ran after"
+        );
+        drop(t);
+        // Both cores' timer queues end empty (this thread is running, so its own sleeps have
+        // left T's; the occupiers never wait).
+        for cpu in [v, here] {
+            let cpu = percpu::get(cpu).expect("a core that is up");
+            assert!(
+                cpu.timer_queue().lock().is_empty(),
+                "a node was left in core {}'s timer queue",
+                cpu.index()
+            );
+        }
+        drop(occupied);
     });
 
     ktest!(current_without_global_lock, {

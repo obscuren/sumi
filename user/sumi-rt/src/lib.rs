@@ -19,11 +19,11 @@ pub use sumi_abi::{
 };
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
-    SYS_CLOCK_GET, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE,
-    SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS,
-    SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SPAWN, SYS_VMO_CREATE,
-    SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD,
-    SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD,
+    SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
+    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST,
+    SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SPAWN,
+    SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE,
+    SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD,
 };
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
@@ -291,6 +291,13 @@ pub fn channel_read_blocking(
 pub fn clock_get() -> u64 {
     // Never negative: nothing can fail, and the count stays below 2^63 for 292 years.
     syscall3(SYS_CLOCK_GET, 0, 0, 0) as u64
+}
+
+/// The index of the core the calling thread runs on. It may move to another core at any time,
+/// so the answer may be stale by the time it returns.
+pub fn cpu_current() -> u32 {
+    // Never negative and always below the core count: nothing can fail.
+    syscall3(SYS_CPU_CURRENT, 0, 0, 0) as u32
 }
 
 /// The deadline `ns` nanoseconds from now, for [`wait_one`] and [`waitset_wait`]. Saturates:

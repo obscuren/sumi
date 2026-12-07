@@ -96,7 +96,6 @@ impl RunQueue {
     }
 
     /// How many threads are queued.
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later placement)
     pub fn ready_count(&self) -> usize {
         self.ready_count
     }
@@ -111,9 +110,22 @@ impl RunQueue {
 
     /// Takes the frontmost thread of the highest level that has one not still switching out on
     /// some core (`on_cpu`), for a core stealing work.
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later stealing)
+    #[cfg(feature = "ktest")]
     pub fn steal_highest_not_on_cpu(&mut self) -> Option<Arc<Thread>> {
-        let mut levels = self.mask;
+        self.steal_above(None)
+    }
+
+    /// [`RunQueue::steal_highest_not_on_cpu`] among the levels above `floor` only (all levels
+    /// for `None`): what a core may take from another one's queue.
+    pub fn steal_above(&mut self, floor: Option<u8>) -> Option<Arc<Thread>> {
+        // The levels above `floor`: bits `floor + 1` and up (`floor` is at most 32).
+        let mut levels = match floor {
+            Some(f) => {
+                assert!(f <= KERNEL_PRIORITY, "sched: no level {f}");
+                self.mask & !((2u64 << f) - 1)
+            }
+            None => self.mask,
+        };
         while levels != 0 {
             let l = u64::BITS - 1 - levels.leading_zeros();
             levels &= !(1 << l);
@@ -228,6 +240,10 @@ mod tests {
         );
         assert!(rq.steal_highest_not_on_cpu().is_none());
         ts[0].on_cpu.store(false, Ordering::Relaxed);
+        // Only levels above the floor are taken.
+        assert!(rq.steal_above(Some(3)).is_none());
+        assert!(rq.steal_above(Some(2)).is_some_and(|t| t.id == ts[0].id));
+        rq.push(ts[0].clone(), 3);
         assert_eq!((rq.highest(), rq.ready_count()), (Some(3), 1));
         assert_eq!(id(rq.pop_highest()), ts[0].id);
         assert_eq!((rq.highest(), rq.ready_count()), (None, 0));

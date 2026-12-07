@@ -10,11 +10,11 @@ use core::fmt;
 
 use sumi_abi::{
     DEBUG_WRITE_MAX, Error, Handle, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
-    SYS_CLOCK_GET, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT, SYS_HANDLE_CLOSE,
-    SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS,
-    SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SPAWN, SYS_VMO_CREATE,
-    SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE, SYS_WAITSET_ADD,
-    SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD, rights,
+    SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
+    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE, SYS_JOB_KILL, SYS_JOB_LIST,
+    SYS_JOB_OPEN_PROCESS, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_SPAWN,
+    SYS_VMO_CREATE, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ONE,
+    SYS_WAITSET_ADD, SYS_WAITSET_CREATE, SYS_WAITSET_REMOVE, SYS_WAITSET_WAIT, SYS_YIELD, rights,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -71,6 +71,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
             Ok(0)
         }
         SYS_CLOCK_GET => Ok(clock_get()),
+        SYS_CPU_CURRENT => Ok(cpu_current()),
         #[cfg(feature = "ktest")]
         SYS_TEST_IRQ_ENABLED => Ok(x86_64::instructions::interrupts::are_enabled() as u64),
         _ => Err(Error::BadSyscall),
@@ -88,6 +89,15 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
 /// acts on the caller alone and needs no handle: reading the time grants nothing.
 fn clock_get() -> u64 {
     time::nanos_since_boot()
+}
+
+/// `cpu_current()`: the index of the core the caller runs on (possibly stale as soon as it
+/// returns: the thread may move). Acts on the caller alone and needs no handle.
+fn cpu_current() -> u64 {
+    // With interrupts off, so the thread does not move between finding its core and reading it.
+    u64::from(x86_64::instructions::interrupts::without_interrupts(
+        crate::arch::x86_64::percpu::index,
+    ))
 }
 
 /// A handle value from a register: anything that does not fit 32 bits names nothing.
@@ -243,6 +253,12 @@ mod tests {
         let a = dispatch(SYS_CLOCK_GET, [0; 6]);
         let b = dispatch(SYS_CLOCK_GET, [0; 6]);
         assert!(a > 0 && b >= a, "clock_get gave {a} then {b}");
+        // Nor does the core index: it names a core that is up.
+        let cpu = dispatch(SYS_CPU_CURRENT, [0; 6]);
+        assert!(
+            (0..i64::from(crate::arch::x86_64::smp::cores())).contains(&cpu),
+            "cpu_current gave {cpu}"
+        );
         // Handle values that do not fit 32 bits are bad whatever the process.
         assert_eq!(
             dispatch(SYS_DEBUG_WRITE, [1 << 32, 0x40_0000, 1, 0, 0, 0]),

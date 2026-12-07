@@ -266,15 +266,21 @@ static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 
 /// Called by the trap entry with interrupts disabled (all gates are interrupt gates).
 ///
+/// After an interrupt's handler, the interrupted thread is preempted if this core queued a
+/// thread that outranks it meanwhile (`sched::preempt_if_asked`).
+///
 /// An interrupt that came from ring 3 is a kernel entry of a user thread: if the thread's
 /// process was killed meanwhile, the thread ends here instead of returning to ring 3 (in the
-/// state [`kill_user_thread`] describes). The timer interrupts a spinning thread every tick,
-/// so a kill reaches even a thread that never makes a system call.
+/// state [`kill_user_thread`] describes). A kill from another core sends a reschedule IPI to
+/// the thread's core, and the timer interrupts a spinning thread every tick anyway, so a kill
+/// reaches even a thread that never makes a system call.
 extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
     if frame.vector < 32 {
         exception(frame);
     } else {
         super::idt::dispatch(frame);
+        // A thread that outranks the interrupted one was queued here meanwhile.
+        sched::preempt_if_asked();
         if frame.cs & 3 == 3 {
             sched::exit_if_killed();
         }

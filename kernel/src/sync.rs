@@ -260,19 +260,6 @@ mod tests {
         false
     }
 
-    /// Sleeps until thread `id` has exited (at most `ns`), then joins it.
-    fn join_within(id: ThreadId, ns: u64) -> ExitStatus {
-        let start = time::nanos_since_boot();
-        while !matches!(sched::thread_state(id), Some(ThreadState::Exited(_))) {
-            assert!(
-                time::nanos_since_boot().saturating_sub(start) < ns,
-                "thread {id} did not exit in time"
-            );
-            sched::sleep(1_000_000);
-        }
-        sched::join(id)
-    }
-
     ktest!(mutex_hands_off_in_order, {
         let held = {
             let mut order = ORDER.lock();
@@ -299,7 +286,7 @@ mod tests {
         );
         drop(held);
         for id in ids {
-            assert_eq!(join_within(id, 5_000_000_000), ExitStatus::Exited(0));
+            assert_eq!(sched::join_within(id, 5_000_000_000), ExitStatus::Exited(0));
         }
         assert_eq!(ORDER.lock().as_slice(), b"123");
     });
@@ -320,30 +307,22 @@ mod tests {
         }
     }
 
-    fn spawn_counter(_: usize) -> usize {
-        sched::spawn_kernel(count, "mutex-counter").expect("a thread") as usize
-    }
-
     ktest!(mutex_across_cores, {
-        use crate::arch::x86_64::{percpu, smp};
+        use crate::arch::x86_64::smp;
 
         let cores = smp::cores();
         assert!(cores >= 2, "needs two cores");
         *COUNTED.lock() = 0;
         let waits = MUTEX_WAITS.load(Ordering::Relaxed);
-        let me = interrupts::without_interrupts(percpu::index);
-        // One counter queued on, and run by, every core.
+        // One counter queued on every core (where each starts; they may move afterwards).
         let ids: alloc::vec::Vec<ThreadId> = (0..cores)
-            .map(|c| {
-                if c == me {
-                    spawn_counter(0) as ThreadId
-                } else {
-                    smp::call_on(c, spawn_counter, 0) as ThreadId
-                }
-            })
+            .map(|c| sched::spawn_kernel_on(c, count, "mutex-counter").expect("a thread"))
             .collect();
         for id in ids {
-            assert_eq!(join_within(id, 60_000_000_000), ExitStatus::Exited(0));
+            assert_eq!(
+                sched::join_within(id, 60_000_000_000),
+                ExitStatus::Exited(0)
+            );
         }
         assert_eq!(*COUNTED.lock(), u64::from(cores) * INCREMENTS);
         assert!(

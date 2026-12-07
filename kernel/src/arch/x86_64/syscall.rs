@@ -138,8 +138,9 @@ unsafe extern "C" fn syscall_entry() {
 }
 
 /// Runs one system call with interrupts enabled and returns its result for RAX, with
-/// interrupts disabled again (see the module documentation). If the thread's process was
-/// killed meanwhile, the thread ends here instead, once the call has returned and dropped
+/// interrupts disabled again (see the module documentation). If the call made a thread that
+/// outranks this one ready on this core, this one is preempted first. If the thread's process
+/// was killed meanwhile, the thread ends here instead, once the call has returned and dropped
 /// everything it held.
 extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) -> i64 {
     // The frame is on this thread's kernel stack: from here on, an interrupt is an ordinary
@@ -151,6 +152,8 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) -> i64 {
     #[cfg(feature = "ktest")]
     crate::sched::set_in_syscall(false);
     interrupts::disable();
+    // A thread that outranks this one was queued on this core during the call.
+    crate::sched::preempt_if_asked();
     crate::sched::exit_if_killed();
     result
 }

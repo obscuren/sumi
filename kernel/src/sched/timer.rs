@@ -221,12 +221,10 @@ mod tests {
     use crate::ktest::ktest;
     use crate::object::wait::WaiterList;
     use crate::sched::{
-        ExitStatus, ThreadId, ThreadState, Wake, block_on, exit, join, sleep, spawn_kernel,
-        thread_state, tick, yield_now,
+        ExitStatus, ThreadId, ThreadState, Wake, block_on, exit, join, occupy_other_cores, sleep,
+        spawn_kernel, spawn_kernel_on, this_core, thread_state, tick, yield_now,
     };
     use crate::time;
-
-    fn no_tick() {}
 
     /// The far waiters of `timer_queue_no_scan` wait on this list until this deadline.
     static FAR: WaiterList = WaiterList::new();
@@ -288,25 +286,27 @@ mod tests {
                     break;
                 }
             }
-            step = gcd(step, b - a);
+            step = gcd(step, b.saturating_sub(a));
         }
         assert!(step > 0, "the TSC stands still");
         step
     }
 
-    /// TSC cycles of one `tick()` that wakes one thread whose deadline has passed: the least
-    /// of five. The tick hook must be off (the test calls `tick` itself).
-    fn expiring_tick_cycles() -> u64 {
+    /// TSC cycles of one `tick()` on core `here` (the running one, which keeps it: see
+    /// `timer_queue_no_scan`) that wakes one thread whose deadline has passed, and that blocked
+    /// on `here`: the least of five. The core's tick hook must be paused (the test calls `tick`
+    /// itself).
+    fn expiring_tick_cycles(here: u32) -> u64 {
         let mut best = u64::MAX;
         for _ in 0..5 {
             let deadline = time::nanos_since_boot() + 2_000_000;
             SHORT_DEADLINE.store(deadline, Ordering::SeqCst);
-            let id = spawn_kernel(short_sleeper, "short").expect("a thread");
+            let id = spawn_kernel_on(here, short_sleeper, "short").expect("a thread");
             until_all_blocked(&[id]);
             let start = time::nanos_since_boot();
             while time::nanos_since_boot() <= deadline {
                 assert!(
-                    time::nanos_since_boot() - start < 1_000_000_000,
+                    time::nanos_since_boot().saturating_sub(start) < 1_000_000_000,
                     "the clock stands still"
                 );
                 core::hint::spin_loop();
@@ -314,7 +314,7 @@ mod tests {
             let cycles = interrupts::without_interrupts(|| {
                 let t0 = time::rdtsc();
                 tick();
-                time::rdtsc() - t0
+                time::rdtsc().saturating_sub(t0)
             });
             assert_eq!(
                 thread_state(id),
@@ -328,14 +328,19 @@ mod tests {
     }
 
     ktest!(timer_queue_no_scan, {
-        // Only the test's own `tick()` calls expire deadlines, so the tick it times is the one
-        // that finds the deadline passed.
-        time::on_tick(no_tick);
-        let alone = expiring_tick_cycles();
+        // Everything runs, and blocks, on this core (ruling 6): the others are kept busy, so
+        // none goes idle to take a waiter, and nothing here outranks what they run. Only the
+        // test's own `tick()` calls expire deadlines on this core, so the tick it times is the
+        // one that finds the deadline passed.
+        let occupied = occupy_other_cores();
+        let here = occupied.core();
+        let paused = time::pause_tick_hook_here();
+        assert_eq!(paused.core(), here);
+        let alone = expiring_tick_cycles(here);
         // 200 threads blocked with a deadline a second ahead (queued, not yet run: this thread
         // keeps the CPU until it yields).
         let far: Vec<ThreadId> = (0..200)
-            .map(|_| spawn_kernel(far_waiter, "far").expect("a thread"))
+            .map(|_| spawn_kernel_on(here, far_waiter, "far").expect("a thread"))
             .collect();
         FAR_DEADLINE.store(time::nanos_since_boot() + 1_000_000_000, Ordering::SeqCst);
         until_all_blocked(&far);
@@ -347,7 +352,7 @@ mod tests {
             queued, 200,
             "the far waiters are not all in this core's timer queue"
         );
-        let crowded = expiring_tick_cycles();
+        let crowded = expiring_tick_cycles(here);
         assert!(
             time::nanos_since_boot() < FAR_DEADLINE.load(Ordering::SeqCst),
             "measuring took past the far deadline"
@@ -357,16 +362,18 @@ mod tests {
         for id in far {
             assert_eq!(join(id), ExitStatus::Exited(1), "woken early");
         }
-        time::on_tick(tick);
+        assert_eq!(this_core(), here, "the measuring thread moved");
+        let empty =
+            interrupts::without_interrupts(|| percpu::current().timer_queue().lock().is_empty());
+        assert!(empty, "a node was left in the timer queue");
+        drop(paused);
+        drop(occupied);
         let step = tsc_step();
         kinfo!(tag: "timer", "an expiring tick: {alone} cycles alone, {crowded} with 200 timed waiters (TSC step {step})");
         assert!(
             crowded < 4 * alone.max(step),
             "a tick costs {crowded} cycles with 200 timed waiters, {alone} without"
         );
-        let empty =
-            interrupts::without_interrupts(|| percpu::current().timer_queue().lock().is_empty());
-        assert!(empty, "a node was left in the timer queue");
     });
 
     /// The early waiter's list, and the core whose timer queue it blocked into.

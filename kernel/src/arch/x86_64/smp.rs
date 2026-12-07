@@ -31,7 +31,8 @@
 //! # IPIs
 //!
 //! Each kind has its own vector; the handlers run with interrupts off and take no sleeping lock:
-//! - [`VECTOR_RESCHEDULE`]: look at the run queue now (`sched::reschedule_interrupt`).
+//! - [`VECTOR_RESCHEDULE`]: look at the run queue now (`sched::reschedule_interrupt`): a thread
+//!   that outranks the running one was queued here, or a thread running here was killed.
 //! - [`tlb::VECTOR_SHOOTDOWN`]: flush the range in this core's shootdown mailbox (`tlb`).
 //! - [`VECTOR_CALL`]: run the function [`call_on`] posted in this core's mailbox.
 //! - [`VECTOR_HALT`]: stop for good.
@@ -118,7 +119,6 @@ const FAILED: u8 = 4;
 const LEFT_OUT: u8 = 5;
 
 /// The number of cores that came up, the bootstrap core included.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later by placement)
 pub fn cores() -> u32 {
     CORES.load(Ordering::Acquire)
 }
@@ -715,27 +715,27 @@ mod tests {
         );
     }
 
-    fn spawn_recorder(_: usize) -> usize {
-        sched::spawn_kernel(record_core, "recorder").expect("a thread") as usize
-    }
-
     ktest!(kernel_thread_spawned_on_a_core_runs_there, {
         assert_eq!(cores(), 4);
         RAN_ON.store(u64::MAX, Ordering::SeqCst);
-        // Queued on core 1, the core that makes it ready, and run by core 1's idle loop.
-        let id = call_on(1, spawn_recorder, 0) as sched::ThreadId;
-        // Joined only once it has exited, so the join does not block: a wake-up from core 1
-        // would move this thread there.
+        // Another core than this thread's.
+        let target = (sched::this_core() + 1) % cores();
+        // Queued on the target core, whose idle loop runs it (an idle core's queue is never
+        // stolen from). This thread spins meanwhile, so its own core is not idle either.
+        let id = sched::spawn_kernel_on(target, record_core, "recorder").expect("a thread");
         let start = time::nanos_since_boot();
-        while !matches!(sched::thread_state(id), Some(sched::ThreadState::Exited(_))) {
+        while RAN_ON.load(Ordering::SeqCst) == u64::MAX {
             assert!(
                 since(start) < 10_000_000_000,
-                "the thread spawned on core 1 did not finish"
+                "the thread spawned on core {target} did not run"
             );
-            sched::sleep(1_000_000);
+            core::hint::spin_loop();
         }
-        assert_eq!(sched::join(id), ExitStatus::Exited(0));
-        assert_eq!(RAN_ON.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sched::join_within(id, 10_000_000_000),
+            ExitStatus::Exited(0)
+        );
+        assert_eq!(RAN_ON.load(Ordering::SeqCst), u64::from(target));
     });
 
     /// Whether this boot fails the first two AP starts on purpose.

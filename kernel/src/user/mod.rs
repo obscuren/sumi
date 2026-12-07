@@ -88,6 +88,16 @@ pub static TEST_AUTHORITY_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_AUTH
 #[cfg(feature = "ktest")]
 pub static TEST_SPAWN_AS_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SPAWN_AS_ELF"));
 
+/// Test fixture (`user/testprogs`): one side of a ping-pong of 2000 numbered messages over a
+/// channel (`first` or `second`); exits with the number it received.
+#[cfg(feature = "ktest")]
+pub static TEST_PINGPONG_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_PINGPONG_ELF"));
+
+/// Test fixture (`user/testprogs`): one process of a ring passing 500 numbered messages from
+/// `prev` to `next`; exits with the number it received in order.
+#[cfg(feature = "ktest")]
+pub static TEST_CHAN_STORM_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_CHAN_STORM_ELF"));
+
 /// What init is started with (ruling R4): its bootstrap handles, and their names (each
 /// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority` and `echo_elf` (a
 /// memory object holding [`ECHO_ELF`], charged to the root job), then `debug_authority` only
@@ -808,7 +818,7 @@ mod tests {
         // the timer preempts it in ring 3 (trap path with swapgs, switch to the kernel address
         // space), and the spinner only gets back to ring 3 through the trap path's iretq.
         let start = time::ticks();
-        while time::ticks() - start < 10 {
+        while time::ticks().saturating_sub(start) < 10 {
             sched::sleep(NAP_NS);
         }
         // SAFETY: the flag frame is mapped in the spinner's space, which it only reads.
@@ -872,9 +882,13 @@ mod tests {
             Some([6, 13, 0, 13].map(|vector| Killed { vector })),
             "#UD, #GP, #DE, #GP"
         );
-        // The four die in whatever order the scheduler runs them: compare the lines as a
-        // multiset (ruling R25).
-        let mut lines: Vec<&str> = log.lines().collect();
+        // The four die in whatever order, and on whichever cores, the scheduler runs them:
+        // compare their lines as a multiset (ruling R25), leaving out anything another core
+        // logged meanwhile.
+        let mut lines: Vec<&str> = log
+            .lines()
+            .filter(|l| l.starts_with("user asm-test"))
+            .collect();
         lines.sort_unstable();
         let mut expected = [
             "user asm-test: killed by #UD invalid opcode at 0x400000",
@@ -1008,7 +1022,7 @@ mod tests {
         let (id, flag) = spawn_code(code, &[]);
         // Each write logs 4096 bytes, escaped to 16 KiB of text. Keep the program writing for
         // at least 40 ms, so that a run of lost ticks shows against the elapsed time.
-        while time::nanos_since_boot() - start < 40_000_000 {
+        while time::nanos_since_boot().saturating_sub(start) < 40_000_000 {
             sched::sleep(NAP_NS);
         }
         // SAFETY: the flag frame is mapped in the program's space, which it only reads.
@@ -1016,8 +1030,8 @@ mod tests {
         let Exited(writes) = sched::join(id) else {
             panic!("the writer was killed");
         };
-        let elapsed_ms = (time::nanos_since_boot() - start) / 1_000_000;
-        let ticks = time::ticks() - ticks_before;
+        let elapsed_ms = time::nanos_since_boot().saturating_sub(start) / 1_000_000;
+        let ticks = time::ticks().saturating_sub(ticks_before);
         assert!(
             (1..=LONG_WRITE_MAX).contains(&writes),
             "exit code {writes} (-1: a write failed)"
@@ -1080,7 +1094,7 @@ mod tests {
             .with_space(|_| {
                 let id = process::start_thread(&reader, CODE, STACK_TOP).expect("a thread");
                 let start = time::ticks();
-                while time::ticks() - start < 25 {
+                while time::ticks().saturating_sub(start) < 25 {
                     sched::sleep(NAP_NS);
                 }
                 let unread = watch.signals().is_some_and(|s| s & SIG_READABLE != 0);
@@ -1202,7 +1216,7 @@ mod tests {
         // Each round maps and unmaps 32768 pages, work linear in the object's size (about
         // 90 ms a round under TCG). Keep it going for at least 400 ms, several rounds, so that
         // ticks lost while it runs show against the elapsed time.
-        while time::nanos_since_boot() - start < 400_000_000 {
+        while time::nanos_since_boot().saturating_sub(start) < 400_000_000 {
             sched::sleep(NAP_NS);
         }
         // SAFETY: the flag frame is mapped in the program's space, which it only reads.
@@ -1210,8 +1224,8 @@ mod tests {
         let Exited(rounds) = sched::join(id) else {
             panic!("the mapper was killed");
         };
-        let elapsed_ms = (time::nanos_since_boot() - start) / 1_000_000;
-        let ticks = time::ticks() - ticks_before;
+        let elapsed_ms = time::nanos_since_boot().saturating_sub(start) / 1_000_000;
+        let ticks = time::ticks().saturating_sub(ticks_before);
         assert!(
             (1..=VMO_LOOP_MAX).contains(&rounds),
             "exit code {rounds} (-1: a call failed)"
@@ -1247,7 +1261,7 @@ mod tests {
         let preempted = |id| sched::syscall_preemptions(id).is_some_and(|n| n > 0);
         let begin = time::nanos_since_boot();
         while !programs.iter().all(|&(id, _)| preempted(id))
-            && time::nanos_since_boot() - begin < 10_000_000_000
+            && time::nanos_since_boot().saturating_sub(begin) < 10_000_000_000
         {
             sched::sleep(NAP_NS);
         }

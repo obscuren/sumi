@@ -250,6 +250,11 @@ pub const SYS_DEBUG_OPEN_PROCESS: u64 = 27;
 /// clock that wait deadlines are given on (see [`SYS_WAIT_ONE`]). It never goes backwards, on
 /// one core or across cores. It acts on the caller alone and needs no handle; it never fails.
 pub const SYS_CLOCK_GET: u64 = 36;
+/// `cpu_current()`: returns the index of the core the calling thread runs on (cores are
+/// numbered from 0 without gaps). The thread may move to another core at any time, so the
+/// answer may be stale as soon as it returns: for tests and diagnostics. It acts on the caller
+/// alone and needs no handle; it never fails.
+pub const SYS_CPU_CURRENT: u64 = 37;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -756,7 +761,7 @@ mod tests {
             ),
             (22, 23, 24, 25, 26, 27)
         );
-        assert_eq!(SYS_CLOCK_GET, 36);
+        assert_eq!((SYS_CLOCK_GET, SYS_CPU_CURRENT), (36, 37));
         assert_eq!(JOB_DEPTH_MAX, 32);
         assert_eq!((SPAWN_NAME_MAX, SPAWN_NAMES_MAX), (32, 64 * 33));
         assert_eq!(

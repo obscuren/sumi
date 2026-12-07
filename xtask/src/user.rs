@@ -110,6 +110,18 @@ const PROGRAMS: &[Program] = &[
         env: "SUMI_TEST_SPAWN_AS_ELF",
         test_only: true,
     },
+    Program {
+        package: "testprogs",
+        bin: "pingpong",
+        env: "SUMI_TEST_PINGPONG_ELF",
+        test_only: true,
+    },
+    Program {
+        package: "testprogs",
+        bin: "chan_storm",
+        env: "SUMI_TEST_CHAN_STORM_ELF",
+        test_only: true,
+    },
 ];
 
 /// Builds the programs the kernel embeds (the test fixtures too if `ktest`) into

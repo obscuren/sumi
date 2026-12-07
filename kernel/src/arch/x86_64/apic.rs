@@ -165,7 +165,7 @@ pub fn init() {
     let elapsed_ticks = x86_64::instructions::interrupts::without_interrupts(|| {
         write(REG_TIMER_INITIAL, 0xFFFF_FFFF);
         let start = time::nanos_since_boot();
-        while time::nanos_since_boot() - start < CALIBRATION_NANOS {
+        while time::nanos_since_boot().saturating_sub(start) < CALIBRATION_NANOS {
             core::hint::spin_loop();
         }
         let remaining = read(REG_TIMER_CURRENT);
