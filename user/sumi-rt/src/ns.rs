@@ -62,15 +62,15 @@ fn close(handles: &[Handle]) {
 /// Writes `Open { flags, path }` with the server end `server` on `dir`. On an error `server`
 /// is closed.
 fn send_open(dir: Handle, path: &str, flags: u32, server: Handle) -> Result<(), Status> {
-    // A header, the flags, no stamp, and the path with its length.
-    let mut buf = vec![0u8; HEADER_LEN + 7 + path.len()];
-    let sent = Open {
+    let open = Open {
         flags,
         path,
         on_behalf_of: None,
-    }
-    .encode(&mut buf)
-    .and_then(|n| crate::channel_write(dir, &buf[..n], &[server]).map_err(from_error));
+    };
+    let mut buf = vec![0u8; open.encoded_len()];
+    let sent = open
+        .encode(&mut buf)
+        .and_then(|n| crate::channel_write(dir, &buf[..n], &[server]).map_err(from_error));
     if sent.is_err() {
         close(&[server]);
     }

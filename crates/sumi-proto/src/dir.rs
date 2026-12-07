@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use sumi_abi::{MAX_GROUPS, Stamp};
 
 use crate::header::{Body, Header, Reader, Writer, codec};
-use crate::{BAD_MESSAGE, NAME_MAX, PATH_MAX, Status, kind, path};
+use crate::{BAD_MESSAGE, HEADER_LEN, NAME_MAX, PATH_MAX, Status, kind, path};
 
 /// [`Open`].
 pub const OPEN: u32 = 1;
@@ -66,6 +66,17 @@ pub struct Open<'a> {
 impl Open<'_> {
     /// The handles it carries: the new connection's server end.
     pub const HANDLES: usize = 1;
+
+    /// The bytes its encoding takes: a buffer of this size always holds it (a host test pins
+    /// it to what [`Open::encode`] writes). Size a send buffer with it rather than by hand.
+    pub fn encoded_len(&self) -> usize {
+        // The header, the flags, the stamp flag, the stamp (pid, uid, gid, the group count
+        // and the groups) if there is one, and the path with its two-byte length.
+        let stamp = self.on_behalf_of.as_ref().map_or(0, |s| {
+            8 + 4 + 4 + 1 + 4 * (s.ngroups as usize).min(MAX_GROUPS)
+        });
+        HEADER_LEN + 4 + 1 + stamp + 2 + self.path.len()
+    }
 }
 
 impl<'a> Body<'a> for Open<'a> {

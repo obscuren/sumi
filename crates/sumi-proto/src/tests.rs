@@ -508,6 +508,32 @@ fn dir_open() {
     assert_eq!(Open::HANDLES, 1);
 }
 
+/// `Open::encoded_len` is exactly what `encode` writes, for every path length a sender may use
+/// (a node name up to `NAME_MAX`, a path up to `PATH_MAX`), with and without a stamp; a buffer
+/// of that size always holds the message, and one byte fewer never does (Task 11 minor 6: the
+/// node-pair publish sized its buffer by hand).
+#[test]
+fn dir_open_encoded_len() {
+    let mut all_groups = stamp();
+    all_groups.ngroups = MAX_GROUPS as u32;
+    for len in [0, 1, 3, 5, NAME_MAX, PATH_MAX] {
+        let p = long_path(len);
+        for on_behalf_of in [None, Some(stamp()), Some(all_groups)] {
+            for flags in [0, dir::NODE] {
+                let open = Open {
+                    flags,
+                    path: p.as_str(),
+                    on_behalf_of,
+                };
+                let len = open.encoded_len();
+                let mut buf = vec![0u8; len];
+                assert_eq!(open.encode(&mut buf), Ok(len), "path of {} bytes", p.len());
+                assert!(open.encode(&mut buf[..len - 1]).is_err());
+            }
+        }
+    }
+}
+
 #[test]
 fn dir_on_open() {
     check_message!(
