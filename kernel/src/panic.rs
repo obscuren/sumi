@@ -59,6 +59,7 @@ fn panic(info: &PanicInfo) -> ! {
             _screen.cells,
             _screen.chars
         );
+        smp::test_report_late_core();
         crate::ktest::on_panic(info, running == 0, _screen.whole());
     }
     #[cfg(not(feature = "ktest"))]

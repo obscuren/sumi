@@ -417,6 +417,13 @@ pub fn capture<F: FnOnce()>(f: F) -> alloc::string::String {
         .expect("klog: capture buffer vanished")
 }
 
+/// Takes the log lock and never lets it go, leaving interrupts off (ktest builds): for a core
+/// that is to hold it when a panic comes.
+#[cfg(feature = "ktest")]
+pub fn hold_lock_for_test() {
+    core::mem::forget(SINK.lock());
+}
+
 /// What the panic path put on the screen: `cells` glyphs drawn for a message of `chars`
 /// printable characters (both 0 if it drew nothing).
 #[derive(Clone, Copy, Debug)]
@@ -614,6 +621,10 @@ mod tests {
         // Queued on another core than this one (read with interrupts off), so the holder does
         // not spin on the core this thread runs on. Should this thread move to the holder's
         // core later, an idle core steals it from there (the holder's core is busy).
+        assert!(
+            crate::arch::x86_64::smp::cores() >= 2,
+            "needs a second core for the holder"
+        );
         let there = {
             let _irq = crate::sync::IrqOff::new();
             (crate::arch::x86_64::percpu::index() + 1) % crate::arch::x86_64::smp::cores()

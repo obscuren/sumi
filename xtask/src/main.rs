@@ -168,10 +168,80 @@ const AP_FAIL_FLAG: &str = "sumi.test_ap_fail";
 /// The kernel's warning for the AP it gave up on in that boot.
 const AP_FAIL_WARNING: &str = "given up on (test)";
 
+/// The kernel command-line word that makes core 0 panic while the first AP starts (ktest
+/// builds): `=hold` while the AP, not yet registered, holds the log lock; `=late` while it
+/// waits for the panic before it registers.
+const AP_PANIC_FLAG: &str = "sumi.test_ap_panic";
+
+/// The kernel's panic messages in those boots.
+const AP_PANIC_HOLD_MESSAGE: &str = "smp: panic while a starting core holds the log lock";
+const AP_PANIC_LATE_MESSAGE: &str = "smp: panic while a starting core waits to register";
+
+/// Boots the ktest kernel with `cmdline` on [`qemu::CORES`] cores for a panic that comes
+/// before any test runs: such a boot ends in the harness's failure exit (`ktest: panic outside
+/// a test`), which is what [`check_ap_panic_boot`] expects.
+fn boot_ap_panic(root: &Path, cmdline: &str) -> Result<qemu::Status, String> {
+    image::build(root, cmdline, true)?;
+    qemu::run(
+        root,
+        qemu::Mode::Test,
+        true,
+        Some(TEST_TIMEOUT),
+        qemu::CORES,
+    )
+}
+
+/// Checks a `sumi.test_ap_panic` boot. Both kinds panic with their message before any test,
+/// and exit with the harness's failure code. `=hold`: the starting core holds the log lock,
+/// so the panic must not take it: it counts the core as not stopped and draws nothing.
+/// `=late`: the core that registered after the stop must halt itself, and the panic is drawn.
+fn check_ap_panic_boot(output: &str, code: Option<i32>, hold: bool) -> Result<(), String> {
+    if code != Some(qemu::EXIT_FAILURE) {
+        return Err(format!(
+            "exit code {code:?}, not {} (a panic outside a test)",
+            qemu::EXIT_FAILURE
+        ));
+    }
+    let has = |s: &str| output.lines().any(|l| l.trim_end() == s);
+    let message = if hold {
+        AP_PANIC_HOLD_MESSAGE
+    } else {
+        AP_PANIC_LATE_MESSAGE
+    };
+    if !output.contains("PANIC: ") || !has(message) {
+        return Err(format!("no panic with `{message}`"));
+    }
+    if output.contains("PANIC (nested)") {
+        return Err("a nested panic".into());
+    }
+    if !has("ktest: panic outside a test") {
+        return Err("no `ktest: panic outside a test` line".into());
+    }
+    let not_stopped = "panic: cores 1 did not stop";
+    if hold {
+        if !has(not_stopped) {
+            return Err(format!("no `{not_stopped}` line"));
+        }
+        if !has("panic: 0 of 0 characters on screen") {
+            return Err("the panic took the log lock from a running core".into());
+        }
+    } else {
+        if output.contains("did not stop") {
+            return Err("a core did not stop".into());
+        }
+        let late = "smp: the late core halted itself";
+        if !has(late) {
+            return Err(format!("no `{late}` line"));
+        }
+    }
+    Ok(())
+}
+
 /// Host tests (default members only, never `--workspace`), kernel clippy (warnings are errors),
 /// then the in-kernel tests: one boot for all normal tests, one boot per `should_panic` test,
 /// one boot with SIP off for [`SIP_OFF_TEST`], one with failed AP starts for [`AP_FAIL_TEST`],
-/// and one single-core boot for [`SMP1_TEST`]. All but the last run on [`qemu::CORES`] cores.
+/// two that panic while an AP starts ([`AP_PANIC_FLAG`]), and one single-core boot for
+/// [`SMP1_TEST`]. All but the last run on [`qemu::CORES`] cores.
 fn test(root: &Path) -> Result<ExitCode, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let host = std::process::Command::new(&cargo)
@@ -238,6 +308,13 @@ fn test(root: &Path) -> Result<ExitCode, String> {
         .inspect_err(|e| eprintln!("xtask: failed-AP boot: {e}"))
         .is_ok();
     ok &= ap_fail.success && ap_fail_passed;
+    for (mode, hold) in [("hold", true), ("late", false)] {
+        let status = boot_ap_panic(root, &format!("{AP_PANIC_FLAG}={mode}"))?;
+        if let Err(e) = check_ap_panic_boot(&status.output, status.code, hold) {
+            eprintln!("xtask: start-up panic boot ({AP_PANIC_FLAG}={mode}): {e}");
+            ok = false;
+        }
+    }
     let smp1 = boot_ktest(root, &format!("ktest={SMP1_TEST}"), 1)?;
     let smp1_passed = check_alone(&smp1.output, SMP1_TEST)
         .inspect_err(|e| eprintln!("xtask: -smp 1 boot: {e}"))
@@ -393,6 +470,49 @@ mod tests {
         assert!(check_ap_fail_boot(&no_warning).is_err());
         let failed = format!("{AP_FAIL_WARNING}\ntest {AP_FAIL_TEST} ... FAILED\n");
         assert!(check_ap_fail_boot(&failed).is_err());
+    }
+
+    #[test]
+    fn ap_panic_boots_need_their_outcome() {
+        let fail = Some(qemu::EXIT_FAILURE);
+        let tail = "ktest: panic outside a test\n";
+        let hold = format!(
+            "PANIC: panicked at x.rs:1:1:\n{AP_PANIC_HOLD_MESSAGE}\npanic: cores 1 did not stop\n\
+             panic: 0 of 0 characters on screen\n{tail}"
+        );
+        assert_eq!(check_ap_panic_boot(&hold, fail, true), Ok(()));
+        assert!(
+            check_ap_panic_boot(&hold, Some(33), true).is_err(),
+            "exit code"
+        );
+        assert!(check_ap_panic_boot(&hold, None, true).is_err(), "timed out");
+        assert!(
+            check_ap_panic_boot(&hold, fail, false).is_err(),
+            "other mode"
+        );
+        let stolen = format!(
+            "PANIC: panicked at x.rs:1:1:\n{AP_PANIC_HOLD_MESSAGE}\n\
+             panic: 70 of 70 characters on screen\n{tail}"
+        );
+        assert!(
+            check_ap_panic_boot(&stolen, fail, true).is_err(),
+            "lock taken"
+        );
+        let nested = format!("{hold}PANIC (nested)\n");
+        assert!(check_ap_panic_boot(&nested, fail, true).is_err(), "nested");
+
+        let late = format!(
+            "PANIC: panicked at x.rs:1:1:\n{AP_PANIC_LATE_MESSAGE}\n\
+             panic: 70 of 70 characters on screen\nsmp: the late core halted itself\n{tail}"
+        );
+        assert_eq!(check_ap_panic_boot(&late, fail, false), Ok(()));
+        let ran_on = late.replace("halted itself", "ran on after the panic");
+        assert!(check_ap_panic_boot(&ran_on, fail, false).is_err(), "ran on");
+        let stuck = format!("{late}panic: cores 1 did not stop\n");
+        assert!(
+            check_ap_panic_boot(&stuck, fail, false).is_err(),
+            "not stopped"
+        );
     }
 
     #[test]
