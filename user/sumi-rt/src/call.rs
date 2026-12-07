@@ -72,9 +72,28 @@ pub fn call(
     if reply.len() < HEADER_LEN {
         return Err(Error::Invalid);
     }
+    let txid = send(ch, request, handles)?;
+    wait_reply(ch, txid, reply, reply_handles, deadline_ns)
+}
+
+/// [`call`]'s first half: writes `request` with a fresh `txid` and `handles` on `ch`; returns
+/// the `txid`. On an error nothing was sent and the handles are still the caller's.
+pub(crate) fn send(ch: Handle, request: &mut [u8], handles: &[Handle]) -> Result<u32, Error> {
     let txid = fresh_txid();
     set_txid(request, txid).map_err(|_| Error::Invalid)?;
     channel_write(ch, request, handles)?;
+    Ok(txid)
+}
+
+/// [`call`]'s second half: waits for the reply to the request with `txid` (as `call` does).
+/// `reply` must hold at least a header.
+pub(crate) fn wait_reply(
+    ch: Handle,
+    txid: u32,
+    reply: &mut [u8],
+    reply_handles: &mut [Handle],
+    deadline_ns: u64,
+) -> Result<MsgInfo, Error> {
     loop {
         let mut info = MsgInfo::default();
         match channel_read(ch, reply, reply_handles, &mut info) {

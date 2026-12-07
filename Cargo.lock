@@ -107,6 +107,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ma"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-ns",
+ "sumi-proto",
+ "sumi-rt",
+]
+
+[[package]]
 name = "mizu"
 version = "0.1.0"
 dependencies = [
@@ -201,6 +211,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-ns"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+]
+
+[[package]]
 name = "sumi-pmm"
 version = "0.1.0"
 
@@ -217,6 +235,7 @@ version = "0.1.0"
 dependencies = [
  "linked_list_allocator",
  "sumi-abi",
+ "sumi-ns",
  "sumi-proto",
 ]
 

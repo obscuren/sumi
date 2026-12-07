@@ -1,0 +1,327 @@
+//! The namespace client (spec §10.4, §11): opening paths through a directory connection, and
+//! the namespace service's requests on a view connection.
+//!
+//! - [`open`] pipelines: it writes `Open` with the server end of a fresh channel and waits for
+//!   that channel's `OnOpen`, so the connection it returns speaks the opened node's protocol.
+//! - [`derive`], [`bind`], [`unbind`] and [`bind_scope`] are requests with a bare status reply,
+//!   made with [`call`](crate::call)'s two halves so that the handles they give away are
+//!   closed if the request could not be sent. They wait without a deadline: the namespace
+//!   service answers at once, and its end closing ends the wait (`PeerClosed`).
+//! - Errors are protocol statuses: the service's, or a kernel [`Error`]'s code
+//!   ([`from_error`]).
+//!
+//! As for `call`, **one thread at a time** may make requests on a connection.
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use sumi_abi::MSG_MAX_HANDLES;
+use sumi_proto::dir::{self, Bind, BindScope, Derive, OnOpen, Open, ReadDir, ReadDirReply, Unbind};
+use sumi_proto::header::{HEADER_LEN, Header};
+use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNAVAILABLE, from_error};
+
+use crate::call::{send, wait_reply};
+use crate::{
+    Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, WAIT_FOREVER,
+    channel_create, channel_read, clock_get, handle_close, timer_create, timer_set, wait_one,
+};
+
+/// The bootstrap `ns` handle until it is taken (0: none). [`bootstrap`](crate::bootstrap)
+/// puts it here.
+pub(crate) static ROOT: AtomicU32 = AtomicU32::new(0);
+
+/// How long [`open_wait`] waits between tries.
+const RETRY_NS: u64 = 50_000_000;
+/// The most `ReadDir` rounds [`read_dir`] makes (a server that never says "the end" is
+/// `BAD_MESSAGE` after them).
+const READ_DIR_ROUNDS: usize = 4096;
+
+/// The process's namespace handle (bootstrap name `ns`, a connection to its view's root),
+/// taken once: `None` after the first call, or if it was started without one. Also what
+/// [`Bootstrap::take("ns")`](crate::Bootstrap::take) returns. Call [`bootstrap`](crate::bootstrap)
+/// first.
+pub fn root() -> Option<Handle> {
+    // Relaxed: only the handle value passes through it, and the swap gives it to one caller.
+    match ROOT.swap(0, Ordering::Relaxed) {
+        0 => None,
+        h => Some(Handle(h)),
+    }
+}
+
+fn close(handles: &[Handle]) {
+    for &h in handles {
+        let _ = handle_close(h);
+    }
+}
+
+/// Writes `Open { flags, path }` with the server end `server` on `dir`. On an error `server`
+/// is closed.
+fn send_open(dir: Handle, path: &str, flags: u32, server: Handle) -> Result<(), Status> {
+    // A header, the flags, no stamp, and the path with its length.
+    let mut buf = vec![0u8; HEADER_LEN + 7 + path.len()];
+    let sent = Open {
+        flags,
+        path,
+        on_behalf_of: None,
+    }
+    .encode(&mut buf)
+    .and_then(|n| crate::channel_write(dir, &buf[..n], &[server]).map_err(from_error));
+    if sent.is_err() {
+        close(&[server]);
+    }
+    sent
+}
+
+/// Waits until `deadline_ns` for the `OnOpen` on `client`: the node's kind, or the open's
+/// status.
+fn await_on_open(client: Handle, deadline_ns: u64) -> Result<u32, Status> {
+    let mut buf = [0u8; 64];
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    loop {
+        let mut info = MsgInfo::default();
+        match channel_read(client, &mut buf, &mut handles, &mut info) {
+            Ok(()) => {
+                close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
+                let len = (info.bytes as usize).min(buf.len());
+                let on_open = OnOpen::decode(&buf[..len])?;
+                return if on_open.status == OK {
+                    Ok(on_open.kind)
+                } else {
+                    Err(on_open.status)
+                };
+            }
+            Err(Error::ShouldWait) => {
+                wait_one(client, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns)
+                    .map_err(from_error)?;
+            }
+            // Too large to be an `OnOpen`.
+            Err(Error::Invalid) => return Err(BAD_MESSAGE),
+            Err(e) => return Err(from_error(e)),
+        }
+    }
+}
+
+/// Opens `path` through the directory connection `dir` with `flags` (`dir::NODE` or 0),
+/// waiting until `deadline_ns` (absolute; `0` polls, `WAIT_FOREVER`) for the answer. Returns
+/// the new connection and the node's kind, or the status: the server's (`NOT_FOUND`,
+/// `UNAVAILABLE`, `BAD_PATH`, …), `BAD_MESSAGE` for a path longer than `PATH_MAX` or a
+/// garbled answer, or a kernel error's (`TimedOut`, `PeerClosed` if the server closed the
+/// connection without answering).
+pub fn open(
+    dir: Handle,
+    path: &str,
+    flags: u32,
+    deadline_ns: u64,
+) -> Result<(Handle, u32), Status> {
+    let (client, server) = channel_create().map_err(from_error)?;
+    let result =
+        send_open(dir, path, flags, server).and_then(|()| await_on_open(client, deadline_ns));
+    match result {
+        Ok(kind) => Ok((client, kind)),
+        Err(status) => {
+            close(&[client]);
+            Err(status)
+        }
+    }
+}
+
+/// Sleeps until `deadline_ns` (on a timer). `false` if no timer could be made.
+fn sleep_until(deadline_ns: u64) -> bool {
+    let Ok(timer) = timer_create() else {
+        return false;
+    };
+    let slept = timer_set(timer, deadline_ns).is_ok()
+        && wait_one(timer, SIG_SIGNALED, WAIT_FOREVER).is_ok();
+    close(&[timer]);
+    slept
+}
+
+/// [`open`], retrying `NOT_FOUND` and `UNAVAILABLE` every 50 ms until `deadline_ns` (for a
+/// service that is not bound yet, or restarting); the last status once the next try would
+/// start past it.
+pub fn open_wait(
+    dir: Handle,
+    path: &str,
+    flags: u32,
+    deadline_ns: u64,
+) -> Result<(Handle, u32), Status> {
+    loop {
+        match open(dir, path, flags, deadline_ns) {
+            Err(status) if status == NOT_FOUND || status == UNAVAILABLE => {
+                let next = clock_get().saturating_add(RETRY_NS);
+                if next >= deadline_ns || !sleep_until(next) {
+                    return Err(status);
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Sends the request `msg` (a whole message) with `handles` on `conn` and waits for its bare
+/// status reply. The handles are given away whatever happens: closed if the request could not
+/// be sent.
+fn status_call(conn: Handle, msg: &mut [u8], handles: &[Handle]) -> Result<(), Status> {
+    let txid = match send(conn, msg, handles) {
+        Ok(txid) => txid,
+        Err(e) => {
+            close(handles);
+            return Err(from_error(e));
+        }
+    };
+    let mut reply = [0u8; HEADER_LEN];
+    let mut reply_handles = [Handle(0); MSG_MAX_HANDLES];
+    let info =
+        wait_reply(conn, txid, &mut reply, &mut reply_handles, WAIT_FOREVER).map_err(from_error)?;
+    close(&reply_handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
+    let header = Header::decode(&reply[..(info.bytes as usize).min(HEADER_LEN)])?;
+    if header.status == OK {
+        Ok(())
+    } else {
+        Err(header.status)
+    }
+}
+
+/// Encodes a message into a fresh buffer of `len` bytes. On an error `handles` are closed.
+fn encoded(
+    len: usize,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+    handles: &[Handle],
+) -> Result<Vec<u8>, Status> {
+    let mut buf = vec![0u8; len];
+    match encode(&mut buf) {
+        Ok(n) => {
+            buf.truncate(n);
+            Ok(buf)
+        }
+        Err(status) => {
+            close(handles);
+            Err(status)
+        }
+    }
+}
+
+/// The bytes a message holding these paths takes at most: a header, two counts, and each path
+/// with its two-byte length.
+fn paths_len<'a>(paths: impl Iterator<Item = &'a str>) -> usize {
+    HEADER_LEN + 2 + paths.map(|p| 2 + p.len()).sum::<usize>()
+}
+
+/// Makes a new view from the one `view` connects to (on a view root connection): `keep`
+/// paths linked live, each `add` path mounted to its node connection in the new view only
+/// (spec §11.4). The deposit is taken from `quota`. Returns a connection to the new view's
+/// root (its `ns` handle for a child). `quota` and the add connections are given away
+/// whatever happens.
+pub fn derive(
+    view: Handle,
+    keep: &[&str],
+    add: &[(&str, Handle)],
+    quota: Handle,
+) -> Result<Handle, Status> {
+    let given: Vec<Handle> = core::iter::once(quota)
+        .chain(add.iter().map(|&(_, h)| h))
+        .collect();
+    let (client, server) = match channel_create() {
+        Ok(pair) => pair,
+        Err(e) => {
+            close(&given);
+            return Err(from_error(e));
+        }
+    };
+    let mut handles = vec![server];
+    handles.extend(&given);
+    let request = Derive {
+        keep: keep.to_vec(),
+        add: add.iter().map(|&(p, _)| p).collect(),
+    };
+    let len = paths_len(keep.iter().chain(&request.add).copied());
+    let result = encoded(len, |b| request.encode(b), &handles)
+        .and_then(|mut msg| status_call(view, &mut msg, &handles));
+    match result {
+        Ok(()) => Ok(client),
+        Err(status) => {
+            close(&[client]);
+            Err(status)
+        }
+    }
+}
+
+/// Mounts the node connection `node` at `path` in the view `conn` connects to, through its
+/// bind scope (spec §11.3). `node` is given away whatever happens.
+pub fn bind(conn: Handle, path: &str, node: Handle) -> Result<(), Status> {
+    let mut msg = encoded(
+        paths_len(core::iter::once(path)),
+        |b| Bind { path }.encode(b),
+        &[node],
+    )?;
+    status_call(conn, &mut msg, &[node])
+}
+
+/// Closes the mount at `path` (bound through `conn`), leaving its node dead.
+pub fn unbind(conn: Handle, path: &str) -> Result<(), Status> {
+    let mut msg = encoded(
+        paths_len(core::iter::once(path)),
+        |b| Unbind { path }.encode(b),
+        &[],
+    )?;
+    status_call(conn, &mut msg, &[])
+}
+
+/// A new connection to the same view with the narrower bind scope `scope` (at or below
+/// `conn`'s).
+pub fn bind_scope(conn: Handle, scope: &str) -> Result<Handle, Status> {
+    let (client, server) = channel_create().map_err(from_error)?;
+    let result = encoded(
+        paths_len(core::iter::once(scope)),
+        |b| BindScope { scope }.encode(b),
+        &[server],
+    )
+    .and_then(|mut msg| status_call(conn, &mut msg, &[server]));
+    match result {
+        Ok(()) => Ok(client),
+        Err(status) => {
+            close(&[client]);
+            Err(status)
+        }
+    }
+}
+
+/// Every entry of the directory `dir` connects to: `(name, kind)`, in the server's order.
+pub fn read_dir(dir: Handle) -> Result<Vec<(String, u32)>, Status> {
+    let mut entries = Vec::new();
+    let mut cursor = 0;
+    let mut reply = vec![0u8; HEADER_LEN + 6 + dir::READ_DIR_MAX];
+    let mut reply_handles = [Handle(0); MSG_MAX_HANDLES];
+    for _ in 0..READ_DIR_ROUNDS {
+        let mut request = [0u8; HEADER_LEN + 4];
+        let n = ReadDir { cursor }.encode(&mut request)?;
+        let info = crate::call(
+            dir,
+            &mut request[..n],
+            &[],
+            &mut reply,
+            &mut reply_handles,
+            WAIT_FOREVER,
+        )
+        .map_err(from_error)?;
+        close(&reply_handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
+        let bytes = &reply[..(info.bytes as usize).min(reply.len())];
+        let header = Header::decode(bytes)?;
+        if header.status != OK {
+            return Err(header.status);
+        }
+        let page = ReadDirReply::decode(bytes)?;
+        entries.extend(page.entries.iter().map(|e| (String::from(e.name), e.kind)));
+        if page.next_cursor == 0 {
+            return Ok(entries);
+        }
+        if page.entries.is_empty() {
+            // No progress: it would never end.
+            return Err(BAD_MESSAGE);
+        }
+        cursor = page.next_cursor;
+    }
+    Err(BAD_MESSAGE)
+}

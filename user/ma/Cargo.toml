@@ -1,0 +1,20 @@
+[package]
+name = "ma"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The namespace service (spec §11). Its logic is `sumi-ns`; this program maps the handler's
+# effects to system calls.
+
+[[bin]]
+name = "ma"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-ns = { path = "../../crates/sumi-ns" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../sumi-rt" }

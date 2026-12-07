@@ -1,6 +1,7 @@
 //! The Sumi userspace runtime: the `_start` entry point, system call wrappers, the panic
 //! handler, the heap ([`heap`], the global allocator), an allocator of addresses for mappings
-//! ([`vm`]) and the request-reply helper ([`call`]).
+//! ([`vm`]), the request-reply helper ([`call`]), the namespace client ([`ns`]) and the
+//! serving helper ([`serve`]).
 //!
 //! A program links this crate, is `#![no_std]` + `#![no_main]`, and defines
 //! `#[unsafe(no_mangle)] fn main() -> i64`; its return value becomes the exit code. Programs are
@@ -12,6 +13,8 @@ extern crate alloc;
 
 mod call;
 pub mod heap;
+pub mod ns;
+pub mod serve;
 pub mod vm;
 
 pub use call::call;
@@ -97,6 +100,12 @@ pub fn bootstrap() -> Bootstrap {
         boot.names_len = info.bytes as usize;
         let _ = handle_close(BOOTSTRAP);
     }
+    // The namespace handle goes where `ns::root` finds it.
+    if let Some(i) = boot.index("ns") {
+        let h = core::mem::replace(&mut boot.handles[i], Handle(0));
+        // Relaxed: only the handle value passes through it (see `ns::root`).
+        ns::ROOT.store(h.0, Ordering::Relaxed);
+    }
     boot
 }
 
@@ -105,9 +114,13 @@ impl Bootstrap {
     /// Names are unique: `spawn` refuses two handles under one name (`Invalid`), so a name
     /// names one handle. Taking `debug_log` also makes it the handle the panic handler reports
     /// through.
+    ///
+    /// `ns` is [`ns::root`]'s: taking it here takes it there.
     pub fn take(&mut self, name: &str) -> Option<Handle> {
-        let names = self.names[..self.names_len].split(|&b| b == 0);
-        let i = names.take(self.count).position(|n| n == name.as_bytes())?;
+        if name == "ns" {
+            return ns::root();
+        }
+        let i = self.index(name)?;
         let h = core::mem::replace(&mut self.handles[i], Handle(0));
         if h.0 == 0 {
             return None;
@@ -116,6 +129,14 @@ impl Bootstrap {
             PANIC_LOG.store(h.0, Ordering::Relaxed);
         }
         Some(h)
+    }
+}
+
+impl Bootstrap {
+    /// The index of the handle passed as `name`.
+    fn index(&self, name: &str) -> Option<usize> {
+        let names = self.names[..self.names_len.min(SPAWN_NAMES_MAX)].split(|&b| b == 0);
+        names.take(self.count).position(|n| n == name.as_bytes())
     }
 }
 
@@ -304,6 +325,18 @@ pub fn channel_read_blocking(
             result => return result,
         }
     }
+}
+
+/// This process's pid, as the kernel stamps it on the messages it writes: read from a
+/// message it sends itself through a fresh channel.
+pub fn own_pid() -> Result<u64, Error> {
+    let (a, b) = channel_create()?;
+    let mut info = MsgInfo::default();
+    let result =
+        channel_write(a, b"p", &[]).and_then(|()| channel_read(b, &mut [0; 1], &mut [], &mut info));
+    let _ = handle_close(a);
+    let _ = handle_close(b);
+    result.map(|()| info.stamp.pid)
 }
 
 /// Nanoseconds since boot on the kernel's monotonic clock: the clock wait deadlines are given

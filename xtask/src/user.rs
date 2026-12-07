@@ -60,6 +60,13 @@ const PROGRAMS: &[Program] = &[
         initrd: Some(("bin/cores", Ramdisk::All)),
     },
     Program {
+        package: "ma",
+        bin: "ma",
+        // `ns_end_to_end` runs the embedded copy; `mizu` starts it from the ramdisk (Task 11).
+        embed: Some("SUMI_MA_ELF"),
+        initrd: Some(("bin/ma", Ramdisk::All)),
+    },
+    Program {
         package: "testprogs",
         bin: "fault_null",
         embed: Some("SUMI_TEST_FAULT_NULL_ELF"),
@@ -261,6 +268,18 @@ const PROGRAMS: &[Program] = &[
         package: "testprogs",
         bin: "call_rules",
         embed: Some("SUMI_TEST_CALL_RULES_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "ns_rules",
+        embed: Some("SUMI_TEST_NS_RULES_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "ns_bootstub",
+        embed: Some("SUMI_TEST_NS_BOOTSTUB_ELF"),
         initrd: None,
     },
 ];

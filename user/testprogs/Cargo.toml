@@ -198,6 +198,18 @@ path = "src/bin/call_rules.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "ns_rules"
+path = "src/bin/ns_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ns_bootstub"
+path = "src/bin/ns_bootstub.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-proto = { path = "../../crates/sumi-proto" }

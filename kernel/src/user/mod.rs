@@ -197,6 +197,20 @@ pub static TEST_HEAP_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HEAP_RULE
 #[cfg(feature = "ktest")]
 pub static TEST_CALL_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_CALL_RULES_ELF"));
 
+/// The namespace service (`user/ma`, also `bin/ma` in the ramdisk), for `ns_end_to_end`.
+#[cfg(feature = "ktest")]
+pub static MA_ELF: &[u8] = include_bytes!(env!("SUMI_MA_ELF"));
+
+/// Test fixture (`user/testprogs`): checks `ma` end to end over its admin connection
+/// (`debug_log`, `admin`); exits with 0 if every check held.
+#[cfg(feature = "ktest")]
+pub static TEST_NS_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_NS_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): serves `hello` as `ma`'s `/boot` (`debug_log`,
+/// `outgoing`); never exits on its own.
+#[cfg(feature = "ktest")]
+pub static TEST_NS_BOOTSTUB_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_NS_BOOTSTUB_ELF"));
+
 /// The rights of init's `initrd` handle (spec §8.2): it can read, map and pass the ramdisk on,
 /// never write it.
 pub const INITRD_RIGHTS: u32 = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
@@ -2151,6 +2165,84 @@ mod tests {
             "call_rules failed (its exit code names the check) or did not end within 60 s"
         );
         drop(program);
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(ns_end_to_end, {
+        // The namespace service (spec §11) with `ns_bootstub` as its `/boot` server, checked
+        // by `ns_rules` over the admin connection (see its exit codes), Review Focus 4's
+        // `ma_survives_garbage` included. `ma` (and the stub) must still run afterwards; then
+        // the job is killed and must hold nothing.
+        let job = child_job();
+        let (boot_client, boot_server) = channel::create(&job).expect("a channel");
+        let (admin_client, admin_server) = channel::create(&job).expect("a channel");
+        let log_handle = || (Object::DebugLog, DEBUG_LOG_RIGHTS);
+        let end = |e| (Object::Channel(e), channel::END_RIGHTS);
+        let mut outcome = None;
+        let log = crate::klog::capture(|| {
+            let (_, stub) = process::spawn(
+                &job,
+                TEST_NS_BOOTSTUB_ELF,
+                "ns_bootstub",
+                Identity::ROOT,
+                alloc::vec![log_handle(), end(boot_server)],
+                b"debug_log\0outgoing\0",
+            )
+            .expect("ns_bootstub loads");
+            let (_, ma) = process::spawn(
+                &job,
+                MA_ELF,
+                "ma",
+                Identity::ROOT,
+                alloc::vec![log_handle(), end(boot_client), end(admin_server)],
+                b"debug_log\0boot\0admin\0",
+            )
+            .expect("ma loads");
+            let (_, rules) = process::spawn(
+                &job,
+                TEST_NS_RULES_ELF,
+                "ns_rules",
+                Identity::ROOT,
+                alloc::vec![log_handle(), end(admin_client)],
+                b"debug_log\0admin\0",
+            )
+            .expect("ns_rules loads");
+            let rules_status = ended_within(&rules, 180);
+            let running = (ma.status(), stub.status());
+            job.kill();
+            let ended = (ended_within(&ma, 10), ended_within(&stub, 10));
+            outcome = Some((rules_status, running, ended));
+        });
+        let Some((rules_status, running, ended)) = outcome else {
+            panic!("nothing ran; captured log:\n{log}");
+        };
+        assert_eq!(
+            rules_status,
+            Some(Exited(0)),
+            "ns_rules failed (its exit code names the check) or did not end within 180 s; \
+             captured log:\n{log}"
+        );
+        assert_eq!(
+            running,
+            (None, None),
+            "ma or ns_bootstub ended; captured log:\n{log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "ma namespace up"),
+            "no `ma namespace up`; captured log:\n{log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "ns_rules all checks passed"),
+            "captured log:\n{log}"
+        );
+        let killed = Some(Killed {
+            vector: sumi_abi::KILL_BY_MANAGE,
+        });
+        assert_eq!(
+            ended,
+            (killed, killed),
+            "the kill did not end both within 10 s"
+        );
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 }
