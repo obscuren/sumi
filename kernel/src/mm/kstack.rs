@@ -117,7 +117,9 @@ pub fn in_window(addr: VirtAddr) -> bool {
 /// Unmaps a kernel stack, returns its frames and makes its slot reusable. The stack is unmapped
 /// under the kernel address space's lock, which is released before every core is shot down
 /// (`tlb::shootdown` waits with interrupts on); only then do the frames and the slot go back,
-/// so no core still reaches them through a stale translation. Call with interrupts on.
+/// so no core still reaches them through a stale translation. Call with interrupts on and no
+/// `IrqSpinLock` held (`tlb::shootdown` asserts it): so is the last reference to a thread
+/// that owns a stack dropped (see `Thread`'s `Drop`).
 pub fn free(stack: KernelStack) {
     let top = stack.top.as_u64();
     assert!(

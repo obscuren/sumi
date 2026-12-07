@@ -19,7 +19,8 @@
 //!
 //! **Mailboxes.** Each core has one, holding one request at a time. An initiator claims a
 //! target's mailbox, writes the range and the address of its acknowledgement mask (a local of
-//! its `shootdown` call), then sends the IPI. The target's handler copies the request out,
+//! its `shootdown` call), then sends the IPI, all with interrupts off (so it is never
+//! preempted while it holds a mailbox it has not posted to). The target's handler copies the request out,
 //! frees the mailbox, flushes, and only then clears its bit in the initiator's mask. So a second
 //! initiator aimed at the same core waits for the mailbox, and no request is overwritten; and
 //! every request has its own IPI, sent after it was posted, so none is lost when two IPIs of
@@ -197,17 +198,42 @@ pub fn shootdown(mask: u64, range: Range<VirtAddr>) {
 }
 
 /// Posts the range to core `target` (APIC id `apic_id`), with `pending` to acknowledge in, and
-/// sends it the IPI. Waits, interrupts on, while another initiator's request is in its mailbox.
+/// sends it the IPI. Waits while another initiator's request is in its mailbox, with
+/// interrupts on between attempts (so it serves the shootdowns aimed at its own core).
+///
+/// Each attempt runs with interrupts off, and a successful one posts and sends before it turns
+/// them back on: the thread cannot be preempted while it holds the mailbox, so the mailbox is
+/// only ever held by a posted request, which the target frees in its handler. (Were the
+/// initiator preempted between claiming and sending, a higher-priority thread on its core
+/// spinning for the same mailbox would keep it from ever running again.)
 fn post(target: u32, apic_id: u32, start: u64, pages: u64, pending: &AtomicU64) {
     let mailbox = &MAILBOXES[target as usize];
     let begin = time::nanos_since_boot();
-    // Acquire: pairs with the handler's Release when it freed the mailbox, so its reads of
-    // the previous request happen before the writes below.
-    while mailbox
-        .busy
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
+    loop {
+        {
+            let _irq = IrqOff::new();
+            // Acquire: pairs with the handler's Release when it freed the mailbox, so its
+            // reads of the previous request happen before the writes below.
+            if mailbox
+                .busy
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                mailbox.start.store(start, Ordering::Relaxed);
+                mailbox.pages.store(pages, Ordering::Relaxed);
+                // The bit is set before the request is posted, so the target's clear comes
+                // after it.
+                pending.fetch_or(1 << target, Ordering::Relaxed);
+                // Release: the handler (Acquire) sees the range and the bit. The IPI is sent
+                // after this store (the APIC register write is an uncached store, which x86
+                // does not reorder with older stores), so the handler finds the request posted.
+                mailbox
+                    .ack
+                    .store(ptr::from_ref(pending).cast_mut(), Ordering::Release);
+                apic::send_ipi(apic_id, VECTOR_SHOOTDOWN);
+                return;
+            }
+        }
         assert!(
             since(begin) < SHOOTDOWN_TIMEOUT_NS,
             "tlb: core {target}'s shootdown mailbox stayed busy for {} s",
@@ -215,17 +241,6 @@ fn post(target: u32, apic_id: u32, start: u64, pages: u64, pending: &AtomicU64) 
         );
         core::hint::spin_loop();
     }
-    mailbox.start.store(start, Ordering::Relaxed);
-    mailbox.pages.store(pages, Ordering::Relaxed);
-    // The bit is set before the request is posted, so the target's clear comes after it.
-    pending.fetch_or(1 << target, Ordering::Relaxed);
-    // Release: the handler (Acquire) sees the range and the bit. The IPI is sent after this
-    // store (the APIC register write is an uncached store, which x86 does not reorder with
-    // older stores), so the handler finds the request posted.
-    mailbox
-        .ack
-        .store(ptr::from_ref(pending).cast_mut(), Ordering::Release);
-    apic::send_ipi(apic_id, VECTOR_SHOOTDOWN);
 }
 
 /// The [`VECTOR_SHOOTDOWN`] handler (interrupts off): serves the request in this core's
@@ -432,6 +447,62 @@ mod tests {
             theirs >= u64::from(ROUNDS),
             "core {other} served only {theirs}"
         );
+    });
+
+    /// The contenders of [`contended_shootdowns`] start together.
+    static CONTEND_GO: AtomicBool = AtomicBool::new(false);
+
+    /// A contender: on the core it was spawned on, [`ROUNDS`] shootdowns aimed at every other
+    /// core, the test thread's core (which every contender aims at) included.
+    fn contend() {
+        let me = interrupts::without_interrupts(percpu::index);
+        let begin = time::nanos_since_boot();
+        while !CONTEND_GO.load(Ordering::SeqCst) {
+            assert!(since(begin) < 10_000_000_000, "contended: never started");
+            core::hint::spin_loop();
+        }
+        let base = TEST_PAGE + 0x20_0000 + u64::from(me) * 0x10_0000;
+        for i in 0..ROUNDS {
+            shootdown(all_cores() & !(1 << me), round_range(base, i));
+        }
+    }
+
+    fn spawn_contender(_: usize) -> usize {
+        sched::spawn_kernel(contend, "contender").expect("a thread") as usize
+    }
+
+    // Three cores at once shoot down to one shared target (the test thread's core) and to each
+    // other: initiators take turns at each target's mailbox (claimed by one, freed by the
+    // target's handler), and nobody waits for long.
+    ktest!(contended_shootdowns, {
+        let (me, _) = me_and_other();
+        CONTEND_GO.store(false, Ordering::SeqCst);
+        let before: [u64; 4] = core::array::from_fn(|c| served(c as u32));
+        let contenders: alloc::vec::Vec<u32> = (0..4).filter(|&c| c != me).collect();
+        // Each queued on, and run by, its own core.
+        let ids: alloc::vec::Vec<ThreadId> = contenders
+            .iter()
+            .map(|&c| smp::call_on(c, spawn_contender, 0) as ThreadId)
+            .collect();
+        let begin = time::nanos_since_boot();
+        CONTEND_GO.store(true, Ordering::SeqCst);
+        for &id in &ids {
+            // Joined only once exited, so the join does not block (see `crossed_shootdowns`).
+            while !matches!(sched::thread_state(id), Some(ThreadState::Exited(_))) {
+                assert!(
+                    since(begin) < 20_000_000_000,
+                    "contended shootdowns did not finish within 20 s"
+                );
+                sched::sleep(1_000_000);
+            }
+            assert_eq!(sched::join(id), ExitStatus::Exited(0));
+        }
+        let got: [u64; 4] = core::array::from_fn(|c| served(c as u32) - before[c]);
+        // The shared target served every contender's rounds; each contender the other two's.
+        assert!(got[me as usize] >= 3 * u64::from(ROUNDS), "served: {got:?}");
+        for &c in &contenders {
+            assert!(got[c as usize] >= 2 * u64::from(ROUNDS), "served: {got:?}");
+        }
     });
 
     /// Acknowledgements of requests for the watched address, by core, since `before`.

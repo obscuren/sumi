@@ -48,7 +48,9 @@
 
 use core::arch::naked_asm;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use x86_64::instructions::{hlt, interrupts};
 
@@ -405,13 +407,21 @@ fn reschedule_interrupt(_frame: &mut TrapFrame) {
     sched::reschedule_interrupt();
 }
 
-/// A core's mailbox for [`call_on`]: one call at a time.
+/// A core's mailbox for [`call_on`]: one call at a time, from its posting until the target's
+/// handler has taken it (the result goes to the caller's own [`Reply`]).
 struct Mailbox {
-    /// Held by the caller from posting a call to collecting its result.
-    claimed: AtomicBool,
-    /// The posted `fn(usize) -> usize`, as an address; 0 when none is waiting.
+    /// Claimed by a caller, with interrupts off until it has posted and sent the IPI; freed by
+    /// the target's handler once it has taken the call.
+    busy: AtomicBool,
+    /// The posted `fn(usize) -> usize`, as an address.
     func: AtomicUsize,
     arg: AtomicUsize,
+    /// The caller's [`Reply`]; set last, so non-null means "posted". The handler takes it.
+    reply: AtomicPtr<Reply>,
+}
+
+/// Where a call's result goes: a local of the [`call_on`] that waits for it.
+struct Reply {
     result: AtomicUsize,
     /// The call has run and `result` holds its result.
     done: AtomicBool,
@@ -419,11 +429,10 @@ struct Mailbox {
 
 static MAILBOXES: [Mailbox; MAX_CPUS] = [const {
     Mailbox {
-        claimed: AtomicBool::new(false),
+        busy: AtomicBool::new(false),
         func: AtomicUsize::new(0),
         arg: AtomicUsize::new(0),
-        result: AtomicUsize::new(0),
-        done: AtomicBool::new(false),
+        reply: AtomicPtr::new(core::ptr::null_mut()),
     }
 }; MAX_CPUS];
 
@@ -432,6 +441,10 @@ static MAILBOXES: [Mailbox; MAX_CPUS] = [const {
 /// IPIs aimed at its own core meanwhile; it runs `f` itself, with interrupts off, if `cpu` is
 /// its own core. `f` must be short and must not block. Panics if `cpu` is not up, or does not
 /// run `f` within [`CALL_TIMEOUT_NS`].
+///
+/// A caller holds `cpu`'s mailbox only with interrupts off, from claiming it to sending the
+/// IPI; the target frees it when its handler takes the call. So no preempted caller can keep
+/// the mailbox from a higher-priority thread on its core that spins for it.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later shootdowns)
 pub fn call_on(cpu: u32, f: fn(usize) -> usize, arg: usize) -> usize {
     assert!(
@@ -439,23 +452,39 @@ pub fn call_on(cpu: u32, f: fn(usize) -> usize, arg: usize) -> usize {
         "smp::call_on with interrupts off"
     );
     let target = percpu::get(cpu).unwrap_or_else(|| panic!("smp::call_on: core {cpu} is not up"));
-    {
-        let _irq = IrqOff::new();
-        if percpu::index() == cpu {
-            return f(arg);
-        }
-    }
-    // The thread may move to `cpu` from here on: the IPI then interrupts its own core, which
-    // serves it as soon as the thread waits below with interrupts on.
     let mailbox = &MAILBOXES[cpu as usize];
-    // Callers aimed at one core take turns. A caller holding the mailbox may be preempted,
-    // so this waits with interrupts on, like a `SpinLock`.
+    // Alive until `done` is seen set below, which is the handler's last touch of it.
+    let reply = Reply {
+        result: AtomicUsize::new(0),
+        done: AtomicBool::new(false),
+    };
     let begin = time::nanos_since_boot();
-    while mailbox
-        .claimed
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
+    loop {
+        {
+            let _irq = IrqOff::new();
+            if percpu::index() == cpu {
+                return f(arg);
+            }
+            // Acquire: pairs with the handler's Release when it freed the mailbox, so its
+            // reads of the previous call happen before the writes below.
+            if mailbox
+                .busy
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                mailbox.func.store(f as usize, Ordering::Relaxed);
+                mailbox.arg.store(arg, Ordering::Relaxed);
+                // Release: the handler (Acquire) sees `func` and `arg`. The IPI is sent after
+                // this store (the APIC register write is an uncached store, which x86 does not
+                // reorder with older stores), so the handler finds the call posted.
+                mailbox
+                    .reply
+                    .store(core::ptr::from_ref(&reply).cast_mut(), Ordering::Release);
+                apic::send_ipi(target.apic_id(), VECTOR_CALL);
+                break;
+            }
+        }
+        // Another caller's call is in the mailbox: wait (interrupts on) for its handler.
         assert!(
             since(begin) < CALL_TIMEOUT_NS,
             "smp::call_on: core {cpu}'s mailbox stayed busy for {} s",
@@ -463,16 +492,11 @@ pub fn call_on(cpu: u32, f: fn(usize) -> usize, arg: usize) -> usize {
         );
         core::hint::spin_loop();
     }
-    mailbox.arg.store(arg, Ordering::Relaxed);
-    mailbox.done.store(false, Ordering::Relaxed);
-    // Release: the handler (Acquire on `func`) sees `arg`. The IPI is sent after this store
-    // (the APIC register write is an uncached store, which x86 does not reorder with older
-    // stores), so the handler finds the call posted.
-    mailbox.func.store(f as usize, Ordering::Release);
-    apic::send_ipi(target.apic_id(), VECTOR_CALL);
+    // The thread may move to `cpu` from here on: the IPI then interrupts its own core, which
+    // serves it as soon as the thread waits below with interrupts on.
     let begin = time::nanos_since_boot();
     // Acquire: pairs with the handler's Release, so `result` is the call's.
-    while !mailbox.done.load(Ordering::Acquire) {
+    while !reply.done.load(Ordering::Acquire) {
         assert!(
             since(begin) < CALL_TIMEOUT_NS,
             "smp::call_on: core {cpu} did not run the call within {} s",
@@ -480,23 +504,27 @@ pub fn call_on(cpu: u32, f: fn(usize) -> usize, arg: usize) -> usize {
         );
         core::hint::spin_loop();
     }
-    let result = mailbox.result.load(Ordering::Relaxed);
-    mailbox.claimed.store(false, Ordering::Release);
-    result
+    reply.result.load(Ordering::Relaxed)
 }
 
 fn call_interrupt(_frame: &mut TrapFrame) {
     let mailbox = &MAILBOXES[percpu::index() as usize];
-    // Acquire: pairs with the caller's Release, so `arg` is the call's.
-    let f = mailbox.func.swap(0, Ordering::Acquire);
-    if f != 0 {
+    // Acquire: pairs with the caller's Release, so `func` and `arg` are the call's.
+    let reply = mailbox.reply.swap(core::ptr::null_mut(), Ordering::Acquire);
+    if !reply.is_null() {
+        let f = mailbox.func.load(Ordering::Relaxed);
+        let arg = mailbox.arg.load(Ordering::Relaxed);
+        // Release: the reads above happen before the next caller's writes.
+        mailbox.busy.store(false, Ordering::Release);
         // SAFETY: `call_on` stores only `fn(usize) -> usize` pointers, as addresses.
         let f = unsafe { core::mem::transmute::<usize, fn(usize) -> usize>(f) };
-        mailbox
-            .result
-            .store(f(mailbox.arg.load(Ordering::Relaxed)), Ordering::Relaxed);
+        let result = f(arg);
+        // SAFETY: the caller waits until `done` is set, so its `Reply` is alive until the
+        // store below, the last touch of it here.
+        let reply = unsafe { &*reply };
+        reply.result.store(result, Ordering::Relaxed);
         // Release: the caller (Acquire) sees `result`.
-        mailbox.done.store(true, Ordering::Release);
+        reply.done.store(true, Ordering::Release);
     }
     apic::eoi();
 }

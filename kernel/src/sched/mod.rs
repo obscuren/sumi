@@ -836,7 +836,9 @@ struct UserEntry {
 }
 
 /// A user thread that has been made but not started: everything it needs is allocated and
-/// charged, so [`start`] cannot fail. Dropping it frees it all again.
+/// charged, so [`start`] cannot fail. Dropping it frees it all again, the kernel stack
+/// included, so it is dropped with interrupts on and no `IrqSpinLock` held (see `Thread`'s
+/// `Drop`).
 pub struct UserThread {
     thread: Option<Arc<Thread>>,
     /// Its `Box<UserEntry>`, leaked into its initial stack; taken back by the thread itself

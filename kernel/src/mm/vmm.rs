@@ -266,8 +266,8 @@ pub fn kernel() -> &'static IrqSpinLock<AddressSpace> {
 /// # Safety
 ///
 /// Interrupts are off. `from` and `to` come from address spaces that are alive (the caller
-/// keeps them alive while they are active), and `from` is the user address space the running
-/// core has loaded, if any.
+/// keeps them alive while they are active), and `from` is the address space whose set of
+/// active cores this core is in, if any.
 pub unsafe fn switch_to(from: Option<Root>, to: Option<Root>) {
     let target = match to {
         Some(root) => root.pml4,
@@ -469,6 +469,10 @@ impl AddressSpace {
 
     /// Removes the 4 KiB mapping at `virt` from the kernel address space, flushes its TLB
     /// entry and returns the frame it mapped (the caller decides whether to free it).
+    ///
+    /// The flush is the running core's only: before the caller frees the frame or reuses the
+    /// address, it shoots the page down on every core (`tlb::shootdown(tlb::all_cores(), ..)`,
+    /// after releasing the kernel lock), as `kstack::free` does.
     ///
     /// Kernel address space only: a user address space gives pages back only through
     /// [`unmap_object`](Self::unmap_object), or by being dropped. Panics on a user address

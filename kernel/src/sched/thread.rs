@@ -265,6 +265,9 @@ impl Thread {
     }
 }
 
+/// The last reference to a thread that still owns its stack (one that never started) is
+/// dropped with interrupts on, outside every `IrqSpinLock`: freeing the stack shoots it down
+/// on every core (`kstack::free`), which waits with interrupts on (asserted).
 impl Drop for Thread {
     /// A thread that never started (or was never reaped, which only a test does) still owns
     /// its stack: it is freed, then its charge released, before the other fields (its process
