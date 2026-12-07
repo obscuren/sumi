@@ -5,11 +5,14 @@
 //! 3. The next call gets its own reply: the late one (carrying a handle) and an oversized
 //!    event (carrying another) queued before it are discarded, and their handles closed.
 //! 4. Once the server's end is closed, a call is `PeerClosed`.
+//! 5. A call whose channel never runs dry (threads, [`flood`], keep queueing events) is
+//!    still `TimedOut` soon after its deadline.
 //!
 //! Bootstrap: `debug_log`.
 //!
-//! Exit codes, 0 if every check held: 1 no `debug_log`; 2 no channel or the server did not
-//! start; 10–18 the calls (see [`main`]); 20–24 the server's, through its thread's exit code.
+//! Exit codes, 0 if every check held: 1 no `debug_log`; 2 no channel or a thread did not
+//! start; 10–19 the calls (see [`main`]); 20–24 the server's, 25–26 a flooder's, through their
+//! threads' exit codes.
 #![no_std]
 #![no_main]
 
@@ -19,9 +22,9 @@ use sumi_proto::Header;
 use sumi_proto::echo::Echo;
 use sumi_proto::header::set_txid;
 use sumi_rt::{
-    Error, Handle, MsgInfo, ProcessStatus, SIG_PEER_CLOSED, STATUS_EXITED, bootstrap, call,
-    channel_create, channel_read_blocking, channel_write, deadline_after, futex_wait, futex_wake,
-    handle_close, spawn_thread, thread_exit, wait_one,
+    Error, Handle, MsgInfo, ProcessStatus, SIG_PEER_CLOSED, STATUS_EXITED, ThreadHandle, bootstrap,
+    call, channel_create, channel_read_blocking, channel_write, clock_get, deadline_after,
+    futex_wait, futex_wake, handle_close, spawn_thread, thread_exit, wait_one, yield_now,
 };
 
 const MS: u64 = 1_000_000;
@@ -31,6 +34,18 @@ const SECOND: u64 = 1_000_000_000;
 static SERVER_END: AtomicU32 = AtomicU32::new(0);
 /// Set to 1 (and woken) once the main thread's second call has timed out.
 static TIMED_OUT: AtomicU32 = AtomicU32::new(0);
+/// The flooders' channel end.
+static FLOOD_END: AtomicU32 = AtomicU32::new(0);
+/// Set to 1 (and woken) once the flooded channel's queue has been full.
+static FLOOD_FULL: AtomicU32 = AtomicU32::new(0);
+/// Set to 1 once the flooded call has returned: the flooders stop.
+static FLOOD_STOP: AtomicU32 = AtomicU32::new(0);
+/// The flooders.
+const FLOODERS: usize = 3;
+/// How long a flooder floods at most, if it is never told to stop.
+const FLOOD_NS: u64 = 8 * SECOND;
+/// How long after its deadline the flooded call may return.
+const FLOOD_SLACK_NS: u64 = 2 * SECOND;
 
 /// Calls `ch` with an `Echo` of `bytes`; returns the reply's info, the request's `txid` and
 /// whether the reply echoes `bytes`.
@@ -129,7 +144,95 @@ fn main() -> i64 {
     if echo(client, b"gone", deadline_after(10 * SECOND)).map(|_| ()) != Err(Error::PeerClosed) {
         return 17;
     }
-    0
+    let _ = handle_close(client);
+
+    // 5. Events keep arriving faster than the call can discard them. 19 it was not
+    //    `TimedOut`, or not within `FLOOD_SLACK_NS` of its deadline.
+    flooded()
+}
+
+/// Check 5: starts the flooders, waits until the queue has been full, then calls with a 200 ms
+/// deadline; stops the flooders and collects their exit codes.
+fn flooded() -> i64 {
+    let Ok((client, flood_end)) = channel_create() else {
+        return 2;
+    };
+    FLOOD_END.store(flood_end.0, Ordering::Relaxed);
+    let mut flooders: [Option<ThreadHandle>; FLOODERS] = [const { None }; FLOODERS];
+    for slot in &mut flooders {
+        let Ok(thread) = spawn_thread(16 << 10, flood, 0) else {
+            FLOOD_STOP.store(1, Ordering::Relaxed);
+            return 2;
+        };
+        *slot = Some(thread);
+    }
+    let start = deadline_after(10 * SECOND);
+    // Acquire: pairs with the flooder's Release.
+    while FLOOD_FULL.load(Ordering::Acquire) == 0 {
+        if futex_wait(&FLOOD_FULL, 0, start) == Err(Error::TimedOut) {
+            FLOOD_STOP.store(1, Ordering::Relaxed);
+            return 2;
+        }
+    }
+    let deadline = deadline_after(200 * MS);
+    let result = echo(client, b"flood", deadline).map(|_| ());
+    let returned = clock_get();
+    FLOOD_STOP.store(1, Ordering::Relaxed);
+    let mut code = if result != Err(Error::TimedOut) || returned > deadline + FLOOD_SLACK_NS {
+        19
+    } else {
+        0
+    };
+    for thread in flooders.into_iter().flatten() {
+        match thread.join() {
+            Ok(ProcessStatus {
+                state: STATUS_EXITED,
+                code: 0,
+                ..
+            }) => {}
+            Ok(ProcessStatus {
+                state: STATUS_EXITED,
+                code: c,
+                ..
+            }) if code == 0 => code = c,
+            _ if code == 0 => code = 2,
+            _ => {}
+        }
+    }
+    let _ = handle_close(client);
+    let _ = handle_close(flood_end);
+    code
+}
+
+/// A flooder thread: queues header-only events (`txid` 0) on the flooders' end as fast as it
+/// can, retrying while the queue is full, until the main thread says stop (or `FLOOD_NS` has
+/// passed). The first to find the queue full says so. Exit codes: 25 a write failed, 26 it
+/// was never told to stop.
+extern "C" fn flood(_: usize) -> ! {
+    let ch = Handle(FLOOD_END.load(Ordering::Relaxed));
+    let event = [0u8; 16];
+    let give_up = deadline_after(FLOOD_NS);
+    let mut spins = 0u32;
+    while FLOOD_STOP.load(Ordering::Relaxed) == 0 {
+        match channel_write(ch, &event, &[]) {
+            Ok(()) => {}
+            Err(Error::ShouldWait) => {
+                if FLOOD_FULL.swap(1, Ordering::Release) == 0 {
+                    let _ = futex_wake(&FLOOD_FULL, 1);
+                }
+                // Mostly retry at once, to keep the queue full; now and then let others run.
+                spins = spins.wrapping_add(1);
+                if spins.is_multiple_of(64) {
+                    yield_now();
+                }
+            }
+            Err(_) => thread_exit(25),
+        }
+        if clock_get() >= give_up {
+            thread_exit(26);
+        }
+    }
+    thread_exit(0)
 }
 
 /// Reads one request, blocking; returns its bytes' length and its header.

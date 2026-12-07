@@ -7,15 +7,16 @@
 //! - in a job of 64 frames, a child (this program again, with `oom`) that allocates 1 MiB ends
 //!   with `Exited(101)` (it logs `out of memory`);
 //! - one 1 MiB `Vec`, larger than a heap chunk, works here;
-//! - 1000 rounds of `vm::map_anywhere` + `vm::unmap` of a 2-page object get the same address.
+//! - 1000 rounds of `vm::map_anywhere` + `vm::unmap` of a 2-page object get the same address;
+//!   unmapped ranges are reused first-fit, split, and merged with their neighbours.
 //!
 //! Bootstrap: `debug_log`, `job` (its own job, `MANAGE | SPAWN`) and `elf` (this image); or,
 //! for the child, `debug_log` and `oom`.
 //!
 //! Exit codes, 0 if every check held: 1 a bootstrap handle is missing; 10–13 the reuse rounds
 //! ([`reuse`]); 20–22 the threads ([`threads`], [`churn`]); 30–35 the child ([`oom`]); 40 the
-//! big `Vec` ([`big`]); 50–56 the address allocator ([`vm_reuse`]). The child exits with
-//! 2 if its allocation returned.
+//! big `Vec` ([`big`]); 50–60 the address allocator ([`vm_reuse`], [`vm_ranges`]). The child
+//! exits with 2 if its allocation returned.
 #![no_std]
 #![no_main]
 
@@ -269,5 +270,80 @@ fn vm_reuse() -> Result<(), i64> {
         return Err(56);
     }
     handle_close(vmo).map_err(|_| 50)?;
-    Ok(())
+    vm_ranges()
+}
+
+/// Maps `size` bytes of a fresh object somewhere in the region; returns the object and the
+/// address. 50 no object, 51 no mapping.
+fn mapped(size: u64) -> Result<(Handle, u64), i64> {
+    let vmo = vmo_create(size).map_err(|_| 50)?;
+    let addr = vm::map_anywhere(vmo, size, 0).map_err(|_| 51)?;
+    Ok((vmo, addr))
+}
+
+/// Unmaps what [`mapped`] mapped and closes its object. 54 it could not.
+fn unmapped((vmo, addr): (Handle, u64), size: u64) -> Result<(), i64> {
+    vm::unmap(addr, size).map_err(|_| 54)?;
+    handle_close(vmo).map_err(|_| 54)
+}
+
+/// How `vm` reuses unmapped ranges: first-fit (57), splitting a larger range and keeping the
+/// rest (58), and merging neighbours, both in its free list (59) and into the never-used top of
+/// the region (60). Nothing else in this program uses `vm`, so its first mapping was at
+/// [`VM_BASE`].
+fn vm_ranges() -> Result<(), i64> {
+    const S: u64 = 2 * 4096;
+
+    // First-fit: a hole left by A, with B still mapped after it, gets the next mapping of A's
+    // size.
+    let a = mapped(S)?;
+    let b = mapped(S)?;
+    unmapped(a, S)?;
+    let c = mapped(S)?;
+    if c.1 != a.1 {
+        return Err(57);
+    }
+    unmapped(c, S)?;
+    unmapped(b, S)?;
+
+    // Split: a smaller mapping takes the start of a freed larger range, and the rest of it is
+    // still there for the next one.
+    let big = mapped(2 * S)?;
+    let guard = mapped(S)?;
+    unmapped(big, 2 * S)?;
+    let low = mapped(S)?;
+    let high = mapped(S)?;
+    if low.1 != big.1 || high.1 != big.1 + S {
+        return Err(58);
+    }
+    unmapped(low, S)?;
+    unmapped(high, S)?;
+    unmapped(guard, S)?;
+
+    // Merge in the free list: A and B freed (B first), with a guard still mapped after them,
+    // make one range that a mapping of both their sizes gets.
+    let a = mapped(S)?;
+    let b = mapped(S)?;
+    let guard = mapped(S)?;
+    unmapped(b, S)?;
+    unmapped(a, S)?;
+    let both = mapped(2 * S)?;
+    if both.1 != a.1 {
+        return Err(59);
+    }
+    unmapped(both, 2 * S)?;
+    unmapped(guard, S)?;
+
+    // Merge into the top: A and B freed (A first), B the last range handed out. With nothing
+    // left mapped, every freed range has rejoined the never-used top, so a mapping larger than
+    // any before starts at the region's start again.
+    let a = mapped(S)?;
+    let b = mapped(S)?;
+    unmapped(a, S)?;
+    unmapped(b, S)?;
+    let whole = mapped(32 * S)?;
+    if whole.1 != VM_BASE {
+        return Err(60);
+    }
+    unmapped(whole, 32 * S)
 }

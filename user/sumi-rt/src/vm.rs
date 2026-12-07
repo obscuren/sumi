@@ -5,8 +5,9 @@
 //! Its state is a bump pointer and a list of unmapped ranges, behind a
 //! [`sync::Mutex`](crate::sync::Mutex) (pre-flight ruling F31): a mapping takes the first
 //! free range big enough (an unmapped range is reused first-fit, so a mapping of the size that
-//! was unmapped gets its address back), else bumps. The list may allocate while the lock is
-//! held; the heap never calls this module, so the lock order is `vm` → heap.
+//! was unmapped gets its address back), else bumps. An unmapped range is merged with its free
+//! neighbours, and with the never-used top. The list may allocate while the lock is held; the
+//! heap never calls this module, so the lock order is `vm` → heap.
 //!
 //! It is separate from [`spawn_thread`](crate::spawn_thread)'s stack region
 //! (`0x6000_0000_0000`, never reused; pre-flight ruling F33) and from the heap below
@@ -29,7 +30,7 @@ const PAGE: u64 = 4096;
 struct Ranges {
     /// Everything from here to [`VM_END`] has never been handed out.
     next: u64,
-    /// Unmapped ranges below `next`, `(start, size)`, oldest first.
+    /// Unmapped ranges below `next`, `(start, size)`, in no particular order.
     free: Vec<(u64, u64)>,
 }
 
@@ -61,12 +62,25 @@ impl Ranges {
         Ok(start)
     }
 
-    /// Takes back the range `start .. start + size`, no longer mapped.
+    /// Takes back the range `start .. start + size`, no longer mapped: merged with the free
+    /// ranges next to it, and with the never-used top if it reaches `next` (which then moves
+    /// down). So free ranges never touch each other or `next`, and once everything is unmapped
+    /// the list is empty and `next` is back at [`VM_BASE`].
     fn give(&mut self, start: u64, size: u64) {
-        if start + size == self.next {
+        let (mut start, mut end) = (start, start + size);
+        while let Some(i) = self
+            .free
+            .iter()
+            .position(|&(s, len)| s + len == start || s == end)
+        {
+            let (s, len) = self.free.swap_remove(i);
+            start = start.min(s);
+            end = end.max(s + len);
+        }
+        if end == self.next {
             self.next = start;
         } else {
-            self.free.push((start, size));
+            self.free.push((start, end - start));
         }
     }
 }

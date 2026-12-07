@@ -9,13 +9,9 @@ use sumi_initrd::Archive;
 use sumi_rt::{
     Error, Handle, JobLimits, MsgInfo, SIG_EXITED, STATUS_EXITED, SpawnIdentity, WAIT_FOREVER,
     bootstrap, channel_create, channel_read_blocking, channel_write, debug_format, debug_write,
-    handle_duplicate, job_create, process_status, rights, spawn, vmo_create, vmo_map, vmo_read,
+    handle_duplicate, job_create, process_status, rights, spawn, vm, vmo_create, vmo_read,
     vmo_write, wait_one,
 };
-
-/// Where mizu maps the ramdisk (read-only): clear of the program, the heap, the thread stacks
-/// and the stack.
-const INITRD_BASE: u64 = 0x3000_0000_0000;
 
 /// The most pages a ramdisk may have (1 GiB), which bounds the size search.
 const INITRD_MAX_PAGES: u64 = 1 << 18;
@@ -49,13 +45,14 @@ fn object_size(h: Handle) -> Result<u64, Error> {
     Ok(hi * PAGE)
 }
 
-/// Maps the ramdisk object `initrd` read-only at [`INITRD_BASE`] and returns its archive.
+/// Maps the ramdisk object `initrd` read-only (wherever [`vm::map_anywhere`] puts it) and
+/// returns its archive.
 fn map_initrd(initrd: Handle) -> Result<Archive<'static>, Error> {
     let size = object_size(initrd)?;
-    vmo_map(initrd, INITRD_BASE, 0)?;
-    // SAFETY: the object's `size` bytes are mapped readable at INITRD_BASE from here on (mizu
-    // never unmaps them), and the handle lacks WRITE, so no one changes them through it.
-    let bytes = unsafe { core::slice::from_raw_parts(INITRD_BASE as *const u8, size as usize) };
+    let base = vm::map_anywhere(initrd, size, 0)?;
+    // SAFETY: the object's `size` bytes are mapped readable at `base` from here on (mizu never
+    // unmaps them), and the handle lacks WRITE, so no one changes them through it.
+    let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, size as usize) };
     Ok(Archive::new(bytes))
 }
 

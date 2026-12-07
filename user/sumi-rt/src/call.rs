@@ -7,8 +7,8 @@ use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 
 use crate::{
-    Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, channel_read, channel_write,
-    handle_close, wait_one,
+    Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, channel_read,
+    channel_write, clock_get, handle_close, wait_one,
 };
 
 /// The next `txid` [`call`] hands out (0 is skipped: it marks events).
@@ -45,7 +45,8 @@ fn close_all(handles: &[Handle]) {
 ///   (`request[0..4]`). `Invalid`, before anything is sent, if `request` or `reply` is
 ///   shorter than a header (no reply could fit). A reply is the first
 ///   message with that `txid`. Anything else read meanwhile (a late reply to an earlier call
-///   that timed out, an event) is discarded and its handles closed.
+///   that timed out, an event) is discarded and its handles closed; the deadline is checked
+///   after each, so a channel that never runs dry still times out.
 /// - If the write fails (`PeerClosed`, `ShouldWait` for a full queue, …), its error is
 ///   returned and the handles stay with the caller; once it succeeds they are the server's.
 /// - `PeerClosed` if the server closes its end before replying.
@@ -84,6 +85,7 @@ pub fn call(
                 }
                 let count = (info.handles as usize).min(reply_handles.len());
                 close_all(&reply_handles[..count]);
+                check_deadline(deadline_ns)?;
             }
             Err(Error::ShouldWait) => {
                 wait_one(ch, SIG_READABLE | SIG_PEER_CLOSED, deadline_ns)?;
@@ -95,9 +97,19 @@ pub fn call(
                 if discard_oversized(ch, &info, txid)? {
                     return Err(Error::Invalid);
                 }
+                check_deadline(deadline_ns)?;
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// `TimedOut` if the clock has reached `deadline_ns` (never for [`WAIT_FOREVER`]).
+fn check_deadline(deadline_ns: u64) -> Result<(), Error> {
+    if deadline_ns != WAIT_FOREVER && clock_get() >= deadline_ns {
+        Err(Error::TimedOut)
+    } else {
+        Ok(())
     }
 }
 
