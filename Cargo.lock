@@ -163,6 +163,14 @@ name = "sumi-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-bootfs"
+version = "0.1.0"
+dependencies = [
+ "sumi-initrd",
+ "sumi-proto",
+]
+
+[[package]]
 name = "sumi-config"
 version = "0.1.0"
 dependencies = [

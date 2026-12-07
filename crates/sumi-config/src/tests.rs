@@ -594,7 +594,7 @@ fn drivers_conf_rules() {
 }
 
 #[test]
-fn line_numbers_saturate_nowhere_near() {
+fn errors_far_down_name_their_line() {
     // Errors far down a file name their own line.
     let mut text = String::new();
     for _ in 0..999 {
@@ -602,6 +602,99 @@ fn line_numbers_saturate_nowhere_near() {
     }
     text.push_str("[service a]\nwhat = ever\n");
     fails(parse(&text), 1001, "unknown key");
+}
+
+/// The configurations the ramdisks carry load, and say what the boots expect.
+#[test]
+fn shipped_configs_load() {
+    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    let names: Vec<&str> = normal.nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["apps", "echo", "cores"]);
+    let apps = &normal.nodes[0];
+    assert_eq!(apps.limits.max_priority, Some(16), "ruling F42");
+    let test = load(include_str!("../../../user/testconf/services.conf")).unwrap();
+    let top: Vec<&str> = test.children_of(ROOT).map(|n| n.name.as_str()).collect();
+    assert_eq!(top, ["crashy", "tests", "flaky"]);
+    for name in top {
+        let node = test.nodes.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(node.limits.max_priority, Some(16), "{name}: ruling F42");
+    }
+    let crashy = &test.nodes[0];
+    assert_eq!(
+        (crashy.restart, crashy.max_restarts, crashy.window_s),
+        (Restart::Always, 3, 60)
+    );
+    let tests: Vec<&str> = test.children_of("tests").map(|n| n.name.as_str()).collect();
+    assert_eq!(tests, ["echo", "keeper", "selftest"]);
+    let flaky: Vec<&str> = test.children_of("flaky").map(|n| n.name.as_str()).collect();
+    assert_eq!(flaky, ["alwayscrash"]);
+    // `flaky` keeps nothing itself, so its view is the implicit `/boot` alone.
+    let flaky = test.nodes.iter().find(|n| n.name == "flaky").unwrap();
+    assert_eq!(flaky.view_keeps(), ["/boot"]);
+}
+
+#[test]
+fn overlapping_publish_paths_are_refused() {
+    // Two nodes publishing one path: the second's `publish` line is named.
+    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/x\n\n\
+                [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/x\n";
+    fails(load(text), 9, "published by a");
+    // Nested, either way round.
+    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/x\n\n\
+                [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/x/y\n";
+    fails(load(text), 9, "\"/svc/x\"");
+    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/x/y\n\n\
+                [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/x\n";
+    fails(load(text), 9, "\"/svc/x/y\"");
+    // Siblings and look-alike prefixes are fine.
+    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/x\n\n\
+                [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/xy\n";
+    load(text).unwrap();
+    // Across supervisors too.
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\npublish = /svc/e\n\n\
+                 [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/e\n";
+    fails(
+        load(&under_supervisor("bind = /svc", child)),
+        13,
+        "published by a",
+    );
+}
+
+#[test]
+fn overlapping_driver_publish_paths_are_refused() {
+    let text = "[driver d]\nmatch = isa:i8042\nprogram = /boot/bin/d\npublish = k:/dev/k\n\n\
+                [driver e]\nmatch = isa:other\nprogram = /boot/bin/e\npublish = x:/dev/x k:/dev/k/0\n";
+    fails(load_drivers(text), 9, "published by d");
+    // Within one driver.
+    let text =
+        "[driver d]\nmatch = isa:i8042\nprogram = /boot/bin/d\npublish = a:/dev/a b:/dev/a\n";
+    fails(load_drivers(text), 4, "overlap");
+    load_drivers(DRIVERS).unwrap();
+}
+
+#[test]
+fn keeps_inside_mounts_are_refused() {
+    // Strictly below `/boot`: a mount of init's server.
+    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\nns = /boot/bin\n";
+    fails(load(text), 4, "inside /boot");
+    // Strictly below a path the config publishes, whichever node publishes it (later ones too).
+    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\nns = /svc/b/inner\n\n\
+                [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/b\n";
+    fails(load(text), 4, "b publishes");
+    // The mount itself, and what lies above it, are fine.
+    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\nns = /boot /svc/b\n\n\
+                [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/b\n\n\
+                [service c]\nparent = mizu\nprogram = /boot/bin/c\nns = /svc\n";
+    load(text).unwrap();
+}
+
+#[test]
+fn max_restarts_is_capped() {
+    let text =
+        |n: u32| format!("[service a]\nparent = mizu\nprogram = /boot/bin/a\nmax_restarts = {n}\n");
+    assert_eq!(load(&text(1000)).unwrap().nodes[0].max_restarts, 1000);
+    fails(load(&text(1001)), 4, "at most 1000");
+    fails(load(&text(u32::MAX)), 4, "at most 1000");
 }
 
 /// xorshift64*: deterministic, so a failure reproduces.

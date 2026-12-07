@@ -198,6 +198,55 @@ impl<'a> Archive<'a> {
     }
 }
 
+/// The length of an archive that is not mapped yet (`mizu` sizes the ramdisk with it): from its
+/// start through the two zero blocks that end it, walking only its headers. `read(offset, block)`
+/// fills `block` with the 512 bytes at `offset` and returns `false` if they lie past the end of
+/// the bytes; no offset at or past `limit` is read.
+///
+/// Every header's checksum, magic and size are checked as [`Archive::entries`] checks them;
+/// anything else is the same [`InitrdError`]. A walk that reaches the end of the bytes (or
+/// `limit`) without its zero blocks is `Truncated`; a lone zero block followed by a header is
+/// `BadEnd`. Each step moves on by at least one block, so it reads at most `limit / 512 + 1`
+/// blocks.
+pub fn archive_len(
+    mut read: impl FnMut(usize, &mut [u8; BLOCK]) -> bool,
+    limit: usize,
+) -> Result<usize, InitrdError> {
+    let mut at = 0usize;
+    let mut header = [0u8; BLOCK];
+    loop {
+        let fits = |offset: usize| offset.checked_add(BLOCK).is_some_and(|end| end <= limit);
+        if !fits(at) || !read(at, &mut header) {
+            return Err(InitrdError::Truncated);
+        }
+        if header.iter().all(|&b| b == 0) {
+            let second = at + BLOCK;
+            if !fits(second) || !read(second, &mut header) {
+                return Err(InitrdError::Truncated);
+            }
+            return if header.iter().all(|&b| b == 0) {
+                Ok(second + BLOCK)
+            } else {
+                Err(InitrdError::BadEnd)
+            };
+        }
+        if octal(field(&header, CHECKSUM)) != Some(checksum(&header)) {
+            return Err(InitrdError::BadChecksum);
+        }
+        if &field(&header, MAGIC)[..5] != b"ustar" {
+            return Err(InitrdError::BadHeader);
+        }
+        let size = octal(field(&header, SIZE))
+            .and_then(|s| usize::try_from(s).ok())
+            .ok_or(InitrdError::BadHeader)?;
+        at = size
+            .div_ceil(BLOCK)
+            .checked_mul(BLOCK)
+            .and_then(|padded| (at + BLOCK).checked_add(padded))
+            .ok_or(InitrdError::Truncated)?;
+    }
+}
+
 /// The walk over an archive's entries ([`Archive::entries`]).
 pub struct Entries<'a> {
     bytes: &'a [u8],

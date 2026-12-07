@@ -48,6 +48,9 @@ pub const KEEP_MAX: usize = 64;
 
 /// `max_restarts` when not given.
 pub const DEFAULT_MAX_RESTARTS: u32 = 5;
+/// The largest `max_restarts`: a supervisor keeps one restart time per allowed restart, so a
+/// config must not be able to make that list grow without bound.
+pub const MAX_RESTARTS_MAX: u32 = 1000;
 /// `window_s` when not given.
 pub const DEFAULT_WINDOW_S: u32 = 60;
 /// `backoff_min_ms` when not given.
@@ -459,7 +462,12 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
             lines.program = line;
         }
         Key::Restart => node.restart = restart(value)?,
-        Key::MaxRestarts => node.max_restarts = number_u32("max_restarts", value)?,
+        Key::MaxRestarts => {
+            node.max_restarts = number_u32("max_restarts", value)?;
+            if node.max_restarts > MAX_RESTARTS_MAX {
+                return Err(format!("max_restarts must be at most {MAX_RESTARTS_MAX}"));
+            }
+        }
         Key::WindowS => {
             node.window_s = number_u32("window_s", value)?;
             if node.window_s == 0 {
@@ -628,7 +636,11 @@ impl Config {
     /// - a node's view keeps ([`Node::view_keeps`]) at most 64 paths, none inside another
     ///   (`Derive` refuses nested keeps), each inside its parent's view (`mizu`'s is the whole
     ///   system view);
-    /// - `bind` at or below, and each `publish` path below, the parent's bind scope.
+    /// - no keep strictly below `/boot` or below a path the config publishes: those are mounts,
+    ///   and `Derive` cannot keep what another server holds (`NOT_FOUND` at start);
+    /// - `bind` at or below, and each `publish` path below, the parent's bind scope;
+    /// - no `publish` path equal to, inside or above another node's (two services would fight
+    ///   over one mount, or one would bind inside the other's).
     pub fn check(&self, root_scope: &str) -> Result<(), ConfigError> {
         for (at, node) in self.nodes.iter().enumerate() {
             let earlier = &self.nodes[..at];
@@ -669,7 +681,7 @@ impl Config {
                     format!("grant {} is only for {ROOT}'s direct children", g.word()),
                 );
             }
-            check_keeps(node, &parent)?;
+            check_keeps(node, &parent, &self.nodes)?;
             let (scope_owner, scope) = match parent {
                 Parent::Root => (ROOT, Some(root_scope)),
                 Parent::Supervisor(p) => (p.name.as_str(), p.bind.as_deref()),
@@ -690,6 +702,7 @@ impl Config {
                     );
                 }
             }
+            check_publish_overlap(node, earlier)?;
         }
         Ok(())
     }
@@ -723,6 +736,7 @@ impl Config {
                     );
                 }
             }
+            check_publish_overlap(node, &self.nodes[..at])?;
         }
         Ok(())
     }
@@ -764,12 +778,61 @@ fn check_program(node: &Node) -> Result<(), ConfigError> {
     }
 }
 
-/// The node's view: at most [`KEEP_MAX`] keeps, none inside another, each in its parent's view.
-fn check_keeps(node: &Node, parent: &Parent<'_>) -> Result<(), ConfigError> {
+/// The node's `publish` paths: none equal to, inside or above another of its own or one of an
+/// `earlier` node's. The error names the node's `publish` line.
+fn check_publish_overlap(node: &Node, earlier: &[Node]) -> Result<(), ConfigError> {
+    let line = node.at(node.key_lines.publish);
+    for (i, (_, path)) in node.publish.iter().enumerate() {
+        let overlaps = |other: &str| inside(path, other) || inside(other, path);
+        if let Some((_, other)) = node.publish[..i].iter().find(|(_, p)| overlaps(p)) {
+            return error(
+                line,
+                format!("publish paths \"{other}\" and \"{path}\" overlap"),
+            );
+        }
+        for n in earlier {
+            if let Some((_, other)) = n.publish.iter().find(|(_, p)| overlaps(p)) {
+                return error(
+                    line,
+                    format!(
+                        "publish path \"{path}\" overlaps \"{other}\", published by {}",
+                        n.name
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The node's view: at most [`KEEP_MAX`] keeps, none inside another, none strictly below
+/// `/boot` or a path one of `all` publishes (mounts: `Derive` cannot keep what another server
+/// holds), each in its parent's view.
+fn check_keeps(node: &Node, parent: &Parent<'_>, all: &[Node]) -> Result<(), ConfigError> {
     let line = node.at(node.key_lines.ns);
     let keeps = node.view_keeps();
     if keeps.len() > KEEP_MAX {
         return error(line, format!("too many ns paths (at most {KEEP_MAX})"));
+    }
+    for k in &keeps {
+        if below(k, BOOT) {
+            return error(
+                line,
+                format!("ns path \"{k}\" lies inside {BOOT}, a mount (keep {BOOT} itself)"),
+            );
+        }
+        let published = all
+            .iter()
+            .flat_map(|n| n.publish.iter().map(move |(_, p)| (n, p)));
+        if let Some((n, p)) = published.into_iter().find(|(_, p)| below(k, p)) {
+            return error(
+                line,
+                format!(
+                    "ns path \"{k}\" lies inside \"{p}\", a mount {} publishes (keep \"{p}\" itself)",
+                    n.name
+                ),
+            );
+        }
     }
     for (i, a) in keeps.iter().enumerate() {
         for b in &keeps[..i] {

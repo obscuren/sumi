@@ -226,6 +226,86 @@ fn every_truncation_is_bounded_and_a_prefix() {
     }
 }
 
+/// [`archive_len`] over `bytes`, as `mizu` reads its ramdisk object (block by block).
+fn len_of(bytes: &[u8], limit: usize) -> Result<usize, InitrdError> {
+    archive_len(
+        |at, block| match bytes.get(at..at + BLOCK) {
+            Some(b) => {
+                block.copy_from_slice(b);
+                true
+            }
+            None => false,
+        },
+        limit,
+    )
+}
+
+#[test]
+fn archive_len_is_the_writers_length() {
+    let (bytes, _) = sample();
+    assert_eq!(len_of(&bytes, usize::MAX), Ok(bytes.len()));
+    // Padding after the end (a ramdisk object rounded up to pages) is not counted.
+    let mut padded = bytes.clone();
+    padded.resize(bytes.len().next_multiple_of(4096) + 4096, 0);
+    assert_eq!(len_of(&padded, usize::MAX), Ok(bytes.len()));
+    let empty = Writer::new().finish();
+    assert_eq!(len_of(&empty, usize::MAX), Ok(2 * BLOCK));
+}
+
+#[test]
+fn archive_len_refuses_what_entries_refuses() {
+    let (bytes, _) = sample();
+    // Cut anywhere before the second zero block: never a length.
+    for cut in (0..bytes.len()).step_by(BLOCK) {
+        assert_eq!(
+            len_of(&bytes[..cut], usize::MAX),
+            Err(InitrdError::Truncated),
+            "cut at {cut}"
+        );
+    }
+    // The limit is never read past.
+    assert_eq!(len_of(&bytes, bytes.len() - 1), Err(InitrdError::Truncated));
+    assert_eq!(len_of(&bytes, bytes.len()), Ok(bytes.len()));
+    let mut bad = bytes.clone();
+    bad[0] ^= 1;
+    assert_eq!(len_of(&bad, usize::MAX), Err(InitrdError::BadChecksum));
+    // A size running past the end.
+    let mut big = bytes.clone();
+    set_size(&mut big, 0, 1 << 30);
+    assert_eq!(len_of(&big, usize::MAX), Err(InitrdError::Truncated));
+    // A lone zero block followed by a header.
+    let mut lone = vec![0u8; BLOCK];
+    lone.extend_from_slice(&bytes);
+    assert_eq!(len_of(&lone, usize::MAX), Err(InitrdError::BadEnd));
+}
+
+#[test]
+fn archive_len_of_random_bytes_is_bounded() {
+    let mut rng = Rng(0x5eed_1e57);
+    for _ in 0..2000 {
+        let len = rng.below(8 * BLOCK);
+        let bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+        let mut reads = 0;
+        let result = archive_len(
+            |at, block| {
+                reads += 1;
+                match bytes.get(at..at + BLOCK) {
+                    Some(b) => {
+                        block.copy_from_slice(b);
+                        true
+                    }
+                    None => false,
+                }
+            },
+            usize::MAX,
+        );
+        assert!(reads <= len / BLOCK + 2, "{reads} reads of {len} bytes");
+        if let Ok(n) = result {
+            assert!(n <= len);
+        }
+    }
+}
+
 #[test]
 fn writer_refuses_bad_paths() {
     let mut w = Writer::new();
