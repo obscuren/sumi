@@ -427,7 +427,7 @@ const AP_PANIC_LATE_MESSAGE: &str = "smp: panic while a starting core waits to r
 /// before any test runs: such a boot ends in the harness's failure exit (`ktest: panic outside
 /// a test`), which is what [`check_ap_panic_boot`] expects.
 fn boot_ap_panic(root: &Path, cmdline: &str) -> Result<qemu::Status, String> {
-    image::build(root, cmdline, true)?;
+    image::build(root, cmdline, true, false)?;
     qemu::run(
         root,
         qemu::Mode::Test,
