@@ -11,7 +11,11 @@ Status: 2026-12-07. Fude is built on brush (decision: Fude spec `2026-12-06-fude
   - brush: `cd third_party/brush && cargo +1.98 test --workspace --no-fail-fast`. Result on 2026-12-07:
     - All libtest targets pass (829 tests) except the pty-driven `brush-interactive-tests`. Those pass 17/17 with `-- --test-threads=1` and flake under parallel load.
     - Integration suite: 203 passed, 0 failed (2 known to fail, 2 skipped).
-    - Compat suite (`brush-compat-tests`): 2029 passed, **726 failed** (817 known to fail, 96 skipped). It compares brush with the host's `bash` as an oracle, and macOS's `/bin/bash` is 3.2.57; brush targets bash 5.x. Not yet re-run against a bash 5 (`BASH_PATH=/path/to/bash5`); that needs the owner's OK to install one.
+    - Compat suite (`brush-compat-tests`) compares brush with a real bash as oracle, so it needs bash 5: macOS's `/bin/bash` is 3.2.57, and against it 726 cases fail. Against Homebrew's bash (owner's OK, 2026-12-07):
+
+          BASH_PATH=/opt/homebrew/bin/bash cargo +1.98 test -p brush-shell --test brush-compat-tests
+
+      With GNU bash 5.3.20(1)-release: 3614 cases, 2757 passed, **1 failed**, 856 known to fail, 54 skipped. The one failure is an *unexpected success*: "empty PATH entry is passed to the command as the working directory" (`brush-shell/tests/cases/compat/path_search.yaml`) is marked as a known failure, but on macOS it passes by accident. It copies `/usr/bin/env` and runs the copy, and macOS kills a copied system binary (SIGKILL, status 137), so both shells exit 1 with no output and match. It's a quirk of the macOS host, not a brush problem, and not patched.
   - Fude: `cd fude && cargo test` (2 tests: the launcher seam, both pass).
 - Running it: `cd fude && cargo run` gives an interactive shell with brush's own line editor; `cargo run -- -c 'CMDS'` runs commands. `FUDE_LOG_LAUNCHES=1` prints every program the launcher starts.
 
