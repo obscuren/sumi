@@ -51,7 +51,12 @@
 //! ([`kill`]), so no user thread can keep a process from being torn down either. A user thread
 //! holding another process's address-space lock, which the reaper may need, runs at
 //! [`KERNEL_PRIORITY`] meanwhile ([`raise_ceiling`], ruling S21), so no user level can keep it
-//! from letting go either. The idle thread runs below every level.
+//! from letting go either. It is raised *before* it asks for the lock, not once it has it
+//! (ruling S23): the lock (`sync::Mutex`) hands itself to the oldest waiter before that waiter
+//! has run again, so a waiter raised only on acquiring could become the holder while still
+//! queued at its user level, behind higher levels on every core, which is the very stall the
+//! ceiling prevents. A raised waiter that is blocked costs nothing. The idle thread runs below
+//! every level.
 //!
 //! The highest ready level always runs. A thread runs until it blocks, yields, exits, a thread
 //! of a higher level becomes ready (the next timer tick switches to it), or it has used its

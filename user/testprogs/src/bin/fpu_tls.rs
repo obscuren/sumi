@@ -1,6 +1,7 @@
 //! Checks that its FPU/SSE registers and FS base are its own, for a kernel test that runs
 //! several at once (spec §8.4). Its bootstrap passes `args`, a channel end holding one message:
-//! a seed (a `u64`, little-endian). It
+//! a seed (a `u64`, little-endian), optionally followed by a nonzero `u64` asking it to *hold*
+//! (below). It
 //! 1. checks that it starts from the default state (x87 control word 0x037F, MXCSR 0x1F80,
 //!    every XMM register zero);
 //! 2. maps a read-only page holding the seed at `0x5000_0000 + seed * 0x1000` and makes that
@@ -10,6 +11,10 @@
 //! 4. runs [`ROUNDS`] rounds. Every 100 it yields; every 2000 it blocks for about a tick (so
 //!    cores go idle and steal it to another core); every round it checks each XMM register,
 //!    MXCSR and an FS-relative read (`fs:[0]` must be the seed), and notes the core it runs on;
+//!    Asked to hold, halfway through it writes `hold` to `args` and goes on with the same
+//!    rounds (checks, yields, naps) until a message arrives on `args` (at most [`HOLD_MAX`]
+//!    rounds), reads it, and finishes. Meanwhile the kernel test moves it between cores, so
+//!    its state is checked across a migration it knows happened (ruling S24);
 //! 5. checks that `set_fs_base` refuses `USER_TOP` and a kernel-half address with `Invalid`,
 //!    leaving the FS base as it was.
 //!
@@ -20,15 +25,17 @@
 //! and exits with 0. Any failed check exits with its number: 1 no `args`, 2 no seed, 3 not the
 //! default state, 4 the page could not be mapped, 5 `set_fs_base` failed, 6 the short wait did
 //! not time out, 7 a register or the FS read changed, 8 a bad FS base was not `Invalid`, 9 the
-//! state changed after that, 10 the report could not be written.
+//! state changed after that, 10 the report could not be written, 11 the `hold` note could not
+//! be written, 12 no message ended the hold within [`HOLD_MAX`] rounds, 13 it could not be
+//! read.
 #![no_std]
 #![no_main]
 
 use core::arch::asm;
 
 use sumi_rt::{
-    Error, MsgInfo, bootstrap, channel_read_blocking, channel_write, cpu_current, deadline_after,
-    set_fs_base, vmo_create, vmo_map, vmo_write, wait_one, yield_now,
+    Error, Handle, MsgInfo, SIG_READABLE, bootstrap, channel_read_blocking, channel_write,
+    cpu_current, deadline_after, set_fs_base, vmo_create, vmo_map, vmo_write, wait_one, yield_now,
 };
 
 /// Rounds of checks.
@@ -43,6 +50,8 @@ const DEFAULT_MXCSR: u32 = 0x1F80;
 const DEFAULT_FCW: u16 = 0x037F;
 /// The short wait every 2000 rounds: about a tick (4 ms).
 const NAP_NS: u64 = 4_000_000;
+/// The most rounds a hold lasts.
+const HOLD_MAX: u32 = 10_000_000;
 
 #[unsafe(no_mangle)]
 fn main() -> i64 {
@@ -50,12 +59,15 @@ fn main() -> i64 {
     let Some(args) = boot.take("args") else {
         return 1;
     };
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; 16];
     let mut info = MsgInfo::default();
-    if channel_read_blocking(args, &mut buf, &mut [], &mut info).is_err() || info.bytes != 8 {
+    if channel_read_blocking(args, &mut buf, &mut [], &mut info).is_err()
+        || (info.bytes != 8 && info.bytes != 16)
+    {
         return 2;
     }
-    let seed = u64::from_le_bytes(buf);
+    let seed = u64::from_le_bytes(buf[..8].try_into().unwrap_or_default());
+    let hold = info.bytes == 16 && buf[8..] != [0; 8];
     if fcw() != DEFAULT_FCW || mxcsr() != DEFAULT_MXCSR || xmm() != [(0, 0); 16] {
         return 3;
     }
@@ -75,16 +87,28 @@ fn main() -> i64 {
     set_mxcsr(control);
     let mut cores = 0u64;
     for i in 0..ROUNDS {
-        if i % 100 == 0 {
-            yield_now();
+        if let Err(code) = round(args, i, seed, control, &mut cores) {
+            return code;
         }
-        if i % 2000 == 1999 && wait_one(args, 0, deadline_after(NAP_NS)) != Err(Error::TimedOut) {
-            return 6;
+        if hold && i == ROUNDS / 2 {
+            if channel_write(args, b"hold", &[]).is_err() {
+                return 11;
+            }
+            let mut j = 0;
+            while j % 100 != 0 || wait_one(args, SIG_READABLE, 0).is_err() {
+                if j == HOLD_MAX {
+                    return 12;
+                }
+                if let Err(code) = round(args, j, seed, control, &mut cores) {
+                    return code;
+                }
+                j += 1;
+            }
+            let mut go = [0u8; 8];
+            if channel_read_blocking(args, &mut go, &mut [], &mut info).is_err() {
+                return 13;
+            }
         }
-        if !state_holds(seed, control) {
-            return 7;
-        }
-        cores |= 1 << cpu_current();
     }
     if set_fs_base(USER_TOP) != Err(Error::Invalid)
         || set_fs_base(0xFFFF_8000_0000_0000) != Err(Error::Invalid)
@@ -98,6 +122,22 @@ fn main() -> i64 {
         return 10;
     }
     0
+}
+
+/// Round `i`: yields every 100 rounds and naps for about a tick every 2000, then checks the
+/// state (`Err(7)` if it changed) and notes the core in `cores`.
+fn round(args: Handle, i: u32, seed: u64, control: u32, cores: &mut u64) -> Result<(), i64> {
+    if i % 100 == 0 {
+        yield_now();
+    }
+    if i % 2000 == 1999 && wait_one(args, 0, deadline_after(NAP_NS)) != Err(Error::TimedOut) {
+        return Err(6);
+    }
+    if !state_holds(seed, control) {
+        return Err(7);
+    }
+    *cores |= 1 << cpu_current();
+    Ok(())
 }
 
 /// Whether every XMM register, MXCSR and the FS-relative read still hold what this process

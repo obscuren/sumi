@@ -112,7 +112,10 @@ pub struct Process {
     /// ([`Process::with_space`], for `process_read_memory`): one page at a time into a kernel
     /// buffer, holding no other lock, and never their own address space's (ruling R21). No
     /// thread ever holds two address-space locks: two processes reading each other while each
-    /// held its own would wait for each other forever.
+    /// held its own would wait for each other forever. Such a reader runs at the kernel's level
+    /// from before it asks for the lock until after it lets go (see [`Process::with_space`] and
+    /// `sched`'s "Priorities"), so the reaper, which takes the lock to release an ended process,
+    /// never waits on a holder that user priorities keep off every core.
     ///
     /// A sleeping lock ([`Mutex`]): a thread that finds it held blocks until it is its turn
     /// (first come, first served) instead of spinning. Its holder runs with interrupts on and
@@ -1633,9 +1636,22 @@ mod tests {
     /// Starts `fpu_tls` in `job` with `seed`; returns the process and the end its report
     /// comes back on.
     fn fpu_tls(job: &Arc<Job>, seed: u64) -> (Arc<Process>, Arc<End>) {
+        fpu_tls_args(job, &seed.to_le_bytes())
+    }
+
+    /// [`fpu_tls`], asked to hold halfway until told to go on (see the program).
+    fn fpu_tls_held(job: &Arc<Job>, seed: u64) -> (Arc<Process>, Arc<End>) {
+        let mut args = [0u8; 16];
+        args[..8].copy_from_slice(&seed.to_le_bytes());
+        args[8..].copy_from_slice(&1u64.to_le_bytes());
+        fpu_tls_args(job, &args)
+    }
+
+    /// Starts `fpu_tls` in `job` with `args` as its one message.
+    fn fpu_tls_args(job: &Arc<Job>, args: &[u8]) -> (Arc<Process>, Arc<End>) {
         let (ours, theirs) = channel::create(job).expect("room for a channel");
-        let mut m = Message::new(job, Identity::ROOT.stamp(1), 8, 0).expect("room");
-        m.bytes_mut().copy_from_slice(&seed.to_le_bytes());
+        let mut m = Message::new(job, Identity::ROOT.stamp(1), args.len(), 0).expect("room");
+        m.bytes_mut().copy_from_slice(args);
         ours.write(m, &mut HandleTable::new(job), &[])
             .expect("the seed");
         let (_, process) = spawn(
@@ -1665,24 +1681,103 @@ mod tests {
         u64::from_le_bytes(report[..].try_into().expect("an 8-byte report"))
     }
 
+    /// Moves `p`'s thread, which runs rounds without blocking for long, onto this core T for
+    /// 10 ms and then off it for 10 ms (see [`fpu_state_is_per_process`]); returns T and the
+    /// core it was first seen running on off T. Leaves it at level 16.
+    fn move_between_cores(p: &Arc<Process>) -> (u32, u32) {
+        let id = p.thread_id();
+        // Every other core runs a kernel-level occupier; raised to 24, above the other
+        // processes, `p` runs on T whenever this thread sleeps (a core running lower steals it
+        // from an occupied core's queue within a tick).
+        let occupied = sched::occupy_other_cores();
+        let t = occupied.core();
+        set_level(p, 24);
+        // (Seen from this thread, which runs on T only while `p` does not.)
+        wait_until("it comes to T", || sched::last_cpu(id) == Some(t));
+        sched::sleep(10_000_000);
+        drop(occupied);
+        // Now this thread holds T at the kernel level, so `p` runs elsewhere: on an idle core, or
+        // stolen by a core running level 16.
+        let start = time::nanos_since_boot();
+        let mut other = None;
+        let mut since = 0;
+        loop {
+            let now = time::nanos_since_boot();
+            assert!(
+                now.saturating_sub(start) < 5_000_000_000,
+                "it never ran off core {t}"
+            );
+            if other.is_none() {
+                other = sched::running_on(id).filter(|&c| c != t);
+                since = now;
+            } else if now.saturating_sub(since) > 10_000_000 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        set_level(p, 16);
+        (t, other.expect("found above"))
+    }
+
     ktest!(fpu_state_is_per_process, {
         // Spec §8.4: six processes, each with its own XMM values, MXCSR rounding bits and FS
         // base, share four cores; each checks its state 20 000 times across yields, preemption,
         // short sleeps and moves between cores. Equal-level busy threads on full cores need not
         // migrate (spec §6.4), so moving is not required of each process, but across all six
         // some thread must have been saved on one core and restored on another (ruling S6).
+        //
+        // So that the test does not hang on chance (ruling S24), the first process holds
+        // halfway, going on with its rounds, while this test moves it: first onto this core T
+        // (every other core held at the kernel level, and it raised to 24 above the others),
+        // then off it (this thread spinning on T at the kernel level, and the cores that run
+        // level 16 stealing it within a tick, spec §6.4). It checks its state every round
+        // throughout, so it must have checked it on T and on another core.
         let job = child_job(JobLimits::UNLIMITED);
         // Distinct seeds whose rounding bits (0x6000) take every value.
         let seeds = [0x0001, 0x2002, 0x4003, 0x6004, 0x2005, 0x4006];
-        let running: Vec<_> = seeds.iter().map(|&seed| fpu_tls(&job, seed)).collect();
+        let running: Vec<_> = seeds
+            .iter()
+            .enumerate()
+            .map(|(i, &seed)| {
+                if i == 0 {
+                    fpu_tls_held(&job, seed)
+                } else {
+                    fpu_tls(&job, seed)
+                }
+            })
+            .collect();
+        let (held, held_end) = &running[0];
+        let note = Waitable::Channel(held_end.clone());
+        let ready = wait::wait_one(&note, SIG_READABLE, wait::deadline_after(30_000_000_000));
+        assert_eq!(
+            ready.map(|s| s & SIG_READABLE),
+            Ok(SIG_READABLE),
+            "the held process never held; it ended as {:?}",
+            held.status()
+        );
+        drop(note);
+        assert_eq!(read_one(held_end), b"hold");
+        let moved = (smp::cores() >= 2).then(|| move_between_cores(held));
+        let mut m = Message::new(&job, Identity::ROOT.stamp(1), 2, 0).expect("room");
+        m.bytes_mut().copy_from_slice(b"go");
+        held_end
+            .write(m, &mut HandleTable::new(&job), &[])
+            .expect("the go-ahead");
         let cores: Vec<u64> = running
             .iter()
             .map(|(process, ours)| fpu_tls_cores(process, ours))
             .collect();
         let counts: Vec<u32> = cores.iter().map(|c| c.count_ones()).collect();
-        kinfo!(tag: "sched", "fpu_state_is_per_process: distinct cores per process {counts:?}");
+        kinfo!(tag: "sched", "fpu_state_is_per_process: distinct cores per process {counts:?}, the held one moved {moved:?}");
+        if let Some((t, _)) = moved {
+            assert!(
+                cores[0] & 1 << t != 0 && cores[0] & !(1 << t) != 0,
+                "the held process did not check its state both on core {t} and off it: {:#x}",
+                cores[0]
+            );
+        }
         assert!(
-            counts.iter().any(|&n| n >= 2),
+            counts.iter().any(|&n| n >= 2) || smp::cores() < 2,
             "no fpu_tls process ran on two cores: {cores:#x?}"
         );
         drop(running);
