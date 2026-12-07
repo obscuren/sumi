@@ -104,10 +104,12 @@
 //! a change made under a handle table's lock (a channel write or read) returns a [`Notify`]
 //! that its caller fires once it has released every lock, and every other caller in thread
 //! context ([`ObserverList::notify_unlocked`]) asserts that interrupts are on. A late notify is
-//! safe: "link, then check" holds whenever it runs.
+//! safe: "link, then check" holds whenever it runs. Only a signal that can be withdrawn between
+//! the change and its notify (a timer set again meanwhile) needs more: its notify checks,
+//! under the list's lock, that the signal still stands before it posts (the `_if` forms).
 //!
 //! In interrupt context (the timer tick firing a timer, `timer::fire`) the notify goes through
-//! [`ObserverList::notify_from_interrupt`], which asserts interrupts are *off*: an interrupt
+//! [`ObserverList::notify_from_interrupt_if`], which asserts interrupts are *off*: an interrupt
 //! handler holds no spinning lock of the code it interrupted (every lock an interrupt path
 //! takes is an `IrqSpinLock`, which keeps interrupts off while held), and calls it after
 //! releasing its own. What it may drop last there (a port, an observation freed with its
@@ -860,11 +862,17 @@ impl ObserverList {
     /// interrupts are on), so the last reference to a port it upgraded is never dropped under
     /// one (see "Dropping what a post upgraded").
     pub fn notify_unlocked(&self, asserted: u32) {
+        self.notify_unlocked_if(asserted, || true);
+    }
+
+    /// [`notify_unlocked`](ObserverList::notify_unlocked) that posts only while `still` holds,
+    /// checked under the list's lock (see [`notify`](ObserverList::notify)).
+    pub fn notify_unlocked_if(&self, asserted: u32, still: impl Fn() -> bool) {
         assert!(
             interrupts::are_enabled(),
             "wait: notify under a spinning lock"
         );
-        self.notify(asserted);
+        self.notify(asserted, still);
     }
 
     /// [`notify`](ObserverList::notify) from an interrupt handler or the timer tick (asserted:
@@ -873,12 +881,15 @@ impl ObserverList {
     /// interrupt path takes is an `IrqSpinLock`. What it drops last (a port it upgraded, an
     /// observation it freed) is safe to tear down in interrupt context (see "Dropping what a
     /// post upgraded").
-    pub fn notify_from_interrupt(&self, asserted: u32) {
+    ///
+    /// It posts only while `still` holds, checked under the list's lock (see
+    /// [`notify`](ObserverList::notify)).
+    pub fn notify_from_interrupt_if(&self, asserted: u32, still: impl Fn() -> bool) {
         assert!(
             !interrupts::are_enabled(),
             "wait: an interrupt-context notify with interrupts on"
         );
-        self.notify(asserted);
+        self.notify(asserted, still);
     }
 
     /// Posts every armed observation that asks for any of `asserted` (the signals the object
@@ -886,9 +897,17 @@ impl ObserverList {
     /// port is gone. Called wherever the object's `wake_all` is, after its own lock is
     /// released and never under another spinning lock: in thread context through
     /// [`notify_unlocked`](ObserverList::notify_unlocked) or a [`Notify`], in interrupt
-    /// context through [`notify_from_interrupt`](ObserverList::notify_from_interrupt). It never
+    /// context through
+    /// [`notify_from_interrupt_if`](ObserverList::notify_from_interrupt_if). It never
     /// allocates, blocks or fails, and takes only spinning locks.
-    fn notify(&self, asserted: u32) {
+    ///
+    /// `still` is checked under the list's lock, each time it is taken, before anything is
+    /// posted: once it fails, nothing more is. It says whether `asserted` is still what the
+    /// object asserts, for an object whose signal can be withdrawn between the change and its
+    /// notify (a timer re-armed meanwhile, see `timer`'s "Firing from the tick"). An observation
+    /// linked after the withdrawal is linked under this lock after the withdrawal, so a notify
+    /// that finds it there finds `still` failing too.
+    fn notify(&self, asserted: u32, still: impl Fn() -> bool) {
         if asserted == 0 {
             return;
         }
@@ -901,7 +920,12 @@ impl ObserverList {
             let full = {
                 let mut list = self.lock();
                 let mut n = 0;
-                let mut at = list.head.0;
+                // Under the list's lock: a withdrawn signal posts nothing (see `still`).
+                let mut at = if still() {
+                    list.head.0
+                } else {
+                    ptr::null_mut()
+                };
                 while !at.is_null() {
                     // SAFETY: an observation on the list is live while the list's lock is
                     // held; its links are ours under it.

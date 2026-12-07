@@ -209,7 +209,7 @@
 //! (or a process, channel end, memory object, port or timer) is dropped under any of them: a
 //! notify that may drop the last reference to a port runs with none held (`object::wait`'s
 //! `Notify` and `ObserverList::notify_unlocked`, which asserts interrupts are on; from the
-//! tick, `ObserverList::notify_from_interrupt`).
+//! tick, `ObserverList::notify_from_interrupt_if`).
 
 mod runqueue;
 mod thread;

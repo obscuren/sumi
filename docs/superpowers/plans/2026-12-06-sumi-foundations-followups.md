@@ -88,6 +88,12 @@ Closed by phase 5 (branch `phase5`); kept here as a record. Commits are on that 
 - **`Bootstrap::take` with duplicate names** (`sumi-rt`) only ever finds the first entry with a name, so a second handle passed under the same name can never be taken (it is closed with the rest at exit). Decide whether spawn refuses duplicate names.
 - **Job "suspend" (spec §3.5) is not built.**
 
+**Found in phase 6 Task 2** (timers; review fix round 1):
+- **Interrupt-context latency of a post is bounded only by job charge.** A timer's fire (and, from Task 5, an interrupt object's post) runs `notify` in interrupt context. Two costs there grow with what a user can pile up:
+  - if the port it upgraded loses its last other reference meanwhile, `Port::drop` runs in the tick and frees every queued user packet with interrupts off;
+  - `notify` restarts its walk from the head after each batch of 16 posts, O(n²/16) for an object with many observations.
+  Sound (pre-flight F4), but a program can stretch one core's interrupts-off time. Fix sketch, not built: when interrupts are off, `Port::drop` appends its user list to a global `IrqSpinLock<LinkedList<UserPacket>>` that the reaper drains (an O(1) splice); `notify` keeps its place across batches, or splits armed and posted observations into two lists.
+
 ## Phase 7: consoles
 
 **The framebuffer's surface contract is not validated.** Check `width <= stride`, the shift ranges, and `2*margin` overflow. A quirky framebuffer would panic at boot.

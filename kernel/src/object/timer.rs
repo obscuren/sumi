@@ -30,6 +30,17 @@
 //! nothing: a re-arm that races a fire on another core never leaves the signal asserted for
 //! the old deadline.
 //!
+//! The same race has a second window: after the fire's check (its lock released) and before
+//! its notify has posted. A `set` there, then a new `wait_async`, would get a packet for the
+//! replaced deadline, reporting a signal the timer no longer asserts (spec §5.3: `data[1]` is
+//! what the object asserted *when posted*). So the notify checks the generation again, under
+//! the observer list's lock, before it posts anything (`notify_from_interrupt_if`, with the
+//! generation mirrored in [`Timer::current`]): an observation linked after the re-arm is
+//! linked under that lock after `set` stored the new generation, so a notify that finds it
+//! there finds the generation changed and posts nothing. A `cancel` there is the same. The
+//! wake is left alone: a woken waiter checks the signal again. `set`'s own "past deadline"
+//! post checks its generation the same way.
+//!
 //! The fire runs in interrupt context (the tick), so it follows the global rule for posting:
 //! it never allocates, blocks or fails, and takes only `IrqSpinLock`s that fit the lock order.
 //! Why that is sound there:
@@ -38,8 +49,9 @@
 //!   core; the tick itself has released its queue's lock. So the timer's lock, the waiter
 //!   list, the observer list, a port's queue, threads' and run queues' locks are taken in their
 //!   order from nothing held, as a system call would. The notify goes through
-//!   `ObserverList::notify_from_interrupt`, the interrupt-context twin of `notify_unlocked`
-//!   (which asserts interrupts *on*, for thread context, and so cannot serve here).
+//!   `ObserverList::notify_from_interrupt_if`, the interrupt-context twin of
+//!   `notify_unlocked_if` (which asserts interrupts *on*, for thread context, and so cannot
+//!   serve here).
 //! - **What a fire may drop last is safe to drop in interrupt context** (pre-flight F4): the
 //!   upgraded `Arc<Timer>` (another core may close the last handle meanwhile), a port the
 //!   notify upgraded, and observations freed because their port is gone. Their teardowns take
@@ -60,6 +72,7 @@
 use alloc::sync::{Arc, Weak};
 use core::cell::UnsafeCell;
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_abi::{Error, SIG_SIGNALED};
 
@@ -76,6 +89,10 @@ pub const TIMER_BYTES: u64 =
 /// A deadline turned into `SIG_SIGNALED` (see the module docs).
 pub struct Timer {
     state: IrqSpinLock<State>,
+    /// `state`'s generation, mirrored for a notify to check under its observer list's lock
+    /// (see "Firing from the tick"): stored under `state`'s lock whenever the generation
+    /// changes.
+    current: AtomicU64,
     /// Its place in a core's timer queue. Its deadline and generation are written only while
     /// it is in no queue, under `state`'s lock; its links under the lock of the queue it is in
     /// (see `sched::timer`'s "Timer-object nodes").
@@ -119,6 +136,7 @@ impl Timer {
                 generation: 0,
                 fired: false,
             }),
+            current: AtomicU64::new(0),
             node: UnsafeCell::new(TimerNode::for_timer(me.clone())),
             waiters: WaiterList::new(),
             observers: ObserverList::new(),
@@ -133,9 +151,11 @@ impl Timer {
     pub fn set(&self, deadline: u64) {
         let now = time::nanos_since_boot();
         let node = self.node.get();
-        let fired = {
+        let (fired, generation) = {
             let mut s = self.state.lock();
             s.generation += 1;
+            // Release: pairs with the Acquire load of a notify (see `current`).
+            self.current.store(s.generation, Ordering::Release);
             // SAFETY: under the timer's lock, which serialises every arm and disarm; no queue,
             // thread or run-queue lock is held.
             unsafe { queue::disarm(node) };
@@ -145,11 +165,13 @@ impl Timer {
                 // goes. Interrupts are off: the timer's lock is held.
                 unsafe { queue::arm(node, deadline, s.generation) };
             }
-            s.fired
+            (s.fired, s.generation)
         };
         if fired {
             self.waiters.wake_all();
-            self.observers.notify_unlocked(SIG_SIGNALED);
+            // Unless set again (or cancelled) meanwhile.
+            self.observers
+                .notify_unlocked_if(SIG_SIGNALED, || self.current(generation));
         }
     }
 
@@ -157,9 +179,20 @@ impl Timer {
     pub fn cancel(&self) {
         let mut s = self.state.lock();
         s.generation += 1;
+        // Release: as in `set`.
+        self.current.store(s.generation, Ordering::Release);
         s.fired = false;
         // SAFETY: as in `set`.
         unsafe { queue::disarm(self.node.get()) };
+    }
+
+    /// Whether `generation` is still the timer's: no `set` or `cancel` since the one that made
+    /// it. For a notify's check under its observer list's lock.
+    fn current(&self, generation: u64) -> bool {
+        // Acquire: pairs with the Release store in `set` and `cancel`. An observation found
+        // on the list was linked (under that lock) after any `set` its maker made before it,
+        // so that `set`'s store is seen here.
+        self.current.load(Ordering::Acquire) == generation
     }
 
     /// `SIG_SIGNALED` while fired.
@@ -218,9 +251,15 @@ pub fn fire(timer: &Weak<Timer>, generation: u64) {
     };
     #[cfg(feature = "ktest")]
     tests::count(fired);
+    #[cfg(feature = "ktest")]
+    tests::hold_after_check(fired);
     if fired {
         timer.waiters.wake_all();
-        timer.observers.notify_from_interrupt(SIG_SIGNALED);
+        // Unless set again (or cancelled) since the check above: checked again under the
+        // observer list's lock (see "Firing from the tick").
+        timer
+            .observers
+            .notify_from_interrupt_if(SIG_SIGNALED, || timer.current(generation));
     }
     // Possibly the last reference (its last handle closed meanwhile): safe here (see "Firing
     // from the tick").
@@ -231,17 +270,18 @@ pub fn fire(timer: &Weak<Timer>, generation: u64) {
 mod tests {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
-    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-    use sumi_abi::{Error, JobLimits, SIG_EXITED, SIG_SIGNALED, TIMER_RIGHTS};
+    use sumi_abi::{Error, JobLimits, PACKET_SIGNAL, SIG_EXITED, SIG_SIGNALED, TIMER_RIGHTS};
     use x86_64::instructions::interrupts;
 
     use super::*;
     use crate::arch::x86_64::{percpu, smp};
     use crate::klog::kinfo;
     use crate::ktest::ktest;
+    use crate::object::port::Port;
     use crate::object::wait::tests::{job, process};
-    use crate::object::wait::{self, Waitable, deadline_after};
+    use crate::object::wait::{self, Waitable, deadline_after, observe};
     use crate::object::{DEBUG_LOG_RIGHTS, Object};
     use crate::sched::timer::Fired;
     use crate::sched::{self, ExitStatus, ThreadId};
@@ -265,6 +305,25 @@ mod tests {
             while time::nanos_since_boot() - start < ns {
                 core::hint::spin_loop();
             }
+        }
+    }
+
+    /// Makes the next fire that asserts the signal pause, between its check and its wake and
+    /// notify, until [`RELEASE`] is set (at most 5 s), with [`IN_WINDOW`] set meanwhile.
+    static HOLD: AtomicBool = AtomicBool::new(false);
+    static IN_WINDOW: AtomicBool = AtomicBool::new(false);
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn hold_after_check(fired: bool) {
+        if fired && HOLD.swap(false, Ordering::SeqCst) {
+            IN_WINDOW.store(true, Ordering::SeqCst);
+            let start = time::nanos_since_boot();
+            while !RELEASE.swap(false, Ordering::SeqCst)
+                && time::nanos_since_boot() - start < 5 * SECOND
+            {
+                core::hint::spin_loop();
+            }
+            IN_WINDOW.store(false, Ordering::SeqCst);
         }
     }
 
@@ -385,13 +444,78 @@ mod tests {
         assert_eq!(job.usage(), JobLimits::default());
     });
 
+    /// The fire [`deliver_held`] delivers.
+    static HELD_FIRE: IrqSpinLock<Option<Fired>> = IrqSpinLock::new(None);
+
+    /// Delivers the fire in [`HELD_FIRE`] as the tick does.
+    fn deliver_held() {
+        let fired = HELD_FIRE.lock().take().expect("a fire");
+        deliver(fired);
+        sched::exit(0)
+    }
+
+    ktest!(stale_fire_posts_nothing, {
+        // A fire checks its generation under the timer's lock and notifies after releasing it.
+        // A re-arm in between, followed by a new observation, must not get the old fire's
+        // packet: the notify checks the generation again under the observer list's lock.
+        let job = job();
+        let p = process(&job);
+        let port = Port::new(&job).expect("room for a port");
+        let timer = Timer::new(&job).expect("room for a timer");
+        let h = p
+            .handles
+            .lock()
+            .insert(Object::Timer(timer.clone()), TIMER_RIGHTS)
+            .expect("room for a handle");
+        let object = Object::Timer(timer.clone());
+        timer.set(time::nanos_since_boot() + SECOND);
+        *HELD_FIRE.lock() = Some(take_as_tick(&timer).expect("armed: queued"));
+        RELEASE.store(false, Ordering::SeqCst);
+        HOLD.store(true, Ordering::SeqCst);
+        // On another core: it spins with interrupts off in the window, as a tick would.
+        let here = interrupts::without_interrupts(percpu::index);
+        let there = (here + 1) % smp::cores();
+        let id = sched::spawn_kernel_on(there, deliver_held, "timer-fire").expect("a thread");
+        let start = time::nanos_since_boot();
+        while !IN_WINDOW.load(Ordering::SeqCst) {
+            assert!(
+                time::nanos_since_boot() - start < 5 * SECOND,
+                "the fire never reached its window"
+            );
+            sched::sleep(1_000_000);
+        }
+        // In the window: the signal is asserted, then re-armed away, and observed afresh.
+        timer.set(time::nanos_since_boot() + SECOND);
+        assert_eq!(timer.signals(), 0);
+        observe(&object, &p, h, SIG_SIGNALED, &port, 7, &job).expect("room");
+        RELEASE.store(true, Ordering::SeqCst);
+        assert_eq!(sched::join_within(id, 10 * SECOND), ExitStatus::Exited(0));
+        assert!(!IN_WINDOW.load(Ordering::SeqCst));
+        assert_eq!(port.len(), 0, "a stale fire posted a packet");
+        assert_eq!(timer.signals(), 0);
+        // The observation is still armed, and the re-armed deadline posts it.
+        let current = take_as_tick(&timer).expect("armed: queued");
+        deliver(current);
+        let got = port.wait(Some(0)).expect("the current fire posts");
+        assert_eq!((got.key, got.kind), (7, PACKET_SIGNAL));
+        assert_eq!(
+            got.data[1] & u64::from(SIG_SIGNALED),
+            u64::from(SIG_SIGNALED)
+        );
+        drop(object);
+        p.close_handle(h).expect("the handle is open");
+        drop((timer, port, p));
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
     /// The timer the threads of [`rearm_across_cores`] re-arm.
     static STORM: IrqSpinLock<Option<Arc<Timer>>> = IrqSpinLock::new(None);
     /// How many times each storm thread sets or cancels it.
     const STORM_ROUNDS: u64 = 3000;
 
-    /// Sets [`STORM`] to deadlines from just past to 2 ms ahead, or cancels it, over and over,
-    /// pausing now and then so that ticks (and their fires) fall in between.
+    /// Sets [`STORM`] to a deadline of now (asserted at once), now + 0.5 ms or now + 1 ms, or
+    /// cancels it, over and over, pausing now and then so that ticks (and their fires) fall in
+    /// between.
     fn storm() {
         let timer = STORM.lock().clone().expect("a timer");
         // Each thread starts the pattern at its own step.
