@@ -4,6 +4,8 @@ pub mod authority;
 pub mod channel;
 pub mod futex;
 pub mod handle;
+pub mod ioport;
+pub mod irq;
 pub mod job;
 pub mod memory;
 pub mod port;
@@ -29,6 +31,11 @@ pub enum Object {
     Port(Arc<port::Port>),
     /// A timer; it asserts `SIG_SIGNALED` once its deadline has passed.
     Timer(Arc<timer::Timer>),
+    /// An interrupt; it asserts `SIG_SIGNALED` from an interrupt's arrival to its
+    /// acknowledgement.
+    Irq(Arc<irq::Irq>),
+    /// A range of I/O ports.
+    IoPorts(Arc<ioport::IoPorts>),
     /// A memory object.
     Memory(Arc<memory::MemoryObject>),
     /// A quota: `WRITE` lets the holder create memory objects charged to the job that made it.
@@ -41,6 +48,8 @@ pub enum Object {
     Thread(Arc<Thread>),
     /// The identity authority; `SPAWN_AS` lets the holder spawn as any identity.
     IdentityAuthority(&'static authority::IdentityAuthority),
+    /// The hardware authority; `HARDWARE` lets the holder create hardware objects.
+    HardwareAuthority(&'static authority::HardwareAuthority),
     /// The debug authority (only with SIP off); `INSPECT` lets the holder open any process
     /// with `INSPECT`.
     DebugAuthority(&'static authority::DebugAuthority),

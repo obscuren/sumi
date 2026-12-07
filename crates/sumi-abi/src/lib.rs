@@ -412,6 +412,63 @@ pub const SYS_TIMER_SET: u64 = 43;
 ///
 /// Errors: for `timer` `BadHandle`, `WrongType` or `AccessDenied`.
 pub const SYS_TIMER_CANCEL: u64 = 44;
+/// `irq_create(hw, kind, number, out_msi: *mut MsiInfo)`: creates an interrupt object and
+/// returns its handle, with [`IRQ_RIGHTS`] (no `DUPLICATE`: an interrupt has one holder). `hw`
+/// is the hardware authority, with [`rights::HARDWARE`].
+/// - `kind` [`IRQ_ISA`]: ISA line `number` (0–15), routed as the firmware's ACPI tables say.
+///   Lines the kernel owns are refused with `AccessDenied`: 0 (the timer), 2 (the cascade), 4
+///   (COM1, the kernel's serial port). `out_msi` must be 0.
+/// - `kind` [`IRQ_MSI`]: a message-signalled interrupt; `number` must be 0. The kernel writes
+///   to `out_msi` the [`MsiInfo`] a device must use to raise it. If that write faults, the
+///   object is destroyed and the call returns `Fault`.
+///
+/// When the interrupt arrives, the object counts it and asserts [`SIG_SIGNALED`]; interrupts
+/// that arrive while it is asserted are counted, not queued. A level-triggered line is also
+/// masked until the next [`SYS_IRQ_ACK`]. Every device interrupt is delivered to core 0.
+/// Closing the handle masks the line (or frees the vector).
+///
+/// A driver's loop: a packet (from [`SYS_WAIT_ASYNC`] on [`SIG_SIGNALED`]) → [`SYS_IRQ_ACK`]
+/// → service the device until it has nothing pending → [`SYS_WAIT_ASYNC`] again. Acknowledging
+/// *before* servicing means an interrupt that arrives while the driver works asserts the signal
+/// again, and the re-armed observation posts at once: nothing is lost.
+///
+/// Errors: for `hw` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` for an unknown
+/// `kind`, a line above 15, an MSI `number` other than 0, or an ISA `out_msi` other than 0;
+/// `AccessDenied` for a line the kernel owns; `Busy` while another live object holds the
+/// line; `NoMemory` if no interrupt vector is free or the caller's job or handle table has no
+/// room; `Fault` as above.
+pub const SYS_IRQ_CREATE: u64 = 45;
+/// `irq_ack(irq)`: clears [`SIG_SIGNALED`] on the interrupt object `irq`, which needs
+/// [`rights::WRITE`], unmasks a level-triggered line, and returns how many interrupts arrived
+/// since the last acknowledgement (0 if none). Call it before servicing the device (see
+/// [`SYS_IRQ_CREATE`]).
+///
+/// Errors: for `irq` `BadHandle`, `WrongType` or `AccessDenied`.
+pub const SYS_IRQ_ACK: u64 = 46;
+/// `ioport_create(hw, base, count)`: creates an object for the I/O ports `base .. base + count`
+/// and returns its handle, with [`IOPORT_RIGHTS`]. `hw` is the hardware authority, with
+/// [`rights::HARDWARE`]. At most one live object holds a port.
+///
+/// Errors: for `hw` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if `count` is 0 or
+/// `base + count` passes 0x10000; `AccessDenied` if the range overlaps a port the kernel
+/// owns (0x20–0x21 and 0xA0–0xA1, the interrupt controllers; 0x40–0x43, the timer; 0xF4–0xF7,
+/// QEMU's exit device; 0x3F8–0x3FF, COM1; 0xCF8–0xCFF, PCI configuration); `Busy` if it
+/// overlaps a live object's range; `NoMemory` if the caller's job or handle table has no room.
+pub const SYS_IOPORT_CREATE: u64 = 47;
+/// `ioport_read(io, port, width)`: reads `width` bytes (1, 2 or 4) from I/O port `port`
+/// through the I/O port object `io`, which needs [`rights::READ`], and returns the value.
+/// `port .. port + width` must lie inside the object's range.
+///
+/// Errors: for `io` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` for another width
+/// or a port outside the range.
+pub const SYS_IOPORT_READ: u64 = 48;
+/// `ioport_write(io, port, width, value)`: writes the low `width` bytes (1, 2 or 4) of `value`
+/// to I/O port `port` through the I/O port object `io`, which needs [`rights::WRITE`]. Returns
+/// 0. `port .. port + width` must lie inside the object's range.
+///
+/// Errors: for `io` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` for another width,
+/// a port outside the range, or a value that does not fit `width` bytes.
+pub const SYS_IOPORT_WRITE: u64 = 49;
 /// `quota_create(max_pages)`: creates a quota bound to the caller's own job: the right to
 /// charge up to `max_pages` pages of memory objects to that job ([`SYS_VMO_CREATE_CHARGED`]).
 /// Returns its handle, with [`QUOTA_RIGHTS`]. A client hands it to a service (keeping, if it
@@ -493,6 +550,19 @@ pub const PORT_RIGHTS: u32 =
 pub const TIMER_RIGHTS: u32 = rights::WAIT | rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
 /// The rights of a quota handle `quota_create` returns.
 pub const QUOTA_RIGHTS: u32 = rights::READ | rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of an interrupt handle `irq_create` returns: no `DUPLICATE`, so an interrupt has
+/// one holder.
+pub const IRQ_RIGHTS: u32 = rights::WAIT | rights::WRITE | rights::TRANSFER;
+/// The rights of an I/O port handle `ioport_create` returns.
+pub const IOPORT_RIGHTS: u32 = rights::READ | rights::WRITE | rights::TRANSFER;
+/// The rights of the hardware authority's handle, which init is given and passes to the device
+/// manager.
+pub const HARDWARE_AUTHORITY_RIGHTS: u32 = rights::HARDWARE | rights::DUPLICATE | rights::TRANSFER;
+
+/// `irq_create` kind: an ISA interrupt line.
+pub const IRQ_ISA: u64 = 0;
+/// `irq_create` kind: a message-signalled interrupt.
+pub const IRQ_MSI: u64 = 1;
 
 /// The lowest thread priority.
 pub const PRIORITY_MIN: u64 = 0;
@@ -515,8 +585,9 @@ pub const SIG_PEER_CLOSED: u32 = 4;
 /// Signal: a process or a thread has ended (and what it held has been released). Stays
 /// asserted.
 pub const SIG_EXITED: u32 = 8;
-/// Signal: a timer's deadline has passed ([`SYS_TIMER_SET`]). Stays asserted until the timer
-/// is set again or cancelled.
+/// Signal: a timer's deadline has passed ([`SYS_TIMER_SET`]), and stays asserted until the
+/// timer is set again or cancelled; or an interrupt arrived ([`SYS_IRQ_CREATE`]), and stays
+/// asserted until it is acknowledged ([`SYS_IRQ_ACK`]).
 pub const SIG_SIGNALED: u32 = 16;
 
 /// [`Packet::kind`] of a packet an observation posted ([`SYS_WAIT_ASYNC`]).
@@ -537,8 +608,10 @@ pub mod rights {
     pub const MANAGE: u32 = 1 << 8;
     pub const SPAWN: u32 = 1 << 9;
     pub const SPAWN_AS: u32 = 1 << 10;
+    /// On the hardware authority: allows creating hardware objects.
+    pub const HARDWARE: u32 = 1 << 11;
     /// Every defined right.
-    pub const ALL: u32 = (1 << 11) - 1;
+    pub const ALL: u32 = (1 << 12) - 1;
 }
 
 /// A reference to a kernel object in the calling process's handle table.
@@ -898,6 +971,49 @@ impl Packet {
     }
 }
 
+/// What `irq_create` writes for a message-signalled interrupt: the message a device must
+/// write to raise it. 16 bytes, with no padding but the reserved word, which the kernel writes
+/// as zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct MsiInfo {
+    /// The message address: `0xFEE0_0000 | (APIC id of core 0) << 12` (fixed delivery,
+    /// physical destination).
+    pub address: u64,
+    /// The message data: the interrupt's vector (edge, fixed).
+    pub data: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+impl MsiInfo {
+    /// The bytes of this value as user space sees it, the reserved word written as zero.
+    pub fn to_bytes(&self) -> [u8; size_of::<MsiInfo>()] {
+        let mut out = [0u8; size_of::<MsiInfo>()];
+        let address = core::mem::offset_of!(MsiInfo, address);
+        out[address..address + 8].copy_from_slice(&self.address.to_ne_bytes());
+        let data = core::mem::offset_of!(MsiInfo, data);
+        out[data..data + 4].copy_from_slice(&self.data.to_ne_bytes());
+        out
+    }
+
+    /// The value whose image (as [`to_bytes`](MsiInfo::to_bytes) writes it) is `bytes`; every
+    /// field is read, the reserved word included.
+    pub fn from_bytes(bytes: &[u8; size_of::<MsiInfo>()]) -> MsiInfo {
+        let mut address = [0u8; 8];
+        address.copy_from_slice(&bytes[0..8]);
+        let mut data = [0u8; 4];
+        data.copy_from_slice(&bytes[8..12]);
+        let mut reserved = [0u8; 4];
+        reserved.copy_from_slice(&bytes[12..16]);
+        MsiInfo {
+            address: u64::from_ne_bytes(address),
+            data: u32::from_ne_bytes(data),
+            reserved: u32::from_ne_bytes(reserved),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i64)]
 pub enum Error {
@@ -923,6 +1039,8 @@ pub enum Error {
     WrongType = -10,
     /// The futex word does not hold the expected value (`futex_wait`).
     ValueChanged = -11,
+    /// A live object already holds the resource (an interrupt line, an I/O port).
+    Busy = -12,
 }
 
 impl Error {
@@ -940,6 +1058,7 @@ impl Error {
             -9 => Error::TimedOut,
             -10 => Error::WrongType,
             -11 => Error::ValueChanged,
+            -12 => Error::Busy,
             _ => return None,
         })
     }
@@ -963,13 +1082,14 @@ mod tests {
             (Error::TimedOut, -9),
             (Error::WrongType, -10),
             (Error::ValueChanged, -11),
+            (Error::Busy, -12),
         ];
         for (error, code) in all {
             assert_eq!(error as i64, code);
             assert_eq!(Error::from_code(code), Some(error));
         }
         assert_eq!(Error::from_code(0), None);
-        assert_eq!(Error::from_code(-12), None);
+        assert_eq!(Error::from_code(-13), None);
     }
 
     #[test]
@@ -977,11 +1097,12 @@ mod tests {
         use rights::*;
         let all = [
             READ, WRITE, MAP, EXECUTE, DUPLICATE, TRANSFER, WAIT, INSPECT, MANAGE, SPAWN, SPAWN_AS,
+            HARDWARE,
         ];
         for (i, right) in all.into_iter().enumerate() {
             assert_eq!(right, 1 << i);
         }
-        assert_eq!(ALL, (1 << 11) - 1);
+        assert_eq!(ALL, (1 << 12) - 1);
     }
 
     #[test]
@@ -1063,6 +1184,26 @@ mod tests {
         );
         assert_eq!(
             (
+                SYS_IRQ_CREATE,
+                SYS_IRQ_ACK,
+                SYS_IOPORT_CREATE,
+                SYS_IOPORT_READ,
+                SYS_IOPORT_WRITE
+            ),
+            (45, 46, 47, 48, 49)
+        );
+        assert_eq!((IRQ_ISA, IRQ_MSI), (0, 1));
+        assert_eq!(IRQ_RIGHTS, rights::WAIT | rights::WRITE | rights::TRANSFER);
+        assert_eq!(
+            IOPORT_RIGHTS,
+            rights::READ | rights::WRITE | rights::TRANSFER
+        );
+        assert_eq!(
+            HARDWARE_AUTHORITY_RIGHTS,
+            rights::HARDWARE | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(
+            (
                 SYS_QUOTA_CREATE,
                 SYS_QUOTA_USED,
                 SYS_VMO_CREATE_CHARGED,
@@ -1126,6 +1267,38 @@ mod tests {
             ),
             (0, 8, 12, 16)
         );
+    }
+
+    #[test]
+    fn msi_info_layout_is_stable() {
+        use core::mem::{align_of, offset_of, size_of};
+        // 16 bytes, no padding but the reserved word (ruling R12).
+        assert_eq!((size_of::<MsiInfo>(), align_of::<MsiInfo>()), (16, 8));
+        assert_eq!(
+            (
+                offset_of!(MsiInfo, address),
+                offset_of!(MsiInfo, data),
+                offset_of!(MsiInfo, reserved)
+            ),
+            (0, 8, 12)
+        );
+        let info = MsiInfo {
+            address: 0xFEE0_1000,
+            data: 0x51,
+            reserved: 0xdead_beef,
+        };
+        let bytes = info.to_bytes();
+        assert_eq!(bytes[12..], [0; 4], "the reserved word is written as zero");
+        // SAFETY: `bytes` is a fully initialised image of an `MsiInfo`, which is plain data.
+        let back: MsiInfo = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        assert_eq!(
+            back,
+            MsiInfo {
+                reserved: 0,
+                ..info
+            }
+        );
+        assert_eq!(MsiInfo::from_bytes(&bytes), back);
     }
 
     #[test]

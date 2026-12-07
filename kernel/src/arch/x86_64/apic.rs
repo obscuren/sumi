@@ -53,6 +53,9 @@ const ICR_NMI: u32 = 0b100 << 8;
 const ICR_PENDING: u32 = 1 << 12;
 /// ICR: level assert (required for every delivery mode but INIT de-assert).
 const ICR_ASSERT: u32 = 1 << 14;
+/// ICR destination shorthand: the sender itself.
+#[cfg(feature = "ktest")]
+const ICR_SELF: u32 = 0b01 << 18;
 /// ICR destination shorthand: every core but the sender.
 const ICR_ALL_BUT_SELF: u32 = 0b11 << 18;
 /// How many times [`send`] polls for the previous IPI to be accepted before sending anyway.
@@ -224,6 +227,13 @@ pub fn send_ipi(apic_id: u32, vector: u8) {
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests (and later by shootdowns)
 pub fn send_ipi_all_but_self(vector: u8) {
     send(0, ICR_ASSERT | ICR_ALL_BUT_SELF | u32::from(vector));
+}
+
+/// Sends interrupt `vector` (fixed delivery) to the running core (ktest builds: the interrupt
+/// objects' tests raise device vectors with it).
+#[cfg(feature = "ktest")]
+pub fn send_self_ipi(vector: u8) {
+    send(0, ICR_ASSERT | ICR_SELF | u32::from(vector));
 }
 
 /// Sends a non-maskable interrupt to the core with local APIC id `apic_id`: it arrives even

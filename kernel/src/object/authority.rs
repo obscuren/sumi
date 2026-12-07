@@ -1,5 +1,8 @@
-//! The kernel's two authorities: objects whose handles allow what no user id does.
+//! The kernel's authorities: objects whose handles allow what no user id does.
 //!
+//! - The **hardware authority** ([`HardwareAuthority`]): one, made at boot ([`init`]) and given
+//!   to init, which passes it to the device manager alone. With `HARDWARE`, its holder creates
+//!   hardware objects: interrupts and I/O ports (spec §6.1).
 //! - The **identity authority** ([`IdentityAuthority`]): one, made at boot ([`init`]) and given
 //!   to init. With `SPAWN_AS`, its holder spawns processes acting as any identity.
 //! - The **debug authority** ([`DebugAuthority`]): turns any pid into a process handle with
@@ -8,7 +11,7 @@
 //!   and nothing else can make one (its constructor is private to this module). So with SIP on
 //!   no handle to it can exist, and only a spawner can read a process's memory.
 //!
-//! Neither has any state: what a handle to one allows lies in its rights. What each allows is
+//! None has any state: what a handle to one allows lies in its rights. What each allows is
 //! a method on it, so only code holding one (from a handle) can do it.
 
 use alloc::sync::Arc;
@@ -17,6 +20,8 @@ use sumi_abi::{Error, rights};
 
 use crate::boot;
 use crate::klog::kwarn;
+use crate::object::ioport::IoPorts;
+use crate::object::irq::Irq;
 use crate::object::job::Job;
 use crate::user::identity::Identity;
 use crate::user::process::Process;
@@ -25,6 +30,29 @@ use crate::user::process::Process;
 #[derive(Debug)]
 pub struct IdentityAuthority {
     _private: (),
+}
+
+/// Holding it with `HARDWARE` allows creating hardware objects.
+#[derive(Debug)]
+pub struct HardwareAuthority {
+    _private: (),
+}
+
+impl HardwareAuthority {
+    /// The interrupt of ISA line `line`, charged to `job` ([`Irq::new_isa`]).
+    pub fn irq_isa(&self, job: &Arc<Job>, line: u8) -> Result<Arc<Irq>, Error> {
+        Irq::new_isa(job, line)
+    }
+
+    /// A message-signalled interrupt, charged to `job` ([`Irq::new_msi`]).
+    pub fn irq_msi(&self, job: &Arc<Job>) -> Result<Arc<Irq>, Error> {
+        Irq::new_msi(job)
+    }
+
+    /// The I/O ports `base .. base + count`, charged to `job` ([`IoPorts::new`]).
+    pub fn ioports(&self, job: &Arc<Job>, base: u64, count: u64) -> Result<Arc<IoPorts>, Error> {
+        IoPorts::new(job, base, count)
+    }
 }
 
 /// Holding it with `INSPECT` allows opening any process with `INSPECT`. Exists only with SIP
@@ -56,12 +84,14 @@ pub const IDENTITY_AUTHORITY_RIGHTS: u32 = rights::SPAWN_AS | rights::DUPLICATE 
 pub const DEBUG_AUTHORITY_RIGHTS: u32 = rights::INSPECT | rights::DUPLICATE | rights::TRANSFER;
 
 static IDENTITY: spin::Once<IdentityAuthority> = spin::Once::new();
+static HARDWARE: spin::Once<HardwareAuthority> = spin::Once::new();
 static DEBUG: spin::Once<Option<DebugAuthority>> = spin::Once::new();
 
-/// Makes the identity authority, and the debug authority if the kernel command line turns SIP
+/// Makes the identity and hardware authorities, and the debug authority if the kernel command line turns SIP
 /// off (logging a warning then). Call once, at boot, before any process starts.
 pub fn init() {
     IDENTITY.call_once(|| IdentityAuthority { _private: () });
+    HARDWARE.call_once(|| HardwareAuthority { _private: () });
     DEBUG.call_once(|| {
         boot::sip_off(boot::cmdline()).then(|| {
             kwarn!(tag: "sip", "system integrity protection is off");
@@ -73,6 +103,11 @@ pub fn init() {
 /// The identity authority.
 pub fn identity_authority() -> &'static IdentityAuthority {
     IDENTITY.get().expect("authority: used before init")
+}
+
+/// The hardware authority.
+pub fn hardware_authority() -> &'static HardwareAuthority {
+    HARDWARE.get().expect("authority: used before init")
 }
 
 /// The debug authority, if SIP is off.
@@ -215,6 +250,7 @@ mod tests {
                 "debug_log",
                 "root_job",
                 "identity_authority",
+                "hardware_authority",
                 "echo_elf",
                 "cores_elf"
             ],
@@ -228,6 +264,10 @@ mod tests {
         );
         assert!(handles.iter().any(|&(ref object, rights)| {
             matches!(object, Object::IdentityAuthority(_)) && rights == IDENTITY_AUTHORITY_RIGHTS
+        }));
+        assert!(handles.iter().any(|&(ref object, rights)| {
+            matches!(object, Object::HardwareAuthority(_))
+                && rights == sumi_abi::HARDWARE_AUTHORITY_RIGHTS
         }));
     });
 
@@ -288,6 +328,7 @@ mod tests {
                 "debug_log",
                 "root_job",
                 "identity_authority",
+                "hardware_authority",
                 "echo_elf",
                 "cores_elf",
                 "debug_authority"

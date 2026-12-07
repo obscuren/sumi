@@ -10,6 +10,8 @@ pub mod usercopy;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use sumi_abi::HARDWARE_AUTHORITY_RIGHTS;
+
 use crate::object::authority::{self, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS};
 use crate::object::job::Job;
 use crate::object::memory::{MemoryObject, VMO_RIGHTS};
@@ -175,10 +177,15 @@ pub static TEST_QUOTA_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_QUOTA_RU
 #[cfg(feature = "ktest")]
 pub static TEST_WX_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_WX_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises interrupt and I/O port objects on the i8042
+/// controller (`debug_log`, `hardware_authority`); exits with 0 if every rule held.
+#[cfg(feature = "ktest")]
+pub static TEST_IRQ_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_IRQ_RULES_ELF"));
+
 /// What init is started with (ruling R4): its bootstrap handles, and their names (each
-/// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority`, `echo_elf` and
-/// `cores_elf` (memory objects holding [`ECHO_ELF`] and [`CORES_ELF`], charged to the root
-/// job), then `debug_authority` only if SIP is off (see [`authority`]). Panics if the root job
+/// followed by a NUL). They are `debug_log`, `root_job`, `identity_authority`,
+/// `hardware_authority`, `echo_elf` and `cores_elf` (memory objects holding [`ECHO_ELF`] and
+/// [`CORES_ELF`], charged to the root job), then `debug_authority` only if SIP is off (see [`authority`]). Panics if the root job
 /// has no room for the images: a boot failure, not a user-reachable path.
 pub fn init_bootstrap() -> (Vec<(Object, u32)>, Vec<u8>) {
     let image = |name: &str, elf: &[u8]| {
@@ -196,10 +203,16 @@ pub fn init_bootstrap() -> (Vec<(Object, u32)>, Vec<u8>) {
             Object::IdentityAuthority(authority::identity_authority()),
             IDENTITY_AUTHORITY_RIGHTS,
         ),
+        (
+            Object::HardwareAuthority(authority::hardware_authority()),
+            HARDWARE_AUTHORITY_RIGHTS,
+        ),
         (Object::Memory(echo), VMO_RIGHTS),
         (Object::Memory(cores), VMO_RIGHTS),
     ];
-    let mut names = b"debug_log\0root_job\0identity_authority\0echo_elf\0cores_elf\0".to_vec();
+    let mut names =
+        b"debug_log\0root_job\0identity_authority\0hardware_authority\0echo_elf\0cores_elf\0"
+            .to_vec();
     if let Some(debug) = authority::debug_authority() {
         handles.push((Object::DebugAuthority(debug), DEBUG_AUTHORITY_RIGHTS));
         names.extend_from_slice(b"debug_authority\0");
@@ -210,10 +223,19 @@ pub fn init_bootstrap() -> (Vec<(Object, u32)>, Vec<u8>) {
 /// Hooks for kernel tests into what no system call allows (ktest builds only).
 #[cfg(feature = "ktest")]
 pub mod test_hooks {
-    use sumi_abi::{Error, Handle, rights};
+    use sumi_abi::{Error, HARDWARE_AUTHORITY_RIGHTS, Handle, rights};
 
-    use crate::object::Object;
+    use crate::object::{Object, authority};
     use crate::user::process::Process;
+
+    /// The hardware authority, with the rights init gets, for a test program's bootstrap
+    /// (until init passes it on, Task 7).
+    pub fn hardware_authority() -> (Object, u32) {
+        (
+            Object::HardwareAuthority(authority::hardware_authority()),
+            HARDWARE_AUTHORITY_RIGHTS,
+        )
+    }
 
     /// Adds `EXECUTE` to the memory-object handle `handle` of `process`, which nothing in this
     /// phase hands out (spec §8.3): so the tests can reach W^X across mappings. `BadHandle` if

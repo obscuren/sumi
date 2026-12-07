@@ -10,7 +10,7 @@
 //! it has ended and released what it held, and a thread once it has ended and been reaped
 //! ([`ExitSignal`]). A port asserts `SIG_READABLE` while it holds a packet (`port`), and a
 //! timer `SIG_SIGNALED` once its deadline has passed, until it is set again or cancelled
-//! (`timer`).
+//! (`timer`), and an interrupt from its arrival until it is acknowledged (`irq`).
 //!
 //! # Waiting without lost wakeups
 //!
@@ -55,7 +55,8 @@
 //! cancelled. Its packet is part of it, allocated and charged ([`OBSERVER_BYTES`], to the
 //! caller's job) by `wait_async`, so posting links it into the port's queue and never
 //! allocates or fails: it runs wherever `wake_all` runs, interrupt handlers and the timer tick
-//! included. (A timer's fire posts from the tick: see `timer`'s "Firing from the tick".)
+//! included. (A timer's fire posts from the tick: see `timer`'s "Firing from the tick"; an
+//! interrupt's from its handler: see `irq`'s "Delivery".)
 //!
 //! The rules of observations are the rules wait-set entries had (rulings R15 and R17), which
 //! they replace:
@@ -109,11 +110,13 @@
 //! filled, a write fills the queue a read made room in, a timer is set again), and a packet
 //! must report what its object asserted when it was posted (spec §5.3). So every notify of an
 //! object whose signals can be withdrawn reads them again under the list's lock and posts only
-//! what still stands: a channel end's ([`EndWatch::notify`], and [`observe`]'s check) and a
-//! timer's (its generation, `_if` forms). Only an exit signal, which stays raised for good,
+//! what still stands: a channel end's ([`EndWatch::notify`], and [`observe`]'s check), a
+//! timer's (its generation, `_if` forms) and an interrupt's (its signal, which an ack clears;
+//! `irq`'s "Stale posts"). Only an exit signal, which stays raised for good,
 //! posts what it was given.
 //!
-//! In interrupt context (the timer tick firing a timer, `timer::fire`) the notify goes through
+//! In interrupt context (the timer tick firing a timer, `timer::fire`, or a device interrupt,
+//! `irq::Irq::fire`) the notify goes through
 //! [`ObserverList::notify_from_interrupt_if`], which asserts interrupts are *off*: an interrupt
 //! handler holds no spinning lock of the code it interrupted (every lock an interrupt path
 //! takes is an `IrqSpinLock`, which keeps interrupts off while held), and calls it after
@@ -130,9 +133,11 @@
 //!
 //! Outermost first (pre-flight F47): a process's handle table, then an observer list, then a
 //! port's queue, then waiter lists (futex buckets among them), then a core's timer queue, a
-//! thread's own lock and a core's run queue (`sched`). One side chain here: a timer's own lock
-//! comes before a core's timer queue (`timer`), and is never held while a waiter list, an
-//! observer list or a port's queue is taken. A port's lock also nests a taker's thread lock and
+//! thread's own lock and a core's run queue (`sched`). Side chains: a timer's own lock comes
+//! before a core's timer queue (`timer`), and is never held while a waiter list, an observer
+//! list or a port's queue is taken; the irq table comes before the I/O APIC's lock, which comes
+//! before the vector pool's (`irq`), and none of them is held while a waiter list, an observer
+//! list or a port's queue is taken. A port's lock also nests a taker's thread lock and
 //! a run queue's (`port`'s "Oldest waiter first"). No handle table or channel owner lock
 //! (`channel`'s `OWNER_LOCK`) is held while notifying: a channel write or read defers its
 //! notify past them ([`Notify`]). An object's own state lock (a channel's core, an exit status,
@@ -145,7 +150,7 @@
 //! end, under its table's lock after the table was emptied. No last reference to a process,
 //! channel end, memory object, thread or port is dropped under any of these locks (see
 //! "Dropping what a post upgraded"); nor to a timer, whose teardown takes a timer queue's
-//! lock.
+//! lock, nor to an interrupt, whose teardown takes the irq table's.
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -159,6 +164,7 @@ use x86_64::instructions::interrupts;
 
 use super::Object;
 use super::channel::{End, EndWatch};
+use super::irq::Irq;
 use super::job::{Charge, ChargeKind, Job};
 use super::port::{PORT_BYTES, PacketLink, Port};
 use super::timer::Timer;
@@ -426,6 +432,7 @@ pub enum Waitable {
     Thread(Arc<Thread>),
     Port(Arc<Port>),
     Timer(Arc<Timer>),
+    Irq(Arc<Irq>),
 }
 
 /// An object with signals as a waiter through a handle ([`wait_handle`]) holds it while it
@@ -440,6 +447,7 @@ pub enum Watch {
     Thread(Arc<Thread>),
     Port(Arc<Port>),
     Timer(Arc<Timer>),
+    Irq(Arc<Irq>),
 }
 
 impl Watch {
@@ -451,6 +459,7 @@ impl Watch {
             Watch::Thread(thread) => Some(thread.exit_signal().signals()),
             Watch::Port(port) => Some(port.signals()),
             Watch::Timer(timer) => Some(timer.signals()),
+            Watch::Irq(irq) => Some(irq.signals()),
         }
     }
 
@@ -462,13 +471,14 @@ impl Watch {
             Watch::Thread(thread) => thread.exit_signal().waiters(),
             Watch::Port(port) => port.waiters(),
             Watch::Timer(timer) => timer.waiters(),
+            Watch::Irq(irq) => irq.waiters(),
         }
     }
 }
 
 impl Waitable {
-    /// `object` as a waitable object, or `None` if it has no signals (the debug log, a memory
-    /// object, a quota, a job, an authority).
+    /// `object` as a waitable object, or `None` if it has no signals (the debug log, I/O ports,
+    /// a memory object, a quota, a job, an authority).
     pub fn from_object(object: Object) -> Option<Waitable> {
         match object {
             Object::Channel(end) => Some(Waitable::Channel(end)),
@@ -476,7 +486,10 @@ impl Waitable {
             Object::Thread(thread) => Some(Waitable::Thread(thread)),
             Object::Port(port) => Some(Waitable::Port(port)),
             Object::Timer(timer) => Some(Waitable::Timer(timer)),
+            Object::Irq(irq) => Some(Waitable::Irq(irq)),
             Object::DebugLog
+            | Object::IoPorts(_)
+            | Object::HardwareAuthority(_)
             | Object::Memory(_)
             | Object::Quota(_)
             | Object::Job(_)
@@ -493,6 +506,7 @@ impl Waitable {
             Waitable::Thread(thread) => thread.exit_signal().signals(),
             Waitable::Port(port) => port.signals(),
             Waitable::Timer(timer) => timer.signals(),
+            Waitable::Irq(irq) => irq.signals(),
         }
     }
 
@@ -504,6 +518,7 @@ impl Waitable {
             Waitable::Thread(thread) => thread.exit_signal().waiters(),
             Waitable::Port(port) => port.waiters(),
             Waitable::Timer(timer) => timer.waiters(),
+            Waitable::Irq(irq) => irq.waiters(),
         }
     }
 
@@ -515,6 +530,7 @@ impl Waitable {
             Waitable::Thread(thread) => Watch::Thread(thread.clone()),
             Waitable::Port(port) => Watch::Port(port.clone()),
             Waitable::Timer(timer) => Watch::Timer(timer.clone()),
+            Waitable::Irq(irq) => Watch::Irq(irq.clone()),
         }
     }
 }
@@ -568,7 +584,10 @@ pub fn wake_waiters_of(object: &Object) {
         Object::Thread(thread) => thread.exit_signal().waiters().wake_all(),
         Object::Port(port) => port.wake_all(),
         Object::Timer(timer) => timer.waiters().wake_all(),
+        Object::Irq(irq) => irq.waiters().wake_all(),
         Object::DebugLog
+        | Object::IoPorts(_)
+        | Object::HardwareAuthority(_)
         | Object::Memory(_)
         | Object::Quota(_)
         | Object::Job(_)
@@ -611,16 +630,19 @@ pub fn wait_handle(
     }
 }
 
-/// The observer list of `object`, if it can be observed: a channel end, a process, a thread or
-/// a timer. `None` for everything else, a port included (a port posting into a port would need
-/// rules against cycles, and nothing needs it).
+/// The observer list of `object`, if it can be observed: a channel end, a process, a thread, a
+/// timer or an interrupt. `None` for everything else, a port included (a port posting into a
+/// port would need rules against cycles, and nothing needs it).
 pub fn observers_of(object: &Object) -> Option<&Arc<ObserverList>> {
     match object {
         Object::Channel(end) => Some(end.observers()),
         Object::Process(process) => Some(process.observers()),
         Object::Thread(thread) => Some(thread.exit_signal().observers()),
         Object::Timer(timer) => Some(timer.observers()),
+        Object::Irq(irq) => Some(irq.observers()),
         Object::Port(_)
+        | Object::IoPorts(_)
+        | Object::HardwareAuthority(_)
         | Object::DebugLog
         | Object::Memory(_)
         | Object::Quota(_)
@@ -638,7 +660,10 @@ fn signals_of(object: &Object) -> u32 {
         Object::Thread(thread) => thread.exit_signal().signals(),
         Object::Port(port) => port.signals(),
         Object::Timer(timer) => timer.signals(),
+        Object::Irq(irq) => irq.signals(),
         Object::DebugLog
+        | Object::IoPorts(_)
+        | Object::HardwareAuthority(_)
         | Object::Memory(_)
         | Object::Quota(_)
         | Object::Job(_)

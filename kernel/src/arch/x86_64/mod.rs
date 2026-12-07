@@ -1,9 +1,11 @@
+pub mod acpi;
 pub mod apic;
 pub mod context;
 pub mod cpu;
 pub mod fpu;
 pub mod gdt;
 pub mod idt;
+pub mod ioapic;
 pub mod percpu;
 pub mod pit;
 pub mod serial;
@@ -12,6 +14,7 @@ pub mod syscall;
 pub mod tlb;
 pub mod trap;
 pub mod uaccess;
+pub mod vectors;
 
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 

@@ -17,7 +17,7 @@ mod sync;
 mod time;
 mod user;
 
-use arch::x86_64::{apic, cpu, gdt, idt, serial, smp};
+use arch::x86_64::{acpi, apic, cpu, gdt, idt, serial, smp};
 use klog::{kinfo, kok};
 use object::job::Job;
 
@@ -53,6 +53,8 @@ pub extern "C" fn kmain() -> ! {
         "core 0 cannot run threads"
     );
     apic::init();
+    acpi::init();
+    object::irq::init();
     x86_64::instructions::interrupts::enable();
     kok!(tag: "apic", "timer {} Hz", apic::TIMER_HZ);
     let root = Job::init_root().limits();

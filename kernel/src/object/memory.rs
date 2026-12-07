@@ -150,6 +150,7 @@ impl MemoryObject {
     }
 
     /// How many mappings hold the object now.
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
     pub fn mappings(&self) -> usize {
         self.uses.lock().mappings
     }

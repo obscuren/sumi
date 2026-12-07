@@ -183,7 +183,7 @@
 //! # Locks
 //!
 //! The full order (controller ruling S13, merged with phase 6's observations, ports and timers,
-//! ruling F47), outermost first, in two chains and a side chain:
+//! ruling F47), outermost first, in two chains and two side chains:
 //! 1. a process's handle table, then an observer list, then a port's queue (`object::wait`'s
 //!    "Locks"), then waiter lists (futex buckets among them), then a core's timer queue, then
 //!    a thread's own lock (`Thread::sched`), then a core's run queue (and the reaper's queue).
@@ -197,7 +197,12 @@
 //!    disarming take one queue lock at a time under it). The tick fires a timer object with no
 //!    queue lock held ([`timer`]'s "Timer-object nodes"), so it takes the timer's lock, then
 //!    waiter lists, an observer list and a port's queue, in the order of chain 1, from nothing
-//!    held.
+//!    held;
+//! 4. the irq table, then the I/O APIC's lock, then the vector pool (`object::irq`: creating
+//!    and dropping an interrupt object). A device interrupt's handler copies its owner out of
+//!    the table and releases it before firing, so the fire takes the I/O APIC's lock (masking
+//!    a level-triggered line), then waiter lists, an observer list and a port's queue, in the
+//!    order of chain 1, from nothing held.
 //!
 //! Waiter lists and timer queues never nest with a process's list of threads, in either
 //! direction. A process starts its threads ([`start`]) and kills them ([`kill`]) under its
@@ -206,10 +211,10 @@
 //! timer-queue locks, and never two run-queue locks (stealing takes the victim's queue lock
 //! alone, then the thread's and its own). All are `IrqSpinLock`s, so a timer tick can never
 //! interrupt a holder (on the same CPU) and deadlock against it. No last reference to a thread
-//! (or a process, channel end, memory object, port or timer) is dropped under any of them: a
-//! notify that may drop the last reference to a port runs with none held (`object::wait`'s
-//! `Notify` and `ObserverList::notify_unlocked`, which asserts interrupts are on; from the
-//! tick, `ObserverList::notify_from_interrupt_if`).
+//! (or a process, channel end, memory object, port, timer or interrupt) is dropped under any
+//! of them: a notify that may drop the last reference to a port runs with none held
+//! (`object::wait`'s `Notify` and `ObserverList::notify_unlocked`, which asserts interrupts
+//! are on; from the tick or a device interrupt, `ObserverList::notify_from_interrupt_if`).
 
 mod runqueue;
 mod thread;

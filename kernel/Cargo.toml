@@ -17,6 +17,7 @@ sumi-fbcon = { path = "../crates/sumi-fbcon" }
 sumi-pmm = { path = "../crates/sumi-pmm" }
 sumi-elf = { path = "../crates/sumi-elf" }
 sumi-abi = { path = "../crates/sumi-abi" }
+sumi-acpi = { path = "../crates/sumi-acpi" }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
 linked_list_allocator = "0.10.6"
 

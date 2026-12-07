@@ -107,6 +107,15 @@ struct CmdlineResponse {
     cmdline: *const c_char,
 }
 
+/// `limine_rsdp_response`: where the firmware's ACPI RSDP is.
+#[repr(C)]
+struct RsdpResponse {
+    revision: u64,
+    /// The RSDP's address: an HHDM (virtual) address in base revision 4 and later, physical in
+    /// base revision 3 only (Limine's `PROTOCOL.md`, "RSDP Feature"; pre-flight F29).
+    address: u64,
+}
+
 #[repr(C)]
 struct TscResponse {
     revision: u64,
@@ -232,6 +241,10 @@ static TSC_FREQUENCY: Request<TscResponse> = Request::new([0x10f2ee1d87d195e4, 0
 
 #[used]
 #[unsafe(link_section = ".requests")]
+static RSDP: Request<RsdpResponse> = Request::new([0xc5e77b6b397e7b43, 0x27637845accdcf3c]);
+
+#[used]
+#[unsafe(link_section = ".requests")]
 static MP: MpRequest = MpRequest {
     request: Request::new([0x95a67b819a1b857e, 0xa0b61b723b6a73e0]),
     flags: 0,
@@ -280,6 +293,17 @@ pub fn cmdline() -> &'static str {
         }
         _ => "",
     }
+}
+
+/// The physical address of the ACPI RSDP, if the bootloader found one. Limine reports it as
+/// an HHDM address in base revision 6 (which the kernel asks for); a value below the HHDM is
+/// taken as physical, as base revision 3 gave it.
+pub fn rsdp_phys() -> Option<u64> {
+    let address = RSDP.response()?.address;
+    if address == 0 {
+        return None;
+    }
+    Some(address.checked_sub(hhdm_offset()).unwrap_or(address))
 }
 
 /// TSC frequency in Hz, if the bootloader could determine it.

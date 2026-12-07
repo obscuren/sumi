@@ -12,8 +12,9 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub use sumi_abi::{
-    DEBUG_PROCESS_RIGHTS, Error, Handle, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, MAP_EXEC,
-    MAP_WRITE, MAX_GROUPS, MsgInfo, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS,
+    DEBUG_PROCESS_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle, IOPORT_RIGHTS, IRQ_ISA,
+    IRQ_MSI, IRQ_RIGHTS, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, MAP_EXEC, MAP_WRITE, MAX_GROUPS,
+    MsgInfo, MsiInfo, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS,
     PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet, ProcessStatus,
     QUOTA_RIGHTS, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE,
     STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS,
@@ -22,11 +23,12 @@ pub use sumi_abi::{
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
-    SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE,
-    SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_PORT_CREATE,
-    SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
-    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE,
-    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
+    SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE,
+    SYS_IOPORT_READ, SYS_IOPORT_WRITE, SYS_IRQ_ACK, SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_KILL,
+    SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_PORT_CREATE, SYS_PORT_QUEUE,
+    SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE,
+    SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
     SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
     SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
@@ -438,6 +440,71 @@ pub fn timer_set(t: Handle, deadline_ns: u64) -> Result<(), Error> {
 /// Disarms timer `t` and clears [`SIG_SIGNALED`].
 pub fn timer_cancel(t: Handle) -> Result<(), Error> {
     check(syscall6(SYS_TIMER_CANCEL, [t.0 as u64, 0, 0, 0, 0, 0])).map(|_| ())
+}
+
+/// Creates an interrupt object through the hardware authority `hw` (which needs
+/// [`rights::HARDWARE`]): ISA line `number` for [`IRQ_ISA`], or a message-signalled interrupt
+/// for [`IRQ_MSI`] (`number` 0), whose [`MsiInfo`] is returned too. Its handle has
+/// [`IRQ_RIGHTS`]. A driver's loop: a packet → [`irq_ack`] → service the device until it has
+/// nothing pending → [`wait_async`] again (acknowledging first loses no interrupt).
+pub fn irq_create(hw: Handle, kind: u64, number: u64) -> Result<(Handle, Option<MsiInfo>), Error> {
+    let mut out = [0u8; size_of::<MsiInfo>()];
+    let msi = kind == IRQ_MSI;
+    let ptr = if msi { out.as_mut_ptr() as u64 } else { 0 };
+    let h = handle(irq_create_raw(hw, kind, number, ptr))?;
+    Ok((h, msi.then(|| MsiInfo::from_bytes(&out))))
+}
+
+/// The raw `irq_create(hw, kind, number, out_msi)` system call, with any arguments: returns a
+/// handle value or a negative [`Error`] code.
+pub fn irq_create_raw(hw: Handle, kind: u64, number: u64, out_msi: u64) -> i64 {
+    syscall6(SYS_IRQ_CREATE, [hw.0 as u64, kind, number, out_msi, 0, 0])
+}
+
+/// Clears [`SIG_SIGNALED`] on the interrupt `h` (needs [`rights::WRITE`]), unmasks a
+/// level-triggered line, and returns how many interrupts arrived since the last
+/// acknowledgement.
+pub fn irq_ack(h: Handle) -> Result<u32, Error> {
+    let count = check(syscall6(SYS_IRQ_ACK, [h.0 as u64, 0, 0, 0, 0, 0]))?;
+    u32::try_from(count).map_err(|_| Error::Invalid)
+}
+
+/// Creates an object for the I/O ports `base .. base + count` through the hardware authority
+/// `hw` (which needs [`rights::HARDWARE`]); its handle has [`IOPORT_RIGHTS`].
+pub fn ioport_create(hw: Handle, base: u16, count: u16) -> Result<Handle, Error> {
+    handle(ioport_create_raw(hw, u64::from(base), u64::from(count)))
+}
+
+/// The raw `ioport_create(hw, base, count)` system call, with any arguments: returns a handle
+/// value or a negative [`Error`] code.
+pub fn ioport_create_raw(hw: Handle, base: u64, count: u64) -> i64 {
+    syscall6(SYS_IOPORT_CREATE, [hw.0 as u64, base, count, 0, 0, 0])
+}
+
+/// Reads `width` bytes (1, 2 or 4) from I/O port `port` through `io` (needs [`rights::READ`]).
+pub fn ioport_read(io: Handle, port: u16, width: u8) -> Result<u32, Error> {
+    let value = check(syscall6(
+        SYS_IOPORT_READ,
+        [io.0 as u64, u64::from(port), u64::from(width), 0, 0, 0],
+    ))?;
+    u32::try_from(value).map_err(|_| Error::Invalid)
+}
+
+/// Writes the low `width` bytes (1, 2 or 4) of `value` to I/O port `port` through `io` (needs
+/// [`rights::WRITE`]).
+pub fn ioport_write(io: Handle, port: u16, width: u8, value: u32) -> Result<(), Error> {
+    check(syscall6(
+        SYS_IOPORT_WRITE,
+        [
+            io.0 as u64,
+            u64::from(port),
+            u64::from(width),
+            u64::from(value),
+            0,
+            0,
+        ],
+    ))
+    .map(|_| ())
 }
 
 /// Creates a memory object of `size` bytes (rounded up to 4096), zeroed; returns its handle.

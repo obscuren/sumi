@@ -148,6 +148,10 @@ name = "sumi-abi"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-acpi"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-elf"
 version = "0.1.0"
 
@@ -174,6 +178,7 @@ dependencies = [
  "linked_list_allocator",
  "spin",
  "sumi-abi",
+ "sumi-acpi",
  "sumi-elf",
  "sumi-fbcon",
  "sumi-pmm",

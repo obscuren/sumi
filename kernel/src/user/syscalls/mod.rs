@@ -2,6 +2,7 @@
 
 mod channel;
 mod handle;
+pub(crate) mod hw;
 mod job;
 mod memory;
 mod port;
@@ -13,17 +14,19 @@ use core::fmt;
 use sumi_abi::{
     DEBUG_WRITE_MAX, Error, Handle, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_EXIT,
-    SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_JOB_CREATE,
-    SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_PORT_CREATE,
-    SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
-    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE,
-    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
+    SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE,
+    SYS_IOPORT_READ, SYS_IOPORT_WRITE, SYS_IRQ_ACK, SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_KILL,
+    SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_PORT_CREATE, SYS_PORT_QUEUE,
+    SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE,
+    SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
     SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
     SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD, rights,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
 use self::handle::{handle_close, handle_duplicate, wait_one};
+use self::hw::{ioport_create, ioport_read, ioport_write, irq_ack, irq_create};
 use self::job::{job_create, job_kill, job_list, job_open_process, job_usage};
 use self::memory::{
     quota_create, quota_used, vmo_create, vmo_create_charged, vmo_map, vmo_read, vmo_unmap,
@@ -90,6 +93,11 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_TIMER_CREATE => timer_create(),
         SYS_TIMER_SET => timer_set(args[0], args[1]),
         SYS_TIMER_CANCEL => timer_cancel(args[0]),
+        SYS_IRQ_CREATE => irq_create(args[0], args[1], args[2], args[3]),
+        SYS_IRQ_ACK => irq_ack(args[0]),
+        SYS_IOPORT_CREATE => ioport_create(args[0], args[1], args[2]),
+        SYS_IOPORT_READ => ioport_read(args[0], args[1], args[2]),
+        SYS_IOPORT_WRITE => ioport_write(args[0], args[1], args[2], args[3]),
         SYS_QUOTA_CREATE => quota_create(args[0]),
         SYS_QUOTA_USED => quota_used(args[0]),
         SYS_VMO_CREATE_CHARGED => vmo_create_charged(args[0], args[1]),
@@ -106,10 +114,10 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         _ => Err(Error::BadSyscall),
     };
     match result {
-        // Results are small (at most DEBUG_WRITE_MAX, a 32-bit handle or signal set, a user
-        // address below USER_TOP, a pid, a count of processes, of threads woken or of pages a
-        // quota holds, nanoseconds since boot (below 2^63 for 292 years), or 0), so they stay
-        // non-negative. A quota's count includes the pages reserved for objects still being
+        // Results are small (at most DEBUG_WRITE_MAX, a 32-bit handle, signal set, interrupt
+        // count or I/O port value, a user address below USER_TOP, a pid, a count of processes,
+        // of threads woken or of pages a quota holds, nanoseconds since boot (below 2^63 for
+        // 292 years), or 0), so they stay non-negative. A quota's count includes the pages reserved for objects still being
         // made, before their frames are charged (`Quota::reserve`); each such object is at most
         // as large as the root job's frame limit (`MemoryObject::create_charged`), and a
         // thread makes one at a time, so the count stays far below 2^63.
@@ -256,6 +264,11 @@ mod tests {
             SYS_TIMER_CREATE,
             SYS_TIMER_SET,
             SYS_TIMER_CANCEL,
+            SYS_IRQ_CREATE,
+            SYS_IRQ_ACK,
+            SYS_IOPORT_CREATE,
+            SYS_IOPORT_READ,
+            SYS_IOPORT_WRITE,
             SYS_QUOTA_CREATE,
             SYS_QUOTA_USED,
             SYS_VMO_CREATE_CHARGED,
