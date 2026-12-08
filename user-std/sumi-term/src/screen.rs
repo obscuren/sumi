@@ -402,7 +402,9 @@ impl Terminal {
 
     /// Restores the terminal when a job ends (spec §12.5): the alternate screen left, the
     /// cursor shown, mouse, bracketed paste, application keys, colours and a synchronised
-    /// update off, the view at the bottom. The text stays.
+    /// update off, the scroll region the whole screen again (the cursor saved around it, as
+    /// DECSTBM homes it), the palette and the text, background and cursor colours the
+    /// theme's (OSC 104, 110, 111, 112), the view at the bottom. The text stays.
     pub fn reset(&mut self) {
         if self.syncing() {
             self.stop_sync();
@@ -413,7 +415,8 @@ impl Terminal {
         }
         seq.push_str(
             "\x1b[?25h\x1b[?1l\x1b>\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\
-             \x1b[?1007l\x1b[?2004l\x1b[?1004l\x1b[?7h\x1b[?6l\x1b[4l\x1b[0m\x1b(B\x0f\x1b[0 q",
+             \x1b[?1007l\x1b[?2004l\x1b[?1004l\x1b[?7h\x1b[?6l\x1b[4l\x1b[0m\x1b(B\x0f\x1b[0 q\
+             \x1b7\x1b[r\x1b8\x1b]104\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07",
         );
         self.feed(seq.as_bytes());
         self.reset_display_offset();

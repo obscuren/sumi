@@ -44,7 +44,7 @@ fn plain(text: &str) -> String {
 #[test]
 fn log_view_reports_gaps() {
     let mut v = LogView::new(10_000);
-    let first = plain(&v.feed(&many(1..=10, LOG_INFO)));
+    let first = plain(&v.feed(&many(0..=10, LOG_INFO)));
     assert!(
         !first.contains("dropped"),
         "the first read has no gap: {first}"
@@ -63,10 +63,27 @@ fn log_view_reports_gaps() {
     assert!(all.contains("589 lines dropped"));
 }
 
+/// Sequences start at 0 (B10), so a first read that starts later missed records: after a
+/// `logscreen` restart, or a boot of more than the ring's 512 records (T6-M4, spec §7.3).
+#[test]
+fn the_first_read_reports_a_gap() {
+    let mut v = LogView::new(10_000);
+    let text = plain(&v.feed(&many(600..=601, LOG_INFO)));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0].trim(), "600 lines dropped");
+    assert_eq!(lines.len(), 1 + 2);
+    let mut v = LogView::new(10_000);
+    let text = plain(&v.feed(&many(0..=1, LOG_INFO)));
+    assert!(
+        !text.contains("dropped"),
+        "from 0 nothing is missed: {text}"
+    );
+}
+
 #[test]
 fn table_columns() {
     let mut v = LogView::new(100);
-    let mut r = wire(1, 5, LOG_WARN, "apps", "echo crashed …");
+    let mut r = wire(0, 5, LOG_WARN, "apps", "echo crashed …");
     let text = v.feed(&r);
     let line = plain(&text);
     let line = line.trim_end_matches("\r\n");
@@ -79,27 +96,27 @@ fn table_columns() {
     // Colours: the time in ANSI 8, the word by level, a reset after each.
     assert!(text.starts_with("\x1b[90m"));
     assert!(text.contains("\x1b[33mwarn\x1b[0m"));
-    r = wire(2, 5, LOG_ERROR, "apps", "boom");
+    r = wire(1, 5, LOG_ERROR, "apps", "boom");
     assert!(v.feed(&r).contains("\x1b[31merror\x1b[0m"));
-    r = wire(3, 5, LOG_OK, "apps", "up");
+    r = wire(2, 5, LOG_OK, "apps", "up");
     let ok = v.feed(&r);
     assert!(ok.contains("\x1b[32mok\x1b[0m"));
     assert_eq!(plain(&ok).trim_end().chars().count(), 74 + 2);
     // No status word for an info record; a message past column 74 keeps its word after a space.
-    let info = plain(&v.feed(&wire(4, 5, LOG_INFO, "apps", "hello")));
+    let info = plain(&v.feed(&wire(3, 5, LOG_INFO, "apps", "hello")));
     assert_eq!(info.trim_end(), "  843.002  apps     hello");
     let long = "x".repeat(100);
-    let line = plain(&v.feed(&wire(5, 5, LOG_WARN, "apps", &long)));
+    let line = plain(&v.feed(&wire(4, 5, LOG_WARN, "apps", &long)));
     assert!(line.trim_end().ends_with(" warn"), "{line:?}");
     // A tag longer than eight columns pushes the message over rather than being cut.
-    let line = plain(&v.feed(&wire(6, 5, LOG_INFO, "longertag", "m")));
+    let line = plain(&v.feed(&wire(5, 5, LOG_INFO, "longertag", "m")));
     assert_eq!(line.trim_end(), "  843.002  longertag m");
 }
 
 #[test]
 fn control_characters_never_reach_the_screen() {
     let mut v = LogView::new(100);
-    let text = v.feed(&wire(1, 5, LOG_INFO, "a\x1b[2Jb", "t\x1b]0;x\x07\u{9b}ok"));
+    let text = v.feed(&wire(0, 5, LOG_INFO, "a\x1b[2Jb", "t\x1b]0;x\x07\u{9b}ok"));
     let body = text.trim_start_matches("\x1b[90m");
     // Only our own colour codes remain: every ESC is followed by `[` and a code we wrote.
     assert_eq!(plain(&text).chars().filter(|c| c.is_control()).count(), 2); // CR LF
@@ -112,7 +129,7 @@ fn filter_cycles() {
     let mut v = LogView::new(100);
     assert_eq!(v.filter(), Filter::All);
     let mut bytes = Vec::new();
-    for (seq, level) in [(1, LOG_INFO), (2, LOG_WARN), (3, LOG_ERROR), (4, LOG_OK)] {
+    for (seq, level) in [(0, LOG_INFO), (1, LOG_WARN), (2, LOG_ERROR), (3, LOG_OK)] {
         bytes.extend(wire(seq, 5, level, "apps", &format!("level {level}")));
     }
     v.feed(&bytes);
@@ -128,8 +145,8 @@ fn filter_cycles() {
     assert_eq!(plain(&v.replay()).lines().count(), 1);
     assert!(v.footer().contains("errors"));
     // New records follow the filter too.
-    assert_eq!(v.feed(&wire(5, 5, LOG_WARN, "apps", "w")), "");
-    assert!(!v.feed(&wire(6, 5, LOG_ERROR, "apps", "e")).is_empty());
+    assert_eq!(v.feed(&wire(4, 5, LOG_WARN, "apps", "w")), "");
+    assert!(!v.feed(&wire(5, 5, LOG_ERROR, "apps", "e")).is_empty());
     v.cycle_filter();
     assert_eq!(v.filter(), Filter::All);
     assert!(v.footer().contains("all"));
@@ -163,26 +180,26 @@ fn unseen_counts_while_not_in_front() {
 #[test]
 fn kernel_tag_not_forgeable() {
     let mut v = LogView::new(100);
-    let kernel = plain(&v.feed(&wire(1, 0, LOG_INFO, "kmain", "booted")));
+    let kernel = plain(&v.feed(&wire(0, 0, LOG_INFO, "kmain", "booted")));
     assert!(
         kernel.starts_with("  843.002  kmain    booted"),
         "{kernel:?}"
     );
-    let forged = plain(&v.feed(&wire(2, 9, LOG_INFO, "kmain", "booted")));
+    let forged = plain(&v.feed(&wire(1, 9, LOG_INFO, "kmain", "booted")));
     assert!(
         forged.starts_with("  843.002  kmain:9  booted"),
         "{forged:?}"
     );
     // Any tag the kernel has used, not only `kmain`.
-    v.feed(&wire(3, 0, LOG_OK, "mem", "heap"));
-    let forged = plain(&v.feed(&wire(4, 12, LOG_INFO, "mem", "x")));
+    v.feed(&wire(2, 0, LOG_OK, "mem", "heap"));
+    let forged = plain(&v.feed(&wire(3, 12, LOG_INFO, "mem", "x")));
     assert!(forged.contains(" mem:12 "), "{forged:?}");
     // A process with an ordinary name shows only its tag.
-    let plain_proc = plain(&v.feed(&wire(5, 12, LOG_INFO, "apps", "x")));
+    let plain_proc = plain(&v.feed(&wire(4, 12, LOG_INFO, "apps", "x")));
     assert!(plain_proc.contains("  apps     x"));
     // `kmain` is known before the kernel has logged under it.
     let mut fresh = LogView::new(100);
-    let forged = plain(&fresh.feed(&wire(1, 3, LOG_INFO, "kmain", "x")));
+    let forged = plain(&fresh.feed(&wire(0, 3, LOG_INFO, "kmain", "x")));
     assert!(forged.contains("kmain:3"), "{forged:?}");
     // The replay keeps the verdict.
     assert!(plain(&v.replay()).contains("kmain:9"));
@@ -295,7 +312,7 @@ fn footer_stays_on_the_last_row() {
     term.feed(v.screen_text(8).as_bytes());
     assert_eq!(row_text(&term, 7), v.footer());
     assert_eq!(row_text(&term, 0), "");
-    for seq in 1..=20 {
+    for seq in 0..=20 {
         let shown = v.feed(&wire(seq, 5, LOG_INFO, "apps", &format!("line {seq}")));
         term.feed(shown.as_bytes());
     }

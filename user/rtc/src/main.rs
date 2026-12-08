@@ -12,8 +12,9 @@
 //!   nothing (`UNSUPPORTED`). Any number of clients read the clock at once.
 //! - `GetTime` on a client reads the CMOS then (`sumi_rtc::read_stable`, at most a few
 //!   hundred microseconds; every client's request is served in turn by this one thread) and
-//!   answers a `Time` of whole seconds. A reading that is no time (`to_unix` refuses it) is
-//!   `IO`. Anything else is `UNSUPPORTED`, and what does not decode `BAD_MESSAGE`.
+//!   answers a `Time` of whole seconds. A torn read (no two readings agree), a stuck update
+//!   flag or a reading that is no time (`to_unix` refuses it) is `IO`. Anything else is
+//!   `UNSUPPORTED`, and what does not decode `BAD_MESSAGE`.
 //!
 //! The century register is not read (no path gives user space the FADT's): years are 2000
 //! to 2099 (ruling H19; a follow-up lifts it before 2100).
@@ -76,10 +77,11 @@ impl Rtc {
                 0
             })
         });
-        if failed {
-            return Err(IO);
+        match cmos {
+            Some(cmos) if !failed => sumi_rtc::to_unix(&cmos).ok_or(IO),
+            // A port failed, the readings never agreed or the update flag never cleared.
+            _ => Err(IO),
         }
-        sumi_rtc::to_unix(&cmos).ok_or(IO)
     }
 }
 

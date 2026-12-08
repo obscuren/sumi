@@ -99,7 +99,12 @@ struct Pixels {
 impl Pixels {
     fn slice(&mut self) -> &mut [u32] {
         // SAFETY: `addr` maps `bytes` = `stride · height · 4` writable bytes until `drop`, and
-        // nothing else in this process refers to them (one thread draws).
+        // nothing else in this process refers to them (one thread draws). `dispd` maps the
+        // same memory and reads it while this slice may live: a cross-process race the Rust
+        // model cannot express, accepted because `u32` has no invalid values, so the worst it
+        // gives is a torn picture on the screen, and by the drawing rule (plan 7c Review
+        // Focus 2) this console does not draw between a `Present` and its `Shown`, which is
+        // when `dispd` copies.
         unsafe {
             std::slice::from_raw_parts_mut(
                 self.addr as usize as *mut u32,
@@ -218,6 +223,8 @@ pub struct Console {
     sync_armed: bool,
     pub login_timer: Handle,
     pub login_armed: bool,
+    /// When the login timer is next due ([`Console::login_timer_fired`]).
+    pub login_deadline: u64,
     display_timer: Handle,
     display_said: bool,
     buf: Vec<u8>,
@@ -282,8 +289,12 @@ impl Console {
         self.display
     }
 
-    /// The job that borrowed the screen is gone: `TAKE_BACK` tells `dispd` (if it cannot be
-    /// sent, the borrower's own channels closing end the borrow just the same, D11).
+    /// The borrow is over: its job ended, left the front (another job, or none, was set in
+    /// front), or the session hung up. `TAKE_BACK` tells `dispd`. The write does not fail in
+    /// practice (`consoled` has at most one `Damage` in flight, so the channel is never full).
+    /// Were it to, a borrower that ended still ends the borrow as its channels close (D11);
+    /// one that only left the front would keep the screen until it ends, or until
+    /// Ctrl+Alt+Backspace.
     pub fn end_borrow(&mut self) {
         let Some(conn) = self.display else { return };
         let mut buf = [0u8; 32];
@@ -532,6 +543,9 @@ impl Console {
                 "history held to {lines} lines: the terminal reached its memory budget"
             ));
         }
+        // The log screen: a count `dispd` was not told (its channel was full) is told now,
+        // not only at the next record (T6-M3).
+        self.log_tell();
         // `damage` also ends a synchronised update whose time ran out.
         let damage = self.term.damage();
         self.screen.damage(&damage);
@@ -614,10 +628,7 @@ impl Console {
             KEY_BLINK => self.blinked(),
             KEY_SYNC => self.sync_armed = false,
             KEY_DISPLAY => self.reattach(),
-            KEY_LOGIN => {
-                self.login_armed = false;
-                self.login();
-            }
+            KEY_LOGIN => self.login_timer_fired(),
             KEY_LOGIN_REPLY => self.login_reply(),
             KEY_SESSION => self.session_requests(),
             key => self.job_packet(key),
@@ -785,6 +796,7 @@ fn run() -> u8 {
         sync_armed: false,
         login_timer,
         login_armed: false,
+        login_deadline: 0,
         display_timer,
         display_said: false,
         buf: vec![0u8; MSG_MAX_BYTES],

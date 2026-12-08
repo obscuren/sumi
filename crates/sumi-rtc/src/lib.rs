@@ -121,19 +121,18 @@ pub fn to_unix(c: &Cmos) -> Option<i64> {
 }
 
 /// Reads the clock twice, waiting for the update-in-progress flag to clear before each read,
-/// until two in a row are equal; at most 10 tries (each a new reading compared with the one
-/// before), after which the last
-/// reading is returned, equal to its predecessor or not (`to_unix` then decides whether it
-/// is valid). `read(reg)` reads one CMOS register. The century is never read (`None`): no
-/// path gives user space the FADT's century register (ruling H19), so years are 2000 to 2099.
-pub fn read_stable(mut read: impl FnMut(u8) -> u8) -> Cmos {
+/// until two readings in a row are equal; at most 10 tries (each a new reading compared with
+/// the one before). `None` if no two agree (a torn read is no time), or if the flag never
+/// clears within one wait of 10 000 status reads (the registers are not to be trusted); the
+/// driver answers `IO` for either. `read(reg)` reads one CMOS register. The century is never
+/// read (`None`): no path gives user space the FADT's century register (ruling H19), so
+/// years are 2000 to 2099.
+pub fn read_stable(mut read: impl FnMut(u8) -> u8) -> Option<Cmos> {
     let once = |read: &mut dyn FnMut(u8) -> u8| {
-        for _ in 0..UIP_READS {
-            if read(REG_STATUS_A) & UPDATE_IN_PROGRESS == 0 {
-                break;
-            }
+        if (0..UIP_READS).all(|_| read(REG_STATUS_A) & UPDATE_IN_PROGRESS != 0) {
+            return None;
         }
-        Cmos {
+        Some(Cmos {
             seconds: read(REG_SECONDS),
             minutes: read(REG_MINUTES),
             hours: read(REG_HOURS),
@@ -142,17 +141,17 @@ pub fn read_stable(mut read: impl FnMut(u8) -> u8) -> Cmos {
             year: read(REG_YEAR),
             century: None,
             status_b: read(REG_STATUS_B),
-        }
+        })
     };
-    let mut last = once(&mut read);
+    let mut last = once(&mut read)?;
     for _ in 0..TRIES {
-        let next = once(&mut read);
+        let next = once(&mut read)?;
         if next == last {
-            return next;
+            return Some(next);
         }
         last = next;
     }
-    last
+    None
 }
 
 #[cfg(test)]

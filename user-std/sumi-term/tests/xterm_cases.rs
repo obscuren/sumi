@@ -262,6 +262,32 @@ fn reset_restores_the_modes_and_keeps_the_text() {
     assert_eq!(t.display_offset(), 0);
 }
 
+/// A program that ends with a scroll region set and its palette changed (T3-m2): the reset
+/// clears both, and keeps the cursor where the program left it.
+#[test]
+fn reset_clears_the_scroll_region_and_the_colours() {
+    let mut t = fed("top");
+    // Rows 1 to 5 scroll; colour 1, the text, the background and the cursor colours changed.
+    t.feed(
+        b"\x1b[1;5r\x1b]4;1;rgb:00/ff/00\x07\x1b]10;rgb:11/22/33\x07\x1b]11;rgb:44/55/66\x07\
+          \x1b]12;rgb:77/88/99\x07\x1b[10;7H",
+    );
+    t.reset();
+    assert_eq!(
+        cursor(&t),
+        (9, 6),
+        "the cursor stays where the program left it"
+    );
+    t.feed(b"\x1b[31mr\x1b[0mn");
+    assert_eq!(t.cell(9, 6).fg, ANSI[1], "colour 1 is red again");
+    assert_eq!(t.cell(9, 7).fg, sumi_style::TERM_FG);
+    assert_eq!(t.cell(9, 7).bg, sumi_style::TERM_BG);
+    // A line feed on the last row scrolls the whole screen, not rows 1 to 5.
+    t.feed(b"\x1b[24;1H\n");
+    assert_eq!(row(&t, 0), "", "the top row scrolled away");
+    assert_eq!(row(&t, 8), "      rn");
+}
+
 #[test]
 fn hiding_the_cursor_and_its_shape() {
     let t = fed("\x1b[?25l");

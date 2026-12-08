@@ -178,7 +178,7 @@ fn to_wire(m: modes::Modes) -> Modes {
 
 fn refused(r: Refused) -> Status {
     match r {
-        Refused::NotInFront => UNAVAILABLE,
+        Refused::NotInFront | Refused::TakenBack => UNAVAILABLE,
         Refused::NoSuchJob => NOT_FOUND,
         Refused::Full => from_error(Error::NoMemory),
     }
@@ -227,17 +227,38 @@ impl Console {
         wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, self.port, key)
     }
 
-    /// Arms the login timer: the next try, or the end of the wait for an answer.
+    /// Arms the login timer: the next try, or the end of the wait for an answer. Each call
+    /// sets a fresh deadline, even when the timer is already watched, so a timer left from an
+    /// earlier handover cannot cut a new one short; a wake before the deadline is ignored
+    /// ([`Console::login_timer_fired`]).
     fn arm_login(&mut self) {
+        self.login_deadline = deadline_after(LOGIN_RETRY_NS);
+        if let Err(e) = timer_set(self.login_timer, self.login_deadline) {
+            return self.say(format_args!("login timer: {e:?}"));
+        }
+        self.watch_login_timer();
+    }
+
+    /// Watches the login timer, unless it is watched already.
+    fn watch_login_timer(&mut self) {
         if self.login_armed {
             return;
         }
-        let armed = timer_set(self.login_timer, deadline_after(LOGIN_RETRY_NS))
-            .and_then(|()| wait_async(self.login_timer, SIG_SIGNALED, self.port, KEY_LOGIN));
-        match armed {
+        match wait_async(self.login_timer, SIG_SIGNALED, self.port, KEY_LOGIN) {
             Ok(()) => self.login_armed = true,
             Err(e) => self.say(format_args!("login timer: {e:?}")),
         }
+    }
+
+    /// The login timer woke the console. A wake before the current deadline came from a
+    /// deadline since replaced (the signal was queued before the timer was set again): it
+    /// only watches the timer again.
+    pub fn login_timer_fired(&mut self) {
+        self.login_armed = false;
+        if sumi_rt::clock_get() < self.login_deadline {
+            return self.watch_login_timer();
+        }
+        self.login();
     }
 
     /// Nobody to hand the session to yet: say so once, try again later.

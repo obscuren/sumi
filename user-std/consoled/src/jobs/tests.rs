@@ -315,13 +315,22 @@ fn borrow_refused_from_background() {
     assert_eq!(jobs.borrower(), None);
     // Nothing was borrowed: a second take-back is nothing.
     assert_eq!(jobs.taken_back(), []);
+    // The take-back is for good (spec §9.5, §16.5; T7-M3): the job never borrows again, nor
+    // gets an answer to a `BORROW` sent before it; another job in front may.
+    assert_eq!(jobs.borrow(a), Err(Refused::TakenBack));
+    assert!(!jobs.borrowed(a));
+    assert_eq!(jobs.borrower(), None);
 
     // A borrower that ends gives the screen back before the terminal is restored.
-    jobs.borrowed(a);
+    let g = jobs.open().unwrap();
+    jobs.set_front(g).unwrap();
+    assert_eq!(jobs.borrow(g), Ok(()));
+    assert!(jobs.borrowed(g));
     assert_eq!(jobs.ended(b), []);
-    assert_eq!(jobs.borrower(), Some(a));
-    assert_eq!(jobs.ended(a), [Out::EndBorrow, Out::Restore { job: a }]);
+    assert_eq!(jobs.borrower(), Some(g));
+    assert_eq!(jobs.ended(g), [Out::EndBorrow, Out::Restore { job: g }]);
     assert_eq!(jobs.borrower(), None);
+    assert_eq!(jobs.ended(a), []);
 
     // A job that is gone by the time dispd answers never borrows.
     let c = jobs.open().unwrap();

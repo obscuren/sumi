@@ -20,7 +20,7 @@
 //! the job holds it until it ends ([`Out::EndBorrow`], before the terminal is restored), leaves
 //! the front ([`Out::EndBorrow`] from [`Jobs::set_front`]), the session hangs up, or the
 //! user takes it back with Ctrl+Alt+Backspace ([`Jobs::taken_back`]: the session gets an
-//! interrupt).
+//! interrupt). A job the screen was taken back from never borrows again ([`Refused::TakenBack`]).
 //!
 //! No system calls: the program carries out the [`Out`]s.
 
@@ -63,7 +63,7 @@ pub enum Out {
     /// The job in front ended: restore the terminal (`Terminal::reset`; the modes in force
     /// are cooked again).
     Restore { job: u32 },
-    /// The job that borrowed the screen ended: tell `dispd` (`TAKE_BACK`) the borrow is over.
+    /// The borrow is over, its job ended or left the front: tell `dispd` (`TAKE_BACK`).
     EndBorrow,
 }
 
@@ -76,6 +76,9 @@ pub enum Refused {
     NoSuchJob,
     /// The session has [`MAX_JOBS`] jobs.
     Full,
+    /// The user took the screen back from this job (Ctrl+Alt+Backspace): it never borrows
+    /// again (spec §9.5: the take-back is for good).
+    TakenBack,
 }
 
 /// One job.
@@ -84,6 +87,8 @@ struct Job {
     modes: Modes,
     stdin_open: bool,
     input_open: bool,
+    /// The user took the screen back from it: no more borrows (spec §9.5).
+    taken_back: bool,
 }
 
 /// The session's jobs and the discipline's state.
@@ -135,6 +140,7 @@ impl Jobs {
                 modes: Modes::COOKED,
                 stdin_open: true,
                 input_open: false,
+                taken_back: false,
             },
         );
         Ok(id)
@@ -289,15 +295,22 @@ impl Jobs {
         self.deliver(bytes.to_vec()).into_iter().collect()
     }
 
-    /// Whether `job` may borrow the screen: only while it is in front (spec §9.2).
+    /// Whether `job` may borrow the screen: only while it is in front (spec §9.2), and never
+    /// once the screen was taken back from it (spec §9.5, §16.5: a program that ignores the
+    /// interrupt must not paint the screen again, a fake admin box say).
     pub fn borrow(&mut self, job: u32) -> Result<(), Refused> {
-        self.in_front(job).map(|_| ())
+        self.in_front(job)?;
+        if self.jobs.get(&job).is_some_and(|j| j.taken_back) {
+            return Err(Refused::TakenBack);
+        }
+        Ok(())
     }
 
-    /// `dispd` gave `job` the screen: it is the borrower if it is still in front (true); an
-    /// answer that comes after it left the front is not its own (review I2).
+    /// `dispd` gave `job` the screen: it is the borrower if it is still in front and the
+    /// screen was never taken back from it (true); an answer that comes after it left the
+    /// front is not its own (review I2).
     pub fn borrowed(&mut self, job: u32) -> bool {
-        if self.front == Some(job) {
+        if self.front == Some(job) && self.jobs.get(&job).is_some_and(|j| !j.taken_back) {
             self.borrower = Some(job);
             return true;
         }
@@ -313,7 +326,12 @@ impl Jobs {
     /// interrupt (spec §9.5), if anything was borrowed.
     pub fn taken_back(&mut self) -> Vec<Out> {
         match self.borrower.take() {
-            Some(_) => vec![Out::Event(SessionEvent::Interrupt)],
+            Some(job) => {
+                if let Some(j) = self.jobs.get_mut(&job) {
+                    j.taken_back = true;
+                }
+                vec![Out::Event(SessionEvent::Interrupt)]
+            }
             None => Vec::new(),
         }
     }

@@ -18,8 +18,7 @@ use sumi_blit::Format;
 use sumi_glyphs::{GlyphCache, fill};
 use sumi_proto::screen::LOG_SCREEN;
 use sumi_style::{
-    ANSI, BAR_HEIGHT_PX, FACE, INK, INK_DIM, Rgb, SEAL, STATUS_WARN, TERM_BG, TERM_FG,
-    TERM_PADDING_PX,
+    ANSI, BAR_HEIGHT_PX, FACE, INK, Rgb, SEAL, STATUS_WARN, TERM_BG, TERM_FG, TERM_PADDING_PX,
 };
 
 use crate::state::{Mark, State};
@@ -121,8 +120,8 @@ pub fn row(state: &State, hostname: &str, clock: &str) -> Row {
             Span::plain(label, INK)
         });
     }
-    left.push(Span::plain(" │ ", INK_DIM));
-    left.push(Span::plain("6 —", INK_DIM));
+    left.push(Span::plain(" │ ", INK));
+    left.push(Span::plain("6 —", INK));
     left.push(Span::plain("   ", INK));
     left.push(if front == LOG_SCREEN {
         Span::front("12 log")
@@ -290,6 +289,9 @@ mod tests {
         let two = r.left.iter().find(|s| s.boxed).unwrap();
         assert_eq!((two.text.as_str(), two.fg, two.bg), ("2", TERM_BG, TERM_FG));
         assert_eq!(span(&r, "Sumi").fg, INK);
+        // The decided look: ink text, but for the front box, the seal and `12 log`.
+        assert_eq!(span(&r, "│").fg, INK);
+        assert_eq!(span(&r, "6 —").fg, INK);
         assert!(
             r.left
                 .iter()

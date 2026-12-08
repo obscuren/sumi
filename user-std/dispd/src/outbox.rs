@@ -9,6 +9,10 @@
 //!   lost, as they would be past the input driver's own queue (D3). The first input dropped
 //!   for a connection is reported once (`deliver` returns [`Delivered::FirstDrop`]), so the
 //!   program logs it once.
+//! - **But not a key's release** (the final fix wave, ruled (c)). The releases in a dropped
+//!   `Input` (`release_held`'s on a switch among them) are owed, at most [`HELD_MAX`] keys,
+//!   and written as `Input` once the connection is clear: after `Front` or `Back`, before any
+//!   new input. A screen never keeps a key down that was let go while it was not reading.
 //! - **`Shown`, `Front` and `Back` are owed until written.**
 //!   - A screen waits for `Shown` before it draws again (plan 7c Review Focus 2). It answers
 //!     `Front` with a whole-screen damage (ruling H6).
@@ -32,7 +36,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::state::Event;
+use sumi_proto::input::KEY;
+use sumi_proto::screen::{MAX_INPUTS, ScreenInput};
+
+use crate::state::{Event, HELD_MAX};
 
 /// Why a write to a screen failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,13 +73,24 @@ struct Owed {
     place: Option<Event>,
     /// An unwritten `TakeBack`.
     take_back: bool,
+    /// Key releases in `Input` that was dropped, one per key, oldest first.
+    releases: Vec<ScreenInput>,
     /// Whether an `Input` was dropped for it already (logged once).
     dropped: bool,
 }
 
 impl Owed {
     fn any(&self) -> bool {
-        self.shown.is_some() || self.place.is_some() || self.take_back
+        self.shown.is_some() || self.place.is_some() || self.take_back || !self.releases.is_empty()
+    }
+
+    /// Keeps the key releases in a dropped `Input`.
+    fn keep_releases(&mut self, events: &[ScreenInput]) {
+        for e in events.iter().filter(|e| e.kind == KEY && e.value == 0) {
+            if self.releases.len() < HELD_MAX && !self.releases.iter().any(|r| r.code == e.code) {
+                self.releases.push(*e);
+            }
+        }
     }
 }
 
@@ -94,14 +112,17 @@ impl Outbox {
         let owed = self.owed.entry(conn).or_default();
         let clear = flush(conn, owed, send);
         let result = match event {
-            Event::Input(_) => {
+            Event::Input(ref events) => {
                 if clear && send(conn, &event) != Err(Unsent::Full) {
                     Delivered::Sent
-                } else if owed.dropped {
-                    Delivered::Dropped
                 } else {
-                    owed.dropped = true;
-                    Delivered::FirstDrop
+                    owed.keep_releases(events);
+                    if owed.dropped {
+                        Delivered::Dropped
+                    } else {
+                        owed.dropped = true;
+                        Delivered::FirstDrop
+                    }
                 }
             }
             Event::Shown | Event::Presented => {
@@ -156,7 +177,8 @@ impl Outbox {
 }
 
 /// Writes what `owed` holds for `conn`, `Front` or `Back` (or `Lost` or `Regained`) first,
-/// then `TakeBack`, then `Shown` (or `Presented`), until a write finds the channel full. Whether nothing is owed now.
+/// then the key releases, then `TakeBack`, then `Shown` (or `Presented`), until a write finds
+/// the channel full. Whether nothing is owed now.
 fn flush(
     conn: u64,
     owed: &mut Owed,
@@ -167,6 +189,14 @@ fn flush(
             return false;
         }
         owed.place = None;
+    }
+    while !owed.releases.is_empty() {
+        let n = owed.releases.len().min(MAX_INPUTS);
+        let batch = Event::Input(owed.releases[..n].to_vec());
+        if send(conn, &batch) == Err(Unsent::Full) {
+            return false;
+        }
+        owed.releases.drain(..n);
     }
     if owed.take_back {
         if send(conn, &Event::TakeBack) == Err(Unsent::Full) {
@@ -263,7 +293,8 @@ mod tests {
 
     /// I1: screen 1's channel is filled with input (it is busy and not reading); its `Shown`
     /// is owed, not lost. A switch to 2 owes it `Back`, and 2 gets its `Front` at once. When 1
-    /// reads again, the next pass gives it `Back` and `Shown`, and no input sent after them.
+    /// reads again, the next pass gives it `Back`, the release of the key it lost (ruled (c))
+    /// and `Shown`, and no input sent after them.
     /// Switching back gives it `Front`. The first dropped input is reported once.
     #[test]
     fn a_full_screen_still_gets_shown() {
@@ -323,7 +354,11 @@ mod tests {
         let old = ch.read(101);
         assert!(old.iter().all(is_input), "{old:?}");
         run(&mut s, &mut out, &mut ch);
-        assert_eq!(ch.read(101), [Event::Back, Event::Shown]);
+        // With the release of Super, held on 1 when the switch began (ruled (c)).
+        let got = ch.read(101);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!((&got[0], &got[2]), (&Event::Back, &Event::Shown), "{got:?}");
+        assert_eq!(releases(&got[1..2]), [usage::LEFT_SUPER], "{got:?}");
         assert!(!out.owes());
         // Back to 1: `Front`, and input reaches it again.
         for (code, value) in [
@@ -339,6 +374,107 @@ mod tests {
         let got = ch.read(101);
         assert_eq!(got[0], Event::Front, "{got:?}");
         assert!(got[1..].iter().any(is_input), "{got:?}");
+    }
+
+    fn releases(events: &[Event]) -> Vec<u16> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Input(v) => Some(v),
+                _ => None,
+            })
+            .flatten()
+            .filter(|i| i.kind == input::KEY && i.value == 0)
+            .map(|i| i.code)
+            .collect()
+    }
+
+    /// Ruled (c): key releases dropped while a screen's channel is full are owed, not lost.
+    /// Screen 1's channel is full when Shift is pressed (dropped) and when the switch to 2
+    /// sends 1 the release of every key held there: once 1 reads again it gets `Back`, then
+    /// those releases, before any new input. A plain release dropped while the screen in front
+    /// stalls is owed the same way.
+    #[test]
+    fn dropped_releases_are_owed() {
+        let mut s = State::new(Config {
+            width: 64,
+            height: 32,
+            full_height: 62,
+            log_frames: false,
+            crash_key: false,
+        });
+        let mut out = Outbox::default();
+        let mut ch = Channels::new();
+        assert_eq!(s.attach(101, 1, [1; 16]), sumi_proto::OK);
+        assert_eq!(s.attach(102, 2, [2; 16]), sumi_proto::OK);
+        run(&mut s, &mut out, &mut ch);
+        assert_eq!(ch.read(101), [Event::Front]);
+        // `A` is pressed and reaches 1; then 1 stops reading and its channel fills.
+        s.input(&key(0x04, 1));
+        run(&mut s, &mut out, &mut ch);
+        for _ in 0..64 * 64 {
+            s.input(&motion());
+        }
+        run(&mut s, &mut out, &mut ch);
+        assert_eq!(ch.queues[&101].len(), CAP);
+        // Shift is pressed (dropped), then Super+F2: 1's releases (Shift, `A`, Super) are
+        // dropped with its `Back` owed.
+        s.input(&key(usage::LEFT_SHIFT, 1));
+        for (code, value) in [(usage::LEFT_SUPER, 1), (0x3B, 1)] {
+            s.input(&key(code, value));
+        }
+        run(&mut s, &mut out, &mut ch);
+        assert_eq!(s.front(), 2);
+        for (code, value) in [(0x3B, 0), (usage::LEFT_SUPER, 0), (usage::LEFT_SHIFT, 0)] {
+            s.input(&key(code, value));
+        }
+        s.input(&key(0x05, 1));
+        run(&mut s, &mut out, &mut ch);
+        assert!(out.owes());
+        // 1 reads: `Back`, then the releases it lost, and no input after them.
+        let old = ch.read(101);
+        assert!(old.iter().all(is_input), "{old:?}");
+        run(&mut s, &mut out, &mut ch);
+        let got = ch.read(101);
+        assert_eq!(got.first(), Some(&Event::Back), "{got:?}");
+        let mut released = releases(&got[1..]);
+        released.sort_unstable();
+        assert_eq!(
+            released,
+            [0x04, usage::LEFT_SHIFT, usage::LEFT_SUPER],
+            "{got:?}"
+        );
+        assert!(got[1..].iter().all(is_input), "{got:?}");
+        assert!(!out.owes());
+        // Back on 1, it stalls again while `B` is held there: the release is owed, and comes
+        // before the next input once 1 reads.
+        for (code, value) in [
+            (usage::LEFT_SUPER, 1),
+            (0x3A, 1),
+            (0x3A, 0),
+            (usage::LEFT_SUPER, 0),
+        ] {
+            s.input(&key(code, value));
+        }
+        run(&mut s, &mut out, &mut ch);
+        assert_eq!(s.front(), 1);
+        s.input(&key(0x05, 0));
+        s.input(&key(0x06, 1));
+        run(&mut s, &mut out, &mut ch);
+        ch.read(101);
+        for _ in 0..64 * 64 {
+            s.input(&motion());
+        }
+        run(&mut s, &mut out, &mut ch);
+        s.input(&key(0x06, 0));
+        run(&mut s, &mut out, &mut ch);
+        ch.read(101);
+        s.input(&key(0x07, 1));
+        run(&mut s, &mut out, &mut ch);
+        let got = ch.read(101);
+        assert_eq!(releases(&got[..1]), [0x06], "{got:?}");
+        assert_eq!(releases(&got[1..]), Vec::<u16>::new(), "{got:?}");
+        assert!(got.len() >= 2, "the new press follows: {got:?}");
     }
 
     /// Owed events go first: a later `Front` or `Back` replaces an owed one, and input waits

@@ -258,7 +258,8 @@ fn read_stable_retries_until_equal() {
         REG_YEAR => 0x26,
         REG_STATUS_B => H24,
         _ => 0xFF,
-    });
+    })
+    .expect("two readings agree");
     assert_eq!(c.seconds, 0x59);
     assert_eq!(c.century, None);
     assert_eq!(c.status_b, H24);
@@ -271,7 +272,8 @@ fn read_stable_retries_until_equal() {
 
 #[test]
 fn read_stable_is_bounded() {
-    // A clock that never settles: ten comparisons, then the last reading, no hang.
+    // A clock that never settles: ten comparisons, then no reading (a torn read is no time),
+    // and no hang.
     let mut n = 0u32;
     let mut reads = 0u32;
     let c = read_stable(|reg| {
@@ -286,12 +288,69 @@ fn read_stable_is_bounded() {
             _ => 0,
         }
     });
+    assert_eq!(c, None);
     assert_eq!(
         n, 11,
         "the first reading, then ten tries that each read once more"
     );
     assert!(reads < 10_000);
-    assert_eq!(c.seconds, 11);
-    // A flag stuck at update-in-progress is bounded too.
-    let _ = read_stable(|reg| if reg == REG_STATUS_A { 0x80 } else { 0 });
+}
+
+#[test]
+fn read_stable_gives_up_on_a_stuck_update_flag() {
+    // A flag stuck at update-in-progress: the registers are never to be trusted, so no
+    // reading, after one bounded wait, and no time register read.
+    let (mut status_reads, mut others) = (0u32, 0u32);
+    let c = read_stable(|reg| {
+        if reg == REG_STATUS_A {
+            status_reads += 1;
+            0x80
+        } else {
+            others += 1;
+            0
+        }
+    });
+    assert_eq!(c, None);
+    assert_eq!(status_reads, UIP_READS);
+    assert_eq!(others, 0);
+}
+
+#[test]
+fn rejects_dates_no_clock_shows() {
+    let leap = Cmos {
+        seconds: 0,
+        minutes: 0,
+        hours: 0x12,
+        day: 0x29,
+        month: 0x02,
+        year: 0x28,
+        century: None,
+        status_b: 0,
+    };
+    // 2028-02-29 12 AM, BCD, 12-hour: a leap day, midnight.
+    assert_eq!(to_unix(&leap), Some(unix(2028, 2, 29, 0, 0, 0)));
+    // February 30th, even in a leap year; the 29th in 2026, a common year.
+    assert_eq!(to_unix(&Cmos { day: 0x30, ..leap }), None);
+    assert_eq!(to_unix(&Cmos { year: 0x26, ..leap }), None);
+    // 12-hour hours 0 and 13, in BCD, with and without the PM flag.
+    for hours in [0x00, 0x13, PM, 0x13 | PM] {
+        assert_eq!(to_unix(&Cmos { hours, ..leap }), None, "hours {hours:#x}");
+    }
+    // A BCD digit above 9 in any register.
+    assert_eq!(
+        to_unix(&Cmos {
+            minutes: 0x5A,
+            ..leap
+        }),
+        None
+    );
+    assert_eq!(to_unix(&Cmos { day: 0x2F, ..leap }), None);
+    assert_eq!(to_unix(&Cmos { year: 0xB0, ..leap }), None);
+    assert_eq!(
+        to_unix(&Cmos {
+            century: Some(0x2A),
+            ..leap
+        }),
+        None
+    );
 }

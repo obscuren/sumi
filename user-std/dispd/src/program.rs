@@ -108,8 +108,12 @@ struct Pixels {
 
 impl Pixels {
     fn image(&self, width: u32, height: u32) -> Image<'_> {
-        // SAFETY: `addr` maps `bytes` ≥ `width · height · 4` bytes for as long as `self`
-        // lives (unmapped only in `drop`), and `dispd` never writes through it.
+        // SAFETY: `addr` maps `bytes` ≥ `width · height · 4` bytes for as long as `self` lives
+        // (unmapped only in `drop`), and `dispd` never writes through it. The buffer's console maps
+        // the same memory and may write it while this shared slice lives: a cross-process race the
+        // Rust model cannot express, accepted because `u32` has no invalid values, so the worst it
+        // gives is a torn picture, and by the drawing rule (plan 7c Review Focus 2) the console
+        // does not draw between a `Present` and its `Shown`, which is when `dispd` copies.
         let pixels =
             unsafe { std::slice::from_raw_parts(addr_ptr(self.addr), (width * height) as usize) };
         Image {
@@ -170,6 +174,8 @@ struct Device {
     conn: Option<Handle>,
     /// When it is tried again (no connection).
     retry_at: Option<u64>,
+    /// A failed open was logged in this outage (once per device per outage, T4-M5).
+    failure_said: bool,
 }
 
 /// Everything the loop works on.
@@ -301,11 +307,23 @@ impl Display {
             match ns::open(self.view, dev.path, 0, deadline_after(REOPEN_NS)) {
                 Ok((conn, _)) => {
                     dev.conn = Some(conn);
+                    dev.failure_said = false;
                     let name = dev.name;
                     self.say(format_args!("{name} open again"));
                     self.watch(i);
                 }
-                Err(_) => self.later(i),
+                Err(status) => {
+                    // Said once an outage: its input is lost until the device opens (D7).
+                    if !dev.failure_said {
+                        dev.failure_said = true;
+                        let (name, path) = (dev.name, dev.path);
+                        self.say(format_args!(
+                            "cannot open the {name} again ({path}: {}); trying again",
+                            StatusName(status)
+                        ));
+                    }
+                    self.later(i);
+                }
             }
         }
     }
@@ -632,10 +650,11 @@ impl Display {
         }
     }
 
-    /// `TAKE_BACK` from the screen connection `conn`: the job that borrowed ended. When that
-    /// was its program ending, its channels have closed by now too (the console heard of the
-    /// job's end through another of its handles closing): the borrow ends for that reason, as
-    /// it would have without the console's word (D11), and is logged so.
+    /// `TAKE_BACK` from the screen connection `conn`: the job that borrowed ended, or left
+    /// the front (another job was set in front, or none). When it was the program ending, its
+    /// channels have closed by now too (the console heard of the job's end through another of
+    /// its handles closing): the borrow ends for that reason, as it would have without the
+    /// console's word (D11), and is logged so. Otherwise the console ended it.
     fn console_ends_borrow(&mut self, conn: u64) {
         let n = self.state.screen_of(conn);
         let closed = self
@@ -1123,6 +1142,7 @@ fn run() -> u8 {
                 key: KEY_KBD,
                 conn: None,
                 retry_at: None,
+                failure_said: false,
             },
             Device {
                 path: "/dev/mouse0",
@@ -1130,6 +1150,7 @@ fn run() -> u8 {
                 key: KEY_MOUSE,
                 conn: None,
                 retry_at: None,
+                failure_said: false,
             },
         ],
         wall_s: 0,
@@ -1154,6 +1175,8 @@ fn run() -> u8 {
         if d.devices[i].conn.is_some() {
             d.watch(i);
         } else {
+            // `open_device` said why: the outage's one line.
+            d.devices[i].failure_said = true;
             d.later(i);
         }
     }
