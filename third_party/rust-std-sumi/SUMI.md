@@ -19,7 +19,9 @@ workspace) and are built by `cargo xtask build`/`test` like every other program
 1. `ensure` reads `NIGHTLY`, checks `rustup run <nightly> rustc --version` (failing with the
    install command above) and that `rust-src` is there.
 2. It hashes (FNV-1a, over every file's path and bytes) this folder, `user/sumi-sys`,
-   `crates/sumi-abi` and `crates/sumi-proto`, and uses
+   `crates/sumi-abi` and `crates/sumi-proto`, and the text of the crates manifest it will
+   generate (made from the root manifest's `[workspace.package]`, so an edition bump is a new
+   copy too), and uses
    `target/sumi/toolchain/<nightly>-<hash>/`. A folder with its `.done` stamp is used as it
    is; other `<nightly>-*` folders are removed first.
 3. It copies the nightly's whole sysroot there with `cp -cR` (an APFS clone: about 514 MB,
@@ -147,7 +149,8 @@ Every edit to an upstream file, each for the reason given:
   `current_exe` (the plan's `os.rs`); `io/error` has no fallback. `thread` takes Sumi's
   `Thread`, `sleep`, `yield_now`, `available_parallelism` and the stack size, and
   upstream's unsupported `current_os_id` and `set_name`.
-- `std/src/sys/exit.rs`: `exit` is `sumi_sys::exit` (the fallback would abort).
+- `std/src/sys/exit.rs`: `exit` is `pal::exit`: it flushes the log's pending line, then
+  `sumi_sys::exit` (the fallback would abort).
 - `std/src/sys/env_consts.rs`: `std::env::consts::OS` is `"sumi"` (the fallback leaves it
   empty), no family, no library or executable suffixes.
 - `std/src/sys/sync/futex/mod.rs`: the futex API is `pal::sumi::futex`; `target_os =
@@ -170,8 +173,9 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   never returned, behind a futex lock. A process has one heap, so the spec's intent holds
   (ruling G16; Task 7 records it in the follow-ups).
 - **Thread-local blocks and thread stacks** come from `std`'s own region,
-  `0x6800_0000_0000` up to `0x8000_0000_0000` (ruling G11; `sumi-rt`'s `vm` docs say so
-  too), clear of `sumi-rt`'s heap, `vm` region and `spawn_thread` stacks
+  `0x6800_0000_0000` up to `0x7FFF_0000_0000` (4 GiB below the main stack's guard page: the
+  kernel puts the main stack just under the top of user space; ruling G11; `sumi-rt`'s `vm`
+  docs say so too), clear of `sumi-rt`'s heap, `vm` region and `spawn_thread` stacks
   (`0x6000_0000_0000`): ranges with a guard page after each. A range whose object is
   unmapped (its thread joined or reaped) goes on a free list and is mapped again by the next
   request of its size before the region grows past its last range (Task 5 fix round, I2).
@@ -184,11 +188,25 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   the heap cannot hold it. The process exits rather than run without its handles, which are
   still in the unread message; it cannot log why, since `debug_log` is one of them: its
   supervisor's line (`… crashed (exited with 102)`) is the logged line. `selftest`'s
-  `std_start_out_of_memory` checks it. 141 (`EXIT_PIPE_CLOSED`, Unix's 128 + `SIGPIPE`): a
+  `std_start_out_of_memory` checks it. Only those two allocations give 102: after the read,
+  `startup::init` builds the handle table and copies the arguments and environment with
+  allocations that cannot fail, so a job that is nearly full there aborts with 101. (A job
+  that cannot hold its own arguments cannot run.) A `no_std` `sumi-rt` program whose heap
+  cannot hold an oversize bootstrap message exits 102 too. 141 (`EXIT_PIPE_CLOSED`, Unix's 128 + `SIGPIPE`): a
   write to `fd:1` whose reader is gone ends the process at once and quietly (Review
   Focus 3), so `yes | head -1` ends as on Unix instead of panicking with "failed printing
   to stdout"; on `fd:2` or a pipe it is `BrokenPipe`. `std-rules`' `stdout_reader_gone`
   checks it.
+- **Paths from the environment.** `std::env::temp_dir()` is `$TMPDIR`, else `/tmp` (which
+  need not exist: no file system makes it before plan 7d); `std::env::home_dir()` is `$HOME`,
+  else `None` (no account database is read, so a program started without `HOME` has
+  no home). `current_exe` is `Unsupported`.
+- **Limits.** The main thread runs on the kernel's 64 KiB stack (`USER_STACK_SIZE`, one page
+  of guard below it), not Unix's 8 MiB; a deep recursion faults at the guard and the process
+  is killed. A program that needs more runs its work on a `std::thread` with a larger
+  `stack_size`. `thread::Builder::stack_size` is honoured (rounded up to whole pages, at
+  least 16 KiB); one the job cannot hold is `NoMemory` and takes no addresses from the region
+  (the object is made first).
 - **stdio.** `fd:0`, `fd:1`, `fd:2` when the process has them. The name says what the handle
   speaks (spec §11.4, decided by the builder): `fd:N` is a stream (`stream_read` and
   `stream_write`, waiting on the signal on `ShouldWait`; a read of a closed stream is the
@@ -206,9 +224,9 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   threads opening at once each get their own answer: `std-rules`' `parallel_opens`
   (Review Focus 5). The connection's queue holds 64 messages: an `Open` that finds it full
   waits for `SIG_WRITABLE` and is written again, never failing with `WouldBlock`
-  (`opens_outrun_the_queue`: 80 opens at once). Requests on an opened connection (`Stat`, `Read`, `ReadDir`, `GetVmo`)
-  carry a fresh `txid`, and a reply with another one is dropped. Waits have no deadline,
-  as a read on Unix; a server that is gone ends them. Statuses map to `ErrorKind`s:
+  (`opens_outrun_the_queue`: 80 opens at once). Requests on an opened connection (`Stat`,
+  `Read`, `ReadDir`, `GetVmo`) carry a fresh `txid`, and a reply with another one is dropped.
+  Waits have no deadline, as a read on Unix; a server that is gone ends them. Statuses map to `ErrorKind`s:
   `NOT_FOUND` `NotFound`, `NOT_DIR` `NotADirectory`, `BAD_PATH` `InvalidInput`,
   `ACCESS_DENIED` `PermissionDenied`, `UNSUPPORTED` `Unsupported`, `BUSY` `ResourceBusy`,
   `TimedOut`'s and `PeerClosed`'s codes `TimedOut` and `BrokenPipe`, others `Other` (ruling

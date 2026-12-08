@@ -150,7 +150,8 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// [`rights::WAIT`]) whose first and only message is its bootstrap: the handles listed in
 /// `args.handles`, in order, with `args.names` then `args.startup` as the bytes (see
 /// [`SpawnArgs::names`] and [`SpawnArgs::startup`]; a reader splits them after the
-/// `nhandles`-th NUL). The kernel carries the start-up bytes unread. The other end is closed. The message is stamped by the kernel (pid 0, uid 0, gid 0) and,
+/// `nhandles`-th NUL). The kernel carries the start-up bytes unread. The other end is closed.
+/// The message is stamped by the kernel (pid 0, uid 0, gid 0) and,
 /// unlike other messages, may carry up to [`SPAWN_MAX_HANDLES`] handles. The child acts as the
 /// caller's identity when `args.identity` is null, and as `args.identity` otherwise.
 ///
@@ -168,7 +169,8 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// or `AccessDenied` (spawning as another identity needs the identity authority with
 /// [`rights::SPAWN_AS`]); `Invalid` if `identity.ngroups` passes [`MAX_GROUPS`]; `Fault` if
 /// the handle list, the names or the name are not readable, `out_process` is not writable, or
-/// the start-up bytes are not readable; `Invalid` if the name is not UTF-8 or holds a character [`process_name_ok`]
+/// the start-up bytes are not readable; `Invalid` if the name is not UTF-8 or holds a
+/// character [`process_name_ok`]
 /// refuses, the names do not match the handles, or two
 /// handles have the same name (checked before any handle moves); for a
 /// listed handle `BadHandle`, `AccessDenied` (no
@@ -177,7 +179,8 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// another process, `Invalid` if the image is not a valid executable, `NoMemory` if the job has
 /// no room for the rest of the child, `Fault` if the start-up bytes stopped being readable
 /// since they were checked (another thread unmapped them), `Invalid` if the job (or a job
-/// above it) has been killed ([`SYS_JOB_KILL`]), `NoMemory` if the caller's handle table is full, and `Fault` if
+/// above it) has been killed ([`SYS_JOB_KILL`]), `NoMemory` if the caller's handle table is
+/// full, and `Fault` if
 /// `out_process` stopped being writable since it was checked (another thread unmapped it).
 /// On any error no process starts.
 pub const SYS_SPAWN: u64 = 19;

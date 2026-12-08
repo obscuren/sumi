@@ -230,7 +230,10 @@
 //!    APIC pages and the per-function DMA table. The job accounts lock (`object::job`'s
 //!    `ACCOUNTS`) is a leaf taken by every charge and release, from under any lock here: one
 //!    walk of the claims up or down the job chain, at most 33 levels, nothing taken, allocated
-//!    or dropped under it.
+//!    or dropped under it. The log ring's lock (`log_ring::RING`), the log readers' registry
+//!    (`object::log::READERS`) and the random generator's lock (`random::GENERATOR`) are leaves
+//!    too (invariant L6 orders the leaves among themselves; `GENERATOR` is taken with no other
+//!    lock held).
 //!
 //! **Interrupt context** takes few of them ([`deferred`]): the tick takes its own core's timer
 //! queue (to look at the root, released at once) and, to kick, its deferred-work thread's

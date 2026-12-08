@@ -150,7 +150,9 @@
 //! port claims (`ioport`), the rejected I/O APIC pages (`ioapic`), the per-function DMA table
 //! (`dma`), a core's pending-interrupt list (`sched::deferred`), a job's lists lock (`job`)
 //! and the job accounts lock (`job::ACCOUNTS`, taken by every charge and release, from under
-//! any of these) are leaves; under the job's lists lock only `Weak` upgrades and list edits
+//! any of these), the log ring's lock (`log_ring::RING`), the log readers' registry
+//! (`object::log::READERS`) and the random generator's lock (`random::GENERATOR`) are leaves
+//! (invariant L6 gives their order among themselves); under the job's lists lock only `Weak` upgrades and list edits
 //! (which may allocate) happen, and under the accounts lock only one walk of the claims up or
 //! down the job chain. A port's lock also nests a taker's thread lock and a run queue's (`port`'s
 //! "Oldest waiter first").

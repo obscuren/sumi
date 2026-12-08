@@ -3,9 +3,9 @@
 //! ktest-only flag), so the fault comes from writing the new process's handle, the last step
 //! before the child would start, or from copying the start-up bytes into the bootstrap message
 //! the kernel has made: each spawn must be `Fault`, the child must never start (`job` lists no
-//! process), and the handle listed for the child must stay here. Its bootstrap passes `debug_log`, `job` and `elf` (an
-//! image that would run until killed). Exits with 0 if every check held, otherwise with the
-//! number of the first that failed.
+//! process), and the handle listed for the child must stay here. Its bootstrap passes
+//! `debug_log`, `job` and `elf` (an image that would run until killed). Exits with 0 if every
+//! check held, otherwise with the number of the first that failed.
 #![no_std]
 #![no_main]
 
