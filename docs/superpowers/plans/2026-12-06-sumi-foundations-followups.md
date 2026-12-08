@@ -423,6 +423,13 @@ Today's services barely allocate across threads, so nothing is needed now. When 
 
 At the console's idle prompt ("waiting for the login service", before `logind` existed), QEMU with `-smp 4` and multi-threaded TCG used **about 270% of the host's CPU, steadily**, measured with `top` a minute after boot. The Mac's fan was audible. Cores do idle with `sti; hlt` (`kernel/src/sched/mod.rs` `idle_loop`), and the 250 Hz periodic timer on each core (`TIMER_HZ`, `kernel/src/arch/x86_64/apic.rs`) cannot explain three busy host cores, so something in Sumi stays busy at an idle prompt. Suspects: a service polling instead of waiting on a port (the console retrying the missing login service, the status-row clock), a loop that yields instead of blocking, or the screen being composed and copied every frame when nothing changed. Find it with a per-thread run-time count (which threads run while idle), then fix it. Afterwards, a tickless idle (no timer tick while a core has nothing to run) cuts the remaining cost; it matters for the Raspberry Pi's power use too.
 
+## Two ideas from another hobby OS (side chat 2026-12-08, owner picked these two)
+
+Seen in hama-jp/sumi-os-claude-fable-5-2, an unrelated one-prompt OS that also happens to be called Sumi. Ideas only; that repository has no license, so none of its code.
+
+- **Display watchdog.** If the compositor (today `dispd`, later Kami) has not finished a frame for a set time while work is waiting (their choice: 20 s), stop with the panic page instead of a silently frozen screen. Needs a heartbeat the kernel can see, and care that it stays quiet while the screen is idle (see Idle CPU).
+- **vmmouse absolute pointer under QEMU.** QEMU's VMware pointer port reports absolute coordinates, so the guest pointer follows the host pointer with no click-to-grab and no Ctrl-Alt-G to escape. A small driver beside PS/2 input; QEMU-only, so it is a development convenience, and it needs only I/O port access (a narrow capability, never a root check). Alternatives: `-device usb-tablet` once xHCI exists, or virtio-input.
+
 ## Dev tooling (any time)
 
 **xtask**
