@@ -3,7 +3,9 @@
 //! carries out what it answers ([`Action`]), in order.
 //!
 //! - **Start** (the dialogue's job is in front): the screen's mark goes to `login`
-//!   ([`Mark::Login`]) before the first prompt, `sumi login: `.
+//!   ([`Mark::Login`]) and its user to nobody ([`Action::NoUser`]: a session a crashed
+//!   `logind` left on the status row is not shown over the prompt) before the first prompt,
+//!   `sumi login: `.
 //! - **A name** (a line; an empty one asks again), then `password: ` with echo off; the
 //!   password's line ends with a line break of the dialogue's own (nothing echoed it) and echo
 //!   on again, and goes to `accountd` ([`Action::Verify`], answered later as
@@ -15,7 +17,11 @@
 //!   [`DELAY_NS`] (2 s; `accountd` adds its own rate limit), input typed meanwhile is dropped,
 //!   `login incorrect` is logged (`LOG_WARN`, naming the user only if the name is an
 //!   account's, else `unknown user`: a password typed as the name is never logged, ruling
-//!   T4-I1) and printed, and the prompt comes again.
+//!   T4-I1), the screen and its scrollback are cleared ([`CLEAR`]: nor is it left for the next
+//!   person at the console), `login incorrect` is printed, and the prompt comes again.
+//! - **Type-ahead**: keys typed between the name's Return and the terminal's taking echo off
+//!   are echoed (the terminal applies `SET_MODES` in order with its input); the password
+//!   prompt is printed only once echo is off, so a user who waits for it is never echoed.
 //! - **Ctrl+C** (an interrupt event: the dialogue keeps `keys_as_events`) while a name or a
 //!   password is asked clears the dialogue: echo on, the prompt again. While a password is being
 //!   checked, or during the delay, it changes nothing: the check runs to its end and the delay
@@ -32,6 +38,10 @@ pub const LOGIN_PROMPT: &str = "sumi login: ";
 pub const PASSWORD_PROMPT: &str = "password: ";
 /// What a refused login prints (after [`DELAY_NS`]).
 pub const INCORRECT: &str = "login incorrect\n";
+/// What clears the screen and its scrollback before [`INCORRECT`] (final review M2): the
+/// reset `consoled` does at a hang-up. What was typed, a password at the name prompt perhaps,
+/// is not left for the next person at the console.
+pub const CLEAR: &str = "\x1b[H\x1b[2J\x1b[3J";
 /// What a login past [`SESSIONS_MAX`] prints.
 pub const TOO_MANY: &str = "too many sessions\n";
 /// The wait after a refused password before the dialogue goes on (decided: 2 s).
@@ -110,6 +120,10 @@ pub enum Input<'a> {
 pub enum Action {
     /// Sets the screen's mark (on `/admin/display/marks`, with the console's ticket).
     Mark(Mark),
+    /// Clears the screen's user (`SET_USER` with no name, on the marks connection): the status
+    /// row names nobody while the dialogue runs, whatever an earlier `logind` left there (final
+    /// review M1).
+    NoUser,
     /// Turns the job's echo on or off (`SET_MODES`; the prompt after it waits for the answer).
     Echo(bool),
     /// Prints this on the terminal.
@@ -117,7 +131,9 @@ pub enum Action {
     /// Asks `accountd` (`VERIFY`); the answer comes back as [`Input::Verified`] with `check`.
     Verify {
         check: u64,
-        name: String,
+        /// As typed: perhaps a password typed at the name prompt, so cleared when dropped
+        /// (task 4 review M6).
+        name: Zeroizing<String>,
         password: Password,
     },
     /// Comes back as [`Input::Waited`] after this many nanoseconds.
@@ -137,10 +153,10 @@ enum State {
     Idle,
     /// Asking for the name.
     Name,
-    /// Asking for `name`'s password.
-    Password { name: String },
+    /// Asking for `name`'s password (`name` as typed, cleared when dropped).
+    Password { name: Zeroizing<String> },
     /// The password is with `accountd` (check number `check`).
-    Checking { name: String, check: u64 },
+    Checking { name: Zeroizing<String>, check: u64 },
     /// Refused: waiting out the delay; `who` is what the log line names.
     Delay { who: String },
     /// A session started.
@@ -205,13 +221,17 @@ impl Dialogue {
         let (next, actions) = match (state, input) {
             (State::Idle, Input::Start) => (
                 State::Name,
-                vec![Action::Mark(Mark::Login), Action::Write(LOGIN_PROMPT)],
+                vec![
+                    Action::Mark(Mark::Login),
+                    Action::NoUser,
+                    Action::Write(LOGIN_PROMPT),
+                ],
             ),
             (State::Name, Input::Line(line)) => match chomp(line) {
                 [] => (State::Name, vec![Action::Write(LOGIN_PROMPT)]),
                 name => (
                     State::Password {
-                        name: String::from_utf8_lossy(name).into_owned(),
+                        name: Zeroizing::new(String::from_utf8_lossy(name).into_owned()),
                     },
                     vec![Action::Echo(false), Action::Write(PASSWORD_PROMPT)],
                 ),
@@ -258,7 +278,7 @@ impl Dialogue {
                         vec![
                             Action::Log(
                                 Level::Warn,
-                                format!("too many sessions for {name} on {n}"),
+                                format!("too many sessions for {} on {n}", name.as_str()),
                             ),
                             Action::Write(TOO_MANY),
                             Action::Write(LOGIN_PROMPT),
@@ -289,6 +309,7 @@ impl Dialogue {
                 vec![
                     Action::Flush,
                     Action::Log(Level::Warn, format!("login incorrect for {who} on {n}")),
+                    Action::Write(CLEAR),
                     Action::Write(INCORRECT),
                     Action::Write(LOGIN_PROMPT),
                 ],
@@ -337,7 +358,7 @@ mod tests {
                 name,
                 password: p,
             } => {
-                assert_eq!(name, "test");
+                assert_eq!(name.as_str(), "test");
                 assert_eq!(p.0.as_slice(), chomp(password));
                 Some(*check)
             }
@@ -361,9 +382,14 @@ mod tests {
         let mut d = Dialogue::new(2);
         assert!(!d.wants_line());
         let a = d.step(Input::Start);
+        // The status row names nobody (final review M1: a user a crashed `logind` left there).
         assert_eq!(
             a,
-            vec![Action::Mark(Mark::Login), Action::Write(LOGIN_PROMPT)]
+            vec![
+                Action::Mark(Mark::Login),
+                Action::NoUser,
+                Action::Write(LOGIN_PROMPT)
+            ]
         );
         assert!(d.wants_line());
         // An empty line asks again.
@@ -404,6 +430,9 @@ mod tests {
             vec![
                 Action::Flush,
                 Action::Log(Level::Warn, "login incorrect for test on 2".into()),
+                // Final review M2: what was typed (a password at the name prompt, perhaps)
+                // leaves the screen and its scrollback before the next person comes.
+                Action::Write(CLEAR),
                 Action::Write(INCORRECT),
                 Action::Write(LOGIN_PROMPT),
             ]
@@ -431,7 +460,7 @@ mod tests {
         );
         assert_eq!(
             writes(&d.step(Input::Waited)),
-            vec![INCORRECT, LOGIN_PROMPT]
+            vec![CLEAR, INCORRECT, LOGIN_PROMPT]
         );
         // An answer to an old check, or one that comes twice, changes nothing.
         assert_eq!(
@@ -457,7 +486,7 @@ mod tests {
             .iter()
             .find_map(|a| match a {
                 Action::Verify { check, name, .. } => {
-                    assert_eq!(name, TYPED, "the check asks for the name typed");
+                    assert_eq!(name.as_str(), TYPED, "the check asks for the name typed");
                     Some(*check)
                 }
                 _ => None,

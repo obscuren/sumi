@@ -4,7 +4,11 @@
 //!
 //! - **`/admin/login`** (published as its bare path): each console hands its session connection
 //!   over (`ATTACH_CONSOLE`), answered at once (ruling K19: nothing here ever waits on a
-//!   console, `accountd` or `dispd`; every answer comes as a packet on the one port). A new
+//!   console, `accountd` or `dispd`; every answer comes as a packet on the one port). Starting a
+//!   session does wait on `nsd` (reading `/svc` and `/dev`, deriving the view, the programs,
+//!   each with a 2 s deadline, and `std`'s spawn, with none: task 4 review M7): a hung `nsd`
+//!   stops everything anyway, and a console's handover may be given up and tried again
+//!   meanwhile. A new
 //!   handover from a console ends whatever that console had before (its dialogue, or its
 //!   session, whose terminal is gone). A console whose screen was attached again sends
 //!   `RETICKET` (ruling K20): the dialogue or session of that console with the old ticket takes
@@ -14,8 +18,9 @@
 //!   the job's modes for the echo; Ctrl+C arrives as an event (`keys_as_events`, which a job
 //!   starts with). The screen is marked `login` (invariant D8) only while it runs. Ctrl+D on an
 //!   empty line ends the job's input: `logind` hangs up, and the console asks again.
-//! - **A session** ([`session`]): an app of its own, made in `logind`'s job, a fifth of what
-//!   `logind` does not keep for itself ([`logind::budget`]); its probe names its app first,
+//! - **A session** ([`session`]): an app of its own, made in a console slot of `logind`'s job
+//!   that holds its start reserved, a fifth of what `logind` does not keep for itself
+//!   ([`logind::budget`]); its probe names its app first,
 //!   then the shell starts in a leaf job inside it, as the user with the session connection,
 //!   the dialogue's job
 //!   and a view of its own, and no log handle (invariant A4). When the shell ends, however it
@@ -271,8 +276,11 @@ mod program {
         pub port: Handle,
         /// A connection to the root of `logind`'s view.
         pub view: Handle,
-        /// Its job (with `APP`): sessions are made in it.
+        /// Its job (with `APP`): the console slots are made in it.
         pub job: Handle,
+        /// The console slots (final review I1): a job each, a session's start reserved, and
+        /// whether a session is in it.
+        pub slots: Vec<(Handle, bool)>,
         pub authority: Handle,
         verify: Client,
         marks: Client,
@@ -323,9 +331,13 @@ mod program {
         /// taken as no account's: the check and its verdict come back, for the caller to give.
         #[must_use]
         pub fn look_up(&mut self, check: Check, verdict: Verdict) -> Option<(Check, Verdict)> {
-            let sent = encode(|b| LookupName { name: &check.name }.encode(b))
+            // The name may be a password typed at the wrong prompt: its request is cleared
+            // when dropped (task 4 re-review N1).
+            let mut buf = Zeroizing::new(vec![0u8; 4096]);
+            let sent = LookupName { name: &check.name }
+                .encode(&mut buf)
                 .map_err(|s| format!("{}", StatusName(s)))
-                .and_then(|mut b| self.accounts.send(self.view, self.port, &mut b));
+                .and_then(|n| self.accounts.send(self.view, self.port, &mut buf[..n]));
             match sent {
                 Ok(txid) => {
                     self.lookups.insert(txid, (check, verdict));
@@ -583,6 +595,7 @@ mod program {
             port,
             view,
             job,
+            slots: Vec::new(),
             authority,
             verify: Client::new(VERIFY_PATH, KEY_VERIFY),
             marks: Client::new(MARKS_PATH, KEY_MARKS),
@@ -597,6 +610,7 @@ mod program {
             access: BTreeMap::new(),
             buf: vec![0u8; sumi_abi::MSG_MAX_BYTES],
         };
+        logind.make_slots();
         loop {
             let packet = match port_wait(port, WAIT_FOREVER) {
                 Ok(p) => p,

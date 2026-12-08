@@ -136,11 +136,12 @@
 //!     holds `/svc/devices` connections until the next open is refused (`NoMemory`; exactly
 //!     63 held beside the control connection, opening on while `devd` reads closes of earlier
 //!     ones); [`GRANT_REFUSALS`] grants are then each `NoMemory` with no handle, while a
-//!     `Grant` naming another app is `OK` (it counts for that app). With [`ROOM_PROBES`] of
-//!     the held connections closed (and a `List` behind the closes), as many more
-//!     `/admin/devices` connections open (had the refusals kept their channels, `devd`'s
-//!     handle table would be full from about the 2000th on, and it would stall on those
-//!     opens: checked by making the refusal path leak both ends). With the `/svc/devices`
+//!     `Grant` naming another app is `OK` (it counts for that app). That grant is the room
+//!     check: had the refusals kept their channels, `devd`'s handle table would be full from
+//!     about the 2000th on, and its `channel_create` would fail (`NoMemory`; task 1 review
+//!     minor 1). With [`ROOM_PROBES`] of the held connections closed (and a `List` behind the
+//!     closes), as many more `/admin/devices` connections open; the closes free the slots
+//!     those opens need, so they alone would not catch the leak. With the `/svc/devices`
 //!     connections and the probes closed (and a `List` behind the closes, so `devd` has read
 //!     them), 63 `Grant { "i8042", ACTION_RESTART, app }` in a row are each `OK` with one
 //!     handle. Another grant and another `/svc/devices` open are refused `NoMemory`: grants
@@ -2150,15 +2151,16 @@ fn grant_at_cap(
         }
     }
     // A grant counts for the app it names (ruling K4), not for the asker's: one for an app no
-    // program has is served while this one is at its cap.
+    // program has is served while this one is at its cap. It is also the room check: had the
+    // refusals kept their channels (two handles each), `devd`'s handle table would be full and
+    // this grant's channel could not be made (task 1 review minor 1).
     match ask_grant(admin, OTHER_APP)? {
         Ok(granted) => close(&[granted]),
         Err(s) => return Err(format!("a grant for another app: {}", st(s))),
     }
-    // `devd` still has room: had the refusals kept their channels (two handles each), its
-    // handle table would be full, and it could not take the server end of another connection
-    // (it would stall on the open, which then times out here). The probes count for this app
-    // (ruling K2): room for them first, and a `List` behind the closes.
+    // More control connections open. The probes count for this app (ruling K2): room for them
+    // first, and a `List` behind the closes. Those closes also free the `devd` slots the
+    // probes need, so the grant above, not the probes, is what catches a leaking refusal path.
     let kept = held.len() - ROOM_PROBES;
     close(&held[kept..]);
     held.truncate(kept);

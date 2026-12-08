@@ -1152,7 +1152,8 @@ fn shipped_configs_load() {
     assert_eq!(selftest.limits.frames, None);
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
     let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
-    for config in [&normal, &test, &login] {
+    let consoles = load(include_str!("../../../user/testconf/consoles.conf")).unwrap();
+    for config in [&normal, &test, &login, &consoles] {
         reserves_fit(config, &drivers).unwrap();
         // No shipped node may start apps of its own (hardening §4.6, decided: `selftest` and
         // `devd` included) but the login service, whose sessions are apps (plan 7d Task 4).
@@ -1168,7 +1169,7 @@ fn shipped_configs_load() {
 
 /// The accounts service (plan 7d Task 2) as the plan gives it, the same in the normal and the
 /// login boots: `private` (its hash file), its three paths, and a cap that holds one Argon2id
-/// check (19 MiB) with a reserve for it (ruling K7). In the login boot (ruling K8) the order is
+/// check (19 MiB) with a reserve for its whole start (ruling K7; final review I1). In the login boot (ruling K8) the order is
 /// the normal one (ruling K16) with the boot's checks after it: `checker` and `verifytest`,
 /// which keeps the verify path, never the admin one, and holds no grant (plan 7d Task 4).
 #[test]
@@ -1192,7 +1193,11 @@ fn accountd_is_configured() {
         );
         assert_eq!(a.limits.frames, Some(Amount::Exact(16384)));
         assert_eq!(a.limits.max_priority, Some(16));
-        assert_eq!(a.limits.reserve_frames, Some(Amount::Exact(2048)));
+        // Its whole start, Argon2's working memory included (final review I1).
+        assert_eq!(
+            a.limits.reserve_frames,
+            Some(Amount::Exact(sumi_accounts::ACCOUNTD_RESERVE_FRAMES))
+        );
         assert_eq!(
             a.limits.reserve_kernel_bytes,
             Some(Amount::Exact(512 << 10))
@@ -1251,9 +1256,10 @@ fn accountd_is_configured() {
 }
 
 /// `ramfsd` (plan 7d Task 3): the same in the normal and the login configs; its cap is the one
-/// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/dev` whole
-/// for the wall clock (ruling K15); it comes after `accountd`, whose path its view keeps, and
-/// only it publishes `/tmp` and `/home`.
+/// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` (the
+/// accounts it makes homes for, `/boot/etc/passwd`: final review M5) and `/dev` whole for the
+/// wall clock (ruling K15), and no `/svc/accounts` (nothing it does waits on `accountd`); only
+/// it publishes `/tmp` and `/home`.
 #[test]
 fn ramfsd_is_configured() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
@@ -1264,7 +1270,7 @@ fn ramfsd_is_configured() {
         assert_eq!(r.program.as_deref(), Some("/boot/bin/ramfsd"));
         assert_eq!(r.restart, Restart::Always);
         assert!(r.grants.is_empty());
-        assert_eq!(r.ns, ["/boot", "/svc/accounts", "/dev"]);
+        assert_eq!(r.ns, ["/boot", "/dev"]);
         assert_eq!(
             r.publish,
             [
@@ -1281,7 +1287,7 @@ fn ramfsd_is_configured() {
         );
         assert_eq!(r.limits.reserve_kernel_bytes, Some(Amount::Exact(2 << 20)));
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
-        assert!(at("devd") < at("ramfsd") && at("accountd") < at("ramfsd"));
+        assert!(at("devd") < at("ramfsd"));
         let publishers: Vec<&str> = config
             .nodes
             .iter()
@@ -1297,9 +1303,17 @@ fn ramfsd_is_configured() {
 }
 
 /// The root job's pools under QEMU's 512 MiB (the boot logs `root job: 56 MiB kernel heap,
-/// 98562 frames`; the frames vary a little with the ramdisk's size), rounded down.
-const ROOT_FRAMES: u64 = 98_000;
+/// N frames`; N shrinks as the ramdisk grows: 97031 normal, 96682 services, 96848 consoles,
+/// 96641 login at phase 7d's close), rounded down.
+const ROOT_FRAMES: u64 = 96_000;
 const ROOT_KERNEL_BYTES: u64 = 56 << 20;
+
+/// The most of the root's pools the reserves may take together (final review I1): the rest is
+/// what every job shares above its reserve (sessions, files, the display side; their caps
+/// overcommit it by design, a follow-up). Phase 7d's reserves: 31 610 frames and 28 MiB of
+/// kernel heap in the normal configuration, the largest.
+const RESERVES_MAX_FRAMES: u64 = ROOT_FRAMES / 2;
+const RESERVES_MAX_KERNEL_BYTES: u64 = ROOT_KERNEL_BYTES / 4 * 3;
 
 /// An amount when it is exact; a share is known only once the job is made.
 fn exact(amount: Option<Amount>) -> u64 {
@@ -1358,7 +1372,7 @@ fn children_of<'a>(node: &Node, config: &'a Config, drivers: &'a Config) -> Vec<
 /// pools). At the root, under QEMU's 512 MiB: `nsd`'s reserve (`nsd_reserve()`, from its
 /// budgets), `init`'s, every node's exact reserve, every supervisor's and `grants = job`
 /// node's own leaf, and every driver's reserve, all summed (no nesting assumed), fit the
-/// pools. And for every node with an exact cap, its own leaf's reserve and its children's
+/// pools with a margin: at most half the frames and 3/4 of the kernel heap (final review I1). And for every node with an exact cap, its own leaf's reserve and its children's
 /// floors fit that cap, else making the last child's job would be refused.
 fn reserves_fit(config: &Config, drivers: &Config) -> Result<(), String> {
     let (nsd_frames, nsd_bytes) = sumi_ns::nsd_reserve();
@@ -1374,11 +1388,15 @@ fn reserves_fit(config: &Config, drivers: &Config) -> Result<(), String> {
             bytes += SELF_RESERVE_KERNEL_BYTES;
         }
     }
-    if frames > ROOT_FRAMES {
-        return Err(format!("the reserves sum to {frames} frames"));
+    if frames > RESERVES_MAX_FRAMES {
+        return Err(format!(
+            "the reserves sum to {frames} frames, past half the root's {ROOT_FRAMES}"
+        ));
     }
-    if bytes > ROOT_KERNEL_BYTES {
-        return Err(format!("the reserves sum to {bytes} kernel bytes"));
+    if bytes > RESERVES_MAX_KERNEL_BYTES {
+        return Err(format!(
+            "the reserves sum to {bytes} kernel bytes, past 3/4 of the root's {ROOT_KERNEL_BYTES}"
+        ));
     }
     for node in config.nodes.iter().chain(&drivers.nodes) {
         let children = children_of(node, config, drivers);
@@ -1432,6 +1450,16 @@ fn reserves_fit_catches_what_does_not() {
     // Past the pools.
     assert!(!fits(
         "[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = reserve_frames:90000\n"
+    ));
+    // Within the pools, but past the margin (final review I1).
+    assert!(fits(
+        "[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = reserve_frames:30000\n"
+    ));
+    assert!(!fits(
+        "[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = reserve_frames:50000\n"
+    ));
+    assert!(!fits(
+        "[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = reserve_kernel_bytes:40M\n"
     ));
 }
 

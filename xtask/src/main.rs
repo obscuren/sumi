@@ -483,7 +483,7 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     // Files in RAM (plan 7d Task 3): a home for root, the one account.
     qemu::Step::Seen {
         tag: "ramfsd",
-        text: "1 homes; 64 MiB and 65536 files per user",
+        text: "1 homes; 64 MiB and at most 43662 files per user",
     },
     qemu::Step::Seen {
         tag: "devdemo",
@@ -1198,7 +1198,7 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     // Plan 7d Task 3: homes for root, `test` and `guest`.
     qemu::Step::Seen {
         tag: "ramfsd",
-        text: "3 homes; 64 MiB and 65536 files per user",
+        text: "3 homes; 64 MiB and at most 43662 files per user",
     },
     // Plan 7d Task 2: the verify connection, and the hash file hidden.
     qemu::Step::Seen {
@@ -1367,6 +1367,11 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "init",
         text: "dispd crashed",
+    },
+    // Console 3's dialogue gets its mark back from the new `dispd` (task 4 review M10).
+    qemu::Step::SeenAfter {
+        tag: "dispd",
+        text: "screen 3 mark login",
     },
     qemu::Step::Expect {
         tag: "dispd",
@@ -1737,6 +1742,8 @@ const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("init", "privd ended"),
     ("privd", "failed ("),
     ("privd", "refusing everything"),
+    // A policy name `accountd` never answered for (final review I2).
+    ("privd", "match nobody"),
     ("init", "consoles crashed"),
     ("init", "checker crashed"),
     ("init", "checker ended"),

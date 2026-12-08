@@ -1,21 +1,32 @@
-//! What `logind`'s job holds (ruling T4-I3): its own process, and one session a console.
+//! What `logind`'s job holds (ruling T4-I3; final review I1): its own process, and one session
+//! a console.
 //!
 //! Sessions are one per console and there are [`CONSOLES`] consoles, so each session's job is
 //! capped at an equal part of what `logind`'s job has left past `logind`'s own share:
-//! `(cap in force − OWN) / CONSOLES`, in frames and in kernel bytes. The sessions together
-//! can never take `logind`'s own share, nor one console's session another's: every free
-//! console can always start a login, and `logind` cannot run out because sessions are full.
-//! `logind`'s job reserves its own share at its parent (`reserve_frames`,
-//! `reserve_kernel_bytes` in its config, pinned to [`OWN_FRAMES`] and [`OWN_KERNEL_BYTES`] by
-//! `tests/budget.rs`).
+//! `(cap in force − OWN) / CONSOLES`, in frames and in kernel bytes. Against `logind`'s cap,
+//! then, the sessions together can never take `logind`'s own share, nor one console's session
+//! another's.
+//!
+//! Against the machine's pool (caps may sum past it, J9), what holds is what is reserved. A
+//! job's reserve covers its whole subtree: the claims of everything in it draw on it first, so
+//! a reserve on `logind`'s job alone would be spent by the first session that grows. So
+//! `logind` makes one *slot* job a console at its start ([`slot_limits`]: a session's caps,
+//! and [`START_FRAMES`] and [`START_KERNEL_BYTES`] reserved), and each session's job is made
+//! inside a free slot. A slot's reserve is claimed when it is made and stays its own: another
+//! session's growth cannot spend it, so a free console can always start its session's probe
+//! and its shell's leaf (whose reserve it holds), however full the pool is. `logind`'s job
+//! reserves its own share and the five starts at its parent ([`RESERVE_FRAMES`],
+//! [`RESERVE_KERNEL_BYTES`], pinned to its config by `tests/budget.rs`), so the slots are
+//! made within it. What a session runs past its start draws on the pool like any app.
 //!
 //! `OWN` is sized from a measurement of the `std` binary under load: in the login boot (five
 //! consoles handed over, two sessions, a `dispd` restart and its reattachments), `logind`'s
 //! own use (its job's `job_usage` less its sessions' jobs') peaked at [`MEASURED_FRAMES`]
 //! frames and [`MEASURED_KERNEL_BYTES`] of kernel heap between packets. A session's start
 //! takes more for a moment, which that measurement does not see: the probe's and the shell's
-//! programs as memory objects of its quota (each under [`PROGRAM_PAGES_MAX`]), and the views'
-//! deposits ([`VIEW_PAGES`] each, one a session). `OWN` is at least twice the sum.
+//! programs as memory objects of its quota (each under [`PROGRAM_PAGES_MAX`]; `process_spawn`
+//! copies each into `logind`'s kernel heap as well), and the views' deposits ([`VIEW_PAGES`]
+//! each, one a session). `OWN` is at least twice the sum.
 
 use sumi_abi::JobLimits;
 
@@ -35,6 +46,20 @@ pub const VIEW_PAGES: u64 = 16;
 pub const OWN_FRAMES: u64 = 2048;
 /// `logind`'s own share of its job: kernel bytes.
 pub const OWN_KERNEL_BYTES: u64 = 2 << 20;
+/// The shell's leaf job's reserves (decided: as a supervisor's own leaf).
+pub const SHELL_RESERVE_FRAMES: u64 = 512;
+pub const SHELL_RESERVE_KERNEL_BYTES: u64 = 256 << 10;
+/// What a session's probe may hold while it runs beside the shell's leaf (a process of
+/// `logind`'s program, whose image is `logind`'s memory object: its stack, page tables, data
+/// and a small heap; its kernel stack and objects).
+pub const PROBE_FRAMES: u64 = 128;
+pub const PROBE_KERNEL_BYTES: u64 = 256 << 10;
+/// A session's start, which its console's slot reserves: its shell's leaf and its probe.
+pub const START_FRAMES: u64 = SHELL_RESERVE_FRAMES + PROBE_FRAMES;
+pub const START_KERNEL_BYTES: u64 = SHELL_RESERVE_KERNEL_BYTES + PROBE_KERNEL_BYTES;
+/// `logind`'s job's reserve at its parent: its own share and every console's start.
+pub const RESERVE_FRAMES: u64 = OWN_FRAMES + CONSOLES * START_FRAMES;
+pub const RESERVE_KERNEL_BYTES: u64 = OWN_KERNEL_BYTES + CONSOLES * START_KERNEL_BYTES;
 
 /// The most frames `logind` itself may use at once: the measured peak, two programs being
 /// spawned and every session's view.
@@ -49,5 +74,15 @@ pub fn session_limits(in_force: &JobLimits) -> JobLimits {
         frames: in_force.frames.saturating_sub(OWN_FRAMES) / CONSOLES,
         max_priority: SESSION_PRIORITY,
         ..JobLimits::UNLIMITED
+    }
+}
+
+/// The limits of a console's slot below `logind`'s job, whose caps in force are `in_force`: a
+/// session's caps, and its start reserved.
+pub fn slot_limits(in_force: &JobLimits) -> JobLimits {
+    JobLimits {
+        reserve_frames: START_FRAMES,
+        reserve_kernel_bytes: START_KERNEL_BYTES,
+        ..session_limits(in_force)
     }
 }

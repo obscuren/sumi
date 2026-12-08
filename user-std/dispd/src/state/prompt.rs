@@ -137,8 +137,9 @@ impl State {
         OK
     }
 
-    /// The asker of box `id` went away (`privd` cancels a box whose requester left, ruling
-    /// T5-I1): the box is dropped with no answer, a shown one logged `box on N withdrawn`.
+    /// The asker of box `id` closed it with no answer: the box is dropped, a shown one logged
+    /// `box on N withdrawn`. `privd` closes it when the requester left (ruling T5-I1), at its
+    /// own 120 s deadline, and by ending; the log line names all three (task 5 rereview).
     pub fn prompt_gone(&mut self, id: u64) {
         for (i, screen) in self.screens.iter_mut().enumerate() {
             match screen.boxes.iter().position(|b| b.id == id) {

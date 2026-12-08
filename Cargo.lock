@@ -376,6 +376,7 @@ name = "sumi-config"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-accounts",
  "sumi-ns",
  "sumi-proto",
  "sumi-ramfs",

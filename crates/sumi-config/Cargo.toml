@@ -14,5 +14,7 @@ sumi-proto = { path = "../sumi-proto" }
 [dev-dependencies]
 # `reserves_fit` sums `nsd`'s reserve, which `sumi-ns` computes from its budgets.
 sumi-ns = { path = "../sumi-ns" }
+# `accountd_is_configured` pins `accountd`'s reserve to its start (Argon2's working memory).
+sumi-accounts = { path = "../sumi-accounts" }
 # `ramfsd_is_configured` pins `ramfsd`'s cap to the one its limits are divided from.
 sumi-ramfs = { path = "../sumi-ramfs" }

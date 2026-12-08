@@ -577,3 +577,60 @@ fn refused_statuses() {
     assert_eq!(Refused::Invalid.status(), from_error(Error::Invalid));
     assert_eq!(Refused::Full.status(), NO_SPACE);
 }
+
+/// Final fix wave (task 2 review M1): `Debug` of the accounts never shows a hash.
+#[test]
+fn debug_hides_the_hashes() {
+    let a = accounts();
+    let phc = a.hash_of("test").unwrap().to_string();
+    let shown = std::format!("{a:?}");
+    assert!(shown.contains("test"), "{shown}");
+    assert!(!shown.contains(&phc), "{shown}");
+    assert!(!shown.contains("argon2id"), "{shown}");
+}
+
+/// Task 2 review M4: the rate limit's key is the account's own name for a known account (a
+/// `VERIFY` of its name, a `CHANGE_OWN` of the stamp's uid's user) and one shared key for
+/// every name that is no account's.
+#[test]
+fn limit_keys_are_per_account() {
+    let a = accounts();
+    assert_eq!(limit_key(a.user_by_name("test")), "test");
+    assert_eq!(limit_key(a.user_by_uid(1001)), "guest");
+    assert_eq!(limit_key(a.user_by_name("nobody")), UNKNOWN_KEY);
+    assert_eq!(limit_key(a.user_by_name("sumi-test-password")), UNKNOWN_KEY);
+    assert_eq!(limit_key(a.user_by_uid(7)), UNKNOWN_KEY);
+}
+
+/// Task 2 review M8: one rule for a new password everywhere: not empty, at most
+/// `PASSWORD_MAX`.
+#[test]
+fn new_passwords_are_not_empty() {
+    assert!(!new_password_ok(b""));
+    assert!(new_password_ok(b"x"));
+    assert!(new_password_ok(&[b'a'; PASSWORD_MAX]));
+    assert!(!new_password_ok(&[b'a'; PASSWORD_MAX + 1]));
+}
+
+/// Final review I1: `accountd`'s reserve holds its whole start, Argon2's working memory
+/// included.
+#[test]
+fn accountd_reserve_holds_its_start() {
+    assert_eq!(u64::from(PARAMS.m_kib) / 4, 4864);
+    assert_eq!(ACCOUNTD_START_FRAMES, 4864 + 2048);
+    assert_eq!(ACCOUNTD_RESERVE_FRAMES, ACCOUNTD_START_FRAMES);
+}
+
+/// Final review M5: `ramfsd` makes a home for `root` and for every person (uid 1000 and up)
+/// of `etc/passwd`, however far apart their uids are; system accounts get none.
+#[test]
+fn homes_for_root_and_every_person() {
+    let passwd = "root:0:0:root:/home/root:/boot/bin/fude\n\
+                  daemon:5:5::/:/boot/bin/fude\n\
+                  test:1000:1000::/home/test:/boot/bin/fude\n\
+                  far:60000:60000::/home/far:/boot/bin/fude\n\
+                  late:999:999::/home/late:/boot/bin/fude\n";
+    let users = parse_passwd(passwd).unwrap();
+    let names: Vec<&str> = files::with_homes(&users).map(|u| u.name.as_str()).collect();
+    assert_eq!(names, ["root", "test", "far"]);
+}

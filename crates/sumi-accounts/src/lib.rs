@@ -64,6 +64,36 @@ pub const T_MAX: u32 = 16;
 pub const SALT_LEN: usize = 16;
 /// The longest password (protocol `accounts`' limit too).
 pub const PASSWORD_MAX: usize = 256;
+/// The first uid of a person (spec §16.2: 0 root, 1–999 system, 1000 and up people): xtask
+/// refuses a person below it, and `ramfsd` makes a home for `root` and for every account from
+/// it up.
+pub const FIRST_PERSON: u32 = 1000;
+/// The key `accountd`'s rate limit shares among every name with no account ([`limit_key`]).
+pub const UNKNOWN_KEY: &str = "?";
+
+/// What `accountd` holds once started, in 4 KiB frames, besides what it serves: Argon2's
+/// working memory for [`PARAMS`] (taken once at start, ruling T2-I1: 19 MiB, 4864 frames)
+/// and its program, stacks and heap (2048, about the frames it held before the working memory
+/// was taken at start; task 2's re-review).
+pub const ACCOUNTD_START_FRAMES: u64 = PARAMS.m_kib as u64 / 4 + 2048;
+/// `accountd`'s `reserve_frames` in every configuration (pinned by `sumi-config`'s
+/// `accountd_is_configured`): its whole start (final review I1), so that it can start again,
+/// and serve, whatever else has taken the machine's pool.
+pub const ACCOUNTD_RESERVE_FRAMES: u64 = 6912;
+const _: () = assert!(ACCOUNTD_RESERVE_FRAMES >= ACCOUNTD_START_FRAMES);
+
+/// Whether `password` may be an account's new password: 1 to [`PASSWORD_MAX`] bytes, the same
+/// rule in xtask (the first accounts) and in `accountd` (`CHANGE_OWN`, `SET_PASSWORD`).
+pub fn new_password_ok(password: &[u8]) -> bool {
+    (1..=PASSWORD_MAX).contains(&password.len())
+}
+
+/// The key of `accountd`'s rate limit for a check of `account`'s password: the account's own
+/// name (`VERIFY` of a name, or `CHANGE_OWN` of the stamp's user), or [`UNKNOWN_KEY`] for every
+/// name that is no account's (Review Focus 1: per user, never per connection).
+pub fn limit_key(account: Option<&User>) -> &str {
+    account.map_or(UNKNOWN_KEY, |u| u.name.as_str())
+}
 
 /// Why a hash could not be made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,8 +313,9 @@ impl Refused {
     }
 }
 
-/// The users, groups and hashes `accountd` keeps (see the crate docs).
-#[derive(Clone, Debug, Default)]
+/// The users, groups and hashes `accountd` keeps (see the crate docs). Its `Debug` leaves the
+/// hashes out.
+#[derive(Clone, Default)]
 pub struct Accounts {
     users: Vec<User>,
     groups: Vec<Group>,
@@ -297,6 +328,16 @@ pub struct Accounts {
 pub struct LoadError {
     pub file: &'static str,
     pub line: files::Line,
+}
+
+impl core::fmt::Debug for Accounts {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Accounts")
+            .field("users", &self.users)
+            .field("groups", &self.groups)
+            .field("hashes", &self.hashes.len())
+            .finish()
+    }
 }
 
 impl Accounts {

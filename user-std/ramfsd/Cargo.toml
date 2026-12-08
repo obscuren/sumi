@@ -18,6 +18,8 @@ bench = false
 
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
+# The accounts that get a home: `/boot/etc/passwd` read with its parser (final review M5).
+sumi-accounts = { path = "../../crates/sumi-accounts" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-ramfs = { path = "../../crates/sumi-ramfs" }
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

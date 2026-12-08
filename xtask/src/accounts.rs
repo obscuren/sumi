@@ -124,6 +124,11 @@ pub fn parse(file: &str, text: &str) -> Result<Vec<Account>, String> {
         if uid == 0 {
             return Err(err("uid 0 is root's"));
         }
+        // Uids 1–999 are the system's, 1000 and up people's (spec §16.2); `ramfsd` makes homes
+        // only for people (final review M5).
+        if uid < sumi_accounts::FIRST_PERSON {
+            return Err(err("uid under 1000 is a system uid"));
+        }
         let mut list = Vec::new();
         for g in groups.split(',').filter(|g| !g.is_empty()) {
             if !files::valid_name(g) {
@@ -433,12 +438,16 @@ mod tests {
         };
         refused("root:5:5::/s::pw\n", "root is made by xtask");
         refused("a:0:5::/s::pw\n", "uid 0 is root's");
+        // 1–999 are system uids (spec §16.2): a person gets no home there (final review M5).
+        refused("a:5:5::/s::pw\n", "uid under 1000 is a system uid");
+        refused("a:999:999::/s::pw\n", "uid under 1000 is a system uid");
+        assert!(parse("f", "a:1000:5::/s::pw\n").is_ok());
         refused("a:x:5::/s::pw\n", "bad uid");
-        refused("a:5:+5::/s::pw\n", "bad gid");
-        refused("a:5:5::/s:Bad:pw\n", "bad group name");
-        refused("a:5:5::/s::\n", "empty password");
+        refused("a:1005:+5::/s::pw\n", "bad gid");
+        refused("a:1005:5::/s:Bad:pw\n", "bad group name");
+        refused("a:1005:5::/s::\n", "empty password");
         refused(
-            &format!("a:5:5::/s::{}\n", "p".repeat(257)),
+            &format!("a:1005:5::/s::{}\n", "p".repeat(257)),
             "password too long",
         );
         // Two users with one uid: caught when the files are checked.

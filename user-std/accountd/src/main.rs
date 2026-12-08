@@ -23,7 +23,7 @@
 //!   `AccessDenied`.
 //!
 //! Password checks (`VERIFY`, `CHANGE_OWN`) go through the rate limit per user name
-//! ([`Gate`], invariant A2): a name with no account shares one key ([`UNKNOWN`]) and verifies a
+//! ([`Gate`], invariant A2): a name with no account shares one key (`sumi_accounts::limit_key`, host-tested) and verifies a
 //! dummy hash, so it takes the time a wrong password takes. Argon2 runs on a worker thread,
 //! one check at a time for the whole service, so lookups are answered meanwhile, all in one
 //! working memory ([`Memory`], `PARAMS`' 19 MiB) made at start: a check or a new hash never
@@ -42,7 +42,10 @@ use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use sumi_accounts::limit::{Gate, Submitted};
-use sumi_accounts::{Accounts, Memory, PARAMS, Refused, SALT_LEN, Zeroizing, check_password};
+use sumi_accounts::{
+    Accounts, Memory, PARAMS, Refused, SALT_LEN, Zeroizing, check_password, limit_key,
+    new_password_ok,
+};
 use sumi_proto::accounts::{
     self, ADD_USER, AddUser, CHANGE_OWN, ChangeOwn, GROUP, GROUPS_OF, GetGroup, GroupKey,
     GroupReply, GroupsOf, GroupsReply, LOOKUP_NAME, LOOKUP_UID, LookupName, LookupUid, ME,
@@ -66,8 +69,6 @@ const KEY_TIMER: u64 = 1;
 const KEY_DONE: u64 = 2;
 /// The worker's stack: Argon2's memory is on the heap, its own frames are small.
 const WORKER_STACK: usize = 256 << 10;
-/// The limiter key of every name with no account (no user name has a `?`).
-const UNKNOWN: &str = "?";
 /// The nodes `init` publishes (`verify:/admin/accounts/verify`, `admin:/admin/accounts/admin`).
 const VERIFY_NODE: &str = "verify";
 const ADMIN_NODE: &str = "admin";
@@ -292,6 +293,8 @@ impl Accountd {
                 Err(s) => s,
             },
             CHANGE_OWN => match ChangeOwn::decode(msg) {
+                // One rule for a new password (task 2 review M8): not empty.
+                Ok(m) if !new_password_ok(m.new) => from_error(Error::Invalid),
                 Ok(m) => {
                     // The stamp's uid's user, never a name the client gives.
                     let Some(user) = self.accounts.user_by_uid(info.stamp.uid) else {
@@ -306,7 +309,7 @@ impl Accountd {
                         password: Zeroizing::new(m.old.to_vec()),
                         new: Some(Zeroizing::new(m.new.to_vec())),
                     };
-                    let key = user.name.clone();
+                    let key = limit_key(Some(user)).to_string();
                     return self.submit(&key, pending);
                 }
                 Err(s) => s,
@@ -327,10 +330,7 @@ impl Accountd {
             Err(s) => return Some(Reply::status(header, s)),
         };
         // A name with no account shares one key and checks the dummy hash.
-        let key = match self.accounts.user_by_name(m.name) {
-            Some(u) => u.name.clone(),
-            None => UNKNOWN.to_string(),
-        };
+        let key = limit_key(self.accounts.user_by_name(m.name)).to_string();
         let pending = Pending {
             conn,
             header: *header,
@@ -379,6 +379,7 @@ impl Accountd {
                 .and_then(|m| self.accounts.set_groups(m.name, &m.groups).map_err(refused)),
             SET_PASSWORD => match SetPassword::decode(msg) {
                 Ok(m) if self.accounts.user_by_name(m.name).is_none() => Err(NOT_FOUND),
+                Ok(m) if !new_password_ok(m.new) => Err(from_error(Error::Invalid)),
                 Ok(m) => {
                     // Spent now: a second request on this connection is refused while the
                     // hash is made.
@@ -611,13 +612,14 @@ fn worker(jobs: Receiver<Job>, done: Sender<Done>, port: Handle, mut memory: Mem
             reserved: 0,
             data: [0; 4],
         };
-        // A full port (or one the job cannot pay for) is tried again; the loop also takes
-        // finished checks whenever it wakes.
-        for _ in 0..100 {
-            if port_queue(port, &packet).is_ok() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        // A full port (or one the job cannot pay for) is tried again until it takes the
+        // packet (task 2 review M2: a result left in the channel unannounced would hold its
+        // name's next checks, and a login, until something else woke the loop); the loop also
+        // takes finished checks whenever it wakes.
+        let mut wait_ms = 10;
+        while port_queue(port, &packet).is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+            wait_ms = (wait_ms * 2).min(500);
         }
     }
 }
@@ -635,18 +637,28 @@ fn handle(a: &mut Accountd, server: &mut Server, packet: &Packet) {
 }
 
 /// The hash file's text from its memory object: read in chunks until a read fails (past its
-/// end), trailing zeros (the page's rest) cut.
-fn read_private(vmo: Handle) -> Result<String, String> {
-    let mut text = Vec::new();
-    let mut chunk = vec![0u8; CHUNK];
+/// end), trailing zeros (the page's rest) cut. Every buffer that held hash bytes is cleared
+/// when it goes (task 2 review M6): the chunk, and each smaller text the growing one leaves.
+fn read_private(vmo: Handle) -> Result<Zeroizing<String>, String> {
+    let mut text = Zeroizing::new(Vec::new());
+    let mut chunk = Zeroizing::new(vec![0u8; CHUNK]);
     let mut at = 0u64;
     while at < HASHES_MAX && vmo_read(vmo, at, &mut chunk).is_ok() {
+        if text.capacity() - text.len() < CHUNK {
+            let mut bigger = Zeroizing::new(Vec::with_capacity((text.len() * 2).max(4 * CHUNK)));
+            bigger.extend_from_slice(&text);
+            text = bigger;
+        }
         text.extend_from_slice(&chunk);
         at += CHUNK as u64;
     }
     let end = text.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     text.truncate(end);
-    String::from_utf8(text).map_err(|_| "the hash file is not UTF-8".to_string())
+    let bytes = std::mem::take(&mut *text);
+    String::from_utf8(bytes).map(Zeroizing::new).map_err(|e| {
+        drop(Zeroizing::new(e.into_bytes()));
+        "the hash file is not UTF-8".to_string()
+    })
 }
 
 fn load(hashes: Handle) -> Result<Accounts, String> {
@@ -655,7 +667,7 @@ fn load(hashes: Handle) -> Result<Accounts, String> {
     };
     let passwd = read("/boot/etc/passwd")?;
     let group = read("/boot/etc/group")?;
-    let hashes = Zeroizing::new(read_private(hashes)?);
+    let hashes = read_private(hashes)?;
     Accounts::load(&passwd, &group, &hashes)
         .map_err(|e| format!("bad {} line {}: {}", e.file, e.line.line, e.line.why))
 }

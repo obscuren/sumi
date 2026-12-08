@@ -19,7 +19,7 @@ use std::os::sumi::handle::IntoRawHandle;
 use std::os::sumi::startup;
 use std::process::ExitCode;
 
-use sumi_accounts::Zeroizing;
+use sumi_accounts::{PASSWORD_MAX, Zeroizing};
 use sumi_proto::accounts::{ChangeOwn, SetPassword};
 use sumi_proto::header::Header;
 use sumi_proto::privilege::ACCOUNTS_CHANGE;
@@ -29,8 +29,9 @@ use sumi_rt::supervise::StatusName;
 use sumi_rt::{Error, Handle, call, deadline_after, handle_close, ns, privilege};
 
 const SECOND: u64 = 1_000_000_000;
-/// How long a password check may take (`accountd`'s rate limit may delay it).
-const CALL_NS: u64 = 30 * SECOND;
+/// How long a password check may take: `accountd`'s rate limit (up to 30 s) plus the hash
+/// (task 5 review M6).
+const CALL_NS: u64 = 60 * SECOND;
 /// How long the grant may take: the user answers the admin box meanwhile.
 const GRANT_NS: u64 = 300 * SECOND;
 
@@ -121,7 +122,9 @@ impl Drop for NoEcho {
 fn read_secret(prompt: &str) -> Option<Zeroizing<String>> {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
-    let mut line = Zeroizing::new(String::new());
+    // Room for the longest password and its line end up front: a growing `String` would
+    // free earlier copies unzeroed (task 5 review M11). The stdin buffer keeps its own copy.
+    let mut line = Zeroizing::new(String::with_capacity(PASSWORD_MAX + 2));
     let n = std::io::stdin().lock().read_line(&mut line).ok()?;
     // The newline was not echoed.
     println!();
