@@ -278,7 +278,7 @@ use crate::arch::x86_64::{fpu, gdt, syscall};
 use crate::klog::kok;
 use crate::mm::{heap, kstack, vmm};
 use crate::object::job::{ChargeKind, Job};
-use crate::object::wait::{self, EXIT_SIGNAL_HEADROOM, WaitNodes, WaiterList};
+use crate::object::wait::{self, EXIT_SIGNAL_HEADROOM, ExitSignal, WaitNodes, WaiterList};
 use crate::sync::{IrqOff, IrqSpinGuard, IrqSpinLock};
 use crate::time;
 use crate::user::process::{LIVE_ENTRY_HEADROOM, Process};
@@ -841,12 +841,14 @@ fn reaper_loop() {
 
 /// Reaps an exited thread and returns how it ended: frees its kernel stack and user context,
 /// releases what it was charged while it lived, takes it out of the registry, lets go of it,
-/// and only then raises its `SIG_EXITED` and tells its process (if any) that it is gone
-/// (`Process::thread_reaped`, which ends the process once its last thread is reaped). So
-/// whoever sees `SIG_EXITED` on the thread, or on its process, finds everything they were
-/// charged released, but what their own handles keep: the reaper holds no reference any more.
-/// Runs in a kernel thread, with interrupts enabled and no lock held: the process's teardown
-/// drops its objects and its address space.
+/// and only then raises its `SIG_EXITED`, lets go of that too, and tells its process (if any)
+/// that it is gone (`Process::thread_reaped`, which ends the process once its last thread is
+/// reaped). So whoever sees `SIG_EXITED` on the thread, or on its process, finds everything
+/// they were charged released, but what their own handles keep: the reaper holds no reference
+/// to the thread any more, and none to its signal by the time the process's is raised. A
+/// thread nobody else holds is dropped unraised: nobody could see its signal (see
+/// `ExitSignal`'s "The raiser's reference"). Runs in a kernel thread, with interrupts enabled
+/// and no lock held: the process's teardown drops its objects and its address space.
 fn reap(t: Arc<Thread>) -> ExitStatus {
     let (status, own, last_cpu) = {
         let mut s = t.sched.lock();
@@ -863,12 +865,10 @@ fn reap(t: Arc<Thread>) -> ExitStatus {
     let (stack, charge) = unsafe { t.take_stack() };
     kstack::free(stack);
     drop(charge);
-    let signal = t.exit_signal().clone();
     let process = t.process.clone();
     // A handle may keep the thread object (and its charge) alive; nothing here does.
     drop(own);
-    drop(t);
-    signal.raise(status);
+    ExitSignal::raise_or_drop(t, Thread::exit_signal, status);
     if let Some(process) = process {
         Process::thread_reaped(process, last_cpu);
     }

@@ -30,8 +30,10 @@
 //! memory objects), its address space with its mappings, its place in its job — and only then
 //! records how it ended and raises `SIG_EXITED`. So the address space outlives every thread that
 //! could run on it, and whoever sees `SIG_EXITED` sees the job's usage back where it was, but for
-//! the process object itself: its `Arc` (with its name), which lives on while someone holds a
-//! handle to it (or to one of its threads), to read its status.
+//! the process object itself: its `Arc` (with its name and its exit signal), which lives on while
+//! someone holds a handle to it (or to one of its threads), to read its status, and goes with the
+//! last of those: a close that races the reaper's raise waits for it in the process's `Drop`, so
+//! the reaper never holds the last reference (see `ExitSignal`'s "The raiser's reference").
 //!
 //! The list's lock comes before the registry, every thread's own lock and every run queue, and it
 //! nests the process's handle-table lock ([`Process::start_created`] puts a new thread's handle in
@@ -611,11 +613,12 @@ impl Process {
         #[cfg(not(feature = "ktest"))]
         let _ = last_cpu;
         process.release();
-        let end = process.end.clone();
-        // Whoever sees `SIG_EXITED` finds this reference gone (unless a thread object, kept by
-        // a handle, still holds the process: then only its object stays charged).
-        drop(process);
-        end.raise(status);
+        // Whoever sees `SIG_EXITED` finds this reference to the process gone (unless a thread
+        // object, kept by a handle, still holds the process: then only its object stays
+        // charged), and the one to its signal is gone before they can close the process (see
+        // `ExitSignal`'s "The raiser's reference"). If this was the last reference, nobody can
+        // see the signal: it is dropped unraised, with the process.
+        ExitSignal::raise_or_drop(process, |p| &p.end, status);
     }
 
     /// Releases what the process holds while it runs (see the module docs); the second call
@@ -667,6 +670,9 @@ impl Drop for Process {
             "process: torn down with interrupts off"
         );
         self.release();
+        // A reaper still raising its `SIG_EXITED` lets go of the signal first, so this drop,
+        // not the reaper's, frees it (see `ExitSignal`'s "The raiser's reference").
+        ExitSignal::wait_for_raiser(&self.end);
     }
 }
 
@@ -1138,13 +1144,32 @@ mod tests {
         assert_eq!(spinner.status(), Some(KILLED));
         assert!(job.pids().is_empty());
         drop(spinner);
-        // SIG_EXITED comes as the process releases what it held; the reaper may still be
-        // dropping its last thread (charged to the job), and the job's last heap page goes back
-        // through the deferred-work thread: the usage falls to nothing soon after, not at once.
-        wait_until("the job's usage is back to nothing", || {
-            crate::mm::heap::settle_releases();
-            job.usage() == JobLimits::default()
-        });
+        // SIG_EXITED comes once the process and its last thread have released what they held,
+        // and the reaper holds nothing of either once the handle is closed (invariant J7): the
+        // usage is back to nothing at once.
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(exit_seen_with_charges_released, {
+        // Invariant J7: whoever sees `SIG_EXITED` and then closes what it held of the process
+        // finds the job's usage back at nothing at once. The reaper is held asleep (a ktest
+        // pause) right after it raises the signal: before the fix it still held the process's
+        // exit signal, and the reaped thread's, both charged to the job, until it woke.
+        let job = child_job(JobLimits::UNLIMITED);
+        let (_, spinner) =
+            spawn(&job, TEST_SPIN_ELF, "spin", Identity::ROOT, vec![], b"").expect("spin loads");
+        wait::RAISE_PAUSE_NS.store(300_000_000, Ordering::SeqCst);
+        spinner.kill();
+        let me = Waitable::Process(spinner.clone());
+        let ended = wait::wait_one(&me, SIG_EXITED, wait::deadline_after(5_000_000_000));
+        assert_eq!(ended, Ok(SIG_EXITED), "killed within 5 s");
+        drop(me);
+        assert_eq!(spinner.status(), Some(KILLED));
+        drop(spinner);
+        let usage = job.usage();
+        // Not left armed for another test, whichever way this one went.
+        wait::RAISE_PAUSE_NS.store(0, Ordering::SeqCst);
+        assert_eq!(usage, JobLimits::default(), "usage right after the close");
     });
 
     ktest!(kill_while_waiting, {

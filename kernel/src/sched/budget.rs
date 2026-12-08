@@ -338,18 +338,10 @@ mod tests {
         handles
     }
 
-    /// Waits (sleeping) until `job`'s usage is back to nothing: a deferred-work thread may still
-    /// hold what it delivered, for a moment.
+    /// Waits (sleeping, at most 5 s) until `job`'s usage is back to nothing: a deferred-work
+    /// thread may still hold a port it delivered to, for a moment (invariant J7's "soon after").
     fn until_released(job: &Arc<Job>) {
-        let start = time::nanos_since_boot();
-        while job.usage() != JobLimits::default() {
-            assert!(
-                time::nanos_since_boot() - start < 5 * SECOND,
-                "usage did not return: {:?}",
-                job.usage()
-            );
-            sched::sleep(1_000_000);
-        }
+        crate::ktest::settle_usage(job, JobLimits::default(), 5 * SECOND);
     }
 
     ktest!(interrupts_off_budget, {

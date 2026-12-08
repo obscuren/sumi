@@ -408,6 +408,9 @@ impl Drop for Thread {
     /// its stack: it is freed, then its charge released, before the other fields (its process
     /// among them) are dropped.
     fn drop(&mut self) {
+        // A reaper still raising its `SIG_EXITED` lets go of the signal first, so this drop,
+        // not the reaper's, frees it (see `ExitSignal`'s "The raiser's reference").
+        ExitSignal::wait_for_raiser(&self.exit);
         let stack = self.stack.get_mut();
         if let Some(kstack) = stack.kstack.take() {
             kstack::free(kstack);

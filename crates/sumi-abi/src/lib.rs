@@ -663,12 +663,12 @@ pub const SYS_LOG_WRITE: u64 = 62;
 /// source `source`, which needs [`rights::READ`], and returns its handle. A new reader starts
 /// at sequence number 0, so it reads the oldest record the ring still holds first (the boot
 /// log, while it is there). It asserts [`SIG_READABLE`] while the ring holds a record it has
-/// not read. At most [`LOG_READERS_MAX`] readers are alive at a time, in the whole system; each
-/// is charged to the caller's job.
+/// not read. At most [`LOG_READERS_MAX`] readers are alive at a time, in the whole system; a
+/// reader is the kernel's, charged to no job.
 ///
 /// Errors, in order: for `source` `BadHandle`, `WrongType` or `AccessDenied`; `NoMemory` if
-/// [`LOG_READERS_MAX`] readers are alive, the job has no room, or the caller's handle table is
-/// full.
+/// [`LOG_READERS_MAX`] readers are alive, or the caller's handle table is full and its job has
+/// no room to grow it.
 pub const SYS_LOG_READER_CREATE: u64 = 63;
 /// `log_read(reader, buf, len)`: writes the records `reader` (which needs [`rights::READ`]) has
 /// not read yet to `buf`, oldest first, as many whole records ([`LogRecord`]) as fit in `len`

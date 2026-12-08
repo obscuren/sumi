@@ -67,6 +67,33 @@ fn tests() -> &'static [KTest] {
     unsafe { core::slice::from_raw_parts(start, bytes / size_of::<KTest>()) }
 }
 
+/// Waits (sleeping) until `job`'s usage is `expected`, at most `deadline_ns` from now, and
+/// panics with the usage it saw if it is not. Only for a release that is deferred by design
+/// (invariant J7 names them): an object a deferred-work thread holds for a moment while it
+/// delivers to it (a port it posts a packet to). The job references a job's last heap page
+/// hands to the deferred-work thread change no usage; [`crate::mm::heap::settle_releases`]
+/// waits for those. Everything a process or thread was charged is back when its `SIG_EXITED`
+/// is seen, so a test of that asserts at once, never through this.
+pub fn settle_usage(
+    job: &crate::object::job::Job,
+    expected: sumi_abi::JobLimits,
+    deadline_ns: u64,
+) {
+    let start = crate::time::nanos_since_boot();
+    loop {
+        crate::mm::heap::settle_releases();
+        let usage = job.usage();
+        if usage == expected {
+            return;
+        }
+        assert!(
+            crate::time::nanos_since_boot().saturating_sub(start) < deadline_ns,
+            "usage did not settle within {deadline_ns} ns: {usage:?}, expected {expected:?}"
+        );
+        crate::sched::sleep(1_000_000);
+    }
+}
+
 /// The test currently executing, read by the panic handler.
 ///
 /// Deliberately one global rather than per-CPU or per-thread state: the harness runs one test at

@@ -772,16 +772,8 @@ mod tests {
         interrupts::without_interrupts(|| fire_for_test(vector));
         assert_eq!(spurious(), before + 1);
         drop((weak, p));
-        // The thread frees the object's block (charged to the job) last, once its `Drop` has
-        // run: it may not have yet.
-        let start = time::nanos_since_boot();
-        while job.usage() != JobLimits::default() {
-            assert!(
-                time::nanos_since_boot() - start < 5 * SECOND,
-                "usage did not return: {:?}",
-                job.usage()
-            );
-            sched::yield_now();
-        }
+        // The deferred-work thread frees the object's block (charged to the job) last, once
+        // its `Drop` has run: it may not have yet (invariant J7's "soon after").
+        crate::ktest::settle_usage(&job, JobLimits::default(), 5 * SECOND);
     });
 }

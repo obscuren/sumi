@@ -189,7 +189,7 @@ use alloc::sync::{Arc, Weak};
 use core::cell::UnsafeCell;
 use core::ptr;
 #[cfg(feature = "ktest")]
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_abi::{
     Error, Handle, OBSERVERS_PER_OBJECT, PACKET_SIGNAL, Packet, SIG_EXITED, WAIT_FOREVER,
@@ -539,6 +539,17 @@ pub unsafe fn unlink(linked: Linked) {
 /// between the object and whoever ends it, so that the one raising `SIG_EXITED` can let go of
 /// the object first: whoever sees the signal then finds everything the object was charged
 /// released, but what its own handles keep (see `sched::reap` and `Process::thread_reaped`).
+///
+/// # The raiser's reference
+///
+/// The signal is charged to the object's job, and raising it needs a reference to it, held
+/// until the raise is done. The raiser takes that reference only while someone else still
+/// holds the object (else nobody could see the signal, and the raiser lets go of everything
+/// without raising it: [`ExitSignal::raise_or_drop`]). Once its holders have seen the signal
+/// they may close the object before the raiser has let go; so the object's own `Drop` first
+/// waits for the raiser ([`ExitSignal::wait_for_raiser`]), and the closer's last reference,
+/// not the raiser's, frees the signal. Whoever closes the object last, after seeing
+/// `SIG_EXITED`, finds the object and its signal released when the close returns.
 pub struct ExitSignal {
     status: IrqSpinLock<Option<ExitStatus>>,
     waiters: WaiterList,
@@ -588,6 +599,67 @@ impl ExitSignal {
         self.status.lock().get_or_insert(status);
         self.waiters.wake_all();
         self.observers.notify_unlocked(SIG_EXITED);
+    }
+
+    /// Raises `status` on the signal of `object` and lets go of both, in the order "The
+    /// raiser's reference" needs: if this was the last reference to `object`, nobody can see
+    /// the signal, and the object and its signal are dropped here, unraised; else a reference
+    /// to the signal alone is kept, the one to `object` let go, the signal raised and then
+    /// let go. So the raiser never drops `object`'s last reference after the raise, and the
+    /// signal's last reference after the raise only if nobody else holds the object any more
+    /// (whose `Drop` waits for it). `signal` gives the object's signal. Thread context, with
+    /// interrupts on and no lock held.
+    pub fn raise_or_drop<T>(
+        object: Arc<T>,
+        signal: impl Fn(&T) -> &Arc<ExitSignal>,
+        status: ExitStatus,
+    ) {
+        let held = signal(&object).clone();
+        match Arc::into_inner(object) {
+            Some(object) => {
+                // The last holder: nobody can wait for it or observe it (both go through a
+                // reference to the object). The clone goes first, so its `Drop` does not wait.
+                drop(held);
+                drop(object);
+            }
+            None => {
+                held.raise(status);
+                #[cfg(feature = "ktest")]
+                pause_after_raise();
+                drop(held);
+            }
+        }
+    }
+
+    /// Waits until no raiser holds `signal` any more (see "The raiser's reference"): called
+    /// by the `Drop` of the object that owns it, before its own reference goes, so that the
+    /// last reference is the object's. The raiser runs at the kernel level and takes no lock
+    /// it could wait on here, and a holder can only drop the object after the raiser took its
+    /// reference (it took it while the holder held the object), so this ends as soon as the
+    /// raiser's few steps do. Constant work when no raise is in flight: one load. Thread
+    /// context, with interrupts on (asserted when it has to wait).
+    pub fn wait_for_raiser(signal: &Arc<ExitSignal>) {
+        while Arc::strong_count(signal) > 1 {
+            assert!(
+                interrupts::are_enabled(),
+                "wait: an exit signal's object dropped with interrupts off during its raise"
+            );
+            sched::yield_now();
+        }
+    }
+}
+
+/// How long a raiser sleeps right after it raises an exit signal, before it lets go of it
+/// (ktest builds; 0: not at all): to hold that gap open for `exit_seen_with_charges_released`.
+#[cfg(feature = "ktest")]
+pub static RAISE_PAUSE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Sleeps for [`RAISE_PAUSE_NS`], once, if it is set (ktest builds).
+#[cfg(feature = "ktest")]
+fn pause_after_raise() {
+    let pause = RAISE_PAUSE_NS.swap(0, Ordering::SeqCst);
+    if pause > 0 {
+        sched::sleep(pause);
     }
 }
 

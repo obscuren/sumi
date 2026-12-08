@@ -59,10 +59,10 @@ pub(super) fn log_write(h: u64, level: u64, ptr: u64, len: u64) -> Result<u64, E
     Ok(len)
 }
 
-/// `log_reader_create(source)`: makes a log reader, charged to the caller's job, from the log
-/// source `source` (which needs `READ`), and returns its handle (with [`LOG_READER_RIGHTS`]).
-/// `NoMemory` if `LOG_READERS_MAX` readers are alive, the job has no room, or the table is
-/// full.
+/// `log_reader_create(source)`: makes a log reader (the kernel's, charged to no job: see
+/// `object::log`'s "How many") from the log source `source` (which needs `READ`), and returns
+/// its handle (with [`LOG_READER_RIGHTS`]). `NoMemory` if `LOG_READERS_MAX` readers are alive,
+/// or the table is full and the job has no room to grow it.
 pub(super) fn log_reader_create(source: u64) -> Result<u64, Error> {
     let h = handle_arg(source)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
@@ -75,7 +75,7 @@ pub(super) fn log_reader_create(source: u64) -> Result<u64, Error> {
             _ => None,
         },
     )?;
-    let reader = source.new_reader(&process.job)?;
+    let reader = source.new_reader()?;
     // The table gets a clone, so a failed insert frees nothing under the lock.
     let h = process
         .handles

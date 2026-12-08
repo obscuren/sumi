@@ -13,8 +13,13 @@
 //!
 //! At most [`LOG_READERS_MAX`] readers are alive at a time, in the whole system (`NoMemory`
 //! past it): each takes a slot in [`READERS`] when made and gives it back when it dies (its
-//! last handle closed). Each is allocated for the job of the process that made it, which is
-//! charged the heap pages it takes (at most [`LOG_READER_HEADROOM`]).
+//! last handle closed). A reader is the kernel's, on the kernel's own heap pages, and charged to
+//! no job: [`notify_readers`] holds a reference to each reader it notifies until it is done, so
+//! a reader whose last handle closes meanwhile is freed by the notify, a moment after the
+//! close. Charged to its maker's job, its pages would stay charged past the close (and past
+//! its process's `SIG_EXITED`), against invariant J7. The cap bounds what the kernel holds: at
+//! most [`LOG_READERS_MAX`] readers, a small block and an observer list each, from the kernel
+//! reserve (J2). Only holders of the log source make readers (B11).
 //!
 //! # Notifying
 //!
@@ -46,8 +51,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use sumi_abi::{Error, LOG_READERS_MAX, SIG_READABLE};
 
-use super::job::Job;
-use super::wait::{OBSERVER_LIST_HEADROOM, ObserverList, WaiterList};
+use super::wait::{ObserverList, WaiterList};
 use crate::log_ring;
 use crate::mm::heap;
 use crate::sync::IrqSpinLock;
@@ -66,14 +70,11 @@ pub fn log_source() -> &'static LogSource {
 }
 
 impl LogSource {
-    /// A new log reader of the system log ([`LogReader::new`]), charged to `job`.
-    pub fn new_reader(&self, job: &Arc<Job>) -> Result<Arc<LogReader>, Error> {
-        LogReader::new(job)
+    /// A new log reader of the system log ([`LogReader::new`]), the kernel's.
+    pub fn new_reader(&self) -> Result<Arc<LogReader>, Error> {
+        LogReader::new()
     }
 }
-
-/// The headroom of a [`LogReader`]: itself in its `Arc`, and its observer list.
-pub const LOG_READER_HEADROOM: u64 = heap::arc_headroom::<LogReader>() + OBSERVER_LIST_HEADROOM;
 
 /// The most bytes one round of [`LogReader::read`] copies through the kernel's buffer.
 const BOUNCE_BYTES: usize = 4096;
@@ -114,13 +115,13 @@ pub fn any_alive() -> bool {
 }
 
 impl LogReader {
-    /// A reader at sequence number 0, allocated for `job` ([`LOG_READER_HEADROOM`]). `NoMemory`
-    /// if `job` has no room or [`LOG_READERS_MAX`] readers are alive.
-    pub fn new(job: &Arc<Job>) -> Result<Arc<LogReader>, Error> {
-        heap::charging(job, LOG_READER_HEADROOM, LogReader::make)?
+    /// A reader at sequence number 0, allocated for the kernel, outside any charging scope
+    /// (see "How many"). `NoMemory` if [`LOG_READERS_MAX`] readers are alive.
+    pub fn new() -> Result<Arc<LogReader>, Error> {
+        heap::for_kernel(LogReader::make)
     }
 
-    /// [`LogReader::new`]'s reader, in its charging scope.
+    /// [`LogReader::new`]'s reader, allocated for the kernel.
     fn make() -> Result<Arc<LogReader>, Error> {
         let slot = {
             let mut readers = READERS.lock();
@@ -260,6 +261,7 @@ pub(crate) mod tests {
     use crate::ktest::ktest;
     use crate::log_ring::{LOG_SLOT_BYTES, LOG_SLOTS, append};
     use crate::object::Object;
+    use crate::object::job::Job;
     use crate::object::port::Port;
     use crate::object::wait::{self, deadline_after, observe};
     use crate::sched::deferred;
@@ -306,7 +308,7 @@ pub(crate) mod tests {
         // A reader that falls behind sees the overwritten records as a gap (ruling F8): made
         // first and drained, then not read while 1000 records go through the 512-slot ring.
         let job = job();
-        let reader = LogReader::new(&job).expect("room for a reader");
+        let reader = LogReader::new().expect("room for a reader");
         assert_eq!(reader.cursor(), 0, "a new reader starts at 0");
         drain(&reader);
         let s = reader.cursor();
@@ -350,7 +352,7 @@ pub(crate) mod tests {
         let job = job();
         let p = wait::tests::process(&job);
         let port = Port::new(&job).expect("room for a port");
-        let reader = LogReader::new(&job).expect("room for a reader");
+        let reader = LogReader::new().expect("room for a reader");
         let h = p
             .handles
             .lock()
@@ -423,19 +425,28 @@ pub(crate) mod tests {
     });
 
     ktest!(log_readers_capped, {
-        // At most LOG_READERS_MAX alive (NoMemory past it); one dropped makes room for one;
-        // each charged to its job, and given back.
+        // At most LOG_READERS_MAX alive (NoMemory past it); one dropped makes room for one.
+        // Each is the kernel's: made from a process's charging scope, it charges that job
+        // nothing.
         let job = job();
-        let mut readers: Vec<_> = (0..LOG_READERS_MAX)
-            .map(|_| LogReader::new(&job).expect("room for a reader"))
-            .collect();
-        assert!(matches!(LogReader::new(&job), Err(Error::NoMemory)));
-        // Charged the pages they take: no more than their headroom.
-        assert_eq!(job.usage().kernel_bytes, heap::held(&job));
-        assert!(job.usage().kernel_bytes <= LOG_READERS_MAX as u64 * LOG_READER_HEADROOM);
+        // Room made first: the scope has no headroom for the vector.
+        let mut readers = Vec::with_capacity(LOG_READERS_MAX);
+        heap::charging(&job, 0, || {
+            for _ in 0..LOG_READERS_MAX {
+                readers.push(LogReader::new().expect("room for a reader"));
+            }
+        })
+        .expect("a scope with no headroom");
+        assert!(matches!(LogReader::new(), Err(Error::NoMemory)));
+        assert_eq!(
+            job.usage(),
+            JobLimits::default(),
+            "the readers are the kernel's"
+        );
+        assert_eq!(heap::held(&job), 0);
         readers.pop();
-        let again = LogReader::new(&job).expect("room again");
-        assert!(matches!(LogReader::new(&job), Err(Error::NoMemory)));
+        let again = LogReader::new().expect("room again");
+        assert!(matches!(LogReader::new(), Err(Error::NoMemory)));
         drop((readers, again));
         assert!(!any_alive());
         assert_eq!(job.usage(), JobLimits::default());
