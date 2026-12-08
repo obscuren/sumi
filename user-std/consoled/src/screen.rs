@@ -27,26 +27,77 @@ pub const MAX_PIXELS: u64 = 1 << 26;
 
 /// The most lines of history a console keeps (spec §10: "e.g. 10 000 lines").
 pub const HISTORY_MAX: usize = 10_000;
-/// The bytes a console's cell grid may take: the screen's rows, the history and the spare rows
-/// the emulator keeps ([`SPARE_ROWS`]). With `consoled`'s other memory it sets the frames cap
-/// of every `consoled` in the configurations (task 5 fix round 1).
-pub const HISTORY_BUDGET: usize = 20 << 20;
 /// The bytes of one cell (`alacritty_terminal`'s `Cell`, at most 24 bytes: its own check).
+/// A cell with marks has extra storage besides; [`crate::history::Bounded`] holds the real
+/// total to the budget.
 pub const CELL_BYTES: usize = 24;
-/// The bytes of a row besides its cells (its `Row` in the grid's list: a `Vec` and a count).
-pub const ROW_BYTES: usize = 32;
+/// The bytes of a row besides its cells: its `Row` in the grid's list (a `Vec` and a count, 32
+/// bytes, and the list's spare capacity, as much again at most) and its cells' heap chunk
+/// header, rounded up.
+pub const ROW_BYTES: usize = 80;
 /// The rows the emulator allocates ahead of the lines in use, at most (`MAX_CACHE_SIZE` in
-/// `alacritty_terminal`'s grid storage: it grows by 1 000 rows at a time).
-pub const SPARE_ROWS: usize = 1_000;
+/// `alacritty_terminal`'s grid storage: it grows by 64 rows at a time, SUMI.md patch 12).
+pub const SPARE_ROWS: usize = 64;
+/// The parser's fixed cost: `vte`'s synchronised-update buffer (2 MiB, made with the
+/// terminal) and a little state.
+pub const PARSER_BYTES: usize = (2 << 20) + (64 << 10);
+/// The heap a console may grow to besides its terminal's budget once it runs: the glyph cache
+/// (at most 4096 glyphs), the jobs' and messages' buffers, and the slack of one
+/// [`crate::history::FEED_CHUNK`] parsed past the limit.
+pub const GROWTH_BYTES: usize = 2 << 20;
+/// The log screen's kept records besides (10 000 of at most 440 bytes of text and a tag:
+/// [`crate::logview::KEEP`]), with margin.
+pub const LOG_RECORDS_BYTES: usize = 6 << 20;
+/// A console's memory outside its heap, and the heap's own overhead: the program's image (about
+/// 1 MiB), the work thread's 1 MiB stack, the main thread's and the thread-local blocks, and
+/// margin for the heap's chunk headers and its 64 KiB growth steps.
+pub const PROGRAM_BYTES: usize = 4 << 20;
+/// The smallest budget [`fitting_budget`] halves to.
+pub const BUDGET_FLOOR: usize = 256 << 10;
 
 /// The lines of history a console keeps whose rows hold `cols` cells, with `rows` rows on
-/// screen: as many as fit [`HISTORY_BUDGET`] with the screen's rows and the spare rows, at
-/// most [`HISTORY_MAX`].
-pub fn history_lines(cols: usize, rows: usize) -> usize {
+/// screen: as many as fit `budget` bytes (the `scrollback` setting) with the screen's rows
+/// twice (the main and the alternate screen) and the spare rows, at most [`HISTORY_MAX`].
+pub fn history_lines(cols: usize, rows: usize, budget: usize) -> usize {
     let line = cols * CELL_BYTES + ROW_BYTES;
-    (HISTORY_BUDGET / line)
-        .saturating_sub(rows + SPARE_ROWS)
+    (budget / line)
+        .saturating_sub(2 * rows + SPARE_ROWS)
         .min(HISTORY_MAX)
+}
+
+/// The budget that fits the console's memory, checked at start (the `scrollback` setting may
+/// be larger than its `frames` cap holds): `budget` if `fits(budget + extra)` (a reservation of
+/// that many bytes succeeds), else halved until it does, down to [`BUDGET_FLOOR`]. The second
+/// value is the warning to log once when the budget was cut (`scrollback 64M does not fit;
+/// using 16M`).
+pub fn fitting_budget(
+    budget: usize,
+    extra: usize,
+    mut fits: impl FnMut(usize) -> bool,
+) -> (usize, Option<String>) {
+    let mut b = budget;
+    while !fits(b.saturating_add(extra)) && b > BUDGET_FLOOR {
+        b = (b / 2).max(BUDGET_FLOOR);
+    }
+    let warning = (b != budget).then(|| {
+        format!(
+            "scrollback {} does not fit; using {}",
+            size_text(budget),
+            size_text(b)
+        )
+    });
+    (b, warning)
+}
+
+/// `bytes` as the setting writes it: `20M`, `512K`, or bytes.
+pub fn size_text(bytes: usize) -> String {
+    if bytes.is_multiple_of(1 << 20) {
+        format!("{}M", bytes >> 20)
+    } else if bytes.is_multiple_of(1 << 10) {
+        format!("{}K", bytes >> 10)
+    } else {
+        format!("{bytes}")
+    }
 }
 
 /// The most cells a terminal's rows may hold memory for, which sets its history
@@ -71,9 +122,10 @@ impl RowCells {
         self.0
     }
 
-    /// The lines of history it keeps with `rows` rows on screen ([`history_lines`]).
-    pub fn history(&self, rows: usize) -> usize {
-        history_lines(self.0, rows)
+    /// The lines of history it keeps with `rows` rows on screen and `budget` bytes
+    /// ([`history_lines`]).
+    pub fn history(&self, rows: usize, budget: usize) -> usize {
+        history_lines(self.0, rows, budget)
     }
 }
 

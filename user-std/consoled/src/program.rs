@@ -4,8 +4,11 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
+use consoled::history::Bounded;
 use consoled::jobs::{Jobs, Out};
-use consoled::screen::{self, Draw, MAX_PIXELS, PADDING, RowCells, Screen};
+use consoled::screen::{
+    self, Draw, GROWTH_BYTES, LOG_RECORDS_BYTES, MAX_PIXELS, PADDING, RowCells, Screen,
+};
 use sumi_abi::MSG_MAX_BYTES;
 use sumi_blit::Format;
 use sumi_config::console;
@@ -195,10 +198,13 @@ pub struct Console {
     log_frames: bool,
     glyphs: GlyphCache,
     renderer: Renderer,
-    pub term: Terminal,
+    /// The terminal, held to its memory budget by measurement ([`Bounded`]).
+    pub term: Bounded,
     cell: (u32, u32),
     /// What the terminal's rows may hold, which sets its history (task 5 fix round 1).
     row_cells: RowCells,
+    /// The bytes of history (`scrollback`, as the start-time check left it).
+    scrollback: usize,
     screen: Screen,
     display: Option<Handle>,
     pixels: Option<Pixels>,
@@ -342,13 +348,13 @@ impl Console {
         }
         let (cols, rows) = screen::grid(a.width, a.height, self.cell);
         if (cols, rows) != (self.term.cols(), self.term.rows()) {
-            // The history shrinks first, to what the rows may hold after the resize: the
-            // memory stays within `HISTORY_BUDGET` throughout.
+            // The history shrinks first, to what the rows may hold during and after the
+            // resize: the memory stays within the budget throughout.
             if cols != self.term.cols() {
                 self.row_cells.resized(cols);
             }
-            self.term.set_history(self.row_cells.history(rows));
-            self.term.resize(cols, rows);
+            let lines = self.row_cells.history(rows, self.scrollback);
+            self.term.resize(cols, rows, lines);
             self.resized();
         }
         self.ticket = a.ticket;
@@ -521,6 +527,11 @@ impl Console {
             let outs = self.jobs.replies(&replies);
             self.apply(outs);
         }
+        if let Some(lines) = self.term.take_trimmed() {
+            self.say(format_args!(
+                "history held to {lines} lines: the terminal reached its memory budget"
+            ));
+        }
         // `damage` also ends a synchronised update whose time ran out.
         let damage = self.term.damage();
         self.screen.damage(&damage);
@@ -613,10 +624,14 @@ impl Console {
         }
     }
 
-    /// The session is gone (spec §12.6): the screen is cleared, the greeting printed again.
+    /// The session is gone (spec §12.6): the screen is cleared, the greeting printed again,
+    /// and history given up to the last session's output comes back.
     pub fn clear_screen(&mut self) {
         self.term.reset();
         self.term.feed(b"\x1b[H\x1b[2J\x1b[3J");
+        let rows = self.term.rows();
+        self.term
+            .set_history(self.row_cells.history(rows, self.scrollback));
         self.banner();
     }
 
@@ -720,10 +735,30 @@ fn run() -> u8 {
     let glyphs = GlyphCache::new(FONT, FONT_MONO_PX, format);
     let cell = glyphs.cell_size();
     let (cols, rows) = screen::grid(pixels.attached.width, pixels.attached.height, cell);
-    // The history fits `HISTORY_BUDGET` (task 5 fix round 1), not a fixed line count.
+    // The history fits the `scrollback` budget (task 5 fix round 1), not a fixed line count,
+    // and is held to it by measurement ([`Bounded`]): the heap now, plus the budget (and the
+    // log screen's records).
     let row_cells = RowCells::new(cols);
-    let mut term = Terminal::new(cols, rows, row_cells.history(rows));
+    let mut term = Terminal::new(cols, rows, row_cells.history(rows, settings.scrollback));
     term.set_cell_size(cell);
+    let records = if logmode.is_some() {
+        LOG_RECORDS_BYTES
+    } else {
+        0
+    };
+    let mut term = Bounded::new(term, settings.scrollback + records);
+    // The budget must fit the job's `frames` cap, which this program cannot read: it reserves
+    // the budget and what grows besides, once (the heap keeps what it maps, ready for the
+    // history), and halves the budget until that fits (ruled (b)).
+    let (scrollback, warning) =
+        screen::fitting_budget(settings.scrollback, GROWTH_BYTES + records, |bytes| {
+            Vec::<u8>::new().try_reserve_exact(bytes).is_ok()
+        });
+    if let Some(warning) = warning {
+        let _ = debug_format(log, format_args!("{warning}"));
+        term.set_budget(scrollback + records);
+        term.set_history(row_cells.history(rows, scrollback));
+    }
     let mut c = Console {
         n,
         log,
@@ -737,6 +772,7 @@ fn run() -> u8 {
         term,
         cell,
         row_cells,
+        scrollback,
         screen: Screen::new(rows),
         display: None,
         pixels: None,

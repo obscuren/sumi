@@ -10,7 +10,9 @@
 //!
 //! Keys: `hostname` (1–32 bytes of `[A-Za-z0-9-]`), `keyboard` (a layout's name, 1–16 bytes
 //! of `[a-z0-9-]`; the consoles look it up), `timezone` (`UTC`, `UTC+HH:MM` or `UTC-HH:MM`
-//! from −12:00 to +14:00: there is no time-zone database), and in test images only
+//! from −12:00 to +14:00: there is no time-zone database), `scrollback` (the bytes a console's
+//! history may take: a number with `K` or `M`, or plain bytes, from 1 MiB to 256 MiB; default
+//! 20 MiB, which `consoled` checks fits its memory at start), and in test images only
 //! `test_log_frames` (`yes` or `no`) and `test_crash_key` (`f11` or `none`). Spaces around
 //! words and `=` do not matter; blank lines are ignored.
 //!
@@ -34,6 +36,11 @@ pub const FILE_MAX: usize = 4096;
 pub const HOSTNAME_MAX: usize = 32;
 /// The longest layout name, in bytes.
 pub const KEYBOARD_MAX: usize = 16;
+/// The bytes a console's history may take (`scrollback`): by default, and the bounds of the key.
+/// Raising it needs the consoles' `frames` caps raised with it (`services.conf` says how).
+pub const SCROLLBACK_DEFAULT: usize = 20 << 20;
+pub const SCROLLBACK_MIN: usize = 1 << 20;
+pub const SCROLLBACK_MAX: usize = 256 << 20;
 /// The furthest offsets from UTC there are: −12:00 and +14:00.
 pub const OFFSET_MIN: i16 = -12 * 60;
 pub const OFFSET_MAX: i16 = 14 * 60;
@@ -76,6 +83,8 @@ pub struct Settings {
     pub test_log_frames: bool,
     /// Default none.
     pub test_crash_key: Option<CrashKey>,
+    /// Bytes; default [`SCROLLBACK_DEFAULT`].
+    pub scrollback: usize,
 }
 
 impl Default for Settings {
@@ -86,17 +95,19 @@ impl Default for Settings {
             timezone: Timezone::default(),
             test_log_frames: false,
             test_crash_key: None,
+            scrollback: SCROLLBACK_DEFAULT,
         }
     }
 }
 
 /// The keys, in the order [`parse`] notes which it has seen.
-const KEYS: [&str; 5] = [
+const KEYS: [&str; 6] = [
     "hostname",
     "keyboard",
     "timezone",
     "test_log_frames",
     "test_crash_key",
+    "scrollback",
 ];
 
 /// The settings in the file's bytes (or why it could not be read), and the lines to log: one
@@ -162,6 +173,7 @@ pub fn parse(text: &str) -> (Settings, Vec<ConfigError>) {
             "hostname" => hostname(value).map(|v| settings.hostname = v),
             "keyboard" => keyboard(value).map(|v| settings.keyboard = v),
             "timezone" => timezone(value).map(|v| settings.timezone = v),
+            "scrollback" => scrollback(value).map(|v| settings.scrollback = v),
             "test_log_frames" => match value {
                 "yes" => Ok(true),
                 "no" => Ok(false),
@@ -206,6 +218,26 @@ fn keyboard(value: &str) -> Result<String, &'static str> {
     } else {
         Err("a keyboard layout is 1 to 16 lower-case letters, digits and `-`")
     }
+}
+
+/// A size of history: decimal digits, then `K` (KiB), `M` (MiB) or nothing (bytes), within
+/// [`SCROLLBACK_MIN`] … [`SCROLLBACK_MAX`].
+fn scrollback(value: &str) -> Result<usize, &'static str> {
+    const BAD: &str = "scrollback is 1M to 256M (digits, then `K`, `M` or nothing for bytes)";
+    let (digits, shift) = match value.as_bytes().last() {
+        Some(b'K') => (&value[..value.len() - 1], 10),
+        Some(b'M') => (&value[..value.len() - 1], 20),
+        _ => (value, 0),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BAD);
+    }
+    let n: usize = digits.parse().map_err(|_| BAD)?;
+    let bytes = n.checked_mul(1 << shift).ok_or(BAD)?;
+    if !(SCROLLBACK_MIN..=SCROLLBACK_MAX).contains(&bytes) {
+        return Err(BAD);
+    }
+    Ok(bytes)
 }
 
 /// `UTC`, or `UTC+HH:MM` / `UTC-HH:MM` within [`OFFSET_MIN`] … [`OFFSET_MAX`].

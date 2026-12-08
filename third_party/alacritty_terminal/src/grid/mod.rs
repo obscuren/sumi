@@ -155,6 +155,10 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         let current_history_size = self.history_size();
         if current_history_size > history_size {
             self.raw.shrink_lines(current_history_size - history_size);
+            // Sumi (SUMI.md, patch 12): the lines dropped are freed at once, not kept as up to
+            // 1 000 spare rows with their cells' extra storage, so a smaller history gives its
+            // memory back.
+            self.raw.truncate();
         }
         self.display_offset = min(self.display_offset, history_size);
         self.max_scroll_limit = history_size;

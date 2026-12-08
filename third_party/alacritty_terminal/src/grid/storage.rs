@@ -10,7 +10,11 @@ use super::Row;
 use crate::index::Line;
 
 /// Maximum number of buffered lines outside of the grid for performance optimization.
-const MAX_CACHE_SIZE: usize = 1_000;
+///
+/// Sumi (SUMI.md, patch 12): 64, not upstream's 1 000. The history grows by this many rows at
+/// once; at 1 000 a console's heap jumped by about 6 MiB in one step at 1920 pixels wide,
+/// past the budget it holds the terminal to before it could give up history.
+const MAX_CACHE_SIZE: usize = 64;
 
 /// A ring buffer for optimizing indexing and rotation.
 ///

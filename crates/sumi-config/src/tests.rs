@@ -1739,6 +1739,51 @@ fn console_settings_parse() {
     assert_eq!(s.test_crash_key, None);
 }
 
+/// `scrollback` (the final fix wave, ruled (b)): the bytes of a console's history, with `K` or
+/// `M`, from 1 MiB to 256 MiB; the default 20 MiB. Out of range or malformed is an error
+/// naming its line, and the default stands.
+#[test]
+fn console_scrollback_key() {
+    use crate::console::{SCROLLBACK_DEFAULT, SCROLLBACK_MAX, SCROLLBACK_MIN, Settings, parse};
+    assert_eq!(SCROLLBACK_DEFAULT, 20 << 20);
+    assert_eq!((SCROLLBACK_MIN, SCROLLBACK_MAX), (1 << 20, 256 << 20));
+    assert_eq!(Settings::default().scrollback, SCROLLBACK_DEFAULT);
+    for (value, bytes) in [
+        ("20M", 20 << 20),
+        ("1M", 1 << 20),
+        ("256M", 256 << 20),
+        ("1024K", 1 << 20),
+        ("64M", 64 << 20),
+        ("1048576", 1 << 20),
+    ] {
+        let (s, errors) = parse(&format!("scrollback = {value}\n"));
+        assert_eq!(errors, vec![], "{value}");
+        assert_eq!(s.scrollback, bytes, "{value}");
+    }
+    for value in [
+        "1023K",
+        "257M",
+        "0",
+        "0M",
+        "20 M",
+        "20m",
+        "M",
+        "20G",
+        "-1M",
+        "99999999999999999999M",
+        "1.5M",
+    ] {
+        let (s, errors) = parse(&format!("scrollback = {value}\n"));
+        assert_eq!(errors.len(), 1, "{value}: {errors:?}");
+        assert!(
+            errors[0].reason.contains("scrollback"),
+            "{value}: {:?}",
+            errors[0].reason
+        );
+        assert_eq!(s.scrollback, SCROLLBACK_DEFAULT, "{value}");
+    }
+}
+
 /// Every error names its line, and the setting keeps its default (or the value before it):
 /// unknown keys, bad values, a key given twice, a line without `=`. Errors never stop the
 /// rest of the file.
@@ -1831,8 +1876,10 @@ fn shipped_console_conf_loads() {
     assert_eq!(normal.timezone.offset_minutes, 0);
     assert!(!normal.test_log_frames);
     assert_eq!(normal.test_crash_key, None);
+    assert_eq!(normal.scrollback, 20 << 20);
     let (test, errors) = parse(include_str!("../../../user/testconf/console.conf"));
     assert_eq!(errors, vec![]);
+    assert_eq!(test.scrollback, 20 << 20);
     assert!(test.test_log_frames);
     assert_eq!(test.test_crash_key, Some(CrashKey::F11));
 }
