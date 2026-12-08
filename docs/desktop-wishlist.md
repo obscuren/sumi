@@ -31,6 +31,12 @@ One line per moment is enough: what it was, where it was from, and what made it 
 
 ## Terminal and text
 
+- **Decided 2026-12-08: a program that borrows the screen from Suzuri draws inside that same
+  terminal window**, the one it was launched from, like DOS in a window. Not a separate window.
+  The program sees no difference from a console (consoles spec §9 and §12: `Borrow` is asked of the
+  terminal, which decides what "the screen" is). For the phase 8 talk: what happens on resize,
+  scaling (whole multiples), and how the user gets the text back if the program hangs.
+
 ## Sound
 
 ## Small touches
