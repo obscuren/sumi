@@ -876,7 +876,7 @@ Starting a process as another user (`SpawnIdentity` in `process_spawn`) needs a 
 **T1. brush is pinned to one upstream commit, and every change to it is written down.**
 Fude is built on brush (the Rust bash-compatible shell). Its source lives in the repository at a single pinned upstream commit, not a tag or a moving branch. A provenance file next to it gives the upstream URL, that commit, how to update, and a list of every Sumi patch made to it. Updating brush is a deliberate commit that changes the pin and re-runs brush's own tests.
 *Why:* a tag or branch can move under us; without the pin and the patch list nobody can tell what code the shell actually runs, or redo the patches after an update.
-*Where:* `third_party/brush/` and `third_party/brush/SUMI.md`, pinned at upstream `cb5e642` (2026-12-04), merged on `main` and into `phase6`. One Sumi patch so far (`d2ff784`, highlighting), listed there.
+*Where:* `third_party/brush/` and `third_party/brush/SUMI.md`, pinned at upstream `cb5e642` (2026-12-04), merged on `main` and into `phase6`. Three Sumi patches, listed there: 1 (`d2ff784`, highlighting), 2 (`938d416`, the `sumi` platform branch and the job-control hook) and 3 (`938d416`, job IDs for children an embedder's launcher starts, and `jobs -l`). `cargo xtask fude-check` checks brush-core and brush-builtins for Sumi.
 *Checked by:* nothing automatic yet; a later check could compare the vendored tree against the pinned upstream commit plus the listed patches. **convention**
 
 **T2. `std` for Sumi is the pinned nightly's library with Sumi's overlay, and every patch is written down.**
