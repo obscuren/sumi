@@ -1,4 +1,4 @@
-//! The `/boot` file tree `mizu` serves from the ramdisk (design spec §10.4, §10.5, §12.5).
+//! The `/boot` file tree `init` serves from the ramdisk (design spec §10.4, §10.5, §12.5).
 //!
 //! [`Tree::from_archive`] builds directories from the ramdisk's paths: every path is checked
 //! by `sumi-proto`'s rules (relative, no empty, `.` or `..` components), and an entry whose

@@ -1056,7 +1056,7 @@ fn echo_and_keeper() {
         71,
         Echo,
         Echo {
-            bytes: b"hello, ma"
+            bytes: b"hello, world"
         }
     );
     check_message!(

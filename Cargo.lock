@@ -21,15 +21,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "bunchin"
-version = "0.1.0"
-dependencies = [
- "sumi-config",
- "sumi-rt",
- "sumi-supervise",
-]
-
-[[package]]
 name = "const_fn"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -49,6 +40,19 @@ name = "cores"
 version = "0.1.0"
 dependencies = [
  "sumi-rt",
+]
+
+[[package]]
+name = "devd"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-config",
+ "sumi-pci",
+ "sumi-proto",
+ "sumi-rt",
+ "sumi-supervise",
+ "sumi-virtio",
 ]
 
 [[package]]
@@ -92,19 +96,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fudebako"
-version = "0.1.0"
-dependencies = [
- "sumi-abi",
- "sumi-config",
- "sumi-pci",
- "sumi-proto",
- "sumi-rt",
- "sumi-supervise",
- "sumi-virtio",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -122,6 +113,18 @@ dependencies = [
  "sumi-input",
  "sumi-proto",
  "sumi-ps2",
+ "sumi-rt",
+]
+
+[[package]]
+name = "init"
+version = "0.1.0"
+dependencies = [
+ "sumi-bootfs",
+ "sumi-config",
+ "sumi-initrd",
+ "sumi-ns",
+ "sumi-proto",
  "sumi-rt",
 ]
 
@@ -150,22 +153,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "ma"
+name = "nsd"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
- "sumi-ns",
- "sumi-proto",
- "sumi-rt",
-]
-
-[[package]]
-name = "mizu"
-version = "0.1.0"
-dependencies = [
- "sumi-bootfs",
- "sumi-config",
- "sumi-initrd",
  "sumi-ns",
  "sumi-proto",
  "sumi-rt",
@@ -345,6 +336,15 @@ dependencies = [
 [[package]]
 name = "sumi-virtio"
 version = "0.1.0"
+
+[[package]]
+name = "supervisor"
+version = "0.1.0"
+dependencies = [
+ "sumi-config",
+ "sumi-rt",
+ "sumi-supervise",
+]
 
 [[package]]
 name = "testprogs"

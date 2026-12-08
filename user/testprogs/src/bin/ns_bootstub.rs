@@ -1,4 +1,4 @@
-//! A stand-in for init's `/boot` server, run by the kernel test `ns_end_to_end` as `ma`'s
+//! A stand-in for init's `/boot` server, run by the kernel test `ns_end_to_end` as `nsd`'s
 //! `boot` node: serves the file `hello` (`Stat`: 5 bytes, a file) and its own directory
 //! (`""`) on `outgoing` through `sumi_rt::serve::Server`. Never exits on its own.
 //!
@@ -7,7 +7,7 @@
 //! one) and its pid (8 bytes, little-endian). `ns_rules` uses it to check the server's trust
 //! gate (review fix round 1).
 //!
-//! Bootstrap: `debug_log`, `outgoing` (the server end of `ma`'s `boot` connection).
+//! Bootstrap: `debug_log`, `outgoing` (the server end of `nsd`'s `boot` connection).
 //!
 //! Exit codes: 1 a bootstrap handle is missing; 2 no port or server; 3 the port failed.
 #![no_std]

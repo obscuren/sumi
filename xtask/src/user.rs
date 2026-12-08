@@ -40,10 +40,10 @@ impl Program {
 
 const PROGRAMS: &[Program] = &[
     Program {
-        package: "mizu",
-        bin: "mizu",
+        package: "init",
+        bin: "init",
         embed: None,
-        initrd: Some(("bin/mizu", Ramdisk::All)),
+        initrd: Some(("bin/init", Ramdisk::All)),
     },
     Program {
         package: "echo",
@@ -59,23 +59,23 @@ const PROGRAMS: &[Program] = &[
         initrd: Some(("bin/cores", Ramdisk::All)),
     },
     Program {
-        package: "ma",
-        bin: "ma",
-        // `ns_end_to_end` runs the embedded copy; `mizu` starts it from the ramdisk.
-        embed: Some("SUMI_MA_ELF"),
-        initrd: Some(("bin/ma", Ramdisk::All)),
+        package: "nsd",
+        bin: "nsd",
+        // `ns_end_to_end` runs the embedded copy; `init` starts it from the ramdisk.
+        embed: Some("SUMI_NSD_ELF"),
+        initrd: Some(("bin/nsd", Ramdisk::All)),
     },
     Program {
-        package: "bunchin",
-        bin: "bunchin",
+        package: "supervisor",
+        bin: "supervisor",
         embed: None,
-        initrd: Some(("bin/bunchin", Ramdisk::All)),
+        initrd: Some(("bin/supervisor", Ramdisk::All)),
     },
     Program {
-        package: "fudebako",
-        bin: "fudebako",
+        package: "devd",
+        bin: "devd",
         embed: None,
-        initrd: Some(("bin/fudebako", Ramdisk::All)),
+        initrd: Some(("bin/devd", Ramdisk::All)),
     },
     Program {
         package: "i8042",

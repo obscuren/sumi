@@ -403,13 +403,13 @@ fn boot_ktest(
 
 /// The line the device manager logs once the PS/2 driver runs and its nodes are bound.
 const I8042_BOUND: qemu::Step = qemu::Step::Seen {
-    tag: "fudebako",
+    tag: "devd",
     text: "i8042 → /dev/kbd0 /dev/mouse0",
 };
 
 /// The lines the device manager and the disk driver log once the virtio disk is up and bound.
 const BLK_BOUND: qemu::Step = qemu::Step::Seen {
-    tag: "fudebako",
+    tag: "devd",
     text: "virtio-blk → /dev/blk0",
 };
 const BLK_UP: qemu::Step = qemu::Step::Seen {
@@ -419,7 +419,7 @@ const BLK_UP: qemu::Step = qemu::Step::Seen {
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
 /// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost boot asks for another), the
-/// ramdisk, the namespace service (`ma`) that init (`mizu`) starts, the `cores` demo that the
+/// ramdisk, the namespace service (`nsd`) that `init` starts, the `cores` demo that the
 /// `apps` supervisor starts from `etc/services.conf`, and (in any order) the device manager's
 /// PS/2 and virtio disk drivers and the `devdemo` lines that show the disk read through
 /// `/dev/blk0` and a call to `/svc/echo`.
@@ -433,7 +433,7 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         text: " files, ",
     },
     qemu::Step::Expect {
-        tag: "ma",
+        tag: "nsd",
         text: "namespace up",
     },
     I8042_BOUND,
@@ -457,16 +457,16 @@ const NORMAL_BOOT: &[qemu::Step] = &[
 /// gives it: every boot but the copy-cost boot runs in it (pre-flight ruling F17 as amended).
 const FIRMWARE_FB: &str = "1280x800";
 
-/// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `mizu`
-/// never ends (carry 3), `ma` ending or not starting stops the system (spec §11.7), a config
+/// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `init`
+/// never ends (carry 3), `nsd` ending or not starting stops the system (spec §11.7), a config
 /// error starts nothing, and a job that holds anything after its process exited (or whose
 /// usage cannot be read) may leak.
 const SERVICES_FAIL_ON: &[(&str, &str)] = &[
-    ("kmain", "mizu: exited with"),
-    ("kmain", "mizu: ended with"),
-    ("mizu", "namespace service ma ended"),
-    ("mizu", "services.conf:"),
-    ("mizu", "cannot start ma"),
+    ("kmain", "init: exited with"),
+    ("kmain", "init: ended with"),
+    ("init", "namespace service nsd ended"),
+    ("init", "services.conf:"),
+    ("init", "cannot start nsd"),
     ("", "still holds"),
     ("", "job usage unreadable"),
 ];
@@ -501,31 +501,31 @@ fn normal_boot_check(place: &Place, image: &image::Image) -> Result<(), String> 
     )
 }
 
-/// The services boot's script (spec §15.3): `selftest`'s checks pass, and `mizu` gives up on
+/// The services boot's script (spec §15.3): `selftest`'s checks pass, and `init` gives up on
 /// `crashy` (its restart cap) and on `flaky` (the supervisor whose child escalated), in any order.
 /// The escalation is checked end to end (spec §12.4, final review I2): `flaky` gives up on
 /// `alwayscrash`, stops its other child `echo2` (the `Stop` path) and exits with `EXIT_ESCALATE`
-/// (3), which is the code `mizu` sees; `flaky` ending any other way fails at once
+/// (3), which is the code `init` sees; `flaky` ending any other way fails at once
 /// ([`SERVICES_BOOT_FAIL_ON`]). Once `selftest` reads the input devices, xtask types and moves the
 /// mouse through the QEMU monitor (200 ms apart, `qemu::MONITOR_GAP`), and its `input` check
 /// expects exactly that; once it has restarted `i8042` and reads `/dev/kbd0` again, xtask types
 /// `c`.
 ///
 /// The attack "one app takes its supervisor down" (hardening spec §4.5): `hog` fills all of
-/// `hogs`' frames and kernel bytes but the reserve of the leaf job `bunchin` runs in, so
-/// `hogcrash`'s restarts cannot be started (`job:` or `spawn: NoMemory`), and `bunchin` still
+/// `hogs`' frames and kernel bytes but the reserve of the leaf job `supervisor` runs in, so
+/// `hogcrash`'s restarts cannot be started (`job:` or `spawn: NoMemory`), and `supervisor` still
 /// restarts it, gives up on it, stops `hog` and escalates (exit 3). The boot fails at once if
 /// `hogs` runs out of memory itself (exit 101) or is killed, or if a start of `hogcrash` fails
-/// at a step `bunchin` pays for itself, which `start_steps` runs before the child's job is
+/// at a step `supervisor` pays for itself, which `start_steps` runs before the child's job is
 /// made: without its leaf's frames reserve, or without its kernel-bytes reserve, that is where
 /// it fails (`program:`), and it still escalates.
 const SERVICES_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
-        tag: "ma",
+        tag: "nsd",
         text: "namespace up",
     },
     qemu::Step::Seen {
-        tag: "mizu",
+        tag: "init",
         text: "gave up on flaky",
     },
     qemu::Step::Seen {
@@ -537,11 +537,11 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         text: "stopped echo2",
     },
     qemu::Step::Seen {
-        tag: "mizu",
+        tag: "init",
         text: "flaky crashed (exited with 3)",
     },
     qemu::Step::Seen {
-        tag: "mizu",
+        tag: "init",
         text: "gave up on crashy",
     },
     qemu::Step::Seen {
@@ -560,7 +560,7 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         text: "stopped hog",
     },
     qemu::Step::Seen {
-        tag: "mizu",
+        tag: "init",
         text: "hogs crashed (exited with 3)",
     },
     I8042_BOUND,
@@ -593,22 +593,22 @@ const SERVICES_BOOT: &[qemu::Step] = &[
 ];
 
 /// Lines that fail the services boot at once (besides [`SERVICES_FAIL_ON`]): `selftest`
-/// failing, `flaky` ending other than by escalating (`bunchin`'s exit codes: 1 a bootstrap
+/// failing, `flaky` ending other than by escalating (`supervisor`'s exit codes: 1 a bootstrap
 /// handle missing, 2 no name, 4 no config, 5 no port or timer, 6 the port failed; 101 a panic
 /// or out of memory; or killed), and `hogs` running out of memory or killed, or out of memory
 /// for its own steps of a start.
 const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("selftest", "FAILED"),
-    ("mizu", "flaky crashed (exited with 1)"),
-    ("mizu", "flaky crashed (exited with 2)"),
-    ("mizu", "flaky crashed (exited with 4)"),
-    ("mizu", "flaky crashed (exited with 5)"),
-    ("mizu", "flaky crashed (exited with 6)"),
-    ("mizu", "flaky crashed (exited with 101)"),
-    ("mizu", "flaky crashed (killed"),
-    ("mizu", "hogs crashed (exited with 101)"),
-    ("mizu", "hogs crashed (killed"),
-    // The steps of a start that `bunchin` pays for itself (its handle table, its quotas): with
+    ("init", "flaky crashed (exited with 1)"),
+    ("init", "flaky crashed (exited with 2)"),
+    ("init", "flaky crashed (exited with 4)"),
+    ("init", "flaky crashed (exited with 5)"),
+    ("init", "flaky crashed (exited with 6)"),
+    ("init", "flaky crashed (exited with 101)"),
+    ("init", "flaky crashed (killed"),
+    ("init", "hogs crashed (exited with 101)"),
+    ("init", "hogs crashed (killed"),
+    // The steps of a start that `supervisor` pays for itself (its handle table, its quotas): with
     // `hog` filling `hogs`, only its leaf's reserve lets them succeed, so a start may fail only
     // where `hogs`' job or the child's pays (`job`, `leaf`, `spawn`).
     ("hogs", "cannot start hogcrash: debug_log"),

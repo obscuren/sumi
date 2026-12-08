@@ -1,4 +1,4 @@
-//! [`DeviceInfo`] (spec §13.1): the one message `fudebako` queues on a driver's `device`
+//! [`DeviceInfo`] (spec §13.1): the one message `devd` queues on a driver's `device`
 //! channel, describing the device and the resource handles it carries.
 
 use sumi_abi::{MSG_MAX_HANDLES, MsiInfo};

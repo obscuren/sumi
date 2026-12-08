@@ -15,8 +15,8 @@ fn ramdisk() -> Vec<u8> {
     let mut w = Writer::new();
     w.add_dir("bin").unwrap();
     w.add_dir("etc").unwrap();
-    w.add_file("bin/mizu", b"\x7fELF mizu").unwrap();
-    w.add_file("bin/ma", b"\x7fELF ma").unwrap();
+    w.add_file("bin/init", b"\x7fELF init").unwrap();
+    w.add_file("bin/nsd", b"\x7fELF nsd").unwrap();
     w.add_file("etc/services.conf", b"[service a]\n").unwrap();
     w.add_file("etc/empty", b"").unwrap();
     w.finish()
@@ -78,17 +78,17 @@ fn directories_and_files_from_the_ramdisk() {
     assert_eq!(
         list(&tree, bin),
         [
-            ("ma".to_string(), kind::FILE),
-            ("mizu".to_string(), kind::FILE)
+            ("init".to_string(), kind::FILE),
+            ("nsd".to_string(), kind::FILE)
         ]
     );
     let conf = tree.lookup(root, "etc/services.conf").unwrap();
     assert_eq!(tree.kind(conf), kind::FILE);
     assert_eq!(tree.file(conf), Some(&b"[service a]\n"[..]));
-    assert_eq!(tree.lookup(bin, "mizu"), tree.lookup(root, "bin/mizu"));
+    assert_eq!(tree.lookup(bin, "init"), tree.lookup(root, "bin/init"));
     assert_eq!(tree.lookup(root, ""), Ok(root));
     assert_eq!(tree.lookup(root, "nope"), Err(NOT_FOUND));
-    assert_eq!(tree.lookup(root, "bin/mizu/x"), Err(NOT_DIR));
+    assert_eq!(tree.lookup(root, "bin/init/x"), Err(NOT_DIR));
     assert_eq!(tree.lookup(root, "bin/../etc"), Err(BAD_PATH));
     assert_eq!(tree.lookup(root, "/bin"), Err(BAD_PATH));
 }
@@ -167,7 +167,7 @@ fn clashes_are_skipped_and_reported() {
 #[test]
 fn a_malformed_archive_keeps_what_came_before() {
     let mut bytes = ramdisk();
-    // Break the third header's checksum (bin/mizu's: two directory headers come first).
+    // Break the third header's checksum (bin/init's: two directory headers come first).
     bytes[2 * 512] ^= 1;
     let (tree, skipped) = Tree::from_archive(&Archive::new(&bytes));
     assert_eq!(skipped.len(), 1);
@@ -330,7 +330,7 @@ fn random_input_never_panics() {
         }
         for id in 0..tree.nodes.len() + 1 {
             let _ = tree.request(NodeId(id), rng.next().is_multiple_of(2), &msg);
-            let _ = tree.lookup(NodeId(id), "bin/mizu");
+            let _ = tree.lookup(NodeId(id), "bin/init");
         }
     }
 }

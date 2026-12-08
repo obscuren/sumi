@@ -1,23 +1,23 @@
-//! Init (`mizu`, spec §12.5): the first userspace program, started by the kernel from the
+//! Init (`init`, spec §12.5): the first userspace program, started by the kernel from the
 //! ramdisk, and the root supervisor. It never exits.
 //!
 //! 1. Takes its bootstrap handles and maps the ramdisk (sized from the archive itself,
 //!    `sumi_initrd::archive_len`).
 //! 2. Creates the `system` job, inside its own app (the root's); everything else lives below
-//!    it, `ma` and each child an app of its own (hardening spec §4.6). `mizu` runs in the root
+//!    it, `nsd` and each child an app of its own (hardening spec §4.6). `init` runs in the root
 //!    job itself, so it cannot have a reserved leaf job: `system`'s frames and kernel bytes
-//!    are capped at what the root has left less `mizu`'s reserve (`MIZU_RESERVE_*`), which
-//!    keeps that much for `mizu` alone (hardening spec §4.3).
+//!    are capped at what the root has left less `init`'s reserve (`INIT_RESERVE_*`), which
+//!    keeps that much for `init` alone (hardening spec §4.3).
 //! 3. Serves `/boot` (`sumi-bootfs`'s tree of the ramdisk) on the node connection it gives the
 //!    namespace service, through `sumi_rt::serve::Server`.
-//! 4. Starts `ma` in a job below `system` (spec §11.5's limits, with the reserve
-//!    `sumi_ns::ma_reserve()` derives from its budgets) with `boot` and `admin`, and
-//!    keeps `admin`'s client end as its own system-view connection (scope `/`). `ma` is never
-//!    restarted (§11.7): when it ends, `mizu` logs it, kills `system` and waits forever.
+//! 4. Starts `nsd` in a job below `system` (spec §11.5's limits, with the reserve
+//!    `sumi_ns::nsd_reserve()` derives from its budgets) with `boot` and `admin`, and
+//!    keeps `admin`'s client end as its own system-view connection (scope `/`). `nsd` is never
+//!    restarted (§11.7): when it ends, `init` logs it, kills `system` and waits forever.
 //! 5. Parses `etc/services.conf`; on an error logs `services.conf:N: reason` and starts
 //!    nothing from it.
 //! 6. Starts its direct children in config order (`sumi_rt::supervise`, never escalating),
-//!    then runs its loop on one port: `/boot` requests, children's exits, `ma`'s exit and the
+//!    then runs its loop on one port: `/boot` requests, children's exits, `nsd`'s exit and the
 //!    restart timer.
 //!
 //! Exit codes (it returns only if it cannot go on): 1 a bootstrap handle is missing; 2 the
@@ -32,7 +32,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use sumi_bootfs::{NodeId, Response, Tree, get_vmo_reply, status_reply};
-use sumi_config::{BOOT, MIZU_RESERVE_FRAMES, MIZU_RESERVE_KERNEL_BYTES, ROOT};
+use sumi_config::{BOOT, INIT_RESERVE_FRAMES, INIT_RESERVE_KERNEL_BYTES, ROOT};
 use sumi_initrd::{Archive, BLOCK};
 use sumi_proto::header::Header;
 use sumi_proto::{BAD_MESSAGE, Status, UNAVAILABLE, dir, from_error};
@@ -46,22 +46,22 @@ use sumi_rt::{
 };
 
 const PAGE: u64 = 4096;
-/// The largest ramdisk `mizu` maps (1 GiB).
+/// The largest ramdisk `init` maps (1 GiB).
 const INITRD_MAX: usize = 1 << 30;
-/// `ma`'s exit is watched under this key; the children from [`CHILDREN_KEY`] up, and the
+/// `nsd`'s exit is watched under this key; the children from [`CHILDREN_KEY`] up, and the
 /// `/boot` server from `serve::KEY_BASE` up.
-const MA_KEY: u64 = 1;
+const NSD_KEY: u64 = 1;
 const CHILDREN_KEY: u64 = 0x100;
 /// The namespace service's job (spec §11.5): its caps and its reserve both from `sumi-ns`,
-/// where a host test checks the reserve against the caps (`ma_reserve_covers_its_budgets`).
-const MA_LIMITS: JobLimits = JobLimits {
-    kernel_bytes: sumi_ns::MA_CAP_KERNEL_BYTES,
-    frames: sumi_ns::MA_CAP_FRAMES,
+/// where a host test checks the reserve against the caps (`nsd_reserve_covers_its_budgets`).
+const NSD_LIMITS: JobLimits = JobLimits {
+    kernel_bytes: sumi_ns::NSD_CAP_KERNEL_BYTES,
+    frames: sumi_ns::NSD_CAP_FRAMES,
     processes: 1,
     threads: 1,
     max_priority: 24,
-    reserve_kernel_bytes: sumi_ns::ma_reserve().1,
-    reserve_frames: sumi_ns::ma_reserve().0,
+    reserve_kernel_bytes: sumi_ns::nsd_reserve().1,
+    reserve_frames: sumi_ns::nsd_reserve().0,
 };
 /// The rights of the memory objects `GetVmo` hands out: a copy, never writable.
 const COPY_RIGHTS: u32 = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
@@ -87,7 +87,7 @@ fn map_initrd(initrd: Handle) -> Result<&'static [u8], Error> {
     let size = mapped_size(initrd, len as u64)?;
     let base = vm::map_anywhere(initrd, size, 0)?;
     // SAFETY: the object's first `size >= len` bytes are mapped readable at `base` from here
-    // on (mizu never unmaps them), and the handle lacks WRITE, so no one changes them through
+    // on (init never unmaps them), and the handle lacks WRITE, so no one changes them through
     // it.
     Ok(unsafe { core::slice::from_raw_parts(base as *const u8, len) })
 }
@@ -214,17 +214,17 @@ fn program(tree: &Tree, path: &str) -> Result<Handle, Error> {
 }
 
 /// The `system` job's limits (hardening spec §4.3): frames and kernel bytes capped at what the
-/// root job has left now less `mizu`'s reserve, so `mizu`, which runs in the root job itself,
+/// root job has left now less `init`'s reserve, so `init`, which runs in the root job itself,
 /// always has that much; the rest unlimited.
 fn system_limits(root: Handle) -> Result<JobLimits, Error> {
     let (caps, used) = (job_info(root)?, job_usage(root)?);
     let left = |cap: u64, used: u64, reserve: u64| cap.saturating_sub(used).saturating_sub(reserve);
     Ok(JobLimits {
-        frames: left(caps.frames, used.frames, MIZU_RESERVE_FRAMES),
+        frames: left(caps.frames, used.frames, INIT_RESERVE_FRAMES),
         kernel_bytes: left(
             caps.kernel_bytes,
             used.kernel_bytes,
-            MIZU_RESERVE_KERNEL_BYTES,
+            INIT_RESERVE_KERNEL_BYTES,
         ),
         ..JobLimits::UNLIMITED
     })
@@ -233,7 +233,7 @@ fn system_limits(root: Handle) -> Result<JobLimits, Error> {
 /// Starts the namespace service (spec §11.5): in a job of its own below `system`, with
 /// `debug_log`, `boot` and `admin`. Returns its process (`WAIT | MANAGE`), watched for its
 /// exit on `port`.
-fn start_ma(
+fn start_nsd(
     tree: &Tree,
     log: Handle,
     system: Handle,
@@ -241,9 +241,9 @@ fn start_ma(
     boot: Handle,
     admin: Handle,
 ) -> Result<Handle, Error> {
-    let elf = program(tree, "/boot/bin/ma");
-    // An app of its own (hardening §4.6): `ma` counts nothing against anyone else's.
-    let job = job_create(system, &MA_LIMITS, JOB_NEW_APP);
+    let elf = program(tree, "/boot/bin/nsd");
+    // An app of its own (hardening §4.6): `nsd` counts nothing against anyone else's.
+    let job = job_create(system, &NSD_LIMITS, JOB_NEW_APP);
     let child_log = handle_duplicate(log, LOG_RIGHTS);
     let (elf, job, child_log) = match (elf, job, child_log) {
         (Ok(e), Ok(j), Ok(l)) => (e, j, l),
@@ -260,7 +260,7 @@ fn start_ma(
         elf,
         &[child_log, boot, admin],
         b"debug_log\0boot\0admin\0",
-        "ma",
+        "nsd",
         None,
     );
     close(&[elf]);
@@ -271,16 +271,16 @@ fn start_ma(
             return Err(e);
         }
     };
-    // `ma`'s job is closed: it ends with `ma`, and `system` covers it.
+    // `nsd`'s job is closed: it ends with `nsd`, and `system` covers it.
     close(&[job]);
     let kept = handle_duplicate(process, rights::WAIT | rights::MANAGE);
     close(&[process]);
     let kept = kept?;
-    wait_async(kept, SIG_EXITED, port, MA_KEY)?;
+    wait_async(kept, SIG_EXITED, port, NSD_KEY)?;
     Ok(kept)
 }
 
-/// `etc/services.conf`'s direct children of `mizu`; nothing (and the error logged) if it
+/// `etc/services.conf`'s direct children of `init`; nothing (and the error logged) if it
 /// does not load.
 fn config(tree: &Tree, log: Handle) -> Vec<sumi_config::Node> {
     let text = tree
@@ -310,12 +310,12 @@ fn config(tree: &Tree, log: Handle) -> Vec<sumi_config::Node> {
 
 /// The namespace service ended: every view is gone and nothing can rebuild them (§11.7).
 /// Logs it, kills `system` and waits forever, so the boot log stays readable.
-fn ma_ended(log: Handle, ma: Handle, system: Handle, port: Handle) -> ! {
-    let status = process_status(ma).unwrap_or_default();
+fn nsd_ended(log: Handle, nsd: Handle, system: Handle, port: Handle) -> ! {
+    let status = process_status(nsd).unwrap_or_default();
     let _ = debug_format(
         log,
         format_args!(
-            "namespace service ma ended ({}); system stopped",
+            "namespace service nsd ended ({}); system stopped",
             How(status)
         ),
     );
@@ -356,8 +356,8 @@ fn main() -> i64 {
     let _ = debug_format(log, format_args!("serving /boot: {} files", tree.files()));
 
     let (Ok(system), Ok(port), Ok((boot_client, boot_server)), Ok((admin_client, admin_server))) = (
-        // In the root's app, `mizu`'s own: `system` is no app, only the jobs below it are.
-        // Its handle keeps `APP` (the root's has it), so `mizu` starts apps below it.
+        // In the root's app, `init`'s own: `system` is no app, only the jobs below it are.
+        // Its handle keeps `APP` (the root's has it), so `init` starts apps below it.
         system_limits(root).and_then(|limits| job_create(root, &limits, 0)),
         port_create(),
         channel_create(),
@@ -376,10 +376,10 @@ fn main() -> i64 {
         conns: BTreeMap::new(),
     };
 
-    let ma = match start_ma(&tree, log, system, port, boot_client, admin_server) {
-        Ok(ma) => ma,
+    let nsd = match start_nsd(&tree, log, system, port, boot_client, admin_server) {
+        Ok(nsd) => nsd,
         Err(e) => {
-            let _ = debug_format(log, format_args!("cannot start ma: {e:?}; system stopped"));
+            let _ = debug_format(log, format_args!("cannot start nsd: {e:?}; system stopped"));
             let _ = job_kill(system);
             loop {
                 let _ = port_wait(port, WAIT_FOREVER);
@@ -409,7 +409,7 @@ fn main() -> i64 {
             return 3;
         }
     };
-    // `mizu` never escalates.
+    // `init` never escalates.
     let _ = children.start(&ctx);
 
     loop {
@@ -424,8 +424,8 @@ fn main() -> i64 {
         };
         if server.owns(packet.key) {
             server.dispatch(&packet, &mut handler);
-        } else if packet.key == MA_KEY {
-            ma_ended(log, ma, system, port);
+        } else if packet.key == NSD_KEY {
+            nsd_ended(log, nsd, system, port);
         } else if children.owns(packet.key) {
             let _ = children.packet(&ctx, &packet);
         }

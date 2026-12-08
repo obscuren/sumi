@@ -19,7 +19,7 @@
 //! The text is untrusted: malformed input is a [`ConfigError`], never a panic, an index out of
 //! bounds or an unbounded loop (every loop walks the input once, or a list built from it).
 //!
-//! `no_std` + `alloc`, no system calls: `mizu`, `bunchin` and `fudebako` share it.
+//! `no_std` + `alloc`, no system calls: `init`, `supervisor` and `devd` share it.
 #![no_std]
 
 extern crate alloc;
@@ -34,9 +34,9 @@ use core::fmt;
 use sumi_abi::{JobLimits, PRIORITY_MAX};
 
 /// The root supervisor's node name: the `parent` of the top of the tree.
-pub const ROOT: &str = "mizu";
-/// The namespace service's name: `mizu` starts it itself (§12.5), so no node may take it.
-pub const NAMESPACE: &str = "ma";
+pub const ROOT: &str = "init";
+/// The namespace service's name: `init` starts it itself (§12.5), so no node may take it.
+pub const NAMESPACE: &str = "nsd";
 /// Where programs come from: a node's `program` lies below it.
 pub const BOOT: &str = "/boot";
 /// Where drivers publish: a driver's `publish` paths lie below it.
@@ -65,14 +65,14 @@ pub const DEFAULT_CHILD_SHARE: u8 = 50;
 /// §4.5): its process runs there, so children that fill the node's cap cannot starve it.
 pub const SELF_RESERVE_FRAMES: u64 = 512;
 pub const SELF_RESERVE_KERNEL_BYTES: u64 = 1 << 20;
-/// `mizu`'s reserve (hardening spec §4.3): it runs in the root job itself, so the `system` job
+/// `init`'s reserve (hardening spec §4.3): it runs in the root job itself, so the `system` job
 /// is capped at what the root has left less this. Measured: about 520 frames and under 1 MiB
 /// of kernel bytes, so about 4× margin.
-pub const MIZU_RESERVE_FRAMES: u64 = 2048;
-pub const MIZU_RESERVE_KERNEL_BYTES: u64 = 4 << 20;
+pub const INIT_RESERVE_FRAMES: u64 = 2048;
+pub const INIT_RESERVE_KERNEL_BYTES: u64 = 4 << 20;
 
 /// An error in a configuration: the 1-based line it is about and why. Displayed as
-/// `<line>: <reason>`, so `mizu` logs `services.conf:{error}`.
+/// `<line>: <reason>`, so `init` logs `services.conf:{error}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigError {
     pub line: u32,
@@ -95,9 +95,9 @@ pub enum Kind {
     /// A program the supervisor starts (services.conf).
     #[default]
     Service,
-    /// A `bunchin` supervising the nodes whose `parent` it is (services.conf).
+    /// A `supervisor` supervising the nodes whose `parent` it is (services.conf).
     Supervisor,
-    /// A driver `fudebako` starts for a matching device (drivers.conf).
+    /// A driver `devd` starts for a matching device (drivers.conf).
     Driver,
 }
 
@@ -133,9 +133,9 @@ pub enum Grant {
     /// its own (hardening spec §4.6). Without it the handle has `JOB_RIGHTS` and every job the
     /// node makes stays in its app.
     App,
-    /// The hardware authority (`mizu`'s direct children only).
+    /// The hardware authority (`init`'s direct children only).
     HardwareAuthority,
-    /// The identity authority (`mizu`'s direct children only).
+    /// The identity authority (`init`'s direct children only).
     IdentityAuthority,
 }
 
@@ -248,9 +248,9 @@ pub struct Node {
     pub name: String,
     /// The line of its `[kind name]` header.
     pub line: u32,
-    /// `mizu` or a supervisor's name (services.conf); a driver has none.
+    /// `init` or a supervisor's name (services.conf); a driver has none.
     pub parent: Option<String>,
-    /// The ELF to start, a path below `/boot` (a supervisor runs `bunchin`, so it has none).
+    /// The ELF to start, a path below `/boot` (a supervisor runs `supervisor`, so it has none).
     pub program: Option<String>,
     pub restart: Restart,
     pub max_restarts: u32,
@@ -362,7 +362,7 @@ impl Key {
         Key::ALL.iter().find(|(w, _)| *w == word).map(|&(_, k)| k)
     }
 
-    /// Whether a section of `kind` takes this key. A supervisor runs `bunchin`, so it has no
+    /// Whether a section of `kind` takes this key. A supervisor runs `supervisor`, so it has no
     /// `program`; only drivers `match`; drivers get an empty namespace and no grants. A driver
     /// takes `parent` in the grammar only so that `check_drivers` can name the line.
     fn allowed(self, kind: Kind) -> bool {
@@ -743,22 +743,22 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
 
 /// Where a node's parent stands, for [`Config::check`].
 enum Parent<'a> {
-    /// `mizu`: the whole system view, and the root bind scope.
+    /// `init`: the whole system view, and the root bind scope.
     Root,
     Supervisor(&'a Node),
 }
 
 impl Config {
-    /// services.conf's rules (§12.3), with `root_scope` as `mizu`'s bind scope (`/`):
-    /// - only kinds `service` and `supervisor`; names unique, and neither `ma` (`mizu` starts
-    ///   it itself) nor `mizu`;
-    /// - `parent` is `mizu` or a supervisor defined earlier;
+    /// services.conf's rules (§12.3), with `root_scope` as `init`'s bind scope (`/`):
+    /// - only kinds `service` and `supervisor`; names unique, and neither `nsd` (`init` starts
+    ///   it itself) nor `init`;
+    /// - `parent` is `init` or a supervisor defined earlier;
     /// - a service has a `program`, and every `program` lies below `/boot`;
-    /// - `grants` other than `job` and `app` only for `mizu`'s direct children (`app` needs
+    /// - `grants` other than `job` and `app` only for `init`'s direct children (`app` needs
     ///   `job` in the same list, checked as it is parsed);
     /// - no reserve above the same node's cap of its kind (when both are exact, or both shares);
     /// - a node's view keeps ([`Node::view_keeps`]) at most 64 paths, none inside another
-    ///   (`Derive` refuses nested keeps), each inside its parent's view (`mizu`'s is the whole
+    ///   (`Derive` refuses nested keeps), each inside its parent's view (`init`'s is the whole
     ///   system view);
     /// - no keep strictly below `/boot` or below a path the config publishes: those are mounts,
     ///   and `Derive` cannot keep what another server holds (`NOT_FOUND` at start);

@@ -8,9 +8,9 @@ use std::format;
 
 /// Spec §12.3's example, verbatim.
 const EXAMPLE: &str = r#"# A comment. Sections are "[kind name]"; keys are "key = value"; lists are space-separated.
-[service fudebako]
-parent = mizu
-program = /boot/bin/fudebako
+[service devd]
+parent = init
+program = /boot/bin/devd
 grants = job hardware_authority
 ns = /boot
 bind = /dev
@@ -18,7 +18,7 @@ publish = /svc/devices
 limits = kernel_bytes:8M frames:8192 processes:16 threads:64 max_priority:24
 
 [supervisor apps]
-parent = mizu
+parent = init
 restart = on-crash
 max_restarts = 3
 window_s = 60
@@ -114,9 +114,9 @@ fn fails(result: Result<Config, ConfigError>, line: u32, reason: &str) {
     }
 }
 
-/// A services.conf with one supervisor `s` below `mizu` (lines 1–4) and then `rest`.
+/// A services.conf with one supervisor `s` below `init` (lines 1–4) and then `rest`.
 fn under_supervisor(supervisor_keys: &str, rest: &str) -> String {
-    format!("[supervisor s]\nparent = mizu\n{supervisor_keys}\n\n{rest}")
+    format!("[supervisor s]\nparent = init\n{supervisor_keys}\n\n{rest}")
 }
 
 #[test]
@@ -125,8 +125,8 @@ fn example_parses_to_the_expected_nodes() {
     let nodes: Vec<Node> = config.nodes.iter().map(bare).collect();
     let expected = vec![
         Node {
-            parent: Some("mizu".into()),
-            program: Some("/boot/bin/fudebako".into()),
+            parent: Some("init".into()),
+            program: Some("/boot/bin/devd".into()),
             grants: vec![Grant::Job, Grant::HardwareAuthority],
             ns: strings(&["/boot"]),
             bind: Some("/dev".into()),
@@ -139,10 +139,10 @@ fn example_parses_to_the_expected_nodes() {
                 max_priority: Some(24),
                 ..Limits::default()
             },
-            ..node(Kind::Service, "fudebako", 2)
+            ..node(Kind::Service, "devd", 2)
         },
         Node {
-            parent: Some("mizu".into()),
+            parent: Some("init".into()),
             restart: Restart::OnCrash,
             max_restarts: 3,
             window_s: 60,
@@ -187,7 +187,7 @@ fn example_parses_to_the_expected_nodes() {
 }
 
 /// Ruling F34: `apps` lists `/boot` itself, so the implicit `/boot` is not added a second time,
-/// and the spec's own example passes the check with `mizu`'s bind scope `/`.
+/// and the spec's own example passes the check with `init`'s bind scope `/`.
 #[test]
 fn example_passes_check() {
     let config = load(EXAMPLE).unwrap();
@@ -205,7 +205,7 @@ fn supervisor_view_keeps_boot_once() {
     let config = load(&under_supervisor("ns = /", "")).unwrap();
     assert_eq!(config.nodes[0].view_keeps(), ["/"]);
     // A service gets nothing it did not ask for.
-    let config = load("[service a]\nparent = mizu\nprogram = /boot/bin/a\n").unwrap();
+    let config = load("[service a]\nparent = init\nprogram = /boot/bin/a\n").unwrap();
     assert!(config.nodes[0].view_keeps().is_empty());
 }
 
@@ -214,12 +214,12 @@ fn nested_keep_paths_are_refused() {
     // The implicit `/boot` would nest with `/boot/etc` (a `Derive` would be `BAD_PATH`).
     fails(load(&under_supervisor("ns = /boot/etc", "")), 3, "inside");
     fails(
-        load("[service a]\nparent = mizu\nprogram = /boot/bin/a\nns = /svc /svc/x\n"),
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\nns = /svc /svc/x\n"),
         4,
         "inside",
     );
     fails(
-        load("[service a]\nparent = mizu\nprogram = /boot/bin/a\nns = /dev /dev\n"),
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\nns = /dev /dev\n"),
         4,
         "inside",
     );
@@ -234,7 +234,7 @@ fn children_in_file_order() {
             .map(|n| n.name.as_str())
             .collect::<Vec<_>>()
     };
-    assert_eq!(names("mizu"), ["fudebako", "apps"]);
+    assert_eq!(names("init"), ["devd", "apps"]);
     assert_eq!(names("apps"), ["echo", "devdemo", "cores"]);
     assert!(names("echo").is_empty());
 }
@@ -329,7 +329,7 @@ fn exact_reserve_above_cap_is_refused() {
         "frames:10% reserve_frames:20%",
     ] {
         let text =
-            format!("[service a]\nparent = mizu\nprogram = /boot/bin/a\nlimits = {limits}\n");
+            format!("[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = {limits}\n");
         fails(load(&text), 4, "above");
     }
     // drivers.conf too.
@@ -345,7 +345,7 @@ fn exact_reserve_above_cap_is_refused() {
         "kernel_bytes:20% reserve_kernel_bytes:20%",
     ] {
         let text =
-            format!("[service a]\nparent = mizu\nprogram = /boot/bin/a\nlimits = {limits}\n");
+            format!("[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = {limits}\n");
         load(&text).unwrap();
     }
 }
@@ -405,12 +405,12 @@ fn percent_resolves_against_the_cap_in_force() {
 
 #[test]
 fn comments_blank_lines_and_spaces_are_fine() {
-    let text = "  # leading comment\n\n\t\n[ service   a ]\n  parent=mizu  \n\
+    let text = "  # leading comment\n\n\t\n[ service   a ]\n  parent=init  \n\
                 program   =\t/boot/bin/a\r\n# between\nrestart= never\n   \n";
     let config = load(text).unwrap();
     let a = &config.nodes[0];
     assert_eq!(a.line, 4);
-    assert_eq!(a.parent.as_deref(), Some("mizu"));
+    assert_eq!(a.parent.as_deref(), Some("init"));
     assert_eq!(a.program.as_deref(), Some("/boot/bin/a"));
     assert_eq!(a.restart, Restart::Never);
     assert_eq!(a.key_lines.program, 6);
@@ -420,7 +420,7 @@ fn comments_blank_lines_and_spaces_are_fine() {
 
 #[test]
 fn unknown_key() {
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\nrestrat = always\n";
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\nrestrat = always\n";
     fails(load(text), 4, "unknown key \"restrat\"");
     // Keys of another kind.
     fails(
@@ -434,12 +434,12 @@ fn unknown_key() {
 
 #[test]
 fn malformed_lines() {
-    fails(parse("parent = mizu\n"), 1, "outside a section");
+    fails(parse("parent = init\n"), 1, "outside a section");
     fails(parse("[service a]\njust words\n"), 2, "expected");
-    fails(parse("[service a]\n = mizu\n"), 2, "expected");
+    fails(parse("[service a]\n = init\n"), 2, "expected");
     fails(parse("[service a]\nparent =\n"), 2, "missing value");
     fails(
-        parse("[service a]\nparent = mizu\nparent = mizu\n"),
+        parse("[service a]\nparent = init\nparent = init\n"),
         3,
         "duplicate key",
     );
@@ -491,7 +491,7 @@ fn bad_name() {
 
 #[test]
 fn duplicate_name() {
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\n\n[service a]\nparent = mizu\n\
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\n\n[service a]\nparent = init\n\
                 program = /boot/bin/a\n";
     fails(load(text), 5, "duplicate name \"a\"");
 }
@@ -499,11 +499,11 @@ fn duplicate_name() {
 #[test]
 fn reserved_names() {
     fails(
-        load("[service ma]\nparent = mizu\nprogram = /boot/bin/ma\n"),
+        load("[service nsd]\nparent = init\nprogram = /boot/bin/nsd\n"),
         1,
         "reserved",
     );
-    fails(load("[supervisor mizu]\nparent = mizu\n"), 1, "reserved");
+    fails(load("[supervisor init]\nparent = init\n"), 1, "reserved");
 }
 
 #[test]
@@ -516,19 +516,19 @@ fn unknown_parent() {
 
 #[test]
 fn forward_parent() {
-    let text = "[service a]\nparent = s\nprogram = /boot/bin/a\n\n[supervisor s]\nparent = mizu\n";
+    let text = "[service a]\nparent = s\nprogram = /boot/bin/a\n\n[supervisor s]\nparent = init\n";
     fails(load(text), 2, "later");
 }
 
 #[test]
 fn parent_must_be_a_supervisor() {
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\n\n[service b]\nparent = a\n\
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\n\n[service b]\nparent = a\n\
                 program = /boot/bin/b\n";
     fails(load(text), 6, "not a supervisor");
 }
 
 #[test]
-fn authority_grants_only_below_mizu() {
+fn authority_grants_only_below_init() {
     let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = job hardware_authority\n";
     fails(load(&under_supervisor("", child)), 8, "hardware_authority");
     let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = identity_authority\n";
@@ -543,7 +543,7 @@ fn authority_grants_only_below_mizu() {
 #[test]
 fn app_grant_needs_job() {
     fails(
-        load("[service a]\nparent = mizu\nprogram = /boot/bin/a\ngrants = app\n"),
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = app\n"),
         4,
         "grant app needs job",
     );
@@ -551,7 +551,7 @@ fn app_grant_needs_job() {
     fails(load(&under_supervisor("", child)), 8, "grant app needs job");
     for grants in ["job app", "app job"] {
         let text =
-            format!("[service a]\nparent = mizu\nprogram = /boot/bin/a\ngrants = {grants}\n");
+            format!("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = {grants}\n");
         let config = load(&text).unwrap();
         assert_eq!(config.nodes[0].grants.len(), 2);
         assert!(config.nodes[0].grants.contains(&Grant::App));
@@ -559,7 +559,7 @@ fn app_grant_needs_job() {
         load(&under_supervisor("", &child)).unwrap();
     }
     fails(
-        load("[service a]\nparent = mizu\nprogram = /boot/bin/a\ngrants = job app app\n"),
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = job app app\n"),
         4,
         "duplicate grant app",
     );
@@ -578,8 +578,8 @@ fn ns_inside_the_parents_view() {
     // A supervisor below a supervisor: its own `ns` is checked the same way.
     let child = "[supervisor t]\nparent = s\nns = /dev\n";
     fails(load(&under_supervisor("ns = /svc", child)), 7, "/dev");
-    // `mizu`'s view is the whole system view.
-    load("[service a]\nparent = mizu\nprogram = /boot/bin/a\nns = /dev /svc/x\n").unwrap();
+    // `init`'s view is the whole system view.
+    load("[service a]\nparent = init\nprogram = /boot/bin/a\nns = /dev /svc/x\n").unwrap();
 }
 
 #[test]
@@ -602,9 +602,9 @@ fn publish_inside_the_parents_bind_scope() {
     fails(load(&under_supervisor("", child)), 8, "bind scope");
     let child = "[service a]\nparent = s\nprogram = /boot/bin/a\npublish = /svc/a\n";
     load(&under_supervisor("bind = /svc", child)).unwrap();
-    // Below `mizu`, the root scope is given to `check`.
+    // Below `init`, the root scope is given to `check`.
     let config =
-        parse("[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /dev/a\n").unwrap();
+        parse("[service a]\nparent = init\nprogram = /boot/bin/a\npublish = /dev/a\n").unwrap();
     config.check("/").unwrap();
     fails(
         config.check("/svc").map(|_| Config::default()),
@@ -630,16 +630,16 @@ fn bind_inside_the_parents_bind_scope() {
 #[test]
 fn program_under_boot() {
     fails(
-        load("[service a]\nparent = mizu\nprogram = /svc/a\n"),
+        load("[service a]\nparent = init\nprogram = /svc/a\n"),
         3,
         "/boot/",
     );
     fails(
-        load("[service a]\nparent = mizu\nprogram = /boot\n"),
+        load("[service a]\nparent = init\nprogram = /boot\n"),
         3,
         "/boot/",
     );
-    fails(load("[service a]\nparent = mizu\n"), 1, "program");
+    fails(load("[service a]\nparent = init\n"), 1, "program");
 }
 
 #[test]
@@ -725,7 +725,7 @@ fn drivers_conf_parses_and_checks() {
 
 #[test]
 fn driver_with_a_parent() {
-    let text = "[driver d]\nparent = mizu\nmatch = isa:i8042\nprogram = /boot/bin/d\n";
+    let text = "[driver d]\nparent = init\nmatch = isa:i8042\nprogram = /boot/bin/d\n";
     fails(load_drivers(text), 2, "parent");
 }
 
@@ -780,30 +780,30 @@ fn errors_far_down_name_their_line() {
 fn shipped_configs_load() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
     let names: Vec<&str> = normal.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["fudebako", "apps", "echo", "devdemo", "cores"]);
+    assert_eq!(names, ["devd", "apps", "echo", "devdemo", "cores"]);
     // The device manager as spec §12.3 gives it, in both configurations.
     let test = load(include_str!("../../../user/testconf/services.conf")).unwrap();
     for config in [&normal, &test] {
-        let fudebako = &config.nodes[0];
-        assert_eq!(fudebako.name, "fudebako");
-        assert_eq!(fudebako.parent.as_deref(), Some(ROOT));
-        assert_eq!(fudebako.program.as_deref(), Some("/boot/bin/fudebako"));
-        assert_eq!(fudebako.grants, [Grant::Job, Grant::HardwareAuthority]);
-        assert_eq!(fudebako.ns, ["/boot"]);
-        assert_eq!(fudebako.bind.as_deref(), Some("/dev"));
+        let devd = &config.nodes[0];
+        assert_eq!(devd.name, "devd");
+        assert_eq!(devd.parent.as_deref(), Some(ROOT));
+        assert_eq!(devd.program.as_deref(), Some("/boot/bin/devd"));
+        assert_eq!(devd.grants, [Grant::Job, Grant::HardwareAuthority]);
+        assert_eq!(devd.ns, ["/boot"]);
+        assert_eq!(devd.bind.as_deref(), Some("/dev"));
         assert_eq!(
-            fudebako.publish,
+            devd.publish,
             [
                 (String::new(), "/svc/devices".to_string()),
                 ("admin".to_string(), "/admin/devices".to_string())
             ]
         );
-        assert_eq!(fudebako.limits.max_priority, Some(24), "ruling F42");
-        assert_eq!(fudebako.limits.kernel_bytes, Some(Amount::Exact(8 << 20)));
+        assert_eq!(devd.limits.max_priority, Some(24), "ruling F42");
+        assert_eq!(devd.limits.kernel_bytes, Some(Amount::Exact(8 << 20)));
         // Its own leaf's reserve and its drivers' (512 + 64 + 512 frames), with margin.
-        assert_eq!(fudebako.limits.reserve_frames, Some(Amount::Exact(2048)));
+        assert_eq!(devd.limits.reserve_frames, Some(Amount::Exact(2048)));
         assert_eq!(
-            fudebako.limits.reserve_kernel_bytes,
+            devd.limits.reserve_kernel_bytes,
             Some(Amount::Exact(4 << 20))
         );
     }
@@ -817,7 +817,7 @@ fn shipped_configs_load() {
     assert_eq!(devdemo.ns, ["/dev", "/svc/echo"]);
     assert!(devdemo.publish.is_empty() && devdemo.bind.is_none() && devdemo.grants.is_empty());
     let top: Vec<&str> = test.children_of(ROOT).map(|n| n.name.as_str()).collect();
-    assert_eq!(top, ["fudebako", "crashy", "tests", "flaky", "hogs"]);
+    assert_eq!(top, ["devd", "crashy", "tests", "flaky", "hogs"]);
     for name in &top[1..] {
         let node = test.nodes.iter().find(|n| n.name == *name).unwrap();
         assert_eq!(node.limits.max_priority, Some(16), "{name}: ruling F42");
@@ -849,7 +849,7 @@ fn shipped_configs_load() {
     for config in [&normal, &test] {
         reserves_fit(config, &drivers).unwrap();
         // No shipped node may start apps of its own (hardening §4.6, decided: `selftest` and
-        // `fudebako` included).
+        // `devd` included).
         for node in &config.nodes {
             assert!(!node.grants.contains(&Grant::App), "{} has app", node.name);
         }
@@ -897,7 +897,7 @@ fn inner_floor(node: &Node, children: &[&Node], config: &Config, drivers: &Confi
     (frames, bytes)
 }
 
-/// A node's children: its config children, and for `fudebako` the drivers.
+/// A node's children: its config children, and for `devd` the drivers.
 fn children_of<'a>(node: &Node, config: &'a Config, drivers: &'a Config) -> Vec<&'a Node> {
     if node.kind == Kind::Driver {
         return Vec::new();
@@ -908,23 +908,23 @@ fn children_of<'a>(node: &Node, config: &'a Config, drivers: &'a Config) -> Vec<
         .iter()
         .filter(|n| n.parent.as_deref() == name)
         .collect();
-    if node.name == "fudebako" {
+    if node.name == "devd" {
         children.extend(&drivers.nodes);
     }
     children
 }
 
 /// The reserves fit (hardening spec §4.3; replaces the caps that had to sum below the root's
-/// pools). At the root, under QEMU's 512 MiB: `ma`'s reserve (`ma_reserve()`, from its
-/// budgets), `mizu`'s, every node's exact reserve, every supervisor's and `grants = job`
+/// pools). At the root, under QEMU's 512 MiB: `nsd`'s reserve (`nsd_reserve()`, from its
+/// budgets), `init`'s, every node's exact reserve, every supervisor's and `grants = job`
 /// node's own leaf, and every driver's reserve, all summed (no nesting assumed), fit the
 /// pools. And for every node with an exact cap, its own leaf's reserve and its children's
 /// floors fit that cap, else making the last child's job would be refused.
 fn reserves_fit(config: &Config, drivers: &Config) -> Result<(), String> {
-    let (ma_frames, ma_bytes) = sumi_ns::ma_reserve();
+    let (nsd_frames, nsd_bytes) = sumi_ns::nsd_reserve();
     let (mut frames, mut bytes) = (
-        ma_frames + MIZU_RESERVE_FRAMES,
-        ma_bytes + MIZU_RESERVE_KERNEL_BYTES,
+        nsd_frames + INIT_RESERVE_FRAMES,
+        nsd_bytes + INIT_RESERVE_KERNEL_BYTES,
     );
     for node in config.nodes.iter().chain(&drivers.nodes) {
         frames += exact(node.limits.reserve_frames);
@@ -970,28 +970,28 @@ fn reserves_fit_catches_what_does_not() {
     let drivers = load_drivers(DRIVERS).unwrap();
     let fits = |text: &str| reserves_fit(&load(text).unwrap(), &drivers).is_ok();
     assert!(fits(
-        "[supervisor s]\nparent = mizu\nlimits = frames:1024 kernel_bytes:2M\n"
+        "[supervisor s]\nparent = init\nlimits = frames:1024 kernel_bytes:2M\n"
     ));
     // The leaf alone does not fit the cap.
     assert!(!fits(
-        "[supervisor s]\nparent = mizu\nlimits = frames:511\n"
+        "[supervisor s]\nparent = init\nlimits = frames:511\n"
     ));
     assert!(!fits(
-        "[supervisor s]\nparent = mizu\nlimits = kernel_bytes:1023K\n"
+        "[supervisor s]\nparent = init\nlimits = kernel_bytes:1023K\n"
     ));
     // A child's reserve and the leaf do not fit.
     assert!(!fits(
-        "[supervisor s]\nparent = mizu\nlimits = frames:1024\n\n\
+        "[supervisor s]\nparent = init\nlimits = frames:1024\n\n\
          [service a]\nparent = s\nprogram = /boot/bin/a\nlimits = reserve_frames:513\n"
     ));
     // A child supervisor's leaf counts at its parent.
     assert!(!fits(
-        "[supervisor s]\nparent = mizu\nlimits = frames:1023\n\n\
+        "[supervisor s]\nparent = init\nlimits = frames:1023\n\n\
          [supervisor t]\nparent = s\n"
     ));
     // Past the pools.
     assert!(!fits(
-        "[service a]\nparent = mizu\nprogram = /boot/bin/a\nlimits = reserve_frames:90000\n"
+        "[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = reserve_frames:90000\n"
     ));
 }
 
@@ -1046,7 +1046,7 @@ fn shipped_drivers_conf_loads() {
 /// the device manager's control node).
 #[test]
 fn service_publish_takes_node_pairs() {
-    let text = "[service fudebako]\nparent = mizu\nprogram = /boot/bin/fudebako\n\
+    let text = "[service devd]\nparent = init\nprogram = /boot/bin/devd\n\
                 publish = /svc/devices admin:/admin/devices\n";
     let config = load(text).unwrap();
     assert_eq!(
@@ -1057,7 +1057,7 @@ fn service_publish_takes_node_pairs() {
         ]
     );
     // Node pairs alone, and the bare path anywhere in the list.
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = n:/svc/n m:/svc/m\n";
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\npublish = n:/svc/n m:/svc/m\n";
     assert_eq!(
         load(text).unwrap().nodes[0].publish,
         [
@@ -1065,7 +1065,7 @@ fn service_publish_takes_node_pairs() {
             ("m".to_string(), "/svc/m".to_string())
         ]
     );
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = n:/svc/n /svc/a\n";
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\npublish = n:/svc/n /svc/a\n";
     assert_eq!(
         load(text).unwrap().nodes[0].publish,
         [
@@ -1074,20 +1074,20 @@ fn service_publish_takes_node_pairs() {
         ]
     );
     // Two bare paths are refused.
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/a /svc/b\n";
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\npublish = /svc/a /svc/b\n";
     fails(load(text), 4, "one bare path");
     let text =
-        "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/a n:/svc/n /svc/b\n";
+        "[service a]\nparent = init\nprogram = /boot/bin/a\npublish = /svc/a n:/svc/n /svc/b\n";
     fails(load(text), 4, "one bare path");
     // A bad pair or path, and an empty list.
     for value in [":/svc/n", "n:svc/n", "a/b:/svc/n", "n:", "svc/a", ""] {
         let text =
-            format!("[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = {value}\n");
+            format!("[service a]\nparent = init\nprogram = /boot/bin/a\npublish = {value}\n");
         assert!(load(&text).is_err(), "{value:?} loaded");
     }
     // A supervisor still publishes one path.
     fails(
-        load("[supervisor s]\nparent = mizu\npublish = /svc/s n:/svc/n\n"),
+        load("[supervisor s]\nparent = init\npublish = /svc/s n:/svc/n\n"),
         3,
         "publish takes one path",
     );
@@ -1098,12 +1098,12 @@ fn service_publish_takes_node_pairs() {
         8,
         "bind scope",
     );
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/a n:/svc/a/n\n";
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\npublish = /svc/a n:/svc/a/n\n";
     fails(load(text), 4, "overlap");
 }
 
 /// The control connection (`/admin/devices`, hardening spec §5) is in no view of the normal
-/// configuration: no node keeps `/`, `/admin` or the path itself, and only `fudebako`
+/// configuration: no node keeps `/`, `/admin` or the path itself, and only `devd`
 /// publishes it.
 #[test]
 fn admin_devices_is_in_no_shipped_view() {
@@ -1120,7 +1120,7 @@ fn admin_devices_is_in_no_shipped_view() {
         .filter(|n| n.publish.iter().any(|(_, p)| inside(p, ADMIN)))
         .map(|n| n.name.as_str())
         .collect();
-    assert_eq!(publishers, ["fudebako"]);
+    assert_eq!(publishers, ["devd"]);
     // The test configuration gives it to `tests` and `selftest` only.
     let test = load(include_str!("../../../user/testconf/services.conf")).unwrap();
     let holders: Vec<&str> = test
@@ -1135,23 +1135,23 @@ fn admin_devices_is_in_no_shipped_view() {
 #[test]
 fn overlapping_publish_paths_are_refused() {
     // Two nodes publishing one path: the second's `publish` line is named.
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/x\n\n\
-                [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/x\n";
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\npublish = /svc/x\n\n\
+                [service b]\nparent = init\nprogram = /boot/bin/b\npublish = /svc/x\n";
     fails(load(text), 9, "published by a");
     // Nested, either way round.
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/x\n\n\
-                [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/x/y\n";
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\npublish = /svc/x\n\n\
+                [service b]\nparent = init\nprogram = /boot/bin/b\npublish = /svc/x/y\n";
     fails(load(text), 9, "\"/svc/x\"");
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/x/y\n\n\
-                [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/x\n";
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\npublish = /svc/x/y\n\n\
+                [service b]\nparent = init\nprogram = /boot/bin/b\npublish = /svc/x\n";
     fails(load(text), 9, "\"/svc/x/y\"");
     // Siblings and look-alike prefixes are fine.
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\npublish = /svc/x\n\n\
-                [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/xy\n";
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\npublish = /svc/x\n\n\
+                [service b]\nparent = init\nprogram = /boot/bin/b\npublish = /svc/xy\n";
     load(text).unwrap();
     // Across supervisors too.
     let child = "[service a]\nparent = s\nprogram = /boot/bin/a\npublish = /svc/e\n\n\
-                 [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/e\n";
+                 [service b]\nparent = init\nprogram = /boot/bin/b\npublish = /svc/e\n";
     fails(
         load(&under_supervisor("bind = /svc", child)),
         13,
@@ -1174,23 +1174,23 @@ fn overlapping_driver_publish_paths_are_refused() {
 #[test]
 fn keeps_inside_mounts_are_refused() {
     // Strictly below `/boot`: a mount of init's server.
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\nns = /boot/bin\n";
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\nns = /boot/bin\n";
     fails(load(text), 4, "inside /boot");
     // Strictly below a path the config publishes, whichever node publishes it (later ones too).
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\nns = /svc/b/inner\n\n\
-                [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/b\n";
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\nns = /svc/b/inner\n\n\
+                [service b]\nparent = init\nprogram = /boot/bin/b\npublish = /svc/b\n";
     fails(load(text), 4, "b publishes");
     // The mount itself, and what lies above it, are fine.
-    let text = "[service a]\nparent = mizu\nprogram = /boot/bin/a\nns = /boot /svc/b\n\n\
-                [service b]\nparent = mizu\nprogram = /boot/bin/b\npublish = /svc/b\n\n\
-                [service c]\nparent = mizu\nprogram = /boot/bin/c\nns = /svc\n";
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\nns = /boot /svc/b\n\n\
+                [service b]\nparent = init\nprogram = /boot/bin/b\npublish = /svc/b\n\n\
+                [service c]\nparent = init\nprogram = /boot/bin/c\nns = /svc\n";
     load(text).unwrap();
 }
 
 #[test]
 fn max_restarts_is_capped() {
     let text =
-        |n: u32| format!("[service a]\nparent = mizu\nprogram = /boot/bin/a\nmax_restarts = {n}\n");
+        |n: u32| format!("[service a]\nparent = init\nprogram = /boot/bin/a\nmax_restarts = {n}\n");
     assert_eq!(load(&text(1000)).unwrap().nodes[0].max_restarts, 1000);
     fails(load(&text(1001)), 4, "at most 1000");
     fails(load(&text(u32::MAX)), 4, "at most 1000");
@@ -1257,8 +1257,8 @@ fn random_texts_never_panic() {
         "service",
         "supervisor",
         "driver",
-        "mizu",
-        "ma",
+        "init",
+        "nsd",
         "apps",
         "a",
         "s",

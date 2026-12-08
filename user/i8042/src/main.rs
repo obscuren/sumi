@@ -1,4 +1,4 @@
-//! The PS/2 keyboard and mouse driver (`i8042`, spec §13.4), started by `fudebako` for
+//! The PS/2 keyboard and mouse driver (`i8042`, spec §13.4), started by `devd` for
 //! `isa:i8042`.
 //!
 //! Bootstrap: `debug_log`; `outgoing` (its nodes are opened through it); `device` (the

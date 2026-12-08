@@ -1,4 +1,4 @@
-//! The namespace service (`ma`, spec §11): every view lives here. Its logic is `sumi-ns`'s
+//! The namespace service (`nsd`, spec §11): every view lives here. Its logic is `sumi-ns`'s
 //! [`State`]; this program feeds it what arrives on its one port and maps its [`Effect`]s to
 //! system calls (pre-flight ruling F35). Single-threaded; it never blocks on a client or a
 //! server.
@@ -15,9 +15,9 @@
 //!   [`mount_failure`] (review fix round 1). A connection or mount whose other side is gone is
 //!   closed; a client whose reply cannot be written is shed (spec §7.4), but init's admin
 //!   connection and scope holders' never are (their reply is lost, and logged). Anything else
-//!   is `ma`'s own trouble (a read that cannot take its handles, a watch out of memory): it is
+//!   is `nsd`'s own trouble (a read that cannot take its handles, a watch out of memory): it is
 //!   logged and the connection or mount **stalls**: its message stays queued, nothing watches
-//!   it, and it is watched again once `ma` has let go of something (closed a handle, freed a
+//!   it, and it is watched again once `nsd` has let go of something (closed a handle, freed a
 //!   deposit), so a stall never spins.
 //! - **Deposits** (spec §7.2) are charged memory objects mapped read-only with
 //!   `vm::map_anywhere`, their handles (and the quota) closed; `vm::unmap` frees one when its
@@ -51,7 +51,7 @@ const MOUNT_KEY: u64 = 1 << 63;
 const WATCH: u32 = SIG_READABLE | SIG_PEER_CLOSED;
 const PAGE: u64 = 4096;
 
-/// The deposits `ma` holds: their mappings.
+/// The deposits `nsd` holds: their mappings.
 struct Charged {
     log: Handle,
     next: u64,
@@ -66,7 +66,7 @@ impl Deposits for Charged {
             return Err(no_memory);
         };
         let vmo = vmo_create_charged(quota, size);
-        // `ma` keeps no client's quota.
+        // `nsd` keeps no client's quota.
         let _ = handle_close(quota);
         let vmo = vmo.map_err(from_error)?;
         // Read-only: nothing is ever written there. The mapping keeps the object alive.
@@ -85,7 +85,7 @@ impl Charged {
         if let Some((addr, size)) = self.held.remove(&id)
             && let Err(e) = vm::unmap(addr, size)
         {
-            // The mapping stays (its memory is the client's job's, until `ma` ends).
+            // The mapping stays (its memory is the client's job's, until `nsd` ends).
             let _ = debug_format(
                 self.log,
                 format_args!(
@@ -97,7 +97,7 @@ impl Charged {
     }
 }
 
-struct Ma {
+struct Nsd {
     log: Handle,
     state: State,
     port: Handle,
@@ -106,7 +106,7 @@ struct Ma {
     deposits: Charged,
     /// The port keys of stalled connections and mounts (see the module docs).
     stalled: BTreeSet<u64>,
-    /// Whether `ma` let go of something since stalled ones were last watched again.
+    /// Whether `nsd` let go of something since stalled ones were last watched again.
     released: bool,
     buf: Vec<u8>,
 }
@@ -116,7 +116,7 @@ fn mount_key(mount: MountId) -> u64 {
     mount.raw() | MOUNT_KEY
 }
 
-impl Ma {
+impl Nsd {
     fn log(&self, args: core::fmt::Arguments) {
         let _ = debug_format(self.log, args);
     }
@@ -161,7 +161,7 @@ impl Ma {
         }
     }
 
-    /// Watches stalled connections and mounts again, if `ma` let go of something since they
+    /// Watches stalled connections and mounts again, if `nsd` let go of something since they
     /// stalled (one that fails again stalls again, without letting go of anything).
     fn retry(&mut self) {
         if !self.released || self.stalled.is_empty() {
@@ -360,7 +360,7 @@ fn main() -> i64 {
         let _ = debug_write(log, "no pid or port");
         return 3;
     };
-    let mut ma = Ma {
+    let mut nsd = Nsd {
         log,
         state: State::new(pid),
         port,
@@ -375,14 +375,14 @@ fn main() -> i64 {
         released: false,
         buf: vec![0u8; MSG_MAX_BYTES],
     };
-    let admin_id = ma.state.admin();
-    ma.apply(vec![Effect::Accept {
+    let admin_id = nsd.state.admin();
+    nsd.apply(vec![Effect::Accept {
         conn: admin_id,
         end: admin,
         kind: None,
     }]);
-    let effects = ma.state.mount_boot(admin_id, boot_node);
-    ma.apply(effects);
+    let effects = nsd.state.mount_boot(admin_id, boot_node);
+    nsd.apply(effects);
     let _ = debug_write(log, "namespace up");
     loop {
         let Ok(packet) = port_wait(port, WAIT_FOREVER) else {
@@ -390,10 +390,10 @@ fn main() -> i64 {
             return 4;
         };
         if packet.key & MOUNT_KEY != 0 {
-            ma.mount(MountId::new(packet.key & !MOUNT_KEY));
+            nsd.mount(MountId::new(packet.key & !MOUNT_KEY));
         } else {
-            ma.connection(ConnId::new(packet.key));
+            nsd.connection(ConnId::new(packet.key));
         }
-        ma.retry();
+        nsd.retry();
     }
 }

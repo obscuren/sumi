@@ -396,8 +396,8 @@ mod tests {
     });
 
     ktest!(per_handle_bound_holds, {
-        // What one handle `ma` holds may cost its job at most: its table slot, an observation
-        // through it, and its half of a channel (`sumi-ns` sizes `ma`'s reserve from it).
+        // What one handle `nsd` holds may cost its job at most: its table slot, an observation
+        // through it, and its half of a channel (`sumi-ns` sizes `nsd`'s reserve from it).
         let cost = size_of::<Slot>() as u64
             + crate::object::wait::OBSERVER_BYTES
             + crate::object::channel::CHANNEL_BYTES / 2;

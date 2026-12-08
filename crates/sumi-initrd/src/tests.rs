@@ -229,7 +229,7 @@ fn every_truncation_is_bounded_and_a_prefix() {
     }
 }
 
-/// [`archive_len`] over `bytes`, as `mizu` reads its ramdisk object (block by block).
+/// [`archive_len`] over `bytes`, as `init` reads its ramdisk object (block by block).
 fn len_of(bytes: &[u8], limit: usize) -> Result<usize, InitrdError> {
     archive_len(
         |at, block| match bytes.get(at..at + BLOCK) {
@@ -384,7 +384,7 @@ fn random_bytes_never_panic() {
         let len = rng.below(4 * BLOCK);
         let bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
         let _ = walk(&bytes);
-        let _ = Archive::new(&bytes).find("bin/mizu");
+        let _ = Archive::new(&bytes).find("bin/init");
     }
 }
 

@@ -830,8 +830,8 @@ mod tests {
             Some(("heap", "16 MiB at 0xffffe00000000000          ok"))
         );
         assert_eq!(
-            split_line("123.456  mizu     hello from userspace"),
-            Some(("mizu", "hello from userspace"))
+            split_line("123.456  init     hello from userspace"),
+            Some(("init", "hello from userspace"))
         );
         assert_eq!(split_line("  1.000  kmain"), Some(("kmain", "")));
         assert_eq!(
@@ -851,7 +851,7 @@ mod tests {
             text: "files",
         },
         Step::Expect {
-            tag: "mizu",
+            tag: "init",
             text: "hello",
         },
     ];
@@ -860,7 +860,7 @@ mod tests {
     fn script_walks_in_order() {
         let mut s = Script::new(SCRIPT, &[]);
         assert_eq!(
-            s.feed("  0.100  mizu     hello"),
+            s.feed("  0.100  init     hello"),
             Progress::Waiting,
             "not yet"
         );
@@ -875,7 +875,7 @@ mod tests {
         );
         assert!(s.waiting_for().starts_with("step 2"));
         assert_eq!(
-            s.feed("  0.400  mizu     hello from userspace"),
+            s.feed("  0.400  init     hello from userspace"),
             Progress::Done
         );
     }
@@ -890,16 +890,16 @@ mod tests {
         let fail_on: &[(&str, &str)] = &[("kmain", "ended with"), ("", "still holds")];
         let mut s = Script::new(SCRIPT, fail_on);
         assert_eq!(
-            s.feed("  1.000  kmain    mizu: exited with 0"),
+            s.feed("  1.000  kmain    init: exited with 0"),
             Progress::Waiting
         );
         assert!(matches!(
-            s.feed("  1.000  kmain    mizu: ended with Killed"),
+            s.feed("  1.000  kmain    init: ended with Killed"),
             Progress::Failed(_)
         ));
         let mut s = Script::new(SCRIPT, fail_on);
         assert!(matches!(
-            s.feed("  1.000  bunchin  job still holds 3 pages"),
+            s.feed("  1.000  supervisor  job still holds 3 pages"),
             Progress::Failed(_)
         ));
     }
@@ -908,7 +908,7 @@ mod tests {
     fn seen_steps_are_met_in_any_order() {
         let steps: &[Step] = &[
             Step::Seen {
-                tag: "mizu",
+                tag: "init",
                 text: "gave up on flaky",
             },
             Step::Expect {
@@ -916,14 +916,14 @@ mod tests {
                 text: "all checks passed",
             },
             Step::Seen {
-                tag: "mizu",
+                tag: "init",
                 text: "gave up on crashy",
             },
         ];
         // The later `Seen` before everything, the `Expect` next, the first `Seen` last.
         let mut s = Script::new(steps, &[]);
         assert_eq!(
-            s.feed("  1.000  mizu     gave up on crashy"),
+            s.feed("  1.000  init     gave up on crashy"),
             Progress::Waiting
         );
         assert_eq!(
@@ -932,14 +932,14 @@ mod tests {
         );
         assert_eq!(
             s.waiting_for(),
-            "step 1 Seen { tag: \"mizu\", text: \"gave up on flaky\" }"
+            "step 1 Seen { tag: \"init\", text: \"gave up on flaky\" }"
         );
         assert_eq!(
-            s.feed("  3.000  bunchin  gave up on flaky"),
+            s.feed("  3.000  supervisor  gave up on flaky"),
             Progress::Waiting,
             "wrong tag"
         );
-        assert_eq!(s.feed("  4.000  mizu     gave up on flaky"), Progress::Done);
+        assert_eq!(s.feed("  4.000  init     gave up on flaky"), Progress::Done);
         // `Expect` steps stay ordered among themselves.
         let steps: &[Step] = &[
             Step::Expect {

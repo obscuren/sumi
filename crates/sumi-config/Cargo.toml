@@ -5,12 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 # The service configuration grammar (`etc/services.conf`, `etc/drivers.conf`; spec §12.3,
-# §13.1). `no_std` + `alloc`, no system calls: `mizu`, `bunchin` and `fudebako` parse with it.
+# §13.1). `no_std` + `alloc`, no system calls: `init`, `supervisor` and `devd` parse with it.
 
 [dependencies]
 sumi-abi = { path = "../sumi-abi" }
 sumi-proto = { path = "../sumi-proto" }
 
 [dev-dependencies]
-# `reserves_fit` sums `ma`'s reserve, which `sumi-ns` computes from its budgets.
+# `reserves_fit` sums `nsd`'s reserve, which `sumi-ns` computes from its budgets.
 sumi-ns = { path = "../sumi-ns" }

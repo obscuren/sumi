@@ -1,4 +1,4 @@
-//! PCI configuration-space logic for `fudebako` (design spec §13.1): [`size_all`] sizes a
+//! PCI configuration-space logic for `devd` (design spec §13.1): [`size_all`] sizes a
 //! function's six base address registers through the caller's configuration accesses.
 //!
 //! Pure logic: no system calls, no allocation. The function's answers are untrusted; nothing

@@ -662,7 +662,7 @@ pub const JOB_NEW_APP: u64 = 1;
 /// The most kernel bytes one handle the namespace service holds may cost its job: a table slot,
 /// an observation and half a channel (a kernel test checks it against the kernel's own
 /// sizes: 564 bytes when it was set, so the planned 512 was raised to the next power of two).
-/// `sumi-ns` sizes `ma`'s kernel-bytes reserve from it.
+/// `sumi-ns` sizes `nsd`'s kernel-bytes reserve from it.
 pub const KERNEL_BYTES_PER_HANDLE_MAX: u64 = 1024;
 /// The rights of a process handle `job_open_process` returns: never `INSPECT`.
 pub const OPENED_PROCESS_RIGHTS: u32 =

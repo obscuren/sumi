@@ -1,5 +1,5 @@
-//! The supervisor (`bunchin`, spec §12.1, §12.4): one program, run once per `[supervisor]`
-//! node below `mizu`, spawned under its node's name (so its log lines carry that tag).
+//! The supervisor (`supervisor`, spec §12.1, §12.4): one program, run once per `[supervisor]`
+//! node below `init`, spawned under its node's name (so its log lines carry that tag).
 //!
 //! Bootstrap: `debug_log`; `ns` (its view, which always keeps `/boot`); `ns_bind` (its bind
 //! scope, if the config gives it one); `job` (its own job, its children's go below it);

@@ -26,15 +26,15 @@
 //!    `PEER_CLOSED`, answers with exactly 4 distinct pids; from the request that arms each
 //!    instance's crash to the next instance's first answer is at least 150, 250 and 450 ms
 //!    (the 50 ms crash delay plus the backoff; a lower bound only, see `CRASHY_GAPS_MS`);
-//!    then opens answer `UNAVAILABLE` for 2 s. (xtask checks `mizu  gave up on crashy`, and
+//!    then opens answer `UNAVAILABLE` for 2 s. (xtask checks `init  gave up on crashy`, and
 //!    that no `still holds` line appears.)
 //! 5. `quota_keeper`: `/svc/keeper` keeps 10 000 bytes against a 4-page quota: its use is at
 //!    least 3 pages, and back at 0 after closing the connection (polled every 10 ms for up to
 //!    20 s, `ANSWER_NS`: a bound on the wait, not a latency check; ruling F37).
 //! 6. `garbage_handles` (hardening spec §2): 4096 times, a header-only message with an
-//!    ordinal no protocol has (`0xDEAD`) and 16 duplicates of `debug_log` goes to `ma` on the
-//!    namespace connection, and each reply is `UNSUPPORTED` (`ma` closes the handles first).
-//!    `ma` closes 65 536 handles in all, sixteen times its whole table, and then still opens
+//!    ordinal no protocol has (`0xDEAD`) and 16 duplicates of `debug_log` goes to `nsd` on the
+//!    namespace connection, and each reply is `UNSUPPORTED` (`nsd` closes the handles first).
+//!    `nsd` closes 65 536 handles in all, sixteen times its whole table, and then still opens
 //!    `/svc/echo`, which echoes.
 //!
 //! 7. `devices_list`: `/svc/devices` `List` shows `i8042` running (`isa i8042`) and
@@ -48,10 +48,10 @@
 //! 8. `disk_info` (the disk is `/dev/blk0`, the 4 MiB image xtask writes: sector `n` starts
 //!    with `SUMI` and `n`): `GetInfo` is 8192 sectors of 512 bytes, not read-only.
 //!
-//!    8a. `drivers_in_fudebako_app` (the task 6 ruling: `fudebako` starts its drivers without
+//!    8a. `drivers_in_devd_app` (the task 6 ruling: `devd` starts its drivers without
 //!    `JOB_NEW_APP`, since it holds no `APP`): the stamp on `/dev/blk0`'s `GetInfo` reply
 //!    (the `virtio-blk` driver, the pid `List` shows) has the app of the stamp on
-//!    `/svc/devices`' `List` reply (`fudebako`), from another pid; `/svc/echo`'s reply is
+//!    `/svc/devices`' `List` reply (`devd`), from another pid; `/svc/echo`'s reply is
 //!    from another app (each supervised service is an app of its own).
 //! 9. `disk_read`: sector 7 reads `SUMI` and 7.
 //! 10. `disk_write_flush`: a pattern written to sector 100, `Flush`, read back.
@@ -74,9 +74,9 @@
 //! 14. `kbd_busy`: while `input`'s reader of `/dev/kbd0` is open, a second open is `BUSY`.
 //! 15. `node_refused` (review fix round 1: a node connection is the supervisor's, asked for
 //!     on `outgoing` only): a `NODE` open of `/dev/kbd0` or `/boot/etc` through the namespace
-//!     is `ACCESS_DENIED` (`ma` does not forward it), and so is one sent straight to a service
+//!     is `ACCESS_DENIED` (`nsd` does not forward it), and so is one sent straight to a service
 //!     on a connection it accepted: the reader of `/dev/kbd0` (the driver), `/svc/echo` and
-//!     `/boot/etc` (`mizu`).
+//!     `/boot/etc` (`init`).
 //! 16. `driver_restart` (carried item 1: a restart re-creates the interrupts, which may be
 //!     `Busy` for a moment): `Restart { name: "i8042" }` on `/admin/devices`; `List` shows it
 //!     running again (a new pid) with 1 restart within 10 s; `/dev/kbd0` opens again, and
@@ -88,24 +88,24 @@
 //!     `tests` job's (read from `/boot/etc/services.conf`), since its config gives none. It
 //!     makes memory objects (4 MiB, then 64 KiB, then single pages) until `NoMemory`. What it
 //!     got is at most that cap and at least that cap less [`OTHERS_MAX`]: its own cap, not a
-//!     pool above it, ran out. With the job still full, a `/boot` file opens through `ma` and
-//!     `mizu` answers its `Stat`; after it lets go, `/svc/echo` opens through `ma` and echoes.
+//!     pool above it, ran out. With the job still full, a `/boot` file opens through `nsd` and
+//!     `init` answers its `Stat`; after it lets go, `/svc/echo` opens through `nsd` and echoes.
 //!     Every wait has a deadline; nothing is timed. Only this program's own job is filled
 //!     (phase 6's `frames_cap` filled the whole `tests` cap, `echo`'s job included): that a
 //!     full supervisor-level cap leaves the supervisor working is the `hogs` boot's check now
 //!     (`hog` fills `hogs`; its supervisor still restarts `hogcrash`, gives up, stops `hog`
-//!     and escalates, and `mizu` sees it end).
+//!     and escalates, and `init` sees it end).
 //! 18. `grant_once` (hardening spec §5.2: a grant restarts its driver once). On
 //!     `/admin/devices`: `Grant` with action 2 is `UNSUPPORTED`, for a driver `nope`
-//!     `NOT_FOUND`. Then grants at this app's connection cap (`fudebako` counts a grant for
+//!     `NOT_FOUND`. Then grants at this app's connection cap (`devd` counts a grant for
 //!     the requester's app, `Server::adopt`): this program holds `/svc/devices` connections
 //!     until the 65th open is refused (`NoMemory`; exactly 64 held, opening on while
-//!     `fudebako` reads closes of earlier ones); [`GRANT_REFUSALS`] grants are then each
+//!     `devd` reads closes of earlier ones); [`GRANT_REFUSALS`] grants are then each
 //!     `NoMemory` with no handle, and [`ROOM_PROBES`] more `/admin/devices` connections still
-//!     open (had the refusals kept their channels, `fudebako`'s handle table would be full
+//!     open (had the refusals kept their channels, `devd`'s handle table would be full
 //!     from about the 2000th on, and it would stall on those opens: checked by making the
 //!     refusal path leak both ends). With the `/svc/devices` connections closed (and a `List`
-//!     behind the closes, so `fudebako` has read them), 64 `Grant { "i8042",
+//!     behind the closes, so `devd` has read them), 64 `Grant { "i8042",
 //!     ACTION_RESTART }` in a row are each `OK` with one handle. A 65th grant and another
 //!     `/svc/devices` open are refused `NoMemory`: grants count for the app. One grant is
 //!     kept, the others and the admin connection closed (the grant outlives it). On the
@@ -213,10 +213,10 @@ const OTHERS_MAX: u64 = 1024;
 /// grow while the job is full, and a heap that cannot grow ends the program.
 const FILL_HEAP_ROOM: usize = 256 << 10;
 /// How many grants `grant_once` asks for at its app's connection cap, each refused: as many
-/// as `fudebako`'s whole handle table holds (`HANDLE_TABLE_MAX`).
+/// as `devd`'s whole handle table holds (`HANDLE_TABLE_MAX`).
 const GRANT_REFUSALS: usize = 4096;
 /// How many more control connections `grant_once` opens after the refusals, to see that
-/// `fudebako` still has room in its handle table.
+/// `devd` still has room in its handle table.
 const ROOM_PROBES: usize = 32;
 /// How many messages `garbage_handles` sends, each with [`MSG_MAX_HANDLES`] handles.
 const GARBAGE_ROUNDS: usize = 4096;
@@ -726,7 +726,7 @@ fn quota_keeper(env: &Env) -> Result<(), String> {
     result
 }
 
-/// Sends `ma` [`GARBAGE_ROUNDS`] messages it does not understand, each with 16 handles, then
+/// Sends `nsd` [`GARBAGE_ROUNDS`] messages it does not understand, each with 16 handles, then
 /// shows it still opens connections. Before 64-bit handle values, a server's slots retired
 /// after about 524 000 reuses each; this does not reach that, it shows that the server closes
 /// what it gets and goes on.
@@ -1115,8 +1115,8 @@ fn stamp_from(
     stamp
 }
 
-fn drivers_in_fudebako_app(env: &Env) -> Result<(), String> {
-    let fudebako = stamp_from(env, "/svc/devices", |b| List.encode(b))?;
+fn drivers_in_devd_app(env: &Env) -> Result<(), String> {
+    let devd = stamp_from(env, "/svc/devices", |b| List.encode(b))?;
     let blk = stamp_from(env, "/dev/blk0", |b| GetInfo.encode(b))?;
     let echo = stamp_from(env, "/svc/echo", |b| Echo { bytes: b"app" }.encode(b))?;
     let conn = open(env, "/svc/devices")?;
@@ -1124,20 +1124,17 @@ fn drivers_in_fudebako_app(env: &Env) -> Result<(), String> {
     close(&[conn]);
     let drivers = drivers?;
     let d = driver(&drivers, "virtio-blk")?;
-    ensure(d.4 == blk.pid && blk.pid != fudebako.pid, || {
+    ensure(d.4 == blk.pid && blk.pid != devd.pid, || {
         format!(
-            "/dev/blk0 answered from pid {}, virtio-blk is {}, fudebako {}",
-            blk.pid, d.4, fudebako.pid
+            "/dev/blk0 answered from pid {}, virtio-blk is {}, devd {}",
+            blk.pid, d.4, devd.pid
         )
     })?;
-    ensure(blk.app == fudebako.app && fudebako.app != 0, || {
-        format!(
-            "virtio-blk is in app {}, fudebako in app {}",
-            blk.app, fudebako.app
-        )
+    ensure(blk.app == devd.app && devd.app != 0, || {
+        format!("virtio-blk is in app {}, devd in app {}", blk.app, devd.app)
     })?;
-    ensure(echo.app != fudebako.app && echo.app != 0, || {
-        format!("echo is in app {}, as fudebako", echo.app)
+    ensure(echo.app != devd.app && echo.app != 0, || {
+        format!("echo is in app {}, as devd", echo.app)
     })
 }
 
@@ -1515,7 +1512,7 @@ fn node_refused(env: &Env) -> Result<(), String> {
                 Err(format!("NODE open of {what} was let in"))
             }
         };
-    // Through the namespace: `ma` refuses it for a mount.
+    // Through the namespace: `nsd` refuses it for a mount.
     refused(env.view, "/dev/kbd0", "/dev/kbd0")?;
     refused(env.view, "/boot/etc", "/boot/etc")?;
     // Straight to the services, on connections they accepted.
@@ -1671,7 +1668,7 @@ fn default_cap_and_frames_cap(env: &Env) -> Result<(), String> {
     )));
     let mut held: Vec<Handle> = Vec::with_capacity(FILL_MAX);
     let full = fill(&mut held).and_then(|frames| {
-        // The job is full: `ma` still forwards an open, and `mizu` (in the root job) answers.
+        // The job is full: `nsd` still forwards an open, and `init` (in the root job) answers.
         let (conn, _) = ns::open(env.view, "/boot/etc/services.conf", 0, deadline())
             .map_err(|s| format!("open with {frames} frames held: {}", st(s)))?;
         let size = file::stat(conn, deadline());
@@ -1693,7 +1690,7 @@ fn default_cap_and_frames_cap(env: &Env) -> Result<(), String> {
             "NoMemory after {frames} frames, short of the cap of {cap}: a pool above it ran out"
         )
     })?;
-    // Let go: `ma` and `echo` (only this program's job was full) still answer.
+    // Let go: `nsd` and `echo` (only this program's job was full) still answer.
     let conn = open(env, "/svc/echo")?;
     let back = echo(conn, b"after the fill", deadline());
     close(&[conn]);
@@ -1702,8 +1699,8 @@ fn default_cap_and_frames_cap(env: &Env) -> Result<(), String> {
 }
 
 /// Opens `/svc/devices` until this app holds exactly [`CONNECTIONS_PER_APP`] connections to
-/// `fudebako` and the next open is refused `NoMemory`, adding them to `held`. A refusal below
-/// the cap is retried every 50 ms until the deadline (`fudebako` has not yet read the close of
+/// `devd` and the next open is refused `NoMemory`, adding them to `held`. A refusal below
+/// the cap is retried every 50 ms until the deadline (`devd` has not yet read the close of
 /// an earlier connection); more than the cap fails.
 fn fill_devices(env: &Env, held: &mut Vec<Handle>) -> Result<(), String> {
     let no_memory = from_error(Error::NoMemory);
@@ -1771,7 +1768,7 @@ fn grant_at_cap(
             }
         }
     }
-    // `fudebako` still has room: had the refusals kept their channels (two handles each), its
+    // `devd` still has room: had the refusals kept their channels (two handles each), its
     // handle table would be full, and it could not take the server end of another connection
     // (it would stall on the open, which then times out here).
     let mut probes = Vec::new();
@@ -1783,7 +1780,7 @@ fn grant_at_cap(
     });
     close(&probes);
     probed?;
-    // `fudebako` reads the closes before the `List` that follows them on its port: then the
+    // `devd` reads the closes before the `List` that follows them on its port: then the
     // app has its whole allowance again.
     close(held);
     held.clear();
@@ -1930,7 +1927,7 @@ fn main() -> i64 {
         ("devices_list", devices_list),
         ("devices_split", devices_split),
         ("disk_info", disk_info),
-        ("drivers_in_fudebako_app", drivers_in_fudebako_app),
+        ("drivers_in_devd_app", drivers_in_devd_app),
         ("disk_read", disk_read),
         ("disk_write_flush", disk_write_flush),
         ("disk_rules", disk_rules),

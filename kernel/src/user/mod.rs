@@ -207,16 +207,16 @@ pub static TEST_CALL_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_CALL_RULE
 #[cfg(feature = "ktest")]
 pub static TEST_BLIT_COST_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_BLIT_COST_ELF"));
 
-/// The namespace service (`user/ma`, also `bin/ma` in the ramdisk), for `ns_end_to_end`.
+/// The namespace service (`user/nsd`, also `bin/nsd` in the ramdisk), for `ns_end_to_end`.
 #[cfg(feature = "ktest")]
-pub static MA_ELF: &[u8] = include_bytes!(env!("SUMI_MA_ELF"));
+pub static NSD_ELF: &[u8] = include_bytes!(env!("SUMI_NSD_ELF"));
 
-/// Test fixture (`user/testprogs`): checks `ma` end to end over its admin connection
+/// Test fixture (`user/testprogs`): checks `nsd` end to end over its admin connection
 /// (`debug_log`, `admin`); exits with 0 if every check held.
 #[cfg(feature = "ktest")]
 pub static TEST_NS_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_NS_RULES_ELF"));
 
-/// Test fixture (`user/testprogs`): serves `hello` as `ma`'s `/boot` (`debug_log`,
+/// Test fixture (`user/testprogs`): serves `hello` as `nsd`'s `/boot` (`debug_log`,
 /// `outgoing`); never exits on its own.
 #[cfg(feature = "ktest")]
 pub static TEST_NS_BOOTSTUB_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_NS_BOOTSTUB_ELF"));
@@ -257,7 +257,7 @@ pub fn initrd() -> (Arc<MemoryObject>, Archive<'static>) {
 pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>) {
     let mut handles = alloc::vec![
         (Object::DebugLog, DEBUG_LOG_RIGHTS),
-        // `APP`: init starts `ma` and the supervisors as apps of their own (hardening §4.6).
+        // `APP`: init starts `nsd` and the supervisors as apps of their own (hardening §4.6).
         (Object::Job(Job::root()), APP_JOB_RIGHTS),
         (
             Object::IdentityAuthority(authority::identity_authority()),
@@ -2088,15 +2088,15 @@ pub(crate) mod tests {
     });
 
     ktest!(initrd_module_present, {
-        // The bootloader loaded the ramdisk, and its programs are there; `bin/mizu` is an ELF
+        // The bootloader loaded the ramdisk, and its programs are there; `bin/init` is an ELF
         // the loader accepts.
         let module = initrd_module().expect("the ramdisk module is loaded");
         let (object, archive) = initrd();
-        let elf = archive.find("bin/mizu").expect("bin/mizu in the ramdisk");
-        sumi_elf::parse(elf).expect("bin/mizu is an ELF the loader accepts");
+        let elf = archive.find("bin/init").expect("bin/init in the ramdisk");
+        sumi_elf::parse(elf).expect("bin/init is an ELF the loader accepts");
         for path in [
-            "bin/ma",
-            "bin/bunchin",
+            "bin/nsd",
+            "bin/supervisor",
             "bin/echo",
             "bin/cores",
             "etc/services.conf",
@@ -2290,7 +2290,7 @@ pub(crate) mod tests {
     ktest!(ns_end_to_end, {
         // The namespace service (spec §11) with `ns_bootstub` as its `/boot` server, checked
         // by `ns_rules` over the admin connection (see its exit codes), Review Focus 4's
-        // `ma_survives_garbage` included. `ma` (and the stub) must still run afterwards; then
+        // `nsd_survives_garbage` included. `nsd` (and the stub) must still run afterwards; then
         // the job is killed and must hold nothing.
         let job = child_job();
         let (boot_client, boot_server) = channel::create(&job).expect("a channel");
@@ -2308,15 +2308,15 @@ pub(crate) mod tests {
                 b"debug_log\0outgoing\0",
             )
             .expect("ns_bootstub loads");
-            let (_, ma) = process::spawn(
+            let (_, nsd) = process::spawn(
                 &job,
-                MA_ELF,
-                "ma",
+                NSD_ELF,
+                "nsd",
                 Identity::ROOT,
                 alloc::vec![log_handle(), end(boot_client), end(admin_server)],
                 b"debug_log\0boot\0admin\0",
             )
-            .expect("ma loads");
+            .expect("nsd loads");
             let (_, rules) = process::spawn(
                 &job,
                 TEST_NS_RULES_ELF,
@@ -2327,9 +2327,9 @@ pub(crate) mod tests {
             )
             .expect("ns_rules loads");
             let rules_status = ended_within(&rules, 180);
-            let running = (ma.status(), stub.status());
+            let running = (nsd.status(), stub.status());
             job.kill();
-            let ended = (ended_within(&ma, 10), ended_within(&stub, 10));
+            let ended = (ended_within(&nsd, 10), ended_within(&stub, 10));
             outcome = Some((rules_status, running, ended));
         });
         let Some((rules_status, running, ended)) = outcome else {
@@ -2344,11 +2344,11 @@ pub(crate) mod tests {
         assert_eq!(
             running,
             (None, None),
-            "ma or ns_bootstub ended; captured log:\n{log}"
+            "nsd or ns_bootstub ended; captured log:\n{log}"
         );
         assert!(
-            log.lines().any(|l| l == "ma namespace up"),
-            "no `ma namespace up`; captured log:\n{log}"
+            log.lines().any(|l| l == "nsd namespace up"),
+            "no `nsd namespace up`; captured log:\n{log}"
         );
         assert!(
             log.lines().any(|l| l == "ns_rules all checks passed"),

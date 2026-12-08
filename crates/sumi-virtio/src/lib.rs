@@ -1,6 +1,6 @@
 //! Modern virtio over PCI (design spec §13.1, §13.5): finding the configuration structures
 //! ([`pci::Caps`]), the split virtqueue ([`queue::SplitQueue`]) and the device reset
-//! ([`reset`]), for `fudebako` and the `virtio-blk` driver.
+//! ([`reset`]), for `devd` and the `virtio-blk` driver.
 //!
 //! Pure logic: no clock, no system calls, no allocation. Configuration space is untrusted and
 //! read through a caller's function; the queue's page and the common configuration registers

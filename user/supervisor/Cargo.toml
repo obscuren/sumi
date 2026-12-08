@@ -1,13 +1,13 @@
 [package]
-name = "bunchin"
+name = "supervisor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# The supervisor (spec §12.1): one program, run once per `[supervisor]` node below `mizu`.
+# The supervisor (spec §12.1): one program, run once per `[supervisor]` node below `init`.
 
 [[bin]]
-name = "bunchin"
+name = "supervisor"
 path = "src/main.rs"
 test = false
 bench = false

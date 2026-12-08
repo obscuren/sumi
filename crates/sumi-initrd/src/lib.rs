@@ -198,7 +198,7 @@ impl<'a> Archive<'a> {
     }
 }
 
-/// The length of an archive that is not mapped yet (`mizu` sizes the ramdisk with it): from its
+/// The length of an archive that is not mapped yet (`init` sizes the ramdisk with it): from its
 /// start through the two zero blocks that end it, walking only its headers. `read(offset, block)`
 /// fills `block` with the 512 bytes at `offset` and returns `false` if they lie past the end of
 /// the bytes; no offset at or past `limit` is read.

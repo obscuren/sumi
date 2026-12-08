@@ -7,7 +7,7 @@
 //!   made with [`call`](crate::call)'s two halves so that the handles they give away are
 //!   closed if the request could not be sent. Each waits for its reply until a deadline
 //!   (carried item 7): the namespace service answers at once, but a supervisor must not hang
-//!   on a service that is gone wrong, and a lost reply (`ma` logs a reply it could not write
+//!   on a service that is gone wrong, and a lost reply (`nsd` logs a reply it could not write
 //!   to a scope holder) would otherwise be waited for forever. A late reply is discarded by
 //!   the next request on the connection, as `call` discards stale replies.
 //! - Errors are protocol statuses: the service's, or a kernel [`Error`]'s code
@@ -301,7 +301,7 @@ pub fn bind_scope(conn: Handle, scope: &str, deadline_ns: u64) -> Result<Handle,
 
 /// Every entry of the directory `dir` connects to: `(name, kind)`, in the server's order.
 /// Each page's answer must come by `deadline_ns` (absolute; `WAIT_FOREVER` for none):
-/// `dir` may be any server's directory, not only `ma`'s, so a server that never answers
+/// `dir` may be any server's directory, not only `nsd`'s, so a server that never answers
 /// ends in `TimedOut` rather than a hang.
 pub fn read_dir(dir: Handle, deadline_ns: u64) -> Result<Vec<(String, u32)>, Status> {
     let mut entries = Vec::new();

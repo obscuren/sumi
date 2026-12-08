@@ -1,7 +1,7 @@
 //! The Sumi kernel: [`kmain`] brings up the bootstrap core (descriptor tables, memory, time,
 //! interrupts, the I/O APICs from ACPI, the hardware authority, the scheduler), then
 //! [`kmain_thread`] starts the other cores and either runs the kernel tests (feature `ktest`) or
-//! starts init, `mizu`, from the initial ramdisk with the root job and the authorities (design
+//! starts `init` from the initial ramdisk with the root job and the authorities (design
 //! spec §8.1, §8.2) and waits for it, which never ends.
 #![no_std]
 #![no_main]
@@ -74,7 +74,7 @@ pub extern "C" fn kmain() -> ! {
 }
 
 /// The rest of the boot flow, as the first kernel thread (on a guarded kernel stack): starts the
-/// other cores, then the tests or init (`mizu`, from the ramdisk). When it returns, only the
+/// other cores, then the tests or `init` (from the ramdisk). When it returns, only the
 /// idle threads are left.
 fn kmain_thread() {
     smp::start_aps();
@@ -83,9 +83,9 @@ fn kmain_thread() {
     #[cfg(not(feature = "ktest"))]
     {
         let (initrd, archive) = user::initrd();
-        let mizu = archive
-            .find("bin/mizu")
-            .unwrap_or_else(|| panic!("initrd has no bin/mizu"));
+        let init = archive
+            .find("bin/init")
+            .unwrap_or_else(|| panic!("initrd has no bin/init"));
         let files = archive
             .entries()
             .map_while(Result::ok)
@@ -101,17 +101,17 @@ fn kmain_thread() {
         let (handles, names) = user::init_bootstrap(initrd);
         let (_, init) = user::process::spawn(
             &Job::root(),
-            mizu,
-            "mizu",
+            init,
+            "init",
             user::identity::Identity::ROOT,
             handles,
             &names,
         )
-        .unwrap_or_else(|e| panic!("mizu: cannot load: {e:?}"));
+        .unwrap_or_else(|e| panic!("init: cannot load: {e:?}"));
         let status = init.wait_exit();
         match status {
-            sched::ExitStatus::Exited(code) => kinfo!(tag: "kmain", "mizu: exited with {code}"),
-            killed => kinfo!(tag: "kmain", "mizu: ended with {killed:?}"),
+            sched::ExitStatus::Exited(code) => kinfo!(tag: "kmain", "init: exited with {code}"),
+            killed => kinfo!(tag: "kmain", "init: ended with {killed:?}"),
         }
     }
 }

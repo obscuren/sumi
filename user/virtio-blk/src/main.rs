@@ -1,9 +1,9 @@
-//! The virtio block device driver (`virtio-blk`, spec §13.5), started by `fudebako` for
+//! The virtio block device driver (`virtio-blk`, spec §13.5), started by `devd` for
 //! `pci:1af4:1042`.
 //!
 //! Bootstrap: `debug_log`; `outgoing` (its node `blk` is opened through it); `device` (the
 //! `DeviceInfo` message: an MMIO object per memory BAR, the MSI interrupt, the DMA object;
-//! `fudebako` has reset the device and turned bus mastering on).
+//! `devd` has reset the device and turned bus mastering on).
 //!
 //! 1. **Finding the device:** its virtio structures and MSI-X table, from the configuration
 //!    space `DeviceInfo` carries (`sumi_virtio::pci::Caps`); its memory BARs, mapped. Every
@@ -96,7 +96,7 @@ impl Bars {
                 result = Err(Error::Invalid);
                 break;
             };
-            // `fudebako` made the object the BAR's size rounded up to a page.
+            // `devd` made the object the BAR's size rounded up to a page.
             let size = bar.size.checked_next_multiple_of(PAGE as u64);
             match size.ok_or(Error::Invalid).and_then(|s| Mmio::map(vmo, s)) {
                 Ok(m) => *slot = Some(m),

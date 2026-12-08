@@ -1,7 +1,7 @@
 //! What a block driver decides above its device (spec §13.5), host-tested here so that the
 //! `virtio-blk` driver keeps only system calls:
 //! - **Connections** ([`Blk::open`], [`Blk::closed`]): `NODE` on `outgoing` makes the node
-//!   connection `fudebako` binds at `/dev/blk0`; an empty-path open on it makes a client. At
+//!   connection `devd` binds at `/dev/blk0`; an empty-path open on it makes a client. At
 //!   most [`BLK_MAX_CLIENTS`] clients, `OnOpen { BUSY }` beyond (a closed client counts until
 //!   its requests in flight are done).
 //! - **Requests** ([`Blk::request`]): `GetInfo`, `AttachVmo` (pinned through the driver's
@@ -331,7 +331,7 @@ impl<'a, T> Blk<'a, T> {
     /// on `outgoing` (`from` `None`) or on connection `from`: the kind to answer, or the
     /// status to refuse with.
     /// - On `outgoing` the path names the node ([`NODE`]); on a node connection it is empty
-    ///   (`ma` forwards `/dev/blk0` as `""`). Else `NOT_FOUND`; `UNSUPPORTED` on a client;
+    ///   (`nsd` forwards `/dev/blk0` as `""`). Else `NOT_FOUND`; `UNSUPPORTED` on a client;
     ///   `UNAVAILABLE` on a connection it does not know.
     /// - `NODE` makes a node connection, and only on `outgoing` (`ACCESS_DENIED` elsewhere;
     ///   the serving helper's admission refuses it first).

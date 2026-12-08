@@ -1,4 +1,4 @@
-//! The device manager (`fudebako`, spec §13.1): a child of `mizu` that holds the hardware
+//! The device manager (`devd`, spec §13.1): a child of `init` that holds the hardware
 //! authority, builds each driver exactly its device's objects, and supervises the drivers like
 //! services, but never escalates: giving up on one driver leaves the others running.
 //!
@@ -25,24 +25,24 @@
 //!      (spec §13.1: `device_status` 0, read back until 0 within 100 ms), and only then
 //!      memory decoding, bus mastering and INTx-disable in its command register.
 //!
-//!    The driver gets no namespace (no `ns`: it runs inside `fudebako`'s app, see
+//!    The driver gets no namespace (no `ns`: it runs inside `devd`'s app, see
 //!    `supervise::Ctx::new_apps`), `outgoing`, and `device`: a channel holding one
 //!    `DeviceInfo` message with the objects. Its `publish` pairs are bound before it runs
-//!    (`Open(node, NODE)` on its outgoing channel, then `ns::bind`), and the line `fudebako
+//!    (`Open(node, NODE)` on its outgoing channel, then `ns::bind`), and the line `devd
 //!    i8042 → /dev/kbd0 /dev/mouse0` logged once it runs. When an instance ends, the DMA
-//!    object `fudebako` kept for it is closed before anything else (the kernel turns bus
+//!    object `devd` kept for it is closed before anything else (the kernel turns bus
 //!    mastering off, then releases the pins; Review Focus 3), then its job is cleaned up; its
 //!    policy restarts it with fresh objects (and a freshly reset device).
 //! 4. Serves its protocol on `outgoing` (`serve::Server`; hardening spec §5). What a connection
-//!    may do is decided by how it was opened ([`Access`]), never by who holds it: `fudebako`
+//!    may do is decided by how it was opened ([`Access`]), never by who holds it: `devd`
 //!    reads no uid or gid, and holding the connection is the permission.
 //!    - **List** (`Open("")` on `outgoing`: `/svc/devices`, which any view may keep): `List`
 //!      answers each driver's name, device, state, restart count and pid. `Restart` and
 //!      `Grant` are `ACCESS_DENIED`.
 //!    - **The control node** (`Open("admin", NODE)` on `outgoing`, which only its supervisor
-//!      can send: `ma` forwards no `NODE` open, and a service admits one only on `outgoing`),
-//!      which `mizu` binds at `/admin/devices` before `fudebako` runs. An `Open("")` on it
-//!      (what `ma` forwards for `/admin/devices`) makes a control connection; any other open
+//!      can send: `nsd` forwards no `NODE` open, and a service admits one only on `outgoing`),
+//!      which `init` binds at `/admin/devices` before `devd` runs. An `Open("")` on it
+//!      (what `nsd` forwards for `/admin/devices`) makes a control connection; any other open
 //!      or request on it is `NOT_FOUND`. Any other open on `outgoing` (`/svc/devices/admin`
 //!      included) is `NOT_FOUND`.
 //!    - **Control** (`/admin/devices`, which no view of the normal configuration keeps):
@@ -57,8 +57,8 @@
 //!      `UNAVAILABLE`, and neither spends the grant. A grant is a capability of its own:
 //!      closing the control connection it came from does not end it.
 //!
-//!    Control connections are opened by `ma` on the node connection, so they count for
-//!    `ma`'s app. Restarting drivers needs `/admin/devices` or a grant: nothing in the normal
+//!    Control connections are opened by `nsd` on the node connection, so they count for
+//!    `nsd`'s app. Restarting drivers needs `/admin/devices` or a grant: nothing in the normal
 //!    configuration has either, so there drivers are restarted only by their policy (or a
 //!    reboot) until the privilege service, its policy file and its prompt arrive with accounts
 //!    (hardening spec §5.4).
@@ -250,7 +250,7 @@ fn virtio_reset(
 
 /// A virtio function's objects (spec §13.1), in `DeviceInfo` order: an MMIO object per memory
 /// BAR, the MSI interrupt, a `WRITE | TRANSFER` duplicate of the DMA object; and the DMA
-/// object `fudebako` keeps. The steps:
+/// object `devd` keeps. The steps:
 /// 1. The DMA object, first: once it exists, the previous instance's is gone (its quarantine
 ///    done), so nothing else writes the command register while the steps below do.
 /// 2. The configuration space (for the driver: `Bus::Pci`'s `config`), and its virtio and
@@ -377,7 +377,7 @@ fn device_channel(info: &DeviceInfo, handles: &[Handle]) -> Result<Handle, Error
     }
 }
 
-/// The drivers' devices and what `fudebako` keeps of each running instance's objects (the
+/// The drivers' devices and what `devd` keeps of each running instance's objects (the
 /// supervision hooks).
 struct Drivers {
     hw: Handle,
@@ -793,7 +793,7 @@ fn main() -> i64 {
     let ctx = Ctx {
         log,
         job,
-        // No `APP`: drivers run inside `fudebako`'s app, with no `ns` (see `Ctx::new_apps`).
+        // No `APP`: drivers run inside `devd`'s app, with no `ns` (see `Ctx::new_apps`).
         new_apps: false,
         view,
         scope: Some(scope),
@@ -807,7 +807,7 @@ fn main() -> i64 {
         let _ = debug_write(log, "no timer");
         return 2;
     };
-    // `fudebako` never escalates.
+    // `devd` never escalates.
     let _ = children.start_with(&ctx, &mut drivers);
     let mut conns = Connections::default();
 

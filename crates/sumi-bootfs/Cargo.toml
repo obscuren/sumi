@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# The `/boot` file tree `mizu` serves from the ramdisk (spec §10.4, §10.5, §12.5): `no_std` +
-# `alloc`, no system calls; `mizu` wires it to its serving helper and makes `GetVmo`'s objects.
+# The `/boot` file tree `init` serves from the ramdisk (spec §10.4, §10.5, §12.5): `no_std` +
+# `alloc`, no system calls; `init` wires it to its serving helper and makes `GetVmo`'s objects.
 
 [dependencies]
 sumi-initrd = { path = "../sumi-initrd" }

@@ -27,7 +27,7 @@ use crate::server::{Next, Op};
 use crate::{CONNECTIONS_PER_APP, PerApp};
 
 /// What a failed `op` with `error` means for the serving helper's `outgoing` (`on_outgoing`)
-/// or one of its connections (Task 10's carried item 6, as `ma` decides for its own):
+/// or one of its connections (Task 10's carried item 6, as `nsd` decides for its own):
 /// - `PeerClosed`: the other side is gone; close it (`Shed`). This is the only end of
 ///   `outgoing`, the mount connection the namespace service forwards every open into: a
 ///   service that closed it for anything else would vanish from the namespace while it runs.

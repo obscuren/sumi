@@ -1,4 +1,4 @@
-//! Host tests of what `ma` may be made to hold (review fix round 1): every handle it keeps for
+//! Host tests of what `nsd` may be made to hold (review fix round 1): every handle it keeps for
 //! a client counts against the caps, the scope holders' handles come from a pool of their own,
 //! a view's size and all views' bytes are bounded, and a failed system call sheds a
 //! connection only when its client is really gone.
@@ -19,12 +19,13 @@ use crate::{
 };
 
 use super::handler::{
-    CLIENT, Fixture, MA, Rng, bind_msg, derive_msg, fixture, open_msg, scope_msg, stamp, unbind_msg,
+    CLIENT, Fixture, NSD, Rng, bind_msg, derive_msg, fixture, open_msg, scope_msg, stamp,
+    unbind_msg,
 };
 use super::{c, m};
 
-/// Init's pid (`MA` is `ma`'s own).
-const INIT: u64 = MA + 1;
+/// Init's pid (`NSD` is `nsd`'s own).
+const INIT: u64 = NSD + 1;
 
 fn no_memory() -> Status {
     from_error(Error::NoMemory)
@@ -73,8 +74,8 @@ fn derive(
 }
 
 #[test]
-fn the_pools_leave_ma_room_in_its_handle_table() {
-    // `ma`'s own handles (debug_log, admin, port, the /boot mount, a message's 16 in flight,
+fn the_pools_leave_nsd_room_in_its_handle_table() {
+    // `nsd`'s own handles (debug_log, admin, port, the /boot mount, a message's 16 in flight,
     // a deposit's quota and memory object, own_pid's channel pair) fit in what is left.
     let own = 4 + 16 + 2 + 2;
     assert!(CLIENT_HANDLES + ADMIN_HANDLES + SCOPE_HANDLES + own < HANDLE_TABLE);
@@ -298,10 +299,10 @@ fn scope_holders_have_a_pool_of_their_own() {
 fn an_open_forwarded_through_a_scope_connection_is_the_clients() {
     let mut f = fixture();
     let before = f.st.usage();
-    // Stamped with ma's own pid: forwarded through a mount, for pid 33. Its connection is
+    // Stamped with nsd's own pid: forwarded through a mount, for pid 33. Its connection is
     // app 33's, from the client pool, even on a connection with a scope.
     let end = f.hs.take(1)[0];
-    let effects = f.send(f.admin, &open_msg(0, "/svc", Some(stamp(33))), MA, &[end]);
+    let effects = f.send(f.admin, &open_msg(0, "/svc", Some(stamp(33))), NSD, &[end]);
     assert!(
         matches!(effects.as_slice(), [Effect::Accept { kind: Some(k), .. }] if *k == kind::DIR),
         "{effects:?}"
@@ -343,7 +344,7 @@ fn a_views_size_is_capped() {
     let p = deep("a", 410);
     assert_eq!(ns.derive(sys, &[], &[(&p, m(98))]), Err(NsError::NoMemory));
 
-    // Through `ma`: refused with NoMemory, every handle closed, no deposit tried.
+    // Through `nsd`: refused with NoMemory, every handle closed, no deposit tried.
     let mut f = fixture();
     let plain = f.plain;
     let add: Vec<&str> = paths.iter().map(String::as_str).collect();
@@ -412,7 +413,7 @@ fn a_failed_call_sheds_only_a_client_that_is_gone() {
     let full = Error::ShouldWait;
     let broke = Error::NoMemory;
     for conn in [f.admin, scope, f.plain] {
-        // Gone is gone; a failed read or watch is `ma`'s own trouble (a full handle table, its
+        // Gone is gone; a failed read or watch is `nsd`'s own trouble (a full handle table, its
         // job out of memory): the message stays queued and the connection is tried again.
         assert_eq!(st.on_failure(conn, Op::Read, gone), Next::Shed);
         assert_eq!(st.on_failure(conn, Op::Write, gone), Next::Shed);
@@ -436,20 +437,20 @@ fn a_failed_call_sheds_only_a_client_that_is_gone() {
     assert_eq!(mount_failure(Op::Watch, broke), Next::Stall);
 }
 
-fn not_ma(pid: u64) -> u64 {
-    if pid == MA { CLIENT } else { pid }
+fn not_nsd(pid: u64) -> u64 {
+    if pid == NSD { CLIENT } else { pid }
 }
 
 /// Seeded random requests that succeed and fail: after each, what the pools count is exactly
-/// the connections and mounts `ma` holds (all but the admin connection and the first `/boot`
+/// the connections and mounts `nsd` holds (all but the admin connection and the first `/boot`
 /// mount); once everything is closed, nothing.
 #[test]
-fn the_pools_count_exactly_what_ma_holds() {
+fn the_pools_count_exactly_what_nsd_holds() {
     let mut f = fixture();
     let mut rng = Rng(0x5eed_ca95);
     let mut conns: Vec<ConnId> = std::vec![f.plain];
     let mut mounts: BTreeSet<MountId> = BTreeSet::new();
-    let pids = [CLIENT, INIT, 30, 31, MA];
+    let pids = [CLIENT, INIT, 30, 31, NSD];
     for step in 0..20_000 {
         let pid = pids[rng.below(pids.len())];
         let on = if rng.below(4) == 0 {
@@ -460,12 +461,12 @@ fn the_pools_count_exactly_what_ma_holds() {
         let path = rng.path();
         let effects = match rng.below(9) {
             0 | 1 => {
-                let obo = (pid == MA).then(|| stamp(33));
+                let obo = (pid == NSD).then(|| stamp(33));
                 let end = f.hs.take(1);
                 f.send(on, &open_msg(0, &path, obo), pid, &end)
             }
             2 => {
-                let pid = not_ma(pid);
+                let pid = not_nsd(pid);
                 let n = rng.below(4);
                 let add: Vec<String> = (0..n).map(|i| format!("/n{i}{}", rng.path())).collect();
                 let add: Vec<&str> = add.iter().map(String::as_str).collect();
@@ -477,15 +478,15 @@ fn the_pools_count_exactly_what_ma_holds() {
                 let h = f.hs.take(2 + n);
                 f.send(on, &derive_msg(&keep, &add), pid, &h)
             }
-            // Only an `Open` is ever stamped with `ma`'s own pid (forwarded through a mount).
+            // Only an `Open` is ever stamped with `nsd`'s own pid (forwarded through a mount).
             3 => {
                 let h = f.hs.take(1);
-                f.send(on, &bind_msg(&format!("/svc{path}")), not_ma(pid), &h)
+                f.send(on, &bind_msg(&format!("/svc{path}")), not_nsd(pid), &h)
             }
-            4 => f.send(on, &unbind_msg(&format!("/svc{path}")), not_ma(pid), &[]),
+            4 => f.send(on, &unbind_msg(&format!("/svc{path}")), not_nsd(pid), &[]),
             5 => {
                 let h = f.hs.take(1);
-                f.send(on, &scope_msg("/svc"), not_ma(pid), &h)
+                f.send(on, &scope_msg("/svc"), not_nsd(pid), &h)
             }
             6 | 7 if conns.len() > 1 => {
                 let conn = conns.swap_remove(rng.below(conns.len()));
@@ -540,7 +541,7 @@ fn the_pools_count_exactly_what_ma_holds() {
     );
 }
 
-/// The clients' account, as `ma` uses it.
+/// The clients' account, as `nsd` uses it.
 const CLIENTS: Account = Account::CLIENT;
 
 /// The reviewer's pinning chain: derive a view from the last one, keeping everything it holds
@@ -602,7 +603,7 @@ fn a_chain_of_derives_cannot_pin_bytes_past_the_budget() {
 }
 
 #[test]
-fn a_chain_of_derives_through_ma_is_refused_at_the_budget() {
+fn a_chain_of_derives_through_nsd_is_refused_at_the_budget() {
     let mut f = fixture();
     let plain = f.plain;
     let mut prev = plain;
@@ -730,7 +731,7 @@ fn a_scope_holder_is_capped_and_init_keeps_room() {
 
 /// The re-review's cross-process rebind: init gives a `/svc/x` scope that two pids share. X
 /// binds fresh paths, paid by X; Y, at its own cap, rebinds them in place. Y is refused and
-/// the old mounts stay X's, so every mount `ma` holds but `/boot` is paid for.
+/// the old mounts stay X's, so every mount `nsd` holds but `/boot` is paid for.
 #[test]
 fn a_rebind_by_another_app_at_its_cap_is_refused() {
     let mut f = fixture();

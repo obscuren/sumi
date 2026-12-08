@@ -4,7 +4,7 @@
 //! now" ([`Supervisor::tick`]) and answers with [`Action`]s for its caller to apply in order.
 //! It knows nothing about system calls or clocks: times are nanoseconds on whatever monotonic
 //! clock the caller uses, and the caller arms one timer at [`Supervisor::next_deadline`].
-//! `mizu`, `bunchin` and `fudebako` all drive it.
+//! `init`, `supervisor` and `devd` all drive it.
 //!
 //! - **Policy:** an ended child is restarted after any end (`always`), after a crash
 //!   (`on-crash`: killed or a nonzero exit code; the caller decides which [`Ended`] it was),
@@ -166,8 +166,8 @@ pub struct Supervisor {
 
 impl Supervisor {
     /// A supervisor of these children, in start order. `escalates`: whether giving up on a
-    /// child stops the rest and escalates (`bunchin`) or only gives up on it (`mizu`,
-    /// `fudebako`).
+    /// child stops the rest and escalates (`supervisor`) or only gives up on it (`init`,
+    /// `devd`).
     pub fn new(policy_per_child: Vec<(ChildSpec, Policy)>, escalates: bool) -> Supervisor {
         let children = policy_per_child
             .into_iter()

@@ -1,5 +1,5 @@
-//! Starting and supervising children (spec §12.2, §12.4), shared by `mizu`, `bunchin` and
-//! (Task 12) `fudebako`. The policy is `sumi-supervise`'s [`Supervisor`]; this module makes
+//! Starting and supervising children (spec §12.2, §12.4), shared by `init`, `supervisor` and
+//! (Task 12) `devd`. The policy is `sumi-supervise`'s [`Supervisor`]; this module makes
 //! its system calls and its log lines.
 //!
 //! - [`start_child`] does spec §12.2's steps for one configuration node, all before the child
@@ -9,7 +9,7 @@
 //!   instance (its job must hold nothing within 1 s, else the `still holds` line).
 //! - [`Children`] is the loop helper: one supervisor's children on the caller's port, one
 //!   timer set to [`Supervisor::next_deadline`], and the [`Action`]s applied in order. Its
-//!   [`Hooks`] let a supervisor do more around each instance (`fudebako` builds a driver's
+//!   [`Hooks`] let a supervisor do more around each instance (`devd` builds a driver's
 //!   device objects before it starts and closes what it kept after it ends).
 //!
 //! Every request to the namespace service or to `/boot` waits at most [`REQUEST_NS`]: a
@@ -43,12 +43,12 @@ const STOP_NS: u64 = 1_000 * MS;
 /// it looks (ruling F37).
 const DRAIN_NS: u64 = 1_000 * MS;
 const DRAIN_POLL_NS: u64 = 20 * MS;
-/// The quota a child's view deposit is taken from: `ma` refuses a view larger than 16 pages.
+/// The quota a child's view deposit is taken from: `nsd` refuses a view larger than 16 pages.
 const VIEW_QUOTA_PAGES: u64 = 16;
 const PAGE: u64 = 4096;
 /// The rights of a child's `debug_log`: it may pass duplicates on to its own children.
 const LOG_RIGHTS: u32 = rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
-/// The rights of a child's identity authority (`SPAWN_AS`, passed on as `mizu` holds it).
+/// The rights of a child's identity authority (`SPAWN_AS`, passed on as `init` holds it).
 const IDENTITY_RIGHTS: u32 = rights::SPAWN_AS | rights::DUPLICATE | rights::TRANSFER;
 /// What a supervisor keeps of a child's process handle (spec §12.2 step 8).
 const PROCESS_KEPT: u32 = rights::WAIT | rights::MANAGE;
@@ -68,10 +68,10 @@ pub struct Ctx<'a> {
     /// The job its children's jobs are made below (`SPAWN`; and `APP` if `new_apps`).
     pub job: Handle,
     /// Whether each child's job starts a new app of its own (`JOB_NEW_APP`, hardening §4.6),
-    /// which needs `APP` on `job`: `true` for `mizu` and `bunchin`, whose `job` holds it.
-    /// `false` for `fudebako`: a supervisor without `APP` must not mint apps (its `job` has
+    /// which needs `APP` on `job`: `true` for `init` and `supervisor`, whose `job` holds it.
+    /// `false` for `devd`: a supervisor without `APP` must not mint apps (its `job` has
     /// none, and `job_create` would refuse), so its children run inside its own app. Such a
-    /// child gets **no `ns` connection** ([`start_child`] derives it no view): `ma` counts
+    /// child gets **no `ns` connection** ([`start_child`] derives it no view): `nsd` counts
     /// allowances per app, and a connection of its own would let it use up its supervisor's,
     /// after which the supervisor could no longer derive views to start anything. Never a
     /// fallback: a supervisor that says `true` without `APP` fails every start, visibly.
@@ -83,10 +83,10 @@ pub struct Ctx<'a> {
     pub scope: Option<Handle>,
     /// The port children's exits are watched on.
     pub port: Handle,
-    /// The authorities it may pass to its direct children (`mizu` only).
+    /// The authorities it may pass to its direct children (`init` only).
     pub hardware_authority: Option<Handle>,
     pub identity_authority: Option<Handle>,
-    /// Where programs come from instead of `/boot` (`mizu`, which serves `/boot` itself and so
+    /// Where programs come from instead of `/boot` (`init`, which serves `/boot` itself and so
     /// cannot ask itself while it waits): a memory object holding the file at a `/boot` path.
     pub elf: Option<&'a ProgramSource<'a>>,
 }
@@ -365,10 +365,10 @@ fn start_steps(
 ) -> Result<(), StartError> {
     let log = handle_duplicate(ctx.log, LOG_RIGHTS).map_err(kernel("debug_log"))?;
     boot.push("debug_log", log);
-    // 7. The ELF (a supervisor runs `bunchin`), first: the supervisor pays for it.
+    // 7. The ELF (a supervisor runs `supervisor`), first: the supervisor pays for it.
     let path = match (&node.program, node.kind) {
         (Some(p), _) => p.as_str(),
-        (None, Kind::Supervisor) => BUNCHIN,
+        (None, Kind::Supervisor) => SUPERVISOR_PROGRAM,
         (None, _) => {
             return Err(StartError {
                 step: "program",
@@ -378,7 +378,7 @@ fn start_steps(
     };
     made.elf = Some(program(ctx, path)?);
     // 2. The view, which the supervisor pays for too (its quota): none for a child in its
-    // supervisor's app (see `Ctx::new_apps`), which must hold no connection to `ma` that could
+    // supervisor's app (see `Ctx::new_apps`), which must hold no connection to `nsd` that could
     // use up that app's allowances there.
     if ctx.new_apps {
         let quota = quota_create(VIEW_QUOTA_PAGES).map_err(kernel("derive"))?;
@@ -495,7 +495,7 @@ fn start_steps(
 }
 
 /// The supervisor program, which every `[supervisor]` node runs.
-pub const BUNCHIN: &str = "/boot/bin/bunchin";
+pub const SUPERVISOR_PROGRAM: &str = "/boot/bin/supervisor";
 
 /// Publishes the node `name` of a driver at `path` (ruling F38): sends `Open(name, NODE)` with
 /// a fresh channel's server end on `outgoing` (the child's mount connection, pipelined) and
@@ -569,7 +569,7 @@ pub fn sleep(ns: u64) {
 /// ([`Children::start_with`], [`Children::packet_with`]). `i` is the child's index, `node`
 /// its configuration.
 pub trait Hooks {
-    /// Before child `i` starts: more bootstrap handles for it (`fudebako`'s `device`), given
+    /// Before child `i` starts: more bootstrap handles for it (`devd`'s `device`), given
     /// to [`start_child`] as `extra`. An error is a failed start (the policy's crash).
     fn before_start(
         &mut self,
@@ -586,12 +586,12 @@ pub trait Hooks {
     /// Child `i`'s instance has ended, or its start failed after [`Hooks::before_start`]
     /// succeeded. Called before its job is cleaned up ([`after_exit`] waits for the job to
     /// hold nothing): what the supervisor kept for the instance goes first, since it may hold
-    /// charges of the job (`fudebako` closes the driver's DMA object here, releasing the pins
+    /// charges of the job (`devd` closes the driver's DMA object here, releasing the pins
     /// charged to the driver's job).
     fn ended(&mut self, _ctx: &Ctx, _i: usize, _node: &Node) {}
 }
 
-/// No hooks: what `mizu` and `bunchin` use.
+/// No hooks: what `init` and `supervisor` use.
 pub struct NoHooks;
 
 impl Hooks for NoHooks {}
@@ -621,8 +621,8 @@ pub struct Children {
 
 impl Children {
     /// The children `nodes`, in start order, watched on `port` from `key_base`. `escalates`:
-    /// giving up on one stops the rest and escalates (`bunchin`), else it only gives up on it
-    /// (`mizu`, `fudebako`).
+    /// giving up on one stops the rest and escalates (`supervisor`), else it only gives up on it
+    /// (`init`, `devd`).
     pub fn new(nodes: Vec<Node>, escalates: bool, key_base: u64) -> Result<Children, Error> {
         let timer = timer_create()?;
         let specs = nodes
@@ -706,7 +706,7 @@ impl Children {
         self.running.get(i)?.as_ref().map(|r| r.pid)
     }
 
-    /// Kills child `i`'s running instance's job (`fudebako`'s `Restart`): its exit comes as
+    /// Kills child `i`'s running instance's job (`devd`'s `Restart`): its exit comes as
     /// any other, and its policy decides what follows. `false` if none runs.
     pub fn kill(&mut self, i: usize) -> bool {
         match self.running.get(i) {
@@ -725,7 +725,7 @@ impl Children {
     ) -> Vec<Action> {
         let name = &self.nodes[i].name;
         // Before the job is cleaned up: what the supervisor kept for the instance may hold
-        // charges of the job (`fudebako`'s DMA object holds the driver's pins).
+        // charges of the job (`devd`'s DMA object holds the driver's pins).
         hooks.ended(ctx, i, &self.nodes[i]);
         let status = after_exit(ctx, name, running);
         let how = ended(&status);

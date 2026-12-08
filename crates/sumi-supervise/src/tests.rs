@@ -268,7 +268,7 @@ fn policy_from_a_config_node() {
     assert_eq!(Policy::from_node(&config.nodes[1]), DEFAULT);
 }
 
-/// `fudebako`'s retry of `Busy` (spec §13.1, Task 5's carried item): 50 ms, doubling, the
+/// `devd`'s retry of `Busy` (spec §13.1, Task 5's carried item): 50 ms, doubling, the
 /// last wait cut to end at 2 s after the first try, then no more.
 #[test]
 fn busy_retry_backs_off_for_two_seconds() {

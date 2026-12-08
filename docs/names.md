@@ -40,4 +40,4 @@ Owner-approved on 2026-12-06; narrowed to these four on 2026-12-07. Tana (file e
 | Kept boot log and panic report | `bootlog` (command) | phase 7 |
 | Driver status and restart | `devctl` (command) | phase 7 |
 
-The phase 6 renames are a mechanical change early in phase 7 (consoles spec §4); until then the code still uses the old names.
+The phase 6 renames were made early in phase 7 (consoles spec §4); older plans and specs keep the old names, because they record what was built then.

@@ -1,6 +1,6 @@
-//! `ma`'s request handler (spec §10.4, §11; pre-flight ruling F35): the directory protocol
+//! `nsd`'s request handler (spec §10.4, §11; pre-flight ruling F35): the directory protocol
 //! over the [`Namespace`], as a state machine. [`State::handle`] takes one message from one
-//! connection and answers with [`Effect`]s, which `ma` maps to system calls in order; it
+//! connection and answers with [`Effect`]s, which `nsd` maps to system calls in order; it
 //! makes no system call itself, except a deposit's, through [`Deposits`].
 //!
 //! - **Connections** are keyed by [`ConnId`]s the state hands out. Each is `{ view, node,
@@ -11,13 +11,13 @@
 //!   on its server end (`OnOpen`, closed on failure), or with nothing if it brought none;
 //!   everything else gets a status reply on its connection. Every handle a message carries
 //!   ends in exactly one effect that disposes of it.
-//! - **Who:** a message's client is its stamp, except that an `Open` stamped with `ma`'s own
+//! - **Who:** a message's client is its stamp, except that an `Open` stamped with `nsd`'s own
 //!   pid (forwarded to itself through a mount) is its `on_behalf_of`'s. What the client makes
-//!   `ma` keep counts for the client's app (hardening spec §4.6), so a program's processes and
-//!   sub-jobs share one allowance; `ma` recognises its own forwarded opens by pid.
+//!   `nsd` keep counts for the client's app (hardening spec §4.6), so a program's processes and
+//!   sub-jobs share one allowance; `nsd` recognises its own forwarded opens by pid.
 //! - **Caps** (spec §11.5): per client app, [`CONNECTIONS_PER_APP`] directory connections
 //!   (`Open`, `BindScope`) and as many derived views. Beyond them, `NoMemory`.
-//! - **Handles** (review fix rounds 1 and 2): every handle `ma` keeps for someone is paid
+//! - **Handles** (review fix rounds 1 and 2): every handle `nsd` keeps for someone is paid
 //!   from a pool, so that the handles it keeps never fill its table
 //!   ([`OWN_HANDLES`](crate::OWN_HANDLES) has the arithmetic). That bounds live handles;
 //!   since handle values are 64-bit (hardening spec §2), a slot the kernel retires when its
@@ -35,7 +35,7 @@
 //!   for its [`Account`] until they are freed (a node outlives its view while another view
 //!   links it), at most [`CLIENT_NODE_BYTES`], [`ADMIN_NODE_BYTES`] or [`SCOPE_NODE_BYTES`]
 //!   (ruled limits; spec §11.5 is silent); a derive or a bind past them is `NoMemory`.
-//! - **Failures** of `ma`'s own system calls on a connection: [`State::on_failure`] says what
+//! - **Failures** of `nsd`'s own system calls on a connection: [`State::on_failure`] says what
 //!   they mean. Only a client that is gone is shed, or one whose reply cannot be written
 //!   (spec §7.4), and never init's or a scope holder's but for `PeerClosed`.
 
@@ -58,7 +58,7 @@ use crate::{
 
 const PAGE: usize = 4096;
 
-/// A deposit `ma` holds for a derived view (an id its [`Deposits`] picks).
+/// A deposit `nsd` holds for a derived view (an id its [`Deposits`] picks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DepositId(u64);
 
@@ -72,29 +72,29 @@ impl DepositId {
     }
 }
 
-/// Takes deposits (spec §7.2): `ma` creates charged memory, maps it and closes the handles.
+/// Takes deposits (spec §7.2): `nsd` creates charged memory, maps it and closes the handles.
 pub trait Deposits {
     /// Takes `pages` pages from `quota`, which it closes whatever happens. The status on
     /// failure (`NoMemory` for a quota too small).
     fn take(&mut self, quota: Handle, pages: u64) -> Result<DepositId, Status>;
 }
 
-/// What `ma` does, in order, for a message (see each variant).
+/// What `nsd` does, in order, for a message (see each variant).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     /// Writes `bytes` (a whole message) on connection `conn`. If the write fails (the
-    /// client's queue is full, or its job cannot pay), `ma` closes the connection and reports
+    /// client's queue is full, or its job cannot pay), `nsd` closes the connection and reports
     /// it with [`State::conn_closed`].
     Send { conn: ConnId, bytes: Vec<u8> },
     /// Writes `OnOpen { status, kind }` on the server end `end`, then closes it if `status`
-    /// is not OK (an open's failure; `end` is the client's, so `ma` keeps nothing).
+    /// is not OK (an open's failure; `end` is the client's, so `nsd` keeps nothing).
     OnOpen {
         end: Handle,
         status: Status,
         kind: u32,
     },
     /// Serves `end` as connection `conn` from now on: watches it on the port. With a `kind`
-    /// (an `Open`), writes `OnOpen { OK, kind }` on it first; if that write fails, `ma` closes
+    /// (an `Open`), writes `OnOpen { OK, kind }` on it first; if that write fails, `nsd` closes
     /// it and reports [`State::conn_closed`].
     Accept {
         conn: ConnId,
@@ -118,10 +118,10 @@ pub enum Effect {
     FreeDeposit(DepositId),
 }
 
-/// The pool a handle `ma` keeps is paid from (see the module docs).
+/// The pool a handle `nsd` keeps is paid from (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pool {
-    /// `ma`'s own: the admin connection and the `/boot` mount.
+    /// `nsd`'s own: the admin connection and the `/boot` mount.
     Own,
     /// Init's, for what it asks for on the admin connection: [`ADMIN_HANDLES`].
     Admin,
@@ -154,7 +154,7 @@ impl Payer {
     }
 }
 
-/// Who pays for something `ma` keeps: a pool, and the app it counts for.
+/// Who pays for something `nsd` keeps: a pool, and the app it counts for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Payer {
     pool: Pool,
@@ -188,7 +188,7 @@ struct ViewInfo {
     payer: Payer,
 }
 
-/// What `ma` holds, by pool: handles, and the live bytes of the nodes and views made (for
+/// What `nsd` holds, by pool: handles, and the live bytes of the nodes and views made (for
 /// tests and logs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
@@ -200,7 +200,7 @@ pub struct Usage {
     pub scope_bytes: usize,
 }
 
-/// A system call `ma` made on a connection or a mount channel.
+/// A system call `nsd` made on a connection or a mount channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     /// `channel_read`.
@@ -214,10 +214,10 @@ pub enum Op {
 /// What a failed [`Op`] means for the connection or mount (see [`State::on_failure`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
-    /// Carry on as usual (for a write: the reply is lost; `ma` logs it).
+    /// Carry on as usual (for a write: the reply is lost; `nsd` logs it).
     Carry,
-    /// `ma`'s own trouble (a full handle table, its job out of memory): log it and keep the
-    /// connection, its message still queued; watch it again only once `ma` has let go of
+    /// `nsd`'s own trouble (a full handle table, its job out of memory): log it and keep the
+    /// connection, its message still queued; watch it again only once `nsd` has let go of
     /// something, so that this is no busy loop.
     Stall,
     /// The other side is gone (or, for a client, cannot take its reply): close it.
@@ -225,7 +225,7 @@ pub enum Next {
 }
 
 /// What a failed `op` with `error` on a mount channel means: dead only when its server is
-/// gone (`Shed`); a read that found nothing is `Carry`; anything else is `ma`'s own trouble.
+/// gone (`Shed`); a read that found nothing is `Carry`; anything else is `nsd`'s own trouble.
 pub fn mount_failure(op: Op, error: Error) -> Next {
     match (op, error) {
         (_, Error::PeerClosed) => Next::Shed,
@@ -241,7 +241,7 @@ pub struct State {
     own_pid: u64,
     conns: BTreeMap<ConnId, Conn>,
     views: BTreeMap<ViewId, ViewInfo>,
-    /// Who pays for each mount `ma` holds (all but `/boot`).
+    /// Who pays for each mount `nsd` holds (all but `/boot`).
     mounts: BTreeMap<MountId, Payer>,
     /// Directory connections per app.
     dirs: PerApp,
@@ -296,7 +296,7 @@ fn no_memory() -> Status {
 }
 
 impl State {
-    /// A state with the system view and no connections; `own_pid` is `ma`'s.
+    /// A state with the system view and no connections; `own_pid` is `nsd`'s.
     pub fn new(own_pid: u64) -> State {
         let (ns, system) = Namespace::new();
         State {
@@ -321,7 +321,7 @@ impl State {
         &self.ns
     }
 
-    /// What `ma` holds for others, by pool.
+    /// What `nsd` holds for others, by pool.
     pub fn usage(&self) -> Usage {
         Usage {
             client_bytes: self.ns.bytes(Account::CLIENT),
@@ -331,7 +331,7 @@ impl State {
         }
     }
 
-    /// Whether `conn` is one `ma` never sheds unless its client is gone: the admin connection
+    /// Whether `conn` is one `nsd` never sheds unless its client is gone: the admin connection
     /// and every connection with a bind scope.
     pub fn privileged(&self, conn: ConnId) -> bool {
         self.conns.get(&conn).is_some_and(|c| c.scope.is_some())
@@ -340,7 +340,7 @@ impl State {
     /// What a failed `op` with `error` on `conn` means (review fix round 1):
     /// - `PeerClosed`: the client is gone: `Shed`.
     /// - A read that found nothing (`ShouldWait`): `Carry`.
-    /// - Any other failed read or watch is `ma`'s own trouble (its buffers fit any message;
+    /// - Any other failed read or watch is `nsd`'s own trouble (its buffers fit any message;
     ///   a full handle table or its job's memory fails a read, leaving the message queued):
     ///   `Stall`.
     /// - A reply that cannot be written (the client's queue is full, its job cannot pay):
@@ -357,9 +357,9 @@ impl State {
     }
 
     /// Who pays for what a request on `c` stamped `stamp` (with the trusted client `client`)
-    /// makes `ma` keep: init's pool on the admin connection (the only one that is `ma`'s
+    /// makes `nsd` keep: init's pool on the admin connection (the only one that is `nsd`'s
     /// own), the scope pool on another with a scope, unless the request came through a mount
-    /// (stamped with `ma`'s own pid), which is its client's.
+    /// (stamped with `nsd`'s own pid), which is its client's.
     fn payer(&self, c: &Conn, stamp: &Stamp, client: &Stamp) -> Payer {
         let forwarded = stamp.pid == self.own_pid;
         let pool = match (c.payer.pool, &c.scope) {
@@ -424,7 +424,7 @@ impl State {
         *used = used.saturating_sub(n);
     }
 
-    /// `ma` closes the channel of `mount`: what it held is given back.
+    /// `nsd` closes the channel of `mount`: what it held is given back.
     fn unmount(&mut self, mount: MountId) -> Effect {
         if let Some(payer) = self.mounts.remove(&mount) {
             self.give_back(payer, 1);
@@ -445,7 +445,7 @@ impl State {
     }
 
     /// The bootstrap admin connection (spec §11.5): the system view's root with scope `/`,
-    /// counted against no cap. `ma` serves its handle under the returned id.
+    /// counted against no cap. `nsd` serves its handle under the returned id.
     pub fn admin(&mut self) -> ConnId {
         let id = self.conn_id();
         let root = self
@@ -921,7 +921,7 @@ impl State {
         out.status(conn, header, OK);
     }
 
-    /// Connection `conn` is gone (its client closed it, or `ma` shed it): its mounts die if it
+    /// Connection `conn` is gone (its client closed it, or `nsd` shed it): its mounts die if it
     /// had a scope, and its view goes with its last connection (with the view's deposit and
     /// the mounts only it held).
     pub fn conn_closed(&mut self, conn: ConnId) -> Vec<Effect> {
@@ -955,7 +955,7 @@ impl State {
     }
 
     /// The server of `mount` closed its end: the mount is dead (opens through it answer
-    /// `UNAVAILABLE` until a bind revives its node), and `ma` closes its channel. Nothing for
+    /// `UNAVAILABLE` until a bind revives its node), and `nsd` closes its channel. Nothing for
     /// a mount that is not live.
     pub fn mount_closed(&mut self, mount: MountId) -> Vec<Effect> {
         if !self.ns.is_mounted(mount) {

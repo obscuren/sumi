@@ -1,6 +1,6 @@
-//! The driver library (spec §13.2): what every driver `fudebako` starts needs.
+//! The driver library (spec §13.2): what every driver `devd` starts needs.
 //!
-//! - [`holds_no_namespace`]: a driver runs inside `fudebako`'s app and is started with no
+//! - [`holds_no_namespace`]: a driver runs inside `devd`'s app and is started with no
 //!   `ns` connection; one that finds one exits.
 //! - [`take_device`] reads the `device` bootstrap channel's one [`DeviceInfo`] message and
 //!   sorts the handles it carries ([`DeviceHandles`]).
@@ -52,8 +52,8 @@ pub struct DeviceHandles {
 
 /// Whether the driver was started with no `ns` connection, as it must be (task 6 fix round 1):
 /// it runs inside its supervisor's app (`supervise::Ctx::new_apps` is `false` for
-/// `fudebako`), and a connection to `ma` of its own could use up that app's allowances there,
-/// so that `fudebako` could no longer derive views to start drivers. A driver that finds one
+/// `devd`), and a connection to `nsd` of its own could use up that app's allowances there,
+/// so that `devd` could no longer derive views to start drivers. A driver that finds one
 /// logs it and exits, so both boots fail. An `ns` handle it was given is closed.
 pub fn holds_no_namespace(boot: &mut Bootstrap) -> bool {
     match boot.take("ns") {
@@ -210,7 +210,7 @@ impl Mmio {
     }
 
     /// Maps the MMIO object `vmo` of `size` bytes for the length of `f` only, and leaves the
-    /// handle open (and the caller's) either way: for `fudebako`, which resets a device through
+    /// handle open (and the caller's) either way: for `devd`, which resets a device through
     /// the object it then hands to the driver (a second object over the same range is `Busy`).
     ///
     /// A failed unmap is returned as the error (`f`'s result is dropped): the mapping would
@@ -286,7 +286,7 @@ impl Drop for Mmio {
 }
 
 /// A virtio device's common configuration structure inside a mapped region, for
-/// [`sumi_virtio::reset`] (spec §13.1, §13.5; ruling F39: the one reset, used by `fudebako`
+/// [`sumi_virtio::reset`] (spec §13.1, §13.5; ruling F39: the one reset, used by `devd`
 /// and the drivers).
 pub struct VirtioCommon<'a> {
     mmio: &'a Mmio,

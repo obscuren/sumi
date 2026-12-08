@@ -1,4 +1,4 @@
-//! Host tests of `ma`'s request handler ([`State`]): one per rule of spec §11, hostile input
+//! Host tests of `nsd`'s request handler ([`State`]): one per rule of spec §11, hostile input
 //! included (Review Focus 4). The fixture is shared with the other handler tests.
 
 use std::collections::BTreeMap;
@@ -20,7 +20,7 @@ use crate::{CLIENT_HANDLES, CONNECTIONS_PER_APP, ConnId, MountId};
 
 use super::c;
 
-pub(super) const MA: u64 = 10;
+pub(super) const NSD: u64 = 10;
 pub(super) const CLIENT: u64 = 20;
 
 /// The stamp of process `pid` alone in its app: the app id is the pid, so a test that counts
@@ -102,7 +102,7 @@ pub(super) struct Fixture {
 }
 
 pub(super) fn fixture() -> Fixture {
-    let mut st = State::new(MA);
+    let mut st = State::new(NSD);
     let admin = st.admin();
     let mut hs = Handles(1000);
     let boot_h = hs.take(1)[0];
@@ -138,7 +138,7 @@ impl Fixture {
             .handle(conn, msg, &stamp_in(pid, app), handles, &mut self.deposits)
     }
 
-    /// Opens `path` on `conn` as `pid`, expecting a directory of `ma`: the new connection.
+    /// Opens `path` on `conn` as `pid`, expecting a directory of `nsd`: the new connection.
     pub(super) fn open_dir(&mut self, conn: ConnId, path: &str, pid: u64) -> (ConnId, Handle) {
         let end = self.hs.take(1)[0];
         let effects = self.send(conn, &open_msg(0, path, None), pid, &[end]);
@@ -278,9 +278,9 @@ fn open_serves_a_directory_or_forwards_into_a_mount() {
 fn a_node_open_into_a_mount_is_refused_not_forwarded() {
     const ACCESS_DENIED: Status = from_error(Error::AccessDenied);
     // Node connections are for binding (spec §10.4, §11): a supervisor opens them on the
-    // `outgoing` it holds, before binding. A client asking `ma` for one through a mount would
-    // reach the service on `ma`'s mount connection, its `outgoing`, where a NODE open is
-    // trusted, so `ma` refuses it rather than forward or quietly strip it.
+    // `outgoing` it holds, before binding. A client asking `nsd` for one through a mount would
+    // reach the service on `nsd`'s mount connection, its `outgoing`, where a NODE open is
+    // trusted, so `nsd` refuses it rather than forward or quietly strip it.
     let mut f = fixture();
     let end = f.hs.take(1)[0];
     let effects = f.send(
@@ -308,7 +308,7 @@ fn a_node_open_into_a_mount_is_refused_not_forwarded() {
             kind: 0
         }]
     );
-    // A synthetic directory of `ma`'s own speaks only the directory protocol anyway: a NODE
+    // A synthetic directory of `nsd`'s own speaks only the directory protocol anyway: a NODE
     // open of one is the same directory connection.
     let end = f.hs.take(1)[0];
     let effects = f.send(f.plain, &open_msg(NODE, "/svc", None), CLIENT, &[end]);
@@ -350,15 +350,15 @@ fn a_forward_with_the_longest_path_and_a_full_stamp_fits() {
 }
 
 #[test]
-fn an_open_forwarded_to_ma_itself_counts_for_its_on_behalf_of() {
+fn an_open_forwarded_to_nsd_itself_counts_for_its_on_behalf_of() {
     let mut f = fixture();
-    // An open stamped with ma's own pid came through a mount: its on_behalf_of is trusted,
+    // An open stamped with nsd's own pid came through a mount: its on_behalf_of is trusted,
     // and passed on.
     let end = f.hs.take(1)[0];
     let effects = f.send(
         f.plain,
         &open_msg(0, "/boot/a", Some(stamp(33))),
-        MA,
+        NSD,
         &[end],
     );
     let [Effect::Forward { bytes, .. }] = effects.as_slice() else {
@@ -370,7 +370,7 @@ fn an_open_forwarded_to_ma_itself_counts_for_its_on_behalf_of() {
         f.open_dir(f.plain, "/svc", 33);
     }
     let end = f.hs.take(1)[0];
-    let effects = f.send(f.plain, &open_msg(0, "/svc", Some(stamp(33))), MA, &[end]);
+    let effects = f.send(f.plain, &open_msg(0, "/svc", Some(stamp(33))), NSD, &[end]);
     assert_eq!(
         effects,
         vec![Effect::OnOpen {

@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 # The namespace tree and the namespace service's request handler (spec §11; pre-flight ruling
-# F35). `no_std` + `alloc`, no system calls: `ma` maps the handler's effects to system calls,
+# F35). `no_std` + `alloc`, no system calls: `nsd` maps the handler's effects to system calls,
 # and `sumi-rt`'s serving helper shares its per-pid connection counter (ruling F40).
 
 [dependencies]

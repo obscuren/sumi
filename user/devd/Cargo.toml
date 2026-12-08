@@ -1,5 +1,5 @@
 [package]
-name = "fudebako"
+name = "devd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 # device's objects, and supervises the drivers.
 
 [[bin]]
-name = "fudebako"
+name = "devd"
 path = "src/main.rs"
 test = false
 bench = false

@@ -1,5 +1,5 @@
-//! Checks the namespace service `ma` end to end, run by the kernel test `ns_end_to_end` with
-//! `ma`'s admin connection (the system view, scope `/`); `ma`'s `/boot` is `ns_bootstub`,
+//! Checks the namespace service `nsd` end to end, run by the kernel test `ns_end_to_end` with
+//! `nsd`'s admin connection (the system view, scope `/`); `nsd`'s `/boot` is `ns_bootstub`,
 //! serving `/boot/hello`. In order:
 //! 1. `read_dir("/")` lists `boot`, `dev` and `svc` (10–11).
 //! 2. A channel this program serves is bound at `/svc/x`; an open of `/svc/x` from a second
@@ -17,12 +17,12 @@
 //!    connection; `/svc/x` still opens (50–51).
 //! 7. Once the `/svc/x` server closes its end, an open is `UNAVAILABLE`; a fresh channel
 //!    bound there through the admin connection works again (60–63).
-//! 8. `ma_survives_garbage` (Review Focus 4): 200 malformed messages on one connection, each
+//! 8. `nsd_survives_garbage` (Review Focus 4): 200 malformed messages on one connection, each
 //!    answered with its error (or, for an `Open` without a server end, nothing); that
 //!    connection still lists `/`, and `/boot/hello` still opens and answers `Stat`
 //!    (70–83).
 //! 9. The serving helper's trust gate (review fix round 1), through `ns_bootstub`'s `WHO`:
-//!    `/boot/hello`, forwarded by `ma` into the stub's `outgoing`, was opened for this
+//!    `/boot/hello`, forwarded by `nsd` into the stub's `outgoing`, was opened for this
 //!    program's pid; an `Open` with a forged `on_behalf_of` written straight to that accepted
 //!    connection is opened for nobody (84–87).
 //!
@@ -58,7 +58,7 @@ const MS: u64 = 1_000_000;
 const SECOND: u64 = 1_000 * MS;
 /// How long any one answer may take (TCG is slow, and the Mac may be busy).
 const ANSWER_NS: u64 = 20 * SECOND;
-/// Malformed messages in `ma_survives_garbage`.
+/// Malformed messages in `nsd_survives_garbage`.
 const GARBAGE: usize = 200;
 /// `ns_bootstub`'s test-only request: who was this connection opened for?
 const WHO: u32 = 0x7f01;
@@ -170,7 +170,7 @@ struct Forwarded {
 
 /// Opens `path` on `dir` while this program serves the node behind it on `server`: the
 /// forwarded `Open` is answered `OnOpen { OK, SERVICE }`, and the client's side must then see
-/// that answer. `Err` with `ma`'s status if `ma` answered the open itself, or an error's code.
+/// that answer. `Err` with `nsd`'s status if `nsd` answered the open itself, or an error's code.
 fn open_served(dir: Handle, path: &str, server: Handle) -> Result<Forwarded, Status> {
     let (client, end) = channel_create().map_err(from_error)?;
     if let Err(e) = channel_write(dir, &open_msg(0, path), &[end]) {
@@ -183,7 +183,7 @@ fn open_served(dir: Handle, path: &str, server: Handle) -> Result<Forwarded, Sta
 }
 
 fn served(client: Handle, server: Handle) -> Result<Forwarded, Status> {
-    // Whichever answers first: `ma` itself (on the client end), or the forward (on `server`).
+    // Whichever answers first: `nsd` itself (on the client end), or the forward (on `server`).
     let port = port_create().map_err(from_error)?;
     let watch = SIG_READABLE | SIG_PEER_CLOSED;
     let armed =
@@ -514,7 +514,7 @@ fn forged_open(conn: Handle) -> Result<Handle, Status> {
     }
 }
 
-/// One malformed message for `ma_survives_garbage`: its bytes, how many fresh channel ends it
+/// One malformed message for `nsd_survives_garbage`: its bytes, how many fresh channel ends it
 /// carries, and the answer: `Reply(status)` on the connection, `OnOpen(status)` on the
 /// server end it carries first, or nothing.
 enum Answer {
@@ -584,7 +584,7 @@ fn garbage_message(i: usize) -> (Vec<u8>, usize, Answer) {
     }
 }
 
-/// `ma_survives_garbage`: [`GARBAGE`] malformed messages on `conn`, each answered as
+/// `nsd_survives_garbage`: [`GARBAGE`] malformed messages on `conn`, each answered as
 /// [`garbage_message`] says before the next is sent.
 fn garbage(conn: Handle) -> i64 {
     for i in 0..GARBAGE {

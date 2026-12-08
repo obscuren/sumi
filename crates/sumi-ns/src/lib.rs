@@ -1,10 +1,10 @@
 //! The namespace tree (design spec §11): views, nodes, bind, derive and resolution, with no
-//! system calls. `ma`, the namespace service, keeps one [`Namespace`]; its request handler
-//! ([`server`], pre-flight ruling F35) drives it, and `ma` maps the handler's effects to
+//! system calls. `nsd`, the namespace service, keeps one [`Namespace`]; its request handler
+//! ([`server`], pre-flight ruling F35) drives it, and `nsd` maps the handler's effects to
 //! system calls.
 //!
-//! - **Nodes** are directories (named children, served by `ma`) or mounts (an opaque
-//!   [`MountId`] that `ma` maps to a channel, or none: a **dead** mount). A mount belongs to
+//! - **Nodes** are directories (named children, served by `nsd`) or mounts (an opaque
+//!   [`MountId`] that `nsd` maps to a channel, or none: a **dead** mount). A mount belongs to
 //!   the connection ([`ConnId`]) that bound it.
 //! - **Views** are root directories. The **system view** starts with empty `svc` and `dev`
 //!   directories; only it is ever bound into, and only within the binder's scope. Other views
@@ -19,11 +19,11 @@
 //! an unknown view or a stale id is an error or does nothing, never a panic. Loops are bounded
 //! by the path's components (at most 512) or by the nodes that exist.
 //!
-//! [`PerApp`] is the per-client-app connection counter both `ma` and `sumi-rt`'s serving
+//! [`PerApp`] is the per-client-app connection counter both `nsd` and `sumi-rt`'s serving
 //! helper use (pre-flight ruling F40; hardening spec §4.6): a client's allowances are counted
 //! by the app id the kernel stamps on its messages, so a program that starts several processes
 //! or sub-jobs inside its app still gets one allowance in all. A pid stays where a process is
-//! meant: `ma` recognising its own forwarded opens, `on_behalf_of`, log lines.
+//! meant: `nsd` recognising its own forwarded opens, `on_behalf_of`, log lines.
 #![no_std]
 
 extern crate alloc;
@@ -44,24 +44,24 @@ use sumi_abi::Error;
 use sumi_proto::{Status, dir, from_error, kind, path};
 
 /// The most connections a service accepts from one client app (spec §10.2, hardening §4.6);
-/// also `ma`'s cap per app on directory connections and on derived views (spec §11.5).
+/// also `nsd`'s cap per app on directory connections and on derived views (spec §11.5).
 pub const CONNECTIONS_PER_APP: usize = 64;
 /// The handles a process's table holds (spec §11.5).
 pub const HANDLE_TABLE: usize = 4096;
-/// The most handles `ma` keeps for clients in all (spec §11.5's 3072 "client connections"):
+/// The most handles `nsd` keeps for clients in all (spec §11.5's 3072 "client connections"):
 /// their directory connections, their derived views' connections, and the add mounts those
 /// views hold.
 pub const CLIENT_HANDLES: usize = 3072;
 /// The most of [`CLIENT_HANDLES`] one client app may hold (a ruled limit, review fix round 1:
 /// 64 views of 14 adds would be 960, so a handful of apps could fill the pool).
 pub const CLIENT_HANDLES_PER_APP: usize = 512;
-/// The most handles `ma` keeps for what init asks for on its admin connection: the scope
+/// The most handles `nsd` keeps for what init asks for on its admin connection: the scope
 /// connections it gives out, the mounts it binds, and the connections and views it opens and
 /// derives there. A pool of init's own, so that neither clients nor other scope holders can
 /// stop init from binding, giving out scopes or spawning (ruled limits, review fix rounds 1
 /// and 2).
 pub const ADMIN_HANDLES: usize = 128;
-/// The most handles `ma` keeps for the other scope holders (supervisors, the device manager:
+/// The most handles `nsd` keeps for the other scope holders (supervisors, the device manager:
 /// whoever init gave a scope; spec §11.3), for what they ask for on a connection with a scope:
 /// the mounts they bind, the narrower scopes, connections and views they make there. Clients
 /// filling theirs cannot stop a supervisor from rebinding a restarted service.
@@ -69,8 +69,8 @@ pub const SCOPE_HANDLES: usize = 384;
 /// The most of [`SCOPE_HANDLES`] one scope holder's app may hold: three holders can fill the
 /// pool, one cannot (a ruled limit, review fix round 2).
 pub const SCOPE_HANDLES_PER_APP: usize = 128;
-/// What is left of the table for `ma`'s own handles, which no pool covers: `debug_log`,
-/// `admin`, the port and the first `/boot` mount (4), a message's handles while `ma` handles
+/// What is left of the table for `nsd`'s own handles, which no pool covers: `debug_log`,
+/// `admin`, the port and the first `/boot` mount (4), a message's handles while `nsd` handles
 /// it (16), a deposit's quota and memory object (2), and `own_pid`'s channel pair at start
 /// (2): 24 of 4096 − 3072 − 128 − 384 = 512, so live handles can never fill the table.
 /// A slot the kernel retires (its 47-bit generation run out) stays out of use, but that is a
@@ -80,11 +80,11 @@ pub const OWN_HANDLES: usize = HANDLE_TABLE - CLIENT_HANDLES - ADMIN_HANDLES - S
 const _: () = assert!(OWN_HANDLES >= 4 + sumi_abi::MSG_MAX_HANDLES + 2 + 2);
 /// The largest derived view, in bytes of [`Namespace::view_size`] (16 pages); a larger one is
 /// `NoMemory`. Spec §11.5 is silent on it: a ruled limit (review fix round 1), so that one
-/// derive cannot make `ma` allocate much of its heap, which a deposit, charged to the client's
+/// derive cannot make `nsd` allocate much of its heap, which a deposit, charged to the client's
 /// job, does not limit.
 pub const VIEW_SIZE_MAX: usize = 16 * 4096;
 /// The most bytes of live nodes and views that clients' derives may have made (a ruled limit,
-/// review fix rounds 1 and 2: `ma`'s job has 8192 frames, spec §11.5). Counted by
+/// review fix rounds 1 and 2: `nsd`'s job has 8192 frames, spec §11.5). Counted by
 /// [`Account`]: a node's bytes stay counted until the node itself is freed, however many
 /// views link it, so deriving from a view and closing it cannot pin bytes the budget no
 /// longer sees.
@@ -96,14 +96,14 @@ pub const CLIENT_NODE_BYTES_PER_APP: usize = 2 << 20;
 /// view's nodes its binds create (which stay, dead, after an unbind).
 pub const ADMIN_NODE_BYTES: usize = 2 << 20;
 /// The same for the other scope holders' derived views and binds. With the two above, 16 MiB
-/// of `ma`'s heap for nodes in all, besides the system view's first few.
+/// of `nsd`'s heap for nodes in all, besides the system view's first few.
 pub const SCOPE_NODE_BYTES: usize = 2 << 20;
-/// `ma`'s frames cap (spec §11.5; `mizu`'s `MA_LIMITS`).
-pub const MA_CAP_FRAMES: u64 = 8192;
-/// `ma`'s kernel-bytes cap (spec §11.5; `mizu`'s `MA_LIMITS`).
-pub const MA_CAP_KERNEL_BYTES: u64 = 8 << 20;
+/// `nsd`'s frames cap (spec §11.5; `init`'s `NSD_LIMITS`).
+pub const NSD_CAP_FRAMES: u64 = 8192;
+/// `nsd`'s kernel-bytes cap (spec §11.5; `init`'s `NSD_LIMITS`).
+pub const NSD_CAP_KERNEL_BYTES: u64 = 8 << 20;
 
-/// `ma`'s reserve (hardening spec §4.3), computed from its budgets above so the two cannot
+/// `nsd`'s reserve (hardening spec §4.3), computed from its budgets above so the two cannot
 /// drift: `(frames, kernel bytes)`.
 /// - Frames: every node byte its pools allow ([`CLIENT_NODE_BYTES`], [`ADMIN_NODE_BYTES`],
 ///   [`SCOPE_NODE_BYTES`]), times 1.6 because the heap's real use runs above the bytes counted
@@ -112,8 +112,8 @@ pub const MA_CAP_KERNEL_BYTES: u64 = 8 << 20;
 ///   job ([`KERNEL_BYTES_PER_HANDLE_MAX`](sumi_abi::KERNEL_BYTES_PER_HANDLE_MAX)), plus 1 MiB
 ///   for its process, thread, address space and messages in flight.
 ///
-/// A host test checks both against [`MA_CAP_FRAMES`] and [`MA_CAP_KERNEL_BYTES`].
-pub const fn ma_reserve() -> (u64, u64) {
+/// A host test checks both against [`NSD_CAP_FRAMES`] and [`NSD_CAP_KERNEL_BYTES`].
+pub const fn nsd_reserve() -> (u64, u64) {
     let node_bytes = (CLIENT_NODE_BYTES + ADMIN_NODE_BYTES + SCOPE_NODE_BYTES) as u64;
     let frames = (node_bytes * 8 / 5).div_ceil(4096) + 512;
     let kernel_bytes = HANDLE_TABLE as u64 * sumi_abi::KERNEL_BYTES_PER_HANDLE_MAX + (1 << 20);
@@ -125,12 +125,12 @@ pub const MAX_KEEP: usize = dir::MAX_KEEP;
 /// The most `add` paths of a derive.
 pub const MAX_ADD: usize = dir::MAX_ADD;
 
-/// What a view's own record costs `ma`, in bytes, for [`Namespace::view_size`] (the view, and
+/// What a view's own record costs `nsd`, in bytes, for [`Namespace::view_size`] (the view, and
 /// the handler's bookkeeping for it).
 const VIEW_BYTES: usize = 128;
-/// What a node costs `ma` besides its name, in bytes: its slot, its entry in its parent's
+/// What a node costs `nsd` besides its name, in bytes: its slot, its entry in its parent's
 /// child list (with the list's growth slack) and the allocator's overhead. Generous, so the
-/// deposit covers at least what `ma` holds (spec §7.2).
+/// deposit covers at least what `nsd` holds (spec §7.2).
 const NODE_BYTES: usize = 160;
 
 /// Whom the bytes of a node or a view count for: an index below [`ACCOUNTS`] (larger ones
@@ -143,7 +143,7 @@ pub struct Account(pub u8);
 pub const ACCOUNTS: usize = 4;
 
 impl Account {
-    /// `ma`'s own: the system view's first nodes, `/boot`, and whatever is made through the
+    /// `nsd`'s own: the system view's first nodes, `/boot`, and whatever is made through the
     /// plain [`Namespace::bind`] and [`Namespace::derive`].
     pub const OWN: Account = Account(0);
     /// What init makes on its admin connection.
@@ -209,7 +209,7 @@ pub struct ViewId(SlotId);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(SlotId);
 
-/// A mount: an id its user (`ma`) picks and maps to a channel.
+/// A mount: an id its user (`nsd`) picks and maps to a channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MountId(u64);
 
@@ -223,7 +223,7 @@ impl MountId {
     }
 }
 
-/// A connection that binds: the owner of the mounts it made. Its user (`ma`) picks it.
+/// A connection that binds: the owner of the mounts it made. Its user (`nsd`) picks it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnId(u64);
 
@@ -240,9 +240,9 @@ impl ConnId {
 /// Why a namespace operation failed; one-to-one with a protocol status ([`NsError::status`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NsError {
-    /// Nothing at that path (or not in `ma`'s own tree, for a keep path); `NOT_FOUND`.
+    /// Nothing at that path (or not in `nsd`'s own tree, for a keep path); `NOT_FOUND`.
     NotFound,
-    /// The path walks through a mount where a directory of `ma` is needed; `NOT_DIR`.
+    /// The path walks through a mount where a directory of `nsd` is needed; `NOT_DIR`.
     NotDir,
     /// A path that breaks the rules, names a directory where a mount is needed, or overlaps
     /// another path of the same derive; `BAD_PATH`.
@@ -277,7 +277,7 @@ impl NsError {
 /// Where a path leads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resolved {
-    /// A directory `ma` serves.
+    /// A directory `nsd` serves.
     Dir(NodeId),
     /// A live mount, and the rest of the path below it (components joined by `/`, no leading
     /// slash; empty for the mount itself).
@@ -287,9 +287,9 @@ pub enum Resolved {
 /// A directory entry's kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A directory of `ma`.
+    /// A directory of `nsd`.
     Dir,
-    /// A mount, live or dead (`ma` has not looked into it).
+    /// A mount, live or dead (`nsd` has not looked into it).
     Remote,
 }
 
@@ -409,7 +409,7 @@ struct Node {
 
 struct View {
     root: NodeId,
-    /// What `ma` holds for it, in bytes (its own nodes; linked nodes are their makers').
+    /// What `nsd` holds for it, in bytes (its own nodes; linked nodes are their makers').
     size: usize,
     /// Whom its own record counts for ([`VIEW_BYTES`]; none for the system view).
     account: Owner,
@@ -673,7 +673,7 @@ impl Namespace {
         }
     }
 
-    /// Where `path` leads in `view` (a leading `/` is allowed): a directory of `ma`, or a live
+    /// Where `path` leads in `view` (a leading `/` is allowed): a directory of `nsd`, or a live
     /// mount and the rest of the path. `BadPath`, `NotFound` (nothing there, or no such view),
     /// `Unavailable` (through a dead mount).
     pub fn resolve(&self, view: ViewId, path: &str) -> Result<Resolved, NsError> {
@@ -796,7 +796,7 @@ impl Namespace {
                 if !self.room(budget, cost) {
                     return Err(NsError::NoMemory);
                 }
-                // The view's size is not tracked: the system view is `ma`'s own.
+                // The view's size is not tracked: the system view is `nsd`'s own.
                 let mut size = 0;
                 for name in above {
                     dir = self.create(dir, name, NodeKind::Dir(Vec::new()), account, &mut size);
@@ -936,7 +936,7 @@ impl Namespace {
         for comps in &keeps {
             let mut node = from_root;
             for name in comps {
-                // A mount (or anything but a directory) before the end: not `ma`'s to link.
+                // A mount (or anything but a directory) before the end: not `nsd`'s to link.
                 node = self.child(node, name).ok_or(NsError::NotFound)?;
             }
             targets.push(node);
@@ -1048,7 +1048,7 @@ impl Namespace {
         (entries, next)
     }
 
-    /// What `ma` holds for `view`, in bytes, to cover with a deposit (0 for no such view).
+    /// What `nsd` holds for `view`, in bytes, to cover with a deposit (0 for no such view).
     pub fn view_size(&self, view: ViewId) -> usize {
         self.views.get(view.0).map_or(0, |v| v.size)
     }
@@ -1143,7 +1143,7 @@ fn mount_rest(mount: Option<MountId>, rest: &[&str]) -> Result<Resolved, NsError
 }
 
 /// Counts connections (or handles) per client app, up to a cap (spec §10.2, §11.5; pre-flight
-/// ruling F40; hardening §4.6). `ma` and `sumi-rt`'s serving helper both use it.
+/// ruling F40; hardening §4.6). `nsd` and `sumi-rt`'s serving helper both use it.
 #[derive(Debug)]
 pub struct PerApp {
     cap: usize,

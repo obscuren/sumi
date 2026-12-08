@@ -1,5 +1,5 @@
 //! Host tests: one per rule of spec §11 for the tree ([`Namespace`]) and the per-app counter;
-//! `ma`'s request handler ([`State`](crate::server::State)) in [`handler`] and [`caps`], and
+//! `nsd`'s request handler ([`State`](crate::server::State)) in [`handler`] and [`caps`], and
 //! the serving helper's open admission in [`admission`].
 
 use std::format;
@@ -14,9 +14,9 @@ use sumi_proto::{from_error, kind};
 
 use crate::{
     ADMIN_NODE_BYTES, CLIENT_HANDLES, CLIENT_HANDLES_PER_APP, CLIENT_NODE_BYTES,
-    CLIENT_NODE_BYTES_PER_APP, CONNECTIONS_PER_APP, ConnId, HANDLE_TABLE, Kind, MA_CAP_FRAMES,
-    MA_CAP_KERNEL_BYTES, MountId, Namespace, NsError, PerApp, Resolved, SCOPE_HANDLES_PER_APP,
-    SCOPE_NODE_BYTES, ma_reserve,
+    CLIENT_NODE_BYTES_PER_APP, CONNECTIONS_PER_APP, ConnId, HANDLE_TABLE, Kind, MountId,
+    NSD_CAP_FRAMES, NSD_CAP_KERNEL_BYTES, Namespace, NsError, PerApp, Resolved,
+    SCOPE_HANDLES_PER_APP, SCOPE_NODE_BYTES, nsd_reserve,
 };
 
 fn m(n: u64) -> MountId {
@@ -130,8 +130,8 @@ fn resolve_into_a_mount_with_the_rest_of_the_path() {
     assert_eq!(ns.bind(sys, "/", c(A), "/boot", m(1)), Ok(None));
     assert_eq!(mount_at(&ns, sys, "/boot"), Ok((m(1), String::new())));
     assert_eq!(
-        mount_at(&ns, sys, "/boot/bin/mizu"),
-        Ok((m(1), "bin/mizu".into()))
+        mount_at(&ns, sys, "/boot/bin/init"),
+        Ok((m(1), "bin/init".into()))
     );
     assert_eq!(
         names(&ns, sys, "/"),
@@ -613,25 +613,25 @@ fn per_app_counts_up_to_its_cap() {
     );
 }
 
-/// `ma`'s reserve (hardening §4.3, for Task 7's config) is computed from its own budgets, so
+/// `nsd`'s reserve (hardening §4.3, for Task 7's config) is computed from its own budgets, so
 /// the two cannot drift: frames for every node byte its pools allow, times 1.6 for the heap's
 /// understatement (trust assumption 9), and kernel bytes for a full handle table at the most
-/// one handle may cost; both within `ma`'s caps.
+/// one handle may cost; both within `nsd`'s caps.
 #[test]
-fn ma_reserve_covers_its_budgets() {
-    let (frames, kernel_bytes) = ma_reserve();
+fn nsd_reserve_covers_its_budgets() {
+    let (frames, kernel_bytes) = nsd_reserve();
     let node_bytes = (CLIENT_NODE_BYTES + ADMIN_NODE_BYTES + SCOPE_NODE_BYTES) as u64;
     assert!(frames * 4096 >= node_bytes * 8 / 5, "{frames} frames");
     assert!(
         kernel_bytes >= HANDLE_TABLE as u64 * KERNEL_BYTES_PER_HANDLE_MAX,
         "{kernel_bytes} kernel bytes"
     );
-    assert!(frames <= MA_CAP_FRAMES, "{frames} frames");
+    assert!(frames <= NSD_CAP_FRAMES, "{frames} frames");
     assert!(
-        kernel_bytes <= MA_CAP_KERNEL_BYTES,
+        kernel_bytes <= NSD_CAP_KERNEL_BYTES,
         "{kernel_bytes} kernel bytes"
     );
-    assert_eq!((MA_CAP_FRAMES, MA_CAP_KERNEL_BYTES), (8192, 8 << 20));
+    assert_eq!((NSD_CAP_FRAMES, NSD_CAP_KERNEL_BYTES), (8192, 8 << 20));
 }
 
 mod admission;

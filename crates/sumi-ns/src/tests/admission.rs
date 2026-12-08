@@ -18,7 +18,7 @@ use crate::server::{Next, Op};
 
 use super::handler::{open_msg, stamp, stamp_in};
 
-const MA: u64 = 10;
+const NSD: u64 = 10;
 const CLIENT: u64 = 20;
 const FORGED: u64 = 4242;
 
@@ -39,16 +39,16 @@ fn admit(
 }
 
 #[test]
-fn an_open_on_outgoing_passes_the_stamp_ma_forwarded() {
+fn an_open_on_outgoing_passes_the_stamp_nsd_forwarded() {
     let mut a = Admission::new();
     let msg = open_msg(0, "hello", Some(stamp(33)));
-    let (pid, seen) = admit(&mut a, &msg, true, &stamp(MA));
+    let (pid, seen) = admit(&mut a, &msg, true, &stamp(NSD));
     assert_eq!(pid, Ok(33));
     assert_eq!(seen, Some(Some(33)));
-    assert_eq!((a.count(33), a.count(MA)), (1, 0));
+    assert_eq!((a.count(33), a.count(NSD)), (1, 0));
     // An open on outgoing without one counts for its sender.
-    let (pid, seen) = admit(&mut a, &open_msg(0, "hello", None), true, &stamp(MA));
-    assert_eq!((pid, seen), (Ok(MA), Some(None)));
+    let (pid, seen) = admit(&mut a, &open_msg(0, "hello", None), true, &stamp(NSD));
+    assert_eq!((pid, seen), (Ok(NSD), Some(None)));
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn a_node_open_is_admitted_only_on_outgoing() {
     assert_eq!(a.count(CLIENT), 0);
     // Also with a forged on_behalf_of and with an empty path (a node connection's own node).
     for msg in [
-        open_msg(NODE, "kbd", Some(stamp(MA))),
+        open_msg(NODE, "kbd", Some(stamp(NSD))),
         open_msg(NODE, "", None),
     ] {
         let (result, seen) = admit(&mut a, &msg, false, &stamp(CLIENT));
@@ -88,11 +88,11 @@ fn a_node_open_is_admitted_only_on_outgoing() {
     }
     // On outgoing the handler sees it, flags and all.
     let flags = Cell::new(None);
-    let result = a.open(&msg, 1, true, &stamp(MA), |open| {
+    let result = a.open(&msg, 1, true, &stamp(NSD), |open| {
         flags.set(Some(open.flags));
         Ok(kind::DIR)
     });
-    assert_eq!(result.map(|(open, k)| (open.app, k)), Ok((MA, kind::DIR)));
+    assert_eq!(result.map(|(open, k)| (open.app, k)), Ok((NSD, kind::DIR)));
     assert_eq!(flags.get(), Some(NODE));
     // A plain open on an accepted connection still passes.
     assert_eq!(
@@ -106,22 +106,22 @@ fn the_per_app_cap_refuses_the_65th() {
     let mut a = Admission::new();
     let msg = open_msg(0, "hello", Some(stamp(33)));
     for _ in 0..CONNECTIONS_PER_APP {
-        assert_eq!(admit(&mut a, &msg, true, &stamp(MA)).0, Ok(33));
+        assert_eq!(admit(&mut a, &msg, true, &stamp(NSD)).0, Ok(33));
     }
     // The 65th is refused before the handler is asked.
-    let (app, seen) = admit(&mut a, &msg, true, &stamp(MA));
+    let (app, seen) = admit(&mut a, &msg, true, &stamp(NSD));
     assert_eq!((app, seen), (Err(from_error(Error::NoMemory)), None));
     // Others are not affected.
     assert_eq!(admit(&mut a, &msg, false, &stamp(CLIENT)).0, Ok(CLIENT));
     // A connection that closes (or whose OnOpen could not be written) makes room.
     a.closed(33);
     assert_eq!(a.count(33), CONNECTIONS_PER_APP - 1);
-    assert_eq!(admit(&mut a, &msg, true, &stamp(MA)).0, Ok(33));
+    assert_eq!(admit(&mut a, &msg, true, &stamp(NSD)).0, Ok(33));
 }
 
 /// Hardening §4.6: the allowance is the app's, not each process's. Two processes of app 7
 /// share 64 connections, whichever sends the 65th, and whether they open on an accepted
-/// connection or `ma` forwards for them on `outgoing`; app 8 is not affected.
+/// connection or `nsd` forwards for them on `outgoing`; app 8 is not affected.
 #[test]
 fn one_app_gets_one_allowance() {
     let mut a = Admission::new();
@@ -139,7 +139,7 @@ fn one_app_gets_one_allowance() {
         );
         let forwarded = open_msg(0, "hello", Some(stamp_in(pid, 7)));
         assert_eq!(
-            admit(&mut a, &forwarded, true, &stamp(MA)),
+            admit(&mut a, &forwarded, true, &stamp(NSD)),
             (no_memory, None)
         );
     }
