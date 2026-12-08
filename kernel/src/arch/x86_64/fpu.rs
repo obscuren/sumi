@@ -112,6 +112,9 @@ pub fn init_core(index: u32) {
         (0, FXSAVE_SIZE)
     };
     if index == 0 {
+        // x87, SSE and AVX take 832 bytes: a thread's area is one heap block of at most a page,
+        // which a fragmented heap still has (the heap's slab pages).
+        assert!(size <= 4096, "fpu: a {size}-byte save area is above a page");
         XCR0.store(xcr0, Ordering::Relaxed);
         AREA_SIZE.store(size, Ordering::Relaxed);
         if xsave {

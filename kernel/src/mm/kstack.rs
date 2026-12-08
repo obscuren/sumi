@@ -42,8 +42,22 @@ impl KernelStack {
 struct Slots {
     /// First never-used slot index.
     next: u64,
-    /// Freed slot indices, reused first.
+    /// Freed slot indices, reused first. Its capacity is never below `next`, reserved in
+    /// [`alloc`] before a fresh slot is handed out, so a push of a freed slot never grows it: a
+    /// push that grew it would be an infallible kernel block above a page (8 bytes a slot) that
+    /// a fragmented heap could fail, and any job can drive it by creating and exiting threads.
     free: Vec<u64>,
+}
+
+impl Slots {
+    /// Takes back a slot handed out by [`alloc`]; never allocates (see `free`).
+    fn put_back(&mut self, slot: u64) {
+        assert!(
+            self.free.len() < self.free.capacity(),
+            "kstack: free list not reserved for slot {slot}"
+        );
+        self.free.push(slot);
+    }
 }
 
 static SLOTS: IrqSpinLock<Slots> = IrqSpinLock::new(Slots {
@@ -63,6 +77,11 @@ pub fn alloc() -> Option<KernelStack> {
         match s.free.pop() {
             Some(slot) => slot,
             None if slot_base(s.next) + GUARD_SIZE + STACK_SIZE <= WINDOW_END => {
+                // Room in the free list for every slot handed out, this one included, before
+                // it is handed out. The kernel's list, whoever asks: never charged to a scope's
+                // job. Fallible: a fragmented heap fails this alloc, not a later free.
+                let need = (s.next as usize + 1).saturating_sub(s.free.len());
+                crate::mm::heap::for_kernel(|| s.free.try_reserve(need)).ok()?;
                 let slot = s.next;
                 s.next += 1;
                 slot
@@ -100,8 +119,7 @@ pub fn alloc() -> Option<KernelStack> {
         }
     }
     if mapped < STACK_SIZE {
-        // The kernel's list, whoever frees the stack: never grown for a charging scope's job.
-        crate::mm::heap::for_kernel(|| SLOTS.lock().free.push(slot));
+        SLOTS.lock().put_back(slot);
         return None;
     }
     Some(KernelStack {
@@ -143,7 +161,7 @@ pub fn free(stack: KernelStack) {
     for frame in frames {
         pmm::free_frame(frame);
     }
-    SLOTS.lock().free.push(slot);
+    SLOTS.lock().put_back(slot);
 }
 
 #[cfg(feature = "ktest")]
@@ -173,6 +191,34 @@ mod tests {
         let again = alloc().expect("a stack");
         assert_eq!(again.top(), top);
         free(again);
+    });
+
+    ktest!(kstack_free_list_reserved_up_front, {
+        // Every slot ever handed out has room in the free list before it is handed out, so
+        // freeing a stack never allocates. Takes a few fresh slots (bounded: a free list left
+        // long by an earlier test is not drained), then frees them all.
+        let state = || {
+            let s = SLOTS.lock();
+            (s.next, s.free.capacity(), s.free.as_ptr() as usize)
+        };
+        let mut stacks = Vec::new();
+        let mut fresh = 0;
+        while fresh < 3 && stacks.len() < 64 {
+            let before = state().0;
+            stacks.push(alloc().expect("a stack"));
+            if state().0 > before {
+                fresh += 1;
+            }
+        }
+        let (next, capacity, list) = state();
+        assert!(
+            capacity as u64 >= next,
+            "free list holds {capacity} of the {next} slots handed out"
+        );
+        for s in stacks {
+            free(s);
+        }
+        assert_eq!(state(), (next, capacity, list), "a free grew the list");
     });
 
     ktest!(kstack_alloc_reports_exhaustion, {

@@ -11,8 +11,8 @@
 
 use sumi_rt::{
     APP_JOB_RIGHTS, Error, Handle, JOB_KERNEL_BYTES_MIN, JOB_NEW_APP, JobLimits, PRIORITY_MAX,
-    bootstrap, handle_close, handle_duplicate, job_create, job_info, job_info_raw, job_usage,
-    job_usage_raw, rights,
+    bootstrap, handle_close, handle_duplicate, job_create, job_info, job_info_raw, job_kill,
+    job_usage, job_usage_raw, rights,
 };
 
 macro_rules! check {
@@ -222,6 +222,42 @@ fn run(log: Handle, job: Handle) -> Result<(), i64> {
             == Err(Error::NoMemory)
     );
 
+    // A dead job's reserve comes back at once, even while its heap pages (here the child job
+    // it holds) are still in use: a job that ends can be made again straight away. `RESERVE`
+    // fits once in the test job's cap, not twice.
+    const RESERVE: u64 = 640 << 10;
+    let reserved = || {
+        create(
+            job,
+            JobLimits {
+                reserve_kernel_bytes: RESERVE,
+                ..JobLimits::UNLIMITED
+            },
+        )
+    };
+    // Killed: its reserve is gone at the kill, though its child (in the job's pages, and
+    // holding it) is still open.
+    let dead = reserved().map_err(|_| 41)?;
+    let held = create(dead, plain_limits()).map_err(|_| 42)?;
+    check!(43, reserved().map(close_one) == Err(Error::NoMemory));
+    check!(44, job_kill(dead).is_ok());
+    close(&[dead]);
+    let again = reserved().map_err(|_| 45)?;
+    close(&[again, held]);
+    // Its last handle closed: while a child is open, the job lives on, reserve and all; once
+    // the child's handle closes too, nothing is left in it, and its reserve comes back with
+    // that close, whenever its pages go. Several rounds, since on its own a page's release
+    // may happen to come first.
+    for _ in 0..20 {
+        let closed = reserved().map_err(|_| 46)?;
+        let held = create(closed, plain_limits()).map_err(|_| 47)?;
+        close(&[closed]);
+        check!(48, reserved().map(close_one) == Err(Error::NoMemory));
+        close(&[held]);
+        let again = reserved().map_err(|_| 49)?;
+        close(&[again]);
+    }
+
     // `job_info` needs MANAGE, like `job_usage`.
     let read_only = handle_duplicate(job, rights::READ).map_err(|_| 17)?;
     check!(18, job_info(read_only) == Err(Error::AccessDenied));
@@ -286,6 +322,11 @@ fn run(log: Handle, job: Handle) -> Result<(), i64> {
         job_create(job, &plain, 1 << 63).map(close_one) == Err(Error::Invalid)
     );
     Ok(())
+}
+
+/// No caps or reserves of its own.
+fn plain_limits() -> JobLimits {
+    JobLimits::UNLIMITED
 }
 
 /// Closes a handle `job_create` made by mistake, so a failed check leaves nothing behind.

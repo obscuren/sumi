@@ -36,9 +36,10 @@
 //! the charge is refused and nothing changes. A release walks the same way down. Making a job
 //! with a reserve is the same walk, of the reserve, starting at its parent; refused if it does
 //! not fit (`NoMemory`), and `Invalid` if a reserve is above the job's own cap for its kind.
-//! Destroying the job walks the reserve back down, once everything charged inside it is gone.
-//! So a charge inside a job's reserve never fails for want of room above the job, no other job
-//! can take reserved memory, and caps may sum past the machine. A claim is never below the
+//! The job's death (see "Death") walks the reserve back down: from then on the job claims of
+//! its parent only its claim, what is still charged inside it. So a charge inside a job's
+//! reserve never fails for want of room above the job while it lives, no other job can take
+//! reserved memory, and caps may sum past the machine. A claim is never below the
 //! usage, so a cap holds the usage too.
 //!
 //! The claim walk runs under one global lock, [`ACCOUNTS`], a leaf `IrqSpinLock`: a check
@@ -79,6 +80,19 @@
 //! lives while a handle, a process, a child or a charge holds it. The tree is at most
 //! [`JOB_DEPTH_MAX`] levels deep below the root, which bounds every walk down it (and the
 //! chain of drops when a leaf goes).
+//!
+//! # Death
+//!
+//! A job is alive while something holds it: a [`LiveJob`] (every job handle holds one, and so
+//! does whoever made the job), a process in its list, or a child job still alive. It dies when
+//! the last of them goes ([`Job::let_go`]), or when it is killed, whatever still holds it; the
+//! first of the two counts ([`Job::retire`], once). Death gives its reserves back at once, and
+//! the job stops holding its parent, which may die of it in turn (at most [`JOB_DEPTH_MAX`]
+//! levels, each one claims walk). Pages and charges it still has keep their claim until they
+//! go, and its `Arc` lives on until its last page lets go of it (see "Locks"): so a dead
+//! job's reserve is never held up by its heap, and a job closed and made again at once fits
+//! where it fitted before. Only the root (never dies) and kernel tests make a `LiveJob` of a
+//! job they already hold; one made of a dead job does not bring its reserve back.
 //!
 //! # Killing
 //!
@@ -125,12 +139,15 @@
 //! [`ACCOUNTS`] is a leaf too: charging and releasing take it alone, for one walk of the claims
 //! (see "Accounting"), from under whatever their caller holds, a job's lists lock included
 //! (a free there); nothing is taken under it. No charge is made or released in interrupt
-//! context.
+//! context. A job's death takes it once a level and nothing else, so a holder goes (a handle
+//! dropped, a process unlisted) under any lock too, a job's lists lock aside: a process is
+//! unlisted first, then lets go.
 
 use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::ops::Deref;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use sumi_abi::{Error, JOB_DEPTH_MAX, JobLimits, PRIORITY_MAX};
 
@@ -197,8 +214,15 @@ pub struct Job {
     /// Usage of the whole subtree, indexed like `limits`.
     usage: [AtomicU64; KINDS],
     /// The job's own reserves, indexed like `limits` (0 for processes and threads), each at
-    /// most its cap; claimed at the parent from before the job is made until it is dropped.
+    /// most its cap; claimed at the parent from before the job is made until it dies
+    /// ([`Job::retire`]).
     reserve: [u64; KINDS],
+    /// What keeps the job alive (see "Death" in the module docs): its [`LiveJob`]s, its
+    /// listed processes, and its child jobs not yet dead. When the last goes, the job dies.
+    holders: AtomicUsize,
+    /// Set once, under [`ACCOUNTS`], when the job dies ([`Job::retire`]); from then on it
+    /// claims of its parent only its claim, not its reserve.
+    retired: AtomicBool,
     /// The job's claims, indexed like `limits`: its direct charges plus, for each child, the
     /// larger of the child's claim and its reserve. Changed only under [`ACCOUNTS`] (see
     /// "Accounting" in the module docs).
@@ -263,6 +287,8 @@ impl Job {
             usage: [const { AtomicU64::new(0) }; KINDS],
             reserve: [limits.reserve_kernel_bytes, limits.reserve_frames, 0, 0],
             claimed: [const { AtomicU64::new(0) }; KINDS],
+            holders: AtomicUsize::new(0),
+            retired: AtomicBool::new(false),
             killed: AtomicBool::new(false),
             lists: IrqSpinLock::new(Lists {
                 processes: LinkedList::new(),
@@ -297,7 +323,8 @@ impl Job {
     /// A new job below `parent` with `limits` (each cap counts the new job's whole subtree, on
     /// top of every ancestor's cap). It is allocated for `parent`, in a charging scope of
     /// [`JOB_HEADROOM`] charged before anything is allocated, and its reserves are claimed at
-    /// `parent` (and passed up from there as any charge is) until it is dropped. `Invalid` if
+    /// `parent` (and passed up from there as any charge is) until it dies (see "Death" in the
+    /// module docs); the caller holds it through the returned [`LiveJob`]. `Invalid` if
     /// `parent` or an ancestor has been killed, if a reserve is above the new job's own cap for
     /// its kind, or if its kernel-bytes cap is below [`KERNEL_BYTES_MIN`]; `NoMemory` if the
     /// headroom or a reserve does not fit, or if `parent` is [`JOB_DEPTH_MAX`] levels below the
@@ -309,7 +336,7 @@ impl Job {
         parent: &Arc<Job>,
         limits: JobLimits,
         new_app: bool,
-    ) -> Result<Arc<Job>, Error> {
+    ) -> Result<LiveJob, Error> {
         if parent.is_killed() {
             return Err(Error::Invalid);
         }
@@ -325,7 +352,7 @@ impl Job {
         // The job and its list entry are allocated for `parent`, its entry before the list's
         // lock is taken (linked under it without allocating).
         let (child, mut entry) = heap::charging(parent, JOB_HEADROOM, || {
-            // The reserves, before the job exists: from here on its `Drop` gives them back.
+            // The reserves, before the job exists: from here on its death gives them back.
             let reserves = [
                 (ChargeKind::KernelBytes, limits.reserve_kernel_bytes),
                 (ChargeKind::Frames, limits.reserve_frames),
@@ -338,7 +365,9 @@ impl Job {
                     return Err(e);
                 }
             }
-            let child = Arc::new(Job::new(Some(parent.clone()), limits, new_app));
+            // A holder of `parent` until it dies (`retire`), counted before it can die.
+            parent.holders.fetch_add(1, Ordering::Relaxed);
+            let child = LiveJob::new(Arc::new(Job::new(Some(parent.clone()), limits, new_app)));
             let mut entry = LinkedList::new();
             entry.push_back(Arc::downgrade(&child));
             Ok((child, entry))
@@ -347,8 +376,8 @@ impl Job {
         // Listed first, then checked again (see the module docs): a kill that this check
         // misses walks `parent`'s children later and marks this one.
         if parent.is_killed() {
-            // Dropped with no lock held; it leaves the list again and releases its cost and
-            // its reserves.
+            // Dropped with no lock held: it dies, giving its reserves back, and leaves the list
+            // again and releases its cost once its last page goes.
             drop(child);
             return Err(Error::Invalid);
         }
@@ -524,12 +553,17 @@ impl Job {
     /// charging scope, whose headroom has [`PID_ENTRY_HEADROOM`] for the entry; the process calls
     /// [`remove_process`](Job::remove_process) when it dies.
     pub fn add_process(&self, pid: u64, process: Weak<Process>) {
+        // A holder while it is listed (see "Death" in the module docs).
+        self.holders.fetch_add(1, Ordering::Relaxed);
         self.lists.lock().processes.push_back((pid, process));
     }
 
     /// Forgets process `pid` (when it dies).
     pub fn remove_process(&self, pid: u64) {
-        remove_first(&mut self.lists.lock().processes, |&(p, _)| p == pid);
+        let removed = remove_first(&mut self.lists.lock().processes, |&(p, _)| p == pid);
+        if removed {
+            self.let_go();
+        }
     }
 
     /// Calls `f` with each job of this job's subtree, this one first, holding no lock (see the
@@ -612,12 +646,58 @@ impl Job {
                 // "Killing" in the module docs). SeqCst: see `charge_live`.
                 job.killed.store(true, Ordering::SeqCst);
             }
+            // Dead from the kill on (the flag is set): its reserve comes back now, whatever
+            // still holds it.
+            job.retire();
             job.for_each_own_entry(&mut |_, process| {
                 if let Some(process) = process.upgrade() {
                     process.kill();
                 }
             });
         });
+    }
+
+    /// Lets go of one holder (see "Death" in the module docs): the job dies with its last.
+    fn let_go(&self) {
+        // AcqRel: as for a reference count.
+        if self.holders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.retire();
+        }
+    }
+
+    /// The job's death, once (later calls do nothing): its reserves come back to its parent,
+    /// which from then on counts only its claim (see [`Job::held`]), and it stops holding its
+    /// parent, which may die of it in turn. Pages and charges it still has keep their claim
+    /// until they go. Takes [`ACCOUNTS`] once a level, nothing else, and allocates and frees
+    /// nothing, so it runs under any lock; at most [`JOB_DEPTH_MAX`] levels.
+    fn retire(&self) {
+        let mut job = self;
+        while let Some(parent) = job.parent.as_deref() {
+            {
+                let _accounts = ACCOUNTS.lock();
+                // Relaxed: set and read under `ACCOUNTS`.
+                if job.retired.load(Ordering::Relaxed) {
+                    return;
+                }
+                // What the parent's claim drops by: the larger-of falls to the claim.
+                let falls = [ChargeKind::KernelBytes, ChargeKind::Frames].map(|kind| {
+                    let k = kind as usize;
+                    let claimed = job.claimed[k].load(Ordering::Relaxed);
+                    (kind, job.held(k, claimed) - claimed)
+                });
+                job.retired.store(true, Ordering::Relaxed);
+                for (kind, fall) in falls {
+                    if fall > 0 {
+                        parent.lower_claimed_locked(kind, fall);
+                    }
+                }
+            }
+            // AcqRel: as in `let_go`.
+            if parent.holders.fetch_sub(1, Ordering::AcqRel) != 1 {
+                return;
+            }
+            job = parent;
+        }
     }
 
     /// Charges `amount` of `kind` to this job: its claim and every claim the walk reaches
@@ -676,10 +756,15 @@ impl Job {
         self.lower_claimed(kind, amount);
     }
 
-    /// The larger of a job's claim of `kind` (at index `k`) and its reserve: what it claims of
-    /// its parent.
+    /// The larger of a job's claim of `kind` (at index `k`) and its reserve, or once it is
+    /// dead its claim alone: what it claims of its parent. Under [`ACCOUNTS`], which orders
+    /// the read of `retired`.
     fn held(&self, k: usize, claimed: u64) -> u64 {
-        claimed.max(self.reserve[k])
+        if self.retired.load(Ordering::Relaxed) {
+            claimed
+        } else {
+            claimed.max(self.reserve[k])
+        }
     }
 
     /// Raises this job's claim of `kind` by `amount`, and each ancestor's by what the level
@@ -731,8 +816,13 @@ impl Job {
         if amount == 0 {
             return;
         }
-        let k = kind as usize;
         let _accounts = ACCOUNTS.lock();
+        self.lower_claimed_locked(kind, amount);
+    }
+
+    /// [`lower_claimed`](Job::lower_claimed), with [`ACCOUNTS`] held by the caller.
+    fn lower_claimed_locked(&self, kind: ChargeKind, amount: u64) {
+        let k = kind as usize;
         let mut job = self;
         let mut fall = amount;
         loop {
@@ -779,17 +869,21 @@ fn next_batch<T, U>(
 }
 
 /// Removes the first element of `list` that `pick` selects, if any, without allocating.
-pub fn remove_first<T>(list: &mut LinkedList<T>, pick: impl FnMut(&T) -> bool) {
-    if let Some(i) = list.iter().position(pick) {
-        let mut tail = list.split_off(i);
-        tail.pop_front();
-        list.append(&mut tail);
-    }
+/// Whether one was removed.
+pub fn remove_first<T>(list: &mut LinkedList<T>, pick: impl FnMut(&T) -> bool) -> bool {
+    let Some(i) = list.iter().position(pick) else {
+        return false;
+    };
+    let mut tail = list.split_off(i);
+    tail.pop_front();
+    list.append(&mut tail);
+    true
 }
 
 impl Drop for Job {
-    /// Leaves the parent's list of children. Every process and every child holds its job, and
-    /// every charge its job, so nothing is left in the lists or charged.
+    /// Leaves the parent's list of children, and dies if it has not yet (a job that never had a
+    /// holder). Every process and every child holds its job, and every charge its job, so
+    /// nothing is left in the lists or charged.
     fn drop(&mut self) {
         let lists = self.lists.get_mut();
         debug_assert!(lists.processes.is_empty() && lists.children.is_empty());
@@ -806,12 +900,10 @@ impl Drop for Job {
         if let Some(parent) = &self.parent {
             let me: *const Job = self;
             remove_first(&mut parent.lists.lock().children, |w| w.as_ptr() == me);
-            // With nothing charged inside it, the job claims exactly its reserves of its
-            // parent: give them back (`new_child` claimed them).
-            for kind in [ChargeKind::KernelBytes, ChargeKind::Frames] {
-                parent.lower_claimed(kind, self.reserve[kind as usize]);
-            }
         }
+        // With nothing charged inside it, the job claims at most its reserves of its parent:
+        // given back here unless it died before.
+        self.retire();
     }
 }
 
@@ -852,6 +944,43 @@ impl Drop for Charge {
     }
 }
 
+/// A holder of a job (see "Death" in the module docs): what [`Job::new_child`] returns and a
+/// job handle holds (`Object::Job`). The job dies when its last holder goes. Use it as the
+/// job's `Arc`.
+#[derive(Debug)]
+pub struct LiveJob(Arc<Job>);
+
+impl LiveJob {
+    /// A holder of `job`. A holder of a dead job does not bring it back (its reserve is gone
+    /// for good); only the root (which never dies) and kernel tests make one of a job they
+    /// already hold.
+    pub fn new(job: Arc<Job>) -> LiveJob {
+        // Relaxed: as for a reference count.
+        job.holders.fetch_add(1, Ordering::Relaxed);
+        LiveJob(job)
+    }
+}
+
+impl Clone for LiveJob {
+    fn clone(&self) -> LiveJob {
+        LiveJob::new(self.0.clone())
+    }
+}
+
+impl Deref for LiveJob {
+    type Target = Arc<Job>;
+
+    fn deref(&self) -> &Arc<Job> {
+        &self.0
+    }
+}
+
+impl Drop for LiveJob {
+    fn drop(&mut self) {
+        self.0.let_go();
+    }
+}
+
 #[cfg(feature = "ktest")]
 mod tests {
     use alloc::vec::Vec;
@@ -878,7 +1007,7 @@ mod tests {
         reserve_frames: 0,
     };
 
-    fn child(parent: &Arc<Job>, limits: JobLimits) -> Arc<Job> {
+    fn child(parent: &Arc<Job>, limits: JobLimits) -> crate::object::job::LiveJob {
         Job::new_child(parent, limits, false).expect("room for a job")
     }
 
@@ -1173,7 +1302,7 @@ mod tests {
     });
 
     ktest!(job_depth_is_bounded, {
-        let mut chain = alloc::vec![Job::root()];
+        let mut chain = alloc::vec![LiveJob::new(Job::root())];
         let mut ended = None;
         for _ in 0..JOB_DEPTH_MAX + 5 {
             match Job::new_child(chain.last().unwrap(), UNLIMITED, false) {
@@ -1365,7 +1494,7 @@ mod tests {
 
     ktest!(reserve_released_with_the_job, {
         // Review Focus 4: a reserved job whose processes have all exited keeps its reserve
-        // claimed at its parent until the job itself is destroyed, then gives back exactly that.
+        // claimed at its parent while it is held, until it dies, then gives back exactly that.
         let p = child(&Job::root(), UNLIMITED);
         let start = (p.claimed(), p.usage());
         const KERNEL: u64 = 1 << 20;
@@ -1397,6 +1526,51 @@ mod tests {
         // A job goes once its last page lets go of it (the deferred releases, settled here).
         crate::mm::heap::settle_releases();
         assert_eq!((p.claimed(), p.usage()), start);
+    });
+
+    ktest!(reserve_released_at_death_with_pages_left, {
+        // A job dies when its last holder goes (a child job, here), even while its heap pages
+        // (that child, in them) are still in use: its reserve comes back at once, its pages
+        // keep their claim until they go.
+        let p = child(&Job::root(), UNLIMITED);
+        let start = p.claimed();
+        const KERNEL: u64 = 1 << 20;
+        let a = child(
+            &p,
+            JobLimits {
+                reserve_kernel_bytes: KERNEL,
+                ..frames(u64::MAX, 30)
+            },
+        );
+        let b = child(&a, UNLIMITED);
+        let pinned = Arc::clone(&a);
+        assert!(heap::held(&a) > 0, "B is in A's pages");
+        let claims = |reserves: bool| {
+            let claimed = p.claimed();
+            let (kernel, frames) = if reserves { (KERNEL, 30) } else { (0, 0) };
+            assert_eq!(claimed.frames, start.frames + frames);
+            let own = heap::held(&p) + heap::held(&pinned).max(kernel);
+            assert_eq!(claimed.kernel_bytes, start.kernel_bytes + own);
+        };
+        // Its child holds it: not dead.
+        drop(a);
+        claims(true);
+        // The child goes: A dies now, though `pinned` (as its pages would) still holds it.
+        drop(b);
+        claims(false);
+        // Killed: dead at once, whatever holds it.
+        let k = child(
+            &p,
+            JobLimits {
+                reserve_kernel_bytes: KERNEL,
+                ..UNLIMITED
+            },
+        );
+        k.kill();
+        claims(false);
+        drop((k, pinned));
+        crate::mm::heap::settle_releases();
+        assert_eq!(p.claimed(), start);
     });
 
     ktest!(job_info_reports_cap_in_force, {
@@ -1514,7 +1688,7 @@ mod tests {
         let c = child(&t, UNLIMITED);
         let jobs = [t, a, a1, c];
         let before = jobs.each_ref().map(|j| (j.claimed(), j.usage()));
-        *STORM.lock() = Some(jobs.clone());
+        *STORM.lock() = Some(jobs.each_ref().map(|j| Arc::clone(j)));
         RESERVED_REFUSED.store(0, Ordering::SeqCst);
         OPEN_REFUSED.store(0, Ordering::SeqCst);
         let cores = crate::arch::x86_64::smp::cores();

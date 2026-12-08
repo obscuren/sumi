@@ -485,7 +485,7 @@ mod tests {
 
     /// Starts `futex_rules` in a new job, in `mode`, with a control channel; returns the job,
     /// the process and our end of the channel.
-    fn start(mode: &str) -> (Arc<Job>, Arc<Process>, Arc<End>) {
+    fn start(mode: &str) -> (crate::object::job::LiveJob, Arc<Process>, Arc<End>) {
         let job =
             Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job");
         let (ours, theirs) = channel::create(&job).expect("room for a channel");

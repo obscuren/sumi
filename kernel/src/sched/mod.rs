@@ -290,11 +290,12 @@ pub const PRIORITY_DEFAULT: u8 = PRIORITY_DEFAULT_ABI as u8;
 /// (`fpu::layout()`), its entry in its process's list of live threads, the thread in its
 /// `Arc`, and its exit signal in its own. Fixed once core 0 is up.
 pub fn user_thread_headroom() -> u64 {
-    heap::box_headroom::<UserEntry>()
-        + heap::headroom(fpu::layout())
+    /// The fixed-size part, evaluated (and each block asserted to fit a page) at compile time.
+    const FIXED: u64 = heap::box_headroom::<UserEntry>()
         + LIVE_ENTRY_HEADROOM
         + heap::arc_headroom::<Thread>()
-        + EXIT_SIGNAL_HEADROOM
+        + EXIT_SIGNAL_HEADROOM;
+    FIXED + heap::headroom(fpu::layout())
 }
 
 /// A B-tree node holds up to 11 threads and at least 5 (but for the root). A leaf (192 bytes)

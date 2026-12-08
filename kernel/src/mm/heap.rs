@@ -321,9 +321,21 @@ const fn headroom_of(size: usize, align: usize) -> u64 {
     }
 }
 
-/// The headroom of a `Box<T>`: also of a linked-list node, whose `T` is the node.
+/// The headroom of a `Box<T>`: also of a linked-list node, whose `T` is the node. At most a
+/// page (asserted; a compile error where it is evaluated in a constant, as every caller does):
+/// a fixed-size kernel object a user call creates never needs a block above a page, which a
+/// fragmented heap may not have.
 pub const fn box_headroom<T>() -> u64 {
-    headroom_of(size_of::<T>(), align_of::<T>())
+    one_page(headroom_of(size_of::<T>(), align_of::<T>()))
+}
+
+/// `headroom`, asserted to be at most a page.
+const fn one_page(headroom: u64) -> u64 {
+    assert!(
+        headroom <= PAGE as u64,
+        "heap: a fixed-size kernel object above a page"
+    );
+    headroom
 }
 
 /// The size and alignment of an `Arc<T>`'s block: its two counts and the `T` (`ArcInner`,
@@ -338,10 +350,11 @@ const fn arc_layout<T>() -> (usize, usize) {
     ((data + size_of::<T>()).next_multiple_of(align), align)
 }
 
-/// The headroom of an `Arc<T>`: its two counts and the `T` in one block.
+/// The headroom of an `Arc<T>`: its two counts and the `T` in one block. At most a page, as
+/// for [`box_headroom`].
 pub const fn arc_headroom<T>() -> u64 {
     let (size, align) = arc_layout::<T>();
-    headroom_of(size, align)
+    one_page(headroom_of(size, align))
 }
 
 /// The bytes an allocation of `layout` takes of its page or block: its class's size, or its
@@ -951,9 +964,10 @@ pub fn release_jobs() {
 
 /// Returns once every reference a job's last page gave up has been dropped, by this thread or
 /// by the deferred-work thread (ktest builds): what a test checks after freeing a job's last
-/// object.
+/// object. Panics after [`SETTLE_NS`].
 #[cfg(feature = "ktest")]
 pub fn settle_releases() {
+    let start = crate::time::nanos_since_boot();
     loop {
         release_jobs();
         let idle = {
@@ -963,9 +977,18 @@ pub fn settle_releases() {
         if idle {
             return;
         }
+        assert!(
+            crate::time::nanos_since_boot() - start < SETTLE_NS,
+            "heap: job releases still pending after {SETTLE_NS} ns"
+        );
         crate::sched::yield_now();
     }
 }
+
+/// How long [`settle_releases`] waits: a release is a few list steps and a drop, so anything
+/// near this is a release lost or stuck.
+#[cfg(feature = "ktest")]
+const SETTLE_NS: u64 = 5_000_000_000;
 
 /// The global allocator: [`HEAP`] under its lock, for the running thread's charging scope's
 /// job if it is in one, else for the kernel.
@@ -1424,7 +1447,12 @@ mod tests {
     /// preempted) in the middle of each, with a nested scope that often finds no room.
     fn scope_sleeper() {
         let job = PARKED_JOB.lock().clone().expect("a job");
+        let start = time::nanos_since_boot();
         while !PARKED_GO.load(Ordering::SeqCst) {
+            assert!(
+                time::nanos_since_boot() - start < 60_000_000_000,
+                "the go never came"
+            );
             crate::sched::yield_now();
         }
         let page = |_| {
@@ -1483,7 +1511,7 @@ mod tests {
             false,
         )
         .expect("room for a job");
-        *PARKED_JOB.lock() = Some(job.clone());
+        *PARKED_JOB.lock() = Some(Arc::clone(&job));
         PARKED_GO.store(false, Ordering::SeqCst);
         for counter in [
             &PARKED_OPENED,
@@ -1503,7 +1531,12 @@ mod tests {
         let free_before = free_bytes();
         PARKED_GO.store(true, Ordering::SeqCst);
         let (mut most_taken, mut most_charged, mut samples) = (0, 0, 0u64);
+        let start = time::nanos_since_boot();
         while PARKED_DONE.load(Ordering::SeqCst) < PARKED_THREADS {
+            assert!(
+                time::nanos_since_boot() - start < 60_000_000_000,
+                "the scope threads did not finish within 60 s"
+            );
             let taken = free_before.saturating_sub(free_bytes());
             let charged = job.usage().kernel_bytes;
             most_taken = most_taken.max(taken);
@@ -1517,7 +1550,10 @@ mod tests {
             core::hint::spin_loop();
         }
         for id in threads {
-            crate::sched::join_within(id, 60_000_000_000);
+            assert_eq!(
+                crate::sched::join_within(id, 60_000_000_000),
+                crate::sched::ExitStatus::Exited(0)
+            );
         }
         PARKED_JOB.lock().take();
         let (opened, refused, inner) = (

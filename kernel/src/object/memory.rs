@@ -643,7 +643,7 @@ mod tests {
     use crate::ktest::ktest;
     use crate::object::job::{ChargeKind, KERNEL_BYTES_MIN};
 
-    fn job(limits: JobLimits) -> Arc<Job> {
+    fn job(limits: JobLimits) -> crate::object::job::LiveJob {
         Job::new_child(&Job::root(), limits, false).expect("room for a job")
     }
 

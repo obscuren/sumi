@@ -46,7 +46,7 @@ pub enum Object {
     /// A quota: `WRITE` lets the holder create memory objects charged to the job that made it.
     Quota(Arc<quota::Quota>),
     /// A job; `SPAWN` lets the holder start processes in it.
-    Job(Arc<job::Job>),
+    Job(job::LiveJob),
     /// A process; it asserts `SIG_EXITED` once it has ended.
     Process(Arc<Process>),
     /// A user thread; it asserts `SIG_EXITED` once it has ended and been reaped.

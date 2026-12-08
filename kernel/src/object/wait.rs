@@ -1675,7 +1675,7 @@ pub(crate) mod tests {
         HELD[percpu::index() as usize].load(Ordering::Relaxed) != 0
     }
 
-    pub(crate) fn job() -> Arc<Job> {
+    pub(crate) fn job() -> crate::object::job::LiveJob {
         Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job")
     }
 

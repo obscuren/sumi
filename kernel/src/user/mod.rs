@@ -17,7 +17,7 @@ use sumi_initrd::Archive;
 use crate::boot;
 use crate::object::authority::{self, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS};
 use crate::object::framebuffer;
-use crate::object::job::Job;
+use crate::object::job::{Job, LiveJob};
 use crate::object::log;
 use crate::object::memory::MemoryObject;
 use crate::object::{APP_JOB_RIGHTS, DEBUG_LOG_RIGHTS, Object};
@@ -275,7 +275,7 @@ pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>
     let mut handles = alloc::vec![
         (Object::DebugLog, DEBUG_LOG_RIGHTS),
         // `APP`: init starts `nsd` and the supervisors as apps of their own (hardening §4.6).
-        (Object::Job(Job::root()), APP_JOB_RIGHTS),
+        (Object::Job(LiveJob::new(Job::root())), APP_JOB_RIGHTS),
         (
             Object::IdentityAuthority(authority::identity_authority()),
             IDENTITY_AUTHORITY_RIGHTS,
@@ -1607,7 +1607,7 @@ pub(crate) mod tests {
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 
-    fn child_job() -> Arc<Job> {
+    fn child_job() -> crate::object::job::LiveJob {
         Job::new_child(&Job::root(), sumi_abi::JobLimits::UNLIMITED, false).expect("room for a job")
     }
 
@@ -1647,6 +1647,8 @@ pub(crate) mod tests {
             Some(Exited(0)),
             "number of the first job rule that failed; log:\n{log}"
         );
+        // Jobs whose last page went just now are dropped by the deferred-work thread.
+        crate::mm::heap::settle_releases();
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
         assert_eq!(job.claimed(), sumi_abi::JobLimits::default());
     });
@@ -1954,7 +1956,7 @@ pub(crate) mod tests {
             code,
             &[],
             Identity::ROOT,
-            [log, (Object::Job(Job::root()), JOB_RIGHTS)],
+            [log, (Object::Job(LiveJob::new(Job::root())), JOB_RIGHTS)],
         );
         assert_eq!(sched::join(id), Exited(Error::AccessDenied as i64));
         assert!(!Job::root().is_killed() && !job.is_killed());

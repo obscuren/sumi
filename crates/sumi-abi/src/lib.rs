@@ -196,9 +196,11 @@ pub const SYS_PROCESS_KILL: u64 = 21;
 /// top of every ancestor's caps; the priority ceiling is the lowest of its own and every
 /// ancestor's). Its reserves ([`JobLimits::reserve_kernel_bytes`],
 /// [`JobLimits::reserve_frames`]) are set aside at `parent` and every job above it as the job
-/// is made, for good, until it is destroyed: a charge inside them never fails, and nothing else
-/// can take them. The new job costs `parent` some kernel memory, charged until it is
-/// destroyed: when its last handle is closed and its last process and child job are gone.
+/// is made, until it dies: a charge inside them never fails, and nothing else can take them.
+/// The job dies when it is killed ([`SYS_JOB_KILL`]), or when its last handle is closed and its
+/// last process and live child job are gone; its reserves come back at once then, while what
+/// is still charged inside it stays charged until it goes. The new job costs `parent` some
+/// kernel memory, charged until the job is destroyed, once nothing it holds is left.
 ///
 /// The new job belongs to an **app**: with [`JOB_NEW_APP`] in `flags` it starts a new one,
 /// whose id is the new job's own id (never reused in a boot), which needs [`rights::APP`] on

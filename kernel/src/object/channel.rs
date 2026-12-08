@@ -920,7 +920,7 @@ mod tests {
 
     const LOG: u32 = rights::WRITE | rights::TRANSFER;
 
-    fn job() -> Arc<Job> {
+    fn job() -> crate::object::job::LiveJob {
         Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job")
     }
 

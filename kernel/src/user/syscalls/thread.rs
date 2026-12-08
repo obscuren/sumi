@@ -158,7 +158,7 @@ mod tests {
     };
     const SECOND: u64 = 1_000_000_000;
 
-    fn child_job(limits: JobLimits) -> Arc<Job> {
+    fn child_job(limits: JobLimits) -> crate::object::job::LiveJob {
         Job::new_child(&Job::root(), limits, false).expect("room for a job")
     }
 

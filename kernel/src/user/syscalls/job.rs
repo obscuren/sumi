@@ -7,13 +7,14 @@ use sumi_abi::{Error, Handle, JOB_NEW_APP, JobLimits, OPENED_PROCESS_RIGHTS, rig
 
 use super::{handle_arg, lookup};
 use crate::object::handle::HandleTable;
-use crate::object::job::Job;
+use crate::object::job::{Job, LiveJob};
 use crate::object::{APP_JOB_RIGHTS, JOB_RIGHTS, Object};
 use crate::sched;
 use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
 
-/// The job `h` names, if `h` holds `required`.
-pub(super) fn job(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<Job>, Error> {
+/// The job `h` names, if `h` holds `required`: a holder, so the job cannot die while the call
+/// uses it.
+pub(super) fn job(table: &HandleTable, h: Handle, required: u32) -> Result<LiveJob, Error> {
     lookup(table, h, required, |object| match object {
         Object::Job(job) => Some(job),
         _ => None,
@@ -21,7 +22,7 @@ pub(super) fn job(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<J
 }
 
 /// The job `h` (a register) names in the caller's table, if `h` holds `required`.
-fn caller_job(h: u64, required: u32) -> Result<Arc<Job>, Error> {
+fn caller_job(h: u64, required: u32) -> Result<LiveJob, Error> {
     let h = handle_arg(h)?;
     let caller = sched::current_process().ok_or(Error::BadHandle)?;
     job(&caller.handles.lock(), h, required)

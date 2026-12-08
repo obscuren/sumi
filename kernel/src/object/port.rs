@@ -600,10 +600,13 @@ impl Drop for Port {
             !wait::observer_lock_held(),
             "port: torn down under an observer list's lock"
         );
+        // The user packets go first, here, so the test hook below sees the teardown done (a
+        // test waiting for it then finds their pages and charges released). The signal packets
+        // still linked are left as they are: their observations are freed by whoever takes
+        // them off their lists.
+        drop(core::mem::take(&mut self.queue.get_mut().user));
         #[cfg(feature = "ktest")]
         tests::dropping(self);
-        // The user packets go with the queue. The signal packets still linked are left as they
-        // are: their observations are freed by whoever takes them off their lists.
     }
 }
 
@@ -755,7 +758,7 @@ mod tests {
         assert_eq!(job.usage(), JobLimits::default());
     });
 
-    fn job_child(job: &Arc<Job>) -> Arc<Job> {
+    fn job_child(job: &Arc<Job>) -> crate::object::job::LiveJob {
         Job::new_child(job, JobLimits::UNLIMITED, false).expect("room for a job")
     }
 
@@ -1337,7 +1340,8 @@ mod tests {
             "torn down outside the deferred-work thread, or with interrupts off"
         );
         assert!(weak.upgrade().is_none());
-        // The port and its user packets are freed, with their charges.
+        // The port's user packets are freed, with their charges (before `dropping` records
+        // the teardown); its own block stays while `weak` does.
         let freed = held - heap::held(&job);
         assert!(freed > 0 && freed <= PORT_HEADROOM + USER_PACKETS as u64 * PACKET_HEADROOM);
         assert_eq!(job.usage().kernel_bytes, before - freed);

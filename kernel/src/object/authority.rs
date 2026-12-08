@@ -175,7 +175,7 @@ mod tests {
         vector: KILL_BY_MANAGE,
     };
 
-    fn child_job() -> alloc::sync::Arc<Job> {
+    fn child_job() -> crate::object::job::LiveJob {
         Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job")
     }
 
