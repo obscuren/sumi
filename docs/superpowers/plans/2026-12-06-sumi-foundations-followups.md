@@ -419,6 +419,10 @@ Today's services barely allocate across threads, so nothing is needed now. When 
 
 **Fude (optional, plan 7e or later):** `fude/src/main.rs` starts a multi-threaded Tokio runtime. A shell needs no worker pool; a `current_thread` runtime would avoid cross-thread frees entirely and save threads and memory on Sumi. Check that brush works on it first.
 
+## Idle CPU (measured 2026-12-08, owner: "later")
+
+At the console's idle prompt ("waiting for the login service", before `logind` existed), QEMU with `-smp 4` and multi-threaded TCG used **about 270% of the host's CPU, steadily**, measured with `top` a minute after boot. The Mac's fan was audible. Cores do idle with `sti; hlt` (`kernel/src/sched/mod.rs` `idle_loop`), and the 250 Hz periodic timer on each core (`TIMER_HZ`, `kernel/src/arch/x86_64/apic.rs`) cannot explain three busy host cores, so something in Sumi stays busy at an idle prompt. Suspects: a service polling instead of waiting on a port (the console retrying the missing login service, the status-row clock), a loop that yields instead of blocking, or the screen being composed and copied every frame when nothing changed. Find it with a per-thread run-time count (which threads run while idle), then fix it. Afterwards, a tickless idle (no timer tick while a core has nothing to run) cuts the remaining cost; it matters for the Raspberry Pi's power use too.
+
 ## Dev tooling (any time)
 
 **xtask**
