@@ -1168,7 +1168,7 @@ fn shipped_configs_load() {
 
 /// The accounts service (plan 7d Task 2) as the plan gives it, the same in the normal and the
 /// login boots: `private` (its hash file), its three paths, and a cap that holds one Argon2id
-/// check (19 MiB) with a reserve for it (ruling K7). In the login boot (ruling K8) the order is
+/// check (19 MiB) with a reserve for its whole start (ruling K7; final review I1). In the login boot (ruling K8) the order is
 /// the normal one (ruling K16) with the boot's checks after it: `checker` and `verifytest`,
 /// which keeps the verify path, never the admin one, and holds no grant (plan 7d Task 4).
 #[test]
@@ -1192,7 +1192,11 @@ fn accountd_is_configured() {
         );
         assert_eq!(a.limits.frames, Some(Amount::Exact(16384)));
         assert_eq!(a.limits.max_priority, Some(16));
-        assert_eq!(a.limits.reserve_frames, Some(Amount::Exact(2048)));
+        // Its whole start, Argon2's working memory included (final review I1).
+        assert_eq!(
+            a.limits.reserve_frames,
+            Some(Amount::Exact(sumi_accounts::ACCOUNTD_RESERVE_FRAMES))
+        );
         assert_eq!(
             a.limits.reserve_kernel_bytes,
             Some(Amount::Exact(512 << 10))

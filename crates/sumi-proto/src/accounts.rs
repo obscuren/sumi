@@ -340,8 +340,9 @@ impl<'a> Body<'a> for GroupReply<'a> {
 
 codec!(GroupReply<'a>);
 
-/// Checks `password` for the user `name` (on the verify connection).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Checks `password` for the user `name` (on the verify connection). `Debug` hides the
+/// password.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Verify<'a> {
     pub name: &'a str,
     /// Any bytes, at most [`PASSWORD_MAX`].
@@ -365,6 +366,14 @@ impl<'a> Body<'a> for Verify<'a> {
 }
 
 codec!(Verify<'a>);
+
+impl core::fmt::Debug for Verify<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Verify")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
 
 /// The reply to a [`Verify`] that matched: the user and its groups (the primary first).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -393,8 +402,8 @@ impl<'a> Body<'a> for VerifyReply<'a> {
 codec!(VerifyReply<'a>);
 
 /// Changes the password of the user of the stamp's uid from `old` to `new` (on the query
-/// connection).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// connection). `Debug` hides both passwords.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ChangeOwn<'a> {
     /// Any bytes, at most [`PASSWORD_MAX`] each.
     pub old: &'a [u8],
@@ -418,6 +427,12 @@ impl<'a> Body<'a> for ChangeOwn<'a> {
 }
 
 codec!(ChangeOwn<'a>);
+
+impl core::fmt::Debug for ChangeOwn<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ChangeOwn").finish_non_exhaustive()
+    }
+}
 
 /// Adds a user (with no password: it cannot log in until one is set), and a group of its own
 /// name and gid if no group has that gid (on the admin connection).
@@ -490,8 +505,9 @@ impl<'a> Body<'a> for SetGroups<'a> {
 
 codec!(SetGroups<'a>);
 
-/// Sets the password of the user `name` (on the admin connection).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Sets the password of the user `name` (on the admin connection). `Debug` hides the
+/// password.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SetPassword<'a> {
     pub name: &'a str,
     /// Any bytes, at most [`PASSWORD_MAX`].
@@ -515,3 +531,11 @@ impl<'a> Body<'a> for SetPassword<'a> {
 }
 
 codec!(SetPassword<'a>);
+
+impl core::fmt::Debug for SetPassword<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SetPassword")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}

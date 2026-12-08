@@ -2723,6 +2723,44 @@ fn borrow_refuses_what_it_must() {
     }
 }
 
+/// Task 2 review M1: the messages that carry a password never show it through `Debug` (a
+/// `{:?}` in a log line would leak it).
+#[test]
+fn accounts_debug_hides_passwords() {
+    use crate::accounts::{ChangeOwn, SetPassword, Verify};
+    let secret = b"sumi-test-password";
+    let shown = [
+        format!(
+            "{:?}",
+            Verify {
+                name: "test",
+                password: secret
+            }
+        ),
+        format!(
+            "{:?}",
+            ChangeOwn {
+                old: secret,
+                new: secret
+            }
+        ),
+        format!(
+            "{:?}",
+            SetPassword {
+                name: "test",
+                new: secret
+            }
+        ),
+    ];
+    let bytes = format!("{:?}", &secret[..]);
+    for s in shown {
+        assert!(
+            !s.contains("sumi-test-password") && !s.contains(&bytes),
+            "{s}"
+        );
+    }
+}
+
 /// The accounts protocol (plan 7d Task 2): every message round-trips, refuses every
 /// truncation and a trailing byte, and survives 10 000 random inputs; the ordinals are the
 /// plan's.
