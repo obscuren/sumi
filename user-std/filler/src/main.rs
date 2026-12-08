@@ -7,9 +7,11 @@
 //! MiB` (the login boot checks N ≤ 64, a quarter of `ramfsd`'s 256 MiB, less what each page and
 //! node costs besides its bytes: about 62). A second file, `/tmp/fill2`, is then refused: its
 //! node may still fit (a node costs far less than a page), but its first write is `StorageFull`
-//! (it is removed again); or making it is `StorageFull` already. `/tmp/fill` stays, so
-//! `stdfs after` writes while `guest`'s quarter is used up. Any other outcome prints
-//! `FAILED: …` and exits 1.
+//! (it is removed again); or making it is `StorageFull` already. `/tmp/fill` then gives back
+//! its last 64 KiB (`LEAVE`), so that what its caller prints still fits (`sessiontest` keeps
+//! its output in `/tmp/sessiontest.guest.out`, `guest`'s quarter too), and stays: `stdfs after`
+//! writes while `guest`'s quarter is all but used up. Any other outcome prints `FAILED: …` and
+//! exits 1.
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};

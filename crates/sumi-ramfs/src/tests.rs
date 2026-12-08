@@ -941,6 +941,37 @@ fn the_cap_holds_the_worst_case() {
         "a reserve of {reserve} bytes"
     );
     // Each user's quarter holds its files at the spec's sizes: 64 MiB less what a page costs
-    // beyond its 4 KiB, and its nodes (65 536 of them only with short names and no pages).
+    // beyond its 4 KiB.
     assert!(l.user_bytes / PAGE_COST * PAGE as u64 >= 62 << 20);
+    // Task 3 re-review N3: spec §23's 65 536 nodes are a ceiling never reached: at most 43 662
+    // (one-byte names, no pages) fit in a quarter.
+    assert_eq!(l.user_nodes_reachable(), 43_662);
+    assert!(l.user_nodes_reachable() < l.user_inodes);
+    // Task 3 re-review N1: the probe covers the largest a request holds besides its pages,
+    // a read: its data and its reply (each with `dlmalloc`'s 16 bytes, rounded up to 16), and
+    // a node with its longest name.
+    let chunk = |n: usize| (n + 16).div_ceil(16) * 16;
+    let read = chunk(sumi_proto::file::READ_MAX)
+        + chunk(sumi_proto::header::HEADER_LEN + 4 + sumi_proto::file::READ_MAX);
+    assert!(read + (NODE_COST as usize + sumi_proto::NAME_MAX) <= HEAP_PROBE);
+}
+
+/// Task 3 re-review N2: only the requests that can grow the heap, or need a large reply, are
+/// probed first; at the cap, a user can still unlink, shrink, change modes, sync and stat
+/// (and so give room back).
+#[test]
+fn only_growth_is_probed() {
+    use sumi_proto::{dir, file};
+    for ordinal in [dir::READ_DIR, dir::MKDIR, dir::RENAME] {
+        assert!(needs_heap_room(kind::DIR, ordinal), "{ordinal:#x}");
+    }
+    for ordinal in [dir::UNLINK, dir::SET_MODE, file::STAT] {
+        assert!(!needs_heap_room(kind::DIR, ordinal), "{ordinal:#x}");
+    }
+    for ordinal in [file::READ, file::WRITE] {
+        assert!(needs_heap_room(kind::FILE, ordinal), "{ordinal:#x}");
+    }
+    for ordinal in [file::SET_SIZE, file::SYNC, file::STAT] {
+        assert!(!needs_heap_room(kind::FILE, ordinal), "{ordinal:#x}");
+    }
 }

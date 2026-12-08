@@ -170,6 +170,14 @@ pub fn parse_passwd(text: &str) -> Result<Vec<User>, Line> {
     Ok(users)
 }
 
+/// The accounts that get a home in `/home` (`ramfsd`, final review M5): `root`, and every person
+/// ([`crate::FIRST_PERSON`] and up, spec §16.2), in the file's order; system accounts get none.
+pub fn with_homes(users: &[User]) -> impl Iterator<Item = &User> {
+    users
+        .iter()
+        .filter(|u| u.name == "root" || u.uid >= crate::FIRST_PERSON)
+}
+
 /// `etc/group`'s groups, in file order. Refused: a line without three fields, a bad name, gid
 /// or member, a member listed twice, more than [`MEMBERS_MAX`] members, a name or gid given
 /// twice.

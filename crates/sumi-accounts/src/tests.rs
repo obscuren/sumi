@@ -620,3 +620,17 @@ fn accountd_reserve_holds_its_start() {
     assert_eq!(ACCOUNTD_START_FRAMES, 4864 + 2048);
     assert_eq!(ACCOUNTD_RESERVE_FRAMES, ACCOUNTD_START_FRAMES);
 }
+
+/// Final review M5: `ramfsd` makes a home for `root` and for every person (uid 1000 and up)
+/// of `etc/passwd`, however far apart their uids are; system accounts get none.
+#[test]
+fn homes_for_root_and_every_person() {
+    let passwd = "root:0:0:root:/home/root:/boot/bin/fude\n\
+                  daemon:5:5::/:/boot/bin/fude\n\
+                  test:1000:1000::/home/test:/boot/bin/fude\n\
+                  far:60000:60000::/home/far:/boot/bin/fude\n\
+                  late:999:999::/home/late:/boot/bin/fude\n";
+    let users = parse_passwd(passwd).unwrap();
+    let names: Vec<&str> = files::with_homes(&users).map(|u| u.name.as_str()).collect();
+    assert_eq!(names, ["root", "test", "far"]);
+}

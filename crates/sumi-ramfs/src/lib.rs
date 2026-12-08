@@ -39,7 +39,9 @@
 //!   [`HEAP_PROBE`] block is asked for fallibly and given back at once (`std`'s allocator on
 //!   Sumi keeps what it got), so the allocations that follow are served without growing it, and
 //!   a heap that cannot grow (the cap, or the system's pool) answers `NO_SPACE` instead of
-//!   aborting the service and losing every user's files.
+//!   aborting the service and losing every user's files. Requests that allocate nothing but a
+//!   small reply are not probed ([`needs_heap_room`]): at the cap, files can still be removed
+//!   and shrunk.
 //!
 //! Statuses: `NOT_FOUND`, `NOT_DIR`, `BAD_PATH`, `EXISTS`, `NOT_EMPTY`, `NO_SPACE`, and the
 //! kernel's `AccessDenied` and `Invalid` (a request that makes no sense: writing a directory,
@@ -91,8 +93,9 @@ pub const RESERVE_FRAMES: u64 = 1024;
 /// estimate with room to spare; its homes are also charged to their owners).
 pub const START_BYTES: u64 = 3 << 20;
 /// The block [`heap_room`] asks for: more than one request can make the heap hold besides its
-/// pages (a reply of at most 32 KiB, a node, its name and the index nodes a split adds).
-pub const HEAP_PROBE: usize = 64 << 10;
+/// pages (a read's data and its reply, 32 KiB each; a node, its name and the index nodes a
+/// split adds): 128 KiB (task 3 re-review N1; `the_cap_holds_the_worst_case`).
+pub const HEAP_PROBE: usize = 128 << 10;
 /// What a page costs its owner: the page, `dlmalloc`'s 16 bytes around it, and at most a
 /// fifth of an index leaf (a page index's leaf holds 11 entries and never fewer than 5 but in
 /// its first leaf, which [`NODE_COST`] pays) and the inner nodes above (host-measured,
@@ -183,6 +186,17 @@ impl Limits {
             total_bytes: cap_frames / 4 * 3 * PAGE as u64,
         }
     }
+
+    /// The most nodes one owner can hold within its bytes (each at least [`NODE_COST`] and a
+    /// one-byte name), and [`Limits::user_inodes`]: the number a user can really reach.
+    pub const fn user_nodes_reachable(&self) -> u64 {
+        let by_bytes = self.user_bytes / (NODE_COST + 1);
+        if by_bytes < self.user_inodes {
+            by_bytes
+        } else {
+            self.user_inodes
+        }
+    }
 }
 
 /// What an owner (or the whole service) holds.
@@ -197,6 +211,19 @@ pub struct Usage {
 /// What a node named `name` costs its owner, besides its pages.
 pub const fn node_cost(name: &str) -> u64 {
     NODE_COST + name.len() as u64
+}
+
+/// Whether a request of `ordinal` on a connection of kind `kind` must find heap room first
+/// ([`heap_room`]): those that can grow the heap or need a large reply (a directory's
+/// `ReadDir`, `Mkdir` and `Rename`; a file's `Read` and `Write`). `Unlink`, `SetSize` (which
+/// only frees pages, or changes a number), `SetMode`, `Sync` and `Stat` allocate nothing but
+/// their small reply, so a user at the cap can still give room back (task 3 re-review N2).
+pub fn needs_heap_room(kind: u32, ordinal: u32) -> bool {
+    if kind == sumi_proto::kind::DIR {
+        matches!(ordinal, dir::READ_DIR | dir::MKDIR | dir::RENAME)
+    } else {
+        matches!(ordinal, sumi_proto::file::READ | sumi_proto::file::WRITE)
+    }
 }
 
 /// Whether the heap has room to grow by [`HEAP_PROBE`] (asked for and given back at once), else
@@ -936,7 +963,13 @@ impl Fs {
             };
         };
         let keep = new.div_ceil(PAGE as u64);
-        let gone = pages.split_off(&keep).len() as u64;
+        // Page by page from the end: a removal never allocates (a `split_off` would make a
+        // new tree), so a shrink works with a heap that cannot grow (task 3 re-review N2).
+        let mut gone = 0;
+        while pages.last_key_value().is_some_and(|(&at, _)| at >= keep) {
+            pages.pop_last();
+            gone += 1;
+        }
         let within = (new % PAGE as u64) as usize;
         if within != 0
             && let Some(page) = pages.get_mut(&(new / PAGE as u64))

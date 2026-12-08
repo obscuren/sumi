@@ -3,10 +3,13 @@
 //!
 //! 1. Makes `/tmp` (root's, mode `1777`) and `/home` (root's, `0755`); reads the wall clock
 //!    once (`/dev/rtc0`, waited for up to 2 s: the times it gives files; without it, times from
-//!    1970); and asks `/svc/accounts` for the accounts: `root` by name, then uids from 1000 up
-//!    to the first 100 missing in a row. Each user gets `/home/<name>`, its own, mode `0700`,
+//!    1970); and reads the accounts from `/boot/etc/passwd`, the file `accountd` loads (final
+//!    review M5, I2: no lookups, so nothing waits on `accountd` and no uid is missed however
+//!    far apart they are): `root` and every person (uid 1000 and up,
+//!    `sumi_accounts::files::with_homes`). Each gets `/home/<name>`, its own, mode `0700`,
 //!    with `.config/fude/init` from `/boot/share/skel/` if that is there. It logs
-//!    `N homes; 64 MiB and 65536 files per user`.
+//!    `N homes; 64 MiB and at most 43662 files per user` (the most nodes a quarter holds,
+//!    below spec §23's 65 536: task 3 re-review N3).
 //! 2. Serves the nodes `tmp` and `home` its supervisor publishes (`NODE` opens on `outgoing`).
 //!    The namespace service forwards each client's open on such a node connection with the
 //!    client's stamp, which is trusted there (plan 7d Task 1); the connection it makes acts as
@@ -16,10 +19,13 @@
 //!    `nsd` forwarded without one) acts as `nobody` (uid 65534). Root is not special (N10):
 //!    every check is `sumi_ramfs::check`'s owner, group and mode rule (invariant F1).
 //! 3. Each owner may hold a quarter of the cap (`sumi_ramfs::CAP_FRAMES`, its config's
-//!    `frames`) in bytes, pages and nodes' metadata both, and 65 536 nodes; past it the answer
-//!    is `NO_SPACE` (invariant F2). The first time a user reaches it is logged. Before each
-//!    open and request the heap's room is probed (`sumi_ramfs::heap_room`): a heap that cannot
-//!    grow answers `NO_SPACE` rather than aborting the service (ruling T3-I2).
+//!    `frames`) in bytes, pages and nodes' metadata both, and 65 536 nodes (about 43 660
+//!    reachable in its bytes); past it the answer is `NO_SPACE` (invariant F2). The first time
+//!    a user reaches it is logged. Before each open, and each request that can grow the heap
+//!    (`sumi_ramfs::needs_heap_room`), the heap's room is probed (`sumi_ramfs::heap_room`): a
+//!    heap that cannot grow answers `NO_SPACE` rather than aborting the service (ruling
+//!    T3-I2), and still serves `Unlink`, `SetSize`, `SetMode`, `Sync` and `Stat`, so space can
+//!    be given back (task 3 re-review N2).
 //!
 //! Requests: a directory connection answers `ReadDir`, `Stat`, `Mkdir`, `Unlink`, `Rename` and
 //! `SetMode`; a file connection `Stat`, `Read` (if it was opened by someone who may read),
@@ -32,7 +38,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 use std::time::SystemTime;
 
-use sumi_proto::accounts::{LookupName, LookupUid, UserReply};
 use sumi_proto::dir::{self, Entry, Mkdir, NODE, ReadDir, ReadDirReply, Rename, SetMode, Unlink};
 use sumi_proto::file::{
     self, READ_MAX, Read, ReadReply, SetSize, Stat, StatReply, Sync, Write, WriteReply,
@@ -41,21 +46,18 @@ use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{
     BAD_MESSAGE, NO_SPACE, NOT_DIR, NOT_FOUND, OK, Status, UNSUPPORTED, from_error, kind,
 };
-use sumi_ramfs::{CAP_FRAMES, Fs, Ino, Limits, Who, heap_room};
+use sumi_ramfs::{CAP_FRAMES, Fs, Ino, Limits, Who, heap_room, needs_heap_room};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
-    Error, Handle, MsgInfo, bootstrap, call, deadline_after, debug_format, debug_write,
-    handle_close, ns, port_create,
+    Error, Handle, MsgInfo, bootstrap, deadline_after, debug_format, debug_write, handle_close, ns,
+    port_create,
 };
 
 const SECOND: u64 = 1_000_000_000;
 /// How long the wall clock may take to appear (devd binds `/dev/rtc0` as it starts).
 const RTC_WAIT_NS: u64 = 2 * SECOND;
-/// How long `/svc/accounts` may take to appear, and to answer each lookup.
-const ACCOUNTS_WAIT_NS: u64 = 10 * SECOND;
-/// The first uid of a person (spec §16.2), and how many missing in a row end the search.
-const FIRST_PERSON: u32 = 1000;
-const GAP: u32 = 100;
+/// The accounts (the file `accountd` loads too).
+const PASSWD: &str = "/boot/etc/passwd";
 /// Where a new home's start files come from, and the one it copies.
 const SKEL: &str = "/boot/share/skel";
 const SKEL_FILES: &[&str] = &[".config/fude/init"];
@@ -323,8 +325,14 @@ impl Handler for Ramfsd {
         // Taken out while it is served, so the tree can be changed; put back after.
         let c = self.conns.remove(&conn)?;
         // The reply's buffers come from a block given back (a heap that cannot grow:
-        // `NO_SPACE`, never an abort).
-        let reply = if let Err(s) = heap_room() {
+        // `NO_SPACE`, never an abort); a request that allocates nothing but a small reply is
+        // served anyway, so space can be given back at the cap (task 3 re-review N2).
+        let probed = if c.node || !needs_heap_room(c.kind, header.ordinal) {
+            Ok(())
+        } else {
+            heap_room()
+        };
+        let reply = if let Err(s) = probed {
             Reply::status(&header, s)
         } else if c.node {
             Reply::status(&header, UNSUPPORTED)
@@ -359,71 +367,24 @@ fn read_clock(log: Handle) {
     let _ = SystemTime::now();
 }
 
-/// One lookup on `/svc/accounts`: the user's name, uid and gid, or `None` (none, or no
-/// answer).
-fn lookup(
-    accounts: Handle,
-    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
-) -> Option<(String, u32, u32)> {
-    let mut request = vec![0u8; 512];
-    let n = encode(&mut request).ok()?;
-    let mut reply = vec![0u8; 4096];
-    let info = call(
-        accounts,
-        &mut request[..n],
-        &[],
-        &mut reply,
-        &mut [],
-        deadline_after(ACCOUNTS_WAIT_NS),
-    )
-    .ok()?;
-    let reply = UserReply::decode(&reply[..(info.bytes as usize).min(reply.len())]).ok()?;
-    Some((reply.user.name.to_string(), reply.user.uid, reply.user.gid))
-}
-
-/// The accounts that get a home: `root`, then uids from [`FIRST_PERSON`] up to the first
-/// [`GAP`] missing in a row. Empty (and logged) without `/svc/accounts`.
+/// The accounts that get a home: `root` and every person of [`PASSWD`]
+/// (`sumi_accounts::files::with_homes`); none (and logged) if it cannot be read.
 fn accounts(log: Handle) -> Vec<(String, u32, u32)> {
-    let Some(view) = ns::root() else {
-        let _ = debug_write(log, "no namespace: no homes");
-        return Vec::new();
-    };
-    let opened = ns::open_wait(view, "/svc/accounts", 0, deadline_after(ACCOUNTS_WAIT_NS));
-    close(&[view]);
-    let conn = match opened {
-        Ok((conn, _)) => conn,
-        Err(s) => {
-            let _ = debug_format(
-                log,
-                format_args!(
-                    "no /svc/accounts ({}): no homes",
-                    sumi_rt::supervise::StatusName(s)
-                ),
-            );
-            return Vec::new();
+    let users = std::fs::read_to_string(PASSWD)
+        .map_err(|e| format!("{e}"))
+        .and_then(|text| {
+            sumi_accounts::files::parse_passwd(&text)
+                .map_err(|l| format!("line {}: {}", l.line, l.why))
+        });
+    match users {
+        Ok(users) => sumi_accounts::files::with_homes(&users)
+            .map(|u| (u.name.clone(), u.uid, u.gid))
+            .collect(),
+        Err(why) => {
+            let _ = debug_format(log, format_args!("{PASSWD}: {why}: no homes"));
+            Vec::new()
         }
-    };
-    let mut out = Vec::new();
-    if let Some(root) = lookup(conn, |b| LookupName { name: "root" }.encode(b)) {
-        out.push(root);
     }
-    let mut missing = 0;
-    let mut uid = FIRST_PERSON;
-    while missing < GAP {
-        match lookup(conn, |b| LookupUid { uid }.encode(b)) {
-            Some(user) => {
-                missing = 0;
-                out.push(user);
-            }
-            None => missing += 1,
-        }
-        let Some(next) = uid.checked_add(1) else {
-            break;
-        };
-        uid = next;
-    }
-    close(&[conn]);
-    out
 }
 
 /// The start files of a new home, read once: `(path below the home, bytes)`.
@@ -507,9 +468,9 @@ fn main() -> ExitCode {
     let _ = debug_format(
         log,
         format_args!(
-            "{homes} homes; {} MiB and {} files per user",
+            "{homes} homes; {} MiB and at most {} files per user",
             limits.user_bytes >> 20,
-            limits.user_inodes
+            limits.user_nodes_reachable()
         ),
     );
     let Ok(port) = port_create() else {

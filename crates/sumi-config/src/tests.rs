@@ -1255,9 +1255,10 @@ fn accountd_is_configured() {
 }
 
 /// `ramfsd` (plan 7d Task 3): the same in the normal and the login configs; its cap is the one
-/// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/dev` whole
-/// for the wall clock (ruling K15); it comes after `accountd`, whose path its view keeps, and
-/// only it publishes `/tmp` and `/home`.
+/// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/boot` (the
+/// accounts it makes homes for, `/boot/etc/passwd`: final review M5) and `/dev` whole for the
+/// wall clock (ruling K15), and no `/svc/accounts` (nothing it does waits on `accountd`); only
+/// it publishes `/tmp` and `/home`.
 #[test]
 fn ramfsd_is_configured() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
@@ -1268,7 +1269,7 @@ fn ramfsd_is_configured() {
         assert_eq!(r.program.as_deref(), Some("/boot/bin/ramfsd"));
         assert_eq!(r.restart, Restart::Always);
         assert!(r.grants.is_empty());
-        assert_eq!(r.ns, ["/boot", "/svc/accounts", "/dev"]);
+        assert_eq!(r.ns, ["/boot", "/dev"]);
         assert_eq!(
             r.publish,
             [
@@ -1285,7 +1286,7 @@ fn ramfsd_is_configured() {
         );
         assert_eq!(r.limits.reserve_kernel_bytes, Some(Amount::Exact(2 << 20)));
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
-        assert!(at("devd") < at("ramfsd") && at("accountd") < at("ramfsd"));
+        assert!(at("devd") < at("ramfsd"));
         let publishers: Vec<&str> = config
             .nodes
             .iter()
