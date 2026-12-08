@@ -1573,7 +1573,9 @@ fn relevel(t: &Thread, s: &mut SchedState, priority: u8, here: &PerCpu) {
 
 /// Raises the calling thread to [`KERNEL_PRIORITY`] until the returned [`Ceiling`] is
 /// dropped (controller ruling S21): a priority ceiling for one lock, another process's
-/// address-space lock (`Process::with_space`), not general priority inheritance.
+/// address-space lock (`Process::with_space`), not general priority inheritance. A kill's
+/// batches (`Process::begin_ending`) hold one too, between the holds of a process's list of
+/// threads: its unmarked victims, at user levels, must not keep it from its last batch.
 ///
 /// Why: the reaper (at [`KERNEL_PRIORITY`]) takes a process's address-space lock when the
 /// process ends (`Process::release`). A user thread of another process that held it at a low

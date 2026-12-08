@@ -928,6 +928,17 @@ pub(crate) mod tests {
         "   syscall",
         "   jmp 1b",
         "sumi_user_park_end:",
+        // Waits on the futex at FLAG (which holds 0) until the deadline in FLAG's second 8
+        // bytes, then spins forever: a thread that stays off the CPU until then, and then keeps
+        // a core busy until it is killed.
+        "sumi_user_wait_then_spin:",
+        "   mov eax, {futex_wait}",
+        "   mov edi, {flag}",
+        "   xor esi, esi",
+        "   mov rdx, [{flag} + 8]",
+        "   syscall",
+        "1: jmp 1b",
+        "sumi_user_wait_then_spin_end:",
         ".popsection",
         flag = const FLAG,
         stack = const STACK_TOP - 0x1000,
@@ -1026,6 +1037,8 @@ pub(crate) mod tests {
         static sumi_user_job_suspend_end: u8;
         static sumi_user_park: u8;
         static sumi_user_park_end: u8;
+        static sumi_user_wait_then_spin: u8;
+        static sumi_user_wait_then_spin_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -2777,13 +2790,13 @@ pub(crate) mod tests {
     const PARKED_THREADS: usize = 128;
 
     ktest!(suspend_and_kill_hold_bounded, {
-        // Invariant L7: a process of 128 threads, each parked in `futex_wait`, in a job of its
-        // own. Suspending the job (20 tokens, made and closed one after another) and killing
-        // the process may not hold any lock for a number of steps that grows with its
-        // threads: walking them under the process's list of threads took 128 steps a hold. A
-        // suspend sends each other core at most one IPI, with no lock held; a kill takes the
-        // threads a batch per hold. The most any hold takes is a kernel-heap allocation's (the
-        // tokens').
+        // Invariant L7: a process of 128 threads, each parked in `futex_wait`, in a job of its own.
+        // Suspending the job (20 walks up and down, then 20 tokens made and closed) and killing the
+        // process may not hold any lock for a number of steps that grows with its threads: walking
+        // them under the process's list of threads took 128 steps a hold. A suspend's walk holds
+        // the job's lists lock for its one step and sends each other core at most one IPI with no
+        // lock held; a kill takes the threads 16 (`KILL_BATCH`) per hold. Tokens, measured apart,
+        // add only their allocation (at most a heap operation's 32 steps).
         use crate::sched::budget::{self, HEAP_STEP_BUDGET};
         let job = child_job();
         // SAFETY: taking the addresses of linker symbols.
@@ -2792,19 +2805,36 @@ pub(crate) mod tests {
         let ids: Vec<_> = (0..PARKED_THREADS)
             .map(|_| process::start_thread(&parked, CODE, STACK_TOP).expect("room for a thread"))
             .collect();
+        // Every thread parked in its futex wait first: one still starting would stop at its
+        // first entry to ring 3, and a walk down would then wake it (a waiter list's batch,
+        // W1), not the walk's own hold being measured.
+        assert!(
+            within(10_000_000_000, || ids.iter().all(|&id| {
+                sched::thread_state(id) == Some(sched::ThreadState::Blocked)
+            })),
+            "the threads did not all park"
+        );
+        budget::reset_max_hold();
+        budget::measure_holds_here(true);
+        for _ in 0..20 {
+            job.suspend_walk_alone(true);
+            job.suspend_walk_alone(false);
+        }
+        budget::measure_holds_here(false);
+        let suspend_hold = budget::max_hold();
         budget::reset_max_hold();
         budget::measure_holds_here(true);
         for _ in 0..20 {
             drop(SuspendToken::new(&job, &job).expect("room for a token"));
         }
         budget::measure_holds_here(false);
-        let suspend_hold = budget::max_hold();
+        let token_hold = budget::max_hold();
         budget::reset_max_hold();
         budget::measure_holds_here(true);
         parked.kill();
         budget::measure_holds_here(false);
         let kill_hold = budget::max_hold();
-        crate::klog::kinfo!(tag: "budget", "with {PARKED_THREADS} threads in a process: a suspend held a lock for at most {suspend_hold} steps, a kill {kill_hold}");
+        crate::klog::kinfo!(tag: "budget", "with {PARKED_THREADS} threads in a process: a suspend held a lock for at most {suspend_hold} steps, a kill {kill_hold}; a token's holds {token_hold}");
         for id in ids {
             assert_eq!(
                 sched::join(id),
@@ -2814,15 +2844,103 @@ pub(crate) mod tests {
             );
         }
         assert!(!job.is_suspended());
-        for (what, hold) in [("suspend", suspend_hold), ("kill", kill_hold)] {
-            assert!(
-                (1..=HEAP_STEP_BUDGET).contains(&hold),
-                "a {what} held a lock for {hold} steps"
-            );
-        }
+        assert_eq!(
+            suspend_hold, 1,
+            "a suspend held a lock for {suspend_hold} steps"
+        );
+        assert!(
+            (1..=process::KILL_BATCH as u64).contains(&kill_hold),
+            "a kill held a lock for {kill_hold} steps"
+        );
+        assert!(
+            (1..=HEAP_STEP_BUDGET).contains(&token_hold),
+            "a token's walk or allocation held a lock for {token_hold} steps"
+        );
         drop(parked);
         crate::mm::heap::settle_releases();
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(kill_outruns_higher_levels, {
+        // Invariant S11: a kill reaches its end whatever levels its victims run at. A ring-3
+        // killer at level 1 kills (`job_kill`) a process of 16 × cores + 16 threads at level 16,
+        // parked until a deadline and then spinning. A ktest pause holds the kill asleep after
+        // its first batch until the victims spin on every core: a kill that went on at its
+        // caller's level would never run again (the unmarked victims outrank it), and every
+        // later kill of that process would find it ending and return. Raised to the kernel
+        // level for its batches, it ends them all within 2 s of waking.
+        let cores = crate::arch::x86_64::smp::cores() as usize;
+        let victims_n = 16 * cores + 16;
+        let victims_job = child_job();
+        let wake_at = time::nanos_since_boot() + 600_000_000;
+        let mut data = [0u8; 16];
+        data[8..].copy_from_slice(&wake_at.to_le_bytes());
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_wait_then_spin,
+            &raw const sumi_user_wait_then_spin_end,
+        );
+        let (victims, _) = code_process(
+            &victims_job,
+            code,
+            &data,
+            Identity::ROOT,
+            debug_log_initial(),
+        );
+        let ids: Vec<_> = (0..victims_n)
+            .map(|_| process::start_thread(&victims, CODE, STACK_TOP).expect("room for a thread"))
+            .collect();
+        // The killer, in a job whose ceiling is level 1.
+        let killer_job = Job::new_child(
+            &Job::root(),
+            sumi_abi::JobLimits {
+                max_priority: 1,
+                ..sumi_abi::JobLimits::UNLIMITED
+            },
+            false,
+        )
+        .expect("room for a job");
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_job_kill,
+            &raw const sumi_user_job_kill_end,
+        );
+        let [log] = debug_log_initial();
+        let (killer, _) = code_process(
+            &killer_job,
+            code,
+            &[],
+            Identity::ROOT,
+            [log, (Object::Job(victims_job.clone()), JOB_RIGHTS)],
+        );
+        // Asleep after its first batch until well after the victims start spinning.
+        process::KILL_PAUSE_NS.store(1_000_000_000, core::sync::atomic::Ordering::SeqCst);
+        let woke_at = time::nanos_since_boot() + 1_000_000_000;
+        let killer_id = process::start_thread(&killer, CODE, STACK_TOP).expect("a thread");
+        // Joinable threads: each has ended once it has exited (the process ends as they are
+        // joined, below).
+        let ended = within(3_000_000_000, || {
+            ids.iter()
+                .all(|&id| matches!(sched::thread_state(id), Some(sched::ThreadState::Exited(_))))
+        });
+        let took = time::nanos_since_boot().saturating_sub(woke_at);
+        crate::klog::kinfo!(tag: "job", "a level-1 kill of {victims_n} level-16 spinners: ended {ended}, {took} ns after the kill woke");
+        assert!(
+            ended,
+            "the kill did not end its victims within 2 s of waking"
+        );
+        assert_eq!(sched::join(killer_id), Exited(0));
+        for id in ids {
+            assert_eq!(
+                sched::join(id),
+                Killed {
+                    vector: sumi_abi::KILL_BY_MANAGE
+                }
+            );
+        }
+        drop((victims, killer));
+        crate::mm::heap::settle_releases();
+        assert_eq!(victims_job.usage(), sumi_abi::JobLimits::default());
     });
 
     ktest!(self_suspension_stops_the_caller, {

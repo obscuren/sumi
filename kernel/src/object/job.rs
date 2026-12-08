@@ -1289,6 +1289,16 @@ impl Job {
         self.suspended.load(Ordering::SeqCst)
     }
 
+    /// One suspend walk up (`up`, and its IPIs) or down this job's subtree, as a token makes
+    /// and closes, with no token (ktest builds): to measure the walks apart from the token's
+    /// allocation. Pair each walk up with one down.
+    #[cfg(feature = "ktest")]
+    pub fn suspend_walk_alone(self: &Arc<Self>, up: bool) {
+        let mut cores = 0;
+        self.suspend_walk(up, &mut cores);
+        crate::sched::interrupt_cores(cores);
+    }
+
     /// Where the stopped threads of this job's processes wait (`sched::stop_if_suspended`),
     /// woken when its count drops to 0.
     pub fn resumed(&self) -> &WaiterList {
@@ -1307,6 +1317,9 @@ impl Job {
     fn suspend_walk(self: &Arc<Self>, up: bool, cores: &mut u64) {
         let (point, resumed) = {
             let lists = self.lists.lock();
+            // The step: one step under the lock (`budget`).
+            #[cfg(feature = "ktest")]
+            crate::sched::budget::step();
             // SeqCst: see `is_suspended`, and `sched::cores_running`. Bounded: every token
             // alive is a heap object, far fewer than 2^32, and a count holds at most one step
             // of each.
@@ -2210,11 +2223,12 @@ mod tests {
     const WALKED_CHILDREN: usize = 256;
 
     ktest!(job_walks_hold_bounded, {
-        // Invariant L7: a job with 256 children. Suspend tokens' walks (made and closed four
-        // times) and a kill's walk take a batch of children per hold of the job's lists lock,
-        // found from where the last batch ended, so no hold grows with the children: finding
-        // each batch by scanning the list from its head took 256 steps a hold. The most any
-        // hold takes is a kernel-heap allocation's (the tokens').
+        // Invariant L7: a job with 256 children. Suspend walks (up and down, four times), a
+        // full walk and a kill's walk take a batch of children per hold of the job's lists
+        // lock, found from where the last batch ended, so no hold looks at more than `BATCH`
+        // (8) entries: finding each batch by scanning the list from its head took 256 steps a
+        // hold. Tokens, measured apart, add only their allocation (at most a heap operation's
+        // 32 steps).
         use crate::sched::budget::{self, HEAP_STEP_BUDGET};
         let top = child(&Job::root(), UNLIMITED);
         let children: Vec<_> = (0..WALKED_CHILDREN)
@@ -2223,14 +2237,26 @@ mod tests {
         budget::reset_max_hold();
         budget::measure_holds_here(true);
         for _ in 0..4 {
-            drop(SuspendToken::new(&top, &top).expect("room for a token"));
+            top.suspend_walk_alone(true);
+            top.suspend_walk_alone(false);
         }
         let mut seen = 0;
         top.for_each_job(&mut |_| seen += 1);
+        budget::measure_holds_here(false);
+        let walk_hold = budget::max_hold();
+        budget::reset_max_hold();
+        budget::measure_holds_here(true);
+        for _ in 0..4 {
+            drop(SuspendToken::new(&top, &top).expect("room for a token"));
+        }
+        budget::measure_holds_here(false);
+        let token_hold = budget::max_hold();
+        budget::reset_max_hold();
+        budget::measure_holds_here(true);
         top.kill();
         budget::measure_holds_here(false);
-        let hold = budget::max_hold();
-        crate::klog::kinfo!(tag: "budget", "with {WALKED_CHILDREN} child jobs: a walk held the lists lock for at most {hold} steps");
+        let kill_hold = budget::max_hold();
+        crate::klog::kinfo!(tag: "budget", "with {WALKED_CHILDREN} child jobs: a walk held the lists lock for at most {walk_hold} steps, a kill {kill_hold}; a token's holds {token_hold}");
         assert_eq!(seen, WALKED_CHILDREN + 1, "every job once");
         assert!(
             children
@@ -2238,9 +2264,15 @@ mod tests {
                 .all(|c| c.is_killed() && c.suspend_count() == 0),
             "a child was missed"
         );
+        for (what, hold) in [("walk", walk_hold), ("kill", kill_hold)] {
+            assert!(
+                (1..=BATCH as u64).contains(&hold),
+                "a {what} held a lists lock for {hold} steps"
+            );
+        }
         assert!(
-            (1..=HEAP_STEP_BUDGET).contains(&hold),
-            "a walk held a lists lock for {hold} steps"
+            (1..=HEAP_STEP_BUDGET).contains(&token_hold),
+            "a token's walk or allocation held a lock for {token_hold} steps"
         );
         drop(children);
         drop(top);
