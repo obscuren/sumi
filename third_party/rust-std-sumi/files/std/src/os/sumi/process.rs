@@ -8,8 +8,10 @@ use crate::sys::{AsInner, AsInnerMut};
 /// Sumi's additions to [`process::Command`].
 pub impl(self) trait CommandExt {
     /// Gives the child `handle` under `name` (at most 32 bytes; not a name the command already
-    /// gives: `ns`, `ctl`, `fd:0`–`fd:2` as its `Stdio` say). The handle leaves with the next
-    /// spawn; a later spawn of the same command does not have it.
+    /// gives: `ctl`, `fd:0`–`fd:2` as its `Stdio` say, or the spawn fails with
+    /// `InvalidInput`). `ns` is allowed: it replaces the fresh connection to this process's
+    /// root that the child gets otherwise (a narrower view, say). The handle leaves with the
+    /// next spawn; a later spawn of the same command does not have it.
     fn handle(&mut self, name: &str, handle: OwnedHandle) -> &mut process::Command;
 
     /// Starts the child in `job` (a job handle with `SPAWN`) instead of the process's own

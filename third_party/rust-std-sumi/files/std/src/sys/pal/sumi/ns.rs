@@ -7,10 +7,12 @@
 //!   process's view: the start-up `ns` connection, which a leading `/` is allowed on.
 //! - **Opens** (ruling G13). Each `Open` carries the server end of a fresh channel and is
 //!   written on the start-up `ns` connection without a lock: one `channel_write` is atomic, and
-//!   `Open` has no reply there. Its answer (`OnOpen`) comes on the new channel, which only the
-//!   opener holds. So two threads opening at once each get their own answer (Review Focus 5:
-//!   `std-rules`' `parallel_opens`), and nothing `std` writes on the start-up connection waits
-//!   for a reply on it.
+//!   `Open` has no reply there. A full queue there (64 messages) is waited out
+//!   ([`write_waiting`]), never an error. Its answer (`OnOpen`) comes on the new channel, which
+//!   only the opener holds. So two threads opening at once each get their own answer (Review
+//!   Focus 5: `std-rules`' `parallel_opens`, and `opens_outrun_the_queue` for more opens than
+//!   the queue holds), and nothing `std` writes on the start-up connection waits for a reply on
+//!   it.
 //! - **Requests** on an opened connection ([`call`]: `Stat`, `Read`, `ReadDir`) carry a fresh
 //!   `txid`, and the reply is the first message with that `txid` (anything else read meanwhile,
 //!   a late reply, is dropped). One thread at a time makes requests on a connection: its
@@ -24,7 +26,7 @@ use sumi_proto::dir::{OnOpen, Open, READ_DIR_MAX, ReadDir, ReadDirReply};
 use sumi_proto::file::{GetVmo, GetVmoReply, READ_MAX, Read, ReadReply, Stat, StatReply};
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{OK, Status, from_error, path};
-use sumi_sys::{Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER};
+use sumi_sys::{Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, WAIT_FOREVER};
 
 use crate::io;
 use crate::sync::atomic::{AtomicU32, Ordering};
@@ -90,10 +92,28 @@ pub fn open_flags(path: &str, flags: u32) -> io::Result<(OwnedHandle, u32)> {
     );
     // On success the server end has left this process (a failed write leaves it here, and
     // dropping it closes it).
-    sumi_sys::channel_write(root, &msg[..n], &[server.sys()]).map_err(error)?;
+    write_waiting(root, &msg[..n], &[server.sys()])?;
     let _ = server.into_raw();
     let kind = await_on_open(client.sys())?;
     Ok((client, kind))
+}
+
+/// Writes a message on the shared start-up connection `root`. Its queue holds at most
+/// `CHANNEL_QUEUE_MAX` (64) messages, and every thread writes its `Open` there without a lock
+/// (ruling G13), so many threads opening while the namespace service lags can find it full
+/// (`ShouldWait`): the write then waits for room (`SIG_WRITABLE`, raised as the queue drains)
+/// and is tried again, with no deadline, as `std`'s other waits. A gone service ends it
+/// (`PeerClosed`). The handles stay here until a write succeeds.
+fn write_waiting(root: Handle, bytes: &[u8], handles: &[Handle]) -> io::Result<()> {
+    loop {
+        match sumi_sys::channel_write(root, bytes, handles) {
+            Err(Error::ShouldWait) => {
+                sumi_sys::wait_one(root, SIG_WRITABLE | SIG_PEER_CLOSED, WAIT_FOREVER)
+                    .map_err(error)?;
+            }
+            result => return result.map_err(error),
+        }
+    }
 }
 
 /// Waits for the `OnOpen` on a new connection: the node's kind, or the open's status.

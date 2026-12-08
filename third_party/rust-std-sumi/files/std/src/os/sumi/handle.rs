@@ -2,6 +2,7 @@
 //! handle's value in the process's handle table, for the system call wrappers (`sumi-sys`).
 
 use crate::fmt;
+use crate::sys::AsInner;
 use crate::sys::handle as imp;
 
 /// A handle's value in this process's handle table (`sumi_abi::Handle`'s).
@@ -61,5 +62,37 @@ impl FromRawHandle for OwnedHandle {
 impl IntoRawHandle for OwnedHandle {
     fn into_raw_handle(self) -> RawHandle {
         self.0.into_raw()
+    }
+}
+
+/// A pipe end's stream handle (it stays the pipe's).
+impl AsRawHandle for crate::io::PipeReader {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.0.raw()
+    }
+}
+
+impl AsRawHandle for crate::io::PipeWriter {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.0.raw()
+    }
+}
+
+/// The kept end of a child's piped stream (it stays the `ChildStd*`'s).
+impl AsRawHandle for crate::process::ChildStdin {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.as_inner().raw()
+    }
+}
+
+impl AsRawHandle for crate::process::ChildStdout {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.as_inner().raw()
+    }
+}
+
+impl AsRawHandle for crate::process::ChildStderr {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.as_inner().raw()
     }
 }

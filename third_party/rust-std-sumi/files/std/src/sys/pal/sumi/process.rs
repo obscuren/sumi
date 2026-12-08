@@ -11,7 +11,7 @@
 //!    either it is `Unsupported`.
 //! 3. **Its handles**, by name: `ns`, a **fresh** connection to the root of this process's view
 //!    (`Open("", 0)`, never a duplicate of its own: invariant P2), if this process has a
-//!    namespace; `fd:0`–`fd:2` as each `Stdio` says (below); `ctl`, a new channel whose other
+//!    namespace and `CommandExt::handle` gave no `ns` of its own; `fd:0`–`fd:2` as each `Stdio` says (below); `ctl`, a new channel whose other
 //!    end the `Child` keeps (`std::os::sumi::process::ChildExt::ctl`, spec §12.4); and the
 //!    extra handles `CommandExt::handle` gave (they leave with the first spawn).
 //! 4. **Its start-up message**: the arguments (the program as given first), the environment
@@ -173,7 +173,10 @@ impl Command {
 
         // The child's handles under their names; closed (by drop) if the spawn fails.
         let mut given: Vec<(Vec<u8>, OwnedHandle)> = Vec::new();
-        if startup::std_handle(startup::NS).is_some() {
+        // A starter's own `ns` for the child (`CommandExt::handle("ns", …)`: a narrower view,
+        // or a test's server) replaces the fresh root.
+        let own_ns = self.handles.iter().any(|(name, _)| name == b"ns");
+        if !own_ns && startup::std_handle(startup::NS).is_some() {
             given.push((b"ns".to_vec(), ns::fresh_root()?));
         }
         let mut ours: [Option<Pipe>; 3] = [None, None, None];

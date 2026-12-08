@@ -44,6 +44,13 @@
 //! - `command_kill`: `std-child sleep`, killed: no exit code.
 //! - `parallel_opens` (Review Focus 5): 8 threads each make 50 `metadata` calls on their own
 //!   file of `/boot/bin`, all at once: each gets its own file's size every time.
+//! - `opens_outrun_the_queue` (Review Focus 5, beyond the queue): `std-child opens 80`, with
+//!   this program's own channel as its `ns`, opens from 80 threads at once while nothing
+//!   answers for 2 s, so the connection's queue (64 messages) fills, and the opens past it
+//!   wait for room instead of failing (`WouldBlock`). Then each `Open` is answered as a
+//!   directory: all 80 succeed.
+//! - `pipe_directions` (spec §11.3): a pipe's read end refuses `stream_write` and its write
+//!   end `stream_read` with `AccessDenied`; so do a child's piped stdin and stdout ends.
 //! - `stdout_reader_gone` (Review Focus 3): `std-child 0` with its stdout's reader dropped
 //!   reads 100 KB from its stdin, then writes: it ends at once with 141, and logs nothing
 //!   (xtask fails the boot on a `std-child` panic line).
@@ -61,6 +68,7 @@ use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::os::sumi::handle::AsRawHandle;
+use std::os::sumi::handle::{FromRawHandle, OwnedHandle};
 use std::os::sumi::process::{ChildExt, CommandExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
@@ -70,8 +78,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use sumi_proto::ctl::Message;
+use sumi_proto::dir::Open;
 use sumi_proto::header::HEADER_LEN;
-use sumi_sys::{Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE};
+use sumi_proto::{OK, kind};
+use sumi_sys::{Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE};
 
 /// The longest any one wait of a case may take before the case fails (no case hangs).
 const WAIT: Duration = Duration::from_secs(20);
@@ -95,6 +105,8 @@ const CASES: &[(&str, Case)] = &[
     ("command_runs_child", command_runs_child),
     ("command_kill", command_kill),
     ("parallel_opens", parallel_opens),
+    ("opens_outrun_the_queue", opens_outrun_the_queue),
+    ("pipe_directions", pipe_directions),
     ("stdout_reader_gone", stdout_reader_gone),
     ("interrupt_opt_in", interrupt_opt_in),
     ("one_heap", one_heap),
@@ -788,4 +800,155 @@ fn one_heap() -> Result<(), String> {
     // SAFETY: `block` came from `System.alloc` with `layout`, and is freed once.
     unsafe { System.dealloc(block, layout) };
     result
+}
+
+/// The opens `opens_outrun_the_queue` makes at once: more than a channel's queue holds (64).
+const QUEUED_OPENS: usize = 80;
+
+fn opens_outrun_the_queue() -> Result<(), String> {
+    let (client, server) = sumi_sys::channel_create().map_err(|e| format!("channel: {e:?}"))?;
+    // SAFETY: `client` was just made and nothing else owns it; the command takes it.
+    let ns = unsafe { OwnedHandle::from_raw_handle(client.0) };
+    let spawned = std_child("opens")
+        .arg(QUEUED_OPENS.to_string())
+        .stdin(Stdio::null())
+        .handle("ns", ns)
+        .spawn();
+    let result = match spawned {
+        Ok(mut child) => {
+            let served = serve_opens(server, &mut child);
+            if served.is_err() {
+                let _ = child.kill();
+            }
+            served
+                .and_then(|()| wait_child(&mut child))
+                .and_then(|status| match status.code() {
+                    Some(0) => Ok(()),
+                    _ => Err(format!("std-child opens ended with {status}")),
+                })
+        }
+        Err(e) => Err(format!("spawn std-child opens: {e}")),
+    };
+    let _ = sumi_sys::handle_close(server);
+    result
+}
+
+/// Lets the child's opens fill `server`'s queue (64 messages; channel ends cannot be
+/// duplicated, so nothing here can probe it: with opens that fail on a full queue, as before
+/// the fix, this case fails), then answers [`QUEUED_OPENS`] `Open`s as directories.
+fn serve_opens(server: Handle, child: &mut Child) -> Result<(), String> {
+    let deadline = sumi_sys::clock_get() + WAIT.as_nanos() as u64;
+    sumi_sys::wait_one(server, SIG_READABLE, deadline)
+        .map_err(|e| format!("waiting for the first Open: {e:?}"))?;
+    // The child's threads are released together; give them all time to write.
+    thread::sleep(Duration::from_secs(2));
+    let mut served = 0;
+    let mut buf = [0u8; 2048];
+    let mut handles = [Handle(0); 4];
+    while served < QUEUED_OPENS {
+        if sumi_sys::clock_get() > deadline {
+            return Err(format!("{served} of {QUEUED_OPENS} opens came"));
+        }
+        let mut info = MsgInfo::default();
+        match sumi_sys::channel_read(server, &mut buf, &mut handles, &mut info) {
+            Ok(()) => {}
+            Err(Error::ShouldWait) => {
+                if ok(child.try_wait(), "try_wait")?.is_some() {
+                    return Err(format!(
+                        "the child ended after {served} of {QUEUED_OPENS} opens came"
+                    ));
+                }
+                let soon = sumi_sys::clock_get() + 50_000_000;
+                let _ = sumi_sys::wait_one(server, SIG_READABLE, soon);
+                continue;
+            }
+            Err(e) => {
+                let status = wait_child(child).map(|s| s.to_string());
+                return Err(format!(
+                    "reading Open {served}: {e:?} (the child: {})",
+                    status.unwrap_or_else(|e| e)
+                ));
+            }
+        }
+        let got = &handles[..(info.handles as usize).min(handles.len())];
+        let bytes = &buf[..(info.bytes as usize).min(buf.len())];
+        let decoded = Open::decode(bytes);
+        let answered = match (decoded, got) {
+            (Ok(_), &[end]) => sumi_rt::serve::on_open(end, OK, kind::DIR)
+                .map(|()| {
+                    let _ = sumi_sys::handle_close(end);
+                })
+                .map_err(|e| format!("answering an Open: {e:?}")),
+            _ => {
+                for &h in got {
+                    let _ = sumi_sys::handle_close(h);
+                }
+                Err(format!(
+                    "not an Open with its end: {} handles, status {:?}",
+                    got.len(),
+                    decoded.err()
+                ))
+            }
+        };
+        answered?;
+        served += 1;
+    }
+    Ok(())
+}
+
+/// `stream_write` on `h` must be refused with `AccessDenied`.
+fn refuses_write(h: u64, what: &str) -> Result<(), String> {
+    match sumi_sys::stream_write(Handle(h), b"x") {
+        Err(Error::AccessDenied) => Ok(()),
+        other => Err(format!("a write on {what}: {other:?}, not AccessDenied")),
+    }
+}
+
+/// `stream_read` on `h` must be refused with `AccessDenied`.
+fn refuses_read(h: u64, what: &str) -> Result<(), String> {
+    match sumi_sys::stream_read(Handle(h), &mut [0u8; 8]) {
+        Err(Error::AccessDenied) => Ok(()),
+        other => Err(format!("a read on {what}: {other:?}, not AccessDenied")),
+    }
+}
+
+fn pipe_directions() -> Result<(), String> {
+    let (mut reader, mut writer) = ok(std::io::pipe(), "pipe")?;
+    refuses_write(reader.as_raw_handle(), "the read end")?;
+    refuses_read(writer.as_raw_handle(), "the write end")?;
+    // Its own directions still work, and a clone keeps the same narrowing.
+    ok(writer.write_all(b"ab"), "writing the pipe")?;
+    let mut two = [0u8; 2];
+    ok(reader.read_exact(&mut two), "reading the pipe")?;
+    let (reader2, writer2) = (
+        ok(reader.try_clone(), "cloning the read end")?,
+        ok(writer.try_clone(), "cloning the write end")?,
+    );
+    refuses_write(reader2.as_raw_handle(), "a clone of the read end")?;
+    refuses_read(writer2.as_raw_handle(), "a clone of the write end")?;
+    // A child's piped ends: this process keeps stdin's write end and stdout's read end.
+    let mut child = ok(
+        std_child("0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn(),
+        "spawn std-child 0",
+    )?;
+    let checked = (|| {
+        let stdin = child.stdin.as_ref().ok_or("no stdin pipe")?;
+        let stdout = child.stdout.as_ref().ok_or("no stdout pipe")?;
+        refuses_read(stdin.as_raw_handle(), "a child's stdin")?;
+        refuses_write(stdout.as_raw_handle(), "a child's stdout")
+    })();
+    drop(child.stdin.take());
+    let mut out = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_end(&mut out);
+    }
+    let status = wait_child(&mut child)?;
+    checked?;
+    if status.code() != Some(0) {
+        return Err(format!("std-child 0 ended with {status}"));
+    }
+    Ok(())
 }

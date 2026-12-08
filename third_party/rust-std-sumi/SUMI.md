@@ -204,7 +204,9 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   `channel_write` is atomic, and `Open` has no reply on the connection it was written to);
   its `OnOpen` comes on the new channel, which only the opener holds (ruling G13). So
   threads opening at once each get their own answer: `std-rules`' `parallel_opens`
-  (Review Focus 5). Requests on an opened connection (`Stat`, `Read`, `ReadDir`, `GetVmo`)
+  (Review Focus 5). The connection's queue holds 64 messages: an `Open` that finds it full
+  waits for `SIG_WRITABLE` and is written again, never failing with `WouldBlock`
+  (`opens_outrun_the_queue`: 80 opens at once). Requests on an opened connection (`Stat`, `Read`, `ReadDir`, `GetVmo`)
   carry a fresh `txid`, and a reply with another one is dropped. Waits have no deadline,
   as a read on Unix; a server that is gone ends them. Statuses map to `ErrorKind`s:
   `NOT_FOUND` `NotFound`, `NOT_DIR` `NotADirectory`, `BAD_PATH` `InvalidInput`,
@@ -217,7 +219,11 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   size for a file and the kind `OnOpen` gave; `read_dir` reads every `ReadDir` page at once;
   `canonicalize` is the resolved path; `symlink_metadata` is `metadata` (no links); the
   writing calls are `Unsupported`.
-- **Pipes** (`pipe.rs`): the two ends of a kernel stream (`stream_create`).
+- **Pipes** (`pipe.rs`): the two ends of a kernel stream (`stream_create`), each narrowed at
+  once to its own direction (spec §11.3): the read end keeps `READ | WAIT | DUPLICATE |
+  TRANSFER`, the write end `WRITE | WAIT | DUPLICATE | TRANSFER`, so neither, nor a child's
+  duplicate, can go the other way (`std-rules`' `pipe_directions`). `AsRawHandle` gives a
+  pipe end's or a `ChildStd*`'s handle.
 - **Processes** (`process.rs`). `Command::spawn` resolves the program (a name with `/` as a
   path, else each `PATH` entry of the child's environment in order), fetches its ELF with
   `GetVmo`, and spawns it into `CommandExt::job`'s job or the process's own `job`
@@ -227,8 +233,9 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   there, since two holders of one file connection would read each other's replies; null:
   none; piped: a new stream, one end kept; a `File`: its connection as `fd:N:file`, given
   away at the first spawn), `ctl` (a new channel, the `Child` keeps the other end), the
-  `CommandExt::handle` handles, and the start-up message (arguments with the program as
-  given first, the environment, the working directory). Its process name, and so its log
+  `CommandExt::handle` handles (an `ns` among them replaces the fresh root), and the
+  start-up message (arguments with the program as given first, the environment, the working
+  directory). Its process name, and so its log
   tag, is the program's file name. `wait` waits for `SIG_EXITED` and reads `process_status`;
   `try_wait` polls; `kill` is `process_kill`. `ExitStatus::code()` is the exit code, `None`
   for a killed process. `output` reads stdout and stderr together (stderr on a second

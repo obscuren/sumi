@@ -8,6 +8,10 @@
 //!   (`stdin <count>`), and exits with `N`. Reading first means its first write comes after its
 //!   parent has finished writing (`stdout_reader_gone`: that write meets a closed reader).
 //! - `sleep`: sleeps 60 s, then exits 2 (its parent kills it long before).
+//! - `opens N`: starts `N` threads that, released together, each take the `metadata` of
+//!   `/q<i>` through the process's `ns` (`std-rules`' own slow server in
+//!   `opens_outrun_the_queue`); exits with the number that failed or were not directories
+//!   (at most 100), 0 if none did, 7 if a thread could not be started.
 //! - `interrupt`: asks for interrupts (`std::os::sumi::interrupt::on_interrupt`); on the first
 //!   `Interrupt` it logs `interrupted` (through the `debug_log` its parent passed) and exits 0;
 //!   with none in 10 s it exits 3.
@@ -19,6 +23,7 @@
 use std::io::{Read, Write};
 use std::os::sumi::interrupt::on_interrupt;
 use std::process::exit;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
@@ -30,6 +35,10 @@ fn main() {
             exit(2)
         }
         Some("interrupt") => interrupt(),
+        Some("opens") => match args.get(2).and_then(|n| n.parse::<usize>().ok()) {
+            Some(n) => opens(n),
+            None => exit(4),
+        },
         Some(n) => match n.parse::<i32>() {
             Ok(code) => echo(&args, code),
             Err(_) => exit(4),
@@ -78,4 +87,27 @@ fn interrupt() -> ! {
     }
     thread::sleep(Duration::from_secs(10));
     exit(3)
+}
+
+/// `n` threads, released together, each take one `metadata`; exits with how many failed.
+fn opens(n: usize) -> ! {
+    let start = Arc::new(Barrier::new(n));
+    let mut threads = Vec::new();
+    for i in 0..n {
+        let start = Arc::clone(&start);
+        let spawned = thread::Builder::new().spawn(move || {
+            start.wait();
+            matches!(std::fs::metadata(format!("/q{i}")), Ok(m) if m.is_dir())
+        });
+        match spawned {
+            Ok(t) => threads.push(t),
+            Err(_) => exit(7),
+        }
+    }
+    let failed = threads
+        .into_iter()
+        .map(|t| t.join().unwrap_or(false))
+        .filter(|ok| !ok)
+        .count();
+    exit(failed.min(100) as i32)
 }

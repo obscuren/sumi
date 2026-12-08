@@ -3,6 +3,8 @@
 //! the end of input once every writer (every duplicate of the write end) is gone; a write
 //! whose reader is gone is `BrokenPipe`.
 
+use sumi_abi::rights;
+
 use crate::fmt;
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut};
 use crate::sys::pal::handle::{self, OwnedHandle};
@@ -11,17 +13,40 @@ use crate::sys::pal::{error, stream};
 /// One end of a stream.
 pub struct Pipe(OwnedHandle);
 
-/// A new stream: its read end and its write end. Both ends hold every right (they are the
-/// two ends of one object); each side uses only its own direction.
+/// The rights of a pipe's read end: it reads, and never writes back into the stream.
+const READ_END: u32 = rights::READ | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a pipe's write end: it writes, and never reads what flows the other way.
+const WRITE_END: u32 = rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+
+/// A new stream: its read end and its write end. A stream is two-way and `stream_create`
+/// gives both ends both directions, so each end is narrowed to its own (spec §11.3: the read
+/// end `READ` only, the write end `WRITE` only); their duplicates (`try_clone`, a child's
+/// `fd:N`) keep only that.
 pub fn pipe() -> io::Result<(Pipe, Pipe)> {
     let (reader, writer) = sumi_sys::stream_create().map_err(error)?;
-    Ok((
-        Pipe(OwnedHandle::from_raw(reader.0)),
-        Pipe(OwnedHandle::from_raw(writer.0)),
-    ))
+    // Owned at once, so an error below closes both.
+    let (reader, writer) = (
+        OwnedHandle::from_raw(reader.0),
+        OwnedHandle::from_raw(writer.0),
+    );
+    let reader = narrow(reader, READ_END)?;
+    let writer = narrow(writer, WRITE_END)?;
+    Ok((Pipe(reader), Pipe(writer)))
+}
+
+/// A duplicate of `end` with `rights`; `end` itself is closed.
+fn narrow(end: OwnedHandle, rights: u32) -> io::Result<OwnedHandle> {
+    sumi_sys::handle_duplicate(end.sys(), rights)
+        .map(|h| OwnedHandle::from_raw(h.0))
+        .map_err(error)
 }
 
 impl Pipe {
+    /// The stream end's raw value (`std::os::sumi::handle::AsRawHandle`); it stays the pipe's.
+    pub(crate) fn raw(&self) -> u64 {
+        self.0.raw()
+    }
+
     /// The stream end, which the caller owns from now on.
     pub(crate) fn into_handle(self) -> OwnedHandle {
         self.0
