@@ -4,10 +4,14 @@ use std::collections::BTreeMap;
 use std::os::sumi::handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::os::sumi::process::{ChildExt, CommandExt};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use privd::{Decision, How, Outcome, Privilege, Wanted, Who, device_grant, outcome_line};
+use privd::{
+    Decision, How, Outcome, PasswordGrant, Pending, Privilege, Wanted, Who, device_grant,
+    outcome_line,
+};
 use sumi_abi::{LOG_INFO, LOG_WARN, OPENED_PROCESS_RIGHTS};
 use sumi_accounts::Zeroizing;
 use sumi_policy::Rule;
@@ -24,9 +28,9 @@ use sumi_proto::{
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
-    Error, Handle, MsgInfo, PACKET_USER, Packet, WAIT_FOREVER, bootstrap, call, clock_get,
-    deadline_after, handle_close, handle_duplicate, log_write, ns, port_create, port_queue,
-    port_wait,
+    Error, Handle, MsgInfo, PACKET_USER, Packet, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER,
+    bootstrap, call, channel_create, channel_read, channel_write, clock_get, deadline_after,
+    handle_close, handle_duplicate, log_write, ns, port_create, port_queue, port_wait, wait_async,
 };
 
 const MS: u64 = 1_000_000;
@@ -45,6 +49,9 @@ pub const WORKERS_MAX: usize = 8;
 const WORKER_STACK: usize = 256 << 10;
 /// The port key of a worker's "done" packet (below the server's keys).
 const KEY_DONE: u64 = 1;
+/// A worker's own port keys while its box is up: the answer, and its request withdrawn.
+const KEY_ANSWER: u64 = 1;
+const KEY_WITHDRAWN: u64 = 2;
 /// The most bytes of a reply `privd` reads.
 const REPLY_MAX: usize = 4096;
 
@@ -67,6 +74,67 @@ fn owned(h: Handle) -> OwnedHandle {
     // SAFETY: `h` is a handle of this process that nothing here uses or closes after this:
     // the command takes it.
     unsafe { OwnedHandle::from_raw_handle(h.0) }
+}
+
+/// The serving loop's side of a waiting request (ruling T5-I1): [`Waker::cancel`] tells its
+/// worker the requester left.
+struct Waker {
+    flag: Arc<AtomicBool>,
+    /// Closing it wakes the worker from its box.
+    wake: Handle,
+}
+
+impl Waker {
+    fn cancel(self) {
+        self.flag.store(true, Ordering::SeqCst);
+        close(&[self.wake]);
+    }
+
+    /// Done: nothing to tell.
+    fn drop_quietly(self) {
+        close(&[self.wake]);
+    }
+}
+
+/// A worker's side: whether its requester left, and the end that sees `PEER_CLOSED` then.
+struct Watch {
+    flag: Arc<AtomicBool>,
+    end: Handle,
+}
+
+impl Watch {
+    fn withdrawn(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        close(&[self.end]);
+    }
+}
+
+/// A waker and its watch.
+fn watch_pair() -> Option<(Waker, Watch)> {
+    let (wake, end) = channel_create().ok()?;
+    let flag = Arc::new(AtomicBool::new(false));
+    Some((
+        Waker {
+            flag: Arc::clone(&flag),
+            wake,
+        },
+        Watch { flag, end },
+    ))
+}
+
+/// What the box came to.
+enum Boxed {
+    /// Enter: what was typed.
+    Password(Zeroizing<Vec<u8>>),
+    /// Esc, or no answer in time.
+    Cancelled,
+    /// The requester left: the box was taken down; whatever it would answer counts for nothing.
+    Withdrawn,
 }
 
 /// What a worker needs, shared.
@@ -157,12 +225,15 @@ impl Shared {
         }
     }
 
-    /// Shows the admin box: the password typed (`None`: Esc, or no answer in time).
+    /// Shows the admin box and waits for it, or for `watch` to say the requester left (then
+    /// the box comes down at once: closing the prompt connection takes it away, `dispd`'s
+    /// `prompts_gone`).
     fn prompt(
         &self,
         ask: &privd::Ask,
         user: &str,
-    ) -> Result<Option<Zeroizing<Vec<u8>>>, (Status, String)> {
+        watch: &Watch,
+    ) -> Result<Boxed, (Status, String)> {
         let prompt = Prompt {
             ticket: ask.ticket,
             program: &ask.program,
@@ -170,29 +241,20 @@ impl Shared {
             action: &ask.action,
         };
         let mut req = encode(|b| prompt.encode(b)).map_err(|w| (UNAVAILABLE, w))?;
-        let mut reply = Zeroizing::new(vec![0u8; REPLY_MAX]);
-        let called = self.call(
-            PROMPT_PATH,
-            &mut req,
-            &[],
-            &mut reply,
-            deadline_after(PROMPT_NS),
-        );
-        let (status, len, handles) = match called {
-            Ok(c) => c,
-            Err(why) if why.ends_with("TimedOut") => return Ok(None),
-            Err(why) => return Err((UNAVAILABLE, why)),
+        set_txid(&mut req, 1).map_err(|s| (s, "the box: txid".into()))?;
+        let conn = ns::open(self.view, PROMPT_PATH, 0, deadline_after(CALL_NS))
+            .map(|(c, _)| c)
+            .map_err(|s| (UNAVAILABLE, format!("{PROMPT_PATH}: {}", StatusName(s))))?;
+        let port = match port_create() {
+            Ok(p) => p,
+            Err(e) => {
+                close(&[conn]);
+                return Err((UNAVAILABLE, format!("port: {e:?}")));
+            }
         };
-        close(&handles);
-        if status != OK {
-            return Err((status, format!("the box: {}", StatusName(status))));
-        }
-        let answer = PromptReply::decode(&reply[..len])
-            .map_err(|s| (UNAVAILABLE, format!("the box: {}", StatusName(s))))?;
-        if answer.answer != ANSWER_PASSWORD {
-            return Ok(None);
-        }
-        Ok(Some(Zeroizing::new(answer.password.to_vec())))
+        let boxed = wait_box(conn, port, &req, watch);
+        close(&[conn, port]);
+        boxed
     }
 
     /// Whether `password` is `user`'s, whose uid must be `uid`.
@@ -246,24 +308,41 @@ impl Shared {
         }
     }
 
-    /// A fresh admin connection to `accountd` (one request).
-    fn admin_accounts(&self) -> Result<Handle, (Status, String)> {
-        ns::open(self.view, ADMIN_ACCOUNTS_PATH, 0, deadline_after(CALL_NS))
-            .map(|(conn, _)| conn)
-            .map_err(|s| (s, format!("accounts admin: {}", StatusName(s))))
+    /// Passes `request`, a `SET_PASSWORD` a [`PasswordGrant`] let through, on to `accountd`'s
+    /// admin node: its status.
+    fn set_password(&self, user: &str, request: &mut [u8]) -> Status {
+        let mut reply = vec![0u8; REPLY_MAX];
+        let called = self.call(
+            ADMIN_ACCOUNTS_PATH,
+            request,
+            &[],
+            &mut reply,
+            deadline_after(VERIFY_NS),
+        );
+        let status = match called {
+            Ok((status, _, handles)) => {
+                close(&handles);
+                status
+            }
+            Err(why) => {
+                self.say(LOG_WARN, format_args!("the password of {user}: {why}"));
+                UNAVAILABLE
+            }
+        };
+        self.say(
+            LOG_INFO,
+            format_args!("the password of {user}: {}", StatusName(status)),
+        );
+        status
     }
 
     /// Starts `run`'s program as root in the caller's job: the reply's handles (the process
-    /// and the child's `ctl`) and its pid. The caller's handles go to the child, or are closed.
-    fn run_as_root(&self, run: Run) -> Result<(u64, [Handle; 2]), (Status, String)> {
+    /// and the child's `ctl`) and its pid. The caller's handles go to the child; if nothing
+    /// was started, `run` comes back with the error (its handles are the caller's again).
+    fn run_as_root(&self, run: Run) -> Result<(u64, [Handle; 2]), (Status, String, Option<Run>)> {
         let [job, ns, tty, fd0, fd1, fd2] = run.handles;
-        let all = run.handles;
-        let fail = |s: Status, why: String| {
-            close(&all);
-            Err((s, why))
-        };
         let Ok(startup) = Startup::decode(&run.startup) else {
-            return fail(BAD_MESSAGE, "its start-up message".into());
+            return Err((BAD_MESSAGE, "its start-up message".into(), Some(run)));
         };
         let text = |b: &[u8]| std::str::from_utf8(b).map(str::to_string);
         let args: Result<Vec<String>, _> = startup.args.iter().skip(1).map(|a| text(a)).collect();
@@ -273,7 +352,7 @@ impl Shared {
             .map(|(k, v)| Ok::<_, std::str::Utf8Error>((text(k)?, text(v)?)))
             .collect();
         let (Ok(args), Ok(env), Ok(cwd)) = (args, env, text(startup.cwd)) else {
-            return fail(BAD_MESSAGE, "its start-up message".into());
+            return Err((BAD_MESSAGE, "its start-up message".into(), Some(run)));
         };
         // A failed spawn consumes the handles given (`std` 7b follow-up).
         let spawned = Command::new(privd::program_path(&run.path))
@@ -294,7 +373,7 @@ impl Shared {
             .identity(self.authority.0, 0, 0, &[0])
             .job(owned(job))
             .spawn();
-        let child = spawned.map_err(|e| (UNAVAILABLE, format!("{}: {e}", run.path)))?;
+        let child = spawned.map_err(|e| (UNAVAILABLE, format!("{}: {e}", run.path), None))?;
         let pid = u64::from(child.id());
         // The child runs on. Its `ctl` end is handed on as it is (a channel end cannot be
         // duplicated); its process handle is narrowed first (no `INSPECT` for the caller:
@@ -306,8 +385,70 @@ impl Shared {
             Ok(p) => Ok((pid, [p, ctl])),
             Err(e) => {
                 close(&[ctl]);
-                Err((UNAVAILABLE, format!("its process handle: {e:?}")))
+                Err((UNAVAILABLE, format!("its process handle: {e:?}"), None))
             }
+        }
+    }
+}
+
+/// Writes the box's request `req` on the prompt connection `conn` and waits on `port` for
+/// its answer, for `watch` (the requester left) or for [`PROMPT_NS`] (no answer: cancelled).
+fn wait_box(
+    conn: Handle,
+    port: Handle,
+    req: &[u8],
+    watch: &Watch,
+) -> Result<Boxed, (Status, String)> {
+    let failed = |what: &str, e: Error| (UNAVAILABLE, format!("the box: {what}: {e:?}"));
+    if watch.withdrawn() {
+        return Ok(Boxed::Withdrawn);
+    }
+    channel_write(conn, req, &[]).map_err(|e| failed("write", e))?;
+    wait_async(watch.end, SIG_PEER_CLOSED, port, KEY_WITHDRAWN).map_err(|e| failed("watch", e))?;
+    let deadline = deadline_after(PROMPT_NS);
+    let mut reply = Zeroizing::new(vec![0u8; REPLY_MAX]);
+    let mut handles = [Handle(0); sumi_abi::MSG_MAX_HANDLES];
+    loop {
+        wait_async(conn, SIG_READABLE | SIG_PEER_CLOSED, port, KEY_ANSWER)
+            .map_err(|e| failed("wait", e))?;
+        let packet = match port_wait(port, deadline) {
+            Ok(p) => p,
+            Err(Error::TimedOut) => return Ok(Boxed::Cancelled),
+            Err(e) => return Err(failed("wait", e)),
+        };
+        if packet.key == KEY_WITHDRAWN || watch.withdrawn() {
+            return Ok(Boxed::Withdrawn);
+        }
+        let mut info = MsgInfo::default();
+        match channel_read(conn, &mut reply, &mut handles, &mut info) {
+            Ok(()) => {
+                close(&handles[..(info.handles as usize).min(handles.len())]);
+                let msg = &reply[..(info.bytes as usize).min(reply.len())];
+                let Ok(header) = Header::decode(msg) else {
+                    continue;
+                };
+                if header.txid != 1 {
+                    continue;
+                }
+                if header.status != OK {
+                    let s = header.status;
+                    return Err((s, format!("the box: {}", StatusName(s))));
+                }
+                let answer = PromptReply::decode(msg)
+                    .map_err(|s| (UNAVAILABLE, format!("the box: {}", StatusName(s))))?;
+                // The requester may have left while the answer was on its way: it counts for
+                // nothing then.
+                if watch.withdrawn() {
+                    return Ok(Boxed::Withdrawn);
+                }
+                return Ok(if answer.answer == ANSWER_PASSWORD {
+                    Boxed::Password(Zeroizing::new(answer.password.to_vec()))
+                } else {
+                    Boxed::Cancelled
+                });
+            }
+            Err(Error::ShouldWait) => {}
+            Err(e) => return Err(failed("read", e)),
         }
     }
 }
@@ -336,14 +477,29 @@ struct Job {
     run: Option<Run>,
 }
 
+/// A connection for the serving loop to serve as a [`PasswordGrant`], counted for `app`.
+struct Adopt {
+    end: Handle,
+    app: u64,
+    user: String,
+}
+
 /// A worker's answer for the loop to write.
 struct Done {
     conn: u64,
+    header: Header,
     reply: Reply,
+    /// The app whose place in [`Pending`] this frees.
+    app: Option<u64>,
+    /// A password grant to serve before the reply goes (its client end is in the reply).
+    adopt: Option<Adopt>,
+    /// What `accountd` said to a `SET_PASSWORD` a grant passed on.
+    set_password: Option<Status>,
 }
 
-/// Decides `job` (see `main.rs`): the reply.
-fn decide(shared: &Shared, job: Job) -> Reply {
+/// Decides `job` (see `main.rs`): the reply, and a password grant to serve. `watch` says
+/// whether the requester left; then nothing is done (ruling T5-I1).
+fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     let Job {
         header,
         who,
@@ -351,12 +507,12 @@ fn decide(shared: &Shared, job: Job) -> Reply {
         run,
         ..
     } = job;
-    let bare = |s: Status| Reply::status(&header, s);
     // Whatever happens, `RUN_AS_ROOT`'s handles are the child's or the caller's again.
     let mut run = run;
     // Not granted: the status, and a `RUN_AS_ROOT`'s handles given back (the caller's job
     // connection is often its console job's only one, and the job would end with it, its
-    // streams closed before the caller could say why).
+    // streams closed before the caller could say why). A requester that left gets nothing:
+    // its connection is gone, and the serving loop closes what the reply carries.
     let ended = |run: &mut Option<Run>, user: &str, outcome: Outcome, status: Status| {
         shared.say(
             LOG_INFO,
@@ -366,7 +522,7 @@ fn decide(shared: &Shared, job: Job) -> Reply {
         if let Some(r) = run.take() {
             reply.handles = r.handles.to_vec();
         }
-        reply
+        (reply, None)
     };
     let uid_text = format!("uid {}", who.uid);
     let user = match shared.name_of(who.uid) {
@@ -401,9 +557,14 @@ fn decide(shared: &Shared, job: Job) -> Reply {
         }
         Decision::Remembered(rule) => (rule, How::Remembered),
         Decision::Ask(ask) => {
-            let password = match shared.prompt(&ask, &user) {
-                Ok(Some(p)) => p,
-                Ok(None) => return ended(&mut run, &user, Outcome::Cancelled, CANCELLED),
+            let password = match shared.prompt(&ask, &user, watch) {
+                Ok(Boxed::Password(p)) => p,
+                Ok(Boxed::Cancelled) => {
+                    return ended(&mut run, &user, Outcome::Cancelled, CANCELLED);
+                }
+                Ok(Boxed::Withdrawn) => {
+                    return ended(&mut run, &user, Outcome::Withdrawn, CANCELLED);
+                }
                 Err((status, why)) => return ended(&mut run, &user, Outcome::Failed(why), status),
             };
             if !ask.rule.password {
@@ -424,12 +585,31 @@ fn decide(shared: &Shared, job: Job) -> Reply {
             }
         }
     };
+    // The last look before acting: a requester that left gets nothing done.
+    if watch.withdrawn() {
+        return ended(&mut run, &user, Outcome::Withdrawn, CANCELLED);
+    }
+    let mut adopt = None;
     let granted = match &wanted {
-        Wanted::Restart(driver) => shared.grant_restart(&who, driver).map(|h| (0, vec![h])),
-        Wanted::ChangeAccount(_) => shared.admin_accounts().map(|h| (0, vec![h])),
+        Wanted::Restart(driver) => shared
+            .grant_restart(&who, driver)
+            .map(|h| (0, vec![h]))
+            .map_err(|(s, why)| (s, why, None)),
+        // Ruling T5-I2: a connection `privd` serves, good for one `SET_PASSWORD` of `target`.
+        Wanted::SetPassword(target) => match channel_create() {
+            Ok((client, server)) => {
+                adopt = Some(Adopt {
+                    end: server,
+                    app: who.app,
+                    user: target.clone(),
+                });
+                Ok((0, vec![client]))
+            }
+            Err(e) => Err((UNAVAILABLE, format!("channel: {e:?}"), None)),
+        },
         Wanted::RunAsRoot(_) => match run.take() {
             Some(r) => shared.run_as_root(r).map(|(pid, hs)| (pid, hs.to_vec())),
-            None => Err((BAD_MESSAGE, "no handles".into())),
+            None => Err((BAD_MESSAGE, "no handles".into(), None)),
         },
     };
     match granted {
@@ -457,24 +637,31 @@ fn decide(shared: &Shared, job: Job) -> Reply {
                         }
                         Err(s) => {
                             close(&handles);
-                            return bare(s);
+                            return (Reply::status(&header, s), None);
                         }
                     }
                 }
-                _ => bare(OK),
+                _ => Reply::status(&header, OK),
             };
             reply.handles = handles;
-            reply
+            (reply, adopt)
         }
-        Err((status, why)) => ended(&mut run, &user, Outcome::Failed(why), status),
+        Err((status, why, back)) => {
+            if back.is_some() {
+                run = back;
+            }
+            ended(&mut run, &user, Outcome::Failed(why), status)
+        }
     }
 }
 
 /// What a connection is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Access {
     /// `/svc/privilege`.
     Client,
+    /// A grant for one password (ruling T5-I2), which `privd` made and serves.
+    Password(PasswordGrant),
 }
 
 /// The service.
@@ -483,32 +670,27 @@ struct Privd {
     port: Handle,
     done: Sender<Done>,
     access: BTreeMap<u64, Access>,
-    /// Requests being decided.
+    /// Requests being decided, one per requester's app (ruling T5-I1).
+    pending: Pending<Waker>,
+    /// Workers running (deciding, or passing a password on).
     busy: usize,
 }
 
 impl Privd {
-    /// Starts a worker for `job`; `BUSY` if there are too many.
-    fn start(&mut self, job: Job) -> Option<Reply> {
+    /// Runs `work` on a worker thread, which sends its [`Done`] and wakes the loop; `false`
+    /// (and `work` dropped) if there are too many or the thread cannot start.
+    fn spawn(&mut self, work: impl FnOnce(&Shared) -> Done + Send + 'static) -> bool {
         if self.busy >= WORKERS_MAX {
-            if let Some(r) = &job.run {
-                close(&r.handles);
-            }
-            return Some(Reply::status(&job.header, BUSY));
+            return false;
         }
         let shared = Arc::clone(&self.shared);
         let done = self.done.clone();
         let port = self.port;
-        let header = job.header;
-        // The job moves into the thread; if the thread cannot start, its handles are closed
-        // with it (dropping `Run` does not close them: the closure below does).
         let spawned = std::thread::Builder::new()
             .name("privd-worker".into())
             .stack_size(WORKER_STACK)
             .spawn(move || {
-                let conn = job.conn;
-                let reply = decide(&shared, job);
-                if done.send(Done { conn, reply }).is_err() {
+                if done.send(work(&shared)).is_err() {
                     return;
                 }
                 let packet = Packet {
@@ -527,13 +709,58 @@ impl Privd {
         match spawned {
             Ok(_) => {
                 self.busy += 1;
-                None
+                true
             }
             Err(e) => {
                 self.shared.say(LOG_WARN, format_args!("no worker: {e}"));
-                Some(Reply::status(&header, BUSY))
+                false
             }
         }
+    }
+
+    /// Starts a worker for `job`; `BUSY` if its app has one waiting already (ruling T5-I1) or
+    /// there are too many. A refused `RUN_AS_ROOT` gets its handles back.
+    fn start(&mut self, job: Job) -> Option<Reply> {
+        let header = job.header;
+        // `Run` does not close its handles when dropped: if the worker never starts, they go
+        // back to the caller.
+        let given = job.run.as_ref().map(|r| r.handles);
+        let refused = |status: Status| {
+            let mut reply = Reply::status(&header, status);
+            if let Some(h) = given {
+                reply.handles = h.to_vec();
+            }
+            Some(reply)
+        };
+        if self.busy >= WORKERS_MAX {
+            return refused(BUSY);
+        }
+        let Some((waker, watch)) = watch_pair() else {
+            return refused(BUSY);
+        };
+        let (app, conn) = (job.who.app, job.conn);
+        if let Err((waker, status)) = self.pending.admit(app, conn, waker) {
+            waker.drop_quietly();
+            return refused(status);
+        }
+        let started = self.spawn(move |shared| {
+            let (reply, adopt) = decide(shared, job, &watch);
+            Done {
+                conn,
+                header,
+                reply,
+                app: Some(app),
+                adopt,
+                set_password: None,
+            }
+        });
+        if started {
+            return None;
+        }
+        if let Some(w) = self.pending.done(app) {
+            w.drop_quietly();
+        }
+        refused(BUSY)
     }
 }
 
@@ -560,9 +787,46 @@ impl Handler for Privd {
             close(handles);
             return None;
         };
-        if header.txid == 0 || self.access.get(&conn) != Some(&Access::Client) {
+        let bad = |status: Status| {
             close(handles);
-            return (header.txid != 0).then(|| Reply::status(&header, NOT_FOUND));
+            Some(Reply::status(&header, status))
+        };
+        if header.txid == 0 {
+            close(handles);
+            return None;
+        }
+        match self.access.get_mut(&conn) {
+            Some(Access::Client) => {}
+            Some(Access::Password(grant)) => {
+                if !handles.is_empty() {
+                    return bad(BAD_MESSAGE);
+                }
+                if let Err(status) = grant.request(msg) {
+                    return Some(Reply::status(&header, status));
+                }
+                let user = grant.user().to_string();
+                // The new password: cleared once passed on.
+                let mut request = Zeroizing::new(msg.to_vec());
+                let started = self.spawn(move |shared| {
+                    let status = shared.set_password(&user, &mut request);
+                    Done {
+                        conn,
+                        header,
+                        reply: Reply::status(&header, status),
+                        app: None,
+                        adopt: None,
+                        set_password: Some(status),
+                    }
+                });
+                if started {
+                    return None;
+                }
+                if let Some(Access::Password(grant)) = self.access.get_mut(&conn) {
+                    grant.answered(BUSY);
+                }
+                return Some(Reply::status(&header, BUSY));
+            }
+            None => return bad(NOT_FOUND),
         }
         // The requester: the kernel's stamp, never the message (N10, Review Focus 4).
         let s = &info.stamp;
@@ -572,10 +836,6 @@ impl Handler for Privd {
             gid: s.gid,
             groups: s.groups[..ngroups].to_vec(),
             app: s.app,
-        };
-        let bad = |status: Status| {
-            close(handles);
-            Some(Reply::status(&header, status))
         };
         match header.ordinal {
             REQUEST => {
@@ -604,9 +864,11 @@ impl Handler for Privd {
                 };
                 let r = match RunAsRoot::decode(msg) {
                     Ok(r) => r,
+                    // Refused: the handles go back (ruling T5-I1).
                     Err(s) => {
-                        close(&handles);
-                        return Some(Reply::status(&header, s));
+                        let mut reply = Reply::status(&header, s);
+                        reply.handles = handles.to_vec();
+                        return Some(reply);
                     }
                 };
                 self.start(Job {
@@ -625,9 +887,46 @@ impl Handler for Privd {
         }
     }
 
+    /// The requester left (its program ended, or its job was killed): its waiting request is
+    /// withdrawn, and its box comes down (ruling T5-I1).
     fn closed(&mut self, conn: u64) {
         self.access.remove(&conn);
+        for waker in self.pending.closed(conn) {
+            waker.cancel();
+        }
     }
+}
+
+/// The loop's part of a finished worker: frees its app's place, serves the password grant it
+/// made, notes what `accountd` said, and writes the reply.
+fn finish(server: &mut Server, privd: &mut Privd, d: Done) {
+    privd.busy = privd.busy.saturating_sub(1);
+    if let Some(app) = d.app
+        && let Some(waker) = privd.pending.done(app)
+    {
+        waker.drop_quietly();
+    }
+    if let Some(status) = d.set_password
+        && let Some(Access::Password(grant)) = privd.access.get_mut(&d.conn)
+    {
+        grant.answered(status);
+    }
+    let mut reply = d.reply;
+    if let Some(a) = d.adopt {
+        match server.adopt(a.end, a.app) {
+            Ok(key) => {
+                privd
+                    .access
+                    .insert(key, Access::Password(PasswordGrant::new(&a.user)));
+            }
+            Err(e) => {
+                close(&[a.end]);
+                close(&reply.handles);
+                reply = Reply::status(&d.header, from_error(e));
+            }
+        }
+    }
+    server.send_reply(d.conn, reply, privd);
 }
 
 /// The policy file, its names resolved on `/svc/accounts`; empty (refusing everything) if it
@@ -739,6 +1038,7 @@ pub fn main() -> ExitCode {
         port,
         done,
         access: BTreeMap::new(),
+        pending: Pending::default(),
         busy: 0,
     };
     loop {
@@ -754,8 +1054,7 @@ pub fn main() -> ExitCode {
         }
         // Finished workers (their packets may be fewer than their answers).
         while let Ok(d) = finished.try_recv() {
-            privd.busy = privd.busy.saturating_sub(1);
-            server.send_reply(d.conn, d.reply, &mut privd);
+            finish(&mut server, &mut privd, d);
         }
     }
 }

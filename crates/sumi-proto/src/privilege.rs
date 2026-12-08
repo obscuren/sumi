@@ -5,10 +5,12 @@
 //!
 //! - [`Request`] `{ action, target }` asks for a one-use grant: answered by a bare `OK` header
 //!   carrying one handle (the grant: for `devices.restart`, `devd`'s channel that may restart
-//!   that driver once; for `accounts.change`, a connection to `accountd`'s admin node that
-//!   answers one request), or by a bare refusal: `AccessDenied` (the policy, or a wrong
-//!   password), [`crate::CANCELLED`] (the user pressed Esc), `NOT_FOUND`, `UNSUPPORTED` (an
-//!   action `privd` does not know), `BUSY`.
+//!   that driver once; for `accounts.change <user>`, a connection `privd` serves that passes on
+//!   one `SET_PASSWORD` of that user to `accountd` and refuses anything else), or by a bare
+//!   refusal: `AccessDenied` (the policy, or a wrong password), [`crate::CANCELLED`] (the
+//!   user pressed Esc, or the box went unanswered), `NOT_FOUND`, `UNSUPPORTED` (an action
+//!   `privd` does not know), `BUSY` (a request of the same session is still waiting, or
+//!   `privd` has too many).
 //! - [`RunAsRoot`] `{ path, startup }` (`sudo`, the action `run-as-root`) carries
 //!   [`RunAsRoot::HANDLES`] handles, in order: the caller's job (no `APP`), its namespace, its
 //!   `tty`, and its `fd:0`, `fd:1`, `fd:2`; `startup` is the program's start-up message

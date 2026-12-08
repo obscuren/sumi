@@ -137,11 +137,16 @@ impl State {
         OK
     }
 
-    /// The asker of box `id` went away: the box is dropped with no answer.
+    /// The asker of box `id` went away (`privd` cancels a box whose requester left, ruling
+    /// T5-I1): the box is dropped with no answer, a shown one logged `box on N withdrawn`.
     pub fn prompt_gone(&mut self, id: u64) {
         for (i, screen) in self.screens.iter_mut().enumerate() {
             match screen.boxes.iter().position(|b| b.id == id) {
                 Some(0) => {
+                    if self.config.log_frames {
+                        let n = SCREENS[i];
+                        self.out.push(Action::Log(format!("box on {n} withdrawn")));
+                    }
                     self.close_box(SCREENS[i], None);
                     return;
                 }

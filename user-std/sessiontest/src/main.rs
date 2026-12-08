@@ -24,6 +24,8 @@
 //!   connection as `tty`, the job as `job`) and put in front; answers `<program> exit N` when
 //!   the program ends, and puts this program's own job in front again (its number found by
 //!   `own_job`).
+//! - `killafter <seconds> <program> [args…]` (ruling T5-I1): as `run`, but the program is
+//!   killed that many seconds after it starts; answers `<program> killed`.
 //! - `after <seconds> <command…>` (ruling K24): waits, then does the command.
 //! - `grant2 <driver>` (spec §21 "`privd` grant used once", invariant A6): asks `privd` for
 //!   `devices.restart <driver>`, restarts it on the grant, and sends a second `RESTART` on the
@@ -336,8 +338,9 @@ fn open_job(tty: Handle) -> Result<(u32, [Handle; JobOpened::HANDLES]), String> 
     }
 }
 
-/// `run <program> [args…]`: the program as a job in front (see the module docs).
-fn run_front(out: &mut Out, tty: Option<Handle>, words: &[&str]) {
+/// `run <program> [args…]`: the program as a job in front (see the module docs); with
+/// `kill_after`, killed that many seconds after it starts (`killafter`).
+fn run_front(out: &mut Out, tty: Option<Handle>, words: &[&str], kill_after: Option<u64>) {
     let Some(tty) = tty else {
         return out.answer("FAILED: run: no tty");
     };
@@ -384,8 +387,18 @@ fn run_front(out: &mut Out, tty: Option<Handle>, words: &[&str]) {
         .handle("job", owned(given))
         .job(owned(pipeline))
         .spawn();
-    let answer = match spawned.and_then(|mut child| child.wait()) {
-        Ok(status) => match status.code() {
+    let waited = spawned.and_then(|mut child| {
+        if let Some(secs) = kill_after {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        child.wait().map(Some)
+    });
+    let answer = match waited {
+        Ok(None) => format!("{} killed", words[0]),
+        Ok(Some(status)) => match status.code() {
             Some(code) => format!("{} exit {code}", words[0]),
             None => format!("{} exit ({status})", words[0]),
         },
@@ -447,7 +460,11 @@ fn dispatch(out: &mut Out, tty: Option<Handle>, user: &str, words: &[&str]) {
         ["fake"] => fake(out),
         ["crash"] => crash(),
         ["crash", how @ ("raw" | "borrow")] => crash_holding(out, how),
-        ["run", program, ..] if !program.is_empty() => run_front(out, tty, &words[1..]),
+        ["run", program, ..] if !program.is_empty() => run_front(out, tty, &words[1..], None),
+        ["killafter", secs, program, ..] if !program.is_empty() => match secs.parse() {
+            Ok(secs) => run_front(out, tty, &words[2..], Some(secs)),
+            Err(_) => out.answer("FAILED: killafter: seconds"),
+        },
         ["after", secs, rest @ ..] if !rest.is_empty() => match secs.parse::<u64>() {
             Ok(secs) => {
                 std::thread::sleep(std::time::Duration::from_secs(secs));

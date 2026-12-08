@@ -39,7 +39,7 @@ fn wanted_from_requests() {
     );
     assert_eq!(
         Wanted::from_request("accounts.change", "guest"),
-        Ok(Wanted::ChangeAccount("guest".into()))
+        Ok(Wanted::SetPassword("guest".into()))
     );
     assert_eq!(
         Wanted::from_request("run-as-root", "x"),
@@ -63,8 +63,8 @@ fn wanted_from_requests() {
         "restart the driver i8042"
     );
     assert_eq!(
-        Wanted::ChangeAccount("guest".into()).words(),
-        "change the account guest"
+        Wanted::SetPassword("guest".into()).words(),
+        "set the password of guest"
     );
 }
 
@@ -202,6 +202,14 @@ fn log_lines() {
         "run-as-root devctl for test: cancelled"
     );
     assert_eq!(
+        outcome_line(
+            &Wanted::RunAsRoot("devctl".into()),
+            "test",
+            &Outcome::Withdrawn
+        ),
+        "run-as-root devctl for test: withdrawn (the requester left)"
+    );
+    assert_eq!(
         outcome_line(&restart, "test", &Outcome::Failed("devd: closed".into())),
         "devices.restart i8042 for test: failed (devd: closed)"
     );
@@ -212,4 +220,91 @@ fn log_lines() {
 fn programs_from_boot() {
     assert_eq!(program_path("devctl"), "/boot/bin/devctl");
     assert_eq!(program_path("/boot/bin/hello"), "/boot/bin/hello");
+}
+
+/// Ruling T5-I1: one request waits for an answer per session (per requester's app). A second
+/// from that app is `BUSY` while another session's still gets its box; the first one's
+/// connection closing cancels it (its token comes back), but it keeps the app's place until
+/// its worker is done.
+#[test]
+fn one_pending_request_per_session() {
+    let mut pending: Pending<&str> = Pending::default();
+    assert_eq!(pending.admit(7, 100, "first"), Ok(()));
+    // The same session, on the same connection or another: refused.
+    assert_eq!(
+        pending.admit(7, 100, "again"),
+        Err(("again", sumi_proto::BUSY))
+    );
+    assert_eq!(
+        pending.admit(7, 101, "other"),
+        Err(("other", sumi_proto::BUSY))
+    );
+    // Another session still gets a box.
+    assert_eq!(pending.admit(8, 200, "theirs"), Ok(()));
+    assert_eq!(pending.len(), 2);
+    // The first requester goes away: its request is cancelled, its place kept.
+    assert_eq!(pending.closed(100), vec!["first"]);
+    assert_eq!(pending.closed(100), Vec::<&str>::new());
+    assert_eq!(
+        pending.admit(7, 102, "later"),
+        Err(("later", sumi_proto::BUSY))
+    );
+    // Its worker is done: the session may ask again.
+    assert_eq!(pending.done(7), None);
+    assert_eq!(pending.admit(7, 102, "later"), Ok(()));
+    // A request done before its connection closed gives its token back for the caller.
+    assert_eq!(pending.done(8), Some("theirs"));
+    assert_eq!(pending.closed(200), Vec::<&str>::new());
+}
+
+fn set_password(name: &str, txid: u32) -> Vec<u8> {
+    use sumi_proto::accounts::SetPassword;
+    let mut buf = vec![0u8; 512];
+    let n = SetPassword { name, new: b"new" }.encode(&mut buf).unwrap();
+    buf.truncate(n);
+    sumi_proto::header::set_txid(&mut buf, txid).unwrap();
+    buf
+}
+
+/// Ruling T5-I2: the grant for `accounts.change guest` is "set the password of guest", once.
+/// Any other request, or another user's password, is `AccessDenied` and does not spend it; a
+/// failed change leaves it usable; one that succeeded spends it.
+#[test]
+fn password_grant_is_one_set_password() {
+    use sumi_proto::accounts::{AddUser, SetGroups, User};
+    let denied = sumi_proto::from_error(sumi_abi::Error::AccessDenied);
+    let mut g = PasswordGrant::new("guest");
+    assert_eq!(g.request(&set_password("root", 1)), Err(denied));
+    let mut buf = vec![0u8; 512];
+    let n = SetGroups {
+        name: "guest",
+        groups: vec!["admin"],
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!(g.request(&buf[..n]), Err(denied));
+    let n = AddUser {
+        user: User {
+            name: "backdoor",
+            uid: 2000,
+            gid: 2000,
+            full_name: "",
+            home: "/home/backdoor",
+            shell: "/boot/bin/sh",
+        },
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!(g.request(&buf[..n]), Err(denied));
+    assert_eq!(g.request(b"\x00"), Err(sumi_proto::BAD_MESSAGE));
+    // Guest's: forwarded; a second while it is on its way is `BUSY`.
+    assert_eq!(g.request(&set_password("guest", 2)), Ok(()));
+    assert_eq!(g.request(&set_password("guest", 3)), Err(sumi_proto::BUSY));
+    // It failed: usable again.
+    g.answered(sumi_proto::BAD_MESSAGE);
+    assert_eq!(g.request(&set_password("guest", 4)), Ok(()));
+    g.answered(sumi_proto::OK);
+    // Spent.
+    assert_eq!(g.request(&set_password("guest", 5)), Err(denied));
+    assert!(g.spent());
 }

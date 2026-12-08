@@ -1683,6 +1683,26 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "sudo exit 0",
     },
+    // Ruling T5-I1: a `sudo` killed while its box is up withdraws its request. The box comes
+    // down within seconds (not at its 120 s), and nothing is done.
+    qemu::Step::Type("killafter 4 sudo devctl list\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "box on 2 withdrawn",
+    },
+    qemu::Step::Await {
+        tag: "privd",
+        text: "run-as-root devctl for test: withdrawn (the requester left)",
+    },
+    qemu::Step::Await {
+        tag: "checker",
+        text: "sudo killed",
+    },
 ];
 
 /// The most milliseconds one password check may take in the login boot (ruling T2-I2): a

@@ -254,3 +254,29 @@ fn take_back_leaves_box() {
     chord(&mut s, &[ESCAPE]);
     assert_eq!(answers(&s.take()), [(5, None)]);
 }
+
+/// Ruling T5-I1: when the asker goes away (`privd` cancels a box whose requester left), the
+/// box comes down at once (`box on N withdrawn`), its screen's own mark comes back, and the
+/// keys typed after it answer nothing: they are the screen's again.
+#[test]
+fn withdrawn_box_answers_nothing() {
+    let mut s = attached(true);
+    assert_eq!(s.prompt(9, &[0; 16], asked("run devctl as root")), OK);
+    chord(&mut s, &[KEY_A]);
+    s.take();
+    s.prompt_gone(9);
+    let a = s.take();
+    assert!(log(&a, "box on 1 withdrawn"), "{a:?}");
+    assert!(log(&a, "screen 1 mark none"), "{a:?}");
+    assert!(answers(&a).is_empty(), "{a:?}");
+    assert_eq!(s.shown_box(1), None);
+    assert_ne!(s.mark(1), Mark::Admin);
+    chord(&mut s, &[KEY_B]);
+    chord(&mut s, &[ENTER]);
+    let a = s.take();
+    assert!(answers(&a).is_empty(), "{a:?}");
+    assert_eq!(
+        keys_to(&a, 101),
+        [(KEY_B, 1), (KEY_B, 0), (ENTER, 1), (ENTER, 0)]
+    );
+}
