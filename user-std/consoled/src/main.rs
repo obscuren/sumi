@@ -59,6 +59,8 @@
 static HEAP: consoled::heap::Counting = consoled::heap::Counting;
 
 #[cfg(target_os = "sumi")]
+mod handover;
+#[cfg(target_os = "sumi")]
 mod program;
 #[cfg(target_os = "sumi")]
 mod session;

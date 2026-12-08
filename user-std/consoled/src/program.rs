@@ -1,5 +1,6 @@
-//! The program: the screen, the terminal, the keys and the loop (see `main.rs`); the session
-//! and job connections are in `session.rs`, the log screen's mode in `program/logmode.rs`.
+//! The program: the screen, the terminal, the keys and the loop (see `main.rs`); the handover
+//! to `/admin/login` is in `handover.rs`, the session and job connections in `session.rs`, the
+//! log screen's mode in `program/logmode.rs`.
 
 use std::process::ExitCode;
 use std::time::Instant;
