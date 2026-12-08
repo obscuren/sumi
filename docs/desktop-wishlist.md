@@ -12,10 +12,12 @@ One line per moment is enough: what it was, where it was from, and what made it 
   every app dressed the way its makers wanted, not one theme slapped onto everything.
 - The older Apple icons: highly detailed and beautiful, made to be looked at.
 
-> Note for the phase 8 talk: both pull against the desktop spec as written. Its anti-goals call
-> "a program that does not take its colours and fonts from the theme" inconsistency, rule out
-> gradients and per-pixel effects, use server-side window frames so every window looks the same,
-> and size program icons at 24–48 px in the ink style. Revisit those rules here.
+> Owner, 2026-12-08: **Sumi keeps its own look as defined; programs are not restricted from having
+> their own.** The system (bar, menus, login, consoles, Sumi's own programs) wears the ink style;
+> any program may draw its own look. For the phase 8 talk: the desktop spec's anti-goal that calls a
+> program off the theme "inconsistency" should apply to Sumi's own programs only, and the talk
+> settles frameless or shaped windows (with a safety handle to move and close any window) and
+> larger, detailed program icons.
 
 ## Motion and feel
 
