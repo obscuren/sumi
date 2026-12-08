@@ -17,12 +17,13 @@
 //! **On a job connection** (held by the job's programs as their `tty`): [`GetSize`] →
 //! [`Size`], [`Resized`] events, [`SetModes`] → a bare status header, [`GetModes`] →
 //! [`CurrentModes`], [`OpenInput`] → a bare `OK` header with one handle (a stream's read end
-//! that key input goes to instead of the job's stdin while it is open), and [`BORROW`] (plan
-//! 7c Task 7). `SetModes`, `OpenInput` and `BORROW` from a job not in front are `UNAVAILABLE`.
+//! that key input goes to instead of the job's stdin while it is open), and [`Borrow`] →
+//! [`Borrowed`] (borrowing the whole screen, spec §9; plan 7c Task 7). `SetModes`,
+//! `OpenInput` and `Borrow` from a job not in front are `UNAVAILABLE`.
 //! The job ends when the last handle to its job connection closes.
 
 use crate::header::{Body, Header, Reader, Writer, codec, empty_message};
-use crate::screen::Ticket;
+use crate::screen::{self, Ticket};
 use crate::{BAD_MESSAGE, Status};
 
 /// [`OpenJob`] and its reply [`JobOpened`] (session connection).
@@ -41,7 +42,7 @@ pub const SET_MODES: u32 = 0x910;
 pub const GET_MODES: u32 = 0x911;
 /// [`OpenInput`] (job connection; answered by a bare `OK` header and one handle).
 pub const OPEN_INPUT: u32 = 0x912;
-/// Borrowing the whole screen (job connection; plan 7c Task 7).
+/// [`Borrow`] and its reply [`Borrowed`] (job connection; plan 7c Task 7).
 pub const BORROW: u32 = 0x913;
 /// [`AttachConsole`] (on `/admin/login`; answered by a bare status header).
 pub const ATTACH_CONSOLE: u32 = 0x920;
@@ -353,3 +354,52 @@ empty_message!(
 impl OpenInput {
     pub const REPLY_HANDLES: usize = 1;
 }
+
+/// Borrows the whole screen for the job (spec §9.2; only while it is in front): the body and
+/// the one handle (a quota of the job's) of [`screen::Borrow`], which the console forwards to
+/// `dispd`. Answered by [`Borrowed`], or a bare status header (`UNAVAILABLE` from a job not in
+/// front or while the console has no screen, `BUSY` while a borrow is being asked for, and
+/// whatever `dispd` answered).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Borrow(pub screen::Borrow);
+
+impl Borrow {
+    pub const HANDLES: usize = screen::Borrow::HANDLES;
+}
+
+impl<'a> Body<'a> for Borrow {
+    const ORDINAL: u32 = BORROW;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.0.put(w)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        screen::Borrow::get(r).map(Borrow)
+    }
+}
+
+codec!(Borrow);
+
+/// The reply to [`Borrow`]: [`screen::Borrowed`]'s body and its four handles (buffers A and B,
+/// the input channel, the control channel), passed on from `dispd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Borrowed(pub screen::Borrowed);
+
+impl Borrowed {
+    pub const HANDLES: usize = screen::Borrowed::HANDLES;
+}
+
+impl<'a> Body<'a> for Borrowed {
+    const ORDINAL: u32 = BORROW;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.0.put(w)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        screen::Borrowed::get(r).map(Borrowed)
+    }
+}
+
+codec!(Borrowed);

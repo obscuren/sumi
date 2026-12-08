@@ -21,6 +21,11 @@
 //!     must not fill the room the owed events need, and must not reach the screen ahead of a
 //!     `Front` or `Back` it has not had.
 //!
+//! A borrow's control channel (plan 7c Task 7) is kept the same way: `Presented` is owed as
+//! `Shown` is (a borrower pacing on it would wait for good), and the latest of `Lost` and
+//! `Regained` as `Front` and `Back` are. A `TakeBack` to a screen is owed too (its console
+//! sends its session the interrupt for it), and goes after `Front` or `Back`, before `Shown`.
+//!
 //! A write that fails for any other reason (the screen is gone) counts as written. The
 //! connection ends when its `PEER_CLOSED` is read, and [`Outbox::forget`] then drops what it
 //! was owed.
@@ -44,7 +49,7 @@ pub enum Unsent {
 pub enum Delivered {
     /// Written.
     Sent,
-    /// Kept, owed until a retry writes it (`Shown`, `Front`, `Back`).
+    /// Kept, owed until a retry writes it (every event but `Input`).
     Owed,
     /// An `Input` dropped.
     Dropped,
@@ -55,16 +60,19 @@ pub enum Delivered {
 /// What one connection is owed.
 #[derive(Clone, Debug, Default)]
 struct Owed {
-    shown: bool,
-    /// The latest unwritten `Front` or `Back`.
+    /// An unwritten `Shown` (or, on a control channel, `Presented`).
+    shown: Option<Event>,
+    /// The latest unwritten `Front` or `Back` (or `Lost` or `Regained`).
     place: Option<Event>,
+    /// An unwritten `TakeBack`.
+    take_back: bool,
     /// Whether an `Input` was dropped for it already (logged once).
     dropped: bool,
 }
 
 impl Owed {
     fn any(&self) -> bool {
-        self.shown || self.place.is_some()
+        self.shown.is_some() || self.place.is_some() || self.take_back
     }
 }
 
@@ -96,15 +104,23 @@ impl Outbox {
                     Delivered::FirstDrop
                 }
             }
-            Event::Shown => {
+            Event::Shown | Event::Presented => {
                 if clear && send(conn, &event) != Err(Unsent::Full) {
                     Delivered::Sent
                 } else {
-                    owed.shown = true;
+                    owed.shown = Some(event);
                     Delivered::Owed
                 }
             }
-            Event::Front | Event::Back => {
+            Event::TakeBack => {
+                if clear && send(conn, &event) != Err(Unsent::Full) {
+                    Delivered::Sent
+                } else {
+                    owed.take_back = true;
+                    Delivered::Owed
+                }
+            }
+            Event::Front | Event::Back | Event::Lost | Event::Regained => {
                 if clear && send(conn, &event) != Err(Unsent::Full) {
                     Delivered::Sent
                 } else {
@@ -139,8 +155,8 @@ impl Outbox {
     }
 }
 
-/// Writes what `owed` holds for `conn`, `Front` or `Back` first, then `Shown`, until a write
-/// finds the channel full. Whether nothing is owed now.
+/// Writes what `owed` holds for `conn`, `Front` or `Back` (or `Lost` or `Regained`) first,
+/// then `TakeBack`, then `Shown` (or `Presented`), until a write finds the channel full. Whether nothing is owed now.
 fn flush(
     conn: u64,
     owed: &mut Owed,
@@ -152,11 +168,17 @@ fn flush(
         }
         owed.place = None;
     }
-    if owed.shown {
-        if send(conn, &Event::Shown) == Err(Unsent::Full) {
+    if owed.take_back {
+        if send(conn, &Event::TakeBack) == Err(Unsent::Full) {
             return false;
         }
-        owed.shown = false;
+        owed.take_back = false;
+    }
+    if let Some(shown) = &owed.shown {
+        if send(conn, shown) == Err(Unsent::Full) {
+            return false;
+        }
+        owed.shown = None;
     }
     true
 }
@@ -248,6 +270,7 @@ mod tests {
         let mut s = State::new(Config {
             width: 64,
             height: 32,
+            full_height: 62,
             log_frames: false,
             crash_key: false,
         });
@@ -366,5 +389,45 @@ mod tests {
         assert_eq!(out.deliver(9, Event::Front, &mut send), Delivered::Owed);
         out.forget(9);
         assert!(!out.owes());
+    }
+
+    /// A borrow's control channel (plan 7c Task 7) and a screen's `TakeBack` are kept as
+    /// `Shown`, `Front` and `Back` are: a full control channel owes `Presented` (once) and the
+    /// latest of `Lost` and `Regained`, a full screen owes `TakeBack`; all are written, in that
+    /// order, once there is room.
+    #[test]
+    fn borrow_events_are_owed_too() {
+        let mut out = Outbox::default();
+        let mut ch = Channels::new();
+        for (conn, filler) in [(20, Event::Presented), (21, Event::Shown)] {
+            for _ in 0..CAP {
+                let mut send = |c: u64, e: &Event| ch.send(c, e);
+                assert_eq!(
+                    out.deliver(conn, filler.clone(), &mut send),
+                    Delivered::Sent
+                );
+            }
+        }
+        let mut send = |c: u64, e: &Event| ch.send(c, e);
+        assert_eq!(
+            out.deliver(20, Event::Presented, &mut send),
+            Delivered::Owed
+        );
+        assert_eq!(out.deliver(20, Event::Lost, &mut send), Delivered::Owed);
+        assert_eq!(out.deliver(20, Event::Regained, &mut send), Delivered::Owed);
+        assert_eq!(
+            out.deliver(20, Event::Presented, &mut send),
+            Delivered::Owed
+        );
+        assert_eq!(out.deliver(21, Event::TakeBack, &mut send), Delivered::Owed);
+        assert_eq!(out.deliver(21, Event::Front, &mut send), Delivered::Owed);
+        assert!(out.owes());
+        ch.read(20);
+        ch.read(21);
+        let mut send = |c: u64, e: &Event| ch.send(c, e);
+        out.retry(&mut send);
+        assert!(!out.owes());
+        assert_eq!(ch.read(20), [Event::Regained, Event::Presented]);
+        assert_eq!(ch.read(21), [Event::Front, Event::TakeBack]);
     }
 }

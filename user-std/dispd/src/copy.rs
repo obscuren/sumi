@@ -2,10 +2,15 @@
 //! the framebuffer (spec §6.4: only what changed is copied), the test check that the
 //! framebuffer shows a screen's object (`test_log_frames`, ruling H6), and the copy-cost
 //! measurement every start logs (ruling H23; plan 7a Task 1's targets: a whole frame within
-//! 30 ms, a ×6 borrowed frame within 20 ms).
+//! 30 ms, a ×6 borrowed frame within 20 ms), and a borrowed buffer's presented rectangles,
+//! scaled into place ([`present_rect`], with the palette of an 8-bit picture).
 
-use sumi_blit::{Rect as Area, borrow_scale, copy_rect, crc32, scale_blit};
-use sumi_proto::screen::Rect;
+use sumi_blit::{
+    Format, Rect as Area, borrow_scale, copy_rect, crc32, scale_blit, scale_blit_indexed,
+};
+use sumi_proto::screen::{PALETTE_BYTES, Rect};
+
+use crate::state::Geometry;
 
 /// Rows of 32-bit pixels: `pixels`, a row every `stride` of them.
 pub struct Image<'a> {
@@ -32,6 +37,111 @@ pub fn copy_rects(fb: &mut [u32], fb_stride: usize, screen: &Image<'_>, rects: &
 pub fn matches(fb: &[u32], fb_stride: usize, screen: &Image<'_>, w: u32, h: u32) -> bool {
     let whole = Area { x: 0, y: 0, w, h };
     crc32(fb, fb_stride, whole) == crc32(screen.pixels, screen.stride, whole)
+}
+
+/// Rows of a borrowed buffer as `dispd` read them (a copy, never the program's mapping, which
+/// it may write meanwhile): from the first row of a rectangle, `stride` pixels a row.
+#[derive(Clone, Copy)]
+pub enum Rows<'a> {
+    /// 32-bit pixels, in the framebuffer's format.
+    Direct(&'a [u32]),
+    /// 8-bit palette indices, and the palette.
+    Indexed(&'a [u8], &'a [u32; 256]),
+}
+
+impl Rows<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Rows::Direct(p) => p.len(),
+            Rows::Indexed(p, _) => p.len(),
+        }
+    }
+}
+
+/// Draws the rectangle `r` of a borrowed picture placed as `g` on the framebuffer `fb` (rows of
+/// `fb_stride` pixels, `fb_height` of them), from `rows` (its rows from `r.y` on, `stride` a
+/// row): each pixel becomes a `scale_x` × `scale_y` block. False, drawing nothing, if `rows`
+/// is too short or the block would leave the framebuffer.
+pub fn present_rect(
+    fb: &mut [u32],
+    fb_stride: usize,
+    fb_height: usize,
+    rows: Rows<'_>,
+    stride: usize,
+    r: Rect,
+    g: &Geometry,
+) -> bool {
+    let (w, h) = (r.w as usize, r.h as usize);
+    if w == 0 || h == 0 {
+        return true;
+    }
+    let need = (h - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(r.x as usize))
+        .and_then(|n| n.checked_add(w));
+    if need.is_none_or(|n| n > rows.len()) {
+        return false;
+    }
+    let (sx, sy) = (u64::from(g.scale_x), u64::from(g.scale_y));
+    let left = u64::from(g.x) + u64::from(r.x) * sx;
+    let top = u64::from(g.y) + u64::from(r.y) * sy;
+    let right = left + r.w as u64 * sx;
+    let bottom = top + r.h as u64 * sy;
+    if right > fb_stride as u64
+        || bottom > fb_height as u64
+        || (fb_stride as u64).saturating_mul(fb_height as u64) > fb.len() as u64
+    {
+        return false;
+    }
+    // Every block now lies in `fb`, so the blits below cannot panic.
+    for j in 0..h {
+        let at = j * stride + r.x as usize;
+        let y = (top + j as u64 * sy) as u32;
+        match rows {
+            Rows::Direct(p) => scale_blit(
+                fb,
+                fb_stride,
+                &p[at..at + w],
+                r.w,
+                1,
+                g.scale_x,
+                g.scale_y,
+                left as u32,
+                y,
+            ),
+            Rows::Indexed(p, palette) => scale_blit_indexed(
+                fb,
+                fb_stride,
+                &p[at..at + w],
+                palette,
+                r.w,
+                1,
+                g.scale_x,
+                g.scale_y,
+                left as u32,
+                y,
+            ),
+        }
+    }
+    true
+}
+
+/// The palette of `SET_PALETTE`'s `rgb` (256 red, green, blue triples) in `format`.
+pub fn palette(format: Format, rgb: &[u8; PALETTE_BYTES]) -> [u32; 256] {
+    let mut out = [0u32; 256];
+    for (p, &[r, g, b]) in out.iter_mut().zip(rgb.as_chunks::<3>().0) {
+        *p = format.pixel(r, g, b);
+    }
+    out
+}
+
+/// The palette an 8-bit borrow starts with: a grey ramp (index `i` is `(i, i, i)`).
+pub fn default_palette(format: Format) -> [u32; 256] {
+    let mut out = [0u32; 256];
+    for (i, p) in out.iter_mut().enumerate() {
+        *p = format.pixel(i as u8, i as u8, i as u8);
+    }
+    out
 }
 
 /// What [`measure`] found.
@@ -124,6 +234,129 @@ pub fn measure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn geometry(width: u32, height: u32, scale: (u32, u32), at: (u32, u32)) -> Geometry {
+        Geometry {
+            width,
+            height,
+            scale_x: scale.0,
+            scale_y: scale.1,
+            x: at.0,
+            y: at.1,
+        }
+    }
+
+    /// A rectangle of a borrowed 4×3 buffer, read as its rows, lands scaled ×2 by ×3 at the
+    /// picture's place, and nothing else is drawn.
+    #[test]
+    fn present_rect_scales_into_place() {
+        let g = geometry(4, 3, (2, 3), (1, 2));
+        let (fw, fh) = (12usize, 12usize);
+        let buffer: Vec<u32> = (100..112).collect();
+        let r = Rect {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 2,
+        };
+        // Rows 1 and 2 of the buffer, as `dispd` reads them.
+        let rows = &buffer[4..12];
+        let mut fb = vec![0u32; fw * fh];
+        assert!(present_rect(&mut fb, fw, fh, Rows::Direct(rows), 4, r, &g));
+        for y in 0..fh {
+            for x in 0..fw {
+                // Picture pixel (px, py) covers fb x in 1 + 2px.., y in 2 + 3py...
+                let inside = (3..7).contains(&x) && (5..11).contains(&y);
+                let want = if inside {
+                    let (px, py) = ((x - 1) / 2, (y - 2) / 3);
+                    buffer[py * 4 + px]
+                } else {
+                    0
+                };
+                assert_eq!(fb[y * fw + x], want, "({x}, {y})");
+            }
+        }
+
+        // 8-bit: through the palette.
+        let indices: Vec<u8> = (0..12).collect();
+        let mut pal = [0u32; 256];
+        for (i, p) in pal.iter_mut().enumerate() {
+            *p = 0x1000 + i as u32;
+        }
+        let mut fb = vec![0u32; fw * fh];
+        assert!(present_rect(
+            &mut fb,
+            fw,
+            fh,
+            Rows::Indexed(&indices[4..12], &pal),
+            4,
+            r,
+            &g
+        ));
+        assert_eq!(fb[5 * fw + 3], 0x1000 + 5);
+        assert_eq!(fb[10 * fw + 6], 0x1000 + 10);
+    }
+
+    /// Rows too short for the rectangle, or a picture outside the framebuffer, draw nothing
+    /// (never a panic).
+    #[test]
+    fn present_rect_refuses_what_does_not_fit() {
+        let g = geometry(4, 3, (2, 3), (1, 2));
+        let r = Rect {
+            x: 1,
+            y: 1,
+            w: 2,
+            h: 2,
+        };
+        let buffer: Vec<u32> = (100..112).collect();
+        let mut fb = vec![0u32; 144];
+        assert!(!present_rect(
+            &mut fb,
+            12,
+            12,
+            Rows::Direct(&buffer[4..10]),
+            4,
+            r,
+            &g
+        ));
+        assert!(!present_rect(
+            &mut fb,
+            12,
+            10,
+            Rows::Direct(&buffer[4..12]),
+            4,
+            r,
+            &g
+        ));
+        assert!(!present_rect(
+            &mut fb,
+            6,
+            12,
+            Rows::Direct(&buffer[4..12]),
+            4,
+            r,
+            &g
+        ));
+        assert!(fb.iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn palettes() {
+        let format = Format {
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+        };
+        let grey = default_palette(format);
+        assert_eq!(grey[0], 0);
+        assert_eq!(grey[255], 0x00FF_FFFF);
+        assert_eq!(grey[0x12], 0x0012_1212);
+        let mut rgb = [0u8; PALETTE_BYTES];
+        rgb[3..6].copy_from_slice(&[1, 2, 3]);
+        let p = palette(format, &rgb);
+        assert_eq!(p[1], 0x0001_0203);
+        assert_eq!(p[0], 0);
+    }
 
     #[test]
     fn copy_rects_copies_only_them() {

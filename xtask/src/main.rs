@@ -755,6 +755,13 @@ fn services_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// Ctrl+Alt+F11 (`test_crash_key`) makes `dispd` fault with its framebuffer mapping live
 /// (ruling H7): the kernel takes the screen back, `init` restarts `dispd`, which claims the
 /// screen again, and console 1, attached again, is shown (spec §21; invariant B12).
+/// Then console 3 borrows the whole screen (plan 7c Task 7): after Ctrl+C there, `termtest`
+/// runs `borrowtest present`, whose 320×200 picture is ×6 on the 1920×1200 screen; switching
+/// away loses it and back regains it; Ctrl+Alt+Backspace takes it back (the session gets an
+/// interrupt) and console 3's own buffer is shown. `borrowtest crash` crashes mid-frame: its
+/// channels close and the console is shown again (spec §21; invariant D11). `borrowtest stuck`
+/// never presents: the user can still switch away and back and take the screen back (Review
+/// Focus 4).
 const CONSOLES_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "fb",
@@ -951,13 +958,120 @@ const CONSOLES_BOOT: &[qemu::Step] = &[
         tag: "dispd",
         text: "front 1 matches its buffer",
     },
+    // Borrowing the whole screen (plan 7c Task 7). Console 3, attached again, is shown (by the
+    // switch, or by its attach while in front); then Ctrl+C there is `termtest`'s go.
+    qemu::Step::Monitor("sendkey ctrl-alt-f3"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "termtest",
+        text: "borrowing on 3",
+    },
+    // `present`: 320×200 is ×6 at 1920×1200, edge to edge, the row hidden.
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 3: 320x200 x 6,6",
+    },
+    qemu::Step::Expect {
+        tag: "borrowtest",
+        text: "presenting",
+    },
+    // Away and back: `LOST`, then `REGAINED` (`Seen`: the borrower logs them when it reads
+    // them, before or after `dispd`'s lines).
+    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 1 matches its buffer",
+    },
+    qemu::Step::Seen {
+        tag: "borrowtest",
+        text: "lost",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f3"),
+    qemu::Step::Seen {
+        tag: "borrowtest",
+        text: "regained",
+    },
+    // Taken back: `dispd` shows console 3's own buffer, untouched by the borrow; the session
+    // gets an interrupt, on which `termtest` kills the job (usually before the borrower has
+    // read its channel's close, so its own `borrow ended` is not waited for).
+    qemu::Step::Monitor("sendkey ctrl-alt-backspace"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 3 ended (taken back)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "event interrupt on 3",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "job 1 on 3 ended",
+    },
+    // `crash`: killed mid-frame, its channels close, and the console comes back (D11).
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 3: 320x200 x 6,6",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 3 ended (channels closed)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Seen {
+        tag: "borrowtest",
+        text: "crashing mid-frame",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "job 2 on 3 ended",
+    },
+    // `stuck` (Review Focus 4): it never presents and reads nothing, yet the switch keys work
+    // and Ctrl+Alt+Backspace takes the screen back; the interrupt then kills its job.
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 3: 320x200 x 6,6",
+    },
+    qemu::Step::Expect {
+        tag: "borrowtest",
+        text: "stuck",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 1 matches its buffer",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f3"),
+    qemu::Step::Monitor("sendkey ctrl-alt-backspace"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 3 ended (taken back)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "job 3 on 3 ended",
+    },
 ];
 
 /// Lines that fail the consoles boot at once (besides [`SERVICES_FAIL_ON`]): a copy that does
-/// not show its screen, a check `markcheck`, `termtest` or `rawcrash` failed (an event while
-/// raw mode is in force among them), `dispd` ending other than by the crash key (a panic, or an
-/// exit), `termtest` crashing, and anything not started, given up on or crashed below
-/// `consoles`.
+/// not show its screen, a check `markcheck`, `termtest`, `rawcrash` or `borrowtest` failed (an
+/// event while raw mode is in force among them), a borrowed buffer `dispd` could not read,
+/// `dispd` ending other than by the crash key (a panic, or an exit), `termtest` crashing, and
+/// anything not started, given up on or crashed below `consoles`.
 const CONSOLES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("dispd", "does not match"),
     ("dispd", "panicked"),
@@ -968,6 +1082,8 @@ const CONSOLES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("markcheck", "FAILED"),
     ("termtest", "FAILED"),
     ("rawcrash", "FAILED"),
+    ("borrowtest", "FAILED"),
+    ("dispd", "cannot read its buffer"),
     ("init", "logscreen crashed"),
     ("consoles", " crashed ("),
     ("", "cannot start "),

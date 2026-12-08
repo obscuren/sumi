@@ -2302,3 +2302,219 @@ fn log_round_trips() {
     bad[HEADER_LEN + 8 + 4 + 34] ^= 0x7F;
     assert_eq!(ReadReply::decode(&bad), Err(BAD_MESSAGE));
 }
+
+/// Borrowing the whole screen (plan 7c Task 7, consoles spec §9): `BORROW` on a job connection
+/// and on a screen connection, `TAKE_BACK`, and the control channel's messages round-trip and
+/// get [`check`]'s truncations and 10 000 seeded inputs; the ordinals are the plan's (the
+/// control channel's as ruling H3 places them).
+#[test]
+fn borrow_round_trips() {
+    use crate::screen::{
+        self, Borrow, Borrowed, Lost, Present, Presented, Rect, Regained, SetPalette, TakeBack,
+    };
+    use crate::term::{self, Borrow as TermBorrow, Borrowed as TermBorrowed};
+    assert_eq!(
+        [
+            screen::PRESENT,
+            screen::PRESENTED,
+            screen::LOST,
+            screen::REGAINED,
+            screen::SET_PALETTE
+        ],
+        [0x830, 0x831, 0x832, 0x833, 0x834]
+    );
+    assert_eq!(
+        (
+            screen::FORMAT_32,
+            screen::FORMAT_8,
+            screen::ASPECT_SQUARE,
+            screen::ASPECT_4_3
+        ),
+        (32, 8, 0, 1)
+    );
+    assert_eq!((screen::PALETTE_BYTES, screen::BUFFERS), (768, 2));
+    let small = Borrow {
+        width: 320,
+        height: 200,
+        format: screen::FORMAT_32,
+        aspect: screen::ASPECT_SQUARE,
+    };
+    let native = Borrow {
+        width: 0,
+        height: 0,
+        format: screen::FORMAT_8,
+        aspect: screen::ASPECT_4_3,
+    };
+    check_message!(160, Borrow, small);
+    check_message!(161, Borrow, native);
+    let got = Borrowed {
+        width: 320,
+        height: 200,
+        stride: 320,
+        scale_x: 6,
+        scale_y: 6,
+    };
+    check_message!(162, Borrowed, got);
+    check_message!(163, TakeBack, TakeBack);
+    check_message!(164, TermBorrow, TermBorrow(small));
+    check_message!(165, TermBorrowed, TermBorrowed(got));
+    check_message!(
+        166,
+        Present,
+        Present {
+            buffer: 0,
+            rects: vec![]
+        }
+    );
+    let rects: Vec<Rect> = (0..screen::MAX_RECTS as u32)
+        .map(|i| Rect {
+            x: i,
+            y: i,
+            w: 320 - i,
+            h: 1,
+        })
+        .collect();
+    check_message!(167, Present, Present { buffer: 1, rects });
+    check_message!(168, Presented, Presented);
+    check_message!(169, Lost, Lost);
+    check_message!(170, Regained, Regained);
+    let rgb: [u8; screen::PALETTE_BYTES] = core::array::from_fn(|i| (i * 7) as u8);
+    check_message!(171, SetPalette, SetPalette { rgb });
+    assert_eq!(
+        (Borrow::HANDLES, Borrowed::HANDLES),
+        (1, 4),
+        "a quota; buffers A and B, the input and control channels"
+    );
+    // Each kind of message goes out with its own ordinal.
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    type Encoder<'a> = &'a dyn Fn(&mut [u8]) -> Result<usize, Status>;
+    let encoders: [(Encoder<'_>, u32); 8] = [
+        (&|b| small.encode(b), screen::BORROW),
+        (&|b| term::Borrow(small).encode(b), term::BORROW),
+        (&|b| TakeBack.encode(b), screen::TAKE_BACK),
+        (
+            &|b| {
+                Present {
+                    buffer: 0,
+                    rects: vec![],
+                }
+                .encode(b)
+            },
+            screen::PRESENT,
+        ),
+        (&|b| Presented.encode(b), screen::PRESENTED),
+        (&|b| Lost.encode(b), screen::LOST),
+        (&|b| Regained.encode(b), screen::REGAINED),
+        (&|b| SetPalette { rgb }.encode(b), screen::SET_PALETTE),
+    ];
+    for (encode, ordinal) in encoders {
+        let n = encode(&mut buf).unwrap();
+        assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(ordinal)));
+    }
+    // The body: two sizes and two bytes; the reply five sizes; the palette 768 bytes.
+    assert_eq!(small.encode(&mut buf), Ok(HEADER_LEN + 10));
+    assert_eq!(got.encode(&mut buf), Ok(HEADER_LEN + 20));
+    assert_eq!(SetPalette { rgb }.encode(&mut buf), Ok(HEADER_LEN + 768));
+}
+
+/// What borrowing refuses, both ways: a format other than 32 or 8, an aspect other than square
+/// or 4:3, one of the sizes 0 and not the other; a reply with an empty picture, a stride
+/// narrower than its width or a scale of 0; a buffer other than A (0) or B (1), more than 64
+/// rectangles.
+#[test]
+fn borrow_refuses_what_it_must() {
+    use crate::screen::{Borrow, Borrowed, Present, Rect};
+    use crate::term;
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let good = Borrow {
+        width: 320,
+        height: 200,
+        format: 32,
+        aspect: 0,
+    };
+    for bad in [
+        Borrow { format: 24, ..good },
+        Borrow { format: 0, ..good },
+        Borrow { aspect: 2, ..good },
+        Borrow { width: 0, ..good },
+        Borrow { height: 0, ..good },
+    ] {
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "{bad:?}");
+        assert_eq!(
+            term::Borrow(bad).encode(&mut buf),
+            Err(BAD_MESSAGE),
+            "{bad:?}"
+        );
+        for n in [
+            good.encode(&mut buf).unwrap(),
+            term::Borrow(good).encode(&mut buf).unwrap(),
+        ] {
+            buf[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&bad.width.to_le_bytes());
+            buf[HEADER_LEN + 4..HEADER_LEN + 8].copy_from_slice(&bad.height.to_le_bytes());
+            buf[HEADER_LEN + 8] = bad.format;
+            buf[HEADER_LEN + 9] = bad.aspect;
+            assert_eq!(Borrow::decode(&buf[..n]).ok(), None, "{bad:?}");
+            assert_eq!(term::Borrow::decode(&buf[..n]).ok(), None, "{bad:?}");
+        }
+    }
+    let got = Borrowed {
+        width: 320,
+        height: 200,
+        stride: 320,
+        scale_x: 6,
+        scale_y: 6,
+    };
+    for bad in [
+        Borrowed { width: 0, ..got },
+        Borrowed { height: 0, ..got },
+        Borrowed { stride: 319, ..got },
+        Borrowed { scale_x: 0, ..got },
+        Borrowed { scale_y: 0, ..got },
+    ] {
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "{bad:?}");
+        let n = got.encode(&mut buf).unwrap();
+        for (i, v) in [bad.width, bad.height, bad.stride, bad.scale_x, bad.scale_y]
+            .into_iter()
+            .enumerate()
+        {
+            buf[HEADER_LEN + 4 * i..HEADER_LEN + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(Borrowed::decode(&buf[..n]), Err(BAD_MESSAGE), "{bad:?}");
+    }
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+    };
+    assert_eq!(
+        Present {
+            buffer: 2,
+            rects: vec![]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        Present {
+            buffer: 0,
+            rects: vec![rect; 65]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let n = Present {
+        buffer: 0,
+        rects: vec![rect],
+    }
+    .encode(&mut buf)
+    .unwrap();
+    let mut bad = buf[..n].to_vec();
+    bad[HEADER_LEN] = 2;
+    assert_eq!(Present::decode(&bad), Err(BAD_MESSAGE), "buffer 2");
+    for count in [2u8, 65, 255] {
+        let mut bad = buf[..n].to_vec();
+        bad[HEADER_LEN + 1] = count;
+        assert_eq!(Present::decode(&bad), Err(BAD_MESSAGE), "{count} rects");
+    }
+}

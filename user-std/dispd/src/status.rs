@@ -243,6 +243,7 @@ mod tests {
         let mut s = State::new(Config {
             width: 1920,
             height: 1170,
+            full_height: 1200,
             log_frames: false,
             crash_key: false,
         });
@@ -316,6 +317,7 @@ mod tests {
         let fresh = State::new(Config {
             width: 1920,
             height: 1170,
+            full_height: 1200,
             log_frames: false,
             crash_key: false,
         });

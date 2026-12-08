@@ -9,16 +9,23 @@
 //! input goes where [`Jobs`](consoled::jobs::Jobs) says. Untrusted bytes from the session's
 //! holder and the jobs are decoded by `sumi-proto` and answered with a status, never a panic;
 //! handles they send are closed.
+//!
+//! `BORROW` (spec §9.2) is the one request that carries a handle (the job's quota, which pays
+//! for the buffers): from the job in front only, it goes on to `dispd` on the screen
+//! connection with a `txid` of `consoled`'s own, and the job's answer waits until `dispd`'s
+//! comes ([`Console::borrow_reply`]), which `consoled` hands on with its handles. The
+//! console's own buffer is never given to anyone, so the console comes back as it was.
 
 use std::collections::BTreeMap;
 
 use consoled::jobs::{Refused, Target, map_newlines};
 use sumi_proto::header::{Header, set_txid};
+use sumi_proto::screen;
 use sumi_proto::term::{
     self, AttachConsole, CurrentModes, Event, GetModes, GetSize, JobOpened, Modes, OpenInput,
     OpenJob, Resized, SetForeground, SetModes, Size,
 };
-use sumi_proto::{BAD_MESSAGE, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error};
+use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, STREAM_CAPACITY,
@@ -86,6 +93,19 @@ pub struct Session {
     /// Whether the wait for the login service was shown (once per wait).
     waiting_said: bool,
     jobs: BTreeMap<u32, JobIo>,
+    /// A `BORROW` sent on to `dispd`, waiting for its answer.
+    borrow: Option<PendingBorrow>,
+    /// The `txid` of the last `BORROW` sent on.
+    borrow_txid: u32,
+}
+
+/// A job's `BORROW`, sent on to `dispd`.
+#[derive(Clone, Copy, Debug)]
+struct PendingBorrow {
+    job: u32,
+    /// The job's `txid`, and the one `consoled` sent `dispd`.
+    job_txid: u32,
+    ours: u32,
 }
 
 fn job_key(job: u32, kind: u64) -> u64 {
@@ -447,9 +467,16 @@ impl Console {
             let mut info = MsgInfo::default();
             match channel_read(conn, &mut buf, &mut handles, &mut info) {
                 Ok(()) => {
-                    close(&handles[..(info.handles as usize).min(handles.len())]);
+                    let got = &handles[..(info.handles as usize).min(handles.len())];
                     let msg = &buf[..(info.bytes as usize).min(buf.len())];
-                    if let Some(reply) = self.job_request(job, msg) {
+                    let reply = if Header::decode(msg).is_ok_and(|h| h.ordinal == term::BORROW) {
+                        self.borrow(job, msg, got)
+                    } else {
+                        // No other request carries handles.
+                        close(got);
+                        self.job_request(job, msg)
+                    };
+                    if let Some(reply) = reply {
                         send(conn, reply);
                     }
                 }
@@ -506,10 +533,141 @@ impl Console {
                 Ok(_) => self.open_input(job, &header),
                 Err(s) => status_reply(&header, s),
             },
-            // Borrowing is plan 7c Task 7's.
-            term::BORROW => status_reply(&header, UNSUPPORTED),
             _ => status_reply(&header, UNSUPPORTED),
         })
+    }
+
+    /// `BORROW` from job `job` with `handles` (its quota): refused unless the job is in front
+    /// (`UNAVAILABLE`, spec §9.2) and no other `BORROW` waits for `dispd` (`BUSY`); else sent
+    /// on to `dispd`, and answered when `dispd` answers.
+    fn borrow(&mut self, job: u32, msg: &[u8], handles: &[Handle]) -> Option<Reply> {
+        let Ok(header) = Header::decode(msg) else {
+            close(handles);
+            return None;
+        };
+        if header.txid == 0 {
+            close(handles);
+            return None;
+        }
+        let status = match (term::Borrow::decode(msg), handles) {
+            (Ok(b), [quota]) => match self.send_borrow(job, header.txid, &b.0, *quota) {
+                Ok(()) => return None,
+                Err(status) => status,
+            },
+            (Ok(_), _) => {
+                close(handles);
+                BAD_MESSAGE
+            }
+            (Err(s), _) => {
+                close(handles);
+                s
+            }
+        };
+        Some(status_reply(&header, status))
+    }
+
+    /// Sends `BORROW` on to `dispd` with `quota` (which goes with it, or is closed).
+    fn send_borrow(
+        &mut self,
+        job: u32,
+        job_txid: u32,
+        req: &screen::Borrow,
+        quota: Handle,
+    ) -> Result<(), Status> {
+        let checked = self.jobs.borrow(job).map_err(refused).and_then(|()| {
+            // One `BORROW` at a time; a screen still borrowed is `dispd`'s to refuse (a
+            // borrower that closed its channels gave the screen back, and may borrow again).
+            if self.session.borrow.is_some() {
+                Err(BUSY)
+            } else {
+                self.display_conn().ok_or(UNAVAILABLE)
+            }
+        });
+        let display = match checked {
+            Ok(d) => d,
+            Err(status) => {
+                close(&[quota]);
+                return Err(status);
+            }
+        };
+        let ours = match self.session.borrow_txid.wrapping_add(1) {
+            0 => 1,
+            t => t,
+        };
+        let mut bytes = [0u8; 64];
+        let sent = req
+            .encode(&mut bytes)
+            .and_then(|len| set_txid(&mut bytes, ours).map(|()| len))
+            .and_then(|len| channel_write(display, &bytes[..len], &[quota]).map_err(from_error));
+        if let Err(status) = sent {
+            close(&[quota]);
+            return Err(status);
+        }
+        self.session.borrow_txid = ours;
+        self.session.borrow = Some(PendingBorrow {
+            job,
+            job_txid,
+            ours,
+        });
+        Ok(())
+    }
+
+    /// `dispd`'s answer `msg` (with `handles`) to a `BORROW` with `txid`: handed on to the job
+    /// that asked. If that job is gone, the handles close, and with them the borrow
+    /// (invariant D11).
+    pub fn borrow_reply(&mut self, txid: u32, msg: &[u8], handles: &[Handle]) {
+        let Some(p) = self.session.borrow.filter(|p| p.ours == txid) else {
+            close(handles);
+            return;
+        };
+        self.session.borrow = None;
+        let Some(conn) = self.session.jobs.get(&p.job).map(|io| io.conn) else {
+            close(handles);
+            return;
+        };
+        let header = Header {
+            txid: p.job_txid,
+            ..Header::new(term::BORROW)
+        };
+        let reply = match (screen::Borrowed::decode(msg), handles) {
+            (Ok(b), [_, _, _, _]) => {
+                let reply = body_reply(
+                    &header,
+                    |out| term::Borrowed(b).encode(out),
+                    handles.to_vec(),
+                );
+                self.jobs.borrowed(p.job);
+                reply
+            }
+            (Ok(_), _) => {
+                close(handles);
+                status_reply(&header, BAD_MESSAGE)
+            }
+            (Err(_), _) => {
+                close(handles);
+                let status = match status_of(msg) {
+                    OK => BAD_MESSAGE,
+                    s => s,
+                };
+                status_reply(&header, status)
+            }
+        };
+        send(conn, reply);
+    }
+
+    /// The screen connection is gone: a `BORROW` waiting for `dispd` is answered
+    /// `UNAVAILABLE`, and nothing is borrowed any more (`dispd`'s ends closed with it).
+    pub fn borrow_lost(&mut self) {
+        if let Some(p) = self.session.borrow.take()
+            && let Some(conn) = self.session.jobs.get(&p.job).map(|io| io.conn)
+        {
+            let header = Header {
+                txid: p.job_txid,
+                ..Header::new(term::BORROW)
+            };
+            send(conn, status_reply(&header, UNAVAILABLE));
+        }
+        let _ = self.jobs.taken_back();
     }
 
     /// `OpenInput`: a new key-input stream for job `job` (only in front), replacing any.
@@ -701,6 +859,9 @@ impl Console {
     fn hang_up(&mut self) {
         if let Some(conn) = self.session.conn.take() {
             close(&[conn]);
+        }
+        if self.jobs.borrower().is_some() {
+            self.end_borrow();
         }
         for io in self.session.jobs.values_mut() {
             io.close_all();

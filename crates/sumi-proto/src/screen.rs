@@ -12,7 +12,16 @@
 //!   is done, ruling H6), [`Back`] (it is not), [`Input`] (keys and mouse, only while in
 //!   front).
 //!
-//! [`BORROW`] and [`TAKE_BACK`] are the borrowing messages of plan 7c Task 7.
+//! **Borrowing the whole screen** (spec §9, plan 7c Task 7): a screen's program sends
+//! [`Borrow`] with one handle, a quota of its job's (so the buffers are paid by the job that
+//! borrows, never by `dispd`), and gets [`Borrowed`] with four handles: buffers A and B, the
+//! **input channel** (keys and mouse while the borrow is in front, as [`Input`] events) and
+//! the **control channel**. On the control channel, all events: from the borrower
+//! [`Present`] (show a buffer's rectangles) and [`SetPalette`] (8-bit pictures); from
+//! `dispd` [`Presented`] (after the copy, never while lost), [`Lost`] and [`Regained`]. The
+//! borrow ends when the borrower closes either channel (exit, crash, kill) or `dispd` closes
+//! its ends (Ctrl+Alt+Backspace, which also sends the screen [`TakeBack`]). A screen's program
+//! sends [`TakeBack`] to end a borrow made for it (the job that borrowed ended, spec §12.5).
 //!
 //! **On the marks connection** (`/admin/display/marks`, which only `logind`'s and `privd`'s
 //! views keep): [`SetMark`] and [`SetUser`] name a screen by its ticket, the 16 random bytes
@@ -38,10 +47,21 @@ pub const BACK: u32 = 0x804;
 pub const INPUT: u32 = 0x805;
 /// [`Unseen`] (an event from screen 12).
 pub const UNSEEN: u32 = 0x806;
-/// Borrowing the whole screen (plan 7c Task 7).
+/// [`Borrow`] and its reply [`Borrowed`] (plan 7c Task 7).
 pub const BORROW: u32 = 0x807;
-/// Ending a borrow (plan 7c Task 7).
+/// [`TakeBack`] (an event, both ways: see the module docs).
 pub const TAKE_BACK: u32 = 0x808;
+/// [`Present`] (control channel, an event from the borrower; ruling H3 places the control
+/// channel's messages inside the screen protocol's range).
+pub const PRESENT: u32 = 0x830;
+/// [`Presented`] (control channel, an event from `dispd`).
+pub const PRESENTED: u32 = 0x831;
+/// [`Lost`] (control channel, an event from `dispd`).
+pub const LOST: u32 = 0x832;
+/// [`Regained`] (control channel, an event from `dispd`).
+pub const REGAINED: u32 = 0x833;
+/// [`SetPalette`] (control channel, an event from the borrower).
+pub const SET_PALETTE: u32 = 0x834;
 /// [`SetMark`] (on the marks connection; answered by a bare status header).
 pub const SET_MARK: u32 = 0x820;
 /// [`SetUser`] (on the marks connection; answered by a bare status header).
@@ -55,6 +75,19 @@ pub const MAX_RECTS: usize = 64;
 pub const MAX_INPUTS: usize = 64;
 /// The longest user name [`SetUser`] carries, in bytes.
 pub const USER_MAX: usize = 32;
+
+/// A borrowed picture of 32-bit pixels in the framebuffer's format ([`Attached`]'s shifts).
+pub const FORMAT_32: u8 = 32;
+/// A borrowed picture of 8-bit indices into a 256-colour palette ([`SetPalette`]).
+pub const FORMAT_8: u8 = 8;
+/// Square pixels: the largest whole scale that fits (spec §9.4, A).
+pub const ASPECT_SQUARE: u8 = 0;
+/// Tall pixels, the picture filling a 4:3 frame (spec §9.4, B).
+pub const ASPECT_4_3: u8 = 1;
+/// The buffers a borrow gets: A (0) and B (1).
+pub const BUFFERS: u8 = 2;
+/// A palette: 256 colours of red, green and blue bytes.
+pub const PALETTE_BYTES: usize = 768;
 
 /// A screen's ticket: 16 random bytes, new each time a screen attaches (ruling H24).
 pub type Ticket = [u8; 16];
@@ -426,3 +459,227 @@ impl<'a> Body<'a> for SetUser<'a> {
 }
 
 codec!(SetUser<'a>);
+
+/// Asks to borrow the whole screen (spec §9.2): a picture of `width` × `height` (both 0: the
+/// screen's native size) in `format` ([`FORMAT_32`] or [`FORMAT_8`]), shown with `aspect`
+/// ([`ASPECT_SQUARE`] or [`ASPECT_4_3`]). It carries [`Borrow::HANDLES`] handle, a quota of
+/// the borrower's job that pays for the buffers. Answered by [`Borrowed`], or a bare status
+/// header: `BUSY` if the screen is borrowed already, `UNSUPPORTED` for a picture that fits the
+/// screen at no scale. On a job connection it is [`crate::term::Borrow`], the same body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Borrow {
+    pub width: u32,
+    pub height: u32,
+    pub format: u8,
+    pub aspect: u8,
+}
+
+impl Borrow {
+    /// The handles the request carries: the quota.
+    pub const HANDLES: usize = 1;
+
+    /// [`BAD_MESSAGE`] for a format other than 32 or 8, an aspect other than 0 or 1, or one
+    /// size 0 and the other not.
+    fn check(&self) -> Result<(), Status> {
+        let format = matches!(self.format, FORMAT_32 | FORMAT_8);
+        let aspect = matches!(self.aspect, ASPECT_SQUARE | ASPECT_4_3);
+        if !format || !aspect || (self.width == 0) != (self.height == 0) {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn put(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.check()?;
+        w.u32(self.width)?;
+        w.u32(self.height)?;
+        w.u8(self.format)?;
+        w.u8(self.aspect)
+    }
+
+    pub(crate) fn get(r: &mut Reader<'_>) -> Result<Borrow, Status> {
+        let b = Borrow {
+            width: r.u32()?,
+            height: r.u32()?,
+            format: r.u8()?,
+            aspect: r.u8()?,
+        };
+        b.check()?;
+        Ok(b)
+    }
+}
+
+impl<'a> Body<'a> for Borrow {
+    const ORDINAL: u32 = BORROW;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.put(w)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Borrow::get(r)
+    }
+}
+
+codec!(Borrow);
+
+/// The reply to [`Borrow`], carrying [`Borrowed::HANDLES`] handles in this order: buffers A
+/// and B (`READ | WRITE | MAP`; `stride · height` pixels of the format asked for, rows of
+/// `stride`), the input channel and the control channel. The picture is shown scaled by
+/// `scale_x` across and `scale_y` down, centred, with bars around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Borrowed {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub scale_x: u32,
+    pub scale_y: u32,
+}
+
+impl Borrowed {
+    pub const HANDLES: usize = 4;
+
+    /// [`BAD_MESSAGE`] for an empty picture, a stride narrower than the width, or a scale of 0.
+    fn check(&self) -> Result<(), Status> {
+        if self.width == 0
+            || self.height == 0
+            || self.stride < self.width
+            || self.scale_x == 0
+            || self.scale_y == 0
+        {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn put(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.check()?;
+        w.u32(self.width)?;
+        w.u32(self.height)?;
+        w.u32(self.stride)?;
+        w.u32(self.scale_x)?;
+        w.u32(self.scale_y)
+    }
+
+    pub(crate) fn get(r: &mut Reader<'_>) -> Result<Borrowed, Status> {
+        let b = Borrowed {
+            width: r.u32()?,
+            height: r.u32()?,
+            stride: r.u32()?,
+            scale_x: r.u32()?,
+            scale_y: r.u32()?,
+        };
+        b.check()?;
+        Ok(b)
+    }
+}
+
+impl<'a> Body<'a> for Borrowed {
+    const ORDINAL: u32 = BORROW;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.put(w)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Borrowed::get(r)
+    }
+}
+
+codec!(Borrowed);
+
+empty_message!(
+    /// From `dispd` to a screen: the user took the screen back from its borrower
+    /// (Ctrl+Alt+Backspace; the console sends its session an interrupt, spec §9.5). From a
+    /// screen to `dispd`: end the borrow made for this screen, if there is one.
+    TakeBack = TAKE_BACK
+);
+
+/// Shows buffer `buffer` (0: A, 1: B): its rectangles `rects` (at most [`MAX_RECTS`]; none:
+/// the whole picture), copied scaled once `dispd` gets to it, then [`Presented`]. While the
+/// borrow is lost nothing is copied and `Presented` waits for [`Regained`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Present {
+    pub buffer: u8,
+    pub rects: Vec<Rect>,
+}
+
+impl<'a> Body<'a> for Present {
+    const ORDINAL: u32 = PRESENT;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if self.buffer >= BUFFERS || self.rects.len() > MAX_RECTS {
+            return Err(BAD_MESSAGE);
+        }
+        w.u8(self.buffer)?;
+        // At most 64: fits.
+        w.u8(self.rects.len() as u8)?;
+        for r in &self.rects {
+            w.u32(r.x)?;
+            w.u32(r.y)?;
+            w.u32(r.w)?;
+            w.u32(r.h)?;
+        }
+        Ok(())
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let buffer = r.u8()?;
+        let count = usize::from(r.u8()?);
+        if buffer >= BUFFERS || count > MAX_RECTS {
+            return Err(BAD_MESSAGE);
+        }
+        let mut rects = Vec::new();
+        // At most 64 steps, each consuming 16 bytes or failing.
+        for _ in 0..count {
+            rects.push(Rect {
+                x: r.u32()?,
+                y: r.u32()?,
+                w: r.u32()?,
+                h: r.u32()?,
+            });
+        }
+        Ok(Present { buffer, rects })
+    }
+}
+
+codec!(Present);
+
+empty_message!(
+    /// The last [`Present`] is on the screen: the borrower may draw into that buffer again.
+    Presented = PRESENTED
+);
+
+empty_message!(
+    /// The borrowed screen is no longer shown (the user switched away): nothing is copied and
+    /// no [`Presented`] comes until [`Regained`].
+    Lost = LOST
+);
+
+empty_message!(
+    /// The borrowed screen is shown again, with the buffer presented last.
+    Regained = REGAINED
+);
+
+/// The palette of an 8-bit borrow: 256 colours, each red, green, blue. It applies from the next
+/// [`Present`] on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetPalette {
+    pub rgb: [u8; PALETTE_BYTES],
+}
+
+impl<'a> Body<'a> for SetPalette {
+    const ORDINAL: u32 = SET_PALETTE;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.bytes(&self.rgb)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let rgb =
+            <[u8; PALETTE_BYTES]>::try_from(r.take(PALETTE_BYTES)?).map_err(|_| BAD_MESSAGE)?;
+        Ok(SetPalette { rgb })
+    }
+}
+
+codec!(SetPalette);

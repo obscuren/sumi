@@ -25,6 +25,13 @@
 //! order: events to screens, copies of the front screen's damage, the row. A device whose
 //! driver closed it (it restarted) is opened again after 1 s, then every 1 s.
 //!
+//! A screen's program may borrow the whole screen (`BORROW` with a quota of its own job; spec
+//! §9, plan 7c Task 7): `dispd` makes two buffers charged through that quota and a control and
+//! an input channel, which it watches with the rest; a `PRESENT` is copied out of its buffer
+//! with `vmo_read` (never through a mapping the program writes) and scaled into place. When
+//! either channel closes, or on Ctrl+Alt+Backspace, the borrow ends and the console is shown
+//! again (invariant D11).
+//!
 //! The work runs on a thread with a 1 MiB stack ([`STACK`]): rasterising glyphs needs more than
 //! the main thread's 64 KiB (ruling H25). It is the only thread that does anything.
 //!

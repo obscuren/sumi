@@ -12,7 +12,8 @@ use sumi_config::console;
 use sumi_glyphs::GlyphCache;
 use sumi_proto::header::Header;
 use sumi_proto::screen::{
-    Attach, Attached, BACK, Damage, FRONT, INPUT, Input, Rect, SHOWN, Ticket,
+    Attach, Attached, BACK, BORROW, Damage, FRONT, INPUT, Input, Rect, SHOWN, TAKE_BACK, TakeBack,
+    Ticket,
 };
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
@@ -259,6 +260,7 @@ impl Console {
                 Out::Input { job, target, bytes } => self.session_input(job, target, &bytes),
                 Out::CloseStdin { job } => self.close_stdin(job),
                 Out::Event(e) => self.session_event(e),
+                Out::EndBorrow => self.end_borrow(),
                 Out::Restore { job } => {
                     self.term.reset();
                     if self.log_frames {
@@ -266,6 +268,21 @@ impl Console {
                     }
                 }
             }
+        }
+    }
+
+    /// The screen connection, if attached.
+    pub fn display_conn(&self) -> Option<Handle> {
+        self.display
+    }
+
+    /// The job that borrowed the screen is gone: `TAKE_BACK` tells `dispd` (if it cannot be
+    /// sent, the borrower's own channels closing end the borrow just the same, D11).
+    pub fn end_borrow(&mut self) {
+        let Some(conn) = self.display else { return };
+        let mut buf = [0u8; 32];
+        if let Ok(len) = TakeBack.encode(&mut buf) {
+            let _ = channel_write(conn, &buf[..len], &[]);
         }
     }
 
@@ -281,6 +298,7 @@ impl Console {
     /// The screen connection closed (`dispd` ended): the pixel object goes at once (it is
     /// charged to `dispd`'s job while held), and attaching again starts.
     fn lose_screen(&mut self) {
+        self.borrow_lost();
         self.pixels = None;
         if let Some(conn) = self.display.take() {
             close(&[conn]);
@@ -350,10 +368,20 @@ impl Console {
             let mut info = MsgInfo::default();
             match channel_read(conn, &mut self.buf, &mut handles, &mut info) {
                 Ok(()) => {
-                    close(&handles[..(info.handles as usize).min(handles.len())]);
+                    let got = handles[..(info.handles as usize).min(handles.len())].to_vec();
                     let len = (info.bytes as usize).min(self.buf.len());
                     let msg = self.buf[..len].to_vec();
-                    self.screen_event(&msg);
+                    match Header::decode(&msg) {
+                        // The answer to a `BORROW` sent on (the only request `consoled` makes
+                        // on its screen connection once attached).
+                        Ok(h) if h.txid != 0 && h.ordinal == BORROW => {
+                            self.borrow_reply(h.txid, &msg, &got);
+                        }
+                        _ => {
+                            close(&got);
+                            self.screen_event(&msg);
+                        }
+                    }
                 }
                 Err(Error::ShouldWait) => {
                     self.watch_screen();
@@ -390,6 +418,14 @@ impl Console {
                         self.key(e);
                     }
                 }
+            }
+            // Ctrl+Alt+Backspace took the borrowed screen back: the session is interrupted.
+            TAKE_BACK => {
+                let outs = self.jobs.taken_back();
+                if self.log_frames && !outs.is_empty() {
+                    self.say(format_args!("screen taken back"));
+                }
+                self.apply(outs);
             }
             // Anything else from `dispd` (a later protocol's events) changes nothing here.
             _ => {}

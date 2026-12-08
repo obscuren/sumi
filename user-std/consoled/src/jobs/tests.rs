@@ -292,3 +292,48 @@ fn random_sequences_hold_the_rules() {
         assert!(jobs.ids().len() <= MAX_JOBS);
     }
 }
+
+/// Spec §9.2: only the job in front may borrow the screen; the borrow is its until it ends
+/// (the borrow ends with it, §12.5) or the screen is taken back (its session gets an
+/// interrupt, §9.5).
+#[test]
+fn borrow_refused_from_background() {
+    let mut jobs = Jobs::new();
+    let a = jobs.open().unwrap();
+    let b = jobs.open().unwrap();
+    assert_eq!(jobs.borrow(a), Err(Refused::NotInFront));
+    jobs.set_front(a).unwrap();
+    assert_eq!(jobs.borrow(b), Err(Refused::NotInFront));
+    assert_eq!(jobs.borrow(99), Err(Refused::NoSuchJob));
+    assert_eq!(jobs.borrow(a), Ok(()));
+    assert_eq!(jobs.borrower(), None, "not until dispd says so");
+    jobs.borrowed(a);
+    assert_eq!(jobs.borrower(), Some(a));
+
+    // Taken back: the session is interrupted, and nothing is borrowed.
+    assert_eq!(jobs.taken_back(), [Out::Event(SessionEvent::Interrupt)]);
+    assert_eq!(jobs.borrower(), None);
+    // Nothing was borrowed: a second take-back is nothing.
+    assert_eq!(jobs.taken_back(), []);
+
+    // A borrower that ends gives the screen back before the terminal is restored.
+    jobs.borrowed(a);
+    assert_eq!(jobs.ended(b), []);
+    assert_eq!(jobs.borrower(), Some(a));
+    assert_eq!(jobs.ended(a), [Out::EndBorrow, Out::Restore { job: a }]);
+    assert_eq!(jobs.borrower(), None);
+
+    // A job that is gone by the time dispd answers never borrows.
+    let c = jobs.open().unwrap();
+    jobs.set_front(c).unwrap();
+    jobs.ended(c);
+    jobs.borrowed(c);
+    assert_eq!(jobs.borrower(), None);
+
+    // Hanging up ends a borrow too.
+    let d = jobs.open().unwrap();
+    jobs.set_front(d).unwrap();
+    jobs.borrowed(d);
+    assert_eq!(jobs.hang_up(), [d]);
+    assert_eq!(jobs.borrower(), None);
+}

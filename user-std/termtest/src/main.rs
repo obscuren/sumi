@@ -23,7 +23,20 @@
 //!    it, and it logs `flood of 20000 lines shown`. A console that ran out of memory would
 //!    have crashed instead (a fail-on line of the boot).
 //!
-//! Throughout it logs each `Event` on the session as `event interrupt|suspend|quit on 2`, or
+//! On console 3's first session, on a thread of its own (plan 7c Task 7), borrowing the whole
+//! screen:
+//!
+//! 5. It waits for an interrupt on the session (the boot's Ctrl+C on console 3 in front, with
+//!    no job in front) and logs `borrowing on 3`.
+//! 6. Then three jobs, each `OpenJob`, `SetForeground` and `/boot/bin/borrowtest` started in a
+//!    child job as `rawcrash` is, with the argument `present`, `crash` and then `stuck`. It
+//!    keeps a duplicate of the child job (`MANAGE`): an interrupt on the session while one
+//!    runs (the screen was taken back) kills it. When each has ended it logs
+//!    `job N on 3 ended (<status>)`, and waits [`BORROW_GAP_NS`] before the next, so that the
+//!    boot sees console 3 shown again (`dispd`'s check of its buffer) before the next borrow
+//!    covers it.
+//!
+//! Throughout it logs each `Event` on a session as `event interrupt|suspend|quit on N`, or
 //! `FAILED: …` while `rawcrash` is in front (raw mode sends no events). Any other failure is
 //! logged as `FAILED: …` too (a fail-on line of the consoles boot).
 //!
@@ -49,7 +62,8 @@ use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, WAIT_FOREVER, bootstrap,
     call, channel_read, channel_write, deadline_after, debug_format, handle_close,
-    handle_duplicate, job_create, ns, port_create, rights, stream_read, stream_write, wait_one,
+    handle_duplicate, job_create, job_kill, ns, port_create, rights, stream_read, stream_write,
+    wait_one,
 };
 
 const MS: u64 = 1_000_000;
@@ -61,6 +75,10 @@ const POLL_NS: u64 = 20 * MS;
 const MARKS: &str = "/admin/display/marks";
 const LOG: &str = "/svc/log";
 const RAWCRASH: &str = "/boot/bin/rawcrash";
+const BORROWTEST: &str = "/boot/bin/borrowtest";
+/// The wait between one borrower's end and the next one's start (the console's redraw and
+/// `dispd`'s check of it take tens of milliseconds).
+const BORROW_GAP_NS: u64 = SECOND;
 /// The longest line read from job 2's stdin.
 const LINE_MAX: usize = 4097;
 /// The lines of the flood: twice the most history a console keeps (10 000 lines).
@@ -91,7 +109,9 @@ struct Login {
     /// Console 2's scenario needs these; taken by its thread.
     view: Handle,
     job: Option<Handle>,
-    /// The session connections kept (every console's but console 2's first).
+    /// Console 3's job (a duplicate of `job`); taken by its thread.
+    job3: Option<Handle>,
+    /// The session connections kept (every console's but console 2's and 3's first).
     held: Vec<Handle>,
 }
 
@@ -138,6 +158,17 @@ impl Handler for Login {
                     .name("console2".into())
                     .stack_size(256 * 1024)
                     .spawn(move || console2(log, view, job, session, ticket));
+                if let Err(e) = started {
+                    let _ = debug_format(self.log, format_args!("FAILED: thread: {e}"));
+                }
+            }
+            (3, job) if self.job3.is_some() => {
+                self.job = job;
+                let (log, job3) = (self.log, self.job3.take().unwrap_or(Handle(0)));
+                let started = std::thread::Builder::new()
+                    .name("console3".into())
+                    .stack_size(256 * 1024)
+                    .spawn(move || console3(log, job3, session));
                 if let Err(e) = started {
                     let _ = debug_format(self.log, format_args!("FAILED: thread: {e}"));
                 }
@@ -277,13 +308,19 @@ fn log_service(log: Handle, view: Handle) -> Result<(), String> {
     checked
 }
 
-/// Console 2's session, as its holder.
+/// A console's session, as its holder.
 struct Session {
     log: Handle,
+    /// The console.
+    n: u8,
     conn: Handle,
     txid: u32,
     /// Whether `rawcrash` is in front (an event now is a failure).
     raw_front: bool,
+    /// Whether the next interrupt is the boot's go for the borrows (console 3).
+    trigger: bool,
+    /// The child job of the program in front, killed by an interrupt (console 3).
+    kill: Option<Handle>,
     buf: Vec<u8>,
 }
 
@@ -301,18 +338,35 @@ impl Session {
             // `Resized` changes nothing here.
             return;
         }
-        let name = match Event::decode(msg).map(|e| e.kind) {
+        let kind = Event::decode(msg).map(|e| e.kind);
+        let name = match kind {
             Ok(term::EVENT_INTERRUPT) => "interrupt",
             Ok(term::EVENT_SUSPEND) => "suspend",
             Ok(term::EVENT_QUIT) => "quit",
             _ => "of an unknown kind",
         };
+        let n = self.n;
+        let interrupt = kind == Ok(term::EVENT_INTERRUPT);
+        if self.trigger && interrupt {
+            self.trigger = false;
+            self.say(format_args!("borrowing on {n}"));
+            return;
+        }
         if self.raw_front {
             self.say(format_args!(
-                "FAILED: event {name} on 2 while rawcrash is in front"
+                "FAILED: event {name} on {n} while rawcrash is in front"
             ));
         } else {
-            self.say(format_args!("event {name} on 2"));
+            self.say(format_args!("event {name} on {n}"));
+        }
+        // The program may have ended by itself already (its borrow ended): a kill that finds
+        // nothing to do is not a failure; one that is needed and fails shows as a job that
+        // never ends.
+        if interrupt
+            && let Some(job) = self.kill
+            && let Err(e) = job_kill(job)
+        {
+            self.say(format_args!("kill of the job in front: {e:?}"));
         }
     }
 
@@ -458,6 +512,73 @@ impl Session {
         Ok(())
     }
 
+    /// Step 6: `borrowtest <mode>` as a job in front, until it ends.
+    fn borrowtest(&mut self, job: Handle, mode: &str) -> Result<(), String> {
+        let (n, [stdin, stdout, stderr, tty]) = self.open_job()?;
+        if let Err(why) = self.set_foreground(n) {
+            close(&[stdin, stdout, stderr, tty]);
+            return Err(why);
+        }
+        let made = job_create(job, &JobLimits::UNLIMITED, 0).and_then(|child_job| {
+            let dups = handle_duplicate(
+                self.log,
+                rights::WRITE | rights::DUPLICATE | rights::TRANSFER,
+            )
+            .and_then(|log| {
+                handle_duplicate(child_job, rights::MANAGE)
+                    .inspect_err(|_| close(&[log]))
+                    .map(|kill| (log, kill))
+            });
+            dups.inspect_err(|_| close(&[child_job]))
+                .map(|(log, kill)| (child_job, log, kill))
+        });
+        let (child_job, log, kill) = match made {
+            Ok(m) => m,
+            Err(e) => {
+                close(&[stdin, stdout, stderr, tty]);
+                return Err(format!("child job: {e:?}"));
+            }
+        };
+        // A failed spawn consumes the handles (`std` 7b follow-up); it is not tried again.
+        let spawned = Command::new(BORROWTEST)
+            .arg(mode)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .handle("fd:0", owned(stdin))
+            .handle("fd:1", owned(stdout))
+            .handle("fd:2", owned(stderr))
+            .handle("tty", owned(tty))
+            .handle("debug_log", owned(log))
+            .job(owned(child_job))
+            .spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => {
+                close(&[kill]);
+                return Err(format!("spawn {BORROWTEST} {mode}: {e}"));
+            }
+        };
+        self.kill = Some(kill);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {
+                    if let Err(why) = self.pump(deadline_after(POLL_NS)) {
+                        break Err(why);
+                    }
+                }
+                Err(e) => break Err(format!("{BORROWTEST}: {e}")),
+            }
+        };
+        self.kill = None;
+        close(&[kill]);
+        let status = status?;
+        let c = self.n;
+        self.say(format_args!("job {n} on {c} ended ({status})"));
+        Ok(())
+    }
+
     /// `GetSize` on the session.
     fn size(&mut self) -> Result<Size, String> {
         let mut bytes = vec![0u8; 64];
@@ -576,9 +697,12 @@ fn console2(log: Handle, view: Handle, job: Handle, conn: Handle, ticket: Ticket
     }
     let mut s = Session {
         log,
+        n: 2,
         conn,
         txid: 0,
         raw_front: false,
+        trigger: false,
+        kill: None,
         buf: vec![0u8; 512],
     };
     // Job 2's handles stay open: it stays in front, and the keys after its line are events.
@@ -590,6 +714,33 @@ fn console2(log: Handle, view: Handle, job: Handle, conn: Handle, ticket: Ticket
     match kept {
         Ok(kept) => close(&kept),
         Err(why) => s.say(format_args!("FAILED: {why}")),
+    }
+}
+
+/// Console 3's scenario (see the module docs): after the boot's Ctrl+C, the borrows.
+fn console3(log: Handle, job: Handle, conn: Handle) {
+    let mut s = Session {
+        log,
+        n: 3,
+        conn,
+        txid: 0,
+        raw_front: false,
+        trigger: true,
+        kill: None,
+        buf: vec![0u8; 512],
+    };
+    let done = (|| {
+        while s.trigger {
+            s.pump(deadline_after(POLL_NS))?;
+        }
+        for mode in ["present", "crash", "stuck"] {
+            s.borrowtest(job, mode)?;
+            s.pump(deadline_after(BORROW_GAP_NS))?;
+        }
+        s.pump(WAIT_FOREVER)
+    })();
+    if let Err(why) = done {
+        s.say(format_args!("FAILED: {why}"));
     }
 }
 
@@ -612,10 +763,19 @@ fn main() -> ExitCode {
         let _ = debug_format(log, format_args!("cannot serve /admin/login"));
         return ExitCode::from(2);
     };
+    // Console 3's jobs go below this job too.
+    let job3 = match handle_duplicate(job, rights::SPAWN | rights::MANAGE | rights::DUPLICATE) {
+        Ok(j) => Some(j),
+        Err(e) => {
+            let _ = debug_format(log, format_args!("FAILED: duplicate the job: {e:?}"));
+            None
+        }
+    };
     let mut login = Login {
         log,
         view,
         job: Some(job),
+        job3,
         held: Vec::new(),
     };
     let e = server.run(&mut login);

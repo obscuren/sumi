@@ -17,7 +17,11 @@
 //!    to the job in front (invariant D9), every job's output is shown, and when the job in
 //!    front ends, however it ends, the terminal is restored (D10). The session closing is the
 //!    hang-up (spec §12.6): every job's connection and streams close, the screen is cleared and
-//!    a new session goes to `/admin/login`.
+//!    a new session goes to `/admin/login`. The job in front may borrow the whole screen
+//!    (`BORROW`, spec §9; plan 7c Task 7): `consoled` passes it on to `dispd` with the job's
+//!    quota and hands the answer's buffers and channels to the job; its own buffer is never
+//!    given away. When the job ends its borrow ends (`TAKE_BACK` to `dispd`), and when the user
+//!    takes the screen back (Ctrl+Alt+Backspace) the session gets an interrupt (spec §9.5).
 //! 5. When its screen connection closes (`dispd` ended), it lets the pixel object go at once,
 //!    attaches again every 100 ms until `dispd` is back, and draws its whole screen (ruling
 //!    H6).
@@ -26,7 +30,8 @@
 //! its locks stay on the thread that made them, and parsing and rasterising need more than
 //! the main thread's 64 KiB (ruling H25).
 //!
-//! With `test_log_frames = yes` (test images) it also logs `terminal restored (job N ended)`.
+//! With `test_log_frames = yes` (test images) it also logs `terminal restored (job N ended)`
+//! and `screen taken back`.
 //!
 //! With the argument `log` it is the **log screen** instead (screen 12; ruling H11, plan 7c
 //! Task 6; [`program`]'s `logmode`): no jobs and no session. It makes the one reader of the

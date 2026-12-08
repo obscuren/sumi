@@ -15,6 +15,12 @@
 //! in front ends, however it ends, the terminal is restored ([`Out::Restore`]: invariant
 //! D10) and nothing is in front.
 //!
+//! Borrowing the whole screen (spec §9.2, §9.5, §12.5): only the job in front may ask
+//! ([`Jobs::borrow`]); once `dispd` has given it ([`Jobs::borrowed`]) the job holds it until it
+//! ends ([`Out::EndBorrow`], before the terminal is restored), the session hangs up, or the
+//! user takes it back with Ctrl+Alt+Backspace ([`Jobs::taken_back`]: the session gets an
+//! interrupt).
+//!
 //! No system calls: the program carries out the [`Out`]s.
 
 use std::collections::BTreeMap;
@@ -56,6 +62,8 @@ pub enum Out {
     /// The job in front ended: restore the terminal (`Terminal::reset`; the modes in force
     /// are cooked again).
     Restore { job: u32 },
+    /// The job that borrowed the screen ended: tell `dispd` (`TAKE_BACK`) the borrow is over.
+    EndBorrow,
 }
 
 /// Why a request is refused.
@@ -85,6 +93,8 @@ pub struct Jobs {
     front: Option<u32>,
     discipline: Discipline,
     typeahead: Vec<u8>,
+    /// The job that borrowed the screen.
+    borrower: Option<u32>,
 }
 
 /// `bytes` with each LF shown as CR LF (a job's output with `map_newline`).
@@ -273,15 +283,47 @@ impl Jobs {
         self.deliver(bytes.to_vec()).into_iter().collect()
     }
 
-    /// `job` ended (its job connection's last handle closed). If it was in front, the
-    /// terminal is restored and nothing is in front.
+    /// Whether `job` may borrow the screen: only while it is in front (spec §9.2).
+    pub fn borrow(&mut self, job: u32) -> Result<(), Refused> {
+        self.in_front(job).map(|_| ())
+    }
+
+    /// `dispd` gave `job` the screen (if it is still there).
+    pub fn borrowed(&mut self, job: u32) {
+        if self.jobs.contains_key(&job) {
+            self.borrower = Some(job);
+        }
+    }
+
+    /// The job holding the borrowed screen.
+    pub fn borrower(&self) -> Option<u32> {
+        self.borrower
+    }
+
+    /// The user took the borrowed screen back (Ctrl+Alt+Backspace): the session gets an
+    /// interrupt (spec §9.5), if anything was borrowed.
+    pub fn taken_back(&mut self) -> Vec<Out> {
+        match self.borrower.take() {
+            Some(_) => vec![Out::Event(SessionEvent::Interrupt)],
+            None => Vec::new(),
+        }
+    }
+
+    /// `job` ended (its job connection's last handle closed). Its borrow ends; if it was in
+    /// front, the terminal is restored and nothing is in front.
     pub fn ended(&mut self, job: u32) -> Vec<Out> {
+        let mut outs = Vec::new();
+        if self.borrower == Some(job) {
+            self.borrower = None;
+            outs.push(Out::EndBorrow);
+        }
         if self.jobs.remove(&job).is_none() || self.front != Some(job) {
-            return Vec::new();
+            return outs;
         }
         self.front = None;
         self.discipline.clear();
-        vec![Out::Restore { job }]
+        outs.push(Out::Restore { job });
+        outs
     }
 
     /// The session ended (spec §12.6): every job goes; returns them.
@@ -289,6 +331,7 @@ impl Jobs {
         let ids = self.ids();
         self.jobs.clear();
         self.front = None;
+        self.borrower = None;
         self.discipline.clear();
         self.typeahead.clear();
         ids

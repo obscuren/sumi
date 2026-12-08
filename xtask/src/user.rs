@@ -569,6 +569,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/rawcrash", In::Consoles)),
     },
+    // The consoles boot's borrower of the whole screen (plan 7c Task 7).
+    Program {
+        package: "borrowtest",
+        bin: "borrowtest",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/borrowtest", In::Consoles)),
+    },
     // The log screen's test input (plan 7c Task 6): a warning, and a flood of info lines.
     Program {
         package: "testprogs",
