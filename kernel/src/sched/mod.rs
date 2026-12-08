@@ -1573,9 +1573,10 @@ fn relevel(t: &Thread, s: &mut SchedState, priority: u8, here: &PerCpu) {
 
 /// Raises the calling thread to [`KERNEL_PRIORITY`] until the returned [`Ceiling`] is
 /// dropped (controller ruling S21): a priority ceiling for one lock, another process's
-/// address-space lock (`Process::with_space`), not general priority inheritance. A kill's
-/// batches (`Process::begin_ending`) hold one too, between the holds of a process's list of
-/// threads: its unmarked victims, at user levels, must not keep it from its last batch.
+/// address-space lock (`Process::with_space`), not general priority inheritance. A kill
+/// (`Process::begin_ending`) holds one too, from before the hold that begins a process's
+/// ending to after its last batch: its unmarked victims, at user levels, must not keep it from
+/// its last batch.
 ///
 /// Why: the reaper (at [`KERNEL_PRIORITY`]) takes a process's address-space lock when the
 /// process ends (`Process::release`). A user thread of another process that held it at a low
@@ -1588,6 +1589,9 @@ fn relevel(t: &Thread, s: &mut SchedState, priority: u8, here: &PerCpu) {
 /// hold it unraised, queued behind higher levels. Drop the [`Ceiling`] *after* the lock is
 /// released, with no spinning lock held: going back takes this thread's own lock and a run
 /// queue's (see "Locks").
+///
+/// A thread that ends its whole process (`exit`, a fault: [`end`]) takes one it never drops,
+/// so it stays at [`KERNEL_PRIORITY`] until it has ended.
 ///
 /// A kill meanwhile raises it too, for good ([`kill`]): it stays at [`KERNEL_PRIORITY`] when
 /// the ceiling is dropped. A [`set_priority`] meanwhile is recorded and applies when it is
@@ -1906,6 +1910,11 @@ fn end(status: ExitStatus, whole: bool) -> ! {
     let me = me();
     assert!(!me.idle, "the idle thread cannot exit");
     if whole && let Some(process) = &me.process {
+        // Raised for good first, as a killed thread is: a ceiling it never drops, so it runs
+        // at the kernel level until it has ended, its siblings' kill included, and no user
+        // thread of any level keeps it from either. A `set_priority` meanwhile only records a
+        // level it never goes back to, and `begin_ending`'s own ceiling does nothing.
+        core::mem::forget(raise_ceiling());
         // Its process begins to end, and its other threads are killed, a batch per hold of
         // the list's lock with interrupts on between (invariant L7). Safe from a fault's trap
         // too: this thread holds nothing and runs on its own kernel stack (a fault in ring 3

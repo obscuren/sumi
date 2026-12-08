@@ -2864,11 +2864,11 @@ pub(crate) mod tests {
     ktest!(kill_outruns_higher_levels, {
         // Invariant S11: a kill reaches its end whatever levels its victims run at. A ring-3
         // killer at level 1 kills (`job_kill`) a process of 16 × cores + 16 threads at level 16,
-        // parked until a deadline and then spinning. A ktest pause holds the kill asleep after
-        // its first batch until the victims spin on every core: a kill that went on at its
-        // caller's level would never run again (the unmarked victims outrank it), and every
-        // later kill of that process would find it ending and return. Raised to the kernel
-        // level for its batches, it ends them all within 2 s of waking.
+        // parked until a deadline and then spinning. A ktest pause holds the kill asleep right
+        // after the hold that began the process's ending, before it marks any thread, until the
+        // victims spin on every core: a kill not yet raised there would never run again (every
+        // victim outranks it), and every later kill of that process would find it ending and
+        // return. Raised before that hold, it marks them all within 2 s of waking.
         let cores = crate::arch::x86_64::smp::cores() as usize;
         let victims_n = 16 * cores + 16;
         let victims_job = child_job();

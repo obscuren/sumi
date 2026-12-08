@@ -193,10 +193,20 @@ struct ProcessThreads {
 /// ([`Process::begin_ending`]).
 pub(crate) const KILL_BATCH: usize = 16;
 
-/// How long a kill sleeps after its first batch (ktest builds; 0: not at all), to hold open
-/// the gap between batches for `kill_outruns_higher_levels`.
+/// How long a kill sleeps right after its first hold of the list's lock, which began the
+/// ending, before it marks any thread (ktest builds; 0: not at all): to hold that gap open
+/// for `kill_outruns_higher_levels`.
 #[cfg(feature = "ktest")]
 pub static KILL_PAUSE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Sleeps for [`KILL_PAUSE_NS`], once, if it is set (ktest builds).
+#[cfg(feature = "ktest")]
+fn pause_after_first_hold() {
+    let pause = KILL_PAUSE_NS.swap(0, Ordering::SeqCst);
+    if pause > 0 {
+        sched::sleep(pause);
+    }
+}
 
 impl ProcessThreads {
     /// Begins to end with `status`, unless it is ending already: then how many threads are
@@ -470,23 +480,27 @@ impl Process {
     /// between batches (invariant L7). Each batch moves to the back of the list, so the
     /// threads still to kill stay in front: threads that leave meanwhile only make later
     /// batches kill some twice (which does nothing), and every thread started after the
-    /// ending began was killed before it started. The caller runs the batches at
-    /// [`sched::KERNEL_PRIORITY`] (`sched::raise_ceiling`), as each thread it marks does: no
-    /// user thread, not even an unmarked victim, keeps it from its last batch. A second caller
-    /// finds the process ending and returns at once, maybe before the first caller's batches
-    /// are done; those run to their end at the kernel level. Thread context, holding no
-    /// spinning lock (asserted).
+    /// ending began was killed before it started. The caller is raised to
+    /// [`sched::KERNEL_PRIORITY`] (`sched::raise_ceiling`) before the hold that begins the
+    /// ending, and stays raised until its last batch, as each thread it marks is: from the
+    /// moment the process is ending, no user thread, not even an unmarked victim, keeps it
+    /// from its last batch. A second caller finds the process ending and returns at once,
+    /// maybe before the first caller's batches are done; those run to their end at the kernel
+    /// level. Thread context, holding no spinning lock (asserted).
     pub fn begin_ending(&self, status: ExitStatus, spare: *const Thread) {
-        let Some(mut left) = self.threads.lock().begin_ending(status) else {
-            return;
-        };
         assert!(
             interrupts::are_enabled(),
             "process: its threads killed with interrupts off"
         );
-        // Raised before the next hold, put back after the last one, with no lock held (see
-        // `sched::raise_ceiling`).
+        // Raised before the first hold, which may begin the ending: once it has, the caller
+        // must not run at its own level, with no thread marked yet. Put back as this returns,
+        // with no lock held (see `sched::raise_ceiling`), whichever way it returns.
         let _ceiling = sched::raise_ceiling();
+        let Some(mut left) = self.threads.lock().begin_ending(status) else {
+            return;
+        };
+        #[cfg(feature = "ktest")]
+        pause_after_first_hold();
         while left > 0 {
             let mut threads = self.threads.lock();
             let n = left.min(KILL_BATCH).min(threads.live.len());
@@ -495,14 +509,6 @@ impl Process {
             }
             threads.kill_front(n, spare);
             left -= n;
-            drop(threads);
-            #[cfg(feature = "ktest")]
-            {
-                let pause = KILL_PAUSE_NS.swap(0, Ordering::SeqCst);
-                if pause > 0 {
-                    sched::sleep(pause);
-                }
-            }
         }
     }
 
