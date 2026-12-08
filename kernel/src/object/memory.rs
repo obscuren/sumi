@@ -51,9 +51,10 @@
 //! mapped with two memory types. When it dies (its last handle and its last mapping gone), the
 //! kernel takes the screen back (`framebuffer::Claim`).
 //!
-//! The lock is a leaf: nothing is taken under it. It is an `IrqSpinLock` because an address
-//! space can be dropped, its mappings with it, with interrupts off. A DMA object takes it
-//! under its own list of pins (`dma`).
+//! The lock is a leaf: nothing is taken under it. It is an `IrqSpinLock`, so it may be taken
+//! from under another spinning lock: a DMA object takes it under its own list of pins (`dma`).
+//! (An address space, and the mappings with it, is no longer dropped with interrupts off:
+//! `Drop for Process` asserts interrupts on.)
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -93,8 +94,9 @@ fn physical_end() -> u64 {
 }
 
 /// The ranges (`start..end`, page aligned) live physical objects hold: at most one holder per
-/// page. A leaf lock; an `IrqSpinLock` because a physical object can be dropped with
-/// interrupts off (with an address space that maps it).
+/// page. A leaf lock (L6: only the kernel heap's lock is taken under it, as `claim_physical`
+/// reserves room), an `IrqSpinLock` as every leaf is; a physical object is dropped with
+/// interrupts on, with the address space that maps it (`Drop for Process` asserts it).
 static CLAIMED: IrqSpinLock<Vec<Range<u64>>> = IrqSpinLock::new(Vec::new());
 
 /// A fixed-size set of zeroed pages, or a fixed range of device memory (see the module docs).

@@ -858,8 +858,10 @@ impl Drop for AddressSpace {
     /// Between taking the pages out and freeing anything (the objects' last references
     /// included), it shoots the lower half down on the cores that still have the address space
     /// loaded. There are normally none (its threads switched out before they were reaped), and
-    /// then it waits for nothing: a process dropped with interrupts off (see
-    /// `Process::release`) has no thread left that could have loaded it.
+    /// then it waits for nothing. A user address space is dropped with interrupts on, never
+    /// under a spinning lock: it goes with its process (`Process::release`, from the reaper or
+    /// from `Drop for Process`, which asserts interrupts on), or, made for a spawn that failed,
+    /// in the spawning call.
     fn drop(&mut self) {
         assert!(
             self.is_user(),
