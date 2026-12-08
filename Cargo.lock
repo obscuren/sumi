@@ -210,6 +210,10 @@ name = "sumi-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-blit"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-blk"
 version = "0.1.0"
 dependencies = [
@@ -347,6 +351,7 @@ name = "testprogs"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+ "sumi-blit",
  "sumi-config",
  "sumi-proto",
  "sumi-rt",

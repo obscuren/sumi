@@ -147,6 +147,33 @@ impl MemoryObject {
         if kernel_owns(&range) {
             return Err(Error::AccessDenied);
         }
+        MemoryObject::claim_physical(job, range)
+    }
+
+    /// A physical object over the framebuffer's pages `phys .. phys + size` (page aligned),
+    /// which [`MemoryObject::create_physical`] refuses because the kernel owns them: for the
+    /// copy-cost measurement's hook only (`user::test_hooks::framebuffer_object`, ktest
+    /// builds), until the framebuffer object replaces it (plan 7a Task 5). Its record is
+    /// charged to `job`; `NoMemory` if `job` has no room; `Busy` while another physical object
+    /// holds a page of it.
+    #[cfg(feature = "ktest")]
+    pub fn create_framebuffer_for_test(
+        job: &Arc<Job>,
+        phys: u64,
+        size: u64,
+    ) -> Result<Arc<Self>, Error> {
+        assert!(
+            size > 0 && phys.is_multiple_of(PAGE_SIZE) && size.is_multiple_of(PAGE_SIZE),
+            "memory: the framebuffer's pages are page aligned"
+        );
+        MemoryObject::claim_physical(job, phys..phys + size)
+    }
+
+    /// The physical object for the checked device range `range`: charges its record to `job`
+    /// and claims the range in [`CLAIMED`]. `NoMemory` if `job` has no room; `Busy` if a live
+    /// physical object holds a page of it.
+    fn claim_physical(job: &Arc<Job>, range: Range<u64>) -> Result<Arc<Self>, Error> {
+        let (phys, size) = (range.start, range.end - range.start);
         let heap_charge = Job::charge(job, ChargeKind::KernelBytes, VMO_BYTES)?;
         {
             let mut claimed = CLAIMED.lock();

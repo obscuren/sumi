@@ -360,9 +360,10 @@ fn run_boots(jobs: usize, tasks: Vec<BootTask<'_>>) -> bool {
     ok
 }
 
-/// Boots `image` with `cmdline` on `cores` cores in `place`, for up to `timeout` seconds,
-/// passing each serial line to `on_line`; returns whether it exited successfully and its
-/// output, and notes in `outcome` how it failed.
+/// Boots `image` with `cmdline` on `cores` cores in `place` (in the display mode
+/// [`resolution`] gives for `cmdline`), for up to `timeout` seconds, passing each serial line
+/// to `on_line`; returns whether it exited successfully and its output, and notes in `outcome`
+/// how it failed.
 fn boot_ktest(
     place: &Place,
     image: &image::Image,
@@ -372,7 +373,13 @@ fn boot_ktest(
     outcome: &mut Outcome,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<qemu::Status, String> {
-    image::assemble(place.root, image, cmdline, &place.files)?;
+    image::assemble(
+        place.root,
+        image,
+        cmdline,
+        resolution(cmdline),
+        &place.files,
+    )?;
     let status = qemu::run_test(
         place.root,
         &place.files,
@@ -410,12 +417,17 @@ const BLK_UP: qemu::Step = qemu::Step::Seen {
     text: "blk0: 8192 sectors of 512 bytes",
 };
 
-/// The normal boot check's script (non-test kernel and ramdisk): the ramdisk, the namespace
-/// service (`ma`) that init (`mizu`) starts, the `cores` demo that the `apps` supervisor
-/// starts from `etc/services.conf`, and (in any order) the device manager's PS/2 and virtio
-/// disk drivers and the `devdemo` lines that show the disk read through `/dev/blk0` and a
-/// call to `/svc/echo`.
+/// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
+/// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost boot asks for another), the
+/// ramdisk, the namespace service (`ma`) that init (`mizu`) starts, the `cores` demo that the
+/// `apps` supervisor starts from `etc/services.conf`, and (in any order) the device manager's
+/// PS/2 and virtio disk drivers and the `devdemo` lines that show the disk read through
+/// `/dev/blk0` and a call to `/svc/echo`.
 const NORMAL_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "fb",
+        text: FIRMWARE_FB,
+    },
     qemu::Step::Expect {
         tag: "initrd",
         text: " files, ",
@@ -440,6 +452,10 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         text: "counter 400000 exact",
     },
 ];
+
+/// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
+/// gives it: every boot but the copy-cost boot runs in it (pre-flight ruling F17 as amended).
+const FIRMWARE_FB: &str = "1280x800";
 
 /// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `mizu`
 /// never ends (carry 3), `ma` ending or not starting stops the system (spec §11.7), a config
@@ -474,7 +490,7 @@ const NORMAL_BOOT_TIMEOUT: u64 = 120;
 /// Boots the normal (non-test) kernel and ramdisk (`image`) in `place` and checks
 /// [`NORMAL_BOOT`].
 fn normal_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
-    image::assemble(place.root, image, "", &place.files)?;
+    image::assemble(place.root, image, "", None, &place.files)?;
     qemu::run_until(
         qemu::headless_command(place.root, &place.files, qemu::CORES),
         NORMAL_BOOT,
@@ -609,7 +625,7 @@ const MONITOR_SOCKET: &str = "mon.sock";
 /// Boots the normal kernel with the test ramdisk (`image`: `user/testconf/services.conf` and
 /// the test services) in `place` with a fresh disk, and checks [`SERVICES_BOOT`].
 fn services_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
-    image::assemble(place.root, image, "", &place.files)?;
+    image::assemble(place.root, image, "", None, &place.files)?;
     let dir = place
         .files
         .esp
@@ -689,6 +705,49 @@ const SIP_OFF_WARNING: &str = "system integrity protection is off";
 /// The test run alone in a boot on a single core, so the single-core path keeps working.
 const SMP1_TEST: &str = "sumi_kernel::arch::x86_64::smp::tests::smp1_smoke";
 
+/// The copy-cost measurement (spec §6.4), run alone in a boot of its own at
+/// [`MEASURE_RESOLUTION`] (pre-flight ruling F17 as amended: no other boot changes mode).
+const BLIT_COST_TEST: &str = "sumi_kernel::user::tests::blit_cost";
+
+/// The display mode the copy-cost measurement needs: the screen the consoles are designed
+/// for (spec §6.4).
+const MEASURE_RESOLUTION: image::Resolution = (1920, 1200);
+
+/// The tests that run at [`MEASURE_RESOLUTION`] when a boot runs them alone (`ktest=<name>`);
+/// every other boot keeps the mode the firmware picks.
+const MEASURE_TESTS: &[&str] = &[BLIT_COST_TEST];
+
+/// The display mode for a ktest boot with `cmdline`: [`MEASURE_RESOLUTION`] if it runs one of
+/// [`MEASURE_TESTS`] alone, else the firmware's (`None`).
+fn resolution(cmdline: &str) -> Option<image::Resolution> {
+    let test = cmdline
+        .split_whitespace()
+        .find_map(|w| w.strip_prefix("ktest="))?;
+    MEASURE_TESTS.contains(&test).then_some(MEASURE_RESOLUTION)
+}
+
+/// The kernel's boot line for the framebuffer at [`MEASURE_RESOLUTION`].
+const MEASURE_FB_LINE: &str = "1920x1200, stride 1920, 32 bpp";
+
+/// Checks the output of the copy-cost boot: the framebuffer is 1920×1200, [`BLIT_COST_TEST`]
+/// ran alone and passed, and `blit_cost` logged its measurement; returns that line's message.
+fn check_blit_cost_boot(output: &str) -> Result<String, String> {
+    let lines = || output.lines().map(qemu::strip_ansi);
+    if !lines().any(|l| {
+        qemu::split_line(&l).is_some_and(|(t, m)| t == "fb" && m.contains(MEASURE_FB_LINE))
+    }) {
+        return Err(format!("no `fb  {MEASURE_FB_LINE}` line"));
+    }
+    check_alone(output, BLIT_COST_TEST)?;
+    lines()
+        .find_map(|l| {
+            let (tag, message) = qemu::split_line(&l)?;
+            (tag == "blit_cost" && message.starts_with("frame 1920x1170 "))
+                .then(|| message.to_owned())
+        })
+        .ok_or_else(|| "no `blit_cost  frame 1920x1170 …` line".into())
+}
+
 /// The test run alone in a boot whose first two AP starts fail on purpose ([`AP_FAIL_FLAG`]):
 /// the cores that come up still have dense indices.
 const AP_FAIL_TEST: &str = "sumi_kernel::arch::x86_64::smp::tests::core_indices_stay_dense";
@@ -716,7 +775,7 @@ fn boot_ap_panic(
     image: &image::Image,
     cmdline: &str,
 ) -> Result<qemu::Status, String> {
-    image::assemble(place.root, image, cmdline, &place.files)?;
+    image::assemble(place.root, image, cmdline, None, &place.files)?;
     qemu::run_test(
         place.root,
         &place.files,
@@ -777,7 +836,8 @@ fn check_ap_panic_boot(output: &str, code: Option<i32>, hold: bool) -> Result<()
 /// the kernel and ramdisk builds, then the boots, at most `jobs` at once, each from its own
 /// files ([`BOOTS_DIR`]), reported in this order: the normal boot check ([`NORMAL_BOOT`]), the
 /// services boot ([`SERVICES_BOOT`]), one boot for all normal in-kernel tests, one boot per
-/// `should_panic` test (started as soon as the full boot has listed them), one boot with SIP off
+/// `should_panic` test (started as soon as the full boot has listed them), the copy-cost boot at
+/// [`MEASURE_RESOLUTION`] for [`BLIT_COST_TEST`] (its line is reported), one boot with SIP off
 /// for [`SIP_OFF_TEST`], one with failed AP starts for [`AP_FAIL_TEST`], two that panic while an
 /// AP starts ([`AP_PANIC_FLAG`]), and one single-core boot for [`SMP1_TEST`]. All but the last
 /// run on [`qemu::CORES`] cores.
@@ -835,6 +895,24 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
         if let Err(e) = check_summary(&full.output) {
             o.fail(format!("xtask: {e}"));
         }
+        Ok(())
+    }));
+    tasks.push(boot(root, live, "blit-cost".into(), move |_, place, o| {
+        let cmdline = format!("ktest={BLIT_COST_TEST}");
+        let status = boot_ktest(
+            place,
+            kt,
+            &cmdline,
+            qemu::CORES,
+            TEST_TIMEOUT,
+            o,
+            &mut |_| {},
+        )?;
+        match check_blit_cost_boot(&status.output) {
+            Ok(line) => o.pass(format!("xtask: blit_cost {line}")),
+            Err(e) => o.fail(format!("xtask: copy-cost boot: {e}")),
+        }
+        o.ok &= status.success;
         Ok(())
     }));
     tasks.push(boot(root, live, "sip-off".into(), move |_, place, o| {
@@ -1226,6 +1304,46 @@ mod tests {
             check_ap_panic_boot(&stuck, fail, false).is_err(),
             "not stopped"
         );
+    }
+
+    #[test]
+    fn only_the_measurement_runs_at_1920x1200() {
+        assert_eq!(
+            resolution(&format!("ktest={BLIT_COST_TEST}")),
+            Some((1920, 1200))
+        );
+        assert_eq!(
+            resolution(&format!("a ktest={BLIT_COST_TEST} ktest_repeat=3")),
+            Some((1920, 1200))
+        );
+        assert_eq!(resolution(""), None, "the full test boot");
+        assert_eq!(resolution(&format!("ktest={SMP1_TEST}")), None);
+        assert_eq!(resolution(&format!("ktest={BLIT_COST_TEST}x")), None);
+        assert_eq!(resolution("sumi.sip=off"), None);
+    }
+
+    #[test]
+    fn blit_cost_boot_needs_the_mode_its_ok_line_and_the_numbers() {
+        let fb = "\u{1b}[90m  0.008\u{1b}[0m  fb       1920x1200, stride 1920, 32 bpp   \
+                  \u{1b}[32mok\u{1b}[0m\n";
+        let numbers = "frame 1920x1170 3.0 ms; line 1920x17 0.0 ms; scroll 2.9 ms; \
+                       x6 320x200 3.7 ms; x6 indexed 3.7 ms";
+        let measured = format!("  0.363  blit_cost {numbers}\n");
+        let ok = format!("test {BLIT_COST_TEST} ... ok\nktest: 1 passed\n");
+        let good = format!("{fb}{measured}{ok}");
+        assert_eq!(check_blit_cost_boot(&good), Ok(numbers.to_owned()));
+        let small = good.replace("1920x1200, stride 1920", "1280x800, stride 1280");
+        assert!(check_blit_cost_boot(&small).is_err(), "another mode");
+        assert!(
+            check_blit_cost_boot(&format!("{fb}{ok}")).is_err(),
+            "no numbers"
+        );
+        assert!(
+            check_blit_cost_boot(&format!("{fb}{measured}")).is_err(),
+            "no ok line"
+        );
+        let skipped = format!("{fb}  0.363  user  blit_cost: the screen is 1280x800\n{ok}");
+        assert!(check_blit_cost_boot(&skipped).is_err(), "skipped");
     }
 
     #[test]

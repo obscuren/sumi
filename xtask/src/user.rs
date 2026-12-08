@@ -307,6 +307,12 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        bin: "blit_cost",
+        embed: Some("SUMI_TEST_BLIT_COST_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
         bin: "ns_rules",
         embed: Some("SUMI_TEST_NS_RULES_ELF"),
         initrd: None,

@@ -202,6 +202,11 @@ pub static TEST_HEAP_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HEAP_RULE
 #[cfg(feature = "ktest")]
 pub static TEST_CALL_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_CALL_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): the copy-cost measurement (spec §6.4), writing to the
+/// framebuffer (`debug_log`, `fb`, `info`); exits with 0 if every copy's CRC matched.
+#[cfg(feature = "ktest")]
+pub static TEST_BLIT_COST_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_BLIT_COST_ELF"));
+
 /// The namespace service (`user/ma`, also `bin/ma` in the ramdisk), for `ns_end_to_end`.
 #[cfg(feature = "ktest")]
 pub static MA_ELF: &[u8] = include_bytes!(env!("SUMI_MA_ELF"));
@@ -287,6 +292,31 @@ pub mod test_hooks {
             Object::HardwareAuthority(authority::hardware_authority()),
             HARDWARE_AUTHORITY_RIGHTS,
         )
+    }
+
+    /// A physical memory object over the framebuffer's pages (whole pages from its first, as
+    /// many as `pitch * height` bytes take), its record charged to the root job, with
+    /// `READ | WRITE | MAP` and nothing else: for the copy-cost measurement (`blit_cost`), which
+    /// writes to the screen as the display manager will. `mmio_create` refuses these pages
+    /// (the kernel owns them); the framebuffer object replaces this hook (plan 7a Task 5).
+    /// `None` without a framebuffer, or while another physical object holds one of its pages.
+    pub fn framebuffer_object() -> Option<(Object, u32)> {
+        let fb = crate::boot::framebuffer()?;
+        let phys = (fb.address.addr() as u64).checked_sub(crate::boot::hhdm_offset())?;
+        let size = fb
+            .pitch
+            .checked_mul(fb.height)?
+            .checked_next_multiple_of(4096)?;
+        let object = crate::object::memory::MemoryObject::create_framebuffer_for_test(
+            &crate::object::job::Job::root(),
+            phys,
+            size,
+        )
+        .ok()?;
+        Some((
+            Object::Memory(object),
+            rights::READ | rights::WRITE | rights::MAP,
+        ))
     }
 
     /// Adds `EXECUTE` to the memory-object handle `handle` of `process`, which nothing in this
@@ -2190,6 +2220,70 @@ pub(crate) mod tests {
             "call_rules failed (its exit code names the check) or did not end within 60 s"
         );
         drop(program);
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    /// The screen the copy-cost measurement runs at (spec §6.4). Only its own boot asks for
+    /// this mode (xtask's `blit-cost` boot, and `cargo xtask ktest` for this test); every other
+    /// boot keeps the firmware's.
+    const BLIT_SCREEN: (u64, u64) = (1920, 1200);
+
+    ktest!(blit_cost, {
+        // The copy-cost measurement (spec §6.4, plan 7a Task 1): `blit_cost` copies to the
+        // framebuffer as `dispd` will, logs each case's median time, and exits with 0 only if
+        // every copy's CRC matched. At another screen size it would measure something else,
+        // so a boot at another mode (the full test boot) skips it.
+        let fb = boot::framebuffer().expect("a framebuffer");
+        if (fb.width, fb.height) != BLIT_SCREEN {
+            crate::klog::kinfo!(
+                tag: "user",
+                "blit_cost: the screen is {}x{}, not 1920x1200; measured in its own boot",
+                fb.width,
+                fb.height
+            );
+            return;
+        }
+        let (object, object_rights) =
+            test_hooks::framebuffer_object().expect("a memory object over the framebuffer");
+        let job = child_job();
+        // `info`: width, height and stride (pixels per row), three `u32`s in one message.
+        let (ours, theirs) = channel::create(&job).expect("room for a channel");
+        let mut info = Message::new(&ours, Identity::ROOT.stamp(0, 0), 12, 0).expect("room");
+        let size = [fb.width, fb.height, fb.pitch / 4].map(|v| u32::try_from(v).expect("fits"));
+        for (bytes, value) in info.bytes_mut().as_chunks_mut::<4>().0.iter_mut().zip(size) {
+            *bytes = value.to_le_bytes();
+        }
+        let mut table = HandleTable::new(&job);
+        ours.write(info, &mut table, &[]).expect("the info message");
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            let (_, program) = process::spawn(
+                &job,
+                TEST_BLIT_COST_ELF,
+                "blit_cost",
+                Identity::ROOT,
+                alloc::vec![
+                    (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                    (object, object_rights),
+                    (Object::Channel(theirs), channel::END_RIGHTS),
+                ],
+                b"debug_log\0fb\0info\0",
+            )
+            .expect("blit_cost loads");
+            status = Some(ended_within(&program, 120));
+        });
+        assert_eq!(
+            status,
+            Some(Some(Exited(0))),
+            "blit_cost failed (1: a copy's CRC did not match; others: see the program) or did \
+             not end within 120 s; captured log:\n{log}"
+        );
+        assert!(
+            log.lines()
+                .any(|l| l.starts_with("blit_cost frame 1920x1170 ")),
+            "blit_cost logged no measurement; captured log:\n{log}"
+        );
+        drop((ours, table));
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 

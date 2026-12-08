@@ -1,0 +1,10 @@
+[package]
+name = "sumi-blit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Pixel copies for the display manager: rectangles, whole-number scaling, CRC-32 of an area.
+# `no_std`, no allocation.
+
+[dependencies]

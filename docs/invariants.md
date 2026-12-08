@@ -111,7 +111,7 @@ A child inherits its spawner's identity, and gets a different one only if the sp
 **I3. Pids are never reused during a boot.**
 64-bit, from a counter that only goes up.
 *Why:* a stamped pid or `kill <pid>` could otherwise hit a later, different process.
-*Where:* `next_pid` kernel/src/user/mod.rs:309.
+*Where:* `next_pid` kernel/src/user/mod.rs:339.
 *Checked by:* `pids_never_repeat`. **tested**
 
 **I4. The stamp carries the sender's app.**
@@ -162,7 +162,7 @@ The frame allocator manages only memory the bootloader marks usable. A double fr
 
 **M2. New user pages are always zeroed.**
 *Why:* a process would otherwise read what a previous owner left behind.
-*Where:* `fill` kernel/src/object/memory.rs:203; `map_new` kernel/src/mm/vmm.rs:410.
+*Where:* `fill` kernel/src/object/memory.rs:230; `map_new` kernel/src/mm/vmm.rs:410.
 *Checked by:* `vmo_rules` (pages come out zeroed). **tested**
 
 **M3. A user address space never touches the kernel half.**
@@ -180,13 +180,13 @@ Unmapping, rolling back a failed map, freeing a kernel stack and tearing down an
 **M5. A memory object lives while any handle, mapping or DMA pin holds it.**
 Each mapping and pin holds a reference; unmapping never frees the object's pages; the frames go only when the last handle, mapping and pin are gone. Objects never change size.
 *Why:* a mapping or a device could otherwise point at freed frames.
-*Where:* `MappedObject`, `Pinned`, `Drop` memory.rs:513, :493, :464.
+*Where:* `MappedObject`, `Pinned`, `Drop` memory.rs:540, :520, :491.
 *Checked by:* `object_dies_with_its_last_mapping`, `vmo_rules` (a mapping outlives every handle). **tested**
 
 **M6. No memory is writable and executable at once (W^X), in one space or across several.**
 No mapping is both writable and executable. An object that is writable anywhere, being written by the kernel, or pinned for DMA cannot be mapped executable; an object executable anywhere cannot be mapped writable, written by the kernel, or pinned. The check and the count are one step under the object's lock. ELF segments marked W+X are rejected. Outside test builds no handle carries EXECUTE.
 *Why:* code could otherwise be injected into memory some process executes, including through a device.
-*Where:* `mapped`, `pin`, `writer` memory.rs:289, :312, :329; crates/sumi-elf/src/lib.rs:132.
+*Where:* `mapped`, `pin`, `writer` memory.rs:316, :339, :356; crates/sumi-elf/src/lib.rs:132.
 *Checked by:* `wx_across_mappings` (`wx_rules`), `object_wx_across_spaces`, `dma_pinned_not_executable`. **tested**
 
 **M7. The kernel touches user memory only through checked copies.**
@@ -463,7 +463,7 @@ Every set or cancel bumps the timer's generation; a fire acts, and a notify post
 **X1. Hardware objects only through the hardware authority.**
 Interrupt, I/O-port, MMIO and DMA objects and PCI configuration access all require a handle to the one hardware authority with HARDWARE. It is made once at boot and cannot be constructed elsewhere. Only init receives it. Init passes it on only through a config `grants` line, which only `mizu`'s direct children may have; the shipped configs give it to `fudebako` alone, and `fudebako` gives drivers objects, never the authority.
 *Why:* otherwise any process could program devices, and through DMA reach all memory.
-*Where:* `authority_of` kernel/src/user/syscalls/hw.rs:23; private constructor authority.rs:41; `init_bootstrap` kernel/src/user/mod.rs:247; `Config::check` crates/sumi-config/src/lib.rs:752; the drivers' context without it user/fudebako/src/main.rs:597.
+*Where:* `authority_of` kernel/src/user/syscalls/hw.rs:23; private constructor authority.rs:41; `init_bootstrap` kernel/src/user/mod.rs:252; `Config::check` crates/sumi-config/src/lib.rs:752; the drivers' context without it user/fudebako/src/main.rs:597.
 *Checked by:* `irq_rules`, `hw_rules` (kernel); `authority_grants_only_below_mizu`, `shipped_configs_load` (pins `fudebako`'s grants; that no other shipped node is granted it is not checked). **tested**
 
 **X2. Each piece of hardware has at most one holder.**
@@ -475,12 +475,13 @@ At most one live object per interrupt line, I/O port, MMIO page, and PCI functio
 **X3. Kernel-owned hardware is refused to everyone.**
 ISA lines 0, 2, 4; the PIC, PIT, COM1, PCI-configuration and QEMU debug-exit ports; RAM, the local APIC page and every I/O APIC page. Range checks use 64-bit arithmetic so nothing wraps past them.
 *Why:* a driver could otherwise reprogram the timer, end the VM, or map kernel memory.
-*Where:* `new_isa` irq.rs:183; ioport.rs:27; `kernel_owns` memory.rs:431; `check` ioport.rs:95.
+*Where:* `new_isa` irq.rs:183; ioport.rs:27; `kernel_owns` memory.rs:458; `check` ioport.rs:95.
+*Exception, ktest builds only:* `test_hooks::framebuffer_object` (kernel/src/user/mod.rs:303) makes a physical object over the framebuffer's pages without `kernel_owns`, through `create_framebuffer_for_test` memory.rs:160, for the copy-cost measurement `blit_cost` (plan 7a Task 1); the framebuffer object replaces it in Task 5.
 *Checked by:* `irq_rules`, `ioport_ranges`, `physical_ranges_checked`, `rejected_ioapic_page_refused`. Gap: ISA refusal is by line number, not GSI. **tested**
 
 **X4. Device memory is uncached, never executable, never pinned, never copied by the kernel.**
 *Why:* cached or executable device memory is wrong or dangerous.
-*Where:* memory.rs:295, :313, :344; vmm.rs:601.
+*Where:* memory.rs:322, :340, :371; vmm.rs:601.
 *Checked by:* `mmio_mapping_uncached`, `hw_rules`. **tested**
 
 **X5. Interrupt lines are masked unless owned; a level-triggered line stays masked until acknowledged.**
@@ -524,13 +525,13 @@ ACPI's MADT (to route interrupts) and the ramdisk's tar archive (to find `bin/mi
 **B2. The ramdisk is read-only to everyone.**
 The kernel copies it into a memory object charged to the root job and gives init a handle without WRITE (`READ | MAP | DUPLICATE | TRANSFER`). It starts `bin/mizu` from it; a missing ramdisk or `bin/mizu` is a boot panic. `mizu` hands out only copies (`GetVmo`, never writable).
 *Why:* init must not be able to change the programs everyone else is started from.
-*Where:* `initrd`, `INITRD_RIGHTS` kernel/src/user/mod.rs:233, :221; `kmain_thread` kernel/src/main.rs:79.
+*Where:* `initrd`, `INITRD_RIGHTS` kernel/src/user/mod.rs:238, :226; `kmain_thread` kernel/src/main.rs:79.
 *Checked by:* `initrd_module_present` (the copy holds the module; the programs are there), `no_debug_authority_by_default` (init's `initrd` rights lack WRITE). The two boot panics are not tested. **tested**
 
 **B3. Init starts with exactly its bootstrap set.**
 `debug_log`, `root_job` (with `APP_JOB_RIGHTS`: init starts apps), `identity_authority`, `hardware_authority`, `initrd`; `debug_authority` only with SIP off.
 *Why:* any extra handle is ambient authority.
-*Where:* `init_bootstrap` kernel/src/user/mod.rs:247.
+*Where:* `init_bootstrap` kernel/src/user/mod.rs:252.
 *Checked by:* `no_debug_authority_by_default` (the exact names and rights), `debug_authority_reads_any` (the SIP-off boot). **tested**
 
 **B4. A panic stops every other core before it prints, and only the first panic reports.**
@@ -548,25 +549,25 @@ Their entry checks the GS base itself instead of trusting the mode it came from.
 **B6. A panic always reaches the screen, even when the log lock is held.**
 Once every other core has confirmed it halted, the panic takes the log lock even if it is held: its holder is this core, in a panic that never returns to it, or a halted core, so nobody would ever release it; a core halted while waiting its turn for it leaves a ticket nobody will take, and the panic skips that too. If any core did not confirm, a held lock is left alone and only serial has the report. Serial output does not depend on the log lock.
 *Why:* a panic that came while logging (on this core, or on one halted mid-line) would otherwise draw nothing, and the user would see a frozen screen with no reason.
-*Where:* `panic_print` kernel/src/klog.rs:465; `IrqSpinLock::steal` kernel/src/sync.rs (serves a ticket of its own, skipping the holder's and any halted waiter's); `panic` panic.rs:26 (passes `running == 0`).
-*Checked by:* should_panic boots `panic_with_log_lock_held` (this core holds it) and `panic_with_log_lock_held_elsewhere` (a core halted while holding it); the `sumi.test_ap_panic=hold` boot (a starting core holds it and cannot confirm: the panic must draw nothing, `panic: 0 of 0 characters on screen`; `check_ap_panic_boot` xtask/src/main.rs:733). Every should_panic boot fails unless its message was drawn whole (`ktest::on_panic`). `irq_lock_steal_skips_waiters` (a lock held by a forgotten guard, with a waiter's ticket nobody will take: `steal` takes it at once, and the lock is free after). **tested**
+*Where:* `panic_print` kernel/src/klog.rs:470; `IrqSpinLock::steal` kernel/src/sync.rs (serves a ticket of its own, skipping the holder's and any halted waiter's); `panic` panic.rs:26 (passes `running == 0`).
+*Checked by:* should_panic boots `panic_with_log_lock_held` (this core holds it) and `panic_with_log_lock_held_elsewhere` (a core halted while holding it); the `sumi.test_ap_panic=hold` boot (a starting core holds it and cannot confirm: the panic must draw nothing, `panic: 0 of 0 characters on screen`; `check_ap_panic_boot` xtask/src/main.rs:792). Every should_panic boot fails unless its message was drawn whole (`ktest::on_panic`). `irq_lock_steal_skips_waiters` (a lock held by a forgotten guard, with a waiter's ticket nobody will take: `steal` takes it at once, and the lock is free after). **tested**
 
 **B7. A starting core counts as running until it registers, and a core that registers too late halts itself.**
 An AP that runs kernel code before it registers (it may log) cannot be reached by the panic's NMIs, so it sets a flag first and the panic counts it as running until it parks or is about to register. An AP that sees the panic before that parks at once. An AP that registers after the panic chose which cores to stop checks for the panic right after registering and halts itself. The fences on both sides make one of the two sides see the other.
 *Why:* otherwise B6 could take the log lock from a core that is still running, or a late core could run threads on a panicked kernel.
 *Where:* `ap_main` kernel/src/arch/x86_64/smp.rs:428 (`AP_UNREGISTERED`, the check after `percpu::register`); `stop_other_cores`, `unregistered_aps` smp.rs:710, :738; `halt_here` :679.
-*Checked by:* the boots `sumi.test_ap_panic=hold` (`panic: cores 1 did not stop`) and `sumi.test_ap_panic=late` (`smp: the late core halted itself`, no core left running), both through `check_ap_panic_boot` xtask/src/main.rs:733. **tested**
+*Checked by:* the boots `sumi.test_ap_panic=hold` (`panic: cores 1 did not stop`) and `sumi.test_ap_panic=late` (`smp: the late core halted itself`, no core left running), both through `check_ap_panic_boot` xtask/src/main.rs:792. **tested**
 
 **B8. The kernel keeps its own framebuffer mapping for life.**
 The framebuffer's description (address of the kernel's mapping, size, stride, pixel format) is kept apart from the console, set once at boot and never cleared, and the kernel never unmaps it. A panic with no console (handed over to a display manager in phase 7) builds a fresh console over it and takes the screen back. Phase 7's handover must leave this mapping in place.
 *Why:* once a display manager owns the screen, a panic would otherwise draw nothing at all.
-*Where:* `KEPT_FRAMEBUFFER`, `KeptFramebuffer::console` kernel/src/klog.rs:181, :192; set in `init` :279; used by `panic_print` :465.
+*Where:* `KEPT_FRAMEBUFFER`, `KeptFramebuffer::console` kernel/src/klog.rs:181, :192; set in `init` :279; used by `panic_print` :470.
 *Checked by:* should_panic boot `panic_after_console_handover` (the console set to `None`, the panic still drawn whole). That the handover keeps the mapping is phase 7's to honour. **tested**
 
 **B9. The console counts the cells it draws and repairs a half-updated cursor.**
 Every printable character drawn counts one cell. Before drawing a panic, the console's cursor is brought back into range and moved to the start of a fresh line, because the panic may have cut a write short. The panic path never allocates and never waits.
 *Why:* a cursor left out of range would draw outside the screen; without the count no test could tell from the host that the panic reached the screen.
-*Where:* `TextConsole::cells_drawn`, `start_fresh_line` crates/sumi-fbcon/src/lib.rs:95, :103; `draw_panic` kernel/src/klog.rs:495.
+*Where:* `TextConsole::cells_drawn`, `start_fresh_line` crates/sumi-fbcon/src/lib.rs:95, :103; `draw_panic` kernel/src/klog.rs:500.
 *Checked by:* host tests `counts_cells_drawn`, `fresh_line_repairs_a_half_updated_cursor`, `fresh_line_starts_a_new_line_only_mid_line`, `degenerate_surface_is_noop`; the should_panic boots (`panic: N of N characters on screen`, required whole by `ktest::on_panic`). **tested**
 
 ## 11. Services (phase 6)
@@ -640,7 +641,7 @@ Policies `always`, `on-crash` (killed or a nonzero exit) and `never`. The n-th r
 **V2. Every instance runs in a fresh job, which must be empty after it exits.**
 After an instance ends, its supervisor kills its job and polls the job's usage every 20 ms for up to 1 s; if processes, threads or frames remain it logs `<name>'s job still holds …`, and both boots fail on that line. Kernel bytes are shown, not checked.
 *Why:* catches leaks on the restart path.
-*Where:* `after_exit` user/sumi-rt/src/supervise.rs:534; `SERVICES_FAIL_ON` xtask/src/main.rs:448.
+*Where:* `after_exit` user/sumi-rt/src/supervise.rs:534; `SERVICES_FAIL_ON` xtask/src/main.rs:464.
 *Checked by:* kernel `job_usage` (`spawn_then_exit_restores_usage`); every restart in the services boot (crashy, flaky, the driver restarts) passes through it. **tested**
 
 **V3. The config is all or nothing and never widens authority.**
@@ -653,7 +654,7 @@ Any error in `services.conf` starts nothing from it (`mizu` logs `services.conf:
 When a `bunchin` gives up on a child, it stops every other running child (in reverse start order: kill its job, wait up to 1 s, clean up, log `stopped <name>`) and exits with code 3, so its own supervisor sees a crash and applies its policy. `mizu` and `fudebako` give up on that child only, and the rest carry on.
 *Why:* stops one bad subtree from taking the system down, while a supervisor whose subtree is broken is itself restarted.
 *Where:* `Supervisor::exited` crates/sumi-supervise/src/lib.rs:206 (`Stop` :249, `Escalate` :257); `EXIT_ESCALATE` :37; `Children::apply` user/sumi-rt/src/supervise.rs:766 (`Stop` :796); user/bunchin/src/main.rs:105, :116.
-*Checked by:* `cap_escalates`; the services boot (`flaky  alwayscrash crashed (exited with 1); gave up, escalating`, `flaky  stopped echo2`, `mizu  flaky crashed (exited with 3)`), which fails at once if `flaky` ends with any other `bunchin` code (1, 2, 4, 5, 6, 101) or is killed (`SERVICES_BOOT`, `SERVICES_BOOT_FAIL_ON` xtask/src/main.rs:497, :583). Only the first `flaky` instance's exit code is seen. **tested**
+*Checked by:* `cap_escalates`; the services boot (`flaky  alwayscrash crashed (exited with 1); gave up, escalating`, `flaky  stopped echo2`, `mizu  flaky crashed (exited with 3)`), which fails at once if `flaky` ends with any other `bunchin` code (1, 2, 4, 5, 6, 101) or is killed (`SERVICES_BOOT`, `SERVICES_BOOT_FAIL_ON` xtask/src/main.rs:513, :599). Only the first `flaky` instance's exit code is seen. **tested**
 
 **V5. The services that are never restarted keep memory by reservation.**
 `ma`, `mizu`, `fudebako` and the drivers are never restarted on purpose, so each holds a reserve (J9) that nothing beside it can take, and caps may sum past the machine. `ma`'s job reserves `sumi_ns::ma_reserve()` (7066 frames, 5 MiB), derived from its budgets (N7). `mizu` runs in the root job itself and so cannot have a reserved leaf job: it makes `system` with frames and kernel bytes capped at what the root has left less `MIZU_RESERVE_*` (2048 frames, 4 MiB; measured about 520 frames and under 1 MiB), so everything below `system` together leaves `mizu` that much. `fudebako` reserves 2048 frames and 4 MiB in its config (its own leaf's 512 frames and 1 MiB, V6, plus its drivers' 576 frames, with margin); `i8042` reserves 64 frames and 256 KiB, `virtio-blk` 512 frames and 1 MiB, inside `fudebako`'s job. A config is refused if a node's exact reserve is above its exact cap of the same kind (or a share reserve above a share cap).

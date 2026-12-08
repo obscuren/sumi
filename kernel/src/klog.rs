@@ -309,7 +309,6 @@ pub fn init() {
     // mapping, owned by the SINK lock from here on (the panic path's is the one exception, see
     // `KeptFramebuffer::console`).
     let console = kept.map(|fb| unsafe { fb.console() });
-    let have_console = console.is_some();
     {
         let mut sink = SINK.lock();
         sink.console = console;
@@ -318,12 +317,18 @@ pub fn init() {
             write_banner(con);
         }
     }
-    if !have_console {
-        log(
+    match kept {
+        // The mode the bootloader set: 1920x1200 in the copy-cost measurement's boot, the
+        // firmware's choice in every other (xtask).
+        Some(fb) => log_ok(
+            "fb",
+            format_args!("{}x{}, stride {}, 32 bpp", fb.width, fb.height, fb.stride),
+        ),
+        None => log(
             Level::Warn,
             module_path!(),
             format_args!("no usable 32-bpp framebuffer; logging to serial only"),
-        );
+        ),
     }
 }
 

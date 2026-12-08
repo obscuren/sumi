@@ -189,9 +189,33 @@ fn remove_file(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Puts `image` with the kernel command line `cmdline` on a fresh ESP at `files.esp`, and
-/// gives `files.vars` the firmware's empty variable store if it has none yet.
-pub fn assemble(root: &Path, image: &Image, cmdline: &str, files: &Files) -> Result<(), String> {
+/// A display mode for Limine to set (`resolution:`, Limine v11 `CONFIG.md`): width and height
+/// in pixels, 32 bpp.
+pub type Resolution = (u32, u32);
+
+/// The text of `limine.conf`: one entry booting the kernel with the ramdisk and `cmdline`, in
+/// the display mode `resolution` if given (else the one Limine picks, the firmware's).
+fn limine_conf(cmdline: &str, resolution: Option<Resolution>) -> String {
+    // `module_path` as Limine v11's CONFIG.md gives it for the Limine protocol.
+    let mut conf = format!(
+        "timeout: 0\n/Sumi\n    protocol: limine\n    path: boot():/boot/sumi-kernel\n    module_path: boot():/{INITRD}\n    cmdline: {cmdline}\n"
+    );
+    if let Some((width, height)) = resolution {
+        conf.push_str(&format!("    resolution: {width}x{height}\n"));
+    }
+    conf
+}
+
+/// Puts `image` with the kernel command line `cmdline` on a fresh ESP at `files.esp`, to boot
+/// in the display mode `resolution` if given, and gives `files.vars` the firmware's empty
+/// variable store if it has none yet.
+pub fn assemble(
+    root: &Path,
+    image: &Image,
+    cmdline: &str,
+    resolution: Option<Resolution>,
+    files: &Files,
+) -> Result<(), String> {
     if cmdline.contains(['\n', '\r']) {
         return Err("the kernel command line must not contain a newline".into());
     }
@@ -211,11 +235,11 @@ pub fn assemble(root: &Path, image: &Image, cmdline: &str, files: &Files) -> Res
     .map_err(io)?;
     fs::copy(&image.kernel, esp.join("boot/sumi-kernel")).map_err(io)?;
     fs::write(esp.join(INITRD), &image.initrd).map_err(io)?;
-    // `module_path` as Limine v11's CONFIG.md gives it for the Limine protocol.
-    let conf = format!(
-        "timeout: 0\n/Sumi\n    protocol: limine\n    path: boot():/boot/sumi-kernel\n    module_path: boot():/{INITRD}\n    cmdline: {cmdline}\n"
-    );
-    fs::write(esp.join("boot/limine/limine.conf"), conf).map_err(io)?;
+    fs::write(
+        esp.join("boot/limine/limine.conf"),
+        limine_conf(cmdline, resolution),
+    )
+    .map_err(io)?;
 
     let vars = root.join(&files.vars);
     if !vars.exists() {
@@ -229,12 +253,21 @@ pub fn assemble(root: &Path, image: &Image, cmdline: &str, files: &Files) -> Res
 /// shared ESP (`target/sumi/esp`, [`Files::shared`]) with `cmdline`.
 pub fn build(root: &Path, cmdline: &str, ktest: bool, test_ramdisk: bool) -> Result<(), String> {
     let image = compile(root, ktest, test_ramdisk)?;
-    assemble(root, &image, cmdline, &Files::shared())
+    assemble(root, &image, cmdline, None, &Files::shared())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limine_conf_sets_a_resolution_only_when_asked() {
+        let plain = limine_conf("ktest=a", None);
+        assert!(plain.contains("    cmdline: ktest=a\n"), "{plain}");
+        assert!(!plain.contains("resolution"), "{plain}");
+        let wide = limine_conf("ktest=a", Some((1920, 1200)));
+        assert_eq!(wide, format!("{plain}    resolution: 1920x1200\n"));
+    }
 
     #[test]
     fn the_test_ramdisk_swaps_services_conf_only() {
