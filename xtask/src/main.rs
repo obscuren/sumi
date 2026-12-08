@@ -3,6 +3,7 @@
 mod image;
 mod qemu;
 mod runner;
+mod std_toolchain;
 mod user;
 
 use std::fs::{self, File, TryLockError};
@@ -572,6 +573,20 @@ const SERVICES_BOOT: &[qemu::Step] = &[
     I8042_BOUND,
     BLK_BOUND,
     BLK_UP,
+    // Plan 7b: a `std` program started by a supervisor, with and without `args`, and (by
+    // `selftest`'s `std_without_startup`) with no start-up bytes at all.
+    qemu::Step::Seen {
+        tag: "hellostd",
+        text: r#"hello from std: args ["hello-std", "one", "two"], cwd /"#,
+    },
+    qemu::Step::Seen {
+        tag: "hellostd2",
+        text: r#"hello from std: args ["hello-std"], cwd /"#,
+    },
+    qemu::Step::Seen {
+        tag: "hellostd0",
+        text: "hello from std: args [], cwd /",
+    },
     // Review Focus 3: the disk driver restarted in mid-I/O serves again.
     qemu::Step::Seen {
         tag: "selftest",
@@ -614,6 +629,9 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("init", "flaky crashed (killed"),
     ("init", "hogs crashed (exited with 101)"),
     ("init", "hogs crashed (killed"),
+    // A `std` program that ends other than with 0 (`supervisor`'s line for it).
+    ("tests", "hellostd crashed"),
+    ("tests", "hellostd2 crashed"),
     // The steps of a start that `supervisor` pays for itself (its handle table, its quotas): with
     // `hog` filling `hogs`, only its leaf's reserve lets them succeed, so a start may fail only
     // where `hogs`' job or the child's pays (`job`, `leaf`, `spawn`).
@@ -956,6 +974,10 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
         eprintln!("xtask: host tests failed, kernel tests skipped");
         return Ok(ExitCode::FAILURE);
     }
+    if !user_std_host_tests(root, &cargo)? {
+        eprintln!("xtask: user-std host tests failed, kernel tests skipped");
+        return Ok(ExitCode::FAILURE);
+    }
     if let Err(e) = image::clippy(root) {
         eprintln!("xtask: kernel clippy failed, kernel tests skipped: {e}");
         return Ok(ExitCode::FAILURE);
@@ -1109,6 +1131,24 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Runs the host tests of the `user-std` workspace (its `default-members`), if it names any
+/// (plan 7b ruling G4); false if they fail.
+fn user_std_host_tests(root: &Path, cargo: &str) -> Result<bool, String> {
+    let manifest = root.join("user-std/Cargo.toml");
+    let text = fs::read_to_string(&manifest)
+        .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
+    if !std_toolchain::has_host_tests(&text) {
+        println!("xtask: user-std has no host tests yet");
+        return Ok(true);
+    }
+    let status = std::process::Command::new(cargo)
+        .current_dir(root)
+        .args(["test", "--manifest-path", "user-std/Cargo.toml"])
+        .status()
+        .map_err(|e| format!("failed to run cargo test for user-std: {e}"))?;
+    Ok(status.success())
 }
 
 /// The boot of the `should_panic` test `name` (ktest kernel `kt`): it must exit successfully

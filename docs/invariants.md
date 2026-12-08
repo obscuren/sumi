@@ -776,6 +776,12 @@ Fude is built on brush (the Rust bash-compatible shell). Its source lives in the
 *Where:* `third_party/brush/` and `third_party/brush/SUMI.md`, pinned at upstream `cb5e642` (2026-12-04), merged on `main` and into `phase6`. One Sumi patch so far (`d2ff784`, highlighting), listed there.
 *Checked by:* nothing automatic yet; a later check could compare the vendored tree against the pinned upstream commit plus the listed patches. **convention**
 
+**T2. `std` for Sumi is the pinned nightly's library with Sumi's overlay, and every patch is written down.**
+`std` programs (`user-std/`) are built against one pinned Rust nightly's own library sources, never a moving toolchain. Sumi's part is an overlay kept in the repository: whole new files laid over the library (they may not replace an upstream file), and unified diffs against it applied in name order. A notes file records the nightly, why each patch exists, the departures from the spec, and how to bump the nightly: re-apply the patches, fix their conflicts, re-run every test. xtask builds from a copy of that nightly's sysroot named by the nightly and a hash of the overlay and the three Sumi crates `std` uses, so a changed overlay is never built against a stale copy.
+*Why:* `std` is the code every `std` program runs under; without the pin and the written-down patches nobody can tell what it is, or redo it on a newer nightly.
+*Where:* `third_party/rust-std-sumi/NIGHTLY` (`nightly-2026-12-01`), `third_party/rust-std-sumi/SUMI.md`, `third_party/rust-std-sumi/{files,patches}/`, `xtask/src/std_toolchain.rs` (`ensure`).
+*Checked by:* nothing automatic; `ensure` fails if a patch no longer applies or a laid file already exists upstream, which a bump would show. **convention**
+
 ---
 
 ## Trust assumptions

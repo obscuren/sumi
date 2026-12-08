@@ -1,0 +1,12 @@
+[package]
+name = "hello-std"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "hello-std"
+path = "src/main.rs"
+test = false
+bench = false

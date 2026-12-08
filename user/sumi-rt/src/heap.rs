@@ -14,6 +14,10 @@
 //! Growing calls only `vmo_create`, `vmo_map` and `handle_close`, never [`vm`](crate::vm), and
 //! the heap lock is the innermost lock of `sumi-rt` (pre-flight ruling F31): `vm` may allocate
 //! under its own lock, so the order is `vm` → heap, never the reverse.
+//!
+//! A program on `std` has `std`'s heap instead: `dlmalloc` growing over the same
+//! `HEAP_BASE .. VM_BASE` (`third_party/rust-std-sumi/SUMI.md`). A process has one heap, so a
+//! program never has both.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::{self, NonNull};

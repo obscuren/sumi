@@ -20,6 +20,21 @@
 //!    2b. `random` (plan 7b Task 2): `random_get` of 300 bytes in one call is `Invalid` and
 //!    writes nothing; of 256 bytes returns 256 and writes exactly those (not all zero); the
 //!    typed `random_get` fills 300 bytes in two pieces; a buffer at address 0 is `Fault`.
+//!
+//!    2c. `std_without_startup` (plan 7b Review Focus 1): `hello-std` (`/boot/bin/hello-std`,
+//!    a `std` program, in a job below this one's) is spawned as `hellostd0` with only a
+//!    `debug_log` and no start-up bytes: it runs with no arguments and working directory
+//!    `/`, and exits 0 (xtask checks its line `hellostd0  hello from std: args [], cwd /`).
+//!
+//!    2d. `std_start_out_of_memory` (plan 7b Task 1 review): `hello-std` is spawned with no
+//!    handles and a start-up message of about 60 KiB (past the inline buffer `std`'s start
+//!    reads it into first), in a job whose `frames` cap goes up by one per spawn from 1. Each
+//!    spawn is refused (`NoMemory`), or the process is killed (a fault with no frame left), or
+//!    it exits with 102 (`std`'s start had no memory for its thread-local block or for the
+//!    message, `third_party/rust-std-sumi/SUMI.md`) or with 101 (an allocation after the
+//!    start failed: `std`'s abort), until it exits 0; never with another code. It must have exited with 102 under at least as many caps as the message has pages
+//!    (the frames its heap lacked for it; its thread-local block takes one): `std` never starts
+//!    with its handles left unread.
 //! 3. `echo_call`: `call` on `/svc/echo` returns the bytes.
 //!
 //!    3a. `app_allowance` (hardening spec §4.6: allowances are per app): `job_create` of
@@ -157,11 +172,11 @@ use sumi_rt::serve::CONNECTIONS_PER_APP;
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
-    SIG_SIGNALED, STATUS_EXITED, Stamp, bootstrap, call, channel_create, channel_read,
-    channel_write, clock_get, deadline_after, debug_format, debug_write, file, handle_close,
-    handle_duplicate, job_create, job_info, job_kill, ns, port_create, port_wait, process_status,
-    quota_create, quota_used, random_get, random_get_raw, rights, spawn, timer_create, timer_set,
-    vmo_create, vmo_read, vmo_write, wait_async, wait_one,
+    SIG_SIGNALED, STATUS_EXITED, STATUS_KILLED, Stamp, bootstrap, call, channel_create,
+    channel_read, channel_write, clock_get, deadline_after, debug_format, debug_write, file,
+    handle_close, handle_duplicate, job_create, job_info, job_kill, ns, port_create, port_wait,
+    process_status, quota_create, quota_used, random_get, random_get_raw, rights, spawn,
+    timer_create, timer_set, vmo_create, vmo_read, vmo_write, wait_async, wait_one,
 };
 
 const MS: u64 = 1_000_000;
@@ -544,6 +559,110 @@ fn startup_message(env: &Env) -> Result<(), String> {
             second.len()
         )
     })
+}
+
+fn std_without_startup(env: &Env) -> Result<(), String> {
+    let (elf, _) = get_vmo(env, "/boot/bin/hello-std", None)
+        .map_err(|s| format!("GetVmo hello-std: {}", st(s)))?;
+    let limits = JobLimits {
+        processes: 1,
+        ..JobLimits::UNLIMITED
+    };
+    let made = (
+        job_create(env.job, &limits, 0),
+        handle_duplicate(env.log, rights::WRITE | rights::TRANSFER),
+    );
+    let (Ok(job), Ok(log)) = made else {
+        close(&[elf]);
+        return Err("no job or log for hello-std".to_string());
+    };
+    let spawned = spawn(job, elf, &[log], b"debug_log\0", "hellostd0", None, &[]);
+    close(&[elf]);
+    let process = match spawned {
+        Ok((_, p)) => p,
+        Err(e) => {
+            close(&[log, job]);
+            return Err(format!("spawn hello-std: {e:?}"));
+        }
+    };
+    let exited = wait_one(process, SIG_EXITED, deadline()).and_then(|_| process_status(process));
+    let _ = job_kill(job);
+    close(&[process, job]);
+    ensure(
+        exited.is_ok_and(|s| s.state == STATUS_EXITED && s.code == 0),
+        || format!("hello-std ended {exited:?}"),
+    )
+}
+
+/// The exit code of a `std` program whose start had no memory (`std`'s PAL,
+/// `EXIT_NO_MEMORY_AT_START`).
+const STD_EXIT_NO_MEMORY_AT_START: i64 = 102;
+/// The exit code of a `std` program that aborted: a panic, or an allocation that failed.
+const STD_EXIT_ABORT: i64 = 101;
+/// The `frames` cap at which `std_start_out_of_memory` gives up waiting for `hello-std` to run.
+const STD_OOM_FRAMES_MAX: u64 = 1024;
+
+fn std_start_out_of_memory(env: &Env) -> Result<(), String> {
+    let pad = vec![b'p'; 60 * 1024];
+    let startup = encode_startup(&Startup {
+        args: vec![b"hello-std".as_slice(), &pad],
+        env: Vec::new(),
+        cwd: b"/",
+    })?;
+    let (elf, _) = get_vmo(env, "/boot/bin/hello-std", None)
+        .map_err(|s| format!("GetVmo hello-std: {}", st(s)))?;
+    let ramp = || {
+        // Caps under which it exited with 102, and with 101.
+        let (mut no_memory, mut aborted) = (0, 0);
+        for frames in 1..=STD_OOM_FRAMES_MAX {
+            let limits = JobLimits {
+                processes: 1,
+                frames,
+                ..JobLimits::UNLIMITED
+            };
+            let job = job_create(env.job, &limits, 0)
+                .map_err(|e| format!("job_create at {frames} frames: {e:?}"))?;
+            let process = match spawn(job, elf, &[], b"", "hellostdoom", None, &startup) {
+                Ok((_, p)) => p,
+                Err(Error::NoMemory) => {
+                    close(&[job]);
+                    continue;
+                }
+                Err(e) => {
+                    close(&[job]);
+                    return Err(format!("spawn at {frames} frames: {e:?}"));
+                }
+            };
+            let ended =
+                wait_one(process, SIG_EXITED, deadline()).and_then(|_| process_status(process));
+            let _ = job_kill(job);
+            close(&[process, job]);
+            match ended {
+                Ok(s) if s.state == STATUS_KILLED => {}
+                Ok(s) if s.state == STATUS_EXITED && s.code == STD_EXIT_NO_MEMORY_AT_START => {
+                    no_memory += 1;
+                }
+                Ok(s) if s.state == STATUS_EXITED && s.code == STD_EXIT_ABORT => aborted += 1,
+                Ok(s) if s.state == STATUS_EXITED && s.code == 0 => {
+                    let pages = startup.len().div_ceil(PAGE) as u64;
+                    return ensure(no_memory >= pages, || {
+                        format!(
+                            "hello-std ran at {frames} frames, exiting with 102 under {no_memory} \
+                             caps below and with 101 under {aborted} (its message has {pages} \
+                             pages)"
+                        )
+                    });
+                }
+                other => return Err(format!("at {frames} frames hello-std ended {other:?}")),
+            }
+        }
+        Err(format!(
+            "hello-std never ran with up to {STD_OOM_FRAMES_MAX} frames"
+        ))
+    };
+    let result = ramp();
+    close(&[elf]);
+    result
 }
 
 fn random(_env: &Env) -> Result<(), String> {
@@ -2083,11 +2202,13 @@ fn main() -> i64 {
         job,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 23] = [
+    let checks: [(&str, Check); 25] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
         ("startup_message", startup_message),
         ("random", random),
+        ("std_without_startup", std_without_startup),
+        ("std_start_out_of_memory", std_start_out_of_memory),
         ("echo_call", echo_call),
         ("app_allowance", app_allowance),
         ("crashy_backoff_and_give_up", crashy_backoff_and_give_up),

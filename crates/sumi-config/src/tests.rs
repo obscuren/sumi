@@ -940,7 +940,11 @@ fn shipped_configs_load() {
         (Restart::Always, 3, 60)
     );
     let tests: Vec<&str> = test.children_of("tests").map(|n| n.name.as_str()).collect();
-    assert_eq!(tests, ["echo", "keeper", "selftest"]);
+    // `hellostd` and `hellostd2`: a `std` program with and without arguments (plan 7b Task 4).
+    assert_eq!(
+        tests,
+        ["echo", "keeper", "hellostd", "hellostd2", "selftest"]
+    );
     // Its second child runs until `flaky` gives up on the first, so the escalation's `Stop`
     // path runs (final review I2).
     let flaky: Vec<&str> = test.children_of("flaky").map(|n| n.name.as_str()).collect();

@@ -1,0 +1,23 @@
+# Sumi's `std` programs (plan 7b): their own workspace, lock and target directory
+# (`target/user-std`), built by `cargo xtask` with the pinned nightly and Sumi's overlay
+# (`third_party/rust-std-sumi`) for `x86_64-unknown-sumi`, so their dependency trees never
+# enter the kernel workspace's lock.
+#
+# Host-testable crates go in `default-members` (`cargo xtask test` runs `cargo test` here
+# when it names any). There are none yet, and an empty list is an error, so the key is left
+# out (plan 7b ruling G4).
+[workspace]
+resolver = "3"
+members = ["hello-std"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.release]
+panic = "abort"
+debug = false
+
+[profile.dev]
+panic = "abort"

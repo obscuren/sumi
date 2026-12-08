@@ -13,6 +13,10 @@
 //! (`0x6000_0000_0000`, never reused; pre-flight ruling F33) and from the heap below
 //! [`VM_BASE`]. A program that uses it must not map objects at fixed addresses inside its
 //! region.
+//!
+//! A program on `std` also has `std`'s own region for its threads' stacks and thread-local
+//! blocks, from `0x6800_0000_0000` up to `0x8000_0000_0000`, never reused
+//! (`third_party/rust-std-sumi/SUMI.md`); nothing here maps there.
 
 use alloc::vec::Vec;
 

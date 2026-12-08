@@ -1,0 +1,38 @@
+//! `io::Error`'s raw OS errors on Sumi: a kernel error's code (−1 to −12, `sumi_abi::Error`).
+//! There is no `errno`: every system call returns its error.
+
+use sumi_sys::Error;
+
+use crate::{fmt, io};
+
+pub fn errno() -> io::RawOsError {
+    0
+}
+
+pub fn is_interrupted(_code: io::RawOsError) -> bool {
+    // Sumi has no signals: nothing interrupts a call.
+    false
+}
+
+pub fn decode_error_kind(code: io::RawOsError) -> io::ErrorKind {
+    use io::ErrorKind::*;
+    match Error::from_code(i64::from(code)) {
+        Some(Error::BadSyscall) => Unsupported,
+        Some(Error::Fault | Error::Invalid | Error::WrongType) => InvalidInput,
+        Some(Error::BadHandle) => InvalidInput,
+        Some(Error::AccessDenied) => PermissionDenied,
+        Some(Error::NoMemory) => OutOfMemory,
+        Some(Error::ShouldWait) => WouldBlock,
+        Some(Error::PeerClosed) => BrokenPipe,
+        Some(Error::TimedOut) => TimedOut,
+        Some(Error::Busy) => ResourceBusy,
+        Some(Error::ValueChanged) | None => Uncategorized,
+    }
+}
+
+pub fn format_error(code: io::RawOsError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match Error::from_code(i64::from(code)) {
+        Some(e) => fmt::Debug::fmt(&e, f),
+        None => write!(f, "unknown error {code}"),
+    }
+}

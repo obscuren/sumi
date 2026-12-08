@@ -1,0 +1,409 @@
+//! The second toolchain, for `std` programs (consoles spec §15.2, plan 7b Task 4): the pinned
+//! nightly (`third_party/rust-std-sumi/NIGHTLY`) with Sumi's overlay laid over a copy of its
+//! library sources, and the build of `user-std/` with it for `x86_64-unknown-sumi`.
+//!
+//! [`ensure`] makes the copy once per overlay: `target/sumi/toolchain/<nightly>-<hash>/`, the
+//! nightly's whole sysroot cloned (`cp -c` on APFS; a plain copy, about 514 MB, elsewhere),
+//! with Sumi's three crates beside the library (`lib/rustlib/src/rust/sumi/`, the repository's
+//! layout, under a generated workspace manifest), `files/` laid over the library and
+//! `patches/` applied to it. A copied `rustc` finds its sysroot next to itself, so
+//! `-Zbuild-std` builds the overlaid sources. The hash covers everything laid in, so an edit
+//! to the overlay or to one of the crates makes a fresh copy (the stale one is removed).
+//!
+//! xtask never runs `rustup` to install anything: without the nightly (or its `rust-src`) it
+//! fails with the command that installs it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The overlay, relative to the repository root.
+const OVERLAY: &str = "third_party/rust-std-sumi";
+/// The repository's crates `std` depends on, by their paths in the repository (the copy keeps
+/// them under the same paths below `lib/rustlib/src/rust/sumi/`).
+const CRATES: [&str; 3] = ["crates/sumi-abi", "crates/sumi-proto", "user/sumi-sys"];
+/// The library sources in a sysroot.
+const LIBRARY: &str = "lib/rustlib/src/rust/library";
+/// Where the crates go in the copy, beside the library.
+const SUMI_CRATES: &str = "lib/rustlib/src/rust/sumi";
+/// The stamp a finished copy holds.
+const DONE: &str = ".done";
+
+/// A ready copy of the nightly with Sumi's overlay.
+pub struct Toolchain {
+    /// The nightly's name (`nightly-2026-12-01`), for `rustup run`.
+    pub nightly: String,
+    /// The copy's sysroot.
+    pub sysroot: PathBuf,
+}
+
+impl Toolchain {
+    /// The copy's `rustc`.
+    pub fn rustc(&self) -> PathBuf {
+        self.sysroot.join("bin/rustc")
+    }
+}
+
+/// The command that installs `nightly` the way Sumi needs it.
+fn install_command(nightly: &str) -> String {
+    format!("rustup toolchain install {nightly} --profile minimal --component rust-src")
+}
+
+/// Runs `cmd`; its standard output, trimmed, if it succeeds.
+fn output(cmd: &mut Command) -> Result<String, String> {
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run {cmd:?}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{cmd:?} failed with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Runs `cmd`; an error naming it if it fails.
+fn run(cmd: &mut Command) -> Result<(), String> {
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to run {cmd:?}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{cmd:?} failed with {status}"))
+    }
+}
+
+/// Makes (or finds) the copy of the pinned nightly with Sumi's overlay.
+pub fn ensure(root: &Path) -> Result<Toolchain, String> {
+    let overlay = root.join(OVERLAY);
+    let pinned = overlay.join("NIGHTLY");
+    let nightly = fs::read_to_string(&pinned)
+        .map_err(|e| format!("cannot read {}: {e}", pinned.display()))?
+        .trim()
+        .to_owned();
+    let rustup = |args: &[&str]| {
+        let mut cmd = Command::new("rustup");
+        cmd.arg("run").arg(&nightly).args(args);
+        output(&mut cmd)
+    };
+    rustup(&["rustc", "--version"]).map_err(|e| {
+        format!(
+            "the pinned nightly {nightly} is not installed ({e}); install it: {}",
+            install_command(&nightly)
+        )
+    })?;
+    let sysroot = PathBuf::from(rustup(&["rustc", "--print", "sysroot"])?);
+    if !sysroot.join(LIBRARY).join("std/src/lib.rs").is_file() {
+        return Err(format!(
+            "{nightly} has no library sources (rust-src); install them: {}",
+            install_command(&nightly)
+        ));
+    }
+
+    let mut inputs = vec![overlay.clone()];
+    inputs.extend(CRATES.iter().map(|c| root.join(c)));
+    let hash = tree_hash(&nightly, root, &inputs)?;
+    let parent = root.join("target/sumi/toolchain");
+    let name = format!("{nightly}-{hash:016x}");
+    let copy = parent.join(&name);
+    let toolchain = Toolchain {
+        nightly,
+        sysroot: copy.clone(),
+    };
+    if copy.join(DONE).is_file() {
+        return Ok(toolchain);
+    }
+
+    // Stale copies (an older overlay, or this one half made) go first.
+    fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    for entry in fs::read_dir(&parent).map_err(|e| format!("{}: {e}", parent.display()))? {
+        let path = entry
+            .map_err(|e| format!("{}: {e}", parent.display()))?
+            .path();
+        fs::remove_dir_all(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+    }
+    println!("xtask: making the std toolchain {}", copy.display());
+    copy_tree(&sysroot, &copy)?;
+
+    // Sumi's crates, as laid out in the repository, under a workspace that gives them what
+    // they inherit (`version`, `edition`, `license`) from the root manifest.
+    let crates = copy.join(SUMI_CRATES);
+    for c in CRATES {
+        let to = crates.join(c);
+        fs::create_dir_all(to.parent().expect("a crate path has a parent"))
+            .map_err(|e| format!("{}: {e}", to.display()))?;
+        copy_tree(&root.join(c), &to)?;
+    }
+    let manifest = crates_manifest(
+        &fs::read_to_string(root.join("Cargo.toml"))
+            .map_err(|e| format!("cannot read the root Cargo.toml: {e}"))?,
+    )?;
+    fs::write(crates.join("Cargo.toml"), manifest)
+        .map_err(|e| format!("{}: {e}", crates.display()))?;
+
+    let library = copy.join(LIBRARY);
+    lay_files(&overlay.join("files"), &library)?;
+    apply_patches(&overlay.join("patches"), &library)?;
+    fs::write(copy.join(DONE), "").map_err(|e| format!("{}: {e}", copy.display()))?;
+    Ok(toolchain)
+}
+
+/// Copies the directory `from` to `to` (which must not exist): cloned with `cp -c` where the
+/// file system can (APFS), else a plain copy, which it says.
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    let cloned = Command::new("cp")
+        .arg("-cR")
+        .arg(from)
+        .arg(to)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("failed to run cp: {e}"))?;
+    if cloned.success() {
+        return Ok(());
+    }
+    println!(
+        "xtask: cannot clone {} (not APFS?): copying it instead",
+        from.display()
+    );
+    if to.exists() {
+        fs::remove_dir_all(to).map_err(|e| format!("cannot remove {}: {e}", to.display()))?;
+    }
+    run(Command::new("cp").arg("-R").arg(from).arg(to))
+}
+
+/// The manifest of the workspace Sumi's crates sit in, in the copy: those crates as members,
+/// and the root manifest's `[workspace.package]` table (`root_manifest`), which they inherit
+/// from.
+fn crates_manifest(root_manifest: &str) -> Result<String, String> {
+    let mut lines = root_manifest
+        .lines()
+        .skip_while(|l| l.trim() != "[workspace.package]");
+    let header = lines
+        .next()
+        .ok_or("the root Cargo.toml has no [workspace.package]")?;
+    let table: Vec<&str> = lines
+        .take_while(|l| !l.trim_start().starts_with('['))
+        .collect();
+    let members: Vec<String> = CRATES.iter().map(|c| format!("\"{c}\"")).collect();
+    Ok(format!(
+        "# Made by xtask (std_toolchain.rs): Sumi's crates that std depends on.\n[workspace]\nresolver = \"3\"\nmembers = [{}]\n\n{header}\n{}\n",
+        members.join(", "),
+        table.join("\n").trim_end()
+    ))
+}
+
+/// Copies every file under `files` to the same path under `library`, where none may exist
+/// yet (the overlay only adds files; changes to existing ones are patches).
+fn lay_files(files: &Path, library: &Path) -> Result<(), String> {
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let dir = files.join(&rel);
+        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let rel = rel.join(entry.file_name());
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+            if kind.is_dir() {
+                stack.push(rel);
+                continue;
+            }
+            let to = library.join(&rel);
+            if to.exists() {
+                return Err(format!(
+                    "the overlay's {} would replace a library file: make it a patch",
+                    rel.display()
+                ));
+            }
+            fs::create_dir_all(to.parent().expect("a file has a parent"))
+                .map_err(|e| format!("{}: {e}", to.display()))?;
+            fs::copy(entry.path(), &to).map_err(|e| format!("{}: {e}", to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies every `*.patch` in `patches`, in name order, with `git apply` inside `library`.
+/// The copy lies inside the repository's `target/`: `GIT_CEILING_DIRECTORIES` keeps git from
+/// finding the repository, so the patch's paths are taken from `library` (in a repository git
+/// would take them from its root and skip the files outside the current directory).
+fn apply_patches(patches: &Path, library: &Path) -> Result<(), String> {
+    let mut names: Vec<PathBuf> = fs::read_dir(patches)
+        .map_err(|e| format!("{}: {e}", patches.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "patch"))
+        .collect();
+    names.sort();
+    let ceiling = library.parent().expect("the library has a parent");
+    for patch in names {
+        run(Command::new("git")
+            .current_dir(library)
+            .env("GIT_CEILING_DIRECTORIES", ceiling)
+            .args(["apply", "--whitespace=nowarn"])
+            .arg(&patch))
+        .map_err(|e| format!("cannot apply {}: {e}", patch.display()))?;
+    }
+    Ok(())
+}
+
+/// A 64-bit FNV-1a hash over `nightly` and every file under `inputs` (their paths relative to
+/// `root`, lengths and bytes, in path order), so any change to what the copy is made from
+/// names a new copy.
+fn tree_hash(nightly: &str, root: &Path, inputs: &[PathBuf]) -> Result<u64, String> {
+    let mut files = Vec::new();
+    for input in inputs {
+        let mut stack = vec![input.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+                let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+    }
+    files.sort();
+    let mut h = Fnv::new();
+    h.write(nightly.as_bytes());
+    for path in files {
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        h.write(rel.to_string_lossy().as_bytes());
+        h.write(&[0]);
+        h.write(&(bytes.len() as u64).to_le_bytes());
+        h.write(&bytes);
+    }
+    Ok(h.0)
+}
+
+/// 64-bit FNV-1a: stable across Rust releases, unlike `DefaultHasher`.
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Fnv {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
+
+/// Builds the `std` programs `packages` (`(package, bin)` pairs) of `user-std/` with
+/// `toolchain` for `x86_64-unknown-sumi`, release, without debuginfo, into `target/user-std`
+/// (linked at `0x400000` by `user-std.ld`); returns the folder the ELFs are in.
+pub fn build(
+    root: &Path,
+    toolchain: &Toolchain,
+    packages: &[(&str, &str)],
+) -> Result<PathBuf, String> {
+    let script = root.join(OVERLAY).join("user-std.ld");
+    let mut cmd = Command::new("rustup");
+    cmd.current_dir(root)
+        .args(["run", &toolchain.nightly, "cargo", "build"])
+        // Cargo loads a `.json` target only with it (plan 7b ruling G1).
+        .arg("-Zjson-target-spec")
+        .args([
+            "-Zbuild-std=std,panic_abort",
+            "-Zbuild-std-features=compiler-builtins-mem",
+        ])
+        .args(["--release", "--target"])
+        .arg(format!("{OVERLAY}/x86_64-unknown-sumi.json"))
+        .args(["--manifest-path", "user-std/Cargo.toml"])
+        .args(["--target-dir", "target/user-std"])
+        .env("RUSTC", toolchain.rustc())
+        .env("RUSTFLAGS", format!("-C link-arg=-T{}", script.display()))
+        .env("CARGO_PROFILE_RELEASE_DEBUG", "false")
+        .env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
+        // The stable toolchain's, from `cargo xtask`: not for this cargo.
+        .env_remove("CARGO")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    let mut names: Vec<&str> = packages.iter().map(|&(p, _)| p).collect();
+    names.sort_unstable();
+    names.dedup();
+    for p in names {
+        cmd.args(["-p", p]);
+    }
+    for &(_, bin) in packages {
+        cmd.args(["--bin", bin]);
+    }
+    run(&mut cmd)?;
+    Ok(root.join("target/user-std/x86_64-unknown-sumi/release"))
+}
+
+/// Whether the `user-std` workspace manifest `manifest` names host-testable crates: a
+/// non-empty `default-members` (plan 7b ruling G4: without one, `cargo test` there would build
+/// the target programs for the host, and an empty one is an error).
+pub fn has_host_tests(manifest: &str) -> bool {
+    let Some(start) = manifest
+        .lines()
+        .position(|l| l.trim_start().starts_with("default-members"))
+    else {
+        return false;
+    };
+    let rest: String = manifest.lines().skip(start).collect::<Vec<_>>().join("\n");
+    let Some(open) = rest.find('[') else {
+        return false;
+    };
+    let list = &rest[open + 1..];
+    let list = &list[..list.find(']').unwrap_or(list.len())];
+    list.lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .any(|l| l.chars().any(|c| !c.is_whitespace() && c != ','))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_tests_need_a_nonempty_default_members() {
+        assert!(!has_host_tests("[workspace]\nmembers = [\"hello-std\"]\n"));
+        assert!(!has_host_tests(
+            "[workspace]\nmembers = [\"a\"]\ndefault-members = []\n"
+        ));
+        assert!(!has_host_tests("default-members = [\n  # none yet\n]\n"));
+        assert!(has_host_tests("default-members = [\"crates/x\"]\n"));
+        assert!(has_host_tests("default-members = [\n  \"crates/x\",\n]\n"));
+    }
+
+    #[test]
+    fn the_crates_manifest_inherits_the_root_package_table() {
+        let root = "[workspace]\nmembers = [\"x\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[profile.release]\npanic = \"abort\"\n";
+        let m = crates_manifest(root).unwrap();
+        assert!(
+            m.contains("members = [\"crates/sumi-abi\", \"crates/sumi-proto\", \"user/sumi-sys\"]")
+        );
+        assert!(m.ends_with(
+            "[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n"
+        ));
+        assert!(!m.contains("profile"));
+        assert!(crates_manifest("[workspace]\n").is_err());
+    }
+
+    #[test]
+    fn the_hash_follows_names_and_bytes() {
+        let dir = std::env::temp_dir().join(format!("sumi-xtask-hash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::write(dir.join("a/f"), "one").unwrap();
+        let inputs = [dir.join("a")];
+        let first = tree_hash("n", &dir, &inputs).unwrap();
+        assert_eq!(first, tree_hash("n", &dir, &inputs).unwrap());
+        assert_ne!(first, tree_hash("m", &dir, &inputs).unwrap());
+        fs::write(dir.join("a/f"), "two").unwrap();
+        let second = tree_hash("n", &dir, &inputs).unwrap();
+        assert_ne!(first, second);
+        fs::rename(dir.join("a/f"), dir.join("a/g")).unwrap();
+        assert_ne!(second, tree_hash("n", &dir, &inputs).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
