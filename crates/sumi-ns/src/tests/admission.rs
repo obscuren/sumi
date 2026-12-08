@@ -1,19 +1,21 @@
 //! Host tests of the serving helper's open admission ([`Admission`], spec §10.2, §11.2): the
-//! `on_behalf_of` trust gate, which app counts, and the per-app cap (hardening §4.6). The
-//! fixture's `stamp(pid)` puts each pid in an app of its own (the app id is the pid);
-//! `stamp_in` puts several in one.
+//! `on_behalf_of` trust gate, which app counts, and the per-app cap (hardening §4.6); and the
+//! node connections whose `on_behalf_of` is trusted too (plan 7d Task 1: [`trusted`],
+//! [`node_publication`]). The fixture's `stamp(pid)` puts each pid in an app of its own (the
+//! app id is the pid); `stamp_in` puts several in one.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::vec;
 use std::vec::Vec;
 
 use sumi_abi::{Error, Stamp};
-use sumi_proto::dir::NODE;
+use sumi_proto::dir::{NODE, Open};
 use sumi_proto::header::HEADER_LEN;
 use sumi_proto::{BAD_MESSAGE, BAD_PATH, NOT_FOUND, Status, from_error, kind};
 
 use crate::CONNECTIONS_PER_APP;
-use crate::admission::{Admission, serve_failure};
+use crate::admission::{Admission, is_trusted_node, node_publication, serve_failure, trusted};
 use crate::server::{Next, Op};
 
 use super::handler::{open_msg, stamp, stamp_in};
@@ -23,15 +25,27 @@ const CLIENT: u64 = 20;
 const FORGED: u64 = 4242;
 
 /// Admits `msg` (one handle) as `stamp`, accepting whatever passes as a file; what the handler
-/// saw of `on_behalf_of` (`None` if it was not asked).
+/// saw of `on_behalf_of` (`None` if it was not asked). `on_behalf_of` is trusted where it came
+/// (`on_outgoing`), as on `outgoing` itself.
 fn admit(
     a: &mut Admission,
     msg: &[u8],
     on_outgoing: bool,
     stamp: &Stamp,
 ) -> (Result<u64, Status>, Option<Option<u64>>) {
+    admit_trusting(a, msg, on_outgoing, on_outgoing, stamp)
+}
+
+/// [`admit`] with `on_behalf_of` trusted or not apart from where the open came.
+fn admit_trusting(
+    a: &mut Admission,
+    msg: &[u8],
+    on_outgoing: bool,
+    trusted: bool,
+    stamp: &Stamp,
+) -> (Result<u64, Status>, Option<Option<u64>>) {
     let seen = Cell::new(None);
-    let result = a.open(msg, 1, on_outgoing, stamp, |open| {
+    let result = a.open(msg, 1, on_outgoing, trusted, stamp, |open| {
         seen.set(Some(open.on_behalf_of.map(|s| s.pid)));
         Ok(kind::FILE)
     });
@@ -70,7 +84,7 @@ fn a_node_open_is_admitted_only_on_outgoing() {
     let mut a = Admission::new();
     let msg = open_msg(NODE, "kbd", None);
     let asked = Cell::new(false);
-    let result = a.open(&msg, 1, false, &stamp(CLIENT), |_| {
+    let result = a.open(&msg, 1, false, false, &stamp(CLIENT), |_| {
         asked.set(true);
         Ok(kind::DIR)
     });
@@ -88,7 +102,7 @@ fn a_node_open_is_admitted_only_on_outgoing() {
     }
     // On outgoing the handler sees it, flags and all.
     let flags = Cell::new(None);
-    let result = a.open(&msg, 1, true, &stamp(NSD), |open| {
+    let result = a.open(&msg, 1, true, true, &stamp(NSD), |open| {
         flags.set(Some(open.flags));
         Ok(kind::DIR)
     });
@@ -99,6 +113,96 @@ fn a_node_open_is_admitted_only_on_outgoing() {
         admit(&mut a, &open_msg(0, "kbd", None), false, &stamp(CLIENT)).0,
         Ok(CLIENT)
     );
+}
+
+/// Plan 7d Task 1 (ruling K1): whether `on_behalf_of` is trusted is the caller's flag, apart
+/// from where the open came. Trusted, the handler sees it and it counts for its app; not
+/// trusted, it is dropped and the stamp's app counts. `NODE` still needs `outgoing` itself:
+/// trust on a node connection does not let that connection open another node.
+#[test]
+fn admission_trusts_given_flag() {
+    let mut a = Admission::new();
+    let forwarded = open_msg(0, "", Some(stamp(33)));
+    // On a node connection nsd alone holds: trusted, not `outgoing`.
+    let (app, seen) = admit_trusting(&mut a, &forwarded, false, true, &stamp(NSD));
+    assert_eq!((app, seen), (Ok(33), Some(Some(33))));
+    assert_eq!((a.count(33), a.count(NSD)), (1, 0));
+    // The same open on a connection that is not trusted.
+    let (app, seen) = admit_trusting(&mut a, &forwarded, false, false, &stamp(CLIENT));
+    assert_eq!((app, seen), (Ok(CLIENT), Some(None)));
+    assert_eq!((a.count(33), a.count(CLIENT)), (1, 1));
+    // `outgoing` with the flag off drops it too (the flag decides, not the place).
+    let (app, seen) = admit_trusting(&mut a, &forwarded, true, false, &stamp(NSD));
+    assert_eq!((app, seen), (Ok(NSD), Some(None)));
+    // A `NODE` open on a trusted node connection is still refused before the handler.
+    for msg in [
+        open_msg(NODE, "admin", Some(stamp(33))),
+        open_msg(NODE, "", None),
+    ] {
+        let (result, seen) = admit_trusting(&mut a, &msg, false, true, &stamp(NSD));
+        assert_eq!((result, seen), (Err(from_error(Error::AccessDenied)), None));
+    }
+    assert_eq!((a.count(33), a.count(NSD)), (1, 1));
+}
+
+/// A connection accepted from a `NODE` open that arrived on `outgoing` is a node connection
+/// whose other end only `nsd` holds: `on_behalf_of` on the opens it carries is trusted, as on
+/// `outgoing` itself.
+#[test]
+fn node_conn_from_outgoing_trusted() {
+    let mut nodes = BTreeSet::new();
+    assert!(is_trusted_node(None, NODE));
+    nodes.insert(5);
+    assert!(trusted(Some(5), &nodes));
+    assert!(trusted(None, &nodes));
+    // Once it closes, its key is no longer one.
+    nodes.remove(&5);
+    assert!(!trusted(Some(5), &nodes));
+}
+
+/// A `NODE` open that came on a connection the service accepted (never admitted, N4; and if
+/// it were, not from `outgoing`) makes no trusted connection, nor does one on a node
+/// connection.
+#[test]
+fn node_conn_from_client_not_trusted() {
+    let mut nodes = BTreeSet::new();
+    nodes.insert(5);
+    assert!(!is_trusted_node(Some(7), NODE));
+    assert!(!is_trusted_node(Some(5), NODE));
+    assert!(!trusted(Some(7), &nodes));
+    assert!(!trusted(Some(6), &nodes));
+}
+
+/// A plain open on `outgoing` (a service's own path) makes an ordinary connection: anyone the
+/// namespace lets open the path holds its client end, so it is not trusted.
+#[test]
+fn plain_conn_not_trusted() {
+    let nodes = BTreeSet::new();
+    assert!(!is_trusted_node(None, 0));
+    assert!(!is_trusted_node(Some(7), 0));
+    assert!(!trusted(Some(8), &nodes));
+}
+
+/// The supervisor's half of the trust (`supervise::publish_node`): the `NODE` open it writes
+/// on the service's `outgoing` carries the new connection's server end and nothing else, and
+/// the client end goes only in the bind to `nsd`, so nobody but `nsd` keeps it.
+#[test]
+fn publish_node_moves_client() {
+    const CLIENT_END: u64 = 101;
+    const SERVER_END: u64 = 202;
+    let p = node_publication("admin", CLIENT_END, SERVER_END).unwrap();
+    assert_eq!(p.open_handles, [SERVER_END]);
+    assert_eq!(p.bind_handles, [CLIENT_END]);
+    assert!(!p.open_handles.contains(&CLIENT_END));
+    assert!(!p.bind_handles.contains(&SERVER_END));
+    let open = Open::decode(&p.open).unwrap();
+    assert_eq!(
+        (open.flags, open.path, open.on_behalf_of),
+        (NODE, "admin", None)
+    );
+    // A name no open can carry is an error, and the caller keeps both ends to close.
+    let long = "x".repeat(70_000);
+    assert!(node_publication(&long, CLIENT_END, SERVER_END).is_err());
 }
 
 #[test]
@@ -179,7 +283,7 @@ fn a_refused_open_counts_for_nothing() {
     let mut a = Admission::new();
     let msg = open_msg(0, "nothing", None);
     for _ in 0..2 * CONNECTIONS_PER_APP {
-        let result = a.open(&msg, 1, false, &stamp(CLIENT), |_| Err(NOT_FOUND));
+        let result = a.open(&msg, 1, false, false, &stamp(CLIENT), |_| Err(NOT_FOUND));
         assert_eq!(result.err(), Some(NOT_FOUND));
     }
     assert_eq!(a.count(CLIENT), 0);
@@ -196,7 +300,7 @@ fn a_refused_open_counts_for_nothing() {
     ];
     for (msg, handles, want) in bad {
         let asked = Cell::new(false);
-        let result = a.open(&msg, handles, true, &stamp(CLIENT), |_| {
+        let result = a.open(&msg, handles, true, true, &stamp(CLIENT), |_| {
             asked.set(true);
             Ok(kind::FILE)
         });

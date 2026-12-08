@@ -27,7 +27,8 @@ use sumi_abi::{
 use sumi_config::{
     DEFAULT_CHILD_SHARE, Grant, Kind, Node, SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES,
 };
-use sumi_proto::{Status, dir, from_error};
+use sumi_ns::admission::node_publication;
+use sumi_proto::{Status, from_error};
 use sumi_supervise::{Action, ChildSpec, ChildState, Ended, Policy, Supervisor};
 
 use crate::{
@@ -548,23 +549,26 @@ pub const SUPERVISOR_PROGRAM: &str = "/boot/bin/supervisor";
 /// Publishes the node `name` of a driver at `path` (ruling F38): sends `Open(name, NODE)` with
 /// a fresh channel's server end on `outgoing` (the child's mount connection, pipelined) and
 /// binds the new connection's client end at `path` through `scope`.
+///
+/// The service trusts `on_behalf_of` on that node connection (N4; plan 7d Task 1) because
+/// only `nsd` holds its client end: the supervisor keeps neither end (the messages and their
+/// handles are `sumi_ns::admission::node_publication`'s, host-tested). If the open cannot be
+/// sent both ends are closed here; `ns::bind` gives the client end away whatever happens (it
+/// closes it itself if the bind message cannot be encoded or written).
 fn publish_node(outgoing: Handle, scope: Handle, name: &str, path: &str) -> Result<(), Status> {
     let (client, server) = channel_create().map_err(from_error)?;
-    let open = dir::Open {
-        flags: dir::NODE,
-        path: name,
-        on_behalf_of: None,
-    };
-    // Sized by the encoder (Task 11 minor 6): `sumi-proto` pins `encoded_len` to `encode`.
-    let mut buf = alloc::vec![0u8; open.encoded_len()];
-    let sent = open
-        .encode(&mut buf)
-        .and_then(|n| channel_write(outgoing, &buf[..n], &[server]).map_err(from_error));
-    if let Err(status) = sent {
-        close(&[client, server]);
-        return Err(status);
+    let sent = node_publication(name, client, server).and_then(|p| {
+        channel_write(outgoing, &p.open, &p.open_handles)
+            .map(|()| p.bind_handles)
+            .map_err(from_error)
+    });
+    match sent {
+        Ok([node]) => ns::bind(scope, path, node, deadline_after(REQUEST_NS)),
+        Err(status) => {
+            close(&[client, server]);
+            Err(status)
+        }
     }
-    ns::bind(scope, path, client, deadline_after(REQUEST_NS))
 }
 
 /// Stops a running instance: kills its job (everything it started dies with it) and waits up

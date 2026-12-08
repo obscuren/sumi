@@ -400,7 +400,8 @@ fn every_message_has_its_ordinal() {
     assert_eq!(
         one(&|b| Grant {
             name: "i8042",
-            action: devices::ACTION_RESTART
+            action: devices::ACTION_RESTART,
+            app: 7,
         }
         .encode(b)),
         devices::GRANT
@@ -1039,7 +1040,8 @@ fn devices_control() {
         Grant,
         Grant {
             name: "i8042",
-            action: devices::ACTION_RESTART
+            action: devices::ACTION_RESTART,
+            app: 42,
         }
     );
     // Any action decodes: the device manager decides which it supports.
@@ -1048,7 +1050,8 @@ fn devices_control() {
         Grant,
         Grant {
             name: "virtio-blk",
-            action: u32::MAX
+            action: u32::MAX,
+            app: u64::MAX,
         }
     );
     let mut buf = vec![0u8; 4096];

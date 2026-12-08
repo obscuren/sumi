@@ -1090,7 +1090,8 @@ fn shipped_configs_load() {
     );
     let tests: Vec<&str> = test.children_of("tests").map(|n| n.name.as_str()).collect();
     // `hellostd` and `hellostd2`: a `std` program with and without arguments (plan 7b Task 4);
-    // `stdrules`: `std`'s threads, locks and time (plan 7b Task 5).
+    // `stdrules`: `std`'s threads, locks and time (plan 7b Task 5); `adminprobe`: a second app
+    // holding `/admin/devices` (plan 7d Task 1).
     assert_eq!(
         tests,
         [
@@ -1099,6 +1100,7 @@ fn shipped_configs_load() {
             "hellostd",
             "hellostd2",
             "stdrules",
+            "adminprobe",
             "selftest"
         ]
     );
@@ -1407,7 +1409,8 @@ fn admin_devices_is_in_no_shipped_view() {
         .map(|n| n.name.as_str())
         .collect();
     assert_eq!(publishers, ["devd"]);
-    // The test configuration gives it to `tests` and `selftest` only.
+    // The test configuration gives it to `tests`, `selftest` and `selftest`'s second app
+    // (plan 7d Task 1, ruling K3) only.
     let test = load(include_str!("../../../user/testconf/services.conf")).unwrap();
     let holders: Vec<&str> = test
         .nodes
@@ -1415,7 +1418,7 @@ fn admin_devices_is_in_no_shipped_view() {
         .filter(|n| n.view_keeps().into_iter().any(|k| inside(ADMIN, k)))
         .map(|n| n.name.as_str())
         .collect();
-    assert_eq!(holders, ["tests", "selftest"]);
+    assert_eq!(holders, ["tests", "adminprobe", "selftest"]);
 }
 
 /// D8: the marks connection is in no view of the shipped or test configurations but the
