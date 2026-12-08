@@ -12,7 +12,9 @@
 //!   node `TimerQueue::take_due` looks at;
 //! - each observation the walks of an observer list pass (`ObserverList::notify`, `cancel`,
 //!   `observe`), and each packet `Port::post` links;
-//! - each node a futex wake's walk of its bucket visits (`futex::wake`).
+//! - each node a futex wake's walk of its bucket visits (`futex::wake`);
+//! - each list operation and each split or merge of the kernel heap (`mm::heap`): at most
+//!   [`HEAP_STEP_BUDGET`] per allocation or free, counted inside whatever hold allocates.
 //!
 //! [`measure`] counts the steps a stretch of code takes on its core, with interrupts off. The
 //! timer tick and the device-interrupt handler measure their own interrupts-off work and keep
@@ -23,9 +25,9 @@
 //!
 //! The budgets are constants, whatever users hold (invariant L7): a tick or a device interrupt
 //! takes at most 8 steps, and a deferred-work thread holds a lock for at most one walk of a full
-//! observer list ([`OBSERVERS_PER_OBJECT`]) plus 64 (a heap operation's worth, or a batch of
-//! waiters a wake takes off a list). The test [`interrupts_off_budget`](tests) fills every limit
-//! at once, with threads waiting on the objects it fires, and checks all three;
+//! observer list ([`OBSERVERS_PER_OBJECT`]) plus 64 (a timer-heap operation's worth, or a batch
+//! of waiters a wake takes off a list). The test [`interrupts_off_budget`](tests) fills every
+//! limit at once, with threads waiting on the objects it fires, and checks all three;
 //! `teardown_cancels_handle_by_handle` checks a process's teardown against the same hold
 //! budget. The system calls that used to walk what users hold with a lock held are checked in
 //! a thread [`measure_holds_here`] names: a futex wake (`futex_wake_holds_bounded`), closing a
@@ -48,8 +50,12 @@ pub const TICK_STEP_BUDGET: u64 = 8;
 /// The most steps one device interrupt's handler may take.
 pub const IRQ_STEP_BUDGET: u64 = 8;
 /// The most steps a deferred-work thread may take while it holds any one `IrqSpinLock`: one
-/// walk of a full observer list, plus a heap operation's worth.
+/// walk of a full observer list, plus a timer-heap operation's worth.
 pub const DEFERRED_HOLD_BUDGET: u64 = OBSERVERS_PER_OBJECT as u64 + 64;
+/// The most steps one kernel-heap allocation or free may take (`mm::heap`): a list operation
+/// and a split (or a merge) for each of the 14 orders below the top, plus the slab page's own
+/// list operations.
+pub const HEAP_STEP_BUDGET: u64 = 2 * 15 + 2;
 
 /// Each core's steps so far. Relaxed throughout: a core reads and writes only its own, with
 /// interrupts off (see [`step`]).

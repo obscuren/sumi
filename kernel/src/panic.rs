@@ -23,6 +23,12 @@ const NONE: u32 = u32::MAX;
 /// CPUID gives on any core at any time, even before its per-CPU data exists.
 static PANICKING: AtomicU32 = AtomicU32::new(NONE);
 
+/// Whether a core has begun a panic. From then on a lock that a halted core may hold, or hold
+/// a ticket for, is only tried, never waited for (the kernel heap's: `mm::heap`).
+pub fn in_progress() -> bool {
+    PANICKING.load(Ordering::SeqCst) != NONE
+}
+
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     interrupts::disable();
