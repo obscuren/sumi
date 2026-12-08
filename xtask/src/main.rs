@@ -420,10 +420,10 @@ const BLK_UP: qemu::Step = qemu::Step::Seen {
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
 /// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost boot asks for another), the random
-/// source seeded from the CPU's instructions, the ramdisk, the namespace service (`nsd`) that `init` starts, the `cores` demo that the
-/// `apps` supervisor starts from `etc/services.conf`, and (in any order) the device manager's
-/// PS/2 and virtio disk drivers and the `devdemo` lines that show the disk read through
-/// `/dev/blk0` and a call to `/svc/echo`.
+/// source seeded from the CPU's instructions, the ramdisk, the namespace service (`nsd`) that
+/// `init` starts, the `cores` demo that the `apps` supervisor starts from `etc/services.conf`,
+/// and (in any order) the device manager's PS/2 and virtio disk drivers and the `devdemo` lines
+/// that show the disk read through `/dev/blk0` and a call to `/svc/echo`.
 const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "fb",
@@ -579,12 +579,36 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         tag: "hellostd",
         text: r#"hello from std: args ["hello-std", "one", "two"], cwd /"#,
     },
+    // The only boot check that `std`'s random keys work (a `HashMap` seeds from `random_get`).
+    qemu::Step::Seen {
+        tag: "hellostd",
+        text: "a HashMap of 3 entries",
+    },
+    // `std::process::exit` logs the unfinished last line (it skips `main`'s return).
+    qemu::Step::Seen {
+        tag: "hellostd",
+        text: "goodbye from std",
+    },
     qemu::Step::Seen {
         tag: "hellostd2",
         text: r#"hello from std: args ["hello-std"], cwd /"#,
     },
     qemu::Step::Seen {
         tag: "hellostd0",
+        text: "hello from std: args [], cwd /",
+    },
+    // Plan 7b Review Focus 2: garbled start-up bytes are refused with one warning, and the
+    // process runs with the empty start-up (`selftest`'s `startup_garbled`).
+    qemu::Step::Seen {
+        tag: "startup_bad",
+        text: "startup message refused: BAD_MESSAGE",
+    },
+    qemu::Step::Seen {
+        tag: "hellostdbad",
+        text: "startup message refused: BAD_MESSAGE",
+    },
+    qemu::Step::Seen {
+        tag: "hellostdbad",
         text: "hello from std: args [], cwd /",
     },
     // Plan 7b Tasks 5 and 6: `std`'s threads, thread-locals, locks and time, files, processes

@@ -5,13 +5,19 @@
 //! not hold it prints `<case> FAILED: <reason>` and exits 1, which `supervisor` logs as
 //! `stdrules crashed (exited with 1)` and xtask fails the boot on.
 //!
-//! - `threads_count`: 4 threads each add 1 to a `Mutex<u64>` 10 000 times: 40 000.
+//! - `threads_count`: 4 threads, released together by a `Barrier`, each add 1 to a `Mutex<u64>`
+//!   10 000 times: 40 000.
 //! - `condvar_ping_pong`: the main thread and one other hand a turn back and forth 1000
 //!   times through a `Mutex` and a `Condvar` (each wait bounded by [`WAIT`]).
 //! - `thread_local_distinct`: 4 threads, running together, each count a `thread_local!`
 //!   counter to their own total and see only it; the main thread's stays 0. A lazily made
 //!   `thread_local!` value with `Drop` is made 4 times and dropped 4 times once the 4 joins
 //!   have returned (plan 7b ruling G11: each thread runs its destructors before it ends).
+//! - `tdata_initial_values` (invariant T3): thread-locals with a non-zero const initialiser (the
+//!   program's `.tdata`), one of them over-aligned (64), hold their initial values and their
+//!   alignment on the main thread and on 4 threads, each before any write to them.
+//! - `timed_wait_times_out`: `Condvar::wait_timeout(50 ms)` with nothing to notify it reports
+//!   `timed_out()`, after at least 50 ms (a timed futex wait, `deadline_after`).
 //! - `sleep_at_least`: `sleep(50 ms)` takes at least 50 ms by `Instant`.
 //! - `once_runs_once`: 8 threads released together race a `OnceLock`: its initialiser runs
 //!   once and all 8 see its value.
@@ -59,7 +65,9 @@
 //! - `one_heap`: this program links `sumi-rt` (feature `std`), which then has no heap of its
 //!   own: a large block straight from `std`'s heap (`System`) is still given, apart from a
 //!   global allocation and from what `sumi-rt` allocated. With two heaps, both growing from
-//!   `HEAP_BASE`, the second to map there would fail.
+//!   `HEAP_BASE`, the second to map there would fail. The case cannot fail on its own: with
+//!   `sumi-rt`'s allocator linked in, this program would abort (101) the first time `std`
+//!   grows its heap, so the boot's `stdrules crashed` line is the real check.
 
 #![feature(sumi_ext)]
 
@@ -94,6 +102,8 @@ const CASES: &[(&str, Case)] = &[
     ("threads_count", threads_count),
     ("condvar_ping_pong", condvar_ping_pong),
     ("thread_local_distinct", thread_local_distinct),
+    ("tdata_initial_values", tdata_initial_values),
+    ("timed_wait_times_out", timed_wait_times_out),
     ("sleep_at_least", sleep_at_least),
     ("once_runs_once", once_runs_once),
     ("instant_monotonic", instant_monotonic),
@@ -154,10 +164,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn threads_count() -> Result<(), String> {
     let count = Arc::new(Mutex::new(0u64));
+    // Released together: without the barrier a thread could finish before the next one
+    // starts, and a broken lock would pass.
+    let start = Arc::new(Barrier::new(4));
     let mut threads = Vec::new();
     for _ in 0..4 {
-        let count = Arc::clone(&count);
+        let (count, start) = (Arc::clone(&count), Arc::clone(&start));
         threads.push(spawn(move || {
+            start.wait();
             for _ in 0..10_000 {
                 *lock(&count) += 1;
             }
@@ -280,6 +294,81 @@ fn thread_local_distinct() -> Result<(), String> {
         return Err(format!(
             "thread-local values made {made} times and dropped {dropped} times, not 4 and 4"
         ));
+    }
+    Ok(())
+}
+
+/// A value the program's `.tdata` holds: over-aligned, so its thread-local area needs more than
+/// the word alignment the thread pointer has.
+#[repr(align(64))]
+struct Wide(Cell<u64>);
+
+thread_local! {
+    static SEEDED: Cell<u64> = const { Cell::new(0x5eed_1234_abcd) };
+    static WIDE: Wide = const { Wide(Cell::new(0x71de_0000_0001)) };
+}
+
+/// Checks `SEEDED` and `WIDE` on this thread: their initial values and `WIDE`'s alignment,
+/// then that writes stay on this thread's copy.
+fn check_tdata(who: &str) -> Result<(), String> {
+    let seeded = SEEDED.get();
+    if seeded != 0x5eed_1234_abcd {
+        return Err(format!("{who}: a thread-local starts as {seeded:#x}"));
+    }
+    WIDE.with(|w| {
+        let at = std::ptr::from_ref(w) as usize;
+        if !at.is_multiple_of(64) {
+            return Err(format!("{who}: an align(64) thread-local sits at {at:#x}"));
+        }
+        if w.0.get() != 0x71de_0000_0001 {
+            return Err(format!(
+                "{who}: the over-aligned one starts as {:#x}",
+                w.0.get()
+            ));
+        }
+        Ok(())
+    })?;
+    SEEDED.set(1);
+    WIDE.with(|w| w.0.set(2));
+    Ok(())
+}
+
+fn tdata_initial_values() -> Result<(), String> {
+    // The main thread first (no other case touches these two), then threads that read before
+    // they write, started together.
+    check_tdata("the main thread")?;
+    let start = Arc::new(Barrier::new(4));
+    let mut threads = Vec::new();
+    for k in 0..4 {
+        let start = Arc::clone(&start);
+        threads.push(spawn(move || {
+            start.wait();
+            check_tdata(&format!("thread {k}"))
+        })?);
+    }
+    for t in threads {
+        join(t)??;
+    }
+    if SEEDED.get() != 1 {
+        return Err("a thread's write reached the main thread's copy".to_string());
+    }
+    Ok(())
+}
+
+fn timed_wait_times_out() -> Result<(), String> {
+    let asked = Duration::from_millis(50);
+    let lock = Mutex::new(());
+    let turned = Condvar::new();
+    let start = Instant::now();
+    let (_guard, result) = turned
+        .wait_timeout(lock.lock().unwrap_or_else(PoisonError::into_inner), asked)
+        .unwrap_or_else(PoisonError::into_inner);
+    let took = start.elapsed();
+    if !result.timed_out() {
+        return Err("a wait nothing notified did not time out".to_string());
+    }
+    if took < asked {
+        return Err(format!("wait_timeout({asked:?}) took {took:?}"));
     }
     Ok(())
 }

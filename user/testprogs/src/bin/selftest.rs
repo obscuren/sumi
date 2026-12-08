@@ -26,15 +26,21 @@
 //!    `debug_log` and no start-up bytes: it runs with no arguments and working directory
 //!    `/`, and exits 0 (xtask checks its line `hellostd0  hello from std: args [], cwd /`).
 //!
+//!    2c'. `startup_garbled` (plan 7b Review Focus 2): `startup_child` (as `startup_bad`) and
+//!    `hello-std` (as `hellostdbad`) are spawned with start-up bytes cut one byte short: each
+//!    runs with no arguments, no environment and working directory `/`, and logs `startup
+//!    message refused: BAD_MESSAGE` (xtask checks the lines).
+//!
 //!    2d. `std_start_out_of_memory` (plan 7b Task 1 review): `hello-std` is spawned with no
 //!    handles and a start-up message of about 60 KiB (past the inline buffer `std`'s start
 //!    reads it into first), in a job whose `frames` cap goes up by one per spawn from 1. Each
 //!    spawn is refused (`NoMemory`), or the process is killed (a fault with no frame left), or
 //!    it exits with 102 (`std`'s start had no memory for its thread-local block or for the
 //!    message, `third_party/rust-std-sumi/SUMI.md`) or with 101 (an allocation after the
-//!    start failed: `std`'s abort), until it exits 0; never with another code. It must have exited with 102 under at least as many caps as the message has pages
-//!    (the frames its heap lacked for it; its thread-local block takes one): `std` never starts
-//!    with its handles left unread.
+//!    start failed: `std`'s abort), until it exits 0; never with another code. It must have
+//!    exited with 102 under at least as many caps as the message has pages (the frames its heap
+//!    lacked for it; its thread-local block takes one): `std` never starts with its handles
+//!    left unread.
 //! 3. `echo_call`: `call` on `/svc/echo` returns the bytes.
 //!
 //!    3a. `app_allowance` (hardening spec §4.6: allowances are per app): `job_create` of
@@ -477,6 +483,17 @@ fn startup_round(
     startup: &[u8],
     over: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
+    startup_round_named(env, elf, "startup_child", startup, over)
+}
+
+/// [`startup_round`] with the child's process name `name`.
+fn startup_round_named(
+    env: &Env,
+    elf: Handle,
+    name: &str,
+    startup: &[u8],
+    over: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     let limits = JobLimits {
         processes: 1,
         ..JobLimits::UNLIMITED
@@ -490,17 +507,7 @@ fn startup_round(
         return Err("no job, channel or log for startup_child".to_string());
     };
     let handles = [log, theirs];
-    let spawn_with = |bytes: &[u8]| {
-        spawn(
-            job,
-            elf,
-            &handles,
-            STARTUP_NAMES,
-            "startup_child",
-            None,
-            bytes,
-        )
-    };
+    let spawn_with = |bytes: &[u8]| spawn(job, elf, &handles, STARTUP_NAMES, name, None, bytes);
     if let Some(over) = over {
         let refused = spawn_with(over);
         if refused.map(|_| ()) != Err(Error::Invalid) {
@@ -562,6 +569,12 @@ fn startup_message(env: &Env) -> Result<(), String> {
 }
 
 fn std_without_startup(env: &Env) -> Result<(), String> {
+    std_hello(env, "hellostd0", &[])
+}
+
+/// Spawns `hello-std` as `name` with only a `debug_log` and the start-up bytes `startup`; it
+/// must exit 0.
+fn std_hello(env: &Env, name: &str, startup: &[u8]) -> Result<(), String> {
     let (elf, _) = get_vmo(env, "/boot/bin/hello-std", None)
         .map_err(|s| format!("GetVmo hello-std: {}", st(s)))?;
     let limits = JobLimits {
@@ -576,7 +589,7 @@ fn std_without_startup(env: &Env) -> Result<(), String> {
         close(&[elf]);
         return Err("no job or log for hello-std".to_string());
     };
-    let spawned = spawn(job, elf, &[log], b"debug_log\0", "hellostd0", None, &[]);
+    let spawned = spawn(job, elf, &[log], b"debug_log\0", name, None, startup);
     close(&[elf]);
     let process = match spawned {
         Ok((_, p)) => p,
@@ -592,6 +605,43 @@ fn std_without_startup(env: &Env) -> Result<(), String> {
         exited.is_ok_and(|s| s.state == STATUS_EXITED && s.code == 0),
         || format!("hello-std ended {exited:?}"),
     )
+}
+
+/// Start-up bytes the spawner garbled (plan 7b Review Focus 2, Task 1 review): a valid message
+/// short of its last byte, so it is refused whatever it holds.
+fn garbled_startup() -> Result<Vec<u8>, String> {
+    let mut bytes = encode_startup(&Startup {
+        args: vec![b"garbled".as_slice(), b"one"],
+        env: vec![(b"X".as_slice(), b"1".as_slice())],
+        cwd: b"/boot",
+    })?;
+    ensure(Startup::decode(&bytes).is_ok(), || {
+        "the message to garble does not decode".to_string()
+    })?;
+    bytes.pop();
+    ensure(Startup::decode(&bytes).is_err(), || {
+        "the garbled message decodes".to_string()
+    })?;
+    Ok(bytes)
+}
+
+/// `startup_garbled`: a `no_std` child (`startup_child`, spawned as `startup_bad`) and a `std`
+/// one (`hello-std`, as `hellostdbad`) started with garbled start-up bytes run with no
+/// arguments, no environment and working directory `/` (`startup_child` reports what it
+/// decoded; `hello-std` exits 0, and xtask checks its line), and each logs `startup message
+/// refused: BAD_MESSAGE` once (xtask checks the lines, which carry the process names).
+fn startup_garbled(env: &Env) -> Result<(), String> {
+    let bad = garbled_startup()?;
+    let (elf, _) = get_vmo(env, "/boot/bin/startup_child", None)
+        .map_err(|s| format!("GetVmo startup_child: {}", st(s)))?;
+    let round = startup_round_named(env, elf, "startup_bad", &bad, None);
+    close(&[elf]);
+    let report = round?;
+    let back = Startup::decode(&report).map_err(|s| format!("the report: {}", st(s)))?;
+    ensure(back == Startup::empty(), || {
+        format!("startup_child with garbled bytes decoded {back:?}")
+    })?;
+    std_hello(env, "hellostdbad", &bad)
 }
 
 /// The exit code of a `std` program whose start had no memory (`std`'s PAL,
@@ -2202,12 +2252,13 @@ fn main() -> i64 {
         job,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 25] = [
+    let checks: [(&str, Check); 26] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
         ("startup_message", startup_message),
         ("random", random),
         ("std_without_startup", std_without_startup),
+        ("startup_garbled", startup_garbled),
         ("std_start_out_of_memory", std_start_out_of_memory),
         ("echo_call", echo_call),
         ("app_allowance", app_allowance),
