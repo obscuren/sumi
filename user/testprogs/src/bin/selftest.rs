@@ -629,7 +629,8 @@ fn garbled_startup() -> Result<Vec<u8>, String> {
 /// one (`hello-std`, as `hellostdbad`) started with garbled start-up bytes run with no
 /// arguments, no environment and working directory `/` (`startup_child` reports what it
 /// decoded; `hello-std` exits 0, and xtask checks its line), and each logs `startup message
-/// refused: BAD_MESSAGE` once (xtask checks the lines, which carry the process names).
+/// refused: BAD_MESSAGE` at least once (once by construction; xtask checks the lines, which
+/// carry the process names).
 fn startup_garbled(env: &Env) -> Result<(), String> {
     let bad = garbled_startup()?;
     let (elf, _) = get_vmo(env, "/boot/bin/startup_child", None)

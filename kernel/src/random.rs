@@ -185,7 +185,10 @@ pub fn init() {
         Source::Rdseed => kok!(tag: "random", "seeded from RDSEED"),
         Source::Rdrand => kok!(tag: "random", "seeded from RDRAND"),
         Source::Clock => {
-            kwarn!(tag: "random", "RDSEED and RDRAND failed for a seed value: it came from the clock");
+            kwarn!(
+                tag: "random",
+                "RDSEED and RDRAND failed for a seed value: it came from the clock"
+            );
         }
     }
 }

@@ -192,7 +192,8 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   `startup::init` builds the handle table and copies the arguments and environment with
   allocations that cannot fail, so a job that is nearly full there aborts with 101. (A job
   that cannot hold its own arguments cannot run.) A `no_std` `sumi-rt` program whose heap
-  cannot hold an oversize bootstrap message exits 102 too. 141 (`EXIT_PIPE_CLOSED`, Unix's 128 + `SIGPIPE`): a
+  cannot hold an oversize bootstrap message exits 102 too. 141 (`EXIT_PIPE_CLOSED`, Unix's
+  128 + `SIGPIPE`): a
   write to `fd:1` whose reader is gone ends the process at once and quietly (Review
   Focus 3), so `yes | head -1` ends as on Unix instead of panicking with "failed printing
   to stdout"; on `fd:2` or a pipe it is `BrokenPipe`. `std-rules`' `stdout_reader_gone`
@@ -226,7 +227,8 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   waits for `SIG_WRITABLE` and is written again, never failing with `WouldBlock`
   (`opens_outrun_the_queue`: 80 opens at once). Requests on an opened connection (`Stat`,
   `Read`, `ReadDir`, `GetVmo`) carry a fresh `txid`, and a reply with another one is dropped.
-  Waits have no deadline, as a read on Unix; a server that is gone ends them. Statuses map to `ErrorKind`s:
+  Waits have no deadline, as a read on Unix; a server that is gone ends them. Statuses map to
+  `ErrorKind`s:
   `NOT_FOUND` `NotFound`, `NOT_DIR` `NotADirectory`, `BAD_PATH` `InvalidInput`,
   `ACCESS_DENIED` `PermissionDenied`, `UNSUPPORTED` `Unsupported`, `BUSY` `ResourceBusy`,
   `TimedOut`'s and `PeerClosed`'s codes `TimedOut` and `BrokenPipe`, others `Other` (ruling

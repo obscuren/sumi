@@ -2,9 +2,11 @@
 //! every listed handle with the caller (`spawn_moves_handles_atomically`). Its bootstrap
 //! passes `debug_log`, `job` and `elf` (a memory object holding a valid image). No spawn here
 //! succeeds; check 22 is a process name with a control or bidi character. Every check has its
-//! own number (not in order: later checks took the numbers 23 to 28), so an exit code names
-//! one. Exits with 0 if every check held, otherwise with the number of the first that failed;
-//! logs `listed handles stayed` once the stale-handle case has passed.
+//! own number (not in order: later checks took the numbers 23 to 36; a check in a loop repeats
+//! its number), and so does every setup failure (31, 32, 34, 35, 36, then 100 and 101 before
+//! any check), so an exit code names one. Exits with 0 if every check held, otherwise with the
+//! number of the first that failed; logs `listed handles stayed` once the stale-handle case
+//! has passed.
 #![no_std]
 #![no_main]
 
@@ -52,14 +54,14 @@ fn main() -> i64 {
     );
     // Without TRANSFER: AccessDenied, and `a` stays.
     let Ok(stuck) = handle_duplicate(log, rights::WRITE) else {
-        return 5;
+        return 31;
     };
     check!(
         5,
         spawn(job, elf, &[a, stuck], b"a\0b\0", "x", None, &[]) == Err(Error::AccessDenied)
     );
     check!(
-        5,
+        30,
         debug_write(stuck, "") == Ok(()) && debug_write(a, "") == Ok(())
     );
 
@@ -73,10 +75,10 @@ fn main() -> i64 {
     // Two handles under one name: Invalid (`Bootstrap::take` could never take the second),
     // checked before anything moves, so both are still ours.
     let (Ok(first), Ok(second)) = (send(), send()) else {
-        return 22;
+        return 32;
     };
     check!(
-        22,
+        33,
         spawn(job, elf, &[first, second], b"a\0a\0", "x", None, &[]) == Err(Error::Invalid)
     );
     check!(
@@ -143,7 +145,7 @@ fn main() -> i64 {
     args.startup = KERNEL_PTR as *const u8;
     args.startup_len = 16;
     check!(
-        23,
+        29,
         spawn_raw(&args as *const _ as u64) == Error::Fault as i64
     );
     args.startup_len = MSG_MAX_BYTES as u32 + 1;
@@ -181,14 +183,14 @@ fn main() -> i64 {
 
     // The job needs SPAWN, the image READ; each must be of its own type.
     let Ok(no_spawn) = handle_duplicate(job, rights::MANAGE | rights::DUPLICATE) else {
-        return 15;
+        return 34;
     };
     check!(
         15,
         spawn(no_spawn, elf, &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
     );
     let Ok(no_read) = handle_duplicate(elf, rights::MAP) else {
-        return 16;
+        return 35;
     };
     check!(
         16,
@@ -208,7 +210,7 @@ fn main() -> i64 {
     );
     // A memory object that holds no executable.
     let Ok(junk) = vmo_create(4096) else {
-        return 19;
+        return 36;
     };
     check!(19, vmo_write(junk, 0, b"\x7fELF").is_ok());
     check!(
