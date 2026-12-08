@@ -569,6 +569,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/rawcrash", In::Consoles)),
     },
+    // The log screen's test input (plan 7c Task 6): a warning, and a flood of info lines.
+    Program {
+        package: "testprogs",
+        bin: "warner",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        initrd: Some(("bin/warner", In::Consoles)),
+    },
 ];
 
 /// Built programs: `(name, ELF path)` pairs.

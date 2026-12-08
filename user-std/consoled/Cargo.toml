@@ -19,6 +19,7 @@ test = false
 bench = false
 
 [dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-blit = { path = "../../crates/sumi-blit" }
 sumi-config = { path = "../../crates/sumi-config" }
 sumi-proto = { path = "../../crates/sumi-proto" }
@@ -30,7 +31,6 @@ sumi-term = { path = "../sumi-term" }
 # `sumi-rt` without its heap, as every `std` program links it).
 [target.'cfg(target_os = "sumi")'.dependencies]
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
-sumi-abi = { path = "../../crates/sumi-abi" }
 
 # `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
 # does not know the value.

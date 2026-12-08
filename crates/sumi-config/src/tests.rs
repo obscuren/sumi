@@ -895,8 +895,19 @@ fn shipped_configs_load() {
     assert_eq!(
         names,
         [
-            "devd", "dispd", "consoles", "console1", "console2", "console3", "console4",
-            "console5", "apps", "echo", "devdemo", "cores"
+            "devd",
+            "dispd",
+            "logscreen",
+            "consoles",
+            "console1",
+            "console2",
+            "console3",
+            "console4",
+            "console5",
+            "apps",
+            "echo",
+            "devdemo",
+            "cores"
         ]
     );
     // The device manager as spec §12.3 gives it, in both configurations.
@@ -960,7 +971,18 @@ fn shipped_configs_load() {
         .collect();
     // The login service's stand-in before the consoles, whose view keeps what it publishes
     // (ruling H2); it keeps the marks connection, as `logind` will (plan 7c Task 5).
-    assert_eq!(top, ["devd", "dispd", "termtest", "consoles"]);
+    assert_eq!(
+        top,
+        [
+            "devd",
+            "dispd",
+            "logscreen",
+            "warner",
+            "warnerflood",
+            "termtest",
+            "consoles"
+        ]
+    );
     let termtest = consoles
         .nodes
         .iter()
@@ -968,11 +990,42 @@ fn shipped_configs_load() {
         .unwrap();
     assert_eq!(termtest.program.as_deref(), Some("/boot/bin/termtest"));
     assert_eq!(termtest.grants, [Grant::Job]);
-    assert_eq!(termtest.ns, ["/boot", "/admin/display/marks"]);
+    assert_eq!(termtest.ns, ["/boot", "/admin/display/marks", "/svc/log"]);
     assert_eq!(
         termtest.publish,
         [(String::new(), "/admin/login".to_string())]
     );
+    // The log screen (plan 7c Task 6), in both boots: screen 12, after `dispd` (whose
+    // `/svc/display` its view keeps) and before everything that reads `/svc/log`; the only
+    // holder of the log source in the consoles (invariant B11), and the only publisher of
+    // `/svc/log`.
+    for config in [&normal, &consoles] {
+        let logscreen = config.nodes.iter().find(|n| n.name == "logscreen").unwrap();
+        assert_eq!(logscreen.parent.as_deref(), Some(ROOT));
+        assert_eq!(logscreen.program.as_deref(), Some("/boot/bin/consoled"));
+        assert_eq!(logscreen.args, ["log"]);
+        assert_eq!(logscreen.restart, Restart::Always);
+        assert_eq!(logscreen.grants, [Grant::LogSource]);
+        assert_eq!(logscreen.ns, ["/boot", "/svc/display"]);
+        assert_eq!(logscreen.publish, [(String::new(), "/svc/log".to_string())]);
+        for node in &config.nodes {
+            if node.name != "logscreen" && node.program.as_deref() == Some("/boot/bin/consoled") {
+                assert!(
+                    node.grants.is_empty() && node.publish.is_empty(),
+                    "{} is a console: no log source, no /svc/log",
+                    node.name
+                );
+            }
+        }
+    }
+    let warner = consoles.nodes.iter().find(|n| n.name == "warner").unwrap();
+    assert_eq!(warner.program.as_deref(), Some("/boot/bin/warner"));
+    let flood = consoles
+        .nodes
+        .iter()
+        .find(|n| n.name == "warnerflood")
+        .unwrap();
+    assert_eq!(flood.args, ["flood"]);
     // The consoles (plan 7c Task 5), in both boots: `consoled` 1–5; only the consoles boot's
     // view has a login service to keep (ruling H2).
     for (config, view) in [

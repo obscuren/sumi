@@ -468,6 +468,11 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "console1",
         text: "attached 1",
     },
+    // The log screen (plan 7c Task 6): screen 12, the one reader of the system log.
+    qemu::Step::Seen {
+        tag: "logscreen",
+        text: "attached 12",
+    },
     qemu::Step::Seen {
         tag: "devdemo",
         text: "blk0: 8192 sectors",
@@ -768,13 +773,18 @@ const CONSOLES_BOOT: &[qemu::Step] = &[
         tag: "dispd",
         text: "keyboard open",
     },
-    // Console 2 is attached before the switch, so the switch itself (`Front`, then its
-    // whole-screen damage) is what is checked: a screen attached while in front is checked
-    // too, and would hide a switch that does not work. Its line always follows `keyboard open`
-    // (`dispd` answers attaches only after opening the devices).
-    qemu::Step::Expect {
+    // Console 2 is attached and has handed over its session long before the first switch to it
+    // (both are `Seen` steps: the F12 steps below wait for the log screen's warning, two
+    // seconds after boot, and these lines come sooner), so the switch itself (`Front`, then
+    // its whole-screen damage) is what is checked: a screen attached while in front is
+    // checked too, and would hide a switch that does not work.
+    qemu::Step::Seen {
         tag: "console2",
         text: "attached 2",
+    },
+    qemu::Step::Seen {
+        tag: "logscreen",
+        text: "attached 12",
     },
     qemu::Step::Seen {
         tag: "console1",
@@ -809,9 +819,63 @@ const CONSOLES_BOOT: &[qemu::Step] = &[
         text: "wrong ticket refused",
     },
     // `rawcrash` runs only once console 2 has handed over its session, after it attached.
-    qemu::Step::Expect {
+    qemu::Step::Seen {
         tag: "rawcrash",
         text: "ready",
+    },
+    // `/svc/log`, read by `termtest` (it logs these once the log screen has read the boot).
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "log has devd",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "panic report readable",
+    },
+    // The log screen (plan 7c Task 6). `warner` logs a warning two seconds in: the screen counts
+    // it (`unseen N`), switching to F12 shows it and the count returns to 0 (`log seen`: ruling
+    // H9; `Expect` texts are substrings, and every warning of the boot counts, so only the
+    // change after the warner's record is waited for).
+    qemu::Step::Expect {
+        tag: "warner",
+        text: "something to see",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "unseen ",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f12"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 12 matches its buffer",
+    },
+    // `Seen`: the count goes to 0 when `Front` arrives, before the screen has drawn and
+    // `dispd` has checked its copy, so the line comes first or after, never lost.
+    qemu::Step::Seen {
+        tag: "dispd",
+        text: "log seen",
+    },
+    // Review Focus 5, `log_flood`: `warnerflood` logs 5000 lines in a tight loop, far more
+    // than the kernel's ring holds. Once it starts, F1 and F12 again: the screen must have
+    // kept up (its buffer is drawn and shown) within 10 seconds.
+    qemu::Step::Expect {
+        tag: "warnerflood",
+        text: "flood 1",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 1 matches its buffer",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f12"),
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 12 matches its buffer",
+    },
+    qemu::Step::Seen {
+        tag: "warnerflood",
+        text: "flood done",
     },
     qemu::Step::Monitor("sendkey ctrl-alt-f2"),
     qemu::Step::Expect {
@@ -895,6 +959,7 @@ const CONSOLES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("markcheck", "FAILED"),
     ("termtest", "FAILED"),
     ("rawcrash", "FAILED"),
+    ("init", "logscreen crashed"),
     ("consoles", " crashed ("),
     ("", "cannot start "),
     ("", "gave up on "),

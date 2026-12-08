@@ -2202,3 +2202,103 @@ fn term_refuses_what_it_must() {
         assert_eq!(SetModes::decode(&bad), Err(BAD_MESSAGE), "byte {at}");
     }
 }
+
+/// The log protocol (plan 7c Task 6): `READ` and `PANIC_REPORT` and their replies get
+/// [`check`]'s truncations and 10 000 seeded inputs; the ordinals are the plan's.
+#[test]
+fn log_round_trips() {
+    use crate::log::{self, PanicReport, PanicReportReply, Read, ReadReply};
+    use sumi_abi::{LOG_INFO, LOG_WARN, LogRecordView};
+    assert_eq!([log::READ, log::PANIC_REPORT], [0xF00, 0xF01]);
+    assert_eq!(log::RECORDS_MAX, 60 * 1024);
+    for (seed, from_seq, max_bytes) in [(150, 0, 0), (151, 17, 4096), (152, u64::MAX, u32::MAX)] {
+        check_message!(
+            seed,
+            Read,
+            Read {
+                from_seq,
+                max_bytes
+            }
+        );
+    }
+    // Records as the kernel writes them: whole, in order.
+    let mut records = vec![0u8; 4096];
+    let mut at = 0;
+    for (seq, level, tag, text) in [(7, LOG_INFO, "devd", "ready"), (8, LOG_WARN, "apps", "x")] {
+        at += LogRecordView {
+            seq,
+            time_ns: 843_002_000_000,
+            pid: 4,
+            app: 1,
+            level,
+            tag,
+            text,
+        }
+        .encode(&mut records[at..])
+        .unwrap();
+    }
+    records.truncate(at);
+    check_message!(
+        153,
+        ReadReply,
+        ReadReply {
+            next_seq: 9,
+            records: &records
+        }
+    );
+    check_message!(
+        154,
+        ReadReply,
+        ReadReply {
+            next_seq: 3,
+            records: b""
+        }
+    );
+    check_message!(155, PanicReport, PanicReport);
+    check_message!(156, PanicReportReply, PanicReportReply { text: "" });
+    check_message!(
+        157,
+        PanicReportReply,
+        PanicReportReply {
+            text: "PANIC at kernel\nline two\n"
+        }
+    );
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    // What the encoders and decoders refuse: bytes that are not whole records, records over
+    // the limit, a report over the kernel's longest, text that is not UTF-8.
+    assert_eq!(
+        ReadReply {
+            next_seq: 1,
+            records: &records[..records.len() - 8]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let big = vec![0u8; log::RECORDS_MAX + 8];
+    assert_eq!(
+        ReadReply {
+            next_seq: 1,
+            records: &big
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let long = "x".repeat(sumi_abi::PANIC_REPORT_MAX + 1);
+    assert_eq!(
+        PanicReportReply { text: &long }.encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let n = PanicReportReply { text: "ab" }.encode(&mut buf).unwrap();
+    buf[n - 1] = 0xFF;
+    assert_eq!(PanicReportReply::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = ReadReply {
+        next_seq: 9,
+        records: &records,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    // The first record's text length wrong: the records no longer parse whole.
+    let mut bad = buf[..n].to_vec();
+    bad[HEADER_LEN + 8 + 4 + 34] ^= 0x7F;
+    assert_eq!(ReadReply::decode(&bad), Err(BAD_MESSAGE));
+}

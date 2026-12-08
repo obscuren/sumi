@@ -35,6 +35,7 @@ pub mod file;
 pub mod header;
 pub mod input;
 pub mod keeper;
+pub mod log;
 pub mod path;
 pub mod rtc;
 pub mod screen;

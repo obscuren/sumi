@@ -6,6 +6,10 @@
 //! 1. The mark (invariant D8): `SetMark` on `/admin/display/marks` with the ticket console 2
 //!    handed over is `OK` (`dispd` logs `screen 2 mark login`) and with a wrong ticket
 //!    `NOT_FOUND`; it logs `marked screen 2` and `wrong ticket refused`.
+//!    Then `/svc/log` (served by the log screen, plan 7c Task 6): `READ { 0, 60 KiB }` returns
+//!    whole records in the kernel's wire form, and when one is tagged `devd` it logs
+//!    `log has devd`; `PANIC_REPORT` answers (empty: this boot did not panic) and it logs
+//!    `panic report readable`.
 //! 2. Job 1: `OpenJob`, `SetForeground`, and `/boot/bin/rawcrash` started in a child job with
 //!    `Stdio::null()` and the job's stream ends as `fd:0`–`fd:2`, its job connection as `tty`
 //!    and a duplicate of `debug_log`; `termtest` keeps none of them, so the job ends when
@@ -26,8 +30,9 @@ use std::os::sumi::handle::{FromRawHandle, OwnedHandle};
 use std::os::sumi::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 
-use sumi_abi::{JobLimits, MSG_MAX_HANDLES};
+use sumi_abi::{JobLimits, LogRecord, MSG_MAX_HANDLES};
 use sumi_proto::header::{Header, set_txid};
+use sumi_proto::log::{self, PanicReport, PanicReportReply, Read, ReadReply};
 use sumi_proto::screen::{MARK_LOGIN, SetMark, Ticket};
 use sumi_proto::term::{
     self, ATTACH_CONSOLE, AttachConsole, EVENT, Event, JobOpened, OpenJob, SetForeground,
@@ -48,6 +53,7 @@ const ANSWER_NS: u64 = 10 * SECOND;
 /// How often the session's events are read while waiting for something else.
 const POLL_NS: u64 = 20 * MS;
 const MARKS: &str = "/admin/display/marks";
+const LOG: &str = "/svc/log";
 const RAWCRASH: &str = "/boot/bin/rawcrash";
 /// The longest line read from job 2's stdin.
 const LINE_MAX: usize = 4097;
@@ -180,6 +186,84 @@ fn marks(log: Handle, view: Handle, ticket: Ticket) -> Result<(), String> {
         Ok(())
     })();
     close(&[marks]);
+    checked
+}
+
+/// One request on `/svc/log`: the reply's bytes (a failed call is an error).
+fn log_call(conn: Handle, mut request: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut reply = vec![0u8; sumi_abi::MSG_MAX_BYTES];
+    let info = call(
+        conn,
+        &mut request,
+        &[],
+        &mut reply,
+        &mut [],
+        deadline_after(ANSWER_NS),
+    )
+    .map_err(|e| format!("{LOG}: {e:?}"))?;
+    reply.truncate((info.bytes as usize).min(reply.len()));
+    Ok(reply)
+}
+
+/// `/svc/log`: a read from sequence 0 returns whole records, one of them `devd`'s (the log
+/// screen reads the log from its oldest record, so it holds the boot's); `PANIC_REPORT`
+/// answers. The log screen may still be reading when asked: it is asked again for a while.
+fn log_service(log: Handle, view: Handle) -> Result<(), String> {
+    let (conn, _) = ns::open_wait(view, LOG, 0, deadline_after(ANSWER_NS))
+        .map_err(|s| format!("{LOG}: {}", StatusName(s)))?;
+    let checked = (|| {
+        let until = deadline_after(ANSWER_NS);
+        loop {
+            let mut request = vec![0u8; 64];
+            let len = Read {
+                from_seq: 0,
+                max_bytes: 60 * 1024,
+            }
+            .encode(&mut request)
+            .map_err(|s| format!("Read: {}", StatusName(s)))?;
+            request.truncate(len);
+            let reply = log_call(conn, request)?;
+            let read = ReadReply::decode(&reply)
+                .map_err(|_| format!("Read answered {}", StatusName(status_of(&reply))))?;
+            let mut rest = read.records;
+            let mut devd = false;
+            while let Some((record, size)) = LogRecord::parse(rest) {
+                devd |= record.tag == "devd";
+                rest = &rest[size..];
+            }
+            if devd {
+                let _ = debug_format(log, format_args!("log has devd"));
+                break;
+            }
+            if deadline_after(0) >= until {
+                return Err("/svc/log has no record tagged devd".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let mut request = vec![0u8; 64];
+        let len = PanicReport
+            .encode(&mut request)
+            .map_err(|s| format!("PanicReport: {}", StatusName(s)))?;
+        request.truncate(len);
+        let reply = log_call(conn, request)?;
+        PanicReportReply::decode(&reply)
+            .map_err(|_| format!("PanicReport answered {}", StatusName(status_of(&reply))))?;
+        let _ = debug_format(log, format_args!("panic report readable"));
+        // An ordinal it does not know is refused, not ignored.
+        let mut other = vec![0u8; 16];
+        Header::new(log::READ + 0x10)
+            .encode(&mut other)
+            .map_err(|s| format!("header: {}", StatusName(s)))?;
+        let reply = log_call(conn, other)?;
+        if status_of(&reply) != UNSUPPORTED {
+            return Err(format!(
+                "an unknown request answered {}",
+                StatusName(status_of(&reply))
+            ));
+        }
+        Ok(())
+    })();
+    close(&[conn]);
     checked
 }
 
@@ -406,6 +490,9 @@ impl Session {
 /// Console 2's scenario (see the module docs).
 fn console2(log: Handle, view: Handle, job: Handle, conn: Handle, ticket: Ticket) {
     if let Err(why) = marks(log, view, ticket) {
+        let _ = debug_format(log, format_args!("FAILED: {why}"));
+    }
+    if let Err(why) = log_service(log, view) {
         let _ = debug_format(log, format_args!("FAILED: {why}"));
     }
     let mut s = Session {

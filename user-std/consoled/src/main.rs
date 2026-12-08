@@ -27,8 +27,20 @@
 //!
 //! With `test_log_frames = yes` (test images) it also logs `terminal restored (job N ended)`.
 //!
+//! With the argument `log` it is the **log screen** instead (screen 12; ruling H11, plan 7c
+//! Task 6; [`program`]'s `logmode`): no jobs and no session. It makes the one reader of the
+//! system log from its `log_source` and reads from the oldest record, keeps what it reads (up to
+//! the scrollback's 10 000 lines), draws it as the boot log's table (time dim, tag, message, and
+//! at column 74 `ok` green, `warn` yellow, `error` red; a jump in sequence numbers draws
+//! `N lines dropped`), and serves `/svc/log` read-only from what it keeps
+//! ([`sumi_proto::log`]), so no client ever takes a kernel reader. Keys: Shift+PgUp/PgDn
+//! scroll, `l` cycles the level filter (all, warnings and errors, errors; shown on the last
+//! row), End returns to the latest. It counts the warnings and errors that arrive while the
+//! screen is not in front (the boot's too) and sends `Unseen { count }` to `dispd` on each
+//! change, and 0 when it comes to the front.
+//!
 //! Exit codes: 1 a bootstrap handle or the argument is missing or bad; 2 no port or timer;
-//! 4 the port failed; 5 the thread could not start.
+//! 3 no log reader; 4 the port failed; 5 the thread could not start.
 
 #[cfg(target_os = "sumi")]
 mod program;

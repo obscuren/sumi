@@ -1,5 +1,5 @@
 //! The program: the screen, the terminal, the keys and the loop (see `main.rs`); the session
-//! and job connections are in `session.rs`.
+//! and job connections are in `session.rs`, the log screen's mode in `program/logmode.rs`.
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -30,6 +30,9 @@ use sumi_term::screen::{CellRange, Terminal};
 
 use crate::session::Session;
 
+mod logmode;
+use logmode::LogMode;
+
 pub const MS: u64 = 1_000_000;
 pub const SECOND: u64 = 1_000 * MS;
 /// The work thread's stack (ruling H25).
@@ -58,6 +61,8 @@ const KEY_SYNC: u64 = 4;
 pub const KEY_LOGIN: u64 = 5;
 pub const KEY_LOGIN_REPLY: u64 = 6;
 const KEY_DISPLAY: u64 = 7;
+/// The log reader's (log mode).
+const KEY_LOG: u64 = 8;
 
 pub fn main() -> ExitCode {
     let worker = std::thread::Builder::new()
@@ -209,6 +214,8 @@ pub struct Console {
     display_timer: Handle,
     display_said: bool,
     buf: Vec<u8>,
+    /// `consoled log`: the F12 log screen and `/svc/log` (no jobs, no session).
+    logmode: Option<LogMode>,
 }
 
 impl Console {
@@ -326,6 +333,7 @@ impl Console {
         self.screen.attached(self.term.rows());
         self.watch_screen();
         self.say(format_args!("attached {}", self.n));
+        self.log_attached();
     }
 
     /// Reads the screen connection's events.
@@ -363,10 +371,12 @@ impl Console {
             FRONT => {
                 self.screen.front();
                 self.arm_blink();
+                self.log_front(true);
             }
             BACK => {
                 self.screen.back();
                 self.damage_cursor();
+                self.log_front(false);
             }
             INPUT => {
                 if let Ok(input) = Input::decode(msg) {
@@ -388,6 +398,10 @@ impl Console {
         }
         let mods = Mods((e.mods & sumi_proto::screen::mods::ALL) as u8);
         if (usage::MODIFIERS_FIRST..=usage::MODIFIERS_LAST).contains(&e.code) {
+            return;
+        }
+        if self.logmode.is_some() {
+            self.log_key(e.code, mods);
             return;
         }
         if let Some(pages) = screen::scroll_key(e.code, mods) {
@@ -537,7 +551,12 @@ impl Console {
 
     /// One packet.
     fn handle(&mut self, packet: &Packet) {
+        if self.log_owns(packet.key) {
+            self.log_serve(packet);
+            return;
+        }
         match packet.key {
+            KEY_LOG => self.log_ready(),
             KEY_SCREEN => self.screen_events(),
             KEY_BLINK => self.blinked(),
             KEY_SYNC => self.sync_armed = false,
@@ -599,11 +618,14 @@ fn first_attach(log: Handle, view: Handle, n: u8) -> (Handle, Pixels) {
     }
 }
 
-/// The console number from the arguments: 1–5.
+/// The console number from the arguments: 1–5, or `log` (screen 12, the log screen).
 fn console_number() -> Option<u8> {
-    std::env::args()
-        .nth(1)
-        .and_then(|a| a.parse::<u8>().ok())
+    let arg = std::env::args().nth(1)?;
+    if arg == "log" {
+        return Some(sumi_proto::screen::LOG_SCREEN);
+    }
+    arg.parse::<u8>()
+        .ok()
         .filter(|n| sumi_proto::term::valid_console(*n))
 }
 
@@ -631,6 +653,24 @@ fn run() -> u8 {
     let (Ok(port), Ok(blink), Ok(sync), Ok(login_timer), Ok(display_timer)) = timers else {
         let _ = debug_write(log, "no port or timer");
         return 2;
+    };
+
+    // The log screen holds the system log's source, and serves `/svc/log` on `outgoing`.
+    let logmode = if n == sumi_proto::screen::LOG_SCREEN {
+        let (Some(source), Some(outgoing)) = (boot.take("log_source"), boot.take("outgoing"))
+        else {
+            let _ = debug_write(log, "the log screen needs log_source and outgoing");
+            return 1;
+        };
+        match LogMode::new(port, source, outgoing, log) {
+            Ok(lm) => Some(lm),
+            Err(why) => {
+                let _ = debug_format(log, format_args!("{why}"));
+                return 3;
+            }
+        }
+    } else {
+        None
     };
 
     let (conn, pixels) = first_attach(log, view, n);
@@ -667,10 +707,16 @@ fn run() -> u8 {
         display_timer,
         display_said: false,
         buf: vec![0u8; MSG_MAX_BYTES],
+        logmode,
     };
     c.attached(conn, pixels);
-    c.banner();
-    c.login();
+    if c.logmode.is_some() {
+        // Everything the log holds, from its oldest record on; then the reader is watched.
+        c.log_ready();
+    } else {
+        c.banner();
+        c.login();
+    }
     c.settle();
 
     loop {
