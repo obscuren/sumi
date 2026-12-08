@@ -6,6 +6,9 @@ use std::string::{String, ToString};
 use std::vec;
 use std::vec::Vec;
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
 use crate::files::{self, Line, parse_group, parse_hashes, parse_passwd};
 use crate::limit::{self, Decision, Gate, Limiter, Submitted};
 use crate::*;
@@ -149,7 +152,7 @@ fn duplicate_uid_rejected() {
 }
 
 /// A hash keeps its costs (spec §16.2): one made with t = 3 still verifies, with t = 3, while
-/// new hashes are made with [`PARAMS`] (t = 8, measured: ruling K12).
+/// new hashes are made with [`PARAMS`] (t = 6: rulings K12, T2-I2).
 #[test]
 fn phc_keeps_params() {
     let salt = [7u8; SALT_LEN];
@@ -161,7 +164,7 @@ fn phc_keeps_params() {
     assert!(!verify(&old, b""));
     let new = hash(b"secret", &salt).unwrap();
     assert_eq!(cost_of(&new), Some(PARAMS));
-    assert!(new.starts_with("$argon2id$v=19$m=19456,t=8,p=1$"), "{new}");
+    assert!(new.starts_with("$argon2id$v=19$m=19456,t=6,p=1$"), "{new}");
     assert!(verify(&new, b"secret"));
     // Different salts, different hashes.
     let other = hash_with(CHEAP, b"secret", &[8u8; SALT_LEN]).unwrap();
@@ -252,6 +255,115 @@ fn unknown_name_takes_same_path() {
     assert_eq!(seen, ["$real"]);
     // The real dummy verifies nothing.
     assert!(!verify(&dummy, b""));
+}
+
+/// The test binary's allocator: the system's, counting on each thread the allocations of a
+/// mebibyte or more (an Argon2 run's working memory is 19 MiB).
+struct Counting;
+
+std::thread_local! {
+    static BIG: Cell<usize> = const { Cell::new(0) };
+}
+
+const BIG_BYTES: usize = 1 << 20;
+
+// SAFETY: every call is passed on to `System` unchanged; only a thread-local count (a `Cell`
+// with a constant initialiser, which neither allocates nor has a destructor) is kept.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() >= BIG_BYTES {
+            let _ = BIG.try_with(|n| n.set(n.get() + 1));
+        }
+        // SAFETY: the caller's contract for `alloc` is `System::alloc`'s.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if layout.size() >= BIG_BYTES {
+            let _ = BIG.try_with(|n| n.set(n.get() + 1));
+        }
+        // SAFETY: as for `alloc`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `System` through this allocator, with `layout`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if new_size >= BIG_BYTES {
+            let _ = BIG.try_with(|n| n.set(n.get() + 1));
+        }
+        // SAFETY: as for `dealloc`, and `new_size` is the caller's, per `realloc`'s contract.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn big_allocations() -> usize {
+    BIG.with(Cell::get)
+}
+
+/// Review I1 (ruling T2-I1): `accountd`'s checks and new hashes run in the one working memory
+/// it made at start ([`Memory`]), so a check never allocates Argon2's 19 MiB, and so cannot
+/// abort `accountd` when memory is short. Making the memory is the one big allocation, and it
+/// is fallible: too much is `None`, not an abort.
+#[test]
+fn checks_reuse_one_working_memory() {
+    let start = big_allocations();
+    let mut memory = Memory::new(PARAMS.m_kib).expect("19 MiB on the host");
+    assert_eq!(big_allocations(), start + 1, "the memory itself");
+    let salt = [5u8; SALT_LEN];
+    let before = big_allocations();
+    let phc = memory.hash(b"pw", &salt).unwrap();
+    assert!(memory.verify(&phc, b"pw"));
+    assert!(!memory.verify(&phc, b"wrong"));
+    assert!(!check_password(None, b"pw", |p, pw| memory.verify(p, pw)));
+    assert!(check_password(Some(&phc), b"pw", |p, pw| memory.verify(p, pw)));
+    assert_eq!(
+        big_allocations(),
+        before,
+        "no check or hash allocated its own memory"
+    );
+    // The same string `argon2`'s own hasher makes, and its own verifier accepts it.
+    use argon2::password_hash::{PasswordHasher, PasswordVerifier};
+    let params = argon2::Params::new(PARAMS.m_kib, PARAMS.t, PARAMS.p, None).unwrap();
+    let reference =
+        argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let salt_string = argon2::password_hash::SaltString::encode_b64(&salt).unwrap();
+    let theirs = reference.hash_password(b"pw", &salt_string).unwrap();
+    assert_eq!(phc, theirs.to_string());
+    let parsed = argon2::password_hash::PasswordHash::new(&phc).unwrap();
+    assert!(reference.verify_password(b"pw", &parsed).is_ok());
+    assert_eq!(phc, hash(b"pw", &salt).unwrap());
+    assert!(verify(&phc, b"pw"));
+    // A hash that needs more than the memory holds is a no, not an allocation.
+    let big = hash_with(
+        Cost {
+            m_kib: PARAMS.m_kib + 8,
+            ..PARAMS
+        },
+        b"pw",
+        &salt,
+    )
+    .unwrap();
+    let before = big_allocations();
+    assert!(!memory.verify(&big, b"pw"));
+    assert_eq!(
+        memory.hash_with(
+            Cost {
+                m_kib: PARAMS.m_kib + 8,
+                ..PARAMS
+            },
+            b"pw",
+            &salt
+        ),
+        Err(HashError::Cost)
+    );
+    assert_eq!(big_allocations(), before);
 }
 
 fn accounts() -> Accounts {

@@ -28,8 +28,8 @@ mod tests;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::password_hash::{Output, PasswordHash, Salt, SaltString};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use sumi_abi::MAX_GROUPS;
 
 pub use files::{Group, User};
@@ -46,13 +46,13 @@ pub struct Cost {
 /// The costs new hashes are made with (plan 7d Task 2, ruling K12): never below OWASP's
 /// minimum for Argon2id, m = 19 456 KiB, t = 2, p = 1. Measured under TCG in the login boot
 /// (`accountd  verify took N ms`, three checks, 3 boots at once, 2026-12-08): t = 2 took
-/// 166–187 ms, t = 8 674–702 ms, t = 9 758–788 ms. The plan raises t to the largest under
-/// 800 ms: t = 9 passes by 12 ms, within the noise, so t = 8 (about 100 ms to spare; the boot
-/// fails past 1000 ms). The plan raises t first, then m; t alone reaches the bound, so m
-/// stays at the minimum.
+/// 166–187 ms, t = 8 674–703 ms, t = 9 758–788 ms. Ruling T2-I2 sets t = 6 (about 530 ms by
+/// that slope): three times the floor's work, with room for a loaded host (the login boot
+/// fails a check past 2000 ms and warns past 800 ms). PHC strings keep their costs, so t can
+/// be raised later and old hashes still verify.
 pub const PARAMS: Cost = Cost {
     m_kib: 19_456,
-    t: 8,
+    t: 6,
     p: 1,
 };
 
@@ -68,12 +68,119 @@ pub const PASSWORD_MAX: usize = 256;
 /// Why a hash could not be made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HashError {
-    /// Costs Argon2 refuses.
+    /// Costs Argon2 refuses, or more memory than the [`Memory`] holds.
     Cost,
     /// A password longer than [`PASSWORD_MAX`].
     TooLong,
-    /// The hash failed (out of memory, among others).
+    /// The hash failed (no memory for [`hash`]'s own [`Memory`], among others).
     Failed,
+}
+
+/// The output Argon2 makes for a new hash (its default, 32 bytes).
+const OUTPUT_LEN: usize = Params::DEFAULT_OUTPUT_LEN;
+
+/// The working memory of Argon2 (review I1, ruling T2-I1): made once, fallibly, and reused by
+/// every hash and check run through it, so a check never allocates. `accountd` makes one at
+/// start for [`PARAMS`]' memory and runs every check and new hash through it, one at a time; a
+/// hash that needs more than it holds is refused ([`HashError::Cost`], or a no), never grown
+/// into. Its blocks hold what the last run left (derived from a password, as the hash is).
+pub struct Memory {
+    blocks: Vec<Block>,
+}
+
+impl Memory {
+    /// Working memory for costs of up to `m_kib` KiB (a block is 1 KiB), written through once
+    /// so that its pages are there now, not at the first check; `None` if the allocator cannot
+    /// give it.
+    pub fn new(m_kib: u32) -> Option<Memory> {
+        let count = usize::try_from(m_kib).ok()?;
+        let mut blocks = Vec::new();
+        blocks.try_reserve_exact(count).ok()?;
+        // Within the capacity reserved: no allocation.
+        blocks.resize(count, Block::default());
+        Some(Memory { blocks })
+    }
+
+    /// How many KiB it holds.
+    pub fn kib(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Runs Argon2id with `cost` over `password` and `salt` into `out`, in this memory.
+    fn run(
+        &mut self,
+        cost: Cost,
+        password: &[u8],
+        salt: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), HashError> {
+        let argon = argon2(cost)?;
+        if argon.params().block_count() > self.blocks.len() {
+            return Err(HashError::Cost);
+        }
+        argon
+            .hash_password_into_with_memory(password, salt, out, &mut self.blocks)
+            .map_err(|_| HashError::Failed)
+    }
+
+    /// The PHC string of `password` hashed with [`PARAMS`] and `salt`.
+    pub fn hash(&mut self, password: &[u8], salt: &[u8; SALT_LEN]) -> Result<String, HashError> {
+        self.hash_with(PARAMS, password, salt)
+    }
+
+    /// The PHC string of `password` hashed with `cost` and `salt`: the same string
+    /// `argon2`'s own `PasswordHasher` makes (host-tested).
+    pub fn hash_with(
+        &mut self,
+        cost: Cost,
+        password: &[u8],
+        salt: &[u8; SALT_LEN],
+    ) -> Result<String, HashError> {
+        if password.len() > PASSWORD_MAX {
+            return Err(HashError::TooLong);
+        }
+        let mut out = Zeroizing::new([0u8; OUTPUT_LEN]);
+        self.run(cost, password, salt, out.as_mut())?;
+        let salt = SaltString::encode_b64(salt).map_err(|_| HashError::Failed)?;
+        let output = Output::new(out.as_ref()).map_err(|_| HashError::Failed)?;
+        Ok(alloc::format!(
+            "$argon2id$v=19$m={},t={},p={}${}${}",
+            cost.m_kib,
+            cost.t,
+            cost.p,
+            salt.as_str(),
+            output
+        ))
+    }
+
+    /// Whether `password` matches the PHC string `phc`, with the costs `phc` keeps, compared in
+    /// constant time. False for a hash [`cost_of`] refuses or that needs more memory than this
+    /// holds, a password longer than [`PASSWORD_MAX`], or any failure.
+    pub fn verify(&mut self, phc: &str, password: &[u8]) -> bool {
+        if password.len() > PASSWORD_MAX {
+            return false;
+        }
+        let Some(cost) = cost_of(phc) else {
+            return false;
+        };
+        let Ok(hash) = PasswordHash::new(phc) else {
+            return false;
+        };
+        let (Some(salt), Some(expected)) = (hash.salt, hash.hash) else {
+            return false;
+        };
+        let mut salt_bytes = [0u8; Salt::MAX_LENGTH];
+        let Ok(salt) = salt.decode_b64(&mut salt_bytes) else {
+            return false;
+        };
+        let mut out = Zeroizing::new([0u8; Output::MAX_LENGTH]);
+        let out = &mut out[..expected.len()];
+        if self.run(cost, password, salt, out).is_err() {
+            return false;
+        }
+        // `Output`'s equality is constant-time.
+        Output::new(out).is_ok_and(|got| got == expected)
+    }
 }
 
 fn argon2(cost: Cost) -> Result<Argon2<'static>, HashError> {
@@ -81,22 +188,18 @@ fn argon2(cost: Cost) -> Result<Argon2<'static>, HashError> {
     Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
-/// The PHC string of `password` hashed with [`PARAMS`] and `salt`.
+/// The PHC string of `password` hashed with [`PARAMS`] and `salt`, in a [`Memory`] of its own
+/// (xtask on the Mac; `accountd` keeps one [`Memory`] instead).
 pub fn hash(password: &[u8], salt: &[u8; SALT_LEN]) -> Result<String, HashError> {
     hash_with(PARAMS, password, salt)
 }
 
-/// The PHC string of `password` hashed with `cost` and `salt` (tests make hashes with other
-/// costs; everything else uses [`hash`]).
+/// The PHC string of `password` hashed with `cost` and `salt`, in a [`Memory`] of its own
+/// (tests make hashes with other costs; everything else uses [`hash`]).
 pub fn hash_with(cost: Cost, password: &[u8], salt: &[u8; SALT_LEN]) -> Result<String, HashError> {
-    if password.len() > PASSWORD_MAX {
-        return Err(HashError::TooLong);
-    }
-    let salt = SaltString::encode_b64(salt).map_err(|_| HashError::Failed)?;
-    let hash = argon2(cost)?
-        .hash_password(password, &salt)
-        .map_err(|_| HashError::Failed)?;
-    Ok(hash.to_string())
+    Memory::new(cost.m_kib)
+        .ok_or(HashError::Failed)?
+        .hash_with(cost, password, salt)
 }
 
 /// The costs `phc` asks for, if it is an Argon2id hash of version 19 with one lane within
@@ -116,16 +219,13 @@ pub fn cost_of(phc: &str) -> Option<Cost> {
         .then_some(cost)
 }
 
-/// Whether `password` matches the PHC string `phc`, with the costs `phc` keeps. False for a
-/// hash [`cost_of`] refuses, a password longer than [`PASSWORD_MAX`], or any failure.
+/// Whether `password` matches the PHC string `phc` ([`Memory::verify`]), in a [`Memory`] of
+/// its own sized to `phc`'s costs (xtask and the host tests; `accountd` keeps one).
 pub fn verify(phc: &str, password: &[u8]) -> bool {
-    if password.len() > PASSWORD_MAX || cost_of(phc).is_none() {
-        return false;
+    match cost_of(phc).and_then(|c| Memory::new(c.m_kib)) {
+        Some(mut memory) => memory.verify(phc, password),
+        None => false,
     }
-    let Ok(hash) = PasswordHash::new(phc) else {
-        return false;
-    };
-    Argon2::default().verify_password(password, &hash).is_ok()
 }
 
 /// A hash no password matches, with [`PARAMS`]' costs, so that verifying it takes as long as

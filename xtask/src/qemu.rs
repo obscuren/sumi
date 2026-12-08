@@ -394,11 +394,13 @@ pub enum Step<'a> {
     /// (wall-clock time); met as soon as it is reached.
     Within(u64),
     /// Like `Expect`, and the number after `text` in the line (`verify took 612 ms`) must be
-    /// at most `max`: a larger one, or none, fails the run (ruling K9).
+    /// at most `max`: a larger one, or none, fails the run (ruling K9). One past `warn` still
+    /// meets it, and the run prints a warning (ruling T2-I2).
     ExpectAtMost {
         tag: &'a str,
         text: &'a str,
         max: u64,
+        warn: Option<u64>,
     },
     /// The next ordered step must *not* be met within this many seconds of the steps before
     /// it (wall-clock time): a lower bound, as `Within` is an upper one; met as soon as it is
@@ -596,6 +598,8 @@ struct Script<'a> {
     panics_allowed: usize,
     /// The open `Forbid` windows.
     forbidden: Vec<(&'a str, &'a str)>,
+    /// Warnings of `ExpectAtMost` steps met past their `warn` number, not yet taken.
+    warnings: Vec<String>,
 }
 
 impl<'a> Script<'a> {
@@ -607,6 +611,7 @@ impl<'a> Script<'a> {
             fail_on,
             panics_allowed: usize::from(allow_panic),
             forbidden: Vec::new(),
+            warnings: Vec::new(),
         };
         script.skip_met();
         script
@@ -670,11 +675,23 @@ impl<'a> Script<'a> {
             self.met[self.next] = true;
             self.next += 1;
             self.skip_met();
-        } else if let Some(&Step::ExpectAtMost { tag, text, max }) = self.steps.get(self.next)
+        } else if let Some(&Step::ExpectAtMost {
+            tag,
+            text,
+            max,
+            warn,
+        }) = self.steps.get(self.next)
             && matches(line, tag, text)
         {
             match number_after(line, text) {
                 Some(n) if n <= max => {
+                    if let Some(w) = warn.filter(|&w| n > w) {
+                        self.warnings.push(format!(
+                            "step {}: {n} is over {w} (the bound is {max}): {}",
+                            self.next + 1,
+                            line.trim()
+                        ));
+                    }
                     self.met[self.next] = true;
                     self.next += 1;
                     self.skip_met();
@@ -726,6 +743,12 @@ impl<'a> Script<'a> {
         self.next += 1;
         self.skip_met();
         Some((secs, self.next))
+    }
+
+    /// The warnings of the `ExpectAtMost` steps met past their `warn` number since the last
+    /// call.
+    fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
     }
 
     /// If the script has reached a `NotWithin` step: meets it and returns its seconds and the
@@ -884,6 +907,9 @@ pub fn run_until(
             Err(mpsc::RecvTimeoutError::Disconnected) => break Err("QEMU exited".into()),
         };
         let progress = script.feed(&line);
+        for warning in script.take_warnings() {
+            console.line(&format!("xtask: warning: {warning}"));
+        }
         keep(&mut last, line);
         if let Progress::Failed(why) = progress {
             // What follows a failure (a panic's message is on the next line) belongs in the
@@ -1140,6 +1166,7 @@ mod tests {
                 tag: "accountd",
                 text: "verify took",
                 max: 1000,
+                warn: None,
             },
         ];
         let mut s = Script::new(steps, &[], false);
@@ -1169,7 +1196,39 @@ mod tests {
         assert_eq!(number_after("nothing", "verify took"), None);
     }
 
-    /// Ruling K9: `NotWithin` is a lower bound on the time to the next ordered step.
+    /// Ruling T2-I2: past its `warn` number an `ExpectAtMost` step is still met, and leaves a
+    /// warning for the run to print; past `max` it fails.
+    #[test]
+    fn expect_at_most_warns_past_its_warn_number() {
+        let steps: &[Step] = &[Step::ExpectAtMost {
+            tag: "accountd",
+            text: "verify took",
+            max: 2000,
+            warn: Some(800),
+        }];
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(
+            s.feed("  0.400  accountd verify took 800 ms"),
+            Progress::Done
+        );
+        assert!(s.take_warnings().is_empty());
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(
+            s.feed("  0.400  accountd verify took 1500 ms"),
+            Progress::Done
+        );
+        let warnings = s.take_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("1500") && warnings[0].contains("800"));
+        assert!(s.take_warnings().is_empty(), "taken once");
+        let mut s = Script::new(steps, &[], false);
+        assert!(matches!(
+            s.feed("  0.400  accountd verify took 2001 ms"),
+            Progress::Failed(why) if why.contains("2001") && why.contains("2000")
+        ));
+    }
+
+    /// Ruling K9: `NotWithin` is a lower bound on the time to the next ordered step.    /// Ruling K9: `NotWithin` is a lower bound on the time to the next ordered step.
     #[test]
     fn not_within_steps_bound_the_next_step_from_below() {
         let steps: &[Step] = &[

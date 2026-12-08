@@ -1150,8 +1150,8 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// the stand-in for `logind`, checks `test`'s password right (uid 1000) and wrong
 /// (`AccessDenied`), finds the hash file nowhere under `/boot` (invariant A1), and its copy
 /// started as `guest` is refused `CHANGE_OWN` with a wrong old password (ruling K13). Each of
-/// the three checks logs `accountd  verify took N ms`, and N over 1000 fails the boot (ruling
-/// K12). Then (plan 7d Task 3) `ramfsd` has made the three homes, `stdfs` as `test` writes
+/// the three checks logs `accountd  verify took N ms`: N over 2000 fails the boot, over 800 is
+/// a warning (ruling T2-I2). Then (plan 7d Task 3) `ramfsd` has made the three homes, `stdfs` as `test` writes
 /// files, `filler` as `guest` fills its quarter of `ramfsd` (Review Focus 5
 /// `ramfs_user_limit`), and `stdfs after` still writes as `test`.
 const LOGIN_BOOT: &[qemu::Step] = &[
@@ -1172,6 +1172,7 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "accountd",
         text: "verify took",
         max: LOGIN_CHECK_MS_MAX,
+        warn: Some(LOGIN_CHECK_MS_WARN),
     },
     qemu::Step::Expect {
         tag: "verifytest",
@@ -1181,6 +1182,7 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "accountd",
         text: "verify took",
         max: LOGIN_CHECK_MS_MAX,
+        warn: Some(LOGIN_CHECK_MS_WARN),
     },
     qemu::Step::Expect {
         tag: "verifytest",
@@ -1194,6 +1196,7 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "accountd",
         text: "verify took",
         max: LOGIN_CHECK_MS_MAX,
+        warn: Some(LOGIN_CHECK_MS_WARN),
     },
     qemu::Step::Expect {
         tag: "verifyguest",
@@ -1216,6 +1219,7 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "filler",
         text: "stopped at",
         max: 64,
+        warn: None,
     },
     qemu::Step::Seen {
         tag: "ramfsd",
@@ -1231,9 +1235,14 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     },
 ];
 
-/// The most milliseconds one password check may take in the login boot (ruling K12; the spec's
-/// second for the whole login).
-const LOGIN_CHECK_MS_MAX: u64 = 1000;
+/// The most milliseconds one password check may take in the login boot (ruling T2-I2): a
+/// regression guard, about 3.8 times the measured time, so that a loaded host (the owner's
+/// QEMU, the nightly) does not fail the boot.
+const LOGIN_CHECK_MS_MAX: u64 = 2000;
+
+/// Past this, a password check's time is printed as a warning (ruling T2-I2; the plan's 800 ms,
+/// which leaves room under the spec's second for the rest of a login).
+const LOGIN_CHECK_MS_WARN: u64 = 800;
 
 /// Lines that fail the login boot at once (besides [`SERVICES_FAIL_ON`]): a check that failed,
 /// and anything crashed, not started or given up on.
@@ -2103,21 +2112,23 @@ mod tests {
         );
     }
 
-    /// Ruling K12: the login boot bounds each of its three password checks by a second.
+    /// Rulings K12 and T2-I2: the login boot fails each of its three password checks past
+    /// 2000 ms and warns past 800 ms.
     #[test]
     fn the_login_boot_bounds_each_check() {
-        let bounds: Vec<u64> = LOGIN_BOOT
+        let bounds: Vec<(u64, Option<u64>)> = LOGIN_BOOT
             .iter()
             .filter_map(|s| match s {
                 qemu::Step::ExpectAtMost {
                     tag: "accountd",
                     text: "verify took",
                     max,
-                } => Some(*max),
+                    warn,
+                } => Some((*max, *warn)),
                 _ => None,
             })
             .collect();
-        assert_eq!(bounds, [1000, 1000, 1000]);
+        assert_eq!(bounds, [(2000, Some(800)); 3]);
     }
 
     #[test]

@@ -25,21 +25,24 @@
 //! Password checks (`VERIFY`, `CHANGE_OWN`) go through the rate limit per user name
 //! ([`Gate`], invariant A2): a name with no account shares one key ([`UNKNOWN`]) and verifies a
 //! dummy hash, so it takes the time a wrong password takes. Argon2 runs on a worker thread,
-//! one check at a time for the whole service, so lookups are answered meanwhile; the worker
+//! one check at a time for the whole service, so lookups are answered meanwhile, all in one
+//! working memory ([`Memory`], `PARAMS`' 19 MiB) made at start: a check or a new hash never
+//! allocates it, so a system short of memory cannot abort `accountd` through a login or a
+//! `CHANGE_OWN` (review I1); if it cannot be made, `accountd` exits at start. The worker
 //! wakes the loop with a user packet ([`KEY_DONE`]), and a timer ([`KEY_TIMER`]) wakes it when
 //! a delay ends. Each check logs `verify took N ms` (the time of Argon2 alone; ruling K12
 //! bounds it). No reply carries a hash, and no line logs a password or a hash. Passwords are
 //! cleared from memory once checked (`Zeroizing`).
 //!
 //! Exit codes: 1 a bootstrap handle is missing; 2 the files would not load; 3 no port, timer,
-//! server or worker; 4 the port failed.
+//! server, worker or Argon2 memory; 4 the port failed.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use sumi_accounts::limit::{Gate, Submitted};
-use sumi_accounts::{Accounts, Refused, SALT_LEN, Zeroizing, check_password, hash, verify};
+use sumi_accounts::{Accounts, Memory, PARAMS, Refused, SALT_LEN, Zeroizing, check_password};
 use sumi_proto::accounts::{
     self, ADD_USER, AddUser, CHANGE_OWN, ChangeOwn, GROUP, GROUPS_OF, GetGroup, GroupKey,
     GroupReply, GroupsOf, GroupsReply, LOOKUP_NAME, LOOKUP_UID, LookupName, LookupUid, ME,
@@ -583,16 +586,18 @@ impl Handler for Accountd {
 }
 
 /// The worker: runs each job, sends its result, and wakes the loop.
-fn worker(jobs: Receiver<Job>, done: Sender<Done>, port: Handle) {
+fn worker(jobs: Receiver<Job>, done: Sender<Done>, port: Handle, mut memory: Memory) {
     for job in jobs {
         let start = clock_get();
         let ok = match &job.check {
-            Some((stored, password)) => check_password(stored.as_deref(), password, verify),
+            Some((stored, password)) => check_password(stored.as_deref(), password, |phc, pw| {
+                memory.verify(phc, pw)
+            }),
             None => true,
         };
         let took_ms = clock_get().saturating_sub(start) / MS;
         let phc = match (&job.new, ok) {
-            (Some((new, salt)), true) => hash(new, salt).ok(),
+            (Some((new, salt)), true) => memory.hash(new, salt).ok(),
             _ => None,
         };
         // The passwords are cleared here.
@@ -685,12 +690,20 @@ fn main() -> ExitCode {
         let _ = debug_write(log, "no port or timer");
         return ExitCode::from(3);
     };
+    // Argon2's working memory, once (review I1): a check never allocates it.
+    let Some(memory) = Memory::new(PARAMS.m_kib) else {
+        let _ = debug_format(
+            log,
+            format_args!("no memory for Argon2 ({} KiB)", PARAMS.m_kib),
+        );
+        return ExitCode::from(3);
+    };
     let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
     let (done_tx, done_rx) = mpsc::channel::<Done>();
     let spawned = std::thread::Builder::new()
         .name("argon2".into())
         .stack_size(WORKER_STACK)
-        .spawn(move || worker(jobs_rx, done_tx, port));
+        .spawn(move || worker(jobs_rx, done_tx, port, memory));
     if spawned.is_err() {
         let _ = debug_write(log, "no worker");
         return ExitCode::from(3);
