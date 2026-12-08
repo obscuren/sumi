@@ -152,9 +152,19 @@ fn a_synchronised_update_that_never_ends_is_ended_by_the_caller() {
     let mut t = term();
     t.feed(b"\x1b[?2026hhello");
     assert!(t.sync_deadline().is_some());
+    assert_eq!(t.sync_bytes(), 5, "held back unparsed");
     t.stop_sync();
     assert!(t.sync_deadline().is_none());
+    assert_eq!(t.sync_bytes(), 0);
+    assert!(!t.modes().sync_update);
     assert_eq!(row(&t, 0), "hello");
+    // Ended early (as `consoled` does past a bound): what follows is shown as it comes, and
+    // the program's own end of the update changes nothing.
+    t.feed(b" world");
+    assert_eq!(row(&t, 0), "hello world");
+    t.feed(b"\x1b[?2026l!");
+    assert_eq!(row(&t, 0), "hello world!");
+    assert!(t.sync_deadline().is_none());
 }
 
 #[test]

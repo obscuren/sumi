@@ -215,7 +215,13 @@ impl Terminal {
         self.processor.sync_timeout().0
     }
 
-    /// Ends a synchronised update now (its time ran out).
+    /// The bytes a synchronised update in progress holds back unparsed (0 when none is).
+    pub fn sync_bytes(&self) -> usize {
+        self.processor.sync_bytes_count()
+    }
+
+    /// Ends a synchronised update now (its time ran out, or it holds back too much): what it
+    /// held back is parsed and shown, and what follows is parsed as it comes.
     pub fn stop_sync(&mut self) {
         self.processor.stop_sync(&mut self.term);
     }

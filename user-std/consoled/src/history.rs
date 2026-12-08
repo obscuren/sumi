@@ -7,6 +7,10 @@
 //! marks, a wide character, or anything a later `alacritty_terminal` stores per cell. The
 //! line count [`crate::screen::history_lines`] gives is only where the history starts.
 //!
+//! A synchronised update (DEC 2026) would otherwise parse up to 2 MiB in one go, past the
+//! hold: it is ended once it holds back [`SYNC_HOLD`] bytes, and the end of one whose time ran
+//! out ([`Bounded::damage`]) is held too.
+//!
 //! A history given up stays given up until [`Bounded::set_history`] is called again (a new
 //! size, or a new session).
 //!
@@ -19,9 +23,22 @@ use sumi_term::screen::{CellRange, Terminal};
 
 use crate::heap;
 
-/// The most bytes parsed before the heap is read again: what one chunk can allocate is far
-/// below the slack the caps leave (a mark per cell is about 100 bytes a cell).
+/// The most bytes parsed before the heap is read again. One chunk can allocate a lot: 4096
+/// newlines (or `CSI n S`) regrow a whole emptied history at once, about 19 MiB of rows at
+/// 1920×1200. The bound holds all the same because those rows are what the budget counts
+/// (`history_lines`), and the estimate leaves about 1 MiB of it over; what can pass the limit
+/// until the hold after the chunk is what the cells already live cost beyond the estimate's
+/// 24 bytes, which is bounded by the screens (two marks a cell at most, patch 12): measured
+/// +1.6 MiB at 1920×1200 with both screens marked (`floods.rs`), inside the `GROWTH_BYTES`
+/// the start-time check reserves. Anything else a chunk adds per byte (a marked cell is
+/// about 100 bytes for 3 bytes of output) is a little over 100 KiB.
 pub const FEED_CHUNK: usize = 4096;
+
+/// The most output a synchronised update (DEC 2026) may hold back before it is ended early.
+/// `vte` keeps up to 2 MiB of an update unparsed and parses it in one go at its end, past
+/// any hold; ending it at 16 KiB (at most a chunk more) keeps one parse to about 0.7 MiB even
+/// with a mark on every cell. The screen just shows the update sooner, in pieces.
+pub const SYNC_HOLD: usize = 16 << 10;
 
 /// A terminal whose memory stays within a budget (see the module docs).
 pub struct Bounded {
@@ -71,10 +88,14 @@ impl Bounded {
         self.hold();
     }
 
-    /// Parses what a program printed, reading the heap after each [`FEED_CHUNK`].
+    /// Parses what a program printed, reading the heap after each [`FEED_CHUNK`]. A
+    /// synchronised update that holds back more than [`SYNC_HOLD`] is ended first.
     pub fn feed(&mut self, bytes: &[u8]) {
         for chunk in bytes.chunks(FEED_CHUNK) {
             self.term.feed(chunk);
+            if self.term.sync_bytes() > SYNC_HOLD {
+                self.term.stop_sync();
+            }
             self.hold();
         }
     }
@@ -131,8 +152,12 @@ impl Bounded {
         self.hold();
     }
 
+    /// The cells changed (see [`Terminal::damage`]); held after it, since it ends a
+    /// synchronised update whose time ran out, which parses what that update held back.
     pub fn damage(&mut self) -> Vec<CellRange> {
-        self.term.damage()
+        let damage = self.term.damage();
+        self.hold();
+        damage
     }
 
     pub fn take_replies(&mut self) -> Vec<u8> {
