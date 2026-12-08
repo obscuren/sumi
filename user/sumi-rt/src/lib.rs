@@ -2,9 +2,9 @@
 //! wrappers (they live in `sumi-sys`, shared with the `std` port, and are re-exported here:
 //! `sumi_rt::debug_write` and the rest keep their names), thread stacks (`spawn_thread`,
 //! `no_std` only), the heap ([`heap`], the global allocator), an allocator of addresses for
-//! mappings ([`vm`]), the request-reply helper ([`call`]), the namespace client ([`ns`]), the file client ([`file`]),
-//! the serving helper ([`serve`]), the child-starting code of supervisors ([`supervise`]), the
-//! driver library ([`driver`]) and the log reader's records ([`log`]).
+//! mappings ([`vm`]), the request-reply helper ([`call`]), the namespace client ([`ns`]), the file
+//! client ([`file`]), the serving helper ([`serve`]), the child-starting code of supervisors
+//! ([`supervise`]), the driver library ([`driver`]) and the log reader's records ([`log`]).
 //!
 //! A program links this crate, is `#![no_std]` + `#![no_main]`, and defines
 //! `#[unsafe(no_mangle)] fn main() -> i64`; its return value becomes the exit code. Programs are

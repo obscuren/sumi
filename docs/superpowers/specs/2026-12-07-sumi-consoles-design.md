@@ -243,6 +243,7 @@ How others do it: Linux's SDL on kmsdrm takes DRM master and puts the VT in grap
 ### 9.2 Asking [proposal]
 - A program asks on its **job terminal connection** (§12.2): `Borrow { width, height, format, aspect }`. `width = height = 0` means the native screen size. `format` is 32-bit (the framebuffer's format) or 8-bit indexed with a 256-entry palette. `aspect` is `square` (default) or `4:3`.
 - `consoled` accepts only from the **foreground job** and forwards the request to `dispd` with its screen number. A program with no console (in Suzuri, phase 9) is refused until phase 8 offers its own form.
+- **Amended in plan 7c Task 7 (a departure from the first design):** the request carries one handle, a **quota of the borrowing job's**, and `dispd` makes the buffers against it (`vmo_create_charged`), so the job that borrows pays for them, never `dispd`. The job needs room for two buffers of ⌈width · height · bpp / 4096⌉ pages each (bpp 4 or 1; for 0 × 0, the screen's whole size); a quota that cannot pay is the kernel's error as a status. `consoled` forwards the handle with the request (`sumi-proto` `screen::Borrow`, `term::Borrow`).
 
 ### 9.3 What it gets [proposal]
 All from `dispd`:
@@ -259,7 +260,8 @@ All from `dispd`:
 ### 9.5 Losing, regaining, ending [proposal]
 - Switching away: `dispd` sends `Lost` and stops copying; `Presented` is not sent while lost, so a program pacing on it pauses by itself. Switching back: `Regained`, and `dispd` shows the latest buffer.
 - **Ending is one path**: when the program exits, crashes or is killed, the kernel closes its channels; `dispd` sees them close and shows the console's own buffer again, which was never touched. Nothing to reset.
-- **Take-back key: Ctrl+Alt+Backspace** ends the borrow for good: `dispd` closes its ends (the program sees the borrow end), shows the console, and `consoled` sends an interrupt event to the session, so the shell interrupts the foreground job as for Ctrl+C.
+- **Take-back key: Ctrl+Alt+Backspace** ends the borrow for good: `dispd` closes its ends (the program sees the borrow end), shows the console, and `consoled` sends an interrupt event to the session, so the shell interrupts the foreground job as for Ctrl+C. "For good" holds for the job: `consoled` refuses that job's later `Borrow` (`UNAVAILABLE`) for the rest of its life, so a program that ignores the interrupt cannot paint the screen again (§16.5).
+- A borrow also ends when its job **leaves the front** (another job, or none, is set in front): `consoled` sends `TakeBack` (plan 7c Task 7 fix, e62b586).
 - When the foreground job ends, `consoled` restores the terminal (§12.5).
 - No sound and no gamepad in phase 7. [decided: out of scope]
 

@@ -356,10 +356,12 @@ impl OpenInput {
 }
 
 /// Borrows the whole screen for the job (spec §9.2; only while it is in front): the body and
-/// the one handle (a quota of the job's) of [`screen::Borrow`], which the console forwards to
-/// `dispd`. Answered by [`Borrowed`], or a bare status header (`UNAVAILABLE` from a job not in
-/// front or while the console has no screen, `BUSY` while a borrow is being asked for, and
-/// whatever `dispd` answered).
+/// the one handle (a quota of the job's, room for two buffers: [`screen::Borrow`] gives the
+/// size) of [`screen::Borrow`], which the console forwards to `dispd`. Answered by
+/// [`Borrowed`], or a bare status header (`UNAVAILABLE` from a job not in front, while the
+/// console has no screen, or from a job whose borrow was taken back with Ctrl+Alt+Backspace,
+/// for the rest of its life; `BUSY` while a borrow is being asked for; and whatever `dispd`
+/// answered).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Borrow(pub screen::Borrow);
 
