@@ -894,7 +894,10 @@ mod tests {
         let log = klog::capture(|| {
             let handles = vec![
                 (Object::DebugLog, DEBUG_LOG_RIGHTS),
-                (Object::Job(crate::object::job::LiveJob::new(job.clone())), job_rights),
+                (
+                    Object::Job(crate::object::job::LiveJob::new(job.clone())),
+                    job_rights,
+                ),
                 (elf_object(&parent, TEST_HANDLE_RULES_ELF), VMO_RIGHTS),
                 (elf_object(&parent, TEST_SPIN_ELF), VMO_RIGHTS),
             ];
