@@ -4,6 +4,7 @@ pub(crate) mod channel;
 mod handle;
 pub(crate) mod hw;
 mod job;
+mod log;
 mod memory;
 mod port;
 pub(crate) mod process;
@@ -12,17 +13,18 @@ pub(crate) mod thread;
 use core::fmt;
 
 use sumi_abi::{
-    DEBUG_WRITE_MAX, Error, Handle, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
+    Error, Handle, LOG_INFO, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
     SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_DMA_CREATE,
     SYS_DMA_PIN, SYS_DMA_UNPIN, SYS_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE,
     SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE, SYS_IOPORT_READ, SYS_IOPORT_WRITE, SYS_IRQ_ACK,
     SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_INFO, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS,
-    SYS_JOB_USAGE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
-    SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
-    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE,
-    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
+    SYS_JOB_USAGE, SYS_LOG_READ, SYS_LOG_READER_CREATE, SYS_LOG_WRITE, SYS_MMIO_CREATE,
+    SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE, SYS_PORT_QUEUE, SYS_PORT_WAIT,
+    SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE,
+    SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
     SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
-    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD, rights,
+    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -32,6 +34,7 @@ use self::hw::{
     mmio_create, pci_config_read, pci_config_write,
 };
 use self::job::{job_create, job_info, job_kill, job_list, job_open_process, job_usage};
+use self::log::{log_read, log_reader_create, log_write};
 use self::memory::{
     quota_create, quota_used, vmo_create, vmo_create_charged, vmo_map, vmo_read, vmo_unmap,
     vmo_write,
@@ -45,8 +48,6 @@ use self::process::{
 use self::thread::{
     futex_wait, futex_wake, thread_create, thread_self, thread_set_priority, thread_status,
 };
-use super::usercopy::{check_user_bounds, copy_from_user};
-use crate::klog::{self, Level};
 use crate::object::Object;
 use crate::object::handle::HandleTable;
 use crate::{sched, time};
@@ -120,6 +121,9 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_THREAD_SET_PRIORITY => thread_set_priority(args[0], args[1]),
         SYS_FUTEX_WAIT => futex_wait(args[0], args[1], args[2]),
         SYS_FUTEX_WAKE => futex_wake(args[0], args[1]),
+        SYS_LOG_WRITE => log_write(args[0], args[1], args[2], args[3]),
+        SYS_LOG_READER_CREATE => log_reader_create(args[0]),
+        SYS_LOG_READ => log_read(args[0], args[1], args[2]),
         #[cfg(feature = "ktest")]
         SYS_TEST_IRQ_ENABLED => Ok(x86_64::instructions::interrupts::are_enabled() as u64),
         _ => Err(Error::BadSyscall),
@@ -187,58 +191,77 @@ fn lookup<T>(
     Ok(object)
 }
 
-/// `debug_write(h, ptr, len)`: logs the bytes at `ptr` at Info level, tagged with the process
-/// name, made safe for one log line by [`Sanitized`]. Returns `len`.
-///
-/// `h` must be a debug-log handle with `WRITE` (`BadHandle`, `WrongType`, `AccessDenied`),
-/// checked before the pointer. A range that leaves user space is `Fault` whatever its length;
-/// a user range longer than `DEBUG_WRITE_MAX` is `Invalid`; a range that is not readable user
-/// memory is `Fault`.
+/// `debug_write(h, ptr, len)`: `log_write(h, LOG_INFO, ptr, len)` (see [`log::log_write`]).
 fn debug_write(h: u64, ptr: u64, len: u64) -> Result<u64, Error> {
-    let h = handle_arg(h)?;
-    let process = sched::current_process().ok_or(Error::BadHandle)?;
-    lookup(
-        &process.handles.lock(),
-        h,
-        rights::WRITE,
-        |object| match object {
-            Object::DebugLog => Some(()),
-            _ => None,
-        },
-    )?;
-    check_user_bounds(ptr, len)?;
-    if len > DEBUG_WRITE_MAX as u64 {
-        return Err(Error::Invalid);
-    }
-    let mut buf = [0u8; DEBUG_WRITE_MAX];
-    let text = &mut buf[..len as usize];
-    copy_from_user(text, ptr)?;
-    klog::log(
-        Level::Info,
-        &process.name,
-        format_args!("{}", Sanitized(text)),
-    );
-    Ok(len)
+    log_write(h, u64::from(LOG_INFO), ptr, len)
 }
 
-/// Displays user bytes as text that cannot break out of its log line: each invalid UTF-8
-/// sequence becomes U+FFFD, C0 control characters (including `\n`, `\r` and ESC) and DEL are
-/// shown as `\xNN`, and C1 control characters as `\u{NN}`. So user text can neither start a
-/// line of its own (forging a kernel message) nor send escape sequences to a terminal.
+/// Displays user bytes as text that cannot break out of its log line, nor be read as something
+/// else than it is: each invalid UTF-8 sequence becomes U+FFFD; C0 control characters
+/// (including `\n`, `\r` and ESC) and DEL are shown as `\xNN`, a backslash as `\\` (so an
+/// escape the text spells out is told from one the kernel wrote); C1 control characters, the
+/// line and paragraph separators (Zl, Zp) and the format characters (Cf: the bidi overrides and
+/// isolates, zero-width characters and the like) as `\u{N}` (hex). So user text can neither
+/// start a line of its own (forging a kernel message), nor reorder or hide what is drawn, nor
+/// send escape sequences to a terminal.
 struct Sanitized<'a>(&'a [u8]);
+
+/// The format characters (Unicode general category Cf, Unicode 16), as inclusive ranges in
+/// order: shown escaped by [`Sanitized`].
+const FORMAT_CHARS: [(u32, u32); 21] = [
+    (0x00AD, 0x00AD),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x180E, 0x180E),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
+
+/// Whether [`Sanitized`] shows `c` as `\u{N}`: a C1 control, a line or paragraph separator
+/// (U+2028, U+2029: categories Zl and Zp), or a format character ([`FORMAT_CHARS`]).
+fn escaped_as_code(c: char) -> bool {
+    let c = u32::from(c);
+    (0x80..=0x9F).contains(&c)
+        || c == 0x2028
+        || c == 0x2029
+        || FORMAT_CHARS
+            .iter()
+            .any(|&(first, last)| (first..=last).contains(&c))
+}
 
 impl fmt::Display for Sanitized<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         for chunk in self.0.utf8_chunks() {
             let valid = chunk.valid();
-            // Write runs of ordinary characters whole; escape each control character.
+            // Write runs of ordinary characters whole; escape the others.
             let mut run = 0;
             for (i, c) in valid.char_indices() {
-                if c.is_control() {
+                let escape = match c {
+                    '\\' => true,
+                    '\0'..='\x1f' | '\x7f' => true,
+                    c => escaped_as_code(c),
+                };
+                if escape {
                     f.write_str(&valid[run..i])?;
-                    match u8::try_from(c) {
-                        Ok(b) if b < 0x80 => write!(f, "\\x{b:02x}")?,
-                        _ => write!(f, "\\u{{{:x}}}", u32::from(c))?,
+                    match c {
+                        '\\' => f.write_str("\\\\")?,
+                        '\0'..='\x1f' | '\x7f' => write!(f, "\\x{:02x}", u32::from(c))?,
+                        c => write!(f, "\\u{{{:x}}}", u32::from(c))?,
                     }
                     run = i + c.len_utf8();
                 }
@@ -316,6 +339,9 @@ mod tests {
             SYS_THREAD_SELF,
             SYS_THREAD_STATUS,
             SYS_THREAD_SET_PRIORITY,
+            SYS_LOG_WRITE,
+            SYS_LOG_READER_CREATE,
+            SYS_LOG_READ,
         ] {
             assert_eq!(
                 dispatch(nr, [1, 0x40_0000, 1, 0, 0, 0]),
@@ -384,5 +410,47 @@ mod tests {
             Sanitized("\u{9b}31m é ✓".as_bytes()).to_string(),
             "\\u{9b}31m é ✓"
         );
+    });
+
+    ktest!(sanitized_escapes_backslash_and_format_characters, {
+        // A backslash is doubled, so text cannot spell out an escape the kernel would write.
+        assert_eq!(Sanitized(b"a\\x0ab").to_string(), "a\\\\x0ab");
+        // Line and paragraph separators (Zl, Zp) and format characters (Cf): bidi overrides
+        // and isolates, zero-width characters, the soft hyphen, the byte-order mark, tags.
+        for (c, shown) in [
+            ('\u{2028}', "\\u{2028}"),
+            ('\u{2029}', "\\u{2029}"),
+            ('\u{202e}', "\\u{202e}"),
+            ('\u{202a}', "\\u{202a}"),
+            ('\u{2066}', "\\u{2066}"),
+            ('\u{200b}', "\\u{200b}"),
+            ('\u{200f}', "\\u{200f}"),
+            ('\u{ad}', "\\u{ad}"),
+            ('\u{feff}', "\\u{feff}"),
+            ('\u{61c}', "\\u{61c}"),
+            ('\u{e0041}', "\\u{e0041}"),
+            ('\u{1d173}', "\\u{1d173}"),
+        ] {
+            let mut buf = [0u8; 4];
+            let text = alloc::format!("x{}y", c.encode_utf8(&mut buf));
+            assert_eq!(
+                Sanitized(text.as_bytes()).to_string(),
+                alloc::format!("x{shown}y"),
+                "{c:?}"
+            );
+        }
+        // Their neighbours are ordinary characters, kept.
+        for c in [
+            '\u{2027}',
+            '\u{202f}',
+            '\u{2065}',
+            '\u{fefe}',
+            '\u{e0080}',
+            'é',
+        ] {
+            let text = alloc::format!("{c}");
+            assert_eq!(Sanitized(text.as_bytes()).to_string(), text, "{c:?}");
+        }
+        assert!(FORMAT_CHARS.windows(2).all(|w| w[0].1 < w[1].0), "in order");
     });
 }

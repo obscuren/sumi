@@ -137,6 +137,9 @@ pub enum Grant {
     HardwareAuthority,
     /// The identity authority (`init`'s direct children only).
     IdentityAuthority,
+    /// The log source, from which log readers of the system log are made (`init`'s direct
+    /// children only).
+    LogSource,
 }
 
 impl Grant {
@@ -146,6 +149,7 @@ impl Grant {
             Grant::App => "app",
             Grant::HardwareAuthority => "hardware_authority",
             Grant::IdentityAuthority => "identity_authority",
+            Grant::LogSource => "log_source",
         }
     }
 }
@@ -428,6 +432,7 @@ fn grants(value: &str) -> Result<Vec<Grant>, String> {
             Grant::App,
             Grant::HardwareAuthority,
             Grant::IdentityAuthority,
+            Grant::LogSource,
         ]
         .into_iter()
         .find(|g| g.word() == word)

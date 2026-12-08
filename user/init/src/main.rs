@@ -338,6 +338,8 @@ fn main() -> i64 {
     ) else {
         return 1;
     };
+    // The system log's source: passed on only to direct children granted `log_source`.
+    let log_source = boot.take("log_source");
     let bytes = match map_initrd(initrd) {
         Ok(b) => b,
         Err(e) => {
@@ -399,6 +401,7 @@ fn main() -> i64 {
         port,
         hardware_authority: Some(hardware),
         identity_authority: Some(identity),
+        log_source,
         elf: Some(&elf),
     };
     let mut children = match Children::new(nodes, false, CHILDREN_KEY) {

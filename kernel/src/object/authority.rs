@@ -286,7 +286,8 @@ mod tests {
                 "root_job",
                 "identity_authority",
                 "hardware_authority",
-                "initrd"
+                "initrd",
+                "log_source"
             ],
             "init's bootstrap"
         );
@@ -312,6 +313,10 @@ mod tests {
             matches!(object, Object::Memory(_)) && rights == INITRD_RIGHTS
         }));
         assert_eq!(INITRD_RIGHTS & sumi_abi::rights::WRITE, 0);
+        // The log source (invariant B11): readers of the system log are made from it.
+        assert!(handles.iter().any(|&(ref object, rights)| {
+            matches!(object, Object::LogSource(_)) && rights == sumi_abi::LOG_SOURCE_RIGHTS
+        }));
     });
 
     ktest!(authority_rules_hold, {
@@ -373,6 +378,7 @@ mod tests {
                 "identity_authority",
                 "hardware_authority",
                 "initrd",
+                "log_source",
                 "debug_authority"
             ],
             "init's bootstrap"

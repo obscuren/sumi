@@ -11,12 +11,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use sumi_abi::{HARDWARE_AUTHORITY_RIGHTS, rights};
+use sumi_abi::{HARDWARE_AUTHORITY_RIGHTS, LOG_SOURCE_RIGHTS, rights};
 use sumi_initrd::Archive;
 
 use crate::boot;
 use crate::object::authority::{self, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS};
 use crate::object::job::Job;
+use crate::object::log;
 use crate::object::memory::MemoryObject;
 use crate::object::{APP_JOB_RIGHTS, DEBUG_LOG_RIGHTS, Object};
 
@@ -207,6 +208,11 @@ pub static TEST_CALL_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_CALL_RULE
 #[cfg(feature = "ktest")]
 pub static TEST_BLIT_COST_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_BLIT_COST_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises the system log through `log_write`, log readers
+/// and `log_read` (`debug_log`, `log_source`); exits with 0 if every rule held.
+#[cfg(feature = "ktest")]
+pub static TEST_LOG_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_LOG_RULES_ELF"));
+
 /// The namespace service (`user/nsd`, also `bin/nsd` in the ramdisk), for `ns_end_to_end`.
 #[cfg(feature = "ktest")]
 pub static NSD_ELF: &[u8] = include_bytes!(env!("SUMI_NSD_ELF"));
@@ -253,7 +259,9 @@ pub fn initrd() -> (Arc<MemoryObject>, Archive<'static>) {
 /// What init is started with (ruling R4, spec §8.2): its bootstrap handles, and their names
 /// (each followed by a NUL). They are `debug_log`, `root_job` (with [`APP_JOB_RIGHTS`]),
 /// `identity_authority`, `hardware_authority`, `initrd` (the ramdisk's memory object `initrd`, with
-/// [`INITRD_RIGHTS`]), then `debug_authority` only if SIP is off (see [`authority`]).
+/// [`INITRD_RIGHTS`]), `log_source` (the system log's source, with `LOG_SOURCE_RIGHTS`: init
+/// passes it only to direct children granted `log_source`), then `debug_authority` only if SIP
+/// is off (see [`authority`]).
 pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>) {
     let mut handles = alloc::vec![
         (Object::DebugLog, DEBUG_LOG_RIGHTS),
@@ -268,9 +276,11 @@ pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>
             HARDWARE_AUTHORITY_RIGHTS,
         ),
         (Object::Memory(initrd), INITRD_RIGHTS),
+        (Object::LogSource(log::log_source()), LOG_SOURCE_RIGHTS),
     ];
     let mut names =
-        b"debug_log\0root_job\0identity_authority\0hardware_authority\0initrd\0".to_vec();
+        b"debug_log\0root_job\0identity_authority\0hardware_authority\0initrd\0log_source\0"
+            .to_vec();
     if let Some(debug) = authority::debug_authority() {
         handles.push((Object::DebugAuthority(debug), DEBUG_AUTHORITY_RIGHTS));
         names.extend_from_slice(b"debug_authority\0");
@@ -2220,6 +2230,48 @@ pub(crate) mod tests {
             "call_rules failed (its exit code names the check) or did not end within 60 s"
         );
         drop(program);
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(log_rules_hold, {
+        // The system log through the system calls (invariants B10, B11), checked by
+        // `log_rules` from ring 3 with a debug log and the log source: levels, the kernel's
+        // tags, the sanitising, the reader's rights and limit, a buffer too small.
+        let job = child_job();
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            let (_, program) = process::spawn(
+                &job,
+                TEST_LOG_RULES_ELF,
+                "log_rules",
+                Identity::ROOT,
+                alloc::vec![
+                    (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                    (
+                        Object::LogSource(log::log_source()),
+                        sumi_abi::LOG_SOURCE_RIGHTS
+                    ),
+                ],
+                b"debug_log\0log_source\0",
+            )
+            .expect("log_rules loads");
+            status = Some(ended_within(&program, 60));
+        });
+        assert_eq!(
+            status,
+            Some(Some(Exited(0))),
+            "log_rules failed (its exit code names the check) or did not end within 60 s; \
+             captured log:\n{log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "log_rules rules held"),
+            "captured log:\n{log}"
+        );
+        // A debug line goes to the capture (serial) too, and its escapes are as in the ring.
+        assert!(
+            log.lines().any(|l| l == "log_rules log_rules at debug"),
+            "captured log:\n{log}"
+        );
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 

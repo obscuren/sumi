@@ -195,6 +195,7 @@ use super::Object;
 use super::channel::{End, EndWatch};
 use super::irq::Irq;
 use super::job::{Charge, ChargeKind, Job};
+use super::log::LogReader;
 use super::port::{PORT_BYTES, PacketLink, Port};
 use super::timer::Timer;
 use crate::mm::heap;
@@ -587,14 +588,15 @@ pub enum Waitable {
     Port(Arc<Port>),
     Timer(Arc<Timer>),
     Irq(Arc<Irq>),
+    LogReader(Arc<LogReader>),
 }
 
 /// An object with signals as a waiter through a handle ([`wait_handle`]) holds it while it
 /// waits: its signals and waiter list, without keeping the object itself alive or open. (A
 /// process or a thread is held, since its waiter list is part of it: holding it keeps only its
 /// status alive, since everything it uses is released when it ends, and closing a handle to
-/// one closes nothing. A port or a timer is held too: a close of the handle ends the wait at
-/// once, which lets go of it.)
+/// one closes nothing. A port, a timer or a log reader is held too: a close of the handle ends
+/// the wait at once, which lets go of it.)
 pub enum Watch {
     Channel(EndWatch),
     Process(Arc<Process>),
@@ -602,6 +604,7 @@ pub enum Watch {
     Port(Arc<Port>),
     Timer(Arc<Timer>),
     Irq(Arc<Irq>),
+    LogReader(Arc<LogReader>),
 }
 
 impl Watch {
@@ -614,6 +617,7 @@ impl Watch {
             Watch::Port(port) => Some(port.signals()),
             Watch::Timer(timer) => Some(timer.signals()),
             Watch::Irq(irq) => Some(irq.signals()),
+            Watch::LogReader(reader) => Some(reader.signals()),
         }
     }
 
@@ -626,13 +630,14 @@ impl Watch {
             Watch::Port(port) => port.waiters(),
             Watch::Timer(timer) => timer.waiters(),
             Watch::Irq(irq) => irq.waiters(),
+            Watch::LogReader(reader) => reader.waiters(),
         }
     }
 }
 
 impl Waitable {
     /// `object` as a waitable object, or `None` if it has no signals (the debug log, I/O ports,
-    /// a DMA object, a memory object, a quota, a job, an authority).
+    /// a DMA object, a memory object, a quota, a job, an authority, the log source).
     pub fn from_object(object: Object) -> Option<Waitable> {
         match object {
             Object::Channel(end) => Some(Waitable::Channel(end)),
@@ -641,6 +646,7 @@ impl Waitable {
             Object::Port(port) => Some(Waitable::Port(port)),
             Object::Timer(timer) => Some(Waitable::Timer(timer)),
             Object::Irq(irq) => Some(Waitable::Irq(irq)),
+            Object::LogReader(reader) => Some(Waitable::LogReader(reader)),
             Object::DebugLog
             | Object::IoPorts(_)
             | Object::Dma(_)
@@ -649,7 +655,8 @@ impl Waitable {
             | Object::Quota(_)
             | Object::Job(_)
             | Object::IdentityAuthority(_)
-            | Object::DebugAuthority(_) => None,
+            | Object::DebugAuthority(_)
+            | Object::LogSource(_) => None,
         }
     }
 
@@ -662,6 +669,7 @@ impl Waitable {
             Waitable::Port(port) => port.signals(),
             Waitable::Timer(timer) => timer.signals(),
             Waitable::Irq(irq) => irq.signals(),
+            Waitable::LogReader(reader) => reader.signals(),
         }
     }
 
@@ -674,6 +682,7 @@ impl Waitable {
             Waitable::Port(port) => port.waiters(),
             Waitable::Timer(timer) => timer.waiters(),
             Waitable::Irq(irq) => irq.waiters(),
+            Waitable::LogReader(reader) => reader.waiters(),
         }
     }
 
@@ -686,6 +695,7 @@ impl Waitable {
             Waitable::Port(port) => Watch::Port(port.clone()),
             Waitable::Timer(timer) => Watch::Timer(timer.clone()),
             Waitable::Irq(irq) => Watch::Irq(irq.clone()),
+            Waitable::LogReader(reader) => Watch::LogReader(reader.clone()),
         }
     }
 }
@@ -740,6 +750,7 @@ pub fn wake_waiters_of(object: &Object) {
         Object::Port(port) => port.wake_all(),
         Object::Timer(timer) => timer.waiters().wake_all(),
         Object::Irq(irq) => irq.waiters().wake_all(),
+        Object::LogReader(reader) => reader.waiters().wake_all(),
         Object::DebugLog
         | Object::IoPorts(_)
         | Object::Dma(_)
@@ -748,7 +759,8 @@ pub fn wake_waiters_of(object: &Object) {
         | Object::Quota(_)
         | Object::Job(_)
         | Object::IdentityAuthority(_)
-        | Object::DebugAuthority(_) => {}
+        | Object::DebugAuthority(_)
+        | Object::LogSource(_) => {}
     }
 }
 
@@ -787,7 +799,7 @@ pub fn wait_handle(
 }
 
 /// The observer list of `object`, if it can be observed: a channel end, a process, a thread, a
-/// timer or an interrupt. `None` for everything else, a port included (a port posting into a
+/// timer, an interrupt or a log reader. `None` for everything else, a port included (a port posting into a
 /// port would need rules against cycles, and nothing needs it).
 pub fn observers_of(object: &Object) -> Option<&Arc<ObserverList>> {
     match object {
@@ -796,6 +808,7 @@ pub fn observers_of(object: &Object) -> Option<&Arc<ObserverList>> {
         Object::Thread(thread) => Some(thread.exit_signal().observers()),
         Object::Timer(timer) => Some(timer.observers()),
         Object::Irq(irq) => Some(irq.observers()),
+        Object::LogReader(reader) => Some(reader.observers()),
         Object::Port(_)
         | Object::IoPorts(_)
         | Object::Dma(_)
@@ -805,7 +818,8 @@ pub fn observers_of(object: &Object) -> Option<&Arc<ObserverList>> {
         | Object::Quota(_)
         | Object::Job(_)
         | Object::IdentityAuthority(_)
-        | Object::DebugAuthority(_) => None,
+        | Object::DebugAuthority(_)
+        | Object::LogSource(_) => None,
     }
 }
 
@@ -818,6 +832,7 @@ fn signals_of(object: &Object) -> u32 {
         Object::Port(port) => port.signals(),
         Object::Timer(timer) => timer.signals(),
         Object::Irq(irq) => irq.signals(),
+        Object::LogReader(reader) => reader.signals(),
         Object::DebugLog
         | Object::IoPorts(_)
         | Object::Dma(_)
@@ -826,7 +841,8 @@ fn signals_of(object: &Object) -> u32 {
         | Object::Quota(_)
         | Object::Job(_)
         | Object::IdentityAuthority(_)
-        | Object::DebugAuthority(_) => 0,
+        | Object::DebugAuthority(_)
+        | Object::LogSource(_) => 0,
     }
 }
 

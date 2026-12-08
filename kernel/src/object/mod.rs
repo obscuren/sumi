@@ -8,6 +8,7 @@ pub mod handle;
 pub mod ioport;
 pub mod irq;
 pub mod job;
+pub mod log;
 pub mod memory;
 pub mod port;
 pub mod quota;
@@ -56,6 +57,11 @@ pub enum Object {
     /// The debug authority (only with SIP off); `INSPECT` lets the holder open any process
     /// with `INSPECT`.
     DebugAuthority(&'static authority::DebugAuthority),
+    /// The log source; `READ` lets the holder make log readers of the system log.
+    LogSource(&'static log::LogSource),
+    /// A log reader: a cursor into the system log; it asserts `SIG_READABLE` while the log
+    /// holds a record it has not read.
+    LogReader(Arc<log::LogReader>),
 }
 
 /// The rights of the debug-log handle the kernel gives the programs it starts.

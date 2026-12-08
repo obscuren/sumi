@@ -612,6 +612,45 @@ pub const SYS_JOB_USAGE: u64 = 59;
 /// Errors: for `job` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not
 /// writable user memory.
 pub const SYS_JOB_INFO: u64 = 60;
+// 61 is `framebuffer_claim` (phase 7a, Task 5).
+/// `log_write(h, level, ptr, len)`: logs `len` (≤ [`DEBUG_WRITE_MAX`]) bytes of text through
+/// the debug-log handle `h` (which needs [`rights::WRITE`]) at `level` ([`LOG_DEBUG`],
+/// [`LOG_INFO`], [`LOG_WARN`] or [`LOG_ERROR`]); returns `len`. [`SYS_DEBUG_WRITE`] is this
+/// call at [`LOG_INFO`]. The kernel keeps the text in its log ring ([`LogRecord`]) with the
+/// tag, pid and app it fills in from the caller (its process name, its pid, its app), so no
+/// writer can pass for another. The text is made safe for one line first: invalid UTF-8
+/// becomes U+FFFD; C0 control characters (`\n` and ESC among them) and DEL are shown as
+/// `\xNN`, a backslash as `\\`, and C1 controls and the characters of categories Zl, Zp and Cf
+/// (the bidi overrides among them) as `\u{N}` (hex). A line longer than [`LOG_TEXT_MAX`]
+/// bytes continues in the next record, with the same time and tag. Lines at [`LOG_DEBUG`] go
+/// to the ring and serial, never to the screen.
+///
+/// Errors, in order: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if `level`
+/// is not one of the four; `Fault` if the bytes are not readable user memory (a range that
+/// leaves user space is `Fault` whatever `len` is); `Invalid` if `len` is too large.
+pub const SYS_LOG_WRITE: u64 = 62;
+/// `log_reader_create(source)`: makes a log reader (with [`LOG_READER_RIGHTS`]) from the log
+/// source `source`, which needs [`rights::READ`], and returns its handle. A new reader starts
+/// at sequence number 0, so it reads the oldest record the ring still holds first (the boot
+/// log, while it is there). It asserts [`SIG_READABLE`] while the ring holds a record it has
+/// not read. At most [`LOG_READERS_MAX`] readers are alive at a time, in the whole system; each
+/// is charged to the caller's job.
+///
+/// Errors, in order: for `source` `BadHandle`, `WrongType` or `AccessDenied`; `NoMemory` if
+/// [`LOG_READERS_MAX`] readers are alive, the job has no room, or the caller's handle table is
+/// full.
+pub const SYS_LOG_READER_CREATE: u64 = 63;
+/// `log_read(reader, buf, len)`: writes the records `reader` (which needs [`rights::READ`]) has
+/// not read yet to `buf`, oldest first, as many whole records ([`LogRecord`]) as fit in `len`
+/// bytes, and moves the reader past them; returns the bytes written (0 if there is nothing
+/// new). A record the ring overwrote before the reader got to it is missing: the reader sees a
+/// gap in the sequence numbers, never a record half old and half new. A buffer of
+/// [`LOG_RECORD_MAX`] bytes always holds the next record.
+///
+/// Errors, in order: for `reader` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `buf`
+/// is not writable user memory (then the reader does not move); `Invalid` if `len` cannot hold
+/// the next record.
+pub const SYS_LOG_READ: u64 = 64;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -620,6 +659,34 @@ pub const MAP_EXEC: u64 = 2;
 
 /// Largest `len` accepted by `debug_write`.
 pub const DEBUG_WRITE_MAX: usize = 4096;
+
+/// Log level: detail for debugging; kept in the ring and sent to serial, never drawn on the
+/// screen.
+pub const LOG_DEBUG: u8 = 0;
+/// Log level: an ordinary line ([`SYS_DEBUG_WRITE`]'s).
+pub const LOG_INFO: u8 = 1;
+/// Log level: something is wrong but the system goes on.
+pub const LOG_WARN: u8 = 2;
+/// Log level: something failed.
+pub const LOG_ERROR: u8 = 3;
+/// Log level: a kernel setup step that succeeded (the boot log's `ok`); only the kernel writes
+/// it.
+pub const LOG_OK: u8 = 4;
+/// The most bytes of a record's tag: a process name's ([`SPAWN_NAME_MAX`]).
+pub const LOG_TAG_MAX: usize = SPAWN_NAME_MAX;
+/// The most bytes of text in one record; a longer line continues in the next record.
+pub const LOG_TEXT_MAX: usize = 440;
+/// The size of a [`LogRecord`]'s header.
+pub const LOG_RECORD_HEADER: usize = 40;
+/// The largest record: header, the longest tag and the longest text (already a multiple of 8).
+pub const LOG_RECORD_MAX: usize = LOG_RECORD_HEADER + LOG_TAG_MAX + LOG_TEXT_MAX;
+/// The most log readers alive at a time ([`SYS_LOG_READER_CREATE`]).
+pub const LOG_READERS_MAX: usize = 16;
+/// The rights of the log source init is given: make readers, and pass it on.
+pub const LOG_SOURCE_RIGHTS: u32 = rights::READ | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of a log reader's handle, as `log_reader_create` returns it.
+pub const LOG_READER_RIGHTS: u32 =
+    rights::READ | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
 
 /// Largest message payload, in bytes.
 pub const MSG_MAX_BYTES: usize = 65_536;
@@ -1194,6 +1261,143 @@ impl MsiInfo {
     }
 }
 
+/// The header of one record of the kernel's log ring, as [`SYS_LOG_READ`] writes it: 40 bytes,
+/// then `tag_len` bytes of tag and `text_len` bytes of text (each UTF-8; the text one line,
+/// made safe as [`SYS_LOG_WRITE`] says), then zero padding to a multiple of 8. Records follow
+/// each other in a buffer; [`LogRecord::parse`] reads one, [`LogRecordView::encode`] writes one.
+/// No padding but the reserved word, which the kernel writes as zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct LogRecord {
+    /// The record's sequence number: one more than the record before it in the ring.
+    pub seq: u64,
+    /// When it was written, in nanoseconds since boot (the [`SYS_CLOCK_GET`] clock). The
+    /// records a long line was cut into share it.
+    pub time_ns: u64,
+    /// The writer's pid; 0 for the kernel.
+    pub pid: u64,
+    /// The writer's app (see [`Stamp::app`]); 0 for the kernel.
+    pub app: u64,
+    /// [`LOG_DEBUG`], [`LOG_INFO`], [`LOG_WARN`], [`LOG_ERROR`] or [`LOG_OK`].
+    pub level: u8,
+    /// Bytes of tag (≤ [`LOG_TAG_MAX`]): the writer's process name, or the kernel's module.
+    pub tag_len: u8,
+    /// Bytes of text (≤ [`LOG_TEXT_MAX`]).
+    pub text_len: u16,
+    /// Zero.
+    pub reserved: u32,
+}
+
+/// One record of the log ring, its tag and text borrowed from the buffer it was read from
+/// ([`LogRecord::parse`]) or to be written to ([`LogRecordView::encode`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogRecordView<'a> {
+    pub seq: u64,
+    pub time_ns: u64,
+    pub pid: u64,
+    pub app: u64,
+    pub level: u8,
+    pub tag: &'a str,
+    pub text: &'a str,
+}
+
+impl LogRecord {
+    /// The bytes a record with `tag_len` bytes of tag and `text_len` of text takes, padding
+    /// included.
+    pub const fn size(tag_len: usize, text_len: usize) -> usize {
+        (LOG_RECORD_HEADER + tag_len + text_len).next_multiple_of(8)
+    }
+
+    /// The bytes of this header as user space sees it, the reserved word written as zero.
+    pub fn to_bytes(&self) -> [u8; LOG_RECORD_HEADER] {
+        use core::mem::offset_of;
+        let mut out = [0u8; LOG_RECORD_HEADER];
+        let mut put = |offset: usize, bytes: &[u8]| {
+            out[offset..offset + bytes.len()].copy_from_slice(bytes);
+        };
+        put(offset_of!(LogRecord, seq), &self.seq.to_ne_bytes());
+        put(offset_of!(LogRecord, time_ns), &self.time_ns.to_ne_bytes());
+        put(offset_of!(LogRecord, pid), &self.pid.to_ne_bytes());
+        put(offset_of!(LogRecord, app), &self.app.to_ne_bytes());
+        put(offset_of!(LogRecord, level), &[self.level]);
+        put(offset_of!(LogRecord, tag_len), &[self.tag_len]);
+        put(
+            offset_of!(LogRecord, text_len),
+            &self.text_len.to_ne_bytes(),
+        );
+        out
+    }
+
+    /// The first record in `bytes` and the bytes it takes (padding included), or `None` if
+    /// `bytes` does not start with a whole record: shorter than its header or than the record
+    /// with its padding, a tag or text longer than allowed, or a tag or text that is not
+    /// UTF-8. So a buffer cut anywhere yields whole records or nothing, never a short one.
+    pub fn parse(bytes: &[u8]) -> Option<(LogRecordView<'_>, usize)> {
+        use core::mem::offset_of;
+        let header = bytes.get(..LOG_RECORD_HEADER)?;
+        let u64_at = |offset: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&header[offset..offset + 8]);
+            u64::from_ne_bytes(b)
+        };
+        let tag_len = usize::from(header[offset_of!(LogRecord, tag_len)]);
+        let at = offset_of!(LogRecord, text_len);
+        let text_len = usize::from(u16::from_ne_bytes([header[at], header[at + 1]]));
+        if tag_len > LOG_TAG_MAX || text_len > LOG_TEXT_MAX {
+            return None;
+        }
+        let size = LogRecord::size(tag_len, text_len);
+        let body = bytes.get(LOG_RECORD_HEADER..size)?;
+        let tag = core::str::from_utf8(&body[..tag_len]).ok()?;
+        let text = core::str::from_utf8(&body[tag_len..tag_len + text_len]).ok()?;
+        let view = LogRecordView {
+            seq: u64_at(offset_of!(LogRecord, seq)),
+            time_ns: u64_at(offset_of!(LogRecord, time_ns)),
+            pid: u64_at(offset_of!(LogRecord, pid)),
+            app: u64_at(offset_of!(LogRecord, app)),
+            level: header[offset_of!(LogRecord, level)],
+            tag,
+            text,
+        };
+        Some((view, size))
+    }
+}
+
+impl LogRecordView<'_> {
+    /// The bytes this record takes ([`LogRecord::size`]).
+    pub fn size(&self) -> usize {
+        LogRecord::size(self.tag.len(), self.text.len())
+    }
+
+    /// Writes this record to the start of `out` (header, tag, text, zero padding) and returns
+    /// the bytes it took; `None` if the tag or text is longer than allowed or `out` is too
+    /// short (then `out` is left as it was).
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if self.tag.len() > LOG_TAG_MAX || self.text.len() > LOG_TEXT_MAX {
+            return None;
+        }
+        let size = self.size();
+        let out = out.get_mut(..size)?;
+        let header = LogRecord {
+            seq: self.seq,
+            time_ns: self.time_ns,
+            pid: self.pid,
+            app: self.app,
+            level: self.level,
+            // Both fit: checked against the maxima above.
+            tag_len: self.tag.len() as u8,
+            text_len: self.text.len() as u16,
+            reserved: 0,
+        };
+        out.fill(0);
+        out[..LOG_RECORD_HEADER].copy_from_slice(&header.to_bytes());
+        let tag_end = LOG_RECORD_HEADER + self.tag.len();
+        out[LOG_RECORD_HEADER..tag_end].copy_from_slice(self.tag.as_bytes());
+        out[tag_end..tag_end + self.text.len()].copy_from_slice(self.text.as_bytes());
+        Some(size)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i64)]
 pub enum Error {
@@ -1545,6 +1749,165 @@ mod tests {
         raw[12..16].copy_from_slice(&7u32.to_ne_bytes());
         assert_eq!(Packet::from_bytes(&raw).reserved, 7);
         assert_eq!(Packet::default().to_bytes(), [0; 48]);
+    }
+
+    #[test]
+    fn log_record_layout_is_stable() {
+        use core::mem::{align_of, offset_of, size_of};
+        // A 40-byte header, no padding but the reserved word (ruling R12).
+        assert_eq!((size_of::<LogRecord>(), align_of::<LogRecord>()), (40, 8));
+        assert_eq!(LOG_RECORD_HEADER, 40);
+        assert_eq!(
+            (
+                offset_of!(LogRecord, seq),
+                offset_of!(LogRecord, time_ns),
+                offset_of!(LogRecord, pid),
+                offset_of!(LogRecord, app),
+                offset_of!(LogRecord, level),
+                offset_of!(LogRecord, tag_len),
+                offset_of!(LogRecord, text_len),
+                offset_of!(LogRecord, reserved)
+            ),
+            (0, 8, 16, 24, 32, 33, 34, 36)
+        );
+        // Ruling F9: the longest record fills a 512-byte ring slot exactly.
+        assert_eq!((LOG_TAG_MAX, LOG_TEXT_MAX), (32, 440));
+        assert_eq!(LOG_RECORD_HEADER + LOG_TAG_MAX + LOG_TEXT_MAX, 512);
+        assert_eq!(LOG_RECORD_MAX, 512);
+        // Padded to a multiple of 8.
+        assert_eq!(LogRecord::size(0, 0), 40);
+        assert_eq!(LogRecord::size(1, 0), 48);
+        assert_eq!(LogRecord::size(3, 5), 48);
+        assert_eq!(LogRecord::size(3, 6), 56);
+        assert_eq!(LogRecord::size(LOG_TAG_MAX, LOG_TEXT_MAX), 512);
+        // The numbers.
+        assert_eq!(
+            (SYS_LOG_WRITE, SYS_LOG_READER_CREATE, SYS_LOG_READ),
+            (62, 63, 64)
+        );
+        assert_eq!(
+            (LOG_DEBUG, LOG_INFO, LOG_WARN, LOG_ERROR, LOG_OK),
+            (0, 1, 2, 3, 4)
+        );
+        assert_eq!(LOG_READERS_MAX, 16);
+        assert_eq!(
+            LOG_SOURCE_RIGHTS,
+            rights::READ | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(
+            LOG_READER_RIGHTS,
+            rights::READ | rights::WAIT | rights::DUPLICATE | rights::TRANSFER
+        );
+        // The image: every field at its offset, the reserved word and the padding zero.
+        let record = LogRecordView {
+            seq: 0x1122_3344_5566_7788,
+            time_ns: 0x99aa_bbcc_ddee_ff00,
+            pid: 7,
+            app: 3,
+            level: LOG_WARN,
+            tag: "abc",
+            text: "hello é",
+        };
+        let mut buf = [0xeeu8; 64];
+        assert_eq!(record.encode(&mut buf), Some(56));
+        assert_eq!(buf[0..8], 0x1122_3344_5566_7788u64.to_ne_bytes());
+        assert_eq!(buf[8..16], 0x99aa_bbcc_ddee_ff00u64.to_ne_bytes());
+        assert_eq!(buf[16..24], 7u64.to_ne_bytes());
+        assert_eq!(buf[24..32], 3u64.to_ne_bytes());
+        assert_eq!((buf[32], buf[33]), (LOG_WARN, 3));
+        assert_eq!(buf[34..36], 8u16.to_ne_bytes());
+        assert_eq!(buf[36..40], [0; 4]);
+        assert_eq!(&buf[40..43], b"abc");
+        assert_eq!(&buf[43..51], "hello é".as_bytes());
+        assert_eq!(buf[51..56], [0; 5]);
+        // Past the record, `out` is untouched.
+        assert_eq!(buf[56..], [0xee; 8]);
+        assert_eq!(LogRecord::parse(&buf), Some((record, 56)));
+        assert_eq!(LogRecord::default().to_bytes(), [0; 40]);
+        // Too long a tag or text, or too short a buffer, writes nothing.
+        let long_tag = [b't'; LOG_TAG_MAX + 1];
+        let long_tag = core::str::from_utf8(&long_tag).unwrap();
+        let long_text = [b'x'; LOG_TEXT_MAX + 1];
+        let long_text = core::str::from_utf8(&long_text).unwrap();
+        let mut out = [0u8; 1024];
+        assert_eq!(
+            LogRecordView {
+                tag: long_tag,
+                ..record
+            }
+            .encode(&mut out),
+            None
+        );
+        assert_eq!(
+            LogRecordView {
+                text: long_text,
+                ..record
+            }
+            .encode(&mut out),
+            None
+        );
+        assert_eq!(record.encode(&mut out[..55]), None);
+        assert_eq!(out, [0; 1024]);
+    }
+
+    /// Two records, back to back, and the size of the first.
+    fn two_records(buf: &mut [u8; 1024]) -> (LogRecordView<'static>, usize, usize) {
+        let first = LogRecordView {
+            seq: 41,
+            time_ns: 5,
+            pid: 0,
+            app: 0,
+            level: LOG_OK,
+            tag: "heap",
+            text: "16 MiB",
+        };
+        let second = LogRecordView {
+            seq: 42,
+            time_ns: 6,
+            pid: 9,
+            app: 2,
+            level: LOG_ERROR,
+            tag: "a-very-long-process-name-32bytes",
+            text: "z",
+        };
+        let a = first.encode(buf).unwrap();
+        let b = second.encode(&mut buf[a..]).unwrap();
+        (first, a, a + b)
+    }
+
+    #[test]
+    fn log_record_parse_rejects_truncation() {
+        let mut buf = [0u8; 1024];
+        let (first, size, total) = two_records(&mut buf);
+        // Every prefix parses the whole first record or nothing, never a short one.
+        for len in 0..=total {
+            let parsed = LogRecord::parse(&buf[..len]);
+            if len < size {
+                assert_eq!(parsed, None, "prefix of {len} bytes");
+            } else {
+                assert_eq!(parsed, Some((first, size)), "prefix of {len} bytes");
+            }
+        }
+        // The second follows the first.
+        let (second, rest) = LogRecord::parse(&buf[size..total]).unwrap();
+        assert_eq!(
+            (second.seq, second.level, second.text),
+            (42, LOG_ERROR, "z")
+        );
+        assert_eq!(size + rest, total);
+        // A tag or text longer than allowed, or not UTF-8, is no record.
+        let mut bad = buf;
+        bad[33] = LOG_TAG_MAX as u8 + 1;
+        assert_eq!(LogRecord::parse(&bad), None);
+        let mut bad = buf;
+        bad[34..36].copy_from_slice(&(LOG_TEXT_MAX as u16 + 1).to_ne_bytes());
+        assert_eq!(LogRecord::parse(&bad), None);
+        let mut bad = buf;
+        bad[40] = 0xff;
+        assert_eq!(LogRecord::parse(&bad), None);
+        let mut bad = buf;
+        bad[44] = 0xc3;
+        assert_eq!(LogRecord::parse(&bad), None);
     }
 
     #[test]

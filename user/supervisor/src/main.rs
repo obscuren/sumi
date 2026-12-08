@@ -98,6 +98,7 @@ fn main() -> i64 {
         port,
         hardware_authority: None,
         identity_authority: None,
+        log_source: None,
         elf: None,
     };
     let Ok(mut children) = Children::new(nodes, true, CHILDREN_KEY) else {

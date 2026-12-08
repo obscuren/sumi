@@ -801,6 +801,7 @@ fn main() -> i64 {
         // Drivers never get it: they get their device's objects.
         hardware_authority: None,
         identity_authority: None,
+        log_source: None,
         elf: None,
     };
     let Ok(mut children) = Children::new(nodes, false, CHILDREN_KEY) else {

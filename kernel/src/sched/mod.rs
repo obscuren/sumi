@@ -883,8 +883,8 @@ fn tick() {
 }
 
 /// The tick's deadline check (interrupt context): kicks core `cpu`'s deferred-work thread if
-/// the earliest deadline in its timer queue has passed. Constant work: it looks at the root
-/// only.
+/// the earliest deadline in its timer queue has passed, or a log line waits for its readers
+/// (`deferred::log_pending`, ruling F7). Constant work: it looks at the root and one flag.
 fn check_deadlines(cpu: &PerCpu) {
     #[cfg(feature = "ktest")]
     tick_trace::enter();
@@ -896,7 +896,7 @@ fn check_deadlines(cpu: &PerCpu) {
         .lock()
         .peek_deadline()
         .is_some_and(|d| d <= now);
-    if due {
+    if due || deferred::log_pending() {
         deferred::kick(cpu.index());
     }
     #[cfg(feature = "ktest")]

@@ -10,11 +10,17 @@
 //!   asserts the object's signal, lists the object on its core's pending list once
 //!   ([`queue_irq`]) and kicks (`object::irq`).
 //!
-//! The thread does the rest, with interrupts on: under its core's timer-queue lock it takes at
-//! most [`DEFERRED_BATCH`] due nodes (`TimerQueue::take_due`), waking the threads among them
-//! there; it releases the lock and delivers the timers among them (`Fired::deliver`); once
-//! nothing is due it takes the pending interrupt objects one at a time and delivers each
-//! (`Irq::deliver`). Waking waiters, posting observations and dropping what that upgraded or
+//! - a line appended to the kernel's log ring with a log reader alive ([`kick_log`]) sets the
+//!   global log flag and, with interrupts on, kicks the running core's thread; with interrupts
+//!   off (a line may be logged under any lock) the next tick on any core, seeing the flag,
+//!   kicks its own (ruling F7).
+//!
+//! The thread does the rest, with interrupts on: it takes the log flag and, if it was set,
+//! wakes and notifies the log readers (`object::log::notify_readers`); under its core's
+//! timer-queue lock it takes at most [`DEFERRED_BATCH`] due nodes (`TimerQueue::take_due`),
+//! waking the threads among them there; it releases the lock and delivers the timers among them
+//! (`Fired::deliver`); once nothing is due it takes the pending interrupt objects one at a time
+//! and delivers each (`Irq::deliver`). Waking waiters, posting observations and dropping what that upgraded or
 //! held (a port, a timer, an interrupt object, possibly their last reference) so all happen in
 //! thread context, preemptible between batches, and no interrupt ever walks an observer list or
 //! tears down an object.
@@ -137,6 +143,10 @@ impl PendingIrqs {
 /// Every core's deferred work, by core index.
 static CORES: [Core; MAX_CPUS] = [const { Core::new() }; MAX_CPUS];
 
+/// A line was appended to the log ring with a reader alive, and no deferred-work thread has
+/// notified the readers since: set by [`kick_log`], taken by whichever thread gets to it first.
+static LOG_PENDING: AtomicBool = AtomicBool::new(false);
+
 /// Makes core `cpu`'s deferred-work thread at [`KERNEL_PRIORITY`] and queues it on that core
 /// (where it starts, not where it must stay). Called once per core as it starts its scheduler,
 /// once the core is registered (a thread is only placed on a registered core): `sched::init`
@@ -204,6 +214,42 @@ pub fn kick(cpu: u32) {
         .for_each_waiter(|t| super::wake_waiter_on(t, cpu));
 }
 
+/// Notes that a line was appended to the log ring, for the log readers (`object::log`'s
+/// "Notifying"); nothing while no reader is alive. Sets the log flag; then, only with
+/// interrupts on (so no `IrqSpinLock` is held on this core) and once this core's deferred-work
+/// thread exists, kicks it. With interrupts off the flag waits for the next tick on any core
+/// ([`log_pending`], `sched::tick`), at most one tick later (ruling F7): a line may be logged
+/// under any lock, and a kick takes a waiter list, a thread's lock and a run queue. Constant
+/// work.
+pub fn kick_log() {
+    if !crate::object::log::any_alive() {
+        return;
+    }
+    // SeqCst: set before the kick, taken by the thread with a swap (see `work`), as for the
+    // core's own flag ("Waking").
+    LOG_PENDING.store(true, Ordering::SeqCst);
+    if !interrupts::are_enabled() {
+        return;
+    }
+    interrupts::without_interrupts(|| {
+        let Some(cpu) = percpu::try_current().map(PerCpu::index) else {
+            return;
+        };
+        // Relaxed: only compared with null; a thread made later sees the flag on its first
+        // check.
+        if !THREADS[cpu as usize].load(Ordering::Relaxed).is_null() {
+            kick(cpu);
+        }
+    });
+}
+
+/// Whether a log line waits for its readers to be notified: the tick kicks its core's
+/// deferred-work thread if so (one load).
+pub fn log_pending() -> bool {
+    // Relaxed: a hint for the tick; the thread takes the flag with a swap.
+    LOG_PENDING.load(Ordering::Relaxed)
+}
+
 /// Lists interrupt object `irq` on core `cpu`'s pending list and kicks the core (interrupt
 /// context). Called only when `irq`'s own `pending` flag went from false to true, under the irq
 /// table's lock (`object::irq`'s "Delivery"): so an object is listed at most once, and the list
@@ -225,10 +271,15 @@ fn run(cpu: u32) -> ! {
     }
 }
 
-/// Does core `cpu`'s deferred work until none is left: batches of due timer-queue nodes, then
-/// the pending interrupt objects one at a time (looking at the queue again between them).
-/// Interrupts are on between batches; everything taken is dropped here, in thread context.
+/// Does core `cpu`'s deferred work until none is left: the log readers, if a line is pending
+/// for them; batches of due timer-queue nodes, then the pending interrupt objects one at a time
+/// (looking at the queue again between them). Interrupts are on between batches; everything
+/// taken is dropped here, in thread context.
 fn work(cpu: u32) {
+    // SeqCst: pairs with `kick_log`'s store.
+    if LOG_PENDING.swap(false, Ordering::SeqCst) {
+        crate::object::log::notify_readers();
+    }
     // Core `cpu`'s queue by index, not the running core's: kept across switches on purpose.
     let queue = percpu::get(cpu)
         .expect("deferred: a core that is not up")

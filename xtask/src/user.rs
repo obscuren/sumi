@@ -313,6 +313,12 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        bin: "log_rules",
+        embed: Some("SUMI_TEST_LOG_RULES_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
         bin: "ns_rules",
         embed: Some("SUMI_TEST_NS_RULES_ELF"),
         initrd: None,

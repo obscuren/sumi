@@ -538,6 +538,29 @@ fn authority_grants_only_below_init() {
     load(&under_supervisor("", child)).unwrap();
 }
 
+/// `log_source` (plan 7a Task 4, invariant B11): the system log's source, from which log
+/// readers are made, goes only to `init`'s direct children, like the authorities.
+#[test]
+fn log_source_only_for_init_children() {
+    let config =
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = log_source\n").unwrap();
+    assert_eq!(config.nodes[0].grants, [Grant::LogSource]);
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = log_source\n";
+    fails(load(&under_supervisor("", child)), 8, "log_source");
+    fails(
+        load(&under_supervisor("", child)),
+        8,
+        "grant log_source is only for init's direct children",
+    );
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = job log_source\n";
+    fails(load(&under_supervisor("", child)), 8, "log_source");
+    fails(
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = log_source log_source\n"),
+        4,
+        "duplicate grant log_source",
+    );
+}
+
 /// `app` (hardening §4.6) puts `APP` on the job handle `job` gives, so it means nothing alone:
 /// refused without `job` in the same list, in either order, anywhere `job` is allowed.
 #[test]
@@ -1281,6 +1304,7 @@ fn random_texts_never_panic() {
         "job",
         "hardware_authority",
         "identity_authority",
+        "log_source",
         "kernel_bytes",
         "frames",
         "processes",

@@ -2,7 +2,8 @@
 //! handler, the heap ([`heap`], the global allocator), an allocator of addresses for mappings
 //! ([`vm`]), the request-reply helper ([`call`]), the namespace client ([`ns`]), the file
 //! client ([`file`]), the serving helper ([`serve`]), the child-starting code of
-//! supervisors ([`supervise`]) and the driver library ([`driver`]).
+//! supervisors ([`supervise`]), the driver library ([`driver`]) and the log reader's records
+//! ([`log`]).
 //!
 //! A program links this crate, is `#![no_std]` + `#![no_main]`, and defines
 //! `#[unsafe(no_mangle)] fn main() -> i64`; its return value becomes the exit code. Programs are
@@ -16,6 +17,7 @@ mod call;
 pub mod driver;
 pub mod file;
 pub mod heap;
+pub mod log;
 pub mod ns;
 pub mod serve;
 pub mod supervise;
@@ -31,7 +33,9 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 pub use sumi_abi::{
     APP_JOB_RIGHTS, DEBUG_PROCESS_RIGHTS, DMA_RIGHTS, Error, HARDWARE_AUTHORITY_RIGHTS, Handle,
     IOPORT_RIGHTS, IRQ_ISA, IRQ_MSI, IRQ_RIGHTS, JOB_NEW_APP, JOB_RIGHTS, JobLimits,
-    KILL_BY_MANAGE, MAP_EXEC, MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo,
+    KILL_BY_MANAGE, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK, LOG_READER_RIGHTS, LOG_READERS_MAX,
+    LOG_RECORD_HEADER, LOG_RECORD_MAX, LOG_SOURCE_RIGHTS, LOG_TAG_MAX, LOG_TEXT_MAX, LOG_WARN,
+    LogRecord, LogRecordView, MAP_EXEC, MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo,
     OBSERVERS_PER_OBJECT, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS,
     PORT_USER_PACKETS_MAX, PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet,
     ProcessStatus, QUOTA_RIGHTS, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
@@ -44,10 +48,11 @@ use sumi_abi::{
     SYS_DMA_PIN, SYS_DMA_UNPIN, SYS_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE,
     SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE, SYS_IOPORT_READ, SYS_IOPORT_WRITE, SYS_IRQ_ACK,
     SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_INFO, SYS_JOB_KILL, SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS,
-    SYS_JOB_USAGE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
-    SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
-    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE,
-    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
+    SYS_JOB_USAGE, SYS_LOG_READ, SYS_LOG_READER_CREATE, SYS_LOG_WRITE, SYS_MMIO_CREATE,
+    SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE, SYS_PORT_QUEUE, SYS_PORT_WAIT,
+    SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE,
+    SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
     SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
     SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
@@ -229,6 +234,52 @@ pub fn debug_format(h: Handle, args: fmt::Arguments) -> Result<(), Error> {
 /// them): returns `len`, or a negative [`Error`] code.
 pub fn debug_write_raw(h: Handle, ptr: u64, len: u64) -> i64 {
     syscall3(SYS_DEBUG_WRITE, h.0, ptr, len)
+}
+
+/// Logs `s` through the debug-log handle `h` at `level` ([`LOG_DEBUG`], [`LOG_INFO`],
+/// [`LOG_WARN`] or [`LOG_ERROR`]), like [`debug_write`] (which logs at [`LOG_INFO`]); the
+/// kernel tags it with this process's name, pid and app. At most `DEBUG_WRITE_MAX` bytes are
+/// sent (cut at a byte, as `debug_write` does).
+pub fn log_write(h: Handle, level: u8, s: &str) -> Result<(), Error> {
+    let len = s.len().min(sumi_abi::DEBUG_WRITE_MAX);
+    check(log_write_raw(
+        h,
+        u64::from(level),
+        s.as_ptr() as u64,
+        len as u64,
+    ))
+    .map(|_| ())
+}
+
+/// The raw `log_write(h, level, ptr, len)` system call, with any arguments (the kernel checks
+/// them): returns `len`, or a negative [`Error`] code.
+pub fn log_write_raw(h: Handle, level: u64, ptr: u64, len: u64) -> i64 {
+    syscall6(SYS_LOG_WRITE, [h.0, level, ptr, len, 0, 0])
+}
+
+/// Makes a log reader (with [`LOG_READER_RIGHTS`]) from the log source `source`; it starts at
+/// the oldest record the kernel's ring holds. Returns its handle.
+pub fn log_reader_create(source: Handle) -> Result<Handle, Error> {
+    handle(syscall6(SYS_LOG_READER_CREATE, [source.0, 0, 0, 0, 0, 0]))
+}
+
+/// Reads the records `reader` has not read yet into `buf`, as many whole ones as fit, and
+/// moves the reader past them; returns the bytes written (0 if there is nothing new).
+/// [`log::Records`] walks them. A buffer of [`LOG_RECORD_MAX`] bytes always holds the next
+/// record; a shorter one that cannot is `Invalid`.
+pub fn log_read(reader: Handle, buf: &mut [u8]) -> Result<usize, Error> {
+    check(log_read_raw(
+        reader,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    ))
+    .map(|n| n as usize)
+}
+
+/// The raw `log_read(reader, buf, len)` system call, with any arguments: returns the bytes
+/// written or a negative [`Error`] code.
+pub fn log_read_raw(reader: Handle, ptr: u64, len: u64) -> i64 {
+    syscall6(SYS_LOG_READ, [reader.0, ptr, len, 0, 0, 0])
 }
 
 /// Removes `h` from this process's handle table.

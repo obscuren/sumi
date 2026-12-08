@@ -16,18 +16,24 @@
 //! characters, each continuation line with the same time and tag, and the status word (if any)
 //! on the last. The lock is taken once per line, so interrupts are never held off for longer
 //! than drawing one line, however long the message.
+//!
+//! Each line drawn also becomes a record of the kernel's log ring (`log_ring`, the system log),
+//! appended after the log lock is let go: the kernel's own lines with pid 0, app 0 and the
+//! module's tag, at their level (`LOG_OK` for a `kok!` line); a process's lines (`log_write`,
+//! [`log_from`]) with its pid, app and name. Lines at [`Level::Debug`] go to serial and the
+//! ring, never to the screen.
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use sumi_abi::{LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK, LOG_WARN};
 use sumi_fbcon::{PixelFormat, Surface, TextConsole};
 use sumi_style::{ANSI, BOOT_LOG_PADDING_X_PX, BOOT_LOG_PADDING_Y_PX, Rgb, SEAL, TERM_BG, TERM_FG};
 
 use crate::arch::x86_64::serial;
+use crate::log_ring;
 use crate::sync::IrqSpinLock;
 
-// Debug is used by later phases.
-#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
     Debug,
@@ -71,6 +77,30 @@ impl Status {
         }
     }
 }
+
+impl Level {
+    /// The level a line at this level, a successful setup step if `ok`, has in the log ring.
+    fn record(self, ok: bool) -> u8 {
+        match self {
+            Level::Debug => LOG_DEBUG,
+            Level::Info if ok => LOG_OK,
+            Level::Info => LOG_INFO,
+            Level::Warn => LOG_WARN,
+            Level::Error => LOG_ERROR,
+        }
+    }
+}
+
+/// Who wrote a line, as its log-ring record says: a process's pid and app, or 0 and 0 for the
+/// kernel.
+#[derive(Clone, Copy)]
+struct Writer {
+    pid: u64,
+    app: u64,
+}
+
+/// The kernel, as a writer of lines.
+const KERNEL: Writer = Writer { pid: 0, app: 0 };
 
 /// Width of the time column (`  0.003`).
 pub const TIME_WIDTH: usize = 7;
@@ -335,21 +365,42 @@ pub fn init() {
 /// Logs one line. `module` may be a full module path; only its last segment is shown. Warn and
 /// Error lines end in the status word `warn` or `error`.
 pub fn log(level: Level, module: &str, args: fmt::Arguments) {
-    emit(level, false, module, args);
+    emit(
+        level,
+        false,
+        module.rsplit("::").next().unwrap_or(module),
+        KERNEL,
+        args,
+    );
 }
 
 /// Logs one Info line ending in the status word `ok`: a setup step that succeeded.
 pub fn log_ok(module: &str, args: fmt::Arguments) {
-    emit(Level::Info, true, module, args);
+    emit(
+        Level::Info,
+        true,
+        module.rsplit("::").next().unwrap_or(module),
+        KERNEL,
+        args,
+    );
 }
 
-fn emit(level: Level, ok: bool, module: &str, args: fmt::Arguments) {
+/// Logs one line for a process: tagged with its name `tag` as it is (`log_write`, which made
+/// `args` safe for one line), and kept in the log ring with its `pid` and `app`.
+pub fn log_from(level: Level, tag: &str, pid: u64, app: u64, args: fmt::Arguments) {
+    emit(level, false, tag, Writer { pid, app }, args);
+}
+
+fn emit(level: Level, ok: bool, tag: &str, writer: Writer, args: fmt::Arguments) {
     let mut lines = Lines {
         buf: [0; WRAP_CHARS * 4],
         len: 0,
         chars: 0,
         nanos: crate::time::nanos_since_boot(),
-        tag: module.rsplit("::").next().unwrap_or(module),
+        tag,
+        on_screen: level != Level::Debug,
+        record_level: level.record(ok),
+        writer,
     };
     let _ = lines.write_fmt(args);
     lines.flush(Status::of(level, ok));
@@ -364,6 +415,11 @@ struct Lines<'a> {
     chars: usize,
     nanos: u64,
     tag: &'a str,
+    /// Drawn on the screen (all but debug lines).
+    on_screen: bool,
+    /// The level of its log-ring records.
+    record_level: u8,
+    writer: Writer,
 }
 
 impl Lines<'_> {
@@ -371,7 +427,14 @@ impl Lines<'_> {
     fn flush(&mut self, status: Option<Status>) {
         // `buf[..len]` holds only whole characters copied from `&str`s.
         let text = core::str::from_utf8(&self.buf[..self.len]).unwrap_or("");
-        emit_line(self.nanos, self.tag, text, status);
+        emit_line(self.nanos, self.tag, text, status, self.on_screen);
+        log_ring::append(
+            self.record_level,
+            self.writer.pid,
+            self.writer.app,
+            self.tag,
+            text,
+        );
         self.len = 0;
         self.chars = 0;
     }
@@ -390,13 +453,14 @@ impl fmt::Write for Lines<'_> {
     }
 }
 
-/// Writes one line to every output, holding the log lock (and so interrupts off) only for it.
-fn emit_line(nanos: u64, tag: &str, text: &str, status: Option<Status>) {
+/// Writes one line to serial and, if `on_screen`, the screen, holding the log lock (and so
+/// interrupts off) only for it.
+fn emit_line(nanos: u64, tag: &str, text: &str, status: Option<Status>, on_screen: bool) {
     let args = format_args!("{text}");
     let mut sink = SINK.lock();
 
     write_line(&mut SerialOut, nanos, tag, args, status);
-    if let Some(con) = sink.console.as_mut() {
+    if on_screen && let Some(con) = sink.console.as_mut() {
         write_line(con, nanos, tag, args, status);
     }
 
@@ -740,6 +804,31 @@ mod tests {
             write_line(&mut r, 0, "t", format_args!("m"), Some(status));
             assert!(r.0.contains(color), "{}", r.0);
         }
+    });
+
+    ktest!(debug_lines_stay_off_the_screen, {
+        // A debug line goes to serial and the log ring, never to the screen; an info line is
+        // drawn. Another core may draw a line meanwhile, so each is tried a few times.
+        let cells = || SINK.lock().console.as_ref().map(TextConsole::cells_drawn);
+        if cells().is_none() {
+            return;
+        }
+        let drawn = |level: Level| {
+            (0..10).all(|_| {
+                let before = cells();
+                log(level, "dbg", format_args!("seen on the screen?"));
+                cells() != before
+            })
+        };
+        assert!(!drawn(Level::Debug), "a debug line was drawn");
+        assert!(drawn(Level::Info), "an info line was not drawn");
+        let mut levels = alloc::vec::Vec::new();
+        log_ring::last_records_unlocked(40, |r| {
+            if r.tag == "dbg" {
+                levels.push(r.level);
+            }
+        });
+        assert!(levels.contains(&LOG_DEBUG) && levels.contains(&LOG_INFO));
     });
 
     ktest!(status_follows_level, {

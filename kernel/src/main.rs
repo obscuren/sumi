@@ -13,6 +13,7 @@ mod boot;
 mod klog;
 #[cfg(feature = "ktest")]
 mod ktest;
+mod log_ring;
 mod mm;
 mod object;
 mod panic;
