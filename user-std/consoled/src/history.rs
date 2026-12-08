@@ -24,8 +24,8 @@ use sumi_term::screen::{CellRange, Terminal};
 use crate::heap;
 
 /// The most bytes parsed before the heap is read again. One chunk can allocate a lot: 4096
-/// newlines (or `CSI n S`) regrow a whole emptied history at once, about 19 MiB of rows at
-/// 1920×1200. The bound holds all the same because those rows are what the budget counts
+/// newlines (or `CSI n S`) regrow a whole emptied history at once, about 7 MiB of rows at
+/// 1920×1200 at the default budget. The bound holds all the same because those rows are what the budget counts
 /// (`history_lines`), and the estimate leaves about 1 MiB of it over; what can pass the limit
 /// until the hold after the chunk is what the cells already live cost beyond the estimate's
 /// 24 bytes, which is bounded by the screens (two marks a cell at most, patch 12): measured

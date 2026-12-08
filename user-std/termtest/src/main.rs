@@ -88,7 +88,7 @@ const LINE_MAX: usize = 4097;
 /// The lines of the flood: twice the most history a console keeps (10 000 lines).
 const FLOOD_LINES: usize = 20_000;
 /// The lines with a mark on every cell after it: more than a console's history and spare rows
-/// at 1920×1200 (3436 and 64), so the history fills with them.
+/// at 1920×1200 (1264 and 64 at the default 8 MiB), so the history fills with them.
 const MARKED_LINES: usize = 4_000;
 /// The lines of each other costly kind (underline colours, hyperlinks, titles).
 const COSTLY_LINES: usize = 100;

@@ -1789,15 +1789,16 @@ fn console_settings_parse() {
 }
 
 /// `scrollback` (the final fix wave, ruled (b)): the bytes of a console's history, with `K` or
-/// `M`, from 1 MiB to 256 MiB; the default 20 MiB. Out of range or malformed is an error
+/// `M`, from 1 MiB to 256 MiB; the default 8 MiB. Out of range or malformed is an error
 /// naming its line, and the default stands.
 #[test]
 fn console_scrollback_key() {
     use crate::console::{SCROLLBACK_DEFAULT, SCROLLBACK_MAX, SCROLLBACK_MIN, Settings, parse};
-    assert_eq!(SCROLLBACK_DEFAULT, 20 << 20);
+    assert_eq!(SCROLLBACK_DEFAULT, 8 << 20);
     assert_eq!((SCROLLBACK_MIN, SCROLLBACK_MAX), (1 << 20, 256 << 20));
     assert_eq!(Settings::default().scrollback, SCROLLBACK_DEFAULT);
     for (value, bytes) in [
+        ("8M", 8 << 20),
         ("20M", 20 << 20),
         ("1M", 1 << 20),
         ("256M", 256 << 20),
@@ -1925,10 +1926,10 @@ fn shipped_console_conf_loads() {
     assert_eq!(normal.timezone.offset_minutes, 0);
     assert!(!normal.test_log_frames);
     assert_eq!(normal.test_crash_key, None);
-    assert_eq!(normal.scrollback, 20 << 20);
+    assert_eq!(normal.scrollback, 8 << 20);
     let (test, errors) = parse(include_str!("../../../user/testconf/console.conf"));
     assert_eq!(errors, vec![]);
-    assert_eq!(test.scrollback, 20 << 20);
+    assert_eq!(test.scrollback, 8 << 20);
     assert!(test.test_log_frames);
     assert_eq!(test.test_crash_key, Some(CrashKey::F11));
 }
@@ -1970,13 +1971,15 @@ fn console_load_reports_each_problem_once() {
 }
 
 /// Every `consoled` has a frames cap of its own that holds its history budget and the rest of
-/// it (plan 7c Task 5 fix round 1): 8192 frames for a console, 10240 for the log screen (its
-/// kept records too). The consoles' supervisor holds its five, and all six with `dispd` and
+/// it (plan 7c Task 5 fix round 1; 8 MiB of history by default since plan 7d): 5120 frames for a
+/// console, 7168 for the log screen (its kept records too). The consoles' supervisor holds its
+/// five and 2048 frames for itself, and all six with `dispd` and
 /// `devd` at their caps leave at least 64 MiB of the root's frames to everything else.
 #[test]
 fn consoles_fit_the_memory() {
-    const CONSOLE_FRAMES: u64 = 8192;
-    const LOG_SCREEN_FRAMES: u64 = 10240;
+    const CONSOLE_FRAMES: u64 = 5120;
+    const LOG_SCREEN_FRAMES: u64 = 7168;
+    const SUPERVISOR_FRAMES: u64 = 5 * CONSOLE_FRAMES + 2048;
     const OTHERS_MIN: u64 = 16384;
     for (name, text) in [
         (
@@ -2025,6 +2028,7 @@ fn consoles_fit_the_memory() {
             cap("consoles") >= consoles,
             "{name}: the supervisor holds its consoles"
         );
+        assert_eq!(cap("consoles"), SUPERVISOR_FRAMES, "{name}");
         let taken = sum + cap("dispd") + cap("devd");
         assert!(
             taken + OTHERS_MIN <= ROOT_FRAMES,
