@@ -337,6 +337,24 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        bin: "suspend_rules",
+        embed: Some("SUMI_TEST_SUSPEND_RULES_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "counter",
+        embed: Some("SUMI_TEST_COUNTER_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "suspender",
+        embed: Some("SUMI_TEST_SUSPENDER_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
         bin: "ns_rules",
         embed: Some("SUMI_TEST_NS_RULES_ELF"),
         initrd: None,

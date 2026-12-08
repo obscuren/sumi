@@ -118,12 +118,42 @@
 //! its own processes, which the kill ends. A channel write checks for each message, so the
 //! check takes no lock: it reads each ancestor's flag.
 //!
-//! Walks down the subtree ([`Job::kill`], [`Job::for_each_pid`], [`Job::find_process`]) take a
-//! job's list a few entries at a time ([`BATCH`]) under its lock, and do their work after
-//! releasing it: an object found through a weak entry may be dropped by the walk, and its
-//! `Drop` takes the lock of the list it is in. Entries are taken in increasing order of a key
-//! (the pid, or the child's address), so a walk visits once every entry present throughout,
-//! whatever is added or removed meanwhile.
+//! Walks down the subtree ([`Job::kill`], [`Job::for_each_pid`], [`Job::find_process`], and a
+//! suspend token's, see "Suspending") take a job's list a few entries at a time ([`BATCH`])
+//! under its lock, and do their work after releasing it: an object found through a weak entry
+//! may be dropped by the walk, and its `Drop` takes the lock of the list it is in. Entries are
+//! taken in increasing order of a key (the pid, or the child's place in its parent's list), so
+//! a walk visits once every entry present throughout, whatever is added or removed meanwhile.
+//!
+//! # Suspending
+//!
+//! A [`SuspendToken`] (`job_suspend`, spec §12.7) stops a job's subtree: while it lives, no
+//! thread of a process there runs user code. Each job counts the tokens that hold it
+//! (`suspended`): its own and every ancestor's, kept in every job of the subtree, so a thread's
+//! check is one load of its own job's count (`sched::stop_if_suspended`, at every return to
+//! user mode). Making a token walks the subtree ([`Job::suspend_walk`]): each job's count goes
+//! up by one, and each running thread of its processes on another core is sent the reschedule
+//! IPI a kill sends (`Process::nudge`), so a thread in user mode enters the kernel at once and
+//! stops there. The token's `Drop` walks the subtree again: each count goes down by one, and a
+//! job whose count reaches 0 wakes its `resumed` list, where its stopped threads wait. A kill
+//! always wins: a stopped thread waits killably, and a killed one leaves the stop and ends.
+//!
+//! A child job made while its parent is suspended starts with the parent's count, taken under
+//! the parent's lists lock as it is listed, which is where a walk raises (or lowers) the
+//! parent's count too. A walk must not count a job twice (once by the copy, once by its own
+//! step) or miss one: so each child is listed with a key from its parent's counter (`added`,
+//! counted under the lock), and a walk, having stepped the parent, visits only the children
+//! listed before that step. One listed after it copied the stepped count already. The same
+//! rule for both walks of a token gives each job of the subtree exactly one step up and one
+//! step down, whatever children come and go meanwhile, and the walks of other tokens commute
+//! with it.
+//!
+//! The walks run in thread context, with interrupts on (a token's `Drop` asserts it): one
+//! job's lists lock at a time, a batch of entries per hold, as `kill` walks. A token's last
+//! handle closes in a system call (`handle_close`), in its holder's teardown
+//! (`Process::release`, in the reaper, after the handle table's lock), or where a message or a
+//! spawn that carried it is dropped, never under a spinning lock (invariant L5); never in the
+//! deferred-work thread, which drops no handle's object.
 //!
 //! # Locks
 //!
@@ -147,10 +177,11 @@ use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
 use core::fmt;
 use core::ops::Deref;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use sumi_abi::{Error, JOB_DEPTH_MAX, JobLimits, PRIORITY_MAX};
 
+use super::wait::WaiterList;
 use crate::mm::{heap, pmm};
 use crate::sync::IrqSpinLock;
 use crate::user::process::Process;
@@ -187,7 +218,7 @@ pub const fn entry_headroom<T>() -> u64 {
 
 /// The headroom a child job needs of its parent: the job itself in its `Arc`, and its entry
 /// in the parent's list of children.
-const JOB_HEADROOM: u64 = heap::arc_headroom::<Job>() + entry_headroom::<Weak<Job>>();
+const JOB_HEADROOM: u64 = heap::arc_headroom::<Job>() + entry_headroom::<(u64, Weak<Job>)>();
 
 /// The headroom of a process's entry in its job's list of processes.
 pub const PID_ENTRY_HEADROOM: u64 = entry_headroom::<(u64, Weak<Process>)>();
@@ -230,6 +261,13 @@ pub struct Job {
     /// Set by [`Job::kill`], while it holds `lists`' lock, and never cleared; read without a
     /// lock (see "Killing" in the module docs).
     killed: AtomicBool,
+    /// How many suspend tokens hold this job: its own and every ancestor's, kept in every job
+    /// of the subtree (see "Suspending" in the module docs). Its threads run no user code
+    /// while it is above 0.
+    suspended: AtomicU32,
+    /// The threads of its processes stopped while it is suspended (`sched::stop_if_suspended`);
+    /// woken when `suspended` drops to 0.
+    resumed: WaiterList,
     lists: IrqSpinLock<Lists>,
     /// The heap's part: the job's own slab pages (see `mm::heap`'s "Jobs").
     pub(crate) slabs: heap::JobSlabs,
@@ -249,7 +287,12 @@ impl fmt::Debug for Job {
 struct Lists {
     /// The live processes in this job (not in its children), with their pids.
     processes: LinkedList<(u64, Weak<Process>)>,
-    children: LinkedList<Weak<Job>>,
+    /// The child jobs, each with its key: the value of `added` when it was listed.
+    children: LinkedList<(u64, Weak<Job>)>,
+    /// How many children were ever listed, plus 1: the next child's key. Keys start at 1 (a
+    /// walk starts after key 0) and only go up, so a walk can tell the children listed before
+    /// a point from those listed after (see "Suspending" in the module docs).
+    added: u64,
 }
 
 static ROOT: spin::Once<Arc<Job>> = spin::Once::new();
@@ -290,9 +333,12 @@ impl Job {
             holders: AtomicUsize::new(0),
             retired: AtomicBool::new(false),
             killed: AtomicBool::new(false),
+            suspended: AtomicU32::new(0),
+            resumed: WaiterList::new(),
             lists: IrqSpinLock::new(Lists {
                 processes: LinkedList::new(),
                 children: LinkedList::new(),
+                added: 1,
             }),
             slabs: heap::JobSlabs::new(),
         }
@@ -369,10 +415,25 @@ impl Job {
             parent.holders.fetch_add(1, Ordering::Relaxed);
             let child = LiveJob::new(Arc::new(Job::new(Some(parent.clone()), limits, new_app)));
             let mut entry = LinkedList::new();
-            entry.push_back(Arc::downgrade(&child));
+            entry.push_back((0, Arc::downgrade(&child)));
             Ok((child, entry))
         })??;
-        parent.lists.lock().children.append(&mut entry);
+        {
+            let mut lists = parent.lists.lock();
+            if let Some((key, _)) = entry.front_mut() {
+                *key = lists.added;
+            }
+            lists.added += 1;
+            // Listed with the parent's count, under the lock that orders it with every suspend
+            // walk's step at the parent: a walk that stepped the parent before this sees a key
+            // past its point and leaves the child alone, one that steps it after visits the
+            // child (see "Suspending" in the module docs). No one else sees the child yet.
+            // SeqCst: as every access to the counts.
+            child
+                .suspended
+                .store(parent.suspended.load(Ordering::SeqCst), Ordering::SeqCst);
+            lists.children.append(&mut entry);
+        }
         // Listed first, then checked again (see the module docs): a kill that this check
         // misses walks `parent`'s children later and marks this one.
         if parent.is_killed() {
@@ -574,9 +635,9 @@ impl Job {
         loop {
             let batch = next_batch(
                 &self.lists.lock().children,
-                |child| Weak::as_ptr(child).addr() as u64,
+                |&(key, _)| key,
                 after,
-                Weak::upgrade,
+                |(_, child)| child.upgrade(),
             );
             if batch[0].is_none() {
                 return;
@@ -899,7 +960,7 @@ impl Drop for Job {
         debug_assert_eq!(heap::held(self), 0, "job: dropped holding heap pages");
         if let Some(parent) = &self.parent {
             let me: *const Job = self;
-            remove_first(&mut parent.lists.lock().children, |w| w.as_ptr() == me);
+            remove_first(&mut parent.lists.lock().children, |(_, w)| w.as_ptr() == me);
         }
         // With nothing charged inside it, the job claims at most its reserves of its parent:
         // given back here unless it died before.
@@ -978,6 +1039,142 @@ impl Deref for LiveJob {
 impl Drop for LiveJob {
     fn drop(&mut self) {
         self.0.let_go();
+    }
+}
+
+/// The headroom of a suspend token: the token in its `Arc`.
+pub const SUSPEND_TOKEN_HEADROOM: u64 = heap::arc_headroom::<SuspendToken>();
+
+/// A suspend token (`job_suspend`, spec §12.7): while it lives, no thread of a process in its
+/// job's subtree runs user code (see "Suspending" in the module docs). Handles to it share it
+/// (a duplicate is the same token); its `Drop`, when the last goes, resumes the job unless
+/// another token holds it.
+#[derive(Debug)]
+pub struct SuspendToken {
+    job: Arc<Job>,
+    /// Set once its walk has raised the counts: a token dropped before (its charging scope
+    /// failed) has nothing to lower.
+    applied: bool,
+}
+
+impl SuspendToken {
+    /// Suspends `job`'s subtree: a token allocated for `charged` (the caller's job:
+    /// [`SUSPEND_TOKEN_HEADROOM`], `NoMemory` if it has no room, and then nothing is
+    /// suspended), then the walk that raises every count in the subtree and sends the threads
+    /// running on other cores a reschedule IPI ([`Job::suspend_walk`]). `Invalid` if `job` or
+    /// an ancestor has been killed (one killed later ends anyway: a kill wins). Thread context,
+    /// with no lock held.
+    pub fn new(job: &Arc<Job>, charged: &Arc<Job>) -> Result<Arc<SuspendToken>, Error> {
+        if job.is_killed() {
+            return Err(Error::Invalid);
+        }
+        let mut token = heap::charging(charged, SUSPEND_TOKEN_HEADROOM, || {
+            Arc::new(SuspendToken {
+                job: job.clone(),
+                applied: false,
+            })
+        })?;
+        // Before the walk: no one else holds the token yet, and from here on its drop lowers
+        // what the walk raises (the walk cannot fail).
+        Arc::get_mut(&mut token)
+            .expect("a new token has one holder")
+            .applied = true;
+        job.suspend_walk(true);
+        Ok(token)
+    }
+}
+
+impl Drop for SuspendToken {
+    /// Resumes its job's subtree, unless other tokens hold it: lowers every count, and wakes
+    /// the stopped threads of each job whose count reaches 0 ([`Job::suspend_walk`]). Runs
+    /// with interrupts on, never under a spinning lock (asserted; see "Suspending" in the
+    /// module docs): the walk takes each job's lists lock in turn.
+    fn drop(&mut self) {
+        if self.applied {
+            assert!(
+                x86_64::instructions::interrupts::are_enabled(),
+                "job: a suspend token dropped with interrupts off"
+            );
+            self.job.suspend_walk(false);
+        }
+    }
+}
+
+impl Job {
+    /// Whether a suspend token holds this job (its own or an ancestor's): its threads run no
+    /// user code. One load; takes no lock.
+    pub fn is_suspended(&self) -> bool {
+        // SeqCst: pairs with the walks' changes and with the waiters' checks (W1: the count
+        // is lowered before the list is woken, and a waiter links before it checks).
+        self.suspended.load(Ordering::SeqCst) > 0
+    }
+
+    /// How many suspend tokens hold this job (ktest builds).
+    #[cfg(feature = "ktest")]
+    pub fn suspend_count(&self) -> u32 {
+        self.suspended.load(Ordering::SeqCst)
+    }
+
+    /// Where the stopped threads of this job's processes wait (`sched::stop_if_suspended`),
+    /// woken when its count drops to 0.
+    pub fn resumed(&self) -> &WaiterList {
+        &self.resumed
+    }
+
+    /// One suspend token's step down this job's subtree (see "Suspending" in the module
+    /// docs): `up` raises each job's count by one and nudges its processes' running threads
+    /// (`Process::nudge`), else lowers it by one and wakes the `resumed` list of each job it
+    /// brings to 0. Each job is stepped under its lists lock, and only the children listed
+    /// before that step are visited (one listed later took the stepped count when it was
+    /// listed). One lists lock at a time, a batch of entries per hold, with no lock held while
+    /// nudging, waking or dropping what a batch upgraded. Recurses at most [`JOB_DEPTH_MAX`]
+    /// levels. Thread context.
+    fn suspend_walk(self: &Arc<Self>, up: bool) {
+        let (point, resumed) = {
+            let lists = self.lists.lock();
+            // SeqCst: see `is_suspended`. Bounded: every token alive is a heap object, far
+            // fewer than 2^32, and a count holds at most one step of each.
+            let before = if up {
+                self.suspended.fetch_add(1, Ordering::SeqCst)
+            } else {
+                self.suspended.fetch_sub(1, Ordering::SeqCst)
+            };
+            debug_assert!(up || before > 0, "job: a suspend count below zero");
+            (lists.added, !up && before == 1)
+        };
+        if resumed {
+            self.resumed.wake_all();
+        }
+        if up {
+            self.for_each_own_entry(&mut |_, process| {
+                if let Some(process) = process.upgrade() {
+                    process.nudge();
+                }
+            });
+        }
+        let mut after = 0;
+        loop {
+            let batch = next_batch(
+                &self.lists.lock().children,
+                |&(key, _)| key,
+                after,
+                |(_, child)| child.upgrade(),
+            );
+            if batch[0].is_none() {
+                return;
+            }
+            for (key, child) in batch.iter().flatten() {
+                if *key >= point {
+                    // Listed after this job's step, and so is every child left.
+                    return;
+                }
+                after = *key;
+                if let Some(child) = child {
+                    child.suspend_walk(up);
+                }
+            }
+            // `batch` is dropped here, with no lock held: it may hold a job's last reference.
+        }
     }
 }
 
@@ -1741,6 +1938,121 @@ mod tests {
             assert_eq!(j.app(), if i % 2 == 0 { j.id() } else { a.id() });
             last = j.id();
         }
+    });
+
+    ktest!(suspend_counts_each_job_once, {
+        // A token raises the count of every job of its subtree by one, a child made while its
+        // parent is suspended starts with the parent's count, and closing the tokens brings
+        // every count back to 0, in any order.
+        let a = child(&Job::root(), UNLIMITED);
+        let b = child(&a, UNLIMITED);
+        let counts =
+            |jobs: &[&Arc<Job>]| jobs.iter().map(|j| j.suspend_count()).collect::<Vec<_>>();
+        let first = SuspendToken::new(&a, &a).expect("room for a token");
+        assert_eq!(counts(&[&a, &b]), [1, 1]);
+        assert_eq!(Job::root().suspend_count(), 0, "only the subtree");
+        let c = child(&b, UNLIMITED);
+        assert_eq!(c.suspend_count(), 1, "made while suspended");
+        let second = SuspendToken::new(&b, &a).expect("room for a token");
+        assert_eq!(counts(&[&a, &b, &c]), [1, 2, 2]);
+        drop(first);
+        assert_eq!(counts(&[&a, &b, &c]), [0, 1, 1]);
+        let d = child(&a, UNLIMITED);
+        assert_eq!(d.suspend_count(), 0);
+        drop(second);
+        assert_eq!(counts(&[&a, &b, &c, &d]), [0, 0, 0, 0]);
+        // A killed job cannot be suspended; nothing changes.
+        b.kill();
+        assert_eq!(SuspendToken::new(&c, &a).err(), Some(Error::Invalid));
+        assert_eq!(counts(&[&a, &b, &c, &d]), [0, 0, 0, 0]);
+        // The token is charged to the job given, and released with it.
+        let before = d.usage().kernel_bytes;
+        let token = SuspendToken::new(&a, &d).expect("room for a token");
+        assert!(d.usage().kernel_bytes > before);
+        drop(token);
+        heap::settle_releases();
+        assert_eq!(d.usage().kernel_bytes, before);
+    });
+
+    /// The top job of `suspend_walks_race_new_jobs`.
+    static RACE_TOP: IrqSpinLock<Option<Arc<Job>>> = IrqSpinLock::new(None);
+    /// Rounds of each side of `suspend_walks_race_new_jobs`.
+    const RACE_ROUNDS: usize = 2000;
+    /// Jobs the maker keeps alive at most.
+    const RACE_KEPT: usize = 16;
+
+    /// Makes and drops suspend tokens on the top job, [`RACE_ROUNDS`] times.
+    fn race_tokens() {
+        let top = RACE_TOP.lock().clone().expect("a top job");
+        for _ in 0..RACE_ROUNDS {
+            let token = SuspendToken::new(&top, &top).expect("room for a token");
+            crate::sched::yield_now();
+            drop(token);
+        }
+    }
+
+    /// Makes child jobs below the top job or below a job it keeps, keeping at most
+    /// [`RACE_KEPT`] (dropping one at random past that), [`RACE_ROUNDS`] times; parks the jobs
+    /// it keeps at the end in [`RACE_KEPT_JOBS`].
+    fn race_jobs() {
+        let top = RACE_TOP.lock().clone().expect("a top job");
+        let mut rng = 0x2545_f491_4f6c_dd1d_u64;
+        let mut kept: Vec<LiveJob> = Vec::new();
+        for _ in 0..RACE_ROUNDS {
+            let r = xorshift(&mut rng);
+            let parent = if kept.is_empty() || r.is_multiple_of(3) {
+                &top
+            } else {
+                // One of the older half of those it keeps, so that chains grow a few levels.
+                &*kept[(r >> 8) as usize % kept.len().div_ceil(2)]
+            };
+            if parent.depth >= JOB_DEPTH_MAX {
+                continue;
+            }
+            let job = Job::new_child(parent, UNLIMITED, false).expect("room for a job");
+            if kept.len() == RACE_KEPT {
+                kept.swap_remove((r >> 16) as usize % RACE_KEPT);
+            }
+            kept.push(job);
+        }
+        *RACE_KEPT_JOBS.lock() = Some(kept);
+    }
+
+    /// The jobs `race_jobs` kept, for the test to check.
+    static RACE_KEPT_JOBS: IrqSpinLock<Option<Vec<LiveJob>>> = IrqSpinLock::new(None);
+
+    ktest!(suspend_walks_race_new_jobs, {
+        // Tokens made and closed on one core while jobs are made (and dropped) below the same
+        // job on another: each job gets exactly one step up and one down per token, whether
+        // its parent's walk visits it or it copies the count as it is listed. Afterwards no
+        // job is left suspended. Counting a child made between its parent's step and the
+        // walk's visit twice (once copied, once stepped) would leave it at 1.
+        let top = child(&Job::root(), UNLIMITED);
+        *RACE_TOP.lock() = Some(Arc::clone(&top));
+        let cores = crate::arch::x86_64::smp::cores();
+        let threads = [
+            crate::sched::spawn_kernel_on(0, race_tokens, "race-tokens"),
+            crate::sched::spawn_kernel_on(1 % cores, race_jobs, "race-jobs"),
+        ];
+        for id in threads {
+            crate::sched::join_within(id.expect("room for a thread"), 60_000_000_000);
+        }
+        drop(RACE_TOP.lock().take());
+        let kept = RACE_KEPT_JOBS.lock().take().expect("the kept jobs");
+        assert_eq!(top.suspend_count(), 0);
+        let left: Vec<(u64, u32)> = kept
+            .iter()
+            .map(|j| (j.id(), j.suspend_count()))
+            .filter(|&(_, n)| n != 0)
+            .collect();
+        assert!(left.is_empty(), "jobs left suspended (id, count): {left:?}");
+        let mut all = 0;
+        top.for_each_job(&mut |job| {
+            all += 1;
+            assert_eq!(job.suspend_count(), 0, "job {} left suspended", job.id());
+        });
+        assert!(all > 1);
+        crate::klog::kinfo!(tag: "job", "suspend race: {RACE_ROUNDS} tokens, {all} jobs left");
     });
 
     ktest!(pids_never_repeat, {

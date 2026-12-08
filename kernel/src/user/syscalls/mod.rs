@@ -19,14 +19,14 @@ use sumi_abi::{
     SYS_DMA_PIN, SYS_DMA_UNPIN, SYS_EXIT, SYS_FRAMEBUFFER_CLAIM, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
     SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE, SYS_IOPORT_READ, SYS_IOPORT_WRITE,
     SYS_IRQ_ACK, SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_INFO, SYS_JOB_KILL, SYS_JOB_LIST,
-    SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_LOG_PANIC_REPORT, SYS_LOG_READ, SYS_LOG_READER_CREATE,
-    SYS_LOG_WRITE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
-    SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
-    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_STREAM_CREATE,
-    SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF,
-    SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET,
-    SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP,
-    SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_JOB_OPEN_PROCESS, SYS_JOB_SUSPEND, SYS_JOB_USAGE, SYS_LOG_PANIC_REPORT, SYS_LOG_READ,
+    SYS_LOG_READER_CREATE, SYS_LOG_WRITE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ,
+    SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE, SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL,
+    SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE,
+    SYS_SPAWN, SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE,
+    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
+    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
+    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -35,7 +35,9 @@ use self::hw::{
     dma_create, dma_pin, dma_unpin, ioport_create, ioport_read, ioport_write, irq_ack, irq_create,
     mmio_create, pci_config_read, pci_config_write,
 };
-use self::job::{job_create, job_info, job_kill, job_list, job_open_process, job_usage};
+use self::job::{
+    job_create, job_info, job_kill, job_list, job_open_process, job_suspend, job_usage,
+};
 use self::log::{log_panic_report, log_read, log_reader_create, log_write};
 use self::memory::{
     framebuffer_claim, quota_create, quota_used, vmo_create, vmo_create_charged, vmo_map, vmo_read,
@@ -83,6 +85,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_JOB_CREATE => job_create(args[0], args[1], args[2]),
         SYS_JOB_LIST => job_list(args[0], args[1], args[2]),
         SYS_JOB_KILL => job_kill(args[0]),
+        SYS_JOB_SUSPEND => job_suspend(args[0]),
         SYS_JOB_OPEN_PROCESS => job_open_process(args[0], args[1]),
         SYS_PROCESS_READ_MEMORY => process_read_memory(args[0], args[1], args[2], args[3]),
         SYS_DEBUG_OPEN_PROCESS => debug_open_process(args[0], args[1]),
@@ -339,6 +342,7 @@ mod tests {
             SYS_JOB_CREATE,
             SYS_JOB_LIST,
             SYS_JOB_KILL,
+            SYS_JOB_SUSPEND,
             SYS_JOB_OPEN_PROCESS,
             SYS_JOB_USAGE,
             SYS_JOB_INFO,

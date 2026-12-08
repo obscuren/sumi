@@ -230,6 +230,21 @@ pub static TEST_STREAM_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_STREAM_
 #[cfg(feature = "ktest")]
 pub static TEST_STREAMWRITER_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_STREAMWRITER_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises job suspend tokens through the system calls
+/// (`debug_log`, `job`, `elf`: `counter`); exits with 0 if every rule held.
+#[cfg(feature = "ktest")]
+pub static TEST_SUSPEND_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SUSPEND_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): adds 1 to the first `u64` of the memory object passed as
+/// `counter` forever, without a system call; with a `port`, only after a packet arrives there.
+#[cfg(feature = "ktest")]
+pub static TEST_COUNTER_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_COUNTER_ELF"));
+
+/// Test fixture (`user/testprogs`): suspends the job passed as `job`, logs `holding the token`
+/// and waits forever.
+#[cfg(feature = "ktest")]
+pub static TEST_SUSPENDER_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SUSPENDER_ELF"));
+
 /// The namespace service (`user/nsd`, also `bin/nsd` in the ramdisk), for `ns_end_to_end`.
 #[cfg(feature = "ktest")]
 pub static NSD_ELF: &[u8] = include_bytes!(env!("SUMI_NSD_ELF"));
@@ -366,7 +381,7 @@ pub(crate) mod tests {
     use crate::mm::vmm::AddressSpace;
     use crate::object::channel::{End, Message};
     use crate::object::handle::HandleTable;
-    use crate::object::job::Job;
+    use crate::object::job::{Job, SuspendToken};
     use crate::object::memory::{self, MemoryObject};
     use crate::object::wait::{self, Waitable};
     use crate::object::{JOB_RIGHTS, Object, channel, debug_log_initial, stream};
@@ -893,6 +908,16 @@ pub(crate) mod tests {
         "   syscall",
         "   ud2",
         "sumi_user_job_kill_end:",
+        // Calls `job_suspend` on Handle(2) and exits with its result.
+        "sumi_user_job_suspend:",
+        "   mov eax, {job_suspend}",
+        "   mov edi, 2",
+        "   syscall",
+        "   mov rdi, rax",
+        "   mov eax, {exit}",
+        "   syscall",
+        "   ud2",
+        "sumi_user_job_suspend_end:",
         ".popsection",
         flag = const FLAG,
         stack = const STACK_TOP - 0x1000,
@@ -903,6 +928,7 @@ pub(crate) mod tests {
         chan_read = const sumi_abi::SYS_CHANNEL_READ,
         read_memory = const sumi_abi::SYS_PROCESS_READ_MEMORY,
         job_kill = const sumi_abi::SYS_JOB_KILL,
+        job_suspend = const sumi_abi::SYS_JOB_SUSPEND,
         vmo_create = const sumi_abi::SYS_VMO_CREATE,
         vmo_map = const sumi_abi::SYS_VMO_MAP,
         vmo_unmap = const sumi_abi::SYS_VMO_UNMAP,
@@ -985,6 +1011,8 @@ pub(crate) mod tests {
         static sumi_user_read_memory_end: u8;
         static sumi_user_job_kill: u8;
         static sumi_user_job_kill_end: u8;
+        static sumi_user_job_suspend: u8;
+        static sumi_user_job_suspend_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -1987,6 +2015,30 @@ pub(crate) mod tests {
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 
+    ktest!(root_job_suspend_denied, {
+        // As for `job_kill`: suspending the root job would stop every process, the holder
+        // included. A ring-3 program given the root job with every right a job handle has
+        // gets AccessDenied, and nothing is suspended.
+        let job = child_job();
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_job_suspend,
+            &raw const sumi_user_job_suspend_end,
+        );
+        let [log] = debug_log_initial();
+        let (id, _, _) = spawn_code_in(
+            &job,
+            code,
+            &[],
+            Identity::ROOT,
+            [log, (Object::Job(LiveJob::new(Job::root())), JOB_RIGHTS)],
+        );
+        assert_eq!(sched::join(id), Exited(Error::AccessDenied as i64));
+        assert!(!Job::root().is_suspended() && !job.is_suspended());
+        crate::mm::heap::settle_releases();
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
     ktest!(large_vmo_map_keeps_ticking, {
         // SAFETY: taking the addresses of linker symbols.
         let code = bytes(
@@ -2432,6 +2484,273 @@ pub(crate) mod tests {
         assert_eq!(letters.iter().filter(|&&c| c == b'a').count(), 10);
         assert_eq!(letters.iter().filter(|&&c| c == b'b').count(), 10);
         drop((a, b, r));
+        crate::mm::heap::settle_releases();
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    /// A page for a `counter`, charged to `job`.
+    fn counter_page(job: &Arc<Job>) -> Arc<MemoryObject> {
+        MemoryObject::create(job, 4096).expect("room for a page")
+    }
+
+    /// What the `counter` on `page` has counted so far.
+    fn count(page: &MemoryObject) -> u64 {
+        let mut word = [0u8; 8];
+        page.read(0, &mut word).expect("in range");
+        u64::from_le_bytes(word)
+    }
+
+    /// Starts `counter` in `job` on `page`, waiting for a packet on `port` first if given.
+    fn start_counter(
+        job: &Arc<Job>,
+        page: &Arc<MemoryObject>,
+        port: Option<&Arc<crate::object::port::Port>>,
+    ) -> Arc<Process> {
+        let mut handles = alloc::vec![(Object::Memory(page.clone()), memory::VMO_RIGHTS)];
+        let mut names = alloc::string::String::from("counter\0");
+        if let Some(port) = port {
+            handles.push((Object::Port(port.clone()), sumi_abi::PORT_RIGHTS));
+            names.push_str("port\0");
+        }
+        let (_, program) = process::spawn(
+            job,
+            TEST_COUNTER_ELF,
+            "counter",
+            Identity::ROOT,
+            handles,
+            names.as_bytes(),
+        )
+        .expect("counter loads");
+        program
+    }
+
+    /// Sleeps until `done` holds, at most `ns`; whether it did.
+    fn within(ns: u64, mut done: impl FnMut() -> bool) -> bool {
+        let start = time::nanos_since_boot();
+        loop {
+            if done() {
+                return true;
+            }
+            if time::nanos_since_boot().saturating_sub(start) >= ns {
+                return false;
+            }
+            sched::sleep(NAP_NS);
+        }
+    }
+
+    /// Whether the counter on `page` moves within 10 s (long, for TCG).
+    fn counter_moves(page: &MemoryObject) -> bool {
+        let from = count(page);
+        within(10_000_000_000, || count(page) != from)
+    }
+
+    /// Whether the counter on `page` is still: two reads 50 ms apart, the first 50 ms from
+    /// now, are the same.
+    fn counter_still(page: &MemoryObject) -> bool {
+        sched::sleep(50_000_000);
+        let first = count(page);
+        sched::sleep(50_000_000);
+        count(page) == first
+    }
+
+    /// Kills `process` and waits for it to end.
+    fn end(process: &Arc<Process>) {
+        process.kill();
+        assert!(
+            matches!(ended_within(process, 10), Some(Killed { .. })),
+            "{} did not end within 10 s",
+            process.name
+        );
+    }
+
+    ktest!(suspend_rules_hold, {
+        // Job suspend tokens through the system calls (invariant J12), checked by
+        // `suspend_rules` from ring 3 with `counter`s in a job of its own: a token stops the
+        // counter and closing it resumes it, two tokens, a duplicate, the handle's errors, a
+        // child job made while suspended, a killed job.
+        let job = child_job();
+        let elf =
+            MemoryObject::create(&job, TEST_COUNTER_ELF.len() as u64).expect("room for the image");
+        elf.write(0, TEST_COUNTER_ELF).expect("in range");
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            let (_, program) = process::spawn(
+                &job,
+                TEST_SUSPEND_RULES_ELF,
+                "suspend_rules",
+                Identity::ROOT,
+                alloc::vec![
+                    (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                    (
+                        Object::Job(job.clone()),
+                        rights::MANAGE | rights::SPAWN | rights::DUPLICATE
+                    ),
+                    (Object::Memory(elf), memory::VMO_RIGHTS),
+                ],
+                b"debug_log\0job\0elf\0",
+            )
+            .expect("suspend_rules loads");
+            status = Some(ended_within(&program, 300));
+        });
+        assert_eq!(
+            status,
+            Some(Some(Exited(0))),
+            "suspend_rules failed (its exit code names the check) or did not end within 300 s; \
+             captured log:\n{log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "suspend_rules rules held"),
+            "captured log:\n{log}"
+        );
+        assert!(!job.is_suspended());
+        crate::mm::heap::settle_releases();
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(suspend_reaches_other_cores, {
+        // A counter in ring 3 on another core never enters the kernel by itself: a suspend
+        // reaches it through the reschedule IPI a kill sends, and it stops within 20 ms. The
+        // bound alone does not tell the IPI from a tick (its core's next one, within 4 ms,
+        // would stop it too): the real check is that core's `RESCHEDULE_IPIS` going up.
+        // There is no affinity for user threads (pre-flight ruling F14): the test waits until
+        // the counter runs on a core other than its own.
+        let job = child_job();
+        let page = counter_page(&job);
+        let counter = start_counter(&job, &page, None);
+        assert!(counter_moves(&page), "the counter never moved");
+        let thread = counter.thread_id();
+        let mut on = None;
+        assert!(
+            within(5_000_000_000, || {
+                on = sched::running_on(thread).filter(|&c| c != sched::this_core());
+                on.is_some()
+            }),
+            "the counter never ran on another core"
+        );
+        let on = on.expect("the counter's core");
+        let ipis = sched::RESCHEDULE_IPIS[on as usize].load(core::sync::atomic::Ordering::Relaxed);
+        let start = time::nanos_since_boot();
+        let token = SuspendToken::new(&job, &job).expect("room for a token");
+        let stopped = within(20_000_000, || {
+            sched::thread_state(thread) == Some(sched::ThreadState::Blocked)
+        });
+        let took = time::nanos_since_boot().saturating_sub(start);
+        crate::klog::kinfo!(tag: "job", "a suspend on core {on} took {took} ns");
+        assert!(stopped, "the counter did not stop within 20 ms ({took} ns)");
+        assert!(counter_still(&page), "the counter moved while stopped");
+        assert!(
+            sched::RESCHEDULE_IPIS[on as usize].load(core::sync::atomic::Ordering::Relaxed) > ipis,
+            "core {on} took no reschedule IPI"
+        );
+        drop(token);
+        assert!(counter_moves(&page), "the counter did not resume");
+        end(&counter);
+        drop((counter, page));
+        crate::mm::heap::settle_releases();
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(kill_ends_a_suspended_job, {
+        // Review Focus 4: a suspended job that is killed ends at once, without waiting for its
+        // token to close: SIG_EXITED on its process within 100 ms, the token still open.
+        let job = child_job();
+        let page = counter_page(&job);
+        let counter = start_counter(&job, &page, None);
+        assert!(counter_moves(&page), "the counter never moved");
+        let token = SuspendToken::new(&job, &job).expect("room for a token");
+        assert!(counter_still(&page), "the counter did not stop");
+        let start = time::nanos_since_boot();
+        job.kill();
+        let me = Waitable::Process(counter.clone());
+        let ended = wait::wait_one(&me, SIG_EXITED, wait::deadline_after(100_000_000));
+        let took = time::nanos_since_boot().saturating_sub(start);
+        crate::klog::kinfo!(tag: "job", "a kill of a suspended job took {took} ns");
+        assert!(ended.is_ok(), "no SIG_EXITED within 100 ms ({took} ns)");
+        assert_eq!(
+            counter.status(),
+            Some(Killed {
+                vector: sumi_abi::KILL_BY_MANAGE
+            })
+        );
+        assert!(job.is_suspended(), "the token is still open");
+        drop((token, me, counter, page));
+        crate::mm::heap::settle_releases();
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(holder_death_resumes, {
+        // Spec §12.7: "if the shell dies, its stopped jobs resume". A ring-3 `suspender`, in a
+        // job of its own, suspends J and is killed: its end closes the token, and J's counter
+        // moves again.
+        let j = child_job();
+        let page = counter_page(&j);
+        let counter = start_counter(&j, &page, None);
+        assert!(counter_moves(&page), "the counter never moved");
+        let holder_job = child_job();
+        let (_, holder) = process::spawn(
+            &holder_job,
+            TEST_SUSPENDER_ELF,
+            "suspender",
+            Identity::ROOT,
+            alloc::vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::Job(j.clone()), JOB_RIGHTS),
+            ],
+            b"debug_log\0job\0",
+        )
+        .expect("suspender loads");
+        assert!(
+            within(10_000_000_000, || j.is_suspended()),
+            "the suspender never suspended J"
+        );
+        assert!(counter_still(&page), "the counter did not stop");
+        end(&holder);
+        assert!(
+            counter_moves(&page),
+            "J did not resume when its holder died"
+        );
+        assert!(!j.is_suspended());
+        end(&counter);
+        drop((holder, counter, page));
+        crate::mm::heap::settle_releases();
+        assert_eq!(j.usage(), sumi_abi::JobLimits::default());
+        assert_eq!(holder_job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(suspended_wait_completes_then_stops, {
+        // A thread in `port_wait` when its job is suspended stays there; a packet arrives and
+        // its wait ends (it takes the packet), but it does not return to user mode: its
+        // counter, which it starts only after the wait, stays 0 until the token closes.
+        let job = child_job();
+        let page = counter_page(&job);
+        let port = crate::object::port::Port::new(&job).expect("room for a port");
+        let counter = start_counter(&job, &page, Some(&port));
+        let thread = counter.thread_id();
+        assert!(
+            within(10_000_000_000, || {
+                sched::thread_state(thread) == Some(sched::ThreadState::Blocked)
+            }),
+            "the counter never blocked in port_wait"
+        );
+        let token = SuspendToken::new(&job, &job).expect("room for a token");
+        port.queue_user(&job, sumi_abi::Packet::default())
+            .expect("room for a packet");
+        assert!(
+            within(10_000_000_000, || port.len() == 0),
+            "the waiter never took the packet"
+        );
+        assert!(
+            within(10_000_000_000, || {
+                sched::thread_state(thread) == Some(sched::ThreadState::Blocked)
+            }),
+            "the counter did not stop after its wait"
+        );
+        sched::sleep(100_000_000);
+        assert_eq!(count(&page), 0, "it returned to user mode while suspended");
+        drop(token);
+        assert!(counter_moves(&page), "the counter did not resume");
+        end(&counter);
+        drop((counter, port, page));
         crate::mm::heap::settle_releases();
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });

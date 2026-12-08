@@ -70,6 +70,13 @@ pub enum Object {
     /// the other end, `READ` read what the other end wrote. It asserts `SIG_READABLE`,
     /// `SIG_WRITABLE` and `SIG_PEER_CLOSED` as a channel end does.
     Stream(Arc<stream::End>),
+    /// A suspend token (`job_suspend`): while it lives, its job's subtree runs no user code.
+    /// It has no signals and no rights of its own to use; closing its last handle resumes the
+    /// job.
+    SuspendToken(
+        // Never read: the handle only holds it, and dropping it resumes the job.
+        #[allow(dead_code)] Arc<job::SuspendToken>,
+    ),
 }
 
 /// The rights of the debug-log handle the kernel gives the programs it starts.

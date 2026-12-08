@@ -282,6 +282,24 @@ path = "src/bin/streamwriter.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "suspend_rules"
+path = "src/bin/suspend_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "counter"
+path = "src/bin/counter.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "suspender"
+path = "src/bin/suspender.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-blit = { path = "../../crates/sumi-blit" }

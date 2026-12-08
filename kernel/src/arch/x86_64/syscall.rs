@@ -147,6 +147,8 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) -> i64 {
     // Killed while in user mode (say on another core, just as it made this call): it ends
     // now, so a killed thread never runs one more call (at the killed level, with its
     // effects) or reports anything but `Killed`. Interrupts are still off, nothing is held.
+    // Suspended meanwhile: it stops here, before the call runs, until its job resumes.
+    crate::sched::stop_if_suspended();
     crate::sched::exit_if_killed();
     // The frame is on this thread's kernel stack: from here on, an interrupt is an ordinary
     // kernel-mode interrupt.
@@ -159,6 +161,9 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) -> i64 {
     interrupts::disable();
     // A thread that outranks this one was queued on this core during the call.
     crate::sched::preempt_if_asked();
+    // Its job suspended during the call (or the call's wait ended while it was): it stops
+    // here, the call done and everything it held dropped, until the job resumes.
+    crate::sched::stop_if_suspended();
     crate::sched::exit_if_killed();
     result
 }

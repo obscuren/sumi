@@ -161,6 +161,12 @@
 //! anyway. So it ends at once even if it never makes a system call. It never ends from inside a
 //! system call body, where references it holds on its stack would never be dropped.
 //!
+//! A user thread whose job is suspended (`object::job`'s "Suspending") stops at the same
+//! boundaries, right before the kill check ([`stop_if_suspended`]), and before a new thread
+//! first enters ring 3: it blocks there, killably, on its job's `resumed` list. A suspend
+//! sends a thread running on another core the same reschedule IPI ([`nudge`]). Its wait ends
+//! on a kill, so a kill always wins: the thread leaves the stop and ends in the check after.
+//!
 //! # Waiting
 //!
 //! [`block_on`] blocks the running thread on waiter lists (`object::wait`) until a check
@@ -232,8 +238,8 @@
 //! other waiter list is ever taken in interrupt context, and nothing is torn down there.
 //!
 //! Waiter lists and timer queues never nest with a process's list of threads, in either
-//! direction. A process starts its threads ([`start`]) and kills them ([`kill`]) under its
-//! list's lock, and a thread ending ([`end`]) takes it with nothing else held. The registry is
+//! direction. A process starts its threads ([`start`]), kills them ([`kill`]) and nudges them
+//! ([`nudge`]) under its list's lock, and a thread ending ([`end`]) takes it with nothing else held. The registry is
 //! taken alone, or under a process's list. Never two threads' locks at once, never two
 //! timer-queue locks, and never two run-queue locks (stealing takes the victim's queue lock
 //! alone, then the thread's and its own). All are `IrqSpinLock`s, so a timer tick can never
@@ -1373,14 +1379,29 @@ pub fn kill(t: &Thread) {
         relevel(t, &mut s, KERNEL_PRIORITY, here);
     }
     wake_if_waiting(t, &mut s, Placing::Woken);
-    // Interrupts are off: "this core" is stable. While the thread is Running, `last_cpu` is
-    // the core running it.
+    interrupt_if_elsewhere(&s, here);
+}
+
+/// Sends the core running thread `t` (whose locked state `s` is) a reschedule IPI if that is
+/// not `here`, the calling core (interrupts off, so it is stable): a thread in ring 3 there
+/// enters the kernel at once. While the thread is Running, `last_cpu` is the core running it.
+fn interrupt_if_elsewhere(s: &SchedState, here: &PerCpu) {
     if s.state == ThreadState::Running
         && s.last_cpu != here.index()
         && let Some(cpu) = percpu::get(s.last_cpu)
     {
         apic::send_ipi(cpu.apic_id(), VECTOR_RESCHEDULE);
     }
+}
+
+/// Sends thread `t` the reschedule IPI [`kill`] sends if it runs on another core, so that a
+/// thread in ring 3 there enters the kernel at once (its job was suspended: it stops at that
+/// entry, [`stop_if_suspended`]). Does nothing to a thread that is not running, or runs here.
+/// Takes `t`'s lock (see "Locks").
+pub fn nudge(t: &Thread) {
+    let _irq = IrqOff::new();
+    let here = percpu::current();
+    interrupt_if_elsewhere(&t.sched.lock(), here);
 }
 
 /// Threads killed while in a system call body (ktest builds).
@@ -1407,6 +1428,38 @@ pub fn exit_if_killed() {
             },
             false,
         );
+    }
+}
+
+/// Stops the calling user thread while its process's job is suspended (`job_suspend`, see
+/// "Suspending" in `object::job`): blocks on the job's `resumed` list, killably, until no
+/// suspend token holds the job or the thread is killed, and returns. Kernel threads are in no
+/// job and return at once. Call it where [`exit_if_killed`] is called, right before it (at a
+/// system call's entry and exit, on an interrupt from ring 3, and before a new thread first
+/// enters ring 3), with interrupts disabled and no reference held: the thread may block here
+/// for as long as the job stays suspended. A thread killed meanwhile returns at once and ends
+/// in the [`exit_if_killed`] that follows, so a kill always wins over a stop.
+///
+/// The wait links, then checks ([`block_on`], invariant W1): a token's close lowers the count
+/// before it wakes the list, so no resume is missed. The check is one atomic load when the
+/// job is not suspended.
+pub fn stop_if_suspended() {
+    let me = me();
+    // Borrowed from the running thread, which holds its process (and the process its job) for
+    // as long as it runs: no reference is taken, so none is held across the block.
+    let Some(process) = me.process.as_deref() else {
+        return;
+    };
+    let job = &process.job;
+    while job.is_suspended() {
+        match block_on(&[job.resumed()], None, || {
+            (!job.is_suspended()).then_some(())
+        }) {
+            Wake::Ready(()) | Wake::Killed => return,
+            // Woken (by the close that brought the count to 0, or by a kill, which the next
+            // round sees): checks again.
+            Wake::Woken | Wake::TimedOut => {}
+        }
     }
 }
 
@@ -1760,6 +1813,9 @@ extern "C" fn user_thread_start(entry: usize) -> ! {
     // SAFETY: `new_user_thread` passes a pointer from `Box::into_raw`, and this runs once per
     // thread (which `start` consumed, so its `UserThread` will not free it).
     let UserEntry { rip, rsp, arg } = *unsafe { Box::from_raw(entry as *mut UserEntry) };
+    // Its job suspended: it does not enter ring 3 until it resumes (a process started in a
+    // suspended job, or in a job made below one, does not run).
+    stop_if_suspended();
     // Killed before it ever ran: it ends without entering ring 3.
     exit_if_killed();
     // SAFETY: interrupts are disabled and the GS base is the kernel's (we are in the kernel,

@@ -736,6 +736,24 @@ pub const SYS_STREAM_WRITE: u64 = 67;
 /// loses nothing: the bytes whose copy faulted stay in the ring (and a fault after some were
 /// read ends the call with their count).
 pub const SYS_STREAM_READ: u64 = 68;
+/// `job_suspend(job)`: suspends the job `job` (which needs [`rights::MANAGE`]) and every job
+/// below it, and returns a handle to a **suspend token** with [`SUSPEND_TOKEN_RIGHTS`]. While
+/// any token for a job or a job above it is open, no thread of a process in it runs user code:
+/// a thread stops at its next return to user mode (a system call's end, or an interrupt while
+/// it runs in user mode), never inside a call; a thread blocked in a wait stays blocked, and if
+/// its wait ends meanwhile it stops before it returns. A process started there, or in a job made
+/// below it meanwhile, does not run until then either. Packets keep queueing on the ports of a
+/// suspended process. Closing the last handle to the token (wherever its duplicates went: a
+/// duplicate is the same token) resumes the job, once no other token holds it; so does the end
+/// of the process holding it. A kill always wins: a killed thread leaves the stop at once and
+/// ends. A caller that suspends its own job (or one above it) stops too, at the end of the
+/// call. The token is charged to the caller's job (kernel bytes) until it is closed.
+///
+/// Errors, in order: for `job` `BadHandle`, `WrongType` or `AccessDenied`; `AccessDenied` if
+/// `job` is the root job, whoever holds it (it would stop every process, the holder
+/// included); `Invalid` if the job (or a job above it) has been killed; `NoMemory` if the
+/// caller's job or handle table has no room (then nothing stays suspended).
+pub const SYS_JOB_SUSPEND: u64 = 69;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -789,6 +807,10 @@ pub const STREAM_CAPACITY: usize = 65_536;
 /// each end to one direction) and pass on.
 pub const STREAM_RIGHTS: u32 =
     rights::READ | rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+
+/// The rights of a new suspend token ([`SYS_JOB_SUSPEND`]): duplicate it and pass it on. It
+/// does nothing but exist: closing its last handle resumes the job.
+pub const SUSPEND_TOKEN_RIGHTS: u32 = rights::DUPLICATE | rights::TRANSFER;
 
 /// Largest message payload, in bytes.
 pub const MSG_MAX_BYTES: usize = 65_536;
@@ -2649,5 +2671,12 @@ mod tests {
         );
         // The signals a stream end asserts are the channel's.
         assert_eq!((SIG_READABLE, SIG_WRITABLE, SIG_PEER_CLOSED), (1, 2, 4));
+    }
+
+    #[test]
+    fn job_suspend_numbers_are_stable() {
+        assert_eq!(SYS_JOB_SUSPEND, 69);
+        assert_eq!(SUSPEND_TOKEN_RIGHTS, rights::DUPLICATE | rights::TRANSFER);
+        assert_eq!((rights::DUPLICATE, rights::TRANSFER), (1 << 4, 1 << 5));
     }
 }

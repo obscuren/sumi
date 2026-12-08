@@ -1,13 +1,15 @@
-//! Job system calls: `job_create`, `job_list`, `job_kill`, `job_open_process`, `job_usage`
-//! and `job_info`, and the job lookup `spawn` uses.
+//! Job system calls: `job_create`, `job_list`, `job_kill`, `job_suspend`, `job_open_process`,
+//! `job_usage` and `job_info`, and the job lookup `spawn` uses.
 
 use alloc::sync::Arc;
 
-use sumi_abi::{Error, Handle, JOB_NEW_APP, JobLimits, OPENED_PROCESS_RIGHTS, rights};
+use sumi_abi::{
+    Error, Handle, JOB_NEW_APP, JobLimits, OPENED_PROCESS_RIGHTS, SUSPEND_TOKEN_RIGHTS, rights,
+};
 
 use super::{handle_arg, lookup};
 use crate::object::handle::HandleTable;
-use crate::object::job::{Job, LiveJob};
+use crate::object::job::{Job, LiveJob, SuspendToken};
 use crate::object::{APP_JOB_RIGHTS, JOB_RIGHTS, Object};
 use crate::sched;
 use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
@@ -114,6 +116,28 @@ pub(super) fn job_kill(h: u64) -> Result<u64, Error> {
     }
     job.kill();
     Ok(0)
+}
+
+/// `job_suspend(h)`: suspends the subtree of the job `h` (with `MANAGE`) and returns a handle to
+/// the suspend token, with [`SUSPEND_TOKEN_RIGHTS`], charged to the caller's job
+/// ([`SuspendToken::new`]). `AccessDenied` for the root job, whoever holds it (as `job_kill`);
+/// `Invalid` if the job has been killed; `NoMemory` if the caller's job or table has no room
+/// (the token is then dropped, after the table's lock, and the job resumes).
+pub(super) fn job_suspend(h: u64) -> Result<u64, Error> {
+    let job = caller_job(h, rights::MANAGE)?;
+    if job.is_root() {
+        return Err(Error::AccessDenied);
+    }
+    let caller = sched::current_process().ok_or(Error::BadHandle)?;
+    let token = SuspendToken::new(&job, &caller.job)?;
+    // As in `job_create`: the table gets a clone, so a failed insert frees nothing under the
+    // lock; `token` is dropped after it is released, and with it, then, the suspension.
+    let h = caller
+        .handles
+        .lock()
+        .insert(Object::SuspendToken(token.clone()), SUSPEND_TOKEN_RIGHTS);
+    drop(token);
+    Ok(h?.0)
 }
 
 /// `job_usage(h, out)`: writes the usage of the subtree of the job `h` (with `MANAGE`) to

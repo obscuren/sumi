@@ -434,6 +434,20 @@ impl Process {
         });
     }
 
+    /// Sends each of its live threads that runs on another core a reschedule IPI
+    /// (`sched::nudge`), so that one in user mode enters the kernel at once: its job was just
+    /// suspended, and it stops there (`sched::stop_if_suspended`). A thread not running stops
+    /// before it next returns to user mode anyway. Under the list's lock, as [`Process::kill`]
+    /// walks it.
+    pub fn nudge(&self) {
+        for t in &self.threads.lock().live {
+            // Not the last reference: as in `begin_ending`.
+            if let Some(t) = t.upgrade() {
+                sched::nudge(&t);
+            }
+        }
+    }
+
     /// Blocks the calling kernel thread until the process has ended; returns how.
     pub fn wait_exit(self: &Arc<Self>) -> ExitStatus {
         let me = Waitable::Process(self.clone());
