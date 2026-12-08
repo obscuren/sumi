@@ -10,8 +10,12 @@
 //!   [`Ino`]; a removed node's number is never used again, so a connection to a node that is
 //!   gone gets `NOT_FOUND`, never another node. (Unlike Unix, a file removed while open is gone
 //!   at once: its pages come back to its owner at once.)
-//! - **Who asks** ([`Who`]): the uid, gid and groups of the trusted stamp `ramfsd` got with an
-//!   open (`nobody`, [`NOBODY`], without one).
+//! - **Who asks** ([`Who`]): each connection acts as one identity for everything sent on it
+//!   ([`Who::for_open`], ruling T3-I1): a connection opened on a node connection (`tmp`,
+//!   `home`) as the trusted stamp `nsd` forwarded with the open (`nobody`, [`NOBODY`], without
+//!   one); a connection opened on any other directory connection as that connection's own
+//!   identity. So a held directory connection is a capability of its opener's, and only a
+//!   connection that never had a stamped identity acts as `nobody`.
 //! - **The rules** ([`check`], invariant F1): the owner's bits for the owner, else the group's
 //!   bits for a member of the node's group, else the others' bits. Root is not special (N10):
 //!   no uid is compared with 0 anywhere. Walking a path needs search (`x`) on each directory
@@ -20,11 +24,22 @@
 //!   directory's owner removes or renames it ([`STICKY`]); only a node's owner sets its mode.
 //!   Opening a file needs read (or write, for [`dir::WRITE`]); opening a directory needs read
 //!   or search, listing it read.
-//! - **Limits** ([`Limits`], invariant F2, spec §23): each owner may hold at most a quarter of
-//!   the service's memory cap in pages and [`USER_INODES`] nodes; the whole service stops at
-//!   three quarters of its cap (the last quarter is its own bookkeeping), and at twice the
-//!   inodes of one user. Past any of them the answer is `NO_SPACE` and nothing changes. A
-//!   file's pages count for its owner, whoever writes them; root counts like anyone else.
+//! - **Limits** ([`Limits`], invariant F2, spec §23; ruling T3-I2): each owner may hold at most
+//!   a quarter of the service's memory cap in bytes and [`USER_INODES`] nodes; the whole service
+//!   stops at three quarters of its cap, out of reach of one owner (or of two). The bytes are
+//!   everything the tree keeps on the heap for the owner: [`PAGE_COST`] for each page (the page,
+//!   its allocator header and its share of the file's page index) and [`NODE_COST`] plus the
+//!   name's length for each node (its entry in the node table, its entry and name in its
+//!   directory, and its own first index node), so what is counted bounds the heap
+//!   (`charged_bytes_bound_the_heap`) and the cap is sized from it ([`RESERVE_FRAMES`],
+//!   `the_cap_holds_the_worst_case`). Past any limit the answer is `NO_SPACE` and nothing
+//!   changes. A node's bytes count for its owner, whoever made or wrote it; root counts like
+//!   anyone else.
+//! - **The heap** ([`heap_room`]): before each change that may grow the heap, a
+//!   [`HEAP_PROBE`] block is asked for fallibly and given back at once (`std`'s allocator on
+//!   Sumi keeps what it got), so the allocations that follow are served without growing it, and
+//!   a heap that cannot grow (the cap, or the system's pool) answers `NO_SPACE` instead of
+//!   aborting the service and losing every user's files.
 //!
 //! Statuses: `NOT_FOUND`, `NOT_DIR`, `BAD_PATH`, `EXISTS`, `NOT_EMPTY`, `NO_SPACE`, and the
 //! kernel's `AccessDenied` and `Invalid` (a request that makes no sense: writing a directory,
@@ -67,6 +82,27 @@ pub const USER_INODES: u64 = 65_536;
 /// `ramfsd`'s memory cap in 4 KiB frames, as its config gives it (`frames:65536`, 256 MiB; a
 /// host test of `sumi-config` checks the configs agree).
 pub const CAP_FRAMES: u64 = 65_536;
+/// `ramfsd`'s reserve in 4 KiB frames, as its config gives it (`reserve_frames:1024`): what it
+/// needs that is not asked for fallibly ([`START_BYTES`] and one [`HEAP_PROBE`];
+/// `the_cap_holds_the_worst_case`).
+pub const RESERVE_FRAMES: u64 = 1024;
+/// What `ramfsd` holds before any user's file, at the most: its program (about 300 KiB), its
+/// stacks, `std`'s and the server's buffers, the connection table and the homes' nodes (an
+/// estimate with room to spare; its homes are also charged to their owners).
+pub const START_BYTES: u64 = 3 << 20;
+/// The block [`heap_room`] asks for: more than one request can make the heap hold besides its
+/// pages (a reply of at most 32 KiB, a node, its name and the index nodes a split adds).
+pub const HEAP_PROBE: usize = 64 << 10;
+/// What a page costs its owner: the page, `dlmalloc`'s 16 bytes around it, and at most a
+/// fifth of an index leaf (a page index's leaf holds 11 entries and never fewer than 5 but in
+/// its first leaf, which [`NODE_COST`] pays) and the inner nodes above (host-measured,
+/// `costs_cover_the_maps`).
+pub const PAGE_COST: u64 = PAGE as u64 + 128;
+/// What a node costs its owner besides its name's bytes: its share of the node table (at most a
+/// fifth of a leaf, and the inner nodes), a whole leaf of its directory's entries (a node alone
+/// in its directory), the 32 bytes `dlmalloc` may add to its name, and its own first leaf (a
+/// file's page index; a directory's entries). Host-measured, `costs_cover_the_maps`.
+pub const NODE_COST: u64 = 1536;
 
 /// The rights [`check`] asks for (the `rwx` bits of one class).
 pub mod want {
@@ -107,34 +143,44 @@ impl Who {
         Who::new(stamp.uid, stamp.gid, &stamp.groups[..n])
     }
 
+    /// The identity a connection opened on the connection `held` acts as (ruling T3-I1): on a
+    /// node connection (`on_node`), the trusted `stamp` `nsd` forwarded with the open, else
+    /// `nobody`; on any other directory connection, `held`'s own identity, whatever `stamp`
+    /// says (none comes there: the serving helper trusts no stamp on it).
+    pub fn for_open(held: &Who, on_node: bool, stamp: Option<&Stamp>) -> Who {
+        if on_node {
+            stamp.map_or_else(Who::nobody, Who::from_stamp)
+        } else {
+            held.clone()
+        }
+    }
+
     /// The primary group.
     pub fn gid(&self) -> u32 {
         self.groups.first().copied().unwrap_or(NOBODY)
     }
 }
 
-/// How much of the service a user may hold (spec §23).
+/// How much of the service a user may hold (spec §23, ruling T3-I2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Pages per owner.
-    pub user_pages: u64,
+    /// Bytes per owner ([`PAGE_COST`] a page, [`NODE_COST`] and the name a node).
+    pub user_bytes: u64,
     /// Nodes per owner.
     pub user_inodes: u64,
-    /// Pages in all.
-    pub total_pages: u64,
-    /// Nodes in all.
-    pub total_inodes: u64,
+    /// Bytes in all.
+    pub total_bytes: u64,
 }
 
 impl Limits {
     /// The limits of a service whose memory cap is `cap_frames` 4 KiB frames: a quarter of it
-    /// and [`USER_INODES`] nodes per owner; three quarters of it, and two users' nodes, in all.
+    /// and [`USER_INODES`] nodes per owner; three quarters of it in all (the last quarter is
+    /// the service's own: [`START_BYTES`] and the heap's slack).
     pub const fn of_cap(cap_frames: u64) -> Limits {
         Limits {
-            user_pages: cap_frames / 4,
+            user_bytes: cap_frames / 4 * PAGE as u64,
             user_inodes: USER_INODES,
-            total_pages: cap_frames / 4 * 3,
-            total_inodes: 2 * USER_INODES,
+            total_bytes: cap_frames / 4 * 3 * PAGE as u64,
         }
     }
 }
@@ -144,6 +190,21 @@ impl Limits {
 pub struct Usage {
     pub pages: u64,
     pub inodes: u64,
+    /// What it costs (see [`Limits`]).
+    pub bytes: u64,
+}
+
+/// What a node named `name` costs its owner, besides its pages.
+pub const fn node_cost(name: &str) -> u64 {
+    NODE_COST + name.len() as u64
+}
+
+/// Whether the heap has room to grow by [`HEAP_PROBE`] (asked for and given back at once), else
+/// `NO_SPACE`: called before each change that may grow it, so the small allocations that follow
+/// (which cannot fail softly) are served from the block just given back.
+pub fn heap_room() -> Result<(), Status> {
+    let mut probe: Vec<u8> = Vec::new();
+    probe.try_reserve_exact(HEAP_PROBE).map_err(|_| NO_SPACE)
 }
 
 /// A node's size, kind, owner, mode and time (the file protocol's `Stat`).
@@ -268,21 +329,35 @@ impl Fs {
         self.total
     }
 
-    /// The usage the tree holds, counted node by node: per owner, and the pages and nodes in
-    /// all (what [`Fs::usage`] and [`Fs::total`] keep, for the tests).
-    pub fn recount(&self) -> (BTreeMap<u32, Usage>, u64, u64) {
+    /// The usage the tree holds, counted node by node: per owner, and in all (what
+    /// [`Fs::usage`] and [`Fs::total`] keep, for the tests).
+    pub fn recount(&self) -> (BTreeMap<u32, Usage>, Usage) {
         let mut by_owner: BTreeMap<u32, Usage> = BTreeMap::new();
-        let (mut pages, mut inodes) = (0, 0);
+        let mut total = Usage::default();
+        let mut add = |uid: u32, pages: u64, inodes: u64, bytes: u64| {
+            for u in [by_owner.entry(uid).or_default(), &mut total] {
+                u.pages += pages;
+                u.inodes += inodes;
+                u.bytes += bytes;
+            }
+        };
         for node in self.nodes.values() {
-            let u = by_owner.entry(node.uid).or_default();
-            u.inodes += 1;
-            inodes += 1;
-            if let Body::File { pages: p, .. } = &node.body {
-                u.pages += p.len() as u64;
-                pages += p.len() as u64;
+            match &node.body {
+                Body::File { pages, .. } => {
+                    let n = pages.len() as u64;
+                    add(node.uid, n, 1, NODE_COST + n * PAGE_COST);
+                }
+                Body::Dir(entries) => {
+                    add(node.uid, 0, 1, NODE_COST);
+                    for (name, child) in entries {
+                        if let Some(c) = self.nodes.get(child) {
+                            add(c.uid, 0, 0, name.len() as u64);
+                        }
+                    }
+                }
             }
         }
-        (by_owner, pages, inodes)
+        (by_owner, total)
     }
 
     fn check(&self, who: &Who, ino: Ino, want: u16) -> Result<&Inode, Status> {
@@ -294,19 +369,46 @@ impl Fs {
         }
     }
 
-    /// Room for one more node of `uid`'s, or `NO_SPACE`.
-    fn room_for_node(&self, uid: u32) -> Result<(), Status> {
-        if self.usage(uid).inodes >= self.limits.user_inodes
-            || self.total.inodes >= self.limits.total_inodes
+    /// Room for `uid` to hold `bytes` and `inodes` more (and for the heap to grow), or
+    /// `NO_SPACE`.
+    fn room(&self, uid: u32, bytes: u64, inodes: u64) -> Result<(), Status> {
+        let u = self.usage(uid);
+        if u.bytes.saturating_add(bytes) > self.limits.user_bytes
+            || u.inodes.saturating_add(inodes) > self.limits.user_inodes
+            || self.total.bytes.saturating_add(bytes) > self.limits.total_bytes
         {
             return Err(NO_SPACE);
         }
-        Ok(())
+        heap_room()
+    }
+
+    /// Counts `pages`, `inodes` and `bytes` more (`add`) or fewer for `uid` and in all.
+    fn charge(&mut self, uid: u32, pages: u64, inodes: u64, bytes: u64, add: bool) {
+        // What is given back was counted when it was taken: no underflow (the tests recount).
+        let total = &mut self.total;
+        let u = self.usage.entry(uid).or_default();
+        for c in [u, total] {
+            if add {
+                c.pages += pages;
+                c.inodes += inodes;
+                c.bytes += bytes;
+            } else {
+                c.pages = c.pages.saturating_sub(pages);
+                c.inodes = c.inodes.saturating_sub(inodes);
+                c.bytes = c.bytes.saturating_sub(bytes);
+            }
+        }
+    }
+
+    /// Room for one more node of `uid`'s named `name`, or `NO_SPACE`.
+    fn room_for_node(&self, uid: u32, name: &str) -> Result<(), Status> {
+        self.room(uid, node_cost(name), 1)
     }
 
     /// Adds a node (counted for `uid`) named `name` in the directory `parent` (itself, for a
     /// root). The caller checked the name is free and there is room.
     fn add(&mut self, parent: Option<(Ino, &str)>, inode: Inode) -> Ino {
+        let name = parent.map_or("", |(_, name)| name);
         let ino = self.next;
         self.next += 1;
         let uid = inode.uid;
@@ -327,8 +429,7 @@ impl Fs {
             inode.parent = ino;
         }
         self.nodes.insert(ino, inode);
-        self.usage.entry(uid).or_default().inodes += 1;
-        self.total.inodes += 1;
+        self.charge(uid, 0, 1, node_cost(name), true);
         ino
     }
 
@@ -345,7 +446,7 @@ impl Fs {
 
     /// A new root directory (`/tmp`, `/home`), owned by `uid` and `gid`, with `mode`.
     pub fn make_root(&mut self, uid: u32, gid: u32, mode: u16, now: u64) -> Result<Ino, Status> {
-        self.room_for_node(uid)?;
+        self.room_for_node(uid, "")?;
         let node = Fs::new_node(uid, gid, mode, now, Body::Dir(BTreeMap::new()));
         Ok(self.add(None, node))
     }
@@ -408,7 +509,7 @@ impl Fs {
             Some(Body::File { .. }) => return Err(NOT_DIR),
             None => return Err(NOT_FOUND),
         }
-        self.room_for_node(uid)?;
+        self.room_for_node(uid, name)?;
         Ok(self.add(
             Some((parent, name)),
             Fs::new_node(uid, gid, mode, now, body),
@@ -485,7 +586,7 @@ impl Fs {
                         size: 0,
                         pages: BTreeMap::new(),
                     };
-                    self.room_for_node(who.uid)?;
+                    self.room_for_node(who.uid, name)?;
                     let node = Fs::new_node(who.uid, who.gid(), CREATE_MODE, now, body);
                     self.add(Some((dir, name)), node)
                 }
@@ -544,7 +645,7 @@ impl Fs {
             Err(e) => return Err(e),
         }
         self.check(who, dir, want::WRITE | want::SEARCH)?;
-        self.room_for_node(who.uid)?;
+        self.room_for_node(who.uid, name)?;
         let node = Fs::new_node(who.uid, who.gid(), mode, now, Body::Dir(BTreeMap::new()));
         Ok(self.add(Some((dir, name)), node))
     }
@@ -571,7 +672,7 @@ impl Fs {
             return Err(NOT_EMPTY);
         }
         self.detach(dir, name, now);
-        self.free(ino);
+        self.free(ino, name);
         Ok(())
     }
 
@@ -588,9 +689,9 @@ impl Fs {
         }
     }
 
-    /// Drops the node `ino` (an empty directory or a file, no longer named) and gives its
-    /// pages and its node back to its owner.
-    fn free(&mut self, ino: Ino) {
+    /// Drops the node `ino` (an empty directory or a file, no longer named; it was `name`) and
+    /// gives its pages, its node and its name back to its owner.
+    fn free(&mut self, ino: Ino, name: &str) {
         let Some(node) = self.nodes.remove(&ino) else {
             return;
         };
@@ -598,12 +699,13 @@ impl Fs {
             Body::File { pages, .. } => pages.len() as u64,
             Body::Dir(_) => 0,
         };
-        // Counted when it was made and as its pages were: no underflow (the tests recount).
-        let u = self.usage.entry(node.uid).or_default();
-        u.pages = u.pages.saturating_sub(pages);
-        u.inodes = u.inodes.saturating_sub(1);
-        self.total.pages = self.total.pages.saturating_sub(pages);
-        self.total.inodes = self.total.inodes.saturating_sub(1);
+        self.charge(
+            node.uid,
+            pages,
+            1,
+            node_cost(name) + pages * PAGE_COST,
+            false,
+        );
     }
 
     /// Whether `ino` is `ancestor` or below it.
@@ -657,8 +759,16 @@ impl Fs {
                 (false, Some(Body::Dir(_))) => return Err(invalid()),
                 _ => {}
             }
+        }
+        // The node's name is its owner's: a longer one needs room (checked before anything
+        // changes, the replaced node not yet given back), a shorter one gives some back.
+        let owner = self.nodes.get(&ino).map_or(who.uid, |n| n.uid);
+        let longer = dst_name.len().saturating_sub(src_name.len()) as u64;
+        let shorter = src_name.len().saturating_sub(dst_name.len()) as u64;
+        self.room(owner, longer, 0)?;
+        if let Some(old) = old {
             self.detach(dst_dir, dst_name, now);
-            self.free(old);
+            self.free(old, dst_name);
         }
         self.detach(src_dir, src_name, now);
         if let Some(Inode {
@@ -673,6 +783,8 @@ impl Fs {
         if let Some(node) = self.nodes.get_mut(&ino) {
             node.parent = dst_dir;
         }
+        self.charge(owner, 0, 0, longer, true);
+        self.charge(owner, 0, 0, shorter, false);
         Ok(())
     }
 
@@ -764,11 +876,7 @@ impl Fs {
         let last = end.div_ceil(PAGE as u64);
         let needed: Vec<u64> = (first..last).filter(|i| !pages.contains_key(i)).collect();
         let more = needed.len() as u64;
-        if self.usage(owner).pages + more > self.limits.user_pages
-            || self.total.pages + more > self.limits.total_pages
-        {
-            return Err(NO_SPACE);
-        }
+        self.room(owner, more * PAGE_COST, 0)?;
         // Made first, so running out of memory changes nothing.
         let mut fresh = Vec::new();
         if fresh.try_reserve_exact(needed.len()).is_err() {
@@ -782,6 +890,8 @@ impl Fs {
             page.resize(PAGE, 0u8);
             fresh.push((i, page.into_boxed_slice()));
         }
+        // The index's nodes, from a block given back after the pages took theirs.
+        heap_room()?;
         let Some(Inode {
             body: Body::File { size, pages },
             mtime_ns,
@@ -803,9 +913,7 @@ impl Fs {
         }
         *size = (*size).max(end);
         *mtime_ns = now;
-        let u = self.usage.entry(owner).or_default();
-        u.pages += more;
-        self.total.pages += more;
+        self.charge(owner, more, 0, more * PAGE_COST, true);
         Ok(bytes.len())
     }
 
@@ -838,9 +946,7 @@ impl Fs {
         *size = new;
         *mtime_ns = now;
         let owner = *uid;
-        let u = self.usage.entry(owner).or_default();
-        u.pages = u.pages.saturating_sub(gone);
-        self.total.pages = self.total.pages.saturating_sub(gone);
+        self.charge(owner, gone, 0, gone * PAGE_COST, false);
         Ok(())
     }
 

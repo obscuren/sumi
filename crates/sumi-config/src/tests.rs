@@ -1266,7 +1266,11 @@ fn ramfsd_is_configured() {
         );
         assert_eq!(r.limits.frames, Some(Amount::Exact(sumi_ramfs::CAP_FRAMES)));
         assert_eq!(r.limits.max_priority, Some(16));
-        assert_eq!(r.limits.reserve_frames, Some(Amount::Exact(1024)));
+        // Sized by `sumi_ramfs`'s `the_cap_holds_the_worst_case` (ruling T3-I2).
+        assert_eq!(
+            r.limits.reserve_frames,
+            Some(Amount::Exact(sumi_ramfs::RESERVE_FRAMES))
+        );
         assert_eq!(r.limits.reserve_kernel_bytes, Some(Amount::Exact(2 << 20)));
         let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
         assert!(at("devd") < at("ramfsd") && at("accountd") < at("ramfsd"));

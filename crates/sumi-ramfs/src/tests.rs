@@ -29,12 +29,12 @@ fn root() -> Who {
     Who::new(0, 0, &[0])
 }
 
-/// Small limits, so the tests reach them quickly.
+/// Small limits, so the tests reach them quickly: about 8 pages and 8 nodes a user, at most
+/// 16 nodes; three users' worth in all.
 const SMALL: Limits = Limits {
-    user_pages: 8,
+    user_bytes: 8 * PAGE_COST + 8 * NODE_COST,
     user_inodes: 16,
-    total_pages: 20,
-    total_inodes: 40,
+    total_bytes: 3 * (8 * PAGE_COST + 8 * NODE_COST),
 };
 
 /// `/tmp` (root's, 1777) and `/home` (root's, 0755) with `/home/test` (test's, 0700) and
@@ -76,10 +76,11 @@ fn limits_of_the_cap() {
     // ramfsd's cap (sumi-config pins it to the configs): a quarter per user (spec §23).
     assert_eq!(CAP_FRAMES, 65_536);
     let l = Limits::of_cap(CAP_FRAMES);
-    assert_eq!(l.user_pages, 16_384, "64 MiB per user");
+    assert_eq!(l.user_bytes, 64 << 20, "64 MiB per user");
     assert_eq!(l.user_inodes, 65_536);
-    assert_eq!(l.total_pages, 49_152, "three quarters of the cap in all");
-    assert_eq!(l.total_inodes, 131_072);
+    assert_eq!(l.total_bytes, 192 << 20, "three quarters of the cap in all");
+    // Out of reach of one user and `nobody` (ruling T3-I1).
+    assert!(l.total_bytes >= 3 * l.user_bytes);
     assert_eq!(PAGE, 4096);
     assert_eq!(NOBODY, 65_534);
 }
@@ -197,6 +198,11 @@ fn sticky_tmp_only_owner_removes() {
     fs.unlink(tmp, "open/x", &guest(), NOW).unwrap();
 }
 
+/// The pages `uid` still has room for under `limits`.
+fn pages_left(fs: &Fs, limits: &Limits, uid: u32) -> u64 {
+    (limits.user_bytes - fs.usage(uid).bytes) / PAGE_COST
+}
+
 #[test]
 fn per_user_limit_no_space() {
     let World { mut fs, tmp, .. } = world(SMALL);
@@ -205,62 +211,75 @@ fn per_user_limit_no_space() {
         .unwrap()
         .ino;
     let page = vec![7u8; PAGE];
-    for i in 0..SMALL.user_pages {
+    let room = pages_left(&fs, &SMALL, 1001);
+    assert!(room >= 6, "{room}");
+    for i in 0..room {
         fs.write(a, i * PAGE as u64, &page, NOW).unwrap();
     }
-    assert_eq!(fs.usage(1001).pages, SMALL.user_pages);
+    assert_eq!(fs.usage(1001).pages, room);
     // A at its quarter: NO_SPACE, nothing written (the size stays).
-    assert_eq!(
-        fs.write(a, SMALL.user_pages * PAGE as u64, b"x", NOW),
-        Err(NO_SPACE)
-    );
-    assert_eq!(fs.stat(a).unwrap().size, SMALL.user_pages * PAGE as u64);
+    assert_eq!(fs.write(a, room * PAGE as u64, b"x", NOW), Err(NO_SPACE));
+    assert_eq!(fs.stat(a).unwrap().size, room * PAGE as u64);
+    assert!(fs.usage(1001).bytes <= SMALL.user_bytes);
     // A write into pages it holds still goes.
     assert_eq!(fs.write(a, 0, b"ok", NOW), Ok(2));
-    // A second file of its: NO_SPACE as soon as it needs a page.
-    let a2 = put(&mut fs, tmp, "a2", &guest(), b"").unwrap();
-    assert_eq!(fs.write(a2, 0, b"y", NOW), Err(NO_SPACE));
+    // A second file of its: NO_SPACE as soon as it needs room (for its node, or its page).
+    match put(&mut fs, tmp, "a2", &guest(), b"") {
+        Ok(a2) => assert_eq!(fs.write(a2, 0, b"y", NOW), Err(NO_SPACE)),
+        Err(e) => assert_eq!(e, NO_SPACE),
+    }
     // B still writes.
     let b = put(&mut fs, tmp, "b", &test(), &page).unwrap();
     assert_eq!(read_all(&fs, b), page);
     // A write that would cross the limit writes nothing at all.
     let two = vec![1u8; 2 * PAGE];
     let b2 = put(&mut fs, tmp, "b2", &test(), b"").unwrap();
-    for i in 0..(SMALL.user_pages - 2) {
+    let mut i = 0;
+    while pages_left(&fs, &SMALL, 1000) > 1 {
         fs.write(b2, i * PAGE as u64, &page, NOW).unwrap();
+        i += 1;
     }
-    assert_eq!(fs.usage(1000).pages, SMALL.user_pages - 1);
+    let before = fs.usage(1000);
     assert_eq!(fs.write(b2, 100 * PAGE as u64, &two, NOW), Err(NO_SPACE));
-    assert_eq!(fs.usage(1000).pages, SMALL.user_pages - 1);
+    assert_eq!(fs.usage(1000), before);
     // Space comes back when A cuts its file.
     fs.set_size(a, PAGE as u64, NOW).unwrap();
     assert_eq!(fs.usage(1001).pages, 1);
-    assert_eq!(fs.write(a2, 0, b"y", NOW), Ok(1));
+    let a3 = put(&mut fs, tmp, "a3", &guest(), b"").unwrap();
+    assert_eq!(fs.write(a3, 0, b"y", NOW), Ok(1));
 }
 
+/// The service's own limit: reached here only because these limits make it smaller than one
+/// user's (`Limits::of_cap` puts it out of reach of one user and `nobody`:
+/// `one_user_cannot_starve_another`).
 #[test]
 fn whole_service_limit() {
-    let limits = Limits {
-        user_pages: 100,
+    let big = Limits {
+        user_bytes: 1 << 30,
         user_inodes: 100,
-        total_pages: 10,
-        total_inodes: 7,
+        total_bytes: 1 << 30,
+    };
+    let base = world(big).fs.total().bytes;
+    let limits = Limits {
+        total_bytes: base + node_cost("a") + 3 * PAGE_COST,
+        ..big
     };
     let World { mut fs, tmp, .. } = world(limits);
     let page = vec![1u8; PAGE];
     let a = put(&mut fs, tmp, "a", &guest(), b"").unwrap();
-    for i in 0..10 {
+    for i in 0..3 {
         fs.write(a, i * PAGE as u64, &page, NOW).unwrap();
     }
-    let b = put(&mut fs, tmp, "b", &test(), b"").unwrap();
-    assert_eq!(fs.write(b, 0, b"x", NOW), Err(NO_SPACE));
-    // 2 roots, 2 homes, a, b: one more inode, then none.
-    put(&mut fs, tmp, "c", &test(), b"").unwrap();
+    assert_eq!(fs.total().bytes, limits.total_bytes);
+    assert_eq!(fs.write(a, 3 * PAGE as u64, b"x", NOW), Err(NO_SPACE));
     assert_eq!(
-        fs.open(tmp, "d", WRITE | CREATE, &test(), NOW),
+        fs.open(tmp, "b", WRITE | CREATE, &test(), NOW),
         Err(NO_SPACE)
     );
     assert_eq!(fs.mkdir(tmp, "e", 0o755, &test(), NOW), Err(NO_SPACE));
+    // Room comes back as pages go.
+    fs.set_size(a, 0, NOW).unwrap();
+    put(&mut fs, tmp, "b", &test(), b"x").unwrap();
 }
 
 #[test]
@@ -277,6 +296,8 @@ fn inode_limit() {
         }
     }
     assert_eq!(fs.usage(1001).inodes, SMALL.user_inodes);
+    // The inode limit, not the bytes, stops it.
+    assert!(fs.usage(1001).bytes + node_cost("more") <= SMALL.user_bytes);
     assert_eq!(
         fs.open(tmp, "more", WRITE | CREATE, &guest(), NOW),
         Err(NO_SPACE)
@@ -291,20 +312,55 @@ fn inode_limit() {
     put(&mut fs, tmp, "more", &guest(), b"").unwrap();
 }
 
+/// Ruling T3-I2: a node's name counts for its owner, and a rename to a longer name needs room.
+#[test]
+fn names_count_for_their_owner() {
+    let World { mut fs, tmp, .. } = world(SMALL);
+    let before = fs.usage(1000).bytes;
+    put(&mut fs, tmp, "ab", &test(), b"").unwrap();
+    assert_eq!(fs.usage(1000).bytes, before + NODE_COST + 2);
+    fs.rename(tmp, "ab", "abcdef", &test(), NOW).unwrap();
+    assert_eq!(fs.usage(1000).bytes, before + NODE_COST + 6);
+    fs.rename(tmp, "abcdef", "a", &test(), NOW).unwrap();
+    assert_eq!(fs.usage(1000).bytes, before + NODE_COST + 1);
+    // Renamed by someone else (the sticky bit lets /tmp's owner): still its owner's bytes.
+    fs.rename(tmp, "a", "abc", &root(), NOW).unwrap();
+    assert_eq!(fs.usage(1000).bytes, before + NODE_COST + 3);
+    fs.unlink(tmp, "abc", &test(), NOW).unwrap();
+    assert_eq!(fs.usage(1000).bytes, before);
+    // 10 bytes from its limit, a rename 11 bytes longer is NO_SPACE and nothing changes.
+    let home_only = world(SMALL).fs.usage(1000).bytes;
+    let tight = Limits {
+        user_bytes: home_only + node_cost("abc") + 10,
+        ..SMALL
+    };
+    let World { mut fs, tmp, .. } = world(tight);
+    put(&mut fs, tmp, "abc", &test(), b"").unwrap();
+    let full = fs.usage(1000);
+    assert_eq!(full.bytes, tight.user_bytes - 10);
+    assert_eq!(
+        fs.rename(tmp, "abc", "abcdefghijklmn", &test(), NOW),
+        Err(NO_SPACE)
+    );
+    assert_eq!(fs.usage(1000), full);
+    assert!(fs.lookup(tmp, "abc", &test()).is_ok());
+    fs.rename(tmp, "abc", "abcdefghijklm", &test(), NOW)
+        .unwrap();
+    assert_eq!(fs.usage(1000).bytes, tight.user_bytes);
+}
+
 #[test]
 fn root_has_its_own_quarter() {
     let World { mut fs, tmp, .. } = world(SMALL);
     let page = vec![3u8; PAGE];
     let r = put(&mut fs, tmp, "r", &root(), b"").unwrap();
-    for i in 0..SMALL.user_pages {
+    let room = pages_left(&fs, &SMALL, 0);
+    for i in 0..room {
         fs.write(r, i * PAGE as u64, &page, NOW).unwrap();
     }
     // Root is no exception (N10): at its quarter, NO_SPACE.
-    assert_eq!(
-        fs.write(r, SMALL.user_pages * PAGE as u64, &page, NOW),
-        Err(NO_SPACE)
-    );
-    assert_eq!(fs.usage(0).pages, SMALL.user_pages);
+    assert_eq!(fs.write(r, room * PAGE as u64, &page, NOW), Err(NO_SPACE));
+    assert_eq!(fs.usage(0).pages, room);
     // The others still write.
     put(&mut fs, tmp, "t", &test(), &page).unwrap();
     put(&mut fs, tmp, "g", &guest(), &page).unwrap();
@@ -321,13 +377,8 @@ fn rename_over_existing_file() {
     let b = fs.lookup(home, "test/b", &test()).unwrap();
     assert_eq!(read_all(&fs, b), b"new");
     // The file it replaced is gone, and its pages and inode given back.
-    assert_eq!(
-        fs.usage(1000),
-        Usage {
-            pages: 1,
-            inodes: 2
-        }
-    );
+    let u = fs.usage(1000);
+    assert_eq!((u.pages, u.inodes), (1, 2));
     // Into a subdirectory, and onto itself.
     fs.mkdir(home, "test/d", 0o755, &test(), NOW).unwrap();
     fs.rename(home, "test/b", "test/d/b", &test(), NOW).unwrap();
@@ -574,12 +625,12 @@ fn random_operations_keep_the_accounting() {
     };
     let users = [test(), guest(), root()];
     let names = ["a", "b", "c", "d/e", "d", "a/x", "d/f", ""];
-    let World { mut fs, tmp, home } = world(Limits {
-        user_pages: 12,
+    let limits = Limits {
+        user_bytes: 12 * PAGE_COST + 6 * NODE_COST,
         user_inodes: 10,
-        total_pages: 30,
-        total_inodes: 25,
-    });
+        total_bytes: 30 * PAGE_COST + 12 * NODE_COST,
+    };
+    let World { mut fs, tmp, home } = world(limits);
     let mut open: Vec<Ino> = Vec::new();
     for _ in 0..20_000 {
         let who = &users[(next() % 3) as usize];
@@ -626,7 +677,7 @@ fn random_operations_keep_the_accounting() {
                 }
             }
         }
-        let (by_owner, pages, inodes) = fs.recount();
+        let (by_owner, total) = fs.recount();
         for (uid, usage) in &by_owner {
             assert_eq!(fs.usage(*uid), *usage, "uid {uid}");
         }
@@ -635,11 +686,261 @@ fn random_operations_keep_the_accounting() {
                 fs.usage(uid),
                 by_owner.get(&uid).copied().unwrap_or_default()
             );
-            assert!(fs.usage(uid).pages <= 12 && fs.usage(uid).inodes <= 10);
+            let u = fs.usage(uid);
+            assert!(u.bytes <= limits.user_bytes && u.inodes <= limits.user_inodes);
         }
-        assert_eq!(fs.total(), Usage { pages, inodes });
-        assert!(pages <= 30 && inodes <= 25);
+        assert_eq!(fs.total(), total);
+        assert!(total.bytes <= limits.total_bytes);
     }
     let _: BTreeMap<u32, Usage> = fs.recount().0;
     let _ = String::new();
+}
+
+/// Ruling T3-I1 (Review Focus 5): one user at its own limits, as itself and as `nobody` (an
+/// open with no trusted stamp), cannot make another user's create, mkdir or write fail: the
+/// service's totals are out of reach of one uid, and of one uid and `nobody`.
+#[test]
+fn one_user_cannot_starve_another() {
+    let World { mut fs, tmp, .. } = world(Limits::of_cap(CAP_FRAMES));
+    for who in [guest(), Who::nobody()] {
+        let mut i = 0u64;
+        loop {
+            let name = std::format!("{}-{i}", who.uid);
+            match fs.open(tmp, &name, WRITE | CREATE, &who, NOW) {
+                Ok(_) => i += 1,
+                Err(e) => {
+                    assert_eq!(e, NO_SPACE, "uid {} after {i}", who.uid);
+                    break;
+                }
+            }
+        }
+        assert!(i > 1000, "uid {} made only {i}", who.uid);
+    }
+    // `test` is under its own limits: it still makes a file, a directory and a page.
+    let t = put(&mut fs, tmp, "mine", &test(), &[5u8; PAGE]).unwrap();
+    assert_eq!(read_all(&fs, t), [5u8; PAGE]);
+    fs.mkdir(tmp, "mine.d", 0o755, &test(), NOW).unwrap();
+    // `guest` is still refused: the limit is its own.
+    assert_eq!(
+        fs.open(tmp, "more", WRITE | CREATE, &guest(), NOW),
+        Err(NO_SPACE)
+    );
+}
+
+/// Ruling T3-I1: an open on a node connection acts as the trusted stamp `nsd` forwarded (as
+/// `nobody` without one); an open on any other directory connection acts as the identity that
+/// connection was opened with, whatever stamp comes with it.
+#[test]
+fn opens_act_as_the_held_identity() {
+    let mut groups = [0; sumi_abi::MAX_GROUPS];
+    groups[..2].copy_from_slice(&[1000, 10]);
+    let stamp = sumi_abi::Stamp {
+        uid: 1000,
+        gid: 1000,
+        ngroups: 2,
+        groups,
+        ..Default::default()
+    };
+    let node = Who::nobody();
+    assert_eq!(Who::for_open(&node, true, Some(&stamp)), test());
+    assert_eq!(Who::for_open(&node, true, None), Who::nobody());
+    let held = guest();
+    assert_eq!(Who::for_open(&held, false, None), guest());
+    assert_eq!(Who::for_open(&held, false, Some(&stamp)), guest());
+    let unstamped = Who::nobody();
+    assert_eq!(Who::for_open(&unstamped, false, None), Who::nobody());
+}
+
+/// Ruling T3-I2: what the service counts (`Usage::bytes`) bounds what its tree holds on the
+/// heap, measured as `dlmalloc` sizes its chunks, in the worst shapes: every file alone in its
+/// own directory with a longest name and one page, names in rising and falling order, and
+/// half of them removed again.
+#[test]
+fn charged_bytes_bound_the_heap() {
+    let limits = Limits::of_cap(CAP_FRAMES);
+    counting::start();
+    let World { mut fs, tmp, .. } = world(limits);
+    let base = counting::live();
+    let base_charged = fs.total().bytes;
+    let long = |c: char, i: usize| -> String {
+        let mut s = std::format!("{i:06}");
+        while s.len() < sumi_proto::NAME_MAX {
+            s.push(c);
+        }
+        s
+    };
+    let check = |fs: &Fs, what: &str| {
+        let held = counting::live() - base;
+        let charged = fs.total().bytes - base_charged;
+        assert!(
+            held <= charged as i64,
+            "{what}: the tree holds {held} bytes, {charged} were charged"
+        );
+    };
+    // Directories holding one file each, a page in each file.
+    for i in 0..600 {
+        let d = long('d', i);
+        fs.mkdir(tmp, &d, 0o755, &test(), NOW).unwrap();
+        let f = std::format!("{d}/{}", long('f', i));
+        let o = fs.open(tmp, &f, WRITE | CREATE, &test(), NOW).unwrap();
+        fs.write(o.ino, 0, b"x", NOW).unwrap();
+    }
+    check(&fs, "one file a directory");
+    // Many names in one directory, falling order, empty files.
+    fs.mkdir(tmp, "many", 0o755, &guest(), NOW).unwrap();
+    for i in (0..2000).rev() {
+        let f = std::format!("many/{}", long('m', i));
+        fs.open(tmp, &f, WRITE | CREATE, &guest(), NOW).unwrap();
+    }
+    check(&fs, "falling names");
+    // Every other removed: the maps keep their nodes half full.
+    for i in (0..2000).step_by(2) {
+        fs.unlink(tmp, &std::format!("many/{}", long('m', i)), &guest(), NOW)
+            .unwrap();
+    }
+    check(&fs, "half removed");
+    // Files with scattered pages.
+    for i in 0..50 {
+        let o = fs
+            .open(tmp, &std::format!("p{i}"), WRITE | CREATE, &root(), NOW)
+            .unwrap();
+        for k in 0..20u64 {
+            fs.write(o.ino, k * 7 * PAGE as u64, b"y", NOW).unwrap();
+        }
+    }
+    check(&fs, "scattered pages");
+    counting::stop();
+}
+
+/// A global allocator that counts, for the thread that asked ([`counting::start`]), the bytes
+/// live on the heap as `dlmalloc` (`std`'s allocator on Sumi) sizes chunks: the request plus
+/// its 8-byte header, rounded up to 16, at least 32.
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static ON: Cell<bool> = const { Cell::new(false) };
+        static LIVE: Cell<i64> = const { Cell::new(0) };
+    }
+
+    fn chunk(size: usize) -> i64 {
+        (size.saturating_add(8).next_multiple_of(16)).max(32) as i64
+    }
+
+    fn add(n: i64) {
+        let _ = ON.try_with(|on| {
+            if on.get() {
+                let _ = LIVE.try_with(|l| l.set(l.get() + n));
+            }
+        });
+    }
+
+    pub fn start() {
+        LIVE.with(|l| l.set(0));
+        ON.with(|o| o.set(true));
+    }
+
+    pub fn stop() {
+        ON.with(|o| o.set(false));
+    }
+
+    pub fn live() -> i64 {
+        LIVE.with(Cell::get)
+    }
+
+    struct Counting;
+
+    // SAFETY: every call goes to `System` unchanged; only the counts are kept beside.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            add(chunk(layout.size()));
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            add(-chunk(layout.size()));
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            add(chunk(layout.size()));
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
+            add(chunk(new) - chunk(layout.size()));
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.realloc(ptr, layout, new) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+}
+
+/// `dlmalloc`'s chunk for a request of `n` bytes (64-bit): the request and an 8-byte header,
+/// rounded up to 16, at least 32.
+fn dl_chunk(n: usize) -> u64 {
+    (n + 8).next_multiple_of(16).max(32) as u64
+}
+
+/// What a `BTreeMap<K, V>`'s leaf and inner node take on the heap (11 entries; an inner node
+/// adds 12 edges), as `dlmalloc` sizes them.
+fn map_nodes<K, V>() -> (u64, u64) {
+    // A leaf: its parent pointer, its index in it and its length, then the keys and values.
+    let leaf = (8 + 2 + 2 + 11 * (size_of::<K>() + size_of::<V>())).next_multiple_of(8);
+    (dl_chunk(leaf), dl_chunk(leaf + 12 * 8))
+}
+
+/// Ruling T3-I2: [`NODE_COST`] and [`PAGE_COST`] cover what a node and a page cost on the
+/// heap in the worst shape, worked out from the maps' layout: a map's nodes but its root hold
+/// at least 5 of 11 entries (a leaf's share at most a fifth, the inner nodes above at most a
+/// fifth of a fifth with the levels above them), and a node alone in its directory pays a whole
+/// leaf of the entries. `charged_bytes_bound_the_heap` measures the same in practice.
+#[test]
+fn costs_cover_the_maps() {
+    let (nodes_leaf, nodes_inner) = map_nodes::<Ino, Inode>();
+    let (entries_leaf, entries_inner) = map_nodes::<String, Ino>();
+    let (pages_leaf, pages_inner) = map_nodes::<u64, std::boxed::Box<[u8]>>();
+    let share = |leaf: u64, inner: u64| leaf.div_ceil(5) + inner.div_ceil(20);
+    let name_header = 31; // `dl_chunk(n) - n` at most, for a name of 1 to 255 bytes.
+    let node = share(nodes_leaf, nodes_inner)
+        + entries_leaf
+        + share(entries_leaf, entries_inner)
+        + name_header
+        + pages_leaf.max(entries_leaf);
+    assert!(node <= NODE_COST, "a node takes up to {node} bytes");
+    let page = dl_chunk(PAGE) + share(pages_leaf, pages_inner);
+    assert!(page <= PAGE_COST, "a page takes up to {page} bytes");
+    for n in 1..=sumi_proto::NAME_MAX {
+        assert!(dl_chunk(n) - n as u64 <= name_header);
+    }
+}
+
+/// Ruling T3-I2, in the style of `consoled`'s `fits.rs`: `ramfsd`'s cap holds everything its
+/// users may be charged (three quarters of it), what it holds before any of them
+/// ([`START_BYTES`]), one [`HEAP_PROBE`], and a quarter of the charged bytes again for the
+/// heap's slack (`dlmalloc` keeps freed chunks for reuse; a heap that grows past the cap all the
+/// same answers `NO_SPACE`, never aborts: [`heap_room`]). Its reserve holds what it does not ask
+/// for fallibly: [`START_BYTES`] and one probe (file pages and the probe ask fallibly, so a pool
+/// drawn down elsewhere gives `NO_SPACE` too).
+#[test]
+fn the_cap_holds_the_worst_case() {
+    let l = Limits::of_cap(CAP_FRAMES);
+    let cap = CAP_FRAMES * PAGE as u64;
+    let slack = l.total_bytes / 4;
+    let need = l.total_bytes + START_BYTES + HEAP_PROBE as u64 + slack;
+    assert!(need <= cap, "{need} bytes needed, a cap of {cap}");
+    let reserve = RESERVE_FRAMES * PAGE as u64;
+    assert!(
+        START_BYTES + HEAP_PROBE as u64 <= reserve,
+        "a reserve of {reserve} bytes"
+    );
+    // Each user's quarter holds its files at the spec's sizes: 64 MiB less what a page costs
+    // beyond its 4 KiB, and its nodes (65 536 of them only with short names and no pages).
+    assert!(l.user_bytes / PAGE_COST * PAGE as u64 >= 62 << 20);
 }
