@@ -1,13 +1,15 @@
 //! The per-user limit of `ramfsd` (plan 7d Task 3, Review Focus 5 `ramfs_user_limit`,
-//! invariant F2). The login boot's `verifytest` starts it as `guest`; its output goes to the
-//! log (it has no `fd:1`), as `filler  …`.
+//! invariant F2). The login boot runs it from `guest`'s session (`sessiontest`, plan 7d Task 4),
+//! which answers each line it prints as `filler  …` (`checker` logs them).
 //!
 //! It writes `/tmp/fill` in 32 KiB pieces until a write is refused; the refusal must be
 //! `StorageFull` (`NO_SPACE`), after at least 60 MiB: it prints `stopped at N MiB` (the login
 //! boot checks N ≤ 64, a quarter of `ramfsd`'s 256 MiB). A second file, `/tmp/fill2`, is made (a node costs no
-//! page) but its first write is `StorageFull` too; it is removed. `/tmp/fill` stays, so
-//! `stdfs after` writes while `guest`'s quarter is used up. Any other outcome prints
-//! `FAILED: …` and exits 1.
+//! page) but its first write is `StorageFull` too; it is removed. Then `/tmp/fill` gives back
+//! its last [`LEAVE`] bytes, so that its caller can still write what it prints (plan 7d Task
+//! 4: the login boot runs it from `guest`'s session, whose shell appends every answer to a file
+//! of `guest`'s); the rest stays, so `stdfs after` writes while `guest`'s quarter is all but
+//! used up. Any other outcome prints `FAILED: …` and exits 1.
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
@@ -18,6 +20,8 @@ const PIECE: usize = 32 << 10;
 const MOST: u64 = 300 << 20;
 /// Less than a quarter (`guest`'s home holds a page or two): a limit this early is a failure.
 const LEAST: u64 = 60 << 20;
+/// What `/tmp/fill` gives back once full: room for its caller's output.
+const LEAVE: u64 = 64 << 10;
 
 fn fill() -> Result<u64, String> {
     let mut f = File::create("/tmp/fill").map_err(|e| format!("create /tmp/fill: {e}"))?;
@@ -44,6 +48,8 @@ fn fill() -> Result<u64, String> {
     }
     drop(second);
     fs::remove_file("/tmp/fill2").map_err(|e| format!("remove /tmp/fill2: {e}"))?;
+    f.set_len(written - LEAVE)
+        .map_err(|e| format!("set_len of /tmp/fill: {e}"))?;
     Ok(written)
 }
 

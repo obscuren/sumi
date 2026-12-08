@@ -1,9 +1,17 @@
 //! The handover (spec §12.2): a console hands a new session connection to `/admin/login`
 //! (`AttachConsole` with its screen's ticket), waits for the answer, and tries again every 2 s
 //! while nobody is there. The session itself is served in `session.rs`.
+//!
+//! After its screen is attached again with a new ticket (`dispd` restarted), a console with a
+//! session (or a handover in flight) sends `Reticket { console, old, new }` on a fresh
+//! `/admin/login` connection (ruling K20), so the login service sets the screen's mark and user
+//! again under the new ticket. Like the handover, it never waits for the answer: the open may
+//! take [`OPEN_NS`] at most (a hung login service cannot freeze the console, carried item
+//! 2.4), and the answer comes as a packet.
 
 use sumi_proto::header::{Header, set_txid};
-use sumi_proto::term::{self, AttachConsole};
+use sumi_proto::screen::Ticket;
+use sumi_proto::term::{self, AttachConsole, Reticket};
 use sumi_proto::{BAD_MESSAGE, OK, from_error};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
@@ -12,7 +20,8 @@ use sumi_rt::{
 };
 
 use crate::program::{
-    Console, KEY_LOGIN, KEY_LOGIN_REPLY, KEY_SESSION, OPEN_NS, SECOND, close, status_of,
+    Console, KEY_LOGIN, KEY_LOGIN_REPLY, KEY_RETICKET, KEY_SESSION, OPEN_NS, SECOND, close,
+    status_of,
 };
 
 /// Where a console hands its session over.
@@ -21,6 +30,8 @@ const LOGIN: &str = "/admin/login";
 const LOGIN_RETRY_NS: u64 = 2 * SECOND;
 /// The `txid` of the handover (the one request on that connection).
 const HANDOVER_TXID: u32 = 1;
+/// The `txid` of a `Reticket` (the one request on its connection).
+const RETICKET_TXID: u32 = 1;
 
 impl Console {
     /// Arms the login timer: the next try, or the end of the wait for an answer. Each call
@@ -160,5 +171,100 @@ impl Console {
         self.session.conn = Some(ours);
         self.session.waiting_said = false;
         self.say(format_args!("session handed to {LOGIN}"));
+    }
+
+    /// The screen was attached again: its ticket was `old` and is `self.ticket` now. If the
+    /// login service holds this console's session (or is being handed one), it is told
+    /// (`Reticket`); an earlier `Reticket` still waiting is given up.
+    pub fn reticket(&mut self, old: Ticket) {
+        if let Some(conn) = self.session.reticket.take() {
+            close(&[conn]);
+        }
+        if self.session.conn.is_none() && self.session.pending.is_none() {
+            return;
+        }
+        let conn = match ns::open(self.view, LOGIN, 0, deadline_after(OPEN_NS)) {
+            Ok((conn, _)) => conn,
+            Err(s) => {
+                return self.say(format_args!(
+                    "cannot tell {LOGIN} the new ticket: {}",
+                    StatusName(s)
+                ));
+            }
+        };
+        let mut request = [0u8; 64];
+        let sent = Reticket {
+            console: self.n,
+            old,
+            new: self.ticket,
+        }
+        .encode(&mut request)
+        .map_err(|_| Error::Invalid)
+        .and_then(|len| {
+            set_txid(&mut request, RETICKET_TXID).map_err(|_| Error::Invalid)?;
+            channel_write(conn, &request[..len], &[])
+        })
+        .and_then(|()| {
+            wait_async(
+                conn,
+                SIG_READABLE | SIG_PEER_CLOSED,
+                self.port,
+                KEY_RETICKET,
+            )
+        });
+        match sent {
+            Ok(()) => self.session.reticket = Some(conn),
+            Err(e) => {
+                close(&[conn]);
+                self.say(format_args!("cannot tell {LOGIN} the new ticket: {e:?}"));
+            }
+        }
+    }
+
+    /// The answer to a `Reticket`: logged if it is not `OK`.
+    pub fn reticket_reply(&mut self) {
+        let Some(conn) = self.session.reticket.take() else {
+            return;
+        };
+        let mut buf = [0u8; 64];
+        let mut handles = [Handle(0); 4];
+        let mut info = MsgInfo::default();
+        let status = match channel_read(conn, &mut buf, &mut handles, &mut info) {
+            Ok(()) => {
+                close(&handles[..(info.handles as usize).min(handles.len())]);
+                let msg = &buf[..(info.bytes as usize).min(buf.len())];
+                match Header::decode(msg) {
+                    Ok(h) if h.txid == RETICKET_TXID && h.ordinal == term::RETICKET => {
+                        status_of(msg)
+                    }
+                    _ => BAD_MESSAGE,
+                }
+            }
+            Err(Error::ShouldWait) => {
+                if wait_async(
+                    conn,
+                    SIG_READABLE | SIG_PEER_CLOSED,
+                    self.port,
+                    KEY_RETICKET,
+                )
+                .is_ok()
+                {
+                    self.session.reticket = Some(conn);
+                } else {
+                    close(&[conn]);
+                }
+                return;
+            }
+            Err(e) => from_error(e),
+        };
+        close(&[conn]);
+        if status == OK {
+            self.say(format_args!("new ticket handed to {LOGIN}"));
+        } else {
+            self.say(format_args!(
+                "{LOGIN} refused the new ticket: {}",
+                StatusName(status)
+            ));
+        }
     }
 }

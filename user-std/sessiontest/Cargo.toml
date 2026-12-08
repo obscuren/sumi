@@ -1,0 +1,22 @@
+[package]
+name = "sessiontest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The test users' shell in the login boot (plan 7d Task 4, until the real shell of plan 7e):
+# `logind` starts it in each session. It reads commands, answers on the terminal and appends
+# each answer to /tmp/sessiontest.<user>.out, which the login boot's `checker` logs (nothing in
+# a session has a log handle: invariant A4).
+
+[[bin]]
+name = "sessiontest"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

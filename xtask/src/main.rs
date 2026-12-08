@@ -1145,15 +1145,29 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
     )
 }
 
-/// The login boot's script (plan 7d Task 2's part; ruling K8): `accountd` loads the test
-/// fixture's accounts (`user/testconf/accounts`: root, `test` and `guest`), and `verifytest`,
-/// the stand-in for `logind`, checks `test`'s password right (uid 1000) and wrong
-/// (`AccessDenied`), finds the hash file nowhere under `/boot` (invariant A1), and its copy
-/// started as `guest` is refused `CHANGE_OWN` with a wrong old password (ruling K13). Each of
-/// the three checks logs `accountd  verify took N ms`: N over 2000 fails the boot, over 800 is
-/// a warning (ruling T2-I2). Then (plan 7d Task 3) `ramfsd` has made the three homes, `stdfs` as `test` writes
-/// files, `filler` as `guest` fills its quarter of `ramfsd` (Review Focus 5
-/// `ramfs_user_limit`), and `stdfs after` still writes as `test`.
+/// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
+/// (`user/testconf/accounts`: root, `test` and `guest`), `ramfsd` makes their homes, and
+/// `verifytest` checks `test`'s password right (uid 1000) and wrong (`AccessDenied`) on the
+/// verify connection and finds the hash file nowhere under `/boot` (invariant A1).
+///
+/// Then the login service (plan 7d Task 4): each console hands its session to `logind`, whose
+/// dialogue marks its screen `login` (invariant D8) before the prompt. On console 2 a wrong
+/// password prints `login incorrect` no sooner than 2 s after Return; the right one starts
+/// `test`'s session (`test logged in on 2 (session 1)`), whose screen is marked `none` and
+/// shows the user. In it, `sessiontest` (the fixture's shell; what it answers reaches the log
+/// through `checker`) shows the start-up environment, finds no log handle (invariant A4) and
+/// no right to start an app (A5), and runs `stdfs` (plan 7d Task 3); a fake prompt from the
+/// session gets no mark (Review Focus 3: `screen 2 mark login` fails the boot from the user's
+/// line until the shell crashes). Ctrl+Alt+F11 crashes `dispd` (`test_crash_key`): the consoles
+/// attach again with new tickets and hand them to `logind`, which sets the mark and the user
+/// again (ruling K20). On console 3 `guest` logs in, fills its quarter of `ramfsd` (`filler`,
+/// Review Focus 5 `ramfs_user_limit`) and is refused `CHANGE_OWN` with a wrong old password
+/// (ruling K13); `stdfs after` then writes as `test`. Nothing in a session wrote to the system
+/// log (`no session records`). Last, `test`'s shell crashes: its session ends and console 2's
+/// login prompt comes back, marked (Review Focus 2).
+///
+/// Each password check of a login logs `accountd  verify took N ms`: N over 2000 fails the
+/// boot, over 800 is a warning (ruling T2-I2).
 const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1168,30 +1182,75 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "ramfsd",
         text: "3 homes; 64 MiB and 65536 files per user",
     },
-    qemu::Step::ExpectAtMost {
-        tag: "accountd",
-        text: "verify took",
-        max: LOGIN_CHECK_MS_MAX,
-        warn: Some(LOGIN_CHECK_MS_WARN),
-    },
-    qemu::Step::Expect {
+    // Plan 7d Task 2: the verify connection, and the hash file hidden.
+    qemu::Step::Seen {
         tag: "verifytest",
         text: "verify ok uid 1000",
     },
-    qemu::Step::ExpectAtMost {
-        tag: "accountd",
-        text: "verify took",
-        max: LOGIN_CHECK_MS_MAX,
-        warn: Some(LOGIN_CHECK_MS_WARN),
-    },
-    qemu::Step::Expect {
+    qemu::Step::Seen {
         tag: "verifytest",
         text: "verify denied",
     },
-    qemu::Step::Expect {
+    qemu::Step::Seen {
         tag: "verifytest",
         text: "hashes hidden",
     },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "claimed the screen 1920x1200",
+    },
+    // Keys typed before `dispd` reads the keyboard would be lost.
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "keyboard open",
+    },
+    // Ruling K21: each console attached, under its service name.
+    qemu::Step::Seen {
+        tag: "console1",
+        text: "attached 1",
+    },
+    qemu::Step::Seen {
+        tag: "console2",
+        text: "attached 2",
+    },
+    qemu::Step::Seen {
+        tag: "console3",
+        text: "attached 3",
+    },
+    qemu::Step::Seen {
+        tag: "console4",
+        text: "attached 4",
+    },
+    qemu::Step::Seen {
+        tag: "console5",
+        text: "attached 5",
+    },
+    // The dialogue on console 2 holds its input (D8: the mark before the prompt); it may come
+    // before the keyboard opens, and must come before the typing (ruling K21).
+    qemu::Step::Await {
+        tag: "dispd",
+        text: "screen 2 mark login",
+    },
+    qemu::Step::Await {
+        tag: "dispd",
+        text: "screen 3 mark login",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    // A wrong password: `login incorrect` no sooner than 2 s after its Return (decided; spec
+    // §21 "wrong password delay").
+    qemu::Step::Type("test\n"),
+    qemu::Step::Type("wrong\n"),
+    qemu::Step::NotWithin(2),
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "login incorrect for test on 2",
+    },
+    qemu::Step::Type("test\n"),
+    qemu::Step::Type("sumi-test-password\n"),
     qemu::Step::ExpectAtMost {
         tag: "accountd",
         text: "verify took",
@@ -1199,25 +1258,138 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         warn: Some(LOGIN_CHECK_MS_WARN),
     },
     qemu::Step::Expect {
-        tag: "verifyguest",
-        text: "change_own denied",
+        tag: "logind",
+        text: "test logged in on 2 (session 1)",
+    },
+    // The mark goes before the shell starts, the user after.
+    qemu::Step::Seen {
+        tag: "dispd",
+        text: "screen 2 mark none",
     },
     qemu::Step::Expect {
-        tag: "verifytest",
-        text: "guest checked",
+        tag: "dispd",
+        text: "screen 2 user test",
+    },
+    // The session's app, from its probe's stamp (`SESSION_OF`).
+    qemu::Step::Seen {
+        tag: "logind",
+        text: "session 1 is app ",
+    },
+    // Review Focus 3: nothing in the session marks the screen (until its shell crashes).
+    qemu::Step::Forbid {
+        tag: "dispd",
+        text: "screen 2 mark login",
+    },
+    qemu::Step::Type("env\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "HOME=/home/test",
+    },
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "PATH=/boot/bin",
+    },
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "TERM=xterm-256color",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "cwd /home/test",
+    },
+    // Invariant A4: no log handle in a session.
+    qemu::Step::Type("log\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "no log handle",
+    },
+    // Invariant A5: a session is one app; its shell cannot start another.
+    qemu::Step::Type("app\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "no app right",
     },
     // Plan 7d Task 3: `std` writes files as `test` under /home/test and /tmp, and is refused
     // `guest`'s home and /boot (invariant F1).
+    qemu::Step::Type("stdfs\n"),
     qemu::Step::Expect {
-        tag: "stdfs",
-        text: "all passed",
+        tag: "checker",
+        text: "stdfs  all passed",
     },
-    // Review Focus 5 `ramfs_user_limit` (invariant F2): `guest` fills its quarter (64 MiB of
-    // `ramfsd`'s 256) and is refused there; `test` still writes, and cannot remove `guest`'s
-    // file from /tmp (the sticky bit).
+    // Review Focus 3 `fake_prompt_has_no_mark`: a fake prompt in front, away and back.
+    qemu::Step::Type("fake\n"),
+    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 1 matches its buffer",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    qemu::Step::Type("x\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "fake ended",
+    },
+    // Ruling K20: `dispd` crashes (Ctrl+Alt+F11) and comes back; each console attaches again
+    // and hands its new ticket to `logind`, which marks console 2's screen and shows its user
+    // again (and never marks it `login`: the window above is still open).
+    qemu::Step::Monitor("sendkey ctrl-alt-f11"),
+    qemu::Step::Expect {
+        tag: "init",
+        text: "dispd crashed",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "claimed the screen",
+    },
+    // It opens the keyboard before it serves the screens again.
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "keyboard open",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "screen 2 user test",
+    },
+    qemu::Step::Seen {
+        tag: "console2",
+        text: "new ticket handed to /admin/login",
+    },
+    // Console 3's dialogue has its mark again before anyone types there.
+    qemu::Step::Await {
+        tag: "console3",
+        text: "new ticket handed to /admin/login",
+    },
+    // `guest` on console 3 (Review Focus 5 `ramfs_user_limit`, ruling K13).
+    qemu::Step::Monitor("sendkey ctrl-alt-f3"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Type("guest\n"),
+    qemu::Step::Type("sumi-test-password\n"),
     qemu::Step::ExpectAtMost {
-        tag: "filler",
-        text: "stopped at",
+        tag: "accountd",
+        text: "verify took",
+        max: LOGIN_CHECK_MS_MAX,
+        warn: Some(LOGIN_CHECK_MS_WARN),
+    },
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "guest logged in on 3 (session 2)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "screen 3 user guest",
+    },
+    // Invariant F2: `guest` fills its quarter (64 MiB of `ramfsd`'s 256) and is refused there.
+    qemu::Step::Type("filler\n"),
+    qemu::Step::ExpectAtMost {
+        tag: "checker",
+        text: "filler  stopped at",
         max: 64,
         warn: None,
     },
@@ -1226,12 +1398,53 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         text: "uid 1001 is out of room",
     },
     qemu::Step::Expect {
-        tag: "stdfs",
-        text: "wrote after filler",
+        tag: "checker",
+        text: "filler ended (exit code: 0)",
+    },
+    // Ruling K13: `CHANGE_OWN` with a wrong old password, through the rate limit.
+    qemu::Step::Type("changeown\n"),
+    qemu::Step::ExpectAtMost {
+        tag: "accountd",
+        text: "verify took",
+        max: LOGIN_CHECK_MS_MAX,
+        warn: Some(LOGIN_CHECK_MS_WARN),
     },
     qemu::Step::Expect {
-        tag: "verifytest",
-        text: "files checked",
+        tag: "checker",
+        text: "change_own denied",
+    },
+    // `test` still writes, and cannot remove `guest`'s file from /tmp (the sticky bit).
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    qemu::Step::Type("stdfs after\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  wrote after filler",
+    },
+    // Spec §21 "F12 sees a system log line and not a session's": nothing of the sessions in
+    // the log, which has `logind`'s line (`checker` checks both).
+    qemu::Step::Type("logcheck\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "no session records",
+    },
+    // Review Focus 2 `shell_crash_returns_login`: the session ends, the console hangs up and
+    // the login prompt comes back, marked.
+    qemu::Step::Allow {
+        tag: "dispd",
+        text: "screen 2 mark login",
+    },
+    qemu::Step::Type("crash\n"),
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "session 1 ended",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "screen 2 mark login",
     },
 ];
 
@@ -1244,15 +1457,32 @@ const LOGIN_CHECK_MS_MAX: u64 = 2000;
 /// which leaves room under the spec's second for the rest of a login).
 const LOGIN_CHECK_MS_WARN: u64 = 800;
 
-/// Lines that fail the login boot at once (besides [`SERVICES_FAIL_ON`]): a check that failed,
-/// and anything crashed, not started or given up on.
+/// Lines that fail the login boot at once (besides [`SERVICES_FAIL_ON`]): a check that failed
+/// (what the sessions answer comes through `checker`: `FAILED`, and `log incomplete` if its read
+/// of the log missed `logind`'s line), a picture not shown, `dispd` ending other than by the
+/// crash key, and any service crashed, not started or given up on.
 const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("verifytest", "FAILED"),
-    ("verifyguest", "FAILED"),
-    ("stdfs", "FAILED"),
-    ("filler", "FAILED"),
+    ("checker", "FAILED"),
+    ("checker", "log incomplete"),
     ("ramfsd", "no home for"),
-    ("", " crashed ("),
+    ("dispd", "does not match"),
+    ("dispd", "panicked"),
+    ("dispd", "cannot read its buffer"),
+    ("init", "dispd crashed (exited"),
+    ("init", "devd crashed"),
+    ("init", "logscreen crashed"),
+    ("init", "accountd crashed"),
+    ("init", "ramfsd crashed"),
+    ("init", "logind crashed"),
+    ("init", "logind ended"),
+    ("init", "consoles crashed"),
+    ("init", "checker crashed"),
+    ("init", "checker ended"),
+    ("init", "verifytest crashed"),
+    ("consoles", " crashed ("),
+    ("logind", "no probe"),
+    ("logind", "the probe"),
     ("", "cannot start "),
     ("", "gave up on "),
 ];
@@ -1260,18 +1490,28 @@ const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
 /// Seconds the login boot may take (ruling K8).
 const LOGIN_BOOT_TIMEOUT: u64 = 300;
 
-/// Boots the normal kernel with the login ramdisk (`image`: `user/testconf/login.conf` and the
-/// test fixture's accounts) at 1920×1200 in `place`, and checks [`LOGIN_BOOT`].
+/// Boots the normal kernel with the login ramdisk (`image`: `user/testconf/login.conf`, the
+/// test fixture's accounts and `user/testconf/console.conf`) at 1920×1200 in `place`, with a
+/// QEMU monitor, and checks [`LOGIN_BOOT`].
 fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
     let resolution = services_resolution(image::Ramdisk::Login);
     image::assemble(place.root, image, "", resolution, &place.files)?;
+    let dir = place
+        .files
+        .esp
+        .parent()
+        .expect("a boot's ESP is in its directory");
+    let monitor = place.root.join(dir).join(MONITOR_SOCKET);
+    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
+    cmd.arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()));
     qemu::run_until(
-        qemu::headless_command(place.root, &place.files, qemu::CORES),
+        cmd,
         LOGIN_BOOT,
         &fail_on(LOGIN_BOOT_FAIL_ON),
         false,
         Duration::from_secs(LOGIN_BOOT_TIMEOUT),
-        None,
+        Some(&monitor),
         &place.console,
     )
 }
@@ -2112,8 +2352,29 @@ mod tests {
         );
     }
 
-    /// Rulings K12 and T2-I2: the login boot fails each of its three password checks past
-    /// 2000 ms and warns past 800 ms.
+    /// The login boot types only what its keys can (`qemu::type_keys`), and only after
+    /// console 2's dialogue holds its input.
+    #[test]
+    fn the_login_boot_types_what_it_can() {
+        let mut marked = false;
+        for step in LOGIN_BOOT {
+            match step {
+                qemu::Step::Await {
+                    tag: "dispd",
+                    text: "screen 2 mark login",
+                } => marked = true,
+                qemu::Step::Type(text) => {
+                    assert!(marked, "{text:?} typed before the dialogue");
+                    assert!(qemu::type_keys(text).is_ok(), "{text:?}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Rulings K12 and T2-I2: the login boot fails each of its three bounded password checks
+    /// (`test`'s and `guest`'s logins, `guest`'s `CHANGE_OWN`) past 2000 ms and warns past
+    /// 800 ms.
     #[test]
     fn the_login_boot_bounds_each_check() {
         let bounds: Vec<(u64, Option<u64>)> = LOGIN_BOOT

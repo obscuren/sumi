@@ -2905,3 +2905,94 @@ fn accounts_messages() {
     bad.extend(std::iter::repeat_n(0u8, 4 * (MAX_GROUPS + 1)));
     assert_eq!(GroupsReply::decode(&bad), Err(BAD_MESSAGE));
 }
+
+/// The sessions protocol (plan 7d Task 4): `SESSION_OF` and its reply round-trip with
+/// [`check`]'s truncations and 10 000 seeded inputs; a reply names a console 1–5 and a session
+/// numbered from 1, and anything else is refused both ways.
+#[test]
+fn sessions_messages() {
+    use crate::sessions::{SESSION_OF, SessionOf, SessionReply};
+    assert_eq!(SESSION_OF, 0xD00);
+    check_message!(900, SessionOf, SessionOf { app: 0 });
+    check_message!(901, SessionOf, SessionOf { app: u64::MAX });
+    for (seed, console, session) in [(902, 1, 1), (903, 5, u32::MAX)] {
+        check_message!(
+            seed,
+            SessionReply,
+            SessionReply {
+                console,
+                ticket: ticket(),
+                uid: 1000,
+                session,
+            }
+        );
+    }
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let good = SessionReply {
+        console: 2,
+        ticket: ticket(),
+        uid: 1000,
+        session: 1,
+    };
+    for console in [0u8, 6, 12, 255] {
+        let bad = SessionReply { console, ..good };
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "console {console}");
+        let n = good.encode(&mut buf).unwrap();
+        buf[HEADER_LEN] = console;
+        assert_eq!(
+            SessionReply::decode(&buf[..n]),
+            Err(BAD_MESSAGE),
+            "console {console}"
+        );
+    }
+    let bad = SessionReply { session: 0, ..good };
+    assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "session 0");
+    // Both go out as `SESSION_OF`, `txid` 0.
+    let n = SessionOf { app: 7 }.encode(&mut buf).unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(SESSION_OF)));
+    assert_eq!(n, HEADER_LEN + 8);
+    let n = good.encode(&mut buf).unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(SESSION_OF)));
+    assert_eq!(n, HEADER_LEN + 1 + 16 + 4 + 4);
+}
+
+/// `term::Reticket` (ruling K20): a console attached again tells `/admin/login` its old and new
+/// screen tickets; consoles other than 1–5 are refused both ways.
+#[test]
+fn reticket_messages() {
+    use crate::term::{self, Reticket};
+    assert_eq!(term::RETICKET, 0x921);
+    let mut new = ticket();
+    new[0] ^= 0xFF;
+    for (seed, console) in [(904, 1), (905, 5)] {
+        check_message!(
+            seed,
+            Reticket,
+            Reticket {
+                console,
+                old: ticket(),
+                new,
+            }
+        );
+    }
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let good = Reticket {
+        console: 3,
+        old: ticket(),
+        new,
+    };
+    for console in [0u8, 6, 12, 255] {
+        let bad = Reticket { console, ..good };
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "console {console}");
+        let n = good.encode(&mut buf).unwrap();
+        buf[HEADER_LEN] = console;
+        assert_eq!(
+            Reticket::decode(&buf[..n]),
+            Err(BAD_MESSAGE),
+            "console {console}"
+        );
+    }
+    let n = good.encode(&mut buf).unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(term::RETICKET)));
+    assert_eq!(n, HEADER_LEN + 1 + 32);
+}

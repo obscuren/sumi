@@ -841,11 +841,21 @@ impl State {
     }
 
     /// Sets the user of the screen with `ticket`: `NOT_FOUND` if no attached screen has it.
+    /// With `test_log_frames` it logs `screen N user NAME` (`screen N no user` for none;
+    /// ruling K21).
     pub fn set_user(&mut self, ticket: &Ticket, name: &str) -> Status {
+        let log_frames = self.config.log_frames;
         let Some((n, screen)) = self.by_ticket(ticket) else {
             return NOT_FOUND;
         };
         screen.user = name.to_string();
+        if log_frames {
+            self.out.push(Action::Log(if name.is_empty() {
+                format!("screen {n} no user")
+            } else {
+                format!("screen {n} user {name}")
+            }));
+        }
         if n == self.front {
             self.out.push(Action::Row);
         }
@@ -1428,6 +1438,25 @@ mod tests {
         s.detach(102);
         assert_eq!(s.set_mark(&ticket(2), MARK_LOGIN), NOT_FOUND);
         assert_eq!((s.mark(2), s.user(2)), (Mark::None, ""));
+    }
+
+    /// With `test_log_frames`, a user set on a screen is logged as `screen N user NAME` (and
+    /// one cleared as `screen N no user`; ruling K21), and only then; an unknown ticket logs
+    /// nothing.
+    #[test]
+    fn user_lines_with_test_log_frames() {
+        let mut s = attached(true);
+        let _ = s.take();
+        assert_eq!(s.set_user(&ticket(2), "test"), OK);
+        assert!(s.take().contains(&Action::Log("screen 2 user test".into())));
+        assert_eq!(s.set_user(&ticket(2), ""), OK);
+        assert!(s.take().contains(&Action::Log("screen 2 no user".into())));
+        assert_eq!(s.set_user(&ticket(7), "test"), NOT_FOUND);
+        assert!(!s.take().iter().any(|a| matches!(a, Action::Log(_))));
+        let mut quiet = attached(false);
+        let _ = quiet.take();
+        assert_eq!(quiet.set_user(&ticket(2), "test"), OK);
+        assert!(!quiet.take().iter().any(|a| matches!(a, Action::Log(_))));
     }
 
     /// `Unseen` counts only from the log screen; the test log says `unseen N` for N > 0 and

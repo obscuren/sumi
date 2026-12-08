@@ -171,6 +171,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/ramfsd", In::All)),
     },
+    // The login service (plan 7d Task 4).
+    Program {
+        package: "logind",
+        bin: "logind",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/logind", In::All)),
+    },
     Program {
         package: "testprogs",
         bin: "fault_null",
@@ -604,8 +612,7 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/warner", In::Consoles)),
     },
-    // The login boot's stand-in for `logind` and `privd` on the verify connection (plan 7d
-    // Task 2, ruling K8).
+    // The login boot's check of the verify connection (plan 7d Task 2, ruling K8).
     Program {
         package: "verifytest",
         bin: "verifytest",
@@ -613,8 +620,8 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/verifytest", In::Login)),
     },
-    // `std`'s file cases as `test`, and the per-user limit as `guest`, both started by
-    // `verifytest` (plan 7d Task 3, ruling K14).
+    // `std`'s file cases as `test`, and the per-user limit as `guest`, both run in the login
+    // boot's sessions (plan 7d Task 3, ruling K14; Task 4).
     Program {
         package: "stdfs",
         bin: "stdfs",
@@ -628,6 +635,29 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         initrd: Some(("bin/filler", In::Login)),
+    },
+    // The test users' shell, a fake login prompt, and what logs the sessions' answers (plan 7d
+    // Task 4).
+    Program {
+        package: "sessiontest",
+        bin: "sessiontest",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/sessiontest", In::Login)),
+    },
+    Program {
+        package: "fakelogin",
+        bin: "fakelogin",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/fakelogin", In::Login)),
+    },
+    Program {
+        package: "checker",
+        bin: "checker",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/checker", In::Login)),
     },
 ];
 

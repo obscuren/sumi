@@ -8,7 +8,8 @@
 //!    quota of its size).
 //! 2. **The job.** The child starts in the job `CommandExt::job` gave, else in the process's
 //!    own `job` (the start-up handle of a program that may start programs, spec §11.2); without
-//!    either it is `Unsupported`.
+//!    either it is `Unsupported`. It runs as this process's user, or as the one
+//!    `CommandExt::identity` gave (through the identity authority, plan 7d ruling K17).
 //! 3. **Its handles**, by name: `ns`, a **fresh** connection to the root of this process's view
 //!    (`Open("", 0)`, never a duplicate of its own: invariant P2), if this process has a
 //!    namespace and `CommandExt::handle` gave no `ns` of its own; `fd:0`–`fd:2` as each `Stdio`
@@ -33,7 +34,10 @@
 use sumi_abi::{KILL_BY_MANAGE, SPAWN_NAME_MAX, process_name_ok};
 use sumi_proto::kind;
 use sumi_proto::startup::Startup;
-use sumi_sys::{Error, Handle, SIG_EXITED, STATUS_EXITED, STATUS_KILLED, WAIT_FOREVER};
+use sumi_sys::{
+    Error, Handle, MAX_GROUPS, SIG_EXITED, STATUS_EXITED, STATUS_KILLED, SpawnIdentity,
+    WAIT_FOREVER,
+};
 
 use super::env::{CommandEnv, CommandEnvs, CommandResolvedEnvs};
 pub use crate::ffi::OsString as EnvKey;
@@ -65,6 +69,9 @@ pub struct Command {
     handles: Vec<(Vec<u8>, OwnedHandle)>,
     /// The job to start the child in (`CommandExt::job`), else the process's own `job`.
     job: Option<OwnedHandle>,
+    /// The user to start the child as (`CommandExt::identity`), else this process's; `Err`
+    /// (more than `MAX_GROUPS` groups) fails the spawn.
+    identity: Option<Result<SpawnIdentity, ()>>,
 }
 
 #[derive(Debug)]
@@ -92,6 +99,7 @@ impl Command {
             stderr: None,
             handles: Vec::new(),
             job: None,
+            identity: None,
         }
     }
 
@@ -127,6 +135,24 @@ impl Command {
     /// Starts the child in `job` (`std::os::sumi::process::CommandExt::job`).
     pub fn set_job(&mut self, job: OwnedHandle) {
         self.job = Some(job);
+    }
+
+    /// Starts the child as `uid`, `gid` and `groups` through the identity authority
+    /// `authority` (`std::os::sumi::process::CommandExt::identity`), which the caller keeps.
+    pub fn set_identity(&mut self, authority: u64, uid: u32, gid: u32, groups: &[u32]) {
+        self.identity = Some(if groups.len() > MAX_GROUPS {
+            Err(())
+        } else {
+            let mut identity = SpawnIdentity {
+                authority,
+                uid,
+                gid,
+                ngroups: groups.len() as u32,
+                ..SpawnIdentity::default()
+            };
+            identity.groups[..groups.len()].copy_from_slice(groups);
+            Ok(identity)
+        });
     }
 
     pub fn get_program(&self) -> &OsStr {
@@ -166,6 +192,16 @@ impl Command {
                 io::ErrorKind::Unsupported,
                 "this process may not start programs (it has no `job`)",
             ))?,
+        };
+        let identity = match &self.identity {
+            None => None,
+            Some(Ok(identity)) => Some(identity),
+            Some(Err(())) => {
+                return Err(io::const_error!(
+                    io::ErrorKind::InvalidInput,
+                    "more supplementary groups than a process may have",
+                ));
+            }
         };
         let env = self.env.capture();
         let (path, conn) = self.find_program(env.get(OsStr::new("PATH")).map(|p| p.as_bytes()))?;
@@ -238,7 +274,7 @@ impl Command {
             &handles,
             &names,
             process_name(&path),
-            None,
+            identity,
             &bytes[..n],
         )
         .map_err(error)?;
@@ -611,6 +647,11 @@ impl Process {
     /// `Child`'s.
     pub fn ctl(&self) -> u64 {
         self.ctl.raw()
+    }
+
+    /// The process handle (`ChildExt::process`); it stays the `Child`'s.
+    pub fn handle(&self) -> u64 {
+        self.handle.raw()
     }
 }
 

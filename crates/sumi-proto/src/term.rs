@@ -2,7 +2,10 @@
 //! hands its terminal to the login service and serves the shell and its jobs.
 //!
 //! **Handing over** (`/admin/login`): `consoled` sends [`AttachConsole`] with one handle, the
-//! client end of a new **session connection**, and gets a bare status header (`OK`).
+//! client end of a new **session connection**, and gets a bare status header (`OK`). A console
+//! that attached its screen again (`dispd` restarted: a new ticket) sends [`Reticket`] on a
+//! fresh `/admin/login` connection, answered by a bare status header (`NOT_FOUND` if the login
+//! service holds no session or dialogue of that console with the old ticket; ruling K20).
 //!
 //! **On the session connection** (held by `logind`, then by the shell as its `tty`):
 //! - [`OpenJob`] → [`JobOpened`] with four handles: the job's stdin (a stream's read end),
@@ -46,6 +49,8 @@ pub const OPEN_INPUT: u32 = 0x912;
 pub const BORROW: u32 = 0x913;
 /// [`AttachConsole`] (on `/admin/login`; answered by a bare status header).
 pub const ATTACH_CONSOLE: u32 = 0x920;
+/// [`Reticket`] (on `/admin/login`; answered by a bare status header).
+pub const RETICKET: u32 = 0x921;
 
 /// [`Event`] kinds: Ctrl+C.
 pub const EVENT_INTERRUPT: u8 = 1;
@@ -96,6 +101,42 @@ impl<'a> Body<'a> for AttachConsole {
 }
 
 codec!(AttachConsole);
+
+/// Console `console`, which handed its session over with the ticket `old`, attached its screen
+/// again and has the ticket `new` (ruling K20): the login service sets the screen's mark and
+/// user again under `new`, and answers `SessionOf` with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reticket {
+    /// 1–5.
+    pub console: u8,
+    pub old: Ticket,
+    pub new: Ticket,
+}
+
+impl<'a> Body<'a> for Reticket {
+    const ORDINAL: u32 = RETICKET;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if !valid_console(self.console) {
+            return Err(BAD_MESSAGE);
+        }
+        w.u8(self.console)?;
+        w.bytes(&self.old)?;
+        w.bytes(&self.new)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let console = r.u8()?;
+        if !valid_console(console) {
+            return Err(BAD_MESSAGE);
+        }
+        let old = Ticket::try_from(r.take(16)?).map_err(|_| BAD_MESSAGE)?;
+        let new = Ticket::try_from(r.take(16)?).map_err(|_| BAD_MESSAGE)?;
+        Ok(Reticket { console, old, new })
+    }
+}
+
+codec!(Reticket);
 
 empty_message!(
     /// Opens a job (one pipeline): answered by [`JobOpened`].

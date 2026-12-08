@@ -5,10 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# The login boot's stand-in for `logind` (plan 7d Task 2, ruling K8; Task 4 removes it): it
-# checks passwords on /admin/accounts/verify, that the hash file is never served under /boot,
-# and, through a copy of itself started as `guest`, that `CHANGE_OWN` with a wrong old
-# password is refused.
+# The login boot's check of the verify connection (plan 7d Task 2, ruling K8): it checks
+# passwords on /admin/accounts/verify and that the hash file is never served under /boot.
+# `logind` logs in for real since Task 4, and the file and CHANGE_OWN cases run in the sessions.
 
 [[bin]]
 name = "verifytest"

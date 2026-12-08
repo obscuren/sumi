@@ -923,6 +923,7 @@ fn shipped_configs_load() {
             "logscreen",
             "accountd",
             "ramfsd",
+            "logind",
             "consoles",
             "console1",
             "console2",
@@ -1051,10 +1052,11 @@ fn shipped_configs_load() {
         .find(|n| n.name == "warnerflood")
         .unwrap();
     assert_eq!(flood.args, ["flood"]);
-    // The consoles (plan 7c Task 5), in both boots: `consoled` 1–5; only the consoles boot's
-    // view has a login service to keep (ruling H2).
+    // The consoles (plan 7c Task 5), in both boots: `consoled` 1–5, whose views keep the login
+    // service (`logind` since plan 7d Task 4; the consoles boot's stand-in), published before
+    // them (ruling H2).
     for (config, view) in [
-        (&normal, &["/boot", "/svc/display"][..]),
+        (&normal, &["/boot", "/svc/display", "/admin/login"][..]),
         (&consoles, &["/boot", "/svc/display", "/admin/login"][..]),
     ] {
         let supervisor = config.nodes.iter().find(|n| n.name == "consoles").unwrap();
@@ -1150,18 +1152,22 @@ fn shipped_configs_load() {
     for config in [&normal, &test, &login] {
         reserves_fit(config, &drivers).unwrap();
         // No shipped node may start apps of its own (hardening §4.6, decided: `selftest` and
-        // `devd` included).
+        // `devd` included) but the login service, whose sessions are apps (plan 7d Task 4).
         for node in &config.nodes {
-            assert!(!node.grants.contains(&Grant::App), "{} has app", node.name);
+            assert!(
+                !node.grants.contains(&Grant::App) || node.name == "logind",
+                "{} has app",
+                node.name
+            );
         }
     }
 }
 
 /// The accounts service (plan 7d Task 2) as the plan gives it, the same in the normal and the
 /// login boots: `private` (its hash file), its three paths, and a cap that holds one Argon2id
-/// check (19 MiB) with a reserve for it (ruling K7). In the login boot (ruling K8) the stand-in
-/// for `logind` comes after it, keeps its query and verify paths, never the admin one, and
-/// holds the identity authority to start its copy as `guest`.
+/// check (19 MiB) with a reserve for it (ruling K7). In the login boot (ruling K8) the order is
+/// the normal one (ruling K16) with the boot's checks after it: `checker` and `verifytest`,
+/// which keeps the verify path, never the admin one, and holds no grant (plan 7d Task 4).
 #[test]
 fn accountd_is_configured() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
@@ -1190,19 +1196,31 @@ fn accountd_is_configured() {
         );
     }
     let names: Vec<&str> = login.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["devd", "accountd", "ramfsd", "verifytest"]);
-    let v = &login.nodes[3];
-    assert_eq!(v.grants, [Grant::Job, Grant::IdentityAuthority]);
     assert_eq!(
-        v.ns,
+        names,
         [
-            "/boot",
-            "/svc/accounts",
-            "/admin/accounts/verify",
-            "/tmp",
-            "/home"
+            "devd",
+            "dispd",
+            "logscreen",
+            "accountd",
+            "ramfsd",
+            "logind",
+            "consoles",
+            "console1",
+            "console2",
+            "console3",
+            "console4",
+            "console5",
+            "checker",
+            "verifytest"
         ]
     );
+    let v = login.nodes.iter().find(|n| n.name == "verifytest").unwrap();
+    assert!(v.grants.is_empty());
+    assert_eq!(v.ns, ["/boot", "/admin/accounts/verify"]);
+    let c = login.nodes.iter().find(|n| n.name == "checker").unwrap();
+    assert!(c.grants.is_empty());
+    assert_eq!(c.ns, ["/boot", "/tmp", "/svc/log"]);
     // Only `accountd` publishes below /admin/accounts, and no view here keeps its admin path.
     for config in [&normal, &login] {
         for node in &config.nodes {
@@ -1556,9 +1574,88 @@ fn admin_devices_is_in_no_shipped_view() {
     assert_eq!(holders, ["tests", "adminprobe", "selftest"]);
 }
 
-/// D8: the marks connection is in no view of the shipped or test configurations but the
-/// consoles boot's `termtest`, the login service's stand-in (only `logind`'s and `privd`'s will
-/// keep it, plan 7d): no console, no screen program, no supervisor can set a screen's mark.
+/// The login service (plan 7d Task 4) as the plan gives it, the same in the normal and the
+/// login boots: its grants, its view (ruling K15: `/svc` and `/dev` whole), its two paths, and
+/// its caps (ruling K18), which its sessions share.
+#[test]
+fn logind_is_configured() {
+    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    for config in [&normal, &login] {
+        let l = config.nodes.iter().find(|n| n.name == "logind").unwrap();
+        assert_eq!(l.parent.as_deref(), Some(ROOT));
+        assert_eq!(l.program.as_deref(), Some("/boot/bin/logind"));
+        assert_eq!(l.restart, Restart::Always);
+        assert_eq!(l.grants, [Grant::Job, Grant::App, Grant::IdentityAuthority]);
+        assert_eq!(
+            l.ns,
+            [
+                "/boot",
+                "/svc",
+                "/tmp",
+                "/home",
+                "/dev",
+                "/admin/accounts/verify",
+                "/admin/display/marks"
+            ]
+        );
+        assert_eq!(
+            l.publish,
+            [
+                (String::new(), "/admin/login".to_string()),
+                ("sessions".to_string(), "/admin/sessions".to_string())
+            ]
+        );
+        assert_eq!(l.limits.kernel_bytes, Some(Amount::Exact(24 << 20)));
+        assert_eq!(l.limits.frames, Some(Amount::Exact(65536)));
+        // Above its sessions' 16 (ruling K18), at the consoles' 20.
+        assert_eq!(l.limits.max_priority, Some(20));
+        // After the paths its view keeps, before the views that keep its own (ruling K16).
+        let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
+        assert!(at("accountd") < at("logind") && at("ramfsd") < at("logind"));
+        assert!(at("logind") < at("consoles"));
+    }
+}
+
+/// A3: only the login service and `privd` (plan 7d Task 5) hold the identity authority, in
+/// every shipped and test configuration: nothing else can start a process as another user.
+#[test]
+fn identity_authority_only_logind_privd() {
+    for (name, text) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+        ),
+        (
+            "testconf/services.conf",
+            include_str!("../../../user/testconf/services.conf"),
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
+        ),
+    ] {
+        let config = load(text).unwrap();
+        for node in &config.nodes {
+            if node.grants.contains(&Grant::IdentityAuthority) {
+                assert!(
+                    ["logind", "privd"].contains(&node.name.as_str()),
+                    "{name}: {} holds the identity authority",
+                    node.name
+                );
+            }
+        }
+    }
+}
+
+/// D8: the marks connection is in no view of the shipped or test configurations but the login
+/// service's (`logind`, plan 7d Task 4; `privd`'s will keep it too, Task 5) and the consoles
+/// boot's `termtest`, its stand-in: no console, no screen program, no supervisor can set a
+/// screen's mark.
 #[test]
 fn display_marks_is_in_no_view() {
     const MARKS: &str = "/admin/display/marks";
@@ -1587,6 +1684,11 @@ fn display_marks_is_in_no_view() {
             if name == "consoles.conf" && node.name == "termtest" {
                 continue;
             }
+            // The login service (plan 7d Task 4), in the normal and the login boots.
+            if node.name == "logind" && node.parent.as_deref() == Some(ROOT) {
+                assert_ne!(name, "consoles.conf");
+                continue;
+            }
             if let Some(k) = node.view_keeps().into_iter().find(|k| inside(MARKS, k)) {
                 panic!(
                     "{name}: {}'s view keeps {k}, which holds {MARKS}",
@@ -1601,7 +1703,10 @@ fn display_marks_is_in_no_view() {
 /// here, in every shipped and test configuration. A node's view holds a path when one of its
 /// `ns` entries is the path, inside it or above it. `/svc/display` gives a screen and its
 /// input (`dispd`'s consoles and screen programs); `/svc/log` reads the whole system log, so
-/// a new reader must be added here on purpose.
+/// a new reader must be added here on purpose. `logind` keeps `/svc` whole (ruling K15: a
+/// session's view keeps `/svc/privilege` once it is bound), so it holds both; it attaches no
+/// screen and reads no log, and its sessions' views keep neither `/svc/display` nor more of
+/// `/svc` than they name.
 #[test]
 fn display_and_log_reach_only_these_nodes() {
     let holders = |text: &str, path: &str| -> Vec<String> {
@@ -1631,10 +1736,12 @@ fn display_and_log_reach_only_these_nodes() {
     ];
     // `apps` keeps `/svc` whole, to bind `/svc` for its children; each child's view holds
     // only what its own `ns` names, and none names these.
-    let mut with_apps = screens.to_vec();
+    let mut with_logind = screens.to_vec();
+    with_logind.insert(1, "logind");
+    let mut with_apps = with_logind.clone();
     with_apps.push("apps");
     assert_eq!(holders(normal, "/svc/display"), with_apps);
-    assert_eq!(holders(normal, "/svc/log"), ["apps"]);
+    assert_eq!(holders(normal, "/svc/log"), ["logind", "apps"]);
     // The test boot: its supervisor and `selftest`, which keep `/svc` for their checks.
     assert_eq!(holders(test, "/svc/display"), ["tests", "selftest"]);
     assert_eq!(holders(test, "/svc/log"), ["tests", "selftest"]);
@@ -1644,10 +1751,11 @@ fn display_and_log_reach_only_these_nodes() {
     with_markcheck.push("markcheck");
     assert_eq!(holders(consoles, "/svc/display"), with_markcheck);
     assert_eq!(holders(consoles, "/svc/log"), ["termtest"]);
-    // The login boot (ruling K8): nothing yet.
+    // The login boot (ruling K8; plan 7d Task 4): as the normal one, and `checker`, which reads
+    // the log for the sessions' records.
     let login = include_str!("../../../user/testconf/login.conf");
-    assert!(holders(login, "/svc/display").is_empty());
-    assert!(holders(login, "/svc/log").is_empty());
+    assert_eq!(holders(login, "/svc/display"), with_logind);
+    assert_eq!(holders(login, "/svc/log"), ["logind", "checker"]);
 }
 
 #[test]
@@ -2135,6 +2243,10 @@ fn consoles_fit_the_memory() {
         (
             "consoles.conf",
             include_str!("../../../user/testconf/consoles.conf"),
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
         ),
     ] {
         let config = load(text).unwrap();

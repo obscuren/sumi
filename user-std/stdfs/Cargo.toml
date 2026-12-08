@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# The login boot's `std` file cases (plan 7d Task 3): `verifytest` starts it as `test`; it
+# The login boot's `std` file cases (plan 7d Task 3): `test`'s session runs it (Task 4); it
 # creates, writes, reads, renames and removes files under /home/test through `std::fs`, and
 # checks what `ramfsd`'s modes refuse. Started with `after`, it writes /tmp/after once
 # `filler` has filled guest's quarter (Review Focus 5).

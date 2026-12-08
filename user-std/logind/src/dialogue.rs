@@ -1,0 +1,579 @@
+//! The login dialogue of one console (consoles spec §16.4, desktop spec §7.3; plan 7d Task 4):
+//! a state machine with no system calls. The program feeds it what happens ([`Input`]) and
+//! carries out what it answers ([`Action`]), in order.
+//!
+//! - **Start** (the dialogue's job is in front): the screen's mark goes to `login`
+//!   ([`Mark::Login`]) before the first prompt, `sumi login: `.
+//! - **A name** (a line; an empty one asks again), then `password: ` with echo off; the
+//!   password's line ends with a line break of the dialogue's own (nothing echoed it) and echo
+//!   on again, and goes to `accountd` ([`Action::Verify`], answered later as
+//!   [`Input::Verified`]).
+//! - **Accepted**: the mark goes to `none` and the session starts ([`Action::Start`]); the
+//!   dialogue is over. A user who has [`SESSIONS_MAX`] sessions already gets
+//!   `too many sessions` and the prompt again (spec §17).
+//! - **Refused** (a wrong password, an unknown name, or a check that could not be made): after
+//!   [`DELAY_NS`] (2 s; `accountd` adds its own rate limit), input typed meanwhile is dropped,
+//!   `login incorrect` is logged (`LOG_WARN`, with the name only if it is an account name's
+//!   shape) and printed, and the prompt comes again.
+//! - **Ctrl+C** (an interrupt event: the dialogue keeps `keys_as_events`) while a name or a
+//!   password is asked clears the dialogue: echo on, the prompt again. While a password is being
+//!   checked, or during the delay, it changes nothing: the check runs to its end and the delay
+//!   is never cut short.
+//!
+//! The mark (invariant D8) is `login` exactly while the dialogue holds the console's input:
+//! from its start until a session starts (Review Focus 3); nothing after that sets it again.
+
+use sumi_accounts::Zeroizing;
+use sumi_accounts::files::valid_name;
+
+/// The first prompt.
+pub const LOGIN_PROMPT: &str = "sumi login: ";
+/// The second prompt (echo off).
+pub const PASSWORD_PROMPT: &str = "password: ";
+/// What a refused login prints (after [`DELAY_NS`]).
+pub const INCORRECT: &str = "login incorrect\n";
+/// What a login past [`SESSIONS_MAX`] prints.
+pub const TOO_MANY: &str = "too many sessions\n";
+/// The wait after a refused password before the dialogue goes on (decided: 2 s).
+pub const DELAY_NS: u64 = 2_000_000_000;
+/// The most sessions one user may have at once (spec §17).
+pub const SESSIONS_MAX: usize = 5;
+
+/// The screen's mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// The login dialogue holds the input.
+    Login,
+    /// Nothing marks the screen.
+    None,
+}
+
+/// A log line's level (`LOG_INFO` or `LOG_WARN`: `LOG_OK` is the kernel's own).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warn,
+}
+
+/// An account `accountd` accepted (`VERIFY`'s answer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    /// The supplementary groups (`VERIFY`'s, at most `MAX_GROUPS`).
+    pub groups: Vec<u32>,
+    pub home: String,
+    pub shell: String,
+}
+
+/// A password as typed: cleared when dropped, and never shown by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Password(pub Zeroizing<Vec<u8>>);
+
+impl core::fmt::Debug for Password {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Password(..)")
+    }
+}
+
+/// What a password check came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The password is right; the user has `sessions` sessions now.
+    Accepted { account: Account, sessions: usize },
+    /// A wrong password, or a name with no account (`AccessDenied`).
+    Denied,
+    /// The check could not be made (`accountd` busy or gone): refused, with the reason logged.
+    Failed(String),
+}
+
+/// What happened, for [`Dialogue::step`].
+#[derive(Debug)]
+pub enum Input<'a> {
+    /// The dialogue's job is in front: the dialogue begins.
+    Start,
+    /// A line typed (without its line break).
+    Line(&'a [u8]),
+    /// Ctrl+C (an interrupt event on the session).
+    Interrupt,
+    /// The answer to the [`Action::Verify`] numbered `check`.
+    Verified { check: u64, verdict: Verdict },
+    /// The [`Action::Wait`] is over.
+    Waited,
+}
+
+/// What the program does, in order.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Sets the screen's mark (on `/admin/display/marks`, with the console's ticket).
+    Mark(Mark),
+    /// Turns the job's echo on or off (`SET_MODES`; the prompt after it waits for the answer).
+    Echo(bool),
+    /// Prints this on the terminal.
+    Write(&'static str),
+    /// Asks `accountd` (`VERIFY`); the answer comes back as [`Input::Verified`] with `check`.
+    Verify {
+        check: u64,
+        name: String,
+        password: Password,
+    },
+    /// Comes back as [`Input::Waited`] after this many nanoseconds.
+    Wait(u64),
+    /// Drops what was typed and not read yet.
+    Flush,
+    /// Logs this line.
+    Log(Level, String),
+    /// Starts the session of this account; the dialogue is over.
+    Start(Account),
+}
+
+/// Where the dialogue is.
+#[derive(Debug)]
+enum State {
+    /// Not begun.
+    Idle,
+    /// Asking for the name.
+    Name,
+    /// Asking for `name`'s password.
+    Password { name: String },
+    /// The password is with `accountd` (check number `check`).
+    Checking { name: String, check: u64 },
+    /// Refused: waiting out the delay.
+    Delay { name: String },
+    /// A session started.
+    Done,
+}
+
+/// The login dialogue of console `console` (see the module docs).
+#[derive(Debug)]
+pub struct Dialogue {
+    console: u8,
+    state: State,
+    /// The last check's number.
+    checks: u64,
+}
+
+/// `line` without a final line break (`\n`, `\r\n` or `\r`).
+fn chomp(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// `for <name> ` if `name` has an account name's shape (so a password typed as a name is never
+/// logged), else nothing.
+fn who(name: &str) -> String {
+    if valid_name(name) {
+        format!("for {name} ")
+    } else {
+        String::new()
+    }
+}
+
+impl Dialogue {
+    pub fn new(console: u8) -> Dialogue {
+        Dialogue {
+            console,
+            state: State::Idle,
+            checks: 0,
+        }
+    }
+
+    /// Whether the dialogue reads a line now (a name or a password): lines typed at other times
+    /// stay unread.
+    pub fn wants_line(&self) -> bool {
+        matches!(self.state, State::Name | State::Password { .. })
+    }
+
+    /// Whether the dialogue holds the input (begun, and no session started yet): the screen
+    /// is marked `login` exactly then.
+    pub fn holds_input(&self) -> bool {
+        !matches!(self.state, State::Idle | State::Done)
+    }
+
+    /// Whether a session started.
+    pub fn done(&self) -> bool {
+        matches!(self.state, State::Done)
+    }
+
+    /// Takes `input`; the actions to carry out, in order.
+    pub fn step(&mut self, input: Input<'_>) -> Vec<Action> {
+        let n = self.console;
+        let state = std::mem::replace(&mut self.state, State::Idle);
+        let (next, actions) = match (state, input) {
+            (State::Idle, Input::Start) => (
+                State::Name,
+                vec![Action::Mark(Mark::Login), Action::Write(LOGIN_PROMPT)],
+            ),
+            (State::Name, Input::Line(line)) => match chomp(line) {
+                [] => (State::Name, vec![Action::Write(LOGIN_PROMPT)]),
+                name => (
+                    State::Password {
+                        name: String::from_utf8_lossy(name).into_owned(),
+                    },
+                    vec![Action::Echo(false), Action::Write(PASSWORD_PROMPT)],
+                ),
+            },
+            (State::Password { name }, Input::Line(line)) => {
+                self.checks += 1;
+                let check = self.checks;
+                let password = Password(Zeroizing::new(chomp(line).to_vec()));
+                (
+                    State::Checking {
+                        name: name.clone(),
+                        check,
+                    },
+                    vec![
+                        // Nothing echoed the line's end.
+                        Action::Write("\n"),
+                        Action::Echo(true),
+                        Action::Verify {
+                            check,
+                            name,
+                            password,
+                        },
+                    ],
+                )
+            }
+            (State::Name, Input::Interrupt) => (
+                State::Name,
+                vec![Action::Write("\n"), Action::Write(LOGIN_PROMPT)],
+            ),
+            (State::Password { .. }, Input::Interrupt) => (
+                State::Name,
+                vec![
+                    Action::Echo(true),
+                    Action::Write("\n"),
+                    Action::Write(LOGIN_PROMPT),
+                ],
+            ),
+            (State::Checking { name, check }, Input::Verified { check: c, verdict })
+                if c == check =>
+            {
+                match verdict {
+                    Verdict::Accepted { sessions, .. } if sessions >= SESSIONS_MAX => (
+                        State::Name,
+                        vec![
+                            Action::Log(
+                                Level::Warn,
+                                format!("too many sessions {}on {n}", who(&name)),
+                            ),
+                            Action::Write(TOO_MANY),
+                            Action::Write(LOGIN_PROMPT),
+                        ],
+                    ),
+                    Verdict::Accepted { account, .. } => (
+                        State::Done,
+                        vec![Action::Mark(Mark::None), Action::Start(account)],
+                    ),
+                    Verdict::Denied => (State::Delay { name }, vec![Action::Wait(DELAY_NS)]),
+                    Verdict::Failed(why) => {
+                        let line = format!("cannot check the password {}on {n}: {why}", who(&name));
+                        (
+                            State::Delay { name },
+                            vec![Action::Log(Level::Warn, line), Action::Wait(DELAY_NS)],
+                        )
+                    }
+                }
+            }
+            (State::Delay { name }, Input::Waited) => (
+                State::Name,
+                vec![
+                    Action::Flush,
+                    Action::Log(Level::Warn, format!("login incorrect {}on {n}", who(&name))),
+                    Action::Write(INCORRECT),
+                    Action::Write(LOGIN_PROMPT),
+                ],
+            ),
+            // Anything else changes nothing: a line or an interrupt while a check or the delay
+            // runs, an old check's answer, a wait that is not the dialogue's, and everything
+            // before the start and after a session started.
+            (state, _) => (state, Vec::new()),
+        };
+        self.state = next;
+        actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PASSWORD: &[u8] = b"sumi-test-password";
+
+    fn account() -> Account {
+        Account {
+            name: "test".into(),
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000, 10],
+            home: "/home/test".into(),
+            shell: "/boot/bin/sessiontest".into(),
+        }
+    }
+
+    /// A dialogue on console 2 asking for `test`'s password.
+    fn at_password() -> Dialogue {
+        let mut d = Dialogue::new(2);
+        d.step(Input::Start);
+        d.step(Input::Line(b"test\n"));
+        d
+    }
+
+    /// Types `password` and returns the check's number.
+    fn type_password(d: &mut Dialogue, password: &[u8]) -> u64 {
+        let actions = d.step(Input::Line(password));
+        let check = actions.iter().find_map(|a| match a {
+            Action::Verify {
+                check,
+                name,
+                password: p,
+            } => {
+                assert_eq!(name, "test");
+                assert_eq!(p.0.as_slice(), chomp(password));
+                Some(*check)
+            }
+            _ => None,
+        });
+        check.expect("the password goes to accountd")
+    }
+
+    fn writes(actions: &[Action]) -> Vec<&'static str> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Write(s) => Some(*s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prompts_and_echo() {
+        let mut d = Dialogue::new(2);
+        assert!(!d.wants_line());
+        let a = d.step(Input::Start);
+        assert_eq!(
+            a,
+            vec![Action::Mark(Mark::Login), Action::Write(LOGIN_PROMPT)]
+        );
+        assert!(d.wants_line());
+        // An empty line asks again.
+        assert_eq!(
+            d.step(Input::Line(b"\n")),
+            vec![Action::Write(LOGIN_PROMPT)]
+        );
+        let a = d.step(Input::Line(b"test\r\n"));
+        assert_eq!(a, vec![Action::Echo(false), Action::Write(PASSWORD_PROMPT)]);
+        let a = d.step(Input::Line(b"sumi-test-password\n"));
+        assert_eq!(a[0], Action::Write("\n"));
+        assert_eq!(a[1], Action::Echo(true));
+        assert!(matches!(a[2], Action::Verify { check: 1, .. }));
+        assert_eq!(a.len(), 3);
+        // Checking: lines stay unread.
+        assert!(!d.wants_line());
+        assert!(d.holds_input());
+    }
+
+    /// A wrong password: nothing is printed until the 2 s delay is over; then typed-ahead
+    /// input is dropped, `login incorrect` is logged and printed, and the prompt comes again.
+    #[test]
+    fn wrong_password_waits_two_seconds() {
+        assert_eq!(DELAY_NS, 2_000_000_000);
+        let mut d = at_password();
+        let check = type_password(&mut d, b"wrong\n");
+        let a = d.step(Input::Verified {
+            check,
+            verdict: Verdict::Denied,
+        });
+        assert_eq!(a, vec![Action::Wait(DELAY_NS)]);
+        // The delay is not cut short, and nothing is read meanwhile.
+        assert!(!d.wants_line());
+        assert_eq!(d.step(Input::Interrupt), vec![]);
+        let a = d.step(Input::Waited);
+        assert_eq!(
+            a,
+            vec![
+                Action::Flush,
+                Action::Log(Level::Warn, "login incorrect for test on 2".into()),
+                Action::Write(INCORRECT),
+                Action::Write(LOGIN_PROMPT),
+            ]
+        );
+        assert!(d.wants_line());
+        // A check that could not be made is refused the same way, with its reason logged.
+        d.step(Input::Line(b"test"));
+        let check = type_password(&mut d, b"another");
+        let a = d.step(Input::Verified {
+            check,
+            verdict: Verdict::Failed("BUSY".into()),
+        });
+        assert_eq!(
+            a,
+            vec![
+                Action::Log(
+                    Level::Warn,
+                    "cannot check the password for test on 2: BUSY".into()
+                ),
+                Action::Wait(DELAY_NS),
+            ]
+        );
+        assert_eq!(
+            writes(&d.step(Input::Waited)),
+            vec![INCORRECT, LOGIN_PROMPT]
+        );
+        // A name that is not an account name's shape (a password typed as a name) is never
+        // logged.
+        d.step(Input::Line(b"Not A Name!"));
+        let actions = d.step(Input::Line(b"x"));
+        let Some(Action::Verify { check, .. }) = actions.into_iter().last() else {
+            panic!("no check");
+        };
+        d.step(Input::Verified {
+            check,
+            verdict: Verdict::Denied,
+        });
+        let a = d.step(Input::Waited);
+        assert!(a.contains(&Action::Log(Level::Warn, "login incorrect on 2".into())));
+        // An answer to an old check, or one that comes twice, changes nothing.
+        assert_eq!(
+            d.step(Input::Verified {
+                check,
+                verdict: Verdict::Denied
+            }),
+            vec![]
+        );
+    }
+
+    /// Ctrl+C clears the dialogue: at the password, echo comes back on and the next line is a
+    /// name again.
+    #[test]
+    fn ctrl_c_restarts_dialogue() {
+        let mut d = at_password();
+        let a = d.step(Input::Interrupt);
+        assert_eq!(
+            a,
+            vec![
+                Action::Echo(true),
+                Action::Write("\n"),
+                Action::Write(LOGIN_PROMPT)
+            ]
+        );
+        // The next line is a name.
+        assert_eq!(
+            d.step(Input::Line(b"test")),
+            vec![Action::Echo(false), Action::Write(PASSWORD_PROMPT)]
+        );
+        // At the name: the prompt again, echo untouched.
+        let mut d = Dialogue::new(2);
+        d.step(Input::Start);
+        assert_eq!(
+            d.step(Input::Interrupt),
+            vec![Action::Write("\n"), Action::Write(LOGIN_PROMPT)]
+        );
+        // While a password is checked it changes nothing: the answer still counts.
+        let mut d = at_password();
+        let check = type_password(&mut d, PASSWORD);
+        assert_eq!(d.step(Input::Interrupt), vec![]);
+        let a = d.step(Input::Verified {
+            check,
+            verdict: Verdict::Accepted {
+                account: account(),
+                sessions: 0,
+            },
+        });
+        assert!(a.contains(&Action::Start(account())));
+        // Before the start, and after a session started, it is not the dialogue's.
+        assert_eq!(Dialogue::new(2).step(Input::Interrupt), vec![]);
+        assert_eq!(d.step(Input::Interrupt), vec![]);
+    }
+
+    /// The mark is `login` from before the first prompt until the session starts, `none` before
+    /// the session's first action, and never `login` again from this dialogue (Review Focus 3).
+    #[test]
+    fn mark_only_while_dialogue() {
+        let mut d = Dialogue::new(2);
+        assert!(!d.holds_input());
+        let a = d.step(Input::Start);
+        let mark = a.iter().position(|x| *x == Action::Mark(Mark::Login));
+        let prompt = a.iter().position(|x| matches!(x, Action::Write(_)));
+        assert!(mark.is_some() && mark < prompt, "{a:?}");
+        assert!(d.holds_input());
+        // Refusals and interrupts keep it.
+        d.step(Input::Line(b"test"));
+        let check = type_password(&mut d, b"wrong");
+        let mut all = d.step(Input::Verified {
+            check,
+            verdict: Verdict::Denied,
+        });
+        all.extend(d.step(Input::Waited));
+        all.extend(d.step(Input::Interrupt));
+        assert!(!all.iter().any(|x| matches!(x, Action::Mark(_))), "{all:?}");
+        assert!(d.holds_input());
+        // Accepted: `none` first, then the session.
+        d.step(Input::Line(b"test"));
+        let check = type_password(&mut d, PASSWORD);
+        let a = d.step(Input::Verified {
+            check,
+            verdict: Verdict::Accepted {
+                account: account(),
+                sessions: 1,
+            },
+        });
+        assert_eq!(a, vec![Action::Mark(Mark::None), Action::Start(account())]);
+        assert!(!d.holds_input());
+        assert!(d.done());
+        // Nothing marks the screen again: a second start, lines, interrupts, answers and
+        // delays are not the dialogue's any more (a fake prompt in the session gets no mark).
+        let mut after = d.step(Input::Start);
+        after.extend(d.step(Input::Line(b"test")));
+        after.extend(d.step(Input::Interrupt));
+        after.extend(d.step(Input::Waited));
+        after.extend(d.step(Input::Verified {
+            check,
+            verdict: Verdict::Denied,
+        }));
+        assert_eq!(after, vec![]);
+        assert!(!d.wants_line());
+    }
+
+    /// A user with five sessions is refused a sixth: `too many sessions`, the prompt again, no
+    /// session; with four the fifth starts.
+    #[test]
+    fn sixth_session_refused() {
+        let mut d = at_password();
+        let check = type_password(&mut d, PASSWORD);
+        let a = d.step(Input::Verified {
+            check,
+            verdict: Verdict::Accepted {
+                account: account(),
+                sessions: SESSIONS_MAX,
+            },
+        });
+        assert_eq!(
+            a,
+            vec![
+                Action::Log(Level::Warn, "too many sessions for test on 2".into()),
+                Action::Write(TOO_MANY),
+                Action::Write(LOGIN_PROMPT),
+            ]
+        );
+        assert!(d.wants_line() && d.holds_input());
+        d.step(Input::Line(b"test"));
+        let check = type_password(&mut d, PASSWORD);
+        let a = d.step(Input::Verified {
+            check,
+            verdict: Verdict::Accepted {
+                account: account(),
+                sessions: SESSIONS_MAX - 1,
+            },
+        });
+        assert_eq!(a.last(), Some(&Action::Start(account())));
+    }
+
+    #[test]
+    fn password_debug_shows_nothing() {
+        let p = Password(Zeroizing::new(PASSWORD.to_vec()));
+        assert_eq!(format!("{p:?}"), "Password(..)");
+    }
+}

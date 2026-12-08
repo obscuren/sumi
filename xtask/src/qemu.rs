@@ -387,9 +387,18 @@ pub enum Step<'a> {
     /// Like `Expect`, but in any order: met by a matching line at any time during the run,
     /// before or after the steps around it. The script is done when every step is met.
     Seen { tag: &'a str, text: &'a str },
+    /// Like `Seen`, met by a matching line at any time during the run (before it is reached
+    /// too), but the ordered steps after it wait until it is met: for a line that may come
+    /// before the steps around it and must have come before the next (plan 7d Task 4: a
+    /// login dialogue's mark, before its console is typed on).
+    Await { tag: &'a str, text: &'a str },
     /// Send this command to the QEMU monitor (HMP) once the steps before it are met; the
     /// run needs a monitor socket. Consecutive commands go [`MONITOR_GAP`] apart.
     Monitor(&'a str),
+    /// Type this text on the QEMU monitor once the steps before it are met: one `sendkey` a
+    /// character ([`type_keys`]: lower-case letters, digits, `-`, space and `\n` for Return),
+    /// each [`MONITOR_GAP`] apart (plan 7d Task 4).
+    Type(&'a str),
     /// The next ordered step must be met within this many seconds of the steps before it
     /// (wall-clock time); met as soon as it is reached.
     Within(u64),
@@ -405,15 +414,29 @@ pub enum Step<'a> {
     /// The next ordered step must *not* be met within this many seconds of the steps before
     /// it (wall-clock time): a lower bound, as `Within` is an upper one; met as soon as it is
     /// reached (ruling K9). Task 4's login boot is the first to use it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "first used by plan 7d Task 4"))]
     NotWithin(u64),
     /// From here on, a line matching `(tag, text)` fails the run, until a matching `Allow`;
     /// met as soon as it is reached (ruling K9).
-    #[cfg_attr(not(test), expect(dead_code, reason = "first used by plan 7d Task 4"))]
     Forbid { tag: &'a str, text: &'a str },
     /// Ends the `Forbid` window with the same `(tag, text)`; met as soon as it is reached.
-    #[cfg_attr(not(test), expect(dead_code, reason = "first used by plan 7d Task 4"))]
     Allow { tag: &'a str, text: &'a str },
+}
+
+/// The `sendkey` commands that type `text`: one a character, or the first character no key
+/// types.
+pub fn type_keys(text: &str) -> Result<Vec<String>, char> {
+    text.chars()
+        .map(|c| {
+            let key = match c {
+                'a'..='z' | '0'..='9' => c.to_string(),
+                '-' => "minus".into(),
+                ' ' => "spc".into(),
+                '\n' => "ret".into(),
+                _ => return Err(c),
+            };
+            Ok(format!("sendkey {key}"))
+        })
+        .collect()
 }
 
 /// The number right after `text` in `line` (spaces skipped), if both are there.
@@ -435,8 +458,8 @@ pub struct Monitor {
 /// answer.
 const MONITOR_WAIT: Duration = Duration::from_secs(10);
 
-/// The pause after each `Step::Monitor` command, so that input events (a `sendkey` holds its
-/// keys for 100 ms) do not overlap.
+/// The least time between two monitor commands (`Step::Monitor`, and each key of a
+/// `Step::Type`), so that input events (a `sendkey` holds its keys for 100 ms) do not overlap.
 pub const MONITOR_GAP: Duration = Duration::from_millis(200);
 
 /// The monitor's prompt, after its greeting and after each command's answer.
@@ -587,7 +610,7 @@ enum Progress {
 /// Walks a boot check's script over serial lines (the pure part of [`run_until`]).
 struct Script<'a> {
     steps: &'a [Step<'a>],
-    /// The next ordered step (`Expect` or `Monitor`).
+    /// The next ordered step (`Expect`, `Monitor`, `Type`, or an `Await` not met yet).
     next: usize,
     /// Which steps are met (the `Seen` ones in any order).
     met: Vec<bool>,
@@ -623,6 +646,7 @@ impl<'a> Script<'a> {
         loop {
             match self.steps.get(self.next) {
                 Some(Step::Seen { .. }) => {}
+                Some(Step::Await { .. }) if self.met[self.next] => {}
                 Some(&Step::Forbid { tag, text }) => {
                     self.forbidden.push((tag, text));
                     self.met[self.next] = true;
@@ -663,12 +687,13 @@ impl<'a> Script<'a> {
             ));
         }
         for (i, step) in self.steps.iter().enumerate() {
-            if let Step::Seen { tag, text } = step
+            if let Step::Seen { tag, text } | Step::Await { tag, text } = step
                 && matches(line, tag, text)
             {
                 self.met[i] = true;
             }
         }
+        self.skip_met();
         if let Some(Step::Expect { tag, text }) = self.steps.get(self.next)
             && matches(line, tag, text)
         {
@@ -715,18 +740,21 @@ impl<'a> Script<'a> {
         self.progress()
     }
 
-    /// The monitor command the script has reached, if any; the caller sends it and calls
-    /// [`Script::sent`].
-    fn monitor_command(&self) -> Option<&'a str> {
+    /// The monitor commands of the `Monitor` or `Type` step the script has reached, if any (an
+    /// error for a character no key types); the caller sends them and calls [`Script::sent`].
+    fn monitor_commands(&self) -> Option<Result<Vec<String>, String>> {
         match self.steps.get(self.next) {
-            Some(Step::Monitor(command)) => Some(command),
+            Some(Step::Monitor(command)) => Some(Ok(vec![command.to_string()])),
+            Some(Step::Type(text)) => Some(
+                type_keys(text).map_err(|c| format!("step {}: no key types {c:?}", self.next + 1)),
+            ),
             _ => None,
         }
     }
 
-    /// The monitor command [`Script::monitor_command`] gave was sent.
+    /// The monitor commands [`Script::monitor_commands`] gave were sent.
     fn sent(&mut self) {
-        if self.monitor_command().is_some() {
+        if self.monitor_commands().is_some() {
             self.met[self.next] = true;
             self.next += 1;
             self.skip_met();
@@ -783,7 +811,8 @@ impl<'a> Script<'a> {
             .iter()
             .enumerate()
             .filter(|&(i, step)| {
-                !self.met[i] && (i == self.next || matches!(step, Step::Seen { .. }))
+                !self.met[i]
+                    && (i == self.next || matches!(step, Step::Seen { .. } | Step::Await { .. }))
             })
             .map(|(i, step)| format!("step {} {step:?}", i + 1))
             .collect();
@@ -797,7 +826,8 @@ impl<'a> Script<'a> {
 
 /// Runs a boot check: starts `cmd` (a QEMU command, e.g. [`headless_command`]), streams its
 /// serial output line by line (to `console`, ANSI stripped for matching), and walks `script`: the
-/// `Expect` and `Monitor` steps in order, the `Seen` steps in any. `Monitor` steps go to the
+/// `Expect`, `Monitor` and `Type` steps in order, the `Seen` and `Await` steps in any (an `Await`
+/// holding the order up until it is met). `Monitor` steps go to the
 /// QEMU monitor at `monitor` (a unix socket `cmd` opens; connected to at the first such step).
 /// Fails at once on a `PANIC` line (any past the first, if `allow_panic`) or a line matching
 /// any `fail_on` `(tag, text)` (or an open `Forbid` window's), if QEMU exits first, if a
@@ -839,6 +869,8 @@ pub fn run_until(
     let mut script = Script::new(script, fail_on, allow_panic);
     let mut last: VecDeque<String> = VecDeque::with_capacity(QUOTED_LINES);
     let mut connected: Option<Monitor> = None;
+    // When the next monitor command may go (serial lines queue up meanwhile; none is lost).
+    let mut next_send = Instant::now();
     // A `Within` step's bound: (when, its seconds, the step it bounds).
     let mut within: Option<(Instant, u64, usize)> = None;
     // A `NotWithin` step's bound: (not before, its seconds, the step it bounds).
@@ -865,31 +897,47 @@ pub fn run_until(
         {
             within = None;
         }
-        if let Some(command) = script.monitor_command() {
-            let sent = match (&mut connected, monitor) {
-                (Some(m), _) => m.command(command),
-                (None, Some(path)) => Monitor::connect(path).and_then(|mut m| {
-                    let answer = m.command(command);
-                    connected = Some(m);
-                    answer
-                }),
-                (None, None) => Err("a Monitor step, but no monitor socket".into()),
-            };
-            match sent {
-                Ok(answer) => {
-                    // The monitor echoes the command as it is typed (redrawn per keystroke):
-                    // its answer is what follows the last echo.
-                    let answer = answer
-                        .rsplit_once(command)
-                        .map_or(answer.as_str(), |(_, a)| a);
-                    console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
-                    script.sent();
-                    // Serial lines queue up meanwhile; none is lost.
-                    std::thread::sleep(MONITOR_GAP);
-                    continue;
-                }
+        if let Some(commands) = script.monitor_commands() {
+            let commands = match commands {
+                Ok(c) => c,
                 Err(e) => break Err(e),
+            };
+            let mut failed = None;
+            for command in &commands {
+                let command = command.as_str();
+                // Each command [`MONITOR_GAP`] after the last; none waits after itself, so a
+                // `NotWithin` step's clock starts as the last key goes.
+                std::thread::sleep(next_send.saturating_duration_since(Instant::now()));
+                let sent = match (&mut connected, monitor) {
+                    (Some(m), _) => m.command(command),
+                    (None, Some(path)) => Monitor::connect(path).and_then(|mut m| {
+                        let answer = m.command(command);
+                        connected = Some(m);
+                        answer
+                    }),
+                    (None, None) => Err("a Monitor step, but no monitor socket".into()),
+                };
+                match sent {
+                    Ok(answer) => {
+                        // The monitor echoes the command as it is typed (redrawn per
+                        // keystroke): its answer is what follows the last echo.
+                        let answer = answer
+                            .rsplit_once(command)
+                            .map_or(answer.as_str(), |(_, a)| a);
+                        console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
+                        next_send = Instant::now() + MONITOR_GAP;
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
             }
+            if let Some(e) = failed {
+                break Err(e);
+            }
+            script.sent();
+            continue;
         }
         if script.progress() == Progress::Done {
             break Ok(());
@@ -1395,17 +1443,107 @@ mod tests {
             },
         ];
         let mut s = Script::new(steps, &[], false);
-        assert_eq!(s.monitor_command(), None);
+        assert_eq!(s.monitor_commands(), None);
         assert_eq!(s.feed("  0.100  a  got"), Progress::Waiting, "not yet");
         assert_eq!(s.feed("  0.200  a  up"), Progress::Waiting);
-        assert_eq!(s.monitor_command(), Some("sendkey a"));
+        assert_eq!(
+            s.monitor_commands(),
+            Some(Ok(vec!["sendkey a".to_string()]))
+        );
         s.sent();
         // The `Seen` step does not hold the next command up.
-        assert_eq!(s.monitor_command(), Some("sendkey b"));
+        assert_eq!(
+            s.monitor_commands(),
+            Some(Ok(vec!["sendkey b".to_string()]))
+        );
         s.sent();
-        assert_eq!(s.monitor_command(), None);
+        assert_eq!(s.monitor_commands(), None);
         assert_eq!(s.feed("  0.300  a  got"), Progress::Waiting, "b x unseen");
         assert_eq!(s.feed("  0.400  b  x"), Progress::Done);
+    }
+
+    #[test]
+    fn await_steps_hold_the_order_up() {
+        let steps: &[Step] = &[
+            Step::Expect {
+                tag: "a",
+                text: "up",
+            },
+            Step::Await {
+                tag: "b",
+                text: "x",
+            },
+            Step::Monitor("sendkey k"),
+            Step::Expect {
+                tag: "a",
+                text: "done",
+            },
+        ];
+        // Met before it is reached: it holds nothing up.
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(s.feed("  0.100  b  x"), Progress::Waiting);
+        assert_eq!(s.monitor_commands(), None);
+        assert_eq!(s.feed("  0.200  a  up"), Progress::Waiting);
+        assert_eq!(
+            s.monitor_commands(),
+            Some(Ok(vec!["sendkey k".to_string()]))
+        );
+        // Met after: the command waits for it.
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(s.feed("  0.100  a  up"), Progress::Waiting);
+        assert_eq!(s.monitor_commands(), None);
+        assert!(s.waiting_for().contains("Await"), "{}", s.waiting_for());
+        assert_eq!(s.feed("  0.200  b  x"), Progress::Waiting);
+        assert_eq!(
+            s.monitor_commands(),
+            Some(Ok(vec!["sendkey k".to_string()]))
+        );
+        s.sent();
+        assert_eq!(s.feed("  0.300  a  done"), Progress::Done);
+    }
+
+    #[test]
+    fn type_steps_send_one_key_a_character() {
+        assert_eq!(
+            type_keys("ab-c 1\n"),
+            Ok(vec![
+                "sendkey a".to_string(),
+                "sendkey b".into(),
+                "sendkey minus".into(),
+                "sendkey c".into(),
+                "sendkey spc".into(),
+                "sendkey 1".into(),
+                "sendkey ret".into(),
+            ])
+        );
+        assert_eq!(type_keys("A"), Err('A'));
+        let steps: &[Step] = &[
+            Step::Expect {
+                tag: "a",
+                text: "up",
+            },
+            Step::Type("hi\n"),
+            Step::Monitor("sendkey ctrl-c"),
+        ];
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(s.monitor_commands(), None);
+        assert_eq!(s.feed("  0.100  a  up"), Progress::Waiting);
+        assert_eq!(
+            s.monitor_commands(),
+            Some(Ok(vec![
+                "sendkey h".to_string(),
+                "sendkey i".into(),
+                "sendkey ret".into()
+            ]))
+        );
+        s.sent();
+        assert_eq!(
+            s.monitor_commands(),
+            Some(Ok(vec!["sendkey ctrl-c".to_string()]))
+        );
+        s.sent();
+        assert_eq!(s.monitor_commands(), None);
+        assert_eq!(s.progress(), Progress::Done);
     }
 
     #[test]

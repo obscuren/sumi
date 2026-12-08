@@ -6,8 +6,8 @@ license.workspace = true
 publish = false
 
 # The login boot's per-user limit case (plan 7d Task 3, Review Focus 5 `ramfs_user_limit`):
-# `verifytest` starts it as `guest`; it writes /tmp/fill until `ramfsd` answers that guest's
-# quarter is used up.
+# `guest`'s session runs it (plan 7d Task 4); it writes /tmp/fill until `ramfsd` answers that
+# guest's quarter is used up.
 
 [[bin]]
 name = "filler"

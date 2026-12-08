@@ -40,6 +40,7 @@ pub mod log;
 pub mod path;
 pub mod rtc;
 pub mod screen;
+pub mod sessions;
 pub mod startup;
 pub mod term;
 

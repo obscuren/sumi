@@ -88,6 +88,8 @@ pub struct Session {
     borrow: Option<PendingBorrow>,
     /// The `txid` of the last `BORROW` sent on.
     borrow_txid: u32,
+    /// A `Reticket` waiting for its answer: its `/admin/login` connection (ruling K20).
+    pub(crate) reticket: Option<Handle>,
 }
 
 /// A job's `BORROW`, sent on to `dispd`.

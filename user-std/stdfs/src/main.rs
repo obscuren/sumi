@@ -1,6 +1,7 @@
-//! `std`'s write side on `ramfsd` (plan 7d Task 3). The login boot's `verifytest` starts it as
-//! `test` (uid 1000, gid 1000, groups `[1000, 10]`); its view keeps `/boot`, `/tmp` and
-//! `/home`. Its output goes to the log (it has no `fd:1`), as `stdfs  …`.
+//! `std`'s write side on `ramfsd` (plan 7d Task 3). The login boot runs it from `test`'s
+//! session (uid 1000, gid 1000, groups `[1000, 10]`; plan 7d Task 4), whose view keeps `/boot`,
+//! `/tmp` and `/home`; the session's shell (`sessiontest`) answers each line it prints as
+//! `stdfs  …` (`checker` logs them).
 //!
 //! Without arguments it runs the cases in order and prints `<case> passed`, then
 //! `all passed`; at the first case that does not hold it prints `FAILED: <case>: <reason>`

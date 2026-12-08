@@ -99,8 +99,11 @@ symbols `std`'s TLS code reads: `__tdata_start`, `__tdata_end`, `__tbss_end`, `_
   - `log.rs`: `write(level, text)` through `debug_log` (`NotFound` without one).
   - `interrupt.rs`: `on_interrupt(f)` takes `ctl`, sends `HandlesInterrupts` on it and starts
     a thread calling `f` for each `Interrupt` until the starter closes it (spec §12.4).
-  - `process.rs`: `CommandExt::{handle, job}` (extra named handles, another job) and
-    `ChildExt::ctl` (the starter's end of the child's `ctl`, borrowed; ruling G14).
+  - `process.rs`: `CommandExt::{handle, job}` (extra named handles, another job),
+    `CommandExt::identity` (plan 7d ruling K17: start the child as another user through the
+    identity authority, a borrowed handle with `SPAWN_AS`), `ChildExt::ctl` (the starter's
+    end of the child's `ctl`, borrowed; ruling G14) and `ChildExt::process` (the child's
+    process handle, borrowed, to wait for `SIG_EXITED` on a port; plan 7d Task 4).
   - `fs.rs` (plan 7d Task 3): `PermissionsExt::{mode, set_mode, from_mode}`,
     `MetadataExt::{uid, gid, mode, mtime_ns}` and `DirBuilderExt::mode`. Modes are Unix's
     `rwx` bits and the sticky bit (`0o7777`, `sumi_proto::MODE_BITS`); there are no file-type
@@ -276,7 +279,9 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   away at the first spawn), `ctl` (a new channel, the `Child` keeps the other end), the
   `CommandExt::handle` handles (an `ns` among them replaces the fresh root), and the
   start-up message (arguments with the program as given first, the environment, the working
-  directory). Its process name, and so its log
+  directory). With `CommandExt::identity` the spawn carries a `SpawnIdentity` with the given
+  user, primary group and groups (more than 16 groups fail with `InvalidInput` before the
+  spawn); else the child runs as this process does. Its process name, and so its log
   tag, is the program's file name. `wait` waits for `SIG_EXITED` and reads `process_status`;
   `try_wait` polls; `kill` is `process_kill`. `ExitStatus::code()` is the exit code, `None`
   for a killed process. `output` reads stdout and stderr together (stderr on a second
