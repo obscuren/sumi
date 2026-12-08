@@ -1,4 +1,5 @@
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{Error, Policy, REMEMBER_MAX, Remember, Rule, parse};
@@ -271,7 +272,7 @@ fn remember_expires() {
     assert!(r.covers(1, "run-as-root", u64::MAX - 1));
 }
 
-/// It holds at most `Remember::MAX` grants: the oldest give way (and expired ones go first).
+/// It holds at most `Remember::<u32>::MAX` grants: the oldest give way (and expired ones go first).
 #[test]
 fn remember_is_bounded() {
     let rule = Rule {
@@ -280,10 +281,57 @@ fn remember_is_bounded() {
         line: 1,
     };
     let mut r = Remember::default();
-    for s in 0..(Remember::MAX as u32 + 10) {
+    for s in 0..(Remember::<u32>::MAX as u32 + 10) {
         r.grant(s + 1, "x", u64::from(s), &rule);
     }
-    assert_eq!(r.len(), Remember::MAX);
+    assert_eq!(r.len(), Remember::<u32>::MAX);
     assert!(!r.covers(1, "x", 100), "the oldest gave way");
-    assert!(r.covers(Remember::MAX as u32 + 10, "x", 100));
+    assert!(r.covers(Remember::<u32>::MAX as u32 + 10, "x", 100));
+}
+
+/// Final review I2: a name not found at start is looked up again later: `resolve` asks only
+/// for the names still missing, keeps what it found, and `unresolved` says which remain.
+#[test]
+fn resolve_again_finds_the_rest() {
+    let mut p = parse("x group=admin\ny user=test\nz\n").unwrap();
+    assert_eq!(
+        p.unresolved(),
+        (vec!["test".to_string()], vec!["admin".to_string()])
+    );
+    // `accountd` was not there: nothing found, nothing matches.
+    let missing = p.resolve(|_| None, |_| None);
+    assert_eq!(missing, ["group admin", "user test"]);
+    assert_eq!(p.decide("x", 1000, &[10]), None);
+    assert_eq!(
+        p.unresolved(),
+        (vec!["test".to_string()], vec!["admin".to_string()])
+    );
+    // The user is found, the group still not.
+    assert_eq!(p.resolve(uid_of, |_| None), ["group admin"]);
+    assert_eq!(p.decide("y", 1000, &[]).map(|r| r.line), Some(2));
+    assert_eq!(p.unresolved(), (vec![], vec!["admin".to_string()]));
+    // Then the group: a found name is not asked for again.
+    let asked = core::cell::Cell::new(0);
+    let uid_again = |n: &str| {
+        asked.set(asked.get() + 1);
+        uid_of(n)
+    };
+    assert_eq!(p.resolve(uid_again, gid_of), Vec::<String>::new());
+    assert_eq!(asked.get(), 0);
+    assert_eq!(p.decide("x", 1000, &[10]).map(|r| r.line), Some(1));
+    assert_eq!(p.unresolved(), (vec![], vec![]));
+}
+
+/// Task 5 review M2: `remember` is keyed by what the caller names (`privd`: the requester's
+/// app and uid), so another user, or a later session that reuses a session number, is not
+/// covered.
+#[test]
+fn remember_by_app_and_user() {
+    let p = resolved(SHIPPED);
+    let rule = p.decide("run-as-root", 1000, &[10]).unwrap();
+    let mut r = Remember::default();
+    r.grant((24_u64, 1000_u32), "run-as-root", 0, &rule);
+    assert!(r.covers((24, 1000), "run-as-root", SECOND));
+    assert!(!r.covers((24, 1001), "run-as-root", SECOND));
+    assert!(!r.covers((31, 1000), "run-as-root", SECOND));
 }

@@ -132,21 +132,36 @@ fn remembered_per_session() {
     let Decision::Ask(ask) = p.decide(&test, Some(&session(2, 4)), &restart, 0) else {
         panic!("asks first");
     };
-    p.granted(Some(&session(2, 4)), &restart, &ask.rule, SECOND);
+    p.granted(&test, Some(&session(2, 4)), &restart, &ask.rule, SECOND);
     assert!(matches!(
         p.decide(&test, Some(&session(2, 4)), &restart, 2 * SECOND),
         Decision::Remembered(_)
     ));
+    // Another session is another app.
+    let elsewhere = who(1000, &[ADMIN], 79);
     assert!(matches!(
-        p.decide(&test, Some(&session(3, 5)), &restart, 2 * SECOND),
+        p.decide(&elsewhere, Some(&session(3, 5)), &restart, 2 * SECOND),
         Decision::Ask(_)
     ));
     assert!(matches!(
         p.decide(&test, Some(&session(2, 4)), &restart, 400 * SECOND),
         Decision::Ask(_)
     ));
+    // Task 5 review M2: keyed by the requester's app and uid. A later session that has the
+    // same number (a `logind` restarted) is another app; another user in the app is not
+    // covered either.
+    let later = who(1000, &[ADMIN], 78);
+    assert!(matches!(
+        p.decide(&later, Some(&session(2, 4)), &restart, 2 * SECOND),
+        Decision::Ask(_)
+    ));
+    let other = who(1001, &[ADMIN], 77);
+    assert!(matches!(
+        p.decide(&other, Some(&session(2, 4)), &restart, 2 * SECOND),
+        Decision::Ask(_)
+    ));
     // Not in a session: never remembered.
-    p.granted(None, &restart, &ask.rule, SECOND);
+    p.granted(&test, None, &restart, &ask.rule, SECOND);
     assert!(matches!(
         p.decide(&test, None, &restart, 2 * SECOND),
         Decision::Ask(_)
@@ -156,7 +171,7 @@ fn remembered_per_session() {
     let Decision::Ask(ask) = t.decide(&test, Some(&session(2, 4)), &restart, 0) else {
         panic!("asks first");
     };
-    t.granted(Some(&session(2, 4)), &restart, &ask.rule, SECOND);
+    t.granted(&test, Some(&session(2, 4)), &restart, &ask.rule, SECOND);
     assert!(matches!(
         t.decide(&test, Some(&session(2, 4)), &restart, 2 * SECOND),
         Decision::Ask(_)
@@ -215,11 +230,95 @@ fn log_lines() {
     );
 }
 
-/// `sudo`'s program: a bare name is `/boot/bin`'s (`privd`'s view holds only `/boot`).
+/// `sudo`'s program: a bare name is `/boot/bin`'s; a path must be below `/boot` with no `..`
+/// (task 5 review M4: `privd`'s view holds its admin paths too, which it must never open as a
+/// program for someone).
 #[test]
 fn programs_from_boot() {
-    assert_eq!(program_path("devctl"), "/boot/bin/devctl");
-    assert_eq!(program_path("/boot/bin/hello"), "/boot/bin/hello");
+    assert_eq!(program_path("devctl").as_deref(), Some("/boot/bin/devctl"));
+    assert_eq!(
+        program_path("/boot/bin/hello").as_deref(),
+        Some("/boot/bin/hello")
+    );
+    for bad in [
+        "/admin/accounts/admin",
+        "/admin/devices",
+        "/boot/../admin/devices",
+        "/boot/bin/../../admin/sessions",
+        "/tmp/x",
+        "/boot",
+        "",
+        "bin/hello",
+        "..",
+    ] {
+        assert_eq!(program_path(bad), None, "{bad}");
+    }
+}
+
+/// Task 5 review M3: a `RUN_AS_ROOT`'s start-up message is read before any box is shown; one
+/// that does not decode, or is not text, is refused at once (the handles go back).
+#[test]
+fn startup_read_before_the_box() {
+    let startup = sumi_proto::startup::Startup {
+        args: vec![b"hello", b"-x"],
+        env: vec![(b"HOME", b"/home/test")],
+        cwd: b"/home/test",
+    };
+    let mut bytes = vec![0u8; startup.encoded_len()];
+    let n = startup.encode(&mut bytes).unwrap();
+    let parts = startup_parts(&bytes[..n]).unwrap();
+    assert_eq!(parts.args, ["-x"]);
+    assert_eq!(parts.env, [("HOME".to_string(), "/home/test".to_string())]);
+    assert_eq!(parts.cwd, "/home/test");
+    assert_eq!(startup_parts(&[0xFF; 7]), None);
+    let not_text = sumi_proto::startup::Startup {
+        args: vec![b"hello", &[0xFF, 0xFE]],
+        env: vec![],
+        cwd: b"/",
+    };
+    let mut bytes = vec![0u8; not_text.encoded_len()];
+    let n = not_text.encode(&mut bytes).unwrap();
+    assert_eq!(startup_parts(&bytes[..n]), None);
+}
+
+/// Final review I2: names the policy uses that could not be looked up (no `accountd` when
+/// `privd` started) are looked up again, at most once every `NAMES_RETRY_NS`, until found;
+/// meanwhile their lines match nobody, and each stretch of failures is logged once.
+#[test]
+fn names_found_late() {
+    let mut p = Privilege::new(sumi_policy::parse(TESTCONF).unwrap());
+    let test = who(1000, &[ADMIN], 77);
+    let restart = Wanted::Restart("i8042".into());
+    assert_eq!(p.decide(&test, None, &restart, 0), Decision::Refused);
+    let none = BTreeMap::new();
+    // Due at once, then not again until the retry time.
+    let (users, groups) = p.names_due(0).expect("due at start");
+    assert!(users.is_empty());
+    assert_eq!(groups, ["admin"]);
+    assert_eq!(p.names_due(1), None);
+    assert_eq!(
+        p.names_found(&none, &none),
+        Some(Names::Missing(vec!["group admin".to_string()]))
+    );
+    assert_eq!(p.names_due(NAMES_RETRY_NS - 1), None);
+    assert!(p.names_due(NAMES_RETRY_NS).is_some());
+    // The same failure again: not logged again.
+    assert_eq!(p.names_found(&none, &none), None);
+    assert_eq!(p.decide(&test, None, &restart, 0), Decision::Refused);
+    // Found: logged once, and the policy decides again.
+    assert!(p.names_due(2 * NAMES_RETRY_NS).is_some());
+    let admin = BTreeMap::from([("admin".to_string(), ADMIN)]);
+    assert_eq!(p.names_found(&none, &admin), Some(Names::AllFound));
+    assert!(matches!(
+        p.decide(&test, None, &restart, 0),
+        Decision::Ask(_)
+    ));
+    // Nothing is due once every name is found.
+    assert_eq!(p.names_due(10 * NAMES_RETRY_NS), None);
+    // A policy found whole at start logs nothing at all.
+    let mut q = Privilege::new(sumi_policy::parse(TESTCONF).unwrap());
+    assert!(q.names_due(0).is_some());
+    assert_eq!(q.names_found(&none, &admin), None);
 }
 
 /// Ruling T5-I1: one request waits for an answer per session (per requester's app). A second

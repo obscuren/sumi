@@ -2,8 +2,10 @@
 //! system calls, tested on the host. The program (`main.rs`) runs them on Sumi.
 //!
 //! - [`Wanted`]: what a request asks for (an action of the policy file and its target).
-//! - [`Privilege`]: the policy (`/boot/etc/policy.conf`, [`sumi_policy`]) and the grants it
-//!   remembers per session. [`Privilege::decide`] takes the requester as the kernel's stamp
+//! - [`Privilege`]: the policy (`/boot/etc/policy.conf`, [`sumi_policy`]), the grants it
+//!   remembers per session and user, and the policy's names not found yet
+//!   ([`Privilege::names_due`]: looked up again, at most once every [`NAMES_RETRY_NS`], until
+//!   found, final review I2). [`Privilege::decide`] takes the requester as the kernel's stamp
 //!   says ([`Who`]) and the session `logind` names for the stamp's app, never anything the
 //!   request carries (Review Focus 4): the box goes on that session's screen, or on the screen
 //!   in front for a requester in no session. Root is asked like anyone (N10).
@@ -130,20 +132,83 @@ pub enum Decision {
     Ask(Ask),
 }
 
+/// How long after a lookup of the policy's names that did not find them all they are looked
+/// up again (final review I2): at most one round of lookups every 5 s, made by the request
+/// that finds it due.
+pub const NAMES_RETRY_NS: u64 = 5_000_000_000;
+
+/// What a round of the policy's name lookups is to log ([`Privilege::names_found`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Names {
+    /// These names (`group admin`, `user jeff`) were not found: their lines match nobody until
+    /// they are. Logged once for a stretch of rounds that miss the same names.
+    Missing(Vec<String>),
+    /// Every name is found now, after a stretch that missed some.
+    AllFound,
+}
+
 /// The policy and what it remembers.
 #[derive(Debug, Default)]
 pub struct Privilege {
     policy: Policy,
-    remember: Remember,
+    /// Keyed by the requester's app (its session's: app ids are never reused) and uid.
+    remember: Remember<(u64, u32)>,
+    /// When the policy's names were last looked up.
+    names_tried_ns: Option<u64>,
+    /// The names the last logged round missed (empty: none logged missing).
+    names_missing: Vec<String>,
 }
 
 impl Privilege {
-    /// With `policy` (its names resolved), remembering nothing yet.
+    /// With `policy` (its names resolved or not: [`Privilege::names_due`]), remembering
+    /// nothing yet.
     pub fn new(policy: Policy) -> Privilege {
         Privilege {
             policy,
             remember: Remember::default(),
+            names_tried_ns: None,
+            names_missing: Vec::new(),
         }
+    }
+
+    /// The user and group names to look up now, if any of the policy's is not found yet and
+    /// none was looked up in the last [`NAMES_RETRY_NS`] (taken as tried at `now_ns`, so only
+    /// one caller makes the round).
+    pub fn names_due(&mut self, now_ns: u64) -> Option<(Vec<String>, Vec<String>)> {
+        let (users, groups) = self.policy.unresolved();
+        if users.is_empty() && groups.is_empty() {
+            return None;
+        }
+        if self
+            .names_tried_ns
+            .is_some_and(|t| now_ns.saturating_sub(t) < NAMES_RETRY_NS)
+        {
+            return None;
+        }
+        self.names_tried_ns = Some(now_ns);
+        Some((users, groups))
+    }
+
+    /// The round's answers (`uids`, `gids`: the names found): the policy takes them; what to
+    /// log, if anything (at most once a stretch of rounds that miss the same names).
+    pub fn names_found(
+        &mut self,
+        uids: &BTreeMap<String, u32>,
+        gids: &BTreeMap<String, u32>,
+    ) -> Option<Names> {
+        let missing = self
+            .policy
+            .resolve(|n| uids.get(n).copied(), |n| gids.get(n).copied());
+        if missing.is_empty() {
+            let was = !self.names_missing.is_empty();
+            self.names_missing.clear();
+            return was.then_some(Names::AllFound);
+        }
+        if missing == self.names_missing {
+            return None;
+        }
+        self.names_missing = missing.clone();
+        Some(Names::Missing(missing))
     }
 
     /// What to do for `who` (the stamp), in `session` (`logind`'s answer for the stamp's app;
@@ -159,9 +224,7 @@ impl Privilege {
         let Some(rule) = self.policy.decide(action, who.uid, &who.all_groups()) else {
             return Decision::Refused;
         };
-        if let Some(s) = session
-            && self.remember.covers(s.session, action, now_ns)
-        {
+        if session.is_some() && self.remember.covers((who.app, who.uid), action, now_ns) {
             return Decision::Remembered(rule);
         }
         Decision::Ask(Ask {
@@ -175,17 +238,19 @@ impl Privilege {
         })
     }
 
-    /// `wanted` was granted under `rule` at `now_ns`: remembered for the session, if any.
+    /// `wanted` was granted to `who` under `rule` at `now_ns`: remembered for that user in
+    /// that session (its app), if it is in one.
     pub fn granted(
         &mut self,
+        who: &Who,
         session: Option<&SessionReply>,
         wanted: &Wanted,
         rule: &Rule,
         now_ns: u64,
     ) {
-        if let Some(s) = session {
+        if session.is_some() {
             self.remember
-                .grant(s.session, wanted.action(), now_ns, rule);
+                .grant((who.app, who.uid), wanted.action(), now_ns, rule);
         }
     }
 }
@@ -239,14 +304,52 @@ pub fn outcome_line(wanted: &Wanted, user: &str, outcome: &Outcome) -> String {
     format!("{} {} for {user}: {what}", wanted.action(), wanted.target())
 }
 
-/// The program `RUN_AS_ROOT` names, in `privd`'s view (which holds only `/boot`): a bare name
-/// is `/boot/bin`'s.
-pub fn program_path(path: &str) -> String {
-    if path.contains('/') {
-        path.to_string()
-    } else {
-        format!("/boot/bin/{path}")
+/// The program `RUN_AS_ROOT` names, in `privd`'s view: a bare name is `/boot/bin`'s; a path
+/// must be below `/boot/` with no `..` or empty part, else `None` (task 5 review M4: `privd`'s
+/// view also holds its admin paths, which it must never open as a program for someone).
+pub fn program_path(path: &str) -> Option<String> {
+    if path.is_empty() || path == ".." || path == "." {
+        return None;
     }
+    if !path.contains('/') {
+        return Some(format!("/boot/bin/{path}"));
+    }
+    let rest = path.strip_prefix("/boot/")?;
+    rest.split('/')
+        .all(|part| !part.is_empty() && part != "." && part != "..")
+        .then(|| path.to_string())
+}
+
+/// A `RUN_AS_ROOT`'s start-up message as the child gets it: its arguments after the program's
+/// own name, its environment and its working directory, all text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupParts {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: String,
+}
+
+/// `bytes` (a start-up message) read, or `None` if it does not decode or is not all text:
+/// read before any box is shown (task 5 review M3).
+pub fn startup_parts(bytes: &[u8]) -> Option<StartupParts> {
+    let startup = sumi_proto::startup::Startup::decode(bytes).ok()?;
+    let text = |b: &[u8]| std::str::from_utf8(b).ok().map(str::to_string);
+    let args = startup
+        .args
+        .iter()
+        .skip(1)
+        .map(|a| text(a))
+        .collect::<Option<Vec<_>>>()?;
+    let env = startup
+        .env
+        .iter()
+        .map(|(k, v)| Some((text(k)?, text(v)?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(StartupParts {
+        args,
+        env,
+        cwd: text(startup.cwd)?,
+    })
 }
 
 /// The requests waiting for a decision: at most one per requester's app, a session's (ruling

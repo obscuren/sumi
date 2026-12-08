@@ -9,8 +9,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use privd::{
-    Decision, How, Outcome, PasswordGrant, Pending, Privilege, Wanted, Who, device_grant,
-    outcome_line,
+    Decision, How, Names, Outcome, PasswordGrant, Pending, Privilege, Wanted, Who, device_grant,
+    outcome_line, startup_parts,
 };
 use sumi_abi::{LOG_INFO, LOG_WARN, OPENED_PROCESS_RIGHTS};
 use sumi_accounts::Zeroizing;
@@ -21,7 +21,6 @@ use sumi_proto::header::{Header, set_txid};
 use sumi_proto::privilege::{REQUEST, RUN_AS_ROOT, Request, RunAsRoot, RunAsRootReply};
 use sumi_proto::screen::{ANSWER_PASSWORD, Prompt, PromptReply};
 use sumi_proto::sessions::{SessionOf, SessionReply};
-use sumi_proto::startup::Startup;
 use sumi_proto::{
     BAD_MESSAGE, BUSY, CANCELLED, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error, kind,
 };
@@ -37,8 +36,9 @@ const MS: u64 = 1_000_000;
 const SECOND: u64 = 1_000 * MS;
 /// How long a call to a service (`nsd`, `logind`, `accountd`, `devd`) may take.
 const CALL_NS: u64 = 5 * SECOND;
-/// How long `accountd` may take to check a password (its rate limit may delay it).
-const VERIFY_NS: u64 = 30 * SECOND;
+/// How long `accountd` may take to check a password: its rate limit may delay a check by up
+/// to 30 s, and the check itself comes after (task 5 review M6).
+const VERIFY_NS: u64 = 60 * SECOND;
 /// How long the admin box may wait for the user before it counts as cancelled.
 const PROMPT_NS: u64 = 120 * SECOND;
 /// How long the services the policy's names need may take to appear at start.
@@ -180,6 +180,76 @@ impl Shared {
                 close(&got);
                 Err(format!("{path}: {}", StatusName(s)))
             }
+        }
+    }
+
+    /// Looks up the policy's names not found yet, if a round is due ([`Privilege::names_due`]:
+    /// at most one every `NAMES_RETRY_NS`, final review I2), waiting up to `open_ns` for
+    /// `/svc/accounts`; logs each stretch of names not found once (`… match nobody`) and
+    /// their being found.
+    fn refresh_names(&self, open_ns: u64) {
+        let due = match self.privilege.lock() {
+            Ok(mut p) => p.names_due(clock_get()),
+            Err(_) => None,
+        };
+        let Some((users, groups)) = due else {
+            return;
+        };
+        let (mut uids, mut gids) = (BTreeMap::new(), BTreeMap::new());
+        if let Ok((conn, _)) = ns::open_wait(self.view, ACCOUNTS_PATH, 0, deadline_after(open_ns)) {
+            let ask = |req: Result<Vec<u8>, String>| -> Option<Vec<u8>> {
+                let mut req = req.ok()?;
+                let mut reply = vec![0u8; REPLY_MAX];
+                let mut handles = [Handle(0); sumi_abi::MSG_MAX_HANDLES];
+                let info = call(
+                    conn,
+                    &mut req,
+                    &[],
+                    &mut reply,
+                    &mut handles,
+                    deadline_after(CALL_NS),
+                )
+                .ok()?;
+                close(&handles[..(info.handles as usize).min(handles.len())]);
+                reply.truncate(info.bytes as usize);
+                (Header::decode(&reply).ok()?.status == OK).then_some(reply)
+            };
+            for name in users {
+                let found = ask(encode(|b| LookupName { name: &name }.encode(b)))
+                    .and_then(|r| UserReply::decode(&r).ok().map(|u| u.user.uid));
+                if let Some(uid) = found {
+                    uids.insert(name, uid);
+                }
+            }
+            for name in groups {
+                let key = GroupKey::Name(&name);
+                let found = ask(encode(|b| GetGroup { key }.encode(b)))
+                    .and_then(|r| GroupReply::decode(&r).ok().map(|g| g.gid));
+                if let Some(gid) = found {
+                    gids.insert(name, gid);
+                }
+            }
+            close(&[conn]);
+        }
+        let news = match self.privilege.lock() {
+            Ok(mut p) => p.names_found(&uids, &gids),
+            Err(_) => None,
+        };
+        match news {
+            Some(Names::Missing(missing)) => {
+                for m in missing {
+                    self.say(
+                        LOG_WARN,
+                        format_args!(
+                            "{POLICY_PATH}: no {m}: its lines match nobody until it is found"
+                        ),
+                    );
+                }
+            }
+            Some(Names::AllFound) => {
+                self.say(LOG_INFO, format_args!("{POLICY_PATH}: every name found"));
+            }
+            None => {}
         }
     }
 
@@ -341,21 +411,16 @@ impl Shared {
     /// was started, `run` comes back with the error (its handles are the caller's again).
     fn run_as_root(&self, run: Run) -> Result<(u64, [Handle; 2]), (Status, String, Option<Run>)> {
         let [job, ns, tty, fd0, fd1, fd2] = run.handles;
-        let Ok(startup) = Startup::decode(&run.startup) else {
+        // Both were read before the box (task 5 review M3, M4); read again here, as the
+        // request was.
+        let (Some(parts), Some(path)) =
+            (startup_parts(&run.startup), privd::program_path(&run.path))
+        else {
             return Err((BAD_MESSAGE, "its start-up message".into(), Some(run)));
         };
-        let text = |b: &[u8]| std::str::from_utf8(b).map(str::to_string);
-        let args: Result<Vec<String>, _> = startup.args.iter().skip(1).map(|a| text(a)).collect();
-        let env: Result<Vec<(String, String)>, _> = startup
-            .env
-            .iter()
-            .map(|(k, v)| Ok::<_, std::str::Utf8Error>((text(k)?, text(v)?)))
-            .collect();
-        let (Ok(args), Ok(env), Ok(cwd)) = (args, env, text(startup.cwd)) else {
-            return Err((BAD_MESSAGE, "its start-up message".into(), Some(run)));
-        };
+        let privd::StartupParts { args, env, cwd } = parts;
         // A failed spawn consumes the handles given (`std` 7b follow-up).
-        let spawned = Command::new(privd::program_path(&run.path))
+        let spawned = Command::new(path)
             .args(args)
             .env_clear()
             .envs(env)
@@ -542,6 +607,8 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
         Ok(s) => s,
         Err(why) => return ended(&mut run, &user, Outcome::Failed(why), UNAVAILABLE),
     };
+    // The policy's names not found yet are looked up again first (final review I2).
+    shared.refresh_names(CALL_NS);
     let decision = match shared.privilege.lock() {
         Ok(p) => p.decide(&who, session.as_ref(), &wanted, clock_get()),
         Err(_) => Decision::Refused,
@@ -615,7 +682,7 @@ fn decide(shared: &Shared, job: Job, watch: &Watch) -> (Reply, Option<Adopt>) {
     match granted {
         Ok((pid, handles)) => {
             if let Ok(mut p) = shared.privilege.lock() {
-                p.granted(session.as_ref(), &wanted, &rule, clock_get());
+                p.granted(&who, session.as_ref(), &wanted, &rule, clock_get());
             }
             shared.say(
                 LOG_INFO,
@@ -871,6 +938,13 @@ impl Handler for Privd {
                         return Some(reply);
                     }
                 };
+                // A program outside `/boot`, or a start-up message that does not read, is
+                // refused before any box (task 5 review M3, M4), the handles given back.
+                if privd::program_path(r.path).is_none() || startup_parts(r.startup).is_none() {
+                    let mut reply = Reply::status(&header, BAD_MESSAGE);
+                    reply.handles = handles.to_vec();
+                    return Some(reply);
+                }
                 self.start(Job {
                     conn,
                     header,
@@ -929,9 +1003,9 @@ fn finish(server: &mut Server, privd: &mut Privd, d: Done) {
     server.send_reply(d.conn, reply, privd);
 }
 
-/// The policy file, its names resolved on `/svc/accounts`; empty (refusing everything) if it
-/// cannot be read or parsed.
-fn load_policy(log: Handle, view: Handle) -> Privilege {
+/// The policy file, its names not looked up yet ([`Shared::refresh_names`]); empty (refusing
+/// everything) if it cannot be read or parsed.
+fn load_policy(log: Handle) -> Privilege {
     let say = |level, args: std::fmt::Arguments<'_>| {
         let _ = log_write(log, level, &args.to_string());
     };
@@ -945,58 +1019,16 @@ fn load_policy(log: Handle, view: Handle) -> Privilege {
             return Privilege::default();
         }
     };
-    let mut policy = match sumi_policy::parse(&text) {
-        Ok(p) => p,
+    match sumi_policy::parse(&text) {
+        Ok(p) => Privilege::new(p),
         Err((line, e)) => {
             say(
                 LOG_WARN,
                 format_args!("{POLICY_PATH} line {line}: {e:?}; refusing everything"),
             );
-            return Privilege::default();
+            Privilege::default()
         }
-    };
-    let accounts = ns::open_wait(view, ACCOUNTS_PATH, 0, deadline_after(START_NS))
-        .ok()
-        .map(|(c, _)| c);
-    let ask = |req: Result<Vec<u8>, String>| -> Option<Vec<u8>> {
-        let conn = accounts?;
-        let mut req = req.ok()?;
-        let mut reply = vec![0u8; REPLY_MAX];
-        let mut handles = [Handle(0); sumi_abi::MSG_MAX_HANDLES];
-        let info = call(
-            conn,
-            &mut req,
-            &[],
-            &mut reply,
-            &mut handles,
-            deadline_after(CALL_NS),
-        )
-        .ok()?;
-        close(&handles[..(info.handles as usize).min(handles.len())]);
-        reply.truncate(info.bytes as usize);
-        (Header::decode(&reply).ok()?.status == OK).then_some(reply)
-    };
-    let missing = policy.resolve(
-        |name| {
-            let r = ask(encode(|b| LookupName { name }.encode(b)))?;
-            UserReply::decode(&r).ok().map(|u| u.user.uid)
-        },
-        |name| {
-            let key = GroupKey::Name(name);
-            let r = ask(encode(|b| GetGroup { key }.encode(b)))?;
-            GroupReply::decode(&r).ok().map(|g| g.gid)
-        },
-    );
-    if let Some(c) = accounts {
-        close(&[c]);
     }
-    for m in missing {
-        say(
-            LOG_WARN,
-            format_args!("{POLICY_PATH}: no {m}: its lines match nobody"),
-        );
-    }
-    Privilege::new(policy)
 }
 
 pub fn main() -> ExitCode {
@@ -1021,7 +1053,7 @@ pub fn main() -> ExitCode {
         say(format_args!("no view"));
         return ExitCode::from(2);
     };
-    let privilege = load_policy(log, view);
+    let privilege = load_policy(log);
     let Ok(mut server) = Server::new(port, outgoing) else {
         say(format_args!("cannot serve /svc/privilege"));
         return ExitCode::from(2);
@@ -1041,6 +1073,9 @@ pub fn main() -> ExitCode {
         pending: Pending::default(),
         busy: 0,
     };
+    // The policy's names, waiting up to `START_NS` for `/svc/accounts`; any not found are
+    // looked up again later (final review I2).
+    privd.shared.refresh_names(START_NS);
     loop {
         let packet = match port_wait(port, WAIT_FOREVER) {
             Ok(p) => p,

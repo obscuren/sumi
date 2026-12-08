@@ -224,8 +224,10 @@ impl Policy {
         &self.lines
     }
 
-    /// Finds each line's user and group ids with `uid_of` and `gid_of` (asked once a name);
-    /// returns the names not found (`user NAME`, `group NAME`), which match nobody.
+    /// Finds the user and group ids of the lines not found yet with `uid_of` and `gid_of`
+    /// (a line found keeps its id and is not asked again); returns the names still not found
+    /// (`user NAME`, `group NAME`), which match nobody until a later `resolve` finds them
+    /// (final review I2: `privd` asks again while any is missing).
     pub fn resolve(
         &mut self,
         uid_of: impl Fn(&str) -> Option<u32>,
@@ -233,14 +235,14 @@ impl Policy {
     ) -> Vec<String> {
         let mut missing = Vec::new();
         for l in &mut self.lines {
-            if let Some(name) = &l.user {
+            if let (Some(name), None | Some(None)) = (&l.user, l.uid) {
                 let id = uid_of(name);
                 if id.is_none() {
                     missing.push(format!("user {name}"));
                 }
                 l.uid = Some(id);
             }
-            if let Some(name) = &l.group {
+            if let (Some(name), None | Some(None)) = (&l.group, l.gid) {
                 let id = gid_of(name);
                 if id.is_none() {
                     missing.push(format!("group {name}"));
@@ -253,6 +255,24 @@ impl Policy {
         missing
     }
 
+    /// The user names and the group names no id was found for yet (each once, sorted).
+    pub fn unresolved(&self) -> (Vec<String>, Vec<String>) {
+        let (mut users, mut groups) = (Vec::new(), Vec::new());
+        for l in &self.lines {
+            if let (Some(name), None | Some(None)) = (&l.user, l.uid) {
+                users.push(name.clone());
+            }
+            if let (Some(name), None | Some(None)) = (&l.group, l.gid) {
+                groups.push(name.clone());
+            }
+        }
+        for list in [&mut users, &mut groups] {
+            list.sort();
+            list.dedup();
+        }
+        (users, groups)
+    }
+
     /// What the first line for `action` that matches the user `uid` in `groups` (its primary
     /// group and the others) says; `None`: refused.
     pub fn decide(&self, action: &str, uid: u32, groups: &[u32]) -> Option<Rule> {
@@ -263,15 +283,26 @@ impl Policy {
     }
 }
 
-/// The grants remembered (`remember=`): per session and action, until a time on the monotonic
-/// clock. At most [`Remember::MAX`]: past that the one remembered longest ago gives way.
-#[derive(Debug, Default)]
-pub struct Remember {
-    /// `(session, action, until_ns)`, oldest first.
-    grants: VecDeque<(u32, String, u64)>,
+/// The grants remembered (`remember=`): per holder and action, until a time on the monotonic
+/// clock. The holder `K` is the caller's: `privd` names the requester's app (its session's,
+/// which no later session shares: app ids are never reused) and uid, the spec's "that user in
+/// that session" (task 5 review M2). At most [`Remember::MAX`]: past that the one remembered
+/// longest ago gives way.
+#[derive(Debug)]
+pub struct Remember<K> {
+    /// `(holder, action, until_ns)`, oldest first.
+    grants: VecDeque<(K, String, u64)>,
 }
 
-impl Remember {
+impl<K> Default for Remember<K> {
+    fn default() -> Self {
+        Remember {
+            grants: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: PartialEq> Remember<K> {
     /// The most grants remembered at once.
     pub const MAX: usize = 64;
 
@@ -285,11 +316,11 @@ impl Remember {
         self.grants.is_empty()
     }
 
-    /// `action` was granted in `session` at `now_ns` under `rule`: remembered for its
+    /// `action` was granted to `holder` at `now_ns` under `rule`: remembered for its
     /// `remember` (nothing for 0).
-    pub fn grant(&mut self, session: u32, action: &str, now_ns: u64, rule: &Rule) {
+    pub fn grant(&mut self, holder: K, action: &str, now_ns: u64, rule: &Rule) {
         self.grants
-            .retain(|(s, a, until)| !(*s == session && a == action) && *until > now_ns);
+            .retain(|(s, a, until)| !(*s == holder && a == action) && *until > now_ns);
         if rule.remember_ns == 0 {
             return;
         }
@@ -297,18 +328,18 @@ impl Remember {
             self.grants.pop_front();
         }
         let until = now_ns.saturating_add(rule.remember_ns);
-        self.grants.push_back((session, action.to_string(), until));
+        self.grants.push_back((holder, action.to_string(), until));
     }
 
-    /// Whether a grant of `action` in `session` covers `now_ns`.
-    pub fn covers(&self, session: u32, action: &str, now_ns: u64) -> bool {
+    /// Whether a grant of `action` to `holder` covers `now_ns`.
+    pub fn covers(&self, holder: K, action: &str, now_ns: u64) -> bool {
         self.grants
             .iter()
-            .any(|(s, a, until)| *s == session && a == action && now_ns < *until)
+            .any(|(s, a, until)| *s == holder && a == action && now_ns < *until)
     }
 
-    /// `session` ended: its grants go.
-    pub fn forget(&mut self, session: u32) {
-        self.grants.retain(|(s, _, _)| *s != session);
+    /// `holder` is gone: its grants go.
+    pub fn forget(&mut self, holder: K) {
+        self.grants.retain(|(s, _, _)| *s != holder);
     }
 }
