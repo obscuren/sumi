@@ -7,7 +7,7 @@
 //! - applies narrowing (`only`, and the user's `always` rules): on the host it
 //!   records what the program would get and says it isn't enforced.
 //!
-//! In phase 7 the Sumi launcher goes here.
+//! On Sumi the inner launcher is [`crate::sumi::SumiLauncher`] (plan 7e).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -221,6 +221,14 @@ impl<L: ProcessLauncher> ProcessTracker for FudeLauncher<L> {
     }
 }
 
+/// Stops the process `pid` this launcher started.
+#[cfg(target_os = "sumi")]
+fn kill(pid: i32) {
+    crate::sumi::kill(pid);
+}
+
+/// Stops the process `pid` this launcher started.
+#[cfg(not(target_os = "sumi"))]
 fn kill(pid: i32) {
     // SAFETY: kill(2) with a pid this launcher started; no memory is touched.
     // If the process already exited (and was reaped), this fails harmlessly

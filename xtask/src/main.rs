@@ -1151,7 +1151,8 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 }
 
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
-/// (`user/testconf/accounts`: root, `test` and `guest`), `ramfsd` makes their homes, and
+/// (`user/testconf/accounts`: root, `test`, `guest` and Fude's `shelltest`, which the fude
+/// boot logs in, [`FUDE_BOOT`]), `ramfsd` makes their homes, and
 /// `verifytest` checks `test`'s password right (uid 1000) and wrong (`AccessDenied`) on the
 /// verify connection and finds the hash file nowhere under `/boot` (invariant A1). The
 /// fixture's password appears in no line of the boot (A1, ruling T4-I1).
@@ -1204,12 +1205,12 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "accountd",
-        text: "3 users, 4 groups",
+        text: "4 users, 5 groups",
     },
-    // Plan 7d Task 3: homes for root, `test` and `guest`.
+    // Plan 7d Task 3: homes for root, `test`, `guest` and `shelltest` (plan 7e, ruling L24).
     qemu::Step::Seen {
         tag: "ramfsd",
-        text: "3 homes; 64 MiB and at most 43662 files per user",
+        text: "4 homes; 64 MiB and at most 43662 files per user",
     },
     // Plan 7d Task 2: the verify connection, and the hash file hidden.
     qemu::Step::Seen {
@@ -1777,6 +1778,24 @@ const LOGIN_BOOT_TIMEOUT: u64 = 300;
 /// test fixture's accounts and `user/testconf/console.conf`) at 1920×1200 in `place`, with a
 /// QEMU monitor, and checks [`LOGIN_BOOT`].
 fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    monitored_login_boot(
+        place,
+        image,
+        LOGIN_BOOT,
+        &fail_on(LOGIN_BOOT_FAIL_ON),
+        LOGIN_BOOT_TIMEOUT,
+    )
+}
+
+/// Boots the login image (`image`) at the consoles' size in `place`, with a QEMU monitor, and
+/// checks `script`, failing on `fail` or after `timeout` seconds.
+fn monitored_login_boot(
+    place: &Place,
+    image: &image::Image,
+    script: &[qemu::Step],
+    fail: &[(&str, &str)],
+    timeout: u64,
+) -> Result<(), String> {
     let resolution = services_resolution(image::Ramdisk::Login);
     image::assemble(place.root, image, "", resolution, &place.files)?;
     let dir = place
@@ -1790,12 +1809,183 @@ fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
         .arg(format!("unix:{},server,nowait", monitor.display()));
     qemu::run_until(
         cmd,
-        LOGIN_BOOT,
-        &fail_on(LOGIN_BOOT_FAIL_ON),
+        script,
+        fail,
         false,
-        Duration::from_secs(LOGIN_BOOT_TIMEOUT),
+        Duration::from_secs(timeout),
         Some(&monitor),
         &place.console,
+    )
+}
+
+/// The fude boot's script (plan 7e; rulings L24, L25): the login image again, beside the login
+/// boot. It waits for the services and console 2's dialogue as [`LOGIN_BOOT`] does (the
+/// fixture's password forbidden in every line), logs `shelltest` in on console 2, whose shell
+/// is Fude, and types command lines into Fude, each only after the last one's `checker` line
+/// (ruling L13): what they write to `/tmp/*.out` reaches the log as `checker  <file>: <line>`.
+/// Nothing ends the session until `exit` does.
+const FUDE_BOOT: &[qemu::Step] = &[
+    qemu::Step::Forbid {
+        tag: "",
+        text: "sumi-test-password",
+    },
+    qemu::Step::Expect {
+        tag: "nsd",
+        text: "namespace up",
+    },
+    qemu::Step::Seen {
+        tag: "logind",
+        text: "5 session slots reserved",
+    },
+    qemu::Step::Seen {
+        tag: "accountd",
+        text: "4 users, 5 groups",
+    },
+    qemu::Step::Seen {
+        tag: "ramfsd",
+        text: "4 homes; 64 MiB and at most 43662 files per user",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "claimed the screen 1920x1200",
+    },
+    // Keys typed before `dispd` reads the keyboard would be lost.
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "keyboard open",
+    },
+    qemu::Step::Seen {
+        tag: "console2",
+        text: "attached 2",
+    },
+    qemu::Step::Await {
+        tag: "dispd",
+        text: "screen 2 mark login",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    qemu::Step::Type("shelltest\n"),
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::ExpectAtMost {
+        tag: "accountd",
+        text: "verify took",
+        max: LOGIN_CHECK_MS_MAX,
+        warn: Some(LOGIN_CHECK_MS_WARN),
+    },
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "session 1 is app ",
+    },
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "shelltest logged in on 2 (session 1)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "screen 2 user shelltest",
+    },
+    // Fude stays up until `exit`.
+    qemu::Step::Forbid {
+        tag: "logind",
+        text: "session 1 ended",
+    },
+    // Plan 7e Task 2: a builtin's redirect, typed before the editor may be reading (ruling L13:
+    // `consoled` hands a typed line on when the editor turns raw).
+    qemu::Step::Type("echo hello-from-fude > /tmp/fude.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "fude.out: hello-from-fude",
+    },
+    qemu::Step::Type("cd /tmp; pwd > /tmp/pwd.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "pwd.out: /tmp",
+    },
+    // Ruling L8: the interpreter's stack and the blocking threads' hold what brush allows:
+    // recursion past `FUNCTION_DEPTH_MAX` is an error, not an overflow (`killed by #` fails
+    // the boot), a function recursing in a command substitution runs, and so do command
+    // substitutions nested 24 deep (28 fit a session's memory, 31 are refused `NoMemory`).
+    qemu::Step::Type("f() { f; }; f; echo depth $? > /tmp/depth.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "depth.out: depth 1",
+    },
+    qemu::Step::Type(
+        "g() { if [ $1 -gt 0 ]; then g $(($1-1)); else echo bottom; fi; }; echo $(g 11) > /tmp/sub.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "sub.out: bottom",
+    },
+    qemu::Step::Type(
+        "s=ok; i=0; while [ $i -lt 24 ]; do s=\"\\$(echo $s)\"; i=$((i+1)); done; eval \"echo nested $s\" > /tmp/nest.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "nest.out: nested ok",
+    },
+    qemu::Step::Allow {
+        tag: "logind",
+        text: "session 1 ended",
+    },
+    qemu::Step::Type("exit\n"),
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "session 1 ended",
+    },
+];
+
+/// Lines that fail the fude boot at once (besides [`SERVICES_FAIL_ON`]; ruling L25): the login
+/// boot's, and any program killed by a fault (Fude's stack overflowing its guard page, say).
+const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
+    ("verifytest", "FAILED"),
+    ("checker", "FAILED"),
+    ("checker", "log incomplete"),
+    ("ramfsd", "no home for"),
+    ("dispd", "does not match"),
+    ("dispd", "panicked"),
+    ("dispd", "cannot read its buffer"),
+    ("init", "dispd crashed (exited"),
+    ("init", "devd crashed"),
+    ("init", "logscreen crashed"),
+    ("init", "accountd crashed"),
+    ("init", "ramfsd crashed"),
+    ("init", "logind crashed"),
+    ("init", "logind ended"),
+    ("init", "privd crashed"),
+    ("init", "privd ended"),
+    ("privd", "failed ("),
+    ("privd", "refusing everything"),
+    ("privd", "match nobody"),
+    ("init", "consoles crashed"),
+    ("init", "checker crashed"),
+    ("init", "checker ended"),
+    ("init", "verifytest crashed"),
+    ("consoles", " crashed ("),
+    ("logind", "no probe"),
+    ("logind", "the probe"),
+    ("logind", "no session slots"),
+    ("logind", "a session slot:"),
+    ("", "cannot start "),
+    ("", "gave up on "),
+    ("", "killed by #"),
+];
+
+/// Seconds the fude boot may take (ruling L25).
+const FUDE_BOOT_TIMEOUT: u64 = 300;
+
+/// Boots the login image (`image`) at 1920×1200 in `place`, with a QEMU monitor, and checks
+/// [`FUDE_BOOT`] (ruling L25: beside the login boot, from the same image).
+fn fude_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    monitored_login_boot(
+        place,
+        image,
+        FUDE_BOOT,
+        &fail_on(FUDE_BOOT_FAIL_ON),
+        FUDE_BOOT_TIMEOUT,
     )
 }
 
@@ -1820,8 +2010,8 @@ impl ServiceImages {
 }
 
 /// The normal boot check ([`normal_boot_check`]), the services boot ([`services_boot_check`]),
-/// the consoles boot ([`consoles_boot_check`]) and the login boot ([`login_boot_check`]) as
-/// test boots.
+/// the consoles boot ([`consoles_boot_check`]), the login boot ([`login_boot_check`]) and the
+/// fude boot ([`fude_boot_check`], from the login boot's image) as test boots.
 fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> Vec<BootTask<'a>> {
     let ServiceImages {
         normal,
@@ -1858,10 +2048,17 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             }
             Ok(())
         }),
+        boot(root, live, "fude".into(), move |_, place, o| {
+            match fude_boot_check(place, login) {
+                Ok(()) => o.pass("xtask: fude boot passed".into()),
+                Err(e) => o.fail(format!("xtask: fude boot failed: {e}")),
+            }
+            Ok(())
+        }),
     ]
 }
 
-/// `cargo xtask test --boots`: only the normal, services, consoles and login boots (at most
+/// `cargo xtask test --boots`: only the normal, services, consoles, login and fude boots (at most
 /// `jobs` at once), for running them again and again (no host tests, no ktests).
 fn boots(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     let started = Instant::now();
@@ -2142,6 +2339,14 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
         eprintln!("xtask: user-std host tests failed, kernel tests skipped");
         return Ok(ExitCode::FAILURE);
     }
+    let fude = fude_host_tests_command(&cargo)
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("failed to run cargo test for fude: {e}"))?;
+    if !fude.success() {
+        eprintln!("xtask: fude host tests failed, kernel tests skipped");
+        return Ok(ExitCode::FAILURE);
+    }
     if let Err(e) = image::clippy(root) {
         eprintln!("xtask: kernel clippy failed, kernel tests skipped: {e}");
         return Ok(ExitCode::FAILURE);
@@ -2314,6 +2519,21 @@ fn user_std_host_tests(root: &Path, cargo: &str) -> Result<bool, String> {
         .status()
         .map_err(|e| format!("failed to run cargo test for user-std: {e}"))?;
     Ok(status.success())
+}
+
+/// The host test steps `test` runs before any build, in order: the root workspace, `user-std`'s
+/// ([`user_std_host_tests`]) and Fude's ([`fude_host_tests_command`]; plan 7e ruling L23).
+#[cfg(test)]
+const HOST_TEST_STEPS: [&str; 3] = ["root", "user-std", "fude"];
+
+/// Fude's host tests: its own workspace, offline, in the ignored `target/`. `cargo` is the one
+/// running xtask, so the root's pinned toolchain (1.98) runs them; brush's suite stays outside
+/// (it needs bash 5 and a serial run, ruling L22).
+fn fude_host_tests_command(cargo: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(cargo);
+    cmd.args(["test", "--offline", "--manifest-path", "fude/Cargo.toml"])
+        .args(["--target-dir", "target/fude-host"]);
+    cmd
 }
 
 /// The boot of the `should_panic` test `name` (ktest kernel `kt`): it must exit successfully
@@ -2637,6 +2857,30 @@ mod tests {
 
     /// The login boot types only what its keys can (`qemu::type_keys`), and only after
     /// console 2's dialogue holds its input.
+    /// Ruling L23: `cargo xtask test` runs Fude's host tests (after `user-std`'s), with the
+    /// stable toolchain, offline, in the ignored `target/`.
+    #[test]
+    fn the_host_tests_run_fude_too() {
+        assert_eq!(HOST_TEST_STEPS, ["root", "user-std", "fude"]);
+        let cmd = fude_host_tests_command("/bin/cargo");
+        assert_eq!(cmd.get_program(), "/bin/cargo");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "test",
+                "--offline",
+                "--manifest-path",
+                "fude/Cargo.toml",
+                "--target-dir",
+                "target/fude-host"
+            ]
+        );
+    }
+
     #[test]
     fn the_login_boot_types_what_it_can() {
         let mut marked = false;
@@ -2653,6 +2897,74 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// The fude boot (ruling L25) types only after console 2's dialogue holds its input, only
+    /// keys QEMU can send, and each command line only after the previous line's `checker`
+    /// result (ruling L13); it logs `shelltest` in, whose shell is Fude (L24).
+    #[test]
+    fn the_fude_boot_types_what_it_can() {
+        let mut marked = false;
+        let mut logged_in = false;
+        let mut answered = true;
+        for step in FUDE_BOOT {
+            match step {
+                qemu::Step::Await {
+                    tag: "dispd",
+                    text: "screen 2 mark login",
+                } => marked = true,
+                qemu::Step::Expect {
+                    tag: "logind",
+                    text: "shelltest logged in on 2 (session 1)",
+                } => logged_in = true,
+                qemu::Step::Expect { tag: "checker", .. } => answered = true,
+                qemu::Step::Type(text) => {
+                    assert!(marked, "{text:?} typed before the dialogue");
+                    assert!(qemu::type_keys(text).is_ok(), "{text:?}");
+                    if logged_in {
+                        assert!(answered, "{text:?} typed before the last line's answer");
+                        answered = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(logged_in, "shelltest never logs in");
+        assert!(matches!(
+            FUDE_BOOT.last(),
+            Some(qemu::Step::Expect {
+                tag: "logind",
+                text: "session 1 ended"
+            })
+        ));
+    }
+
+    /// No line the fude boot waits for would fail it.
+    #[test]
+    fn the_fude_boot_never_fails_on_what_it_expects() {
+        let fail = [FUDE_BOOT_FAIL_ON, SERVICES_FAIL_ON].concat();
+        for step in FUDE_BOOT {
+            let (tag, text) = match *step {
+                qemu::Step::Expect { tag, text }
+                | qemu::Step::Seen { tag, text }
+                | qemu::Step::Await { tag, text }
+                | qemu::Step::SeenAfter { tag, text }
+                | qemu::Step::ExpectAtMost { tag, text, .. } => (tag, text),
+                _ => continue,
+            };
+            for &(t, x) in &fail {
+                assert!(
+                    !((t.is_empty() || t == tag) && text.contains(x)),
+                    "{tag}  {text:?} fails on ({t:?}, {x:?})"
+                );
+            }
+        }
+        // Ruling L25: the login boot's lines, and a program of the session killed by a fault.
+        for line in LOGIN_BOOT_FAIL_ON {
+            assert!(FUDE_BOOT_FAIL_ON.contains(line), "{line:?}");
+        }
+        assert!(FUDE_BOOT_FAIL_ON.contains(&("", "killed by #")));
+        assert_eq!(FUDE_BOOT_TIMEOUT, 300);
     }
 
     /// No line the login boot waits for would fail it: no fail-on text of its tag (or of any

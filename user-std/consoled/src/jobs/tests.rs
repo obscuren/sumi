@@ -123,6 +123,47 @@ fn background_reader_waits() {
     assert!(got(&outs, a, Target::Stdin).is_empty());
 }
 
+/// Plan 7e ruling L13: a line half typed in canonical mode goes to the job's input when the
+/// job turns raw (as Linux does when `ICANON` is cleared), not dropped: keys typed before a
+/// shell's editor starts reach the editor. The other way, and a switch that keeps the mode,
+/// hands nothing on.
+#[test]
+fn raw_switch_keeps_typed_line() {
+    let mut jobs = Jobs::new();
+    let job = jobs.open().unwrap();
+    jobs.set_front(job).unwrap();
+    let outs = type_text(&mut jobs, "echo hi");
+    assert!(got(&outs, job, Target::Stdin).is_empty(), "cooked: not yet");
+    let outs = jobs.set_modes(job, Modes::RAW).unwrap();
+    assert_eq!(got(&outs, job, Target::Stdin), b"echo hi");
+    assert_eq!(inputs(&outs), 1);
+    // Raw: each key goes on as it comes, after the line.
+    let outs = type_text(&mut jobs, "!");
+    assert_eq!(got(&outs, job, Target::Stdin), b"!");
+    // Raw to cooked, and cooked to cooked: nothing to hand on.
+    assert_eq!(jobs.set_modes(job, Modes::COOKED), Ok(Vec::new()));
+    let outs = type_text(&mut jobs, "ab");
+    assert!(got(&outs, job, Target::Stdin).is_empty());
+    let echo_off = Modes {
+        echo: false,
+        ..Modes::COOKED
+    };
+    assert_eq!(jobs.set_modes(job, echo_off), Ok(Vec::new()));
+    // The line is still there, and goes with the next switch to raw: to the job's
+    // `OpenInput` stream once it has one.
+    jobs.open_input(job).unwrap();
+    let outs = jobs.set_modes(job, Modes::RAW).unwrap();
+    assert_eq!(got(&outs, job, Target::OpenInput), b"ab");
+    assert!(got(&outs, job, Target::Stdin).is_empty());
+    // A refused switch keeps the line for the job in front.
+    let other = jobs.open().unwrap();
+    jobs.set_modes(job, Modes::COOKED).unwrap();
+    type_text(&mut jobs, "z");
+    assert_eq!(jobs.set_modes(other, Modes::RAW), Err(Refused::NotInFront));
+    let outs = jobs.set_modes(job, Modes::RAW).unwrap();
+    assert_eq!(got(&outs, job, Target::OpenInput), b"z");
+}
+
 /// Mode changes and `OpenInput` from a job not in front are refused (spec §12.2); reading
 /// the modes is not.
 #[test]
@@ -134,7 +175,7 @@ fn mode_change_refused_from_background() {
     assert_eq!(jobs.set_modes(b, Modes::RAW), Err(Refused::NotInFront));
     assert_eq!(jobs.open_input(b), Err(Refused::NotInFront));
     assert_eq!(jobs.job_modes(b), Some(Modes::COOKED));
-    assert_eq!(jobs.set_modes(a, Modes::RAW), Ok(()));
+    assert_eq!(jobs.set_modes(a, Modes::RAW), Ok(Vec::new()));
     assert_eq!(jobs.modes(), Modes::RAW);
     assert_eq!(jobs.set_modes(99, Modes::RAW), Err(Refused::NoSuchJob));
     // A job's modes stay its own when another is put in front.
@@ -263,8 +304,7 @@ fn random_sequences_hold_the_rules() {
                     keys_as_events: m & 4 != 0,
                     map_newline: m & 8 != 0,
                 };
-                let _ = jobs.set_modes(job, modes);
-                Vec::new()
+                jobs.set_modes(job, modes).unwrap_or_default()
             }
             3 => {
                 let _ = jobs.open_input(job);

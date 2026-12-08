@@ -1,5 +1,7 @@
 # Fude (筆), Sumi's shell: the Sumi layer on top of brush (third_party/brush).
-# Host-only for now; its own workspace so the kernel workspace is unaffected.
+# Its own workspace, so the kernel workspace is unaffected. One source tree for the Mac and
+# Sumi (plan 7e): every Sumi part is behind `cfg(target_os = "sumi")`. xtask builds it for
+# `x86_64-unknown-sumi` with the `std` toolchain into `target/fude-sumi` (`/boot/bin/fude`).
 # See docs/superpowers/plans/fude-host-notes.md.
 [workspace]
 
@@ -17,16 +19,35 @@ path = "src/main.rs"
 [dependencies]
 brush-core = { path = "../third_party/brush/brush-core" }
 brush-builtins = { path = "../third_party/brush/brush-builtins" }
-# Fude's editor is reedline (src/editor); brush's own (vt) is the fallback.
+# On the Mac Fude's editor is reedline (src/editor) and brush's own (vt) the fallback; on Sumi
+# brush's own is the editor (consoles spec §13).
 brush-interactive = { path = "../third_party/brush/brush-interactive", features = ["vt", "highlighting", "completion"] }
 brush-parser = { path = "../third_party/brush/brush-parser" }
-reedline = "0.53.0"
-crossterm = "0.29.0"
-libc = "0.2.183"
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync", "time"] }
-hostname = "0.4.2"
+# On Sumi, tokio's `rt`, `sync`, `macros` and `io-util` only (spec §13): its I/O driver and
+# timers are Unix's and Windows'; Fude's reactor (src/sumi/reactor.rs) does their work.
+tokio = { version = "1.52.3", features = ["rt", "macros", "sync", "io-util"] }
 nu-ansi-term = "0.50.3"
 sumi-style = { path = "../crates/sumi-style" }
 
+[target.'cfg(not(target_os = "sumi"))'.dependencies]
+reedline = "0.53.0"
+crossterm = "0.29.0"
+libc = "0.2.183"
+hostname = "0.4.2"
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "time"] }
+
+# Sumi's system calls and protocols (`sumi-rt` without its heap, as every `std` program links
+# it), and `getrandom`'s custom backend over `random_get` (ruling L2).
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-abi = { path = "../crates/sumi-abi" }
+sumi-proto = { path = "../crates/sumi-proto" }
+sumi-rt = { path = "../user/sumi-rt", features = ["std"] }
+getrandom = "0.4.4"
+
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
+# does not know the value (ruling L3).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

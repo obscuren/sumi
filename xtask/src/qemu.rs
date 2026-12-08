@@ -400,8 +400,8 @@ pub enum Step<'a> {
     /// run needs a monitor socket. Consecutive commands go [`MONITOR_GAP`] apart.
     Monitor(&'a str),
     /// Type this text on the QEMU monitor once the steps before it are met: one `sendkey` a
-    /// character ([`type_keys`]: lower-case letters, digits, `-`, space and `\n` for Return),
-    /// each [`MONITOR_GAP`] apart (plan 7d Task 4).
+    /// character ([`type_keys`]: printable ASCII and `\n` for Return), each held
+    /// [`TYPE_HOLD_MS`] and [`TYPE_GAP`] apart (plan 7d Task 4, ruling L26).
     Type(&'a str),
     /// The next ordered step must be met within this many seconds of the steps before it
     /// (wall-clock time); met as soon as it is reached.
@@ -426,21 +426,65 @@ pub enum Step<'a> {
     Allow { tag: &'a str, text: &'a str },
 }
 
-/// The `sendkey` commands that type `text`: one a character, or the first character no key
-/// types.
+/// The `sendkey` commands that type `text`: one a character, held [`TYPE_HOLD_MS`], or the
+/// first character no key types. Every printable ASCII character and `\n` (Return) types, on
+/// the `us` layout (ruling L26): the shifted ones as `shift-<key>`.
 pub fn type_keys(text: &str) -> Result<Vec<String>, char> {
     text.chars()
         .map(|c| {
             let key = match c {
                 'a'..='z' | '0'..='9' => c.to_string(),
-                '-' => "minus".into(),
+                'A'..='Z' => format!("shift-{}", c.to_ascii_lowercase()),
                 ' ' => "spc".into(),
                 '\n' => "ret".into(),
-                _ => return Err(c),
+                _ => match punctuation(c) {
+                    Some((key, false)) => key.into(),
+                    Some((key, true)) => format!("shift-{key}"),
+                    None => return Err(c),
+                },
             };
-            Ok(format!("sendkey {key}"))
+            Ok(format!("sendkey {key} {TYPE_HOLD_MS}"))
         })
         .collect()
+}
+
+/// The `us` key (QEMU's name) that types the punctuation character `c`, and whether with Shift.
+fn punctuation(c: char) -> Option<(&'static str, bool)> {
+    Some(match c {
+        '-' => ("minus", false),
+        '_' => ("minus", true),
+        '=' => ("equal", false),
+        '+' => ("equal", true),
+        '[' => ("bracket_left", false),
+        '{' => ("bracket_left", true),
+        ']' => ("bracket_right", false),
+        '}' => ("bracket_right", true),
+        '\\' => ("backslash", false),
+        '|' => ("backslash", true),
+        ';' => ("semicolon", false),
+        ':' => ("semicolon", true),
+        '\'' => ("apostrophe", false),
+        '"' => ("apostrophe", true),
+        ',' => ("comma", false),
+        '<' => ("comma", true),
+        '.' => ("dot", false),
+        '>' => ("dot", true),
+        '/' => ("slash", false),
+        '?' => ("slash", true),
+        '`' => ("grave_accent", false),
+        '~' => ("grave_accent", true),
+        '!' => ("1", true),
+        '@' => ("2", true),
+        '#' => ("3", true),
+        '$' => ("4", true),
+        '%' => ("5", true),
+        '^' => ("6", true),
+        '&' => ("7", true),
+        '*' => ("8", true),
+        '(' => ("9", true),
+        ')' => ("0", true),
+        _ => return None,
+    })
 }
 
 /// The number right after `text` in `line` (spaces skipped), if both are there.
@@ -462,9 +506,16 @@ pub struct Monitor {
 /// answer.
 const MONITOR_WAIT: Duration = Duration::from_secs(10);
 
-/// The least time between two monitor commands (`Step::Monitor`, and each key of a
-/// `Step::Type`), so that input events (a `sendkey` holds its keys for 100 ms) do not overlap.
+/// The least time after a `Step::Monitor` command before the next command, so that input
+/// events (a `sendkey` holds its keys for 100 ms unless told otherwise) do not overlap.
 pub const MONITOR_GAP: Duration = Duration::from_millis(200);
+
+/// How long a `Step::Type` key is held, in milliseconds (ruling L26): `sendkey <keys> 20`.
+pub const TYPE_HOLD_MS: u64 = 20;
+
+/// The least time after a `Step::Type` key before the next command (ruling L26): past its
+/// hold, so that two keys never overlap.
+pub const TYPE_GAP: Duration = Duration::from_millis(50);
 
 /// The monitor's prompt, after its greeting and after each command's answer.
 const MONITOR_PROMPT: &str = "(qemu) ";
@@ -763,6 +814,15 @@ impl<'a> Script<'a> {
         }
     }
 
+    /// How long after each command of the step [`Script::monitor_commands`] gave the next may
+    /// go: [`TYPE_GAP`] after a key of a `Type` step, else [`MONITOR_GAP`].
+    fn monitor_gap(&self) -> Duration {
+        match self.steps.get(self.next) {
+            Some(Step::Type(_)) => TYPE_GAP,
+            _ => MONITOR_GAP,
+        }
+    }
+
     /// The monitor commands [`Script::monitor_commands`] gave were sent.
     fn sent(&mut self) {
         if self.monitor_commands().is_some() {
@@ -917,11 +977,13 @@ pub fn run_until(
                 Ok(c) => c,
                 Err(e) => break Err(e),
             };
+            let gap = script.monitor_gap();
             let mut failed = None;
             for command in &commands {
                 let command = command.as_str();
-                // Each command [`MONITOR_GAP`] after the last; none waits after itself, so a
-                // `NotWithin` step's clock starts as the last key goes.
+                // Each command its gap ([`MONITOR_GAP`], or [`TYPE_GAP`] for a typed key)
+                // after the last; none waits after itself, so a `NotWithin` step's clock starts
+                // as the last key goes.
                 std::thread::sleep(next_send.saturating_duration_since(Instant::now()));
                 let sent = match (&mut connected, monitor) {
                     (Some(m), _) => m.command(command),
@@ -940,7 +1002,7 @@ pub fn run_until(
                             .rsplit_once(command)
                             .map_or(answer.as_str(), |(_, a)| a);
                         console.line(&format!("xtask: monitor {command:?}: {}", answer.trim()));
-                        next_send = Instant::now() + MONITOR_GAP;
+                        next_send = Instant::now() + gap;
                     }
                     Err(e) => {
                         failed = Some(e);
@@ -1547,21 +1609,55 @@ mod tests {
         assert_eq!(s.feed("  0.300  a  done"), Progress::Done);
     }
 
+    /// Ruling L26: every printable ASCII character (and Return) is one `sendkey` on the `us`
+    /// layout, held [`TYPE_HOLD_MS`]; the shifted ones with `shift-`.
+    #[test]
+    fn type_keys_covers_printable_ascii() {
+        let printable = (' '..='~').chain(['\n']);
+        for c in printable {
+            let keys =
+                type_keys(&c.to_string()).unwrap_or_else(|e| panic!("{c:?}: no key for {e:?}"));
+            assert_eq!(keys.len(), 1, "{c:?}");
+            let key = keys[0]
+                .strip_prefix("sendkey ")
+                .and_then(|k| k.strip_suffix(&format!(" {TYPE_HOLD_MS}")))
+                .unwrap_or_else(|| panic!("{c:?}: {:?}", keys[0]));
+            assert!(!key.is_empty() && !key.contains(' '), "{c:?}: {key:?}");
+            let shifted = c.is_ascii_uppercase() || "~!@#$%^&*()_+{}|:\"<>?".contains(c);
+            assert_eq!(key.starts_with("shift-"), shifted, "{c:?}: {key:?}");
+        }
+        let one = |c: &str| type_keys(c).unwrap().remove(0);
+        assert_eq!(one("|"), format!("sendkey shift-backslash {TYPE_HOLD_MS}"));
+        assert_eq!(one(">"), format!("sendkey shift-dot {TYPE_HOLD_MS}"));
+        assert_eq!(one("A"), format!("sendkey shift-a {TYPE_HOLD_MS}"));
+        assert_eq!(one("'"), format!("sendkey apostrophe {TYPE_HOLD_MS}"));
+        assert_eq!(one("`"), format!("sendkey grave_accent {TYPE_HOLD_MS}"));
+        assert_eq!(
+            one("~"),
+            format!("sendkey shift-grave_accent {TYPE_HOLD_MS}")
+        );
+        assert_eq!(one("$"), format!("sendkey shift-4 {TYPE_HOLD_MS}"));
+        assert_eq!(one("_"), format!("sendkey shift-minus {TYPE_HOLD_MS}"));
+        assert_eq!(one("/"), format!("sendkey slash {TYPE_HOLD_MS}"));
+        assert_eq!(type_keys("\t"), Err('\t'));
+        assert_eq!(type_keys("é"), Err('é'));
+    }
+
     #[test]
     fn type_steps_send_one_key_a_character() {
         assert_eq!(
             type_keys("ab-c 1\n"),
             Ok(vec![
-                "sendkey a".to_string(),
-                "sendkey b".into(),
-                "sendkey minus".into(),
-                "sendkey c".into(),
-                "sendkey spc".into(),
-                "sendkey 1".into(),
-                "sendkey ret".into(),
+                "sendkey a 20".to_string(),
+                "sendkey b 20".into(),
+                "sendkey minus 20".into(),
+                "sendkey c 20".into(),
+                "sendkey spc 20".into(),
+                "sendkey 1 20".into(),
+                "sendkey ret 20".into(),
             ])
         );
-        assert_eq!(type_keys("A"), Err('A'));
+        assert_eq!(type_keys("\u{7f}"), Err('\u{7f}'));
         let steps: &[Step] = &[
             Step::Expect {
                 tag: "a",
@@ -1576,12 +1672,14 @@ mod tests {
         assert_eq!(
             s.monitor_commands(),
             Some(Ok(vec![
-                "sendkey h".to_string(),
-                "sendkey i".into(),
-                "sendkey ret".into()
+                "sendkey h 20".to_string(),
+                "sendkey i 20".into(),
+                "sendkey ret 20".into()
             ]))
         );
+        assert_eq!(s.monitor_gap(), TYPE_GAP);
         s.sent();
+        assert_eq!(s.monitor_gap(), MONITOR_GAP);
         assert_eq!(
             s.monitor_commands(),
             Some(Ok(vec!["sendkey ctrl-c".to_string()]))

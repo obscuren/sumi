@@ -22,7 +22,8 @@
 //!   connection, moved: `logind` keeps no copy, ruling K19), `fd:0`–`fd:2` and `tty:job` (the
 //!   dialogue's job), `job` and `ns` (the session's view), and the start-up environment
 //!   `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH=/boot/bin`, `TERM=xterm-256color`,
-//!   `COLORTERM=truecolor`, in its home. **No `debug_log`** (invariant A4): nothing in a
+//!   `COLORTERM=truecolor` and `SUMI_TTY_JOB` (the dialogue's job's number, plan 7e ruling
+//!   L12; `Account::shell_environment`), in its home. **No `debug_log`** (invariant A4): nothing in a
 //!   session writes to the system log.
 //! - **The probe**: no system call names a job's app id, so `logind` starts a copy of itself
 //!   as the user in the session's job (with one channel end, `probe`, and nothing else: no
@@ -255,18 +256,11 @@ impl Logind {
                 return Err(why);
             }
         };
-        let name = &account.name;
         // A failed spawn consumes the handles given (`std` 7b follow-up): the session
         // connection closes, a hang-up.
         let spawned = Command::new(&account.shell)
             .env_clear()
-            .env("HOME", &account.home)
-            .env("USER", name)
-            .env("LOGNAME", name)
-            .env("SHELL", &account.shell)
-            .env("PATH", "/boot/bin")
-            .env("TERM", "xterm-256color")
-            .env("COLORTERM", "truecolor")
+            .envs(account.shell_environment(term.job))
             .current_dir(&account.home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

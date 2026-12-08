@@ -79,6 +79,25 @@ pub struct Account {
     pub shell: String,
 }
 
+impl Account {
+    /// The start-up environment of the account's shell, in front on the dialogue's job
+    /// `tty_job`: who and where it is, its terminal, and that job's number as `SUMI_TTY_JOB`
+    /// (plan 7e ruling L12: the shell edits on that job, and puts it in front again after a
+    /// pipeline; Fude takes it out of what its children get).
+    pub fn shell_environment(&self, tty_job: u32) -> Vec<(&'static str, String)> {
+        vec![
+            ("HOME", self.home.clone()),
+            ("USER", self.name.clone()),
+            ("LOGNAME", self.name.clone()),
+            ("SHELL", self.shell.clone()),
+            ("PATH", "/boot/bin".into()),
+            ("TERM", "xterm-256color".into()),
+            ("COLORTERM", "truecolor".into()),
+            ("SUMI_TTY_JOB", tty_job.to_string()),
+        ]
+    }
+}
+
 /// A password as typed: cleared when dropped, and never shown by `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Password(pub Zeroizing<Vec<u8>>);
@@ -343,6 +362,27 @@ mod tests {
             home: "/home/test".into(),
             shell: "/boot/bin/sessiontest".into(),
         }
+    }
+
+    /// The shell's start-up environment: 7d's variables, and the number of the dialogue's job,
+    /// which the shell is in front as (plan 7e ruling L12): Fude edits on that job.
+    #[test]
+    fn the_shell_learns_its_job() {
+        let env = account().shell_environment(7);
+        let get = |k: &str| {
+            env.iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("SUMI_TTY_JOB"), Some("7"));
+        assert_eq!(get("HOME"), Some("/home/test"));
+        assert_eq!(get("USER"), Some("test"));
+        assert_eq!(get("LOGNAME"), Some("test"));
+        assert_eq!(get("SHELL"), Some("/boot/bin/sessiontest"));
+        assert_eq!(get("PATH"), Some("/boot/bin"));
+        assert_eq!(get("TERM"), Some("xterm-256color"));
+        assert_eq!(get("COLORTERM"), Some("truecolor"));
+        assert_eq!(env.len(), 8, "{env:?}");
     }
 
     /// A dialogue on console 2 asking for `test`'s password.

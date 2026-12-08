@@ -388,7 +388,11 @@ impl Console {
             term::SET_MODES => match SetModes::decode(msg) {
                 Ok(m) => {
                     let status = match self.jobs.set_modes(job, to_term(m.modes)) {
-                        Ok(()) => OK,
+                        Ok(outs) => {
+                            // The line typed so far, handed on (ruling L13).
+                            self.apply(outs);
+                            OK
+                        }
                         Err(r) => refused(r),
                     };
                     status_reply(&header, status)

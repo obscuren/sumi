@@ -210,15 +210,20 @@ impl Jobs {
         self.jobs.get_mut(&job).ok_or(Refused::NoSuchJob)
     }
 
-    /// Sets `job`'s modes: only while it is in front.
-    pub fn set_modes(&mut self, job: u32, modes: Modes) -> Result<(), Refused> {
+    /// Sets `job`'s modes: only while it is in front. A switch from canonical to raw hands the
+    /// line typed so far to the job's input (as Linux does when `ICANON` is cleared; plan 7e
+    /// ruling L13), so keys typed before a shell's editor turns raw reach it; the other way the
+    /// line is empty.
+    pub fn set_modes(&mut self, job: u32, modes: Modes) -> Result<Vec<Out>, Refused> {
         let j = self.in_front(job)?;
         let line_ends = j.modes.canonical != modes.canonical;
         j.modes = modes;
-        if line_ends {
-            self.discipline.clear();
+        if !line_ends {
+            return Ok(Vec::new());
         }
-        Ok(())
+        let typed = self.discipline.line().to_vec();
+        self.discipline.clear();
+        Ok(self.deliver(typed).into_iter().collect())
     }
 
     /// `job` opens a key-input stream: only while it is in front. Key input goes there from

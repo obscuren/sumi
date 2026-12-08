@@ -1304,14 +1304,16 @@ fn ramfsd_is_configured() {
 
 /// The root job's pools under QEMU's 512 MiB (the boot logs `root job: 56 MiB kernel heap,
 /// N frames`; N shrinks as the ramdisk grows: 97031 normal, 96682 services, 96848 consoles,
-/// 96641 login at phase 7d's close), rounded down.
-const ROOT_FRAMES: u64 = 96_000;
+/// 96641 login at phase 7d's close; 96224 normal, 96671 services, 96837 consoles, 95832 login
+/// with Fude in the normal and login ramdisks, plan 7e Task 2), rounded down.
+const ROOT_FRAMES: u64 = 95_000;
 const ROOT_KERNEL_BYTES: u64 = 56 << 20;
 
 /// The most of the root's pools the reserves may take together (final review I1): the rest is
 /// what every job shares above its reserve (sessions, files, the display side; their caps
 /// overcommit it by design, a follow-up). Phase 7d's reserves: 31 610 frames and 28 MiB of
-/// kernel heap in the normal configuration, the largest.
+/// kernel heap in the normal configuration, the largest; 39 010 frames with Fude's session
+/// starts in `logind`'s (plan 7e ruling L29).
 const RESERVES_MAX_FRAMES: u64 = ROOT_FRAMES / 2;
 const RESERVES_MAX_KERNEL_BYTES: u64 = ROOT_KERNEL_BYTES / 4 * 3;
 

@@ -19,6 +19,8 @@ enum In {
     Consoles,
     /// Only the login boot's (its test programs; plan 7d, ruling K8).
     Login,
+    /// The ramdisks people log in to: the shipped one and the login boot's (plan 7e: Fude).
+    Sessions,
 }
 
 impl In {
@@ -29,6 +31,7 @@ impl In {
             In::Services => ramdisk == Ramdisk::Services,
             In::Consoles => ramdisk == Ramdisk::Consoles,
             In::Login => ramdisk == Ramdisk::Login,
+            In::Sessions => matches!(ramdisk, Ramdisk::Normal | Ramdisk::Login),
         }
     }
 }
@@ -41,6 +44,8 @@ enum Toolchain {
     /// The pinned nightly with Sumi's overlay, `x86_64-unknown-sumi`, `std` (a program in
     /// `user-std/`).
     Std,
+    /// As `Std`, for Fude, its own workspace (`fude/`, plan 7e Task 2).
+    Fude,
 }
 
 /// A userspace program and where its ELF goes (pre-flight ruling F27).
@@ -688,6 +693,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/checker", In::Login)),
     },
+    // Fude, Sumi's shell (plan 7e Task 2): the shell of the accounts whose passwd line names
+    // it (the owner's, and the login image's `shelltest`).
+    Program {
+        package: "fude",
+        bin: "fude",
+        toolchain: Toolchain::Fude,
+        embed: None,
+        initrd: Some(("bin/fude", In::Sessions)),
+    },
     // A borrower that paints a box like `dispd`'s admin box (plan 7d Task 5).
     Program {
         package: "fakebox",
@@ -711,17 +725,26 @@ pub struct Built {
 
 /// Builds the programs of a kernel build (`ktest` or not): the ones it embeds (ktest builds
 /// only) and the ones its ramdisk, `ramdisk`, holds. `no_std`
-/// programs go to `target/user`, `std` programs to `target/user-std` (made with the second
-/// toolchain, which only a build that needs a `std` program makes).
+/// programs go to `target/user`, `std` programs to `target/user-std` and Fude to
+/// `target/fude-sumi` (made with the second toolchain, which only a build that needs a `std`
+/// program makes).
 pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String> {
     let programs: Vec<&Program> = PROGRAMS
         .iter()
         .filter(|p| p.embedded(ktest).is_some() || p.in_ramdisk(ramdisk).is_some())
         .collect();
-    let (stable, std): (Vec<&Program>, Vec<&Program>) = programs
+    let (stable, rest): (Vec<&Program>, Vec<&Program>) = programs
         .into_iter()
         .partition(|p| p.toolchain == Toolchain::Stable);
+    let (fude, std): (Vec<&Program>, Vec<&Program>) = rest
+        .into_iter()
+        .partition(|p| p.toolchain == Toolchain::Fude);
     let mut built = build_stable(root, ktest, ramdisk, &stable)?;
+    if !fude.is_empty() {
+        let toolchain = crate::std_toolchain::ensure(root)?;
+        let out = crate::std_toolchain::build_fude(root, &toolchain)?;
+        built.add(&fude, &out, ktest, ramdisk);
+    }
     if !std.is_empty() {
         let toolchain = crate::std_toolchain::ensure(root)?;
         let pairs: Vec<(&str, &str)> = std.iter().map(|p| (p.package, p.bin)).collect();
@@ -801,4 +824,24 @@ fn build_stable(
     let out = root.join("target/user/x86_64-unknown-none/release");
     built.add(programs, &out, ktest, ramdisk);
     Ok(built)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Plan 7e Task 2: Fude is `/boot/bin/fude` in the ramdisks people log in to (the shipped
+    /// one, whose owner's shell it is, and the login image the login and fude boots run), built
+    /// from `fude/` with the `std` toolchain; the services and consoles boots never start it.
+    #[test]
+    fn fude_is_in_the_ramdisks_people_log_in_to() {
+        let fude: Vec<&Program> = PROGRAMS.iter().filter(|p| p.package == "fude").collect();
+        assert_eq!(fude.len(), 1);
+        let fude = fude[0];
+        assert!(fude.bin == "fude" && fude.toolchain == Toolchain::Fude && fude.embed.is_none());
+        assert_eq!(fude.in_ramdisk(Ramdisk::Normal), Some("bin/fude"));
+        assert_eq!(fude.in_ramdisk(Ramdisk::Login), Some("bin/fude"));
+        assert_eq!(fude.in_ramdisk(Ramdisk::Services), None);
+        assert_eq!(fude.in_ramdisk(Ramdisk::Consoles), None);
+    }
 }

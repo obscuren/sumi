@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# The login boot's eyes in the sessions (plan 7d Task 4): it logs each new line of the
-# `sessiontest` out files in /tmp, and on `logcheck` reads /svc/log for records of the sessions.
+# The login and fude boots' eyes in the sessions (plan 7d Task 4): it logs each new line of the
+# out files in /tmp (`sessiontest`'s as they are, others as `<file>: <line>`, plan 7e), and on
+# `logcheck` reads /svc/log for records of the sessions.
 
 [[bin]]
 name = "checker"

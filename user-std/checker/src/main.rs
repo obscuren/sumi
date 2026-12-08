@@ -1,8 +1,11 @@
-//! The login boot's eyes in the sessions (plan 7d Task 4). Nothing in a session holds a log
-//! handle (invariant A4), so `sessiontest` appends what it answers to
+//! The login and fude boots' eyes in the sessions (plan 7d Task 4). Nothing in a session holds
+//! a log handle (invariant A4), so `sessiontest` appends what it answers to
 //! `/tmp/sessiontest.<user>.out` (ruling K22), and this service, started by `init` with a log
 //! handle and a view of `/boot`, `/tmp` and `/svc/log`, logs each new line of those files as
-//! `checker  <line>` (it looks every 200 ms).
+//! `checker  <line>` (it looks every 200 ms). Every other `/tmp/*.out` (what a command typed
+//! into Fude wrote, plan 7e ruling L24) is logged as `checker  <file>: <line>`; a file that no
+//! longer starts with what was read (`>` truncated it and wrote it again) is read again from
+//! its start.
 //!
 //! On a line `logcheck` it reads the system log from `/svc/log` (served by the log screen, which
 //! keeps the boot's records): if no record is tagged `sessiontest`, `fakelogin` or
@@ -14,7 +17,6 @@
 //! Exit codes: 1 the log handle is missing.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -106,32 +108,46 @@ fn log_check(log: Handle) {
     }
 }
 
-/// The out files in /tmp and how much of each was logged.
-fn poll(log: Handle, read: &mut BTreeMap<String, u64>, pending: &mut BTreeMap<String, Vec<u8>>) {
+/// The out files in /tmp: what was read of each (`seen`), and its last line while unfinished.
+fn poll(
+    log: Handle,
+    seen: &mut BTreeMap<String, Vec<u8>>,
+    pending: &mut BTreeMap<String, Vec<u8>>,
+) {
     let Ok(entries) = std::fs::read_dir("/tmp") else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !(name.starts_with("sessiontest.") && name.ends_with(".out")) {
+        if !name.ends_with(".out") {
             continue;
         }
-        let at = read.entry(name.clone()).or_insert(0);
-        let Ok(mut f) = std::fs::File::open(format!("/tmp/{name}")) else {
+        // `sessiontest`'s lines as they are (7d's boot expects them so), others named.
+        let prefix = if name.starts_with("sessiontest.") {
+            String::new()
+        } else {
+            format!("{name}: ")
+        };
+        // The whole file each time (they are small): one that no longer starts with what was
+        // read was truncated and written again (`>`), even to the same length or longer, and
+        // its lines are new.
+        let Ok(content) = std::fs::read(format!("/tmp/{name}")) else {
             continue;
         };
-        let mut new = Vec::new();
-        if f.seek(SeekFrom::Start(*at)).is_err() || f.read_to_end(&mut new).is_err() {
-            continue;
+        let before = seen.entry(name.clone()).or_default();
+        if !content.starts_with(before) {
+            before.clear();
+            pending.remove(&name);
         }
-        *at += new.len() as u64;
+        let new = content[before.len()..].to_vec();
+        *before = content;
         let partial = pending.entry(name).or_default();
         partial.extend_from_slice(&new);
         while let Some(end) = partial.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = partial.drain(..=end).collect();
             let line = String::from_utf8_lossy(&line[..end]).into_owned();
-            let _ = debug_format(log, format_args!("{line}"));
-            if line == "logcheck" {
+            let _ = debug_format(log, format_args!("{prefix}{line}"));
+            if prefix.is_empty() && line == "logcheck" {
                 log_check(log);
             }
         }
@@ -143,10 +159,10 @@ fn main() -> ExitCode {
     let Some(log) = boot.take("debug_log") else {
         return ExitCode::from(1);
     };
-    let mut read = BTreeMap::new();
+    let mut seen = BTreeMap::new();
     let mut pending = BTreeMap::new();
     loop {
-        poll(log, &mut read, &mut pending);
+        poll(log, &mut seen, &mut pending);
         std::thread::sleep(POLL);
     }
 }

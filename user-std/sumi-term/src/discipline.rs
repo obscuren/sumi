@@ -102,7 +102,8 @@ impl Discipline {
         &self.line
     }
 
-    /// Drops the line being typed (a mode switch, a new foreground job).
+    /// Drops the line being typed (a new foreground job; a switch to raw, once `consoled` has
+    /// handed it to the job, plan 7e ruling L13).
     pub fn clear(&mut self) {
         self.line.clear();
     }
