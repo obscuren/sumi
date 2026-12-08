@@ -5,9 +5,9 @@
 //! (the kernel tags it with the process's name, `warner`): the log screen counts it as an
 //! unseen warning (`dispd  unseen N`). With the argument `flood` it waits 5 s (the consoles
 //! boot has switched to F12 by then), then logs `flood N` at `LOG_INFO` for N in 1..=5000
-//! without pausing (far more than the kernel's ring of 512 records holds, so a reader sees
-//! gaps), then `flood done`, and exits 0. Its bootstrap passes the debug log as `debug_log`.
-//! Exits with 99 without it, 98 if a write fails.
+//! in five bursts of 1000 a second apart (about 4 s; each burst is twice the kernel's ring of
+//! 512 records, so a reader sees gaps), then `flood done`, and exits 0. Its bootstrap passes the debug log as
+//! `debug_log`. Exits with 99 without it, 98 if a write fails.
 #![no_std]
 #![no_main]
 
@@ -59,6 +59,8 @@ fn main() -> i64 {
         };
     }
     sleep(5 * SECOND);
+    // Five bursts of 1000 lines (twice the ring) a second apart: about 4 s, so the boot's
+    // switches to F1 and F12 happen while it runs.
     for n in 1..=5000u32 {
         let mut line = Line {
             buf: [0; 64],
@@ -67,6 +69,9 @@ fn main() -> i64 {
         let _ = write!(line, "flood {n}");
         if log_write(log, LOG_INFO, line.as_str()).is_err() {
             return 98;
+        }
+        if n % 1000 == 0 && n < 5000 {
+            sleep(SECOND);
         }
     }
     match log_write(log, LOG_INFO, "flood done") {

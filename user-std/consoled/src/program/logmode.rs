@@ -256,10 +256,13 @@ impl Console {
         self.log_tell();
     }
 
-    /// Attached (again): `dispd`'s count is zero, the screen is redrawn whole.
+    /// Attached (again): `dispd`'s count is zero and it is not showing this screen until it
+    /// says `Front` (a `dispd` that ended while F12 was in front must not leave the view
+    /// believing it is still seen: spec §7.4); the screen is redrawn whole.
     pub(super) fn log_attached(&mut self) {
         if let Some(lm) = self.lm() {
             lm.sent = 0;
+            lm.view.set_front(false);
         }
         self.log_rebuild();
         self.log_tell();

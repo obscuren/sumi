@@ -324,3 +324,17 @@ fn footer_stays_on_the_last_row() {
     tiny.feed(v.screen_text(2).as_bytes());
     assert!(row_text(&tiny, 0).contains("a warning"));
 }
+
+/// A new attach says the screen is not in front: warnings count again until `Front`.
+#[test]
+fn attach_resets_front() {
+    let mut v = LogView::new(100);
+    v.set_front(true);
+    v.feed(&wire(1, 5, LOG_WARN, "apps", "seen"));
+    assert_eq!(v.unseen(), 0);
+    // What `log_attached` does when `dispd` came back.
+    v.set_front(false);
+    v.feed(&wire(2, 5, LOG_ERROR, "apps", "dispd crashed"));
+    assert_eq!(v.unseen(), 1);
+    assert!(!v.is_front());
+}

@@ -873,7 +873,9 @@ const CONSOLES_BOOT: &[qemu::Step] = &[
         tag: "dispd",
         text: "front 12 matches its buffer",
     },
-    qemu::Step::Seen {
+    // The flood outlasts the switches (about 4 s in bursts): a screen that reads a record per
+    // wake, draws per record or starves its input does not get here in time.
+    qemu::Step::Expect {
         tag: "warnerflood",
         text: "flood done",
     },
