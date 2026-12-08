@@ -16,6 +16,10 @@
 //!    together is `Invalid`, and its handles stay here (the spawn that follows passes them).
 //!    Then once more with a variable `PAD` that makes them exactly 64 KiB: it comes back
 //!    whole (the child reads a bootstrap message larger than its inline buffer).
+//!
+//!    2b. `random` (plan 7b Task 2): `random_get` of 300 bytes in one call is `Invalid` and
+//!    writes nothing; of 256 bytes returns 256 and writes exactly those (not all zero); the
+//!    typed `random_get` fills 300 bytes in two pieces; a buffer at address 0 is `Fault`.
 //! 3. `echo_call`: `call` on `/svc/echo` returns the bytes.
 //!
 //!    3a. `app_allowance` (hardening spec §4.6: allowances are per app): `job_create` of
@@ -156,8 +160,8 @@ use sumi_rt::{
     SIG_SIGNALED, STATUS_EXITED, Stamp, bootstrap, call, channel_create, channel_read,
     channel_write, clock_get, deadline_after, debug_format, debug_write, file, handle_close,
     handle_duplicate, job_create, job_info, job_kill, ns, port_create, port_wait, process_status,
-    quota_create, quota_used, rights, spawn, timer_create, timer_set, vmo_create, vmo_read,
-    vmo_write, wait_async, wait_one,
+    quota_create, quota_used, random_get, random_get_raw, rights, spawn, timer_create, timer_set,
+    vmo_create, vmo_read, vmo_write, wait_async, wait_one,
 };
 
 const MS: u64 = 1_000_000;
@@ -539,6 +543,37 @@ fn startup_message(env: &Env) -> Result<(), String> {
             "startup_child decoded {} bytes of a 64 KiB message differently",
             second.len()
         )
+    })
+}
+
+fn random(_env: &Env) -> Result<(), String> {
+    let mut buf = [0u8; 300];
+    let ptr = buf.as_mut_ptr() as u64;
+    let r = random_get_raw(ptr, 300);
+    ensure(r == Error::Invalid as i64, || {
+        format!("300 bytes in one call gave {r}")
+    })?;
+    ensure(buf.iter().all(|&b| b == 0), || {
+        "the refused call wrote bytes".to_string()
+    })?;
+    let r = random_get_raw(ptr, 256);
+    ensure(r == 256, || format!("256 bytes in one call gave {r}"))?;
+    // All zero with odds of 2^-2048.
+    ensure(buf[..256].iter().any(|&b| b != 0), || {
+        "256 bytes came back all zero".to_string()
+    })?;
+    ensure(buf[256..].iter().all(|&b| b == 0), || {
+        "the call wrote past 256 bytes".to_string()
+    })?;
+    let mut long = [0u8; 300];
+    random_get(&mut long).map_err(|e| format!("random_get of 300 bytes: {e:?}"))?;
+    // The second piece came too: 44 zero bytes have odds of 2^-352.
+    ensure(long[256..].iter().any(|&b| b != 0), || {
+        "the second piece was not filled".to_string()
+    })?;
+    let r = random_get_raw(0, 16);
+    ensure(r == Error::Fault as i64, || {
+        format!("a buffer at address 0 gave {r}")
     })
 }
 
@@ -2048,10 +2083,11 @@ fn main() -> i64 {
         job,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 22] = [
+    let checks: [(&str, Check); 23] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
         ("startup_message", startup_message),
+        ("random", random),
         ("echo_call", echo_call),
         ("app_allowance", app_allowance),
         ("crashy_backoff_and_give_up", crashy_backoff_and_give_up),

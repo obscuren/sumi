@@ -761,6 +761,15 @@ pub const SYS_STREAM_READ: u64 = 68;
 /// included); `Invalid` if the job (or a job above it) has been killed; `NoMemory` if the
 /// caller's job or handle table has no room (then nothing stays suspended).
 pub const SYS_JOB_SUSPEND: u64 = 69;
+/// `random_get(buf, len)`: fills the `len` bytes at `buf` with random bytes and returns `len`.
+/// The bytes come from the kernel's one generator (ChaCha20, seeded at boot from the CPU's
+/// random instructions, and rekeyed after every request), fit for keys and salts. At most
+/// [`RANDOM_GET_MAX`] bytes per call: ask again for more. `len` 0 writes nothing and returns
+/// 0. It acts on the caller alone and needs no handle: random bytes grant nothing.
+///
+/// Errors, in order: `Invalid` if `len` is more than [`RANDOM_GET_MAX`]; `Fault` if `buf` is
+/// not writable user memory (part of it may have been written then).
+pub const SYS_RANDOM_GET: u64 = 70;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -818,6 +827,9 @@ pub const STREAM_RIGHTS: u32 =
 /// The rights of a new suspend token ([`SYS_JOB_SUSPEND`]): duplicate it and pass it on. It
 /// does nothing but exist: closing its last handle resumes the job.
 pub const SUSPEND_TOKEN_RIGHTS: u32 = rights::DUPLICATE | rights::TRANSFER;
+
+/// The most bytes one [`SYS_RANDOM_GET`] call returns.
+pub const RANDOM_GET_MAX: usize = 256;
 
 /// Largest message payload, in bytes.
 pub const MSG_MAX_BYTES: usize = 65_536;
@@ -2703,5 +2715,11 @@ mod tests {
         assert_eq!(SYS_JOB_SUSPEND, 69);
         assert_eq!(SUSPEND_TOKEN_RIGHTS, rights::DUPLICATE | rights::TRANSFER);
         assert_eq!((rights::DUPLICATE, rights::TRANSFER), (1 << 4, 1 << 5));
+    }
+
+    #[test]
+    fn random_numbers_are_stable() {
+        assert_eq!(SYS_RANDOM_GET, 70);
+        assert_eq!(RANDOM_GET_MAX, 256);
     }
 }

@@ -14,19 +14,20 @@ pub(crate) mod thread;
 use core::fmt;
 
 use sumi_abi::{
-    Error, Handle, LOG_INFO, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
-    SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE, SYS_DMA_CREATE,
-    SYS_DMA_PIN, SYS_DMA_UNPIN, SYS_EXIT, SYS_FRAMEBUFFER_CLAIM, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
-    SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE, SYS_IOPORT_READ, SYS_IOPORT_WRITE,
-    SYS_IRQ_ACK, SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_INFO, SYS_JOB_KILL, SYS_JOB_LIST,
-    SYS_JOB_OPEN_PROCESS, SYS_JOB_SUSPEND, SYS_JOB_USAGE, SYS_LOG_PANIC_REPORT, SYS_LOG_READ,
-    SYS_LOG_READER_CREATE, SYS_LOG_WRITE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ,
+    Error, Handle, LOG_INFO, RANDOM_GET_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ,
+    SYS_CHANNEL_WRITE, SYS_CLOCK_GET, SYS_CPU_CURRENT, SYS_DEBUG_OPEN_PROCESS, SYS_DEBUG_WRITE,
+    SYS_DMA_CREATE, SYS_DMA_PIN, SYS_DMA_UNPIN, SYS_EXIT, SYS_FRAMEBUFFER_CLAIM, SYS_FUTEX_WAIT,
+    SYS_FUTEX_WAKE, SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE, SYS_IOPORT_READ,
+    SYS_IOPORT_WRITE, SYS_IRQ_ACK, SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_INFO, SYS_JOB_KILL,
+    SYS_JOB_LIST, SYS_JOB_OPEN_PROCESS, SYS_JOB_SUSPEND, SYS_JOB_USAGE, SYS_LOG_PANIC_REPORT,
+    SYS_LOG_READ, SYS_LOG_READER_CREATE, SYS_LOG_WRITE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ,
     SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE, SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL,
-    SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE,
-    SYS_SPAWN, SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE,
-    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
-    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
-    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_RANDOM_GET,
+    SYS_SET_FS_BASE, SYS_SPAWN, SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE,
+    SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
+    SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE,
+    SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE,
+    SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -55,7 +56,8 @@ use self::thread::{
 };
 use crate::object::Object;
 use crate::object::handle::HandleTable;
-use crate::{sched, time};
+use crate::user::usercopy::{check_user_bounds, copy_to_user};
+use crate::{random, sched, time};
 
 /// Test-only system call (ktest builds): returns 1 if the system call body runs with
 /// interrupts enabled, else 0.
@@ -135,6 +137,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_STREAM_CREATE => stream_create(args[0], args[1]),
         SYS_STREAM_WRITE => stream_write(args[0], args[1], args[2]),
         SYS_STREAM_READ => stream_read(args[0], args[1], args[2]),
+        SYS_RANDOM_GET => random_get(args[0], args[1]),
         #[cfg(feature = "ktest")]
         SYS_TEST_IRQ_ENABLED => Ok(x86_64::instructions::interrupts::are_enabled() as u64),
         _ => Err(Error::BadSyscall),
@@ -167,6 +170,23 @@ pub(crate) fn result_to_rax(result: Result<u64, Error>) -> i64 {
 /// acts on the caller alone and needs no handle: reading the time grants nothing.
 fn clock_get() -> u64 {
     time::nanos_since_boot()
+}
+
+/// `random_get(buf, len)`: `len` bytes from the kernel's generator written to `buf`; returns
+/// `len`. Needs no handle: random bytes grant nothing. `Invalid` past `RANDOM_GET_MAX`, then
+/// `Fault` if the range leaves user space or a page is not writable. The generator fills a
+/// buffer on this stack under its lock (constant work, L7), and the copy to user memory runs
+/// after the lock is let go, with interrupts on.
+fn random_get(buf: u64, len: u64) -> Result<u64, Error> {
+    if len > RANDOM_GET_MAX as u64 {
+        return Err(Error::Invalid);
+    }
+    check_user_bounds(buf, len)?;
+    let mut bytes = [0u8; RANDOM_GET_MAX];
+    let bytes = &mut bytes[..len as usize];
+    random::fill(bytes);
+    copy_to_user(buf, bytes)?;
+    Ok(len)
 }
 
 /// `cpu_current()`: the index of the core the caller runs on (possibly stale as soon as it
@@ -404,6 +424,21 @@ mod tests {
         let a = dispatch(SYS_CLOCK_GET, [0; 6]);
         let b = dispatch(SYS_CLOCK_GET, [0; 6]);
         assert!(a > 0 && b >= a, "clock_get gave {a} then {b}");
+        // `random_get` takes no handle: its length first, then a kernel thread has no memory
+        // to write the bytes to.
+        assert_eq!(
+            dispatch(SYS_RANDOM_GET, [0x40_0000, 257, 0, 0, 0, 0]),
+            Error::Invalid as i64
+        );
+        assert_eq!(
+            dispatch(SYS_RANDOM_GET, [0x40_0000, 256, 0, 0, 0, 0]),
+            Error::Fault as i64
+        );
+        assert_eq!(
+            dispatch(SYS_RANDOM_GET, [u64::MAX - 8, 16, 0, 0, 0, 0]),
+            Error::Fault as i64
+        );
+        assert_eq!(dispatch(SYS_RANDOM_GET, [0, 0, 0, 0, 0, 0]), 0);
         // Nor does the core index: it names a core that is up.
         let cpu = dispatch(SYS_CPU_CURRENT, [0; 6]);
         assert!(

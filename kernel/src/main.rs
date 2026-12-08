@@ -19,6 +19,7 @@ mod object;
 mod panic;
 mod panic_page;
 mod qemu;
+mod random;
 mod sched;
 mod sync;
 mod time;
@@ -55,6 +56,7 @@ pub extern "C" fn kmain() -> ! {
         hz / 1_000_000,
         if from_limine { "bootloader" } else { "PIT calibration" }
     );
+    random::init();
     mm::pmm::init();
     mm::vmm::init();
     mm::heap::init();

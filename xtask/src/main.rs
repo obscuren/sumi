@@ -418,8 +418,8 @@ const BLK_UP: qemu::Step = qemu::Step::Seen {
 };
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
-/// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost boot asks for another), the
-/// ramdisk, the namespace service (`nsd`) that `init` starts, the `cores` demo that the
+/// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost boot asks for another), the random
+/// source seeded from the CPU's instructions, the ramdisk, the namespace service (`nsd`) that `init` starts, the `cores` demo that the
 /// `apps` supervisor starts from `etc/services.conf`, and (in any order) the device manager's
 /// PS/2 and virtio disk drivers and the `devdemo` lines that show the disk read through
 /// `/dev/blk0` and a call to `/svc/echo`.
@@ -427,6 +427,11 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "fb",
         text: FIRMWARE_FB,
+    },
+    // QEMU's `-cpu max` has RDSEED and RDRAND: the clock-only seed would be a warning.
+    qemu::Step::Expect {
+        tag: "random",
+        text: "seeded from RD",
     },
     qemu::Step::Expect {
         tag: "initrd",

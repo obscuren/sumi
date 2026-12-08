@@ -210,6 +210,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-chacha"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-config"
 version = "0.1.0"
 dependencies = [
@@ -257,6 +261,7 @@ dependencies = [
  "spin",
  "sumi-abi",
  "sumi-acpi",
+ "sumi-chacha",
  "sumi-elf",
  "sumi-fbcon",
  "sumi-font",

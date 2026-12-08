@@ -42,10 +42,10 @@ pub use sumi_abi::{
     LogRecordView, MAP_EXEC, MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo,
     OBSERVERS_PER_OBJECT, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS,
     PORT_USER_PACKETS_MAX, PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet,
-    ProcessStatus, QUOTA_RIGHTS, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
-    SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, STREAM_CAPACITY, STREAM_RIGHTS,
-    SUSPEND_TOKEN_RIGHTS, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS, TIMER_RIGHTS,
-    TIMERS_PER_PROCESS, WAIT_FOREVER, rights,
+    ProcessStatus, QUOTA_RIGHTS, RANDOM_GET_MAX, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
+    SIG_SIGNALED, SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, STREAM_CAPACITY,
+    STREAM_RIGHTS, SUSPEND_TOKEN_RIGHTS, SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS,
+    TIMER_RIGHTS, TIMERS_PER_PROCESS, WAIT_FOREVER, rights,
 };
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
@@ -56,11 +56,12 @@ use sumi_abi::{
     SYS_JOB_OPEN_PROCESS, SYS_JOB_SUSPEND, SYS_JOB_USAGE, SYS_LOG_PANIC_REPORT, SYS_LOG_READ,
     SYS_LOG_READER_CREATE, SYS_LOG_WRITE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ,
     SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE, SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL,
-    SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE,
-    SYS_SPAWN, SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE,
-    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
-    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
-    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_RANDOM_GET,
+    SYS_SET_FS_BASE, SYS_SPAWN, SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE,
+    SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
+    SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE,
+    SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE,
+    SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
@@ -567,6 +568,25 @@ pub fn clock_get() -> u64 {
 pub fn cpu_current() -> u32 {
     // Never negative and always below the core count: nothing can fail.
     syscall3(SYS_CPU_CURRENT, 0, 0, 0) as u32
+}
+
+/// Fills `buf` with random bytes from the kernel's generator, fit for keys and salts. Asks in
+/// pieces of at most [`RANDOM_GET_MAX`] bytes, as many as `buf` needs. `Fault` if `buf` is not
+/// writable memory.
+pub fn random_get(buf: &mut [u8]) -> Result<(), Error> {
+    for piece in buf.chunks_mut(RANDOM_GET_MAX) {
+        check(random_get_raw(
+            piece.as_mut_ptr() as u64,
+            piece.len() as u64,
+        ))?;
+    }
+    Ok(())
+}
+
+/// The raw `random_get(buf, len)` system call, with any arguments: returns `len` or a negative
+/// [`Error`] code (`Invalid` past [`RANDOM_GET_MAX`]).
+pub fn random_get_raw(ptr: u64, len: u64) -> i64 {
+    syscall3(SYS_RANDOM_GET, ptr, len, 0)
 }
 
 /// Sets the calling thread's FS base to `addr`, for thread-local storage. `Invalid` (and the

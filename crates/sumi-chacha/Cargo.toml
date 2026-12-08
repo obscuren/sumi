@@ -1,0 +1,10 @@
+[package]
+name = "sumi-chacha"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The ChaCha20 block function (RFC 8439 §2.3), for the kernel's random generator. `no_std`, no
+# allocation.
+
+[dependencies]

@@ -1,6 +1,6 @@
 //! Per-core start-up: what each core sets up for itself before it can run threads.
 
-use core::arch::x86_64::__cpuid;
+use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use x86_64::instructions::interrupts;
@@ -32,6 +32,70 @@ fn read_physical_address_bits() -> u32 {
 /// reserved bits set: any access through it faults with RSVD.
 pub fn physical_address_bits() -> u32 {
     PHYSICAL_ADDRESS_BITS.load(Ordering::Relaxed)
+}
+
+/// How many times [`rdseed64`] and [`rdrand64`] try before they give up: Intel advises 10 for
+/// RDRAND, whose failures are transient (Intel's DRNG software guide); RDSEED may fail more often
+/// when it is drained, and its callers fall back to RDRAND.
+const RANDOM_TRIES: usize = 10;
+
+/// Whether the CPU has RDRAND (CPUID leaf 1, ECX bit 30).
+fn has_rdrand() -> bool {
+    __cpuid(1).ecx & (1 << 30) != 0
+}
+
+/// Whether the CPU has RDSEED (CPUID leaf 7 subleaf 0, EBX bit 18; the leaf exists if leaf 0
+/// reports 7 or more).
+fn has_rdseed() -> bool {
+    __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & (1 << 18) != 0
+}
+
+/// A 64-bit value from RDSEED (the CPU's entropy source, for seeding), or `None` if the CPU
+/// has no RDSEED or it failed [`RANDOM_TRIES`] times in a row. Constant work: at most that
+/// many tries, no lock.
+pub fn rdseed64() -> Option<u64> {
+    if !has_rdseed() {
+        return None;
+    }
+    (0..RANDOM_TRIES).find_map(|_| {
+        let value: u64;
+        let ok: u8;
+        // SAFETY: CPUID reports RDSEED; it writes only the output register and the flags.
+        unsafe {
+            core::arch::asm!(
+                "rdseed {value}",
+                "setc {ok}",
+                value = out(reg) value,
+                ok = out(reg_byte) ok,
+                options(nomem, nostack),
+            );
+        }
+        (ok != 0).then_some(value)
+    })
+}
+
+/// A 64-bit value from RDRAND (the CPU's generator, reseeded from its entropy source), or
+/// `None` if the CPU has no RDRAND or it failed [`RANDOM_TRIES`] times in a row. Constant
+/// work: at most that many tries, no lock.
+pub fn rdrand64() -> Option<u64> {
+    if !has_rdrand() {
+        return None;
+    }
+    (0..RANDOM_TRIES).find_map(|_| {
+        let value: u64;
+        let ok: u8;
+        // SAFETY: CPUID reports RDRAND; it writes only the output register and the flags.
+        unsafe {
+            core::arch::asm!(
+                "rdrand {value}",
+                "setc {ok}",
+                value = out(reg) value,
+                ok = out(reg_byte) ok,
+                options(nomem, nostack),
+            );
+        }
+        (ok != 0).then_some(value)
+    })
 }
 
 /// Whether the kernel runs under QEMU's TCG emulation (ktest builds): CPUID reports a

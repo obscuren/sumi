@@ -21,6 +21,7 @@ sumi-abi = { path = "../crates/sumi-abi" }
 sumi-acpi = { path = "../crates/sumi-acpi" }
 sumi-initrd = { path = "../crates/sumi-initrd" }
 sumi-panic = { path = "../crates/sumi-panic" }
+sumi-chacha = { path = "../crates/sumi-chacha" }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
 
 [features]
