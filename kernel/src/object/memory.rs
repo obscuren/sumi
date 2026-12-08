@@ -49,7 +49,7 @@
 //! with the memory type of the kernel's own mapping of the same pages ([`CacheType`], read
 //! from that mapping's page-table entry when the framebuffer object is made), so no page is
 //! mapped with two memory types. When it dies (its last handle and its last mapping gone), the
-//! kernel takes the screen back (`framebuffer::release`).
+//! kernel takes the screen back (`framebuffer::Claim`).
 //!
 //! The lock is a leaf: nothing is taken under it. It is an `IrqSpinLock` because an address
 //! space can be dropped, its mappings with it, with interrupts off. A DMA object takes it
@@ -120,6 +120,8 @@ enum Kind {
         base: PhysAddr,
         pages: u64,
         cache: CacheType,
+        /// The claim of the screen; dropped with the object, which ends it.
+        _claim: framebuffer::Claim,
     },
 }
 
@@ -172,17 +174,24 @@ impl MemoryObject {
 
     /// The object over the framebuffer's `pages` pages from `base` (page aligned), mapped with
     /// `cache`, for a claim of the screen (see the module docs): only `framebuffer::claim`
-    /// makes one, once it holds the claim, and the object's `Drop` gives the claim back. Its
-    /// record is charged to `job`; `NoMemory` if `job` has no room.
+    /// makes one, once it holds the claim `claim`, which the object keeps and which ends with
+    /// it. Its record is charged to `job`; `NoMemory` if `job` has no room, and then `claim` is
+    /// dropped here, which ends it too.
     pub(super) fn create_framebuffer(
         job: &Arc<Job>,
         base: PhysAddr,
         pages: u64,
         cache: CacheType,
+        claim: framebuffer::Claim,
     ) -> Result<Arc<Self>, Error> {
-        heap::charging(job, VMO_HEADROOM, || {
+        heap::charging(job, VMO_HEADROOM, move || {
             Arc::new(MemoryObject {
-                kind: Kind::Framebuffer { base, pages, cache },
+                kind: Kind::Framebuffer {
+                    base,
+                    pages,
+                    cache,
+                    _claim: claim,
+                },
                 uses: IrqSpinLock::new(Uses::default()),
                 _frames_charge: None,
                 _quota: None,
@@ -533,9 +542,9 @@ fn kernel_owns(range: &Range<u64>) -> bool {
 }
 
 impl Drop for MemoryObject {
-    /// Frees the frames, gives a physical object's range back, or ends the claim of the
-    /// screen and takes it back (`framebuffer::release`). No mapping is left: each one holds
-    /// the object; nor a pin, which holds it too.
+    /// Frees the frames or gives a physical object's range back; a framebuffer object's claim
+    /// of the screen ends as its field drops, right after (`framebuffer::Claim`). No mapping is
+    /// left: each one holds the object; nor a pin, which holds it too.
     fn drop(&mut self) {
         debug_assert_eq!(
             self.uses.get_mut().mappings,
@@ -556,7 +565,7 @@ impl Drop for MemoryObject {
                     .expect("memory: a physical object's range is claimed");
                 claimed.swap_remove(i);
             }
-            Kind::Framebuffer { .. } => framebuffer::release(),
+            Kind::Framebuffer { .. } => {}
         }
     }
 }
