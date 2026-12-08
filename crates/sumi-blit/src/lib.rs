@@ -281,3 +281,37 @@ pub fn crc32(pixels: &[u32], stride: usize, rect: Rect) -> u32 {
     }
     !crc
 }
+
+/// The whole-number scale `(sx, sy)` of a `w` × `h` picture borrowed on a `screen_w` ×
+/// `screen_h` screen (spec §9.4; plan 7c Task 4). Square pixels (`aspect_43` false): the
+/// largest `s` with `w·s ≤ screen_w` and `h·s ≤ screen_h`, as `(s, s)`. 4:3 (`aspect_43`,
+/// the decided general rule: pixel aspect `4h : 3w`, so the picture fills a 4:3 frame): for
+/// `sy` from the largest that fits down to 1, `sx = round(sy · 4h / 3w)` (at least 1), the
+/// first whose width fits (found in one step, without counting down). `(0, 0)` if the
+/// picture fits at no scale (or is empty).
+pub fn borrow_scale(w: u32, h: u32, screen_w: u32, screen_h: u32, aspect_43: bool) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (0, 0);
+    }
+    let fit_x = screen_w / w;
+    let fit_y = screen_h / h;
+    if !aspect_43 {
+        let s = fit_x.min(fit_y);
+        return (s, s);
+    }
+    if fit_x == 0 || fit_y == 0 {
+        return (0, 0);
+    }
+    // `sx = round(sy · 4h / 3w)` fits while `2 · sy · 4h < (2 · fit_x + 1) · 3w`: the tallest
+    // `sy` that keeps it so, in one step rather than counting down. In 128 bits nothing
+    // overflows (every product is below 2^70).
+    let (w, h, fx) = (u128::from(w), u128::from(h), u128::from(fit_x));
+    let tallest = ((2 * fx + 1) * 3 * w - 1) / (8 * h);
+    let sy = tallest.min(u128::from(fit_y));
+    if sy == 0 {
+        return (0, 0);
+    }
+    // Halves round up; never below 1, and at most `fit_x` (a `u32`) by the choice of `sy`.
+    let sx = ((8 * sy * h + 3 * w) / (6 * w)).max(1);
+    (sx as u32, sy as u32)
+}

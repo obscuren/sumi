@@ -6,13 +6,28 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Which ramdisks hold a program.
+use crate::image::Ramdisk;
+
+/// Which ramdisks ([`Ramdisk`]) hold a program (plan 7c ruling H21).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Ramdisk {
+enum In {
     /// Every ramdisk.
     All,
-    /// Only the services boot's test ramdisk (test services).
-    TestOnly,
+    /// Only the services boot's (its test services).
+    Services,
+    /// Only the consoles boot's (its test screens).
+    Consoles,
+}
+
+impl In {
+    /// Whether `ramdisk` holds a program that is `self`.
+    fn holds(self, ramdisk: Ramdisk) -> bool {
+        match self {
+            In::All => true,
+            In::Services => ramdisk == Ramdisk::Services,
+            In::Consoles => ramdisk == Ramdisk::Consoles,
+        }
+    }
 }
 
 /// Which toolchain builds a program.
@@ -34,7 +49,7 @@ struct Program {
     /// (`include_bytes!(env!(..))`); non-test kernels embed no program.
     embed: Option<&'static str>,
     /// Its path in the ramdisk, and which ramdisks hold it.
-    initrd: Option<(&'static str, Ramdisk)>,
+    initrd: Option<(&'static str, In)>,
 }
 
 impl Program {
@@ -42,12 +57,10 @@ impl Program {
         self.embed.filter(|_| ktest)
     }
 
-    fn in_ramdisk(&self, test_ramdisk: bool) -> Option<&'static str> {
-        match self.initrd {
-            Some((path, Ramdisk::All)) => Some(path),
-            Some((path, Ramdisk::TestOnly)) if test_ramdisk => Some(path),
-            _ => None,
-        }
+    fn in_ramdisk(&self, ramdisk: Ramdisk) -> Option<&'static str> {
+        self.initrd
+            .filter(|&(_, holds)| holds.holds(ramdisk))
+            .map(|(path, _)| path)
     }
 }
 
@@ -57,14 +70,14 @@ const PROGRAMS: &[Program] = &[
         bin: "init",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/init", Ramdisk::All)),
+        initrd: Some(("bin/init", In::All)),
     },
     Program {
         package: "echo",
         bin: "echo",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/echo", Ramdisk::All)),
+        initrd: Some(("bin/echo", In::All)),
     },
     Program {
         package: "cores",
@@ -72,7 +85,7 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Stable,
         // `cores_demo_counts_exact` runs the embedded copy.
         embed: Some("SUMI_CORES_ELF"),
-        initrd: Some(("bin/cores", Ramdisk::All)),
+        initrd: Some(("bin/cores", In::All)),
     },
     Program {
         package: "nsd",
@@ -80,49 +93,56 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Stable,
         // `ns_end_to_end` runs the embedded copy; `init` starts it from the ramdisk.
         embed: Some("SUMI_NSD_ELF"),
-        initrd: Some(("bin/nsd", Ramdisk::All)),
+        initrd: Some(("bin/nsd", In::All)),
     },
     Program {
         package: "supervisor",
         bin: "supervisor",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/supervisor", Ramdisk::All)),
+        initrd: Some(("bin/supervisor", In::All)),
     },
     Program {
         package: "devd",
         bin: "devd",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/devd", Ramdisk::All)),
+        initrd: Some(("bin/devd", In::All)),
     },
     Program {
         package: "i8042",
         bin: "i8042",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/i8042", Ramdisk::All)),
+        initrd: Some(("bin/i8042", In::All)),
     },
     Program {
         package: "rtc",
         bin: "rtc",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/rtc", Ramdisk::All)),
+        initrd: Some(("bin/rtc", In::All)),
     },
     Program {
         package: "virtio-blk",
         bin: "virtio-blk",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/virtio-blk", Ramdisk::All)),
+        initrd: Some(("bin/virtio-blk", In::All)),
     },
     Program {
         package: "devdemo",
         bin: "devdemo",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/devdemo", Ramdisk::All)),
+        initrd: Some(("bin/devdemo", In::All)),
+    },
+    Program {
+        package: "dispd",
+        bin: "dispd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/dispd", In::All)),
     },
     Program {
         package: "testprogs",
@@ -445,56 +465,56 @@ const PROGRAMS: &[Program] = &[
         bin: "selftest",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/selftest", Ramdisk::TestOnly)),
+        initrd: Some(("bin/selftest", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "nschild",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/nschild", Ramdisk::TestOnly)),
+        initrd: Some(("bin/nschild", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "startup_child",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/startup_child", Ramdisk::TestOnly)),
+        initrd: Some(("bin/startup_child", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "opener",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/opener", Ramdisk::TestOnly)),
+        initrd: Some(("bin/opener", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "crashy",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/crashy", Ramdisk::TestOnly)),
+        initrd: Some(("bin/crashy", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "alwayscrash",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/alwayscrash", Ramdisk::TestOnly)),
+        initrd: Some(("bin/alwayscrash", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "hog",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/hog", Ramdisk::TestOnly)),
+        initrd: Some(("bin/hog", In::Services)),
     },
     Program {
         package: "testprogs",
         bin: "keeper",
         toolchain: Toolchain::Stable,
         embed: None,
-        initrd: Some(("bin/keeper", Ramdisk::TestOnly)),
+        initrd: Some(("bin/keeper", In::Services)),
     },
     // `std` programs (plan 7b).
     Program {
@@ -502,21 +522,29 @@ const PROGRAMS: &[Program] = &[
         bin: "hello-std",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/hello-std", Ramdisk::TestOnly)),
+        initrd: Some(("bin/hello-std", In::Services)),
     },
     Program {
         package: "std-rules",
         bin: "std-rules",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/std-rules", Ramdisk::TestOnly)),
+        initrd: Some(("bin/std-rules", In::Services)),
     },
     Program {
         package: "std-child",
         bin: "std-child",
         toolchain: Toolchain::Std,
         embed: None,
-        initrd: Some(("bin/std-child", Ramdisk::TestOnly)),
+        initrd: Some(("bin/std-child", In::Services)),
+    },
+    // The consoles boot's test screens (`user/testconf/consoles.conf`; plan 7c Task 4).
+    Program {
+        package: "screentest",
+        bin: "screentest",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/screentest", In::Consoles)),
     },
 ];
 
@@ -532,18 +560,18 @@ pub struct Built {
 }
 
 /// Builds the programs of a kernel build (`ktest` or not): the ones it embeds (ktest builds
-/// only) and the ones its ramdisk holds (with the test services if `test_ramdisk`). `no_std`
+/// only) and the ones its ramdisk, `ramdisk`, holds. `no_std`
 /// programs go to `target/user`, `std` programs to `target/user-std` (made with the second
 /// toolchain, which only a build that needs a `std` program makes).
-pub fn build(root: &Path, ktest: bool, test_ramdisk: bool) -> Result<Built, String> {
+pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String> {
     let programs: Vec<&Program> = PROGRAMS
         .iter()
-        .filter(|p| p.embedded(ktest).is_some() || p.in_ramdisk(test_ramdisk).is_some())
+        .filter(|p| p.embedded(ktest).is_some() || p.in_ramdisk(ramdisk).is_some())
         .collect();
     let (stable, std): (Vec<&Program>, Vec<&Program>) = programs
         .into_iter()
         .partition(|p| p.toolchain == Toolchain::Stable);
-    let mut built = build_stable(root, ktest, test_ramdisk, &stable)?;
+    let mut built = build_stable(root, ktest, ramdisk, &stable)?;
     if !std.is_empty() {
         let toolchain = crate::std_toolchain::ensure(root)?;
         let pairs: Vec<(&str, &str)> = std.iter().map(|p| (p.package, p.bin)).collect();
@@ -552,19 +580,19 @@ pub fn build(root: &Path, ktest: bool, test_ramdisk: bool) -> Result<Built, Stri
             .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
         let libs = crate::std_toolchain::library_packages(&manifest);
         let out = crate::std_toolchain::build(root, &toolchain, &pairs, &libs)?;
-        built.add(&std, &out, ktest, test_ramdisk);
+        built.add(&std, &out, ktest, ramdisk);
     }
     Ok(built)
 }
 
 impl Built {
     /// Adds `programs`, built into `out`.
-    fn add(&mut self, programs: &[&Program], out: &Path, ktest: bool, test_ramdisk: bool) {
+    fn add(&mut self, programs: &[&Program], out: &Path, ktest: bool, ramdisk: Ramdisk) {
         for p in programs {
             if let Some(var) = p.embedded(ktest) {
                 self.embedded.push((var, out.join(p.bin)));
             }
-            if let Some(path) = p.in_ramdisk(test_ramdisk) {
+            if let Some(path) = p.in_ramdisk(ramdisk) {
                 self.ramdisk.push((path, out.join(p.bin)));
             }
         }
@@ -580,7 +608,7 @@ impl Built {
 fn build_stable(
     root: &Path,
     ktest: bool,
-    test_ramdisk: bool,
+    ramdisk: Ramdisk,
     programs: &[&Program],
 ) -> Result<Built, String> {
     let mut built = Built {
@@ -621,6 +649,6 @@ fn build_stable(
         return Err(format!("{cmd:?} failed with {status}"));
     }
     let out = root.join("target/user/x86_64-unknown-none/release");
-    built.add(programs, &out, ktest, test_ramdisk);
+    built.add(programs, &out, ktest, ramdisk);
     Ok(built)
 }

@@ -892,7 +892,7 @@ fn errors_far_down_name_their_line() {
 fn shipped_configs_load() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
     let names: Vec<&str> = normal.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["devd", "apps", "echo", "devdemo", "cores"]);
+    assert_eq!(names, ["devd", "dispd", "apps", "echo", "devdemo", "cores"]);
     // The device manager as spec §12.3 gives it, in both configurations.
     let test = load(include_str!("../../../user/testconf/services.conf")).unwrap();
     for config in [&normal, &test] {
@@ -919,10 +919,59 @@ fn shipped_configs_load() {
             Some(Amount::Exact(4 << 20))
         );
     }
-    let apps = &normal.nodes[1];
+    // The display manager (plan 7c Task 4), the same in the normal and consoles boots: after
+    // `devd`, whose nodes it opens, and before anything that attaches a screen (ruling H2).
+    let consoles = load(include_str!("../../../user/testconf/consoles.conf")).unwrap();
+    for config in [&normal, &consoles] {
+        let dispd = &config.nodes[1];
+        assert_eq!(dispd.name, "dispd");
+        assert_eq!(dispd.parent.as_deref(), Some(ROOT));
+        assert_eq!(dispd.program.as_deref(), Some("/boot/bin/dispd"));
+        assert_eq!(dispd.restart, Restart::Always);
+        assert_eq!(dispd.grants, [Grant::Framebuffer]);
+        assert_eq!(dispd.ns, ["/boot", "/dev"], "ruling H2");
+        assert_eq!(
+            dispd.publish,
+            [
+                (String::new(), "/svc/display".to_string()),
+                ("marks".to_string(), "/admin/display/marks".to_string())
+            ]
+        );
+        assert_eq!(dispd.limits.max_priority, Some(24));
+        assert_eq!(dispd.limits.reserve_frames, Some(Amount::Exact(4096)));
+        assert_eq!(
+            dispd.limits.reserve_kernel_bytes,
+            Some(Amount::Exact(2 << 20))
+        );
+        // Six screens and two borrow buffers at 1920×1200 (ruling H1): 6 × 2194 + 2 × 2250
+        // frames, and the program's own.
+        assert_eq!(dispd.limits.frames, Some(Amount::Exact(20480)));
+    }
+    assert_eq!(consoles.nodes[0].name, "devd");
+    let top: Vec<&str> = consoles
+        .children_of(ROOT)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(top, ["devd", "dispd", "consoles"]);
+    let screens: Vec<&str> = consoles
+        .children_of("consoles")
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(
+        screens,
+        ["screen1", "screen2", "screen3", "screen4", "screen5"]
+    );
+    for (i, name) in screens.iter().enumerate() {
+        let node = consoles.nodes.iter().find(|n| n.name == *name).unwrap();
+        assert_eq!(node.program.as_deref(), Some("/boot/bin/screentest"));
+        assert_eq!(node.args, [(i + 1).to_string()]);
+        assert_eq!(node.ns, ["/svc/display"]);
+        assert_eq!(node.restart, Restart::Always);
+    }
+    let apps = &normal.nodes[2];
     assert_eq!(apps.limits.max_priority, Some(16), "ruling F42");
     // The demo as spec §12.3 gives it: it sees the devices and echo, nothing else.
-    let devdemo = &normal.nodes[3];
+    let devdemo = &normal.nodes[4];
     assert_eq!(devdemo.parent.as_deref(), Some("apps"));
     assert_eq!(devdemo.program.as_deref(), Some("/boot/bin/devdemo"));
     assert_eq!(devdemo.restart, Restart::Never);
@@ -1269,6 +1318,38 @@ fn admin_devices_is_in_no_shipped_view() {
     assert_eq!(holders, ["tests", "selftest"]);
 }
 
+/// D8: the marks connection is in no view of the shipped or test configurations (only
+/// `logind`'s and `privd`'s will keep it, plan 7d): no console, no screen program, no
+/// supervisor can set a screen's mark.
+#[test]
+fn display_marks_is_in_no_view() {
+    const MARKS: &str = "/admin/display/marks";
+    for (name, text) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+        ),
+        (
+            "testconf/services.conf",
+            include_str!("../../../user/testconf/services.conf"),
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+        ),
+    ] {
+        let config = load(text).unwrap();
+        for node in &config.nodes {
+            if let Some(k) = node.view_keeps().into_iter().find(|k| inside(MARKS, k)) {
+                panic!(
+                    "{name}: {}'s view keeps {k}, which holds {MARKS}",
+                    node.name
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn overlapping_publish_paths_are_refused() {
     // Two nodes publishing one path: the second's `publish` line is named.
@@ -1507,4 +1588,146 @@ fn random_texts_never_panic() {
     }
     // The mutations must reach past the parser often enough to exercise the checks.
     assert!(parsed > 500, "only {parsed} texts parsed");
+}
+
+/// The console settings file (`/boot/etc/console.conf`, plan 7c ruling H22): every key, the
+/// defaults, and the files the ramdisks carry.
+#[test]
+fn console_settings_parse() {
+    use crate::console::{CrashKey, Settings, Timezone, parse};
+    let defaults = Settings::default();
+    assert_eq!(defaults.hostname, "sumi");
+    assert_eq!(defaults.keyboard, "us");
+    assert_eq!(defaults.timezone, Timezone { offset_minutes: 0 });
+    assert!(!defaults.test_log_frames);
+    assert_eq!(defaults.test_crash_key, None);
+    assert_eq!(parse(""), (Settings::default(), vec![]));
+    let text = "# The consoles.\nhostname = nostromo\n\n  keyboard=us  \ntimezone = UTC+05:30\n\
+                test_log_frames = yes\ntest_crash_key = f11\n";
+    let (s, errors) = parse(text);
+    assert_eq!(errors, vec![]);
+    assert_eq!(s.hostname, "nostromo");
+    assert_eq!(s.keyboard, "us");
+    assert_eq!(
+        s.timezone,
+        Timezone {
+            offset_minutes: 330
+        }
+    );
+    assert!(s.test_log_frames);
+    assert_eq!(s.test_crash_key, Some(CrashKey::F11));
+    for (zone, minutes, shown) in [
+        ("UTC", 0, "UTC"),
+        ("UTC+00:00", 0, "UTC"),
+        ("UTC-08:00", -480, "UTC-08:00"),
+        ("UTC+14:00", 840, "UTC+14:00"),
+        ("UTC-12:00", -720, "UTC-12:00"),
+        ("UTC+09:45", 585, "UTC+09:45"),
+    ] {
+        let (s, errors) = parse(&format!("timezone = {zone}\n"));
+        assert_eq!(errors, vec![], "{zone}");
+        assert_eq!(s.timezone.offset_minutes, minutes, "{zone}");
+        assert_eq!(s.timezone.to_string(), shown);
+    }
+    let (s, _) = parse("test_log_frames = no\ntest_crash_key = none\n");
+    assert!(!s.test_log_frames);
+    assert_eq!(s.test_crash_key, None);
+}
+
+/// Every error names its line, and the setting keeps its default (or the value before it):
+/// unknown keys, bad values, a key given twice, a line without `=`. Errors never stop the
+/// rest of the file.
+#[test]
+fn console_settings_errors_keep_defaults() {
+    use crate::console::{Settings, parse};
+    let cases: &[(&str, &str)] = &[
+        ("colour = blue", "unknown key `colour`"),
+        ("hostname = ", "no value"),
+        ("hostname = two words", "hostname"),
+        ("hostname = ünï", "hostname"),
+        ("hostname = abcdefghijklmnopqrstuvwxyz0123456", "hostname"),
+        ("keyboard = US!", "keyboard"),
+        ("timezone = Europe/Amsterdam", "timezone"),
+        ("timezone = UTC+5", "timezone"),
+        ("timezone = UTC+15:00", "timezone"),
+        ("timezone = UTC-12:01", "timezone"),
+        ("timezone = UTC+05:60", "timezone"),
+        ("timezone = UTC+0a:00", "timezone"),
+        ("test_log_frames = maybe", "test_log_frames"),
+        ("test_crash_key = f12", "test_crash_key"),
+        ("just words", "`key = value`"),
+        ("= yes", "`key = value`"),
+    ];
+    for &(line, reason) in cases {
+        // A good line after the bad one (of another key).
+        let (after, good) = if line.starts_with("keyboard") {
+            (
+                "hostname = nostromo",
+                Settings {
+                    hostname: "nostromo".into(),
+                    ..Settings::default()
+                },
+            )
+        } else {
+            (
+                "keyboard = de",
+                Settings {
+                    keyboard: "de".into(),
+                    ..Settings::default()
+                },
+            )
+        };
+        let text = format!("# first\n{line}\n{after}\n");
+        let (s, errors) = parse(&text);
+        assert_eq!(errors.len(), 1, "{line}: {errors:?}");
+        assert_eq!(errors[0].line, 2, "{line}");
+        assert!(
+            errors[0].reason.contains(reason),
+            "{line}: {:?} lacks {reason:?}",
+            errors[0].reason
+        );
+        // The line after the error still counts; everything else keeps its default.
+        assert_eq!(s, good, "{line}");
+    }
+    // Twice: the first stands, the second is the error.
+    let (s, errors) = parse("hostname = a\nhostname = b\n");
+    assert_eq!(s.hostname, "a");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].line, 2);
+    assert!(errors[0].reason.contains("twice"), "{:?}", errors[0]);
+    // 10 000 seeded inputs made of the grammar's own characters never panic.
+    const ALPHABET: &[u8] = b"ab=\n #+-:UTC09yesf1 \t";
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    for _ in 0..10_000 {
+        let len = (rng % 200) as usize;
+        let bytes: Vec<u8> = (0..len)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                ALPHABET[(rng % ALPHABET.len() as u64) as usize]
+            })
+            .collect();
+        let _ = parse(&String::from_utf8_lossy(&bytes));
+    }
+}
+
+/// The console settings each ramdisk carries load without an error, and only the consoles
+/// boot's turns the test settings on (desktop spec §8.1; plan 7c Global Constraints).
+#[test]
+fn shipped_console_conf_loads() {
+    use crate::console::{CrashKey, parse};
+    let (normal, errors) = parse(include_str!("../../../user/conf/console.conf"));
+    assert_eq!(errors, vec![]);
+    assert_eq!(
+        (normal.hostname.as_str(), normal.keyboard.as_str()),
+        ("sumi", "us")
+    );
+    assert_eq!(normal.timezone.offset_minutes, 0);
+    assert!(!normal.test_log_frames);
+    assert_eq!(normal.test_crash_key, None);
+    let (test, errors) = parse(include_str!("../../../user/testconf/console.conf"));
+    assert_eq!(errors, vec![]);
+    assert!(test.test_log_frames);
+    assert_eq!(test.test_crash_key, Some(CrashKey::F11));
 }

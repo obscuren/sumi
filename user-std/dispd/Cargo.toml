@@ -1,0 +1,38 @@
+[package]
+name = "dispd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The display manager (plan 7c Task 4, consoles spec §6): it claims the framebuffer, reads the
+# keyboard and mouse, owns the switch keys, draws the status row and copies the damage of the
+# screen in front. Its logic (the library: screens, keys, the status row, the copies, the
+# settings) has no system calls and is host-tested; the binary runs it on Sumi.
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "dispd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-blit = { path = "../../crates/sumi-blit" }
+sumi-config = { path = "../../crates/sumi-config" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-style = { path = "../../crates/sumi-style" }
+sumi-glyphs = { path = "../sumi-glyphs" }
+
+# The system calls, the namespace client and the serving loop: only on Sumi (the library is
+# host-tested; `sumi-rt` without its heap, as every `std` program links it).
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+sumi-abi = { path = "../../crates/sumi-abi" }
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
+# does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

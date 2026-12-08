@@ -59,8 +59,6 @@ dependencies = [
 name = "devdemo"
 version = "0.1.0"
 dependencies = [
- "sumi-abi",
- "sumi-input",
  "sumi-proto",
  "sumi-rt",
 ]

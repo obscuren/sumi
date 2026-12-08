@@ -1,0 +1,763 @@
+//! The program: system calls around the library (see `main.rs`).
+
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use dispd::copy::{self, Image};
+use dispd::settings;
+use dispd::state::{Action, Event, State};
+use dispd::status;
+use sumi_abi::MSG_MAX_HANDLES;
+use sumi_blit::Format;
+use sumi_config::console::Settings;
+use sumi_glyphs::GlyphCache;
+use sumi_proto::header::{Header, set_txid};
+use sumi_proto::input::{self, Events};
+use sumi_proto::screen::{
+    self, ATTACH, Attach, Attached, BORROW, Back, DAMAGE, Damage, Front, Input, SET_MARK, SET_USER,
+    SetMark, SetUser, Shown, TAKE_BACK, Ticket, UNSEEN, Unseen,
+};
+use sumi_proto::{NOT_FOUND, OK, Status, UNSUPPORTED, dir, from_error, kind};
+use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
+use sumi_rt::supervise::StatusName;
+use sumi_rt::{
+    Error, FramebufferInfo, Handle, MAP_WRITE, MsgInfo, Packet, SIG_PEER_CLOSED, SIG_READABLE,
+    SIG_SIGNALED, WAIT_FOREVER, bootstrap, channel_read, clock_get, deadline_after, debug_format,
+    debug_write, framebuffer_claim, handle_close, handle_duplicate, ns, port_create, port_wait,
+    random_get, rights, timer_create, timer_set, vm, vmo_create, wait_async,
+};
+use sumi_style::{BAR_HEIGHT_PX, FONT_MONO_PX, Rgb, TERM_BG};
+
+const MS: u64 = 1_000_000;
+const SECOND: u64 = 1_000 * MS;
+/// The work thread's stack (ruling H25).
+const STACK: usize = 1 << 20;
+/// How long a claim may find the screen `Busy` (the last `dispd`'s claim still ending).
+pub const CLAIM_NS: u64 = 5 * SECOND;
+/// How long each device may take to appear.
+const OPEN_NS: u64 = 10 * SECOND;
+/// How long one open of a device that went away may take.
+const REOPEN_NS: u64 = SECOND;
+/// The wait before a lost device is tried again.
+const RETRY_NS: u64 = SECOND;
+/// The most packets taken after the first before the state's actions are carried out.
+const DRAIN: usize = 64;
+/// The most input messages read from a device per packet.
+const READS_PER_WAKE: usize = 64;
+/// The status row's height.
+const BAR: u32 = BAR_HEIGHT_PX as u32;
+/// Port keys (the server's are from `serve::KEY_BASE`).
+const KEY_KBD: u64 = 1;
+const KEY_MOUSE: u64 = 2;
+const KEY_MINUTE: u64 = 3;
+const KEY_RETRY: u64 = 4;
+/// The node the marks connection is opened through (`marks:/admin/display/marks`).
+const MARKS_NODE: &str = "marks";
+
+pub fn main() -> ExitCode {
+    let worker = std::thread::Builder::new()
+        .name("dispd".into())
+        .stack_size(STACK)
+        .spawn(run);
+    match worker.map(|w| w.join()) {
+        Ok(Ok(code)) => ExitCode::from(code),
+        _ => ExitCode::from(5),
+    }
+}
+
+fn close(handles: &[Handle]) {
+    for &h in handles {
+        let _ = handle_close(h);
+    }
+}
+
+/// The pixel of `c` in `format`.
+fn pixel(format: Format, c: Rgb) -> u32 {
+    format.pixel(c.0, c.1, c.2)
+}
+
+/// What a connection is, by how it was opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    /// `/svc/display`.
+    Screen,
+    /// The `marks` node: only an open of `""` on it.
+    MarksNode,
+    /// `/admin/display/marks`.
+    Marks,
+}
+
+/// A screen's pixel object: the handle `dispd` keeps and its read-only mapping.
+struct Pixels {
+    vmo: Handle,
+    addr: u64,
+    bytes: u64,
+}
+
+impl Pixels {
+    fn image(&self, width: u32, height: u32) -> Image<'_> {
+        // SAFETY: `addr` maps `bytes` ≥ `width · height · 4` bytes for as long as `self`
+        // lives (unmapped only in `drop`), and `dispd` never writes through it.
+        let pixels =
+            unsafe { std::slice::from_raw_parts(addr_ptr(self.addr), (width * height) as usize) };
+        Image {
+            pixels,
+            stride: width as usize,
+        }
+    }
+}
+
+fn addr_ptr(addr: u64) -> *const u32 {
+    addr as usize as *const u32
+}
+
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        let _ = vm::unmap(self.addr, self.bytes);
+        close(&[self.vmo]);
+    }
+}
+
+/// A device `dispd` reads.
+struct Device {
+    path: &'static str,
+    name: &'static str,
+    key: u64,
+    conn: Option<Handle>,
+    /// When it is tried again (no connection).
+    retry_at: Option<u64>,
+}
+
+/// Everything the loop works on.
+struct Display {
+    log: Handle,
+    view: Handle,
+    port: Handle,
+    /// The framebuffer, mapped for life.
+    fb: &'static mut [u32],
+    info: FramebufferInfo,
+    format: Format,
+    /// The screen area: the framebuffer's width, its height less the row.
+    width: u32,
+    height: u32,
+    state: State,
+    settings: Settings,
+    cache: GlyphCache,
+    access: BTreeMap<u64, Access>,
+    pixels: BTreeMap<u8, Pixels>,
+    devices: [Device; 2],
+    /// The wall clock: Unix seconds at the monotonic time `mono_ns`.
+    wall_s: i64,
+    mono_ns: u64,
+    minute: Handle,
+    retry: Handle,
+    retry_watched: bool,
+    buf: Vec<u8>,
+}
+
+impl Display {
+    fn say(&self, args: std::fmt::Arguments<'_>) {
+        let _ = debug_format(self.log, args);
+    }
+
+    /// Unix seconds now.
+    fn now_s(&self) -> i64 {
+        let since = clock_get().saturating_sub(self.mono_ns) / SECOND;
+        self.wall_s.saturating_add(since as i64)
+    }
+
+    /// Arms the minute timer for the next minute of the wall clock.
+    fn arm_minute(&self) {
+        let into = self.now_s().rem_euclid(60) as u64;
+        let at = deadline_after((60 - into) * SECOND);
+        let armed = timer_set(self.minute, at)
+            .and_then(|()| wait_async(self.minute, SIG_SIGNALED, self.port, KEY_MINUTE));
+        if let Err(e) = armed {
+            self.say(format_args!("minute timer: {e:?}"));
+        }
+    }
+
+    /// Draws the status row.
+    fn row(&mut self) {
+        let clock = status::clock(self.now_s(), self.settings.timezone.offset_minutes);
+        let row = status::row(&self.state, &self.settings.hostname, &clock);
+        let stride = self.info.stride as usize;
+        status::draw(
+            &row,
+            &mut self.cache,
+            self.fb,
+            stride,
+            self.info.width,
+            self.height,
+        );
+    }
+
+    /// Fills the screen area with the terminal background.
+    fn clear(&mut self) {
+        let (stride, w) = (self.info.stride as usize, self.width as usize);
+        let bg = pixel(self.format, TERM_BG);
+        for row in self.fb.chunks_mut(stride).take(self.height as usize) {
+            row[..w].fill(bg);
+        }
+    }
+
+    /// Watches device `i`, or tries it again later.
+    fn watch(&mut self, i: usize) {
+        let dev = &mut self.devices[i];
+        let Some(conn) = dev.conn else { return };
+        if let Err(e) = wait_async(conn, SIG_READABLE | SIG_PEER_CLOSED, self.port, dev.key) {
+            let name = dev.name;
+            close(&[conn]);
+            dev.conn = None;
+            self.say(format_args!("cannot watch the {name}: {e:?}"));
+            self.later(i);
+        }
+    }
+
+    /// Tries device `i` again after [`RETRY_NS`].
+    fn later(&mut self, i: usize) {
+        self.devices[i].retry_at = Some(deadline_after(RETRY_NS));
+        let at = self.devices.iter().filter_map(|d| d.retry_at).min();
+        let Some(at) = at else { return };
+        let armed = timer_set(self.retry, at).and_then(|()| {
+            if !self.retry_watched {
+                wait_async(self.retry, SIG_SIGNALED, self.port, KEY_RETRY)?;
+                self.retry_watched = true;
+            }
+            Ok(())
+        });
+        if let Err(e) = armed {
+            self.say(format_args!("retry timer: {e:?}"));
+        }
+    }
+
+    /// The retry timer fired: opens each device whose time has come.
+    fn retry(&mut self) {
+        self.retry_watched = false;
+        let now = clock_get();
+        for i in 0..self.devices.len() {
+            let dev = &mut self.devices[i];
+            if dev.conn.is_some() || dev.retry_at.is_none_or(|at| at > now) {
+                continue;
+            }
+            dev.retry_at = None;
+            match ns::open(self.view, dev.path, 0, deadline_after(REOPEN_NS)) {
+                Ok((conn, _)) => {
+                    dev.conn = Some(conn);
+                    let name = dev.name;
+                    self.say(format_args!("{name} open again"));
+                    self.watch(i);
+                }
+                Err(_) => self.later(i),
+            }
+        }
+    }
+
+    /// Reads device `i`'s queued events into the state; watches it again, or, if its driver
+    /// closed it, tries it again later.
+    fn input(&mut self, i: usize) {
+        let Some(conn) = self.devices[i].conn else {
+            return;
+        };
+        let mut handles = [Handle(0); MSG_MAX_HANDLES];
+        let mut closed = false;
+        for _ in 0..READS_PER_WAKE {
+            let mut info = MsgInfo::default();
+            match channel_read(conn, &mut self.buf, &mut handles, &mut info) {
+                Ok(()) => {
+                    close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
+                    let msg = &self.buf[..(info.bytes as usize).min(self.buf.len())];
+                    if let Ok(events) = Events::decode(msg) {
+                        for e in &events.events {
+                            self.state.input(e);
+                        }
+                    }
+                }
+                Err(Error::ShouldWait) => break,
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed {
+            close(&[conn]);
+            self.devices[i].conn = None;
+            let name = self.devices[i].name;
+            self.say(format_args!("the {name} closed; opening it again"));
+            self.later(i);
+        } else {
+            self.watch(i);
+        }
+    }
+
+    /// Makes screen `n`'s pixel object for `conn` and attaches it: the reply.
+    fn attach(&mut self, conn: u64, header: &Header, n: u8) -> Reply {
+        let fail = |status| Reply::status(header, status);
+        if !screen::valid_screen(n) {
+            return fail(sumi_proto::BAD_MESSAGE);
+        }
+        let bytes = u64::from(self.width) * u64::from(self.height) * 4;
+        let vmo = match vmo_create(bytes) {
+            Ok(v) => v,
+            Err(e) => return fail(from_error(e)),
+        };
+        let addr = match vm::map_anywhere(vmo, bytes, 0) {
+            Ok(a) => a,
+            Err(e) => {
+                close(&[vmo]);
+                return fail(from_error(e));
+            }
+        };
+        let pixels = Pixels { vmo, addr, bytes };
+        let give = rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER;
+        let theirs = match handle_duplicate(vmo, give) {
+            Ok(h) => h,
+            Err(e) => return fail(from_error(e)),
+        };
+        let mut ticket: Ticket = [0; 16];
+        if let Err(e) = random_get(&mut ticket) {
+            close(&[theirs]);
+            return fail(from_error(e));
+        }
+        let status = self.state.attach(conn, n, ticket);
+        if status != OK {
+            close(&[theirs]);
+            return fail(status);
+        }
+        self.pixels.insert(n, pixels);
+        let attached = Attached {
+            width: self.width,
+            height: self.height,
+            stride: self.width,
+            red_shift: self.format.red_shift,
+            green_shift: self.format.green_shift,
+            blue_shift: self.format.blue_shift,
+            ticket,
+        };
+        let mut bytes = vec![0u8; 128];
+        let encoded = attached
+            .encode(&mut bytes)
+            .and_then(|len| set_txid(&mut bytes, header.txid).map(|()| len));
+        match encoded {
+            Ok(len) => {
+                bytes.truncate(len);
+                Reply {
+                    bytes,
+                    handles: vec![theirs],
+                }
+            }
+            Err(status) => {
+                close(&[theirs]);
+                self.detach(conn);
+                fail(status)
+            }
+        }
+    }
+
+    /// The connection `conn` is gone, or never became a screen: its screen is free.
+    fn detach(&mut self, conn: u64) {
+        if let Some(n) = self.state.detach(conn) {
+            self.pixels.remove(&n);
+        }
+    }
+
+    /// A message on a screen connection.
+    fn screen_request(&mut self, conn: u64, header: &Header, msg: &[u8]) -> Option<Reply> {
+        let event = header.txid == 0;
+        let status = match header.ordinal {
+            ATTACH => match Attach::decode(msg) {
+                Ok(a) => return Some(self.attach(conn, header, a.screen)),
+                Err(status) => status,
+            },
+            DAMAGE => {
+                if let Ok(d) = Damage::decode(msg) {
+                    self.state.damage(conn, &d.rects);
+                }
+                return None;
+            }
+            UNSEEN => {
+                if let Ok(u) = Unseen::decode(msg) {
+                    self.state.unseen(conn, u.count);
+                }
+                return None;
+            }
+            // Marks come only from the marks connection (D8).
+            SET_MARK | SET_USER => from_error(Error::AccessDenied),
+            // Borrowing is plan 7c Task 7's.
+            BORROW | TAKE_BACK => UNSUPPORTED,
+            _ => UNSUPPORTED,
+        };
+        (!event).then(|| Reply::status(header, status))
+    }
+
+    /// A request on the marks connection.
+    fn marks_request(&mut self, header: &Header, msg: &[u8]) -> Reply {
+        let status = match header.ordinal {
+            SET_MARK => match SetMark::decode(msg) {
+                Ok(m) => self.state.set_mark(&m.ticket, m.mark),
+                Err(status) => status,
+            },
+            SET_USER => match SetUser::decode(msg) {
+                Ok(u) => self.state.set_user(&u.ticket, u.name),
+                Err(status) => status,
+            },
+            _ => UNSUPPORTED,
+        };
+        Reply::status(header, status)
+    }
+
+    /// Carries out what the state asks, in order.
+    fn act(&mut self, server: &Server) {
+        let (w, h) = (self.width, self.height);
+        let stride = self.info.stride as usize;
+        let mut buf = vec![0u8; 2048];
+        for action in self.state.take() {
+            match action {
+                Action::Send { conn, event } => {
+                    let len = match &event {
+                        Event::Input(events) => Input {
+                            events: events.clone(),
+                        }
+                        .encode(&mut buf),
+                        Event::Shown => Shown.encode(&mut buf),
+                        Event::Front => Front.encode(&mut buf),
+                        Event::Back => Back.encode(&mut buf),
+                    };
+                    // A screen whose queue is full misses this event; one that is gone ends
+                    // when its `PEER_CLOSED` is read.
+                    if let Ok(len) = len {
+                        let _ = server.send_event(conn, &buf[..len]);
+                    }
+                }
+                Action::Copy { screen, rects } => {
+                    if let Some(p) = self.pixels.get(&screen) {
+                        copy::copy_rects(self.fb, stride, &p.image(w, h), &rects);
+                    }
+                }
+                Action::Clear => self.clear(),
+                Action::Check { screen } => {
+                    let same = self
+                        .pixels
+                        .get(&screen)
+                        .is_some_and(|p| copy::matches(self.fb, stride, &p.image(w, h), w, h));
+                    let verdict = if same { "matches" } else { "does not match" };
+                    self.say(format_args!("front {screen} {verdict} its buffer"));
+                }
+                Action::Row => self.row(),
+                Action::Log(line) => self.say(format_args!("{line}")),
+                Action::Crash => crash(self.log),
+            }
+        }
+    }
+}
+
+/// Ctrl+Alt+F11 in a test image (ruling H7): a write through a null pointer, so the kernel
+/// kills `dispd` with its framebuffer mapping live (`init  dispd crashed (killed by 14)`).
+fn crash(log: Handle) -> ! {
+    let _ = debug_write(log, "crashing on purpose (test_crash_key)");
+    // SAFETY: none: this faults, on purpose; the kernel ends the process.
+    unsafe {
+        std::arch::asm!("mov dword ptr [{p}], 0", p = in(reg) 0usize, options(nostack));
+    }
+    unreachable!("a write to address 0 faults")
+}
+
+impl Handler for Display {
+    fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
+        let node = open.flags & dir::NODE != 0;
+        let access = match (open.from, open.path, node) {
+            (None, "", false) => Access::Screen,
+            // Only its supervisor sends a `NODE` open on `outgoing`, and on its own behalf.
+            (None, MARKS_NODE, true) if open.on_behalf_of.is_none() => Access::MarksNode,
+            (None, _, _) => return Err(NOT_FOUND),
+            (Some(from), path, _) => match self.access.get(&from) {
+                Some(Access::MarksNode) if path.is_empty() => Access::Marks,
+                Some(Access::MarksNode) => return Err(NOT_FOUND),
+                _ => return Err(UNSUPPORTED),
+            },
+        };
+        self.access.insert(open.conn, access);
+        Ok(kind::SERVICE)
+    }
+
+    fn request(
+        &mut self,
+        conn: u64,
+        msg: &[u8],
+        _info: &MsgInfo,
+        handles: &[Handle],
+    ) -> Option<Reply> {
+        close(handles);
+        let header = Header::decode(msg).ok()?;
+        match self.access.get(&conn).copied() {
+            Some(Access::Screen) => self.screen_request(conn, &header, msg),
+            Some(Access::Marks) => Some(self.marks_request(&header, msg)),
+            Some(Access::MarksNode) | None => Some(Reply::status(&header, NOT_FOUND)),
+        }
+    }
+
+    fn closed(&mut self, conn: u64) {
+        self.access.remove(&conn);
+        self.detach(conn);
+    }
+}
+
+/// One packet: the server's, the minute tick, the retry timer or a device's.
+fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
+    if server.owns(packet.key) {
+        server.dispatch(packet, d);
+        return;
+    }
+    match packet.key {
+        KEY_MINUTE => {
+            d.row();
+            d.arm_minute();
+        }
+        KEY_RETRY => d.retry(),
+        key => {
+            if let Some(i) = d.devices.iter().position(|dev| dev.key == key) {
+                d.input(i);
+            }
+        }
+    }
+}
+
+/// Claims the screen, retrying `Busy` for up to [`CLAIM_NS`].
+fn claim(log: Handle, grant: Handle) -> Result<(Handle, FramebufferInfo), Error> {
+    let until = deadline_after(CLAIM_NS);
+    loop {
+        match framebuffer_claim(grant) {
+            Err(Error::Busy) if clock_get() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = debug_format(log, format_args!("cannot claim the screen: {e:?}"));
+                return Err(e);
+            }
+            Ok(claimed) => return Ok(claimed),
+        }
+    }
+}
+
+/// Measures the copies with a scratch object the size of the screen area, given back after.
+fn measure(log: Handle, fb: &mut [u32], info: &FramebufferInfo, height: u32) {
+    let bytes = u64::from(info.width) * u64::from(height) * 4;
+    let scratch = vmo_create(bytes)
+        .and_then(|vmo| vm::map_anywhere(vmo, bytes, MAP_WRITE).map(|addr| (vmo, addr)));
+    let (vmo, addr) = match scratch {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("copy: no room to measure: {e:?}"));
+            return;
+        }
+    };
+    {
+        // SAFETY: `addr` maps `bytes` writable bytes until the `unmap` below, and nothing
+        // else refers to them.
+        let source = unsafe {
+            std::slice::from_raw_parts_mut(addr as usize as *mut u32, (bytes / 4) as usize)
+        };
+        source.fill(pixel(
+            Format {
+                red_shift: info.red_shift,
+                green_shift: info.green_shift,
+                blue_shift: info.blue_shift,
+            },
+            TERM_BG,
+        ));
+        let cost = copy::measure(
+            fb,
+            info.stride as usize,
+            info.width,
+            info.height,
+            height,
+            source,
+            &mut clock_get,
+        );
+        let _ = debug_format(log, format_args!("{}", cost.line()));
+    }
+    let _ = vm::unmap(addr, bytes);
+    close(&[vmo]);
+}
+
+/// Opens `path` (waiting up to [`OPEN_NS`] for it), logging `<name> open` or why not.
+fn open_device(log: Handle, view: Handle, path: &str, name: &str) -> Option<Handle> {
+    match ns::open_wait(view, path, 0, deadline_after(OPEN_NS)) {
+        Ok((conn, _)) => {
+            let _ = debug_format(log, format_args!("{name} open"));
+            Some(conn)
+        }
+        Err(s) => {
+            let _ = debug_format(log, format_args!("cannot open {path}: {}", StatusName(s)));
+            None
+        }
+    }
+}
+
+/// The wall clock: `/dev/rtc0` is waited for (so `std`'s one read finds it), then
+/// `SystemTime::now()` reads it. Unix seconds, and the monotonic time they were read at.
+fn wall_clock(log: Handle, view: Handle) -> (i64, u64) {
+    match ns::open_wait(view, "/dev/rtc0", 0, deadline_after(OPEN_NS)) {
+        Ok((conn, _)) => close(&[conn]),
+        Err(s) => {
+            let _ = debug_format(
+                log,
+                format_args!("cannot open /dev/rtc0: {}", StatusName(s)),
+            );
+        }
+    }
+    let mono = clock_get();
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    (wall, mono)
+}
+
+fn run() -> u8 {
+    let mut boot = bootstrap();
+    let Some(log) = boot.take("debug_log") else {
+        return 1;
+    };
+    let (Some(view), Some(outgoing), Some(grant)) = (
+        boot.take("ns"),
+        boot.take("outgoing"),
+        boot.take("framebuffer"),
+    ) else {
+        let _ = debug_write(log, "missing ns, outgoing or framebuffer");
+        return 1;
+    };
+    let (settings, problems) = settings::read();
+    for line in problems {
+        let _ = debug_format(log, format_args!("{line}"));
+    }
+
+    let Ok((claimed, info)) = claim(log, grant) else {
+        return 3;
+    };
+    close(&[grant]);
+    if info.height <= BAR || info.width == 0 || info.stride < info.width {
+        let _ = debug_format(
+            log,
+            format_args!("the screen is too small: {}x{}", info.width, info.height),
+        );
+        return 3;
+    }
+    // Kept for life, with `claimed` (never closed): the kernel takes the screen back when
+    // `dispd` ends, by exit or by a kill, and not before.
+    let fb_addr = match vm::map_anywhere(claimed, info.size, MAP_WRITE) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("cannot map the screen: {e:?}"));
+            return 3;
+        }
+    };
+    // SAFETY: the mapping holds `size` ≥ `stride · height · 4` bytes, is never unmapped, and
+    // only this thread uses it.
+    let fb: &'static mut [u32] = unsafe {
+        std::slice::from_raw_parts_mut(
+            fb_addr as usize as *mut u32,
+            (u64::from(info.stride) * u64::from(info.height)) as usize,
+        )
+    };
+    let _ = debug_format(
+        log,
+        format_args!("claimed the screen {}x{}", info.width, info.height),
+    );
+    let height = info.height - BAR;
+    measure(log, fb, &info, height);
+
+    let format = Format {
+        red_shift: info.red_shift,
+        green_shift: info.green_shift,
+        blue_shift: info.blue_shift,
+    };
+    let (Ok(port), Ok(minute), Ok(retry)) = (port_create(), timer_create(), timer_create()) else {
+        let _ = debug_write(log, "no port or timer");
+        return 2;
+    };
+    // Opens of /svc/display and the marks node wait in `outgoing` until the loop runs.
+    let Ok(mut server) = Server::new(port, outgoing) else {
+        let _ = debug_write(log, "cannot serve /svc/display");
+        return 2;
+    };
+    server.set_log(log);
+    let config = settings::config(&settings, info.width, height);
+    let mut d = Display {
+        log,
+        view,
+        port,
+        fb,
+        info,
+        format,
+        width: info.width,
+        height,
+        state: State::new(config),
+        settings,
+        cache: GlyphCache::new(status::FONT, FONT_MONO_PX, format),
+        access: BTreeMap::new(),
+        pixels: BTreeMap::new(),
+        devices: [
+            Device {
+                path: "/dev/kbd0",
+                name: "keyboard",
+                key: KEY_KBD,
+                conn: None,
+                retry_at: None,
+            },
+            Device {
+                path: "/dev/mouse0",
+                name: "mouse",
+                key: KEY_MOUSE,
+                conn: None,
+                retry_at: None,
+            },
+        ],
+        wall_s: 0,
+        mono_ns: clock_get(),
+        minute,
+        retry,
+        retry_watched: false,
+        buf: vec![0u8; sumi_proto::HEADER_LEN + 1 + 16 * input::MAX_EVENTS],
+    };
+    d.clear();
+    d.row();
+    for i in 0..d.devices.len() {
+        let (path, name) = (d.devices[i].path, d.devices[i].name);
+        d.devices[i].conn = open_device(log, view, path, name);
+        if d.devices[i].conn.is_some() {
+            d.watch(i);
+        } else {
+            d.later(i);
+        }
+    }
+    let (wall_s, mono_ns) = wall_clock(log, view);
+    d.wall_s = wall_s;
+    d.mono_ns = mono_ns;
+    let clock = status::clock(wall_s, d.settings.timezone.offset_minutes);
+    let _ = debug_format(
+        log,
+        format_args!("the time is {clock} {}", d.settings.timezone),
+    );
+    d.row();
+    d.arm_minute();
+
+    loop {
+        let packet = match port_wait(port, WAIT_FOREVER) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = debug_format(log, format_args!("port failed: {e:?}"));
+                return 4;
+            }
+        };
+        handle(&mut d, &mut server, &packet);
+        for _ in 0..DRAIN {
+            match port_wait(port, 0) {
+                Ok(p) => handle(&mut d, &mut server, &p),
+                Err(_) => break,
+            }
+        }
+        d.act(&server);
+    }
+}

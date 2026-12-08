@@ -60,6 +60,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "dispd"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-blit",
+ "sumi-config",
+ "sumi-glyphs",
+ "sumi-proto",
+ "sumi-rt",
+ "sumi-style",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -172,6 +185,14 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "screentest"
+version = "0.1.0"
+dependencies = [
+ "sumi-proto",
+ "sumi-rt",
+]
 
 [[package]]
 name = "smallvec"

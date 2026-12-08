@@ -1,0 +1,20 @@
+[package]
+name = "screentest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# A test screen for the consoles boot (plan 7c Task 4): attaches to `dispd`, fills its screen
+# with a colour, answers `Front` with a whole-screen `Damage`, and checks that a screen
+# connection cannot set a mark. Task 5's `consoled` replaces it.
+
+[[bin]]
+name = "screentest"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

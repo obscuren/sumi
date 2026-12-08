@@ -37,6 +37,7 @@ pub mod input;
 pub mod keeper;
 pub mod path;
 pub mod rtc;
+pub mod screen;
 pub mod startup;
 
 #[cfg(test)]

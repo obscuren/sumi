@@ -33,6 +33,8 @@ use alloc::vec::Vec;
 use core::fmt;
 use sumi_abi::{JOB_KERNEL_BYTES_MIN, JobLimits, PRIORITY_MAX};
 
+pub mod console;
+
 /// The root supervisor's node name: the `parent` of the top of the tree.
 pub const ROOT: &str = "init";
 /// The namespace service's name: `init` starts it itself (§12.5), so no node may take it.
