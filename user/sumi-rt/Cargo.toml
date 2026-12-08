@@ -10,6 +10,7 @@ bench = false
 
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-sys = { path = "../sumi-sys" }
 sumi-config = { path = "../../crates/sumi-config" }
 sumi-supervise = { path = "../../crates/sumi-supervise" }
 sumi-ns = { path = "../../crates/sumi-ns" }

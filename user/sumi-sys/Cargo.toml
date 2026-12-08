@@ -1,0 +1,17 @@
+[package]
+name = "sumi-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+# Only when built as a dependency of the standard library (`-Zbuild-std`).
+core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core" }
+
+[features]
+rustc-dep-of-std = ["core", "sumi-abi/rustc-dep-of-std"]
