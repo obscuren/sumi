@@ -1,5 +1,6 @@
 //! Finds the MADT (the "APIC" table) through ACPI's RSDP and XSDT (or RSDT), and reads its
-//! I/O APIC entries and its interrupt source overrides.
+//! I/O APIC entries and its interrupt source overrides; and finds the FADT (the "FACP" table)
+//! for its reset register, which the panic path uses to restart the machine.
 //!
 //! The tables are untrusted bytes: every checksum is verified and every length checked, and
 //! malformed input is an [`AcpiError`], never a panic, an index out of bounds or an unbounded
@@ -19,6 +20,20 @@ const RSDP_V1_LEN: usize = 20;
 /// The ACPI 2.0+ RSDP adds length, XSDT address, extended checksum and three reserved bytes.
 const RSDP_V2_LEN: usize = 36;
 
+/// The shortest FADT: ACPI 1.0's, up to and including its flags.
+const FADT_MIN_LEN: usize = 116;
+/// The FADT's flags (a `u32`).
+const FADT_FLAGS: usize = 112;
+/// The FADT's `RESET_REG` (a generic address structure, 12 bytes) and `RESET_VALUE` (a byte);
+/// a FADT shorter than `FADT_RESET_VALUE + 1` has neither.
+const FADT_RESET_REG: usize = 116;
+const FADT_RESET_VALUE: usize = 128;
+/// The FADT flag saying the reset register is supported.
+const RESET_REG_SUP: u32 = 1 << 10;
+/// Generic address structure address spaces.
+const SPACE_MEMORY: u8 = 0;
+const SPACE_IO: u8 = 1;
+
 /// MADT entry types.
 const ENTRY_LOCAL_APIC: u8 = 0;
 const ENTRY_IO_APIC: u8 = 1;
@@ -37,6 +52,8 @@ pub enum AcpiError {
     Unreadable,
     /// The root table lists no MADT.
     NoMadt,
+    /// The root table lists no FADT.
+    NoFadt,
 }
 
 /// An I/O APIC, as the MADT describes it.
@@ -167,6 +184,81 @@ pub fn find_madt<'a>(
     rsdp: &[u8],
     read: impl Fn(u64, usize) -> Option<&'a [u8]>,
 ) -> Result<Madt<'a>, AcpiError> {
+    parse_madt(find(rsdp, &read, b"APIC")?.ok_or(AcpiError::NoMadt)?)
+}
+
+/// Finds the FADT, as [`find_madt`] finds the MADT. A FADT shorter than ACPI 1.0's
+/// (116 bytes) is `BadTable`.
+pub fn find_fadt<'a>(
+    rsdp: &[u8],
+    read: impl Fn(u64, usize) -> Option<&'a [u8]>,
+) -> Result<Fadt<'a>, AcpiError> {
+    let table = find(rsdp, &read, b"FACP")?.ok_or(AcpiError::NoFadt)?;
+    if table.len() < FADT_MIN_LEN {
+        return Err(AcpiError::BadTable);
+    }
+    Ok(Fadt { table })
+}
+
+/// Where a register is: memory or I/O space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressSpace {
+    Memory,
+    Io,
+}
+
+/// The FADT's reset register: writing `value` to it (one byte) restarts the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetRegister {
+    pub space: AddressSpace,
+    /// A physical address in memory space, or a port (at most 0xFFFF) in I/O space.
+    pub address: u64,
+    pub value: u8,
+}
+
+/// A checked FADT: whole, with its checksum, and at least ACPI 1.0's length.
+#[derive(Clone, Copy, Debug)]
+pub struct Fadt<'a> {
+    table: &'a [u8],
+}
+
+impl Fadt<'_> {
+    /// The reset register, if the FADT has one (ACPI 2.0 or later), says it is supported
+    /// (`RESET_REG_SUP`), and puts it at a non-zero address in memory or I/O space (a port
+    /// that fits 16 bits). A register in another space (PCI configuration space, …) is `None`.
+    pub fn reset(&self) -> Option<ResetRegister> {
+        let flags = u32_at(self.table, FADT_FLAGS)?;
+        if flags & RESET_REG_SUP == 0 {
+            return None;
+        }
+        let value = *self.table.get(FADT_RESET_VALUE)?;
+        let space = match *self.table.get(FADT_RESET_REG)? {
+            SPACE_MEMORY => AddressSpace::Memory,
+            SPACE_IO => AddressSpace::Io,
+            _ => return None,
+        };
+        let address = u64_at(self.table, FADT_RESET_REG + 4)?;
+        let fits = match space {
+            AddressSpace::Memory => address != 0,
+            AddressSpace::Io => address != 0 && address <= 0xFFFF,
+        };
+        fits.then_some(ResetRegister {
+            space,
+            address,
+            value,
+        })
+    }
+}
+
+/// The table with `signature` that the root table (named by the RSDP) lists, whole and
+/// checked, or `None` if it lists none. The XSDT is used when the RSDP names one, else the
+/// RSDT. A table listed in the root table that cannot be read is skipped; the root table and
+/// the table found must be readable and pass their checks.
+fn find<'a>(
+    rsdp: &[u8],
+    read: &impl Fn(u64, usize) -> Option<&'a [u8]>,
+    signature: &[u8; 4],
+) -> Result<Option<&'a [u8]>, AcpiError> {
     let v1 = rsdp.get(..RSDP_V1_LEN).ok_or(AcpiError::BadRsdp)?;
     if &v1[..8] != b"RSD PTR " {
         return Err(AcpiError::BadRsdp);
@@ -194,7 +286,7 @@ pub fn find_madt<'a>(
     if root == 0 {
         return Err(AcpiError::BadRsdp);
     }
-    let root_table = table(&read, root, if wide { b"XSDT" } else { b"RSDT" })?;
+    let root_table = table(read, root, if wide { b"XSDT" } else { b"RSDT" })?;
     let width = if wide { 8 } else { 4 };
     for entry in root_table[HEADER_LEN..].chunks_exact(width) {
         let address = if wide {
@@ -206,11 +298,11 @@ pub fn find_madt<'a>(
         let Some(header) = read(address, HEADER_LEN) else {
             continue;
         };
-        if header.get(..4) == Some(b"APIC".as_slice()) {
-            return parse_madt(table(&read, address, b"APIC")?);
+        if header.get(..4) == Some(signature.as_slice()) {
+            return table(read, address, signature).map(Some);
         }
     }
-    Err(AcpiError::NoMadt)
+    Ok(None)
 }
 
 /// The whole table at `address`, if its signature is `signature`, its length is sane and its
@@ -497,6 +589,115 @@ mod tests {
         }
     }
 
+    /// The FADT's length in the test image: ACPI 3.0's, as q35's is (it ends before the MADT).
+    const FADT_LEN: usize = 244;
+
+    /// The image of [`image`] with a q35-like FADT in place of the stub FACP: the reset
+    /// register in I/O space at 0xCF9 with the value 0x06, and `RESET_REG_SUP` set if
+    /// `supported`.
+    fn image_with_fadt(supported: bool) -> Vec<u8> {
+        let mut b = image(false);
+        let mut body = vec![0u8; FADT_LEN - HEADER_LEN];
+        let flags: u32 = if supported { 1 << 10 } else { 0 } | 0x0000_04a5 & !(1 << 10);
+        body[112 - HEADER_LEN..116 - HEADER_LEN].copy_from_slice(&flags.to_le_bytes());
+        // RESET_REG: system I/O, 8 bits, offset 0, byte access, at 0xCF9.
+        body[116 - HEADER_LEN..120 - HEADER_LEN].copy_from_slice(&[1, 8, 0, 1]);
+        body[120 - HEADER_LEN..128 - HEADER_LEN].copy_from_slice(&0xCF9u64.to_le_bytes());
+        body[128 - HEADER_LEN] = 0x06;
+        header(&mut b, FACP, b"FACP", &body);
+        const { assert!(FACP + FADT_LEN <= MADT) };
+        fix_all(&mut b);
+        b
+    }
+
+    fn fadt(mem: &[u8]) -> Result<Fadt<'_>, AcpiError> {
+        find_fadt(&mem[..mem.len().min(RSDP_V2_LEN)], reader(mem))
+    }
+
+    #[test]
+    fn fadt_reset_register_found() {
+        let mem = image_with_fadt(true);
+        let f = fadt(&mem).expect("a FADT");
+        assert_eq!(
+            f.reset(),
+            Some(ResetRegister {
+                space: AddressSpace::Io,
+                address: 0xCF9,
+                value: 0x06
+            })
+        );
+        // The MADT is still found beside it.
+        check_q35(&parse(&mem).expect("a MADT"));
+        // In memory space.
+        let mut mem = image_with_fadt(true);
+        mem[FACP + 116] = 0;
+        mem[FACP + 120..FACP + 128].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
+        fix_all(&mut mem);
+        assert_eq!(
+            fadt(&mem).expect("a FADT").reset(),
+            Some(ResetRegister {
+                space: AddressSpace::Memory,
+                address: 0xFED0_0000,
+                value: 0x06
+            })
+        );
+    }
+
+    #[test]
+    fn fadt_without_reset_flag_has_none() {
+        let mem = image_with_fadt(false);
+        assert_eq!(fadt(&mem).expect("a FADT").reset(), None);
+        // Flag set, but in a space the kernel does not write (PCI configuration), at address
+        // 0, or an I/O port past 0xFFFF: none either.
+        for (at, value) in [(116, 2u64), (120, 0), (120, 0x1_0000)] {
+            let mut mem = image_with_fadt(true);
+            if at == 116 {
+                mem[FACP + 116] = value as u8;
+            } else {
+                mem[FACP + 120..FACP + 128].copy_from_slice(&value.to_le_bytes());
+            }
+            fix_all(&mut mem);
+            assert_eq!(fadt(&mem).expect("a FADT").reset(), None, "{at} {value:#x}");
+        }
+        // An ACPI 1.0 FADT (116 bytes) has no reset register.
+        let mut mem = image_with_fadt(true);
+        mem[FACP + 4..FACP + 8].copy_from_slice(&116u32.to_le_bytes());
+        fix_all(&mut mem);
+        assert_eq!(fadt(&mem).expect("a FADT").reset(), None);
+        // The stub FACP of the MADT tests is too short to be a FADT at all.
+        assert_eq!(fadt(&image(false)).err(), Some(AcpiError::BadTable));
+        // None listed.
+        let mut mem = image_with_fadt(true);
+        let first = XSDT + HEADER_LEN;
+        mem[first..first + 8].copy_from_slice(&(BASE + MADT as u64).to_le_bytes());
+        fix_all(&mut mem);
+        assert_eq!(fadt(&mem).err(), Some(AcpiError::NoFadt));
+        // A bad checksum.
+        let mut mem = image_with_fadt(true);
+        mem[FACP + 200] ^= 1;
+        assert_eq!(fadt(&mem).err(), Some(AcpiError::BadChecksum));
+    }
+
+    #[test]
+    fn every_fadt_truncation_is_an_error() {
+        let full = image_with_fadt(true);
+        for len in 0..FACP + FADT_LEN {
+            assert!(fadt(&full[..len]).is_err(), "truncated to {len}");
+        }
+        assert!(fadt(&full[..FACP + FADT_LEN]).is_ok());
+        // Every length the FADT claims below the reset value's byte (and at least a header)
+        // still parses, without a reset register; none panics.
+        for len in HEADER_LEN..=FADT_LEN {
+            let mut mem = image_with_fadt(true);
+            mem[FACP + 4..FACP + 8].copy_from_slice(&(len as u32).to_le_bytes());
+            fix_all(&mut mem);
+            match fadt(&mem) {
+                Ok(f) => assert_eq!(f.reset().is_some(), len > 128, "length {len}"),
+                Err(e) => assert_eq!(e, AcpiError::BadTable, "length {len}"),
+            }
+        }
+    }
+
     /// xorshift64*: deterministic, so a failure reproduces.
     struct Rng(u64);
 
@@ -546,5 +747,31 @@ mod tests {
         }
         // The fuzzing reached past the checksums and parsed tables as well.
         assert!(ok > 100 && deep > 100, "ok {ok}, deep {deep}");
+    }
+
+    #[test]
+    fn random_fadt_mutations_never_panic() {
+        let mut rng = Rng(0xFAD7_0001);
+        let (mut reset, mut other) = (0, 0);
+        for _ in 0..10_000 {
+            let mut mem = image_with_fadt(true);
+            for _ in 0..1 + rng.below(6) {
+                // Mostly the FADT's length, flags and reset register.
+                let at = match rng.below(3) {
+                    0 => FACP + [4, 5, 112, 113, 116, 120, 121, 126, 127, 128][rng.below(10)],
+                    1 => FACP + rng.below(FADT_LEN),
+                    _ => rng.below(MADT),
+                };
+                mem[at] = rng.next() as u8;
+            }
+            if rng.below(4) != 0 {
+                fix_all(&mut mem);
+            }
+            match fadt(&mem) {
+                Ok(f) if f.reset().is_some() => reset += 1,
+                _ => other += 1,
+            }
+        }
+        assert!(reset > 100 && other > 100, "reset {reset}, other {other}");
     }
 }

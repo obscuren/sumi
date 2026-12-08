@@ -51,10 +51,34 @@ fn config_files(test_ramdisk: bool) -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
+/// The build information the kernel's panic page shows (spec §8.3): `SUMI_GIT_COMMIT` (the
+/// short commit, `git rev-parse --short HEAD`) and `SUMI_BUILD_DATE` (today, `7 Dec 2026`).
+/// Either is left out if it cannot be had; the kernel then shows `unknown`.
+fn build_info(root: &Path) -> Vec<(&'static str, String)> {
+    let output = |cmd: &mut Command| {
+        cmd.current_dir(root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let mut env = Vec::new();
+    if let Some(commit) = output(Command::new("git").args(["rev-parse", "--short", "HEAD"])) {
+        env.push(("SUMI_GIT_COMMIT", commit));
+    }
+    // The C locale, for English month names.
+    if let Some(date) = output(Command::new("date").env("LC_ALL", "C").arg("+%-d %b %Y")) {
+        env.push(("SUMI_BUILD_DATE", date));
+    }
+    env
+}
+
 /// A cargo command (`build`, `clippy`) for the kernel crate, with the environment its build
-/// needs: the userspace programs it embeds (`include_bytes!(env!(..))`) and the kernel code
-/// model. Also returns the ramdisk programs (all of them built here first; the test services
-/// too if `test_ramdisk`).
+/// needs: the userspace programs it embeds (`include_bytes!(env!(..))`), the build information
+/// ([`build_info`]) and the kernel code model. Also returns the ramdisk programs (all of them
+/// built here first; the test services too if `test_ramdisk`).
 fn kernel_cargo(
     root: &Path,
     subcommand: &str,
@@ -66,6 +90,7 @@ fn kernel_cargo(
     let mut cmd = Command::new(&cargo);
     cmd.current_dir(root)
         .envs(programs.embedded)
+        .envs(build_info(root))
         .env(
             "RUSTFLAGS",
             "-C code-model=kernel -C relocation-model=static",
@@ -267,6 +292,31 @@ mod tests {
         assert!(!plain.contains("resolution"), "{plain}");
         let wide = limine_conf("ktest=a", Some((1920, 1200)));
         assert_eq!(wide, format!("{plain}    resolution: 1920x1200\n"));
+    }
+
+    #[test]
+    fn build_info_has_a_short_commit_and_a_date() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let info = build_info(&root);
+        let get = |k: &str| info.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        let commit = get("SUMI_GIT_COMMIT").expect("a git checkout");
+        assert!(
+            commit.len() >= 7 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{commit}"
+        );
+        // `7 Dec 2026`: a day without a leading zero, a month's short name, a year.
+        let date = get("SUMI_BUILD_DATE").expect("date runs");
+        let parts: Vec<&str> = date.split(' ').collect();
+        assert_eq!(parts.len(), 3, "{date}");
+        assert!(
+            !parts[0].starts_with('0') && parts[0].parse::<u8>().is_ok(),
+            "{date}"
+        );
+        assert_eq!(parts[1].len(), 3, "{date}");
+        assert!(
+            parts[2].len() == 4 && parts[2].parse::<u16>().is_ok(),
+            "{date}"
+        );
     }
 
     #[test]

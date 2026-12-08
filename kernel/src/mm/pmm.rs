@@ -13,8 +13,10 @@ const MAX_REGIONS: usize = 128;
 static PMM: IrqSpinLock<Option<FrameAllocator<'static>>> = IrqSpinLock::new(None);
 
 /// Builds the allocator from `USABLE` memory-map entries only; every other type (reserved,
-/// ACPI, bootloader-reclaimable, unknown values) is treated as not usable. Call once: a second
-/// call panics (it would hand out every allocated frame again).
+/// ACPI, bootloader-reclaimable, unknown values) is treated as not usable. The panic's kept
+/// page (`panic_page::kept_page`, found usable by `panic_page::init`, which runs first) is
+/// taken out before anything is handed out, and the bitmap is never placed on it. Call once: a
+/// second call panics (it would hand out every allocated frame again).
 pub fn init() {
     assert!(PMM.lock().is_none(), "pmm::init called twice");
     let mut regions = [Region { start: 0, len: 0 }; MAX_REGIONS];
@@ -33,11 +35,19 @@ pub fn init() {
 
     let words = bitmap_words_needed(regions);
     let bytes = words as u64 * 8;
-    // Place the bitmap in the first usable region that can hold it (frame 0 is never used).
+    let kept = crate::panic_page::kept_page();
+    // Place the bitmap in the first usable region that can hold it (frame 0 is never used),
+    // after the kept page if it would cover it.
     let bitmap_phys = regions
         .iter()
         .find_map(|r| {
-            let start = r.start.next_multiple_of(FRAME_SIZE).max(FRAME_SIZE);
+            let mut start = r.start.next_multiple_of(FRAME_SIZE).max(FRAME_SIZE);
+            if let Some(k) = kept
+                && start < k.checked_add(FRAME_SIZE)?
+                && k < start.checked_add(bytes)?
+            {
+                start = k + FRAME_SIZE;
+            }
             (start.checked_add(bytes)? <= r.start.saturating_add(r.len)).then_some(start)
         })
         .expect("pmm: no usable region large enough for the frame bitmap");
@@ -50,6 +60,9 @@ pub fn init() {
     };
     let mut alloc = FrameAllocator::new(regions, bitmap);
     alloc.reserve(bitmap_phys, bytes);
+    if let Some(k) = kept {
+        alloc.reserve(k, FRAME_SIZE);
+    }
     let free = alloc.free_frames();
     *PMM.lock() = Some(alloc);
     kok!(tag: "pmm", "{} MiB free", (free as u64 * FRAME_SIZE) >> 20);
@@ -107,6 +120,14 @@ mod tests {
         free_frame(f);
         assert!(!is_allocated(f));
         assert_eq!(free_frames(), before);
+    });
+
+    ktest!(kept_page_is_never_handed_out, {
+        // QEMU's 512 MiB: the default address (64 MiB) is usable RAM, so the kept report is
+        // on, and its page is out of the allocator from the start (reserved, never freed).
+        let kept = crate::panic_page::kept_page().expect("the kept report is on under QEMU");
+        assert_eq!(kept, crate::panic_page::KEEP_DEFAULT);
+        assert!(is_allocated(PhysAddr::new(kept)));
     });
 
     ktest!(should_panic(expected = "pmm::init called twice") pmm_init_twice_panics, {

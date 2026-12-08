@@ -17,6 +17,7 @@ mod log_ring;
 mod mm;
 mod object;
 mod panic;
+mod panic_page;
 mod qemu;
 mod sched;
 mod sync;
@@ -36,6 +37,9 @@ pub extern "C" fn kmain() -> ! {
     assert!(boot::BASE_REVISION.is_supported());
     let (hz, from_limine) = time::init();
     klog::init();
+    // Before anything else logs: a report kept from the last boot is the boot log's second
+    // line (after `fb`), and the kept page must be known before the frame allocator exists.
+    panic_page::init();
     kok!(tag: "cpu", "GDT, TSS and IDT loaded (#DF on IST1)");
     let (mut usable, mut regions) = (0u64, 0u64);
     for e in boot::memory_map() {

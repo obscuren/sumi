@@ -111,3 +111,56 @@ pub(super) fn log_read(reader: u64, buf: u64, len: u64) -> Result<u64, Error> {
     drop(reader);
     result.map(|n| n as u64)
 }
+
+/// `log_panic_report(source, buf, len)`: copies the report the last boot kept when it ended in
+/// a kernel panic (`panic_page::previous_report`, invariant B13) to `buf`; returns its length,
+/// or 0 when there is none. `source` must be a log source with `READ` (`BadHandle`,
+/// `WrongType`, `AccessDenied`), checked first; then `Invalid` if `len` is shorter than the
+/// report; then `Fault` if `buf` is not writable user memory.
+pub(super) fn log_panic_report(source: u64, buf: u64, len: u64) -> Result<u64, Error> {
+    let h = handle_arg(source)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    lookup(
+        &process.handles.lock(),
+        h,
+        rights::READ,
+        |object| match object {
+            Object::LogSource(_) => Some(()),
+            _ => None,
+        },
+    )?;
+    report_to_user(crate::panic_page::previous_report(), buf, len)
+}
+
+/// Copies `report` to the user buffer `buf` of `len` bytes, for [`log_panic_report`]: 0 when
+/// there is no report, `Invalid` if it does not fit, `Fault` if `buf` is not writable.
+fn report_to_user(report: Option<&str>, buf: u64, len: u64) -> Result<u64, Error> {
+    let Some(text) = report else {
+        return Ok(0);
+    };
+    if len < text.len() as u64 {
+        return Err(Error::Invalid);
+    }
+    check_user_bounds(buf, text.len() as u64)?;
+    copy_to_user(buf, text.as_bytes())?;
+    Ok(text.len() as u64)
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use super::*;
+    use crate::ktest::ktest;
+
+    ktest!(panic_report_copy_checks_its_buffer, {
+        assert_eq!(report_to_user(None, 0x1000, 0), Ok(0));
+        assert_eq!(
+            report_to_user(Some("report"), 0x1000, 5),
+            Err(Error::Invalid)
+        );
+        // A kernel address is never user memory.
+        assert_eq!(
+            report_to_user(Some("report"), 0xFFFF_8000_0000_0000, 64),
+            Err(Error::Fault)
+        );
+    });
+}

@@ -254,10 +254,34 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Called by the panic handler after it printed the panic message; `others_stopped` says
-/// whether every other core stopped first, and `on_screen` whether the whole message was drawn
-/// on the framebuffer (a `should_panic` test fails if either is false).
-pub fn on_panic(info: &PanicInfo, others_stopped: bool, on_screen: bool) -> ! {
+/// The command-line word with which a panic goes on to its page's wait and restart instead of
+/// ending the boot ([`on_panic`]): for the panic page's boots (`panic_halt`, `panic_reboot`).
+const PANIC_TEST_WAIT: &str = "sumi.panic_test_wait=1";
+
+/// Whether this boot tests the panic page's wait ([`PANIC_TEST_WAIT`]).
+pub fn panic_test_wait() -> bool {
+    crate::boot::cmdline()
+        .split_whitespace()
+        .any(|w| w == PANIC_TEST_WAIT)
+}
+
+/// Called by the panic handler after it reported the panic; `others_stopped` says whether
+/// every other core stopped first, and `on_screen` whether the whole page was drawn on the
+/// framebuffer (a `should_panic` test fails if either is false). Ends the boot, unless it
+/// tests the panic page's wait ([`PANIC_TEST_WAIT`]): then, if every other core stopped and
+/// the page was drawn whole, it returns, and the panic goes on to wait and restart; otherwise
+/// it fails the boot.
+pub fn on_panic(info: &PanicInfo, others_stopped: bool, on_screen: bool) {
+    if panic_test_wait() {
+        if !(others_stopped && on_screen) {
+            serial_println!(
+                "ktest: the panic page FAILED (other cores stopped: {others_stopped}, page drawn whole: {on_screen})"
+            );
+            qemu::exit(QemuExit::Failure);
+        }
+        serial_println!("ktest: {PANIC_TEST_WAIT}: the panic goes on to wait and restart");
+        return;
+    }
     let cur = CURRENT.load(Ordering::SeqCst);
     if cur.is_null() {
         serial_println!("ktest: panic outside a test");

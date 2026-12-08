@@ -1,0 +1,10 @@
+[package]
+name = "sumi-panic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The kernel panic page as text with a role per span, and the record that keeps its text across
+# a warm restart. `no_std`, no allocation: the panic path uses it.
+
+[dependencies]

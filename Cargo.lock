@@ -259,7 +259,9 @@ dependencies = [
  "sumi-acpi",
  "sumi-elf",
  "sumi-fbcon",
+ "sumi-font",
  "sumi-initrd",
+ "sumi-panic",
  "sumi-pmm",
  "sumi-style",
  "x86_64",
@@ -272,6 +274,10 @@ dependencies = [
  "sumi-abi",
  "sumi-proto",
 ]
+
+[[package]]
+name = "sumi-panic"
+version = "0.1.0"
 
 [[package]]
 name = "sumi-pci"

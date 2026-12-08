@@ -495,6 +495,7 @@ fn normal_boot_check(place: &Place, image: &image::Image) -> Result<(), String> 
         qemu::headless_command(place.root, &place.files, qemu::CORES),
         NORMAL_BOOT,
         &fail_on(NORMAL_BOOT_FAIL_ON),
+        false,
         Duration::from_secs(NORMAL_BOOT_TIMEOUT),
         None,
         &place.console,
@@ -639,6 +640,7 @@ fn services_boot_check(place: &Place, image: &image::Image) -> Result<(), String
         cmd,
         SERVICES_BOOT,
         &fail_on(SERVICES_BOOT_FAIL_ON),
+        false,
         Duration::from_secs(SERVICES_BOOT_TIMEOUT),
         Some(&monitor),
         &place.console,
@@ -832,6 +834,92 @@ fn check_ap_panic_boot(output: &str, code: Option<i32>, hold: bool) -> Result<()
     Ok(())
 }
 
+/// The test the panic page's boots run (plan 7a Task 6): the first boot panics on purpose,
+/// the second (after the restart) finds the report kept from it.
+const PANIC_PAGE_TEST: &str = "sumi_kernel::panic_page::tests::panic_page_report";
+
+/// The kernel command-line word that makes a panic wait for its restart even in a ktest
+/// kernel (otherwise the harness exits QEMU from the panic).
+const PANIC_TEST_WAIT: &str = "sumi.panic_test_wait=1";
+
+/// The two boots after the panic: the kernel warns about the report kept from the last boot,
+/// and the test finds it.
+const PANIC_SECOND_BOOT: [qemu::Step; 2] = [
+    qemu::Step::Expect {
+        tag: "panic",
+        text: "last boot ended in a kernel panic",
+    },
+    qemu::Step::Expect {
+        tag: "ktest",
+        text: "panic_page_report passed",
+    },
+];
+
+/// `panic_halt`: the page is drawn and waits; a key (through the QEMU monitor) restarts the
+/// machine, and the next boot finds the kept report.
+const PANIC_HALT_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "panic",
+        text: "page drawn, waiting for a key",
+    },
+    qemu::Step::Monitor("sendkey a"),
+    qemu::Step::Expect {
+        tag: "panic",
+        text: "restarting through",
+    },
+    PANIC_SECOND_BOOT[0],
+    PANIC_SECOND_BOOT[1],
+];
+
+/// `panic_reboot` (`sumi.panic=reboot:2`): no key; the machine restarts by itself within 10 s
+/// of the page, and the next boot finds the kept report.
+const PANIC_REBOOT_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "panic",
+        text: "page drawn, restarting in 2 s",
+    },
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "panic",
+        text: "restarting through",
+    },
+    PANIC_SECOND_BOOT[0],
+    PANIC_SECOND_BOOT[1],
+];
+
+/// Seconds a panic page boot may take: two boots of the firmware, Limine and the kernel.
+const PANIC_BOOT_TIMEOUT: u64 = 240;
+
+/// Boots the ktest kernel (`image`) with `cmdline` in `place` with a QEMU that restarts on a
+/// reset, and checks `script` across the two boots. The `PANIC` line of the first boot is
+/// expected (ruling F11).
+fn panic_page_boot(
+    place: &Place,
+    image: &image::Image,
+    cmdline: &str,
+    script: &[qemu::Step],
+) -> Result<(), String> {
+    image::assemble(place.root, image, cmdline, None, &place.files)?;
+    let dir = place
+        .files
+        .esp
+        .parent()
+        .expect("a boot's ESP is in its directory");
+    let monitor = place.root.join(dir).join(MONITOR_SOCKET);
+    let mut cmd = qemu::command_allowing_reset(place.root, &place.files, qemu::CORES);
+    cmd.arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()));
+    qemu::run_until(
+        cmd,
+        script,
+        &[],
+        true,
+        Duration::from_secs(PANIC_BOOT_TIMEOUT),
+        Some(&monitor),
+        &place.console,
+    )
+}
+
 /// Host tests (default members only, never `--workspace`), kernel clippy (warnings are errors),
 /// the kernel and ramdisk builds, then the boots, at most `jobs` at once, each from its own
 /// files ([`BOOTS_DIR`]), reported in this order: the normal boot check ([`NORMAL_BOOT`]), the
@@ -839,8 +927,9 @@ fn check_ap_panic_boot(output: &str, code: Option<i32>, hold: bool) -> Result<()
 /// `should_panic` test (started as soon as the full boot has listed them), the copy-cost boot at
 /// [`MEASURE_RESOLUTION`] for [`BLIT_COST_TEST`] (its line is reported), one boot with SIP off
 /// for [`SIP_OFF_TEST`], one with failed AP starts for [`AP_FAIL_TEST`], two that panic while an
-/// AP starts ([`AP_PANIC_FLAG`]), and one single-core boot for [`SMP1_TEST`]. All but the last
-/// run on [`qemu::CORES`] cores.
+/// AP starts ([`AP_PANIC_FLAG`]), one single-core boot for [`SMP1_TEST`], and the panic page's
+/// two ([`PANIC_HALT_BOOT`], [`PANIC_REBOOT_BOOT`]), which restart the machine. All but the
+/// single-core boot run on [`qemu::CORES`] cores.
 fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     let started = Instant::now();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -973,6 +1062,27 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
         o.ok &= smp1.success && passed;
         Ok(())
     }));
+
+    for (name, cmdline, script) in [
+        (
+            "panic_halt",
+            format!("ktest={PANIC_PAGE_TEST} {PANIC_TEST_WAIT}"),
+            PANIC_HALT_BOOT,
+        ),
+        (
+            "panic_reboot",
+            format!("ktest={PANIC_PAGE_TEST} {PANIC_TEST_WAIT} sumi.panic=reboot:2"),
+            PANIC_REBOOT_BOOT,
+        ),
+    ] {
+        tasks.push(boot(root, live, name.into(), move |_, place, o| {
+            match panic_page_boot(place, kt, &cmdline, script) {
+                Ok(()) => o.pass(format!("xtask: {name} boot passed")),
+                Err(e) => o.fail(format!("xtask: {name} boot failed: {e}")),
+            }
+            Ok(())
+        }));
+    }
 
     let boots_started = Instant::now();
     let ok = run_boots(jobs, tasks);

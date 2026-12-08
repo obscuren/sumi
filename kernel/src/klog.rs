@@ -274,6 +274,21 @@ fn usable(fb: &crate::boot::Framebuffer, hhdm: u64) -> Option<KeptFramebuffer> {
 }
 
 impl KeptFramebuffer {
+    /// The pixels: `stride * height` of them, rows `stride` apart.
+    ///
+    /// # Safety
+    ///
+    /// As for [`KeptFramebuffer::console`]: no other live view of the pixels may be used
+    /// while these are.
+    pub unsafe fn pixels(self) -> &'static mut [u32] {
+        // SAFETY: Limine maps `pitch * height` bytes at `address` (writable, in the HHDM) for
+        // the lifetime of the kernel, and the kernel never unmaps it; exclusivity is the
+        // caller's contract.
+        unsafe {
+            core::slice::from_raw_parts_mut(self.address as *mut u32, self.stride * self.height)
+        }
+    }
+
     /// Paints the whole screen in the terminal background (the padding too, not just the text
     /// area) and returns a fresh console over it.
     ///
@@ -283,12 +298,8 @@ impl KeptFramebuffer {
     /// has one (the first call, from [`init`]), or every other holder never runs again (the
     /// panic path, once the other cores are halted: it never returns to code that draws).
     unsafe fn console(self) -> TextConsole<'static> {
-        // SAFETY: Limine maps `pitch * height` bytes at `address` (writable, in the HHDM) for
-        // the lifetime of the kernel, and the kernel never unmaps it; exclusivity is the
-        // caller's contract.
-        let pixels = unsafe {
-            core::slice::from_raw_parts_mut(self.address as *mut u32, self.stride * self.height)
-        };
+        // SAFETY: exclusivity is the caller's contract.
+        let pixels = unsafe { self.pixels() };
         let bg = (TERM_BG.0 as u32) << self.format.red_shift
             | (TERM_BG.1 as u32) << self.format.green_shift
             | (TERM_BG.2 as u32) << self.format.blue_shift;
@@ -659,33 +670,30 @@ pub fn hold_lock_for_test() {
     core::mem::forget(SINK.lock());
 }
 
-/// What the panic path put on the screen: `cells` glyphs drawn for a message of `chars`
+/// What the panic path put on the screen: `cells` glyphs drawn for a page of `chars`
 /// printable characters (both 0 if it drew nothing).
+/// Read by the ktest harness only.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))]
 pub struct PanicScreen {
     pub cells: usize,
     pub chars: usize,
 }
 
 impl PanicScreen {
-    /// Whether every character of the message was drawn.
+    /// Nothing drawn.
+    pub const NOTHING: PanicScreen = PanicScreen { cells: 0, chars: 0 };
+
+    /// Whether every character of the page was drawn.
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
     pub fn whole(self) -> bool {
         self.chars > 0 && self.cells == self.chars
     }
 }
 
-/// Counts the printable characters (one console cell each) written to it.
-struct Printable(usize);
-
-impl fmt::Write for Printable {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.0 += s.chars().filter(|c| !c.is_control()).count();
-        Ok(())
-    }
-}
-
-/// Prints a panic message on the framebuffer in terminal red (ANSI 1), on a line of its own.
-/// For the panic handler, with interrupts off; never allocates and never waits.
+/// Draws the panic page (`panic_page::Screen`) for `report` over the whole screen. For the
+/// panic handler, with interrupts off; never allocates and never waits. Returns what it drew
+/// and the screen, for the countdown (`None` if it drew nothing).
 ///
 /// `others_halted` says that every other core is halted for good (`smp::stop_other_cores`
 /// saw each one confirm). Then a held log lock is taken anyway: its holder is this core, in a
@@ -693,12 +701,14 @@ impl fmt::Write for Printable {
 /// core did not confirm, a held lock is left alone and nothing is drawn (serial still has the
 /// report).
 ///
-/// The console's cursor may be half-updated (the panic may have cut a write short); it is
-/// repaired first ([`TextConsole::start_fresh_line`]). Without a console (handed over to a
-/// display manager), the panic takes the screen back through the kept mapping
-/// ([`KeptFramebuffer`]). Without a supported framebuffer it draws nothing.
-pub fn panic_print(args: fmt::Arguments, others_halted: bool) -> PanicScreen {
-    const NOTHING: PanicScreen = PanicScreen { cells: 0, chars: 0 };
+/// The log lock is kept for good, so no log line is drawn over the page. The log's console is
+/// dropped, whoever had it last, and the page is drawn on fresh consoles over the kept mapping
+/// ([`KeptFramebuffer`]), so a screen handed over to a display manager is taken back too.
+/// Without a supported framebuffer it draws nothing.
+pub fn panic_print(
+    report: &sumi_panic::Report,
+    others_halted: bool,
+) -> (PanicScreen, Option<crate::panic_page::Screen>) {
     let sink = match SINK.try_lock() {
         Some(sink) => Some(sink),
         // SAFETY: every other core is halted for good, and this one never returns from the
@@ -707,37 +717,36 @@ pub fn panic_print(args: fmt::Arguments, others_halted: bool) -> PanicScreen {
         None => None,
     };
     let Some(mut sink) = sink else {
-        return NOTHING;
+        return (PanicScreen::NOTHING, None);
     };
-    if let Some(con) = sink.console.as_mut() {
-        con.start_fresh_line();
-        return draw_panic(con, args);
-    }
-    match KEPT_FRAMEBUFFER.get() {
-        Some(fb) => {
-            // SAFETY: with the console gone the kernel holds no other view of the pixels (a
-            // display manager draws through its own mapping, not a kernel reference; at worst,
-            // on a core that did not stop, the screen is garbled). We hold the sink, so no
-            // other panic-path console exists, and this one ends with the panic.
-            let mut con = unsafe { fb.console() };
-            draw_panic(&mut con, args)
-        }
-        None => NOTHING,
-    }
+    // The log's console (if any) ends here: the page's consoles are the only views of the
+    // pixels from now on.
+    sink.console = None;
+    // Never released: the panic never returns to anything that logs to the screen.
+    core::mem::forget(sink);
+    let Some(fb) = KEPT_FRAMEBUFFER.get() else {
+        return (PanicScreen::NOTHING, None);
+    };
+    // SAFETY: the log's console was dropped above and the sink is held for good, so the
+    // kernel has no other view of the pixels (a display manager draws through its own
+    // mapping, not a kernel reference; at worst, on a core that did not stop, the screen is
+    // garbled); the panic path calls this once.
+    let pixels = unsafe { fb.pixels() };
+    let (screen, drawn) = crate::panic_page::Screen::draw(*fb, pixels, report);
+    (drawn, Some(screen))
 }
 
-/// Draws the panic message in terminal red, then a newline.
-fn draw_panic(con: &mut TextConsole, args: fmt::Arguments) -> PanicScreen {
-    let mut chars = Printable(0);
-    let _ = chars.write_fmt(args);
-    let before = con.cells_drawn();
-    con.color(Color::Ansi(1));
-    let _ = con.write_fmt(args);
-    con.write_str("\n");
-    PanicScreen {
-        cells: con.cells_drawn().wrapping_sub(before),
-        chars: chars.0,
-    }
+/// Writes one line on serial in the log's format (`  1.234  <tag>  <message>`), taking no
+/// lock and keeping nothing in the ring: for the panic path's own lines, which must not wait
+/// for the log lock (B4) and which the boot checks match by tag.
+pub fn panic_line(tag: &str, args: fmt::Arguments) {
+    write_line(
+        &mut SerialOut,
+        crate::time::nanos_since_boot(),
+        tag,
+        args,
+        None,
+    );
 }
 
 #[allow(unused_macros)]

@@ -3,10 +3,12 @@
 //! A panic stops the machine: the handler disables interrupts first, so the timer can no longer
 //! preempt the panicking thread, then stops every other core (`smp::stop_other_cores`, with an
 //! NMI), so nothing else (user threads included) runs on a broken kernel and the report comes
-//! out whole. Only then does it print: on serial, then on the screen (`klog::panic_print`),
-//! which takes the log lock over from a halted holder and the framebuffer back from whoever
-//! has it. A panic on a second core meanwhile halts that core: the first panic is the one
-//! reported.
+//! out whole. Only then does it report (`panic_page::show`, consoles spec §8): the `PANIC:`
+//! line and the page's text on serial, the text into the kept page, and the page on the screen
+//! (`klog::panic_print`, which takes the log lock over from a halted holder and the framebuffer
+//! back from whoever has it). Then it waits for a key, or counts down (`sumi.panic=`), and
+//! restarts the machine (`panic_page::wait_and_restart`). A panic on a second core meanwhile
+//! halts that core: the first panic is the one reported.
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -57,19 +59,19 @@ fn panic(info: &PanicInfo) -> ! {
     }
     // Every other core confirmed it halted (or there is none): a log lock held by one of them,
     // or by this core, is never released, so the screen output may take it.
-    let _screen = crate::klog::panic_print(format_args!("PANIC: {info}"), running == 0);
+    let shown = crate::panic_page::show(info, running == 0);
     #[cfg(feature = "ktest")]
     {
         serial_println!(
             "panic: {} of {} characters on screen",
-            _screen.cells,
-            _screen.chars
+            shown.drawn.cells,
+            shown.drawn.chars
         );
         smp::test_report_late_core();
-        crate::ktest::on_panic(info, running == 0, _screen.whole());
+        // Exits QEMU, unless the boot tests the page's wait (`sumi.panic_test_wait=1`).
+        crate::ktest::on_panic(info, running == 0, shown.drawn.whole());
     }
-    #[cfg(not(feature = "ktest"))]
-    halt();
+    crate::panic_page::wait_and_restart(shown)
 }
 
 /// Halts this CPU for good (interrupts are off; the loop resumes after an NMI).

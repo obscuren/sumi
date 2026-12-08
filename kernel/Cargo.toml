@@ -14,11 +14,13 @@ bench = false
 spin = "0.12"
 sumi-style = { path = "../crates/sumi-style" }
 sumi-fbcon = { path = "../crates/sumi-fbcon" }
+sumi-font = { path = "../crates/sumi-font" }
 sumi-pmm = { path = "../crates/sumi-pmm" }
 sumi-elf = { path = "../crates/sumi-elf" }
 sumi-abi = { path = "../crates/sumi-abi" }
 sumi-acpi = { path = "../crates/sumi-acpi" }
 sumi-initrd = { path = "../crates/sumi-initrd" }
+sumi-panic = { path = "../crates/sumi-panic" }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions"] }
 
 [features]

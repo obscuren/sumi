@@ -12,6 +12,7 @@ pub mod ioapic;
 pub mod pci;
 pub mod percpu;
 pub mod pit;
+pub mod reset;
 pub mod serial;
 pub mod smp;
 pub mod syscall;

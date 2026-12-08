@@ -363,6 +363,7 @@ pub const fn arc_headroom<T>() -> u64 {
 /// when every page it has of the class is full. So what a job holds is bounded by its peak
 /// use in these units, plus at most a page per class (bounds built on per-object costs, such
 /// as `KERNEL_BYTES_PER_HANDLE_MAX`, use them).
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))]
 pub const fn block_size(layout: Layout) -> u64 {
     if layout.size() == 0 {
         return 0;
@@ -375,6 +376,7 @@ pub const fn block_size(layout: Layout) -> u64 {
 }
 
 /// [`block_size`] of an `Arc<T>`.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))]
 pub const fn arc_block<T>() -> u64 {
     let (size, align) = arc_layout::<T>();
     match Layout::from_size_align(size, align) {
@@ -840,6 +842,7 @@ static OVERRUNS: AtomicU64 = AtomicU64::new(0);
 
 /// How many charging scopes have outrun their headroom since boot: kernel bugs, each failed
 /// with `NoMemory` (see "Jobs" in the module docs).
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))]
 pub fn overruns() -> u64 {
     OVERRUNS.load(Ordering::Relaxed)
 }
@@ -1047,6 +1050,7 @@ unsafe impl GlobalAlloc for KernelHeap {
 
 /// The pages the kernel holds now and the most it has held since boot, in bytes: what it
 /// allocated outside any charging scope, which the kernel reserve must cover.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))]
 pub fn kernel_bytes() -> (usize, usize) {
     let heap = HEAP.lock();
     (heap.kernel_pages * PAGE, heap.kernel_peak * PAGE)
@@ -1068,6 +1072,7 @@ pub fn held(job: &Job) -> u64 {
 }
 
 /// A slab page, and the unit a job holds the heap in.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))]
 pub const PAGE_BYTES: u64 = PAGE as u64;
 
 /// Maps the whole heap region and hands it to the allocator as one order-14 block.

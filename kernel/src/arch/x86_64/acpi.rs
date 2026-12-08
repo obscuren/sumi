@@ -1,17 +1,35 @@
 //! ACPI at boot: finds the MADT through the RSDP Limine reports (`sumi-acpi` parses it), maps
-//! the I/O APICs it lists (`ioapic`), and keeps how the ISA lines are wired.
+//! the I/O APICs it lists (`ioapic`), and keeps how the ISA lines are wired; and finds the
+//! FADT's reset register, for the panic path's restart (`reset`).
 //!
 //! The kernel parses nothing else of ACPI. Table bytes are read through the HHDM where it maps
 //! them, and through a fresh uncached mapping (`vmm::map_mmio`) where it does not: Limine's
 //! HHDM maps only usable, bootloader-reclaimable, executable-and-modules and framebuffer
 //! memory, and the tables usually lie in ACPI memory.
 
+use sumi_acpi::AddressSpace;
 use x86_64::{PhysAddr, VirtAddr};
 
 use super::{ioapic, percpu};
 use crate::boot;
 use crate::klog::{kok, kwarn};
 use crate::mm::vmm;
+
+/// The FADT's reset register, ready to be written with no lock and no mapping to make: a port,
+/// or a byte the kernel mapped uncached at boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetRegister {
+    Io { port: u16, value: u8 },
+    Memory { address: VirtAddr, value: u8 },
+}
+
+/// Set by [`init`] if the FADT has a usable reset register; never changed after.
+static RESET: spin::Once<ResetRegister> = spin::Once::new();
+
+/// The FADT's reset register, if there is one (for `reset::restart`; takes no lock).
+pub fn reset_register() -> Option<ResetRegister> {
+    RESET.get().copied()
+}
 
 /// How an ISA interrupt line is wired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +130,53 @@ pub fn init() {
         }
     }
     ISA.call_once(|| isa);
+    init_reset(rsdp);
+}
+
+/// Finds the FADT's reset register and keeps it for the panic path, mapping a memory-space one
+/// now (the panic path maps nothing); logs which it is. Without one, a restart tries the other
+/// ways (`reset::restart`).
+fn init_reset(rsdp: &[u8]) {
+    let reset = match sumi_acpi::find_fadt(rsdp, bytes) {
+        Ok(fadt) => fadt.reset(),
+        Err(e) => {
+            kwarn!(tag: "acpi", "no usable FADT ({e:?}): a restart cannot use its reset register");
+            return;
+        }
+    };
+    let Some(reg) = reset else {
+        kok!(tag: "acpi", "no reset register in the FADT");
+        return;
+    };
+    let kept = match reg.space {
+        // `reset` gives an I/O address only if it fits 16 bits.
+        AddressSpace::Io => ResetRegister::Io {
+            port: reg.address as u16,
+            value: reg.value,
+        },
+        AddressSpace::Memory => match PhysAddr::try_new(reg.address) {
+            Ok(phys) => ResetRegister::Memory {
+                address: vmm::map_mmio(phys, 1),
+                value: reg.value,
+            },
+            Err(_) => {
+                kwarn!(tag: "acpi", "reset register at {:#x} is no physical address", reg.address);
+                return;
+            }
+        },
+    };
+    RESET.call_once(|| kept);
+    let space = match reg.space {
+        AddressSpace::Io => "port",
+        AddressSpace::Memory => "memory",
+    };
+    kok!(
+        tag: "acpi",
+        "reset register: {} {:#x}, value {:#x}",
+        space,
+        reg.address,
+        reg.value
+    );
 }
 
 #[cfg(feature = "ktest")]
@@ -120,6 +185,18 @@ mod tests {
 
     use super::*;
     use crate::ktest::ktest;
+
+    ktest!(fadt_reset_register_kept, {
+        // QEMU q35's FADT: the reset register is port 0xCF9 with the value 0xF (a full reset,
+        // CPU included).
+        assert_eq!(
+            reset_register(),
+            Some(ResetRegister::Io {
+                port: 0xCF9,
+                value: 0x0F
+            })
+        );
+    });
 
     ktest!(madt_found, {
         let mut found = Vec::new();

@@ -18,11 +18,11 @@ use sumi_abi::{
     SYS_DMA_PIN, SYS_DMA_UNPIN, SYS_EXIT, SYS_FRAMEBUFFER_CLAIM, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
     SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE, SYS_IOPORT_READ, SYS_IOPORT_WRITE,
     SYS_IRQ_ACK, SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_INFO, SYS_JOB_KILL, SYS_JOB_LIST,
-    SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_LOG_READ, SYS_LOG_READER_CREATE, SYS_LOG_WRITE,
-    SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE, SYS_PORT_QUEUE,
-    SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE,
-    SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
-    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
+    SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_LOG_PANIC_REPORT, SYS_LOG_READ, SYS_LOG_READER_CREATE,
+    SYS_LOG_WRITE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
+    SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
+    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE,
+    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
     SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
     SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
@@ -34,7 +34,7 @@ use self::hw::{
     mmio_create, pci_config_read, pci_config_write,
 };
 use self::job::{job_create, job_info, job_kill, job_list, job_open_process, job_usage};
-use self::log::{log_read, log_reader_create, log_write};
+use self::log::{log_panic_report, log_read, log_reader_create, log_write};
 use self::memory::{
     framebuffer_claim, quota_create, quota_used, vmo_create, vmo_create_charged, vmo_map, vmo_read,
     vmo_unmap, vmo_write,
@@ -124,6 +124,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_LOG_WRITE => log_write(args[0], args[1], args[2], args[3]),
         SYS_LOG_READER_CREATE => log_reader_create(args[0]),
         SYS_LOG_READ => log_read(args[0], args[1], args[2]),
+        SYS_LOG_PANIC_REPORT => log_panic_report(args[0], args[1], args[2]),
         SYS_FRAMEBUFFER_CLAIM => framebuffer_claim(args[0], args[1]),
         #[cfg(feature = "ktest")]
         SYS_TEST_IRQ_ENABLED => Ok(x86_64::instructions::interrupts::are_enabled() as u64),
@@ -343,6 +344,7 @@ mod tests {
             SYS_LOG_WRITE,
             SYS_LOG_READER_CREATE,
             SYS_LOG_READ,
+            SYS_LOG_PANIC_REPORT,
             SYS_FRAMEBUFFER_CLAIM,
         ] {
             assert_eq!(

@@ -49,11 +49,11 @@ use sumi_abi::{
     SYS_DMA_PIN, SYS_DMA_UNPIN, SYS_EXIT, SYS_FRAMEBUFFER_CLAIM, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
     SYS_HANDLE_CLOSE, SYS_HANDLE_DUPLICATE, SYS_IOPORT_CREATE, SYS_IOPORT_READ, SYS_IOPORT_WRITE,
     SYS_IRQ_ACK, SYS_IRQ_CREATE, SYS_JOB_CREATE, SYS_JOB_INFO, SYS_JOB_KILL, SYS_JOB_LIST,
-    SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_LOG_READ, SYS_LOG_READER_CREATE, SYS_LOG_WRITE,
-    SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE, SYS_PORT_QUEUE,
-    SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE,
-    SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
-    SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
+    SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_LOG_PANIC_REPORT, SYS_LOG_READ, SYS_LOG_READER_CREATE,
+    SYS_LOG_WRITE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
+    SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
+    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE,
+    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
     SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
     SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
@@ -299,6 +299,25 @@ pub fn log_read(reader: Handle, buf: &mut [u8]) -> Result<usize, Error> {
 /// written or a negative [`Error`] code.
 pub fn log_read_raw(reader: Handle, ptr: u64, len: u64) -> i64 {
     syscall6(SYS_LOG_READ, [reader.0, ptr, len, 0, 0, 0])
+}
+
+/// Copies the report the last boot kept when it ended in a kernel panic to `buf`; returns its
+/// length, 0 when there is none. `source` is a log source with `READ`; a buffer of
+/// [`PANIC_REPORT_MAX`](sumi_abi::PANIC_REPORT_MAX) bytes always holds it, and a shorter one
+/// that cannot is `Invalid`.
+pub fn log_panic_report(source: Handle, buf: &mut [u8]) -> Result<usize, Error> {
+    check(log_panic_report_raw(
+        source,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    ))
+    .map(|n| n as usize)
+}
+
+/// The raw `log_panic_report(source, buf, len)` system call, with any arguments: returns the
+/// report's length or a negative [`Error`] code.
+pub fn log_panic_report_raw(source: Handle, ptr: u64, len: u64) -> i64 {
+    syscall6(SYS_LOG_PANIC_REPORT, [source.0, ptr, len, 0, 0, 0])
 }
 
 /// Removes `h` from this process's handle table.

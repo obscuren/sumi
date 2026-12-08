@@ -108,8 +108,14 @@ impl Console {
 }
 
 /// The QEMU command shared by every mode (machine, serial, firmware, the ESP and the virtio
-/// disk), for a machine with `cores` cores booting from `files`.
+/// disk), for a machine with `cores` cores booting from `files`. A reset ends QEMU
+/// (`-no-reboot`), so a kernel that resets the machine never boots twice by accident.
 fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
+    machine_command(root, files, cores, false)
+}
+
+/// [`base_command`], where a reset restarts the machine instead if `allow_reset`.
+fn machine_command(root: &Path, files: &Files, cores: u32, allow_reset: bool) -> Command {
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.current_dir(root)
         .args([
@@ -125,8 +131,12 @@ fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
             // between cores can show.
             "-accel",
             "tcg,thread=multi",
-            "-no-reboot",
         ])
+        .args(if allow_reset {
+            &[][..]
+        } else {
+            &["-no-reboot"][..]
+        })
         .args(["-serial", "stdio"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         .args([
@@ -164,6 +174,15 @@ fn base_command(root: &Path, files: &Files, cores: u32) -> Command {
 /// The QEMU command for a boot check: [`base_command`] on `cores` cores, without a display.
 pub fn headless_command(root: &Path, files: &Files, cores: u32) -> Command {
     let mut cmd = base_command(root, files, cores);
+    cmd.args(["-display", "none"]);
+    cmd
+}
+
+/// The QEMU command for a boot check whose kernel restarts the machine on purpose (the panic
+/// page's boots): [`headless_command`] without `-no-reboot`, so a reset (RAM kept, as on a
+/// warm restart) boots the same ESP again.
+pub fn command_allowing_reset(root: &Path, files: &Files, cores: u32) -> Command {
+    let mut cmd = machine_command(root, files, cores, true);
     cmd.args(["-display", "none"]);
     cmd
 }
@@ -371,6 +390,9 @@ pub enum Step<'a> {
     /// Send this command to the QEMU monitor (HMP) once the steps before it are met; the
     /// run needs a monitor socket. Consecutive commands go [`MONITOR_GAP`] apart.
     Monitor(&'a str),
+    /// The next ordered step must be met within this many seconds of the steps before it
+    /// (wall-clock time); met as soon as it is reached.
+    Within(u64),
 }
 
 /// A QEMU human monitor (HMP) on a unix socket (`-monitor unix:<path>,server,nowait`).
@@ -539,15 +561,19 @@ struct Script<'a> {
     /// Which steps are met (the `Seen` ones in any order).
     met: Vec<bool>,
     fail_on: &'a [(&'a str, &'a str)],
+    /// The kernel's `PANIC` line does not fail the run (ruling F11: only the panic page's
+    /// boots, which panic on purpose).
+    allow_panic: bool,
 }
 
 impl<'a> Script<'a> {
-    fn new(steps: &'a [Step<'a>], fail_on: &'a [(&'a str, &'a str)]) -> Self {
+    fn new(steps: &'a [Step<'a>], fail_on: &'a [(&'a str, &'a str)], allow_panic: bool) -> Self {
         let mut script = Self {
             steps,
             next: 0,
             met: vec![false; steps.len()],
             fail_on,
+            allow_panic,
         };
         script.skip_met();
         script
@@ -562,7 +588,7 @@ impl<'a> Script<'a> {
 
     /// Feeds one serial line (ANSI stripped).
     fn feed(&mut self, line: &str) -> Progress {
-        if line.trim_start().starts_with("PANIC") {
+        if !self.allow_panic && line.trim_start().starts_with("PANIC") {
             return Progress::Failed(format!("kernel panic: {}", line.trim()));
         }
         if let Some((tag, text)) = self
@@ -607,6 +633,23 @@ impl<'a> Script<'a> {
         }
     }
 
+    /// If the script has reached a `Within` step: meets it and returns its seconds and the
+    /// index of the step it bounds.
+    fn take_within(&mut self) -> Option<(u64, usize)> {
+        let Some(&Step::Within(secs)) = self.steps.get(self.next) else {
+            return None;
+        };
+        self.met[self.next] = true;
+        self.next += 1;
+        self.skip_met();
+        Some((secs, self.next))
+    }
+
+    /// Whether step `i` is met.
+    fn is_met(&self, i: usize) -> bool {
+        self.met.get(i).copied().unwrap_or(true)
+    }
+
     fn progress(&self) -> Progress {
         if self.met.iter().all(|&m| m) {
             Progress::Done
@@ -638,13 +681,15 @@ impl<'a> Script<'a> {
 /// serial output line by line (to `console`, ANSI stripped for matching), and walks `script`: the
 /// `Expect` and `Monitor` steps in order, the `Seen` steps in any. `Monitor` steps go to the
 /// QEMU monitor at `monitor` (a unix socket `cmd` opens; connected to at the first such step).
-/// Fails at once on a `PANIC` line or a line matching any `fail_on` `(tag, text)`, if QEMU
-/// exits first, if a monitor command fails, or after `timeout`; the error names the steps it
-/// was waiting for and quotes the last 40 lines. QEMU is killed when done.
+/// Fails at once on a `PANIC` line (unless `allow_panic`) or a line matching any `fail_on`
+/// `(tag, text)`, if QEMU exits first, if a monitor command fails, if a step bounded by a
+/// `Within` step is late, or after `timeout`; the error names the steps it was waiting for and
+/// quotes the last 40 lines. QEMU is killed when done.
 pub fn run_until(
     mut cmd: Command,
     script: &[Step],
     fail_on: &[(&str, &str)],
+    allow_panic: bool,
     timeout: Duration,
     monitor: Option<&Path>,
     console: &Console,
@@ -672,10 +717,21 @@ pub fn run_until(
         }
     });
     let deadline = Instant::now() + timeout;
-    let mut script = Script::new(script, fail_on);
+    let mut script = Script::new(script, fail_on, allow_panic);
     let mut last: VecDeque<String> = VecDeque::with_capacity(QUOTED_LINES);
     let mut connected: Option<Monitor> = None;
+    // A `Within` step's bound: (when, its seconds, the step it bounds).
+    let mut within: Option<(Instant, u64, usize)> = None;
     let result = loop {
+        if let Some((secs, step)) = script.take_within() {
+            within = Some((Instant::now() + Duration::from_secs(secs), secs, step));
+            continue;
+        }
+        if let Some((_, _, step)) = within
+            && script.is_met(step)
+        {
+            within = None;
+        }
         if let Some(command) = script.monitor_command() {
             let sent = match (&mut connected, monitor) {
                 (Some(m), _) => m.command(command),
@@ -705,12 +761,16 @@ pub fn run_until(
         if script.progress() == Progress::Done {
             break Ok(());
         }
-        let left = deadline.saturating_duration_since(Instant::now());
+        let until = within.map_or(deadline, |(at, _, _)| at.min(deadline));
+        let left = until.saturating_duration_since(Instant::now());
         let line = match rx.recv_timeout(left) {
             Ok(line) => line,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                break Err(format!("timed out after {}s", timeout.as_secs()));
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => match within {
+                Some((at, secs, step)) if at < deadline => {
+                    break Err(format!("step {} not within {secs}s", step + 1));
+                }
+                _ => break Err(format!("timed out after {}s", timeout.as_secs())),
+            },
             Err(mpsc::RecvTimeoutError::Disconnected) => break Err("QEMU exited".into()),
         };
         let progress = script.feed(&line);
@@ -858,7 +918,7 @@ mod tests {
 
     #[test]
     fn script_walks_in_order() {
-        let mut s = Script::new(SCRIPT, &[]);
+        let mut s = Script::new(SCRIPT, &[], false);
         assert_eq!(
             s.feed("  0.100  init     hello"),
             Progress::Waiting,
@@ -882,13 +942,13 @@ mod tests {
 
     #[test]
     fn script_fails_on_panic_and_fail_on() {
-        let mut s = Script::new(SCRIPT, &[]);
+        let mut s = Script::new(SCRIPT, &[], false);
         assert!(matches!(
             s.feed("PANIC: oops at x.rs:1"),
             Progress::Failed(_)
         ));
         let fail_on: &[(&str, &str)] = &[("kmain", "ended with"), ("", "still holds")];
-        let mut s = Script::new(SCRIPT, fail_on);
+        let mut s = Script::new(SCRIPT, fail_on, false);
         assert_eq!(
             s.feed("  1.000  kmain    init: exited with 0"),
             Progress::Waiting
@@ -897,11 +957,68 @@ mod tests {
             s.feed("  1.000  kmain    init: ended with Killed"),
             Progress::Failed(_)
         ));
-        let mut s = Script::new(SCRIPT, fail_on);
+        let mut s = Script::new(SCRIPT, fail_on, false);
         assert!(matches!(
             s.feed("  1.000  supervisor  job still holds 3 pages"),
             Progress::Failed(_)
         ));
+    }
+
+    #[test]
+    fn allow_panic_lets_a_panic_line_pass() {
+        // Ruling F11: only a script that opts out goes on past the kernel's `PANIC` line.
+        let mut s = Script::new(SCRIPT, &[], true);
+        assert_eq!(s.feed("PANIC: deliberate at x.rs:1"), Progress::Waiting);
+        assert_eq!(s.feed("  0.300  initrd   3 files"), Progress::Waiting);
+        assert_eq!(s.feed("  0.400  init     hello"), Progress::Done);
+        let fail_on: &[(&str, &str)] = &[("", "still holds")];
+        let mut s = Script::new(SCRIPT, fail_on, true);
+        assert!(matches!(
+            s.feed("  1.000  x  still holds 3 pages"),
+            Progress::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn within_steps_bound_the_next_step() {
+        let steps: &[Step] = &[
+            Step::Expect {
+                tag: "panic",
+                text: "page drawn",
+            },
+            Step::Within(10),
+            Step::Expect {
+                tag: "panic",
+                text: "restarting through",
+            },
+        ];
+        let mut s = Script::new(steps, &[], true);
+        assert_eq!(s.take_within(), None, "not reached yet");
+        assert_eq!(
+            s.feed("  1.000  panic    page drawn, restarting"),
+            Progress::Waiting
+        );
+        assert_eq!(s.take_within(), Some((10, 2)));
+        assert!(!s.is_met(2));
+        assert_eq!(
+            s.feed("  3.000  panic    restarting through 0xcf9"),
+            Progress::Done
+        );
+        assert!(s.is_met(2));
+    }
+
+    #[test]
+    fn only_the_reset_command_lets_the_machine_restart() {
+        let files = Files::in_dir(Path::new("target/sumi/boots/a"));
+        let args = |cmd: Command| -> Vec<String> {
+            cmd.get_args()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert!(args(headless_command(Path::new("/"), &files, 4)).contains(&"-no-reboot".into()));
+        let reset = args(command_allowing_reset(Path::new("/"), &files, 4));
+        assert!(!reset.contains(&"-no-reboot".into()));
+        assert!(reset.windows(2).any(|w| w == ["-display", "none"]));
     }
 
     #[test]
@@ -921,7 +1038,7 @@ mod tests {
             },
         ];
         // The later `Seen` before everything, the `Expect` next, the first `Seen` last.
-        let mut s = Script::new(steps, &[]);
+        let mut s = Script::new(steps, &[], false);
         assert_eq!(
             s.feed("  1.000  init     gave up on crashy"),
             Progress::Waiting
@@ -955,7 +1072,7 @@ mod tests {
                 text: "2",
             },
         ];
-        let mut s = Script::new(steps, &[]);
+        let mut s = Script::new(steps, &[], false);
         assert_eq!(s.feed("  0.100  a  2"), Progress::Waiting);
         assert_eq!(s.feed("  0.200  a  1"), Progress::Waiting);
         assert_eq!(s.feed("  0.300  b  x"), Progress::Waiting);
@@ -981,7 +1098,7 @@ mod tests {
                 text: "got",
             },
         ];
-        let mut s = Script::new(steps, &[]);
+        let mut s = Script::new(steps, &[], false);
         assert_eq!(s.monitor_command(), None);
         assert_eq!(s.feed("  0.100  a  got"), Progress::Waiting, "not yet");
         assert_eq!(s.feed("  0.200  a  up"), Progress::Waiting);

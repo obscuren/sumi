@@ -681,6 +681,16 @@ pub const SYS_LOG_READER_CREATE: u64 = 63;
 /// is not writable user memory (then the reader does not move); `Invalid` if `len` cannot hold
 /// the next record.
 pub const SYS_LOG_READ: u64 = 64;
+/// `log_panic_report(source, buf, len)`: copies the report the kernel kept from a panic in the
+/// last boot (the text of its panic page, UTF-8, lines ended by `\n`; what `bootlog --panic`
+/// prints) to `buf`, through the log source `source` (which needs [`rights::READ`]); returns
+/// its length in bytes, or 0 if the last boot did not end in a panic (or the report was lost:
+/// a cold start, or memory the kernel cannot keep it in). The report stays readable for the
+/// whole boot. It is at most [`PANIC_REPORT_MAX`] bytes, so a buffer that long always holds it.
+///
+/// Errors, in order: for `source` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if
+/// `len` is shorter than the report; `Fault` if `buf` is not writable user memory.
+pub const SYS_LOG_PANIC_REPORT: u64 = 65;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -710,6 +720,8 @@ pub const LOG_TEXT_MAX: usize = 440;
 pub const LOG_RECORD_HEADER: usize = 40;
 /// The largest record: header, the longest tag and the longest text (already a multiple of 8).
 pub const LOG_RECORD_MAX: usize = LOG_RECORD_HEADER + LOG_TAG_MAX + LOG_TEXT_MAX;
+/// The longest report [`SYS_LOG_PANIC_REPORT`] returns.
+pub const PANIC_REPORT_MAX: usize = 4064;
 /// The most log readers alive at a time ([`SYS_LOG_READER_CREATE`]).
 pub const LOG_READERS_MAX: usize = 16;
 /// The rights of the log source init is given: make readers, and pass it on.
@@ -1981,6 +1993,7 @@ mod tests {
             (SYS_LOG_WRITE, SYS_LOG_READER_CREATE, SYS_LOG_READ),
             (62, 63, 64)
         );
+        assert_eq!((SYS_LOG_PANIC_REPORT, PANIC_REPORT_MAX), (65, 4064));
         assert_eq!(
             (LOG_DEBUG, LOG_INFO, LOG_WARN, LOG_ERROR, LOG_OK),
             (0, 1, 2, 3, 4)

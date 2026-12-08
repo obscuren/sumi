@@ -1,8 +1,9 @@
 //! Exercises the system log through the system calls (plan 7a Task 4, invariants B10 and B11):
 //! lines written at each level come back through a log reader with this process's pid, app and
 //! name as the tag, whatever it writes; levels outside the four are refused; text is made safe
-//! for one line; a long line is cut at `LOG_TEXT_MAX` bytes into records with one time; the reader's rights hold; at most `LOG_READERS_MAX` readers live at a time;
-//! and a buffer that holds no record is refused. Exits with 0 if every rule held, otherwise
+//! for one line; a long line is cut at `LOG_TEXT_MAX` bytes into records with one time; the
+//! reader's rights hold, and the source's (for readers and the kept panic report); at most
+//! `LOG_READERS_MAX` readers live at a time; and a buffer that holds no record is refused. Exits with 0 if every rule held, otherwise
 //! with the number of the first check that failed.
 //!
 //! Its bootstrap passes the debug log as `debug_log` and the log source as `log_source`.
@@ -13,8 +14,8 @@ use sumi_rt::log::Records;
 use sumi_rt::{
     Error, Handle, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_READERS_MAX, LOG_RECORD_MAX, LOG_TEXT_MAX,
     LOG_WARN, LogRecordView, MsgInfo, SIG_READABLE, bootstrap, channel_create, channel_read,
-    channel_write, deadline_after, debug_write, handle_close, handle_duplicate, log_read,
-    log_read_raw, log_reader_create, log_write, log_write_raw, rights, wait_one,
+    channel_write, deadline_after, debug_write, handle_close, handle_duplicate, log_panic_report,
+    log_read, log_read_raw, log_reader_create, log_write, log_write_raw, rights, wait_one,
 };
 
 macro_rules! check {
@@ -254,6 +255,16 @@ fn reader_rights(log: Handle, source: Handle, reader: Handle) -> i64 {
         return 97;
     };
     check!(98, log_reader_create(no_read) == Err(Error::AccessDenied));
+    // The kept panic report needs `READ` on the source too; this boot had no panic before it.
+    check!(
+        100,
+        log_panic_report(no_read, &mut buf) == Err(Error::AccessDenied)
+    );
+    check!(
+        101,
+        log_panic_report(reader, &mut buf) == Err(Error::WrongType)
+    );
+    check!(102, log_panic_report(source, &mut []) == Ok(0));
     check!(99, handle_close(no_read).is_ok());
     0
 }

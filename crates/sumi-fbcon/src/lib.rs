@@ -111,6 +111,23 @@ impl<'a> TextConsole<'a> {
         }
     }
 
+    /// The cursor: the column and row the next character is drawn at (the column may equal
+    /// [`cols`](TextConsole::cols): the next character wraps first).
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.col, self.row)
+    }
+
+    /// Moves the cursor to `col`, `row`, clamped to the console (a column past the last means
+    /// "at the end of the row"), so text can be drawn over a line again (the panic page's
+    /// countdown). Does nothing on a console with no cells.
+    pub fn set_cursor(&mut self, col: usize, row: usize) {
+        if self.cols == 0 || self.rows == 0 {
+            return;
+        }
+        self.col = col.min(self.cols);
+        self.row = row.min(self.rows - 1);
+    }
+
     pub fn write_str(&mut self, s: &str) {
         if self.cols == 0 || self.rows == 0 {
             return;
@@ -497,6 +514,28 @@ mod tests {
         c.write_str("hello\nworld\t!");
         c.start_fresh_line();
         assert_eq!(c.cells_drawn(), 0);
+        c.set_cursor(3, 3);
+        assert_eq!(c.cursor(), (0, 0));
         assert!(p.iter().all(|&x| x == SENTINEL));
+    }
+
+    #[test]
+    fn cursor_moves_back_to_redraw_a_line() {
+        let (w, _) = dims();
+        let mut p = buf(w);
+        let mut c = console(&mut p, w, FMT);
+        c.write_str("AB\nCD");
+        assert_eq!(c.cursor(), (2, 1));
+        // Back to the first line's start: the next text replaces it in place.
+        c.set_cursor(0, 0);
+        c.write_str("CD");
+        assert_eq!(c.cursor(), (2, 0));
+        // Out of range: clamped to just past the last cell of the last row (the next write
+        // wraps first).
+        c.set_cursor(99, 99);
+        assert_eq!(c.cursor(), (6, 2));
+        // `c` is done with: the pixels can be read.
+        assert_eq!(cell(&p, w, 0, 0), cell(&p, w, 0, 1));
+        assert_eq!(cell(&p, w, 1, 0), cell(&p, w, 1, 1));
     }
 }
