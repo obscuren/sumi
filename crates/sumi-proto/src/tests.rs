@@ -2521,3 +2521,187 @@ fn borrow_refuses_what_it_must() {
         assert_eq!(Present::decode(&bad), Err(BAD_MESSAGE), "{count} rects");
     }
 }
+
+/// The accounts protocol (plan 7d Task 2): every message round-trips, refuses every
+/// truncation and a trailing byte, and survives 10 000 random inputs; the ordinals are the
+/// plan's.
+#[test]
+fn accounts_messages() {
+    use crate::accounts::*;
+    assert_eq!(
+        [LOOKUP_NAME, LOOKUP_UID, GROUPS_OF, GROUP, ME],
+        [0xB00, 0xB01, 0xB02, 0xB03, 0xB04]
+    );
+    assert_eq!([VERIFY, CHANGE_OWN], [0xB10, 0xB11]);
+    assert_eq!(
+        [ADD_USER, REMOVE_USER, SET_GROUPS, SET_PASSWORD],
+        [0xB20, 0xB21, 0xB22, 0xB23]
+    );
+    let user = User {
+        name: "test",
+        uid: 1000,
+        gid: 1000,
+        full_name: "Test User",
+        home: "/home/test",
+        shell: "/boot/bin/fude",
+    };
+    check_message!(300, LookupName, LookupName { name: "test" });
+    check_message!(301, LookupUid, LookupUid { uid: u32::MAX });
+    check_message!(302, Me, Me);
+    for (seed, ordinal) in [(303, LOOKUP_NAME), (304, LOOKUP_UID), (305, ME)] {
+        check(
+            seed,
+            |b| UserReply { user }.encode(ordinal, b),
+            |b| UserReply::decode(b).map(|r| r.user == user),
+        );
+    }
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    assert_eq!(
+        UserReply { user }.encode(GROUP, &mut buf),
+        Err(BAD_MESSAGE),
+        "not a user's reply"
+    );
+    check_message!(306, GroupsOf, GroupsOf { uid: 1000 });
+    check_message!(
+        307,
+        GroupsReply,
+        GroupsReply {
+            gids: vec![1000, 10]
+        }
+    );
+    check_message!(
+        308,
+        GroupsReply,
+        GroupsReply {
+            gids: vec![7; MAX_GROUPS]
+        }
+    );
+    check_message!(
+        309,
+        GetGroup,
+        GetGroup {
+            key: GroupKey::Gid(10)
+        }
+    );
+    check_message!(
+        310,
+        GetGroup,
+        GetGroup {
+            key: GroupKey::Name("admin")
+        }
+    );
+    check_message!(
+        311,
+        GroupReply,
+        GroupReply {
+            name: "admin",
+            gid: 10,
+            members: vec!["test", "jeff"],
+        }
+    );
+    check_message!(
+        312,
+        Verify,
+        Verify {
+            name: "test",
+            password: b"sumi-test-password",
+        }
+    );
+    // A password of any bytes, at its longest.
+    let any = [0xFFu8; PASSWORD_MAX];
+    check_message!(
+        313,
+        Verify,
+        Verify {
+            name: "test",
+            password: &any,
+        }
+    );
+    check_message!(
+        314,
+        VerifyReply,
+        VerifyReply {
+            user,
+            groups: vec![1000, 10],
+        }
+    );
+    check_message!(
+        315,
+        ChangeOwn,
+        ChangeOwn {
+            old: b"old",
+            new: &any,
+        }
+    );
+    check_message!(316, AddUser, AddUser { user });
+    check_message!(317, RemoveUser, RemoveUser { name: "guest" });
+    check_message!(
+        318,
+        SetGroups,
+        SetGroups {
+            name: "guest",
+            groups: vec!["admin", "guest"],
+        }
+    );
+    check_message!(
+        319,
+        SetPassword,
+        SetPassword {
+            name: "root",
+            new: b"",
+        }
+    );
+    // What the decoders refuse, the encoders refuse.
+    let long = [0u8; PASSWORD_MAX + 1];
+    assert_eq!(
+        Verify {
+            name: "test",
+            password: &long
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let name = "n".repeat(NAME_LEN_MAX + 1);
+    assert_eq!(
+        LookupName { name: &name }.encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        GroupsReply {
+            gids: vec![0; MAX_GROUPS + 1]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        SetGroups {
+            name: "a",
+            groups: vec!["g"; MAX_GROUPS + 1]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        GroupReply {
+            name: "g",
+            gid: 1,
+            members: vec!["m"; MEMBERS_MAX + 1]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    // A group key of another kind, and a count past the limit, do not decode.
+    let n = GetGroup {
+        key: GroupKey::Gid(1),
+    }
+    .encode(&mut buf)
+    .unwrap();
+    let mut bad = buf[..n].to_vec();
+    bad[HEADER_LEN] = 2;
+    assert_eq!(GetGroup::decode(&bad), Err(BAD_MESSAGE));
+    let n = GroupsReply { gids: vec![] }.encode(&mut buf).unwrap();
+    let mut bad = buf[..n].to_vec();
+    bad[HEADER_LEN] = (MAX_GROUPS + 1) as u8;
+    bad.extend(std::iter::repeat_n(0u8, 4 * (MAX_GROUPS + 1)));
+    assert_eq!(GroupsReply::decode(&bad), Err(BAD_MESSAGE));
+}

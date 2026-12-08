@@ -9,6 +9,11 @@
 //! a file (`GetVmo` needs system calls, so it is handed back to the caller), `UNSUPPORTED` for
 //! anything else, and `BAD_MESSAGE` for what does not decode.
 //!
+//! **Private files** (plan 7d Task 2, invariant A1): the ramdisk's top-level `private/`
+//! directory holds files for one service each (`private/<node>/<file>`, `accountd`'s hash
+//! file). The tree never holds anything below it, so `/boot` never serves them; `init` hands a
+//! node granted `private` its own ([`private_files`]).
+//!
 //! The archive is trusted to be the ramdisk (the kernel loaded it), but the code does not lean
 //! on that: nothing here panics, indexes out of bounds or loops without bound on any archive
 //! or message.
@@ -28,6 +33,44 @@ use sumi_proto::dir::{self, Entry, ReadDir, ReadDirReply};
 use sumi_proto::file::{self, GetVmo, Read, ReadReply, Stat, StatReply};
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{BAD_MESSAGE, NOT_DIR, NOT_FOUND, Status, UNSUPPORTED, kind, path};
+
+/// The ramdisk's top-level directory of private files, never in the tree.
+pub const PRIVATE: &str = "private";
+
+/// Whether `path` (as the archive gives it) is `private/` or below it.
+fn is_private(path: &str) -> bool {
+    path.strip_prefix(PRIVATE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The private files of the service `node` (a config node's name): each file directly in the
+/// ramdisk's `private/<node>/`, with its name, in archive order. Anything deeper, a name that
+/// breaks the path rules, or a `node` that is not one name, gives nothing.
+pub fn private_files<'a>(archive: &Archive<'a>, node: &str) -> Vec<(String, &'a [u8])> {
+    let mut out = Vec::new();
+    if path::check_name(node).is_err() {
+        return out;
+    }
+    // A walk error ends the walk, as in `Tree::from_archive`.
+    for entry in archive.entries().map_while(Result::ok) {
+        if entry.kind != EntryKind::File {
+            continue;
+        }
+        let Some(rest) = entry
+            .path()
+            .strip_prefix(PRIVATE)
+            .and_then(|r| r.strip_prefix('/'))
+            .and_then(|r| r.strip_prefix(node))
+            .and_then(|r| r.strip_prefix('/'))
+        else {
+            continue;
+        };
+        if path::check_name(rest).is_ok() {
+            out.push((rest.to_string(), entry.data));
+        }
+    }
+    out
+}
 
 /// A node of the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,6 +159,10 @@ impl<'a> Tree<'a> {
                     break;
                 }
             };
+            // Never served: `init` hands each node its own (`private_files`).
+            if is_private(entry.path()) {
+                continue;
+            }
             let kind = entry.kind;
             if let Err(why) = tree.insert(entry.path(), kind, entry.data) {
                 skipped.push(Skipped {

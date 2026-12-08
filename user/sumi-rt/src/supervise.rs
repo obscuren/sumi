@@ -99,11 +99,19 @@ pub struct Ctx<'a> {
     /// Where programs come from instead of `/boot` (`init`, which serves `/boot` itself and so
     /// cannot ask itself while it waits): a memory object holding the file at a `/boot` path.
     pub elf: Option<&'a ProgramSource<'a>>,
+    /// Where the grant `private` comes from (`init` only, plan 7d Task 2): the private files of
+    /// a node, by its name.
+    pub private: Option<&'a PrivateSource<'a>>,
 }
 
 /// Where a supervisor's programs come from instead of `/boot` ([`Ctx::elf`]): a memory object
 /// holding the file at a `/boot` path.
 pub type ProgramSource<'a> = dyn Fn(&str) -> Result<Handle, Error> + 'a;
+
+/// Where the grant `private` comes from ([`Ctx::private`]): for a node's name, its private
+/// files as `(file name, read-only memory object)`, which the child gets as `private:<file>`.
+pub type PrivateSource<'a> =
+    dyn Fn(&str) -> Result<Vec<(alloc::string::String, Handle)>, Error> + 'a;
 
 impl Ctx<'_> {
     /// Logs a line through the supervisor's debug log.
@@ -508,6 +516,18 @@ fn start_steps(
             })?;
             let h = handle_duplicate(held, rights).map_err(kernel("grants"))?;
             boot.push(name, h);
+        }
+    }
+    // 5a. Its private files (`init` only).
+    if node.grants.contains(&Grant::Private) {
+        let source = ctx.private.ok_or(StartError {
+            step: "grants",
+            status: from_error(Error::AccessDenied),
+        })?;
+        for (file, vmo) in source(&node.name).map_err(kernel("grants"))? {
+            let mut name = alloc::string::String::from("private:");
+            name.push_str(&file);
+            boot.push(&name, vmo);
         }
     }
     // 6. A supervisor's name.

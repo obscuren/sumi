@@ -1,5 +1,6 @@
 //! Build and run orchestration for Sumi: `cargo xtask <build|run|test|ktest|screenshot>`.
 
+mod accounts;
 mod image;
 mod qemu;
 mod runner;
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal boot check and the services boot)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]";
+const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles and login boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -472,6 +473,12 @@ const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Seen {
         tag: "logscreen",
         text: "attached 12",
+    },
+    // The accounts service (plan 7d Task 2): root alone, as `cargo xtask test` never reads the
+    // owner's accounts (ruling K10).
+    qemu::Step::Seen {
+        tag: "accountd",
+        text: "1 users, 2 groups",
     },
     qemu::Step::Seen {
         tag: "devdemo",
@@ -1100,10 +1107,11 @@ const CONSOLES_BOOT_FAIL_ON: &[(&str, &str)] = &[
 const CONSOLES_BOOT_TIMEOUT: u64 = 240;
 
 /// The display mode each services boot asks Limine for (the resolution hook, ruling H1): the
-/// consoles boot runs at the size the consoles are designed for, [`MEASURE_RESOLUTION`]; the
-/// others keep the firmware's ([`FIRMWARE_FB`]).
+/// consoles and login boots run at the size the consoles are designed for,
+/// [`MEASURE_RESOLUTION`] (ruling K8); the others keep the firmware's ([`FIRMWARE_FB`]).
 fn services_resolution(ramdisk: image::Ramdisk) -> Option<image::Resolution> {
-    (ramdisk == image::Ramdisk::Consoles).then_some(MEASURE_RESOLUTION)
+    matches!(ramdisk, image::Ramdisk::Consoles | image::Ramdisk::Login)
+        .then_some(MEASURE_RESOLUTION)
 }
 
 /// Boots the normal kernel with the consoles ramdisk (`image`: `user/testconf/consoles.conf`,
@@ -1132,15 +1140,122 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
     )
 }
 
-/// The normal boot check ([`normal_boot_check`]), the services boot ([`services_boot_check`])
-/// and the consoles boot ([`consoles_boot_check`]) as test boots.
-fn service_boots<'a>(
-    root: &'a Path,
-    live: bool,
-    normal: &'a image::Image,
-    services: &'a image::Image,
-    consoles: &'a image::Image,
-) -> Vec<BootTask<'a>> {
+/// The login boot's script (plan 7d Task 2's part; ruling K8): `accountd` loads the test
+/// fixture's accounts (`user/testconf/accounts`: root, `test` and `guest`), and `verifytest`,
+/// the stand-in for `logind`, checks `test`'s password right (uid 1000) and wrong
+/// (`AccessDenied`), finds the hash file nowhere under `/boot` (invariant A1), and its copy
+/// started as `guest` is refused `CHANGE_OWN` with a wrong old password (ruling K13). Each of
+/// the three checks logs `accountd  verify took N ms`, and N over 1000 fails the boot (ruling
+/// K12).
+const LOGIN_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "nsd",
+        text: "namespace up",
+    },
+    qemu::Step::Seen {
+        tag: "accountd",
+        text: "3 users, 4 groups",
+    },
+    qemu::Step::ExpectAtMost {
+        tag: "accountd",
+        text: "verify took",
+        max: LOGIN_CHECK_MS_MAX,
+    },
+    qemu::Step::Expect {
+        tag: "verifytest",
+        text: "verify ok uid 1000",
+    },
+    qemu::Step::ExpectAtMost {
+        tag: "accountd",
+        text: "verify took",
+        max: LOGIN_CHECK_MS_MAX,
+    },
+    qemu::Step::Expect {
+        tag: "verifytest",
+        text: "verify denied",
+    },
+    qemu::Step::Expect {
+        tag: "verifytest",
+        text: "hashes hidden",
+    },
+    qemu::Step::ExpectAtMost {
+        tag: "accountd",
+        text: "verify took",
+        max: LOGIN_CHECK_MS_MAX,
+    },
+    qemu::Step::Expect {
+        tag: "verifyguest",
+        text: "change_own denied",
+    },
+    qemu::Step::Expect {
+        tag: "verifytest",
+        text: "guest checked",
+    },
+];
+
+/// The most milliseconds one password check may take in the login boot (ruling K12; the spec's
+/// second for the whole login).
+const LOGIN_CHECK_MS_MAX: u64 = 1000;
+
+/// Lines that fail the login boot at once (besides [`SERVICES_FAIL_ON`]): a check that failed,
+/// and anything crashed, not started or given up on.
+const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
+    ("verifytest", "FAILED"),
+    ("verifyguest", "FAILED"),
+    ("", " crashed ("),
+    ("", "cannot start "),
+    ("", "gave up on "),
+];
+
+/// Seconds the login boot may take (ruling K8).
+const LOGIN_BOOT_TIMEOUT: u64 = 300;
+
+/// Boots the normal kernel with the login ramdisk (`image`: `user/testconf/login.conf` and the
+/// test fixture's accounts) at 1920×1200 in `place`, and checks [`LOGIN_BOOT`].
+fn login_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    let resolution = services_resolution(image::Ramdisk::Login);
+    image::assemble(place.root, image, "", resolution, &place.files)?;
+    qemu::run_until(
+        qemu::headless_command(place.root, &place.files, qemu::CORES),
+        LOGIN_BOOT,
+        &fail_on(LOGIN_BOOT_FAIL_ON),
+        false,
+        Duration::from_secs(LOGIN_BOOT_TIMEOUT),
+        None,
+        &place.console,
+    )
+}
+
+/// The images of the services boots.
+struct ServiceImages {
+    normal: image::Image,
+    services: image::Image,
+    consoles: image::Image,
+    login: image::Image,
+}
+
+impl ServiceImages {
+    /// Builds them, one after another.
+    fn compile(root: &Path) -> Result<ServiceImages, String> {
+        Ok(ServiceImages {
+            normal: image::compile(root, false, image::Ramdisk::Normal)?,
+            services: image::compile(root, false, image::Ramdisk::Services)?,
+            consoles: image::compile(root, false, image::Ramdisk::Consoles)?,
+            login: image::compile(root, false, image::Ramdisk::Login)?,
+        })
+    }
+}
+
+/// The normal boot check ([`normal_boot_check`]), the services boot ([`services_boot_check`]),
+/// the consoles boot ([`consoles_boot_check`]) and the login boot ([`login_boot_check`]) as
+/// test boots.
+fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> Vec<BootTask<'a>> {
+    let ServiceImages {
+        normal,
+        services,
+        consoles,
+        login,
+    } = images;
     vec![
         boot(root, live, "normal".into(), move |_, place, o| {
             match normal_boot_check(place, normal) {
@@ -1163,21 +1278,23 @@ fn service_boots<'a>(
             }
             Ok(())
         }),
+        boot(root, live, "login".into(), move |_, place, o| {
+            match login_boot_check(place, login) {
+                Ok(()) => o.pass("xtask: login boot passed".into()),
+                Err(e) => o.fail(format!("xtask: login boot failed: {e}")),
+            }
+            Ok(())
+        }),
     ]
 }
 
-/// `cargo xtask test --boots`: only the normal, services and consoles boots (at most
+/// `cargo xtask test --boots`: only the normal, services, consoles and login boots (at most
 /// `jobs` at once), for running them again and again (no host tests, no ktests).
 fn boots(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     let started = Instant::now();
-    let normal = image::compile(root, false, image::Ramdisk::Normal)?;
-    let services = image::compile(root, false, image::Ramdisk::Services)?;
-    let consoles = image::compile(root, false, image::Ramdisk::Consoles)?;
+    let images = ServiceImages::compile(root)?;
     let boots_started = Instant::now();
-    let ok = run_boots(
-        jobs,
-        service_boots(root, jobs == 1, &normal, &services, &consoles),
-    );
+    let ok = run_boots(jobs, service_boots(root, jobs == 1, &images));
     print_took(started, boots_started, jobs);
     Ok(if ok {
         ExitCode::SUCCESS
@@ -1458,14 +1575,12 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     }
 
     // Every build first, one after another; the boots only put the images on their ESPs.
-    let normal = image::compile(root, false, image::Ramdisk::Normal)?;
-    let services = image::compile(root, false, image::Ramdisk::Services)?;
-    let consoles = image::compile(root, false, image::Ramdisk::Consoles)?;
+    let images = ServiceImages::compile(root)?;
     let kt = image::compile(root, true, image::Ramdisk::Normal)?;
     let kt = &kt;
     let live = jobs == 1;
 
-    let mut tasks = service_boots(root, live, &normal, &services, &consoles);
+    let mut tasks = service_boots(root, live, &images);
     tasks.push(boot(root, live, "ktests".into(), move |spawner, place, o| {
         // The kernel lists the `should_panic` tests before it runs any: each one's boot is
         // added as soon as its line comes, to run beside this one.
@@ -1947,10 +2062,32 @@ mod tests {
         );
     }
 
+    /// Ruling K12: the login boot bounds each of its three password checks by a second.
     #[test]
-    fn only_the_consoles_boot_changes_mode() {
+    fn the_login_boot_bounds_each_check() {
+        let bounds: Vec<u64> = LOGIN_BOOT
+            .iter()
+            .filter_map(|s| match s {
+                qemu::Step::ExpectAtMost {
+                    tag: "accountd",
+                    text: "verify took",
+                    max,
+                } => Some(*max),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bounds, [1000, 1000, 1000]);
+    }
+
+    #[test]
+    fn only_the_consoles_and_login_boots_change_mode() {
         assert_eq!(
             services_resolution(image::Ramdisk::Consoles),
+            Some((1920, 1200))
+        );
+        // Ruling K8: the login boot runs at the consoles' size.
+        assert_eq!(
+            services_resolution(image::Ramdisk::Login),
             Some((1920, 1200))
         );
         assert_eq!(services_resolution(image::Ramdisk::Normal), None);

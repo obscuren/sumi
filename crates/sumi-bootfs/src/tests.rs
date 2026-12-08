@@ -110,6 +110,46 @@ fn directories_come_from_paths_alone() {
     );
 }
 
+/// Plan 7d Task 2 (invariant A1): the ramdisk's `private/` directory is never in the tree, so
+/// `/boot` never serves it (no lookup, no listing); [`private_files`] gives one node's files,
+/// the files directly in `private/<node>/` only.
+#[test]
+fn private_files_are_never_served() {
+    let mut w = Writer::new();
+    w.add_dir("etc").unwrap();
+    w.add_dir("private").unwrap();
+    w.add_dir("private/accountd").unwrap();
+    w.add_file("etc/passwd", b"root:0:0::/:/x\n").unwrap();
+    w.add_file("private/accountd/hashes", b"root:\n").unwrap();
+    w.add_file("private/accountd/deep/no", b"too deep").unwrap();
+    w.add_file("private/other/x", b"another node's").unwrap();
+    w.add_file("private/loose", b"no node").unwrap();
+    let bytes = w.finish();
+    let archive = Archive::new(&bytes);
+    let (tree, skipped) = Tree::from_archive(&archive);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let root = Tree::root();
+    assert_eq!(list(&tree, root), [("etc".to_string(), kind::DIR)]);
+    for path in ["private", "private/accountd", "private/accountd/hashes"] {
+        assert_eq!(tree.lookup(root, path), Err(NOT_FOUND), "{path}");
+    }
+    assert_eq!(tree.files(), 1);
+    assert_eq!(
+        private_files(&archive, "accountd"),
+        [("hashes".to_string(), &b"root:\n"[..])]
+    );
+    assert_eq!(
+        private_files(&archive, "other"),
+        [("x".to_string(), &b"another node's"[..])]
+    );
+    assert!(private_files(&archive, "nobody").is_empty());
+    assert!(private_files(&archive, "").is_empty());
+    assert!(
+        private_files(&archive, "accountd/deep").is_empty(),
+        "a node name, not a path"
+    );
+}
+
 /// Carried item 5: the ustar reader hands out paths as the archive stores them, so the tree
 /// skips and reports every non-canonical one, and serves none of it.
 #[test]

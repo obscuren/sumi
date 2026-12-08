@@ -1,0 +1,7 @@
+# The test users (plan 7d Task 2): a test fixture, only in the login boot's image (never in a
+# normal one). xtask hashes the passwords into the ramdisk (xtask/src/accounts.rs), as it does
+# the owner's conf/accounts.local. One user per line:
+#   name:uid:gid:full name:shell:groups:password
+# `test` is in `admin`; `guest` is not, for refusals.
+test:1000:1000:Test User:/boot/bin/fude:test,admin:sumi-test-password
+guest:1001:1001:Guest:/boot/bin/fude:guest:sumi-test-password

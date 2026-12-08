@@ -1,0 +1,22 @@
+[package]
+name = "verifytest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The login boot's stand-in for `logind` (plan 7d Task 2, ruling K8; Task 4 removes it): it
+# checks passwords on /admin/accounts/verify, that the hash file is never served under /boot,
+# and, through a copy of itself started as `guest`, that `CHANGE_OWN` with a wrong old
+# password is refused.
+
+[[bin]]
+name = "verifytest"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

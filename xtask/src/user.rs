@@ -17,6 +17,8 @@ enum In {
     Services,
     /// Only the consoles boot's (its test programs).
     Consoles,
+    /// Only the login boot's (its test programs; plan 7d, ruling K8).
+    Login,
 }
 
 impl In {
@@ -26,6 +28,7 @@ impl In {
             In::All => true,
             In::Services => ramdisk == Ramdisk::Services,
             In::Consoles => ramdisk == Ramdisk::Consoles,
+            In::Login => ramdisk == Ramdisk::Login,
         }
     }
 }
@@ -151,6 +154,14 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         initrd: Some(("bin/consoled", In::All)),
+    },
+    // The accounts service (plan 7d Task 2).
+    Program {
+        package: "accountd",
+        bin: "accountd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/accountd", In::All)),
     },
     Program {
         package: "testprogs",
@@ -584,6 +595,15 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Stable,
         embed: None,
         initrd: Some(("bin/warner", In::Consoles)),
+    },
+    // The login boot's stand-in for `logind` and `privd` on the verify connection (plan 7d
+    // Task 2, ruling K8).
+    Program {
+        package: "verifytest",
+        bin: "verifytest",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/verifytest", In::Login)),
     },
 ];
 

@@ -1,0 +1,452 @@
+//! The first accounts (consoles spec §16.3; plan 7d Task 2, ruling K10): xtask hashes the
+//! passwords on the Mac and writes the accounts files into the ramdisk: `etc/passwd` and
+//! `etc/group` under `/boot` for anyone, and the hash file as `accountd`'s private file
+//! (`private/accountd/hashes`, never served under `/boot`).
+//!
+//! The accounts come from a host file, one user per line,
+//! `name:uid:gid:full name:shell:groups:password` (groups comma-separated; the password is the
+//! rest of the line, any characters; home is `/home/<name>`; blank lines and `#` comments
+//! skipped):
+//! - `conf/accounts.local` (the owner's, git-ignored) for the normal image that `cargo xtask
+//!   build`, `run` and `screenshot` make; without it the image has root alone and xtask says
+//!   `no conf/accounts.local; nobody can log in`.
+//! - `user/testconf/accounts` (committed: the test users, never in a normal image) for the
+//!   login boot's image.
+//! - Nothing for every other image `cargo xtask test` makes: root alone. **`cargo xtask test`
+//!   never reads `conf/accounts.local`** ([`source`]).
+//!
+//! Root is always there, `root:0:0:root:/home/root:/boot/bin/fude`, with an empty hash: it
+//! cannot log in (spec §16.3). Groups: `root` (0), `admin` (10) with the users that list it,
+//! a group of each user's own name and gid, and any other group a user lists, numbered from
+//! [`EXTRA_GID_BASE`]. Salts are 16 bytes from the Mac's random source (`OsRng`).
+//!
+//! Nothing here prints, logs or puts in an error a password or a hash: errors name the file,
+//! the line and the rule.
+
+use std::fs;
+use std::path::Path;
+
+use password_hash::rand_core::{OsRng, RngCore};
+use sumi_accounts::files::{self, Group, User};
+use sumi_accounts::{Accounts, SALT_LEN, Zeroizing};
+
+use crate::image::Ramdisk;
+
+/// The owner's accounts file (git-ignored).
+pub const LOCAL: &str = "conf/accounts.local";
+/// The test users.
+pub const TEST: &str = "user/testconf/accounts";
+/// Where the hash file goes in the ramdisk.
+pub const HASHES: &str = "private/accountd/hashes";
+/// The `admin` group's gid.
+const ADMIN_GID: u32 = 10;
+/// The first gid of the groups the accounts file names besides `admin` and the users' own.
+const EXTRA_GID_BASE: u32 = 100;
+/// Every user's shell field says this unless the file says otherwise.
+const ROOT_SHELL: &str = "/boot/bin/fude";
+
+/// Whose accounts an image holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// `conf/accounts.local` if it is there, else root alone.
+    Owner,
+    /// `user/testconf/accounts`.
+    Test,
+    /// Root alone.
+    RootOnly,
+}
+
+/// Whose accounts the image of ramdisk `which` holds: the login boot's has the test users;
+/// the normal image the owner's when `owner` (`cargo xtask build`, `run`, `screenshot`), else
+/// root alone, as has every other (ruling K10: `cargo xtask test` never reads the owner's
+/// file).
+pub fn source(which: Ramdisk, owner: bool) -> Source {
+    match which {
+        Ramdisk::Login => Source::Test,
+        Ramdisk::Normal if owner => Source::Owner,
+        _ => Source::RootOnly,
+    }
+}
+
+/// One line of an accounts file.
+pub struct Account {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub full_name: String,
+    pub shell: String,
+    pub groups: Vec<String>,
+    /// Cleared when dropped.
+    pub password: Zeroizing<String>,
+}
+
+/// Everything but the password.
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account")
+            .field("name", &self.name)
+            .field("uid", &self.uid)
+            .field("gid", &self.gid)
+            .field("full_name", &self.full_name)
+            .field("shell", &self.shell)
+            .field("groups", &self.groups)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The accounts of an accounts file's `text`; `file` names it in errors, which give only the
+/// line and the rule, never the line's text.
+pub fn parse(file: &str, text: &str) -> Result<Vec<Account>, String> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let err = |why: &str| format!("{file}: line {n}: {why}");
+        let fields: Vec<&str> = line.splitn(7, ':').collect();
+        let &[name, uid, gid, full_name, shell, groups, password] = fields.as_slice() else {
+            return Err(err("not seven fields"));
+        };
+        if !files::valid_name(name) {
+            return Err(err("bad user name"));
+        }
+        if name == "root" {
+            return Err(err("root is made by xtask"));
+        }
+        let id = |s: &str, what: &str| {
+            s.parse::<u32>()
+                .ok()
+                .filter(|_| s.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| err(what))
+        };
+        let (uid, gid) = (id(uid, "bad uid")?, id(gid, "bad gid")?);
+        if uid == 0 {
+            return Err(err("uid 0 is root's"));
+        }
+        let mut list = Vec::new();
+        for g in groups.split(',').filter(|g| !g.is_empty()) {
+            if !files::valid_name(g) {
+                return Err(err("bad group name"));
+            }
+            if !list.iter().any(|x| x == g) {
+                list.push(g.to_string());
+            }
+        }
+        if password.is_empty() {
+            return Err(err("empty password"));
+        }
+        if password.len() > sumi_accounts::PASSWORD_MAX {
+            return Err(err("password too long"));
+        }
+        out.push(Account {
+            name: name.to_string(),
+            uid,
+            gid,
+            full_name: full_name.to_string(),
+            shell: if shell.is_empty() {
+                ROOT_SHELL.to_string()
+            } else {
+                shell.to_string()
+            },
+            groups: list,
+            password: Zeroizing::new(password.to_string()),
+        });
+    }
+    Ok(out)
+}
+
+/// The accounts of the file at `path`.
+pub fn read(path: &Path) -> Result<Vec<Account>, String> {
+    let text = Zeroizing::new(
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?,
+    );
+    parse(&path.display().to_string(), &text)
+}
+
+/// The three files' text.
+pub struct Files {
+    pub passwd: String,
+    pub group: String,
+    /// The hash file (`name:phc`).
+    pub hashes: String,
+}
+
+/// The accounts files of `accounts` plus root, each password hashed with a salt from `salt`.
+/// They are checked by loading them as `accountd` will (`Accounts::load`): an error names the
+/// file and the line, nothing else.
+pub fn files(
+    accounts: &[Account],
+    mut salt: impl FnMut() -> [u8; SALT_LEN],
+) -> Result<Files, String> {
+    let mut users = vec![User {
+        name: "root".into(),
+        uid: 0,
+        gid: 0,
+        full_name: "root".into(),
+        home: "/home/root".into(),
+        shell: ROOT_SHELL.into(),
+    }];
+    let mut groups = vec![
+        Group {
+            name: "root".into(),
+            gid: 0,
+            members: Vec::new(),
+        },
+        Group {
+            name: "admin".into(),
+            gid: ADMIN_GID,
+            members: Vec::new(),
+        },
+    ];
+    let mut hashes = vec![("root".to_string(), String::new())];
+    for a in accounts {
+        users.push(User {
+            name: a.name.clone(),
+            uid: a.uid,
+            gid: a.gid,
+            full_name: a.full_name.clone(),
+            home: format!("/home/{}", a.name),
+            shell: a.shell.clone(),
+        });
+        if !groups.iter().any(|g| g.gid == a.gid) {
+            groups.push(Group {
+                name: a.name.clone(),
+                gid: a.gid,
+                members: Vec::new(),
+            });
+        }
+        let phc = sumi_accounts::hash(a.password.as_bytes(), &salt())
+            .map_err(|e| format!("{}: cannot hash a password: {e:?}", a.name))?;
+        hashes.push((a.name.clone(), phc));
+    }
+    // The groups each user lists: its own needs no listing; any other is made if new.
+    for a in accounts {
+        for name in &a.groups {
+            let own = groups.iter().any(|g| g.gid == a.gid && &g.name == name);
+            if own {
+                continue;
+            }
+            let at = match groups.iter().position(|g| &g.name == name) {
+                Some(at) => at,
+                None => {
+                    let gid = (EXTRA_GID_BASE..)
+                        .find(|gid| !groups.iter().any(|g| g.gid == *gid))
+                        .unwrap_or(EXTRA_GID_BASE);
+                    groups.push(Group {
+                        name: name.clone(),
+                        gid,
+                        members: Vec::new(),
+                    });
+                    groups.len() - 1
+                }
+            };
+            groups[at].members.push(a.name.clone());
+        }
+    }
+    let out = Files {
+        passwd: files::write_passwd(&users),
+        group: files::write_group(&groups),
+        hashes: files::write_hashes(&hashes),
+    };
+    if let Err(e) = Accounts::load(&out.passwd, &out.group, &out.hashes) {
+        return Err(format!(
+            "the accounts make a bad etc/{}: line {}: {}",
+            e.file, e.line.line, e.line.why
+        ));
+    }
+    Ok(out)
+}
+
+/// 16 bytes from the Mac's random source.
+fn os_salt() -> [u8; SALT_LEN] {
+    let mut salt = [0u8; SALT_LEN];
+    OsRng.fill_bytes(&mut salt);
+    salt
+}
+
+/// The ramdisk files of `source`'s accounts: `(ramdisk path, contents)`.
+pub fn ramdisk_files(root: &Path, source: Source) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    let accounts = match source {
+        Source::RootOnly => Vec::new(),
+        Source::Test => read(&root.join(TEST))?,
+        Source::Owner => {
+            let local = root.join(LOCAL);
+            if local.exists() {
+                read(&local)?
+            } else {
+                println!("xtask: no {LOCAL}; nobody can log in");
+                Vec::new()
+            }
+        }
+    };
+    let files = files(&accounts, os_salt)?;
+    Ok(vec![
+        ("etc/passwd", files.passwd.into_bytes()),
+        ("etc/group", files.group.into_bytes()),
+        (HASHES, files.hashes.into_bytes()),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const PASSWORD: &str = "a:colon and spaces";
+
+    /// A fixture file under the target directory (never `conf/`), removed when dropped.
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(name: &str, text: &str) -> Fixture {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../target/xtask-tests")
+                .join(format!("{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("accounts.local");
+            fs::write(&path, text).unwrap();
+            Fixture(path)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn local() -> String {
+        format!(
+            "# the owner's\n\njeff:1000:1000:Jeff W:/boot/bin/fude:jeff,admin,wheel:{PASSWORD}\n\
+             kid:1001:1001::/boot/bin/sh:wheel:x\n"
+        )
+    }
+
+    #[test]
+    fn accounts_local_writes_three_files() {
+        let fixture = Fixture::new("three", &local());
+        let accounts = read(&fixture.0).unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].groups, ["jeff", "admin", "wheel"]);
+        assert_eq!(accounts[1].full_name, "");
+        let f = files(&accounts, || [9u8; SALT_LEN]).unwrap();
+        assert_eq!(
+            f.passwd,
+            "root:0:0:root:/home/root:/boot/bin/fude\n\
+             jeff:1000:1000:Jeff W:/home/jeff:/boot/bin/fude\n\
+             kid:1001:1001::/home/kid:/boot/bin/sh\n"
+        );
+        assert_eq!(
+            f.group,
+            "root:0:\nadmin:10:jeff\njeff:1000:\nkid:1001:\nwheel:100:jeff,kid\n"
+        );
+        let loaded = Accounts::load(&f.passwd, &f.group, &f.hashes).unwrap();
+        assert_eq!(loaded.hash_of("root"), None, "root cannot log in");
+        let phc = loaded.hash_of("jeff").unwrap();
+        assert_eq!(sumi_accounts::cost_of(phc), Some(sumi_accounts::PARAMS));
+        assert!(sumi_accounts::verify(phc, PASSWORD.as_bytes()));
+        assert!(sumi_accounts::verify(loaded.hash_of("kid").unwrap(), b"x"));
+        assert_eq!(loaded.groups_of(1000), Some(vec![1000, 10, 100]));
+        // The test users, from the committed fixture.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let test = read(&root.join(TEST)).unwrap();
+        let f = files(&test, os_salt).unwrap();
+        let loaded = Accounts::load(&f.passwd, &f.group, &f.hashes).unwrap();
+        let t = loaded.user_by_name("test").unwrap();
+        assert_eq!((t.uid, t.gid, t.home.as_str()), (1000, 1000, "/home/test"));
+        assert_eq!(loaded.groups_of(1000), Some(vec![1000, 10]));
+        let g = loaded.user_by_name("guest").unwrap();
+        assert_eq!((g.uid, g.gid), (1001, 1001));
+        assert_eq!(
+            loaded.groups_of(1001),
+            Some(vec![1001]),
+            "guest is no admin"
+        );
+        for name in ["test", "guest"] {
+            assert!(sumi_accounts::verify(
+                loaded.hash_of(name).unwrap(),
+                b"sumi-test-password"
+            ));
+        }
+    }
+
+    /// Invariant A1: the files anyone reads hold no password and no hash; the hash file is the
+    /// private file, never under `etc/`.
+    #[test]
+    fn no_password_in_public_files() {
+        let fixture = Fixture::new("public", &local());
+        let accounts = read(&fixture.0).unwrap();
+        let f = files(&accounts, os_salt).unwrap();
+        let loaded = Accounts::load(&f.passwd, &f.group, &f.hashes).unwrap();
+        let hash = loaded.hash_of("jeff").unwrap().to_string();
+        for public in [&f.passwd, &f.group] {
+            assert!(!public.contains(PASSWORD));
+            assert!(!public.contains(&hash));
+            assert!(!public.contains("$argon2"));
+        }
+        assert!(f.hashes.contains(&hash));
+        let paths: Vec<&str> = ramdisk_files(Path::new("/nonexistent"), Source::RootOnly)
+            .unwrap()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(paths, ["etc/passwd", "etc/group", HASHES]);
+        assert!(HASHES.starts_with("private/accountd/"));
+        // Errors name the line and the rule, never the password.
+        let err = parse("x", &format!("jeff:1000:1000:J:/s::{PASSWORD}\nbad\n")).unwrap_err();
+        assert_eq!(err, "x: line 2: not seven fields");
+        let err = parse("x", &format!("Jeff:1:1::/s::{PASSWORD}\n")).unwrap_err();
+        assert!(!err.contains(PASSWORD) && !err.contains("Jeff"), "{err}");
+    }
+
+    /// Ruling K10: only the normal image of `cargo xtask build`/`run` reads the owner's file;
+    /// every image `cargo xtask test` makes has root alone, or the test users.
+    #[test]
+    fn test_images_never_read_the_owners_file() {
+        for which in [
+            Ramdisk::Normal,
+            Ramdisk::Services,
+            Ramdisk::Consoles,
+            Ramdisk::Login,
+        ] {
+            assert_ne!(source(which, false), Source::Owner, "{which:?}");
+        }
+        assert_eq!(source(Ramdisk::Normal, false), Source::RootOnly);
+        assert_eq!(source(Ramdisk::Login, false), Source::Test);
+        assert_eq!(source(Ramdisk::Normal, true), Source::Owner);
+        assert_eq!(source(Ramdisk::Login, true), Source::Test);
+        // Root alone: one user, root, that cannot log in.
+        let f = files(&[], os_salt).unwrap();
+        assert_eq!(f.passwd, "root:0:0:root:/home/root:/boot/bin/fude\n");
+        assert_eq!(f.group, "root:0:\nadmin:10:\n");
+        assert_eq!(f.hashes, "root:\n");
+    }
+
+    #[test]
+    fn bad_accounts_files_are_refused() {
+        let refused = |text: &str, why: &str| {
+            let err = parse("f", text).map(|_| ()).unwrap_err();
+            assert!(err.ends_with(why), "{err}");
+        };
+        refused("root:5:5::/s::pw\n", "root is made by xtask");
+        refused("a:0:5::/s::pw\n", "uid 0 is root's");
+        refused("a:x:5::/s::pw\n", "bad uid");
+        refused("a:5:+5::/s::pw\n", "bad gid");
+        refused("a:5:5::/s:Bad:pw\n", "bad group name");
+        refused("a:5:5::/s::\n", "empty password");
+        refused(
+            &format!("a:5:5::/s::{}\n", "p".repeat(257)),
+            "password too long",
+        );
+        // Two users with one uid: caught when the files are checked.
+        let accounts = parse("f", "a:1000:1000::/s::pw\nb:1000:1001::/s::pw\n").unwrap();
+        let err = files(&accounts, || [0; SALT_LEN]).map(|_| ()).unwrap_err();
+        assert_eq!(
+            err,
+            "the accounts make a bad etc/passwd: line 3: duplicate uid"
+        );
+    }
+}

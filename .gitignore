@@ -2,3 +2,8 @@
 /.superpowers/
 /.worktrees/
 /user-std/target
+
+# The owner's own files, linked in by hand (conf/accounts.local holds a password): never
+# committed (ruling K10).
+/conf/accounts.local
+/conf/doom.local

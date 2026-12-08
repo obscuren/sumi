@@ -9,6 +9,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "accountd",
     "borrowtest",
     "consoled",
     "dispd",
@@ -20,6 +21,7 @@ members = [
     "sumi-glyphs",
     "sumi-term",
     "termtest",
+    "verifytest",
 ]
 default-members = ["consoled", "dispd", "sumi-glyphs", "sumi-term"]
 

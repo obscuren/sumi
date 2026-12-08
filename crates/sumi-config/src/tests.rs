@@ -650,6 +650,29 @@ fn framebuffer_only_for_init_children() {
     );
 }
 
+/// `private` (plan 7d Task 2): `init` hands the node its private files (`private/<node>/`
+/// in the ramdisk, never served under `/boot`), so it goes only to `init`'s direct children,
+/// like the authorities.
+#[test]
+fn private_only_for_init_children() {
+    let config =
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = private\n").unwrap();
+    assert_eq!(config.nodes[0].grants, [Grant::Private]);
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = private\n";
+    fails(
+        load(&under_supervisor("", child)),
+        8,
+        "grant private is only for init's direct children",
+    );
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = job private\n";
+    fails(load(&under_supervisor("", child)), 8, "private");
+    fails(
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = private private\n"),
+        4,
+        "duplicate grant private",
+    );
+}
+
 /// `app` (hardening §4.6) puts `APP` on the job handle `job` gives, so it means nothing alone:
 /// refused without `job` in the same list, in either order, anywhere `job` is allowed.
 #[test]
@@ -898,6 +921,7 @@ fn shipped_configs_load() {
             "devd",
             "dispd",
             "logscreen",
+            "accountd",
             "consoles",
             "console1",
             "console2",
@@ -1121,13 +1145,72 @@ fn shipped_configs_load() {
     let selftest = test.nodes.iter().find(|n| n.name == "selftest").unwrap();
     assert_eq!(selftest.limits.frames, None);
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
-    for config in [&normal, &test] {
+    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    for config in [&normal, &test, &login] {
         reserves_fit(config, &drivers).unwrap();
         // No shipped node may start apps of its own (hardening §4.6, decided: `selftest` and
         // `devd` included).
         for node in &config.nodes {
             assert!(!node.grants.contains(&Grant::App), "{} has app", node.name);
         }
+    }
+}
+
+/// The accounts service (plan 7d Task 2) as the plan gives it, the same in the normal and the
+/// login boots: `private` (its hash file), its three paths, and a cap that holds one Argon2id
+/// check (19 MiB) with a reserve for it (ruling K7). In the login boot (ruling K8) the stand-in
+/// for `logind` comes after it, keeps its query and verify paths, never the admin one, and
+/// holds the identity authority to start its copy as `guest`.
+#[test]
+fn accountd_is_configured() {
+    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    for config in [&normal, &login] {
+        let a = config.nodes.iter().find(|n| n.name == "accountd").unwrap();
+        assert_eq!(a.parent.as_deref(), Some(ROOT));
+        assert_eq!(a.program.as_deref(), Some("/boot/bin/accountd"));
+        assert_eq!(a.restart, Restart::Always);
+        assert_eq!(a.grants, [Grant::Private]);
+        assert_eq!(a.ns, ["/boot"]);
+        assert_eq!(
+            a.publish,
+            [
+                (String::new(), "/svc/accounts".to_string()),
+                ("verify".to_string(), "/admin/accounts/verify".to_string()),
+                ("admin".to_string(), "/admin/accounts/admin".to_string())
+            ]
+        );
+        assert_eq!(a.limits.frames, Some(Amount::Exact(16384)));
+        assert_eq!(a.limits.max_priority, Some(16));
+        assert_eq!(a.limits.reserve_frames, Some(Amount::Exact(2048)));
+        assert_eq!(
+            a.limits.reserve_kernel_bytes,
+            Some(Amount::Exact(512 << 10))
+        );
+    }
+    let names: Vec<&str> = login.nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["accountd", "verifytest"]);
+    let v = &login.nodes[1];
+    assert_eq!(v.grants, [Grant::Job, Grant::IdentityAuthority]);
+    assert_eq!(v.ns, ["/boot", "/svc/accounts", "/admin/accounts/verify"]);
+    // Only `accountd` publishes below /admin/accounts, and no view here keeps its admin path.
+    for config in [&normal, &login] {
+        for node in &config.nodes {
+            let admin = "/admin/accounts/admin";
+            if let Some(k) = node.view_keeps().into_iter().find(|k| inside(admin, k)) {
+                panic!("{}'s view keeps {k}, which holds {admin}", node.name);
+            }
+        }
+    }
+    let test = load(include_str!("../../../user/testconf/services.conf")).unwrap();
+    for config in [&normal, &test, &login] {
+        let publishers: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.publish.iter().any(|(_, p)| inside(p, "/admin/accounts")))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert!(publishers.is_empty() || publishers == ["accountd"]);
     }
 }
 
@@ -1440,6 +1523,10 @@ fn display_marks_is_in_no_view() {
             "consoles.conf",
             include_str!("../../../user/testconf/consoles.conf"),
         ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
+        ),
     ] {
         let config = load(text).unwrap();
         for node in &config.nodes {
@@ -1505,6 +1592,10 @@ fn display_and_log_reach_only_these_nodes() {
     with_markcheck.push("markcheck");
     assert_eq!(holders(consoles, "/svc/display"), with_markcheck);
     assert_eq!(holders(consoles, "/svc/log"), ["termtest"]);
+    // The login boot (ruling K8): nothing yet.
+    let login = include_str!("../../../user/testconf/login.conf");
+    assert!(holders(login, "/svc/display").is_empty());
+    assert!(holders(login, "/svc/log").is_empty());
 }
 
 #[test]

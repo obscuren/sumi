@@ -393,6 +393,35 @@ pub enum Step<'a> {
     /// The next ordered step must be met within this many seconds of the steps before it
     /// (wall-clock time); met as soon as it is reached.
     Within(u64),
+    /// Like `Expect`, and the number after `text` in the line (`verify took 612 ms`) must be
+    /// at most `max`: a larger one, or none, fails the run (ruling K9).
+    ExpectAtMost {
+        tag: &'a str,
+        text: &'a str,
+        max: u64,
+    },
+    /// The next ordered step must *not* be met within this many seconds of the steps before
+    /// it (wall-clock time): a lower bound, as `Within` is an upper one; met as soon as it is
+    /// reached (ruling K9). Task 4's login boot is the first to use it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "first used by plan 7d Task 4"))]
+    NotWithin(u64),
+    /// From here on, a line matching `(tag, text)` fails the run, until a matching `Allow`;
+    /// met as soon as it is reached (ruling K9).
+    #[cfg_attr(not(test), expect(dead_code, reason = "first used by plan 7d Task 4"))]
+    Forbid { tag: &'a str, text: &'a str },
+    /// Ends the `Forbid` window with the same `(tag, text)`; met as soon as it is reached.
+    #[cfg_attr(not(test), expect(dead_code, reason = "first used by plan 7d Task 4"))]
+    Allow { tag: &'a str, text: &'a str },
+}
+
+/// The number right after `text` in `line` (spaces skipped), if both are there.
+fn number_after(line: &str, text: &str) -> Option<u64> {
+    let (_, rest) = line.split_once(text)?;
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
 }
 
 /// A QEMU human monitor (HMP) on a unix socket (`-monitor unix:<path>,server,nowait`).
@@ -565,6 +594,8 @@ struct Script<'a> {
     /// the script allows a panic (ruling F11: only the panic page's boots, which panic on
     /// purpose, once), else none. Any panic past it fails at once.
     panics_allowed: usize,
+    /// The open `Forbid` windows.
+    forbidden: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> Script<'a> {
@@ -575,14 +606,28 @@ impl<'a> Script<'a> {
             met: vec![false; steps.len()],
             fail_on,
             panics_allowed: usize::from(allow_panic),
+            forbidden: Vec::new(),
         };
         script.skip_met();
         script
     }
 
-    /// Moves `next` past the `Seen` steps (met or not: they do not hold the order up).
+    /// Moves `next` past the `Seen` steps (met or not: they do not hold the order up), and
+    /// meets the `Forbid` and `Allow` steps it reaches, opening and closing their windows.
     fn skip_met(&mut self) {
-        while let Some(Step::Seen { .. }) = self.steps.get(self.next) {
+        loop {
+            match self.steps.get(self.next) {
+                Some(Step::Seen { .. }) => {}
+                Some(&Step::Forbid { tag, text }) => {
+                    self.forbidden.push((tag, text));
+                    self.met[self.next] = true;
+                }
+                Some(&Step::Allow { tag, text }) => {
+                    self.forbidden.retain(|&f| f != (tag, text));
+                    self.met[self.next] = true;
+                }
+                _ => return,
+            }
             self.next += 1;
         }
     }
@@ -602,6 +647,16 @@ impl<'a> Script<'a> {
         {
             return Progress::Failed(format!("line matched ({tag:?}, {text:?}): {}", line.trim()));
         }
+        if let Some((tag, text)) = self
+            .forbidden
+            .iter()
+            .find(|(tag, text)| matches(line, tag, text))
+        {
+            return Progress::Failed(format!(
+                "line matched forbidden ({tag:?}, {text:?}): {}",
+                line.trim()
+            ));
+        }
         for (i, step) in self.steps.iter().enumerate() {
             if let Step::Seen { tag, text } = step
                 && matches(line, tag, text)
@@ -615,6 +670,30 @@ impl<'a> Script<'a> {
             self.met[self.next] = true;
             self.next += 1;
             self.skip_met();
+        } else if let Some(&Step::ExpectAtMost { tag, text, max }) = self.steps.get(self.next)
+            && matches(line, tag, text)
+        {
+            match number_after(line, text) {
+                Some(n) if n <= max => {
+                    self.met[self.next] = true;
+                    self.next += 1;
+                    self.skip_met();
+                }
+                Some(n) => {
+                    return Progress::Failed(format!(
+                        "step {}: {n} is over {max}: {}",
+                        self.next + 1,
+                        line.trim()
+                    ));
+                }
+                None => {
+                    return Progress::Failed(format!(
+                        "step {}: no number after {text:?}: {}",
+                        self.next + 1,
+                        line.trim()
+                    ));
+                }
+            }
         }
         self.progress()
     }
@@ -641,6 +720,18 @@ impl<'a> Script<'a> {
     /// index of the step it bounds.
     fn take_within(&mut self) -> Option<(u64, usize)> {
         let Some(&Step::Within(secs)) = self.steps.get(self.next) else {
+            return None;
+        };
+        self.met[self.next] = true;
+        self.next += 1;
+        self.skip_met();
+        Some((secs, self.next))
+    }
+
+    /// If the script has reached a `NotWithin` step: meets it and returns its seconds and the
+    /// index of the step it bounds.
+    fn take_not_within(&mut self) -> Option<(u64, usize)> {
+        let Some(&Step::NotWithin(secs)) = self.steps.get(self.next) else {
             return None;
         };
         self.met[self.next] = true;
@@ -686,8 +777,9 @@ impl<'a> Script<'a> {
 /// `Expect` and `Monitor` steps in order, the `Seen` steps in any. `Monitor` steps go to the
 /// QEMU monitor at `monitor` (a unix socket `cmd` opens; connected to at the first such step).
 /// Fails at once on a `PANIC` line (any past the first, if `allow_panic`) or a line matching
-/// any `fail_on` `(tag, text)`, if QEMU exits first, if a monitor command fails, if a step
-/// bounded by a `Within` step is late, or after `timeout`; the error names the steps it was
+/// any `fail_on` `(tag, text)` (or an open `Forbid` window's), if QEMU exits first, if a
+/// monitor command fails, if a step bounded by a `Within` step is late or one bounded by a
+/// `NotWithin` step early, if an `ExpectAtMost` number is too large, or after `timeout`; the error names the steps it was
 /// waiting for and quotes the last 40 lines. QEMU is killed when done.
 pub fn run_until(
     mut cmd: Command,
@@ -726,10 +818,24 @@ pub fn run_until(
     let mut connected: Option<Monitor> = None;
     // A `Within` step's bound: (when, its seconds, the step it bounds).
     let mut within: Option<(Instant, u64, usize)> = None;
+    // A `NotWithin` step's bound: (not before, its seconds, the step it bounds).
+    let mut not_within: Option<(Instant, u64, usize)> = None;
     let result = loop {
         if let Some((secs, step)) = script.take_within() {
             within = Some((Instant::now() + Duration::from_secs(secs), secs, step));
             continue;
+        }
+        if let Some((secs, step)) = script.take_not_within() {
+            not_within = Some((Instant::now() + Duration::from_secs(secs), secs, step));
+            continue;
+        }
+        if let Some((at, secs, step)) = not_within
+            && script.is_met(step)
+        {
+            if Instant::now() < at {
+                break Err(format!("step {} came within {secs}s, too soon", step + 1));
+            }
+            not_within = None;
         }
         if let Some((_, _, step)) = within
             && script.is_met(step)
@@ -1019,6 +1125,123 @@ mod tests {
             Progress::Done
         );
         assert!(s.is_met(2));
+    }
+
+    /// Ruling K9: an ordered step that also bounds the number after its text
+    /// (`accountd  verify took 612 ms`).
+    #[test]
+    fn expect_at_most_bounds_the_number() {
+        let steps: &[Step] = &[
+            Step::Expect {
+                tag: "a",
+                text: "up",
+            },
+            Step::ExpectAtMost {
+                tag: "accountd",
+                text: "verify took",
+                max: 1000,
+            },
+        ];
+        let mut s = Script::new(steps, &[], false);
+        // Not before the step before it.
+        assert_eq!(
+            s.feed("  0.100  accountd verify took 5000 ms"),
+            Progress::Waiting
+        );
+        assert_eq!(s.feed("  0.200  a  up"), Progress::Waiting);
+        assert_eq!(s.feed("  0.300  other verify took 5 ms"), Progress::Waiting);
+        assert_eq!(
+            s.feed("  0.400  accountd verify took 1000 ms"),
+            Progress::Done
+        );
+        let mut s = Script::new(&steps[1..], &[], false);
+        assert!(matches!(
+            s.feed("  0.400  accountd verify took 1001 ms"),
+            Progress::Failed(why) if why.contains("1001") && why.contains("1000")
+        ));
+        let mut s = Script::new(&steps[1..], &[], false);
+        assert!(matches!(
+            s.feed("  0.400  accountd verify took no time"),
+            Progress::Failed(_)
+        ));
+        assert_eq!(number_after("verify took  42 ms", "verify took"), Some(42));
+        assert_eq!(number_after("verify took x", "verify took"), None);
+        assert_eq!(number_after("nothing", "verify took"), None);
+    }
+
+    /// Ruling K9: `NotWithin` is a lower bound on the time to the next ordered step.
+    #[test]
+    fn not_within_steps_bound_the_next_step_from_below() {
+        let steps: &[Step] = &[
+            Step::Expect {
+                tag: "a",
+                text: "asked",
+            },
+            Step::NotWithin(2),
+            Step::Expect {
+                tag: "a",
+                text: "answered",
+            },
+        ];
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(s.take_not_within(), None, "not reached yet");
+        assert_eq!(s.feed("  1.000  a  asked"), Progress::Waiting);
+        assert_eq!(s.take_within(), None);
+        assert_eq!(s.take_not_within(), Some((2, 2)));
+        assert!(!s.is_met(2));
+        assert_eq!(s.feed("  3.000  a  answered"), Progress::Done);
+        assert!(s.is_met(2));
+    }
+
+    /// Ruling K9: a line matching a `Forbid` fails the run only between it and its `Allow`.
+    #[test]
+    fn forbid_fails_only_inside_its_window() {
+        let steps: &[Step] = &[
+            Step::Expect {
+                tag: "a",
+                text: "start",
+            },
+            Step::Forbid {
+                tag: "dispd",
+                text: "mark login",
+            },
+            Step::Expect {
+                tag: "a",
+                text: "stop",
+            },
+            Step::Allow {
+                tag: "dispd",
+                text: "mark login",
+            },
+            Step::Expect {
+                tag: "a",
+                text: "end",
+            },
+        ];
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(
+            s.feed("  0.100  dispd screen 2 mark login"),
+            Progress::Waiting,
+            "before the window"
+        );
+        assert_eq!(s.feed("  0.200  a  start"), Progress::Waiting);
+        assert!(matches!(
+            s.feed("  0.300  dispd screen 2 mark login"),
+            Progress::Failed(_)
+        ));
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(s.feed("  0.200  a  start"), Progress::Waiting);
+        assert_eq!(
+            s.feed("  0.300  dispd screen 2 mark none"),
+            Progress::Waiting
+        );
+        assert_eq!(s.feed("  0.400  a  stop"), Progress::Waiting);
+        assert_eq!(
+            s.feed("  0.500  dispd screen 2 mark login"),
+            Progress::Waiting,
+            "after the window"
+        );
+        assert_eq!(s.feed("  0.600  a  end"), Progress::Done);
     }
 
     #[test]

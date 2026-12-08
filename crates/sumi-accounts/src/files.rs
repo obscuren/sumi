@@ -1,0 +1,277 @@
+//! The accounts files (consoles spec §16.2): `etc/passwd` (`name:uid:gid:full name:home:shell`)
+//! and `etc/group` (`name:gid:member,member`), readable by anyone under `/boot`, and the hash
+//! file (`name:phc`), `accountd`'s private file. One record per line; blank lines and lines
+//! starting with `#` are skipped. A file that breaks a rule is refused whole, with the number
+//! of the first line that breaks it ([`Line`]).
+//!
+//! The parsers read text that only xtask writes, but nothing here leans on that: no input
+//! panics, every loop is bounded by the lines and fields it consumes, and the counts are
+//! capped ([`USERS_MAX`], [`GROUPS_MAX`], [`MEMBERS_MAX`]).
+
+use alloc::collections::BTreeSet;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+
+/// The longest user or group name: `[a-z_][a-z0-9_-]{0,31}`.
+pub const NAME_LEN_MAX: usize = 32;
+/// The longest full name.
+pub const FULL_NAME_MAX: usize = 255;
+/// The longest home or shell path.
+pub const PATH_LEN_MAX: usize = 1024;
+/// The longest PHC string a hash file holds.
+pub const PHC_LEN_MAX: usize = 256;
+/// The most users a passwd file holds.
+pub const USERS_MAX: usize = 4096;
+/// The most groups a group file holds.
+pub const GROUPS_MAX: usize = 4096;
+/// The most members a group lists.
+pub const MEMBERS_MAX: usize = 1024;
+
+/// A user, as `etc/passwd` has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct User {
+    pub name: String,
+    pub uid: u32,
+    /// Its primary group.
+    pub gid: u32,
+    pub full_name: String,
+    pub home: String,
+    pub shell: String,
+}
+
+/// A group, as `etc/group` has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub name: String,
+    pub gid: u32,
+    /// The users it lists (a user's primary group need not list it).
+    pub members: Vec<String>,
+}
+
+/// The first line of a file that breaks a rule (1-based), and the rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub line: u32,
+    pub why: &'static str,
+}
+
+impl fmt::Display for Line {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.line, self.why)
+    }
+}
+
+/// Whether `name` is a user or group name: `[a-z_][a-z0-9_-]{0,31}`.
+pub fn valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    match bytes.split_first() {
+        Some((&first, rest)) => {
+            bytes.len() <= NAME_LEN_MAX
+                && (first.is_ascii_lowercase() || first == b'_')
+                && rest.iter().all(|&b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                })
+        }
+        None => false,
+    }
+}
+
+/// A free-text field: at most `max` bytes, no control characters (and so no line break) and no
+/// `:` (the field separator).
+fn valid_text(text: &str, max: usize) -> bool {
+    text.len() <= max && !text.chars().any(|c| c.is_control() || c == ':')
+}
+
+/// A home or shell: an absolute path of at most [`PATH_LEN_MAX`] bytes.
+fn valid_path(path: &str) -> bool {
+    path.starts_with('/') && valid_text(path, PATH_LEN_MAX)
+}
+
+/// A decimal id: digits only, at most ten, within `u32`.
+fn id(field: &str) -> Option<u32> {
+    if field.is_empty() || field.len() > 10 || !field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    field.parse().ok()
+}
+
+/// The records of `text`: `(line number, line)` for each line that is not blank or a comment.
+/// Fails on the first line past `max` records.
+fn records(text: &str, max: usize) -> Result<Vec<(u32, &str)>, Line> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let number = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if out.len() == max {
+            return Err(Line {
+                line: number,
+                why: "too many records",
+            });
+        }
+        out.push((number, line));
+    }
+    Ok(out)
+}
+
+/// The `n` fields of `line`, split at `:`; the last takes the rest.
+fn fields<const N: usize>(line: &str) -> Option<[&str; N]> {
+    let mut split = line.splitn(N, ':');
+    let mut out = [""; N];
+    for slot in &mut out {
+        *slot = split.next()?;
+    }
+    Some(out)
+}
+
+/// `etc/passwd`'s users, in file order. Refused: a line without six fields, a bad name, id,
+/// full name, home or shell, a name or uid given twice.
+pub fn parse_passwd(text: &str) -> Result<Vec<User>, Line> {
+    let mut users: Vec<User> = Vec::new();
+    let (mut names, mut uids) = (BTreeSet::new(), BTreeSet::new());
+    for (line, record) in records(text, USERS_MAX)? {
+        let at = |why| Line { line, why };
+        let [name, uid, gid, full_name, home, shell] =
+            fields::<6>(record).ok_or(at("not six fields"))?;
+        if shell.contains(':') {
+            return Err(at("not six fields"));
+        }
+        if !valid_name(name) {
+            return Err(at("bad user name"));
+        }
+        let uid = id(uid).ok_or(at("bad uid"))?;
+        let gid = id(gid).ok_or(at("bad gid"))?;
+        if !valid_text(full_name, FULL_NAME_MAX) {
+            return Err(at("bad full name"));
+        }
+        if !valid_path(home) {
+            return Err(at("bad home"));
+        }
+        if !valid_path(shell) {
+            return Err(at("bad shell"));
+        }
+        if !names.insert(name) {
+            return Err(at("duplicate user name"));
+        }
+        if !uids.insert(uid) {
+            return Err(at("duplicate uid"));
+        }
+        users.push(User {
+            name: name.to_string(),
+            uid,
+            gid,
+            full_name: full_name.to_string(),
+            home: home.to_string(),
+            shell: shell.to_string(),
+        });
+    }
+    Ok(users)
+}
+
+/// `etc/group`'s groups, in file order. Refused: a line without three fields, a bad name, gid
+/// or member, a member listed twice, more than [`MEMBERS_MAX`] members, a name or gid given
+/// twice.
+pub fn parse_group(text: &str) -> Result<Vec<Group>, Line> {
+    let mut groups: Vec<Group> = Vec::new();
+    let (mut names, mut gids) = (BTreeSet::new(), BTreeSet::new());
+    for (line, record) in records(text, GROUPS_MAX)? {
+        let at = |why| Line { line, why };
+        let [name, gid, members] = fields::<3>(record).ok_or(at("not three fields"))?;
+        if !valid_name(name) {
+            return Err(at("bad group name"));
+        }
+        let gid = id(gid).ok_or(at("bad gid"))?;
+        let mut list: Vec<String> = Vec::new();
+        if !members.is_empty() {
+            for member in members.split(',') {
+                if list.len() == MEMBERS_MAX {
+                    return Err(at("too many members"));
+                }
+                if !valid_name(member) {
+                    return Err(at("bad member"));
+                }
+                if list.iter().any(|m| m == member) {
+                    return Err(at("duplicate member"));
+                }
+                list.push(member.to_string());
+            }
+        }
+        if !names.insert(name) {
+            return Err(at("duplicate group name"));
+        }
+        if !gids.insert(gid) {
+            return Err(at("duplicate gid"));
+        }
+        groups.push(Group {
+            name: name.to_string(),
+            gid,
+            members: list,
+        });
+    }
+    Ok(groups)
+}
+
+/// The hash file's `(name, PHC string)` pairs, in file order; an empty PHC string is an
+/// account that cannot log in (root's, spec §16.3). Refused: a line without two fields, a bad
+/// name, a PHC string that does not start with `$` or is too long, a name given twice.
+pub fn parse_hashes(text: &str) -> Result<Vec<(String, String)>, Line> {
+    let mut hashes: Vec<(String, String)> = Vec::new();
+    let mut names = BTreeSet::new();
+    for (line, record) in records(text, USERS_MAX)? {
+        let at = |why| Line { line, why };
+        let [name, phc] = fields::<2>(record).ok_or(at("not two fields"))?;
+        if !valid_name(name) {
+            return Err(at("bad user name"));
+        }
+        if !phc.is_empty() && (!phc.starts_with('$') || !valid_text(phc, PHC_LEN_MAX)) {
+            return Err(at("bad hash"));
+        }
+        if !names.insert(name) {
+            return Err(at("duplicate user name"));
+        }
+        hashes.push((name.to_string(), phc.to_string()));
+    }
+    Ok(hashes)
+}
+
+/// `users` as `etc/passwd` holds them.
+pub fn write_passwd(users: &[User]) -> String {
+    let mut out = String::new();
+    for u in users {
+        out.push_str(&alloc::format!(
+            "{}:{}:{}:{}:{}:{}\n",
+            u.name,
+            u.uid,
+            u.gid,
+            u.full_name,
+            u.home,
+            u.shell
+        ));
+    }
+    out
+}
+
+/// `groups` as `etc/group` holds them.
+pub fn write_group(groups: &[Group]) -> String {
+    let mut out = String::new();
+    for g in groups {
+        out.push_str(&alloc::format!(
+            "{}:{}:{}\n",
+            g.name,
+            g.gid,
+            g.members.join(",")
+        ));
+    }
+    out
+}
+
+/// `(name, PHC string)` pairs as the hash file holds them.
+pub fn write_hashes(hashes: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (name, phc) in hashes {
+        out.push_str(&alloc::format!("{name}:{phc}\n"));
+    }
+    out
+}

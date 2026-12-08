@@ -150,6 +150,10 @@ pub enum Grant {
     /// The framebuffer, through which the display manager claims the screen (`init`'s direct
     /// children only).
     Framebuffer,
+    /// Its private files (plan 7d Task 2): a read-only memory object per file of
+    /// `private/<node>/` in the ramdisk, which `init` never serves under `/boot`, named
+    /// `private:<file>` in its bootstrap (`init`'s direct children only).
+    Private,
 }
 
 impl Grant {
@@ -161,6 +165,7 @@ impl Grant {
             Grant::IdentityAuthority => "identity_authority",
             Grant::LogSource => "log_source",
             Grant::Framebuffer => "framebuffer",
+            Grant::Private => "private",
         }
     }
 }
@@ -468,6 +473,7 @@ fn grants(value: &str) -> Result<Vec<Grant>, String> {
             Grant::IdentityAuthority,
             Grant::LogSource,
             Grant::Framebuffer,
+            Grant::Private,
         ]
         .into_iter()
         .find(|g| g.word() == word)

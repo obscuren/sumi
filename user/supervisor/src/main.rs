@@ -101,6 +101,7 @@ fn main() -> i64 {
         log_source: None,
         framebuffer: None,
         elf: None,
+        private: None,
     };
     let Ok(mut children) = Children::new(nodes, true, CHILDREN_KEY) else {
         let _ = debug_write(log, "no timer");
