@@ -3,6 +3,7 @@
 
 pub mod copy;
 pub mod keys;
+pub mod outbox;
 pub mod settings;
 pub mod state;
 pub mod status;

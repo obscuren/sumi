@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dispd::copy::{self, Image};
+use dispd::outbox::{Delivered, Outbox, Unsent};
 use dispd::settings;
 use dispd::state::{Action, Event, State};
 use dispd::status;
@@ -41,6 +42,8 @@ const OPEN_NS: u64 = 10 * SECOND;
 const REOPEN_NS: u64 = SECOND;
 /// The wait before a lost device is tried again.
 const RETRY_NS: u64 = SECOND;
+/// The wait before events a screen is owed are written again (its channel was full).
+const RESEND_NS: u64 = 20 * MS;
 /// The most packets taken after the first before the state's actions are carried out.
 const DRAIN: usize = 64;
 /// The most input messages read from a device per packet.
@@ -52,6 +55,7 @@ const KEY_KBD: u64 = 1;
 const KEY_MOUSE: u64 = 2;
 const KEY_MINUTE: u64 = 3;
 const KEY_RETRY: u64 = 4;
+const KEY_RESEND: u64 = 5;
 /// The node the marks connection is opened through (`marks:/admin/display/marks`).
 const MARKS_NODE: &str = "marks";
 
@@ -153,6 +157,11 @@ struct Display {
     minute: Handle,
     retry: Handle,
     retry_watched: bool,
+    /// The events screens are owed (their channels were full), and the timer that writes
+    /// them again while any are.
+    outbox: Outbox,
+    resend: Handle,
+    resend_armed: bool,
     buf: Vec<u8>,
 }
 
@@ -413,22 +422,15 @@ impl Display {
         let (w, h) = (self.width, self.height);
         let stride = self.info.stride as usize;
         let mut buf = vec![0u8; 2048];
+        self.outbox
+            .retry(&mut |c, e| write_event(server, &mut buf, c, e));
         for action in self.state.take() {
             match action {
                 Action::Send { conn, event } => {
-                    let len = match &event {
-                        Event::Input(events) => Input {
-                            events: events.clone(),
-                        }
-                        .encode(&mut buf),
-                        Event::Shown => Shown.encode(&mut buf),
-                        Event::Front => Front.encode(&mut buf),
-                        Event::Back => Back.encode(&mut buf),
-                    };
-                    // A screen whose queue is full misses this event; one that is gone ends
-                    // when its `PEER_CLOSED` is read.
-                    if let Ok(len) = len {
-                        let _ = server.send_event(conn, &buf[..len]);
+                    let mut send = |c, e: &Event| write_event(server, &mut buf, c, e);
+                    if self.outbox.deliver(conn, event, &mut send) == Delivered::FirstDrop {
+                        let n = self.state.screen_of(conn).unwrap_or(0);
+                        self.say(format_args!("screen {n}: its queue is full; input dropped"));
                     }
                 }
                 Action::Copy { screen, rects } => {
@@ -450,6 +452,38 @@ impl Display {
                 Action::Crash => crash(self.log),
             }
         }
+        if self.outbox.owes() && !self.resend_armed {
+            let armed = timer_set(self.resend, deadline_after(RESEND_NS))
+                .and_then(|()| wait_async(self.resend, SIG_SIGNALED, self.port, KEY_RESEND));
+            match armed {
+                Ok(()) => self.resend_armed = true,
+                Err(e) => self.say(format_args!("resend timer: {e:?}")),
+            }
+        }
+    }
+}
+
+/// Writes `event` on the screen connection `conn`: [`Unsent::Full`] if its channel cannot
+/// take it now, [`Unsent::Gone`] if the connection is gone (it ends when its `PEER_CLOSED`
+/// is read).
+fn write_event(server: &Server, buf: &mut [u8], conn: u64, event: &Event) -> Result<(), Unsent> {
+    let len = match event {
+        Event::Input(events) => Input {
+            events: events.clone(),
+        }
+        .encode(buf),
+        Event::Shown => Shown.encode(buf),
+        Event::Front => Front.encode(buf),
+        Event::Back => Back.encode(buf),
+    };
+    // An event that does not encode (none do: at most `MAX_INPUTS` inputs) is no one's.
+    let Ok(len) = len else {
+        return Err(Unsent::Gone);
+    };
+    match server.send_event(conn, &buf[..len]) {
+        Ok(()) => Ok(()),
+        Err(Error::ShouldWait | Error::NoMemory) => Err(Unsent::Full),
+        Err(_) => Err(Unsent::Gone),
     }
 }
 
@@ -500,11 +534,12 @@ impl Handler for Display {
 
     fn closed(&mut self, conn: u64) {
         self.access.remove(&conn);
+        self.outbox.forget(conn);
         self.detach(conn);
     }
 }
 
-/// One packet: the server's, the minute tick, the retry timer or a device's.
+/// One packet: the server's, the minute tick, the retry or resend timer, or a device's.
 fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
     if server.owns(packet.key) {
         server.dispatch(packet, d);
@@ -516,6 +551,8 @@ fn handle(d: &mut Display, server: &mut Server, packet: &Packet) {
             d.arm_minute();
         }
         KEY_RETRY => d.retry(),
+        // What is owed is written when the state's actions are carried out, after this.
+        KEY_RESEND => d.resend_armed = false,
         key => {
             if let Some(i) = d.devices.iter().position(|dev| dev.key == key) {
                 d.input(i);
@@ -673,7 +710,12 @@ fn run() -> u8 {
         green_shift: info.green_shift,
         blue_shift: info.blue_shift,
     };
-    let (Ok(port), Ok(minute), Ok(retry)) = (port_create(), timer_create(), timer_create()) else {
+    let (Ok(port), Ok(minute), Ok(retry), Ok(resend)) = (
+        port_create(),
+        timer_create(),
+        timer_create(),
+        timer_create(),
+    ) else {
         let _ = debug_write(log, "no port or timer");
         return 2;
     };
@@ -719,6 +761,9 @@ fn run() -> u8 {
         minute,
         retry,
         retry_watched: false,
+        outbox: Outbox::default(),
+        resend,
+        resend_armed: false,
         buf: vec![0u8; sumi_proto::HEADER_LEN + 1 + 16 * input::MAX_EVENTS],
     };
     d.clear();
