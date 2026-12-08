@@ -1,0 +1,18 @@
+[package]
+name = "rtc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The CMOS real-time clock driver (consoles spec §11.1).
+
+[[bin]]
+name = "rtc"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rtc = { path = "../../crates/sumi-rtc" }
+sumi-rt = { path = "../sumi-rt" }

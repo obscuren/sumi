@@ -1,0 +1,20 @@
+[package]
+name = "borrowtest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The consoles boot's borrower (plan 7c Task 7): borrows its console's whole screen, then
+# presents frames, crashes mid-frame, or never presents at all.
+
+[[bin]]
+name = "borrowtest"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

@@ -1,0 +1,19 @@
+[package]
+name = "screentest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The consoles boot's mark check (plan 7c Task 4; Task 5 left it only this): a screen
+# connection cannot set a mark, and a screen program's view has no marks connection.
+
+[[bin]]
+name = "screentest"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

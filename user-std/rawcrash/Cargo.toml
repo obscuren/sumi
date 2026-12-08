@@ -1,0 +1,20 @@
+[package]
+name = "rawcrash"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The consoles boot's raw-mode program (plan 7c Task 5): sets raw mode and the alternate
+# screen, reads one byte, then crashes, so that the boot sees its console restore the terminal.
+
+[[bin]]
+name = "rawcrash"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

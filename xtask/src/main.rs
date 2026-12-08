@@ -108,11 +108,11 @@ fn run() -> Result<ExitCode, String> {
     let _lock = lock_esp(&root)?;
     match cmd.as_str() {
         "build" => {
-            image::build(&root, &cmdline, false, false)?;
+            image::build(&root, &cmdline, false, image::Ramdisk::Normal)?;
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
-            image::build(&root, &cmdline, false, false)?;
+            image::build(&root, &cmdline, false, image::Ramdisk::Normal)?;
             let files = Files::shared();
             write_disk(&root.join(&files.disk), false)?;
             let success = qemu::run(&root, &files, headless, timeout)?;
@@ -146,7 +146,7 @@ fn screenshot(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String
     }
     let root = workspace_root();
     let _lock = lock_esp(&root)?;
-    image::build(&root, "", false, false)?;
+    image::build(&root, "", false, image::Ramdisk::Normal)?;
     write_disk(&root.join(qemu::DISK_IMAGE), false)?;
     qemu::screenshot(&root, &out, after)?;
     println!("xtask: wrote {}", out.display());
@@ -408,6 +408,12 @@ const I8042_BOUND: qemu::Step = qemu::Step::Seen {
     text: "i8042 → /dev/kbd0 /dev/mouse0",
 };
 
+/// The line the device manager logs once the clock driver runs and `/dev/rtc0` is bound.
+const RTC_BOUND: qemu::Step = qemu::Step::Seen {
+    tag: "devd",
+    text: "rtc → /dev/rtc0",
+};
+
 /// The lines the device manager and the disk driver log once the virtio disk is up and bound.
 const BLK_BOUND: qemu::Step = qemu::Step::Seen {
     tag: "devd",
@@ -419,11 +425,12 @@ const BLK_UP: qemu::Step = qemu::Step::Seen {
 };
 
 /// The normal boot check's script (non-test kernel and ramdisk): the framebuffer in the mode
-/// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost boot asks for another), the random
-/// source seeded from the CPU's instructions, the ramdisk, the namespace service (`nsd`) that
-/// `init` starts, the `cores` demo that the `apps` supervisor starts from `etc/services.conf`,
-/// and (in any order) the device manager's PS/2 and virtio disk drivers and the `devdemo` lines
-/// that show the disk read through `/dev/blk0` and a call to `/svc/echo`.
+/// the firmware picks ([`FIRMWARE_FB`]: only the copy-cost and consoles boots ask for another),
+/// the random source seeded from the CPU's instructions, the ramdisk, the namespace service
+/// (`nsd`) that `init` starts, the `cores` demo that the `apps` supervisor starts from
+/// `etc/services.conf`, and (in any order) the device manager's PS/2 and virtio disk drivers,
+/// `dispd` claiming the screen and opening the keyboard, and the `devdemo` lines that show the
+/// disk read through `/dev/blk0` and a call to `/svc/echo`.
 const NORMAL_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "fb",
@@ -443,8 +450,29 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         text: "namespace up",
     },
     I8042_BOUND,
+    RTC_BOUND,
     BLK_BOUND,
     BLK_UP,
+    // The display manager claims the screen in the firmware's mode (ruling H1) and is the
+    // keyboard's reader (invariant D7).
+    qemu::Step::Seen {
+        tag: "dispd",
+        text: FIRMWARE_CLAIM,
+    },
+    qemu::Step::Seen {
+        tag: "dispd",
+        text: "keyboard open",
+    },
+    // The consoles attach (plan 7c Task 5), and wait for a login service.
+    qemu::Step::Seen {
+        tag: "console1",
+        text: "attached 1",
+    },
+    // The log screen (plan 7c Task 6): screen 12, the one reader of the system log.
+    qemu::Step::Seen {
+        tag: "logscreen",
+        text: "attached 12",
+    },
     qemu::Step::Seen {
         tag: "devdemo",
         text: "blk0: 8192 sectors",
@@ -460,8 +488,12 @@ const NORMAL_BOOT: &[qemu::Step] = &[
 ];
 
 /// The display mode OVMF sets when Limine is not asked for one, as the kernel's `fb` line
-/// gives it: every boot but the copy-cost boot runs in it (pre-flight ruling F17 as amended).
+/// gives it: every boot but the copy-cost and consoles boots runs in it (pre-flight ruling F17
+/// as amended; plan 7c ruling H1).
 const FIRMWARE_FB: &str = "1280x800";
+
+/// `dispd`'s line for claiming the screen in [`FIRMWARE_FB`] (a host test checks they agree).
+const FIRMWARE_CLAIM: &str = "claimed the screen 1280x800";
 
 /// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `init`
 /// never ends (carry 3), `nsd` ending or not starting stops the system (spec §11.7), a config
@@ -571,6 +603,7 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         text: "hogs crashed (exited with 3)",
     },
     I8042_BOUND,
+    RTC_BOUND,
     BLK_BOUND,
     BLK_UP,
     // Plan 7b: a `std` program started by a supervisor, with and without `args`, and (by
@@ -709,13 +742,398 @@ fn services_boot_check(place: &Place, image: &image::Image) -> Result<(), String
     )
 }
 
-/// The normal boot check ([`normal_boot_check`]) and the services boot
-/// ([`services_boot_check`]) as test boots.
+/// The consoles boot's script (plan 7c Tasks 4 and 5): `dispd` claims the screen at 1920×1200
+/// and opens the keyboard; the five consoles attach, `markcheck` finds that a screen connection
+/// cannot set a mark and that the marks connection is not in its view, and `termtest` marks
+/// console 2's screen with the ticket console 2 handed over, and not with a wrong one
+/// (invariant D8). Once console 2 is attached, Ctrl+Alt+F2 shows it, and the framebuffer then
+/// holds its buffer (ruling H6).
+/// On console 2 `rawcrash` is in front in raw mode: Ctrl+C reaches it as a byte, not as an
+/// event (D9), it crashes, and console 2 restores the terminal (D10). Then `termtest`'s own
+/// job reads the line typed (cooked mode), and Ctrl+C is an event on the session. Switching to
+/// console 1 and back shows each console's buffer.
+/// Ctrl+Alt+F11 (`test_crash_key`) makes `dispd` fault with its framebuffer mapping live
+/// (ruling H7): the kernel takes the screen back, `init` restarts `dispd`, which claims the
+/// screen again, and console 1, attached again, is shown (spec §21; invariant B12).
+/// Then console 3 borrows the whole screen (plan 7c Task 7): after Ctrl+C there, `termtest`
+/// runs `borrowtest present`, whose 320×200 picture is ×6 on the 1920×1200 screen; switching
+/// away loses it and back regains it; Ctrl+Alt+Backspace takes it back (the session gets an
+/// interrupt) and console 3's own buffer is shown. `borrowtest crash` crashes mid-frame: its
+/// channels close and the console is shown again (spec §21; invariant D11). `borrowtest stuck`
+/// never presents: the user can still switch away and back and take the screen back (Review
+/// Focus 4).
+const CONSOLES_BOOT: &[qemu::Step] = &[
+    qemu::Step::Expect {
+        tag: "fb",
+        text: MEASURE_FB_LINE,
+    },
+    qemu::Step::Expect {
+        tag: "nsd",
+        text: "namespace up",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "claimed the screen 1920x1200",
+    },
+    // Keys typed before `dispd` reads the keyboard would be lost.
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "keyboard open",
+    },
+    // Console 2 is attached and has handed over its session long before the first switch to it
+    // (both are `Seen` steps: the F12 steps below wait for the log screen's warning, two
+    // seconds after boot, and these lines come sooner), so the switch itself (`Front`, then
+    // its whole-screen damage) is what is checked: a screen attached while in front is
+    // checked too, and would hide a switch that does not work.
+    qemu::Step::Seen {
+        tag: "console2",
+        text: "attached 2",
+    },
+    qemu::Step::Seen {
+        tag: "logscreen",
+        text: "attached 12",
+    },
+    qemu::Step::Seen {
+        tag: "console1",
+        text: "attached 1",
+    },
+    qemu::Step::Seen {
+        tag: "console3",
+        text: "attached 3",
+    },
+    qemu::Step::Seen {
+        tag: "console4",
+        text: "attached 4",
+    },
+    qemu::Step::Seen {
+        tag: "console5",
+        text: "attached 5",
+    },
+    qemu::Step::Seen {
+        tag: "markcheck",
+        text: "mark refused",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "marked screen 2",
+    },
+    qemu::Step::Seen {
+        tag: "dispd",
+        text: "screen 2 mark login",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "wrong ticket refused",
+    },
+    // `rawcrash` runs only once console 2 has handed over its session, after it attached.
+    qemu::Step::Seen {
+        tag: "rawcrash",
+        text: "ready",
+    },
+    // `/svc/log`, read by `termtest` (it logs these once the log screen has read the boot).
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "log has devd",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "panic report readable",
+    },
+    // The log screen (plan 7c Task 6). `warner` logs a warning two seconds in: the screen counts
+    // it (`unseen N`), switching to F12 shows it and the count returns to 0 (`log seen`: ruling
+    // H9; `Expect` texts are substrings, and every warning of the boot counts, so only the
+    // change after the warner's record is waited for).
+    qemu::Step::Expect {
+        tag: "warner",
+        text: "something to see",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "unseen ",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f12"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 12 matches its buffer",
+    },
+    // `Seen`: the count goes to 0 when `Front` arrives, before the screen has drawn and
+    // `dispd` has checked its copy, so the line comes first or after, never lost.
+    qemu::Step::Seen {
+        tag: "dispd",
+        text: "log seen",
+    },
+    // Review Focus 5, `log_flood`: `warnerflood` logs 5000 lines in a tight loop, far more
+    // than the kernel's ring holds. Once it starts, F1 and F12 again: the screen must have
+    // kept up (its buffer is drawn and shown) within 10 seconds.
+    qemu::Step::Expect {
+        tag: "warnerflood",
+        text: "flood 1",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 1 matches its buffer",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f12"),
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 12 matches its buffer",
+    },
+    // The flood outlasts the switches (about 4 s in bursts): a screen that reads a record per
+    // wake, draws per record or starves its input does not get here in time.
+    qemu::Step::Expect {
+        tag: "warnerflood",
+        text: "flood done",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    // Raw mode: Ctrl+C is a byte for `rawcrash` (an event now fails `termtest`).
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "rawcrash",
+        text: "read 0x03",
+    },
+    qemu::Step::Expect {
+        tag: "termtest",
+        text: "job 1 ended",
+    },
+    qemu::Step::Seen {
+        tag: "console2",
+        text: "terminal restored (job 1 ended)",
+    },
+    // The cooked job is in front before the keys: a line begun with no job in front would be
+    // dropped when one comes (spec §12.5).
+    qemu::Step::Expect {
+        tag: "termtest",
+        text: "job 2 reads a line",
+    },
+    qemu::Step::Monitor("sendkey h"),
+    qemu::Step::Monitor("sendkey i"),
+    qemu::Step::Monitor("sendkey ret"),
+    qemu::Step::Expect {
+        tag: "termtest",
+        text: "line \"hi\"",
+    },
+    // Twice the most history a console keeps, as wide as the screen: console 2 takes it all
+    // (its cursor report follows the flood) and stays within its memory (no crash; the
+    // switches below find it attached and drawing).
+    qemu::Step::Expect {
+        tag: "termtest",
+        text: "flood of 20000 lines shown",
+    },
+    // Cooked mode with keys as events: Ctrl+C is an event on the session.
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "termtest",
+        text: "event interrupt on 2",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 1 matches its buffer",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f11"),
+    qemu::Step::Expect {
+        tag: "fb",
+        text: "display manager ended",
+    },
+    qemu::Step::Expect {
+        tag: "init",
+        text: "dispd crashed",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "claimed the screen",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 1 matches its buffer",
+    },
+    // Borrowing the whole screen (plan 7c Task 7). Console 3, attached again, is shown (by the
+    // switch, or by its attach while in front); then Ctrl+C there is `termtest`'s go.
+    qemu::Step::Monitor("sendkey ctrl-alt-f3"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "termtest",
+        text: "borrowing on 3",
+    },
+    // `present`: 320×200 is ×6 at 1920×1200, edge to edge, the row hidden.
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 3: 320x200 x 6,6",
+    },
+    qemu::Step::Expect {
+        tag: "borrowtest",
+        text: "presenting",
+    },
+    // Away and back: `LOST`, then `REGAINED` (`Seen`: the borrower logs them when it reads
+    // them, before or after `dispd`'s lines).
+    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 1 matches its buffer",
+    },
+    qemu::Step::Seen {
+        tag: "borrowtest",
+        text: "lost",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f3"),
+    qemu::Step::Seen {
+        tag: "borrowtest",
+        text: "regained",
+    },
+    // Taken back: `dispd` shows console 3's own buffer, untouched by the borrow; the session
+    // gets an interrupt, on which `termtest` kills the job (usually before the borrower has
+    // read its channel's close, so its own `borrow ended` is not waited for).
+    qemu::Step::Monitor("sendkey ctrl-alt-backspace"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 3 ended (taken back)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "event interrupt on 3",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "job 1 on 3 ended",
+    },
+    // `crash`: killed mid-frame, its channels close, and the console comes back (D11).
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 3: 320x200 x 6,6",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 3 ended (channels closed)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Seen {
+        tag: "borrowtest",
+        text: "crashing mid-frame",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "job 2 on 3 ended",
+    },
+    // `stuck` (Review Focus 4): it never presents and reads nothing, yet the switch keys work
+    // and Ctrl+Alt+Backspace takes the screen back; the interrupt then kills its job.
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 3: 320x200 x 6,6",
+    },
+    qemu::Step::Expect {
+        tag: "borrowtest",
+        text: "stuck",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 1 matches its buffer",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f3"),
+    qemu::Step::Monitor("sendkey ctrl-alt-backspace"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 3 ended (taken back)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "job 3 on 3 ended",
+    },
+];
+
+/// Lines that fail the consoles boot at once (besides [`SERVICES_FAIL_ON`]): a copy that does
+/// not show its screen, a check `markcheck`, `termtest`, `rawcrash` or `borrowtest` failed (an
+/// event while raw mode is in force among them), a borrowed buffer `dispd` could not read,
+/// `dispd` ending other than by the crash key (a panic, or an exit), `termtest` crashing, and
+/// anything not started, given up on or crashed below `consoles`.
+const CONSOLES_BOOT_FAIL_ON: &[(&str, &str)] = &[
+    ("dispd", "does not match"),
+    ("dispd", "panicked"),
+    ("init", "dispd crashed (exited"),
+    ("init", "devd crashed"),
+    ("init", "consoles crashed"),
+    ("init", "termtest crashed"),
+    ("markcheck", "FAILED"),
+    ("termtest", "FAILED"),
+    ("rawcrash", "FAILED"),
+    ("borrowtest", "FAILED"),
+    ("dispd", "cannot read its buffer"),
+    ("init", "logscreen crashed"),
+    ("consoles", " crashed ("),
+    ("", "cannot start "),
+    ("", "gave up on "),
+];
+
+/// Seconds the consoles boot may take.
+const CONSOLES_BOOT_TIMEOUT: u64 = 240;
+
+/// The display mode each services boot asks Limine for (the resolution hook, ruling H1): the
+/// consoles boot runs at the size the consoles are designed for, [`MEASURE_RESOLUTION`]; the
+/// others keep the firmware's ([`FIRMWARE_FB`]).
+fn services_resolution(ramdisk: image::Ramdisk) -> Option<image::Resolution> {
+    (ramdisk == image::Ramdisk::Consoles).then_some(MEASURE_RESOLUTION)
+}
+
+/// Boots the normal kernel with the consoles ramdisk (`image`: `user/testconf/consoles.conf`,
+/// `user/testconf/console.conf` and the test programs) at 1920×1200 in `place`, with a QEMU
+/// monitor, and checks [`CONSOLES_BOOT`].
+fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    let resolution = services_resolution(image::Ramdisk::Consoles);
+    image::assemble(place.root, image, "", resolution, &place.files)?;
+    let dir = place
+        .files
+        .esp
+        .parent()
+        .expect("a boot's ESP is in its directory");
+    let monitor = place.root.join(dir).join(MONITOR_SOCKET);
+    let mut cmd = qemu::headless_command(place.root, &place.files, qemu::CORES);
+    cmd.arg("-monitor")
+        .arg(format!("unix:{},server,nowait", monitor.display()));
+    qemu::run_until(
+        cmd,
+        CONSOLES_BOOT,
+        &fail_on(CONSOLES_BOOT_FAIL_ON),
+        false,
+        Duration::from_secs(CONSOLES_BOOT_TIMEOUT),
+        Some(&monitor),
+        &place.console,
+    )
+}
+
+/// The normal boot check ([`normal_boot_check`]), the services boot ([`services_boot_check`])
+/// and the consoles boot ([`consoles_boot_check`]) as test boots.
 fn service_boots<'a>(
     root: &'a Path,
     live: bool,
     normal: &'a image::Image,
     services: &'a image::Image,
+    consoles: &'a image::Image,
 ) -> Vec<BootTask<'a>> {
     vec![
         boot(root, live, "normal".into(), move |_, place, o| {
@@ -732,17 +1150,28 @@ fn service_boots<'a>(
             }
             Ok(())
         }),
+        boot(root, live, "consoles".into(), move |_, place, o| {
+            match consoles_boot_check(place, consoles) {
+                Ok(()) => o.pass("xtask: consoles boot passed".into()),
+                Err(e) => o.fail(format!("xtask: consoles boot failed: {e}")),
+            }
+            Ok(())
+        }),
     ]
 }
 
-/// `cargo xtask test --boots`: only the normal boot check and the services boot (at most
+/// `cargo xtask test --boots`: only the normal, services and consoles boots (at most
 /// `jobs` at once), for running them again and again (no host tests, no ktests).
 fn boots(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     let started = Instant::now();
-    let normal = image::compile(root, false, false)?;
-    let services = image::compile(root, false, true)?;
+    let normal = image::compile(root, false, image::Ramdisk::Normal)?;
+    let services = image::compile(root, false, image::Ramdisk::Services)?;
+    let consoles = image::compile(root, false, image::Ramdisk::Consoles)?;
     let boots_started = Instant::now();
-    let ok = run_boots(jobs, service_boots(root, jobs == 1, &normal, &services));
+    let ok = run_boots(
+        jobs,
+        service_boots(root, jobs == 1, &normal, &services, &consoles),
+    );
     print_took(started, boots_started, jobs);
     Ok(if ok {
         ExitCode::SUCCESS
@@ -1023,13 +1452,14 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     }
 
     // Every build first, one after another; the boots only put the images on their ESPs.
-    let normal = image::compile(root, false, false)?;
-    let services = image::compile(root, false, true)?;
-    let kt = image::compile(root, true, false)?;
+    let normal = image::compile(root, false, image::Ramdisk::Normal)?;
+    let services = image::compile(root, false, image::Ramdisk::Services)?;
+    let consoles = image::compile(root, false, image::Ramdisk::Consoles)?;
+    let kt = image::compile(root, true, image::Ramdisk::Normal)?;
     let kt = &kt;
     let live = jobs == 1;
 
-    let mut tasks = service_boots(root, live, &normal, &services);
+    let mut tasks = service_boots(root, live, &normal, &services, &consoles);
     tasks.push(boot(root, live, "ktests".into(), move |spawner, place, o| {
         // The kernel lists the `should_panic` tests before it runs any: each one's boot is
         // added as soon as its line comes, to run beside this one.
@@ -1185,6 +1615,8 @@ fn user_std_host_tests(root: &Path, cargo: &str) -> Result<bool, String> {
     let status = std::process::Command::new(cargo)
         .current_dir(root)
         .args(["test", "--manifest-path", "user-std/Cargo.toml"])
+        // In the ignored `target/`, not a `user-std/target` of its own.
+        .args(["--target-dir", "target/user-std-host"])
         .status()
         .map_err(|e| format!("failed to run cargo test for user-std: {e}"))?;
     Ok(status.success())
@@ -1309,7 +1741,7 @@ fn ktest(mut args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
     }
     let root = workspace_root();
     let _lock = lock_esp(&root)?;
-    let image = image::compile(&root, true, false)?;
+    let image = image::compile(&root, true, image::Ramdisk::Normal)?;
     // The harness checks the count (a bad one fails the boot with its message), so it gets
     // whatever was asked, but 1, which is the plain `ktest=<name>` boot.
     let mut cmdline = format!("ktest={name}");
@@ -1506,6 +1938,42 @@ mod tests {
         assert!(
             check_ap_panic_boot(&stuck, fail, false).is_err(),
             "not stopped"
+        );
+    }
+
+    #[test]
+    fn only_the_consoles_boot_changes_mode() {
+        assert_eq!(
+            services_resolution(image::Ramdisk::Consoles),
+            Some((1920, 1200))
+        );
+        assert_eq!(services_resolution(image::Ramdisk::Normal), None);
+        assert_eq!(services_resolution(image::Ramdisk::Services), None);
+        // The normal boot's claim is in the firmware's mode, and the consoles boot's in its own.
+        assert_eq!(FIRMWARE_CLAIM, format!("claimed the screen {FIRMWARE_FB}"));
+        let (w, h) = MEASURE_RESOLUTION;
+        assert!(MEASURE_FB_LINE.starts_with(&format!("{w}x{h},")));
+        let claims = |script: &[qemu::Step]| {
+            script
+                .iter()
+                .filter_map(|s| match s {
+                    qemu::Step::Expect { tag: "dispd", text }
+                    | qemu::Step::Seen { tag: "dispd", text }
+                        if text.starts_with("claimed the screen") =>
+                    {
+                        Some(text.to_string())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(claims(NORMAL_BOOT), [FIRMWARE_CLAIM]);
+        assert_eq!(
+            claims(CONSOLES_BOOT),
+            [
+                format!("claimed the screen {w}x{h}"),
+                "claimed the screen".into()
+            ]
         );
     }
 

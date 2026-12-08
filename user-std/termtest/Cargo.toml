@@ -1,0 +1,21 @@
+[package]
+name = "termtest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The consoles boot's stand-in for `logind` and the shell (plan 7c Task 5): serves
+# `/admin/login`, marks console 2's screen, runs `rawcrash` as a job in front and then a job
+# that reads one line in cooked mode, and logs what console 2's session sends it.
+
+[[bin]]
+name = "termtest"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

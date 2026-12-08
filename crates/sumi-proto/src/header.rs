@@ -116,6 +116,10 @@ impl<'b> Writer<'b> {
         self.bytes(&v.to_le_bytes())
     }
 
+    pub(crate) fn i64(&mut self, v: i64) -> Result<(), Status> {
+        self.bytes(&v.to_le_bytes())
+    }
+
     pub(crate) fn u64(&mut self, v: u64) -> Result<(), Status> {
         self.bytes(&v.to_le_bytes())
     }
@@ -199,6 +203,10 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn i32(&mut self) -> Result<i32, Status> {
         self.array().map(i32::from_le_bytes)
+    }
+
+    pub(crate) fn i64(&mut self) -> Result<i64, Status> {
+        self.array().map(i64::from_le_bytes)
     }
 
     pub(crate) fn u64(&mut self) -> Result<u64, Status> {

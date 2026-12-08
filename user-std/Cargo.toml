@@ -4,11 +4,24 @@
 # enter the kernel workspace's lock.
 #
 # Host-testable crates go in `default-members` (`cargo xtask test` runs `cargo test` here
-# when it names any). There are none yet, and an empty list is an error, so the key is left
-# out (plan 7b ruling G4).
+# when it names any); xtask also builds them for the target (plan 7c ruling H18), so a break
+# that shows only on `x86_64-unknown-sumi` shows in the task that made it.
 [workspace]
 resolver = "3"
-members = ["hello-std", "std-child", "std-rules"]
+members = [
+    "borrowtest",
+    "consoled",
+    "dispd",
+    "hello-std",
+    "rawcrash",
+    "screentest",
+    "std-child",
+    "std-rules",
+    "sumi-glyphs",
+    "sumi-term",
+    "termtest",
+]
+default-members = ["consoled", "dispd", "sumi-glyphs", "sumi-term"]
 
 [workspace.package]
 version = "0.1.0"

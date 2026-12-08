@@ -28,25 +28,49 @@ fn run(cmd: &mut Command) -> Result<(), String> {
 /// The ramdisk's path in the ESP (and so `boot():/boot/sumi.initrd` for Limine).
 const INITRD: &str = "boot/sumi.initrd";
 
+/// Which ramdisk a build packs (plan 7c ruling H21): its programs (`user::In`) and its
+/// configuration files ([`config_files`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ramdisk {
+    /// The shipped one: `user/conf`.
+    Normal,
+    /// The services boot's: its test services and `user/testconf/services.conf`.
+    Services,
+    /// The consoles boot's: its test programs, `user/testconf/consoles.conf` and
+    /// `user/testconf/console.conf`.
+    Consoles,
+}
+
 /// The configuration files the ramdisk holds: `(ramdisk path, source)`.
 const CONFIG_FILES: &[(&str, &str)] = &[
     ("etc/services.conf", "user/conf/services.conf"),
     ("etc/drivers.conf", "user/conf/drivers.conf"),
+    ("etc/console.conf", "user/conf/console.conf"),
 ];
 
-/// The services boot's test ramdisk replaces these of [`CONFIG_FILES`].
-const TEST_CONFIG_FILES: &[(&str, &str)] = &[("etc/services.conf", "user/testconf/services.conf")];
+/// The files of [`CONFIG_FILES`] the services boot's ramdisk replaces.
+const SERVICES_CONFIG_FILES: &[(&str, &str)] =
+    &[("etc/services.conf", "user/testconf/services.conf")];
 
-/// The configuration files of a ramdisk (the test ramdisk's if `test_ramdisk`).
-fn config_files(test_ramdisk: bool) -> Vec<(&'static str, &'static str)> {
+/// The files of [`CONFIG_FILES`] the consoles boot's ramdisk replaces (its `drivers.conf` is
+/// the shipped one: ruling H27).
+const CONSOLES_CONFIG_FILES: &[(&str, &str)] = &[
+    ("etc/services.conf", "user/testconf/consoles.conf"),
+    ("etc/console.conf", "user/testconf/console.conf"),
+];
+
+/// The configuration files of `ramdisk`.
+fn config_files(ramdisk: Ramdisk) -> Vec<(&'static str, &'static str)> {
+    let swaps = match ramdisk {
+        Ramdisk::Normal => &[][..],
+        Ramdisk::Services => SERVICES_CONFIG_FILES,
+        Ramdisk::Consoles => CONSOLES_CONFIG_FILES,
+    };
     CONFIG_FILES
         .iter()
         .map(|&(path, src)| {
-            let test = TEST_CONFIG_FILES.iter().find(|(p, _)| *p == path);
-            match test {
-                Some(&(_, test_src)) if test_ramdisk => (path, test_src),
-                _ => (path, src),
-            }
+            let swap = swaps.iter().find(|(p, _)| *p == path);
+            (path, swap.map_or(src, |&(_, s)| s))
         })
         .collect()
 }
@@ -78,14 +102,14 @@ fn build_info(root: &Path) -> Vec<(&'static str, String)> {
 /// A cargo command (`build`, `clippy`) for the kernel crate, with the environment its build
 /// needs: the userspace programs it embeds (`include_bytes!(env!(..))`), the build information
 /// ([`build_info`]) and the kernel code model. Also returns the ramdisk programs (all of them
-/// built here first; the test services too if `test_ramdisk`).
+/// built here first: those of `ramdisk`).
 fn kernel_cargo(
     root: &Path,
     subcommand: &str,
     ktest: bool,
-    test_ramdisk: bool,
+    ramdisk: Ramdisk,
 ) -> Result<(Command, crate::user::Elfs), String> {
-    let programs = crate::user::build(root, ktest, test_ramdisk)?;
+    let programs = crate::user::build(root, ktest, ramdisk)?;
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut cmd = Command::new(&cargo);
     cmd.current_dir(root)
@@ -113,14 +137,10 @@ fn kernel_cargo(
 /// Packs the ramdisk (design spec §8.1): a ustar archive of `programs` (`(ramdisk path, ELF)`),
 /// the configuration files ([`config_files`]), and a directory entry for each directory they
 /// lie in.
-fn ramdisk(
-    root: &Path,
-    programs: &[(&str, PathBuf)],
-    test_ramdisk: bool,
-) -> Result<Vec<u8>, String> {
+fn ramdisk(root: &Path, programs: &[(&str, PathBuf)], which: Ramdisk) -> Result<Vec<u8>, String> {
     let mut files: Vec<(&str, PathBuf)> = programs.to_vec();
     files.extend(
-        config_files(test_ramdisk)
+        config_files(which)
             .into_iter()
             .map(|(path, src)| (path, root.join(src))),
     );
@@ -144,7 +164,7 @@ fn ramdisk(
 /// Runs clippy on the kernel (with the `ktest` feature, so the tests are checked too); any
 /// finding is an error.
 pub fn clippy(root: &Path) -> Result<(), String> {
-    let (mut cmd, _) = kernel_cargo(root, "clippy", true, false)?;
+    let (mut cmd, _) = kernel_cargo(root, "clippy", true, Ramdisk::Normal)?;
     let status = cmd
         .args(["--", "-D", "warnings"])
         .status()
@@ -163,11 +183,10 @@ pub struct Image {
     initrd: Vec<u8>,
 }
 
-/// Builds the kernel (`ktest` or not) and its ramdisk (the services boot's test ramdisk if
-/// `test_ramdisk`: the test services, and `user/testconf/services.conf` as
-/// `etc/services.conf`), and fetches Limine if it is missing.
-pub fn compile(root: &Path, ktest: bool, test_ramdisk: bool) -> Result<Image, String> {
-    let (mut cargo, programs) = kernel_cargo(root, "build", ktest, test_ramdisk)?;
+/// Builds the kernel (`ktest` or not) and the ramdisk `which` ([`Ramdisk`]: its programs and
+/// configuration files), and fetches Limine if it is missing.
+pub fn compile(root: &Path, ktest: bool, which: Ramdisk) -> Result<Image, String> {
+    let (mut cargo, programs) = kernel_cargo(root, "build", ktest, which)?;
     run(&mut cargo)?;
 
     let limine = root.join("target/limine");
@@ -201,7 +220,7 @@ pub fn compile(root: &Path, ktest: bool, test_ramdisk: bool) -> Result<Image, St
     fs::copy(&built, &kernel).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
     Ok(Image {
         kernel,
-        initrd: ramdisk(root, &programs, test_ramdisk)?,
+        initrd: ramdisk(root, &programs, which)?,
     })
 }
 
@@ -276,8 +295,8 @@ pub fn assemble(
 
 /// Builds the kernel (`ktest` or not) and its ramdisk ([`compile`]) and assembles them on the
 /// shared ESP (`target/sumi/esp`, [`Files::shared`]) with `cmdline`.
-pub fn build(root: &Path, cmdline: &str, ktest: bool, test_ramdisk: bool) -> Result<(), String> {
-    let image = compile(root, ktest, test_ramdisk)?;
+pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<(), String> {
+    let image = compile(root, ktest, which)?;
     assemble(root, &image, cmdline, None, &Files::shared())
 }
 
@@ -320,16 +339,31 @@ mod tests {
     }
 
     #[test]
-    fn the_test_ramdisk_swaps_services_conf_only() {
-        let normal = config_files(false);
-        assert_eq!(normal, CONFIG_FILES.to_vec());
-        let test = config_files(true);
+    fn each_ramdisk_has_its_config_files() {
+        assert_eq!(config_files(Ramdisk::Normal), CONFIG_FILES.to_vec());
         assert_eq!(
-            test,
+            config_files(Ramdisk::Services),
             vec![
                 ("etc/services.conf", "user/testconf/services.conf"),
                 ("etc/drivers.conf", "user/conf/drivers.conf"),
+                ("etc/console.conf", "user/conf/console.conf"),
             ]
         );
+        // The consoles boot shares `drivers.conf` (ruling H27).
+        assert_eq!(
+            config_files(Ramdisk::Consoles),
+            vec![
+                ("etc/services.conf", "user/testconf/consoles.conf"),
+                ("etc/drivers.conf", "user/conf/drivers.conf"),
+                ("etc/console.conf", "user/testconf/console.conf"),
+            ]
+        );
+        // Every source is there.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for which in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
+            for (_, src) in config_files(which) {
+                assert!(root.join(src).is_file(), "{src}");
+            }
+        }
     }
 }

@@ -1,0 +1,9 @@
+//! `dispd`, the display manager (consoles spec §6.2; plan 7c Task 4): the parts with no
+//! system calls, tested on the host. The program (`main.rs`) runs them on Sumi.
+
+pub mod copy;
+pub mod keys;
+pub mod outbox;
+pub mod settings;
+pub mod state;
+pub mod status;

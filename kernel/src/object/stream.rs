@@ -730,4 +730,85 @@ mod tests {
         );
         drop((a, b));
     });
+
+    /// The ends [`writer`] threads take, one each; the last one's tag is 1, the first's 0.
+    static WRITERS: IrqSpinLock<Vec<Arc<End>>> = IrqSpinLock::new(Vec::new());
+    /// What each [`writer`] writes, in writes of [`WRITE_BYTES`].
+    const WRITER_TOTAL: usize = 3 * STREAM_CAPACITY;
+    /// One write: more than one bounce round (carried note 5: more than 4 KiB).
+    const WRITE_BYTES: usize = BOUNCE_BYTES + 904;
+
+    /// Writer `tag`'s byte number `i`: its parity is the writer's.
+    fn tagged(tag: usize, i: usize) -> u8 {
+        ((i % 120) * 2 + tag) as u8
+    }
+
+    /// One of two writers on one write end: writes [`WRITER_TOTAL`] tagged bytes in writes of
+    /// [`WRITE_BYTES`], then lets its end go. Exits with 0, or 1 if it could not in 10 s.
+    fn writer() {
+        let (end, tag) = {
+            let mut writers = WRITERS.lock();
+            let end = writers.pop().expect("an end");
+            (end, writers.len())
+        };
+        let bytes: Vec<u8> = (0..WRITER_TOTAL).map(|i| tagged(tag, i)).collect();
+        let mut at = 0;
+        let start = time::nanos_since_boot();
+        while at < WRITER_TOTAL && time::nanos_since_boot() - start < 10 * SECOND {
+            let to = (at + WRITE_BYTES).min(WRITER_TOTAL);
+            if let Ok(n) = end.write(&bytes[at..to]) {
+                at += n;
+            }
+            sched::yield_now();
+        }
+        drop(end);
+        sched::exit(if at == WRITER_TOTAL { 0 } else { 1 })
+    }
+
+    ktest!(stream_two_writers_lose_nothing, {
+        // Carried note 5 (7a final review): two writers on one write end (two handles to it,
+        // as the programs of one job share its stdout), on two other cores, each writing more
+        // than a bounce round at a time. Each one's bytes come out whole and in its order, and
+        // end of input comes only after both have let the end go.
+        let job = job();
+        let (a, b) = create(&job).expect("room for a stream");
+        *WRITERS.lock() = vec![a.clone(), a.clone()];
+        drop(a);
+        let here = interrupts::without_interrupts(percpu::index);
+        let ids = [1, 2].map(|k| {
+            let there = (here + k) % smp::cores();
+            sched::spawn_kernel_on(there, writer, "stream-writer").expect("a thread")
+        });
+        let mut counts = [0usize; 2];
+        let mut buf = vec![0u8; 2 * WRITE_BYTES];
+        let start = time::nanos_since_boot();
+        loop {
+            match b.read(&mut buf) {
+                Ok(n) => {
+                    for &byte in &buf[..n] {
+                        let tag = usize::from(byte & 1);
+                        assert_eq!(
+                            byte,
+                            tagged(tag, counts[tag]),
+                            "writer {tag}'s byte {} out of order",
+                            counts[tag]
+                        );
+                        counts[tag] += 1;
+                    }
+                }
+                Err(Error::ShouldWait) => sched::sleep(100_000),
+                Err(Error::PeerClosed) => break,
+                Err(e) => panic!("read: {e:?}"),
+            }
+            assert!(
+                time::nanos_since_boot() - start < 20 * SECOND,
+                "the writers took too long: {counts:?}"
+            );
+        }
+        for id in ids {
+            assert_eq!(sched::join_within(id, 15 * SECOND), ExitStatus::Exited(0));
+        }
+        assert_eq!(counts, [WRITER_TOTAL; 2], "every byte of both, once");
+        assert!(WRITERS.lock().is_empty());
+    });
 }

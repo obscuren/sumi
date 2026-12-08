@@ -251,3 +251,67 @@ fn format_places_channels() {
     };
     assert_eq!(rgbx.pixel(0x12, 0x34, 0x56), 0x0056_3412);
 }
+
+/// The scale a borrowed picture gets (plan 7c Task 4, spec §9.4): square pixels take the
+/// largest whole scale that fits both ways; 4:3 (pixel aspect `4h : 3w`) takes, from the
+/// tallest scale that fits down, the first whose rounded width scale fits; a picture that fits
+/// at no scale is refused with (0, 0).
+#[test]
+fn borrow_scale_fits_the_screen() {
+    // The status row is shown (1170 rows) or hidden while borrowed (1200).
+    assert_eq!(borrow_scale(320, 200, 1920, 1170, false), (5, 5));
+    assert_eq!(borrow_scale(320, 200, 1920, 1200, false), (6, 6));
+    // 4:3: 200 rows ×6 = 1200; 320 columns × round(6 · 800 / 960) = ×5 = 1600.
+    assert_eq!(borrow_scale(320, 200, 1920, 1200, true), (5, 6));
+    assert_eq!(borrow_scale(1920, 1200, 1920, 1200, false), (1, 1));
+    assert_eq!(borrow_scale(1920, 1200, 1920, 1200, true), (1, 1));
+    // Too wide at any scale: refused, square or not.
+    assert_eq!(borrow_scale(4000, 10, 1920, 1200, false), (0, 0));
+    assert_eq!(borrow_scale(4000, 10, 1920, 1200, true), (0, 0));
+    // Fits only at 1: (1, 1).
+    assert_eq!(borrow_scale(1900, 10, 1920, 1200, false), (1, 1));
+    // 1280×800 (the firmware's mode): ×4.
+    assert_eq!(borrow_scale(320, 200, 1280, 800, false), (4, 4));
+    // An empty picture or screen: refused.
+    assert_eq!(borrow_scale(0, 200, 1920, 1200, false), (0, 0));
+    assert_eq!(borrow_scale(320, 0, 1920, 1200, true), (0, 0));
+    assert_eq!(borrow_scale(320, 200, 0, 0, false), (0, 0));
+    // 4:3 for a picture already 4:3 (640×480): square scales.
+    assert_eq!(borrow_scale(640, 480, 1920, 1200, true), (2, 2));
+    // 600×100 on 1920×1200 can be 12 tall, and round(12 · 400 / 1800) = 3 wide (1800) fits.
+    // A tall 4:3 scale whose width would not fit steps down: 1000×100 at 12 tall would be
+    // round(12 · 400 / 3000) = 2 wide (2000), too wide, so 11 tall gives
+    // round(11 · 400 / 3000) = 1 wide.
+    assert_eq!(borrow_scale(600, 100, 1920, 1200, true), (3, 12));
+    assert_eq!(borrow_scale(1000, 100, 1920, 1200, true), (1, 11));
+    // Huge sizes do not overflow.
+    assert_eq!(
+        borrow_scale(u32::MAX, u32::MAX, u32::MAX, u32::MAX, true),
+        (1, 1)
+    );
+    assert_eq!(
+        borrow_scale(1, 1, u32::MAX, u32::MAX, false),
+        (u32::MAX, u32::MAX)
+    );
+    // A screen one pixel wide and very tall: the rule's answer at once, not 2^32 steps down.
+    assert_eq!(borrow_scale(1, 1, 1, u32::MAX, true), (1, 1));
+    // 3×4 on a screen 3 wide: even 1 tall needs round(16 / 9) = 2 wide, so none fits.
+    assert_eq!(borrow_scale(3, 4, 3, u32::MAX, true), (0, 0));
+    // Every answer agrees with the rule counted down from the top, on a grid of small sizes.
+    for w in 1..40 {
+        for h in 1..40 {
+            for (sw, sh) in [(64, 48), (100, 37), (37, 100), (1, 1), (320, 200)] {
+                let counted = (1..=sh / h)
+                    .rev()
+                    .map(|sy| (((8 * sy * h + 3 * w) / (6 * w)).max(1), sy))
+                    .find(|&(sx, _)| sx * w <= sw)
+                    .unwrap_or((0, 0));
+                assert_eq!(
+                    borrow_scale(w, h, sw, sh, true),
+                    counted,
+                    "{w}x{h} on {sw}x{sh}"
+                );
+            }
+        }
+    }
+}

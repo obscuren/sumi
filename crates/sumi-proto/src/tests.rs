@@ -20,6 +20,7 @@ use crate::file::{GetVmo, GetVmoReply, Read, ReadReply, Stat, StatReply};
 use crate::header::{self, HEADER_LEN, Header};
 use crate::input::{self, Events, InputEvent};
 use crate::keeper::{HowMuch, HowMuchReply, Keep};
+use crate::rtc::{GetTime, Time};
 use crate::startup::{STARTUP_COUNT_MAX, Startup, split_bootstrap};
 use crate::{BAD_MESSAGE, BAD_PATH, NAME_MAX, OK, PATH_MAX, Status, from_error, kind, path};
 
@@ -265,6 +266,7 @@ fn ordinals() {
     );
     assert_eq!(devices::ACTION_RESTART, 1);
     assert_eq!(crate::echo::ECHO, 0x600);
+    assert_eq!(crate::rtc::GET_TIME, 0xE00);
     assert_eq!(
         [crate::keeper::KEEP, crate::keeper::HOW_MUCH],
         [0x700, 0x701]
@@ -409,6 +411,15 @@ fn every_message_has_its_ordinal() {
         crate::keeper::KEEP
     );
     assert_eq!(one(&|b| HowMuch.encode(b)), crate::keeper::HOW_MUCH);
+    assert_eq!(one(&|b| GetTime.encode(b)), crate::rtc::GET_TIME);
+    assert_eq!(
+        one(&|b| Time {
+            unix_seconds: 1,
+            nanos: 2
+        }
+        .encode(b)),
+        crate::rtc::GET_TIME
+    );
     assert_eq!(
         one(&|b| HowMuchReply { pages: 3 }.encode(b)),
         crate::keeper::HOW_MUCH
@@ -1076,6 +1087,41 @@ fn echo_and_keeper() {
 }
 
 #[test]
+fn rtc_round_trips() {
+    check_message!(75, GetTime, GetTime);
+    check_message!(
+        76,
+        Time,
+        Time {
+            unix_seconds: 1_796_652_189,
+            nanos: 999_999_999
+        }
+    );
+    check_message!(
+        77,
+        Time,
+        Time {
+            unix_seconds: i64::MIN,
+            nanos: 0
+        }
+    );
+    // Nanoseconds past a second: refused both ways.
+    let bad = Time {
+        unix_seconds: 0,
+        nanos: 1_000_000_000,
+    };
+    let mut buf = [0u8; 64];
+    assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE));
+    let ok = Time {
+        unix_seconds: 0,
+        nanos: 0,
+    };
+    let n = ok.encode(&mut buf).expect("encodes");
+    buf[n - 4..n].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+    assert_eq!(Time::decode(&buf[..n]), Err(BAD_MESSAGE));
+}
+
+#[test]
 fn path_accepts() {
     let parts = |p: &str, slash: bool| -> Vec<String> {
         path::check(p, slash)
@@ -1644,5 +1690,831 @@ fn join_normalises_against_cwd() {
                 assert!(part != "." && part != "..", "{out:?}");
             }
         }
+    }
+}
+
+/// A ticket whose bytes all differ, so a byte out of place shows.
+fn ticket() -> crate::screen::Ticket {
+    core::array::from_fn(|i| 0xA0 + i as u8)
+}
+
+/// The screen protocol (plan 7c Task 4, consoles spec §6.3): every message round-trips and
+/// gets [`check`]'s truncations and 10 000 seeded inputs; requests and events go out with
+/// `txid` 0; the ordinals are the plan's.
+#[test]
+fn screen_round_trips() {
+    use crate::screen::{
+        self, Attach, Attached, Back, Damage, Front, Input, Rect, ScreenInput, SetMark, SetUser,
+        Shown, Unseen,
+    };
+    assert_eq!(
+        [
+            screen::ATTACH,
+            screen::DAMAGE,
+            screen::SHOWN,
+            screen::FRONT,
+            screen::BACK,
+            screen::INPUT,
+            screen::UNSEEN,
+            screen::BORROW,
+            screen::TAKE_BACK,
+            screen::SET_MARK,
+            screen::SET_USER
+        ],
+        [
+            0x800, 0x801, 0x802, 0x803, 0x804, 0x805, 0x806, 0x807, 0x808, 0x820, 0x821
+        ]
+    );
+    assert_eq!(
+        (screen::MAX_RECTS, screen::MAX_INPUTS, screen::USER_MAX),
+        (64, 64, 32)
+    );
+    assert_eq!(
+        [
+            screen::mods::SHIFT,
+            screen::mods::CTRL,
+            screen::mods::ALT,
+            screen::mods::SUPER
+        ],
+        [1, 2, 4, 8]
+    );
+    assert_eq!(
+        [screen::MARK_NONE, screen::MARK_LOGIN, screen::MARK_ADMIN],
+        [0, 1, 2]
+    );
+    for (seed, n) in [(90, 1), (91, 5), (92, 12)] {
+        check_message!(seed, Attach, Attach { screen: n });
+    }
+    check_message!(
+        93,
+        Attached,
+        Attached {
+            width: 1920,
+            height: 1170,
+            stride: 1920,
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+            ticket: ticket(),
+        }
+    );
+    let rect = |i: u32| Rect {
+        x: i,
+        y: 2 * i,
+        w: 1920 - i,
+        h: u32::MAX - i,
+    };
+    check_message!(
+        94,
+        Damage,
+        Damage {
+            rects: vec![rect(0)]
+        }
+    );
+    let all: Vec<Rect> = (0..screen::MAX_RECTS as u32).map(rect).collect();
+    check_message!(95, Damage, Damage { rects: all.clone() });
+    check_message!(96, Shown, Shown);
+    check_message!(97, Front, Front);
+    check_message!(98, Back, Back);
+    let input = |i: u64| ScreenInput {
+        time_ns: 1_000 * i,
+        kind: crate::input::KEY,
+        code: 0x04 + i as u16,
+        value: (i % 3) as i32,
+        mods: (i % 16) as u16,
+    };
+    check_message!(
+        99,
+        Input,
+        Input {
+            events: vec![input(1)]
+        }
+    );
+    let many: Vec<ScreenInput> = (0..screen::MAX_INPUTS as u64).map(input).collect();
+    check_message!(
+        100,
+        Input,
+        Input {
+            events: many.clone()
+        }
+    );
+    check_message!(101, Unseen, Unseen { count: 0 });
+    check_message!(102, Unseen, Unseen { count: u32::MAX });
+    for (seed, mark) in [(103, 0), (104, 1), (105, 2)] {
+        check_message!(
+            seed,
+            SetMark,
+            SetMark {
+                ticket: ticket(),
+                mark
+            }
+        );
+    }
+    check_message!(
+        106,
+        SetUser,
+        SetUser {
+            ticket: ticket(),
+            name: "jeff"
+        }
+    );
+    check_message!(
+        107,
+        SetUser,
+        SetUser {
+            ticket: ticket(),
+            name: ""
+        }
+    );
+    let long = "x".repeat(screen::USER_MAX);
+    check_message!(
+        108,
+        SetUser,
+        SetUser {
+            ticket: ticket(),
+            name: &long
+        }
+    );
+
+    // Requests and events go out with `txid` 0 and their own ordinal.
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    type Encoder<'a> = &'a dyn Fn(&mut [u8]) -> Result<usize, Status>;
+    let encoders: [(Encoder<'_>, u32); 4] = [
+        (&|b| Attach { screen: 1 }.encode(b), screen::ATTACH),
+        (
+            &|b| {
+                Damage {
+                    rects: vec![rect(1)],
+                }
+                .encode(b)
+            },
+            screen::DAMAGE,
+        ),
+        (&|b| Shown.encode(b), screen::SHOWN),
+        (&|b| Unseen { count: 3 }.encode(b), screen::UNSEEN),
+    ];
+    for (encode, ordinal) in encoders {
+        let n = encode(&mut buf).unwrap();
+        assert!(n >= HEADER_LEN);
+        assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(ordinal)));
+    }
+    // Sizes: 16-byte rects, 18-byte inputs (the input event's 16 and the modifiers).
+    let one = Damage {
+        rects: vec![rect(1)],
+    }
+    .encode(&mut buf)
+    .unwrap();
+    let two = Damage {
+        rects: vec![rect(1), rect(2)],
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!(two - one, 16);
+    let one = Input {
+        events: vec![input(1)],
+    }
+    .encode(&mut buf)
+    .unwrap();
+    let two = Input {
+        events: vec![input(1), input(2)],
+    }
+    .encode(&mut buf)
+    .unwrap();
+    assert_eq!(two - one, 18);
+    assert_eq!(Attached::HANDLES, 1);
+}
+
+/// What the screen protocol refuses, both ways: screens other than 1–5 and 12; no rectangles
+/// or more than 64; no inputs or more than 64, or modifier bits past Super; marks past admin;
+/// a user name over 32 bytes or with a control character; a screen whose stride is narrower
+/// than its width, that is empty, or whose channel shifts are not 0, 8, 16 or 24 and distinct.
+#[test]
+fn screen_refuses_what_it_must() {
+    use crate::screen::{Attach, Attached, Damage, Input, Rect, ScreenInput, SetMark, SetUser};
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    // Encoding refused, and the same bytes (written with a valid value, then changed) refused
+    // by the decoder.
+    for screen in [0u8, 6, 11, 13, 255] {
+        assert_eq!(Attach { screen }.encode(&mut buf), Err(BAD_MESSAGE));
+        let n = Attach { screen: 1 }.encode(&mut buf).unwrap();
+        buf[n - 1] = screen;
+        assert_eq!(
+            Attach::decode(&buf[..n]),
+            Err(BAD_MESSAGE),
+            "screen {screen}"
+        );
+    }
+    assert_eq!(Damage { rects: vec![] }.encode(&mut buf), Err(BAD_MESSAGE));
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+    };
+    assert_eq!(
+        Damage {
+            rects: vec![rect; 65]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let n = Damage { rects: vec![rect] }.encode(&mut buf).unwrap();
+    for count in [0u8, 65, 255] {
+        buf[HEADER_LEN] = count;
+        assert_eq!(Damage::decode(&buf[..n]), Err(BAD_MESSAGE), "{count} rects");
+    }
+    let event = ScreenInput {
+        time_ns: 1,
+        kind: crate::input::KEY,
+        code: 0x04,
+        value: 1,
+        mods: 0,
+    };
+    assert_eq!(Input { events: vec![] }.encode(&mut buf), Err(BAD_MESSAGE));
+    assert_eq!(
+        Input {
+            events: vec![event; 65]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let bad_mods = ScreenInput { mods: 16, ..event };
+    assert_eq!(
+        Input {
+            events: vec![bad_mods]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let n = Input {
+        events: vec![event],
+    }
+    .encode(&mut buf)
+    .unwrap();
+    buf[n - 2..n].copy_from_slice(&16u16.to_le_bytes());
+    assert_eq!(Input::decode(&buf[..n]), Err(BAD_MESSAGE), "modifier bit 4");
+    assert_eq!(
+        SetMark {
+            ticket: ticket(),
+            mark: 3
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let n = SetMark {
+        ticket: ticket(),
+        mark: 2,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    buf[n - 1] = 3;
+    assert_eq!(SetMark::decode(&buf[..n]), Err(BAD_MESSAGE), "mark 3");
+    let long = "x".repeat(33);
+    for name in [long.as_str(), "je\nff", "\u{1b}[31m", "a\u{7f}"] {
+        assert_eq!(
+            SetUser {
+                ticket: ticket(),
+                name
+            }
+            .encode(&mut buf),
+            Err(BAD_MESSAGE),
+            "{name:?}"
+        );
+    }
+    let n = SetUser {
+        ticket: ticket(),
+        name: "jeff",
+    }
+    .encode(&mut buf)
+    .unwrap();
+    buf[n - 1] = b'\n';
+    assert_eq!(SetUser::decode(&buf[..n]), Err(BAD_MESSAGE), "a newline");
+    let good = Attached {
+        width: 1280,
+        height: 770,
+        stride: 1280,
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+        ticket: ticket(),
+    };
+    for bad in [
+        Attached {
+            stride: 1279,
+            ..good
+        },
+        Attached { width: 0, ..good },
+        Attached { height: 0, ..good },
+        Attached {
+            red_shift: 8,
+            ..good
+        },
+        Attached {
+            blue_shift: 4,
+            ..good
+        },
+        Attached {
+            green_shift: 32,
+            ..good
+        },
+    ] {
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "{bad:?}");
+        // The good encoding with the bad fields written in.
+        let n = good.encode(&mut buf).unwrap();
+        buf[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&bad.width.to_le_bytes());
+        buf[HEADER_LEN + 4..HEADER_LEN + 8].copy_from_slice(&bad.height.to_le_bytes());
+        buf[HEADER_LEN + 8..HEADER_LEN + 12].copy_from_slice(&bad.stride.to_le_bytes());
+        buf[HEADER_LEN + 12] = bad.red_shift;
+        buf[HEADER_LEN + 13] = bad.green_shift;
+        buf[HEADER_LEN + 14] = bad.blue_shift;
+        assert_eq!(Attached::decode(&buf[..n]), Err(BAD_MESSAGE), "{bad:?}");
+    }
+    // A reply that is a bare status header is not an `Attached`.
+    let mut b = [0u8; HEADER_LEN];
+    Header::new(crate::screen::ATTACH)
+        .reply(crate::BUSY)
+        .encode(&mut b)
+        .unwrap();
+    assert_eq!(Attached::decode(&b), Err(BAD_MESSAGE));
+}
+
+/// The terminal protocol (plan 7c Task 5, consoles spec §12.2): every message round-trips and
+/// gets [`check`]'s truncations and 10 000 seeded inputs; the ordinals are the plan's;
+/// requests and events go out with `txid` 0.
+#[test]
+fn term_round_trips() {
+    use crate::term::{
+        self, AttachConsole, CurrentModes, Event, GetModes, GetSize, JobOpened, Modes, OpenInput,
+        OpenJob, Resized, SetForeground, SetModes, Size,
+    };
+    assert_eq!(
+        [
+            term::OPEN_JOB,
+            term::SET_FOREGROUND,
+            term::GET_SIZE,
+            term::RESIZED,
+            term::EVENT,
+            term::SET_MODES,
+            term::GET_MODES,
+            term::OPEN_INPUT,
+            term::BORROW,
+            term::ATTACH_CONSOLE
+        ],
+        [
+            0x900, 0x901, 0x902, 0x903, 0x904, 0x910, 0x911, 0x912, 0x913, 0x920
+        ]
+    );
+    assert_eq!(
+        [term::EVENT_INTERRUPT, term::EVENT_SUSPEND, term::EVENT_QUIT],
+        [1, 2, 3]
+    );
+    for (seed, console) in [(110, 1), (111, 5)] {
+        check_message!(
+            seed,
+            AttachConsole,
+            AttachConsole {
+                console,
+                ticket: ticket()
+            }
+        );
+    }
+    check_message!(112, OpenJob, OpenJob);
+    check_message!(113, JobOpened, JobOpened { job: 1 });
+    check_message!(114, JobOpened, JobOpened { job: u32::MAX });
+    check_message!(115, SetForeground, SetForeground { job: 0 });
+    check_message!(116, SetForeground, SetForeground { job: 7 });
+    check_message!(117, GetSize, GetSize);
+    let size = Size {
+        cols: 211,
+        rows: 66,
+        width: 1899,
+        height: 1122,
+    };
+    check_message!(118, Size, size);
+    check_message!(119, Resized, Resized(size));
+    for (seed, kind) in [(120, 1), (121, 2), (122, 3)] {
+        check_message!(seed, Event, Event { kind });
+    }
+    for (seed, modes) in [
+        (123, Modes::COOKED),
+        (124, Modes::RAW),
+        (
+            125,
+            Modes {
+                canonical: true,
+                echo: false,
+                keys_as_events: false,
+                map_newline: true,
+            },
+        ),
+    ] {
+        check_message!(seed, SetModes, SetModes { modes });
+        check_message!(seed + 10, CurrentModes, CurrentModes { modes });
+    }
+    check_message!(140, GetModes, GetModes);
+    check_message!(141, OpenInput, OpenInput);
+    assert_eq!(AttachConsole::HANDLES, 1);
+    assert_eq!(JobOpened::HANDLES, 4);
+    assert_eq!(OpenInput::REPLY_HANDLES, 1);
+
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    type Encoder<'a> = &'a dyn Fn(&mut [u8]) -> Result<usize, Status>;
+    let encoders: [(Encoder<'_>, u32); 7] = [
+        (&|b| OpenJob.encode(b), term::OPEN_JOB),
+        (
+            &|b| SetForeground { job: 2 }.encode(b),
+            term::SET_FOREGROUND,
+        ),
+        (&|b| GetSize.encode(b), term::GET_SIZE),
+        (&|b| Resized(size).encode(b), term::RESIZED),
+        (&|b| Event { kind: 1 }.encode(b), term::EVENT),
+        (
+            &|b| SetModes { modes: Modes::RAW }.encode(b),
+            term::SET_MODES,
+        ),
+        (
+            &|b| {
+                AttachConsole {
+                    console: 2,
+                    ticket: ticket(),
+                }
+                .encode(b)
+            },
+            term::ATTACH_CONSOLE,
+        ),
+    ];
+    for (encode, ordinal) in encoders {
+        let n = encode(&mut buf).unwrap();
+        assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(ordinal)));
+    }
+    // Sizes: the modes are four bytes, the size twelve.
+    assert_eq!(
+        SetModes { modes: Modes::RAW }.encode(&mut buf),
+        Ok(HEADER_LEN + 4)
+    );
+    assert_eq!(size.encode(&mut buf), Ok(HEADER_LEN + 12));
+}
+
+/// What the terminal protocol refuses, both ways: consoles other than 1–5 (the log screen
+/// hands no session over), job 0 in `JobOpened`, event kinds other than 1–3, and booleans
+/// other than 0 and 1.
+#[test]
+fn term_refuses_what_it_must() {
+    use crate::term::{AttachConsole, Event, JobOpened, Modes, SetModes};
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    for console in [0u8, 6, 12, 255] {
+        let bad = AttachConsole {
+            console,
+            ticket: ticket(),
+        };
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "console {console}");
+        let n = AttachConsole {
+            console: 1,
+            ticket: ticket(),
+        }
+        .encode(&mut buf)
+        .unwrap();
+        buf[HEADER_LEN] = console;
+        assert_eq!(
+            AttachConsole::decode(&buf[..n]),
+            Err(BAD_MESSAGE),
+            "console {console}"
+        );
+    }
+    assert_eq!(JobOpened { job: 0 }.encode(&mut buf), Err(BAD_MESSAGE));
+    let n = JobOpened { job: 1 }.encode(&mut buf).unwrap();
+    buf[HEADER_LEN] = 0;
+    assert_eq!(JobOpened::decode(&buf[..n]), Err(BAD_MESSAGE), "job 0");
+    for kind in [0u8, 4, 255] {
+        assert_eq!(Event { kind }.encode(&mut buf), Err(BAD_MESSAGE));
+        let n = Event { kind: 1 }.encode(&mut buf).unwrap();
+        buf[n - 1] = kind;
+        assert_eq!(Event::decode(&buf[..n]), Err(BAD_MESSAGE), "kind {kind}");
+    }
+    let n = SetModes {
+        modes: Modes::COOKED,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    for at in HEADER_LEN..n {
+        let mut bad = buf[..n].to_vec();
+        bad[at] = 2;
+        assert_eq!(SetModes::decode(&bad), Err(BAD_MESSAGE), "byte {at}");
+    }
+}
+
+/// The log protocol (plan 7c Task 6): `READ` and `PANIC_REPORT` and their replies get
+/// [`check`]'s truncations and 10 000 seeded inputs; the ordinals are the plan's.
+#[test]
+fn log_round_trips() {
+    use crate::log::{self, PanicReport, PanicReportReply, Read, ReadReply};
+    use sumi_abi::{LOG_INFO, LOG_WARN, LogRecordView};
+    assert_eq!([log::READ, log::PANIC_REPORT], [0xF00, 0xF01]);
+    assert_eq!(log::RECORDS_MAX, 60 * 1024);
+    for (seed, from_seq, max_bytes) in [(150, 0, 0), (151, 17, 4096), (152, u64::MAX, u32::MAX)] {
+        check_message!(
+            seed,
+            Read,
+            Read {
+                from_seq,
+                max_bytes
+            }
+        );
+    }
+    // Records as the kernel writes them: whole, in order.
+    let mut records = vec![0u8; 4096];
+    let mut at = 0;
+    for (seq, level, tag, text) in [(7, LOG_INFO, "devd", "ready"), (8, LOG_WARN, "apps", "x")] {
+        at += LogRecordView {
+            seq,
+            time_ns: 843_002_000_000,
+            pid: 4,
+            app: 1,
+            level,
+            tag,
+            text,
+        }
+        .encode(&mut records[at..])
+        .unwrap();
+    }
+    records.truncate(at);
+    check_message!(
+        153,
+        ReadReply,
+        ReadReply {
+            next_seq: 9,
+            records: &records
+        }
+    );
+    check_message!(
+        154,
+        ReadReply,
+        ReadReply {
+            next_seq: 3,
+            records: b""
+        }
+    );
+    check_message!(155, PanicReport, PanicReport);
+    check_message!(156, PanicReportReply, PanicReportReply { text: "" });
+    check_message!(
+        157,
+        PanicReportReply,
+        PanicReportReply {
+            text: "PANIC at kernel\nline two\n"
+        }
+    );
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    // What the encoders and decoders refuse: bytes that are not whole records, records over
+    // the limit, a report over the kernel's longest, text that is not UTF-8.
+    assert_eq!(
+        ReadReply {
+            next_seq: 1,
+            records: &records[..records.len() - 8]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let big = vec![0u8; log::RECORDS_MAX + 8];
+    assert_eq!(
+        ReadReply {
+            next_seq: 1,
+            records: &big
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let long = "x".repeat(sumi_abi::PANIC_REPORT_MAX + 1);
+    assert_eq!(
+        PanicReportReply { text: &long }.encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let n = PanicReportReply { text: "ab" }.encode(&mut buf).unwrap();
+    buf[n - 1] = 0xFF;
+    assert_eq!(PanicReportReply::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = ReadReply {
+        next_seq: 9,
+        records: &records,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    // The first record's text length wrong: the records no longer parse whole.
+    let mut bad = buf[..n].to_vec();
+    bad[HEADER_LEN + 8 + 4 + 34] ^= 0x7F;
+    assert_eq!(ReadReply::decode(&bad), Err(BAD_MESSAGE));
+}
+
+/// Borrowing the whole screen (plan 7c Task 7, consoles spec §9): `BORROW` on a job connection
+/// and on a screen connection, `TAKE_BACK`, and the control channel's messages round-trip and
+/// get [`check`]'s truncations and 10 000 seeded inputs; the ordinals are the plan's (the
+/// control channel's as ruling H3 places them).
+#[test]
+fn borrow_round_trips() {
+    use crate::screen::{
+        self, Borrow, Borrowed, Lost, Present, Presented, Rect, Regained, SetPalette, TakeBack,
+    };
+    use crate::term::{self, Borrow as TermBorrow, Borrowed as TermBorrowed};
+    assert_eq!(
+        [
+            screen::PRESENT,
+            screen::PRESENTED,
+            screen::LOST,
+            screen::REGAINED,
+            screen::SET_PALETTE
+        ],
+        [0x830, 0x831, 0x832, 0x833, 0x834]
+    );
+    assert_eq!(
+        (
+            screen::FORMAT_32,
+            screen::FORMAT_8,
+            screen::ASPECT_SQUARE,
+            screen::ASPECT_4_3
+        ),
+        (32, 8, 0, 1)
+    );
+    assert_eq!((screen::PALETTE_BYTES, screen::BUFFERS), (768, 2));
+    let small = Borrow {
+        width: 320,
+        height: 200,
+        format: screen::FORMAT_32,
+        aspect: screen::ASPECT_SQUARE,
+    };
+    let native = Borrow {
+        width: 0,
+        height: 0,
+        format: screen::FORMAT_8,
+        aspect: screen::ASPECT_4_3,
+    };
+    check_message!(160, Borrow, small);
+    check_message!(161, Borrow, native);
+    let got = Borrowed {
+        width: 320,
+        height: 200,
+        stride: 320,
+        scale_x: 6,
+        scale_y: 6,
+    };
+    check_message!(162, Borrowed, got);
+    check_message!(163, TakeBack, TakeBack);
+    check_message!(164, TermBorrow, TermBorrow(small));
+    check_message!(165, TermBorrowed, TermBorrowed(got));
+    check_message!(
+        166,
+        Present,
+        Present {
+            buffer: 0,
+            rects: vec![]
+        }
+    );
+    let rects: Vec<Rect> = (0..screen::MAX_RECTS as u32)
+        .map(|i| Rect {
+            x: i,
+            y: i,
+            w: 320 - i,
+            h: 1,
+        })
+        .collect();
+    check_message!(167, Present, Present { buffer: 1, rects });
+    check_message!(168, Presented, Presented);
+    check_message!(169, Lost, Lost);
+    check_message!(170, Regained, Regained);
+    let rgb: [u8; screen::PALETTE_BYTES] = core::array::from_fn(|i| (i * 7) as u8);
+    check_message!(171, SetPalette, SetPalette { rgb });
+    assert_eq!(
+        (Borrow::HANDLES, Borrowed::HANDLES),
+        (1, 4),
+        "a quota; buffers A and B, the input and control channels"
+    );
+    // Each kind of message goes out with its own ordinal.
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    type Encoder<'a> = &'a dyn Fn(&mut [u8]) -> Result<usize, Status>;
+    let encoders: [(Encoder<'_>, u32); 8] = [
+        (&|b| small.encode(b), screen::BORROW),
+        (&|b| term::Borrow(small).encode(b), term::BORROW),
+        (&|b| TakeBack.encode(b), screen::TAKE_BACK),
+        (
+            &|b| {
+                Present {
+                    buffer: 0,
+                    rects: vec![],
+                }
+                .encode(b)
+            },
+            screen::PRESENT,
+        ),
+        (&|b| Presented.encode(b), screen::PRESENTED),
+        (&|b| Lost.encode(b), screen::LOST),
+        (&|b| Regained.encode(b), screen::REGAINED),
+        (&|b| SetPalette { rgb }.encode(b), screen::SET_PALETTE),
+    ];
+    for (encode, ordinal) in encoders {
+        let n = encode(&mut buf).unwrap();
+        assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(ordinal)));
+    }
+    // The body: two sizes and two bytes; the reply five sizes; the palette 768 bytes.
+    assert_eq!(small.encode(&mut buf), Ok(HEADER_LEN + 10));
+    assert_eq!(got.encode(&mut buf), Ok(HEADER_LEN + 20));
+    assert_eq!(SetPalette { rgb }.encode(&mut buf), Ok(HEADER_LEN + 768));
+}
+
+/// What borrowing refuses, both ways: a format other than 32 or 8, an aspect other than square
+/// or 4:3, one of the sizes 0 and not the other; a reply with an empty picture, a stride
+/// narrower than its width or a scale of 0; a buffer other than A (0) or B (1), more than 64
+/// rectangles.
+#[test]
+fn borrow_refuses_what_it_must() {
+    use crate::screen::{Borrow, Borrowed, Present, Rect};
+    use crate::term;
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let good = Borrow {
+        width: 320,
+        height: 200,
+        format: 32,
+        aspect: 0,
+    };
+    for bad in [
+        Borrow { format: 24, ..good },
+        Borrow { format: 0, ..good },
+        Borrow { aspect: 2, ..good },
+        Borrow { width: 0, ..good },
+        Borrow { height: 0, ..good },
+    ] {
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "{bad:?}");
+        assert_eq!(
+            term::Borrow(bad).encode(&mut buf),
+            Err(BAD_MESSAGE),
+            "{bad:?}"
+        );
+        for n in [
+            good.encode(&mut buf).unwrap(),
+            term::Borrow(good).encode(&mut buf).unwrap(),
+        ] {
+            buf[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&bad.width.to_le_bytes());
+            buf[HEADER_LEN + 4..HEADER_LEN + 8].copy_from_slice(&bad.height.to_le_bytes());
+            buf[HEADER_LEN + 8] = bad.format;
+            buf[HEADER_LEN + 9] = bad.aspect;
+            assert_eq!(Borrow::decode(&buf[..n]).ok(), None, "{bad:?}");
+            assert_eq!(term::Borrow::decode(&buf[..n]).ok(), None, "{bad:?}");
+        }
+    }
+    let got = Borrowed {
+        width: 320,
+        height: 200,
+        stride: 320,
+        scale_x: 6,
+        scale_y: 6,
+    };
+    for bad in [
+        Borrowed { width: 0, ..got },
+        Borrowed { height: 0, ..got },
+        Borrowed { stride: 319, ..got },
+        Borrowed { scale_x: 0, ..got },
+        Borrowed { scale_y: 0, ..got },
+    ] {
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "{bad:?}");
+        let n = got.encode(&mut buf).unwrap();
+        for (i, v) in [bad.width, bad.height, bad.stride, bad.scale_x, bad.scale_y]
+            .into_iter()
+            .enumerate()
+        {
+            buf[HEADER_LEN + 4 * i..HEADER_LEN + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(Borrowed::decode(&buf[..n]), Err(BAD_MESSAGE), "{bad:?}");
+    }
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+    };
+    assert_eq!(
+        Present {
+            buffer: 2,
+            rects: vec![]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        Present {
+            buffer: 0,
+            rects: vec![rect; 65]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let n = Present {
+        buffer: 0,
+        rects: vec![rect],
+    }
+    .encode(&mut buf)
+    .unwrap();
+    let mut bad = buf[..n].to_vec();
+    bad[HEADER_LEN] = 2;
+    assert_eq!(Present::decode(&bad), Err(BAD_MESSAGE), "buffer 2");
+    for count in [2u8, 65, 255] {
+        let mut bad = buf[..n].to_vec();
+        bad[HEADER_LEN + 1] = count;
+        assert_eq!(Present::decode(&bad), Err(BAD_MESSAGE), "{count} rects");
     }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "sumi-glyphs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# A cache of rasterised glyphs (fontdue) drawn into 32 bpp pixel buffers: the consoles' cell
+# renderer (`sumi-term`) and `dispd`'s status row draw with it.
+
+[dependencies]
+fontdue = "0.9"
+sumi-blit = { path = "../../crates/sumi-blit" }

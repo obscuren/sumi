@@ -59,8 +59,6 @@ dependencies = [
 name = "devdemo"
 version = "0.1.0"
 dependencies = [
- "sumi-abi",
- "sumi-input",
  "sumi-proto",
  "sumi-rt",
 ]
@@ -157,6 +155,15 @@ dependencies = [
  "sumi-ns",
  "sumi-proto",
  "sumi-rt",
+]
+
+[[package]]
+name = "rtc"
+version = "0.1.0"
+dependencies = [
+ "sumi-proto",
+ "sumi-rt",
+ "sumi-rtc",
 ]
 
 [[package]]
@@ -337,6 +344,10 @@ dependencies = [
  "sumi-sys",
  "sumi-virtio",
 ]
+
+[[package]]
+name = "sumi-rtc"
+version = "0.1.0"
 
 [[package]]
 name = "sumi-style"

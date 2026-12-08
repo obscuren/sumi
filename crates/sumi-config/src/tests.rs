@@ -892,7 +892,24 @@ fn errors_far_down_name_their_line() {
 fn shipped_configs_load() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
     let names: Vec<&str> = normal.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["devd", "apps", "echo", "devdemo", "cores"]);
+    assert_eq!(
+        names,
+        [
+            "devd",
+            "dispd",
+            "logscreen",
+            "consoles",
+            "console1",
+            "console2",
+            "console3",
+            "console4",
+            "console5",
+            "apps",
+            "echo",
+            "devdemo",
+            "cores"
+        ]
+    );
     // The device manager as spec §12.3 gives it, in both configurations.
     let test = load(include_str!("../../../user/testconf/services.conf")).unwrap();
     for config in [&normal, &test] {
@@ -919,10 +936,142 @@ fn shipped_configs_load() {
             Some(Amount::Exact(4 << 20))
         );
     }
-    let apps = &normal.nodes[1];
+    // The display manager (plan 7c Task 4), the same in the normal and consoles boots: after
+    // `devd`, whose nodes it opens, and before anything that attaches a screen (ruling H2).
+    let consoles = load(include_str!("../../../user/testconf/consoles.conf")).unwrap();
+    for config in [&normal, &consoles] {
+        let dispd = &config.nodes[1];
+        assert_eq!(dispd.name, "dispd");
+        assert_eq!(dispd.parent.as_deref(), Some(ROOT));
+        assert_eq!(dispd.program.as_deref(), Some("/boot/bin/dispd"));
+        assert_eq!(dispd.restart, Restart::Always);
+        assert_eq!(dispd.grants, [Grant::Framebuffer]);
+        assert_eq!(dispd.ns, ["/boot", "/dev"], "ruling H2");
+        assert_eq!(
+            dispd.publish,
+            [
+                (String::new(), "/svc/display".to_string()),
+                ("marks".to_string(), "/admin/display/marks".to_string())
+            ]
+        );
+        assert_eq!(dispd.limits.max_priority, Some(24));
+        assert_eq!(dispd.limits.reserve_frames, Some(Amount::Exact(4096)));
+        assert_eq!(
+            dispd.limits.reserve_kernel_bytes,
+            Some(Amount::Exact(2 << 20))
+        );
+        // Six screens and two borrow buffers at 1920×1200 (ruling H1): 6 × 2194 + 2 × 2250
+        // frames, and the program's own.
+        assert_eq!(dispd.limits.frames, Some(Amount::Exact(20480)));
+    }
+    assert_eq!(consoles.nodes[0].name, "devd");
+    let top: Vec<&str> = consoles
+        .children_of(ROOT)
+        .map(|n| n.name.as_str())
+        .collect();
+    // The login service's stand-in before the consoles, whose view keeps what it publishes
+    // (ruling H2); it keeps the marks connection, as `logind` will (plan 7c Task 5).
+    assert_eq!(
+        top,
+        [
+            "devd",
+            "dispd",
+            "logscreen",
+            "warner",
+            "warnerflood",
+            "termtest",
+            "consoles"
+        ]
+    );
+    let termtest = consoles
+        .nodes
+        .iter()
+        .find(|n| n.name == "termtest")
+        .unwrap();
+    assert_eq!(termtest.program.as_deref(), Some("/boot/bin/termtest"));
+    assert_eq!(termtest.grants, [Grant::Job]);
+    assert_eq!(termtest.ns, ["/boot", "/admin/display/marks", "/svc/log"]);
+    assert_eq!(
+        termtest.publish,
+        [(String::new(), "/admin/login".to_string())]
+    );
+    // The log screen (plan 7c Task 6), in both boots: screen 12, after `dispd` (whose
+    // `/svc/display` its view keeps) and before everything that reads `/svc/log`; the only
+    // holder of the log source in the consoles (invariant B11), and the only publisher of
+    // `/svc/log`.
+    for config in [&normal, &consoles] {
+        let logscreen = config.nodes.iter().find(|n| n.name == "logscreen").unwrap();
+        assert_eq!(logscreen.parent.as_deref(), Some(ROOT));
+        assert_eq!(logscreen.program.as_deref(), Some("/boot/bin/consoled"));
+        assert_eq!(logscreen.args, ["log"]);
+        assert_eq!(logscreen.restart, Restart::Always);
+        assert_eq!(logscreen.grants, [Grant::LogSource]);
+        assert_eq!(logscreen.ns, ["/boot", "/svc/display"]);
+        assert_eq!(logscreen.publish, [(String::new(), "/svc/log".to_string())]);
+        for node in &config.nodes {
+            if node.name != "logscreen" && node.program.as_deref() == Some("/boot/bin/consoled") {
+                assert!(
+                    node.grants.is_empty() && node.publish.is_empty(),
+                    "{} is a console: no log source, no /svc/log",
+                    node.name
+                );
+            }
+        }
+    }
+    let warner = consoles.nodes.iter().find(|n| n.name == "warner").unwrap();
+    assert_eq!(warner.program.as_deref(), Some("/boot/bin/warner"));
+    let flood = consoles
+        .nodes
+        .iter()
+        .find(|n| n.name == "warnerflood")
+        .unwrap();
+    assert_eq!(flood.args, ["flood"]);
+    // The consoles (plan 7c Task 5), in both boots: `consoled` 1–5; only the consoles boot's
+    // view has a login service to keep (ruling H2).
+    for (config, view) in [
+        (&normal, &["/boot", "/svc/display"][..]),
+        (&consoles, &["/boot", "/svc/display", "/admin/login"][..]),
+    ] {
+        let supervisor = config.nodes.iter().find(|n| n.name == "consoles").unwrap();
+        assert_eq!(supervisor.kind, Kind::Supervisor);
+        assert_eq!(supervisor.parent.as_deref(), Some(ROOT));
+        assert_eq!(supervisor.restart, Restart::Always);
+        assert_eq!(supervisor.ns, view);
+        assert_eq!(supervisor.limits.max_priority, Some(16));
+        let children: Vec<&str> = config
+            .children_of("consoles")
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(
+            children[..5],
+            ["console1", "console2", "console3", "console4", "console5"]
+        );
+        for (i, name) in children[..5].iter().enumerate() {
+            let node = config.nodes.iter().find(|n| n.name == *name).unwrap();
+            assert_eq!(node.program.as_deref(), Some("/boot/bin/consoled"));
+            assert_eq!(node.args, [(i + 1).to_string()]);
+            assert_eq!(node.ns, view);
+            assert_eq!(node.restart, Restart::Always);
+        }
+    }
+    // The consoles boot's mark check (invariant D8), in the consoles' supervisor.
+    let screens: Vec<&str> = consoles
+        .children_of("consoles")
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(screens[5..], ["markcheck"]);
+    let markcheck = consoles
+        .nodes
+        .iter()
+        .find(|n| n.name == "markcheck")
+        .unwrap();
+    assert_eq!(markcheck.program.as_deref(), Some("/boot/bin/screentest"));
+    assert_eq!(markcheck.ns, ["/svc/display"]);
+    assert_eq!(markcheck.restart, Restart::Never);
+    let apps = normal.nodes.iter().find(|n| n.name == "apps").unwrap();
     assert_eq!(apps.limits.max_priority, Some(16), "ruling F42");
     // The demo as spec §12.3 gives it: it sees the devices and echo, nothing else.
-    let devdemo = &normal.nodes[3];
+    let devdemo = normal.nodes.iter().find(|n| n.name == "devdemo").unwrap();
     assert_eq!(devdemo.parent.as_deref(), Some("apps"));
     assert_eq!(devdemo.program.as_deref(), Some("/boot/bin/devdemo"));
     assert_eq!(devdemo.restart, Restart::Never);
@@ -1125,8 +1274,8 @@ fn reserves_fit_catches_what_does_not() {
 fn shipped_drivers_conf_loads() {
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
     let names: Vec<&str> = drivers.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["i8042", "virtio-blk"]);
-    let blk = &drivers.nodes[1];
+    assert_eq!(names, ["i8042", "rtc", "virtio-blk"]);
+    let blk = &drivers.nodes[2];
     assert_eq!(
         blk.matches,
         Some(Match::Pci {
@@ -1164,6 +1313,19 @@ fn shipped_drivers_conf_loads() {
     assert_eq!(i8042.restart, Restart::Always);
     // A driver gets an empty namespace.
     assert!(i8042.view_keeps().is_empty());
+    // The clock driver (plan 7c Task 1): the CMOS ports, no interrupt, one node.
+    let rtc = &drivers.nodes[1];
+    assert_eq!(rtc.matches, Some(Match::Isa("rtc".to_string())));
+    assert_eq!(rtc.program.as_deref(), Some("/boot/bin/rtc"));
+    assert_eq!(rtc.publish, [("rtc".to_string(), "/dev/rtc0".to_string())]);
+    assert_eq!(rtc.limits.max_priority, Some(20));
+    assert_eq!(rtc.limits.reserve_frames, Some(Amount::Exact(32)));
+    assert_eq!(
+        rtc.limits.reserve_kernel_bytes,
+        Some(Amount::Exact(128 << 10))
+    );
+    assert_eq!(rtc.restart, Restart::Always);
+    assert!(rtc.view_keeps().is_empty());
 }
 
 /// A service's `publish` may hold node pairs beside at most one bare path (hardening spec §5:
@@ -1254,6 +1416,43 @@ fn admin_devices_is_in_no_shipped_view() {
         .map(|n| n.name.as_str())
         .collect();
     assert_eq!(holders, ["tests", "selftest"]);
+}
+
+/// D8: the marks connection is in no view of the shipped or test configurations but the
+/// consoles boot's `termtest`, the login service's stand-in (only `logind`'s and `privd`'s will
+/// keep it, plan 7d): no console, no screen program, no supervisor can set a screen's mark.
+#[test]
+fn display_marks_is_in_no_view() {
+    const MARKS: &str = "/admin/display/marks";
+    for (name, text) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+        ),
+        (
+            "testconf/services.conf",
+            include_str!("../../../user/testconf/services.conf"),
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+        ),
+    ] {
+        let config = load(text).unwrap();
+        for node in &config.nodes {
+            // The consoles boot's stand-in for `logind` (plan 7c Task 5), a service of its own
+            // under `init`, keeps it as `logind` will.
+            if name == "consoles.conf" && node.name == "termtest" {
+                continue;
+            }
+            if let Some(k) = node.view_keeps().into_iter().find(|k| inside(MARKS, k)) {
+                panic!(
+                    "{name}: {}'s view keeps {k}, which holds {MARKS}",
+                    node.name
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1494,4 +1693,246 @@ fn random_texts_never_panic() {
     }
     // The mutations must reach past the parser often enough to exercise the checks.
     assert!(parsed > 500, "only {parsed} texts parsed");
+}
+
+/// The console settings file (`/boot/etc/console.conf`, plan 7c ruling H22): every key, the
+/// defaults, and the files the ramdisks carry.
+#[test]
+fn console_settings_parse() {
+    use crate::console::{CrashKey, Settings, Timezone, parse};
+    let defaults = Settings::default();
+    assert_eq!(defaults.hostname, "sumi");
+    assert_eq!(defaults.keyboard, "us");
+    assert_eq!(defaults.timezone, Timezone { offset_minutes: 0 });
+    assert!(!defaults.test_log_frames);
+    assert_eq!(defaults.test_crash_key, None);
+    assert_eq!(parse(""), (Settings::default(), vec![]));
+    let text = "# The consoles.\nhostname = nostromo\n\n  keyboard=us  \ntimezone = UTC+05:30\n\
+                test_log_frames = yes\ntest_crash_key = f11\n";
+    let (s, errors) = parse(text);
+    assert_eq!(errors, vec![]);
+    assert_eq!(s.hostname, "nostromo");
+    assert_eq!(s.keyboard, "us");
+    assert_eq!(
+        s.timezone,
+        Timezone {
+            offset_minutes: 330
+        }
+    );
+    assert!(s.test_log_frames);
+    assert_eq!(s.test_crash_key, Some(CrashKey::F11));
+    for (zone, minutes, shown) in [
+        ("UTC", 0, "UTC"),
+        ("UTC+00:00", 0, "UTC"),
+        ("UTC-08:00", -480, "UTC-08:00"),
+        ("UTC+14:00", 840, "UTC+14:00"),
+        ("UTC-12:00", -720, "UTC-12:00"),
+        ("UTC+09:45", 585, "UTC+09:45"),
+    ] {
+        let (s, errors) = parse(&format!("timezone = {zone}\n"));
+        assert_eq!(errors, vec![], "{zone}");
+        assert_eq!(s.timezone.offset_minutes, minutes, "{zone}");
+        assert_eq!(s.timezone.to_string(), shown);
+    }
+    let (s, _) = parse("test_log_frames = no\ntest_crash_key = none\n");
+    assert!(!s.test_log_frames);
+    assert_eq!(s.test_crash_key, None);
+}
+
+/// Every error names its line, and the setting keeps its default (or the value before it):
+/// unknown keys, bad values, a key given twice, a line without `=`. Errors never stop the
+/// rest of the file.
+#[test]
+fn console_settings_errors_keep_defaults() {
+    use crate::console::{Settings, parse};
+    let cases: &[(&str, &str)] = &[
+        ("colour = blue", "unknown key `colour`"),
+        ("hostname = ", "no value"),
+        ("hostname = two words", "hostname"),
+        ("hostname = ünï", "hostname"),
+        ("hostname = abcdefghijklmnopqrstuvwxyz0123456", "hostname"),
+        ("keyboard = US!", "keyboard"),
+        ("timezone = Europe/Amsterdam", "timezone"),
+        ("timezone = UTC+5", "timezone"),
+        ("timezone = UTC+15:00", "timezone"),
+        ("timezone = UTC-12:01", "timezone"),
+        ("timezone = UTC+05:60", "timezone"),
+        ("timezone = UTC+0a:00", "timezone"),
+        ("test_log_frames = maybe", "test_log_frames"),
+        ("test_crash_key = f12", "test_crash_key"),
+        ("just words", "`key = value`"),
+        ("= yes", "`key = value`"),
+    ];
+    for &(line, reason) in cases {
+        // A good line after the bad one (of another key).
+        let (after, good) = if line.starts_with("keyboard") {
+            (
+                "hostname = nostromo",
+                Settings {
+                    hostname: "nostromo".into(),
+                    ..Settings::default()
+                },
+            )
+        } else {
+            (
+                "keyboard = de",
+                Settings {
+                    keyboard: "de".into(),
+                    ..Settings::default()
+                },
+            )
+        };
+        let text = format!("# first\n{line}\n{after}\n");
+        let (s, errors) = parse(&text);
+        assert_eq!(errors.len(), 1, "{line}: {errors:?}");
+        assert_eq!(errors[0].line, 2, "{line}");
+        assert!(
+            errors[0].reason.contains(reason),
+            "{line}: {:?} lacks {reason:?}",
+            errors[0].reason
+        );
+        // The line after the error still counts; everything else keeps its default.
+        assert_eq!(s, good, "{line}");
+    }
+    // Twice: the first stands, the second is the error.
+    let (s, errors) = parse("hostname = a\nhostname = b\n");
+    assert_eq!(s.hostname, "a");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].line, 2);
+    assert!(errors[0].reason.contains("twice"), "{:?}", errors[0]);
+    // 10 000 seeded inputs made of the grammar's own characters never panic.
+    const ALPHABET: &[u8] = b"ab=\n #+-:UTC09yesf1 \t";
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    for _ in 0..10_000 {
+        let len = (rng % 200) as usize;
+        let bytes: Vec<u8> = (0..len)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                ALPHABET[(rng % ALPHABET.len() as u64) as usize]
+            })
+            .collect();
+        let _ = parse(&String::from_utf8_lossy(&bytes));
+    }
+}
+
+/// The console settings each ramdisk carries load without an error, and only the consoles
+/// boot's turns the test settings on (desktop spec §8.1; plan 7c Global Constraints).
+#[test]
+fn shipped_console_conf_loads() {
+    use crate::console::{CrashKey, parse};
+    let (normal, errors) = parse(include_str!("../../../user/conf/console.conf"));
+    assert_eq!(errors, vec![]);
+    assert_eq!(
+        (normal.hostname.as_str(), normal.keyboard.as_str()),
+        ("sumi", "us")
+    );
+    assert_eq!(normal.timezone.offset_minutes, 0);
+    assert!(!normal.test_log_frames);
+    assert_eq!(normal.test_crash_key, None);
+    let (test, errors) = parse(include_str!("../../../user/testconf/console.conf"));
+    assert_eq!(errors, vec![]);
+    assert!(test.test_log_frames);
+    assert_eq!(test.test_crash_key, Some(CrashKey::F11));
+}
+
+/// The file's bytes, or why they could not be read, give the settings and the lines to log:
+/// one per problem, or one for a file that is missing, too long or not UTF-8 (ruling H22:
+/// `dispd` and `consoled` read the file the same way).
+#[test]
+fn console_load_reports_each_problem_once() {
+    use crate::console::{CrashKey, FILE_MAX, PATH, Settings, load};
+    let (s, lines) = load(Ok(b"hostname = nostromo\ntest_log_frames = yes\n".to_vec()));
+    assert_eq!(s.hostname, "nostromo");
+    assert!(s.test_log_frames);
+    assert!(lines.is_empty());
+    let (s, lines) = load(Ok(
+        b"hostname = a b\nbogus = 1\ntest_crash_key = f11\n".to_vec()
+    ));
+    assert_eq!(s.hostname, "sumi");
+    assert_eq!(s.test_crash_key, Some(CrashKey::F11));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("console.conf:1: "), "{lines:?}");
+    assert!(
+        lines[1].starts_with("console.conf:2: unknown key"),
+        "{lines:?}"
+    );
+    for (read, why) in [
+        (Err("not found".to_string()), "not found"),
+        (Ok(vec![b'#'; FILE_MAX + 1]), "longer than 4096 bytes"),
+        (Ok(vec![0xFF, b'\n']), "not UTF-8"),
+    ] {
+        let (s, lines) = load(read);
+        assert_eq!(s, Settings::default());
+        assert_eq!(
+            lines,
+            [format!("{PATH}: {why}; the defaults stand")],
+            "{why}"
+        );
+    }
+}
+
+/// Every `consoled` has a frames cap of its own that holds its history budget and the rest of
+/// it (plan 7c Task 5 fix round 1): 8192 frames for a console, 10240 for the log screen (its
+/// kept records too). The consoles' supervisor holds its five, and all six with `dispd` and
+/// `devd` at their caps leave at least 64 MiB of the root's frames to everything else.
+#[test]
+fn consoles_fit_the_memory() {
+    const CONSOLE_FRAMES: u64 = 8192;
+    const LOG_SCREEN_FRAMES: u64 = 10240;
+    const OTHERS_MIN: u64 = 16384;
+    for (name, text) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+        ),
+    ] {
+        let config = load(text).unwrap();
+        let mut sum = 0;
+        let mut consoles = 0;
+        for node in &config.nodes {
+            if node.program.as_deref() != Some("/boot/bin/consoled") {
+                continue;
+            }
+            let want = if node.args == ["log"] {
+                LOG_SCREEN_FRAMES
+            } else {
+                consoles += CONSOLE_FRAMES;
+                CONSOLE_FRAMES
+            };
+            assert_eq!(
+                node.limits.frames,
+                Some(Amount::Exact(want)),
+                "{name}: {}",
+                node.name
+            );
+            sum += want;
+        }
+        assert_eq!(sum, 5 * CONSOLE_FRAMES + LOG_SCREEN_FRAMES, "{name}");
+        let cap = |n: &str| {
+            exact(
+                config
+                    .nodes
+                    .iter()
+                    .find(|x| x.name == n)
+                    .unwrap()
+                    .limits
+                    .frames,
+            )
+        };
+        assert!(
+            cap("consoles") >= consoles,
+            "{name}: the supervisor holds its consoles"
+        );
+        let taken = sum + cap("dispd") + cap("devd");
+        assert!(
+            taken + OTHERS_MIN <= ROOT_FRAMES,
+            "{name}: {taken} frames of {ROOT_FRAMES}"
+        );
+    }
 }

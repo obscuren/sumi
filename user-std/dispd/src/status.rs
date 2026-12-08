@@ -1,0 +1,401 @@
+//! The status row (consoles spec §6.2 point 7, desktop spec §7.2; plan 7c Global
+//! Constraints): `BAR_HEIGHT_PX` (30) pixels at the bottom of the screen, `face` background,
+//! `ink` text in `font_mono` at `FONT_MONO_PX`, the text centred top to bottom:
+//!
+//! ```text
+//! ■ Sumi · sumi    1 [2] 3 4 5 │ 6 —   12 log            jeff · Sun 7 Dec 14:03
+//! ```
+//!
+//! The console in front is drawn inverted (`term_bg` on `term_fg`, one cell of it either side:
+//! `[2]` above); the seal `■` in `seal`; `12 log` in `ANSI[8]`, or `STATUS_WARN` while the log
+//! screen has unseen warnings (spec §7.4), and inverted while it is in front. While the screen
+//! in front has a mark (only `logind` and `privd` set one, through the marks connection),
+//! `■ login` or `■ admin` replaces `■ Sumi · sumi`. The user of the screen in front and the
+//! date and time are right-aligned, `TERM_PADDING_PX` from the edge; the left part starts as
+//! far from the left edge.
+
+use sumi_blit::Format;
+use sumi_glyphs::{GlyphCache, fill};
+use sumi_proto::screen::LOG_SCREEN;
+use sumi_style::{
+    ANSI, BAR_HEIGHT_PX, FACE, INK, INK_DIM, Rgb, SEAL, STATUS_WARN, TERM_BG, TERM_FG,
+    TERM_PADDING_PX,
+};
+
+use crate::state::{Mark, State};
+
+/// The font the row is drawn in (`font_mono`), built in.
+pub const FONT: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+
+/// A run of text on the row in one colour pair.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub text: String,
+    pub fg: Rgb,
+    pub bg: Rgb,
+    /// Drawn with one cell of its background either side (the screen in front); shown as
+    /// `[text]` by [`Row::left_text`].
+    pub boxed: bool,
+}
+
+impl Span {
+    fn plain(text: impl Into<String>, fg: Rgb) -> Span {
+        Span {
+            text: text.into(),
+            fg,
+            bg: FACE,
+            boxed: false,
+        }
+    }
+
+    /// In front: inverted, boxed.
+    fn front(text: impl Into<String>) -> Span {
+        Span {
+            text: text.into(),
+            fg: TERM_BG,
+            bg: TERM_FG,
+            boxed: true,
+        }
+    }
+
+    /// The cells it takes: one a character, and the two of its box.
+    fn cells(&self) -> usize {
+        self.text.chars().count() + if self.boxed { 2 } else { 0 }
+    }
+}
+
+/// The row: spans from the left edge, and spans ending at the right edge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Row {
+    pub left: Vec<Span>,
+    pub right: Vec<Span>,
+}
+
+fn text(spans: &[Span]) -> String {
+    let mut out = String::new();
+    for s in spans {
+        if s.boxed {
+            out.push('[');
+            out.push_str(&s.text);
+            out.push(']');
+        } else {
+            out.push_str(&s.text);
+        }
+    }
+    out
+}
+
+impl Row {
+    /// The left part as text (a boxed span in brackets).
+    pub fn left_text(&self) -> String {
+        text(&self.left)
+    }
+
+    /// The right part as text.
+    pub fn right_text(&self) -> String {
+        text(&self.right)
+    }
+}
+
+/// The row for `state`, the host name and the clock text ([`clock`]).
+pub fn row(state: &State, hostname: &str, clock: &str) -> Row {
+    let front = state.front();
+    let mut left = vec![Span::plain("■", SEAL)];
+    left.push(Span::plain(
+        match state.mark(front) {
+            Mark::None => format!(" Sumi · {hostname}"),
+            Mark::Login => " login".to_string(),
+            Mark::Admin => " admin".to_string(),
+        },
+        INK,
+    ));
+    left.push(Span::plain("    ", INK));
+    for n in 1..=5u8 {
+        if n > 1 {
+            left.push(Span::plain(" ", INK));
+        }
+        let label = n.to_string();
+        left.push(if n == front {
+            Span::front(label)
+        } else {
+            Span::plain(label, INK)
+        });
+    }
+    left.push(Span::plain(" │ ", INK_DIM));
+    left.push(Span::plain("6 —", INK_DIM));
+    left.push(Span::plain("   ", INK));
+    left.push(if front == LOG_SCREEN {
+        Span::front("12 log")
+    } else if state.unseen_count() > 0 {
+        Span::plain("12 log", STATUS_WARN)
+    } else {
+        Span::plain("12 log", ANSI[8])
+    });
+    let user = state.user(front);
+    let mut right = Vec::new();
+    if !user.is_empty() {
+        right.push(Span::plain(format!("{user} · "), INK));
+    }
+    right.push(Span::plain(clock, INK));
+    Row { left, right }
+}
+
+/// The pixel of `c` in `format`.
+fn pixel(format: Format, c: Rgb) -> u32 {
+    format.pixel(c.0, c.1, c.2)
+}
+
+/// Draws `row` across the `BAR_HEIGHT_PX` rows of `dst` (rows of `stride` pixels, `width` of
+/// them shown) from row `top`: the band in `face`, the text in `cache`'s cells, centred top to
+/// bottom, the left part `TERM_PADDING_PX` from the left edge and the right part as far from
+/// the right. Nothing outside the band is touched, whatever the sizes.
+pub fn draw(
+    row: &Row,
+    cache: &mut GlyphCache,
+    dst: &mut [u32],
+    stride: usize,
+    width: u32,
+    top: u32,
+) {
+    let format = cache.format();
+    let band = BAR_HEIGHT_PX as u32;
+    let width = width.min(stride as u32);
+    // Only the band's own rows: a smaller `dst` is cut.
+    let start = (top as usize).saturating_mul(stride).min(dst.len());
+    let end = (top as usize + BAR_HEIGHT_PX)
+        .saturating_mul(stride)
+        .min(dst.len());
+    let dst = &mut dst[start..end];
+    fill(dst, stride, 0, 0, width, band, pixel(format, FACE));
+    let (cw, ch) = cache.cell_size();
+    let y = band.saturating_sub(ch) / 2;
+    let pad = TERM_PADDING_PX as u32;
+    let mut draw_spans = |spans: &[Span], mut x: u32| {
+        for span in spans {
+            let (fg, bg) = (pixel(format, span.fg), pixel(format, span.bg));
+            let mut cell = |c: char, x: &mut u32| {
+                if *x + cw <= width {
+                    cache.draw(c, fg, bg, dst, stride, *x, y, 1);
+                }
+                *x = x.saturating_add(cw);
+            };
+            if span.boxed {
+                cell(' ', &mut x);
+            }
+            for c in span.text.chars() {
+                cell(c, &mut x);
+            }
+            if span.boxed {
+                cell(' ', &mut x);
+            }
+        }
+    };
+    draw_spans(&row.left, pad);
+    let right_cells: usize = row.right.iter().map(Span::cells).sum();
+    let right_w = (right_cells as u32).saturating_mul(cw);
+    if let Some(x) = width.checked_sub(pad.saturating_add(right_w)) {
+        draw_spans(&row.right, x);
+    }
+}
+
+/// The date and time of `unix_seconds` at `offset_minutes` from UTC, as the row shows them:
+/// `Sun 7 Dec 14:03`.
+pub fn clock(unix_seconds: i64, offset_minutes: i16) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let t = unix_seconds.saturating_add(i64::from(offset_minutes) * 60);
+    let days = t.div_euclid(86_400);
+    let secs = t.rem_euclid(86_400);
+    // 1970-01-01 was a Thursday.
+    let weekday = (days.rem_euclid(7) + 4) % 7;
+    // Days to the civil date (Howard Hinnant's `civil_from_days`), from 0000-03-01 in eras of
+    // 400 years; the year itself is not shown, so it is never formed (no overflow).
+    let z = days + 719_468;
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!(
+        "{} {} {} {:02}:{:02}",
+        DAYS[weekday as usize],
+        day,
+        MONTHS[(month - 1) as usize],
+        secs / 3600,
+        secs % 3600 / 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{Config, State};
+    use sumi_proto::OK;
+    use sumi_proto::input::{InputEvent, KEY};
+    use sumi_proto::screen::{LOG_SCREEN, MARK_LOGIN};
+    use sumi_style::{ANSI, FACE, INK, SEAL, STATUS_WARN, TERM_BG, TERM_FG};
+
+    /// Console 2 in front (Super+F2) with the user `jeff`; every screen attached.
+    fn state() -> State {
+        let mut s = State::new(Config {
+            width: 1920,
+            height: 1170,
+            full_height: 1200,
+            log_frames: false,
+            crash_key: false,
+        });
+        for n in [1u8, 2, 3, 4, 5, LOG_SCREEN] {
+            assert_eq!(s.attach(u64::from(n), n, [n; 16]), OK);
+        }
+        for (code, value) in [(0xE3, 1), (0x3B, 1), (0x3B, 0), (0xE3, 0)] {
+            s.input(&InputEvent {
+                time_ns: 0,
+                kind: KEY,
+                code,
+                value,
+            });
+        }
+        assert_eq!(s.set_user(&[2; 16], "jeff"), OK);
+        s.take();
+        assert_eq!(s.front(), 2);
+        s
+    }
+
+    fn span<'a>(row: &'a Row, text: &str) -> &'a Span {
+        row.left
+            .iter()
+            .chain(&row.right)
+            .find(|s| s.text.contains(text))
+            .unwrap_or_else(|| panic!("no span {text:?} in {row:?}"))
+    }
+
+    /// The spec's line, from a state: console 2 in front, `jeff` on 2, no unseen warnings;
+    /// with 3 unseen, `12 log` in the warning colour; with the login mark on 2, `■ login` on
+    /// the left.
+    #[test]
+    fn status_row_text() {
+        let mut s = state();
+        let clock = "Sun 7 Dec 14:03";
+        let r = row(&s, "sumi", clock);
+        assert_eq!(r.left_text(), "■ Sumi · sumi    1 [2] 3 4 5 │ 6 —   12 log");
+        assert_eq!(r.right_text(), "jeff · Sun 7 Dec 14:03");
+        assert_eq!(
+            format!("{}            {}", r.left_text(), r.right_text()),
+            "■ Sumi · sumi    1 [2] 3 4 5 │ 6 —   12 log            jeff · Sun 7 Dec 14:03"
+        );
+        assert_eq!(span(&r, "■").fg, SEAL);
+        let two = r.left.iter().find(|s| s.boxed).unwrap();
+        assert_eq!((two.text.as_str(), two.fg, two.bg), ("2", TERM_BG, TERM_FG));
+        assert_eq!(span(&r, "Sumi").fg, INK);
+        assert!(
+            r.left
+                .iter()
+                .chain(&r.right)
+                .filter(|s| !s.boxed)
+                .all(|s| s.bg == FACE)
+        );
+        assert_eq!(span(&r, "12 log").fg, ANSI[8]);
+        s.unseen(u64::from(LOG_SCREEN), 3);
+        let r = row(&s, "sumi", clock);
+        assert_eq!(span(&r, "12 log").fg, STATUS_WARN);
+        assert_eq!(s.set_mark(&[2; 16], MARK_LOGIN), OK);
+        let r = row(&s, "sumi", clock);
+        assert_eq!(r.left_text(), "■ login    1 [2] 3 4 5 │ 6 —   12 log");
+        assert_eq!(span(&r, "■").fg, SEAL);
+        // The mark is the screen in front's: console 3 has none.
+        let mut three = state();
+        assert_eq!(three.set_mark(&[3; 16], MARK_LOGIN), OK);
+        assert!(
+            row(&three, "sumi", clock)
+                .left_text()
+                .starts_with("■ Sumi · sumi")
+        );
+        // No user: the time alone; another host name.
+        let fresh = State::new(Config {
+            width: 1920,
+            height: 1170,
+            full_height: 1200,
+            log_frames: false,
+            crash_key: false,
+        });
+        let r = row(&fresh, "nostromo", clock);
+        assert_eq!(
+            r.left_text(),
+            "■ Sumi · nostromo    [1] 2 3 4 5 │ 6 —   12 log"
+        );
+        assert_eq!(r.right_text(), clock);
+        let _ = &mut three;
+    }
+
+    /// The log screen in front: `12 log` boxed, no console boxed.
+    #[test]
+    fn status_row_with_the_log_in_front() {
+        let mut s = state();
+        for (code, value) in [(0xE3, 1), (0x45, 1), (0x45, 0), (0xE3, 0)] {
+            s.input(&InputEvent {
+                time_ns: 0,
+                kind: KEY,
+                code,
+                value,
+            });
+        }
+        s.take();
+        let r = row(&s, "sumi", "x");
+        assert_eq!(r.left_text(), "■ Sumi · sumi    1 2 3 4 5 │ 6 —   [12 log]");
+        assert_eq!(r.right_text(), "x", "the log screen has no user");
+    }
+
+    /// The row fills its band in `face`, boxes the screen in front, and leaves everything
+    /// outside the band alone, even in a buffer too narrow or too short for it.
+    #[test]
+    fn row_draws_inside_its_band() {
+        let format = Format {
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+        };
+        let mut cache = GlyphCache::new(FONT, sumi_style::FONT_MONO_PX, format);
+        let (w, h) = (1000usize, 50usize);
+        let mut buf = vec![7u32; w * h];
+        let r = row(&state(), "sumi", "Mon 7 Dec 14:03");
+        draw(&r, &mut cache, &mut buf, w, w as u32, 10);
+        let face = pixel(format, FACE);
+        let band = 10..10 + BAR_HEIGHT_PX;
+        for (i, &p) in buf.iter().enumerate() {
+            if !band.contains(&(i / w)) {
+                assert_eq!(p, 7, "pixel {i} outside the band");
+            }
+        }
+        assert_eq!((buf[10 * w], buf[10 * w + w - 1]), (face, face));
+        assert!(buf.contains(&pixel(format, TERM_FG)), "the box of 2");
+        assert!(buf.contains(&pixel(format, SEAL)), "the seal");
+        // Too small: no panic.
+        let mut small = vec![0u32; 30 * 5];
+        draw(&r, &mut cache, &mut small, 30, 30, 2);
+        draw(&r, &mut cache, &mut small, 30, 9999, 9999);
+        draw(&r, &mut cache, &mut [], 0, 100, 0);
+    }
+
+    #[test]
+    fn clock_text() {
+        // 2026-12-07 14:03:00 UTC, a Monday; 2026-12-08 is a Tuesday.
+        assert_eq!(clock(1_796_652_180, 0), "Mon 7 Dec 14:03");
+        assert_eq!(clock(1_796_652_180 + 59, 0), "Mon 7 Dec 14:03");
+        assert_eq!(clock(1_796_738_580, 0), "Tue 8 Dec 14:03");
+        // An offset that crosses midnight: 23:30 UTC on 7 Dec at +05:30 is 05:00 on 8 Dec.
+        assert_eq!(clock(1_796_686_200, 330), "Tue 8 Dec 05:00");
+        assert_eq!(clock(1_796_686_200, -720), "Mon 7 Dec 11:30");
+        assert_eq!(clock(0, 0), "Thu 1 Jan 00:00");
+        assert_eq!(clock(-1, 0), "Wed 31 Dec 23:59");
+        // 29 February 2028.
+        assert_eq!(clock(1_835_395_200, 0), "Tue 29 Feb 00:00");
+        // Anything at all: no panic.
+        for t in [i64::MIN, i64::MAX, i64::MIN + 1] {
+            let _ = clock(t, 840);
+            let _ = clock(t, -720);
+        }
+    }
+}
