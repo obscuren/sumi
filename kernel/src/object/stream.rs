@@ -18,8 +18,11 @@
 //!   kernel buffer on the caller's stack, so the copy from or to user memory happens with no
 //!   spinning lock held and interrupts on, and the ring's lock is held only to copy one
 //!   round between the ring and that buffer: constant work, whatever the caller asked for
-//!   (invariant L7). A call takes at most `STREAM_CAPACITY / BOUNCE_BYTES` (16) rounds, plus
-//!   one when the ring wraps.
+//!   (invariant L7). A call moves at most what the ring held (a read) or had room for (a
+//!   write) when it began, so it takes at most [`ROUNDS_MAX`] (16) rounds, every one full but
+//!   the last, however fast a peer on another core keeps pace and however large `len` is
+//!   (review finding I1): the turn it holds, a Mutex a kill does not end, is given back
+//!   within that bound.
 //! - **A fault loses nothing** (pre-flight ruling F22; invariant W3's rule for ports, applied
 //!   to streams). The readers of one ring take turns ([`Core`]'s `readers`, a sleeping
 //!   [`Mutex`]): a round copies ring → buffer without consuming, then buffer → user, and
@@ -55,7 +58,7 @@
 //! by a notify reading the signals. A thread holds at most one of a stream's turns at a time,
 //! and nothing that blocks happens while it holds one: user copies never sleep (`usercopy`),
 //! and a round that finds no room or no bytes returns rather than waits. So a turn is given
-//! back within the system call that took it.
+//! back within the system call that took it, after at most [`ROUNDS_MAX`] rounds.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -72,6 +75,11 @@ use crate::sync::{IrqSpinLock, Mutex};
 
 /// The most bytes one round of a read or write moves through the kernel's buffer.
 pub const BOUNCE_BYTES: usize = 4096;
+/// The most rounds one read or write takes: it moves at most one ring's worth (what the ring
+/// held, or had room for, when the call began), in full rounds but the last. Only the tests
+/// use it as a number; the code keeps to it by moving at most one ring's worth.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))]
+pub const ROUNDS_MAX: usize = STREAM_CAPACITY.div_ceil(BOUNCE_BYTES);
 
 /// The headroom of a stream's shared state: the `Core` in its `Arc`, and its two observer
 /// lists.
@@ -292,7 +300,9 @@ impl End {
     }
 
     /// Writes up to `len` bytes into the peer's ring, as many as fit, and returns how many it
-    /// wrote. `source(at, buf)` fills `buf` with the bytes from offset `at` of what is
+    /// wrote: at most the room the ring had when the call began, so at most
+    /// [`ROUNDS_MAX`] rounds, however fast a reader makes room meanwhile (the next call takes
+    /// the rest). `source(at, buf)` fills `buf` with the bytes from offset `at` of what is
     /// written, one round of at most [`BOUNCE_BYTES`] at a time, with no spinning lock held
     /// (a system call copies from user memory there). Takes this ring's writer turn for the
     /// whole call, so its bytes go in together.
@@ -313,7 +323,9 @@ impl End {
         let _turn = self.core.writers[to].lock();
         let mut bounce = [0u8; BOUNCE_BYTES];
         let mut done = 0;
-        while done < len {
+        // Lowered to the room at the first round.
+        let mut limit = len;
+        while done < limit {
             let room = {
                 let state = self.core.state.lock();
                 if !state.open[to] {
@@ -324,9 +336,13 @@ impl End {
             if room == 0 {
                 return partial(done, Error::ShouldWait);
             }
+            if done == 0 {
+                limit = len.min(room);
+            }
             // The room only grows while this writer holds its turn (only reads change the
-            // ring meanwhile), so the round still fits when it goes in.
-            let round = &mut bounce[..room.min(BOUNCE_BYTES).min(len - done)];
+            // ring meanwhile), so it is at least `limit - done` now, and the round still fits
+            // when it goes in: every round but the last is a full one.
+            let round = &mut bounce[..BOUNCE_BYTES.min(limit - done)];
             if let Err(e) = source(done, round) {
                 return partial(done, e);
             }
@@ -351,7 +367,8 @@ impl End {
     }
 
     /// Reads up to `len` bytes from this end's ring and returns how many it read: what was
-    /// there, up to `len`. `sink(at, bytes)` takes the bytes for offset `at` of what is read,
+    /// there when the call began, up to `len`, so at most [`ROUNDS_MAX`] rounds, however fast
+    /// a writer adds bytes meanwhile (the next call takes them). `sink(at, bytes)` takes the bytes for offset `at` of what is read,
     /// one round of at most [`BOUNCE_BYTES`] at a time, with no spinning lock held (a system
     /// call copies to user memory there); the round leaves the ring only once `sink` took it.
     /// Takes this ring's reader turn for the whole call.
@@ -372,7 +389,9 @@ impl End {
         let _turn = self.core.readers[from].lock();
         let mut bounce = [0u8; BOUNCE_BYTES];
         let mut done = 0;
-        while done < len {
+        // Lowered to the bytes held at the first round.
+        let mut limit = len;
+        while done < limit {
             let n = {
                 let state = self.core.state.lock();
                 let ring = &state.rings[from];
@@ -384,7 +403,13 @@ impl End {
                     };
                     return partial(done, empty);
                 }
-                let n = ring.len.min(BOUNCE_BYTES).min(len - done);
+                if done == 0 {
+                    limit = len.min(ring.len);
+                }
+                // The bytes held only grow while this reader holds its turn (only writes
+                // change the ring meanwhile), so at least `limit - done` are there: every
+                // round but the last is a full one.
+                let n = BOUNCE_BYTES.min(limit - done);
                 // At most 4 KiB copied with interrupts off: constant work (L7).
                 ring.peek(&mut bounce[..n]);
                 n
@@ -456,10 +481,15 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     use sumi_abi::JobLimits;
 
     use super::*;
+    use crate::arch::x86_64::{percpu, smp};
     use crate::ktest::ktest;
+    use crate::sched::{self, ExitStatus};
+    use crate::time;
 
     fn job() -> crate::object::job::LiveJob {
         Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job")
@@ -589,5 +619,115 @@ mod tests {
         assert_eq!(read, Ok(BOUNCE_BYTES), "the first round was delivered");
         assert_eq!(b.read(&mut got[BOUNCE_BYTES..]), Ok(5000 - BOUNCE_BYTES));
         assert_eq!(got, bytes, "nothing lost, nothing twice");
+    });
+
+    /// The end [`peer`] reads or writes, and how it does.
+    static PEER: IrqSpinLock<Option<Arc<End>>> = IrqSpinLock::new(None);
+    /// Whether [`peer`] drains its end (else it fills it).
+    static PEER_DRAINS: AtomicBool = AtomicBool::new(false);
+    static PEER_STARTED: AtomicBool = AtomicBool::new(false);
+    static PEER_STOP: AtomicBool = AtomicBool::new(false);
+    /// The bytes [`peer`] moved.
+    static PEER_MOVED: AtomicUsize = AtomicUsize::new(0);
+
+    const SECOND: u64 = 1_000_000_000;
+
+    /// Keeps pace with the test from another core: reads (or writes) its end as fast as it
+    /// can until told to stop (at most 10 s).
+    fn peer() {
+        let end = PEER.lock().take().expect("an end");
+        let drains = PEER_DRAINS.load(Ordering::SeqCst);
+        let mut buf = [3u8; BOUNCE_BYTES];
+        let start = time::nanos_since_boot();
+        PEER_STARTED.store(true, Ordering::SeqCst);
+        while !PEER_STOP.load(Ordering::SeqCst) && time::nanos_since_boot() - start < 10 * SECOND {
+            let moved = if drains {
+                end.read(&mut buf)
+            } else {
+                end.write(&buf)
+            };
+            if let Ok(n) = moved {
+                PEER_MOVED.fetch_add(n, Ordering::SeqCst);
+            }
+            sched::yield_now();
+        }
+        drop(end);
+        sched::exit(0)
+    }
+
+    /// Starts [`peer`] on another core with `end`, and waits until it runs.
+    fn start_peer(end: Arc<End>, drains: bool) -> sched::ThreadId {
+        PEER_DRAINS.store(drains, Ordering::SeqCst);
+        PEER_STARTED.store(false, Ordering::SeqCst);
+        PEER_STOP.store(false, Ordering::SeqCst);
+        PEER_MOVED.store(0, Ordering::SeqCst);
+        *PEER.lock() = Some(end);
+        let here = interrupts::without_interrupts(percpu::index);
+        let there = (here + 1) % smp::cores();
+        let id = sched::spawn_kernel_on(there, peer, "stream-peer").expect("a thread");
+        let start = time::nanos_since_boot();
+        while !PEER_STARTED.load(Ordering::SeqCst) {
+            assert!(
+                time::nanos_since_boot() - start < 5 * SECOND,
+                "the peer never ran"
+            );
+            sched::sleep(1_000_000);
+        }
+        id
+    }
+
+    /// Stops [`peer`] and returns how many bytes it moved.
+    fn stop_peer(id: sched::ThreadId) -> usize {
+        PEER_STOP.store(true, Ordering::SeqCst);
+        assert_eq!(sched::join_within(id, 15 * SECOND), ExitStatus::Exited(0));
+        PEER_MOVED.load(Ordering::SeqCst)
+    }
+
+    ktest!(stream_call_bounded_by_one_ring, {
+        // Review finding I1: one call moves at most what the ring had room for (a write) or
+        // held (a read) at its first round, however fast a peer on another core keeps pace:
+        // at most 16 rounds, so a stream turn (an unkillable Mutex) is held for a bounded
+        // time whatever `len` asks. Each round here sleeps a little, so the peer has time to
+        // make room (or bytes) again before the next one.
+        let job = job();
+        let (a, b) = create(&job).expect("room for a stream");
+        let asked = 3 * STREAM_CAPACITY;
+
+        // A write of three rings' worth, `b` drained on another core meanwhile.
+        let id = start_peer(b.clone(), true);
+        let mut rounds = 0;
+        let wrote = a.write_with(asked, |_, buf| {
+            rounds += 1;
+            buf.fill(1);
+            sched::sleep(1_000_000);
+            Ok(())
+        });
+        let drained = stop_peer(id);
+        assert!(drained > 0, "the peer drained nothing meanwhile");
+        let wrote = wrote.expect("the write");
+        assert!(
+            wrote <= STREAM_CAPACITY && rounds <= ROUNDS_MAX,
+            "one write moved {wrote} bytes in {rounds} rounds"
+        );
+        // Empty the ring for the read.
+        while b.read(&mut [0; BOUNCE_BYTES]).is_ok() {}
+
+        // A read of three rings' worth from a full ring, refilled on another core meanwhile.
+        assert_eq!(a.write(&vec![2; STREAM_CAPACITY]), Ok(STREAM_CAPACITY));
+        let id = start_peer(a.clone(), false);
+        let mut rounds = 0;
+        let read = b.read_with(asked, |_, _| {
+            rounds += 1;
+            sched::sleep(1_000_000);
+            Ok(())
+        });
+        let filled = stop_peer(id);
+        assert!(filled > 0, "the peer filled nothing meanwhile");
+        let read = read.expect("the read");
+        assert!(
+            read <= STREAM_CAPACITY && rounds <= ROUNDS_MAX,
+            "one read moved {read} bytes in {rounds} rounds"
+        );
+        drop((a, b));
     });
 }

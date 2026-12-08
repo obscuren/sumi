@@ -712,8 +712,10 @@ pub const SYS_LOG_PANIC_REPORT: u64 = 65;
 pub const SYS_STREAM_CREATE: u64 = 66;
 /// `stream_write(h, ptr, len)`: writes as many of the `len` bytes at `ptr` as fit in the ring
 /// toward the peer of the stream end `h` (which needs [`rights::WRITE`]) and returns how many
-/// it wrote: all of them, or fewer if the ring fills (a partial write). The bytes of one call
-/// go in together, never interleaved with another writer's. `len` 0 writes nothing and
+/// it wrote: all of them, or fewer (a partial write), never more than the room the ring had
+/// when the call began (at most [`STREAM_CAPACITY`]), even if a reader makes more meanwhile;
+/// write the rest with another call. The bytes of one call go in together, never interleaved
+/// with another writer's. `len` 0 writes nothing and
 /// returns 0.
 ///
 /// Errors, in order: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if the range
@@ -723,8 +725,9 @@ pub const SYS_STREAM_CREATE: u64 = 66;
 /// never written).
 pub const SYS_STREAM_WRITE: u64 = 67;
 /// `stream_read(h, ptr, len)`: reads up to `len` bytes from the ring toward the stream end `h`
-/// (which needs [`rights::READ`]) into `ptr` and returns how many it read: what was there, up
-/// to `len`. `len` 0 reads nothing and returns 0.
+/// (which needs [`rights::READ`]) into `ptr` and returns how many it read: what was there when
+/// the call began, up to `len` (so at most [`STREAM_CAPACITY`]), even if a writer adds more
+/// meanwhile. `len` 0 reads nothing and returns 0.
 ///
 /// Errors, in order: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if the range
 /// leaves user space; `ShouldWait` if the ring is empty and the peer lives; `PeerClosed` if

@@ -352,7 +352,7 @@ pub fn stream_write(h: Handle, bytes: &[u8]) -> Result<usize, Error> {
 /// The raw `stream_write(h, ptr, len)` system call, with any arguments: returns the count or
 /// a negative [`Error`] code.
 pub fn stream_write_raw(h: Handle, ptr: u64, len: u64) -> i64 {
-    syscall3(SYS_STREAM_WRITE, h.0, ptr, len)
+    syscall6(SYS_STREAM_WRITE, [h.0, ptr, len, 0, 0, 0])
 }
 
 /// Reads what the stream end `h` has waiting into `buf`, up to its length; returns how much

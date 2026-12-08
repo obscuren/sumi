@@ -2353,10 +2353,42 @@ pub(crate) mod tests {
         }
     }
 
+    /// Checks what two `streamwriter`s wrote: 100-byte records, each one writer's call whole
+    /// (its letter, its number as a digit, the letter 98 times), each writer's numbered 0 to
+    /// 9 in order. Returns the letters of the records, in the order they arrived.
+    fn writer_records(got: &[u8]) -> alloc::vec::Vec<u8> {
+        assert_eq!(got.len() % 100, 0, "{} bytes: not whole records", got.len());
+        let mut next = [b'0'; 2];
+        got.chunks(100)
+            .enumerate()
+            .map(|(i, record)| {
+                let letter = record[0];
+                let which = match letter {
+                    b'a' => 0,
+                    b'b' => 1,
+                    _ => panic!("record {i} starts with {letter:#x}"),
+                };
+                assert_eq!(
+                    record[1], next[which],
+                    "record {i}: {} out of order",
+                    letter as char
+                );
+                assert!(
+                    record[2..].iter().all(|&c| c == letter),
+                    "record {i}: another call's bytes inside it"
+                );
+                next[which] += 1;
+                letter
+            })
+            .collect()
+    }
+
     ktest!(stream_eof_after_every_writer, {
         // Review Focus 3: a pipe's write end duplicated into two processes. The reader sees
         // end of input only once both writers are gone, and the 2000 bytes they wrote, each
-        // writer's in order.
+        // writer's in order: each writes ten numbered 100-byte records, one per call, so the
+        // order and the promise that one call's bytes never interleave with another writer's
+        // (`SYS_STREAM_WRITE`) can both fail.
         let job = child_job();
         let (w, r) = stream::create(&job).expect("room for a stream");
 
@@ -2370,7 +2402,7 @@ pub(crate) mod tests {
         assert_eq!(ended_within(&a, 60), Some(Exited(0)), "writer a");
         let mut got = alloc::vec::Vec::new();
         read_stream(&r, &mut got, Error::ShouldWait);
-        assert_eq!(got, [b'a'; 1000]);
+        assert_eq!(writer_records(&got), [b'a'; 10]);
         assert_eq!(
             r.read(&mut [0; 1]),
             Err(Error::ShouldWait),
@@ -2380,12 +2412,13 @@ pub(crate) mod tests {
         drop(go);
         read_stream(&r, &mut got, Error::PeerClosed);
         assert_eq!(ended_within(&b, 60), Some(Exited(0)), "writer b");
-        assert_eq!(got.len(), 2000);
-        assert!(got[1000..].iter().all(|&c| c == b'b'));
+        let mut letters = [b'a'; 20];
+        letters[10..].fill(b'b');
+        assert_eq!(writer_records(&got), letters);
         drop((a, b, r));
 
-        // At once: both write together; every byte arrives, each writer's in order (one
-        // letter each: only the count can show it), and end of input after both.
+        // At once: both write together; every record arrives whole, each writer's in order,
+        // and end of input after both.
         let (w, r) = stream::create(&job).expect("room for a stream");
         let a = start_writer(&job, &w, "a", None);
         let b = start_writer(&job, &w, "b", None);
@@ -2395,8 +2428,9 @@ pub(crate) mod tests {
         assert_eq!(ended_within(&a, 60), Some(Exited(0)), "writer a");
         assert_eq!(ended_within(&b, 60), Some(Exited(0)), "writer b");
         assert_eq!(got.len(), 2000);
-        assert_eq!(got.iter().filter(|&&c| c == b'a').count(), 1000);
-        assert_eq!(got.iter().filter(|&&c| c == b'b').count(), 1000);
+        let letters = writer_records(&got);
+        assert_eq!(letters.iter().filter(|&&c| c == b'a').count(), 10);
+        assert_eq!(letters.iter().filter(|&&c| c == b'b').count(), 10);
         drop((a, b, r));
         crate::mm::heap::settle_releases();
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
