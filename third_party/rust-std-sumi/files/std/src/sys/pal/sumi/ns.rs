@@ -19,7 +19,8 @@
 //!   a late reply, is dropped). One thread at a time makes requests on a connection: its
 //!   owner (`File`, `ReadDir`, stdin) holds a lock or a `&mut` while it does.
 //! - **Waits** have no deadline, as a read of a file does not on Unix; a server that is gone
-//!   ends them (`PeerClosed`, `BrokenPipe`).
+//!   ends them (`PeerClosed`, `BrokenPipe`). The one exception is the PAL's own read of the
+//!   wall clock (`time.rs`, ruling H20), which uses [`open_until`] and [`call_until`].
 //! - **Statuses** map to `io::ErrorKind`s ([`status_error`]).
 
 use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
@@ -73,6 +74,12 @@ pub fn open_resolved(path: &str) -> io::Result<(OwnedHandle, u32)> {
 
 /// [`open_resolved`] with the `Open` flags `flags` (`std::os::sumi::ns::open`'s).
 pub fn open_flags(path: &str, flags: u32) -> io::Result<(OwnedHandle, u32)> {
+    open_until(path, flags, WAIT_FOREVER)
+}
+
+/// [`open_flags`] giving up (`TimedOut`) once the monotonic clock reaches `deadline`
+/// ([`WAIT_FOREVER`]: never). Only the PAL's own clock read uses a deadline (ruling H20).
+pub(crate) fn open_until(path: &str, flags: u32, deadline: u64) -> io::Result<(OwnedHandle, u32)> {
     let Some(root) = startup::std_handle(startup::NS) else {
         return Err(io::const_error!(
             io::ErrorKind::NotFound,
@@ -93,9 +100,9 @@ pub fn open_flags(path: &str, flags: u32) -> io::Result<(OwnedHandle, u32)> {
     );
     // On success the server end has left this process (a failed write leaves it here, and
     // dropping it closes it).
-    write_waiting(root, &msg[..n], &[server.sys()])?;
+    write_waiting(root, &msg[..n], &[server.sys()], deadline)?;
     let _ = server.into_raw();
-    let kind = await_on_open(client.sys())?;
+    let kind = await_on_open(client.sys(), deadline)?;
     Ok((client, kind))
 }
 
@@ -103,13 +110,13 @@ pub fn open_flags(path: &str, flags: u32) -> io::Result<(OwnedHandle, u32)> {
 /// `CHANNEL_QUEUE_MAX` (64) messages, and every thread writes its `Open` there without a lock
 /// (ruling G13), so many threads opening while the namespace service lags can find it full
 /// (`ShouldWait`): the write then waits for room (`SIG_WRITABLE`, raised as the queue drains)
-/// and is tried again, with no deadline, as `std`'s other waits. A gone service ends it
-/// (`PeerClosed`). The handles stay here until a write succeeds.
-fn write_waiting(root: Handle, bytes: &[u8], handles: &[Handle]) -> io::Result<()> {
+/// and is tried again, with no deadline (`deadline` is [`WAIT_FOREVER`]), as `std`'s other
+/// waits. A gone service ends it (`PeerClosed`). The handles stay here until a write succeeds.
+fn write_waiting(root: Handle, bytes: &[u8], handles: &[Handle], deadline: u64) -> io::Result<()> {
     loop {
         match sumi_sys::channel_write(root, bytes, handles) {
             Err(Error::ShouldWait) => {
-                sumi_sys::wait_one(root, SIG_WRITABLE | SIG_PEER_CLOSED, WAIT_FOREVER)
+                sumi_sys::wait_one(root, SIG_WRITABLE | SIG_PEER_CLOSED, deadline)
                     .map_err(error)?;
             }
             result => return result.map_err(error),
@@ -118,7 +125,7 @@ fn write_waiting(root: Handle, bytes: &[u8], handles: &[Handle]) -> io::Result<(
 }
 
 /// Waits for the `OnOpen` on a new connection: the node's kind, or the open's status.
-fn await_on_open(client: Handle) -> io::Result<u32> {
+fn await_on_open(client: Handle, deadline: u64) -> io::Result<u32> {
     let mut buf = [0u8; 64];
     let mut handles = [Handle(0); MSG_MAX_HANDLES];
     loop {
@@ -135,7 +142,7 @@ fn await_on_open(client: Handle) -> io::Result<u32> {
                 };
             }
             Err(Error::ShouldWait) => {
-                sumi_sys::wait_one(client, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)
+                sumi_sys::wait_one(client, SIG_READABLE | SIG_PEER_CLOSED, deadline)
                     .map_err(error)?;
             }
             // Larger than any `OnOpen`: the connection is dropped with it.
@@ -158,8 +165,18 @@ static NEXT_TXID: AtomicU32 = AtomicU32::new(1);
 /// `reply`; the reply's length. A reply whose status is not `OK` is that status's error. Any
 /// handles that come with the reply are closed.
 pub(crate) fn call(conn: Handle, request: &mut [u8], reply: &mut [u8]) -> io::Result<usize> {
+    call_until(conn, request, reply, WAIT_FOREVER)
+}
+
+/// [`call`], giving up (`TimedOut`) once the monotonic clock reaches `deadline`.
+pub(crate) fn call_until(
+    conn: Handle,
+    request: &mut [u8],
+    reply: &mut [u8],
+    deadline: u64,
+) -> io::Result<usize> {
     let mut handles = [Handle(0); MSG_MAX_HANDLES];
-    let (len, count) = call_with(conn, request, None, reply, &mut handles)?;
+    let (len, count) = call_with(conn, request, None, reply, &mut handles, deadline)?;
     close(&handles[..count]);
     Ok(len)
 }
@@ -173,6 +190,7 @@ fn call_with(
     give: Option<OwnedHandle>,
     reply: &mut [u8],
     keep: &mut [Handle; MSG_MAX_HANDLES],
+    deadline: u64,
 ) -> io::Result<(usize, usize)> {
     let txid = loop {
         // Relaxed: only uniqueness matters, which the atomic increment gives on any core.
@@ -204,7 +222,7 @@ fn call_with(
                 (info.handles as usize).min(MSG_MAX_HANDLES),
             ),
             Err(Error::ShouldWait) => {
-                sumi_sys::wait_one(conn, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)
+                sumi_sys::wait_one(conn, SIG_READABLE | SIG_PEER_CLOSED, deadline)
                     .map_err(error)?;
                 continue;
             }
@@ -246,6 +264,7 @@ pub(crate) fn get_vmo(conn: Handle) -> io::Result<(OwnedHandle, u64)> {
         Some(quota),
         &mut reply,
         &mut handles,
+        WAIT_FOREVER,
     )?;
     let got: Vec<OwnedHandle> = handles[..count]
         .iter()

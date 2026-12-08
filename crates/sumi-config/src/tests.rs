@@ -1125,8 +1125,8 @@ fn reserves_fit_catches_what_does_not() {
 fn shipped_drivers_conf_loads() {
     let drivers = load_drivers(include_str!("../../../user/conf/drivers.conf")).unwrap();
     let names: Vec<&str> = drivers.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["i8042", "virtio-blk"]);
-    let blk = &drivers.nodes[1];
+    assert_eq!(names, ["i8042", "rtc", "virtio-blk"]);
+    let blk = &drivers.nodes[2];
     assert_eq!(
         blk.matches,
         Some(Match::Pci {
@@ -1164,6 +1164,19 @@ fn shipped_drivers_conf_loads() {
     assert_eq!(i8042.restart, Restart::Always);
     // A driver gets an empty namespace.
     assert!(i8042.view_keeps().is_empty());
+    // The clock driver (plan 7c Task 1): the CMOS ports, no interrupt, one node.
+    let rtc = &drivers.nodes[1];
+    assert_eq!(rtc.matches, Some(Match::Isa("rtc".to_string())));
+    assert_eq!(rtc.program.as_deref(), Some("/boot/bin/rtc"));
+    assert_eq!(rtc.publish, [("rtc".to_string(), "/dev/rtc0".to_string())]);
+    assert_eq!(rtc.limits.max_priority, Some(20));
+    assert_eq!(rtc.limits.reserve_frames, Some(Amount::Exact(32)));
+    assert_eq!(
+        rtc.limits.reserve_kernel_bytes,
+        Some(Amount::Exact(128 << 10))
+    );
+    assert_eq!(rtc.restart, Restart::Always);
+    assert!(rtc.view_keeps().is_empty());
 }
 
 /// A service's `publish` may hold node pairs beside at most one bare path (hardening spec §5:

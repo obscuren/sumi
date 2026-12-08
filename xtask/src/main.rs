@@ -408,6 +408,12 @@ const I8042_BOUND: qemu::Step = qemu::Step::Seen {
     text: "i8042 → /dev/kbd0 /dev/mouse0",
 };
 
+/// The line the device manager logs once the clock driver runs and `/dev/rtc0` is bound.
+const RTC_BOUND: qemu::Step = qemu::Step::Seen {
+    tag: "devd",
+    text: "rtc → /dev/rtc0",
+};
+
 /// The lines the device manager and the disk driver log once the virtio disk is up and bound.
 const BLK_BOUND: qemu::Step = qemu::Step::Seen {
     tag: "devd",
@@ -443,6 +449,7 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         text: "namespace up",
     },
     I8042_BOUND,
+    RTC_BOUND,
     BLK_BOUND,
     BLK_UP,
     qemu::Step::Seen {
@@ -571,6 +578,7 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         text: "hogs crashed (exited with 3)",
     },
     I8042_BOUND,
+    RTC_BOUND,
     BLK_BOUND,
     BLK_UP,
     // Plan 7b: a `std` program started by a supervisor, with and without `args`, and (by

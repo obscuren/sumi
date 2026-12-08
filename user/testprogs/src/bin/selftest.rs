@@ -147,6 +147,10 @@
 //!     shows `i8042` running with a new pid within 10 s; a second `Restart { "i8042" }` on
 //!     the grant is `ACCESS_DENIED`. Last, with the grant and every connection closed, this
 //!     app again gets exactly 64 `/svc/devices` connections: nothing stayed counted.
+//! 19. `rtc_time` (plan 7c Task 1): `GetTime` on `/dev/rtc0` answers a `Time` whose year
+//!     (from the seconds) is at least 2026 and whose nanoseconds are 0; a second `GetTime` is
+//!     not earlier than the first; an `Echo` on the same connection is `UNSUPPORTED`. A
+//!     second connection reads the clock too (any number of readers).
 //!
 //! Bootstrap: `debug_log`, `ns` (`/boot /svc /dev /admin/devices`), `job` (its own).
 //!
@@ -170,6 +174,7 @@ use sumi_proto::echo::Echo;
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::input::{self, Events, InputEvent};
 use sumi_proto::keeper::Keep;
+use sumi_proto::rtc::{GetTime, Time};
 use sumi_proto::startup::Startup;
 use sumi_proto::{
     BAD_PATH, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error, kind,
@@ -2237,6 +2242,86 @@ fn grant_once(env: &Env) -> Result<(), String> {
     filled
 }
 
+/// The year of a Unix time in seconds (the days-to-civil algorithm, as `sumi-rtc` has it the
+/// other way round).
+fn year_of(unix: i64) -> i64 {
+    let z = unix.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    yoe + era * 400 + i64::from(month <= 2)
+}
+
+/// One `GetTime` on `conn`.
+fn get_time(conn: Handle) -> Result<Time, String> {
+    let mut request = [0u8; HEADER_LEN];
+    let n = GetTime
+        .encode(&mut request)
+        .map_err(|s| format!("encode GetTime: {}", st(s)))?;
+    let mut reply = [0u8; 64];
+    let info = call(
+        conn,
+        &mut request[..n],
+        &[],
+        &mut reply,
+        &mut [],
+        deadline(),
+    )
+    .map_err(|e| format!("GetTime: {e:?}"))?;
+    Time::decode(&reply[..(info.bytes as usize).min(reply.len())])
+        .map_err(|s| format!("GetTime reply: {}", st(s)))
+}
+
+fn rtc_time(env: &Env) -> Result<(), String> {
+    let conn = open(env, "/dev/rtc0")?;
+    let other = open(env, "/dev/rtc0");
+    let result = (|| {
+        let first = get_time(conn)?;
+        let year = year_of(first.unix_seconds);
+        ensure(year >= 2026, || {
+            format!("the clock says year {year} ({first:?})")
+        })?;
+        ensure(first.nanos == 0, || format!("nanoseconds in {first:?}"))?;
+        let second = get_time(conn)?;
+        ensure(second.unix_seconds >= first.unix_seconds, || {
+            format!("the clock went back: {first:?} then {second:?}")
+        })?;
+        let other = other.as_ref().map_err(String::clone)?;
+        let third = get_time(*other)?;
+        ensure(third.unix_seconds >= second.unix_seconds, || {
+            format!("a second reader: {second:?} then {third:?}")
+        })?;
+        // A request the clock does not serve.
+        let mut request = vec![0u8; HEADER_LEN + 8];
+        let n = Echo { bytes: b"x" }
+            .encode(&mut request)
+            .map_err(|s| format!("encode Echo: {}", st(s)))?;
+        let mut reply = [0u8; 64];
+        let info = call(
+            conn,
+            &mut request[..n],
+            &[],
+            &mut reply,
+            &mut [],
+            deadline(),
+        )
+        .map_err(|e| format!("Echo: {e:?}"))?;
+        let header = Header::decode(&reply[..(info.bytes as usize).min(reply.len())])
+            .map_err(|s| format!("Echo reply: {}", st(s)))?;
+        ensure(header.status == UNSUPPORTED, || {
+            format!("an Echo on the clock gave {}", st(header.status))
+        })
+    })();
+    close(&[conn]);
+    if let Ok(other) = other {
+        close(&[other]);
+    }
+    result
+}
+
 #[unsafe(no_mangle)]
 fn main() -> i64 {
     let mut boot = bootstrap();
@@ -2253,7 +2338,7 @@ fn main() -> i64 {
         job,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 26] = [
+    let checks: [(&str, Check); 27] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
         ("startup_message", startup_message),
@@ -2280,6 +2365,7 @@ fn main() -> i64 {
         ("driver_restart", driver_restart),
         ("default_cap_and_frames_cap", default_cap_and_frames_cap),
         ("grant_once", grant_once),
+        ("rtc_time", rtc_time),
     ];
     let mut failed: Vec<&str> = Vec::new();
     for (name, check) in checks {

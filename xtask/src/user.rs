@@ -104,6 +104,13 @@ const PROGRAMS: &[Program] = &[
         initrd: Some(("bin/i8042", Ramdisk::All)),
     },
     Program {
+        package: "rtc",
+        bin: "rtc",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        initrd: Some(("bin/rtc", Ramdisk::All)),
+    },
+    Program {
         package: "virtio-blk",
         bin: "virtio-blk",
         toolchain: Toolchain::Stable,

@@ -227,7 +227,8 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   waits for `SIG_WRITABLE` and is written again, never failing with `WouldBlock`
   (`opens_outrun_the_queue`: 80 opens at once). Requests on an opened connection (`Stat`,
   `Read`, `ReadDir`, `GetVmo`) carry a fresh `txid`, and a reply with another one is dropped.
-  Waits have no deadline, as a read on Unix; a server that is gone ends them. Statuses map to
+  Waits have no deadline, as a read on Unix; a server that is gone ends them (the one
+  exception is the wall-clock read, see Time). Statuses map to
   `ErrorKind`s:
   `NOT_FOUND` `NotFound`, `NOT_DIR` `NotADirectory`, `BAD_PATH` `InvalidInput`,
   `ACCESS_DENIED` `PermissionDenied`, `UNSUPPORTED` `Unsupported`, `BUSY` `ResourceBusy`,
@@ -274,8 +275,15 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   a fresh root connection each call. `std-rules` links it, and its `one_heap` checks that a
   block straight from `std`'s heap is still given apart from the global allocations and
   `sumi-rt`'s.
-- **Time.** `Instant` and `SystemTime` are `clock_get`'s monotonic time since boot;
-  `SystemTime` is `UNIX_EPOCH` plus it until plan 7c's real-time clock.
+- **Time.** `Instant` is `clock_get`'s monotonic time since boot. `SystemTime::now()` is the
+  wall clock: the first call in a process reads `/dev/rtc0` (`GetTime`, plan 7c Task 1) once,
+  under a `OnceLock`, and every call is that reading less the monotonic time then, plus the
+  monotonic time now. The read (the open and the request together) has a deadline of 1 s
+  (ruling H20: a clock read must not block a program, so `ns.rs` has `open_until` and
+  `call_until`, the only waits with a deadline); a missing `ns` or `/dev/rtc0`, a gone or slow
+  driver, or an answer that is no time falls back to `UNIX_EPOCH` plus the monotonic clock,
+  quietly, and the `OnceLock` keeps that answer: such a process keeps 1970 times until it
+  restarts. The CMOS clock counts whole seconds and the driver assumes years 2000 to 2099.
 - **Threads** (`thread.rs`). `Thread::new` maps one memory object in `std`'s region: the
   stack (the asked size in whole pages, at least 16 KiB; `std`'s default is 64 KiB, the
   main thread's size), then the thread-local area (`.tdata` copied, `.tbss` zeroed, the

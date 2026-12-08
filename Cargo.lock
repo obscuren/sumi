@@ -160,6 +160,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtc"
+version = "0.1.0"
+dependencies = [
+ "sumi-proto",
+ "sumi-rt",
+ "sumi-rtc",
+]
+
+[[package]]
 name = "rustc-std-workspace-alloc"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -337,6 +346,10 @@ dependencies = [
  "sumi-sys",
  "sumi-virtio",
 ]
+
+[[package]]
+name = "sumi-rtc"
+version = "0.1.0"
 
 [[package]]
 name = "sumi-style"

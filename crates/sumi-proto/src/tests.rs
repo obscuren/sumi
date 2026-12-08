@@ -20,6 +20,7 @@ use crate::file::{GetVmo, GetVmoReply, Read, ReadReply, Stat, StatReply};
 use crate::header::{self, HEADER_LEN, Header};
 use crate::input::{self, Events, InputEvent};
 use crate::keeper::{HowMuch, HowMuchReply, Keep};
+use crate::rtc::{GetTime, Time};
 use crate::startup::{STARTUP_COUNT_MAX, Startup, split_bootstrap};
 use crate::{BAD_MESSAGE, BAD_PATH, NAME_MAX, OK, PATH_MAX, Status, from_error, kind, path};
 
@@ -265,6 +266,7 @@ fn ordinals() {
     );
     assert_eq!(devices::ACTION_RESTART, 1);
     assert_eq!(crate::echo::ECHO, 0x600);
+    assert_eq!(crate::rtc::GET_TIME, 0xE00);
     assert_eq!(
         [crate::keeper::KEEP, crate::keeper::HOW_MUCH],
         [0x700, 0x701]
@@ -409,6 +411,15 @@ fn every_message_has_its_ordinal() {
         crate::keeper::KEEP
     );
     assert_eq!(one(&|b| HowMuch.encode(b)), crate::keeper::HOW_MUCH);
+    assert_eq!(one(&|b| GetTime.encode(b)), crate::rtc::GET_TIME);
+    assert_eq!(
+        one(&|b| Time {
+            unix_seconds: 1,
+            nanos: 2
+        }
+        .encode(b)),
+        crate::rtc::GET_TIME
+    );
     assert_eq!(
         one(&|b| HowMuchReply { pages: 3 }.encode(b)),
         crate::keeper::HOW_MUCH
@@ -1073,6 +1084,41 @@ fn echo_and_keeper() {
     check_message!(73, HowMuch, HowMuch);
     check_message!(74, HowMuchReply, HowMuchReply { pages: 3 });
     assert_eq!(Keep::HANDLES, 1);
+}
+
+#[test]
+fn rtc_round_trips() {
+    check_message!(75, GetTime, GetTime);
+    check_message!(
+        76,
+        Time,
+        Time {
+            unix_seconds: 1_796_652_189,
+            nanos: 999_999_999
+        }
+    );
+    check_message!(
+        77,
+        Time,
+        Time {
+            unix_seconds: i64::MIN,
+            nanos: 0
+        }
+    );
+    // Nanoseconds past a second: refused both ways.
+    let bad = Time {
+        unix_seconds: 0,
+        nanos: 1_000_000_000,
+    };
+    let mut buf = [0u8; 64];
+    assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE));
+    let ok = Time {
+        unix_seconds: 0,
+        nanos: 0,
+    };
+    let n = ok.encode(&mut buf).expect("encodes");
+    buf[n - 4..n].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+    assert_eq!(Time::decode(&buf[..n]), Err(BAD_MESSAGE));
 }
 
 #[test]

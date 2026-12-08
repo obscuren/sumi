@@ -12,13 +12,14 @@
 //! 2. Enumerates PCI and logs every function it finds ([`pci`]). `pci:VVVV:DDDD` matches the
 //!    first function with that vendor and device id; only modern virtio functions (vendor
 //!    0x1af4, devices 0x1040–0x107f) are driven (any other is logged and not started).
-//!    `isa:i8042` matches the PS/2 controller, assumed at its fixed ports (the driver's own
-//!    self-test decides whether it is there).
+//!    `isa:i8042` matches the PS/2 controller and `isa:rtc` the CMOS clock, assumed at their
+//!    fixed ports (the driver's own self-test decides whether it is there).
 //! 3. Supervises the matched drivers (`sumi_rt::supervise`, not escalating). Before each
 //!    start it builds the device's objects, retrying `Busy` from any create call (the
 //!    previous instance's objects may still be closing; carried item 1) every 50 ms, doubling,
 //!    for up to 2 s:
 //!    - `isa:i8042`: I/O ports 0x60 and 0x64, one object each, and ISA interrupts 1 and 12.
+//!    - `isa:rtc`: I/O ports 0x70 and 0x71, one object over both, and no interrupt.
 //!    - A virtio function ([`virtio_objects`]): its DMA object first (kept; the driver gets a
 //!      `WRITE | TRANSFER` duplicate), its configuration space, its BARs sized with decoding
 //!      off, an MMIO object per memory BAR, one MSI interrupt, MSI-X on, the device reset
@@ -113,6 +114,9 @@ const I8042_DATA: u16 = 0x60;
 const I8042_COMMAND: u16 = 0x64;
 const I8042_KEYBOARD_IRQ: u64 = 1;
 const I8042_MOUSE_IRQ: u64 = 12;
+/// The CMOS clock's index and data ports (`isa:rtc`): one object over both, no interrupt.
+const RTC_PORTS: u16 = 0x70;
+const RTC_PORT_COUNT: u16 = 2;
 
 fn close(handles: &[Handle]) {
     for &h in handles {
@@ -133,6 +137,8 @@ const PAGE: u64 = 4096;
 enum Device {
     /// The PS/2 controller (`isa:i8042`).
     I8042,
+    /// The CMOS real-time clock (`isa:rtc`).
+    Rtc,
     /// A modern virtio PCI function.
     Virtio(pci::Function),
 }
@@ -142,6 +148,7 @@ impl Device {
     fn describe(&self) -> String {
         match self {
             Device::I8042 => String::from("isa i8042"),
+            Device::Rtc => String::from("isa rtc"),
             Device::Virtio(f) => {
                 format!("pci {} {:04x}:{:04x}", pci::Bdf(f.bdf), f.vendor, f.device)
             }
@@ -216,6 +223,27 @@ fn i8042_objects(ctx: &Ctx, hw: Handle) -> Result<(DeviceInfo, Vec<Handle>), Err
         return Err(e);
     }
     Ok((info, made))
+}
+
+/// The CMOS clock's objects: one I/O port object over ports 0x70 and 0x71 (the index and the
+/// data port), and no interrupt. Nothing else of the CMOS is reachable: no other port.
+fn rtc_objects(ctx: &Ctx, hw: Handle) -> Result<(DeviceInfo, Vec<Handle>), Error> {
+    let info = DeviceInfo {
+        bus: Bus::Isa {
+            name: IsaName::new("rtc").ok_or(Error::Invalid)?,
+        },
+        bars: [Bar::default(); BARS],
+        msix: None,
+        msi: None,
+        n_mmio: 0,
+        n_irq: 0,
+        has_dma: false,
+        n_io: 1,
+    };
+    let ports = retry_busy(ctx, "I/O ports 0x70-0x71", || {
+        ioport_create(hw, RTC_PORTS, RTC_PORT_COUNT)
+    })?;
+    Ok((info, vec![ports]))
 }
 
 /// Resets the virtio device whose BARs are `bars` and whose structures `caps` describes
@@ -403,6 +431,10 @@ impl Hooks for Drivers {
         let (info, handles, kept) = match self.devices.get(i) {
             Some(Device::I8042) => {
                 let (info, handles) = i8042_objects(ctx, self.hw).map_err(failed)?;
+                (info, handles, None)
+            }
+            Some(Device::Rtc) => {
+                let (info, handles) = rtc_objects(ctx, self.hw).map_err(failed)?;
                 (info, handles, None)
             }
             Some(Device::Virtio(f)) => {
@@ -713,6 +745,7 @@ fn matched(log: Handle, nodes: Vec<Node>, found: &[pci::Function]) -> (Vec<Node>
     for node in nodes {
         let device = match &node.matches {
             Some(Match::Isa(name)) if name == "i8042" => Some(Device::I8042),
+            Some(Match::Isa(name)) if name == "rtc" => Some(Device::Rtc),
             Some(Match::Isa(name)) => {
                 let _ = debug_format(log, format_args!("{}: no ISA device {name}", node.name));
                 None
