@@ -2579,6 +2579,22 @@ pub(crate) mod tests {
         count(page) == first
     }
 
+    /// Whether the counter on `page`, run by `thread`, has stopped: within 10 s (long, for
+    /// TCG) `thread` is blocked, and then three reads of the counter, 50 ms apart, are the same.
+    /// Fails on a counter that keeps moving, however late the stop would have been noticed.
+    fn counter_stopped(page: &MemoryObject, thread: sched::ThreadId) -> bool {
+        if !within(10_000_000_000, || {
+            sched::thread_state(thread) == Some(sched::ThreadState::Blocked)
+        }) {
+            return false;
+        }
+        let first = count(page);
+        sched::sleep(50_000_000);
+        let second = count(page);
+        sched::sleep(50_000_000);
+        first == second && second == count(page)
+    }
+
     /// Kills `process` and waits for it to end.
     fn end(process: &Arc<Process>) {
         process.kill();
@@ -2635,9 +2651,13 @@ pub(crate) mod tests {
 
     ktest!(suspend_reaches_other_cores, {
         // A counter in ring 3 on another core never enters the kernel by itself: a suspend
-        // reaches it through the reschedule IPI a kill sends, and it stops within 20 ms. The
-        // bound alone does not tell the IPI from a tick (its core's next one, within 4 ms,
-        // would stop it too): the real check is that core's `RESCHEDULE_IPIS` going up.
+        // reaches it through the reschedule IPI a kill sends. Its stop alone cannot tell the
+        // IPI from a tick (its core's next one, within 4 ms, would stop it too), so the check
+        // is the walk's own: the cores it sent an IPI (`job::LAST_TOKEN_CORES`, where it saw the
+        // counter running, not where the test last saw it) are other cores, and each of them
+        // took a reschedule IPI. Then the counter has stopped (blocked within 10 s, and still
+        // over two samples 50 ms apart). A walk that sent no IPI fails the first check; one
+        // whose IPI was lost, the second; a token that did not stop the counter, the last.
         // There is no affinity for user threads (pre-flight ruling F14): the test waits until
         // the counter runs on a core other than its own.
         let job = child_job();
@@ -2645,29 +2665,37 @@ pub(crate) mod tests {
         let counter = start_counter(&job, &page, None);
         assert!(counter_moves(&page), "the counter never moved");
         let thread = counter.thread_id();
-        let mut on = None;
+        let here = sched::this_core();
         assert!(
             within(5_000_000_000, || {
-                on = sched::running_on(thread).filter(|&c| c != sched::this_core());
-                on.is_some()
+                sched::running_on(thread).is_some_and(|c| c != here)
             }),
             "the counter never ran on another core"
         );
-        let on = on.expect("the counter's core");
-        let ipis = sched::RESCHEDULE_IPIS[on as usize].load(core::sync::atomic::Ordering::Relaxed);
+        let ipis: Vec<u64> = sched::RESCHEDULE_IPIS
+            .iter()
+            .map(|n| n.load(core::sync::atomic::Ordering::Relaxed))
+            .collect();
         let start = time::nanos_since_boot();
         let token = SuspendToken::new(&job, &job).expect("room for a token");
-        let stopped = within(20_000_000, || {
-            sched::thread_state(thread) == Some(sched::ThreadState::Blocked)
-        });
+        let sent = crate::object::job::LAST_TOKEN_CORES.load(core::sync::atomic::Ordering::SeqCst);
+        let stopped = counter_stopped(&page, thread);
         let took = time::nanos_since_boot().saturating_sub(start);
-        crate::klog::kinfo!(tag: "job", "a suspend on core {on} took {took} ns");
-        assert!(stopped, "the counter did not stop within 20 ms ({took} ns)");
-        assert!(counter_still(&page), "the counter moved while stopped");
+        crate::klog::kinfo!(tag: "job", "a suspend sent IPIs to cores {sent:#b}; stopped and still {took} ns after the token");
         assert!(
-            sched::RESCHEDULE_IPIS[on as usize].load(core::sync::atomic::Ordering::Relaxed) > ipis,
-            "core {on} took no reschedule IPI"
+            sent != 0 && sent & (1 << here) == 0,
+            "the walk sent no IPI to another core (cores {sent:#b})"
         );
+        for (core, before) in ipis.iter().enumerate() {
+            if sent & (1 << core) != 0 {
+                assert!(
+                    sched::RESCHEDULE_IPIS[core].load(core::sync::atomic::Ordering::Relaxed)
+                        > *before,
+                    "core {core} took no reschedule IPI"
+                );
+            }
+        }
+        assert!(stopped, "the counter did not stop ({took} ns)");
         drop(token);
         assert!(counter_moves(&page), "the counter did not resume");
         end(&counter);
@@ -2677,21 +2705,27 @@ pub(crate) mod tests {
     });
 
     ktest!(kill_ends_a_suspended_job, {
-        // Review Focus 4: a suspended job that is killed ends at once, without waiting for its
-        // token to close: SIG_EXITED on its process within 100 ms, the token still open.
+        // Review Focus 4: a suspended job that is killed ends without waiting for its token to
+        // close: SIG_EXITED on its process within 10 s (a deadline, not a speed: under
+        // parallel TCG a kill can take tens of ms), the token still open throughout. A kill
+        // that did not reach a stopped thread would leave it stopped while the token is open,
+        // and the wait would time out.
         let job = child_job();
         let page = counter_page(&job);
         let counter = start_counter(&job, &page, None);
         assert!(counter_moves(&page), "the counter never moved");
         let token = SuspendToken::new(&job, &job).expect("room for a token");
-        assert!(counter_still(&page), "the counter did not stop");
+        assert!(
+            counter_stopped(&page, counter.thread_id()),
+            "the counter did not stop"
+        );
         let start = time::nanos_since_boot();
         job.kill();
         let me = Waitable::Process(counter.clone());
-        let ended = wait::wait_one(&me, SIG_EXITED, wait::deadline_after(100_000_000));
+        let ended = wait::wait_one(&me, SIG_EXITED, wait::deadline_after(10_000_000_000));
         let took = time::nanos_since_boot().saturating_sub(start);
         crate::klog::kinfo!(tag: "job", "a kill of a suspended job took {took} ns");
-        assert!(ended.is_ok(), "no SIG_EXITED within 100 ms ({took} ns)");
+        assert!(ended.is_ok(), "no SIG_EXITED within 10 s ({took} ns)");
         assert_eq!(
             counter.status(),
             Some(Killed {

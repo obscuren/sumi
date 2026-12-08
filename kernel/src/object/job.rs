@@ -1244,6 +1244,11 @@ fn pause_in_walk() {
     }
 }
 
+/// The cores the last suspend token's walk sent a reschedule IPI (ktest builds): a bit per
+/// core, as `sched::interrupt_cores` takes them.
+#[cfg(feature = "ktest")]
+pub static LAST_TOKEN_CORES: AtomicU64 = AtomicU64::new(0);
+
 /// The headroom of a suspend token: the token in its `Arc`.
 pub const SUSPEND_TOKEN_HEADROOM: u64 = heap::arc_headroom::<SuspendToken>();
 
@@ -1291,6 +1296,8 @@ impl SuspendToken {
         let ceiling = crate::sched::raise_ceiling();
         let mut cores = 0;
         job.suspend_walk(true, &mut cores);
+        #[cfg(feature = "ktest")]
+        LAST_TOKEN_CORES.store(cores, Ordering::SeqCst);
         crate::sched::interrupt_cores(cores);
         drop(ceiling);
         Ok(token)
