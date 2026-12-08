@@ -423,6 +423,21 @@ Today's services barely allocate across threads, so nothing is needed now. When 
 
 At the console's idle prompt ("waiting for the login service", before `logind` existed), QEMU with `-smp 4` and multi-threaded TCG used **about 270% of the host's CPU, steadily**, measured with `top` a minute after boot. The Mac's fan was audible. Cores do idle with `sti; hlt` (`kernel/src/sched/mod.rs` `idle_loop`), and the 250 Hz periodic timer on each core (`TIMER_HZ`, `kernel/src/arch/x86_64/apic.rs`) cannot explain three busy host cores, so something in Sumi stays busy at an idle prompt. Suspects: a service polling instead of waiting on a port (the console retrying the missing login service, the status-row clock), a loop that yields instead of blocking, or the screen being composed and copied every frame when nothing changed. Find it with a per-thread run-time count (which threads run while idle), then fix it. Afterwards, a tickless idle (no timer tick while a core has nothing to run) cuts the remaining cost; it matters for the Raspberry Pi's power use too.
 
+## Emergency keys and a stuck screen (owner, 2026-12-08: "the best thing we can have in case the system is crashing")
+
+Sumi's version of Linux's Magic SysRq (Alt+SysRq+letter, handled by the Linux kernel before any program sees it, so it works when the whole desktop is frozen). Linux's famous sequence is R-E-I-S-U-B: take back the keyboard, end processes politely, then by force, write data to disk, make disks read-only, reboot.
+
+**The difficulty on Sumi.** The keyboard driver is a user-space program (`user/i8042`, later xHCI on the Raspberry Pi), and only `dispd` reads its events. The kernel never sees a key, except the panic page, which polls the 8042 itself after a panic. So "the kernel catches the combination" does not work as on Linux. Proposal, in layers, each one working when the layer above is stuck:
+1. **In `dispd`**: the combination (e.g. Ctrl+Alt+SysRq + letter) is one of its own keys, like the switch keys. Covers a stuck program or desktop.
+2. **In the keyboard driver**: the driver also watches for the combination and, on a match, calls the kernel through an *emergency* capability that only keyboard drivers get by config. Covers a crashed or stuck `dispd`. Works as long as the driver and the kernel run. The driver stays tiny, which is why it can be trusted with this.
+3. **From outside the keyboard**: a break plus a letter on the serial port the kernel already logs to (Linux does the same), and an NMI, which needs LVT LINT1 programmed as an unmasked NMI on every core, guided by the MADT's Local APIC NMI entries. Today Sumi leaves LINT1 masked, so QEMU's monitor `nmi` is dropped (found 2026-12-08). Covers a dead keyboard driver or a deadlocked kernel.
+
+**Actions** (first set): crash on purpose (shows the panic page, the "panic key"); reboot now; ask all sessions to end, then end them by force; dump threads, ports and memory use to the kernel log (visible on F12 and serial); later, when Kura exists, write and mark the file system clean before a reboot.
+
+**Who may use it.** Anyone at the keyboard can press keys, so this must never be "on for root". Which actions are allowed is a setting the owner changes through a capability (as with privd's policy files); crash and reboot on by default in development builds only. Linux distributions limit SysRq in the same way (`/proc/sys/kernel/sysrq`).
+
+**`dispd` crash recovery.** If `dispd` dies, every screen goes dark. The supervisor must restart it, and it must take back the framebuffer and input and redraw every screen: each `consoled` keeps its cell grid, so it can redraw on request, and a borrower (Doom) gets `Lost` then `Regained`. Test it by killing `dispd` in a ktest and checking that the console comes back with its contents. Until this works, layer 2 above is the only way out of a dead `dispd`.
+
 ## Two ideas from another hobby OS (side chat 2026-12-08, owner picked these two)
 
 Seen in hama-jp/sumi-os-claude-fable-5-2, an unrelated one-prompt OS that also happens to be called Sumi. Ideas only; that repository has no license, so none of its code.
