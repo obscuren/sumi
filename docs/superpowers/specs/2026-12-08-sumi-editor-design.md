@@ -34,8 +34,8 @@ Why B: the owner found kibi "perfect really", and chose kibi's own keys over rew
 6. **Name**: the command stays `kibi` (ported programs keep their names, like `git`); a menu or listing calls it "Text editor". `EDITOR` defaults to `kibi` in new sessions. [proposal]
 7. **Upstreaming**: offer `sumi.rs` to kibi upstream once Sumi's target is public; until then it is a Sumi patch listed in `SUMI.md`. [proposal]
 
-## When [proposal]
-It needs only phase 7 (consoles, `std`, spawn), not 7.5 or TCC. Proposed as a small milestone right after phase 7.5, so it's there when TCC arrives. The owner may move it.
+## When [decided]
+Phase 7.6, together with TCC (os-design §7, item 7.6). kibi itself needs only phase 7 (consoles, `std`, spawn), not musl or TCC. Done for 7.6 when a C file can be written in kibi, compiled with TCC and run, all on Sumi.
 
 ## Left to the builder
 - The exact upstream commit to pin (latest master was "Add Ctrl-O to open a file", 2026-10-27, newer than release v0.3.3).
