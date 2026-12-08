@@ -44,7 +44,7 @@ use sumi_elf::USER_TOP;
 use crate::arch::x86_64::{percpu, tlb};
 use crate::boot;
 use crate::klog::kok;
-use crate::mm::pmm;
+use crate::mm::{heap, pmm};
 use crate::object::job::{Charge, ChargeKind, Job, entry_bytes};
 use crate::object::memory::{MappedObject, MemoryObject};
 use crate::sync::IrqSpinLock;
@@ -131,7 +131,7 @@ struct Active {
 }
 
 /// The kernel heap of an address space's [`Active`] mask: an `Arc` allocation of one `u64`.
-const ACTIVE_BYTES: u64 = (size_of::<AtomicU64>() + 2 * size_of::<usize>()) as u64;
+const ACTIVE_BYTES: u64 = heap::arc_bytes::<AtomicU64>();
 
 /// What a memory-object mapping allows besides reading. Never writing and executing both
 /// (W^X), nor, across mappings, one object writable in one and executable in another (see

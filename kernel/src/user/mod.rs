@@ -1504,7 +1504,7 @@ pub(crate) mod tests {
             usage,
             sumi_abi::JobLimits {
                 kernel_bytes: process::PROCESS_ARC_BYTES
-                    + "spin".len() as u64
+                    + crate::mm::heap::array_bytes::<u8>("spin".len())
                     + crate::object::wait::EXIT_SIGNAL_BYTES
                     + crate::object::timer::TIMER_COUNT_BYTES,
                 ..sumi_abi::JobLimits::default()

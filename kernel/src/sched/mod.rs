@@ -268,7 +268,7 @@ use crate::arch::x86_64::percpu::{self, PerCpu};
 use crate::arch::x86_64::smp::{self, VECTOR_RESCHEDULE};
 use crate::arch::x86_64::{fpu, gdt, syscall};
 use crate::klog::kok;
-use crate::mm::{kstack, vmm};
+use crate::mm::{heap, kstack, vmm};
 use crate::object::job::{ChargeKind, Job};
 use crate::object::wait::{self, EXIT_SIGNAL_BYTES, WaitNodes, WaiterList};
 use crate::sync::{IrqOff, IrqSpinGuard, IrqSpinLock};
@@ -295,11 +295,11 @@ pub fn user_thread_bytes() -> u64 {
 }
 
 /// The part of [`user_thread_bytes`] released when the thread is reaped: its entry record, its
-/// FPU save area (`fpu::area_size()`, plus what aligning it to `fpu::AREA_ALIGN` may waste),
-/// its entry in its process's list of live threads, and an estimate of its share of a
-/// [`THREADS`] tree node.
+/// FPU save area (`fpu::layout()`), its entry in its process's list of live threads, each as the
+/// heap rounds it, and an estimate of its share of a [`THREADS`] tree node.
 fn thread_live_bytes() -> u64 {
-    (size_of::<UserEntry>() + fpu::area_size() + (fpu::AREA_ALIGN - 1)) as u64
+    heap::box_bytes::<UserEntry>()
+        + heap::charged_size(fpu::layout()) as u64
         + LIVE_ENTRY_BYTES
         + THREAD_TABLE_SHARE
 }
@@ -307,10 +307,12 @@ fn thread_live_bytes() -> u64 {
 /// The part of [`user_thread_bytes`] held until the thread object's last reference goes: the
 /// thread in its `Arc`, and its exit signal in its own.
 fn thread_object_bytes() -> u64 {
-    (size_of::<Thread>() + 2 * size_of::<usize>()) as u64 + EXIT_SIGNAL_BYTES
+    heap::arc_bytes::<Thread>() + EXIT_SIGNAL_BYTES
 }
-/// A B-tree node holds up to 11 threads and at least 5 (but for the root); 96 bytes per thread
-/// covers a node's ~200 bytes and the tree's inner nodes.
+/// A B-tree node holds up to 11 threads and at least 5 (but for the root). A leaf (192 bytes)
+/// takes a 256-byte block, at most 52 per thread; an inner node (288 bytes) a 512-byte one, over
+/// at least 6 leaves (30 threads), at most 18 per thread, and the levels above less again: 96
+/// bytes per thread covers them. The root's slack, shared by every process, is the kernel's.
 const THREAD_TABLE_SHARE: u64 = 96;
 
 /// Frames of a kernel stack, charged to the job of a user thread's process.

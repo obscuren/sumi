@@ -76,17 +76,17 @@ use x86_64::instructions::interrupts;
 
 use super::job::{Charge, ChargeKind, Job};
 use super::wait::{OBSERVER_LIST_BYTES, ObserverList, WaiterList};
+use crate::mm::heap;
 use crate::sched::timer::{self as queue, TimerNode};
 use crate::sync::IrqSpinLock;
 use crate::time;
 
 /// What a [`Timer`] is charged: itself in its `Arc`, its observer list, and its creator's
 /// [`TimerCount`], which it may keep allocated once the creator is gone.
-pub const TIMER_BYTES: u64 =
-    (size_of::<Timer>() + 2 * size_of::<usize>()) as u64 + OBSERVER_LIST_BYTES + TIMER_COUNT_BYTES;
+pub const TIMER_BYTES: u64 = heap::arc_bytes::<Timer>() + OBSERVER_LIST_BYTES + TIMER_COUNT_BYTES;
 
 /// What a [`TimerCount`] takes in its `Arc` (charged with its process).
-pub const TIMER_COUNT_BYTES: u64 = (size_of::<TimerCount>() + 2 * size_of::<usize>()) as u64;
+pub const TIMER_COUNT_BYTES: u64 = heap::arc_bytes::<TimerCount>();
 
 /// How many timers a process has alive, at most [`TIMERS_PER_PROCESS`] (see "How many"):
 /// shared between the process and the timers it made, each of which holds one until it dies.

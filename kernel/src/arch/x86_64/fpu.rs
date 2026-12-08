@@ -228,7 +228,7 @@ impl Drop for Area {
 }
 
 /// The layout of every [`Area`].
-fn layout() -> Layout {
+pub fn layout() -> Layout {
     Layout::from_size_align(area_size(), AREA_ALIGN).expect("fpu: a valid area layout")
 }
 

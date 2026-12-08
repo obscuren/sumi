@@ -19,9 +19,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use sumi_abi::Error;
 
 use super::job::{Charge, ChargeKind, Job};
+use crate::mm::heap;
 
 /// What a quota takes on the heap: the [`Quota`] in its `Arc`.
-pub const QUOTA_BYTES: u64 = (size_of::<Quota>() + 2 * size_of::<usize>()) as u64;
+pub const QUOTA_BYTES: u64 = heap::arc_bytes::<Quota>();
 
 /// The right to charge up to `max_pages` pages of memory objects to `job`.
 pub struct Quota {

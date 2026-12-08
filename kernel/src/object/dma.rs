@@ -33,23 +33,25 @@
 //! object) and never under a spinning lock (a DMA object is among the objects whose last
 //! reference is dropped only with no spinning lock held, as every handle's object is).
 
+use alloc::collections::LinkedList;
 use alloc::sync::Arc;
+#[cfg(feature = "ktest")]
 use alloc::vec::Vec;
 use core::fmt;
 
 use sumi_abi::Error;
 
-use super::job::{Charge, ChargeKind, Job};
+use super::job::{Charge, ChargeKind, Job, entry_bytes};
 use super::memory::{MemoryObject, Pinned};
 use crate::arch::x86_64::pci;
+use crate::mm::heap;
 use crate::sync::IrqSpinLock;
 
 /// What a [`Dma`] is charged: itself in its `Arc`.
-pub const DMA_BYTES: u64 = (size_of::<Dma>() + 2 * size_of::<usize>()) as u64;
+pub const DMA_BYTES: u64 = heap::arc_bytes::<Dma>();
 
-/// What one pin is charged: its entry in the list (whose spare room is bounded by the most pins
-/// the object ever held at once, each charged then).
-pub const PIN_BYTES: u64 = size_of::<Pin>() as u64;
+/// What one pin is charged: its entry in the list (a node of its own, freed with the pin).
+pub const PIN_BYTES: u64 = entry_bytes::<Pin>();
 
 /// How many PCI functions there are: every `bdf` up to 0xFFFF.
 const FUNCTIONS: usize = 0x1_0000;
@@ -62,7 +64,7 @@ pub struct Dma {
     /// The function, `bus << 8 | device << 3 | function`.
     bdf: u16,
     /// The memory objects pinned to it, in no order.
-    pins: IrqSpinLock<Vec<Pin>>,
+    pins: IrqSpinLock<LinkedList<Pin>>,
     /// [`DMA_BYTES`], to the job of the process that created it.
     _charge: Charge,
 }
@@ -103,7 +105,7 @@ impl Dma {
         }
         Ok(Arc::new(Dma {
             bdf,
-            pins: IrqSpinLock::new(Vec::new()),
+            pins: IrqSpinLock::new(LinkedList::new()),
             _charge: charge,
         }))
     }
@@ -130,9 +132,10 @@ impl Dma {
         {
             return Err(Error::Invalid);
         }
-        pins.try_reserve(1).map_err(|_| Error::NoMemory)?;
         let pinned = object.pin()?;
-        pins.push(Pin {
+        // The node is a small allocation, charged above (`PIN_BYTES`), as other kernel
+        // objects' are.
+        pins.push_back(Pin {
             pinned,
             _charge: charge,
         });
@@ -148,7 +151,10 @@ impl Dma {
                 .iter()
                 .position(|pin| Arc::ptr_eq(pin.pinned.object(), object))
                 .ok_or(Error::Invalid)?;
-            pins.swap_remove(i)
+            let mut tail = pins.split_off(i);
+            let pin = tail.pop_front();
+            pins.append(&mut tail);
+            pin
         };
         drop(pin);
         Ok(())

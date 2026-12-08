@@ -10,7 +10,8 @@
 //! [`HANDLE_TABLE_MAX`] slots, retired ones included.
 //!
 //! The slot vector grows in steps (doubling, from 4 slots), and each step is charged to the
-//! process's job (`KernelBytes`) before it is allocated; the charge goes with the table.
+//! process's job (`KernelBytes`) before it is allocated: what the heap's block for the new
+//! capacity takes beyond the old one's (`heap::array_bytes`). The charge goes with the table.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -19,6 +20,7 @@ use sumi_abi::{Error, HANDLE_TABLE_MAX, Handle, rights};
 
 use super::Object;
 use super::job::{Charge, ChargeKind, Job};
+use crate::mm::heap;
 
 /// End of the free list.
 const NONE: u32 = u32::MAX;
@@ -47,7 +49,7 @@ pub struct HandleTable {
     slots: Vec<Slot>,
     /// Head of the free list (a slot index), or `NONE`.
     free: u32,
-    /// The capacity of `slots`, in bytes, charged to the job.
+    /// The heap block of `slots`' capacity, in bytes, charged to the job.
     charge: Charge,
 }
 
@@ -115,7 +117,7 @@ impl HandleTable {
             return Ok(());
         }
         let add = capacity.max(4).min(HANDLE_TABLE_MAX - capacity);
-        let bytes = (add * size_of::<Slot>()) as u64;
+        let bytes = heap::array_bytes::<Slot>(capacity + add) - heap::array_bytes::<Slot>(capacity);
         self.charge.grow(bytes)?;
         if self.slots.try_reserve_exact(add).is_err() {
             self.charge.shrink(bytes);
@@ -396,11 +398,15 @@ mod tests {
     });
 
     ktest!(per_handle_bound_holds, {
-        // What one handle `nsd` holds may cost its job at most: its table slot, an observation
+        // What one handle `nsd` holds may cost its job at most: its table slot (its share of
+        // the table's heap block, at any capacity the table steps through), an observation
         // through it, and its half of a channel (`sumi-ns` sizes `nsd`'s reserve from it).
-        let cost = size_of::<Slot>() as u64
-            + crate::object::wait::OBSERVER_BYTES
-            + crate::object::channel::CHANNEL_BYTES / 2;
+        let slot = (2..=HANDLE_TABLE_MAX.ilog2())
+            .map(|k| heap::array_bytes::<Slot>(1 << k).div_ceil(1 << k))
+            .max()
+            .unwrap_or(0);
+        let cost =
+            slot + crate::object::wait::OBSERVER_BYTES + crate::object::channel::CHANNEL_BYTES / 2;
         crate::klog::kinfo!(
             tag: "handle",
             "one handle costs at most {cost} of {KERNEL_BYTES_PER_HANDLE_MAX} kernel bytes"

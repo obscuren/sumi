@@ -14,10 +14,11 @@ use sumi_abi::Error;
 use x86_64::instructions::port::Port;
 
 use super::job::{Charge, ChargeKind, Job};
+use crate::mm::heap;
 use crate::sync::IrqSpinLock;
 
 /// What an [`IoPorts`] is charged: itself in its `Arc`.
-pub const IOPORTS_BYTES: u64 = (size_of::<IoPorts>() + 2 * size_of::<usize>()) as u64;
+pub const IOPORTS_BYTES: u64 = heap::arc_bytes::<IoPorts>();
 
 /// How many I/O ports there are.
 const PORTS: u64 = 0x1_0000;

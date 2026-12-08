@@ -58,12 +58,13 @@ use x86_64::instructions::interrupts;
 
 use super::job::{Charge, ChargeKind, Job, entry_bytes};
 use super::wait::{self, KILLED, Observer, WaiterList};
+use crate::mm::heap;
 use crate::sched::{self, Thread, Wake};
 use crate::sync::IrqSpinLock;
 use crate::user::process::Process;
 
 /// What a [`Port`] takes in its `Arc`.
-pub const PORT_BYTES: u64 = (size_of::<Port>() + 2 * size_of::<usize>()) as u64;
+pub const PORT_BYTES: u64 = heap::arc_bytes::<Port>();
 
 /// What a queued user packet is charged: its node in the port's list.
 pub const PACKET_BYTES: u64 = entry_bytes::<UserPacket>();

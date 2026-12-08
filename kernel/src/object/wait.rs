@@ -197,6 +197,7 @@ use super::irq::Irq;
 use super::job::{Charge, ChargeKind, Job};
 use super::port::{PORT_BYTES, PacketLink, Port};
 use super::timer::Timer;
+use crate::mm::heap;
 use crate::sched::{self, ExitStatus, Thread, Wake};
 use crate::sync::{IrqSpinGuard, IrqSpinLock};
 use crate::time;
@@ -213,11 +214,11 @@ const MAX_NODES: usize = MAX_WAIT_LISTS;
 pub const OBSERVERS_PER_HANDLE: usize = 64;
 
 /// What an [`ObserverList`] takes in its `Arc`.
-pub const OBSERVER_LIST_BYTES: u64 = (size_of::<ObserverList>() + 2 * size_of::<usize>()) as u64;
+pub const OBSERVER_LIST_BYTES: u64 = heap::arc_bytes::<ObserverList>();
 
 /// What an observation is charged: the [`Observer`] in its box, and the port allocation its
 /// weak reference can keep alive once the port is gone.
-pub const OBSERVER_BYTES: u64 = size_of::<Observer>() as u64 + PORT_BYTES;
+pub const OBSERVER_BYTES: u64 = heap::box_bytes::<Observer>() + PORT_BYTES;
 
 /// How many ports one round of [`ObserverList::notify`] keeps before it lets go of the list's
 /// lock to drop them.
@@ -534,8 +535,7 @@ pub struct ExitSignal {
 }
 
 /// What an [`ExitSignal`] takes in its `Arc`, its observer list included.
-pub const EXIT_SIGNAL_BYTES: u64 =
-    (size_of::<ExitSignal>() + 2 * size_of::<usize>()) as u64 + OBSERVER_LIST_BYTES;
+pub const EXIT_SIGNAL_BYTES: u64 = heap::arc_bytes::<ExitSignal>() + OBSERVER_LIST_BYTES;
 
 impl ExitSignal {
     /// A signal not raised yet.

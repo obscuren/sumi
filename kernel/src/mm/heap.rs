@@ -29,7 +29,15 @@
 //! **Metadata.** All of it is static, outside the region: a side table indexed by page number
 //! (list links, a slab page's counts, what a page is the start of), the list heads, the masks
 //! and the bitmaps. So the region stays one order-14 block, and the allocator writes into a
-//! freed block nothing but a slab object's link.
+//! freed block nothing but a slab object's link. The buddy free lists' links are in the side
+//! table too, not inside the free blocks (a departure from the pre-flight ruling F2, accepted):
+//! a stray write into a freed block cannot corrupt them.
+//!
+//! **Charges.** A job pays for the block its object takes, not the bytes asked for:
+//! [`charged_size`], and the helpers built on it ([`box_bytes`], [`arc_bytes`],
+//! [`array_bytes`]), give the cost every `kernel_bytes` charge is made of. Rounding up to a
+//! class or an order can double a request, so charging the bytes asked for would let jobs
+//! within their caps take up to twice the heap they pay for.
 //!
 //! **Lock.** One `IrqSpinLock<Heap>`, the fair ticket lock: interrupts are off while a core
 //! waits for it and while it holds it. A leaf of the lock order (L6): nothing is taken under it.
@@ -153,18 +161,80 @@ enum Fit {
 
 /// Where `layout` is served: the class of the larger of its size and alignment, or the order
 /// whose blocks hold its size and are aligned to its alignment; `None` above order 14.
-fn fit(layout: Layout) -> Option<Fit> {
-    let need = layout.size().max(layout.align());
+const fn fit(layout: Layout) -> Option<Fit> {
+    let need = if layout.size() > layout.align() {
+        layout.size()
+    } else {
+        layout.align()
+    };
     if need <= LARGEST {
-        let class =
-            need.max(SMALLEST).next_power_of_two().trailing_zeros() - SMALLEST.trailing_zeros();
+        let need = if need < SMALLEST { SMALLEST } else { need };
+        let class = need.next_power_of_two().trailing_zeros() - SMALLEST.trailing_zeros();
         return Some(Fit::Class(class as usize));
     }
     // A block of 2^k pages is aligned to 2^k pages, so `align / PAGE` pages (a power of two)
     // meet an alignment above a page.
-    let pages = layout.size().div_ceil(PAGE).max(layout.align() / PAGE);
-    let order = pages.checked_next_power_of_two()?.trailing_zeros() as usize;
-    (order <= TOP).then_some(Fit::Order(order))
+    let pages = layout.size().div_ceil(PAGE);
+    let pages = if pages > layout.align() / PAGE {
+        pages
+    } else {
+        layout.align() / PAGE
+    };
+    match pages.checked_next_power_of_two() {
+        Some(blocks) if blocks.trailing_zeros() as usize <= TOP => {
+            Some(Fit::Order(blocks.trailing_zeros() as usize))
+        }
+        _ => None,
+    }
+}
+
+/// The heap bytes an allocation of `layout` takes: the size of its class or of its buddy
+/// block, not the bytes asked for. Jobs are charged this for what they make (as Linux charges
+/// a memory cgroup a slab object's whole size), so the heap their objects take is never more
+/// than their `kernel_bytes` charges. 0 for an empty layout (nothing is allocated); a request
+/// the heap can never serve (above 64 MiB) counts its own size, since it fails anyway.
+pub const fn charged_size(layout: Layout) -> usize {
+    if layout.size() == 0 {
+        return 0;
+    }
+    match fit(layout) {
+        Some(Fit::Class(class)) => SMALLEST << class,
+        Some(Fit::Order(order)) => PAGE << order,
+        None => layout.size(),
+    }
+}
+
+/// [`charged_size`] of `size` bytes aligned to `align` (a power of two), as a charge.
+const fn charged(size: usize, align: usize) -> u64 {
+    match Layout::from_size_align(size, align) {
+        Ok(layout) => charged_size(layout) as u64,
+        // Larger than any allocation can be: it fails anyway.
+        Err(_) => u64::MAX,
+    }
+}
+
+/// What a `Box<T>` takes: also a linked-list node, whose `T` is the node.
+pub const fn box_bytes<T>() -> u64 {
+    charged(size_of::<T>(), align_of::<T>())
+}
+
+/// What an `Arc<T>` takes: its two counts and the `T` in one block (`ArcInner`, `repr(C)`).
+pub const fn arc_bytes<T>() -> u64 {
+    let align = if align_of::<T>() > align_of::<usize>() {
+        align_of::<T>()
+    } else {
+        align_of::<usize>()
+    };
+    let data = (2 * size_of::<usize>()).next_multiple_of(align_of::<T>());
+    charged((data + size_of::<T>()).next_multiple_of(align), align)
+}
+
+/// What a buffer of `n` `T`s takes (a `Vec<T>` or `String` of exactly that capacity).
+pub const fn array_bytes<T>(n: usize) -> u64 {
+    match size_of::<T>().checked_mul(n) {
+        Some(size) => charged(size, align_of::<T>()),
+        None => u64::MAX,
+    }
 }
 
 /// Counts one step of the interrupts-off budget (ktest builds; nothing otherwise).
@@ -526,9 +596,10 @@ mod tests {
     use crate::time;
 
     ktest!(heap_box_and_vec, {
-        let b = Box::new(0x1234_5678u64);
+        // Through `black_box`, so the compiler keeps the allocations (see [`take`]).
+        let b = black_box(Box::new(0x1234_5678u64));
         assert_eq!(*b, 0x1234_5678);
-        let v: Vec<u32> = (0..10_000).collect();
+        let v: Vec<u32> = black_box((0..10_000).collect());
         assert_eq!(v.len(), 10_000);
         assert_eq!(v.iter().map(|&x| x as u64).sum::<u64>(), 49_995_000);
     });

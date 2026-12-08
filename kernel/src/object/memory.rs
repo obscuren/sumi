@@ -52,8 +52,8 @@ use x86_64::PhysAddr;
 
 use crate::arch::x86_64::{apic, cpu, ioapic};
 use crate::boot;
-use crate::mm::pmm;
 use crate::mm::vmm::Access;
+use crate::mm::{heap, pmm};
 use crate::object::job::{Charge, ChargeKind, Job};
 use crate::object::quota::{Quota, QuotaPages};
 use crate::sync::IrqSpinLock;
@@ -65,7 +65,7 @@ pub const VMO_RIGHTS: u32 =
     rights::READ | rights::WRITE | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
 
 /// The heap an object takes besides its list of frames: the object in its `Arc`.
-const VMO_BYTES: u64 = (size_of::<MemoryObject>() + 2 * size_of::<usize>()) as u64;
+const VMO_BYTES: u64 = heap::arc_bytes::<MemoryObject>();
 
 /// Physical objects lie below this address (spec §6.5): the most a page-table entry can name.
 const PHYSICAL_LIMIT: u64 = 1 << 52;
@@ -443,7 +443,7 @@ fn pages(size: u64) -> Result<u64, Error> {
 /// The heap an object of `pages` pages takes: itself and its list of frames. Charged after
 /// its `pages` frames, which fit within the machine, so this cannot overflow.
 fn heap_bytes(pages: u64) -> u64 {
-    VMO_BYTES + pages * size_of::<PhysAddr>() as u64
+    VMO_BYTES + heap::array_bytes::<PhysAddr>(pages as usize)
 }
 
 /// The address of `frame` through the HHDM.

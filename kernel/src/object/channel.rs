@@ -101,6 +101,7 @@ use super::Object;
 use super::handle::HandleTable;
 use super::job::{Charge, ChargeKind, Job, entry_bytes};
 use super::wait::{Notify, OBSERVER_LIST_BYTES, ObserverList, WaiterList};
+use crate::mm::heap;
 use crate::sync::{IrqSpinGuard, IrqSpinLock};
 
 /// The rights each end of a new channel gets. Never `DUPLICATE`: an end has one holder.
@@ -142,22 +143,20 @@ fn lock_owners() -> IrqSpinGuard<'static, ()> {
 
 /// What the shared state of a channel costs: the `Core` in its `Arc`, and its two observer
 /// lists.
-const CORE_BYTES: u64 =
-    (size_of::<Core>() + 2 * size_of::<usize>()) as u64 + 2 * OBSERVER_LIST_BYTES;
+const CORE_BYTES: u64 = heap::arc_bytes::<Core>() + 2 * OBSERVER_LIST_BYTES;
 /// What each end costs: the `End` in its `Arc`.
-pub const END_BYTES: u64 = (size_of::<End>() + 2 * size_of::<usize>()) as u64;
+pub const END_BYTES: u64 = heap::arc_bytes::<End>();
 /// What a channel costs its creator with no message queued: its shared state and both ends.
 /// `create` charges the parts (each end keeps its own charge); the tests, and the one that
 /// bounds what a handle costs, use this sum, and `failed_write_is_atomic` pins it to what
 /// `create` charges.
 #[cfg(feature = "ktest")]
 pub const CHANNEL_BYTES: u64 = CORE_BYTES + 2 * END_BYTES;
-/// What a message costs besides its payload bytes: its entry in a queue, the `Arc` that shares
-/// its payload, and per handle a slot.
+/// What a message costs besides its payload and its handles: its entry in a queue and the
+/// `Arc` that shares its payload.
 const MESSAGE_BYTES: u64 = entry_bytes::<Message>() + PAYLOAD_BYTES;
 /// The `Vec` of a message's payload in its `Arc`.
-const PAYLOAD_BYTES: u64 = (size_of::<Vec<u8>>() + 2 * size_of::<usize>()) as u64;
-const HANDLE_SLOT_BYTES: u64 = size_of::<(Object, u32)>() as u64;
+const PAYLOAD_BYTES: u64 = heap::arc_bytes::<Vec<u8>>();
 
 /// The state both ends of a channel share.
 struct Core {
@@ -239,9 +238,10 @@ impl Message {
         Message::build(charge, stamp, len, nhandles)
     }
 
-    /// What a message of `len` bytes with room for `nhandles` handles is charged.
+    /// What a message of `len` bytes with room for `nhandles` handles is charged: besides
+    /// [`MESSAGE_BYTES`], its payload buffer and its handle slots, each as the heap rounds it.
     pub const fn cost(len: usize, nhandles: usize) -> u64 {
-        MESSAGE_BYTES + len as u64 + nhandles as u64 * HANDLE_SLOT_BYTES
+        MESSAGE_BYTES + heap::array_bytes::<u8>(len) + heap::array_bytes::<(Object, u32)>(nhandles)
     }
 
     /// A message for the channel `job` is creating, without the limits (the caller keeps to
@@ -1316,6 +1316,50 @@ mod tests {
         drop(got);
         assert_eq!(creator.usage(), before);
         assert_eq!(writer.usage(), writer_before);
+    });
+
+    ktest!(charges_cover_the_heap_taken, {
+        // A job filled to its kernel-bytes cap with messages whose sizes the heap rounds up
+        // (to a 256-byte or 1 KiB object, a 4 KiB or 8 KiB block) holds no more heap than it is
+        // charged: a job within its cap cannot take more of the shared heap than it pays for.
+        const CAP: u64 = 1 << 20;
+        // Partly used slab pages, and the other cores' allocations meanwhile.
+        const SLACK: usize = 64 << 10;
+        let capped = Job::new_child(
+            &Job::root(),
+            JobLimits {
+                kernel_bytes: CAP,
+                ..JobLimits::UNLIMITED
+            },
+            false,
+        )
+        .expect("room for a job");
+        let (a, _b) = create(&capped).expect("room for a channel");
+        let mut held: Vec<Message> = Vec::with_capacity(4096);
+        let (charged_before, free_before) = (capped.usage().kernel_bytes, heap::free_bytes());
+        for len in [2049, 4097, 129, 600].into_iter().cycle() {
+            match Message::new(&a, stamp(), len, 0) {
+                Ok(m) => held.push(m),
+                Err(e) => {
+                    assert_eq!(e, Error::NoMemory);
+                    break;
+                }
+            }
+            assert!(held.len() < held.capacity(), "the cap was never reached");
+        }
+        let charged = (capped.usage().kernel_bytes - charged_before) as usize;
+        let taken = free_before.saturating_sub(heap::free_bytes());
+        crate::klog::kinfo!(tag: "heap", "{} messages: {charged} bytes charged, {taken} bytes of heap taken", held.len());
+        assert!(
+            charged as u64 > CAP - 2 * Message::cost(4097, 0),
+            "filled to the cap"
+        );
+        assert!(
+            taken <= charged + SLACK,
+            "{taken} bytes of heap taken for {charged} charged"
+        );
+        drop(held);
+        assert_eq!(capped.usage().kernel_bytes, charged_before);
     });
 
     ktest!(message_charged_to_creator, {

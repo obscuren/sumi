@@ -67,6 +67,7 @@ use x86_64::instructions::interrupts;
 use super::identity::Identity;
 use super::loader::{self, LoadError, USER_STACK_TOP};
 use super::next_pid;
+use crate::mm::heap;
 use crate::mm::vmm::{AddressSpace, Root};
 use crate::object::Object;
 use crate::object::channel::Bootstrap;
@@ -79,7 +80,7 @@ use crate::sync::{IrqSpinLock, Mutex, MutexGuard};
 
 /// The allocation of a `Process` in its `Arc`: what a `Weak<Process>` keeps allocated once
 /// the process is gone.
-pub const PROCESS_ARC_BYTES: u64 = (size_of::<Process>() + 2 * size_of::<usize>()) as u64;
+pub const PROCESS_ARC_BYTES: u64 = heap::arc_bytes::<Process>();
 
 /// A thread's entry in its process's list of live threads (charged with the thread).
 pub const LIVE_ENTRY_BYTES: u64 = entry_bytes::<Weak<Thread>>();
@@ -264,7 +265,10 @@ impl Process {
         let object = Job::charge(
             &job,
             ChargeKind::KernelBytes,
-            PROCESS_ARC_BYTES + name.len() as u64 + wait::EXIT_SIGNAL_BYTES + TIMER_COUNT_BYTES,
+            PROCESS_ARC_BYTES
+                + heap::array_bytes::<u8>(name.len())
+                + wait::EXIT_SIGNAL_BYTES
+                + TIMER_COUNT_BYTES,
         )?;
         let mut owned = String::new();
         owned

@@ -76,11 +76,12 @@ use super::wait::{OBSERVER_LIST_BYTES, ObserverList, WaiterList};
 use crate::arch::x86_64::trap::TrapFrame;
 use crate::arch::x86_64::vectors::{self, DEVICE_VECTORS};
 use crate::arch::x86_64::{acpi, apic, idt, ioapic, percpu};
+use crate::mm::heap;
 use crate::sched::deferred;
 use crate::sync::{IrqSpinGuard, IrqSpinLock};
 
 /// What an [`Irq`] is charged: itself in its `Arc`, and its observer list.
-pub const IRQ_BYTES: u64 = (size_of::<Irq>() + 2 * size_of::<usize>()) as u64 + OBSERVER_LIST_BYTES;
+pub const IRQ_BYTES: u64 = heap::arc_bytes::<Irq>() + OBSERVER_LIST_BYTES;
 
 /// ISA lines the kernel owns: the PIT, the cascade, COM1.
 const KERNEL_LINES: [u8; 3] = [0, 2, 4];

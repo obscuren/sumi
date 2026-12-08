@@ -148,15 +148,15 @@ const KERNEL_HEAP_RESERVE: u64 = 8 << 20;
 /// Frames kept back from the root job, for the kernel's own use.
 const KERNEL_FRAME_RESERVE: u64 = 1024;
 
-/// The heap a linked-list entry holding a `T` takes: two links and the element.
+/// The heap a linked-list entry holding a `T` takes: its node (two links and the element), as
+/// the heap rounds it (`heap::charged_size`).
 pub const fn entry_bytes<T>() -> u64 {
-    size_of::<(usize, usize, T)>() as u64
+    heap::box_bytes::<(usize, usize, T)>()
 }
 
 /// What a child job costs its parent: the job itself in its `Arc`, and its entry in the
 /// parent's list of children.
-const JOB_BYTES: u64 =
-    (size_of::<Job>() + 2 * size_of::<usize>()) as u64 + entry_bytes::<Weak<Job>>();
+const JOB_BYTES: u64 = heap::arc_bytes::<Job>() + entry_bytes::<Weak<Job>>();
 
 /// What a process's entry in its job's list of processes takes; the process pays for it.
 pub const PID_ENTRY_BYTES: u64 = entry_bytes::<(u64, Weak<Process>)>();

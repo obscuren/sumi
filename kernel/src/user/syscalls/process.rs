@@ -15,6 +15,7 @@ use sumi_abi::{
 use sumi_elf::USER_TOP;
 
 use super::{handle_arg, job, lookup};
+use crate::mm::heap;
 use crate::object::Object;
 use crate::object::handle::HandleTable;
 use crate::object::job::{Charge, ChargeKind, Job};
@@ -204,7 +205,7 @@ fn spawn_identity(caller: &Process, at: u64) -> Result<Identity, Error> {
 /// kernel bytes, with the charge. `NoMemory` if the job or the heap has no room.
 fn copy_image(job: &Arc<Job>, vmo: &MemoryObject) -> Result<(Charge, Vec<u8>), Error> {
     let size = usize::try_from(vmo.size()).map_err(|_| Error::NoMemory)?;
-    let charge = Job::charge(job, ChargeKind::KernelBytes, size as u64)?;
+    let charge = Job::charge(job, ChargeKind::KernelBytes, heap::array_bytes::<u8>(size))?;
     let mut elf = Vec::new();
     elf.try_reserve_exact(size).map_err(|_| Error::NoMemory)?;
     elf.resize(size, 0);
