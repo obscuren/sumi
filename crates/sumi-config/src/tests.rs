@@ -1455,6 +1455,55 @@ fn display_marks_is_in_no_view() {
     }
 }
 
+/// D8 and B11 (new-1): the screen service and the system log reach only the nodes listed
+/// here, in every shipped and test configuration. A node's view holds a path when one of its
+/// `ns` entries is the path, inside it or above it. `/svc/display` gives a screen and its
+/// input (`dispd`'s consoles and screen programs); `/svc/log` reads the whole system log, so
+/// a new reader must be added here on purpose.
+#[test]
+fn display_and_log_reach_only_these_nodes() {
+    let holders = |text: &str, path: &str| -> Vec<String> {
+        let config = load(text).unwrap();
+        config
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.view_keeps()
+                    .iter()
+                    .any(|k| inside(path, k) || inside(k, path))
+            })
+            .map(|n| n.name.clone())
+            .collect()
+    };
+    let normal = include_str!("../../../user/conf/services.conf");
+    let test = include_str!("../../../user/testconf/services.conf");
+    let consoles = include_str!("../../../user/testconf/consoles.conf");
+    let screens = [
+        "logscreen",
+        "consoles",
+        "console1",
+        "console2",
+        "console3",
+        "console4",
+        "console5",
+    ];
+    // `apps` keeps `/svc` whole, to bind `/svc` for its children; each child's view holds
+    // only what its own `ns` names, and none names these.
+    let mut with_apps = screens.to_vec();
+    with_apps.push("apps");
+    assert_eq!(holders(normal, "/svc/display"), with_apps);
+    assert_eq!(holders(normal, "/svc/log"), ["apps"]);
+    // The test boot: its supervisor and `selftest`, which keep `/svc` for their checks.
+    assert_eq!(holders(test, "/svc/display"), ["tests", "selftest"]);
+    assert_eq!(holders(test, "/svc/log"), ["tests", "selftest"]);
+    // The consoles boot: the consoles and `markcheck`, a screen program that checks D8; the
+    // system log only to `termtest`, the login service's stand-in (ruling H2).
+    let mut with_markcheck = screens.to_vec();
+    with_markcheck.push("markcheck");
+    assert_eq!(holders(consoles, "/svc/display"), with_markcheck);
+    assert_eq!(holders(consoles, "/svc/log"), ["termtest"]);
+}
+
 #[test]
 fn overlapping_publish_paths_are_refused() {
     // Two nodes publishing one path: the second's `publish` line is named.

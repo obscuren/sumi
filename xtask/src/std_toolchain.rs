@@ -399,21 +399,7 @@ pub fn library_packages(manifest: &str) -> Vec<String> {
 /// non-empty `default-members` (plan 7b ruling G4: without one, `cargo test` there would build
 /// the target programs for the host, and an empty one is an error).
 pub fn has_host_tests(manifest: &str) -> bool {
-    let Some(start) = manifest
-        .lines()
-        .position(|l| l.trim_start().starts_with("default-members"))
-    else {
-        return false;
-    };
-    let rest: String = manifest.lines().skip(start).collect::<Vec<_>>().join("\n");
-    let Some(open) = rest.find('[') else {
-        return false;
-    };
-    let list = &rest[open + 1..];
-    let list = &list[..list.find(']').unwrap_or(list.len())];
-    list.lines()
-        .map(|l| l.split('#').next().unwrap_or(""))
-        .any(|l| l.chars().any(|c| !c.is_whitespace() && c != ','))
+    !library_packages(manifest).is_empty()
 }
 
 #[cfg(test)]
