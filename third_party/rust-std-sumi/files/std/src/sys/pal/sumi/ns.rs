@@ -434,7 +434,8 @@ const PEER_CLOSED: Status = from_error(Error::PeerClosed);
 /// `PermissionDenied`, `UNSUPPORTED` → `Unsupported`, `BUSY` → `ResourceBusy`, `NO_SPACE` →
 /// `StorageFull`, `EXISTS` → `AlreadyExists`, `NOT_EMPTY` → `DirectoryNotEmpty`, the
 /// kernel's `Invalid` → `InvalidInput`, `TimedOut` → `TimedOut`, `PeerClosed` → `BrokenPipe`;
-/// every other status (`UNAVAILABLE`, `IO`, `BAD_MESSAGE`, other kernel errors) → `Other`.
+/// every other status (`UNAVAILABLE`, `IO`, `BAD_MESSAGE`, `CANCELLED` (plan 7d Task 5: the
+/// user pressed Esc in the admin box), other kernel errors) → `Other`.
 pub fn status_error(status: Status) -> io::Error {
     use io::ErrorKind::*;
     match status {
@@ -455,6 +456,7 @@ pub fn status_error(status: Status) -> io::Error {
         sumi_proto::UNAVAILABLE => io::const_error!(Other, "a mounted server is gone or full"),
         sumi_proto::IO => io::const_error!(Other, "a device error"),
         sumi_proto::BAD_MESSAGE => io::const_error!(Other, "a message that does not decode"),
+        sumi_proto::CANCELLED => io::const_error!(Other, "the user cancelled"),
         _ => io::const_error!(Other, "an unknown protocol status"),
     }
 }

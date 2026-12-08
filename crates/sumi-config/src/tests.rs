@@ -924,6 +924,7 @@ fn shipped_configs_load() {
             "accountd",
             "ramfsd",
             "logind",
+            "privd",
             "consoles",
             "console1",
             "console2",
@@ -977,7 +978,9 @@ fn shipped_configs_load() {
             dispd.publish,
             [
                 (String::new(), "/svc/display".to_string()),
-                ("marks".to_string(), "/admin/display/marks".to_string())
+                ("marks".to_string(), "/admin/display/marks".to_string()),
+                // The admin box (plan 7d Task 5).
+                ("prompt".to_string(), "/admin/display/prompt".to_string())
             ]
         );
         assert_eq!(dispd.limits.max_priority, Some(24));
@@ -1205,6 +1208,7 @@ fn accountd_is_configured() {
             "accountd",
             "ramfsd",
             "logind",
+            "privd",
             "consoles",
             "console1",
             "console2",
@@ -1221,10 +1225,14 @@ fn accountd_is_configured() {
     let c = login.nodes.iter().find(|n| n.name == "checker").unwrap();
     assert!(c.grants.is_empty());
     assert_eq!(c.ns, ["/boot", "/tmp", "/svc/log"]);
-    // Only `accountd` publishes below /admin/accounts, and no view here keeps its admin path.
+    // Only `accountd` publishes below /admin/accounts, and no view here but `privd`'s keeps
+    // its admin path (plan 7d Task 5: the one-change connections it hands out).
     for config in [&normal, &login] {
         for node in &config.nodes {
             let admin = "/admin/accounts/admin";
+            if node.name == "privd" {
+                continue;
+            }
             if let Some(k) = node.view_keeps().into_iter().find(|k| inside(admin, k)) {
                 panic!("{}'s view keeps {k}, which holds {admin}", node.name);
             }
@@ -1548,16 +1556,21 @@ fn service_publish_takes_node_pairs() {
 }
 
 /// The control connection (`/admin/devices`, hardening spec §5) is in no view of the normal
-/// configuration: no node keeps `/`, `/admin` or the path itself, and only `devd`
-/// publishes it.
+/// and login configurations but `privd`'s (plan 7d Task 5: it hands out one-restart grants):
+/// no other node keeps `/`, `/admin` or the path itself, and only `devd` publishes it.
 #[test]
-fn admin_devices_is_in_no_shipped_view() {
+fn admin_devices_only_in_privds_view() {
     const ADMIN: &str = "/admin/devices";
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
-    for node in &normal.nodes {
-        if let Some(k) = node.view_keeps().into_iter().find(|k| inside(ADMIN, k)) {
-            panic!("{}'s view keeps {k}, which holds {ADMIN}", node.name);
-        }
+    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    for config in [&normal, &login] {
+        let holders: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.view_keeps().into_iter().any(|k| inside(ADMIN, k)))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(holders, ["privd"]);
     }
     let publishers: Vec<&str> = normal
         .nodes
@@ -1621,6 +1634,64 @@ fn logind_is_configured() {
     }
 }
 
+/// The privilege service (plan 7d Task 5), the same in the normal and the login boots: the
+/// identity authority (A3), a view of `/boot` and the paths it decides with (none of files:
+/// carried note O1), `/svc/privilege`, and its place after `logind` (whose `/admin/sessions` it
+/// keeps) and before the consoles (ruling K16). The prompt connection is in its view only, in
+/// every configuration, and only `dispd` publishes it.
+#[test]
+fn privd_is_configured() {
+    const PROMPT: &str = "/admin/display/prompt";
+    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    for config in [&normal, &login] {
+        let p = config.nodes.iter().find(|n| n.name == "privd").unwrap();
+        assert_eq!(p.parent.as_deref(), Some(ROOT));
+        assert_eq!(p.program.as_deref(), Some("/boot/bin/privd"));
+        assert_eq!(p.restart, Restart::Always);
+        assert_eq!(p.grants, [Grant::IdentityAuthority]);
+        assert_eq!(
+            p.ns,
+            [
+                "/boot",
+                "/svc/accounts",
+                "/admin/devices",
+                "/admin/accounts",
+                "/admin/sessions",
+                PROMPT
+            ]
+        );
+        assert_eq!(p.publish, [(String::new(), "/svc/privilege".to_string())]);
+        let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
+        assert!(at("logind") < at("privd") && at("privd") < at("consoles"));
+        assert!(at("dispd") < at("privd") && at("devd") < at("privd"));
+        let d = config.nodes.iter().find(|n| n.name == "dispd").unwrap();
+        assert!(
+            d.publish
+                .contains(&("prompt".to_string(), PROMPT.to_string()))
+        );
+    }
+    for text in [
+        include_str!("../../../user/conf/services.conf"),
+        include_str!("../../../user/testconf/services.conf"),
+        include_str!("../../../user/testconf/consoles.conf"),
+        include_str!("../../../user/testconf/login.conf"),
+    ] {
+        let config = load(text).unwrap();
+        for node in &config.nodes {
+            if node.name == "privd" {
+                continue;
+            }
+            if let Some(k) = node.view_keeps().into_iter().find(|k| inside(PROMPT, k)) {
+                panic!("{}'s view keeps {k}, which holds {PROMPT}", node.name);
+            }
+            if node.name != "dispd" {
+                assert!(!node.publish.iter().any(|(_, p)| inside(p, PROMPT)));
+            }
+        }
+    }
+}
+
 /// A3: only the login service and `privd` (plan 7d Task 5) hold the identity authority, in
 /// every shipped and test configuration: nothing else can start a process as another user.
 #[test]
@@ -1657,9 +1728,9 @@ fn identity_authority_only_logind_privd() {
 }
 
 /// D8: the marks connection is in no view of the shipped or test configurations but the login
-/// service's (`logind`, plan 7d Task 4; `privd`'s will keep it too, Task 5) and the consoles
-/// boot's `termtest`, its stand-in: no console, no screen program, no supervisor can set a
-/// screen's mark.
+/// service's (`logind`, plan 7d Task 4) and the consoles boot's `termtest`, its stand-in: no
+/// console, no screen program, no supervisor can set a screen's mark. `privd` does not keep it
+/// (plan 7d Task 5): `dispd` shows `■ admin` itself while its admin box is up.
 #[test]
 fn display_marks_is_in_no_view() {
     const MARKS: &str = "/admin/display/marks";

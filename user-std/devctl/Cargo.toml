@@ -1,0 +1,17 @@
+[package]
+name = "devctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "devctl"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

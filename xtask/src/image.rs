@@ -40,7 +40,8 @@ pub enum Ramdisk {
     /// `user/testconf/console.conf`.
     Consoles,
     /// The login boot's (plan 7d, ruling K8): its test programs, `user/testconf/login.conf`,
-    /// `user/testconf/console.conf` and the test users (`user/testconf/accounts`).
+    /// `user/testconf/console.conf`, `user/testconf/policy.conf` and the test users
+    /// (`user/testconf/accounts`).
     Login,
 }
 
@@ -49,6 +50,8 @@ const CONFIG_FILES: &[(&str, &str)] = &[
     ("etc/services.conf", "user/conf/services.conf"),
     ("etc/drivers.conf", "user/conf/drivers.conf"),
     ("etc/console.conf", "user/conf/console.conf"),
+    // `privd`'s policy (plan 7d Task 5).
+    ("etc/policy.conf", "user/conf/policy.conf"),
 ];
 
 /// The files of [`CONFIG_FILES`] the services boot's ramdisk replaces.
@@ -66,6 +69,7 @@ const CONSOLES_CONFIG_FILES: &[(&str, &str)] = &[
 const LOGIN_CONFIG_FILES: &[(&str, &str)] = &[
     ("etc/services.conf", "user/testconf/login.conf"),
     ("etc/console.conf", "user/testconf/console.conf"),
+    ("etc/policy.conf", "user/testconf/policy.conf"),
 ];
 
 /// The configuration files of `ramdisk`.
@@ -412,6 +416,7 @@ mod tests {
                 ("etc/services.conf", "user/testconf/services.conf"),
                 ("etc/drivers.conf", "user/conf/drivers.conf"),
                 ("etc/console.conf", "user/conf/console.conf"),
+                ("etc/policy.conf", "user/conf/policy.conf"),
             ]
         );
         // The consoles boot shares `drivers.conf` (ruling H27).
@@ -421,15 +426,18 @@ mod tests {
                 ("etc/services.conf", "user/testconf/consoles.conf"),
                 ("etc/drivers.conf", "user/conf/drivers.conf"),
                 ("etc/console.conf", "user/testconf/console.conf"),
+                ("etc/policy.conf", "user/conf/policy.conf"),
             ]
         );
-        // The login boot (plan 7d, ruling K8): its own services, the consoles' settings.
+        // The login boot (plan 7d, ruling K8): its own services, the consoles' settings, and a
+        // policy that remembers nothing (ruling K24).
         assert_eq!(
             config_files(Ramdisk::Login),
             vec![
                 ("etc/services.conf", "user/testconf/login.conf"),
                 ("etc/drivers.conf", "user/conf/drivers.conf"),
                 ("etc/console.conf", "user/testconf/console.conf"),
+                ("etc/policy.conf", "user/testconf/policy.conf"),
             ]
         );
         // Every source is there.

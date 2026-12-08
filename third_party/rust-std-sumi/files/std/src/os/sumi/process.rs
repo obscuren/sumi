@@ -4,7 +4,7 @@
 
 use crate::os::sumi::handle::{OwnedHandle, RawHandle};
 use crate::process;
-use crate::sys::{AsInner, AsInnerMut};
+use crate::sys::{AsInner, AsInnerMut, IntoInner};
 
 /// Sumi's additions to [`process::Command`].
 pub impl(self) trait CommandExt {
@@ -68,6 +68,13 @@ pub impl(self) trait ChildExt {
     /// things (`SIG_EXITED` on a port). Borrowed: the `Child` keeps it and closes it when
     /// dropped.
     fn process(&self) -> RawHandle;
+
+    /// Takes the child apart: its process handle and the starter's end of its `ctl`, owned,
+    /// to hand on (a channel end cannot be duplicated, so [`ChildExt::ctl`] cannot be given
+    /// away). The child runs on; nothing here waits for it any more.
+    fn into_handles(self) -> (OwnedHandle, OwnedHandle)
+    where
+        Self: Sized;
 }
 
 impl ChildExt for process::Child {
@@ -77,5 +84,13 @@ impl ChildExt for process::Child {
 
     fn process(&self) -> RawHandle {
         self.as_inner().handle()
+    }
+
+    fn into_handles(self) -> (OwnedHandle, OwnedHandle) {
+        let (process, ctl) = self.into_inner().into_handles();
+        (
+            OwnedHandle::from_inner(process),
+            OwnedHandle::from_inner(ctl),
+        )
     }
 }

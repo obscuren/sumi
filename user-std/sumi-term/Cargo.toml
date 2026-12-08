@@ -16,4 +16,5 @@ arrayvec = "0.7"
 unicode-width = "0.2"
 sumi-blit = { path = "../../crates/sumi-blit" }
 sumi-glyphs = { path = "../sumi-glyphs" }
+sumi-input = { path = "../../crates/sumi-input" }
 sumi-style = { path = "../../crates/sumi-style" }

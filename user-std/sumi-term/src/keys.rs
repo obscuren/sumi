@@ -44,31 +44,7 @@ pub mod usage {
     pub const MODIFIERS_LAST: u16 = 0xE7;
 }
 
-/// The modifier keys held, as bits (left and right keys of a kind are one bit).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Mods(pub u8);
-
-impl Mods {
-    pub const NONE: Mods = Mods(0);
-    pub const SHIFT: Mods = Mods(1);
-    pub const CTRL: Mods = Mods(2);
-    pub const ALT: Mods = Mods(4);
-    pub const SUPER: Mods = Mods(8);
-    /// Right Alt on layouts that have a third level (the `us` layout has none).
-    pub const ALTGR: Mods = Mods(16);
-
-    /// Whether every bit of `other` is set.
-    pub const fn contains(self, other: Mods) -> bool {
-        self.0 & other.0 == other.0
-    }
-}
-
-impl std::ops::BitOr for Mods {
-    type Output = Mods;
-    fn bitor(self, rhs: Mods) -> Mods {
-        Mods(self.0 | rhs.0)
-    }
-}
+pub use sumi_input::layout::Mods;
 
 /// The terminal modes that change what keys send.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -9,8 +9,8 @@
 //! The console in front is drawn inverted (`term_bg` on `term_fg`, one cell of it either side:
 //! `[2]` above); the seal `■` in `seal`; `12 log` in `ANSI[8]`, or `STATUS_WARN` while the log
 //! screen has unseen warnings (spec §7.4), and inverted while it is in front. While the screen
-//! in front has a mark (only `logind` and `privd` set one, through the marks connection),
-//! `■ login` or `■ admin` replaces `■ Sumi · sumi`. The user of the screen in front and the
+//! in front has a mark (set through the marks connection, or `admin` while `dispd`'s own admin
+//! box is shown on it), `■ login` or `■ admin` replaces `■ Sumi · sumi`. The user of the screen in front and the
 //! date and time are right-aligned, `TERM_PADDING_PX` from the edge; the left part starts as
 //! far from the left edge.
 

@@ -219,10 +219,11 @@ fn status_codes() {
             crate::BUSY,
             crate::NO_SPACE,
             crate::EXISTS,
-            crate::NOT_EMPTY
+            crate::NOT_EMPTY,
+            crate::CANCELLED
         ],
         [
-            -100, -101, -102, -103, -104, -105, -106, -107, -108, -109, -110
+            -100, -101, -102, -103, -104, -105, -106, -107, -108, -109, -110, -111
         ]
     );
     assert_eq!(from_error(Error::BadSyscall), -1);
@@ -2995,4 +2996,204 @@ fn reticket_messages() {
     let n = good.encode(&mut buf).unwrap();
     assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(term::RETICKET)));
     assert_eq!(n, HEADER_LEN + 1 + 32);
+}
+
+/// The privilege protocol (plan 7d Task 5, consoles spec §16.5): `REQUEST` and `RUN_AS_ROOT`
+/// and the latter's reply round-trip and get [`check`]'s truncations and 10 000 seeded inputs;
+/// what the decoder refuses the encoder refuses too.
+#[test]
+fn privilege_messages() {
+    use crate::privilege::{
+        ACTION_MAX, REQUEST, RUN_AS_ROOT, Request, RunAsRoot, RunAsRootReply, STARTUP_MAX,
+        TARGET_MAX,
+    };
+    assert_eq!((REQUEST, RUN_AS_ROOT), (0xC00, 0xC01));
+    assert_eq!((ACTION_MAX, TARGET_MAX), (64, 256));
+    assert_eq!(RunAsRoot::HANDLES, 6);
+    assert_eq!(RunAsRootReply::HANDLES, 2);
+    let long_target = "t".repeat(TARGET_MAX);
+    let long_action = "a".repeat(ACTION_MAX);
+    for (seed, action, target) in [
+        (1000, "devices.restart", "i8042"),
+        (1001, "accounts.change", ""),
+        (1002, long_action.as_str(), long_target.as_str()),
+    ] {
+        check_message!(seed, Request, Request { action, target });
+    }
+    let startup = startup_bytes(&startup_example()).unwrap();
+    check_message!(
+        1003,
+        RunAsRoot,
+        RunAsRoot {
+            path: "devctl",
+            startup: &startup,
+        }
+    );
+    check_message!(
+        1004,
+        RunAsRoot,
+        RunAsRoot {
+            path: "/boot/bin/devctl",
+            startup: &[],
+        }
+    );
+    check_message!(1005, RunAsRootReply, RunAsRootReply { pid: 77 });
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    // Refused both ways: an empty or bad action, a target too long or with a control
+    // character, an empty path or one with a NUL, start-up bytes past their bound.
+    let too_long = "a".repeat(ACTION_MAX + 1);
+    for action in ["", "Devices", "a b", "a/b", too_long.as_str()] {
+        let bad = Request { action, target: "" };
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "{action:?}");
+    }
+    let target_too_long = "t".repeat(TARGET_MAX + 1);
+    for target in [target_too_long.as_str(), "a\nb", "\u{7f}"] {
+        let bad = Request {
+            action: "x",
+            target,
+        };
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "{target:?}");
+    }
+    let n = Request {
+        action: "devices.restart",
+        target: "i8042",
+    }
+    .encode(&mut buf)
+    .unwrap();
+    // The action's first byte, made upper case.
+    buf[HEADER_LEN + 1] = b'D';
+    assert_eq!(Request::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let big = vec![0u8; STARTUP_MAX + 1];
+    for (path, startup) in [("", &[][..]), ("a\0b", &[][..]), ("x", &big[..])] {
+        let bad = RunAsRoot { path, startup };
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "{path:?}");
+    }
+    let n = RunAsRoot {
+        path: "devctl",
+        startup: &[],
+    }
+    .encode(&mut buf)
+    .unwrap();
+    // An empty path, written over the length.
+    buf[HEADER_LEN..HEADER_LEN + 2].copy_from_slice(&0u16.to_le_bytes());
+    assert!(RunAsRoot::decode(&buf[..n]).is_err());
+    // Requests go out as their ordinal, `txid` 0.
+    let n = RunAsRootReply { pid: 1 }.encode(&mut buf).unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(RUN_AS_ROOT)));
+    assert_eq!(n, HEADER_LEN + 8);
+}
+
+/// The admin box's prompt (plan 7d Task 5, ruling K6: `PROMPT` at 0x838, inside the screen
+/// protocol's range, past the borrow control channel's 0x830–0x834): the request and its
+/// answer round-trip with [`check`]; what the box draws has no control characters; a
+/// cancelled answer carries no password.
+#[test]
+fn prompt_messages() {
+    use crate::screen::{
+        ANSWER_CANCELLED, ANSWER_PASSWORD, PROGRAM_MAX, PROMPT, PROMPT_ACTION_MAX, Prompt,
+        PromptReply, USER_MAX,
+    };
+    assert_eq!(PROMPT, 0x838);
+    assert_eq!((ANSWER_CANCELLED, ANSWER_PASSWORD), (0, 1));
+    assert_eq!((PROGRAM_MAX, USER_MAX, PROMPT_ACTION_MAX), (64, 32, 128));
+    let program = "p".repeat(PROGRAM_MAX);
+    let action = "a".repeat(PROMPT_ACTION_MAX);
+    let user = "u".repeat(USER_MAX);
+    for (seed, t, program, user, action) in [
+        (
+            1010,
+            ticket(),
+            "session 1",
+            "test",
+            "restart the driver i8042",
+        ),
+        (
+            1011,
+            [0u8; 16],
+            program.as_str(),
+            user.as_str(),
+            action.as_str(),
+        ),
+        (1012, ticket(), "", "", ""),
+    ] {
+        check_message!(
+            seed,
+            Prompt,
+            Prompt {
+                ticket: t,
+                program,
+                user,
+                action,
+            }
+        );
+    }
+    let password = vec![0xFFu8; crate::accounts::PASSWORD_MAX];
+    for (seed, answer, password) in [
+        (1013, ANSWER_PASSWORD, &b"sumi"[..]),
+        (1014, ANSWER_PASSWORD, &password[..]),
+        (1015, ANSWER_PASSWORD, &[][..]),
+        (1016, ANSWER_CANCELLED, &[][..]),
+    ] {
+        check_message!(seed, PromptReply, PromptReply { answer, password });
+    }
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let good = Prompt {
+        ticket: ticket(),
+        program: "session 1",
+        user: "test",
+        action: "run devctl as root",
+    };
+    let long_program = "p".repeat(PROGRAM_MAX + 1);
+    for bad in [
+        Prompt {
+            program: &long_program,
+            ..good
+        },
+        Prompt {
+            user: "a\u{1b}[2J",
+            ..good
+        },
+        Prompt {
+            action: "x\ny",
+            ..good
+        },
+    ] {
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "{bad:?}");
+    }
+    let too_long = vec![0u8; crate::accounts::PASSWORD_MAX + 1];
+    for bad in [
+        PromptReply {
+            answer: 2,
+            password: &[],
+        },
+        PromptReply {
+            answer: ANSWER_CANCELLED,
+            password: b"x",
+        },
+        PromptReply {
+            answer: ANSWER_PASSWORD,
+            password: &too_long,
+        },
+    ] {
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "{bad:?}");
+    }
+    let n = PromptReply {
+        answer: ANSWER_PASSWORD,
+        password: b"",
+    }
+    .encode(&mut buf)
+    .unwrap();
+    buf[HEADER_LEN] = 7;
+    assert_eq!(PromptReply::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = good.encode(&mut buf).unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(PROMPT)));
+    // A password's `Debug` shows only its length.
+    let shown = format!(
+        "{:?}",
+        PromptReply {
+            answer: ANSWER_PASSWORD,
+            password: b"secret"
+        }
+    );
+    assert!(!shown.contains("secret") && shown.contains('6'), "{shown}");
 }

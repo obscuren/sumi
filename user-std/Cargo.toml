@@ -13,11 +13,15 @@ members = [
     "borrowtest",
     "checker",
     "consoled",
+    "devctl",
     "dispd",
+    "fakebox",
     "fakelogin",
     "filler",
     "hello-std",
     "logind",
+    "passwd",
+    "privd",
     "ramfsd",
     "rawcrash",
     "screentest",
@@ -25,12 +29,13 @@ members = [
     "std-child",
     "std-rules",
     "stdfs",
+    "sudo",
     "sumi-glyphs",
     "sumi-term",
     "termtest",
     "verifytest",
 ]
-default-members = ["consoled", "dispd", "logind", "sumi-glyphs", "sumi-term"]
+default-members = ["consoled", "dispd", "logind", "privd", "sumi-glyphs", "sumi-term"]
 
 [workspace.package]
 version = "0.1.0"

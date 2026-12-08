@@ -1,4 +1,6 @@
-//! The program: system calls around the library (see `main.rs`).
+//! The program: system calls around the library (see `main.rs`); the devices and the wall clock
+//! are in `program/devices.rs`, borrowing in `program/borrow.rs`, the admin box's connection in
+//! `program/prompt.rs`.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -65,6 +67,14 @@ const BORROW_KEYS: u64 = 1 << 40;
 const PRESENT_READ: usize = 256 << 10;
 /// The node the marks connection is opened through (`marks:/admin/display/marks`).
 const MARKS_NODE: &str = "marks";
+/// The node the prompt connection is opened through (`prompt:/admin/display/prompt`).
+const PROMPT_NODE: &str = "prompt";
+
+mod borrow;
+mod devices;
+mod prompt;
+
+use devices::{open_device, wall_clock};
 
 pub fn main() -> ExitCode {
     let worker = std::thread::Builder::new()
@@ -97,6 +107,10 @@ enum Access {
     MarksNode,
     /// `/admin/display/marks`.
     Marks,
+    /// The `prompt` node: only an open of `""` on it.
+    PromptNode,
+    /// `/admin/display/prompt`.
+    Prompt,
 }
 
 /// A screen's pixel object: the handle `dispd` keeps and its read-only mapping.
@@ -213,6 +227,10 @@ struct Display {
     borrow_seq: u64,
     /// Where a presented buffer's rows are read to.
     scratch: Vec<u32>,
+    /// The admin boxes asked for and not answered: their prompt connection and request's
+    /// `txid`, by the id the state knows them by; the last id given.
+    prompts: BTreeMap<u64, (u64, u32)>,
+    prompt_seq: u64,
 }
 
 impl Display {
@@ -261,108 +279,6 @@ impl Display {
         let bg = pixel(self.format, TERM_BG);
         for row in self.fb.chunks_mut(stride).take(self.height as usize) {
             row[..w].fill(bg);
-        }
-    }
-
-    /// Watches device `i`, or tries it again later.
-    fn watch(&mut self, i: usize) {
-        let dev = &mut self.devices[i];
-        let Some(conn) = dev.conn else { return };
-        if let Err(e) = wait_async(conn, SIG_READABLE | SIG_PEER_CLOSED, self.port, dev.key) {
-            let name = dev.name;
-            close(&[conn]);
-            dev.conn = None;
-            self.say(format_args!("cannot watch the {name}: {e:?}"));
-            self.later(i);
-        }
-    }
-
-    /// Tries device `i` again after [`RETRY_NS`].
-    fn later(&mut self, i: usize) {
-        self.devices[i].retry_at = Some(deadline_after(RETRY_NS));
-        let at = self.devices.iter().filter_map(|d| d.retry_at).min();
-        let Some(at) = at else { return };
-        let armed = timer_set(self.retry, at).and_then(|()| {
-            if !self.retry_watched {
-                wait_async(self.retry, SIG_SIGNALED, self.port, KEY_RETRY)?;
-                self.retry_watched = true;
-            }
-            Ok(())
-        });
-        if let Err(e) = armed {
-            self.say(format_args!("retry timer: {e:?}"));
-        }
-    }
-
-    /// The retry timer fired: opens each device whose time has come.
-    fn retry(&mut self) {
-        self.retry_watched = false;
-        let now = clock_get();
-        for i in 0..self.devices.len() {
-            let dev = &mut self.devices[i];
-            if dev.conn.is_some() || dev.retry_at.is_none_or(|at| at > now) {
-                continue;
-            }
-            dev.retry_at = None;
-            match ns::open(self.view, dev.path, 0, deadline_after(REOPEN_NS)) {
-                Ok((conn, _)) => {
-                    dev.conn = Some(conn);
-                    dev.failure_said = false;
-                    let name = dev.name;
-                    self.say(format_args!("{name} open again"));
-                    self.watch(i);
-                }
-                Err(status) => {
-                    // Said once an outage: its input is lost until the device opens (D7).
-                    if !dev.failure_said {
-                        dev.failure_said = true;
-                        let (name, path) = (dev.name, dev.path);
-                        self.say(format_args!(
-                            "cannot open the {name} again ({path}: {}); trying again",
-                            StatusName(status)
-                        ));
-                    }
-                    self.later(i);
-                }
-            }
-        }
-    }
-
-    /// Reads device `i`'s queued events into the state; watches it again, or, if its driver
-    /// closed it, tries it again later.
-    fn input(&mut self, i: usize) {
-        let Some(conn) = self.devices[i].conn else {
-            return;
-        };
-        let mut handles = [Handle(0); MSG_MAX_HANDLES];
-        let mut closed = false;
-        for _ in 0..READS_PER_WAKE {
-            let mut info = MsgInfo::default();
-            match channel_read(conn, &mut self.buf, &mut handles, &mut info) {
-                Ok(()) => {
-                    close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
-                    let msg = &self.buf[..(info.bytes as usize).min(self.buf.len())];
-                    if let Ok(events) = Events::decode(msg) {
-                        for e in &events.events {
-                            self.state.input(e);
-                        }
-                    }
-                }
-                Err(Error::ShouldWait) => break,
-                Err(_) => {
-                    closed = true;
-                    break;
-                }
-            }
-        }
-        if closed {
-            close(&[conn]);
-            self.devices[i].conn = None;
-            let name = self.devices[i].name;
-            self.say(format_args!("the {name} closed; opening it again"));
-            self.later(i);
-        } else {
-            self.watch(i);
         }
     }
 
@@ -475,273 +391,6 @@ impl Display {
         (!event).then(|| Reply::status(header, status))
     }
 
-    /// `BORROW` from the screen connection `conn`, with `handles` (its quota), which are
-    /// closed: the reply.
-    fn borrow(&mut self, conn: u64, header: &Header, msg: &[u8], handles: &[Handle]) -> Reply {
-        let status = match handles {
-            [quota] => match self.start_borrow(conn, header, msg, *quota) {
-                Ok(reply) => {
-                    close(handles);
-                    return reply;
-                }
-                Err(status) => status,
-            },
-            _ => BAD_MESSAGE,
-        };
-        close(handles);
-        Reply::status(header, status)
-    }
-
-    /// Makes the borrow's buffers (charged through `quota`) and channels, watches the
-    /// channels and starts the borrow: the reply, with the program's handles.
-    fn start_borrow(
-        &mut self,
-        conn: u64,
-        header: &Header,
-        msg: &[u8],
-        quota: Handle,
-    ) -> Result<Reply, Status> {
-        let req = screen::Borrow::decode(msg)?;
-        let (n, geometry) = self.state.plan_borrow(conn, &req)?;
-        let bpp: u64 = if req.format == FORMAT_8 { 1 } else { 4 };
-        let bytes = u64::from(geometry.width) * u64::from(geometry.height) * bpp;
-        // Everything made so far, closed on a failure.
-        let mut made: Vec<Handle> = Vec::new();
-        let result = (|| {
-            let mut make = |r: Result<Handle, Error>| {
-                let h = r.map_err(from_error)?;
-                made.push(h);
-                Ok::<Handle, Status>(h)
-            };
-            let a = make(vmo_create_charged(quota, bytes))?;
-            let b = make(vmo_create_charged(quota, bytes))?;
-            let give = rights::READ | rights::WRITE | rights::MAP | rights::TRANSFER;
-            let a_theirs = make(handle_duplicate(a, give))?;
-            let b_theirs = make(handle_duplicate(b, give))?;
-            let (control, control_theirs) = channel_create().map_err(from_error)?;
-            made.extend([control, control_theirs]);
-            let (input, input_theirs) = channel_create().map_err(from_error)?;
-            made.extend([input, input_theirs]);
-            Ok::<_, Status>((
-                a,
-                b,
-                a_theirs,
-                b_theirs,
-                control,
-                control_theirs,
-                input,
-                input_theirs,
-            ))
-        })();
-        let (a, b, a_theirs, b_theirs, control, control_theirs, input, input_theirs) = match result
-        {
-            Ok(h) => h,
-            Err(status) => {
-                close(&made);
-                return Err(status);
-            }
-        };
-        let ids = BorrowIds {
-            control: BORROW_KEYS + 2 * self.borrow_seq,
-            input: BORROW_KEYS + 2 * self.borrow_seq + 1,
-        };
-        let borrowed = Borrowed {
-            width: geometry.width,
-            height: geometry.height,
-            stride: geometry.width,
-            scale_x: geometry.scale_x,
-            scale_y: geometry.scale_y,
-        };
-        let mut out = vec![0u8; 64];
-        let encoded = borrowed
-            .encode(&mut out)
-            .and_then(|len| set_txid(&mut out, header.txid).map(|()| len));
-        let watched = wait_async(
-            control,
-            SIG_READABLE | SIG_PEER_CLOSED,
-            self.port,
-            ids.control,
-        )
-        .and_then(|()| wait_async(input, SIG_PEER_CLOSED, self.port, ids.input))
-        .map_err(from_error);
-        let len = match encoded.and_then(|len| watched.map(|()| len)) {
-            Ok(len) => len,
-            Err(status) => {
-                close(&made);
-                return Err(status);
-            }
-        };
-        out.truncate(len);
-        self.borrow_seq += 1;
-        self.borrows.insert(
-            ids.control,
-            BorrowIo {
-                screen: n,
-                control,
-                input,
-                buffers: [a, b],
-                format: req.format,
-                geometry,
-                palette: Box::new(copy::default_palette(self.format)),
-                read_failed: false,
-            },
-        );
-        self.state.start_borrow(n, ids, geometry);
-        Ok(Reply {
-            bytes: out,
-            handles: vec![a_theirs, b_theirs, input_theirs, control_theirs],
-        })
-    }
-
-    /// The control channel of the borrow `key` is readable or closed: `PRESENT` and
-    /// `SET_PALETTE` are taken; a closed channel ends the borrow (D11).
-    fn control(&mut self, key: u64) {
-        let Some(control) = self.borrows.get(&key).map(|b| b.control) else {
-            return;
-        };
-        let mut handles = [Handle(0); MSG_MAX_HANDLES];
-        let mut closed = false;
-        for _ in 0..READS_PER_WAKE {
-            let mut info = MsgInfo::default();
-            match channel_read(control, &mut self.buf, &mut handles, &mut info) {
-                Ok(()) => {
-                    close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
-                    let msg = &self.buf[..(info.bytes as usize).min(self.buf.len())];
-                    let Ok(header) = Header::decode(msg) else {
-                        continue;
-                    };
-                    match header.ordinal {
-                        PRESENT => {
-                            if let Ok(p) = Present::decode(msg) {
-                                self.state.present(key, p.buffer, &p.rects);
-                            }
-                        }
-                        SET_PALETTE => {
-                            if let Ok(p) = SetPalette::decode(msg)
-                                && let Some(b) = self.borrows.get_mut(&key)
-                            {
-                                *b.palette = copy::palette(self.format, &p.rgb);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Err(Error::ShouldWait) => break,
-                Err(_) => {
-                    closed = true;
-                    break;
-                }
-            }
-        }
-        if !closed && wait_async(control, SIG_READABLE | SIG_PEER_CLOSED, self.port, key).is_err() {
-            closed = true;
-        }
-        if closed {
-            self.channel_closed(key);
-        }
-    }
-
-    /// A channel of the borrow whose control channel is `control` closed: the borrow ends
-    /// (D11). One the state no longer has is let go of here.
-    fn channel_closed(&mut self, control: u64) {
-        if !self.state.borrow_closed(control) && self.borrows.remove(&control).is_some() {
-            self.outbox.forget(control);
-            self.outbox.forget(control + 1);
-        }
-    }
-
-    /// `TAKE_BACK` from the screen connection `conn`: the job that borrowed ended, or left
-    /// the front (another job was set in front, or none). When it was the program ending, its
-    /// channels have closed by now too (the console heard of the job's end through another of
-    /// its handles closing): the borrow ends for that reason, as it would have without the
-    /// console's word (D11), and is logged so. Otherwise the console ended it.
-    fn console_ends_borrow(&mut self, conn: u64) {
-        let n = self.state.screen_of(conn);
-        let closed = self
-            .borrows
-            .iter()
-            .find(|(_, b)| Some(b.screen) == n)
-            .filter(|(_, b)| peer_closed(b.control) || peer_closed(b.input))
-            .map(|(&key, _)| key);
-        match closed {
-            Some(control) => self.channel_closed(control),
-            None => self.state.screen_ends_borrow(conn),
-        }
-    }
-
-    /// Copies the rectangles `rects` (inside the picture) of buffer `buffer` of the borrow
-    /// `key` to the framebuffer, scaled: each read with `vmo_read` (a copy of what the
-    /// program wrote, never its live memory) a few rows at a time.
-    fn present(&mut self, key: u64, buffer: u8, rects: &[screen::Rect]) {
-        let Some(b) = self.borrows.get_mut(&key) else {
-            return;
-        };
-        let Some(&vmo) = b.buffers.get(usize::from(buffer)) else {
-            return;
-        };
-        let bpp = b.bytes_per_pixel();
-        let g = b.geometry;
-        let stride = g.width as usize;
-        let row_bytes = stride * bpp;
-        let rows_at_once = (PRESENT_READ / row_bytes.max(1)).max(1);
-        let words = (rows_at_once * row_bytes).div_ceil(4);
-        if self.scratch.len() < words {
-            self.scratch.resize(words, 0);
-        }
-        let (fb_stride, fb_height) = (self.info.stride as usize, self.info.height as usize);
-        for r in rects {
-            let mut done = 0u32;
-            while done < r.h {
-                let h = (r.h - done).min(rows_at_once as u32);
-                let part = screen::Rect {
-                    x: r.x,
-                    y: r.y + done,
-                    w: r.w,
-                    h,
-                };
-                done += h;
-                // From the start of the part's first row to the end of the part.
-                let len = ((h as usize - 1) * stride + (r.x + r.w) as usize) * bpp;
-                let offset = (part.y as usize * stride * bpp) as u64;
-                // SAFETY: `scratch` holds `words · 4` ≥ `len` initialised bytes, which a `u8`
-                // view may alias (any byte is a valid `u8`, and `u8` needs no alignment); the
-                // view ends before `scratch` is used as `u32`s below.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts_mut(self.scratch.as_mut_ptr().cast::<u8>(), len)
-                };
-                if let Err(e) = vmo_read(vmo, offset, bytes) {
-                    if !b.read_failed {
-                        b.read_failed = true;
-                        let n = b.screen;
-                        let _ = debug_format(
-                            self.log,
-                            format_args!("borrow on {n}: cannot read its buffer: {e:?}"),
-                        );
-                    }
-                    return;
-                }
-                let rows = if b.format == FORMAT_8 {
-                    // SAFETY: as above: `len` initialised bytes of `scratch`, read-only now.
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(self.scratch.as_ptr().cast::<u8>(), len)
-                    };
-                    copy::Rows::Indexed(bytes, &b.palette)
-                } else {
-                    copy::Rows::Direct(&self.scratch[..len / 4])
-                };
-                if !copy::present_rect(self.fb, fb_stride, fb_height, rows, stride, part, &g) {
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Fills the whole framebuffer with `ANSI[0]`: the bars around a borrowed picture.
-    fn bars(&mut self) {
-        let c = pixel(self.format, ANSI[0]);
-        self.fb.fill(c);
-    }
-
     /// A request on the marks connection.
     fn marks_request(&mut self, header: &Header, msg: &[u8]) -> Reply {
         let status = match header.ordinal {
@@ -810,6 +459,8 @@ impl Display {
                 }
                 Action::Log(line) => self.say(format_args!("{line}")),
                 Action::Crash => crash(self.log),
+                Action::Box { screen } => self.draw_box(screen),
+                Action::Answer { id, answer } => self.answer(server, id, answer),
             }
         }
         if self.outbox.owes() && !self.resend_armed {
@@ -867,11 +518,6 @@ fn write_event(
     }
 }
 
-/// Whether the channel `h`'s peer has closed (looked at now, without waiting).
-fn peer_closed(h: Handle) -> bool {
-    wait_one(h, SIG_PEER_CLOSED, 0).is_ok_and(|seen| seen & SIG_PEER_CLOSED != 0)
-}
-
 /// Ctrl+Alt+F11 in a test image (ruling H7): a write through a null pointer, so the kernel
 /// kills `dispd` with its framebuffer mapping live (`init  dispd crashed (killed by 14)`).
 fn crash(log: Handle) -> ! {
@@ -890,10 +536,12 @@ impl Handler for Display {
             (None, "", false) => Access::Screen,
             // Only its supervisor sends a `NODE` open on `outgoing`, and on its own behalf.
             (None, MARKS_NODE, true) if open.on_behalf_of.is_none() => Access::MarksNode,
+            (None, PROMPT_NODE, true) if open.on_behalf_of.is_none() => Access::PromptNode,
             (None, _, _) => return Err(NOT_FOUND),
             (Some(from), path, _) => match self.access.get(&from) {
                 Some(Access::MarksNode) if path.is_empty() => Access::Marks,
-                Some(Access::MarksNode) => return Err(NOT_FOUND),
+                Some(Access::PromptNode) if path.is_empty() => Access::Prompt,
+                Some(Access::MarksNode | Access::PromptNode) => return Err(NOT_FOUND),
                 _ => return Err(UNSUPPORTED),
             },
         };
@@ -920,12 +568,17 @@ impl Handler for Display {
         match access {
             Some(Access::Screen) => self.screen_request(conn, &header, msg),
             Some(Access::Marks) => Some(self.marks_request(&header, msg)),
-            Some(Access::MarksNode) | None => Some(Reply::status(&header, NOT_FOUND)),
+            Some(Access::Prompt) => self.prompt_request(conn, &header, msg),
+            Some(Access::MarksNode | Access::PromptNode) | None => {
+                Some(Reply::status(&header, NOT_FOUND))
+            }
         }
     }
 
     fn closed(&mut self, conn: u64) {
-        self.access.remove(&conn);
+        if self.access.remove(&conn) == Some(Access::Prompt) {
+            self.prompts_gone(conn);
+        }
         self.outbox.forget(conn);
         self.detach(conn);
     }
@@ -1012,39 +665,6 @@ fn measure(log: Handle, fb: &mut [u32], info: &FramebufferInfo, height: u32) {
     }
     let _ = vm::unmap(addr, bytes);
     close(&[vmo]);
-}
-
-/// Opens `path` (waiting up to [`OPEN_NS`] for it), logging `<name> open` or why not.
-fn open_device(log: Handle, view: Handle, path: &str, name: &str) -> Option<Handle> {
-    match ns::open_wait(view, path, 0, deadline_after(OPEN_NS)) {
-        Ok((conn, _)) => {
-            let _ = debug_format(log, format_args!("{name} open"));
-            Some(conn)
-        }
-        Err(s) => {
-            let _ = debug_format(log, format_args!("cannot open {path}: {}", StatusName(s)));
-            None
-        }
-    }
-}
-
-/// The wall clock: `/dev/rtc0` is waited for (so `std`'s one read finds it), then
-/// `SystemTime::now()` reads it. Unix seconds, and the monotonic time they were read at.
-fn wall_clock(log: Handle, view: Handle) -> (i64, u64) {
-    match ns::open_wait(view, "/dev/rtc0", 0, deadline_after(OPEN_NS)) {
-        Ok((conn, _)) => close(&[conn]),
-        Err(s) => {
-            let _ = debug_format(
-                log,
-                format_args!("cannot open /dev/rtc0: {}", StatusName(s)),
-            );
-        }
-    }
-    let mono = clock_get();
-    let wall = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    (wall, mono)
 }
 
 fn run() -> u8 {
@@ -1166,6 +786,8 @@ fn run() -> u8 {
         borrows: BTreeMap::new(),
         borrow_seq: 0,
         scratch: Vec::new(),
+        prompts: BTreeMap::new(),
+        prompt_seq: 0,
     };
     d.clear();
     d.row();
