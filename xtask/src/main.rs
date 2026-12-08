@@ -1170,6 +1170,14 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// prompt comes back, marked, and reads the next login's lines in canonical mode (Review
 /// Focus 2, ruling T4-I4).
 ///
+/// Then the privilege service (plan 7d Task 5): from `test`'s session on 2, `devctl restart
+/// i8042` waits 5 s while console 3 is brought in front, and the admin box goes on 2 (Review
+/// Focus 4), marked `admin`; typed into on 2, it grants one restart of i8042 (ruling K23); a
+/// second `RESTART` on a grant is refused (A6); `guest` is refused by the policy with no box;
+/// a box `fakebox` paints in a borrowed screen vanishes on Ctrl+Alt+Backspace, while
+/// `dispd`'s, asked for by `sudo` under it, stays (A7) until Esc cancels it; and `sudo`
+/// granted runs its program as root.
+///
 /// Each password check of a login logs `accountd  verify took N ms`: N over 2000 fails the
 /// boot, over 800 is a warning (ruling T2-I2).
 const LOGIN_BOOT: &[qemu::Step] = &[
@@ -1518,6 +1526,163 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "logind",
         text: "test logged in on 2 (session 4)",
     },
+    // Plan 7d Task 5 (Review Focus 4 `prompt_on_requesters_screen`): `test` asks to restart
+    // i8042 from its session on 2 while console 3 is in front: the admin box goes on 2, marks
+    // it `admin`, and waits there (ruling K24: `after`).
+    qemu::Step::Type("after 5 devctl restart i8042\n"),
+    qemu::Step::Monitor("sendkey ctrl-alt-f3"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "screen 2 mark admin",
+    },
+    // The box takes the keys of screen 2 (never logged: the `Forbid` above); the grant is
+    // `devd`'s, for one restart (ruling K23: the driver is `i8042`).
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "devices.restart i8042 for test: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "devd",
+        text: "i8042 crashed (",
+    },
+    qemu::Step::Expect {
+        tag: "devd",
+        text: "i8042 → /dev/kbd0",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "keyboard open again",
+    },
+    // `checker` reads the session's out file on its own time, so its line may come before
+    // `devd`'s and `dispd`'s: an `Await` (the line is the boot's only one).
+    qemu::Step::Await {
+        tag: "checker",
+        text: "devctl  restarted i8042",
+    },
+    // Spec §21 "`privd` grant used once" (invariant A6): a second `RESTART` on the same grant
+    // is refused.
+    qemu::Step::Type("grant2 i8042\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "devices.restart i8042 for test: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "devd",
+        text: "i8042 crashed (",
+    },
+    qemu::Step::Expect {
+        tag: "devd",
+        text: "i8042 → /dev/kbd0",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "keyboard open again",
+    },
+    qemu::Step::Await {
+        tag: "checker",
+        text: "second restart refused",
+    },
+    // `guest` is in no group the policy names: refused, with no box.
+    qemu::Step::Monitor("sendkey ctrl-alt-f3"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Type("devctl restart i8042\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "devices.restart i8042 for guest: refused (policy)",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    // Spec §21 "a fake box drawn by a borrower vanishes on Ctrl+Alt+Backspace while
+    // `dispd`'s stays" (invariant A7): first the fake one alone, which goes with its borrow.
+    qemu::Step::Type("run fakebox\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 2: ",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "fakebox shown",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-backspace"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 2 ended (taken back)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    qemu::Step::Await {
+        tag: "checker",
+        text: "fakebox exit 0",
+    },
+    // Then `sudo` under a fake box: `dispd`'s box comes over the borrow, and stays when the
+    // screen is taken back; Esc cancels.
+    // (`fakebox shown` is not awaited: the first run's line would meet it. `fakebox` answers
+    // it before it starts `sudo`, so the prompt comes after it.)
+    qemu::Step::Type("run fakebox sudo devctl list\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 2: ",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-backspace"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "borrow on 2 ended (taken back)",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "box still shown on 2",
+    },
+    qemu::Step::Monitor("sendkey esc"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root devctl for test: cancelled",
+    },
+    qemu::Step::Await {
+        tag: "checker",
+        text: "fakebox exit 2",
+    },
+    // `sudo` granted: the program runs as root in the caller's job (ruling K17).
+    qemu::Step::Type("run sudo devctl list\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root devctl for test: granted (password)",
+    },
+    qemu::Step::Await {
+        tag: "checker",
+        text: "sudo exit 0",
+    },
 ];
 
 /// The most milliseconds one password check may take in the login boot (ruling T2-I2): a
@@ -1548,6 +1713,10 @@ const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("init", "ramfsd crashed"),
     ("init", "logind crashed"),
     ("init", "logind ended"),
+    ("init", "privd crashed"),
+    ("init", "privd ended"),
+    ("privd", "failed ("),
+    ("privd", "refusing everything"),
     ("init", "consoles crashed"),
     ("init", "checker crashed"),
     ("init", "checker ended"),
@@ -2442,6 +2611,103 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// The lines (from 1) of `text` that compare a uid with 0 (`uid == 0`, `uid() == 0`,
+    /// `0 == uid`, `uid != 0`, however spaced).
+    fn uid_gates(text: &str) -> Vec<usize> {
+        const GATES: &[&str] = &["uid==0", "uid()==0", "0==uid", "uid!=0", "uid()!=0"];
+        text.lines()
+            .enumerate()
+            .filter(|(_, line)| {
+                // The spaces around `==` and `!=` dropped.
+                let chars: Vec<char> = line.chars().collect();
+                let mut squeezed = String::new();
+                for (i, &c) in chars.iter().enumerate() {
+                    if c.is_whitespace() {
+                        let next = chars[i + 1..].iter().find(|c| !c.is_whitespace());
+                        if squeezed.ends_with('=') || matches!(next, Some('=' | '!')) {
+                            continue;
+                        }
+                    }
+                    squeezed.push(c);
+                }
+                let word =
+                    |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                GATES.iter().any(|g| {
+                    squeezed.match_indices(g).any(|(at, _)| {
+                        // A whole number: not `uid == 01`, not `10 == uid`.
+                        !word(squeezed[at + g.len()..].chars().next())
+                            && !(g.starts_with('0') && word(squeezed[..at].chars().last()))
+                    })
+                })
+            })
+            .map(|(i, _)| i + 1)
+            .collect()
+    }
+
+    /// The scanner of `no_uid_gates` finds a gate on uid 0 however it is spaced, and nothing
+    /// else.
+    #[test]
+    fn uid_gates_are_found() {
+        let text = "let a = s.uid == 0;\nif uid()==0 {\nif 0 == uid {}\nlet b = uid != 0;\n\
+                    let c = uid == 10;\nlet d = gid == 0;\n// uid == 0 in a comment\n";
+        assert_eq!(uid_gates(text), [1, 2, 3, 4, 7]);
+    }
+
+    /// Invariant N10 (plan 7d Task 5): no code of the system gates on uid 0. Only `privd`
+    /// decides by user and group (its policy, where root is asked like anyone), `ramfsd` (and
+    /// `sumi-ramfs`) by owner, group and mode, `logind`'s dialogue and `accountd` by the
+    /// account; everything else decides by capability. A comparison of a uid with 0 anywhere
+    /// else in the kernel, the crates or the programs fails this test (comments too: say it
+    /// another way). `xtask` itself (the build, not the system) and the vendored code are not
+    /// looked at.
+    #[test]
+    fn no_uid_gates() {
+        const ALLOWED: &[&str] = &[
+            "user-std/privd/",
+            "user-std/ramfsd/",
+            "crates/sumi-ramfs/",
+            "crates/sumi-policy/",
+            "user-std/logind/src/dialogue.rs",
+            "user-std/accountd/",
+        ];
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = Vec::new();
+        let mut stack: Vec<PathBuf> = ["kernel", "crates", "user", "user-std"]
+            .iter()
+            .map(|d| root.join(d))
+            .collect();
+        let mut files = 0;
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    if path.file_name().is_some_and(|n| n != "target") {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if ALLOWED.iter().any(|a| rel.starts_with(a)) {
+                    continue;
+                }
+                files += 1;
+                let text = fs::read_to_string(&path).unwrap();
+                for line in uid_gates(&text) {
+                    found.push(format!("{rel}:{line}"));
+                }
+            }
+        }
+        assert!(files > 100, "only {files} files looked at");
+        assert!(found.is_empty(), "uid 0 gates (N10): {found:?}");
     }
 
     /// Rulings K12 and T2-I2: the login boot fails each of its five bounded password checks

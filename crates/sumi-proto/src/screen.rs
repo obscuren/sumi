@@ -27,6 +27,12 @@
 //! views keep): [`SetMark`] and [`SetUser`] name a screen by its ticket, the 16 random bytes
 //! [`Attached`] gave its program (plan 7c ruling H24); both are answered by a bare status
 //! header, `NOT_FOUND` for a ticket no attached screen has.
+//!
+//! **On the prompt connection** (`/admin/display/prompt`, which only `privd`'s view keeps; plan
+//! 7d Task 5): [`Prompt`] asks `dispd` to show the admin box on the screen with that ticket
+//! (zeros: the screen in front when it comes) and is answered, once the user pressed Enter or
+//! Esc, by [`PromptReply`]; `NOT_FOUND` for a ticket no attached screen has, `BUSY` if too many
+//! boxes wait already.
 
 use alloc::vec::Vec;
 
@@ -62,6 +68,9 @@ pub const LOST: u32 = 0x832;
 pub const REGAINED: u32 = 0x833;
 /// [`SetPalette`] (control channel, an event from the borrower).
 pub const SET_PALETTE: u32 = 0x834;
+/// [`Prompt`] and its reply [`PromptReply`] (on the prompt connection; ruling K6: past the
+/// borrow control channel's 0x830–0x834).
+pub const PROMPT: u32 = 0x838;
 /// [`SetMark`] (on the marks connection; answered by a bare status header).
 pub const SET_MARK: u32 = 0x820;
 /// [`SetUser`] (on the marks connection; answered by a bare status header).
@@ -73,8 +82,18 @@ pub const LOG_SCREEN: u8 = 12;
 pub const MAX_RECTS: usize = 64;
 /// The most events in one [`Input`].
 pub const MAX_INPUTS: usize = 64;
-/// The longest user name [`SetUser`] carries, in bytes.
+/// The longest user name [`SetUser`] and [`Prompt`] carry, in bytes.
 pub const USER_MAX: usize = 32;
+/// The longest program text a [`Prompt`] carries, in bytes.
+pub const PROGRAM_MAX: usize = 64;
+/// The longest action text a [`Prompt`] carries, in bytes.
+pub const PROMPT_ACTION_MAX: usize = 128;
+/// The longest password a [`PromptReply`] carries (as `accountd`'s).
+pub const PROMPT_PASSWORD_MAX: usize = crate::accounts::PASSWORD_MAX;
+/// [`PromptReply::answer`]: the user pressed Esc.
+pub const ANSWER_CANCELLED: u8 = 0;
+/// [`PromptReply::answer`]: the user typed a password and pressed Enter.
+pub const ANSWER_PASSWORD: u8 = 1;
 
 /// A borrowed picture of 32-bit pixels in the framebuffer's format ([`Attached`]'s shifts).
 pub const FORMAT_32: u8 = 32;
@@ -687,3 +706,106 @@ impl<'a> Body<'a> for SetPalette {
 }
 
 codec!(SetPalette);
+
+/// [`BAD_MESSAGE`] for text over `max` bytes or with a control character (the box draws it).
+fn check_text(text: &str, max: usize) -> Result<(), Status> {
+    if text.len() <= max && !text.chars().any(char::is_control) {
+        Ok(())
+    } else {
+        Err(BAD_MESSAGE)
+    }
+}
+
+/// Shows the admin box on the screen with `ticket` (all zeros: the screen in front when it
+/// comes): `<program> wants to <action>`, `as <user>`, and a password field. Answered by
+/// [`PromptReply`] once the user presses Enter or Esc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prompt<'a> {
+    pub ticket: Ticket,
+    /// At most [`PROGRAM_MAX`] bytes; [`PROMPT_ACTION_MAX`]; [`USER_MAX`]; no control
+    /// characters in any.
+    pub program: &'a str,
+    pub user: &'a str,
+    pub action: &'a str,
+}
+
+impl<'a> Body<'a> for Prompt<'a> {
+    const ORDINAL: u32 = PROMPT;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        check_text(self.program, PROGRAM_MAX)?;
+        check_text(self.user, USER_MAX)?;
+        check_text(self.action, PROMPT_ACTION_MAX)?;
+        w.bytes(&self.ticket)?;
+        w.str8(self.program, PROGRAM_MAX)?;
+        w.str8(self.user, USER_MAX)?;
+        w.str8(self.action, PROMPT_ACTION_MAX)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let ticket = read_ticket(r)?;
+        let program = r.str8(PROGRAM_MAX)?;
+        let user = r.str8(USER_MAX)?;
+        let action = r.str8(PROMPT_ACTION_MAX)?;
+        check_text(program, PROGRAM_MAX)?;
+        check_text(user, USER_MAX)?;
+        check_text(action, PROMPT_ACTION_MAX)?;
+        Ok(Prompt {
+            ticket,
+            program,
+            user,
+            action,
+        })
+    }
+}
+
+codec!(Prompt<'a>);
+
+/// The answer to [`Prompt`]: [`ANSWER_CANCELLED`] (with no password) or [`ANSWER_PASSWORD`]
+/// with what was typed (any bytes, at most [`PROMPT_PASSWORD_MAX`]). Its `Debug` shows the
+/// password's length only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PromptReply<'a> {
+    pub answer: u8,
+    pub password: &'a [u8],
+}
+
+impl core::fmt::Debug for PromptReply<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PromptReply")
+            .field("answer", &self.answer)
+            .field("password_len", &self.password.len())
+            .finish()
+    }
+}
+
+impl PromptReply<'_> {
+    fn check(&self) -> Result<(), Status> {
+        match self.answer {
+            ANSWER_CANCELLED if self.password.is_empty() => Ok(()),
+            ANSWER_PASSWORD => Ok(()),
+            _ => Err(BAD_MESSAGE),
+        }
+    }
+}
+
+impl<'a> Body<'a> for PromptReply<'a> {
+    const ORDINAL: u32 = PROMPT;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        self.check()?;
+        w.u8(self.answer)?;
+        w.blob(self.password, PROMPT_PASSWORD_MAX)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let reply = PromptReply {
+            answer: r.u8()?,
+            password: r.blob(PROMPT_PASSWORD_MAX)?,
+        };
+        reply.check()?;
+        Ok(reply)
+    }
+}
+
+codec!(PromptReply<'a>);

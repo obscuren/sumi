@@ -653,6 +653,11 @@ impl Process {
     pub fn handle(&self) -> u64 {
         self.handle.raw()
     }
+
+    /// The process handle and the starter's end of `ctl`, owned (`ChildExt::into_handles`).
+    pub fn into_handles(self) -> (OwnedHandle, OwnedHandle) {
+        (self.handle, self.ctl)
+    }
 }
 
 pub struct CommandArgs<'a> {

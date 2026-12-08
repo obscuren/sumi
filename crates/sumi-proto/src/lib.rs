@@ -38,6 +38,7 @@ pub mod input;
 pub mod keeper;
 pub mod log;
 pub mod path;
+pub mod privilege;
 pub mod rtc;
 pub mod screen;
 pub mod sessions;
@@ -81,6 +82,8 @@ pub const NO_SPACE: Status = -108;
 pub const EXISTS: Status = -109;
 /// A directory to remove, or to rename over, holds something.
 pub const NOT_EMPTY: Status = -110;
+/// The user cancelled (the admin box's Esc, plan 7d Task 5).
+pub const CANCELLED: Status = -111;
 
 /// The status that passes the kernel error `e` through.
 pub const fn from_error(e: Error) -> Status {

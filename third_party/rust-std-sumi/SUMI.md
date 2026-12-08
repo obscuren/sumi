@@ -102,8 +102,10 @@ symbols `std`'s TLS code reads: `__tdata_start`, `__tdata_end`, `__tbss_end`, `_
   - `process.rs`: `CommandExt::{handle, job}` (extra named handles, another job),
     `CommandExt::identity` (plan 7d ruling K17: start the child as another user through the
     identity authority, a borrowed handle with `SPAWN_AS`), `ChildExt::ctl` (the starter's
-    end of the child's `ctl`, borrowed; ruling G14) and `ChildExt::process` (the child's
-    process handle, borrowed, to wait for `SIG_EXITED` on a port; plan 7d Task 4).
+    end of the child's `ctl`, borrowed; ruling G14), `ChildExt::process` (the child's
+    process handle, borrowed, to wait for `SIG_EXITED` on a port; plan 7d Task 4) and
+    `ChildExt::into_handles` (both, owned, to hand on: a channel end cannot be duplicated;
+    plan 7d Task 5, `privd`'s `RUN_AS_ROOT`).
   - `fs.rs` (plan 7d Task 3): `PermissionsExt::{mode, set_mode, from_mode}`,
     `MetadataExt::{uid, gid, mode, mtime_ns}` and `DirBuilderExt::mode`. Modes are Unix's
     `rwx` bits and the sticky bit (`0o7777`, `sumi_proto::MODE_BITS`); there are no file-type

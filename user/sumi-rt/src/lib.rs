@@ -3,7 +3,8 @@
 //! `sumi_rt::debug_write` and the rest keep their names), thread stacks (`spawn_thread`,
 //! `no_std` only), the heap ([`heap`], the global allocator), an allocator of addresses for
 //! mappings ([`vm`]), the request-reply helper ([`call`]), the namespace client ([`ns`]), the file
-//! client ([`file`]), the serving helper ([`serve`]), the child-starting code of supervisors
+//! client ([`file`]), the serving helper ([`serve`]), the privilege service's client
+//! ([`privilege`]), the child-starting code of supervisors
 //! ([`supervise`]), the driver library ([`driver`]) and the log reader's records ([`log`]).
 //!
 //! A program links this crate, is `#![no_std]` + `#![no_main]`, and defines
@@ -34,6 +35,7 @@ pub mod file;
 pub mod heap;
 pub mod log;
 pub mod ns;
+pub mod privilege;
 pub mod serve;
 pub mod supervise;
 pub mod vm;

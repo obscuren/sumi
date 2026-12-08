@@ -157,6 +157,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "devctl"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+ "sumi-rt",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -175,9 +184,11 @@ dependencies = [
  "sumi-blit",
  "sumi-config",
  "sumi-glyphs",
+ "sumi-input",
  "sumi-proto",
  "sumi-rt",
  "sumi-style",
+ "zeroize",
 ]
 
 [[package]]
@@ -185,6 +196,19 @@ name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "fakebox"
+version = "0.1.0"
+dependencies = [
+ "dispd",
+ "sumi-abi",
+ "sumi-blit",
+ "sumi-glyphs",
+ "sumi-proto",
+ "sumi-rt",
+ "sumi-style",
+]
 
 [[package]]
 name = "fakelogin"
@@ -309,6 +333,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "passwd"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-accounts",
+ "sumi-proto",
+ "sumi-rt",
+]
+
+[[package]]
 name = "password-hash"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -317,6 +351,17 @@ dependencies = [
  "base64ct",
  "rand_core",
  "subtle",
+]
+
+[[package]]
+name = "privd"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-accounts",
+ "sumi-policy",
+ "sumi-proto",
+ "sumi-rt",
 ]
 
 [[package]]
@@ -409,6 +454,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "sudo"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+ "sumi-rt",
+]
+
+[[package]]
 name = "sumi-abi"
 version = "0.1.0"
 
@@ -457,6 +511,10 @@ dependencies = [
  "sumi-abi",
  "sumi-proto",
 ]
+
+[[package]]
+name = "sumi-policy"
+version = "0.1.0"
 
 [[package]]
 name = "sumi-proto"
@@ -514,6 +572,7 @@ dependencies = [
  "arrayvec",
  "sumi-blit",
  "sumi-glyphs",
+ "sumi-input",
  "sumi-style",
  "unicode-width",
 ]

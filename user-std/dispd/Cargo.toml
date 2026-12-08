@@ -25,6 +25,9 @@ sumi-config = { path = "../../crates/sumi-config" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-style = { path = "../../crates/sumi-style" }
 sumi-glyphs = { path = "../sumi-glyphs" }
+# The admin box: the `us` layout for its password, cleared when done (plan 7d Task 5).
+sumi-input = { path = "../../crates/sumi-input" }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 # The system calls, the namespace client and the serving loop: only on Sumi (the library is
 # host-tested; `sumi-rt` without its heap, as every `std` program links it).

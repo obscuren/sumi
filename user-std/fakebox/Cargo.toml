@@ -1,0 +1,25 @@
+[package]
+name = "fakebox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# A test program of the login boot (plan 7d Task 5): it borrows the screen and paints a box
+# like `dispd`'s admin box (`dispd::adminbox`), to show that only `dispd`'s survives taking the
+# screen back (spec §21).
+
+[[bin]]
+name = "fakebox"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+dispd = { path = "../dispd" }
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-blit = { path = "../../crates/sumi-blit" }
+sumi-glyphs = { path = "../sumi-glyphs" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+sumi-style = { path = "../../crates/sumi-style" }

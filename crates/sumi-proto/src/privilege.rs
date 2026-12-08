@@ -1,0 +1,156 @@
+//! The privilege protocol (consoles spec §16.5; plan 7d Task 5), spoken with `privd` on
+//! `/svc/privilege`. `privd` takes the requester's user, groups and app from the kernel's stamp
+//! on the message, never from its bytes (invariant N10; Review Focus 4: the screen it asks on
+//! comes from `logind`'s answer for that app).
+//!
+//! - [`Request`] `{ action, target }` asks for a one-use grant: answered by a bare `OK` header
+//!   carrying one handle (the grant: for `devices.restart`, `devd`'s channel that may restart
+//!   that driver once; for `accounts.change`, a connection to `accountd`'s admin node that
+//!   answers one request), or by a bare refusal: `AccessDenied` (the policy, or a wrong
+//!   password), [`crate::CANCELLED`] (the user pressed Esc), `NOT_FOUND`, `UNSUPPORTED` (an
+//!   action `privd` does not know), `BUSY`.
+//! - [`RunAsRoot`] `{ path, startup }` (`sudo`, the action `run-as-root`) carries
+//!   [`RunAsRoot::HANDLES`] handles, in order: the caller's job (no `APP`), its namespace, its
+//!   `tty`, and its `fd:0`, `fd:1`, `fd:2`; `startup` is the program's start-up message
+//!   ([`crate::startup`]: its arguments, its environment and its working directory). On a
+//!   grant `privd` starts `path` as root inside that job with those handles and answers
+//!   [`RunAsRootReply`] with the process handle and the child's `ctl`; else a refusal, as for
+//!   `Request`, that gives the six handles back (a console job's connection cannot be
+//!   duplicated, and the job would end with it).
+
+use crate::header::{Body, Header, Reader, Writer, codec};
+use crate::{BAD_MESSAGE, PATH_MAX, Status};
+
+/// [`Request`] (answered by a bare status header, with one handle on `OK`).
+pub const REQUEST: u32 = 0xC00;
+/// [`RunAsRoot`] and its reply [`RunAsRootReply`].
+pub const RUN_AS_ROOT: u32 = 0xC01;
+
+/// The longest action name (as the policy file's).
+pub const ACTION_MAX: usize = 64;
+/// The longest target.
+pub const TARGET_MAX: usize = 256;
+/// The most start-up bytes a [`RunAsRoot`] carries.
+pub const STARTUP_MAX: usize = 60 << 10;
+
+/// The action restarting a driver (target: its name in `devd`'s config, such as `i8042`).
+pub const DEVICES_RESTART: &str = "devices.restart";
+/// The action changing an account (target: the user's name).
+pub const ACCOUNTS_CHANGE: &str = "accounts.change";
+/// The action [`RunAsRoot`] asks for.
+pub const RUN_AS_ROOT_ACTION: &str = "run-as-root";
+
+/// Whether `a` is an action's name: 1 to [`ACTION_MAX`] bytes of `a-z`, `0-9`, `.` and `-`.
+pub fn valid_action(a: &str) -> bool {
+    (1..=ACTION_MAX).contains(&a.len())
+        && a.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+}
+
+/// [`BAD_MESSAGE`] for text with a control character (what is logged and drawn).
+fn plain(text: &str) -> Result<(), Status> {
+    if text.chars().any(char::is_control) {
+        Err(BAD_MESSAGE)
+    } else {
+        Ok(())
+    }
+}
+
+/// Asks for a one-use grant of `action` on `target`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request<'a> {
+    /// [`valid_action`].
+    pub action: &'a str,
+    /// At most [`TARGET_MAX`] bytes, no control characters.
+    pub target: &'a str,
+}
+
+impl<'a> Body<'a> for Request<'a> {
+    const ORDINAL: u32 = REQUEST;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if !valid_action(self.action) {
+            return Err(BAD_MESSAGE);
+        }
+        plain(self.target)?;
+        w.str8(self.action, ACTION_MAX)?;
+        w.str16(self.target, TARGET_MAX)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let action = r.str8(ACTION_MAX)?;
+        let target = r.str16(TARGET_MAX)?;
+        if !valid_action(action) {
+            return Err(BAD_MESSAGE);
+        }
+        plain(target)?;
+        Ok(Request { action, target })
+    }
+}
+
+codec!(Request<'a>);
+
+/// Runs `path` as root in the caller's job (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunAsRoot<'a> {
+    /// The program: a path in `privd`'s view (which holds only `/boot`), or a bare name,
+    /// which is `/boot/bin`'s: 1 to [`PATH_MAX`] bytes, no control characters.
+    pub path: &'a str,
+    /// The start-up message, at most [`STARTUP_MAX`] bytes (decoded by `privd`).
+    pub startup: &'a [u8],
+}
+
+impl RunAsRoot<'_> {
+    /// The handles the request carries: job, ns, tty, fd:0, fd:1, fd:2.
+    pub const HANDLES: usize = 6;
+}
+
+impl<'a> Body<'a> for RunAsRoot<'a> {
+    const ORDINAL: u32 = RUN_AS_ROOT;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if self.path.is_empty() {
+            return Err(BAD_MESSAGE);
+        }
+        plain(self.path)?;
+        w.str16(self.path, PATH_MAX)?;
+        w.blob(self.startup, STARTUP_MAX)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let path = r.str16(PATH_MAX)?;
+        let startup = r.blob(STARTUP_MAX)?;
+        if path.is_empty() {
+            return Err(BAD_MESSAGE);
+        }
+        plain(path)?;
+        Ok(RunAsRoot { path, startup })
+    }
+}
+
+codec!(RunAsRoot<'a>);
+
+/// The reply to a granted [`RunAsRoot`], carrying [`RunAsRootReply::HANDLES`] handles: the
+/// process (`WAIT`, `MANAGE`) and the starter's end of its `ctl` channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunAsRootReply {
+    pub pid: u64,
+}
+
+impl RunAsRootReply {
+    pub const HANDLES: usize = 2;
+}
+
+impl<'a> Body<'a> for RunAsRootReply {
+    const ORDINAL: u32 = RUN_AS_ROOT;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u64(self.pid)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(RunAsRootReply { pid: r.u64()? })
+    }
+}
+
+codec!(RunAsRootReply);

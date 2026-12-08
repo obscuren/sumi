@@ -1,5 +1,6 @@
 //! The program: system calls around the library (see `main.rs`); the devices and the wall clock
-//! are in `program/devices.rs`, borrowing in `program/borrow.rs`.
+//! are in `program/devices.rs`, borrowing in `program/borrow.rs`, the admin box's connection in
+//! `program/prompt.rs`.
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
@@ -66,9 +67,12 @@ const BORROW_KEYS: u64 = 1 << 40;
 const PRESENT_READ: usize = 256 << 10;
 /// The node the marks connection is opened through (`marks:/admin/display/marks`).
 const MARKS_NODE: &str = "marks";
+/// The node the prompt connection is opened through (`prompt:/admin/display/prompt`).
+const PROMPT_NODE: &str = "prompt";
 
 mod borrow;
 mod devices;
+mod prompt;
 
 use devices::{open_device, wall_clock};
 
@@ -103,6 +107,10 @@ enum Access {
     MarksNode,
     /// `/admin/display/marks`.
     Marks,
+    /// The `prompt` node: only an open of `""` on it.
+    PromptNode,
+    /// `/admin/display/prompt`.
+    Prompt,
 }
 
 /// A screen's pixel object: the handle `dispd` keeps and its read-only mapping.
@@ -219,6 +227,10 @@ struct Display {
     borrow_seq: u64,
     /// Where a presented buffer's rows are read to.
     scratch: Vec<u32>,
+    /// The admin boxes asked for and not answered: their prompt connection and request's
+    /// `txid`, by the id the state knows them by; the last id given.
+    prompts: BTreeMap<u64, (u64, u32)>,
+    prompt_seq: u64,
 }
 
 impl Display {
@@ -447,6 +459,8 @@ impl Display {
                 }
                 Action::Log(line) => self.say(format_args!("{line}")),
                 Action::Crash => crash(self.log),
+                Action::Box { screen } => self.draw_box(screen),
+                Action::Answer { id, answer } => self.answer(server, id, answer),
             }
         }
         if self.outbox.owes() && !self.resend_armed {
@@ -522,10 +536,12 @@ impl Handler for Display {
             (None, "", false) => Access::Screen,
             // Only its supervisor sends a `NODE` open on `outgoing`, and on its own behalf.
             (None, MARKS_NODE, true) if open.on_behalf_of.is_none() => Access::MarksNode,
+            (None, PROMPT_NODE, true) if open.on_behalf_of.is_none() => Access::PromptNode,
             (None, _, _) => return Err(NOT_FOUND),
             (Some(from), path, _) => match self.access.get(&from) {
                 Some(Access::MarksNode) if path.is_empty() => Access::Marks,
-                Some(Access::MarksNode) => return Err(NOT_FOUND),
+                Some(Access::PromptNode) if path.is_empty() => Access::Prompt,
+                Some(Access::MarksNode | Access::PromptNode) => return Err(NOT_FOUND),
                 _ => return Err(UNSUPPORTED),
             },
         };
@@ -552,12 +568,17 @@ impl Handler for Display {
         match access {
             Some(Access::Screen) => self.screen_request(conn, &header, msg),
             Some(Access::Marks) => Some(self.marks_request(&header, msg)),
-            Some(Access::MarksNode) | None => Some(Reply::status(&header, NOT_FOUND)),
+            Some(Access::Prompt) => self.prompt_request(conn, &header, msg),
+            Some(Access::MarksNode | Access::PromptNode) | None => {
+                Some(Reply::status(&header, NOT_FOUND))
+            }
         }
     }
 
     fn closed(&mut self, conn: u64) {
-        self.access.remove(&conn);
+        if self.access.remove(&conn) == Some(Access::Prompt) {
+            self.prompts_gone(conn);
+        }
         self.outbox.forget(conn);
         self.detach(conn);
     }
@@ -765,6 +786,8 @@ fn run() -> u8 {
         borrows: BTreeMap::new(),
         borrow_seq: 0,
         scratch: Vec::new(),
+        prompts: BTreeMap::new(),
+        prompt_seq: 0,
     };
     d.clear();
     d.row();

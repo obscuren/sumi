@@ -186,6 +186,12 @@ impl State {
                 why.words()
             )));
         }
+        // The admin box stays (spec §16.5): the user's check that it is `dispd`'s.
+        let boxed = !self.screens[i].boxes.is_empty();
+        if boxed && self.config.log_frames {
+            self.out
+                .push(Action::Log(format!("box still shown on {n}")));
+        }
         self.out.push(Action::EndBorrow {
             control: b.ids.control,
         });
@@ -196,7 +202,7 @@ impl State {
         {
             // The console's own buffer, never touched, shown whole at once; its answer to
             // `Front` is checked (ruling H6).
-            screen.check = self.config.log_frames;
+            screen.check = self.config.log_frames && !boxed;
             screen.check_due = false;
             let whole = Rect {
                 x: 0,

@@ -1,0 +1,12 @@
+[package]
+name = "sumi-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# The privilege policy (consoles spec §16.5; plan 7d Task 5): `privd`'s policy file
+# (`/boot/etc/policy.conf`), which user or group may do which action and how it asks, and the
+# `remember` rule (per session). `no_std` + `alloc`, no system calls: `privd` decides with it on
+# Sumi; it is tested on the Mac.
+
+[dependencies]

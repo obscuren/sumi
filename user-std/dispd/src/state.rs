@@ -36,8 +36,12 @@
 //!   away): the borrow is dropped ([`Action::EndBorrow`]) and, in front, the console's buffer
 //!   is copied whole, the row drawn and the console sent `Front`, whose whole-screen answer is
 //!   checked (invariant D11). Ctrl+Alt+Backspace also sends the console `TakeBack`.
+//! - **The admin box** (plan 7d Task 5; `state/prompt.rs`): `privd` asks for it on a screen;
+//!   while shown it takes every key of its screen that is not `dispd`'s own, marks the screen
+//!   `■ admin`, brings the row back over a borrow and is drawn last in every pass, and taking
+//!   the screen back leaves it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use sumi_proto::input::{self, InputEvent};
 use sumi_proto::screen::{
@@ -49,6 +53,9 @@ use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Status, UNSUPPORTED};
 use crate::keys::{Modifiers, Own, own_key};
 
 mod borrow;
+mod prompt;
+
+pub use prompt::{Answer, Asked, BOXES_MAX, BoxView, Password};
 
 /// The screens there are, in the order the status row shows them.
 pub const SCREENS: [u8; 6] = [1, 2, 3, 4, 5, LOG_SCREEN];
@@ -174,6 +181,10 @@ pub enum Action {
     Log(String),
     /// Crash on purpose (`test_crash_key`).
     Crash,
+    /// Draw the admin box shown on `screen` (in front) as it is now, over everything.
+    Box { screen: u8 },
+    /// The admin box asked for as `id` is answered: reply to its asker.
+    Answer { id: u64, answer: Answer },
 }
 
 /// What a [`State`] is set up with.
@@ -209,6 +220,8 @@ struct Screen {
     check_due: bool,
     /// The borrow of this screen, if any.
     borrow: Option<Borrowed>,
+    /// Its admin boxes: the first is shown, the rest wait.
+    boxes: VecDeque<prompt::Asking>,
 }
 
 /// A borrow of a screen.
@@ -245,6 +258,8 @@ pub struct State {
     held: BTreeMap<u16, Option<u8>>,
     /// The log screen's count of unseen warnings (spec §7.4).
     unseen: u32,
+    /// The time of the latest input event (for the releases an admin box sends).
+    last_ns: u64,
     out: Vec<Action>,
 }
 
@@ -258,6 +273,7 @@ impl State {
             mods: Modifiers::default(),
             held: BTreeMap::new(),
             unseen: 0,
+            last_ns: 0,
             out: Vec::new(),
         }
     }
@@ -287,9 +303,11 @@ impl State {
         self.screens.get(slot(n)?)
     }
 
-    /// Whether the screen in front is borrowed: the status row is hidden.
+    /// Whether the screen in front is borrowed with no admin box shown: the status row is
+    /// hidden.
     pub fn row_hidden(&self) -> bool {
-        self.screen(self.front).is_some_and(|s| s.borrow.is_some())
+        self.screen(self.front)
+            .is_some_and(|s| s.borrow.is_some() && s.boxes.is_empty())
     }
 
     /// The screen whose borrow has the channel `id` (its control or input channel).
@@ -320,9 +338,13 @@ impl State {
         Some((SCREENS[i], &mut self.screens[i]))
     }
 
-    /// Screen `n`'s mark.
+    /// Screen `n`'s mark: `Admin` while an admin box is shown on it.
     pub fn mark(&self, n: u8) -> Mark {
-        self.screen(n).map_or(Mark::None, |s| s.mark)
+        match self.screen(n) {
+            Some(s) if !s.boxes.is_empty() => Mark::Admin,
+            Some(s) => s.mark,
+            None => Mark::None,
+        }
     }
 
     /// Screen `n`'s user (empty: none).
@@ -423,8 +445,13 @@ impl State {
 
     /// An input event from the keyboard or the mouse.
     pub fn input(&mut self, e: &InputEvent) {
+        self.last_ns = e.time_ns;
+        let boxed = self.boxed(self.front);
         if e.kind != input::KEY {
-            self.forward(e, self.front);
+            // The mouse does nothing to an admin box.
+            if !boxed {
+                self.forward(e, self.front);
+            }
             return;
         }
         self.mods.update(e.code, e.value);
@@ -441,12 +468,20 @@ impl State {
                     }
                     return;
                 }
+                if boxed {
+                    self.hold(e.code, None);
+                    self.box_key(e.code);
+                    return;
+                }
                 let front = self.front;
                 if self.hold(e.code, Some(front)) {
                     self.forward(e, front);
                 }
             }
             value => {
+                if value == 2 && boxed && e.code == crate::keys::usage::BACKSPACE {
+                    self.box_key(e.code);
+                }
                 let owner = if value == 0 {
                     self.held.remove(&e.code)
                 } else {
@@ -741,6 +776,11 @@ impl State {
                 conn,
                 event: Event::Shown,
             });
+        }
+        if self.boxed(front) {
+            self.box_over(&mut out);
+        } else {
+            out.retain(|a| !matches!(a, Action::Box { .. }));
         }
         out
     }

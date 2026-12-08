@@ -20,6 +20,11 @@ impl Display {
     /// Tries device `i` again after [`RETRY_NS`].
     pub(super) fn later(&mut self, i: usize) {
         self.devices[i].retry_at = Some(deadline_after(RETRY_NS));
+        self.arm();
+    }
+
+    /// Sets the retry timer for the earliest device waiting to be tried again, if any.
+    fn arm(&mut self) {
         let at = self.devices.iter().filter_map(|d| d.retry_at).min();
         let Some(at) = at else { return };
         let armed = timer_set(self.retry, at).and_then(|()| {
@@ -66,6 +71,10 @@ impl Display {
                 }
             }
         }
+        // A device whose time had not quite come when the timer fired (the keyboard and the
+        // mouse close together when `i8042` restarts, microseconds apart) is still waiting:
+        // without this it would never be tried again.
+        self.arm();
     }
 
     /// Reads device `i`'s queued events into the state; watches it again, or, if its driver

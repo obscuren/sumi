@@ -179,6 +179,35 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/logind", In::All)),
     },
+    // The privilege service and its commands (plan 7d Task 5).
+    Program {
+        package: "privd",
+        bin: "privd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/privd", In::All)),
+    },
+    Program {
+        package: "devctl",
+        bin: "devctl",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/devctl", In::All)),
+    },
+    Program {
+        package: "passwd",
+        bin: "passwd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/passwd", In::All)),
+    },
+    Program {
+        package: "sudo",
+        bin: "sudo",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/sudo", In::All)),
+    },
     Program {
         package: "testprogs",
         bin: "fault_null",
@@ -658,6 +687,14 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         initrd: Some(("bin/checker", In::Login)),
+    },
+    // A borrower that paints a box like `dispd`'s admin box (plan 7d Task 5).
+    Program {
+        package: "fakebox",
+        bin: "fakebox",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/fakebox", In::Login)),
     },
 ];
 

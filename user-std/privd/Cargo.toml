@@ -1,0 +1,36 @@
+[package]
+name = "privd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The privilege service (consoles spec §16.5; plan 7d Task 5): one-action grants decided by the
+# policy file and the admin box. Its decisions (the library: what is wanted, the policy and
+# what it remembers, the screen to ask on, the log lines) have no system calls and are
+# host-tested; the binary runs them on Sumi.
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "privd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+# Account names (`valid_name`) and the buffers that held a password (`Zeroizing`).
+sumi-accounts = { path = "../../crates/sumi-accounts" }
+sumi-policy = { path = "../../crates/sumi-policy" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+
+# The system calls and the namespace client: only on Sumi (the library is host-tested).
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
+# does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

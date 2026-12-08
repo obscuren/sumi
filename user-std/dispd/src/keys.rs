@@ -13,12 +13,15 @@ use sumi_proto::screen::mods;
 
 /// The HID usages (page 7) `dispd` looks at.
 pub mod usage {
+    pub const ENTER: u16 = 0x28;
+    pub const ESCAPE: u16 = 0x29;
     pub const BACKSPACE: u16 = 0x2A;
     pub const F1: u16 = 0x3A;
     pub const F5: u16 = 0x3E;
     pub const F6: u16 = 0x3F;
     pub const F11: u16 = 0x44;
     pub const F12: u16 = 0x45;
+    pub const KP_ENTER: u16 = 0x58;
     pub const LEFT_CTRL: u16 = 0xE0;
     pub const LEFT_SHIFT: u16 = 0xE1;
     pub const LEFT_ALT: u16 = 0xE2;

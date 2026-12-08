@@ -6,6 +6,8 @@
 //! - [`Nodes`]: a driver's input nodes and the connections to them: which open makes a node
 //!   connection or a reader, one reader per node (`BUSY` for another), events queued between
 //!   flushes, and a drop logged once per episode.
+//! - [`layout`]: keyboard layouts (a key and its modifiers to a character), for the consoles'
+//!   terminal and `dispd`'s admin box.
 //! - [`reader`]: the reading side, what a reader of the events makes of them (a key's name,
 //!   mouse motion summed over an interval).
 //!
@@ -19,6 +21,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod layout;
 pub mod reader;
 
 #[cfg(test)]
