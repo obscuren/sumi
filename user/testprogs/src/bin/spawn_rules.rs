@@ -7,7 +7,7 @@
 #![no_std]
 #![no_main]
 
-use sumi_abi::{SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, SpawnArgs};
+use sumi_abi::{MSG_MAX_BYTES, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, SpawnArgs};
 use sumi_rt::{
     Error, Handle, SpawnIdentity, bootstrap, debug_write, handle_close, handle_duplicate, rights,
     spawn, spawn_raw, vmo_create, vmo_write,
@@ -41,13 +41,13 @@ fn main() -> i64 {
     // A stale handle in the list: BadHandle, and the other one is still ours.
     check!(
         2,
-        spawn(job, elf, &[a, stale], b"a\0b\0", "x", None) == Err(Error::BadHandle)
+        spawn(job, elf, &[a, stale], b"a\0b\0", "x", None, &[]) == Err(Error::BadHandle)
     );
     check!(3, debug_write(a, "listed handles stayed") == Ok(()));
     // Listed twice: Invalid.
     check!(
         4,
-        spawn(job, elf, &[a, a], b"a\0a\0", "x", None) == Err(Error::Invalid)
+        spawn(job, elf, &[a, a], b"a\0a\0", "x", None, &[]) == Err(Error::Invalid)
     );
     // Without TRANSFER: AccessDenied, and `a` stays.
     let Ok(stuck) = handle_duplicate(log, rights::WRITE) else {
@@ -55,7 +55,7 @@ fn main() -> i64 {
     };
     check!(
         5,
-        spawn(job, elf, &[a, stuck], b"a\0b\0", "x", None) == Err(Error::AccessDenied)
+        spawn(job, elf, &[a, stuck], b"a\0b\0", "x", None, &[]) == Err(Error::AccessDenied)
     );
     check!(
         5,
@@ -66,7 +66,7 @@ fn main() -> i64 {
     for names in [&b"a"[..], b"a\0b\0", b"", b"\0\0"] {
         check!(
             6,
-            spawn(job, elf, &[a], names, "x", None) == Err(Error::Invalid)
+            spawn(job, elf, &[a], names, "x", None, &[]) == Err(Error::Invalid)
         );
     }
     // Two handles under one name: Invalid (`Bootstrap::take` could never take the second),
@@ -76,7 +76,7 @@ fn main() -> i64 {
     };
     check!(
         22,
-        spawn(job, elf, &[first, second], b"a\0a\0", "x", None) == Err(Error::Invalid)
+        spawn(job, elf, &[first, second], b"a\0a\0", "x", None, &[]) == Err(Error::Invalid)
     );
     check!(
         23,
@@ -87,13 +87,13 @@ fn main() -> i64 {
     long_names[..SPAWN_NAME_MAX + 1].copy_from_slice(&long);
     check!(
         7,
-        spawn(job, elf, &[a], &long_names, "x", None) == Err(Error::Invalid)
+        spawn(job, elf, &[a], &long_names, "x", None, &[]) == Err(Error::Invalid)
     );
     // The process name: at most SPAWN_NAME_MAX bytes of UTF-8.
     let long_name = core::str::from_utf8(&long).unwrap_or("");
     check!(
         8,
-        spawn(job, elf, &[], &[], long_name, None) == Err(Error::Invalid)
+        spawn(job, elf, &[], &[], long_name, None, &[]) == Err(Error::Invalid)
     );
     let mut process = 0u64;
     let mut args = SpawnArgs {
@@ -107,6 +107,8 @@ fn main() -> i64 {
         name: b"\xff".as_ptr(),
         name_len: 1,
         out_process: &mut process,
+        startup: core::ptr::null(),
+        startup_len: 0,
     };
     check!(
         9,
@@ -134,6 +136,33 @@ fn main() -> i64 {
         12,
         spawn_raw(&args as *const _ as u64) == Error::Fault as i64
     );
+    // The start-up bytes: unreadable is `Fault`; names and start-up bytes past one message's
+    // 64 KiB are `Invalid`, checked before any pointer.
+    args.out_process = &mut process;
+    args.startup = KERNEL_PTR as *const u8;
+    args.startup_len = 16;
+    check!(
+        12,
+        spawn_raw(&args as *const _ as u64) == Error::Fault as i64
+    );
+    args.startup_len = MSG_MAX_BYTES as u32 + 1;
+    check!(
+        12,
+        spawn_raw(&args as *const _ as u64) == Error::Invalid as i64
+    );
+    args.nhandles = 1;
+    args.names = c"a".as_ptr().cast();
+    args.names_len = 2;
+    args.startup_len = MSG_MAX_BYTES as u32 - 1;
+    check!(
+        12,
+        spawn_raw(&args as *const _ as u64) == Error::Invalid as i64
+    );
+    args.startup_len = u32::MAX;
+    check!(
+        12,
+        spawn_raw(&args as *const _ as u64) == Error::Invalid as i64
+    );
     check!(13, spawn_raw(KERNEL_PTR) == Error::Fault as i64);
     check!(13, spawn_raw(0) == Error::Fault as i64);
 
@@ -146,7 +175,7 @@ fn main() -> i64 {
     };
     check!(
         14,
-        spawn(job, elf, &[a], b"a\0", "x", Some(&identity)) == Err(Error::BadHandle)
+        spawn(job, elf, &[a], b"a\0", "x", Some(&identity), &[]) == Err(Error::BadHandle)
     );
 
     // The job needs SPAWN, the image READ; each must be of its own type.
@@ -155,26 +184,26 @@ fn main() -> i64 {
     };
     check!(
         15,
-        spawn(no_spawn, elf, &[a], b"a\0", "x", None) == Err(Error::AccessDenied)
+        spawn(no_spawn, elf, &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
     );
     let Ok(no_read) = handle_duplicate(elf, rights::MAP) else {
         return 16;
     };
     check!(
         16,
-        spawn(job, no_read, &[a], b"a\0", "x", None) == Err(Error::AccessDenied)
+        spawn(job, no_read, &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
     );
     check!(
         17,
-        spawn(elf, elf, &[], &[], "x", None) == Err(Error::WrongType)
+        spawn(elf, elf, &[], &[], "x", None, &[]) == Err(Error::WrongType)
     );
     check!(
         17,
-        spawn(job, log, &[], &[], "x", None) == Err(Error::WrongType)
+        spawn(job, log, &[], &[], "x", None, &[]) == Err(Error::WrongType)
     );
     check!(
         18,
-        spawn(Handle(0), elf, &[], &[], "x", None) == Err(Error::BadHandle)
+        spawn(Handle(0), elf, &[], &[], "x", None, &[]) == Err(Error::BadHandle)
     );
     // A memory object that holds no executable.
     let Ok(junk) = vmo_create(4096) else {
@@ -183,7 +212,7 @@ fn main() -> i64 {
     check!(19, vmo_write(junk, 0, b"\x7fELF").is_ok());
     check!(
         20,
-        spawn(job, junk, &[a], b"a\0", "x", None) == Err(Error::Invalid)
+        spawn(job, junk, &[a], b"a\0", "x", None, &[]) == Err(Error::Invalid)
     );
     // A name with a control or bidi character (one of each kind): Invalid, and `a` stays
     // ours. A name tags every log line its process writes (invariant B10).
@@ -197,7 +226,7 @@ fn main() -> i64 {
     ] {
         check!(
             22,
-            spawn(job, elf, &[a], b"a\0", name, None) == Err(Error::Invalid)
+            spawn(job, elf, &[a], b"a\0", name, None, &[]) == Err(Error::Invalid)
         );
     }
     // After all that, `a` is still ours.

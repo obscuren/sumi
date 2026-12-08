@@ -171,7 +171,7 @@ fn main() -> i64 {
 /// read, 15 it ended but not killed by the kill, 16 a handle did not close.
 fn kill_a_victim(job: Handle, elf: Handle, after_up: bool) -> Result<(), i64> {
     let (ours, theirs) = channel_create().map_err(|_| 10)?;
-    let Ok((_, victim)) = spawn(job, elf, &[theirs], b"victim\0", "storm_victim", None) else {
+    let Ok((_, victim)) = spawn(job, elf, &[theirs], b"victim\0", "storm_victim", None, &[]) else {
         let _ = handle_close(ours);
         let _ = handle_close(theirs);
         return Err(11);

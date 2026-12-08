@@ -1553,6 +1553,7 @@ mod tests {
             Identity::ROOT,
             1,
             b"debug_log\0",
+            0,
         )
         .expect("exit_zero loads");
         // Before it starts, everything it will use is charged.
@@ -1653,7 +1654,7 @@ mod tests {
 
     ktest!(kill_between_prepare_and_commit, {
         let prepare = |job: &Arc<Job>| {
-            process::prepare(job, TEST_EXIT_ZERO_ELF, "x", Identity::ROOT, 0, b"")
+            process::prepare(job, TEST_EXIT_ZERO_ELF, "x", Identity::ROOT, 0, b"", 0)
                 .expect("exit_zero loads")
         };
         // Killed after the process was made, before the commit check: the check fails and

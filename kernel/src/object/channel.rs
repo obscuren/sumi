@@ -714,30 +714,47 @@ pub struct Bootstrap {
     _writer: Arc<End>,
     /// Queued in a list entry of its own, allocated in advance.
     entry: LinkedList<Body>,
+    /// Where the start-up bytes begin in the message: after the names.
+    names_len: usize,
 }
 
 impl Bootstrap {
-    /// A channel charged to `job` and a message for it stamped `stamp`, holding `names` with
-    /// room for `nhandles` handles, also charged to `job`. A bootstrap message may carry up to
-    /// [`SPAWN_MAX_HANDLES`] handles and [`SPAWN_NAMES_MAX`] bytes (`Invalid` past them).
-    /// `NoMemory` if the job has no room; nothing stays charged then.
+    /// A channel charged to `job` and a message for it stamped `stamp`, holding `names` and
+    /// then `startup_len` zero bytes for the start-up message ([`Bootstrap::startup_mut`]
+    /// fills them in), with room for `nhandles` handles, all charged to `job`: one allocation
+    /// of the whole message, never a copy on a kernel stack. A bootstrap message may carry up
+    /// to [`SPAWN_MAX_HANDLES`] handles, [`SPAWN_NAMES_MAX`] bytes of names and
+    /// [`MSG_MAX_BYTES`] bytes in all (`Invalid` past them). `NoMemory` if the job has no
+    /// room; nothing stays charged then.
     pub fn new(
         job: &Arc<Job>,
         stamp: Stamp,
         names: &[u8],
+        startup_len: usize,
         nhandles: usize,
     ) -> Result<Bootstrap, Error> {
-        if nhandles > SPAWN_MAX_HANDLES || names.len() > SPAWN_NAMES_MAX {
+        let len = names.len().checked_add(startup_len).ok_or(Error::Invalid)?;
+        if nhandles > SPAWN_MAX_HANDLES || names.len() > SPAWN_NAMES_MAX || len > MSG_MAX_BYTES {
             return Err(Error::Invalid);
         }
-        let mut message = Message::alloc(job, stamp, names.len(), nhandles)?;
-        message.bytes_mut().copy_from_slice(names);
+        let mut message = Message::alloc(job, stamp, len, nhandles)?;
+        message.bytes_mut()[..names.len()].copy_from_slice(names);
         let (reader, writer) = create(job)?;
         Ok(Bootstrap {
             reader,
             _writer: writer,
             entry: message.entry,
+            names_len: names.len(),
         })
+    }
+
+    /// The start-up bytes of the message, after the names: zero until filled in, here, before
+    /// [`Bootstrap::send`].
+    pub fn startup_mut(&mut self) -> &mut [u8] {
+        let body = self.entry.front_mut().expect("the entry holds the message");
+        let bytes = Arc::get_mut(&mut body.bytes)
+            .expect("channel: a bootstrap's payload is shared only once queued");
+        &mut bytes[self.names_len..]
     }
 
     /// The end the new process reads its bootstrap from.

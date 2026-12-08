@@ -436,6 +436,48 @@ fn comments_blank_lines_and_spaces_are_fine() {
 }
 
 #[test]
+fn args_parse() {
+    let config = parse("[service a]\nparent = init\nprogram = /boot/bin/a\nargs = 3 --log\n")
+        .expect("it parses");
+    assert_eq!(config.nodes[0].args, strings(&["3", "--log"]));
+    // Words split on any run of blanks; `=` inside a word is the word's.
+    let config = parse("[service a]\nargs =  one\t two=2   three \n").expect("it parses");
+    assert_eq!(config.nodes[0].args, strings(&["one", "two=2", "three"]));
+    // None given: no arguments.
+    let config = parse("[service a]\nparent = init\n").expect("it parses");
+    assert!(config.nodes[0].args.is_empty());
+    // A supervisor takes none (it runs `supervisor`), a driver neither.
+    fails(parse("[supervisor s]\nargs = x\n"), 2, "args");
+    fails(parse("[driver d]\nargs = x\n"), 2, "args");
+    fails(
+        parse("[service a]\nargs = x\nargs = y\n"),
+        3,
+        "duplicate key",
+    );
+}
+
+/// The limits, filled: 32 words of 255 bytes parse; a 33rd word, or a word of 256 bytes, is
+/// refused.
+#[test]
+fn args_limits_refused() {
+    let word = "w".repeat(ARG_LEN_MAX);
+    let words = |n: usize| vec![word.as_str(); n].join(" ");
+    let config = parse(&format!("[service a]\nargs = {}\n", words(ARGS_MAX))).expect("32 fit");
+    assert_eq!(config.nodes[0].args.len(), ARGS_MAX);
+    assert!(config.nodes[0].args.iter().all(|w| w.len() == ARG_LEN_MAX));
+    fails(
+        parse(&format!("[service a]\nargs = {}\n", words(ARGS_MAX + 1))),
+        2,
+        "at most 32",
+    );
+    fails(
+        parse(&format!("[service a]\nargs = {}x\n", word)),
+        2,
+        "at most 255",
+    );
+}
+
+#[test]
 fn unknown_key() {
     let text = "[service a]\nparent = init\nprogram = /boot/bin/a\nrestrat = always\n";
     fails(load(text), 4, "unknown key \"restrat\"");

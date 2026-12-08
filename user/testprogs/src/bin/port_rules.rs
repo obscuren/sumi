@@ -186,7 +186,7 @@ fn main() -> i64 {
     check!(33, port_wait(Handle(0x7ff), 0) == Err(Error::BadHandle));
 
     // A process handle posts `SIG_EXITED` once the process has ended.
-    let Ok((_, child)) = spawn(job, exit_zero, &[], b"", "exit_zero", None) else {
+    let Ok((_, child)) = spawn(job, exit_zero, &[], b"", "exit_zero", None, &[]) else {
         return 34;
     };
     check!(35, wait_async(child, SIG_EXITED, p, 9) == Ok(()));

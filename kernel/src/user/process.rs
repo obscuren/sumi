@@ -62,8 +62,8 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use sumi_abi::{
-    Error, Handle, KILL_BY_MANAGE, SIG_EXITED, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, Stamp,
-    THREAD_RIGHTS, rights,
+    Error, Handle, KILL_BY_MANAGE, MSG_MAX_BYTES, SIG_EXITED, SPAWN_MAX_HANDLES, SPAWN_NAME_MAX,
+    Stamp, THREAD_RIGHTS, rights,
 };
 use sumi_elf::ElfError;
 use x86_64::instructions::interrupts;
@@ -743,11 +743,13 @@ pub struct Prepared {
 
 /// Makes a process of `job` from `elf`, called `name` and acting as `identity`, whose
 /// bootstrap will carry `nhandles` handles named by `names` (one per handle, each followed by
-/// a NUL), but does not start it. Charges, in this order: the process slot, the image and
+/// a NUL) and then `startup_len` start-up bytes (zero until [`Prepared::startup_mut`] fills
+/// them in), but does not start it. Charges, in this order: the process slot, the image and
 /// stack, the bootstrap channel and message, the handle table, the process, its first thread
 /// (`sched::new_user_thread`). That thread starts at `PRIORITY_DEFAULT`, or at the job's
-/// ceiling if that is lower. `Invalid` for a name over `SPAWN_NAME_MAX` bytes or names that do
-/// not match; on any error nothing is left allocated or charged.
+/// ceiling if that is lower. `Invalid` for a name over `SPAWN_NAME_MAX` bytes, names that do
+/// not match, or names and start-up bytes past `MSG_MAX_BYTES` together; on any error nothing
+/// is left allocated or charged.
 pub fn prepare(
     job: &Arc<Job>,
     elf: &[u8],
@@ -755,16 +757,21 @@ pub fn prepare(
     identity: Identity,
     nhandles: usize,
     names: &[u8],
+    startup_len: usize,
 ) -> Result<Prepared, SpawnError> {
     let oom = |_| SpawnError::OutOfMemory;
     let slot = Process::reserve(job).map_err(oom)?;
-    if name.len() > SPAWN_NAME_MAX || nhandles > SPAWN_MAX_HANDLES || !names_match(names, nhandles)
+    if name.len() > SPAWN_NAME_MAX
+        || nhandles > SPAWN_MAX_HANDLES
+        || !names_match(names, nhandles)
+        || names.len().saturating_add(startup_len) > MSG_MAX_BYTES
     {
         return Err(SpawnError::Invalid);
     }
     let (space, entry) = loader::load(job, elf)?;
     // The limits were checked above, so only the job's room can fail here.
-    let bootstrap = Bootstrap::new(job, kernel_stamp(), names, nhandles).map_err(oom)?;
+    let bootstrap =
+        Bootstrap::new(job, kernel_stamp(), names, startup_len, nhandles).map_err(oom)?;
     let mut handles = HandleTable::new(job);
     handles
         .insert(Object::Channel(bootstrap.reader()), BOOTSTRAP_RIGHTS)
@@ -782,6 +789,12 @@ impl Prepared {
     /// The process, not started yet.
     pub fn process(&self) -> &Arc<Process> {
         &self.process
+    }
+
+    /// The start-up bytes of its bootstrap message (as many as [`prepare`] was told), to fill
+    /// in before it starts.
+    pub fn startup_mut(&mut self) -> &mut [u8] {
+        self.bootstrap.startup_mut()
     }
 
     /// The commit check of a spawn: `Invalid` if the process's job, or an ancestor, has been
@@ -821,7 +834,7 @@ pub fn spawn(
     handles: alloc::vec::Vec<(Object, u32)>,
     names: &[u8],
 ) -> Result<(u64, Arc<Process>), SpawnError> {
-    let prepared = prepare(job, elf, name, identity, handles.len(), names)?;
+    let prepared = prepare(job, elf, name, identity, handles.len(), names, 0)?;
     prepared.check_job()?;
     Ok(prepared.start(handles))
 }
@@ -1082,8 +1095,9 @@ mod tests {
         let parent = child_job(JobLimits::UNLIMITED);
         let job = child_job(JobLimits::UNLIMITED);
         let mut status = None;
-        // Without the early check of `out_process`, the spawn faults only when it writes the
-        // child's handle, under the table lock, before the child starts.
+        // Without the early checks of `out_process` and the start-up bytes, the spawn faults
+        // only when it writes the child's handle, under the table lock, before the child
+        // starts, or when it copies the start-up bytes into the bootstrap message it made.
         let checks_off = PageChecksOff::new();
         let log = klog::capture(|| {
             let handles = vec![
@@ -1114,7 +1128,11 @@ mod tests {
             "number of the first check that failed; log:\n{log}"
         );
         assert!(
-            log.contains("spawn_fault listed handle stayed"),
+            log.contains("spawn_fault listed handle stayed\n"),
+            "log:\n{log}"
+        );
+        assert!(
+            log.contains("spawn_fault listed handle stayed after the start-up fault"),
             "log:\n{log}"
         );
         assert_eq!(job.usage(), JobLimits::default());

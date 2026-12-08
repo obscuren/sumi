@@ -262,6 +262,7 @@ fn start_nsd(
         b"debug_log\0boot\0admin\0",
         "nsd",
         None,
+        &[],
     );
     close(&[elf]);
     let process = match spawned {

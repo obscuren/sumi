@@ -1,6 +1,7 @@
 //! Host tests: every message encodes and decodes to itself, every truncation of every encoding
 //! is `BAD_MESSAGE`, 10 000 seeded random inputs per decoder never panic, and the path rules.
 
+use std::format;
 use std::string::String;
 use std::vec;
 use std::vec::Vec;
@@ -18,6 +19,7 @@ use crate::file::{GetVmo, GetVmoReply, Read, ReadReply, Stat, StatReply};
 use crate::header::{self, HEADER_LEN, Header};
 use crate::input::{self, Events, InputEvent};
 use crate::keeper::{HowMuch, HowMuchReply, Keep};
+use crate::startup::{STARTUP_COUNT_MAX, Startup, split_bootstrap};
 use crate::{BAD_MESSAGE, BAD_PATH, NAME_MAX, OK, PATH_MAX, Status, from_error, kind, path};
 
 /// xorshift64*: deterministic, so a failure reproduces.
@@ -1146,4 +1148,346 @@ fn path_rejects() {
             }
         }
     }
+}
+
+/// The start-up message of the round-trip test: `ls -l /tmp` with two variables, in
+/// `/home/jeff`.
+fn startup_example() -> Startup<'static> {
+    Startup {
+        args: vec![b"ls".as_slice(), b"-l", b"/tmp"],
+        env: vec![
+            (b"PATH".as_slice(), b"/boot/bin".as_slice()),
+            (b"HOME", b"/home/jeff"),
+        ],
+        cwd: b"/home/jeff",
+    }
+}
+
+/// `s` encoded into a buffer of a whole message.
+fn startup_bytes(s: &Startup<'_>) -> Result<Vec<u8>, Status> {
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let n = s.encode(&mut buf)?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+#[test]
+fn startup_round_trips() {
+    let s = startup_example();
+    let bytes = startup_bytes(&s).expect("it encodes");
+    // The layout, pinned: magic, version, counts, then length-prefixed fields.
+    let mut want: Vec<u8> = Vec::new();
+    want.extend_from_slice(b"SU\x01");
+    want.extend_from_slice(&3u16.to_le_bytes());
+    want.extend_from_slice(&2u16.to_le_bytes());
+    for arg in [b"ls".as_slice(), b"-l", b"/tmp"] {
+        want.extend_from_slice(&(arg.len() as u16).to_le_bytes());
+        want.extend_from_slice(arg);
+    }
+    for (k, v) in [
+        (b"PATH".as_slice(), b"/boot/bin".as_slice()),
+        (b"HOME", b"/home/jeff"),
+    ] {
+        want.extend_from_slice(&(k.len() as u16).to_le_bytes());
+        want.extend_from_slice(k);
+        want.extend_from_slice(&(v.len() as u16).to_le_bytes());
+        want.extend_from_slice(v);
+    }
+    want.extend_from_slice(&10u16.to_le_bytes());
+    want.extend_from_slice(b"/home/jeff");
+    assert_eq!(bytes, want);
+    assert_eq!(s.encoded_len(), bytes.len());
+    assert_eq!(Startup::decode(&bytes), Ok(s));
+    // Values may be empty, and hold `=`; arguments may be empty.
+    let odd = Startup {
+        args: vec![b"".as_slice(), b"a=b"],
+        env: vec![(b"EMPTY".as_slice(), b"".as_slice()), (b"EQ", b"x=y")],
+        cwd: b"/",
+    };
+    let bytes = startup_bytes(&odd).expect("it encodes");
+    assert_eq!(odd.encoded_len(), bytes.len());
+    assert_eq!(Startup::decode(&bytes), Ok(odd));
+}
+
+/// Review Focus 1: no start-up bytes at all is no arguments, no environment and `/`.
+#[test]
+fn startup_absent_is_empty() {
+    let empty = Startup::decode(&[]).expect("no bytes decode");
+    assert!(empty.args.is_empty());
+    assert!(empty.env.is_empty());
+    assert_eq!(empty.cwd, b"/");
+    assert_eq!(empty, Startup::empty());
+    // The empty start-up encodes to a real message, which decodes to it too.
+    let bytes = startup_bytes(&Startup::empty()).expect("it encodes");
+    assert_eq!(bytes, b"SU\x01\0\0\0\0\x01\0/");
+    assert_eq!(Startup::decode(&bytes), Ok(Startup::empty()));
+}
+
+/// Encoding `env` with one variable `key = "v"` and decoding the bytes of such a message are
+/// both `BAD_MESSAGE`.
+fn refuses_key(key: &[u8]) {
+    let s = Startup {
+        args: vec![],
+        env: vec![(key, b"v".as_slice())],
+        cwd: b"/",
+    };
+    assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE), "encode {key:?}");
+    let mut bytes: Vec<u8> = b"SU\x01\0\0\x01\0".to_vec();
+    bytes.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    bytes.extend_from_slice(key);
+    bytes.extend_from_slice(b"\x01\0v\x01\0/");
+    assert_eq!(Startup::decode(&bytes), Err(BAD_MESSAGE), "decode {key:?}");
+}
+
+#[test]
+fn startup_refuses_bad_keys() {
+    refuses_key(b"");
+    refuses_key(b"A=B");
+    refuses_key(b"=");
+    refuses_key(b"A\0");
+    refuses_key(b"\0");
+    // The same message with a good key decodes: the refusals above are the key's.
+    let mut bytes: Vec<u8> = b"SU\x01\0\0\x01\0\x01\0A\x01\0v\x01\0/".to_vec();
+    assert_eq!(
+        Startup::decode(&bytes).map(|s| s.env),
+        Ok(vec![(b"A".as_slice(), b"v".as_slice())])
+    );
+    bytes[9] = b'=';
+    assert_eq!(Startup::decode(&bytes), Err(BAD_MESSAGE));
+}
+
+#[test]
+fn startup_refuses_relative_cwd() {
+    for cwd in [
+        b"".as_slice(),
+        b"home/jeff",
+        b"//home",
+        b"/home/",
+        b"/home/../etc",
+        b"/a/./b",
+        b"/a\0b",
+        b"/\xFF",
+    ] {
+        let s = Startup {
+            args: vec![],
+            env: vec![],
+            cwd,
+        };
+        assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE), "encode {cwd:?}");
+        let mut bytes: Vec<u8> = b"SU\x01\0\0\0\0".to_vec();
+        bytes.extend_from_slice(&(cwd.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(cwd);
+        assert_eq!(Startup::decode(&bytes), Err(BAD_MESSAGE), "decode {cwd:?}");
+    }
+    let long = format!("/{}", long_path(PATH_MAX));
+    let s = Startup {
+        args: vec![],
+        env: vec![],
+        cwd: long.as_bytes(),
+    };
+    assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE), "a cwd past PATH_MAX");
+    for cwd in [b"/".as_slice(), b"/boot", b"/home/jeff"] {
+        let s = Startup {
+            args: vec![],
+            env: vec![],
+            cwd,
+        };
+        let bytes = startup_bytes(&s).expect("an absolute cwd encodes");
+        assert_eq!(Startup::decode(&bytes).map(|s| s.cwd), Ok(cwd));
+    }
+}
+
+#[test]
+fn split_bootstrap_finds_the_start() {
+    let mut bytes = b"a\0bc\0".to_vec();
+    let start = startup_bytes(&startup_example()).expect("it encodes");
+    bytes.extend_from_slice(&start);
+    assert_eq!(
+        split_bootstrap(&bytes, 2),
+        (b"a\0bc\0".as_slice(), start.as_slice())
+    );
+    // No start-up bytes.
+    assert_eq!(
+        split_bootstrap(b"a\0bc\0", 2),
+        (b"a\0bc\0".as_slice(), b"".as_slice())
+    );
+    // No handles: everything is the start-up message.
+    assert_eq!(
+        split_bootstrap(&start, 0),
+        (b"".as_slice(), start.as_slice())
+    );
+    assert_eq!(split_bootstrap(b"", 0), (b"".as_slice(), b"".as_slice()));
+    // A start-up message holding NULs is split at the names' last NUL, not its own.
+    assert_eq!(
+        split_bootstrap(b"a\0\0\0x", 1),
+        (b"a\0".as_slice(), b"\0\0x".as_slice())
+    );
+    // Fewer names than handles (never from the kernel, which checks them): all names.
+    assert_eq!(
+        split_bootstrap(b"a\0bc", 2),
+        (b"a\0bc".as_slice(), b"".as_slice())
+    );
+}
+
+/// Review Focus 2 (and ruling G7): malformed start-up bytes from a hostile spawner are
+/// `BAD_MESSAGE`, never a panic. Every truncation of a valid encoding to 1 … len−1 bytes is
+/// `BAD_MESSAGE` (to 0 bytes it is the empty start-up), as is a trailing byte; encoding into
+/// any buffer too small fails without writing past it; and 10 000 seeded inputs (random
+/// bytes, the right magic with a random body, and the encoding with bytes changed, cut or
+/// extended) never panic, and whatever they decode to encodes back to the same bytes.
+#[test]
+fn startup_random_bytes_never_panic() {
+    let s = startup_example();
+    let encoding = startup_bytes(&s).expect("it encodes");
+    let n = encoding.len();
+    assert_eq!(Startup::decode(&encoding[..0]), Ok(Startup::empty()));
+    for len in 1..n {
+        assert_eq!(
+            Startup::decode(&encoding[..len]),
+            Err(BAD_MESSAGE),
+            "truncated to {len} of {n} bytes"
+        );
+    }
+    let mut longer = encoding.clone();
+    longer.push(0);
+    assert_eq!(
+        Startup::decode(&longer),
+        Err(BAD_MESSAGE),
+        "a trailing byte"
+    );
+    for len in 0..n {
+        let mut small = vec![0xAAu8; len + 8];
+        assert!(
+            s.encode(&mut small[..len]).is_err(),
+            "{len} bytes are too few"
+        );
+        assert!(small[len..].iter().all(|&b| b == 0xAA));
+    }
+    // Another version, or another magic.
+    for (at, value) in [(0, b'X'), (1, b'X'), (2, 0), (2, 2)] {
+        let mut bad = encoding.clone();
+        bad[at] = value;
+        assert_eq!(
+            Startup::decode(&bad),
+            Err(BAD_MESSAGE),
+            "byte {at} = {value}"
+        );
+    }
+    let mut rng = Rng(0x5EED_57A7);
+    let mut decoded = 0;
+    for i in 0..FUZZ_INPUTS {
+        let input = match i % 3 {
+            0 => {
+                let len = rng.below(300);
+                rng.bytes(len)
+            }
+            1 => {
+                let mut input = b"SU\x01".to_vec();
+                let len = rng.below(300);
+                input.extend(rng.bytes(len));
+                input
+            }
+            _ => {
+                let mut input = encoding.clone();
+                for _ in 0..1 + rng.below(4) {
+                    let at = rng.below(input.len());
+                    input[at] = match rng.below(3) {
+                        0 => 0,
+                        1 => 0xFF,
+                        _ => rng.next() as u8,
+                    };
+                }
+                match rng.below(4) {
+                    0 => input.truncate(rng.below(input.len() + 1)),
+                    1 => {
+                        let len = rng.below(16);
+                        input.extend(rng.bytes(len));
+                    }
+                    _ => {}
+                }
+                input
+            }
+        };
+        if let Ok(got) = Startup::decode(&input) {
+            decoded += 1;
+            if !input.is_empty() {
+                assert_eq!(startup_bytes(&got).as_deref(), Ok(input.as_slice()));
+            }
+        }
+    }
+    // Some changed encodings still decode (a changed byte inside an argument): the
+    // round trip above is not vacuous.
+    assert!(decoded > 0);
+}
+
+/// Ruling G7: the limits, filled. 4096 arguments and 4096 variables encode and decode; 4097
+/// of either is refused by `encode` and by `decode`.
+#[test]
+fn startup_limits_refused() {
+    let keys: Vec<String> = (0..=STARTUP_COUNT_MAX).map(|i| format!("K{i}")).collect();
+    let args = vec![b"a".as_slice(); STARTUP_COUNT_MAX];
+    let env: Vec<(&[u8], &[u8])> = keys[..STARTUP_COUNT_MAX]
+        .iter()
+        .map(|k| (k.as_bytes(), b"v".as_slice()))
+        .collect();
+    let full = Startup {
+        args: args.clone(),
+        env: env.clone(),
+        cwd: b"/",
+    };
+    let bytes = startup_bytes(&full).expect("4096 of each fit in a message");
+    assert_eq!(Startup::decode(&bytes), Ok(full));
+    // One argument more.
+    let mut over = args.clone();
+    over.push(b"a");
+    let s = Startup {
+        args: over,
+        env: vec![],
+        cwd: b"/",
+    };
+    assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE));
+    let mut bytes = b"SU\x01".to_vec();
+    bytes.extend_from_slice(&(STARTUP_COUNT_MAX as u16 + 1).to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    for _ in 0..=STARTUP_COUNT_MAX {
+        bytes.extend_from_slice(b"\x01\0a");
+    }
+    bytes.extend_from_slice(b"\x01\0/");
+    assert_eq!(
+        Startup::decode(&bytes),
+        Err(BAD_MESSAGE),
+        "decode 4097 arguments"
+    );
+    // One variable more.
+    let mut over = env.clone();
+    over.push((keys[STARTUP_COUNT_MAX].as_bytes(), b"v"));
+    let s = Startup {
+        args: vec![],
+        env: over,
+        cwd: b"/",
+    };
+    assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE));
+    let mut bytes = b"SU\x01".to_vec();
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(&(STARTUP_COUNT_MAX as u16 + 1).to_le_bytes());
+    for k in &keys {
+        bytes.extend_from_slice(&(k.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(k.as_bytes());
+        bytes.extend_from_slice(b"\x01\0v");
+    }
+    bytes.extend_from_slice(b"\x01\0/");
+    assert_eq!(
+        Startup::decode(&bytes),
+        Err(BAD_MESSAGE),
+        "decode 4097 variables"
+    );
+    // A field longer than its two-byte length can say does not encode.
+    let huge = vec![b'x'; usize::from(u16::MAX) + 1];
+    let s = Startup {
+        args: vec![huge.as_slice()],
+        env: vec![],
+        cwd: b"/",
+    };
+    let mut buf = vec![0u8; 2 * MSG_MAX_BYTES];
+    assert_eq!(s.encode(&mut buf), Err(BAD_MESSAGE));
 }

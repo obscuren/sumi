@@ -28,7 +28,10 @@ pub use call::call;
 use core::arch::{asm, naked_asm};
 use core::fmt::{self, Write};
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use alloc::vec::Vec;
+pub use sumi_proto::startup::{Startup, split_bootstrap};
 
 pub use sumi_abi::{
     APP_JOB_RIGHTS, DEBUG_PROCESS_RIGHTS, DMA_RIGHTS, Error, FRAMEBUFFER_MEMORY_RIGHTS,
@@ -89,29 +92,56 @@ extern "C" fn start() -> ! {
 /// The channel end every process starts with, holding its bootstrap message.
 const BOOTSTRAP: Handle = Handle(1);
 
-/// The handles a process was started with, by name (see [`bootstrap`]).
+/// The handles a process was started with, by name, and its start-up message (see
+/// [`bootstrap`]).
 pub struct Bootstrap {
     handles: [Handle; SPAWN_MAX_HANDLES],
     count: usize,
-    names: [u8; SPAWN_NAMES_MAX],
-    names_len: usize,
+    /// The message's bytes (the names, then the start-up bytes) when they fit here, which is
+    /// always the case without start-up bytes: no allocation.
+    inline: [u8; SPAWN_NAMES_MAX],
+    inline_len: usize,
+    /// The message's bytes when they did not fit [`Bootstrap::inline`] (empty otherwise).
+    heap: Vec<u8>,
 }
 
 /// Reads the bootstrap message the process was started with (the handles its spawner passed,
-/// with their names) and closes the channel end that held it. Call it once, at the start: a
-/// later call finds nothing and returns an empty [`Bootstrap`].
+/// with their names, then its start-up message) and closes the channel end that held it. Call
+/// it once, at the start: a later call finds nothing and returns an empty [`Bootstrap`].
+///
+/// The bytes are read into an inline buffer of [`SPAWN_NAMES_MAX`] bytes first. A message
+/// with more (start-up bytes, up to 64 KiB in all) does not fit: `channel_read` is `Invalid`,
+/// gives the sizes and leaves the message queued, and it is read again into a buffer of its
+/// size on the heap, so no handle is lost. (Only if the heap has no room for it does the
+/// process start with nothing.)
 pub fn bootstrap() -> Bootstrap {
     let mut boot = Bootstrap {
         handles: [Handle(0); SPAWN_MAX_HANDLES],
         count: 0,
-        names: [0; SPAWN_NAMES_MAX],
-        names_len: 0,
+        inline: [0; SPAWN_NAMES_MAX],
+        inline_len: 0,
+        heap: Vec::new(),
     };
     let mut info = MsgInfo::default();
-    if channel_read(BOOTSTRAP, &mut boot.names, &mut boot.handles, &mut info).is_ok() {
+    let mut read = channel_read(BOOTSTRAP, &mut boot.inline, &mut boot.handles, &mut info);
+    if read == Err(Error::Invalid) && info.bytes as usize > SPAWN_NAMES_MAX {
+        let mut heap = Vec::new();
+        if heap.try_reserve_exact(info.bytes as usize).is_ok() {
+            heap.resize(info.bytes as usize, 0);
+            read = channel_read(BOOTSTRAP, &mut heap, &mut boot.handles, &mut info);
+            boot.heap = heap;
+        }
+    }
+    if read.is_ok() {
         boot.count = info.handles as usize;
-        boot.names_len = info.bytes as usize;
+        if boot.heap.is_empty() {
+            boot.inline_len = info.bytes as usize;
+        } else {
+            boot.heap.truncate(info.bytes as usize);
+        }
         let _ = handle_close(BOOTSTRAP);
+    } else {
+        boot.heap = Vec::new();
     }
     // The namespace handle goes where `ns::root` finds it.
     if let Some(i) = boot.index("ns") {
@@ -143,15 +173,57 @@ impl Bootstrap {
         }
         Some(h)
     }
-}
 
-impl Bootstrap {
+    /// The start-up message the process was started with: its arguments, environment and
+    /// working directory (consoles spec §11.2). None (a spawner that passed no start-up
+    /// bytes) is no arguments, no environment and `/`. Malformed bytes from the spawner are
+    /// that too, and log `startup message refused: <status>` once on `debug_log` (taken or
+    /// not), if the process has one.
+    pub fn startup(&self) -> Startup<'_> {
+        let (_, bytes) = split_bootstrap(self.bytes(), self.count);
+        match Startup::decode(bytes) {
+            Ok(startup) => startup,
+            Err(status) => {
+                // Relaxed: it only keeps the warning to one line.
+                if !STARTUP_WARNED.swap(true, Ordering::Relaxed) {
+                    let log = match PANIC_LOG.load(Ordering::Relaxed) {
+                        0 => self.index("debug_log").map(|i| self.handles[i]),
+                        h => Some(Handle(h)),
+                    };
+                    if let Some(log) = log.filter(|h| h.0 != 0) {
+                        let _ = debug_format(
+                            log,
+                            format_args!(
+                                "startup message refused: {}",
+                                supervise::StatusName(status)
+                            ),
+                        );
+                    }
+                }
+                Startup::empty()
+            }
+        }
+    }
+
+    /// The bootstrap message's bytes: the names, then the start-up bytes.
+    fn bytes(&self) -> &[u8] {
+        if self.heap.is_empty() {
+            &self.inline[..self.inline_len.min(SPAWN_NAMES_MAX)]
+        } else {
+            &self.heap
+        }
+    }
+
     /// The index of the handle passed as `name`.
     fn index(&self, name: &str) -> Option<usize> {
-        let names = self.names[..self.names_len.min(SPAWN_NAMES_MAX)].split(|&b| b == 0);
+        let (names, _) = split_bootstrap(self.bytes(), self.count);
+        let names = names.split(|&b| b == 0);
         names.take(self.count).position(|n| n == name.as_bytes())
     }
 }
+
+/// Whether [`Bootstrap::startup`] has logged its warning.
+static STARTUP_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// The debug-log handle the panic handler writes to (0: none), set by [`Bootstrap::take`].
 static PANIC_LOG: AtomicU64 = AtomicU64::new(0);
@@ -848,8 +920,11 @@ pub fn vmo_unmap(addr: u64) -> Result<(), Error> {
 
 /// Starts a process running the ELF image in the memory object `elf`, in `job`, named `name`,
 /// with `handles` (which leave this process) under `names` (one per handle, each followed by a
-/// NUL byte). It acts as `identity`, or as this process's identity for `None`. Returns its
-/// pid and a handle to it. On error every handle stays with this process.
+/// NUL byte). It acts as `identity`, or as this process's identity for `None`. `startup` is
+/// its start-up message ([`Startup::encode`]'s bytes; empty for none), which the kernel
+/// carries after the names, unread: names and start-up bytes together at most 64 KiB
+/// (`Invalid` past it). Returns its pid and a handle to it. On error every handle stays with
+/// this process.
 pub fn spawn(
     job: Handle,
     elf: Handle,
@@ -857,6 +932,7 @@ pub fn spawn(
     names: &[u8],
     name: &str,
     identity: Option<&SpawnIdentity>,
+    startup: &[u8],
 ) -> Result<(u64, Handle), Error> {
     let mut process = 0u64;
     let args = SpawnArgs {
@@ -870,6 +946,8 @@ pub fn spawn(
         name: name.as_ptr(),
         name_len: name.len() as u32,
         out_process: &mut process,
+        startup: startup.as_ptr(),
+        startup_len: u32::try_from(startup.len()).map_err(|_| Error::Invalid)?,
     };
     let pid = check(spawn_raw(&args as *const SpawnArgs as u64))?;
     Ok((pid, Handle(process)))

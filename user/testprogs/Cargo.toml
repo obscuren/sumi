@@ -241,6 +241,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "startup_child"
+path = "src/bin/startup_child.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "opener"
 path = "src/bin/opener.rs"
 test = false

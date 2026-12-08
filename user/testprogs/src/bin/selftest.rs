@@ -8,6 +8,14 @@
 //! 2. `narrowing`: a view derived keeping only `/svc/echo`, given to `nschild` (spawned from
 //!    `/boot/bin/nschild` into a job below this one's): it sees `NOT_FOUND` for `/boot` and
 //!    `/dev`, `BAD_PATH` for `/svc/../boot`, and an `Echo` through `/svc/echo` comes back.
+//!
+//!    2a. `startup_message` (consoles spec §11.2): `startup_child` (`/boot/bin/startup_child`,
+//!    in a job below this one's) is spawned with the start-up message `["startup_child",
+//!    "one", "two"]`, `X=1`, cwd `/boot`, and sends back what `Bootstrap::startup` decoded:
+//!    the same. First, the same spawn with names and start-up bytes one byte past 64 KiB
+//!    together is `Invalid`, and its handles stay here (the spawn that follows passes them).
+//!    Then once more with a variable `PAD` that makes them exactly 64 KiB: it comes back
+//!    whole (the child reads a bootstrap message larger than its inline buffer).
 //! 3. `echo_call`: `call` on `/svc/echo` returns the bytes.
 //!
 //!    3a. `app_allowance` (hardening spec §4.6: allowances are per app): `job_create` of
@@ -129,7 +137,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-use sumi_abi::MSG_MAX_HANDLES;
+use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
 use sumi_proto::block::{self, AttachVmo, Attached, Flush, GetInfo, Info, Io};
 use sumi_proto::devices::{self, ACTION_RESTART, Grant, List, ListReply, Restart};
 use sumi_proto::dir;
@@ -137,6 +145,7 @@ use sumi_proto::echo::Echo;
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::input::{self, Events, InputEvent};
 use sumi_proto::keeper::Keep;
+use sumi_proto::startup::Startup;
 use sumi_proto::{
     BAD_PATH, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error, kind,
 };
@@ -363,6 +372,7 @@ fn narrowing(env: &Env) -> Result<(), String> {
         b"debug_log\0ns\0report\0",
         "nschild",
         None,
+        &[],
     );
     close(&[elf]);
     let process = match spawned {
@@ -409,6 +419,127 @@ fn narrowing(env: &Env) -> Result<(), String> {
         exited.is_ok_and(|s| s.state == STATUS_EXITED && s.code == 0),
         || format!("nschild ended {exited:?}"),
     )
+}
+
+/// The names of `startup_child`'s bootstrap handles.
+const STARTUP_NAMES: &[u8] = b"debug_log\0report\0";
+
+/// `s` encoded.
+fn encode_startup(s: &Startup<'_>) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0u8; s.encoded_len()];
+    let n = s
+        .encode(&mut bytes)
+        .map_err(|e| format!("encode a start-up message: {}", st(e)))?;
+    bytes.truncate(n);
+    Ok(bytes)
+}
+
+/// `s` with a variable `PAD` that makes its encoding and [`STARTUP_NAMES`] `total` bytes
+/// together.
+fn padded<'a>(s: &Startup<'a>, pad: &'a [u8], total: usize) -> Result<Vec<u8>, String> {
+    // `PAD` and its value take 4 + 3 bytes besides the value.
+    let room = total - STARTUP_NAMES.len() - s.encoded_len() - 7;
+    let mut s = s.clone();
+    s.env.push((b"PAD", &pad[..room]));
+    let bytes = encode_startup(&s)?;
+    ensure(STARTUP_NAMES.len() + bytes.len() == total, || {
+        format!("padded to {} bytes", STARTUP_NAMES.len() + bytes.len())
+    })?;
+    Ok(bytes)
+}
+
+/// Spawns `startup_child` from `elf` in a new job below `env.job` with the start-up bytes
+/// `startup`; returns what it sent back. With `over`, first spawns it with those start-up
+/// bytes, which must be `Invalid` and leave the handles here: the spawn with `startup` passes
+/// the same ones.
+fn startup_round(
+    env: &Env,
+    elf: Handle,
+    startup: &[u8],
+    over: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let limits = JobLimits {
+        processes: 1,
+        ..JobLimits::UNLIMITED
+    };
+    let made = (
+        job_create(env.job, &limits, 0),
+        channel_create(),
+        handle_duplicate(env.log, rights::WRITE | rights::TRANSFER),
+    );
+    let (Ok(job), Ok((ours, theirs)), Ok(log)) = made else {
+        return Err("no job, channel or log for startup_child".to_string());
+    };
+    let handles = [log, theirs];
+    let spawn_with = |bytes: &[u8]| {
+        spawn(
+            job,
+            elf,
+            &handles,
+            STARTUP_NAMES,
+            "startup_child",
+            None,
+            bytes,
+        )
+    };
+    if let Some(over) = over {
+        let refused = spawn_with(over);
+        if refused.map(|_| ()) != Err(Error::Invalid) {
+            let _ = job_kill(job);
+            close(&[log, theirs, ours, job]);
+            return Err(format!(
+                "a spawn of {} bytes of names and start-up bytes gave {refused:?}",
+                STARTUP_NAMES.len() + over.len()
+            ));
+        }
+    }
+    let process = match spawn_with(startup) {
+        Ok((_, p)) => p,
+        Err(e) => {
+            close(&[log, theirs, ours, job]);
+            return Err(format!("spawn startup_child: {e:?}"));
+        }
+    };
+    let mut report = vec![0u8; MSG_MAX_BYTES];
+    let mut info = MsgInfo::default();
+    let got = wait_one(ours, SIG_READABLE | SIG_PEER_CLOSED, deadline())
+        .and_then(|_| channel_read(ours, &mut report, &mut [], &mut info));
+    let exited = wait_one(process, SIG_EXITED, deadline()).and_then(|_| process_status(process));
+    let _ = job_kill(job);
+    close(&[ours, process, job]);
+    got.map_err(|e| format!("no report from startup_child: {e:?}"))?;
+    ensure(
+        exited.is_ok_and(|s| s.state == STATUS_EXITED && s.code == 0),
+        || format!("startup_child ended {exited:?}"),
+    )?;
+    report.truncate(info.bytes as usize);
+    Ok(report)
+}
+
+fn startup_message(env: &Env) -> Result<(), String> {
+    let sent = Startup {
+        args: vec![b"startup_child".as_slice(), b"one", b"two"],
+        env: vec![(b"X".as_slice(), b"1".as_slice())],
+        cwd: b"/boot",
+    };
+    let bytes = encode_startup(&sent)?;
+    let pad = vec![b'p'; MSG_MAX_BYTES];
+    let over = padded(&sent, &pad, MSG_MAX_BYTES + 1)?;
+    let full = padded(&sent, &pad, MSG_MAX_BYTES)?;
+    let (elf, _) = get_vmo(env, "/boot/bin/startup_child", None)
+        .map_err(|s| format!("GetVmo startup_child: {}", st(s)))?;
+    let rounds = startup_round(env, elf, &bytes, Some(&over))
+        .and_then(|first| Ok((first, startup_round(env, elf, &full, None)?)));
+    close(&[elf]);
+    let (first, second) = rounds?;
+    let back = Startup::decode(&first).map_err(|s| format!("the report: {}", st(s)))?;
+    ensure(back == sent, || format!("startup_child decoded {back:?}"))?;
+    ensure(second == full, || {
+        format!(
+            "startup_child decoded {} bytes of a 64 KiB message differently",
+            second.len()
+        )
+    })
 }
 
 /// Sends an `Echo` of `bytes` on `conn` until `deadline_ns`; the bytes that came back.
@@ -483,6 +614,7 @@ impl Opener {
             b"debug_log\0ns\0report\0",
             "opener",
             None,
+            &[],
         ) {
             Ok((_, process)) => Ok(Opener {
                 job,
@@ -1916,9 +2048,10 @@ fn main() -> i64 {
         job,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 21] = [
+    let checks: [(&str, Check); 22] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
+        ("startup_message", startup_message),
         ("echo_call", echo_call),
         ("app_allowance", app_allowance),
         ("crashy_backoff_and_give_up", crashy_backoff_and_give_up),

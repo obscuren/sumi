@@ -8,9 +8,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sumi_abi::{
-    DEBUG_PROCESS_RIGHTS, Error, Handle, PROCESS_RIGHTS, ProcessStatus, SPAWN_MAX_HANDLES,
-    SPAWN_NAME_MAX, SPAWN_NAMES_MAX, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs,
-    SpawnIdentity, rights,
+    DEBUG_PROCESS_RIGHTS, Error, Handle, MSG_MAX_BYTES, PROCESS_RIGHTS, ProcessStatus,
+    SPAWN_MAX_HANDLES, SPAWN_NAME_MAX, SPAWN_NAMES_MAX, STATUS_EXITED, STATUS_KILLED,
+    STATUS_RUNNING, SpawnArgs, SpawnIdentity, rights,
 };
 use sumi_elf::USER_TOP;
 
@@ -26,7 +26,8 @@ use crate::sync::IrqSpinGuard;
 use crate::user::identity::Identity;
 use crate::user::process::{self, Process, names_match};
 use crate::user::usercopy::{
-    check_user_bounds, check_user_writable, copy_from_user, copy_to_user, read_translated,
+    check_user_bounds, check_user_readable, check_user_writable, copy_from_user, copy_to_user,
+    read_translated,
 };
 
 /// The process `h` names, if `h` holds `required`.
@@ -57,7 +58,11 @@ fn check_listed(table: &HandleTable, list: &[Handle]) -> Result<(), Error> {
 ///
 /// Everything that can fail is done first, with the caller's table untouched: the arguments
 /// are copied in and checked, the image is copied out of its memory object, and the child is
-/// made with everything charged ([`process::prepare`]). Then, under the caller's table lock,
+/// made with everything charged ([`process::prepare`]). The start-up bytes (up to 64 KiB, so
+/// never through a kernel stack) are copied from user memory straight into the bootstrap
+/// message's tail, which `prepare` allocated; a `Fault` there (the range was checked early,
+/// but another thread may have unmapped it since) drops the child unstarted, which releases
+/// every charge. Then, under the caller's table lock,
 /// the process handle goes in and its value is written to `args.out_process`: the commit
 /// point (see `usercopy`). If that write faults (another thread unmapped the page since the
 /// early check), the handle comes out again under the same lock and the child, which never
@@ -82,12 +87,18 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
         )?;
         (job, elf_vmo)
     };
-    let (nhandles, names_len, name_len) = (
+    let (nhandles, names_len, name_len, startup_len) = (
         args.nhandles as usize,
         args.names_len as usize,
         args.name_len as usize,
+        args.startup_len as usize,
     );
-    if nhandles > SPAWN_MAX_HANDLES || names_len > SPAWN_NAMES_MAX || name_len > SPAWN_NAME_MAX {
+    // The names and the start-up bytes share one message.
+    if nhandles > SPAWN_MAX_HANDLES
+        || names_len > SPAWN_NAMES_MAX
+        || name_len > SPAWN_NAME_MAX
+        || names_len + startup_len > MSG_MAX_BYTES
+    {
         return Err(Error::Invalid);
     }
     let identity = if args.identity.is_null() {
@@ -109,9 +120,14 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     let name = &mut name[..name_len];
     copy_from_user(name, args.name as u64)?;
     let out = args.out_process as u64;
-    // Early, so a bad pointer costs no child; the write at the commit point copes if the page
-    // goes meanwhile.
-    check_user_writable(&caller.space(), out, 8)?;
+    let startup = args.startup as u64;
+    // Early, so a bad pointer costs no child; the write at the commit point, and the copy of
+    // the start-up bytes, cope if a page goes meanwhile.
+    {
+        let space = caller.space();
+        check_user_writable(&space, out, 8)?;
+        check_user_readable(&space, startup, startup_len as u64)?;
+    }
     let name = core::str::from_utf8(name).map_err(|_| Error::Invalid)?;
     // It tags the child's log lines: no control or bidi character (invariant B10).
     if !sumi_abi::process_name_ok(name) {
@@ -124,8 +140,11 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
 
     let elf = copy_image(&caller.job, &elf_vmo)?;
     drop(elf_vmo);
-    let prepared = process::prepare(&job, &elf, name, identity, nhandles, names)?;
+    let mut prepared = process::prepare(&job, &elf, name, identity, nhandles, names, startup_len)?;
     drop(elf);
+    // Unread: they are the spawner's, for the child (consoles spec §11.2). No lock is held, and
+    // a fault drops the unstarted child, which releases everything it was charged.
+    copy_from_user(prepared.startup_mut(), startup)?;
 
     let child = Object::Process(prepared.process().clone());
     let mut table = caller.handles.lock();

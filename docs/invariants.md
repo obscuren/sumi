@@ -242,10 +242,10 @@ A program given no job handle cannot create processes. The job tree is at most 3
 *Checked by:* `spawn_needs_spawn_right`, `find_process_stays_in_the_subtree`, `job_depth_is_bounded`. **tested**
 
 **J6. A failed spawn leaves nothing behind; a child gets only what it was given.**
-Everything is built and charged first; only after the commit (the process handle is written out) do the listed handles leave the caller and the child start. The child's only handle is a read-only bootstrap channel whose one message holds what it was given.
-*Why:* handles could otherwise be lost, charges leak, or a child reach things it was not given.
-*Where:* `spawn` syscalls/process.rs:64; `prepare` process.rs:645.
-*Checked by:* `spawn_moves_handles_atomically`, `spawn_fault_starts_nothing`. **tested**
+Everything is built and charged first; only after the commit (the process handle is written out) do the listed handles leave the caller and the child start. The child's only handle is a read-only bootstrap channel whose one message holds what it was given: the handle names, then the start-up bytes (consoles spec §11.2: arguments, environment, working directory). The start-up bytes are the spawner's, carried unread: the kernel checks only that the names and they fit one message's 64 KiB together (`Invalid`) and that they are readable (`Fault`), and copies them from user memory straight into the bootstrap message `prepare` allocated and charged to the child's job, never through a kernel stack. A `Fault` in that copy (the range was unmapped after the early check) drops the unstarted child, which releases every charge, and leaves the listed handles with the caller. A child reads the whole message even when it is larger than its inline buffer (`sumi_rt::bootstrap` reads again into a buffer of its size), so start-up bytes never cost it its handles.
+*Why:* handles could otherwise be lost, charges leak, or a child reach things it was not given; and 64 KiB of start-up bytes on a 64 KiB kernel stack would overflow it.
+*Where:* `spawn` kernel/src/user/syscalls/process.rs:71; `prepare`, `Prepared::startup_mut` kernel/src/user/process.rs:753, :796; `Bootstrap::new`, `Bootstrap::startup_mut` kernel/src/object/channel.rs:729, :753; `bootstrap` user/sumi-rt/src/lib.rs.
+*Checked by:* `spawn_moves_handles_atomically` (`spawn_rules`: unreadable start-up bytes are `Fault`, names and start-up bytes past 64 KiB `Invalid`), `spawn_fault_starts_nothing` (with the early page checks off, start-up bytes on an unmapped page fault in the copy: nothing starts, the job's usage is back at 0, the listed handle stays); `selftest` `startup_message` (the bytes arrive as sent; one byte past 64 KiB is `Invalid` and the handles stay; exactly 64 KiB arrive whole). **tested**
 
 **J7. A process ends once, honestly, and releases everything before it reports "exited".**
 The first of exit, user fault, kill, or last thread exiting decides its status, and user code can only produce "exited". All its other threads are then killed; no new thread can start. Only when the last thread is reaped are its handles, address space and job place released, and then `SIG_EXITED` is raised.
@@ -757,8 +757,9 @@ For a virtio function, `devd` creates the DMA object first (so the previous inst
 **P1. Every message is untrusted and fully decoded.**
 Hand-written decoders return errors and never panic, index out of range or loop without bound. Services answer `BAD_MESSAGE` (an `Open` without a server end gets nothing). `sumi_rt::call` discards a reply with an unexpected transaction id and closes its handles.
 *Why:* a hostile client must not crash or confuse `nsd`, init or the device manager.
-*Where:* crates/sumi-proto (every message's `decode`); `State::handle` crates/sumi-ns/src/server.rs:485; `call` user/sumi-rt/src/call.rs:64.
-*Checked by:* sumi-proto's per-message checks (every truncation is `BAD_MESSAGE`, 10 000 random inputs per decoder), `ns_hostile_requests`, `ns_rules` (check 8, `nsd_survives_garbage`), `call_rules`. **tested**
+A program's start-up message is untrusted too (its spawner may be hostile): `Startup::decode` refuses anything malformed with `BAD_MESSAGE`, and `sumi_rt::Bootstrap::startup` then gives the program no arguments, no environment and `/`, and logs `startup message refused: <status>` once (Review Focus 2 of plan 7b).
+*Where:* crates/sumi-proto (every message's `decode`; `Startup::decode` crates/sumi-proto/src/startup.rs:97); `State::handle` crates/sumi-ns/src/server.rs:485; `call` user/sumi-rt/src/call.rs:64; `Bootstrap::startup` user/sumi-rt/src/lib.rs:182.
+*Checked by:* sumi-proto's per-message checks (every truncation is `BAD_MESSAGE`, 10 000 random inputs per decoder), `startup_random_bytes_never_panic` (every truncation to 1 … len−1 bytes is `BAD_MESSAGE`, to 0 the empty start-up; 10 000 seeded inputs), `startup_limits_refused`, `ns_hostile_requests`, `ns_rules` (check 8, `nsd_survives_garbage`), `call_rules`. **tested**
 
 ## 12. Third-party code
 

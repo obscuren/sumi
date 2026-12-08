@@ -237,6 +237,7 @@ mod tests {
             Identity::ROOT,
             0,
             b"",
+            0,
         )
         .expect("it loads");
         let (before, held) = (job.usage(), crate::mm::heap::held(&job));

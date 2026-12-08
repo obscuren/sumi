@@ -45,6 +45,11 @@ pub const DEV: &str = "/dev";
 pub const NAME_LEN_MAX: usize = 32;
 /// The most paths a `Derive` keeps (§11.4), so the most a node's view may keep.
 pub const KEEP_MAX: usize = 64;
+/// The most words a service's `args` holds (consoles spec §11.2: its supervisor passes them
+/// after the program's own name).
+pub const ARGS_MAX: usize = 32;
+/// The longest word of `args`, in bytes.
+pub const ARG_LEN_MAX: usize = 255;
 
 /// `max_restarts` when not given.
 pub const DEFAULT_MAX_RESTARTS: u32 = 5;
@@ -260,6 +265,9 @@ pub struct Node {
     pub parent: Option<String>,
     /// The ELF to start, a path below `/boot` (a supervisor runs `supervisor`, so it has none).
     pub program: Option<String>,
+    /// A service's `args`: the arguments its supervisor passes after the program's own name
+    /// (at most [`ARGS_MAX`] words of at most [`ARG_LEN_MAX`] bytes; no quoting).
+    pub args: Vec<String>,
     pub restart: Restart,
     pub max_restarts: u32,
     pub window_s: u32,
@@ -347,10 +355,11 @@ enum Key {
     Grants,
     Limits,
     Match,
+    Args,
 }
 
 impl Key {
-    const ALL: [(&'static str, Key); 13] = [
+    const ALL: [(&'static str, Key); 14] = [
         ("parent", Key::Parent),
         ("program", Key::Program),
         ("restart", Key::Restart),
@@ -364,6 +373,7 @@ impl Key {
         ("grants", Key::Grants),
         ("limits", Key::Limits),
         ("match", Key::Match),
+        ("args", Key::Args),
     ];
 
     fn from_word(word: &str) -> Option<Key> {
@@ -371,11 +381,13 @@ impl Key {
     }
 
     /// Whether a section of `kind` takes this key. A supervisor runs `supervisor`, so it has no
-    /// `program`; only drivers `match`; drivers get an empty namespace and no grants. A driver
-    /// takes `parent` in the grammar only so that `check_drivers` can name the line.
+    /// `program` and no `args`; only drivers `match`; drivers get an empty namespace, no grants
+    /// and no `args`. A driver takes `parent` in the grammar only so that `check_drivers` can
+    /// name the line.
     fn allowed(self, kind: Kind) -> bool {
         match (self, kind) {
             (Key::Match, k) => k == Kind::Driver,
+            (Key::Args, k) => k == Kind::Service,
             (Key::Program, k) => k != Kind::Supervisor,
             (Key::Ns | Key::Bind | Key::Grants, k) => k != Kind::Driver,
             _ => true,
@@ -415,6 +427,22 @@ fn number_u32(key: &str, value: &str) -> Result<u32, String> {
     number(value)
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| format!("bad value \"{value}\" for {key}"))
+}
+
+/// A service's `args`: whitespace-separated words, no quoting, at most [`ARGS_MAX`] of at
+/// most [`ARG_LEN_MAX`] bytes. Stops at the first word past the limit.
+fn args(value: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    for word in value.split_whitespace() {
+        if args.len() == ARGS_MAX {
+            return Err(format!("args takes at most {ARGS_MAX} words"));
+        }
+        if word.len() > ARG_LEN_MAX {
+            return Err(format!("an argument takes at most {ARG_LEN_MAX} bytes"));
+        }
+        args.push(word.to_string());
+    }
+    Ok(args)
 }
 
 fn restart(value: &str) -> Result<Restart, String> {
@@ -629,6 +657,7 @@ fn set(node: &mut Node, key: Key, value: &str, line: u32) -> Result<(), String> 
             lines.limits = line;
         }
         Key::Match => node.matches = Some(match_(value)?),
+        Key::Args => node.args = args(value)?,
     }
     Ok(())
 }

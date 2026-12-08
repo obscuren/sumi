@@ -190,6 +190,7 @@ fn oom(log: Handle, job: Handle, elf: Handle) -> Result<(), i64> {
         b"debug_log\0oom\0",
         "heap_oom",
         None,
+        &[],
     );
     let Ok((_, child)) = spawned else {
         return Err(32);

@@ -196,6 +196,8 @@ fn close(handles: &[Handle]) {
 struct Bootstrap {
     handles: Vec<Handle>,
     names: Vec<u8>,
+    /// The child's start-up message (consoles spec §11.2), encoded.
+    startup: Vec<u8>,
 }
 
 impl Bootstrap {
@@ -250,7 +252,8 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
 /// Then its `publish` paths bound through `ctx.scope` before it runs; a bind-scope connection
 /// for its `bind`; its grants (every supervisor gets `job`, naming its job, not its leaf); a
 /// supervisor's `name`; then it is spawned as `node.name` from its program (into its leaf if it
-/// has one), its process handle reduced to `WAIT | MANAGE` and its exit watched on `ctx.port`
+/// has one) with a start-up message of arguments `[basename of program] + node.args`, no
+/// environment and working directory `/` (consoles spec §11.2), its process handle reduced to `WAIT | MANAGE` and its exit watched on `ctx.port`
 /// under `key`.
 ///
 /// `extra` are more bootstrap handles from the caller (Task 12's `device`), given away
@@ -271,6 +274,7 @@ pub fn start_child(
     let mut boot = Bootstrap {
         handles: Vec::new(),
         names: Vec::new(),
+        startup: Vec::new(),
     };
     let mut made = Made {
         elf: None,
@@ -301,6 +305,7 @@ pub fn start_child(
         &boot.names,
         &node.name,
         None,
+        &boot.startup,
     );
     close(&[elf]);
     if let Some(leaf) = made.leaf {
@@ -386,6 +391,9 @@ fn start_steps(
         }
     };
     made.elf = Some(program(ctx, path)?);
+    // Its start-up message: the program's own name, then the node's `args`; no environment;
+    // working directory `/`.
+    boot.startup = startup(path, &node.args)?;
     // 2. The view, which the supervisor pays for too (its quota): none for a child in its
     // supervisor's app (see `Ctx::new_apps`), which must hold no connection to `nsd` that could
     // use up that app's allowances there.
@@ -513,6 +521,25 @@ fn start_steps(
         boot.push("name", theirs);
     }
     Ok(())
+}
+
+/// The start-up message of a child running `program` with `args` (a node's): arguments
+/// `[basename of program] + args`, an empty environment, working directory `/`. `sumi-config`
+/// keeps `args` far below the message's limits, so it fails only if the heap is out of room
+/// (which ends the supervisor) or `args` came from elsewhere.
+fn startup(program: &str, args: &[alloc::string::String]) -> Result<Vec<u8>, StartError> {
+    let name = program.rsplit('/').next().unwrap_or(program);
+    let message = sumi_proto::startup::Startup {
+        args: core::iter::once(name.as_bytes())
+            .chain(args.iter().map(|a| a.as_bytes()))
+            .collect(),
+        env: Vec::new(),
+        cwd: b"/",
+    };
+    let mut bytes = alloc::vec![0u8; message.encoded_len()];
+    let n = message.encode(&mut bytes).map_err(protocol("args"))?;
+    bytes.truncate(n);
+    Ok(bytes)
 }
 
 /// The supervisor program, which every `[supervisor]` node runs.

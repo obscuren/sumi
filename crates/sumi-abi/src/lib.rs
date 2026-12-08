@@ -148,8 +148,9 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 ///
 /// The child starts with one handle, `Handle(1)`: a channel end ([`rights::READ`] and
 /// [`rights::WAIT`]) whose first and only message is its bootstrap: the handles listed in
-/// `args.handles`, in order, with `args.names` as the bytes (see [`SpawnArgs::names`]). The
-/// other end is closed. The message is stamped by the kernel (pid 0, uid 0, gid 0) and,
+/// `args.handles`, in order, with `args.names` then `args.startup` as the bytes (see
+/// [`SpawnArgs::names`] and [`SpawnArgs::startup`]; a reader splits them after the
+/// `nhandles`-th NUL). The kernel carries the start-up bytes unread. The other end is closed. The message is stamped by the kernel (pid 0, uid 0, gid 0) and,
 /// unlike other messages, may carry up to [`SPAWN_MAX_HANDLES`] handles. The child acts as the
 /// caller's identity when `args.identity` is null, and as `args.identity` otherwise.
 ///
@@ -161,20 +162,22 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// Errors, in this order: `Fault` if `args` is not readable; for `args.job` `BadHandle`,
 /// `WrongType` or `AccessDenied` (it needs [`rights::SPAWN`]); for `args.elf_vmo` the same
 /// (it needs [`rights::READ`]); `Invalid` if `nhandles` passes [`SPAWN_MAX_HANDLES`],
-/// `names_len` passes [`SPAWN_NAMES_MAX`] or `name_len` passes [`SPAWN_NAME_MAX`]; `Fault` if
+/// `names_len` passes [`SPAWN_NAMES_MAX`], `name_len` passes [`SPAWN_NAME_MAX`] or
+/// `names_len + startup_len` passes [`MSG_MAX_BYTES`]; `Fault` if
 /// `identity` is not null and not readable; for `identity.authority` `BadHandle`, `WrongType`
 /// or `AccessDenied` (spawning as another identity needs the identity authority with
 /// [`rights::SPAWN_AS`]); `Invalid` if `identity.ngroups` passes [`MAX_GROUPS`]; `Fault` if
-/// the handle list, the names or the name are not readable, or `out_process` is not
-/// writable; `Invalid` if the name is not UTF-8 or holds a character [`process_name_ok`]
+/// the handle list, the names or the name are not readable, `out_process` is not writable, or
+/// the start-up bytes are not readable; `Invalid` if the name is not UTF-8 or holds a character [`process_name_ok`]
 /// refuses, the names do not match the handles, or two
 /// handles have the same name (checked before any handle moves); for a
 /// listed handle `BadHandle`, `AccessDenied` (no
 /// [`rights::TRANSFER`]) or `Invalid` (listed twice); then, as they are met, `NoMemory` if the
 /// caller's job has no room for a copy of the image, `NoMemory` if the job has no room for
 /// another process, `Invalid` if the image is not a valid executable, `NoMemory` if the job has
-/// no room for the rest of the child, `Invalid` if the job (or a job above it) has been killed
-/// ([`SYS_JOB_KILL`]), `NoMemory` if the caller's handle table is full, and `Fault` if
+/// no room for the rest of the child, `Fault` if the start-up bytes stopped being readable
+/// since they were checked (another thread unmapped them), `Invalid` if the job (or a job
+/// above it) has been killed ([`SYS_JOB_KILL`]), `NoMemory` if the caller's handle table is full, and `Fault` if
 /// `out_process` stopped being writable since it was checked (another thread unmapped it).
 /// On any error no process starts.
 pub const SYS_SPAWN: u64 = 19;
@@ -1088,6 +1091,12 @@ pub struct SpawnArgs {
     pub name_len: u32,
     /// Where the kernel writes the new process's handle.
     pub out_process: *mut u64,
+    /// The start-up bytes (consoles spec §11.2: `sumi-proto`'s `startup` message), which the
+    /// kernel puts after the names in the bootstrap message, unread. `names_len + startup_len`
+    /// is at most [`MSG_MAX_BYTES`]; none: no bytes (the child sees no arguments, no
+    /// environment and `/`).
+    pub startup: *const u8,
+    pub startup_len: u32,
 }
 
 impl SpawnArgs {
@@ -1116,6 +1125,8 @@ impl SpawnArgs {
             name: u64_at(offset_of!(SpawnArgs, name)) as usize as *const u8,
             name_len: u32_at(offset_of!(SpawnArgs, name_len)),
             out_process: u64_at(offset_of!(SpawnArgs, out_process)) as usize as *mut u64,
+            startup: u64_at(offset_of!(SpawnArgs, startup)) as usize as *const u8,
+            startup_len: u32_at(offset_of!(SpawnArgs, startup_len)),
         }
     }
 }
@@ -2538,7 +2549,7 @@ mod tests {
     #[test]
     fn spawn_args_layout_is_stable() {
         use core::mem::{align_of, offset_of, size_of};
-        assert_eq!((size_of::<SpawnArgs>(), align_of::<SpawnArgs>()), (80, 8));
+        assert_eq!((size_of::<SpawnArgs>(), align_of::<SpawnArgs>()), (96, 8));
         assert_eq!(
             [
                 offset_of!(SpawnArgs, job),
@@ -2551,8 +2562,10 @@ mod tests {
                 offset_of!(SpawnArgs, name),
                 offset_of!(SpawnArgs, name_len),
                 offset_of!(SpawnArgs, out_process),
+                offset_of!(SpawnArgs, startup),
+                offset_of!(SpawnArgs, startup_len),
             ],
-            [0, 8, 16, 24, 32, 40, 48, 56, 64, 72]
+            [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88]
         );
         assert_eq!(
             (size_of::<SpawnIdentity>(), align_of::<SpawnIdentity>()),
@@ -2583,10 +2596,12 @@ mod tests {
             name: 0x8888_8888_8888_8888 as *const u8,
             name_len: 0x9999_9999,
             out_process: 0xaaaa_aaaa_aaaa_aaa0 as *mut u64,
+            startup: 0xbbbb_bbbb_bbbb_bbbb as *const u8,
+            startup_len: 0xcccc_cccc,
         };
         // The image user space would pass: each field stored where the compiler places it,
         // the padding left zero.
-        let mut bytes = [0u8; 80];
+        let mut bytes = [0u8; 96];
         let p = bytes.as_mut_ptr().cast::<SpawnArgs>();
         // SAFETY: `bytes` has room for a `SpawnArgs`; each write stores one field at its offset
         // inside it, unaligned.
@@ -2601,6 +2616,8 @@ mod tests {
             (&raw mut (*p).name).write_unaligned(args.name);
             (&raw mut (*p).name_len).write_unaligned(args.name_len);
             (&raw mut (*p).out_process).write_unaligned(args.out_process);
+            (&raw mut (*p).startup).write_unaligned(args.startup);
+            (&raw mut (*p).startup_len).write_unaligned(args.startup_len);
         }
         let back = SpawnArgs::from_bytes(&bytes);
         assert_eq!(
@@ -2609,14 +2626,16 @@ mod tests {
                 back.elf_vmo,
                 back.nhandles,
                 back.names_len,
-                back.name_len
+                back.name_len,
+                back.startup_len
             ),
             (
                 args.job,
                 args.elf_vmo,
                 args.nhandles,
                 args.names_len,
-                args.name_len
+                args.name_len,
+                args.startup_len
             )
         );
         assert_eq!(
@@ -2625,14 +2644,16 @@ mod tests {
                 back.names,
                 back.identity,
                 back.name,
-                back.out_process
+                back.out_process,
+                back.startup
             ),
             (
                 args.handles,
                 args.names,
                 args.identity,
                 args.name,
-                args.out_process
+                args.out_process,
+                args.startup
             )
         );
         let mut groups = [0u32; MAX_GROUPS];

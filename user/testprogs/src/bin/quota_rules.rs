@@ -123,7 +123,7 @@ fn client(hook: Handle, job: Handle, image: Handle) -> i64 {
     let Ok((chan, serve)) = channel_create() else {
         return 13;
     };
-    let Ok(_) = spawn(job, image, &[serve], b"serve\0", "quota_server", None) else {
+    let Ok(_) = spawn(job, image, &[serve], b"serve\0", "quota_server", None, &[]) else {
         return 14;
     };
     check!(15, hook_step(hook, b"base"));

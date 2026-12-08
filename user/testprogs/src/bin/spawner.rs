@@ -39,7 +39,15 @@ fn main() -> i64 {
     else {
         return 101;
     };
-    let (pid, child) = match spawn(job, elf, &[child_log], b"debug_log\0", "handle_rules", None) {
+    let (pid, child) = match spawn(
+        job,
+        elf,
+        &[child_log],
+        b"debug_log\0",
+        "handle_rules",
+        None,
+        &[],
+    ) {
         Ok(spawned) => spawned,
         Err(e) => return e as i64,
     };
@@ -56,7 +64,7 @@ fn main() -> i64 {
     let _ = debug_write(log, "child exited with 0");
 
     // Status and kill on a process that runs until it is killed.
-    let Ok((_, spinner)) = spawn(job, spin_elf, &[], &[], "spin", None) else {
+    let Ok((_, spinner)) = spawn(job, spin_elf, &[], &[], "spin", None, &[]) else {
         return 6;
     };
     let Ok(status) = process_status(spinner) else {
