@@ -14,10 +14,11 @@
 //! and [`START_FRAMES`] and [`START_KERNEL_BYTES`] reserved), and each session's job is made
 //! inside a free slot. A slot's reserve is claimed when it is made and stays its own: another
 //! session's growth cannot spend it, so a free console can always start its session's probe
-//! and its shell's leaf (whose reserve it holds), however full the pool is. `logind`'s job
-//! reserves its own share and the five starts at its parent ([`RESERVE_FRAMES`],
-//! [`RESERVE_KERNEL_BYTES`], pinned to its config by `tests/budget.rs`), so the slots are
-//! made within it. What a session runs past its start draws on the pool like any app.
+//! and its shell's leaf (whose reserve it holds), however full the pool is, while `logind`
+//! runs (a restart of `logind` makes its slots, and claims their reserves, again from the
+//! pool). `logind`'s job reserves its own share and the five starts at its parent
+//! ([`RESERVE_FRAMES`], [`RESERVE_KERNEL_BYTES`], pinned to its config by `tests/budget.rs`),
+//! so the slots are made within it. What a session runs past its start draws on the pool like any app.
 //!
 //! `OWN` is sized from a measurement of the `std` binary under load: in the login boot (five
 //! consoles handed over, two sessions, a `dispd` restart and its reattachments), `logind`'s

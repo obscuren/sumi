@@ -1191,6 +1191,12 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "nsd",
         text: "namespace up",
     },
+    // Final review I1, re-review N2: a slot a console, each holding a session's start
+    // (`logind`'s `make_slots`); failing to make them fails the boot (`LOGIN_BOOT_FAIL_ON`).
+    qemu::Step::Seen {
+        tag: "logind",
+        text: "5 session slots reserved",
+    },
     qemu::Step::Seen {
         tag: "accountd",
         text: "3 users, 4 groups",
@@ -1751,6 +1757,10 @@ const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("consoles", " crashed ("),
     ("logind", "no probe"),
     ("logind", "the probe"),
+    // The console slots not made (re-review N2): not `session slot`, which the good line
+    // `5 session slots reserved` holds too.
+    ("logind", "no session slots"),
+    ("logind", "a session slot:"),
     ("", "cannot start "),
     ("", "gave up on "),
 ];
@@ -2636,6 +2646,30 @@ mod tests {
                     assert!(qemu::type_keys(text).is_ok(), "{text:?}");
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// No line the login boot waits for would fail it: no fail-on text of its tag (or of any
+    /// tag) is in a step's text (re-review N2: `logind  session slot` would have failed every
+    /// boot at `5 session slots reserved`).
+    #[test]
+    fn the_login_boot_never_fails_on_what_it_expects() {
+        let fail = [LOGIN_BOOT_FAIL_ON, SERVICES_FAIL_ON].concat();
+        for step in LOGIN_BOOT {
+            let (tag, text) = match *step {
+                qemu::Step::Expect { tag, text }
+                | qemu::Step::Seen { tag, text }
+                | qemu::Step::Await { tag, text }
+                | qemu::Step::SeenAfter { tag, text }
+                | qemu::Step::ExpectAtMost { tag, text, .. } => (tag, text),
+                _ => continue,
+            };
+            for &(t, x) in &fail {
+                assert!(
+                    !((t.is_empty() || t == tag) && text.contains(x)),
+                    "{tag}  {text:?} fails on ({t:?}, {x:?})"
+                );
             }
         }
     }

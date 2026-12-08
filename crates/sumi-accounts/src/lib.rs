@@ -77,8 +77,9 @@ pub const UNKNOWN_KEY: &str = "?";
 /// was taken at start; task 2's re-review).
 pub const ACCOUNTD_START_FRAMES: u64 = PARAMS.m_kib as u64 / 4 + 2048;
 /// `accountd`'s `reserve_frames` in every configuration (pinned by `sumi-config`'s
-/// `accountd_is_configured`): its whole start (final review I1), so that it can start again,
-/// and serve, whatever else has taken the machine's pool.
+/// `accountd_is_configured`): its whole start (final review I1), held while it runs, so that it
+/// serves whatever else has taken the machine's pool; a restart claims it again from the pool
+/// (`start_child` makes a fresh job a start, and a job's reserve goes back at its death, J9).
 pub const ACCOUNTD_RESERVE_FRAMES: u64 = 6912;
 const _: () = assert!(ACCOUNTD_RESERVE_FRAMES >= ACCOUNTD_START_FRAMES);
 
@@ -86,6 +87,51 @@ const _: () = assert!(ACCOUNTD_RESERVE_FRAMES >= ACCOUNTD_START_FRAMES);
 /// rule in xtask (the first accounts) and in `accountd` (`CHANGE_OWN`, `SET_PASSWORD`).
 pub fn new_password_ok(password: &[u8]) -> bool {
     (1..=PASSWORD_MAX).contains(&password.len())
+}
+
+/// What [`read_password_line`] read.
+pub enum PasswordLine {
+    /// A line, without its line break (`\n` or `\r\n`), at most [`PASSWORD_MAX`] bytes.
+    Line(Zeroizing<Vec<u8>>),
+    /// A line longer than [`PASSWORD_MAX`]: read to its end, and dropped.
+    TooLong,
+    /// The input ended before a line began.
+    End,
+}
+
+/// Reads one line of a password from `bytes` into one buffer of [`PASSWORD_MAX`] + 2 bytes,
+/// made up front and never grown, so no earlier copy of it is freed unzeroed (final re-review
+/// N5). A longer line is read to its end (the next line is then read as usual) but not kept;
+/// the last line needs no line break. A read error is passed on.
+pub fn read_password_line<E>(
+    bytes: &mut impl Iterator<Item = Result<u8, E>>,
+) -> Result<PasswordLine, E> {
+    let mut line = Zeroizing::new(Vec::with_capacity(PASSWORD_MAX + 2));
+    let mut too_long = false;
+    let mut any = false;
+    for byte in bytes.by_ref() {
+        let byte = byte?;
+        any = true;
+        if byte == b'\n' {
+            break;
+        }
+        // Room for the longest password and a `\r`; past that, nothing more is kept.
+        if line.len() < PASSWORD_MAX + 1 {
+            line.push(byte);
+        } else {
+            too_long = true;
+        }
+    }
+    if !any {
+        return Ok(PasswordLine::End);
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if too_long || line.len() > PASSWORD_MAX {
+        return Ok(PasswordLine::TooLong);
+    }
+    Ok(PasswordLine::Line(line))
 }
 
 /// The key of `accountd`'s rate limit for a check of `account`'s password: the account's own

@@ -14,12 +14,12 @@
 
 #![feature(sumi_ext)]
 
-use std::io::{BufRead, Write};
+use std::io::{Read, Write};
 use std::os::sumi::handle::IntoRawHandle;
 use std::os::sumi::startup;
 use std::process::ExitCode;
 
-use sumi_accounts::{PASSWORD_MAX, Zeroizing};
+use sumi_accounts::{PASSWORD_MAX, PasswordLine, Zeroizing, read_password_line};
 use sumi_proto::accounts::{ChangeOwn, SetPassword};
 use sumi_proto::header::Header;
 use sumi_proto::privilege::ACCOUNTS_CHANGE;
@@ -118,27 +118,29 @@ impl Drop for NoEcho {
     }
 }
 
-/// Prints `prompt` and reads a line (without its end), cleared when dropped.
-fn read_secret(prompt: &str) -> Option<Zeroizing<String>> {
+/// Prints `prompt` and reads a line (without its end), cleared when dropped: `None` if the
+/// input ended, failed, or the line is longer than a password may be.
+fn read_secret(prompt: &str) -> Option<Zeroizing<Vec<u8>>> {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
-    // Room for the longest password and its line end up front: a growing `String` would
-    // free earlier copies unzeroed (task 5 review M11). The stdin buffer keeps its own copy.
-    let mut line = Zeroizing::new(String::with_capacity(PASSWORD_MAX + 2));
-    let n = std::io::stdin().lock().read_line(&mut line).ok()?;
+    // One buffer of the longest password and its line end, never grown: a growing one would
+    // free earlier copies unzeroed (task 5 review M11, final re-review N5). The stdin buffer
+    // keeps its own copy.
+    let read = read_password_line(&mut std::io::stdin().lock().bytes());
     // The newline was not echoed.
     println!();
-    if n == 0 {
-        return None;
+    match read {
+        Ok(PasswordLine::Line(line)) => Some(line),
+        Ok(PasswordLine::TooLong) => {
+            eprintln!("passwd: a password is at most {PASSWORD_MAX} bytes");
+            None
+        }
+        Ok(PasswordLine::End) | Err(_) => None,
     }
-    while line.ends_with(['\n', '\r']) {
-        line.pop();
-    }
-    Some(line)
 }
 
 /// The new password, typed twice the same (with echo off: the caller holds a [`NoEcho`]).
-fn new_password() -> Result<Zeroizing<String>, ExitCode> {
+fn new_password() -> Result<Zeroizing<Vec<u8>>, ExitCode> {
     let first = read_secret("New password: ").ok_or(ExitCode::from(1))?;
     let again = read_secret("New password again: ").ok_or(ExitCode::from(1))?;
     if *first != *again {
@@ -177,8 +179,8 @@ fn own(view: Handle) -> ExitCode {
     };
     let status = match encode(|b| {
         ChangeOwn {
-            old: old.as_bytes(),
-            new: new.as_bytes(),
+            old: &old,
+            new: &new,
         }
         .encode(b)
     }) {
@@ -210,7 +212,7 @@ fn other(view: Handle, user: &str) -> ExitCode {
     let status = match encode(|b| {
         SetPassword {
             name: user,
-            new: new.as_bytes(),
+            new: &new,
         }
         .encode(b)
     }) {
