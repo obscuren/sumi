@@ -16,8 +16,9 @@
 //! D10) and nothing is in front.
 //!
 //! Borrowing the whole screen (spec §9.2, §9.5, §12.5): only the job in front may ask
-//! ([`Jobs::borrow`]); once `dispd` has given it ([`Jobs::borrowed`]) the job holds it until it
-//! ends ([`Out::EndBorrow`], before the terminal is restored), the session hangs up, or the
+//! ([`Jobs::borrow`]); once `dispd` has given it ([`Jobs::borrowed`], only if still in front)
+//! the job holds it until it ends ([`Out::EndBorrow`], before the terminal is restored), leaves
+//! the front ([`Out::EndBorrow`] from [`Jobs::set_front`]), the session hangs up, or the
 //! user takes it back with Ctrl+Alt+Backspace ([`Jobs::taken_back`]: the session gets an
 //! interrupt).
 //!
@@ -167,7 +168,7 @@ impl Jobs {
     }
 
     /// Puts `job` in front (0: none). The line being typed is dropped; the type-ahead goes to
-    /// the new front job.
+    /// the new front job; a borrow of the job that leaves the front ends.
     pub fn set_front(&mut self, job: u32) -> Result<Vec<Out>, Refused> {
         let front = match job {
             0 => None,
@@ -180,6 +181,11 @@ impl Jobs {
         self.front = front;
         self.discipline.clear();
         let mut outs = Vec::new();
+        // A borrow is the front job's only (spec §12.2, D9): it ends when its job leaves.
+        if self.borrower.is_some_and(|b| front != Some(b)) {
+            self.borrower = None;
+            outs.push(Out::EndBorrow);
+        }
         if front.is_some() && !self.typeahead.is_empty() {
             let bytes = std::mem::take(&mut self.typeahead);
             outs.extend(self.deliver(bytes));
@@ -288,11 +294,14 @@ impl Jobs {
         self.in_front(job).map(|_| ())
     }
 
-    /// `dispd` gave `job` the screen (if it is still there).
-    pub fn borrowed(&mut self, job: u32) {
-        if self.jobs.contains_key(&job) {
+    /// `dispd` gave `job` the screen: it is the borrower if it is still in front (true); an
+    /// answer that comes after it left the front is not its own (review I2).
+    pub fn borrowed(&mut self, job: u32) -> bool {
+        if self.front == Some(job) {
             self.borrower = Some(job);
+            return true;
         }
+        false
     }
 
     /// The job holding the borrowed screen.

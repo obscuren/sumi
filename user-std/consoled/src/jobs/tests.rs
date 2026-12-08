@@ -330,6 +330,31 @@ fn borrow_refused_from_background() {
     jobs.borrowed(c);
     assert_eq!(jobs.borrower(), None);
 
+    // Review I2: a borrow ends when its job leaves the front (spec §12.2, D9): another job
+    // put in front, or none.
+    let e = jobs.open().unwrap();
+    let f = jobs.open().unwrap();
+    jobs.set_front(e).unwrap();
+    assert!(jobs.borrowed(e));
+    assert_eq!(
+        jobs.set_front(e).unwrap(),
+        [],
+        "staying in front changes nothing"
+    );
+    assert_eq!(jobs.borrower(), Some(e));
+    assert_eq!(jobs.set_front(f).unwrap(), [Out::EndBorrow]);
+    assert_eq!(jobs.borrower(), None);
+    jobs.set_front(e).unwrap();
+    assert!(jobs.borrowed(e));
+    assert_eq!(jobs.set_front(0).unwrap(), [Out::EndBorrow]);
+    assert_eq!(jobs.borrower(), None);
+    // `dispd`'s answer comes after the job left the front: it is not the job's.
+    jobs.set_front(f).unwrap();
+    assert!(!jobs.borrowed(e));
+    assert_eq!(jobs.borrower(), None);
+    assert_eq!(jobs.ended(e), []);
+    assert_eq!(jobs.ended(f), [Out::Restore { job: f }]);
+
     // Hanging up ends a borrow too.
     let d = jobs.open().unwrap();
     jobs.set_front(d).unwrap();

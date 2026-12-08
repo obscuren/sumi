@@ -218,6 +218,18 @@ struct Borrowed {
     latest: Option<u8>,
     /// A `Present` came while lost: its `Presented` goes with `Regained`.
     owed: bool,
+    /// The presents of this pass, in front, not copied yet (review I1).
+    pending: Option<Pending>,
+}
+
+/// The presents a borrow made in one pass, as one copy: the latest buffer, the rectangles
+/// merged (at most `MAX_RECTS`, else their bounding box; the whole picture once if they
+/// cover as much), and a `Presented` owed for each.
+#[derive(Clone, Debug)]
+struct Pending {
+    buffer: u8,
+    rects: Vec<Rect>,
+    answers: u32,
 }
 
 /// `dispd`'s screens and keys (see the module docs).
@@ -508,6 +520,13 @@ impl State {
             return;
         }
         let old = self.front;
+        // Presents not copied yet are not copied over the next screen: their `Presented` waits
+        // for `Regained`, with the latest buffer shown then.
+        if let Some(b) = slot(old).and_then(|i| self.screens[i].borrow.as_mut())
+            && b.pending.take().is_some()
+        {
+            b.owed = true;
+        }
         if let Some(screen) = self.screen(old) {
             let conn = screen.conn;
             let control = screen.borrow.as_ref().map(|b| b.ids.control);
@@ -638,6 +657,7 @@ impl State {
             geometry,
             latest: None,
             owed: false,
+            pending: None,
         });
         if self.config.log_frames {
             let g = geometry;
@@ -657,8 +677,11 @@ impl State {
     }
 
     /// `Present` on the control channel `control`: buffer `buffer`'s rectangles (none: the
-    /// whole picture), cut to the picture. In front they are copied and `Presented` follows;
-    /// while lost nothing is copied, and `Presented` waits for `Regained`.
+    /// whole picture), cut to the picture. In front they are copied and `Presented` follows,
+    /// at the end of the pass ([`State::take`]) and merged with the pass's other presents into
+    /// one copy, so a borrower presenting at any rate costs at most one picture per pass and
+    /// never delays the keys (review I1); while lost nothing is copied, and `Presented` waits
+    /// for `Regained`.
     pub fn present(&mut self, control: u64, buffer: u8, rects: &[Rect]) {
         let Some(n) = self.borrowed_by(control) else {
             return;
@@ -676,25 +699,41 @@ impl State {
             return;
         }
         let g = b.geometry;
-        let rects: Vec<Rect> = if rects.is_empty() {
-            vec![picture(&g)]
+        let whole = picture(&g);
+        let p = b.pending.get_or_insert_with(|| Pending {
+            buffer,
+            rects: Vec::new(),
+            answers: 0,
+        });
+        p.buffer = buffer;
+        p.answers = p.answers.saturating_add(1);
+        if p.rects == [whole] {
+            return;
+        }
+        let new: Vec<Rect> = if rects.is_empty() {
+            vec![whole]
         } else {
             rects
                 .iter()
                 .filter_map(|&r| clip(r, g.width, g.height))
                 .collect()
         };
-        if !rects.is_empty() {
-            self.out.push(Action::Present {
-                control,
-                buffer,
-                rects,
-            });
+        for r in new {
+            p.rects.push(r);
+            if p.rects.len() > MAX_RECTS {
+                let b = bounding_box(&p.rects);
+                p.rects.clear();
+                p.rects.push(b);
+            }
         }
-        self.out.push(Action::Send {
-            conn: control,
-            event: Event::Presented,
-        });
+        let area: u64 = p
+            .rects
+            .iter()
+            .map(|r| u64::from(r.w) * u64::from(r.h))
+            .sum();
+        if area >= u64::from(whole.w) * u64::from(whole.h) {
+            p.rects = vec![whole];
+        }
     }
 
     /// A channel of a borrow (`id`: its control or input channel) closed: the borrower ended,
@@ -854,6 +893,32 @@ impl State {
                 continue;
             }
             out.push(action);
+        }
+        // The pass's presents, after everything else in it: one copy per borrow in front.
+        let front = self.front;
+        for (i, screen) in self.screens.iter_mut().enumerate() {
+            let Some(b) = screen.borrow.as_mut() else {
+                continue;
+            };
+            let Some(p) = b.pending.take() else { continue };
+            if SCREENS[i] != front {
+                b.owed = true;
+                continue;
+            }
+            let control = b.ids.control;
+            if !p.rects.is_empty() {
+                out.push(Action::Present {
+                    control,
+                    buffer: p.buffer,
+                    rects: p.rects,
+                });
+            }
+            for _ in 0..p.answers {
+                out.push(Action::Send {
+                    conn: control,
+                    event: Event::Presented,
+                });
+            }
         }
         for (i, screen) in self.screens.iter_mut().enumerate() {
             if !screen.waiting {
@@ -1738,5 +1803,110 @@ mod tests {
         assert!(actions.contains(&Action::Clear));
         assert!(actions.contains(&Action::Row));
         assert!(!actions.iter().any(|a| matches!(a, Action::Copy { .. })));
+    }
+
+    /// Review I1: presents coalesce. However many a borrower sends in one pass (here 64, each
+    /// of 64 whole-picture rectangles), one copy is made, of the latest buffer, the whole
+    /// picture once, after everything else in the pass; each is answered `Presented` after it.
+    /// A take-back or a switch in the same pass wins: no copy at all.
+    #[test]
+    fn presents_coalesce_and_never_delay_the_keys() {
+        let mut s = borrowed(true);
+        let whole = picture_rect(320, 200);
+        let many = vec![whole; MAX_RECTS];
+        for i in 0..64u8 {
+            s.present(501, i % 2, &many);
+        }
+        let actions = s.take();
+        let presents: Vec<&Action> = actions
+            .iter()
+            .filter(|a| matches!(a, Action::Present { .. }))
+            .collect();
+        assert_eq!(
+            presents,
+            [&Action::Present {
+                control: 501,
+                buffer: 1,
+                rects: vec![whole]
+            }]
+        );
+        let first = actions
+            .iter()
+            .position(|a| matches!(a, Action::Present { .. }));
+        let answers: Vec<usize> = actions
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                matches!(
+                    a,
+                    Action::Send {
+                        conn: 501,
+                        event: Event::Presented
+                    }
+                )
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(answers.len(), 64);
+        assert!(answers.iter().all(|&i| Some(i) > first), "{actions:?}");
+
+        // Small rectangles are merged too: the 65th makes them their bounding box.
+        for i in 0..65u32 {
+            let r = Rect {
+                x: i,
+                y: i,
+                w: 1,
+                h: 1,
+            };
+            s.present(501, 0, &[r]);
+        }
+        let actions = s.take();
+        assert!(actions.contains(&Action::Present {
+            control: 501,
+            buffer: 0,
+            rects: vec![Rect {
+                x: 0,
+                y: 0,
+                w: 65,
+                h: 65
+            }]
+        }));
+
+        // A flood, then Ctrl+Alt+Backspace in the same pass: the borrow ends, nothing is
+        // copied from it, and the console is shown.
+        for i in 0..64u8 {
+            s.present(501, i % 2, &many);
+        }
+        chord(
+            &mut s,
+            &[usage::LEFT_CTRL, usage::LEFT_ALT, usage::BACKSPACE],
+        );
+        let actions = s.take();
+        assert!(!actions.iter().any(|a| matches!(a, Action::Present { .. })));
+        assert!(actions.contains(&Action::EndBorrow { control: 501 }));
+        assert!(actions.contains(&Action::Copy {
+            screen: 1,
+            rects: vec![s.whole()]
+        }));
+
+        // A flood, then a switch away in the same pass: nothing copied over screen 2; back
+        // on 1, the latest buffer is shown once and one `Presented` is owed.
+        let mut s = borrowed(true);
+        for i in 0..64u8 {
+            s.present(501, i % 2, &many);
+        }
+        chord(&mut s, &[usage::LEFT_SUPER, 0x3B]);
+        let actions = s.take();
+        assert!(!actions.iter().any(|a| matches!(a, Action::Present { .. })));
+        assert!(sent(&actions, 501, &Event::Lost));
+        chord(&mut s, &[usage::LEFT_SUPER, 0x3A]);
+        let actions = s.take();
+        let presents = actions
+            .iter()
+            .filter(|a| matches!(a, Action::Present { .. }))
+            .count();
+        assert_eq!(presents, 1, "{actions:?}");
+        assert!(sent(&actions, 501, &Event::Regained));
+        assert!(sent(&actions, 501, &Event::Presented));
     }
 }

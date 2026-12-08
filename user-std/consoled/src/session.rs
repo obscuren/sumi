@@ -613,8 +613,8 @@ impl Console {
     }
 
     /// `dispd`'s answer `msg` (with `handles`) to a `BORROW` with `txid`: handed on to the job
-    /// that asked. If that job is gone, the handles close, and with them the borrow
-    /// (invariant D11).
+    /// that asked, if it is still in front. If that job is gone or behind, the handles close,
+    /// and with them the borrow (invariant D11).
     pub fn borrow_reply(&mut self, txid: u32, msg: &[u8], handles: &[Handle]) {
         let Some(p) = self.session.borrow.filter(|p| p.ours == txid) else {
             close(handles);
@@ -630,14 +630,16 @@ impl Console {
             ..Header::new(term::BORROW)
         };
         let reply = match (screen::Borrowed::decode(msg), handles) {
-            (Ok(b), [_, _, _, _]) => {
-                let reply = body_reply(
-                    &header,
-                    |out| term::Borrowed(b).encode(out),
-                    handles.to_vec(),
-                );
-                self.jobs.borrowed(p.job);
-                reply
+            // Only while the job is still in front (review I2); else the handles close, which
+            // ends the borrow (D11), and the job is refused as if it had asked from behind.
+            (Ok(b), [_, _, _, _]) if self.jobs.borrowed(p.job) => body_reply(
+                &header,
+                |out| term::Borrowed(b).encode(out),
+                handles.to_vec(),
+            ),
+            (Ok(_), [_, _, _, _]) => {
+                close(handles);
+                status_reply(&header, UNAVAILABLE)
             }
             (Ok(_), _) => {
                 close(handles);
