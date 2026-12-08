@@ -782,6 +782,12 @@ Fude is built on brush (the Rust bash-compatible shell). Its source lives in the
 *Where:* `third_party/rust-std-sumi/NIGHTLY` (`nightly-2026-12-01`), `third_party/rust-std-sumi/SUMI.md`, `third_party/rust-std-sumi/{files,patches}/`, `xtask/src/std_toolchain.rs` (`ensure`).
 *Checked by:* nothing automatic; `ensure` fails if a patch no longer applies or a laid file already exists upstream, which a bump would show. **convention**
 
+**T3. A `std` thread's stack is given back only once the kernel says the thread has ended, and every `std` thread runs its thread-local destructors before it ends.**
+`std::thread` on Sumi maps each new thread's stack and thread-local area as one memory object in `std`'s own address region (`0x6800_0000_0000` up to the top of user space), apart from `sumi-rt`'s heap, `vm` region and thread stacks; the page below every object there stays unmapped, so a stack overflow faults instead of writing into anything. A new thread points its FS base at its own thread-local area before any thread-local is touched. When the thread's closure returns, the thread runs its thread-local destructors and `std`'s per-thread clean-up, then ends; the main thread does the same after `main` returns. Joining waits until the kernel signals that the thread has ended (`SIG_EXITED`: nothing runs on its stack any more) and only then unmaps the object. A thread that is never joined keeps its object for the process's life, and no address of the region is handed out twice in plan 7b.
+*Why:* unmapping a stack a thread still runs on kills the process (or, were the address reused, corrupts another thread); skipping the destructors leaks every thread-local value with a `Drop` and whatever it holds.
+*Where:* `third_party/rust-std-sumi/files/std/src/sys/pal/sumi/thread.rs` (`Thread::new`, `thread_start`, `Thread::join`), `tls.rs` (`ThreadArea::map`, `map_in_region`), `start.rs` (`start`).
+*Checked by:* `user-std/std-rules`, run by the services boot as `stdrules` (xtask waits for `stdrules  all passed` and fails on `stdrules crashed`): `thread_local_distinct` (4 threads, a `thread_local!` value with `Drop` made 4 times and dropped 4 times once the 4 joins return; with the destructor call removed from `thread_start` it fails, "made 4 times and dropped 0 times"), `threads_count`, `condvar_ping_pong`, `once_runs_once`, `instant_monotonic` (every case joins its threads, so their objects are unmapped). The wait-then-unmap order and the guard page are not aimed at by a test. **tested**
+
 ---
 
 ## Trust assumptions

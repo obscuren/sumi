@@ -8,7 +8,7 @@
 # out (plan 7b ruling G4).
 [workspace]
 resolver = "3"
-members = ["hello-std"]
+members = ["hello-std", "std-rules"]
 
 [workspace.package]
 version = "0.1.0"

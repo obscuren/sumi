@@ -5,3 +5,21 @@ version = 4
 [[package]]
 name = "hello-std"
 version = "0.1.0"
+
+[[package]]
+name = "std-rules"
+version = "0.1.0"
+dependencies = [
+ "sumi-sys",
+]
+
+[[package]]
+name = "sumi-abi"
+version = "0.1.0"
+
+[[package]]
+name = "sumi-sys"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+]

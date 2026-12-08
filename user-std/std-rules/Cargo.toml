@@ -1,0 +1,16 @@
+[package]
+name = "std-rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Only for `cpu_current`, so `instant_monotonic` can say on how many cores it read the clock.
+sumi-sys = { path = "../../user/sumi-sys" }
+
+[[bin]]
+name = "std-rules"
+path = "src/main.rs"
+test = false
+bench = false

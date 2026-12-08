@@ -587,6 +587,11 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         tag: "hellostd0",
         text: "hello from std: args [], cwd /",
     },
+    // Plan 7b Task 5: `std`'s threads, thread-locals, locks and time (`user-std/std-rules`).
+    qemu::Step::Seen {
+        tag: "stdrules",
+        text: "all passed",
+    },
     // Review Focus 3: the disk driver restarted in mid-I/O serves again.
     qemu::Step::Seen {
         tag: "selftest",
@@ -632,6 +637,7 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     // A `std` program that ends other than with 0 (`supervisor`'s line for it).
     ("tests", "hellostd crashed"),
     ("tests", "hellostd2 crashed"),
+    ("tests", "stdrules crashed"),
     // The steps of a start that `supervisor` pays for itself (its handle table, its quotas): with
     // `hog` filling `hogs`, only its leaf's reserve lets them succeed, so a start may fail only
     // where `hogs`' job or the child's pays (`job`, `leaf`, `spawn`).

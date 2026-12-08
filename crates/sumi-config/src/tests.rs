@@ -940,10 +940,18 @@ fn shipped_configs_load() {
         (Restart::Always, 3, 60)
     );
     let tests: Vec<&str> = test.children_of("tests").map(|n| n.name.as_str()).collect();
-    // `hellostd` and `hellostd2`: a `std` program with and without arguments (plan 7b Task 4).
+    // `hellostd` and `hellostd2`: a `std` program with and without arguments (plan 7b Task 4);
+    // `stdrules`: `std`'s threads, locks and time (plan 7b Task 5).
     assert_eq!(
         tests,
-        ["echo", "keeper", "hellostd", "hellostd2", "selftest"]
+        [
+            "echo",
+            "keeper",
+            "hellostd",
+            "hellostd2",
+            "stdrules",
+            "selftest"
+        ]
     );
     // Its second child runs until `flaky` gives up on the first, so the escalation's `Stop`
     // path runs (final review I2).

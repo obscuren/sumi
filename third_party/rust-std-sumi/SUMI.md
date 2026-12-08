@@ -101,7 +101,9 @@ symbols `std`'s TLS code reads: `__tdata_start`, `__tdata_end`, `__tbss_end`, `_
     by name; decodes the start-up message (`sumi_proto::startup`), an undecodable one being
     no arguments, no environment, `/`, with one `LOG_WARN` line on `debug_log`.
   - `tls.rs`: static TLS, x86_64 variant II: the block (`.tdata` then zeroed `.tbss`) ends
-    at the thread pointer, which `fs` holds and whose first word is its own address.
+    at the thread pointer, which `fs` holds and whose first word is its own address. Maps
+    the main thread's area, and a new thread's stack with its area above it
+    (`ThreadArea`), from `std`'s region (below).
   - `alloc.rs`, `args.rs`, `env.rs`, `error.rs`, `futex.rs`, `handle.rs`, `paths.rs`,
     `random.rs`, `stdio.rs`, `thread.rs`, `time.rs`: below.
   - `fs.rs`, `pipe.rs`, `process.rs`: `include!` upstream's `unsupported.rs` of that feature
@@ -155,8 +157,9 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   (ruling G16; Task 7 records it in the follow-ups).
 - **Thread-local blocks and thread stacks** come from `std`'s own region,
   `0x6800_0000_0000` up to `0x8000_0000_0000`, bump-allocated with a guard page after each
-  area and never reused in plan 7b (ruling G11; `sumi-rt`'s `vm` docs say so too): clear of
-  `sumi-rt`'s heap, `vm` region and `spawn_thread` stacks (`0x6000_0000_0000`).
+  area and never reused in plan 7b, joined or not (ruling G11; `sumi-rt`'s `vm` docs say so
+  too): clear of `sumi-rt`'s heap, `vm` region and `spawn_thread` stacks
+  (`0x6000_0000_0000`).
 - **Exit codes.** 101: an abort (a panic, or an allocation `std` cannot satisfy), as a
   `no_std` program's panic. 102 (`EXIT_NO_MEMORY_AT_START`): `std`'s start had no memory for
   the main thread's TLS block, or the bootstrap message is larger than the inline buffer and
@@ -175,5 +178,23 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   names a directory.
 - **Time.** `Instant` and `SystemTime` are `clock_get`'s monotonic time since boot;
   `SystemTime` is `UNIX_EPOCH` plus it until plan 7c's real-time clock.
-- **Threads.** Task 4 has none: `Thread::new` is `Unsupported`; `sleep` waits on a private
-  futex word until its deadline. Task 5 adds them.
+- **Threads** (`thread.rs`). `Thread::new` maps one memory object in `std`'s region: the
+  stack (the asked size in whole pages, at least 16 KiB; `std`'s default is 64 KiB, the
+  main thread's size), then the thread-local area (`.tdata` copied, `.tbss` zeroed, the
+  self-pointer). The page below the stack is never mapped, so an overflow faults. It starts
+  the thread with `thread_create` at an entry that sets `fs` to the thread pointer before
+  anything can touch a thread-local, runs `std`'s start of the thread and the closure, then
+  `thread_local::destructors::run()` and `rt::thread_cleanup()` (as hermit; ruling G11) and
+  `thread_exit(0)`. `start` does the same for the main thread after `main` returns. `join`
+  waits for `SIG_EXITED` on the thread's handle (the thread has ended: nothing runs on the
+  stack) and unmaps the object; a thread whose `JoinHandle` is dropped runs on, detached,
+  and its object stays mapped (follow-ups). `sleep` waits on a private futex word until its
+  deadline; `yield_now` is `yield`; `available_parallelism` is `Unsupported` (the kernel
+  does not say how many cores run user threads), so `std` uses 1. Thread names are kept
+  by `std` only (`set_name` is upstream's no-op).
+- **Locks.** `futex.rs` gives `futex_wait` (`TimedOut` is false), `futex_wake` and
+  `futex_wake_all` over the kernel's futexes, a 32-bit word in the process's memory; `std`'s
+  futex `Mutex`, `Condvar`, `RwLock`, `Once` and thread parking run on them unchanged
+  (patch 0001's `sync` arms). `user-std/std-rules`, run by the services boot as
+  `stdrules`, checks threads, thread-locals (their destructors included), locks, `sleep`
+  and `Instant` across cores.

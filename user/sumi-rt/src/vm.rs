@@ -15,8 +15,9 @@
 //! region.
 //!
 //! A program on `std` also has `std`'s own region for its threads' stacks and thread-local
-//! blocks, from `0x6800_0000_0000` up to `0x8000_0000_0000`, never reused
-//! (`third_party/rust-std-sumi/SUMI.md`); nothing here maps there.
+//! blocks, from `0x6800_0000_0000` up to `0x8000_0000_0000`: a joined thread's are unmapped,
+//! but no address there is handed out twice in plan 7b (ruling G11;
+//! `third_party/rust-std-sumi/SUMI.md`). Nothing here maps there.
 
 use alloc::vec::Vec;
 
