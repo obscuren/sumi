@@ -17,6 +17,11 @@
 //! 3. Job 2, which it runs itself: `OpenJob`, `SetForeground`, a prompt on its stdout, then it
 //!    logs `job 2 reads a line` and reads one line from its stdin (cooked mode, the default)
 //!    and logs `line "<text>"`. It keeps job 2 in front.
+//! 4. The flood (task 5 fix round 1): job 2 prints [`FLOOD_LINES`] lines as wide as the
+//!    screen (`GetSize`), more than any console's history holds, then asks for the cursor's
+//!    place (`ESC [ 6 n`); the answer on its stdin shows that `consoled` took every line before
+//!    it, and it logs `flood of 20000 lines shown`. A console that ran out of memory would
+//!    have crashed instead (a fail-on line of the boot).
 //!
 //! Throughout it logs each `Event` on the session as `event interrupt|suspend|quit on 2`, or
 //! `FAILED: …` while `rawcrash` is in front (raw mode sends no events). Any other failure is
@@ -35,15 +40,16 @@ use sumi_proto::header::{Header, set_txid};
 use sumi_proto::log::{self, PanicReport, PanicReportReply, Read, ReadReply};
 use sumi_proto::screen::{MARK_LOGIN, SetMark, Ticket};
 use sumi_proto::term::{
-    self, ATTACH_CONSOLE, AttachConsole, EVENT, Event, JobOpened, OpenJob, SetForeground,
+    self, ATTACH_CONSOLE, AttachConsole, EVENT, Event, GetSize, JobOpened, OpenJob, SetForeground,
+    Size,
 };
 use sumi_proto::{NOT_FOUND, OK, Status, UNSUPPORTED, kind};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
-    Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, bootstrap, call,
-    channel_read, channel_write, deadline_after, debug_format, handle_close, handle_duplicate,
-    job_create, ns, port_create, rights, stream_read, stream_write, wait_one,
+    Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, WAIT_FOREVER, bootstrap,
+    call, channel_read, channel_write, deadline_after, debug_format, handle_close,
+    handle_duplicate, job_create, ns, port_create, rights, stream_read, stream_write, wait_one,
 };
 
 const MS: u64 = 1_000_000;
@@ -57,6 +63,10 @@ const LOG: &str = "/svc/log";
 const RAWCRASH: &str = "/boot/bin/rawcrash";
 /// The longest line read from job 2's stdin.
 const LINE_MAX: usize = 4097;
+/// The lines of the flood: twice the most history a console keeps (10 000 lines).
+const FLOOD_LINES: usize = 20_000;
+/// How long the flood may take to be shown.
+const FLOOD_NS: u64 = 120 * SECOND;
 
 fn close(handles: &[Handle]) {
     for &h in handles {
@@ -448,6 +458,75 @@ impl Session {
         Ok(())
     }
 
+    /// `GetSize` on the session.
+    fn size(&mut self) -> Result<Size, String> {
+        let mut bytes = vec![0u8; 64];
+        let len = GetSize
+            .encode(&mut bytes)
+            .map_err(|s| format!("GetSize: {}", StatusName(s)))?;
+        bytes.truncate(len);
+        let (reply, handles) = self.call(bytes)?;
+        close(&handles);
+        Size::decode(&reply).map_err(|_| format!("GetSize: {}", StatusName(status_of(&reply))))
+    }
+
+    /// Step 4: job 2 (`handles`, in front) prints the flood and reads the cursor report that
+    /// follows it.
+    fn flood(&mut self, handles: &[Handle; 4]) -> Result<(), String> {
+        let [stdin, stdout, _, _] = *handles;
+        let size = self.size()?;
+        let mut line: Vec<u8> = (0..usize::from(size.cols).max(1))
+            .map(|i| b'a' + (i % 26) as u8)
+            .collect();
+        line.push(b'\n');
+        let mut flood = line.repeat(FLOOD_LINES);
+        flood.extend_from_slice(b"\x1b[6n");
+        let deadline = deadline_after(FLOOD_NS);
+        let mut at = 0;
+        while at < flood.len() {
+            match stream_write(stdout, &flood[at..]) {
+                Ok(n) => at += n,
+                Err(Error::ShouldWait) => {
+                    let _ = wait_one(
+                        stdout,
+                        SIG_WRITABLE | SIG_PEER_CLOSED,
+                        deadline_after(POLL_NS),
+                    );
+                    self.pump(deadline_after(0))?;
+                }
+                Err(e) => return Err(format!("the flood: {e:?}")),
+            }
+            if sumi_rt::clock_get() > deadline {
+                return Err(format!("the flood: {at} of {} bytes taken", flood.len()));
+            }
+        }
+        // The answer, `ESC [ row ; col R`, past the line discipline (ruling H17).
+        let mut answer = Vec::new();
+        let mut buf = [0u8; 64];
+        while !answer.ends_with(b"R") {
+            match stream_read(stdin, &mut buf) {
+                Ok(got) => answer.extend_from_slice(&buf[..got]),
+                Err(Error::ShouldWait) => {
+                    let _ = wait_one(
+                        stdin,
+                        SIG_READABLE | SIG_PEER_CLOSED,
+                        deadline_after(POLL_NS),
+                    );
+                    self.pump(deadline_after(0))?;
+                }
+                Err(e) => return Err(format!("the cursor report: {e:?}")),
+            }
+            if answer.len() > LINE_MAX || sumi_rt::clock_get() > deadline {
+                return Err(format!(
+                    "no cursor report: {:?}",
+                    String::from_utf8_lossy(&answer)
+                ));
+            }
+        }
+        self.say(format_args!("flood of {FLOOD_LINES} lines shown"));
+        Ok(())
+    }
+
     /// Step 3: job 2 reads one line from its stdin.
     fn read_line(&mut self) -> Result<[Handle; 4], String> {
         let (n, handles) = self.open_job()?;
@@ -506,6 +585,7 @@ fn console2(log: Handle, view: Handle, job: Handle, conn: Handle, ticket: Ticket
     let kept = s
         .rawcrash(job)
         .and_then(|()| s.read_line())
+        .and_then(|kept| s.flood(&kept).map(|()| kept))
         .and_then(|kept| s.pump(WAIT_FOREVER).map(|()| kept));
     match kept {
         Ok(kept) => close(&kept),

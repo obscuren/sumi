@@ -140,16 +140,21 @@ pub struct Terminal {
     cell_px: (u16, u16),
 }
 
+/// The emulator's settings, keeping `scrollback` lines of history.
+fn config(scrollback: usize) -> Config {
+    Config {
+        scrolling_history: scrollback,
+        // No clipboard until phase 9's service.
+        osc52: Osc52::Disabled,
+        ..Config::default()
+    }
+}
+
 impl Terminal {
     /// A `cols` × `rows` screen (at least 2 × 1) keeping `scrollback` lines of history.
     pub fn new(cols: usize, rows: usize, scrollback: usize) -> Terminal {
         let pending = Rc::new(RefCell::new(Vec::new()));
-        let config = Config {
-            scrolling_history: scrollback,
-            // No clipboard until phase 9's service.
-            osc52: Osc52::Disabled,
-            ..Config::default()
-        };
+        let config = config(scrollback);
         let size = Size {
             cols: cols.max(MIN_COLS),
             rows: rows.max(MIN_ROWS),
@@ -160,6 +165,18 @@ impl Terminal {
             pending,
             cell_px: (0, 0),
         }
+    }
+
+    /// Keeps at most `lines` lines of history from now on: lines beyond go at once (the view
+    /// stays within what is left). Call it before a `resize` that makes lines wider, so the
+    /// history never holds more lines of the new width than `lines`.
+    pub fn set_history(&mut self, lines: usize) {
+        self.term.set_options(config(lines));
+    }
+
+    /// The lines of history the terminal holds now.
+    pub fn history(&self) -> usize {
+        self.term.grid().history_size()
     }
 
     /// Tells the terminal how big a cell is in pixels, for the size queries programs make

@@ -5,7 +5,8 @@
 //!    ruling H22; `dispd` logs what is wrong with the file, so this program does not).
 //! 2. Attaches screen N on `/svc/display` and maps its pixel object (waiting as long as it
 //!    takes for `dispd`); logs `attached N`. It builds a terminal for the screen's cell grid
-//!    (`sumi_term::Terminal`, 10 000 lines of scrollback) and draws it with
+//!    (`sumi_term::Terminal`, with the history that fits 20 MiB, at most 10 000 lines:
+//!    [`consoled::screen::history_lines`]) and draws it with
 //!    `sumi_term::render::Renderer` into its **one buffer**, only between `Shown` and the
 //!    next `Damage` (plan 7c Review Focus 2; [`consoled::screen`]).
 //! 3. Prints `Sumi 0.1.0 on <hostname>, console N` and a blank line, then hands a session
@@ -30,7 +31,7 @@
 //! With the argument `log` it is the **log screen** instead (screen 12; ruling H11, plan 7c
 //! Task 6; [`program`]'s `logmode`): no jobs and no session. It makes the one reader of the
 //! system log from its `log_source` and reads from the oldest record, keeps what it reads (up to
-//! the scrollback's 10 000 lines), draws it as the boot log's table (time dim, tag, message, and
+//! 10 000 records), draws it as the boot log's table (time dim, tag, message, and
 //! at column 74 `ok` green, `warn` yellow, `error` red; a jump in sequence numbers draws
 //! `N lines dropped`), and serves `/svc/log` read-only from what it keeps
 //! ([`sumi_proto::log`]), so no client ever takes a kernel reader. Keys: Shift+PgUp/PgDn

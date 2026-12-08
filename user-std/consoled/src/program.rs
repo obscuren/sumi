@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use consoled::jobs::{Jobs, Out};
-use consoled::screen::{self, Draw, MAX_PIXELS, PADDING, Screen};
+use consoled::screen::{self, Draw, MAX_PIXELS, PADDING, RowCells, Screen};
 use sumi_abi::MSG_MAX_BYTES;
 use sumi_blit::Format;
 use sumi_config::console;
@@ -37,8 +37,6 @@ pub const MS: u64 = 1_000_000;
 pub const SECOND: u64 = 1_000 * MS;
 /// The work thread's stack (ruling H25).
 pub const STACK: usize = 1 << 20;
-/// The terminal's history (decided: 10 000 lines).
-const SCROLLBACK: usize = 10_000;
 /// The cursor's blink, on and off (desktop spec §5.1).
 const BLINK_NS: u64 = 530 * MS;
 /// How long one open of `/svc/display` or `/admin/login` may take.
@@ -198,6 +196,8 @@ pub struct Console {
     renderer: Renderer,
     pub term: Terminal,
     cell: (u32, u32),
+    /// What the terminal's rows may hold, which sets its history (task 5 fix round 1).
+    row_cells: RowCells,
     screen: Screen,
     display: Option<Handle>,
     pixels: Option<Pixels>,
@@ -324,6 +324,12 @@ impl Console {
         }
         let (cols, rows) = screen::grid(a.width, a.height, self.cell);
         if (cols, rows) != (self.term.cols(), self.term.rows()) {
+            // The history shrinks first, to what the rows may hold after the resize: the
+            // memory stays within `HISTORY_BUDGET` throughout.
+            if cols != self.term.cols() {
+                self.row_cells.resized(cols);
+            }
+            self.term.set_history(self.row_cells.history(rows));
             self.term.resize(cols, rows);
             self.resized();
         }
@@ -678,7 +684,9 @@ fn run() -> u8 {
     let glyphs = GlyphCache::new(FONT, FONT_MONO_PX, format);
     let cell = glyphs.cell_size();
     let (cols, rows) = screen::grid(pixels.attached.width, pixels.attached.height, cell);
-    let mut term = Terminal::new(cols, rows, SCROLLBACK);
+    // The history fits `HISTORY_BUDGET` (task 5 fix round 1), not a fixed line count.
+    let row_cells = RowCells::new(cols);
+    let mut term = Terminal::new(cols, rows, row_cells.history(rows));
     term.set_cell_size(cell);
     let mut c = Console {
         n,
@@ -692,6 +700,7 @@ fn run() -> u8 {
         renderer: renderer(format, cell),
         term,
         cell,
+        row_cells,
         screen: Screen::new(rows),
         display: None,
         pixels: None,

@@ -217,6 +217,27 @@ fn scrollback_keeps_what_scrolled_off() {
 }
 
 #[test]
+fn history_shrinks_on_request() {
+    // 100 lines with room for 50: 50 kept; told to keep 10, the oldest 40 go at once, and
+    // the history never grows past 10 again (plan 7c Task 5 fix round 1).
+    let mut t = Terminal::new(80, 24, 50);
+    for i in 1..=100 {
+        t.feed(format!("line{i}\r\n").as_bytes());
+    }
+    assert_eq!(t.history(), 50);
+    t.scroll_display(50);
+    t.set_history(10);
+    assert_eq!(t.history(), 10);
+    assert_eq!(t.display_offset(), 10, "the view stays within what is left");
+    assert_eq!(row(&t, 0), "line68");
+    t.reset_display_offset();
+    for i in 101..=200 {
+        t.feed(format!("line{i}\r\n").as_bytes());
+    }
+    assert_eq!(t.history(), 10);
+}
+
+#[test]
 fn ris_resets() {
     let mut t = fed("\x1b[31mtext\x1b[?1h\x1b[?25l\x1b[?2004h");
     t.feed(b"\x1bc");

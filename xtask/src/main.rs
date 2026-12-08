@@ -909,6 +909,13 @@ const CONSOLES_BOOT: &[qemu::Step] = &[
         tag: "termtest",
         text: "line \"hi\"",
     },
+    // Twice the most history a console keeps, as wide as the screen: console 2 takes it all
+    // (its cursor report follows the flood) and stays within its memory (no crash; the
+    // switches below find it attached and drawing).
+    qemu::Step::Expect {
+        tag: "termtest",
+        text: "flood of 20000 lines shown",
+    },
     // Cooked mode with keys as events: Ctrl+C is an event on the session.
     qemu::Step::Monitor("sendkey ctrl-c"),
     qemu::Step::Expect {

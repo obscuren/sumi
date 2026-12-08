@@ -1872,3 +1872,67 @@ fn console_load_reports_each_problem_once() {
         );
     }
 }
+
+/// Every `consoled` has a frames cap of its own that holds its history budget and the rest of
+/// it (plan 7c Task 5 fix round 1): 8192 frames for a console, 10240 for the log screen (its
+/// kept records too). The consoles' supervisor holds its five, and all six with `dispd` and
+/// `devd` at their caps leave at least 64 MiB of the root's frames to everything else.
+#[test]
+fn consoles_fit_the_memory() {
+    const CONSOLE_FRAMES: u64 = 8192;
+    const LOG_SCREEN_FRAMES: u64 = 10240;
+    const OTHERS_MIN: u64 = 16384;
+    for (name, text) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+        ),
+    ] {
+        let config = load(text).unwrap();
+        let mut sum = 0;
+        let mut consoles = 0;
+        for node in &config.nodes {
+            if node.program.as_deref() != Some("/boot/bin/consoled") {
+                continue;
+            }
+            let want = if node.args == ["log"] {
+                LOG_SCREEN_FRAMES
+            } else {
+                consoles += CONSOLE_FRAMES;
+                CONSOLE_FRAMES
+            };
+            assert_eq!(
+                node.limits.frames,
+                Some(Amount::Exact(want)),
+                "{name}: {}",
+                node.name
+            );
+            sum += want;
+        }
+        assert_eq!(sum, 5 * CONSOLE_FRAMES + LOG_SCREEN_FRAMES, "{name}");
+        let cap = |n: &str| {
+            exact(
+                config
+                    .nodes
+                    .iter()
+                    .find(|x| x.name == n)
+                    .unwrap()
+                    .limits
+                    .frames,
+            )
+        };
+        assert!(
+            cap("consoles") >= consoles,
+            "{name}: the supervisor holds its consoles"
+        );
+        let taken = sum + cap("dispd") + cap("devd");
+        assert!(
+            taken + OTHERS_MIN <= ROOT_FRAMES,
+            "{name}: {taken} frames of {ROOT_FRAMES}"
+        );
+    }
+}

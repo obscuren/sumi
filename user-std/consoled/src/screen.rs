@@ -25,6 +25,58 @@ pub const MAX_ROWS: usize = 256;
 /// The largest screen a console maps, in pixels (`stride` × `height`): 64 Mi pixels.
 pub const MAX_PIXELS: u64 = 1 << 26;
 
+/// The most lines of history a console keeps (spec §10: "e.g. 10 000 lines").
+pub const HISTORY_MAX: usize = 10_000;
+/// The bytes a console's cell grid may take: the screen's rows, the history and the spare rows
+/// the emulator keeps ([`SPARE_ROWS`]). With `consoled`'s other memory it sets the frames cap
+/// of every `consoled` in the configurations (task 5 fix round 1).
+pub const HISTORY_BUDGET: usize = 20 << 20;
+/// The bytes of one cell (`alacritty_terminal`'s `Cell`, at most 24 bytes: its own check).
+pub const CELL_BYTES: usize = 24;
+/// The bytes of a row besides its cells (its `Row` in the grid's list: a `Vec` and a count).
+pub const ROW_BYTES: usize = 32;
+/// The rows the emulator allocates ahead of the lines in use, at most (`MAX_CACHE_SIZE` in
+/// `alacritty_terminal`'s grid storage: it grows by 1 000 rows at a time).
+pub const SPARE_ROWS: usize = 1_000;
+
+/// The lines of history a console keeps whose rows hold `cols` cells, with `rows` rows on
+/// screen: as many as fit [`HISTORY_BUDGET`] with the screen's rows and the spare rows, at
+/// most [`HISTORY_MAX`].
+pub fn history_lines(cols: usize, rows: usize) -> usize {
+    let line = cols * CELL_BYTES + ROW_BYTES;
+    (HISTORY_BUDGET / line)
+        .saturating_sub(rows + SPARE_ROWS)
+        .min(HISTORY_MAX)
+}
+
+/// The most cells a terminal's rows may hold memory for, which sets its history
+/// ([`RowCells::history`]): the columns it was made with, and more after a resize. A row
+/// keeps its memory when its line gets narrower, and a row that grows (or takes the text a
+/// narrower line wrapped onto it) may get up to twice what it needs, as a `Vec` grows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowCells(usize);
+
+impl RowCells {
+    /// A terminal made `cols` wide.
+    pub fn new(cols: usize) -> RowCells {
+        RowCells(cols)
+    }
+
+    /// Its lines become `cols` wide (from another width).
+    pub fn resized(&mut self, cols: usize) {
+        self.0 = self.0.max(cols).max((2 * cols).min(2 * self.0));
+    }
+
+    pub fn cells(&self) -> usize {
+        self.0
+    }
+
+    /// The lines of history it keeps with `rows` rows on screen ([`history_lines`]).
+    pub fn history(&self, rows: usize) -> usize {
+        history_lines(self.0, rows)
+    }
+}
+
 /// What to draw.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Draw {
