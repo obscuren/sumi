@@ -39,6 +39,9 @@ pub enum Ramdisk {
     /// The consoles boot's: its test programs, `user/testconf/consoles.conf` and
     /// `user/testconf/console.conf`.
     Consoles,
+    /// The login boot's (plan 7d, ruling K8): its test programs, `user/testconf/login.conf`,
+    /// `user/testconf/console.conf` and the test users (`user/testconf/accounts`).
+    Login,
 }
 
 /// The configuration files the ramdisk holds: `(ramdisk path, source)`.
@@ -59,12 +62,19 @@ const CONSOLES_CONFIG_FILES: &[(&str, &str)] = &[
     ("etc/console.conf", "user/testconf/console.conf"),
 ];
 
+/// The files of [`CONFIG_FILES`] the login boot's ramdisk replaces.
+const LOGIN_CONFIG_FILES: &[(&str, &str)] = &[
+    ("etc/services.conf", "user/testconf/login.conf"),
+    ("etc/console.conf", "user/testconf/console.conf"),
+];
+
 /// The configuration files of `ramdisk`.
 fn config_files(ramdisk: Ramdisk) -> Vec<(&'static str, &'static str)> {
     let swaps = match ramdisk {
         Ramdisk::Normal => &[][..],
         Ramdisk::Services => SERVICES_CONFIG_FILES,
         Ramdisk::Consoles => CONSOLES_CONFIG_FILES,
+        Ramdisk::Login => LOGIN_CONFIG_FILES,
     };
     CONFIG_FILES
         .iter()
@@ -135,9 +145,14 @@ fn kernel_cargo(
 }
 
 /// Packs the ramdisk (design spec §8.1): a ustar archive of `programs` (`(ramdisk path, ELF)`),
-/// the configuration files ([`config_files`]), and a directory entry for each directory they
-/// lie in.
-fn ramdisk(root: &Path, programs: &[(&str, PathBuf)], which: Ramdisk) -> Result<Vec<u8>, String> {
+/// the configuration files ([`config_files`]), the files xtask made (`made`: the accounts
+/// files), and a directory entry for each directory they lie in.
+fn ramdisk(
+    root: &Path,
+    programs: &[(&str, PathBuf)],
+    which: Ramdisk,
+    made: &[(&str, Vec<u8>)],
+) -> Result<Vec<u8>, String> {
     let mut files: Vec<(&str, PathBuf)> = programs.to_vec();
     files.extend(
         config_files(which)
@@ -146,7 +161,9 @@ fn ramdisk(root: &Path, programs: &[(&str, PathBuf)], which: Ramdisk) -> Result<
     );
     let dirs: BTreeSet<&str> = files
         .iter()
-        .flat_map(|(path, _)| path.match_indices('/').map(|(i, _)| &path[..i]))
+        .map(|(path, _)| *path)
+        .chain(made.iter().map(|(path, _)| *path))
+        .flat_map(|path| path.match_indices('/').map(|(i, _)| &path[..i]))
         .collect();
     let mut w = Writer::new();
     for dir in dirs {
@@ -156,6 +173,10 @@ fn ramdisk(root: &Path, programs: &[(&str, PathBuf)], which: Ramdisk) -> Result<
     for (path, src) in files {
         let data = fs::read(&src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
         w.add_file(path, &data)
+            .map_err(|e| format!("ramdisk: {path}: {e:?}"))?;
+    }
+    for (path, data) in made {
+        w.add_file(path, data)
             .map_err(|e| format!("ramdisk: {path}: {e:?}"))?;
     }
     Ok(w.finish())
@@ -183,9 +204,21 @@ pub struct Image {
     initrd: Vec<u8>,
 }
 
-/// Builds the kernel (`ktest` or not) and the ramdisk `which` ([`Ramdisk`]: its programs and
-/// configuration files), and fetches Limine if it is missing.
+/// Builds the kernel (`ktest` or not) and the ramdisk `which` ([`Ramdisk`]: its programs,
+/// configuration files and accounts), and fetches Limine if it is missing. A test image: its
+/// accounts are root alone or the test users, never the owner's
+/// ([`crate::accounts::source`], ruling K10).
 pub fn compile(root: &Path, ktest: bool, which: Ramdisk) -> Result<Image, String> {
+    compile_with(root, ktest, which, crate::accounts::source(which, false))
+}
+
+/// [`compile`] with the accounts of `accounts`.
+fn compile_with(
+    root: &Path,
+    ktest: bool,
+    which: Ramdisk,
+    accounts: crate::accounts::Source,
+) -> Result<Image, String> {
     let (mut cargo, programs) = kernel_cargo(root, "build", ktest, which)?;
     run(&mut cargo)?;
 
@@ -218,9 +251,10 @@ pub fn compile(root: &Path, ktest: bool, which: Ramdisk) -> Result<Image, String
     remove_file(&kernel)?;
     let built = root.join("target/kernel/x86_64-unknown-none/release/sumi-kernel");
     fs::copy(&built, &kernel).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
+    let made = crate::accounts::ramdisk_files(root, accounts)?;
     Ok(Image {
         kernel,
-        initrd: ramdisk(root, &programs, which)?,
+        initrd: ramdisk(root, &programs, which, &made)?,
     })
 }
 
@@ -294,15 +328,46 @@ pub fn assemble(
 }
 
 /// Builds the kernel (`ktest` or not) and its ramdisk ([`compile`]) and assembles them on the
-/// shared ESP (`target/sumi/esp`, [`Files::shared`]) with `cmdline`.
+/// shared ESP (`target/sumi/esp`, [`Files::shared`]) with `cmdline`. For `cargo xtask build`,
+/// `run` and `screenshot`: the normal image holds the owner's accounts
+/// (`conf/accounts.local`) if that file is there.
 pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<(), String> {
-    let image = compile(root, ktest, which)?;
+    let image = compile_with(root, ktest, which, crate::accounts::source(which, true))?;
     assemble(root, &image, cmdline, None, &Files::shared())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The accounts files go into the ramdisk with their directories; the hash file under
+    /// `private/accountd/`, which `/boot` never serves (invariant A1).
+    #[test]
+    fn the_ramdisk_holds_the_accounts_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let made =
+            crate::accounts::ramdisk_files(&root, crate::accounts::Source::RootOnly).unwrap();
+        let bytes = ramdisk(&root, &[], Ramdisk::Normal, &made).unwrap();
+        let archive = sumi_initrd::Archive::new(&bytes);
+        let paths: Vec<String> = archive
+            .entries()
+            .map(|e| e.unwrap().path().to_string())
+            .collect();
+        for path in [
+            "etc",
+            "private",
+            "private/accountd",
+            "etc/passwd",
+            "etc/group",
+            "private/accountd/hashes",
+        ] {
+            assert!(paths.iter().any(|p| p == path), "{path}: {paths:?}");
+        }
+        assert_eq!(
+            archive.find("private/accountd/hashes"),
+            Some(&b"root:\n"[..])
+        );
+    }
 
     #[test]
     fn limine_conf_sets_a_resolution_only_when_asked() {
@@ -358,9 +423,23 @@ mod tests {
                 ("etc/console.conf", "user/testconf/console.conf"),
             ]
         );
+        // The login boot (plan 7d, ruling K8): its own services, the consoles' settings.
+        assert_eq!(
+            config_files(Ramdisk::Login),
+            vec![
+                ("etc/services.conf", "user/testconf/login.conf"),
+                ("etc/drivers.conf", "user/conf/drivers.conf"),
+                ("etc/console.conf", "user/testconf/console.conf"),
+            ]
+        );
         // Every source is there.
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        for which in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
+        for which in [
+            Ramdisk::Normal,
+            Ramdisk::Services,
+            Ramdisk::Consoles,
+            Ramdisk::Login,
+        ] {
             for (_, src) in config_files(which) {
                 assert!(root.join(src).is_file(), "{src}");
             }

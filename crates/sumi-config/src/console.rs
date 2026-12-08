@@ -12,7 +12,7 @@
 //! of `[a-z0-9-]`; the consoles look it up), `timezone` (`UTC`, `UTC+HH:MM` or `UTC-HH:MM`
 //! from −12:00 to +14:00: there is no time-zone database), `scrollback` (the bytes a console's
 //! history may take: a number with `K` or `M`, or plain bytes, from 1 MiB to 256 MiB; default
-//! 20 MiB, which `consoled` checks fits its memory at start), and in test images only
+//! 8 MiB, which `consoled` checks fits its memory at start), and in test images only
 //! `test_log_frames` (`yes` or `no`) and `test_crash_key` (`f11` or `none`). Spaces around
 //! words and `=` do not matter; blank lines are ignored.
 //!
@@ -38,7 +38,7 @@ pub const HOSTNAME_MAX: usize = 32;
 pub const KEYBOARD_MAX: usize = 16;
 /// The bytes a console's history may take (`scrollback`): by default, and the bounds of the key.
 /// Raising it needs the consoles' `frames` caps raised with it (`services.conf` says how).
-pub const SCROLLBACK_DEFAULT: usize = 20 << 20;
+pub const SCROLLBACK_DEFAULT: usize = 8 << 20;
 pub const SCROLLBACK_MIN: usize = 1 << 20;
 pub const SCROLLBACK_MAX: usize = 256 << 20;
 /// The furthest offsets from UTC there are: −12:00 and +14:00.

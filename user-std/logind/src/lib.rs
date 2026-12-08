@@ -1,0 +1,7 @@
+//! `logind`, the login service (consoles spec §16.4, §17; plan 7d Task 4): the parts with no
+//! system calls, tested on the host. The program (`main.rs`) runs them on Sumi.
+//!
+//! - [`dialogue`]: the login dialogue of one console: its prompts, the screen's mark while it
+//!   holds the input, the delay after a wrong password, and the sessions each user may have.
+
+pub mod dialogue;

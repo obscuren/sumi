@@ -120,20 +120,20 @@ fn scroll_keys() {
     assert_eq!(scroll_key(0x04, Mods::SHIFT), None);
 }
 
-/// The history's lines follow the `scrollback` budget (ruled (b)): at the default, 5274 lines
-/// at 1280×800 and 3436 at 1920×1200; twice the budget, about twice the lines; and never more
+/// The history's lines follow the `scrollback` budget (ruled (b)): at the default (8 MiB), 2024
+/// lines at 1280×800 and 1264 at 1920×1200; twice the budget, about twice the lines; and never more
 /// than `HISTORY_MAX`, nor less than none.
 #[test]
 fn history_lines_follow_the_budget() {
     use sumi_config::console::{SCROLLBACK_DEFAULT, SCROLLBACK_MAX, SCROLLBACK_MIN};
     let ((c1, r1), (c2, r2)) = (grid(1280, 770, (8, 19)), grid(1920, 1170, (8, 19)));
     assert_eq!((c1, r1, c2, r2), (158, 39, 238, 60));
-    assert_eq!(history_lines(c1, r1, SCROLLBACK_DEFAULT), 5274);
-    assert_eq!(history_lines(c2, r2, SCROLLBACK_DEFAULT), 3436);
+    assert_eq!(history_lines(c1, r1, SCROLLBACK_DEFAULT), 2024);
+    assert_eq!(history_lines(c2, r2, SCROLLBACK_DEFAULT), 1264);
     let doubled = history_lines(238, 60, 2 * SCROLLBACK_DEFAULT);
     assert_eq!(
         doubled,
-        (40 << 20) / (238 * CELL_BYTES + ROW_BYTES) - 2 * 60 - SPARE_ROWS
+        (16 << 20) / (238 * CELL_BYTES + ROW_BYTES) - 2 * 60 - SPARE_ROWS
     );
     assert_eq!(history_lines(160, 40, SCROLLBACK_MAX), HISTORY_MAX);
     assert_eq!(history_lines(238, 60, SCROLLBACK_MIN), 0);

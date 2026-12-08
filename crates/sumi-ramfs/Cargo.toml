@@ -1,0 +1,13 @@
+[package]
+name = "sumi-ramfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Files in RAM (consoles spec §14.3, §23; plan 7d Task 3): the tree `ramfsd` serves under /tmp
+# and /home, the Unix owner, group and mode rules, and the per-user limits. `no_std` + `alloc`,
+# no system calls: `ramfsd` serves it on Sumi, and it is host-tested here.
+
+[dependencies]
+sumi-abi = { path = "../sumi-abi" }
+sumi-proto = { path = "../sumi-proto" }

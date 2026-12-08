@@ -16,7 +16,9 @@ use crate::dir::{
     self, Bind, BindScope, Derive, Entry, OnOpen, Open, ReadDir, ReadDirReply, Unbind,
 };
 use crate::echo::Echo;
-use crate::file::{GetVmo, GetVmoReply, Read, ReadReply, Stat, StatReply};
+use crate::file::{
+    GetVmo, GetVmoReply, Read, ReadReply, SetSize, Stat, StatReply, Sync, Write, WriteReply,
+};
 use crate::header::{self, HEADER_LEN, Header};
 use crate::input::{self, Events, InputEvent};
 use crate::keeper::{HowMuch, HowMuchReply, Keep};
@@ -214,9 +216,14 @@ fn status_codes() {
             crate::BAD_PATH,
             crate::IO,
             crate::BAD_MESSAGE,
-            crate::BUSY
+            crate::BUSY,
+            crate::NO_SPACE,
+            crate::EXISTS,
+            crate::NOT_EMPTY
         ],
-        [-100, -101, -102, -103, -104, -105, -106, -107]
+        [
+            -100, -101, -102, -103, -104, -105, -106, -107, -108, -109, -110
+        ]
     );
     assert_eq!(from_error(Error::BadSyscall), -1);
     assert_eq!(from_error(Error::NoMemory), -6);
@@ -226,7 +233,19 @@ fn status_codes() {
         [1, 2, 3, 4]
     );
     assert_eq!((PATH_MAX, NAME_MAX), (1024, 255));
-    assert_eq!(dir::NODE, 1);
+    assert_eq!(
+        [
+            dir::NODE,
+            dir::WRITE,
+            dir::CREATE,
+            dir::EXCLUSIVE,
+            dir::TRUNCATE,
+            dir::DIRECTORY
+        ],
+        [1, 2, 4, 8, 16, 32]
+    );
+    assert_eq!(dir::OPEN_FLAGS, 63);
+    assert_eq!(crate::MODE_BITS, 0o7777);
 }
 
 #[test]
@@ -239,14 +258,26 @@ fn ordinals() {
             dir::BIND,
             dir::UNBIND,
             dir::BIND_SCOPE,
+            dir::MKDIR,
+            dir::UNLINK,
+            dir::RENAME,
+            dir::SET_MODE,
             dir::ON_OPEN
         ],
-        [1, 2, 3, 4, 5, 6, 0x100]
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x100]
     );
     assert_eq!(
-        [crate::file::STAT, crate::file::READ, crate::file::GET_VMO],
-        [0x10, 0x11, 0x12]
+        [
+            crate::file::STAT,
+            crate::file::READ,
+            crate::file::GET_VMO,
+            crate::file::WRITE,
+            crate::file::SET_SIZE,
+            crate::file::SYNC
+        ],
+        [0x10, 0x11, 0x12, 0x13, 0x14, 0x15]
     );
+    assert_eq!(crate::file::WRITE_MAX, 32 << 10);
     assert_eq!(input::EVENTS, 0x200);
     assert_eq!(
         [
@@ -340,7 +371,8 @@ fn every_message_has_its_ordinal() {
     assert_eq!(
         one(&|b| StatReply {
             size: 1,
-            kind: kind::FILE
+            kind: kind::FILE,
+            ..StatReply::default()
         }
         .encode(b)),
         crate::file::STAT
@@ -400,7 +432,8 @@ fn every_message_has_its_ordinal() {
     assert_eq!(
         one(&|b| Grant {
             name: "i8042",
-            action: devices::ACTION_RESTART
+            action: devices::ACTION_RESTART,
+            app: 7,
         }
         .encode(b)),
         devices::GRANT
@@ -489,7 +522,7 @@ fn dir_open() {
     // Unknown flag bits, a path over PATH_MAX and more groups than a stamp holds are bad.
     assert_eq!(
         Open {
-            flags: 2,
+            flags: 64,
             path: "a",
             on_behalf_of: None
         }
@@ -797,7 +830,11 @@ fn file_messages() {
         StatReply,
         StatReply {
             size: u64::MAX,
-            kind: kind::FILE
+            kind: kind::FILE,
+            uid: u32::MAX,
+            gid: 1000,
+            mode: 0o7777,
+            mtime_ns: u64::MAX,
         }
     );
     check_message!(
@@ -820,6 +857,170 @@ fn file_messages() {
         Err(BAD_MESSAGE)
     );
     assert_eq!((GetVmo::HANDLES, GetVmoReply::HANDLES), (1, 1));
+}
+
+/// The write side (plan 7d Task 3): the open flags, the file protocol's `Write`, `SetSize` and
+/// `Sync`, the directory changes, and the `Stat` reply's owner, mode and time.
+#[test]
+fn file_and_dir_writes() {
+    use crate::dir::{Mkdir, Rename, SetMode, Unlink};
+    check_message!(
+        400,
+        Open,
+        Open {
+            flags: dir::OPEN_FLAGS & !dir::NODE,
+            path: "a/b",
+            on_behalf_of: Some(stamp())
+        }
+    );
+    check_message!(
+        401,
+        Write,
+        Write {
+            offset: u64::MAX,
+            bytes: b"hello"
+        }
+    );
+    let full = vec![0xA5u8; crate::file::WRITE_MAX];
+    check_message!(
+        402,
+        Write,
+        Write {
+            offset: 0,
+            bytes: &full
+        }
+    );
+    check_message!(
+        403,
+        Write,
+        Write {
+            offset: 7,
+            bytes: b""
+        }
+    );
+    check_message!(404, WriteReply, WriteReply { written: 32 << 10 });
+    check_message!(405, SetSize, SetSize { size: 1 << 40 });
+    check_message!(406, Sync, Sync);
+    check_message!(
+        407,
+        Mkdir,
+        Mkdir {
+            path: "a/b",
+            mode: 0o1777
+        }
+    );
+    let long = long_path(PATH_MAX);
+    check_message!(
+        408,
+        Mkdir,
+        Mkdir {
+            path: long.as_str(),
+            mode: 0
+        }
+    );
+    check_message!(409, Unlink, Unlink { path: "a/b" });
+    check_message!(
+        410,
+        Rename,
+        Rename {
+            from: "a",
+            to: long.as_str()
+        }
+    );
+    check_message!(
+        411,
+        SetMode,
+        SetMode {
+            path: "x",
+            mode: 0o600
+        }
+    );
+    check_message!(
+        412,
+        StatReply,
+        StatReply {
+            size: 0,
+            kind: kind::DIR,
+            ..StatReply::default()
+        }
+    );
+    assert_eq!(
+        (
+            Mkdir::HANDLES,
+            Unlink::HANDLES,
+            Rename::HANDLES,
+            SetMode::HANDLES
+        ),
+        (0, 0, 0, 0)
+    );
+
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    // More than WRITE_MAX bytes, a mode past 0o7777, a path past PATH_MAX, a stat of no kind
+    // or a mode past 0o7777: refused both ways.
+    let over = vec![0u8; crate::file::WRITE_MAX + 1];
+    assert_eq!(
+        Write {
+            offset: 0,
+            bytes: &over
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        Mkdir {
+            path: "a",
+            mode: 0o10000
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        SetMode {
+            path: "a",
+            mode: 0o10000
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let too_long = long_path(PATH_MAX + 1);
+    assert_eq!(
+        Rename {
+            from: too_long.as_str(),
+            to: "b"
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        StatReply {
+            mode: 0o10000,
+            kind: kind::FILE,
+            ..StatReply::default()
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    // A decoded mode past 0o7777 is refused: the mode is the last two bytes of `Mkdir`.
+    let n = Mkdir {
+        path: "a",
+        mode: 0o7777,
+    }
+    .encode(&mut buf)
+    .expect("encodes");
+    let mut bad = buf[..n].to_vec();
+    bad[n - 1] = 0xFF;
+    assert_eq!(Mkdir::decode(&bad), Err(BAD_MESSAGE));
+    // Every open flag is known; the next bit is not.
+    let n = Open {
+        flags: dir::OPEN_FLAGS,
+        path: "a",
+        on_behalf_of: None,
+    }
+    .encode(&mut buf)
+    .expect("encodes");
+    let mut unknown = buf[..n].to_vec();
+    unknown[HEADER_LEN] |= 64;
+    assert_eq!(Open::decode(&unknown), Err(BAD_MESSAGE));
 }
 
 #[test]
@@ -1039,7 +1240,8 @@ fn devices_control() {
         Grant,
         Grant {
             name: "i8042",
-            action: devices::ACTION_RESTART
+            action: devices::ACTION_RESTART,
+            app: 42,
         }
     );
     // Any action decodes: the device manager decides which it supports.
@@ -1048,7 +1250,8 @@ fn devices_control() {
         Grant,
         Grant {
             name: "virtio-blk",
-            action: u32::MAX
+            action: u32::MAX,
+            app: u64::MAX,
         }
     );
     let mut buf = vec![0u8; 4096];
@@ -2517,4 +2720,279 @@ fn borrow_refuses_what_it_must() {
         bad[HEADER_LEN + 1] = count;
         assert_eq!(Present::decode(&bad), Err(BAD_MESSAGE), "{count} rects");
     }
+}
+
+/// The accounts protocol (plan 7d Task 2): every message round-trips, refuses every
+/// truncation and a trailing byte, and survives 10 000 random inputs; the ordinals are the
+/// plan's.
+#[test]
+fn accounts_messages() {
+    use crate::accounts::*;
+    assert_eq!(
+        [LOOKUP_NAME, LOOKUP_UID, GROUPS_OF, GROUP, ME],
+        [0xB00, 0xB01, 0xB02, 0xB03, 0xB04]
+    );
+    assert_eq!([VERIFY, CHANGE_OWN], [0xB10, 0xB11]);
+    assert_eq!(
+        [ADD_USER, REMOVE_USER, SET_GROUPS, SET_PASSWORD],
+        [0xB20, 0xB21, 0xB22, 0xB23]
+    );
+    let user = User {
+        name: "test",
+        uid: 1000,
+        gid: 1000,
+        full_name: "Test User",
+        home: "/home/test",
+        shell: "/boot/bin/fude",
+    };
+    check_message!(300, LookupName, LookupName { name: "test" });
+    check_message!(301, LookupUid, LookupUid { uid: u32::MAX });
+    check_message!(302, Me, Me);
+    for (seed, ordinal) in [(303, LOOKUP_NAME), (304, LOOKUP_UID), (305, ME)] {
+        check(
+            seed,
+            |b| UserReply { user }.encode(ordinal, b),
+            |b| UserReply::decode(b).map(|r| r.user == user),
+        );
+    }
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    assert_eq!(
+        UserReply { user }.encode(GROUP, &mut buf),
+        Err(BAD_MESSAGE),
+        "not a user's reply"
+    );
+    check_message!(306, GroupsOf, GroupsOf { uid: 1000 });
+    check_message!(
+        307,
+        GroupsReply,
+        GroupsReply {
+            gids: vec![1000, 10]
+        }
+    );
+    check_message!(
+        308,
+        GroupsReply,
+        GroupsReply {
+            gids: vec![7; MAX_GROUPS]
+        }
+    );
+    check_message!(
+        309,
+        GetGroup,
+        GetGroup {
+            key: GroupKey::Gid(10)
+        }
+    );
+    check_message!(
+        310,
+        GetGroup,
+        GetGroup {
+            key: GroupKey::Name("admin")
+        }
+    );
+    check_message!(
+        311,
+        GroupReply,
+        GroupReply {
+            name: "admin",
+            gid: 10,
+            members: vec!["test", "jeff"],
+        }
+    );
+    check_message!(
+        312,
+        Verify,
+        Verify {
+            name: "test",
+            password: b"sumi-test-password",
+        }
+    );
+    // A password of any bytes, at its longest.
+    let any = [0xFFu8; PASSWORD_MAX];
+    check_message!(
+        313,
+        Verify,
+        Verify {
+            name: "test",
+            password: &any,
+        }
+    );
+    check_message!(
+        314,
+        VerifyReply,
+        VerifyReply {
+            user,
+            groups: vec![1000, 10],
+        }
+    );
+    check_message!(
+        315,
+        ChangeOwn,
+        ChangeOwn {
+            old: b"old",
+            new: &any,
+        }
+    );
+    check_message!(316, AddUser, AddUser { user });
+    check_message!(317, RemoveUser, RemoveUser { name: "guest" });
+    check_message!(
+        318,
+        SetGroups,
+        SetGroups {
+            name: "guest",
+            groups: vec!["admin", "guest"],
+        }
+    );
+    check_message!(
+        319,
+        SetPassword,
+        SetPassword {
+            name: "root",
+            new: b"",
+        }
+    );
+    // What the decoders refuse, the encoders refuse.
+    let long = [0u8; PASSWORD_MAX + 1];
+    assert_eq!(
+        Verify {
+            name: "test",
+            password: &long
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let name = "n".repeat(NAME_LEN_MAX + 1);
+    assert_eq!(
+        LookupName { name: &name }.encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        GroupsReply {
+            gids: vec![0; MAX_GROUPS + 1]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        SetGroups {
+            name: "a",
+            groups: vec!["g"; MAX_GROUPS + 1]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        GroupReply {
+            name: "g",
+            gid: 1,
+            members: vec!["m"; MEMBERS_MAX + 1]
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    // A group key of another kind, and a count past the limit, do not decode.
+    let n = GetGroup {
+        key: GroupKey::Gid(1),
+    }
+    .encode(&mut buf)
+    .unwrap();
+    let mut bad = buf[..n].to_vec();
+    bad[HEADER_LEN] = 2;
+    assert_eq!(GetGroup::decode(&bad), Err(BAD_MESSAGE));
+    let n = GroupsReply { gids: vec![] }.encode(&mut buf).unwrap();
+    let mut bad = buf[..n].to_vec();
+    bad[HEADER_LEN] = (MAX_GROUPS + 1) as u8;
+    bad.extend(std::iter::repeat_n(0u8, 4 * (MAX_GROUPS + 1)));
+    assert_eq!(GroupsReply::decode(&bad), Err(BAD_MESSAGE));
+}
+
+/// The sessions protocol (plan 7d Task 4): `SESSION_OF` and its reply round-trip with
+/// [`check`]'s truncations and 10 000 seeded inputs; a reply names a console 1–5 and a session
+/// numbered from 1, and anything else is refused both ways.
+#[test]
+fn sessions_messages() {
+    use crate::sessions::{SESSION_OF, SessionOf, SessionReply};
+    assert_eq!(SESSION_OF, 0xD00);
+    check_message!(900, SessionOf, SessionOf { app: 0 });
+    check_message!(901, SessionOf, SessionOf { app: u64::MAX });
+    for (seed, console, session) in [(902, 1, 1), (903, 5, u32::MAX)] {
+        check_message!(
+            seed,
+            SessionReply,
+            SessionReply {
+                console,
+                ticket: ticket(),
+                uid: 1000,
+                session,
+            }
+        );
+    }
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let good = SessionReply {
+        console: 2,
+        ticket: ticket(),
+        uid: 1000,
+        session: 1,
+    };
+    for console in [0u8, 6, 12, 255] {
+        let bad = SessionReply { console, ..good };
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "console {console}");
+        let n = good.encode(&mut buf).unwrap();
+        buf[HEADER_LEN] = console;
+        assert_eq!(
+            SessionReply::decode(&buf[..n]),
+            Err(BAD_MESSAGE),
+            "console {console}"
+        );
+    }
+    let bad = SessionReply { session: 0, ..good };
+    assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "session 0");
+    // Both go out as `SESSION_OF`, `txid` 0.
+    let n = SessionOf { app: 7 }.encode(&mut buf).unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(SESSION_OF)));
+    assert_eq!(n, HEADER_LEN + 8);
+    let n = good.encode(&mut buf).unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(SESSION_OF)));
+    assert_eq!(n, HEADER_LEN + 1 + 16 + 4 + 4);
+}
+
+/// `term::Reticket` (ruling K20): a console attached again tells `/admin/login` its old and new
+/// screen tickets; consoles other than 1–5 are refused both ways.
+#[test]
+fn reticket_messages() {
+    use crate::term::{self, Reticket};
+    assert_eq!(term::RETICKET, 0x921);
+    let mut new = ticket();
+    new[0] ^= 0xFF;
+    for (seed, console) in [(904, 1), (905, 5)] {
+        check_message!(
+            seed,
+            Reticket,
+            Reticket {
+                console,
+                old: ticket(),
+                new,
+            }
+        );
+    }
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let good = Reticket {
+        console: 3,
+        old: ticket(),
+        new,
+    };
+    for console in [0u8, 6, 12, 255] {
+        let bad = Reticket { console, ..good };
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "console {console}");
+        let n = good.encode(&mut buf).unwrap();
+        buf[HEADER_LEN] = console;
+        assert_eq!(
+            Reticket::decode(&buf[..n]),
+            Err(BAD_MESSAGE),
+            "console {console}"
+        );
+    }
+    let n = good.encode(&mut buf).unwrap();
+    assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(term::RETICKET)));
+    assert_eq!(n, HEADER_LEN + 1 + 32);
 }

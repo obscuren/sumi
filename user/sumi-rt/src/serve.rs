@@ -7,12 +7,15 @@
 //! - **Opens** (on `outgoing`, or on an accepted connection) are admitted by `sumi-ns`'s
 //!   [`Admission`] (host-tested there): the path is checked ([`sumi_proto::path`], no leading
 //!   `/`), a malformed open is answered `BAD_MESSAGE`, and the handler decides.
-//!   `on_behalf_of` reaches the handler only for opens that arrived on `outgoing`, whose other
-//!   end only the namespace service holds; anywhere else any client could have written it.
+//!   `on_behalf_of` reaches the handler only for opens that arrived on `outgoing`, or on a node
+//!   connection accepted from a `NODE` open on `outgoing` (the server keeps their keys,
+//!   [`is_trusted_node`]; plan 7d Task 1): the other end of each only the namespace service
+//!   holds ([`trusted`]). Anywhere else any client could have written it.
 //! - **Caps** (spec §10.2, hardening §4.6): at most [`CONNECTIONS_PER_APP`] connections per
-//!   client app (the app of the trusted `on_behalf_of` on `outgoing`, of the stamp elsewhere;
-//!   connections the program hands the server with [`Server::adopt`] count too); beyond that
-//!   `NoMemory`.
+//!   client app (the app of the trusted `on_behalf_of`, of the stamp elsewhere; connections the
+//!   program hands the server with [`Server::adopt`] count too); beyond that `NoMemory`. So the
+//!   opens `nsd` forwards on a node connection (`/admin/devices`' control connections) count
+//!   for each opener's app.
 //! - **Shedding** (spec §7.4): a connection whose reply write fails (`ShouldWait`: the
 //!   client's queue is full; `NoMemory`: its job cannot pay; or its peer is gone) is closed
 //!   and the handler told.
@@ -37,7 +40,7 @@ use sumi_proto::dir::{self, OnOpen};
 use sumi_proto::header::Header;
 use sumi_proto::{OK, Status};
 
-pub use sumi_ns::admission::{Admission, serve_failure};
+pub use sumi_ns::admission::{Admission, is_trusted_node, serve_failure, trusted};
 pub use sumi_ns::server::{Next, Op};
 pub use sumi_ns::{CONNECTIONS_PER_APP, PerApp};
 
@@ -73,9 +76,11 @@ pub struct OpenRequest<'a> {
     pub conn: u64,
     /// The path, checked: relative, no `.`/`..`/empty components.
     pub path: &'a str,
-    /// `dir::NODE` or 0.
+    /// `dir::NODE` (only on `outgoing`), or any of the other `dir::OPEN_FLAGS` (`WRITE`,
+    /// `CREATE`, …: what a server that does not write may refuse or ignore).
     pub flags: u32,
-    /// The client the namespace service forwarded it for; only for opens on `outgoing`.
+    /// The client the namespace service forwarded it for; only for opens on `outgoing` or on a
+    /// node connection accepted from `outgoing` ([`trusted`]).
     pub on_behalf_of: Option<&'a Stamp>,
 }
 
@@ -131,6 +136,9 @@ pub struct Server {
     /// `None` once the namespace service has closed it (the mount was replaced or unbound).
     outgoing: Option<Handle>,
     conns: BTreeMap<u64, Conn>,
+    /// The keys of the node connections accepted from `NODE` opens on `outgoing`
+    /// ([`is_trusted_node`]), whose opens' `on_behalf_of` is trusted ([`trusted`]).
+    node_conns: BTreeSet<u64>,
     admission: Admission,
     next: u64,
     buf: Vec<u8>,
@@ -156,6 +164,7 @@ impl Server {
             port,
             outgoing: Some(outgoing),
             conns: BTreeMap::new(),
+            node_conns: BTreeSet::new(),
             admission: Admission::new(),
             next: KEY_BASE + 1,
             buf: vec![0u8; MSG_MAX_BYTES],
@@ -330,6 +339,7 @@ impl Server {
             }
             Some(conn) => {
                 if let Some(c) = self.conns.remove(&conn) {
+                    self.node_conns.remove(&conn);
                     let _ = handle_close(c.end);
                     self.admission.closed(c.app);
                     handler.closed(conn);
@@ -379,17 +389,24 @@ impl Server {
         self.released |= !extra.is_empty();
         close_all(extra);
         let conn = self.next;
-        let admitted =
-            self.admission
-                .open(msg, handles.len(), from.is_none(), &info.stamp, |open| {
-                    handler.open(&OpenRequest {
-                        from,
-                        conn,
-                        path: open.path,
-                        flags: open.flags,
-                        on_behalf_of: open.on_behalf_of.as_ref(),
-                    })
-                });
+        // `NODE` only on `outgoing` itself (ruling K1); `on_behalf_of` also on node connections.
+        let trust = trusted(from, &self.node_conns);
+        let admitted = self.admission.open(
+            msg,
+            handles.len(),
+            from.is_none(),
+            trust,
+            &info.stamp,
+            |open| {
+                handler.open(&OpenRequest {
+                    from,
+                    conn,
+                    path: open.path,
+                    flags: open.flags,
+                    on_behalf_of: open.on_behalf_of.as_ref(),
+                })
+            },
+        );
         let (open, kind) = match admitted {
             Ok(admitted) => admitted,
             Err(status) => {
@@ -407,6 +424,9 @@ impl Server {
             return;
         }
         self.conns.insert(conn, Conn { end, app: open.app });
+        if is_trusted_node(from, open.flags) {
+            self.node_conns.insert(conn);
+        }
         self.watch(conn, handler);
     }
 

@@ -1,0 +1,15 @@
+[package]
+name = "fakelogin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# A fake login prompt (plan 7d Task 4, Review Focus 3): run from a session by `sessiontest`, it
+# prints `sumi login: ` and reads a line. The login boot checks that the screen gets no mark.
+
+[[bin]]
+name = "fakelogin"
+path = "src/main.rs"
+test = false
+bench = false

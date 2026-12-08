@@ -1,5 +1,6 @@
 //! Sumi's additions to `std::process`: passing a child extra handles by name, starting it in
-//! another job, and reaching its `ctl` channel (consoles spec §11.2, §12.4).
+//! another job or as another user, and reaching its `ctl` channel and its process handle
+//! (consoles spec §11.2, §12.4, §16.4).
 
 use crate::os::sumi::handle::{OwnedHandle, RawHandle};
 use crate::process;
@@ -17,6 +18,19 @@ pub impl(self) trait CommandExt {
     /// Starts the child in `job` (a job handle with `SPAWN`) instead of the process's own
     /// `job`.
     fn job(&mut self, job: OwnedHandle) -> &mut process::Command;
+
+    /// Starts the child as user `uid`, primary group `gid` and the supplementary `groups` (at
+    /// most `MAX_GROUPS`, 16, or the spawn fails with `InvalidInput`), through the identity
+    /// authority `authority` (a handle with `SPAWN_AS`, which the caller keeps: only `logind`
+    /// and `privd` hold one, invariant A3). Without it the child runs as this process does. A
+    /// handle without `SPAWN_AS` fails the spawn with `PermissionDenied`.
+    fn identity(
+        &mut self,
+        authority: RawHandle,
+        uid: u32,
+        gid: u32,
+        groups: &[u32],
+    ) -> &mut process::Command;
 }
 
 impl CommandExt for process::Command {
@@ -29,6 +43,18 @@ impl CommandExt for process::Command {
         self.as_inner_mut().set_job(job.into_inner());
         self
     }
+
+    fn identity(
+        &mut self,
+        authority: RawHandle,
+        uid: u32,
+        gid: u32,
+        groups: &[u32],
+    ) -> &mut process::Command {
+        self.as_inner_mut()
+            .set_identity(authority, uid, gid, groups);
+        self
+    }
 }
 
 /// Sumi's additions to [`process::Child`].
@@ -37,10 +63,19 @@ pub impl(self) trait ChildExt {
     /// it, and `Interrupt` goes out on it. Borrowed: the `Child` keeps it and closes it when
     /// dropped.
     fn ctl(&self) -> RawHandle;
+
+    /// The child's process handle (with `WAIT` and `MANAGE`), to wait for its end with other
+    /// things (`SIG_EXITED` on a port). Borrowed: the `Child` keeps it and closes it when
+    /// dropped.
+    fn process(&self) -> RawHandle;
 }
 
 impl ChildExt for process::Child {
     fn ctl(&self) -> RawHandle {
         self.as_inner().ctl()
+    }
+
+    fn process(&self) -> RawHandle {
+        self.as_inner().handle()
     }
 }

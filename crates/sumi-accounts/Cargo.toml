@@ -1,0 +1,22 @@
+[package]
+name = "sumi-accounts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Accounts (consoles spec §16.2, §16.3; plan 7d Task 2): the passwd, group and hash files, the
+# Argon2id hashes, the accounts `accountd` keeps and the rate limit of its verifications.
+# `no_std` + `alloc`, no system calls and no random source of its own (the caller brings the
+# salt): `accountd` checks passwords with it on Sumi, and xtask hashes the first accounts with
+# it on the Mac.
+
+[dependencies]
+sumi-abi = { path = "../sumi-abi" }
+# The statuses `accountd` answers a refused change with (`Refused::status`).
+sumi-proto = { path = "../sumi-proto" }
+# RustCrypto's Argon2 (the plan's decision): PHC strings keep the costs with each hash. No
+# `rand` feature: salts come from the caller (`random_get` on Sumi, the Mac's `OsRng` in
+# xtask), so the target never links `getrandom` (ruling K11).
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
+# Buffers that held a password are cleared.
+zeroize = { version = "1", default-features = false, features = ["alloc"] }

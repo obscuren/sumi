@@ -424,7 +424,8 @@ fn run(admin: Handle, me: u64) -> i64 {
         83,
         stat == Ok(StatReply {
             size: 5,
-            kind: kind::FILE
+            kind: kind::FILE,
+            ..StatReply::default()
         }),
         "Stat reply {stat:?}"
     );

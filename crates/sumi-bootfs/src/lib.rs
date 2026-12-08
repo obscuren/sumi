@@ -4,10 +4,17 @@
 //! by `sumi-proto`'s rules (relative, no empty, `.` or `..` components), and an entry whose
 //! path is not canonical, or that clashes with an earlier one (a second file at one path, a
 //! file where a directory is), is **skipped and reported**, never served (carried item 5: the
-//! ustar reader accepts such paths as the archive gives them). [`Tree::request`] answers what
+//! ustar reader accepts such paths as the archive gives them). [`Tree::open`] admits an open:
+//! the tree is read-only, so one asking to write, make or cut a file is `AccessDenied` (plan 7d
+//! Task 3). [`Tree::request`] answers what
 //! arrives on a connection to a node: `ReadDir` on a directory, `Stat`, `Read` and `GetVmo` on
 //! a file (`GetVmo` needs system calls, so it is handed back to the caller), `UNSUPPORTED` for
 //! anything else, and `BAD_MESSAGE` for what does not decode.
+//!
+//! **Private files** (plan 7d Task 2, invariant A1): the ramdisk's top-level `private/`
+//! directory holds files for one service each (`private/<node>/<file>`, `accountd`'s hash
+//! file). The tree never holds anything below it, so `/boot` never serves them; `init` hands a
+//! node granted `private` its own ([`private_files`]).
 //!
 //! The archive is trusted to be the ramdisk (the kernel loaded it), but the code does not lean
 //! on that: nothing here panics, indexes out of bounds or loops without bound on any archive
@@ -23,11 +30,50 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use sumi_abi::Error;
 use sumi_initrd::{Archive, EntryKind};
 use sumi_proto::dir::{self, Entry, ReadDir, ReadDirReply};
 use sumi_proto::file::{self, GetVmo, Read, ReadReply, Stat, StatReply};
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
-use sumi_proto::{BAD_MESSAGE, NOT_DIR, NOT_FOUND, Status, UNSUPPORTED, kind, path};
+use sumi_proto::{BAD_MESSAGE, NOT_DIR, NOT_FOUND, Status, UNSUPPORTED, from_error, kind, path};
+
+/// The ramdisk's top-level directory of private files, never in the tree.
+pub const PRIVATE: &str = "private";
+
+/// Whether `path` (as the archive gives it) is `private/` or below it.
+fn is_private(path: &str) -> bool {
+    path.strip_prefix(PRIVATE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The private files of the service `node` (a config node's name): each file directly in the
+/// ramdisk's `private/<node>/`, with its name, in archive order. Anything deeper, a name that
+/// breaks the path rules, or a `node` that is not one name, gives nothing.
+pub fn private_files<'a>(archive: &Archive<'a>, node: &str) -> Vec<(String, &'a [u8])> {
+    let mut out = Vec::new();
+    if path::check_name(node).is_err() {
+        return out;
+    }
+    // A walk error ends the walk, as in `Tree::from_archive`.
+    for entry in archive.entries().map_while(Result::ok) {
+        if entry.kind != EntryKind::File {
+            continue;
+        }
+        let Some(rest) = entry
+            .path()
+            .strip_prefix(PRIVATE)
+            .and_then(|r| r.strip_prefix('/'))
+            .and_then(|r| r.strip_prefix(node))
+            .and_then(|r| r.strip_prefix('/'))
+        else {
+            continue;
+        };
+        if path::check_name(rest).is_ok() {
+            out.push((rest.to_string(), entry.data));
+        }
+    }
+    out
+}
 
 /// A node of the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,6 +162,10 @@ impl<'a> Tree<'a> {
                     break;
                 }
             };
+            // Never served: `init` hands each node its own (`private_files`).
+            if is_private(entry.path()) {
+                continue;
+            }
             let kind = entry.kind;
             if let Err(why) = tree.insert(entry.path(), kind, entry.data) {
                 skipped.push(Skipped {
@@ -207,6 +257,22 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// The node an open of `path` below `from` with `flags` reaches: as [`Tree::lookup`], but
+    /// an open asking to write, make or cut (`WRITE`, `CREATE`, `EXCLUSIVE`, `TRUNCATE`) is
+    /// `AccessDenied` before the lookup (the tree is read-only), and one with `DIRECTORY`
+    /// that reaches a file is `NOT_DIR`.
+    pub fn open(&self, from: NodeId, path: &str, flags: u32) -> Result<NodeId, Status> {
+        const WRITING: u32 = dir::WRITE | dir::CREATE | dir::EXCLUSIVE | dir::TRUNCATE;
+        if flags & WRITING != 0 {
+            return Err(from_error(Error::AccessDenied));
+        }
+        let node = self.lookup(from, path)?;
+        if flags & dir::DIRECTORY != 0 && !self.is_dir(node) {
+            return Err(NOT_DIR);
+        }
+        Ok(node)
+    }
+
     /// The node's kind on the wire (`DIR` or `FILE`).
     pub fn kind(&self, id: NodeId) -> u32 {
         if self.is_dir(id) {
@@ -238,10 +304,12 @@ impl<'a> Tree<'a> {
                 Err(status) => status_reply(&header, status),
             },
             (file::STAT, Some(data)) => match Stat::decode(msg) {
-                Ok(_) => reply_with(&header, HEADER_LEN + 12, |b| {
+                // No owners, modes or times here: zeros.
+                Ok(_) => reply_with(&header, StatReply::LEN, |b| {
                     StatReply {
                         size: data.len() as u64,
                         kind: kind::FILE,
+                        ..StatReply::default()
                     }
                     .encode(b)
                 }),

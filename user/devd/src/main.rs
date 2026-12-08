@@ -48,9 +48,10 @@
 //!      included) is `NOT_FOUND`.
 //!    - **Control** (`/admin/devices`, which no view of the normal configuration keeps):
 //!      `List`; `Restart { name }` kills the driver's job (its policy brings it back); and
-//!      `Grant { name, action }` (only `ACTION_RESTART`, else `UNSUPPORTED`; an unknown driver
-//!      `NOT_FOUND`) makes a channel, serves its server end as a grant (`Server::adopt`,
-//!      counted for the requester's app like an open, so `NoMemory` at that app's cap, with
+//!      `Grant { name, action, app }` (only `ACTION_RESTART`, else `UNSUPPORTED`; an unknown
+//!      driver `NOT_FOUND`) makes a channel, serves its server end as a grant
+//!      (`Server::adopt`, counted like an open for `app`, the app that will hold it, which the
+//!      control connection's holder names: ruling K4; so `NoMemory` at that app's cap, with
 //!      both ends closed) and replies `OK` with the client end.
 //!    - **A grant**: one `Restart` of its driver. Any other request, a `Restart` naming another
 //!      driver, and any `Restart` once one has succeeded are `ACCESS_DENIED`; a malformed
@@ -58,11 +59,12 @@
 //!      `UNAVAILABLE`, and neither spends the grant. A grant is a capability of its own:
 //!      closing the control connection it came from does not end it.
 //!
-//!    Control connections are opened by `nsd` on the node connection, so they count for
-//!    `nsd`'s app. Restarting drivers needs `/admin/devices` or a grant: nothing in the normal
-//!    configuration has either, so there drivers are restarted only by their policy (or a
-//!    reboot) until the privilege service, its policy file and its prompt arrive with accounts
-//!    (hardening spec §5.4).
+//!    Control connections are opened by `nsd` on the node connection, with the opener's
+//!    `on_behalf_of`, which the serving helper trusts there (only `nsd` holds that connection's
+//!    client end; plan 7d Task 1): each counts for its opener's app. Restarting drivers needs
+//!    `/admin/devices` or a grant: nothing in the normal configuration has either, so there
+//!    drivers are restarted only by their policy (or a reboot) until the privilege service,
+//!    its policy file and its prompt arrive with accounts (hardening spec §5.4).
 //!
 //! Exit codes (it returns only if it cannot go on): 1 a bootstrap handle is missing; 2 no
 //! port, timer or server; 3 the port failed.
@@ -495,7 +497,7 @@ struct PendingGrant {
     conn: u64,
     header: Header,
     driver: usize,
-    /// The requester's app, which the grant counts for.
+    /// The app the grant counts for: the one the `Grant` names (ruling K4).
     app: u64,
     server: Handle,
     client: Handle,
@@ -565,9 +567,9 @@ impl Control<'_> {
     }
 
     /// `Grant` on the control connection `conn`: checks it and makes the grant's channel, which
-    /// the main loop serves and answers with ([`PendingGrant`]); `Err` with the status to
-    /// answer at once.
-    fn grant(&mut self, conn: u64, header: &Header, msg: &[u8], app: u64) -> Result<(), Status> {
+    /// the main loop serves for the app the `Grant` names and answers with ([`PendingGrant`]);
+    /// `Err` with the status to answer at once.
+    fn grant(&mut self, conn: u64, header: &Header, msg: &[u8]) -> Result<(), Status> {
         let grant = Grant::decode(msg)?;
         if grant.action != ACTION_RESTART {
             return Err(UNSUPPORTED);
@@ -578,7 +580,7 @@ impl Control<'_> {
             conn,
             header: *header,
             driver,
-            app,
+            app: grant.app,
             server,
             client,
         });
@@ -620,7 +622,7 @@ impl Control<'_> {
     }
 
     /// A request on a control connection.
-    fn admin(&mut self, conn: u64, header: &Header, msg: &[u8], info: &MsgInfo) -> Option<Reply> {
+    fn admin(&mut self, conn: u64, header: &Header, msg: &[u8]) -> Option<Reply> {
         let status = match header.ordinal {
             LIST => match devices::List::decode(msg) {
                 Ok(_) => return Some(self.list(header)),
@@ -634,7 +636,7 @@ impl Control<'_> {
                 Err(status) => status,
             },
             // Answered by the main loop once the grant is served.
-            GRANT => match self.grant(conn, header, msg, info.stamp.app) {
+            GRANT => match self.grant(conn, header, msg) {
                 Ok(()) => return None,
                 Err(status) => status,
             },
@@ -663,13 +665,7 @@ impl Handler for Control<'_> {
         Ok(kind::SERVICE)
     }
 
-    fn request(
-        &mut self,
-        conn: u64,
-        msg: &[u8],
-        info: &MsgInfo,
-        handles: &[Handle],
-    ) -> Option<Reply> {
+    fn request(&mut self, conn: u64, msg: &[u8], _: &MsgInfo, handles: &[Handle]) -> Option<Reply> {
         close(handles);
         let header = Header::decode(msg).ok()?;
         let denied = from_error(Error::AccessDenied);
@@ -682,7 +678,7 @@ impl Handler for Control<'_> {
                 RESTART | GRANT => denied,
                 _ => UNSUPPORTED,
             },
-            Some(Access::Admin) => return self.admin(conn, &header, msg, info),
+            Some(Access::Admin) => return self.admin(conn, &header, msg),
             Some(Access::Granted { driver, spent }) => {
                 self.granted(conn, &header, msg, driver, spent)
             }
@@ -837,6 +833,7 @@ fn main() -> i64 {
         log_source: None,
         framebuffer: None,
         elf: None,
+        private: None,
     };
     let Ok(mut children) = Children::new(nodes, false, CHILDREN_KEY) else {
         let _ = debug_write(log, "no timer");

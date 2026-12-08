@@ -66,10 +66,11 @@ impl Handler for Boot {
         if Stat::decode(msg).is_err() {
             return Some(Reply::status(&header, UNSUPPORTED));
         }
-        let mut bytes = vec![0u8; 32];
+        let mut bytes = vec![0u8; StatReply::LEN];
         let reply = StatReply {
             size: HELLO_SIZE,
             kind: kind::FILE,
+            ..StatReply::default()
         };
         let n = reply.encode(&mut bytes).ok()?;
         bytes.truncate(n);

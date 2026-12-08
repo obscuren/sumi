@@ -1,7 +1,7 @@
 //! The shipped configurations hold their consoles (the final fix wave, ruled (b)): every
-//! `consoled` in `services.conf` (the normal boot, 1280×800) and the consoles boot's
-//! `consoles.conf` (1920×1200) has a `frames` cap that holds what it makes at start at that
-//! screen (measured: the glyph cache, the terminal with its parser, the message buffer), the
+//! `consoled` in `services.conf` (the normal boot, 1280×800), the consoles boot's
+//! `consoles.conf` and the login boot's `login.conf` (both 1920×1200) has a `frames` cap that
+//! holds what it makes at start at that screen (measured: the glyph cache, the terminal with its parser, the message buffer), the
 //! `scrollback` budget of the `console.conf` the same image carries, what grows once it runs,
 //! the log screen's records, and the program itself; and the consoles' supervisor holds its
 //! five. So the start-time check (`fitting_budget`) never has to cut the shipped budget.
@@ -52,6 +52,12 @@ fn shipped_configs_hold_their_consoles() {
         (
             "consoles.conf",
             include_str!("../../../user/testconf/consoles.conf"),
+            include_str!("../../../user/testconf/console.conf"),
+            (1920, 1200),
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
             include_str!("../../../user/testconf/console.conf"),
             (1920, 1200),
         ),

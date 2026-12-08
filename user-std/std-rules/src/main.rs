@@ -38,7 +38,7 @@
 //! - `fs_reads_boot`: `std::fs::read` of `/boot/etc/services.conf` is the bytes `sumi_rt::file`
 //!   reads; `read_dir("/boot")` holds `bin` and `etc`; `/boot/bin` is a directory.
 //! - `fs_errors`: opening `/boot/nope` is `NotFound`; `File::create("/boot/x")` is
-//!   `Unsupported` (files are read-only until plan 7d).
+//!   `PermissionDenied` (`/boot` refuses opens that would write, plan 7d Task 3).
 //! - `cwd_relative`: after `set_current_dir("/boot/etc")`, `read("services.conf")` and
 //!   `read("../etc/./services.conf")` read the file (`..` is resolved here, never sent) and
 //!   `current_dir()` is `/boot/etc`; `set_current_dir` to a file is `NotADirectory`.
@@ -632,7 +632,7 @@ fn fs_errors() -> Result<(), String> {
     )?;
     fails_with(
         File::create("/boot/x"),
-        ErrorKind::Unsupported,
+        ErrorKind::PermissionDenied,
         "File::create(/boot/x)",
     )?;
     fails_with(

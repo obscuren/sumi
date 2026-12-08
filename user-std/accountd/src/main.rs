@@ -1,0 +1,754 @@
+//! `accountd`, the accounts service (consoles spec §16.2; plan 7d Task 2). `init` starts it with
+//! the grant `private`, which hands it its hash file as the memory object `private:hashes`
+//! (never served under `/boot`: invariant A1).
+//!
+//! 1. Reads `/boot/etc/passwd`, `/boot/etc/group` and the hash file, and loads them
+//!    ([`Accounts::load`]); a file it cannot load is logged with its line (never the line's
+//!    text) and `accountd` exits. It keeps them in memory: changes last until reboot
+//!    (spec §16.3).
+//! 2. Serves on `outgoing` (`serve::Server`), as `init` published it: an open of `""` is a
+//!    query connection (`/svc/accounts`); the nodes `verify` and `admin` (`NODE` opens, only
+//!    from its supervisor) and an open of `""` on such a node's connection are a verify
+//!    connection (`/admin/accounts/verify`) and an admin connection
+//!    (`/admin/accounts/admin`). What a connection may do is decided by how it was opened,
+//!    never by a uid (N10).
+//!
+//! The requests:
+//! - query: `LOOKUP_NAME`, `LOOKUP_UID`, `GROUPS_OF`, `GROUP`, `ME` (the stamp's uid) answer at
+//!   once; `CHANGE_OWN` checks the old password of the stamp's uid's user and sets the new one.
+//! - verify: `VERIFY` checks a name's password and answers the user and its groups, or
+//!   `AccessDenied`.
+//! - admin: `ADD_USER`, `REMOVE_USER`, `SET_GROUPS`, `SET_PASSWORD`; an admin connection is
+//!   answered `OK` at most once (`privd` hands out one-use connections, plan 7d Task 5), then
+//!   `AccessDenied`.
+//!
+//! Password checks (`VERIFY`, `CHANGE_OWN`) go through the rate limit per user name
+//! ([`Gate`], invariant A2): a name with no account shares one key ([`UNKNOWN`]) and verifies a
+//! dummy hash, so it takes the time a wrong password takes. Argon2 runs on a worker thread,
+//! one check at a time for the whole service, so lookups are answered meanwhile, all in one
+//! working memory ([`Memory`], `PARAMS`' 19 MiB) made at start: a check or a new hash never
+//! allocates it, so a system short of memory cannot abort `accountd` through a login or a
+//! `CHANGE_OWN` (review I1); if it cannot be made, `accountd` exits at start. The worker
+//! wakes the loop with a user packet ([`KEY_DONE`]), and a timer ([`KEY_TIMER`]) wakes it when
+//! a delay ends. Each check logs `verify took N ms` (the time of Argon2 alone; ruling K12
+//! bounds it). No reply carries a hash, and no line logs a password or a hash. Passwords are
+//! cleared from memory once checked (`Zeroizing`).
+//!
+//! Exit codes: 1 a bootstrap handle is missing; 2 the files would not load; 3 no port, timer,
+//! server, worker or Argon2 memory; 4 the port failed.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::process::ExitCode;
+use std::sync::mpsc::{self, Receiver, Sender};
+
+use sumi_accounts::limit::{Gate, Submitted};
+use sumi_accounts::{Accounts, Memory, PARAMS, Refused, SALT_LEN, Zeroizing, check_password};
+use sumi_proto::accounts::{
+    self, ADD_USER, AddUser, CHANGE_OWN, ChangeOwn, GROUP, GROUPS_OF, GetGroup, GroupKey,
+    GroupReply, GroupsOf, GroupsReply, LOOKUP_NAME, LOOKUP_UID, LookupName, LookupUid, ME,
+    REMOVE_USER, RemoveUser, SET_GROUPS, SET_PASSWORD, SetGroups, SetPassword, VERIFY, Verify,
+    VerifyReply,
+};
+use sumi_proto::dir;
+use sumi_proto::header::{Header, set_txid};
+use sumi_proto::{BUSY, NOT_FOUND, OK, Status, UNSUPPORTED, from_error, kind};
+use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
+use sumi_rt::{
+    Error, Handle, MsgInfo, PACKET_USER, Packet, SIG_SIGNALED, WAIT_FOREVER, bootstrap, clock_get,
+    debug_format, debug_write, handle_close, port_create, port_queue, port_wait, random_get,
+    timer_create, timer_set, vmo_read, wait_async,
+};
+
+const MS: u64 = 1_000_000;
+/// The timer's port key (below the server's keys).
+const KEY_TIMER: u64 = 1;
+/// The worker's port key: a check finished.
+const KEY_DONE: u64 = 2;
+/// The worker's stack: Argon2's memory is on the heap, its own frames are small.
+const WORKER_STACK: usize = 256 << 10;
+/// The limiter key of every name with no account (no user name has a `?`).
+const UNKNOWN: &str = "?";
+/// The nodes `init` publishes (`verify:/admin/accounts/verify`, `admin:/admin/accounts/admin`).
+const VERIFY_NODE: &str = "verify";
+const ADMIN_NODE: &str = "admin";
+/// The most bytes of the hash file read (4096 users, each well under 512 bytes).
+const HASHES_MAX: u64 = 2 << 20;
+/// How much of the hash file is read at once.
+const CHUNK: usize = 4096;
+/// The most packets taken without waiting after each one before the queued work is done.
+const DRAIN: usize = 64;
+
+fn close(handles: &[Handle]) {
+    for &h in handles {
+        let _ = handle_close(h);
+    }
+}
+
+fn denied() -> Status {
+    from_error(Error::AccessDenied)
+}
+
+/// The status of a refused change (`EXISTS`, `NO_SPACE`, …: `Refused::status`, host-tested).
+fn refused(r: Refused) -> Status {
+    r.status()
+}
+
+/// What a connection may do (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    Query,
+    /// The node `verify`: only opens of `""` on it.
+    VerifyNode,
+    /// The node `admin`: only opens of `""` on it.
+    AdminNode,
+    Verify,
+    /// `spent`: it was answered `OK` once.
+    Admin {
+        spent: bool,
+    },
+}
+
+/// What a password check is for.
+enum Work {
+    /// `VERIFY` of `name`.
+    Verify { name: String },
+    /// `CHANGE_OWN` of `name` (the stamp's uid's user).
+    ChangeOwn { name: String },
+    /// `SET_PASSWORD` of `name`: no check, only a new hash.
+    SetPassword { name: String },
+}
+
+/// A request that needs the worker, until it runs.
+struct Pending {
+    conn: u64,
+    header: Header,
+    work: Work,
+    /// The password to check (empty for `SET_PASSWORD`).
+    password: Zeroizing<Vec<u8>>,
+    /// The new password (`CHANGE_OWN`, `SET_PASSWORD`).
+    new: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// The request the worker runs now.
+struct Running {
+    conn: u64,
+    header: Header,
+    work: Work,
+    /// Its limiter key (`None`: not rate-limited).
+    key: Option<String>,
+    /// Whether it checks a password (and so logs the time).
+    checks: bool,
+}
+
+/// What the worker is given: a check and, if it passes, a new hash to make.
+struct Job {
+    check: Option<(Option<String>, Zeroizing<Vec<u8>>)>,
+    new: Option<(Zeroizing<Vec<u8>>, [u8; SALT_LEN])>,
+}
+
+/// What the worker answers.
+struct Done {
+    ok: bool,
+    /// The new PHC string, if one was asked for and the check passed (`None` if hashing
+    /// failed).
+    phc: Option<String>,
+    /// The check's time (Argon2 alone).
+    took_ms: u64,
+}
+
+struct Accountd {
+    log: Handle,
+    port: Handle,
+    timer: Handle,
+    /// The deadline the timer is armed for, if any.
+    armed: Option<u64>,
+    /// Whether a wait on the timer is queued.
+    watched: bool,
+    accounts: Accounts,
+    access: BTreeMap<u64, Access>,
+    gate: Gate<Pending>,
+    /// Checks whose turn has come, waiting for the worker (each counted as running by the
+    /// limiter), with their limiter key.
+    ready: VecDeque<(Option<String>, Pending)>,
+    running: Option<Running>,
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+    /// Replies made outside [`Handler::request`], for the loop to send.
+    outbox: Vec<(u64, Reply)>,
+}
+
+/// The encoded reply as the answer to the request with `header` (its `txid` set), or the
+/// status encoding failed with.
+fn reply_with(header: &Header, encoded: Result<Vec<u8>, Status>) -> Reply {
+    match encoded {
+        Ok(mut bytes) => {
+            let _ = set_txid(&mut bytes, header.txid);
+            Reply {
+                bytes,
+                handles: Vec::new(),
+            }
+        }
+        Err(status) => Reply::status(header, status),
+    }
+}
+
+/// Encodes with `encode` into a buffer of `max` bytes.
+fn encoded(
+    max: usize,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+) -> Result<Vec<u8>, Status> {
+    let mut buf = vec![0u8; max];
+    let n = encode(&mut buf)?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+fn wire_user(u: &sumi_accounts::User) -> accounts::User<'_> {
+    accounts::User {
+        name: &u.name,
+        uid: u.uid,
+        gid: u.gid,
+        full_name: &u.full_name,
+        home: &u.home,
+        shell: &u.shell,
+    }
+}
+
+/// A user reply's most bytes: header, two short strings, two paths, two ids.
+const USER_REPLY_MAX: usize = sumi_proto::HEADER_LEN + 2 * 256 + 2 * (2 + 1024) + 8;
+/// A group reply's most bytes: [`accounts::MEMBERS_MAX`] names.
+const GROUP_REPLY_MAX: usize =
+    sumi_proto::HEADER_LEN + 1 + 32 + 4 + 2 + accounts::MEMBERS_MAX * (1 + 32);
+
+impl Accountd {
+    fn say(&self, args: std::fmt::Arguments) {
+        let _ = debug_format(self.log, args);
+    }
+
+    fn user_reply(&self, header: &Header, user: Option<&sumi_accounts::User>) -> Reply {
+        match user {
+            Some(u) => reply_with(
+                header,
+                encoded(USER_REPLY_MAX, |b| {
+                    accounts::UserReply { user: wire_user(u) }.encode(header.ordinal, b)
+                }),
+            ),
+            None => Reply::status(header, NOT_FOUND),
+        }
+    }
+
+    /// A query connection's request.
+    fn query(&mut self, conn: u64, header: &Header, msg: &[u8], info: &MsgInfo) -> Option<Reply> {
+        let status = match header.ordinal {
+            LOOKUP_NAME => match LookupName::decode(msg) {
+                Ok(m) => return Some(self.user_reply(header, self.accounts.user_by_name(m.name))),
+                Err(s) => s,
+            },
+            LOOKUP_UID => match LookupUid::decode(msg) {
+                Ok(m) => return Some(self.user_reply(header, self.accounts.user_by_uid(m.uid))),
+                Err(s) => s,
+            },
+            ME => match accounts::Me::decode(msg) {
+                Ok(_) => {
+                    let user = self.accounts.user_by_uid(info.stamp.uid);
+                    return Some(self.user_reply(header, user));
+                }
+                Err(s) => s,
+            },
+            GROUPS_OF => match GroupsOf::decode(msg) {
+                Ok(m) => match self.accounts.groups_of(m.uid) {
+                    Some(gids) => {
+                        let reply = GroupsReply { gids };
+                        return Some(reply_with(
+                            header,
+                            encoded(USER_REPLY_MAX, |b| reply.encode(b)),
+                        ));
+                    }
+                    None => NOT_FOUND,
+                },
+                Err(s) => s,
+            },
+            GROUP => match GetGroup::decode(msg) {
+                Ok(m) => {
+                    let group = match m.key {
+                        GroupKey::Gid(gid) => self.accounts.group_by_gid(gid),
+                        GroupKey::Name(name) => self.accounts.group_by_name(name),
+                    };
+                    match group {
+                        Some(g) => {
+                            let reply = GroupReply {
+                                name: &g.name,
+                                gid: g.gid,
+                                members: g.members.iter().map(String::as_str).collect(),
+                            };
+                            return Some(reply_with(
+                                header,
+                                encoded(GROUP_REPLY_MAX, |b| reply.encode(b)),
+                            ));
+                        }
+                        None => NOT_FOUND,
+                    }
+                }
+                Err(s) => s,
+            },
+            CHANGE_OWN => match ChangeOwn::decode(msg) {
+                Ok(m) => {
+                    // The stamp's uid's user, never a name the client gives.
+                    let Some(user) = self.accounts.user_by_uid(info.stamp.uid) else {
+                        return Some(Reply::status(header, NOT_FOUND));
+                    };
+                    let pending = Pending {
+                        conn,
+                        header: *header,
+                        work: Work::ChangeOwn {
+                            name: user.name.clone(),
+                        },
+                        password: Zeroizing::new(m.old.to_vec()),
+                        new: Some(Zeroizing::new(m.new.to_vec())),
+                    };
+                    let key = user.name.clone();
+                    return self.submit(&key, pending);
+                }
+                Err(s) => s,
+            },
+            VERIFY | ADD_USER | REMOVE_USER | SET_GROUPS | SET_PASSWORD => denied(),
+            _ => UNSUPPORTED,
+        };
+        Some(Reply::status(header, status))
+    }
+
+    /// A verify connection's request.
+    fn verify(&mut self, conn: u64, header: &Header, msg: &[u8]) -> Option<Reply> {
+        if header.ordinal != VERIFY {
+            return Some(Reply::status(header, UNSUPPORTED));
+        }
+        let m = match Verify::decode(msg) {
+            Ok(m) => m,
+            Err(s) => return Some(Reply::status(header, s)),
+        };
+        // A name with no account shares one key and checks the dummy hash.
+        let key = match self.accounts.user_by_name(m.name) {
+            Some(u) => u.name.clone(),
+            None => UNKNOWN.to_string(),
+        };
+        let pending = Pending {
+            conn,
+            header: *header,
+            work: Work::Verify {
+                name: m.name.to_string(),
+            },
+            password: Zeroizing::new(m.password.to_vec()),
+            new: None,
+        };
+        self.submit(&key, pending)
+    }
+
+    /// Puts a check through the rate limit: answered later, or `BUSY` now.
+    fn submit(&mut self, key: &str, pending: Pending) -> Option<Reply> {
+        match self.gate.submit(key, pending, clock_get()) {
+            Submitted::Go(p) => {
+                self.ready.push_back((Some(key.to_string()), p));
+                None
+            }
+            Submitted::Queued => None,
+            Submitted::Busy(p) => Some(Reply::status(&p.header, BUSY)),
+        }
+    }
+
+    /// An admin connection's request.
+    fn admin(&mut self, conn: u64, header: &Header, msg: &[u8]) -> Option<Reply> {
+        if self.access.get(&conn) == Some(&Access::Admin { spent: true }) {
+            return Some(Reply::status(header, denied()));
+        }
+        let result = match header.ordinal {
+            ADD_USER => AddUser::decode(msg).and_then(|m| {
+                let u = m.user;
+                let user = sumi_accounts::User {
+                    name: u.name.to_string(),
+                    uid: u.uid,
+                    gid: u.gid,
+                    full_name: u.full_name.to_string(),
+                    home: u.home.to_string(),
+                    shell: u.shell.to_string(),
+                };
+                self.accounts.add_user(user).map_err(refused)
+            }),
+            REMOVE_USER => RemoveUser::decode(msg)
+                .and_then(|m| self.accounts.remove_user(m.name).map_err(refused)),
+            SET_GROUPS => SetGroups::decode(msg)
+                .and_then(|m| self.accounts.set_groups(m.name, &m.groups).map_err(refused)),
+            SET_PASSWORD => match SetPassword::decode(msg) {
+                Ok(m) if self.accounts.user_by_name(m.name).is_none() => Err(NOT_FOUND),
+                Ok(m) => {
+                    // Spent now: a second request on this connection is refused while the
+                    // hash is made.
+                    self.access.insert(conn, Access::Admin { spent: true });
+                    let pending = Pending {
+                        conn,
+                        header: *header,
+                        work: Work::SetPassword {
+                            name: m.name.to_string(),
+                        },
+                        password: Zeroizing::new(Vec::new()),
+                        new: Some(Zeroizing::new(m.new.to_vec())),
+                    };
+                    self.ready.push_back((None, pending));
+                    return None;
+                }
+                Err(s) => Err(s),
+            },
+            _ => Err(UNSUPPORTED),
+        };
+        let status = match result {
+            Ok(()) => {
+                self.access.insert(conn, Access::Admin { spent: true });
+                OK
+            }
+            Err(s) => s,
+        };
+        Some(Reply::status(header, status))
+    }
+
+    /// Hands the worker the next ready check, if it is free.
+    fn start_next(&mut self) {
+        while self.running.is_none() {
+            let Some((key, p)) = self.ready.pop_front() else {
+                return;
+            };
+            let name = match &p.work {
+                Work::Verify { name } | Work::ChangeOwn { name } | Work::SetPassword { name } => {
+                    name.clone()
+                }
+            };
+            let checks = !matches!(p.work, Work::SetPassword { .. });
+            let check = checks.then(|| {
+                let stored = self.accounts.hash_of(&name).map(str::to_string);
+                (stored, p.password)
+            });
+            let new = match p.new {
+                Some(new) => {
+                    let mut salt = [0u8; SALT_LEN];
+                    if let Err(e) = random_get(&mut salt) {
+                        self.say(format_args!("no salt: {e:?}"));
+                        self.abandon(key.as_deref());
+                        self.outbox
+                            .push((p.conn, Reply::status(&p.header, from_error(e))));
+                        continue;
+                    }
+                    Some((new, salt))
+                }
+                None => None,
+            };
+            if self.jobs.send(Job { check, new }).is_err() {
+                self.say(format_args!("the worker is gone"));
+                self.abandon(key.as_deref());
+                let status = from_error(Error::NoMemory);
+                self.outbox.push((p.conn, Reply::status(&p.header, status)));
+                continue;
+            }
+            self.running = Some(Running {
+                conn: p.conn,
+                header: p.header,
+                work: p.work,
+                key,
+                checks,
+            });
+        }
+    }
+
+    fn abandon(&mut self, key: Option<&str>) {
+        if let Some(key) = key {
+            self.gate.abandon(key);
+        }
+    }
+
+    /// The worker finished the running check.
+    fn finish(&mut self, done: Done) {
+        let Some(r) = self.running.take() else {
+            return;
+        };
+        if let Some(key) = &r.key {
+            self.gate.done(key, done.ok, clock_get());
+        }
+        if r.checks {
+            self.say(format_args!("verify took {} ms", done.took_ms));
+        }
+        let header = r.header;
+        let reply = match r.work {
+            Work::Verify { name } => {
+                let user = self.accounts.user_by_name(&name).filter(|_| done.ok);
+                match user.and_then(|u| Some((u, self.accounts.groups_of(u.uid)?))) {
+                    Some((u, groups)) => {
+                        let reply = VerifyReply {
+                            user: wire_user(u),
+                            groups,
+                        };
+                        reply_with(&header, encoded(USER_REPLY_MAX, |b| reply.encode(b)))
+                    }
+                    None => Reply::status(&header, denied()),
+                }
+            }
+            Work::ChangeOwn { name } | Work::SetPassword { name } => {
+                let status = match (done.ok, done.phc) {
+                    (false, _) => denied(),
+                    (true, None) => from_error(Error::NoMemory),
+                    (true, Some(phc)) => match self.accounts.set_hash(&name, phc) {
+                        Ok(()) => OK,
+                        Err(e) => refused(e),
+                    },
+                };
+                Reply::status(&header, status)
+            }
+        };
+        self.outbox.push((r.conn, reply));
+    }
+
+    /// Hands out the checks whose turn has come, starts the next, and arms the timer for the
+    /// next delay's end.
+    fn pump(&mut self) {
+        for (key, p) in self.gate.due(clock_get()) {
+            self.ready.push_back((Some(key), p));
+        }
+        self.start_next();
+        let Some(at) = self.gate.next_wake() else {
+            return;
+        };
+        if self.armed == Some(at) && self.watched {
+            return;
+        }
+        let armed = timer_set(self.timer, at).and_then(|()| {
+            if !self.watched {
+                wait_async(self.timer, SIG_SIGNALED, self.port, KEY_TIMER)?;
+                self.watched = true;
+            }
+            Ok(())
+        });
+        match armed {
+            Ok(()) => self.armed = Some(at),
+            Err(e) => self.say(format_args!("timer: {e:?}")),
+        }
+    }
+}
+
+impl Handler for Accountd {
+    fn open(&mut self, open: &OpenRequest<'_>) -> Result<u32, Status> {
+        let node = open.flags & dir::NODE != 0;
+        let access = match (open.from, open.path, node) {
+            (None, "", false) => Access::Query,
+            // Only its supervisor sends a `NODE` open on `outgoing`, and on its own behalf.
+            (None, VERIFY_NODE, true) if open.on_behalf_of.is_none() => Access::VerifyNode,
+            (None, ADMIN_NODE, true) if open.on_behalf_of.is_none() => Access::AdminNode,
+            (None, _, _) => return Err(NOT_FOUND),
+            // `NODE` never gets here (`Admission` refuses it on an accepted connection).
+            (Some(from), path, _) => match self.access.get(&from) {
+                Some(Access::VerifyNode) if path.is_empty() => Access::Verify,
+                Some(Access::AdminNode) if path.is_empty() => Access::Admin { spent: false },
+                Some(Access::VerifyNode | Access::AdminNode) => return Err(NOT_FOUND),
+                _ => return Err(UNSUPPORTED),
+            },
+        };
+        self.access.insert(open.conn, access);
+        Ok(kind::SERVICE)
+    }
+
+    fn request(
+        &mut self,
+        conn: u64,
+        msg: &[u8],
+        info: &MsgInfo,
+        handles: &[Handle],
+    ) -> Option<Reply> {
+        close(handles);
+        let header = Header::decode(msg).ok()?;
+        match self.access.get(&conn).copied() {
+            Some(Access::Query) => self.query(conn, &header, msg, info),
+            Some(Access::Verify) => self.verify(conn, &header, msg),
+            Some(Access::Admin { .. }) => self.admin(conn, &header, msg),
+            Some(Access::VerifyNode | Access::AdminNode) | None => {
+                Some(Reply::status(&header, NOT_FOUND))
+            }
+        }
+    }
+
+    fn closed(&mut self, conn: u64) {
+        self.access.remove(&conn);
+        // Its waiting checks go (their passwords cleared as they drop); a running one finishes
+        // and counts, and its answer is dropped.
+        drop(self.gate.remove_where(|p| p.conn == conn));
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ready)
+            .into_iter()
+            .partition(|(_, p)| p.conn == conn);
+        self.ready = kept.into();
+        for (key, _) in gone {
+            self.abandon(key.as_deref());
+        }
+    }
+}
+
+/// The worker: runs each job, sends its result, and wakes the loop.
+fn worker(jobs: Receiver<Job>, done: Sender<Done>, port: Handle, mut memory: Memory) {
+    for job in jobs {
+        let start = clock_get();
+        let ok = match &job.check {
+            Some((stored, password)) => check_password(stored.as_deref(), password, |phc, pw| {
+                memory.verify(phc, pw)
+            }),
+            None => true,
+        };
+        let took_ms = clock_get().saturating_sub(start) / MS;
+        let phc = match (&job.new, ok) {
+            (Some((new, salt)), true) => memory.hash(new, salt).ok(),
+            _ => None,
+        };
+        // The passwords are cleared here.
+        drop(job);
+        if done.send(Done { ok, phc, took_ms }).is_err() {
+            return;
+        }
+        let packet = Packet {
+            key: KEY_DONE,
+            kind: PACKET_USER,
+            reserved: 0,
+            data: [0; 4],
+        };
+        // A full port (or one the job cannot pay for) is tried again; the loop also takes
+        // finished checks whenever it wakes.
+        for _ in 0..100 {
+            if port_queue(port, &packet).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+/// One packet: the server's, the timer's, or the worker's (whose results the loop takes).
+fn handle(a: &mut Accountd, server: &mut Server, packet: &Packet) {
+    match packet.key {
+        KEY_TIMER => {
+            a.watched = false;
+            a.armed = None;
+        }
+        key if server.owns(key) => server.dispatch(packet, a),
+        _ => {}
+    }
+}
+
+/// The hash file's text from its memory object: read in chunks until a read fails (past its
+/// end), trailing zeros (the page's rest) cut.
+fn read_private(vmo: Handle) -> Result<String, String> {
+    let mut text = Vec::new();
+    let mut chunk = vec![0u8; CHUNK];
+    let mut at = 0u64;
+    while at < HASHES_MAX && vmo_read(vmo, at, &mut chunk).is_ok() {
+        text.extend_from_slice(&chunk);
+        at += CHUNK as u64;
+    }
+    let end = text.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    text.truncate(end);
+    String::from_utf8(text).map_err(|_| "the hash file is not UTF-8".to_string())
+}
+
+fn load(hashes: Handle) -> Result<Accounts, String> {
+    let read = |path: &str| {
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {:?}", e.kind()))
+    };
+    let passwd = read("/boot/etc/passwd")?;
+    let group = read("/boot/etc/group")?;
+    let hashes = Zeroizing::new(read_private(hashes)?);
+    Accounts::load(&passwd, &group, &hashes)
+        .map_err(|e| format!("bad {} line {}: {}", e.file, e.line.line, e.line.why))
+}
+
+fn main() -> ExitCode {
+    let mut boot = bootstrap();
+    let Some(log) = boot.take("debug_log") else {
+        return ExitCode::from(1);
+    };
+    let (Some(outgoing), Some(hashes)) = (boot.take("outgoing"), boot.take("private:hashes"))
+    else {
+        let _ = debug_write(log, "a bootstrap handle is missing");
+        return ExitCode::from(1);
+    };
+    let accounts = match load(hashes) {
+        Ok(a) => a,
+        Err(why) => {
+            let _ = debug_format(log, format_args!("{why}"));
+            return ExitCode::from(2);
+        }
+    };
+    close(&[hashes]);
+    let _ = debug_format(
+        log,
+        format_args!(
+            "{} users, {} groups",
+            accounts.users().len(),
+            accounts.groups().len()
+        ),
+    );
+    let (Ok(port), Ok(timer)) = (port_create(), timer_create()) else {
+        let _ = debug_write(log, "no port or timer");
+        return ExitCode::from(3);
+    };
+    // Argon2's working memory, once (review I1): a check never allocates it.
+    let Some(memory) = Memory::new(PARAMS.m_kib) else {
+        let _ = debug_format(
+            log,
+            format_args!("no memory for Argon2 ({} KiB)", PARAMS.m_kib),
+        );
+        return ExitCode::from(3);
+    };
+    let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
+    let (done_tx, done_rx) = mpsc::channel::<Done>();
+    let spawned = std::thread::Builder::new()
+        .name("argon2".into())
+        .stack_size(WORKER_STACK)
+        .spawn(move || worker(jobs_rx, done_tx, port, memory));
+    if spawned.is_err() {
+        let _ = debug_write(log, "no worker");
+        return ExitCode::from(3);
+    }
+    let Ok(mut server) = Server::new(port, outgoing) else {
+        let _ = debug_write(log, "cannot serve /svc/accounts");
+        return ExitCode::from(3);
+    };
+    server.set_log(log);
+    let mut a = Accountd {
+        log,
+        port,
+        timer,
+        armed: None,
+        watched: false,
+        accounts,
+        access: BTreeMap::new(),
+        gate: Gate::new(),
+        ready: VecDeque::new(),
+        running: None,
+        jobs: jobs_tx,
+        done: done_rx,
+        outbox: Vec::new(),
+    };
+    loop {
+        let packet = match port_wait(port, WAIT_FOREVER) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = debug_format(log, format_args!("port failed: {e:?}"));
+                return ExitCode::from(4);
+            }
+        };
+        handle(&mut a, &mut server, &packet);
+        for _ in 0..DRAIN {
+            match port_wait(port, 0) {
+                Ok(p) => handle(&mut a, &mut server, &p),
+                Err(_) => break,
+            }
+        }
+        while let Ok(done) = a.done.try_recv() {
+            a.finish(done);
+        }
+        a.pump();
+        for (conn, reply) in std::mem::take(&mut a.outbox) {
+            server.send_reply(conn, reply, &mut a);
+        }
+    }
+}

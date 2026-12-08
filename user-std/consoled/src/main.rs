@@ -5,7 +5,7 @@
 //!    ruling H22; `dispd` logs what is wrong with the file, so this program does not).
 //! 2. Attaches screen N on `/svc/display` and maps its pixel object (waiting as long as it
 //!    takes for `dispd`); logs `attached N`. It builds a terminal for the screen's cell grid
-//!    (`sumi_term::Terminal`, with the history that fits the `scrollback` setting, 20 MiB by
+//!    (`sumi_term::Terminal`, with the history that fits the `scrollback` setting, 8 MiB by
 //!    default, at most 10 000 lines: [`consoled::screen::history_lines`]) and draws it with
 //!    `sumi_term::render::Renderer` into its **one buffer**, only between `Shown` and the
 //!    next `Damage` (plan 7c Review Focus 2; [`consoled::screen`]). Its heap is counted
@@ -58,6 +58,8 @@
 #[global_allocator]
 static HEAP: consoled::heap::Counting = consoled::heap::Counting;
 
+#[cfg(target_os = "sumi")]
+mod handover;
 #[cfg(target_os = "sumi")]
 mod program;
 #[cfg(target_os = "sumi")]

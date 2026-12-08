@@ -17,6 +17,8 @@ enum In {
     Services,
     /// Only the consoles boot's (its test programs).
     Consoles,
+    /// Only the login boot's (its test programs; plan 7d, ruling K8).
+    Login,
 }
 
 impl In {
@@ -26,6 +28,7 @@ impl In {
             In::All => true,
             In::Services => ramdisk == Ramdisk::Services,
             In::Consoles => ramdisk == Ramdisk::Consoles,
+            In::Login => ramdisk == Ramdisk::Login,
         }
     }
 }
@@ -151,6 +154,30 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         initrd: Some(("bin/consoled", In::All)),
+    },
+    // The accounts service (plan 7d Task 2).
+    Program {
+        package: "accountd",
+        bin: "accountd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/accountd", In::All)),
+    },
+    // Files in RAM: /tmp and /home (plan 7d Task 3).
+    Program {
+        package: "ramfsd",
+        bin: "ramfsd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/ramfsd", In::All)),
+    },
+    // The login service (plan 7d Task 4).
+    Program {
+        package: "logind",
+        bin: "logind",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/logind", In::All)),
     },
     Program {
         package: "testprogs",
@@ -584,6 +611,53 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Stable,
         embed: None,
         initrd: Some(("bin/warner", In::Consoles)),
+    },
+    // The login boot's check of the verify connection (plan 7d Task 2, ruling K8).
+    Program {
+        package: "verifytest",
+        bin: "verifytest",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/verifytest", In::Login)),
+    },
+    // `std`'s file cases as `test`, and the per-user limit as `guest`, both run in the login
+    // boot's sessions (plan 7d Task 3, ruling K14; Task 4).
+    Program {
+        package: "stdfs",
+        bin: "stdfs",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/stdfs", In::Login)),
+    },
+    Program {
+        package: "filler",
+        bin: "filler",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/filler", In::Login)),
+    },
+    // The test users' shell, a fake login prompt, and what logs the sessions' answers (plan 7d
+    // Task 4).
+    Program {
+        package: "sessiontest",
+        bin: "sessiontest",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/sessiontest", In::Login)),
+    },
+    Program {
+        package: "fakelogin",
+        bin: "fakelogin",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/fakelogin", In::Login)),
+    },
+    Program {
+        package: "checker",
+        bin: "checker",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/checker", In::Login)),
     },
 ];
 

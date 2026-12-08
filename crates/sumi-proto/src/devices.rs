@@ -130,6 +130,11 @@ pub struct Grant<'a> {
     /// [`ACTION_RESTART`]; any value decodes (the device manager answers one it does not
     /// support `UNSUPPORTED`).
     pub action: u32,
+    /// The app the grant counts for at the device manager (plan 7d Task 1, ruling K4; hardening
+    /// spec §5 counts a grant for the app that will hold it): the control connection's holder
+    /// names the requester's app (`privd`), or its own. Trusted only because only the control
+    /// connection may ask for a grant.
+    pub app: u64,
 }
 
 impl<'a> Body<'a> for Grant<'a> {
@@ -137,13 +142,15 @@ impl<'a> Body<'a> for Grant<'a> {
 
     fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
         w.str8(self.name, NAME_MAX)?;
-        w.u32(self.action)
+        w.u32(self.action)?;
+        w.u64(self.app)
     }
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
         Ok(Grant {
             name: r.str8(NAME_MAX)?,
             action: r.u32()?,
+            app: r.u64()?,
         })
     }
 }

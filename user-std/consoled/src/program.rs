@@ -1,5 +1,6 @@
-//! The program: the screen, the terminal, the keys and the loop (see `main.rs`); the session
-//! and job connections are in `session.rs`, the log screen's mode in `program/logmode.rs`.
+//! The program: the screen, the terminal, the keys and the loop (see `main.rs`); the handover
+//! to `/admin/login` is in `handover.rs`, the session and job connections in `session.rs`, the
+//! log screen's mode in `program/logmode.rs`.
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -65,6 +66,8 @@ pub const KEY_LOGIN_REPLY: u64 = 6;
 const KEY_DISPLAY: u64 = 7;
 /// The log reader's (log mode).
 const KEY_LOG: u64 = 8;
+/// The answer to a `Reticket` (ruling K20).
+pub const KEY_RETICKET: u64 = 9;
 
 pub fn main() -> ExitCode {
     let worker = std::thread::Builder::new()
@@ -368,13 +371,18 @@ impl Console {
             self.term.resize(cols, rows, lines);
             self.resized();
         }
-        self.ticket = a.ticket;
+        let old = std::mem::replace(&mut self.ticket, a.ticket);
         self.display = Some(conn);
         self.pixels = Some(pixels);
         self.screen.attached(self.term.rows());
         self.watch_screen();
         self.say(format_args!("attached {}", self.n));
         self.log_attached();
+        // Attached again (`dispd` restarted): the login service knows the session by the old
+        // ticket, and sets the mark and user again under the new one (ruling K20).
+        if old != [0; 16] && old != self.ticket {
+            self.reticket(old);
+        }
     }
 
     /// Reads the screen connection's events.
@@ -630,6 +638,7 @@ impl Console {
             KEY_DISPLAY => self.reattach(),
             KEY_LOGIN => self.login_timer_fired(),
             KEY_LOGIN_REPLY => self.login_reply(),
+            KEY_RETICKET => self.reticket_reply(),
             KEY_SESSION => self.session_requests(),
             key => self.job_packet(key),
         }

@@ -69,7 +69,7 @@ fn request(
 
 /// The file's size in bytes.
 pub fn stat(conn: Handle, deadline_ns: u64) -> Result<u64, Status> {
-    let (reply, handles) = request(conn, |b| Stat.encode(b), &[], HEADER_LEN + 12, deadline_ns)?;
+    let (reply, handles) = request(conn, |b| Stat.encode(b), &[], StatReply::LEN, deadline_ns)?;
     close(&handles);
     Ok(StatReply::decode(&reply)?.size)
 }

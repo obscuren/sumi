@@ -8,7 +8,7 @@ use std::vec::Vec;
 use sumi_initrd::Writer;
 use sumi_proto::dir::ReadDir;
 use sumi_proto::file::GetVmoReply;
-use sumi_proto::{BAD_PATH, OK};
+use sumi_proto::{BAD_PATH, OK, from_error};
 
 /// The ramdisk layout xtask packs: directories first, then files.
 fn ramdisk() -> Vec<u8> {
@@ -110,6 +110,46 @@ fn directories_come_from_paths_alone() {
     );
 }
 
+/// Plan 7d Task 2 (invariant A1): the ramdisk's `private/` directory is never in the tree, so
+/// `/boot` never serves it (no lookup, no listing); [`private_files`] gives one node's files,
+/// the files directly in `private/<node>/` only.
+#[test]
+fn private_files_are_never_served() {
+    let mut w = Writer::new();
+    w.add_dir("etc").unwrap();
+    w.add_dir("private").unwrap();
+    w.add_dir("private/accountd").unwrap();
+    w.add_file("etc/passwd", b"root:0:0::/:/x\n").unwrap();
+    w.add_file("private/accountd/hashes", b"root:\n").unwrap();
+    w.add_file("private/accountd/deep/no", b"too deep").unwrap();
+    w.add_file("private/other/x", b"another node's").unwrap();
+    w.add_file("private/loose", b"no node").unwrap();
+    let bytes = w.finish();
+    let archive = Archive::new(&bytes);
+    let (tree, skipped) = Tree::from_archive(&archive);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let root = Tree::root();
+    assert_eq!(list(&tree, root), [("etc".to_string(), kind::DIR)]);
+    for path in ["private", "private/accountd", "private/accountd/hashes"] {
+        assert_eq!(tree.lookup(root, path), Err(NOT_FOUND), "{path}");
+    }
+    assert_eq!(tree.files(), 1);
+    assert_eq!(
+        private_files(&archive, "accountd"),
+        [("hashes".to_string(), &b"root:\n"[..])]
+    );
+    assert_eq!(
+        private_files(&archive, "other"),
+        [("x".to_string(), &b"another node's"[..])]
+    );
+    assert!(private_files(&archive, "nobody").is_empty());
+    assert!(private_files(&archive, "").is_empty());
+    assert!(
+        private_files(&archive, "accountd/deep").is_empty(),
+        "a node name, not a path"
+    );
+}
+
 /// Carried item 5: the ustar reader hands out paths as the archive stores them, so the tree
 /// skips and reports every non-canonical one, and serves none of it.
 #[test]
@@ -176,6 +216,43 @@ fn a_malformed_archive_keeps_what_came_before() {
     assert_eq!(tree.files(), 0);
 }
 
+/// `/boot` is read-only (plan 7d Task 3): an open asking to write, make, cut or exclusively
+/// make is `AccessDenied`; `DIRECTORY` on a file is `NOT_DIR`; what reads is as `lookup`.
+#[test]
+fn opens_that_would_write_are_refused() {
+    let bytes = ramdisk();
+    let (tree, _) = Tree::from_archive(&Archive::new(&bytes));
+    let denied = from_error(sumi_abi::Error::AccessDenied);
+    let conf = tree.lookup(Tree::root(), "etc/services.conf").unwrap();
+    assert_eq!(tree.open(Tree::root(), "etc/services.conf", 0), Ok(conf));
+    assert_eq!(
+        tree.open(Tree::root(), "etc/services.conf", dir::NODE),
+        Ok(conf)
+    );
+    for flags in [
+        dir::WRITE,
+        dir::CREATE,
+        dir::WRITE | dir::CREATE | dir::EXCLUSIVE,
+        dir::WRITE | dir::TRUNCATE,
+        dir::EXCLUSIVE,
+        dir::TRUNCATE,
+    ] {
+        assert_eq!(
+            tree.open(Tree::root(), "etc/services.conf", flags),
+            Err(denied)
+        );
+        // Before the lookup: a path that is not there is refused the same way.
+        assert_eq!(tree.open(Tree::root(), "etc/new", flags), Err(denied));
+    }
+    assert_eq!(
+        tree.open(Tree::root(), "etc/services.conf", dir::DIRECTORY),
+        Err(NOT_DIR)
+    );
+    let etc = tree.lookup(Tree::root(), "etc").unwrap();
+    assert_eq!(tree.open(Tree::root(), "etc", dir::DIRECTORY), Ok(etc));
+    assert_eq!(tree.open(Tree::root(), "nothing", 0), Err(NOT_FOUND));
+}
+
 #[test]
 fn file_protocol() {
     let bytes = ramdisk();
@@ -187,7 +264,8 @@ fn file_protocol() {
         StatReply::decode(&stat).unwrap(),
         StatReply {
             size: 12,
-            kind: kind::FILE
+            kind: kind::FILE,
+            ..StatReply::default()
         }
     );
     let read = |offset, len| {

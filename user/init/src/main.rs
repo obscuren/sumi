@@ -9,7 +9,9 @@
 //!    are capped at what the root has left less `init`'s reserve (`INIT_RESERVE_*`), which
 //!    keeps that much for `init` alone (hardening spec §4.3).
 //! 3. Serves `/boot` (`sumi-bootfs`'s tree of the ramdisk) on the node connection it gives the
-//!    namespace service, through `sumi_rt::serve::Server`.
+//!    namespace service, through `sumi_rt::serve::Server`. The ramdisk's `private/` is never in
+//!    the tree (plan 7d Task 2, invariant A1): a direct child granted `private` gets its own
+//!    files of `private/<node>/` instead, each as a read-only memory object (`private:<file>`).
 //! 4. Starts `nsd` in a job below `system` (spec §11.5's limits, with the reserve
 //!    `sumi_ns::nsd_reserve()` derives from its budgets) with `boot` and `admin`, and
 //!    keeps `admin`'s client end as its own system-view connection (scope `/`). `nsd` is never
@@ -28,6 +30,7 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -138,7 +141,8 @@ impl Handler for Boot<'_> {
                 None => return Err(UNAVAILABLE),
             },
         };
-        let node = self.tree.lookup(from, open.path)?;
+        // Read-only: an open that would write is refused (`Tree::open`).
+        let node = self.tree.open(from, open.path, open.flags)?;
         self.conns
             .insert(open.conn, (node, open.flags & dir::NODE != 0));
         Ok(self.tree.kind(node))
@@ -211,6 +215,39 @@ fn program(tree: &Tree, path: &str) -> Result<Handle, Error> {
         return Err(e);
     }
     Ok(vmo)
+}
+
+/// The most private files a node gets (each a bootstrap handle).
+const PRIVATE_FILES_MAX: usize = 8;
+/// The rights of a private file's memory object: read it, and `TRANSFER` so that it can go in
+/// the node's bootstrap (a spawn moves each handle and needs it); no write, map or duplicate.
+const PRIVATE_RIGHTS: u32 = rights::READ | rights::TRANSFER;
+
+/// The private files of the node `node` (`sumi_bootfs::private_files`): a fresh memory object
+/// per file, read-only, for the grant `private`. `Invalid` past [`PRIVATE_FILES_MAX`].
+fn private(archive: &Archive, node: &str) -> Result<Vec<(String, Handle)>, Error> {
+    let files = sumi_bootfs::private_files(archive, node);
+    if files.len() > PRIVATE_FILES_MAX {
+        return Err(Error::Invalid);
+    }
+    let mut out: Vec<(String, Handle)> = Vec::new();
+    for (name, data) in files {
+        let made = vmo_create((data.len() as u64).max(1)).and_then(|vmo| {
+            let copy = vmo_write(vmo, 0, data).and_then(|()| handle_duplicate(vmo, PRIVATE_RIGHTS));
+            close(&[vmo]);
+            copy
+        });
+        match made {
+            Ok(h) => out.push((name, h)),
+            Err(e) => {
+                for (_, h) in &out {
+                    close(&[*h]);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The `system` job's limits (hardening spec §4.3): frames and kernel bytes capped at what the
@@ -395,6 +432,7 @@ fn main() -> i64 {
 
     let nodes = config(&tree, log);
     let elf = |path: &str| program(&tree, path);
+    let private = |node: &str| private(&archive, node);
     let ctx = Ctx {
         log,
         job: system,
@@ -408,6 +446,7 @@ fn main() -> i64 {
         log_source,
         framebuffer,
         elf: Some(&elf),
+        private: Some(&private),
     };
     let mut children = match Children::new(nodes, false, CHILDREN_KEY) {
         Ok(c) => c,

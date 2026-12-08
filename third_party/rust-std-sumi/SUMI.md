@@ -99,8 +99,15 @@ symbols `std`'s TLS code reads: `__tdata_start`, `__tdata_end`, `__tbss_end`, `_
   - `log.rs`: `write(level, text)` through `debug_log` (`NotFound` without one).
   - `interrupt.rs`: `on_interrupt(f)` takes `ctl`, sends `HandlesInterrupts` on it and starts
     a thread calling `f` for each `Interrupt` until the starter closes it (spec §12.4).
-  - `process.rs`: `CommandExt::{handle, job}` (extra named handles, another job) and
-    `ChildExt::ctl` (the starter's end of the child's `ctl`, borrowed; ruling G14).
+  - `process.rs`: `CommandExt::{handle, job}` (extra named handles, another job),
+    `CommandExt::identity` (plan 7d ruling K17: start the child as another user through the
+    identity authority, a borrowed handle with `SPAWN_AS`), `ChildExt::ctl` (the starter's
+    end of the child's `ctl`, borrowed; ruling G14) and `ChildExt::process` (the child's
+    process handle, borrowed, to wait for `SIG_EXITED` on a port; plan 7d Task 4).
+  - `fs.rs` (plan 7d Task 3): `PermissionsExt::{mode, set_mode, from_mode}`,
+    `MetadataExt::{uid, gid, mode, mtime_ns}` and `DirBuilderExt::mode`. Modes are Unix's
+    `rwx` bits and the sticky bit (`0o7777`, `sumi_proto::MODE_BITS`); there are no file-type
+    bits in them.
 - `std/src/sys/pal/sumi/`: the platform layer. Upstream keeps each feature's code in
   `sys/<feature>/<os>.rs` and only shared items in the PAL (ruling G2); Sumi keeps all its
   files in this one folder and each feature's dispatch arm mounts its file with `#[path]`, so
@@ -210,8 +217,8 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
 - **stdio.** `fd:0`, `fd:1`, `fd:2` when the process has them. The name says what the handle
   speaks (spec §11.4, decided by the builder): `fd:N` is a stream (`stream_read` and
   `stream_write`, waiting on the signal on `ShouldWait`; a read of a closed stream is the
-  end), `fd:N:file` a file connection (`Read` at an offset `std` keeps; writing is
-  `Unsupported` until plan 7d). Without `fd:1` or `fd:2`, whole lines (at most 440 bytes,
+  end), `fd:N:file` a file connection (`Read` at an offset `std` keeps; writing to
+  one is still `Unsupported`: plan 7d Task 3 gave `std::fs` its writes, not stdio). Without `fd:1` or `fd:2`, whole lines (at most 440 bytes,
   the log's line length) go to `debug_log` at `LOG_INFO` (stderr too), else nowhere; they
   are flushed at exit and on abort.
 - **The namespace client** (`ns.rs`). A path is resolved first, lexically, against the
@@ -225,20 +232,37 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   (Review Focus 5). The connection's queue holds 64 messages: an `Open` that finds it full
   waits for `SIG_WRITABLE` and is written again, never failing with `WouldBlock`
   (`opens_outrun_the_queue`: 80 opens at once). Requests on an opened connection (`Stat`,
-  `Read`, `ReadDir`, `GetVmo`) carry a fresh `txid`, and a reply with another one is dropped.
+  `Read`, `ReadDir`, `GetVmo`, and the writes below) carry a fresh `txid`, and a reply with another one is dropped.
   Waits have no deadline, as a read on Unix; a server that is gone ends them (the one
   exception is the wall-clock read, see Time). Statuses map to
   `ErrorKind`s:
   `NOT_FOUND` `NotFound`, `NOT_DIR` `NotADirectory`, `BAD_PATH` `InvalidInput`,
   `ACCESS_DENIED` `PermissionDenied`, `UNSUPPORTED` `Unsupported`, `BUSY` `ResourceBusy`,
-  `TimedOut`'s and `PeerClosed`'s codes `TimedOut` and `BrokenPipe`, others `Other` (ruling
-  G12). Opens use flags 0: the namespace refuses `NODE` on a mount.
-- **Files** (`fs.rs`; read only until plan 7d's `ramfsd`). `File::open` with any write
-  option is `Unsupported`; `read` reads at the file's offset with `Read` (at most 32 KiB a
-  request), `seek` moves it, a directory reads as `IsADirectory`. `metadata` is `Stat`'s
-  size for a file and the kind `OnOpen` gave; `read_dir` reads every `ReadDir` page at once;
-  `canonicalize` is the resolved path; `symlink_metadata` is `metadata` (no links); the
-  writing calls are `Unsupported`.
+  `NO_SPACE` `StorageFull`, `EXISTS` `AlreadyExists`, `NOT_EMPTY` `DirectoryNotEmpty`,
+  `Invalid`'s code `InvalidInput` (plan 7d Task 3, ruling K5), `TimedOut`'s and
+  `PeerClosed`'s codes `TimedOut` and `BrokenPipe`, others `Other` (ruling G12). Opens carry
+  `OpenOptions`' flags (`WRITE`, `CREATE`, `EXCLUSIVE`, `TRUNCATE`; never `NODE`, which the
+  namespace refuses on a mount), forwarded unchanged to the server.
+- **Files** (`fs.rs`; the write side plan 7d Task 3, for `ramfsd`'s `/tmp` and `/home`).
+  `OpenOptions` become the `Open` flags, after Unix's checks (no access mode, create or
+  truncate without write, append with truncate: `InvalidInput`); the server decides who may
+  (`/boot` refuses any write flag with `ACCESS_DENIED`). `read` and `write` go at the file's
+  offset (`Read`, `Write`: at most 32 KiB a request; a write is whole or refused), `seek`
+  moves it, a directory reads as `IsADirectory`; a write to a file not opened for writing is
+  `PermissionDenied`. **Append is emulated**: each write asks the size (`Stat`) and writes
+  there, so two appenders may overwrite each other. `set_len` is `SetSize`, `sync_all` and
+  `sync_data` are `Sync` (nothing to flush in RAM). `metadata` is `Stat`: size, owner,
+  group, mode and time of the last change (zeros from a server that keeps none, as `/boot`;
+  zeros too for a directory whose server does not answer `Stat`). `create_dir`,
+  `remove_file`, `remove_dir` and `set_permissions` open the parent directory and send
+  `Mkdir`, `Unlink` or `SetMode` with the last component (`remove_file` of a directory is
+  `IsADirectory`, `remove_dir` of a file `NotADirectory`); new directories are `0o755` unless
+  `DirBuilderExt::mode` says otherwise, new files `0o644` (the server's), no umask. `rename`
+  opens the deepest directory holding both paths and sends `Rename`: across servers it is
+  `CrossesDevices`. `remove_dir_all` is upstream's common one; `copy` is upstream's but skips
+  the mode when the source has none (`/boot`). `read_dir` reads every `ReadDir` page at
+  once; `canonicalize` is the resolved path; `symlink_metadata` is `metadata` (no links);
+  links, `rename` without replacing, and `set_times` are `Unsupported`.
 - **Pipes** (`pipe.rs`): the two ends of a kernel stream (`stream_create`), each narrowed at
   once to its own direction (spec §11.3): the read end keeps `READ | WAIT | DUPLICATE |
   TRANSFER`, the write end `WRITE | WAIT | DUPLICATE | TRANSFER`, so neither, nor a child's
@@ -255,7 +279,9 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   away at the first spawn), `ctl` (a new channel, the `Child` keeps the other end), the
   `CommandExt::handle` handles (an `ns` among them replaces the fresh root), and the
   start-up message (arguments with the program as given first, the environment, the working
-  directory). Its process name, and so its log
+  directory). With `CommandExt::identity` the spawn carries a `SpawnIdentity` with the given
+  user, primary group and groups (more than 16 groups fail with `InvalidInput` before the
+  spawn); else the child runs as this process does. Its process name, and so its log
   tag, is the program's file name. `wait` waits for `SIG_EXITED` and reads `process_status`;
   `try_wait` polls; `kill` is `process_kill`. `ExitStatus::code()` is the exit code, `None`
   for a killed process. `output` reads stdout and stderr together (stderr on a second

@@ -1,0 +1,36 @@
+[package]
+name = "logind"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The login service (consoles spec §16.4, §17; plan 7d Task 4): the login dialogue on every
+# console and the sessions it starts, each an app of its own. Its logic (the dialogue: prompts,
+# the mark, the delay after a wrong password, the sessions per user) has no system calls and is
+# host-tested; the binary runs it on Sumi.
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "logind"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+# Account names (`valid_name`) and the buffers that held a password (`Zeroizing`).
+sumi-accounts = { path = "../../crates/sumi-accounts" }
+sumi-config = { path = "../../crates/sumi-config" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+
+# The system calls and the namespace client: only on Sumi (the library is host-tested).
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
+# does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

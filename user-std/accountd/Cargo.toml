@@ -1,0 +1,24 @@
+[package]
+name = "accountd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The accounts service (consoles spec §16.2; plan 7d Task 2): it keeps the users, groups and
+# password hashes, answers who is who on /svc/accounts, checks passwords on
+# /admin/accounts/verify (Argon2id, rate-limited per user name) and changes accounts on
+# /admin/accounts/admin. Its logic (the files, the hashes, the rate limit) is `sumi-accounts`,
+# host-tested; this binary serves it on Sumi.
+
+[[bin]]
+name = "accountd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-accounts = { path = "../../crates/sumi-accounts" }
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

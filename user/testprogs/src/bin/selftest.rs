@@ -130,29 +130,45 @@
 //!     and escalates, and `init` sees it end).
 //! 18. `grant_once` (hardening spec §5.2: a grant restarts its driver once). On
 //!     `/admin/devices`: `Grant` with action 2 is `UNSUPPORTED`, for a driver `nope`
-//!     `NOT_FOUND`. Then grants at this app's connection cap (`devd` counts a grant for
-//!     the requester's app, `Server::adopt`): this program holds `/svc/devices` connections
-//!     until the 65th open is refused (`NoMemory`; exactly 64 held, opening on while
-//!     `devd` reads closes of earlier ones); [`GRANT_REFUSALS`] grants are then each
-//!     `NoMemory` with no handle, and [`ROOM_PROBES`] more `/admin/devices` connections still
-//!     open (had the refusals kept their channels, `devd`'s handle table would be full
-//!     from about the 2000th on, and it would stall on those opens: checked by making the
-//!     refusal path leak both ends). With the `/svc/devices` connections closed (and a `List`
-//!     behind the closes, so `devd` has read them), 64 `Grant { "i8042",
-//!     ACTION_RESTART }` in a row are each `OK` with one handle. A 65th grant and another
-//!     `/svc/devices` open are refused `NoMemory`: grants count for the app. One grant is
-//!     kept, the others and the admin connection closed (the grant outlives it). On the
-//!     grant: `Restart { "virtio-blk" }`, `List` and `Grant` are
-//!     `ACCESS_DENIED`; `Restart { "i8042" }` is `OK`, and `List` on a new admin connection
-//!     shows `i8042` running with a new pid within 10 s; a second `Restart { "i8042" }` on
-//!     the grant is `ACCESS_DENIED`. Last, with the grant and every connection closed, this
-//!     app again gets exactly 64 `/svc/devices` connections: nothing stayed counted.
+//!     `NOT_FOUND`. Then grants at this app's connection cap (`devd` counts a grant for the
+//!     app the `Grant` names, ruling K4, here this program's own, `Server::adopt`; and since
+//!     plan 7d Task 1 the control connection counts for this app too, ruling K2): this program
+//!     holds `/svc/devices` connections until the next open is refused (`NoMemory`; exactly
+//!     63 held beside the control connection, opening on while `devd` reads closes of earlier
+//!     ones); [`GRANT_REFUSALS`] grants are then each `NoMemory` with no handle, while a
+//!     `Grant` naming another app is `OK` (it counts for that app). With [`ROOM_PROBES`] of
+//!     the held connections closed (and a `List` behind the closes), as many more
+//!     `/admin/devices` connections open (had the refusals kept their channels, `devd`'s
+//!     handle table would be full from about the 2000th on, and it would stall on those
+//!     opens: checked by making the refusal path leak both ends). With the `/svc/devices`
+//!     connections and the probes closed (and a `List` behind the closes, so `devd` has read
+//!     them), 63 `Grant { "i8042", ACTION_RESTART, app }` in a row are each `OK` with one
+//!     handle. Another grant and another `/svc/devices` open are refused `NoMemory`: grants
+//!     count for the app they name. One grant is kept, the others and the admin connection
+//!     closed (the grant outlives it). On the grant: `Restart { "virtio-blk" }`, `List` and
+//!     `Grant` are `ACCESS_DENIED`; `Restart { "i8042" }` is `OK`, and `List` on a new admin
+//!     connection shows `i8042` running with a new pid within 10 s; a second
+//!     `Restart { "i8042" }` on the grant is `ACCESS_DENIED`. Last, with the grant and every
+//!     connection closed, this app again gets exactly 64 `/svc/devices` connections: nothing
+//!     stayed counted.
+//!
+//!     18a. `admin_devices_per_app` (plan 7d Task 1, ruling K3: node connections count for
+//!     their opener's app). This program opens `/admin/devices` until it holds exactly 64
+//!     control connections and the next open is refused `NoMemory`. Then `adminprobe`
+//!     (`opener` in its `admin` mode, a service of `tests` and so an app of its own, whose
+//!     view keeps `/admin/devices`) is asked on `/svc/adminprobe` to open one control
+//!     connection, and answers `OK`. Before Task 1 every control connection, reaching `devd` as
+//!     an open `nsd` forwarded on the control node connection, counted for `nsd`'s app, and
+//!     `adminprobe` was refused `NoMemory`.
 //! 19. `rtc_time` (plan 7c Task 1): `GetTime` on `/dev/rtc0` answers a `Time` whose year
 //!     (from the seconds) is at least 2026 and whose nanoseconds are 0; a second `GetTime` is
 //!     not earlier than the first; an `Echo` on the same connection is `UNSUPPORTED`. A
 //!     second connection reads the clock too (any number of readers).
 //!
 //! Bootstrap: `debug_log`, `ns` (`/boot /svc /dev /admin/devices`), `job` (its own).
+//!
+//! It learns its own app from the stamp on a message it sends itself ([`own_app`]), for the
+//! `Grant`s it asks for (ruling K4).
 //!
 //! Exit codes: 0 every check passed; 1 one failed; 2 a bootstrap handle is missing.
 #![no_std]
@@ -257,6 +273,8 @@ const GRANT_REFUSALS: usize = 4096;
 /// How many more control connections `grant_once` opens after the refusals, to see that
 /// `devd` still has room in its handle table.
 const ROOM_PROBES: usize = 32;
+/// An app no program has, for `grant_once`'s grant counted for another app (ruling K4).
+const OTHER_APP: u64 = u64::MAX;
 /// How many messages `garbage_handles` sends, each with [`MSG_MAX_HANDLES`] handles.
 const GARBAGE_ROUNDS: usize = 4096;
 /// An ordinal no protocol has.
@@ -272,6 +290,8 @@ struct Env {
     log: Handle,
     view: Handle,
     job: Handle,
+    /// This program's app (the kernel's stamp, [`own_app`]).
+    app: u64,
     /// `input`'s reader of `/dev/kbd0`, kept open for `kbd_busy` (which closes it).
     kbd: Cell<Option<Handle>>,
 }
@@ -280,6 +300,17 @@ type Check = fn(&Env) -> Result<(), String>;
 
 fn deadline() -> u64 {
     deadline_after(ANSWER_NS)
+}
+
+/// This process's app: the stamp the kernel puts on a message it sends itself (as `own_pid`
+/// reads its pid).
+fn own_app() -> Result<u64, Error> {
+    let (a, b) = channel_create()?;
+    let mut info = MsgInfo::default();
+    let result =
+        channel_write(a, b"a", &[]).and_then(|()| channel_read(b, &mut [0; 1], &mut [], &mut info));
+    close(&[a, b]);
+    result.map(|()| info.stamp.app)
 }
 
 fn close(handles: &[Handle]) {
@@ -1253,6 +1284,7 @@ fn devices_split(env: &Env) -> Result<(), String> {
         let grant = Grant {
             name: "i8042",
             action: ACTION_RESTART,
+            app: env.app,
         };
         expect_status(conn, "Grant on /svc/devices", denied, |b| grant.encode(b))?;
         let after = driver(&list_drivers(conn)?, "i8042")?.clone();
@@ -2040,26 +2072,31 @@ fn default_cap_and_frames_cap(env: &Env) -> Result<(), String> {
     ensure(back == b"after the fill", || format!("Echo gave {back:?}"))
 }
 
-/// Opens `/svc/devices` until this app holds exactly [`CONNECTIONS_PER_APP`] connections to
-/// `devd` and the next open is refused `NoMemory`, adding them to `held`. A refusal below
-/// the cap is retried every 50 ms until the deadline (`devd` has not yet read the close of
-/// an earlier connection); more than the cap fails.
-fn fill_devices(env: &Env, held: &mut Vec<Handle>) -> Result<(), String> {
+/// Opens `path` (`/svc/devices` or `/admin/devices`) until this app holds exactly
+/// [`CONNECTIONS_PER_APP`] connections to `devd`, `others` of them already open elsewhere,
+/// and the next open is refused `NoMemory`, adding them to `held`. A refusal below the cap is
+/// retried every 50 ms until the deadline (`devd` has not yet read the close of an earlier
+/// connection); more than the cap fails.
+fn fill_devd(env: &Env, path: &str, others: usize, held: &mut Vec<Handle>) -> Result<(), String> {
     let no_memory = from_error(Error::NoMemory);
+    let want = CONNECTIONS_PER_APP - others;
     let end = deadline();
     loop {
-        match ns::open(env.view, "/svc/devices", 0, deadline()) {
+        match ns::open(env.view, path, 0, deadline()) {
             Ok((conn, _)) => {
                 held.push(conn);
-                ensure(held.len() <= CONNECTIONS_PER_APP, || {
-                    format!("{} connections to /svc/devices from one app", held.len())
+                ensure(held.len() <= want, || {
+                    format!(
+                        "{} connections to {path} from one app beside {others}",
+                        held.len()
+                    )
                 })?;
             }
-            Err(s) if s == no_memory && held.len() == CONNECTIONS_PER_APP => return Ok(()),
+            Err(s) if s == no_memory && held.len() == want => return Ok(()),
             Err(s) if s == no_memory && clock_get() < end => sleep(50 * MS),
             Err(s) => {
                 return Err(format!(
-                    "open /svc/devices with {} held: {}",
+                    "open {path} with {} held beside {others}: {}",
                     held.len(),
                     st(s)
                 ));
@@ -2068,12 +2105,13 @@ fn fill_devices(env: &Env, held: &mut Vec<Handle>) -> Result<(), String> {
     }
 }
 
-/// A grant for `i8042`'s restart, asked for on `admin`: `Ok` with its channel, or the status
-/// it was refused with.
-fn ask_grant(admin: Handle) -> Result<Result<Handle, Status>, String> {
+/// A grant for `i8042`'s restart counted for `app`, asked for on `admin`: `Ok` with its
+/// channel, or the status it was refused with.
+fn ask_grant(admin: Handle, app: u64) -> Result<Result<Handle, Status>, String> {
     let grant = Grant {
         name: "i8042",
         action: ACTION_RESTART,
+        app,
     };
     let (status, handles) = status_of(admin, "Grant", |b| grant.encode(b))?;
     match (status, handles.as_slice()) {
@@ -2090,9 +2128,10 @@ fn ask_grant(admin: Handle) -> Result<Result<Handle, Status>, String> {
     }
 }
 
-/// `grant_once`'s part at the cap, on the admin connection `admin`, with `held` filled to the
-/// cap: [`GRANT_REFUSALS`] refusals; then, with `held` closed, the app's whole allowance in
-/// grants (into `grants`), and refusals past it.
+/// `grant_once`'s part at the cap, on the admin connection `admin` (which counts for this
+/// app), with `held` filled to the cap beside it: [`GRANT_REFUSALS`] refusals, and a grant for
+/// another app; then, with `held` closed, the app's whole allowance less the admin connection
+/// in grants (into `grants`), and refusals past it.
 fn grant_at_cap(
     env: &Env,
     admin: Handle,
@@ -2101,7 +2140,7 @@ fn grant_at_cap(
 ) -> Result<(), String> {
     let no_memory = from_error(Error::NoMemory);
     for i in 0..GRANT_REFUSALS {
-        match ask_grant(admin)? {
+        match ask_grant(admin, env.app)? {
             Err(s) if s == no_memory => {}
             Err(s) => return Err(format!("refusal {i}: {}", st(s))),
             Ok(granted) => {
@@ -2110,9 +2149,20 @@ fn grant_at_cap(
             }
         }
     }
+    // A grant counts for the app it names (ruling K4), not for the asker's: one for an app no
+    // program has is served while this one is at its cap.
+    match ask_grant(admin, OTHER_APP)? {
+        Ok(granted) => close(&[granted]),
+        Err(s) => return Err(format!("a grant for another app: {}", st(s))),
+    }
     // `devd` still has room: had the refusals kept their channels (two handles each), its
     // handle table would be full, and it could not take the server end of another connection
-    // (it would stall on the open, which then times out here).
+    // (it would stall on the open, which then times out here). The probes count for this app
+    // (ruling K2): room for them first, and a `List` behind the closes.
+    let kept = held.len() - ROOM_PROBES;
+    close(&held[kept..]);
+    held.truncate(kept);
+    list_drivers(admin)?;
     let mut probes = Vec::new();
     let probed = (0..ROOM_PROBES).try_for_each(|i| {
         let (conn, _) = ns::open(env.view, "/admin/devices", 0, deadline())
@@ -2123,12 +2173,12 @@ fn grant_at_cap(
     close(&probes);
     probed?;
     // `devd` reads the closes before the `List` that follows them on its port: then the
-    // app has its whole allowance again.
+    // app has its whole allowance again, less the admin connection.
     close(held);
     held.clear();
     list_drivers(admin)?;
-    for i in 0..CONNECTIONS_PER_APP {
-        match ask_grant(admin)? {
+    for i in 0..CONNECTIONS_PER_APP - 1 {
+        match ask_grant(admin, env.app)? {
             Ok(granted) => grants.push(granted),
             Err(s) => {
                 return Err(format!(
@@ -2139,7 +2189,7 @@ fn grant_at_cap(
         }
     }
     // Past the allowance again, for grants and connections alike: grants count for the app.
-    match ask_grant(admin)? {
+    match ask_grant(admin, env.app)? {
         Err(s) if s == no_memory => {}
         Err(s) => return Err(format!("grant past the allowance: {}", st(s))),
         Ok(granted) => {
@@ -2151,7 +2201,10 @@ fn grant_at_cap(
         Err(s) if s == no_memory => Ok(()),
         Ok((conn, _)) => {
             close(&[conn]);
-            Err(format!("a connection beside {CONNECTIONS_PER_APP} grants"))
+            Err(format!(
+                "a connection beside {} grants and the admin connection",
+                CONNECTIONS_PER_APP - 1
+            ))
         }
         Err(s) => Err(format!("open beside the grants: {}", st(s))),
     }
@@ -2170,6 +2223,7 @@ fn use_grant(env: &Env, granted: Handle) -> Result<(), String> {
         let again = Grant {
             name: "i8042",
             action: ACTION_RESTART,
+            app: env.app,
         };
         expect_status(granted, "Grant on the grant", denied, |b| again.encode(b))?;
         let restart = Restart { name: "i8042" };
@@ -2212,6 +2266,7 @@ fn grant_once(env: &Env) -> Result<(), String> {
             Grant {
                 name: "i8042",
                 action: 2,
+                app: env.app,
             }
             .encode(b)
         })?;
@@ -2219,10 +2274,12 @@ fn grant_once(env: &Env) -> Result<(), String> {
             Grant {
                 name: "nope",
                 action: ACTION_RESTART,
+                app: env.app,
             }
             .encode(b)
         })?;
-        fill_devices(env, &mut held)?;
+        // The control connection counts for this app (ruling K2).
+        fill_devd(env, "/svc/devices", 1, &mut held)?;
         grant_at_cap(env, admin, &mut held, &mut grants)
     })();
     close(&held);
@@ -2237,9 +2294,33 @@ fn grant_once(env: &Env) -> Result<(), String> {
     close(&[granted]);
     used?;
     // Nothing stayed counted: the app's whole allowance again.
-    let filled = fill_devices(env, &mut held);
+    let filled = fill_devd(env, "/svc/devices", 0, &mut held);
     close(&held);
     filled
+}
+
+/// 18a (see the module docs): this app's 64 control connections leave another app's whole.
+fn admin_devices_per_app(env: &Env) -> Result<(), String> {
+    let mut held = Vec::new();
+    let result = (|| {
+        fill_devd(env, "/admin/devices", 0, &mut held)?;
+        let probe = open(env, "/svc/adminprobe")?;
+        let asked = status_of(probe, "the other app's open", |b| {
+            Echo { bytes: b"open" }.encode(b)
+        });
+        close(&[probe]);
+        let (status, handles) = asked?;
+        close(&handles);
+        ensure(status == OK, || {
+            format!(
+                "another app's /admin/devices open beside this app's {}: {}",
+                held.len(),
+                st(status)
+            )
+        })
+    })();
+    close(&held);
+    result
 }
 
 /// The year of a Unix time in seconds (the days-to-civil algorithm, as `sumi-rtc` has it the
@@ -2332,13 +2413,21 @@ fn main() -> i64 {
         let _ = debug_write(log, "FAILED: missing ns or job");
         return 2;
     };
+    let app = match own_app() {
+        Ok(app) => app,
+        Err(e) => {
+            let _ = debug_format(log, format_args!("FAILED: own app: {e:?}"));
+            return 1;
+        }
+    };
     let env = Env {
         log,
         view,
         job,
+        app,
         kbd: Cell::new(None),
     };
-    let checks: [(&str, Check); 27] = [
+    let checks: [(&str, Check); 28] = [
         ("boot_listing", boot_listing),
         ("narrowing", narrowing),
         ("startup_message", startup_message),
@@ -2365,6 +2454,7 @@ fn main() -> i64 {
         ("driver_restart", driver_restart),
         ("default_cap_and_frames_cap", default_cap_and_frames_cap),
         ("grant_once", grant_once),
+        ("admin_devices_per_app", admin_devices_per_app),
         ("rtc_time", rtc_time),
     ];
     let mut failed: Vec<&str> = Vec::new();

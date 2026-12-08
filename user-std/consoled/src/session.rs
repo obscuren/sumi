@@ -1,6 +1,7 @@
-//! The session and job connections (spec §12.2): the handover to `/admin/login`, the
-//! session's requests, each job's connection and streams, and the hang-up. What a request
-//! means is decided by [`consoled::jobs::Jobs`]; this file makes the system calls.
+//! The session and job connections (spec §12.2): the session's requests (the handover to
+//! `/admin/login` is in `handover.rs`), each job's connection and streams, and the hang-up.
+//! What a request means is decided by [`consoled::jobs::Jobs`]; this file makes the system
+//! calls.
 //!
 //! Every job has its connection (whose last handle closing ends it), its stdin (a stream:
 //! `consoled` keeps the write end, the job gets the read end with `READ` only), its stdout and
@@ -22,37 +23,27 @@ use consoled::jobs::{Refused, Target, map_newlines};
 use sumi_proto::header::{Header, set_txid};
 use sumi_proto::screen;
 use sumi_proto::term::{
-    self, AttachConsole, CurrentModes, Event, GetModes, GetSize, JobOpened, Modes, OpenInput,
-    OpenJob, Resized, SetForeground, SetModes, Size,
+    self, CurrentModes, Event, GetModes, GetSize, JobOpened, Modes, OpenInput, OpenJob, Resized,
+    SetForeground, SetModes, Size,
 };
 use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error};
-use sumi_rt::supervise::StatusName;
 use sumi_rt::{
-    Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, STREAM_CAPACITY,
-    channel_create, channel_read, channel_write, deadline_after, handle_duplicate, ns, rights,
-    stream_create, stream_read, stream_write, timer_set, wait_async,
+    Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, STREAM_CAPACITY, channel_create,
+    channel_read, channel_write, handle_duplicate, rights, stream_create, stream_read,
+    stream_write, wait_async,
 };
 use sumi_term::modes;
 
-use crate::program::{
-    Console, KEY_LOGIN, KEY_LOGIN_REPLY, KEY_SESSION, OPEN_NS, READS_PER_WAKE, SECOND, close,
-    status_of,
-};
+use crate::program::{Console, KEY_SESSION, READS_PER_WAKE, close, status_of};
 
 /// The first port key of the jobs: job `j`'s keys are `JOB_KEYS + 4j + kind`.
 pub const JOB_KEYS: u64 = 1 << 32;
 const KIND_CONN: u64 = 0;
 const KIND_STDOUT: u64 = 1;
 const KIND_STDERR: u64 = 2;
-/// Where a console hands its session over.
-const LOGIN: &str = "/admin/login";
-/// How often `/admin/login` is tried while nobody is there, and how long its answer may take.
-const LOGIN_RETRY_NS: u64 = 2 * SECOND;
 /// The bytes read from one output stream per packet, and per read.
 const OUTPUT_PER_WAKE: usize = 4;
 const OUTPUT_CHUNK: usize = 16 * 1024;
-/// The `txid` of the handover (the one request on that connection).
-const HANDOVER_TXID: u32 = 1;
 /// The rights a job gets on its ends: a read end only reads, a write end only writes.
 const READ_END: u32 = rights::READ | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
 const WRITE_END: u32 = rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
@@ -86,17 +77,19 @@ impl JobIo {
 /// The session: its connection, a handover in flight, and the jobs' handles.
 #[derive(Default)]
 pub struct Session {
-    conn: Option<Handle>,
+    pub(crate) conn: Option<Handle>,
     /// A handover waiting for its answer: the `/admin/login` connection and the session
     /// connection's server end.
-    pending: Option<(Handle, Handle)>,
+    pub(crate) pending: Option<(Handle, Handle)>,
     /// Whether the wait for the login service was shown (once per wait).
-    waiting_said: bool,
+    pub(crate) waiting_said: bool,
     jobs: BTreeMap<u32, JobIo>,
     /// A `BORROW` sent on to `dispd`, waiting for its answer.
     borrow: Option<PendingBorrow>,
     /// The `txid` of the last `BORROW` sent on.
     borrow_txid: u32,
+    /// A `Reticket` waiting for its answer: its `/admin/login` connection (ruling K20).
+    pub(crate) reticket: Option<Handle>,
 }
 
 /// A job's `BORROW`, sent on to `dispd`.
@@ -223,147 +216,8 @@ fn send(conn: Handle, reply: Reply) {
 }
 
 impl Console {
-    fn watch(&self, h: Handle, key: u64) -> Result<(), Error> {
+    pub(crate) fn watch(&self, h: Handle, key: u64) -> Result<(), Error> {
         wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, self.port, key)
-    }
-
-    /// Arms the login timer: the next try, or the end of the wait for an answer. Each call
-    /// sets a fresh deadline, even when the timer is already watched, so a timer left from an
-    /// earlier handover cannot cut a new one short; a wake before the deadline is ignored
-    /// ([`Console::login_timer_fired`]).
-    fn arm_login(&mut self) {
-        self.login_deadline = deadline_after(LOGIN_RETRY_NS);
-        if let Err(e) = timer_set(self.login_timer, self.login_deadline) {
-            return self.say(format_args!("login timer: {e:?}"));
-        }
-        self.watch_login_timer();
-    }
-
-    /// Watches the login timer, unless it is watched already.
-    fn watch_login_timer(&mut self) {
-        if self.login_armed {
-            return;
-        }
-        match wait_async(self.login_timer, SIG_SIGNALED, self.port, KEY_LOGIN) {
-            Ok(()) => self.login_armed = true,
-            Err(e) => self.say(format_args!("login timer: {e:?}")),
-        }
-    }
-
-    /// The login timer woke the console. A wake before the current deadline came from a
-    /// deadline since replaced (the signal was queued before the timer was set again): it
-    /// only watches the timer again.
-    pub fn login_timer_fired(&mut self) {
-        self.login_armed = false;
-        if sumi_rt::clock_get() < self.login_deadline {
-            return self.watch_login_timer();
-        }
-        self.login();
-    }
-
-    /// Nobody to hand the session to yet: say so once, try again later.
-    fn login_waits(&mut self, why: &str) {
-        if !self.session.waiting_said {
-            self.session.waiting_said = true;
-            self.note("waiting for the login service");
-            self.say(format_args!("waiting for {LOGIN}: {why}"));
-        }
-        self.arm_login();
-    }
-
-    /// Hands a new session connection to `/admin/login` (the login timer fired, or the
-    /// console has no session). A handover whose answer did not come in time is given up.
-    pub fn login(&mut self) {
-        if let Some((conn, ours)) = self.session.pending.take() {
-            close(&[conn, ours]);
-            self.login_waits("no answer");
-            return;
-        }
-        if self.session.conn.is_some() {
-            return;
-        }
-        let conn = match ns::open(self.view, LOGIN, 0, deadline_after(OPEN_NS)) {
-            Ok((conn, _)) => conn,
-            Err(s) => return self.login_waits(&format!("{}", StatusName(s))),
-        };
-        let (ours, theirs) = match channel_create() {
-            Ok(pair) => pair,
-            Err(e) => {
-                close(&[conn]);
-                return self.login_waits(&format!("{e:?}"));
-            }
-        };
-        let mut request = [0u8; 64];
-        let handover = AttachConsole {
-            console: self.n,
-            ticket: self.ticket,
-        };
-        let sent = handover
-            .encode(&mut request)
-            .map_err(|_| Error::Invalid)
-            .and_then(|len| {
-                set_txid(&mut request, HANDOVER_TXID).map_err(|_| Error::Invalid)?;
-                channel_write(conn, &request[..len], &[theirs])
-            });
-        if let Err(e) = sent {
-            close(&[conn, ours, theirs]);
-            return self.login_waits(&format!("AttachConsole: {e:?}"));
-        }
-        if let Err(e) = wait_async(
-            conn,
-            SIG_READABLE | SIG_PEER_CLOSED,
-            self.port,
-            KEY_LOGIN_REPLY,
-        ) {
-            close(&[conn, ours]);
-            return self.login_waits(&format!("{e:?}"));
-        }
-        self.session.pending = Some((conn, ours));
-        self.arm_login();
-    }
-
-    /// The answer to the handover.
-    pub fn login_reply(&mut self) {
-        let Some((conn, ours)) = self.session.pending else {
-            return;
-        };
-        let mut buf = [0u8; 64];
-        let mut handles = [Handle(0); 4];
-        let mut info = MsgInfo::default();
-        let status = match channel_read(conn, &mut buf, &mut handles, &mut info) {
-            Ok(()) => {
-                close(&handles[..(info.handles as usize).min(handles.len())]);
-                let msg = &buf[..(info.bytes as usize).min(buf.len())];
-                match Header::decode(msg) {
-                    Ok(h) if h.txid == HANDOVER_TXID && h.ordinal == term::ATTACH_CONSOLE => {
-                        status_of(msg)
-                    }
-                    _ => BAD_MESSAGE,
-                }
-            }
-            Err(Error::ShouldWait) => {
-                if self.watch(conn, KEY_LOGIN_REPLY).is_err() {
-                    self.session.pending = None;
-                    close(&[conn, ours]);
-                    self.login_waits("cannot watch the answer");
-                }
-                return;
-            }
-            Err(e) => from_error(e),
-        };
-        self.session.pending = None;
-        close(&[conn]);
-        if status != OK {
-            close(&[ours]);
-            return self.login_waits(&format!("AttachConsole: {}", StatusName(status)));
-        }
-        if let Err(e) = self.watch(ours, KEY_SESSION) {
-            close(&[ours]);
-            return self.login_waits(&format!("{e:?}"));
-        }
-        self.session.conn = Some(ours);
-        self.session.waiting_said = false;
-        self.say(format_args!("session handed to {LOGIN}"));
     }
 
     /// Reads the session's requests.

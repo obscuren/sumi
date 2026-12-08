@@ -9,19 +9,28 @@
 [workspace]
 resolver = "3"
 members = [
+    "accountd",
     "borrowtest",
+    "checker",
     "consoled",
     "dispd",
+    "fakelogin",
+    "filler",
     "hello-std",
+    "logind",
+    "ramfsd",
     "rawcrash",
     "screentest",
+    "sessiontest",
     "std-child",
     "std-rules",
+    "stdfs",
     "sumi-glyphs",
     "sumi-term",
     "termtest",
+    "verifytest",
 ]
-default-members = ["consoled", "dispd", "sumi-glyphs", "sumi-term"]
+default-members = ["consoled", "dispd", "logind", "sumi-glyphs", "sumi-term"]
 
 [workspace.package]
 version = "0.1.0"

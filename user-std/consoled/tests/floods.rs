@@ -236,7 +236,7 @@ fn synchronised_updates_are_held() {
 
 /// History regrown from empty in one `FEED_CHUNK` (the final re-review's Minor): both screens
 /// full of two-mark cells and the history full, then `ESC [ 3 J` empties it, and one chunk
-/// of 4096 newlines scrolls the whole history back at once (about 19 MiB of rows).
+/// of 4096 newlines scrolls the whole history back at once (about 7 MiB of rows).
 fn regrowing_history_from_empty_is_held() {
     let mut out = Vec::new();
     for (w, h) in [(1280, 770), (1920, 1170)] {
