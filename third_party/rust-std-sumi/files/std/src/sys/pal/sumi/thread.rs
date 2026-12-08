@@ -5,8 +5,20 @@
 //! (`tls::ThreadArea`, plan 7b ruling G11). The thread sets its FS base, runs `std`'s start
 //! and the closure, then its thread-local destructors and `rt::thread_cleanup` (as hermit
 //! does), and ends with `thread_exit(0)`. `join` waits for `SIG_EXITED`, after which nothing
-//! runs on the stack, and unmaps the object. A thread that is never joined (its `JoinHandle`
-//! dropped) runs on, detached, and its stack and area stay mapped for the process's life.
+//! runs on the stack, and unmaps the object; its range is mapped again by a later thread
+//! (`tls::map_in_region`).
+//!
+//! A thread whose `Thread` is dropped unjoined (a dropped `JoinHandle`, and every scoped
+//! thread: `thread::scope` waits for its threads' results, never joins them here) is
+//! detached: it runs on, and its handle and memory go on [`DETACHED`]. Each `Thread::new` and
+//! each `join` first reaps the listed threads that have ended (a wait with deadline 0, which
+//! never blocks): unmaps their memory and closes their handles (plan 7b Task 5 fix round, I1).
+//! Their thread-local destructors already ran, on the thread itself before it ended. So a
+//! program holds the memory of at most its live threads and of those that ended since its
+//! last `Thread::new` or `join`; what is still listed at exit goes with the process.
+//!
+//! Lock order: [`DETACHED`]'s lock, then the region's free list (`tls::FREE`), then the heap;
+//! none is taken under a later one.
 
 use sumi_sys::{SIG_EXITED, WAIT_FOREVER};
 
@@ -15,17 +27,51 @@ use crate::num::NonZero;
 use crate::ptr;
 use crate::sync::atomic::{Atomic, AtomicU32};
 use crate::sys::pal::handle::OwnedHandle;
-use crate::sys::pal::tls::ThreadArea;
+use crate::sys::pal::tls::{Locked, ThreadArea, unmap_in_region};
 use crate::sys::pal::{abort_internal, error};
 use crate::thread::ThreadInit;
 use crate::time::Duration;
 
-/// A thread this process started; dropping it closes its handle and leaves it running.
-pub struct Thread {
+/// A thread this process started; dropping it unjoined detaches it (see [`DETACHED`]).
+pub struct Thread(Option<Started>);
+
+/// A started thread's handle and memory.
+struct Started {
     /// The kernel's handle to the thread, closed on drop.
     handle: OwnedHandle,
-    /// Where its stack and thread-local area are mapped (`ThreadArea::base`).
-    area: u64,
+    /// Its object's address (`ThreadArea::base`) and size.
+    base: u64,
+    bytes: u64,
+}
+
+impl Started {
+    /// Whether the thread has ended: a wait with deadline 0 checks once, never blocking.
+    fn has_ended(&self) -> bool {
+        sumi_sys::wait_one(self.handle.sys(), SIG_EXITED, 0).is_ok()
+    }
+
+    /// Gives back the memory of a thread that has ended (nothing runs on its stack), and
+    /// closes its handle.
+    fn release(self) {
+        unmap_in_region(self.bytes, self.base);
+    }
+}
+
+/// Threads dropped unjoined that may not have ended yet.
+static DETACHED: Locked<Vec<Started>> = Locked::new(Vec::new());
+
+/// Releases every listed thread that has ended. One wait per listed thread.
+fn reap() {
+    DETACHED.with(|list| {
+        let mut i = 0;
+        while i < list.len() {
+            if list[i].has_ended() {
+                list.swap_remove(i).release();
+            } else {
+                i += 1;
+            }
+        }
+    });
 }
 
 pub const DEFAULT_MIN_STACK_SIZE: usize = 64 * 1024;
@@ -37,42 +83,62 @@ struct Start {
 }
 
 impl Thread {
-    /// Starts a thread with a stack of at least `stack` bytes running `init`.
+    /// Starts a thread with a stack of at least `stack` bytes running `init`, after reaping
+    /// the detached threads that have ended.
     ///
     /// # Safety
     ///
     /// `std`'s interface: see `thread::Builder::spawn_unchecked`. Nothing `init` refers to is
     /// used after `join` returns: the thread has ended by then.
     pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
+        reap();
         let area = ThreadArea::map(stack).map_err(error)?;
         let start = Box::into_raw(Box::new(Start { init, tp: area.tp }));
         match sumi_sys::thread_create(thread_start, area.stack_top, start.expose_provenance()) {
-            Ok(thread) => Ok(Thread {
+            Ok(thread) => Ok(Thread(Some(Started {
                 handle: OwnedHandle::from_raw(thread.handle().0),
-                area: area.base,
-            }),
+                base: area.base,
+                bytes: area.bytes,
+            }))),
             Err(e) => {
                 // SAFETY: no thread started (on an error nothing does), so `start` is still
                 // this thread's alone, from the `Box::into_raw` above.
                 drop(unsafe { Box::from_raw(start) });
-                // Nothing runs on it. An unmap fails only for an address not mapped.
-                let _ = sumi_sys::vmo_unmap(area.base);
+                // Nothing runs on it.
+                unmap_in_region(area.bytes, area.base);
                 Err(error(e))
             }
         }
     }
 
-    /// Waits until the thread has ended, then unmaps its stack and thread-local area.
-    pub fn join(self) {
-        match sumi_sys::wait_one(self.handle.sys(), SIG_EXITED, WAIT_FOREVER) {
+    /// Reaps the detached threads that have ended, waits until this one has ended, then
+    /// gives back its stack and thread-local area.
+    pub fn join(mut self) {
+        reap();
+        let Some(started) = self.0.take() else {
+            return;
+        };
+        match sumi_sys::wait_one(started.handle.sys(), SIG_EXITED, WAIT_FOREVER) {
             // `SIG_EXITED`: the thread has ended and been cleaned up; nothing uses the area
-            // now. An unmap fails only for an address not mapped.
-            Ok(_) => {
-                let _ = sumi_sys::vmo_unmap(self.area);
-            }
+            // now.
+            Ok(_) => started.release(),
             // Only a handle that is not this thread's, which `new` rules out: `std` must not
             // go on to read what the thread may still be writing.
             Err(e) => rtabort!("cannot join a thread: {e:?}"),
+        }
+    }
+}
+
+impl Drop for Thread {
+    /// Detaches an unjoined thread: lists it for a later reap. Without the memory to list it,
+    /// its handle is closed and its memory stays mapped for the process's life.
+    fn drop(&mut self) {
+        if let Some(started) = self.0.take() {
+            DETACHED.with(move |list| {
+                if list.try_reserve(1).is_ok() {
+                    list.push(started);
+                }
+            });
         }
     }
 }
@@ -90,10 +156,16 @@ extern "C" fn thread_start(arg: usize) -> ! {
         // touched without it, so no `rtabort!` (its message names the thread).
         abort_internal();
     }
-    // SAFETY: as above; the box is taken back once, here.
-    let start = unsafe { Box::from_raw(start) };
-    let Start { init, .. } = *start;
-    let rust_start = init.init();
+    // The box is freed at the end of this block: a local still alive at `thread_exit` (which
+    // does not return) would never be dropped, and so never freed. And only after `init`,
+    // which must set the current thread before the allocator is called (upstream's
+    // `ThreadInit::init`).
+    let rust_start = {
+        // SAFETY: as above; the box is taken back once, here.
+        let start = unsafe { Box::from_raw(start) };
+        let Start { init, .. } = *start;
+        init.init()
+    };
     rust_start();
     // SAFETY: the thread is done with its thread-locals: nothing of it runs after this but
     // the clean-up and the exit.

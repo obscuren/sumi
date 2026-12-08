@@ -19,6 +19,16 @@
 //!   earlier than the latest one any thread had published before it read the clock. A round is
 //!   repeated (at most [`MONOTONIC_ROUNDS`] times) until the readings were taken on at least two
 //!   cores, so the check crosses cores.
+//! - `join_loop_flat` (plan 7b Task 5 fix round, I2): after a warm-up round,
+//!   [`MEASURED_ROUNDS`] more rounds of [`LOOP_THREADS`] threads, each started and joined in
+//!   turn, leave the usage of this program's `job` (its own leaf below it included: frames,
+//!   kernel bytes, threads) exactly where it was: a joined thread's stack range is used again,
+//!   so no new page table is made, and nothing of a thread stays on the heap.
+//! - `detach_loop_flat` (I1): the same with threads never joined natively: each step drops a
+//!   `JoinHandle` at once and runs a `thread::scope` of two threads (whose handles the scope
+//!   drops). The usage stays within [`DETACH_SLACK_FRAMES`] frames and
+//!   [`DETACH_SLACK_KERNEL_BYTES`] of the warm-up's: `std` reaps ended threads it was not asked
+//!   to join, and only the ranges of the most threads alive at once are ever made.
 //! - `fs_reads_boot`: `std::fs::read` of `/boot/etc/services.conf` is the bytes `sumi_rt::file`
 //!   reads; `read_dir("/boot")` holds `bin` and `etc`; `/boot/bin` is a directory.
 //! - `fs_errors`: opening `/boot/nope` is `NotFound`; `File::create("/boot/x")` is
@@ -50,6 +60,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
+use std::os::sumi::handle::AsRawHandle;
 use std::os::sumi::process::{ChildExt, CommandExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
@@ -76,6 +87,8 @@ const CASES: &[(&str, Case)] = &[
     ("sleep_at_least", sleep_at_least),
     ("once_runs_once", once_runs_once),
     ("instant_monotonic", instant_monotonic),
+    ("join_loop_flat", join_loop_flat),
+    ("detach_loop_flat", detach_loop_flat),
     ("fs_reads_boot", fs_reads_boot),
     ("fs_errors", fs_errors),
     ("cwd_relative", cwd_relative),
@@ -349,6 +362,110 @@ fn instant_monotonic() -> Result<(), String> {
     Err(format!(
         "{MONOTONIC_ROUNDS} rounds of readings all ran on one core"
     ))
+}
+
+/// How many threads a round of `join_loop_flat` and `detach_loop_flat` starts.
+const LOOP_THREADS: usize = 256;
+/// The rounds after the warm-up: 4096 threads, so a leak of one small heap block (32 bytes)
+/// per thread shows as two 64 KiB heap chunks.
+const MEASURED_ROUNDS: usize = 16;
+/// What `detach_loop_flat` allows its usage to grow by: its threads overlap by chance, so a
+/// round may have a few more alive at once than the warm-up had, and those need fresh ranges
+/// (a page table per 2 MiB of them) and handle-table room. A thread that is never reaped keeps
+/// 17 frames or more.
+const DETACH_SLACK_FRAMES: u64 = 4;
+const DETACH_SLACK_KERNEL_BYTES: u64 = 2 * 4096;
+
+/// The usage of the `job` this program was given (its leaf, where it runs, is below it) once
+/// only the main thread runs: it waits (at most [`WAIT`]) for every other thread to end, then
+/// starts and joins one, so `std` reaps every ended thread it has listed.
+fn settled_usage(job: Handle) -> Result<sumi_sys::JobLimits, String> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let usage = sumi_sys::job_usage(job).map_err(|e| format!("job_usage: {e:?}"))?;
+        if usage.threads == 1 {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err(format!("{} threads still alive", usage.threads));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    join(spawn(|| ())?)?;
+    sumi_sys::job_usage(job).map_err(|e| format!("job_usage: {e:?}"))
+}
+
+/// Runs `round` once (a warm-up), then [`MEASURED_ROUNDS`] times, and compares the settled
+/// usage after the warm-up with that after the last, allowing `frames` and `kernel_bytes` of
+/// growth.
+fn usage_stays_flat(
+    round: impl Fn() -> Result<(), String>,
+    frames: u64,
+    kernel_bytes: u64,
+) -> Result<(), String> {
+    // Closed when this returns.
+    let owned = std::os::sumi::startup::take("job").ok_or("no job handle")?;
+    let job = Handle(owned.as_raw_handle());
+    round()?;
+    let before = settled_usage(job)?;
+    for _ in 0..MEASURED_ROUNDS {
+        round()?;
+    }
+    let after = settled_usage(job)?;
+    if after.frames > before.frames + frames
+        || after.kernel_bytes > before.kernel_bytes + kernel_bytes
+        || after.threads != before.threads
+    {
+        return Err(format!(
+            "usage went from {} frames, {} kernel bytes, {} threads to {} frames, {} kernel \
+             bytes, {} threads",
+            before.frames,
+            before.kernel_bytes,
+            before.threads,
+            after.frames,
+            after.kernel_bytes,
+            after.threads
+        ));
+    }
+    println!(
+        "{} frames, {} kernel bytes before; {} frames, {} kernel bytes after",
+        before.frames, before.kernel_bytes, after.frames, after.kernel_bytes
+    );
+    Ok(())
+}
+
+fn join_loop_flat() -> Result<(), String> {
+    usage_stays_flat(
+        || {
+            for _ in 0..LOOP_THREADS {
+                join(spawn(|| ())?)?;
+            }
+            Ok(())
+        },
+        0,
+        0,
+    )
+}
+
+fn detach_loop_flat() -> Result<(), String> {
+    usage_stays_flat(
+        || {
+            for _ in 0..LOOP_THREADS / 3 {
+                drop(spawn(|| ())?);
+                thread::scope(|s| -> Result<(), String> {
+                    for _ in 0..2 {
+                        thread::Builder::new()
+                            .spawn_scoped(s, || ())
+                            .map_err(|e| format!("cannot start a scoped thread: {e}"))?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        },
+        DETACH_SLACK_FRAMES,
+        DETACH_SLACK_KERNEL_BYTES,
+    )
 }
 
 /// `Ok(v)`, or the error said with `what`.

@@ -6,15 +6,24 @@
 //!
 //! The template's bounds and alignment come from symbols `user-std.ld` defines. Areas (block
 //! and control block) are memory objects mapped in the port's own region, from [`REGION`]
-//! upward, each followed by an unmapped guard page, never reused in plan 7b (ruling G11). The
-//! main thread's area is mapped alone ([`init_main`]); a new thread's sits above its stack, in
-//! one memory object ([`ThreadArea`]), which the thread's join unmaps.
+//! upward, each followed by an unmapped guard page. The main thread's area is mapped alone
+//! ([`init_main`]); a new thread's sits above its stack, in one memory object
+//! ([`ThreadArea`]), which is unmapped once the thread has ended (joined, or reaped after it
+//! was detached: `thread.rs`). An unmapped range goes on a free list and is mapped again by
+//! the next request of its size before the region grows (plan 7b Task 5 fix round, I2: the
+//! kernel keeps page tables after an unmap, so fresh addresses would cost new ones forever).
+//! The region therefore only ever holds the ranges of the most areas alive at once.
+//!
+//! Lock order: the free list's lock is taken under the detached-thread list's (`thread.rs`)
+//! and takes the heap's (a `Vec` that grows); none of them is taken under it.
 
 use sumi_sys::{Error, MAP_WRITE};
 
+use crate::cell::UnsafeCell;
 use crate::ptr;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sys::pal::handle::OwnedHandle;
+use crate::sys::sync::Mutex;
 
 /// Where the port maps thread-local areas and thread stacks: above `sumi-rt`'s thread stacks
 /// (`0x6000_0000_0000`), below the top of user space; nothing else maps there.
@@ -23,8 +32,49 @@ pub const REGION: u64 = 0x6800_0000_0000;
 const REGION_END: u64 = 0x8000_0000_0000;
 const PAGE: u64 = 4096;
 
-/// Where the next mapping in [`REGION`] goes.
+/// Where the next mapping in [`REGION`] goes once no free range fits.
 static NEXT: AtomicU64 = AtomicU64::new(REGION);
+
+/// Ranges of [`REGION`] that were mapped and are not now: `(bytes, address)`, each followed
+/// by its guard page. One list for every size (most threads have the default size); a request
+/// takes a range of exactly its size.
+static FREE: Locked<Vec<(u64, u64)>> = Locked::new(Vec::new());
+
+/// A value behind `sys::sync::Mutex`, a futex lock that touches no thread-local, so it may be
+/// taken before a thread's FS base is set (the main thread's [`init_main`]).
+pub(crate) struct Locked<T> {
+    lock: Mutex,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: the value is reached only through `with`, under the lock, so by one thread at a time
+// on any core: the lock's Acquire pairs with the Release of its last unlock, so each holder
+// sees what the last one wrote. `T: Send`, as it moves between threads that way.
+unsafe impl<T: Send> Sync for Locked<T> {}
+
+impl<T> Locked<T> {
+    pub(crate) const fn new(value: T) -> Locked<T> {
+        Locked {
+            lock: Mutex::new(),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    /// Runs `f` on the value, under the lock.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        struct Unlock<'a>(&'a Mutex);
+        impl Drop for Unlock<'_> {
+            fn drop(&mut self) {
+                // SAFETY: this thread locked it in `with`.
+                unsafe { self.0.unlock() };
+            }
+        }
+        self.lock.lock();
+        let _unlock = Unlock(&self.lock);
+        // SAFETY: the lock is held, so this is the only reference.
+        f(unsafe { &mut *self.value.get() })
+    }
+}
 
 // SAFETY: `user-std.ld` defines these symbols; only their addresses are used, never their
 // values.
@@ -98,24 +148,60 @@ impl Template {
     }
 }
 
-/// Maps a fresh, zeroed, writable memory object of `bytes` (whole pages) in [`REGION`];
-/// returns its address. The page below it and the page above it stay unmapped (the region's
-/// start, or the guard page left after the mapping before it). `NoMemory` when the job has no
-/// room, or the region is full.
+/// Maps a fresh, zeroed, writable memory object of `bytes` (whole pages) in [`REGION`]: in a
+/// free range of that size if there is one, else past the last; returns its address. The page
+/// below it and the page above it stay unmapped (the region's start, or the guard page after
+/// the range before it). `NoMemory` when the job has no room, or the region is full.
 pub(crate) fn map_in_region(bytes: u64) -> Result<u64, Error> {
-    // Relaxed: only the addresses handed out matter, and each is handed out once. `NEXT` only
-    // moves while the mapping and its guard page fit, so it never passes `REGION_END`.
-    let at = NEXT
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
-            at.checked_add(bytes)?
-                .checked_add(PAGE)
-                .filter(|&next| next <= REGION_END)
-        })
-        .map_err(|_| Error::NoMemory)?;
-    let vmo = OwnedHandle::from_raw(sumi_sys::vmo_create(bytes)?.0);
-    // The mapping holds the object; the handle closes on return.
-    sumi_sys::vmo_map(vmo.sys(), at, MAP_WRITE)?;
-    Ok(at)
+    let reused = FREE.with(|free| {
+        let i = free.iter().position(|&(size, _)| size == bytes)?;
+        Some(free.swap_remove(i).1)
+    });
+    let at = match reused {
+        Some(at) => at,
+        // Relaxed: only the addresses handed out matter, and each is handed out once. `NEXT`
+        // only moves while the mapping and its guard page fit, so it never passes `REGION_END`.
+        None => NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
+                at.checked_add(bytes)?
+                    .checked_add(PAGE)
+                    .filter(|&next| next <= REGION_END)
+            })
+            .map_err(|_| Error::NoMemory)?,
+    };
+    let mapped = sumi_sys::vmo_create(bytes).and_then(|vmo| {
+        let vmo = OwnedHandle::from_raw(vmo.0);
+        // The mapping holds the object; the handle closes on return.
+        sumi_sys::vmo_map(vmo.sys(), at, MAP_WRITE)
+    });
+    match mapped {
+        Ok(_) => Ok(at),
+        Err(e) => {
+            // Nothing is mapped there: the range is free for the next request of its size.
+            free_range(bytes, at);
+            Err(e)
+        }
+    }
+}
+
+/// Unmaps the object at `at` (`bytes` long, from [`map_in_region`]), whose memory nothing uses
+/// any more, and lists its range as free.
+pub(crate) fn unmap_in_region(bytes: u64, at: u64) {
+    // It fails only for an address with no mapping: then the range is not listed, never to be
+    // mapped twice.
+    if sumi_sys::vmo_unmap(at).is_ok() {
+        free_range(bytes, at);
+    }
+}
+
+/// Lists the unmapped range `at .. at + bytes` as free. Without the memory to list it, the
+/// range is simply never used again.
+fn free_range(bytes: u64, at: u64) {
+    FREE.with(|free| {
+        if free.try_reserve(1).is_ok() {
+            free.push((bytes, at));
+        }
+    });
 }
 
 /// Gives the calling thread, the main one, its thread-local area and points its FS base at
@@ -140,10 +226,10 @@ const MIN_STACK: u64 = 16 * 1024;
 /// overflow faults there rather than reaching anything mapped; nothing lies above the area
 /// but another unmapped page.
 pub struct ThreadArea {
-    /// Where the object is mapped: the bottom of the stack ([`vmo_unmap`]'s address).
-    ///
-    /// [`vmo_unmap`]: sumi_sys::vmo_unmap
+    /// Where the object is mapped: the bottom of the stack ([`unmap_in_region`]'s address).
     pub base: u64,
+    /// The object's size: the stack and the thread-local area.
+    pub bytes: u64,
     /// The stack pointer the thread starts with: 8 below the stack's (16-byte aligned) top,
     /// as a function entered by a `call` expects.
     pub stack_top: u64,
@@ -170,6 +256,7 @@ impl ThreadArea {
         let tp = unsafe { template.init_area(base + stack) };
         Ok(ThreadArea {
             base,
+            bytes,
             stack_top: base + stack - 8,
             tp,
         })

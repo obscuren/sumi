@@ -170,10 +170,14 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   never returned, behind a futex lock. A process has one heap, so the spec's intent holds
   (ruling G16; Task 7 records it in the follow-ups).
 - **Thread-local blocks and thread stacks** come from `std`'s own region,
-  `0x6800_0000_0000` up to `0x8000_0000_0000`, bump-allocated with a guard page after each
-  area and never reused in plan 7b, joined or not (ruling G11; `sumi-rt`'s `vm` docs say so
-  too): clear of `sumi-rt`'s heap, `vm` region and `spawn_thread` stacks
-  (`0x6000_0000_0000`).
+  `0x6800_0000_0000` up to `0x8000_0000_0000` (ruling G11; `sumi-rt`'s `vm` docs say so
+  too), clear of `sumi-rt`'s heap, `vm` region and `spawn_thread` stacks
+  (`0x6000_0000_0000`): ranges with a guard page after each. A range whose object is
+  unmapped (its thread joined or reaped) goes on a free list and is mapped again by the next
+  request of its size before the region grows past its last range (Task 5 fix round, I2).
+  The kernel keeps page tables after an unmap, so this matters: without reuse every thread
+  started and joined cost about 146 bytes of page-table frames for good. With it, the
+  region, and its page tables, hold only the ranges of the most areas alive at once.
 - **Exit codes.** 101: an abort (a panic, or an allocation `std` cannot satisfy), as a
   `no_std` program's panic. 102 (`EXIT_NO_MEMORY_AT_START`): `std`'s start had no memory for
   the main thread's TLS block, or the bootstrap message is larger than the inline buffer and
@@ -252,10 +256,22 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   the thread with `thread_create` at an entry that sets `fs` to the thread pointer before
   anything can touch a thread-local, runs `std`'s start of the thread and the closure, then
   `thread_local::destructors::run()` and `rt::thread_cleanup()` (as hermit; ruling G11) and
-  `thread_exit(0)`. `start` does the same for the main thread after `main` returns. `join`
+  `thread_exit(0)`; what it was given is freed in a block that ends before then, since a
+  local still alive at `thread_exit` (which does not return) is never dropped (the first
+  version leaked 32 bytes of heap per thread so). `start` does the same for the main thread
+  after `main` returns. `join`
   waits for `SIG_EXITED` on the thread's handle (the thread has ended: nothing runs on the
-  stack) and unmaps the object; a thread whose `JoinHandle` is dropped runs on, detached,
-  and its object stays mapped (follow-ups). `sleep` waits on a private futex word until its
+  stack) and unmaps the object. A thread dropped unjoined (a dropped `JoinHandle`, and every
+  scoped thread: `thread::scope` waits for its threads' results and never joins them
+  natively) is detached: its handle and object go on a locked list, and each `Thread::new`
+  and each `join` first reaps the listed threads that have ended (`wait_one` with deadline
+  0, then unmap and close; their thread-local destructors ran on the thread itself) (Task 5
+  fix round, I1). So a program's thread memory is bounded by its peak number of live
+  threads plus those that ended since its last `Thread::new` or `join`: each costs its
+  object (64 KiB of stack by default and a page or more of thread-local area, about 17
+  frames) and its kernel thread object; what is listed at exit goes with the process. Each
+  reap waits once per listed thread. Lock order: the detached list, then the region's free
+  list, then the heap. `sleep` waits on a private futex word until its
   deadline; `yield_now` is `yield`; `available_parallelism` is `Unsupported` (the kernel
   does not say how many cores run user threads), so `std` uses 1. Thread names are kept
   by `std` only (`set_name` is upstream's no-op).
