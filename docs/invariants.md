@@ -2,7 +2,7 @@
 
 The rules that must always hold for Sumi to be correct and safe, in one place. Each entry is meant to be read on its own: it says the rule in plain words, why it matters, where the code enforces it and what checks it. You should not need to open another file to understand an entry; open the code only to verify it.
 
-**As of:** phase 7b (a partial `std` for Sumi) as built and fixed on `phase7`, 2026-12-08, on top of phase 7a and the phases before it. Every entry's *Where* and *Checked by* name functions and tests; line numbers drift, the function name is the stable anchor. Which task changed which entry is in `git log -- docs/invariants.md` (each commit says what it amended), and what 7b built is in the follow-ups' "What phase 7b built" list.
+**As of:** phase 7c (consoles) as built on `phase7`, 2026-12-08, on top of phase 7a and the phases before it. Every entry's *Where* and *Checked by* name functions and tests; line numbers drift, the function name is the stable anchor. Which task changed which entry is in `git log -- docs/invariants.md` (each commit says what it amended), and what 7c built is in the follow-ups' "What phase 7c built" list.
 
 **Running the checks.** Host tests (the `crates/sumi-*` and xtask) run with `cargo test`, never `cargo test --workspace`. `cargo xtask test` runs them and then every ktest and boot in QEMU: since `2376f42` its boots run in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another), each reporting its time. One ktest runs alone with `cargo xtask ktest <name>`, and `--repeat <n>` runs it n times in one boot, which is how the race tests named below were repeated.
 
