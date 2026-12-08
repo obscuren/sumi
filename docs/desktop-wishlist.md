@@ -8,6 +8,15 @@ One line per moment is enough: what it was, where it was from, and what made it 
 
 ## Look
 
+- Apps with their own look, like Winamp's full custom skins in old Windows (and still some Linux apps):
+  every app dressed the way its makers wanted, not one theme slapped onto everything.
+- The older Apple icons: highly detailed and beautiful, made to be looked at.
+
+> Note for the phase 8 talk: both pull against the desktop spec as written. Its anti-goals call
+> "a program that does not take its colours and fonts from the theme" inconsistency, rule out
+> gradients and per-pixel effects, use server-side window frames so every window looks the same,
+> and size program icons at 24–48 px in the ink style. Revisit those rules here.
+
 ## Motion and feel
 
 ## Windows and workspaces
