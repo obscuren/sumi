@@ -1,0 +1,286 @@
+//! The line discipline (spec §12.3): what a key press turns into on its way to the foreground
+//! job. Cooked mode edits a line (echo, Backspace, Ctrl+U, Ctrl+W, Enter, Ctrl+D); with keys
+//! as events Ctrl+C, Ctrl+Z and Ctrl+\ are [`SessionEvent`]s for the shell; raw mode delivers
+//! every key as bytes.
+//!
+//! No system calls: `consoled` writes `Echo` to its screen, `Deliver` to the job's input.
+
+use unicode_width::UnicodeWidthChar;
+
+use crate::modes::Modes;
+
+/// The longest line cooked mode collects, in bytes (the newline is not counted).
+pub const LINE_MAX: usize = 4096;
+
+const CTRL_C: u8 = 0x03;
+const CTRL_D: u8 = 0x04;
+const BACKSPACE: u8 = 0x08;
+const CTRL_U: u8 = 0x15;
+const CTRL_W: u8 = 0x17;
+const CTRL_Z: u8 = 0x1A;
+const ESC: u8 = 0x1B;
+const CTRL_BACKSLASH: u8 = 0x1C;
+const DEL: u8 = 0x7F;
+
+/// What a terminal tells the shell that holds its session connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// Ctrl+C.
+    Interrupt,
+    /// Ctrl+Z.
+    Suspend,
+    /// Ctrl+\.
+    Quit,
+}
+
+/// A key press as the discipline sees it: bytes from [`crate::keys::encode`], with the keys
+/// that have a meaning of their own named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyInput {
+    Bytes(Vec<u8>),
+    /// Ctrl+C.
+    Interrupt,
+    /// Ctrl+Z.
+    Suspend,
+    /// Ctrl+\.
+    Quit,
+    /// Ctrl+D: end of line (Unix's VEOF), end of input on an empty line.
+    EndOfLine,
+}
+
+impl KeyInput {
+    /// Classifies what a key sent: a lone control byte 0x03, 0x1A, 0x1C or 0x04 is the key
+    /// named above; anything else is bytes.
+    pub fn from_bytes(bytes: &[u8]) -> KeyInput {
+        match bytes {
+            [CTRL_C] => KeyInput::Interrupt,
+            [CTRL_Z] => KeyInput::Suspend,
+            [CTRL_BACKSLASH] => KeyInput::Quit,
+            [CTRL_D] => KeyInput::EndOfLine,
+            _ => KeyInput::Bytes(bytes.to_vec()),
+        }
+    }
+
+    /// The byte a raw-mode program reads for the named keys.
+    fn raw_byte(&self) -> Option<u8> {
+        match self {
+            KeyInput::Interrupt => Some(CTRL_C),
+            KeyInput::Suspend => Some(CTRL_Z),
+            KeyInput::Quit => Some(CTRL_BACKSLASH),
+            KeyInput::EndOfLine => Some(CTRL_D),
+            KeyInput::Bytes(_) => None,
+        }
+    }
+}
+
+/// What the discipline asks `consoled` to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisciplineOut {
+    /// Show these bytes on the terminal (fed to its screen).
+    Echo(Vec<u8>),
+    /// Write these bytes to the foreground job's input.
+    Deliver(Vec<u8>),
+    /// Tell the session's holder.
+    Event(SessionEvent),
+    /// Ctrl+D on an empty line: close the job's stdin write end.
+    EndOfInput,
+}
+
+/// Cooked mode's state: the line being typed.
+#[derive(Debug, Default)]
+pub struct Discipline {
+    line: Vec<u8>,
+}
+
+impl Discipline {
+    pub fn new() -> Discipline {
+        Discipline::default()
+    }
+
+    /// The line typed so far (cooked mode).
+    pub fn line(&self) -> &[u8] {
+        &self.line
+    }
+
+    /// Drops the line being typed (a mode switch, a new foreground job).
+    pub fn clear(&mut self) {
+        self.line.clear();
+    }
+
+    /// Handles one key press in `modes`.
+    pub fn key(&mut self, modes: &Modes, input: KeyInput) -> Vec<DisciplineOut> {
+        let mut out = Out(Vec::new());
+        let event = match input {
+            KeyInput::Interrupt => Some(SessionEvent::Interrupt),
+            KeyInput::Suspend => Some(SessionEvent::Suspend),
+            KeyInput::Quit => Some(SessionEvent::Quit),
+            _ => None,
+        };
+        if let (Some(event), true) = (event, modes.keys_as_events) {
+            self.line.clear();
+            out.0.push(DisciplineOut::Event(event));
+            return out.0;
+        }
+        // Not an event: the key is its byte, and (cooked) Ctrl+D is the line's end.
+        if let KeyInput::EndOfLine = input
+            && modes.canonical
+        {
+            if self.line.is_empty() {
+                out.0.push(DisciplineOut::EndOfInput);
+            } else {
+                out.0
+                    .push(DisciplineOut::Deliver(std::mem::take(&mut self.line)));
+            }
+            return out.0;
+        }
+        let bytes = match input {
+            KeyInput::Bytes(b) => b,
+            ref other => other.raw_byte().into_iter().collect(),
+        };
+        if modes.canonical {
+            self.cooked(modes, &bytes, &mut out);
+        } else {
+            self.line.clear();
+            if modes.echo {
+                out.echo(&echo_raw(&bytes));
+            }
+            if !bytes.is_empty() {
+                out.0.push(DisciplineOut::Deliver(bytes));
+            }
+        }
+        out.0
+    }
+
+    fn cooked(&mut self, modes: &Modes, bytes: &[u8], out: &mut Out) {
+        let echo = modes.echo;
+        for c in String::from_utf8_lossy(bytes).chars() {
+            match c {
+                '\r' | '\n' => {
+                    self.line.push(b'\n');
+                    if echo {
+                        out.echo(b"\r\n");
+                    }
+                    out.0
+                        .push(DisciplineOut::Deliver(std::mem::take(&mut self.line)));
+                }
+                c if c as u32 == u32::from(BACKSPACE) || c as u32 == u32::from(DEL) => {
+                    if let Some(erased) = self.pop_char()
+                        && echo
+                    {
+                        out.erase(&[erased]);
+                    }
+                }
+                c if c as u32 == u32::from(CTRL_U) => {
+                    let all = self.pop_while(|_| true);
+                    if echo {
+                        out.erase(&all);
+                    }
+                }
+                c if c as u32 == u32::from(CTRL_W) => {
+                    // Trailing blanks, then the word before them.
+                    let mut gone = self.pop_while(|c| c.is_whitespace());
+                    gone.extend(self.pop_while(|c| !c.is_whitespace()));
+                    if echo {
+                        out.erase(&gone);
+                    }
+                }
+                // An escape sequence (an arrow key): cooked mode has no cursor to move.
+                c if c as u32 == u32::from(ESC) => return,
+                c if c.is_control() && c != '\t' => {}
+                c => {
+                    let mut utf8 = [0u8; 4];
+                    let s = c.encode_utf8(&mut utf8).as_bytes();
+                    // Past the cap, nothing is stored and nothing is echoed ("rings
+                    // nothing"); Backspace still works.
+                    if self.line.len() + s.len() <= LINE_MAX {
+                        self.line.extend_from_slice(s);
+                        if echo {
+                            out.echo(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes the last character of the line, returning it.
+    fn pop_char(&mut self) -> Option<char> {
+        let start = self
+            .line
+            .iter()
+            .rposition(|&b| b & 0xC0 != 0x80)
+            .unwrap_or(0);
+        let c = std::str::from_utf8(&self.line[start..])
+            .ok()
+            .and_then(|s| s.chars().next());
+        // The line holds only whole characters (bytes come through `from_utf8_lossy`).
+        self.line.truncate(start);
+        c
+    }
+
+    /// Removes trailing characters while `keep_going`; returns them.
+    fn pop_while(&mut self, keep_going: impl Fn(char) -> bool) -> Vec<char> {
+        let mut gone = Vec::new();
+        while let Some(&last) = self.line.last() {
+            let start = self
+                .line
+                .iter()
+                .rposition(|&b| b & 0xC0 != 0x80)
+                .unwrap_or(0);
+            let c = std::str::from_utf8(&self.line[start..])
+                .ok()
+                .and_then(|s| s.chars().next())
+                .unwrap_or(last as char);
+            if !keep_going(c) {
+                break;
+            }
+            self.line.truncate(start);
+            gone.push(c);
+        }
+        gone
+    }
+}
+
+/// Raw and non-canonical echo: printable text and Enter; never an escape sequence.
+fn echo_raw(bytes: &[u8]) -> Vec<u8> {
+    if bytes.first() == Some(&ESC) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &b in bytes {
+        match b {
+            b'\r' => out.extend_from_slice(b"\r\n"),
+            b'\t' | 0x20..=0x7E | 0x80..=0xFF => out.push(b),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The output list, merging neighbouring echoes into one.
+struct Out(Vec<DisciplineOut>);
+
+impl Out {
+    fn echo(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(DisciplineOut::Echo(last)) = self.0.last_mut() {
+            last.extend_from_slice(bytes);
+        } else {
+            self.0.push(DisciplineOut::Echo(bytes.to_vec()));
+        }
+    }
+
+    /// Erases characters from the screen, last typed first: back, blank, back, per cell.
+    fn erase(&mut self, chars: &[char]) {
+        for &c in chars {
+            let w = c.width().unwrap_or(1).max(1);
+            let mut seq = Vec::with_capacity(3 * w);
+            seq.extend(std::iter::repeat_n(b'\x08', w));
+            seq.extend(std::iter::repeat_n(b' ', w));
+            seq.extend(std::iter::repeat_n(b'\x08', w));
+            self.echo(&seq);
+        }
+    }
+}

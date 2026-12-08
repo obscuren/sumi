@@ -305,14 +305,10 @@ impl Fnv {
     }
 }
 
-/// Builds the `std` programs `packages` (`(package, bin)` pairs) of `user-std/` with
-/// `toolchain` for `x86_64-unknown-sumi`, release, without debuginfo, into `target/user-std`
-/// (linked at `0x400000` by `user-std.ld`); returns the folder the ELFs are in.
-pub fn build(
-    root: &Path,
-    toolchain: &Toolchain,
-    packages: &[(&str, &str)],
-) -> Result<PathBuf, String> {
+/// The cargo command that builds `user-std/` with `toolchain` for `x86_64-unknown-sumi`,
+/// release, without debuginfo, into `target/user-std` (linked at `0x400000` by
+/// `user-std.ld`); the caller adds what to build.
+fn cargo_build(root: &Path, toolchain: &Toolchain) -> Command {
     let script = root.join(OVERLAY).join("user-std.ld");
     let mut cmd = Command::new("rustup");
     cmd.current_dir(root)
@@ -335,6 +331,21 @@ pub fn build(
         .env_remove("CARGO")
         .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    cmd
+}
+
+/// Builds the `std` programs `packages` (`(package, bin)` pairs) of `user-std/` for
+/// `x86_64-unknown-sumi` (see [`cargo_build`]), and then the libraries `libs` (the crates of
+/// its `default-members`, [`library_packages`]; ruling H18: a library nothing on the target
+/// uses would otherwise first be built for it by the task that uses it); returns the folder
+/// the ELFs are in.
+pub fn build(
+    root: &Path,
+    toolchain: &Toolchain,
+    packages: &[(&str, &str)],
+    libs: &[String],
+) -> Result<PathBuf, String> {
+    let mut cmd = cargo_build(root, toolchain);
     let mut names: Vec<&str> = packages.iter().map(|&(p, _)| p).collect();
     names.sort_unstable();
     names.dedup();
@@ -345,7 +356,43 @@ pub fn build(
         cmd.args(["--bin", bin]);
     }
     run(&mut cmd)?;
+    if !libs.is_empty() {
+        let mut cmd = cargo_build(root, toolchain);
+        for p in libs {
+            cmd.args(["-p", p]);
+        }
+        cmd.arg("--lib");
+        run(&mut cmd)?;
+    }
     Ok(root.join("target/user-std/x86_64-unknown-sumi/release"))
+}
+
+/// The packages of the `user-std` workspace manifest `manifest`'s `default-members` (the
+/// host-testable libraries), by directory name, which is the package name there. Comments
+/// and blank entries are skipped; no `default-members` is none.
+pub fn library_packages(manifest: &str) -> Vec<String> {
+    let Some(start) = manifest
+        .lines()
+        .position(|l| l.trim_start().starts_with("default-members"))
+    else {
+        return Vec::new();
+    };
+    let rest: String = manifest
+        .lines()
+        .skip(start)
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Some(open) = rest.find('[') else {
+        return Vec::new();
+    };
+    let list = &rest[open + 1..];
+    let list = &list[..list.find(']').unwrap_or(list.len())];
+    list.split(',')
+        .map(|e| e.trim().trim_matches('"'))
+        .filter(|e| !e.is_empty())
+        .map(|e| e.rsplit('/').next().unwrap_or(e).to_string())
+        .collect()
 }
 
 /// Whether the `user-std` workspace manifest `manifest` names host-testable crates: a
@@ -382,6 +429,31 @@ mod tests {
         assert!(!has_host_tests("default-members = [\n  # none yet\n]\n"));
         assert!(has_host_tests("default-members = [\"crates/x\"]\n"));
         assert!(has_host_tests("default-members = [\n  \"crates/x\",\n]\n"));
+    }
+
+    #[test]
+    fn the_libraries_built_for_the_target_are_the_default_members() {
+        assert!(library_packages("[workspace]\nmembers = [\"a\"]\n").is_empty());
+        assert!(library_packages("default-members = []\n").is_empty());
+        assert_eq!(
+            library_packages(
+                "members = [\"x\", \"sumi-glyphs\"]\ndefault-members = [\"sumi-glyphs\", \"sumi-term\"]\n[profile.release]\n"
+            ),
+            ["sumi-glyphs", "sumi-term"]
+        );
+        assert_eq!(
+            library_packages(
+                "default-members = [\n  \"sumi-glyphs\", # text\n  # \"gone\",\n  \"crates/sumi-term\",\n]\n"
+            ),
+            ["sumi-glyphs", "sumi-term"]
+        );
+        // The real manifest names the crates this task adds, and `has_host_tests` agrees.
+        let real = include_str!("../../user-std/Cargo.toml");
+        assert!(has_host_tests(real));
+        let libs = library_packages(real);
+        assert!(
+            libs.contains(&"sumi-glyphs".to_string()) && libs.contains(&"sumi-term".to_string())
+        );
     }
 
     #[test]

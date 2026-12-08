@@ -547,7 +547,11 @@ pub fn build(root: &Path, ktest: bool, test_ramdisk: bool) -> Result<Built, Stri
     if !std.is_empty() {
         let toolchain = crate::std_toolchain::ensure(root)?;
         let pairs: Vec<(&str, &str)> = std.iter().map(|p| (p.package, p.bin)).collect();
-        let out = crate::std_toolchain::build(root, &toolchain, &pairs)?;
+        let manifest = root.join("user-std/Cargo.toml");
+        let manifest = std::fs::read_to_string(&manifest)
+            .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
+        let libs = crate::std_toolchain::library_packages(&manifest);
+        let out = crate::std_toolchain::build(root, &toolchain, &pairs, &libs)?;
         built.add(&std, &out, ktest, test_ramdisk);
     }
     Ok(built)

@@ -1193,6 +1193,8 @@ fn user_std_host_tests(root: &Path, cargo: &str) -> Result<bool, String> {
     let status = std::process::Command::new(cargo)
         .current_dir(root)
         .args(["test", "--manifest-path", "user-std/Cargo.toml"])
+        // In the ignored `target/`, not a `user-std/target` of its own.
+        .args(["--target-dir", "target/user-std-host"])
         .status()
         .map_err(|e| format!("failed to run cargo test for user-std: {e}"))?;
     Ok(status.success())

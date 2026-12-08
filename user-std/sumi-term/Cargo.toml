@@ -1,0 +1,19 @@
+[package]
+name = "sumi-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The consoles' terminal (plan 7c, spec §10): keys to bytes with the keyboard layout, the line
+# discipline, theme colours, damage and a cell renderer over the vendored `alacritty_terminal`.
+
+[dependencies]
+alacritty_terminal = { path = "../../third_party/alacritty_terminal" }
+# `KeyOutput::Bytes` (ruling H15): already in the tree through `vte`.
+arrayvec = "0.7"
+# Cell widths for the discipline's echo of a backspace.
+unicode-width = "0.2"
+sumi-blit = { path = "../../crates/sumi-blit" }
+sumi-glyphs = { path = "../sumi-glyphs" }
+sumi-style = { path = "../../crates/sumi-style" }
