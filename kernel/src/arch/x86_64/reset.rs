@@ -27,10 +27,16 @@ const KBC_RESET: u8 = 0xFE;
 /// Status bit: the controller's input buffer is full (it has not taken the last byte yet).
 const KBC_INPUT_FULL: u8 = 1 << 1;
 
-/// Spins for `ns` nanoseconds of the TSC clock.
+/// The least one turn of a spin (a `pause` and a TSC read) takes.
+const SPIN_NS_MIN: u64 = 4;
+/// The least one turn of a loop that reads an I/O port takes.
+const PORT_SPIN_NS_MIN: u64 = 50;
+
+/// Spins for `ns` nanoseconds of the TSC clock, or a bounded number of turns if the clock is not
+/// running yet (a panic before `time::init`).
 fn pause(ns: u64) {
-    let begin = time::nanos_since_boot();
-    while time::nanos_since_boot().saturating_sub(begin) < ns {
+    let mut deadline = time::SpinDeadline::after(ns, SPIN_NS_MIN);
+    while !deadline.passed() {
         core::hint::spin_loop();
     }
 }
@@ -71,10 +77,8 @@ pub fn restart() -> ! {
     // SAFETY: the 8042's status and command port; the panic path is the only code running.
     unsafe {
         let mut status = Port::<u8>::new(KBC_COMMAND);
-        let begin = time::nanos_since_boot();
-        while status.read() & KBC_INPUT_FULL != 0
-            && time::nanos_since_boot().saturating_sub(begin) < SETTLE_NS
-        {
+        let mut deadline = time::SpinDeadline::after(SETTLE_NS, PORT_SPIN_NS_MIN);
+        while status.read() & KBC_INPUT_FULL != 0 && !deadline.passed() {
             core::hint::spin_loop();
         }
         Port::<u8>::new(KBC_COMMAND).write(KBC_RESET);

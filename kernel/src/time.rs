@@ -36,6 +36,41 @@ pub fn init() -> (u64, bool) {
     (hz, from_limine)
 }
 
+/// A deadline for a loop that spins with interrupts off (the panic path's waits), which ends
+/// even if the clock is not running yet (a panic before [`init`]): `ns` after it was made by
+/// the clock, or after `ns / min_ns_per_spin` checks, whichever comes first. `min_ns_per_spin`
+/// is the least one turn of the caller's loop can take, so with the clock running the count
+/// never ends the wait early; without it the wait still ends, only later or sooner.
+pub struct SpinDeadline {
+    begin: u64,
+    ns: u64,
+    spins_left: u64,
+}
+
+impl SpinDeadline {
+    pub fn after(ns: u64, min_ns_per_spin: u64) -> Self {
+        SpinDeadline {
+            begin: nanos_since_boot(),
+            ns,
+            spins_left: ns / min_ns_per_spin.max(1),
+        }
+    }
+
+    /// Whether the deadline has passed; counts one turn of the caller's loop.
+    pub fn passed(&mut self) -> bool {
+        if self.spins_left == 0 {
+            return true;
+        }
+        self.spins_left -= 1;
+        self.elapsed_ns() >= self.ns
+    }
+
+    /// Nanoseconds since it was made, by the clock (0 while the clock is not running).
+    pub fn elapsed_ns(&self) -> u64 {
+        nanos_since_boot().saturating_sub(self.begin)
+    }
+}
+
 /// Nanoseconds since [`init`] (0 before it ran).
 ///
 /// Every core reads its own TSC, which is assumed invariant and synchronised across cores

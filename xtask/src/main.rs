@@ -855,8 +855,13 @@ const PANIC_SECOND_BOOT: [qemu::Step; 2] = [
     },
 ];
 
-/// `panic_halt`: the page is drawn and waits; a key (through the QEMU monitor) restarts the
-/// machine, and the next boot finds the kept report.
+/// The `sumi.panic=` word `panic_halt` boots with: not understood, so a panic waits for a key
+/// (the default), and the warning about it comes after the kept-report warning.
+const PANIC_BAD_WORD: &str = "sumi.panic=wait";
+
+/// `panic_halt` (booted with [`PANIC_BAD_WORD`]): the page is drawn and waits; a key (through
+/// the QEMU monitor) restarts the machine, and the next boot warns about the kept report on its
+/// second line, then about the word, and finds the report.
 const PANIC_HALT_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "panic",
@@ -868,6 +873,10 @@ const PANIC_HALT_BOOT: &[qemu::Step] = &[
         text: "restarting through",
     },
     PANIC_SECOND_BOOT[0],
+    qemu::Step::Expect {
+        tag: "panic",
+        text: "sumi.panic=wait not understood",
+    },
     PANIC_SECOND_BOOT[1],
 ];
 
@@ -1066,7 +1075,7 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     for (name, cmdline, script) in [
         (
             "panic_halt",
-            format!("ktest={PANIC_PAGE_TEST} {PANIC_TEST_WAIT}"),
+            format!("ktest={PANIC_PAGE_TEST} {PANIC_TEST_WAIT} {PANIC_BAD_WORD}"),
             PANIC_HALT_BOOT,
         ),
         (

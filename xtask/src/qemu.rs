@@ -561,9 +561,10 @@ struct Script<'a> {
     /// Which steps are met (the `Seen` ones in any order).
     met: Vec<bool>,
     fail_on: &'a [(&'a str, &'a str)],
-    /// The kernel's `PANIC` line does not fail the run (ruling F11: only the panic page's
-    /// boots, which panic on purpose).
-    allow_panic: bool,
+    /// How many more of the kernel's `PANIC` lines may pass without failing the run: one if
+    /// the script allows a panic (ruling F11: only the panic page's boots, which panic on
+    /// purpose, once), else none. Any panic past it fails at once.
+    panics_allowed: usize,
 }
 
 impl<'a> Script<'a> {
@@ -573,7 +574,7 @@ impl<'a> Script<'a> {
             next: 0,
             met: vec![false; steps.len()],
             fail_on,
-            allow_panic,
+            panics_allowed: usize::from(allow_panic),
         };
         script.skip_met();
         script
@@ -588,8 +589,11 @@ impl<'a> Script<'a> {
 
     /// Feeds one serial line (ANSI stripped).
     fn feed(&mut self, line: &str) -> Progress {
-        if !self.allow_panic && line.trim_start().starts_with("PANIC") {
-            return Progress::Failed(format!("kernel panic: {}", line.trim()));
+        if line.trim_start().starts_with("PANIC") {
+            if self.panics_allowed == 0 {
+                return Progress::Failed(format!("kernel panic: {}", line.trim()));
+            }
+            self.panics_allowed -= 1;
         }
         if let Some((tag, text)) = self
             .fail_on
@@ -681,10 +685,10 @@ impl<'a> Script<'a> {
 /// serial output line by line (to `console`, ANSI stripped for matching), and walks `script`: the
 /// `Expect` and `Monitor` steps in order, the `Seen` steps in any. `Monitor` steps go to the
 /// QEMU monitor at `monitor` (a unix socket `cmd` opens; connected to at the first such step).
-/// Fails at once on a `PANIC` line (unless `allow_panic`) or a line matching any `fail_on`
-/// `(tag, text)`, if QEMU exits first, if a monitor command fails, if a step bounded by a
-/// `Within` step is late, or after `timeout`; the error names the steps it was waiting for and
-/// quotes the last 40 lines. QEMU is killed when done.
+/// Fails at once on a `PANIC` line (any past the first, if `allow_panic`) or a line matching
+/// any `fail_on` `(tag, text)`, if QEMU exits first, if a monitor command fails, if a step
+/// bounded by a `Within` step is late, or after `timeout`; the error names the steps it was
+/// waiting for and quotes the last 40 lines. QEMU is killed when done.
 pub fn run_until(
     mut cmd: Command,
     script: &[Step],
@@ -971,6 +975,16 @@ mod tests {
         assert_eq!(s.feed("PANIC: deliberate at x.rs:1"), Progress::Waiting);
         assert_eq!(s.feed("  0.300  initrd   3 files"), Progress::Waiting);
         assert_eq!(s.feed("  0.400  init     hello"), Progress::Done);
+        // Only the one expected panic: a second (the next boot's, say) fails the run at once.
+        let mut s = Script::new(SCRIPT, &[], true);
+        assert_eq!(s.feed("PANIC: deliberate at x.rs:1"), Progress::Waiting);
+        assert!(matches!(
+            s.feed("PANIC: assertion failed at y.rs:2"),
+            Progress::Failed(_)
+        ));
+        let mut s = Script::new(SCRIPT, &[], true);
+        assert_eq!(s.feed("PANIC: deliberate at x.rs:1"), Progress::Waiting);
+        assert!(matches!(s.feed("PANIC (nested)"), Progress::Failed(_)));
         let fail_on: &[(&str, &str)] = &[("", "still holds")];
         let mut s = Script::new(SCRIPT, fail_on, true);
         assert!(matches!(

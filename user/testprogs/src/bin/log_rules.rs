@@ -3,8 +3,8 @@
 //! name as the tag, whatever it writes; levels outside the four are refused; text is made safe
 //! for one line; a long line is cut at `LOG_TEXT_MAX` bytes into records with one time; the
 //! reader's rights hold, and the source's (for readers and the kept panic report); at most
-//! `LOG_READERS_MAX` readers live at a time; and a buffer that holds no record is refused. Exits with 0 if every rule held, otherwise
-//! with the number of the first check that failed.
+//! `LOG_READERS_MAX` readers live at a time; and a buffer that holds no record is refused.
+//! Exits with 0 if every rule held, otherwise with the number of the first check that failed.
 //!
 //! Its bootstrap passes the debug log as `debug_log` and the log source as `log_source`.
 #![no_std]

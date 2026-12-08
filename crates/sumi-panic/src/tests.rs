@@ -426,3 +426,76 @@ fn kept_record_rejects_every_truncated_length() {
     bad[28..32].copy_from_slice(&crc.to_le_bytes());
     assert!(decode(&bad).is_none());
 }
+
+/// A small seeded generator for the random test (no external crates).
+struct XorShift(u64);
+
+impl XorShift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+#[test]
+fn random_kept_pages_never_panic() {
+    // The kept page is whatever RAM the last boot or the firmware left: 10 000 seeded inputs,
+    // a third random bytes, a third valid records with bytes bent, a third with a good magic,
+    // length and checksum over random text (so `decode` gets as far as its UTF-8 check). Never
+    // a panic; a record it accepts is within bounds and matches its checksum.
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+    let text = kept_text();
+    let mut valid = [0u8; KEPT_SIZE];
+    encode(&mut valid, 7, 8, &text);
+    let mut accepted = 0;
+    for i in 0..10_000 {
+        let mut page = [0u8; KEPT_SIZE];
+        match i % 3 {
+            0 => page.iter_mut().for_each(|b| *b = rng.next() as u8),
+            1 => {
+                page = valid;
+                for _ in 0..=rng.below(8) {
+                    let at = rng.below(KEPT_SIZE as u64) as usize;
+                    page[at] ^= 1 << rng.below(8);
+                }
+            }
+            _ => {
+                let len = rng.below(KEPT_TEXT_MAX as u64 + 1) as usize;
+                for b in &mut page[32..32 + len] {
+                    // Mostly ASCII, sometimes any byte, so some texts are valid UTF-8.
+                    *b = if rng.below(16) == 0 {
+                        rng.next() as u8
+                    } else {
+                        b' ' + rng.below(95) as u8
+                    };
+                }
+                page[0..8].copy_from_slice(&KEPT_MAGIC.to_le_bytes());
+                page[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+                let crc = crc32(&page[32..32 + len]);
+                page[28..32].copy_from_slice(&crc.to_le_bytes());
+            }
+        }
+        if let Some(view) = decode(&page) {
+            accepted += 1;
+            assert!(view.text.len() <= KEPT_TEXT_MAX);
+            assert_eq!(
+                crc32(view.text.as_bytes()).to_le_bytes(),
+                page[28..32],
+                "input {i}"
+            );
+            for label in ["what", "where", "core", "build"] {
+                if let Some(value) = view.field(label) {
+                    let _ = short_location(value);
+                }
+            }
+        }
+    }
+    // The third kind gets through when its text is valid UTF-8: the check is reached.
+    assert!(accepted > 0);
+}

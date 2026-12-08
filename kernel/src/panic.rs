@@ -8,7 +8,8 @@
 //! (`klog::panic_print`, which takes the log lock over from a halted holder and the framebuffer
 //! back from whoever has it). Then it waits for a key, or counts down (`sumi.panic=`), and
 //! restarts the machine (`panic_page::wait_and_restart`). A panic on a second core meanwhile
-//! halts that core: the first panic is the one reported.
+//! halts that core: the first panic is the one reported. A nested panic (the report itself
+//! faulted) prints one line and restarts at once.
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -45,8 +46,12 @@ fn panic(info: &PanicInfo) -> ! {
         serial_println!("\nPANIC (nested)");
         #[cfg(feature = "ktest")]
         crate::qemu::exit(crate::qemu::QemuExit::Failure);
+        // Formatting or drawing the page failed: restart at once (consoles spec §8.2 promises
+        // a restart). The first panic wrote the kept page before it drew, so a fault while
+        // drawing still leaves the report for the next boot. `restart` takes no lock, maps
+        // nothing and allocates nothing.
         #[cfg(not(feature = "ktest"))]
-        halt();
+        crate::arch::x86_64::reset::restart();
     }
     let (stopped, running) = smp::stop_other_cores();
     if stopped | running != 0 {
@@ -72,14 +77,6 @@ fn panic(info: &PanicInfo) -> ! {
         crate::ktest::on_panic(info, running == 0, shown.drawn.whole());
     }
     crate::panic_page::wait_and_restart(shown)
-}
-
-/// Halts this CPU for good (interrupts are off; the loop resumes after an NMI).
-#[cfg(not(feature = "ktest"))]
-fn halt() -> ! {
-    loop {
-        x86_64::instructions::hlt();
-    }
 }
 
 #[cfg(feature = "ktest")]

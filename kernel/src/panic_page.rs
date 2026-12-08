@@ -134,6 +134,8 @@ unsafe fn kept_bytes(phys: u64) -> &'static mut [u8; KEPT_SIZE] {
 pub fn init() {
     let cmdline = boot::cmdline();
     BOOT_ID.store(time::rdtsc(), Ordering::Relaxed);
+    // The kept report first: its warning is the boot log's second line whatever else is wrong.
+    init_kept(cmdline);
     if let Some(value) = word(cmdline, "sumi.panic=") {
         match behaviour_value(value) {
             Some(b) => BEHAVIOUR.store(b, Ordering::Relaxed),
@@ -143,6 +145,11 @@ pub fn init() {
             ),
         }
     }
+}
+
+/// The kept report's part of [`init`]: `sumi.panic_keep=`, the page's check, and the report
+/// from the last boot.
+fn init_kept(cmdline: &str) {
     let phys = match word(cmdline, "sumi.panic_keep=") {
         None => KEEP_DEFAULT,
         Some(value) => match keep_value(value) {
@@ -324,19 +331,34 @@ fn columns() -> usize {
     })
 }
 
-/// Serial, as a page output: plain text.
-struct SerialPage(usize);
+/// Serial, as a page output: plain text, each line without the spaces at its right edge (the
+/// status row is padded to the screen's width).
+struct SerialPage {
+    columns: usize,
+    /// Spaces written by the page but not yet to serial: only text after them on the same line
+    /// sends them.
+    spaces: usize,
+}
 
 impl PageOut for SerialPage {
     fn columns(&self) -> usize {
-        self.0
+        self.columns
     }
 
     fn span(&mut self, _role: Role, text: &str) {
-        serial::write_bytes(text.as_bytes());
+        let kept = text.trim_end_matches(' ');
+        if !kept.is_empty() {
+            for _ in 0..self.spaces {
+                serial::write_bytes(b" ");
+            }
+            serial::write_bytes(kept.as_bytes());
+            self.spaces = 0;
+        }
+        self.spaces += text.len() - kept.len();
     }
 
     fn end_line(&mut self) {
+        self.spaces = 0;
         serial::write_bytes(b"\n");
     }
 
@@ -410,7 +432,7 @@ pub fn show(info: &PanicInfo, others_halted: bool) -> Shown {
         behaviour: behaviour(),
     };
     let columns = columns();
-    sumi_panic::page(&report, &mut SerialPage(columns));
+    sumi_panic::page(&report, &mut SerialPage { columns, spaces: 0 });
     if let Some(phys) = kept_page() {
         let mut text = TextOut::new(&mut bufs.kept, columns);
         sumi_panic::page(&report, &mut text);
@@ -605,6 +627,9 @@ const KBC_OUTPUT_FULL: u8 = 1 << 0;
 const KBC_AUX: u8 = 1 << 5;
 /// Status bit: the controller has not taken the last byte written to it.
 const KBC_INPUT_FULL: u8 = 1 << 1;
+/// The least one turn of a loop that reads a keyboard-controller port takes (for
+/// `time::SpinDeadline`).
+const PORT_SPIN_NS_MIN: u64 = 50;
 /// Controller command: enable the first port (the keyboard).
 const KBC_ENABLE_KEYBOARD: u8 = 0xAE;
 
@@ -621,11 +646,8 @@ fn prepare_keyboard() {
     if inb(KBC_STATUS) == 0xFF {
         return; // No controller.
     }
-    let begin = time::nanos_since_boot();
-    while inb(KBC_STATUS) & KBC_INPUT_FULL != 0 {
-        if time::nanos_since_boot().saturating_sub(begin) > 10_000_000 {
-            break;
-        }
+    let mut deadline = time::SpinDeadline::after(10_000_000, PORT_SPIN_NS_MIN);
+    while inb(KBC_STATUS) & KBC_INPUT_FULL != 0 && !deadline.passed() {
         core::hint::spin_loop();
     }
     // SAFETY: the controller's command port; enabling the first port changes nothing else.
@@ -651,15 +673,18 @@ fn key_pressed() -> bool {
 }
 
 /// Waits as `sumi.panic=` says, then restarts: for a key (polling the keyboard controller,
-/// interrupts off), or until the countdown ends (redrawing the last line each second). Logs
-/// `panic  page drawn, waiting for a key` or `panic  page drawn, restarting in N s or at a
-/// key` on serial first.
+/// interrupts off), or until the countdown ends (redrawing the last line each second). Once
+/// the controller is drained, and before it waits, logs `panic  page drawn, waiting for a
+/// key` or `panic  page drawn, restarting in N s or at a key` on serial.
 pub fn wait_and_restart(shown: Shown) -> ! {
     let Shown {
         mut screen,
         behaviour,
         ..
     } = shown;
+    // Ready for a key before saying so: the drain drops what was waiting, so a key pressed
+    // once the line is out (a test's `sendkey`, a user who reads it) is never eaten.
+    prepare_keyboard();
     let drawn = if screen.is_some() {
         "page drawn"
     } else {
@@ -672,8 +697,14 @@ pub fn wait_and_restart(shown: Shown) -> ! {
             format_args!("{drawn}, restarting in {seconds} s or at a key"),
         ),
     }
-    prepare_keyboard();
-    let begin = time::nanos_since_boot();
+    // Bounded by turns too, so the countdown ends even if the clock is not running.
+    let mut deadline = match behaviour {
+        Behaviour::Reboot { seconds } => Some(time::SpinDeadline::after(
+            u64::from(seconds) * 1_000_000_000,
+            PORT_SPIN_NS_MIN,
+        )),
+        Behaviour::Halt => None,
+    };
     let mut left_shown = match behaviour {
         Behaviour::Reboot { seconds } => seconds,
         Behaviour::Halt => 0,
@@ -682,8 +713,11 @@ pub fn wait_and_restart(shown: Shown) -> ! {
         if key_pressed() {
             break;
         }
-        if let Behaviour::Reboot { seconds } = behaviour {
-            let elapsed = time::nanos_since_boot().saturating_sub(begin) / 1_000_000_000;
+        if let (Behaviour::Reboot { seconds }, Some(deadline)) = (behaviour, deadline.as_mut()) {
+            if deadline.passed() {
+                break;
+            }
+            let elapsed = deadline.elapsed_ns() / 1_000_000_000;
             let Some(left) = u64::from(seconds).checked_sub(elapsed).filter(|&l| l > 0) else {
                 break;
             };
