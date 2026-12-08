@@ -239,7 +239,7 @@ mod tests {
             b"",
         )
         .expect("it loads");
-        let before = job.usage();
+        let (before, held) = (job.usage(), crate::mm::heap::held(&job));
         // The first thread is charged with the process.
         assert_eq!(before.threads, 1);
         let thread = sched::new_user_thread(prepared.process().clone(), 0x40_0000, 0x1000, 0, 16)
@@ -250,9 +250,13 @@ mod tests {
             with.frames,
             before.frames + crate::mm::kstack::STACK_SIZE / 4096
         );
+        // Its share of the thread table, and the pages its parts take (no more than their
+        // headroom).
+        let taken = crate::mm::heap::held(&job) - held;
+        assert!(taken <= sched::user_thread_headroom());
         assert_eq!(
             with.kernel_bytes,
-            before.kernel_bytes + sched::user_thread_bytes()
+            before.kernel_bytes + sched::THREAD_TABLE_SHARE + taken
         );
         drop(thread);
         assert_eq!(job.usage(), before);

@@ -41,17 +41,17 @@ use core::fmt;
 
 use sumi_abi::Error;
 
-use super::job::{Charge, ChargeKind, Job, entry_bytes};
+use super::job::{Job, entry_headroom};
 use super::memory::{MemoryObject, Pinned};
 use crate::arch::x86_64::pci;
 use crate::mm::heap;
 use crate::sync::IrqSpinLock;
 
-/// What a [`Dma`] is charged: itself in its `Arc`.
-pub const DMA_BYTES: u64 = heap::arc_bytes::<Dma>();
+/// The headroom of a [`Dma`]: itself in its `Arc` (`mm::heap::charging`).
+pub const DMA_HEADROOM: u64 = heap::arc_headroom::<Dma>();
 
-/// What one pin is charged: its entry in the list (a node of its own, freed with the pin).
-pub const PIN_BYTES: u64 = entry_bytes::<Pin>();
+/// The headroom of one pin: its entry in the list (a node of its own, freed with the pin).
+pub const PIN_HEADROOM: u64 = entry_headroom::<Pin>();
 
 /// How many PCI functions there are: every `bdf` up to 0xFFFF.
 const FUNCTIONS: usize = 0x1_0000;
@@ -65,15 +65,12 @@ pub struct Dma {
     bdf: u16,
     /// The memory objects pinned to it, in no order.
     pins: IrqSpinLock<LinkedList<Pin>>,
-    /// [`DMA_BYTES`], to the job of the process that created it.
-    _charge: Charge,
 }
 
-/// A memory object pinned to a [`Dma`], with its record's charge ([`PIN_BYTES`], to the job
-/// of the process that pinned it).
+/// A memory object pinned to a [`Dma`]; its record is allocated for the job of the process
+/// that pinned it ([`PIN_HEADROOM`]).
 struct Pin {
     pinned: Pinned,
-    _charge: Charge,
 }
 
 impl fmt::Debug for Dma {
@@ -90,24 +87,25 @@ fn owned_bit(bdf: u16) -> (usize, u64) {
 }
 
 impl Dma {
-    /// The DMA object of function `bdf`, charged to `job`: `Invalid` if `bdf` passes 0xFFFF,
+    /// The DMA object of function `bdf`, allocated for `job`: `Invalid` if `bdf` passes 0xFFFF,
     /// `NoMemory` if `job` has no room, `Busy` while a live one exists for the function.
     pub fn create(job: &Arc<Job>, bdf: u64) -> Result<Arc<Dma>, Error> {
         let bdf = u16::try_from(bdf).map_err(|_| Error::Invalid)?;
-        let charge = Job::charge(job, ChargeKind::KernelBytes, DMA_BYTES)?;
-        {
-            let mut owned = OWNED.lock();
-            let (word, bit) = owned_bit(bdf);
-            if owned[word] & bit != 0 {
-                return Err(Error::Busy);
+        heap::charging(job, DMA_HEADROOM, || {
+            {
+                let mut owned = OWNED.lock();
+                let (word, bit) = owned_bit(bdf);
+                if owned[word] & bit != 0 {
+                    return Err(Error::Busy);
+                }
+                owned[word] |= bit;
             }
-            owned[word] |= bit;
-        }
-        Ok(Arc::new(Dma {
-            bdf,
-            pins: IrqSpinLock::new(LinkedList::new()),
-            _charge: charge,
-        }))
+            // Its `Drop` frees the function again.
+            Ok(Arc::new(Dma {
+                bdf,
+                pins: IrqSpinLock::new(LinkedList::new()),
+            }))
+        })?
     }
 
     /// Whether `object` is pinned here.
@@ -118,13 +116,20 @@ impl Dma {
             .any(|pin| Arc::ptr_eq(pin.pinned.object(), object))
     }
 
-    /// Pins `object` here, its record charged to `job`: `NoMemory` if `job` has no room;
+    /// Pins `object` here, its record allocated for `job`: `NoMemory` if `job` has no room;
     /// `Invalid` if it is pinned here already, is physical, or has an executable mapping
-    /// anywhere (see `memory`). The check that it is not pinned here and the pin are one step
-    /// under the list's lock.
+    /// anywhere (see `memory`). The pin and its list node are made first, with no lock held, so
+    /// that allocating can fail (`NoMemory`) and nothing is allocated under the list's lock;
+    /// the check that the object is not pinned here and the linking are one step under it. A
+    /// pin found to be a second one is dropped, after the lock.
     pub fn pin(&self, object: &Arc<MemoryObject>, job: &Arc<Job>) -> Result<(), Error> {
-        // Declared before the guard, so that on an error it is released after the lock.
-        let charge = Job::charge(job, ChargeKind::KernelBytes, PIN_BYTES)?;
+        let pinned = object.pin()?;
+        // Declared before the guard, so that on an error it is dropped after the lock.
+        let mut one = heap::charging(job, PIN_HEADROOM, || {
+            let mut one = LinkedList::new();
+            one.push_back(Pin { pinned });
+            one
+        })?;
         let mut pins = self.pins.lock();
         if pins
             .iter()
@@ -132,13 +137,7 @@ impl Dma {
         {
             return Err(Error::Invalid);
         }
-        let pinned = object.pin()?;
-        // The node is a small allocation, charged above (`PIN_BYTES`), as other kernel
-        // objects' are.
-        pins.push_back(Pin {
-            pinned,
-            _charge: charge,
-        });
+        pins.append(&mut one);
         Ok(())
     }
 
@@ -344,7 +343,8 @@ pub(crate) mod tests {
         assert!(weak.upgrade().is_none());
         // The function is free again.
         drop(Dma::create(&job, DISK).expect("free again"));
-        drop(p);
+        // A block a weak reference still names stays charged to its job: let go of them.
+        drop((p, weak));
         assert_eq!(job.usage(), JobLimits::default());
     });
 
@@ -375,7 +375,8 @@ pub(crate) mod tests {
         );
         assert_eq!(command() & pci::COMMAND_BUS_MASTER, 0);
         assert!(watch.upgrade().is_none() && weak.upgrade().is_none());
-        drop(p);
+        // A block a weak reference still names stays charged to its job: let go of them.
+        drop((p, watch, weak));
         assert_eq!(job.usage(), JobLimits::default());
     });
 

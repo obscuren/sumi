@@ -109,8 +109,10 @@ pub const NSD_CAP_KERNEL_BYTES: u64 = 8 << 20;
 ///   [`SCOPE_NODE_BYTES`]), times 1.6 because the heap's real use runs above the bytes counted
 ///   (trust assumption 9), in pages, plus 512 for its image, stack and the heap's base.
 /// - Kernel bytes: a full handle table ([`HANDLE_TABLE`]) at the most one handle may cost its
-///   job ([`KERNEL_BYTES_PER_HANDLE_MAX`](sumi_abi::KERNEL_BYTES_PER_HANDLE_MAX)), plus 1 MiB
-///   for its process, thread, address space and messages in flight.
+///   job ([`KERNEL_BYTES_PER_HANDLE_MAX`](sumi_abi::KERNEL_BYTES_PER_HANDLE_MAX), in heap
+///   blocks), plus 1 MiB for its process, thread, address space and messages in flight, the
+///   page per size of object the kernel charges whole, and the headroom a call in progress
+///   holds (a few pages: `job_usage` counts whole heap pages).
 ///
 /// A host test checks both against [`NSD_CAP_FRAMES`] and [`NSD_CAP_KERNEL_BYTES`].
 pub const fn nsd_reserve() -> (u64, u64) {

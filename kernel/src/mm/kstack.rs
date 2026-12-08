@@ -100,7 +100,8 @@ pub fn alloc() -> Option<KernelStack> {
         }
     }
     if mapped < STACK_SIZE {
-        SLOTS.lock().free.push(slot);
+        // The kernel's list, whoever frees the stack: never grown for a charging scope's job.
+        crate::mm::heap::for_kernel(|| SLOTS.lock().free.push(slot));
         return None;
     }
     Some(KernelStack {

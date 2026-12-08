@@ -74,19 +74,20 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use sumi_abi::{Error, SIG_SIGNALED, TIMERS_PER_PROCESS};
 use x86_64::instructions::interrupts;
 
-use super::job::{Charge, ChargeKind, Job};
-use super::wait::{OBSERVER_LIST_BYTES, ObserverList, WaiterList};
+use super::job::Job;
+use super::wait::{OBSERVER_LIST_HEADROOM, ObserverList, WaiterList};
 use crate::mm::heap;
 use crate::sched::timer::{self as queue, TimerNode};
 use crate::sync::IrqSpinLock;
 use crate::time;
 
-/// What a [`Timer`] is charged: itself in its `Arc`, its observer list, and its creator's
-/// [`TimerCount`], which it may keep allocated once the creator is gone.
-pub const TIMER_BYTES: u64 = heap::arc_bytes::<Timer>() + OBSERVER_LIST_BYTES + TIMER_COUNT_BYTES;
+/// The headroom of a [`Timer`]: itself in its `Arc`, and its observer list. Its creator's
+/// [`TimerCount`], which it may keep allocated once the creator is gone, stays on the
+/// creator's job's page, which that job holds until then.
+pub const TIMER_HEADROOM: u64 = heap::arc_headroom::<Timer>() + OBSERVER_LIST_HEADROOM;
 
-/// What a [`TimerCount`] takes in its `Arc` (charged with its process).
-pub const TIMER_COUNT_BYTES: u64 = heap::arc_bytes::<TimerCount>();
+/// The headroom of a [`TimerCount`] in its `Arc` (made with its process).
+pub const TIMER_COUNT_HEADROOM: u64 = heap::arc_headroom::<TimerCount>();
 
 /// How many timers a process has alive, at most [`TIMERS_PER_PROCESS`] (see "How many"):
 /// shared between the process and the timers it made, each of which holds one until it dies.
@@ -142,8 +143,6 @@ pub struct Timer {
     waiters: WaiterList,
     /// The observations of the timer (`wait_async` for `SIG_SIGNALED`).
     observers: Arc<ObserverList>,
-    /// [`TIMER_BYTES`], to the job of the process that created it.
-    _charge: Charge,
     /// Its place in its creator's [`TimerCount`], until it dies.
     _slot: TimerSlot,
 }
@@ -172,24 +171,24 @@ impl fmt::Debug for Timer {
 }
 
 impl Timer {
-    /// A disarmed timer, charged ([`TIMER_BYTES`]) to `job`, holding one of `count` (its
+    /// A disarmed timer, allocated for `job` ([`TIMER_HEADROOM`]), holding one of `count` (its
     /// creator's) until it dies. `NoMemory` if `job` has no room or `count` is at
     /// [`TIMERS_PER_PROCESS`].
     pub fn new(job: &Arc<Job>, count: &Arc<TimerCount>) -> Result<Arc<Timer>, Error> {
         let slot = TimerCount::take(count)?;
-        let charge = Job::charge(job, ChargeKind::KernelBytes, TIMER_BYTES)?;
-        Ok(Arc::new_cyclic(|me| Timer {
-            state: IrqSpinLock::new(State {
-                generation: 0,
-                fired: false,
-            }),
-            current: AtomicU64::new(0),
-            node: UnsafeCell::new(TimerNode::for_timer(me.clone())),
-            waiters: WaiterList::new(),
-            observers: ObserverList::new(),
-            _charge: charge,
-            _slot: slot,
-        }))
+        heap::charging(job, TIMER_HEADROOM, || {
+            Arc::new_cyclic(|me| Timer {
+                state: IrqSpinLock::new(State {
+                    generation: 0,
+                    fired: false,
+                }),
+                current: AtomicU64::new(0),
+                node: UnsafeCell::new(TimerNode::for_timer(me.clone())),
+                waiters: WaiterList::new(),
+                observers: ObserverList::new(),
+                _slot: slot,
+            })
+        })
     }
 
     /// Clears `SIG_SIGNALED` and arms the timer for `deadline` (absolute, nanoseconds since
@@ -475,6 +474,8 @@ mod tests {
         assert!(spawn_into.pids().is_empty());
         assert_eq!(spawn_into.usage(), JobLimits::default());
         drop(spawn_into);
+        // A job goes once its last page lets go of it (the deferred releases, settled here).
+        crate::mm::heap::settle_releases();
         assert_eq!(job.usage(), JobLimits::default());
     });
 
@@ -851,7 +852,8 @@ mod tests {
         // Dropped after the lock (a process must not be let go of under one).
         let closer = CLOSER.lock().take();
         drop(closer);
-        drop(p);
+        // A block a weak reference still names stays charged to its job: let go of them.
+        drop((p, weak));
         assert_eq!(job.usage(), JobLimits::default());
     });
 

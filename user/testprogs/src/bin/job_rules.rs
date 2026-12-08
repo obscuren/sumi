@@ -10,8 +10,9 @@
 #![no_main]
 
 use sumi_rt::{
-    APP_JOB_RIGHTS, Error, Handle, JOB_NEW_APP, JobLimits, PRIORITY_MAX, bootstrap, handle_close,
-    handle_duplicate, job_create, job_info, job_info_raw, job_usage, job_usage_raw, rights,
+    APP_JOB_RIGHTS, Error, Handle, JOB_KERNEL_BYTES_MIN, JOB_NEW_APP, JobLimits, PRIORITY_MAX,
+    bootstrap, handle_close, handle_duplicate, job_create, job_info, job_info_raw, job_usage,
+    job_usage_raw, rights,
 };
 
 macro_rules! check {
@@ -131,14 +132,37 @@ fn run(log: Handle, job: Handle) -> Result<(), i64> {
         create(
             job,
             JobLimits {
-                kernel_bytes: 4096,
-                reserve_kernel_bytes: 4097,
+                kernel_bytes: JOB_KERNEL_BYTES_MIN,
+                reserve_kernel_bytes: JOB_KERNEL_BYTES_MIN + 1,
                 ..JobLimits::UNLIMITED
             },
         )
         .map(close_one)
             == Err(Error::Invalid)
     );
+    // A kernel-bytes cap below the smallest a job may have is Invalid too; that smallest is
+    // fine.
+    check!(
+        39,
+        create(
+            job,
+            JobLimits {
+                kernel_bytes: JOB_KERNEL_BYTES_MIN - 1,
+                ..JobLimits::UNLIMITED
+            },
+        )
+        .map(close_one)
+            == Err(Error::Invalid)
+    );
+    let least = create(
+        job,
+        JobLimits {
+            kernel_bytes: JOB_KERNEL_BYTES_MIN,
+            ..JobLimits::UNLIMITED
+        },
+    )
+    .map_err(|_| 40)?;
+    close(&[least]);
     // A reserve equal to the job's own cap is fine.
     let exact = create(
         job,

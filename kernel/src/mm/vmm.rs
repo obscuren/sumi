@@ -45,7 +45,7 @@ use crate::arch::x86_64::{percpu, tlb};
 use crate::boot;
 use crate::klog::kok;
 use crate::mm::{heap, pmm};
-use crate::object::job::{Charge, ChargeKind, Job, entry_bytes};
+use crate::object::job::{Charge, ChargeKind, Job, entry_headroom};
 use crate::object::memory::{MappedObject, MemoryObject};
 use crate::sync::IrqSpinLock;
 
@@ -124,14 +124,13 @@ pub struct AddressSpace {
 /// (the address space itself moves, into its process), so that the scheduler reaches it through
 /// a [`Root`] without the address-space lock. An `Arc`, not a `Box`: a `Box` would claim unique
 /// access to the mask whenever the address space is borrowed mutably, while other cores update
-/// it. Its kernel heap ([`ACTIVE_BYTES`]) is charged to the address space's job.
+/// it. It is allocated for the address space's job ([`ACTIVE_HEADROOM`]).
 struct Active {
     cores: Arc<AtomicU64>,
-    _charge: Charge,
 }
 
-/// The kernel heap of an address space's [`Active`] mask: an `Arc` allocation of one `u64`.
-const ACTIVE_BYTES: u64 = heap::arc_bytes::<AtomicU64>();
+/// The headroom of an address space's [`Active`] mask: an `Arc` allocation of one `u64`.
+const ACTIVE_HEADROOM: u64 = heap::arc_headroom::<AtomicU64>();
 
 /// What a memory-object mapping allows besides reading. Never writing and executing both
 /// (W^X), nor, across mappings, one object writable in one and executable in another (see
@@ -147,12 +146,11 @@ pub enum Access {
 struct Mapping {
     start: u64,
     object: MappedObject,
-    /// This record's list entry ([`MAPPING_BYTES`]), charged to the address space's job.
-    _charge: Charge,
 }
 
-/// The kernel heap one mapping record takes: its list entry.
-const MAPPING_BYTES: u64 = entry_bytes::<Mapping>();
+/// The headroom of one mapping record, allocated for the address space's job: its list
+/// entry.
+const MAPPING_HEADROOM: u64 = entry_headroom::<Mapping>();
 
 /// The PML4 of a user address space and its set of active cores, to make it the active one
 /// with [`switch_to`]. Valid while that address space lives.
@@ -326,8 +324,8 @@ impl AddressSpace {
     /// kernel. `None` if there is no free frame for its PML4, or the job has no room for it.
     pub fn new_user(job: &Arc<Job>) -> Option<AddressSpace> {
         let charge = Job::charge(job, ChargeKind::Frames, 1).ok()?;
-        let active_charge = Job::charge(job, ChargeKind::KernelBytes, ACTIVE_BYTES).ok()?;
-        // On `None` the charges are dropped, released.
+        let cores = heap::charging(job, ACTIVE_HEADROOM, || Arc::new(AtomicU64::new(0))).ok()?;
+        // On `None` the charge and the mask are dropped, released.
         let pml4 = try_alloc_table()?;
         let kernel = kernel().lock();
         // SAFETY: `pml4` is freshly allocated (no other reference); the kernel PML4 is only
@@ -344,10 +342,7 @@ impl AddressSpace {
         Some(AddressSpace {
             pml4,
             frames: Some(charge),
-            active: Some(Active {
-                cores: Arc::new(AtomicU64::new(0)),
-                _charge: active_charge,
-            }),
+            active: Some(Active { cores }),
             mappings: LinkedList::new(),
         })
     }
@@ -579,16 +574,17 @@ impl AddressSpace {
         // so that it is writable and executable at once. On error it is dropped (with `entry`
         // once that holds it) after the pages are out again.
         let mapped = object.mapped(access).map_err(|_| MapError::WriteExecute)?;
-        let charge = Job::charge(frames.job(), ChargeKind::KernelBytes, MAPPING_BYTES)
-            .map_err(|_| MapError::OutOfMemory)?;
-        // The list entry is allocated here, after its charge; it joins `mappings` once every
-        // page is in.
-        let mut entry = LinkedList::new();
-        entry.push_back(Mapping {
-            start,
-            object: mapped,
-            _charge: charge,
-        });
+        // The list entry is allocated here, for the address space's job; it joins `mappings`
+        // once every page is in.
+        let mut entry = heap::charging(frames.job(), MAPPING_HEADROOM, || {
+            let mut entry = LinkedList::new();
+            entry.push_back(Mapping {
+                start,
+                object: mapped,
+            });
+            entry
+        })
+        .map_err(|_| MapError::OutOfMemory)?;
         let mut flags = PageTableFlags::PRESENT
             | PageTableFlags::USER_ACCESSIBLE
             | match access {
@@ -834,6 +830,7 @@ mod tests {
     use crate::boot;
     use crate::ktest::ktest;
     use crate::mm::pmm;
+    use crate::object::job::KERNEL_BYTES_MIN;
     use crate::object::memory::MemoryObject;
     use sumi_abi::{Error, JobLimits};
 
@@ -1067,10 +1064,12 @@ mod tests {
         // The object pays for its frames; each mapping space pays for its tables and its
         // records.
         assert_eq!(owner.usage().frames, 2);
+        // Its records hold whole heap pages, and it is charged exactly those.
         assert_eq!(
             (mapper.usage().frames, mapper.usage().kernel_bytes),
-            (2 * 4, 2 * (MAPPING_BYTES + ACTIVE_BYTES))
+            (2 * 4, heap::held(&mapper))
         );
+        assert!(heap::held(&mapper) > 0);
         // No mapping over another, whoever owns the page.
         let over =
             |s: &mut AddressSpace, va: u64| s.map_object(VirtAddr::new(va), &vmo, Access::Read);
@@ -1099,10 +1098,7 @@ mod tests {
         assert_eq!(a.translate(at_a + 0x1000u64), None);
         assert_eq!(pmm::free_frames(), frames_before);
         assert_eq!(owner.usage().frames, 2);
-        assert_eq!(
-            mapper.usage().kernel_bytes,
-            MAPPING_BYTES + 2 * ACTIVE_BYTES
-        );
+        assert_eq!(mapper.usage().kernel_bytes, heap::held(&mapper));
         assert_eq!(vmo.mappings(), 1);
         // Dropping a space with the object still mapped frees its tables, not the object's
         // frames.
@@ -1210,25 +1206,29 @@ mod tests {
     ktest!(failed_map_object_leaves_nothing_mapped, {
         let owner = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
         let vmo = MemoryObject::create(&owner, 0x2000).expect("room");
-        // No room for the record.
+        // No room for the record: the job's cap is filled once the space is made.
         let no_heap = Job::new_child(
             &Job::root(),
             JobLimits {
-                kernel_bytes: MAPPING_BYTES - 1,
+                kernel_bytes: KERNEL_BYTES_MIN,
                 ..JobLimits::UNLIMITED
             },
             false,
         )
         .unwrap();
         let mut space = AddressSpace::new_user(&no_heap).expect("a PML4 frame");
+        let rest = KERNEL_BYTES_MIN - no_heap.usage().kernel_bytes;
+        let fill = Job::charge(&no_heap, ChargeKind::KernelBytes, rest).unwrap();
         let at = VirtAddr::new(0x1000_0000);
         assert_eq!(
             space.map_object(at, &vmo, Access::Read),
             Err(MapError::OutOfMemory)
         );
         assert_eq!(space.translate(at), None);
+        drop(fill);
         // Only the space's mask of active cores.
-        assert_eq!(no_heap.usage().kernel_bytes, ACTIVE_BYTES);
+        assert_eq!(no_heap.usage().kernel_bytes, heap::held(&no_heap));
+        assert_eq!(heap::held(&no_heap), heap::PAGE_BYTES);
         drop(space);
         // Room for the tables of the first page but not for the second page's table: the
         // object straddles a 2 MiB boundary, so its pages need different PTs. The first page
@@ -1251,7 +1251,7 @@ mod tests {
         assert_eq!(space.translate(at), None);
         assert_eq!(space.translate(at + 0x1000u64), None);
         assert_eq!(vmo.mappings(), 0);
-        assert_eq!(tight.usage().kernel_bytes, ACTIVE_BYTES);
+        assert_eq!(tight.usage().kernel_bytes, heap::held(&tight));
         assert_eq!(tight.usage().frames, 4);
         drop(space);
         assert_eq!(tight.usage(), JobLimits::default());

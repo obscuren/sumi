@@ -74,10 +74,50 @@ fn tests() -> &'static [KTest] {
 /// `kernel_stack_overflow`) belongs to the running test.
 static CURRENT: AtomicPtr<KTest> = AtomicPtr::new(core::ptr::null_mut());
 
+/// The tests whose kernel heap peaks (above what the kernel held as they began) were highest,
+/// highest first: what the kernel reserve must cover, test by test.
+static PEAKS: crate::sync::IrqSpinLock<[(&str, usize); 8]> =
+    crate::sync::IrqSpinLock::new([("", 0); 8]);
+
 fn run_one(t: &'static KTest) {
+    // Jobs an earlier test let go of are dropped first (their last pages hand them to the
+    // deferred-work thread), so they do not change this test's usages under it.
+    crate::mm::heap::settle_releases();
+    crate::mm::heap::reset_kernel_peak();
+    let (base, _) = crate::mm::heap::kernel_bytes();
     CURRENT.store(t as *const KTest as *mut KTest, Ordering::SeqCst);
     (t.f)();
     CURRENT.store(core::ptr::null_mut(), Ordering::SeqCst);
+    let (_, peak) = crate::mm::heap::kernel_bytes();
+    let mut peaks = PEAKS.lock();
+    if let Some(at) = peaks.iter().position(|&(_, p)| peak - base > p) {
+        let last = peaks.len() - 1;
+        peaks.copy_within(at..last, at + 1);
+        peaks[at] = (t.name, peak - base);
+    }
+    drop(peaks);
+    // A charging scope that outran its headroom is a kernel bug even when the test passed
+    // (the scope failed with `NoMemory`, which a test may have expected for other reasons):
+    // the count must stay 0 across the whole suite.
+    let overruns = crate::mm::heap::overruns();
+    if overruns != 0 {
+        serial_println!(
+            "test {} ... FAILED ({overruns} charging scopes outran their headroom)",
+            t.name
+        );
+        qemu::exit(QemuExit::Failure);
+    }
+}
+
+/// Logs the kernel's own heap pages (allocated outside any charging scope), now and at most
+/// since boot: what the kernel reserve must cover.
+fn log_kernel_heap(when: &str) {
+    let (now, peak) = crate::mm::heap::kernel_bytes();
+    serial_println!(
+        "ktest: kernel heap {when}: {} KiB held, at most {} KiB since boot",
+        now >> 10,
+        peak >> 10
+    );
 }
 
 /// Fails the boot if two tests share a name (selection by name would be ambiguous).
@@ -160,6 +200,7 @@ pub fn run(cmdline: &str) -> ! {
     }
 
     check_unique_names();
+    log_kernel_heap("before the tests");
     let should_panic = tests().iter().filter(|t| t.should_panic).count();
     serial_println!("ktest: should_panic_count {should_panic}");
 
@@ -171,6 +212,10 @@ pub fn run(cmdline: &str) -> ! {
         run_one(t);
         serial_println!("test {} ... ok", t.name);
         passed += 1;
+    }
+    log_kernel_heap("after the tests");
+    for (name, peak) in PEAKS.lock().iter().filter(|(_, p)| *p > 0) {
+        serial_println!("ktest: kernel heap peak {} KiB in {name}", peak >> 10);
     }
     serial_println!("ktest: {passed} passed");
     qemu::exit(QemuExit::Success)

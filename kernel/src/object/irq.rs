@@ -71,8 +71,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use sumi_abi::{Error, MsiInfo, SIG_SIGNALED};
 use x86_64::instructions::interrupts;
 
-use super::job::{Charge, ChargeKind, Job};
-use super::wait::{OBSERVER_LIST_BYTES, ObserverList, WaiterList};
+use super::job::Job;
+use super::wait::{OBSERVER_LIST_HEADROOM, ObserverList, WaiterList};
 use crate::arch::x86_64::trap::TrapFrame;
 use crate::arch::x86_64::vectors::{self, DEVICE_VECTORS};
 use crate::arch::x86_64::{acpi, apic, idt, ioapic, percpu};
@@ -80,8 +80,8 @@ use crate::mm::heap;
 use crate::sched::deferred;
 use crate::sync::{IrqSpinGuard, IrqSpinLock};
 
-/// What an [`Irq`] is charged: itself in its `Arc`, and its observer list.
-pub const IRQ_BYTES: u64 = heap::arc_bytes::<Irq>() + OBSERVER_LIST_BYTES;
+/// The headroom of an [`Irq`]: itself in its `Arc`, and its observer list.
+pub const IRQ_HEADROOM: u64 = heap::arc_headroom::<Irq>() + OBSERVER_LIST_HEADROOM;
 
 /// ISA lines the kernel owns: the PIT, the cascade, COM1.
 const KERNEL_LINES: [u8; 3] = [0, 2, 4];
@@ -109,8 +109,6 @@ pub struct Irq {
     waiters: WaiterList,
     /// The observations of the interrupt (`wait_async` for `SIG_SIGNALED`).
     observers: Arc<ObserverList>,
-    /// [`IRQ_BYTES`], to the job of the process that created it.
-    _charge: Charge,
 }
 
 impl fmt::Debug for Irq {
@@ -211,7 +209,11 @@ impl Irq {
             Source::Isa { gsi, .. } => Some(gsi),
             Source::Msi => None,
         };
-        let charge = Job::charge(job, ChargeKind::KernelBytes, IRQ_BYTES)?;
+        heap::charging(job, IRQ_HEADROOM, || Self::build(source, gsi, active_low))?
+    }
+
+    /// [`Irq::create`]'s object, in its charging scope.
+    fn build(source: Source, gsi: Option<u32>, active_low: bool) -> Result<Arc<Irq>, Error> {
         // Reserve the vector (and the GSI) first, under the table's lock.
         let vector = {
             let mut table = TABLE.lock();
@@ -234,7 +236,6 @@ impl Irq {
             pending: AtomicBool::new(false),
             waiters: WaiterList::new(),
             observers: ObserverList::new(),
-            _charge: charge,
         });
         let routed = {
             let mut table = TABLE.lock();
@@ -771,6 +772,16 @@ mod tests {
         interrupts::without_interrupts(|| fire_for_test(vector));
         assert_eq!(spurious(), before + 1);
         drop((weak, p));
-        assert_eq!(job.usage(), JobLimits::default());
+        // The thread frees the object's block (charged to the job) last, once its `Drop` has
+        // run: it may not have yet.
+        let start = time::nanos_since_boot();
+        while job.usage() != JobLimits::default() {
+            assert!(
+                time::nanos_since_boot() - start < 5 * SECOND,
+                "usage did not return: {:?}",
+                job.usage()
+            );
+            sched::yield_now();
+        }
     });
 }

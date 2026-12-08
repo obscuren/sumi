@@ -10,6 +10,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::runqueue::Link;
 use super::timer::TimerRef;
 use crate::arch::x86_64::context::{self, UserContext};
+use crate::mm::heap::ChargeContext;
 use crate::mm::kstack::{self, KernelStack};
 use crate::object::job::Charge;
 use crate::object::wait::{ExitSignal, Linked};
@@ -85,8 +86,10 @@ pub struct SchedState {
 }
 
 /// What a user thread is charged to its process's job while it lives (see
-/// `sched::new_user_thread`): its unit of `Threads`, its kernel stack's `Frames`, and the
-/// `KernelBytes` of everything but the thread object itself. Released once it is reaped.
+/// `sched::new_user_thread`): its unit of `Threads`, its kernel stack's `Frames`, and its
+/// share of the kernel's table of threads in `KernelBytes` (`sched::THREAD_TABLE_SHARE`: the
+/// table's pages are the kernel's, paid for by these shares). Released once it is reaped. Its
+/// heap objects are allocated for the job in its charging scope, and held by it until freed.
 pub type LiveCharges = [Charge; 3];
 
 /// The kernel stack of a thread, and where `context::switch` saved its stack pointer.
@@ -127,6 +130,8 @@ pub struct Thread {
     /// core switching it out, restored by the core switching it in after the `on_cpu`
     /// hand-off, like `stack`, and changed only by the thread itself (`set_fs_base`).
     user: UnsafeCell<Option<UserContext>>,
+    /// The charging scope its allocations are in, if any (`mm::heap::charging`).
+    pub charging: ChargeContext,
     /// In a system call body (ktest builds: see `sched::syscall_preemptions`).
     #[cfg(feature = "ktest")]
     pub in_syscall: AtomicBool,
@@ -145,9 +150,6 @@ pub struct Thread {
     /// The cores it has been switched in on, by bit.
     #[cfg(feature = "ktest")]
     pub ran_on: AtomicU64,
-    /// For a user thread: the thread object itself (`sched::thread_object_bytes`), charged to
-    /// its process's job until its last reference goes (a handle may outlive the thread).
-    _object: Option<Charge>,
     /// The core it was last switched in on (`u32::MAX`: never). Unlike `last_cpu`, which
     /// placement and stealing set to the core that will run it next.
     #[cfg(feature = "ktest")]
@@ -181,8 +183,6 @@ pub struct UserParts {
     pub process: Arc<Process>,
     /// Released when it is reaped.
     pub live: LiveCharges,
-    /// Released with the thread object.
-    pub object: Charge,
     pub context: UserContext,
 }
 
@@ -223,14 +223,13 @@ impl Thread {
         user: Option<UserParts>,
         idle: bool,
     ) -> Option<Arc<Thread>> {
-        let (process, charge, object, context) = match user {
+        let (process, charge, context) = match user {
             Some(UserParts {
                 process,
                 live,
-                object,
                 context,
-            }) => (Some(process), Some(live), Some(object), Some(context)),
-            None => (None, None, None, None),
+            }) => (Some(process), Some(live), Some(context)),
+            None => (None, None, None),
         };
         let exit = ExitSignal::new();
         let kstack = kstack::alloc()?;
@@ -264,6 +263,7 @@ impl Thread {
             }),
             link: UnsafeCell::new(Link::new()),
             user: UnsafeCell::new(context),
+            charging: ChargeContext::new(),
             #[cfg(feature = "ktest")]
             in_syscall: AtomicBool::new(false),
             #[cfg(feature = "ktest")]
@@ -278,7 +278,6 @@ impl Thread {
             ran_on: AtomicU64::new(0),
             #[cfg(feature = "ktest")]
             ran_last: AtomicU32::new(u32::MAX),
-            _object: object,
         }))
     }
 

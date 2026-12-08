@@ -13,8 +13,8 @@
 //!
 //! At most [`LOG_READERS_MAX`] readers are alive at a time, in the whole system (`NoMemory`
 //! past it): each takes a slot in [`READERS`] when made and gives it back when it dies (its
-//! last handle closed). Each is charged ([`LOG_READER_BYTES`]) to the job of the process that
-//! made it.
+//! last handle closed). Each is allocated for the job of the process that made it, which is
+//! charged the heap pages it takes (at most [`LOG_READER_HEADROOM`]).
 //!
 //! # Notifying
 //!
@@ -46,8 +46,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use sumi_abi::{Error, LOG_READERS_MAX, SIG_READABLE};
 
-use super::job::{Charge, ChargeKind, Job};
-use super::wait::{OBSERVER_LIST_BYTES, ObserverList, WaiterList};
+use super::job::Job;
+use super::wait::{OBSERVER_LIST_HEADROOM, ObserverList, WaiterList};
 use crate::log_ring;
 use crate::mm::heap;
 use crate::sync::IrqSpinLock;
@@ -72,8 +72,8 @@ impl LogSource {
     }
 }
 
-/// What a [`LogReader`] is charged: itself in its `Arc`, and its observer list.
-pub const LOG_READER_BYTES: u64 = heap::arc_bytes::<LogReader>() + OBSERVER_LIST_BYTES;
+/// The headroom of a [`LogReader`]: itself in its `Arc`, and its observer list.
+pub const LOG_READER_HEADROOM: u64 = heap::arc_headroom::<LogReader>() + OBSERVER_LIST_HEADROOM;
 
 /// The most bytes one round of [`LogReader::read`] copies through the kernel's buffer.
 const BOUNCE_BYTES: usize = 4096;
@@ -88,8 +88,6 @@ pub struct LogReader {
     observers: Arc<ObserverList>,
     /// Its slot in [`READERS`], until it dies.
     slot: usize,
-    /// [`LOG_READER_BYTES`], to the job of the process that made it.
-    _charge: Charge,
 }
 
 impl fmt::Debug for LogReader {
@@ -116,10 +114,14 @@ pub fn any_alive() -> bool {
 }
 
 impl LogReader {
-    /// A reader at sequence number 0, charged ([`LOG_READER_BYTES`]) to `job`. `NoMemory` if
-    /// `job` has no room or [`LOG_READERS_MAX`] readers are alive.
+    /// A reader at sequence number 0, allocated for `job` ([`LOG_READER_HEADROOM`]). `NoMemory`
+    /// if `job` has no room or [`LOG_READERS_MAX`] readers are alive.
     pub fn new(job: &Arc<Job>) -> Result<Arc<LogReader>, Error> {
-        let charge = Job::charge(job, ChargeKind::KernelBytes, LOG_READER_BYTES)?;
+        heap::charging(job, LOG_READER_HEADROOM, LogReader::make)?
+    }
+
+    /// [`LogReader::new`]'s reader, in its charging scope.
+    fn make() -> Result<Arc<LogReader>, Error> {
         let slot = {
             let mut readers = READERS.lock();
             let slot = readers
@@ -136,7 +138,6 @@ impl LogReader {
             waiters: WaiterList::new(),
             observers: ObserverList::new(),
             slot,
-            _charge: charge,
         });
         // The empty `Weak` it replaces owns no allocation: dropping it under the lock frees
         // nothing.
@@ -429,10 +430,9 @@ pub(crate) mod tests {
             .map(|_| LogReader::new(&job).expect("room for a reader"))
             .collect();
         assert!(matches!(LogReader::new(&job), Err(Error::NoMemory)));
-        assert_eq!(
-            job.usage().kernel_bytes,
-            LOG_READERS_MAX as u64 * LOG_READER_BYTES
-        );
+        // Charged the pages they take: no more than their headroom.
+        assert_eq!(job.usage().kernel_bytes, heap::held(&job));
+        assert!(job.usage().kernel_bytes <= LOG_READERS_MAX as u64 * LOG_READER_HEADROOM);
         readers.pop();
         let again = LogReader::new(&job).expect("room again");
         assert!(matches!(LogReader::new(&job), Err(Error::NoMemory)));

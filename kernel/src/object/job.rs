@@ -11,12 +11,16 @@
 //!
 //! # Accounting
 //!
-//! Whatever the kernel allocates on behalf of a process is charged *before* it is allocated,
-//! to the process's job, by [`Job::charge`]; if the charge does not fit, nothing is charged and
-//! the caller gets `NoMemory` without allocating. The returned [`Charge`] lives inside the
-//! object it pays for and releases exactly what it holds when it is dropped, so every charge is
-//! released once, when its object dies. A charge holds its job, so a job outlives everything
-//! charged to it.
+//! Whatever the kernel takes on behalf of a process is charged *before* it is taken, to the
+//! process's job; if the charge does not fit, nothing is charged and the caller gets
+//! `NoMemory` without allocating. Frames, process slots and threads are charged by
+//! [`Job::charge`]: the returned [`Charge`] lives inside the object it pays for and releases
+//! exactly what it holds when it is dropped, so every charge is released once, when its object
+//! dies. Kernel heap (`KernelBytes`) is charged by the heap itself, in whole pages: the
+//! objects a system call builds for a job are allocated in a charging scope for it, from the
+//! job's own slab pages, and the job is charged each page while it holds it (see "Jobs" in
+//! `mm::heap`: a scope first charges its headroom, the most pages it can take). A charge holds
+//! its job, and so do a job's heap pages, so a job outlives everything charged to it.
 //!
 //! Each job keeps two counters per [`ChargeKind`] (spec §4.2):
 //! - its **usage**, the real use of its whole subtree, raised and lowered at every level to the
@@ -63,9 +67,11 @@
 //!
 //! A job's own bookkeeping is charged too. Its lists of processes and of child jobs are linked
 //! lists, so each entry is an allocation of its own, made and freed with the process or job it
-//! names and paid for by that object's charge: a child job costs its parent [`JOB_BYTES`],
-//! and a process includes [`PID_ENTRY_BYTES`] in its own charge. So a job's usage returns
-//! exactly to where it was once a process or child job it gained is gone.
+//! names, in the same charging scope: a child job (its `Arc` and its entry) is allocated for its
+//! parent ([`JOB_HEADROOM`]), and a process's entry for its own job, with the process
+//! ([`PID_ENTRY_HEADROOM`]). So a job's usage returns to where it was once a process or child
+//! job it gained is gone (a child job once its last page has let go of it, through the
+//! deferred-work thread), but for pages that other objects still share.
 //!
 //! # The tree
 //!
@@ -107,14 +113,19 @@
 //!
 //! # Locks
 //!
-//! A job's lists lock is a leaf: nothing is taken under it, and nothing is dropped under it
-//! but the entry being unlinked. It is never taken in interrupt context: the drops that unlink
-//! a process or a child job (and release the charges that hold a job) all run in thread
-//! context, the deferred-work thread's among them (`sched::deferred`).
+//! A job's lists lock is a leaf but for the heap's: nothing is taken under it, and nothing is
+//! dropped under it but the entry being unlinked, whose free may give back the last object of
+//! a heap page (the heap's lock, then the accounts lock to release that page's charge, and
+//! for a job's last page the heap's list of jobs to release: leaves that take nothing). It is
+//! never taken in interrupt context: the drops that unlink a process or a child job (and
+//! release the charges that hold a job) all run in thread context, the deferred-work thread's
+//! among them (`sched::deferred`). A job's `Drop` (which takes its parent's lists lock) never
+//! runs inside a free: a job's last page hands its reference to the deferred-work thread.
 //!
-//! [`ACCOUNTS`] is a leaf too, and is never held together with a job's lists lock: charging
-//! and releasing take it alone, for one walk of the claims (see "Accounting"), from under
-//! whatever their caller holds. No charge is made or released in interrupt context.
+//! [`ACCOUNTS`] is a leaf too: charging and releasing take it alone, for one walk of the claims
+//! (see "Accounting"), from under whatever their caller holds, a job's lists lock included
+//! (a free there); nothing is taken under it. No charge is made or released in interrupt
+//! context.
 
 use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
@@ -148,18 +159,21 @@ const KERNEL_HEAP_RESERVE: u64 = 8 << 20;
 /// Frames kept back from the root job, for the kernel's own use.
 const KERNEL_FRAME_RESERVE: u64 = 1024;
 
-/// The heap a linked-list entry holding a `T` takes: its node (two links and the element), as
-/// the heap rounds it (`heap::charged_size`).
-pub const fn entry_bytes<T>() -> u64 {
-    heap::box_bytes::<(usize, usize, T)>()
+/// The smallest kernel-bytes cap a job may have: a job holds whole heap pages, about one per
+/// size class it uses, and an operation needs its headroom free (see `mm::heap`'s "Jobs").
+pub const KERNEL_BYTES_MIN: u64 = sumi_abi::JOB_KERNEL_BYTES_MIN;
+
+/// The headroom of a linked-list entry holding a `T`: its node (two links and the element).
+pub const fn entry_headroom<T>() -> u64 {
+    heap::box_headroom::<(usize, usize, T)>()
 }
 
-/// What a child job costs its parent: the job itself in its `Arc`, and its entry in the
-/// parent's list of children.
-const JOB_BYTES: u64 = heap::arc_bytes::<Job>() + entry_bytes::<Weak<Job>>();
+/// The headroom a child job needs of its parent: the job itself in its `Arc`, and its entry
+/// in the parent's list of children.
+const JOB_HEADROOM: u64 = heap::arc_headroom::<Job>() + entry_headroom::<Weak<Job>>();
 
-/// What a process's entry in its job's list of processes takes; the process pays for it.
-pub const PID_ENTRY_BYTES: u64 = entry_bytes::<(u64, Weak<Process>)>();
+/// The headroom of a process's entry in its job's list of processes.
+pub const PID_ENTRY_HEADROOM: u64 = entry_headroom::<(u64, Weak<Process>)>();
 
 /// How many entries of a job's list a walk takes at a time (see the module docs).
 const BATCH: usize = 8;
@@ -193,8 +207,8 @@ pub struct Job {
     /// lock (see "Killing" in the module docs).
     killed: AtomicBool,
     lists: IrqSpinLock<Lists>,
-    /// What this job costs its parent (`None` for the root).
-    _cost: Option<Charge>,
+    /// The heap's part: the job's own slab pages (see `mm::heap`'s "Jobs").
+    pub(crate) slabs: heap::JobSlabs,
 }
 
 impl fmt::Debug for Job {
@@ -228,12 +242,7 @@ static ACCOUNTS: IrqSpinLock<()> = IrqSpinLock::new(());
 impl Job {
     /// A job below `parent` (none: the root), with a fresh id; it starts a new app if
     /// `new_app` or it is the root, else it is in `parent`'s.
-    fn new(
-        parent: Option<Arc<Job>>,
-        limits: JobLimits,
-        cost: Option<Charge>,
-        new_app: bool,
-    ) -> Job {
+    fn new(parent: Option<Arc<Job>>, limits: JobLimits, new_app: bool) -> Job {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let app = match &parent {
             Some(p) if !new_app => p.app,
@@ -259,7 +268,7 @@ impl Job {
                 processes: LinkedList::new(),
                 children: LinkedList::new(),
             }),
-            _cost: cost,
+            slabs: heap::JobSlabs::new(),
         }
     }
 
@@ -277,7 +286,7 @@ impl Job {
             reserve_kernel_bytes: 0,
             reserve_frames: 0,
         };
-        ROOT.call_once(|| Arc::new(Job::new(None, limits, None, true)))
+        ROOT.call_once(|| Arc::new(Job::new(None, limits, true)))
     }
 
     /// The root job.
@@ -286,12 +295,13 @@ impl Job {
     }
 
     /// A new job below `parent` with `limits` (each cap counts the new job's whole subtree, on
-    /// top of every ancestor's cap). It costs `parent` [`JOB_BYTES`], charged before anything
-    /// is allocated, and its reserves are claimed at `parent` (and passed up from there as any
-    /// charge is) until it is dropped. `Invalid` if `parent` or an ancestor has been killed,
-    /// or if a reserve is above the new job's own cap for its kind; `NoMemory` if the cost or
-    /// a reserve does not fit, or if `parent` is [`JOB_DEPTH_MAX`] levels below the root
-    /// already.
+    /// top of every ancestor's cap). It is allocated for `parent`, in a charging scope of
+    /// [`JOB_HEADROOM`] charged before anything is allocated, and its reserves are claimed at
+    /// `parent` (and passed up from there as any charge is) until it is dropped. `Invalid` if
+    /// `parent` or an ancestor has been killed, if a reserve is above the new job's own cap for
+    /// its kind, or if its kernel-bytes cap is below [`KERNEL_BYTES_MIN`]; `NoMemory` if the
+    /// headroom or a reserve does not fit, or if `parent` is [`JOB_DEPTH_MAX`] levels below the
+    /// root already.
     ///
     /// With `new_app` the job starts a new app ([`Job::app`] is its own id), else it is in
     /// `parent`'s. Whether the caller may start one (`rights::APP`) is the system call's check.
@@ -305,32 +315,35 @@ impl Job {
         }
         if limits.reserve_kernel_bytes > limits.kernel_bytes
             || limits.reserve_frames > limits.frames
+            || limits.kernel_bytes < KERNEL_BYTES_MIN
         {
             return Err(Error::Invalid);
         }
         if parent.depth >= JOB_DEPTH_MAX {
             return Err(Error::NoMemory);
         }
-        let cost = Job::charge(parent, ChargeKind::KernelBytes, JOB_BYTES)?;
-        // The reserves, before the job exists: from here on its `Drop` gives them back.
-        let reserves = [
-            (ChargeKind::KernelBytes, limits.reserve_kernel_bytes),
-            (ChargeKind::Frames, limits.reserve_frames),
-        ];
-        for (i, &(kind, amount)) in reserves.iter().enumerate() {
-            if let Err(e) = parent.raise_claimed(kind, amount) {
-                for &(kind, amount) in &reserves[..i] {
-                    parent.lower_claimed(kind, amount);
+        // The job and its list entry are allocated for `parent`, its entry before the list's
+        // lock is taken (linked under it without allocating).
+        let (child, mut entry) = heap::charging(parent, JOB_HEADROOM, || {
+            // The reserves, before the job exists: from here on its `Drop` gives them back.
+            let reserves = [
+                (ChargeKind::KernelBytes, limits.reserve_kernel_bytes),
+                (ChargeKind::Frames, limits.reserve_frames),
+            ];
+            for (i, &(kind, amount)) in reserves.iter().enumerate() {
+                if let Err(e) = parent.raise_claimed(kind, amount, false) {
+                    for &(kind, amount) in &reserves[..i] {
+                        parent.lower_claimed(kind, amount);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
             }
-        }
-        let child = Arc::new(Job::new(Some(parent.clone()), limits, Some(cost), new_app));
-        parent
-            .lists
-            .lock()
-            .children
-            .push_back(Arc::downgrade(&child));
+            let child = Arc::new(Job::new(Some(parent.clone()), limits, new_app));
+            let mut entry = LinkedList::new();
+            entry.push_back(Arc::downgrade(&child));
+            Ok((child, entry))
+        })??;
+        parent.lists.lock().children.append(&mut entry);
         // Listed first, then checked again (see the module docs): a kill that this check
         // misses walks `parent`'s children later and marks this one.
         if parent.is_killed() {
@@ -507,8 +520,8 @@ impl Job {
             .collect()
     }
 
-    /// Records `process`, whose pid is `pid`, as one of this job's. The process has already
-    /// charged [`PID_ENTRY_BYTES`] for the entry, and calls
+    /// Records `process`, whose pid is `pid`, as one of this job's. Called in the process's
+    /// charging scope, whose headroom has [`PID_ENTRY_HEADROOM`] for the entry; the process calls
     /// [`remove_process`](Job::remove_process) when it dies.
     pub fn add_process(&self, pid: u64, process: Weak<Process>) {
         self.lists.lock().processes.push_back((pid, process));
@@ -611,7 +624,33 @@ impl Job {
     /// ([`raise_claimed`](Job::raise_claimed)), then its usage and every ancestor's. Nothing
     /// changes if the claim is refused (`NoMemory`).
     fn raise(&self, kind: ChargeKind, amount: u64) -> Result<(), Error> {
-        self.raise_claimed(kind, amount)?;
+        self.raise_claimed(kind, amount, false)?;
+        self.raise_usage(kind, amount);
+        Ok(())
+    }
+
+    /// Charges the heap's `amount` of kernel bytes to this job, a scope's headroom
+    /// (`mm::heap::charging`): `NoMemory` and no change if it does not fit, as [`Job::charge`].
+    pub(crate) fn heap_reserve(&self, amount: u64) -> Result<(), Error> {
+        self.raise(ChargeKind::KernelBytes, amount)
+    }
+
+    /// Charges `amount` of kernel bytes whether it fits or not: pages a scope took beyond its
+    /// headroom (a kernel bug, counted by `mm::heap::overruns`; the scope then fails).
+    pub(crate) fn heap_force(&self, amount: u64) {
+        let forced = self.raise_claimed(ChargeKind::KernelBytes, amount, true);
+        debug_assert!(forced.is_ok());
+        self.raise_usage(ChargeKind::KernelBytes, amount);
+    }
+
+    /// Releases `amount` of kernel bytes: heap pages that left this job, or headroom a scope
+    /// did not use.
+    pub(crate) fn heap_release(&self, amount: u64) {
+        self.lower(ChargeKind::KernelBytes, amount);
+    }
+
+    /// Raises the usage of this job and every ancestor by `amount` of `kind`, after the claims.
+    fn raise_usage(&self, kind: ChargeKind, amount: u64) {
         let k = kind as usize;
         let mut level = Some(self);
         while let Some(job) = level {
@@ -621,7 +660,6 @@ impl Job {
             job.usage[k].fetch_add(amount, Ordering::AcqRel);
             level = job.parent.as_deref();
         }
-        Ok(())
     }
 
     /// Releases `amount` of `kind` from this job: its usage and every ancestor's, then the
@@ -649,7 +687,8 @@ impl Job {
     /// that passes nothing; or changes nothing, `NoMemory`, if a level reached would pass its
     /// cap. Under [`ACCOUNTS`]: a check pass, then the same walk applying it. At most
     /// [`JOB_DEPTH_MAX`] + 1 levels each.
-    fn raise_claimed(&self, kind: ChargeKind, amount: u64) -> Result<(), Error> {
+    /// With `force` the claims are raised even past their caps (the check pass is skipped).
+    fn raise_claimed(&self, kind: ChargeKind, amount: u64, force: bool) -> Result<(), Error> {
         if amount == 0 {
             return Ok(());
         }
@@ -664,7 +703,7 @@ impl Job {
                 let claimed = job.claimed[k].load(Ordering::Relaxed);
                 let new = claimed
                     .checked_add(rise)
-                    .filter(|&n| n <= job.limits[k])
+                    .filter(|&n| force || n <= job.limits[k])
                     .ok_or(Error::NoMemory)?;
                 if apply {
                     job.claimed[k].store(new, Ordering::Relaxed);
@@ -679,7 +718,9 @@ impl Job {
                 job = parent;
             }
         };
-        walk(false)?;
+        if !force {
+            walk(false)?;
+        }
         walk(true)
     }
 
@@ -761,6 +802,7 @@ impl Drop for Job {
             self.claimed.iter().all(|c| c.load(Ordering::Relaxed) == 0),
             "job: dropped while claimed"
         );
+        debug_assert_eq!(heap::held(self), 0, "job: dropped holding heap pages");
         if let Some(parent) = &self.parent {
             let me: *const Job = self;
             remove_first(&mut parent.lists.lock().children, |w| w.as_ptr() == me);
@@ -783,15 +825,6 @@ pub struct Charge {
 }
 
 impl Charge {
-    /// A charge of nothing to `job`, to [`grow`](Charge::grow) later.
-    pub fn zero(job: &Arc<Job>, kind: ChargeKind) -> Charge {
-        Charge {
-            job: job.clone(),
-            kind,
-            amount: 0,
-        }
-    }
-
     /// The job this charge is to.
     pub fn job(&self) -> &Arc<Job> {
         &self.job
@@ -1034,6 +1067,8 @@ mod tests {
         drop(spinners);
         assert_eq!(job.usage().processes, 0);
         drop(below);
+        // A job goes once its last page lets go of it (the deferred releases, settled here).
+        crate::mm::heap::settle_releases();
         assert_eq!(job.usage(), ZERO);
     });
 
@@ -1155,21 +1190,33 @@ mod tests {
             JOB_DEPTH_MAX + 1,
             "the root and JOB_DEPTH_MAX levels"
         );
+        // Each level but the leaf holds the pages its child's `Arc` and list entry took, and
+        // is charged exactly those: the same at every level, as each has one child.
+        let per_level = heap::held(&chain[1]);
+        assert!(per_level > 0);
+        for job in &chain[1..chain.len() - 1] {
+            assert_eq!(heap::held(job), per_level);
+        }
+        assert_eq!(heap::held(chain.last().unwrap()), 0);
         let top = chain[1].clone();
         // Dropping all but the deepest leaves the chain held by it alone; dropping it then
-        // frees the whole chain.
+        // frees the whole chain (each level's last page lets go of it through the deferred
+        // releases, settled here).
         let leaf = chain.pop().unwrap();
         chain.truncate(1);
-        let before = Job::root().usage().kernel_bytes;
+        let root = Job::root();
+        let (before, held_before) = (root.usage().kernel_bytes, heap::held(&root));
         assert_eq!(
             top.usage().kernel_bytes,
-            (JOB_DEPTH_MAX as u64 - 1) * JOB_BYTES
+            (JOB_DEPTH_MAX as u64 - 1) * per_level
         );
         drop(top);
         drop(leaf);
+        heap::settle_releases();
+        let freed_at_root = held_before - heap::held(&root);
         assert_eq!(
-            Job::root().usage().kernel_bytes,
-            before - JOB_DEPTH_MAX as u64 * JOB_BYTES
+            root.usage().kernel_bytes,
+            before - (JOB_DEPTH_MAX as u64 - 1) * per_level - freed_at_root
         );
     });
 
@@ -1230,6 +1277,8 @@ mod tests {
         drop(four);
         assert_eq!((p.claimed().frames, p.usage().frames), (10, 0));
         drop(a);
+        // A job goes once its last page lets go of it (the deferred releases, settled here).
+        crate::mm::heap::settle_releases();
         assert_eq!((p.claimed().frames, p.usage().frames), start);
     });
 
@@ -1267,8 +1316,8 @@ mod tests {
             Some(Error::Invalid)
         );
         let kernel = JobLimits {
-            kernel_bytes: 4096,
-            reserve_kernel_bytes: 4097,
+            kernel_bytes: KERNEL_BYTES_MIN,
+            reserve_kernel_bytes: KERNEL_BYTES_MIN + 1,
             ..UNLIMITED
         };
         assert_eq!(
@@ -1277,6 +1326,33 @@ mod tests {
         );
         // Equal is fine.
         child(&Job::root(), frames(10, 10));
+    });
+
+    ktest!(kernel_cap_below_the_minimum_is_refused, {
+        // A job holds whole pages, about one per size class it uses: a kernel-bytes cap below
+        // KERNEL_BYTES_MIN is refused (Invalid), and nothing is charged for the attempt.
+        let root = Job::root();
+        let before = (root.claimed(), root.usage());
+        for cap in [0, 4096, KERNEL_BYTES_MIN - 1] {
+            let limits = JobLimits {
+                kernel_bytes: cap,
+                ..UNLIMITED
+            };
+            assert_eq!(
+                Job::new_child(&root, limits, false).err(),
+                Some(Error::Invalid),
+                "a cap of {cap} bytes"
+            );
+        }
+        assert_eq!((root.claimed(), root.usage()), before);
+        let least = child(
+            &root,
+            JobLimits {
+                kernel_bytes: KERNEL_BYTES_MIN,
+                ..UNLIMITED
+            },
+        );
+        assert_eq!(least.limits().kernel_bytes, KERNEL_BYTES_MIN);
     });
 
     ktest!(caps_may_sum_past_the_pool, {
@@ -1305,8 +1381,8 @@ mod tests {
             assert_eq!(claimed.frames, start.0.frames + 30, "the reserve stays");
             assert_eq!(
                 claimed.kernel_bytes,
-                start.0.kernel_bytes + JOB_BYTES + KERNEL,
-                "the reserve and A's cost"
+                start.0.kernel_bytes + heap::held(p) + KERNEL,
+                "the reserve and the pages A takes"
             );
         };
         reserved(&p);
@@ -1318,6 +1394,8 @@ mod tests {
         assert_eq!(a.usage(), ZERO, "everything the process held is released");
         reserved(&p);
         drop(a);
+        // A job goes once its last page lets go of it (the deferred releases, settled here).
+        crate::mm::heap::settle_releases();
         assert_eq!((p.claimed(), p.usage()), start);
     });
 
@@ -1361,7 +1439,8 @@ mod tests {
     /// Charge/release pairs per storm thread.
     const STORM_PAIRS: usize = 10_000;
     /// Kernel bytes charged per unit of a frame-sized amount.
-    const KERNEL_UNIT: u64 = 64;
+    /// Large enough that every cap below is at least [`KERNEL_BYTES_MIN`].
+    const KERNEL_UNIT: u64 = 2048;
 
     /// The next number of a xorshift64 generator.
     fn xorshift(state: &mut u64) -> u64 {
@@ -1411,7 +1490,7 @@ mod tests {
         // Four threads on four cores charge and release at once at four jobs of a tree with
         // reserves (frames, and kernel bytes in units of 64):
         //   T: 88 units, no reserve; A below T: cap = reserve = 40 units (plus its child's
-        //   cost in kernel bytes); A1 below A: reserve 8 units; C below T: no cap, no reserve.
+        //   pages in kernel bytes); A1 below A: reserve 8 units; C below T: no cap, no reserve.
         // A's subtree claims at most 8 x 3 + 8 = 32 units, inside its reserve, so no charge at
         // A or A1 may fail; T and C share the 48 units T has left, and do run out. Afterwards
         // every claim and usage is back where it started.
@@ -1424,8 +1503,12 @@ mod tests {
             ..UNLIMITED
         };
         let (t88, a40, a1) = (units(88), units(40), units(8));
-        let t = child(&Job::root(), caps((t88.0, t88.1 + 3 * JOB_BYTES), (0, 0)));
-        let a_cap = (a40.0, a40.1 + JOB_BYTES);
+        // Each child's pages at its parent take at most its headroom.
+        let t = child(
+            &Job::root(),
+            caps((t88.0, t88.1 + 3 * JOB_HEADROOM), (0, 0)),
+        );
+        let a_cap = (a40.0, a40.1 + JOB_HEADROOM);
         let a = child(&t, caps(a_cap, a_cap));
         let a1 = child(&a, caps((u64::MAX, u64::MAX), a1));
         let c = child(&t, UNLIMITED);

@@ -213,8 +213,9 @@ pub const SYS_PROCESS_KILL: u64 = 21;
 /// Errors: for `parent` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` for a bit of
 /// `flags` other than [`JOB_NEW_APP`]; `AccessDenied` for [`JOB_NEW_APP`] if `parent` lacks
 /// [`rights::APP`]; `Fault` if `limits` is not readable; `Invalid` if `parent` (or a job above
-/// it) has been killed, or if a reserve is above the new job's own cap for that kind;
-/// `NoMemory` if `parent` has no room for another job or its reserves do not fit (at `parent`
+/// it) has been killed, if a reserve is above the new job's own cap for that kind, or if its
+/// kernel-bytes cap is below [`JOB_KERNEL_BYTES_MIN`]; `NoMemory` if `parent` has no room for
+/// another job or its reserves do not fit (at `parent`
 /// or any job above it, the root's pools included), the tree would grow deeper than
 /// [`JOB_DEPTH_MAX`] levels below the root job, or the caller's handle table is full.
 pub const SYS_JOB_CREATE: u64 = 22;
@@ -596,7 +597,12 @@ pub const SYS_VMO_CREATE_CHARGED: u64 = 58;
 /// `job_usage(job, out: *mut JobLimits)`: writes the current usage of the job `job` and every
 /// job below it, as the kernel counts it, to `out`, as an image of [`JobLimits`]: kernel
 /// bytes, frames, processes and threads, in real use (what is reserved but not used does not
-/// count). `max_priority` is a ceiling, not a usage, and the reserves are not usages either:
+/// count). Kernel bytes are counted in whole 4 KiB heap pages: a job holds the pages its
+/// kernel objects are carved from, and is charged each page from the first object in it until
+/// its last is freed, whichever job's handles hold the objects meanwhile. So a job's first
+/// small object costs it a page, and the next ones in that page nothing more; a job with no
+/// objects at all reads 0. While a call is building objects for the job, its usage briefly
+/// includes the most that call may take. `max_priority` is a ceiling, not a usage, and the reserves are not usages either:
 /// all three read 0. `job` needs [`rights::MANAGE`]. Returns 0. A supervisor uses it to check
 /// that a child's job is empty once the child has ended.
 ///
@@ -605,7 +611,8 @@ pub const SYS_VMO_CREATE_CHARGED: u64 = 58;
 pub const SYS_JOB_USAGE: u64 = 59;
 /// `job_info(job, out: *mut JobLimits)`: writes the caps in force for the job `job` to `out`,
 /// as an image of [`JobLimits`]: each of kernel bytes, frames, processes and threads the lowest
-/// of the job's own cap and every ancestor's (so the root job's pools at most), and
+/// of the job's own cap and every ancestor's (so the root job's pools at most; kernel bytes are
+/// charged in whole heap pages, see [`SYS_JOB_USAGE`]), and
 /// `max_priority` the ceiling in force; and the job's own two reserves, as `job_create` was
 /// given them. `job` needs [`rights::MANAGE`]. Returns 0. A supervisor uses it to size a
 /// child's caps against its own.
@@ -743,10 +750,18 @@ pub const APP_JOB_RIGHTS: u32 = JOB_RIGHTS | rights::APP;
 /// `job_create` flag: the new job starts a new app (see [`SYS_JOB_CREATE`]). Needs
 /// [`rights::APP`] on the parent's handle.
 pub const JOB_NEW_APP: u64 = 1;
+/// The smallest kernel-bytes cap `job_create` accepts (64 KiB; below it `Invalid`). A job is
+/// charged whole heap pages ([`SYS_JOB_USAGE`]), about one per size of kernel object it uses,
+/// and each call that builds objects for it needs room for the most pages it may take: a
+/// smaller cap would refuse nearly everything.
+pub const JOB_KERNEL_BYTES_MIN: u64 = 64 << 10;
 /// The most kernel bytes one handle the namespace service holds may cost its job: a table slot,
-/// an observation and half a channel (a kernel test checks it against the kernel's own
-/// sizes: 564 bytes when it was set, so the planned 512 was raised to the next power of two).
-/// `sumi-ns` sizes `nsd`'s kernel-bytes reserve from it.
+/// an observation and half a channel, in the bytes of the heap blocks they take (a kernel test
+/// checks it against the kernel's own sizes: 564 bytes when it was set, so the planned 512 was
+/// raised to the next power of two). A job is charged whole pages, but takes a new page of a
+/// size only once its pages of that size are full, so its charge is at most this per handle
+/// plus a page per size of object; `sumi-ns` adds 1 MiB for that and the rest when it sizes
+/// `nsd`'s kernel-bytes reserve from it.
 pub const KERNEL_BYTES_PER_HANDLE_MAX: u64 = 1024;
 /// The rights of a process handle `job_open_process` returns: never `INSPECT`.
 pub const OPENED_PROCESS_RIGHTS: u32 =

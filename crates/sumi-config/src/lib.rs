@@ -31,7 +31,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
-use sumi_abi::{JobLimits, PRIORITY_MAX};
+use sumi_abi::{JOB_KERNEL_BYTES_MIN, JobLimits, PRIORITY_MAX};
 
 /// The root supervisor's node name: the `parent` of the top of the tree.
 pub const ROOT: &str = "init";
@@ -761,7 +761,8 @@ impl Config {
     /// - a service has a `program`, and every `program` lies below `/boot`;
     /// - `grants` other than `job` and `app` only for `init`'s direct children (`app` needs
     ///   `job` in the same list, checked as it is parsed);
-    /// - no reserve above the same node's cap of its kind (when both are exact, or both shares);
+    /// - no reserve above the same node's cap of its kind (when both are exact, or both
+    ///   shares), and no exact kernel-bytes cap below [`JOB_KERNEL_BYTES_MIN`];
     /// - a node's view keeps ([`Node::view_keeps`]) at most 64 paths, none inside another
     ///   (`Derive` refuses nested keeps), each inside its parent's view (`init`'s is the whole
     ///   system view);
@@ -914,10 +915,22 @@ fn check_program(node: &Node) -> Result<(), ConfigError> {
 }
 
 /// No reserve above the node's own cap of its kind where both are known before the job is
-/// made: both exact, or both shares (of the same cap in force). The kernel refuses the job
-/// (`Invalid`) otherwise; a config is refused earlier, naming its `limits` line.
+/// made: both exact, or both shares (of the same cap in force); and no exact kernel-bytes cap
+/// below [`JOB_KERNEL_BYTES_MIN`]. The kernel refuses the job (`Invalid`) otherwise; a config
+/// is refused earlier, naming its `limits` line.
 fn check_reserves(node: &Node) -> Result<(), ConfigError> {
     let l = &node.limits;
+    if let Some(Amount::Exact(cap)) = l.kernel_bytes
+        && cap < JOB_KERNEL_BYTES_MIN
+    {
+        return error(
+            node.at(node.key_lines.limits),
+            format!(
+                "the kernel_bytes cap is below the least a job may have ({}K)",
+                JOB_KERNEL_BYTES_MIN >> 10
+            ),
+        );
+    }
     for (reserve, cap, kind) in [
         (l.reserve_frames, l.frames, "frames"),
         (l.reserve_kernel_bytes, l.kernel_bytes, "kernel_bytes"),

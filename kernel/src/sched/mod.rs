@@ -252,7 +252,7 @@ mod thread;
 pub(crate) mod timer;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, LinkedList};
 use alloc::sync::{Arc, Weak};
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
@@ -270,10 +270,10 @@ use crate::arch::x86_64::{fpu, gdt, syscall};
 use crate::klog::kok;
 use crate::mm::{heap, kstack, vmm};
 use crate::object::job::{ChargeKind, Job};
-use crate::object::wait::{self, EXIT_SIGNAL_BYTES, WaitNodes, WaiterList};
+use crate::object::wait::{self, EXIT_SIGNAL_HEADROOM, WaitNodes, WaiterList};
 use crate::sync::{IrqOff, IrqSpinGuard, IrqSpinLock};
 use crate::time;
-use crate::user::process::{LIVE_ENTRY_BYTES, Process};
+use crate::user::process::{LIVE_ENTRY_HEADROOM, Process};
 pub use runqueue::{KERNEL_PRIORITY, RunQueue};
 pub use thread::{ExitStatus, Thread, ThreadId, ThreadState};
 use thread::{SchedState, UserParts, WaitState};
@@ -286,34 +286,24 @@ pub const SLICE_TICKS: u32 = 2;
 /// The level a process's first thread starts at, unless its job's ceiling is lower.
 pub const PRIORITY_DEFAULT: u8 = PRIORITY_DEFAULT_ABI as u8;
 
-/// Kernel heap a user thread takes besides its kernel stack (`USER_THREAD_BYTES`): its live
-/// part ([`thread_live_bytes`]) and the thread object ([`thread_object_bytes`]). Charged to its
-/// process's job by [`new_user_thread`]. Fixed once core 0 is up.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
-pub fn user_thread_bytes() -> u64 {
-    thread_live_bytes() + thread_object_bytes()
+/// The headroom of a user thread (`mm::heap::charging`): its entry record, its FPU save area
+/// (`fpu::layout()`), its entry in its process's list of live threads, the thread in its
+/// `Arc`, and its exit signal in its own. Fixed once core 0 is up.
+pub fn user_thread_headroom() -> u64 {
+    heap::box_headroom::<UserEntry>()
+        + heap::headroom(fpu::layout())
+        + LIVE_ENTRY_HEADROOM
+        + heap::arc_headroom::<Thread>()
+        + EXIT_SIGNAL_HEADROOM
 }
 
-/// The part of [`user_thread_bytes`] released when the thread is reaped: its entry record, its
-/// FPU save area (`fpu::layout()`), its entry in its process's list of live threads, each as the
-/// heap rounds it, and an estimate of its share of a [`THREADS`] tree node.
-fn thread_live_bytes() -> u64 {
-    heap::box_bytes::<UserEntry>()
-        + heap::charged_size(fpu::layout()) as u64
-        + LIVE_ENTRY_BYTES
-        + THREAD_TABLE_SHARE
-}
-
-/// The part of [`user_thread_bytes`] held until the thread object's last reference goes: the
-/// thread in its `Arc`, and its exit signal in its own.
-fn thread_object_bytes() -> u64 {
-    heap::arc_bytes::<Thread>() + EXIT_SIGNAL_BYTES
-}
 /// A B-tree node holds up to 11 threads and at least 5 (but for the root). A leaf (192 bytes)
 /// takes a 256-byte block, at most 52 per thread; an inner node (288 bytes) a 512-byte one, over
 /// at least 6 leaves (30 threads), at most 18 per thread, and the levels above less again: 96
 /// bytes per thread covers them. The root's slack, shared by every process, is the kernel's.
-const THREAD_TABLE_SHARE: u64 = 96;
+/// The table's pages are the kernel's (they hold every job's threads), so each user thread's
+/// job is charged this share as bytes, with its live charges: the shares pay for the table.
+pub(crate) const THREAD_TABLE_SHARE: u64 = 96;
 
 /// Frames of a kernel stack, charged to the job of a user thread's process.
 const KSTACK_FRAMES: u64 = kstack::STACK_SIZE / 4096;
@@ -644,6 +634,16 @@ fn me() -> &'static Thread {
     unsafe { &*t }
 }
 
+/// The running thread's charging context (`mm::heap::charging`), if a thread runs on this core
+/// yet: the global allocator's question, so it takes no lock, allocates nothing and asserts
+/// nothing. The reference is the running thread's own (see [`me`]).
+pub fn charge_context() -> Option<&'static crate::mm::heap::ChargeContext> {
+    let _irq = IrqOff::new();
+    let t = percpu::try_current()?.current_thread();
+    // SAFETY: as in `me`: the running thread, alive while it runs.
+    (!t.is_null()).then(|| unsafe { &(*t).charging })
+}
+
 /// The running thread. Takes no global lock.
 pub fn current() -> Arc<Thread> {
     me().arc()
@@ -896,7 +896,7 @@ fn check_deadlines(cpu: &PerCpu) {
         .lock()
         .peek_deadline()
         .is_some_and(|d| d <= now);
-    if due || deferred::log_pending() {
+    if due || deferred::log_pending() || deferred::release_pending() {
         deferred::kick(cpu.index());
     }
     #[cfg(feature = "ktest")]
@@ -1631,6 +1631,9 @@ pub struct UserThread {
     /// Its `Box<UserEntry>`, leaked into its initial stack; taken back by the thread itself
     /// once it runs, or by `drop` if it never does.
     entry: *mut UserEntry,
+    /// Its entry for its process's list of live threads, allocated with it (one element):
+    /// linked by `Process::start_thread` without allocating.
+    live_entry: LinkedList<Weak<Thread>>,
 }
 
 // SAFETY: `entry` is only dereferenced by whoever ends up owning it: the thread once started,
@@ -1646,6 +1649,11 @@ impl UserThread {
     /// The thread, not started yet.
     pub fn thread(&self) -> &Arc<Thread> {
         self.thread.as_ref().expect("an unstarted thread")
+    }
+
+    /// Its entry for its process's list of live threads, to link as it starts.
+    pub fn take_live_entry(&mut self) -> LinkedList<Weak<Thread>> {
+        core::mem::take(&mut self.live_entry)
     }
 
     /// Whether it was killed before it starts ([`UserThread::kill_before_start`]).
@@ -1685,9 +1693,10 @@ impl Drop for UserThread {
 /// Makes a thread that will run in `process` at `priority` (at most 31), entering ring 3 at
 /// `rip` with stack pointer `rsp`, `arg` in `rdi`, FS and GS base 0 and the default FPU state,
 /// without starting it. Everything is charged to the process's job before it is allocated: a
-/// unit of `Threads`, the kernel stack's frames, and [`user_thread_bytes`] of kernel heap (the
-/// thread object's part until its last reference goes, the rest until it is reaped). `None`
-/// if there is no memory or no room in the job.
+/// unit of `Threads`, the kernel stack's frames and its share of the thread table (until it is
+/// reaped), and a charging scope of [`user_thread_headroom`] in which its heap objects are
+/// allocated for the job (held until each is freed). `None` if there is no memory or no room
+/// in the job.
 ///
 /// The kernel's own page tables for the kernel-stack window are not charged: they are shared,
 /// never freed, and bounded by the number of stacks in use at once.
@@ -1702,30 +1711,36 @@ pub fn new_user_thread(
         u64::from(priority) <= sumi_abi::PRIORITY_MAX,
         "sched: user priority {priority}"
     );
-    let job = &process.job;
+    let job = process.job.clone();
     let live = [
-        Job::charge(job, ChargeKind::Threads, 1).ok()?,
-        Job::charge(job, ChargeKind::Frames, KSTACK_FRAMES).ok()?,
-        Job::charge(job, ChargeKind::KernelBytes, thread_live_bytes()).ok()?,
+        Job::charge(&job, ChargeKind::Threads, 1).ok()?,
+        Job::charge(&job, ChargeKind::Frames, KSTACK_FRAMES).ok()?,
+        Job::charge(&job, ChargeKind::KernelBytes, THREAD_TABLE_SHARE).ok()?,
     ];
-    let object = Job::charge(job, ChargeKind::KernelBytes, thread_object_bytes()).ok()?;
-    let context = UserContext::new()?;
-    let entry = Box::into_raw(Box::new(UserEntry { rip, rsp, arg }));
-    let parts = UserParts {
-        process,
-        live,
-        object,
-        context,
-    };
-    let Some(thread) = Thread::new_user(user_thread_start, entry as usize, priority, parts) else {
-        // SAFETY: `entry` came from `Box::into_raw` just above and no thread will run it.
-        drop(unsafe { Box::from_raw(entry) });
-        return None;
-    };
-    Some(UserThread {
-        thread: Some(thread),
-        entry,
+    heap::charging(&job, user_thread_headroom(), move || {
+        let context = UserContext::new()?;
+        let entry = Box::into_raw(Box::new(UserEntry { rip, rsp, arg }));
+        let parts = UserParts {
+            process,
+            live,
+            context,
+        };
+        let Some(thread) = Thread::new_user(user_thread_start, entry as usize, priority, parts)
+        else {
+            // SAFETY: `entry` came from `Box::into_raw` just above and no thread will run it.
+            drop(unsafe { Box::from_raw(entry) });
+            return None;
+        };
+        let mut live_entry = LinkedList::new();
+        live_entry.push_back(Arc::downgrade(&thread));
+        Some(UserThread {
+            thread: Some(thread),
+            entry,
+            live_entry,
+        })
     })
+    .ok()
+    .flatten()
 }
 
 /// Makes `t` ready ([`place`]). A `detached` thread is reaped by the reaper once it exits; any

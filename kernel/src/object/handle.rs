@@ -9,9 +9,9 @@
 //! four years to get there. Slots are never removed, so the table never exceeds
 //! [`HANDLE_TABLE_MAX`] slots, retired ones included.
 //!
-//! The slot vector grows in steps (doubling, from 4 slots), and each step is charged to the
-//! process's job (`KernelBytes`) before it is allocated: what the heap's block for the new
-//! capacity takes beyond the old one's (`heap::array_bytes`). The charge goes with the table.
+//! The slot vector grows in steps (doubling, from 4 slots), each allocated for the process's
+//! job in a charging scope (`mm::heap::charging`) of the new capacity's block
+//! (`heap::array_headroom`): `NoMemory`, and no growth, if that does not fit.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use sumi_abi::{Error, HANDLE_TABLE_MAX, Handle, rights};
 
 use super::Object;
-use super::job::{Charge, ChargeKind, Job};
+use super::job::Job;
 use crate::mm::heap;
 
 /// End of the free list.
@@ -49,17 +49,17 @@ pub struct HandleTable {
     slots: Vec<Slot>,
     /// Head of the free list (a slot index), or `NONE`.
     free: u32,
-    /// The heap block of `slots`' capacity, in bytes, charged to the job.
-    charge: Charge,
+    /// The job `slots` is allocated for.
+    job: Arc<Job>,
 }
 
 impl HandleTable {
-    /// An empty table whose growth is charged to `job`.
+    /// An empty table whose growth is allocated for `job`.
     pub fn new(job: &Arc<Job>) -> Self {
         HandleTable {
             slots: Vec::new(),
             free: NONE,
-            charge: Charge::zero(job, ChargeKind::KernelBytes),
+            job: job.clone(),
         }
     }
 
@@ -109,21 +109,21 @@ impl HandleTable {
         Ok(Handle::new(index, generation).expect("a slot's own handle is encodable"))
     }
 
-    /// Makes room for one more slot, growing the vector by a step (charged first) if it is
-    /// full. Only called below [`HANDLE_TABLE_MAX`] slots.
+    /// Makes room for one more slot, growing the vector by a step (in the job's charging
+    /// scope) if it is full. Only called below [`HANDLE_TABLE_MAX`] slots.
     fn reserve_one(&mut self) -> Result<(), Error> {
         let capacity = self.slots.capacity();
         if self.slots.len() < capacity {
             return Ok(());
         }
         let add = capacity.max(4).min(HANDLE_TABLE_MAX - capacity);
-        let bytes = heap::array_bytes::<Slot>(capacity + add) - heap::array_bytes::<Slot>(capacity);
-        self.charge.grow(bytes)?;
-        if self.slots.try_reserve_exact(add).is_err() {
-            self.charge.shrink(bytes);
-            return Err(Error::NoMemory);
-        }
-        Ok(())
+        let slots = &mut self.slots;
+        heap::charging(
+            &self.job,
+            heap::array_headroom::<Slot>(capacity + add),
+            || slots.try_reserve_exact(add),
+        )?
+        .map_err(|_| Error::NoMemory)
     }
 
     /// The used slot `h` names, if its generation is current.
@@ -243,6 +243,8 @@ impl HandleTable {
 #[cfg(feature = "ktest")]
 mod tests {
     use sumi_abi::{JobLimits, KERNEL_BYTES_PER_HANDLE_MAX};
+
+    use crate::object::job::{ChargeKind, KERNEL_BYTES_MIN};
 
     use super::*;
     use crate::ktest::ktest;
@@ -398,15 +400,21 @@ mod tests {
     });
 
     ktest!(per_handle_bound_holds, {
-        // What one handle `nsd` holds may cost its job at most: its table slot (its share of
-        // the table's heap block, at any capacity the table steps through), an observation
-        // through it, and its half of a channel (`sumi-ns` sizes `nsd`'s reserve from it).
+        // What one handle `nsd` holds may cost its job at most, in what its objects take of
+        // their pages (`heap::block_size`: a job's pages of a class never pass its peak use of
+        // the class in these bytes by more than a page, which `sumi-ns`'s fixed 1 MiB covers):
+        // its table slot (its share of the table's block, at any capacity the table steps
+        // through), an observation through it, and its half of a channel (`sumi-ns` sizes
+        // `nsd`'s reserve from it).
         let slot = (2..=HANDLE_TABLE_MAX.ilog2())
-            .map(|k| heap::array_bytes::<Slot>(1 << k).div_ceil(1 << k))
+            .map(|k| {
+                let layout = core::alloc::Layout::array::<Slot>(1 << k).expect("a layout");
+                heap::block_size(layout).div_ceil(1 << k)
+            })
             .max()
             .unwrap_or(0);
         let cost =
-            slot + crate::object::wait::OBSERVER_BYTES + crate::object::channel::CHANNEL_BYTES / 2;
+            slot + crate::object::wait::OBSERVER_BLOCK + crate::object::channel::CHANNEL_BLOCKS / 2;
         crate::klog::kinfo!(
             tag: "handle",
             "one handle costs at most {cost} of {KERNEL_BYTES_PER_HANDLE_MAX} kernel bytes"
@@ -427,25 +435,30 @@ mod tests {
         for _ in 0..100 {
             t.insert(Object::DebugLog, W).unwrap();
         }
-        assert!(job.usage().kernel_bytes > one);
+        // Charged the pages (or block) the grown vector takes, exactly.
+        assert!(job.usage().kernel_bytes >= one);
+        assert_eq!(job.usage().kernel_bytes, heap::held(&job));
         drop(t);
         assert_eq!(job.usage().kernel_bytes, 0);
-        // A job with no room: the table cannot grow, and nothing stays charged.
+        // A job with no room (its cap filled): the table cannot grow, and nothing more stays
+        // charged.
         let tight = Job::new_child(
             &Job::root(),
             JobLimits {
-                kernel_bytes: 0,
+                kernel_bytes: KERNEL_BYTES_MIN,
                 ..JobLimits::UNLIMITED
             },
             false,
         )
         .unwrap();
+        let fill = Job::charge(&tight, ChargeKind::KernelBytes, KERNEL_BYTES_MIN).unwrap();
         let mut t = HandleTable::new(&tight);
         assert_eq!(t.insert(Object::DebugLog, W), Err(Error::NoMemory));
         assert_eq!(
             HandleTable::with_initial(&tight, [(Object::DebugLog, W)]).err(),
             Some(Error::NoMemory)
         );
+        drop(fill);
         assert_eq!(tight.usage().kernel_bytes, 0);
     });
 }

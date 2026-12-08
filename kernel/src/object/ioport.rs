@@ -13,12 +13,12 @@ use core::ops::Range;
 use sumi_abi::Error;
 use x86_64::instructions::port::Port;
 
-use super::job::{Charge, ChargeKind, Job};
+use super::job::Job;
 use crate::mm::heap;
 use crate::sync::IrqSpinLock;
 
-/// What an [`IoPorts`] is charged: itself in its `Arc`.
-pub const IOPORTS_BYTES: u64 = heap::arc_bytes::<IoPorts>();
+/// The headroom of an [`IoPorts`]: itself in its `Arc` (`mm::heap::charging`).
+pub const IOPORTS_HEADROOM: u64 = heap::arc_headroom::<IoPorts>();
 
 /// How many I/O ports there are.
 const PORTS: u64 = 0x1_0000;
@@ -44,8 +44,6 @@ static CLAIMED: IrqSpinLock<[u64; (PORTS / 64) as usize]> =
 pub struct IoPorts {
     base: u16,
     count: u16,
-    /// [`IOPORTS_BYTES`], to the job of the process that created it.
-    _charge: Charge,
 }
 
 impl fmt::Debug for IoPorts {
@@ -72,23 +70,23 @@ impl IoPorts {
         {
             return Err(Error::AccessDenied);
         }
-        let charge = Job::charge(job, ChargeKind::KernelBytes, IOPORTS_BYTES)?;
-        {
-            let mut claimed = CLAIMED.lock();
-            if words(&range).any(|(w, mask)| claimed[w] & mask != 0) {
-                return Err(Error::Busy);
+        heap::charging(job, IOPORTS_HEADROOM, || {
+            {
+                let mut claimed = CLAIMED.lock();
+                if words(&range).any(|(w, mask)| claimed[w] & mask != 0) {
+                    return Err(Error::Busy);
+                }
+                for (w, mask) in words(&range) {
+                    claimed[w] |= mask;
+                }
             }
-            for (w, mask) in words(&range) {
-                claimed[w] |= mask;
-            }
-        }
-        // Checked above: both fit 16 bits (`count` ≤ 0x10000 - `base`, and a count of 0x10000
-        // would have covered a reserved port).
-        Ok(Arc::new(IoPorts {
-            base: base as u16,
-            count: count as u16,
-            _charge: charge,
-        }))
+            // Checked above: both fit 16 bits (`count` ≤ 0x10000 - `base`, and a count of
+            // 0x10000 would have covered a reserved port). Its `Drop` gives the range back.
+            Ok(Arc::new(IoPorts {
+                base: base as u16,
+                count: count as u16,
+            }))
+        })?
     }
 
     /// Whether `port .. port + width` (width 1, 2 or 4) lies inside the range; `Invalid` if

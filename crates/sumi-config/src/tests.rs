@@ -350,6 +350,23 @@ fn exact_reserve_above_cap_is_refused() {
     }
 }
 
+#[test]
+fn kernel_cap_below_the_minimum_is_refused() {
+    // The kernel refuses a job with a kernel-bytes cap below JOB_KERNEL_BYTES_MIN: so does
+    // the config, naming the `limits` line.
+    let text = "[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = kernel_bytes:63K\n";
+    fails(load(text), 4, "below the least");
+    let text = "[driver d]\nmatch = isa:i8042\nprogram = /boot/bin/d\n\
+                limits = kernel_bytes:12K\n";
+    fails(load_drivers(text), 4, "below the least");
+    // The least is fine, as is a share (known only once the job is made).
+    for limits in ["kernel_bytes:64K", "kernel_bytes:1%"] {
+        let text =
+            format!("[service a]\nparent = init\nprogram = /boot/bin/a\nlimits = {limits}\n");
+        load(&text).unwrap();
+    }
+}
+
 /// Review Focus 5: a `%` resolves against the cap in force (what `job_info` reports, never
 /// `u64::MAX`), a missing cap takes the default share of it, and a missing reserve is 0.
 #[test]

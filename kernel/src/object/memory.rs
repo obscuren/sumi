@@ -64,8 +64,9 @@ const PAGE_SIZE: u64 = 4096;
 pub const VMO_RIGHTS: u32 =
     rights::READ | rights::WRITE | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
 
-/// The heap an object takes besides its list of frames: the object in its `Arc`.
-const VMO_BYTES: u64 = heap::arc_bytes::<MemoryObject>();
+/// The headroom of an object besides its list of frames: the object in its `Arc`
+/// (`mm::heap::charging`).
+const VMO_HEADROOM: u64 = heap::arc_headroom::<MemoryObject>();
 
 /// Physical objects lie below this address (spec §6.5): the most a page-table entry can name.
 const PHYSICAL_LIMIT: u64 = 1 << 52;
@@ -90,9 +91,7 @@ pub struct MemoryObject {
     uses: IrqSpinLock<Uses>,
     /// The frames (`Frames`), for an object with pages of its own.
     _frames_charge: Option<Charge>,
-    /// The heap the object takes (`KernelBytes`).
-    _heap_charge: Charge,
-    /// Its pages of the quota it was made against, if any; given back after the charges.
+    /// Its pages of the quota it was made against, if any; given back after the charge.
     _quota: Option<QuotaPages>,
 }
 
@@ -121,13 +120,14 @@ struct Uses {
 
 impl MemoryObject {
     /// A memory object of `size` bytes rounded up to whole pages, zeroed, charged to `job`
-    /// (its frames, then its heap) before anything is allocated. `Invalid` if `size` is 0 or
+    /// (its frames, then its heap's headroom) before anything is allocated. `Invalid` if `size` is 0 or
     /// rounding it up overflows; `NoMemory` if the job has no room, or memory ran out.
     pub fn create(job: &Arc<Job>, size: u64) -> Result<Arc<MemoryObject>, Error> {
         let pages = pages(size)?;
         let frames_charge = Job::charge(job, ChargeKind::Frames, pages)?;
-        let heap_charge = Job::charge(job, ChargeKind::KernelBytes, heap_bytes(pages))?;
-        MemoryObject::fill(pages, [frames_charge, heap_charge], None)
+        heap::charging(job, heap_headroom(pages), || {
+            MemoryObject::fill(pages, frames_charge, None)
+        })?
     }
 
     /// A physical object for the device memory `phys .. phys + size`, its record charged to
@@ -169,35 +169,37 @@ impl MemoryObject {
         MemoryObject::claim_physical(job, phys..phys + size)
     }
 
-    /// The physical object for the checked device range `range`: charges its record to `job`
-    /// and claims the range in [`CLAIMED`]. `NoMemory` if `job` has no room; `Busy` if a live
-    /// physical object holds a page of it.
+    /// The physical object for the checked device range `range`: its record allocated for
+    /// `job`, the range claimed in [`CLAIMED`]. `NoMemory` if `job` has no room; `Busy` if a
+    /// live physical object holds a page of it.
     fn claim_physical(job: &Arc<Job>, range: Range<u64>) -> Result<Arc<Self>, Error> {
         let (phys, size) = (range.start, range.end - range.start);
-        let heap_charge = Job::charge(job, ChargeKind::KernelBytes, VMO_BYTES)?;
-        {
-            let mut claimed = CLAIMED.lock();
-            if claimed
-                .iter()
-                .any(|c| c.start < range.end && range.start < c.end)
+        heap::charging(job, VMO_HEADROOM, || {
             {
-                return Err(Error::Busy);
+                let mut claimed = CLAIMED.lock();
+                if claimed
+                    .iter()
+                    .any(|c| c.start < range.end && range.start < c.end)
+                {
+                    return Err(Error::Busy);
+                }
+                // Room first, so the push cannot fail. The list is the kernel's, not the
+                // job's (it outlives the object): it only ever grows to the most physical
+                // objects alive at once.
+                heap::for_kernel(|| claimed.try_reserve(1)).map_err(|_| Error::NoMemory)?;
+                claimed.push(range);
             }
-            // Room first, so the push cannot fail: the list only ever grows to the most
-            // physical objects alive at once, each charged.
-            claimed.try_reserve(1).map_err(|_| Error::NoMemory)?;
-            claimed.push(range);
-        }
-        Ok(Arc::new(MemoryObject {
-            kind: Kind::Physical {
-                base: PhysAddr::new(phys),
-                pages: size / PAGE_SIZE,
-            },
-            uses: IrqSpinLock::new(Uses::default()),
-            _frames_charge: None,
-            _heap_charge: heap_charge,
-            _quota: None,
-        }))
+            // Its `Drop` gives the range back.
+            Ok(Arc::new(MemoryObject {
+                kind: Kind::Physical {
+                    base: PhysAddr::new(phys),
+                    pages: size / PAGE_SIZE,
+                },
+                uses: IrqSpinLock::new(Uses::default()),
+                _frames_charge: None,
+                _quota: None,
+            }))
+        })?
     }
 
     /// A memory object of `size` bytes, as [`MemoryObject::create`] makes, made against
@@ -221,15 +223,17 @@ impl MemoryObject {
         }
         let reserved = quota.reserve(pages)?;
         let frames_charge = Job::charge_live(job, ChargeKind::Frames, pages, Error::Invalid)?;
-        let heap_charge = Job::charge(job, ChargeKind::KernelBytes, heap_bytes(pages))?;
-        MemoryObject::fill(pages, [frames_charge, heap_charge], Some(reserved))
+        heap::charging(job, heap_headroom(pages), || {
+            MemoryObject::fill(pages, frames_charge, Some(reserved))
+        })?
     }
 
-    /// Allocates and zeroes `pages` frames for a new object that `charges` already pay for.
-    /// `NoMemory` if memory ran out; the frames taken so far are freed then.
+    /// Allocates and zeroes `pages` frames for a new object that `frames_charge` already pays
+    /// for, in its job's charging scope. `NoMemory` if memory ran out; the frames taken so far
+    /// are freed then.
     fn fill(
         pages: u64,
-        [frames_charge, heap_charge]: [Charge; 2],
+        frames_charge: Charge,
         quota: Option<QuotaPages>,
     ) -> Result<Arc<MemoryObject>, Error> {
         let mut frames = Vec::new();
@@ -252,7 +256,6 @@ impl MemoryObject {
             kind: Kind::Paged(frames),
             uses: IrqSpinLock::new(Uses::default()),
             _frames_charge: Some(frames_charge),
-            _heap_charge: heap_charge,
             _quota: quota,
         }))
     }
@@ -440,10 +443,10 @@ fn pages(size: u64) -> Result<u64, Error> {
         / PAGE_SIZE)
 }
 
-/// The heap an object of `pages` pages takes: itself and its list of frames. Charged after
-/// its `pages` frames, which fit within the machine, so this cannot overflow.
-fn heap_bytes(pages: u64) -> u64 {
-    VMO_BYTES + heap::array_bytes::<PhysAddr>(pages as usize)
+/// The headroom of an object of `pages` pages: itself and its list of frames. Taken after
+/// its `pages` frames are charged, which fit within the machine, so this cannot overflow.
+fn heap_headroom(pages: u64) -> u64 {
+    VMO_HEADROOM + heap::array_headroom::<PhysAddr>(pages as usize)
 }
 
 /// The address of `frame` through the HHDM.
@@ -595,6 +598,7 @@ mod tests {
 
     use super::*;
     use crate::ktest::ktest;
+    use crate::object::job::{ChargeKind, KERNEL_BYTES_MIN};
 
     fn job(limits: JobLimits) -> Arc<Job> {
         Job::new_child(&Job::root(), limits, false).expect("room for a job")
@@ -619,7 +623,8 @@ mod tests {
         let vmo = MemoryObject::create(&job, 5000).expect("two pages");
         assert_eq!(vmo.size(), 8192);
         assert_eq!(job.usage().frames, 2);
-        assert!(job.usage().kernel_bytes >= VMO_BYTES);
+        assert!(job.usage().kernel_bytes >= heap::PAGE_BYTES);
+        assert_eq!(job.usage().kernel_bytes, heap::held(&job));
         assert_eq!(pmm::free_frames(), free - 2);
         let mut all = [0xffu8; 8192];
         vmo.read(0, &mut all).unwrap();
@@ -652,7 +657,8 @@ mod tests {
         let two = MemoryObject::create_charged(&quota, 2 * PAGE_SIZE).expect("two pages");
         assert_eq!(quota.used(), 2);
         assert_eq!(client.usage().frames, start.frames + 2);
-        assert!(client.usage().kernel_bytes >= start.kernel_bytes + VMO_BYTES);
+        assert!(heap::held(&client) >= heap::PAGE_BYTES);
+        assert!(client.usage().kernel_bytes >= heap::held(&client));
         // Past the quota: nothing reserved or charged.
         let during = client.usage();
         assert_eq!(
@@ -683,7 +689,8 @@ mod tests {
             Some(Error::Invalid)
         );
         assert_eq!(large.used(), 0);
-        drop(large);
+        // A block a weak reference still names stays charged to its job: let go of them.
+        drop((large, weak));
         assert_eq!(client.usage(), JobLimits::default());
         assert_eq!(pmm::free_frames(), free);
     });
@@ -719,7 +726,8 @@ mod tests {
             "a physical object takes no frames"
         );
         assert_eq!(job.usage().frames, 0);
-        assert!(job.usage().kernel_bytes >= VMO_BYTES);
+        assert!(job.usage().kernel_bytes >= heap::PAGE_BYTES);
+        assert_eq!(job.usage().kernel_bytes, heap::held(&job));
         // One holder per page; RAM is the kernel's.
         assert_eq!(
             MemoryObject::create_physical(&job, bar + PAGE_SIZE, PAGE_SIZE).err(),
@@ -876,15 +884,20 @@ mod tests {
             );
             assert_eq!(tight.usage(), JobLimits::default());
         }
+        // Room for the object's headroom, not for its list of frames too.
         let tight = job(JobLimits {
-            kernel_bytes: VMO_BYTES,
+            kernel_bytes: KERNEL_BYTES_MIN,
             ..JobLimits::UNLIMITED
         });
+        let fill = KERNEL_BYTES_MIN - VMO_HEADROOM;
+        let filled = Job::charge(&tight, ChargeKind::KernelBytes, fill).unwrap();
         assert_eq!(
             MemoryObject::create(&tight, PAGE_SIZE).err(),
             Some(Error::NoMemory),
             "the list of frames does not fit"
         );
+        assert_eq!(tight.usage().kernel_bytes, fill);
+        drop(filled);
         assert_eq!(tight.usage(), JobLimits::default());
         assert_eq!(pmm::free_frames(), free);
     });

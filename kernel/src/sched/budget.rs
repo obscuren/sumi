@@ -52,10 +52,12 @@ pub const IRQ_STEP_BUDGET: u64 = 8;
 /// The most steps a deferred-work thread may take while it holds any one `IrqSpinLock`: one
 /// walk of a full observer list, plus a timer-heap operation's worth.
 pub const DEFERRED_HOLD_BUDGET: u64 = OBSERVERS_PER_OBJECT as u64 + 64;
-/// The most steps one kernel-heap allocation or free may take (`mm::heap`): a list operation
-/// and a split (or a merge) for each of the 14 orders below the top, plus the slab page's own
-/// list operations.
-pub const HEAP_STEP_BUDGET: u64 = 2 * 15 + 2;
+/// The budget for one kernel-heap allocation or free (`mm::heap`). The most either takes is
+/// 31: a block taken off (or put on) its free list, a split (or a merge) and a list operation
+/// for each of the 14 orders below the top, the slab page put on (or taken off) its owner's
+/// class list and the object taken (or put back), the same for the kernel's pages and a
+/// job's (`heap_worst_case_steps_add_up` measures 31 and 31). 32 is the budget.
+pub const HEAP_STEP_BUDGET: u64 = 32;
 
 /// Each core's steps so far. Relaxed throughout: a core reads and writes only its own, with
 /// interrupts off (see [`step`]).
@@ -549,8 +551,19 @@ mod tests {
         }
         let count = p.timers.clone();
         drop((irq, port, quiet, p));
-        until_released(&job);
+        // The count is charged to the job too: read it once nothing else holds it (a
+        // deferred-work thread may hold a timer for a moment), then let it go.
+        let start = time::nanos_since_boot();
+        while Arc::strong_count(&count) > 1 {
+            assert!(
+                time::nanos_since_boot() - start < 5 * SECOND,
+                "the timer count outlived its process"
+            );
+            sched::sleep(1_000_000);
+        }
         assert_eq!(count.get(), 0, "every timer gave its place back");
+        drop(count);
+        until_released(&job);
     });
 
     ktest!(teardown_cancels_handle_by_handle, {

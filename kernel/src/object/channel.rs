@@ -99,8 +99,8 @@ use x86_64::instructions::interrupts;
 
 use super::Object;
 use super::handle::HandleTable;
-use super::job::{Charge, ChargeKind, Job, entry_bytes};
-use super::wait::{Notify, OBSERVER_LIST_BYTES, ObserverList, WaiterList};
+use super::job::{Job, entry_headroom};
+use super::wait::{Notify, OBSERVER_LIST_HEADROOM, ObserverList, WaiterList};
 use crate::mm::heap;
 use crate::sync::{IrqSpinGuard, IrqSpinLock};
 
@@ -141,22 +141,25 @@ fn lock_owners() -> IrqSpinGuard<'static, ()> {
     OWNER_LOCK.lock()
 }
 
-/// What the shared state of a channel costs: the `Core` in its `Arc`, and its two observer
-/// lists.
-const CORE_BYTES: u64 = heap::arc_bytes::<Core>() + 2 * OBSERVER_LIST_BYTES;
-/// What each end costs: the `End` in its `Arc`.
-pub const END_BYTES: u64 = heap::arc_bytes::<End>();
-/// What a channel costs its creator with no message queued: its shared state and both ends.
-/// `create` charges the parts (each end keeps its own charge); the tests, and the one that
-/// bounds what a handle costs, use this sum, and `failed_write_is_atomic` pins it to what
-/// `create` charges.
+/// The headroom of the shared state of a channel (`mm::heap::charging`): the `Core` in its
+/// `Arc`, and its two observer lists.
+const CORE_HEADROOM: u64 = heap::arc_headroom::<Core>() + 2 * OBSERVER_LIST_HEADROOM;
+/// The headroom of each end: the `End` in its `Arc`.
+pub const END_HEADROOM: u64 = heap::arc_headroom::<End>();
+/// The headroom of a channel with no message queued: its shared state and both ends, which
+/// `create` allocates in one scope.
+pub const CHANNEL_HEADROOM: u64 = CORE_HEADROOM + 2 * END_HEADROOM;
+/// The bytes a channel with no message queued takes of its pages (`heap::block_size`): its
+/// shared state, its two observer lists and its two ends; for per-handle bounds.
 #[cfg(feature = "ktest")]
-pub const CHANNEL_BYTES: u64 = CORE_BYTES + 2 * END_BYTES;
-/// What a message costs besides its payload and its handles: its entry in a queue and the
-/// `Arc` that shares its payload.
-const MESSAGE_BYTES: u64 = entry_bytes::<Message>() + PAYLOAD_BYTES;
+pub const CHANNEL_BLOCKS: u64 = heap::arc_block::<Core>()
+    + 2 * heap::arc_block::<ObserverList>()
+    + 2 * heap::arc_block::<End>();
+/// The headroom of a message besides its payload and its handles: its entry in a queue and
+/// the `Arc` that shares its payload.
+const MESSAGE_HEADROOM: u64 = entry_headroom::<Body>() + PAYLOAD_HEADROOM;
 /// The `Vec` of a message's payload in its `Arc`.
-const PAYLOAD_BYTES: u64 = heap::arc_bytes::<Vec<u8>>();
+const PAYLOAD_HEADROOM: u64 = heap::arc_headroom::<Vec<u8>>();
 
 /// The state both ends of a channel share.
 struct Core {
@@ -166,13 +169,13 @@ struct Core {
     /// `observers[s]`: the observations of end `s` (shared: an observation keeps its list
     /// alive, not the channel).
     observers: [Arc<ObserverList>; 2],
-    /// [`CORE_BYTES`], to the creator's job: the job its messages are charged to too.
-    charge: Charge,
+    /// The job that created the channel: its parts, and its messages, are allocated for it.
+    creator: Arc<Job>,
 }
 
 struct State {
     /// `queues[s]`: the inbound queue of end `s`, oldest first (written on end `1 - s`).
-    queues: [LinkedList<Message>; 2],
+    queues: [LinkedList<Body>; 2],
     /// Whether end `s` is still open.
     open: [bool; 2],
     /// `owners[s]`: where end `s` is in flight, as (channel, side) of the inbound queue that
@@ -192,8 +195,6 @@ pub struct End {
     core: Arc<Core>,
     /// 0 or 1.
     side: usize,
-    /// [`END_BYTES`], to the creator's job.
-    _charge: Charge,
 }
 
 impl fmt::Debug for End {
@@ -204,55 +205,64 @@ impl fmt::Debug for End {
     }
 }
 
-/// A message: built by the writer's side and charged to the channel's creator, then queued by
-/// [`End::write`].
+/// A message: built by the writer's side for the channel's creator's job, its queue entry
+/// included, then queued by [`End::write`], which links the entry without allocating.
 pub struct Message {
+    /// The message in the queue entry it was allocated with (one element).
+    entry: LinkedList<Body>,
+    /// The job it is allocated for: the channel's creator.
+    job: Arc<Job>,
+}
+
+/// A message's contents, in its entry in an inbound queue.
+struct Body {
     stamp: Stamp,
     /// The payload. Shared, and never changed, once the message is queued: a reader copies it
     /// out with no lock held while the message is still queued ([`End::peek`]), and knows the
     /// message by it ([`End::take`]).
     bytes: Arc<Vec<u8>>,
-    /// The handles it carries; room for `room` was charged and allocated.
+    /// The handles it carries; room for `room` was allocated.
     handles: Vec<(Object, u32)>,
     room: usize,
-    /// Payload, handle slots and queue entry, to the job that created the channel.
-    charge: Charge,
 }
 
 impl Message {
     /// A zero-filled message of `len` bytes with room for `nhandles` handles, stamped with
-    /// `stamp`, to write on `end`: charged to the job that created `end`'s channel before
-    /// anything is allocated, whoever writes it (spec §7.4). `Invalid` past [`MSG_MAX_BYTES`]
+    /// `stamp`, to write on `end`: allocated for the job that created `end`'s channel, in a
+    /// charging scope of [`Message::headroom`] taken before anything is allocated, whoever
+    /// writes it (spec §7.4). `Invalid` past [`MSG_MAX_BYTES`]
     /// or [`MSG_MAX_HANDLES`]; `NoMemory` if that job has no room, or has been killed.
     pub fn new(end: &End, stamp: Stamp, len: usize, nhandles: usize) -> Result<Self, Error> {
         if len > MSG_MAX_BYTES || nhandles > MSG_MAX_HANDLES {
             return Err(Error::Invalid);
         }
-        let cost = Message::cost(len, nhandles);
-        let charge = Job::charge_live(
-            end.creator(),
-            ChargeKind::KernelBytes,
-            cost,
+        let job = end.creator();
+        heap::charging_live(
+            job,
+            Message::headroom(len, nhandles),
             Error::NoMemory,
-        )?;
-        Message::build(charge, stamp, len, nhandles)
+            || Message::build(job, stamp, len, nhandles),
+        )?
     }
 
-    /// What a message of `len` bytes with room for `nhandles` handles is charged: besides
-    /// [`MESSAGE_BYTES`], its payload buffer and its handle slots, each as the heap rounds it.
-    pub const fn cost(len: usize, nhandles: usize) -> u64 {
-        MESSAGE_BYTES + heap::array_bytes::<u8>(len) + heap::array_bytes::<(Object, u32)>(nhandles)
+    /// The headroom of a message of `len` bytes with room for `nhandles` handles: besides
+    /// [`MESSAGE_HEADROOM`], its payload buffer and its handle slots.
+    pub const fn headroom(len: usize, nhandles: usize) -> u64 {
+        MESSAGE_HEADROOM
+            + heap::array_headroom::<u8>(len)
+            + heap::array_headroom::<(Object, u32)>(nhandles)
     }
 
     /// A message for the channel `job` is creating, without the limits (the caller keeps to
     /// its own): a bootstrap message.
     fn alloc(job: &Arc<Job>, stamp: Stamp, len: usize, nhandles: usize) -> Result<Self, Error> {
-        let charge = Job::charge(job, ChargeKind::KernelBytes, Message::cost(len, nhandles))?;
-        Message::build(charge, stamp, len, nhandles)
+        heap::charging(job, Message::headroom(len, nhandles), || {
+            Message::build(job, stamp, len, nhandles)
+        })?
     }
 
-    /// Allocates a message that `charge` already pays for.
-    fn build(charge: Charge, stamp: Stamp, len: usize, nhandles: usize) -> Result<Self, Error> {
+    /// Allocates a message for `job`, in its charging scope.
+    fn build(job: &Arc<Job>, stamp: Stamp, len: usize, nhandles: usize) -> Result<Self, Error> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).map_err(|_| Error::NoMemory)?;
         bytes.resize(len, 0);
@@ -260,22 +270,33 @@ impl Message {
         handles
             .try_reserve_exact(nhandles)
             .map_err(|_| Error::NoMemory)?;
-        Ok(Message {
+        let mut entry = LinkedList::new();
+        entry.push_back(Body {
             stamp,
-            // A small allocation, charged above (`PAYLOAD_BYTES`), as other kernel objects are.
             bytes: Arc::new(bytes),
             handles,
             room: nhandles,
-            charge,
+        });
+        Ok(Message {
+            entry,
+            job: job.clone(),
         })
     }
 
     /// The payload, to fill in before writing.
     pub fn bytes_mut(&mut self) -> &mut [u8] {
-        Arc::get_mut(&mut self.bytes)
+        let body = self.entry.front_mut().expect("a message holds its body");
+        Arc::get_mut(&mut body.bytes)
             .expect("channel: a message's payload is shared only once queued")
     }
 
+    /// How many handles it has room for.
+    fn room(&self) -> usize {
+        self.entry.front().map_or(0, |body| body.room)
+    }
+}
+
+impl Body {
     /// Whether it carries a channel end.
     fn carries_ends(&self) -> bool {
         self.handles
@@ -312,7 +333,7 @@ impl Peeked {
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
 pub struct Received {
     pub info: MsgInfo,
-    message: Message,
+    message: Body,
     /// Room for a bootstrap message's handles, the most any message carries.
     handles: [Handle; SPAWN_MAX_HANDLES],
 }
@@ -332,27 +353,25 @@ impl Received {
 /// Creates a channel, charged to `job`; returns its two ends. `NoMemory` if the job has no
 /// room.
 pub fn create(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
-    let core = Job::charge(job, ChargeKind::KernelBytes, CORE_BYTES)?;
-    let a = Job::charge(job, ChargeKind::KernelBytes, END_BYTES)?;
-    let b = Job::charge(job, ChargeKind::KernelBytes, END_BYTES)?;
-    let core = Arc::new(Core {
-        state: IrqSpinLock::new(State {
-            queues: [LinkedList::new(), LinkedList::new()],
-            open: [true, true],
-            owners: [None, None],
-        }),
-        waiters: [WaiterList::new(), WaiterList::new()],
-        observers: [ObserverList::new(), ObserverList::new()],
-        charge: core,
-    });
-    let end = |side, charge| {
-        Arc::new(End {
-            core: core.clone(),
-            side,
-            _charge: charge,
-        })
-    };
-    Ok((end(0, a), end(1, b)))
+    heap::charging(job, CHANNEL_HEADROOM, || {
+        let core = Arc::new(Core {
+            state: IrqSpinLock::new(State {
+                queues: [LinkedList::new(), LinkedList::new()],
+                open: [true, true],
+                owners: [None, None],
+            }),
+            waiters: [WaiterList::new(), WaiterList::new()],
+            observers: [ObserverList::new(), ObserverList::new()],
+            creator: job.clone(),
+        });
+        let end = |side| {
+            Arc::new(End {
+                core: core.clone(),
+                side,
+            })
+        };
+        (end(0), end(1))
+    })
 }
 
 impl End {
@@ -377,7 +396,7 @@ impl End {
 
     /// The job that created the channel, which its messages are charged to.
     pub fn creator(&self) -> &Arc<Job> {
-        self.core.charge.job()
+        &self.core.creator
     }
 
     /// What a waiter through a handle holds of this end while it waits: its signals and
@@ -433,12 +452,12 @@ impl End {
         handles: &[Handle],
         chain: &mut OwnerChain,
     ) -> Result<Notify, Error> {
-        if handles.len() > message.room {
+        if handles.len() > message.room() {
             return Err(Error::Invalid);
         }
         assert!(
-            Arc::ptr_eq(message.charge.job(), self.creator()),
-            "channel: a message charged to another job than the channel's creator"
+            Arc::ptr_eq(&message.job, self.creator()),
+            "channel: a message allocated for another job than the channel's creator"
         );
         let peer = self.peer();
         // `table` is locked by the caller, so what its handles name cannot change from here on.
@@ -465,9 +484,8 @@ impl End {
                 }
             }
         }
-        // The queue entry is allocated before the channel lock is taken.
-        let mut entry = LinkedList::new();
-        entry.push_back(message);
+        // The queue entry was allocated with the message, before the channel lock is taken.
+        let Message { mut entry, .. } = message;
         let mut state = self.core.state.lock();
         if !state.open[peer] {
             return Err(Error::PeerClosed);
@@ -555,7 +573,7 @@ impl End {
             let state = self.core.state.lock();
             let carries_ends = state.queues[self.side]
                 .front()
-                .is_some_and(Message::carries_ends);
+                .is_some_and(Body::carries_ends);
             if owners.is_some() || !carries_ends {
                 break state;
             }
@@ -656,7 +674,7 @@ impl End {
     /// without holding it can be on its list now (`wait_one` waiters through
     /// `wait::wait_handle`), and they find it closed (`BadHandle`). Its own observations were
     /// all cancelled when the handles they were made through left their tables.
-    fn close(&self) -> LinkedList<Message> {
+    fn close(&self) -> LinkedList<Body> {
         let mut state = self.core.state.lock();
         let was_open = core::mem::replace(&mut state.open[self.side], false);
         state.owners[self.side] = None;
@@ -695,7 +713,7 @@ pub struct Bootstrap {
     /// Never written through: held only so that it closes when the bootstrap is dropped.
     _writer: Arc<End>,
     /// Queued in a list entry of its own, allocated in advance.
-    entry: LinkedList<Message>,
+    entry: LinkedList<Body>,
 }
 
 impl Bootstrap {
@@ -715,12 +733,10 @@ impl Bootstrap {
         let mut message = Message::alloc(job, stamp, names.len(), nhandles)?;
         message.bytes_mut().copy_from_slice(names);
         let (reader, writer) = create(job)?;
-        let mut entry = LinkedList::new();
-        entry.push_back(message);
         Ok(Bootstrap {
             reader,
             _writer: writer,
-            entry,
+            entry: message.entry,
         })
     }
 
@@ -869,7 +885,7 @@ fn owner_chain(core: &Arc<Core>, side: usize, chain: &mut OwnerChain) -> Result<
 /// Frees `pending` and everything queued behind the channel ends in it, iteratively: an end
 /// whose last reference is in a message is opened up here (its queues join `pending`) before
 /// it is dropped, so its own `drop` finds nothing left to free and never recurses.
-fn teardown(mut pending: LinkedList<Message>) {
+fn teardown(mut pending: LinkedList<Body>) {
     while let Some(mut message) = pending.pop_front() {
         for (object, _) in message.handles.drain(..) {
             if let Object::Channel(end) = object
@@ -892,6 +908,7 @@ mod tests {
     use super::*;
     use crate::arch::x86_64::{percpu, smp};
     use crate::ktest::ktest;
+    use crate::object::job::{ChargeKind, KERNEL_BYTES_MIN};
     use crate::object::port::Port;
     use crate::object::wait::observe;
     use crate::object::wait::tests::{FIRE_HOLD_BY, FIRE_IN_WINDOW, FIRE_RELEASE, hold, process};
@@ -1055,12 +1072,12 @@ mod tests {
             Some(Error::Invalid)
         );
         unchanged(&t, &job, before);
-        // No room for the message in the job that created the channel (room for the channel
-        // alone).
+        // No room for the message in the job that created the channel (its cap filled once
+        // the channel is made).
         let tight = Job::new_child(
             &job,
             JobLimits {
-                kernel_bytes: CHANNEL_BYTES,
+                kernel_bytes: KERNEL_BYTES_MIN,
                 ..JobLimits::UNLIMITED
             },
             false,
@@ -1069,9 +1086,11 @@ mod tests {
         let tight_ends = create(&tight).expect("room for the channel");
         assert_eq!(
             tight.usage().kernel_bytes,
-            CHANNEL_BYTES,
-            "`create` charges other than `CHANNEL_BYTES`"
+            heap::held(&tight),
+            "`create` charges other than the pages it holds"
         );
+        let rest = KERNEL_BYTES_MIN - tight.usage().kernel_bytes;
+        let _fill = Job::charge(&tight, ChargeKind::KernelBytes, rest).unwrap();
         let before = job.usage();
         assert_eq!(
             Message::new(&tight_ends.0, stamp(), 1, 0).err(),
@@ -1091,7 +1110,7 @@ mod tests {
         // The peer closed (which also frees what it had not read).
         let closed = t.remove(hb).unwrap();
         drop(closed);
-        assert_eq!(job.usage().kernel_bytes, before.kernel_bytes - END_BYTES);
+        assert!(job.usage().kernel_bytes <= before.kernel_bytes);
         let closed = job.usage();
         assert_eq!(
             a.write(message(&a, b"x", 1), &mut t, &[valid]),
@@ -1123,7 +1142,8 @@ mod tests {
         assert_eq!(job.usage(), usage);
         // The legitimate nesting (d inside b's queue) is freed once a and b close.
         close(&mut t, ha);
-        assert!(job.usage().kernel_bytes < usage.kernel_bytes);
+        // Page-granular: what a frees may share pages with what is still alive.
+        assert!(job.usage().kernel_bytes <= usage.kernel_bytes);
         close(&mut t, hb);
         close(&mut t, hc);
         assert_eq!(job.usage().kernel_bytes, before.kernel_bytes);
@@ -1217,16 +1237,18 @@ mod tests {
         };
         let peeked = b.peek(10, 2).unwrap_or_else(|_| panic!("the message fits"));
         assert_eq!(peeked.bytes(), b"0123456789");
-        // A table with no room at all (made before the usage is taken: a job is charged too).
+        // A table with no room at all: its job's cap filled (made before the usage is taken: a
+        // job is charged too).
         let tight = Job::new_child(
             &job,
             JobLimits {
-                kernel_bytes: 0,
+                kernel_bytes: KERNEL_BYTES_MIN,
                 ..JobLimits::UNLIMITED
             },
             false,
         )
         .unwrap();
+        let fill = Job::charge(&tight, ChargeKind::KernelBytes, KERNEL_BYTES_MIN).unwrap();
         let mut full = HandleTable::new(&tight);
         // The report fails (the reader's memory faulted): its error; the handles that went in
         // come out again, the message stays first, still readable, and nothing changed in the
@@ -1253,7 +1275,7 @@ mod tests {
         let no_room = b.take(&mut full, &peeked, |_, _| panic!("nothing to report"));
         assert_eq!(no_room.err(), Some(Error::NoMemory));
         assert_eq!(job.usage(), usage);
-        drop(full);
+        drop((full, fill));
         // Taken by someone else meanwhile: `None`, and nothing changes.
         let got = read_all(&b, &mut t).unwrap();
         assert_eq!(got.bytes(), b"0123456789");
@@ -1311,8 +1333,10 @@ mod tests {
         assert!(queued >= 1000, "{queued}");
         assert_eq!(writer.usage(), writer_before, "the writer pays nothing");
         let got = read_all(&a, &mut t).unwrap();
-        // Charged until the reader is done with the bytes.
-        assert_eq!(creator.usage().kernel_bytes - before.kernel_bytes, queued);
+        // Charged until the reader is done with the bytes: their page (a 1 KiB object, a
+        // class the channel's own objects do not use) stays the creator's.
+        assert!(creator.usage().kernel_bytes >= before.kernel_bytes + heap::PAGE_BYTES);
+        assert_eq!(creator.usage().kernel_bytes, heap::held(&creator));
         drop(got);
         assert_eq!(creator.usage(), before);
         assert_eq!(writer.usage(), writer_before);
@@ -1351,7 +1375,7 @@ mod tests {
         let taken = free_before.saturating_sub(heap::free_bytes());
         crate::klog::kinfo!(tag: "heap", "{} messages: {charged} bytes charged, {taken} bytes of heap taken", held.len());
         assert!(
-            charged as u64 > CAP - 2 * Message::cost(4097, 0),
+            charged as u64 > CAP - 2 * Message::headroom(4097, 0),
             "filled to the cap"
         );
         assert!(
@@ -1364,15 +1388,10 @@ mod tests {
 
     ktest!(message_charged_to_creator, {
         const BIG: usize = MSG_MAX_BYTES;
-        let each = Message::cost(BIG, 0);
-        // Room for the channel and three 64 KiB messages, and a slack of at least three
-        // messages' overhead but less than a fourth message.
-        let slack = each / 2;
-        assert!(slack >= 3 * MESSAGE_BYTES && slack < each);
         let ja = Job::new_child(
             &Job::root(),
             JobLimits {
-                kernel_bytes: CHANNEL_BYTES + 3 * each + slack,
+                kernel_bytes: 1 << 20,
                 ..JobLimits::UNLIMITED
             },
             false,
@@ -1383,7 +1402,8 @@ mod tests {
         let mut tb = warm_table(&jb);
         let (a, b) = create(&ja).expect("room for a channel");
         let (start_a, start_b) = (ja.usage(), jb.usage());
-        // Writes through the end JB holds charge JA by each message's size, and JB nothing.
+        // Writes through the end JB holds are allocated for JA (each at least its 64 KiB
+        // payload block), and JB holds nothing more.
         // Filled in place: 64 KiB would not fit on the kernel stack.
         let big = |end: &End, fill: u8| {
             let mut m = Message::new(end, stamp(), BIG, 0).expect("room");
@@ -1392,10 +1412,19 @@ mod tests {
         };
         for i in 1..=3 {
             b.write(big(&b, i as u8), &mut tb, &[]).unwrap();
-            assert_eq!(ja.usage().kernel_bytes, start_a.kernel_bytes + i * each);
+            assert!(ja.usage().kernel_bytes >= start_a.kernel_bytes + i * BIG as u64);
+            assert_eq!(ja.usage().kernel_bytes, heap::held(&ja));
             assert_eq!(jb.usage(), start_b);
         }
-        // JA is at its limit: the fourth is refused, whoever writes.
+        // JA's cap filled to just short of another message's headroom: the fourth is refused,
+        // whoever writes.
+        let short = (1 << 20) - (Message::headroom(BIG, 0) - 1);
+        let fill = Job::charge(
+            &ja,
+            ChargeKind::KernelBytes,
+            short - ja.usage().kernel_bytes,
+        )
+        .unwrap();
         assert_eq!(
             Message::new(&b, stamp(), BIG, 0).err(),
             Some(Error::NoMemory)
@@ -1404,18 +1433,16 @@ mod tests {
             Message::new(&a, stamp(), BIG, 0).err(),
             Some(Error::NoMemory)
         );
-        // Reading one frees its charge once the reader is done with it: the next fits.
+        // Reading one frees its block once the reader is done with it: the next fits.
         drop(read_all(&a, &mut tb).unwrap());
         b.write(big(&b, 4), &mut tb, &[]).unwrap();
         for _ in 0..3 {
             drop(read_all(&a, &mut tb).unwrap());
         }
+        drop(fill);
         // The creator's own end charges the same job.
         a.write(message(&a, b"back", 0), &mut tb, &[]).unwrap();
-        assert_eq!(
-            ja.usage().kernel_bytes,
-            start_a.kernel_bytes + Message::cost(4, 0)
-        );
+        assert_eq!(ja.usage().kernel_bytes, heap::held(&ja));
         drop(read_all(&b, &mut tb).unwrap());
         assert_eq!(ja.usage(), start_a);
         // A killed creator takes no new charges, though it has room (pre-flight F14).
@@ -1499,5 +1526,85 @@ mod tests {
         p.close_handle(hb).expect("the handle is open");
         drop((a, b, port, p, t));
         assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(message_outlives_its_job, {
+        // A message in flight holds the job that pays for it (the channel's creator) after
+        // everything else of the job is gone, and stays charged to it, and up its chain, until
+        // it is read and freed; then the job goes, and nothing is left charged.
+        let parent = job();
+        let j = Job::new_child(&parent, JobLimits::UNLIMITED, false).expect("room for a job");
+        let weak = Arc::downgrade(&j);
+        let (a, b) = create(&j).expect("room for a channel");
+        let mut t = HandleTable::new(&parent);
+        a.write(message(&a, b"in flight", 0), &mut t, &[]).unwrap();
+        drop(a);
+        let charged = j.usage().kernel_bytes;
+        assert!(charged > 0);
+        assert_eq!(charged, heap::held(&j));
+        drop(j);
+        heap::settle_releases();
+        let j = weak.upgrade().expect("its pages hold the job");
+        assert_eq!(j.usage().kernel_bytes, charged, "still charged");
+        assert_eq!(
+            parent.usage().kernel_bytes,
+            heap::held(&parent) + charged,
+            "and its parent with it"
+        );
+        drop(j);
+        let got = read_all(&b, &mut t).unwrap();
+        assert_eq!(got.bytes(), b"in flight");
+        drop((got, b));
+        heap::settle_releases();
+        assert!(weak.upgrade().is_none(), "the last page let go of the job");
+        // The job's block, in its parent's pages, goes with the last weak reference.
+        drop((t, weak));
+        assert_eq!(parent.usage(), JobLimits::default());
+    });
+
+    ktest!(killed_jobs_leave_nothing_uncharged, {
+        // A's channel has an end, with a message queued for it, in B's hands; B's channel has
+        // an end in A's hands. A is killed and its process goes: what B holds of A's stays
+        // charged to A, which it keeps alive; what A held of B's is freed, and B's charge with
+        // it. Once B lets go, A goes and nothing is left charged anywhere: no page outlives
+        // its charge, and no charge outlives its pages.
+        let (a, b) = (job(), job());
+        let weak = Arc::downgrade(&a);
+        let (pa, pb) = (process(&a), process(&b));
+        let mut t = HandleTable::new(&b);
+        let (ax, ay) = create(&a).expect("room for a channel");
+        let (bx, by) = create(&b).expect("room for a channel");
+        ax.write(message(&ax, b"to b", 0), &mut t, &[]).unwrap();
+        bx.write(message(&bx, b"to a", 0), &mut t, &[]).unwrap();
+        hold(&pb, ay);
+        hold(&pa, by);
+        drop((ax, bx));
+        let b_before = b.usage().kernel_bytes;
+        a.kill();
+        drop((pa, a));
+        heap::settle_releases();
+        let a = weak.upgrade().expect("its pages in B's hands hold it");
+        assert!(a.is_killed());
+        assert!(a.usage().kernel_bytes > 0);
+        assert_eq!(
+            a.usage().kernel_bytes,
+            heap::held(&a),
+            "charged its pages exactly"
+        );
+        assert!(
+            b.usage().kernel_bytes < b_before,
+            "B's channel went with A's process"
+        );
+        assert_eq!(
+            b.usage().kernel_bytes,
+            heap::held(&b),
+            "charged its pages exactly"
+        );
+        drop((a, pb));
+        heap::settle_releases();
+        assert!(weak.upgrade().is_none(), "the last page let go of A");
+        drop(t);
+        assert_eq!(b.usage(), JobLimits::default());
+        assert_eq!(heap::overruns(), 0);
     });
 }

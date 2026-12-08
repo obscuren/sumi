@@ -108,6 +108,11 @@ pub(super) fn dispatch(frame: &mut TrapFrame) {
     let vector = frame.vector as usize;
     // Copy the handler out so the lock is not held while it runs.
     let handler = HANDLERS.lock()[vector - 32];
+    // An interrupt's allocations are the kernel's, not those of the charging scope the thread
+    // it interrupted may be in (`mm::heap::charging`): set aside, and put back on the way out
+    // (on that thread, even if it was switched out and in again meanwhile).
+    let charging = crate::sched::charge_context();
+    let saved = charging.map(crate::mm::heap::ChargeContext::suspend);
     match handler {
         Some(handler) => handler(frame),
         None => {
@@ -116,6 +121,9 @@ pub(super) fn dispatch(frame: &mut TrapFrame) {
                 kwarn!("unhandled interrupt vector {vector:#x}");
             }
         }
+    }
+    if let (Some(charging), Some(saved)) = (charging, saved) {
+        charging.resume(saved);
     }
 }
 

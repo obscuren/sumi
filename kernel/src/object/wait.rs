@@ -58,8 +58,8 @@
 //! packet in `port` the first time the object of `h` asserts any of `signals`. It is linked
 //! into the object's [`ObserverList`] (one per waitable object, next to its waiter list), and
 //! stays there, *armed* or *posted*, until it is consumed (`port_wait` returned its packet) or
-//! cancelled. Its packet is part of it, allocated and charged ([`OBSERVER_BYTES`], to the
-//! caller's job) by `wait_async`, so posting links it into the port's queue and never
+//! cancelled. Its packet is part of it, allocated for the caller's job
+//! ([`OBSERVER_HEADROOM`]) by `wait_async`, so posting links it into the port's queue and never
 //! allocates or fails. Posting always runs in thread context, with interrupts on: a timer's
 //! fire and an interrupt's post run in their core's deferred-work thread (`sched::deferred`;
 //! `timer`'s "Firing", `irq`'s "Delivery"), never in the tick or a device's handler.
@@ -194,9 +194,9 @@ use x86_64::instructions::interrupts;
 use super::Object;
 use super::channel::{End, EndWatch};
 use super::irq::Irq;
-use super::job::{Charge, ChargeKind, Job};
+use super::job::Job;
 use super::log::LogReader;
-use super::port::{PORT_BYTES, PacketLink, Port};
+use super::port::{PacketLink, Port};
 use super::timer::Timer;
 use crate::mm::heap;
 use crate::sched::{self, ExitStatus, Thread, Wake};
@@ -214,12 +214,17 @@ const MAX_NODES: usize = MAX_WAIT_LISTS;
 /// `NoMemory`.
 pub const OBSERVERS_PER_HANDLE: usize = 64;
 
-/// What an [`ObserverList`] takes in its `Arc`.
-pub const OBSERVER_LIST_BYTES: u64 = heap::arc_bytes::<ObserverList>();
+/// The headroom of an [`ObserverList`] in its `Arc` (`mm::heap::charging`).
+pub const OBSERVER_LIST_HEADROOM: u64 = heap::arc_headroom::<ObserverList>();
 
-/// What an observation is charged: the [`Observer`] in its box, and the port allocation its
-/// weak reference can keep alive once the port is gone.
-pub const OBSERVER_BYTES: u64 = heap::box_bytes::<Observer>() + PORT_BYTES;
+/// The headroom of an observation: the [`Observer`] in its box. The port allocation its weak
+/// reference can keep alive once the port is gone stays on the port's creator's page, held by
+/// that job until then.
+pub const OBSERVER_HEADROOM: u64 = heap::box_headroom::<Observer>();
+
+/// The bytes an observation takes of its page (`heap::block_size`), for per-handle bounds.
+#[cfg(feature = "ktest")]
+pub const OBSERVER_BLOCK: u64 = heap::block_size(core::alloc::Layout::new::<Observer>());
 
 /// How many ports one round of [`ObserverList::notify`] keeps before it lets go of the list's
 /// lock to drop them.
@@ -535,8 +540,8 @@ pub struct ExitSignal {
     observers: Arc<ObserverList>,
 }
 
-/// What an [`ExitSignal`] takes in its `Arc`, its observer list included.
-pub const EXIT_SIGNAL_BYTES: u64 = heap::arc_bytes::<ExitSignal>() + OBSERVER_LIST_BYTES;
+/// The headroom of an [`ExitSignal`] in its `Arc`, its observer list included.
+pub const EXIT_SIGNAL_HEADROOM: u64 = heap::arc_headroom::<ExitSignal>() + OBSERVER_LIST_HEADROOM;
 
 impl ExitSignal {
     /// A signal not raised yet.
@@ -931,8 +936,6 @@ pub struct Observer {
     key: u64,
     signals: u32,
     port: Weak<Port>,
-    /// [`OBSERVER_BYTES`], to the job of the process that made it.
-    _charge: Charge,
 }
 
 // SAFETY: the fields that change (`links`, `packet`) are only reached under the lock that
@@ -1329,8 +1332,8 @@ unsafe fn remove(head: &mut Head, obs: *mut Observer) {
 /// Makes a one-shot observation (`wait_async`): the first time `object` asserts any of
 /// `signals`, a signal packet with `key` is queued in `port`. `object` is what `handle` names
 /// in the table of `owner` (the caller looked it up there and checked the rights); the
-/// observation follows that handle (see "Observations"). Charged ([`OBSERVER_BYTES`]) to
-/// `job`.
+/// observation follows that handle (see "Observations"). Allocated for `job`
+/// ([`OBSERVER_HEADROOM`]).
 ///
 /// Links first, then checks the signals, posting at once if one is asserted. `WrongType` if
 /// `object` cannot be observed (see [`observers_of`]); `NoMemory` if `job` has no room, the
@@ -1348,23 +1351,23 @@ pub fn observe(
     job: &Arc<Job>,
 ) -> Result<(), Error> {
     let list = observers_of(object).ok_or(Error::WrongType)?;
-    let charge = Job::charge(job, ChargeKind::KernelBytes, OBSERVER_BYTES)?;
-    let obs = Box::into_raw(Box::new(Observer {
-        links: UnsafeCell::new(Links {
-            prev: ptr::null_mut(),
-            next: ptr::null_mut(),
-            state: State::Armed,
-            held: None,
-        }),
-        packet: UnsafeCell::new(PacketLink::new()),
-        list: list.clone(),
-        owner: owner.pid,
-        handle,
-        key,
-        signals,
-        port: Arc::downgrade(port),
-        _charge: charge,
-    }));
+    let obs = Box::into_raw(heap::charging(job, OBSERVER_HEADROOM, || {
+        Box::new(Observer {
+            links: UnsafeCell::new(Links {
+                prev: ptr::null_mut(),
+                next: ptr::null_mut(),
+                state: State::Armed,
+                held: None,
+            }),
+            packet: UnsafeCell::new(PacketLink::new()),
+            list: list.clone(),
+            owner: owner.pid,
+            handle,
+            key,
+            signals,
+            port: Arc::downgrade(port),
+        })
+    })?);
     // Dropped after the locks: the dead observations the count below frees.
     let mut dead = Freed::new();
     let linked = {
@@ -2005,7 +2008,8 @@ pub(crate) mod tests {
         assert_eq!(list.len(), 1);
         p.close_handle(hb).expect("the handle is open");
         assert_eq!(list.len(), 0);
-        drop((p, a, list));
+        // A block a weak reference still names stays charged to its job: let go of them.
+        drop((p, a, list, weak));
         assert_eq!(job.usage(), JobLimits::default());
     });
 

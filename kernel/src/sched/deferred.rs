@@ -147,6 +147,10 @@ static CORES: [Core; MAX_CPUS] = [const { Core::new() }; MAX_CPUS];
 /// notified the readers since: set by [`kick_log`], taken by whichever thread gets to it first.
 static LOG_PENDING: AtomicBool = AtomicBool::new(false);
 
+/// A job's last heap page gave up its reference and no deferred-work thread has dropped it
+/// since: set by [`kick_release`], taken by whichever thread gets to it first.
+static RELEASE_PENDING: AtomicBool = AtomicBool::new(false);
+
 /// Makes core `cpu`'s deferred-work thread at [`KERNEL_PRIORITY`] and queues it on that core
 /// (where it starts, not where it must stay). Called once per core as it starts its scheduler,
 /// once the core is registered (a thread is only placed on a registered core): `sched::init`
@@ -228,6 +232,30 @@ pub fn kick_log() {
     // SeqCst: set before the kick, taken by the thread with a swap (see `work`), as for the
     // core's own flag ("Waking").
     LOG_PENDING.store(true, Ordering::SeqCst);
+    kick_here();
+}
+
+/// Notes that a job's last heap page gave up its reference to the job, for
+/// `mm::heap::release_jobs` (which may drop the job: never inside `dealloc`, which may be under
+/// any lock). Sets the release flag and kicks this core's thread exactly as [`kick_log`] does:
+/// at once with interrupts on, else at the next tick on any core. Constant work.
+pub fn kick_release() {
+    // SeqCst: set before the kick, taken by the thread with a swap (see `work`).
+    RELEASE_PENDING.store(true, Ordering::SeqCst);
+    kick_here();
+}
+
+/// Whether job references wait for `mm::heap::release_jobs`: the tick kicks its core's
+/// deferred-work thread if so (one load).
+pub fn release_pending() -> bool {
+    // Relaxed: a hint for the tick; the thread takes the flag with a swap.
+    RELEASE_PENDING.load(Ordering::Relaxed)
+}
+
+/// Kicks the running core's deferred-work thread, only with interrupts on (so no
+/// `IrqSpinLock` is held on this core) and once the thread exists; else nothing, and the next
+/// tick sees the caller's flag.
+fn kick_here() {
     if !interrupts::are_enabled() {
         return;
     }
@@ -279,6 +307,10 @@ fn work(cpu: u32) {
     // SeqCst: pairs with `kick_log`'s store.
     if LOG_PENDING.swap(false, Ordering::SeqCst) {
         crate::object::log::notify_readers();
+    }
+    // SeqCst: pairs with `kick_release`'s store.
+    if RELEASE_PENDING.swap(false, Ordering::SeqCst) {
+        crate::mm::heap::release_jobs();
     }
     // Core `cpu`'s queue by index, not the running core's: kept across switches on purpose.
     let queue = percpu::get(cpu)

@@ -72,23 +72,26 @@ use crate::mm::vmm::{AddressSpace, Root};
 use crate::object::Object;
 use crate::object::channel::Bootstrap;
 use crate::object::handle::HandleTable;
-use crate::object::job::{Charge, ChargeKind, Job, PID_ENTRY_BYTES, entry_bytes, remove_first};
-use crate::object::timer::{TIMER_COUNT_BYTES, TimerCount};
+use crate::object::job::{
+    Charge, ChargeKind, Job, PID_ENTRY_HEADROOM, entry_headroom, remove_first,
+};
+use crate::object::timer::{TIMER_COUNT_HEADROOM, TimerCount};
 use crate::object::wait::{self, ExitSignal, ObserverList, Waitable, WaiterList};
 use crate::sched::{self, ExitStatus, Thread, ThreadId, UserThread};
 use crate::sync::{IrqSpinLock, Mutex, MutexGuard};
 
-/// The allocation of a `Process` in its `Arc`: what a `Weak<Process>` keeps allocated once
-/// the process is gone.
-pub const PROCESS_ARC_BYTES: u64 = heap::arc_bytes::<Process>();
+/// The headroom of a process (`mm::heap::charging`) besides its name, its handle table and
+/// its threads (each allocated on its own): the `Process` in its `Arc` (what a `Weak<Process>`
+/// keeps allocated once the process is gone), its exit signal, its timer count, and its entry
+/// in its job's list of processes (freed when it ends).
+pub const PROCESS_HEADROOM: u64 = heap::arc_headroom::<Process>()
+    + wait::EXIT_SIGNAL_HEADROOM
+    + TIMER_COUNT_HEADROOM
+    + PID_ENTRY_HEADROOM;
 
-/// A thread's entry in its process's list of live threads (charged with the thread).
-pub const LIVE_ENTRY_BYTES: u64 = entry_bytes::<Weak<Thread>>();
-
-/// Kernel heap a process takes while it runs, besides its handle table and its threads (each
-/// charged on its own, by `sched::new_user_thread`): its entry in its job's list. Released
-/// when it ends.
-const LIVE_BYTES: u64 = PID_ENTRY_BYTES;
+/// The headroom of a thread's entry in its process's list of live threads (allocated with
+/// the thread).
+pub const LIVE_ENTRY_HEADROOM: u64 = entry_headroom::<Weak<Thread>>();
 
 /// The rights of a new process's bootstrap end (`Handle(1)`): it can only be read.
 const BOOTSTRAP_RIGHTS: u32 = rights::READ | rights::WAIT;
@@ -152,11 +155,8 @@ pub struct Process {
     pub timers: Arc<TimerCount>,
     /// How it ended, raised once it has (`SIG_EXITED`), and the threads waiting for that.
     end: Arc<ExitSignal>,
-    /// While it runs: the process slot (`Processes`) and [`LIVE_BYTES`] (`KernelBytes`).
-    live: IrqSpinLock<Option<[Charge; 2]>>,
-    /// The process object itself, [`PROCESS_ARC_BYTES`] plus its name, its exit signal and
-    /// its timer count, until its last reference goes.
-    _object: Charge,
+    /// While it runs: the process slot (`Processes`).
+    live: IrqSpinLock<Option<Charge>>,
     /// Its first thread, once started (ktest builds; 0 before).
     #[cfg(feature = "ktest")]
     first_thread: AtomicU64,
@@ -205,12 +205,13 @@ impl ProcessThreads {
 
     /// Starts `thread`, which becomes live. In a process that is ending only a thread killed
     /// before it starts may start (asserted: it never reaches user mode).
-    fn start(&mut self, thread: UserThread, detached: bool) -> ThreadId {
+    fn start(&mut self, mut thread: UserThread, detached: bool) -> ThreadId {
         assert!(
             self.ending.is_none() || thread.killed(),
             "process: a thread started in an ending process"
         );
-        self.live.push_back(Arc::downgrade(thread.thread()));
+        // Allocated with the thread: linking it allocates nothing under this lock.
+        self.live.append(&mut thread.take_live_entry());
         self.unreaped += 1;
         sched::start(thread, detached)
     }
@@ -252,7 +253,8 @@ impl Process {
 
     /// A process in the job of `slot` (from [`Process::reserve`]) called `name`, acting as
     /// `identity`, with a new pid, from an address space and a handle table charged to that
-    /// job. Its heap is charged before it is allocated: `NoMemory` if the job has no room.
+    /// job. Allocated for that job in a charging scope taken before anything is allocated
+    /// ([`PROCESS_HEADROOM`] and its name): `NoMemory` if the job has no room.
     pub fn new(
         slot: Charge,
         name: &str,
@@ -261,15 +263,21 @@ impl Process {
         handles: HandleTable,
     ) -> Result<Arc<Process>, Error> {
         let job = slot.job().clone();
-        let live = Job::charge(&job, ChargeKind::KernelBytes, LIVE_BYTES)?;
-        let object = Job::charge(
-            &job,
-            ChargeKind::KernelBytes,
-            PROCESS_ARC_BYTES
-                + heap::array_bytes::<u8>(name.len())
-                + wait::EXIT_SIGNAL_BYTES
-                + TIMER_COUNT_BYTES,
-        )?;
+        let headroom = PROCESS_HEADROOM + heap::array_headroom::<u8>(name.len());
+        heap::charging(&job.clone(), headroom, move || {
+            Process::make(job, slot, name, identity, space, handles)
+        })?
+    }
+
+    /// [`Process::new`]'s process, in its job's charging scope.
+    fn make(
+        job: Arc<Job>,
+        slot: Charge,
+        name: &str,
+        identity: Identity,
+        space: AddressSpace,
+        handles: HandleTable,
+    ) -> Result<Arc<Process>, Error> {
         let mut owned = String::new();
         owned
             .try_reserve_exact(name.len())
@@ -297,8 +305,7 @@ impl Process {
                 }),
                 end,
                 timers,
-                live: IrqSpinLock::new(Some([slot, live])),
-                _object: object,
+                live: IrqSpinLock::new(Some(slot)),
                 #[cfg(feature = "ktest")]
                 first_thread: AtomicU64::new(0),
                 #[cfg(feature = "ktest")]
@@ -1131,12 +1138,13 @@ mod tests {
         // created the channel (the root's, here), not the writer's (spec §7.4): the hoarder's
         // job is empty, and the root pays until it is read.
         assert_eq!(job.usage(), JobLimits::default());
-        let unread = Job::root().usage().kernel_bytes;
+        let root_job = Job::root();
+        let (unread, held) = (root_job.usage().kernel_bytes, heap::held(&root_job));
         assert_eq!(read_one(&ours), b"ready");
-        assert_eq!(
-            unread - Job::root().usage().kernel_bytes,
-            Message::cost(b"ready".len(), 0)
-        );
+        // Read, it gives back the root's pages it alone kept (none, if it shared them).
+        let freed = held - heap::held(&root_job);
+        assert!(freed <= Message::headroom(b"ready".len(), 0));
+        assert_eq!(unread - root_job.usage().kernel_bytes, freed);
         assert_eq!(job.usage(), JobLimits::default());
         assert_eq!(ours.signals() & SIG_PEER_CLOSED, SIG_PEER_CLOSED);
         drop(ours);

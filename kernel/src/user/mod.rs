@@ -1483,7 +1483,7 @@ pub(crate) mod tests {
         );
         drop(me);
         let took = time::nanos_since_boot() - killed_at;
-        let usage = c_job.usage();
+        let (usage, held) = (c_job.usage(), crate::mm::heap::held(&c_job));
         let pids = c_job.pids();
         let running = spinners.iter().filter(|s| s.status().is_none()).count();
         // Tidy up before the checks, so that a failure leaves nothing spinning.
@@ -1509,16 +1509,20 @@ pub(crate) mod tests {
             })
         );
         assert!(pids.is_empty(), "C is still listed: {pids:?}");
-        // Everything is released but the process object, which R's handle and `c` hold.
+        // Everything is released but the process object, which R's handle and `c` hold: the
+        // pages it takes, no more than its headroom.
         assert_eq!(
             usage,
             sumi_abi::JobLimits {
-                kernel_bytes: process::PROCESS_ARC_BYTES
-                    + crate::mm::heap::array_bytes::<u8>("spin".len())
-                    + crate::object::wait::EXIT_SIGNAL_BYTES
-                    + crate::object::timer::TIMER_COUNT_BYTES,
+                kernel_bytes: held,
                 ..sumi_abi::JobLimits::default()
             }
+        );
+        assert!(
+            held > 0
+                && held
+                    <= process::PROCESS_HEADROOM
+                        + crate::mm::heap::array_headroom::<u8>("spin".len())
         );
         for s in &spinners {
             wait_until("a spinner ends", &|| s.status().is_some());

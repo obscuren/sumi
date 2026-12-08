@@ -5,9 +5,9 @@
 //!   Each is part of its observation ([`PacketLink`], inside a `wait::Observer`), so posting one
 //!   links it into the port and never allocates or fails. They form an intrusive doubly linked
 //!   list, so a cancel can take one back out from anywhere in it.
-//! - **user packets** (`port_queue`), allocated and charged ([`PACKET_BYTES`]) to the caller's
-//!   job until read or the port dies. At most [`PORT_USER_PACKETS_MAX`] at a time (invariant
-//!   W7): past it `queue_user` is `ShouldWait`, as a full channel is. Signal packets need no
+//! - **user packets** (`port_queue`), allocated for the caller's job (in a charging scope of
+//!   [`PACKET_HEADROOM`], `mm::heap`) and held by it until read or the port dies. At most
+//!   [`PORT_USER_PACKETS_MAX`] at a time (invariant W7): past it `queue_user` is `ShouldWait`, as a full channel is. Signal packets need no
 //!   such limit: each is part of an observation, and those are limited already.
 //!
 //! Each packet gets a sequence number when it is queued; a take picks the head of the two
@@ -56,18 +56,18 @@ use core::ptr;
 use sumi_abi::{Error, Handle, PACKET_USER, PORT_USER_PACKETS_MAX, Packet};
 use x86_64::instructions::interrupts;
 
-use super::job::{Charge, ChargeKind, Job, entry_bytes};
+use super::job::{Job, entry_headroom};
 use super::wait::{self, KILLED, Observer, WaiterList};
 use crate::mm::heap;
 use crate::sched::{self, Thread, Wake};
 use crate::sync::IrqSpinLock;
 use crate::user::process::Process;
 
-/// What a [`Port`] takes in its `Arc`.
-pub const PORT_BYTES: u64 = heap::arc_bytes::<Port>();
+/// The headroom of a [`Port`] in its `Arc` (`mm::heap::charging`).
+pub const PORT_HEADROOM: u64 = heap::arc_headroom::<Port>();
 
-/// What a queued user packet is charged: its node in the port's list.
-pub const PACKET_BYTES: u64 = entry_bytes::<UserPacket>();
+/// The headroom of a queued user packet: its node in the port's list.
+pub const PACKET_HEADROOM: u64 = entry_headroom::<UserPacket>();
 
 /// A queue of packets, and the threads waiting for one or for its signal.
 pub struct Port {
@@ -78,8 +78,6 @@ pub struct Port {
     /// ([`Port::wake_all`]) without walking the line under the port's lock. A packet wakes
     /// only the first taker, through the line.
     takers: WaiterList,
-    /// [`PORT_BYTES`], to the job of the process that created it.
-    _charge: Charge,
 }
 
 /// A port's packets.
@@ -118,8 +116,6 @@ struct Taker {
 struct UserPacket {
     seq: u64,
     packet: Packet,
-    /// [`PACKET_BYTES`], to the job of the process that queued it.
-    _charge: Charge,
 }
 
 /// An observation's place in its port's queue, and its packet. Part of a `wait::Observer`;
@@ -269,22 +265,22 @@ impl fmt::Debug for Port {
 }
 
 impl Port {
-    /// An empty port, charged ([`PORT_BYTES`]) to `job`.
+    /// An empty port, allocated for `job` ([`PORT_HEADROOM`]).
     pub fn new(job: &Arc<Job>) -> Result<Arc<Port>, Error> {
-        let charge = Job::charge(job, ChargeKind::KernelBytes, PORT_BYTES)?;
-        Ok(Arc::new(Port {
-            queue: IrqSpinLock::new(Queue {
-                first: ptr::null_mut(),
-                last: ptr::null_mut(),
-                user: LinkedList::new(),
-                next_seq: 0,
-                first_taker: ptr::null_mut(),
-                last_taker: ptr::null_mut(),
-            }),
-            waiters: WaiterList::new(),
-            takers: WaiterList::new(),
-            _charge: charge,
-        }))
+        heap::charging(job, PORT_HEADROOM, || {
+            Arc::new(Port {
+                queue: IrqSpinLock::new(Queue {
+                    first: ptr::null_mut(),
+                    last: ptr::null_mut(),
+                    user: LinkedList::new(),
+                    next_seq: 0,
+                    first_taker: ptr::null_mut(),
+                    last_taker: ptr::null_mut(),
+                }),
+                waiters: WaiterList::new(),
+                takers: WaiterList::new(),
+            })
+        })
     }
 
     /// `SIG_READABLE` while it holds a packet.
@@ -316,27 +312,28 @@ impl Port {
         self.takers.wake_all();
     }
 
-    /// Queues `packet` as a user packet (`kind` [`PACKET_USER`], reserved word 0), charged
-    /// ([`PACKET_BYTES`]) to `job` until it is read or the port dies. `NoMemory` if `job` has
+    /// Queues `packet` as a user packet (`kind` [`PACKET_USER`], reserved word 0), allocated
+    /// for `job` ([`PACKET_HEADROOM`]) until it is read or the port dies. `NoMemory` if `job` has
     /// no room; `ShouldWait` if the port holds [`PORT_USER_PACKETS_MAX`] user packets already.
     pub fn queue_user(&self, job: &Arc<Job>, packet: Packet) -> Result<(), Error> {
-        let charge = Job::charge(job, ChargeKind::KernelBytes, PACKET_BYTES)?;
         // Allocated here, before the lock; linked under it without allocating.
-        let mut one = LinkedList::new();
-        one.push_back(UserPacket {
-            seq: 0,
-            packet: Packet {
-                kind: PACKET_USER,
-                reserved: 0,
-                ..packet
-            },
-            _charge: charge,
-        });
+        let mut one = heap::charging(job, PACKET_HEADROOM, || {
+            let mut one = LinkedList::new();
+            one.push_back(UserPacket {
+                seq: 0,
+                packet: Packet {
+                    kind: PACKET_USER,
+                    reserved: 0,
+                    ..packet
+                },
+            });
+            one
+        })?;
         {
             let mut q = self.queue.lock();
             if q.user.len() >= PORT_USER_PACKETS_MAX {
                 drop(q);
-                // Freed (with its charge) with no lock held.
+                // Freed with no lock held.
                 drop(one);
                 return Err(Error::ShouldWait);
             }
@@ -624,6 +621,7 @@ mod tests {
     use super::*;
     use crate::ktest::ktest;
     use crate::object::channel;
+    use crate::object::job::{ChargeKind, KERNEL_BYTES_MIN};
     use crate::object::memory::{MemoryObject, VMO_RIGHTS};
     use crate::object::timer::Timer;
     use crate::object::wait::tests::{code, exited_within, hold, job, process, write};
@@ -752,6 +750,8 @@ mod tests {
         assert!(spawn_into.pids().is_empty());
         assert_eq!(spawn_into.usage(), JobLimits::default());
         drop(spawn_into);
+        // A job goes once its last page lets go of it (the deferred releases, settled here).
+        crate::mm::heap::settle_releases();
         assert_eq!(job.usage(), JobLimits::default());
     });
 
@@ -765,7 +765,9 @@ mod tests {
         let start = job.usage().kernel_bytes;
         for key in 1..=3 {
             port.queue_user(&job, user(key)).unwrap();
-            assert_eq!(job.usage().kernel_bytes, start + key * PACKET_BYTES);
+            // Charged the pages the packets take, no more than their headroom.
+            assert_eq!(job.usage().kernel_bytes, heap::held(&job));
+            assert!(job.usage().kernel_bytes <= start + key * PACKET_HEADROOM);
         }
         assert_eq!(port.signals(), SIG_READABLE);
         for key in 1..=3 {
@@ -778,7 +780,7 @@ mod tests {
                     ..user(key)
                 }
             );
-            assert_eq!(job.usage().kernel_bytes, start + (3 - key) * PACKET_BYTES);
+            assert_eq!(job.usage().kernel_bytes, heap::held(&job));
         }
         assert_eq!(port.signals(), 0);
         assert_eq!(port.wait(Some(0)), Err(Error::TimedOut));
@@ -790,16 +792,21 @@ mod tests {
         let tight = Job::new_child(
             &job,
             JobLimits {
-                kernel_bytes: PORT_BYTES,
+                kernel_bytes: KERNEL_BYTES_MIN,
                 ..JobLimits::UNLIMITED
             },
             false,
         )
         .expect("room for a job");
         let port = Port::new(&tight).expect("room for the port alone");
+        let fill = KERNEL_BYTES_MIN - tight.usage().kernel_bytes;
+        let filled = Job::charge(&tight, ChargeKind::KernelBytes, fill).unwrap();
         assert_eq!(port.queue_user(&tight, user(1)), Err(Error::NoMemory));
         assert_eq!(port.len(), 0);
-        drop((port, tight));
+        assert_eq!(tight.usage().kernel_bytes, KERNEL_BYTES_MIN);
+        drop((port, filled, tight));
+        // The job goes once its last page lets go of it (the deferred releases, settled here).
+        heap::settle_releases();
         assert_eq!(job.usage(), JobLimits::default());
     });
 
@@ -994,17 +1001,17 @@ mod tests {
             let hb = hold(&p, b.clone());
             ends.push((a, b, hb));
         }
-        let before = job.usage();
+        let (before, held) = (job.usage(), heap::held(&job));
         let port = Port::new(&job).expect("room for a port");
         for (key, (_, b, hb)) in ends.iter().enumerate() {
             let object = Object::Channel(b.clone());
             observe(&object, &p, *hb, SIG_READABLE, &port, key as u64, &job).unwrap();
         }
         drop(port);
-        assert_eq!(
-            job.usage().kernel_bytes,
-            before.kernel_bytes + 100 * wait::OBSERVER_BYTES
-        );
+        // Still charged the pages the observers take (no more than their headroom).
+        let taken = heap::held(&job) - held;
+        assert!(taken > 0 && taken <= 100 * wait::OBSERVER_HEADROOM);
+        assert_eq!(job.usage().kernel_bytes, before.kernel_bytes + taken);
         // Triggered with their port gone, they free themselves and their charge.
         for (a, b, _) in &ends {
             write(&writes, a, b"x");
@@ -1023,7 +1030,7 @@ mod tests {
         let (a, b) = channel::create(&job).expect("room for a channel");
         let hb = hold(&p, b.clone());
         let object = Object::Channel(b.clone());
-        let before = job.usage();
+        let (before, held) = (job.usage(), heap::held(&job));
         let old = Port::new(&job).expect("room for a port");
         for key in 0..wait::OBSERVERS_PER_HANDLE as u64 {
             observe(&object, &p, hb, SIG_READABLE, &old, key, &job).unwrap();
@@ -1042,7 +1049,10 @@ mod tests {
         let full = observe(&object, &p, hb, SIG_READABLE, &new, 99, &job);
         assert_eq!(full, Err(Error::NoMemory));
         drop(new);
-        let charged = wait::OBSERVERS_PER_HANDLE as u64 * wait::OBSERVER_BYTES;
+        let charged = heap::held(&job) - held;
+        assert!(
+            charged > 0 && charged <= wait::OBSERVERS_PER_HANDLE as u64 * wait::OBSERVER_HEADROOM
+        );
         assert_eq!(job.usage().kernel_bytes, before.kernel_bytes + charged);
         drop((a, b, object));
         drop(p);
@@ -1264,7 +1274,8 @@ mod tests {
             p.close_handle(h).expect("the handle is open");
             drop(timer);
         }
-        drop(p);
+        // The port's block, charged to the job, goes with its last weak reference.
+        drop((p, weak));
         assert_eq!(job.usage(), JobLimits::default());
     });
 
@@ -1310,7 +1321,7 @@ mod tests {
             "only the paused notify holds the port"
         );
         assert_eq!(DROPPED.load(Ordering::SeqCst), NOT_YET);
-        let before = job.usage().kernel_bytes;
+        let (before, held) = (job.usage().kernel_bytes, heap::held(&job));
         wait::tests::release_kept();
         let start = time::nanos_since_boot();
         while DROPPED.load(Ordering::SeqCst) == NOT_YET {
@@ -1327,7 +1338,8 @@ mod tests {
         );
         assert!(weak.upgrade().is_none());
         // The port and its user packets are freed, with their charges.
-        let freed = PORT_BYTES + USER_PACKETS as u64 * PACKET_BYTES;
+        let freed = held - heap::held(&job);
+        assert!(freed > 0 && freed <= PORT_HEADROOM + USER_PACKETS as u64 * PACKET_HEADROOM);
         assert_eq!(job.usage().kernel_bytes, before - freed);
         // The posted observation, its port gone, goes with its handle.
         assert_eq!(list.len(), 1);

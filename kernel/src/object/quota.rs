@@ -18,11 +18,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_abi::Error;
 
-use super::job::{Charge, ChargeKind, Job};
+use super::job::Job;
 use crate::mm::heap;
 
-/// What a quota takes on the heap: the [`Quota`] in its `Arc`.
-pub const QUOTA_BYTES: u64 = heap::arc_bytes::<Quota>();
+/// The headroom of a quota: the [`Quota`] in its `Arc` (`mm::heap::charging`).
+pub const QUOTA_HEADROOM: u64 = heap::arc_headroom::<Quota>();
 
 /// The right to charge up to `max_pages` pages of memory objects to `job`.
 pub struct Quota {
@@ -31,8 +31,6 @@ pub struct Quota {
     max_pages: u64,
     /// The pages live objects made from it hold; never above `max_pages`.
     used: AtomicU64,
-    /// [`QUOTA_BYTES`], to `job`.
-    _charge: Charge,
 }
 
 impl core::fmt::Debug for Quota {
@@ -45,16 +43,16 @@ impl core::fmt::Debug for Quota {
 }
 
 impl Quota {
-    /// A quota of `max_pages` pages (any number, 0 included) for `job`, its record charged to
-    /// `job`: `NoMemory` if that does not fit.
+    /// A quota of `max_pages` pages (any number, 0 included) for `job`, its record allocated
+    /// for `job` ([`QUOTA_HEADROOM`]): `NoMemory` if that does not fit.
     pub fn new(job: &Arc<Job>, max_pages: u64) -> Result<Arc<Quota>, Error> {
-        let charge = Job::charge(job, ChargeKind::KernelBytes, QUOTA_BYTES)?;
-        Ok(Arc::new(Quota {
-            job: job.clone(),
-            max_pages,
-            used: AtomicU64::new(0),
-            _charge: charge,
-        }))
+        heap::charging(job, QUOTA_HEADROOM, || {
+            Arc::new(Quota {
+                job: job.clone(),
+                max_pages,
+                used: AtomicU64::new(0),
+            })
+        })
     }
 
     /// The job it charges.

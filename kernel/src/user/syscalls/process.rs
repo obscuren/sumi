@@ -18,7 +18,7 @@ use super::{handle_arg, job, lookup};
 use crate::mm::heap;
 use crate::object::Object;
 use crate::object::handle::HandleTable;
-use crate::object::job::{Charge, ChargeKind, Job};
+use crate::object::job::Job;
 use crate::object::memory::MemoryObject;
 use crate::object::wait;
 use crate::sched::{self, ExitStatus};
@@ -122,11 +122,10 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     }
     check_listed(&caller.handles.lock(), list)?;
 
-    let (elf_charge, elf) = copy_image(&caller.job, &elf_vmo)?;
+    let elf = copy_image(&caller.job, &elf_vmo)?;
     drop(elf_vmo);
     let prepared = process::prepare(&job, &elf, name, identity, nhandles, names)?;
     drop(elf);
-    drop(elf_charge);
 
     let child = Object::Process(prepared.process().clone());
     let mut table = caller.handles.lock();
@@ -205,16 +204,18 @@ fn spawn_identity(caller: &Process, at: u64) -> Result<Identity, Error> {
     authority.identity(asked.uid, asked.gid, groups)
 }
 
-/// The image in `vmo` (all of it), copied into a buffer charged to `job` (the caller's) as
-/// kernel bytes, with the charge. `NoMemory` if the job or the heap has no room.
-fn copy_image(job: &Arc<Job>, vmo: &MemoryObject) -> Result<(Charge, Vec<u8>), Error> {
+/// The image in `vmo` (all of it), copied into a buffer allocated for `job` (the caller's) in
+/// a charging scope of its size. `NoMemory` if the job or the heap has no room.
+fn copy_image(job: &Arc<Job>, vmo: &MemoryObject) -> Result<Vec<u8>, Error> {
     let size = usize::try_from(vmo.size()).map_err(|_| Error::NoMemory)?;
-    let charge = Job::charge(job, ChargeKind::KernelBytes, heap::array_bytes::<u8>(size))?;
-    let mut elf = Vec::new();
-    elf.try_reserve_exact(size).map_err(|_| Error::NoMemory)?;
+    let mut elf = heap::charging(job, heap::array_headroom::<u8>(size), || {
+        let mut elf = Vec::new();
+        elf.try_reserve_exact(size).map(|()| elf)
+    })?
+    .map_err(|_| Error::NoMemory)?;
     elf.resize(size, 0);
     vmo.read(0, &mut elf)?;
-    Ok((charge, elf))
+    Ok(elf)
 }
 
 /// `process_status(h, out)`: writes a zero-padded image of how the process `h` (with `WAIT`)
