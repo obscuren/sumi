@@ -1,5 +1,6 @@
-//! The rules `std` keeps on Sumi (plan 7b Task 5): threads, thread-locals, locks and time. The
-//! services boot runs it as `stdrules`. It runs each case in order and prints `<case> passed`
+//! The rules `std` keeps on Sumi (plan 7b Tasks 5 and 6): threads, thread-locals, locks and
+//! time; files, processes, stdio streams and `std::os::sumi`. The services boot runs it as
+//! `stdrules`, with `/boot` in its view and a `job` to start programs in. It runs each case in order and prints `<case> passed`
 //! (the log shows `stdrules  <case> passed`), then `all passed`; at the first case that does
 //! not hold it prints `<case> FAILED: <reason>` and exits 1, which `supervisor` logs as
 //! `stdrules crashed (exited with 1)` and xtask fails the boot on.
@@ -18,13 +19,48 @@
 //!   earlier than the latest one any thread had published before it read the clock. A round is
 //!   repeated (at most [`MONOTONIC_ROUNDS`] times) until the readings were taken on at least two
 //!   cores, so the check crosses cores.
+//! - `fs_reads_boot`: `std::fs::read` of `/boot/etc/services.conf` is the bytes `sumi_rt::file`
+//!   reads; `read_dir("/boot")` holds `bin` and `etc`; `/boot/bin` is a directory.
+//! - `fs_errors`: opening `/boot/nope` is `NotFound`; `File::create("/boot/x")` is
+//!   `Unsupported` (files are read-only until plan 7d).
+//! - `cwd_relative`: after `set_current_dir("/boot/etc")`, `read("services.conf")` and
+//!   `read("../etc/./services.conf")` read the file (`..` is resolved here, never sent) and
+//!   `current_dir()` is `/boot/etc`; `set_current_dir` to a file is `NotADirectory`.
+//! - `command_runs_child` (invariant P2): `std-child 7`, found through `PATH=/boot/bin`, with
+//!   `Y=2` and piped stdin and stdout: it reads the 1000 bytes written to it and writes its
+//!   arguments, its handles' names (`ctl`, `debug_log`, `fd:0`, `fd:1`, `ns`: by name, from
+//!   its start-up message), that its own `ns` opens a file, its environment and that count; it
+//!   exits with 7.
+//! - `command_kill`: `std-child sleep`, killed: no exit code.
+//! - `parallel_opens` (Review Focus 5): 8 threads each make 50 `metadata` calls on their own
+//!   file of `/boot/bin`, all at once: each gets its own file's size every time.
+//! - `stdout_reader_gone` (Review Focus 3): `std-child 0` with its stdout's reader dropped
+//!   reads 100 KB from its stdin, then writes: it ends at once with 141, and logs nothing
+//!   (xtask fails the boot on a `std-child` panic line).
+//! - `interrupt_opt_in`: `std-child interrupt` sends `HandlesInterrupts` on its `ctl`; on the
+//!   `Interrupt` sent back it logs `interrupted` (xtask waits for that line) and exits 0.
+//! - `one_heap`: this program links `sumi-rt` (feature `std`), which then has no heap of its
+//!   own: a large block straight from `std`'s heap (`System`) is still given, apart from a
+//!   global allocation and from what `sumi-rt` allocated. With two heaps, both growing from
+//!   `HEAP_BASE`, the second to map there would fail.
 
+#![feature(sumi_ext)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::process::ExitCode;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
+use std::os::sumi::process::{ChildExt, CommandExt};
+use std::path::Path;
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use sumi_proto::ctl::Message;
+use sumi_proto::header::HEADER_LEN;
+use sumi_sys::{Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE};
 
 /// The longest any one wait of a case may take before the case fails (no case hangs).
 const WAIT: Duration = Duration::from_secs(20);
@@ -40,9 +76,25 @@ const CASES: &[(&str, Case)] = &[
     ("sleep_at_least", sleep_at_least),
     ("once_runs_once", once_runs_once),
     ("instant_monotonic", instant_monotonic),
+    ("fs_reads_boot", fs_reads_boot),
+    ("fs_errors", fs_errors),
+    ("cwd_relative", cwd_relative),
+    ("command_runs_child", command_runs_child),
+    ("command_kill", command_kill),
+    ("parallel_opens", parallel_opens),
+    ("stdout_reader_gone", stdout_reader_gone),
+    ("interrupt_opt_in", interrupt_opt_in),
+    ("one_heap", one_heap),
 ];
 
+/// Where `std-child` is.
+const PATH: &str = "/boot/bin";
+/// The file `fs_reads_boot` and `cwd_relative` read.
+const SERVICES_CONF: &str = "/boot/etc/services.conf";
+
 fn main() -> ExitCode {
+    // SAFETY: no other thread runs yet, so nothing reads the environment meanwhile.
+    unsafe { std::env::set_var("PATH", PATH) };
     for (name, case) in CASES {
         match case() {
             Ok(()) => println!("{name} passed"),
@@ -297,4 +349,326 @@ fn instant_monotonic() -> Result<(), String> {
     Err(format!(
         "{MONOTONIC_ROUNDS} rounds of readings all ran on one core"
     ))
+}
+
+/// `Ok(v)`, or the error said with `what`.
+fn ok<T, E: std::fmt::Display>(r: Result<T, E>, what: &str) -> Result<T, String> {
+    r.map_err(|e| format!("{what}: {e}"))
+}
+
+/// `r` must fail with `kind`.
+fn fails_with<T>(r: std::io::Result<T>, kind: ErrorKind, what: &str) -> Result<(), String> {
+    match r {
+        Ok(_) => Err(format!("{what} succeeded")),
+        Err(e) if e.kind() == kind => Ok(()),
+        Err(e) => Err(format!("{what}: {e} ({:?}), not {kind:?}", e.kind())),
+    }
+}
+
+/// The file at `path` (absolute, in this process's view) as `sumi-rt`'s client reads it.
+fn rt_read(path: &str) -> Result<Vec<u8>, String> {
+    let root = sumi_rt::ns::root().ok_or("sumi_rt::ns::root: none")?;
+    let opened = sumi_rt::ns::open(root, path, 0, sumi_sys::WAIT_FOREVER);
+    let _ = sumi_sys::handle_close(root);
+    let (conn, _) = opened.map_err(|s| format!("sumi_rt::ns::open({path}): status {s}"))?;
+    let bytes = sumi_rt::file::read_all(conn, 1 << 20, sumi_sys::WAIT_FOREVER);
+    let _ = sumi_sys::handle_close(conn);
+    bytes.map_err(|s| format!("sumi_rt::file::read_all({path}): status {s}"))
+}
+
+fn fs_reads_boot() -> Result<(), String> {
+    let by_std = ok(fs::read(SERVICES_CONF), "std::fs::read")?;
+    let by_rt = rt_read(SERVICES_CONF)?;
+    if by_std != by_rt || by_std.is_empty() {
+        return Err(format!(
+            "std read {} bytes, sumi-rt {} bytes, not the same",
+            by_std.len(),
+            by_rt.len()
+        ));
+    }
+    let mut names = Vec::new();
+    for entry in ok(fs::read_dir("/boot"), "read_dir(/boot)")? {
+        let entry = ok(entry, "an entry of /boot")?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    for want in ["bin", "etc"] {
+        if !names.iter().any(|n| n == want) {
+            return Err(format!("/boot holds {names:?}, without {want}"));
+        }
+    }
+    if !ok(fs::metadata("/boot/bin"), "metadata(/boot/bin)")?.is_dir() {
+        return Err("/boot/bin is not a directory".to_string());
+    }
+    let meta = ok(fs::metadata(SERVICES_CONF), "metadata(services.conf)")?;
+    if !meta.is_file() || meta.len() != by_std.len() as u64 {
+        return Err(format!("services.conf's metadata says {meta:?}"));
+    }
+    Ok(())
+}
+
+fn fs_errors() -> Result<(), String> {
+    fails_with(
+        File::open("/boot/nope"),
+        ErrorKind::NotFound,
+        "open(/boot/nope)",
+    )?;
+    fails_with(
+        File::create("/boot/x"),
+        ErrorKind::Unsupported,
+        "File::create(/boot/x)",
+    )?;
+    fails_with(
+        fs::read("/boot/bin"),
+        ErrorKind::IsADirectory,
+        "read(/boot/bin)",
+    )
+}
+
+fn cwd_relative() -> Result<(), String> {
+    let result = cwd_relative_in_etc();
+    // Back to `/` whatever happened, for the cases after this one.
+    ok(std::env::set_current_dir("/"), "set_current_dir(/)")?;
+    result
+}
+
+fn cwd_relative_in_etc() -> Result<(), String> {
+    let whole = ok(fs::read(SERVICES_CONF), "read(services.conf)")?;
+    ok(
+        std::env::set_current_dir("/boot/etc"),
+        "set_current_dir(/boot/etc)",
+    )?;
+    for relative in [
+        "services.conf",
+        "../etc/./services.conf",
+        "../../boot/etc/services.conf",
+    ] {
+        if ok(fs::read(relative), relative)? != whole {
+            return Err(format!("{relative} read other bytes"));
+        }
+    }
+    let cwd = ok(std::env::current_dir(), "current_dir")?;
+    if cwd != Path::new("/boot/etc") {
+        return Err(format!("current_dir() is {cwd:?}"));
+    }
+    fails_with(
+        std::env::set_current_dir("/boot/etc/services.conf"),
+        ErrorKind::NotADirectory,
+        "set_current_dir(services.conf)",
+    )?;
+    let cwd = ok(std::env::current_dir(), "current_dir")?;
+    if cwd != Path::new("/boot/etc") {
+        return Err(format!("a refused set_current_dir moved to {cwd:?}"));
+    }
+    Ok(())
+}
+
+/// Waits (at most [`WAIT`]) for `child` to end; one still running is killed and the case fails.
+fn wait_child(child: &mut Child) -> Result<ExitStatus, String> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = ok(child.try_wait(), "try_wait")? {
+            return Ok(status);
+        }
+        if start.elapsed() > WAIT {
+            let _ = child.kill();
+            return Err(format!("the child had not ended after {WAIT:?}"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// `std-child` with `arg`, its log through a duplicate of this process's `debug_log` (so that
+/// a panic of it would show).
+fn std_child(arg: &str) -> Command {
+    let mut cmd = Command::new("std-child");
+    cmd.arg(arg);
+    if let Some(log) = std::os::sumi::startup::take("debug_log") {
+        cmd.handle("debug_log", log);
+    }
+    cmd
+}
+
+fn command_runs_child() -> Result<(), String> {
+    let mut child = ok(
+        std_child("7")
+            .env("Y", "2")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn(),
+        "spawn std-child 7",
+    )?;
+    let mut stdin = child.stdin.take().ok_or("no stdin pipe")?;
+    ok(stdin.write_all(&[b'x'; 1000]), "writing to the child")?;
+    drop(stdin);
+    let mut out = String::new();
+    let mut stdout = child.stdout.take().ok_or("no stdout pipe")?;
+    ok(stdout.read_to_string(&mut out), "reading the child")?;
+    let status = wait_child(&mut child)?;
+    let lines: Vec<&str> = out.lines().collect();
+    for want in [
+        r#"args ["std-child", "7"]"#,
+        r#"handles ["ctl", "debug_log", "fd:0", "fd:1", "ns"]"#,
+        "ns works",
+        "Y=2",
+        "PATH=/boot/bin",
+        "stdin 1000",
+    ] {
+        if !lines.contains(&want) {
+            return Err(format!("the child wrote {out:?}, without {want:?}"));
+        }
+    }
+    if status.code() != Some(7) {
+        return Err(format!("the child ended with {status}"));
+    }
+    Ok(())
+}
+
+fn command_kill() -> Result<(), String> {
+    let mut child = ok(
+        std_child("sleep").stdin(Stdio::null()).spawn(),
+        "spawn std-child sleep",
+    )?;
+    if ok(child.try_wait(), "try_wait")?.is_some() {
+        return Err("the sleeping child had already ended".to_string());
+    }
+    ok(child.kill(), "kill")?;
+    let status = wait_child(&mut child)?;
+    if status.code().is_some() || status.success() {
+        return Err(format!("the killed child ended with {status}"));
+    }
+    Ok(())
+}
+
+fn parallel_opens() -> Result<(), String> {
+    let mut files = Vec::new();
+    for entry in ok(fs::read_dir("/boot/bin"), "read_dir(/boot/bin)")? {
+        let path = ok(entry, "an entry of /boot/bin")?.path();
+        let size = ok(fs::metadata(&path), "metadata")?.len();
+        files.push((path, size));
+    }
+    // Different sizes make a reply given to the wrong thread show.
+    files.sort_by_key(|&(_, size)| size);
+    files.dedup_by_key(|&mut (_, size)| size);
+    if files.len() < 8 {
+        return Err(format!(
+            "/boot/bin has {} sizes of file, not 8",
+            files.len()
+        ));
+    }
+    let start = Arc::new(Barrier::new(8));
+    let mut threads = Vec::new();
+    for (path, size) in files.into_iter().take(8) {
+        let start = Arc::clone(&start);
+        threads.push(spawn(move || -> Result<(), String> {
+            start.wait();
+            for i in 0..50 {
+                let got = ok(fs::metadata(&path), "metadata")?.len();
+                if got != size {
+                    return Err(format!("{path:?}: call {i} said {got} bytes, not {size}"));
+                }
+            }
+            Ok(())
+        })?);
+    }
+    for t in threads {
+        join(t)??;
+    }
+    Ok(())
+}
+
+fn stdout_reader_gone() -> Result<(), String> {
+    let mut child = ok(
+        std_child("0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn(),
+        "spawn std-child 0",
+    )?;
+    drop(child.stdout.take());
+    let mut stdin = child.stdin.take().ok_or("no stdin pipe")?;
+    // The child reads all of it before it writes; if it ended early anyway, the write here
+    // is `BrokenPipe`, which is not this case's to judge: its status says what happened.
+    match stdin.write_all(&vec![b'x'; 100_000]) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
+        Err(e) => return Err(format!("writing to the child: {e}")),
+    }
+    drop(stdin);
+    let status = wait_child(&mut child)?;
+    if status.code() != Some(141) {
+        return Err(format!("the child ended with {status}, not 141"));
+    }
+    Ok(())
+}
+
+fn interrupt_opt_in() -> Result<(), String> {
+    let mut child = ok(
+        std_child("interrupt").stdin(Stdio::null()).spawn(),
+        "spawn std-child interrupt",
+    )?;
+    let result = interrupt(&child);
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    result?;
+    let status = wait_child(&mut child)?;
+    if status.code() != Some(0) {
+        return Err(format!("the interrupted child ended with {status}"));
+    }
+    Ok(())
+}
+
+/// Waits for `child`'s `HandlesInterrupts` on its `ctl`, then sends it `Interrupt`.
+fn interrupt(child: &Child) -> Result<(), String> {
+    let ctl = Handle(child.ctl());
+    let deadline = sumi_sys::clock_get() + WAIT.as_nanos() as u64;
+    let mut buf = [0u8; HEADER_LEN];
+    let mut handles = [Handle(0); 1];
+    let mut info = MsgInfo::default();
+    loop {
+        match sumi_sys::channel_read(ctl, &mut buf, &mut handles, &mut info) {
+            Ok(()) => break,
+            Err(sumi_sys::Error::ShouldWait) => {
+                sumi_sys::wait_one(ctl, SIG_READABLE | SIG_PEER_CLOSED, deadline)
+                    .map_err(|e| format!("waiting for HandlesInterrupts: {e:?}"))?;
+            }
+            Err(e) => return Err(format!("reading ctl: {e:?}")),
+        }
+    }
+    if info.handles != 0 {
+        return Err("HandlesInterrupts came with handles".to_string());
+    }
+    let got = Message::decode(&buf[..(info.bytes as usize).min(HEADER_LEN)]);
+    if got != Ok(Message::HandlesInterrupts) {
+        return Err(format!("ctl said {got:?}, not HandlesInterrupts"));
+    }
+    let n = ok(Message::Interrupt.encode(&mut buf), "encoding Interrupt")?;
+    sumi_sys::channel_write(ctl, &buf[..n], &[]).map_err(|e| format!("sending Interrupt: {e:?}"))
+}
+
+fn one_heap() -> Result<(), String> {
+    // `sumi-rt` allocates through the global allocator: `std`'s.
+    let by_rt = rt_read(SERVICES_CONF)?;
+    let boxed = Box::new([7u8; 4096]);
+    let layout = Layout::from_size_align(256 * 1024, 4096).map_err(|e| e.to_string())?;
+    // SAFETY: `layout` has a non-zero size.
+    let block = unsafe { System.alloc(layout) };
+    if block.is_null() {
+        return Err("std's heap could not grow: something else maps its addresses".to_string());
+    }
+    let start = block as usize;
+    let end = start + layout.size();
+    let apart = |p: usize, len: usize| p + len <= start || p >= end;
+    let result = if !apart(boxed.as_ptr() as usize, boxed.len())
+        || !apart(by_rt.as_ptr() as usize, by_rt.len())
+    {
+        Err("std's heap gave memory already in use".to_string())
+    } else {
+        // SAFETY: `block` is `layout.size()` bytes, just allocated and not shared.
+        unsafe { block.write_bytes(1, layout.size()) };
+        Ok(())
+    };
+    // SAFETY: `block` came from `System.alloc` with `layout`, and is freed once.
+    unsafe { System.dealloc(block, layout) };
+    result
 }

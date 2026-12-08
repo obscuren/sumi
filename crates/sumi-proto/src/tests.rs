@@ -9,6 +9,7 @@ use std::vec::Vec;
 use sumi_abi::{Error, MAX_GROUPS, MSG_MAX_BYTES, MsiInfo, Stamp};
 
 use crate::block::{self, AttachVmo, Attached, DetachVmo, Flush, GetInfo, Info, Io};
+use crate::ctl::{self, HandlesInterrupts, Interrupt};
 use crate::device::{Bar, BarKind, Bus, DEVICE_INFO, DeviceInfo, IsaName, Msix};
 use crate::devices::{self, DriverEntry, Grant, List, ListReply, Restart};
 use crate::dir::{
@@ -268,6 +269,7 @@ fn ordinals() {
         [crate::keeper::KEEP, crate::keeper::HOW_MUCH],
         [0x700, 0x701]
     );
+    assert_eq!([ctl::HANDLES_INTERRUPTS, ctl::INTERRUPT], [0xA00, 0xA01]);
     assert_eq!(input::MAX_EVENTS, 64);
     assert_eq!([input::KEY, input::REL, input::BUTTON], [1, 2, 3]);
     assert_eq!(block::MAX_SECTORS_PER_IO, 128);
@@ -1490,4 +1492,157 @@ fn startup_limits_refused() {
     };
     let mut buf = vec![0u8; 2 * MSG_MAX_BYTES];
     assert_eq!(s.encode(&mut buf), Err(BAD_MESSAGE));
+}
+
+/// The `ctl` protocol (plan 7b Task 6, spec §12.4): both messages are bare headers with
+/// `txid` 0, round-trip, and get [`check`]'s truncations and seeded inputs; [`ctl::Message`]
+/// reads either and nothing else.
+#[test]
+fn ctl_round_trips() {
+    check_message!(80, HandlesInterrupts, HandlesInterrupts);
+    check_message!(81, Interrupt, Interrupt);
+    for (msg, ordinal) in [
+        (ctl::Message::HandlesInterrupts, ctl::HANDLES_INTERRUPTS),
+        (ctl::Message::Interrupt, ctl::INTERRUPT),
+    ] {
+        let mut buf = [0u8; HEADER_LEN];
+        assert_eq!(msg.encode(&mut buf), Ok(HEADER_LEN));
+        assert_eq!(Header::decode(&buf), Ok(Header::new(ordinal)));
+        assert_eq!(ctl::Message::decode(&buf), Ok(msg));
+        assert!(msg.encode(&mut buf[..HEADER_LEN - 1]).is_err());
+    }
+    // Another ordinal, flags, a status, a body, a nonzero txid: not a `ctl` message.
+    let mut buf = [0u8; HEADER_LEN + 1];
+    ctl::Message::Interrupt.encode(&mut buf).unwrap();
+    assert_eq!(ctl::Message::decode(&buf), Err(BAD_MESSAGE), "a body");
+    for bad in [
+        Header::new(crate::echo::ECHO),
+        Header {
+            flags: 1,
+            ..Header::new(ctl::INTERRUPT)
+        },
+        Header {
+            status: crate::NOT_FOUND,
+            ..Header::new(ctl::INTERRUPT)
+        },
+        Header {
+            txid: 5,
+            ..Header::new(ctl::HANDLES_INTERRUPTS)
+        },
+    ] {
+        let mut b = [0u8; HEADER_LEN];
+        bad.encode(&mut b).unwrap();
+        assert_eq!(ctl::Message::decode(&b), Err(BAD_MESSAGE), "{bad:?}");
+    }
+}
+
+/// Invariant P1 for `ctl` (ruling G15): a starter's `ctl` messages are untrusted for the
+/// child, and the child's for its starter. 10 000 seeded inputs (random bytes, a `ctl` header
+/// with random bytes after it, and a valid message with bytes changed, cut or extended) never
+/// panic in [`ctl::Message::decode`], and whatever decodes is exactly a valid encoding.
+#[test]
+fn ctl_random_bytes_never_panic() {
+    let mut rng = Rng(0x5EED_0C71);
+    let mut decoded = 0;
+    for i in 0..FUZZ_INPUTS {
+        let valid = if rng.below(2) == 0 {
+            ctl::Message::HandlesInterrupts
+        } else {
+            ctl::Message::Interrupt
+        };
+        let mut encoding = vec![0u8; HEADER_LEN];
+        valid.encode(&mut encoding).unwrap();
+        let input = match i % 3 {
+            0 => {
+                let len = rng.below(40);
+                rng.bytes(len)
+            }
+            1 => {
+                let len = rng.below(40);
+                encoding.extend(rng.bytes(len));
+                encoding
+            }
+            _ => {
+                for _ in 0..1 + rng.below(3) {
+                    let at = rng.below(encoding.len());
+                    encoding[at] = match rng.below(3) {
+                        0 => 0,
+                        1 => 0xFF,
+                        _ => rng.next() as u8,
+                    };
+                }
+                if rng.below(4) == 0 {
+                    encoding.truncate(rng.below(HEADER_LEN + 1));
+                }
+                encoding
+            }
+        };
+        if let Ok(msg) = ctl::Message::decode(&input) {
+            decoded += 1;
+            let mut back = [0u8; HEADER_LEN];
+            assert_eq!(msg.encode(&mut back), Ok(HEADER_LEN));
+            assert_eq!(input.as_slice(), &back[..]);
+        }
+    }
+    // Some inputs (a changed byte that changed nothing, or an empty extension) decode.
+    assert!(decoded > 0);
+}
+
+/// Review Focus 4: a relative path resolves lexically against the working directory, `.` is
+/// dropped and `..` removes a component but never climbs above the root, so what goes on the
+/// wire never holds `.` or `..`; absolute paths are taken as given (normalised the same way);
+/// a component over [`NAME_MAX`] is `BAD_PATH`, and every result passes [`path::check`].
+#[test]
+fn join_normalises_against_cwd() {
+    let join = |cwd: &str, p: &str| path::join_normalised(cwd, p);
+    assert_eq!(join("/home/jeff", "../../../x").as_deref(), Ok("/x"));
+    assert_eq!(join("/a", "./b/../c").as_deref(), Ok("/a/c"));
+    assert_eq!(join("/a", "/b").as_deref(), Ok("/b"));
+    assert_eq!(
+        join("/home/jeff", "notes.txt").as_deref(),
+        Ok("/home/jeff/notes.txt")
+    );
+    assert_eq!(join("/", "..").as_deref(), Ok("/"));
+    assert_eq!(join("/a/b", ".").as_deref(), Ok("/a/b"));
+    assert_eq!(join("/a/b", "..").as_deref(), Ok("/a"));
+    assert_eq!(join("/a", "b//c/").as_deref(), Ok("/a/b/c"));
+    assert_eq!(join("/a", "/../../b/./c/..").as_deref(), Ok("/b"));
+    assert_eq!(join("/", "/").as_deref(), Ok("/"));
+    let long = "n".repeat(NAME_MAX + 1);
+    assert_eq!(join("/a", &long), Err(BAD_PATH));
+    assert_eq!(join("/a", &std::format!("/x/{long}/..")), Err(BAD_PATH));
+    assert_eq!(join("/a", "b\0c"), Err(BAD_PATH));
+    assert_eq!(
+        join("/a", ""),
+        Err(BAD_PATH),
+        "the empty path names nothing"
+    );
+    // A working directory that is not absolute is refused, not guessed at.
+    assert_eq!(join("a", "b"), Err(BAD_PATH));
+    // The result is a path `check` accepts, so its length too: one past `PATH_MAX` is refused.
+    let at_max = std::format!("/{}", long_path(PATH_MAX - 1));
+    assert_eq!(join("/", &at_max).map(|p| p.len()), Ok(PATH_MAX));
+    let over = std::format!("/{}", long_path(PATH_MAX));
+    assert_eq!(join("/", &over), Err(BAD_PATH));
+    // Seeded inputs over a small alphabet: never a panic, and every result is absolute,
+    // passes `check` and holds no `.` or `..` component.
+    let mut rng = Rng(0x5EED_10E5);
+    let alphabet = b"ab./";
+    for _ in 0..FUZZ_INPUTS {
+        let make = |rng: &mut Rng| -> String {
+            let len = rng.below(24);
+            (0..len)
+                .map(|_| char::from(alphabet[rng.below(alphabet.len())]))
+                .collect()
+        };
+        let cwd = std::format!("/{}", make(&mut rng));
+        let p = make(&mut rng);
+        if let Ok(out) = path::join_normalised(&cwd, &p) {
+            assert!(out.starts_with('/'), "{cwd:?} + {p:?} = {out:?}");
+            let parts = path::check(&out, true).unwrap_or_else(|e| panic!("{out:?}: {e}"));
+            for part in parts {
+                assert!(part != "." && part != "..", "{out:?}");
+            }
+        }
+    }
 }

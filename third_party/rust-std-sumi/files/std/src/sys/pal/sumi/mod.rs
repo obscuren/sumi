@@ -1,7 +1,8 @@
 //! Sumi's platform layer (`third_party/rust-std-sumi`, consoles spec §15): the items every
 //! part of `std` shares (`init`, `cleanup`, `abort_internal`, `unsupported`), the process
 //! entry ([`start`]), the start-up message ([`startup`]), owned handles ([`handle`]), futexes
-//! ([`futex`]) and static thread-local storage ([`tls`]).
+//! ([`futex`]), static thread-local storage ([`tls`]), the namespace and file protocol client
+//! ([`ns`]) and reading and writing streams ([`stream`]).
 //!
 //! The per-feature files beside this one (`alloc.rs`, `args.rs`, `env.rs`, `error.rs`,
 //! `fs.rs`, `paths.rs`, `pipe.rs`, `process.rs`, `random.rs`, `stdio.rs`, `thread.rs`,
@@ -19,14 +20,21 @@ use crate::io;
 
 pub mod futex;
 pub mod handle;
+pub mod ns;
 mod start;
 pub mod startup;
+pub mod stream;
 pub mod tls;
 
 /// The exit code of a process whose `std` ran out of memory before `main`: its thread-local
 /// block, or the bootstrap message it was started with (which then cannot be read, so it has
 /// none of its handles, not even `debug_log`, to say so; whoever started it sees the code).
 pub const EXIT_NO_MEMORY_AT_START: i64 = 102;
+
+/// The exit code of a process whose write to its `fd:1` stream found the reader gone (plan 7b
+/// Review Focus 3): it ends at once and logs nothing, as a Unix program ends on `SIGPIPE`
+/// (128 + 13), so `yes | head -1` ends quietly.
+pub const EXIT_PIPE_CLOSED: i64 = 141;
 
 /// The exit code of an abort (`abort_internal`): a panic, an allocation failure, `rtabort!`.
 /// The same as a `no_std` program's panic (`sumi-rt`).
@@ -42,7 +50,7 @@ pub fn unsupported_err() -> io::Error {
 
 /// The `io::Error` of a kernel error: its raw OS error is the error's code (−1 to −12;
 /// `sys::io::decode_error_kind` gives its kind).
-pub fn error(e: sumi_sys::Error) -> io::Error {
+pub(crate) fn error(e: sumi_sys::Error) -> io::Error {
     io::Error::from_raw_os_error(e as i32)
 }
 

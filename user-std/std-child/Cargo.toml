@@ -1,0 +1,16 @@
+[package]
+name = "std-child"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "std-child"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+# Only for the log level `LOG_INFO`.
+sumi-sys = { path = "../../user/sumi-sys" }

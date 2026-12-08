@@ -587,7 +587,13 @@ const SERVICES_BOOT: &[qemu::Step] = &[
         tag: "hellostd0",
         text: "hello from std: args [], cwd /",
     },
-    // Plan 7b Task 5: `std`'s threads, thread-locals, locks and time (`user-std/std-rules`).
+    // Plan 7b Tasks 5 and 6: `std`'s threads, thread-locals, locks and time, files, processes
+    // and stdio streams (`user-std/std-rules`). Its `interrupt_opt_in` child logs the line
+    // below on the `Interrupt` it asked for.
+    qemu::Step::Seen {
+        tag: "std-child",
+        text: "interrupted",
+    },
     qemu::Step::Seen {
         tag: "stdrules",
         text: "all passed",
@@ -638,6 +644,9 @@ const SERVICES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("tests", "hellostd crashed"),
     ("tests", "hellostd2 crashed"),
     ("tests", "stdrules crashed"),
+    // A `std-child` of `stdrules` that panicked (`stdout_reader_gone`: a write to a stdout
+    // whose reader is gone must end it quietly with 141, not panic).
+    ("std-child", "panicked"),
     // The steps of a start that `supervisor` pays for itself (its handle table, its quotas): with
     // `hog` filling `hogs`, only its leaf's reserve lets them succeed, so a start may fail only
     // where `hogs`' job or the child's pays (`job`, `leaf`, `spawn`).

@@ -1,5 +1,673 @@
-//! `std::process::Command`: not yet (plan 7b Task 6 spawns with the start-up message), so
-//! `std`'s unsupported implementation, so that the dispatch arm is already in place (included,
-//! as in `fs.rs`: it names `super::env`, the shared `sys::process::env`).
+//! `std::process` (consoles spec §11.2, §15.3; plan 7b Task 6): starting a program with
+//! `spawn` and its start-up message, waiting for it with `SIG_EXITED` and `process_status`.
+//!
+//! `Command::spawn`:
+//! 1. **The program.** A name with a `/` is a path, resolved against the working directory;
+//!    any other name is looked for in each entry of `PATH` (the command's environment's, as
+//!    the child will see it), in order. Its ELF is fetched with `GetVmo` (paid for from a
+//!    quota of its size).
+//! 2. **The job.** The child starts in the job `CommandExt::job` gave, else in the process's
+//!    own `job` (the start-up handle of a program that may start programs, spec §11.2); without
+//!    either it is `Unsupported`.
+//! 3. **Its handles**, by name: `ns`, a **fresh** connection to the root of this process's view
+//!    (`Open("", 0)`, never a duplicate of its own: invariant P2), if this process has a
+//!    namespace; `fd:0`–`fd:2` as each `Stdio` says (below); `ctl`, a new channel whose other
+//!    end the `Child` keeps (`std::os::sumi::process::ChildExt::ctl`, spec §12.4); and the
+//!    extra handles `CommandExt::handle` gave (they leave with the first spawn).
+//! 4. **Its start-up message**: the arguments (the program as given first), the environment
+//!    (the command's changes over this process's), and the working directory (the command's,
+//!    resolved, else this process's).
+//!
+//! `Stdio` for `fd:N`: inherit gives a duplicate of this process's own `fd:N` stream (none if
+//! it has none; a file connection is not shared, since two holders would read each other's
+//! replies, so the child gets none); null gives none; piped makes a stream and keeps one end
+//! (`ChildStdin`, `ChildStdout`, `ChildStderr`); a pipe or `ChildStd*` passed in gives a
+//! duplicate of that stream end; a `File` passed in gives its connection as `fd:N:file` (it
+//! leaves with the first spawn). The name says which protocol the child speaks on it (spec
+//! §11.4: `fd:N` a stream, `fd:N:file` a file connection).
+//!
+//! `ExitStatus::code()` is the exit code, `None` for a killed process. `Child::kill` is
+//! `process_kill`.
 
-include!("../../process/unsupported.rs");
+use sumi_abi::{KILL_BY_MANAGE, SPAWN_NAME_MAX, process_name_ok};
+use sumi_proto::kind;
+use sumi_proto::startup::Startup;
+use sumi_sys::{Error, Handle, SIG_EXITED, STATUS_EXITED, STATUS_KILLED, WAIT_FOREVER};
+
+use super::env::{CommandEnv, CommandEnvs, CommandResolvedEnvs};
+pub use crate::ffi::OsString as EnvKey;
+use crate::ffi::{OsStr, OsString};
+use crate::num::NonZero;
+use crate::os::sumi::ffi::OsStrExt;
+use crate::path::Path;
+use crate::process::StdioPipes;
+use crate::sys::fs::File;
+use crate::sys::pal::handle::{self, OwnedHandle};
+use crate::sys::pal::{error, ns, startup};
+use crate::sys::pipe::{Pipe, pipe};
+use crate::{fmt, io, mem};
+
+////////////////////////////////////////////////////////////////////////////////
+// Command
+////////////////////////////////////////////////////////////////////////////////
+
+pub struct Command {
+    program: OsString,
+    args: Vec<OsString>,
+    env: CommandEnv,
+
+    cwd: Option<OsString>,
+    stdin: Option<Stdio>,
+    stdout: Option<Stdio>,
+    stderr: Option<Stdio>,
+    /// Extra handles for the child, by name (`CommandExt::handle`): given at the next spawn.
+    handles: Vec<(Vec<u8>, OwnedHandle)>,
+    /// The job to start the child in (`CommandExt::job`), else the process's own `job`.
+    job: Option<OwnedHandle>,
+}
+
+#[derive(Debug)]
+pub enum Stdio {
+    Inherit,
+    Null,
+    MakePipe,
+    ParentStdout,
+    ParentStderr,
+    /// A stream end: the child gets a duplicate.
+    Pipe(Pipe),
+    /// A file connection: the child gets it (`fd:N:file`), once.
+    File(File),
+}
+
+impl Command {
+    pub fn new(program: &OsStr) -> Command {
+        Command {
+            program: program.to_owned(),
+            args: vec![program.to_owned()],
+            env: Default::default(),
+            cwd: None,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            handles: Vec::new(),
+            job: None,
+        }
+    }
+
+    pub fn arg(&mut self, arg: &OsStr) {
+        self.args.push(arg.to_owned());
+    }
+
+    pub fn env_mut(&mut self) -> &mut CommandEnv {
+        &mut self.env
+    }
+
+    pub fn cwd(&mut self, dir: &OsStr) {
+        self.cwd = Some(dir.to_owned());
+    }
+
+    pub fn stdin(&mut self, stdin: Stdio) {
+        self.stdin = Some(stdin);
+    }
+
+    pub fn stdout(&mut self, stdout: Stdio) {
+        self.stdout = Some(stdout);
+    }
+
+    pub fn stderr(&mut self, stderr: Stdio) {
+        self.stderr = Some(stderr);
+    }
+
+    /// Gives the child `handle` under `name` (`std::os::sumi::process::CommandExt::handle`).
+    pub fn add_handle(&mut self, name: &str, handle: OwnedHandle) {
+        self.handles.push((name.as_bytes().to_vec(), handle));
+    }
+
+    /// Starts the child in `job` (`std::os::sumi::process::CommandExt::job`).
+    pub fn set_job(&mut self, job: OwnedHandle) {
+        self.job = Some(job);
+    }
+
+    pub fn get_program(&self) -> &OsStr {
+        &self.program
+    }
+
+    pub fn get_args(&self) -> CommandArgs<'_> {
+        let mut iter = self.args.iter();
+        iter.next();
+        CommandArgs { iter }
+    }
+
+    pub fn get_envs(&self) -> CommandEnvs<'_> {
+        self.env.iter()
+    }
+
+    pub fn get_env_clear(&self) -> bool {
+        self.env.does_clear()
+    }
+
+    pub fn get_resolved_envs(&self) -> CommandResolvedEnvs {
+        CommandResolvedEnvs::new(self.env.capture())
+    }
+
+    pub fn get_current_dir(&self) -> Option<&Path> {
+        self.cwd.as_ref().map(|cs| Path::new(cs))
+    }
+
+    pub fn spawn(
+        &mut self,
+        default: Stdio,
+        needs_stdin: bool,
+    ) -> io::Result<(Process, StdioPipes)> {
+        let job = match &self.job {
+            Some(job) => job.sys(),
+            None => startup::std_handle(startup::JOB).ok_or(io::const_error!(
+                io::ErrorKind::Unsupported,
+                "this process may not start programs (it has no `job`)",
+            ))?,
+        };
+        let env = self.env.capture();
+        let (path, conn) = self.find_program(env.get(OsStr::new("PATH")).map(|p| p.as_bytes()))?;
+        let (elf, _) = ns::get_vmo(conn.sys())?;
+        drop(conn);
+
+        // The child's handles under their names; closed (by drop) if the spawn fails.
+        let mut given: Vec<(Vec<u8>, OwnedHandle)> = Vec::new();
+        if startup::std_handle(startup::NS).is_some() {
+            given.push((b"ns".to_vec(), ns::fresh_root()?));
+        }
+        let mut ours: [Option<Pipe>; 3] = [None, None, None];
+        let slots = [&mut self.stdin, &mut self.stdout, &mut self.stderr];
+        for (which, slot) in slots.into_iter().enumerate() {
+            // An unset slot takes this spawn's default (all `std` passes is `Inherit`, `Null`
+            // or `MakePipe`), without keeping it: the next spawn may have another.
+            let mut fallback = match &default {
+                _ if which == startup::STDIN && !needs_stdin => Stdio::Null,
+                Stdio::Inherit => Stdio::Inherit,
+                Stdio::MakePipe => Stdio::MakePipe,
+                _ => Stdio::Null,
+            };
+            let stdio = match slot {
+                Some(stdio) => stdio,
+                None => &mut fallback,
+            };
+            let (child, kept) = descriptor(which, stdio)?;
+            given.extend(child);
+            ours[which] = kept;
+        }
+        let (ctl, theirs) = sumi_sys::channel_create().map_err(error)?;
+        let ctl = OwnedHandle::from_raw(ctl.0);
+        given.push((b"ctl".to_vec(), OwnedHandle::from_raw(theirs.0)));
+        given.append(&mut self.handles);
+
+        let cwd = match &self.cwd {
+            Some(dir) => ns::resolve(dir.as_bytes())?,
+            None => String::from_utf8(startup::cwd()).unwrap_or_else(|_| String::from("/")),
+        };
+        let start = Startup {
+            args: self.args.iter().map(|a| a.as_bytes()).collect(),
+            env: env
+                .iter()
+                .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
+                .collect(),
+            cwd: cwd.as_bytes(),
+        };
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(start.encoded_len())?;
+        bytes.resize(start.encoded_len(), 0);
+        let n = start.encode(&mut bytes).map_err(|_| {
+            io::const_error!(
+                io::ErrorKind::InvalidInput,
+                "the arguments, environment and directory do not fit a start-up message",
+            )
+        })?;
+
+        let mut names = Vec::new();
+        for (name, _) in &given {
+            names.extend_from_slice(name);
+            names.push(0);
+        }
+        let handles: Vec<Handle> = given.iter().map(|(_, h)| h.sys()).collect();
+        let (pid, process) = sumi_sys::spawn(
+            job,
+            elf.sys(),
+            &handles,
+            &names,
+            process_name(&path),
+            None,
+            &bytes[..n],
+        )
+        .map_err(error)?;
+        // Spawned: the handles have left this process.
+        for (_, h) in given {
+            let _ = h.into_raw();
+        }
+        let [stdin, stdout, stderr] = ours;
+        Ok((
+            Process {
+                handle: OwnedHandle::from_raw(process.0),
+                ctl,
+                pid,
+                status: None,
+            },
+            StdioPipes {
+                stdin,
+                stdout,
+                stderr,
+            },
+        ))
+    }
+
+    /// The program's resolved path and a connection to it (a file): a path if the name holds a
+    /// `/`, else the first entry of `path_var` (`PATH`) holding a file of that name.
+    fn find_program(&self, path_var: Option<&[u8]>) -> io::Result<(String, OwnedHandle)> {
+        let program = self.program.as_bytes();
+        let found = |path: String| -> io::Result<(String, OwnedHandle)> {
+            let (conn, node) = ns::open_resolved(&path)?;
+            if node != kind::FILE {
+                return Err(io::const_error!(
+                    io::ErrorKind::InvalidInput,
+                    "the program is not a file",
+                ));
+            }
+            Ok((path, conn))
+        };
+        if program.contains(&b'/') {
+            return found(ns::resolve(program)?);
+        }
+        // One step per entry of `PATH`.
+        for dir in path_var.unwrap_or_default().split(|&b| b == b':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let mut candidate = dir.to_vec();
+            candidate.push(b'/');
+            candidate.extend_from_slice(program);
+            let Ok(path) = ns::resolve(&candidate) else {
+                continue;
+            };
+            match found(path) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::NotADirectory
+                            | io::ErrorKind::InvalidInput
+                    ) => {}
+                result => return result,
+            }
+        }
+        Err(io::const_error!(
+            io::ErrorKind::NotFound,
+            "no such program in any directory of `PATH`",
+        ))
+    }
+}
+
+/// What the child gets as `fd:<which>` for `stdio` (its name and handle), and the end this
+/// process keeps (piped).
+fn descriptor(
+    which: usize,
+    stdio: &mut Stdio,
+) -> io::Result<(Option<(Vec<u8>, OwnedHandle)>, Option<Pipe>)> {
+    let stream_name = format!("fd:{which}").into_bytes();
+    let own = |of: usize| -> io::Result<Option<(Vec<u8>, OwnedHandle)>> {
+        match startup::std_handle(of) {
+            // A file connection is not shared (see the module's notes).
+            Some(_) if startup::is_file(of) => Ok(None),
+            Some(h) => {
+                let dup = handle::duplicate(h).map_err(error)?;
+                Ok(Some((stream_name.clone(), dup)))
+            }
+            None => Ok(None),
+        }
+    };
+    Ok(match stdio {
+        Stdio::Inherit => (own(which)?, None),
+        Stdio::Null => (None, None),
+        Stdio::MakePipe => {
+            let (reader, writer) = pipe()?;
+            let (theirs, ours) = if which == startup::STDIN {
+                (reader, writer)
+            } else {
+                (writer, reader)
+            };
+            (Some((stream_name, theirs.into_handle())), Some(ours))
+        }
+        Stdio::ParentStdout => (own(startup::STDOUT)?, None),
+        Stdio::ParentStderr => (own(startup::STDERR)?, None),
+        Stdio::Pipe(p) => (Some((stream_name, p.try_clone()?.into_handle())), None),
+        Stdio::File(_) => match mem::replace(stdio, Stdio::Null) {
+            Stdio::File(f) => {
+                let name = format!("fd:{which}:file").into_bytes();
+                (Some((name, f.into_handle())), None)
+            }
+            _ => (None, None),
+        },
+    })
+}
+
+/// The child's process name (its log tag): the program's file name, cut to
+/// [`SPAWN_NAME_MAX`] bytes on a character boundary; `child` if that is not a valid name.
+fn process_name(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or("");
+    let mut end = name.len().min(SPAWN_NAME_MAX);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let name = &name[..end];
+    if name.is_empty() || !process_name_ok(name) {
+        "child"
+    } else {
+        name
+    }
+}
+
+pub fn output(cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let (mut process, mut pipes) = cmd.spawn(Stdio::MakePipe, false)?;
+    drop(pipes.stdin.take());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    match (pipes.stdout.take(), pipes.stderr.take()) {
+        (None, None) => {}
+        (Some(out), None) => {
+            out.read_to_end(&mut stdout)?;
+        }
+        (None, Some(err)) => {
+            err.read_to_end(&mut stderr)?;
+        }
+        (Some(out), Some(err)) => read_output(out, &mut stdout, err, &mut stderr)?,
+    }
+    let status = process.wait()?;
+    Ok((status, stdout, stderr))
+}
+
+impl From<ChildPipe> for Stdio {
+    fn from(pipe: ChildPipe) -> Stdio {
+        Stdio::Pipe(pipe)
+    }
+}
+
+impl From<io::Stdout> for Stdio {
+    fn from(_: io::Stdout) -> Stdio {
+        Stdio::ParentStdout
+    }
+}
+
+impl From<io::Stderr> for Stdio {
+    fn from(_: io::Stderr) -> Stdio {
+        Stdio::ParentStderr
+    }
+}
+
+impl From<File> for Stdio {
+    fn from(file: File) -> Stdio {
+        Stdio::File(file)
+    }
+}
+
+impl fmt::Debug for Command {
+    // show all attributes
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if f.alternate() {
+            let mut debug_command = f.debug_struct("Command");
+            debug_command
+                .field("program", &self.program)
+                .field("args", &self.args);
+            if !self.env.is_unchanged() {
+                debug_command.field("env", &self.env);
+            }
+
+            if self.cwd.is_some() {
+                debug_command.field("cwd", &self.cwd);
+            }
+
+            if self.stdin.is_some() {
+                debug_command.field("stdin", &self.stdin);
+            }
+            if self.stdout.is_some() {
+                debug_command.field("stdout", &self.stdout);
+            }
+            if self.stderr.is_some() {
+                debug_command.field("stderr", &self.stderr);
+            }
+
+            debug_command.finish()
+        } else {
+            if let Some(ref cwd) = self.cwd {
+                write!(f, "cd {cwd:?} && ")?;
+            }
+            if self.env.does_clear() {
+                write!(f, "env -i ")?;
+                // Altered env vars will be printed next, that should exactly work as expected.
+            } else {
+                // Removed env vars need the command to be wrapped in `env`.
+                let mut any_removed = false;
+                for (key, value_opt) in self.get_envs() {
+                    if value_opt.is_none() {
+                        if !any_removed {
+                            write!(f, "env ")?;
+                            any_removed = true;
+                        }
+                        write!(f, "-u {} ", key.to_string_lossy())?;
+                    }
+                }
+            }
+            // Altered env vars can just be added in front of the program.
+            for (key, value_opt) in self.get_envs() {
+                if let Some(value) = value_opt {
+                    write!(f, "{}={value:?} ", key.to_string_lossy())?;
+                }
+            }
+            if self.program != self.args[0] {
+                write!(f, "[{:?}] ", self.program)?;
+            }
+            write!(f, "{:?}", self.args[0])?;
+
+            for arg in &self.args[1..] {
+                write!(f, " {:?}", arg)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// How a child ended: its exit code, or killed (by an exception's vector, or through a handle:
+/// `KILL_BY_MANAGE`).
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum ExitStatus {
+    Exited(i64),
+    Killed(u32),
+}
+
+impl Default for ExitStatus {
+    fn default() -> ExitStatus {
+        ExitStatus::Exited(0)
+    }
+}
+
+impl ExitStatus {
+    pub fn exit_ok(&self) -> Result<(), ExitStatusError> {
+        if *self == ExitStatus::Exited(0) {
+            Ok(())
+        } else {
+            Err(ExitStatusError(*self))
+        }
+    }
+
+    /// The exit code (cut to 32 bits, as every platform's is); `None` for a killed process.
+    pub fn code(&self) -> Option<i32> {
+        match *self {
+            ExitStatus::Exited(code) => Some(code as i32),
+            ExitStatus::Killed(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for ExitStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            ExitStatus::Exited(code) => write!(f, "exit code: {code}"),
+            ExitStatus::Killed(KILL_BY_MANAGE) => write!(f, "killed"),
+            ExitStatus::Killed(vector) => write!(f, "killed by exception {vector}"),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct ExitStatusError(ExitStatus);
+
+impl Into<ExitStatus> for ExitStatusError {
+    fn into(self) -> ExitStatus {
+        self.0
+    }
+}
+
+impl ExitStatusError {
+    pub fn code(self) -> Option<NonZero<i32>> {
+        self.0.code().and_then(NonZero::new)
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct ExitCode(u8);
+
+impl ExitCode {
+    pub const SUCCESS: ExitCode = ExitCode(0);
+    pub const FAILURE: ExitCode = ExitCode(1);
+
+    pub fn as_i32(&self) -> i32 {
+        self.0 as i32
+    }
+}
+
+impl From<u8> for ExitCode {
+    fn from(code: u8) -> Self {
+        Self(code)
+    }
+}
+
+/// A child this process started: its process handle, the starter's end of its `ctl` channel,
+/// and how it ended once that is known.
+pub struct Process {
+    handle: OwnedHandle,
+    ctl: OwnedHandle,
+    pid: u64,
+    status: Option<ExitStatus>,
+}
+
+impl Process {
+    /// The pid, cut to 32 bits (`std`'s type).
+    pub fn id(&self) -> u32 {
+        self.pid as u32
+    }
+
+    /// Kills it (`process_kill`); nothing happens to a child that has ended.
+    pub fn kill(&mut self) -> io::Result<()> {
+        sumi_sys::process_kill(self.handle.sys()).map_err(error)
+    }
+
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        sumi_sys::wait_one(self.handle.sys(), SIG_EXITED, WAIT_FOREVER).map_err(error)?;
+        self.ended()
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if let Some(status) = self.status {
+            return Ok(Some(status));
+        }
+        // A deadline in the past polls.
+        match sumi_sys::wait_one(self.handle.sys(), SIG_EXITED, 0) {
+            Ok(_) => self.ended().map(Some),
+            Err(Error::TimedOut) => Ok(None),
+            Err(e) => Err(error(e)),
+        }
+    }
+
+    /// How it ended, once it asserted `SIG_EXITED`.
+    fn ended(&mut self) -> io::Result<ExitStatus> {
+        let status = sumi_sys::process_status(self.handle.sys()).map_err(error)?;
+        let status = match status.state {
+            STATUS_EXITED => ExitStatus::Exited(status.code),
+            STATUS_KILLED => ExitStatus::Killed(status.vector),
+            _ => {
+                return Err(io::const_error!(
+                    io::ErrorKind::Other,
+                    "the process has not ended",
+                ));
+            }
+        };
+        self.status = Some(status);
+        Ok(status)
+    }
+
+    /// The starter's end of the child's `ctl` channel (`ChildExt::ctl`); it stays the
+    /// `Child`'s.
+    pub fn ctl(&self) -> u64 {
+        self.ctl.raw()
+    }
+}
+
+pub struct CommandArgs<'a> {
+    iter: crate::slice::Iter<'a, OsString>,
+}
+
+impl<'a> Iterator for CommandArgs<'a> {
+    type Item = &'a OsStr;
+    fn next(&mut self) -> Option<&'a OsStr> {
+        self.iter.next().map(|os| &**os)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
+}
+
+impl<'a> ExactSizeIterator for CommandArgs<'a> {
+    fn len(&self) -> usize {
+        self.iter.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.iter.is_empty()
+    }
+}
+
+impl<'a> fmt::Debug for CommandArgs<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter.clone()).finish()
+    }
+}
+
+pub type ChildPipe = crate::sys::pipe::Pipe;
+
+/// Reads both of a child's output streams to their ends at once (stderr on a second thread),
+/// so the child cannot stall filling one while the other is read. An error if no thread can be
+/// started.
+pub fn read_output(
+    out: ChildPipe,
+    stdout: &mut Vec<u8>,
+    err: ChildPipe,
+    stderr: &mut Vec<u8>,
+) -> io::Result<()> {
+    crate::thread::scope(|s| {
+        let reader = crate::thread::Builder::new().spawn_scoped(s, move || {
+            let mut bytes = Vec::new();
+            err.read_to_end(&mut bytes).map(|_| bytes)
+        })?;
+        let out_res = out.read_to_end(stdout);
+        let err_res = reader.join().unwrap_or_else(|_| {
+            Err(io::const_error!(
+                io::ErrorKind::Other,
+                "the stderr reader panicked"
+            ))
+        });
+        out_res?;
+        stderr.extend_from_slice(&err_res?);
+        Ok(())
+    })
+}
+
+pub fn getpid() -> u32 {
+    sumi_sys::own_pid().map_or(0, |pid| pid as u32)
+}

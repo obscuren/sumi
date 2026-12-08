@@ -15,8 +15,9 @@ use sumi_sys::{Error, Handle, LOG_WARN, MsgInfo};
 
 use crate::ffi::OsString;
 use crate::os::sumi::ffi::OsStringExt;
-use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::{Mutex, OnceLock, PoisonError, RwLock};
+use crate::sys::pal::handle::{self, OwnedHandle};
 
 /// The channel end every process starts with, holding its bootstrap message.
 const BOOTSTRAP: Handle = Handle(1);
@@ -28,18 +29,26 @@ static ARGS: OnceLock<Vec<OsString>> = OnceLock::new();
 /// The working directory, an absolute path in the process's namespace.
 static CWD: RwLock<Vec<u8>> = RwLock::new(Vec::new());
 
-/// The handles `std` itself uses, by name, kept where a write finds them without a lock.
+/// The handles `std` itself uses, by name, kept where a write finds them without a lock:
+/// stdin, stdout and stderr (`fd:N`, a stream, or `fd:N:file`, a file connection: consoles
+/// spec §11.4, plan 7b Task 6), the log, the namespace and the job children are started in.
 pub const STDIN: usize = 0;
 pub const STDOUT: usize = 1;
 pub const STDERR: usize = 2;
 pub const DEBUG_LOG: usize = 3;
-const STD_NAMES: [&[u8]; 4] = [b"fd:0", b"fd:1", b"fd:2", b"debug_log"];
+pub const NS: usize = 4;
+pub const JOB: usize = 5;
+const STD_NAMES: [&[u8]; 6] = [b"fd:0", b"fd:1", b"fd:2", b"debug_log", b"ns", b"job"];
+/// What a standard descriptor's name ends in when it is a file connection, not a stream.
+const FILE_SUFFIX: &[u8] = b":file";
 /// The values of the handles [`STD_NAMES`] names; 0: none.
-static STD_HANDLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static STD_HANDLES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Whether `fd:0`, `fd:1`, `fd:2` are file connections (`fd:N:file`).
+static STD_FILES: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
 /// The handle the process was started with under the `which`th of [`STD_NAMES`] (`STDIN`,
-/// `STDOUT`, `STDERR`, `DEBUG_LOG`), if any. It stays the start-up table's.
-pub fn std_handle(which: usize) -> Option<Handle> {
+/// `STDOUT`, `STDERR`, `DEBUG_LOG`, `NS`, `JOB`), if any. It stays `std`'s.
+pub(crate) fn std_handle(which: usize) -> Option<Handle> {
     // Relaxed: set by `init`, before `main` and before any other thread.
     match STD_HANDLES[which].load(Ordering::Relaxed) {
         0 => None,
@@ -47,10 +56,58 @@ pub fn std_handle(which: usize) -> Option<Handle> {
     }
 }
 
+/// Whether the standard descriptor `which` (`STDIN`, `STDOUT`, `STDERR`) is a file connection
+/// (`fd:N:file`) rather than a stream.
+pub fn is_file(which: usize) -> bool {
+    // Relaxed: as in `std_handle`.
+    STD_FILES
+        .get(which)
+        .is_some_and(|f| f.load(Ordering::Relaxed))
+}
+
+/// Which of [`STD_NAMES`] `name` is, and whether it is the file form of a descriptor.
+fn std_name(name: &[u8]) -> Option<(usize, bool)> {
+    STD_NAMES.iter().enumerate().find_map(|(which, std)| {
+        if name == *std {
+            Some((which, false))
+        } else if which <= STDERR && name.strip_suffix(FILE_SUFFIX) == Some(std) {
+            Some((which, true))
+        } else {
+            None
+        }
+    })
+}
+
+/// The handle the process was started with under `name`, for the program
+/// (`std::os::sumi::startup::take`). A name `std` keeps for itself (`fd:0`–`fd:2` in either
+/// form, `debug_log`, `job`) gives a duplicate with the same rights, so `std`'s own use goes
+/// on; `ns` gives a fresh connection to the root of the view (never the start-up one, whose
+/// opens `std` makes: ruling G13). Any other name is taken once: `None` after that.
+pub fn take(name: &[u8]) -> Option<OwnedHandle> {
+    if let Some((which, file)) = std_name(name) {
+        let h = std_handle(which).filter(|_| which > STDERR || is_file(which) == file)?;
+        return if which == NS {
+            crate::sys::pal::ns::fresh_root().ok()
+        } else {
+            handle::duplicate(h).ok()
+        };
+    }
+    let mut table = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
+    let i = table.iter().position(|(n, _)| n == name)?;
+    Some(OwnedHandle::from_raw(table.remove(i).1))
+}
+
+/// The names of the handles [`take`] can still give: every one the process was started with
+/// but those taken.
+pub fn names() -> Vec<Vec<u8>> {
+    let table = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
+    table.iter().map(|(n, _)| n.clone()).collect()
+}
+
 /// Reads the bootstrap message and keeps what it holds. `NoMemory` only if the message is
 /// larger than the inline buffer and the heap cannot hold it: the process must not go on then,
 /// since its handles are still in the unread message.
-pub fn init() -> Result<(), Error> {
+pub(crate) fn init() -> Result<(), Error> {
     let mut inline = [0u8; SPAWN_NAMES_MAX];
     let mut handles = [Handle(0); SPAWN_MAX_HANDLES];
     let mut info = MsgInfo::default();
@@ -82,10 +139,13 @@ pub fn init() -> Result<(), Error> {
         .zip(&handles[..count])
         .map(|(n, h)| (n.to_vec(), h.0))
         .collect();
-    for (which, name) in STD_NAMES.iter().enumerate() {
-        if let Some(&(_, h)) = table.iter().find(|(n, _)| n == name) {
+    for (name, h) in &table {
+        if let Some((which, file)) = std_name(name) {
             // Relaxed: see `std_handle`.
-            STD_HANDLES[which].store(h, Ordering::Relaxed);
+            STD_HANDLES[which].store(*h, Ordering::Relaxed);
+            if let Some(f) = STD_FILES.get(which) {
+                f.store(file, Ordering::Relaxed);
+            }
         }
     }
     *HANDLES.lock().unwrap_or_else(PoisonError::into_inner) = table;
@@ -135,7 +195,7 @@ pub fn cwd() -> Vec<u8> {
     }
 }
 
-/// Makes `path` (absolute) the working directory.
+/// Makes `path` (absolute, resolved: `ns::resolve`) the working directory.
 pub fn set_cwd(path: Vec<u8>) {
     *CWD.write().unwrap_or_else(PoisonError::into_inner) = path;
 }

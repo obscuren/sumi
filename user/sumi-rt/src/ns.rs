@@ -18,6 +18,7 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(not(feature = "std"))]
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_abi::MSG_MAX_HANDLES;
@@ -33,6 +34,7 @@ use crate::{
 
 /// The bootstrap `ns` handle until it is taken (0: none). [`bootstrap`](crate::bootstrap)
 /// puts it here.
+#[cfg(not(feature = "std"))]
 pub(crate) static ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// How long [`open_wait`] waits between tries.
@@ -45,12 +47,25 @@ const READ_DIR_ROUNDS: usize = 4096;
 /// taken once: `None` after the first call, or if it was started without one. Also what
 /// [`Bootstrap::take("ns")`](crate::Bootstrap::take) returns. Call [`bootstrap`](crate::bootstrap)
 /// first.
+#[cfg(not(feature = "std"))]
 pub fn root() -> Option<Handle> {
     // Relaxed: only the handle value passes through it, and the swap gives it to one caller.
     match ROOT.swap(0, Ordering::Relaxed) {
         0 => None,
         h => Some(Handle(h)),
     }
+}
+
+/// Under `std`: a new connection to the root of the process's view
+/// (`std::os::sumi::ns::fresh_root`), owned by the caller, each call (plan 7b ruling G13: `std`
+/// keeps the start-up `ns`, the one owner of it in the process). `None` if the process has no
+/// namespace, or the open failed.
+#[cfg(feature = "std")]
+pub fn root() -> Option<Handle> {
+    use std::os::sumi::handle::IntoRawHandle;
+    std::os::sumi::ns::fresh_root()
+        .ok()
+        .map(|h| Handle(h.into_raw_handle()))
 }
 
 fn close(handles: &[Handle]) {

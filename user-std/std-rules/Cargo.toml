@@ -6,8 +6,14 @@ license.workspace = true
 publish = false
 
 [dependencies]
-# Only for `cpu_current`, so `instant_monotonic` can say on how many cores it read the clock.
+# `cpu_current`, so `instant_monotonic` can say on how many cores it read the clock; and
+# `interrupt_opt_in`'s reads and writes on a child's `ctl`.
 sumi-sys = { path = "../../user/sumi-sys" }
+# The `ctl` messages (`interrupt_opt_in`).
+sumi-proto = { path = "../../crates/sumi-proto" }
+# `fs_reads_boot` compares `std`'s reads with `sumi-rt`'s client; `one_heap` checks that it
+# brings no heap of its own.
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 
 [[bin]]
 name = "std-rules"

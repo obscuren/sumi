@@ -102,7 +102,7 @@ impl Template {
 /// returns its address. The page below it and the page above it stay unmapped (the region's
 /// start, or the guard page left after the mapping before it). `NoMemory` when the job has no
 /// room, or the region is full.
-pub fn map_in_region(bytes: u64) -> Result<u64, Error> {
+pub(crate) fn map_in_region(bytes: u64) -> Result<u64, Error> {
     // Relaxed: only the addresses handed out matter, and each is handed out once. `NEXT` only
     // moves while the mapping and its guard page fit, so it never passes `REGION_END`.
     let at = NEXT
@@ -123,7 +123,7 @@ pub fn map_in_region(bytes: u64) -> Result<u64, Error> {
 ///
 /// # Safety
 /// Called once, by the main thread, before anything touches a thread-local.
-pub unsafe fn init_main() -> Result<(), Error> {
+pub(crate) unsafe fn init_main() -> Result<(), Error> {
     let template = Template::get();
     let area = map_in_region(template.area_size())?;
     // SAFETY: `area` was just mapped for this alone, `area_size` bytes.

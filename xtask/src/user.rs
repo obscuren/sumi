@@ -504,6 +504,13 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/std-rules", Ramdisk::TestOnly)),
     },
+    Program {
+        package: "std-child",
+        bin: "std-child",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/std-child", Ramdisk::TestOnly)),
+    },
 ];
 
 /// Built programs: `(name, ELF path)` pairs.

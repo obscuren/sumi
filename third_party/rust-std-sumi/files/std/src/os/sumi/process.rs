@@ -1,0 +1,44 @@
+//! Sumi's additions to `std::process`: passing a child extra handles by name, starting it in
+//! another job, and reaching its `ctl` channel (consoles spec §11.2, §12.4).
+
+use crate::os::sumi::handle::{OwnedHandle, RawHandle};
+use crate::process;
+use crate::sys::{AsInner, AsInnerMut};
+
+/// Sumi's additions to [`process::Command`].
+pub impl(self) trait CommandExt {
+    /// Gives the child `handle` under `name` (at most 32 bytes; not a name the command already
+    /// gives: `ns`, `ctl`, `fd:0`–`fd:2` as its `Stdio` say). The handle leaves with the next
+    /// spawn; a later spawn of the same command does not have it.
+    fn handle(&mut self, name: &str, handle: OwnedHandle) -> &mut process::Command;
+
+    /// Starts the child in `job` (a job handle with `SPAWN`) instead of the process's own
+    /// `job`.
+    fn job(&mut self, job: OwnedHandle) -> &mut process::Command;
+}
+
+impl CommandExt for process::Command {
+    fn handle(&mut self, name: &str, handle: OwnedHandle) -> &mut process::Command {
+        self.as_inner_mut().add_handle(name, handle.into_inner());
+        self
+    }
+
+    fn job(&mut self, job: OwnedHandle) -> &mut process::Command {
+        self.as_inner_mut().set_job(job.into_inner());
+        self
+    }
+}
+
+/// Sumi's additions to [`process::Child`].
+pub impl(self) trait ChildExt {
+    /// The starter's end of the child's `ctl` channel: the child's `HandlesInterrupts` comes on
+    /// it, and `Interrupt` goes out on it. Borrowed: the `Child` keeps it and closes it when
+    /// dropped.
+    fn ctl(&self) -> RawHandle;
+}
+
+impl ChildExt for process::Child {
+    fn ctl(&self) -> RawHandle {
+        self.as_inner().ctl()
+    }
+}

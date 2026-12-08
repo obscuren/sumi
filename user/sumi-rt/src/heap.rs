@@ -17,7 +17,9 @@
 //!
 //! A program on `std` has `std`'s heap instead: `dlmalloc` growing over the same
 //! `HEAP_BASE .. VM_BASE` (`third_party/rust-std-sumi/SUMI.md`). A process has one heap, so a
-//! program never has both.
+//! program never has both: built with this crate's feature `std`, this module is left out
+//! (`std-rules`' `one_heap` checks that a `std` program linking this crate allocates from one
+//! heap only).
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::{self, NonNull};

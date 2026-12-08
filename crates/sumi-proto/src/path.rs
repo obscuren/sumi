@@ -5,6 +5,13 @@
 //!
 //! The empty path (and `/`, where a leading slash is allowed) names the node itself: it has no
 //! components. [`check_nonempty`] is for uses that must name something below.
+//!
+//! A program's own paths may be relative and hold `.` and `..`: [`join_normalised`] resolves
+//! them against its working directory, lexically, into a path these rules accept, so neither
+//! ever goes on the wire.
+
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::{BAD_PATH, NAME_MAX, PATH_MAX, Status};
 
@@ -85,4 +92,48 @@ pub fn check_name(name: &str) -> Result<(), Status> {
         return Err(BAD_PATH);
     }
     Ok(())
+}
+
+/// Resolves `path` lexically against the working directory `cwd` (absolute): an absolute
+/// `path` is taken as given, a relative one is appended to `cwd`; then empty components and
+/// `.` are dropped and `..` removes the component before it, stopping at the root (`..` of `/`
+/// is `/`), as a shell does. The result is absolute and passes [`check`] (with its leading
+/// slash), so it never holds `.` or `..` (plan 7b Review Focus 4).
+///
+/// [`BAD_PATH`] if `cwd` is not absolute, `path` is empty, a component is longer than
+/// [`NAME_MAX`] or holds a NUL (even one a later `..` removes), or the result is longer than
+/// [`PATH_MAX`]. Nothing is looked up: a `..` after a name that is not a directory still
+/// removes it.
+pub fn join_normalised(cwd: &str, path: &str) -> Result<String, Status> {
+    if !cwd.starts_with('/') || path.is_empty() {
+        return Err(BAD_PATH);
+    }
+    let base = if path.starts_with('/') { "" } else { cwd };
+    let mut parts: Vec<&str> = Vec::new();
+    // One step per `/`-separated piece of the two inputs: bounded by their lengths.
+    for part in base.split('/').chain(path.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => {
+                check_name(name)?;
+                parts.push(name);
+            }
+        }
+    }
+    let mut out = String::new();
+    if parts.is_empty() {
+        out.push('/');
+    }
+    for name in parts {
+        if out.len() + 1 + name.len() > PATH_MAX {
+            return Err(BAD_PATH);
+        }
+        out.push('/');
+        out.push_str(name);
+    }
+    check(&out, true)?;
+    Ok(out)
 }

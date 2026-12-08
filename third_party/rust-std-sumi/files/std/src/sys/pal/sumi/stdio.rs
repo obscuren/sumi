@@ -1,19 +1,24 @@
-//! Standard input, output and error: the streams the process was started with as `fd:0`,
-//! `fd:1` and `fd:2` (consoles spec §11.2). A write writes what the stream has room for,
-//! waiting while it is full; a read reads what is there, waiting while it is empty, and the
-//! end (the writer gone) reads as 0 bytes. Without `fd:1` or `fd:2`, whole lines of output go
-//! to the system log through `debug_log` at `LOG_INFO` (a service's output), and nowhere
-//! without that either; without `fd:0`, input is empty. (Plan 7b Task 6 adds `fd:N` that are
-//! file connections, and the exit on a reader that is gone.)
+//! Standard input, output and error: what the process was started with as `fd:0`, `fd:1` and
+//! `fd:2` (consoles spec §11.2), each a stream (`fd:N`) or a file connection (`fd:N:file`,
+//! §11.4; the spawner says which by the name, plan 7b Task 6).
+//!
+//! - A stream is read and written as `stream.rs` does: waiting while it is empty or full, its
+//!   end (the writer gone) read as 0 bytes. A write to the `fd:1` stream whose reader is gone
+//!   ends the process at once, quietly, with [`EXIT_PIPE_CLOSED`] (141, Unix's exit on
+//!   `SIGPIPE`; Review Focus 3), so `yes | head -1` ends as on Unix rather than panicking with
+//!   "failed printing to stdout". On `fd:2` it is `BrokenPipe`.
+//! - A file connection is read with the file protocol's `Read` at an offset kept here; writing
+//!   to one is `Unsupported` until plan 7d's writable files.
+//! - Without `fd:1` or `fd:2`, whole lines of output go to the system log through `debug_log`
+//!   at `LOG_INFO` (a service's output), and nowhere without that either; without `fd:0`,
+//!   input is empty.
 
-use sumi_sys::{
-    Error, Handle, LOG_INFO, LOG_TEXT_MAX, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE,
-    WAIT_FOREVER,
-};
+use sumi_sys::{Error, Handle, LOG_INFO, LOG_TEXT_MAX};
 
 use crate::cell::UnsafeCell;
 use crate::io;
-use crate::sys::pal::{error, startup};
+use crate::sync::PoisonError;
+use crate::sys::pal::{EXIT_PIPE_CLOSED, error, ns, startup, stream};
 use crate::sys::sync::Mutex;
 
 pub struct Stdin;
@@ -41,10 +46,29 @@ impl Stderr {
 impl io::Read for Stdin {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match startup::std_handle(startup::STDIN) {
-            Some(h) => read_stream(h, buf),
+            Some(h) if startup::is_file(startup::STDIN) => read_file(h, buf),
+            Some(h) => stream::read(h, buf),
             None => Ok(0),
         }
     }
+}
+
+/// Where the next read of a stdin that is a file connection starts, and the buffer its
+/// replies are read into (made on the first read). The lock also makes the reads on the
+/// connection one at a time.
+static STDIN_FILE: crate::sync::Mutex<(u64, Vec<u8>)> = crate::sync::Mutex::new((0, Vec::new()));
+
+/// Reads the file connection `h` at stdin's offset and moves the offset on.
+fn read_file(h: Handle, buf: &mut [u8]) -> io::Result<usize> {
+    let mut file = STDIN_FILE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (offset, scratch) = &mut *file;
+    if scratch.is_empty() {
+        scratch.try_reserve_exact(ns::READ_REPLY_MAX)?;
+        scratch.resize(ns::READ_REPLY_MAX, 0);
+    }
+    let n = ns::read_at(h, *offset, buf, scratch)?;
+    *offset += n as u64;
+    Ok(n)
 }
 
 impl io::Write for Stdout {
@@ -86,47 +110,24 @@ pub fn flush_log_lines() {
     STDERR_LINES.flush(true);
 }
 
-/// Reads from the stream `h`, waiting while it is empty; 0 at its end.
-fn read_stream(h: Handle, buf: &mut [u8]) -> io::Result<usize> {
-    if buf.is_empty() {
-        return Ok(0);
-    }
-    loop {
-        match sumi_sys::stream_read(h, buf) {
-            Ok(n) => return Ok(n),
-            Err(Error::ShouldWait) => wait(h, SIG_READABLE)?,
-            Err(Error::PeerClosed) => return Ok(0),
-            Err(e) => return Err(error(e)),
-        }
-    }
-}
-
-/// Writes to the stream `h` what it has room for (at least one byte), waiting while it is
-/// full.
-fn write_stream(h: Handle, buf: &[u8]) -> io::Result<usize> {
-    if buf.is_empty() {
-        return Ok(0);
-    }
-    loop {
-        match sumi_sys::stream_write(h, buf) {
-            Ok(n) => return Ok(n),
-            Err(Error::ShouldWait) => wait(h, SIG_WRITABLE)?,
-            Err(e) => return Err(error(e)),
-        }
-    }
-}
-
-/// Waits until the stream `h` asserts `signal` or its peer is gone.
-fn wait(h: Handle, signal: u32) -> io::Result<()> {
-    sumi_sys::wait_one(h, signal | SIG_PEER_CLOSED, WAIT_FOREVER)
-        .map(|_| ())
-        .map_err(error)
-}
-
-/// Writes `buf` to the stream `fd:<which>`, or else to the log a line at a time.
+/// Writes `buf` to `fd:<which>`, or else to the log a line at a time.
 fn write(which: usize, lines: &LogLines, buf: &[u8]) -> io::Result<usize> {
     match startup::std_handle(which) {
-        Some(h) => write_stream(h, buf),
+        Some(_) if startup::is_file(which) => Err(io::const_error!(
+            io::ErrorKind::Unsupported,
+            "writing to a file is not supported yet",
+        )),
+        Some(h) => match stream::write(h, buf) {
+            Ok(n) => Ok(n),
+            Err(Error::PeerClosed) if which == startup::STDOUT => {
+                // Review Focus 3: the reader is gone, so the output has nowhere to go; end
+                // quietly, as a Unix program on `SIGPIPE` (the log lines the program wrote to
+                // stderr still go out).
+                flush_log_lines();
+                sumi_sys::exit(EXIT_PIPE_CLOSED)
+            }
+            Err(e) => Err(error(e)),
+        },
         None => {
             lines.write(buf);
             Ok(buf.len())

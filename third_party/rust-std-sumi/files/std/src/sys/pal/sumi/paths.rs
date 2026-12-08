@@ -1,13 +1,13 @@
 //! `std::env::current_dir` and the path lists of `PATH`. The working directory is a path
 //! string in the process's own namespace (consoles spec §11.2), from the start-up message
-//! (`startup.rs`); `set_current_dir` keeps a new absolute one (plan 7b Task 6 adds resolving a
-//! relative one and checking that it names a directory). Path lists are split and joined on
-//! `:`, as on Unix.
+//! (`startup.rs`). `set_current_dir` resolves the new one lexically against the old (`..`
+//! never goes on the wire: plan 7b Review Focus 4) and keeps it once an open says it names a
+//! directory. Path lists are split and joined on `:`, as on Unix.
 
 use crate::ffi::{OsStr, OsString};
 use crate::os::sumi::ffi::{OsStrExt, OsStringExt};
 use crate::path::{self, Path, PathBuf};
-use crate::sys::pal::{startup, unsupported};
+use crate::sys::pal::{ns, startup, unsupported};
 use crate::{fmt, io, iter, slice};
 
 const PATH_SEPARATOR: u8 = b':';
@@ -17,13 +17,15 @@ pub fn getcwd() -> io::Result<PathBuf> {
 }
 
 pub fn chdir(p: &path::Path) -> io::Result<()> {
-    if !p.is_absolute() {
+    let path = ns::resolve(p.as_os_str().as_bytes())?;
+    let (_conn, kind) = ns::open_resolved(&path)?;
+    if kind != sumi_proto::kind::DIR {
         return Err(io::const_error!(
-            io::ErrorKind::Unsupported,
-            "a relative working directory is not supported yet",
+            io::ErrorKind::NotADirectory,
+            "not a directory"
         ));
     }
-    startup::set_cwd(p.as_os_str().as_bytes().to_vec());
+    startup::set_cwd(path.into_bytes());
     Ok(())
 }
 

@@ -20,3 +20,8 @@ sumi-virtio = { path = "../../crates/sumi-virtio" }
 # The heap's free list (`heap`); without the default `use_spin`: `sumi-rt`'s futex mutex
 # guards it.
 linked_list_allocator = { version = "0.10.6", default-features = false }
+
+[features]
+# For programs built with the `std` toolchain (`user-std/`): `std` has the entry point, the
+# panic handler and the heap (see the crate's documentation).
+std = []

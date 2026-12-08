@@ -10,13 +10,27 @@
 //! `#[unsafe(no_mangle)] fn main() -> i64`; its return value becomes the exit code. Programs are
 //! linked with `user.ld` (xtask passes it), non-PIE. A program that wants `Vec`, `Box` and the
 //! like declares `extern crate alloc;`.
+//!
+//! **Feature `std`**, for programs built with the `std` toolchain (`user-std/`): `std` has the
+//! process's entry point, panic handler and heap, so this crate leaves out `_start`, its panic
+//! handler, `heap` (the `#[global_allocator]`) and its out-of-memory exit. A process has one
+//! heap: both would grow from `HEAP_BASE`, and the second to map there would fail. Its
+//! [`bootstrap`] reads nothing: `std` has read the bootstrap message, and [`Bootstrap`] asks
+//! `std::os::sumi::startup` for handles by name; [`ns::root`] is a fresh connection to the root
+//! of the process's view (`std::os::sumi::ns::fresh_root`), as `std` keeps the start-up `ns`
+//! (plan 7b ruling G13). Everything else (`serve`, `call`, `file`, `ns::open`, `supervise`,
+//! `driver`, …) is the same, so `std` services keep using it.
 #![no_std]
+#![cfg_attr(feature = "std", feature(sumi_ext))]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 mod call;
 pub mod driver;
 pub mod file;
+#[cfg(not(feature = "std"))]
 pub mod heap;
 pub mod log;
 pub mod ns;
@@ -26,11 +40,15 @@ pub mod vm;
 
 pub use call::call;
 
+#[cfg(not(feature = "std"))]
 use core::arch::naked_asm;
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(feature = "std"))]
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::vec::Vec;
+#[cfg(not(feature = "std"))]
 use sumi_abi::{SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX};
 pub use sumi_proto::startup::{Startup, split_bootstrap};
 
@@ -41,6 +59,7 @@ pub use sumi_sys::*;
 ///
 /// # Safety
 /// Only the kernel may jump here, once, at process start.
+#[cfg(not(feature = "std"))]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start() -> ! {
@@ -53,6 +72,7 @@ pub unsafe extern "C" fn _start() -> ! {
     )
 }
 
+#[cfg(not(feature = "std"))]
 extern "C" fn start() -> ! {
     unsafe extern "Rust" {
         /// The program's `main`, defined with `#[unsafe(no_mangle)]` by the binary.
@@ -63,10 +83,12 @@ extern "C" fn start() -> ! {
 }
 
 /// The channel end every process starts with, holding its bootstrap message.
+#[cfg(not(feature = "std"))]
 const BOOTSTRAP: Handle = Handle(1);
 
 /// The handles a process was started with, by name, and its start-up message (see
 /// [`bootstrap`]).
+#[cfg(not(feature = "std"))]
 pub struct Bootstrap {
     handles: [Handle; SPAWN_MAX_HANDLES],
     count: usize,
@@ -87,6 +109,7 @@ pub struct Bootstrap {
 /// gives the sizes and leaves the message queued, and it is read again into a buffer of its
 /// size on the heap, so no handle is lost. (Only if the heap has no room for it does the
 /// process start with nothing.)
+#[cfg(not(feature = "std"))]
 pub fn bootstrap() -> Bootstrap {
     let mut boot = Bootstrap {
         handles: [Handle(0); SPAWN_MAX_HANDLES],
@@ -125,6 +148,7 @@ pub fn bootstrap() -> Bootstrap {
     boot
 }
 
+#[cfg(not(feature = "std"))]
 impl Bootstrap {
     /// Takes the handle passed as `name`, once: `None` if there is none (or it was taken).
     /// Names are unique: `spawn` refuses two handles under one name (`Invalid`), so a name
@@ -195,10 +219,66 @@ impl Bootstrap {
     }
 }
 
+/// The handles a process was started with, by name, and its start-up message: under `std`,
+/// what `std` read at start (see [`bootstrap`]).
+#[cfg(feature = "std")]
+pub struct Bootstrap {
+    args: Vec<Vec<u8>>,
+    env: Vec<(Vec<u8>, Vec<u8>)>,
+    cwd: Vec<u8>,
+}
+
+/// Under `std`: `std` has read the bootstrap message, so this reads nothing. It notes `std`'s
+/// arguments, environment and working directory as they are now, for
+/// [`Bootstrap::startup`], and [`Bootstrap::take`] asks `std` for handles.
+#[cfg(feature = "std")]
+pub fn bootstrap() -> Bootstrap {
+    use std::os::sumi::ffi::OsStrExt;
+    Bootstrap {
+        args: std::env::args_os().map(|a| a.as_bytes().to_vec()).collect(),
+        env: std::env::vars_os()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect(),
+        cwd: std::env::current_dir()
+            .map(|d| d.as_os_str().as_bytes().to_vec())
+            .unwrap_or_else(|_| b"/".to_vec()),
+    }
+}
+
+#[cfg(feature = "std")]
+impl Bootstrap {
+    /// The handle the process was started with under `name`, from `std::os::sumi::startup`:
+    /// taken once, except the names `std` keeps (`fd:N`, `debug_log`, `job`), which give a
+    /// duplicate each time, and `ns`, which is [`ns::root`]'s (a fresh connection each time).
+    pub fn take(&mut self, name: &str) -> Option<Handle> {
+        use std::os::sumi::handle::IntoRawHandle;
+        if name == "ns" {
+            return ns::root();
+        }
+        std::os::sumi::startup::take(name).map(|h| Handle(h.into_raw_handle()))
+    }
+
+    /// The process's arguments, environment and working directory, as `std` had them when
+    /// [`bootstrap`] was called.
+    pub fn startup(&self) -> Startup<'_> {
+        Startup {
+            args: self.args.iter().map(|a| a.as_slice()).collect(),
+            env: self
+                .env
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect(),
+            cwd: &self.cwd,
+        }
+    }
+}
+
 /// Whether [`Bootstrap::startup`] has logged its warning.
+#[cfg(not(feature = "std"))]
 static STARTUP_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// The debug-log handle the panic handler writes to (0: none), set by [`Bootstrap::take`].
+#[cfg(not(feature = "std"))]
 static PANIC_LOG: AtomicU64 = AtomicU64::new(0);
 
 /// Where [`spawn_thread`] maps the next thread stack (each stack is followed by an unmapped
@@ -368,11 +448,13 @@ pub mod sync {
 
 /// Logs `out of memory` through the panic log handle and ends the process with 101: what the
 /// heap does when it cannot grow.
+#[cfg(not(feature = "std"))]
 pub(crate) fn out_of_memory() -> ! {
     let _ = debug_write(Handle(PANIC_LOG.load(Ordering::Relaxed)), "out of memory");
     exit(101)
 }
 
+#[cfg(not(feature = "std"))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     // `debug_format` builds the line in a fixed buffer (no allocation) and truncates it.

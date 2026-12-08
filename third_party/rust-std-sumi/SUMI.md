@@ -83,15 +83,29 @@ symbols `std`'s TLS code reads: `__tdata_start`, `__tdata_end`, `__tbss_end`, `_
 
 ## Files laid over `library/`
 
-- `std/src/os/sumi/{mod.rs,ffi.rs}`: `std::os::sumi` (unstable `sumi_ext`), for now only
-  `OsStrExt`/`OsStringExt`, mounted from `os/unix/ffi/os_str.rs` (byte strings, as Unix).
+- `std/src/os/sumi/`: `std::os::sumi` (unstable `sumi_ext`):
+  - `ffi.rs`: `OsStrExt`/`OsStringExt`, mounted from `os/unix/ffi/os_str.rs` (byte strings,
+    as Unix).
+  - `handle.rs`: `OwnedHandle` (closes on drop), `RawHandle = u64`, `AsRawHandle`,
+    `FromRawHandle`, `IntoRawHandle`.
+  - `startup.rs`: `take(name)` and `names()`, the handles the process was started with. The
+    names `std` keeps (`fd:0`–`fd:2` or their `:file` forms, `debug_log`, `job`) give a
+    duplicate each time and `ns` a fresh root connection, so `std` goes on using its own;
+    any other is taken once.
+  - `ns.rs`: `open(path, flags)` through `std`'s client (resolved against the working
+    directory), `fresh_root()`.
+  - `log.rs`: `write(level, text)` through `debug_log` (`NotFound` without one).
+  - `interrupt.rs`: `on_interrupt(f)` takes `ctl`, sends `HandlesInterrupts` on it and starts
+    a thread calling `f` for each `Interrupt` until the starter closes it (spec §12.4).
+  - `process.rs`: `CommandExt::{handle, job}` (extra named handles, another job) and
+    `ChildExt::ctl` (the starter's end of the child's `ctl`, borrowed; ruling G14).
 - `std/src/sys/pal/sumi/`: the platform layer. Upstream keeps each feature's code in
   `sys/<feature>/<os>.rs` and only shared items in the PAL (ruling G2); Sumi keeps all its
   files in this one folder and each feature's dispatch arm mounts its file with `#[path]`, so
   the file is that feature's module (it sees the feature's `super`, as upstream's files do).
   - `mod.rs`: `init`/`cleanup` (nothing), `abort_internal`, `unsupported`, the error
-    conversion, the exit codes below; declares the shared modules `futex`, `handle`,
-    `start`, `startup`, `tls`.
+    conversion, the exit codes below; declares the shared modules `futex`, `handle`, `ns`,
+    `start`, `startup`, `stream`, `tls`.
   - `start.rs`: the naked `_start` (clear `rbp`, align the stack, call `start`); `start`
     sets up the main thread's TLS block, reads the start-up message, calls the `main` rustc
     generates, runs the thread-local destructors and `rt::thread_cleanup` (as hermit), flushes
@@ -104,12 +118,12 @@ symbols `std`'s TLS code reads: `__tdata_start`, `__tdata_end`, `__tbss_end`, `_
     at the thread pointer, which `fs` holds and whose first word is its own address. Maps
     the main thread's area, and a new thread's stack with its area above it
     (`ThreadArea`), from `std`'s region (below).
-  - `alloc.rs`, `args.rs`, `env.rs`, `error.rs`, `futex.rs`, `handle.rs`, `paths.rs`,
-    `random.rs`, `stdio.rs`, `thread.rs`, `time.rs`: below.
-  - `fs.rs`, `pipe.rs`, `process.rs`: `include!` upstream's `unsupported.rs` of that feature
-    (Tasks 6–7 replace them). `include!` rather than a nested module: upstream's
-    `unsupported.rs` reaches `super::…` and has `pub(super)` fields its feature's `mod.rs`
-    uses, which a module one level deeper breaks.
+  - `ns.rs`: `std`'s namespace and file protocol client (below), shared by `fs`, `paths`,
+    `process`, `stdio` and `std::os::sumi::ns`.
+  - `stream.rs`: reading and writing a stream end, for `stdio` and `pipe`.
+  - `alloc.rs`, `args.rs`, `env.rs`, `error.rs`, `fs.rs`, `futex.rs`, `handle.rs`,
+    `paths.rs`, `pipe.rs`, `process.rs`, `random.rs`, `stdio.rs`, `thread.rs`, `time.rs`:
+    below.
 
 ## Patches
 
@@ -166,16 +180,69 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   the heap cannot hold it. The process exits rather than run without its handles, which are
   still in the unread message; it cannot log why, since `debug_log` is one of them: its
   supervisor's line (`… crashed (exited with 102)`) is the logged line. `selftest`'s
-  `std_start_out_of_memory` checks it. 141 is Task 6's (a write to a closed stream).
-- **stdio.** `fd:0`, `fd:1`, `fd:2` when the process has them (streams: `stream_write`,
-  waiting on `SIG_WRITABLE`; a read of a closed stream is the end). Without `fd:1` or
-  `fd:2`, whole lines (at most 440 bytes, the log's line length) go to `debug_log` at
-  `LOG_INFO` (stderr too), else nowhere; they are flushed at exit and on abort.
+  `std_start_out_of_memory` checks it. 141 (`EXIT_PIPE_CLOSED`, Unix's 128 + `SIGPIPE`): a
+  write to `fd:1` whose reader is gone ends the process at once and quietly (Review
+  Focus 3), so `yes | head -1` ends as on Unix instead of panicking with "failed printing
+  to stdout"; on `fd:2` or a pipe it is `BrokenPipe`. `std-rules`' `stdout_reader_gone`
+  checks it.
+- **stdio.** `fd:0`, `fd:1`, `fd:2` when the process has them. The name says what the handle
+  speaks (spec §11.4, decided by the builder): `fd:N` is a stream (`stream_read` and
+  `stream_write`, waiting on the signal on `ShouldWait`; a read of a closed stream is the
+  end), `fd:N:file` a file connection (`Read` at an offset `std` keeps; writing is
+  `Unsupported` until plan 7d). Without `fd:1` or `fd:2`, whole lines (at most 440 bytes,
+  the log's line length) go to `debug_log` at `LOG_INFO` (stderr too), else nowhere; they
+  are flushed at exit and on abort.
+- **The namespace client** (`ns.rs`). A path is resolved first, lexically, against the
+  working directory (`sumi_proto::path::join_normalised`): what goes on the wire is
+  absolute and never holds `.` or `..` (Review Focus 4, invariant N1). It is opened from the
+  root of the process's view, the start-up `ns` connection, which `std` keeps. Each `Open`
+  carries the server end of a fresh channel and is written without a lock (one
+  `channel_write` is atomic, and `Open` has no reply on the connection it was written to);
+  its `OnOpen` comes on the new channel, which only the opener holds (ruling G13). So
+  threads opening at once each get their own answer: `std-rules`' `parallel_opens`
+  (Review Focus 5). Requests on an opened connection (`Stat`, `Read`, `ReadDir`, `GetVmo`)
+  carry a fresh `txid`, and a reply with another one is dropped. Waits have no deadline,
+  as a read on Unix; a server that is gone ends them. Statuses map to `ErrorKind`s:
+  `NOT_FOUND` `NotFound`, `NOT_DIR` `NotADirectory`, `BAD_PATH` `InvalidInput`,
+  `ACCESS_DENIED` `PermissionDenied`, `UNSUPPORTED` `Unsupported`, `BUSY` `ResourceBusy`,
+  `TimedOut`'s and `PeerClosed`'s codes `TimedOut` and `BrokenPipe`, others `Other` (ruling
+  G12). Opens use flags 0: the namespace refuses `NODE` on a mount.
+- **Files** (`fs.rs`; read only until plan 7d's `ramfsd`). `File::open` with any write
+  option is `Unsupported`; `read` reads at the file's offset with `Read` (at most 32 KiB a
+  request), `seek` moves it, a directory reads as `IsADirectory`. `metadata` is `Stat`'s
+  size for a file and the kind `OnOpen` gave; `read_dir` reads every `ReadDir` page at once;
+  `canonicalize` is the resolved path; `symlink_metadata` is `metadata` (no links); the
+  writing calls are `Unsupported`.
+- **Pipes** (`pipe.rs`): the two ends of a kernel stream (`stream_create`).
+- **Processes** (`process.rs`). `Command::spawn` resolves the program (a name with `/` as a
+  path, else each `PATH` entry of the child's environment in order), fetches its ELF with
+  `GetVmo`, and spawns it into `CommandExt::job`'s job or the process's own `job`
+  (`Unsupported` without one). The child gets a **fresh** `ns` (`Open("", 0)` on this
+  process's root, never a duplicate: invariant P2), `fd:0`–`fd:2` as its `Stdio` say
+  (inherit: a duplicate of this process's own stream, none if it has none or has a file
+  there, since two holders of one file connection would read each other's replies; null:
+  none; piped: a new stream, one end kept; a `File`: its connection as `fd:N:file`, given
+  away at the first spawn), `ctl` (a new channel, the `Child` keeps the other end), the
+  `CommandExt::handle` handles, and the start-up message (arguments with the program as
+  given first, the environment, the working directory). Its process name, and so its log
+  tag, is the program's file name. `wait` waits for `SIG_EXITED` and reads `process_status`;
+  `try_wait` polls; `kill` is `process_kill`. `ExitStatus::code()` is the exit code, `None`
+  for a killed process. `output` reads stdout and stderr together (stderr on a second
+  thread).
 - **Errors.** A raw OS error is the kernel's negative error code; `ErrorKind`s map from it
   (`error.rs`). `errno` is always 0 (no `errno` on Sumi).
-- **Working directory.** From the start-up message (`/` if none). `chdir` stores an
-  absolute path for now; a relative one is `Unsupported` until Task 6 adds the check that it
-  names a directory.
+- **Working directory.** From the start-up message (`/` if none). `chdir` resolves its path
+  (relative ones too) against it, opens it, and stores it only if it is a directory
+  (`NotADirectory` otherwise).
+- **`sumi-rt` in a `std` program.** A `std` program may link `sumi-rt` with its feature
+  `std` (`std` services keep using `serve`, `call`, `file`, `supervise`, `driver`). That
+  leaves out `sumi-rt`'s `_start`, panic handler and heap: a process has one heap, and two
+  growing from `HEAP_BASE` clash at once (with `sumi-rt`'s heap left in, `std-rules` ends
+  with "memory allocation of 64 bytes failed" before its first case). `sumi_rt::bootstrap()`
+  then reads nothing and asks `std::os::sumi::startup` for handles; `sumi_rt::ns::root()` is
+  a fresh root connection each call. `std-rules` links it, and its `one_heap` checks that a
+  block straight from `std`'s heap is still given apart from the global allocations and
+  `sumi-rt`'s.
 - **Time.** `Instant` and `SystemTime` are `clock_get`'s monotonic time since boot;
   `SystemTime` is `UNIX_EPOCH` plus it until plan 7c's real-time clock.
 - **Threads** (`thread.rs`). `Thread::new` maps one memory object in `std`'s region: the
