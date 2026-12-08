@@ -1,0 +1,141 @@
+//! The keyboard and mouse (opened again when their driver restarts) and the wall clock: a
+//! part of the program (see `main.rs`), moved out of `program.rs` as it was (ruling K25).
+
+use super::*;
+
+impl Display {
+    /// Watches device `i`, or tries it again later.
+    pub(super) fn watch(&mut self, i: usize) {
+        let dev = &mut self.devices[i];
+        let Some(conn) = dev.conn else { return };
+        if let Err(e) = wait_async(conn, SIG_READABLE | SIG_PEER_CLOSED, self.port, dev.key) {
+            let name = dev.name;
+            close(&[conn]);
+            dev.conn = None;
+            self.say(format_args!("cannot watch the {name}: {e:?}"));
+            self.later(i);
+        }
+    }
+
+    /// Tries device `i` again after [`RETRY_NS`].
+    pub(super) fn later(&mut self, i: usize) {
+        self.devices[i].retry_at = Some(deadline_after(RETRY_NS));
+        let at = self.devices.iter().filter_map(|d| d.retry_at).min();
+        let Some(at) = at else { return };
+        let armed = timer_set(self.retry, at).and_then(|()| {
+            if !self.retry_watched {
+                wait_async(self.retry, SIG_SIGNALED, self.port, KEY_RETRY)?;
+                self.retry_watched = true;
+            }
+            Ok(())
+        });
+        if let Err(e) = armed {
+            self.say(format_args!("retry timer: {e:?}"));
+        }
+    }
+
+    /// The retry timer fired: opens each device whose time has come.
+    pub(super) fn retry(&mut self) {
+        self.retry_watched = false;
+        let now = clock_get();
+        for i in 0..self.devices.len() {
+            let dev = &mut self.devices[i];
+            if dev.conn.is_some() || dev.retry_at.is_none_or(|at| at > now) {
+                continue;
+            }
+            dev.retry_at = None;
+            match ns::open(self.view, dev.path, 0, deadline_after(REOPEN_NS)) {
+                Ok((conn, _)) => {
+                    dev.conn = Some(conn);
+                    dev.failure_said = false;
+                    let name = dev.name;
+                    self.say(format_args!("{name} open again"));
+                    self.watch(i);
+                }
+                Err(status) => {
+                    // Said once an outage: its input is lost until the device opens (D7).
+                    if !dev.failure_said {
+                        dev.failure_said = true;
+                        let (name, path) = (dev.name, dev.path);
+                        self.say(format_args!(
+                            "cannot open the {name} again ({path}: {}); trying again",
+                            StatusName(status)
+                        ));
+                    }
+                    self.later(i);
+                }
+            }
+        }
+    }
+
+    /// Reads device `i`'s queued events into the state; watches it again, or, if its driver
+    /// closed it, tries it again later.
+    pub(super) fn input(&mut self, i: usize) {
+        let Some(conn) = self.devices[i].conn else {
+            return;
+        };
+        let mut handles = [Handle(0); MSG_MAX_HANDLES];
+        let mut closed = false;
+        for _ in 0..READS_PER_WAKE {
+            let mut info = MsgInfo::default();
+            match channel_read(conn, &mut self.buf, &mut handles, &mut info) {
+                Ok(()) => {
+                    close(&handles[..(info.handles as usize).min(MSG_MAX_HANDLES)]);
+                    let msg = &self.buf[..(info.bytes as usize).min(self.buf.len())];
+                    if let Ok(events) = Events::decode(msg) {
+                        for e in &events.events {
+                            self.state.input(e);
+                        }
+                    }
+                }
+                Err(Error::ShouldWait) => break,
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed {
+            close(&[conn]);
+            self.devices[i].conn = None;
+            let name = self.devices[i].name;
+            self.say(format_args!("the {name} closed; opening it again"));
+            self.later(i);
+        } else {
+            self.watch(i);
+        }
+    }
+}
+
+/// Opens `path` (waiting up to [`OPEN_NS`] for it), logging `<name> open` or why not.
+pub(super) fn open_device(log: Handle, view: Handle, path: &str, name: &str) -> Option<Handle> {
+    match ns::open_wait(view, path, 0, deadline_after(OPEN_NS)) {
+        Ok((conn, _)) => {
+            let _ = debug_format(log, format_args!("{name} open"));
+            Some(conn)
+        }
+        Err(s) => {
+            let _ = debug_format(log, format_args!("cannot open {path}: {}", StatusName(s)));
+            None
+        }
+    }
+}
+
+/// The wall clock: `/dev/rtc0` is waited for (so `std`'s one read finds it), then
+/// `SystemTime::now()` reads it. Unix seconds, and the monotonic time they were read at.
+pub(super) fn wall_clock(log: Handle, view: Handle) -> (i64, u64) {
+    match ns::open_wait(view, "/dev/rtc0", 0, deadline_after(OPEN_NS)) {
+        Ok((conn, _)) => close(&[conn]),
+        Err(s) => {
+            let _ = debug_format(
+                log,
+                format_args!("cannot open /dev/rtc0: {}", StatusName(s)),
+            );
+        }
+    }
+    let mono = clock_get();
+    let wall = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    (wall, mono)
+}
