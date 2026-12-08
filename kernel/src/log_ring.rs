@@ -226,9 +226,11 @@ pub struct Read {
     pub full: bool,
 }
 
-/// [`read`], also saying whether it stopped for room.
-pub fn read_records(from_seq: u64, out: &mut [u8]) -> Read {
-    let end = published();
+/// [`read`], also saying whether it stopped for room, and reading no record at or past
+/// `until` (a log reader passes what was published when its call began, so a writer that keeps
+/// pace cannot keep one call going; `u64::MAX`: everything published).
+pub fn read_records(from_seq: u64, until: u64, out: &mut [u8]) -> Read {
+    let end = published().min(until);
     let mut seq = from_seq.max(end.saturating_sub(LOG_SLOTS as u64));
     let mut bytes = 0;
     let mut slot = [0u8; LOG_SLOT_BYTES];
@@ -260,7 +262,7 @@ pub fn read_records(from_seq: u64, out: &mut [u8]) -> Read {
 /// Focus 1): the reader sees a gap. Takes no lock.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // readers use `read_records`
 pub fn read(from_seq: u64, out: &mut [u8]) -> (usize, u64) {
-    let read = read_records(from_seq, out);
+    let read = read_records(from_seq, u64::MAX, out);
     (read.bytes, read.next)
 }
 

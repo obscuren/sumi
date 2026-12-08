@@ -168,24 +168,36 @@ impl LogReader {
     /// Copies whole records from the cursor, as many as fit in `len` bytes, passing them to
     /// `sink` in rounds of at most 4 KiB (`sink(offset, bytes)`: where in the caller's buffer
     /// they go), then moves the cursor past them; returns the bytes passed. A record the ring
-    /// overwrote is skipped (a gap). `Invalid` if the next record does not fit in `len`; an
-    /// error from `sink` (a fault) is returned as it is, and the cursor stays where it was.
-    /// If another read of this reader moved the cursor meanwhile, it reads again from there.
-    /// Takes no lock; interrupts stay on.
+    /// overwrote is skipped (a gap). `Invalid` if the next record does not fit in `len` (then
+    /// `sink` is not called); an error from `sink` (a fault) is returned as it is, and the
+    /// cursor stays where it was. If another read of this reader moved the cursor meanwhile,
+    /// it reads again from there.
+    ///
+    /// One call reads no record published after it began: it reads up to the ring's
+    /// `published` as it was on entry, however fast writers on other cores log meanwhile, so
+    /// it ends after at most the ring's worth of records it could have read then (at most
+    /// `LOG_SLOTS`, a gap skipping any older), and a later call reads the rest. A retry
+    /// after another read moved the cursor reads less again, and none once the cursor has
+    /// passed that point. Takes no lock; interrupts stay on.
     pub fn read(
         &self,
         len: usize,
         mut sink: impl FnMut(usize, &[u8]) -> Result<(), Error>,
     ) -> Result<usize, Error> {
         let mut bounce = [0u8; BOUNCE_BYTES];
+        // What this call reads up to, and no further (see above).
+        let until = log_ring::published();
         loop {
             // Acquire: pairs with the Release of the read that moved it here.
             let start = self.cursor.load(Ordering::Acquire);
+            if start >= until {
+                return Ok(0);
+            }
             let mut next = start;
             let mut done = 0;
             loop {
                 let room = (len - done).min(BOUNCE_BYTES);
-                let read = log_ring::read_records(next, &mut bounce[..room]);
+                let read = log_ring::read_records(next, until, &mut bounce[..room]);
                 if read.bytes > 0 {
                     sink(done, &bounce[..read.bytes])?;
                     done += read.bytes;
@@ -450,5 +462,74 @@ pub(crate) mod tests {
         drop((readers, again));
         assert!(!any_alive());
         assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    /// Set to stop [`keep_logging`].
+    static STOP_LOGGING: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    /// Appends records without a pause until told to stop, or for at most 10 s.
+    fn keep_logging() {
+        let start = crate::time::nanos_since_boot();
+        let mut i = 0u64;
+        while !STOP_LOGGING.load(Ordering::SeqCst)
+            && crate::time::nanos_since_boot() - start < 10 * SECOND
+        {
+            append(
+                crate::time::nanos_since_boot(),
+                LOG_INFO,
+                0,
+                0,
+                "keep-pace",
+                &alloc::format!("record {i}"),
+            );
+            i += 1;
+        }
+    }
+
+    ktest!(read_ends_while_a_writer_keeps_pace, {
+        // One read call reads at most up to what was published when it began (as a stream
+        // call moves at most one ring's worth): a writer on another core logging without a
+        // pause cannot keep it going. Each round of this read sleeps 1 ms, far slower than the
+        // writer, so a read that went on until it caught up would run until the writer
+        // stopped (10 s); this one ends within 2 s, and reads no record published after its
+        // first round began.
+        use crate::arch::x86_64::{percpu, smp};
+        assert!(smp::cores() >= 2, "needs a second core for the writer");
+        let reader = LogReader::new().expect("room for a reader");
+        drain(&reader);
+        STOP_LOGGING.store(false, Ordering::SeqCst);
+        let there = interrupts::without_interrupts(|| (percpu::index() + 1) % smp::cores());
+        let id = crate::sched::spawn_kernel_on(there, keep_logging, "keep-pace").expect("a thread");
+        let before = log_ring::published();
+        while log_ring::published() < before + 100 {
+            crate::sched::sleep(1_000_000);
+        }
+        let mut first_round = None;
+        let mut last_seq = 0;
+        let start = crate::time::nanos_since_boot();
+        let n = reader
+            .read(1 << 30, |_, bytes| {
+                first_round.get_or_insert_with(log_ring::published);
+                let mut rest = bytes;
+                while let Some((record, size)) = LogRecord::parse(rest) {
+                    last_seq = record.seq;
+                    rest = &rest[size..];
+                }
+                crate::sched::sleep(1_000_000);
+                Ok(())
+            })
+            .expect("the read succeeds");
+        let took = crate::time::nanos_since_boot() - start;
+        STOP_LOGGING.store(true, Ordering::SeqCst);
+        crate::sched::join(id);
+        crate::klog::kinfo!(tag: "ktest", "read_ends_while_a_writer_keeps_pace: {n} bytes in {took} ns");
+        let first_round = first_round.expect("records to read");
+        assert!(took < 2 * SECOND, "one read took {took} ns");
+        assert!(
+            last_seq < first_round,
+            "read record {last_seq}, published after its first round began ({first_round})"
+        );
+        drop(reader);
     });
 }

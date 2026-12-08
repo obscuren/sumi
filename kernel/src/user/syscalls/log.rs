@@ -86,9 +86,12 @@ pub(super) fn log_reader_create(source: u64) -> Result<u64, Error> {
 }
 
 /// `log_read(reader, buf, len)`: copies the records `reader` (which needs `READ`) has not read
-/// to `buf`, as many whole ones as fit in `len` bytes, and moves the reader past them
-/// ([`LogReader::read`]); returns the bytes written. `Fault` if `buf` is not writable user
-/// memory (the reader does not move); `Invalid` if `len` cannot hold the next record.
+/// to `buf`, as many whole ones as fit in `len` bytes and were logged before the call began, and
+/// moves the reader past them ([`LogReader::read`]); returns the bytes written. Errors, in
+/// order, after the handle's: `Fault` if the range leaves user space; `Invalid` if `len` cannot
+/// hold the next record (nothing is copied); `Fault` if a copy to `buf` faults, so an unwritable
+/// buffer is only found out when there is a record to copy (with nothing new, 0). The reader does
+/// not move on an error.
 pub(super) fn log_read(reader: u64, buf: u64, len: u64) -> Result<u64, Error> {
     let h = handle_arg(reader)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;

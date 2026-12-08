@@ -675,11 +675,15 @@ pub const SYS_LOG_READER_CREATE: u64 = 63;
 /// bytes, and moves the reader past them; returns the bytes written (0 if there is nothing
 /// new). A record the ring overwrote before the reader got to it is missing: the reader sees a
 /// gap in the sequence numbers, never a record half old and half new. A buffer of
-/// [`LOG_RECORD_MAX`] bytes always holds the next record.
+/// [`LOG_RECORD_MAX`] bytes always holds the next record. One call reads no record logged after
+/// it began, however fast others log meanwhile: the next call reads those.
 ///
-/// Errors, in order: for `reader` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `buf`
-/// is not writable user memory (then the reader does not move); `Invalid` if `len` cannot hold
-/// the next record.
+/// Errors, in order: for `reader` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if
+/// `buf..buf + len` leaves user space; `Invalid` if `len` cannot hold the next record (nothing
+/// is written); `Fault` if `buf` is not writable user memory where a record is written. A
+/// buffer that is not writable is only found out by writing to it: with nothing new to read
+/// the call returns 0, and with a next record too long for `len` it is `Invalid`. On either
+/// error the reader does not move.
 pub const SYS_LOG_READ: u64 = 64;
 /// `log_panic_report(source, buf, len)`: copies the report the kernel kept from a panic in the
 /// last boot (the text of its panic page, UTF-8, lines ended by `\n`; what `bootlog --panic`
