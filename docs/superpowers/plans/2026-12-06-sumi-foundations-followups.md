@@ -274,13 +274,26 @@ Against the targets: a ×6 frame 3.7 ms (target ≤ 20 ms), a full-screen scroll
 - Only the measurement's boot runs at 1920×1200 (pre-flight ruling F17 as amended): xtask's `resolution:` for a `ktest=` boot of `blit_cost` (the `blit-cost` boot of `cargo xtask test`, and `cargo xtask ktest`); every other boot keeps OVMF's 1280×800, which the normal boot check now pins (`fb  1280x800`). OVMF set the mode Limine asked for; QEMU's `-device VGA,xres=…` fallback was not needed. The full test boot skips `blit_cost` with a line saying so. Suite time: 60.3 s before, 49.3 s after (the boots 39.2 s and 38.4 s; the full ktest boot remains the longest, the `blit-cost` boot takes 2.7 s beside it).
 - `test_hooks::framebuffer_object` (ktest builds) maps the framebuffer as a physical object, bypassing `kernel_owns` (invariant X3's noted exception); Task 5's framebuffer object replaces it and `blit_cost` moves to `framebuffer_claim`.
 
+**What phase 7a built** (branch `phase7`, 2026-12-08; invariants "As of" lists the entries each task touched). The kernel stage under phase 7's consoles:
+- Task 1, copy cost: `sumi-blit` and the `blit_cost` measurement (ae9d028); copy, as planned (above).
+- Task 2, renames: `mizu`, `bunchin`, `ma`, `fudebako` became `init`, `supervisor`, `nsd`, `devd` (5fa61bf).
+- Task 3, a bounded kernel heap: size-class slabs and a buddy allocator, every operation at most 31 steps; L7 names no exception any more (aa5497d; a8d414a charges jobs the rounded block). **The heap item under "Left open by the hardening round" is closed by this task's code** (its text above is struck through with the commit), not by Task 9.
+- Task 3b, per-job slab pages: a job owns its slab pages and is charged them up front; kernel stacks and a dead job's reserve handled at once (c4a461c, 3358bed).
+- Task 4, the log ring: 512 slots, levels, unforgeable tags, log readers, `log_write`, `log_reader_create`, `log_read` (695dda7; f439f3a: one time per message, no control characters in process names).
+- Task 5, the framebuffer object: one claim, handover and take-back, the surface contract validated (b37d409; 735f0a0: the claim ends exactly once, no byte mapped past the screen).
+- Task 6, the panic page: one report page, `sumi.panic=`, the restart paths and the report kept across a warm restart (a0b00a0; 1fbc6dd: the keyboard is drained before the wait, nested panics restart).
+- Task 7, the stream object that pipes are built on (d04e5e9; 039a5a3: one call moves at most one ring's worth).
+- Task 8, job suspend tokens (f5ae852; df999e2: each core nudged once; 7cbb8e5: a batched kill runs at the kernel level to its end; 53bda0a: a kill is raised before it marks anything).
+- Closed in the follow-ups by 7a: the surface contract, `debug_write`'s sanitising gaps and job suspend (each struck through above). Still open: the "Open gaps" in `docs/invariants.md` that Tasks 6 to 8 added (B13's fixed page address under QEMU only, and the rest listed there).
+- **Open, for 7c or later: the kept panic report is cut at 4064 bytes** (the page's text, B13), so `bootlog --panic` can lose most of the "last log lines" when the records are long. Either raise the kept size (more than one page), or print the report's fixed head first and keep fewer, shorter records.
+
 **Host tests: `cargo test`, not `cargo test --workspace`** (final review, Recommendation 3). `cargo test --workspace` does not build on the host: `sumi-rt` (and every user program on it) is target-only, with x86 `asm!`. The host check is plain `cargo test`, which runs the workspace's `default-members` (the `crates/sumi-*` and xtask); `cargo xtask test` runs exactly that. Either make `--workspace` work (exclude the target-only crates) or word the instructions as `cargo test`. Since the hardening round (2376f42), `cargo xtask test` runs its QEMU boots in parallel, at most 3 at once (`--jobs <n>`; `--jobs 1` runs them one after another) and reports each boot's time, and `cargo xtask ktest <name> --repeat <n>` runs one ktest n times in one boot: the suite went from about 112 s to about 45 s.
 
-**The framebuffer's surface contract is not validated.** Check `width <= stride`, the shift ranges, and `2*margin` overflow. A quirky framebuffer would panic at boot.
+~~**The framebuffer's surface contract is not validated.** Check `width <= stride`, the shift ranges, and `2*margin` overflow. A quirky framebuffer would panic at boot.~~ **Built in phase 7a Task 5** (b37d409): `boot::Framebuffer::validate` checks the contract, and `klog` treats a framebuffer that breaks it as no framebuffer (B8).
 
-**`debug_write` sanitizing gaps**
-- A literal backslash isn't escaped, so the text `\x0a` looks the same as an escaped newline.
-- The Zl, Zp and Cf characters (bidi overrides) pass through.
+~~**`debug_write` sanitizing gaps**~~ **Built in phase 7a Task 4** (695dda7; B10): the text of every log record is sanitised further, so a backslash is escaped (the text `\x0a` no longer looks like an escaped newline) and line and paragraph separators and format characters (bidi overrides) are escaped too.
+- ~~A literal backslash isn't escaped, so the text `\x0a` looks the same as an escaped newline.~~
+- ~~The Zl, Zp and Cf characters (bidi overrides) pass through.~~
 
 **Font and console test gaps**
 - No test pins the blend endpoints.
@@ -295,7 +308,7 @@ Against the targets: a ×6 frame 3.7 ms (target ≤ 20 ms), a full-screen scroll
 **For plan 7c: the log-reader cap is system-wide** (phase 7a Task 4 review, Minor 1). At most 16 log readers (`LOG_READERS_MAX`) are alive in the whole system, whoever made them, so `/svc/log` must not mint one kernel reader per client: any user running `bootlog` could then use up all 16 and lock out `logscreen` and the rest. Share the service's readers among its clients, or make the cap per holder of the log source, before the source reaches anything that serves users.
 
 **Moved here from phase 6** (spec §16)
-- **Job suspend** (spec §3.5) is not built. Its first users are the shell's job control (Ctrl+Z) and the debugger; nothing in phase 6 needed it.
+- ~~**Job suspend** (spec §3.5) is not built. Its first users are the shell's job control (Ctrl+Z) and the debugger; nothing in phase 6 needed it.~~ **Built in phase 7a Task 8** (f5ae852, df999e2, 7cbb8e5, 53bda0a): job suspend tokens (J12; S11, L5, L6, L7 amended). The shell's job control (7c) is its first user.
 - ~~**An admin check on `/svc/devices` `Restart`**, once accounts exist (spec §13.1). In phase 6 anyone whose namespace holds `/svc/devices` may restart a driver.~~ **Done in the hardening round (f0f0690)** as a capability: agenda (d) above.
 
 **Found in phase 6**: the console font has no glyph for `→` or `…`, which `fudebako` and `devdemo` log (`fudebako  i8042 → /dev/kbd0 /dev/mouse0`, `devdemo  blk0: 8192 sectors, sector 0 "SUMI…"`): the framebuffer shows a replacement mark; serial shows them.
