@@ -10,12 +10,16 @@
 //! 2. Serves the nodes `tmp` and `home` its supervisor publishes (`NODE` opens on `outgoing`).
 //!    The namespace service forwards each client's open on such a node connection with the
 //!    client's stamp, which is trusted there (plan 7d Task 1); the connection it makes acts as
-//!    that stamp's uid, gid and groups for every request on it. An open without a trusted
-//!    stamp (on any other connection) acts as `nobody` (uid 65534). Root is not special
-//!    (N10): every check is `sumi_ramfs::check`'s owner, group and mode rule (invariant F1).
+//!    that stamp's uid, gid and groups for every request on it, and so does every connection
+//!    opened on it in turn (`Who::for_open`, ruling T3-I1): a held directory connection is its
+//!    opener's capability. Only a connection that never had a stamped identity (a node open
+//!    `nsd` forwarded without one) acts as `nobody` (uid 65534). Root is not special (N10):
+//!    every check is `sumi_ramfs::check`'s owner, group and mode rule (invariant F1).
 //! 3. Each owner may hold a quarter of the cap (`sumi_ramfs::CAP_FRAMES`, its config's
-//!    `frames`) and 65 536 nodes; past it the answer is `NO_SPACE` (invariant F2). The first
-//!    time a user reaches it is logged.
+//!    `frames`) in bytes, pages and nodes' metadata both, and 65 536 nodes; past it the answer
+//!    is `NO_SPACE` (invariant F2). The first time a user reaches it is logged. Before each
+//!    open and request the heap's room is probed (`sumi_ramfs::heap_room`): a heap that cannot
+//!    grow answers `NO_SPACE` rather than aborting the service (ruling T3-I2).
 //!
 //! Requests: a directory connection answers `ReadDir`, `Stat`, `Mkdir`, `Unlink`, `Rename` and
 //! `SetMode`; a file connection `Stat`, `Read` (if it was opened by someone who may read),
@@ -37,7 +41,7 @@ use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{
     BAD_MESSAGE, NO_SPACE, NOT_DIR, NOT_FOUND, OK, Status, UNSUPPORTED, from_error, kind,
 };
-use sumi_ramfs::{CAP_FRAMES, Fs, Ino, Limits, Who};
+use sumi_ramfs::{CAP_FRAMES, Fs, Ino, Limits, Who, heap_room};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
     Error, Handle, MsgInfo, bootstrap, call, deadline_after, debug_format, debug_write,
@@ -269,11 +273,13 @@ impl Handler for Ramfsd {
                 if base.kind != kind::DIR {
                     return Err(NOT_DIR);
                 }
-                // The trusted stamp (on a node connection), else nobody.
-                let who = open.on_behalf_of.map_or_else(Who::nobody, Who::from_stamp);
+                // The trusted stamp on a node connection; else the held connection's own.
+                let who = Who::for_open(&base.who, base.node, open.on_behalf_of);
                 (base.ino, who, false)
             }
         };
+        // The connection's entry (here and in the server) comes from a block given back.
+        heap_room()?;
         if node {
             self.conns.insert(
                 open.conn,
@@ -316,7 +322,11 @@ impl Handler for Ramfsd {
         };
         // Taken out while it is served, so the tree can be changed; put back after.
         let c = self.conns.remove(&conn)?;
-        let reply = if c.node {
+        // The reply's buffers come from a block given back (a heap that cannot grow:
+        // `NO_SPACE`, never an abort).
+        let reply = if let Err(s) = heap_room() {
+            Reply::status(&header, s)
+        } else if c.node {
             Reply::status(&header, UNSUPPORTED)
         } else if c.kind == kind::DIR {
             self.dir_request(&c, &header, msg)
@@ -498,7 +508,7 @@ fn main() -> ExitCode {
         log,
         format_args!(
             "{homes} homes; {} MiB and {} files per user",
-            limits.user_pages * sumi_ramfs::PAGE as u64 >> 20,
+            limits.user_bytes >> 20,
             limits.user_inodes
         ),
     );

@@ -1148,11 +1148,13 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
 /// (`user/testconf/accounts`: root, `test` and `guest`), `ramfsd` makes their homes, and
 /// `verifytest` checks `test`'s password right (uid 1000) and wrong (`AccessDenied`) on the
-/// verify connection and finds the hash file nowhere under `/boot` (invariant A1).
+/// verify connection and finds the hash file nowhere under `/boot` (invariant A1). The
+/// fixture's password appears in no line of the boot (A1, ruling T4-I1).
 ///
 /// Then the login service (plan 7d Task 4): each console hands its session to `logind`, whose
 /// dialogue marks its screen `login` (invariant D8) before the prompt. On console 2 a wrong
-/// password prints `login incorrect` no sooner than 2 s after Return; the right one starts
+/// password prints `login incorrect` no sooner than 2 s after Return, and the password typed
+/// as the name is logged as `unknown user` (ruling T4-I1); the right one starts
 /// `test`'s session (`test logged in on 2 (session 1)`), whose screen is marked `none` and
 /// shows the user. In it, `sessiontest` (the fixture's shell; what it answers reaches the log
 /// through `checker`) shows the start-up environment, finds no log handle (invariant A4) and
@@ -1163,12 +1165,20 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// again (ruling K20). On console 3 `guest` logs in, fills its quarter of `ramfsd` (`filler`,
 /// Review Focus 5 `ramfs_user_limit`) and is refused `CHANGE_OWN` with a wrong old password
 /// (ruling K13); `stdfs after` then writes as `test`. Nothing in a session wrote to the system
-/// log (`no session records`). Last, `test`'s shell crashes: its session ends and console 2's
-/// login prompt comes back, marked (Review Focus 2).
+/// log (`no session records`). Last, `test`'s shell crashes holding console 2 in raw mode, then
+/// (after a second login) borrowing its screen: each time its session ends and the login
+/// prompt comes back, marked, and reads the next login's lines in canonical mode (Review
+/// Focus 2, ruling T4-I4).
 ///
 /// Each password check of a login logs `accountd  verify took N ms`: N over 2000 fails the
 /// boot, over 800 is a warning (ruling T2-I2).
 const LOGIN_BOOT: &[qemu::Step] = &[
+    // Invariant A1 (ruling T4-I1): the fixture's password is in no line of the boot, whatever
+    // is typed where.
+    qemu::Step::Forbid {
+        tag: "",
+        text: "sumi-test-password",
+    },
     qemu::Step::Expect {
         tag: "nsd",
         text: "namespace up",
@@ -1249,6 +1259,14 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "logind",
         text: "login incorrect for test on 2",
     },
+    // Ruling T4-I1: a password typed as the name is never logged; a name with no account is
+    // `unknown user`.
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Type("x\n"),
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "login incorrect for unknown user on 2",
+    },
     qemu::Step::Type("test\n"),
     qemu::Step::Type("sumi-test-password\n"),
     qemu::Step::ExpectAtMost {
@@ -1256,6 +1274,12 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         text: "verify took",
         max: LOGIN_CHECK_MS_MAX,
         warn: Some(LOGIN_CHECK_MS_WARN),
+    },
+    // Ruling T4-I2: the session's app, from its probe's stamp (`SESSION_OF`), is known before
+    // the shell starts.
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "session 1 is app ",
     },
     qemu::Step::Expect {
         tag: "logind",
@@ -1269,11 +1293,6 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "dispd",
         text: "screen 2 user test",
-    },
-    // The session's app, from its probe's stamp (`SESSION_OF`).
-    qemu::Step::Seen {
-        tag: "logind",
-        text: "session 1 is app ",
     },
     // Review Focus 3: nothing in the session marks the screen (until its shell crashes).
     qemu::Step::Forbid {
@@ -1379,6 +1398,10 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     },
     qemu::Step::Expect {
         tag: "logind",
+        text: "session 2 is app ",
+    },
+    qemu::Step::Expect {
+        tag: "logind",
         text: "guest logged in on 3 (session 2)",
     },
     qemu::Step::Expect {
@@ -1431,13 +1454,19 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "no session records",
     },
-    // Review Focus 2 `shell_crash_returns_login`: the session ends, the console hangs up and
-    // the login prompt comes back, marked.
+    // Review Focus 2 `shell_crash_returns_login` (ruling T4-I4): the shell crashes while it
+    // holds the console in raw mode; the session ends, the console hangs up and the login
+    // prompt comes back, marked, and reads a typed line in canonical mode: a second login.
     qemu::Step::Allow {
         tag: "dispd",
         text: "screen 2 mark login",
     },
-    qemu::Step::Type("crash\n"),
+    qemu::Step::Type("crash raw\n"),
+    // `checker` looks every 200 ms: the answer may come after the session's end.
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "raw set",
+    },
     qemu::Step::Expect {
         tag: "logind",
         text: "session 1 ended",
@@ -1445,6 +1474,49 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "dispd",
         text: "screen 2 mark login",
+    },
+    qemu::Step::Type("test\n"),
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::ExpectAtMost {
+        tag: "accountd",
+        text: "verify took",
+        max: LOGIN_CHECK_MS_MAX,
+        warn: Some(LOGIN_CHECK_MS_WARN),
+    },
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "test logged in on 2 (session 3)",
+    },
+    // The same while it borrows the screen: the borrow ends with it.
+    qemu::Step::Type("crash borrow\n"),
+    // `checker` looks every 200 ms: the answer may come after the session's end.
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "borrowing",
+    },
+    qemu::Step::Seen {
+        tag: "dispd",
+        text: "borrow on 2 ended",
+    },
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "session 3 ended",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "screen 2 mark login",
+    },
+    qemu::Step::Type("test\n"),
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::ExpectAtMost {
+        tag: "accountd",
+        text: "verify took",
+        max: LOGIN_CHECK_MS_MAX,
+        warn: Some(LOGIN_CHECK_MS_WARN),
+    },
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "test logged in on 2 (session 4)",
     },
 ];
 
@@ -2372,9 +2444,9 @@ mod tests {
         }
     }
 
-    /// Rulings K12 and T2-I2: the login boot fails each of its three bounded password checks
-    /// (`test`'s and `guest`'s logins, `guest`'s `CHANGE_OWN`) past 2000 ms and warns past
-    /// 800 ms.
+    /// Rulings K12 and T2-I2: the login boot fails each of its five bounded password checks
+    /// (`test`'s three logins, `guest`'s login and its `CHANGE_OWN`) past 2000 ms and warns
+    /// past 800 ms.
     #[test]
     fn the_login_boot_bounds_each_check() {
         let bounds: Vec<(u64, Option<u64>)> = LOGIN_BOOT
@@ -2389,7 +2461,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(bounds, [(2000, Some(800)); 3]);
+        assert_eq!(bounds, [(2000, Some(800)); 5]);
     }
 
     #[test]

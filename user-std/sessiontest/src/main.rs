@@ -15,6 +15,10 @@
 //! - `fake`: runs `/boot/bin/fakelogin` in front (its streams are this program's), then
 //!   answers `fake ended (<status>)`.
 //! - `crash`: faults (Review Focus 2: the login prompt comes back).
+//! - `crash raw`: sets raw mode on its job (`SET_MODES` on `tty:job`), answers `raw set`, then
+//!   faults with the console still raw; `crash borrow`: borrows the screen (`BORROW` on
+//!   `tty:job`), answers `borrowing`, then faults with the borrow held (Review Focus 2,
+//!   ruling T4-I4: the next login prompt reads a line in canonical mode).
 //! - `exit`: exits with 0 (so does the end of the input).
 //! - anything else, `<program> <args…>`: runs `/boot/bin/<program>` (found through `PATH`) in
 //!   the session's job and answers each line it prints (stdout and stderr) as
@@ -30,12 +34,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::sumi::startup;
 use std::process::{Command, ExitCode, Stdio};
 
-use sumi_abi::{JOB_NEW_APP, JobLimits};
+use sumi_abi::{JOB_NEW_APP, JobLimits, MSG_MAX_HANDLES};
 use sumi_proto::accounts::{ChangeOwn, Me, UserReply};
 use sumi_proto::header::Header;
-use sumi_proto::{Status, from_error};
+use sumi_proto::screen::{self, ASPECT_SQUARE, FORMAT_32};
+use sumi_proto::term::{self, Modes, SetModes};
+use sumi_proto::{OK, Status, from_error};
 use sumi_rt::supervise::StatusName;
-use sumi_rt::{Error, Handle, call, deadline_after, handle_close, job_create, ns};
+use sumi_rt::{Error, Handle, call, deadline_after, handle_close, job_create, ns, quota_create};
 
 const SECOND: u64 = 1_000_000_000;
 /// How long a request to `accountd` may take (`CHANGE_OWN` checks the old password).
@@ -188,6 +194,65 @@ fn fake(out: &mut Out) {
     }
 }
 
+/// `SET_MODES` raw on the job connection `tty`.
+fn set_raw(tty: Handle) -> Result<(), String> {
+    let reply = ask(tty, encode(|b| SetModes { modes: Modes::RAW }.encode(b))?)?;
+    match status_of(&reply) {
+        OK => Ok(()),
+        s => Err(format!("SetModes: {}", StatusName(s))),
+    }
+}
+
+/// `BORROW` of a 320×200 picture on the job connection `tty` (its quota of the session's
+/// job): the handles it gave, kept until the crash.
+fn borrow(tty: Handle) -> Result<Vec<Handle>, String> {
+    let quota = quota_create(128).map_err(|e| format!("quota: {e:?}"))?;
+    let mut request = encode(|b| {
+        term::Borrow(screen::Borrow {
+            width: 320,
+            height: 200,
+            format: FORMAT_32,
+            aspect: ASPECT_SQUARE,
+        })
+        .encode(b)
+    })?;
+    let mut reply = vec![0u8; 256];
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let info = call(
+        tty,
+        &mut request,
+        &[quota],
+        &mut reply,
+        &mut handles,
+        deadline_after(ANSWER_NS),
+    )
+    .map_err(|e| format!("Borrow: {e:?}"))?;
+    reply.truncate(info.bytes as usize);
+    let got = (info.handles as usize).min(MSG_MAX_HANDLES);
+    match term::Borrowed::decode(&reply) {
+        Ok(_) => Ok(handles[..got].to_vec()),
+        Err(_) => Err(format!("Borrow: {}", StatusName(status_of(&reply)))),
+    }
+}
+
+/// `crash raw` and `crash borrow`: the console held, then the fault.
+fn crash_holding(out: &mut Out, how: &str) {
+    let Some(tty) = startup::take("tty:job").map(raw) else {
+        return out.answer("FAILED: no tty:job");
+    };
+    let held = match how {
+        "raw" => set_raw(tty).map(|()| "raw set"),
+        _ => borrow(tty).map(|_kept| "borrowing"),
+    };
+    match held {
+        Ok(answer) => {
+            out.answer(answer);
+            crash()
+        }
+        Err(why) => out.answer(&format!("FAILED: crash {how}: {why}")),
+    }
+}
+
 fn crash() -> ! {
     // SAFETY: none: this faults, on purpose; the kernel ends the process.
     unsafe {
@@ -245,6 +310,7 @@ fn main() -> ExitCode {
             },
             ["fake"] => fake(&mut out),
             ["crash"] => crash(),
+            ["crash", how @ ("raw" | "borrow")] => crash_holding(&mut out, how),
             words => run(&mut out, words),
         }
     }

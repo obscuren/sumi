@@ -27,7 +27,7 @@ use sumi_rt::{
     stream_read, stream_write, timer_create, timer_set, wait_async,
 };
 
-use crate::program::{KEYS_PER_CONSOLE, Logind, Read, close, encode, read, status_of};
+use crate::program::{Check, KEYS_PER_CONSOLE, Logind, Read, close, encode, read, status_of};
 use crate::session::Session;
 
 /// The kinds of a console's port keys.
@@ -458,25 +458,28 @@ impl Logind {
                     password: &password.0,
                 }
                 .encode(&mut buf);
-                // A name or password too long for the request is simply wrong.
-                let Ok(len) = encoded else {
-                    return Some(Fed::Verified {
-                        check,
-                        verdict: Verdict::Denied,
-                    });
+                let check = Check {
+                    id,
+                    check,
+                    name: Zeroizing::new(name),
                 };
-                match self.verify(&mut buf[..len]) {
-                    Ok(txid) => {
-                        self.checks
-                            .insert(txid, crate::program::Check { id, check });
-                    }
-                    Err(why) => {
-                        return Some(Fed::Verified {
-                            check,
-                            verdict: Verdict::Failed(why),
-                        });
-                    }
-                }
+                // A name or password too long for the request is simply wrong.
+                let refused = match encoded {
+                    Err(_) => Verdict::Denied { known: false },
+                    Ok(len) => match self.verify(&mut buf[..len]) {
+                        Ok(txid) => {
+                            self.checks.insert(txid, check);
+                            return None;
+                        }
+                        Err(why) => Verdict::Failed { why, known: false },
+                    },
+                };
+                // Given now (queued) if the name cannot be looked up.
+                let (check, verdict) = self.look_up(check, refused)?;
+                return Some(Fed::Verified {
+                    check: check.check,
+                    verdict,
+                });
             }
             Action::Wait(ns) => {
                 let timer = match c.timer {
@@ -521,8 +524,9 @@ impl Logind {
         None
     }
 
-    /// `accountd` answered the check `check` (or could not).
-    pub fn check_answered(&mut self, check: crate::program::Check, reply: Result<Vec<u8>, String>) {
+    /// `accountd` answered the check `check` (or could not): a refusal waits for the lookup of
+    /// its name (ruling T4-I1).
+    pub fn check_answered(&mut self, check: Check, reply: Result<Vec<u8>, String>) {
         let verdict = match reply {
             Ok(reply) => match VerifyReply::decode(&reply) {
                 Ok(v) => {
@@ -540,12 +544,27 @@ impl Logind {
                     }
                 }
                 Err(_) => match status_of(&reply) {
-                    s if s == from_error(Error::AccessDenied) => Verdict::Denied,
-                    s => Verdict::Failed(format!("{}", StatusName(s))),
+                    s if s == from_error(Error::AccessDenied) => Verdict::Denied { known: false },
+                    s => Verdict::Failed {
+                        why: format!("{}", StatusName(s)),
+                        known: false,
+                    },
                 },
             },
-            Err(why) => Verdict::Failed(why),
+            Err(why) => Verdict::Failed { why, known: false },
         };
+        match verdict {
+            Verdict::Accepted { .. } => self.verdict(check, verdict),
+            refused => {
+                if let Some((check, verdict)) = self.look_up(check, refused) {
+                    self.verdict(check, verdict);
+                }
+            }
+        }
+    }
+
+    /// Gives check `check`'s dialogue its verdict.
+    pub fn verdict(&mut self, check: Check, verdict: Verdict) {
         self.run(
             check.id,
             Some(Fed::Verified {

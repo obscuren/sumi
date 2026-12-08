@@ -13,8 +13,9 @@
 //!   `too many sessions` and the prompt again (spec §17).
 //! - **Refused** (a wrong password, an unknown name, or a check that could not be made): after
 //!   [`DELAY_NS`] (2 s; `accountd` adds its own rate limit), input typed meanwhile is dropped,
-//!   `login incorrect` is logged (`LOG_WARN`, with the name only if it is an account name's
-//!   shape) and printed, and the prompt comes again.
+//!   `login incorrect` is logged (`LOG_WARN`, naming the user only if the name is an
+//!   account's, else `unknown user`: a password typed as the name is never logged, ruling
+//!   T4-I1) and printed, and the prompt comes again.
 //! - **Ctrl+C** (an interrupt event: the dialogue keeps `keys_as_events`) while a name or a
 //!   password is asked clears the dialogue: echo on, the prompt again. While a password is being
 //!   checked, or during the delay, it changes nothing: the check runs to its end and the delay
@@ -24,7 +25,6 @@
 //! from its start until a session starts (Review Focus 3); nothing after that sets it again.
 
 use sumi_accounts::Zeroizing;
-use sumi_accounts::files::valid_name;
 
 /// The first prompt.
 pub const LOGIN_PROMPT: &str = "sumi login: ";
@@ -82,10 +82,12 @@ impl core::fmt::Debug for Password {
 pub enum Verdict {
     /// The password is right; the user has `sessions` sessions now.
     Accepted { account: Account, sessions: usize },
-    /// A wrong password, or a name with no account (`AccessDenied`).
-    Denied,
-    /// The check could not be made (`accountd` busy or gone): refused, with the reason logged.
-    Failed(String),
+    /// A wrong password, or a name with no account (`AccessDenied`); `known` if the name is an
+    /// account's (looked up apart: `VERIFY` does not say).
+    Denied { known: bool },
+    /// The check could not be made (`accountd` busy or gone): refused, with the reason logged;
+    /// `known` as for `Denied`.
+    Failed { why: String, known: bool },
 }
 
 /// What happened, for [`Dialogue::step`].
@@ -139,8 +141,8 @@ enum State {
     Password { name: String },
     /// The password is with `accountd` (check number `check`).
     Checking { name: String, check: u64 },
-    /// Refused: waiting out the delay.
-    Delay { name: String },
+    /// Refused: waiting out the delay; `who` is what the log line names.
+    Delay { who: String },
     /// A session started.
     Done,
 }
@@ -160,13 +162,13 @@ fn chomp(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-/// `for <name> ` if `name` has an account name's shape (so a password typed as a name is never
-/// logged), else nothing.
-fn who(name: &str) -> String {
-    if valid_name(name) {
-        format!("for {name} ")
+/// Who a log line names: `name` if it is an account's (`known`), else `unknown user`, so a
+/// password typed at the name prompt is never logged (ruling T4-I1).
+fn who(name: &str, known: bool) -> String {
+    if known {
+        name.to_string()
     } else {
-        String::new()
+        "unknown user".to_string()
     }
 }
 
@@ -256,7 +258,7 @@ impl Dialogue {
                         vec![
                             Action::Log(
                                 Level::Warn,
-                                format!("too many sessions {}on {n}", who(&name)),
+                                format!("too many sessions for {name} on {n}"),
                             ),
                             Action::Write(TOO_MANY),
                             Action::Write(LOGIN_PROMPT),
@@ -266,21 +268,27 @@ impl Dialogue {
                         State::Done,
                         vec![Action::Mark(Mark::None), Action::Start(account)],
                     ),
-                    Verdict::Denied => (State::Delay { name }, vec![Action::Wait(DELAY_NS)]),
-                    Verdict::Failed(why) => {
-                        let line = format!("cannot check the password {}on {n}: {why}", who(&name));
+                    Verdict::Denied { known } => (
+                        State::Delay {
+                            who: who(&name, known),
+                        },
+                        vec![Action::Wait(DELAY_NS)],
+                    ),
+                    Verdict::Failed { why, known } => {
+                        let who = who(&name, known);
+                        let line = format!("cannot check the password for {who} on {n}: {why}");
                         (
-                            State::Delay { name },
+                            State::Delay { who },
                             vec![Action::Log(Level::Warn, line), Action::Wait(DELAY_NS)],
                         )
                     }
                 }
             }
-            (State::Delay { name }, Input::Waited) => (
+            (State::Delay { who }, Input::Waited) => (
                 State::Name,
                 vec![
                     Action::Flush,
-                    Action::Log(Level::Warn, format!("login incorrect {}on {n}", who(&name))),
+                    Action::Log(Level::Warn, format!("login incorrect for {who} on {n}")),
                     Action::Write(INCORRECT),
                     Action::Write(LOGIN_PROMPT),
                 ],
@@ -384,7 +392,7 @@ mod tests {
         let check = type_password(&mut d, b"wrong\n");
         let a = d.step(Input::Verified {
             check,
-            verdict: Verdict::Denied,
+            verdict: Verdict::Denied { known: true },
         });
         assert_eq!(a, vec![Action::Wait(DELAY_NS)]);
         // The delay is not cut short, and nothing is read meanwhile.
@@ -406,7 +414,10 @@ mod tests {
         let check = type_password(&mut d, b"another");
         let a = d.step(Input::Verified {
             check,
-            verdict: Verdict::Failed("BUSY".into()),
+            verdict: Verdict::Failed {
+                why: "BUSY".into(),
+                known: true,
+            },
         });
         assert_eq!(
             a,
@@ -422,27 +433,74 @@ mod tests {
             writes(&d.step(Input::Waited)),
             vec![INCORRECT, LOGIN_PROMPT]
         );
-        // A name that is not an account name's shape (a password typed as a name) is never
-        // logged.
-        d.step(Input::Line(b"Not A Name!"));
-        let actions = d.step(Input::Line(b"x"));
-        let Some(Action::Verify { check, .. }) = actions.into_iter().last() else {
-            panic!("no check");
-        };
-        d.step(Input::Verified {
-            check,
-            verdict: Verdict::Denied,
-        });
-        let a = d.step(Input::Waited);
-        assert!(a.contains(&Action::Log(Level::Warn, "login incorrect on 2".into())));
         // An answer to an old check, or one that comes twice, changes nothing.
         assert_eq!(
             d.step(Input::Verified {
                 check,
-                verdict: Verdict::Denied
+                verdict: Verdict::Denied { known: true }
             }),
             vec![]
         );
+    }
+
+    /// Ruling T4-I1: a name with no account (a password typed at the name prompt, even one of
+    /// an account name's shape) is never logged, nor shown in any action but the check itself:
+    /// the lines say `unknown user`.
+    #[test]
+    fn unknown_name_is_never_logged() {
+        const TYPED: &str = "sumi-test-password";
+        let mut d = Dialogue::new(2);
+        let mut all = d.step(Input::Start);
+        all.extend(d.step(Input::Line(TYPED.as_bytes())));
+        let a = d.step(Input::Line(b"x"));
+        let check = a
+            .iter()
+            .find_map(|a| match a {
+                Action::Verify { check, name, .. } => {
+                    assert_eq!(name, TYPED, "the check asks for the name typed");
+                    Some(*check)
+                }
+                _ => None,
+            })
+            .expect("a check");
+        all.extend(
+            a.into_iter()
+                .filter(|a| !matches!(a, Action::Verify { .. })),
+        );
+        all.extend(d.step(Input::Verified {
+            check,
+            verdict: Verdict::Denied { known: false },
+        }));
+        let waited = d.step(Input::Waited);
+        assert!(
+            waited.contains(&Action::Log(
+                Level::Warn,
+                "login incorrect for unknown user on 2".into()
+            )),
+            "{waited:?}"
+        );
+        all.extend(waited);
+        // A check that could not be made, for a name with no account.
+        d.step(Input::Line(TYPED.as_bytes()));
+        let a = d.step(Input::Line(b"y"));
+        let Some(Action::Verify { check, .. }) = a.into_iter().last() else {
+            panic!("no check");
+        };
+        let failed = d.step(Input::Verified {
+            check,
+            verdict: Verdict::Failed {
+                why: "BUSY".into(),
+                known: false,
+            },
+        });
+        assert!(failed.contains(&Action::Log(
+            Level::Warn,
+            "cannot check the password for unknown user on 2: BUSY".into()
+        )));
+        all.extend(failed);
+        all.extend(d.step(Input::Waited));
+        let text = format!("{all:?}");
+        assert!(!text.contains(TYPED), "{text}");
     }
 
     /// Ctrl+C clears the dialogue: at the password, echo comes back on and the next line is a
@@ -504,7 +562,7 @@ mod tests {
         let check = type_password(&mut d, b"wrong");
         let mut all = d.step(Input::Verified {
             check,
-            verdict: Verdict::Denied,
+            verdict: Verdict::Denied { known: true },
         });
         all.extend(d.step(Input::Waited));
         all.extend(d.step(Input::Interrupt));
@@ -531,7 +589,7 @@ mod tests {
         after.extend(d.step(Input::Waited));
         after.extend(d.step(Input::Verified {
             check,
-            verdict: Verdict::Denied,
+            verdict: Verdict::Denied { known: true },
         }));
         assert_eq!(after, vec![]);
         assert!(!d.wants_line());
