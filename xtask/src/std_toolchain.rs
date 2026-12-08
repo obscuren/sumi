@@ -367,6 +367,50 @@ pub fn build(
     Ok(root.join("target/user-std/x86_64-unknown-sumi/release"))
 }
 
+/// Where Fude and brush are built for Sumi: `target/fude-sumi`, its own `std` build (plan 7e).
+const FUDE_TARGET_DIR: &str = "target/fude-sumi";
+/// What `cargo xtask fude-check` checks for Sumi, in `third_party/brush` (plan 7e Task 1):
+/// brush's `sumi` platform branch and the builtins Fude uses.
+const FUDE_CHECK_PACKAGES: [&str; 2] = ["brush-core", "brush-builtins"];
+/// The `RUSTFLAGS` of every Sumi build of brush or Fude: `getrandom` (through `rand`, for
+/// `$RANDOM`) has no Sumi backend of its own, and refuses an unknown OS at compile time unless
+/// told which to use; Fude defines the custom one over `random_get` (ruling L2).
+const FUDE_RUSTFLAGS: &str = "--cfg getrandom_backend=\"custom\"";
+
+/// The cargo command that checks brush's crates for `x86_64-unknown-sumi` with `toolchain`
+/// (`cargo xtask fude-check`): offline (every crate is in the cache, plan 7e), into
+/// [`FUDE_TARGET_DIR`]. `rustup run` overrides brush's own `rust-toolchain.toml`.
+fn cargo_check_brush(root: &Path, toolchain: &Toolchain) -> Command {
+    let mut cmd = Command::new("rustup");
+    cmd.current_dir(root.join("third_party/brush"))
+        .args(["run", &toolchain.nightly, "cargo", "check", "--offline"])
+        .arg("-Zjson-target-spec")
+        .args([
+            "-Zbuild-std=std,panic_abort",
+            "-Zbuild-std-features=compiler-builtins-mem",
+        ])
+        .args(["--release", "--target"])
+        .arg(root.join(OVERLAY).join("x86_64-unknown-sumi.json"))
+        .arg("--target-dir")
+        .arg(root.join(FUDE_TARGET_DIR));
+    for p in FUDE_CHECK_PACKAGES {
+        cmd.args(["-p", p]);
+    }
+    cmd.env("RUSTC", toolchain.rustc())
+        .env("RUSTFLAGS", FUDE_RUSTFLAGS)
+        // The stable toolchain's, from `cargo xtask`: not for this cargo.
+        .env_remove("CARGO")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    cmd
+}
+
+/// `cargo xtask fude-check`: checks that brush's crates build for Sumi (plan 7e Task 1).
+pub fn fude_check(root: &Path) -> Result<(), String> {
+    let toolchain = ensure(root)?;
+    run(&mut cargo_check_brush(root, &toolchain))
+}
+
 /// The packages of the `user-std` workspace manifest `manifest`'s `default-members` (the
 /// host-testable libraries), by directory name, which is the package name there. Comments
 /// and blank entries are skipped; no `default-members` is none.
@@ -454,6 +498,66 @@ mod tests {
         ));
         assert!(!m.contains("profile"));
         assert!(crates_manifest("[workspace]\n").is_err());
+    }
+
+    /// `fude-check` checks brush-core and brush-builtins for Sumi offline, with `getrandom`'s
+    /// custom backend, into Fude's target folder, with the toolchain copy's `rustc`.
+    #[test]
+    fn fude_check_checks_brush_for_sumi_offline() {
+        let root = Path::new("/repo");
+        let toolchain = Toolchain {
+            nightly: "nightly-2026-12-01".into(),
+            sysroot: PathBuf::from("/repo/target/sumi/toolchain/copy"),
+        };
+        let cmd = cargo_check_brush(root, &toolchain);
+        assert_eq!(cmd.get_program(), "rustup");
+        assert_eq!(
+            cmd.get_current_dir(),
+            Some(Path::new("/repo/third_party/brush"))
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args[..5],
+            ["run", "nightly-2026-12-01", "cargo", "check", "--offline"]
+        );
+        let after = |flag: &str| {
+            let i = args.iter().position(|a| a == flag).expect(flag);
+            args[i + 1].clone()
+        };
+        assert_eq!(
+            after("--target"),
+            "/repo/third_party/rust-std-sumi/x86_64-unknown-sumi.json"
+        );
+        assert_eq!(after("--target-dir"), "/repo/target/fude-sumi");
+        let packages: Vec<&String> = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(f, _)| *f == "-p")
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(packages, ["brush-core", "brush-builtins"]);
+        assert!(args.contains(&"-Zbuild-std=std,panic_abort".to_string()));
+        let env: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(env.contains(&(
+            "RUSTFLAGS".into(),
+            Some("--cfg getrandom_backend=\"custom\"".into())
+        )));
+        assert!(env.contains(&(
+            "RUSTC".into(),
+            Some("/repo/target/sumi/toolchain/copy/bin/rustc".into())
+        )));
+        assert!(env.contains(&("RUSTUP_TOOLCHAIN".into(), None)));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::{path::PathBuf, sync::PoisonError};
 
 use futures::FutureExt;
 
-use crate::{ExecutionResult, error, openfiles::OpenFiles, sys};
+use crate::{ExecutionResult, error, jobcontrol, openfiles::OpenFiles, sys};
 
 /// A waitable future that will yield the results of a child process's execution.
 pub(crate) type WaitableChildProcess = std::pin::Pin<
@@ -21,6 +21,9 @@ pub struct ChildProcess {
     pid: Option<sys::process::ProcessId>,
     /// If available, the process group ID of the child.
     pgid: Option<sys::process::ProcessId>,
+    /// Whether the IDs are its launcher's ([`Self::with_id`]): job control reaches it through
+    /// the embedder's [`JobControl`](crate::jobcontrol::JobControl), not the platform's signals.
+    launched: bool,
 }
 
 impl ChildProcess {
@@ -37,7 +40,37 @@ impl ChildProcess {
             exec_future: std::sync::Mutex::new(Box::pin(future)),
             pid: None,
             pgid: None,
+            launched: false,
         }
+    }
+
+    /// Gives a process from [`Self::from_future`] the IDs its launcher knows it by, as a
+    /// [`ProcessLauncher`](crate::extensions::ProcessLauncher) that starts processes the
+    /// platform doesn't (Sumi's) does (Sumi patch 3): `$!` and `jobs -l` report `pid`, a
+    /// pipeline's later stages join the group `pgid` names (its leader's `pid`, if the request
+    /// asked for a new group), and `fg`, `bg`, `kill` and waiting for a stop (Ctrl+Z) reach it
+    /// through the embedder's [`JobControl`](crate::jobcontrol::JobControl), never through the
+    /// platform's signals: these IDs are the launcher's, not the system's.
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - The process's ID.
+    /// * `pgid` - The ID of the process group it's in, if any.
+    #[must_use]
+    pub const fn with_id(
+        mut self,
+        pid: sys::process::ProcessId,
+        pgid: Option<sys::process::ProcessId>,
+    ) -> Self {
+        self.pid = Some(pid);
+        self.pgid = pgid;
+        self.launched = true;
+        self
+    }
+
+    /// Whether the process's IDs are its launcher's ([`Self::with_id`]).
+    pub(crate) const fn is_launched(&self) -> bool {
+        self.launched
     }
 
     /// Marks the process as a native child of the shell's, with the given IDs: job
@@ -71,6 +104,10 @@ impl ChildProcess {
 
     /// Waits for the process to exit.
     pub async fn wait(&mut self) -> Result<ProcessWaitResult, error::Error> {
+        if self.launched {
+            return self.wait_launched().await;
+        }
+
         #[allow(unused_mut, reason = "only mutated on some platforms")]
         let mut sigtstp = sys::signal::tstp_signal_listener()?;
         #[allow(unused_mut, reason = "only mutated on some platforms")]
@@ -108,6 +145,27 @@ impl ChildProcess {
                     // have received it as well, and either handled it or ended up getting
                     // terminated (in which case we'll see the child exit).
                 },
+            }
+        }
+    }
+
+    /// Waits for a launcher's process ([`Self::with_id`]) to exit or stop, as the embedder's
+    /// job control reports its stops.
+    async fn wait_launched(&mut self) -> Result<ProcessWaitResult, error::Error> {
+        #[allow(clippy::ignored_unit_patterns)]
+        loop {
+            // Made before the check, so a stop between the two isn't missed.
+            let stopped = jobcontrol::stop_notification();
+            if self.pid.is_some_and(jobcontrol::take_stop) {
+                break Ok(ProcessWaitResult::Stopped);
+            }
+
+            tokio::select! {
+                output = self.exec_future.get_mut().unwrap_or_else(PoisonError::into_inner) => {
+                    break Ok(ProcessWaitResult::Completed(output?))
+                },
+                // Some child stopped: if it's this one, the check above says so.
+                _ = stopped => {},
             }
         }
     }

@@ -161,6 +161,11 @@ uucore = { version = "0.12.0", default-features = false, features = [
 [target.'cfg(target_os = "wasi")'.dependencies]
 uucore = { version = "0.12.0", default-features = false, features = ["format"] }
 
+# Sumi patch 2: as on wasm, and `printf` (uucore's `format` alone).
+[target.'cfg(target_os = "sumi")'.dependencies]
+tokio = { version = "1.52.3", features = ["io-util", "macros", "rt"] }
+uucore = { version = "0.12.0", default-features = false, features = ["format"] }
+
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", features = [
     "fs",

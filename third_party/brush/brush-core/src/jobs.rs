@@ -8,6 +8,7 @@ use futures::FutureExt;
 
 use crate::ExecutionResult;
 use crate::error;
+use crate::jobcontrol::{self, JobTarget};
 use crate::processes;
 use crate::sys;
 use crate::tasks;
@@ -394,8 +395,13 @@ impl Job {
         // The job gets the terminal before it's continued, so that it doesn't find itself in the
         // background and stop again on reading from the terminal. (Without a terminal, as in a
         // script that enables job control, there's none to give it, and it's continued anyway.)
+        // A launcher's job is the embedder's to move (Sumi patch 3).
         if let Some(pgid) = self.own_process_group()
-            && let Err(err) = sys::terminal::move_to_foreground(pgid)
+            && let Err(err) = if self.is_launched() {
+                jobcontrol::move_to_foreground(Some(pgid))
+            } else {
+                sys::terminal::move_to_foreground(pgid)
+            }
         {
             tracing::debug!(target: trace_categories::JOBS, "not giving job {} the terminal: {err}", self.id);
         }
@@ -419,6 +425,9 @@ impl Job {
 
     /// Continues the job's stopped processes: all of its process group, if it has one.
     fn continue_processes(&self) -> Result<(), error::Error> {
+        if self.is_launched() {
+            return jobcontrol::continue_processes(self.target()?);
+        }
         if let Some(pgid) = self.own_process_group() {
             sys::signal::continue_process_group(pgid)
         } else if let Some(pid) = self.representative_pid() {
@@ -430,6 +439,9 @@ impl Job {
 
     /// Checks whether the job can be signaled.
     pub fn check_signalable(&self) -> Result<(), error::Error> {
+        if self.is_launched() {
+            return jobcontrol::check_signalable(self.target()?);
+        }
         if let Some(pgid) = self.own_process_group() {
             sys::signal::check_process_group_signalable(pgid)
         } else if let Some(pid) = self.representative_pid() {
@@ -446,7 +458,9 @@ impl Job {
     ///
     /// * `signal` - The signal to send to the job.
     pub fn kill(&mut self, signal: traps::TrapSignal) -> Result<(), error::Error> {
-        if let Some(pgid) = self.own_process_group() {
+        if self.is_launched() {
+            jobcontrol::kill(self.target()?, signal)?;
+        } else if let Some(pgid) = self.own_process_group() {
             sys::signal::kill_process_group(pgid, signal)?;
         } else if let Some(pid) = self.representative_pid() {
             sys::signal::kill_process(pid, signal)?;
@@ -461,6 +475,45 @@ impl Job {
         }
 
         Ok(())
+    }
+
+    /// Whether the job's processes are a launcher's, with IDs of its own
+    /// ([`ChildProcess::with_id`](processes::ChildProcess::with_id)): job control reaches them
+    /// through the embedder's hook, never the platform's signals (Sumi patch 3).
+    fn is_launched(&self) -> bool {
+        self.tasks.iter().any(|task| match task {
+            JobTask::External(child) => child.is_launched(),
+            JobTask::Internal(_) => false,
+        })
+    }
+
+    /// What job control of the job is for: its process group, if it has one, or else its
+    /// representative process.
+    fn target(&self) -> Result<JobTarget, error::Error> {
+        if let Some(pgid) = self.own_process_group() {
+            Ok(JobTarget::Group(pgid))
+        } else if let Some(pid) = self.representative_pid() {
+            Ok(JobTarget::Process(pid))
+        } else {
+            Err(error::ErrorKind::FailedToSendSignal.into())
+        }
+    }
+
+    /// Returns the job's line for `jobs -l`: as its plain line, with its representative pid
+    /// before its state (`[1]+  4242 Stopped\tsleep 9`). A job without one (a job run with
+    /// `&` is the shell's own task) gets the plain line.
+    pub fn to_long_string(&self) -> String {
+        match self.representative_pid() {
+            Some(pid) => std::format!(
+                "[{}]{:<3}{} {}\t{}",
+                self.id,
+                self.annotation.to_string(),
+                pid,
+                self.state,
+                self.command_line
+            ),
+            None => self.to_string(),
+        }
     }
 
     /// Tries to retrieve a "representative" pid for the job.
