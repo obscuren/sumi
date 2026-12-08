@@ -42,8 +42,8 @@
 //! [`READERS`]' lock is a leaf (invariant L6): only slot edits and `Weak` upgrades happen
 //! under it, and nothing is dropped there (a reader's `Drop` takes its slot's `Weak` out and
 //! drops it after). A reader's last reference may go anywhere a handle is dropped, the
-//! deferred-work thread included: its `Drop` takes that lock and gives back its charge (the job
-//! accounts lock, a leaf).
+//! deferred-work thread included: its `Drop` takes that lock and nothing else. Readers are the
+//! kernel's own and carry no job charge (invariant J1's exception).
 
 use alloc::sync::{Arc, Weak};
 use core::fmt;
