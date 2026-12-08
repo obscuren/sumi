@@ -1,6 +1,4 @@
-use std::borrow::Cow;
 use std::fmt::{self, Debug, Formatter};
-use std::process::ExitStatus;
 use std::sync::Arc;
 
 use crate::term::ClipboardType;
@@ -54,8 +52,6 @@ pub enum Event {
     /// Shutdown request.
     Exit,
 
-    /// Child process exited.
-    ChildExit(ExitStatus),
 }
 
 impl Debug for Event {
@@ -73,17 +69,8 @@ impl Debug for Event {
             Event::Wakeup => write!(f, "Wakeup"),
             Event::Bell => write!(f, "Bell"),
             Event::Exit => write!(f, "Exit"),
-            Event::ChildExit(status) => write!(f, "ChildExit({status:?})"),
         }
     }
-}
-
-/// Byte sequences are sent to a `Notify` in response to some events.
-pub trait Notify {
-    /// Notify that an escape sequence should be written to the PTY.
-    ///
-    /// TODO this needs to be able to error somehow.
-    fn notify<B: Into<Cow<'static, [u8]>>>(&self, _: B);
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -92,11 +79,6 @@ pub struct WindowSize {
     pub num_cols: u16,
     pub cell_width: u16,
     pub cell_height: u16,
-}
-
-/// Types that are interested in when the display is resized.
-pub trait OnResize {
-    fn on_resize(&mut self, window_size: WindowSize);
 }
 
 /// Event Loop for notifying the renderer about terminal events.

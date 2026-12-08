@@ -15,11 +15,10 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::event::{Event, EventListener};
 use crate::grid::{Dimensions, Grid, GridIterator, Scroll};
-use crate::index::{self, Boundary, Column, Direction, Line, Point, Side};
+use crate::index::{self, Boundary, Column, Direction, Line, Point};
 use crate::selection::{Selection, SelectionRange, SelectionType};
 use crate::term::cell::{Cell, Flags, LineLength};
 use crate::term::color::Colors;
-use crate::vi_mode::{ViModeCursor, ViMotion};
 use crate::vte::ansi::{
     self, Attr, CharsetIndex, Color, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
     KeyboardModesApplyBehavior, NamedColor, NamedMode, NamedPrivateMode, PrivateMode, Rgb,
@@ -70,7 +69,6 @@ bitflags! {
         const MOUSE_DRAG              = 1 << 13;
         const UTF8_MOUSE              = 1 << 14;
         const ALTERNATE_SCROLL        = 1 << 15;
-        const VI                      = 1 << 16;
         const URGENCY_HINTS           = 1 << 17;
         const DISAMBIGUATE_ESC_CODES  = 1 << 18;
         const REPORT_EVENT_TYPES      = 1 << 19;
@@ -269,9 +267,6 @@ pub struct Term<T> {
     /// Terminal focus controlling the cursor shape.
     pub is_focused: bool,
 
-    /// Cursor for keyboard selection.
-    pub vi_mode_cursor: ViModeCursor,
-
     pub selection: Option<Selection>,
 
     /// Currently active grid.
@@ -338,9 +333,6 @@ pub struct Config {
     /// Default cursor style to reset the cursor to.
     pub default_cursor_style: CursorStyle,
 
-    /// Cursor style for Vi mode.
-    pub vi_mode_cursor_style: Option<CursorStyle>,
-
     /// The characters which terminate semantic selection.
     ///
     /// The default value is [`SEMANTIC_ESCAPE_CHARS`].
@@ -359,7 +351,6 @@ impl Default for Config {
             scrolling_history: 10000,
             semantic_escape_chars: SEMANTIC_ESCAPE_CHARS.to_owned(),
             default_cursor_style: Default::default(),
-            vi_mode_cursor_style: Default::default(),
             kitty_keyboard: Default::default(),
             osc52: Default::default(),
         }
@@ -394,13 +385,6 @@ impl<T> Term<T> {
         self.grid.scroll_display(scroll);
         self.event_proxy.send_event(Event::MouseCursorDirty);
 
-        // Clamp vi mode cursor to the viewport.
-        let viewport_start = -(self.grid.display_offset() as i32);
-        let viewport_end = viewport_start + self.bottommost_line().0;
-        let vi_cursor_line = &mut self.vi_mode_cursor.point.line.0;
-        *vi_cursor_line = cmp::min(viewport_end, cmp::max(viewport_start, *vi_cursor_line));
-        self.vi_mode_recompute_selection();
-
         // Damage everything if display offset changed.
         if old_display_offset != self.grid().display_offset() {
             self.mark_fully_damaged();
@@ -433,7 +417,6 @@ impl<T> Term<T> {
             inactive_keyboard_mode_stack: Default::default(),
             keyboard_mode_stack: Default::default(),
             active_charset: Default::default(),
-            vi_mode_cursor: Default::default(),
             cursor_style: Default::default(),
             colors: color::Colors::default(),
             title_stack: Default::default(),
@@ -666,12 +649,11 @@ impl<T> Term<T> {
 
         debug!("New num_cols is {num_cols} and num_lines is {num_lines}");
 
-        // Move vi mode cursor with the content.
+        // Number of lines the content moves (rotates the selection).
         let history_size = self.history_size();
         let mut delta = num_lines as i32 - old_lines as i32;
         let min_delta = cmp::min(0, num_lines as i32 - self.grid.cursor.point.line.0 - 1);
         delta = cmp::min(cmp::max(delta, min_delta), history_size as i32);
-        self.vi_mode_cursor.point.line += delta;
 
         let is_alt = self.mode.contains(TermMode::ALT_SCREEN);
         self.grid.resize(!is_alt, num_lines, num_cols);
@@ -688,14 +670,6 @@ impl<T> Term<T> {
             let range = Line(0)..Line(max_lines);
             self.selection = selection.rotate(self, &range, -delta);
         }
-
-        // Clamp vi cursor to viewport.
-        let vi_point = self.vi_mode_cursor.point;
-        let viewport_top = Line(-(self.grid.display_offset() as i32));
-        let viewport_bottom = viewport_top + self.bottommost_line();
-        self.vi_mode_cursor.point.line =
-            cmp::max(cmp::min(vi_point.line, viewport_bottom), viewport_top);
-        self.vi_mode_cursor.point.column = cmp::min(vi_point.column, self.last_column());
 
         // Reset scrolling region.
         self.scroll_region = Line(0)..Line(self.screen_lines() as i32);
@@ -751,12 +725,6 @@ impl<T> Term<T> {
         self.selection =
             self.selection.take().and_then(|s| s.rotate(self, &region, -(lines as i32)));
 
-        // Scroll vi mode cursor.
-        let line = &mut self.vi_mode_cursor.point.line;
-        if region.start <= *line && region.end > *line {
-            *line = cmp::min(*line + lines, region.end - 1);
-        }
-
         // Scroll between origin and bottom
         self.grid.scroll_down(&region, lines);
         self.mark_fully_damaged();
@@ -779,13 +747,6 @@ impl<T> Term<T> {
 
         self.grid.scroll_up(&region, lines);
 
-        // Scroll vi mode cursor.
-        let viewport_top = Line(-(self.grid.display_offset() as i32));
-        let top = if region.start == 0 { viewport_top } else { region.start };
-        let line = &mut self.vi_mode_cursor.point.line;
-        if (top <= *line) && region.end > *line {
-            *line = cmp::max(*line - lines, top);
-        }
         self.mark_fully_damaged();
     }
 
@@ -808,76 +769,6 @@ impl<T> Term<T> {
         T: EventListener,
     {
         self.event_proxy.send_event(Event::Exit);
-    }
-
-    /// Toggle the vi mode.
-    #[inline]
-    pub fn toggle_vi_mode(&mut self)
-    where
-        T: EventListener,
-    {
-        self.mode ^= TermMode::VI;
-
-        if self.mode.contains(TermMode::VI) {
-            let display_offset = self.grid.display_offset() as i32;
-            if self.grid.cursor.point.line > self.bottommost_line() - display_offset {
-                // Move cursor to top-left if terminal cursor is not visible.
-                let point = Point::new(Line(-display_offset), Column(0));
-                self.vi_mode_cursor = ViModeCursor::new(point);
-            } else {
-                // Reset vi mode cursor position to match primary cursor.
-                self.vi_mode_cursor = ViModeCursor::new(self.grid.cursor.point);
-            }
-        }
-
-        // Update UI about cursor blinking state changes.
-        self.event_proxy.send_event(Event::CursorBlinkingChange);
-    }
-
-    /// Move vi mode cursor.
-    #[inline]
-    pub fn vi_motion(&mut self, motion: ViMotion)
-    where
-        T: EventListener,
-    {
-        // Require vi mode to be active.
-        if !self.mode.contains(TermMode::VI) {
-            return;
-        }
-
-        // Move cursor.
-        self.vi_mode_cursor = self.vi_mode_cursor.motion(self, motion);
-        self.vi_mode_recompute_selection();
-    }
-
-    /// Move vi cursor to a point in the grid.
-    #[inline]
-    pub fn vi_goto_point(&mut self, point: Point)
-    where
-        T: EventListener,
-    {
-        // Move viewport to make point visible.
-        self.scroll_to_point(point);
-
-        // Move vi cursor to the point.
-        self.vi_mode_cursor.point = point;
-
-        self.vi_mode_recompute_selection();
-    }
-
-    /// Update the active selection to match the vi mode cursor position.
-    #[inline]
-    fn vi_mode_recompute_selection(&mut self) {
-        // Require vi mode to be active.
-        if !self.mode.contains(TermMode::VI) {
-            return;
-        }
-
-        // Update only if non-empty selection is present.
-        if let Some(selection) = self.selection.as_mut().filter(|s| !s.is_empty()) {
-            selection.update(self.vi_mode_cursor.point, Side::Left);
-            selection.include_all();
-        }
     }
 
     /// Scroll display to point if it is outside of viewport.
@@ -930,23 +821,10 @@ impl<T> Term<T> {
         &self.config.semantic_escape_chars
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_semantic_escape_chars(&mut self, semantic_escape_chars: &str) {
-        self.config.semantic_escape_chars = semantic_escape_chars.into();
-    }
-
     /// Active terminal cursor style.
-    ///
-    /// While vi mode is active, this will automatically return the vi mode cursor style.
     #[inline]
     pub fn cursor_style(&self) -> CursorStyle {
-        let cursor_style = self.cursor_style.unwrap_or(self.config.default_cursor_style);
-
-        if self.mode.contains(TermMode::VI) {
-            self.config.vi_mode_cursor_style.unwrap_or(cursor_style)
-        } else {
-            cursor_style
-        }
+        self.cursor_style.unwrap_or(self.config.default_cursor_style)
     }
 
     pub fn colors(&self) -> &Colors {
@@ -1789,24 +1667,13 @@ impl<T: EventListener> Handler for Term<T> {
                 if self.mode.contains(TermMode::ALT_SCREEN) {
                     self.grid.reset_region(..);
                 } else {
-                    let old_offset = self.grid.display_offset();
-
                     self.grid.clear_viewport();
-
-                    // Compute number of lines scrolled by clearing the viewport.
-                    let lines = self.grid.display_offset().saturating_sub(old_offset);
-
-                    self.vi_mode_cursor.point.line =
-                        (self.vi_mode_cursor.point.line - lines).grid_clamp(self, Boundary::Grid);
                 }
 
                 self.selection = None;
             },
             ansi::ClearMode::Saved if self.history_size() > 0 => {
                 self.grid.clear_history();
-
-                self.vi_mode_cursor.point.line =
-                    self.vi_mode_cursor.point.line.grid_clamp(self, Boundary::Cursor);
 
                 self.selection = self.selection.take().filter(|s| !s.intersects_range(..Line(0)));
             },
@@ -1845,13 +1712,10 @@ impl<T: EventListener> Handler for Term<T> {
         self.title_stack = Vec::new();
         self.title = None;
         self.selection = None;
-        self.vi_mode_cursor = Default::default();
         self.keyboard_mode_stack = Default::default();
         self.inactive_keyboard_mode_stack = Default::default();
 
-        // Preserve vi mode across resets.
-        self.mode &= TermMode::VI;
-        self.mode.insert(TermMode::default());
+        self.mode = TermMode::default();
 
         self.event_proxy.send_event(Event::CursorBlinkingChange);
         self.mark_fully_damaged();
@@ -2370,17 +2234,16 @@ pub struct RenderableCursor {
 impl RenderableCursor {
     fn new<T>(term: &Term<T>) -> Self {
         // Cursor position.
-        let vi_mode = term.mode().contains(TermMode::VI);
-        let mut point = if vi_mode { term.vi_mode_cursor.point } else { term.grid.cursor.point };
+        let mut point = term.grid.cursor.point;
         if term.grid[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
             point.column -= 1;
         }
 
         // Cursor shape.
-        let shape = if !vi_mode && !term.mode().contains(TermMode::SHOW_CURSOR) {
-            CursorShape::Hidden
-        } else {
+        let shape = if term.mode().contains(TermMode::SHOW_CURSOR) {
             term.cursor_style().shape
+        } else {
+            CursorShape::Hidden
         };
 
         Self { shape, point }
@@ -2530,17 +2393,14 @@ mod tests {
 
         // Scrollable amount to top is 11.
         term.scroll_display(Scroll::PageUp);
-        assert_eq!(term.vi_mode_cursor.point, Point::new(Line(-1), Column(0)));
         assert_eq!(term.grid.display_offset(), 10);
 
         // Scrollable amount to top is 1.
         term.scroll_display(Scroll::PageUp);
-        assert_eq!(term.vi_mode_cursor.point, Point::new(Line(-2), Column(0)));
         assert_eq!(term.grid.display_offset(), 11);
 
         // Scrollable amount to top is 0.
         term.scroll_display(Scroll::PageUp);
-        assert_eq!(term.vi_mode_cursor.point, Point::new(Line(-2), Column(0)));
         assert_eq!(term.grid.display_offset(), 11);
     }
 
@@ -2556,21 +2416,17 @@ mod tests {
 
         // Change display_offset to topmost.
         term.grid_mut().scroll_display(Scroll::Top);
-        term.vi_mode_cursor = ViModeCursor::new(Point::new(Line(-11), Column(0)));
 
         // Scrollable amount to bottom is 11.
         term.scroll_display(Scroll::PageDown);
-        assert_eq!(term.vi_mode_cursor.point, Point::new(Line(-1), Column(0)));
         assert_eq!(term.grid.display_offset(), 1);
 
         // Scrollable amount to bottom is 1.
         term.scroll_display(Scroll::PageDown);
-        assert_eq!(term.vi_mode_cursor.point, Point::new(Line(0), Column(0)));
         assert_eq!(term.grid.display_offset(), 0);
 
         // Scrollable amount to bottom is 0.
         term.scroll_display(Scroll::PageDown);
-        assert_eq!(term.vi_mode_cursor.point, Point::new(Line(0), Column(0)));
         assert_eq!(term.grid.display_offset(), 0);
     }
 
@@ -2779,32 +2635,6 @@ mod tests {
     }
 
     #[test]
-    fn clearing_viewport_with_vi_mode_keeps_history_position() {
-        let size = TermSize::new(10, 20);
-        let mut term = Term::new(Config::default(), &size, VoidListener);
-
-        // Create 10 lines of scrollback.
-        for _ in 0..29 {
-            term.newline();
-        }
-
-        // Enable vi mode.
-        term.toggle_vi_mode();
-
-        // Change the display area and the vi cursor position.
-        term.scroll_display(Scroll::Top);
-        term.vi_mode_cursor.point = Point::new(Line(-5), Column(3));
-
-        assert_eq!(term.grid.display_offset(), 10);
-
-        // Clear the viewport.
-        term.clear_screen(ansi::ClearMode::All);
-
-        assert_eq!(term.grid.display_offset(), 10);
-        assert_eq!(term.vi_mode_cursor.point, Point::new(Line(-5), Column(3)));
-    }
-
-    #[test]
     fn clearing_scrollback_resets_display_offset() {
         let size = TermSize::new(10, 20);
         let mut term = Term::new(Config::default(), &size, VoidListener);
@@ -2823,32 +2653,6 @@ mod tests {
         term.clear_screen(ansi::ClearMode::Saved);
 
         assert_eq!(term.grid.display_offset(), 0);
-    }
-
-    #[test]
-    fn clearing_scrollback_sets_vi_cursor_into_viewport() {
-        let size = TermSize::new(10, 20);
-        let mut term = Term::new(Config::default(), &size, VoidListener);
-
-        // Create 10 lines of scrollback.
-        for _ in 0..29 {
-            term.newline();
-        }
-
-        // Enable vi mode.
-        term.toggle_vi_mode();
-
-        // Change the display area and the vi cursor position.
-        term.scroll_display(Scroll::Top);
-        term.vi_mode_cursor.point = Point::new(Line(-5), Column(3));
-
-        assert_eq!(term.grid.display_offset(), 10);
-
-        // Clear the scrollback buffer.
-        term.clear_screen(ansi::ClearMode::Saved);
-
-        assert_eq!(term.grid.display_offset(), 0);
-        assert_eq!(term.vi_mode_cursor.point, Point::new(Line(0), Column(3)));
     }
 
     #[test]
@@ -2871,26 +2675,6 @@ mod tests {
         term.grid.truncate();
 
         assert_eq!(term.grid, scrolled_grid);
-    }
-
-    #[test]
-    fn vi_cursor_keep_pos_on_scrollback_buffer() {
-        let size = TermSize::new(5, 10);
-        let mut term = Term::new(Config::default(), &size, VoidListener);
-
-        // Create 11 lines of scrollback.
-        for _ in 0..20 {
-            term.newline();
-        }
-
-        // Enable vi mode.
-        term.toggle_vi_mode();
-
-        term.scroll_display(Scroll::Top);
-        term.vi_mode_cursor.point.line = Line(-11);
-
-        term.linefeed();
-        assert_eq!(term.vi_mode_cursor.point.line, Line(-12));
     }
 
     #[test]
