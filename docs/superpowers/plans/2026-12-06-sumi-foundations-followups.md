@@ -358,6 +358,20 @@ Against the targets: a ×6 frame 3.7 ms (target ≤ 20 ms), a full-screen scroll
 - **ECAM, an IOMMU, spreading interrupts across cores, the I/O permission bitmap** (services spec §6). Without an IOMMU, `fudebako` and every driver can reach all physical memory through DMA, so they are trusted system code.
 - **MAXPHYADDR and memory encryption** (see "Phase 6: services — deferred", Kernel).
 
+## Multithreaded user programs (whichever phase brings the first heavy one)
+
+**Allocator contention** (side chat 2026-12-08, after the dial9 post "Allocator contention in a Tokio service"). There, a Tokio service on glibc `malloc` freed memory on a different thread from the one that allocated it (work stealing moves tasks between threads). glibc's per-thread caches overflowed, the threads queued on an arena lock, and switching to jemalloc or mimalloc cut median latency by more than half.
+
+Every user-space allocator Sumi has is a single-lock design, so the same will happen here, probably sooner:
+- `sumi-rt`'s heap (`user/sumi-rt/src/heap.rs`): one mutex over a first-fit linked list, whose search also slows as the heap fragments.
+- `std` programs: `dlmalloc`, one global lock.
+- C programs on musl (7.5): `mallocng`, one lock, and known to be slow under threads.
+- The kernel heap is a separate design (slabs over a buddy allocator, bounded steps) and is not part of this item.
+
+Today's services barely allocate across threads, so nothing is needed now. When the first heavily multithreaded program arrives (Kami's compositor, the web server, Node.js in phase 14): **measure first** (allocator frames in a profile, lock wait time), then add per-thread caches or move to a portable allocator such as **mimalloc** (MIT), which needs only a way to map memory (`vmo_create` + `vmo_map`).
+
+**Fude (optional, plan 7e or later):** `fude/src/main.rs` starts a multi-threaded Tokio runtime. A shell needs no worker pool; a `current_thread` runtime would avoid cross-thread frees entirely and save threads and memory on Sumi. Check that brush works on it first.
+
 ## Dev tooling (any time)
 
 **xtask**
