@@ -6,7 +6,8 @@
 //! An object with signals ([`Waitable`]) asserts a set of `SIG_*` bits, computed from its
 //! state on demand ([`Waitable::signals`]). A channel end asserts `SIG_READABLE` while its
 //! inbound queue holds a message, `SIG_WRITABLE` while its peer is open with room in its
-//! queue, and `SIG_PEER_CLOSED` once its peer is closed. A process asserts `SIG_EXITED` once
+//! queue, and `SIG_PEER_CLOSED` once its peer is closed; a stream end the same three, for the
+//! bytes of its rings (`stream`). A process asserts `SIG_EXITED` once
 //! it has ended and released what it held, and a thread once it has ended and been reaped
 //! ([`ExitSignal`]). A port asserts `SIG_READABLE` while it holds a packet (`port`), and a
 //! timer `SIG_SIGNALED` once its deadline has passed, until it is set again or cancelled
@@ -162,12 +163,16 @@
 //! timer lock, job's lists lock, job accounts lock or other waiter list is taken there.
 //!
 //! No handle table or channel owner lock (`channel`'s `OWNER_LOCK`) is held while waking or
-//! notifying: a channel write or read defers its wake and notify past them ([`Notify`]). An
-//! object's own state lock (a channel's core, an exit status, a timer's state) is never held
-//! while an observer list, a port's queue or a waiter list is taken: `wake_all` and `notify`
-//! are called after it is released. It may be taken under an observer list's lock: a notify
-//! (and `observe`'s check) reads the object's signals there, and lets go of it before it takes
-//! a port's lock. A process's list of threads nests the handle table only to insert a thread's
+//! notifying: a channel write or read defers its wake and notify past them ([`Notify`]); a
+//! stream's calls look their end up and let the table go before they read or write. An
+//! object's own state lock (a channel's core, a stream's state, an exit status, a timer's
+//! state) is never held while an observer list, a port's queue or a waiter list is taken:
+//! `wake_all` and `notify` are called after it is released. It may be taken under an observer
+//! list's lock: a notify (and `observe`'s check) reads the object's signals there, and lets go
+//! of it before it takes a port's lock. A stream's reader and writer turns are sleeping locks
+//! (`sync::Mutex`), taken with interrupts on before its state lock and before any of these,
+//! never under one (invariant L6 item 8); a turn's holder wakes and notifies while it holds
+//! it, holding no spinning lock. A process's list of threads nests the handle table only to insert a thread's
 //! handle; no cancel runs under it. A close cancels under the handle table it takes the handle
 //! out of (one handle, one walk); a message or a spawn that moves handles, and a process's end,
 //! take them out under the table's lock and cancel after letting go of it, one handle at a
@@ -197,6 +202,7 @@ use super::irq::Irq;
 use super::job::Job;
 use super::log::LogReader;
 use super::port::{PacketLink, Port};
+use super::stream::{self, StreamWatch};
 use super::timer::Timer;
 use crate::mm::heap;
 use crate::sched::{self, ExitStatus, Thread, Wake};
@@ -594,6 +600,7 @@ pub enum Waitable {
     Timer(Arc<Timer>),
     Irq(Arc<Irq>),
     LogReader(Arc<LogReader>),
+    Stream(Arc<stream::End>),
 }
 
 /// An object with signals as a waiter through a handle ([`wait_handle`]) holds it while it
@@ -604,6 +611,7 @@ pub enum Waitable {
 /// the wait at once, which lets go of it.)
 pub enum Watch {
     Channel(EndWatch),
+    Stream(StreamWatch),
     Process(Arc<Process>),
     Thread(Arc<Thread>),
     Port(Arc<Port>),
@@ -617,6 +625,7 @@ impl Watch {
     pub fn signals(&self) -> Option<u32> {
         match self {
             Watch::Channel(end) => end.signals(),
+            Watch::Stream(end) => end.signals(),
             Watch::Process(process) => Some(process.signals()),
             Watch::Thread(thread) => Some(thread.exit_signal().signals()),
             Watch::Port(port) => Some(port.signals()),
@@ -630,6 +639,7 @@ impl Watch {
     pub fn waiters(&self) -> &WaiterList {
         match self {
             Watch::Channel(end) => end.waiters(),
+            Watch::Stream(end) => end.waiters(),
             Watch::Process(process) => process.waiters(),
             Watch::Thread(thread) => thread.exit_signal().waiters(),
             Watch::Port(port) => port.waiters(),
@@ -646,6 +656,7 @@ impl Waitable {
     pub fn from_object(object: Object) -> Option<Waitable> {
         match object {
             Object::Channel(end) => Some(Waitable::Channel(end)),
+            Object::Stream(end) => Some(Waitable::Stream(end)),
             Object::Process(process) => Some(Waitable::Process(process)),
             Object::Thread(thread) => Some(Waitable::Thread(thread)),
             Object::Port(port) => Some(Waitable::Port(port)),
@@ -676,6 +687,7 @@ impl Waitable {
             Waitable::Timer(timer) => timer.signals(),
             Waitable::Irq(irq) => irq.signals(),
             Waitable::LogReader(reader) => reader.signals(),
+            Waitable::Stream(end) => end.signals(),
         }
     }
 
@@ -689,6 +701,7 @@ impl Waitable {
             Waitable::Timer(timer) => timer.waiters(),
             Waitable::Irq(irq) => irq.waiters(),
             Waitable::LogReader(reader) => reader.waiters(),
+            Waitable::Stream(end) => end.waiters(),
         }
     }
 
@@ -702,6 +715,7 @@ impl Waitable {
             Waitable::Timer(timer) => Watch::Timer(timer.clone()),
             Waitable::Irq(irq) => Watch::Irq(irq.clone()),
             Waitable::LogReader(reader) => Watch::LogReader(reader.clone()),
+            Waitable::Stream(end) => Watch::Stream(end.watch()),
         }
     }
 }
@@ -751,6 +765,7 @@ fn resolve_in(process: &Process, handle: Handle) -> Option<Watch> {
 pub fn wake_waiters_of(object: &Object) {
     match object {
         Object::Channel(end) => end.waiters().wake_all(),
+        Object::Stream(end) => end.waiters().wake_all(),
         Object::Process(process) => process.waiters().wake_all(),
         Object::Thread(thread) => thread.exit_signal().waiters().wake_all(),
         Object::Port(port) => port.wake_all(),
@@ -805,12 +820,13 @@ pub fn wait_handle(
     }
 }
 
-/// The observer list of `object`, if it can be observed: a channel end, a process, a thread, a
-/// timer, an interrupt or a log reader. `None` for everything else, a port included (a port posting into a
+/// The observer list of `object`, if it can be observed: a channel end, a stream end, a
+/// process, a thread, a timer, an interrupt or a log reader. `None` for everything else, a port included (a port posting into a
 /// port would need rules against cycles, and nothing needs it).
 pub fn observers_of(object: &Object) -> Option<&Arc<ObserverList>> {
     match object {
         Object::Channel(end) => Some(end.observers()),
+        Object::Stream(end) => Some(end.observers()),
         Object::Process(process) => Some(process.observers()),
         Object::Thread(thread) => Some(thread.exit_signal().observers()),
         Object::Timer(timer) => Some(timer.observers()),
@@ -835,6 +851,7 @@ pub fn observers_of(object: &Object) -> Option<&Arc<ObserverList>> {
 fn signals_of(object: &Object) -> u32 {
     match object {
         Object::Channel(end) => end.signals(),
+        Object::Stream(end) => end.signals(),
         Object::Process(process) => process.signals(),
         Object::Thread(thread) => thread.exit_signal().signals(),
         Object::Port(port) => port.signals(),

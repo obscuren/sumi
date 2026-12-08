@@ -691,6 +691,48 @@ pub const SYS_LOG_READ: u64 = 64;
 /// Errors, in order: for `source` `BadHandle`, `WrongType` or `AccessDenied`; `Invalid` if
 /// `len` is shorter than the report; `Fault` if `buf` is not writable user memory.
 pub const SYS_LOG_PANIC_REPORT: u64 = 65;
+/// `stream_create(flags, out: *mut [u64; 2])`: creates a stream (a pipe's kernel object) and
+/// writes the handles of its two ends to `out`; both get [`STREAM_RIGHTS`]. Returns 0. Each
+/// direction has a byte ring of [`STREAM_CAPACITY`] bytes: what one end writes, the other
+/// reads, in order. The rings and the stream's state are charged to the caller's job (kernel
+/// bytes) until both ends are gone. An end dies when its last handle closes, wherever its
+/// duplicates went; its peer then asserts [`SIG_PEER_CLOSED`]. A pipe hands its write end on
+/// with `WRITE | WAIT | DUPLICATE | TRANSFER` and its read end with
+/// `READ | WAIT | DUPLICATE | TRANSFER` ([`SYS_HANDLE_DUPLICATE`]), so neither end can use the
+/// other direction, and a reader sees end of input only once every duplicate of the write end
+/// is closed.
+///
+/// An end asserts [`SIG_READABLE`] while bytes wait in its inbound ring, [`SIG_WRITABLE`]
+/// while its peer lives and the peer's ring has room, and [`SIG_PEER_CLOSED`] once its peer is
+/// gone.
+///
+/// Errors, in order: `Invalid` if `flags` is not 0; `Fault` if `out` is not writable user
+/// memory; `NoMemory` if the caller's job or handle table has no room (then nothing stays
+/// charged and no handle is left in the table).
+pub const SYS_STREAM_CREATE: u64 = 66;
+/// `stream_write(h, ptr, len)`: writes as many of the `len` bytes at `ptr` as fit in the ring
+/// toward the peer of the stream end `h` (which needs [`rights::WRITE`]) and returns how many
+/// it wrote: all of them, or fewer if the ring fills (a partial write). The bytes of one call
+/// go in together, never interleaved with another writer's. `len` 0 writes nothing and
+/// returns 0.
+///
+/// Errors, in order: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if the range
+/// leaves user space; `PeerClosed` if the peer end is gone; `ShouldWait` if the ring is full;
+/// `Fault` if the bytes are not readable user memory before any was written (a fault after
+/// some were written ends the call with their count; the bytes of the round that faulted are
+/// never written).
+pub const SYS_STREAM_WRITE: u64 = 67;
+/// `stream_read(h, ptr, len)`: reads up to `len` bytes from the ring toward the stream end `h`
+/// (which needs [`rights::READ`]) into `ptr` and returns how many it read: what was there, up
+/// to `len`. `len` 0 reads nothing and returns 0.
+///
+/// Errors, in order: for `h` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if the range
+/// leaves user space; `ShouldWait` if the ring is empty and the peer lives; `PeerClosed` if
+/// it is empty and the peer is gone (end of input: what the peer wrote before it went is read
+/// first); `Fault` if `ptr` is not writable user memory before any byte was read. A fault
+/// loses nothing: the bytes whose copy faulted stay in the ring (and a fault after some were
+/// read ends the call with their count).
+pub const SYS_STREAM_READ: u64 = 68;
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -737,6 +779,13 @@ pub const FRAMEBUFFER_RIGHTS: u32 = rights::WRITE | rights::DUPLICATE | rights::
 /// [`rights::EXECUTE`], and never [`rights::DUPLICATE`] or [`rights::TRANSFER`]: the claim
 /// stays with the process that made it.
 pub const FRAMEBUFFER_MEMORY_RIGHTS: u32 = rights::READ | rights::WRITE | rights::MAP;
+
+/// The bytes each direction of a stream holds ([`SYS_STREAM_CREATE`]).
+pub const STREAM_CAPACITY: usize = 65_536;
+/// The rights of both ends of a new stream: read, write, wait, and duplicate (a pipe narrows
+/// each end to one direction) and pass on.
+pub const STREAM_RIGHTS: u32 =
+    rights::READ | rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
 
 /// Largest message payload, in bytes.
 pub const MSG_MAX_BYTES: usize = 65_536;
@@ -852,11 +901,13 @@ pub const JOB_DEPTH_MAX: usize = 32;
 /// A wait `deadline_ns` that never comes: the wait never times out.
 pub const WAIT_FOREVER: u64 = u64::MAX;
 
-/// Signal: a channel end has a message to read, or a port holds a packet.
+/// Signal: a channel end has a message to read, a stream end bytes to read, a log reader a
+/// record it has not read, or a port holds a packet.
 pub const SIG_READABLE: u32 = 1;
-/// Signal: a channel end's peer has room in its queue for another message.
+/// Signal: a channel end's peer has room in its queue for another message, or a stream end's
+/// peer has room in its ring for another byte.
 pub const SIG_WRITABLE: u32 = 2;
-/// Signal: a channel end's peer is closed. Stays asserted.
+/// Signal: a channel end's (or a stream end's) peer is closed. Stays asserted.
 pub const SIG_PEER_CLOSED: u32 = 4;
 /// Signal: a process or a thread has ended (and what it held has been released). Stays
 /// asserted.
@@ -2580,5 +2631,20 @@ mod tests {
             (&raw mut (*p).groups).write_unaligned(identity.groups);
         }
         assert_eq!(SpawnIdentity::from_bytes(&bytes), identity);
+    }
+
+    #[test]
+    fn stream_numbers_are_stable() {
+        assert_eq!(
+            (SYS_STREAM_CREATE, SYS_STREAM_WRITE, SYS_STREAM_READ),
+            (66, 67, 68)
+        );
+        assert_eq!(STREAM_CAPACITY, 65_536);
+        assert_eq!(
+            STREAM_RIGHTS,
+            rights::READ | rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER
+        );
+        // The signals a stream end asserts are the channel's.
+        assert_eq!((SIG_READABLE, SIG_WRITABLE, SIG_PEER_CLOSED), (1, 2, 4));
     }
 }

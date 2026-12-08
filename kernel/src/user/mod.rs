@@ -220,6 +220,16 @@ pub static TEST_LOG_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_LOG_RULES_
 #[cfg(feature = "ktest")]
 pub static TEST_FB_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FB_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): exercises streams through the system calls (`debug_log`);
+/// exits with 0 if every rule held.
+#[cfg(feature = "ktest")]
+pub static TEST_STREAM_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_STREAM_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): writes 1000 bytes of `a` or `b` to the stream end passed as
+/// that name, after a message on `go` if it has one; exits with 0 once they are written.
+#[cfg(feature = "ktest")]
+pub static TEST_STREAMWRITER_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_STREAMWRITER_ELF"));
+
 /// The namespace service (`user/nsd`, also `bin/nsd` in the ramdisk), for `ns_end_to_end`.
 #[cfg(feature = "ktest")]
 pub static NSD_ELF: &[u8] = include_bytes!(env!("SUMI_NSD_ELF"));
@@ -359,7 +369,7 @@ pub(crate) mod tests {
     use crate::object::job::Job;
     use crate::object::memory::{self, MemoryObject};
     use crate::object::wait::{self, Waitable};
-    use crate::object::{JOB_RIGHTS, Object, channel, debug_log_initial};
+    use crate::object::{JOB_RIGHTS, Object, channel, debug_log_initial, stream};
     use crate::sched::ExitStatus::{self, Exited, Killed};
     use crate::user::identity::Identity;
     use crate::user::process::{Process, run_program, spawn_with_log};
@@ -2266,6 +2276,129 @@ pub(crate) mod tests {
             log.lines().any(|l| l == "log_rules log_rules at debug"),
             "captured log:\n{log}"
         );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(stream_rules_hold, {
+        // Streams through the system calls (invariant C6), checked by `stream_rules` from
+        // ring 3: order across 100 000 bytes, partial writes at the ring's capacity, end of
+        // input, a closed reader, rights, flags, a faulting read, `wait_async`.
+        let job = child_job();
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            let (_, program) = process::spawn_with_log(&job, TEST_STREAM_RULES_ELF, "stream_rules")
+                .expect("stream_rules loads");
+            status = Some(ended_within(&program, 120));
+        });
+        assert_eq!(
+            status,
+            Some(Some(Exited(0))),
+            "stream_rules failed (its exit code names the check) or did not end within 120 s; \
+             captured log:\n{log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "stream_rules rules held"),
+            "captured log:\n{log}"
+        );
+        crate::mm::heap::settle_releases();
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    /// Starts `streamwriter` in `job`, writing `a` or `b` (`letter`) to `w` through a pipe's
+    /// write end (spec §11.3), after a message on `go` (or its peer's close) if given.
+    fn start_writer(
+        job: &Arc<Job>,
+        w: &Arc<stream::End>,
+        letter: &str,
+        go: Option<Arc<End>>,
+    ) -> Arc<Process> {
+        let pipe_w = rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+        let mut handles = alloc::vec![
+            (Object::DebugLog, DEBUG_LOG_RIGHTS),
+            (Object::Stream(w.clone()), pipe_w),
+        ];
+        let mut names = alloc::format!("debug_log\0{letter}\0");
+        if let Some(go) = go {
+            handles.push((Object::Channel(go), channel::END_RIGHTS));
+            names.push_str("go\0");
+        }
+        let (_, program) = process::spawn(
+            job,
+            TEST_STREAMWRITER_ELF,
+            "streamwriter",
+            Identity::ROOT,
+            handles,
+            names.as_bytes(),
+        )
+        .expect("streamwriter loads");
+        program
+    }
+
+    /// Reads `r` into `got` until it says `until` (`ShouldWait`: until nothing waits;
+    /// `PeerClosed`: until end of input, waiting for bytes meanwhile, at most 60 s).
+    fn read_stream(r: &Arc<stream::End>, got: &mut alloc::vec::Vec<u8>, until: Error) {
+        let reader = Waitable::Stream(r.clone());
+        let deadline = wait::deadline_after(60 * 1_000_000_000);
+        let mut buf = [0u8; 512];
+        loop {
+            match r.read(&mut buf) {
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if e == until => return,
+                Err(Error::ShouldWait) => {
+                    wait::wait_one(&reader, SIG_READABLE | SIG_PEER_CLOSED, deadline)
+                        .expect("the writers finish within 60 s");
+                }
+                Err(e) => panic!("read {} bytes, then {e:?}", got.len()),
+            }
+        }
+    }
+
+    ktest!(stream_eof_after_every_writer, {
+        // Review Focus 3: a pipe's write end duplicated into two processes. The reader sees
+        // end of input only once both writers are gone, and the 2000 bytes they wrote, each
+        // writer's in order.
+        let job = child_job();
+        let (w, r) = stream::create(&job).expect("room for a stream");
+
+        // In turn: `b` waits for `go` before it writes, so `a`'s exit alone, with everything
+        // it wrote read, must not end the input.
+        let (go, go_theirs) = channel::create(&job).expect("room for a channel");
+        let a = start_writer(&job, &w, "a", None);
+        let b = start_writer(&job, &w, "b", Some(go_theirs));
+        // Only the two writers hold the write end now.
+        drop(w);
+        assert_eq!(ended_within(&a, 60), Some(Exited(0)), "writer a");
+        let mut got = alloc::vec::Vec::new();
+        read_stream(&r, &mut got, Error::ShouldWait);
+        assert_eq!(got, [b'a'; 1000]);
+        assert_eq!(
+            r.read(&mut [0; 1]),
+            Err(Error::ShouldWait),
+            "end of input while b still holds the write end"
+        );
+        assert_eq!(r.signals() & SIG_PEER_CLOSED, 0);
+        drop(go);
+        read_stream(&r, &mut got, Error::PeerClosed);
+        assert_eq!(ended_within(&b, 60), Some(Exited(0)), "writer b");
+        assert_eq!(got.len(), 2000);
+        assert!(got[1000..].iter().all(|&c| c == b'b'));
+        drop((a, b, r));
+
+        // At once: both write together; every byte arrives, each writer's in order (one
+        // letter each: only the count can show it), and end of input after both.
+        let (w, r) = stream::create(&job).expect("room for a stream");
+        let a = start_writer(&job, &w, "a", None);
+        let b = start_writer(&job, &w, "b", None);
+        drop(w);
+        let mut got = alloc::vec::Vec::new();
+        read_stream(&r, &mut got, Error::PeerClosed);
+        assert_eq!(ended_within(&a, 60), Some(Exited(0)), "writer a");
+        assert_eq!(ended_within(&b, 60), Some(Exited(0)), "writer b");
+        assert_eq!(got.len(), 2000);
+        assert_eq!(got.iter().filter(|&&c| c == b'a').count(), 1000);
+        assert_eq!(got.iter().filter(|&&c| c == b'b').count(), 1000);
+        drop((a, b, r));
+        crate::mm::heap::settle_releases();
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 

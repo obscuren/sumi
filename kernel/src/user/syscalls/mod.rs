@@ -8,6 +8,7 @@ mod log;
 mod memory;
 mod port;
 pub(crate) mod process;
+mod stream;
 pub(crate) mod thread;
 
 use core::fmt;
@@ -21,10 +22,11 @@ use sumi_abi::{
     SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_LOG_PANIC_REPORT, SYS_LOG_READ, SYS_LOG_READER_CREATE,
     SYS_LOG_WRITE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
     SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
-    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE,
-    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
-    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
-    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_STREAM_CREATE,
+    SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF,
+    SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET,
+    SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP,
+    SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -45,6 +47,7 @@ use self::port::{
 use self::process::{
     debug_open_process, process_kill, process_read_memory, process_status, set_fs_base, spawn,
 };
+use self::stream::{stream_create, stream_read, stream_write};
 use self::thread::{
     futex_wait, futex_wake, thread_create, thread_self, thread_set_priority, thread_status,
 };
@@ -126,6 +129,9 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_LOG_READ => log_read(args[0], args[1], args[2]),
         SYS_LOG_PANIC_REPORT => log_panic_report(args[0], args[1], args[2]),
         SYS_FRAMEBUFFER_CLAIM => framebuffer_claim(args[0], args[1]),
+        SYS_STREAM_CREATE => stream_create(args[0], args[1]),
+        SYS_STREAM_WRITE => stream_write(args[0], args[1], args[2]),
+        SYS_STREAM_READ => stream_read(args[0], args[1], args[2]),
         #[cfg(feature = "ktest")]
         SYS_TEST_IRQ_ENABLED => Ok(x86_64::instructions::interrupts::are_enabled() as u64),
         _ => Err(Error::BadSyscall),
@@ -137,7 +143,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
 /// [`Error`] otherwise.
 ///
 /// Every success value stays below 2^63, so it reads as a non-negative `i64` and never as an
-/// error. They are: at most DEBUG_WRITE_MAX; a handle value, whose bit 63 is always clear
+/// error. They are: at most DEBUG_WRITE_MAX; a stream read's or write's count (at most the
+/// `len` asked for, a user range's length); a handle value, whose bit 63 is always clear
 /// (`Handle`: 16 bits of slot and 47 of generation, invariant H8); a signal set, interrupt
 /// count, I/O port or PCI configuration value, or a count of pinned pages; a user address
 /// below USER_TOP; a pid; a count of processes, of threads woken or of pages a quota holds;
@@ -346,6 +353,8 @@ mod tests {
             SYS_LOG_READ,
             SYS_LOG_PANIC_REPORT,
             SYS_FRAMEBUFFER_CLAIM,
+            SYS_STREAM_WRITE,
+            SYS_STREAM_READ,
         ] {
             assert_eq!(
                 dispatch(nr, [1, 0x40_0000, 1, 0, 0, 0]),
@@ -356,6 +365,16 @@ mod tests {
         // `channel_create` takes no handle; a kernel thread has no memory to write them to.
         assert_eq!(
             dispatch(SYS_CHANNEL_CREATE, [0x40_0000, 0, 0, 0, 0, 0]),
+            Error::Fault as i64
+        );
+        // `stream_create` takes no handle: its flags first, then a kernel thread has no memory
+        // to write the ends' handles to.
+        assert_eq!(
+            dispatch(SYS_STREAM_CREATE, [1, 0x40_0000, 0, 0, 0, 0]),
+            Error::Invalid as i64
+        );
+        assert_eq!(
+            dispatch(SYS_STREAM_CREATE, [0, 0x40_0000, 0, 0, 0, 0]),
             Error::Fault as i64
         );
         // `spawn` reads its arguments first; a kernel thread has no memory to read them from.

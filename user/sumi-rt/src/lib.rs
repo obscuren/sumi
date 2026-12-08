@@ -40,8 +40,9 @@ pub use sumi_abi::{
     OBSERVERS_PER_OBJECT, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS,
     PORT_USER_PACKETS_MAX, PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet,
     ProcessStatus, QUOTA_RIGHTS, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED,
-    SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnArgs, SpawnIdentity, Stamp,
-    THREAD_RIGHTS, TIMER_RIGHTS, TIMERS_PER_PROCESS, WAIT_FOREVER, rights,
+    SIG_WRITABLE, STATUS_EXITED, STATUS_KILLED, STATUS_RUNNING, STREAM_CAPACITY, STREAM_RIGHTS,
+    SpawnArgs, SpawnIdentity, Stamp, THREAD_RIGHTS, TIMER_RIGHTS, TIMERS_PER_PROCESS, WAIT_FOREVER,
+    rights,
 };
 use sumi_abi::{
     SPAWN_MAX_HANDLES, SPAWN_NAMES_MAX, SYS_CHANNEL_CREATE, SYS_CHANNEL_READ, SYS_CHANNEL_WRITE,
@@ -52,10 +53,11 @@ use sumi_abi::{
     SYS_JOB_OPEN_PROCESS, SYS_JOB_USAGE, SYS_LOG_PANIC_REPORT, SYS_LOG_READ, SYS_LOG_READER_CREATE,
     SYS_LOG_WRITE, SYS_MMIO_CREATE, SYS_PCI_CONFIG_READ, SYS_PCI_CONFIG_WRITE, SYS_PORT_CREATE,
     SYS_PORT_QUEUE, SYS_PORT_WAIT, SYS_PROCESS_KILL, SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS,
-    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_THREAD_CREATE,
-    SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
-    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
-    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_SET_FS_BASE, SYS_SPAWN, SYS_STREAM_CREATE,
+    SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF,
+    SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET,
+    SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP,
+    SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
@@ -318,6 +320,57 @@ pub fn log_panic_report(source: Handle, buf: &mut [u8]) -> Result<usize, Error> 
 /// report's length or a negative [`Error`] code.
 pub fn log_panic_report_raw(source: Handle, ptr: u64, len: u64) -> i64 {
     syscall6(SYS_LOG_PANIC_REPORT, [source.0, ptr, len, 0, 0, 0])
+}
+
+/// Creates a stream (a pipe's kernel object); returns the handles of its two ends, each with
+/// [`STREAM_RIGHTS`]. What one end writes, the other reads, in order, through a ring of
+/// [`STREAM_CAPACITY`] bytes per direction.
+pub fn stream_create() -> Result<(Handle, Handle), Error> {
+    let mut out = [0u64; 2];
+    check(stream_create_raw(0, out.as_mut_ptr() as u64))?;
+    Ok((Handle(out[0]), Handle(out[1])))
+}
+
+/// The raw `stream_create(flags, out)` system call, with any arguments: returns 0 or a
+/// negative [`Error`] code.
+pub fn stream_create_raw(flags: u64, out: u64) -> i64 {
+    syscall6(SYS_STREAM_CREATE, [flags, out, 0, 0, 0, 0])
+}
+
+/// Writes as much of `bytes` as fits through the stream end `h`; returns how much it wrote
+/// (a partial write when the ring fills). `ShouldWait` when none fits (wait for
+/// [`SIG_WRITABLE`]), `PeerClosed` once the other end is gone.
+pub fn stream_write(h: Handle, bytes: &[u8]) -> Result<usize, Error> {
+    check(stream_write_raw(
+        h,
+        bytes.as_ptr() as u64,
+        bytes.len() as u64,
+    ))
+    .map(|n| n as usize)
+}
+
+/// The raw `stream_write(h, ptr, len)` system call, with any arguments: returns the count or
+/// a negative [`Error`] code.
+pub fn stream_write_raw(h: Handle, ptr: u64, len: u64) -> i64 {
+    syscall3(SYS_STREAM_WRITE, h.0, ptr, len)
+}
+
+/// Reads what the stream end `h` has waiting into `buf`, up to its length; returns how much
+/// it read. `ShouldWait` when nothing waits (wait for [`SIG_READABLE`]), `PeerClosed` when
+/// nothing waits and the other end is gone (end of input).
+pub fn stream_read(h: Handle, buf: &mut [u8]) -> Result<usize, Error> {
+    check(stream_read_raw(
+        h,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    ))
+    .map(|n| n as usize)
+}
+
+/// The raw `stream_read(h, ptr, len)` system call, with any arguments: returns the count or a
+/// negative [`Error`] code.
+pub fn stream_read_raw(h: Handle, ptr: u64, len: u64) -> i64 {
+    syscall6(SYS_STREAM_READ, [h.0, ptr, len, 0, 0, 0])
 }
 
 /// Removes `h` from this process's handle table.

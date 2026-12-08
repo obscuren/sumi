@@ -13,6 +13,7 @@ pub mod log;
 pub mod memory;
 pub mod port;
 pub mod quota;
+pub mod stream;
 pub mod timer;
 pub mod wait;
 
@@ -65,6 +66,10 @@ pub enum Object {
     LogReader(Arc<log::LogReader>),
     /// The framebuffer; `WRITE` lets the holder claim the screen (`framebuffer_claim`).
     Framebuffer(&'static framebuffer::Framebuffer),
+    /// One end of a stream (a pipe's kernel object): `WRITE` lets the holder write bytes to
+    /// the other end, `READ` read what the other end wrote. It asserts `SIG_READABLE`,
+    /// `SIG_WRITABLE` and `SIG_PEER_CLOSED` as a channel end does.
+    Stream(Arc<stream::End>),
 }
 
 /// The rights of the debug-log handle the kernel gives the programs it starts.

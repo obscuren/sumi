@@ -1,0 +1,593 @@
+//! Streams: the kernel object pipes are built on (design spec §11.3, invariant C6).
+//!
+//! A stream has two ends. Each direction has a byte ring of [`STREAM_CAPACITY`] bytes: what
+//! one end writes the other reads, in order, never more than the ring holds. Ends carry
+//! `DUPLICATE`, so an end may have many handles in many processes; it dies when its last one
+//! closes (its `Drop` runs once, wherever the handles went), and only then does its peer see
+//! `SIG_PEER_CLOSED`. So a pipe's reader sees end of input only once every duplicate of the
+//! write end is gone (Review Focus 3).
+//!
+//! # Rules
+//!
+//! - **Rings.** `rings[s]` is the inbound ring of end `s`: end `1 - s` writes it, end `s`
+//!   reads it. A write puts in as much as fits and returns the count (`ShouldWait` when none
+//!   fits, `PeerClosed` once the reader is gone); a read takes what is there, up to the
+//!   buffer (`ShouldWait` when empty and the writer lives, `PeerClosed` when empty and it is
+//!   gone: end of input, after everything it wrote has been read). Zero bytes is `Ok(0)`.
+//! - **Rounds.** A read or write moves at most [`BOUNCE_BYTES`] (4 KiB) per round through a
+//!   kernel buffer on the caller's stack, so the copy from or to user memory happens with no
+//!   spinning lock held and interrupts on, and the ring's lock is held only to copy one
+//!   round between the ring and that buffer: constant work, whatever the caller asked for
+//!   (invariant L7). A call takes at most `STREAM_CAPACITY / BOUNCE_BYTES` (16) rounds, plus
+//!   one when the ring wraps.
+//! - **A fault loses nothing** (pre-flight ruling F22; invariant W3's rule for ports, applied
+//!   to streams). The readers of one ring take turns ([`Core`]'s `readers`, a sleeping
+//!   [`Mutex`]): a round copies ring → buffer without consuming, then buffer → user, and
+//!   consumes under the ring's lock only once that copy succeeded. A fault consumes nothing:
+//!   the call returns the count it already delivered, or `Fault` if none. The writers of one
+//!   ring take turns the same way (`writers`): a round sizes itself to the room (which only
+//!   grows while its writer holds its turn), copies user → buffer, and publishes only once
+//!   that copy succeeded; a fault publishes nothing for that round. So one write call's bytes
+//!   go in together, never interleaved with another writer's.
+//! - **Accounting.** A stream (its shared state, both rings and both ends) is charged to the
+//!   job that created it, whoever writes, until both ends are gone and nothing watches it
+//!   ([`create`], [`STREAM_HEADROOM`]). Nothing is charged after creation (bytes in flight
+//!   live in the rings, already paid for), so the stream keeps no reference to the job: its
+//!   heap pages do (see `heap`'s "Jobs"). Each ring is an allocation of its own of exactly
+//!   [`STREAM_CAPACITY`] bytes, a 64 KiB buddy block (pre-flight ruling F21: inside a larger
+//!   struct it would round up to 128 KiB).
+//! - **Signals.** An end asserts `SIG_READABLE` while its inbound ring holds a byte,
+//!   `SIG_WRITABLE` while its peer is open and the peer's ring has room, and
+//!   `SIG_PEER_CLOSED` once its peer is gone. Every change that can raise a signal wakes the
+//!   waiters and notifies the observations of the end it raises it on, once the ring's lock is
+//!   let go: a write that makes a ring non-empty (readable), a read that frees room in a full
+//!   ring (writable), a close (peer closed). A notify posts what the end asserts when it
+//!   posts, read again under the observer list's lock (`wait`'s "Dropping what a post
+//!   upgraded"). No system call holds a handle table's lock around any of it: the calls look
+//!   the end up, let the table go, then read or write.
+//!
+//! # Locks
+//!
+//! An end's reader or writer turn (a sleeping [`Mutex`], taken with interrupts on), then the
+//! stream's state lock ([`Core`]'s `state`, an `IrqSpinLock`): the Mutex before any spinning
+//! lock (L6 item 8). The state lock is an object's own state lock (L6 item 7): never held
+//! while a waiter list or an observer list is taken, and taken under an observer list's lock
+//! by a notify reading the signals. A thread holds at most one of a stream's turns at a time,
+//! and nothing that blocks happens while it holds one: user copies never sleep (`usercopy`),
+//! and a round that finds no room or no bytes returns rather than waits. So a turn is given
+//! back within the system call that took it.
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+
+use sumi_abi::{Error, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, STREAM_CAPACITY};
+use x86_64::instructions::interrupts;
+
+use super::job::Job;
+use super::wait::{OBSERVER_LIST_HEADROOM, ObserverList, WaiterList};
+use crate::mm::heap;
+use crate::sync::{IrqSpinLock, Mutex};
+
+/// The most bytes one round of a read or write moves through the kernel's buffer.
+pub const BOUNCE_BYTES: usize = 4096;
+
+/// The headroom of a stream's shared state: the `Core` in its `Arc`, and its two observer
+/// lists.
+const CORE_HEADROOM: u64 = heap::arc_headroom::<Core>() + 2 * OBSERVER_LIST_HEADROOM;
+/// The headroom of one ring's storage: a block of its own (order 4, exactly 64 KiB).
+const RING_HEADROOM: u64 = heap::array_headroom::<u8>(STREAM_CAPACITY);
+/// The headroom of each end: the `End` in its `Arc`.
+const END_HEADROOM: u64 = heap::arc_headroom::<End>();
+/// The headroom of a whole stream, which [`create`] allocates in one scope: its shared state,
+/// both rings and both ends.
+pub const STREAM_HEADROOM: u64 = CORE_HEADROOM + 2 * RING_HEADROOM + 2 * END_HEADROOM;
+
+/// The state both ends of a stream share.
+struct Core {
+    state: IrqSpinLock<State>,
+    /// `readers[s]`: the turn of the readers of ring `s` (reads on end `s`).
+    readers: [Mutex<()>; 2],
+    /// `writers[s]`: the turn of the writers into ring `s` (writes on end `1 - s`).
+    writers: [Mutex<()>; 2],
+    /// `waiters[s]`: the threads waiting on end `s`.
+    waiters: [WaiterList; 2],
+    /// `observers[s]`: the observations of end `s` (shared: an observation keeps its list
+    /// alive, not the stream).
+    observers: [Arc<ObserverList>; 2],
+}
+
+struct State {
+    /// `rings[s]`: the inbound ring of end `s`.
+    rings: [Ring; 2],
+    /// Whether end `s` is still open.
+    open: [bool; 2],
+}
+
+/// One direction's bytes: `len` bytes from `head`, wrapping at the end of `bytes`.
+struct Ring {
+    /// Exactly [`STREAM_CAPACITY`] bytes, an allocation of its own.
+    bytes: Box<[u8]>,
+    head: usize,
+    len: usize,
+}
+
+impl Ring {
+    /// An empty ring, allocated in the caller's charging scope. `NoMemory` if the heap has no
+    /// free 64 KiB block.
+    fn new() -> Result<Ring, Error> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(STREAM_CAPACITY)
+            .map_err(|_| Error::NoMemory)?;
+        bytes.resize(STREAM_CAPACITY, 0);
+        Ok(Ring {
+            // Its capacity is its length: no reallocation.
+            bytes: bytes.into_boxed_slice(),
+            head: 0,
+            len: 0,
+        })
+    }
+
+    fn room(&self) -> usize {
+        STREAM_CAPACITY - self.len
+    }
+
+    fn is_full(&self) -> bool {
+        self.len == STREAM_CAPACITY
+    }
+
+    /// Copies the oldest `out.len()` bytes (at most `len`) into `out`, leaving them in the
+    /// ring. At most two copies: up to the end of the storage, then from its start.
+    fn peek(&self, out: &mut [u8]) {
+        let n = out.len();
+        assert!(n <= self.len, "stream: peeked past the bytes held");
+        let first = n.min(STREAM_CAPACITY - self.head);
+        out[..first].copy_from_slice(&self.bytes[self.head..self.head + first]);
+        out[first..].copy_from_slice(&self.bytes[..n - first]);
+    }
+
+    /// Takes the oldest `n` bytes (at most `len`) off the ring.
+    fn consume(&mut self, n: usize) {
+        assert!(n <= self.len, "stream: consumed past the bytes held");
+        self.head = (self.head + n) % STREAM_CAPACITY;
+        self.len -= n;
+    }
+
+    /// Puts `src` (at most the room) after the bytes held. At most two copies, as in `peek`.
+    fn push(&mut self, src: &[u8]) {
+        let n = src.len();
+        assert!(n <= self.room(), "stream: pushed past the room");
+        let tail = (self.head + self.len) % STREAM_CAPACITY;
+        let first = n.min(STREAM_CAPACITY - tail);
+        self.bytes[tail..tail + first].copy_from_slice(&src[..first]);
+        self.bytes[..n - first].copy_from_slice(&src[first..]);
+        self.len += n;
+    }
+}
+
+/// One end of a stream. It dies (closes) when its last reference is dropped: its last handle,
+/// wherever its duplicates went.
+pub struct End {
+    core: Arc<Core>,
+    /// 0 or 1.
+    side: usize,
+}
+
+impl fmt::Debug for End {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("End")
+            .field("side", &self.side)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Creates a stream charged to `job` (kernel bytes: its state, both rings and both ends, in
+/// one charging scope of [`STREAM_HEADROOM`]); returns its two ends. `NoMemory` if the job has
+/// no room, or the heap no free 64 KiB block; nothing stays charged then.
+pub fn create(job: &Arc<Job>) -> Result<(Arc<End>, Arc<End>), Error> {
+    heap::charging(job, STREAM_HEADROOM, || {
+        // A ring made before the other one fails is freed here, inside the scope.
+        let rings = [Ring::new()?, Ring::new()?];
+        let core = Arc::new(Core {
+            state: IrqSpinLock::new(State {
+                rings,
+                open: [true, true],
+            }),
+            readers: [Mutex::new(()), Mutex::new(())],
+            writers: [Mutex::new(()), Mutex::new(())],
+            waiters: [WaiterList::new(), WaiterList::new()],
+            observers: [ObserverList::new(), ObserverList::new()],
+        });
+        let a = Arc::new(End {
+            core: core.clone(),
+            side: 0,
+        });
+        Ok((a, Arc::new(End { core, side: 1 })))
+    })?
+}
+
+/// The signals end `side` asserts, from its stream's state.
+fn signals(state: &State, side: usize) -> u32 {
+    let peer = 1 - side;
+    let mut signals = 0;
+    if state.rings[side].len > 0 {
+        signals |= SIG_READABLE;
+    }
+    if !state.open[peer] {
+        signals |= SIG_PEER_CLOSED;
+    } else if !state.rings[peer].is_full() {
+        signals |= SIG_WRITABLE;
+    }
+    signals
+}
+
+impl Core {
+    /// The signals end `side` asserts, or `None` once it is closed.
+    fn signals(&self, side: usize) -> Option<u32> {
+        let state = self.state.lock();
+        state.open[side].then(|| signals(&state, side))
+    }
+
+    /// Wakes the waiters of end `side` and posts its observations for what it asserts now.
+    /// With no spinning lock held (a notify asserts interrupts are on).
+    fn changed(&self, side: usize) {
+        self.waiters[side].wake_all();
+        self.observers[side].notify_unlocked_with(|| self.signals(side).unwrap_or(0));
+    }
+}
+
+/// How a call that moved `done` bytes before `error` ends: with the count if it moved any,
+/// with the error otherwise.
+fn partial(done: usize, error: Error) -> Result<usize, Error> {
+    if done > 0 { Ok(done) } else { Err(error) }
+}
+
+impl End {
+    fn peer(&self) -> usize {
+        1 - self.side
+    }
+
+    /// The signals this end asserts now (see the module docs).
+    pub fn signals(&self) -> u32 {
+        signals(&self.core.state.lock(), self.side)
+    }
+
+    /// The threads waiting on this end.
+    pub fn waiters(&self) -> &WaiterList {
+        &self.core.waiters[self.side]
+    }
+
+    /// The observations of this end.
+    pub fn observers(&self) -> &Arc<ObserverList> {
+        &self.core.observers[self.side]
+    }
+
+    /// What a waiter through a handle holds of this end while it waits: its signals and
+    /// waiter list, without keeping the end open.
+    pub fn watch(&self) -> StreamWatch {
+        StreamWatch {
+            core: self.core.clone(),
+            side: self.side,
+        }
+    }
+
+    /// Writes as much of `src` as fits into the peer's ring ([`End::write_with`]).
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
+    pub fn write(&self, src: &[u8]) -> Result<usize, Error> {
+        self.write_with(src.len(), |at, buf| {
+            buf.copy_from_slice(&src[at..at + buf.len()]);
+            Ok(())
+        })
+    }
+
+    /// Reads what this end's ring holds into `dst`, up to its length ([`End::read_with`]).
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
+    pub fn read(&self, dst: &mut [u8]) -> Result<usize, Error> {
+        self.read_with(dst.len(), |at, bytes| {
+            dst[at..at + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    /// Writes up to `len` bytes into the peer's ring, as many as fit, and returns how many it
+    /// wrote. `source(at, buf)` fills `buf` with the bytes from offset `at` of what is
+    /// written, one round of at most [`BOUNCE_BYTES`] at a time, with no spinning lock held
+    /// (a system call copies from user memory there). Takes this ring's writer turn for the
+    /// whole call, so its bytes go in together.
+    ///
+    /// `Ok(0)` for `len` 0. Otherwise errors, only when nothing was written: `PeerClosed` if
+    /// the peer is gone; `ShouldWait` if the ring is full; an error from `source` (a fault),
+    /// which publishes nothing of its round. Once some bytes are in, any of these ends the
+    /// call with their count instead.
+    pub fn write_with(
+        &self,
+        len: usize,
+        mut source: impl FnMut(usize, &mut [u8]) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        if len == 0 {
+            return Ok(0);
+        }
+        let to = self.peer();
+        let _turn = self.core.writers[to].lock();
+        let mut bounce = [0u8; BOUNCE_BYTES];
+        let mut done = 0;
+        while done < len {
+            let room = {
+                let state = self.core.state.lock();
+                if !state.open[to] {
+                    return partial(done, Error::PeerClosed);
+                }
+                state.rings[to].room()
+            };
+            if room == 0 {
+                return partial(done, Error::ShouldWait);
+            }
+            // The room only grows while this writer holds its turn (only reads change the
+            // ring meanwhile), so the round still fits when it goes in.
+            let round = &mut bounce[..room.min(BOUNCE_BYTES).min(len - done)];
+            if let Err(e) = source(done, round) {
+                return partial(done, e);
+            }
+            let was_empty = {
+                let mut state = self.core.state.lock();
+                if !state.open[to] {
+                    return partial(done, Error::PeerClosed);
+                }
+                let ring = &mut state.rings[to];
+                let was_empty = ring.len == 0;
+                // At most 4 KiB copied with interrupts off: constant work (L7).
+                ring.push(round);
+                was_empty
+            };
+            done += round.len();
+            if was_empty {
+                // The peer is readable now.
+                self.core.changed(to);
+            }
+        }
+        Ok(done)
+    }
+
+    /// Reads up to `len` bytes from this end's ring and returns how many it read: what was
+    /// there, up to `len`. `sink(at, bytes)` takes the bytes for offset `at` of what is read,
+    /// one round of at most [`BOUNCE_BYTES`] at a time, with no spinning lock held (a system
+    /// call copies to user memory there); the round leaves the ring only once `sink` took it.
+    /// Takes this ring's reader turn for the whole call.
+    ///
+    /// `Ok(0)` for `len` 0. Otherwise errors, only when nothing was read: `ShouldWait` if the
+    /// ring is empty and the peer lives; `PeerClosed` if it is empty and the peer is gone (end
+    /// of input); an error from `sink` (a fault), which takes nothing off the ring. Once some
+    /// bytes are read, any of these ends the call with their count instead.
+    pub fn read_with(
+        &self,
+        len: usize,
+        mut sink: impl FnMut(usize, &[u8]) -> Result<(), Error>,
+    ) -> Result<usize, Error> {
+        if len == 0 {
+            return Ok(0);
+        }
+        let from = self.side;
+        let _turn = self.core.readers[from].lock();
+        let mut bounce = [0u8; BOUNCE_BYTES];
+        let mut done = 0;
+        while done < len {
+            let n = {
+                let state = self.core.state.lock();
+                let ring = &state.rings[from];
+                if ring.len == 0 {
+                    let empty = if state.open[self.peer()] {
+                        Error::ShouldWait
+                    } else {
+                        Error::PeerClosed
+                    };
+                    return partial(done, empty);
+                }
+                let n = ring.len.min(BOUNCE_BYTES).min(len - done);
+                // At most 4 KiB copied with interrupts off: constant work (L7).
+                ring.peek(&mut bounce[..n]);
+                n
+            };
+            if let Err(e) = sink(done, &bounce[..n]) {
+                return partial(done, e);
+            }
+            let was_full = {
+                let mut state = self.core.state.lock();
+                let ring = &mut state.rings[from];
+                let was_full = ring.is_full();
+                // Still the bytes peeked: only this reader takes bytes off while it holds its
+                // turn, and writers only add after them.
+                ring.consume(n);
+                was_full
+            };
+            done += n;
+            if was_full {
+                // The peer is writable again.
+                self.core.changed(self.peer());
+            }
+        }
+        Ok(done)
+    }
+}
+
+impl Drop for End {
+    /// Marks this end closed: its peer asserts `SIG_PEER_CLOSED` from now on, and its waiters
+    /// are woken and observations notified. This end's own waiters are woken too: only
+    /// waiters that watch it without holding it can be on its list now (`wait_one` waiters
+    /// through `wait::wait_handle`), and they find it closed (`BadHandle`). Its own
+    /// observations were all cancelled when the handles they were made through left their
+    /// tables. The rings stay until the shared state goes (both ends, and every watch).
+    /// Notifying needs interrupts on, so an end is never closed under a spinning lock
+    /// (asserted, a real `assert!`).
+    fn drop(&mut self) {
+        assert!(
+            interrupts::are_enabled(),
+            "stream: end closed with interrupts off"
+        );
+        self.core.state.lock().open[self.side] = false;
+        self.core.changed(self.peer());
+        self.core.waiters[self.side].wake_all();
+    }
+}
+
+/// A stream end as a waiter through a handle sees it for the length of a wait
+/// ([`End::watch`]): it keeps the stream's shared state, and so the end's waiter list, alive,
+/// but not the end, which still closes when its last holder lets go.
+pub struct StreamWatch {
+    core: Arc<Core>,
+    side: usize,
+}
+
+impl StreamWatch {
+    /// The signals the end asserts, or `None` once it is closed.
+    pub fn signals(&self) -> Option<u32> {
+        self.core.signals(self.side)
+    }
+
+    /// The threads waiting on the end.
+    pub fn waiters(&self) -> &WaiterList {
+        &self.core.waiters[self.side]
+    }
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use sumi_abi::JobLimits;
+
+    use super::*;
+    use crate::ktest::ktest;
+
+    fn job() -> crate::object::job::LiveJob {
+        Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("room for a job")
+    }
+
+    /// `n` bytes of a pattern that does not repeat every power of two.
+    fn pattern(from: usize, n: usize) -> Vec<u8> {
+        (from..from + n).map(|i| (i % 251) as u8).collect()
+    }
+
+    ktest!(stream_charged_to_creator, {
+        // Both rings (2 × 64 KiB) and the rest are charged to the creating job as kernel
+        // bytes, exactly the pages they pin, and all of it goes back once both ends are gone.
+        let job = job();
+        let before = job.usage().kernel_bytes;
+        let (a, b) = create(&job).expect("room for a stream");
+        let charged = job.usage().kernel_bytes;
+        assert!(
+            charged >= before + 2 * STREAM_CAPACITY as u64,
+            "charged {charged}, from {before}"
+        );
+        assert_eq!(charged, heap::held(&job), "charged exactly its pages");
+        // Bytes in flight cost nothing more: the rings are already paid for.
+        assert_eq!(a.write(&[7; 1000]), Ok(1000));
+        assert_eq!(job.usage().kernel_bytes, charged);
+        drop(a);
+        assert_eq!(job.usage().kernel_bytes, charged, "the shared state stays");
+        drop(b);
+        heap::settle_releases();
+        assert_eq!(job.usage().kernel_bytes, before);
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(heap::overruns(), 0);
+    });
+
+    ktest!(stream_refused_without_room, {
+        // A job whose kernel-bytes cap cannot hold two rings gets `NoMemory`, never a panic,
+        // and nothing stays charged.
+        let job = Job::new_child(
+            &Job::root(),
+            JobLimits {
+                kernel_bytes: 2 * STREAM_CAPACITY as u64,
+                ..JobLimits::UNLIMITED
+            },
+            false,
+        )
+        .expect("room for a job");
+        assert_eq!(create(&job).map(|_| ()), Err(Error::NoMemory));
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(heap::overruns(), 0);
+    });
+
+    ktest!(stream_moves_bytes_in_order, {
+        // Partial writes at the ring's capacity, wrap-around, `ShouldWait` both ways, and end
+        // of input only after everything written was read.
+        let job = job();
+        let (a, b) = create(&job).expect("room for a stream");
+        let mut buf = vec![0u8; 3 * STREAM_CAPACITY];
+        assert_eq!(b.read(&mut buf), Err(Error::ShouldWait));
+        assert_eq!(a.signals(), SIG_WRITABLE);
+        assert_eq!(a.write(&[]), Ok(0));
+        let first = pattern(0, 70_000);
+        assert_eq!(a.write(&first), Ok(STREAM_CAPACITY));
+        assert_eq!(a.write(&first[STREAM_CAPACITY..]), Err(Error::ShouldWait));
+        assert_eq!(a.signals(), 0, "full: not writable");
+        assert_eq!(b.signals(), SIG_READABLE | SIG_WRITABLE);
+        // Reading 10 lets exactly 10 more in, at the ring's end (wrapping).
+        assert_eq!(b.read(&mut buf[..10]), Ok(10));
+        assert_eq!(buf[..10], first[..10]);
+        assert_eq!(a.write(&first[STREAM_CAPACITY..]), Ok(10));
+        assert_eq!(
+            a.write(&first[STREAM_CAPACITY + 10..]),
+            Err(Error::ShouldWait)
+        );
+        // The rest comes out in order, across the wrap.
+        assert_eq!(b.read(&mut buf), Ok(STREAM_CAPACITY));
+        assert_eq!(buf[..STREAM_CAPACITY], first[10..STREAM_CAPACITY + 10]);
+        assert_eq!(b.read(&mut buf), Err(Error::ShouldWait));
+        // Closed with bytes in the ring: the reader reads them, then `PeerClosed`.
+        assert_eq!(a.write(b"last words"), Ok(10));
+        drop(a);
+        assert_eq!(b.signals(), SIG_READABLE | SIG_PEER_CLOSED);
+        assert_eq!(b.read(&mut buf), Ok(10));
+        assert_eq!(&buf[..10], b"last words");
+        assert_eq!(b.read(&mut buf), Err(Error::PeerClosed));
+        assert_eq!(b.write(b"anyone?"), Err(Error::PeerClosed));
+        assert_eq!(b.read(&mut []), Ok(0));
+    });
+
+    ktest!(stream_fault_loses_nothing, {
+        // Pre-flight ruling F22: a read whose copy out faults takes nothing off the ring, and
+        // a write whose copy in faults puts nothing of that round in; after a round that
+        // went through, the fault ends the call with its count.
+        let job = job();
+        let (a, b) = create(&job).expect("room for a stream");
+        let bytes = pattern(0, 5000);
+        assert_eq!(
+            a.write_with(bytes.len(), |_, _| Err(Error::Fault)),
+            Err(Error::Fault)
+        );
+        assert_eq!(b.signals(), SIG_WRITABLE, "nothing was published");
+        let mut rounds = 0;
+        let wrote = a.write_with(bytes.len(), |at, buf| {
+            rounds += 1;
+            if rounds == 2 {
+                return Err(Error::Fault);
+            }
+            buf.copy_from_slice(&bytes[at..at + buf.len()]);
+            Ok(())
+        });
+        assert_eq!(wrote, Ok(BOUNCE_BYTES), "the first round went in");
+        assert_eq!(a.write(&bytes[BOUNCE_BYTES..]), Ok(5000 - BOUNCE_BYTES));
+        // Reads: a fault in the first round keeps everything.
+        assert_eq!(
+            b.read_with(5000, |_, _| Err(Error::Fault)),
+            Err(Error::Fault)
+        );
+        let mut got = vec![0u8; 5000];
+        let mut rounds = 0;
+        let read = b.read_with(5000, |at, chunk| {
+            rounds += 1;
+            if rounds == 2 {
+                return Err(Error::Fault);
+            }
+            got[at..at + chunk.len()].copy_from_slice(chunk);
+            Ok(())
+        });
+        assert_eq!(read, Ok(BOUNCE_BYTES), "the first round was delivered");
+        assert_eq!(b.read(&mut got[BOUNCE_BYTES..]), Ok(5000 - BOUNCE_BYTES));
+        assert_eq!(got, bytes, "nothing lost, nothing twice");
+    });
+}
