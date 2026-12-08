@@ -176,7 +176,8 @@ fn clock_get() -> u64 {
 /// `len`. Needs no handle: random bytes grant nothing. `Invalid` past `RANDOM_GET_MAX`, then
 /// `Fault` if the range leaves user space or a page is not writable. The generator fills a
 /// buffer on this stack under its lock (constant work, L7), and the copy to user memory runs
-/// after the lock is let go, with interrupts on.
+/// after the lock is let go, with interrupts on. The buffer is wiped after the copy, whether it
+/// faulted or not (X10).
 fn random_get(buf: u64, len: u64) -> Result<u64, Error> {
     if len > RANDOM_GET_MAX as u64 {
         return Err(Error::Invalid);
@@ -185,8 +186,9 @@ fn random_get(buf: u64, len: u64) -> Result<u64, Error> {
     let mut bytes = [0u8; RANDOM_GET_MAX];
     let bytes = &mut bytes[..len as usize];
     random::fill(bytes);
-    copy_to_user(buf, bytes)?;
-    Ok(len)
+    let copied = copy_to_user(buf, bytes);
+    random::wipe(bytes);
+    copied.map(|()| len)
 }
 
 /// `cpu_current()`: the index of the core the caller runs on (possibly stale as soon as it

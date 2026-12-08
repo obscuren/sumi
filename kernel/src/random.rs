@@ -20,10 +20,19 @@
 //! (invariant L7): at most [`BLOCKS_PER_REQUEST_MAX`] blocks, one more to mix every 1 MiB
 //! (with at most 10 `RDRAND` tries), and copies into a kernel buffer of at most 256 bytes.
 //! `random_get` copies that buffer to user memory after the lock is let go.
-
-use core::sync::atomic::{Ordering, compiler_fence};
+//!
+//! **Wiping.** Fast key erasure holds only if no copy of an old key, nor of bytes handed out,
+//! stays in kernel memory. Every array that held one is wiped with volatile writes once used
+//! (`sumi_chacha::block`'s state, this module's blocks and keys, the seed, and `random_get`'s
+//! buffer after its copy, whether it faulted or not). The compiler also spills key words to
+//! stack slots no code names: so the work runs in frames of its own (`Generator::fill`,
+//! `Generator::mix` and [`seed`] are never inlined), and once they return the caller
+//! overwrites [`SCRUB_BYTES`] of the stack below itself ([`scrub_stack`]), which covers their
+//! frames and `block`'s. Registers are not cleared: the next code to run overwrites them, and
+//! a context switch saves only a thread's own.
 
 use sumi_abi::RANDOM_GET_MAX;
+use sumi_chacha::wipe_bytes;
 
 use crate::arch::x86_64::cpu;
 use crate::klog::{kok, kwarn};
@@ -43,6 +52,10 @@ const _: () = assert!(BLOCKS_PER_REQUEST_MAX == 5);
 const MIX_EVERY_BYTES: u64 = 1 << 20;
 /// The last nonce word of a mix's block; an output block has 0 there.
 const MIX_DOMAIN: u32 = 1;
+/// The stack [`scrub_stack`] overwrites below its caller: more than the frames of
+/// `Generator::fill` (or `seed`, with `Generator::mix`) and `sumi_chacha::block` together
+/// (`random_leaves_nothing_on_the_stack` checks 4 KiB below the caller).
+const SCRUB_BYTES: usize = 1024;
 
 /// Where the seed came from, weakest last.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -84,13 +97,19 @@ fn key_words(bytes: &[u8; KEY_BYTES]) -> [u32; 8] {
 }
 
 /// Overwrites `bytes` with zeros, in a way the compiler keeps although nothing reads them
-/// afterwards: key material left on a stack would undo the key's erasure.
-fn wipe(bytes: &mut [u8]) {
-    for byte in bytes.iter_mut() {
-        // SAFETY: `byte` is a valid, aligned, exclusive reference.
-        unsafe { core::ptr::write_volatile(byte, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
+/// afterwards: random bytes or key material left in kernel memory would undo the key's
+/// erasure (`sumi_chacha::wipe_bytes`).
+pub fn wipe(bytes: &mut [u8]) {
+    wipe_bytes(bytes);
+}
+
+/// Overwrites [`SCRUB_BYTES`] of the stack just below the caller's frame with zeros: where the
+/// frames of the calls it has just made were, with whatever key words and bytes the compiler
+/// spilled there. Never inlined, so its array lies below the caller's frame.
+#[inline(never)]
+fn scrub_stack() {
+    let mut area = [0u8; SCRUB_BYTES];
+    wipe(&mut area);
 }
 
 impl Generator {
@@ -103,7 +122,8 @@ impl Generator {
         crate::sched::budget::step();
     }
 
-    /// Mixes `value` into the key (see the module docs).
+    /// Mixes `value` into the key (see the module docs). Never inlined: see "Wiping".
+    #[inline(never)]
     fn mix(&mut self, value: u64) {
         let mut out = [0u8; BLOCK_BYTES];
         let nonce = [value as u32, (value >> 32) as u32, MIX_DOMAIN];
@@ -118,6 +138,8 @@ impl Generator {
     }
 
     /// Fills `buf` (at most [`RANDOM_GET_MAX`] bytes) and replaces the key (fast key erasure).
+    /// Never inlined: see "Wiping".
+    #[inline(never)]
     fn fill(&mut self, buf: &mut [u8]) {
         if self.since_mix >= MIX_EVERY_BYTES {
             self.mix(cpu::rdrand64().unwrap_or_else(time::rdtsc));
@@ -156,6 +178,21 @@ fn seed_value() -> (u64, Source) {
 /// or a warning if neither instruction gave one. Call once, at boot, after `time::init` and
 /// `klog::init`, before anything asks for random bytes.
 pub fn init() {
+    let source = seed();
+    scrub_stack();
+    match source {
+        Source::Rdseed => kok!(tag: "random", "seeded from RDSEED"),
+        Source::Rdrand => kok!(tag: "random", "seeded from RDRAND"),
+        Source::Clock => {
+            kwarn!(tag: "random", "no RDSEED or RDRAND; seeded from the clock only");
+        }
+    }
+}
+
+/// Seeds the generator for [`init`] and returns the weakest source a seed value came from.
+/// Never inlined: see "Wiping".
+#[inline(never)]
+fn seed() -> Source {
     let tsc = time::rdtsc();
     let mut seed = [0u8; KEY_BYTES];
     let mut source = Source::Rdseed;
@@ -172,27 +209,25 @@ pub fn init() {
         g.seeded = true;
     }
     wipe(&mut seed);
-    match source {
-        Source::Rdseed => kok!(tag: "random", "seeded from RDSEED"),
-        Source::Rdrand => kok!(tag: "random", "seeded from RDRAND"),
-        Source::Clock => {
-            kwarn!(tag: "random", "no RDSEED or RDRAND; seeded from the clock only");
-        }
-    }
+    source
 }
 
 /// Fills `buf` with random bytes from the generator. `buf` holds at most [`RANDOM_GET_MAX`]
 /// bytes (asserted: callers check user lengths first), so the hold of the generator's lock is
-/// constant work. Panics if [`init`] has not run.
+/// constant work. Panics if [`init`] has not run. Scrubs the stack below itself before it
+/// returns ([`scrub_stack`]); `buf` is the caller's to wipe once used ([`wipe`]).
 pub fn fill(buf: &mut [u8]) {
     assert!(
         buf.len() <= RANDOM_GET_MAX,
         "random: a request of {} bytes",
         buf.len()
     );
-    let mut g = GENERATOR.lock();
-    assert!(g.seeded, "random: asked before it was seeded");
-    g.fill(buf);
+    {
+        let mut g = GENERATOR.lock();
+        assert!(g.seeded, "random: asked before it was seeded");
+        g.fill(buf);
+    }
+    scrub_stack();
 }
 
 #[cfg(feature = "ktest")]
@@ -200,6 +235,10 @@ mod tests {
     use super::*;
     use crate::ktest::ktest;
     use crate::sched::budget;
+
+    /// The bytes below the stack pointer `random_leaves_nothing_on_the_stack` looks at: far
+    /// more than a `random_get` call's frames take.
+    const RESIDUE_WINDOW: usize = 4096;
 
     ktest!(random_differs_and_fills, {
         let mut a = [0u8; RANDOM_GET_MAX];
@@ -241,5 +280,66 @@ mod tests {
         let ((), short) = budget::measure(|| fill(&mut buf[..32]));
         assert_eq!(short, 1, "32 bytes and the next key take one block");
         crate::klog::kinfo!(tag: "random", "a 256-byte request took at most {most} steps");
+    });
+
+    ktest!(random_leaves_nothing_on_the_stack, {
+        // X10: a `random_get` call (here from a kernel thread, so its copy to user memory
+        // fails with `Fault` after the bytes are made) leaves on the stack neither a word of
+        // the key it made them with nor 8 bytes in a row of what it made. The stack below the
+        // stack pointer is copied out right after the call, with interrupts off so nothing
+        // else writes there meanwhile; only then is the expected output computed.
+        use alloc::vec;
+        use alloc::vec::Vec;
+        use sumi_abi::{Error, SYS_RANDOM_GET};
+        let mut below = vec![0u8; RESIDUE_WINDOW];
+        let (key, counter) = {
+            let mut g = GENERATOR.lock();
+            // No mix in this request: its first block is the old key's block `counter`.
+            g.since_mix = 0;
+            (g.key, g.counter)
+        };
+        let result = x86_64::instructions::interrupts::without_interrupts(|| {
+            let result =
+                crate::user::syscalls::dispatch(SYS_RANDOM_GET, [0x40_0000, 256, 0, 0, 0, 0]);
+            let sp: usize;
+            // SAFETY: reads the stack pointer only.
+            unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack)) };
+            // SAFETY: the window lies in this thread's kernel stack (64 KiB, and this test
+            // runs far from its bottom), mapped and readable; nothing below the stack pointer
+            // is live, and `below` is a heap buffer of the window's length.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (sp - RESIDUE_WINDOW) as *const u8,
+                    below.as_mut_ptr(),
+                    RESIDUE_WINDOW,
+                );
+            }
+            result
+        });
+        assert_eq!(result, Error::Fault as i64);
+        let (words, _) = below.as_chunks::<4>();
+        let key_words = words
+            .iter()
+            .filter(|w| key.contains(&u32::from_le_bytes(**w)))
+            .count();
+        // The bytes the call made: the old key's block `counter` after its first 32 bytes (the
+        // next key), then blocks `counter + 1` to `counter + 4`.
+        let mut made = Vec::with_capacity(RANDOM_GET_MAX);
+        let mut block = [0u8; BLOCK_BYTES];
+        for i in 0..BLOCKS_PER_REQUEST_MAX {
+            let n = counter + i;
+            sumi_chacha::block(&key, n as u32, &[(n >> 32) as u32, 0, 0], &mut block);
+            made.extend_from_slice(if i == 0 { &block[KEY_BYTES..] } else { &block });
+        }
+        made.truncate(RANDOM_GET_MAX);
+        let mut runs: Vec<[u8; 8]> = made.windows(8).map(|w| w.try_into().unwrap()).collect();
+        runs.sort_unstable();
+        let output_runs = below
+            .windows(8)
+            .filter(|w| runs.binary_search(&(*w).try_into().unwrap()).is_ok())
+            .count();
+        crate::klog::kinfo!(tag: "random", "below the stack: {key_words} key words, {output_runs} runs of output");
+        assert_eq!(key_words, 0, "words of the old key left on the stack");
+        assert_eq!(output_runs, 0, "output left on the stack");
     });
 }

@@ -1,9 +1,33 @@
 //! The ChaCha20 block function of RFC 8439 §2.3, for the kernel's random generator
-//! (`kernel/src/random.rs`). `no_std`, no allocation, no unsafe code.
+//! (`kernel/src/random.rs`), and the wipes that clear key material after use. `no_std`, no
+//! allocation.
 #![no_std]
+
+use core::sync::atomic::{Ordering, compiler_fence};
 
 /// The four constant words that begin every state: "expand 32-byte k", little-endian.
 const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+
+/// Overwrites `words` with zeros by volatile writes, then a compiler fence, so the compiler
+/// keeps the writes although nothing reads the words afterwards: key material left in memory
+/// would undo a key's erasure. (It clears only these words; copies the compiler made in
+/// registers or other stack slots are the caller's to clear.)
+pub fn wipe_words(words: &mut [u32]) {
+    for word in words.iter_mut() {
+        // SAFETY: `word` is a valid, aligned, exclusive reference.
+        unsafe { core::ptr::write_volatile(word, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// [`wipe_words`] for bytes.
+pub fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, exclusive reference.
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
 
 /// RFC 8439 §2.1: the quarter round on words `a`, `b`, `c`, `d` of `s`.
 #[inline(always)]
@@ -25,27 +49,47 @@ fn quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
 ///
 /// A caller that wants a 64-bit block counter (the original ChaCha's) passes its low half as
 /// `counter` and its high half as `nonce[0]`: the state is the same.
+///
+/// The state it works in holds the key, so it is wiped before `block` returns
+/// ([`wipe_words`]); spills the compiler makes elsewhere on the stack are not (the kernel
+/// scrubs the stack below its caller: `random::scrub_stack`).
 pub fn block(key: &[u32; 8], counter: u32, nonce: &[u32; 3], out: &mut [u8; 64]) {
-    let mut initial = [0u32; 16];
+    let mut state = [[0u32; 16]; 2];
+    block_in(key, counter, nonce, out, &mut state);
+}
+
+/// [`block`], with its two state arrays (the initial state, which holds the key, and the
+/// working state, from which `out` gives back the key) in `state`, where a test can see them
+/// afterwards: both are wiped before it returns.
+fn block_in(
+    key: &[u32; 8],
+    counter: u32,
+    nonce: &[u32; 3],
+    out: &mut [u8; 64],
+    state: &mut [[u32; 16]; 2],
+) {
+    let [initial, s] = state;
     initial[..4].copy_from_slice(&CONSTANTS);
     initial[4..12].copy_from_slice(key);
     initial[12] = counter;
     initial[13..].copy_from_slice(nonce);
-    let mut s = initial;
+    *s = *initial;
     for _ in 0..10 {
-        quarter_round(&mut s, 0, 4, 8, 12);
-        quarter_round(&mut s, 1, 5, 9, 13);
-        quarter_round(&mut s, 2, 6, 10, 14);
-        quarter_round(&mut s, 3, 7, 11, 15);
-        quarter_round(&mut s, 0, 5, 10, 15);
-        quarter_round(&mut s, 1, 6, 11, 12);
-        quarter_round(&mut s, 2, 7, 8, 13);
-        quarter_round(&mut s, 3, 4, 9, 14);
+        quarter_round(s, 0, 4, 8, 12);
+        quarter_round(s, 1, 5, 9, 13);
+        quarter_round(s, 2, 6, 10, 14);
+        quarter_round(s, 3, 7, 11, 15);
+        quarter_round(s, 0, 5, 10, 15);
+        quarter_round(s, 1, 6, 11, 12);
+        quarter_round(s, 2, 7, 8, 13);
+        quarter_round(s, 3, 4, 9, 14);
     }
     let (words, _) = out.as_chunks_mut::<4>();
     for (i, word) in words.iter_mut().enumerate() {
         *word = s[i].wrapping_add(initial[i]).to_le_bytes();
     }
+    wipe_words(initial);
+    wipe_words(s);
 }
 
 #[cfg(test)]
@@ -85,6 +129,20 @@ mod tests {
              d2826446079faa0914c2d705d98b02a2 b5129cd1de164eb9cbd083e8a2503c4e",
         );
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn block_wipes_its_state() {
+        // The state arrays `block` works in hold the key (and the working state, from which
+        // `out` gives back the key): both are zero when it returns, and the block is right.
+        let key_bytes: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let key: [u32; 8] = words(&key_bytes);
+        let nonce: [u32; 3] = words(&hex::<12>("000000090000004a00000000"));
+        let mut out = [0u8; 64];
+        let mut state = [[0xA5A5_A5A5u32; 16]; 2];
+        block_in(&key, 1, &nonce, &mut out, &mut state);
+        assert_eq!(state, [[0; 16]; 2], "the state was left behind");
+        assert_eq!(out[..4], [0x10, 0xf1, 0xe7, 0xe4]);
     }
 
     #[test]
