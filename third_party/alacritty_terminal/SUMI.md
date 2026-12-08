@@ -123,6 +123,14 @@ alacritty_terminal, trimmed".
    `vi_cursor_keep_pos_on_scrollback_buffer`; the `vi_mode_cursor` assertions in
    `scroll_display_page_up` and `scroll_display_page_down` are dropped, their
    `display_offset` assertions kept.
+11. `Cargo.toml`: `vte`'s `std` feature removed (features `["ansi"]` only). With `std`, vte keeps an
+    OSC string in a `Vec` without limit, and alacritty copies it into window titles, the title
+    stack and OSC 8 hyperlinks: a program printing `ESC ] 0 ;` and endless bytes grew the
+    console's heap without bound (7c Task 3 review). Without it the OSC buffer is a fixed
+    1024 bytes (the rest of a long string is dropped, the sequence still ends normally); DCS,
+    APC, SOS and PM keep nothing. Nothing in the crate named `StdSyncHandler`; `sumi-term`
+    supplies the synchronised-update timer (`Processor<SyncTimer>`). Both test commands pass
+    unchanged. A later commit than patches 1 to 10.
 
 ## What stays
 

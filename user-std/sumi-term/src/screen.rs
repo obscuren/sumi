@@ -9,14 +9,14 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::color::COUNT as COLOR_COUNT;
 use alacritty_terminal::term::{Config, Osc52, Term, TermDamage, TermMode};
-use alacritty_terminal::vte::ansi::{Color, Processor, Rgb as TermRgb};
+use alacritty_terminal::vte::ansi::{Color, Processor, Rgb as TermRgb, Timeout};
 use sumi_style::Rgb;
 
 use crate::theme;
@@ -114,10 +114,28 @@ impl EventListener for Listener {
     }
 }
 
+/// The synchronised-update timer (DEC mode 2026). vte's own is behind its `std` feature,
+/// which also makes its OSC buffer unbounded: Sumi builds vte without `std` (SUMI.md,
+/// patch 11), so an OSC string is held to vte's fixed buffer (1024 bytes, the rest dropped).
+#[derive(Default)]
+struct SyncTimer(Option<Instant>);
+
+impl Timeout for SyncTimer {
+    fn set_timeout(&mut self, duration: Duration) {
+        self.0 = Some(Instant::now() + duration);
+    }
+    fn clear_timeout(&mut self) {
+        self.0 = None;
+    }
+    fn pending_timeout(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
 /// A terminal screen with its parser. Not `Send` (ruling H25).
 pub struct Terminal {
     term: Term<Listener>,
-    processor: Processor,
+    processor: Processor<SyncTimer>,
     pending: Rc<RefCell<Vec<Event>>>,
     cell_px: (u16, u16),
 }
@@ -177,7 +195,7 @@ impl Terminal {
     /// The end of the synchronised update in progress (DEC mode 2026), if any: after it the
     /// held-back output is shown whether or not the program ended the update.
     pub fn sync_deadline(&self) -> Option<Instant> {
-        self.processor.sync_timeout().sync_timeout()
+        self.processor.sync_timeout().0
     }
 
     /// Ends a synchronised update now (its time ran out).
