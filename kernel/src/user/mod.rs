@@ -918,6 +918,16 @@ pub(crate) mod tests {
         "   syscall",
         "   ud2",
         "sumi_user_job_suspend_end:",
+        // Waits on the futex at FLAG (which holds 0) with no deadline, again whenever the
+        // wait returns: a thread that stays blocked in the kernel until it is killed.
+        "sumi_user_park:",
+        "1: mov eax, {futex_wait}",
+        "   mov edi, {flag}",
+        "   xor esi, esi",
+        "   mov rdx, -1",
+        "   syscall",
+        "   jmp 1b",
+        "sumi_user_park_end:",
         ".popsection",
         flag = const FLAG,
         stack = const STACK_TOP - 0x1000,
@@ -929,6 +939,7 @@ pub(crate) mod tests {
         read_memory = const sumi_abi::SYS_PROCESS_READ_MEMORY,
         job_kill = const sumi_abi::SYS_JOB_KILL,
         job_suspend = const sumi_abi::SYS_JOB_SUSPEND,
+        futex_wait = const sumi_abi::SYS_FUTEX_WAIT,
         vmo_create = const sumi_abi::SYS_VMO_CREATE,
         vmo_map = const sumi_abi::SYS_VMO_MAP,
         vmo_unmap = const sumi_abi::SYS_VMO_UNMAP,
@@ -1013,6 +1024,8 @@ pub(crate) mod tests {
         static sumi_user_job_kill_end: u8;
         static sumi_user_job_suspend: u8;
         static sumi_user_job_suspend_end: u8;
+        static sumi_user_park: u8;
+        static sumi_user_park_end: u8;
     }
 
     fn bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -2759,6 +2772,100 @@ pub(crate) mod tests {
     /// this mode (xtask's `blit-cost` boot, and `cargo xtask ktest` for this test); every other
     /// boot keeps the firmware's.
     const BLIT_SCREEN: (u64, u64) = (1920, 1200);
+
+    /// How many threads `suspend_and_kill_hold_bounded`'s process parks.
+    const PARKED_THREADS: usize = 128;
+
+    ktest!(suspend_and_kill_hold_bounded, {
+        // Invariant L7: a process of 128 threads, each parked in `futex_wait`, in a job of its
+        // own. Suspending the job (20 tokens, made and closed one after another) and killing
+        // the process may not hold any lock for a number of steps that grows with its
+        // threads: walking them under the process's list of threads took 128 steps a hold. A
+        // suspend sends each other core at most one IPI, with no lock held; a kill takes the
+        // threads a batch per hold. The most any hold takes is a kernel-heap allocation's (the
+        // tokens').
+        use crate::sched::budget::{self, HEAP_STEP_BUDGET};
+        let job = child_job();
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(&raw const sumi_user_park, &raw const sumi_user_park_end);
+        let (parked, _) = code_process(&job, code, &[], Identity::ROOT, debug_log_initial());
+        let ids: Vec<_> = (0..PARKED_THREADS)
+            .map(|_| process::start_thread(&parked, CODE, STACK_TOP).expect("room for a thread"))
+            .collect();
+        budget::reset_max_hold();
+        budget::measure_holds_here(true);
+        for _ in 0..20 {
+            drop(SuspendToken::new(&job, &job).expect("room for a token"));
+        }
+        budget::measure_holds_here(false);
+        let suspend_hold = budget::max_hold();
+        budget::reset_max_hold();
+        budget::measure_holds_here(true);
+        parked.kill();
+        budget::measure_holds_here(false);
+        let kill_hold = budget::max_hold();
+        crate::klog::kinfo!(tag: "budget", "with {PARKED_THREADS} threads in a process: a suspend held a lock for at most {suspend_hold} steps, a kill {kill_hold}");
+        for id in ids {
+            assert_eq!(
+                sched::join(id),
+                Killed {
+                    vector: sumi_abi::KILL_BY_MANAGE
+                }
+            );
+        }
+        assert!(!job.is_suspended());
+        for (what, hold) in [("suspend", suspend_hold), ("kill", kill_hold)] {
+            assert!(
+                (1..=HEAP_STEP_BUDGET).contains(&hold),
+                "a {what} held a lock for {hold} steps"
+            );
+        }
+        drop(parked);
+        crate::mm::heap::settle_releases();
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(self_suspension_stops_the_caller, {
+        // Unix-like (`kill -STOP $$`): a ring-3 program that suspends its own job stops at the
+        // end of that call and stays stopped, its own token holding it, until it is killed.
+        // The kill ends it, and its end closes the token: the job resumes.
+        let job = child_job();
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_job_suspend,
+            &raw const sumi_user_job_suspend_end,
+        );
+        let [log] = debug_log_initial();
+        let (caller, _) = code_process(
+            &job,
+            code,
+            &[],
+            Identity::ROOT,
+            [log, (Object::Job(job.clone()), JOB_RIGHTS)],
+        );
+        let id = process::start_thread(&caller, CODE, STACK_TOP).expect("a thread");
+        assert!(
+            within(10_000_000_000, || job.is_suspended()),
+            "the job was never suspended"
+        );
+        // Had the call returned to ring 3, the program would exit with its result at once.
+        sched::sleep(100_000_000);
+        assert_eq!(caller.status(), None, "the caller did not stop");
+        job.kill();
+        assert_eq!(
+            sched::join(id),
+            Killed {
+                vector: sumi_abi::KILL_BY_MANAGE
+            }
+        );
+        assert!(
+            within(10_000_000_000, || !job.is_suspended()),
+            "the caller's end did not close its token"
+        );
+        drop(caller);
+        crate::mm::heap::settle_releases();
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
 
     ktest!(blit_cost, {
         // The copy-cost measurement (spec §6.4, plan 7a Task 1): `blit_cost` copies to the

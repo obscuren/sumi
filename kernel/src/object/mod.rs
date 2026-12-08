@@ -75,7 +75,7 @@ pub enum Object {
     /// job.
     SuspendToken(
         // Never read: the handle only holds it, and dropping it resumes the job.
-        #[allow(dead_code)] Arc<job::SuspendToken>,
+        #[expect(dead_code, reason = "held only: its drop resumes the job")] Arc<job::SuspendToken>,
     ),
 }
 

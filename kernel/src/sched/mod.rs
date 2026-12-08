@@ -164,8 +164,11 @@
 //! A user thread whose job is suspended (`object::job`'s "Suspending") stops at the same
 //! boundaries, right before the kill check ([`stop_if_suspended`]), and before a new thread
 //! first enters ring 3: it blocks there, killably, on its job's `resumed` list. A suspend
-//! sends a thread running on another core the same reschedule IPI ([`nudge`]). Its wait ends
-//! on a kill, so a kill always wins: the thread leaves the stop and ends in the check after.
+//! sends the same reschedule IPI to each other core whose running thread's job it suspended,
+//! at most one per core ([`cores_running`], [`interrupt_cores`]): each core publishes the job
+//! of the user thread it switches to (`CoreSched::running_job`), and a thread that switches in
+//! after the suspend looked passes a boundary before it reaches ring 3. Its wait ends on a
+//! kill, so a kill always wins: the thread leaves the stop and ends in the check after.
 //!
 //! # Waiting
 //!
@@ -237,18 +240,17 @@
 //! scheduler's. No observer list, port queue, timer object's lock, job accounts lock or any
 //! other waiter list is ever taken in interrupt context, and nothing is torn down there.
 //!
-//! Waiter lists and timer queues never nest with a process's list of threads, in either
-//! direction. A process starts its threads ([`start`]), kills them ([`kill`]) and nudges them
-//! ([`nudge`]) under its list's lock, and a thread ending ([`end`]) takes it with nothing else held. The registry is
-//! taken alone, or under a process's list. Never two threads' locks at once, never two
-//! timer-queue locks, and never two run-queue locks (stealing takes the victim's queue lock
-//! alone, then the thread's and its own). All are `IrqSpinLock`s, so a timer tick can never
-//! interrupt a holder (on the same CPU) and deadlock against it. No last reference to anything
-//! (a thread, process, channel end, memory object, port, timer, interrupt or DMA object) is
-//! dropped under any of them, nor in interrupt context: a notify that may drop the last
-//! reference to a port runs with none held and interrupts on (`object::wait`'s `Notify` and
-//! `ObserverList::notify`, which asserts it), and ports, timers and interrupt objects assert
-//! interrupts are on in their `Drop`.
+//! Waiter lists and timer queues never nest with a process's list of threads, in either direction.
+//! A process starts its threads ([`start`]) and kills them ([`kill`], a batch per hold) under its
+//! list's lock, and a thread ending ([`end`]) takes it with nothing else held. The registry is
+//! taken alone, or under a process's list. Never two threads' locks at once, never two timer-queue
+//! locks, and never two run-queue locks (stealing takes the victim's queue lock alone, then the
+//! thread's and its own). All are `IrqSpinLock`s, so a timer tick can never interrupt a holder (on
+//! the same CPU) and deadlock against it. No last reference to anything (a thread, process, channel
+//! end, memory object, port, timer, interrupt or DMA object) is dropped under any of them, nor in
+//! interrupt context: a notify that may drop the last reference to a port runs with none held and
+//! interrupts on (`object::wait`'s `Notify` and `ObserverList::notify`, which asserts it), and
+//! ports, timers and interrupt objects assert interrupts are on in their `Drop`.
 
 #[cfg(feature = "ktest")]
 pub(crate) mod budget;
@@ -356,6 +358,10 @@ pub struct CoreSched {
     /// The level of the thread this core runs, or has picked to run next ([`NO_LEVEL`]: its
     /// idle thread).
     running: AtomicU8,
+    /// The job of the user thread this core runs (null: a kernel thread), set as the core
+    /// switches to it. Compared by address only, never followed: a suspend sends the cores
+    /// running a job it suspended a reschedule IPI ([`cores_running`]).
+    running_job: AtomicPtr<Job>,
 }
 
 impl CoreSched {
@@ -368,6 +374,7 @@ impl CoreSched {
             highest_ready: AtomicU8::new(NO_LEVEL),
             ready: AtomicU32::new(0),
             running: AtomicU8::new(NO_LEVEL),
+            running_job: AtomicPtr::new(ptr::null_mut()),
         }
     }
 
@@ -1116,6 +1123,14 @@ fn switch_to(cpu: &PerCpu, cur: &Thread, next: Arc<Thread>) {
         .prev
         .store(ptr::from_ref(cur).cast_mut(), Ordering::Relaxed);
     cpu.set_current_thread(Arc::as_ptr(&next));
+    // SeqCst: pairs with a suspend's step of a job's count and its look at this field
+    // (`cores_running`): either the suspend sees `next`'s job here, or `next`, which passes a
+    // boundary (`stop_if_suspended`) before it reaches ring 3, sees the raised count.
+    let job = next
+        .process
+        .as_deref()
+        .map_or(ptr::null_mut(), |p| Arc::as_ptr(&p.job).cast_mut());
+    cpu.core_sched().running_job.store(job, Ordering::SeqCst);
     // Eager FPU switching (spec §8.4): `cur`'s user registers (FPU/SSE state, FS and user GS
     // base) go into `cur` itself, never a per-core cache, and `next`'s come from `next`: it
     // may last have run on another core. The kernel touches none of them in between.
@@ -1394,14 +1409,33 @@ fn interrupt_if_elsewhere(s: &SchedState, here: &PerCpu) {
     }
 }
 
-/// Sends thread `t` the reschedule IPI [`kill`] sends if it runs on another core, so that a
-/// thread in ring 3 there enters the kernel at once (its job was suspended: it stops at that
-/// entry, [`stop_if_suspended`]). Does nothing to a thread that is not running, or runs here.
-/// Takes `t`'s lock (see "Locks").
-pub fn nudge(t: &Thread) {
+/// The cores whose running thread is a user thread of `job`, a bit per core index, as each
+/// published it at its last switch (`CoreSched::running_job`): one load per core, compared by
+/// address only. Call it after raising `job`'s suspend count: a core that switches to a
+/// thread of `job` after this load runs it through a boundary ([`stop_if_suspended`]) before
+/// ring 3, and that boundary sees the count (both sides SeqCst).
+pub fn cores_running(job: &Job) -> u64 {
+    let mut cores = 0;
+    percpu::for_each(|cpu| {
+        if ptr::eq(cpu.core_sched().running_job.load(Ordering::SeqCst), job) {
+            cores |= 1 << cpu.index();
+        }
+    });
+    cores
+}
+
+/// Sends each core in `cores` (a bit per core index) but the calling one a reschedule IPI,
+/// one each, the IPI [`kill`] sends: a thread there in ring 3 enters the kernel at once, and
+/// so passes a boundary ([`stop_if_suspended`]). The caller needs none: it returns to ring 3
+/// only through a boundary of its own. Takes no lock; at most one step per core.
+pub fn interrupt_cores(cores: u64) {
     let _irq = IrqOff::new();
-    let here = percpu::current();
-    interrupt_if_elsewhere(&t.sched.lock(), here);
+    let here = percpu::current().index();
+    percpu::for_each(|cpu| {
+        if cores & (1 << cpu.index()) != 0 && cpu.index() != here {
+            apic::send_ipi(cpu.apic_id(), VECTOR_RESCHEDULE);
+        }
+    });
 }
 
 /// Threads killed while in a system call body (ktest builds).
@@ -1869,6 +1903,15 @@ fn end(status: ExitStatus, whole: bool) -> ! {
     interrupts::disable();
     let me = me();
     assert!(!me.idle, "the idle thread cannot exit");
+    if whole && let Some(process) = &me.process {
+        // Its process begins to end, and its other threads are killed, a batch per hold of
+        // the list's lock with interrupts on between (invariant L7). Safe from a fault's trap
+        // too: this thread holds nothing and runs on its own kernel stack (a fault in ring 3
+        // never uses an IST stack), and nothing here returns to ring 3.
+        interrupts::enable();
+        process.begin_ending(status, me);
+        interrupts::disable();
+    }
     if let Some(process) = &me.process {
         process.thread_ending(me, status, whole);
     }

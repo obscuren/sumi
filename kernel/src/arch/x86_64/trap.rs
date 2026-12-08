@@ -277,12 +277,12 @@ static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 /// After an interrupt's handler, the interrupted thread is preempted if this core queued a
 /// thread that outranks it meanwhile (`sched::preempt_if_asked`).
 ///
-/// An interrupt that came from ring 3 is a kernel entry of a user thread: if the thread's
-/// process was killed meanwhile, the thread ends here instead of returning to ring 3 (in the
-/// state [`kill_user_thread`] describes); if its job was suspended, it stops here first
-/// (`sched::stop_if_suspended`), until the job resumes or the thread is killed. A kill from another core sends a reschedule IPI to
-/// the thread's core, and the timer interrupts a spinning thread every tick anyway, so a kill
-/// reaches even a thread that never makes a system call.
+/// An interrupt that came from ring 3 is a kernel entry of a user thread: if the thread's process
+/// was killed meanwhile, the thread ends here instead of returning to ring 3 (in the state
+/// [`kill_user_thread`] describes); if its job was suspended, it stops here first
+/// (`sched::stop_if_suspended`), until the job resumes or the thread is killed. A kill from another
+/// core sends a reschedule IPI to the thread's core, and the timer interrupts a spinning thread
+/// every tick anyway, so a kill reaches even a thread that never makes a system call.
 extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
     if frame.vector < 32 {
         exception(frame);

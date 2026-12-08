@@ -125,6 +125,15 @@
 //! taken in increasing order of a key (the pid, or the child's place in its parent's list), so
 //! a walk visits once every entry present throughout, whatever is added or removed meanwhile.
 //!
+//! A process list's batch is found by scanning the list for the smallest pids past the last
+//! batch ([`next_batch`]), so a hold grows with the job's processes. Children are listed in
+//! increasing key order, in a list of their own ([`Children`]) in which each child finds its
+//! entry in constant time ([`Job::entry`]): a walk keeps the last child of a batch it could
+//! upgrade, which stays listed while held, and the next batch starts right after that child's
+//! entry. A child whose upgrade fails is dying (its `Drop` waits for this lock to unlist it):
+//! the walk that finds it unlists it then and there, so no later batch passes it again. Each
+//! hold of a lists lock in a children walk looks at no more than [`BATCH`] entries.
+//!
 //! # Suspending
 //!
 //! A [`SuspendToken`] (`job_suspend`, spec §12.7) stops a job's subtree: while it lives, no
@@ -132,9 +141,12 @@
 //! (`suspended`): its own and every ancestor's, kept in every job of the subtree, so a thread's
 //! check is one load of its own job's count (`sched::stop_if_suspended`, at every return to
 //! user mode). Making a token walks the subtree ([`Job::suspend_walk`]): each job's count goes
-//! up by one, and each running thread of its processes on another core is sent the reschedule
-//! IPI a kill sends (`Process::nudge`), so a thread in user mode enters the kernel at once and
-//! stops there. The token's `Drop` walks the subtree again: each count goes down by one, and a
+//! up by one, and the walk notes the cores whose running thread belongs to a job it raised
+//! (`sched::cores_running`: one load per core). After the walk each core noted, but the
+//! caller's, is sent one reschedule IPI, the IPI a kill sends (`sched::interrupt_cores`), so a
+//! thread in user mode there enters the kernel at once and stops; one not running then passes
+//! a boundary before it next runs user code. No process or thread is walked. The token's
+//! `Drop` walks the subtree again: each count goes down by one, and a
 //! job whose count reaches 0 wakes its `resumed` list, where its stopped threads wait. A kill
 //! always wins: a stopped thread waits killably, and a killed one leaves the stop and ends.
 //!
@@ -158,13 +170,13 @@
 //! # Locks
 //!
 //! A job's lists lock is a leaf but for the heap's: nothing is taken under it, and nothing is
-//! dropped under it but the entry being unlinked, whose free may give back the last object of
-//! a heap page (the heap's lock, then the accounts lock to release that page's charge, and
-//! for a job's last page the heap's list of jobs to release: leaves that take nothing). It is
-//! never taken in interrupt context: the drops that unlink a process or a child job (and
-//! release the charges that hold a job) all run in thread context, the deferred-work thread's
-//! among them (`sched::deferred`). A job's `Drop` (which takes its parent's lists lock) never
-//! runs inside a free: a job's last page hands its reference to the deferred-work thread.
+//! dropped under it but a process's entry being unlinked (a child's is freed after it), whose free
+//! may give back the last object of a heap page (the heap's lock, then the accounts lock to release
+//! that page's charge, and for a job's last page the heap's list of jobs to release: leaves that
+//! take nothing). It is never taken in interrupt context: the drops that unlink a process or a
+//! child job (and release the charges that hold a job) all run in thread context, the deferred-work
+//! thread's among them (`sched::deferred`). A job's `Drop` (which takes its parent's lists lock)
+//! never runs inside a free: a job's last page hands its reference to the deferred-work thread.
 //!
 //! [`ACCOUNTS`] is a leaf too: charging and releasing take it alone, for one walk of the claims
 //! (see "Accounting"), from under whatever their caller holds, a job's lists lock included
@@ -173,11 +185,13 @@
 //! dropped, a process unlisted) under any lock too, a job's lists lock aside: a process is
 //! unlisted first, then lets go.
 
+use alloc::boxed::Box;
 use alloc::collections::LinkedList;
 use alloc::sync::{Arc, Weak};
 use core::fmt;
 use core::ops::Deref;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use sumi_abi::{Error, JOB_DEPTH_MAX, JobLimits, PRIORITY_MAX};
 
@@ -218,7 +232,7 @@ pub const fn entry_headroom<T>() -> u64 {
 
 /// The headroom a child job needs of its parent: the job itself in its `Arc`, and its entry
 /// in the parent's list of children.
-const JOB_HEADROOM: u64 = heap::arc_headroom::<Job>() + entry_headroom::<(u64, Weak<Job>)>();
+const JOB_HEADROOM: u64 = heap::arc_headroom::<Job>() + heap::box_headroom::<ChildEntry>();
 
 /// The headroom of a process's entry in its job's list of processes.
 pub const PID_ENTRY_HEADROOM: u64 = entry_headroom::<(u64, Weak<Process>)>();
@@ -268,6 +282,10 @@ pub struct Job {
     /// The threads of its processes stopped while it is suspended (`sched::stop_if_suspended`);
     /// woken when `suspended` drops to 0.
     resumed: WaiterList,
+    /// Its entry in its parent's list of children ([`Children`]): null until it is listed (and
+    /// for the root), then fixed until its `Drop` frees it. Set before the parent's lists lock
+    /// that links the entry is let go, and read under that lock.
+    entry: AtomicPtr<ChildEntry>,
     lists: IrqSpinLock<Lists>,
     /// The heap's part: the job's own slab pages (see `mm::heap`'s "Jobs").
     pub(crate) slabs: heap::JobSlabs,
@@ -287,12 +305,95 @@ impl fmt::Debug for Job {
 struct Lists {
     /// The live processes in this job (not in its children), with their pids.
     processes: LinkedList<(u64, Weak<Process>)>,
-    /// The child jobs, each with its key: the value of `added` when it was listed.
-    children: LinkedList<(u64, Weak<Job>)>,
+    /// The child jobs, oldest first, each with its key: the value of `added` when it was
+    /// listed.
+    children: Children,
     /// How many children were ever listed, plus 1: the next child's key. Keys start at 1 (a
     /// walk starts after key 0) and only go up, so a walk can tell the children listed before
     /// a point from those listed after (see "Suspending" in the module docs).
     added: u64,
+}
+
+/// A child job's entry in its parent's list of children ([`Children`]): allocated with the
+/// child (charged to the parent), freed by the child's `Drop` once it is out of the list. Read
+/// and written only under the parent's lists lock.
+struct ChildEntry {
+    /// The value of the parent's `added` when the child was listed.
+    key: u64,
+    job: Weak<Job>,
+    prev: *mut ChildEntry,
+    next: *mut ChildEntry,
+    /// Whether it is in the list: a walk unlists a dying child's entry, which its `Drop` then
+    /// leaves alone.
+    listed: bool,
+}
+
+/// A batch of a children walk ([`Job::next_children`]): each entry looked at, with its child,
+/// or `None` if the child was dying.
+type ChildBatch = [Option<Option<Arc<Job>>>; BATCH];
+
+/// A job's children, in the order they were listed (so by increasing key): a doubly linked
+/// list of [`ChildEntry`]s, each reached from its child ([`Job::entry`]), so a child leaves in
+/// constant time and a walk goes on from a child it holds (see "Killing" in the module docs).
+/// Linking and unlinking allocate and free nothing.
+struct Children {
+    first: *mut ChildEntry,
+    last: *mut ChildEntry,
+}
+
+// SAFETY: the entries are reached only under the lists lock that holds the list (and by their
+// child's `Drop`, once out of it).
+unsafe impl Send for Children {}
+
+impl Children {
+    const fn new() -> Children {
+        Children {
+            first: ptr::null_mut(),
+            last: ptr::null_mut(),
+        }
+    }
+
+    /// Links `entry` at the end.
+    ///
+    /// # Safety
+    ///
+    /// `entry` is valid, in no list, and stays valid until it is unlinked.
+    unsafe fn push_back(&mut self, entry: *mut ChildEntry) {
+        // SAFETY: valid, and ours (the caller's contract); `last`, if any, is in this list.
+        unsafe {
+            (*entry).prev = self.last;
+            (*entry).next = ptr::null_mut();
+            (*entry).listed = true;
+            match self.last.is_null() {
+                true => self.first = entry,
+                false => (*self.last).next = entry,
+            }
+        }
+        self.last = entry;
+    }
+
+    /// Unlinks `entry`.
+    ///
+    /// # Safety
+    ///
+    /// `entry` is in this list.
+    unsafe fn unlink(&mut self, entry: *mut ChildEntry) {
+        // SAFETY: `entry` and its neighbours are in this list (the caller's contract).
+        unsafe {
+            let (prev, next) = ((*entry).prev, (*entry).next);
+            match prev.is_null() {
+                true => self.first = next,
+                false => (*prev).next = next,
+            }
+            match next.is_null() {
+                true => self.last = prev,
+                false => (*next).prev = prev,
+            }
+            (*entry).prev = ptr::null_mut();
+            (*entry).next = ptr::null_mut();
+            (*entry).listed = false;
+        }
+    }
 }
 
 static ROOT: spin::Once<Arc<Job>> = spin::Once::new();
@@ -335,9 +436,10 @@ impl Job {
             killed: AtomicBool::new(false),
             suspended: AtomicU32::new(0),
             resumed: WaiterList::new(),
+            entry: AtomicPtr::new(ptr::null_mut()),
             lists: IrqSpinLock::new(Lists {
                 processes: LinkedList::new(),
-                children: LinkedList::new(),
+                children: Children::new(),
                 added: 1,
             }),
             slabs: heap::JobSlabs::new(),
@@ -397,7 +499,7 @@ impl Job {
         }
         // The job and its list entry are allocated for `parent`, its entry before the list's
         // lock is taken (linked under it without allocating).
-        let (child, mut entry) = heap::charging(parent, JOB_HEADROOM, || {
+        let (child, entry) = heap::charging(parent, JOB_HEADROOM, || {
             // The reserves, before the job exists: from here on its death gives them back.
             let reserves = [
                 (ChargeKind::KernelBytes, limits.reserve_kernel_bytes),
@@ -414,15 +516,26 @@ impl Job {
             // A holder of `parent` until it dies (`retire`), counted before it can die.
             parent.holders.fetch_add(1, Ordering::Relaxed);
             let child = LiveJob::new(Arc::new(Job::new(Some(parent.clone()), limits, new_app)));
-            let mut entry = LinkedList::new();
-            entry.push_back((0, Arc::downgrade(&child)));
+            let entry = Box::new(ChildEntry {
+                key: 0,
+                job: Arc::downgrade(&child),
+                prev: ptr::null_mut(),
+                next: ptr::null_mut(),
+                listed: false,
+            });
             Ok((child, entry))
         })??;
         {
             let mut lists = parent.lists.lock();
-            if let Some((key, _)) = entry.front_mut() {
-                *key = lists.added;
-            }
+            let mut entry = entry;
+            entry.key = lists.added;
+            let entry = Box::into_raw(entry);
+            // Before the lock is let go: a walk reaches the child only under it. From here on
+            // the child's `Drop` frees the entry.
+            child.entry.store(entry, Ordering::Relaxed);
+            // SAFETY: `entry` is new, in no list, and freed only by the child's `Drop`, which
+            // unlists it first under this lock.
+            unsafe { lists.children.push_back(entry) };
             lists.added += 1;
             // Listed with the parent's count, under the lock that orders it with every suspend
             // walk's step at the parent: a walk that stepped the parent before this sees a key
@@ -432,7 +545,6 @@ impl Job {
             child
                 .suspended
                 .store(parent.suspended.load(Ordering::SeqCst), Ordering::SeqCst);
-            lists.children.append(&mut entry);
         }
         // Listed first, then checked again (see the module docs): a kill that this check
         // misses walks `parent`'s children later and marks this one.
@@ -631,25 +743,70 @@ impl Job {
     /// module docs). Recurses at most [`JOB_DEPTH_MAX`] levels.
     fn for_each_job(self: &Arc<Self>, f: &mut dyn FnMut(&Arc<Job>)) {
         f(self);
-        let mut after = 0;
+        self.for_each_child(u64::MAX, &mut |child| child.for_each_job(f));
+    }
+
+    /// Calls `f` with each child of this job listed before key `below` (all: `u64::MAX`), in
+    /// the order they were listed, holding no lock: a batch per hold of the lists lock, each
+    /// started after the last child the walk holds ([`Job::next_children`]). Visits once every
+    /// child listed throughout; skips the dying.
+    fn for_each_child(&self, below: u64, f: &mut dyn FnMut(&Arc<Job>)) {
+        // The last child visited, held so that it stays listed: the next batch starts after it.
+        let mut from: Option<Arc<Job>> = None;
         loop {
-            let batch = next_batch(
-                &self.lists.lock().children,
-                |&(key, _)| key,
-                after,
-                |(_, child)| child.upgrade(),
-            );
+            let batch = self.next_children(from.as_ref(), below);
             if batch[0].is_none() {
                 return;
             }
-            for (key, child) in batch.iter().flatten() {
-                after = *key;
-                if let Some(child) = child {
-                    child.for_each_job(f);
-                }
+            for child in batch.into_iter().flatten().flatten() {
+                f(&child);
+                // The one held before is dropped here, with no lock held: it may be a job's
+                // last reference.
+                from = Some(child);
             }
-            // `batch` is dropped here, with no lock held: it may hold a job's last reference.
         }
+    }
+
+    /// The next children for a walk (see "Killing" in the module docs): up to [`BATCH`] entries
+    /// listed after `from` (a child of this job the caller holds, so still listed; `None`: from
+    /// the first), stopping at the first listed at or after key `below`; each child, or `None`
+    /// if it is dying, which is unlisted here. Looks at no more than [`BATCH`] entries.
+    fn next_children(&self, from: Option<&Arc<Job>>, below: u64) -> ChildBatch {
+        let mut lists = self.lists.lock();
+        let mut at = match from {
+            Some(child) => {
+                debug_assert!(child.parent.as_deref().is_some_and(|p| ptr::eq(p, self)));
+                let entry = child.entry.load(Ordering::Relaxed);
+                // SAFETY: `child` is alive, so its `Drop` has not unlisted and freed its entry,
+                // and no walk unlists a child it can upgrade: the entry is in this list, which
+                // is ours under the lock.
+                unsafe { (*entry).next }
+            }
+            None => lists.children.first,
+        };
+        let mut batch = [const { None }; BATCH];
+        for slot in &mut batch {
+            if at.is_null() {
+                break;
+            }
+            #[cfg(feature = "ktest")]
+            crate::sched::budget::step();
+            // SAFETY: an entry in this list, under its lock: valid until unlisted.
+            let entry = unsafe { &*at };
+            if entry.key >= below {
+                break;
+            }
+            let next = entry.next;
+            let child = entry.job.upgrade();
+            if child.is_none() {
+                // Dying: its `Drop` waits for this lock, then finds it unlisted.
+                // SAFETY: `at` is in this list.
+                unsafe { lists.children.unlink(at) };
+            }
+            *slot = Some(child);
+            at = next;
+        }
+        batch
     }
 
     /// Calls `f` with the pid and the entry of each live process in this job (not its
@@ -914,6 +1071,8 @@ fn next_batch<T, U>(
 ) -> [Option<(u64, U)>; BATCH] {
     let mut picked: [Option<(u64, &T)>; BATCH] = [None; BATCH];
     for item in list {
+        #[cfg(feature = "ktest")]
+        crate::sched::budget::step();
         let k = key(item);
         if k <= after || picked[BATCH - 1].is_some_and(|(last, _)| last < k) {
             continue;
@@ -947,7 +1106,7 @@ impl Drop for Job {
     /// nothing is left in the lists or charged.
     fn drop(&mut self) {
         let lists = self.lists.get_mut();
-        debug_assert!(lists.processes.is_empty() && lists.children.is_empty());
+        debug_assert!(lists.processes.is_empty() && lists.children.first.is_null());
         debug_assert_eq!(
             self.usage(),
             JobLimits::default(),
@@ -958,9 +1117,22 @@ impl Drop for Job {
             "job: dropped while claimed"
         );
         debug_assert_eq!(heap::held(self), 0, "job: dropped holding heap pages");
-        if let Some(parent) = &self.parent {
-            let me: *const Job = self;
-            remove_first(&mut parent.lists.lock().children, |(_, w)| w.as_ptr() == me);
+        let entry = *self.entry.get_mut();
+        if let Some(parent) = &self.parent
+            && !entry.is_null()
+        {
+            {
+                let mut lists = parent.lists.lock();
+                // SAFETY: its own entry, freed only below; listed unless a walk unlisted it
+                // (it found the job dying), under this lock.
+                if unsafe { (*entry).listed } {
+                    // SAFETY: as above: in the parent's list.
+                    unsafe { lists.children.unlink(entry) };
+                }
+            }
+            // SAFETY: made by `Box::into_raw` in `new_child`; out of every list, so no one
+            // else reaches it.
+            drop(unsafe { Box::from_raw(entry) });
         }
         // With nothing charged inside it, the job claims at most its reserves of its parent:
         // given back here unless it died before.
@@ -1079,7 +1251,9 @@ impl SuspendToken {
         Arc::get_mut(&mut token)
             .expect("a new token has one holder")
             .applied = true;
-        job.suspend_walk(true);
+        let mut cores = 0;
+        job.suspend_walk(true, &mut cores);
+        crate::sched::interrupt_cores(cores);
         Ok(token)
     }
 }
@@ -1095,7 +1269,7 @@ impl Drop for SuspendToken {
                 x86_64::instructions::interrupts::are_enabled(),
                 "job: a suspend token dropped with interrupts off"
             );
-            self.job.suspend_walk(false);
+            self.job.suspend_walk(false, &mut 0);
         }
     }
 }
@@ -1122,18 +1296,20 @@ impl Job {
     }
 
     /// One suspend token's step down this job's subtree (see "Suspending" in the module
-    /// docs): `up` raises each job's count by one and nudges its processes' running threads
-    /// (`Process::nudge`), else lowers it by one and wakes the `resumed` list of each job it
-    /// brings to 0. Each job is stepped under its lists lock, and only the children listed
-    /// before that step are visited (one listed later took the stepped count when it was
-    /// listed). One lists lock at a time, a batch of entries per hold, with no lock held while
-    /// nudging, waking or dropping what a batch upgraded. Recurses at most [`JOB_DEPTH_MAX`]
-    /// levels. Thread context.
-    fn suspend_walk(self: &Arc<Self>, up: bool) {
+    /// docs): `up` raises each job's count by one and adds to `cores` the cores whose running
+    /// thread belongs to it (`sched::cores_running`, looked at after the raise), else lowers
+    /// it by one and wakes the `resumed` list of each job it brings to 0. Each job is stepped
+    /// under its lists lock, and only the children listed before that step are visited (one
+    /// listed later took the stepped count when it was listed). One lists lock at a time, a
+    /// batch of children per hold ([`Job::for_each_child`]), with no lock held while looking
+    /// at the cores, waking or dropping what a batch upgraded. Recurses at most
+    /// [`JOB_DEPTH_MAX`] levels. Thread context.
+    fn suspend_walk(self: &Arc<Self>, up: bool, cores: &mut u64) {
         let (point, resumed) = {
             let lists = self.lists.lock();
-            // SeqCst: see `is_suspended`. Bounded: every token alive is a heap object, far
-            // fewer than 2^32, and a count holds at most one step of each.
+            // SeqCst: see `is_suspended`, and `sched::cores_running`. Bounded: every token
+            // alive is a heap object, far fewer than 2^32, and a count holds at most one step
+            // of each.
             let before = if up {
                 self.suspended.fetch_add(1, Ordering::SeqCst)
             } else {
@@ -1146,35 +1322,10 @@ impl Job {
             self.resumed.wake_all();
         }
         if up {
-            self.for_each_own_entry(&mut |_, process| {
-                if let Some(process) = process.upgrade() {
-                    process.nudge();
-                }
-            });
+            *cores |= crate::sched::cores_running(self);
         }
-        let mut after = 0;
-        loop {
-            let batch = next_batch(
-                &self.lists.lock().children,
-                |&(key, _)| key,
-                after,
-                |(_, child)| child.upgrade(),
-            );
-            if batch[0].is_none() {
-                return;
-            }
-            for (key, child) in batch.iter().flatten() {
-                if *key >= point {
-                    // Listed after this job's step, and so is every child left.
-                    return;
-                }
-                after = *key;
-                if let Some(child) = child {
-                    child.suspend_walk(up);
-                }
-            }
-            // `batch` is dropped here, with no lock held: it may hold a job's last reference.
-        }
+        // Children listed at or after `point` were listed after this job's step.
+        self.for_each_child(point, &mut |child| child.suspend_walk(up, cores));
     }
 }
 
@@ -2053,6 +2204,46 @@ mod tests {
         });
         assert!(all > 1);
         crate::klog::kinfo!(tag: "job", "suspend race: {RACE_ROUNDS} tokens, {all} jobs left");
+    });
+
+    /// How many children `job_walks_hold_bounded`'s job has.
+    const WALKED_CHILDREN: usize = 256;
+
+    ktest!(job_walks_hold_bounded, {
+        // Invariant L7: a job with 256 children. Suspend tokens' walks (made and closed four
+        // times) and a kill's walk take a batch of children per hold of the job's lists lock,
+        // found from where the last batch ended, so no hold grows with the children: finding
+        // each batch by scanning the list from its head took 256 steps a hold. The most any
+        // hold takes is a kernel-heap allocation's (the tokens').
+        use crate::sched::budget::{self, HEAP_STEP_BUDGET};
+        let top = child(&Job::root(), UNLIMITED);
+        let children: Vec<_> = (0..WALKED_CHILDREN)
+            .map(|_| child(&top, UNLIMITED))
+            .collect();
+        budget::reset_max_hold();
+        budget::measure_holds_here(true);
+        for _ in 0..4 {
+            drop(SuspendToken::new(&top, &top).expect("room for a token"));
+        }
+        let mut seen = 0;
+        top.for_each_job(&mut |_| seen += 1);
+        top.kill();
+        budget::measure_holds_here(false);
+        let hold = budget::max_hold();
+        crate::klog::kinfo!(tag: "budget", "with {WALKED_CHILDREN} child jobs: a walk held the lists lock for at most {hold} steps");
+        assert_eq!(seen, WALKED_CHILDREN + 1, "every job once");
+        assert!(
+            children
+                .iter()
+                .all(|c| c.is_killed() && c.suspend_count() == 0),
+            "a child was missed"
+        );
+        assert!(
+            (1..=HEAP_STEP_BUDGET).contains(&hold),
+            "a walk held a lists lock for {hold} steps"
+        );
+        drop(children);
+        drop(top);
     });
 
     ktest!(pids_never_repeat, {

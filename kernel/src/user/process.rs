@@ -21,7 +21,9 @@
 //! - its last live thread calls `thread_exit(code)`: `Exited(code)`.
 //!
 //! Then every other live thread is killed (`sched::kill`: it ends at its next kernel entry or exit,
-//! as `Killed { vector: KILL_BY_MANAGE }`), and no new thread starts (`thread_create` gives
+//! as `Killed { vector: KILL_BY_MANAGE }`), [`KILL_BATCH`] per hold of the list's lock with
+//! interrupts on between holds (invariant L7; a thread that exits or faults kills its siblings
+//! before it turns interrupts off to end), and no new thread starts (`thread_create` gives
 //! `Invalid`). The thread that caused it ends with its own status. Once the last thread is reaped
 //! (`sched`), [`Process::thread_reaped`] releases everything the process held — its handles (and
 //! with them its channels, queued messages, ports, the observations made through its handles, and
@@ -31,15 +33,15 @@
 //! the process object itself: its `Arc` (with its name), which lives on while someone holds a
 //! handle to it (or to one of its threads), to read its status.
 //!
-//! The list's lock comes before the registry, every thread's own lock and every run queue,
-//! and it nests the process's handle-table lock ([`Process::start_created`] puts a new
-//! thread's handle in under it); waiter lists, futex buckets and timer queues never nest with
-//! it, in either direction. The full order is `sched`'s "Locks": waiter lists (futex buckets
-//! among them), then a core's timer queue, then a thread's own lock, then a core's run queue;
-//! and a process's list of threads, then the registry, a thread's own lock and a core's run
-//! queue. A thread starts, and siblings are killed, under the list's lock. No last reference
-//! to a thread is dropped under it: a thread in `live` keeps itself alive until it is reaped,
-//! which comes only after it has left `live`.
+//! The list's lock comes before the registry, every thread's own lock and every run queue, and it
+//! nests the process's handle-table lock ([`Process::start_created`] puts a new thread's handle in
+//! under it); waiter lists, futex buckets and timer queues never nest with it, in either direction.
+//! The full order is `sched`'s "Locks": waiter lists (futex buckets among them), then a core's
+//! timer queue, then a thread's own lock, then a core's run queue; and a process's list of threads,
+//! then the registry, a thread's own lock and a core's run queue. A thread starts, and siblings are
+//! killed (a batch per hold), under the list's lock. No last reference to a thread is dropped under
+//! it: a thread in `live` keeps itself alive until it is reaped, which comes only after it has left
+//! `live`.
 //!
 //! # Starting
 //!
@@ -187,20 +189,38 @@ struct ProcessThreads {
     ending: Option<ExitStatus>,
 }
 
+/// How many live threads a process's kill of its threads takes per hold of its list's lock
+/// ([`Process::begin_ending`]).
+const KILL_BATCH: usize = 16;
+
 impl ProcessThreads {
-    /// Begins to end with `status`, unless it is ending already: kills every live thread.
-    fn begin_ending(&mut self, status: ExitStatus) {
+    /// Begins to end with `status`, unless it is ending already: then how many threads are
+    /// live, all of which the caller kills ([`Process::begin_ending`]).
+    fn begin_ending(&mut self, status: ExitStatus) -> Option<usize> {
         if self.ending.is_some() {
-            return;
+            return None;
         }
         self.ending = Some(status);
-        for t in &self.live {
+        Some(self.live.len())
+    }
+
+    /// Kills the first `n` live threads, all but `spare` (if it is one of them), and moves
+    /// them to the back of the list. Allocates and frees nothing; `n` steps.
+    fn kill_front(&mut self, n: usize, spare: *const Thread) {
+        for t in self.live.iter().take(n) {
+            #[cfg(feature = "ktest")]
+            sched::budget::step();
             // Not the last reference: a live thread holds its own until it is reaped, which
             // happens only after it has left `live`, under this lock.
-            if let Some(t) = t.upgrade() {
+            if let Some(t) = t.upgrade()
+                && !core::ptr::eq(&*t, spare)
+            {
                 sched::kill(&t);
             }
         }
+        let mut rest = self.live.split_off(n);
+        rest.append(&mut self.live);
+        self.live = rest;
     }
 
     /// Starts `thread`, which becomes live. In a process that is ending only a thread killed
@@ -429,22 +449,38 @@ impl Process {
     /// entering user mode. The list's lock makes the two exclusive, so no kill is lost between
     /// them.
     pub fn kill(&self) {
-        self.threads.lock().begin_ending(ExitStatus::Killed {
-            vector: KILL_BY_MANAGE,
-        });
+        self.begin_ending(
+            ExitStatus::Killed {
+                vector: KILL_BY_MANAGE,
+            },
+            core::ptr::null(),
+        );
     }
 
-    /// Sends each of its live threads that runs on another core a reschedule IPI
-    /// (`sched::nudge`), so that one in user mode enters the kernel at once: its job was just
-    /// suspended, and it stops there (`sched::stop_if_suspended`). A thread not running stops
-    /// before it next returns to user mode anyway. Under the list's lock, as [`Process::kill`]
-    /// walks it.
-    pub fn nudge(&self) {
-        for t in &self.threads.lock().live {
-            // Not the last reference: as in `begin_ending`.
-            if let Some(t) = t.upgrade() {
-                sched::nudge(&t);
+    /// Begins to end with `status`, unless it is ending already (see "Life and death"); if it
+    /// begins now, kills every live thread but `spare` (the caller, ending itself; or null),
+    /// [`KILL_BATCH`] per hold of the list's lock, letting go of it, with interrupts on,
+    /// between batches (invariant L7). Each batch moves to the back of the list, so the
+    /// threads still to kill stay in front: threads that leave meanwhile only make later
+    /// batches kill some twice (which does nothing), and every thread started after the
+    /// ending began was killed before it started. Thread context, holding no spinning lock
+    /// (asserted).
+    pub fn begin_ending(&self, status: ExitStatus, spare: *const Thread) {
+        let Some(mut left) = self.threads.lock().begin_ending(status) else {
+            return;
+        };
+        assert!(
+            interrupts::are_enabled(),
+            "process: its threads killed with interrupts off"
+        );
+        while left > 0 {
+            let mut threads = self.threads.lock();
+            let n = left.min(KILL_BATCH).min(threads.live.len());
+            if n == 0 {
+                return;
             }
+            threads.kill_front(n, spare);
+            left -= n;
         }
     }
 
@@ -497,15 +533,21 @@ impl Process {
     }
 
     /// Called by `sched::end` as thread `me` of this process begins to end with `status`
-    /// (interrupts disabled): it leaves the live threads; if `whole` (it called `exit`, or
-    /// faulted) or it was the last live thread, the process begins to end with `status`,
-    /// unless it was ending already (see "Life and death").
+    /// (interrupts disabled): it leaves the live threads; if it was the last live thread, the
+    /// process begins to end with `status`, unless it was ending already (see "Life and
+    /// death"), with no thread left to kill. If `whole` (it called `exit`, or faulted), the
+    /// process is ending already: `sched::end` began it, and killed the other threads, with
+    /// interrupts on ([`Process::begin_ending`]).
     pub fn thread_ending(&self, me: &Thread, status: ExitStatus, whole: bool) {
         let mut threads = self.threads.lock();
         remove_first(&mut threads.live, |t| core::ptr::eq(t.as_ptr(), me));
-        if whole || threads.live.is_empty() {
+        if threads.live.is_empty() {
             threads.begin_ending(status);
         }
+        assert!(
+            !whole || threads.ending.is_some(),
+            "process: a thread ended it without killing the rest"
+        );
     }
 
     /// Called by `sched` once a thread of `process`, which last ran on core `last_cpu`, has
@@ -1068,7 +1110,13 @@ mod tests {
         assert_eq!(spinner.status(), Some(KILLED));
         assert!(job.pids().is_empty());
         drop(spinner);
-        assert_eq!(job.usage(), JobLimits::default());
+        // SIG_EXITED comes as the process releases what it held; the reaper may still be
+        // dropping its last thread (charged to the job), and the job's last heap page goes back
+        // through the deferred-work thread: the usage falls to nothing soon after, not at once.
+        wait_until("the job's usage is back to nothing", || {
+            crate::mm::heap::settle_releases();
+            job.usage() == JobLimits::default()
+        });
     });
 
     ktest!(kill_while_waiting, {
