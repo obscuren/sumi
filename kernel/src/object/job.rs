@@ -855,8 +855,18 @@ impl Job {
     /// Marks this job and every job below it killed, for good, and kills every process in
     /// them (see [`Process::kill`]). Each job is marked before its processes and children are
     /// walked, so no process escapes and none starts in the subtree afterwards (see the module
-    /// docs).
+    /// docs). The caller is raised to the kernel level (`sched::raise_ceiling`) for the whole
+    /// walk, from before the first job is marked to after the last process is killed (invariant
+    /// S11): the threads of the processes and jobs still ahead of it, at user levels, cannot
+    /// keep it from them; each process's own kill takes no raise of its own then (a raise does
+    /// not nest). Thread context, with interrupts on and no spinning lock held (asserted).
     pub fn kill(self: &Arc<Self>) {
+        assert!(
+            x86_64::instructions::interrupts::are_enabled(),
+            "job: a kill with interrupts off"
+        );
+        // Put back as this returns, with no lock held (see `sched::raise_ceiling`).
+        let _ceiling = crate::sched::raise_ceiling();
         self.for_each_job(&mut |job| {
             {
                 let _lists = job.lists.lock();
@@ -870,6 +880,8 @@ impl Job {
             job.for_each_own_entry(&mut |_, process| {
                 if let Some(process) = process.upgrade() {
                     process.kill();
+                    #[cfg(feature = "ktest")]
+                    pause_in_walk();
                 }
             });
         });
@@ -1214,6 +1226,24 @@ impl Drop for LiveJob {
     }
 }
 
+/// How long a job-wide walk sleeps, once, right after its first step (ktest builds; 0: not at
+/// all): a kill after the first process it kills, a suspend token's walk after the first job it
+/// steps. To hold that gap open for `job_kill_outruns_higher_levels` and
+/// `job_suspend_outruns_higher_levels`: a walk that ran at its caller's own level there would
+/// never run again once higher-level threads of the jobs and processes still ahead of it spin
+/// on every core.
+#[cfg(feature = "ktest")]
+pub static WALK_PAUSE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Sleeps for [`WALK_PAUSE_NS`], once, if it is set (ktest builds).
+#[cfg(feature = "ktest")]
+fn pause_in_walk() {
+    let pause = WALK_PAUSE_NS.swap(0, Ordering::SeqCst);
+    if pause > 0 {
+        crate::sched::sleep(pause);
+    }
+}
+
 /// The headroom of a suspend token: the token in its `Arc`.
 pub const SUSPEND_TOKEN_HEADROOM: u64 = heap::arc_headroom::<SuspendToken>();
 
@@ -1233,9 +1263,11 @@ impl SuspendToken {
     /// Suspends `job`'s subtree: a token allocated for `charged` (the caller's job:
     /// [`SUSPEND_TOKEN_HEADROOM`], `NoMemory` if it has no room, and then nothing is
     /// suspended), then the walk that raises every count in the subtree and sends the threads
-    /// running on other cores a reschedule IPI ([`Job::suspend_walk`]). `Invalid` if `job` or
-    /// an ancestor has been killed (one killed later ends anyway: a kill wins). Thread context,
-    /// with no lock held.
+    /// running on other cores a reschedule IPI ([`Job::suspend_walk`]). The caller runs the
+    /// walk and the IPIs raised to the kernel level (`sched::raise_ceiling`, invariant S11):
+    /// the threads of the jobs it has not stepped yet, at user levels, cannot keep it from
+    /// them. `Invalid` if `job` or an ancestor has been killed (one killed later ends anyway: a
+    /// kill wins). Thread context, with interrupts on and no lock held.
     pub fn new(job: &Arc<Job>, charged: &Arc<Job>) -> Result<Arc<SuspendToken>, Error> {
         if job.is_killed() {
             return Err(Error::Invalid);
@@ -1251,24 +1283,35 @@ impl SuspendToken {
         Arc::get_mut(&mut token)
             .expect("a new token has one holder")
             .applied = true;
+        assert!(
+            x86_64::instructions::interrupts::are_enabled(),
+            "job: a suspend with interrupts off"
+        );
+        // Put back once the IPIs are sent, with no lock held (see `sched::raise_ceiling`).
+        let ceiling = crate::sched::raise_ceiling();
         let mut cores = 0;
         job.suspend_walk(true, &mut cores);
         crate::sched::interrupt_cores(cores);
+        drop(ceiling);
         Ok(token)
     }
 }
 
 impl Drop for SuspendToken {
     /// Resumes its job's subtree, unless other tokens hold it: lowers every count, and wakes
-    /// the stopped threads of each job whose count reaches 0 ([`Job::suspend_walk`]). Runs
-    /// with interrupts on, never under a spinning lock (asserted; see "Suspending" in the
-    /// module docs): the walk takes each job's lists lock in turn.
+    /// the stopped threads of each job whose count reaches 0 ([`Job::suspend_walk`]), raised
+    /// to the kernel level for the whole walk as [`SuspendToken::new`] is (resumed threads at
+    /// user levels cannot keep it from the jobs still ahead). Runs with interrupts on, never
+    /// under a spinning lock (asserted; see "Suspending" in the module docs): the walk takes
+    /// each job's lists lock in turn.
     fn drop(&mut self) {
         if self.applied {
             assert!(
                 x86_64::instructions::interrupts::are_enabled(),
                 "job: a suspend token dropped with interrupts off"
             );
+            // Put back as the walk ends, with no lock held (see `sched::raise_ceiling`).
+            let _ceiling = crate::sched::raise_ceiling();
             self.job.suspend_walk(false, &mut 0);
         }
     }
@@ -1337,6 +1380,8 @@ impl Job {
         if up {
             *cores |= crate::sched::cores_running(self);
         }
+        #[cfg(feature = "ktest")]
+        pause_in_walk();
         // Children listed at or after `point` were listed after this job's step.
         self.for_each_child(point, &mut |child| child.suspend_walk(up, cores));
     }

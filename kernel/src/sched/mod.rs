@@ -1576,7 +1576,9 @@ fn relevel(t: &Thread, s: &mut SchedState, priority: u8, here: &PerCpu) {
 /// address-space lock (`Process::with_space`), not general priority inheritance. A kill
 /// (`Process::begin_ending`) holds one too, from before the hold that begins a process's
 /// ending to after its last batch: its unmarked victims, at user levels, must not keep it from
-/// its last batch.
+/// its last batch. So do a job's kill (`Job::kill`) and a suspend token's walks
+/// (`SuspendToken::new`, its drop), each across its whole walk: the threads of the processes
+/// and jobs still ahead of it must not keep it from them.
 ///
 /// Why: the reaper (at [`KERNEL_PRIORITY`]) takes a process's address-space lock when the
 /// process ends (`Process::release`). A user thread of another process that held it at a low
@@ -1595,8 +1597,9 @@ fn relevel(t: &Thread, s: &mut SchedState, priority: u8, here: &PerCpu) {
 ///
 /// A kill meanwhile raises it too, for good ([`kill`]): it stays at [`KERNEL_PRIORITY`] when
 /// the ceiling is dropped. A [`set_priority`] meanwhile is recorded and applies when it is
-/// dropped. Not nested: a thread already raised gets a [`Ceiling`] that does nothing (no
-/// thread holds two address-space locks anyway). A kernel thread, at [`KERNEL_PRIORITY`]
+/// dropped. Not nested: a thread already raised gets a [`Ceiling`] that does nothing (a job's
+/// kill raises once for all the processes it kills, and no thread holds two address-space
+/// locks). A kernel thread, at [`KERNEL_PRIORITY`]
 /// already, stays there.
 pub fn raise_ceiling() -> Ceiling {
     let _irq = IrqOff::new();
@@ -1931,6 +1934,9 @@ fn end(status: ExitStatus, whole: bool) -> ! {
     let WaitState { linked, timer, .. } = {
         let mut s = me.sched.lock();
         s.exiting = Some(status);
+        // A raise it never drops (`whole`, above) leaves the level it had: it never goes back
+        // to it (an exiting thread's level is not changed again), so the record goes now.
+        s.ceiling = None;
         core::mem::take(&mut s.wait)
     };
     // A node is queued only while its thread is blocked, and leaves before `block_on` returns.

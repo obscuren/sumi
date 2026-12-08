@@ -2943,6 +2943,164 @@ pub(crate) mod tests {
         assert_eq!(victims_job.usage(), sumi_abi::JobLimits::default());
     });
 
+    /// `n` threads of `sumi_user_wait_then_spin` in a new process of `job`, parked until
+    /// `wake_at` and then spinning in ring 3 at the default level (16): the process and their
+    /// ids.
+    fn spinners(job: &Arc<Job>, n: usize, wake_at: u64) -> (Arc<Process>, Vec<sched::ThreadId>) {
+        let mut data = [0u8; 16];
+        data[8..].copy_from_slice(&wake_at.to_le_bytes());
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_wait_then_spin,
+            &raw const sumi_user_wait_then_spin_end,
+        );
+        let (process, _) = code_process(job, code, &data, Identity::ROOT, debug_log_initial());
+        let ids = (0..n)
+            .map(|_| process::start_thread(&process, CODE, STACK_TOP).expect("room for a thread"))
+            .collect();
+        (process, ids)
+    }
+
+    /// A job below the root whose ceiling is level 1.
+    fn level_one_job() -> crate::object::job::LiveJob {
+        Job::new_child(
+            &Job::root(),
+            sumi_abi::JobLimits {
+                max_priority: 1,
+                ..sumi_abi::JobLimits::UNLIMITED
+            },
+            false,
+        )
+        .expect("room for a job")
+    }
+
+    ktest!(job_kill_outruns_higher_levels, {
+        // Invariant S11 at job scope: a ring-3 killer at level 1 kills (`job_kill`) a job of two
+        // processes, each of 4 × cores threads parked until a deadline and then spinning at
+        // level 16. A ktest pause holds the kill asleep right after it has killed the first
+        // process, until the second one's threads spin on every core: a kill that ran at its
+        // caller's level between processes would never run again (every spinner outranks it).
+        // Raised across the whole walk, it kills the second within 2 s of waking.
+        let cores = crate::arch::x86_64::smp::cores() as usize;
+        let victims_job = child_job();
+        let wake_at = time::nanos_since_boot() + 600_000_000;
+        let (first, mut ids) = spinners(&victims_job, 4 * cores, wake_at);
+        let (second, more) = spinners(&victims_job, 4 * cores, wake_at);
+        ids.extend(more);
+        let killer_job = level_one_job();
+        // SAFETY: taking the addresses of linker symbols.
+        let code = bytes(
+            &raw const sumi_user_job_kill,
+            &raw const sumi_user_job_kill_end,
+        );
+        let [log] = debug_log_initial();
+        let (killer, _) = code_process(
+            &killer_job,
+            code,
+            &[],
+            Identity::ROOT,
+            [log, (Object::Job(victims_job.clone()), JOB_RIGHTS)],
+        );
+        // Asleep after the first process until well after the spinners start.
+        crate::object::job::WALK_PAUSE_NS
+            .store(1_000_000_000, core::sync::atomic::Ordering::SeqCst);
+        let woke_at = time::nanos_since_boot() + 1_000_000_000;
+        let killer_id = process::start_thread(&killer, CODE, STACK_TOP).expect("a thread");
+        let ended = within(3_000_000_000, || {
+            ids.iter()
+                .all(|&id| matches!(sched::thread_state(id), Some(sched::ThreadState::Exited(_))))
+        });
+        let took = time::nanos_since_boot().saturating_sub(woke_at);
+        crate::object::job::WALK_PAUSE_NS.store(0, core::sync::atomic::Ordering::SeqCst);
+        crate::klog::kinfo!(tag: "job", "a level-1 kill of a job of two processes of {} level-16 spinners: ended {ended}, {took} ns after the kill woke", 4 * cores);
+        if !ended {
+            // Tidy up at the kernel level, so the failure is reported, not a hang.
+            victims_job.kill();
+        }
+        assert!(
+            ended,
+            "the kill did not end the second process within 2 s of waking"
+        );
+        assert_eq!(sched::join(killer_id), Exited(0));
+        for id in ids {
+            assert_eq!(
+                sched::join(id),
+                Killed {
+                    vector: sumi_abi::KILL_BY_MANAGE
+                }
+            );
+        }
+        drop((first, second, killer));
+        assert_eq!(victims_job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(job_suspend_outruns_higher_levels, {
+        // Invariant S11 for a suspend: a ring-3 `suspender` at level 1 suspends a job T whose
+        // child job C runs 4 × cores threads parked until a deadline and then spinning at level
+        // 16. A ktest pause holds the token's walk asleep right after it has stepped T, until
+        // C's threads spin on every core: a walk that ran at its caller's level between jobs
+        // would never step C (every spinner outranks it). Raised across the whole walk, it
+        // steps C and C's spinners stop within 2 s of the walk waking.
+        let cores = crate::arch::x86_64::smp::cores() as usize;
+        let t = child_job();
+        let c = Job::new_child(&t, sumi_abi::JobLimits::UNLIMITED, false).expect("room for a job");
+        let wake_at = time::nanos_since_boot() + 600_000_000;
+        let (victims, ids) = spinners(&c, 4 * cores, wake_at);
+        let holder_job = level_one_job();
+        crate::object::job::WALK_PAUSE_NS
+            .store(1_000_000_000, core::sync::atomic::Ordering::SeqCst);
+        let woke_at = time::nanos_since_boot() + 1_000_000_000;
+        let (_, holder) = process::spawn(
+            &holder_job,
+            TEST_SUSPENDER_ELF,
+            "suspender",
+            Identity::ROOT,
+            alloc::vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::Job(t.clone()), JOB_RIGHTS),
+            ],
+            b"debug_log\0job\0",
+        )
+        .expect("suspender loads");
+        // Past the walk's wake, the spinners' futex waits have ended: a spinner blocked now is
+        // stopped by the token (C counted) and not in its wait.
+        while time::nanos_since_boot() < woke_at {
+            sched::sleep(NAP_NS);
+        }
+        let stopped = within(2_000_000_000, || {
+            c.suspend_count() == 1
+                && ids
+                    .iter()
+                    .all(|&id| sched::thread_state(id) == Some(sched::ThreadState::Blocked))
+        });
+        let took = time::nanos_since_boot().saturating_sub(woke_at);
+        crate::object::job::WALK_PAUSE_NS.store(0, core::sync::atomic::Ordering::SeqCst);
+        crate::klog::kinfo!(tag: "job", "a level-1 suspend of a job whose child runs {} level-16 spinners: stopped {stopped}, {took} ns after the walk woke", 4 * cores);
+        // Tidy up at the kernel level either way: the kill wins over the token.
+        c.kill();
+        for &id in &ids {
+            assert_eq!(
+                sched::join(id),
+                Killed {
+                    vector: sumi_abi::KILL_BY_MANAGE
+                }
+            );
+        }
+        assert!(
+            stopped,
+            "C's spinners did not stop within 2 s of the walk waking"
+        );
+        assert!(t.is_suspended() && c.is_suspended());
+        end(&holder);
+        assert!(
+            within(10_000_000_000, || !t.is_suspended() && !c.is_suspended()),
+            "the holder's end did not close its token"
+        );
+        drop((victims, holder));
+        assert_eq!(c.usage(), sumi_abi::JobLimits::default());
+        assert_eq!(holder_job.usage(), sumi_abi::JobLimits::default());
+    });
+
     ktest!(self_suspension_stops_the_caller, {
         // Unix-like (`kill -STOP $$`): a ring-3 program that suspends its own job stops at the
         // end of that call and stays stopped, its own token holding it, until it is killed.
