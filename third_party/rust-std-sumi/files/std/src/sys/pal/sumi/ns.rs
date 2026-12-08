@@ -14,7 +14,8 @@
 //!   Focus 5: `std-rules`' `parallel_opens`, and `opens_outrun_the_queue` for more opens than
 //!   the queue holds), and nothing `std` writes on the start-up connection waits for a reply on
 //!   it.
-//! - **Requests** on an opened connection ([`call`]: `Stat`, `Read`, `ReadDir`) carry a fresh
+//! - **Requests** on an opened connection ([`call`]: `Stat`, `Read`, `ReadDir`, and the write
+//!   side: `Write`, `SetSize`, `Sync`, `Mkdir`, `Unlink`, `Rename`, `SetMode`) carry a fresh
 //!   `txid`, and the reply is the first message with that `txid` (anything else read meanwhile,
 //!   a late reply, is dropped). One thread at a time makes requests on a connection: its
 //!   owner (`File`, `ReadDir`, stdin) holds a lock or a `&mut` while it does.
@@ -25,7 +26,10 @@
 
 use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
 use sumi_proto::dir::{OnOpen, Open, READ_DIR_MAX, ReadDir, ReadDirReply};
-use sumi_proto::file::{GetVmo, GetVmoReply, READ_MAX, Read, ReadReply, Stat, StatReply};
+use sumi_proto::file::{
+    GetVmo, GetVmoReply, READ_MAX, Read, ReadReply, SetSize, Stat, StatReply, Sync, WRITE_MAX,
+    Write, WriteReply,
+};
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{OK, Status, from_error, path};
 use sumi_sys::{Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, WAIT_FOREVER};
@@ -251,7 +255,7 @@ fn call_with(
 /// A new memory object holding a copy of the file `conn` connects to (`GetVmo`), paid for
 /// from a quota of the file's size in pages; the object and the file's size.
 pub(crate) fn get_vmo(conn: Handle) -> io::Result<(OwnedHandle, u64)> {
-    let size = stat(conn)?;
+    let size = stat(conn)?.size;
     let pages = size.div_ceil(PAGE).max(1);
     let quota = OwnedHandle::from_raw(sumi_sys::quota_create(pages).map_err(error)?.0);
     let mut request = [0u8; HEADER_LEN];
@@ -291,15 +295,73 @@ fn discard_oversized(conn: Handle, info: &MsgInfo, txid: u32) -> io::Result<bool
     Ok(Header::decode(&bytes[..len]).is_ok_and(|h| h.txid == txid))
 }
 
-/// The size of the file `conn` connects to (`Stat`).
-pub(crate) fn stat(conn: Handle) -> io::Result<u64> {
+/// The size, kind, owner, mode and time of the node `conn` connects to (`Stat`; a server with
+/// no owners or times gives zeros for them).
+pub(crate) fn stat(conn: Handle) -> io::Result<StatReply> {
     let mut request = [0u8; HEADER_LEN];
     let n = Stat.encode(&mut request).map_err(status_error)?;
-    let mut reply = [0u8; HEADER_LEN + 12];
+    let mut reply = [0u8; StatReply::LEN];
     let len = call(conn, &mut request[..n], &mut reply)?;
-    StatReply::decode(&reply[..len])
-        .map(|r| r.size)
-        .map_err(status_error)
+    StatReply::decode(&reply[..len]).map_err(status_error)
+}
+
+/// Writes up to [`WRITE_MAX`] bytes of `bytes` at `offset` of the file `conn` connects to
+/// (`Write`): how many the server wrote. `scratch` holds the request: at least
+/// `HEADER_LEN + 12 + WRITE_MAX` bytes.
+pub(crate) fn write_at(
+    conn: Handle,
+    offset: u64,
+    bytes: &[u8],
+    scratch: &mut [u8],
+) -> io::Result<usize> {
+    let bytes = &bytes[..bytes.len().min(WRITE_MAX)];
+    let n = Write { offset, bytes }
+        .encode(scratch)
+        .map_err(status_error)?;
+    let mut reply = [0u8; HEADER_LEN + 4];
+    let len = call(conn, &mut scratch[..n], &mut reply)?;
+    let written = WriteReply::decode(&reply[..len])
+        .map_err(status_error)?
+        .written as usize;
+    if written > bytes.len() {
+        return Err(status_error(sumi_proto::BAD_MESSAGE));
+    }
+    Ok(written)
+}
+
+/// The bytes a [`write_at`] request takes at most.
+pub const WRITE_REQUEST_MAX: usize = HEADER_LEN + 12 + WRITE_MAX;
+
+/// Makes the file `conn` connects to `size` bytes long (`SetSize`).
+pub(crate) fn set_size(conn: Handle, size: u64) -> io::Result<()> {
+    let mut request = [0u8; HEADER_LEN + 8];
+    let n = SetSize { size }
+        .encode(&mut request)
+        .map_err(status_error)?;
+    status_call(conn, &mut request[..n])
+}
+
+/// Asks the server to keep what was written (`Sync`).
+pub(crate) fn sync(conn: Handle) -> io::Result<()> {
+    let mut request = [0u8; HEADER_LEN];
+    let n = Sync.encode(&mut request).map_err(status_error)?;
+    status_call(conn, &mut request[..n])
+}
+
+/// Sends a request answered by a bare status header (`encode` writes it), on `conn`.
+pub(crate) fn status_request(
+    conn: Handle,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+) -> io::Result<()> {
+    // Two paths and a mode at most.
+    let mut request = vec![0u8; HEADER_LEN + 2 * (2 + sumi_proto::PATH_MAX) + 2];
+    let n = encode(&mut request).map_err(status_error)?;
+    status_call(conn, &mut request[..n])
+}
+
+fn status_call(conn: Handle, request: &mut [u8]) -> io::Result<()> {
+    let mut reply = [0u8; HEADER_LEN];
+    call(conn, request, &mut reply).map(drop)
 }
 
 /// Reads up to `buf.len()` bytes (at most [`READ_MAX`]) at `offset` of the file `conn`
@@ -362,15 +424,17 @@ pub(crate) fn read_dir(conn: Handle) -> io::Result<Vec<(Vec<u8>, u32)>> {
 }
 
 const ACCESS_DENIED: Status = from_error(Error::AccessDenied);
+const INVALID: Status = from_error(Error::Invalid);
 const TIMED_OUT: Status = from_error(Error::TimedOut);
 const PEER_CLOSED: Status = from_error(Error::PeerClosed);
 
-/// The `io::Error` of a protocol status (plan 7b Task 6 with ruling G12): `NOT_FOUND` →
-/// `NotFound`, `NOT_DIR` → `NotADirectory`, `BAD_PATH` → `InvalidInput`, access denied (the
-/// kernel's `AccessDenied` passed through) → `PermissionDenied`, `UNSUPPORTED` →
-/// `Unsupported`, `BUSY` → `ResourceBusy`, `TimedOut` → `TimedOut`, `PeerClosed` →
-/// `BrokenPipe`; every other status (`UNAVAILABLE`, `IO`, `BAD_MESSAGE`, other kernel errors)
-/// → `Other`.
+/// The `io::Error` of a protocol status (plan 7b Task 6 with ruling G12; plan 7d Task 3 with
+/// ruling K5): `NOT_FOUND` → `NotFound`, `NOT_DIR` → `NotADirectory`, `BAD_PATH` →
+/// `InvalidInput`, access denied (the kernel's `AccessDenied` passed through) →
+/// `PermissionDenied`, `UNSUPPORTED` → `Unsupported`, `BUSY` → `ResourceBusy`, `NO_SPACE` →
+/// `StorageFull`, `EXISTS` → `AlreadyExists`, `NOT_EMPTY` → `DirectoryNotEmpty`, the
+/// kernel's `Invalid` → `InvalidInput`, `TimedOut` → `TimedOut`, `PeerClosed` → `BrokenPipe`;
+/// every other status (`UNAVAILABLE`, `IO`, `BAD_MESSAGE`, other kernel errors) → `Other`.
 pub fn status_error(status: Status) -> io::Error {
     use io::ErrorKind::*;
     match status {
@@ -381,7 +445,11 @@ pub fn status_error(status: Status) -> io::Error {
             io::const_error!(Unsupported, "the node does not support the request")
         }
         sumi_proto::BUSY => io::const_error!(ResourceBusy, "the resource has its one user already"),
+        sumi_proto::NO_SPACE => io::const_error!(StorageFull, "no room left (for this user)"),
+        sumi_proto::EXISTS => io::const_error!(AlreadyExists, "something is there already"),
+        sumi_proto::NOT_EMPTY => io::const_error!(DirectoryNotEmpty, "the directory is not empty"),
         ACCESS_DENIED => io::const_error!(PermissionDenied, "access denied"),
+        INVALID => io::const_error!(InvalidInput, "a request the server refuses as invalid"),
         TIMED_OUT => io::const_error!(TimedOut, "timed out"),
         PEER_CLOSED => io::const_error!(BrokenPipe, "the server closed the connection"),
         sumi_proto::UNAVAILABLE => io::const_error!(Other, "a mounted server is gone or full"),

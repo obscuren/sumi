@@ -8,6 +8,7 @@ license.workspace = true
 # `alloc`, no system calls; `init` wires it to its serving helper and makes `GetVmo`'s objects.
 
 [dependencies]
+sumi-abi = { path = "../sumi-abi" }
 sumi-initrd = { path = "../sumi-initrd" }
 sumi-proto = { path = "../sumi-proto" }
 

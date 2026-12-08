@@ -12,13 +12,11 @@ license.workspace = true
 
 [dependencies]
 sumi-abi = { path = "../sumi-abi" }
+# The statuses `accountd` answers a refused change with (`Refused::status`).
+sumi-proto = { path = "../sumi-proto" }
 # RustCrypto's Argon2 (the plan's decision): PHC strings keep the costs with each hash. No
 # `rand` feature: salts come from the caller (`random_get` on Sumi, the Mac's `OsRng` in
 # xtask), so the target never links `getrandom` (ruling K11).
 argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 # Buffers that held a password are cleared.
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
-
-[dev-dependencies]
-# The field limits agree with the accounts protocol's.
-sumi-proto = { path = "../sumi-proto" }

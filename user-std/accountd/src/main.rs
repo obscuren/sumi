@@ -85,13 +85,9 @@ fn denied() -> Status {
     from_error(Error::AccessDenied)
 }
 
-/// The status of a refused change.
+/// The status of a refused change (`EXISTS`, `NO_SPACE`, …: `Refused::status`, host-tested).
 fn refused(r: Refused) -> Status {
-    match r {
-        Refused::NotFound => NOT_FOUND,
-        Refused::Exists | Refused::Invalid => from_error(Error::Invalid),
-        Refused::Full => from_error(Error::NoMemory),
-    }
+    r.status()
 }
 
 /// What a connection may do (see the module docs).

@@ -141,7 +141,8 @@ impl Handler for Boot<'_> {
                 None => return Err(UNAVAILABLE),
             },
         };
-        let node = self.tree.lookup(from, open.path)?;
+        // Read-only: an open that would write is refused (`Tree::open`).
+        let node = self.tree.open(from, open.path, open.flags)?;
         self.conns
             .insert(open.conn, (node, open.flags & dir::NODE != 0));
         Ok(self.tree.kind(node))

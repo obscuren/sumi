@@ -16,7 +16,9 @@ use crate::dir::{
     self, Bind, BindScope, Derive, Entry, OnOpen, Open, ReadDir, ReadDirReply, Unbind,
 };
 use crate::echo::Echo;
-use crate::file::{GetVmo, GetVmoReply, Read, ReadReply, Stat, StatReply};
+use crate::file::{
+    GetVmo, GetVmoReply, Read, ReadReply, SetSize, Stat, StatReply, Sync, Write, WriteReply,
+};
 use crate::header::{self, HEADER_LEN, Header};
 use crate::input::{self, Events, InputEvent};
 use crate::keeper::{HowMuch, HowMuchReply, Keep};
@@ -214,9 +216,14 @@ fn status_codes() {
             crate::BAD_PATH,
             crate::IO,
             crate::BAD_MESSAGE,
-            crate::BUSY
+            crate::BUSY,
+            crate::NO_SPACE,
+            crate::EXISTS,
+            crate::NOT_EMPTY
         ],
-        [-100, -101, -102, -103, -104, -105, -106, -107]
+        [
+            -100, -101, -102, -103, -104, -105, -106, -107, -108, -109, -110
+        ]
     );
     assert_eq!(from_error(Error::BadSyscall), -1);
     assert_eq!(from_error(Error::NoMemory), -6);
@@ -226,7 +233,19 @@ fn status_codes() {
         [1, 2, 3, 4]
     );
     assert_eq!((PATH_MAX, NAME_MAX), (1024, 255));
-    assert_eq!(dir::NODE, 1);
+    assert_eq!(
+        [
+            dir::NODE,
+            dir::WRITE,
+            dir::CREATE,
+            dir::EXCLUSIVE,
+            dir::TRUNCATE,
+            dir::DIRECTORY
+        ],
+        [1, 2, 4, 8, 16, 32]
+    );
+    assert_eq!(dir::OPEN_FLAGS, 63);
+    assert_eq!(crate::MODE_BITS, 0o7777);
 }
 
 #[test]
@@ -239,14 +258,26 @@ fn ordinals() {
             dir::BIND,
             dir::UNBIND,
             dir::BIND_SCOPE,
+            dir::MKDIR,
+            dir::UNLINK,
+            dir::RENAME,
+            dir::SET_MODE,
             dir::ON_OPEN
         ],
-        [1, 2, 3, 4, 5, 6, 0x100]
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x100]
     );
     assert_eq!(
-        [crate::file::STAT, crate::file::READ, crate::file::GET_VMO],
-        [0x10, 0x11, 0x12]
+        [
+            crate::file::STAT,
+            crate::file::READ,
+            crate::file::GET_VMO,
+            crate::file::WRITE,
+            crate::file::SET_SIZE,
+            crate::file::SYNC
+        ],
+        [0x10, 0x11, 0x12, 0x13, 0x14, 0x15]
     );
+    assert_eq!(crate::file::WRITE_MAX, 32 << 10);
     assert_eq!(input::EVENTS, 0x200);
     assert_eq!(
         [
@@ -340,7 +371,8 @@ fn every_message_has_its_ordinal() {
     assert_eq!(
         one(&|b| StatReply {
             size: 1,
-            kind: kind::FILE
+            kind: kind::FILE,
+            ..StatReply::default()
         }
         .encode(b)),
         crate::file::STAT
@@ -490,7 +522,7 @@ fn dir_open() {
     // Unknown flag bits, a path over PATH_MAX and more groups than a stamp holds are bad.
     assert_eq!(
         Open {
-            flags: 2,
+            flags: 64,
             path: "a",
             on_behalf_of: None
         }
@@ -798,7 +830,11 @@ fn file_messages() {
         StatReply,
         StatReply {
             size: u64::MAX,
-            kind: kind::FILE
+            kind: kind::FILE,
+            uid: u32::MAX,
+            gid: 1000,
+            mode: 0o7777,
+            mtime_ns: u64::MAX,
         }
     );
     check_message!(
@@ -821,6 +857,170 @@ fn file_messages() {
         Err(BAD_MESSAGE)
     );
     assert_eq!((GetVmo::HANDLES, GetVmoReply::HANDLES), (1, 1));
+}
+
+/// The write side (plan 7d Task 3): the open flags, the file protocol's `Write`, `SetSize` and
+/// `Sync`, the directory changes, and the `Stat` reply's owner, mode and time.
+#[test]
+fn file_and_dir_writes() {
+    use crate::dir::{Mkdir, Rename, SetMode, Unlink};
+    check_message!(
+        400,
+        Open,
+        Open {
+            flags: dir::OPEN_FLAGS & !dir::NODE,
+            path: "a/b",
+            on_behalf_of: Some(stamp())
+        }
+    );
+    check_message!(
+        401,
+        Write,
+        Write {
+            offset: u64::MAX,
+            bytes: b"hello"
+        }
+    );
+    let full = vec![0xA5u8; crate::file::WRITE_MAX];
+    check_message!(
+        402,
+        Write,
+        Write {
+            offset: 0,
+            bytes: &full
+        }
+    );
+    check_message!(
+        403,
+        Write,
+        Write {
+            offset: 7,
+            bytes: b""
+        }
+    );
+    check_message!(404, WriteReply, WriteReply { written: 32 << 10 });
+    check_message!(405, SetSize, SetSize { size: 1 << 40 });
+    check_message!(406, Sync, Sync);
+    check_message!(
+        407,
+        Mkdir,
+        Mkdir {
+            path: "a/b",
+            mode: 0o1777
+        }
+    );
+    let long = long_path(PATH_MAX);
+    check_message!(
+        408,
+        Mkdir,
+        Mkdir {
+            path: long.as_str(),
+            mode: 0
+        }
+    );
+    check_message!(409, Unlink, Unlink { path: "a/b" });
+    check_message!(
+        410,
+        Rename,
+        Rename {
+            from: "a",
+            to: long.as_str()
+        }
+    );
+    check_message!(
+        411,
+        SetMode,
+        SetMode {
+            path: "x",
+            mode: 0o600
+        }
+    );
+    check_message!(
+        412,
+        StatReply,
+        StatReply {
+            size: 0,
+            kind: kind::DIR,
+            ..StatReply::default()
+        }
+    );
+    assert_eq!(
+        (
+            Mkdir::HANDLES,
+            Unlink::HANDLES,
+            Rename::HANDLES,
+            SetMode::HANDLES
+        ),
+        (0, 0, 0, 0)
+    );
+
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    // More than WRITE_MAX bytes, a mode past 0o7777, a path past PATH_MAX, a stat of no kind
+    // or a mode past 0o7777: refused both ways.
+    let over = vec![0u8; crate::file::WRITE_MAX + 1];
+    assert_eq!(
+        Write {
+            offset: 0,
+            bytes: &over
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        Mkdir {
+            path: "a",
+            mode: 0o10000
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        SetMode {
+            path: "a",
+            mode: 0o10000
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    let too_long = long_path(PATH_MAX + 1);
+    assert_eq!(
+        Rename {
+            from: too_long.as_str(),
+            to: "b"
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    assert_eq!(
+        StatReply {
+            mode: 0o10000,
+            kind: kind::FILE,
+            ..StatReply::default()
+        }
+        .encode(&mut buf),
+        Err(BAD_MESSAGE)
+    );
+    // A decoded mode past 0o7777 is refused: the mode is the last two bytes of `Mkdir`.
+    let n = Mkdir {
+        path: "a",
+        mode: 0o7777,
+    }
+    .encode(&mut buf)
+    .expect("encodes");
+    let mut bad = buf[..n].to_vec();
+    bad[n - 1] = 0xFF;
+    assert_eq!(Mkdir::decode(&bad), Err(BAD_MESSAGE));
+    // Every open flag is known; the next bit is not.
+    let n = Open {
+        flags: dir::OPEN_FLAGS,
+        path: "a",
+        on_behalf_of: None,
+    }
+    .encode(&mut buf)
+    .expect("encodes");
+    let mut unknown = buf[..n].to_vec();
+    unknown[HEADER_LEN] |= 64;
+    assert_eq!(Open::decode(&unknown), Err(BAD_MESSAGE));
 }
 
 #[test]

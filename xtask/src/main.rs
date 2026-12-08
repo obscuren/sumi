@@ -480,6 +480,11 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "accountd",
         text: "1 users, 2 groups",
     },
+    // Files in RAM (plan 7d Task 3): a home for root, the one account.
+    qemu::Step::Seen {
+        tag: "ramfsd",
+        text: "1 homes; 64 MiB and 65536 files per user",
+    },
     qemu::Step::Seen {
         tag: "devdemo",
         text: "blk0: 8192 sectors",
@@ -1146,7 +1151,9 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// (`AccessDenied`), finds the hash file nowhere under `/boot` (invariant A1), and its copy
 /// started as `guest` is refused `CHANGE_OWN` with a wrong old password (ruling K13). Each of
 /// the three checks logs `accountd  verify took N ms`, and N over 1000 fails the boot (ruling
-/// K12).
+/// K12). Then (plan 7d Task 3) `ramfsd` has made the three homes, `stdfs` as `test` writes
+/// files, `filler` as `guest` fills its quarter of `ramfsd` (Review Focus 5
+/// `ramfs_user_limit`), and `stdfs after` still writes as `test`.
 const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "nsd",
@@ -1155,6 +1162,11 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Seen {
         tag: "accountd",
         text: "3 users, 4 groups",
+    },
+    // Plan 7d Task 3: homes for root, `test` and `guest`.
+    qemu::Step::Seen {
+        tag: "ramfsd",
+        text: "3 homes; 64 MiB and 65536 files per user",
     },
     qemu::Step::ExpectAtMost {
         tag: "accountd",
@@ -1191,6 +1203,32 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "verifytest",
         text: "guest checked",
     },
+    // Plan 7d Task 3: `std` writes files as `test` under /home/test and /tmp, and is refused
+    // `guest`'s home and /boot (invariant F1).
+    qemu::Step::Expect {
+        tag: "stdfs",
+        text: "all passed",
+    },
+    // Review Focus 5 `ramfs_user_limit` (invariant F2): `guest` fills its quarter (64 MiB of
+    // `ramfsd`'s 256) and is refused there; `test` still writes, and cannot remove `guest`'s
+    // file from /tmp (the sticky bit).
+    qemu::Step::ExpectAtMost {
+        tag: "filler",
+        text: "stopped at",
+        max: 64,
+    },
+    qemu::Step::Seen {
+        tag: "ramfsd",
+        text: "uid 1001 is out of room",
+    },
+    qemu::Step::Expect {
+        tag: "stdfs",
+        text: "wrote after filler",
+    },
+    qemu::Step::Expect {
+        tag: "verifytest",
+        text: "files checked",
+    },
 ];
 
 /// The most milliseconds one password check may take in the login boot (ruling K12; the spec's
@@ -1202,6 +1240,9 @@ const LOGIN_CHECK_MS_MAX: u64 = 1000;
 const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("verifytest", "FAILED"),
     ("verifyguest", "FAILED"),
+    ("stdfs", "FAILED"),
+    ("filler", "FAILED"),
+    ("ramfsd", "no home for"),
     ("", " crashed ("),
     ("", "cannot start "),
     ("", "gave up on "),

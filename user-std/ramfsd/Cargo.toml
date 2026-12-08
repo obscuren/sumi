@@ -1,0 +1,23 @@
+[package]
+name = "ramfsd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Files in RAM (consoles spec §14.3; plan 7d Task 3): /tmp and /home, with Unix owners, groups
+# and modes checked against the trusted stamp of each open, and a share of its memory per user.
+# Its logic (the tree, the rules, the limits) is `sumi-ramfs`, host-tested; this binary serves
+# it on Sumi.
+
+[[bin]]
+name = "ramfsd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-ramfs = { path = "../../crates/sumi-ramfs" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

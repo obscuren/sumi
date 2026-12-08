@@ -178,6 +178,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "filler"
+version = "0.1.0"
+
+[[package]]
 name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -292,6 +296,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ramfsd"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+ "sumi-ramfs",
+ "sumi-rt",
+]
+
+[[package]]
 name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -352,6 +366,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "stdfs"
+version = "0.1.0"
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -367,6 +385,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "sumi-abi",
+ "sumi-proto",
  "zeroize",
 ]
 
@@ -411,6 +430,14 @@ name = "sumi-proto"
 version = "0.1.0"
 dependencies = [
  "sumi-abi",
+]
+
+[[package]]
+name = "sumi-ramfs"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
 ]
 
 [[package]]

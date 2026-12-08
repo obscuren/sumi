@@ -1,6 +1,9 @@
 //! The directory protocol (spec §10.4, §11): every connection to a node understands [`Open`]
 //! and [`ReadDir`]; the namespace service's view connections add [`Derive`], [`Bind`],
-//! [`Unbind`] and [`BindScope`], which are requests answered with a bare status header.
+//! [`Unbind`] and [`BindScope`], which are requests answered with a bare status header. A
+//! writable file system (`ramfsd`, plan 7d Task 3) adds [`Mkdir`], [`Unlink`], [`Rename`] and
+//! [`SetMode`], also answered with a bare status header; a server without them answers
+//! `UNSUPPORTED`.
 //!
 //! Paths travel as given; the server checks them with [`path`](mod@crate::path) (a view root
 //! allows a leading `/`, other nodes do not).
@@ -10,7 +13,7 @@ use alloc::vec::Vec;
 use sumi_abi::{MAX_GROUPS, Stamp};
 
 use crate::header::{Body, Header, Reader, Writer, codec};
-use crate::{BAD_MESSAGE, HEADER_LEN, NAME_MAX, PATH_MAX, Status, kind, path};
+use crate::{BAD_MESSAGE, HEADER_LEN, MODE_BITS, NAME_MAX, PATH_MAX, Status, kind, path};
 
 /// [`Open`].
 pub const OPEN: u32 = 1;
@@ -24,14 +27,34 @@ pub const BIND: u32 = 4;
 pub const UNBIND: u32 = 5;
 /// [`BindScope`].
 pub const BIND_SCOPE: u32 = 6;
+/// [`Mkdir`].
+pub const MKDIR: u32 = 7;
+/// [`Unlink`].
+pub const UNLINK: u32 = 8;
+/// [`Rename`].
+pub const RENAME: u32 = 9;
+/// [`SetMode`].
+pub const SET_MODE: u32 = 10;
 /// [`OnOpen`] (an event).
 pub const ON_OPEN: u32 = 0x100;
 
 /// [`Open`] flag: a node connection, which speaks only this protocol even if the node is a
 /// file or a service.
 pub const NODE: u32 = 1;
-/// Every [`Open`] flag; any other bit is [`BAD_MESSAGE`].
-const OPEN_FLAGS: u32 = NODE;
+/// [`Open`] flag: the file is opened for writing too (without it, for reading only). A server
+/// that holds nothing writable (`/boot`) refuses it (`AccessDenied`).
+pub const WRITE: u32 = 2;
+/// [`Open`] flag: a file that is not there is made (empty, the opener's, mode `0o644`).
+pub const CREATE: u32 = 4;
+/// [`Open`] flag, with [`CREATE`]: a file that is there already is `EXISTS`.
+pub const EXCLUSIVE: u32 = 8;
+/// [`Open`] flag, with [`WRITE`]: the file is cut to nothing.
+pub const TRUNCATE: u32 = 16;
+/// [`Open`] flag: the node must be a directory (`NOT_DIR` otherwise).
+pub const DIRECTORY: u32 = 32;
+/// Every [`Open`] flag; any other bit is [`BAD_MESSAGE`]. The namespace service forwards them
+/// to a mount unchanged (but `NODE`, which it refuses there).
+pub const OPEN_FLAGS: u32 = NODE | WRITE | CREATE | EXCLUSIVE | TRUNCATE | DIRECTORY;
 
 /// The most `keep` paths of a [`Derive`].
 pub const MAX_KEEP: usize = 64;
@@ -44,7 +67,8 @@ pub const READ_DIR_MAX: usize = 8192;
 /// The bytes an entry takes besides its name (its kind and its name's length).
 pub const ENTRY_OVERHEAD: usize = 2;
 
-/// Opens `path` (relative to the node; `""` is the node itself) with `flags`, answering on a
+/// Opens `path` (relative to the node; `""` is the node itself) with `flags` (any of
+/// [`OPEN_FLAGS`]), answering on a
 /// new connection. Carries one handle: the **server end** of a channel the client made. No
 /// reply on this connection: the new one's first message is [`OnOpen`]; the client may
 /// pipeline requests behind it.
@@ -56,7 +80,7 @@ pub const ENTRY_OVERHEAD: usize = 2;
 /// as 0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Open<'a> {
-    /// [`NODE`] or 0.
+    /// Bits of [`OPEN_FLAGS`].
     pub flags: u32,
     /// At most [`PATH_MAX`] bytes.
     pub path: &'a str,
@@ -383,3 +407,100 @@ path_message!(
     /// the reply says ok). Answered by a bare status header.
     BindScope, scope, BIND_SCOPE, 1
 );
+
+/// Generates a message holding one path and a mode (at most [`MODE_BITS`]).
+macro_rules! path_mode_message {
+    ($(#[$doc:meta])* $ty:ident, $ordinal:expr) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct $ty<'a> {
+            /// At most [`PATH_MAX`] bytes.
+            pub path: &'a str,
+            /// Bits of [`MODE_BITS`].
+            pub mode: u16,
+        }
+
+        impl $ty<'_> {
+            /// The handles it carries.
+            pub const HANDLES: usize = 0;
+        }
+
+        impl<'a> Body<'a> for $ty<'a> {
+            const ORDINAL: u32 = $ordinal;
+
+            fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+                if self.mode & !MODE_BITS != 0 {
+                    return Err(BAD_MESSAGE);
+                }
+                w.str16(self.path, PATH_MAX)?;
+                w.u16(self.mode)
+            }
+
+            fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+                let path = r.str16(PATH_MAX)?;
+                let mode = r.u16()?;
+                if mode & !MODE_BITS != 0 {
+                    return Err(BAD_MESSAGE);
+                }
+                Ok($ty { path, mode })
+            }
+        }
+
+        codec!($ty<'a>);
+    };
+}
+
+path_mode_message!(
+    /// Makes the directory `path` (relative to the connection's directory) with `mode`, owned
+    /// by the connection's opener. Carries no handle; answered by a bare status header
+    /// (`EXISTS` if something is there).
+    Mkdir, MKDIR
+);
+
+path_message!(
+    /// Removes the file or empty directory `path` (relative to the connection's directory;
+    /// not `""`). Carries no handle; answered by a bare status header (`NOT_EMPTY` for a
+    /// directory that holds something).
+    Unlink, path, UNLINK, 0
+);
+
+path_mode_message!(
+    /// Sets the mode of `path` (relative to the connection's directory) to `mode`; only its
+    /// owner may. Carries no handle; answered by a bare status header.
+    SetMode, SET_MODE
+);
+
+/// Renames `from` to `to`, both relative to the connection's directory (so both on one
+/// server: across servers there is no connection to send it on, and a directory of the
+/// namespace service answers `UNSUPPORTED`). What is at `to` is replaced: a file by a file, an
+/// empty directory by a directory. Carries no handle; answered by a bare status header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rename<'a> {
+    /// At most [`PATH_MAX`] bytes.
+    pub from: &'a str,
+    /// At most [`PATH_MAX`] bytes.
+    pub to: &'a str,
+}
+
+impl Rename<'_> {
+    /// The handles it carries.
+    pub const HANDLES: usize = 0;
+}
+
+impl<'a> Body<'a> for Rename<'a> {
+    const ORDINAL: u32 = RENAME;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.str16(self.from, PATH_MAX)?;
+        w.str16(self.to, PATH_MAX)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(Rename {
+            from: r.str16(PATH_MAX)?,
+            to: r.str16(PATH_MAX)?,
+        })
+    }
+}
+
+codec!(Rename<'a>);

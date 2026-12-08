@@ -76,7 +76,8 @@ pub struct OpenRequest<'a> {
     pub conn: u64,
     /// The path, checked: relative, no `.`/`..`/empty components.
     pub path: &'a str,
-    /// `dir::NODE` or 0.
+    /// `dir::NODE` (only on `outgoing`), or any of the other `dir::OPEN_FLAGS` (`WRITE`,
+    /// `CREATE`, …: what a server that does not write may refuse or ignore).
     pub flags: u32,
     /// The client the namespace service forwarded it for; only for opens on `outgoing` or on a
     /// node connection accepted from `outgoing` ([`trusted`]).

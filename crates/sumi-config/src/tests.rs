@@ -922,6 +922,7 @@ fn shipped_configs_load() {
             "dispd",
             "logscreen",
             "accountd",
+            "ramfsd",
             "consoles",
             "console1",
             "console2",
@@ -1189,10 +1190,19 @@ fn accountd_is_configured() {
         );
     }
     let names: Vec<&str> = login.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["accountd", "verifytest"]);
-    let v = &login.nodes[1];
+    assert_eq!(names, ["devd", "accountd", "ramfsd", "verifytest"]);
+    let v = &login.nodes[3];
     assert_eq!(v.grants, [Grant::Job, Grant::IdentityAuthority]);
-    assert_eq!(v.ns, ["/boot", "/svc/accounts", "/admin/accounts/verify"]);
+    assert_eq!(
+        v.ns,
+        [
+            "/boot",
+            "/svc/accounts",
+            "/admin/accounts/verify",
+            "/tmp",
+            "/home"
+        ]
+    );
     // Only `accountd` publishes below /admin/accounts, and no view here keeps its admin path.
     for config in [&normal, &login] {
         for node in &config.nodes {
@@ -1211,6 +1221,48 @@ fn accountd_is_configured() {
             .map(|n| n.name.as_str())
             .collect();
         assert!(publishers.is_empty() || publishers == ["accountd"]);
+    }
+}
+
+/// `ramfsd` (plan 7d Task 3): the same in the normal and the login configs; its cap is the one
+/// `sumi_ramfs` divides into each user's quarter (invariant F2); its view keeps `/dev` whole
+/// for the wall clock (ruling K15); it comes after `accountd`, whose path its view keeps, and
+/// only it publishes `/tmp` and `/home`.
+#[test]
+fn ramfsd_is_configured() {
+    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    for config in [&normal, &login] {
+        let r = config.nodes.iter().find(|n| n.name == "ramfsd").unwrap();
+        assert_eq!(r.parent.as_deref(), Some(ROOT));
+        assert_eq!(r.program.as_deref(), Some("/boot/bin/ramfsd"));
+        assert_eq!(r.restart, Restart::Always);
+        assert!(r.grants.is_empty());
+        assert_eq!(r.ns, ["/boot", "/svc/accounts", "/dev"]);
+        assert_eq!(
+            r.publish,
+            [
+                ("tmp".to_string(), "/tmp".to_string()),
+                ("home".to_string(), "/home".to_string())
+            ]
+        );
+        assert_eq!(r.limits.frames, Some(Amount::Exact(sumi_ramfs::CAP_FRAMES)));
+        assert_eq!(r.limits.max_priority, Some(16));
+        assert_eq!(r.limits.reserve_frames, Some(Amount::Exact(1024)));
+        assert_eq!(r.limits.reserve_kernel_bytes, Some(Amount::Exact(2 << 20)));
+        let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
+        assert!(at("devd") < at("ramfsd") && at("accountd") < at("ramfsd"));
+        let publishers: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.publish
+                    .iter()
+                    .any(|(_, p)| inside(p, "/tmp") || inside(p, "/home"))
+            })
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(publishers, ["ramfsd"]);
     }
 }
 

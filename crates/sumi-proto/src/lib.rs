@@ -73,12 +73,24 @@ pub const IO: Status = -105;
 pub const BAD_MESSAGE: Status = -106;
 /// The resource has its one user already (a second input reader, a ninth block client).
 pub const BUSY: Status = -107;
+/// No room: a limit of the server's is reached (`ramfsd`'s memory, or a user's share of it or
+/// of its files; `accountd`'s most users).
+pub const NO_SPACE: Status = -108;
+/// Something exists already under that name or path.
+pub const EXISTS: Status = -109;
+/// A directory to remove, or to rename over, holds something.
+pub const NOT_EMPTY: Status = -110;
 
 /// The status that passes the kernel error `e` through.
 pub const fn from_error(e: Error) -> Status {
     // Error codes are −1 to −12: they fit.
     e as i64 as Status
 }
+
+/// The bits a file's mode may have (`Stat`, `Mkdir`, `SetMode`): read, write and search for
+/// the owner, the group and others (`0o777`), and above them the sticky bit (`0o1000`) and two
+/// bits no server gives a meaning (`0o6000`).
+pub const MODE_BITS: u16 = 0o7777;
 
 /// The longest path, in bytes (spec §10.3).
 pub const PATH_MAX: usize = 1024;

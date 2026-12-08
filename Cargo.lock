@@ -362,6 +362,7 @@ dependencies = [
 name = "sumi-bootfs"
 version = "0.1.0"
 dependencies = [
+ "sumi-abi",
  "sumi-initrd",
  "sumi-proto",
 ]
@@ -377,6 +378,7 @@ dependencies = [
  "sumi-abi",
  "sumi-ns",
  "sumi-proto",
+ "sumi-ramfs",
 ]
 
 [[package]]
@@ -464,6 +466,14 @@ dependencies = [
 [[package]]
 name = "sumi-ps2"
 version = "0.1.0"
+
+[[package]]
+name = "sumi-ramfs"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+]
 
 [[package]]
 name = "sumi-rt"

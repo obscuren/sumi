@@ -8,7 +8,7 @@ use std::vec::Vec;
 use sumi_initrd::Writer;
 use sumi_proto::dir::ReadDir;
 use sumi_proto::file::GetVmoReply;
-use sumi_proto::{BAD_PATH, OK};
+use sumi_proto::{BAD_PATH, OK, from_error};
 
 /// The ramdisk layout xtask packs: directories first, then files.
 fn ramdisk() -> Vec<u8> {
@@ -216,6 +216,43 @@ fn a_malformed_archive_keeps_what_came_before() {
     assert_eq!(tree.files(), 0);
 }
 
+/// `/boot` is read-only (plan 7d Task 3): an open asking to write, make, cut or exclusively
+/// make is `AccessDenied`; `DIRECTORY` on a file is `NOT_DIR`; what reads is as `lookup`.
+#[test]
+fn opens_that_would_write_are_refused() {
+    let bytes = ramdisk();
+    let (tree, _) = Tree::from_archive(&Archive::new(&bytes));
+    let denied = from_error(sumi_abi::Error::AccessDenied);
+    let conf = tree.lookup(Tree::root(), "etc/services.conf").unwrap();
+    assert_eq!(tree.open(Tree::root(), "etc/services.conf", 0), Ok(conf));
+    assert_eq!(
+        tree.open(Tree::root(), "etc/services.conf", dir::NODE),
+        Ok(conf)
+    );
+    for flags in [
+        dir::WRITE,
+        dir::CREATE,
+        dir::WRITE | dir::CREATE | dir::EXCLUSIVE,
+        dir::WRITE | dir::TRUNCATE,
+        dir::EXCLUSIVE,
+        dir::TRUNCATE,
+    ] {
+        assert_eq!(
+            tree.open(Tree::root(), "etc/services.conf", flags),
+            Err(denied)
+        );
+        // Before the lookup: a path that is not there is refused the same way.
+        assert_eq!(tree.open(Tree::root(), "etc/new", flags), Err(denied));
+    }
+    assert_eq!(
+        tree.open(Tree::root(), "etc/services.conf", dir::DIRECTORY),
+        Err(NOT_DIR)
+    );
+    let etc = tree.lookup(Tree::root(), "etc").unwrap();
+    assert_eq!(tree.open(Tree::root(), "etc", dir::DIRECTORY), Ok(etc));
+    assert_eq!(tree.open(Tree::root(), "nothing", 0), Err(NOT_FOUND));
+}
+
 #[test]
 fn file_protocol() {
     let bytes = ramdisk();
@@ -227,7 +264,8 @@ fn file_protocol() {
         StatReply::decode(&stat).unwrap(),
         StatReply {
             size: 12,
-            kind: kind::FILE
+            kind: kind::FILE,
+            ..StatReply::default()
         }
     );
     let read = |offset, len| {

@@ -4,7 +4,9 @@
 //! by `sumi-proto`'s rules (relative, no empty, `.` or `..` components), and an entry whose
 //! path is not canonical, or that clashes with an earlier one (a second file at one path, a
 //! file where a directory is), is **skipped and reported**, never served (carried item 5: the
-//! ustar reader accepts such paths as the archive gives them). [`Tree::request`] answers what
+//! ustar reader accepts such paths as the archive gives them). [`Tree::open`] admits an open:
+//! the tree is read-only, so one asking to write, make or cut a file is `AccessDenied` (plan 7d
+//! Task 3). [`Tree::request`] answers what
 //! arrives on a connection to a node: `ReadDir` on a directory, `Stat`, `Read` and `GetVmo` on
 //! a file (`GetVmo` needs system calls, so it is handed back to the caller), `UNSUPPORTED` for
 //! anything else, and `BAD_MESSAGE` for what does not decode.
@@ -28,11 +30,12 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use sumi_abi::Error;
 use sumi_initrd::{Archive, EntryKind};
 use sumi_proto::dir::{self, Entry, ReadDir, ReadDirReply};
 use sumi_proto::file::{self, GetVmo, Read, ReadReply, Stat, StatReply};
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
-use sumi_proto::{BAD_MESSAGE, NOT_DIR, NOT_FOUND, Status, UNSUPPORTED, kind, path};
+use sumi_proto::{BAD_MESSAGE, NOT_DIR, NOT_FOUND, Status, UNSUPPORTED, from_error, kind, path};
 
 /// The ramdisk's top-level directory of private files, never in the tree.
 pub const PRIVATE: &str = "private";
@@ -254,6 +257,22 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// The node an open of `path` below `from` with `flags` reaches: as [`Tree::lookup`], but
+    /// an open asking to write, make or cut (`WRITE`, `CREATE`, `EXCLUSIVE`, `TRUNCATE`) is
+    /// `AccessDenied` before the lookup (the tree is read-only), and one with `DIRECTORY`
+    /// that reaches a file is `NOT_DIR`.
+    pub fn open(&self, from: NodeId, path: &str, flags: u32) -> Result<NodeId, Status> {
+        const WRITING: u32 = dir::WRITE | dir::CREATE | dir::EXCLUSIVE | dir::TRUNCATE;
+        if flags & WRITING != 0 {
+            return Err(from_error(Error::AccessDenied));
+        }
+        let node = self.lookup(from, path)?;
+        if flags & dir::DIRECTORY != 0 && !self.is_dir(node) {
+            return Err(NOT_DIR);
+        }
+        Ok(node)
+    }
+
     /// The node's kind on the wire (`DIR` or `FILE`).
     pub fn kind(&self, id: NodeId) -> u32 {
         if self.is_dir(id) {
@@ -285,10 +304,12 @@ impl<'a> Tree<'a> {
                 Err(status) => status_reply(&header, status),
             },
             (file::STAT, Some(data)) => match Stat::decode(msg) {
-                Ok(_) => reply_with(&header, HEADER_LEN + 12, |b| {
+                // No owners, modes or times here: zeros.
+                Ok(_) => reply_with(&header, StatReply::LEN, |b| {
                     StatReply {
                         size: data.len() as u64,
                         kind: kind::FILE,
+                        ..StatReply::default()
                     }
                     .encode(b)
                 }),

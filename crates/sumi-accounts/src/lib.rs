@@ -170,6 +170,19 @@ pub enum Refused {
     Full,
 }
 
+impl Refused {
+    /// The status `accountd` answers it with (ruling K5): `NOT_FOUND`, `EXISTS`, the kernel's
+    /// `Invalid`, `NO_SPACE`.
+    pub const fn status(self) -> sumi_proto::Status {
+        match self {
+            Refused::NotFound => sumi_proto::NOT_FOUND,
+            Refused::Exists => sumi_proto::EXISTS,
+            Refused::Invalid => sumi_proto::from_error(sumi_abi::Error::Invalid),
+            Refused::Full => sumi_proto::NO_SPACE,
+        }
+    }
+}
+
 /// The users, groups and hashes `accountd` keeps (see the crate docs).
 #[derive(Clone, Debug, Default)]
 pub struct Accounts {

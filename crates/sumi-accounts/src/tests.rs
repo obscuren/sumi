@@ -453,3 +453,15 @@ fn change_own_shares_the_limit() {
     assert_eq!(g.submit("test", Req::Verify, now), Submitted::Queued);
     assert_eq!(g.next_wake(), Some(now + SECOND));
 }
+
+/// What `accountd` answers for each refusal (ruling K5): a duplicate is `EXISTS`, a full table
+/// `NO_SPACE`, a field that breaks the rules `Invalid`, no such user `NOT_FOUND`.
+#[test]
+fn refused_statuses() {
+    use sumi_abi::Error;
+    use sumi_proto::{EXISTS, NO_SPACE, NOT_FOUND, from_error};
+    assert_eq!(Refused::NotFound.status(), NOT_FOUND);
+    assert_eq!(Refused::Exists.status(), EXISTS);
+    assert_eq!(Refused::Invalid.status(), from_error(Error::Invalid));
+    assert_eq!(Refused::Full.status(), NO_SPACE);
+}

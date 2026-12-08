@@ -163,6 +163,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/accountd", In::All)),
     },
+    // Files in RAM: /tmp and /home (plan 7d Task 3).
+    Program {
+        package: "ramfsd",
+        bin: "ramfsd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/ramfsd", In::All)),
+    },
     Program {
         package: "testprogs",
         bin: "fault_null",
@@ -604,6 +612,22 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         initrd: Some(("bin/verifytest", In::Login)),
+    },
+    // `std`'s file cases as `test`, and the per-user limit as `guest`, both started by
+    // `verifytest` (plan 7d Task 3, ruling K14).
+    Program {
+        package: "stdfs",
+        bin: "stdfs",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/stdfs", In::Login)),
+    },
+    Program {
+        package: "filler",
+        bin: "filler",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/filler", In::Login)),
     },
 ];
 
