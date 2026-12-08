@@ -44,9 +44,9 @@ use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use sumi_abi::{LOG_RECORD_MAX, LOG_TAG_MAX, LOG_TEXT_MAX, LogRecord, LogRecordView};
 
+use crate::panic;
 use crate::sched::deferred;
 use crate::sync::{IrqSpinGuard, IrqSpinLock};
-use crate::{panic, time};
 
 /// How many records the ring holds.
 pub const LOG_SLOTS: usize = 512;
@@ -98,15 +98,16 @@ fn prefix(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// Appends a line to the ring: `level` (`LOG_DEBUG` to `LOG_OK`), the writer's `pid` and `app`
-/// (0 for the kernel), its `tag` (cut to [`LOG_TAG_MAX`] bytes), and `text`, one record per
-/// [`LOG_TEXT_MAX`] bytes of it (an empty text is one empty record), all with the same time.
-/// Then kicks the readers' notifier. Never allocates or waits for anything but the ring's
-/// lock (only tried once a panic has begun); each hold of it is constant work.
-pub fn append(level: u8, pid: u64, app: u64, tag: &str, text: &str) {
+/// Appends a line to the ring: its time `time_ns` (nanoseconds since boot: the message's, so
+/// every record of one message has the same), `level` (`LOG_DEBUG` to `LOG_OK`), the writer's
+/// `pid` and `app` (0 for the kernel), its `tag` (cut to [`LOG_TAG_MAX`] bytes), and `text`, one
+/// record per [`LOG_TEXT_MAX`] bytes of it (an empty text is one empty record). Then kicks the
+/// readers' notifier. Never allocates or waits for anything but the ring's lock (only tried
+/// once a panic has begun); each hold of it is constant work.
+pub fn append(time_ns: u64, level: u8, pid: u64, app: u64, tag: &str, text: &str) {
     let mut record = LogRecordView {
         seq: 0,
-        time_ns: time::nanos_since_boot(),
+        time_ns,
         pid,
         app,
         level,
@@ -293,6 +294,7 @@ pub(crate) mod tests {
     use crate::arch::x86_64::{percpu, smp};
     use crate::ktest::ktest;
     use crate::sched::{self, ExitStatus};
+    use crate::time;
 
     /// The tag whose next record [`at_hold`] stops, when armed.
     const HELD_TAG: &str = "ring-held";
@@ -329,7 +331,14 @@ pub(crate) mod tests {
 
     /// A writer that the hold stops mid-record.
     fn held_writer() {
-        append(LOG_WARN, 0, 0, HELD_TAG, "the record held half-written");
+        append(
+            time::nanos_since_boot(),
+            LOG_WARN,
+            0,
+            0,
+            HELD_TAG,
+            "the record held half-written",
+        );
         sched::exit(0)
     }
 
@@ -338,7 +347,14 @@ pub(crate) mod tests {
     /// Makes sure the ring has wrapped first, so the held record overwrites an older one.
     fn hold_a_writer() -> (sched::ThreadId, u64) {
         while published() < 2 * LOG_SLOTS as u64 {
-            append(LOG_DEBUG, 0, 0, "ring-fill", "a record to fill the ring");
+            append(
+                time::nanos_since_boot(),
+                LOG_DEBUG,
+                0,
+                0,
+                "ring-fill",
+                "a record to fill the ring",
+            );
         }
         assert!(smp::cores() >= 2, "needs a second core for the held writer");
         let there = {
@@ -401,7 +417,14 @@ pub(crate) mod tests {
         let levels = [LOG_DEBUG, LOG_INFO, LOG_WARN, LOG_ERROR, LOG_OK];
         for level in levels {
             for i in 0..10 {
-                append(level, 0, 0, "ordertest", &alloc::format!("{level} {i}"));
+                append(
+                    time::nanos_since_boot(),
+                    level,
+                    0,
+                    0,
+                    "ordertest",
+                    &alloc::format!("{level} {i}"),
+                );
             }
         }
         let (seqs, records) = read_all(from, "ordertest");
@@ -419,7 +442,7 @@ pub(crate) mod tests {
         let from = published();
         let tag = "t".repeat(40);
         let text = alloc::format!("{}{}", "a".repeat(439), "é".repeat(300));
-        append(LOG_INFO, 7, 3, &tag, &text);
+        append(time::nanos_since_boot(), LOG_INFO, 7, 3, &tag, &text);
         let mut buf = vec![0u8; 4 * LOG_SLOT_BYTES];
         let mut pieces: Vec<(u64, String)> = Vec::new();
         let mut next = from;

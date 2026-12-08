@@ -204,7 +204,7 @@ fn debug_write(h: u64, ptr: u64, len: u64) -> Result<u64, Error> {
 /// isolates, zero-width characters and the like) as `\u{N}` (hex). So user text can neither
 /// start a line of its own (forging a kernel message), nor reorder or hide what is drawn, nor
 /// send escape sequences to a terminal.
-struct Sanitized<'a>(&'a [u8]);
+pub(crate) struct Sanitized<'a>(pub(crate) &'a [u8]);
 
 /// The format characters (Unicode general category Cf, Unicode 16), as inclusive ranges in
 /// order: shown escaped by [`Sanitized`].

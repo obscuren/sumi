@@ -1,7 +1,7 @@
 //! Exercises the system log through the system calls (plan 7a Task 4, invariants B10 and B11):
 //! lines written at each level come back through a log reader with this process's pid, app and
 //! name as the tag, whatever it writes; levels outside the four are refused; text is made safe
-//! for one line; the reader's rights hold; at most `LOG_READERS_MAX` readers live at a time;
+//! for one line; a long line is cut at `LOG_TEXT_MAX` bytes into records with one time; the reader's rights hold; at most `LOG_READERS_MAX` readers live at a time;
 //! and a buffer that holds no record is refused. Exits with 0 if every rule held, otherwise
 //! with the number of the first check that failed.
 //!
@@ -11,10 +11,10 @@
 
 use sumi_rt::log::Records;
 use sumi_rt::{
-    Error, Handle, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_READERS_MAX, LOG_RECORD_MAX, LOG_WARN,
-    LogRecordView, MsgInfo, SIG_READABLE, bootstrap, channel_create, channel_read, channel_write,
-    deadline_after, debug_write, handle_close, handle_duplicate, log_read, log_read_raw,
-    log_reader_create, log_write, log_write_raw, rights, wait_one,
+    Error, Handle, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_READERS_MAX, LOG_RECORD_MAX, LOG_TEXT_MAX,
+    LOG_WARN, LogRecordView, MsgInfo, SIG_READABLE, bootstrap, channel_create, channel_read,
+    channel_write, deadline_after, debug_write, handle_close, handle_duplicate, log_read,
+    log_read_raw, log_reader_create, log_write, log_write_raw, rights, wait_one,
 };
 
 macro_rules! check {
@@ -198,6 +198,43 @@ fn sanitised(log: Handle, reader: Handle) -> i64 {
     0
 }
 
+/// A line longer than a record's text continues in the next record, cut at `LOG_TEXT_MAX`
+/// bytes, every record with the line's time.
+fn long_line(log: Handle, reader: Handle, pid: u64) -> i64 {
+    const PREFIX: &[u8] = b"log_rules long ";
+    let mut bytes = [b'x'; 600];
+    bytes[..PREFIX.len()].copy_from_slice(PREFIX);
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return 130;
+    };
+    check!(131, log_write(log, LOG_INFO, text).is_ok());
+    // (length, time, whole and as written) of each of this process's records, up to 4.
+    let mut pieces = [(0usize, 0u64, false); 4];
+    let mut count = 0;
+    let mut at = 0;
+    let drained = drain(reader, |r| {
+        if r.pid != pid || r.tag != NAME {
+            return;
+        }
+        if count < pieces.len() {
+            let len = r.text.len();
+            let as_written = bytes.get(at..at + len) == Some(r.text.as_bytes());
+            pieces[count] = (len, r.time_ns, as_written);
+            at += len;
+        }
+        count += 1;
+    });
+    check!(132, drained.is_ok());
+    check!(133, count == 2);
+    check!(
+        134,
+        pieces[0].0 == LOG_TEXT_MAX && pieces[1].0 == 600 - LOG_TEXT_MAX
+    );
+    check!(135, pieces[0].2 && pieces[1].2);
+    check!(136, pieces[0].1 == pieces[1].1);
+    0
+}
+
 /// The reader's own rights, and the source's.
 fn reader_rights(log: Handle, source: Handle, reader: Handle) -> i64 {
     let mut buf = [0u8; LOG_RECORD_MAX];
@@ -284,6 +321,7 @@ fn main() -> i64 {
         levels(log, reader, pid, app),
         refused(log, source, reader),
         sanitised(log, reader),
+        long_line(log, reader, pid),
         reader_rights(log, source, reader),
     ] {
         if result != 0 {

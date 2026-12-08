@@ -113,6 +113,10 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     // goes meanwhile.
     check_user_writable(&caller.space(), out, 8)?;
     let name = core::str::from_utf8(name).map_err(|_| Error::Invalid)?;
+    // It tags the child's log lines: no control or bidi character (invariant B10).
+    if !sumi_abi::process_name_ok(name) {
+        return Err(Error::Invalid);
+    }
     if !names_match(names, nhandles) {
         return Err(Error::Invalid);
     }

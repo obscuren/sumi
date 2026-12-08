@@ -287,6 +287,8 @@ Against the targets: a ×6 frame 3.7 ms (target ≤ 20 ms), a full-screen scroll
 
 **When there is no framebuffer**, the banner isn't the first log line.
 
+**For plan 7c: the log-reader cap is system-wide** (phase 7a Task 4 review, Minor 1). At most 16 log readers (`LOG_READERS_MAX`) are alive in the whole system, whoever made them, so `/svc/log` must not mint one kernel reader per client: any user running `bootlog` could then use up all 16 and lock out `logscreen` and the rest. Share the service's readers among its clients, or make the cap per holder of the log source, before the source reaches anything that serves users.
+
 **Moved here from phase 6** (spec §16)
 - **Job suspend** (spec §3.5) is not built. Its first users are the shell's job control (Ctrl+Z) and the debugger; nothing in phase 6 needed it.
 - ~~**An admin check on `/svc/devices` `Restart`**, once accounts exist (spec §13.1). In phase 6 anyone whose namespace holds `/svc/devices` may restart a driver.~~ **Done in the hardening round (f0f0690)** as a capability: agenda (d) above.

@@ -166,7 +166,8 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// or `AccessDenied` (spawning as another identity needs the identity authority with
 /// [`rights::SPAWN_AS`]); `Invalid` if `identity.ngroups` passes [`MAX_GROUPS`]; `Fault` if
 /// the handle list, the names or the name are not readable, or `out_process` is not
-/// writable; `Invalid` if the name is not UTF-8, the names do not match the handles, or two
+/// writable; `Invalid` if the name is not UTF-8 or holds a character [`process_name_ok`]
+/// refuses, the names do not match the handles, or two
 /// handles have the same name (checked before any handle moves); for a
 /// listed handle `BadHandle`, `AccessDenied` (no
 /// [`rights::TRANSFER`]) or `Invalid` (listed twice); then, as they are met, `NoMemory` if the
@@ -709,6 +710,22 @@ pub const PORT_USER_PACKETS_MAX: usize = 4096;
 pub const TIMERS_PER_PROCESS: usize = 1024;
 /// Longest process name, and longest name of a bootstrap handle, in bytes.
 pub const SPAWN_NAME_MAX: usize = 32;
+
+/// Whether `spawn` takes `name` as a process name (its length is checked apart): it may hold
+/// no C0 control (U+0000–001F, so no newline or ESC), no DEL (U+007F), no C1 control
+/// (U+0080–009F), and no bidi embedding, override or isolate (U+202A–202E, U+2066–2069). A
+/// name tags every log line its process writes, on serial, on the screen and in the log ring,
+/// so it must not be able to start a second line, send a terminal escape or reorder what is
+/// drawn (invariant B10).
+pub fn process_name_ok(name: &str) -> bool {
+    !name.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+    })
+}
+
 /// Longest [`SpawnArgs::names`]: a name of at most [`SPAWN_NAME_MAX`] bytes and its NUL for
 /// each of [`SPAWN_MAX_HANDLES`] handles.
 pub const SPAWN_NAMES_MAX: usize = SPAWN_MAX_HANDLES * (SPAWN_NAME_MAX + 1);
@@ -928,7 +945,8 @@ pub struct SpawnArgs {
     pub names_len: u32,
     /// Null: the child acts as the caller's identity. Otherwise the identity to spawn as.
     pub identity: *const SpawnIdentity,
-    /// The child's name (UTF-8, at most [`SPAWN_NAME_MAX`] bytes), which tags its log lines.
+    /// The child's name (UTF-8, at most [`SPAWN_NAME_MAX`] bytes, as [`process_name_ok`]
+    /// allows), which tags its log lines.
     pub name: *const u8,
     pub name_len: u32,
     /// Where the kernel writes the new process's handle.
@@ -1271,8 +1289,8 @@ impl MsiInfo {
 pub struct LogRecord {
     /// The record's sequence number: one more than the record before it in the ring.
     pub seq: u64,
-    /// When it was written, in nanoseconds since boot (the [`SYS_CLOCK_GET`] clock). The
-    /// records a long line was cut into share it.
+    /// When its message was logged, in nanoseconds since boot (the [`SYS_CLOCK_GET`] clock).
+    /// The records a long message was cut into share it.
     pub time_ns: u64,
     /// The writer's pid; 0 for the kernel.
     pub pid: u64,
@@ -1292,12 +1310,22 @@ pub struct LogRecord {
 /// ([`LogRecord::parse`]) or to be written to ([`LogRecordView::encode`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LogRecordView<'a> {
+    /// The record's sequence number ([`LogRecord::seq`]); ignored by the kernel's own writes,
+    /// which take the next one.
     pub seq: u64,
+    /// When the message was logged, in nanoseconds since boot ([`LogRecord::time_ns`]); every
+    /// record of one message has the same.
     pub time_ns: u64,
+    /// The writer's pid; 0 for the kernel.
     pub pid: u64,
+    /// The writer's app; 0 for the kernel.
     pub app: u64,
+    /// [`LOG_DEBUG`], [`LOG_INFO`], [`LOG_WARN`], [`LOG_ERROR`] or [`LOG_OK`]. [`LogRecord::parse`]
+    /// passes any value through: a reader should treat one it does not know as info.
     pub level: u8,
+    /// The writer's process name, or the kernel's module (at most [`LOG_TAG_MAX`] bytes).
     pub tag: &'a str,
+    /// The text, or this record's piece of it (at most [`LOG_TEXT_MAX`] bytes).
     pub text: &'a str,
 }
 
@@ -1908,6 +1936,125 @@ mod tests {
         let mut bad = buf;
         bad[44] = 0xc3;
         assert_eq!(LogRecord::parse(&bad), None);
+    }
+
+    /// xorshift64*: deterministic, so a failure reproduces.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Checks what `LogRecord::parse` made of `bytes`: nothing, or a record that fits in them
+    /// and keeps every limit.
+    fn parse_holds(bytes: &[u8]) {
+        if let Some((record, size)) = LogRecord::parse(bytes) {
+            assert!(size <= bytes.len() && size == record.size() && size % 8 == 0);
+            assert!(record.tag.len() <= LOG_TAG_MAX && record.text.len() <= LOG_TEXT_MAX);
+            assert!(size <= LOG_RECORD_MAX);
+        }
+    }
+
+    #[test]
+    fn log_record_parse_survives_hostile_input() {
+        // Records cross processes (phase 7c's log service), so parse must take any bytes: never
+        // panic, never read past them, never return a record breaking a limit.
+        let mut rng = Rng(0x5eed_1065);
+        // Header-only and oversized lengths, in a buffer long enough for any of them.
+        let mut big = [0u8; 2 * LOG_RECORD_MAX];
+        for (tag_len, text_len) in [
+            (LOG_TAG_MAX + 1, 0),
+            (255, 0),
+            (0, LOG_TEXT_MAX + 1),
+            (0, u16::MAX as usize),
+            (LOG_TAG_MAX, LOG_TEXT_MAX),
+        ] {
+            big[33] = tag_len as u8;
+            big[34..36].copy_from_slice(&(text_len as u16).to_ne_bytes());
+            let parsed = LogRecord::parse(&big);
+            let fits = tag_len <= LOG_TAG_MAX && text_len <= LOG_TEXT_MAX;
+            assert_eq!(parsed.is_some(), fits, "{tag_len} + {text_len}");
+            for len in 0..LOG_RECORD_HEADER + 1 {
+                parse_holds(&big[..len]);
+            }
+        }
+        // 10 000 random buffers, and 10 000 valid pairs of records with random bytes changed
+        // and random cuts.
+        let mut good = [0u8; 1024];
+        let (_, _, total) = two_records(&mut good);
+        for _ in 0..10_000 {
+            let len = rng.below(2 * LOG_RECORD_MAX);
+            let mut junk = [0u8; 2 * LOG_RECORD_MAX];
+            for b in &mut junk[..len] {
+                *b = rng.next() as u8;
+            }
+            // Lengths within the limits half the time, so the body checks are reached too.
+            if len >= LOG_RECORD_HEADER && rng.below(2) == 0 {
+                junk[33] = rng.below(LOG_TAG_MAX + 1) as u8;
+                let text_len = rng.below(LOG_TEXT_MAX + 1) as u16;
+                junk[34..36].copy_from_slice(&text_len.to_ne_bytes());
+            }
+            parse_holds(&junk[..len]);
+
+            let mut bent = good;
+            for _ in 0..1 + rng.below(4) {
+                bent[rng.below(total)] = rng.next() as u8;
+            }
+            let cut = rng.below(total + 1);
+            let mut rest = &bent[..cut];
+            while let Some((_, size)) = LogRecord::parse(rest) {
+                parse_holds(rest);
+                rest = &rest[size..];
+            }
+        }
+    }
+
+    #[test]
+    fn process_names_refuse_controls_and_bidi() {
+        for name in [
+            "init",
+            "nsd",
+            "a-very-long-process-name-32bytes",
+            "é✓ ok",
+            "a\\b",
+            "",
+        ] {
+            assert!(process_name_ok(name), "{name:?}");
+        }
+        for name in [
+            "x\nkmain fake",
+            "\0",
+            "\r",
+            "\t",
+            "\u{1b}[2J",
+            "\u{1f}",
+            "\u{7f}",
+            "\u{80}",
+            "\u{85}",
+            "\u{9b}31m",
+            "\u{9f}",
+            "\u{202a}",
+            "ab\u{202e}cd",
+            "\u{2066}",
+            "\u{2069}",
+        ] {
+            assert!(!process_name_ok(name), "{name:?}");
+        }
+        // The neighbours of each refused range are allowed.
+        for c in [
+            '\u{20}', '\u{7e}', '\u{a0}', '\u{2029}', '\u{202f}', '\u{2065}', '\u{206a}',
+        ] {
+            assert!(process_name_ok(c.encode_utf8(&mut [0; 4])), "{c:?}");
+        }
     }
 
     #[test]

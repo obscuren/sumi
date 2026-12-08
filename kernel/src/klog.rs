@@ -17,16 +17,17 @@
 //! on the last. The lock is taken once per line, so interrupts are never held off for longer
 //! than drawing one line, however long the message.
 //!
-//! Each line drawn also becomes a record of the kernel's log ring (`log_ring`, the system log),
-//! appended after the log lock is let go: the kernel's own lines with pid 0, app 0 and the
-//! module's tag, at their level (`LOG_OK` for a `kok!` line); a process's lines (`log_write`,
-//! [`log_from`]) with its pid, app and name. Lines at [`Level::Debug`] go to serial and the
-//! ring, never to the screen.
+//! Each message also goes to the kernel's log ring (`log_ring`, the system log) whole, not
+//! wrapped: one record per [`LOG_TEXT_MAX`] bytes of it (whole characters), every record with
+//! the message's time, each appended with the log lock let go. The kernel's own messages have
+//! pid 0, app 0 and the module's tag, at their level (`LOG_OK` for a `kok!` line); a process's
+//! (`log_write`, [`log_from`]) its pid, app and name, the name made safe for one line. Messages
+//! at [`Level::Debug`] go to serial and the ring, never to the screen.
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use sumi_abi::{LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK, LOG_WARN};
+use sumi_abi::{LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK, LOG_TAG_MAX, LOG_TEXT_MAX, LOG_WARN};
 use sumi_fbcon::{PixelFormat, Surface, TextConsole};
 use sumi_style::{ANSI, BOOT_LOG_PADDING_X_PX, BOOT_LOG_PADDING_Y_PX, Rgb, SEAL, TERM_BG, TERM_FG};
 
@@ -385,10 +386,46 @@ pub fn log_ok(module: &str, args: fmt::Arguments) {
     );
 }
 
-/// Logs one line for a process: tagged with its name `tag` as it is (`log_write`, which made
-/// `args` safe for one line), and kept in the log ring with its `pid` and `app`.
+/// Logs one line for a process: tagged with its name `tag`, and kept in the log ring with its
+/// `pid` and `app`. `args` must already be safe for one line (`log_write` made it so). `spawn`
+/// refuses names with control characters or bidi controls; the tag is made safe here as well
+/// (escaped as `log_write` escapes text, cut to [`LOG_TAG_MAX`] bytes of whole characters), so
+/// no name can start a second line or pass for another tag.
 pub fn log_from(level: Level, tag: &str, pid: u64, app: u64, args: fmt::Arguments) {
-    emit(level, false, tag, Writer { pid, app }, args);
+    let mut safe = TagBuf {
+        buf: [0; LOG_TAG_MAX],
+        len: 0,
+        full: false,
+    };
+    let _ = write!(safe, "{}", crate::user::syscalls::Sanitized(tag.as_bytes()));
+    emit(level, false, safe.as_str(), Writer { pid, app }, args);
+}
+
+/// A tag of at most [`LOG_TAG_MAX`] bytes: whole characters while they fit, then nothing.
+struct TagBuf {
+    buf: [u8; LOG_TAG_MAX],
+    len: usize,
+    full: bool,
+}
+
+impl TagBuf {
+    fn as_str(&self) -> &str {
+        // Only whole characters copied from `&str`s.
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl fmt::Write for TagBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for c in s.chars() {
+            if self.full || self.len + c.len_utf8() > LOG_TAG_MAX {
+                self.full = true;
+                break;
+            }
+            self.len += c.encode_utf8(&mut self.buf[self.len..]).len();
+        }
+        Ok(())
+    }
 }
 
 fn emit(level: Level, ok: bool, tag: &str, writer: Writer, args: fmt::Arguments) {
@@ -399,15 +436,21 @@ fn emit(level: Level, ok: bool, tag: &str, writer: Writer, args: fmt::Arguments)
         nanos: crate::time::nanos_since_boot(),
         tag,
         on_screen: level != Level::Debug,
+        record: [0; LOG_TEXT_MAX],
+        record_len: 0,
         record_level: level.record(ok),
         writer,
     };
     let _ = lines.write_fmt(args);
     lines.flush(Status::of(level, ok));
+    lines.flush_record();
 }
 
 /// Formats a message into lines of at most [`WRAP_CHARS`] characters, emitting each full line
-/// as the next character arrives (so a message of exactly `WRAP_CHARS` is one line).
+/// as the next character arrives (so a message of exactly `WRAP_CHARS` is one line); and,
+/// apart from that, into log-ring records of at most [`LOG_TEXT_MAX`] bytes, each appended once
+/// the next character would not fit (so a message of exactly `LOG_TEXT_MAX` bytes is one
+/// record), all with the message's time.
 struct Lines<'a> {
     /// UTF-8 text of the current line: at most `WRAP_CHARS` characters of up to 4 bytes.
     buf: [u8; WRAP_CHARS * 4],
@@ -417,6 +460,10 @@ struct Lines<'a> {
     tag: &'a str,
     /// Drawn on the screen (all but debug lines).
     on_screen: bool,
+    /// UTF-8 text of the current log-ring record: whole characters, at most `LOG_TEXT_MAX`
+    /// bytes.
+    record: [u8; LOG_TEXT_MAX],
+    record_len: usize,
     /// The level of its log-ring records.
     record_level: u8,
     writer: Writer,
@@ -428,15 +475,24 @@ impl Lines<'_> {
         // `buf[..len]` holds only whole characters copied from `&str`s.
         let text = core::str::from_utf8(&self.buf[..self.len]).unwrap_or("");
         emit_line(self.nanos, self.tag, text, status, self.on_screen);
+        self.len = 0;
+        self.chars = 0;
+    }
+
+    /// Appends the current record (even if empty) to the log ring, with the message's time,
+    /// and starts a new one.
+    fn flush_record(&mut self) {
+        // `record[..record_len]` holds only whole characters copied from `&str`s.
+        let text = core::str::from_utf8(&self.record[..self.record_len]).unwrap_or("");
         log_ring::append(
+            self.nanos,
             self.record_level,
             self.writer.pid,
             self.writer.app,
             self.tag,
             text,
         );
-        self.len = 0;
-        self.chars = 0;
+        self.record_len = 0;
     }
 }
 
@@ -448,6 +504,10 @@ impl fmt::Write for Lines<'_> {
             }
             self.len += c.encode_utf8(&mut self.buf[self.len..]).len();
             self.chars += 1;
+            if self.record_len + c.len_utf8() > LOG_TEXT_MAX {
+                self.flush_record();
+            }
+            self.record_len += c.encode_utf8(&mut self.record[self.record_len..]).len();
         }
         Ok(())
     }
@@ -829,6 +889,65 @@ mod tests {
             }
         });
         assert!(levels.contains(&LOG_DEBUG) && levels.contains(&LOG_INFO));
+    });
+
+    ktest!(one_message_one_time, {
+        // A message goes to the ring whole, cut at LOG_TEXT_MAX bytes (on a character
+        // boundary), not at the screen's 160 characters, every record with its time.
+        let msg = alloc::format!("{}{}", "a".repeat(439), "é".repeat(300));
+        let from = log_ring::published();
+        let out = capture(|| crate::klog::kinfo!(tag: "onetime", "{msg}"));
+        assert_eq!(
+            out.lines().count(),
+            5,
+            "739 characters, wrapped on the screen"
+        );
+        let mut pieces: alloc::vec::Vec<(u64, String)> = alloc::vec::Vec::new();
+        log_ring::last_records_unlocked(64, |r| {
+            if r.tag == "onetime" && r.pid == 0 && r.seq >= from {
+                pieces.push((r.time_ns, String::from(r.text)));
+            }
+        });
+        let texts: alloc::vec::Vec<usize> = pieces.iter().map(|(_, t)| t.len()).collect();
+        assert_eq!(texts, [439, 440, 160], "records of at most 440 bytes");
+        let whole: String = pieces.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(whole, msg);
+        assert!(
+            pieces.iter().all(|(t, _)| *t == pieces[0].0),
+            "one time for the message"
+        );
+        // A message of exactly LOG_TEXT_MAX bytes is one record.
+        let msg = "b".repeat(LOG_TEXT_MAX);
+        let from = log_ring::published();
+        capture(|| crate::klog::kinfo!(tag: "onetime440", "{msg}"));
+        let mut n = 0;
+        log_ring::last_records_unlocked(16, |r| {
+            n += usize::from(r.tag == "onetime440" && r.seq >= from)
+        });
+        assert_eq!(n, 1);
+    });
+
+    ktest!(forged_process_name_stays_one_line, {
+        // `spawn` refuses such names; the tag is made safe again here, so a name that got
+        // through could still neither start a second line nor pass for another tag.
+        let name = "x\nkmain \u{1b}[2J\u{202e}fake";
+        let out = capture(|| log_from(Level::Info, name, 77, 5, format_args!("text")));
+        assert_eq!(out, "x\\x0akmain \\x1b[2J\\u{202e}fake text\n");
+        let mut tags = alloc::vec::Vec::new();
+        log_ring::last_records_unlocked(16, |r| {
+            if (r.pid, r.app) == (77, 5) {
+                tags.push(String::from(r.tag));
+            }
+        });
+        assert_eq!(
+            tags.last().map(String::as_str),
+            Some("x\\x0akmain \\x1b[2J\\u{202e}fake")
+        );
+        // An escaped tag is still cut to LOG_TAG_MAX bytes, at a character.
+        let out = capture(|| log_from(Level::Info, &"\n".repeat(20), 77, 6, format_args!("t")));
+        assert_eq!(out, alloc::format!("{} t\n", "\\x0a".repeat(8)));
+        let out = capture(|| log_from(Level::Info, "é\u{85}", 77, 6, format_args!("t")));
+        assert_eq!(out, "é\\u{85} t\n");
     });
 
     ktest!(status_follows_level, {

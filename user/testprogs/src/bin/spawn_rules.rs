@@ -1,8 +1,9 @@
 //! Exercises the argument and rights checks of `spawn`, above all that a failed spawn leaves
 //! every listed handle with the caller (`spawn_moves_handles_atomically`). Its bootstrap
 //! passes `debug_log`, `job` and `elf` (a memory object holding a valid image). No spawn here
-//! succeeds. Exits with 0 if every check held, otherwise with the number of the first that
-//! failed; logs `listed handles stayed` once the stale-handle case has passed.
+//! succeeds; check 22 is a process name with a control or bidi character. Exits with 0 if
+//! every check held, otherwise with the number of the first that failed; logs `listed handles
+//! stayed` once the stale-handle case has passed.
 #![no_std]
 #![no_main]
 
@@ -184,6 +185,21 @@ fn main() -> i64 {
         20,
         spawn(job, junk, &[a], b"a\0", "x", None) == Err(Error::Invalid)
     );
+    // A name with a control or bidi character (one of each kind): Invalid, and `a` stays
+    // ours. A name tags every log line its process writes (invariant B10).
+    for name in [
+        "x\nkmain fake",
+        "\u{1b}[2J",
+        "del\u{7f}",
+        "c1\u{85}",
+        "\u{202e}gnp.exe",
+        "iso\u{2067}",
+    ] {
+        check!(
+            22,
+            spawn(job, elf, &[a], b"a\0", name, None) == Err(Error::Invalid)
+        );
+    }
     // After all that, `a` is still ours.
     check!(21, debug_write(a, "") == Ok(()));
     0

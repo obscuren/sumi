@@ -310,7 +310,14 @@ pub(crate) mod tests {
         drain(&reader);
         let s = reader.cursor();
         for i in 0..1000 {
-            append(LOG_INFO, 0, 0, "overwrite", &alloc::format!("record {i}"));
+            append(
+                crate::time::nanos_since_boot(),
+                LOG_INFO,
+                0,
+                0,
+                "overwrite",
+                &alloc::format!("record {i}"),
+            );
         }
         let before = log_ring::published();
         let seqs = drain(&reader);
@@ -365,9 +372,25 @@ pub(crate) mod tests {
             NOTIFIED.store(0, Ordering::SeqCst);
             let line = "a line for the reader";
             if irqs_off {
-                interrupts::without_interrupts(|| append(LOG_INFO, 0, 0, "readable", line));
+                interrupts::without_interrupts(|| {
+                    append(
+                        crate::time::nanos_since_boot(),
+                        LOG_INFO,
+                        0,
+                        0,
+                        "readable",
+                        line,
+                    )
+                });
             } else {
-                append(LOG_INFO, 0, 0, "readable", line);
+                append(
+                    crate::time::nanos_since_boot(),
+                    LOG_INFO,
+                    0,
+                    0,
+                    "readable",
+                    line,
+                );
             }
             let got = port
                 .wait(deadline_after(5 * SECOND))
