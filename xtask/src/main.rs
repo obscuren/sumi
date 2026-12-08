@@ -1368,6 +1368,11 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "init",
         text: "dispd crashed",
     },
+    // Console 3's dialogue gets its mark back from the new `dispd` (task 4 review M10).
+    qemu::Step::SeenAfter {
+        tag: "dispd",
+        text: "screen 3 mark login",
+    },
     qemu::Step::Expect {
         tag: "dispd",
         text: "claimed the screen",
@@ -1737,6 +1742,8 @@ const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("init", "privd ended"),
     ("privd", "failed ("),
     ("privd", "refusing everything"),
+    // A policy name `accountd` never answered for (final review I2).
+    ("privd", "match nobody"),
     ("init", "consoles crashed"),
     ("init", "checker crashed"),
     ("init", "checker ended"),

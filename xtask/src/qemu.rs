@@ -392,6 +392,10 @@ pub enum Step<'a> {
     /// before the steps around it and must have come before the next (plan 7d Task 4: a
     /// login dialogue's mark, before its console is typed on).
     Await { tag: &'a str, text: &'a str },
+    /// Like `Seen`, but met only by a line after the steps before it are met: for a line that
+    /// comes again after an event, in any order with the steps around it (task 4 review M10:
+    /// a dialogue's mark after `dispd` restarts).
+    SeenAfter { tag: &'a str, text: &'a str },
     /// Send this command to the QEMU monitor (HMP) once the steps before it are met; the
     /// run needs a monitor socket. Consecutive commands go [`MONITOR_GAP`] apart.
     Monitor(&'a str),
@@ -645,7 +649,7 @@ impl<'a> Script<'a> {
     fn skip_met(&mut self) {
         loop {
             match self.steps.get(self.next) {
-                Some(Step::Seen { .. }) => {}
+                Some(Step::Seen { .. } | Step::SeenAfter { .. }) => {}
                 Some(Step::Await { .. }) if self.met[self.next] => {}
                 Some(&Step::Forbid { tag, text }) => {
                     self.forbidden.push((tag, text));
@@ -688,6 +692,13 @@ impl<'a> Script<'a> {
         }
         for (i, step) in self.steps.iter().enumerate() {
             if let Step::Seen { tag, text } | Step::Await { tag, text } = step
+                && matches(line, tag, text)
+            {
+                self.met[i] = true;
+            }
+            // Reached: `next` has passed it.
+            if let Step::SeenAfter { tag, text } = step
+                && i < self.next
                 && matches(line, tag, text)
             {
                 self.met[i] = true;
@@ -812,7 +823,11 @@ impl<'a> Script<'a> {
             .enumerate()
             .filter(|&(i, step)| {
                 !self.met[i]
-                    && (i == self.next || matches!(step, Step::Seen { .. } | Step::Await { .. }))
+                    && (i == self.next
+                        || matches!(
+                            step,
+                            Step::Seen { .. } | Step::Await { .. } | Step::SeenAfter { .. }
+                        ))
             })
             .map(|(i, step)| format!("step {} {step:?}", i + 1))
             .collect();
@@ -1460,6 +1475,36 @@ mod tests {
         assert_eq!(s.monitor_commands(), None);
         assert_eq!(s.feed("  0.300  a  got"), Progress::Waiting, "b x unseen");
         assert_eq!(s.feed("  0.400  b  x"), Progress::Done);
+    }
+
+    #[test]
+    fn seen_after_steps_count_only_later_lines() {
+        let steps: &[Step] = &[
+            Step::Expect {
+                tag: "a",
+                text: "crashed",
+            },
+            Step::SeenAfter {
+                tag: "b",
+                text: "mark",
+            },
+            Step::Expect {
+                tag: "a",
+                text: "back",
+            },
+        ];
+        // A line before it is reached does not meet it.
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(s.feed("  0.100  b  mark"), Progress::Waiting);
+        assert_eq!(s.feed("  0.200  a  crashed"), Progress::Waiting);
+        assert_eq!(s.feed("  0.300  a  back"), Progress::Waiting);
+        assert!(s.waiting_for().contains("SeenAfter"), "{}", s.waiting_for());
+        assert_eq!(s.feed("  0.400  b  mark"), Progress::Done);
+        // After it is reached, in any order with the steps after it.
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(s.feed("  0.100  a  crashed"), Progress::Waiting);
+        assert_eq!(s.feed("  0.200  b  mark"), Progress::Waiting);
+        assert_eq!(s.feed("  0.300  a  back"), Progress::Done);
     }
 
     #[test]

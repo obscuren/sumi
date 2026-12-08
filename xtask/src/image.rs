@@ -316,7 +316,18 @@ pub fn assemble(
     )
     .map_err(io)?;
     fs::copy(&image.kernel, esp.join("boot/sumi-kernel")).map_err(io)?;
-    fs::write(esp.join(INITRD), &image.initrd).map_err(io)?;
+    // Owner-only: the initrd holds the accounts' password hashes (task 2 review M10).
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(esp.join(INITRD))
+            .and_then(|mut f| f.write_all(&image.initrd))
+            .map_err(io)?;
+    }
     fs::write(
         esp.join("boot/limine/limine.conf"),
         limine_conf(cmdline, resolution),
