@@ -253,8 +253,8 @@ fn program(ctx: &Ctx, path: &str) -> Result<Handle, StartError> {
 /// for its `bind`; its grants (every supervisor gets `job`, naming its job, not its leaf); a
 /// supervisor's `name`; then it is spawned as `node.name` from its program (into its leaf if it
 /// has one) with a start-up message of arguments `[basename of program] + node.args`, no
-/// environment and working directory `/` (consoles spec §11.2), its process handle reduced to `WAIT | MANAGE` and its exit watched on `ctx.port`
-/// under `key`.
+/// environment and working directory `/` (consoles spec §11.2), its process handle reduced to
+/// `WAIT | MANAGE` and its exit watched on `ctx.port` under `key`.
 ///
 /// `extra` are more bootstrap handles from the caller (Task 12's `device`), given away
 /// whatever happens: they go to the child or are closed.

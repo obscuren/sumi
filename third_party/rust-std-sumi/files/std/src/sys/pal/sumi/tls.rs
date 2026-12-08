@@ -26,10 +26,12 @@ use crate::sys::pal::handle::OwnedHandle;
 use crate::sys::sync::Mutex;
 
 /// Where the port maps thread-local areas and thread stacks: above `sumi-rt`'s thread stacks
-/// (`0x6000_0000_0000`), below the top of user space; nothing else maps there.
+/// (`0x6000_0000_0000`), below the process's main stack; nothing else maps there.
 pub const REGION: u64 = 0x6800_0000_0000;
-/// The end of the region (the top of user space).
-const REGION_END: u64 = 0x8000_0000_0000;
+/// The end of the region: 4 GiB below the main stack's guard page (the kernel puts the main
+/// stack just under the top of user space, `loader.rs` `USER_STACK_TOP`), so nothing here
+/// can reach it.
+const REGION_END: u64 = 0x7FFF_0000_0000;
 const PAGE: u64 = 4096;
 
 /// Where the next mapping in [`REGION`] goes once no free range fits.
@@ -153,6 +155,9 @@ impl Template {
 /// below it and the page above it stay unmapped (the region's start, or the guard page after
 /// the range before it). `NoMemory` when the job has no room, or the region is full.
 pub(crate) fn map_in_region(bytes: u64) -> Result<u64, Error> {
+    // The object first: a size the job cannot hold fails here and takes no addresses from the
+    // region (an absurd `stack_size` must not burn it).
+    let vmo = OwnedHandle::from_raw(sumi_sys::vmo_create(bytes)?.0);
     let reused = FREE.with(|free| {
         let i = free.iter().position(|&(size, _)| size == bytes)?;
         Some(free.swap_remove(i).1)
@@ -169,12 +174,8 @@ pub(crate) fn map_in_region(bytes: u64) -> Result<u64, Error> {
             })
             .map_err(|_| Error::NoMemory)?,
     };
-    let mapped = sumi_sys::vmo_create(bytes).and_then(|vmo| {
-        let vmo = OwnedHandle::from_raw(vmo.0);
-        // The mapping holds the object; the handle closes on return.
-        sumi_sys::vmo_map(vmo.sys(), at, MAP_WRITE)
-    });
-    match mapped {
+    // The mapping holds the object; the handle closes on return.
+    match sumi_sys::vmo_map(vmo.sys(), at, MAP_WRITE) {
         Ok(_) => Ok(at),
         Err(e) => {
             // Nothing is mapped there: the range is free for the next request of its size.

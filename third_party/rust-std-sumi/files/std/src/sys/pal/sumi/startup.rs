@@ -82,7 +82,10 @@ fn std_name(name: &[u8]) -> Option<(usize, bool)> {
 /// (`std::os::sumi::startup::take`). A name `std` keeps for itself (`fd:0`–`fd:2` in either
 /// form, `debug_log`, `job`) gives a duplicate with the same rights, so `std`'s own use goes
 /// on; `ns` gives a fresh connection to the root of the view (never the start-up one, whose
-/// opens `std` makes: ruling G13). Any other name is taken once: `None` after that.
+/// opens `std` makes: ruling G13). Any other name is taken once: `None` after that. `None` is
+/// also what a kept name gives when the duplicate or the fresh connection could not be made
+/// (out of memory, a full handle table): the program sees no handle, as for a name it was
+/// never given.
 pub fn take(name: &[u8]) -> Option<OwnedHandle> {
     if let Some((which, file)) = std_name(name) {
         let h = std_handle(which).filter(|_| which > STDERR || is_file(which) == file)?;

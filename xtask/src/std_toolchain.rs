@@ -105,7 +105,13 @@ pub fn ensure(root: &Path) -> Result<Toolchain, String> {
 
     let mut inputs = vec![overlay.clone()];
     inputs.extend(CRATES.iter().map(|c| root.join(c)));
-    let hash = tree_hash(&nightly, root, &inputs)?;
+    // The manifest the copy's crates workspace gets is made from the root manifest, which is no
+    // input directory, so it goes into the hash as text.
+    let manifest = crates_manifest(
+        &fs::read_to_string(root.join("Cargo.toml"))
+            .map_err(|e| format!("cannot read the root Cargo.toml: {e}"))?,
+    )?;
+    let hash = tree_hash(&nightly, &manifest, root, &inputs)?;
     let parent = root.join("target/sumi/toolchain");
     let name = format!("{nightly}-{hash:016x}");
     let copy = parent.join(&name);
@@ -137,11 +143,7 @@ pub fn ensure(root: &Path) -> Result<Toolchain, String> {
             .map_err(|e| format!("{}: {e}", to.display()))?;
         copy_tree(&root.join(c), &to)?;
     }
-    let manifest = crates_manifest(
-        &fs::read_to_string(root.join("Cargo.toml"))
-            .map_err(|e| format!("cannot read the root Cargo.toml: {e}"))?,
-    )?;
-    fs::write(crates.join("Cargo.toml"), manifest)
+    fs::write(crates.join("Cargo.toml"), &manifest)
         .map_err(|e| format!("{}: {e}", crates.display()))?;
 
     let library = copy.join(LIBRARY);
@@ -249,10 +251,15 @@ fn apply_patches(patches: &Path, library: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A 64-bit FNV-1a hash over `nightly` and every file under `inputs` (their paths relative to
-/// `root`, lengths and bytes, in path order), so any change to what the copy is made from
-/// names a new copy.
-fn tree_hash(nightly: &str, root: &Path, inputs: &[PathBuf]) -> Result<u64, String> {
+/// A 64-bit FNV-1a hash over `nightly`, the generated crates manifest `manifest` and every
+/// file under `inputs` (their paths relative to `root`, lengths and bytes, in path order), so
+/// any change to what the copy is made from names a new copy.
+fn tree_hash(
+    nightly: &str,
+    manifest: &str,
+    root: &Path,
+    inputs: &[PathBuf],
+) -> Result<u64, String> {
     let mut files = Vec::new();
     for input in inputs {
         let mut stack = vec![input.clone()];
@@ -270,6 +277,8 @@ fn tree_hash(nightly: &str, root: &Path, inputs: &[PathBuf]) -> Result<u64, Stri
     files.sort();
     let mut h = Fnv::new();
     h.write(nightly.as_bytes());
+    h.write(&[0]);
+    h.write(manifest.as_bytes());
     for path in files {
         let rel = path.strip_prefix(root).unwrap_or(&path);
         let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -396,14 +405,17 @@ mod tests {
         fs::create_dir_all(dir.join("a")).unwrap();
         fs::write(dir.join("a/f"), "one").unwrap();
         let inputs = [dir.join("a")];
-        let first = tree_hash("n", &dir, &inputs).unwrap();
-        assert_eq!(first, tree_hash("n", &dir, &inputs).unwrap());
-        assert_ne!(first, tree_hash("m", &dir, &inputs).unwrap());
+        let first = tree_hash("n", "m1", &dir, &inputs).unwrap();
+        assert_eq!(first, tree_hash("n", "m1", &dir, &inputs).unwrap());
+        assert_ne!(first, tree_hash("m", "m1", &dir, &inputs).unwrap());
+        // The generated crates manifest is an input too: an edition bump in the root
+        // manifest must not reuse a stale copy.
+        assert_ne!(first, tree_hash("n", "m2", &dir, &inputs).unwrap());
         fs::write(dir.join("a/f"), "two").unwrap();
-        let second = tree_hash("n", &dir, &inputs).unwrap();
+        let second = tree_hash("n", "m1", &dir, &inputs).unwrap();
         assert_ne!(first, second);
         fs::rename(dir.join("a/f"), dir.join("a/g")).unwrap();
-        assert_ne!(second, tree_hash("n", &dir, &inputs).unwrap());
+        assert_ne!(second, tree_hash("n", "m1", &dir, &inputs).unwrap());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

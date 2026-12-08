@@ -1,9 +1,10 @@
 //! Exercises the argument and rights checks of `spawn`, above all that a failed spawn leaves
 //! every listed handle with the caller (`spawn_moves_handles_atomically`). Its bootstrap
 //! passes `debug_log`, `job` and `elf` (a memory object holding a valid image). No spawn here
-//! succeeds; check 22 is a process name with a control or bidi character. Exits with 0 if
-//! every check held, otherwise with the number of the first that failed; logs `listed handles
-//! stayed` once the stale-handle case has passed.
+//! succeeds; check 22 is a process name with a control or bidi character. Every check has its
+//! own number (not in order: later checks took the numbers 23 to 28), so an exit code names
+//! one. Exits with 0 if every check held, otherwise with the number of the first that failed;
+//! logs `listed handles stayed` once the stale-handle case has passed.
 #![no_std]
 #![no_main]
 
@@ -142,12 +143,12 @@ fn main() -> i64 {
     args.startup = KERNEL_PTR as *const u8;
     args.startup_len = 16;
     check!(
-        12,
+        23,
         spawn_raw(&args as *const _ as u64) == Error::Fault as i64
     );
     args.startup_len = MSG_MAX_BYTES as u32 + 1;
     check!(
-        12,
+        24,
         spawn_raw(&args as *const _ as u64) == Error::Invalid as i64
     );
     args.nhandles = 1;
@@ -155,16 +156,16 @@ fn main() -> i64 {
     args.names_len = 2;
     args.startup_len = MSG_MAX_BYTES as u32 - 1;
     check!(
-        12,
+        25,
         spawn_raw(&args as *const _ as u64) == Error::Invalid as i64
     );
     args.startup_len = u32::MAX;
     check!(
-        12,
+        26,
         spawn_raw(&args as *const _ as u64) == Error::Invalid as i64
     );
     check!(13, spawn_raw(KERNEL_PTR) == Error::Fault as i64);
-    check!(13, spawn_raw(0) == Error::Fault as i64);
+    check!(27, spawn_raw(0) == Error::Fault as i64);
 
     // Spawning as another identity needs the identity authority (`authority_rules` and
     // `spawn_as` check its rights); this program has none, and 0 names no handle.
@@ -198,7 +199,7 @@ fn main() -> i64 {
         spawn(elf, elf, &[], &[], "x", None, &[]) == Err(Error::WrongType)
     );
     check!(
-        17,
+        28,
         spawn(job, log, &[], &[], "x", None, &[]) == Err(Error::WrongType)
     );
     check!(

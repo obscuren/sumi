@@ -15,7 +15,7 @@
 //! region.
 //!
 //! A program on `std` also has `std`'s own region for its threads' stacks and thread-local
-//! blocks, from `0x6800_0000_0000` up to `0x8000_0000_0000`: an ended thread's are unmapped
+//! blocks, from `0x6800_0000_0000` up to `0x7FFF_0000_0000` (below the main stack): an ended thread's are unmapped
 //! and their range mapped again for a later thread (ruling G11 as amended in plan 7b Task 5's
 //! fix round; `third_party/rust-std-sumi/SUMI.md`). Nothing here maps there.
 

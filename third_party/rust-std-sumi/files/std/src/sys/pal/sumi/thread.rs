@@ -175,8 +175,8 @@ extern "C" fn thread_start(arg: usize) -> ! {
 }
 
 pub fn available_parallelism() -> io::Result<NonZero<usize>> {
-    // The kernel does not say how many cores run user threads; `std` then uses one.
-    Err(io::Error::UNKNOWN_THREAD_COUNT)
+    // No system call reports how many cores run user threads: unsupported, as SUMI.md says.
+    crate::sys::pal::unsupported()
 }
 
 pub fn yield_now() {

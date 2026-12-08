@@ -11,9 +11,10 @@
 //!    either it is `Unsupported`.
 //! 3. **Its handles**, by name: `ns`, a **fresh** connection to the root of this process's view
 //!    (`Open("", 0)`, never a duplicate of its own: invariant P2), if this process has a
-//!    namespace and `CommandExt::handle` gave no `ns` of its own; `fd:0`–`fd:2` as each `Stdio` says (below); `ctl`, a new channel whose other
-//!    end the `Child` keeps (`std::os::sumi::process::ChildExt::ctl`, spec §12.4); and the
-//!    extra handles `CommandExt::handle` gave (they leave with the first spawn).
+//!    namespace and `CommandExt::handle` gave no `ns` of its own; `fd:0`–`fd:2` as each `Stdio`
+//!    says (below); `ctl`, a new channel whose other end the `Child` keeps
+//!    (`std::os::sumi::process::ChildExt::ctl`, spec §12.4); and the extra handles
+//!    `CommandExt::handle` gave (they leave with the first spawn).
 //! 4. **Its start-up message**: the arguments (the program as given first), the environment
 //!    (the command's changes over this process's), and the working directory (the command's,
 //!    resolved, else this process's).

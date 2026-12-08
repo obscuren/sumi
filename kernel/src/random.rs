@@ -175,7 +175,8 @@ fn seed_value() -> (u64, Source) {
 
 /// Seeds the generator (see the module docs) and logs where the seed came from: `seeded from
 /// RDSEED` or `seeded from RDRAND` (ok, the weakest source any of the four values came from),
-/// or a warning if neither instruction gave one. Call once, at boot, after `time::init` and
+/// or a warning if neither instruction gave one for at least one of the four values (which
+/// then came from the clock). Call once, at boot, after `time::init` and
 /// `klog::init`, before anything asks for random bytes.
 pub fn init() {
     let source = seed();
@@ -184,7 +185,7 @@ pub fn init() {
         Source::Rdseed => kok!(tag: "random", "seeded from RDSEED"),
         Source::Rdrand => kok!(tag: "random", "seeded from RDRAND"),
         Source::Clock => {
-            kwarn!(tag: "random", "no RDSEED or RDRAND; seeded from the clock only");
+            kwarn!(tag: "random", "RDSEED and RDRAND failed for a seed value: it came from the clock");
         }
     }
 }

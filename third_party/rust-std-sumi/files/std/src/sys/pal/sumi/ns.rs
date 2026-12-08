@@ -1,5 +1,6 @@
-//! `std`'s namespace and file protocol client (services spec §10.4–§10.5; consoles spec §11.4):
-//! what `std::fs`, `set_current_dir`, `std::process` and `std::os::sumi::ns` open paths with.
+//! `std`'s namespace and file protocol client (services spec §10.4–§10.5; consoles spec
+//! §11.4): what `std::fs`, `set_current_dir`, `std::process` and `std::os::sumi::ns` open paths
+//! with.
 //!
 //! - **Paths.** A program's path is resolved first ([`resolve`]): lexically against the working
 //!   directory with `sumi_proto::path::join_normalised`, so what goes on the wire is absolute

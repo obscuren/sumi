@@ -44,8 +44,7 @@ pub use call::call;
 use core::arch::naked_asm;
 
 #[cfg(not(feature = "std"))]
-use core::sync::atomic::AtomicBool;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
@@ -100,6 +99,11 @@ pub struct Bootstrap {
     heap: Vec<u8>,
 }
 
+/// The exit code of a process that could not hold its bootstrap message (the same as `std`
+/// programs', `EXIT_NO_MEMORY_AT_START` in `third_party/rust-std-sumi`).
+#[cfg(not(feature = "std"))]
+const EXIT_NO_MEMORY_AT_START: i64 = 102;
+
 /// Reads the bootstrap message the process was started with (the handles its spawner passed,
 /// with their names, then its start-up message) and closes the channel end that held it. Call
 /// it once, at the start: a later call finds nothing and returns an empty [`Bootstrap`].
@@ -107,8 +111,8 @@ pub struct Bootstrap {
 /// The bytes are read into an inline buffer of [`SPAWN_NAMES_MAX`] bytes first. A message
 /// with more (start-up bytes, up to 64 KiB in all) does not fit: `channel_read` is `Invalid`,
 /// gives the sizes and leaves the message queued, and it is read again into a buffer of its
-/// size on the heap, so no handle is lost. (Only if the heap has no room for it does the
-/// process start with nothing.)
+/// size on the heap, so no handle is lost. (If the heap has no room for it the process exits
+/// with [`EXIT_NO_MEMORY_AT_START`]: it never starts without its handles.)
 #[cfg(not(feature = "std"))]
 pub fn bootstrap() -> Bootstrap {
     let mut boot = Bootstrap {
@@ -126,6 +130,10 @@ pub fn bootstrap() -> Bootstrap {
             heap.resize(info.bytes as usize, 0);
             read = channel_read(BOOTSTRAP, &mut heap, &mut boot.handles, &mut info);
             boot.heap = heap;
+        } else {
+            // Starting with no handles is worse than not starting (whoever started this
+            // process sees the code); 102 is the code `std` programs give for the same failure.
+            exit(EXIT_NO_MEMORY_AT_START);
         }
     }
     if read.is_ok() {
@@ -283,14 +291,20 @@ static PANIC_LOG: AtomicU64 = AtomicU64::new(0);
 
 /// Where [`spawn_thread`] maps the next thread stack (each stack is followed by an unmapped
 /// guard page). Stacks are never reused.
+#[cfg(not(feature = "std"))]
 static NEXT_STACK: AtomicU64 = AtomicU64::new(THREAD_STACKS);
 /// The start of the region [`spawn_thread`] maps thread stacks in, far from where programs map
 /// their memory objects.
+#[cfg(not(feature = "std"))]
 const THREAD_STACKS: u64 = 0x6000_0000_0000;
 
 /// Starts a thread running `f(arg)` on a new stack of `stack_bytes` (rounded up to whole
 /// pages), made from a memory object mapped writable (it stays mapped, and charged, for the
 /// process's life). Returns a handle to the thread.
+///
+/// Not available under feature `std`: a thread made here has no thread-local block, so its
+/// first `println!` would fault. `std::thread` makes threads there.
+#[cfg(not(feature = "std"))]
 pub fn spawn_thread(
     stack_bytes: u64,
     f: extern "C" fn(usize) -> !,

@@ -29,6 +29,8 @@ pub mod tls;
 /// The exit code of a process whose `std` ran out of memory before `main`: its thread-local
 /// block, or the bootstrap message it was started with (which then cannot be read, so it has
 /// none of its handles, not even `debug_log`, to say so; whoever started it sees the code).
+/// Only those two allocations give this code: the ones after the read (the handle table, the
+/// arguments and environment) cannot fail, so a nearly full job aborts there with [`EXIT_ABORT`].
 pub const EXIT_NO_MEMORY_AT_START: i64 = 102;
 
 /// The exit code of a process whose write to its `fd:1` stream found the reader gone (plan 7b
@@ -67,4 +69,12 @@ pub unsafe fn cleanup() {}
 pub fn abort_internal() -> ! {
     crate::sys::stdio::flush_log_lines();
     sumi_sys::exit(EXIT_ABORT)
+}
+
+/// `std::process::exit`: ends the process with `code` after sending what stdout and stderr
+/// still hold for the log (`rt::cleanup` has moved the standard streams' buffers there; a
+/// last line with no newline would otherwise be lost).
+pub fn exit(code: i64) -> ! {
+    crate::sys::stdio::flush_log_lines();
+    sumi_sys::exit(code)
 }

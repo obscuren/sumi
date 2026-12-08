@@ -187,7 +187,7 @@ index 51f8f22..a79f7aa 100644
          target_os = "solid_asp3" => {
              rtabort!("exit({}) called", code)
          }
-+        target_os = "sumi" => sumi_sys::exit(i64::from(code)),
++        target_os = "sumi" => crate::sys::pal::exit(i64::from(code)),
          target_os = "teeos" => {
              let _ = code;
              rtabort!("TA should not call `exit`")

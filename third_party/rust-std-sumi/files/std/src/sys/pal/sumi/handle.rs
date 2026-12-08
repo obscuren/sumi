@@ -41,15 +41,23 @@ impl Drop for OwnedHandle {
 
 /// A new handle to the object of `h` with the rights `h` has (`h` needs `DUPLICATE`). The
 /// kernel does not say which rights a handle holds and a duplicate may only ask for a subset,
-/// so each right is tried alone first (one duplicate made and closed per right `h` holds).
+/// so each right is tried alone first (one duplicate made and closed per right `h` holds). Only
+/// `AccessDenied` counts as "not held"; any other error is returned.
 pub(crate) fn duplicate(h: Handle) -> Result<OwnedHandle, Error> {
     let mut held = 0;
     // One step per defined right (13).
     for bit in 0..rights::ALL.count_ones() {
         let right = 1u32 << bit;
-        if let Ok(probe) = sumi_sys::handle_duplicate(h, right) {
-            let _ = sumi_sys::handle_close(probe);
-            held |= right;
+        match sumi_sys::handle_duplicate(h, right) {
+            Ok(probe) => {
+                let _ = sumi_sys::handle_close(probe);
+                held |= right;
+            }
+            // The kernel refuses a right `h` does not hold with `AccessDenied`; any other
+            // error (`NoMemory`, `BadHandle`) says nothing about the rights, and a duplicate
+            // made without a right it should have fails far from here.
+            Err(Error::AccessDenied) => {}
+            Err(e) => return Err(e),
         }
     }
     sumi_sys::handle_duplicate(h, held).map(|d| OwnedHandle(d.0))
