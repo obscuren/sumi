@@ -463,6 +463,11 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "dispd",
         text: "keyboard open",
     },
+    // The consoles attach (plan 7c Task 5), and wait for a login service.
+    qemu::Step::Seen {
+        tag: "console1",
+        text: "attached 1",
+    },
     qemu::Step::Seen {
         tag: "devdemo",
         text: "blk0: 8192 sectors",
@@ -732,11 +737,16 @@ fn services_boot_check(place: &Place, image: &image::Image) -> Result<(), String
     )
 }
 
-/// The consoles boot's script (plan 7c Task 4): `dispd` claims the screen at 1920×1200 and
-/// opens the keyboard; the five test screens attach, and `screen3` finds that a screen
-/// connection cannot set a mark and that the marks connection is not in its view (invariant
-/// D8). Once console 2 is attached, Ctrl+Alt+F2 shows it, and the framebuffer then holds its
-/// buffer (ruling H6).
+/// The consoles boot's script (plan 7c Tasks 4 and 5): `dispd` claims the screen at 1920×1200
+/// and opens the keyboard; the five consoles attach, `markcheck` finds that a screen connection
+/// cannot set a mark and that the marks connection is not in its view, and `termtest` marks
+/// console 2's screen with the ticket console 2 handed over, and not with a wrong one
+/// (invariant D8). Once console 2 is attached, Ctrl+Alt+F2 shows it, and the framebuffer then
+/// holds its buffer (ruling H6).
+/// On console 2 `rawcrash` is in front in raw mode: Ctrl+C reaches it as a byte, not as an
+/// event (D9), it crashes, and console 2 restores the terminal (D10). Then `termtest`'s own
+/// job reads the line typed (cooked mode), and Ctrl+C is an event on the session. Switching to
+/// console 1 and back shows each console's buffer.
 /// Ctrl+Alt+F11 (`test_crash_key`) makes `dispd` fault with its framebuffer mapping live
 /// (ruling H7): the kernel takes the screen back, `init` restarts `dispd`, which claims the
 /// screen again, and console 1, attached again, is shown (spec §21; invariant B12).
@@ -763,28 +773,88 @@ const CONSOLES_BOOT: &[qemu::Step] = &[
     // too, and would hide a switch that does not work. Its line always follows `keyboard open`
     // (`dispd` answers attaches only after opening the devices).
     qemu::Step::Expect {
-        tag: "screen2",
+        tag: "console2",
         text: "attached 2",
     },
     qemu::Step::Seen {
-        tag: "screen1",
+        tag: "console1",
         text: "attached 1",
     },
     qemu::Step::Seen {
-        tag: "screen3",
+        tag: "console3",
         text: "attached 3",
     },
     qemu::Step::Seen {
-        tag: "screen4",
+        tag: "console4",
         text: "attached 4",
     },
     qemu::Step::Seen {
-        tag: "screen5",
+        tag: "console5",
         text: "attached 5",
     },
     qemu::Step::Seen {
-        tag: "screen3",
+        tag: "markcheck",
         text: "mark refused",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "marked screen 2",
+    },
+    qemu::Step::Seen {
+        tag: "dispd",
+        text: "screen 2 mark login",
+    },
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "wrong ticket refused",
+    },
+    // `rawcrash` runs only once console 2 has handed over its session, after it attached.
+    qemu::Step::Expect {
+        tag: "rawcrash",
+        text: "ready",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    // Raw mode: Ctrl+C is a byte for `rawcrash` (an event now fails `termtest`).
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "rawcrash",
+        text: "read 0x03",
+    },
+    qemu::Step::Expect {
+        tag: "termtest",
+        text: "job 1 ended",
+    },
+    qemu::Step::Seen {
+        tag: "console2",
+        text: "terminal restored (job 1 ended)",
+    },
+    // The cooked job is in front before the keys: a line begun with no job in front would be
+    // dropped when one comes (spec §12.5).
+    qemu::Step::Expect {
+        tag: "termtest",
+        text: "job 2 reads a line",
+    },
+    qemu::Step::Monitor("sendkey h"),
+    qemu::Step::Monitor("sendkey i"),
+    qemu::Step::Monitor("sendkey ret"),
+    qemu::Step::Expect {
+        tag: "termtest",
+        text: "line \"hi\"",
+    },
+    // Cooked mode with keys as events: Ctrl+C is an event on the session.
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "termtest",
+        text: "event interrupt on 2",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f1"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 1 matches its buffer",
     },
     qemu::Step::Monitor("sendkey ctrl-alt-f2"),
     qemu::Step::Expect {
@@ -811,15 +881,20 @@ const CONSOLES_BOOT: &[qemu::Step] = &[
 ];
 
 /// Lines that fail the consoles boot at once (besides [`SERVICES_FAIL_ON`]): a copy that does
-/// not show its screen, a check `screen3` failed, `dispd` ending other than by the crash key
-/// (a panic, or an exit), and anything not started, given up on or crashed below `consoles`.
+/// not show its screen, a check `markcheck`, `termtest` or `rawcrash` failed (an event while
+/// raw mode is in force among them), `dispd` ending other than by the crash key (a panic, or an
+/// exit), `termtest` crashing, and anything not started, given up on or crashed below
+/// `consoles`.
 const CONSOLES_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("dispd", "does not match"),
     ("dispd", "panicked"),
     ("init", "dispd crashed (exited"),
     ("init", "devd crashed"),
     ("init", "consoles crashed"),
-    ("screen3", "FAILED"),
+    ("init", "termtest crashed"),
+    ("markcheck", "FAILED"),
+    ("termtest", "FAILED"),
+    ("rawcrash", "FAILED"),
     ("consoles", " crashed ("),
     ("", "cannot start "),
     ("", "gave up on "),
@@ -836,7 +911,7 @@ fn services_resolution(ramdisk: image::Ramdisk) -> Option<image::Resolution> {
 }
 
 /// Boots the normal kernel with the consoles ramdisk (`image`: `user/testconf/consoles.conf`,
-/// `user/testconf/console.conf` and the test screens) at 1920×1200 in `place`, with a QEMU
+/// `user/testconf/console.conf` and the test programs) at 1920×1200 in `place`, with a QEMU
 /// monitor, and checks [`CONSOLES_BOOT`].
 fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
     let resolution = services_resolution(image::Ramdisk::Consoles);

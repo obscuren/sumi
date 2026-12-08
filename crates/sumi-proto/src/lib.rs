@@ -39,6 +39,7 @@ pub mod path;
 pub mod rtc;
 pub mod screen;
 pub mod startup;
+pub mod term;
 
 #[cfg(test)]
 mod tests;

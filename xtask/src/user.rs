@@ -15,7 +15,7 @@ enum In {
     All,
     /// Only the services boot's (its test services).
     Services,
-    /// Only the consoles boot's (its test screens).
+    /// Only the consoles boot's (its test programs).
     Consoles,
 }
 
@@ -143,6 +143,14 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         initrd: Some(("bin/dispd", In::All)),
+    },
+    // The terminal, one per console (plan 7c Task 5).
+    Program {
+        package: "consoled",
+        bin: "consoled",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/consoled", In::All)),
     },
     Program {
         package: "testprogs",
@@ -538,13 +546,28 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/std-child", In::Services)),
     },
-    // The consoles boot's test screens (`user/testconf/consoles.conf`; plan 7c Task 4).
+    // The consoles boot's mark check, `markcheck` (`user/testconf/consoles.conf`).
     Program {
         package: "screentest",
         bin: "screentest",
         toolchain: Toolchain::Std,
         embed: None,
         initrd: Some(("bin/screentest", In::Consoles)),
+    },
+    // The consoles boot's login stand-in and its raw-mode program (plan 7c Task 5).
+    Program {
+        package: "termtest",
+        bin: "termtest",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/termtest", In::Consoles)),
+    },
+    Program {
+        package: "rawcrash",
+        bin: "rawcrash",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/rawcrash", In::Consoles)),
     },
 ];
 

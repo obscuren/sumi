@@ -2037,3 +2037,168 @@ fn screen_refuses_what_it_must() {
         .unwrap();
     assert_eq!(Attached::decode(&b), Err(BAD_MESSAGE));
 }
+
+/// The terminal protocol (plan 7c Task 5, consoles spec §12.2): every message round-trips and
+/// gets [`check`]'s truncations and 10 000 seeded inputs; the ordinals are the plan's;
+/// requests and events go out with `txid` 0.
+#[test]
+fn term_round_trips() {
+    use crate::term::{
+        self, AttachConsole, CurrentModes, Event, GetModes, GetSize, JobOpened, Modes, OpenInput,
+        OpenJob, Resized, SetForeground, SetModes, Size,
+    };
+    assert_eq!(
+        [
+            term::OPEN_JOB,
+            term::SET_FOREGROUND,
+            term::GET_SIZE,
+            term::RESIZED,
+            term::EVENT,
+            term::SET_MODES,
+            term::GET_MODES,
+            term::OPEN_INPUT,
+            term::BORROW,
+            term::ATTACH_CONSOLE
+        ],
+        [
+            0x900, 0x901, 0x902, 0x903, 0x904, 0x910, 0x911, 0x912, 0x913, 0x920
+        ]
+    );
+    assert_eq!(
+        [term::EVENT_INTERRUPT, term::EVENT_SUSPEND, term::EVENT_QUIT],
+        [1, 2, 3]
+    );
+    for (seed, console) in [(110, 1), (111, 5)] {
+        check_message!(
+            seed,
+            AttachConsole,
+            AttachConsole {
+                console,
+                ticket: ticket()
+            }
+        );
+    }
+    check_message!(112, OpenJob, OpenJob);
+    check_message!(113, JobOpened, JobOpened { job: 1 });
+    check_message!(114, JobOpened, JobOpened { job: u32::MAX });
+    check_message!(115, SetForeground, SetForeground { job: 0 });
+    check_message!(116, SetForeground, SetForeground { job: 7 });
+    check_message!(117, GetSize, GetSize);
+    let size = Size {
+        cols: 211,
+        rows: 66,
+        width: 1899,
+        height: 1122,
+    };
+    check_message!(118, Size, size);
+    check_message!(119, Resized, Resized(size));
+    for (seed, kind) in [(120, 1), (121, 2), (122, 3)] {
+        check_message!(seed, Event, Event { kind });
+    }
+    for (seed, modes) in [
+        (123, Modes::COOKED),
+        (124, Modes::RAW),
+        (
+            125,
+            Modes {
+                canonical: true,
+                echo: false,
+                keys_as_events: false,
+                map_newline: true,
+            },
+        ),
+    ] {
+        check_message!(seed, SetModes, SetModes { modes });
+        check_message!(seed + 10, CurrentModes, CurrentModes { modes });
+    }
+    check_message!(140, GetModes, GetModes);
+    check_message!(141, OpenInput, OpenInput);
+    assert_eq!(AttachConsole::HANDLES, 1);
+    assert_eq!(JobOpened::HANDLES, 4);
+    assert_eq!(OpenInput::REPLY_HANDLES, 1);
+
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    type Encoder<'a> = &'a dyn Fn(&mut [u8]) -> Result<usize, Status>;
+    let encoders: [(Encoder<'_>, u32); 7] = [
+        (&|b| OpenJob.encode(b), term::OPEN_JOB),
+        (
+            &|b| SetForeground { job: 2 }.encode(b),
+            term::SET_FOREGROUND,
+        ),
+        (&|b| GetSize.encode(b), term::GET_SIZE),
+        (&|b| Resized(size).encode(b), term::RESIZED),
+        (&|b| Event { kind: 1 }.encode(b), term::EVENT),
+        (
+            &|b| SetModes { modes: Modes::RAW }.encode(b),
+            term::SET_MODES,
+        ),
+        (
+            &|b| {
+                AttachConsole {
+                    console: 2,
+                    ticket: ticket(),
+                }
+                .encode(b)
+            },
+            term::ATTACH_CONSOLE,
+        ),
+    ];
+    for (encode, ordinal) in encoders {
+        let n = encode(&mut buf).unwrap();
+        assert_eq!(Header::decode(&buf[..n]), Ok(Header::new(ordinal)));
+    }
+    // Sizes: the modes are four bytes, the size twelve.
+    assert_eq!(
+        SetModes { modes: Modes::RAW }.encode(&mut buf),
+        Ok(HEADER_LEN + 4)
+    );
+    assert_eq!(size.encode(&mut buf), Ok(HEADER_LEN + 12));
+}
+
+/// What the terminal protocol refuses, both ways: consoles other than 1–5 (the log screen
+/// hands no session over), job 0 in `JobOpened`, event kinds other than 1–3, and booleans
+/// other than 0 and 1.
+#[test]
+fn term_refuses_what_it_must() {
+    use crate::term::{AttachConsole, Event, JobOpened, Modes, SetModes};
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    for console in [0u8, 6, 12, 255] {
+        let bad = AttachConsole {
+            console,
+            ticket: ticket(),
+        };
+        assert_eq!(bad.encode(&mut buf), Err(BAD_MESSAGE), "console {console}");
+        let n = AttachConsole {
+            console: 1,
+            ticket: ticket(),
+        }
+        .encode(&mut buf)
+        .unwrap();
+        buf[HEADER_LEN] = console;
+        assert_eq!(
+            AttachConsole::decode(&buf[..n]),
+            Err(BAD_MESSAGE),
+            "console {console}"
+        );
+    }
+    assert_eq!(JobOpened { job: 0 }.encode(&mut buf), Err(BAD_MESSAGE));
+    let n = JobOpened { job: 1 }.encode(&mut buf).unwrap();
+    buf[HEADER_LEN] = 0;
+    assert_eq!(JobOpened::decode(&buf[..n]), Err(BAD_MESSAGE), "job 0");
+    for kind in [0u8, 4, 255] {
+        assert_eq!(Event { kind }.encode(&mut buf), Err(BAD_MESSAGE));
+        let n = Event { kind: 1 }.encode(&mut buf).unwrap();
+        buf[n - 1] = kind;
+        assert_eq!(Event::decode(&buf[..n]), Err(BAD_MESSAGE), "kind {kind}");
+    }
+    let n = SetModes {
+        modes: Modes::COOKED,
+    }
+    .encode(&mut buf)
+    .unwrap();
+    for at in HEADER_LEN..n {
+        let mut bad = buf[..n].to_vec();
+        bad[at] = 2;
+        assert_eq!(SetModes::decode(&bad), Err(BAD_MESSAGE), "byte {at}");
+    }
+}

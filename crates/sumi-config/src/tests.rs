@@ -892,7 +892,13 @@ fn errors_far_down_name_their_line() {
 fn shipped_configs_load() {
     let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
     let names: Vec<&str> = normal.nodes.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["devd", "dispd", "apps", "echo", "devdemo", "cores"]);
+    assert_eq!(
+        names,
+        [
+            "devd", "dispd", "consoles", "console1", "console2", "console3", "console4",
+            "console5", "apps", "echo", "devdemo", "cores"
+        ]
+    );
     // The device manager as spec §12.3 gives it, in both configurations.
     let test = load(include_str!("../../../user/testconf/services.conf")).unwrap();
     for config in [&normal, &test] {
@@ -952,26 +958,67 @@ fn shipped_configs_load() {
         .children_of(ROOT)
         .map(|n| n.name.as_str())
         .collect();
-    assert_eq!(top, ["devd", "dispd", "consoles"]);
+    // The login service's stand-in before the consoles, whose view keeps what it publishes
+    // (ruling H2); it keeps the marks connection, as `logind` will (plan 7c Task 5).
+    assert_eq!(top, ["devd", "dispd", "termtest", "consoles"]);
+    let termtest = consoles
+        .nodes
+        .iter()
+        .find(|n| n.name == "termtest")
+        .unwrap();
+    assert_eq!(termtest.program.as_deref(), Some("/boot/bin/termtest"));
+    assert_eq!(termtest.grants, [Grant::Job]);
+    assert_eq!(termtest.ns, ["/boot", "/admin/display/marks"]);
+    assert_eq!(
+        termtest.publish,
+        [(String::new(), "/admin/login".to_string())]
+    );
+    // The consoles (plan 7c Task 5), in both boots: `consoled` 1–5; only the consoles boot's
+    // view has a login service to keep (ruling H2).
+    for (config, view) in [
+        (&normal, &["/boot", "/svc/display"][..]),
+        (&consoles, &["/boot", "/svc/display", "/admin/login"][..]),
+    ] {
+        let supervisor = config.nodes.iter().find(|n| n.name == "consoles").unwrap();
+        assert_eq!(supervisor.kind, Kind::Supervisor);
+        assert_eq!(supervisor.parent.as_deref(), Some(ROOT));
+        assert_eq!(supervisor.restart, Restart::Always);
+        assert_eq!(supervisor.ns, view);
+        assert_eq!(supervisor.limits.max_priority, Some(16));
+        let children: Vec<&str> = config
+            .children_of("consoles")
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(
+            children[..5],
+            ["console1", "console2", "console3", "console4", "console5"]
+        );
+        for (i, name) in children[..5].iter().enumerate() {
+            let node = config.nodes.iter().find(|n| n.name == *name).unwrap();
+            assert_eq!(node.program.as_deref(), Some("/boot/bin/consoled"));
+            assert_eq!(node.args, [(i + 1).to_string()]);
+            assert_eq!(node.ns, view);
+            assert_eq!(node.restart, Restart::Always);
+        }
+    }
+    // The consoles boot's mark check (invariant D8), in the consoles' supervisor.
     let screens: Vec<&str> = consoles
         .children_of("consoles")
         .map(|n| n.name.as_str())
         .collect();
-    assert_eq!(
-        screens,
-        ["screen1", "screen2", "screen3", "screen4", "screen5"]
-    );
-    for (i, name) in screens.iter().enumerate() {
-        let node = consoles.nodes.iter().find(|n| n.name == *name).unwrap();
-        assert_eq!(node.program.as_deref(), Some("/boot/bin/screentest"));
-        assert_eq!(node.args, [(i + 1).to_string()]);
-        assert_eq!(node.ns, ["/svc/display"]);
-        assert_eq!(node.restart, Restart::Always);
-    }
-    let apps = &normal.nodes[2];
+    assert_eq!(screens[5..], ["markcheck"]);
+    let markcheck = consoles
+        .nodes
+        .iter()
+        .find(|n| n.name == "markcheck")
+        .unwrap();
+    assert_eq!(markcheck.program.as_deref(), Some("/boot/bin/screentest"));
+    assert_eq!(markcheck.ns, ["/svc/display"]);
+    assert_eq!(markcheck.restart, Restart::Never);
+    let apps = normal.nodes.iter().find(|n| n.name == "apps").unwrap();
     assert_eq!(apps.limits.max_priority, Some(16), "ruling F42");
     // The demo as spec §12.3 gives it: it sees the devices and echo, nothing else.
-    let devdemo = &normal.nodes[4];
+    let devdemo = normal.nodes.iter().find(|n| n.name == "devdemo").unwrap();
     assert_eq!(devdemo.parent.as_deref(), Some("apps"));
     assert_eq!(devdemo.program.as_deref(), Some("/boot/bin/devdemo"));
     assert_eq!(devdemo.restart, Restart::Never);
@@ -1318,9 +1365,9 @@ fn admin_devices_is_in_no_shipped_view() {
     assert_eq!(holders, ["tests", "selftest"]);
 }
 
-/// D8: the marks connection is in no view of the shipped or test configurations (only
-/// `logind`'s and `privd`'s will keep it, plan 7d): no console, no screen program, no
-/// supervisor can set a screen's mark.
+/// D8: the marks connection is in no view of the shipped or test configurations but the
+/// consoles boot's `termtest`, the login service's stand-in (only `logind`'s and `privd`'s will
+/// keep it, plan 7d): no console, no screen program, no supervisor can set a screen's mark.
 #[test]
 fn display_marks_is_in_no_view() {
     const MARKS: &str = "/admin/display/marks";
@@ -1340,6 +1387,11 @@ fn display_marks_is_in_no_view() {
     ] {
         let config = load(text).unwrap();
         for node in &config.nodes {
+            // The consoles boot's stand-in for `logind` (plan 7c Task 5), a service of its own
+            // under `init`, keeps it as `logind` will.
+            if name == "consoles.conf" && node.name == "termtest" {
+                continue;
+            }
             if let Some(k) = node.view_keeps().into_iter().find(|k| inside(MARKS, k)) {
                 panic!(
                     "{name}: {}'s view keeps {k}, which holds {MARKS}",
@@ -1730,4 +1782,40 @@ fn shipped_console_conf_loads() {
     assert_eq!(errors, vec![]);
     assert!(test.test_log_frames);
     assert_eq!(test.test_crash_key, Some(CrashKey::F11));
+}
+
+/// The file's bytes, or why they could not be read, give the settings and the lines to log:
+/// one per problem, or one for a file that is missing, too long or not UTF-8 (ruling H22:
+/// `dispd` and `consoled` read the file the same way).
+#[test]
+fn console_load_reports_each_problem_once() {
+    use crate::console::{CrashKey, FILE_MAX, PATH, Settings, load};
+    let (s, lines) = load(Ok(b"hostname = nostromo\ntest_log_frames = yes\n".to_vec()));
+    assert_eq!(s.hostname, "nostromo");
+    assert!(s.test_log_frames);
+    assert!(lines.is_empty());
+    let (s, lines) = load(Ok(
+        b"hostname = a b\nbogus = 1\ntest_crash_key = f11\n".to_vec()
+    ));
+    assert_eq!(s.hostname, "sumi");
+    assert_eq!(s.test_crash_key, Some(CrashKey::F11));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("console.conf:1: "), "{lines:?}");
+    assert!(
+        lines[1].starts_with("console.conf:2: unknown key"),
+        "{lines:?}"
+    );
+    for (read, why) in [
+        (Err("not found".to_string()), "not found"),
+        (Ok(vec![b'#'; FILE_MAX + 1]), "longer than 4096 bytes"),
+        (Ok(vec![0xFF, b'\n']), "not UTF-8"),
+    ] {
+        let (s, lines) = load(read);
+        assert_eq!(s, Settings::default());
+        assert_eq!(
+            lines,
+            [format!("{PATH}: {why}; the defaults stand")],
+            "{why}"
+        );
+    }
 }

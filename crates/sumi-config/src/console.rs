@@ -99,6 +99,30 @@ const KEYS: [&str; 5] = [
     "test_crash_key",
 ];
 
+/// The settings in the file's bytes (or why it could not be read), and the lines to log: one
+/// per line that could not be used (`console.conf:<line>: <reason>`), or one saying the
+/// defaults stand when the file is missing, longer than [`FILE_MAX`] or not UTF-8. `dispd` and
+/// `consoled` both read the file this way (ruling H22).
+pub fn load(read: Result<Vec<u8>, String>) -> (Settings, Vec<String>) {
+    let text = read.and_then(|bytes| {
+        if bytes.len() > FILE_MAX {
+            return Err(format!("longer than {FILE_MAX} bytes"));
+        }
+        String::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())
+    });
+    match text {
+        Ok(text) => {
+            let (settings, errors) = parse(&text);
+            let lines = errors.iter().map(|e| format!("console.conf:{e}")).collect();
+            (settings, lines)
+        }
+        Err(why) => (
+            Settings::default(),
+            alloc::vec![format!("{PATH}: {why}; the defaults stand")],
+        ),
+    }
+}
+
 /// The settings in `text`, and an error for each line that could not be used (see the module
 /// docs).
 pub fn parse(text: &str) -> (Settings, Vec<ConfigError>) {

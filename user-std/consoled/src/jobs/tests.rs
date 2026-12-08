@@ -1,0 +1,294 @@
+//! Host tests of the jobs and their input (invariants D9, D10).
+
+use sumi_term::discipline::SessionEvent;
+use sumi_term::modes::Modes;
+use sumi_term::screen::Terminal;
+
+use super::*;
+
+/// The bytes `job` got through `target`, in `outs`.
+fn got(outs: &[Out], job: u32, target: Target) -> Vec<u8> {
+    outs.iter()
+        .filter_map(|o| match o {
+            Out::Input {
+                job: j,
+                target: t,
+                bytes,
+            } if *j == job && *t == target => Some(bytes.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// Every input in `outs`, to anyone.
+fn inputs(outs: &[Out]) -> usize {
+    outs.iter()
+        .filter(|o| matches!(o, Out::Input { .. }))
+        .count()
+}
+
+/// Types `text` (one key per character) and returns everything that came out.
+fn type_text(jobs: &mut Jobs, text: &str) -> Vec<Out> {
+    let mut outs = Vec::new();
+    for c in text.chars() {
+        let mut b = [0u8; 4];
+        outs.extend(jobs.key(c.encode_utf8(&mut b).as_bytes()));
+    }
+    outs
+}
+
+#[test]
+fn jobs_are_numbered_from_one_and_capped() {
+    let mut jobs = Jobs::new();
+    let ids: Vec<u32> = (0..MAX_JOBS).map(|_| jobs.open().unwrap()).collect();
+    assert_eq!(ids[0], 1);
+    assert!(!ids.contains(&0));
+    assert_eq!(jobs.open(), Err(Refused::Full));
+    // A job that ended makes room; numbers are not reused at once.
+    assert!(jobs.ended(3).is_empty());
+    let next = jobs.open().unwrap();
+    assert!(!ids.contains(&next) && next != 0, "{next}");
+    assert_eq!(jobs.ids().len(), MAX_JOBS);
+    assert_eq!(jobs.set_front(999), Err(Refused::NoSuchJob));
+    assert_eq!(jobs.job_modes(1), Some(Modes::COOKED));
+}
+
+/// Invariant D9: keys reach only the job in front; with an `OpenInput` stream open, there and
+/// not its stdin.
+#[test]
+fn input_goes_only_to_the_foreground() {
+    let mut jobs = Jobs::new();
+    let (a, b) = (jobs.open().unwrap(), jobs.open().unwrap());
+    jobs.set_front(a).unwrap();
+    let outs = type_text(&mut jobs, "ls\r");
+    assert_eq!(got(&outs, a, Target::Stdin), b"ls\n");
+    assert_eq!(got(&outs, b, Target::Stdin), b"");
+    assert_eq!(got(&outs, b, Target::OpenInput), b"");
+    // Echoed: the typed text and the line's end.
+    let echo: Vec<u8> = outs
+        .iter()
+        .filter_map(|o| match o {
+            Out::Echo(e) => Some(e.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(echo, b"ls\r\n");
+
+    // B in front, raw, with an `OpenInput` stream: keys go there, not to its stdin, and never
+    // to A.
+    jobs.set_front(b).unwrap();
+    jobs.set_modes(b, Modes::RAW).unwrap();
+    jobs.open_input(b).unwrap();
+    let outs = type_text(&mut jobs, "q");
+    assert_eq!(got(&outs, b, Target::OpenInput), b"q");
+    assert_eq!(got(&outs, b, Target::Stdin), b"");
+    assert_eq!(got(&outs, a, Target::Stdin), b"");
+    // The stream closed: its stdin again.
+    jobs.input_closed(b);
+    let outs = type_text(&mut jobs, "r");
+    assert_eq!(got(&outs, b, Target::Stdin), b"r");
+    // The terminal's replies go the same way, past the discipline.
+    let outs = jobs.replies(b"\x1b[3;5R");
+    assert_eq!(got(&outs, b, Target::Stdin), b"\x1b[3;5R");
+    assert_eq!(inputs(&outs), 1);
+}
+
+/// A background job that reads just waits: nothing is written to it, and its own input waits
+/// until it is in front (D9).
+#[test]
+fn background_reader_waits() {
+    let mut jobs = Jobs::new();
+    let (a, b) = (jobs.open().unwrap(), jobs.open().unwrap());
+    jobs.set_front(a).unwrap();
+    for c in ["x", "\r", "\x03", "\x04"] {
+        let outs = jobs.key(c.as_bytes());
+        assert!(
+            got(&outs, b, Target::Stdin).is_empty(),
+            "{c:?} reached the background job"
+        );
+        assert!(
+            !outs.contains(&Out::CloseStdin { job: b }),
+            "{c:?} closed the background job's stdin"
+        );
+    }
+    // A background job's replies are dropped too (they go to the front job only).
+    jobs.set_front(0).unwrap();
+    assert!(jobs.replies(b"\x1b[?6c").is_empty());
+    // Once in front it reads what is typed from then on.
+    jobs.set_front(b).unwrap();
+    let outs = type_text(&mut jobs, "y\r");
+    assert_eq!(got(&outs, b, Target::Stdin), b"y\n");
+    assert!(got(&outs, a, Target::Stdin).is_empty());
+}
+
+/// Mode changes and `OpenInput` from a job not in front are refused (spec §12.2); reading
+/// the modes is not.
+#[test]
+fn mode_change_refused_from_background() {
+    let mut jobs = Jobs::new();
+    let (a, b) = (jobs.open().unwrap(), jobs.open().unwrap());
+    assert_eq!(jobs.set_modes(a, Modes::RAW), Err(Refused::NotInFront));
+    jobs.set_front(a).unwrap();
+    assert_eq!(jobs.set_modes(b, Modes::RAW), Err(Refused::NotInFront));
+    assert_eq!(jobs.open_input(b), Err(Refused::NotInFront));
+    assert_eq!(jobs.job_modes(b), Some(Modes::COOKED));
+    assert_eq!(jobs.set_modes(a, Modes::RAW), Ok(()));
+    assert_eq!(jobs.modes(), Modes::RAW);
+    assert_eq!(jobs.set_modes(99, Modes::RAW), Err(Refused::NoSuchJob));
+    // A job's modes stay its own when another is put in front.
+    jobs.set_front(b).unwrap();
+    assert_eq!(jobs.modes(), Modes::COOKED);
+    assert_eq!(jobs.job_modes(a), Some(Modes::RAW));
+}
+
+/// Review Focus 3 and invariant D10: a raw-mode program on the alternate screen with the
+/// cursor hidden ends (a crash): the terminal is restored, cooked, on the main screen, with the
+/// cursor shown, and nothing is in front.
+#[test]
+fn restore_on_foreground_end() {
+    let mut term = Terminal::new(40, 10, 100);
+    let mut jobs = Jobs::new();
+    let job = jobs.open().unwrap();
+    jobs.set_front(job).unwrap();
+    jobs.set_modes(job, Modes::RAW).unwrap();
+    term.feed(b"\x1b[?1049h\x1b[?25lrawcrash  ready");
+    assert!(term.modes().alt_screen);
+    assert!(term.cursor().is_none());
+    // Raw: Ctrl+C is a byte for the program, not an event.
+    let outs = jobs.key(b"\x03");
+    assert_eq!(got(&outs, job, Target::Stdin), b"\x03");
+    assert!(!outs.iter().any(|o| matches!(o, Out::Event(_))));
+
+    let outs = jobs.ended(job);
+    assert_eq!(outs, vec![Out::Restore { job }]);
+    for o in &outs {
+        if let Out::Restore { .. } = o {
+            term.reset();
+        }
+    }
+    assert!(!term.modes().alt_screen, "back on the main screen");
+    assert!(term.cursor().is_some(), "the cursor is shown");
+    assert_eq!(jobs.modes(), Modes::COOKED);
+    assert_eq!(jobs.front(), None);
+    // Cooked again: Ctrl+C is an event for the shell.
+    let outs = jobs.key(b"\x03");
+    assert_eq!(outs, vec![Out::Event(SessionEvent::Interrupt)]);
+
+    // A job that ends in the background restores nothing.
+    let (a, b) = (jobs.open().unwrap(), jobs.open().unwrap());
+    jobs.set_front(a).unwrap();
+    assert!(jobs.ended(b).is_empty());
+    assert_eq!(jobs.front(), Some(a));
+}
+
+/// With no job in front, at most [`TYPEAHEAD_MAX`] bytes wait (a whole line at the
+/// discipline's cap with its newline: 4096 + 1), the rest are dropped, and the next job put
+/// in front gets them first.
+#[test]
+fn typeahead_kept_for_next_job() {
+    let mut jobs = Jobs::new();
+    // A line at the cap, then more lines that do not fit.
+    let long = "a".repeat(LINE_MAX + 100);
+    let mut outs = type_text(&mut jobs, &long);
+    outs.extend(type_text(&mut jobs, "\rsecond\r"));
+    assert_eq!(inputs(&outs), 0, "nothing is in front");
+    assert_eq!(jobs.typeahead().len(), TYPEAHEAD_MAX);
+    assert_eq!(jobs.typeahead().len(), 4097);
+    assert_eq!(jobs.typeahead().last(), Some(&b'\n'));
+    let job = jobs.open().unwrap();
+    let outs = jobs.set_front(job).unwrap();
+    let mut want = "a".repeat(LINE_MAX).into_bytes();
+    want.push(b'\n');
+    assert_eq!(got(&outs, job, Target::Stdin), want);
+    assert!(jobs.typeahead().is_empty());
+    // Short lines are kept byte for byte, up to the cap.
+    jobs.set_front(0).unwrap();
+    for _ in 0..3000 {
+        type_text(&mut jobs, "ab\r");
+    }
+    assert_eq!(jobs.typeahead().len(), TYPEAHEAD_MAX);
+    assert!(jobs.typeahead().starts_with(b"ab\nab\n"));
+    // A hang-up drops it.
+    assert_eq!(jobs.hang_up(), vec![job]);
+    assert!(jobs.typeahead().is_empty());
+    assert!(jobs.ids().is_empty());
+}
+
+/// Ctrl+D on an empty line closes the front job's stdin; after that its input is dropped
+/// (nobody reads it), and Ctrl+D with nothing in front does nothing.
+#[test]
+fn end_of_input_closes_only_the_front_stdin() {
+    let mut jobs = Jobs::new();
+    let (a, b) = (jobs.open().unwrap(), jobs.open().unwrap());
+    assert!(jobs.key(b"\x04").is_empty());
+    jobs.set_front(a).unwrap();
+    assert_eq!(jobs.key(b"\x04"), vec![Out::CloseStdin { job: a }]);
+    jobs.stdin_closed(a);
+    assert_eq!(inputs(&type_text(&mut jobs, "z\r")), 0);
+    jobs.set_front(b).unwrap();
+    assert_eq!(got(&type_text(&mut jobs, "w\r"), b, Target::Stdin), b"w\n");
+}
+
+#[test]
+fn newlines_mapped() {
+    assert_eq!(map_newlines(b"a\nb\n"), b"a\r\nb\r\n");
+    assert_eq!(map_newlines(b""), b"");
+    assert_eq!(map_newlines(b"\r\n"), b"\r\r\n");
+}
+
+/// Arbitrary key bytes and requests in any order never panic, and keep the invariants: input
+/// only to the front job, the type-ahead bounded.
+#[test]
+fn random_sequences_hold_the_rules() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    let mut jobs = Jobs::new();
+    for _ in 0..10_000 {
+        let job = (next() % 6) as u32;
+        let outs = match next() % 9 {
+            0 => jobs.open().map(|_| Vec::new()).unwrap_or_default(),
+            1 => jobs.set_front(job).unwrap_or_default(),
+            2 => {
+                let m = next();
+                let modes = Modes {
+                    canonical: m & 1 != 0,
+                    echo: m & 2 != 0,
+                    keys_as_events: m & 4 != 0,
+                    map_newline: m & 8 != 0,
+                };
+                let _ = jobs.set_modes(job, modes);
+                Vec::new()
+            }
+            3 => {
+                let _ = jobs.open_input(job);
+                Vec::new()
+            }
+            4 => jobs.ended(job),
+            5 => {
+                jobs.input_closed(job);
+                jobs.stdin_closed(job);
+                Vec::new()
+            }
+            6 => jobs.replies(&[next() as u8]),
+            _ => {
+                let len = (next() % 5) as usize;
+                let bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                jobs.key(&bytes)
+            }
+        };
+        for o in &outs {
+            if let Out::Input { job, .. } = o {
+                assert_eq!(Some(*job), jobs.front(), "input to a job not in front");
+            }
+        }
+        assert!(jobs.typeahead().len() <= TYPEAHEAD_MAX);
+        assert!(jobs.ids().len() <= MAX_JOBS);
+    }
+}

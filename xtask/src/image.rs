@@ -36,7 +36,7 @@ pub enum Ramdisk {
     Normal,
     /// The services boot's: its test services and `user/testconf/services.conf`.
     Services,
-    /// The consoles boot's: its test screens, `user/testconf/consoles.conf` and
+    /// The consoles boot's: its test programs, `user/testconf/consoles.conf` and
     /// `user/testconf/console.conf`.
     Consoles,
 }

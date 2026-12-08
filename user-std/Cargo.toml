@@ -9,15 +9,18 @@
 [workspace]
 resolver = "3"
 members = [
+    "consoled",
     "dispd",
     "hello-std",
+    "rawcrash",
     "screentest",
     "std-child",
     "std-rules",
     "sumi-glyphs",
     "sumi-term",
+    "termtest",
 ]
-default-members = ["dispd", "sumi-glyphs", "sumi-term"]
+default-members = ["consoled", "dispd", "sumi-glyphs", "sumi-term"]
 
 [workspace.package]
 version = "0.1.0"

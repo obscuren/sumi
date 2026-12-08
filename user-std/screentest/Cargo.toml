@@ -5,9 +5,8 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# A test screen for the consoles boot (plan 7c Task 4): attaches to `dispd`, fills its screen
-# with a colour, answers `Front` with a whole-screen `Damage`, and checks that a screen
-# connection cannot set a mark. Task 5's `consoled` replaces it.
+# The consoles boot's mark check (plan 7c Task 4; Task 5 left it only this): a screen
+# connection cannot set a mark, and a screen program's view has no marks connection.
 
 [[bin]]
 name = "screentest"

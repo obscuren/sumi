@@ -45,6 +45,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "consoled"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-blit",
+ "sumi-config",
+ "sumi-glyphs",
+ "sumi-proto",
+ "sumi-rt",
+ "sumi-style",
+ "sumi-term",
+]
+
+[[package]]
 name = "core_maths"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -169,6 +183,15 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "rawcrash"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+ "sumi-rt",
 ]
 
 [[package]]
@@ -311,6 +334,15 @@ dependencies = [
 [[package]]
 name = "sumi-virtio"
 version = "0.1.0"
+
+[[package]]
+name = "termtest"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+ "sumi-rt",
+]
 
 [[package]]
 name = "ttf-parser"
