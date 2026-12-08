@@ -1,8 +1,9 @@
 //! A login session (consoles spec §16.4, §17; plan 7d Task 4): one app.
 //!
-//! - **Its jobs** (ruling K18): the session's job is made in `logind`'s with `JOB_NEW_APP` (a
-//!   new app, whose id is the job's), with the priority ceiling 16 and half of `logind`'s caps
-//!   in force (the default share of a child without caps, `DEFAULT_CHILD_SHARE`); the shell
+//! - **Its jobs** (rulings K18, T4-I3): the session's job is made in `logind`'s with
+//!   `JOB_NEW_APP` (a new app, whose id is the job's), with the priority ceiling 16 and a fifth
+//!   of what `logind`'s caps in force leave past `logind`'s own share
+//!   ([`logind::budget::session_limits`]: one session a console, five consoles); the shell
 //!   runs in a leaf job inside it with a reserve of 512 frames and 256 KiB of kernel heap, and
 //!   the rest of the session's cap is for the pipelines the shell makes in the session's job,
 //!   through its `job` handle: a duplicate with `JOB_RIGHTS`, never `APP` (invariant A5), so
@@ -23,7 +24,9 @@
 //! - **The probe**: no system call names a job's app id, so `logind` starts a copy of itself
 //!   as the user in the session's job (with one channel end, `probe`, and nothing else: no
 //!   view, no log); it writes one message and exits, and the message's stamp names the
-//!   session's app, which `SESSION_OF` answers for from then on.
+//!   session's app, which `SESSION_OF` answers for from then on. The shell starts only then
+//!   (ruling T4-I2): nothing of the user's runs in a session `SESSION_OF` cannot name. A probe
+//!   that fails, says nothing or runs as someone else ends the session (`LOG_ERROR`).
 //! - **Its end**: when the shell ends, however it ends, the session's job is killed (every
 //!   pipeline with it), so the session connection closes: the console hangs up, and asks for a
 //!   new session (Review Focus 2). `logind` logs `session N ended` and clears the screen's user.
@@ -32,9 +35,9 @@ use std::os::sumi::handle::{FromRawHandle, OwnedHandle};
 use std::os::sumi::process::{ChildExt, CommandExt};
 use std::process::{Child, Command, Stdio};
 
+use logind::budget::session_limits;
 use logind::dialogue::Account;
 use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits, LOG_ERROR, LOG_INFO, SpawnIdentity};
-use sumi_config::{DEFAULT_CHILD_SHARE, Limits};
 use sumi_proto::NOT_FOUND;
 use sumi_proto::screen::SetUser;
 use sumi_rt::supervise::StatusName;
@@ -47,8 +50,6 @@ use sumi_rt::{
 use crate::console::{Console, K_PROBE, K_SHELL, Term};
 use crate::program::{Logind, NS_NS, close, encode};
 
-/// A session's priority ceiling (ruling K18).
-const SESSION_PRIORITY: u64 = 16;
 /// The shell's leaf job's reserves (decided: as a supervisor's own leaf).
 const SHELL_RESERVE_FRAMES: u64 = 512;
 const SHELL_RESERVE_KERNEL_BYTES: u64 = 256 << 10;
@@ -76,16 +77,18 @@ const VIEW_QUOTA_PAGES: u64 = 16;
 const SELF_PATH: &str = "/boot/bin/logind";
 const PAGE: u64 = 4096;
 
-/// A session that runs.
+/// A session: starting (its probe runs; nothing of the user's yet), then running (its shell).
 pub struct Session {
     pub number: u32,
     pub name: String,
     pub uid: u32,
     /// The session's job (`APP_JOB_RIGHTS`), killed at the end.
     job: Handle,
-    /// The shell (dropping it closes its process handle).
-    shell: Child,
-    /// The session's app, once the probe has said.
+    /// The shell's leaf job and the account, until the shell starts.
+    starting: Option<(Handle, Account)>,
+    /// The shell, once started (dropping it closes its process handle).
+    shell: Option<Child>,
+    /// The session's app, once the probe has said: the shell starts only then (ruling T4-I2).
     pub app: Option<u64>,
     /// The probe's channel end, until it has said.
     probe: Option<Handle>,
@@ -169,11 +172,7 @@ impl Logind {
     /// The session's job and the shell's leaf job in it.
     fn session_jobs(&self) -> Result<(Handle, Handle), String> {
         let in_force = job_info(self.job).map_err(|e| format!("job_info: {e:?}"))?;
-        let limits = Limits {
-            max_priority: Some(SESSION_PRIORITY),
-            ..Limits::default()
-        }
-        .to_job_limits(&in_force, Some(DEFAULT_CHILD_SHARE));
+        let limits = session_limits(&in_force);
         let session =
             job_create(self.job, &limits, JOB_NEW_APP).map_err(|e| format!("job: {e:?}"))?;
         let leaf = JobLimits {
@@ -191,17 +190,18 @@ impl Logind {
         }
     }
 
-    /// Starts the shell of `account` in a new session with the session connection `conn` and
-    /// the dialogue's job `term`, which it takes whatever happens: the session's job and the
-    /// shell.
+    /// Starts the shell of `account` in the session's job `session` (its leaf job `leaf`, which
+    /// it takes) with the session connection `conn` and the dialogue's job `term`, which it
+    /// takes whatever happens. The caller kills the session's job if it fails.
     fn spawn_shell(
         &mut self,
         account: &Account,
+        session: Handle,
+        leaf: Handle,
         conn: Handle,
         term: Term,
-    ) -> Result<(Handle, Child), String> {
+    ) -> Result<Child, String> {
         let handles = [conn, term.stdin, term.stdout, term.stderr, term.tty];
-        let (session, leaf) = self.session_jobs().inspect_err(|_| close(&handles))?;
         let made = handle_duplicate(session, JOB_RIGHTS)
             .map_err(|e| format!("job handle: {e:?}"))
             .and_then(|job| match self.session_view() {
@@ -216,8 +216,6 @@ impl Logind {
             Err(why) => {
                 close(&handles);
                 close(&[leaf]);
-                let _ = job_kill(session);
-                close(&[session]);
                 return Err(why);
             }
         };
@@ -247,14 +245,7 @@ impl Logind {
             .identity(self.authority.0, account.uid, account.gid, &account.groups)
             .job(owned(leaf))
             .spawn();
-        match spawned {
-            Ok(shell) => Ok((session, shell)),
-            Err(e) => {
-                let _ = job_kill(session);
-                close(&[session]);
-                Err(format!("{}: {e}", account.shell))
-            }
-        }
+        spawned.map_err(|e| format!("{}: {e}", account.shell))
     }
 
     /// Starts the probe in the session's job `session` as `account`: its channel end.
@@ -299,78 +290,63 @@ impl Logind {
     }
 
     /// Starts console `id`'s session: its dialogue accepted someone, and nothing is pending on
-    /// the connections the shell takes.
+    /// the connections the shell takes. The session's jobs are made and its probe started;
+    /// the shell starts when the probe has named the session's app (ruling T4-I2:
+    /// `SESSION_OF` answers for everything the user runs).
     pub fn start_session(&mut self, id: u64) {
         let Some(c) = self.consoles.get_mut(&id) else {
             return;
         };
-        let (Some(account), Some(conn), Some(term)) =
-            (c.start.take(), c.conn.take(), c.term.take())
-        else {
-            return self.end(id);
+        let Some(account) = c.start.take() else {
+            return;
         };
-        let (n, ticket) = (c.n, c.ticket);
-        let (shell_key, probe_key) = (c.key(K_SHELL), c.key(K_PROBE));
-        let (job, shell) = match self.spawn_shell(&account, conn, term) {
-            Ok(s) => s,
-            Err(why) => {
-                self.log_at(
-                    LOG_ERROR,
-                    format_args!("cannot start a session for {} on {n}: {why}", account.name),
-                );
-                return self.end(id);
-            }
-        };
-        self.sessions += 1;
-        let number = self.sessions;
-        let mut session = Session {
-            number,
-            name: account.name.clone(),
-            uid: account.uid,
-            job,
-            shell,
-            app: None,
-            probe: None,
-        };
-        if let Err(e) = wait_async(
-            Handle(session.shell.process()),
-            SIG_EXITED,
-            self.port,
-            shell_key,
-        ) {
-            // A session whose end cannot be seen would never end: none at all.
-            self.log_at(
+        let (n, probe_key) = (c.n, c.key(K_PROBE));
+        let fail = |l: &mut Logind, why: String| {
+            l.log_at(
                 LOG_ERROR,
-                format_args!("session {number}: cannot watch the shell: {e:?}"),
+                format_args!("cannot start a session for {} on {n}: {why}", account.name),
             );
-            let _ = job_kill(job);
-            close(&[job]);
-            return self.end(id);
-        }
-        *self.per_user.entry(account.uid).or_default() += 1;
-        self.log_at(
-            LOG_INFO,
-            format_args!("{} logged in on {n} (session {number})", account.name),
-        );
-        let name = account.name.as_str();
-        self.marks(encode(|b| SetUser { ticket, name }.encode(b)));
-        match self.spawn_probe(job, &account).and_then(|ours| {
+            l.end(id);
+        };
+        let (job, leaf) = match self.session_jobs() {
+            Ok(j) => j,
+            Err(why) => return fail(self, why),
+        };
+        let probe = self.spawn_probe(job, &account).and_then(|ours| {
             wait_async(ours, SIG_READABLE | SIG_PEER_CLOSED, self.port, probe_key)
                 .map(|()| ours)
                 .map_err(|e| {
                     close(&[ours]);
                     format!("watch: {e:?}")
                 })
-        }) {
-            Ok(ours) => session.probe = Some(ours),
-            Err(why) => self.say(format_args!("session {number}: no probe: {why}")),
-        }
+        });
+        let probe = match probe {
+            Ok(p) => p,
+            Err(why) => {
+                let _ = job_kill(job);
+                close(&[job, leaf]);
+                return fail(self, format!("the probe: {why}"));
+            }
+        };
+        self.sessions += 1;
+        *self.per_user.entry(account.uid).or_default() += 1;
+        let session = Session {
+            number: self.sessions,
+            name: account.name.clone(),
+            uid: account.uid,
+            job,
+            starting: Some((leaf, account)),
+            shell: None,
+            app: None,
+            probe: Some(probe),
+        };
         if let Some(c) = self.consoles.get_mut(&id) {
             c.session = Some(session);
         }
     }
 
-    /// Console `id`'s session's probe said (or ended without a word).
+    /// Console `id`'s session's probe said (or ended without a word): the session's app is
+    /// known, and its shell starts; else the session ends (ruling T4-I2).
     pub fn probe_answered(&mut self, id: u64) {
         let Some(s) = self.consoles.get_mut(&id).and_then(|c| c.session.as_mut()) else {
             return;
@@ -381,29 +357,85 @@ impl Logind {
         let mut buf = [0u8; 8];
         let mut info = MsgInfo::default();
         let number = s.number;
-        match channel_read(probe, &mut buf, &mut [], &mut info) {
-            Ok(()) if info.stamp.uid == s.uid => {
-                s.app = Some(info.stamp.app);
-                let app = info.stamp.app;
-                self.say(format_args!("session {number} is app {app}"));
-            }
-            Ok(()) => self.say(format_args!(
-                "session {number}: the probe ran as someone else"
-            )),
-            Err(e) => self.say(format_args!(
-                "session {number}: the probe said nothing: {e:?}"
-            )),
-        }
+        let read = channel_read(probe, &mut buf, &mut [], &mut info);
         close(&[probe]);
+        let answer = match read {
+            Ok(()) if info.stamp.uid == s.uid => Ok(info.stamp.app),
+            Ok(()) => Err("the probe ran as someone else".to_string()),
+            Err(e) => Err(format!("the probe said nothing: {e:?}")),
+        };
+        match answer {
+            Ok(app) => {
+                s.app = Some(app);
+                self.say(format_args!("session {number} is app {app}"));
+                self.start_shell(id);
+            }
+            Err(why) => {
+                self.log_at(LOG_ERROR, format_args!("session {number}: {why}"));
+                self.end(id);
+            }
+        }
     }
 
-    /// Console `c`'s session `s` ended (its shell ended, or the console handed over again):
-    /// everything in it is killed.
+    /// Starts console `id`'s session's shell (its app is known): the session connection and
+    /// the dialogue's job go to it.
+    fn start_shell(&mut self, id: u64) {
+        let Some(c) = self.consoles.get_mut(&id) else {
+            return;
+        };
+        let (n, ticket, shell_key) = (c.n, c.ticket, c.key(K_SHELL));
+        let (Some(conn), Some(term)) = (c.conn.take(), c.term.take()) else {
+            return self.end(id);
+        };
+        let Some(s) = c.session.as_mut() else {
+            close(&[conn, term.stdin, term.stdout, term.stderr, term.tty]);
+            return self.end(id);
+        };
+        let Some((leaf, account)) = s.starting.take() else {
+            close(&[conn, term.stdin, term.stdout, term.stderr, term.tty]);
+            return self.end(id);
+        };
+        let (job, number) = (s.job, s.number);
+        let shell = match self.spawn_shell(&account, job, leaf, conn, term) {
+            Ok(shell) => shell,
+            Err(why) => {
+                self.log_at(
+                    LOG_ERROR,
+                    format_args!("cannot start a session for {} on {n}: {why}", account.name),
+                );
+                return self.end(id);
+            }
+        };
+        let watched = wait_async(Handle(shell.process()), SIG_EXITED, self.port, shell_key);
+        if let Some(s) = self.consoles.get_mut(&id).and_then(|c| c.session.as_mut()) {
+            s.shell = Some(shell);
+        }
+        if let Err(e) = watched {
+            // A session whose end cannot be seen would never end: none at all.
+            self.log_at(
+                LOG_ERROR,
+                format_args!("session {number}: cannot watch the shell: {e:?}"),
+            );
+            return self.end(id);
+        }
+        self.log_at(
+            LOG_INFO,
+            format_args!("{} logged in on {n} (session {number})", account.name),
+        );
+        let name = account.name.as_str();
+        self.marks(encode(|b| SetUser { ticket, name }.encode(b)));
+    }
+
+    /// Console `c`'s session `s` ended (its shell ended, its probe failed, or the console
+    /// handed over again): everything in it is killed.
     pub fn session_ended(&mut self, c: &Console, s: Session) {
         let _ = job_kill(s.job);
         close(&[s.job]);
         if let Some(probe) = s.probe {
             close(&[probe]);
+        }
+        if let Some((leaf, _)) = s.starting {
+            close(&[leaf]);
         }
         drop(s.shell);
         if let Some(count) = self.per_user.get_mut(&s.uid) {

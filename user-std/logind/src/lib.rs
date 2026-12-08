@@ -3,5 +3,7 @@
 //!
 //! - [`dialogue`]: the login dialogue of one console: its prompts, the screen's mark while it
 //!   holds the input, the delay after a wrong password, and the sessions each user may have.
+//! - [`budget`]: what each session's job may take of `logind`'s (ruling T4-I3).
 
+pub mod budget;
 pub mod dialogue;

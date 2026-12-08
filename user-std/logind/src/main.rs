@@ -14,16 +14,21 @@
 //!   the job's modes for the echo; Ctrl+C arrives as an event (`keys_as_events`, which a job
 //!   starts with). The screen is marked `login` (invariant D8) only while it runs. Ctrl+D on an
 //!   empty line ends the job's input: `logind` hangs up, and the console asks again.
-//! - **A session** ([`session`]): an app of its own, made in `logind`'s job, the shell in a
-//!   leaf job inside it, started as the user with the session connection, the dialogue's job
+//! - **A session** ([`session`]): an app of its own, made in `logind`'s job, a fifth of what
+//!   `logind` does not keep for itself ([`logind::budget`]); its probe names its app first,
+//!   then the shell starts in a leaf job inside it, as the user with the session connection,
+//!   the dialogue's job
 //!   and a view of its own, and no log handle (invariant A4). When the shell ends, however it
 //!   ends, the session's job is killed (every program in it), the console hangs up and asks
 //!   for a new session: the login prompt comes back (Review Focus 2).
 //! - **`/admin/sessions`** (node `sessions`, kept only by `privd`'s view): `SESSION_OF` names
 //!   the session an app is ([`sumi_proto::sessions`]).
 //!
-//! Logs: `test logged in on 2 (session 1)` and `session 1 ended` (`LOG_INFO`: `LOG_OK` is the kernel's own); `login incorrect
-//! for test on 2` and `too many sessions for test on 2` (`LOG_WARN`).
+//! Logs: `session 1 is app 24`, `test logged in on 2 (session 1)` and `session 1 ended`
+//! (`LOG_INFO`: `LOG_OK` is the kernel's own); `login incorrect for test on 2` and `too many
+//! sessions for test on 2` (`LOG_WARN`; a name with no account is `unknown user`: a password
+//! typed at the name prompt is never logged, ruling T4-I1, so a refusal waits for a
+//! `LOOKUP_NAME` on `/svc/accounts`, sent without waiting like the rest).
 //!
 //! With the bootstrap handle `probe` it is instead a session's probe (see [`session`]): it
 //! writes one message on it and exits, so that `logind` learns the session's app id from the
@@ -57,6 +62,10 @@ mod program {
         port_wait, wait_async,
     };
 
+    use logind::dialogue::Verdict;
+    use sumi_accounts::Zeroizing;
+    use sumi_proto::accounts::{LookupName, UserReply};
+
     use crate::console::Console;
 
     pub const MS: u64 = 1_000_000;
@@ -67,10 +76,13 @@ mod program {
     const KEY_VERIFY: u64 = 1;
     /// The marks connection's port key.
     const KEY_MARKS: u64 = 2;
+    /// The accounts query connection's port key.
+    const KEY_ACCOUNTS: u64 = 3;
     /// A console's keys: its number times this, plus the kind (below 16).
     pub const KEYS_PER_CONSOLE: u64 = 16;
     const VERIFY_PATH: &str = "/admin/accounts/verify";
     const MARKS_PATH: &str = "/admin/display/marks";
+    const ACCOUNTS_PATH: &str = "/svc/accounts";
     /// The node `/admin/sessions` is published as.
     const SESSIONS_NODE: &str = "sessions";
 
@@ -233,12 +245,24 @@ mod program {
         Sessions,
     }
 
+    /// `verdict` with its name `is` an account's or not.
+    pub fn known(verdict: Verdict, is: bool) -> Verdict {
+        match verdict {
+            Verdict::Denied { .. } => Verdict::Denied { known: is },
+            Verdict::Failed { why, .. } => Verdict::Failed { why, known: is },
+            accepted => accepted,
+        }
+    }
+
     /// A password check sent to `accountd`.
     pub struct Check {
         /// The console's key base.
         pub id: u64,
         /// The dialogue's number for it.
         pub check: u64,
+        /// The name typed (perhaps a password typed at the wrong prompt: never logged unless
+        /// it is an account's, ruling T4-I1), cleared when dropped.
+        pub name: Zeroizing<String>,
     }
 
     /// The service.
@@ -252,8 +276,11 @@ mod program {
         pub authority: Handle,
         verify: Client,
         marks: Client,
+        accounts: Client,
         /// The checks `accountd` has not answered, by `txid`.
         pub checks: BTreeMap<u32, Check>,
+        /// The refused checks whose name is being looked up (`LOOKUP_NAME`), by `txid`.
+        pub lookups: BTreeMap<u32, (Check, Verdict)>,
         /// The consoles handed over, by id (each handover a new one).
         pub consoles: BTreeMap<u64, Console>,
         next_id: u64,
@@ -291,6 +318,45 @@ mod program {
             self.verify.send(self.view, self.port, bytes)
         }
 
+        /// Asks `/svc/accounts` whether the name of the refused check `check` is an account's,
+        /// before its dialogue hears `verdict` (ruling T4-I1). If it cannot ask, the name is
+        /// taken as no account's: the check and its verdict come back, for the caller to give.
+        #[must_use]
+        pub fn look_up(&mut self, check: Check, verdict: Verdict) -> Option<(Check, Verdict)> {
+            let sent = encode(|b| LookupName { name: &check.name }.encode(b))
+                .map_err(|s| format!("{}", StatusName(s)))
+                .and_then(|mut b| self.accounts.send(self.view, self.port, &mut b));
+            match sent {
+                Ok(txid) => {
+                    self.lookups.insert(txid, (check, verdict));
+                    None
+                }
+                Err(_) => Some((check, known(verdict, false))),
+            }
+        }
+
+        /// `/svc/accounts` answered lookups (or is gone: the names are taken as no account's).
+        fn looked_up(&mut self) {
+            let (replies, gone) = self.accounts.take(self.port, &mut self.buf);
+            for (txid, reply) in replies {
+                if let Some((check, verdict)) = self.lookups.remove(&txid) {
+                    let known =
+                        UserReply::decode(&reply).is_ok_and(|r| r.user.name == check.name.as_str());
+                    self.refused(check, verdict, known);
+                }
+            }
+            if gone.is_some() {
+                for (_, (check, verdict)) in std::mem::take(&mut self.lookups) {
+                    self.refused(check, verdict, false);
+                }
+            }
+        }
+
+        /// Gives the refused check `check`'s dialogue its verdict, the name `is` known or not.
+        fn refused(&mut self, check: Check, verdict: Verdict, is: bool) {
+            self.verdict(check, known(verdict, is));
+        }
+
         fn packet(&mut self, packet: &Packet) {
             match packet.key {
                 KEY_VERIFY => self.verified(),
@@ -308,6 +374,7 @@ mod program {
                         self.say(format_args!("{MARKS_PATH}: {why}"));
                     }
                 }
+                KEY_ACCOUNTS => self.looked_up(),
                 key => {
                     let id = key / KEYS_PER_CONSOLE;
                     let kind = key % KEYS_PER_CONSOLE;
@@ -519,7 +586,9 @@ mod program {
             authority,
             verify: Client::new(VERIFY_PATH, KEY_VERIFY),
             marks: Client::new(MARKS_PATH, KEY_MARKS),
+            accounts: Client::new(ACCOUNTS_PATH, KEY_ACCOUNTS),
             checks: BTreeMap::new(),
+            lookups: BTreeMap::new(),
             consoles: BTreeMap::new(),
             next_id: 0,
             sessions: 0,
