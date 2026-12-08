@@ -193,11 +193,10 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   allocations that cannot fail, so a job that is nearly full there aborts with 101. (A job
   that cannot hold its own arguments cannot run.) A `no_std` `sumi-rt` program whose heap
   cannot hold an oversize bootstrap message exits 102 too. 141 (`EXIT_PIPE_CLOSED`, Unix's
-  128 + `SIGPIPE`): a
-  write to `fd:1` whose reader is gone ends the process at once and quietly (Review
-  Focus 3), so `yes | head -1` ends as on Unix instead of panicking with "failed printing
-  to stdout"; on `fd:2` or a pipe it is `BrokenPipe`. `std-rules`' `stdout_reader_gone`
-  checks it.
+  128 + `SIGPIPE`): a write to `fd:1` whose reader is gone ends the process at once and
+  quietly (Review Focus 3), so `yes | head -1` ends as on Unix instead of panicking with
+  "failed printing to stdout"; on `fd:2` or a pipe it is `BrokenPipe`. `std-rules`'
+  `stdout_reader_gone` checks it.
 - **Paths from the environment.** `std::env::temp_dir()` is `$TMPDIR`, else `/tmp` (which
   need not exist: no file system makes it before plan 7d); `std::env::home_dir()` is `$HOME`,
   else `None` (no account database is read, so a program started without `HOME` has
@@ -283,7 +282,10 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   `call_until`, the only waits with a deadline); a missing `ns` or `/dev/rtc0`, a gone or slow
   driver, or an answer that is no time falls back to `UNIX_EPOCH` plus the monotonic clock,
   quietly, and the `OnceLock` keeps that answer: such a process keeps 1970 times until it
-  restarts. The CMOS clock counts whole seconds and the driver assumes years 2000 to 2099.
+  restarts. Other threads that call `SystemTime::now()` while the first read runs wait for
+  it in the `OnceLock`, up to the same 1 s. The CMOS clock counts whole seconds and the
+  driver assumes years 2000 to 2099; a torn or stuck reading of the chip is `IO`, which
+  falls back the same way.
 - **Threads** (`thread.rs`). `Thread::new` maps one memory object in `std`'s region: the
   stack (the asked size in whole pages, at least 16 KiB; `std`'s default is 64 KiB, the
   main thread's size), then the thread-local area (`.tdata` copied, `.tbss` zeroed, the

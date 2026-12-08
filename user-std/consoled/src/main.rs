@@ -5,10 +5,15 @@
 //!    ruling H22; `dispd` logs what is wrong with the file, so this program does not).
 //! 2. Attaches screen N on `/svc/display` and maps its pixel object (waiting as long as it
 //!    takes for `dispd`); logs `attached N`. It builds a terminal for the screen's cell grid
-//!    (`sumi_term::Terminal`, with the history that fits 20 MiB, at most 10 000 lines:
-//!    [`consoled::screen::history_lines`]) and draws it with
+//!    (`sumi_term::Terminal`, with the history that fits the `scrollback` setting, 20 MiB by
+//!    default, at most 10 000 lines: [`consoled::screen::history_lines`]) and draws it with
 //!    `sumi_term::render::Renderer` into its **one buffer**, only between `Shown` and the
-//!    next `Damage` (plan 7c Review Focus 2; [`consoled::screen`]).
+//!    next `Damage` (plan 7c Review Focus 2; [`consoled::screen`]). Its heap is counted
+//!    ([`consoled::heap`]) and the terminal held to the budget by that count
+//!    ([`consoled::history::Bounded`]): output that costs more than plain text gives up
+//!    history (logged once a session: `history held to N lines: …`), never the console. At
+//!    start it reserves the budget and what grows besides, once, and halves the budget until
+//!    that fits its job's cap (`scrollback 64M does not fit; using 16M`).
 //! 3. Prints `Sumi 0.1.0 on <hostname>, console N` and a blank line, then hands a session
 //!    connection to `/admin/login` (`AttachConsole` with its screen's ticket); while there is
 //!    nobody there it prints `waiting for the login service` once (in `ANSI[8]`), logs
@@ -47,6 +52,11 @@
 //!
 //! Exit codes: 1 a bootstrap handle or the argument is missing or bad; 2 no port or timer;
 //! 3 no log reader; 4 the port failed; 5 the thread could not start.
+
+/// The heap, counted: the terminal is held to its budget by what is live
+/// ([`consoled::history::Bounded`]).
+#[global_allocator]
+static HEAP: consoled::heap::Counting = consoled::heap::Counting;
 
 #[cfg(target_os = "sumi")]
 mod program;

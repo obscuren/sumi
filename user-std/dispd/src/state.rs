@@ -53,7 +53,7 @@ pub const SCREENS: [u8; 6] = [1, 2, 3, 4, 5, LOG_SCREEN];
 
 /// The most keys `dispd` remembers as held (a keyboard holds a few at once; a driver gone
 /// wrong must not grow the map).
-const HELD_MAX: usize = 128;
+pub const HELD_MAX: usize = 128;
 
 /// The slot of screen `n` in [`SCREENS`].
 fn slot(n: u8) -> Option<usize> {

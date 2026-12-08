@@ -862,7 +862,7 @@ const CONSOLES_BOOT: &[qemu::Step] = &[
         tag: "dispd",
         text: "log seen",
     },
-    // Review Focus 5, `log_flood`: `warnerflood` logs 5000 lines in a tight loop, far more
+    // Review Focus 5, `log_flood`: `warnerflood` logs 10 000 lines in bursts, far more
     // than the kernel's ring holds. Once it starts, F1 and F12 again: the screen must have
     // kept up (its buffer is drawn and shown) within 10 seconds.
     qemu::Step::Expect {
@@ -880,8 +880,9 @@ const CONSOLES_BOOT: &[qemu::Step] = &[
         tag: "dispd",
         text: "front 12 matches its buffer",
     },
-    // The flood outlasts the switches (about 4 s in bursts): a screen that reads a record per
-    // wake, draws per record or starves its input does not get here in time.
+    // The flood outlasts the switches (about 9 s in ten bursts, so a slow host's switches
+    // still land inside it): a screen that reads a record per wake, draws per record or
+    // starves its input does not get here in time.
     qemu::Step::Expect {
         tag: "warnerflood",
         text: "flood done",
@@ -918,12 +919,13 @@ const CONSOLES_BOOT: &[qemu::Step] = &[
         tag: "termtest",
         text: "line \"hi\"",
     },
-    // Twice the most history a console keeps, as wide as the screen: console 2 takes it all
-    // (its cursor report follows the flood) and stays within its memory (no crash; the
-    // switches below find it attached and drawing).
+    // Twice the most history a console keeps, as wide as the screen, then lines with a mark on
+    // every cell and some with an underline colour, a hyperlink and a pushed title on every
+    // character: console 2 takes it all (its cursor report follows the flood) and stays within
+    // its memory (no crash; the switches below find it attached and drawing).
     qemu::Step::Expect {
         tag: "termtest",
-        text: "flood of 20000 lines shown",
+        text: "flood of 20000 lines and 4000 marked lines shown",
     },
     // Cooked mode with keys as events: Ctrl+C is an event on the session.
     qemu::Step::Monitor("sendkey ctrl-c"),
@@ -1020,9 +1022,13 @@ const CONSOLES_BOOT: &[qemu::Step] = &[
         tag: "dispd",
         text: "borrow on 3: 320x200 x 6,6",
     },
+    // The cause is not matched: the kernel drops the killed job's handles in one go, so
+    // `consoled` may see the job end and end the borrow ("ended by the console") before
+    // `dispd` sees the borrow channels close ("channels closed"). Either way the borrow ends;
+    // the next step, the console's own buffer in front again, is what proves D11.
     qemu::Step::Expect {
         tag: "dispd",
-        text: "borrow on 3 ended (channels closed)",
+        text: "borrow on 3 ended (",
     },
     qemu::Step::Expect {
         tag: "dispd",

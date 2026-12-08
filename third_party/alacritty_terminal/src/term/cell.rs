@@ -115,6 +115,10 @@ impl ResetDiscriminant<Color> for Cell {
     }
 }
 
+/// The most zero-width characters (combining marks) a cell keeps (Sumi, SUMI.md patch 12), as
+/// many terminals do.
+pub const MAX_ZEROWIDTH: usize = 2;
+
 /// Dynamically allocated cell content.
 ///
 /// This storage is reserved for cell attributes which are rarely set. This allows reducing the
@@ -160,8 +164,14 @@ impl Cell {
     }
 
     /// Write a new zerowidth character to this cell.
+    ///
+    /// Sumi (SUMI.md, patch 12): a cell keeps at most [`MAX_ZEROWIDTH`] of them; later ones are
+    /// dropped, so printing marks cannot grow a cell without bound.
     #[inline]
     pub fn push_zerowidth(&mut self, character: char) {
+        if self.zerowidth().is_some_and(|marks| marks.len() >= MAX_ZEROWIDTH) {
+            return;
+        }
         let extra = self.extra.get_or_insert(Default::default());
         Arc::make_mut(extra).zerowidth.push(character);
     }

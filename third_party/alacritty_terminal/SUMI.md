@@ -38,10 +38,12 @@ Results:
 | Baseline, untrimmed at the pin (`serde` was a default feature) | 132 | 45 | 1 | 178 |
 | Trimmed, `--features serde` | 78 | 45 | 1 | 124 |
 | Trimmed, default features | 77 | 0 (needs `serde`) | 1 | 78 |
+| With patch 12 (3 new tests), default features | 80 | 0 | 1 | 81 |
+| With patch 12, `--features serde` | 81 | not rerun | 1 | 82 |
 
 The 45 reference tests were run on the trimmed crate before `tests/` was dropped from the
-commit. The tree as vendored runs 78 tests by default (77 unit + 1 doc) and 79 with
-`--features serde` (one more unit test needs it).
+commit. The tree as vendored ran 78 tests by default (77 unit + 1 doc) and 79 with
+`--features serde` (one more unit test needs it); with patch 12, 81 and 82.
 
 ### Upstream's reference tests
 
@@ -75,8 +77,9 @@ stray tag.
 ## Sumi patches
 
 Every change to files here is listed with its reason. Patches 1 and 2 are commit "chore:
-vendor alacritty_terminal 0.26.0 at the pin"; patches 3 to 9 are commit "feat: vendor
-alacritty_terminal, trimmed".
+vendor alacritty_terminal 0.26.0 at the pin"; patches 3 to 10 are commit "feat: vendor
+alacritty_terminal, trimmed" (patch 9 says what was never vendored); patch 11 is a later
+commit of 7c's Task 3; patches 12 and 13 are 7c's final fix wave.
 
 1. `Cargo.toml`: an empty `[workspace]` table at the end. Without it cargo refuses to build a
    package under the root workspace that is not a member. Also adds `Cargo.lock`.
@@ -93,7 +96,7 @@ alacritty_terminal, trimmed".
    `signal-hook`, `libc`, `home`, and the windows-only `windows-sys`, `miow`, `piper`.
    `serde` stays an optional feature but is no longer in `default` (ruling H14): no Sumi
    build turns it on; it exists so upstream's reference tests keep running with
-   `--features serde` once `tests/` is copied back.
+   `--features serde` once `tests/` is copied back. A comment above `default = []` says so.
 5. `src/term/search.rs`: upstream's file is the regex search over the grid (`RegexSearch`,
    `search_next`, `regex_search_*`, `RegexIter`, and their tests). All of that is removed. Kept:
    `bracket_search`, `semantic_search_left/right`, `inline_search_left/right`,
@@ -109,7 +112,8 @@ alacritty_terminal, trimmed".
    The test-only helper `set_semantic_escape_chars`, used only by `vi_mode`'s tests, is
    removed. `resize`'s `delta` stays (it rotates the selection).
 7. `src/event.rs`: removed `Event::ChildExit` (the pty child's exit), the `Notify` trait and
-   the `OnResize` trait (both for the removed event loop and pty), and their imports.
+   the `OnResize` trait (both for the removed event loop and pty), and their imports (and,
+   in the final fix wave, the blank line `ChildExit` left at the end of `enum Event`).
    Kept: `Event::Exit`, `Event::PtyWrite`, `ColorRequest`, `TextAreaSizeRequest`,
    `ClipboardLoad`/`Store`, `Title`, `Bell`, … (the terminal's replies come through them).
 8. `src/term/mod.rs` `RenderableCursor::new`: the cursor-shape `if !cond { Hidden } else {…}`
@@ -131,9 +135,43 @@ alacritty_terminal, trimmed".
     APC, SOS and PM keep nothing. Nothing in the crate named `StdSyncHandler`; `sumi-term`
     supplies the synchronised-update timer (`Processor<SyncTimer>`). Both test commands pass
     unchanged. A later commit than patches 1 to 10.
+12. What a program's output can make the terminal hold, bounded (7c's final fix wave; the
+    final review's Important 1: a cell's extra storage escaped `consoled`'s history budget,
+    and printing a mark, an underline colour or a hyperlink on every cell aborted a
+    console). `consoled` also holds its heap to the budget by measurement
+    (`user-std/consoled/src/history.rs`); these make that bound reachable and the costs small:
+    - `src/term/cell.rs`: `MAX_ZEROWIDTH` = 2; `push_zerowidth` drops a cell's marks past it
+      (as many terminals do). Before, one cell kept every mark printed on it.
+    - `src/term/mod.rs`: `set_hyperlink` stores nothing (OSC 8 is parsed and ignored), and
+      `Attr::UnderlineColor` stores nothing (SGR 58 likewise). Sumi's renderer draws neither
+      (`sumi-term` reads a cell's character, colours and flags only), and each cost a heap
+      allocation per cell. **Revisit when the renderer draws hyperlinks or underline colours.**
+    - `src/term/mod.rs`: `TITLE_STACK_MAX_DEPTH` is 8, not 4096 (Sumi draws no title; each
+      entry may hold a 1024-byte title). `KEYBOARD_MODE_STACK_MAX_DEPTH` keeps upstream's 4096
+      as a value of its own (it was defined as the title stack's), and `push_keyboard_mode`
+      removes its oldest entry from the keyboard mode stack: upstream removed it from the title
+      stack, which would panic on an empty title stack. Dormant: Sumi leaves the kitty keyboard
+      protocol off (`Config::kitty_keyboard`).
+    - `src/grid/mod.rs` `update_history`: a smaller history frees the lines it drops at once
+      (`Storage::truncate`); upstream kept up to 1 000 of them as spare rows, with their cells'
+      extra storage, so giving up history freed nothing.
+    - `src/grid/storage.rs`: `MAX_CACHE_SIZE`, the rows the grid adds at once as history
+      grows, is 64, not 1 000: at 1 000 a console's heap jumped by about 6 MiB in one step at
+      1920 pixels wide, past its budget before it could give up history.
+    - Tests: `window_title` checks the new depth through the constant; new
+      `sumi_zerowidth_capped`, `sumi_no_hyperlink_or_underline_colour` and
+      `sumi_title_stack_shallow` (each failed before the patch). The grid changes are checked
+      by `consoled`'s `tests/floods.rs`: without the truncate the history falls to none and the
+      heap still passes its limit.
+    - Upstream's reference tests (not vendored) were not rerun for this patch: no clone of
+      upstream was on the host. Those whose recorded grids hold underline colours or
+      hyperlinks are expected to differ now; check them at the next update.
+13. `Cargo.toml`: `readme = "../README.md"` removed. It named upstream's repository README,
+    which is not vendored, so it pointed at nothing.
 
 ## What stays
 
 Terminal state and every escape sequence (`vte::ansi`), the grid with scrollback and reflow,
 selection, synchronised output (DEC 2026, in `vte`), bracketed paste, the alternate screen,
-mouse modes, the kitty keyboard protocol's state, damage tracking, hyperlinks.
+mouse modes, the kitty keyboard protocol's state, damage tracking. Hyperlinks and underline
+colours are parsed but not stored (patch 12).

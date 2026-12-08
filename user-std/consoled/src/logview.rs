@@ -143,7 +143,8 @@ pub struct LogView {
     entries: VecDeque<Entry>,
     /// Records in `entries` (the rest are gaps).
     records: usize,
-    /// The sequence number the next record should have; none before the first.
+    /// The sequence number the next record should have: 0 before the first (B10: the
+    /// kernel's sequences start at 0, so a first read that starts later missed records).
     expected: Option<u64>,
     filter: Filter,
     kernel_tags: BTreeSet<String>,
@@ -227,7 +228,7 @@ impl LogView {
             keep: keep.max(1),
             entries: VecDeque::new(),
             records: 0,
-            expected: None,
+            expected: Some(0),
             filter: Filter::All,
             kernel_tags: BTreeSet::new(),
             front: false,

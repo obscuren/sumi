@@ -153,9 +153,9 @@
 //! any of these), the log ring's lock (`log_ring::RING`), the log readers' registry
 //! (`object::log::READERS`) and the random generator's lock (`random::GENERATOR`) are leaves
 //! (invariant L6 gives their order among themselves); under the job's lists lock only `Weak`
-//! upgrades and list edits (which may allocate) happen, and under the accounts lock only one walk of the claims up or
-//! down the job chain. A port's lock also nests a taker's thread lock and a run queue's (`port`'s
-//! "Oldest waiter first").
+//! upgrades and list edits (which may allocate) happen, and under the accounts lock only one walk
+//! of the claims up or down the job chain. A port's lock also nests a taker's thread lock and a run
+//! queue's (`port`'s "Oldest waiter first").
 //!
 //! **Interrupt context** takes none of these but the scheduler's and the irq side chain's
 //! (`sched`'s "Locks"): the tick takes its own core's timer queue, only to look at the root,
@@ -174,17 +174,17 @@
 //! of it before it takes a port's lock. A stream's reader and writer turns are sleeping locks
 //! (`sync::Mutex`), taken with interrupts on before its state lock and before any of these,
 //! never under one (invariant L6 item 8); a turn's holder wakes and notifies while it holds
-//! it, holding no spinning lock. A process's list of threads nests the handle table only to insert a thread's
-//! handle; no cancel runs under it. A close cancels under the handle table it takes the handle
-//! out of (one handle, one walk); a message or a spawn that moves handles, and a process's end,
-//! take them out under the table's lock and cancel after letting go of it, one handle at a
-//! time ([`handle_left`], `Process::release`), so no hold of a table's lock grows with how
-//! many handles a call moves (invariant L7). No last reference to anything is dropped under any
-//! of these locks, nor in interrupt context (see "Dropping what a post upgraded"): not to a
-//! process, channel end, memory object, thread or port; nor to a timer, whose teardown takes a
-//! timer queue's lock; nor to an interrupt, whose teardown takes the irq table's; nor to a DMA
-//! object, whose teardown takes the PCI configuration lock and releases memory objects. Ports,
-//! timers and interrupt objects assert it in their `Drop` (interrupts are on).
+//! it, holding no spinning lock. A process's list of threads nests the handle table only to insert
+//! a thread's handle; no cancel runs under it. A close cancels under the handle table it takes the
+//! handle out of (one handle, one walk); a message or a spawn that moves handles, and a process's
+//! end, take them out under the table's lock and cancel after letting go of it, one handle at a
+//! time ([`handle_left`], `Process::release`), so no hold of a table's lock grows with how many
+//! handles a call moves (invariant L7). No last reference to anything is dropped under any of these
+//! locks, nor in interrupt context (see "Dropping what a post upgraded"): not to a process, channel
+//! end, memory object, thread or port; nor to a timer, whose teardown takes a timer queue's lock;
+//! nor to an interrupt, whose teardown takes the irq table's; nor to a DMA object, whose teardown
+//! takes the PCI configuration lock and releases memory objects. Ports, timers and interrupt
+//! objects assert it in their `Drop` (interrupts are on).
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -897,8 +897,8 @@ pub fn wait_handle(
 }
 
 /// The observer list of `object`, if it can be observed: a channel end, a stream end, a
-/// process, a thread, a timer, an interrupt or a log reader. `None` for everything else, a port included (a port posting into a
-/// port would need rules against cycles, and nothing needs it).
+/// process, a thread, a timer, an interrupt or a log reader. `None` for everything else, a port
+/// included (a port posting into a port would need rules against cycles, and nothing needs it).
 pub fn observers_of(object: &Object) -> Option<&Arc<ObserverList>> {
     match object {
         Object::Channel(end) => Some(end.observers()),

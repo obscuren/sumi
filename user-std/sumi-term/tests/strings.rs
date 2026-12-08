@@ -162,5 +162,5 @@ fn a_string_split_across_feeds() {
     t.feed(b"\x1b]0;");
     t.feed(&vec![b'a'; 5000]);
     t.feed(b"\x1b[1;1Hxy");
-    assert_eq!(row0(&t), "xyk".replace('k', ""));
+    assert_eq!(row0(&t), "xy");
 }

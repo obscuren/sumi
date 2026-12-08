@@ -51,7 +51,6 @@ pub enum Event {
 
     /// Shutdown request.
     Exit,
-
 }
 
 impl Debug for Event {

@@ -18,10 +18,13 @@
 //!    logs `job 2 reads a line` and reads one line from its stdin (cooked mode, the default)
 //!    and logs `line "<text>"`. It keeps job 2 in front.
 //! 4. The flood (task 5 fix round 1): job 2 prints [`FLOOD_LINES`] lines as wide as the
-//!    screen (`GetSize`), more than any console's history holds, then asks for the cursor's
-//!    place (`ESC [ 6 n`); the answer on its stdin shows that `consoled` took every line before
-//!    it, and it logs `flood of 20000 lines shown`. A console that ran out of memory would
-//!    have crashed instead (a fail-on line of the boot).
+//!    screen (`GetSize`), more than any console's history holds, then [`MARKED_LINES`] lines
+//!    with a combining mark on every cell and a few with an underline colour or a hyperlink on
+//!    every character and pushed titles (the final fix wave: each costs a cell far more than
+//!    plain text, and a console that counted only plain cells ran out of memory), then asks
+//!    for the cursor's place (`ESC [ 6 n`); the answer on its stdin shows that `consoled` took
+//!    every line before it, and it logs `flood of 20000 lines and 4000 marked lines shown`. A
+//!    console that ran out of memory would have crashed instead (a fail-on line of the boot).
 //!
 //! On console 3's first session, on a thread of its own (plan 7c Task 7), borrowing the whole
 //! screen:
@@ -44,6 +47,7 @@
 
 #![feature(sumi_ext)]
 
+use std::io::Write as _;
 use std::os::sumi::handle::{FromRawHandle, OwnedHandle};
 use std::os::sumi::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
@@ -83,6 +87,11 @@ const BORROW_GAP_NS: u64 = SECOND;
 const LINE_MAX: usize = 4097;
 /// The lines of the flood: twice the most history a console keeps (10 000 lines).
 const FLOOD_LINES: usize = 20_000;
+/// The lines with a mark on every cell after it: more than a console's history and spare rows
+/// at 1920×1200 (3436 and 64), so the history fills with them.
+const MARKED_LINES: usize = 4_000;
+/// The lines of each other costly kind (underline colours, hyperlinks, titles).
+const COSTLY_LINES: usize = 100;
 /// How long the flood may take to be shown.
 const FLOOD_NS: u64 = 120 * SECOND;
 
@@ -601,6 +610,21 @@ impl Session {
             .collect();
         line.push(b'\n');
         let mut flood = line.repeat(FLOOD_LINES);
+        let cols = usize::from(size.cols).max(1);
+        let marked: Vec<u8> = "e\u{0301}".repeat(cols).bytes().chain(*b"\n").collect();
+        flood.extend(marked.repeat(MARKED_LINES));
+        for i in 0..COSTLY_LINES {
+            for col in 0..cols {
+                let _ = write!(
+                    flood,
+                    "\x1b[58;5;{}m\x1b]8;id={i}-{col};https://example.org/{col}\x1b\\x",
+                    1 + col % 2
+                );
+            }
+            flood.extend_from_slice(b"\x1b]8;;\x1b\\\x1b[59m\x1b]0;");
+            flood.extend(std::iter::repeat_n(b't', 1000));
+            flood.extend_from_slice(b"\x07\x1b[22t\n");
+        }
         flood.extend_from_slice(b"\x1b[6n");
         let deadline = deadline_after(FLOOD_NS);
         let mut at = 0;
@@ -644,7 +668,9 @@ impl Session {
                 ));
             }
         }
-        self.say(format_args!("flood of {FLOOD_LINES} lines shown"));
+        self.say(format_args!(
+            "flood of {FLOOD_LINES} lines and {MARKED_LINES} marked lines shown"
+        ));
         Ok(())
     }
 

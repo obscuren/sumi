@@ -1,0 +1,98 @@
+//! The shipped configurations hold their consoles (the final fix wave, ruled (b)): every
+//! `consoled` in `services.conf` (the normal boot, 1280×800) and the consoles boot's
+//! `consoles.conf` (1920×1200) has a `frames` cap that holds what it makes at start at that
+//! screen (measured: the glyph cache, the terminal with its parser, the message buffer), the
+//! `scrollback` budget of the `console.conf` the same image carries, what grows once it runs,
+//! the log screen's records, and the program itself; and the consoles' supervisor holds its
+//! five. So the start-time check (`fitting_budget`) never has to cut the shipped budget.
+//! Measured with `consoled`'s counting allocator, alone in this binary.
+
+use consoled::heap::{self, Counting};
+use consoled::screen::{
+    GROWTH_BYTES, LOG_RECORDS_BYTES, PROGRAM_BYTES, RowCells, grid, history_lines,
+};
+use sumi_config::Amount;
+use sumi_term::screen::Terminal;
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+const PAGE: u64 = 4096;
+/// `dispd`'s status row: a screen is the display less this.
+const BAR: u32 = sumi_style::BAR_HEIGHT_PX as u32;
+
+/// The heap a console holds at start on a `w`×`h` display, with `budget` of history.
+fn at_start(w: u32, h: u32, budget: usize) -> usize {
+    let before = heap::live();
+    let font = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+    let format = sumi_blit::Format {
+        red_shift: 16,
+        green_shift: 8,
+        blue_shift: 0,
+    };
+    let glyphs = sumi_glyphs::GlyphCache::new(font, sumi_style::FONT_MONO_PX, format);
+    let (cols, rows) = grid(w, h - BAR, glyphs.cell_size());
+    let term = Terminal::new(cols, rows, history_lines(cols, rows, budget));
+    let buf = vec![0u8; sumi_abi::MSG_MAX_BYTES];
+    let _ = RowCells::new(cols);
+    let bytes = heap::live() - before;
+    drop((glyphs, term, buf));
+    bytes
+}
+
+#[test]
+fn shipped_configs_hold_their_consoles() {
+    for (name, services, console, (w, h)) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+            include_str!("../../../user/conf/console.conf"),
+            (1280, 800),
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+            include_str!("../../../user/testconf/console.conf"),
+            (1920, 1200),
+        ),
+    ] {
+        let (settings, errors) = sumi_config::console::parse(console);
+        assert_eq!(errors, vec![], "{name}'s console.conf");
+        let budget = settings.scrollback;
+        let start = at_start(w, h, budget);
+        let config = sumi_config::parse(services).unwrap();
+        let mut consoles = 0;
+        let mut seen = 0;
+        for node in &config.nodes {
+            if node.program.as_deref() != Some("/boot/bin/consoled") {
+                continue;
+            }
+            seen += 1;
+            let log = node.args == ["log"];
+            let records = if log { LOG_RECORDS_BYTES } else { 0 };
+            let need = (start + budget + GROWTH_BYTES + records + PROGRAM_BYTES) as u64;
+            let Some(Amount::Exact(frames)) = node.limits.frames else {
+                panic!("{name}: {} has no frames cap of its own", node.name);
+            };
+            println!(
+                "{name} {}: needs {} frames ({start} bytes at start), cap {frames}",
+                node.name,
+                need.div_ceil(PAGE)
+            );
+            assert!(
+                need.div_ceil(PAGE) <= frames,
+                "{name}: {} needs {need} bytes, its cap is {frames} frames",
+                node.name
+            );
+            if !log {
+                consoles += frames;
+            }
+        }
+        assert_eq!(seen, 6, "{name}: five consoles and the log screen");
+        let supervisor = config.nodes.iter().find(|n| n.name == "consoles").unwrap();
+        let Some(Amount::Exact(cap)) = supervisor.limits.frames else {
+            panic!("{name}: the consoles' supervisor has no frames cap");
+        };
+        assert!(cap >= consoles, "{name}: the supervisor holds its consoles");
+    }
+}

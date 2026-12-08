@@ -463,9 +463,13 @@ codec!(SetUser<'a>);
 /// Asks to borrow the whole screen (spec §9.2): a picture of `width` × `height` (both 0: the
 /// screen's native size) in `format` ([`FORMAT_32`] or [`FORMAT_8`]), shown with `aspect`
 /// ([`ASPECT_SQUARE`] or [`ASPECT_4_3`]). It carries [`Borrow::HANDLES`] handle, a quota of
-/// the borrower's job that pays for the buffers. Answered by [`Borrowed`], or a bare status
-/// header: `BUSY` if the screen is borrowed already, `UNSUPPORTED` for a picture that fits the
-/// screen at no scale. On a job connection it is [`crate::term::Borrow`], the same body.
+/// the borrower's job that pays for the buffers: two of ⌈`width` · `height` · bpp / 4096⌉
+/// pages each (bpp 4 for [`FORMAT_32`], 1 for [`FORMAT_8`]; for 0 × 0, the screen's whole
+/// size, the status row's height included), so the job needs room for twice that many frames.
+/// Answered by [`Borrowed`], or a bare status header: `BUSY` if the screen is borrowed
+/// already, `UNSUPPORTED` for a picture that fits the screen at no scale, and the kernel's
+/// error as a status ([`crate::from_error`]) if the quota cannot pay. On a job connection it
+/// is [`crate::term::Borrow`], the same body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Borrow {
     pub width: u32,

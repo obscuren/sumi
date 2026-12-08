@@ -38,13 +38,18 @@ pub const MIN_COLUMNS: usize = 2;
 pub const MIN_SCREEN_LINES: usize = 1;
 
 /// Max size of the window title stack.
-const TITLE_STACK_MAX_DEPTH: usize = 4096;
+///
+/// Sumi (SUMI.md, patch 12): 8, not upstream's 4096. Sumi draws no title, and each entry may
+/// hold a title of up to vte's 1024-byte OSC buffer.
+const TITLE_STACK_MAX_DEPTH: usize = 8;
 
 /// Default semantic escape characters.
 pub const SEMANTIC_ESCAPE_CHARS: &str = ",│`|:\"' ()[]{}<>\t";
 
 /// Max size of the keyboard modes.
-const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = TITLE_STACK_MAX_DEPTH;
+///
+/// Sumi (SUMI.md, patch 12): upstream's value, no longer tied to the title stack's.
+const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = 4096;
 
 /// Default tab interval, corresponding to terminfo `it` value.
 const INITIAL_TABSTOPS: usize = 8;
@@ -1171,7 +1176,8 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Pushing `{mode:?}` keyboard mode into the stack");
 
         if self.keyboard_mode_stack.len() >= KEYBOARD_MODE_STACK_MAX_DEPTH {
-            let removed = self.title_stack.remove(0);
+            // Sumi (SUMI.md, patch 12): upstream removed from the title stack here.
+            let removed = self.keyboard_mode_stack.remove(0);
             trace!(
                 "Removing '{removed:?}' from bottom of keyboard mode stack that exceeds its \
                  maximum depth"
@@ -1734,10 +1740,12 @@ impl<T: EventListener> Handler for Term<T> {
         }
     }
 
+    /// Sumi (SUMI.md, patch 12): hyperlinks (OSC 8) are not stored. Sumi's renderer does not
+    /// draw them, and a link on every cell would cost a heap allocation per cell beside the
+    /// history's budget.
     #[inline]
     fn set_hyperlink(&mut self, hyperlink: Option<Hyperlink>) {
-        trace!("Setting hyperlink: {hyperlink:?}");
-        self.grid.cursor.template.set_hyperlink(hyperlink.map(|e| e.into()));
+        trace!("Ignoring hyperlink: {hyperlink:?}");
     }
 
     /// Set a terminal attribute.
@@ -1748,7 +1756,9 @@ impl<T: EventListener> Handler for Term<T> {
         match attr {
             Attr::Foreground(color) => cursor.template.fg = color,
             Attr::Background(color) => cursor.template.bg = color,
-            Attr::UnderlineColor(color) => cursor.template.set_underline_color(color),
+            // Sumi (SUMI.md, patch 12): underline colours (SGR 58) are not stored, as
+            // hyperlinks are not: the renderer does not draw them.
+            Attr::UnderlineColor(_) => {},
             Attr::Reset => {
                 cursor.template.fg = Color::Named(NamedColor::Foreground);
                 cursor.template.bg = Color::Named(NamedColor::Background);
@@ -2377,7 +2387,7 @@ mod tests {
     use crate::grid::{Grid, Scroll};
     use crate::index::{Column, Point, Side};
     use crate::selection::{Selection, SelectionType};
-    use crate::term::cell::{Cell, Flags};
+    use crate::term::cell::{Cell, Flags, MAX_ZEROWIDTH};
     use crate::term::test::TermSize;
     use crate::vte::ansi::{self, CharsetIndex, Handler, StandardCharset};
 
@@ -3051,10 +3061,10 @@ mod tests {
         assert!(term.title_stack.is_empty());
 
         // Title stack doesn't grow infinitely.
-        for _ in 0..4097 {
+        for _ in 0..TITLE_STACK_MAX_DEPTH + 1 {
             term.push_title();
         }
-        assert_eq!(term.title_stack.len(), 4096);
+        assert_eq!(term.title_stack.len(), TITLE_STACK_MAX_DEPTH);
 
         // Title and title stack reset when terminal state is reset.
         term.push_title();
@@ -3073,6 +3083,46 @@ mod tests {
         term.title = Some("Test".into());
         term.set_title(None);
         assert_eq!(term.title, None);
+    }
+
+    // Sumi (SUMI.md, patch 12): a cell keeps at most two marks, however many are printed.
+    #[test]
+    fn sumi_zerowidth_capped() {
+        let size = TermSize::new(5, 2);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        term.input('e');
+        for _ in 0..1000 {
+            term.input('\u{0301}');
+        }
+        let cell = &term.grid[Line(0)][Column(0)];
+        assert_eq!(cell.zerowidth(), Some(&['\u{0301}'; MAX_ZEROWIDTH][..]));
+    }
+
+    // Sumi (SUMI.md, patch 12): hyperlinks and underline colours are not stored, so a cell
+    // printed under them has no extra storage.
+    #[test]
+    fn sumi_no_hyperlink_or_underline_colour() {
+        let size = TermSize::new(5, 2);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        term.set_hyperlink(Some(Hyperlink { id: None, uri: "https://example.org".into() }));
+        term.terminal_attribute(Attr::UnderlineColor(Some(Color::Indexed(1))));
+        term.input('a');
+        let cell = &term.grid[Line(0)][Column(0)];
+        assert!(cell.extra.is_none());
+        assert_eq!(cell.hyperlink(), None);
+        assert_eq!(cell.underline_color(), None);
+    }
+
+    // Sumi (SUMI.md, patch 12): the title stack is shallow, and the keyboard mode stack's
+    // bound no longer takes from it.
+    #[test]
+    fn sumi_title_stack_shallow() {
+        let size = TermSize::new(5, 2);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        for _ in 0..100 {
+            term.push_title();
+        }
+        assert_eq!(term.title_stack.len(), 8);
     }
 
     #[test]

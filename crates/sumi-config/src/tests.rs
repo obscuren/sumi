@@ -1455,6 +1455,55 @@ fn display_marks_is_in_no_view() {
     }
 }
 
+/// D8 and B11 (new-1): the screen service and the system log reach only the nodes listed
+/// here, in every shipped and test configuration. A node's view holds a path when one of its
+/// `ns` entries is the path, inside it or above it. `/svc/display` gives a screen and its
+/// input (`dispd`'s consoles and screen programs); `/svc/log` reads the whole system log, so
+/// a new reader must be added here on purpose.
+#[test]
+fn display_and_log_reach_only_these_nodes() {
+    let holders = |text: &str, path: &str| -> Vec<String> {
+        let config = load(text).unwrap();
+        config
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.view_keeps()
+                    .iter()
+                    .any(|k| inside(path, k) || inside(k, path))
+            })
+            .map(|n| n.name.clone())
+            .collect()
+    };
+    let normal = include_str!("../../../user/conf/services.conf");
+    let test = include_str!("../../../user/testconf/services.conf");
+    let consoles = include_str!("../../../user/testconf/consoles.conf");
+    let screens = [
+        "logscreen",
+        "consoles",
+        "console1",
+        "console2",
+        "console3",
+        "console4",
+        "console5",
+    ];
+    // `apps` keeps `/svc` whole, to bind `/svc` for its children; each child's view holds
+    // only what its own `ns` names, and none names these.
+    let mut with_apps = screens.to_vec();
+    with_apps.push("apps");
+    assert_eq!(holders(normal, "/svc/display"), with_apps);
+    assert_eq!(holders(normal, "/svc/log"), ["apps"]);
+    // The test boot: its supervisor and `selftest`, which keep `/svc` for their checks.
+    assert_eq!(holders(test, "/svc/display"), ["tests", "selftest"]);
+    assert_eq!(holders(test, "/svc/log"), ["tests", "selftest"]);
+    // The consoles boot: the consoles and `markcheck`, a screen program that checks D8; the
+    // system log only to `termtest`, the login service's stand-in (ruling H2).
+    let mut with_markcheck = screens.to_vec();
+    with_markcheck.push("markcheck");
+    assert_eq!(holders(consoles, "/svc/display"), with_markcheck);
+    assert_eq!(holders(consoles, "/svc/log"), ["termtest"]);
+}
+
 #[test]
 fn overlapping_publish_paths_are_refused() {
     // Two nodes publishing one path: the second's `publish` line is named.
@@ -1739,6 +1788,51 @@ fn console_settings_parse() {
     assert_eq!(s.test_crash_key, None);
 }
 
+/// `scrollback` (the final fix wave, ruled (b)): the bytes of a console's history, with `K` or
+/// `M`, from 1 MiB to 256 MiB; the default 20 MiB. Out of range or malformed is an error
+/// naming its line, and the default stands.
+#[test]
+fn console_scrollback_key() {
+    use crate::console::{SCROLLBACK_DEFAULT, SCROLLBACK_MAX, SCROLLBACK_MIN, Settings, parse};
+    assert_eq!(SCROLLBACK_DEFAULT, 20 << 20);
+    assert_eq!((SCROLLBACK_MIN, SCROLLBACK_MAX), (1 << 20, 256 << 20));
+    assert_eq!(Settings::default().scrollback, SCROLLBACK_DEFAULT);
+    for (value, bytes) in [
+        ("20M", 20 << 20),
+        ("1M", 1 << 20),
+        ("256M", 256 << 20),
+        ("1024K", 1 << 20),
+        ("64M", 64 << 20),
+        ("1048576", 1 << 20),
+    ] {
+        let (s, errors) = parse(&format!("scrollback = {value}\n"));
+        assert_eq!(errors, vec![], "{value}");
+        assert_eq!(s.scrollback, bytes, "{value}");
+    }
+    for value in [
+        "1023K",
+        "257M",
+        "0",
+        "0M",
+        "20 M",
+        "20m",
+        "M",
+        "20G",
+        "-1M",
+        "99999999999999999999M",
+        "1.5M",
+    ] {
+        let (s, errors) = parse(&format!("scrollback = {value}\n"));
+        assert_eq!(errors.len(), 1, "{value}: {errors:?}");
+        assert!(
+            errors[0].reason.contains("scrollback"),
+            "{value}: {:?}",
+            errors[0].reason
+        );
+        assert_eq!(s.scrollback, SCROLLBACK_DEFAULT, "{value}");
+    }
+}
+
 /// Every error names its line, and the setting keeps its default (or the value before it):
 /// unknown keys, bad values, a key given twice, a line without `=`. Errors never stop the
 /// rest of the file.
@@ -1831,8 +1925,10 @@ fn shipped_console_conf_loads() {
     assert_eq!(normal.timezone.offset_minutes, 0);
     assert!(!normal.test_log_frames);
     assert_eq!(normal.test_crash_key, None);
+    assert_eq!(normal.scrollback, 20 << 20);
     let (test, errors) = parse(include_str!("../../../user/testconf/console.conf"));
     assert_eq!(errors, vec![]);
+    assert_eq!(test.scrollback, 20 << 20);
     assert!(test.test_log_frames);
     assert_eq!(test.test_crash_key, Some(CrashKey::F11));
 }

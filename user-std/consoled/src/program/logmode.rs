@@ -12,8 +12,6 @@
 //! terminal's; a rebuild redraws the kept records under the filter (a new filter, a new
 //! size).
 
-use std::fmt::Write;
-
 use consoled::logview::{self, Key, LogView};
 use sumi_abi::PANIC_REPORT_MAX;
 use sumi_proto::header::{Header, set_txid};
@@ -237,14 +235,11 @@ impl Console {
             .and_then(|len| channel_write(conn, &buf[..len], &[]));
         match sent {
             Ok(()) => lm.sent = count,
-            // Not told: the next change, or the next attach, tells it. A closed connection
-            // is found when its `PEER_CLOSED` is read.
-            Err(Error::PeerClosed) => {}
-            Err(e) => {
-                let mut said = String::new();
-                let _ = write!(said, "Unseen: {e:?}");
-                self.say(format_args!("{said}"));
-            }
+            // Not told: the next settle tells it (`settle` calls this after every
+            // wake), or the next attach. A full channel is tried again then; a closed
+            // connection is found when its `PEER_CLOSED` is read.
+            Err(Error::PeerClosed | Error::ShouldWait) => {}
+            Err(e) => self.say(format_args!("Unseen: {e:?}")),
         }
     }
 

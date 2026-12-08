@@ -119,3 +119,60 @@ fn scroll_keys() {
     assert_eq!(scroll_key(usage::PAGE_UP, Mods::SHIFT | Mods::CTRL), None);
     assert_eq!(scroll_key(0x04, Mods::SHIFT), None);
 }
+
+/// The history's lines follow the `scrollback` budget (ruled (b)): at the default, 5274 lines
+/// at 1280×800 and 3436 at 1920×1200; twice the budget, about twice the lines; and never more
+/// than `HISTORY_MAX`, nor less than none.
+#[test]
+fn history_lines_follow_the_budget() {
+    use sumi_config::console::{SCROLLBACK_DEFAULT, SCROLLBACK_MAX, SCROLLBACK_MIN};
+    let ((c1, r1), (c2, r2)) = (grid(1280, 770, (8, 19)), grid(1920, 1170, (8, 19)));
+    assert_eq!((c1, r1, c2, r2), (158, 39, 238, 60));
+    assert_eq!(history_lines(c1, r1, SCROLLBACK_DEFAULT), 5274);
+    assert_eq!(history_lines(c2, r2, SCROLLBACK_DEFAULT), 3436);
+    let doubled = history_lines(238, 60, 2 * SCROLLBACK_DEFAULT);
+    assert_eq!(
+        doubled,
+        (40 << 20) / (238 * CELL_BYTES + ROW_BYTES) - 2 * 60 - SPARE_ROWS
+    );
+    assert_eq!(history_lines(160, 40, SCROLLBACK_MAX), HISTORY_MAX);
+    assert_eq!(history_lines(238, 60, SCROLLBACK_MIN), 0);
+    assert_eq!(
+        RowCells::new(238).history(60, 2 * SCROLLBACK_DEFAULT),
+        doubled
+    );
+}
+
+/// The start-time check (ruled (b)): a budget that fits stays, with no warning; one that does
+/// not is halved until it fits, with one warning naming both; none fitting stops at the floor.
+#[test]
+fn fitting_budget_halves_until_it_fits() {
+    const M: usize = 1 << 20;
+    let mut asked = Vec::new();
+    let (b, warning) = fitting_budget(20 * M, 3 * M, |n| {
+        asked.push(n);
+        true
+    });
+    assert_eq!((b, warning), (20 * M, None));
+    assert_eq!(asked, [23 * M]);
+    // Only 20 MiB in all can be had: 64 → 32 → 16.
+    let (b, warning) = fitting_budget(64 * M, 3 * M, |n| n <= 20 * M);
+    assert_eq!(b, 16 * M);
+    assert_eq!(
+        warning.as_deref(),
+        Some("scrollback 64M does not fit; using 16M")
+    );
+    let mut tries = 0;
+    let (b, warning) = fitting_budget(20 * M, 0, |_| {
+        tries += 1;
+        false
+    });
+    assert_eq!(b, BUDGET_FLOOR);
+    assert_eq!(
+        warning.as_deref(),
+        Some("scrollback 20M does not fit; using 256K")
+    );
+    assert!(tries <= 8, "{tries} tries");
+    assert_eq!(size_text(1536 * 1024), "1536K");
+    assert_eq!(size_text(1000), "1000");
+}
