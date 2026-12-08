@@ -442,6 +442,26 @@ Today's services barely allocate across threads, so nothing is needed now. When 
 
 At the console's idle prompt ("waiting for the login service", before `logind` existed), QEMU with `-smp 4` and multi-threaded TCG used **about 270% of the host's CPU, steadily**, measured with `top` a minute after boot. The Mac's fan was audible. Cores do idle with `sti; hlt` (`kernel/src/sched/mod.rs` `idle_loop`), and the 250 Hz periodic timer on each core (`TIMER_HZ`, `kernel/src/arch/x86_64/apic.rs`) cannot explain three busy host cores, so something in Sumi stays busy at an idle prompt. Suspects: a service polling instead of waiting on a port (the console retrying the missing login service, the status-row clock), a loop that yields instead of blocking, or the screen being composed and copied every frame when nothing changed. Find it with a per-thread run-time count (which threads run while idle), then fix it. Afterwards, a tickless idle (no timer tick while a core has nothing to run) cuts the remaining cost; it matters for the Raspberry Pi's power use too.
 
+## Repository layout (owner, 2026-12-08: do it after 7.5)
+
+Today the folders say how code is built (`crates/`, `user/` for `no_std` on stable, `user-std/` for `std` on the nightly), not what it is, and test programs sit among the real ones. Other OS repositories sort by role: SerenityOS (`Kernel/`, `Userland/{Libraries,Services,Applications,Utilities,Shell}`, `Tests/` mirroring the tree), Haiku (`src/{kits,servers,apps,bin,system/kernel}`), Fuchsia (`src/` by area, tests beside the code).
+
+Proposal for Sumi:
+```
+kernel/
+lib/        today's crates/: pure logic, tested on the Mac
+system/     boot core: init, nsd, supervisor, devd, sumi-rt, sumi-sys
+drivers/    i8042, rtc, virtio-blk, …
+services/   dispd, consoled, logind, accountd, privd, ramfsd
+programs/   fude, passwd, sudo, devctl, later kibi, tcc
+tests/      test programs, grouped by the boot that runs them (services/, consoles/, login/)
+demos/      cores, devdemo, echo, hello-std
+conf/  third_party/  xtask/  docs/
+```
+xtask's `Program` entries already say each program's toolchain, so folders need not. To settle first: the two Cargo workspaces (stable and nightly, kept apart for separate lock files) want their members under their own folder; check whether `package.workspace` lets members of both live side by side in `services/` and `programs/`; if not, keep the split one level down (`system/` and `drivers/` are `no_std` anyway).
+
+**When:** after phase 7.5 closes, with no other branch in flight, because every open branch conflicts with the moves. One change: `git mv`, both workspace member lists, xtask paths, and every path in specs, plans and `docs/invariants.md` (its `file:line` references), checked with a grep for the old folder names.
+
 ## Emergency keys and a stuck screen (owner, 2026-12-08: "the best thing we can have in case the system is crashing")
 
 Sumi's version of Linux's Magic SysRq (Alt+SysRq+letter, handled by the Linux kernel before any program sees it, so it works when the whole desktop is frozen). Linux's famous sequence is R-E-I-S-U-B: take back the keyboard, end processes politely, then by force, write data to disk, make disks read-only, reboot.
