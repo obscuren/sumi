@@ -128,8 +128,9 @@ impl Borrow {
         }
     }
 
-    /// `PRESENT` of buffer `i`, whole.
-    fn present(&self, i: usize) -> Result<(), String> {
+    /// `PRESENT` of buffer `i`, whole; `false` when the channel was already closed (the
+    /// screen was taken back between two frames: the borrow is over, not failed).
+    fn present(&self, i: usize) -> Result<bool, String> {
         let mut buf = [0u8; 64];
         let len = Present {
             buffer: i as u8,
@@ -137,7 +138,11 @@ impl Borrow {
         }
         .encode(&mut buf)
         .map_err(|s| format!("Present: {}", StatusName(s)))?;
-        channel_write(self.control, &buf[..len], &[]).map_err(|e| format!("Present: {e:?}"))
+        match channel_write(self.control, &buf[..len], &[]) {
+            Ok(()) => Ok(true),
+            Err(Error::PeerClosed) => Ok(false),
+            Err(e) => Err(format!("Present: {e:?}")),
+        }
     }
 
     /// Waits for `PRESENTED` or the end, logging `lost` and `regained` meanwhile.
@@ -173,7 +178,9 @@ fn frames(b: &mut Borrow, frames: Option<u32>, log_first: bool) -> Result<bool, 
     while frames.is_none_or(|n| frame < n) {
         let i = (frame % 2) as usize;
         b.draw(i, frame, HEIGHT as usize);
-        b.present(i)?;
+        if !b.present(i)? {
+            return Ok(true);
+        }
         match b.next()? {
             Control::Presented => {}
             Control::Ended => return Ok(true),
