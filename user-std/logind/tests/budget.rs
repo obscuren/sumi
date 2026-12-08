@@ -1,20 +1,22 @@
 //! `logind`'s job holds its own process and one session a console (ruling T4-I3): in the
 //! shipped and the login boot's configurations, the five sessions' caps and `logind`'s own
 //! share sum to at most `logind`'s cap, in frames and in kernel bytes; its own share is at
-//! least twice what it was measured to need, and its job reserves it at `init`; and each
-//! session can still start its shell and run programs.
+//! least twice what it was measured to need; its job reserves its own share and every
+//! console's session start at `init` (final review I1), each start held by a console's slot;
+//! and each session can still start its shell and run programs.
 
 use logind::budget::{
-    CONSOLES, MEASURED_KERNEL_BYTES, OWN_FRAMES, OWN_KERNEL_BYTES, own_frames_needed,
-    session_limits,
+    CONSOLES, MEASURED_KERNEL_BYTES, OWN_FRAMES, OWN_KERNEL_BYTES, PROGRAM_PAGES_MAX,
+    RESERVE_FRAMES, RESERVE_KERNEL_BYTES, SHELL_RESERVE_FRAMES, SHELL_RESERVE_KERNEL_BYTES,
+    START_FRAMES, START_KERNEL_BYTES, own_frames_needed, session_limits, slot_limits,
 };
 use sumi_abi::JobLimits;
 use sumi_config::Amount;
 
-/// The least a session's job must be able to hold: its shell's leaf reserve (512 frames,
-/// 256 KiB) and room to run programs beside it (16 MiB, 1 MiB of kernel heap).
-const SESSION_FRAMES_MIN: u64 = 512 + 4096;
-const SESSION_KERNEL_BYTES_MIN: u64 = (256 << 10) + (1 << 20);
+/// The least a session's job must be able to hold: its start (the shell's leaf reserve and
+/// its probe) and room to run programs beside it (16 MiB, 1 MiB of kernel heap).
+const SESSION_FRAMES_MIN: u64 = START_FRAMES + 4096;
+const SESSION_KERNEL_BYTES_MIN: u64 = START_KERNEL_BYTES + (1 << 20);
 
 fn exact(a: Option<Amount>, what: &str) -> u64 {
     match a {
@@ -23,10 +25,18 @@ fn exact(a: Option<Amount>, what: &str) -> u64 {
     }
 }
 
-// Its own share is at least twice what it was measured to need; the kernel heap's moment past
-// the measured peak (a spawn's objects) is a few pages.
+// Its own share is at least twice what it was measured to need. Its kernel heap's moment past
+// the measured peak is a spawn: `process_spawn` copies the whole program into the caller's
+// kernel heap (task 4 re-review N3), at most `PROGRAM_PAGES_MAX` pages, with room besides.
 const _: () = assert!(OWN_FRAMES >= 2 * own_frames_needed());
-const _: () = assert!(OWN_KERNEL_BYTES >= 4 * MEASURED_KERNEL_BYTES + (1 << 20));
+const _: () =
+    assert!(OWN_KERNEL_BYTES >= 4 * MEASURED_KERNEL_BYTES + PROGRAM_PAGES_MAX * 4096 + (256 << 10));
+// A console's start is its shell's leaf reserve and its probe's room; the reserve is
+// `logind`'s own share and every console's start.
+const _: () = assert!(START_FRAMES > SHELL_RESERVE_FRAMES);
+const _: () = assert!(START_KERNEL_BYTES > SHELL_RESERVE_KERNEL_BYTES);
+const _: () = assert!(RESERVE_FRAMES == OWN_FRAMES + CONSOLES * START_FRAMES);
+const _: () = assert!(RESERVE_KERNEL_BYTES == OWN_KERNEL_BYTES + CONSOLES * START_KERNEL_BYTES);
 
 #[test]
 fn sessions_and_logind_fit_its_cap() {
@@ -52,15 +62,15 @@ fn sessions_and_logind_fit_its_cap() {
             kernel_bytes: exact(l.kernel_bytes, "kernel_bytes"),
             ..JobLimits::UNLIMITED
         };
-        // Its own share is reserved at `init`.
+        // Its own share and every console's start are reserved at `init` (final review I1).
         assert_eq!(
             exact(l.reserve_frames, "reserve_frames"),
-            OWN_FRAMES,
+            RESERVE_FRAMES,
             "{name}"
         );
         assert_eq!(
             exact(l.reserve_kernel_bytes, "reserve_kernel_bytes"),
-            OWN_KERNEL_BYTES,
+            RESERVE_KERNEL_BYTES,
             "{name}"
         );
         let s = session_limits(&cap);
@@ -73,5 +83,18 @@ fn sessions_and_logind_fit_its_cap() {
         assert!(s.kernel_bytes >= SESSION_KERNEL_BYTES_MIN, "{name}");
         assert_eq!(s.max_priority, 16);
         assert_eq!((s.reserve_frames, s.reserve_kernel_bytes), (0, 0));
+        // A console's slot: a session's caps, and its start reserved; the five slots' reserves
+        // and `logind`'s own share fit its reserve, which fits its cap.
+        let slot = slot_limits(&cap);
+        assert_eq!((slot.frames, slot.kernel_bytes), (s.frames, s.kernel_bytes));
+        assert_eq!(slot.max_priority, s.max_priority);
+        assert_eq!(
+            (slot.reserve_frames, slot.reserve_kernel_bytes),
+            (START_FRAMES, START_KERNEL_BYTES)
+        );
+        assert!(
+            slot.reserve_frames <= slot.frames && slot.reserve_kernel_bytes <= slot.kernel_bytes
+        );
+        assert!(RESERVE_FRAMES <= cap.frames && RESERVE_KERNEL_BYTES <= cap.kernel_bytes);
     }
 }

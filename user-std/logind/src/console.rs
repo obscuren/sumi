@@ -124,7 +124,7 @@ impl Console {
             job_txid: 0,
             dialogue: Dialogue::new(n),
             timer: None,
-            line: Zeroizing::new(Vec::new()),
+            line: Zeroizing::new(Vec::with_capacity(LINE_MAX)),
             stdin_watched: false,
             modes: None,
             held: Vec::new(),
@@ -362,7 +362,12 @@ impl Logind {
             let actions = match fed {
                 Fed::Start => c.dialogue.step(Input::Start),
                 Fed::Line(line) => c.dialogue.step(Input::Line(&line)),
-                Fed::Interrupt => c.dialogue.step(Input::Interrupt),
+                Fed::Interrupt => {
+                    // A partial line (perhaps part of a password, ended by Ctrl+D) is not the
+                    // start of the next name (task 4 review M3).
+                    c.line = Zeroizing::new(Vec::with_capacity(LINE_MAX));
+                    c.dialogue.step(Input::Interrupt)
+                }
                 Fed::Verified { check, verdict } => {
                     c.dialogue.step(Input::Verified { check, verdict })
                 }
@@ -388,7 +393,10 @@ impl Logind {
             match stream_read(stdin, &mut byte) {
                 Ok(1) => {
                     if byte[0] == b'\n' {
-                        let line = std::mem::replace(&mut c.line, Zeroizing::new(Vec::new()));
+                        let line = std::mem::replace(
+                            &mut c.line,
+                            Zeroizing::new(Vec::with_capacity(LINE_MAX)),
+                        );
                         return Ok(Some(line));
                     }
                     if c.line.len() < LINE_MAX {
@@ -421,6 +429,10 @@ impl Logind {
                 };
                 let ticket = c.ticket;
                 self.marks(encode(|b| SetMark { ticket, mark }.encode(b)));
+            }
+            Action::NoUser => {
+                let ticket = c.ticket;
+                self.marks(encode(|b| SetUser { ticket, name: "" }.encode(b)));
             }
             Action::Echo(on) => {
                 let tty = c.term.as_ref()?.tty;
@@ -458,11 +470,7 @@ impl Logind {
                     password: &password.0,
                 }
                 .encode(&mut buf);
-                let check = Check {
-                    id,
-                    check,
-                    name: Zeroizing::new(name),
-                };
+                let check = Check { id, check, name };
                 // A name or password too long for the request is simply wrong.
                 let refused = match encoded {
                     Err(_) => Verdict::Denied { known: false },
@@ -506,7 +514,7 @@ impl Logind {
                 }
             }
             Action::Flush => {
-                c.line = Zeroizing::new(Vec::new());
+                c.line = Zeroizing::new(Vec::with_capacity(LINE_MAX));
                 if let Some(t) = &c.term {
                     let mut scratch = Zeroizing::new([0u8; 256]);
                     while matches!(stream_read(t.stdin, &mut scratch[..]), Ok(n) if n > 0) {}
@@ -528,8 +536,13 @@ impl Logind {
     /// its name (ruling T4-I1).
     pub fn check_answered(&mut self, check: Check, reply: Result<Vec<u8>, String>) {
         let verdict = match reply {
-            Ok(reply) => match VerifyReply::decode(&reply) {
-                Ok(v) => {
+            // Accepted only with the status `OK` and a reply that decodes (task 4 review M4:
+            // the body alone does not say the header's status).
+            Ok(reply) => match VerifyReply::decode(&reply)
+                .ok()
+                .filter(|_| status_of(&reply) == OK)
+            {
+                Some(v) => {
                     let sessions = self.per_user.get(&v.user.uid).copied().unwrap_or(0);
                     Verdict::Accepted {
                         account: Account {
@@ -543,7 +556,7 @@ impl Logind {
                         sessions,
                     }
                 }
-                Err(_) => match status_of(&reply) {
+                None => match status_of(&reply) {
                     s if s == from_error(Error::AccessDenied) => Verdict::Denied { known: false },
                     s => Verdict::Failed {
                         why: format!("{}", StatusName(s)),

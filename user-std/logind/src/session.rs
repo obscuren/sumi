@@ -1,8 +1,11 @@
 //! A login session (consoles spec §16.4, §17; plan 7d Task 4): one app.
 //!
-//! - **Its jobs** (rulings K18, T4-I3): the session's job is made in `logind`'s with
-//!   `JOB_NEW_APP` (a new app, whose id is the job's), with the priority ceiling 16 and a fifth
-//!   of what `logind`'s caps in force leave past `logind`'s own share
+//! - **Its jobs** (rulings K18, T4-I3; final review I1): the session's job is made with
+//!   `JOB_NEW_APP` (a new app, whose id is the job's) inside a free console *slot*, one of five
+//!   jobs `logind` makes at its start in its own job, each with a session's caps and a
+//!   session's start reserved ([`logind::budget::slot_limits`]): what one session spends
+//!   never spends another console's start. The session's job has the priority ceiling 16 and
+//!   a fifth of what `logind`'s caps in force leave past `logind`'s own share
 //!   ([`logind::budget::session_limits`]: one session a console, five consoles); the shell
 //!   runs in a leaf job inside it with a reserve of 512 frames and 256 KiB of kernel heap, and
 //!   the rest of the session's cap is for the pipelines the shell makes in the session's job,
@@ -35,7 +38,9 @@ use std::os::sumi::handle::{FromRawHandle, OwnedHandle};
 use std::os::sumi::process::{ChildExt, CommandExt};
 use std::process::{Child, Command, Stdio};
 
-use logind::budget::session_limits;
+use logind::budget::{
+    CONSOLES, SHELL_RESERVE_FRAMES, SHELL_RESERVE_KERNEL_BYTES, session_limits, slot_limits,
+};
 use logind::dialogue::Account;
 use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits, LOG_ERROR, LOG_INFO, SpawnIdentity};
 use sumi_proto::NOT_FOUND;
@@ -50,9 +55,6 @@ use sumi_rt::{
 use crate::console::{Console, K_PROBE, K_SHELL, Term};
 use crate::program::{Logind, NS_NS, close, encode};
 
-/// The shell's leaf job's reserves (decided: as a supervisor's own leaf).
-const SHELL_RESERVE_FRAMES: u64 = 512;
-const SHELL_RESERVE_KERNEL_BYTES: u64 = 256 << 10;
 /// The paths a session's view keeps.
 const KEEP: &[&str] = &[
     "/boot",
@@ -84,6 +86,8 @@ pub struct Session {
     pub uid: u32,
     /// The session's job (`APP_JOB_RIGHTS`), killed at the end.
     job: Handle,
+    /// The console slot it was made in (an index of `Logind::slots`), freed at the end.
+    slot: Option<usize>,
     /// The shell's leaf job and the account, until the shell starts.
     starting: Option<(Handle, Account)>,
     /// The shell, once started (dropping it closes its process handle).
@@ -169,19 +173,51 @@ impl Logind {
         }
     }
 
-    /// The session's job and the shell's leaf job in it.
-    fn session_jobs(&self) -> Result<(Handle, Handle), String> {
+    /// Makes the console slots (final review I1; [`logind::budget`]): one job a console in
+    /// `logind`'s, each with a session's start reserved. A slot that cannot be made is logged,
+    /// and its console's session is made in `logind`'s job as it stands.
+    pub fn make_slots(&mut self) {
+        let in_force = match job_info(self.job) {
+            Ok(l) => l,
+            Err(e) => {
+                self.log_at(LOG_ERROR, format_args!("no session slots: job_info: {e:?}"));
+                return;
+            }
+        };
+        let limits = slot_limits(&in_force);
+        for _ in 0..CONSOLES {
+            match job_create(self.job, &limits, 0) {
+                Ok(slot) => self.slots.push((slot, false)),
+                Err(e) => {
+                    self.log_at(LOG_ERROR, format_args!("a session slot: {e:?}"));
+                    return;
+                }
+            }
+        }
+        self.say(format_args!("{} session slots reserved", self.slots.len()));
+    }
+
+    /// The session's job (in a free slot, whose index it gives, else in `logind`'s job) and
+    /// the shell's leaf job in it.
+    fn session_jobs(&mut self) -> Result<(Handle, Option<usize>, Handle), String> {
         let in_force = job_info(self.job).map_err(|e| format!("job_info: {e:?}"))?;
         let limits = session_limits(&in_force);
+        let slot = self.slots.iter().position(|&(_, busy)| !busy);
+        let parent = slot.map_or(self.job, |i| self.slots[i].0);
         let session =
-            job_create(self.job, &limits, JOB_NEW_APP).map_err(|e| format!("job: {e:?}"))?;
+            job_create(parent, &limits, JOB_NEW_APP).map_err(|e| format!("job: {e:?}"))?;
         let leaf = JobLimits {
             reserve_frames: SHELL_RESERVE_FRAMES,
             reserve_kernel_bytes: SHELL_RESERVE_KERNEL_BYTES,
             ..JobLimits::UNLIMITED
         };
         match job_create(session, &leaf, 0) {
-            Ok(leaf) => Ok((session, leaf)),
+            Ok(leaf) => {
+                if let Some(i) = slot {
+                    self.slots[i].1 = true;
+                }
+                Ok((session, slot, leaf))
+            }
             Err(e) => {
                 let _ = job_kill(session);
                 close(&[session]);
@@ -308,7 +344,7 @@ impl Logind {
             );
             l.end(id);
         };
-        let (job, leaf) = match self.session_jobs() {
+        let (job, slot, leaf) = match self.session_jobs() {
             Ok(j) => j,
             Err(why) => return fail(self, why),
         };
@@ -325,6 +361,7 @@ impl Logind {
             Err(why) => {
                 let _ = job_kill(job);
                 close(&[job, leaf]);
+                self.free_slot(slot);
                 return fail(self, format!("the probe: {why}"));
             }
         };
@@ -335,6 +372,7 @@ impl Logind {
             name: account.name.clone(),
             uid: account.uid,
             job,
+            slot,
             starting: Some((leaf, account)),
             shell: None,
             app: None,
@@ -431,6 +469,7 @@ impl Logind {
     pub fn session_ended(&mut self, c: &Console, s: Session) {
         let _ = job_kill(s.job);
         close(&[s.job]);
+        self.free_slot(s.slot);
         if let Some(probe) = s.probe {
             close(&[probe]);
         }
@@ -447,5 +486,12 @@ impl Logind {
         self.log_at(LOG_INFO, format_args!("session {} ended", s.number));
         let ticket = c.ticket;
         self.marks(encode(|b| SetUser { ticket, name: "" }.encode(b)));
+    }
+
+    /// The slot `slot` (if any) is free for the next session.
+    fn free_slot(&mut self, slot: Option<usize>) {
+        if let Some(entry) = slot.and_then(|i| self.slots.get_mut(i)) {
+            entry.1 = false;
+        }
     }
 }
