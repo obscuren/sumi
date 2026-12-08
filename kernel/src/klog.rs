@@ -25,6 +25,8 @@
 //! at [`Level::Debug`] go to serial and the ring, never to the screen.
 
 use core::fmt::{self, Write};
+#[cfg(feature = "ktest")]
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use sumi_abi::{LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK, LOG_TAG_MAX, LOG_TEXT_MAX, LOG_WARN};
@@ -177,10 +179,15 @@ impl fmt::Write for Width {
 }
 
 struct Sink {
+    /// The console the log is drawn on; `None` without a framebuffer, and while a display
+    /// manager holds the screen ([`hand_over_screen`]).
     console: Option<TextConsole<'static>>,
     /// While `capture` runs: every line logged, as `<tag> <message>\n`.
     #[cfg(feature = "ktest")]
     capture: Option<alloc::string::String>,
+    /// Every cell drawn on the screen since boot, across consoles ([`screen_cells`]).
+    #[cfg(feature = "ktest")]
+    cells: usize,
 }
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -189,27 +196,82 @@ static SINK: IrqSpinLock<Sink> = IrqSpinLock::new(Sink {
     console: None,
     #[cfg(feature = "ktest")]
     capture: None,
+    #[cfg(feature = "ktest")]
+    cells: 0,
 });
+
+/// Whether a display manager holds the screen: set by [`hand_over_screen`] (with the console
+/// gone), cleared by the one [`take_screen_back`] that rebuilds the console.
+static HANDED_OVER: AtomicBool = AtomicBool::new(false);
+
+/// How many times the screen was handed over (ktest builds), so a test can tell that no
+/// take-back came between two looks.
+#[cfg(feature = "ktest")]
+static HAND_OVERS: AtomicU64 = AtomicU64::new(0);
 
 /// The kernel's own mapping of the framebuffer, kept for the kernel's lifetime apart from the
 /// console, so that a panic can always take the screen back ([`panic_print`]).
 ///
-/// Phase 7 hands the framebuffer to a display manager and takes the console away
-/// (`SINK.console` becomes `None`). That handover must leave this mapping in place: a panic
-/// always takes the screen back through it.
+/// A display manager's claim (`object::framebuffer`) takes the console away
+/// ([`hand_over_screen`]: `SINK.console` becomes `None`) and leaves this mapping in place:
+/// nothing ever unmaps it, so a panic always takes the screen back through it, and so does
+/// [`take_screen_back`] when the claim ends.
 #[derive(Clone, Copy)]
-struct KeptFramebuffer {
+pub struct KeptFramebuffer {
     /// Virtual address of the kernel's (Limine's HHDM) mapping, 4-byte aligned.
-    address: usize,
-    width: usize,
-    height: usize,
+    pub address: usize,
+    /// Its physical address (the HHDM address less the HHDM's offset).
+    pub phys: u64,
+    /// Bytes of pixels: the pitch times the height.
+    pub size: u64,
+    pub width: usize,
+    pub height: usize,
     /// Pixels per row (the pitch / 4).
-    stride: usize,
-    format: PixelFormat,
+    pub stride: usize,
+    pub format: PixelFormat,
 }
 
 /// Set once by [`init`] when a supported framebuffer exists; never cleared.
 static KEPT_FRAMEBUFFER: spin::Once<KeptFramebuffer> = spin::Once::new();
+
+/// The framebuffer the kernel keeps (B8), if the bootloader gave it a usable one: for the
+/// framebuffer object (`object::framebuffer`).
+pub fn kept_framebuffer() -> Option<KeptFramebuffer> {
+    KEPT_FRAMEBUFFER.get().copied()
+}
+
+/// The framebuffer `fb` as the kernel keeps it, if it can draw on it: 32 bits per pixel with
+/// 8-bit channels, a pitch of whole pixels, a mapping 4-byte aligned in the HHDM, a size that
+/// fits, and the surface contract [`Framebuffer::validate`] checks. `None` is treated as no
+/// framebuffer (serial only).
+///
+/// [`Framebuffer::validate`]: crate::boot::Framebuffer::validate
+fn usable(fb: &crate::boot::Framebuffer, hhdm: u64) -> Option<KeptFramebuffer> {
+    let ok = fb.bpp == 32
+        && fb.red_mask_size == 8
+        && fb.green_mask_size == 8
+        && fb.blue_mask_size == 8
+        && fb.pitch.is_multiple_of(4)
+        && fb.validate()
+        && (fb.address as usize).is_multiple_of(4);
+    if !ok {
+        return None;
+    }
+    let fits = |v: u64| u32::try_from(v).ok().map(|v| v as usize);
+    Some(KeptFramebuffer {
+        address: fb.address as usize,
+        phys: (fb.address as u64).checked_sub(hhdm)?,
+        size: fb.pitch.checked_mul(fb.height)?,
+        width: fits(fb.width)?,
+        height: fits(fb.height)?,
+        stride: fits(fb.pitch / 4)?,
+        format: PixelFormat {
+            red_shift: fb.red_mask_shift,
+            green_shift: fb.green_mask_shift,
+            blue_shift: fb.blue_mask_shift,
+        },
+    })
+}
 
 impl KeptFramebuffer {
     /// Paints the whole screen in the terminal background (the padding too, not just the text
@@ -311,31 +373,9 @@ pub fn init() {
     if INITIALIZED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let kept = crate::boot::framebuffer().and_then(|fb| {
-        let ok = fb.bpp == 32
-            && fb.red_mask_size == 8
-            && fb.green_mask_size == 8
-            && fb.blue_mask_size == 8
-            && fb.pitch % 4 == 0;
-        if !ok {
-            return None;
-        }
-        assert!(
-            (fb.address as usize).is_multiple_of(4),
-            "klog: framebuffer not 4-byte aligned"
-        );
-        Some(*KEPT_FRAMEBUFFER.call_once(|| KeptFramebuffer {
-            address: fb.address as usize,
-            width: fb.width as usize,
-            height: fb.height as usize,
-            stride: (fb.pitch / 4) as usize,
-            format: PixelFormat {
-                red_shift: fb.red_mask_shift,
-                green_shift: fb.green_mask_shift,
-                blue_shift: fb.blue_mask_shift,
-            },
-        }))
-    });
+    let kept = crate::boot::framebuffer()
+        .and_then(|fb| usable(fb, crate::boot::hhdm_offset()))
+        .map(|fb| *KEPT_FRAMEBUFFER.call_once(|| fb));
     // SAFETY: `init` runs at most once (INITIALIZED guard), so this is the only console over the
     // mapping, owned by the SINK lock from here on (the panic path's is the one exception, see
     // `KeptFramebuffer::console`).
@@ -521,13 +561,79 @@ fn emit_line(nanos: u64, tag: &str, text: &str, status: Option<Status>, on_scree
 
     write_line(&mut SerialOut, nanos, tag, args, status);
     if on_screen && let Some(con) = sink.console.as_mut() {
+        #[cfg(feature = "ktest")]
+        let before = con.cells_drawn();
         write_line(con, nanos, tag, args, status);
+        #[cfg(feature = "ktest")]
+        {
+            let drawn = con.cells_drawn().wrapping_sub(before);
+            sink.cells += drawn;
+        }
     }
 
     #[cfg(feature = "ktest")]
     if let Some(buf) = sink.capture.as_mut() {
         let _ = writeln!(buf, "{tag} {text}");
     }
+}
+
+/// Hands the screen to a display manager (`object::framebuffer`'s claim): the console goes,
+/// so the kernel draws no more log lines on the screen; they still go to serial and the log
+/// ring. The kernel's own mapping stays ([`KeptFramebuffer`], B8): nothing here unmaps it.
+/// Takes the log lock, so a line being drawn is finished first.
+pub fn hand_over_screen() {
+    let mut sink = SINK.lock();
+    sink.console = None;
+    HANDED_OVER.store(true, Ordering::SeqCst);
+    #[cfg(feature = "ktest")]
+    HAND_OVERS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Takes the screen back from a display manager whose claim ended (`object::framebuffer`'s
+/// `release`, once the claimed object died, so no mapping of it is left): a fresh console over
+/// the kernel's own mapping, the whole screen cleared, then the warning
+/// `fb  display manager ended; the kernel draws the log again`. Does nothing unless the screen
+/// was handed over. Clearing the screen is the screen's size of work, done before the log lock
+/// is taken, so interrupts stay off only to install the console.
+pub fn take_screen_back() {
+    let Some(fb) = KEPT_FRAMEBUFFER.get() else {
+        return;
+    };
+    // Only one caller gets past this for each hand-over, so at most one console is built.
+    if !HANDED_OVER.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    // SAFETY: the claimed object is gone with its last mapping (and the claim is not free
+    // until this returns, so no new one exists), and the sink has no console: no other live
+    // view of the pixels is used while this one is but the panic path's, which draws only once
+    // every other core is halted (see `KeptFramebuffer::console`).
+    let console = unsafe { fb.console() };
+    SINK.lock().console = Some(console);
+    log(
+        Level::Warn,
+        "fb",
+        format_args!("display manager ended; the kernel draws the log again"),
+    );
+}
+
+/// Whether a display manager holds the screen (ktest builds).
+#[cfg(feature = "ktest")]
+pub fn screen_handed_over() -> bool {
+    HANDED_OVER.load(Ordering::SeqCst)
+}
+
+/// How many times the screen has been handed over since boot (ktest builds).
+#[cfg(feature = "ktest")]
+pub fn hand_overs() -> u64 {
+    HAND_OVERS.load(Ordering::SeqCst)
+}
+
+/// Every cell the log has drawn on the screen since boot, across consoles (ktest builds);
+/// `None` without a framebuffer.
+#[cfg(feature = "ktest")]
+pub fn screen_cells() -> Option<usize> {
+    KEPT_FRAMEBUFFER.get()?;
+    Some(SINK.lock().cells)
 }
 
 /// Runs `f` and returns every line logged meanwhile (by any thread), each as
@@ -771,9 +877,72 @@ mod tests {
     });
 
     ktest!(should_panic(expected = "panic after the console was handed over") panic_after_console_handover, {
-        // What phase 7's handover of the framebuffer to a display manager will do.
-        SINK.lock().console = None;
+        // What a display manager's claim of the screen does (B8: the kept mapping stays).
+        hand_over_screen();
+        assert!(SINK.lock().console.is_none());
         panic!("panic after the console was handed over");
+    });
+
+    ktest!(invalid_framebuffer_is_none, {
+        // The surface contract (`boot::Framebuffer::validate`): a framebuffer that breaks it is
+        // no framebuffer to the kernel (serial only), as one of another depth is.
+        use crate::boot::Framebuffer;
+        let hhdm = crate::boot::hhdm_offset();
+        let address = hhdm + 0x8000_0000;
+        let good = Framebuffer::for_test(address, 1280, 800, 1280 * 4, [16, 8, 0]);
+        assert!(good.validate());
+        let kept = usable(&good, hhdm).expect("a good contract is kept");
+        assert_eq!(
+            (kept.phys, kept.size, kept.stride),
+            (0x8000_0000, 1280 * 4 * 800, 1280)
+        );
+        for (what, fb) in [
+            (
+                "width past the stride",
+                Framebuffer::for_test(address, 1281, 800, 1280 * 4, [16, 8, 0]),
+            ),
+            (
+                "two equal shifts",
+                Framebuffer::for_test(address, 1280, 800, 1280 * 4, [16, 16, 0]),
+            ),
+            (
+                "a shift of 3",
+                Framebuffer::for_test(address, 1280, 800, 1280 * 4, [16, 8, 3]),
+            ),
+            (
+                "a shift past 24",
+                Framebuffer::for_test(address, 1280, 800, 1280 * 4, [32, 8, 0]),
+            ),
+            (
+                "no room inside the padding across",
+                Framebuffer::for_test(
+                    address,
+                    2 * BOOT_LOG_PADDING_X_PX as u64,
+                    800,
+                    1280 * 4,
+                    [16, 8, 0],
+                ),
+            ),
+            (
+                "no room inside the padding down",
+                Framebuffer::for_test(
+                    address,
+                    1280,
+                    2 * BOOT_LOG_PADDING_Y_PX as u64,
+                    1280 * 4,
+                    [16, 8, 0],
+                ),
+            ),
+        ] {
+            assert!(!fb.validate(), "{what}");
+            assert!(usable(&fb, hhdm).is_none(), "{what}");
+        }
+        // Not 32 bits per pixel, or a pitch of part pixels: not kept either.
+        let mut deep = Framebuffer::for_test(address, 1280, 800, 1280 * 4, [16, 8, 0]);
+        deep.bpp = 24;
+        assert!(usable(&deep, hhdm).is_none());
+        let odd = Framebuffer::for_test(address, 1280, 800, 1280 * 4 + 2, [16, 8, 0]);
+        assert!(usable(&odd, hhdm).is_none());
     });
 
     ktest!(capture_collects_lines, {

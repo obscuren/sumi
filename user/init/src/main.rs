@@ -340,6 +340,9 @@ fn main() -> i64 {
     };
     // The system log's source: passed on only to direct children granted `log_source`.
     let log_source = boot.take("log_source");
+    // The framebuffer (when the kernel has one): passed on only to direct children granted
+    // `framebuffer` (the display manager).
+    let framebuffer = boot.take("framebuffer");
     let bytes = match map_initrd(initrd) {
         Ok(b) => b,
         Err(e) => {
@@ -402,6 +405,7 @@ fn main() -> i64 {
         hardware_authority: Some(hardware),
         identity_authority: Some(identity),
         log_source,
+        framebuffer,
         elf: Some(&elf),
     };
     let mut children = match Children::new(nodes, false, CHILDREN_KEY) {

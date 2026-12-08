@@ -21,8 +21,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use sumi_abi::{
-    APP_JOB_RIGHTS, HARDWARE_AUTHORITY_RIGHTS, JOB_NEW_APP, JOB_RIGHTS, JobLimits,
-    LOG_SOURCE_RIGHTS,
+    APP_JOB_RIGHTS, FRAMEBUFFER_RIGHTS, HARDWARE_AUTHORITY_RIGHTS, JOB_NEW_APP, JOB_RIGHTS,
+    JobLimits, LOG_SOURCE_RIGHTS,
 };
 use sumi_config::{
     DEFAULT_CHILD_SHARE, Grant, Kind, Node, SELF_RESERVE_FRAMES, SELF_RESERVE_KERNEL_BYTES,
@@ -92,6 +92,9 @@ pub struct Ctx<'a> {
     /// The log source it may pass to its direct children (`init` only): the grant
     /// `log_source`, from which a child makes readers of the system log.
     pub log_source: Option<Handle>,
+    /// The framebuffer it may pass to its direct children (`init` only): the grant
+    /// `framebuffer`, through which a child (the display manager) claims the screen.
+    pub framebuffer: Option<Handle>,
     /// Where programs come from instead of `/boot` (`init`, which serves `/boot` itself and so
     /// cannot ask itself while it waits): a memory object holding the file at a `/boot` path.
     pub elf: Option<&'a ProgramSource<'a>>,
@@ -481,6 +484,12 @@ fn start_steps(
             ctx.log_source,
             LOG_SOURCE_RIGHTS,
             "log_source",
+        ),
+        (
+            Grant::Framebuffer,
+            ctx.framebuffer,
+            FRAMEBUFFER_RIGHTS,
+            "framebuffer",
         ),
     ] {
         if node.grants.contains(&grant) {

@@ -3,9 +3,10 @@
 //! framebuffer, under TCG, with `sumi-blit` built for ring 3 (`x86_64-unknown-none`: soft
 //! float, no SSE).
 //!
-//! Bootstrap: `debug_log`; `fb`, a memory object over the framebuffer (`READ | WRITE | MAP`);
-//! `info`, a channel end holding one message: the screen's width, height and stride (pixels
-//! per row), three little-endian `u32`s.
+//! Bootstrap: `debug_log`; `framebuffer`, the framebuffer object, through which it claims the
+//! screen as `dispd` will (`framebuffer_claim`: a memory object over the framebuffer, and the
+//! screen's width, height and stride in pixels). While it holds the claim the kernel draws no
+//! log lines on the screen, so none can spoil a copy's CRC.
 //!
 //! Each case runs [`RUNS`] times; the median goes on one line, in ms with one decimal:
 //! `blit_cost  frame 1920x1170 N ms; line 1920x17 N ms; scroll N ms; x6 320x200 N ms; x6
@@ -25,7 +26,7 @@
 //! once into the source object (the two ×6 cases; pre-flight ruling F16).
 //!
 //! Exit codes: 0 every copy matched; 1 a copy's CRC did not match (the case is logged); 2 a
-//! bootstrap handle missing; 3 no `info` message, or a malformed one; 4 the screen is smaller
+//! bootstrap handle missing; 3 the claim of the screen failed; 4 the screen is smaller
 //! than 1920×1200 or its stride narrower than its width; 5 a memory object could not be made or
 //! mapped.
 #![no_std]
@@ -35,8 +36,7 @@ use core::fmt;
 
 use sumi_blit::{Rect, copy_rect, crc32, scale_blit, scale_blit_indexed};
 use sumi_rt::{
-    Handle, MAP_WRITE, MsgInfo, bootstrap, channel_read_blocking, clock_get, debug_format,
-    vm::map_anywhere, vmo_create,
+    MAP_WRITE, bootstrap, clock_get, debug_format, framebuffer_claim, vm::map_anywhere, vmo_create,
 };
 
 /// The screen's width, and the area above the status row (spec §6.3): 1920×1170.
@@ -83,18 +83,6 @@ fn median(mut copy: impl FnMut()) -> Ms {
     Ms(times[RUNS / 2])
 }
 
-/// The screen's width, height and stride from the `info` message.
-fn screen_info(info: Handle) -> Option<(u32, u32, u32)> {
-    let mut bytes = [0u8; 12];
-    let mut msg = MsgInfo::default();
-    channel_read_blocking(info, &mut bytes, &mut [], &mut msg).ok()?;
-    if msg.bytes != 12 {
-        return None;
-    }
-    let word = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-    Some((word(0), word(4), word(8)))
-}
-
 /// Maps a fresh memory object of `bytes` writable; its address.
 fn fresh(bytes: u64) -> Option<u64> {
     let vmo = vmo_create(bytes).ok()?;
@@ -109,14 +97,13 @@ fn pattern(i: usize, seed: u32) -> u32 {
 #[unsafe(no_mangle)]
 fn main() -> i64 {
     let mut boot = bootstrap();
-    let (Some(log), Some(fb), Some(info)) =
-        (boot.take("debug_log"), boot.take("fb"), boot.take("info"))
-    else {
+    let (Some(log), Some(framebuffer)) = (boot.take("debug_log"), boot.take("framebuffer")) else {
         return 2;
     };
-    let Some((width, height, stride)) = screen_info(info) else {
+    let Ok((fb, info)) = framebuffer_claim(framebuffer) else {
         return 3;
     };
+    let (width, height, stride) = (info.width, info.height, info.stride);
     if width < WIDTH || height < SCREEN_HEIGHT || stride < width {
         let _ = debug_format(
             log,

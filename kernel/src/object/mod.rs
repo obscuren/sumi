@@ -3,6 +3,7 @@
 pub mod authority;
 pub mod channel;
 pub mod dma;
+pub mod framebuffer;
 pub mod futex;
 pub mod handle;
 pub mod ioport;
@@ -62,6 +63,8 @@ pub enum Object {
     /// A log reader: a cursor into the system log; it asserts `SIG_READABLE` while the log
     /// holds a record it has not read.
     LogReader(Arc<log::LogReader>),
+    /// The framebuffer; `WRITE` lets the holder claim the screen (`framebuffer_claim`).
+    Framebuffer(&'static framebuffer::Framebuffer),
 }
 
 /// The rights of the debug-log handle the kernel gives the programs it starts.

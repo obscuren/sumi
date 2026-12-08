@@ -1,8 +1,12 @@
-//! Memory-object system calls, and quotas, which charge memory objects to another job.
+//! Memory-object system calls; quotas, which charge memory objects to another job; and the
+//! claim of the screen, which makes a memory object over the framebuffer.
 
 use alloc::sync::Arc;
 
-use sumi_abi::{Error, Handle, MAP_EXEC, MAP_WRITE, QUOTA_RIGHTS, rights};
+use sumi_abi::{
+    Error, FRAMEBUFFER_MEMORY_RIGHTS, FramebufferInfo, Handle, MAP_EXEC, MAP_WRITE, QUOTA_RIGHTS,
+    rights,
+};
 use sumi_elf::USER_TOP;
 use x86_64::VirtAddr;
 
@@ -228,4 +232,40 @@ pub(super) fn vmo_unmap(addr: u64) -> Result<u64, Error> {
     // After the lock is released: this may be the object's last reference.
     drop(vmo);
     Ok(0)
+}
+
+/// `framebuffer_claim(fb, out)`: claims the screen through the framebuffer `fb`
+/// ([`Framebuffer::claim`](crate::object::framebuffer::Framebuffer::claim)), writes its
+/// description to `out` (a [`FramebufferInfo`] image) and returns the claimed memory object's
+/// handle, with [`FRAMEBUFFER_MEMORY_RIGHTS`].
+///
+/// Order of checks: `fb` (`BadHandle`, `WrongType`, `AccessDenied` without `WRITE`: ruling
+/// F23); `out` not writable user memory (`Fault`); a live claim (`Busy`); no room in the job
+/// (`NoMemory`). The commit point is the handle's insertion: if writing `out` faults first
+/// (another thread unmapped it meanwhile), or the handle table is full, the object is dropped
+/// here, with no lock held, which takes the screen back.
+pub(super) fn framebuffer_claim(fb: u64, out: u64) -> Result<u64, Error> {
+    let h = handle_arg(fb)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let fb = lookup(
+        &process.handles.lock(),
+        h,
+        rights::WRITE,
+        |object| match object {
+            Object::Framebuffer(fb) => Some(fb),
+            _ => None,
+        },
+    )?;
+    let len = size_of::<FramebufferInfo>() as u64;
+    check_user_writable(&process.space(), out, len)?;
+    let (vmo, info) = fb.claim(&process.job)?;
+    copy_to_user(out, &info.to_bytes())?;
+    // The table gets a clone, so a failed insert frees nothing under the lock; `vmo` (the last
+    // reference then) is dropped after it.
+    let h = process
+        .handles
+        .lock()
+        .insert(Object::Memory(vmo.clone()), FRAMEBUFFER_MEMORY_RIGHTS);
+    drop(vmo);
+    Ok(h?.0)
 }

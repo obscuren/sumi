@@ -37,7 +37,7 @@ use x86_64::structures::paging::PageTableFlags;
 
 use crate::arch::x86_64::uaccess;
 use crate::boot;
-use crate::mm::vmm::AddressSpace;
+use crate::mm::vmm::{AddressSpace, CacheType};
 use crate::sched;
 
 const PAGE_SIZE: u64 = 4096;
@@ -170,9 +170,10 @@ impl Drop for PageChecksOff {
 
 /// Copies `dst.len()` bytes of user memory of `space` from `src` into `dst`, through the page
 /// tables of `space` (which need not be active) and the HHDM. `Fault` unless every page of the
-/// range is mapped present and user-accessible in `space`, and none of them is device memory
-/// (a physical memory object's page, mapped uncached: the HHDM may not map it, and reading a
-/// device register can change the device); nothing is copied then.
+/// range is mapped present and user-accessible in `space`, and every one is mapped write-back:
+/// none is device memory (a physical memory object's page, mapped uncached: the HHDM may not
+/// map it, and reading a device register can change the device) or the framebuffer (a claimed
+/// screen's, which the kernel never copies); nothing is copied then.
 ///
 /// The caller holds the lock of `space` (it has `&AddressSpace` from it), so no page of the
 /// range is unmapped, nor its frame freed, during the copy. The process may still write those
@@ -180,7 +181,7 @@ impl Drop for PageChecksOff {
 /// and new bytes.
 pub fn read_translated(space: &AddressSpace, src: u64, dst: &mut [u8]) -> Result<(), Error> {
     check_pages(space, src, dst.len() as u64, PageTableFlags::empty())?;
-    if pages_any(space, src, dst.len() as u64, PageTableFlags::NO_CACHE) {
+    if !pages_write_back(space, src, dst.len() as u64) {
         return Err(Error::Fault);
     }
     let mut done = 0;
@@ -201,25 +202,19 @@ pub fn read_translated(space: &AddressSpace, src: u64, dst: &mut [u8]) -> Result
     Ok(())
 }
 
-/// Whether a page of `start..start + len` (below `USER_TOP`, every page mapped: see
-/// [`check_pages`]) is mapped with any of `flags` in `space`.
-fn pages_any(space: &AddressSpace, start: u64, len: u64, flags: PageTableFlags) -> bool {
-    if len == 0 {
-        return false;
-    }
+/// Whether every page of `start..start + len` (below `USER_TOP`, every page mapped: see
+/// [`check_pages`]) is mapped write-back in `space` (`vmm::CacheType`).
+fn pages_write_back(space: &AddressSpace, start: u64, len: u64) -> bool {
     let end = start + len;
     let mut page = start & !(PAGE_SIZE - 1);
     while page < end {
         // `page < USER_TOP`, so it is canonical.
-        if space
-            .translate(VirtAddr::new(page))
-            .is_some_and(|(_, f)| f.intersects(flags))
-        {
-            return true;
+        if space.cache_type(VirtAddr::new(page)) != Some(CacheType::WRITE_BACK) {
+            return false;
         }
         page += PAGE_SIZE;
     }
-    false
+    true
 }
 
 /// Checks that `start..start + len` lies below `USER_TOP` and that each of its pages is mapped

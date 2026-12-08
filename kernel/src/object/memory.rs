@@ -39,6 +39,18 @@
 //! mapping leaves the counts only once its pages are out of every TLB (see [`MappedObject`]),
 //! so a stale writable translation never meets a new executable one.
 //!
+//! # The framebuffer
+//!
+//! The memory object a display manager claims the screen with ([`framebuffer`], spec §6.2,
+//! invariant B12) is of a third kind: like a physical object it names fixed pages (the
+//! framebuffer's) and owns no frames, is charged as kernel bytes only, is never executable or
+//! pinned, and is never copied by the kernel (`vmo_read` and `vmo_write` are `Invalid`; a
+//! reader of the process's memory refuses its pages, which are not write-back). It is mapped
+//! with the memory type of the kernel's own mapping of the same pages ([`CacheType`], read
+//! from that mapping's page-table entry when the framebuffer object is made), so no page is
+//! mapped with two memory types. When it dies (its last handle and its last mapping gone), the
+//! kernel takes the screen back (`framebuffer::release`).
+//!
 //! The lock is a leaf: nothing is taken under it. It is an `IrqSpinLock` because an address
 //! space can be dropped, its mappings with it, with interrupts off. A DMA object takes it
 //! under its own list of pins (`dma`).
@@ -52,8 +64,9 @@ use x86_64::PhysAddr;
 
 use crate::arch::x86_64::{apic, cpu, ioapic};
 use crate::boot;
-use crate::mm::vmm::Access;
+use crate::mm::vmm::{Access, CacheType};
 use crate::mm::{heap, pmm};
+use crate::object::framebuffer;
 use crate::object::job::{Charge, ChargeKind, Job};
 use crate::object::quota::{Quota, QuotaPages};
 use crate::sync::IrqSpinLock;
@@ -101,6 +114,13 @@ enum Kind {
     Paged(Vec<PhysAddr>),
     /// `pages` pages of device memory from `base`, claimed in [`CLAIMED`] while it lives.
     Physical { base: PhysAddr, pages: u64 },
+    /// The framebuffer's `pages` pages from `base`, mapped with `cache`, the memory type of the
+    /// kernel's own mapping of them; the screen is claimed while it lives (see the module docs).
+    Framebuffer {
+        base: PhysAddr,
+        pages: u64,
+        cache: CacheType,
+    },
 }
 
 /// What holds a memory object besides its handles, counted under its lock (see the module
@@ -150,23 +170,24 @@ impl MemoryObject {
         MemoryObject::claim_physical(job, range)
     }
 
-    /// A physical object over the framebuffer's pages `phys .. phys + size` (page aligned),
-    /// which [`MemoryObject::create_physical`] refuses because the kernel owns them: for the
-    /// copy-cost measurement's hook only (`user::test_hooks::framebuffer_object`, ktest
-    /// builds), until the framebuffer object replaces it (plan 7a Task 5). Its record is
-    /// charged to `job`; `NoMemory` if `job` has no room; `Busy` while another physical object
-    /// holds a page of it.
-    #[cfg(feature = "ktest")]
-    pub fn create_framebuffer_for_test(
+    /// The object over the framebuffer's `pages` pages from `base` (page aligned), mapped with
+    /// `cache`, for a claim of the screen (see the module docs): only `framebuffer::claim`
+    /// makes one, once it holds the claim, and the object's `Drop` gives the claim back. Its
+    /// record is charged to `job`; `NoMemory` if `job` has no room.
+    pub(super) fn create_framebuffer(
         job: &Arc<Job>,
-        phys: u64,
-        size: u64,
+        base: PhysAddr,
+        pages: u64,
+        cache: CacheType,
     ) -> Result<Arc<Self>, Error> {
-        assert!(
-            size > 0 && phys.is_multiple_of(PAGE_SIZE) && size.is_multiple_of(PAGE_SIZE),
-            "memory: the framebuffer's pages are page aligned"
-        );
-        MemoryObject::claim_physical(job, phys..phys + size)
+        heap::charging(job, VMO_HEADROOM, || {
+            Arc::new(MemoryObject {
+                kind: Kind::Framebuffer { base, pages, cache },
+                uses: IrqSpinLock::new(Uses::default()),
+                _frames_charge: None,
+                _quota: None,
+            })
+        })
     }
 
     /// The physical object for the checked device range `range`: its record allocated for
@@ -264,7 +285,7 @@ impl MemoryObject {
     pub fn page_count(&self) -> u64 {
         match &self.kind {
             Kind::Paged(frames) => frames.len() as u64,
-            Kind::Physical { pages, .. } => *pages,
+            Kind::Physical { pages, .. } | Kind::Framebuffer { pages, .. } => *pages,
         }
     }
 
@@ -281,20 +302,40 @@ impl MemoryObject {
         assert!(page < self.page_count(), "memory: page out of range");
         match &self.kind {
             Kind::Paged(frames) => frames[page as usize],
-            Kind::Physical { base, .. } => *base + page * PAGE_SIZE,
+            Kind::Physical { base, .. } | Kind::Framebuffer { base, .. } => {
+                *base + page * PAGE_SIZE
+            }
         }
     }
 
-    /// Whether it is a physical object (device memory, see the module docs).
+    /// Whether it names fixed physical pages instead of frames of its own: a physical object
+    /// (device memory) or the framebuffer's (see the module docs). Such an object is never
+    /// executable, pinned or copied by the kernel.
     pub fn is_physical(&self) -> bool {
-        matches!(self.kind, Kind::Physical { .. })
+        !matches!(self.kind, Kind::Paged(_))
     }
 
-    /// Its own frames, one per page in order; `None` for a physical object.
+    /// Whether it is the object of a claim of the screen (see the module docs).
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
+    pub fn is_framebuffer(&self) -> bool {
+        matches!(self.kind, Kind::Framebuffer { .. })
+    }
+
+    /// The memory type its pages are mapped with: write-back for frames of its own, uncached
+    /// for device memory, the kernel's own mapping's for the framebuffer.
+    pub fn cache_type(&self) -> CacheType {
+        match self.kind {
+            Kind::Paged(_) => CacheType::WRITE_BACK,
+            Kind::Physical { .. } => CacheType::UNCACHED,
+            Kind::Framebuffer { cache, .. } => cache,
+        }
+    }
+
+    /// Its own frames, one per page in order; `None` for a physical or framebuffer object.
     fn own_frames(&self) -> Option<&[PhysAddr]> {
         match &self.kind {
             Kind::Paged(frames) => Some(frames),
-            Kind::Physical { .. } => None,
+            Kind::Physical { .. } | Kind::Framebuffer { .. } => None,
         }
     }
 
@@ -492,8 +533,9 @@ fn kernel_owns(range: &Range<u64>) -> bool {
 }
 
 impl Drop for MemoryObject {
-    /// Frees the frames, or gives a physical object's range back. No mapping is left: each
-    /// one holds the object; nor a pin, which holds it too.
+    /// Frees the frames, gives a physical object's range back, or ends the claim of the
+    /// screen and takes it back (`framebuffer::release`). No mapping is left: each one holds
+    /// the object; nor a pin, which holds it too.
     fn drop(&mut self) {
         debug_assert_eq!(
             self.uses.get_mut().mappings,
@@ -514,6 +556,7 @@ impl Drop for MemoryObject {
                     .expect("memory: a physical object's range is claimed");
                 claimed.swap_remove(i);
             }
+            Kind::Framebuffer { .. } => framebuffer::release(),
         }
     }
 }

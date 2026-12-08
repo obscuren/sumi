@@ -620,7 +620,27 @@ pub const SYS_JOB_USAGE: u64 = 59;
 /// Errors: for `job` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is not
 /// writable user memory.
 pub const SYS_JOB_INFO: u64 = 60;
-// 61 is `framebuffer_claim` (phase 7a, Task 5).
+/// `framebuffer_claim(fb, out: *mut FramebufferInfo)`: claims the screen through the
+/// framebuffer handle `fb` (which needs [`rights::WRITE`]): returns a memory object over the
+/// framebuffer's pages, with [`FRAMEBUFFER_MEMORY_RIGHTS`] (map it with [`SYS_VMO_MAP`] and
+/// draw through the mapping), and writes the screen's geometry and pixel format to `out` as an
+/// image of [`FramebufferInfo`]. From then on the kernel draws no log lines on the screen; they
+/// still go to serial and the log ring ([`SYS_LOG_READ`]). When the object dies (its last
+/// handle is closed and its last mapping is gone, as for any memory object) the kernel takes
+/// the screen back: it clears it, draws the log again from then on, and logs the warning
+/// `fb  display manager ended; the kernel draws the log again`.
+///
+/// The object owns no memory and is charged as kernel bytes only (its record). It is mapped
+/// with the memory type the kernel's own mapping of the framebuffer has, never executable;
+/// [`SYS_VMO_READ`], [`SYS_VMO_WRITE`] and [`SYS_DMA_PIN`] on it are `Invalid`, and its
+/// handle cannot be duplicated or passed on (no [`rights::DUPLICATE`] or
+/// [`rights::TRANSFER`]).
+///
+/// Errors, in order: for `fb` `BadHandle`, `WrongType` or `AccessDenied`; `Fault` if `out` is
+/// not writable user memory (checked before the claim; should it stop being so meanwhile, the
+/// claim is undone, the screen taken back, and the call is `Fault`); `Busy` while an object
+/// from an earlier claim lives; `NoMemory` if the caller's job or handle table has no room.
+pub const SYS_FRAMEBUFFER_CLAIM: u64 = 61;
 /// `log_write(h, level, ptr, len)`: logs `len` (≤ [`DEBUG_WRITE_MAX`]) bytes of text through
 /// the debug-log handle `h` (which needs [`rights::WRITE`]) at `level` ([`LOG_DEBUG`],
 /// [`LOG_INFO`], [`LOG_WARN`] or [`LOG_ERROR`]); returns `len`. [`SYS_DEBUG_WRITE`] is this
@@ -695,6 +715,14 @@ pub const LOG_SOURCE_RIGHTS: u32 = rights::READ | rights::DUPLICATE | rights::TR
 /// The rights of a log reader's handle, as `log_reader_create` returns it.
 pub const LOG_READER_RIGHTS: u32 =
     rights::READ | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+
+/// The rights of the framebuffer handle init is given: claim the screen
+/// ([`SYS_FRAMEBUFFER_CLAIM`]), and pass the handle on.
+pub const FRAMEBUFFER_RIGHTS: u32 = rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
+/// The rights of the memory object [`SYS_FRAMEBUFFER_CLAIM`] returns: map it, writable. Never
+/// [`rights::EXECUTE`], and never [`rights::DUPLICATE`] or [`rights::TRANSFER`]: the claim
+/// stays with the process that made it.
+pub const FRAMEBUFFER_MEMORY_RIGHTS: u32 = rights::READ | rights::WRITE | rights::MAP;
 
 /// Largest message payload, in bytes.
 pub const MSG_MAX_BYTES: usize = 65_536;
@@ -1294,6 +1322,66 @@ impl MsiInfo {
     }
 }
 
+/// What [`SYS_FRAMEBUFFER_CLAIM`] writes: the screen's geometry and pixel format. 24 bytes,
+/// with no padding but the reserved byte, which the kernel writes as zero. A pixel is a
+/// little-endian `u32` holding each 8-bit channel at its shift; pixel `(x, y)` is at byte
+/// `(y * stride + x) * 4` of the claimed memory object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct FramebufferInfo {
+    /// Visible pixels per row.
+    pub width: u32,
+    /// Rows.
+    pub height: u32,
+    /// Pixels from the start of one row to the start of the next (at least `width`).
+    pub stride: u32,
+    /// Where the red channel's 8 bits start in a pixel (0, 8, 16 or 24).
+    pub red_shift: u8,
+    /// Where the green channel's 8 bits start.
+    pub green_shift: u8,
+    /// Where the blue channel's 8 bits start.
+    pub blue_shift: u8,
+    /// Zero.
+    pub reserved: u8,
+    /// Bytes of pixels: `stride * height * 4`. The memory object is this, rounded up to whole
+    /// pages.
+    pub size: u64,
+}
+
+impl FramebufferInfo {
+    /// The bytes of this value as user space sees it, the reserved byte written as zero.
+    pub fn to_bytes(&self) -> [u8; size_of::<FramebufferInfo>()] {
+        let mut out = [0u8; size_of::<FramebufferInfo>()];
+        out[0..4].copy_from_slice(&self.width.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.height.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.stride.to_ne_bytes());
+        out[12] = self.red_shift;
+        out[13] = self.green_shift;
+        out[14] = self.blue_shift;
+        out[16..24].copy_from_slice(&self.size.to_ne_bytes());
+        out
+    }
+
+    /// The value whose image (as [`to_bytes`](FramebufferInfo::to_bytes) writes it) is
+    /// `bytes`; every field is read, the reserved byte included.
+    pub fn from_bytes(bytes: &[u8; size_of::<FramebufferInfo>()]) -> FramebufferInfo {
+        let u32_at =
+            |i: usize| u32::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        let mut size = [0u8; 8];
+        size.copy_from_slice(&bytes[16..24]);
+        FramebufferInfo {
+            width: u32_at(0),
+            height: u32_at(4),
+            stride: u32_at(8),
+            red_shift: bytes[12],
+            green_shift: bytes[13],
+            blue_shift: bytes[14],
+            reserved: bytes[15],
+            size: u64::from_ne_bytes(size),
+        }
+    }
+}
+
 /// The header of one record of the kernel's log ring, as [`SYS_LOG_READ`] writes it: 40 bytes,
 /// then `tag_len` bytes of tag and `text_len` bytes of text (each UTF-8; the text one line,
 /// made safe as [`SYS_LOG_WRITE`] says), then zero padding to a multiple of 8. Records follow
@@ -1792,6 +1880,69 @@ mod tests {
         raw[12..16].copy_from_slice(&7u32.to_ne_bytes());
         assert_eq!(Packet::from_bytes(&raw).reserved, 7);
         assert_eq!(Packet::default().to_bytes(), [0; 48]);
+    }
+
+    #[test]
+    fn framebuffer_info_layout_is_stable() {
+        use core::mem::{align_of, offset_of, size_of};
+        // 24 bytes, no padding but the reserved byte (ruling R12).
+        assert_eq!(
+            (size_of::<FramebufferInfo>(), align_of::<FramebufferInfo>()),
+            (24, 8)
+        );
+        assert_eq!(
+            (
+                offset_of!(FramebufferInfo, width),
+                offset_of!(FramebufferInfo, height),
+                offset_of!(FramebufferInfo, stride),
+                offset_of!(FramebufferInfo, red_shift),
+                offset_of!(FramebufferInfo, green_shift),
+                offset_of!(FramebufferInfo, blue_shift),
+                offset_of!(FramebufferInfo, reserved),
+                offset_of!(FramebufferInfo, size)
+            ),
+            (0, 4, 8, 12, 13, 14, 15, 16)
+        );
+        // The number and the rights.
+        assert_eq!(SYS_FRAMEBUFFER_CLAIM, 61);
+        assert_eq!(
+            FRAMEBUFFER_RIGHTS,
+            rights::WRITE | rights::DUPLICATE | rights::TRANSFER
+        );
+        assert_eq!(
+            FRAMEBUFFER_MEMORY_RIGHTS,
+            rights::READ | rights::WRITE | rights::MAP
+        );
+        // The image: every field at its offset, the reserved byte zero.
+        let info = FramebufferInfo {
+            width: 1920,
+            height: 1200,
+            stride: 2048,
+            red_shift: 16,
+            green_shift: 8,
+            blue_shift: 0,
+            reserved: 0xaa,
+            size: 2048 * 1200 * 4,
+        };
+        let bytes = info.to_bytes();
+        assert_eq!(bytes[15], 0, "the reserved byte is written as zero");
+        assert_eq!(bytes[12..15], [16, 8, 0]);
+        // SAFETY: `bytes` is a fully initialised image of a `FramebufferInfo`, which is plain
+        // data.
+        let back: FramebufferInfo = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
+        assert_eq!(
+            back,
+            FramebufferInfo {
+                reserved: 0,
+                ..info
+            }
+        );
+        assert_eq!(FramebufferInfo::from_bytes(&bytes), back);
+        // `from_bytes` reads every byte, the reserved one included.
+        let mut raw = bytes;
+        raw[15] = 7;
+        assert_eq!(FramebufferInfo::from_bytes(&raw).reserved, 7);
+        assert_eq!(FramebufferInfo::default().to_bytes(), [0; 24]);
     }
 
     #[test]

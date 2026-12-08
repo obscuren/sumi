@@ -287,7 +287,8 @@ mod tests {
                 "identity_authority",
                 "hardware_authority",
                 "initrd",
-                "log_source"
+                "log_source",
+                "framebuffer"
             ],
             "init's bootstrap"
         );
@@ -316,6 +317,10 @@ mod tests {
         // The log source (invariant B11): readers of the system log are made from it.
         assert!(handles.iter().any(|&(ref object, rights)| {
             matches!(object, Object::LogSource(_)) && rights == sumi_abi::LOG_SOURCE_RIGHTS
+        }));
+        // The framebuffer (invariant B12): the display manager claims the screen through it.
+        assert!(handles.iter().any(|&(ref object, rights)| {
+            matches!(object, Object::Framebuffer(_)) && rights == sumi_abi::FRAMEBUFFER_RIGHTS
         }));
     });
 
@@ -379,6 +384,7 @@ mod tests {
                 "hardware_authority",
                 "initrd",
                 "log_source",
+                "framebuffer",
                 "debug_authority"
             ],
             "init's bootstrap"

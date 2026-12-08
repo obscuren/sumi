@@ -140,6 +140,9 @@ pub enum Grant {
     /// The log source, from which log readers of the system log are made (`init`'s direct
     /// children only).
     LogSource,
+    /// The framebuffer, through which the display manager claims the screen (`init`'s direct
+    /// children only).
+    Framebuffer,
 }
 
 impl Grant {
@@ -150,6 +153,7 @@ impl Grant {
             Grant::HardwareAuthority => "hardware_authority",
             Grant::IdentityAuthority => "identity_authority",
             Grant::LogSource => "log_source",
+            Grant::Framebuffer => "framebuffer",
         }
     }
 }
@@ -433,6 +437,7 @@ fn grants(value: &str) -> Result<Vec<Grant>, String> {
             Grant::HardwareAuthority,
             Grant::IdentityAuthority,
             Grant::LogSource,
+            Grant::Framebuffer,
         ]
         .into_iter()
         .find(|g| g.word() == word)

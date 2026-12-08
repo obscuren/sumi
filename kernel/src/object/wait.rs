@@ -661,7 +661,8 @@ impl Waitable {
             | Object::Job(_)
             | Object::IdentityAuthority(_)
             | Object::DebugAuthority(_)
-            | Object::LogSource(_) => None,
+            | Object::LogSource(_)
+            | Object::Framebuffer(_) => None,
         }
     }
 
@@ -765,7 +766,8 @@ pub fn wake_waiters_of(object: &Object) {
         | Object::Job(_)
         | Object::IdentityAuthority(_)
         | Object::DebugAuthority(_)
-        | Object::LogSource(_) => {}
+        | Object::LogSource(_)
+        | Object::Framebuffer(_) => {}
     }
 }
 
@@ -824,7 +826,8 @@ pub fn observers_of(object: &Object) -> Option<&Arc<ObserverList>> {
         | Object::Job(_)
         | Object::IdentityAuthority(_)
         | Object::DebugAuthority(_)
-        | Object::LogSource(_) => None,
+        | Object::LogSource(_)
+        | Object::Framebuffer(_) => None,
     }
 }
 
@@ -847,7 +850,8 @@ fn signals_of(object: &Object) -> u32 {
         | Object::Job(_)
         | Object::IdentityAuthority(_)
         | Object::DebugAuthority(_)
-        | Object::LogSource(_) => 0,
+        | Object::LogSource(_)
+        | Object::Framebuffer(_) => 0,
     }
 }
 

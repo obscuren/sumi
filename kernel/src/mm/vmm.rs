@@ -142,6 +142,65 @@ pub enum Access {
     ReadExecute,
 }
 
+/// The memory type of a page, as its page-table entry picks it: the index of an entry of the
+/// PAT (page attribute table), `PAT << 2 | PCD << 1 | PWT`. Sumi leaves the PAT as Limine set
+/// it (Limine's `PROTOCOL.md`, "Caching": 0 write-back, 1 write-through, 2 UC-, 3 uncached,
+/// 4 write-protect, 5 write-combining, 6 UC-, 7 uncached).
+///
+/// The bits sit in different places by page size: PWT is bit 3 and PCD bit 4 in every entry,
+/// but PAT is bit 7 in a 4 KiB page's entry (where a directory entry has its huge-page bit,
+/// `PageTableFlags::HUGE_PAGE`) and bit 12 in a 2 MiB or 1 GiB page's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheType(u8);
+
+/// PAT's place in a 4 KiB page's entry (bit 7).
+const PAT_4K: u64 = 1 << 7;
+/// PAT's place in a 2 MiB or 1 GiB page's entry (bit 12).
+const PAT_HUGE: u64 = 1 << 12;
+/// PWT and PCD (bits 3 and 4), in every entry.
+const PWT: u64 = 1 << 3;
+const PCD: u64 = 1 << 4;
+
+impl CacheType {
+    /// Write-back: RAM, and every page of a memory object with frames of its own.
+    pub const WRITE_BACK: CacheType = CacheType(0);
+    /// Uncached (`PCD | PWT`): device memory (a physical memory object).
+    pub const UNCACHED: CacheType = CacheType(0b011);
+
+    /// The type a leaf entry `raw` picks; `huge` for a 2 MiB or 1 GiB page's entry.
+    fn of_leaf(raw: u64, huge: bool) -> CacheType {
+        let pat = raw & if huge { PAT_HUGE } else { PAT_4K } != 0;
+        CacheType((u8::from(pat) << 2) | (u8::from(raw & PCD != 0) << 1) | u8::from(raw & PWT != 0))
+    }
+
+    /// Its PWT and PCD bits, as flags of a 4 KiB page's entry.
+    fn flags(self) -> PageTableFlags {
+        let mut flags = PageTableFlags::empty();
+        if self.0 & 0b001 != 0 {
+            flags |= PageTableFlags::WRITE_THROUGH;
+        }
+        if self.0 & 0b010 != 0 {
+            flags |= PageTableFlags::NO_CACHE;
+        }
+        flags
+    }
+
+    /// Whether it needs the PAT bit (bit 7 of a 4 KiB page's entry), which the mapper cannot
+    /// set (it takes bit 7 for the huge-page bit and refuses it in a 4 KiB entry).
+    fn pat(self) -> bool {
+        self.0 & 0b100 != 0
+    }
+}
+
+/// The memory type of the kernel's own mapping of `virt`, if it is mapped (B8: the
+/// framebuffer's, which a display manager's mapping must share; no page is mapped with two
+/// memory types).
+pub fn kernel_cache_type(virt: VirtAddr) -> Option<CacheType> {
+    let kernel = kernel().lock();
+    let (raw, size) = kernel.leaf(virt)?;
+    Some(CacheType::of_leaf(raw, size != PAGE_SIZE))
+}
+
 /// A memory object mapped at `start`, over `object.size()` bytes.
 struct Mapping {
     start: u64,
@@ -501,6 +560,31 @@ impl AddressSpace {
         self.unmap_page(virt)
     }
 
+    /// Maps the 4 KiB page at `virt` to `phys` with `flags` and the PAT bit set (a memory type
+    /// of PAT entry 4–7, [`CacheType::pat`]), as [`map_page`](Self::map_page) does otherwise.
+    /// The mapper writes the entry not present (it refuses bit 7 in a 4 KiB entry, taking it
+    /// for the huge-page bit), and the whole entry is then written at once, so the page is
+    /// never present with another memory type.
+    fn map_page_with_pat(
+        &mut self,
+        virt: VirtAddr,
+        phys: PhysAddr,
+        flags: PageTableFlags,
+    ) -> Result<(), MapError> {
+        self.map_page(virt, phys, flags - PageTableFlags::PRESENT)?;
+        let entry = self
+            .entry_4k(virt)
+            .expect("vmm: the tables of a page just mapped are present");
+        // SAFETY: the entry of a page this address space just mapped (not present), in one of
+        // its page tables, which the `&mut self` borrow lets only us write. An aligned 8-byte
+        // write is atomic, so a page walk sees the old entry or the new one.
+        unsafe {
+            entry.write_volatile(phys.as_u64() | (flags | PageTableFlags::PRESENT).bits() | PAT_4K)
+        };
+        x86_64::instructions::tlb::flush(virt);
+        Ok(())
+    }
+
     /// Removes the 4 KiB mapping at `virt`, flushes its TLB entry and returns the frame it
     /// mapped. A user address space never unmaps at or above `USER_TOP`: that is the shared
     /// kernel half.
@@ -508,6 +592,19 @@ impl AddressSpace {
         let page = Page::<Size4KiB>::from_start_address(virt).map_err(|_| UnmapError::Unaligned)?;
         if self.is_user() && virt.as_u64() >= USER_TOP {
             return Err(UnmapError::NotMapped);
+        }
+        // A page with the PAT bit ([`map_page_with_pat`](Self::map_page_with_pat)): the mapper
+        // would take bit 7 for a huge page and refuse it, so the entry is cleared here.
+        if let Some(entry) = self.entry_4k(virt) {
+            // SAFETY: as in `map_page_with_pat`: an entry of our own tables, read and written
+            // under the `&mut self` borrow.
+            let raw = unsafe { entry.read_volatile() };
+            if raw & PageTableFlags::PRESENT.bits() != 0 && raw & PAT_4K != 0 {
+                // SAFETY: as above; the aligned write is atomic.
+                unsafe { entry.write_volatile(0) };
+                x86_64::instructions::tlb::flush(virt);
+                return Ok(PhysAddr::new(raw & ENTRY_ADDR_MASK));
+            }
         }
         match Self::mapper(&mut self.pml4).unmap(page) {
             Ok((frame, flush)) => {
@@ -523,8 +620,10 @@ impl AddressSpace {
     }
 
     /// Maps the whole memory object `object` at `start` (user address spaces only), readable
-    /// by user code, plus writable or executable as `access` says; a physical object (device
-    /// memory) uncached, with `NO_CACHE | WRITE_THROUGH`. Each page maps the object's frame,
+    /// by user code, plus writable or executable as `access` says, with the object's memory
+    /// type ([`MemoryObject::cache_type`]): a physical object (device memory) uncached, with
+    /// `NO_CACHE | WRITE_THROUGH`; the framebuffer as the kernel's own mapping of it; anything
+    /// else write-back. Each page maps the object's frame,
     /// which stays the object's; the mapping holds the object until it is removed by
     /// [`unmap_object`](Self::unmap_object) or the address space is dropped.
     ///
@@ -592,10 +691,11 @@ impl AddressSpace {
                 Access::ReadWrite => PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
                 Access::ReadExecute => PageTableFlags::empty(),
             };
-        if object.is_physical() {
-            // Device memory: uncached, so every access reaches the device in order.
-            flags |= PageTableFlags::NO_CACHE | PageTableFlags::WRITE_THROUGH;
-        }
+        // Device memory uncached, so every access reaches the device in order; the framebuffer
+        // as the kernel's own mapping of it (no page is mapped with two memory types); RAM
+        // write-back.
+        let cache = object.cache_type();
+        flags |= cache.flags();
         for i in 0..pages {
             #[cfg(feature = "ktest")]
             if i == KILL_MAP_AT.load(Ordering::SeqCst) {
@@ -603,6 +703,8 @@ impl AddressSpace {
             }
             let mapped = if killed_at(i) {
                 Err(MapError::Killed)
+            } else if cache.pat() {
+                self.map_page_with_pat(page(i), object.frame(i), flags)
             } else {
                 self.map_page(page(i), object.frame(i), flags)
             };
@@ -660,6 +762,42 @@ impl AddressSpace {
 
     /// The physical address `virt` maps to, with the flags of the leaf entry.
     pub fn translate(&self, virt: VirtAddr) -> Option<(PhysAddr, PageTableFlags)> {
+        let (raw, page_size) = self.leaf(virt)?;
+        let base = raw & ENTRY_ADDR_MASK & !(page_size - 1);
+        Some((
+            PhysAddr::new(base + (virt.as_u64() & (page_size - 1))),
+            PageTableFlags::from_bits_truncate(raw),
+        ))
+    }
+
+    /// The memory type `virt` is mapped with, if it is mapped.
+    pub fn cache_type(&self, virt: VirtAddr) -> Option<CacheType> {
+        let (raw, size) = self.leaf(virt)?;
+        Some(CacheType::of_leaf(raw, size != PAGE_SIZE))
+    }
+
+    /// The 4 KiB page entry for `virt` (present or not), if every table above it is present
+    /// and none is a huge page: its address through the HHDM. The caller writes it only with
+    /// the address space borrowed mutably (the `&mut self` here), and flushes the page after.
+    fn entry_4k(&mut self, virt: VirtAddr) -> Option<*mut u64> {
+        let mut table = self.pml4.start_address();
+        for index in [virt.p4_index(), virt.p3_index(), virt.p2_index()] {
+            let entry = (boot::hhdm_offset() + table.as_u64() + u64::from(index) * 8) as *const u64;
+            // SAFETY: as in `leaf`: a page-table frame of ours, mapped by the HHDM; a raw read.
+            let raw = unsafe { entry.read_volatile() };
+            if raw & PageTableFlags::PRESENT.bits() == 0
+                || raw & PageTableFlags::HUGE_PAGE.bits() != 0
+            {
+                return None;
+            }
+            table = PhysAddr::new(raw & ENTRY_ADDR_MASK);
+        }
+        Some((boot::hhdm_offset() + table.as_u64() + u64::from(virt.p1_index()) * 8) as *mut u64)
+    }
+
+    /// The present leaf entry that maps `virt`, raw, and the size of the page it maps (4 KiB,
+    /// 2 MiB or 1 GiB).
+    fn leaf(&self, virt: VirtAddr) -> Option<(u64, u64)> {
         let indices = [
             virt.p4_index(),
             virt.p3_index(),
@@ -686,11 +824,7 @@ impl AddressSpace {
                     continue;
                 }
             };
-            let base = raw & ENTRY_ADDR_MASK & !(page_size - 1);
-            return Some((
-                PhysAddr::new(base + (virt.as_u64() & (page_size - 1))),
-                flags,
-            ));
+            return Some((raw, page_size));
         }
         unreachable!("a level-1 entry always ends the walk")
     }

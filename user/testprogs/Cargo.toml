@@ -264,6 +264,12 @@ path = "src/bin/selftest.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "fb_rules"
+path = "src/bin/fb_rules.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-blit = { path = "../../crates/sumi-blit" }

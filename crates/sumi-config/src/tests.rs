@@ -578,6 +578,36 @@ fn log_source_only_for_init_children() {
     );
 }
 
+/// `framebuffer` (plan 7a Task 5, invariant B12): the handle that claims the screen goes only
+/// to `init`'s direct children, like the authorities and the log source.
+#[test]
+fn framebuffer_only_for_init_children() {
+    let config =
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = framebuffer\n").unwrap();
+    assert_eq!(config.nodes[0].grants, [Grant::Framebuffer]);
+    let both =
+        "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = log_source framebuffer\n";
+    assert_eq!(
+        load(both).unwrap().nodes[0].grants,
+        [Grant::LogSource, Grant::Framebuffer]
+    );
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = framebuffer\n";
+    fails(
+        load(&under_supervisor("", child)),
+        8,
+        "grant framebuffer is only for init's direct children",
+    );
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = job framebuffer\n";
+    fails(load(&under_supervisor("", child)), 8, "framebuffer");
+    fails(
+        load(
+            "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = framebuffer framebuffer\n",
+        ),
+        4,
+        "duplicate grant framebuffer",
+    );
+}
+
 /// `app` (hardening §4.6) puts `APP` on the job handle `job` gives, so it means nothing alone:
 /// refused without `job` in the same list, in either order, anywhere `job` is allowed.
 #[test]
@@ -1322,6 +1352,7 @@ fn random_texts_never_panic() {
         "hardware_authority",
         "identity_authority",
         "log_source",
+        "framebuffer",
         "kernel_bytes",
         "frames",
         "processes",

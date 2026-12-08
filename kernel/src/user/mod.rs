@@ -11,11 +11,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use sumi_abi::{HARDWARE_AUTHORITY_RIGHTS, LOG_SOURCE_RIGHTS, rights};
+use sumi_abi::{FRAMEBUFFER_RIGHTS, HARDWARE_AUTHORITY_RIGHTS, LOG_SOURCE_RIGHTS, rights};
 use sumi_initrd::Archive;
 
 use crate::boot;
 use crate::object::authority::{self, DEBUG_AUTHORITY_RIGHTS, IDENTITY_AUTHORITY_RIGHTS};
+use crate::object::framebuffer;
 use crate::object::job::Job;
 use crate::object::log;
 use crate::object::memory::MemoryObject;
@@ -204,7 +205,8 @@ pub static TEST_HEAP_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HEAP_RULE
 pub static TEST_CALL_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_CALL_RULES_ELF"));
 
 /// Test fixture (`user/testprogs`): the copy-cost measurement (spec §6.4), writing to the
-/// framebuffer (`debug_log`, `fb`, `info`); exits with 0 if every copy's CRC matched.
+/// framebuffer it claims (`debug_log`, `framebuffer`); exits with 0 if every copy's CRC
+/// matched.
 #[cfg(feature = "ktest")]
 pub static TEST_BLIT_COST_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_BLIT_COST_ELF"));
 
@@ -212,6 +214,11 @@ pub static TEST_BLIT_COST_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_BLIT_COST_
 /// and `log_read` (`debug_log`, `log_source`); exits with 0 if every rule held.
 #[cfg(feature = "ktest")]
 pub static TEST_LOG_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_LOG_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): exercises the claim of the screen (`debug_log`,
+/// `framebuffer`); exits with 0 if every rule held.
+#[cfg(feature = "ktest")]
+pub static TEST_FB_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FB_RULES_ELF"));
 
 /// The namespace service (`user/nsd`, also `bin/nsd` in the ramdisk), for `ns_end_to_end`.
 #[cfg(feature = "ktest")]
@@ -260,8 +267,10 @@ pub fn initrd() -> (Arc<MemoryObject>, Archive<'static>) {
 /// (each followed by a NUL). They are `debug_log`, `root_job` (with [`APP_JOB_RIGHTS`]),
 /// `identity_authority`, `hardware_authority`, `initrd` (the ramdisk's memory object `initrd`, with
 /// [`INITRD_RIGHTS`]), `log_source` (the system log's source, with `LOG_SOURCE_RIGHTS`: init
-/// passes it only to direct children granted `log_source`), then `debug_authority` only if SIP
-/// is off (see [`authority`]).
+/// passes it only to direct children granted `log_source`), `framebuffer` (with
+/// `FRAMEBUFFER_RIGHTS`, only if the kernel kept a framebuffer: init passes it only to direct
+/// children granted `framebuffer`, the display manager), then `debug_authority` only if SIP is
+/// off (see [`authority`]).
 pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>) {
     let mut handles = alloc::vec![
         (Object::DebugLog, DEBUG_LOG_RIGHTS),
@@ -281,6 +290,10 @@ pub fn init_bootstrap(initrd: Arc<MemoryObject>) -> (Vec<(Object, u32)>, Vec<u8>
     let mut names =
         b"debug_log\0root_job\0identity_authority\0hardware_authority\0initrd\0log_source\0"
             .to_vec();
+    if let Some(fb) = framebuffer::framebuffer() {
+        handles.push((Object::Framebuffer(fb), FRAMEBUFFER_RIGHTS));
+        names.extend_from_slice(b"framebuffer\0");
+    }
     if let Some(debug) = authority::debug_authority() {
         handles.push((Object::DebugAuthority(debug), DEBUG_AUTHORITY_RIGHTS));
         names.extend_from_slice(b"debug_authority\0");
@@ -302,31 +315,6 @@ pub mod test_hooks {
             Object::HardwareAuthority(authority::hardware_authority()),
             HARDWARE_AUTHORITY_RIGHTS,
         )
-    }
-
-    /// A physical memory object over the framebuffer's pages (whole pages from its first, as
-    /// many as `pitch * height` bytes take), its record charged to the root job, with
-    /// `READ | WRITE | MAP` and nothing else: for the copy-cost measurement (`blit_cost`), which
-    /// writes to the screen as the display manager will. `mmio_create` refuses these pages
-    /// (the kernel owns them); the framebuffer object replaces this hook (plan 7a Task 5).
-    /// `None` without a framebuffer, or while another physical object holds one of its pages.
-    pub fn framebuffer_object() -> Option<(Object, u32)> {
-        let fb = crate::boot::framebuffer()?;
-        let phys = (fb.address.addr() as u64).checked_sub(crate::boot::hhdm_offset())?;
-        let size = fb
-            .pitch
-            .checked_mul(fb.height)?
-            .checked_next_multiple_of(4096)?;
-        let object = crate::object::memory::MemoryObject::create_framebuffer_for_test(
-            &crate::object::job::Job::root(),
-            phys,
-            size,
-        )
-        .ok()?;
-        Some((
-            Object::Memory(object),
-            rights::READ | rights::WRITE | rights::MAP,
-        ))
     }
 
     /// Adds `EXECUTE` to the memory-object handle `handle` of `process`, which nothing in this
@@ -2299,18 +2287,9 @@ pub(crate) mod tests {
             );
             return;
         }
-        let (object, object_rights) =
-            test_hooks::framebuffer_object().expect("a memory object over the framebuffer");
+        // It claims the screen through the framebuffer object, as `dispd` will (ruling F20).
+        let screen = framebuffer::framebuffer().expect("the framebuffer object");
         let job = child_job();
-        // `info`: width, height and stride (pixels per row), three `u32`s in one message.
-        let (ours, theirs) = channel::create(&job).expect("room for a channel");
-        let mut info = Message::new(&ours, Identity::ROOT.stamp(0, 0), 12, 0).expect("room");
-        let size = [fb.width, fb.height, fb.pitch / 4].map(|v| u32::try_from(v).expect("fits"));
-        for (bytes, value) in info.bytes_mut().as_chunks_mut::<4>().0.iter_mut().zip(size) {
-            *bytes = value.to_le_bytes();
-        }
-        let mut table = HandleTable::new(&job);
-        ours.write(info, &mut table, &[]).expect("the info message");
         let mut status = None;
         let log = crate::klog::capture(|| {
             let (_, program) = process::spawn(
@@ -2320,10 +2299,9 @@ pub(crate) mod tests {
                 Identity::ROOT,
                 alloc::vec![
                     (Object::DebugLog, DEBUG_LOG_RIGHTS),
-                    (object, object_rights),
-                    (Object::Channel(theirs), channel::END_RIGHTS),
+                    (Object::Framebuffer(screen), FRAMEBUFFER_RIGHTS),
                 ],
-                b"debug_log\0fb\0info\0",
+                b"debug_log\0framebuffer\0",
             )
             .expect("blit_cost loads");
             status = Some(ended_within(&program, 120));
@@ -2339,7 +2317,106 @@ pub(crate) mod tests {
                 .any(|l| l.starts_with("blit_cost frame 1920x1170 ")),
             "blit_cost logged no measurement; captured log:\n{log}"
         );
-        drop((ours, table));
+        // Its claim ended with it: the kernel took the screen back.
+        assert!(!screen.is_claimed() && !crate::klog::screen_handed_over());
+        assert!(log.lines().any(|l| l == TAKEN_BACK), "captured log:\n{log}");
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    /// The kernel's warning when it takes the screen back, as `klog::capture` shows it.
+    const TAKEN_BACK: &str = "fb display manager ended; the kernel draws the log again";
+
+    ktest!(framebuffer_handover_and_takeback, {
+        // The claim of the screen (spec §6.2, invariant B12), checked by `fb_rules` from ring 3
+        // with the framebuffer and a debug log: the claim's rules and errors, the claim kept
+        // while a mapping lives. While it holds the screen, a kernel line reaches serial and
+        // the log ring but not the screen (the cells drawn do not move); once it has ended the
+        // kernel takes the screen back, says so, and draws again.
+        let screen = framebuffer::framebuffer().expect("the framebuffer object");
+        let info = screen.info();
+        let job = child_job();
+        let mut sampled = 0;
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            let (_, program) = process::spawn(
+                &job,
+                TEST_FB_RULES_ELF,
+                "fb_rules",
+                Identity::ROOT,
+                alloc::vec![
+                    (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                    (Object::Framebuffer(screen), FRAMEBUFFER_RIGHTS),
+                ],
+                b"debug_log\0framebuffer\0",
+            )
+            .expect("fb_rules loads");
+            // While it runs: once per hand-over, log a line and look at the cells drawn and
+            // the ring. A look counts only if that one hand-over spanned it.
+            let deadline = time::nanos_since_boot() + 60_000_000_000;
+            let mut looked_at = None;
+            while program.status().is_none() && time::nanos_since_boot() < deadline {
+                let over = crate::klog::hand_overs();
+                if crate::klog::screen_handed_over() && looked_at != Some(over) {
+                    let cells = crate::klog::screen_cells();
+                    let from = crate::log_ring::published();
+                    crate::klog::kinfo!(tag: "fbtest", "logged while the screen is claimed");
+                    let after = crate::klog::screen_cells();
+                    if crate::klog::screen_handed_over() && crate::klog::hand_overs() == over {
+                        assert_eq!(after, cells, "a line was drawn on a claimed screen");
+                        let mut kept = false;
+                        crate::log_ring::last_records_unlocked(64, |r| {
+                            kept |= r.tag == "fbtest" && r.seq >= from;
+                        });
+                        assert!(kept, "the line did not reach the log ring");
+                        sampled += 1;
+                        looked_at = Some(over);
+                    }
+                }
+                sched::sleep(5 * NAP_NS);
+            }
+            status = Some(ended_within(&program, 10));
+        });
+        assert_eq!(
+            status,
+            Some(Some(Exited(0))),
+            "fb_rules failed (its exit code names the check) or did not end within 60 s; \
+             captured log:\n{log}"
+        );
+        assert!(
+            sampled > 0,
+            "never saw the screen claimed; captured log:\n{log}"
+        );
+        assert!(
+            log.lines()
+                .any(|l| l == "fbtest logged while the screen is claimed"),
+            "the line did not reach serial; captured log:\n{log}"
+        );
+        // It claimed this screen, painted it, and had its claim taken back twice (after the
+        // first claim's mapping went, and at its exit).
+        let claimed = alloc::format!(
+            "fb_rules claimed {}x{} stride {} size {}",
+            info.width,
+            info.height,
+            info.stride,
+            info.size
+        );
+        assert!(
+            log.lines().any(|l| l == claimed),
+            "{claimed:?}; captured log:\n{log}"
+        );
+        assert!(
+            log.lines().any(|l| l == "fb_rules painted"),
+            "captured log:\n{log}"
+        );
+        assert!(
+            log.lines().filter(|&l| l == TAKEN_BACK).count() >= 2,
+            "captured log:\n{log}"
+        );
+        // The kernel draws again.
+        assert!(!screen.is_claimed() && !crate::klog::screen_handed_over());
+        let cells = crate::klog::screen_cells();
+        crate::klog::kinfo!(tag: "fbtest", "drawn again");
+        assert_ne!(crate::klog::screen_cells(), cells, "the line was not drawn");
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
     });
 

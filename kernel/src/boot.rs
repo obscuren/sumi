@@ -52,6 +52,51 @@ pub struct Framebuffer {
     edid: *const u8,
 }
 
+impl Framebuffer {
+    /// Whether the framebuffer keeps the surface contract the kernel's console and a display
+    /// manager draw by: each row fits in the stride (`width ≤ pitch / 4`); each channel's shift
+    /// is 0, 8, 16 or 24 and the three differ (so each is a whole byte of its own); and the
+    /// screen is wider than the boot log's padding on both sides, and taller than it above and
+    /// below. A framebuffer that breaks it is no framebuffer to the kernel.
+    pub fn validate(&self) -> bool {
+        let shifts = [
+            self.red_mask_shift,
+            self.green_mask_shift,
+            self.blue_mask_shift,
+        ];
+        self.width <= self.pitch / 4
+            && shifts.iter().all(|s| [0, 8, 16, 24].contains(s))
+            && shifts[0] != shifts[1]
+            && shifts[1] != shifts[2]
+            && shifts[0] != shifts[2]
+            && 2 * (sumi_style::BOOT_LOG_PADDING_X_PX as u64) < self.width
+            && 2 * (sumi_style::BOOT_LOG_PADDING_Y_PX as u64) < self.height
+    }
+
+    /// A 32-bpp framebuffer description with 8-bit channels at `shifts` (red, green, blue), for
+    /// tests of [`validate`](Self::validate) (ktest builds).
+    #[cfg(feature = "ktest")]
+    pub fn for_test(address: u64, width: u64, height: u64, pitch: u64, shifts: [u8; 3]) -> Self {
+        Framebuffer {
+            address: address as *mut u8,
+            width,
+            height,
+            pitch,
+            bpp: 32,
+            memory_model: 1,
+            red_mask_size: 8,
+            red_mask_shift: shifts[0],
+            green_mask_size: 8,
+            green_mask_shift: shifts[1],
+            blue_mask_size: 8,
+            blue_mask_shift: shifts[2],
+            _unused: [0; 7],
+            edid_size: 0,
+            edid: core::ptr::null(),
+        }
+    }
+}
+
 #[repr(C)]
 struct Request<R> {
     magic: [u64; 2],

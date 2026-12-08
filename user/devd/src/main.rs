@@ -802,6 +802,7 @@ fn main() -> i64 {
         hardware_authority: None,
         identity_authority: None,
         log_source: None,
+        framebuffer: None,
         elf: None,
     };
     let Ok(mut children) = Children::new(nodes, false, CHILDREN_KEY) else {
