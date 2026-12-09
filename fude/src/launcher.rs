@@ -176,11 +176,23 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
                 })
             })
             .transpose()?;
-        // An explicit `only` wins; otherwise the user's rule for this command.
+        // An explicit `only` (or `__FUDE_ONLY` value) wins; otherwise the user's rule for this
+        // command.
         let by_rule = only.is_none();
         let mut notice = None;
         let narrowing = match only {
-            Some(n) => Some(n),
+            Some(n) => {
+                // It replaces the command's rule rather than narrowing it further: say so.
+                if let Some(rule) = narrow::lock(&self.policy).rule_for(&request.argv0) {
+                    notice = Some(format!(
+                        "fude: {}: this narrowing replaces the rule `always {} = {}` for this run\n",
+                        request.argv0,
+                        rule.commands.join(" "),
+                        rule.items.join(" ")
+                    ));
+                }
+                Some(n)
+            }
             None => self.by_rule(request, &mut notice)?,
         };
         // The Sumi launcher enforces it: it gets the narrowing, the program does not.

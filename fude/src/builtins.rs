@@ -91,11 +91,11 @@ macro_rules! words_builtin {
 
 /// `only`'s help on the host, where nothing is enforced.
 #[cfg(not(target_os = "sumi"))]
-const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal. It narrows programs: a builtin, function or alias is refused (give the program's path). Inside another only, it narrows that one further. On this host it is not enforced: the command runs with everything your account can reach, and Fude says so.";
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal. It narrows programs: a builtin, function or alias is refused (give the program's path), and so is a variable assignment before the command (give the program a variable through env: only . -- env V=1 prog). Inside another only, it narrows that one further. On this host it is not enforced: the command runs with everything your account can reach, and Fude says so.";
 
 /// `only`'s help on Sumi, where it is enforced (plan 7e Task 4).
 #[cfg(target_os = "sumi")]
-const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal, plus programs (/boot) and the account query (/svc/accounts); nothing else is in its view. It narrows programs: a builtin, function or alias is refused (give the program's path). Inside another only, it narrows that one further. The network waits for networking (phase 11): with net the command runs without it.";
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal, plus programs (/boot) and the account query (/svc/accounts); nothing else is in its view. It narrows programs: a builtin, function or alias is refused (give the program's path), and so is a variable assignment before the command (give the program a variable through env: only . -- env V=1 prog). Inside another only, it narrows that one further. The network waits for networking (phase 11): with net the command runs without it.";
 
 words_builtin!(
     OnlyCommand,
@@ -119,7 +119,7 @@ words_builtin!(
     AlwaysCommand,
     "Narrow every run of some commands.",
     "always [<command>... = <folder|net|@profile>...]   or   always -r <command>...",
-    "`always npm npx = .` gives every npm and npx run only the folder it runs in. With no arguments, lists the rules; -r removes them. No rules ship by default."
+    "`always npm npx = .` gives every npm and npx run only the folder it runs in. A rule narrows programs: a builtin, function, alias or keyword is refused. An only typed for the command replaces its rule for that run. With no arguments, lists the rules; -r removes them. No rules ship by default."
 );
 
 impl<SE: ShellExtensions> builtins::Builtin<SE> for OnlyCommand
@@ -144,10 +144,16 @@ where
         // quoted, so an assignment word would be taken for the program; it is refused, naming
         // it, rather than looked up (ruling F2-I3).
         if narrow::looks_like_an_assignment(&cmd[0]) {
+            // The variable reaches the program through `env`, which is itself a program.
+            let program = cmd
+                .iter()
+                .find(|w| !narrow::looks_like_an_assignment(w))
+                .map_or("<program>", String::as_str);
             writeln!(
                 context.stderr(),
-                "only: {} is an assignment; only narrows programs (give the program after --)",
-                cmd[0]
+                "only: {} is an assignment; only narrows programs (to give the program a variable: only … -- env {} {program})",
+                cmd[0],
+                cmd[0],
             )?;
             return Ok(status(2));
         }
@@ -352,6 +358,22 @@ where
         }
         match self.args.iter().position(|a| a == "=") {
             Some(eq) if eq > 0 => {
+                // A rule applies only to a program the launcher starts: a name the shell runs
+                // itself would keep a rule that never applies, silently.
+                for name in &self.args[..eq] {
+                    let what = if name == "only" {
+                        Some("a shell builtin")
+                    } else {
+                        not_a_program(&context, name)
+                    };
+                    if let Some(what) = what {
+                        writeln!(
+                            context.stderr(),
+                            "always: {name} is {what}; a rule narrows programs, and this never starts one"
+                        )?;
+                        return Ok(status(2));
+                    }
+                }
                 narrow::lock(&policy).add_rule(Rule {
                     commands: self.args[..eq].to_vec(),
                     items: self.args[eq + 1..].to_vec(),

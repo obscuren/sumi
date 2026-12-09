@@ -746,3 +746,94 @@ async fn the_narrowing_is_handed_on_whichever_way_it_came() {
         assert!(env.iter().filter(|(n, _)| n == ONLY_VAR).count() <= 1);
     }
 }
+
+/// 7e final re-review (carried into 7.5): `only`'s refusal of an assignment, and its help, say
+/// how to give the program a variable: through `env`, which is a program.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_assignment_refusal_says_how_to_give_a_variable() {
+    let mut t = T::new().await;
+    for (script, hint) in [
+        ("only project -- V=1 ./prog a", "only … -- env V=1 ./prog"),
+        ("only project -- V=1 W=2 ./prog", "only … -- env V=1 ./prog"),
+        ("only project -- V=1", "only … -- env V=1 <program>"),
+    ] {
+        let (code, _, err) = t.run(script).await;
+        assert_eq!(code, 2, "{script}: {err}");
+        assert!(
+            err.contains(&format!("to give the program a variable: {hint}")),
+            "{script}: {err}"
+        );
+        assert_eq!(err.lines().count(), 1, "{script}: {err}");
+    }
+    assert!(t.launches().is_empty());
+    let (code, out, err) = t.run("help only").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("env V=1"), "{out}");
+}
+
+/// 7e final re-review (carried into 7.5): a rule only ever applies to a program the launcher
+/// starts, so `always` refuses a name the shell runs itself (a builtin, `only` included, a
+/// function, an alias or a keyword), naming what it is, rather than keep a rule that never
+/// applies. The whole rule is refused: nothing is added.
+#[tokio::test(flavor = "multi_thread")]
+async fn always_refuses_what_is_not_a_program() {
+    let mut t = T::new().await;
+    t.run("f() { ./inner; }\nalias ll=./prog").await;
+    for (script, what) in [
+        ("always cd = .", "cd is a shell builtin"),
+        ("always source = .", "source is a shell builtin"),
+        ("always only = .", "only is a shell builtin"),
+        ("always always = .", "always is a shell builtin"),
+        ("always prog f = .", "f is a shell function"),
+        ("always ll = .", "ll is an alias"),
+        ("always if = .", "if is a shell keyword"),
+    ] {
+        let (code, _, err) = t.run(script).await;
+        assert_eq!(code, 2, "{script}: {err}");
+        assert!(
+            err.contains(&format!(
+                "always: {what}; a rule narrows programs, and this never starts one"
+            )),
+            "{script}: {err}"
+        );
+    }
+    assert_eq!(t.run("always").await.1, "", "no rule was added");
+    let (code, _, err) = t.run("cd project").await;
+    assert_eq!(code, 0, "{err}");
+    assert!(err.is_empty(), "{err}");
+    // A program's name is still taken.
+    let (code, _, err) = t.run("always prog = .").await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(t.run("always").await.1, "always prog = .\n");
+}
+
+/// 7e final re-review (carried into 7.5): an explicit narrowing (a typed `only`, or a
+/// `__FUDE_ONLY=` value) replaces the command's `always` rule rather than narrowing it
+/// further, so Fude says so in one line; with no rule for the command, or no explicit
+/// narrowing, it says nothing of the kind.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explicit_narrowing_over_a_rule_says_it_replaces_it() {
+    let mut t = T::new().await;
+    t.run("always prog = .").await;
+    let notice = "fude: ./prog: this narrowing replaces the rule `always prog = .` for this run";
+    let (code, _, err) = t.run("only project -- ./prog").await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err.matches(notice).count(), 1, "{err}");
+    assert!(!t.launches().pop().unwrap().by_rule);
+
+    let n = Narrowing {
+        folders: vec![t.cwd().join("project")],
+        net: false,
+    };
+    let (code, _, err) = t
+        .run(&format!("{ONLY_VAR}={} ./prog", quote(&n.encode())))
+        .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(err.matches(notice).count(), 1, "{err}");
+    assert_eq!(t.launches().pop().unwrap().narrowing, Some(n));
+
+    for script in ["./prog", "only project -- ./other"] {
+        let (_, _, err) = t.run(script).await;
+        assert!(!err.contains("replaces the rule"), "{script}: {err}");
+    }
+}
