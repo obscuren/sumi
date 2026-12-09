@@ -3,9 +3,7 @@
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::fmt;
-#[cfg(feature = "ktest")]
-use core::sync::atomic::AtomicU32;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::runqueue::Link;
 use super::timer::TimerRef;
@@ -132,6 +130,16 @@ pub struct Thread {
     user: UnsafeCell<Option<UserContext>>,
     /// The charging scope its allocations are in, if any (`mm::heap::charging`).
     pub charging: ChargeContext,
+    /// How many sleeping locks (`sync::Mutex`) it holds now: counted by the lock as the
+    /// thread takes and releases each, so that a user copy knows whether it may take the
+    /// address-space lock to fill a page (`sched::current_holds_mutex`). Only the thread
+    /// itself reads or writes it.
+    pub mutexes_held: AtomicU32,
+    /// The address of a user copy of the system call under way that faulted where it could
+    /// not fill a page, plus one; 0 for none (ktest builds: `usercopy::settle_miss`). Only
+    /// the thread itself reads or writes it.
+    #[cfg(feature = "ktest")]
+    pub missed_fill: AtomicU64,
     /// In a system call body (ktest builds: see `sched::syscall_preemptions`).
     #[cfg(feature = "ktest")]
     pub in_syscall: AtomicBool,
@@ -264,6 +272,9 @@ impl Thread {
             link: UnsafeCell::new(Link::new()),
             user: UnsafeCell::new(context),
             charging: ChargeContext::new(),
+            mutexes_held: AtomicU32::new(0),
+            #[cfg(feature = "ktest")]
+            missed_fill: AtomicU64::new(0),
             #[cfg(feature = "ktest")]
             in_syscall: AtomicBool::new(false),
             #[cfg(feature = "ktest")]

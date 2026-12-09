@@ -3,6 +3,8 @@ name = "testprogs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# The main-stack sizes `stack_big` and `stack_small` ask for in their files.
+build = "build.rs"
 
 # Userspace programs that misbehave on purpose; the kernel's ktests run them.
 
@@ -45,6 +47,42 @@ bench = false
 [[bin]]
 name = "vmo_rules"
 path = "src/bin/vmo_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "touch_rules"
+path = "src/bin/touch_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "touch_hog"
+path = "src/bin/touch_hog.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "touch_race"
+path = "src/bin/touch_race.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "deep_main"
+path = "src/bin/deep_main.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "stack_big"
+path = "src/bin/stack_big.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "stack_small"
+path = "src/bin/stack_small.rs"
 test = false
 bench = false
 

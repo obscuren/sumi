@@ -297,6 +297,10 @@ fn check_addr(addr: u64) -> Result<(), Error> {
 /// `Fault` if the word is not readable user memory. See the module docs.
 pub fn wait(pid: u64, addr: u64, expected: u32, deadline: Option<u64>) -> Result<(), Error> {
     check_addr(addr)?;
+    // The word is read under the bucket's lock, where a page that is filled when touched
+    // cannot be filled: so here (`NoMemory` if the job has no room for it; a word that is no
+    // user memory is the read's `Fault`).
+    usercopy::fill_user_before_copy(addr, 4, false)?;
     wait_while(pid, addr, deadline, || {
         Ok(usercopy::read_u32(addr)? == expected)
     })

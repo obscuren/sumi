@@ -134,6 +134,17 @@ fn run_one(t: &'static KTest) {
         );
         qemu::exit(QemuExit::Failure);
     }
+    // A user copy that faulted on a fill-on-touch page where it could not fill it (under a
+    // lock, or with interrupts off) is a call site whose `fill_user` is missing, even when
+    // the test passed: the count must stay 0 across the whole suite (invariant M8).
+    let misses = crate::user::usercopy::locked_misses();
+    if misses != 0 {
+        serial_println!(
+            "test {} ... FAILED ({misses} user copies found a fill-on-touch page not filled)",
+            t.name
+        );
+        qemu::exit(QemuExit::Failure);
+    }
 }
 
 /// Logs the kernel's own heap pages (allocated outside any charging scope), now and at most

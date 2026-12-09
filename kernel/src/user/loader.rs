@@ -1,10 +1,28 @@
 //! Loads an ELF executable into a fresh user address space (`user::process` starts it).
 //!
+//! **Where the image goes** (invariant M9). A position-independent file (`ET_DYN`: everything
+//! Sumi builds) is placed at a random page-aligned base in the image zone
+//! (`sumi_abi::layout::random_start(IMAGE_BASE, r)`, about 28 bits from the kernel's
+//! generator): each segment, and the entry point, is the file's address plus that base. The
+//! kernel changes no byte of it: the program's own start code applies its relocations
+//! (`sumi_elf::reloc`, invariant P6). A fixed-address file (`ET_EXEC`) goes where it says,
+//! which must be below every random zone (`EXEC_END`). A file with an interpreter, or one
+//! asking for a stack over the most, was refused by `sumi_elf` already.
+//!
 //! Every segment page gets a freshly allocated, zeroed frame into which the file bytes are
 //! copied (so neither alignment of the file offsets nor `memsz > filesz` needs special casing),
 //! mapped user-accessible, writable only if the segment is, and no-execute unless it is
-//! executable. The stack is [`USER_STACK_SIZE`] bytes ending at [`USER_STACK_TOP`], with an
-//! unmapped guard page below; segments must end below that guard page.
+//! executable.
+//!
+//! **The main stack** (invariant M10) is a fill-on-touch memory object (`object::memory`,
+//! invariant M8) of `sumi_elf::main_stack_size` bytes: 8 MiB, or what the file's
+//! `PT_GNU_STACK` header asks for, at least 64 KiB and at most 256 MiB. It is mapped
+//! writable, never executable, ending at a random top in the stack zone
+//! (`layout::stack_top`), and nothing is mapped in the page below it: the guard page. No page
+//! of it exists, or is charged, until the program touches it; a touch the job has no room
+//! for kills the program with a line naming a stack page (`user::fault`). The object has no
+//! handle: its mapping holds it, so it lives exactly as long as the address space (or until
+//! the program unmaps it).
 //!
 //! The image is read from its source ([`ElfSource`]: a byte slice for the boot modules and the
 //! kernel tests, the memory object `spawn` names) where it is needed, never copied whole: the
@@ -17,7 +35,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use sumi_elf::{EHDR_SIZE, ElfError, ElfImage, Segment};
+use sumi_abi::layout;
+use sumi_elf::{EHDR_SIZE, ElfError, ElfImage, ElfKind, Segment};
 use x86_64::structures::paging::PageTableFlags;
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -26,19 +45,15 @@ use crate::mm::heap;
 use crate::mm::vmm::{AddressSpace, MapError};
 use crate::object::job::Job;
 use crate::object::memory::MemoryObject;
+use crate::random;
 
 const PAGE_SIZE: u64 = 4096;
 
-/// The initial user stack pointer (the stack grows down from here).
-pub const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
-pub const USER_STACK_SIZE: u64 = 64 << 10;
-/// Bottom of the unmapped guard page below the stack. Every segment must end at or below it.
-const STACK_GUARD: u64 = USER_STACK_TOP - USER_STACK_SIZE - PAGE_SIZE;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadError {
-    /// The image is not a valid executable for Sumi. A segment reaching into the stack or its
-    /// guard page is reported as `SegmentNotUser`.
+    /// The image is not a valid executable for Sumi. A fixed-address file with a segment
+    /// ending above `layout::EXEC_END`, and a position-independent one spanning more than
+    /// `layout::IMAGE_SPAN_MAX`, are reported as `SegmentNotUser`.
     Elf(ElfError),
     /// Physical memory or kernel heap ran out, or the job's limits were reached.
     OutOfMemory,
@@ -89,35 +104,85 @@ impl ElfSource for MemoryObject {
     }
 }
 
-/// Builds the address space for the image `elf` holds (segments and stack), charged to `job`,
-/// without starting anything. Returns it with the entry point. On error nothing is left
+/// A program loaded by [`load`], not started.
+pub struct Loaded {
+    /// Its address space: the image's segments and the main stack's mapping.
+    pub space: AddressSpace,
+    /// Where it starts running: the file's entry point, plus `base`.
+    pub entry: u64,
+    /// The base the image was loaded at: random for a position-independent file, 0 for a
+    /// fixed-address one. `entry` has it added already; the tests read it.
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
+    pub base: u64,
+    /// Where the main stack ends: the first thread's stack pointer. Page aligned.
+    pub stack_top: u64,
+}
+
+/// Builds the address space for the image `elf` holds (segments and main stack: see the
+/// module docs), charged to `job`, without starting anything. On error nothing is left
 /// allocated or charged.
-pub fn load<S: ElfSource + ?Sized>(
-    job: &Arc<Job>,
-    elf: &S,
-) -> Result<(AddressSpace, u64), LoadError> {
+pub fn load<S: ElfSource + ?Sized>(job: &Arc<Job>, elf: &S) -> Result<Loaded, LoadError> {
     let image = read_headers(job, elf)?;
-    // `parse` guarantees vaddr + memsz <= USER_TOP, so the sum cannot overflow.
-    if image
-        .segments
-        .iter()
-        .any(|s| s.vaddr + s.memsz > STACK_GUARD)
-    {
+    // `parse` guarantees vaddr + memsz <= USER_TOP for every segment, so no sum overflows.
+    let span = image.segments.iter().map(|s| s.vaddr + s.memsz).max();
+    let span = span.unwrap_or(0);
+    let limit = match image.kind {
+        ElfKind::Exec => layout::EXEC_END,
+        ElfKind::Dyn => layout::IMAGE_SPAN_MAX,
+    };
+    if span > limit {
         return Err(LoadError::Elf(ElfError::SegmentNotUser));
     }
+    let (r_image, r_stack) = random_pair();
+    let base = match image.kind {
+        ElfKind::Exec => 0,
+        // The highest base plus the largest span ends below the heap's zone
+        // (`zones_do_not_overlap`).
+        ElfKind::Dyn => layout::random_start(layout::IMAGE_BASE, r_image),
+    };
+    let stack_size = sumi_elf::main_stack_size(&image);
+    let stack_top = layout::stack_top(r_stack);
     // Dropping `space` on an early return frees whatever was mapped so far.
     let mut space = AddressSpace::new_user(job).ok_or(LoadError::OutOfMemory)?;
     for seg in &image.segments {
-        load_segment(&mut space, elf, seg)?;
+        load_segment(&mut space, elf, seg, base)?;
     }
-    let stack_flags = PageTableFlags::PRESENT
-        | PageTableFlags::USER_ACCESSIBLE
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::NO_EXECUTE;
-    for page in (USER_STACK_TOP - USER_STACK_SIZE..USER_STACK_TOP).step_by(PAGE_SIZE as usize) {
-        map_new(&mut space, page, stack_flags)?;
-    }
-    Ok((space, image.entry))
+    // The main stack: no page yet, each charged to `job` when the program first touches it.
+    // The size is whole pages from `STACK_MIN` to `STACK_MAX`, so the object can be made, and
+    // the lowest top leaves room for the largest stack and the guard page below it inside
+    // the stack zone, which no image reaches.
+    let stack = MemoryObject::create_on_touch(job, stack_size).map_err(|e| match e {
+        sumi_abi::Error::NoMemory => LoadError::OutOfMemory,
+        e => panic!("loader: a main stack of {stack_size:#x} bytes: {e:?}"),
+    })?;
+    space
+        .map_main_stack(VirtAddr::new(stack_top - stack_size), &stack)
+        .map_err(|e| match e {
+            MapError::OutOfFrames | MapError::OutOfMemory => LoadError::OutOfMemory,
+            // The calling thread was killed: its spawn fails, as any call of it does now.
+            MapError::Killed => LoadError::OutOfMemory,
+            e => panic!("loader: mapping the main stack below {stack_top:#x} failed: {e:?}"),
+        })?;
+    Ok(Loaded {
+        space,
+        entry: base + image.entry,
+        base,
+        stack_top,
+    })
+}
+
+/// Two random numbers from the kernel's generator: one for the image's base, one for the
+/// main stack's top. The bytes are wiped once read: where a program lies is its secret.
+fn random_pair() -> (u64, u64) {
+    let mut bytes = [0u8; 16];
+    random::fill(&mut bytes);
+    let (a, b) = bytes.split_at(8);
+    let pair = (
+        u64::from_le_bytes(a.try_into().expect("8 bytes")),
+        u64::from_le_bytes(b.try_into().expect("8 bytes")),
+    );
+    random::wipe(&mut bytes);
+    pair
 }
 
 /// Reads and checks the headers of the image `elf` holds: its ELF header, then as many bytes
@@ -147,11 +212,13 @@ fn read_headers<S: ElfSource + ?Sized>(job: &Arc<Job>, elf: &S) -> Result<ElfIma
     sumi_elf::parse_headers(&head, file_len).map_err(LoadError::Elf)
 }
 
-/// Maps every page `seg` touches, reading its file bytes from `elf` into the new frames.
+/// Maps every page `seg` touches, `base` above where the file says, reading its file bytes
+/// from `elf` into the new frames.
 fn load_segment<S: ElfSource + ?Sized>(
     space: &mut AddressSpace,
     elf: &S,
     seg: &Segment,
+    base: u64,
 ) -> Result<(), LoadError> {
     let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
     if seg.writable {
@@ -160,14 +227,17 @@ fn load_segment<S: ElfSource + ?Sized>(
     if !seg.executable {
         flags |= PageTableFlags::NO_EXECUTE;
     }
-    // `parse_headers` checked file_offset + filesz <= elf.len(), so no sum below overflows.
-    let file_end = seg.vaddr + seg.filesz;
-    let start = seg.vaddr & !(PAGE_SIZE - 1);
-    let end = (seg.vaddr + seg.memsz).next_multiple_of(PAGE_SIZE);
+    // `parse_headers` checked file_offset + filesz <= elf.len(), and `load` that the segment
+    // ends inside its zone at this base, so no sum below overflows. The base is page
+    // aligned: the segment keeps its place in its pages.
+    let vaddr = base + seg.vaddr;
+    let file_end = vaddr + seg.filesz;
+    let start = vaddr & !(PAGE_SIZE - 1);
+    let end = (vaddr + seg.memsz).next_multiple_of(PAGE_SIZE);
     for page in (start..end).step_by(PAGE_SIZE as usize) {
         let frame = map_new(space, page, flags)?;
         // The part of the file-backed range [vaddr, file_end) that lies in this page.
-        let (lo, hi) = (page.max(seg.vaddr), (page + PAGE_SIZE).min(file_end));
+        let (lo, hi) = (page.max(vaddr), (page + PAGE_SIZE).min(file_end));
         if lo < hi {
             let at = (boot::hhdm_offset() + frame.as_u64() + (lo - page)) as *mut u8;
             // SAFETY: the frame was just allocated (zeroed) and mapped into `space`, which is
@@ -177,7 +247,7 @@ fn load_segment<S: ElfSource + ?Sized>(
             // memory object's frames) is never this new frame.
             let dst = unsafe { core::slice::from_raw_parts_mut(at, (hi - lo) as usize) };
             // On error `load` drops `space`, which frees every frame mapped so far.
-            elf.read(seg.file_offset + (lo - seg.vaddr), dst)?;
+            elf.read(seg.file_offset + (lo - vaddr), dst)?;
         }
     }
     Ok(())
@@ -194,7 +264,7 @@ fn map_new(
         .map_err(|e| match e {
             MapError::OutOfFrames => LoadError::OutOfMemory,
             // `parse` rejects segments sharing a page and segments above USER_TOP, and `load`
-            // keeps them off the stack, so anything else is a loader bug.
+            // keeps them inside their zone, so anything else is a loader bug.
             e => panic!("loader: mapping {page:#x} failed: {e:?}"),
         })
 }
@@ -206,8 +276,15 @@ mod tests {
     use crate::mm::pmm;
     use crate::sched::ExitStatus;
     use crate::user::process::{SpawnError, run_program, spawn_with_log};
-    use crate::user::{TEST_BAD_PTR_ELF, TEST_EXIT_ZERO_ELF};
+    use crate::user::{
+        TEST_BAD_PTR_ELF, TEST_DEEP_MAIN_ELF, TEST_EXIT_ZERO_ELF, TEST_EXIT_ZERO_EXEC_ELF,
+        TEST_STACK_BIG_ELF, TEST_STACK_SMALL_ELF,
+    };
     use sumi_abi::JobLimits;
+    use sumi_abi::layout::{
+        EXEC_END, IMAGE_BASE, IMAGE_SPAN_MAX, RANDOM_PAGES, STACK_DEFAULT, STACK_MAX, STACK_MIN,
+        STACK_TOP_MAX, STACK_ZONE,
+    };
 
     ktest!(program_runs_and_exits, {
         assert_eq!(
@@ -231,55 +308,425 @@ mod tests {
         assert_eq!(pmm::free_frames(), before);
     });
 
+    const PRESENT_USER: PageTableFlags =
+        PageTableFlags::PRESENT.union(PageTableFlags::USER_ACCESSIBLE);
+    const USER_RX: PageTableFlags = PRESENT_USER;
+    const USER_RO: PageTableFlags = PRESENT_USER.union(PageTableFlags::NO_EXECUTE);
+    const USER_RW: PageTableFlags = USER_RO.union(PageTableFlags::WRITABLE);
+
+    /// The present, user, writable and no-execute bits of the page at `va` in `space`.
+    fn flags(space: &AddressSpace, va: u64) -> Option<PageTableFlags> {
+        space.translate(VirtAddr::new(va)).map(|(_, f)| f & USER_RW)
+    }
+
+    /// Checks `loaded`, made from `elf` and never run (so nothing races the checks): each
+    /// segment's pages at its place above the base with the segment's flags, the entry
+    /// point, and the main stack (`stack_size` bytes below a top inside the stack zone, no
+    /// page of it there, the page below it and the page at its top in no mapping; a page
+    /// filled as a touch fills it is user read-write, never executable). Returns which kinds
+    /// of segment it saw: (text, read-only data, data).
+    fn check_loaded(loaded: &mut Loaded, elf: &[u8], stack_size: u64) -> (bool, bool, bool) {
+        let image = sumi_elf::parse(elf).expect("parses");
+        assert_eq!(loaded.entry, loaded.base + image.entry);
+        assert_eq!(loaded.base % PAGE_SIZE, 0);
+        let mut kinds = (false, false, false);
+        for seg in &image.segments {
+            let expected = match (seg.executable, seg.writable) {
+                (true, false) => {
+                    kinds.0 = true;
+                    USER_RX
+                }
+                (false, false) => {
+                    kinds.1 = true;
+                    USER_RO
+                }
+                (false, true) => {
+                    kinds.2 = true;
+                    USER_RW
+                }
+                (true, true) => {
+                    panic!("segment at {:#x} is writable and executable", seg.vaddr)
+                }
+            };
+            let start = loaded.base + seg.vaddr;
+            let end = start + seg.memsz;
+            for page in (start & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
+                assert_eq!(
+                    flags(&loaded.space, page),
+                    Some(expected),
+                    "segment page {page:#x}"
+                );
+            }
+        }
+        // The main stack: its whole range is the mapping's, and no page is there yet.
+        let top = loaded.stack_top;
+        assert_eq!(top % PAGE_SIZE, 0);
+        assert!(top <= STACK_TOP_MAX, "{top:#x}");
+        assert!(top - STACK_MAX - PAGE_SIZE >= STACK_ZONE, "{top:#x}");
+        let bottom = top - stack_size;
+        assert_eq!(loaded.space.main_stack(), Some(bottom..top));
+        for page in [bottom, bottom + PAGE_SIZE, top - PAGE_SIZE] {
+            let mapping = loaded.space.on_touch_mapping(page).expect("a stack page");
+            assert!(mapping.is_main_stack() && mapping.writable());
+            assert_eq!(mapping.range(), bottom..top);
+            assert_eq!(flags(&loaded.space, page), None, "stack page {page:#x}");
+        }
+        // The guard page below it, and the page above it: in no mapping, not present.
+        for page in [bottom - PAGE_SIZE, top] {
+            assert!(loaded.space.on_touch_mapping(page).is_none(), "{page:#x}");
+            assert_eq!(flags(&loaded.space, page), None, "{page:#x}");
+            assert_eq!(
+                loaded.space.fill(VirtAddr::new(page), true),
+                Err(crate::mm::vmm::FillError::NotFillable),
+                "{page:#x}"
+            );
+        }
+        // A touch puts in one page, writable and never executable.
+        assert_eq!(loaded.space.fill(VirtAddr::new(top - 8), true), Ok(()));
+        assert_eq!(flags(&loaded.space, top - PAGE_SIZE), Some(USER_RW));
+        assert_eq!(flags(&loaded.space, top - 2 * PAGE_SIZE), None);
+        kinds
+    }
+
     ktest!(load_maps_with_the_right_flags, {
-        let present_user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-        let nx = PageTableFlags::NO_EXECUTE;
-        let rw = PageTableFlags::WRITABLE;
-        let (user_rx, user_ro, user_rw) = (present_user, present_user | nx, present_user | rw | nx);
         // Between them, the two images have text (R-X), rodata (R--) and data/bss (RW-).
         let mut kinds = (false, false, false);
         for elf in [TEST_EXIT_ZERO_ELF, TEST_BAD_PTR_ELF] {
-            let image = sumi_elf::parse(elf).expect("parses");
-            // Built but never run, so nothing races the checks below.
-            let (space, entry) = load(&Job::root(), elf).expect("loads");
-            assert_eq!(entry, image.entry);
-            let flags = |va: u64| {
-                let mask = present_user | rw | nx;
-                space.translate(VirtAddr::new(va)).map(|(_, f)| f & mask)
-            };
-            for seg in &image.segments {
-                let expected = match (seg.executable, seg.writable) {
-                    (true, false) => {
-                        kinds.0 = true;
-                        user_rx
-                    }
-                    (false, false) => {
-                        kinds.1 = true;
-                        user_ro
-                    }
-                    (false, true) => {
-                        kinds.2 = true;
-                        user_rw
-                    }
-                    (true, true) => {
-                        panic!("segment at {:#x} is writable and executable", seg.vaddr)
-                    }
-                };
-                let end = seg.vaddr + seg.memsz;
-                for page in (seg.vaddr & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
-                    assert_eq!(flags(page), Some(expected), "segment page {page:#x}");
-                }
-            }
-            let stack_bottom = USER_STACK_TOP - USER_STACK_SIZE;
-            assert_eq!(USER_STACK_SIZE, 64 << 10);
-            for page in (stack_bottom..USER_STACK_TOP).step_by(PAGE_SIZE as usize) {
-                assert_eq!(flags(page), Some(user_rw), "stack page {page:#x}");
-            }
-            assert_eq!(flags(STACK_GUARD), None, "guard page");
-            assert_eq!(STACK_GUARD + PAGE_SIZE, stack_bottom);
-            assert_eq!(flags(USER_STACK_TOP), None, "above the stack");
+            let mut loaded = load(&Job::root(), elf).expect("loads");
+            let seen = check_loaded(&mut loaded, elf, STACK_DEFAULT);
+            kinds = (kinds.0 | seen.0, kinds.1 | seen.1, kinds.2 | seen.2);
         }
         assert_eq!(kinds, (true, true, true));
+        assert_eq!(STACK_DEFAULT, 8 << 20);
+    });
+
+    ktest!(dyn_loads_at_random_bases, {
+        // Invariant M9: a position-independent file goes to a random base in the image
+        // zone, its main stack to a random top in the stack zone, anew for every load.
+        let image = sumi_elf::parse(TEST_EXIT_ZERO_ELF).expect("parses");
+        assert_eq!(image.kind, sumi_elf::ElfKind::Dyn);
+        let mut first = load(&Job::root(), TEST_EXIT_ZERO_ELF).expect("loads");
+        let mut second = load(&Job::root(), TEST_EXIT_ZERO_ELF).expect("loads");
+        assert_ne!(first.base, second.base);
+        assert_ne!(first.stack_top, second.stack_top);
+        for loaded in [&mut first, &mut second] {
+            let image_zone = IMAGE_BASE..IMAGE_BASE + RANDOM_PAGES * PAGE_SIZE;
+            assert!(image_zone.contains(&loaded.base), "{:#x}", loaded.base);
+            check_loaded(loaded, TEST_EXIT_ZERO_ELF, STACK_DEFAULT);
+        }
+        drop((first, second));
+        // Sixteen more: no base and no top twice (2^28 places each), and the bases are not
+        // all in one small corner of the zone: they differ above the low 2^20 pages.
+        let mut seen: Vec<(u64, u64)> = Vec::new();
+        for _ in 0..16 {
+            let loaded = load(&Job::root(), TEST_EXIT_ZERO_ELF).expect("loads");
+            assert!(
+                seen.iter()
+                    .all(|&(base, top)| base != loaded.base && top != loaded.stack_top)
+            );
+            seen.push((loaded.base, loaded.stack_top));
+        }
+        let high = |v: u64| v >> 32;
+        assert!(seen.iter().any(|&(base, _)| high(base) != high(seen[0].0)));
+        assert!(seen.iter().any(|&(_, top)| high(top) != high(seen[0].1)));
+        // And it runs there: its own start code relocates it (invariant P6).
+        for _ in 0..4 {
+            assert_eq!(
+                run_program(&Job::root(), TEST_EXIT_ZERO_ELF, "exit_zero"),
+                ExitStatus::Exited(0)
+            );
+        }
+    });
+
+    ktest!(exec_still_runs, {
+        // A fixed-address file goes where it says, below every random zone; its main stack
+        // is placed like any program's.
+        let image = sumi_elf::parse(TEST_EXIT_ZERO_EXEC_ELF).expect("parses");
+        assert_eq!(image.kind, sumi_elf::ElfKind::Exec);
+        assert!(image.segments.iter().all(|s| s.vaddr + s.memsz <= EXEC_END));
+        let mut loaded = load(&Job::root(), TEST_EXIT_ZERO_EXEC_ELF).expect("loads");
+        assert_eq!((loaded.base, loaded.entry), (0, image.entry));
+        check_loaded(&mut loaded, TEST_EXIT_ZERO_EXEC_ELF, STACK_DEFAULT);
+        let other = load(&Job::root(), TEST_EXIT_ZERO_EXEC_ELF).expect("loads");
+        assert_ne!(loaded.stack_top, other.stack_top);
+        drop((loaded, other));
+        assert_eq!(
+            run_program(&Job::root(), TEST_EXIT_ZERO_EXEC_ELF, "exit_zero_exec"),
+            ExitStatus::Exited(0)
+        );
+    });
+
+    /// A file of `e_type` (2 fixed-address, 3 position-independent) with one executable
+    /// segment of `memsz` zero bytes at `vaddr`, where it also starts.
+    fn one_segment(e_type: u16, vaddr: u64, memsz: u64) -> [u8; 120] {
+        let mut b = [0u8; 120];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        (b[4], b[5], b[6]) = (2, 1, 1);
+        b[16..18].copy_from_slice(&e_type.to_le_bytes());
+        b[18..20].copy_from_slice(&62u16.to_le_bytes());
+        b[24..32].copy_from_slice(&vaddr.to_le_bytes());
+        b[32..40].copy_from_slice(&64u64.to_le_bytes());
+        b[54..56].copy_from_slice(&56u16.to_le_bytes());
+        b[56..58].copy_from_slice(&1u16.to_le_bytes());
+        b[64..68].copy_from_slice(&1u32.to_le_bytes());
+        b[68..72].copy_from_slice(&5u32.to_le_bytes());
+        b[80..88].copy_from_slice(&vaddr.to_le_bytes());
+        b[104..112].copy_from_slice(&memsz.to_le_bytes());
+        b
+    }
+
+    ktest!(images_stay_in_their_zones, {
+        // Invariant M9: a fixed-address file must end at or below `EXEC_END`, a
+        // position-independent one must span at most `IMAGE_SPAN_MAX`; one byte more is
+        // refused, and leaves nothing behind.
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("a job");
+        let not_user = Some(LoadError::Elf(ElfError::SegmentNotUser));
+        let last = EXEC_END - PAGE_SIZE;
+        let loaded = load(&job, &one_segment(2, last, PAGE_SIZE)[..]).expect("it loads");
+        assert_eq!((loaded.base, loaded.entry), (0, last));
+        assert_eq!(flags(&loaded.space, last), Some(USER_RX));
+        drop(loaded);
+        assert_eq!(
+            load(&job, &one_segment(2, last, PAGE_SIZE + 1)[..]).err(),
+            not_user
+        );
+        assert_eq!(
+            load(&job, &one_segment(2, EXEC_END, PAGE_SIZE)[..]).err(),
+            not_user
+        );
+        // The old stack's place, and the heap's: no fixed-address file reaches them.
+        for vaddr in [0x1000_0000_0000, STACK_ZONE, STACK_TOP_MAX - PAGE_SIZE] {
+            assert_eq!(
+                load(&job, &one_segment(2, vaddr, PAGE_SIZE)[..]).err(),
+                not_user
+            );
+        }
+        let last = IMAGE_SPAN_MAX - PAGE_SIZE;
+        let loaded = load(&job, &one_segment(3, last, PAGE_SIZE)[..]).expect("it loads");
+        assert!(loaded.base >= IMAGE_BASE);
+        assert_eq!(loaded.entry, loaded.base + last);
+        assert_eq!(flags(&loaded.space, loaded.base + last), Some(USER_RX));
+        // Even at the highest base it would end below the heap's zone.
+        assert!(loaded.base + IMAGE_SPAN_MAX <= sumi_abi::layout::HEAP_BASE);
+        drop(loaded);
+        assert_eq!(
+            load(&job, &one_segment(3, last, PAGE_SIZE + 1)[..]).err(),
+            not_user
+        );
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    /// A job capped at `frames` frames, otherwise unlimited.
+    fn job_of_frames(frames: u64) -> crate::object::job::LiveJob {
+        let limits = JobLimits {
+            frames,
+            ..JobLimits::UNLIMITED
+        };
+        Job::new_child(&Job::root(), limits, false).expect("a job")
+    }
+
+    ktest!(interp_refused_with_message, {
+        // A file that names an interpreter does not start, and the log says why. The file:
+        // `exit_zero` with its first header that is no segment (`PT_PHDR`; the linker
+        // script discards the notes, so it has no `PT_NOTE`) turned into `PT_INTERP`.
+        let mut elf = TEST_EXIT_ZERO_ELF.to_vec();
+        let phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+        let phnum = usize::from(u16::from_le_bytes(elf[56..58].try_into().unwrap()));
+        let header = (0..phnum)
+            .map(|i| phoff + 56 * i)
+            .find(|&p| u32::from_le_bytes(elf[p..p + 4].try_into().unwrap()) != 1)
+            .expect("a header that is no PT_LOAD");
+        elf[header..header + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            sumi_elf::parse(&elf),
+            Err(ElfError::NeedsInterpreter),
+            "the patched header"
+        );
+        let job = job_of_frames(1024);
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            result = Some(spawn_with_log(&job, &elf, "exit_zero").err());
+        });
+        let refused = SpawnError::Elf(ElfError::NeedsInterpreter);
+        assert_eq!(result, Some(Some(refused)));
+        assert_eq!(sumi_abi::Error::from(refused), sumi_abi::Error::Invalid);
+        assert!(
+            log.contains("user exit_zero: needs shared libraries (phase 7.7)\n"),
+            "captured log:\n{log}"
+        );
+        assert!(job.pids().is_empty());
+        assert_eq!(job.usage(), JobLimits::default());
+        // The file as built starts, and logs no such line.
+        let log = crate::klog::capture(|| {
+            assert_eq!(
+                run_program(&job, TEST_EXIT_ZERO_ELF, "exit_zero"),
+                ExitStatus::Exited(0)
+            );
+        });
+        assert!(!log.contains("needs shared libraries"), "log:\n{log}");
+    });
+
+    ktest!(bad_relocations_exit_103, {
+        // Invariant P6: a program whose relocation tables its start code cannot apply ends
+        // with 103 before `main`, relocating nothing. The file: `exit_zero` with the entry
+        // size of its packed relocation table (`DT_RELRENT`, 8) changed in its dynamic
+        // section, which the kernel does not read: it loads as any file.
+        let mut elf = TEST_EXIT_ZERO_ELF.to_vec();
+        let u64_at =
+            |elf: &[u8], at: usize| u64::from_le_bytes(elf[at..at + 8].try_into().unwrap());
+        let phoff = u64_at(&elf, 32) as usize;
+        let phnum = usize::from(u16::from_le_bytes(elf[56..58].try_into().unwrap()));
+        let dynamic = (0..phnum)
+            .map(|i| phoff + 56 * i)
+            .find(|&p| u32::from_le_bytes(elf[p..p + 4].try_into().unwrap()) == 2)
+            .expect("a PT_DYNAMIC header");
+        let (start, len) = (
+            u64_at(&elf, dynamic + 8) as usize,
+            u64_at(&elf, dynamic + 32) as usize,
+        );
+        const DT_RELRENT: u64 = 37;
+        let entry = (start..start + len)
+            .step_by(16)
+            .find(|&at| u64_at(&elf, at) == DT_RELRENT)
+            .expect("a packed relocation table");
+        assert_eq!(u64_at(&elf, entry + 8), 8);
+        elf[entry + 8..entry + 16].copy_from_slice(&16u64.to_le_bytes());
+        let job = job_of_frames(1024);
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            status = Some(run_program(&job, &elf, "exit_zero"));
+        });
+        let code = sumi_elf::reloc::EXIT_BAD_RELOCATION;
+        assert_eq!(code, 103);
+        assert_eq!(status, Some(ExitStatus::Exited(code)), "log:\n{log}");
+        assert!(!log.contains("killed"), "log:\n{log}");
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(stack_big_refused, {
+        // Invariant M10: a file asking for a main stack over 256 MiB (`stack_big` is linked
+        // with `-z stack-size=314572800`, 300 MiB) does not start: not clamped.
+        let asked = 300 << 20;
+        let image = sumi_elf::parse(TEST_STACK_BIG_ELF);
+        assert_eq!(image, Err(ElfError::StackTooLarge { asked }));
+        let job = job_of_frames(1024);
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            result = Some(spawn_with_log(&job, TEST_STACK_BIG_ELF, "stack_big").err());
+        });
+        let refused = SpawnError::Elf(ElfError::StackTooLarge { asked });
+        assert_eq!(result, Some(Some(refused)));
+        assert_eq!(sumi_abi::Error::from(refused), sumi_abi::Error::Invalid);
+        assert!(
+            log.contains("user stack_big: asks for a 300 MiB stack; the most is 256 MiB\n"),
+            "captured log:\n{log}"
+        );
+        assert!(job.pids().is_empty());
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(stack_small_runs, {
+        // Invariant M10: a file asking for less than 64 KiB (`stack_small` is linked with
+        // `-z stack-size=16384`) gets 64 KiB, with the guard page below them.
+        let image = sumi_elf::parse(TEST_STACK_SMALL_ELF).expect("parses");
+        assert_eq!(image.stack_size, Some(16 << 10));
+        assert_eq!(
+            (sumi_elf::main_stack_size(&image), STACK_MIN),
+            (64 << 10, 64 << 10)
+        );
+        let mut loaded = load(&Job::root(), TEST_STACK_SMALL_ELF).expect("loads");
+        check_loaded(&mut loaded, TEST_STACK_SMALL_ELF, 64 << 10);
+        drop(loaded);
+        // It uses 48 KiB of them and exits with 0.
+        let job = job_of_frames(1024);
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            status = Some(run_program(&job, TEST_STACK_SMALL_ELF, "stack_small"));
+        });
+        assert_eq!(status, Some(ExitStatus::Exited(0)), "log:\n{log}");
+        assert_eq!(job.usage(), JobLimits::default());
+        // Asked (by a second bootstrap handle) to use 128 KiB, it runs into the guard page
+        // 64 KiB down: an ordinary fault, in a job with room for far more.
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            use crate::object::{DEBUG_LOG_RIGHTS, Object};
+            let (_, process) = crate::user::process::spawn(
+                &job,
+                TEST_STACK_SMALL_ELF,
+                "stack_small",
+                crate::user::identity::Identity::ROOT,
+                alloc::vec![
+                    (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                    (Object::DebugLog, DEBUG_LOG_RIGHTS)
+                ],
+                b"debug_log\0overflow\0",
+            )
+            .expect("it loads");
+            status = Some(process.wait_exit());
+        });
+        assert_eq!(
+            status,
+            Some(ExitStatus::Killed { vector: 14 }),
+            "log:\n{log}"
+        );
+        assert!(
+            log.contains("user stack_small: killed by #PF page fault at 0x")
+                && !log.contains("memory budget"),
+            "captured log:\n{log}"
+        );
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(main_stack_charged_on_touch, {
+        // Invariant M10: the main stack's 8 MiB (2048 frames) are charged a page at a time,
+        // as the program touches them. Loaded, a program has paid for none of them; and it
+        // runs in a job capped at 128 frames.
+        let job = job_of_frames(128);
+        let loaded = load(&job, TEST_EXIT_ZERO_ELF).expect("it loads in 128 frames");
+        assert_eq!(
+            loaded.space.main_stack().map(|s| s.end - s.start),
+            Some(8 << 20)
+        );
+        let image = job.usage().frames;
+        assert!(image > 0 && image < 32, "the image took {image} frames");
+        drop(loaded);
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(
+            run_program(&job, TEST_EXIT_ZERO_ELF, "exit_zero"),
+            ExitStatus::Exited(0)
+        );
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(deep_main_recursion, {
+        // Invariant M10: `deep_main` recurses through 4 MiB of its main stack. In a job with
+        // room it returns; in a job capped at 512 frames (2 MiB) the touch that has no
+        // frame left kills it, with a line that names a stack page.
+        let roomy = job_of_frames(4096);
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            status = Some(run_program(&roomy, TEST_DEEP_MAIN_ELF, "deep_main"));
+        });
+        assert_eq!(status, Some(ExitStatus::Exited(0)), "log:\n{log}");
+        assert!(!log.contains("killed"), "captured log:\n{log}");
+        assert_eq!(roomy.usage(), JobLimits::default());
+
+        let tight = job_of_frames(512);
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            status = Some(run_program(&tight, TEST_DEEP_MAIN_ELF, "deep_main"));
+        });
+        assert_eq!(
+            status,
+            Some(ExitStatus::Killed { vector: 14 }),
+            "log:\n{log}"
+        );
+        assert!(
+            log.contains("user deep_main: killed: stack page at 0x")
+                && log.contains(" over its job's memory budget\n"),
+            "captured log:\n{log}"
+        );
+        assert_eq!(tight.usage(), JobLimits::default());
     });
 
     /// Takes every free frame, chaining them through their first quadword (no heap needed).
@@ -327,8 +774,15 @@ mod tests {
                 Err(e) => panic!("unexpected {e:?}"),
             }
         }
-        // At least the PML4, the 16 stack pages and the two segment pages.
-        assert!(given > 19, "loaded with only {given} frames");
+        // At least the PML4, a page table of each level below it, and a page for each
+        // segment. (No stack page: those come as the program touches them.)
+        let segments = sumi_elf::parse(TEST_EXIT_ZERO_ELF)
+            .expect("parses")
+            .segments;
+        assert!(
+            given >= 4 + segments.len(),
+            "loaded with only {given} frames"
+        );
         while head != u64::MAX {
             head = give_back(head);
         }
@@ -365,20 +819,26 @@ mod tests {
         )
         .expect("a job");
         assert!(IMAGE_OBJECT >= 4 * job.limits().kernel_bytes);
-        let (space, entry) = load(&job, &*vmo).expect("it loads");
-        let (from_slice, slice_entry) = load(&Job::root(), TEST_EXIT_ZERO_ELF).expect("loads");
-        assert_eq!(entry, slice_entry);
+        let loaded = load(&job, &*vmo).expect("it loads");
+        let from_slice = load(&Job::root(), TEST_EXIT_ZERO_ELF).expect("loads");
+        // Each at its own base; the kernel changes no byte of an image, so the pages are
+        // the same wherever they are.
+        assert_eq!(
+            loaded.entry - loaded.base,
+            from_slice.entry - from_slice.base
+        );
         let image = sumi_elf::parse(TEST_EXIT_ZERO_ELF).expect("parses");
         for seg in &image.segments {
             let end = seg.vaddr + seg.memsz;
             for page in (seg.vaddr & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
                 assert!(
-                    page_bytes(&space, page) == page_bytes(&from_slice, page),
+                    page_bytes(&loaded.space, loaded.base + page)
+                        == page_bytes(&from_slice.space, from_slice.base + page),
                     "page {page:#x} differs"
                 );
             }
         }
-        drop((space, from_slice));
+        drop((loaded, from_slice));
         assert_eq!(job.usage(), JobLimits::default());
     });
 

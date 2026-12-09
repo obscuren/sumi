@@ -234,8 +234,9 @@ fn big() -> Result<(), i64> {
 
 /// 1000 rounds of mapping a 2-page object with `vm::map_anywhere`, writing through it and
 /// unmapping it: the same address each time. 50 no object, 51 a map failed, 52 another
-/// address, 53 an address below `VM_BASE`, 54 an unmap failed, 55 two live mappings overlap,
-/// 56 a bad unmap was not refused.
+/// address, 53 an address that is no page of the first 1 TiB of `vm`'s zone (where its random
+/// start lies: invariant M9), 54 an unmap failed, 55 two live mappings overlap, 56 a bad unmap
+/// was not refused.
 fn vm_reuse() -> Result<(), i64> {
     const SIZE: u64 = 2 * 4096;
     let vmo = vmo_create(SIZE).map_err(|_| 50)?;
@@ -245,7 +246,7 @@ fn vm_reuse() -> Result<(), i64> {
         if *first.get_or_insert(addr) != addr {
             return Err(52);
         }
-        if addr < VM_BASE {
+        if !(VM_BASE..VM_BASE + (1 << 40)).contains(&addr) || !addr.is_multiple_of(4096) {
             return Err(53);
         }
         let word = (addr + 4096) as *mut u64;
@@ -271,7 +272,8 @@ fn vm_reuse() -> Result<(), i64> {
         return Err(56);
     }
     handle_close(vmo).map_err(|_| 50)?;
-    vm_ranges()
+    // `first` is where `vm` started: nothing else in this program uses it.
+    vm_ranges(first.ok_or(51)?)
 }
 
 /// Maps `size` bytes of a fresh object somewhere in the region; returns the object and the
@@ -290,9 +292,8 @@ fn unmapped((vmo, addr): (Handle, u64), size: u64) -> Result<(), i64> {
 
 /// How `vm` reuses unmapped ranges: first-fit (57), splitting a larger range and keeping the
 /// rest (58), and merging neighbours, both in its free list (59) and into the never-used top of
-/// the region (60). Nothing else in this program uses `vm`, so its first mapping was at
-/// [`VM_BASE`].
-fn vm_ranges() -> Result<(), i64> {
+/// the region (60). `start` is where `vm`'s first mapping went, the random start of its zone.
+fn vm_ranges(start: u64) -> Result<(), i64> {
     const S: u64 = 2 * 4096;
 
     // First-fit: a hole left by A, with B still mapped after it, gets the next mapping of A's
@@ -343,7 +344,7 @@ fn vm_ranges() -> Result<(), i64> {
     unmapped(a, S)?;
     unmapped(b, S)?;
     let whole = mapped(32 * S)?;
-    if whole.1 != VM_BASE {
+    if whole.1 != start {
         return Err(60);
     }
     unmapped(whole, 32 * S)

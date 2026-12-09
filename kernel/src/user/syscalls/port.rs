@@ -13,7 +13,7 @@ use crate::object::port::Port;
 use crate::object::timer::Timer;
 use crate::object::wait;
 use crate::sched;
-use crate::user::usercopy::{copy_from_user, copy_to_user};
+use crate::user::usercopy::{copy_from_user, copy_to_user, fill_user_before_copy};
 
 /// The port `h` names, if `h` holds `required`.
 fn port_of(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<Port>, Error> {
@@ -40,7 +40,10 @@ pub(super) fn port_create() -> Result<u64, Error> {
 /// `port_wait(port, deadline_ns, out)`: takes the oldest packet of the port and writes it to
 /// `out`, blocking until one is queued or `deadline_ns` passes (see [`wait::deadline_arg`]).
 /// Returns 0. The packet is written under the port's lock before it leaves the queue: if that
-/// faults, it stays at the head and the call is `Fault`. The wait holds the port but goes
+/// faults, it stays at the head and the call is `Fault`. A copy under that lock cannot fill a
+/// page that is filled when touched, so `out`'s pages are filled first
+/// (`usercopy::fill_user_before_copy`): `NoMemory`, before any wait, if the job has no room
+/// for them. The wait holds the port but goes
 /// through `port`: once `port` no longer names it (closed or moved out by another thread), it
 /// ends with `BadHandle` ([`Port::wait_through`]).
 pub(super) fn port_wait(port: u64, deadline_ns: u64, out: u64) -> Result<u64, Error> {
@@ -48,8 +51,10 @@ pub(super) fn port_wait(port: u64, deadline_ns: u64, out: u64) -> Result<u64, Er
     let h = handle_arg(port)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let port = port_of(&process.handles.lock(), h, rights::READ)?;
-    let result = port.wait_through(&process, h, deadline, |packet| {
-        copy_to_user(out, &packet.to_bytes())
+    let result = fill_user_before_copy(out, size_of::<Packet>() as u64, true).and_then(|()| {
+        port.wait_through(&process, h, deadline, |packet| {
+            copy_to_user(out, &packet.to_bytes())
+        })
     });
     // With no lock held: another thread may have closed `port` meanwhile.
     drop(port);

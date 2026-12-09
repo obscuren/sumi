@@ -455,4 +455,35 @@ pub(crate) mod tests {
         drop((dma, vmo, p));
         assert_eq!(job.usage(), JobLimits::default());
     });
+
+    ktest!(dma_pin_refuses_fill_on_touch, {
+        // `dma_pin` of a fill-on-touch object is `Invalid` before any address is asked of
+        // it (its pages are not all there; invariant M8): nothing written, nothing pinned,
+        // with no page filled, with some, and with all of them.
+        const PAGES: u64 = 4;
+        let job = job();
+        let p = process(&job);
+        let dma = Dma::create(&job, ABSENT).expect("free");
+        let vmo = MemoryObject::create_on_touch(&job, PAGES * 4096).expect("room");
+        let d = hold(&p, Object::Dma(dma.clone()), DMA_RIGHTS).0;
+        // More rights than its handle ever has: the object refuses, not the rights.
+        let v = hold(&p, Object::Memory(vmo.clone()), VMO_RIGHTS).0;
+        for filled in 0..=PAGES {
+            let mut calls = 0;
+            let r = dma_pin_in(&p, d, v, PAGES, |_, _| {
+                calls += 1;
+                Ok(())
+            });
+            assert_eq!(
+                (r, calls, vmo.pins(), dma.pin_count()),
+                (Err(Error::Invalid), 0, 0, 0),
+                "with {filled} pages filled"
+            );
+            if filled < PAGES {
+                vmo.fill_page(filled).expect("room for a page");
+            }
+        }
+        drop((dma, vmo, p));
+        assert_eq!(job.usage(), JobLimits::default());
+    });
 }

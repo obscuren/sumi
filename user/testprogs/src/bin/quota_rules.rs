@@ -14,7 +14,7 @@
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, bootstrap, channel_create, channel_read,
     channel_write, deadline_after, handle_close, handle_duplicate, quota_create, quota_used,
-    rights, spawn, vmo_create_charged, vmo_read, vmo_write, wait_one,
+    rights, spawn, touch_stack, vmo_create_charged, vmo_read, vmo_write, wait_one,
 };
 
 macro_rules! check {
@@ -26,6 +26,10 @@ macro_rules! check {
 }
 
 const PAGE: u64 = 4096;
+
+/// What each program touches of its stack before the kernel test first counts frames: more
+/// than anything it does afterwards reaches.
+const REACH: usize = 8 << 10;
 
 /// How long either side waits for the other: long, for TCG.
 const WAIT_NS: u64 = 30_000_000_000;
@@ -126,7 +130,15 @@ fn client(hook: Handle, job: Handle, image: Handle) -> i64 {
     let Ok(_) = spawn(job, image, &[serve], b"serve\0", "quota_server", None, &[]) else {
         return 14;
     };
-    check!(15, hook_step(hook, b"base"));
+    // The kernel test counts both jobs' frames from here on, and a main stack is charged a
+    // page at a time, as it is first touched (invariant M10). Rule T1: both programs touch
+    // the stack their later work will use before the first count, and the server answers
+    // `ready` only once it has, so the counts stand still but for what the steps charge.
+    touch_stack(REACH);
+    check!(
+        15,
+        ask(chan, b"ready", &[]) == Ok(0) && hook_step(hook, b"base")
+    );
 
     // The server charges three pages to this job through the quota; two more do not fit.
     check!(16, ask(chan, b"charge", &[q]) == Ok(0));
@@ -167,6 +179,10 @@ fn server(chan: Handle) -> i64 {
             Err(_) => return 1,
         };
         let status = match (&request[..len], handle) {
+            (b"ready", None) => {
+                touch_stack(REACH);
+                0
+            }
             (b"charge", Some(q)) => {
                 quota = Some(q);
                 charge(q, &mut charged)

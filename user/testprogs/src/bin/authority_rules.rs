@@ -7,8 +7,9 @@
 //! in its job (its sibling) and one in another job; and, with SIP off, `debug_authority`.
 //!
 //! Started without a `debug_log` it idles until killed: that is the sibling, the process in the
-//! other job, and the children it starts itself. All copies share one image, so each finds
-//! [`PATTERN`] at the same address in the others.
+//! other job, and the children it starts itself. Each copy's image is at a random address of
+//! its own (invariant M9), so a copy first puts [`PATTERN`] where the others can find it: in a
+//! memory object mapped at one fixed address, [`SHARED_AT`].
 //!
 //! Exits with 0 if every check held, otherwise with the number of the first that failed. Logs
 //! `debug reads ok` once the debug authority's checks have passed, and `rules held` at the end.
@@ -16,12 +17,12 @@
 #![no_main]
 
 use sumi_rt::{
-    DEBUG_PROCESS_RIGHTS, Error, Handle, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, MsgInfo,
+    DEBUG_PROCESS_RIGHTS, Error, Handle, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE, MAP_WRITE, MsgInfo,
     OPENED_PROCESS_RIGHTS, SIG_EXITED, STATUS_KILLED, STATUS_RUNNING, SpawnIdentity, WAIT_FOREVER,
     bootstrap, channel_create, channel_read, channel_write, debug_open_process, debug_write,
     handle_close, handle_duplicate, job_create, job_create_raw, job_kill, job_list, job_list_raw,
     job_open_process, process_kill, process_read_memory, process_read_memory_raw, process_status,
-    rights, spawn, wait_one, yield_now,
+    rights, spawn, vmo_create, vmo_map, wait_one, yield_now,
 };
 
 macro_rules! check {
@@ -41,9 +42,16 @@ const NO_PID: u64 = u64::MAX;
 
 const PATTERN_LEN: usize = 5000;
 
-/// Bytes every copy holds at the same address, spanning at least one page boundary, so a read
-/// of all of them takes the kernel more than one page-sized step.
+/// Bytes every copy holds at the same address ([`SHARED_AT`]), spanning a page boundary, so a
+/// read of all of them takes the kernel more than one page-sized step.
 static PATTERN: [u8; PATTERN_LEN] = pattern();
+
+/// Where every copy maps its copy of [`PATTERN`]: a fixed address in the zone no random
+/// placement uses (`sumi_abi::layout::OLD_FIXED`).
+const SHARED_AT: u64 = 0x5000_0000_0000;
+/// How often [`reads_pattern`] looks again while another copy has not mapped its pattern
+/// yet (each time after a yield): far more than a copy on another core needs to start.
+const TRIES: u32 = 200_000;
 
 const fn pattern() -> [u8; PATTERN_LEN] {
     let mut p = [0; PATTERN_LEN];
@@ -55,14 +63,35 @@ const fn pattern() -> [u8; PATTERN_LEN] {
     p
 }
 
-fn pattern_addr() -> u64 {
-    core::hint::black_box(PATTERN.as_ptr()) as u64
+/// Maps two pages at [`SHARED_AT`] and copies [`PATTERN`] there, for the other copies to
+/// read. Every copy does this first.
+fn share_pattern() -> Result<(), Error> {
+    let vmo = vmo_create(2 * 4096)?;
+    let mapped = vmo_map(vmo, SHARED_AT, MAP_WRITE);
+    // The mapping holds the object.
+    let _ = handle_close(vmo);
+    mapped?;
+    // SAFETY: two pages were just mapped writable at `SHARED_AT`, which hold `PATTERN_LEN`
+    // bytes, and nothing else in this program uses them; `PATTERN` is a static elsewhere.
+    unsafe {
+        core::ptr::copy_nonoverlapping(PATTERN.as_ptr(), SHARED_AT as *mut u8, PATTERN_LEN);
+    }
+    Ok(())
 }
 
-/// Whether reading the process `h` at [`PATTERN`] gives exactly its bytes.
+/// Whether reading the process `h` at [`SHARED_AT`] gives exactly [`PATTERN`]'s bytes. A
+/// copy that has only just started may not have mapped or filled them yet (`Fault`, or
+/// other bytes): it is given time.
 fn reads_pattern(h: Handle) -> bool {
     let mut buf = [0u8; PATTERN_LEN];
-    process_read_memory(h, pattern_addr(), &mut buf) == Ok(()) && buf == PATTERN
+    for _ in 0..TRIES {
+        match process_read_memory(h, SHARED_AT, &mut buf) {
+            Ok(()) if buf == PATTERN => return true,
+            Ok(()) | Err(Error::Fault) => yield_now(),
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Whether the process `h` has ended, killed through a handle.
@@ -89,10 +118,14 @@ fn idle() -> ! {
 
 #[unsafe(no_mangle)]
 fn main() -> i64 {
+    let shared = share_pattern();
     let mut boot = bootstrap();
     let Some(log) = boot.take("debug_log") else {
         idle();
     };
+    if shared.is_err() {
+        return 102;
+    }
     let (Some(job), Some(elf), Some(weak), Some(pids)) = (
         boot.take("job"),
         boot.take("self_elf"),
@@ -151,7 +184,7 @@ fn main() -> i64 {
     let mut buf = [0u8; PATTERN_LEN];
     check!(
         7,
-        process_read_memory(opened, pattern_addr(), &mut buf) == Err(Error::AccessDenied)
+        process_read_memory(opened, SHARED_AT, &mut buf) == Err(Error::AccessDenied)
     );
     check!(
         8,
@@ -176,7 +209,8 @@ fn main() -> i64 {
         return 14;
     };
     check!(15, reads_pattern(child));
-    // An unmapped range, a range past user space, and a buffer we cannot write are faults.
+    // An unmapped range, a range past user space, and a buffer we cannot write are faults
+    // (the child's pattern is there: check 15 read it).
     check!(
         16,
         process_read_memory(child, UNMAPPED, &mut buf[..16]) == Err(Error::Fault)
@@ -188,11 +222,11 @@ fn main() -> i64 {
     );
     check!(
         17,
-        process_read_memory_raw(child, pattern_addr(), KERNEL_PTR, 16) == Error::Fault as i64
+        process_read_memory_raw(child, SHARED_AT, KERNEL_PTR, 16) == Error::Fault as i64
     );
     check!(
         17,
-        process_read_memory_raw(child, pattern_addr(), PATTERN.as_ptr() as u64, 16)
+        process_read_memory_raw(child, SHARED_AT, PATTERN.as_ptr() as u64, 16)
             == Error::Fault as i64
     );
     // INSPECT is what allows it.
@@ -201,11 +235,11 @@ fn main() -> i64 {
     };
     check!(
         18,
-        process_read_memory(no_inspect, pattern_addr(), &mut buf) == Err(Error::AccessDenied)
+        process_read_memory(no_inspect, SHARED_AT, &mut buf) == Err(Error::AccessDenied)
     );
     check!(
         19,
-        process_read_memory(log, pattern_addr(), &mut buf) == Err(Error::WrongType)
+        process_read_memory(log, SHARED_AT, &mut buf) == Err(Error::WrongType)
     );
     // The child is in our job, so the job handle opens it too, without INSPECT.
     let Ok(child_opened) = job_open_process(job, child_pid) else {
@@ -213,7 +247,7 @@ fn main() -> i64 {
     };
     check!(
         20,
-        process_read_memory(child_opened, pattern_addr(), &mut buf) == Err(Error::AccessDenied)
+        process_read_memory(child_opened, SHARED_AT, &mut buf) == Err(Error::AccessDenied)
     );
 
     // Job operations on a job of our own.
@@ -336,7 +370,7 @@ fn main() -> i64 {
     // Once it has ended, its memory is gone.
     check!(
         51,
-        process_read_memory(child, pattern_addr(), &mut buf) == Err(Error::Invalid)
+        process_read_memory(child, SHARED_AT, &mut buf) == Err(Error::Invalid)
     );
     let _ = debug_write(log, "rules held");
     0

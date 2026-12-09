@@ -37,8 +37,9 @@ use sumi_abi::{
     SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_RANDOM_GET, SYS_SET_FS_BASE, SYS_SPAWN,
     SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
     SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
-    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP,
-    SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED,
+    SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE,
+    SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 /// The helper that turns a system call result into an [`Error`]: `Ok(value)` for a result of 0
@@ -686,6 +687,16 @@ pub fn vmo_create(size: u64) -> Result<Handle, Error> {
     Ok(Handle(h))
 }
 
+/// Creates a fill-on-touch memory object of `size` bytes (rounded up to 4096; at most
+/// `sumi_abi::layout::ON_TOUCH_MAX`): it has no pages until they are touched, and each is
+/// charged to this process's job when it first is. Returns its handle, with
+/// `sumi_abi::VMO_ON_TOUCH_RIGHTS`: it cannot be passed to another process, mapped executable
+/// or pinned. A touch the job has no room for kills the program; a system call that would
+/// have to fill such a page fails with `NoMemory`.
+pub fn vmo_create_on_touch(size: u64) -> Result<Handle, Error> {
+    handle(syscall6(SYS_VMO_CREATE_ON_TOUCH, [size, 0, 0, 0, 0, 0]))
+}
+
 /// Creates a quota bound to this process's job: the right to charge up to `max_pages` pages
 /// of memory objects to it ([`vmo_create_charged`]). Returns its handle (with
 /// [`QUOTA_RIGHTS`]); hand it, or a duplicate, to a service that keeps memory for this process.
@@ -795,11 +806,14 @@ pub fn spawn_raw(args: u64) -> i64 {
 /// How the process `h` stands.
 pub fn process_status(h: Handle) -> Result<ProcessStatus, Error> {
     let mut out = ProcessStatus::default();
-    check(syscall6(
-        SYS_PROCESS_STATUS,
-        [h.0, &mut out as *mut ProcessStatus as u64, 0, 0, 0, 0],
-    ))?;
+    check(process_status_raw(h, &mut out as *mut ProcessStatus as u64))?;
     Ok(out)
+}
+
+/// The raw `process_status(h, out)` system call, with any arguments: returns 0 or a negative
+/// [`Error`] code.
+pub fn process_status_raw(h: Handle, out: u64) -> i64 {
+    syscall6(SYS_PROCESS_STATUS, [h.0, out, 0, 0, 0, 0])
 }
 
 /// Ends the process `h`.
@@ -982,11 +996,14 @@ pub fn thread_self() -> Result<ThreadHandle, Error> {
 /// How the thread `h` stands: running until it has ended and been cleaned up.
 pub fn thread_status(h: Handle) -> Result<ProcessStatus, Error> {
     let mut out = ProcessStatus::default();
-    check(syscall6(
-        SYS_THREAD_STATUS,
-        [h.0, &mut out as *mut ProcessStatus as u64, 0, 0, 0, 0],
-    ))?;
+    check(thread_status_raw(h, &mut out as *mut ProcessStatus as u64))?;
     Ok(out)
+}
+
+/// The raw `thread_status(h, out)` system call, with any arguments: returns 0 or a negative
+/// [`Error`] code.
+pub fn thread_status_raw(h: Handle, out: u64) -> i64 {
+    syscall6(SYS_THREAD_STATUS, [h.0, out, 0, 0, 0, 0])
 }
 
 /// Sets the priority of the thread `h` ([`PRIORITY_MIN`] to [`PRIORITY_MAX`], at most its
@@ -1000,6 +1017,11 @@ pub fn thread_set_priority(h: Handle, priority: u64) -> Result<(), Error> {
 }
 
 /// Ends the process with `code`: every thread of it ends.
+///
+/// Always inlined: a runtime's start code calls it when the program's relocations cannot be
+/// applied, before any call into another crate can work (such a call goes through the table
+/// of addresses, which is not relocated yet: invariant P6).
+#[inline(always)]
 pub fn exit(code: i64) -> ! {
     // SAFETY: `exit` never returns to user mode.
     unsafe {

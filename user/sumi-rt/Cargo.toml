@@ -3,6 +3,8 @@ name = "sumi-rt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# Relinks every program when the linker script `user.ld` changes.
+build = "build.rs"
 
 [lib]
 test = false
@@ -11,6 +13,8 @@ bench = false
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-sys = { path = "../sumi-sys" }
+# The relocator `_start` runs on the program itself (`sumi_elf::reloc`).
+sumi-elf = { path = "../../crates/sumi-elf" }
 sumi-config = { path = "../../crates/sumi-config" }
 sumi-supervise = { path = "../../crates/sumi-supervise" }
 sumi-ns = { path = "../../crates/sumi-ns" }

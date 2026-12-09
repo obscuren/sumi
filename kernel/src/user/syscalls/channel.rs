@@ -2,7 +2,7 @@
 
 use alloc::sync::Arc;
 
-use sumi_abi::{Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, SPAWN_MAX_HANDLES, rights};
+use sumi_abi::{Error, Handle, MSG_MAX_BYTES, MSG_MAX_HANDLES, MsgInfo, SPAWN_MAX_HANDLES, rights};
 
 use super::{handle_arg, lookup};
 use crate::object::Object;
@@ -11,7 +11,7 @@ use crate::object::handle::HandleTable;
 use crate::object::wait::{self, Notify};
 use crate::sched;
 use crate::user::process::Process;
-use crate::user::usercopy::{check_user_writable, copy_from_user, copy_to_user};
+use crate::user::usercopy::{copy_from_user, copy_to_user, fill_user, fill_user_before_copy};
 
 /// The channel end `h` names, if `h` holds `required`.
 fn channel_end(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<End>, Error> {
@@ -25,13 +25,15 @@ fn channel_end(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<End>
 /// table and writes their handles to `out` (two `u64`s). Returns 0. All or nothing: on error
 /// no handle is left in the table and nothing stays charged.
 ///
-/// `out` is checked first, so a bad pointer costs no channel; the handle values are written
-/// under the table lock that put them in (the commit-point rule, see `usercopy`), so if
-/// another thread unmapped `out` meanwhile, they come out again under the same lock before
-/// any other thread of the process can use them.
+/// `out` is checked first, so a bad pointer costs no channel, and filled if it lies in pages
+/// that are filled when touched (`usercopy::fill_user`: `NoMemory` if the job has no room for
+/// them): the handle values are written under the table lock that put them in (the
+/// commit-point rule, see `usercopy`), where a copy cannot fill, so if another thread
+/// unmapped `out` meanwhile, they come out again under the same lock before any other thread
+/// of the process can use them.
 pub(super) fn channel_create(out: u64) -> Result<u64, Error> {
     let process = sched::current_process().ok_or(Error::Fault)?;
-    check_user_writable(&process.space(), out, 16)?;
+    fill_user(out, 16, true)?;
     let (a, b) = channel::create(&process.job)?;
     let mut table = process.handles.lock();
     // The table gets clones, so whatever it drops tears nothing down under the lock; `a` and
@@ -163,7 +165,11 @@ pub(crate) fn write_from(
 /// 1. Under the handle-table and channel locks, it looks at the head message and keeps its
 ///    payload (which never changes), then lets go.
 /// 2. With no lock held, it copies the payload to `buf`. A fault returns `Fault` with nothing
-///    changed (part of `buf` may have been written).
+///    changed (part of `buf` may have been written). Then it makes sure the pages step 3
+///    writes are there (`usercopy::fill_user_before_copy` on `handles_out`, for the message's
+///    handles, and on `info_out`): a copy under the locks cannot fill a page that is filled
+///    when touched. `NoMemory` here (the job has no room for such a page) leaves the message
+///    queued, whole (invariant C2); a range that is no user memory is step 3's `Fault`.
 /// 3. Under the locks again, if the head is still that message, its handles go into the table
 ///    and their values and the [`MsgInfo`] are written to `handles_out` and `info_out` (a few
 ///    hundred bytes at most, so with interrupts off), and only then does the message leave the
@@ -199,6 +205,8 @@ pub(super) fn channel_read(args: [u64; 6]) -> Result<u64, Error> {
             Err((e, None)) => return Err(e),
         };
         copy_to_user(buf, peeked.bytes())?;
+        fill_user_before_copy(handles_out, 8 * peeked.handles() as u64, true)?;
+        fill_user_before_copy(info_out, size_of::<MsgInfo>() as u64, true)?;
         let mut table = process.handles.lock();
         let end = channel_end(&table, h, rights::READ)?;
         let taken = end.take(&mut table, &peeked, |info, handles| {

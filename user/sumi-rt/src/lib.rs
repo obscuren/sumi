@@ -9,8 +9,15 @@
 //!
 //! A program links this crate, is `#![no_std]` + `#![no_main]`, and defines
 //! `#[unsafe(no_mangle)] fn main() -> i64`; its return value becomes the exit code. Programs are
-//! linked with `user.ld` (xtask passes it), non-PIE. A program that wants `Vec`, `Box` and the
-//! like declares `extern crate alloc;`.
+//! linked with `user.ld` (xtask passes it) as position-independent, self-contained files
+//! (static-pie): the kernel places each at a random address, and `_start` applies the
+//! program's relocations to itself before anything else runs (invariant P6). A program that
+//! wants `Vec`, `Box` and the like declares `extern crate alloc;`.
+//!
+//! **Where things are** (invariant M9, `sumi_abi::layout`): the kernel picks the image's base
+//! and the main stack's top; this crate picks, each from 8 random bytes at its first use,
+//! where the heap starts ([`heap`]), where [`vm`] places mappings and where
+//! [`spawn_thread`]'s stacks go, each inside a zone of its own.
 //!
 //! **Feature `no-entry`**, for C programs (`user-std/sumi-posix`, plan 7.5 ruling 75-L5): as
 //! without features, but without `_start`: the C start file in `sumi-posix` is the entry point,
@@ -19,7 +26,7 @@
 //! **Feature `std`**, for programs built with the `std` toolchain (`user-std/`): `std` has the
 //! process's entry point, panic handler and heap, so this crate leaves out `_start`, its panic
 //! handler, `heap` (the `#[global_allocator]`) and its out-of-memory exit. A process has one
-//! heap: both would grow from `HEAP_BASE`, and the second to map there would fail. Its
+//! heap: both would grow in the one heap zone, and one would map over the other. Its
 //! [`bootstrap`] reads nothing: `std` has read the bootstrap message, and [`Bootstrap`] asks
 //! `std::os::sumi::startup` for handles by name; [`ns::root`] is a fresh connection to the root
 //! of the process's view (`std::os::sumi::ns::fresh_root`), as `std` keeps the start-up `ns`
@@ -60,8 +67,16 @@ pub use sumi_proto::startup::{Startup, split_bootstrap};
 pub use sumi_sys::*;
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
-/// clearing `rbp` ends frame-pointer walks, and the `call` gives `start` the ABI's alignment.
-/// Left out under feature `no-entry` (C programs: `sumi-posix` has the entry point).
+/// clearing `rbp` ends frame-pointer walks, and each `call` gives its callee the ABI's
+/// alignment. Left out under feature `no-entry` (C programs: `sumi-posix` has the entry point).
+///
+/// The first thing it does is relocate the program (invariant P6): the kernel loaded the image
+/// at a base of its choosing and changed no byte of it, so every pointer stored in its data
+/// still counts from 0 until [`relocate_or_exit`] has added the base. Both arguments are
+/// taken relative to the instruction pointer, which needs no relocation: the image's base
+/// (`__ehdr_start`, the file's own header, which the linker script maps first) and its
+/// dynamic table (`_DYNAMIC`). Both symbols are weak: in a fixed-address build (the test
+/// program `exit_zero_exec`) the linker defines neither, both are 0, and nothing is relocated.
 ///
 /// # Safety
 /// Only the kernel may jump here, once, at process start.
@@ -70,12 +85,43 @@ pub use sumi_sys::*;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start() -> ! {
     naked_asm!(
+        ".weak __ehdr_start",
+        ".weak _DYNAMIC",
         "xor ebp, ebp",
         "and rsp, -16",
+        "lea rdi, [rip + __ehdr_start]",
+        "lea rsi, [rip + _DYNAMIC]",
+        "call {relocate}",
         "call {start}",
         "ud2",
+        relocate = sym relocate_or_exit,
         start = sym start,
     )
+}
+
+/// Applies the program's relocations to itself (`sumi_elf::reloc::relocate`, with the image's
+/// base and its dynamic table), or ends the program with `EXIT_BAD_RELOCATION` (103) if they
+/// are not all of the one kind a self-contained file has. `_start` calls it before anything
+/// else; a C-ABI function, so that the assembly there relies on nothing the compiler does not
+/// promise (pre-flight A6).
+///
+/// It runs before relocation, and so must not read a relocated pointer or panic: no
+/// `static`, no formatting, no slice, and no call to a function of another crate that is not
+/// inlined (such a call goes through the table of addresses, which is not relocated yet).
+/// `relocate` keeps the same rule and is always inlined; `exit` is one inline system call.
+///
+/// # Safety
+/// Called once, by `_start`, with the image's base and the address of its dynamic table (or
+/// null, and then any base), before any other code of the program runs.
+#[cfg(not(any(feature = "std", feature = "no-entry")))]
+#[inline(never)]
+unsafe extern "C" fn relocate_or_exit(base: usize, dynamic: *const u64) {
+    // SAFETY: the caller's contract is `relocate`'s: the running image's own base and
+    // dynamic table, its relocated places writable (`user.ld` puts them in the writable
+    // segment, and the build checks it), nothing else running yet.
+    if unsafe { sumi_elf::reloc::relocate(base, dynamic) }.is_err() {
+        exit(sumi_elf::reloc::EXIT_BAD_RELOCATION);
+    }
 }
 
 #[cfg(not(any(feature = "std", feature = "no-entry")))]
@@ -296,18 +342,59 @@ static STARTUP_WARNED: AtomicBool = AtomicBool::new(false);
 #[cfg(not(feature = "std"))]
 static PANIC_LOG: AtomicU64 = AtomicU64::new(0);
 
-/// Where [`spawn_thread`] maps the next thread stack (each stack is followed by an unmapped
-/// guard page). Stacks are never reused.
-#[cfg(not(feature = "std"))]
-static NEXT_STACK: AtomicU64 = AtomicU64::new(THREAD_STACKS);
-/// The start of the region [`spawn_thread`] maps thread stacks in, far from where programs map
-/// their memory objects.
-#[cfg(not(feature = "std"))]
-const THREAD_STACKS: u64 = 0x6000_0000_0000;
+/// A random number for the start of one of this crate's zones (`sumi_abi::layout`): 8 bytes
+/// from the kernel's generator. 0 (the zone's base) in the case that cannot happen, the call
+/// failing on a buffer of the caller's own.
+pub(crate) fn random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    match random_get(&mut bytes) {
+        Ok(()) => u64::from_le_bytes(bytes),
+        Err(_) => 0,
+    }
+}
 
-/// Starts a thread running `f(arg)` on a new stack of `stack_bytes` (rounded up to whole
-/// pages), made from a memory object mapped writable (it stays mapped, and charged, for the
-/// process's life). Returns a handle to the thread.
+/// Where [`spawn_thread`] puts its next slot (a guard page, then the stack); 0 until the
+/// first thread picks the zone's random start. Slots are never reused.
+#[cfg(not(feature = "std"))]
+static NEXT_STACK: AtomicU64 = AtomicU64::new(0);
+
+/// Takes `bytes` (whole pages) of [`spawn_thread`]'s zone,
+/// `random_start(RT_THREADS, r) .. RT_THREADS_END`; `None` if the zone is full. The first
+/// call picks the random start.
+#[cfg(not(feature = "std"))]
+fn take_stack_slot(bytes: u64) -> Option<u64> {
+    use sumi_abi::layout::{RT_THREADS, RT_THREADS_END, random_start};
+    // Relaxed throughout: only the addresses handed out matter, and the compare-and-swap
+    // loop hands each out once.
+    let mut next = NEXT_STACK.load(Ordering::Relaxed);
+    if next == 0 {
+        // Two first calls at once both pick a start; one wins and the other uses it.
+        let start = random_start(RT_THREADS, random_u64());
+        next = match NEXT_STACK.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => start,
+            Err(theirs) => theirs,
+        };
+    }
+    loop {
+        let end = next
+            .checked_add(bytes)
+            .filter(|&end| end <= RT_THREADS_END)?;
+        match NEXT_STACK.compare_exchange_weak(next, end, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(next),
+            Err(now) => next = now,
+        }
+    }
+}
+
+/// Starts a thread running `f(arg)` on a new stack of `stack_bytes`, rounded up to whole pages
+/// and raised to the least a stack may be (64 KiB, `sumi_abi::layout::STACK_MIN`); `Invalid`
+/// for more than the most (256 MiB, `STACK_MAX`). Returns a handle to the thread.
+///
+/// The stack is a fill-on-touch memory object mapped writable, with an unmapped guard page
+/// below it, at the next free place of this crate's thread zone (which starts at a random
+/// address: invariant M9). Its pages are charged to the job as the thread first touches
+/// them; a touch the job has no room for kills the program (invariant M8). It stays mapped,
+/// with the pages it has, for the process's life.
 ///
 /// Not available under feature `std`: a thread made here has no thread-local block, so its
 /// first `println!` would fault. `std::thread` makes threads there.
@@ -317,10 +404,16 @@ pub fn spawn_thread(
     f: extern "C" fn(usize) -> !,
     arg: usize,
 ) -> Result<ThreadHandle, Error> {
-    let size = stack_bytes.max(1).div_ceil(4096) * 4096;
-    // Relaxed: only the addresses handed out matter, and each is handed out once.
-    let base = NEXT_STACK.fetch_add(size + 4096, Ordering::Relaxed);
-    let vmo = vmo_create(size)?;
+    use sumi_abi::layout::{STACK_MAX, STACK_MIN};
+    const PAGE: u64 = 4096;
+    if stack_bytes > STACK_MAX {
+        return Err(Error::Invalid);
+    }
+    // At most `STACK_MAX`, so rounding up cannot overflow.
+    let size = stack_bytes.next_multiple_of(PAGE).max(STACK_MIN);
+    // The slot's first page is the guard: nothing is ever mapped there.
+    let base = take_stack_slot(PAGE + size).ok_or(Error::NoMemory)? + PAGE;
+    let vmo = vmo_create_on_touch(size)?;
     let mapped = vmo_map(vmo, base, MAP_WRITE);
     // The mapping holds the object.
     let _ = handle_close(vmo);
@@ -329,6 +422,43 @@ pub fn spawn_thread(
     thread_create(f, base + size - 8, arg).inspect_err(|_| {
         let _ = vmo_unmap(base);
     })
+}
+
+/// Touches every page of the calling thread's stack from this call down to `bytes` below it.
+///
+/// A stack is charged to the job a page at a time, as its thread first touches each page
+/// (invariant M10), and the first touch in a new 2 MiB range takes a page table besides. A
+/// thread that has called this has paid for that much of its stack: nothing it does later
+/// within `bytes` below this call takes a frame, or can be the touch its job has no room for.
+/// A program that must not be charged, or killed, at a moment it does not choose calls it
+/// first; the tests that count a job's frames call it in every thread before they take the
+/// count they compare with (docs/invariants.md, T1).
+///
+/// `bytes` must lie inside the stack: a touch below its end faults, as any overflow does.
+#[inline(never)]
+pub fn touch_stack(bytes: usize) {
+    // SAFETY: the code reads one byte per page at addresses below the stack pointer and keeps
+    // none of them; it writes nothing and moves no stack pointer. By the contract above the
+    // addresses are inside the caller's own stack mapping (below it lies the unmapped guard
+    // page, where a read is the ordinary fault of an overflow, not another object's memory).
+    unsafe {
+        core::arch::asm!(
+            "mov {p}, rsp",
+            "2:",
+            "cmp {n}, 4096",
+            "jb 3f",
+            "sub {p}, 4096",
+            "sub {n}, 4096",
+            "cmp byte ptr [{p}], 0",
+            "jmp 2b",
+            "3:",
+            "sub {p}, {n}",
+            "cmp byte ptr [{p}], 0",
+            p = out(reg) _,
+            n = inout(reg) bytes => _,
+            options(nostack, readonly),
+        );
+    }
 }
 
 /// Locks for the threads of one process, built on [`futex_wait`] and [`futex_wake`].

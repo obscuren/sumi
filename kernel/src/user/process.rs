@@ -69,8 +69,9 @@ use sumi_elf::ElfError;
 use x86_64::instructions::interrupts;
 
 use super::identity::Identity;
-use super::loader::{self, ElfSource, LoadError, USER_STACK_TOP};
+use super::loader::{self, ElfSource, LoadError, Loaded};
 use super::next_pid;
+use crate::klog::kwarn;
 use crate::mm::heap;
 use crate::mm::vmm::{AddressSpace, Root};
 use crate::object::Object;
@@ -748,12 +749,20 @@ pub struct Prepared {
 /// bootstrap will carry `nhandles` handles named by `names` (one per handle, each followed by
 /// a NUL) and then `startup_len` start-up bytes (zero until [`Prepared::startup_mut`] fills
 /// them in), but does not start it. Charges, in this order: the process slot, the image (a
-/// buffer for its headers while they are read, then its pages) and stack, the bootstrap
+/// buffer for its headers while they are read, then its pages) and the record of its main
+/// stack (whose pages are charged as the program touches them: `loader`), the bootstrap
 /// channel and message, the handle table, the process, its first thread
 /// (`sched::new_user_thread`). That thread starts at `PRIORITY_DEFAULT`, or at the job's
-/// ceiling if that is lower. `Invalid` for a name over `SPAWN_NAME_MAX` bytes, names that do
+/// ceiling if that is lower, at the image's entry point with its stack pointer at the main
+/// stack's top. `Invalid` for a name over `SPAWN_NAME_MAX` bytes, names that do
 /// not match, or names and start-up bytes past `MSG_MAX_BYTES` together; on any error nothing
 /// is left allocated or charged.
+///
+/// A file refused for a reason its user can act on is logged, since `Invalid` alone does not
+/// say why (`kwarn`, tag `user`, `<name>: <reason>`, the reason being `sumi_elf::ElfError`'s
+/// own text): one that needs an interpreter (`<name>: needs shared libraries (phase 7.7)`)
+/// and one that asks for a main stack over the most (`<name>: asks for a 300 MiB stack; the
+/// most is 256 MiB`).
 pub fn prepare<S: ElfSource + ?Sized>(
     job: &Arc<Job>,
     elf: &S,
@@ -772,7 +781,19 @@ pub fn prepare<S: ElfSource + ?Sized>(
     {
         return Err(SpawnError::Invalid);
     }
-    let (space, entry) = loader::load(job, elf)?;
+    let Loaded {
+        space,
+        entry,
+        stack_top,
+        ..
+    } = loader::load(job, elf).inspect_err(|e| {
+        if let LoadError::Elf(
+            reason @ (ElfError::NeedsInterpreter | ElfError::StackTooLarge { .. }),
+        ) = e
+        {
+            kwarn!(tag: "user", "{name}: {reason}");
+        }
+    })?;
     // The limits were checked above, so only the job's room can fail here.
     let bootstrap =
         Bootstrap::new(job, kernel_stamp(), names, startup_len, nhandles).map_err(oom)?;
@@ -781,7 +802,7 @@ pub fn prepare<S: ElfSource + ?Sized>(
         .insert(Object::Channel(bootstrap.reader()), BOOTSTRAP_RIGHTS)
         .map_err(oom)?;
     let process = Process::new(slot, name, identity, space, handles).map_err(oom)?;
-    let thread = first_thread(&process, entry, USER_STACK_TOP).ok_or(SpawnError::OutOfMemory)?;
+    let thread = first_thread(&process, entry, stack_top).ok_or(SpawnError::OutOfMemory)?;
     Ok(Prepared {
         process,
         thread,
@@ -1888,25 +1909,35 @@ mod tests {
     });
 
     ktest!(spawn_fails_without_frames_for_the_kernel_stack, {
-        // The frames the image takes (with its stack and page tables).
+        // What one load of the image takes, with its page tables (its stack takes none until
+        // it is touched). The image goes to a random address each time (invariant M9), and
+        // where it lies across the end of a page table's reach it takes a table more at that
+        // level: any load costs from the least, `m`, to `m + 3` (one table more of each of
+        // the three levels below the top). So `probe` is somewhere in `m ..= m + 3`, and so
+        // is what the spawns below will need. Every cap here holds for all of those (rule T1:
+        // a bound, where the count depends on the placement).
         let probe = child_job(JobLimits::UNLIMITED);
-        let (space, _) = loader::load(&probe, TEST_EXIT_ZERO_ELF).expect("it loads");
+        let loaded = loader::load(&probe, TEST_EXIT_ZERO_ELF).expect("it loads");
         let image = probe.usage().frames;
-        drop(space);
+        drop(loaded);
         assert!(image > 0);
         let kstack = crate::mm::kstack::STACK_SIZE / 4096;
-        // Room for the image but one frame short of the kernel stack: fails cleanly.
+        const SPREAD: u64 = 3;
+        const { assert!(crate::mm::kstack::STACK_SIZE / 4096 > 3 * SPREAD) };
+        // Room for the image wherever it lands (at most `m + 3 <= image + 3`), but not for
+        // the kernel stack after it (`image + 2 * 3 < m + kstack`): fails cleanly.
         let job = child_job(JobLimits {
-            frames: image + kstack - 1,
+            frames: image + 2 * SPREAD,
             ..JobLimits::UNLIMITED
         });
         let result = spawn_with_log(&job, TEST_EXIT_ZERO_ELF, "exit_zero");
         assert_eq!(result.err(), Some(SpawnError::OutOfMemory));
         assert!(job.pids().is_empty());
         assert_eq!(job.usage(), JobLimits::default());
-        // With that frame, it runs.
+        // With the kernel stack, the image at its worst, and 13 frames for the pages of its
+        // stack it touches and their page tables (at most 6), it runs.
         let job = child_job(JobLimits {
-            frames: image + kstack,
+            frames: image + kstack + 16,
             ..JobLimits::UNLIMITED
         });
         assert_eq!(
