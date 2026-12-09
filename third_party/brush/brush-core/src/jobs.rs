@@ -245,11 +245,13 @@ pub enum JobAnnotation {
 
 impl Display for JobAnnotation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::None => write!(f, ""),
-            Self::Current => write!(f, "+"),
-            Self::Previous => write!(f, "-"),
-        }
+        // Padded to the width asked for, as `jobs` lines ask (`[1]+  Stopped`, bash's form;
+        // Sumi patch 8).
+        f.pad(match self {
+            Self::None => "",
+            Self::Current => "+",
+            Self::Previous => "-",
+        })
     }
 }
 
@@ -529,6 +531,21 @@ impl Job {
             }
         }
         None
+    }
+
+    /// The ID of the job's last process, if it has one (`$!` after `bg`; Sumi patch 10).
+    pub fn last_pid(&self) -> Option<sys::process::ProcessId> {
+        self.tasks.iter().rev().find_map(|task| match task {
+            JobTask::External(child) => child.pid(),
+            JobTask::Internal(_) => None,
+        })
+    }
+
+    /// Whether process `pid` is one of the job's (`wait PID`; Sumi patch 10).
+    pub fn has_process(&self, pid: sys::process::ProcessId) -> bool {
+        self.tasks
+            .iter()
+            .any(|task| matches!(task, JobTask::External(child) if child.pid() == Some(pid)))
     }
 
     /// Tries to retrieve the process group ID (PGID) of the job: that of its own process group,

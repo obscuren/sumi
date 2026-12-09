@@ -13,10 +13,16 @@
 //!   Everything they wait for they wait for through the reactor (`tokio::sync`, whose wakers
 //!   work across runtimes).
 //!
+//! A task knows whether it runs in the background ([`in_background`]): the background runtime's
+//! thread says so, and so does every blocking thread a background task starts. Fude's Sumi
+//! launcher puts only what runs outside the background in front (plan 7e Task 3: `cmd &` is
+//! never the terminal's front job).
+//!
 //! On the host Fude keeps brush's own spawner (tokio's multi-thread runtime hides neither
 //! problem); the tests run this one there too, with [`Threads`] standing in for threads that
 //! cannot start.
 
+use std::cell::Cell;
 use std::io;
 use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
@@ -32,6 +38,45 @@ use brush_core::tasks::TaskHandle;
 /// 30 deep (40 overflow); a session's memory holds about 14 levels of nested substitutions, and
 /// a deeper one is refused (`cannot start: no memory`), the shell living on.
 pub const THREAD_STACK: usize = 1 << 20;
+
+/// The frames a new thread must leave free beside its stack (1 MiB): the shell's heap, and
+/// the messages it sends, as it reports the refused command and unwinds. Without it a thread
+/// could take the session's last frames and the shell's next allocation abort it (plan 7e
+/// Task 3: the fude boot's 24-deep substitutions ended the session).
+pub const HEAP_HEADROOM: u64 = 256;
+
+/// The kernel heap bytes a new thread must leave free (the shell's messages and handles).
+pub const KERNEL_HEADROOM: u64 = 256 << 10;
+
+/// What the shell's session has left: its caps in force less its use.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// Frames.
+    pub frames: u64,
+    /// Kernel heap bytes.
+    pub kernel_bytes: u64,
+}
+
+/// Whether a thread with a stack of `stack` bytes may start with `room` left: if after its
+/// stack [`HEAP_HEADROOM`] frames and [`KERNEL_HEADROOM`] kernel bytes stay free.
+#[must_use]
+pub fn room_for(stack: usize, room: Room) -> bool {
+    let stack_frames = (stack as u64).div_ceil(4096);
+    room.frames >= stack_frames.saturating_add(HEAP_HEADROOM)
+        && room.kernel_bytes >= KERNEL_HEADROOM
+}
+
+thread_local! {
+    /// Whether this thread runs background tasks (see [`in_background`]).
+    static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the calling thread runs background work: the background runtime's thread, or a
+/// blocking thread started from it (or from one of those).
+#[must_use]
+pub fn in_background() -> bool {
+    BACKGROUND.with(Cell::get)
+}
 
 /// How the spawner starts threads: `std`'s ([`StdThreads`]); the tests' stand-ins for a
 /// system that has no memory for another.
@@ -54,6 +99,14 @@ pub struct StdThreads;
 
 impl Threads for StdThreads {
     fn start(name: &str, stack: usize, body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        // On Sumi a thread that would leave the session's memory too low for the shell's own
+        // is refused as one the system had no memory for.
+        #[cfg(target_os = "sumi")]
+        if let Some(room) = crate::sumi::room()
+            && !room_for(stack, room)
+        {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
         std::thread::Builder::new()
             .name(name.into())
             .stack_size(stack)
@@ -115,7 +168,9 @@ where
         Err(e) => return failed(io::Error::other(e)),
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let background = in_background();
     let body: Box<dyn FnOnce() + Send> = Box::new(move || {
+        BACKGROUND.with(|b| b.set(background));
         // The caller may have stopped waiting: then the output has no taker.
         let _ = tx.send(runtime.block_on(future));
     });
@@ -143,6 +198,7 @@ fn background<T: Threads>() -> io::Result<tokio::runtime::Handle> {
     // the sender (a runtime dropped in an async context would panic).
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let body: Box<dyn FnOnce() + Send> = Box::new(move || {
+        BACKGROUND.with(|b| b.set(true));
         match tokio::runtime::Builder::new_current_thread().build() {
             Ok(runtime) => {
                 let _ = tx.send(Ok(runtime.handle().clone()));

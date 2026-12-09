@@ -1,0 +1,1161 @@
+//! Fude's Sumi launcher (plan 7e Task 3; consoles spec §12.4–§12.7, §13): pipelines, Ctrl+C,
+//! Ctrl+Z, `fg`, `bg`, `jobs` and the hang-up, over a [`Spawner`] (Sumi's in
+//! [`crate::sumi`], a fake in the host tests).
+//!
+//! - **A job per pipeline** (invariant P3, rulings L11, L28): brush calls the launcher once a
+//!   process and says the grouping. `ProcessGroup::New` (and `NewSession`) creates the
+//!   pipeline's job ([`Spawner::create_job`]: no `APP`, half the session's caps) before its
+//!   first process; a `Join(pgid)` goes into the job its leader `pgid` started; `Inherit` (job
+//!   control off: scripts, `fude -c`, command substitutions) gets a job of its own. So Ctrl+C
+//!   and the caps apply to a pipeline as a whole. The stages' pipes are brush's (streams on
+//!   Sumi), handed on as they are. A spawn is never retried: one that fails kills its job.
+//! - **The terminal** (invariant D9): while a command line runs, its console job (the *run*,
+//!   [`Launcher::begin_run`], opened when the line is read and put in front) is the
+//!   terminal's front job; every foreground pipeline of the line is in it, and each of its
+//!   processes gets a job connection of its own to it as `tty` ([`Spawner::connect_job`]).
+//!   The shell's own stdin is [`ConsoleInput`], the run's stdin, so a builtin's `read` reads
+//!   the run's input too, and Ctrl+D ends that alone (ruling T2-I3). A pipeline started in
+//!   the background gets no console and is not in front: an `&` pipeline of plain commands
+//!   brush launches itself (`LaunchRequest::background`, brush patch 10, so its job has these
+//!   IDs and `kill %N`, `fg %N` and `$!` reach it), any other `&` list's launches come from a
+//!   task of its own ([`crate::tasks::in_background`]). `fg` puts a running one in front: Ctrl+C
+//!   reaches it, and its stdin stays `/dev/null` (ruling T3-I1). Before the next prompt the run ends ([`Launcher::end_run`]) and the shell's own
+//!   job comes in front again.
+//! - **Ctrl+C** (spec §12.4, [`Launcher::key`]): `INTERRUPT` on the `ctl` of each process of
+//!   the foreground pipelines that said `HANDLES_INTERRUPTS`; a pipeline none of whose
+//!   processes did is killed ([`Spawner::kill_job`], the job and not each process); a second
+//!   Ctrl+C kills it, Ctrl+\ kills at once. A pipeline killed so reports 130 (131 for Ctrl+\).
+//!   A Ctrl+C with no foreground pipeline is the shell's own (`interrupt_notification`).
+//! - **Ctrl+Z** (spec §12.7, ruling L12): `GET_MODES` on the pipeline's console, a suspend
+//!   token ([`Spawner::suspend`]; the launcher holds it, invariant J12), the shell's own job in
+//!   front again; every process of the pipeline is reported stopped. `fg` puts its console in
+//!   front, sets the saved modes, then closes the token; `bg` closes the token alone; `kill`
+//!   ends the job (status 128 + the signal's number). This is brush's job-control hook
+//!   ([`crate::sumi::control`]), which keeps Sumi patch 5's contract: a continue or a kill
+//!   drops the pending stops of the processes it reaches.
+//! - **Files** (ruling L10): one pump per file the shell holds open (brush's `Arc<File>`,
+//!   shared by `2>&1` and by every process of `{ a; b; } < f`). A stream joins the processes
+//!   to it; a thread of the pump's own copies the file into the stream (`<`) or the stream
+//!   into the file (`>`, `>>`), through Fude's one `File`, so its one offset is shared as
+//!   Unix's open-file description is. A process's exit is reported only after what it wrote
+//!   is in the file. When the last process given a read file's pump exits, the pump stops and
+//!   the file goes back by what it read and no process took (ruling T3-I2), so a builtin `read`
+//!   after it reads on where the programs stopped. A file is never handed on as `fd:N:file`; descriptors past 2 are not
+//!   handed on at all.
+//! - **The hang-up** ([`Launcher::hang_up`]): every pipeline's job is killed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read as _, Seek as _, Write as _};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use brush_core::ExecutionResult;
+use brush_core::extensions::ProcessLauncher;
+use brush_core::openfiles::{OpenFile, OpenFiles};
+use brush_core::processes::{ChildProcess, LaunchRequest, ProcessGroup};
+use tokio::sync::watch;
+
+/// A process ID, as brush knows it: the system's pid.
+pub type Pid = i32;
+
+/// The status of a process the launcher killed for no reason it knows (128 + `SIGKILL`'s 9).
+pub const KILLED_STATUS: u8 = 137;
+/// The status of a pipeline Ctrl+C killed (128 + `SIGINT`'s 2).
+pub const INTERRUPTED_STATUS: u8 = 130;
+/// The status of a pipeline Ctrl+\ killed (128 + `SIGQUIT`'s 3).
+pub const QUIT_STATUS: u8 = 131;
+
+/// How much a pump reads at once (ruling L10).
+pub const PUMP_CHUNK: usize = 32 * 1024;
+/// A pump thread's stack.
+const PUMP_STACK: usize = 64 * 1024;
+
+/// One end of a stream (a Sumi stream object's, or the tests').
+pub trait StreamEnd: Send + Sync + Sized + 'static {
+    /// Another handle to the same end.
+    ///
+    /// # Errors
+    ///
+    /// If the system has no room for it.
+    fn duplicate(&self) -> io::Result<Self>;
+
+    /// Reads what is there now: `Some(n)` bytes (`Some(0)`: the end, no writer left), or
+    /// `None` if nothing has come yet.
+    ///
+    /// # Errors
+    ///
+    /// If the end cannot be read.
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<Option<usize>>;
+
+    /// Waits until there is something to read, or no writer is left.
+    ///
+    /// # Errors
+    ///
+    /// If the end cannot be waited on.
+    fn wait_readable(&self) -> io::Result<()>;
+
+    /// Writes all of `bytes`, waiting for room; `BrokenPipe` once no reader is left.
+    ///
+    /// # Errors
+    ///
+    /// `BrokenPipe`, or the system's error.
+    fn write_all(&self, bytes: &[u8]) -> io::Result<()>;
+}
+
+/// The launcher's end of a process's `ctl` channel, with the means to kill the process alone.
+pub trait ChildCtl: Send + 'static {
+    /// Whether the process has said `HANDLES_INTERRUPTS` (reads what has come so far).
+    fn handles_interrupts(&mut self) -> bool;
+
+    /// Sends `INTERRUPT`.
+    ///
+    /// # Errors
+    ///
+    /// If the message cannot be sent (the process is gone).
+    fn interrupt(&mut self) -> io::Result<()>;
+
+    /// Ends the process alone.
+    fn kill(&self);
+}
+
+/// How a process ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// It exited with this code.
+    Code(i32),
+    /// It was killed (or faulted).
+    Killed,
+}
+
+/// A future that ends when a process does.
+pub type ExitFuture = Pin<Box<dyn Future<Output = Exit> + Send>>;
+
+/// A process started: its pid, the launcher's end of its `ctl`, and its end.
+pub struct Spawned<C> {
+    pub pid: Pid,
+    pub ctl: C,
+    pub exit: ExitFuture,
+}
+
+/// What a process gets as one of its standard streams.
+pub enum Fd<S: Spawner> {
+    /// Nothing.
+    Null,
+    /// One of the shell's own standard streams (its `fd:0`, `fd:1` or `fd:2`): `fd:1` may be
+    /// given the shell's `fd:2` (`>&2`).
+    Shell(u8),
+    /// One of brush's pipe ends, handed on.
+    Pipe(OpenFile),
+    /// A stream end: the run's input, or a file's pump.
+    Stream(S::Stream),
+}
+
+impl<S: Spawner> Fd<S> {
+    /// What it is, for the tests' records.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Shell(_) => "shell",
+            Self::Pipe(_) => "pipe",
+            Self::Stream(_) => "stream",
+        }
+    }
+}
+
+/// A process to start.
+pub struct Launch<S: Spawner> {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    /// `fd:0`, `fd:1`, `fd:2`.
+    pub fds: [Fd<S>; 3],
+    /// Its own connection to its pipeline's console job, if it has one.
+    pub tty: Option<S::Conn>,
+}
+
+/// A console job (`OPEN_JOB`): its number, its stdin's read end and the launcher's connection
+/// to it (its stdout and stderr are the spawner's to close: programs write where brush says).
+pub struct Console<S: Spawner> {
+    pub number: u32,
+    pub stdin: S::Stream,
+    pub conn: S::Conn,
+}
+
+/// What the launcher needs from the system (Sumi's in [`crate::sumi`]; a fake in the host
+/// tests). The session's job and the pipelines' caps are the spawner's: every
+/// [`Spawner::create_job`] makes a job below the session's.
+pub trait Spawner: Send + Sync + Sized + 'static {
+    /// A kernel job (with `MANAGE`).
+    type Job: Send + Sync + 'static;
+    /// A stream end.
+    type Stream: StreamEnd;
+    /// A job connection to a console job.
+    type Conn: Send + Sync + 'static;
+    /// A suspend token: closing it resumes the job.
+    type Token: Send + 'static;
+    /// A console job's modes.
+    type Modes: Copy + Send + 'static;
+    /// The launcher's end of a process's `ctl`.
+    type Ctl: ChildCtl;
+
+    /// A new job for a pipeline, below the session's, with the pipelines' caps.
+    ///
+    /// # Errors
+    ///
+    /// If the system refuses it.
+    fn create_job(&self) -> io::Result<Self::Job>;
+
+    /// A new console job (`OPEN_JOB` on the session connection).
+    ///
+    /// # Errors
+    ///
+    /// If the console refuses it.
+    fn open_job(&self) -> io::Result<Console<Self>>;
+
+    /// Another connection to the console job `number` (`CONNECT_JOB`).
+    ///
+    /// # Errors
+    ///
+    /// If the console refuses it.
+    fn connect_job(&self, number: u32) -> io::Result<Self::Conn>;
+
+    /// A new stream: its write end and its read end.
+    ///
+    /// # Errors
+    ///
+    /// If the system has no room for it.
+    fn stream_pair(&self) -> io::Result<(Self::Stream, Self::Stream)>;
+
+    /// Starts `launch` in `job`.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` if the program is missing (brush reports 127), else why it cannot start
+    /// (126).
+    fn spawn(&self, job: &Self::Job, launch: Launch<Self>) -> io::Result<Spawned<Self::Ctl>>;
+
+    /// Kills every process of `job`.
+    fn kill_job(&self, job: &Self::Job);
+
+    /// Suspends `job`: the token resumes it when dropped.
+    ///
+    /// # Errors
+    ///
+    /// If the system refuses.
+    fn suspend(&self, job: &Self::Job) -> io::Result<Self::Token>;
+
+    /// Puts the console job `number` in front (`SET_FOREGROUND`).
+    ///
+    /// # Errors
+    ///
+    /// If the console refuses.
+    fn set_foreground(&self, number: u32) -> io::Result<()>;
+
+    /// A console job's modes (`GET_MODES`).
+    ///
+    /// # Errors
+    ///
+    /// If the console refuses.
+    fn get_modes(&self, conn: &Self::Conn) -> io::Result<Self::Modes>;
+
+    /// Sets a console job's modes (`SET_MODES`).
+    ///
+    /// # Errors
+    ///
+    /// If the console refuses (the job is not in front).
+    fn set_modes(&self, conn: &Self::Conn, modes: Self::Modes) -> io::Result<()>;
+}
+
+/// A key the console reports as an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// Ctrl+C.
+    Interrupt,
+    /// Ctrl+Z.
+    Suspend,
+    /// Ctrl+\.
+    Quit,
+}
+
+/// A pipeline: its job, and what the launcher keeps for it.
+pub(crate) struct Group<S: Spawner> {
+    pub(crate) job: Arc<S::Job>,
+    /// Its console job, if it runs on the terminal.
+    pub(crate) console: Option<Arc<Console<S>>>,
+    /// Whether Ctrl+C reaches it (it was started, or `fg`, in front).
+    pub(crate) foreground: bool,
+    /// Its processes still running, by pid.
+    pub(crate) children: BTreeMap<Pid, S::Ctl>,
+    /// Spawns into it under way.
+    pub(crate) starting: usize,
+    /// Its leader's pid (brush's pgid), once known.
+    pub(crate) leader: Option<Pid>,
+    /// Whether a Ctrl+C reached it already.
+    pub(crate) interrupted: bool,
+    /// The status it was killed with.
+    pub(crate) killed: Option<u8>,
+    /// Its suspend token, while it is stopped.
+    pub(crate) token: Option<S::Token>,
+    /// Its console's modes when it was stopped.
+    pub(crate) modes: Option<S::Modes>,
+}
+
+impl<S: Spawner> Group<S> {
+    fn live(&self) -> bool {
+        !self.children.is_empty() || self.starting > 0
+    }
+}
+
+/// One pump (ruling L10): the file, and the launcher's end of its stream (the read end for a
+/// file read from, which each reader gets a duplicate of; the write end for a file written to).
+pub(crate) struct Pump<S: Spawner> {
+    shared: Arc<PumpShared<S::Stream>>,
+    end: S::Stream,
+    reads: bool,
+    /// For a file read from: the processes given it that have not exited yet. When the last
+    /// exits, the pump stops and the file goes back to where they stopped reading (ruling
+    /// T3-I2).
+    users: usize,
+}
+
+/// What a pump's thread and the launcher share.
+struct PumpShared<E> {
+    /// brush's file: while brush holds it too, more processes may be given it.
+    file: Arc<std::fs::File>,
+    /// A written file's stream's read end, which the thread copies from and a drain at a
+    /// process's exit too (a read file's write end is the thread's alone: its closing is the
+    /// readers' end of input).
+    reader: Option<E>,
+    /// Held by whoever copies the stream into the file (the thread, or a drain).
+    copying: Mutex<()>,
+    /// A read file's pump is to stop (its last reader exited).
+    stop: AtomicBool,
+    /// A read file's pump has stopped: the bytes it read from the file and holds unwritten.
+    ended: Mutex<Option<usize>>,
+    /// Signalled when `ended` is set.
+    ended_cv: Condvar,
+}
+
+impl<E> PumpShared<E> {
+    fn new(file: &Arc<std::fs::File>, reader: Option<E>) -> Self {
+        Self {
+            file: Arc::clone(file),
+            reader,
+            copying: Mutex::new(()),
+            stop: AtomicBool::new(false),
+            ended: Mutex::new(None),
+            ended_cv: Condvar::new(),
+        }
+    }
+}
+
+/// How long a stopping input pump is waited for between drains of its stream (it may be
+/// blocked writing into a full one).
+const PUMP_STOP_POLL: Duration = Duration::from_millis(5);
+
+/// The launcher's state.
+pub(crate) struct State<S: Spawner> {
+    /// The run's console, while a command line runs (or since a program needed it).
+    pub(crate) run: Option<Arc<Console<S>>>,
+    /// The console job in front, as the launcher last put it.
+    pub(crate) front: Option<u32>,
+    /// The pipelines, by the launcher's own number.
+    pub(crate) groups: BTreeMap<u64, Group<S>>,
+    last_group: u64,
+    /// A leader's pid (brush's pgid) to its pipeline.
+    pub(crate) leaders: BTreeMap<Pid, u64>,
+    /// A process to its pipeline.
+    pub(crate) member_of: BTreeMap<Pid, u64>,
+    /// Processes stopped whose stop brush has not taken yet.
+    pub(crate) stopped: BTreeSet<Pid>,
+    /// Processes killed alone, with the status to report.
+    pub(crate) statuses: BTreeMap<Pid, u8>,
+    /// The pipeline `fg` is putting in front: the continue that follows keeps it there.
+    pub(crate) fronted: Option<u64>,
+    pumps: Vec<Pump<S>>,
+}
+
+/// What the launcher and its hook share.
+pub(crate) struct Inner<S: Spawner> {
+    pub(crate) spawner: S,
+    /// The shell's own console job, if it has a terminal.
+    pub(crate) own: Option<u32>,
+    pub(crate) state: Mutex<State<S>>,
+    /// Counts the stops (the hook's `stop_notification`).
+    pub(crate) stops: watch::Sender<u64>,
+    /// Counts the shell's own interrupts (the hook's `interrupt_notification`).
+    pub(crate) interrupts: watch::Sender<u64>,
+}
+
+/// Fude's Sumi launcher (see the module docs). Clones share their state.
+pub struct Launcher<S: Spawner> {
+    pub(crate) inner: Arc<Inner<S>>,
+}
+
+impl<S: Spawner> Clone for Launcher<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<S: Spawner + Default> Default for Launcher<S> {
+    fn default() -> Self {
+        Self::new(S::default(), None)
+    }
+}
+
+impl<S: Spawner> Inner<S> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, State<S>> {
+        // A panic elsewhere aborts the process on Sumi; on the host a test's panic leaves the
+        // state as it was, still usable.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The run's console, opened and put in front if there is none (and the shell has a
+    /// terminal).
+    fn run_console(&self, state: &mut State<S>) -> Option<Arc<Console<S>>> {
+        self.own?;
+        if state.run.is_none() {
+            match self.spawner.open_job() {
+                Ok(console) => {
+                    let number = console.number;
+                    state.run = Some(Arc::new(console));
+                    self.front(state, number);
+                }
+                Err(e) => eprintln!("fude: no console job for the command: {e}"),
+            }
+        }
+        state.run.clone()
+    }
+
+    /// Puts console job `number` in front, unless the launcher put it there last.
+    pub(crate) fn front(&self, state: &mut State<S>, number: u32) {
+        if state.front == Some(number) {
+            return;
+        }
+        match self.spawner.set_foreground(number) {
+            Ok(()) => state.front = Some(number),
+            Err(e) => eprintln!("fude: job {number} not put in front: {e}"),
+        }
+    }
+
+    /// Kills pipeline `group`'s job, to report `status`, and drops its stops and its token.
+    pub(crate) fn kill_group(&self, state: &mut State<S>, group: u64, status: u8) {
+        let Some(g) = state.groups.get_mut(&group) else {
+            return;
+        };
+        g.killed = Some(status);
+        self.spawner.kill_job(&g.job);
+        g.token = None;
+        let pids: Vec<Pid> = g.children.keys().copied().collect();
+        for pid in pids {
+            state.stopped.remove(&pid);
+        }
+    }
+
+    /// Suspends pipeline `group` (Ctrl+Z, `kill -STOP`): saves its console's modes, takes the
+    /// token and reports every process of it stopped. Whether it was suspended.
+    pub(crate) fn suspend_group(&self, state: &mut State<S>, group: u64) -> bool {
+        let Some(g) = state.groups.get_mut(&group) else {
+            return false;
+        };
+        if g.token.is_some() || g.killed.is_some() {
+            return false;
+        }
+        let modes = g
+            .console
+            .as_ref()
+            .and_then(|c| self.spawner.get_modes(&c.conn).ok());
+        match self.spawner.suspend(&g.job) {
+            Ok(token) => {
+                g.token = Some(token);
+                g.modes = modes;
+                g.foreground = false;
+                let pids: Vec<Pid> = g.children.keys().copied().collect();
+                state.stopped.extend(pids);
+                true
+            }
+            Err(e) => {
+                eprintln!("fude: the job was not suspended: {e}");
+                false
+            }
+        }
+    }
+
+    /// Resumes pipeline `group` (`fg`, `bg`): its token closes and its processes' pending
+    /// stops go. It stays in front only if `fg` put it there.
+    pub(crate) fn continue_group(&self, state: &mut State<S>, group: u64) {
+        let fronted = state.fronted.take() == Some(group);
+        let Some(g) = state.groups.get_mut(&group) else {
+            return;
+        };
+        g.foreground = fronted;
+        g.interrupted = false;
+        let pids: Vec<Pid> = g.children.keys().copied().collect();
+        // Dropped after the stops: a resumed process can stop again at once.
+        let token = g.token.take();
+        for pid in pids {
+            state.stopped.remove(&pid);
+        }
+        drop(token);
+    }
+
+    /// The pipelines Ctrl+C, Ctrl+Z and Ctrl+\ reach: those running in front.
+    fn foreground_groups(state: &State<S>) -> Vec<u64> {
+        state
+            .groups
+            .iter()
+            .filter(|(_, g)| g.foreground && g.token.is_none() && g.killed.is_none() && g.live())
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// What became of a process: removed from its pipeline; the status to report.
+    fn exited(&self, group: u64, pid: Pid, exit: Exit) -> u8 {
+        let mut state = self.lock();
+        state.member_of.remove(&pid);
+        state.stopped.remove(&pid);
+        let alone = state.statuses.remove(&pid);
+        let killed = state.groups.get_mut(&group).and_then(|g| {
+            // The `ctl` end closes here: an interrupt thread in the process ends.
+            g.children.remove(&pid);
+            g.killed
+        });
+        match exit {
+            // The low byte, as a Unix shell reports an exit code.
+            Exit::Code(code) => code.to_le_bytes()[0],
+            Exit::Killed => alone.or(killed).unwrap_or(KILLED_STATUS),
+        }
+    }
+
+    /// Lets go of what nothing needs any more: pipelines with nothing running and no token,
+    /// and pumps whose file brush holds no more (their threads end when the last process
+    /// given them does).
+    fn sweep(state: &mut State<S>) {
+        state.groups.retain(|_, g| g.live() || g.token.is_some());
+        let groups = &state.groups;
+        state.leaders.retain(|_, id| groups.contains_key(id));
+        if state.fronted.is_some_and(|id| !groups.contains_key(&id)) {
+            state.fronted = None;
+        }
+        state
+            .pumps
+            .retain(|p| Arc::strong_count(&p.shared.file) > 1 || p.users > 0);
+    }
+
+    /// A process given the read file of `pump` exited (or never started). When it was the
+    /// last, the pump stops and the file is set back by what the pump read and no process did
+    /// (ruling T3-I2): the bytes still in its stream and any it held unwritten. A later
+    /// process given the file gets a new pump, and a builtin `read` reads on from there.
+    fn reader_exited(&self, state: &mut State<S>, pump: &Arc<PumpShared<S::Stream>>) {
+        let Some(at) = state
+            .pumps
+            .iter()
+            .position(|p| p.reads && Arc::ptr_eq(&p.shared, pump))
+        else {
+            return;
+        };
+        let p = &mut state.pumps[at];
+        p.users = p.users.saturating_sub(1);
+        if p.users > 0 {
+            return;
+        }
+        let p = state.pumps.remove(at);
+        let unread = stop_input_pump(&p.shared, &p.end);
+        if unread > 0 {
+            let back = i64::try_from(unread).unwrap_or(i64::MAX);
+            if let Err(e) = (&*p.shared.file).seek(io::SeekFrom::Current(-back)) {
+                eprintln!("fude: a file read ahead of its readers: {e}");
+            }
+        }
+    }
+}
+
+/// Stops a read file's pump: what it read from the file and no reader took, in bytes (what is
+/// left in its stream, read here through the launcher's `end`, and what the thread held).
+fn stop_input_pump<E: StreamEnd>(shared: &PumpShared<E>, end: &E) -> u64 {
+    shared.stop.store(true, Ordering::SeqCst);
+    let mut buf = vec![0u8; PUMP_CHUNK];
+    let mut unread = 0u64;
+    let mut drain = |unread: &mut u64| {
+        // Until the stream is empty for now (`None`) or ended (`Some(0)`).
+        while let Ok(Some(n)) = end.try_read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            *unread += n as u64;
+        }
+    };
+    loop {
+        // Emptied first: the thread may be waiting to write into a full stream.
+        drain(&mut unread);
+        let ended = shared.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = *ended {
+            drop(ended);
+            drain(&mut unread);
+            return unread + held as u64;
+        }
+        let _ = shared
+            .ended_cv
+            .wait_timeout(ended, PUMP_STOP_POLL)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+impl<S: Spawner> Launcher<S> {
+    /// A launcher over `spawner`; `own` is the shell's own console job, if it has a terminal
+    /// (and then the launcher puts the runs' console jobs in front, and the shell's own again
+    /// after each).
+    #[must_use]
+    pub fn new(spawner: S, own: Option<u32>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                spawner,
+                own,
+                state: Mutex::new(State {
+                    run: None,
+                    front: own,
+                    groups: BTreeMap::new(),
+                    last_group: 0,
+                    leaders: BTreeMap::new(),
+                    member_of: BTreeMap::new(),
+                    stopped: BTreeSet::new(),
+                    statuses: BTreeMap::new(),
+                    fronted: None,
+                    pumps: Vec::new(),
+                }),
+                stops: watch::Sender::new(0),
+                interrupts: watch::Sender::new(0),
+            }),
+        }
+    }
+
+    /// The spawner.
+    #[must_use]
+    pub fn spawner(&self) -> &S {
+        &self.inner.spawner
+    }
+
+    /// The shell's own stdin while it has a terminal: the run's input ([`ConsoleInput`]).
+    #[must_use]
+    pub fn console_input(&self) -> ConsoleInput<S> {
+        ConsoleInput(Arc::downgrade(&self.inner))
+    }
+
+    /// A command line was read: its console job is opened and put in front (with a terminal).
+    pub fn begin_run(&self) {
+        let mut state = self.inner.lock();
+        let _ = self.inner.run_console(&mut state);
+    }
+
+    /// The prompt comes: the run's console job closes (it ends once its programs have) and
+    /// the shell's own comes in front again; what nothing needs any more is let go.
+    pub fn end_run(&self) {
+        let mut state = self.inner.lock();
+        Inner::sweep(&mut state);
+        // Closed first: if it was in front, the console restores the terminal (D10).
+        drop(state.run.take());
+        if let Some(own) = self.inner.own {
+            self.inner.front(&mut state, own);
+        }
+    }
+
+    /// A key the console reported (Ctrl+C, Ctrl+Z, Ctrl+\): see the module docs.
+    pub fn key(&self, key: Key) {
+        let inner = &self.inner;
+        let mut state = inner.lock();
+        let groups = Inner::foreground_groups(&state);
+        if groups.is_empty() {
+            if key == Key::Interrupt {
+                inner.interrupts.send_modify(|n| *n += 1);
+            }
+            return;
+        }
+        match key {
+            Key::Interrupt => {
+                for id in groups {
+                    let Some(g) = state.groups.get_mut(&id) else {
+                        continue;
+                    };
+                    if g.interrupted {
+                        inner.kill_group(&mut state, id, INTERRUPTED_STATUS);
+                        continue;
+                    }
+                    g.interrupted = true;
+                    let mut reached = false;
+                    for ctl in g.children.values_mut() {
+                        if ctl.handles_interrupts() && ctl.interrupt().is_ok() {
+                            reached = true;
+                        }
+                    }
+                    if !reached {
+                        inner.kill_group(&mut state, id, INTERRUPTED_STATUS);
+                    }
+                }
+            }
+            Key::Quit => {
+                for id in groups {
+                    inner.kill_group(&mut state, id, QUIT_STATUS);
+                }
+            }
+            Key::Suspend => {
+                let mut any = false;
+                for id in groups {
+                    any |= inner.suspend_group(&mut state, id);
+                }
+                if any {
+                    // The stopped pipeline keeps the run's console; the rest of the line, if
+                    // it starts programs, gets another.
+                    state.run = None;
+                    if let Some(own) = inner.own {
+                        inner.front(&mut state, own);
+                    }
+                    inner.stops.send_modify(|n| *n += 1);
+                }
+            }
+        }
+    }
+
+    /// The terminal hung up (spec §12.6): every pipeline's job is killed.
+    pub fn hang_up(&self) {
+        let mut state = self.inner.lock();
+        let ids: Vec<u64> = state.groups.keys().copied().collect();
+        for id in ids {
+            self.inner.kill_group(&mut state, id, KILLED_STATUS);
+        }
+    }
+
+    /// How many of the processes it started are running (started and not yet seen to end).
+    #[must_use]
+    pub fn running(&self) -> usize {
+        self.inner
+            .lock()
+            .groups
+            .values()
+            .map(|g| g.children.len())
+            .sum()
+    }
+
+    /// How many of its pipelines run in front (Ctrl+C, Ctrl+Z and Ctrl+\ reach them).
+    #[must_use]
+    pub fn in_front(&self) -> usize {
+        Inner::foreground_groups(&self.inner.lock()).len()
+    }
+
+    /// Kills the process `pid` the launcher started (a peek cut short).
+    pub fn kill_process(&self, pid: Pid) {
+        let mut state = self.inner.lock();
+        let Some(&id) = state.member_of.get(&pid) else {
+            return;
+        };
+        state.statuses.insert(pid, KILLED_STATUS);
+        state.stopped.remove(&pid);
+        if let Some(ctl) = state.groups.get(&id).and_then(|g| g.children.get(&pid)) {
+            ctl.kill();
+        }
+    }
+
+    /// What a process gets as `fd`: see [`Fd`]. Pumps the files (ruling L10); the pumps it
+    /// gets go into `pumps`, with whether it reads them (a written file's is drained when it
+    /// exits, a read file's let go: [`Inner::reader_exited`]).
+    fn fd(
+        &self,
+        state: &mut State<S>,
+        fd: brush_core::ShellFd,
+        file: Option<OpenFile>,
+        pumps: &mut Vec<(Arc<PumpShared<S::Stream>>, bool)>,
+    ) -> io::Result<Fd<S>> {
+        let input = fd == OpenFiles::STDIN_FD;
+        Ok(match file {
+            None => Fd::Null,
+            Some(OpenFile::Stdin(_)) if input => Fd::Shell(0),
+            Some(OpenFile::Stdout(_)) if !input => Fd::Shell(1),
+            Some(OpenFile::Stderr(_)) if !input => Fd::Shell(2),
+            Some(file @ OpenFile::PipeReader(_)) if input => Fd::Pipe(file),
+            Some(file @ OpenFile::PipeWriter(_)) if !input => Fd::Pipe(file),
+            Some(OpenFile::Stream(stream))
+                if input
+                    && stream
+                        .as_any()
+                        .is_some_and(|a| a.downcast_ref::<ConsoleInput<S>>().is_some()) =>
+            {
+                match self.inner.run_console(state) {
+                    Some(console) => Fd::Stream(console.stdin.duplicate()?),
+                    None => Fd::Null,
+                }
+            }
+            Some(OpenFile::File(file)) => {
+                let pump = self.pump(state, &file, input)?;
+                let end = pump.end.duplicate()?;
+                if input {
+                    pump.users += 1;
+                }
+                pumps.push((Arc::clone(&pump.shared), input));
+                Fd::Stream(end)
+            }
+            Some(_) => Fd::Null,
+        })
+    }
+
+    /// The pump of `file` (one a file, whichever way it goes), started if it has none.
+    fn pump<'s>(
+        &self,
+        state: &'s mut State<S>,
+        file: &Arc<std::fs::File>,
+        reads: bool,
+    ) -> io::Result<&'s mut Pump<S>> {
+        let at = state
+            .pumps
+            .iter()
+            .position(|p| Arc::ptr_eq(&p.shared.file, file) && p.reads == reads);
+        let at = match at {
+            Some(at) => at,
+            None => {
+                let (writer, reader) = self.inner.spawner.stream_pair()?;
+                let (end, shared, thread_writer) = if reads {
+                    (reader, Arc::new(PumpShared::new(file, None)), Some(writer))
+                } else {
+                    (writer, Arc::new(PumpShared::new(file, Some(reader))), None)
+                };
+                let thread = Arc::clone(&shared);
+                std::thread::Builder::new()
+                    .name("fude-pump".into())
+                    .stack_size(PUMP_STACK)
+                    .spawn(move || match thread_writer {
+                        Some(writer) => pump_in(&thread, &writer),
+                        None => pump_out(&thread),
+                    })?;
+                state.pumps.push(Pump {
+                    shared,
+                    end,
+                    reads,
+                    users: 0,
+                });
+                state.pumps.len() - 1
+            }
+        };
+        Ok(&mut state.pumps[at])
+    }
+
+    /// Starts `request` (see the module docs).
+    fn launch(&self, mut request: LaunchRequest) -> io::Result<ChildProcess> {
+        let inner = &self.inner;
+        // In the background: a stage of an `&` pipeline brush launched itself (brush patch 10),
+        // or a launch from an `&` list's task.
+        let foreground = !request.background && !crate::tasks::in_background();
+        let mut pumps = Vec::new();
+        // Under the lock: the pipeline, the process's streams and its `tty`.
+        let (id, job, launch) = {
+            let mut state = inner.lock();
+            Inner::sweep(&mut state);
+            let joining = match request.process_group {
+                ProcessGroup::Join(pgid) => state.leaders.get(&pgid).copied(),
+                _ => None,
+            };
+            let id = match joining {
+                Some(id) => id,
+                None => {
+                    let job = inner.spawner.create_job()?;
+                    let console = if foreground {
+                        inner.run_console(&mut state)
+                    } else {
+                        None
+                    };
+                    state.last_group += 1;
+                    let id = state.last_group;
+                    let leader = match request.process_group {
+                        ProcessGroup::Join(pgid) => {
+                            state.leaders.insert(pgid, id);
+                            Some(pgid)
+                        }
+                        _ => None,
+                    };
+                    state.groups.insert(
+                        id,
+                        Group {
+                            job: Arc::new(job),
+                            console,
+                            foreground,
+                            children: BTreeMap::new(),
+                            starting: 0,
+                            leader,
+                            interrupted: false,
+                            killed: None,
+                            token: None,
+                            modes: None,
+                        },
+                    );
+                    id
+                }
+            };
+            let killed = state.groups.get(&id).and_then(|g| g.killed);
+            if let Some(status) = killed {
+                // A later stage of a pipeline already killed (Ctrl+C while it started).
+                return Ok(ChildProcess::from_future(std::future::ready(Ok(
+                    ExecutionResult::new(status),
+                ))));
+            }
+            let mut fds = [Fd::Null, Fd::Null, Fd::Null];
+            for (fd, slot) in fds.iter_mut().enumerate() {
+                let file = request.open_files.remove_fd(fd as brush_core::ShellFd);
+                *slot = self.fd(&mut state, fd as brush_core::ShellFd, file, &mut pumps)?;
+            }
+            let Some(g) = state.groups.get_mut(&id) else {
+                return Err(io::Error::other("the pipeline is gone"));
+            };
+            g.starting += 1;
+            let job = Arc::clone(&g.job);
+            let console = g.console.clone();
+            let tty = console.and_then(|c| match inner.spawner.connect_job(c.number) {
+                Ok(conn) => Some(conn),
+                Err(e) => {
+                    eprintln!("fude: no terminal for {}: {e}", request.program.display());
+                    None
+                }
+            });
+            let launch = Launch {
+                program: std::mem::take(&mut request.program),
+                args: std::mem::take(&mut request.args),
+                env: std::mem::take(&mut request.env),
+                cwd: std::mem::take(&mut request.working_dir),
+                fds,
+                tty,
+            };
+            (id, job, launch)
+        };
+        // Outside the lock: a key may come meanwhile (and kill the job: checked after).
+        let spawned = inner.spawner.spawn(&job, launch);
+        let mut state = inner.lock();
+        let Some(g) = state.groups.get_mut(&id) else {
+            return Err(io::Error::other("the pipeline is gone"));
+        };
+        g.starting -= 1;
+        let spawned = match spawned {
+            Ok(spawned) => spawned,
+            Err(e) => {
+                if let Some(status) = g.killed {
+                    for (pump, reads) in &pumps {
+                        if *reads {
+                            inner.reader_exited(&mut state, pump);
+                        }
+                    }
+                    return Ok(ChildProcess::from_future(std::future::ready(Ok(
+                        ExecutionResult::new(status),
+                    ))));
+                }
+                // Never tried again (ruling L11): the pipeline's job goes.
+                inner.spawner.kill_job(&g.job);
+                for (pump, reads) in &pumps {
+                    if *reads {
+                        inner.reader_exited(&mut state, pump);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        let Spawned { pid, ctl, exit } = spawned;
+        g.children.insert(pid, ctl);
+        if g.killed.is_some() {
+            // Killed while it started: whatever started meanwhile goes too.
+            inner.spawner.kill_job(&g.job);
+        } else if g.token.is_some() {
+            state.stopped.insert(pid);
+        }
+        let Some(g) = state.groups.get_mut(&id) else {
+            return Err(io::Error::other("the pipeline is gone"));
+        };
+        let leader = *g.leader.get_or_insert(pid);
+        let reported = match request.process_group {
+            ProcessGroup::Inherit => None,
+            _ => Some(leader),
+        };
+        state.leaders.entry(leader).or_insert(id);
+        state.member_of.insert(pid, id);
+        drop(state);
+        let weak = Arc::downgrade(inner);
+        let future = async move {
+            let exit = exit.await;
+            let inner = weak.upgrade();
+            let status = match &inner {
+                Some(inner) => inner.exited(id, pid, exit),
+                None => KILLED_STATUS,
+            };
+            // What it wrote is in its files before its end is reported (ruling L10), and a
+            // file it read is back where its readers stopped (ruling T3-I2).
+            for (pump, reads) in &pumps {
+                if !*reads {
+                    drain(pump);
+                } else if let Some(inner) = &inner {
+                    let mut state = inner.lock();
+                    inner.reader_exited(&mut state, pump);
+                }
+            }
+            Ok(ExecutionResult::new(status))
+        };
+        Ok(ChildProcess::from_future(future).with_id(pid, reported))
+    }
+}
+
+/// The runs: one for each line the editor reads (see [`Launcher::begin_run`]).
+impl<S: Spawner> crate::backend::LineHooks for Launcher<S> {
+    fn before_read(&self) {
+        self.end_run();
+    }
+
+    fn after_read(&self) {
+        self.begin_run();
+    }
+}
+
+impl<S: Spawner + Default> ProcessLauncher for Launcher<S> {
+    fn spawn(&self, request: LaunchRequest) -> io::Result<ChildProcess> {
+        self.launch(request)
+    }
+}
+
+/// Copies `file` into the stream (`<`) until the file ends, no reader is left or the launcher
+/// stops it; then the write end closes, the readers' end of input. When it stops it says what
+/// it read and did not write (`ended`).
+fn pump_in<E: StreamEnd>(shared: &PumpShared<E>, writer: &E) {
+    let mut buf = vec![0u8; PUMP_CHUNK];
+    let held = loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            break 0;
+        }
+        match (&*shared.file).read(&mut buf) {
+            Ok(0) => break 0,
+            Ok(n) => {
+                if shared.stop.load(Ordering::SeqCst) {
+                    break n;
+                }
+                if writer.write_all(&buf[..n]).is_err() {
+                    break 0;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break 0,
+        }
+    };
+    *shared.ended.lock().unwrap_or_else(PoisonError::into_inner) = Some(held);
+    shared.ended_cv.notify_all();
+}
+
+/// Copies the stream into `file` (`>`, `>>`) until no writer is left.
+fn pump_out<E: StreamEnd>(shared: &PumpShared<E>) {
+    let Some(reader) = &shared.reader else {
+        return;
+    };
+    let mut buf = vec![0u8; PUMP_CHUNK];
+    loop {
+        if reader.wait_readable().is_err() {
+            return;
+        }
+        match copy_ready(shared, &mut buf) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return,
+        }
+    }
+}
+
+/// Copies what a written file's stream holds now into the file, holding the pump's lock:
+/// `false` at the stream's end (no writer left).
+fn copy_ready<E: StreamEnd>(shared: &PumpShared<E>, buf: &mut [u8]) -> io::Result<bool> {
+    let Some(reader) = &shared.reader else {
+        return Ok(false);
+    };
+    let _copying = shared
+        .copying
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    loop {
+        match reader.try_read(buf)? {
+            Some(0) => return Ok(false),
+            Some(n) => (&*shared.file).write_all(&buf[..n])?,
+            None => return Ok(true),
+        }
+    }
+}
+
+/// At the exit of a process that wrote to the pump's file: everything it wrote (all in the
+/// stream by now) goes into the file before its end is reported. The thread may be copying
+/// too; the lock keeps the bytes in order.
+fn drain<E: StreamEnd>(pump: &PumpShared<E>) {
+    let mut buf = vec![0u8; PUMP_CHUNK];
+    if let Err(e) = copy_ready(pump, &mut buf) {
+        eprintln!("fude: writing a file: {e}");
+    }
+}
+
+/// The shell's own stdin while it has a terminal: reads the run's console job's input (opening
+/// one if there is none), so a builtin's `read` reads what is typed for its command line and
+/// Ctrl+D ends that line's input alone (ruling T2-I3). The launcher knows it again among a
+/// process's streams (brush patch 7) and gives the process the run's stdin.
+pub struct ConsoleInput<S: Spawner>(Weak<Inner<S>>);
+
+impl<S: Spawner> Clone for ConsoleInput<S> {
+    fn clone(&self) -> Self {
+        Self(Weak::clone(&self.0))
+    }
+}
+
+impl<S: Spawner> io::Read for ConsoleInput<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(inner) = self.0.upgrade() else {
+            return Ok(0);
+        };
+        let console = {
+            let mut state = inner.lock();
+            inner.run_console(&mut state)
+        };
+        let Some(console) = console else {
+            return Ok(0);
+        };
+        drop(inner);
+        loop {
+            match console.stdin.try_read(buf)? {
+                Some(n) => return Ok(n),
+                None => console.stdin.wait_readable()?,
+            }
+        }
+    }
+}
+
+impl<S: Spawner> io::Write for ConsoleInput<S> {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the terminal's input is not written to",
+        ))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<S: Spawner> brush_core::openfiles::Stream for ConsoleInput<S> {
+    fn clone_box(&self) -> Box<dyn brush_core::openfiles::Stream> {
+        Box::new(self.clone())
+    }
+
+    #[cfg(unix)]
+    fn try_clone_to_owned(&self) -> Result<std::os::fd::OwnedFd, brush_core::Error> {
+        Err(io::Error::from(io::ErrorKind::Unsupported).into())
+    }
+
+    #[cfg(unix)]
+    fn try_borrow_as_fd(&self) -> Result<std::os::fd::BorrowedFd<'_>, brush_core::Error> {
+        Err(io::Error::from(io::ErrorKind::Unsupported).into())
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+}

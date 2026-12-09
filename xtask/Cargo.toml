@@ -11,4 +11,7 @@ sumi-initrd = { path = "../crates/sumi-initrd", features = ["std"] }
 # with, salts from the Mac's random source (`OsRng`, through `password-hash`'s `getrandom`;
 # only xtask links it, ruling K11).
 sumi-accounts = { path = "../crates/sumi-accounts" }
+# The tools' command lines, for Fude's completion files in the ramdisk (plan 7e Task 5, ruling
+# L16: `completions.rs` includes `user-std/tools/src/specs.rs`).
+sumi-args = { path = "../user-std/sumi-args" }
 password-hash = { version = "0.5", features = ["getrandom"] }

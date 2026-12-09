@@ -155,7 +155,7 @@ pub fn default_builtins<SE: brush_core::ShellExtensions>(
         "jobs".into(),
         builtins::Registration::of::<jobs::JobsCommand>(),
     );
-    #[cfg(all(feature = "builtin.kill", unix))]
+    #[cfg(all(feature = "builtin.kill", any(unix, target_os = "sumi")))]
     m.insert(
         "kill".into(),
         builtins::Registration::of::<kill::KillCommand>(),

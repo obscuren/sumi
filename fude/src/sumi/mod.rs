@@ -6,42 +6,53 @@
 //!   the shell is in front as), `job`, `ns`. The number of that job comes as `SUMI_TTY_JOB`
 //!   (ruling L12), taken out of the environment before brush reads it, so no child sees it.
 //!   Without it the shell opens a job of its own on the session connection (`OPEN_JOB`), puts
-//!   it in front and edits on it. The user's uid comes from `/svc/accounts` (`ME`) as `UID`
-//!   and `EUID`, which brush's `sumi` branch reads (ruling L6).
+//!   it in front and edits on it. A shell started without `tty:job` (a program of another
+//!   shell, whose `tty` is a job connection, not a session) has no terminal of its own. The
+//!   user's uid comes from `/svc/accounts` (`ME`) as `UID` and `EUID`, which brush's `sumi`
+//!   branch reads (ruling L6). The session's job (`job`) is where the pipelines' jobs are made,
+//!   with half its caps (ruling L28).
 //! - **The editor's terminal** ([`terminal::SessionTerminal`]): brush's `vt` editor over the
 //!   job connection and the job's stdin.
 //! - **The reactor** ([`reactor`]): one thread that waits on one port and wakes tokio tasks
 //!   (tokio's own I/O driver and timers are Unix's and Windows').
-//! - **The launcher** ([`SumiLauncher`]): for now a minimal one (Task 2): each program started
-//!   with `std::process` in the session's job, its standard streams the shell's (or brush's
-//!   pipes), and waited for through the reactor. A program that reads the terminal reads a
-//!   console job of its own, in front while it runs (ruling T2-I3), so Ctrl+D ends its input
-//!   and never the shell's. Task 3's launcher replaces it (a job per pipeline, Ctrl+C, Ctrl+Z,
-//!   redirections to files through one pump per file).
+//! - **The launcher** ([`launcher`], [`control`]; plan 7e Task 3): a job per pipeline, the
+//!   run's console job in front, Ctrl+C, Ctrl+Z, `fg`, `bg`, `jobs`, files through pumps, over
+//!   [`SumiSpawner`]: programs started with `std::process` in the pipelines' jobs, the term
+//!   protocol through the reactor. [`install`] makes it brush's job-control hook and the
+//!   target of the console's keys and of the hang-up.
 //! - `getrandom`'s backend over `random_get` (ruling L2), for brush's `$RANDOM`.
 
+pub mod control;
+pub mod launcher;
 pub mod reactor;
 pub mod terminal;
 
-use std::collections::BTreeMap;
 use std::io;
-use std::os::sumi::handle::{FromRawHandle, IntoRawHandle, OwnedHandle};
+use std::os::sumi::handle::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::os::sumi::process::{ChildExt, CommandExt};
 use std::os::sumi::startup;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 
-use brush_core::ExecutionResult;
-use brush_core::extensions::ProcessLauncher;
-use brush_core::openfiles::{OpenFile, OpenFiles};
-use brush_core::processes::{ChildProcess, LaunchRequest, ProcessGroup};
-use sumi_abi::RANDOM_GET_MAX;
+use brush_core::openfiles::OpenFile;
+use sumi_abi::{
+    JOB_RIGHTS, JobLimits, MSG_MAX_BYTES, MSG_MAX_HANDLES, RANDOM_GET_MAX, STATUS_EXITED, rights,
+};
 use sumi_proto::accounts::{Me, UserReply};
+use sumi_proto::ctl;
 use sumi_proto::header::Header;
-use sumi_proto::term::{JobOpened, OpenJob, SetForeground};
+use sumi_proto::term::{
+    ConnectJob, CurrentModes, EVENT_INTERRUPT, EVENT_QUIT, EVENT_SUSPEND, GetModes, JobOpened,
+    Modes, OpenJob, SetForeground, SetModes,
+};
 use sumi_proto::{OK, Status};
 use sumi_rt::supervise::StatusName;
-use sumi_rt::{Handle, SIG_EXITED, call, deadline_after, handle_close, handle_duplicate, ns};
+use sumi_rt::{
+    Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, WAIT_FOREVER, call,
+    channel_read, channel_write, deadline_after, handle_close, handle_duplicate, job_create,
+    job_info, job_kill, job_suspend, job_usage, ns, stream_create, stream_read, stream_write,
+    wait_one,
+};
 
 use terminal::SessionTerminal;
 
@@ -63,9 +74,6 @@ pub const TTY_JOB_VAR: &str = "SUMI_TTY_JOB";
 
 /// How long a request to a service at start may take.
 const ANSWER_NS: u64 = 10_000_000_000;
-
-/// The exit status of a process that was killed (128 + `SIGKILL`'s 9, as a Unix shell says).
-const KILLED_STATUS: u8 = 137;
 
 /// What the shell started with, set up for brush.
 pub struct Session {
@@ -137,10 +145,20 @@ impl Session {
                 std::env::set_var("EUID", uid.to_string());
             }
         }
+        // The session's job, where the pipelines' jobs are made (ruling L28).
+        if let Some(job) = startup::take("job")
+            && let Ok(caps) = job_info(Handle(job.as_raw_handle()))
+        {
+            let limits = pipeline_limits(&caps);
+            let _ = SYSTEM.set(System { job, limits });
+        }
         let reactor = reactor::start()?;
-        let session = startup::take("tty").map(raw);
+        // Without `tty:job` the shell is a program of another shell: its `tty` is a job
+        // connection, not a session, and the shell has no terminal of its own.
+        let tty_job = startup::take("tty:job").map(raw);
+        let session = tty_job.and_then(|_| startup::take("tty")).map(raw);
         let mut started_in = None;
-        let (terminal, own_job) = match (startup::take("tty:job").map(raw), own_job) {
+        let (terminal, own_job) = match (tty_job, own_job) {
             (Some(job_conn), Some(number)) => match startup::take("fd:0").map(raw) {
                 Some(input) => (
                     Some(SessionTerminal::new(owned(job_conn), owned(input))),
@@ -166,11 +184,6 @@ impl Session {
         // From here on only the reactor reads the session connection.
         if let Some(conn) = session {
             reactor.watch_session(owned(conn))?;
-            // Programs that read the terminal get jobs of their own; the shell's own comes
-            // back in front after each (ruling T2-I3).
-            if let (Some(_), Some(number)) = (&terminal, own_job) {
-                let _ = OWN_JOB.set(number);
-            }
         }
         Ok(Session {
             terminal,
@@ -242,178 +255,434 @@ fn open_own_job(session: Handle) -> io::Result<(SessionTerminal, u32)> {
     }
 }
 
-/// The number of the console job the shell edits as, set when it has a terminal and the
-/// reactor reads its session connection: then a program that reads the terminal gets a job of
-/// its own ([`ProgramJob`]).
-static OWN_JOB: OnceLock<u32> = OnceLock::new();
-
-/// A console job of its own for a program that reads the terminal (ruling T2-I3), opened on
-/// the session connection (`OPEN_JOB`, through the reactor) and put in front: the program reads
-/// its stdin, so Ctrl+D (which closes the stdin of the job in front) ends the program's input
-/// and never the shell's. Dropped when the program has ended (or did not start): the shell's
-/// own job comes back in front.
-struct ProgramJob {
-    reactor: &'static reactor::Reactor,
-    own: u32,
+/// The session's job and the pipelines' caps (ruling L28), set by [`Session::start`].
+struct System {
+    /// The session's job (`job`, with `JOB_RIGHTS`): pipelines' jobs are made below it.
+    job: OwnedHandle,
+    /// Half the session's frames and kernel bytes, no reserve.
+    limits: JobLimits,
 }
 
-impl ProgramJob {
-    /// Opens the job and puts it in front: the guard, the job's stdin (the program's `fd:0`)
-    /// and its job connection (the program's `tty`, which keeps the job open while the program
-    /// runs). Its stdout and stderr are closed: the program writes where brush says.
-    fn open(
-        reactor: &'static reactor::Reactor,
-        own: u32,
-    ) -> io::Result<(Self, OwnedHandle, OwnedHandle)> {
-        let mut request = encoded(|b| OpenJob.encode(b))?;
-        let (reply, handles) = reactor.session_call(&mut request, ANSWER_NS)?;
-        let opened = JobOpened::decode(&reply).map_err(|_| {
-            io::Error::other(format!(
-                "a job for the program: OpenJob answered {}",
-                StatusName(status_of(&reply))
-            ))
-        })?;
-        let [stdin, _stdout, _stderr, conn]: [OwnedHandle; JobOpened::HANDLES] = handles
-            .try_into()
-            .map_err(|_| io::Error::other("a job for the program: OpenJob gave too few handles"))?;
-        let job = Self { reactor, own };
-        job.front(opened.job)?;
-        Ok((job, stdin, conn))
-    }
+static SYSTEM: OnceLock<System> = OnceLock::new();
 
-    /// Puts job `number` in front (`SET_FOREGROUND` on the session connection).
-    fn front(&self, number: u32) -> io::Result<()> {
-        let mut request = encoded(|b| SetForeground { job: number }.encode(b))?;
-        let (reply, _) = self.reactor.session_call(&mut request, ANSWER_NS)?;
-        match status_of(&reply) {
-            OK => Ok(()),
-            s => Err(io::Error::other(format!(
-                "SetForeground answered {}",
-                StatusName(s)
-            ))),
-        }
+/// The caps of a pipeline's job (ruling L28): half the session's frames and kernel bytes (its
+/// caps in force, `job_info`), no reserve, nothing else capped beyond the session.
+fn pipeline_limits(session: &JobLimits) -> JobLimits {
+    JobLimits {
+        frames: session.frames / 2,
+        kernel_bytes: session.kernel_bytes / 2,
+        ..JobLimits::UNLIMITED
     }
 }
 
-impl Drop for ProgramJob {
-    fn drop(&mut self) {
-        if let Err(e) = self.front(self.own) {
-            eprintln!("fude: the shell's job is not in front again: {e}");
-        }
-    }
-}
-
-/// The processes the launcher started and has not seen end: their process handles (duplicates,
-/// with `MANAGE`), by pid.
-static CHILDREN: Mutex<BTreeMap<i32, Handle>> = Mutex::new(BTreeMap::new());
-
-fn children() -> std::sync::MutexGuard<'static, BTreeMap<i32, Handle>> {
-    CHILDREN.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Ends the process `pid` the launcher started, if it still runs.
-pub fn kill(pid: i32) {
-    if let Some(&h) = children().get(&pid) {
-        let _ = sumi_rt::process_kill(h);
-    }
-}
-
-/// Sumi's launcher (plan 7e Task 2, minimal): starts each program with `std::process` in the
-/// session's job (the shell's `job`), with the standard streams brush asks for, and waits for
-/// it through the reactor. A program's IDs are its Sumi pid, its group the leader's.
-#[derive(Clone, Default)]
-pub struct SumiLauncher;
-
-impl SumiLauncher {
-    /// The launcher.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-/// What a child gets as its standard stream `fd` from `files`: the shell's own streams by
-/// their names, a duplicate of one of brush's pipe ends, else nothing. A file is refused (its
-/// one offset must be shared: Task 3's pumps, ruling L10).
-fn stdio(files: &OpenFiles, fd: brush_core::ShellFd) -> io::Result<Stdio> {
-    Ok(match files.try_fd(fd) {
-        None => Stdio::null(),
-        Some(OpenFile::Stdin(_)) if fd == OpenFiles::STDIN_FD => Stdio::inherit(),
-        Some(OpenFile::Stdout(_)) if fd != OpenFiles::STDIN_FD => Stdio::from(std::io::stdout()),
-        Some(OpenFile::Stderr(_)) if fd != OpenFiles::STDIN_FD => Stdio::from(std::io::stderr()),
-        Some(OpenFile::PipeReader(r)) if fd == OpenFiles::STDIN_FD => Stdio::from(r.try_clone()?),
-        Some(OpenFile::PipeWriter(w)) if fd != OpenFiles::STDIN_FD => Stdio::from(w.try_clone()?),
-        Some(OpenFile::File(_)) => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "a program's stream to or from a file comes with Fude's launcher (plan 7e Task 3)",
-            ));
-        }
-        Some(_) => Stdio::null(),
+/// What the session has left (its caps in force less its use), if the shell has its job.
+pub fn room() -> Option<crate::tasks::Room> {
+    let job = Handle(SYSTEM.get()?.job.as_raw_handle());
+    let caps = job_info(job).ok()?;
+    let used = job_usage(job).ok()?;
+    Some(crate::tasks::Room {
+        frames: caps.frames.saturating_sub(used.frames),
+        kernel_bytes: caps.kernel_bytes.saturating_sub(used.kernel_bytes),
     })
 }
 
-impl ProcessLauncher for SumiLauncher {
-    fn spawn(&self, request: LaunchRequest) -> Result<ChildProcess, io::Error> {
+/// The launcher, once [`install`] has run: for [`kill`].
+static LAUNCHER: OnceLock<SumiLauncher> = OnceLock::new();
+
+/// Fude's launcher on Sumi.
+pub type SumiLauncher = launcher::Launcher<SumiSpawner>;
+
+/// Makes `launcher` the shell's: brush's job-control hook, the target of the console's keys
+/// (on a thread of their own: a key's work asks the console, whose replies the reactor reads)
+/// and of the hang-up.
+///
+/// # Errors
+///
+/// If the keys' thread cannot start.
+pub fn install(launcher: &SumiLauncher) -> io::Result<()> {
+    let _ = LAUNCHER.set(launcher.clone());
+    brush_core::jobcontrol::set_job_control(launcher.control());
+    let Some(reactor) = reactor::get() else {
+        return Ok(());
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let keys = launcher.clone();
+    std::thread::Builder::new()
+        .name("fude-keys".into())
+        .stack_size(KEYS_STACK)
+        .spawn(move || {
+            while let Ok(kind) = rx.recv() {
+                let key = match kind {
+                    EVENT_INTERRUPT => launcher::Key::Interrupt,
+                    EVENT_SUSPEND => launcher::Key::Suspend,
+                    EVENT_QUIT => launcher::Key::Quit,
+                    _ => continue,
+                };
+                keys.key(key);
+            }
+        })?;
+    let hung_up = launcher.clone();
+    reactor.on_events(tx, Box::new(move || hung_up.hang_up()));
+    Ok(())
+}
+
+/// The keys' thread's stack.
+const KEYS_STACK: usize = 256 * 1024;
+
+/// Ends the process `pid` the launcher started, if it still runs (a peek cut short).
+pub fn kill(pid: i32) {
+    if let Some(launcher) = LAUNCHER.get() {
+        launcher.kill_process(pid);
+    }
+}
+
+/// A handle the spawner owns (a job, a suspend token, a job connection), closed when dropped.
+pub struct Owned(OwnedHandle);
+
+impl Owned {
+    fn raw(&self) -> Handle {
+        Handle(self.0.as_raw_handle())
+    }
+}
+
+/// The rights of a stream's read end and of its write end (as `consoled`'s and a pipe's).
+const READ_END: u32 = rights::READ | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+const WRITE_END: u32 = rights::WRITE | rights::WAIT | rights::DUPLICATE | rights::TRANSFER;
+
+/// One end of a Sumi stream, one way.
+pub struct SumiStream {
+    h: OwnedHandle,
+    writes: bool,
+}
+
+impl SumiStream {
+    fn raw(&self) -> Handle {
+        Handle(self.h.as_raw_handle())
+    }
+
+    /// `h` narrowed to one way (`h` is closed).
+    fn narrowed(h: Handle, writes: bool) -> io::Result<Self> {
+        let rights = if writes { WRITE_END } else { READ_END };
+        let one_way = handle_duplicate(h, rights);
+        let _ = handle_close(h);
+        Ok(Self {
+            h: owned(one_way.map_err(io_error)?),
+            writes,
+        })
+    }
+}
+
+fn io_error(e: sumi_rt::Error) -> io::Error {
+    io::Error::other(format!("{e:?}"))
+}
+
+impl launcher::StreamEnd for SumiStream {
+    fn duplicate(&self) -> io::Result<Self> {
+        let rights = if self.writes { WRITE_END } else { READ_END };
+        Ok(Self {
+            h: owned(handle_duplicate(self.raw(), rights).map_err(io_error)?),
+            writes: self.writes,
+        })
+    }
+
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        match stream_read(self.raw(), buf) {
+            Ok(n) => Ok(Some(n)),
+            Err(sumi_rt::Error::ShouldWait) => Ok(None),
+            Err(sumi_rt::Error::PeerClosed) => Ok(Some(0)),
+            Err(e) => Err(io_error(e)),
+        }
+    }
+
+    fn wait_readable(&self) -> io::Result<()> {
+        wait_one(self.raw(), SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)
+            .map(drop)
+            .map_err(io_error)
+    }
+
+    fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            match stream_write(self.raw(), bytes) {
+                Ok(n) => bytes = &bytes[n..],
+                Err(sumi_rt::Error::ShouldWait) => {
+                    wait_one(self.raw(), SIG_WRITABLE | SIG_PEER_CLOSED, WAIT_FOREVER)
+                        .map_err(io_error)?;
+                }
+                Err(sumi_rt::Error::PeerClosed) => return Err(io::ErrorKind::BrokenPipe.into()),
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The launcher's end of a process's `ctl` (spec §12.4), and its process handle.
+pub struct SumiCtl {
+    ctl: OwnedHandle,
+    process: OwnedHandle,
+    handles_interrupts: bool,
+}
+
+impl launcher::ChildCtl for SumiCtl {
+    fn handles_interrupts(&mut self) -> bool {
+        if self.handles_interrupts {
+            return true;
+        }
+        // What the process sent so far: `HandlesInterrupts` once, at its start. Anything else
+        // (untrusted bytes, handles) is let go.
+        let ctl = Handle(self.ctl.as_raw_handle());
+        let mut buf = [0u8; 64];
+        let mut handles = [Handle(0); MSG_MAX_HANDLES];
+        for _ in 0..CTL_READS {
+            let mut info = MsgInfo::default();
+            match channel_read(ctl, &mut buf, &mut handles, &mut info) {
+                Ok(()) => {
+                    for &h in &handles[..(info.handles as usize).min(MSG_MAX_HANDLES)] {
+                        let _ = handle_close(h);
+                    }
+                    let len = (info.bytes as usize).min(buf.len());
+                    if ctl::Message::decode(&buf[..len]) == Ok(ctl::Message::HandlesInterrupts) {
+                        self.handles_interrupts = true;
+                    }
+                }
+                // Too large for any `ctl` message: read into a buffer of its size, let go.
+                Err(sumi_rt::Error::Invalid) => {
+                    let mut big = vec![0u8; (info.bytes as usize).min(MSG_MAX_BYTES)];
+                    let mut again = MsgInfo::default();
+                    if channel_read(ctl, &mut big, &mut handles, &mut again).is_err() {
+                        break;
+                    }
+                    for &h in &handles[..(again.handles as usize).min(MSG_MAX_HANDLES)] {
+                        let _ = handle_close(h);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        self.handles_interrupts
+    }
+
+    fn interrupt(&mut self) -> io::Result<()> {
+        let mut msg = [0u8; sumi_proto::HEADER_LEN];
+        let n = ctl::Message::Interrupt
+            .encode(&mut msg)
+            .map_err(|s| io::Error::other(format!("{}", StatusName(s))))?;
+        channel_write(Handle(self.ctl.as_raw_handle()), &msg[..n], &[]).map_err(io_error)
+    }
+
+    fn kill(&self) {
+        let _ = sumi_rt::process_kill(Handle(self.process.as_raw_handle()));
+    }
+}
+
+/// At most this many messages are read from a `ctl` at a time (a process sends one).
+const CTL_READS: usize = 16;
+
+/// Sumi's side of the launcher: `std::process` in the pipelines' jobs, the console's term
+/// protocol through the reactor, the kernel's jobs, streams and suspend tokens.
+#[derive(Clone, Copy, Default)]
+pub struct SumiSpawner;
+
+/// `request` on the session connection, through the reactor: the reply and its handles.
+fn session_call(
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+) -> io::Result<(Vec<u8>, Vec<OwnedHandle>)> {
+    let reactor = reactor::get().ok_or_else(|| io::Error::other("the reactor is not running"))?;
+    let mut request = encoded(encode)?;
+    reactor.session_call(&mut request, ANSWER_NS)
+}
+
+/// `request` on a job connection: the reply's bytes.
+fn job_call(
+    conn: &Owned,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+) -> io::Result<Vec<u8>> {
+    let mut request = encoded(encode)?;
+    ask(conn.raw(), &mut request, &mut []).map(|(reply, _)| reply)
+}
+
+fn refused(what: &str, reply: &[u8]) -> io::Error {
+    io::Error::other(format!("{what} answered {}", StatusName(status_of(reply))))
+}
+
+impl launcher::Spawner for SumiSpawner {
+    type Job = Owned;
+    type Stream = SumiStream;
+    type Conn = Owned;
+    type Token = Owned;
+    type Modes = Modes;
+    type Ctl = SumiCtl;
+
+    fn create_job(&self) -> io::Result<Owned> {
+        let system = SYSTEM
+            .get()
+            .ok_or_else(|| io::Error::other("no job to start programs in"))?;
+        let parent = Handle(system.job.as_raw_handle());
+        job_create(parent, &system.limits, 0)
+            .map(|h| Owned(owned(h)))
+            .map_err(|e| io::Error::other(format!("a job for the pipeline: {e:?}")))
+    }
+
+    fn open_job(&self) -> io::Result<launcher::Console<Self>> {
+        let (reply, handles) = session_call(|b| OpenJob.encode(b))?;
+        let opened = JobOpened::decode(&reply).map_err(|_| refused("OpenJob", &reply))?;
+        let [stdin, _stdout, _stderr, conn]: [OwnedHandle; JobOpened::HANDLES] = handles
+            .try_into()
+            .map_err(|_| io::Error::other("OpenJob gave too few handles"))?;
+        Ok(launcher::Console {
+            number: opened.job,
+            stdin: SumiStream {
+                h: stdin,
+                writes: false,
+            },
+            conn: Owned(conn),
+        })
+    }
+
+    fn connect_job(&self, number: u32) -> io::Result<Owned> {
+        let (reply, handles) = session_call(|b| ConnectJob { job: number }.encode(b))?;
+        match (status_of(&reply), <[OwnedHandle; 1]>::try_from(handles)) {
+            (OK, Ok([conn])) => Ok(Owned(conn)),
+            (OK, Err(_)) => Err(io::Error::other("ConnectJob gave no handle")),
+            _ => Err(refused("ConnectJob", &reply)),
+        }
+    }
+
+    fn stream_pair(&self) -> io::Result<(SumiStream, SumiStream)> {
+        let (a, b) = stream_create().map_err(io_error)?;
+        let writer = SumiStream::narrowed(a, true).inspect_err(|_| {
+            let _ = handle_close(b);
+        })?;
+        let reader = SumiStream::narrowed(b, false)?;
+        Ok((writer, reader))
+    }
+
+    fn spawn(
+        &self,
+        job: &Owned,
+        launch: launcher::Launch<Self>,
+    ) -> io::Result<launcher::Spawned<SumiCtl>> {
         let reactor =
             reactor::get().ok_or_else(|| io::Error::other("the reactor is not running"))?;
-        let mut command = Command::new(&request.program);
+        let duplicate_job = || {
+            handle_duplicate(job.raw(), JOB_RIGHTS)
+                .map(owned)
+                .map_err(io_error)
+        };
+        let mut command = Command::new(&launch.program);
         command
-            .args(&request.args)
+            .args(&launch.args)
             .env_clear()
-            .envs(request.env.iter().map(|(k, v)| (k, v)))
-            .current_dir(&request.working_dir)
-            .stdin(stdio(&request.open_files, OpenFiles::STDIN_FD)?)
-            .stdout(stdio(&request.open_files, OpenFiles::STDOUT_FD)?)
-            .stderr(stdio(&request.open_files, OpenFiles::STDERR_FD)?);
-        // The shell's own stdin is the terminal: the program reads a job of its own instead.
-        let reads_terminal = matches!(
-            request.open_files.try_fd(OpenFiles::STDIN_FD),
-            Some(OpenFile::Stdin(_))
-        );
-        let program_job = match OWN_JOB.get() {
-            Some(&own) if reads_terminal => {
-                let (job, stdin, conn) = ProgramJob::open(reactor, own)?;
-                command
-                    .stdin(Stdio::null())
-                    .handle("fd:0", stdin)
-                    .handle("tty", conn);
-                Some(job)
+            .envs(launch.env.iter().map(|(k, v)| (k, v)))
+            .current_dir(&launch.cwd)
+            // The pipeline's job, to start in and (as `job`) to start programs in.
+            .job(duplicate_job()?)
+            .handle("job", duplicate_job()?);
+        let [stdin, stdout, stderr] = launch.fds;
+        let (given_stdin, stream_in) = stdio(stdin)?;
+        let (given_stdout, stream_out) = stdio(stdout)?;
+        let (given_stderr, stream_err) = stdio(stderr)?;
+        command
+            .stdin(given_stdin)
+            .stdout(given_stdout)
+            .stderr(given_stderr);
+        for (name, stream) in [
+            ("fd:0", stream_in),
+            ("fd:1", stream_out),
+            ("fd:2", stream_err),
+        ] {
+            if let Some(stream) = stream {
+                command.handle(name, stream);
             }
-            _ => None,
-        };
-        let mut child = command.spawn()?;
-        let pid = i32::try_from(child.id()).map_err(|_| io::Error::other("a pid past i32"))?;
-        let process = Handle(child.process());
-        // Kept for `kill`; dropped when the child is seen to end. Without it the child runs on,
-        // unkillable from here (`kill` is the peek's, which Sumi does not have yet).
-        if let Ok(dup) = handle_duplicate(process, sumi_abi::rights::MANAGE) {
-            children().insert(pid, dup);
         }
-        let ended = reactor.watch(process, SIG_EXITED);
-        let future = async move {
-            if let Ok(ended) = ended {
-                ended.await;
+        if let Some(tty) = launch.tty {
+            command.handle("tty", tty.0);
+        }
+        // A failed spawn consumes the handles (`std` 7b follow-up); it is not tried again.
+        let child = command.spawn()?;
+        let pid = i32::try_from(child.id()).map_err(|_| io::Error::other("a pid past i32"))?;
+        let (process, ctl) = child.into_handles();
+        let killer = owned(
+            handle_duplicate(Handle(process.as_raw_handle()), rights::MANAGE).map_err(io_error)?,
+        );
+        // Without a watch its end could not be told from its running: it is ended now (the
+        // launcher then kills its pipeline's job).
+        let ended = match reactor.watch(Handle(process.as_raw_handle()), SIG_EXITED) {
+            Ok(ended) => ended,
+            Err(e) => {
+                let _ = sumi_rt::process_kill(Handle(process.as_raw_handle()));
+                return Err(e);
             }
-            let status = child.wait();
-            if let Some(h) = children().remove(&pid) {
-                let _ = handle_close(h);
+        };
+        let exit = Box::pin(async move {
+            ended.await;
+            let status = sumi_rt::process_status(Handle(process.as_raw_handle()));
+            drop(process);
+            match status {
+                Ok(s) if s.state == STATUS_EXITED => {
+                    launcher::Exit::Code(i32::try_from(s.code).unwrap_or(1))
+                }
+                _ => launcher::Exit::Killed,
             }
-            // The shell's own job in front again.
-            drop(program_job);
-            let status = status?;
-            Ok(match status.code() {
-                Some(code) => ExecutionResult::new((code & 0xff) as u8),
-                None => ExecutionResult::new(KILLED_STATUS),
-            })
-        };
-        let group = match request.process_group {
-            ProcessGroup::Join(leader) => Some(leader),
-            ProcessGroup::New { .. } | ProcessGroup::NewSession => Some(pid),
-            _ => None,
-        };
-        Ok(ChildProcess::from_future(future).with_id(pid, group))
+        });
+        Ok(launcher::Spawned {
+            pid,
+            ctl: SumiCtl {
+                ctl,
+                process: killer,
+                handles_interrupts: false,
+            },
+            exit,
+        })
     }
+
+    fn kill_job(&self, job: &Owned) {
+        let _ = job_kill(job.raw());
+    }
+
+    fn suspend(&self, job: &Owned) -> io::Result<Owned> {
+        job_suspend(job.raw())
+            .map(|h| Owned(owned(h)))
+            .map_err(io_error)
+    }
+
+    fn set_foreground(&self, number: u32) -> io::Result<()> {
+        let (reply, _) = session_call(|b| SetForeground { job: number }.encode(b))?;
+        match status_of(&reply) {
+            OK => Ok(()),
+            _ => Err(refused("SetForeground", &reply)),
+        }
+    }
+
+    fn get_modes(&self, conn: &Owned) -> io::Result<Modes> {
+        let reply = job_call(conn, |b| GetModes.encode(b))?;
+        CurrentModes::decode(&reply)
+            .map(|m| m.modes)
+            .map_err(|_| refused("GetModes", &reply))
+    }
+
+    fn set_modes(&self, conn: &Owned, modes: Modes) -> io::Result<()> {
+        let reply = job_call(conn, |b| SetModes { modes }.encode(b))?;
+        match status_of(&reply) {
+            OK => Ok(()),
+            _ => Err(refused("SetModes", &reply)),
+        }
+    }
+}
+
+/// What a process gets as a standard stream: its `Stdio`, and a stream end to give as `fd:N`
+/// in its place (the `Stdio` is null then).
+fn stdio(given: launcher::Fd<SumiSpawner>) -> io::Result<(Stdio, Option<OwnedHandle>)> {
+    Ok(match given {
+        launcher::Fd::Null => (Stdio::null(), None),
+        launcher::Fd::Shell(0) => (Stdio::inherit(), None),
+        launcher::Fd::Shell(1) => (Stdio::from(std::io::stdout()), None),
+        launcher::Fd::Shell(_) => (Stdio::from(std::io::stderr()), None),
+        launcher::Fd::Pipe(OpenFile::PipeReader(r)) => (Stdio::from(r.try_clone()?), None),
+        launcher::Fd::Pipe(OpenFile::PipeWriter(w)) => (Stdio::from(w.try_clone()?), None),
+        launcher::Fd::Pipe(_) => (Stdio::null(), None),
+        launcher::Fd::Stream(stream) => (Stdio::null(), Some(stream.h)),
+    })
 }
 
 /// `getrandom`'s custom backend (ruling L2): the kernel's source (`random_get`, at most

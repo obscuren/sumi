@@ -1,0 +1,1164 @@
+//! Fude's Sumi launcher (plan 7e Task 3) on the host, over a fake spawner that records what it
+//! is asked and runs each "process" as a thread: pipelines (a job each, invariant P3),
+//! Ctrl+C, Ctrl+Z, `fg`, `bg`, `kill`, the hang-up, and redirections through one pump per file
+//! (ruling L10).
+//!
+//! The job-control hook is process-wide (as signals are), so the tests take turns
+//! ([`SERIAL`]), each installing its own launcher's hook.
+
+#![allow(clippy::unwrap_used, clippy::panic, clippy::missing_panics_doc)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use brush_builtins::ShellBuilderExt as _;
+use brush_core::extensions::{DefaultErrorFormatter, ShellExtensionsImpl};
+use brush_core::openfiles::{OpenFile, OpenFiles};
+use fude::sumi::launcher::{
+    ChildCtl, Console, Exit, Fd, Key, Launch, Launcher, Spawned, Spawner, StreamEnd,
+};
+use fude::tasks::{StdThreads, ThreadSpawner};
+
+/// The shell's own console job.
+const OWN: u32 = 1;
+/// How long a test waits for something to happen.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// A fake stream's ring, as a Sumi stream's.
+const RING: usize = 64 * 1024;
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the fake spawner was asked, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Call {
+    CreateJob(u32),
+    OpenJob(u32),
+    ConnectJob(u32),
+    StreamPair,
+    Spawn {
+        job: u32,
+        program: String,
+        fds: [&'static str; 3],
+        tty: Option<u32>,
+    },
+    KillJob(u32),
+    Suspend(u32),
+    CloseToken(u32),
+    SetForeground(u32),
+    GetModes(u32),
+    SetModes(u32, &'static str),
+    Interrupt(i32),
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streams: a bounded ring with counted ends, as a Sumi stream object.
+
+#[derive(Default)]
+struct Ring {
+    data: VecDeque<u8>,
+    readers: usize,
+    writers: usize,
+}
+
+#[derive(Default)]
+struct RingShared {
+    ring: Mutex<Ring>,
+    changed: Condvar,
+}
+
+struct FakeStream {
+    shared: Arc<RingShared>,
+    writes: bool,
+}
+
+impl FakeStream {
+    /// A new stream: its write end and its read end.
+    fn pair() -> (Self, Self) {
+        let shared = Arc::new(RingShared::default());
+        {
+            let mut ring = lock(&shared.ring);
+            ring.readers = 1;
+            ring.writers = 1;
+        }
+        (
+            Self {
+                shared: Arc::clone(&shared),
+                writes: true,
+            },
+            Self {
+                shared,
+                writes: false,
+            },
+        )
+    }
+}
+
+impl Drop for FakeStream {
+    fn drop(&mut self) {
+        let mut ring = lock(&self.shared.ring);
+        if self.writes {
+            ring.writers -= 1;
+        } else {
+            ring.readers -= 1;
+        }
+        self.shared.changed.notify_all();
+    }
+}
+
+impl StreamEnd for FakeStream {
+    fn duplicate(&self) -> io::Result<Self> {
+        let mut ring = lock(&self.shared.ring);
+        if self.writes {
+            ring.writers += 1;
+        } else {
+            ring.readers += 1;
+        }
+        Ok(Self {
+            shared: Arc::clone(&self.shared),
+            writes: self.writes,
+        })
+    }
+
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        let mut ring = lock(&self.shared.ring);
+        if ring.data.is_empty() {
+            return Ok((ring.writers == 0).then_some(0));
+        }
+        let n = buf.len().min(ring.data.len());
+        for (slot, byte) in buf.iter_mut().zip(ring.data.drain(..n)) {
+            *slot = byte;
+        }
+        self.shared.changed.notify_all();
+        Ok(Some(n))
+    }
+
+    fn wait_readable(&self) -> io::Result<()> {
+        let mut ring = lock(&self.shared.ring);
+        while ring.data.is_empty() && ring.writers > 0 {
+            ring = self
+                .shared
+                .changed
+                .wait(ring)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        Ok(())
+    }
+
+    fn write_all(&self, mut bytes: &[u8]) -> io::Result<()> {
+        let mut ring = lock(&self.shared.ring);
+        while !bytes.is_empty() {
+            if ring.readers == 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            let room = RING - ring.data.len();
+            if room == 0 {
+                ring = self
+                    .shared
+                    .changed
+                    .wait(ring)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            let n = room.min(bytes.len());
+            ring.data.extend(&bytes[..n]);
+            bytes = &bytes[n..];
+            self.shared.changed.notify_all();
+        }
+        Ok(())
+    }
+}
+
+/// A process's end of one of its standard streams.
+enum End {
+    Null,
+    File(OpenFile),
+    Stream(FakeStream),
+}
+
+impl Read for End {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Null => Ok(0),
+            Self::File(f) => f.read(buf),
+            Self::Stream(s) => loop {
+                if let Some(n) = s.try_read(buf)? {
+                    return Ok(n);
+                }
+                s.wait_readable()?;
+            },
+        }
+    }
+}
+
+impl Write for End {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Null => Ok(buf.len()),
+            Self::File(f) => f.write(buf),
+            Self::Stream(s) => s.write_all(buf).map(|()| buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::File(f) => f.flush(),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl From<Fd<Fake>> for End {
+    fn from(fd: Fd<Fake>) -> Self {
+        match fd {
+            Fd::Null | Fd::Shell(_) => Self::Null,
+            Fd::Pipe(f) => Self::File(f),
+            Fd::Stream(s) => Self::Stream(s),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Processes.
+
+/// A fake process: how it ended, and whether it was interrupted.
+struct Proc {
+    pid: i32,
+    job: u32,
+    opted_in: bool,
+    exit: Mutex<Option<tokio::sync::oneshot::Sender<Exit>>>,
+    state: Mutex<ProcState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct ProcState {
+    ended: bool,
+    interrupts: u32,
+}
+
+impl Proc {
+    fn finish(&self, exit: Exit) {
+        if let Some(tx) = lock(&self.exit).take() {
+            let _ = tx.send(exit);
+        }
+        lock(&self.state).ended = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until it is ended, or (`interruptible`) interrupted: whether it was interrupted.
+    fn wait(&self, interruptible: bool) -> bool {
+        let mut state = lock(&self.state);
+        loop {
+            if state.ended {
+                return false;
+            }
+            if interruptible && state.interrupts > 0 {
+                return true;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+struct FakeCtl {
+    proc: Arc<Proc>,
+    world: Arc<World>,
+}
+
+impl ChildCtl for FakeCtl {
+    fn handles_interrupts(&mut self) -> bool {
+        self.proc.opted_in
+    }
+
+    fn interrupt(&mut self) -> io::Result<()> {
+        self.world.call(Call::Interrupt(self.proc.pid));
+        lock(&self.proc.state).interrupts += 1;
+        self.proc.changed.notify_all();
+        Ok(())
+    }
+
+    fn kill(&self) {
+        self.proc.finish(Exit::Killed);
+    }
+}
+
+/// What a fake program does, by its name: `emit WORDS` (a line to `fd:1`), `upper` (`fd:0`
+/// to `fd:1` in upper case), `line` (one line of `fd:0`, a byte at a time, to `fd:1`),
+/// `mixed` (`o1` to `fd:1`, `e1` to `fd:2`, `o2` to `fd:1`), `wait` (until killed), `optin`
+/// (handles interrupts: exits with 0 at one), `stubborn` (handles them and goes on), `during`
+/// (Ctrl+C comes while it starts; then as `wait`).
+fn behave(program: &str, args: &[String], fds: [End; 3], proc: &Proc) {
+    let [mut input, mut output, mut errors] = fds;
+    let ok = Exit::Code(0);
+    match program {
+        "emit" => {
+            let _ = writeln!(output, "{}", args.join(" "));
+            proc.finish(ok);
+        }
+        "upper" => {
+            let mut all = Vec::new();
+            let _ = input.read_to_end(&mut all);
+            let _ = output.write_all(&all.to_ascii_uppercase());
+            proc.finish(ok);
+        }
+        "line" => {
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            while input.read(&mut byte).unwrap_or(0) == 1 {
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            let _ = output.write_all(&line);
+            proc.finish(ok);
+        }
+        "mixed" => {
+            let _ = output.write_all(b"o1\n");
+            let _ = errors.write_all(b"e1\n");
+            let _ = output.write_all(b"o2\n");
+            proc.finish(ok);
+        }
+        "optin" => {
+            if proc.wait(true) {
+                proc.finish(ok);
+            }
+        }
+        "stubborn" | "wait" | "during" => {
+            proc.wait(false);
+        }
+        other => panic!("no fake program {other}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fake system.
+
+/// What a test runs as each program is spawned, before it starts.
+type SpawnHook = Box<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Default)]
+struct World {
+    calls: Mutex<Vec<Call>>,
+    changed: Condvar,
+    procs: Mutex<BTreeMap<i32, Arc<Proc>>>,
+    last_pid: Mutex<i32>,
+    last_job: Mutex<u32>,
+    last_console: Mutex<u32>,
+    /// What is typed into each console job (the write end of its stdin).
+    typing: Mutex<BTreeMap<u32, FakeStream>>,
+    /// Each console job's modes.
+    modes: Mutex<BTreeMap<u32, &'static str>>,
+    /// Called with each program's name while it starts.
+    on_spawn: Mutex<Option<SpawnHook>>,
+}
+
+impl World {
+    fn call(&self, call: Call) {
+        lock(&self.calls).push(call);
+        self.changed.notify_all();
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        lock(&self.calls).clone()
+    }
+
+    /// Waits until the calls so far satisfy `done`.
+    fn wait_for(&self, what: &str, done: impl Fn(&[Call]) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        let mut calls = lock(&self.calls);
+        while !done(&calls) {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| panic!("waited for {what}: {calls:?}"));
+            calls = self
+                .changed
+                .wait_timeout(calls, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn spawns(&self) -> Vec<Call> {
+        self.calls()
+            .into_iter()
+            .filter(|c| matches!(c, Call::Spawn { .. }))
+            .collect()
+    }
+
+    fn count(&self, call: &Call) -> usize {
+        self.calls().iter().filter(|c| *c == call).count()
+    }
+}
+
+#[derive(Clone, Default)]
+struct Fake(Arc<World>);
+
+struct FakeToken {
+    job: u32,
+    world: Arc<World>,
+}
+
+impl Drop for FakeToken {
+    fn drop(&mut self) {
+        self.world.call(Call::CloseToken(self.job));
+    }
+}
+
+impl Spawner for Fake {
+    type Job = u32;
+    type Stream = FakeStream;
+    type Conn = u32;
+    type Token = FakeToken;
+    type Modes = &'static str;
+    type Ctl = FakeCtl;
+
+    fn create_job(&self) -> io::Result<u32> {
+        let mut last = lock(&self.0.last_job);
+        *last += 1;
+        self.0.call(Call::CreateJob(*last));
+        Ok(*last)
+    }
+
+    fn open_job(&self) -> io::Result<Console<Self>> {
+        let number = {
+            let mut last = lock(&self.0.last_console);
+            *last = (*last).max(OWN) + 1;
+            *last
+        };
+        let (typing, stdin) = FakeStream::pair();
+        lock(&self.0.typing).insert(number, typing);
+        self.0.call(Call::OpenJob(number));
+        Ok(Console {
+            number,
+            stdin,
+            conn: number,
+        })
+    }
+
+    fn connect_job(&self, number: u32) -> io::Result<u32> {
+        self.0.call(Call::ConnectJob(number));
+        Ok(number)
+    }
+
+    fn stream_pair(&self) -> io::Result<(FakeStream, FakeStream)> {
+        self.0.call(Call::StreamPair);
+        Ok(FakeStream::pair())
+    }
+
+    fn spawn(&self, job: &u32, launch: Launch<Self>) -> io::Result<Spawned<FakeCtl>> {
+        let Launch {
+            program,
+            args,
+            fds,
+            tty,
+            ..
+        } = launch;
+        let name = program
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if name == "missing" {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let pid = {
+            let mut last = lock(&self.0.last_pid);
+            *last += 1;
+            100 + *last
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let proc = Arc::new(Proc {
+            pid,
+            job: *job,
+            opted_in: matches!(name.as_str(), "optin" | "stubborn"),
+            exit: Mutex::new(Some(tx)),
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        self.0.call(Call::Spawn {
+            job: *job,
+            program: program.display().to_string(),
+            fds: [fds[0].kind(), fds[1].kind(), fds[2].kind()],
+            tty,
+        });
+        // A key that comes while the process starts, before it is in its job.
+        if let Some(hook) = lock(&self.0.on_spawn).as_ref() {
+            hook(&name);
+        }
+        lock(&self.0.procs).insert(pid, Arc::clone(&proc));
+        let ends = fds.map(End::from);
+        let running = Arc::clone(&proc);
+        std::thread::spawn(move || behave(&name, &args, ends, &running));
+        Ok(Spawned {
+            pid,
+            ctl: FakeCtl {
+                proc,
+                world: Arc::clone(&self.0),
+            },
+            exit: Box::pin(async move { rx.await.unwrap_or(Exit::Killed) }),
+        })
+    }
+
+    fn kill_job(&self, job: &u32) {
+        self.0.call(Call::KillJob(*job));
+        let procs: Vec<Arc<Proc>> = lock(&self.0.procs)
+            .values()
+            .filter(|p| p.job == *job)
+            .cloned()
+            .collect();
+        for proc in procs {
+            proc.finish(Exit::Killed);
+        }
+    }
+
+    fn suspend(&self, job: &u32) -> io::Result<FakeToken> {
+        self.0.call(Call::Suspend(*job));
+        Ok(FakeToken {
+            job: *job,
+            world: Arc::clone(&self.0),
+        })
+    }
+
+    fn set_foreground(&self, number: u32) -> io::Result<()> {
+        self.0.call(Call::SetForeground(number));
+        Ok(())
+    }
+
+    fn get_modes(&self, conn: &u32) -> io::Result<&'static str> {
+        self.0.call(Call::GetModes(*conn));
+        Ok(lock(&self.0.modes).get(conn).copied().unwrap_or("cooked"))
+    }
+
+    fn set_modes(&self, conn: &u32, modes: &'static str) -> io::Result<()> {
+        self.0.call(Call::SetModes(*conn, modes));
+        lock(&self.0.modes).insert(*conn, modes);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The shell.
+
+type Host = ShellExtensionsImpl<DefaultErrorFormatter, Launcher<Fake>, ThreadSpawner<StdThreads>>;
+
+/// A shell over the fake, with job control on (as Fude's interactive shell), its stdout and
+/// stderr files in a directory of its own, and (with a terminal) the run's input as its stdin.
+struct Harness {
+    _serial: MutexGuard<'static, ()>,
+    runtime: tokio::runtime::Runtime,
+    shell: brush_core::Shell<Host>,
+    launcher: Launcher<Fake>,
+    world: Arc<World>,
+    dir: tempfile::TempDir,
+}
+
+impl Harness {
+    fn new(job_control: bool) -> Self {
+        let serial = lock(&SERIAL);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let fake = Fake::default();
+        let world = Arc::clone(&fake.0);
+        let launcher = Launcher::new(fake, Some(OWN));
+        brush_core::jobcontrol::set_job_control(launcher.control());
+        let dir = tempfile::tempdir().unwrap();
+        let mut shell = runtime.block_on(async {
+            brush_core::Shell::builder_with_extensions::<Host>()
+                .default_builtins(brush_builtins::BuiltinSet::BashMode)
+                .process_launcher(launcher.clone())
+                .build()
+                .await
+                .unwrap()
+        });
+        shell.options_mut().enable_job_control = job_control;
+        let files = shell.open_files_mut();
+        files.set_fd(
+            OpenFiles::STDIN_FD,
+            OpenFile::Stream(Box::new(launcher.console_input())),
+        );
+        for (fd, name) in [
+            (OpenFiles::STDOUT_FD, "stdout"),
+            (OpenFiles::STDERR_FD, "stderr"),
+        ] {
+            let file = std::fs::File::create(dir.path().join(name)).unwrap();
+            files.set_fd(fd, OpenFile::File(Arc::new(file)));
+        }
+        Self {
+            _serial: serial,
+            runtime,
+            shell,
+            launcher,
+            world,
+            dir,
+        }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.path().join(name).display().to_string()
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(Path::new(&self.path(name))).unwrap_or_default()
+    }
+
+    /// Runs `script`, with `keys` run meanwhile on a thread of their own: the shell's status.
+    fn run(
+        &mut self,
+        script: &str,
+        keys: impl FnOnce(&World, &Launcher<Fake>) + Send + 'static,
+    ) -> u8 {
+        let world = Arc::clone(&self.world);
+        let launcher = self.launcher.clone();
+        let keys = std::thread::spawn(move || keys(&world, &launcher));
+        let shell = &mut self.shell;
+        self.runtime.block_on(async {
+            let params = shell.default_exec_params();
+            let _ = shell
+                .run_string(script, &brush_core::SourceInfo::default(), &params)
+                .await;
+        });
+        keys.join().unwrap();
+        self.shell.last_exit_status()
+    }
+}
+
+/// No keys.
+fn none(_: &World, _: &Launcher<Fake>) {}
+
+/// Waits until the launcher has `n` processes running (their spawns returned).
+fn running(launcher: &Launcher<Fake>, n: usize) {
+    let deadline = Instant::now() + PATIENCE;
+    while launcher.running() < n {
+        assert!(Instant::now() < deadline, "waited for {n} processes");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn is_kill(call: &Call) -> bool {
+    matches!(call, Call::KillJob(_))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pipelines.
+
+/// Invariant P3: a pipeline of three is one job, made before its first process; its stages are
+/// joined by brush's two pipes; each process gets a connection of its own to the run's console
+/// job as `tty`, which is opened once and put in front; the first reads the run's input.
+#[test]
+fn pipeline_three_stages_two_streams() {
+    let mut h = Harness::new(true);
+    let status = h.run("./emit hi | ./upper | ./upper", none);
+    assert_eq!(status, 0);
+    assert_eq!(h.read("stdout"), "HI\n");
+    let calls = h.world.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| matches!(c, Call::CreateJob(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls[0],
+        Call::CreateJob(1),
+        "the job comes first: {calls:?}"
+    );
+    assert_eq!(
+        h.world.spawns(),
+        [
+            Call::Spawn {
+                job: 1,
+                program: "./emit".into(),
+                fds: ["stream", "pipe", "stream"],
+                tty: Some(2),
+            },
+            Call::Spawn {
+                job: 1,
+                program: "./upper".into(),
+                fds: ["pipe", "pipe", "stream"],
+                tty: Some(2),
+            },
+            Call::Spawn {
+                job: 1,
+                program: "./upper".into(),
+                fds: ["pipe", "stream", "stream"],
+                tty: Some(2),
+            },
+        ]
+    );
+    assert_eq!(h.world.count(&Call::OpenJob(2)), 1);
+    assert_eq!(h.world.count(&Call::ConnectJob(2)), 3);
+    assert_eq!(h.world.count(&Call::SetForeground(2)), 1);
+    // The prompt: the shell's own job in front again.
+    h.launcher.end_run();
+    assert_eq!(h.world.calls().last(), Some(&Call::SetForeground(OWN)));
+}
+
+/// Ruling L11: without job control (a script, `fude -c`) each process gets a job of its own.
+#[test]
+fn without_job_control_each_process_has_a_job() {
+    let mut h = Harness::new(false);
+    assert_eq!(h.run("./emit a | ./upper", none), 0);
+    assert_eq!(h.read("stdout"), "A\n");
+    let jobs: Vec<u32> = h
+        .world
+        .spawns()
+        .iter()
+        .filter_map(|c| match c {
+            Call::Spawn { job, .. } => Some(*job),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(jobs, [1, 2]);
+}
+
+/// Ruling L11: a spawn that fails is not tried again; its job is killed, and brush reports 127
+/// for a program not found.
+#[test]
+fn failed_spawn_kills_its_job() {
+    let mut h = Harness::new(true);
+    assert_eq!(h.run("./missing", none), 127);
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1);
+    assert!(h.world.spawns().is_empty());
+}
+
+/// Invariant D9: a pipeline started with `&` gets no console job and is never put in front,
+/// nor the run's input (brush gives it `/dev/null`, on the host a file, so pumped); Ctrl+C does
+/// not reach it (it is the shell's own then). The hang-up ends it.
+#[test]
+fn background_not_foreground() {
+    let mut h = Harness::new(true);
+    h.run("./wait &", |_, launcher| {
+        running(launcher, 1);
+        launcher.key(Key::Interrupt);
+    });
+    let calls = h.world.calls();
+    assert_eq!(
+        h.world.spawns(),
+        [Call::Spawn {
+            job: 1,
+            program: "./wait".into(),
+            fds: ["stream", "stream", "stream"],
+            tty: None,
+        }]
+    );
+    assert!(
+        !calls.iter().any(|c| matches!(
+            c,
+            Call::OpenJob(_) | Call::SetForeground(_) | Call::KillJob(_)
+        )),
+        "{calls:?}"
+    );
+    h.launcher.hang_up();
+    assert_eq!(h.run("wait %1", none), 137);
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ctrl+C and Ctrl+\.
+
+/// Spec §12.4: Ctrl+C sends `INTERRUPT` to the processes that said `HANDLES_INTERRUPTS`, and
+/// to no other; the job lives on. (Ctrl+\ then kills it: 131.)
+#[test]
+fn interrupt_goes_to_opted_in_only() {
+    let mut h = Harness::new(true);
+    let status = h.run("./optin | ./wait", |world, launcher| {
+        running(launcher, 2);
+        launcher.key(Key::Interrupt);
+        world.wait_for("the interrupt", |calls| {
+            calls.iter().any(|c| matches!(c, Call::Interrupt(_)))
+        });
+        assert!(!world.calls().iter().any(is_kill));
+        launcher.key(Key::Quit);
+    });
+    assert_eq!(status, 131);
+    let calls = h.world.calls();
+    let interrupts: Vec<&Call> = calls
+        .iter()
+        .filter(|c| matches!(c, Call::Interrupt(_)))
+        .collect();
+    assert_eq!(interrupts, [&Call::Interrupt(101)]);
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1);
+}
+
+/// Spec §12.4: a pipeline none of whose processes handles interrupts is killed on Ctrl+C, as
+/// a whole (its job), and reports 130.
+#[test]
+fn interrupt_kills_when_none_opted_in() {
+    let mut h = Harness::new(true);
+    let status = h.run("./wait | ./wait", |_, launcher| {
+        running(launcher, 2);
+        launcher.key(Key::Interrupt);
+    });
+    assert_eq!(status, 130);
+    let calls = h.world.calls();
+    assert_eq!(calls.iter().filter(|c| is_kill(c)).count(), 1, "{calls:?}");
+    assert!(!calls.iter().any(|c| matches!(c, Call::Interrupt(_))));
+}
+
+/// Spec §12.4: a second Ctrl+C kills a pipeline that handled the first.
+#[test]
+fn second_interrupt_kills() {
+    let mut h = Harness::new(true);
+    let status = h.run("./stubborn", |world, launcher| {
+        running(launcher, 1);
+        launcher.key(Key::Interrupt);
+        world.wait_for("the interrupt", |calls| {
+            calls.iter().any(|c| matches!(c, Call::Interrupt(_)))
+        });
+        assert!(!world.calls().iter().any(is_kill));
+        launcher.key(Key::Interrupt);
+    });
+    assert_eq!(status, 130);
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1);
+}
+
+/// Review Focus 2: Ctrl+C while a pipeline's processes start kills its job (made before the
+/// first process): the process that was starting goes with it, and no later stage starts.
+#[test]
+fn interrupt_during_spawn_kills_job() {
+    let mut h = Harness::new(true);
+    let launcher = h.launcher.clone();
+    *lock(&h.world.on_spawn) = Some(Box::new(move |name| {
+        if name == "during" {
+            launcher.key(Key::Interrupt);
+        }
+    }));
+    let status = h.run(
+        &format!(
+            "./emit a | ./during | ./emit c; echo $? > {}",
+            h.path("status")
+        ),
+        none,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(h.read("status"), "130\n");
+    let programs: Vec<String> = h
+        .world
+        .spawns()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Spawn { program, .. } => Some(program),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(programs, ["./emit", "./during"]);
+    assert!(h.world.count(&Call::KillJob(1)) >= 1);
+}
+
+/// Spec §12.4: `$?` is 130 after Ctrl+C killed the command.
+#[test]
+fn status_130_after_kill() {
+    let mut h = Harness::new(true);
+    let script = format!("./wait; echo $? > {}", h.path("status"));
+    h.run(&script, |_, launcher| {
+        running(launcher, 1);
+        launcher.key(Key::Interrupt);
+    });
+    assert_eq!(h.read("status"), "130\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ctrl+Z, fg, bg.
+
+/// Review Focus 3, ruling L12: Ctrl+Z saves the pipeline's modes (`GET_MODES`), takes a suspend
+/// token and puts the shell's own job in front, and every process of the pipeline is reported
+/// stopped; `fg` puts its console job in front, sets the saved modes, then closes the token,
+/// in that order; the pipeline then runs to its end (Ctrl+C: 130), never stopped again.
+#[test]
+fn suspend_saves_and_restores_modes() {
+    let mut h = Harness::new(true);
+    h.run("./wait | ./wait", |world, launcher| {
+        running(launcher, 2);
+        // The program set its own modes.
+        lock(&world.modes).insert(2, "raw");
+        launcher.key(Key::Suspend);
+    });
+    assert!(
+        h.read("stderr").contains("[1]+  Stopped"),
+        "{}",
+        h.read("stderr")
+    );
+    let stopped: Vec<Call> = h
+        .world
+        .calls()
+        .into_iter()
+        .skip_while(|c| !matches!(c, Call::GetModes(_)))
+        .collect();
+    assert_eq!(
+        stopped,
+        [
+            Call::GetModes(2),
+            Call::Suspend(1),
+            Call::SetForeground(OWN)
+        ]
+    );
+
+    let before = h.world.calls().len();
+    let status = h.run("fg", |world, launcher| {
+        world.wait_for("the token closed", |calls| {
+            calls.contains(&Call::CloseToken(1))
+        });
+        launcher.key(Key::Interrupt);
+    });
+    assert_eq!(status, 130);
+    let resumed: Vec<Call> = h.world.calls()[before..]
+        .iter()
+        .filter(|c| !matches!(c, Call::KillJob(_)))
+        .cloned()
+        .collect();
+    assert_eq!(
+        resumed,
+        [
+            Call::SetForeground(2),
+            Call::SetModes(2, "raw"),
+            Call::CloseToken(1)
+        ]
+    );
+}
+
+/// Spec §12.7: `bg` closes the token and leaves the pipeline behind: Ctrl+C no longer reaches
+/// it; `jobs` shows it running.
+#[test]
+fn bg_closes_token() {
+    let mut h = Harness::new(true);
+    h.run("./wait", |_, launcher| {
+        running(launcher, 1);
+        launcher.key(Key::Suspend);
+    });
+    let before = h.world.calls().len();
+    let status = h.run(&format!("bg; jobs > {}", h.path("jobs")), none);
+    assert_eq!(status, 0);
+    assert_eq!(h.world.calls()[before..], [Call::CloseToken(1)]);
+    assert!(
+        h.read("jobs").starts_with("[1]+  Running"),
+        "{}",
+        h.read("jobs")
+    );
+    h.launcher.key(Key::Interrupt);
+    assert!(!h.world.calls().iter().any(is_kill));
+    assert_eq!(h.run("kill %1; wait %1", none), 143);
+}
+
+/// Spec §12.6: the hang-up kills every pipeline's job.
+#[test]
+fn hangup_kills_all_jobs() {
+    let mut h = Harness::new(true);
+    h.run("./wait & ./wait &", |_, launcher| running(launcher, 2));
+    h.launcher.hang_up();
+    let calls = h.world.calls();
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1, "{calls:?}");
+    assert_eq!(h.world.count(&Call::KillJob(2)), 1, "{calls:?}");
+    assert_eq!(h.run("wait %1; s=$?; wait %2; echo $s $?", none), 0);
+    assert_eq!(h.read("stdout"), "137 137\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The terminal's input.
+
+/// Ruling T2-I3: a builtin's `read` reads the run's console job, and Ctrl+D (its input's end)
+/// ends that alone: the next run has input again.
+#[test]
+fn builtin_read_reads_the_runs_console() {
+    let mut h = Harness::new(true);
+    h.launcher.begin_run();
+    assert_eq!(h.world.calls(), [Call::OpenJob(2), Call::SetForeground(2)]);
+    {
+        let typing = lock(&h.world.typing).remove(&2).unwrap();
+        typing.write_all(b"typed\n").unwrap();
+    }
+    h.run("read x; echo \"$x $?\"; read y; echo $?", none);
+    h.launcher.end_run();
+    h.launcher.begin_run();
+    lock(&h.world.typing)
+        .get(&3)
+        .unwrap()
+        .write_all(b"again\n")
+        .unwrap();
+    h.run("read z; echo $z", none);
+    assert_eq!(h.read("stdout"), "typed 0\n1\nagain\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Files (ruling L10).
+
+/// One pump per file the shell holds: the two processes of `{ a; b; } > f` write one stream,
+/// and their lines are in the file, in order, when each one's end is reported.
+#[test]
+fn redirect_out_pumps_one_stream_per_file() {
+    let mut h = Harness::new(true);
+    let f = h.path("f");
+    let status = h.run(&format!("{{ ./emit a; ./emit b; }} > {f}"), none);
+    assert_eq!(status, 0);
+    assert_eq!(h.read("f"), "a\nb\n");
+    for spawn in h.world.spawns() {
+        let Call::Spawn { fds, .. } = spawn else {
+            unreachable!()
+        };
+        assert_eq!(fds[1], "stream");
+    }
+    // The file's stream and the shell's stderr's: one each.
+    assert_eq!(h.world.count(&Call::StreamPair), 2);
+}
+
+/// `{ a; b; } < f`: the processes share one offset in the file, as Unix's open-file
+/// description gives them.
+#[test]
+fn two_children_share_one_input_offset() {
+    let mut h = Harness::new(true);
+    std::fs::write(h.path("in"), "1\n2\n3\n").unwrap();
+    let status = h.run(
+        &format!("{{ ./line; ./line; }} < {} > {}", h.path("in"), h.path("f")),
+        none,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(h.read("f"), "1\n2\n");
+}
+
+/// `2>&1` to a file: one stream for both, so the lines keep the order they were written in.
+#[test]
+fn stderr_to_stdout_file_keeps_order() {
+    let mut h = Harness::new(true);
+    let status = h.run(&format!("./mixed > {} 2>&1", h.path("f")), none);
+    assert_eq!(status, 0);
+    assert_eq!(h.read("f"), "o1\ne1\no2\n");
+    assert_eq!(h.world.count(&Call::StreamPair), 1);
+}
+
+/// Review I2 (ruling T3-I2): a builtin `read` after a program that was given the same file
+/// reads on where the program stopped, not where the pump did: `while read l; do prog; done
+/// < f` runs once a line.
+#[test]
+fn builtin_read_after_a_program_keeps_its_offset() {
+    let mut h = Harness::new(true);
+    std::fs::write(h.path("in"), "a\nb\nc\n").unwrap();
+    let status = h.run(
+        &format!(
+            "while read l; do ./emit \"$l\"; done < {} > {}",
+            h.path("in"),
+            h.path("f")
+        ),
+        none,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(h.read("f"), "a\nb\nc\n");
+}
+
+/// What a program read itself stays read (ruling T3-I2): `{ ./line; read x; }` gives the
+/// program the first line and `read` the second.
+#[test]
+fn what_a_program_read_stays_read() {
+    let mut h = Harness::new(true);
+    std::fs::write(h.path("in"), "1\n2\n3\n").unwrap();
+    let status = h.run(
+        &format!(
+            "{{ ./line; read x; echo \"r$x\"; }} < {} > {}",
+            h.path("in"),
+            h.path("f")
+        ),
+        none,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(h.read("f"), "1\nr2\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// `&` jobs (review I1, ruling T3-I1): brush launches an `&` pipeline of plain commands itself
+// (brush patch 10), so its job has the launcher's process IDs.
+
+/// `kill %1` reaches an `&` job's pipeline through the hook: its job is killed, and `wait %1`
+/// reports 128 + `SIGTERM`'s 15.
+#[test]
+fn kill_reaches_an_and_job() {
+    let mut h = Harness::new(true);
+    assert_eq!(h.run("./wait | ./wait & kill %1; wait %1", none), 143);
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1);
+}
+
+/// `kill -s NAME %1` too: `STOP` suspends the `&` pipeline (every process of it reported
+/// stopped), `CONT` resumes it (its token closes and the stops go), `KILL` ends it. Had the
+/// stops stayed, `wait %1` would see the job stopped (148).
+#[test]
+fn kill_s_stops_continues_and_kills_an_and_job() {
+    let mut h = Harness::new(true);
+    let status = h.run(
+        "./wait | ./wait & kill -s STOP %1; kill -s CONT %1; kill -s KILL %1; wait %1",
+        none,
+    );
+    assert_eq!(status, 137);
+    assert_eq!(h.world.count(&Call::Suspend(1)), 1);
+    assert_eq!(h.world.count(&Call::CloseToken(1)), 1);
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1);
+
+    // Killed while stopped: the kill drops the stops as well.
+    drop(h);
+    let mut h = Harness::new(true);
+    let status = h.run("./wait | ./wait & kill -s STOP %1; kill %1; wait %1", none);
+    assert_eq!(status, 143);
+    assert_eq!(h.world.count(&Call::Suspend(1)), 1);
+}
+
+/// `$!` is the ID of the last process of the last `&` pipeline, as bash's.
+#[test]
+fn dollar_bang_is_the_and_pipelines_last_process() {
+    let mut h = Harness::new(true);
+    let f = h.path("f");
+    h.run(
+        &format!("./wait | ./wait & echo $! > {f}; kill %1; wait"),
+        none,
+    );
+    // The fake's first process is 101.
+    assert_eq!(h.read("f"), "102\n");
+}
+
+/// `wait $!` waits for the `&` job (here until the hang-up ends it).
+#[test]
+fn wait_for_dollar_bang() {
+    let mut h = Harness::new(true);
+    let status = h.run("./wait & wait $!", |_, launcher| {
+        running(launcher, 1);
+        launcher.hang_up();
+    });
+    assert_eq!(status, 137);
+}
+
+/// `fg %1` on a running `&` job puts it in front: Ctrl+C reaches it (it doesn't opt in, so it
+/// is killed: 130) and `fg` waits for it. It gets no console job: its stdin stays what brush
+/// gave it (`/dev/null`).
+#[test]
+fn fg_puts_a_running_and_job_in_front() {
+    let mut h = Harness::new(true);
+    h.run("./wait &", none);
+    assert_eq!(h.launcher.in_front(), 0);
+    let status = h.run("fg %1", |_, launcher| {
+        let deadline = Instant::now() + PATIENCE;
+        while launcher.in_front() == 0 {
+            assert!(Instant::now() < deadline, "waited for `fg`");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        launcher.key(Key::Interrupt);
+    });
+    assert_eq!(status, 130);
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1);
+    assert!(
+        !h.world
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::OpenJob(_))),
+        "{:?}",
+        h.world.calls()
+    );
+}

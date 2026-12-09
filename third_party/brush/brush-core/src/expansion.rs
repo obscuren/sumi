@@ -2306,6 +2306,11 @@ impl<'a, SE: extensions::ShellExtensions> WordExpander<'a, SE> {
                 Expansion::from(sys::process::id().to_string())
             }
             brush_parser::word::SpecialParameter::LastBackgroundProcessId => {
+                // The last `&` pipeline's last process, if the shell launched it itself (Sumi
+                // patch 10); else the current job's.
+                if let Some(pid) = self.shell.last_background_pid() {
+                    return Expansion::from(pid.to_string());
+                }
                 if let Some(job) = self.shell.jobs().current_job()
                     && let Some(pid) = job.representative_pid()
                 {

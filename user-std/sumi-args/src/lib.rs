@@ -1,0 +1,317 @@
+//! `sumi-args`: the command-line parser of Sumi's tools (consoles spec §14.1, §23; plan 7e
+//! Task 5).
+//!
+//! A tool describes its flags once, as a `const` [`Spec`]; the same `Spec` parses its
+//! arguments ([`Spec::parse`], or [`Spec::args`] for the process's own), prints its `--help`
+//! ([`Spec::help`]) and writes Fude's completion file for it ([`Spec::completion`]), so the
+//! completions can never offer a flag the tool refuses (Review Focus 5).
+//!
+//! The command line, as GNU tools read it:
+//! - `-abc` is `-a -b -c`; a short flag that takes a value takes the rest of its word (`-n5`)
+//!   or, if that is empty, the next word (`-n 5`), whatever it starts with;
+//! - `--long=value` or `--long value`; long names are matched whole;
+//! - `--` ends the flags: every word after it is an operand; `-` alone is an operand
+//!   (standard input, by convention);
+//! - flags and operands may come in any order (`ls /tmp -l`);
+//! - `--help` is every tool's: [`Usage::Help`].
+
+use std::fmt::Write as _;
+
+/// One flag: `-n`, `--lines`, or both; with a value or without.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flag {
+    /// The one-letter name (`-n`), if it has one.
+    pub short: Option<char>,
+    /// The long name without its dashes (`lines` for `--lines`); empty if it has none.
+    pub long: &'static str,
+    /// The value's name in the help (`NUM`), if it takes one.
+    pub value: Option<&'static str>,
+    /// What it does, in a few words (one line).
+    pub about: &'static str,
+}
+
+impl Flag {
+    /// Whether `name` is one of its names, without dashes (`n` or `lines`).
+    fn is(&self, name: &str) -> bool {
+        (!self.long.is_empty() && self.long == name)
+            || self.short.is_some_and(|c| {
+                let mut buf = [0u8; 4];
+                c.encode_utf8(&mut buf) == name
+            })
+    }
+}
+
+/// A tool's command line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spec {
+    /// The tool's name.
+    pub name: &'static str,
+    /// What it does, in a sentence.
+    pub about: &'static str,
+    /// Its flags (`--help` is every tool's and is not listed).
+    pub flags: &'static [Flag],
+    /// Its operands as the help shows them (`[FILE]...`).
+    pub operands: &'static str,
+}
+
+/// Why a command line was not parsed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Usage {
+    /// `--help` was given.
+    Help,
+    /// The command line is wrong: what is wrong with it.
+    Error(String),
+}
+
+/// A parsed command line: the flags given, in order, and the operands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Parsed {
+    found: Vec<(&'static Flag, Option<String>)>,
+    /// The operands, in order.
+    pub operands: Vec<String>,
+}
+
+/// `--help`'s line in the help and the completion file.
+const HELP_ABOUT: &str = "show this help";
+
+impl Spec {
+    /// Parses `args` (the arguments after the program's name).
+    ///
+    /// # Errors
+    ///
+    /// [`Usage::Help`] for `--help` (before any `--`), [`Usage::Error`] for anything the spec
+    /// does not accept.
+    pub fn parse(&self, mut args: impl Iterator<Item = String>) -> Result<Parsed, Usage> {
+        let mut parsed = Parsed::default();
+        let mut help = false;
+        let mut error = None;
+        while let Some(arg) = args.next() {
+            if arg == "--" {
+                parsed.operands.extend(args);
+                break;
+            }
+            if arg == "-" || !arg.starts_with('-') {
+                parsed.operands.push(arg);
+                continue;
+            }
+            // `--help` wins over any error, wherever it is.
+            let step = if let Some(long) = arg.strip_prefix("--") {
+                if long == "help" {
+                    help = true;
+                    Ok(())
+                } else {
+                    self.long(long, &mut args, &mut parsed)
+                }
+            } else {
+                self.shorts(&arg[1..], &mut args, &mut parsed)
+            };
+            if let Err(e) = step {
+                error.get_or_insert(e);
+            }
+        }
+        if help {
+            return Err(Usage::Help);
+        }
+        match error {
+            Some(e) => Err(Usage::Error(e)),
+            None => Ok(parsed),
+        }
+    }
+
+    /// One `--name` or `--name=value` word (`long`, without its dashes).
+    fn long(
+        &self,
+        long: &str,
+        args: &mut impl Iterator<Item = String>,
+        parsed: &mut Parsed,
+    ) -> Result<(), String> {
+        let (name, inline) = match long.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_owned())),
+            None => (long, None),
+        };
+        let flag = self
+            .flags
+            .iter()
+            .find(|f| !f.long.is_empty() && f.long == name)
+            .ok_or_else(|| format!("unknown option --{name}"))?;
+        let value = match (flag.value, inline) {
+            (None, None) => None,
+            (None, Some(_)) => return Err(format!("option --{name} takes no value")),
+            (Some(_), Some(v)) => Some(v),
+            (Some(_), None) => Some(
+                args.next()
+                    .ok_or_else(|| format!("option --{name} needs a value"))?,
+            ),
+        };
+        parsed.found.push((flag, value));
+        Ok(())
+    }
+
+    /// One word of short flags (`body`, without its dash).
+    fn shorts(
+        &self,
+        body: &str,
+        args: &mut impl Iterator<Item = String>,
+        parsed: &mut Parsed,
+    ) -> Result<(), String> {
+        for (i, c) in body.char_indices() {
+            let flag = self
+                .flags
+                .iter()
+                .find(|f| f.short == Some(c))
+                .ok_or_else(|| format!("unknown option -{c}"))?;
+            if flag.value.is_none() {
+                parsed.found.push((flag, None));
+                continue;
+            }
+            let rest = &body[i + c.len_utf8()..];
+            let value = if rest.is_empty() {
+                args.next()
+                    .ok_or_else(|| format!("option -{c} needs a value"))?
+            } else {
+                rest.to_owned()
+            };
+            parsed.found.push((flag, Some(value)));
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    /// The help's left column for `flag`: `-n, --lines=NUM`, `-b`, `    --dry-run`.
+    fn left(flag: &Flag) -> String {
+        let mut s = String::new();
+        match flag.short {
+            Some(c) => s.push_str(&format!("-{c}")),
+            None => s.push_str("  "),
+        }
+        if flag.long.is_empty() {
+            if let Some(v) = flag.value {
+                let _ = write!(s, " {v}");
+            }
+            return s;
+        }
+        s.push_str(if flag.short.is_some() { ", " } else { "  " });
+        let _ = write!(s, "--{}", flag.long);
+        if let Some(v) = flag.value {
+            let _ = write!(s, "={v}");
+        }
+        s
+    }
+
+    /// The usage line: `Usage: head [OPTION]... [FILE]...`.
+    #[must_use]
+    pub fn usage(&self) -> String {
+        let mut s = format!("Usage: {} [OPTION]...", self.name);
+        if !self.operands.is_empty() {
+            let _ = write!(s, " {}", self.operands);
+        }
+        s
+    }
+
+    /// The `--help` text: the usage line, what the tool does, and its flags, one a line.
+    #[must_use]
+    pub fn help(&self) -> String {
+        const HELP: Flag = Flag {
+            short: None,
+            long: "help",
+            value: None,
+            about: HELP_ABOUT,
+        };
+        let rows: Vec<(String, &str)> = self
+            .flags
+            .iter()
+            .chain([&HELP])
+            .map(|f| (Self::left(f), f.about))
+            .collect();
+        let width = rows
+            .iter()
+            .map(|(l, _)| l.chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut s = format!("{}\n{}\n\nOptions:\n", self.usage(), self.about);
+        for (left, about) in rows {
+            let _ = writeln!(s, "  {left:<width$}  {about}");
+        }
+        s
+    }
+
+    /// Fude's completion file for the tool (Fude host notes §6): a line a flag, its names
+    /// (`-n --lines`), two spaces, what it does; `--help` last.
+    #[must_use]
+    pub fn completion(&self) -> String {
+        let mut s = String::new();
+        for f in self.flags {
+            let mut names = Vec::new();
+            if let Some(c) = f.short {
+                names.push(format!("-{c}"));
+            }
+            if !f.long.is_empty() {
+                names.push(format!("--{}", f.long));
+            }
+            let _ = writeln!(s, "{}  {}", names.join(" "), f.about);
+        }
+        let _ = writeln!(s, "--help  {HELP_ABOUT}");
+        s
+    }
+
+    /// The process's own arguments, parsed. On `--help` it prints the help and exits 0; on a
+    /// usage error (an argument that is not UTF-8 included) it prints `<tool>: <what>`, the usage line and a pointer to `--help` on
+    /// standard error and exits 2.
+    #[must_use]
+    pub fn args(&self) -> Parsed {
+        let mut args = Vec::new();
+        for arg in std::env::args_os().skip(1) {
+            match arg.into_string() {
+                Ok(a) => args.push(a),
+                Err(a) => self.usage_error(&format!("not UTF-8: {}", a.to_string_lossy())),
+            }
+        }
+        match self.parse(args.into_iter()) {
+            Ok(p) => p,
+            Err(Usage::Help) => {
+                print!("{}", self.help());
+                std::process::exit(0);
+            }
+            Err(Usage::Error(e)) => self.usage_error(&e),
+        }
+    }
+
+    /// Prints `<tool>: <what>`, the usage line and a pointer to `--help` on standard error and
+    /// exits 2: for a command line the spec accepts but the tool cannot use (a missing operand,
+    /// a value that is not a number).
+    pub fn usage_error(&self, what: &str) -> ! {
+        eprintln!(
+            "{}: {what}\n{}\nTry '{} --help' for more.",
+            self.name,
+            self.usage(),
+            self.name
+        );
+        std::process::exit(2);
+    }
+}
+
+impl Parsed {
+    /// Whether the flag `name` (its short or long name, without dashes) was given.
+    #[must_use]
+    pub fn has(&self, name: &str) -> bool {
+        self.found.iter().any(|(f, _)| f.is(name))
+    }
+
+    /// The values of every `name` given, in order.
+    pub fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.found
+            .iter()
+            .filter(move |(f, _)| f.is(name))
+            .filter_map(|(_, v)| v.as_deref())
+    }
+
+    /// The value of the last `name` given.
+    #[must_use]
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.found
+            .iter()
+            .rev()
+            .find(|(f, _)| f.is(name))
+            .and_then(|(_, v)| v.as_deref())
+    }
+}

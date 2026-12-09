@@ -26,6 +26,14 @@ pub trait Stream: std::io::Read + std::io::Write + Send + Sync {
     /// is not supported or if it fails.
     #[cfg(unix)] // ast-grep-ignore: platform-cfg-outside-sys
     fn try_borrow_as_fd(&self) -> Result<std::os::fd::BorrowedFd<'_>, error::Error>;
+
+    /// The stream as [`Any`](std::any::Any), for the program that made it to know it again
+    /// (Sumi patch 7): an embedder that gives the shell a stream of its own (on Sumi, a
+    /// terminal job's input) finds it among a launch request's open files and hands its child
+    /// the stream it stands for. Default: `None`, a stream nobody looks into.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// Represents a file open in a shell context.
@@ -441,5 +449,68 @@ where
     fn from(iter: I) -> Self {
         let files = iter.map(|(fd, file)| (fd, Some(file))).collect();
         Self { files }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OpenFile, Stream};
+
+    /// A stream of the test's own, which it knows again through `as_any`.
+    #[derive(Clone)]
+    struct Mine(u8);
+
+    impl std::io::Read for Mine {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl std::io::Write for Mine {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Stream for Mine {
+        fn clone_box(&self) -> Box<dyn Stream> {
+            Box::new(self.clone())
+        }
+
+        #[cfg(unix)] // ast-grep-ignore: platform-cfg-outside-sys
+        fn try_clone_to_owned(&self) -> Result<std::os::fd::OwnedFd, crate::error::Error> {
+            Err(crate::error::ErrorKind::CannotConvertToNativeFd.into())
+        }
+
+        #[cfg(unix)] // ast-grep-ignore: platform-cfg-outside-sys
+        fn try_borrow_as_fd(&self) -> Result<std::os::fd::BorrowedFd<'_>, crate::error::Error> {
+            Err(crate::error::ErrorKind::CannotConvertToNativeFd.into())
+        }
+
+        fn as_any(&self) -> Option<&dyn std::any::Any> {
+            Some(self)
+        }
+    }
+
+    /// A stream an embedder made is found again in the shell's open files, clones included
+    /// (Sumi patch 7); others say nothing.
+    #[test]
+    fn an_embedders_stream_is_known_again() {
+        let file = OpenFile::Stream(Box::new(Mine(7)));
+        let clone = file.clone();
+        for file in [&file, &clone] {
+            let mine = match file {
+                OpenFile::Stream(stream) => stream.as_any().and_then(|a| a.downcast_ref::<Mine>()),
+                _ => None,
+            };
+            assert_eq!(mine.map(|m| m.0), Some(7));
+        }
+
+        let null = crate::ioutils::FailingReaderWriter::new("test");
+        assert!(Stream::as_any(&null).is_none());
     }
 }

@@ -346,6 +346,10 @@ name = "sumi-acpi"
 version = "0.1.0"
 
 [[package]]
+name = "sumi-args"
+version = "0.1.0"
+
+[[package]]
 name = "sumi-blit"
 version = "0.1.0"
 
@@ -605,6 +609,7 @@ version = "0.1.0"
 dependencies = [
  "password-hash",
  "sumi-accounts",
+ "sumi-args",
  "sumi-initrd",
 ]
 

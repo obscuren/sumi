@@ -1,6 +1,7 @@
 //! Build and run orchestration for Sumi: `cargo xtask <build|run|test|ktest|screenshot>`.
 
 mod accounts;
+mod completions;
 mod image;
 mod qemu;
 mod runner;
@@ -923,8 +924,12 @@ const CONSOLES_BOOT: &[qemu::Step] = &[
         tag: "console2",
         text: "terminal restored (job 1 ended)",
     },
-    // The cooked job is in front before the keys: a line begun with no job in front would be
-    // dropped when one comes (spec §12.5).
+    // Plan 7e Task 3: `rawcrash`'s `tty` was a second connection to job 1 (`ConnectJob`).
+    qemu::Step::Seen {
+        tag: "termtest",
+        text: "second connection to job 1",
+    },
+    // The cooked job is in front before the keys, so that they are its line.
     qemu::Step::Expect {
         tag: "termtest",
         text: "job 2 reads a line",
@@ -1951,17 +1956,12 @@ const FUDE_BOOT: &[qemu::Step] = &[
     },
     // Ruling T2-I3: a program reads a stdin of its own job, in front while it runs, so Ctrl+D
     // ends its input only; Fude's prompt answers after it. `sessiontest` reads lines and
-    // answers `log` with `no log handle`; its job in front (`console2  job 2 in front`, a test
-    // image's line, often before `ready.out`'s, which `checker` polls for) before its line is
-    // typed. It is the boot's first program, so the session's first job after Fude's own.
+    // answers `log` with `no log handle`. The command line's console job is in front from
+    // before its first command (plan 7e Task 3), so `ready.out` comes after it is.
     qemu::Step::Type("echo ready > /tmp/ready.out; sessiontest; echo after $? > /tmp/eof.out\n"),
     qemu::Step::Expect {
         tag: "checker",
         text: "ready.out: ready",
-    },
-    qemu::Step::Await {
-        tag: "console2",
-        text: "job 2 in front",
     },
     qemu::Step::Type("log\n"),
     qemu::Step::Expect {
@@ -1978,6 +1978,143 @@ const FUDE_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "still.out: still",
     },
+    // Plan 7e Task 3 (ruling L24(d)). Ctrl+C reaches the program that handles it, which ends
+    // as it likes (0), and is not killed.
+    qemu::Step::Type("sessiontest interruptible; echo $? > /tmp/intst.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "waiting",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "int.out: interrupted",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "intst.out: 0",
+    },
+    // Ctrl+C kills a pipeline none of whose programs handles it: 130 (128 + Unix's `SIGINT`).
+    qemu::Step::Type("sessiontest spinner; echo $? > /tmp/spin.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "spinning",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "spin.out: 130",
+    },
+    // Ctrl+Z suspends the pipeline (its modes saved, Fude's job in front: ruling L12); `jobs`
+    // lists it; `fg` puts its console job in front with its modes again and resumes it (it
+    // finds its modes kept); Ctrl+C then kills it (raw mode with keys as events), and `fg`'s
+    // status is the job's. (As in bash, a stopped command ends its list's command there: the
+    // rest of the line runs on at once, with 148.)
+    qemu::Step::Type("sessiontest rawmode\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "raw mode set",
+    },
+    qemu::Step::Monitor("sendkey ctrl-z"),
+    qemu::Step::Type("jobs > /tmp/jobs.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "jobs.out: [1]+  Stopped",
+    },
+    qemu::Step::Type("fg; echo $? > /tmp/fg.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "resumed (modes kept)",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "fg.out: 130",
+    },
+    // Ruling L14: a pipeline's reader that ends early ends its writer (its writes fail), and
+    // the pipeline's status is the reader's.
+    qemu::Step::Type(
+        "sessiontest flood | sessiontest take 10 > /tmp/head.out; echo $? > /tmp/st.out\n",
+    ),
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "st.out: 0",
+    },
+    // Ruling L10: redirections to files go through pumps, one a file, so two programs reading
+    // one redirected input share its offset (the second reads on where the first stopped),
+    // and their output reaches its file in order. (Ruling L10's `fude /tmp/s.sh < /tmp/in`
+    // cannot run in a session: starting Fude copies its 3.2 MiB image into the starter's
+    // kernel heap, and a session has 3.9 MiB; a plan 7e Task 3 follow-up.)
+    qemu::Step::Type(
+        "printf '1\\n2\\n' > /tmp/in; { sessiontest take 2; sessiontest take 2; } < /tmp/in > /tmp/redir.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "redir.out: 1",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "redir.out: 2",
+    },
+    // Ruling T3-I2: a program given the loop's input leaves the file where it stopped
+    // reading (`mkdir` reads none of it), so the builtin `read` gets every line.
+    qemu::Step::Type(
+        "while read l; do mkdir -p /tmp/d; echo \"$l\"; done < /tmp/in > /tmp/loop.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "loop.out: 2",
+    },
+    // Ruling T3-I1 (brush patch 10): an `&` pipeline of programs has its process IDs, so
+    // `kill %1` reaches its job and `wait %1` ends with 143 (128 + `SIGTERM`'s 15).
+    qemu::Step::Type("sessiontest spinner & kill %1; wait %1; echo $? > /tmp/bgkill.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "bgkill.out: 143",
+    },
+    // A builtin `read` reads the command line's console job: Ctrl+D ends its input (status
+    // 1), not Fude's, which answers the next line.
+    qemu::Step::Type("echo set > /tmp/set.out; read x; echo \"r$?\" > /tmp/rd.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "set.out: set",
+    },
+    qemu::Step::Monitor("sendkey ctrl-d"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "rd.out: r1",
+    },
+    qemu::Step::Type("echo alive > /tmp/alive.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "alive.out: alive",
+    },
+    // Plan 7e Task 5 (Review Focus 1, ruling L14): the tools in a pipeline whose first stage
+    // would write far more than is read. `head` goes after 10 bytes of Fude's 3.2 MiB image,
+    // `cat`'s next write fails and it ends quietly, and the pipeline ends at once with the last
+    // stage's status (the status is appended once every stage has ended).
+    qemu::Step::Type(
+        "cat /boot/bin/fude | head -c 10 | wc -c > /tmp/hc.out; echo \"st $?\" >> /tmp/hc.out\n",
+    ),
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "hc.out: 10",
+    },
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "hc.out: st 0",
+    },
+    // Spec §21's full pipeline, where programs live (plan 7d: `/boot/bin`): the count is the
+    // login ramdisk's programs whose names have a `d` ([`PIPELINE_COUNT`], filled in by
+    // [`fude_boot_script`]; ruling L16).
+    qemu::Step::Type("ls /boot/bin | grep d | wc -l > /tmp/count.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: PIPELINE_COUNT,
+    },
     qemu::Step::Allow {
         tag: "logind",
         text: "session 1 ended",
@@ -1988,6 +2125,37 @@ const FUDE_BOOT: &[qemu::Step] = &[
         text: "session 1 ended",
     },
 ];
+
+/// The text of [`FUDE_BOOT`]'s step that waits for the pipeline's count, which
+/// [`fude_boot_script`] replaces with `count.out: <n>`.
+const PIPELINE_COUNT: &str = "count.out: <the login ramdisk's programs with a d>";
+
+/// [`FUDE_BOOT`] with the pipeline count's step filled in (`count`: the text it waits for,
+/// [`pipeline_count`]).
+fn fude_boot_script(count: &str) -> Vec<qemu::Step<'_>> {
+    FUDE_BOOT
+        .iter()
+        .map(|step| match *step {
+            qemu::Step::Expect {
+                tag,
+                text: PIPELINE_COUNT,
+            } => qemu::Step::Expect { tag, text: count },
+            other => other,
+        })
+        .collect()
+}
+
+/// What `ls /boot/bin | grep d | wc -l` writes in the login image, as `checker` logs it:
+/// `count.out: <n>`, `n` the programs the login ramdisk holds in `bin/` whose names have a `d`
+/// (ruling L16: computed here, not written into a config). At least 10 of them, so the line,
+/// matched as a substring, cannot be met by a wrong count with more digits short of 100.
+fn pipeline_count() -> String {
+    let n = user::bin_names(image::Ramdisk::Login)
+        .iter()
+        .filter(|name| name.contains('d'))
+        .count();
+    format!("count.out: {n}")
+}
 
 /// Lines that fail the fude boot at once (besides [`SERVICES_FAIL_ON`]; ruling L25): the login
 /// boot's, and any program killed by a fault (Fude's stack overflowing its guard page, say).
@@ -2031,10 +2199,11 @@ const FUDE_BOOT_TIMEOUT: u64 = 300;
 /// Boots the login image (`image`) at 1920×1200 in `place`, with a QEMU monitor, and checks
 /// [`FUDE_BOOT`] (ruling L25: beside the login boot, from the same image).
 fn fude_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    let count = pipeline_count();
     monitored_login_boot(
         place,
         image,
-        FUDE_BOOT,
+        &fude_boot_script(&count),
         &fail_on(FUDE_BOOT_FAIL_ON),
         FUDE_BOOT_TIMEOUT,
     )
@@ -2988,6 +3157,34 @@ mod tests {
                 text: "session 1 ended"
             })
         ));
+    }
+
+    /// Plan 7e Task 5: the fude boot's pipeline count is filled in, once, with the number of
+    /// the login ramdisk's programs whose names have a `d` (two digits or more, ruling L16).
+    #[test]
+    fn the_fude_boot_counts_the_programs_with_a_d() {
+        let count = pipeline_count();
+        let n: usize = count.strip_prefix("count.out: ").unwrap().parse().unwrap();
+        assert!((10..100).contains(&n), "{count}");
+        let expected = user::bin_names(image::Ramdisk::Login)
+            .into_iter()
+            .filter(|name| name.contains('d'))
+            .count();
+        assert_eq!(n, expected);
+        let script = fude_boot_script(&count);
+        assert_eq!(script.len(), FUDE_BOOT.len());
+        let filled: Vec<&qemu::Step> = script
+            .iter()
+            .filter(|s| matches!(s, qemu::Step::Expect { text, .. } if *text == count))
+            .collect();
+        assert_eq!(filled.len(), 1);
+        assert!(script.iter().all(|s| !matches!(
+            s,
+            qemu::Step::Expect {
+                text: PIPELINE_COUNT,
+                ..
+            }
+        )));
     }
 
     /// No line the fude boot waits for would fail it.

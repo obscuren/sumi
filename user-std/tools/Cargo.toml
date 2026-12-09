@@ -1,0 +1,128 @@
+[package]
+name = "tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Sumi's file and text tools (consoles spec §14.1; plan 7e Task 5): one `std` binary a tool, and
+# a small library they share (`src/lib.rs`). They use only `std` and `sumi-args` (and `regex` for
+# `grep`), so they build for the Mac too, where the host tests run each binary against a
+# temporary folder; the Sumi-only parts (owner names through `/svc/accounts`) are behind
+# `cfg(target_os = "sumi")`.
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ls"
+path = "src/bin/ls.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "cat"
+path = "src/bin/cat.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "head"
+path = "src/bin/head.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "tail"
+path = "src/bin/tail.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "wc"
+path = "src/bin/wc.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "grep"
+path = "src/bin/grep.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "sort"
+path = "src/bin/sort.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "uniq"
+path = "src/bin/uniq.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "cut"
+path = "src/bin/cut.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "tr"
+path = "src/bin/tr.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "tee"
+path = "src/bin/tee.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "mkdir"
+path = "src/bin/mkdir.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "rm"
+path = "src/bin/rm.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "cp"
+path = "src/bin/cp.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "mv"
+path = "src/bin/mv.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "touch"
+path = "src/bin/touch.rs"
+test = false
+bench = false
+
+[dependencies]
+sumi-args = { path = "../sumi-args" }
+# Bytes and ASCII only (see `grep`'s documentation): without the Unicode tables and fast paths
+# `grep` is 0.7 MB rather than 2 MB.
+regex = { version = "1", default-features = false, features = ["std"] }
+
+# `ls -l`'s owner and group names, from `/svc/accounts`: only on Sumi.
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
+# does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

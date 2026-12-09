@@ -1,6 +1,7 @@
 //! The `fude` binary: brush, run with Fude's extensions.
 //!
-//! `fude` reads commands interactively, or runs `fude -c 'COMMANDS'`.
+//! `fude` reads commands interactively, runs `fude -c 'COMMANDS'`, or runs the script
+//! `fude FILE [ARGS...]` (its arguments as `$1`...).
 //! Interactive shells run `~/.config/fude/init` first. On the host they edit with reedline
 //! (`FUDE_EDITOR=brush` picks brush's own editor); on Sumi with brush's own editor on the
 //! session's terminal (consoles spec §13). Set `FUDE_LOG_LAUNCHES=1` to see each program
@@ -22,22 +23,51 @@ use fude::launcher::{FudeLauncher, LaunchLog};
 use fude::{FudeExtensions, FudeShell, ShellOptions};
 use tokio::sync::Mutex;
 
+/// What the shell runs: lines read (interactively or not), `-c`'s commands, or a script.
+enum Input {
+    Lines,
+    Command(String),
+    Script(String, Vec<String>),
+}
+
+impl Input {
+    const fn is_lines(&self) -> bool {
+        matches!(self, Self::Lines)
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let command = match args.get(1).map(String::as_str) {
-        None => None,
+    let input = match args.get(1).map(String::as_str) {
+        None => Input::Lines,
         Some("-c") => match args.get(2) {
-            Some(command) => Some(command.clone()),
+            Some(command) => Input::Command(command.clone()),
             None => usage(),
         },
-        Some(_) => usage(),
+        Some(option) if option.starts_with('-') => usage(),
+        Some(script) => Input::Script(script.to_owned(), args[2..].to_vec()),
     };
-    std::process::exit(platform_main(command));
+    std::process::exit(platform_main(input));
 }
 
 fn usage() -> ! {
-    eprintln!("usage: fude [-c COMMANDS]");
+    eprintln!("usage: fude [-c COMMANDS | FILE [ARGS...]]");
     std::process::exit(2);
+}
+
+/// Runs `-c`'s commands or a script: `None` for lines, which the caller reads.
+async fn run_given(shell: &mut FudeShell, input: Input) -> Result<Option<u8>, ShellError> {
+    match input {
+        Input::Lines => Ok(None),
+        Input::Command(command) => {
+            let _ = shell.run_dash_c_command(command).await?;
+            Ok(Some(shell.last_exit_status()))
+        }
+        Input::Script(script, args) => {
+            let _ = shell.run_script(script, args.into_iter()).await?;
+            Ok(Some(shell.last_exit_status()))
+        }
+    }
 }
 
 /// The exit code of a run's result.
@@ -52,7 +82,7 @@ fn exit_code(result: Result<u8, ShellError>) -> i32 {
 }
 
 #[cfg(not(target_os = "sumi"))]
-fn platform_main(command: Option<String>) -> i32 {
+fn platform_main(command: Input) -> i32 {
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(err) => {
@@ -67,7 +97,7 @@ fn platform_main(command: Option<String>) -> i32 {
 /// thread has 64 KiB), on a single-threaded runtime (no `rt-multi-thread` on Sumi); the reactor
 /// is the second thread, and Fude's spawner adds its own ([`fude::tasks`]).
 #[cfg(target_os = "sumi")]
-fn platform_main(command: Option<String>) -> i32 {
+fn platform_main(command: Input) -> i32 {
     let session = match fude::sumi::Session::start() {
         Ok(session) => session,
         Err(err) => {
@@ -101,13 +131,17 @@ fn platform_main(command: Option<String>) -> i32 {
     }
 }
 
-/// Runs the shell's commands from `input` until it ends: the last command's status.
+/// Runs the shell's commands from `input` until it ends, with `hooks` around each read.
 async fn interact(
     shell: &Arc<Mutex<FudeShell>>,
     input: impl InputBackend,
     ui_options: &UIOptions,
+    hooks: Option<Arc<dyn fude::backend::LineHooks>>,
 ) -> Result<(), ShellError> {
     let mut input = FudeBackend::new(input);
+    if let Some(hooks) = hooks {
+        input = input.with_hooks(hooks);
+    }
     InteractiveShell::new(shell, &mut input, &ui_options.into())?
         .run_interactively()
         .await?;
@@ -115,23 +149,23 @@ async fn interact(
 }
 
 #[cfg(not(target_os = "sumi"))]
-async fn run(command: Option<String>) -> Result<u8, ShellError> {
-    let interactive = command.is_none() && std::io::stdin().is_terminal();
+async fn run(command: Input) -> Result<u8, ShellError> {
+    let interactive = command.is_lines() && std::io::stdin().is_terminal();
     let echo = std::env::var_os("FUDE_LOG_LAUNCHES").is_some_and(|v| v == "1");
     let launcher = FudeLauncher::new(DefaultProcessLauncher, LaunchLog::default(), echo);
     let tracker: Arc<dyn fude::launcher::ProcessTracker> = Arc::new(launcher.clone());
-    let options = ShellOptions { interactive, command_mode: command.is_some() };
+    let options = ShellOptions { interactive, command_mode: !command.is_lines() };
 
     let policy = fude::builtins::HasPolicy::policy(&launcher).clone();
     let mut shell = fude::build_fude_shell::<FudeExtensions>(&options, launcher).await?;
     if interactive && let Some(init) = fude::config::init_path() {
         fude::config::load_init(&mut shell, &init).await;
     }
+    if let Some(status) = run_given(&mut shell, command).await? {
+        return Ok(status);
+    }
     let shell = Arc::new(Mutex::new(shell));
-
-    if let Some(command) = command {
-        let _ = shell.lock().await.run_dash_c_command(command).await?;
-    } else {
+    {
         let ui_options = UIOptions::default();
         let use_brush_editor = !interactive
             || std::env::var_os("FUDE_EDITOR").is_some_and(|v| v == "brush");
@@ -149,11 +183,11 @@ async fn run(command: Option<String>) -> Result<u8, ShellError> {
             }
         };
         if let Some(backend) = reedline {
-            interact(&shell, backend, &ui_options).await?;
+            interact(&shell, backend, &ui_options, None).await?;
         } else {
             let vt = VtInputBackend::default().with_ui_options(&ui_options);
             vt.install_key_bindings(&mut *shell.lock().await);
-            interact(&shell, vt, &ui_options).await?;
+            interact(&shell, vt, &ui_options, None).await?;
         }
     }
 
@@ -164,16 +198,29 @@ async fn run(command: Option<String>) -> Result<u8, ShellError> {
 /// The shell on Sumi: brush's `vt` editor on the session's terminal ([`fude::sumi`]), or lines
 /// read from standard input without one.
 #[cfg(target_os = "sumi")]
-async fn run_sumi(command: Option<String>, session: fude::sumi::Session) -> Result<u8, ShellError> {
-    let interactive = command.is_none() && session.terminal.is_some();
+async fn run_sumi(command: Input, session: fude::sumi::Session) -> Result<u8, ShellError> {
+    let interactive = command.is_lines() && session.terminal.is_some();
     let echo = std::env::var_os("FUDE_LOG_LAUNCHES").is_some_and(|v| v == "1");
-    let launcher = FudeLauncher::new(fude::sumi::SumiLauncher::new(), LaunchLog::default(), echo);
-    let options = ShellOptions { interactive, command_mode: command.is_some() };
+    // Without a terminal of its own the launcher opens no console jobs (`own` is `None`).
+    let own = session.terminal.as_ref().and(session.own_job);
+    let sumi = fude::sumi::SumiLauncher::new(fude::sumi::SumiSpawner, own);
+    if let Err(err) = fude::sumi::install(&sumi) {
+        eprintln!("fude: Ctrl+C and Ctrl+Z will not work: {err}");
+    }
+    let launcher = FudeLauncher::new(sumi.clone(), LaunchLog::default(), echo);
+    let options = ShellOptions { interactive, command_mode: !command.is_lines() };
     let mut shell = fude::build_fude_shell::<FudeExtensions>(&options, launcher).await?;
 
-    if let Some(command) = command {
-        let _ = shell.run_dash_c_command(command).await?;
-        return Ok(shell.last_exit_status());
+    if let Some(status) = run_given(&mut shell, command).await? {
+        return Ok(status);
+    }
+    // An interactive shell's own input is the run's console job: builtins (`read`) read what
+    // the programs of the command line would.
+    if interactive {
+        shell.open_files_mut().set_fd(
+            brush_core::openfiles::OpenFiles::STDIN_FD,
+            brush_core::openfiles::OpenFile::Stream(Box::new(sumi.console_input())),
+        );
     }
     let ui_options = UIOptions::default();
     let vt = session
@@ -187,9 +234,14 @@ async fn run_sumi(command: Option<String>, session: fude::sumi::Session) -> Resu
         fude::config::load_init(&mut shell, &init).await;
     }
     let shell = Arc::new(Mutex::new(shell));
+    let hooks: Option<Arc<dyn fude::backend::LineHooks>> =
+        own.map(|_| Arc::new(sumi.clone()) as Arc<dyn fude::backend::LineHooks>);
     match vt {
-        Some(vt) => interact(&shell, vt, &ui_options).await?,
-        None => interact(&shell, brush_interactive::MinimalInputBackend, &ui_options).await?,
+        Some(vt) => interact(&shell, vt, &ui_options, hooks).await?,
+        None => {
+            let minimal = brush_interactive::MinimalInputBackend;
+            interact(&shell, minimal, &ui_options, hooks).await?;
+        }
     }
     let status = shell.lock().await.last_exit_status();
     Ok(status)

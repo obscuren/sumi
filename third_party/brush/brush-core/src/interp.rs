@@ -18,8 +18,8 @@ use crate::variables::{
     ArrayLiteral, ShellValue, ShellValueLiteral, ShellValueUnsetType, ShellVariable,
 };
 use crate::{
-    ShellFd, builtins, error, expansion, extendedtests, extensions, ioutils, jobs, openfiles, sys,
-    tasks, timing,
+    ShellFd, builtins, error, expansion, extendedtests, extensions, ioutils, jobcontrol, jobs,
+    openfiles, sys, tasks, timing,
 };
 
 /// Encapsulates the context of execution in a command pipeline.
@@ -40,6 +40,9 @@ pub struct ExecutionParameters {
     /// Whether `errexit` (exit on error) behavior should be
     /// suppressed in this execution context. Defaults to `false`.
     pub suppress_errexit: bool,
+    /// Whether the processes started run in the background: the stages of an `&` pipeline the
+    /// shell launches itself (Sumi patch 10; [`processes::LaunchRequest::background`]).
+    pub background: bool,
 }
 
 impl ExecutionParameters {
@@ -251,8 +254,14 @@ impl Execute for ast::CompoundList {
             let run_async = matches!(sep, ast::SeparatorOperator::Async);
 
             if run_async {
-                let job = spawn_async_ao_list_in_task(ao_list, shell, params);
-                let job_formatted = job.to_pid_style_string();
+                // Sumi patch 10: a pipeline of plain commands is launched here, under an
+                // embedder's job control, so its job has its processes.
+                let job_formatted = if let Some(pipeline) = plain_async_pipeline(ao_list, shell) {
+                    Box::pin(spawn_async_pipeline(ao_list, pipeline, shell, params)).await?
+                } else {
+                    shell.set_last_background_pid(None);
+                    spawn_async_ao_list_in_task(ao_list, shell, params).to_pid_style_string()
+                };
 
                 if shell.options().interactive && !shell.is_subshell() {
                     writeln!(params.stderr(shell), "{job_formatted}")?;
@@ -291,6 +300,100 @@ fn spawn_compound_in_subshell<SE: extensions::ShellExtensions>(
         let result = compound.execute(&mut shell, &params).await;
         Ok(shell.end_subshell(result, || params.try_stderr(&shell)))
     })
+}
+
+/// Sumi patch 10: the pipeline of `ao_list`, run with `&`, if the shell launches it itself:
+/// while an embedder's job control is installed ([`jobcontrol::set_job_control`]; its
+/// launcher's processes have IDs only it knows), and if it is one pipeline, neither negated nor
+/// timed, of plain commands. A plain command is a simple command whose name is a literal word
+/// naming no function and no enabled builtin, with no command or process substitution: each
+/// stage then only expands its words (in a shell of its own) and starts a program, as it would
+/// in a task. Any other list runs as a task of the shell's own, whose job has no processes
+/// (`kill %1`, `fg %1` and `$!` don't reach them).
+fn plain_async_pipeline<'a, SE: extensions::ShellExtensions>(
+    ao_list: &'a ast::AndOrList,
+    shell: &Shell<SE>,
+) -> Option<&'a ast::Pipeline> {
+    let pipeline = &ao_list.first;
+    let plain = jobcontrol::installed()
+        && ao_list.additional.is_empty()
+        && !pipeline.bang
+        && pipeline.timed.is_none()
+        && pipeline
+            .seq
+            .iter()
+            .all(|command| plain_command(command, shell));
+    plain.then_some(pipeline)
+}
+
+/// Whether `command` is a plain command (see [`plain_async_pipeline`]).
+fn plain_command<SE: extensions::ShellExtensions>(
+    command: &ast::Command,
+    shell: &Shell<SE>,
+) -> bool {
+    let ast::Command::Simple(simple) = command else {
+        return false;
+    };
+    let Some(name) = &simple.word_or_name else {
+        return false;
+    };
+    let name = name.value.as_str();
+    let literal = !name.is_empty()
+        && !name.contains([
+            '$', '`', '\'', '"', '\\', '*', '?', '[', '{', '~', '(', '<', '>',
+        ]);
+    if !literal
+        || shell.funcs().get(name).is_some()
+        || shell.builtins().get(name).is_some_and(|b| b.is_enabled())
+    {
+        return false;
+    }
+    let text = simple.to_string();
+    !["$(", "`", "<(", ">("]
+        .iter()
+        .any(|substitution| text.contains(substitution))
+}
+
+/// Sumi patch 10: launches `pipeline`, all of `ao_list` (see [`plain_async_pipeline`]), in the
+/// background without
+/// waiting for it, each stage in a shell of its own and the first's stdin null (as for a task),
+/// and adds its job; `$!` is its last process's ID. Returns the job's pid-style line.
+async fn spawn_async_pipeline<SE: extensions::ShellExtensions>(
+    ao_list: &ast::AndOrList,
+    pipeline: &ast::Pipeline,
+    shell: &mut Shell<SE>,
+    params: &ExecutionParameters,
+) -> Result<String, error::Error> {
+    let mut params = params.clone();
+    if let Ok(null) = openfiles::null() {
+        params.set_fd(openfiles::OpenFiles::STDIN_FD, null);
+    }
+    params.background = true;
+
+    let spawned = spawn_pipeline_processes(pipeline, shell, &params, true).await?;
+    let mut last_pid = None;
+    let tasks: Vec<jobs::JobTask> = spawned
+        .into_iter()
+        .map(|spawned| match spawned {
+            ExecutionSpawnResult::StartedProcess(child) => {
+                last_pid = child.pid().or(last_pid);
+                jobs::JobTask::External(child)
+            }
+            ExecutionSpawnResult::StartedTask(handle) => jobs::JobTask::Internal(handle),
+            // A stage that ended at once (a program not found).
+            ExecutionSpawnResult::Completed(result) => jobs::JobTask::Internal(
+                tasks::TaskHandle::from_future(std::future::ready(Ok(Ok(result)))),
+            ),
+        })
+        .collect();
+
+    shell.set_last_background_pid(last_pid);
+    let job = shell.jobs_mut().add_as_current(jobs::Job::new(
+        tasks,
+        ao_list.to_string(),
+        jobs::JobState::Running,
+    ));
+    Ok(job.to_pid_style_string())
 }
 
 fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
@@ -405,7 +508,7 @@ impl Execute for ast::Pipeline {
 
         // Spawn all the processes required for the pipeline, connecting outputs/inputs with pipes
         // as needed.
-        let spawn_results = spawn_pipeline_processes(self, shell, &params).await?;
+        let spawn_results = spawn_pipeline_processes(self, shell, &params, false).await?;
 
         // Wait for the processes. This also has a side effect of updating pipeline status.
         let mut result =
@@ -480,10 +583,13 @@ impl Execute for ast::Pipeline {
     }
 }
 
+/// Starts the stages of `pipeline`; with `own_shells`, each in a shell of its own, the only one
+/// included (Sumi patch 10: an `&` pipeline the shell launches itself).
 async fn spawn_pipeline_processes(
     pipeline: &ast::Pipeline,
     shell: &mut Shell<impl extensions::ShellExtensions>,
     params: &ExecutionParameters,
+    own_shells: bool,
 ) -> Result<VecDeque<ExecutionSpawnResult>, error::Error> {
     let pipeline_len = pipeline.seq.len();
     let mut pipe_readers = vec![];
@@ -516,10 +622,11 @@ async fn spawn_pipeline_processes(
         // Otherwise, we spawn a separate subshell for each command in the pipeline.
         //
 
-        let run_in_current_shell = pipeline_len == 1
-            || (current_pipeline_index == pipeline_len - 1
-                && shell.options().run_last_pipeline_cmd_in_current_shell
-                && !shell.options().enable_job_control);
+        let run_in_current_shell = !own_shells
+            && (pipeline_len == 1
+                || (current_pipeline_index == pipeline_len - 1
+                    && shell.options().run_last_pipeline_cmd_in_current_shell
+                    && !shell.options().enable_job_control));
 
         // Set up parameters appropriate for this command.
         let mut cmd_params = params.clone();

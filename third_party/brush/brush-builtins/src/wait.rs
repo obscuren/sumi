@@ -63,9 +63,31 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for WaitCommand {
 
                         result = ExecutionExitCode::GeneralError.into();
                     }
+                } else if let Ok(pid) = id.parse() {
+                    // It's a process ID: the job it is one of (Sumi patch 10), as for `%N`.
+                    if let Some(job) = context
+                        .shell
+                        .jobs_mut()
+                        .jobs
+                        .iter_mut()
+                        .find(|job| job.has_process(pid))
+                    {
+                        result = job.wait().await?.exit_code.into();
+                    } else {
+                        writeln!(
+                            context.stderr(),
+                            "{}: pid {id} is not a child of this shell",
+                            context.command_name
+                        )?;
+                        result = ExecutionExitCode::NotFound.into();
+                    }
                 } else {
-                    // It's a process ID.
-                    return error::unimp("wait with process IDs");
+                    writeln!(
+                        context.stderr(),
+                        "{}: `{id}': not a pid or valid job spec",
+                        context.command_name
+                    )?;
+                    result = ExecutionExitCode::InvalidUsage.into();
                 }
             }
         } else {

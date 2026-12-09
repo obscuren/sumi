@@ -225,6 +225,10 @@ pub struct LaunchRequest {
     /// Whether to kill the process if the shell drops the [`ChildProcess`] for it
     /// before it exits.
     pub kill_on_drop: bool,
+    /// Whether the process runs in the background: it's a stage of an `&` pipeline the shell
+    /// launched itself (Sumi patch 10). A launcher that gives processes the terminal doesn't
+    /// give it this one.
+    pub background: bool,
 }
 
 /// The process group a process should run in. Platforms and

@@ -213,6 +213,120 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/sudo", In::All)),
     },
+    // The file and text tools (plan 7e Task 5): one binary of the `tools` package each, in
+    // every ramdisk (ruling L16).
+    Program {
+        package: "tools",
+        bin: "ls",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/ls", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "cat",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/cat", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "head",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/head", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "tail",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/tail", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "wc",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/wc", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "grep",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/grep", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "sort",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/sort", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "uniq",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/uniq", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "cut",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/cut", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "tr",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/tr", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "tee",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/tee", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "mkdir",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/mkdir", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "rm",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/rm", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "cp",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/cp", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "mv",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/mv", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "touch",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/touch", In::All)),
+    },
     Program {
         package: "testprogs",
         bin: "fault_null",
@@ -712,6 +826,20 @@ const PROGRAMS: &[Program] = &[
     },
 ];
 
+/// The names of the programs `ramdisk` holds in its `bin/` folder (`/boot/bin` on Sumi),
+/// sorted: what `ls /boot/bin` lists (plan 7e Task 5's pipeline count, ruling L16).
+pub fn bin_names(ramdisk: Ramdisk) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = PROGRAMS
+        .iter()
+        .filter_map(|p| p.in_ramdisk(ramdisk))
+        .filter_map(|path| path.strip_prefix("bin/"))
+        .filter(|name| !name.contains('/'))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 /// Built programs: `(name, ELF path)` pairs.
 pub type Elfs = Vec<(&'static str, PathBuf)>;
 
@@ -829,6 +957,45 @@ fn build_stable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan 7e Task 5 (rulings H11, K14, L16): each tool is a program of its own, a binary of
+    /// the `tools` package built with the `std` toolchain, at `/boot/bin/<tool>` in every
+    /// ramdisk; and each has a spec, so a completion file.
+    #[test]
+    fn every_tool_is_a_program_in_every_ramdisk() {
+        let tools = crate::completions::tools();
+        let programs: Vec<&Program> = PROGRAMS.iter().filter(|p| p.package == "tools").collect();
+        assert_eq!(programs.len(), tools.len());
+        for tool in tools {
+            let p = programs
+                .iter()
+                .find(|p| p.bin == tool)
+                .unwrap_or_else(|| panic!("{tool}"));
+            assert!(p.toolchain == Toolchain::Std && p.embed.is_none(), "{tool}");
+            let path = format!("bin/{tool}");
+            for ramdisk in [
+                Ramdisk::Normal,
+                Ramdisk::Services,
+                Ramdisk::Consoles,
+                Ramdisk::Login,
+            ] {
+                assert_eq!(p.in_ramdisk(ramdisk), Some(path.as_str()), "{tool}");
+            }
+        }
+    }
+
+    /// What `ls /boot/bin` lists: the programs a ramdisk holds in `bin/`, sorted.
+    #[test]
+    fn bin_names_are_the_ramdisks_programs() {
+        let login = bin_names(Ramdisk::Login);
+        for name in ["fude", "grep", "ls", "checker", "logind", "init"] {
+            assert!(login.contains(&name), "{name}: {login:?}");
+        }
+        // The services boot's test programs are not in the login ramdisk.
+        assert!(!login.contains(&"hello-std"), "{login:?}");
+        assert!(login.windows(2).all(|w| w[0] < w[1]), "{login:?}");
+        assert!(bin_names(Ramdisk::Services).contains(&"hello-std"));
+    }
 
     /// Plan 7e Task 2: Fude is `/boot/bin/fude` in the ramdisks people log in to (the shipped
     /// one, whose owner's shell it is, and the login image the login and fude boots run), built

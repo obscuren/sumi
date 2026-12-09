@@ -69,7 +69,7 @@ mod help;
 mod history;
 #[cfg(feature = "builtin.jobs")]
 mod jobs;
-#[cfg(all(feature = "builtin.kill", unix))]
+#[cfg(all(feature = "builtin.kill", any(unix, target_os = "sumi")))]
 mod kill;
 #[cfg(feature = "builtin.let")]
 mod let_;
