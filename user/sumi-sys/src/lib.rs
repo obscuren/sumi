@@ -1017,6 +1017,11 @@ pub fn thread_set_priority(h: Handle, priority: u64) -> Result<(), Error> {
 }
 
 /// Ends the process with `code`: every thread of it ends.
+///
+/// Always inlined: a runtime's start code calls it when the program's relocations cannot be
+/// applied, before any call into another crate can work (such a call goes through the table
+/// of addresses, which is not relocated yet: invariant P6).
+#[inline(always)]
 pub fn exit(code: i64) -> ! {
     // SAFETY: `exit` never returns to user mode.
     unsafe {

@@ -505,6 +505,9 @@ impl MemoryObject {
         // SAFETY: the frame was just allocated, so nothing else references it; the HHDM maps
         // it.
         unsafe { core::ptr::write_bytes(hhdm(frame), 0, PAGE_SIZE as usize) };
+        // The page goes into the object's table next and from there into page tables, where
+        // another thread reads it the moment its entry is written (M2, M11).
+        crate::mm::vmm::zeroed_before_linked();
         let winner = {
             let mut table = on_touch.table.lock();
             let Table {

@@ -410,11 +410,27 @@ fn table_ptr(phys: PhysAddr) -> *mut PageTable {
 }
 
 /// Allocates a zeroed frame for a page table, or `None` if physical memory ran out.
+///
+/// The zeroing is done, as far as any other core can see, before this returns
+/// ([`zeroed_before_linked`]): the caller links the table where another core's page walk
+/// reads it with no lock (invariant M11).
 fn try_alloc_table() -> Option<PhysFrame> {
     let frame = pmm::alloc_frame()?;
     // SAFETY: the frame was just allocated, so nothing else references it; the HHDM maps it.
     unsafe { (*table_ptr(frame)).zero() };
+    zeroed_before_linked();
     Some(PhysFrame::containing_address(frame))
+}
+
+/// Called between the zeroing of a fresh frame and the store that links it where another
+/// core can reach it with no lock held (a page-table entry the hardware walks): keeps the
+/// compiler from moving the link above the zeroing, and from dropping the zeroing as a store
+/// that something later overwrites (the mapper clears a new table again after linking it).
+/// x86 itself keeps one core's stores in order as other cores see them, so a compiler fence
+/// is all it takes (what Linux's `smp_wmb` is on x86, in `pmd_install`).
+#[inline(always)]
+pub fn zeroed_before_linked() {
+    atomic::compiler_fence(Ordering::Release);
 }
 
 /// Allocates a zeroed frame for a page table. Panics if physical memory ran out.
@@ -618,6 +634,8 @@ impl AddressSpace {
         unsafe {
             core::ptr::write_bytes((boot::hhdm_offset() + frame.as_u64()) as *mut u8, 0, 4096)
         };
+        // Another thread of the process may read the page the moment its entry is written.
+        zeroed_before_linked();
         self.map_page(virt, frame, flags).inspect_err(|_| {
             pmm::free_frame(frame);
             if let Some(charge) = self.frames.as_mut() {
