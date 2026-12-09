@@ -1,11 +1,12 @@
 //! The Sumi userspace runtime: the `_start` entry point, the panic handler, the system call
 //! wrappers (they live in `sumi-sys`, shared with the `std` port, and are re-exported here:
 //! `sumi_rt::debug_write` and the rest keep their names), thread stacks (`spawn_thread`,
-//! `no_std` only), the heap ([`heap`], the global allocator), an allocator of addresses for
-//! mappings ([`vm`]), the request-reply helper ([`call`]), the namespace client ([`ns`]), the file
-//! client ([`file`]), the serving helper ([`serve`]), the privilege service's client
-//! ([`privilege`]), the child-starting code of supervisors
-//! ([`supervise`]), the driver library ([`driver`]) and the log reader's records ([`log`]).
+//! `no_std` only), handing a stack's pages back ([`stack`]), the heap ([`heap`], the global
+//! allocator), an allocator of addresses for mappings ([`vm`]), the request-reply helper
+//! ([`call`]), the namespace client ([`ns`]), the file client ([`file`]), the serving helper
+//! ([`serve`]), the privilege service's client ([`privilege`]), the child-starting code of
+//! supervisors ([`supervise`]), the driver library ([`driver`]) and the log reader's records
+//! ([`log`]).
 //!
 //! A program links this crate, is `#![no_std]` + `#![no_main]`, and defines
 //! `#[unsafe(no_mangle)] fn main() -> i64`; its return value becomes the exit code. Programs are
@@ -48,6 +49,7 @@ pub mod log;
 pub mod ns;
 pub mod privilege;
 pub mod serve;
+pub mod stack;
 pub mod supervise;
 pub mod vm;
 
@@ -69,6 +71,9 @@ pub use sumi_sys::*;
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
 /// clearing `rbp` ends frame-pointer walks, and each `call` gives its callee the ABI's
 /// alignment. Left out under feature `no-entry` (C programs: `sumi-posix` has the entry point).
+/// The stack pointer it is entered with is the main stack's top: kept (in a register the
+/// calls preserve) for [`start`], with the image's base, so that the program can find its
+/// main stack later ([`stack`]).
 ///
 /// The first thing it does is relocate the program (invariant P6): the kernel loaded the image
 /// at a base of its choosing and changed no byte of it, so every pointer stored in its data
@@ -88,10 +93,14 @@ pub unsafe extern "C" fn _start() -> ! {
         ".weak __ehdr_start",
         ".weak _DYNAMIC",
         "xor ebp, ebp",
+        "mov r12, rsp",
         "and rsp, -16",
         "lea rdi, [rip + __ehdr_start]",
+        "mov r13, rdi",
         "lea rsi, [rip + _DYNAMIC]",
         "call {relocate}",
+        "mov rdi, r12",
+        "mov rsi, r13",
         "call {start}",
         "ud2",
         relocate = sym relocate_or_exit,
@@ -124,12 +133,18 @@ unsafe extern "C" fn relocate_or_exit(base: usize, dynamic: *const u64) {
     }
 }
 
+/// Runs the program's `main` and exits with its result. `sp` is the stack pointer the kernel
+/// entered the program with and `ehdr` the image's base (null in a fixed-address build),
+/// both from `_start`: what [`stack`] needs to know the main stack.
 #[cfg(not(any(feature = "std", feature = "no-entry")))]
-extern "C" fn start() -> ! {
+extern "C" fn start(sp: u64, ehdr: *const u8) -> ! {
     unsafe extern "Rust" {
         /// The program's `main`, defined with `#[unsafe(no_mangle)]` by the binary.
         fn main() -> i64;
     }
+    // SAFETY: called once, by `_start`, on the only thread there is, with the image's base:
+    // the linker scripts put the file's headers at the start of the first segment.
+    unsafe { stack::known::note_main(sp, ehdr) };
     // SAFETY: every program linking this crate defines `main` with this exact signature.
     exit(unsafe { main() })
 }
@@ -395,8 +410,11 @@ fn take_stack_slot(bytes: u64) -> Option<u64> {
 /// The stack is a fill-on-touch memory object mapped writable, with an unmapped guard page
 /// below it, at the next free place of this crate's thread zone (which starts at a random
 /// address: invariant M9). Its pages are charged to the job as the thread first touches
-/// them; a touch the job has no room for kills the program (invariant M8). It stays mapped,
-/// with the pages it has, for the process's life.
+/// them; a touch the job has no room for kills the program (invariant M8). It stays mapped
+/// for the process's life; the thread can hand the pages it no longer needs back
+/// ([`stack::give_back_below`]). The top 48 bytes of the stack hold a record of where the
+/// stack lies, for that (its page is written here, through the object, so it is charged
+/// when the thread is made: `NoMemory` if the job has no room for it).
 ///
 /// Not available under feature `std`: a thread made here has no thread-local block, so its
 /// first `println!` would fault. `std::thread` makes threads there.
@@ -416,12 +434,16 @@ pub fn spawn_thread(
     // The slot's first page is the guard: nothing is ever mapped there.
     let base = take_stack_slot(PAGE + size).ok_or(Error::NoMemory)? + PAGE;
     let vmo = vmo_create_on_touch(size)?;
-    let mapped = vmo_map(vmo, base, MAP_WRITE);
+    let record = stack::known::Record::image(base, base + size, f, arg);
+    let mapped = vmo_write(vmo, size - stack::known::RECORD_BYTES, &record)
+        .and_then(|()| vmo_map(vmo, base, MAP_WRITE));
     // The mapping holds the object.
     let _ = handle_close(vmo);
     mapped?;
-    // 8 below the top, as after a `call`.
-    thread_create(f, base + size - 8, arg).inspect_err(|_| {
+    // Below the record, and 8 below that, as after a `call`. The thread links its record
+    // first, then runs `f(arg)`.
+    let record = base + size - stack::known::RECORD_BYTES;
+    thread_create(stack::known::entry, record - 8, record as usize).inspect_err(|_| {
         let _ = vmo_unmap(base);
     })
 }

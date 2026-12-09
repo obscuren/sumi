@@ -2530,14 +2530,23 @@ const KILLED_AT_TOUCH: &str = ": killed: ";
 /// page of its stack is charged for what it touched, not for 8 MiB (M8: under 1024 KiB in all,
 /// where the stack alone paid in full would be 8192); a file asking for a 300 MiB stack does
 /// not start, with the kernel's line and `std::process::Command`'s error both saying so; a
-/// thread asking for 512 MiB is refused by `std`; a runaway shell function on the interpreter,
-/// in the background and in four pipeline stages at once fails its command, never Fude (review
-/// I-1, invariant P3); and a thread with the largest stack `std` gives, 256 MiB (an object past
-/// `STACK_MAX`, pre-flight A11), recursing through it passes its pipeline's budget (half the
-/// session's frames) and is killed at the touch, with the kernel's line (`page at`: a thread stack is not the main stack), Fude reporting the status
-/// of a program a fault killed (137). That step is last (pre-flight A22: about 24 MiB of frames
-/// for a moment; every service's allocation failure is a fail-on line of every fude boot), and
-/// only around it are the kill lines allowed.
+/// thread asking for 512 MiB is refused by `std`; a program hands the stack it recursed
+/// through back, on its main thread and on a thread, and is charged that much less (Task 9,
+/// `stacktest giveback`: invariant M8); Fude's two long-lived threads do the same after a
+/// deep run, so the session is charged what it was before, within 64 frames (Task 9: P3; the
+/// session's use is read from `$FUDE_SESSION_KIB`); a runaway shell function on the
+/// interpreter, in the background and in six pipeline stages at once fails its command, never
+/// Fude (review I-1, invariant P3); and a thread with the largest stack `std` gives, 256 MiB
+/// (an object past `STACK_MAX`, pre-flight A11), recursing through it passes its pipeline's
+/// budget (half the session's frames) and is killed at the touch, with the kernel's line
+/// (`page at`: a thread stack is not the main stack), Fude reporting the status of a program a
+/// fault killed (137). When that step runs the earlier steps' stacks are back with the system
+/// (the two long-lived threads handed theirs back, the stages' threads were joined), so the
+/// session has more than half its frames free and the program meets its pipeline's cap first
+/// (the line before it checks what the session is charged: at most 23 000 KiB of its
+/// 48 740; Task 3 re-review N-1). That step is last (pre-flight A22: about 24 MiB of frames
+/// for a moment; every service's allocation failure is a fail-on line of every fude boot),
+/// and only around it are the kill lines allowed.
 const FUDE_START: &[qemu::Step] = &[
     // The kill lines are not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
     // instead, but around the kill.
@@ -2590,16 +2599,38 @@ const FUDE_START: &[qemu::Step] = &[
         tag: "checker",
         text: "t512.out: stacktest: a thread's stack may be at most 256 MiB",
     },
+    // Phase 7.5b Task 9: a program hands the stack it touched back (`vm_give_back`), on its
+    // main thread and on one of `std`'s, and its job is charged that much less.
+    qemu::Step::Type("stacktest giveback 4 > /tmp/give.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "give.out: giveback 4 ok",
+    },
+    // Phase 7.5b Task 9: the shell's two long-lived threads hand a deep run's stack back.
+    // First a deep run on a thread that ends (a pipeline stage's, joined at the next prompt,
+    // its stack freed with it): what the run takes of the shell's heap (about 3 MiB at the
+    // depth cap, the boxed futures of 400 nested calls) stays the heap's, to be used again,
+    // and is so part of the note. The background runtime's thread is started too (`: &`).
+    qemu::Step::Type("f() { f; }; f 2> /tmp/r0.out | cat; : & wait\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "r0.out: error: maximum function call depth exceeded",
+    },
+    // The note: what the session is charged (`$FUDE_SESSION_KIB`) before anything went deep
+    // on either long-lived thread; at least the 2 MiB a session's start takes, so a variable
+    // that reads as nothing fails here.
+    qemu::Step::Type("a=$FUDE_SESSION_KIB; echo \"note $a KiB\" > /tmp/note.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "note.out: note",
+        min: 2048,
+        warn: None,
+    },
     // Phase 7.5b Task 3 fix round 1 (review I-1, invariant P3): a runaway recursion in every
     // shape the shell runs one fails its command, never the shell. First on the interpreter's
-    // thread and the background runtime's, which keep what they touched for the session's
-    // life; then in four pipeline stages at once, each on a task thread of its own. Each chain
-    // stops at the depth cap, but their stacks together would pass the session's budget (before
-    // the fix the touch with no room killed Fude): so a call the session has no room for is
-    // refused, and at least one stage is.
-    qemu::Step::Type(
-        "f() { f; }; f 2> /tmp/r1.out; f 2> /tmp/r2.out & wait; { f | f | f | f; } 2> /tmp/r4.out; echo $? > /tmp/runaway.out\n",
-    ),
+    // thread and the background runtime's, neither of which is ever joined: each chain stops
+    // at the depth cap, about 12 MiB down its thread's stack.
+    qemu::Step::Type("f 2> /tmp/r1.out; f 2> /tmp/r2.out & wait\n"),
     qemu::Step::Expect {
         tag: "checker",
         text: "r1.out: error: maximum function call depth exceeded",
@@ -2608,18 +2639,46 @@ const FUDE_START: &[qemu::Step] = &[
         tag: "checker",
         text: "r2.out: error: maximum function call depth exceeded",
     },
+    // Task 9: both runs are over, and each thread handed its stack back (the background
+    // runtime's as its task ended, the interpreter's at this prompt): the session is charged
+    // what it was at the note, within 64 frames (256 KiB: what each keeps below its stack
+    // pointer, and a little heap). Before, the two stacks' 13 MiB stayed charged for the
+    // session's life.
+    qemu::Step::Type(
+        "b=$FUDE_SESSION_KIB; echo \"kept $(( b > a ? b - a : 0 )) KiB: $a to $b\" > /tmp/back.out\n",
+    ),
+    qemu::Step::ExpectAtMost {
+        tag: "checker",
+        text: "back.out: kept",
+        max: 256,
+        warn: None,
+    },
+    // Then in six pipeline stages at once, each on a task thread of its own: each chain
+    // would stop at the depth cap, but their stacks together would pass the session's budget
+    // (before the fix the touch with no room killed Fude), so a call the session has no room
+    // for is refused, and at least one stage is. Six, where Task 3 ran four after the two
+    // runs above: since Task 9 those two stacks are back with the system, and four stages
+    // at the cap fit the session (measured: none was refused).
+    qemu::Step::Type("{ f | f | f | f | f | f; } 2> /tmp/r6.out; echo $? > /tmp/runaway.out\n"),
     qemu::Step::Expect {
         tag: "checker",
-        text: "r4.out: error: function call refused: no room in the session's memory",
+        text: "r6.out: error: function call refused: no room in the session's memory",
     },
     qemu::Step::Expect {
         tag: "checker",
         text: "runaway.out: 1",
     },
-    qemu::Step::Type("echo alive > /tmp/alive.out\n"),
-    qemu::Step::Expect {
+    // The shell answers, and the stacks of the steps above are back with the system: what
+    // the session is charged now is its start and the shell's heap, which grew with six
+    // chains at once and does not shrink (measured: 17 476 KiB). Under 23 000 KiB (5 750 of
+    // the session's 12 185 frames) the program of the next step has its pipeline's whole
+    // budget, 6 092 frames, to run through before the session's is reached.
+    qemu::Step::Type("echo \"alive at $FUDE_SESSION_KIB KiB\" > /tmp/alive.out\n"),
+    qemu::Step::ExpectAtMost {
         tag: "checker",
-        text: "alive.out: alive",
+        text: "alive.out: alive at",
+        max: 23_000,
+        warn: Some(20_000),
     },
     qemu::Step::Allow {
         tag: "",

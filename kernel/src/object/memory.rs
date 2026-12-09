@@ -18,8 +18,11 @@
 //! the frame is taken (J1). A touch is a fill ([`MemoryObject::fill_page`]) by the address
 //! space that maps the object, for a page fault of the program or for a system call that
 //! copies there (`AddressSpace::fill`), or by a write to the object ([`Writer`]). A page stays
-//! until the object is destroyed; a page that was never touched reads as zeros and costs
-//! nothing. Only the record and the table of its pages' slots are charged at creation.
+//! until the object is destroyed or the program gives it back
+//! ([`MemoryObject::give_back`], `vm_give_back`): then its frame is freed, the job is
+//! charged one frame less, and the page is as if it had never been touched. A page that is
+//! not there reads as zeros and costs nothing. Only the record and the table of its pages'
+//! slots are charged at creation.
 //!
 //! The pages are named by a table of two levels: an array of one slot per 64 pages, made with
 //! the object, and for each slot a 512-byte chunk of 64 entries, allocated (and charged, as
@@ -29,8 +32,15 @@
 //! its frame, allocates its chunk and takes and zeroes its frame with no lock held, then
 //! installs them under the lock, where the fresh one-frame charge is merged into the
 //! object's (`Charge::absorb`); a fill that finds the page there by then (another thread
-//! filled it meanwhile) gives its own back after unlocking. Nothing is allocated, freed or
-//! walked under that lock.
+//! filled it meanwhile) gives its own back after unlocking. A give-back takes the entries of
+//! one chunk out under the lock, with their part of the charge (`Charge::split`), and frees
+//! the frames and releases the charge after unlocking (the frames first: J1). Nothing is
+//! allocated or freed under that lock, and no usage changes there. What is done under it is
+//! bounded by one chunk (64 entries) or one page: the kernel's own copies to and from the
+//! object ([`MemoryObject::read`], [`Writer::write`]) look a page up and copy its piece (at
+//! most 4096 bytes, between the frame and kernel memory, so nothing can fault) in one hold,
+//! so that a frame is never read or written after a give-back has freed it. A chunk, once
+//! allocated, stays until the object is dropped.
 //!
 //! Its handle never has `TRANSFER`, so the object never leaves the process that made it, and
 //! never `EXECUTE`; the object itself refuses an executable mapping and a DMA pin (a device
@@ -194,16 +204,19 @@ struct OnTouch {
     /// The job that made it: each page is charged to it when it is first touched.
     job: Arc<Job>,
     /// Its pages so far and their charge. A leaf lock: nothing is taken under it, and
-    /// nothing is allocated, freed or walked there.
+    /// nothing is allocated or freed there; a hold is bounded by one chunk's entries or one
+    /// page's copy (see the module docs).
     table: IrqSpinLock<Table>,
 }
 
 /// The table of a fill-on-touch object's pages.
 struct Table {
     /// One slot per [`CHUNK_PAGES`] pages, in order: `None` until a page of its range is
-    /// filled. A chunk, once there, stays until the object is dropped.
+    /// filled. A chunk, once there, stays until the object is dropped (a give-back empties
+    /// entries, never a slot).
     chunks: Vec<Option<Box<Chunk>>>,
-    /// The frames charged for the pages in the table, one per page: `None` until the first.
+    /// The frames charged for the pages in the table, one per page: `None` until the first
+    /// (after a give-back of every page, a charge of nothing).
     charge: Option<Charge>,
 }
 
@@ -443,9 +456,12 @@ impl MemoryObject {
     }
 
     /// The frame of page `page` (< [`page_count`](Self::page_count)) of a fill-on-touch
-    /// object if the page has been touched, `None` if it has not: it reads as zeros then. As
-    /// for [`frame`](Self::frame), the frame stays the object's, and stays there until the
-    /// object is dropped. Panics for any other object.
+    /// object if the page is there, `None` if it is not (never touched, or given back): it
+    /// reads as zeros then. As for [`frame`](Self::frame), the frame stays the object's. It
+    /// stays there until the object is dropped or the page is given back
+    /// ([`give_back`](Self::give_back)): a caller that uses the frame holds the lock of the
+    /// address space that maps the object, which a give-back holds from before it takes the
+    /// page out until after it has freed the frame. Panics for any other object.
     pub fn frame_if_present(&self, page: u64) -> Option<PhysAddr> {
         let on_touch = self.on_touch();
         assert!(page < on_touch.pages, "memory: page out of range");
@@ -587,19 +603,6 @@ impl MemoryObject {
         }
     }
 
-    /// The address, through the HHDM, of page `page` of an object with frames of its own:
-    /// `None` for a page of a fill-on-touch object that was never touched. Panics for a
-    /// physical or framebuffer object, which the kernel never copies.
-    fn page_ptr(&self, page: u64) -> Option<*mut u8> {
-        match &self.kind {
-            Kind::Paged(frames) => Some(hhdm(frames[page as usize])),
-            Kind::OnTouch(_) => self.frame_if_present(page).map(hhdm),
-            Kind::Physical { .. } | Kind::Framebuffer { .. } => {
-                panic!("memory: the kernel copies only objects with frames of their own")
-            }
-        }
-    }
-
     /// How many mappings hold the object now.
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
     pub fn mappings(&self) -> usize {
@@ -696,7 +699,8 @@ impl MemoryObject {
 
     /// Copies from the object at `offset` into `dst`; `Invalid` if that passes its size.
     /// Concurrent writers may leave a mix of old and new bytes. A page of a fill-on-touch
-    /// object that was never touched reads as zeros, and is not filled.
+    /// object that is not there (never touched, or given back) reads as zeros, and is not
+    /// filled.
     pub fn read(&self, offset: u64, dst: &mut [u8]) -> Result<(), Error> {
         self.check_range(offset, dst.len() as u64)?;
         self.for_each_piece(offset, dst.len(), |at, range| match at {
@@ -712,7 +716,13 @@ impl MemoryObject {
     /// Splits `offset..offset + len` (inside the object, which is not physical: see
     /// [`check_range`](Self::check_range)) at page boundaries; calls `f` with each piece's
     /// address through the HHDM (`None` for a page of a fill-on-touch object that is not
-    /// there) and its range within `0..len`.
+    /// there) and its range within `0..len`. The address is good for the call of `f` only.
+    ///
+    /// For a fill-on-touch object `f` runs under the table's lock, a spinning lock with
+    /// interrupts off: a give-back ([`give_back`](Self::give_back)) takes a page out of the
+    /// table under that lock before it frees the frame, so the frame is the object's for as
+    /// long as `f` runs. `f` copies at most one page between the frame and kernel memory and
+    /// does nothing else: it cannot fault, allocate or take a lock.
     fn for_each_piece(
         &self,
         offset: u64,
@@ -724,14 +734,88 @@ impl MemoryObject {
             let at = offset + done as u64;
             let (page, within) = (at / PAGE_SIZE, at % PAGE_SIZE);
             let n = (len - done).min((PAGE_SIZE - within) as usize);
-            let ptr = self.page_ptr(page).map(|start| {
-                // SAFETY: (pointer arithmetic only) `within < PAGE_SIZE`, so the address
-                // stays inside the frame.
-                unsafe { start.add(within as usize) }
-            });
-            f(ptr, done..done + n);
+            // SAFETY: (pointer arithmetic only) `within < PAGE_SIZE`, so the address stays
+            // inside the frame.
+            let piece = |frame: PhysAddr| unsafe { hhdm(frame).add(within as usize) };
+            match &self.kind {
+                Kind::Paged(frames) => f(Some(piece(frames[page as usize])), done..done + n),
+                Kind::OnTouch(on_touch) => {
+                    let (chunk, slot) = chunk_slot(page);
+                    let table = on_touch.table.lock();
+                    let frame = table.chunks[chunk]
+                        .as_ref()
+                        .and_then(|entries| present(entries[slot]));
+                    f(frame.map(piece), done..done + n);
+                    drop(table);
+                }
+                Kind::Physical { .. } | Kind::Framebuffer { .. } => {
+                    panic!("memory: the kernel copies only objects with frames of their own")
+                }
+            }
             done += n;
         }
+    }
+
+    /// Gives back the pages `first_page..first_page + pages` (inside the object) of a
+    /// fill-on-touch object: each one that is there leaves the table, its frame is freed,
+    /// and the object's charge shrinks by it, so the job that made the object is charged one
+    /// frame less. Returns how many frames were freed. The pages read as zeros from then on,
+    /// and the next fill of one takes (and charges) a fresh frame. The chunks of the table
+    /// stay. Panics for any other object, or a range outside it.
+    ///
+    /// **The caller has made sure nothing reaches the frames any more** before it calls
+    /// this: no page table maps them and no core holds a translation to them
+    /// (`AddressSpace::give_back`, which calls it under the lock of the one address space
+    /// that maps the object, after the shootdown; invariant M4). The kernel's own copies are
+    /// kept out by the table's lock (see [`for_each_piece`](Self::for_each_piece)).
+    ///
+    /// Thread context, no spinning lock held: it frees frames and releases a charge. Each
+    /// hold of the table's lock covers one chunk (64 entries); the frames are freed before
+    /// their charge is released (J1), both with the lock let go.
+    pub fn give_back(&self, first_page: u64, pages: u64) -> u64 {
+        let on_touch = self.on_touch();
+        let end = first_page
+            .checked_add(pages)
+            .filter(|&end| end <= on_touch.pages)
+            .expect("memory: giving back pages outside the object");
+        let mut freed = 0;
+        let mut page = first_page;
+        while page < end {
+            let (chunk, slot) = chunk_slot(page);
+            let stop = end.min((page / CHUNK_PAGES + 1) * CHUNK_PAGES);
+            let slots = slot..slot + (stop - page) as usize;
+            // The entries of this chunk that leave, and their part of the charge.
+            let mut taken: Chunk = [0; CHUNK_PAGES as usize];
+            let released = {
+                let mut table = on_touch.table.lock();
+                let Table { chunks, charge } = &mut *table;
+                let mut count = 0;
+                if let Some(entries) = &mut chunks[chunk] {
+                    for entry in &mut entries[slots] {
+                        if *entry & ENTRY_PRESENT != 0 {
+                            taken[count] = core::mem::take(entry);
+                            count += 1;
+                        }
+                    }
+                }
+                // Constant time, no usage changes (`Charge::split`): fine under the lock.
+                // Each page in the table has its frame in the charge, so it holds enough.
+                (count > 0).then(|| {
+                    charge
+                        .as_mut()
+                        .expect("memory: pages in the table are charged")
+                        .split(count as u64)
+                })
+            };
+            for frame in taken.iter().filter_map(|&entry| present(entry)) {
+                pmm::free_frame(frame);
+                freed += 1;
+            }
+            // After the frames are free: the job is never charged less than it holds (J1).
+            drop(released);
+            page = stop;
+        }
+        freed
     }
 }
 
@@ -944,15 +1028,21 @@ impl Writer<'_> {
     /// `NoMemory`, and nothing written, if one cannot be.
     ///
     /// The pages may be mapped and in use by user threads meanwhile; they see the old bytes or
-    /// the new ones (possibly a mix, never a fault).
+    /// the new ones (possibly a mix, never a fault). A page of a fill-on-touch object that
+    /// another thread gives back between the fill and the copy
+    /// ([`MemoryObject::give_back`]) stays gone, and the bytes for it are dropped: the same
+    /// as if the give-back had come right after the write, which nothing could tell apart.
     pub fn write(&self, offset: u64, src: &[u8]) -> Result<(), Error> {
         self.fill(offset, src.len() as u64)?;
         self.0.for_each_piece(offset, src.len(), |at, range| {
-            // Every page is there: an ordinary object's always, a fill-on-touch object's
-            // since the fill above (a page, once there, stays).
-            let at = at.expect("memory: a page that was filled is there");
+            // An ordinary object's page is always there; a fill-on-touch object's since the
+            // fill above, unless it was given back since (see above).
+            let Some(at) = at else {
+                return;
+            };
             // SAFETY: `at` points at `range.len()` bytes inside one of the object's frames
-            // (mapped by the HHDM); `src` is kernel memory, distinct from every frame. User
+            // (mapped by the HHDM), which stays the object's for this call
+            // (`for_each_piece`); `src` is kernel memory, distinct from every frame. User
             // threads may access the frame concurrently: those bytes are plain memory that no
             // Rust reference covers.
             unsafe { core::ptr::copy_nonoverlapping(src[range.clone()].as_ptr(), at, range.len()) }
@@ -1098,6 +1188,60 @@ mod tests {
         assert_eq!(&back, b"spans");
         assert_eq!(vmo.write((1 << 20) - 1, b"xy"), Err(Error::Invalid));
         assert_eq!(pmm::free_frames(), free - 4);
+        drop(vmo);
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(pmm::free_frames(), free);
+    });
+
+    ktest!(on_touch_give_back, {
+        // `give_back` (invariant J1): each page of the range that is there leaves the
+        // table, its frame is freed and the charge shrinks by it; pages that are not there
+        // cost nothing; the chunks stay; a page filled again is a fresh frame, zeroed.
+        let job = job(JobLimits::UNLIMITED);
+        let free = pmm::free_frames();
+        let vmo = MemoryObject::create_on_touch(&job, 1 << 20).expect("room for the record");
+        // Pages in three chunks, and both ends of one.
+        for page in [3, 63, 64, 100, 127, 200] {
+            vmo.write(page * PAGE_SIZE + 7, &[0xd0 + (page % 16) as u8])
+                .unwrap();
+        }
+        assert_eq!(job.usage().frames, 6);
+        let bytes = job.usage().kernel_bytes;
+        // Nothing there: nothing freed.
+        assert_eq!(vmo.give_back(0, 3), 0);
+        assert_eq!(vmo.give_back(128, 64), 0);
+        assert_eq!(vmo.give_back(5, 0), 0);
+        assert_eq!(job.usage().frames, 6);
+        // Across a chunk boundary: pages 63 and 64, not 3 or 100.
+        assert_eq!(vmo.give_back(60, 10), 2);
+        assert_eq!(job.usage().frames, 4);
+        assert_eq!(pmm::free_frames(), free - 4);
+        assert_eq!(vmo.frame_if_present(63), None);
+        assert_eq!(vmo.frame_if_present(64), None);
+        assert!(vmo.frame_if_present(3).is_some() && vmo.frame_if_present(100).is_some());
+        let mut one = [0xffu8; 1];
+        vmo.read(63 * PAGE_SIZE + 7, &mut one).unwrap();
+        assert_eq!(one, [0], "given back: zeros");
+        vmo.read(100 * PAGE_SIZE + 7, &mut one).unwrap();
+        assert_eq!(one, [0xd4], "its neighbour keeps its bytes");
+        // Twice is nothing more.
+        assert_eq!(vmo.give_back(60, 10), 0);
+        // A page comes back fresh: one frame, zeroed, and what is written stays.
+        vmo.write(64 * PAGE_SIZE + 9, b"again").unwrap();
+        assert_eq!(job.usage().frames, 5);
+        vmo.read(64 * PAGE_SIZE + 7, &mut one).unwrap();
+        assert_eq!(one, [0], "the old byte is gone");
+        // Everything: the whole object, every chunk; the table's chunks stay charged.
+        assert_eq!(vmo.give_back(0, 256), 5);
+        assert_eq!(job.usage().frames, 0);
+        assert_eq!(job.usage().kernel_bytes, bytes);
+        assert_eq!(job.usage().kernel_bytes, heap::held(&job));
+        assert_eq!(pmm::free_frames(), free);
+        assert_eq!(vmo.give_back(0, 256), 0);
+        // And it fills again as it did when it was new.
+        let frame = vmo.fill_page(3).expect("room for a page");
+        assert_eq!(vmo.frame_if_present(3), Some(frame));
+        assert_eq!(job.usage().frames, 1);
         drop(vmo);
         assert_eq!(job.usage(), JobLimits::default());
         assert_eq!(pmm::free_frames(), free);

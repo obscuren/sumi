@@ -498,6 +498,13 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        bin: "touch_giveback",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_TOUCH_GIVEBACK_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
         bin: "spawner",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SPAWNER_ELF"),

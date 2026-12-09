@@ -1167,6 +1167,10 @@ impl<S: Spawner> crate::backend::LineHooks for Launcher<S> {
         // The stacks of the threads the line's tasks ran on are freed before the next line
         // runs, programs included (Task 2 re-review N1, ruling T3c-C2).
         crate::tasks::join_ended();
+        // This thread, the interpreter's, is never joined: if a function of the line went
+        // deep, it hands the stack it touched back here, where the line is over and the
+        // thread is shallow again (phase 7.5b Task 9).
+        crate::stack::settle();
     }
 
     fn after_read(&self) {

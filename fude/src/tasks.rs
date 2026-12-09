@@ -91,10 +91,12 @@ pub fn room_for(room: Room) -> bool {
 ///
 /// Each thread's stack is fill-on-touch, paid from the session's budget as it is touched, and
 /// what a thread touched stays taken until the thread is joined (the interpreter's and the
-/// background runtime's, never): `FUNCTION_DEPTH_MAX` bounds one chain of calls (its thread's
-/// stack), not the sum over the shell's threads (four runaway pipeline stages, or one after an
-/// earlier deep run, would pass the session's budget, and the touch with no room kill the
-/// shell). So every call is measured against the session's room as it is entered
+/// background runtime's are never joined: each hands its stack back once a command that
+/// went deep is over, `crate::stack`, so it holds a deep run's pages only while the command
+/// line runs): `FUNCTION_DEPTH_MAX` bounds one chain of calls (its thread's
+/// stack), not the sum over the shell's threads (several runaway pipeline stages at once
+/// would pass the session's budget, six in the fude-start boot, and the touch with no room
+/// kill the shell). So every call is measured against the session's room as it is entered
 /// ([`ThreadSpawner`]'s `room_for_call`, brush patch 13) and refused, failing its command, once
 /// the room is this low.
 pub const CALL_HEADROOM: u64 = HEAP_HEADROOM + 256;
@@ -303,7 +305,16 @@ impl<T: Threads> TaskSpawner for ThreadSpawner<T> {
     {
         match background::<T>() {
             Ok(runtime) => {
-                let join = runtime.spawn(future);
+                // The background runtime's thread lives as long as the shell: once the task
+                // is over (`live` is dropped last, when nothing of the task is on the
+                // thread's stack any more), the thread hands back the stack a deep function
+                // call touched (`crate::stack`, phase 7.5b Task 9).
+                let join = runtime.spawn(async move {
+                    let live = crate::stack::task();
+                    let output = future.await;
+                    drop(live);
+                    output
+                });
                 TaskHandle::from_future(async move {
                     join.await
                         .map_err(|e| brush_core::ErrorKind::TaskError(Box::new(e)).into())
@@ -325,6 +336,9 @@ impl<T: Threads> TaskSpawner for ThreadSpawner<T> {
     }
 
     fn room_for_call(&self) -> io::Result<()> {
+        // How deep this thread's stack is as the function is entered: what tells the
+        // thread, once the command is over, whether to hand its stack back.
+        crate::stack::note_call();
         match T::room() {
             Some(room) if !room_for_call(room) => Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,

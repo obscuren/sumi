@@ -125,6 +125,9 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     `ChildExt::into_handles` (both, owned, to hand on: a channel end cannot be duplicated;
     plan 7d Task 5, `privd`'s `RUN_AS_ROOT`) and `CommandExt::terminal` (phase 7.5b: the
     child's terminal marks, instead of those of the streams it inherits).
+  - `thread.rs` (phase 7.5b Task 9): `stack_bounds()`, the calling thread's stack (its
+    lowest address and its top) for the main thread and every `std::thread`; what
+    `sumi_rt::stack::give_back_below` needs to hand a stack's pages back (`vm_give_back`).
   - `fs.rs` (plan 7d Task 3): `PermissionsExt::{mode, set_mode, from_mode}`,
     `MetadataExt::{uid, gid, mode, mtime_ns}` and `DirBuilderExt::mode`. Modes are Unix's
     `rwx` bits and the sticky bit (`0o7777`, `sumi_proto::MODE_BITS`); there are no file-type
@@ -140,7 +143,9 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
   - `mod.rs`: `init`/`cleanup` (nothing), `abort_internal`, `unsupported`, the error
     conversion, the exit codes below; declares the shared modules `futex`, `handle`, `ns`,
     `start`, `startup`, `stream`, `terminal`, `tls`.
-  - `start.rs`: the naked `_start` (clear `rbp`, align the stack, relocate the program
+  - `start.rs`: the naked `_start` (clear `rbp`, keep the stack pointer it was entered with
+    for `start`, which notes the main stack from it: `tls::main_stack`, its size from the
+    program's own headers through `sumi_elf::own_main_stack_size`; align the stack, relocate the program
     with `sumi_elf::reloc::relocate` through the C-ABI `relocate_or_exit`, exit 103 if it
     cannot, then call `start`: as `sumi-rt`'s); `start` sets up the main thread's TLS block, reads the start-up message, calls the `main` rustc
     generates, runs the thread-local destructors and `rt::thread_cleanup` (as hermit), flushes
@@ -163,6 +168,8 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     template is the `PT_TLS` program header, found through `__ehdr_start` (as musl's static
     start does) and moved by the load bias. Maps the main thread's area, and a new thread's
     stack with its area above it (`ThreadArea`, fill-on-touch), from `std`'s zone (below).
+    Keeps each thread's stack range in a thread-local of its own (`set_stack`, `stack`;
+    phase 7.5b Task 9), set by the thread as it starts: `std::os::sumi::thread::stack_bounds`.
   - `ns.rs`: `std`'s namespace and file protocol client (below), shared by `fs`, `paths`,
     `process`, `stdio` and `std::os::sumi::ns`.
   - `stream.rs`: reading and writing a stream end, for `stdio` and `pipe`.

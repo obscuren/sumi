@@ -12,6 +12,7 @@
 //! - [`process`]: passing a child extra handles, or another job, and reaching its `ctl`.
 //! - [`terminal`]: the console terminal: which streams are the console's, its size, the job's
 //!   modes, key input, events.
+//! - [`thread`]: where the calling thread's stack lies.
 
 #![unstable(feature = "sumi_ext", issue = "none")]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -25,6 +26,7 @@ pub mod ns;
 pub mod process;
 pub mod startup;
 pub mod terminal;
+pub mod thread;
 
 /// A prelude for conveniently writing platform-specific code.
 pub mod prelude {

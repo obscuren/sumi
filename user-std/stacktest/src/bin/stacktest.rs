@@ -9,6 +9,11 @@
 //!   the job's budget, the touch that has no room kills the program (invariant M8).
 //! - `stacktest usage`: touches one page of its stack, then prints `usage <n> KiB`, the memory
 //!   its pipeline's job (its start-up `job`) is charged: what it touched, not its 8 MiB stack.
+//! - `stacktest giveback <MiB>` (phase 7.5b Task 9): recurses through that much of its main
+//!   stack, hands the stack below it back to the system (`sumi_rt::stack::give_back_below`,
+//!   the `vm_give_back` system call) and checks that its job is charged that much less; then
+//!   the same on a thread of `std`'s. Prints `giveback <MiB> ok`. Both stacks are found
+//!   through `std` (`std::os::sumi::thread::stack_bounds`).
 //!
 //! Exit codes: 0 done, 1 refused (the reason on stderr), 2 bad arguments.
 
@@ -96,6 +101,71 @@ fn usage() -> ExitCode {
     }
 }
 
+/// What `giveback` keeps below the stack pointer, and the slack of its check: the frames of
+/// the calls between the recursion's start and the hand-back.
+const GIVE_BACK_MARGIN: usize = 64 << 10;
+
+/// Recurses through `bytes` of the calling thread's stack and hands them back: the frames
+/// `job` is charged before the recursion, at its end and after the hand-back.
+fn recurse_and_give_back(job: sumi_sys::Handle, bytes: usize) -> Result<[u64; 3], String> {
+    let used = || {
+        sumi_sys::job_usage(job)
+            .map(|used| used.frames)
+            .map_err(|e| format!("job_usage: {e:?}"))
+    };
+    let before = used()?;
+    let top = here();
+    black_box(recurse(top, bytes));
+    let deep = used()?;
+    sumi_rt::stack::give_back_below(GIVE_BACK_MARGIN)
+        .map_err(|e| format!("give_back_below: {e:?}"))?;
+    Ok([before, deep, used()?])
+}
+
+/// Whether a recursion through `bytes` was charged and then given back, all but the margin
+/// (twice: the rounding, and the frames above the recursion's start).
+fn given_back(bytes: usize, [before, deep, after]: [u64; 3]) -> bool {
+    let pages = (bytes.saturating_sub(2 * GIVE_BACK_MARGIN) / 4096) as u64;
+    deep.saturating_sub(before) >= pages && deep.saturating_sub(after) >= pages
+}
+
+fn giveback(mib: usize) -> ExitCode {
+    let Some(job) = std::os::sumi::startup::take("job") else {
+        eprintln!("stacktest: no job to measure");
+        return ExitCode::from(1);
+    };
+    let job = sumi_sys::Handle(job.as_raw_handle());
+    let bytes = mib * MIB;
+    let main = recurse_and_give_back(job, bytes);
+    let thread = std::thread::Builder::new()
+        .stack_size(bytes + MIB)
+        .spawn(move || recurse_and_give_back(job, bytes))
+        .map_err(|e| e.to_string())
+        .and_then(|thread| {
+            thread
+                .join()
+                .unwrap_or_else(|_| Err("the thread panicked".into()))
+        });
+    for (name, counts) in [("the main stack", main), ("a thread's stack", thread)] {
+        match counts {
+            Ok(counts) if given_back(bytes, counts) => {}
+            Ok([before, deep, after]) => {
+                eprintln!(
+                    "stacktest: {name}: {before} frames, {deep} at the deepest, {after} after \
+                     handing back"
+                );
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                eprintln!("stacktest: {name}: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    println!("giveback {mib} ok");
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -105,8 +175,14 @@ fn main() -> ExitCode {
         ["thread", n] => mib(n).map_or(ExitCode::from(2), |n| thread(n, false)),
         ["thread", n, "deep"] => mib(n).map_or(ExitCode::from(2), |n| thread(n, true)),
         ["usage"] => usage(),
+        ["giveback", n] if mib(n).is_some_and(|n| (1..=7).contains(&n)) => {
+            giveback(mib(n).unwrap_or(1))
+        }
         _ => {
-            eprintln!("usage: stacktest deep <MiB, at most 7> | thread <MiB> [deep] | usage");
+            eprintln!(
+                "usage: stacktest deep <MiB, at most 7> | thread <MiB> [deep] | usage | \
+                 giveback <MiB, 1 to 7>"
+            );
             ExitCode::from(2)
         }
     }

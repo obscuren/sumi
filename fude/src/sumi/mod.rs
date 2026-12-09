@@ -58,8 +58,10 @@ use terminal::SessionTerminal;
 
 /// The interpreter thread's stack (ruling L8): a `std` thread has 2 MiB by default, too little
 /// for brush's deepest call chains. Since phase 7.5b Task 3 a thread's stack is fill-on-touch
-/// (invariant T3): a page is taken when the thread first touches it, and stays taken for the
-/// thread's life, so 16 MiB costs a session only what its deepest recursion reached. Before, the
+/// (invariant T3): a page is taken when the thread first touches it, and stays taken until the
+/// thread ends or hands it back (this thread does, once a deep command is over:
+/// [`crate::stack`], phase 7.5b Task 9), so 16 MiB costs a session only what a recursion
+/// reaches, while it runs. Before, the
 /// stack was 1 MiB taken whole at the start (256 frames in every session's start) and held a
 /// function recursing 30 deep.
 ///
@@ -76,7 +78,10 @@ use terminal::SessionTerminal;
 /// 1 595 840 kernel bytes, 21 deep at 2 402 and 2 998 592, 26 deep at 2 748 and 3 704 064,
 /// where the 27th thread was refused (`cannot start: no memory`: the kernel bytes left were
 /// under [`crate::tasks::KERNEL_HEADROOM`] beside it). A level took about 0.19 s, a function
-/// call level about 7 ms.
+/// call level about 7 ms. Those frame counts are the session's whole growth: phase 7.5b Task 9
+/// measured the parts of a 400-deep run in the fude-start boot, about 1 980 frames of stack
+/// (7.7 MiB, which go back to the system when the command is over) and about 690 of the
+/// shell's heap (which stay the heap's, and the next run uses again).
 pub const INTERPRETER_STACK: usize = 16 << 20;
 
 /// The deepest function calls nest on Sumi, on the interpreter's stack or a task thread's
@@ -91,10 +96,11 @@ pub const INTERPRETER_STACK: usize = 16 << 20;
 ///
 /// This bounds one chain of calls, on one thread, not the shell's threads together: what a
 /// thread touched stays paid until it is joined (the interpreter's and the background runtime's
-/// `fude-jobs`, never), and each pipeline stage counts from its parent's depth, so four runaway
-/// stages, or fewer after earlier deep runs, would pass the session's budget. The session's
-/// budget is kept by a second check, of its room at every call ([`crate::tasks::CALL_HEADROOM`],
-/// review I-1 of Task 3).
+/// `fude-jobs` never are: each hands its stack back once a deep command is over,
+/// [`crate::stack`], phase 7.5b Task 9), and each pipeline stage counts from its parent's depth,
+/// so several runaway stages at once would pass the session's budget (six do in the fude-start
+/// boot; four at the cap were measured to fit). The session's budget is kept by a second check,
+/// of its room at every call ([`crate::tasks::CALL_HEADROOM`], review I-1 of Task 3).
 pub const FUNCTION_DEPTH_MAX: usize = 400;
 
 /// The environment variable that names the job the shell is in front as (ruling L12).
@@ -307,6 +313,31 @@ pub fn room() -> Option<crate::tasks::Room> {
         frames: caps.frames.saturating_sub(used.frames),
         kernel_bytes: caps.kernel_bytes.saturating_sub(used.kernel_bytes),
     })
+}
+
+/// The shell variable that reads as the memory the session is charged at that moment, in
+/// KiB: `$FUDE_SESSION_KIB` ([`session_kib_variable`]).
+pub const SESSION_KIB_VAR: &str = "FUDE_SESSION_KIB";
+
+/// The value of [`SESSION_KIB_VAR`]: computed each time it is read, the frames the session's
+/// job is charged (the shell's own memory and everything it runs) times 4, in decimal; empty
+/// if the shell has no job to ask. Read-only. It is how a person, and the `fude-start` boot,
+/// can see that a deep run's stack went back to the system once the run was over
+/// ([`crate::stack`], phase 7.5b Task 9).
+#[must_use]
+pub fn session_kib_variable() -> brush_core::ShellVariable {
+    let mut variable = brush_core::ShellVariable::new(brush_core::ShellValue::Dynamic {
+        getter: |_| {
+            let kib = SYSTEM
+                .get()
+                .and_then(|system| job_usage(Handle(system.job.as_raw_handle())).ok())
+                .map(|used| (used.frames * 4).to_string());
+            brush_core::ShellValue::String(kib.unwrap_or_default())
+        },
+        setter: |_| (),
+    });
+    variable.set_readonly();
+    variable
 }
 
 /// Which of the shell's own `fd:0`–`fd:2` are terminals (phase 7.5b, invariant P7): the marks

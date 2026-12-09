@@ -6,6 +6,9 @@
 //!   `log_source`: the rules ([`rules`]): sizes, charging by touch, what never leaves the
 //!   process, mapping over it, unmapping it, and every system call output into a page that was
 //!   never touched. Logs `touch_rules: rules held`.
+//! - `give_back_job` (its own job, with `MANAGE`): handing touched pages back
+//!   ([`give_back`], `vm_give_back`): what is freed and reads as zeros, what is refused,
+//!   every mapping of the object, and a stack.
 //! - `budget_job` (its own job, with `MANAGE`, capped in frames): what a system call's fill
 //!   does when the job has no frame left ([`budget`]): `NoMemory`, and nothing changed.
 //! - `target_ready` (a channel end): maps a fill-on-touch object, touches part of it, says so
@@ -28,8 +31,9 @@ use sumi_rt::{
     log_reader_create, port_create, port_queue, port_wait, port_wait_raw, process_kill,
     process_read_memory, process_read_memory_raw, process_status_raw, random_get_raw, rights,
     spawn_raw, stream_create, stream_create_raw, stream_read, stream_read_raw, stream_write,
-    stream_write_raw, thread_self, thread_status_raw, touch_stack, vmo_create, vmo_create_on_touch,
-    vmo_map, vmo_read, vmo_read_raw, vmo_unmap, vmo_write, vmo_write_raw, wait_one, yield_now,
+    stream_write_raw, thread_self, thread_status_raw, touch_stack, vm_give_back, vmo_create,
+    vmo_create_on_touch, vmo_map, vmo_read, vmo_read_raw, vmo_unmap, vmo_write, vmo_write_raw,
+    wait_one, yield_now,
 };
 
 macro_rules! check {
@@ -107,6 +111,9 @@ fn main() -> i64 {
     let mut boot = bootstrap();
     if let Some(job) = boot.take("budget_job") {
         return budget(job);
+    }
+    if let Some(job) = boot.take("give_back_job") {
+        return give_back(job);
     }
     if let Some(ready) = boot.take("target_ready") {
         return target(ready);
@@ -556,6 +563,237 @@ fn rules(job: Handle, elf: Handle, source: Handle) -> i64 {
     check!(149, one[0] == 0x72 && handle_close(last).is_ok());
     0
 }
+
+/// The byte [`give_back`] writes in page `i` of a mapping, at offset `i` of the page.
+fn mark(i: u64) -> u8 {
+    0xa0 + i as u8
+}
+
+/// Handing touched pages back (`vm_give_back`; invariants M8 and J1): the frames go back to
+/// the job at once and exactly, the pages read as zeros and cost a frame again when touched,
+/// every mapping of the object lets go of them, and any range that is not wholly inside one
+/// fill-on-touch mapping is refused with nothing changed. Checks from 400.
+///
+/// Rule E1: one thread, its stack touched in `main`; every count is taken between two calls
+/// of this function's own.
+fn give_back(job: Handle) -> i64 {
+    let mut one = [0xffu8; 1];
+
+    // give_back_frees_and_zeroes: touch 8 pages, each with a mark; give the middle 4 back.
+    let Ok(h) = vmo_create_on_touch(16 * PAGE) else {
+        return 400;
+    };
+    check!(401, vmo_map(h, A, MAP_WRITE) == Ok(A));
+    for i in 0..8 {
+        poke(A + i * PAGE + i, mark(i));
+    }
+    let full = frames(job);
+    check!(402, vm_give_back(A + 2 * PAGE, 4 * PAGE) == Ok(()));
+    // Exactly the 4 frames, at once.
+    check!(403, frames(job) + 4 == full);
+    // The object has no such page any more: a read of it gives zeros and charges nothing.
+    check!(404, vmo_read(h, 3 * PAGE + 3, &mut one) == Ok(()));
+    check!(405, one[0] == 0 && frames(job) + 4 == full);
+    // In memory the 4 read as zeros, and each costs a frame again.
+    check!(406, peek(A + 2 * PAGE + 2) == 0 && frames(job) + 3 == full);
+    for i in 3..6 {
+        check!(407, peek(A + i * PAGE + i) == 0);
+    }
+    check!(408, frames(job) == full);
+    // The outer 4 keep their marks.
+    for i in [0, 1, 6, 7] {
+        check!(409, peek(A + i * PAGE + i) == mark(i));
+    }
+    // A page that came back holds what is written now, in memory and in the object.
+    poke(A + 4 * PAGE + 9, 0x4d);
+    check!(410, vmo_read(h, 4 * PAGE + 9, &mut one) == Ok(()));
+    check!(411, one[0] == 0x4d && frames(job) == full);
+    // A page given back and then written through the object is one frame again.
+    check!(412, vm_give_back(A + 5 * PAGE, PAGE) == Ok(()));
+    check!(413, frames(job) + 1 == full);
+    check!(414, vmo_write(h, 5 * PAGE + 1, &[0x5e]) == Ok(()));
+    check!(415, frames(job) == full && peek(A + 5 * PAGE + 1) == 0x5e);
+    check!(416, peek(A + 5 * PAGE + 5) == 0 && frames(job) == full);
+    for i in 2..5 {
+        poke(A + i * PAGE + i, mark(i));
+    }
+    poke(A + 5 * PAGE + 5, mark(5));
+    poke(A + 5 * PAGE + 1, 0);
+    poke(A + 4 * PAGE + 9, 0);
+
+    // give_back_refusals: each is `Invalid` and changes nothing. A second fill-on-touch
+    // mapping right after the first, an ordinary object's mapping, and a free address.
+    let (Ok(next), Ok(plain)) = (vmo_create_on_touch(16 * PAGE), vmo_create(2 * PAGE)) else {
+        return 420;
+    };
+    check!(
+        421,
+        vmo_map(next, A + 16 * PAGE, MAP_WRITE) == Ok(A + 16 * PAGE)
+    );
+    check!(422, vmo_map(plain, B, MAP_WRITE) == Ok(B));
+    poke(A + 15 * PAGE, 0x15);
+    poke(A + 16 * PAGE, 0x16);
+    poke(A + 31 * PAGE, 0x31);
+    poke(B, 0xb0);
+    poke(B + PAGE, 0xb1);
+    let before = frames(job);
+    let invalid = Err(Error::Invalid);
+    // Not page aligned: the address, the length.
+    check!(423, vm_give_back(A + 1, PAGE) == invalid);
+    check!(424, vm_give_back(A, PAGE + 1) == invalid);
+    check!(425, vm_give_back(A, 100) == invalid);
+    // No length.
+    check!(426, vm_give_back(A, 0) == invalid);
+    // The end overflows, or passes the top of user space.
+    check!(427, vm_give_back(A, 0u64.wrapping_sub(PAGE)) == invalid);
+    check!(
+        428,
+        vm_give_back(0u64.wrapping_sub(PAGE), 2 * PAGE) == invalid
+    );
+    check!(429, vm_give_back(USER_TOP - PAGE, 2 * PAGE) == invalid);
+    check!(430, vm_give_back(A, USER_TOP) == invalid);
+    // A kernel address.
+    check!(431, vm_give_back(0xFFFF_8000_0000_0000, PAGE) == invalid);
+    check!(432, vm_give_back(0xFFFF_FFFF_8000_0000, PAGE) == invalid);
+    // Across two mappings, though both are fill-on-touch and they touch.
+    check!(433, vm_give_back(A + 15 * PAGE, 2 * PAGE) == invalid);
+    check!(434, vm_give_back(A, 32 * PAGE) == invalid);
+    // Partly outside the mapping: past its end, before its start.
+    check!(435, vm_give_back(A + 31 * PAGE, 2 * PAGE) == invalid);
+    check!(436, vm_give_back(A - PAGE, 2 * PAGE) == invalid);
+    // An ordinary object's mapping.
+    check!(437, vm_give_back(B, PAGE) == invalid);
+    check!(438, vm_give_back(B, 2 * PAGE) == invalid);
+    // Nothing mapped there; and a page of the program's own image.
+    check!(439, vm_give_back(C, PAGE) == invalid);
+    let image = (&raw const MARKED).addr() as u64 & !(PAGE - 1);
+    check!(440, vm_give_back(image, PAGE) == invalid);
+    // Nothing changed: not a frame, not a byte.
+    check!(441, frames(job) == before);
+    for i in 0..8 {
+        check!(442, peek(A + i * PAGE + i) == mark(i));
+    }
+    check!(
+        443,
+        peek(A + 15 * PAGE) == 0x15 && peek(A + 16 * PAGE) == 0x16
+    );
+    check!(444, peek(A + 31 * PAGE) == 0x31);
+    check!(445, peek(B) == 0xb0 && peek(B + PAGE) == 0xb1);
+    // SAFETY: a read of this program's own static.
+    check!(
+        446,
+        unsafe { core::ptr::read_volatile(&raw const MARKED) } == 0x5a5a_5a5a
+    );
+    check!(447, frames(job) == before);
+    // Each mapping whole, and each side of the border on its own, is fine.
+    check!(448, vm_give_back(A + 15 * PAGE, PAGE) == Ok(()));
+    check!(449, vm_give_back(A + 16 * PAGE, PAGE) == Ok(()));
+    check!(450, frames(job) + 2 == before);
+    check!(451, vm_give_back(A + 16 * PAGE, 16 * PAGE) == Ok(()));
+    check!(452, frames(job) + 3 == before);
+    check!(
+        453,
+        vmo_unmap(A + 16 * PAGE) == Ok(()) && handle_close(next).is_ok()
+    );
+    check!(454, vmo_unmap(B) == Ok(()) && handle_close(plain).is_ok());
+
+    // give_back_twice_is_harmless: pages that are not there cost nothing to give back,
+    // whether they were given back before or never touched.
+    let before = frames(job);
+    check!(460, vm_give_back(A + 2 * PAGE, 4 * PAGE) == Ok(()));
+    check!(461, frames(job) + 4 == before);
+    check!(462, vm_give_back(A + 2 * PAGE, 4 * PAGE) == Ok(()));
+    check!(463, frames(job) + 4 == before);
+    // Never touched (pages 8 to 14), and a range of both kinds.
+    check!(464, vm_give_back(A + 8 * PAGE, 7 * PAGE) == Ok(()));
+    check!(465, vm_give_back(A + PAGE, 6 * PAGE) == Ok(()));
+    check!(466, frames(job) + 6 == before);
+    // The whole mapping, twice: pages 0 and 7 were left.
+    check!(467, vm_give_back(A, 16 * PAGE) == Ok(()));
+    check!(468, vm_give_back(A, 16 * PAGE) == Ok(()));
+    check!(469, frames(job) + 8 == before);
+    for i in 0..16 {
+        check!(470, peek(A + i * PAGE + i) == 0);
+    }
+    check!(471, frames(job) + 8 == before + 16);
+    check!(472, vmo_unmap(A) == Ok(()) && handle_close(h).is_ok());
+
+    // give_back_every_mapping: an object mapped twice. A page given back through one
+    // mapping is gone from the other too, and comes back as one frame for both.
+    let Ok(h) = vmo_create_on_touch(8 * PAGE) else {
+        return 480;
+    };
+    check!(481, vmo_map(h, B, MAP_WRITE) == Ok(B));
+    check!(482, vmo_map(h, B2, 0) == Ok(B2));
+    for i in 0..4 {
+        poke(B + i * PAGE + i, mark(i));
+        // The read-only mapping has the page too, the same frame.
+        check!(483, peek(B2 + i * PAGE + i) == mark(i));
+    }
+    let both = frames(job);
+    check!(484, vm_give_back(B + PAGE, 2 * PAGE) == Ok(()));
+    check!(485, frames(job) + 2 == both);
+    // Through the other mapping: zeros, never the old bytes. Each read fills its page.
+    check!(
+        486,
+        peek(B2 + PAGE + 1) == 0 && peek(B2 + 2 * PAGE + 2) == 0
+    );
+    check!(487, frames(job) == both);
+    // The first mapping finds those pages: no frame is charged twice, and a write through
+    // it shows in the other.
+    check!(488, peek(B + PAGE + 1) == 0 && peek(B + 2 * PAGE + 2) == 0);
+    check!(489, frames(job) == both);
+    poke(B + PAGE + 1, 0x77);
+    check!(490, peek(B2 + PAGE + 1) == 0x77 && frames(job) == both);
+    // Given back through the read-only mapping: gone from the writable one as well.
+    check!(491, vm_give_back(B2, 4 * PAGE) == Ok(()));
+    check!(492, frames(job) + 4 == both);
+    poke(B + PAGE + 2, 0x78);
+    check!(493, peek(B + PAGE + 1) == 0 && peek(B2 + PAGE + 2) == 0x78);
+    check!(494, peek(B) == 0 && peek(B2 + 3 * PAGE + 3) == 0);
+    check!(495, frames(job) + 1 == both);
+    // One mapping gone: the other still gives back, and the object's pages go with it.
+    check!(496, vmo_unmap(B2) == Ok(()));
+    check!(497, vm_give_back(B, 8 * PAGE) == Ok(()));
+    check!(498, frames(job) + 4 == both);
+    check!(499, vmo_unmap(B) == Ok(()) && handle_close(h).is_ok());
+
+    // give_back_below: this thread's own stack. What `touch_stack` paid for goes back, and
+    // the stack works on.
+    let settled = frames(job);
+    touch_stack(256 << 10);
+    let deep = frames(job);
+    check!(500, deep >= settled + 60 && deep <= settled + 70);
+    check!(
+        501,
+        sumi_rt::stack::give_back_below(0) == Err(Error::Invalid)
+    );
+    check!(
+        502,
+        sumi_rt::stack::give_back_below(4095) == Err(Error::Invalid)
+    );
+    check!(503, frames(job) == deep);
+    check!(
+        504,
+        sumi_rt::stack::give_back_below(PAGE as usize) == Ok(())
+    );
+    // Everything below this frame but the margin: the 64 pages, and what of `REACH` lay
+    // below the margin. (One frame may stay: a page table, if the 256 KiB crossed into a
+    // new 2 MiB range.)
+    let after = frames(job);
+    check!(505, after <= settled + 1 && after + 4 > settled);
+    check!(
+        506,
+        sumi_rt::stack::give_back_below(PAGE as usize) == Ok(())
+    );
+    check!(507, frames(job) == after);
+    touch_stack(REACH);
+    check!(508, frames(job) <= settled + 2);
+    0
+}
+
+/// A word of this program's image, for [`give_back`]'s refusals.
+static MARKED: u32 = 0x5a5a_5a5a;
 
 /// With the job at its cap in frames, a system call that would have to fill a page fails with
 /// `NoMemory` and has done nothing; nothing kills the program.
