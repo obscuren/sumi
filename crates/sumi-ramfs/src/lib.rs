@@ -82,8 +82,13 @@ pub const MAX_FILE_SIZE: u64 = 1 << 40;
 /// The nodes one owner may hold (spec §23).
 pub const USER_INODES: u64 = 65_536;
 /// `ramfsd`'s memory cap in 4 KiB frames, as its config gives it (`frames:65536`, 256 MiB; a
-/// host test of `sumi-config` checks the configs agree).
+/// host test of `sumi-config` checks the configs agree): the most it runs with. A config may
+/// give it less, as `frames:N` and the argument `frames N` both ([`cap_from_args`]; ruling
+/// T6-NC1: the login boot's, so that its machine has room left when a user's quarter is full).
 pub const CAP_FRAMES: u64 = 65_536;
+/// The least cap `ramfsd` runs with (64 MiB): [`START_BYTES`], a [`HEAP_PROBE`] and the heap's
+/// slack still fit beside three quarters of it (`the_cap_holds_the_worst_case`).
+pub const MIN_CAP_FRAMES: u64 = 16_384;
 /// `ramfsd`'s reserve in 4 KiB frames, as its config gives it (`reserve_frames:1024`): what it
 /// needs that is not asked for fallibly ([`START_BYTES`] and one [`HEAP_PROBE`];
 /// `the_cap_holds_the_worst_case`).
@@ -162,6 +167,36 @@ impl Who {
     pub fn gid(&self) -> u32 {
         self.groups.first().copied().unwrap_or(NOBODY)
     }
+}
+
+/// The cap `ramfsd` runs with, from its arguments (after its name): none for [`CAP_FRAMES`], or
+/// `frames N` for N frames, from [`MIN_CAP_FRAMES`] to [`CAP_FRAMES`] (ruling T6-NC1). Anything
+/// else is refused with the reason, which `ramfsd` logs before it ends: it never starts with a
+/// cap it was not meant to have.
+pub fn cap_from_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<u64, String> {
+    let mut args = args.into_iter();
+    let (word, value) = match (args.next(), args.next(), args.next()) {
+        (None, _, _) => return Ok(CAP_FRAMES),
+        (Some(word), Some(value), None) => (word, value),
+        _ => return Err("usage: ramfsd [frames N]".to_string()),
+    };
+    if word != "frames" {
+        return Err("usage: ramfsd [frames N]".to_string());
+    }
+    let Ok(frames) = value.parse::<u64>() else {
+        return Err(alloc::format!("frames {value} is not a number"));
+    };
+    if frames > CAP_FRAMES {
+        return Err(alloc::format!(
+            "frames {frames} is more than ramfsd's cap of {CAP_FRAMES}"
+        ));
+    }
+    if frames < MIN_CAP_FRAMES {
+        return Err(alloc::format!(
+            "frames {frames} is less than the {MIN_CAP_FRAMES} ramfsd needs"
+        ));
+    }
+    Ok(frames)
 }
 
 /// How much of the service a user may hold (spec §23, ruling T3-I2).

@@ -12,7 +12,9 @@
 //! - `--long=value` or `--long value`; long names are matched whole;
 //! - `--` ends the flags: every word after it is an operand; `-` alone is an operand
 //!   (standard input, by convention);
-//! - flags and operands may come in any order (`ls /tmp -l`);
+//! - flags and operands may come in any order (`ls /tmp -l`), except for a tool that runs a
+//!   command (`env`, `sudo`): it reads its flags only up to its first operand, and that word
+//!   and every one after it are the command's ([`Spec::parse_until_operand`]);
 //! - `--help` is every tool's: [`Usage::Help`].
 
 use std::fmt::Write as _;
@@ -81,7 +83,27 @@ impl Spec {
     ///
     /// [`Usage::Help`] for `--help` (before any `--`), [`Usage::Error`] for anything the spec
     /// does not accept.
-    pub fn parse(&self, mut args: impl Iterator<Item = String>) -> Result<Parsed, Usage> {
+    pub fn parse(&self, args: impl Iterator<Item = String>) -> Result<Parsed, Usage> {
+        self.parse_as(args, false)
+    }
+
+    /// Parses `args` as [`Spec::parse`] does up to the first operand, which ends the flags
+    /// (ruling T5-C7): it and every word after it are operands, whatever they look like (`env
+    /// FOO=1 ls -l`, `sudo ls --help`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Spec::parse`], for the words before the first operand.
+    pub fn parse_until_operand(&self, args: impl Iterator<Item = String>) -> Result<Parsed, Usage> {
+        self.parse_as(args, true)
+    }
+
+    /// [`Spec::parse`], or with `until_operand` [`Spec::parse_until_operand`].
+    fn parse_as(
+        &self,
+        mut args: impl Iterator<Item = String>,
+        until_operand: bool,
+    ) -> Result<Parsed, Usage> {
         let mut parsed = Parsed::default();
         let mut help = false;
         let mut error = None;
@@ -92,6 +114,10 @@ impl Spec {
             }
             if arg == "-" || !arg.starts_with('-') {
                 parsed.operands.push(arg);
+                if until_operand {
+                    parsed.operands.extend(args);
+                    break;
+                }
                 continue;
             }
             // `--help` wins over any error, wherever it is.
@@ -259,6 +285,18 @@ impl Spec {
     /// standard error and exits 2.
     #[must_use]
     pub fn args(&self) -> Parsed {
+        self.own_args(false)
+    }
+
+    /// The process's own arguments, parsed as [`Spec::parse_until_operand`] does; `--help`
+    /// and usage errors as in [`Spec::args`].
+    #[must_use]
+    pub fn args_until_operand(&self) -> Parsed {
+        self.own_args(true)
+    }
+
+    /// [`Spec::args`], or with `until_operand` [`Spec::args_until_operand`].
+    fn own_args(&self, until_operand: bool) -> Parsed {
         let mut args = Vec::new();
         for arg in std::env::args_os().skip(1) {
             match arg.into_string() {
@@ -266,7 +304,7 @@ impl Spec {
                 Err(a) => self.usage_error(&format!("not UTF-8: {}", a.to_string_lossy())),
             }
         }
-        match self.parse(args.into_iter()) {
+        match self.parse_as(args.into_iter(), until_operand) {
             Ok(p) => p,
             Err(Usage::Help) => {
                 print!("{}", self.help());

@@ -14,3 +14,10 @@ name = "filler"
 path = "src/main.rs"
 test = false
 bench = false
+
+# What the machine has left once the quarter is full (ruling T6-NC1).
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

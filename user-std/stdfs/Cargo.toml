@@ -15,3 +15,7 @@ name = "stdfs"
 path = "src/main.rs"
 test = false
 bench = false
+
+[dependencies]
+# What the machine has left before `after` writes (ruling T6-NC1).
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }

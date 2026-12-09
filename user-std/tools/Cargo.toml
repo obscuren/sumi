@@ -5,11 +5,13 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# Sumi's file and text tools (consoles spec §14.1; plan 7e Task 5): one `std` binary a tool, and
-# a small library they share (`src/lib.rs`). They use only `std` and `sumi-args` (and `regex` for
-# `grep`), so they build for the Mac too, where the host tests run each binary against a
-# temporary folder; the Sumi-only parts (owner names through `/svc/accounts`) are behind
-# `cfg(target_os = "sumi")`.
+# Sumi's tools (consoles spec §14.1): the file and text tools (plan 7e Task 5) and the system
+# tools (Task 6: `env`, `sleep`, `id`, `whoami`, `uptime`, `clear`, `reset`, `bootlog`, and 7d's
+# `devctl`, `passwd`, `sudo`, moved here): one `std` binary a tool, and a small library they
+# share (`src/lib.rs`). They build for the Mac too, where the host tests run each binary against
+# a temporary folder; the Sumi-only parts (Sumi's services: `/svc/accounts`, `/svc/log`,
+# `privd`, the job connection) are behind `cfg(target_os = "sumi")`, and on the Mac `devctl`,
+# `passwd` and `sudo` only parse their command lines.
 
 [lib]
 path = "src/lib.rs"
@@ -110,17 +112,87 @@ path = "src/bin/touch.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "env"
+path = "src/bin/env.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "sleep"
+path = "src/bin/sleep.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "id"
+path = "src/bin/id.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "whoami"
+path = "src/bin/whoami.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "uptime"
+path = "src/bin/uptime.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "clear"
+path = "src/bin/clear.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "reset"
+path = "src/bin/reset.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "bootlog"
+path = "src/bin/bootlog.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "devctl"
+path = "src/bin/devctl.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "passwd"
+path = "src/bin/passwd.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "sudo"
+path = "src/bin/sudo.rs"
+test = false
+bench = false
+
 [dependencies]
 sumi-args = { path = "../sumi-args" }
+# `bootlog`: the log's records (`LogRecord`) and the log screen's own row (plan 7e ruling L18).
+sumi-abi = { path = "../../crates/sumi-abi" }
+consoled = { path = "../consoled" }
 # Bytes and ASCII only (see `grep`'s documentation): without the Unicode tables and fast paths
 # `grep` is 0.7 MB rather than 2 MB.
 regex = { version = "1", default-features = false, features = ["std"] }
 
-# `ls -l`'s owner and group names, from `/svc/accounts`: only on Sumi.
+# Sumi's services (`/svc/accounts`, `/svc/log`, `privd`, the job connection): only on Sumi.
+# `passwd` reads passwords as `logind` does.
 [target.'cfg(target_os = "sumi")'.dependencies]
-sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-proto = { path = "../../crates/sumi-proto" }
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+sumi-accounts = { path = "../../crates/sumi-accounts" }
 
 # `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
 # does not know the value.

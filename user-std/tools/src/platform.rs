@@ -1,10 +1,14 @@
 //! The tools' platform parts (ruling L17), in one place: a node's mode, owner, group and time,
-//! the mode of new folders, setting a file's time, and the names of owners and groups.
+//! the mode of new folders, setting a file's time, the names of owners and groups; and for the
+//! system tools (plan 7e Task 6) who the process runs as, the time since boot, the system log,
+//! the job connection's modes and running a command.
 //!
 //! On Sumi they come from `std::os::sumi::fs` (what the node's server keeps: `/boot` keeps no
-//! owners or times, and gives zeros) and the names from `/svc/accounts` (`LOOKUP_UID`, `GROUP`).
-//! On the Mac, where the host tests run, from `std::os::unix::fs`, and the names are the
-//! numbers.
+//! owners or times, and gives zeros), the names and the user from `/svc/accounts` (`LOOKUP_UID`,
+//! `GROUP`, `ME`, `GROUPS_OF`), the log from `/svc/log` (served by the F12 screen), the time
+//! since boot from `clock_get`, and the modes from the `tty` handle. On the Mac, where the host
+//! tests run, from `std::os::unix::fs`; the names are the numbers, and there is no account
+//! service, system log, boot time or job connection to ask.
 
 use std::collections::HashMap;
 use std::fs::{DirBuilder, Metadata};
@@ -108,10 +112,43 @@ impl Names {
             .entry(gid)
             .or_insert_with(|| accounts.group(gid).unwrap_or_else(|| gid.to_string()))
     }
+
+    /// The name of the group `gid`, if it has one.
+    pub fn group_name(&mut self, gid: u32) -> Option<String> {
+        let name = self.group(gid);
+        (name != gid.to_string()).then(|| name.to_owned())
+    }
+
+    /// The user this process runs as (`ME`: the uid the kernel stamps on the question); `None`
+    /// if `/svc/accounts` did not answer.
+    pub fn me(&mut self) -> Option<Me> {
+        let me = self.accounts.me()?;
+        self.users.insert(me.uid, me.name.clone());
+        Some(me)
+    }
+
+    /// The groups of the user `uid`, the primary first (`GROUPS_OF`); `None` if
+    /// `/svc/accounts` did not answer.
+    pub fn groups_of(&mut self, uid: u32) -> Option<Vec<u32>> {
+        self.accounts.groups_of(uid)
+    }
 }
 
+/// A user, as `/svc/accounts` answers `ME`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Me {
+    pub name: String,
+    pub uid: u32,
+    /// The primary group.
+    pub gid: u32,
+}
+
+#[cfg(not(target_os = "sumi"))]
+pub use host::{Log, reset_modes, run, since_boot};
 #[cfg(target_os = "sumi")]
 use sumi::Accounts;
+#[cfg(target_os = "sumi")]
+pub use sumi::{Log, reset_modes, run, since_boot, wait_forwarding};
 
 /// On the Mac the names are the numbers (ruling L17).
 #[cfg(not(target_os = "sumi"))]
@@ -127,22 +164,321 @@ impl Accounts {
     fn group(&mut self, _gid: u32) -> Option<String> {
         None
     }
+
+    fn me(&mut self) -> Option<Me> {
+        None
+    }
+
+    fn groups_of(&mut self, _uid: u32) -> Option<Vec<u32>> {
+        None
+    }
 }
 
-/// `/svc/accounts`, asked for names.
+/// The Mac's counterparts of Sumi's services: none to ask.
+#[cfg(not(target_os = "sumi"))]
+mod host {
+    use std::io;
+    use std::process::Command;
+    use std::time::Duration;
+
+    /// The time since boot: not read on the Mac.
+    #[must_use]
+    pub fn since_boot() -> Option<Duration> {
+        None
+    }
+
+    /// The job connection's modes: the Mac's terminal has no job connection.
+    ///
+    /// # Errors
+    ///
+    /// None on the Mac.
+    pub fn reset_modes() -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Runs `command`: the exit code to end with (128 and the signal's number for a program
+    /// a signal ended).
+    ///
+    /// # Errors
+    ///
+    /// If it could not be started.
+    pub fn run(command: &mut Command) -> io::Result<i32> {
+        use std::os::unix::process::ExitStatusExt;
+        let status = command.status()?;
+        Ok(status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+    }
+
+    /// The system log: there is none on the Mac.
+    pub struct Log;
+
+    impl Log {
+        /// # Errors
+        ///
+        /// Always: the Mac has no `/svc/log`.
+        pub fn open() -> io::Result<Log> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no system log here",
+            ))
+        }
+
+        /// # Errors
+        ///
+        /// Never reached.
+        pub fn read(&self, _from_seq: u64) -> io::Result<(u64, Vec<u8>)> {
+            Ok((0, Vec::new()))
+        }
+
+        /// # Errors
+        ///
+        /// Never reached.
+        pub fn panic_report(&self) -> io::Result<String> {
+            Ok(String::new())
+        }
+    }
+}
+
+/// Sumi's services: `/svc/accounts` asked for names and the user, `/svc/log`, the job
+/// connection, the clock, and the programs a tool runs (`env`, `sudo`).
 #[cfg(target_os = "sumi")]
 mod sumi {
-    use sumi_abi::MSG_MAX_HANDLES;
-    use sumi_proto::OK;
-    use sumi_proto::accounts::{GetGroup, GroupKey, GroupReply, LookupUid, UserReply};
-    use sumi_proto::header::Header;
-    use sumi_rt::{Handle, call, deadline_after, handle_close, ns};
+    use std::io;
+    use std::os::sumi::handle::{AsRawHandle, IntoRawHandle};
+    use std::os::sumi::process::{ChildExt, CommandExt};
+    use std::os::sumi::{interrupt, startup};
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES, SIG_EXITED, STATUS_EXITED, WAIT_FOREVER};
+    use sumi_proto::accounts::{
+        GetGroup, GroupKey, GroupReply, GroupsOf, GroupsReply, LookupUid, Me as AskMe, UserReply,
+    };
+    use sumi_proto::ctl::Message;
+    use sumi_proto::header::{HEADER_LEN, Header};
+    use sumi_proto::log::{PanicReport, PanicReportReply, RECORDS_MAX, Read, ReadReply};
+    use sumi_proto::term::{Modes, SetModes};
+    use sumi_proto::{NOT_FOUND, OK, Status, from_error};
+    use sumi_rt::supervise::StatusName;
+    use sumi_rt::{
+        Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, call, channel_read, channel_write,
+        deadline_after, handle_close, ns, process_kill, process_status, wait_one,
+    };
+
+    use super::Me;
 
     const SECOND: u64 = 1_000_000_000;
     /// How long the open and each question may take.
     const WAIT_NS: u64 = 2 * SECOND;
-    /// The largest reply: a user's fields, or a group with its members.
-    const REPLY_MAX: usize = 64 * 1024;
+    /// The largest reply: a user's fields, a group with its members, or the log's records.
+    const REPLY_MAX: usize = MSG_MAX_BYTES;
+
+    /// `status` as an `io::Error` whose reason ([`crate::reason`]) says it in words.
+    fn status_error(status: Status) -> io::Error {
+        if status == NOT_FOUND {
+            io::Error::from(io::ErrorKind::NotFound)
+        } else if status == from_error(Error::AccessDenied) {
+            io::Error::from(io::ErrorKind::PermissionDenied)
+        } else {
+            io::Error::other(StatusName(status).to_string().replace('_', " "))
+        }
+    }
+
+    /// Sends `request` on `conn` and takes the reply (handles that come with it are closed):
+    /// the reply if its status is `OK`, else the status.
+    fn ask(conn: Handle, request: &mut [u8]) -> Result<Vec<u8>, Status> {
+        let mut reply = vec![0u8; REPLY_MAX];
+        let mut handles = [Handle(0); MSG_MAX_HANDLES];
+        let info = call(
+            conn,
+            request,
+            &[],
+            &mut reply,
+            &mut handles,
+            deadline_after(WAIT_NS),
+        )
+        .map_err(from_error)?;
+        for &h in &handles[..(info.handles as usize).min(MSG_MAX_HANDLES)] {
+            let _ = handle_close(h);
+        }
+        reply.truncate((info.bytes as usize).min(REPLY_MAX));
+        let status = Header::decode(&reply)?.status;
+        if status == OK { Ok(reply) } else { Err(status) }
+    }
+
+    /// The time since boot (`clock_get`).
+    #[must_use]
+    pub fn since_boot() -> Option<Duration> {
+        Some(Duration::from_nanos(sumi_rt::clock_get()))
+    }
+
+    /// Puts the job connection (`tty`) back to cooked modes (`SET_MODES`: lines, with echo,
+    /// keys as events, newlines mapped). A process without one has nothing to reset.
+    ///
+    /// # Errors
+    ///
+    /// The terminal's refusal (`unavailable`: the job is not in front).
+    pub fn reset_modes() -> io::Result<()> {
+        let Some(tty) = startup::take("tty") else {
+            return Ok(());
+        };
+        let mut request = [0u8; 64];
+        let n = SetModes {
+            modes: Modes::COOKED,
+        }
+        .encode(&mut request)
+        .map_err(status_error)?;
+        ask(Handle(tty.as_raw_handle()), &mut request[..n])
+            .map(|_| ())
+            .map_err(status_error)
+    }
+
+    /// The system log, `/svc/log` (served by the F12 screen from the records it keeps).
+    pub struct Log {
+        conn: Handle,
+    }
+
+    impl Log {
+        /// Opens `/svc/log`.
+        ///
+        /// # Errors
+        ///
+        /// `not found` if the view has no `/svc/log`, or what the open answered.
+        pub fn open() -> io::Result<Log> {
+            let view = ns::root().ok_or(io::Error::from(io::ErrorKind::NotFound))?;
+            let opened = ns::open(view, "/svc/log", 0, deadline_after(WAIT_NS));
+            let _ = handle_close(view);
+            let (conn, _) = opened.map_err(status_error)?;
+            Ok(Log { conn })
+        }
+
+        /// The records numbered `from_seq` or more, oldest first, as many whole ones as one
+        /// reply holds, in the kernel's wire form; and the number to ask for next.
+        ///
+        /// # Errors
+        ///
+        /// What the log screen answered, or a reply that is no `ReadReply`.
+        pub fn read(&self, from_seq: u64) -> io::Result<(u64, Vec<u8>)> {
+            let mut request = [0u8; 64];
+            let n = Read {
+                from_seq,
+                max_bytes: RECORDS_MAX as u32,
+            }
+            .encode(&mut request)
+            .map_err(status_error)?;
+            let reply = ask(self.conn, &mut request[..n]).map_err(status_error)?;
+            let got = ReadReply::decode(&reply).map_err(status_error)?;
+            Ok((got.next_seq, got.records.to_vec()))
+        }
+
+        /// The panic report the kernel kept from the last boot (empty if none).
+        ///
+        /// # Errors
+        ///
+        /// What the log screen answered, or a reply that is no `PanicReportReply`.
+        pub fn panic_report(&self) -> io::Result<String> {
+            let mut request = [0u8; HEADER_LEN];
+            let n = PanicReport.encode(&mut request).map_err(status_error)?;
+            let reply = ask(self.conn, &mut request[..n]).map_err(status_error)?;
+            let got = PanicReportReply::decode(&reply).map_err(status_error)?;
+            Ok(got.text.to_owned())
+        }
+    }
+
+    impl Drop for Log {
+        fn drop(&mut self) {
+            let _ = handle_close(self.conn);
+        }
+    }
+
+    /// Runs `command` in this process's job, with this process's `job` and job connection
+    /// (`tty`), so it can start programs and set its terminal's modes as if run directly; Ctrl+C
+    /// is passed on ([`wait_forwarding`]). The exit code to end with: the program's, or 130 if
+    /// it was killed.
+    ///
+    /// # Errors
+    ///
+    /// If it could not be started, or waiting for it failed.
+    pub fn run(command: &mut Command) -> io::Result<i32> {
+        if let Some(job) = startup::take("job") {
+            command.handle("job", job);
+        }
+        if let Some(tty) = startup::take("tty") {
+            command.handle("tty", tty);
+        }
+        let (process, ctl) = command.spawn()?.into_handles();
+        let process = Handle(process.into_raw_handle());
+        let ctl = Handle(ctl.into_raw_handle());
+        match wait_forwarding(process, ctl).map_err(io::Error::other)? {
+            // Clamped: a code past 255 cannot be passed on.
+            Some(code) => Ok(code.clamp(0, 255) as i32),
+            None => Ok(130),
+        }
+    }
+
+    /// Reads the child's `ctl` until it closes: whether it said `HandlesInterrupts` goes to
+    /// `handles`.
+    fn watch_ctl(ctl: Handle, handles: Arc<AtomicBool>) {
+        let mut buf = [0u8; HEADER_LEN];
+        let mut got = [Handle(0); MSG_MAX_HANDLES];
+        loop {
+            let mut info = MsgInfo::default();
+            match channel_read(ctl, &mut buf, &mut got, &mut info) {
+                Ok(()) => {
+                    for &h in &got[..(info.handles as usize).min(got.len())] {
+                        let _ = handle_close(h);
+                    }
+                    let len = (info.bytes as usize).min(buf.len());
+                    if Message::decode(&buf[..len]) == Ok(Message::HandlesInterrupts) {
+                        // Relaxed: a flag read by the interrupt thread; nothing else is
+                        // published through it.
+                        handles.store(true, Ordering::Relaxed);
+                    }
+                }
+                Err(Error::ShouldWait) => {
+                    if wait_one(ctl, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Waits for the child `process` (whose `ctl` channel's other end is `ctl`) to end,
+    /// passing Ctrl+C on: this process says it handles interrupts, and gives each to the child
+    /// (`Interrupt` on its `ctl`) if the child said it handles them, else kills it. The child's
+    /// exit code, or `None` if it was killed. Shared by `env` and `sudo`.
+    ///
+    /// # Errors
+    ///
+    /// If the wait or the status read failed (in words).
+    pub fn wait_forwarding(process: Handle, ctl: Handle) -> Result<Option<i64>, String> {
+        let handles_interrupts = Arc::new(AtomicBool::new(false));
+        let watched = Arc::clone(&handles_interrupts);
+        let _ = std::thread::Builder::new()
+            .name("ctl".into())
+            .spawn(move || watch_ctl(ctl, watched));
+        let _ = interrupt::on_interrupt(move || {
+            if handles_interrupts.load(Ordering::Relaxed) {
+                let mut msg = [0u8; HEADER_LEN];
+                if let Ok(n) = Message::Interrupt.encode(&mut msg) {
+                    let _ = channel_write(ctl, &msg[..n], &[]);
+                }
+            } else {
+                let _ = process_kill(process);
+            }
+        });
+        wait_one(process, SIG_EXITED, WAIT_FOREVER).map_err(|e| format!("wait: {e:?}"))?;
+        match process_status(process) {
+            Ok(s) if s.state == STATUS_EXITED => Ok(Some(s.code)),
+            Ok(_) => Ok(None),
+            Err(e) => Err(format!("{e:?}")),
+        }
+    }
 
     /// A connection to `/svc/accounts`, made on the first question; none if it could not be.
     #[derive(Default)]
@@ -163,28 +499,12 @@ mod sumi {
         /// Sends the request `encode` writes; the reply if its status is `OK`.
         fn ask(
             &mut self,
-            encode: impl FnOnce(&mut [u8]) -> Result<usize, sumi_proto::Status>,
+            encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
         ) -> Option<Vec<u8>> {
             let conn = self.conn()?;
             let mut req = vec![0u8; 256];
             let n = encode(&mut req).ok()?;
-            req.truncate(n);
-            let mut reply = vec![0u8; REPLY_MAX];
-            let mut handles = [Handle(0); MSG_MAX_HANDLES];
-            let info = call(
-                conn,
-                &mut req,
-                &[],
-                &mut reply,
-                &mut handles,
-                deadline_after(WAIT_NS),
-            )
-            .ok()?;
-            for &h in &handles[..(info.handles as usize).min(MSG_MAX_HANDLES)] {
-                let _ = handle_close(h);
-            }
-            reply.truncate((info.bytes as usize).min(REPLY_MAX));
-            (Header::decode(&reply).ok()?.status == OK).then_some(reply)
+            ask(conn, &mut req[..n]).ok()
         }
 
         /// The name of the user `uid` (`None`: no account, or no answer).
@@ -198,6 +518,23 @@ mod sumi {
             let key = GroupKey::Gid(gid);
             let reply = self.ask(|b| GetGroup { key }.encode(b))?;
             Some(GroupReply::decode(&reply).ok()?.name.to_owned())
+        }
+
+        /// The user this process runs as (`None`: no answer).
+        pub fn me(&mut self) -> Option<Me> {
+            let reply = self.ask(|b| AskMe.encode(b))?;
+            let user = UserReply::decode(&reply).ok()?.user;
+            Some(Me {
+                name: user.name.to_owned(),
+                uid: user.uid,
+                gid: user.gid,
+            })
+        }
+
+        /// The groups of the user `uid`, the primary first (`None`: no answer).
+        pub fn groups_of(&mut self, uid: u32) -> Option<Vec<u32>> {
+            let reply = self.ask(|b| GroupsOf { uid }.encode(b))?;
+            Some(GroupsReply::decode(&reply).ok()?.gids)
         }
     }
 

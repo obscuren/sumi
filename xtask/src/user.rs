@@ -184,34 +184,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/logind", In::All)),
     },
-    // The privilege service and its commands (plan 7d Task 5).
+    // The privilege service (plan 7d Task 5; its commands `devctl`, `passwd` and `sudo` are
+    // tools since plan 7e Task 6).
     Program {
         package: "privd",
         bin: "privd",
         toolchain: Toolchain::Std,
         embed: None,
         initrd: Some(("bin/privd", In::All)),
-    },
-    Program {
-        package: "devctl",
-        bin: "devctl",
-        toolchain: Toolchain::Std,
-        embed: None,
-        initrd: Some(("bin/devctl", In::All)),
-    },
-    Program {
-        package: "passwd",
-        bin: "passwd",
-        toolchain: Toolchain::Std,
-        embed: None,
-        initrd: Some(("bin/passwd", In::All)),
-    },
-    Program {
-        package: "sudo",
-        bin: "sudo",
-        toolchain: Toolchain::Std,
-        embed: None,
-        initrd: Some(("bin/sudo", In::All)),
     },
     // The file and text tools (plan 7e Task 5): one binary of the `tools` package each, in
     // every ramdisk (ruling L16).
@@ -326,6 +306,84 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::Std,
         embed: None,
         initrd: Some(("bin/touch", In::All)),
+    },
+    // The system tools (plan 7e Task 6), with 7d's `devctl`, `passwd` and `sudo` moved in.
+    Program {
+        package: "tools",
+        bin: "env",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/env", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "sleep",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/sleep", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "id",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/id", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "whoami",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/whoami", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "uptime",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/uptime", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "clear",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/clear", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "reset",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/reset", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "bootlog",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/bootlog", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "devctl",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/devctl", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "passwd",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/passwd", In::All)),
+    },
+    Program {
+        package: "tools",
+        bin: "sudo",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/sudo", In::All)),
     },
     Program {
         package: "testprogs",

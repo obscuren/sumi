@@ -1278,7 +1278,14 @@ fn ramfsd_is_configured() {
                 ("home".to_string(), "/home".to_string())
             ]
         );
-        assert_eq!(r.limits.frames, Some(Amount::Exact(sumi_ramfs::CAP_FRAMES)));
+        // Ruling T6-NC1: the cap it is given (`frames N`) is its `frames`, and the normal
+        // configuration's is the whole of `CAP_FRAMES`.
+        let cap = sumi_ramfs::cap_from_args(r.args.iter().map(String::as_str)).unwrap();
+        assert_eq!(r.limits.frames, Some(Amount::Exact(cap)));
+        if std::ptr::eq(config, &normal) {
+            assert_eq!(cap, sumi_ramfs::CAP_FRAMES);
+            assert!(r.args.is_empty());
+        }
         assert_eq!(r.limits.max_priority, Some(16));
         // Sized by `sumi_ramfs`'s `the_cap_holds_the_worst_case` (ruling T3-I2).
         assert_eq!(
@@ -1305,8 +1312,9 @@ fn ramfsd_is_configured() {
 /// The root job's pools under QEMU's 512 MiB (the boot logs `root job: 56 MiB kernel heap,
 /// N frames`; N shrinks as the ramdisk grows: 97031 normal, 96682 services, 96848 consoles,
 /// 96641 login at phase 7d's close; 96224 normal, 96671 services, 96837 consoles, 95832 login
-/// with Fude in the normal and login ramdisks, plan 7e Task 2), rounded down.
-const ROOT_FRAMES: u64 = 95_000;
+/// with Fude in the normal and login ramdisks, plan 7e Task 2; 95262 normal, 95738 services,
+/// 95903 consoles, 94862 login with the system tools, plan 7e Task 6), rounded down.
+const ROOT_FRAMES: u64 = 94_000;
 const ROOT_KERNEL_BYTES: u64 = 56 << 20;
 
 /// The most of the root's pools the reserves may take together (final review I1): the rest is

@@ -85,6 +85,43 @@ fn limits_of_the_cap() {
     assert_eq!(NOBODY, 65_534);
 }
 
+/// Ruling T6-NC1: `ramfsd [frames N]` runs with a cap of N frames, at most [`CAP_FRAMES`] and
+/// at least [`MIN_CAP_FRAMES`]; without the argument, with [`CAP_FRAMES`].
+#[test]
+fn cap_from_args_parses_and_refuses() {
+    assert_eq!(cap_from_args([]), Ok(CAP_FRAMES));
+    assert_eq!(cap_from_args(["frames", "62464"]), Ok(62_464));
+    assert_eq!(cap_from_args(["frames", "65536"]), Ok(CAP_FRAMES));
+    assert_eq!(cap_from_args(["frames", "16384"]), Ok(MIN_CAP_FRAMES));
+    let refused = |args: &[&str]| cap_from_args(args.iter().copied()).unwrap_err();
+    assert_eq!(
+        refused(&["frames", "65537"]),
+        "frames 65537 is more than ramfsd's cap of 65536"
+    );
+    assert_eq!(
+        refused(&["frames", "16383"]),
+        "frames 16383 is less than the 16384 ramfsd needs"
+    );
+    assert_eq!(refused(&["frames", "lots"]), "frames lots is not a number");
+    for bad in [
+        &["frames"][..],
+        &["pages", "100"],
+        &["frames", "100", "more"],
+    ] {
+        assert_eq!(refused(bad), "usage: ramfsd [frames N]", "{bad:?}");
+    }
+}
+
+/// Ruling T6-NC1: the quota and the service's total follow the cap it runs with.
+#[test]
+fn limits_follow_the_cap_run_with() {
+    let l = Limits::of_cap(62_464);
+    assert_eq!(l.user_bytes, 61 << 20, "a quarter of 244 MiB");
+    assert_eq!(l.total_bytes, 183 << 20);
+    assert_eq!(l.user_nodes_reachable(), (61 << 20) / (NODE_COST + 1));
+    assert_eq!(l.user_inodes, USER_INODES);
+}
+
 #[test]
 fn check_follows_the_unix_rules() {
     let mut fs = Fs::new(SMALL);
@@ -930,11 +967,15 @@ fn costs_cover_the_maps() {
 /// drawn down elsewhere gives `NO_SPACE` too).
 #[test]
 fn the_cap_holds_the_worst_case() {
+    // At every cap `ramfsd` may run with (ruling T6-NC1): the ends of the range checked.
+    for frames in [MIN_CAP_FRAMES, CAP_FRAMES] {
+        let l = Limits::of_cap(frames);
+        let cap = frames * PAGE as u64;
+        let slack = l.total_bytes / 4;
+        let need = l.total_bytes + START_BYTES + HEAP_PROBE as u64 + slack;
+        assert!(need <= cap, "{need} bytes needed, a cap of {cap}");
+    }
     let l = Limits::of_cap(CAP_FRAMES);
-    let cap = CAP_FRAMES * PAGE as u64;
-    let slack = l.total_bytes / 4;
-    let need = l.total_bytes + START_BYTES + HEAP_PROBE as u64 + slack;
-    assert!(need <= cap, "{need} bytes needed, a cap of {cap}");
     let reserve = RESERVE_FRAMES * PAGE as u64;
     assert!(
         START_BYTES + HEAP_PROBE as u64 <= reserve,

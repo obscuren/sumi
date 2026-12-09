@@ -1215,7 +1215,7 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     // Plan 7d Task 3: homes for root, `test`, `guest` and `shelltest` (plan 7e, ruling L24).
     qemu::Step::Seen {
         tag: "ramfsd",
-        text: "4 homes; 64 MiB and at most 43662 files per user",
+        text: "4 homes; 61 MiB and at most 41615 files per user",
     },
     // Plan 7d Task 2: the verify connection, and the hash file hidden.
     qemu::Step::Seen {
@@ -1438,13 +1438,18 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "dispd",
         text: "screen 3 user guest",
     },
-    // Invariant F2: `guest` fills its quarter (64 MiB of `ramfsd`'s 256) and is refused there.
+    // Invariant F2: `guest` fills its quarter (61 MiB of `ramfsd`'s 244 here, ruling T6-NC1)
+    // and is refused there, with the machine's room left (`filler` fails below 1 MiB).
     qemu::Step::Type("filler\n"),
     qemu::Step::ExpectAtMost {
         tag: "checker",
         text: "filler  stopped at",
-        max: 64,
+        max: 61,
         warn: None,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "filler  machine room",
     },
     qemu::Step::Seen {
         tag: "ramfsd",
@@ -1853,7 +1858,7 @@ const FUDE_LOGIN: &[qemu::Step] = &[
     },
     qemu::Step::Seen {
         tag: "ramfsd",
-        text: "4 homes; 64 MiB and at most 43662 files per user",
+        text: "4 homes; 61 MiB and at most 41615 files per user",
     },
     qemu::Step::Expect {
         tag: "dispd",
@@ -2051,6 +2056,65 @@ const FUDE_SHELL: &[qemu::Step] = &[
         tag: "checker",
         text: "fg.out: 130",
     },
+    // Plan 7e Task 6: the system tools. `id` and `whoami` ask `/svc/accounts` who the session
+    // is (ruling L24 (c): `shelltest`, in `admin`, gid 10).
+    qemu::Step::Type("id > /tmp/id.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "id.out: uid=1002(shelltest) gid=1002(shelltest) groups=1002(shelltest),10(admin)",
+    },
+    qemu::Step::Type("whoami > /tmp/who.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "who.out: shelltest",
+    },
+    // Ruling L21: in a view without `/dev/rtc0` `std`'s `SystemTime` falls back to 1970 plus
+    // the time since boot, without an error (the first `std` program that reads the time).
+    qemu::Step::Type("only /tmp -- uptime > /tmp/up.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "up.out: Thu 1 Jan 1970 00:0",
+    },
+    // `env` runs its command (with its own flags: ruling T5-C7) in its job, with the change.
+    qemu::Step::Type("env FUDE_T6=set env | grep FUDE_T6 > /tmp/env.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "env.out: FUDE_T6=set",
+    },
+    qemu::Step::Type("sleep 0.5 && echo slept > /tmp/sl.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "sl.out: slept",
+    },
+    // Ruling L20: 7d's restart case typed into Fude by `shelltest` (in `admin`: the policy asks
+    // for the password in `dispd`'s box, which takes the keys of screen 2). `checker` reads the
+    // file on its own time, so its line may come before `devd`'s and `dispd`'s: an `Await`.
+    qemu::Step::Type("devctl restart i8042 > /tmp/dc.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "devices.restart i8042 for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "devd",
+        text: "i8042 crashed (",
+    },
+    qemu::Step::Expect {
+        tag: "devd",
+        text: "i8042 → /dev/kbd0",
+    },
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "keyboard open again",
+    },
+    qemu::Step::Await {
+        tag: "checker",
+        text: "dc.out: restarted i8042",
+    },
 ];
 
 /// The `fude-pipes` boot's command lines: pipelines, redirections through pumps, Fude started
@@ -2170,6 +2234,46 @@ const FUDE_PIPES: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "only2.out: x",
+    },
+    // Plan 7e Task 6: `bootlog` prints the log screen's rows from `/svc/log`. First plan 7d's
+    // wrong password, on console 3 (as `guest`, so `shelltest`'s checks are not held back by
+    // its rate limit): `bootlog --level warn` has its one `login incorrect` line, and no `ok`
+    // row (ruling L18: `ok`'s level is above `warn`'s, and rows end in `\n`, so `$` matches).
+    qemu::Step::Await {
+        tag: "dispd",
+        text: "screen 3 mark login",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f3"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 3 matches its buffer",
+    },
+    qemu::Step::Type("guest\n"),
+    qemu::Step::Type("wrong\n"),
+    qemu::Step::Expect {
+        tag: "logind",
+        text: "login incorrect for guest on 3",
+    },
+    qemu::Step::Monitor("sendkey ctrl-alt-f2"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    },
+    qemu::Step::Type("bootlog --level warn | grep -c 'login incorrect' > /tmp/bl.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "bl.out: 1",
+    },
+    qemu::Step::Type("bootlog --level warn | grep -c ' ok$' > /tmp/bl2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "bl2.out: 0",
+    },
+    // Ruling L19: no panic in the last boot (none: this is QEMU's first).
+    qemu::Step::Type("bootlog --panic > /tmp/panic.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "panic.out: no panic report",
     },
 ];
 
@@ -3193,9 +3297,12 @@ mod tests {
     }
 
     /// Each fude boot (ruling L25) types only after console 2's dialogue holds its input, only
-    /// keys QEMU can send, and each command line only after the previous line's `checker`
-    /// result (ruling L13); it logs `shelltest` in, whose shell is Fude (L24), and ends with
-    /// `exit` ending the session.
+    /// keys QEMU can send, and each command line into Fude only after the previous line's
+    /// `checker` result (ruling L13; an `Await` is a result too, since the steps after it wait
+    /// for it); it logs `shelltest` in, whose shell is Fude (L24), and ends with `exit` ending
+    /// the session. Keys that go elsewhere are not Fude's lines (plan 7e Task 6): a line typed
+    /// while another console is in front (its login dialogue), and the one line typed into
+    /// `dispd`'s admin box once it is up (`prompt on 2`).
     #[test]
     fn the_fude_boots_type_what_they_can() {
         let count = pipeline_count();
@@ -3209,6 +3316,9 @@ mod tests {
         let mut marked = false;
         let mut logged_in = false;
         let mut answered = true;
+        // The console in front, and whether the admin box takes the next line.
+        let mut front = 2;
+        let mut boxed = false;
         for step in script {
             match step {
                 qemu::Step::Await {
@@ -3219,11 +3329,23 @@ mod tests {
                     tag: "logind",
                     text: "shelltest logged in on 2 (session 1)",
                 } => logged_in = true,
-                qemu::Step::Expect { tag: "checker", .. } => answered = true,
+                qemu::Step::Expect { tag: "checker", .. }
+                | qemu::Step::Await { tag: "checker", .. } => answered = true,
+                qemu::Step::Expect { tag: "dispd", text } if text.starts_with("prompt on 2") => {
+                    boxed = true;
+                }
+                qemu::Step::Monitor(keys) => {
+                    if let Some(n) = keys.strip_prefix("sendkey ctrl-alt-f") {
+                        front = n.parse().unwrap_or(0);
+                    }
+                }
                 qemu::Step::Type(text) => {
                     assert!(marked, "{text:?} typed before the dialogue");
                     assert!(qemu::type_keys(text).is_ok(), "{text:?}");
-                    if logged_in {
+                    if boxed {
+                        assert!(text.ends_with('\n'), "{text:?}: one line for the box");
+                        boxed = false;
+                    } else if logged_in && front == 2 {
                         assert!(answered, "{text:?} typed before the last line's answer");
                         answered = false;
                     }
