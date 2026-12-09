@@ -24,13 +24,13 @@
 //!    T6-NC1; a bad argument is logged and it ends with 2) in bytes, pages and nodes' metadata
 //!    both, and 65 536 nodes (about 43 660 reachable in a 64 MiB quarter); past it the answer
 //!    is `NO_SPACE` (invariant F2). The first time a user reaches it is logged, with how much
-//!    more the heap could get then (`uid N is out of room; the heap can grow M KiB more`, at
-//!    most 32 MiB measured; ruling T6-NC1). Before each
-//!    open, and each request that can grow the heap (`sumi_ramfs::needs_heap_room`), the
-//!    heap's room is probed (`sumi_ramfs::heap_room`): a
-//!    heap that cannot grow answers `NO_SPACE` rather than aborting the service (ruling
-//!    T3-I2), and still serves `Unlink`, `SetSize`, `SetMode`, `Sync` and `Stat`, so space can
-//!    be given back (task 3 re-review N2).
+//!    more the heap could get then (`uid N is out of room; the heap can grow M KiB more`, or
+//!    `4096 KiB or more`: `sumi_ramfs::probe_room` takes at most 4 MiB and gives it back at
+//!    once; rulings T6-NC1, T6-I1). Before each open, and each request that can grow the
+//!    heap (`sumi_ramfs::needs_heap_room`), the heap's room is probed
+//!    (`sumi_ramfs::heap_room`): a heap that cannot grow answers `NO_SPACE` rather than
+//!    aborting the service (ruling T3-I2), and still serves `Unlink`, `SetSize`, `SetMode`,
+//!    `Sync` and `Stat`, so space can be given back (task 3 re-review N2).
 //!
 //! Requests: a directory connection answers `ReadDir`, `Stat`, `Mkdir`, `Unlink`, `Rename` and
 //! `SetMode`; a file connection `Stat`, `Read` (if it was opened by someone who may read),
@@ -51,7 +51,9 @@ use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{
     BAD_MESSAGE, NO_SPACE, NOT_DIR, NOT_FOUND, OK, Status, UNSUPPORTED, from_error, kind,
 };
-use sumi_ramfs::{Fs, Ino, Limits, Who, cap_from_args, heap_room, needs_heap_room};
+use sumi_ramfs::{
+    Fs, Ino, Limits, Room, Who, cap_from_args, heap_room, needs_heap_room, probe_room,
+};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
     Error, Handle, MsgInfo, bootstrap, deadline_after, debug_format, debug_write, handle_close, ns,
@@ -152,9 +154,11 @@ impl Ramfsd {
     /// so the quota, not the machine, refused it).
     fn out_of_room(&mut self, uid: u32) {
         if self.warned.insert(uid) {
-            let kib = heap_can_grow() >> 10;
+            // At most 4 MiB, given back at once, and nothing allocated (ruling T6-I1).
+            let room = probe_room(|size| vmo_create(size).ok(), |h| close(&[h]));
             self.say(format_args!(
-                "uid {uid} is out of room; the heap can grow {kib} KiB more"
+                "uid {uid} is out of room; the heap can grow {} more",
+                Room(room)
             ));
         }
     }
@@ -363,24 +367,6 @@ impl Handler for Ramfsd {
     fn closed(&mut self, conn: u64) {
         self.conns.remove(&conn);
     }
-}
-
-/// What more the heap could get now, at most 32 MiB: memory objects of 256 KiB made in this
-/// job (as the heap grows) until one is refused, then given back (ruling T6-NC1). Run once per
-/// user that runs out of room.
-fn heap_can_grow() -> u64 {
-    const STEP: u64 = 256 << 10;
-    const MOST: u64 = 32 << 20;
-    let mut held = Vec::with_capacity((MOST / STEP) as usize);
-    while (held.len() as u64) * STEP < MOST {
-        match vmo_create(STEP) {
-            Ok(h) => held.push(h),
-            Err(_) => break,
-        }
-    }
-    let room = held.len() as u64 * STEP;
-    close(&held);
-    room
 }
 
 /// Reads the wall clock once, after waiting for `/dev/rtc0` (std keeps its first reading).

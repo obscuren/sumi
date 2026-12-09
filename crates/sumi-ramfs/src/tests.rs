@@ -112,6 +112,48 @@ fn cap_from_args_parses_and_refuses() {
     }
 }
 
+/// Ruling T6-I1: the room probe takes at most [`ROOM_PROBE_MOST`] (4 MiB) in
+/// [`ROOM_PROBE_STEP`] objects, gives back every one it made, and says "or more" when full.
+#[test]
+fn room_probe_is_bounded_and_given_back() {
+    use std::cell::RefCell;
+    use std::format;
+    assert_eq!(ROOM_PROBE_MOST, 4 << 20);
+    assert_eq!(ROOM_PROBE_STEP, 256 << 10);
+    // The machine never refuses: the probe stops at its most.
+    let (made, freed) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+    let room = probe_room(
+        |size| {
+            made.borrow_mut().push(size);
+            Some(made.borrow().len())
+        },
+        |h| freed.borrow_mut().push(h),
+    );
+    assert_eq!(room, ROOM_PROBE_MOST);
+    assert_eq!(made.borrow().len(), 16);
+    assert!(made.borrow().iter().all(|&size| size == ROOM_PROBE_STEP));
+    let mut freed = freed.into_inner();
+    freed.sort();
+    assert_eq!(
+        freed,
+        (1..=16).collect::<Vec<_>>(),
+        "every object given back"
+    );
+    assert_eq!(format!("{}", Room(room)), "4096 KiB or more");
+    // Refused at the fourth: three made, three given back.
+    let (made, freed) = (RefCell::new(0), RefCell::new(0));
+    let room = probe_room(
+        |_| {
+            *made.borrow_mut() += 1;
+            (*made.borrow() < 4).then_some(())
+        },
+        |()| *freed.borrow_mut() += 1,
+    );
+    assert_eq!((room, *made.borrow(), *freed.borrow()), (768 << 10, 4, 3));
+    assert_eq!(format!("{}", Room(room)), "768 KiB");
+    assert_eq!(format!("{}", Room(0)), "0 KiB");
+}
+
 /// Ruling T6-NC1: the quota and the service's total follow the cap it runs with.
 #[test]
 fn limits_follow_the_cap_run_with() {

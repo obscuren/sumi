@@ -261,6 +261,53 @@ pub fn needs_heap_room(kind: u32, ordinal: u32) -> bool {
     }
 }
 
+/// The most `ramfsd`'s room probe ([`probe_room`]) takes, 4 MiB: enough for the login boot's
+/// checks (it fails under 1 MiB of room and warns under 2), and little enough that it can
+/// empty the machine's pool only when that is within 4 MiB of empty already (ruling T6-I1).
+pub const ROOM_PROBE_MOST: u64 = 4 << 20;
+/// The memory objects [`probe_room`] makes.
+pub const ROOM_PROBE_STEP: u64 = 256 << 10;
+const ROOM_PROBE_SLOTS: usize = (ROOM_PROBE_MOST / ROOM_PROBE_STEP) as usize;
+
+/// How much more the heap could get now, up to [`ROOM_PROBE_MOST`] (ruling T6-NC1, T6-I1):
+/// `make` is asked for objects of [`ROOM_PROBE_STEP`] bytes until it refuses (`None`) or the
+/// most is held, then each is given to `release` at once. It allocates nothing itself (the
+/// objects are kept on the stack): it runs when the heap may be unable to grow. `ramfsd` makes
+/// memory objects in its own job, as its heap grows.
+pub fn probe_room<H: Copy>(
+    mut make: impl FnMut(u64) -> Option<H>,
+    mut release: impl FnMut(H),
+) -> u64 {
+    let mut held: [Option<H>; ROOM_PROBE_SLOTS] = [None; ROOM_PROBE_SLOTS];
+    let mut count = 0;
+    while count < ROOM_PROBE_SLOTS {
+        let Some(h) = make(ROOM_PROBE_STEP) else {
+            break;
+        };
+        held[count] = Some(h);
+        count += 1;
+    }
+    for h in held.into_iter().flatten() {
+        release(h);
+    }
+    count as u64 * ROOM_PROBE_STEP
+}
+
+/// [`probe_room`]'s bytes as the log says them: `768 KiB`, or at the probe's most `4096 KiB or
+/// more` (the number first, for the login boot's `ExpectAtLeast`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room(pub u64);
+
+impl core::fmt::Display for Room {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} KiB", self.0 >> 10)?;
+        if self.0 >= ROOM_PROBE_MOST {
+            f.write_str(" or more")?;
+        }
+        Ok(())
+    }
+}
+
 /// Whether the heap has room to grow by [`HEAP_PROBE`] (asked for and given back at once), else
 /// `NO_SPACE`: called before each change that may grow it, so the small allocations that follow
 /// (which cannot fail softly) are served from the block just given back.
