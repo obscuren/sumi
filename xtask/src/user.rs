@@ -17,9 +17,11 @@ enum In {
     Services,
     /// Only the consoles boot's (its test programs).
     Consoles,
-    /// Only the login boot's (its test programs; plan 7d, ruling K8).
+    /// Only the login boot's (its test programs; plan 7d, ruling K8), and the Doom boot's,
+    /// which is the login boot's with Doom added (plan 7.5 ruling 75-L11).
     Login,
-    /// The ramdisks people log in to: the shipped one and the login boot's (plan 7e: Fude).
+    /// The ramdisks people log in to: the shipped one, the login boot's and the Doom boot's
+    /// (plan 7e: Fude).
     Sessions,
 }
 
@@ -30,8 +32,8 @@ impl In {
             In::All => true,
             In::Services => ramdisk == Ramdisk::Services,
             In::Consoles => ramdisk == Ramdisk::Consoles,
-            In::Login => ramdisk == Ramdisk::Login,
-            In::Sessions => matches!(ramdisk, Ramdisk::Normal | Ramdisk::Login),
+            In::Login => matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom),
+            In::Sessions => matches!(ramdisk, Ramdisk::Normal | Ramdisk::Login | Ramdisk::Doom),
         }
     }
 }
@@ -896,6 +898,21 @@ const PROGRAMS: &[Program] = &[
     },
 ];
 
+/// Whether the ramdisk `ramdisk` gets Doom (`/boot/bin/doom`, built from the fetched source,
+/// and the owner's WAD under `/boot/share/doom/`; plan 7.5 Task 3) when Doom is configured:
+/// the Doom boot's always, the normal one only when built `local`ly (`cargo xtask build`,
+/// `run`, `screenshot`; ruling 75-L11), never a test image of another boot, whose room it
+/// would take (invariant T6: an image with Doom in it is a local build only). Doom is not in
+/// [`PROGRAMS`] (nothing of it is in the repository but `doom-sumi`) and not in
+/// [`bin_names`].
+pub fn doom_in(ramdisk: Ramdisk, local: bool) -> bool {
+    match ramdisk {
+        Ramdisk::Doom => true,
+        Ramdisk::Normal => local,
+        Ramdisk::Services | Ramdisk::Consoles | Ramdisk::Login => false,
+    }
+}
+
 /// The names of the programs `ramdisk` holds in its `bin/` folder (`/boot/bin` on Sumi),
 /// sorted: what `ls /boot/bin` lists (plan 7e Task 5's pipeline count, ruling L16).
 pub fn bin_names(ramdisk: Ramdisk) -> Vec<&'static str> {
@@ -943,10 +960,10 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
     if !c.is_empty() {
         let toolchain = crate::std_toolchain::ensure(root)?;
         let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
-        let posix = crate::c::build_posix(root, &toolchain)?;
+        let posix = crate::c::build_rust_lib(root, &toolchain, crate::c::POSIX)?;
         for p in &c {
             let sources = crate::c::sources(&root.join(p.package))?;
-            let elf = crate::c::build_c(root, &sysroot, p.bin, &sources, &posix)?;
+            let elf = crate::c::build_c(root, &sysroot, p.bin, &sources, &posix, &[])?;
             built.add(
                 &[*p],
                 elf.parent().expect("in target/user-c/bin"),
@@ -1103,6 +1120,27 @@ mod tests {
         for other in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
             assert_eq!(chello.in_ramdisk(other), None);
         }
+    }
+
+    /// Plan 7.5 Task 3 (ruling 75-L11, invariant T6): Doom goes into the Doom boot's image and
+    /// the normal image of a local build, and nowhere else; the Doom boot's image holds every
+    /// program the login boot's does (its script logs in as the login boot's does).
+    #[test]
+    fn doom_only_in_local_images() {
+        assert!(doom_in(Ramdisk::Doom, false) && doom_in(Ramdisk::Doom, true));
+        assert!(doom_in(Ramdisk::Normal, true) && !doom_in(Ramdisk::Normal, false));
+        for other in [Ramdisk::Services, Ramdisk::Consoles, Ramdisk::Login] {
+            assert!(!doom_in(other, true) && !doom_in(other, false), "{other:?}");
+        }
+        for p in PROGRAMS {
+            assert_eq!(
+                p.in_ramdisk(Ramdisk::Login),
+                p.in_ramdisk(Ramdisk::Doom),
+                "{}",
+                p.bin
+            );
+        }
+        assert_eq!(bin_names(Ramdisk::Doom), bin_names(Ramdisk::Login));
     }
 
     #[test]

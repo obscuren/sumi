@@ -506,6 +506,70 @@ Against the targets: a ×6 frame 3.7 ms (target ≤ 20 ms), a full-screen scroll
 **Found in phase 6**: the console font has no glyph for `→` or `…`, which `fudebako` and `devdemo` log (`fudebako  i8042 → /dev/kbd0 /dev/mouse0`, `devdemo  blk0: 8192 sectors, sector 0 "SUMI…"`): the framebuffer shows a replacement mark; serial shows them. **Consoles (7c) have both glyphs; the kernel's boot font still does not.**
 
 
+## Phase 7.5: the C library and Doom
+
+**What phase 7.5 built** (branch `phase7`, 2026-12-09), C programs on Sumi, and Doom as the first heavy one. No kernel change, no new system call, object or ABI (consoles spec §18.3):
+- Carried first, 7e's four minors (00dec79): `only` says how to give a variable, `always` refuses a builtin, an `only` over a rule says so, and the labels in the notes.
+- Task 1, a musl sysroot (03c197f, 52ae217). **musl v1.2.6**, the tag's commit `9fa28ece75d8a2191de7c5bb53bed224c5947417` (2026-03-20), vendored byte for byte under `third_party/musl` (tree `327fcb21f2dab7b27c3c8b11f74c04fe13883526`; the clone's own HEAD is 73 commits past the tag and is not used, ruling 75-L7). Sumi's changes are in the next commit: `SUMI.md`, `arch/x86_64/syscall_arch.h` (every call goes to one hook, `__sumi_syscall`) and six files in `sumi/` in place of musl's six assembly files that contain a `syscall`. `cargo xtask musl` builds `target/musl/{include,lib/libc.a}` with clang, deterministically and offline, and `no_raw_syscalls` checks the disassembly (invariant T5); `cargo xtask doctor` checks the prerequisites.
+- Task 2, `sumi-posix` and the first C program (9ece22b). `user-std/sumi-posix` is the Rust layer under the hook: the start file (`_start`, the start-up message to argc/argv/envp and an auxiliary vector, a 1 MiB stack of its own with a guard page), a descriptor table (P5), anonymous `mmap` over one memory object per mapping (ruling 75-L3), and the Linux calls musl makes (P4). `xtask/src/c.rs` links C programs static and non-PIE with `third_party/musl/sumi/c.ld` and checks each ELF. `chello` (`user/c/hello`) is in the login image and the `fude` boot.
+  - **Chello's traced call list** (`SUMI_POSIX_TRACE=1`, first use): 158 arch_prctl, 218 set_tid_address, 16 ioctl, 20 writev, 2 open, 12 brk, 9 mmap, 10 mprotect, 0 read, 3 close, 11 munmap, 231 exit_group.
+- Task 3, Doom on a borrowed screen (62cecb7). **doomgeneric at commit `e257a09527062bfb986b6e5e0780839b6cbd5b71`** (GPL-2.0), fetched by `cargo xtask fetch-doom [--from]` into the git-ignored `third_party-fetched/`; the WAD is the owner's, named in `conf/doom.local` (invariant T6: neither enters the repository, and images that hold them are local only). `user-std/doom-sumi` is one staticlib with Doom's `main` and the platform functions over the 7c borrow protocol (320x200, x6 at 1920x1200; keys as HID usages; the screen given back on quit, take-back or crash). The Doom boot is its own image and runs in `cargo xtask test` only when Doom is configured (otherwise it says "doom skipped").
+  - **Doom's traced call list** (first use): 158 arch_prctl, 218 set_tid_address, 9 mmap, 12 brk, 10 mprotect, 16 ioctl, 20 writev, 83 mkdir, 2 open, 3 close, 11 munmap, 8 lseek, 19 readv, 35 nanosleep, 1 write, 231 exit_group. Nothing unanswered.
+- Task 4, this section, the invariants' "As of" line, and the by-eye check of the Doom boot's dumps.
+- **What C programs still lack.** Threads (`clone` answers ENOSYS), `fork`/`vfork`, `exec`, signals (`rt_sigaction` and `rt_sigprocmask` are accepted and do nothing), sockets, `poll`/`select`, real terminals (`isatty` is false everywhere, `ioctl` is ENOTTY), `mmap` of files and `MAP_FIXED`, and `long double complex` products (`__mulxc3`). Threads and signals are phase 13's. Static, non-PIE only, with a loader-less start (L1, L2).
+- **Phase 7.5 as built**: musl and the Rust layer under it make C programs run, and Doom runs in the console's borrowed screen. The reviews of Tasks 1 and 2 found nothing Critical or Important; their Minors are listed below.
+
+**Found in plan 7.5** (branch `phase7`, 2026-12-09)
+
+*From the owner (2026-12-09), after 7.5 and before 7.6:*
+- **Open: a dynamic loader (PIE / `ET_DYN`).** C programs are linked static and non-PIE at a fixed address (L1), with `c.ld` mapping the headers so `AT_PHDR` works (L2). Both are stopgaps until Sumi can load a position-independent program (and, later, a shared library); until then `c.ld` and the non-PIE link are marked "intermediate" in their files.
+- **Open: a talk about the stack, for any program.** L15 gives a C program a 1 MiB stack that the start file maps (with an unmapped guard page below it); that size is provisional until the talk. The talk also covers the 64 KiB kernel-given main stack of a `std` program (see "Found in plan 7b") and deep recursion generally.
+- **Open: terminal (tty) handles.** Give a console job a terminal handle, which gives: a real `isatty` and `termios` (today `ioctl` is ENOTTY for every descriptor, so musl's `isatty` is false and `TIOCGWINSZ` fails), a script's `read -s` and `read -n`, `std`'s `is_terminal`, and the window size.
+- **Planning note:** 7.6 (the editor, `kibi`, with TCC) is expected to be mostly a fix wave, chosen from what is open here and in the lists above.
+
+*From Task 2 (`sumi-posix`):*
+- **Open (L3): pages freed from the middle of a mapping stay committed** until the whole mapping is unmapped. One memory object is made per `mmap`, so a partial `munmap` only marks the pages free; a program that maps one large region and frees most of it keeps the memory charged.
+- **Open, must change before C threads: the global lock is held across blocking calls.** `sys.rs`'s one POSIX lock covers a whole call, `stream_read`, `stream_write` and `nanosleep` included (all wait forever). With one thread that is correct, and `tty()` is lock-free. A second thread, or a call that re-enters the hook, would block for good because the futex mutex is not reentrant (Task 2 review M2).
+- **Open: no `__mulxc3`** (`long double complex` multiplication does not link; `__muldc3` and `__mulsc3` come from `compiler_builtins` in `libsumi_posix.a`). Doom does not use it.
+- **Open: the Sumi-only code has had no clippy run** (`user-std/sumi-posix/src/sys.rs` and the `start` entry are `cfg(target_os = "sumi")`, and the pinned nightly has no clippy).
+- **Open: call paths never run on Sumi.** `rename`, `unlink`, `access`, `lseek` (Doom's does run), `nanosleep` (Doom's does), `getrandom` and the clocks are host-tested over a fake system; `mkdir` and `unlink` through `dir_request` have only Doom's one `mkdir` in a boot.
+- **Open: the trace's `say()` before `main`** (the stack-failure message) would itself be counted as a call when tracing is on. Cosmetic.
+
+*From Task 3 (Doom), its report's concerns:*
+- **Open: the take-back path in Doom is unexercised.** On take-back the job ends with 130 (Fude's kill, right after `console2 screen taken back`), not through Doom's own exit 1 on a closed borrow channel (75-L21), so that code is compiled but no boot runs it. The boot checks only that the shell goes on.
+- **Open: the crash window is broad.** The Doom boot allows `killed by #` between its `Allow` and `Forbid`, for any process, not only `doom`. Any other fault in that window would pass as long as `Seen user doom: killed by #PF` also appears. The take-back and crash exit statuses (130, 137) are not matched.
+- **Open: the suite reads the owner's WAD** (75-L19: a stated departure from the accounts rule; `conf/doom.local` holds a path, no secret). The suite therefore differs by machine, and says so ("doom skipped").
+- **Open: Doom's C is built with `-w`**, so upstream's warnings are silenced and have not been reviewed.
+- **Open: doomgeneric never writes its configuration** (`SaveDefaultCollection` is `#if ORIGCODE`): settings and key bindings are not kept. The boot checks `/tmp/.savegame` (the `mkdir` through L16) instead of `.default.cfg`.
+- **Open: the exit-status lines are `SeenAfter` steps**, not ordered `Expect`s, because the shell's status line races `front 2 matches its buffer`.
+
+*From the reviews (the deferred Minors; the final review will triage them, so all are Open here; Task 1 is `task-1-review.md`, Task 2 `task-2-review.md`, in the stage's SDD folder):*
+- **Task 1:**
+  - M1: `sumi/thread/__unmapself.c`'s 256-byte static stack is too small for a Rust hook's `munmap` and `exit` path; the hook's contract in `SUMI.md` should say so, or the stack grows, when threads come.
+  - M2: `musl.rs`'s `check` does not compare the number of disassembled members with the archive's.
+  - M3: T5's first half (pinned to the tag) is checked by hand against the fetched clone; record the tree id or add a host test.
+  - M4: `clone.c`'s flag mask lacks `CLONE_PIDFD`.
+  - M5: SUMI.md should say the auxiliary vector must leave out `AT_SYSINFO_EHDR` (done in code and tested; the doc line is missing).
+  - M6: `only P -- V=1 W=2 ./prog`'s hint names only the first assignment.
+  - M7: `always` checks for a non-program only when the rule is defined, so a function or alias defined later leaves a rule that never applies.
+  - M8: two line anchors in N2's *Where*; M9: a no-op `let _ = Path::new("")` in a `musl.rs` test.
+- **Task 2:**
+  - M1: the offset update in `read_one`, `write_one` and `lseek` happens after `Table::end`, a latent hole in P5 once threads come (or narrow P5's wording).
+  - M3: `rt_sigaction` and `rt_sigprocmask` do not require `sigsetsize == 8`.
+  - M4: the warned and traced number sets are unbounded.
+  - M5: unchecked `u64` pointer arithmetic on C's values (`checked_add`, EFAULT).
+  - M6: `user()` hands out `&mut [u8]` over C memory without ruling out aliasing, and a bad pointer on a file read crashes the program.
+  - M7: `access` ignores its mode.
+  - M8: `O_RDONLY|O_CREAT` always asks for write, refused on a read-only view.
+  - M9: the stack canary seed can silently be all zeros.
+  - M10: some new tests had no RED step.
+  - M11: a doc comment sits on the wrong test in `xtask/src/user.rs`.
+  - M12: a no-op `let _ = self.strings.len();` in `Vector::argv`.
+  - M13: `munmap` scans every mapping below its end.
+  - M14: `doctor` does not check for `rust-lld`.
+  - M15: Fude's `launcher.rs` host test prints `error: exec: i/o error: unsupported` (check it is in the recorded baseline).
+- **Task 3's review** (another reviewer's) is not listed here; its findings go to the final wave and this section when it is closed.
+
 ## Phase 16: real hardware
 
 **Carried from phase 5** (QEMU TCG does not model these):

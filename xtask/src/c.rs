@@ -5,9 +5,9 @@
 //! `__sumi_syscall` and the Rust it needs, `compiler_builtins` included (which gives `libc.a`
 //! its `__muldc3` and `__mulsc3`).
 //!
-//! - [`build_posix`]: `sumi-posix` for `x86_64-unknown-sumi`, `no_std` on `core` and `alloc`
-//!   (ruling 75-L6), small (`opt-level = "z"`, one codegen unit: ruling 75-L10), into
-//!   `target/user-c`.
+//! - [`build_rust_lib`]: `sumi-posix` (or Doom's `doom-sumi` over it, Task 3) for
+//!   `x86_64-unknown-sumi`, `no_std` on `core` and `alloc` (ruling 75-L6), small
+//!   (`opt-level = "z"`, one codegen unit: ruling 75-L10), into `target/user-c`.
 //! - [`build_c`]: one program, from its `.c` files, into `target/user-c/bin/<name>`, with
 //!   `third_party/musl/sumi/c.ld`, then [`check_elf`] on it.
 
@@ -43,10 +43,15 @@ pub const C_FLAGS: &[&str] = &[
     "-fdata-sections",
 ];
 
-/// The cargo command that builds `libsumi_posix.a` with `toolchain`'s copy of the pinned
-/// nightly (the `std` programs' build, [`crate::std_toolchain`], with `core` and `alloc` only
-/// and no `compiler-builtins-mem`: musl's `memcpy` and `memset` serve the Rust code).
-pub fn posix_command(root: &Path, toolchain: &Toolchain) -> Command {
+/// The Rust library of `sumi-posix` (plan 7.5 Task 2), under every C program but Doom.
+pub const POSIX: &str = "sumi-posix";
+
+/// The cargo command that builds the Rust library `package` of `user-std` (`sumi-posix`, or a
+/// C program's own over it: Task 3's `doom-sumi`) as a static library, with `toolchain`'s copy
+/// of the pinned nightly (the `std` programs' build, [`crate::std_toolchain`], with `core` and
+/// `alloc` only and no `compiler-builtins-mem`: musl's `memcpy` and `memset` serve the Rust
+/// code).
+pub fn rust_lib_command(root: &Path, toolchain: &Toolchain, package: &str) -> Command {
     let mut cmd = Command::new("rustup");
     cmd.current_dir(root)
         .args(["run", &toolchain.nightly, "cargo", "build"])
@@ -54,7 +59,7 @@ pub fn posix_command(root: &Path, toolchain: &Toolchain) -> Command {
         .arg("-Zbuild-std=core,alloc")
         .args(["--release", "--target", TARGET_JSON])
         .args(["--manifest-path", "user-std/Cargo.toml"])
-        .args(["-p", "sumi-posix", "--lib"])
+        .args(["-p", package, "--lib"])
         .args(["--target-dir", OUT])
         .env("RUSTC", toolchain.rustc())
         .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "z")
@@ -68,19 +73,27 @@ pub fn posix_command(root: &Path, toolchain: &Toolchain) -> Command {
     cmd
 }
 
-/// Builds `libsumi_posix.a`; its path.
-pub fn build_posix(root: &Path, toolchain: &Toolchain) -> Result<PathBuf, String> {
-    run(&mut posix_command(root, toolchain))?;
+/// Builds the static library of the `user-std` package `package` ([`rust_lib_command`]); its
+/// path (`lib<package, `-` as `_`>.a`).
+pub fn build_rust_lib(
+    root: &Path,
+    toolchain: &Toolchain,
+    package: &str,
+) -> Result<PathBuf, String> {
+    run(&mut rust_lib_command(root, toolchain, package))?;
     Ok(root
         .join(OUT)
-        .join("x86_64-unknown-sumi/release/libsumi_posix.a"))
+        .join("x86_64-unknown-sumi/release")
+        .join(format!("lib{}.a", package.replace('-', "_"))))
 }
 
-/// The clang command that compiles `source` into `object`, against the headers `include`.
-pub fn compile_command(source: &Path, object: &Path, include: &Path) -> Command {
+/// The clang command that compiles `source` into `object`, against the headers `include`,
+/// with [`C_FLAGS`] and then the program's own `extra` flags (Doom's defines).
+pub fn compile_command(source: &Path, object: &Path, include: &Path, extra: &[&str]) -> Command {
     let mut cmd = Command::new(CLANG);
     cmd.arg(format!("--target={C_TARGET}"))
         .args(C_FLAGS)
+        .args(extra)
         .arg("-isystem")
         .arg(include)
         .arg("-c")
@@ -114,15 +127,16 @@ pub fn link_command(
     cmd
 }
 
-/// Builds the C program `name` from `sources` over musl's `sysroot` and `rust_lib` (the
-/// Rust library linked under musl: `libsumi_posix.a`, or a program's own staticlib over it);
-/// its ELF, checked ([`check_elf`]).
+/// Builds the C program `name` from `sources` (compiled with [`C_FLAGS`] and `extra`, several
+/// at once) over musl's `sysroot` and `rust_lib` (the Rust library linked under musl:
+/// `libsumi_posix.a`, or a program's own staticlib over it); its ELF, checked ([`check_elf`]).
 pub fn build_c(
     root: &Path,
     sysroot: &crate::musl::Sysroot,
     name: &str,
     sources: &[PathBuf],
     rust_lib: &Path,
+    extra: &[&str],
 ) -> Result<PathBuf, String> {
     if sources.is_empty() {
         return Err(format!("C program {name} has no sources"));
@@ -134,10 +148,31 @@ pub fn build_c(
         let stem = source
             .file_stem()
             .ok_or_else(|| format!("{}: no file name", source.display()))?;
-        let object = obj.join(stem).with_extension("o");
-        run(&mut compile_command(source, &object, &sysroot.include))?;
-        objects.push(object);
+        objects.push(obj.join(stem).with_extension("o"));
     }
+    let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let pairs: Vec<(&PathBuf, &PathBuf)> = sources.iter().zip(&objects).collect();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = pairs
+            .chunks(pairs.len().div_ceil(jobs))
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk.iter().try_for_each(|(source, object)| {
+                        run(&mut compile_command(
+                            source,
+                            object,
+                            &sysroot.include,
+                            extra,
+                        ))
+                    })
+                })
+            })
+            .collect();
+        workers.into_iter().try_for_each(|w| {
+            w.join()
+                .map_err(|_| "a compile thread panicked".to_string())?
+        })
+    })?;
     let bin = root.join(OUT).join("bin");
     fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
     let out = bin.join(name);
@@ -341,9 +376,13 @@ mod tests {
             Path::new("/s/hello.c"),
             Path::new("/o/hello.o"),
             Path::new("/m/include"),
+            &["-DX=1"],
         );
         let a = args(&cmd);
         assert_eq!(a[0], format!("--target={C_TARGET}"));
+        // The program's own flags come after the common ones, so they can override them.
+        let x = a.iter().position(|f| f == "-DX=1").expect("-DX=1");
+        assert!(x > a.iter().position(|f| f == "-Os").unwrap(), "{a:?}");
         for flag in ["-Os", "-nostdinc", "-msse2", "-c"] {
             assert!(a.contains(&flag.into()), "{flag}: {a:?}");
         }
@@ -357,8 +396,10 @@ mod tests {
             nightly: "nightly-x".into(),
             sysroot: PathBuf::from("/tc"),
         };
-        let cmd = posix_command(Path::new("/r"), &toolchain);
+        let cmd = rust_lib_command(Path::new("/r"), &toolchain, POSIX);
         let a = args(&cmd);
+        let p = a.iter().position(|x| x == "-p").expect("-p");
+        assert_eq!(a[p + 1], "sumi-posix");
         assert!(a.contains(&"-Zbuild-std=core,alloc".into()), "{a:?}");
         assert!(
             !a.iter().any(|x| x.contains("compiler-builtins-mem")),

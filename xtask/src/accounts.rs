@@ -56,13 +56,14 @@ pub enum Source {
     RootOnly,
 }
 
-/// Whose accounts the image of ramdisk `which` holds: the login boot's has the test users;
+/// Whose accounts the image of ramdisk `which` holds: the login boot's (and the Doom boot's,
+/// which logs in the same way) has the test users;
 /// the normal image the owner's when `owner` (`cargo xtask build`, `run`, `screenshot`), else
 /// root alone, as has every other (ruling K10: `cargo xtask test` never reads the owner's
 /// file).
 pub fn source(which: Ramdisk, owner: bool) -> Source {
     match which {
-        Ramdisk::Login => Source::Test,
+        Ramdisk::Login | Ramdisk::Doom => Source::Test,
         Ramdisk::Normal if owner => Source::Owner,
         _ => Source::RootOnly,
     }
@@ -423,6 +424,7 @@ mod tests {
             Ramdisk::Services,
             Ramdisk::Consoles,
             Ramdisk::Login,
+            Ramdisk::Doom,
         ] {
             assert_ne!(source(which, false), Source::Owner, "{which:?}");
         }
@@ -430,6 +432,8 @@ mod tests {
         assert_eq!(source(Ramdisk::Login, false), Source::Test);
         assert_eq!(source(Ramdisk::Normal, true), Source::Owner);
         assert_eq!(source(Ramdisk::Login, true), Source::Test);
+        // The Doom boot logs the test users in too (plan 7.5 Task 3).
+        assert_eq!(source(Ramdisk::Doom, true), Source::Test);
         // Root alone: one user, root, that cannot log in.
         let f = files(&[], os_salt).unwrap();
         assert_eq!(f.passwd, "root:0:0:root:/home/root:/boot/bin/fude\n");

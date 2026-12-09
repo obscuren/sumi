@@ -1,0 +1,9 @@
+# Doom's WAD (plan 7.5 Task 3): copy this file to conf/doom.local (git-ignored, never
+# committed) and name a WAD you own; the shareware doom1.wad is enough. With it and Doom's
+# source fetched (`cargo xtask fetch-doom`), `cargo xtask test` runs the Doom boot, and
+# `cargo xtask build`/`run` put Doom in the image as /boot/bin/doom (local images only:
+# invariant T6). Play it from Fude: doom -iwad /boot/share/doom/doom1.wad
+#
+# One line, `wad = <path>`: absolute, or starting with ~/ (your home folder). Blank lines and
+# lines starting with # are ignored. xtask never prints the path or the file's contents.
+wad = ~/games/doom/doom1.wad

@@ -5,8 +5,10 @@
 //! The prerequisites (plan 7.5's Global Constraints): clang that emits x86_64 ELF objects
 //! (Xcode's command-line tools), `llvm-ar` with `llvm-nm` and `llvm-objdump` (the 1.98
 //! toolchain's `llvm-tools`; the Mac's own `ar` writes archives `rust-lld` may misread), and
-//! the pinned nightly with `rust-src` (plan 7b). Task 3 adds Doom's (the fetched source, a
-//! WAD). Nothing here installs anything.
+//! the pinned nightly with `rust-src` (plan 7b). Task 3 adds Doom's two, which are optional (the
+//! Doom boot is skipped without them, so they are not counted as missing): doomgeneric fetched
+//! at its pinned commit, and a WAD named in `conf/doom.local` (its path is never printed).
+//! Nothing here installs anything.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -158,6 +160,12 @@ pub fn run(root: &Path) -> Result<ExitCode, String> {
             }
         }
     }
+    for (what, result) in doom_checks(root) {
+        match result {
+            Ok(detail) => println!("ok       {what}: {detail}"),
+            Err(fix) => println!("optional {what}: {fix}"),
+        }
+    }
     if missing == 0 {
         println!("xtask: doctor: every prerequisite is present");
         Ok(ExitCode::SUCCESS)
@@ -165,6 +173,53 @@ pub fn run(root: &Path) -> Result<ExitCode, String> {
         println!("xtask: doctor: {missing} missing");
         Ok(ExitCode::FAILURE)
     }
+}
+
+/// Doom's prerequisites (plan 7.5 Task 3), optional: the fetched source at the pinned commit,
+/// and the owner's WAD named in `conf/doom.local` (never its path: ruling 75-L19).
+fn doom_checks(root: &Path) -> [(&'static str, Result<String, String>); 2] {
+    use crate::doom::{CONF, DOOMGENERIC_COMMIT, FETCHED};
+    let source = match Command::new("git")
+        .arg("-C")
+        .arg(root.join(FETCHED))
+        .args(["rev-parse", "HEAD"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let at = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if at == DOOMGENERIC_COMMIT {
+                Ok(format!("{FETCHED} at {DOOMGENERIC_COMMIT}"))
+            } else {
+                Err(format!(
+                    "{FETCHED} is at {at}, not {DOOMGENERIC_COMMIT}; remove it, then: cargo xtask fetch-doom"
+                ))
+            }
+        }
+        _ => Err(
+            "not fetched: cargo xtask fetch-doom (network once; or --from a local clone)".into(),
+        ),
+    };
+    let conf = root.join(CONF);
+    let wad = if !conf.is_file() {
+        Err(format!(
+            "no {CONF}: write one with the line `wad = /path/to/doom1.wad` (a WAD you own)"
+        ))
+    } else {
+        fs::read_to_string(&conf)
+            .map_err(|e| format!("{CONF}: {e}"))
+            .and_then(|text| crate::doom::parse_conf(Path::new(CONF), &text))
+            .and_then(|wad| {
+                if wad.is_file() {
+                    Ok(format!("{CONF} names a WAD that is there"))
+                } else {
+                    Err(format!("the WAD {CONF} names is not there"))
+                }
+            })
+    };
+    [
+        ("doomgeneric's source (for the Doom boot)", source),
+        ("a WAD (for the Doom boot)", wad),
+    ]
 }
 
 #[cfg(test)]
