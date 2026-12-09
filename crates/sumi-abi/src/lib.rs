@@ -174,13 +174,14 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// refuses, the names do not match the handles, or two
 /// handles have the same name (checked before any handle moves); for a
 /// listed handle `BadHandle`, `AccessDenied` (no
-/// [`rights::TRANSFER`]) or `Invalid` (listed twice); then, as they are met, `NoMemory` if the
-/// job has no room for another process, `Invalid` if the image is not a valid executable (its
-/// ELF header and program-header table may take at most 64 KiB) or the object is one the
-/// kernel does not copy (a physical object), `NoMemory` if the job has no room for the rest of
-/// the child (the kernel reads the image from the object as it loads it, never copying it
-/// whole; only a buffer for its headers is charged, to `args.job`, while they are read),
-/// `Fault` if the start-up bytes stopped being readable since they were checked (another
+/// [`rights::TRANSFER`]) or `Invalid` (listed twice); `Invalid` if `args.elf_vmo` is a
+/// physical object (device memory, which the kernel never reads); then, as they are met,
+/// `NoMemory` if the job has no room for another process, `Invalid` if the image's ELF header
+/// is not a valid executable's, `NoMemory` if the job has no room for a buffer for the image's
+/// headers (the ELF header and program-header table, at most 64 KiB, charged to `args.job`
+/// while they are read), `Invalid` if those headers do not make a valid executable (or end
+/// past 64 KiB), `NoMemory` if the job has no room for the rest of the child (the kernel reads
+/// the image from the object as it loads it, never copying it whole), `Fault` if the start-up bytes stopped being readable since they were checked (another
 /// thread unmapped them), `Invalid` if the job (or a job
 /// above it) has been killed ([`SYS_JOB_KILL`]), `NoMemory` if the caller's handle table is
 /// full, and `Fault` if
