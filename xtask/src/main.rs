@@ -385,13 +385,13 @@ fn run_boots(jobs: usize, tasks: Vec<BootTask<'_>>) -> bool {
     let mut ok = true;
     // The places `checker` logged, by boot, for `addresses_differ_across_boots`: `None` for a
     // boot that failed (it says why itself).
-    let mut placed: Vec<(String, Option<String>)> = Vec::new();
+    let mut placed: Vec<(String, bool, Option<String>)> = Vec::new();
     runner::run(jobs, tasks, |result| match result {
         Ok(outcome) => {
             outcome.print();
             ok &= outcome.ok;
             if PLACED_BOOTS.contains(&outcome.name.as_str()) {
-                placed.push((outcome.name.clone(), outcome.placed.filter(|_| outcome.ok)));
+                placed.push((outcome.name.clone(), outcome.ok, outcome.placed.clone()));
             }
         }
         Err(e) => {
@@ -399,21 +399,37 @@ fn run_boots(jobs: usize, tasks: Vec<BootTask<'_>>) -> bool {
             ok = false;
         }
     });
-    // Only when every boot it compares has run and passed.
-    if placed.len() == PLACED_BOOTS.len() && placed.iter().all(|(_, line)| line.is_some()) {
-        let lines: Vec<(&str, &str)> = placed
-            .iter()
-            .filter_map(|(name, line)| Some((name.as_str(), line.as_deref()?)))
-            .collect();
-        match addresses_differ(&lines) {
-            Ok(()) => println!("xtask: addresses_differ_across_boots passed"),
-            Err(e) => {
-                eprintln!("xtask: addresses_differ_across_boots failed: {e}");
-                ok = false;
-            }
+    match placed_check(&placed) {
+        Some(Ok(())) => println!("xtask: addresses_differ_across_boots passed"),
+        Some(Err(e)) => {
+            eprintln!("xtask: addresses_differ_across_boots failed: {e}");
+            ok = false;
         }
+        None => {}
     }
     ok
+}
+
+/// `addresses_differ_across_boots` over the outcomes of [`PLACED_BOOTS`], each `(boot, passed,
+/// checker's line)`: `None`, not checked, unless every one of them ran and passed (a run of
+/// some boots only, or one a failed boot fails already); then an error if a boot logged no
+/// place (`<boot> logged no place`: the check must not pass for want of lines, Task 3 fix round
+/// 1, review I-2), else [`addresses_differ`]'s answer.
+fn placed_check(placed: &[(String, bool, Option<String>)]) -> Option<Result<(), String>> {
+    let all_ran = PLACED_BOOTS
+        .iter()
+        .all(|boot| placed.iter().any(|(name, _, _)| name == boot));
+    if !all_ran || !placed.iter().all(|(_, passed, _)| *passed) {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for (boot, _, line) in placed {
+        let Some(line) = line else {
+            return Some(Err(format!("{boot} logged no place")));
+        };
+        lines.push((boot.as_str(), line.as_str()));
+    }
+    Some(addresses_differ(&lines))
 }
 
 /// The boots of the login image whose `checker` logs where it was placed (phase 7.5b Task 3,
@@ -4287,6 +4303,57 @@ mod tests {
     /// Phase 7.5b Task 3 (invariant M9): `addresses_differ_across_boots` passes on lines whose
     /// addresses all differ, and fails on two boots that logged the same image, stack or heap
     /// address, or a line without three addresses.
+    /// Review I-2: the cross-boot check runs once every placed boot ran and passed, and then a
+    /// boot that logged no place fails it; a run of some boots, or with a failed one, is not
+    /// checked.
+    #[test]
+    fn placed_check_fails_a_passed_boot_without_a_place() {
+        let line = |n: u64| {
+            Some(format!(
+                "loaded at {:#x} stack {:#x} heap {:#x}",
+                0x1000_0000_0000 + (n << 12),
+                0x7000_0000_0000 + (n << 12),
+                0x2000_0000_0000 + (n << 12)
+            ))
+        };
+        let all = |lines: [Option<String>; 4], passed: [bool; 4]| -> Vec<_> {
+            PLACED_BOOTS
+                .iter()
+                .zip(lines)
+                .zip(passed)
+                .map(|((boot, line), ok)| ((*boot).to_string(), ok, line))
+                .collect()
+        };
+        let passed = [true; 4];
+        assert_eq!(
+            placed_check(&all([line(1), line(2), line(3), line(4)], passed)),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            placed_check(&all([line(1), line(2), None, line(4)], passed)),
+            Some(Err("fude-pipes logged no place".to_string()))
+        );
+        assert_eq!(
+            placed_check(&all([None, None, None, None], passed)),
+            Some(Err("login logged no place".to_string()))
+        );
+        assert!(matches!(
+            placed_check(&all([line(1), line(1), line(3), line(4)], passed)),
+            Some(Err(_))
+        ));
+        // A failed boot fails the run already; a run of some boots compares nothing.
+        assert_eq!(
+            placed_check(&all(
+                [line(1), line(2), None, line(4)],
+                [true, true, false, true]
+            )),
+            None
+        );
+        let some = all([line(1), line(2), line(3), line(4)], passed);
+        assert_eq!(placed_check(&some[..3]), None);
+        assert_eq!(placed_check(&[]), None);
+    }
+
     #[test]
     fn addresses_differ_detects_equal() {
         let line = |image: u64, stack: u64, heap: u64| {
