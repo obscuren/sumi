@@ -62,8 +62,7 @@ use sumi_proto::log::{self, PanicReport, PanicReportReply, Read, ReadReply};
 use sumi_proto::screen::{MARK_LOGIN, SetMark, Ticket};
 use sumi_proto::term::{
     self, ATTACH_CONSOLE, AttachConsole, ConnectJob, EVENT, Event, GetSize, JobOpened, OpenJob,
-    SetForeground,
-    Size,
+    SetForeground, Size,
 };
 use sumi_proto::{NOT_FOUND, OK, Status, UNSUPPORTED, kind};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
