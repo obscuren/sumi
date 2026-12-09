@@ -2603,6 +2603,12 @@ fn doom_boot_script(lines: &DoomLines) -> Vec<qemu::Step<'_>> {
         // 1. The title screen, and the quit.
         Type(&lines.quit),
         borrowed,
+        // The shell's line for Doom's end, anchored on the borrow: Doom's exit wakes `dispd`
+        // and Fude at once, so it may come before `ended` or after `shown` (review I1).
+        SeenAfter {
+            tag: "checker",
+            text: "doom1.out: 0",
+        },
         Expect {
             tag: "checker",
             text: "doom.out: frame 70",
@@ -2613,11 +2619,6 @@ fn doom_boot_script(lines: &DoomLines) -> Vec<qemu::Step<'_>> {
         Monitor("sendkey ret"),
         Monitor("sendkey y"),
         ended,
-        // The shell's line for Doom's end: before or after `shown` (they race).
-        SeenAfter {
-            tag: "checker",
-            text: "doom1.out: 0",
-        },
         shown,
         Type("ls -a | grep save > save.out\n"),
         Expect {
@@ -2636,7 +2637,8 @@ fn doom_boot_script(lines: &DoomLines) -> Vec<qemu::Step<'_>> {
             tag: "dispd",
             text: "borrow on 2 ended (taken back)",
         },
-        // The shell's line for Doom's end: before or after `shown` (they race).
+        // The shell's line for Doom's end: after `taken back`, which `dispd` logs before Fude's
+        // job is killed, but before or after `shown` (they race).
         SeenAfter {
             tag: "checker",
             text: "doom2.out: ",
@@ -2649,16 +2651,16 @@ fn doom_boot_script(lines: &DoomLines) -> Vec<qemu::Step<'_>> {
         },
         Type(&lines.crash),
         borrowed,
+        // As the quit's: the kill wakes `dispd` and Fude at once (review I1).
+        SeenAfter {
+            tag: "checker",
+            text: "doom3.out: ",
+        },
         Seen {
             tag: "user",
             text: "doom: killed by #PF",
         },
         ended,
-        // The shell's line for Doom's end: before or after `shown` (they race).
-        SeenAfter {
-            tag: "checker",
-            text: "doom3.out: ",
-        },
         shown,
     ]);
     script.extend(FUDE_LOGOUT);
@@ -3692,18 +3694,20 @@ mod tests {
             }),
             [back + 1]
         );
-        // Each run's exit status: after its borrow ends, in either order with `shown` (they
-        // race), so the line just before `shown`.
-        for (run, status) in ["doom1.out: 0", "doom2.out: ", "doom3.out: "]
-            .iter()
-            .enumerate()
-        {
-            let seen = at(&qemu::Step::SeenAfter {
+        // Each run's exit status, anchored on what surely comes before it (task 3 review I1):
+        // the quit's and the crash's on the run's borrow (Doom's exit wakes `dispd` and Fude at
+        // once, so the status may come before `ended`); the take-back's after `ended (taken
+        // back)`, which `dispd` logs before Fude's job is killed. Each is met in either order
+        // with the steps that follow.
+        let seen = |status: &str| {
+            at(&qemu::Step::SeenAfter {
                 tag: "checker",
                 text: status,
-            });
-            assert_eq!(seen, [shown[run + 1] - 1], "{status}");
-        }
+            })
+        };
+        assert_eq!(seen("doom1.out: 0"), [borrowed[0] + 1]);
+        assert_eq!(seen("doom2.out: "), [back + 2]);
+        assert_eq!(seen("doom3.out: "), [borrowed[2] + 1]);
         let forbid = at(&qemu::Step::Forbid {
             tag: "",
             text: KILLED,
