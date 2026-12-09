@@ -36,7 +36,8 @@
 //! the main thread's 64 KiB (ruling H25).
 //!
 //! With `test_log_frames = yes` (test images) it also logs `terminal restored (job N ended)`,
-//! `job N in front` (each `SET_FOREGROUND` of a job) and `screen taken back`.
+//! `job N in front` (each `SET_FOREGROUND` of a job), `job N echo off` and `job N echo on` (a
+//! cooked job's echo turned off or on: a password prompt, `read -s`) and `screen taken back`.
 //!
 //! With the argument `log` it is the **log screen** instead (screen 12; ruling H11, plan 7c
 //! Task 6; [`program`]'s `logmode`): no jobs and no session. It makes the one reader of the

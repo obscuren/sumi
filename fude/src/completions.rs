@@ -16,7 +16,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use brush_core::builtins::{self, ContentOptions, ContentType, Invocation, Registration, UsageError};
+use brush_core::builtins::{
+    self, ContentOptions, ContentType, Invocation, Registration, UsageError,
+};
 use brush_core::completion::{CompleteOption, Spec, SpecName};
 use brush_core::{ExecutionContext, ExecutionResult, Shell, ShellExtensions, env, variables};
 
@@ -38,7 +40,10 @@ pub fn parse_flags(text: &str) -> Vec<(String, String)> {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
-        let split = line.find('\t').or_else(|| line.find("  ")).unwrap_or(line.len());
+        let split = line
+            .find('\t')
+            .or_else(|| line.find("  "))
+            .unwrap_or(line.len());
         let (names, desc) = line.split_at(split);
         for name in names.split_whitespace() {
             out.push((name.to_owned(), desc.trim().to_owned()));
@@ -50,7 +55,9 @@ pub fn parse_flags(text: &str) -> Vec<(String, String)> {
 /// The completion folders, as `shell` has `FUDE_COMPLETIONS` ([`crate::config::completion_dirs`]).
 #[must_use]
 pub fn dirs<SE: ShellExtensions>(shell: &Shell<SE>) -> Vec<PathBuf> {
-    let user = shell.env_str("FUDE_COMPLETIONS").map(|d| PathBuf::from(d.as_ref()));
+    let user = shell
+        .env_str("FUDE_COMPLETIONS")
+        .map(|d| PathBuf::from(d.as_ref()));
     crate::config::completion_dirs_with(user)
 }
 
@@ -102,12 +109,17 @@ fn flags(dirs: &[PathBuf], command: &str) -> Arc<[String]> {
     let Some(path) = dirs.iter().map(|d| d.join(command)).find(|p| p.is_file()) else {
         return Arc::from(Vec::new());
     };
-    let mut read = READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut read = READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     read.get_or_insert_with(HashMap::new)
         .entry(path)
         .or_insert_with_key(|path| {
             let text = std::fs::read_to_string(path).unwrap_or_default();
-            parse_flags(&text).into_iter().map(|(flag, _)| flag).collect()
+            parse_flags(&text)
+                .into_iter()
+                .map(|(flag, _)| flag)
+                .collect()
         })
         .clone()
 }
@@ -138,7 +150,11 @@ impl builtins::ParseArgs for FlagsCommand {
 
     fn parse(invocation: Invocation<'_>) -> Result<Self, UsageError> {
         Ok(Self {
-            args: invocation.into_args().iter().map(ToString::to_string).collect(),
+            args: invocation
+                .into_args()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         })
     }
 }
@@ -146,7 +162,10 @@ impl builtins::ParseArgs for FlagsCommand {
 impl<SE: ShellExtensions> builtins::Builtin<SE> for FlagsCommand {
     type Error = brush_core::Error;
 
-    async fn execute(self, context: ExecutionContext<'_, SE>) -> Result<ExecutionResult, Self::Error> {
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
         let [command, word] = self.args.as_slice() else {
             writeln!(context.stderr(), "usage: {BUILTIN} COMMAND WORD")?;
             return Ok(ExecutionResult::new(2));
@@ -155,10 +174,16 @@ impl<SE: ShellExtensions> builtins::Builtin<SE> for FlagsCommand {
             return Ok(ExecutionResult::new(1));
         }
         // `/boot/bin/ls -` completes as `ls -`.
-        let command = Path::new(command).file_name().and_then(|n| n.to_str()).unwrap_or(command);
+        let command = Path::new(command)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(command);
         let dirs = dirs(context.shell);
-        let found: Vec<String> =
-            flags(&dirs, command).iter().filter(|f| f.starts_with(word.as_str())).cloned().collect();
+        let found: Vec<String> = flags(&dirs, command)
+            .iter()
+            .filter(|f| f.starts_with(word.as_str()))
+            .cloned()
+            .collect();
         context.shell.env_mut().update_or_add(
             "COMPREPLY",
             variables::ShellValueLiteral::from(found),

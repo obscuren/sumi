@@ -6,7 +6,10 @@ use brush_interactive::ShellRef;
 use super::with_shell;
 
 /// Whether `input` needs more lines before it can run.
-pub fn needs_more_input<SE: brush_core::ShellExtensions>(shell: &brush_core::Shell<SE>, input: &str) -> bool {
+pub fn needs_more_input<SE: brush_core::ShellExtensions>(
+    shell: &brush_core::Shell<SE>,
+    input: &str,
+) -> bool {
     match shell.parse_string(input) {
         Err(brush_parser::ParseError::Tokenizing { inner, .. }) if inner.is_incomplete() => true,
         Err(brush_parser::ParseError::ParsingAtEndOfInput) => true,

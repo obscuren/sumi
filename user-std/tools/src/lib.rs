@@ -56,6 +56,19 @@ pub fn reason(e: &io::Error) -> String {
     }
 }
 
+/// Why `rm` never removes `operand`, if it doesn't: `/` (the whole tree; any number of `/`s),
+/// or a path whose last name, the `/`s that end it aside, is `.` or `..` (`a/./` too, which
+/// `Path::components` would read as `a`).
+#[must_use]
+pub fn removal_refused(operand: &str) -> Option<&'static str> {
+    let trimmed = operand.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return (!operand.is_empty()).then_some("refusing to remove /");
+    }
+    let last = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    matches!(last, "." | "..").then_some("refusing to remove . or ..")
+}
+
 /// The error a tool reports for a folder where it needs a file: Sumi has no status for it
 /// (ruling L17), so the tools check first.
 #[must_use]
@@ -378,5 +391,62 @@ pub fn target(source: &Path, dest: &Path) -> PathBuf {
     match source.file_name() {
         Some(name) if dest.is_dir() => dest.join(name),
         _ => dest.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every kind the tools name gets its word (ruling L17, Task 5 M1); any other error is its
+    /// own text, lower-cased, without the OS's ` (os error N)`.
+    #[test]
+    fn reasons_name_every_kind() {
+        for (kind, word) in [
+            (ErrorKind::NotFound, "not found"),
+            (ErrorKind::PermissionDenied, "permission denied"),
+            (ErrorKind::NotADirectory, "not a directory"),
+            (ErrorKind::IsADirectory, "is a directory"),
+            (ErrorKind::StorageFull, "no space"),
+            (ErrorKind::AlreadyExists, "exists"),
+            (ErrorKind::DirectoryNotEmpty, "not empty"),
+        ] {
+            assert_eq!(reason(&io::Error::from(kind)), word, "{kind:?}");
+        }
+        assert_eq!(reason(&is_a_directory()), "is a directory");
+        assert_eq!(
+            reason(&io::Error::other("Device Gone (os error 19)")),
+            "device gone"
+        );
+        assert_eq!(reason(&io::Error::other("Odd (os error")), "odd (os error");
+        // A raw OS error of another kind: its text, without the number.
+        let raw = reason(&io::Error::from_raw_os_error(5));
+        assert!(!raw.contains("os error"), "{raw}");
+        assert_eq!(raw, raw.to_lowercase());
+    }
+
+    /// Task 5 M5: `rm` refuses `/` and a last `.` or `..`, however the path ends; other paths
+    /// are its to try.
+    #[test]
+    fn removal_refuses_the_root_and_dots() {
+        for root in ["/", "//", "///"] {
+            assert_eq!(
+                removal_refused(root),
+                Some("refusing to remove /"),
+                "{root}"
+            );
+        }
+        for dots in [
+            ".", "..", "./", "a/.", "a/./", "a/.//", "a/..", "/tmp/..", "/.", "/./",
+        ] {
+            assert_eq!(
+                removal_refused(dots),
+                Some("refusing to remove . or .."),
+                "{dots}"
+            );
+        }
+        for fine in ["", "a", "a/", "/tmp", ".a", "a/..b", "a.", "/tmp/x/"] {
+            assert_eq!(removal_refused(fine), None, "{fine}");
+        }
     }
 }

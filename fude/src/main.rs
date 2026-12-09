@@ -83,7 +83,10 @@ fn exit_code(result: Result<u8, ShellError>) -> i32 {
 
 #[cfg(not(target_os = "sumi"))]
 fn platform_main(command: Input) -> i32 {
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(err) => {
             eprintln!("fude: cannot start the runtime: {err}");
@@ -154,7 +157,10 @@ async fn run(command: Input) -> Result<u8, ShellError> {
     let echo = std::env::var_os("FUDE_LOG_LAUNCHES").is_some_and(|v| v == "1");
     let launcher = FudeLauncher::new(DefaultProcessLauncher, LaunchLog::default(), echo);
     let tracker: Arc<dyn fude::launcher::ProcessTracker> = Arc::new(launcher.clone());
-    let options = ShellOptions { interactive, command_mode: !command.is_lines() };
+    let options = ShellOptions {
+        interactive,
+        command_mode: !command.is_lines(),
+    };
 
     let policy = fude::builtins::HasPolicy::policy(&launcher).clone();
     let mut shell = fude::build_fude_shell::<FudeExtensions>(&options, launcher).await?;
@@ -167,14 +173,21 @@ async fn run(command: Input) -> Result<u8, ShellError> {
     let shell = Arc::new(Mutex::new(shell));
     {
         let ui_options = UIOptions::default();
-        let use_brush_editor = !interactive
-            || std::env::var_os("FUDE_EDITOR").is_some_and(|v| v == "brush");
+        let use_brush_editor =
+            !interactive || std::env::var_os("FUDE_EDITOR").is_some_and(|v| v == "brush");
         let reedline = if use_brush_editor {
             None
         } else {
-            let history = fude::history::default_path()
-                .map_or_else(fude::history::History::in_memory, fude::history::History::load);
-            match ReedlineBackend::new(&shell, Arc::new(StdMutex::new(history)), Some(tracker), Some(policy)) {
+            let history = fude::history::default_path().map_or_else(
+                fude::history::History::in_memory,
+                fude::history::History::load,
+            );
+            match ReedlineBackend::new(
+                &shell,
+                Arc::new(StdMutex::new(history)),
+                Some(tracker),
+                Some(policy),
+            ) {
                 Ok(backend) => Some(backend),
                 Err(e) => {
                     eprintln!("fude: line editor unavailable ({e}); using the basic one");
@@ -208,7 +221,10 @@ async fn run_sumi(command: Input, session: fude::sumi::Session) -> Result<u8, Sh
         eprintln!("fude: Ctrl+C and Ctrl+Z will not work: {err}");
     }
     let launcher = FudeLauncher::new(sumi.clone(), LaunchLog::default(), echo);
-    let options = ShellOptions { interactive, command_mode: !command.is_lines() };
+    let options = ShellOptions {
+        interactive,
+        command_mode: !command.is_lines(),
+    };
     let mut shell = fude::build_fude_shell::<FudeExtensions>(&options, launcher).await?;
 
     if let Some(status) = run_given(&mut shell, command).await? {

@@ -748,7 +748,8 @@ pub struct Prepared {
 /// bootstrap will carry `nhandles` handles named by `names` (one per handle, each followed by
 /// a NUL) and then `startup_len` start-up bytes (zero until [`Prepared::startup_mut`] fills
 /// them in), but does not start it. Charges, in this order: the process slot, the image (a
-/// buffer for its headers while they are read, then its pages) and stack, the bootstrap channel and message, the handle table, the process, its first thread
+/// buffer for its headers while they are read, then its pages) and stack, the bootstrap
+/// channel and message, the handle table, the process, its first thread
 /// (`sched::new_user_thread`). That thread starts at `PRIORITY_DEFAULT`, or at the job's
 /// ceiling if that is lower. `Invalid` for a name over `SPAWN_NAME_MAX` bytes, names that do
 /// not match, or names and start-up bytes past `MSG_MAX_BYTES` together; on any error nothing
@@ -1083,6 +1084,27 @@ mod tests {
         assert!(job.pids().is_empty());
         assert_eq!(job.usage(), JobLimits::default());
         assert_eq!(parent.usage(), JobLimits::default());
+    });
+
+    ktest!(prepare_refuses_a_physical_object, {
+        // Final review item 11 (Task 3b M3): device memory is never read by the kernel, so a
+        // process is never made from it (`SYS_SPAWN` refuses it first; the loader's read is
+        // refused too), and nothing is left charged.
+        use crate::arch::x86_64::pci;
+        use crate::object::dma::tests::DISK;
+
+        // The virtio disk's BAR 4, as `memory`'s physical-object test: no live object holds it.
+        let low = pci::config_read(DISK, 0x20, 4).expect("BAR 4");
+        let high = pci::config_read(DISK, 0x24, 4).expect("BAR 5");
+        let bar = (u64::from(high) << 32) | u64::from(low & !0xF);
+        let holder = child_job(JobLimits::UNLIMITED);
+        let mmio = MemoryObject::create_physical(&holder, bar, 2 * 4096).expect("not held");
+        assert!(mmio.is_physical());
+        let job = child_job(JobLimits::UNLIMITED);
+        let made = prepare(&job, &*mmio, "mmio", Identity::ROOT, 0, b"", 0);
+        assert_eq!(made.err(), Some(SpawnError::Invalid));
+        assert!(job.pids().is_empty());
+        assert_eq!(job.usage(), JobLimits::default());
     });
 
     ktest!(spawn_needs_spawn_right, {

@@ -33,7 +33,10 @@ pub fn stage_jump(line: &str, cursor: usize, forward: bool) -> ReedlineEvent {
     } else {
         crate::stages::previous_stage(line, cursor)
     };
-    ReedlineEvent::Edit(vec![EditCommand::MoveToPosition { position, select: false }])
+    ReedlineEvent::Edit(vec![EditCommand::MoveToPosition {
+        position,
+        select: false,
+    }])
 }
 
 impl EditMode for StageKeys {
@@ -41,10 +44,17 @@ impl EditMode for StageKeys {
         let ev: crossterm::event::Event = event.into();
         if let crossterm::event::Event::Key(k) = &ev
             && k.modifiers == crossterm::event::KeyModifiers::ALT
-            && matches!(k.code, crossterm::event::KeyCode::Left | crossterm::event::KeyCode::Right)
+            && matches!(
+                k.code,
+                crossterm::event::KeyCode::Left | crossterm::event::KeyCode::Right
+            )
         {
             let forward = k.code == crossterm::event::KeyCode::Right;
-            let (line, cursor) = self.mirror.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            let (line, cursor) = self
+                .mirror
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             return stage_jump(&line, cursor, forward);
         }
         match ReedlineRawEvent::try_from(ev) {

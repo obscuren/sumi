@@ -14,7 +14,10 @@ pub struct Stage {
 }
 
 fn is_separator(op: &str) -> bool {
-    matches!(op, "|" | "|&" | "||" | "&&" | ";" | "&" | ";;" | "\n" | "(" | ")")
+    matches!(
+        op,
+        "|" | "|&" | "||" | "&&" | ";" | "&" | ";;" | "\n" | "(" | ")"
+    )
 }
 
 /// Splits `line` into stages. Unparseable input (an open quote) gives what
@@ -39,7 +42,13 @@ pub fn stages(line: &str) -> Vec<Stage> {
                         st.words.push(word);
                         st.spans.push(s..e);
                     }
-                    None => cur = Some(Stage { range: s..e, words: vec![word], spans: std::iter::once(s..e).collect() }),
+                    None => {
+                        cur = Some(Stage {
+                            range: s..e,
+                            words: vec![word],
+                            spans: std::iter::once(s..e).collect(),
+                        })
+                    }
                 }
             }
         }

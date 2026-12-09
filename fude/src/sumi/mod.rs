@@ -154,7 +154,7 @@ impl Session {
         if let Some(job) = startup::take("job")
             && let Ok(caps) = job_info(Handle(job.as_raw_handle()))
         {
-            let limits = pipeline_limits(&caps);
+            let limits = launcher::pipeline_limits(&caps);
             let _ = SYSTEM.set(System { job, limits });
         }
         let reactor = reactor::start()?;
@@ -270,16 +270,6 @@ struct System {
 
 static SYSTEM: OnceLock<System> = OnceLock::new();
 
-/// The caps of a pipeline's job (ruling L28): half the session's frames and kernel bytes (its
-/// caps in force, `job_info`), no reserve, nothing else capped beyond the session.
-fn pipeline_limits(session: &JobLimits) -> JobLimits {
-    JobLimits {
-        frames: session.frames / 2,
-        kernel_bytes: session.kernel_bytes / 2,
-        ..JobLimits::UNLIMITED
-    }
-}
-
 /// What the session has left (its caps in force less its use), if the shell has its job.
 pub fn room() -> Option<crate::tasks::Room> {
     let job = Handle(SYSTEM.get()?.job.as_raw_handle());
@@ -303,7 +293,7 @@ pub type SumiLauncher = launcher::Launcher<SumiSpawner>;
 ///
 /// # Errors
 ///
-/// If the keys' thread cannot start.
+/// If the keys' thread cannot start (the hang-up is still the launcher's).
 pub fn install(launcher: &SumiLauncher) -> io::Result<()> {
     let _ = LAUNCHER.set(launcher.clone());
     brush_core::jobcontrol::set_job_control(launcher.control());
@@ -311,6 +301,10 @@ pub fn install(launcher: &SumiLauncher) -> io::Result<()> {
         return Ok(());
     };
     let (tx, rx) = std::sync::mpsc::channel();
+    // The hang-up first, so it kills the pipelines' jobs even if the keys' thread cannot
+    // start (final review item 9); keys sent meanwhile wait in the channel.
+    let hung_up = launcher.clone();
+    reactor.on_events(tx, Box::new(move || hung_up.hang_up()));
     let keys = launcher.clone();
     std::thread::Builder::new()
         .name("fude-keys".into())
@@ -326,8 +320,6 @@ pub fn install(launcher: &SumiLauncher) -> io::Result<()> {
                 keys.key(key);
             }
         })?;
-    let hung_up = launcher.clone();
-    reactor.on_events(tx, Box::new(move || hung_up.hang_up()));
     Ok(())
 }
 
@@ -695,6 +687,18 @@ impl launcher::Spawner for SumiSpawner {
             OK => Ok(()),
             _ => Err(refused("SetModes", &reply)),
         }
+    }
+
+    fn echo(&self, conn: &Owned) -> io::Result<bool> {
+        Ok(self.get_modes(conn)?.echo)
+    }
+
+    fn set_echo(&self, conn: &Owned, on: bool) -> io::Result<()> {
+        let modes = self.get_modes(conn)?;
+        if modes.echo == on {
+            return Ok(());
+        }
+        self.set_modes(conn, Modes { echo: on, ..modes })
     }
 }
 

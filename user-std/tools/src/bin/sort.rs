@@ -1,8 +1,9 @@
 //! `sort [-r -n -u -k N[,M]] [FILE]...`: writes the lines of all FILEs (standard input for none
 //! or `-`) in byte order, or by the number at the start of each (`-n`: none is 0), comparing
 //! fields N to M (to the end of the line without M; fields are separated by blanks) with `-k`.
-//! Lines that compare equal stay in the order they came, by the whole line as a last resort;
-//! `-u` keeps only the first of equal lines (equal by the comparison alone).
+//! Lines whose keys compare equal are ordered by the whole line (bytes) as a last resort, so
+//! only lines equal in full keep the order they came in; `-u` keeps only the first of lines
+//! equal by the comparison alone. It holds its whole input before it writes.
 
 use std::cmp::Ordering;
 use std::process::ExitCode;

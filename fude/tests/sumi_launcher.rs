@@ -8,7 +8,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::missing_panics_doc)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -55,6 +55,8 @@ enum Call {
     SetForeground(u32),
     GetModes(u32),
     SetModes(u32, &'static str),
+    /// A console job's echo turned on or off, its other modes kept (`read -s`).
+    SetEcho(u32, bool),
     Interrupt(i32),
     /// A view keeping these paths (plan 7e Task 4).
     DeriveView(Vec<String>),
@@ -369,8 +371,12 @@ struct World {
     typing: Mutex<BTreeMap<u32, FakeStream>>,
     /// Each console job's modes.
     modes: Mutex<BTreeMap<u32, &'static str>>,
+    /// Each console job whose echo is off.
+    unechoed: Mutex<BTreeSet<u32>>,
     /// Called with each program's name while it starts.
     on_spawn: Mutex<Option<SpawnHook>>,
+    /// The stream pair (counted from 1) that fails, as when the kernel is out of objects.
+    failing_pair: Mutex<Option<usize>>,
 }
 
 impl World {
@@ -472,6 +478,9 @@ impl Spawner for Fake {
 
     fn stream_pair(&self) -> io::Result<(FakeStream, FakeStream)> {
         self.0.call(Call::StreamPair);
+        if *lock(&self.0.failing_pair) == Some(self.0.count(&Call::StreamPair)) {
+            return Err(io::Error::other("no stream"));
+        }
         Ok(FakeStream::pair())
     }
 
@@ -573,6 +582,21 @@ impl Spawner for Fake {
     fn set_modes(&self, conn: &u32, modes: &'static str) -> io::Result<()> {
         self.0.call(Call::SetModes(*conn, modes));
         lock(&self.0.modes).insert(*conn, modes);
+        Ok(())
+    }
+
+    fn echo(&self, conn: &u32) -> io::Result<bool> {
+        Ok(!lock(&self.0.unechoed).contains(conn))
+    }
+
+    fn set_echo(&self, conn: &u32, on: bool) -> io::Result<()> {
+        self.0.call(Call::SetEcho(*conn, on));
+        let mut unechoed = lock(&self.0.unechoed);
+        if on {
+            unechoed.remove(conn);
+        } else {
+            unechoed.insert(*conn);
+        }
         Ok(())
     }
 }
@@ -1022,6 +1046,45 @@ fn builtin_read_reads_the_runs_console() {
     assert_eq!(h.read("stdout"), "typed 0\n1\nagain\n");
 }
 
+/// Final review I1 (ruling F-I1, brush patch 11): the shell's stdin is the terminal's input,
+/// and the terminal's echo (`read -s`) goes through the job-control hook to the run's console
+/// job, the one a builtin reads, its other modes kept; without a terminal there is no echo to
+/// turn off, so `read -s` refuses.
+#[test]
+fn read_s_turns_the_runs_console_echo_off() {
+    use brush_core::openfiles::Stream as _;
+    let h = Harness::new(true);
+    assert!(h.launcher.console_input().is_terminal());
+    let control = h.launcher.control();
+    h.launcher.begin_run();
+    assert!(control.terminal_echo().unwrap());
+    control.set_terminal_echo(false).unwrap();
+    assert!(!control.terminal_echo().unwrap());
+    control.set_terminal_echo(true).unwrap();
+    assert_eq!(
+        h.world.calls(),
+        [
+            Call::OpenJob(2),
+            Call::SetForeground(2),
+            Call::SetEcho(2, false),
+            Call::SetEcho(2, true)
+        ]
+    );
+    // Asked between command lines, it opens the run's console job as a builtin's read does.
+    h.launcher.end_run();
+    control.set_terminal_echo(false).unwrap();
+    assert!(h.world.calls().ends_with(&[
+        Call::OpenJob(3),
+        Call::SetForeground(3),
+        Call::SetEcho(3, false)
+    ]));
+
+    // A shell with no terminal of its own (a program of another shell).
+    let none = Launcher::new(Fake::default(), None);
+    assert!(none.control().terminal_echo().is_err());
+    assert!(none.control().set_terminal_echo(false).is_err());
+}
+
 // ---------------------------------------------------------------------------------------------
 // Files (ruling L10).
 
@@ -1085,6 +1148,52 @@ fn builtin_read_after_a_program_keeps_its_offset() {
     );
     assert_eq!(status, 0);
     assert_eq!(h.read("f"), "a\nb\nc\n");
+}
+
+/// Final review item 10 (Task 3 M2, invariant P3): a pipeline's job has half the session's
+/// frames and kernel bytes, no reserve, and nothing else capped beyond the session.
+#[test]
+fn a_pipelines_caps_are_half_the_sessions_without_reserve() {
+    let session = sumi_abi::JobLimits {
+        frames: 8193,
+        kernel_bytes: 4 << 20,
+        processes: 40,
+        threads: 120,
+        max_priority: 9,
+        reserve_kernel_bytes: 1 << 20,
+        reserve_frames: 512,
+    };
+    assert_eq!(
+        fude::sumi::launcher::pipeline_limits(&session),
+        sumi_abi::JobLimits {
+            frames: 4096,
+            kernel_bytes: 2 << 20,
+            ..sumi_abi::JobLimits::UNLIMITED
+        }
+    );
+}
+
+/// Final review item 8 (Task 3 re-review N1): a launch that fails on a later fd (its stdout
+/// file's stream) lets go of the file it was to read, so the pump stops and the file goes back
+/// to where its readers stopped: the builtin `read` after it reads the first line.
+#[test]
+fn a_launch_failing_on_a_later_fd_lets_its_read_file_go() {
+    let mut h = Harness::new(true);
+    std::fs::write(h.path("in"), "1\n2\n3\n").unwrap();
+    // The first pair is `in`'s pump, the second `g`'s.
+    *lock(&h.world.failing_pair) = Some(2);
+    let status = h.run(
+        &format!(
+            "{{ ./line > {}; read x; echo \"r$x\"; }} < {} > {}",
+            h.path("g"),
+            h.path("in"),
+            h.path("f")
+        ),
+        none,
+    );
+    assert_eq!(status, 0);
+    assert!(h.world.spawns().is_empty());
+    assert_eq!(h.read("f"), "r1\n");
 }
 
 /// What a program read itself stays read (ruling T3-I2): `{ ./line; read x; }` gives the

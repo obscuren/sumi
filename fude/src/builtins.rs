@@ -2,10 +2,12 @@
 
 use std::io::Write as _;
 
-use brush_core::builtins::{self, ContentOptions, ContentType, Invocation, Registration, UsageError};
+use brush_core::builtins::{
+    self, ContentOptions, ContentType, Invocation, Registration, UsageError,
+};
 use brush_core::{ExecutionContext, ExecutionResult, ShellExtensions};
 
-use crate::narrow::{self, ONLY_VAR, Rule, SharedPolicy, quote, split_only};
+use crate::narrow::{self, Narrowing, ONLY_VAR, Rule, SharedPolicy, quote, split_only};
 
 /// A launcher that carries Fude's narrowing policy.
 pub trait HasPolicy {
@@ -14,7 +16,11 @@ pub trait HasPolicy {
 }
 
 fn words(invocation: Invocation<'_>) -> Vec<String> {
-    invocation.into_args().iter().map(ToString::to_string).collect()
+    invocation
+        .into_args()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
 }
 
 fn policy<SE: ShellExtensions>(context: &ExecutionContext<'_, SE>) -> SharedPolicy
@@ -22,6 +28,30 @@ where
     SE::ProcessLauncher: HasPolicy,
 {
     context.shell.process_launcher().policy().clone()
+}
+
+/// What `name` is when the shell would run it itself rather than start a program, looked up
+/// as brush does: an alias, a function, a builtin (special ones included), a keyword. `None`
+/// for a program. `only` itself is let through, unless a function or alias has taken its
+/// name: an `only` inside another narrows it further (final review I2).
+fn not_a_program<SE: ShellExtensions>(
+    context: &ExecutionContext<'_, SE>,
+    name: &str,
+) -> Option<&'static str> {
+    let shell = &context.shell;
+    if shell.aliases().contains_key(name) {
+        Some("an alias")
+    } else if shell.funcs().get(name).is_some() {
+        Some("a shell function")
+    } else if name == "only" {
+        None
+    } else if shell.builtins().get(name).is_some_and(|b| b.is_enabled()) {
+        Some("a shell builtin")
+    } else if shell.is_keyword(name) {
+        Some("a shell keyword")
+    } else {
+        None
+    }
 }
 
 fn status(code: u8) -> ExecutionResult {
@@ -42,14 +72,18 @@ macro_rules! words_builtin {
                 _options: &ContentOptions,
             ) -> Result<String, brush_core::Error> {
                 Ok(match content_type {
-                    ContentType::DetailedHelp | ContentType::ManPage => format!("{}\n\n{}\n", $usage, $help),
+                    ContentType::DetailedHelp | ContentType::ManPage => {
+                        format!("{}\n\n{}\n", $usage, $help)
+                    }
                     ContentType::ShortUsage => format!("{}\n", $usage),
                     ContentType::ShortDescription => format!("{name} - {}\n", $short),
                 })
             }
 
             fn parse(invocation: Invocation<'_>) -> Result<Self, UsageError> {
-                Ok(Self { args: words(invocation) })
+                Ok(Self {
+                    args: words(invocation),
+                })
             }
         }
     };
@@ -57,16 +91,16 @@ macro_rules! words_builtin {
 
 /// `only`'s help on the host, where nothing is enforced.
 #[cfg(not(target_os = "sumi"))]
-const ONLY_HELP: &str = "Gives the command exactly what is listed: folders, the network (net) and always its terminal. On this host it is not enforced: the command runs with everything your account can reach, and Fude says so.";
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal. It narrows programs: a builtin, function or alias is refused (give the program's path). Inside another only, it narrows that one further. On this host it is not enforced: the command runs with everything your account can reach, and Fude says so.";
 
 /// `only`'s help on Sumi, where it is enforced (plan 7e Task 4).
 #[cfg(target_os = "sumi")]
-const ONLY_HELP: &str = "Gives the command exactly what is listed: folders, the network (net) and always its terminal, plus programs (/boot) and the account query (/svc/accounts); nothing else is in its view. The network waits for networking (phase 11): with net the command runs without it.";
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal, plus programs (/boot) and the account query (/svc/accounts); nothing else is in its view. It narrows programs: a builtin, function or alias is refused (give the program's path). Inside another only, it narrows that one further. The network waits for networking (phase 11): with net the command runs without it.";
 
 words_builtin!(
     OnlyCommand,
     "Run a command with only the listed folders, network and terminal.",
-    "only <folder|net|@profile>... -- <command> [args...]",
+    "only <folder|file|net|@profile>... -- <command> [args...]",
     ONLY_HELP
 );
 words_builtin!(
@@ -94,7 +128,10 @@ where
 {
     type Error = brush_core::Error;
 
-    async fn execute(self, context: ExecutionContext<'_, SE>) -> Result<ExecutionResult, Self::Error> {
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
         let (what, cmd) = match split_only(&self.args) {
             Ok(split) => split,
             Err(e) => {
@@ -102,18 +139,64 @@ where
                 return Ok(status(2));
             }
         };
+        // Only a program gets the narrowing (final review I3): anything the shell runs itself
+        // would run with the shell's whole view while looking narrowed. Every word crosses
+        // quoted, so an assignment word would be taken for the program; it is refused, naming
+        // it, rather than looked up (ruling F2-I3).
+        if narrow::looks_like_an_assignment(&cmd[0]) {
+            writeln!(
+                context.stderr(),
+                "only: {} is an assignment; only narrows programs (give the program after --)",
+                cmd[0]
+            )?;
+            return Ok(status(2));
+        }
+        if let Some(what) = not_a_program(&context, &cmd[0]) {
+            writeln!(
+                context.stderr(),
+                "only: {name} is {what}; only narrows programs (give its path, e.g. /boot/bin/{name})",
+                name = cmd[0]
+            )?;
+            return Ok(status(2));
+        }
         let cwd = context.shell.working_dir().to_owned();
         let resolved = narrow::lock(&policy(&context)).resolve(what, &cwd);
-        let n = match resolved {
+        let mut n = match resolved {
             Ok(n) => n,
             Err(e) => {
                 writeln!(context.stderr(), "only: {e}")?;
                 return Ok(status(2));
             }
         };
-        if let Some(missing) = n.folders.iter().find(|f| !f.is_dir()) {
-            writeln!(context.stderr(), "only: {}: no such folder", missing.display())?;
+        // A folder or a file (Task 4 M3).
+        if let Some(missing) = n.folders.iter().find(|f| !f.exists()) {
+            writeln!(
+                context.stderr(),
+                "only: {}: no such file or folder",
+                missing.display()
+            )?;
             return Ok(status(2));
+        }
+        // Inside another `only` (its narrowing is in the environment this one runs in), this
+        // one narrows that one further, never wider (final review I2).
+        let outer = context.shell.env_str(ONLY_VAR).map(|v| v.into_owned());
+        if let Some(outer) = outer {
+            let Some(outer) = Narrowing::decode(&outer) else {
+                writeln!(
+                    context.stderr(),
+                    "only: {ONLY_VAR} does not say what to give; not started"
+                )?;
+                return Ok(status(2));
+            };
+            let (inside, left_out) = n.within(&outer);
+            for path in left_out {
+                writeln!(
+                    context.stderr(),
+                    "only: {}: outside the enclosing only; left out",
+                    path.display()
+                )?;
+            }
+            n = inside;
         }
         #[cfg(not(target_os = "sumi"))]
         writeln!(
@@ -134,7 +217,10 @@ where
             cmd.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ")
         );
         let source = context.shell.call_stack().current_pos_as_source_info();
-        context.shell.run_string(script, &source, &context.params).await
+        context
+            .shell
+            .run_string(script, &source, &context.params)
+            .await
     }
 }
 
@@ -144,7 +230,10 @@ where
 {
     type Error = brush_core::Error;
 
-    async fn execute(self, context: ExecutionContext<'_, SE>) -> Result<ExecutionResult, Self::Error> {
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
         let Some(first) = self.args.first() else {
             writeln!(context.stderr(), "usage: reach <command> [args...]")?;
             return Ok(status(2));
@@ -169,7 +258,10 @@ where
                 }
             }
             Ok(None) => {
-                writeln!(context.stdout(), "{first}: everything your account can reach (no rule)")?;
+                writeln!(
+                    context.stdout(),
+                    "{first}: everything your account can reach (no rule)"
+                )?;
             }
             Err(e) => {
                 writeln!(context.stderr(), "reach: {e}")?;
@@ -186,7 +278,10 @@ where
 {
     type Error = brush_core::Error;
 
-    async fn execute(self, context: ExecutionContext<'_, SE>) -> Result<ExecutionResult, Self::Error> {
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
         let policy = policy(&context);
         match self.args.as_slice() {
             [] => {
@@ -198,7 +293,9 @@ where
             [name] => {
                 let items = narrow::lock(&policy).profiles().get(name).cloned();
                 match items {
-                    Some(items) => writeln!(context.stdout(), "profile {name} = {}", items.join(" "))?,
+                    Some(items) => {
+                        writeln!(context.stdout(), "profile {name} = {}", items.join(" "))?
+                    }
                     None => {
                         writeln!(context.stderr(), "profile: no profile {name}")?;
                         return Ok(status(1));
@@ -209,7 +306,10 @@ where
                 narrow::lock(&policy).set_profile(name, items.to_vec());
             }
             _ => {
-                writeln!(context.stderr(), "usage: profile [<name> [= <folder|net|@profile>...]]")?;
+                writeln!(
+                    context.stderr(),
+                    "usage: profile [<name> [= <folder|net|@profile>...]]"
+                )?;
                 return Ok(status(2));
             }
         }
@@ -223,12 +323,20 @@ where
 {
     type Error = brush_core::Error;
 
-    async fn execute(self, context: ExecutionContext<'_, SE>) -> Result<ExecutionResult, Self::Error> {
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
         let policy = policy(&context);
         if self.args.is_empty() {
             let p = narrow::lock(&policy);
             for r in p.rules() {
-                writeln!(context.stdout(), "always {} = {}", r.commands.join(" "), r.items.join(" "))?;
+                writeln!(
+                    context.stdout(),
+                    "always {} = {}",
+                    r.commands.join(" "),
+                    r.items.join(" ")
+                )?;
             }
             return Ok(status(0));
         }
@@ -251,7 +359,10 @@ where
                 Ok(status(0))
             }
             _ => {
-                writeln!(context.stderr(), "usage: always <command>... = <folder|net|@profile>...")?;
+                writeln!(
+                    context.stderr(),
+                    "usage: always <command>... = <folder|net|@profile>..."
+                )?;
                 Ok(status(2))
             }
         }

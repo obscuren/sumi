@@ -48,9 +48,10 @@ impl ChildProcess {
     /// [`ProcessLauncher`](crate::extensions::ProcessLauncher) that starts processes the
     /// platform doesn't (Sumi's) does (Sumi patch 3): `$!` and `jobs -l` report `pid`, a
     /// pipeline's later stages join the group `pgid` names (its leader's `pid`, if the request
-    /// asked for a new group), and `fg`, `bg`, `kill` and waiting for a stop (Ctrl+Z) reach it
-    /// through the embedder's [`JobControl`](crate::jobcontrol::JobControl), never through the
-    /// platform's signals: these IDs are the launcher's, not the system's.
+    /// asked for a new group), and `fg`, `bg`, `kill %N` and waiting for a stop (Ctrl+Z) reach
+    /// its job through the embedder's [`JobControl`](crate::jobcontrol::JobControl), not the
+    /// platform's signals: these IDs are the launcher's, not the system's (a bare process ID
+    /// given to `kill` still goes to the platform: see [`crate::jobcontrol`]).
     ///
     /// # Arguments
     ///

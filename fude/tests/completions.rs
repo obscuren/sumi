@@ -25,23 +25,37 @@ async fn tab_offers_a_commands_flags_from_its_completion_file() {
     let shell = common::shell().await;
     let mut s = shell.lock().await;
     let folder = files.path().to_string_lossy().into_owned();
-    s.set_env_global("FUDE_COMPLETIONS", brush_core::ShellVariable::new(folder)).unwrap();
+    s.set_env_global("FUDE_COMPLETIONS", brush_core::ShellVariable::new(folder))
+        .unwrap();
     fude::completions::register(&mut s).unwrap();
 
-    assert_eq!(candidates(&mut s, "ls -").await, ["--all", "--help", "-a", "-l"]);
+    assert_eq!(
+        candidates(&mut s, "ls -").await,
+        ["--all", "--help", "-a", "-l"]
+    );
     assert_eq!(candidates(&mut s, "ls --a").await, ["--all"]);
     assert_eq!(candidates(&mut s, "/boot/bin/ls -l").await, ["-l"]);
     // Read on the first Tab: a changed file is not read again.
     std::fs::write(files.path().join("ls"), "-z  changed\n").unwrap();
-    assert_eq!(candidates(&mut s, "ls -").await, ["--all", "--help", "-a", "-l"]);
+    assert_eq!(
+        candidates(&mut s, "ls -").await,
+        ["--all", "--help", "-a", "-l"]
+    );
 
     // Not a flag: file names, as before (the tests run in Fude's folder).
     let names = candidates(&mut s, "ls Cargo.t").await;
     assert_eq!(names, ["Cargo.toml"]);
     let names = candidates(&mut s, "ls ").await;
-    assert!(names.iter().any(|n| n == "Cargo.toml") && names.iter().all(|n| !n.starts_with('-')), "{names:?}");
+    assert!(
+        names.iter().any(|n| n == "Cargo.toml") && names.iter().all(|n| !n.starts_with('-')),
+        "{names:?}"
+    );
 
     // Only commands with a file get a spec.
     assert!(s.completion_config().get(SpecName::Command("ls")).is_some());
-    assert!(s.completion_config().get(SpecName::Command("frob")).is_none());
+    assert!(
+        s.completion_config()
+            .get(SpecName::Command("frob"))
+            .is_none()
+    );
 }

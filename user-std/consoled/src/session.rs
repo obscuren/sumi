@@ -461,10 +461,23 @@ impl Console {
             },
             term::SET_MODES => match SetModes::decode(msg) {
                 Ok(m) => {
-                    let status = match self.jobs.set_modes(job, to_term(m.modes)) {
+                    let modes = to_term(m.modes);
+                    let before = self.jobs.job_modes(job);
+                    let status = match self.jobs.set_modes(job, modes) {
                         Ok(outs) => {
                             // The line typed so far, handed on (ruling L13).
                             self.apply(outs);
+                            // A test image's line: a cooked job's echo turned off or on (a
+                            // password prompt, `read -s`; not an editor's raw mode), so a boot
+                            // can see it.
+                            if self.log_frames
+                                && before.is_some_and(|b| {
+                                    b.canonical && modes.canonical && b.echo != modes.echo
+                                })
+                            {
+                                let echo = if modes.echo { "on" } else { "off" };
+                                self.say(format_args!("job {job} echo {echo}"));
+                            }
                             OK
                         }
                         Err(r) => refused(r),
@@ -810,11 +823,12 @@ impl Console {
         let Ok(len) = Resized(size).encode(&mut buf) else {
             return;
         };
-        let conns = self
-            .session
-            .conn
-            .into_iter()
-            .chain(self.session.jobs.values().flat_map(|io| io.conns.values().copied()));
+        let conns = self.session.conn.into_iter().chain(
+            self.session
+                .jobs
+                .values()
+                .flat_map(|io| io.conns.values().copied()),
+        );
         for conn in conns {
             let _ = channel_write(conn, &buf[..len], &[]);
         }

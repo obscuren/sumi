@@ -33,7 +33,10 @@ fn alt_arrows_move_by_stage() {
     assert_eq!(previous_stage(LINE, 3), 0);
     assert_eq!(
         stage_jump(LINE, 0, true),
-        ReedlineEvent::Edit(vec![EditCommand::MoveToPosition { position: 8, select: false }])
+        ReedlineEvent::Edit(vec![EditCommand::MoveToPosition {
+            position: 8,
+            select: false
+        }])
     );
 }
 
@@ -42,7 +45,11 @@ async fn the_stage_under_the_cursor_is_underlined_when_there_are_several() {
     let shell = common::shell().await;
     let hl = FudeHighlighter::new(shell);
     let underlined = |pieces: &[(nu_ansi_term::Style, String)]| -> String {
-        pieces.iter().filter(|(s, _)| s.is_underline).map(|(_, t)| t.as_str()).collect()
+        pieces
+            .iter()
+            .filter(|(s, _)| s.is_underline)
+            .map(|(_, t)| t.as_str())
+            .collect()
     };
     assert_eq!(underlined(&hl.pieces(LINE, 10)), "grep x");
     assert_eq!(underlined(&hl.pieces(LINE, 0)), "ls -l");
@@ -51,7 +58,9 @@ async fn the_stage_under_the_cursor_is_underlined_when_there_are_several() {
 }
 
 fn descriptions(list: &[reedline::Suggestion]) -> Vec<(String, Option<String>)> {
-    list.iter().map(|s| (s.value.clone(), s.description.clone())).collect()
+    list.iter()
+        .map(|s| (s.value.clone(), s.description.clone()))
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -62,17 +71,29 @@ async fn command_completions_say_what_each_command_is() {
     let d = descriptions(c.complete("fudefn_", 7).suggestions());
     assert_eq!(d, [("fudefn_x".to_owned(), Some("function".to_owned()))]);
     let d = descriptions(c.complete("fudeal_", 7).suggestions());
-    assert_eq!(d, [("fudeal_x".to_owned(), Some("alias for echo hi".to_owned()))]);
+    assert_eq!(
+        d,
+        [("fudeal_x".to_owned(), Some("alias for echo hi".to_owned()))]
+    );
     let d = descriptions(c.complete("ls | pus", 8).suggestions());
-    let pushd = d.iter().find(|(v, _)| v == "pushd").unwrap_or_else(|| panic!("{d:?}"));
+    let pushd = d
+        .iter()
+        .find(|(v, _)| v == "pushd")
+        .unwrap_or_else(|| panic!("{d:?}"));
     let desc = pushd.1.as_deref().unwrap();
-    assert!(!desc.is_empty() && !desc.starts_with("pushd - "), "{desc:?}");
+    assert!(
+        !desc.is_empty() && !desc.starts_with("pushd - "),
+        "{desc:?}"
+    );
     // Command names after a separator replace just that word.
     let all = c.complete("ls && pus", 9).suggestions().to_vec();
     let s = all.iter().find(|s| s.value == "pushd").unwrap();
     assert_eq!((s.span.start, s.span.end), (6, 9));
     let d = descriptions(c.complete("whil", 4).suggestions());
-    assert!(d.contains(&("while".to_owned(), Some("keyword".to_owned()))), "{d:?}");
+    assert!(
+        d.contains(&("while".to_owned(), Some("keyword".to_owned()))),
+        "{d:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -85,7 +106,10 @@ async fn flags_come_from_completion_files() {
     .unwrap();
     let shell = common::shell().await;
     let mut c = FudeCompleter::new(shell).with_dir(dir.path().to_owned());
-    let d = descriptions(c.complete("echo x | /usr/local/bin/frob --", 31).suggestions());
+    let d = descriptions(
+        c.complete("echo x | /usr/local/bin/frob --", 31)
+            .suggestions(),
+    );
     assert_eq!(
         d,
         [
@@ -96,12 +120,26 @@ async fn flags_come_from_completion_files() {
     // The span replaces the flag being typed.
     let all = c.complete("frob --v", 8).suggestions().to_vec();
     let s = &all[0];
-    assert_eq!((s.value.as_str(), s.span.start, s.span.end), ("--verbose", 5, 8));
+    assert_eq!(
+        (s.value.as_str(), s.span.start, s.span.end),
+        ("--verbose", 5, 8)
+    );
     // Fude's own builtins describe their flags.
     let d = descriptions(c.complete("always -", 8).suggestions());
-    assert!(d.contains(&("-r".to_owned(), Some("remove the rules for these commands".to_owned()))), "{d:?}");
+    assert!(
+        d.contains(&(
+            "-r".to_owned(),
+            Some("remove the rules for these commands".to_owned())
+        )),
+        "{d:?}"
+    );
     // Not a flag: nothing added.
-    assert!(c.complete("frob x", 6).suggestions().iter().all(|s| !s.value.starts_with('-')));
+    assert!(
+        c.complete("frob x", 6)
+            .suggestions()
+            .iter()
+            .all(|s| !s.value.starts_with('-'))
+    );
 }
 
 /// Plan 7e Task 5: the user's completion files come first, then the system's (the tools' own,
@@ -110,20 +148,41 @@ async fn flags_come_from_completion_files() {
 async fn user_completion_files_win_over_the_systems() {
     let user = tempfile::tempdir().unwrap();
     let system = tempfile::tempdir().unwrap();
-    std::fs::write(system.path().join("frob"), "-a  the system's a\n-s  only the system's\n").unwrap();
-    std::fs::write(system.path().join("grep"), "-c --count  count the lines instead\n").unwrap();
+    std::fs::write(
+        system.path().join("frob"),
+        "-a  the system's a\n-s  only the system's\n",
+    )
+    .unwrap();
+    std::fs::write(
+        system.path().join("grep"),
+        "-c --count  count the lines instead\n",
+    )
+    .unwrap();
     std::fs::write(user.path().join("frob"), "-a  the user's a\n").unwrap();
     let shell = common::shell().await;
-    let mut c = FudeCompleter::new(shell).with_dirs(vec![user.path().to_owned(), system.path().to_owned()]);
+    let mut c =
+        FudeCompleter::new(shell).with_dirs(vec![user.path().to_owned(), system.path().to_owned()]);
     let d = descriptions(c.complete("frob -", 6).suggestions());
     assert_eq!(d, [("-a".to_owned(), Some("the user's a".to_owned()))]);
     let d = descriptions(c.complete("grep --c", 8).suggestions());
-    assert_eq!(d, [("--count".to_owned(), Some("count the lines instead".to_owned()))]);
+    assert_eq!(
+        d,
+        [(
+            "--count".to_owned(),
+            Some("count the lines instead".to_owned())
+        )]
+    );
     // Fude looks in the system's folder last.
     let dirs = fude::config::completion_dirs();
     let system_dir = std::path::Path::new(fude::config::SYSTEM_COMPLETIONS);
-    assert_eq!(dirs.last().map(std::path::PathBuf::as_path), Some(system_dir));
-    assert_eq!(fude::config::SYSTEM_COMPLETIONS, "/boot/share/fude/completions");
+    assert_eq!(
+        dirs.last().map(std::path::PathBuf::as_path),
+        Some(system_dir)
+    );
+    assert_eq!(
+        fude::config::SYSTEM_COMPLETIONS,
+        "/boot/share/fude/completions"
+    );
 }
 
 #[test]

@@ -149,6 +149,8 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ReadCommand {
                 brush_core::ExecutionResult::new(TIMEOUT_EXIT_CODE),
             ),
             ReadResult::InputReady => (None, brush_core::ExecutionResult::success()),
+            // Nothing was read, and nothing is assigned.
+            ReadResult::Refused => return Ok(brush_core::ExecutionResult::new(2)),
         };
 
         // Assign input to variables based on options.
@@ -297,6 +299,9 @@ enum ReadResult {
     InputReady,
     /// For `-t 0`: no input immediately available (exit 1).
     InputNotReady,
+    /// For `-s`: the input may be a terminal whose echo can't be turned off, so nothing was
+    /// read (exit 2; Sumi patch 11).
+    Refused,
 }
 
 /// Helper struct that encapsulates the state for reading input character by character.
@@ -577,7 +582,15 @@ impl ReadCommand {
         mut stderr_file: impl std::io::Write,
         timeout: Option<Duration>,
     ) -> Result<ReadResult, brush_core::Error> {
-        let term_mode = self.setup_terminal_settings(&input_file)?;
+        let term_mode = match self.setup_terminal_settings(&input_file) {
+            Ok(mode) => mode,
+            // Sumi patch 11: a secret is never read where it may show.
+            Err(e) if self.silent => {
+                writeln!(stderr_file, "read: -s: cannot turn echo off here: {e}")?;
+                return Ok(ReadResult::Refused);
+            }
+            Err(e) => return Err(e),
+        };
 
         // Display prompt on stderr, but only if input is from a terminal (per bash behavior).
         if let Some(prompt) = &self.prompt {
@@ -632,10 +645,24 @@ impl ReadCommand {
     ) -> Result<Option<brush_core::terminal::AutoModeGuard>, brush_core::Error> {
         // The terminal settings stubs can create a guard for any file.
         if !file.is_terminal() {
+            // Sumi patch 11: input that may be a terminal the shell can't set (on Sumi, the
+            // process's own stdin) is never read with -s.
+            if self.silent && brush_core::sys::terminal::may_be_terminal(file) {
+                return Err(brush_core::ErrorKind::NotSupportedOnThisPlatform(
+                    "telling whether standard input is a terminal",
+                )
+                .into());
+            }
             return Ok(None);
         }
 
-        let mode = brush_core::terminal::AutoModeGuard::new(file.to_owned()).ok();
+        // With -s, a terminal whose settings can't be had is not read (Sumi patch 11): its
+        // echo would stay on.
+        let mode = match brush_core::terminal::AutoModeGuard::new(file.to_owned()) {
+            Ok(mode) => Some(mode),
+            Err(e) if self.silent => return Err(e),
+            Err(_) => None,
+        };
         if let Some(mode) = &mode {
             let config = brush_core::terminal::Settings::builder()
                 .line_input(false)

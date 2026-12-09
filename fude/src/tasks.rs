@@ -19,6 +19,11 @@
 //! launcher puts only what runs outside the background in front (plan 7e Task 3: `cmd &` is
 //! never the terminal's front job).
 //!
+//! Ended threads are joined (at the next thread start or prompt) only once they have finished,
+//! with no deadline (a thread's tail is its trivial TLS destructors and the kernel's end), and
+//! never under a lock a thread's tail may take (the first `&` task's start joins under the
+//! background runtime's lock, which no tail takes).
+//!
 //! On the host Fude keeps brush's own spawner (tokio's multi-thread runtime hides neither
 //! problem); the tests run this one there too, with [`Threads`] standing in for threads that
 //! cannot start.
@@ -37,8 +42,9 @@ use brush_core::tasks::TaskHandle;
 /// threads a level of nested substitutions. A thread's stack is memory taken when the thread
 /// starts (on Sumi a memory object, committed, with a guard page): 256 frames each. Measured in
 /// the fude boot: a function call level takes about 27 KiB, so 1 MiB runs a function recursing
-/// 30 deep (40 overflow); a session's memory holds about 14 levels of nested substitutions, and
-/// a deeper one is refused (`cannot start: no memory`), the shell living on.
+/// 30 deep (40 overflow); of nested substitutions in a session's memory, 12 levels run and 24
+/// are refused (`cannot start: no memory`), the shell living on (the edge between was not
+/// measured).
 pub const THREAD_STACK: usize = 1 << 20;
 
 /// The frames a new thread must leave free beside its stack (1 MiB): the shell's heap, and

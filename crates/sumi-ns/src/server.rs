@@ -45,15 +45,17 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use sumi_abi::{Error, Handle, Stamp};
-use sumi_proto::dir::{self, Bind, BindScope, Derive, Entry, Open, ReadDir, ReadDirReply, Unbind};
+use sumi_proto::dir::{
+    self, Bind, BindScope, Derive, Entry, Mkdir, Open, ReadDir, ReadDirReply, Unbind,
+};
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
-use sumi_proto::{BAD_MESSAGE, OK, Status, UNSUPPORTED, from_error, kind, path};
+use sumi_proto::{BAD_MESSAGE, BAD_PATH, EXISTS, OK, Status, UNSUPPORTED, from_error, kind, path};
 
 use crate::{
     ADMIN_HANDLES, ADMIN_NODE_BYTES, Account, Budget, CLIENT_HANDLES, CLIENT_HANDLES_PER_APP,
     CLIENT_NODE_BYTES, CLIENT_NODE_BYTES_PER_APP, CONNECTIONS_PER_APP, ConnId, MountId, Namespace,
-    NodeId, PerApp, Resolved, SCOPE_HANDLES, SCOPE_HANDLES_PER_APP, SCOPE_NODE_BYTES, ViewId,
-    within,
+    NodeId, NsError, PerApp, Resolved, SCOPE_HANDLES, SCOPE_HANDLES_PER_APP, SCOPE_NODE_BYTES,
+    ViewId, within,
 };
 
 const PAGE: usize = 4096;
@@ -513,6 +515,7 @@ impl State {
             dir::BIND => self.bind(conn, &c, &header, msg, stamp, handles, &mut out),
             dir::UNBIND => self.unbind(conn, &c, &header, msg, handles, &mut out),
             dir::BIND_SCOPE => self.bind_scope(conn, &c, &header, msg, stamp, handles, &mut out),
+            dir::MKDIR => self.mkdir(conn, &c, &header, msg, handles, &mut out),
             _ => {
                 out.close(handles);
                 out.status(conn, &header, UNSUPPORTED);
@@ -645,6 +648,42 @@ impl State {
             }
             Err(e) => out.refuse(end, e.status()),
         }
+    }
+
+    /// `MKDIR` (ruling T4-C1): `nsd` makes no directories, but a name it already holds under
+    /// the connection's directory (a folder, a mount point, a kept path inside a mount) is
+    /// `EXISTS`, so `std`'s `create_dir_all` takes it as there. Any other name is
+    /// `UNSUPPORTED`, a path that is not one valid name `BAD_PATH` or `UNSUPPORTED`. Nothing is
+    /// forwarded or created.
+    fn mkdir(
+        &mut self,
+        conn: ConnId,
+        c: &Conn,
+        header: &Header,
+        msg: &[u8],
+        handles: &[Handle],
+        out: &mut Out,
+    ) {
+        let request = match Mkdir::decode(msg) {
+            Ok(m) if handles.is_empty() => m,
+            _ => {
+                out.close(handles);
+                return out.status(conn, header, BAD_MESSAGE);
+            }
+        };
+        let status = match path::check(request.path, false) {
+            Err(status) => status,
+            Ok(_) if request.path.is_empty() => BAD_PATH,
+            // More than one name: below a mount it is the mount's to make, and `nsd` forwards
+            // no change.
+            Ok(_) if request.path.contains('/') => UNSUPPORTED,
+            Ok(_) => match self.ns.resolve_from(c.node, request.path) {
+                // A dead mount's point is still a name here.
+                Ok(_) | Err(NsError::Unavailable) => EXISTS,
+                Err(_) => UNSUPPORTED,
+            },
+        };
+        out.status(conn, header, status);
     }
 
     fn read_dir(

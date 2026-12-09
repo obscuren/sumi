@@ -41,7 +41,10 @@ pub async fn capture<SE: ShellExtensions>(
     let (reader, writer) = match std::io::pipe() {
         Ok(p) => p,
         Err(e) => {
-            return Captured { text: format!("fude: cannot capture output: {e}\n"), ..Captured::default() };
+            return Captured {
+                text: format!("fude: cannot capture output: {e}\n"),
+                ..Captured::default()
+            };
         }
     };
     let writer = Arc::new(writer);

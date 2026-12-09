@@ -7,7 +7,7 @@
 use std::io::Read;
 use std::process::ExitCode;
 
-use tools::{Out, specs};
+use tools::{Out, Tool, specs};
 
 /// The bytes of the SET `text`, in order, or a usage error.
 fn set(text: &str) -> Vec<u8> {
@@ -79,6 +79,9 @@ fn main() -> ExitCode {
     if delete && !squeeze && set2.is_some() {
         specs::TR.usage_error("-d takes one SET without -s");
     }
+    if delete && squeeze && set2.is_none() {
+        specs::TR.usage_error("-ds takes two SETs");
+    }
     if translate && set2.as_ref().is_some_and(Vec::is_empty) {
         specs::TR.usage_error("SET2 is empty");
     }
@@ -99,6 +102,7 @@ fn main() -> ExitCode {
             squeezed[usize::from(b)] = true;
         }
     }
+    let mut tool = Tool::new("tr");
     let mut out = Out::new("tr");
     let mut input = std::io::stdin().lock();
     let mut buf = vec![0u8; 64 * 1024];
@@ -110,8 +114,8 @@ fn main() -> ExitCode {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                eprintln!("tr: standard input: {}", tools::reason(&e));
-                return ExitCode::from(1);
+                tool.fail("standard input", &e);
+                break;
             }
         };
         done.clear();
@@ -130,5 +134,5 @@ fn main() -> ExitCode {
         out.flush();
     }
     out.flush();
-    ExitCode::SUCCESS
+    tool.status()
 }

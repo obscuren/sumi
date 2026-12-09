@@ -14,13 +14,15 @@
 //!   terminal's front job; every foreground pipeline of the line is in it, and each of its
 //!   processes gets a job connection of its own to it as `tty` ([`Spawner::connect_job`]).
 //!   The shell's own stdin is [`ConsoleInput`], the run's stdin, so a builtin's `read` reads
-//!   the run's input too, and Ctrl+D ends that alone (ruling T2-I3). A pipeline started in
-//!   the background gets no console and is not in front: an `&` pipeline of plain commands
-//!   brush launches itself (`LaunchRequest::background`, brush patch 10, so its job has these
-//!   IDs and `kill %N`, `fg %N` and `$!` reach it), any other `&` list's launches come from a
-//!   task of its own ([`crate::tasks::in_background`]). `fg` puts a running one in front: Ctrl+C
-//!   reaches it, and its stdin stays `/dev/null` (ruling T3-I1). Before the next prompt the run ends ([`Launcher::end_run`]) and the shell's own
-//!   job comes in front again.
+//!   the run's input too, and Ctrl+D ends that alone (ruling T2-I3); it is a terminal, whose
+//!   echo `read -s` turns off on the run's console job (brush patch 11, ruling F-I1). A
+//!   pipeline started in the background gets no console and is not in front: an `&` pipeline
+//!   of plain commands brush launches itself (`LaunchRequest::background`, brush patch 10, so
+//!   its job has these IDs and `kill %N`, `fg %N` and `$!` reach it), any other `&` list's
+//!   launches come from a task of its own ([`crate::tasks::in_background`]). `fg` puts a
+//!   running one in front: Ctrl+C reaches it, and its stdin stays `/dev/null` (ruling T3-I1).
+//!   Before the next prompt the run ends ([`Launcher::end_run`]) and the shell's own job comes
+//!   in front again.
 //! - **Ctrl+C** (spec §12.4, [`Launcher::key`]): `INTERRUPT` on the `ctl` of each process of
 //!   the foreground pipelines that said `HANDLES_INTERRUPTS`; a pipeline none of whose
 //!   processes did is killed ([`Spawner::kill_job`], the job and not each process); a second
@@ -40,8 +42,8 @@
 //!   Unix's open-file description is. A process's exit is reported only after what it wrote
 //!   is in the file. When the last process given a read file's pump exits, the pump stops and
 //!   the file goes back by what it read and no process took (ruling T3-I2), so a builtin `read`
-//!   after it reads on where the programs stopped. A file is never handed on as `fd:N:file`; descriptors past 2 are not
-//!   handed on at all.
+//!   after it reads on where the programs stopped. A file is never handed on as `fd:N:file`;
+//!   descriptors past 2 are not handed on at all.
 //! - **The hang-up** ([`Launcher::hang_up`]): every pipeline's job is killed.
 //! - **Narrowing** (plan 7e Task 4; Fude spec §3): a launch whose environment carries
 //!   [`ONLY_VAR`] (what `only` or a rule gives it, handed on by
@@ -290,6 +292,22 @@ pub trait Spawner: Send + Sync + Sized + 'static {
     ///
     /// If the console refuses (the job is not in front).
     fn set_modes(&self, conn: &Self::Conn, modes: Self::Modes) -> io::Result<()>;
+
+    /// Whether a console job echoes what is typed (`GET_MODES`).
+    ///
+    /// # Errors
+    ///
+    /// If the console refuses.
+    fn echo(&self, conn: &Self::Conn) -> io::Result<bool>;
+
+    /// Turns a console job's echo on or off, its other modes kept (`GET_MODES`, then
+    /// `SET_MODES` if the echo changes): `read -s` (brush patch 11). Typed with echo off, a
+    /// cooked line is marked unseen by the console (invariant D9).
+    ///
+    /// # Errors
+    ///
+    /// If the console refuses (the job is not in front).
+    fn set_echo(&self, conn: &Self::Conn, on: bool) -> io::Result<()>;
 }
 
 /// A key the console reports as an event.
@@ -441,7 +459,7 @@ impl<S: Spawner> Inner<S> {
 
     /// The run's console, opened and put in front if there is none (and the shell has a
     /// terminal).
-    fn run_console(&self, state: &mut State<S>) -> Option<Arc<Console<S>>> {
+    pub(crate) fn run_console(&self, state: &mut State<S>) -> Option<Arc<Console<S>>> {
         self.own?;
         if state.run.is_none() {
             match self.spawner.open_job() {
@@ -935,7 +953,19 @@ impl<S: Spawner> Launcher<S> {
             let mut fds = [Fd::Null, Fd::Null, Fd::Null];
             for (fd, slot) in fds.iter_mut().enumerate() {
                 let file = request.open_files.remove_fd(fd as brush_core::ShellFd);
-                *slot = self.fd(&mut state, fd as brush_core::ShellFd, file, &mut pumps)?;
+                match self.fd(&mut state, fd as brush_core::ShellFd, file, &mut pumps) {
+                    Ok(given) => *slot = given,
+                    Err(e) => {
+                        // It never starts: the files it was to read are let go, as for a
+                        // failed spawn, so their pumps stop (final review item 8).
+                        for (pump, reads) in &pumps {
+                            if *reads {
+                                inner.reader_exited(&mut state, pump);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
             }
             let Some(g) = state.groups.get_mut(&id) else {
                 return Err(io::Error::other("the pipeline is gone"));
@@ -1031,6 +1061,18 @@ impl<S: Spawner> Launcher<S> {
             Ok(ExecutionResult::new(status))
         };
         Ok(ChildProcess::from_future(future).with_id(pid, reported))
+    }
+}
+
+/// The caps of a pipeline's job (ruling L28, invariant P3): half the session's frames and
+/// kernel bytes (its caps in force, `job_info`), no reserve, nothing else capped beyond the
+/// session. Here, not in the Sumi spawner, so the host tests reach it.
+#[must_use]
+pub fn pipeline_limits(session: &sumi_abi::JobLimits) -> sumi_abi::JobLimits {
+    sumi_abi::JobLimits {
+        frames: session.frames / 2,
+        kernel_bytes: session.kernel_bytes / 2,
+        ..sumi_abi::JobLimits::UNLIMITED
     }
 }
 
@@ -1198,6 +1240,12 @@ impl<S: Spawner> io::Write for ConsoleInput<S> {
 impl<S: Spawner> brush_core::openfiles::Stream for ConsoleInput<S> {
     fn clone_box(&self) -> Box<dyn brush_core::openfiles::Stream> {
         Box::new(self.clone())
+    }
+
+    /// The terminal's input: its echo (`read -s`) goes through the job-control hook to the
+    /// run's console job (brush patch 11; [`crate::sumi::control`]).
+    fn is_terminal(&self) -> bool {
+        true
     }
 
     #[cfg(unix)]

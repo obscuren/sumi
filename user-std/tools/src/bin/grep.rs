@@ -6,7 +6,8 @@
 //! The expressions work on bytes, as in the C locale: classes (`\w`, `[[:alpha:]]`) and `-i`
 //! know ASCII only, `.` matches one byte, and other characters match their UTF-8 bytes. (So
 //! `regex` is built without its Unicode tables and fast paths: `grep` is 0.7 MB rather than
-//! 2 MB, and a session copies a program's whole image when it starts one.)
+//! 2 MB, which mattered while a session copied a program's whole image to start it, before
+//! plan 7e Task 3b; turning Unicode back on is a follow-up.)
 //!
 //! It reads a line at a time and writes each match as it comes (`-q` ends at the first), so it
 //! works on endless input.
@@ -35,26 +36,55 @@ struct Search {
 
 /// The extended expression of the basic one `basic`: in a basic expression `+ ? | ( ) { }` are
 /// plain characters and the same with a backslash are operators; in an extended one the other
-/// way round.
+/// way round. A `*` with nothing to repeat (the expression's first character, or the first
+/// after a leading `^`, a `\\(` or a `\\|`) is a plain `*` in a basic expression (POSIX).
 fn extended(basic: &str) -> String {
     let mut out = String::with_capacity(basic.len());
     let mut chars = basic.chars();
+    // Whether a `*` here would have nothing to repeat, and whether a `^` here anchors.
+    let mut nothing_before = true;
+    let mut anchor_here = true;
     while let Some(c) = chars.next() {
-        match c {
+        let (nothing, anchor) = match c {
             '\\' => match chars.next() {
-                Some(d @ ('+' | '?' | '|' | '(' | ')' | '{' | '}')) => out.push(d),
+                Some(d @ ('(' | '|')) => {
+                    out.push(d);
+                    (true, true)
+                }
+                Some(d @ ('+' | '?' | ')' | '{' | '}')) => {
+                    out.push(d);
+                    (false, false)
+                }
                 Some(d) => {
                     out.push('\\');
                     out.push(d);
+                    (false, false)
                 }
-                None => out.push_str("\\\\"),
+                None => {
+                    out.push_str("\\\\");
+                    (false, false)
+                }
             },
             '+' | '?' | '|' | '(' | ')' | '{' | '}' => {
                 out.push('\\');
                 out.push(c);
+                (false, false)
             }
-            _ => out.push(c),
-        }
+            '*' if nothing_before => {
+                out.push_str("\\*");
+                (false, false)
+            }
+            '^' if anchor_here => {
+                out.push(c);
+                (true, false)
+            }
+            _ => {
+                out.push(c);
+                (false, false)
+            }
+        };
+        nothing_before = nothing;
+        anchor_here = anchor;
     }
     out
 }

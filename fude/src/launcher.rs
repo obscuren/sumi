@@ -148,7 +148,11 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
     ///
     /// When the narrowing can't be worked out: an [`ONLY_VAR`] that doesn't decode, or a rule
     /// for this command that doesn't resolve. The command is then not started.
-    fn prepare(&self, kind: LaunchKind, request: &mut LaunchRequest) -> std::io::Result<Option<u64>> {
+    fn prepare(
+        &self,
+        kind: LaunchKind,
+        request: &mut LaunchRequest,
+    ) -> std::io::Result<Option<u64>> {
         let mut peek = None;
         let mut only = None;
         request.env.retain(|(name, value)| {
@@ -204,7 +208,12 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
             narrowing,
         };
         if self.echo {
-            eprintln!("fude: {:?} {} {:?}", record.kind, record.program.display(), record.args);
+            eprintln!(
+                "fude: {:?} {} {:?}",
+                record.kind,
+                record.program.display(),
+                record.args
+            );
         }
         self.log.push(record);
         Ok(peek)
@@ -217,17 +226,27 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
     ///
     /// When the rule doesn't resolve (an unknown or self-referencing profile): a rule that
     /// can't be applied refuses the command, never runs it with everything.
-    fn by_rule(&self, request: &LaunchRequest, notice: &mut Option<String>) -> std::io::Result<Option<Narrowing>> {
+    fn by_rule(
+        &self,
+        request: &LaunchRequest,
+        notice: &mut Option<String>,
+    ) -> std::io::Result<Option<Narrowing>> {
         let policy = narrow::lock(&self.policy);
         let Some(rule) = policy.rule_for(&request.argv0) else {
             return Ok(None);
         };
-        let n = policy.resolve(&rule.items, &request.working_dir).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("rule `always {} = {}`: {e}; not started", rule.commands.join(" "), rule.items.join(" ")),
-            )
-        })?;
+        let n = policy
+            .resolve(&rule.items, &request.working_dir)
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "rule `always {} = {}`: {e}; not started",
+                        rule.commands.join(" "),
+                        rule.items.join(" ")
+                    ),
+                )
+            })?;
         // Never pretend: say each time a rule would have applied.
         #[cfg(not(target_os = "sumi"))]
         {

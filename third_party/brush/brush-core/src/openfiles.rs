@@ -34,6 +34,14 @@ pub trait Stream: std::io::Read + std::io::Write + Send + Sync {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }
+
+    /// Whether the stream is a terminal's input (Sumi patch 11): an embedder's stream that
+    /// reads what is typed (on Sumi, a console job's input) says so, and the terminal's
+    /// settings (`read -s`'s echo) then go through the embedder's job-control hook. Default:
+    /// `false`.
+    fn is_terminal(&self) -> bool {
+        false
+    }
 }
 
 /// Represents a file open in a shell context.
@@ -192,7 +200,8 @@ impl OpenFile {
             Self::Stdout(f) => f.is_terminal(),
             Self::Stderr(f) => f.is_terminal(),
             Self::File(f) => f.is_terminal(),
-            Self::PipeReader(_) | Self::PipeWriter(_) | Self::Stream(_) => false,
+            Self::Stream(s) => s.is_terminal(),
+            Self::PipeReader(_) | Self::PipeWriter(_) => false,
         }
     }
 }
@@ -512,5 +521,47 @@ mod tests {
 
         let null = crate::ioutils::FailingReaderWriter::new("test");
         assert!(Stream::as_any(&null).is_none());
+    }
+
+    /// A terminal's input an embedder made says so (Sumi patch 11); other streams are not
+    /// terminals.
+    #[test]
+    fn an_embedders_terminal_stream_is_a_terminal() {
+        #[derive(Clone)]
+        struct Typed;
+        impl std::io::Read for Typed {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl std::io::Write for Typed {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Stream for Typed {
+            fn clone_box(&self) -> Box<dyn Stream> {
+                Box::new(self.clone())
+            }
+            #[cfg(unix)] // ast-grep-ignore: platform-cfg-outside-sys
+            fn try_clone_to_owned(&self) -> Result<std::os::fd::OwnedFd, crate::error::Error> {
+                Err(crate::error::ErrorKind::CannotConvertToNativeFd.into())
+            }
+            #[cfg(unix)] // ast-grep-ignore: platform-cfg-outside-sys
+            fn try_borrow_as_fd(&self) -> Result<std::os::fd::BorrowedFd<'_>, crate::error::Error> {
+                Err(crate::error::ErrorKind::CannotConvertToNativeFd.into())
+            }
+            fn is_terminal(&self) -> bool {
+                true
+            }
+        }
+        let typed = OpenFile::Stream(Box::new(Typed));
+        let clone = typed.clone();
+        assert!(typed.is_terminal());
+        assert!(clone.is_terminal());
+        assert!(!OpenFile::Stream(Box::new(Mine(1))).is_terminal());
     }
 }

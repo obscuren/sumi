@@ -37,7 +37,10 @@ pub struct FudeHighlighter<SE: brush_core::ShellExtensions> {
 impl<SE: brush_core::ShellExtensions> FudeHighlighter<SE> {
     /// A highlighter for `shell`.
     pub const fn new(shell: ShellRef<SE>) -> Self {
-        Self { shell, mirror: None }
+        Self {
+            shell,
+            mirror: None,
+        }
     }
 
     /// Also keeps `mirror` up to date with the line and cursor (for stage jumps).
@@ -52,10 +55,14 @@ impl<SE: brush_core::ShellExtensions> FudeHighlighter<SE> {
     pub fn pieces(&self, line: &str, cursor: usize) -> Vec<(Style, String)> {
         // brush leaves the word under the cursor unchecked; Fude checks it too,
         // so a command still being typed is red until it names something (as fish).
-        let spans: Vec<(HighlightKind, std::ops::Range<usize>)> = with_shell(&self.shell, |shell| {
-            let h = highlight_command(shell, line, line.len() + 1);
-            h.spans().iter().map(|s| (s.kind, s.range.clone())).collect()
-        });
+        let spans: Vec<(HighlightKind, std::ops::Range<usize>)> =
+            with_shell(&self.shell, |shell| {
+                let h = highlight_command(shell, line, line.len() + 1);
+                h.spans()
+                    .iter()
+                    .map(|s| (s.kind, s.range.clone()))
+                    .collect()
+            });
         let current = if crate::stages::stages(line).len() > 1 {
             crate::stages::stage_at(line, cursor).map(|s| s.range)
         } else {
@@ -78,7 +85,10 @@ impl<SE: brush_core::ShellExtensions> FudeHighlighter<SE> {
                 let (a, b) = (w[0], w[1]);
                 let Some(text) = line.get(a..b) else { continue };
                 let inside = current.as_ref().is_some_and(|c| a >= c.start && b <= c.end);
-                out.push((if inside { style.underline() } else { style }, text.to_owned()));
+                out.push((
+                    if inside { style.underline() } else { style },
+                    text.to_owned(),
+                ));
             }
         }
         out
@@ -88,7 +98,8 @@ impl<SE: brush_core::ShellExtensions> FudeHighlighter<SE> {
 impl<SE: brush_core::ShellExtensions> reedline::Highlighter for FudeHighlighter<SE> {
     fn highlight(&self, line: &str, cursor: usize) -> reedline::StyledText {
         if let Some(m) = &self.mirror {
-            *m.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (line.to_owned(), cursor);
+            *m.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                (line.to_owned(), cursor);
         }
         let mut styled = reedline::StyledText::new();
         for piece in self.pieces(line, cursor) {

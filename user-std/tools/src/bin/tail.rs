@@ -1,6 +1,7 @@
 //! `tail [-n NUM] [-c NUM] [FILE]...`: writes the last 10 lines (or NUM lines, or NUM bytes)
 //! of each FILE (standard input for none or `-`); `+NUM` writes from line or byte NUM on. A
-//! `==> FILE <==` header comes before each when there are several. No `-f`.
+//! `==> FILE <==` header comes before each when there are several. No `-f`. It holds each
+//! input whole before it writes (so it never ends on endless input).
 
 use std::process::ExitCode;
 

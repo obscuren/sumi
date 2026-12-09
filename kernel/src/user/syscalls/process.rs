@@ -135,6 +135,11 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
         return Err(Error::Invalid);
     }
     check_listed(&caller.handles.lock(), list)?;
+    // Device memory the kernel never reads: refused before anything is charged, as when the
+    // image was copied out first (final review item 11, Task 3b M1).
+    if elf_vmo.is_physical() {
+        return Err(Error::Invalid);
+    }
 
     let vmo: &MemoryObject = &elf_vmo;
     let prepared = process::prepare(&job, vmo, name, identity, nhandles, names, startup_len);

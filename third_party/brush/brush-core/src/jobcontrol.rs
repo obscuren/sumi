@@ -6,10 +6,13 @@
 //! processes (its [`ProcessLauncher`](crate::extensions::ProcessLauncher)) can. It installs a
 //! [`JobControl`] once ([`set_job_control`]), and the shell asks it:
 //!
-//! - for every child its launcher gave IDs with
-//!   [`ChildProcess::with_id`](crate::processes::ChildProcess::with_id), on every platform:
-//!   those IDs are the launcher's, not the system's, so the platform's signals must never
-//!   reach them;
+//! - for the job control of every job whose children its launcher gave IDs with
+//!   [`ChildProcess::with_id`](crate::processes::ChildProcess::with_id), on every platform
+//!   (`fg`, `bg`, `kill %N`, `wait`, Ctrl+Z): those IDs are the launcher's, not the system's,
+//!   so the platform's signals must not reach them that way. (A `kill` given a bare process
+//!   ID still goes to the platform's `kill_process`: on Sumi that is the hook too; on Unix an
+//!   embedder whose launcher gives IDs would have it signal the host's process of that number,
+//!   and none does.)
 //! - on Sumi, for everything the platform's `signal` and `terminal` modules do (the shell's
 //!   own Ctrl+C, giving itself the terminal back).
 //!
@@ -92,6 +95,19 @@ pub trait JobControl: Send + Sync {
     fn interrupt_notification(&self) -> Notification {
         Box::pin(std::future::pending())
     }
+
+    /// Whether the terminal echoes what is typed, for the terminal whose input the embedder
+    /// gave the shell as a stream (`Stream::is_terminal`; Sumi patch 11). Default:
+    /// unsupported.
+    fn terminal_echo(&self) -> Result<bool, error::Error> {
+        Err(error::ErrorKind::NotSupportedOnThisPlatform("terminal echo").into())
+    }
+
+    /// Turns that terminal's echo on or off (`read -s`; Sumi patch 11). Default: unsupported,
+    /// and then `read -s` refuses rather than read a secret that shows.
+    fn set_terminal_echo(&self, _on: bool) -> Result<(), error::Error> {
+        Err(error::ErrorKind::NotSupportedOnThisPlatform("terminal echo").into())
+    }
 }
 
 /// What a request goes to when no hook is installed.
@@ -110,7 +126,7 @@ pub fn set_job_control(control: Arc<dyn JobControl>) {
 
 /// Calls `f` with the installed hook, or the default one (the hook is cloned out first, so it
 /// may install another).
-fn with_installed<T>(f: impl FnOnce(&dyn JobControl) -> T) -> T {
+pub(crate) fn with_installed<T>(f: impl FnOnce(&dyn JobControl) -> T) -> T {
     let installed = INSTALLED
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -121,7 +137,6 @@ fn with_installed<T>(f: impl FnOnce(&dyn JobControl) -> T) -> T {
     }
 }
 
-/// See [`JobControl::stop_notification`].
 /// Whether an embedder's job control is installed (Sumi patch 10: the shell then launches an
 /// `&` pipeline of plain commands itself).
 pub(crate) fn installed() -> bool {
@@ -131,6 +146,7 @@ pub(crate) fn installed() -> bool {
         .is_some()
 }
 
+/// See [`JobControl::stop_notification`].
 pub(crate) fn stop_notification() -> Notification {
     with_installed(|c| c.stop_notification())
 }
@@ -207,6 +223,9 @@ mod tests {
         }
         assert!(none.move_to_foreground(Some(12)).is_ok());
         assert!(none.move_to_foreground(None).is_ok());
+        // Sumi patch 11: no hook, no echo to turn off (so `read -s` refuses).
+        assert!(none.terminal_echo().is_err());
+        assert!(none.set_terminal_echo(false).is_err());
     }
 
     /// Records what it's asked; every process has stopped once.
