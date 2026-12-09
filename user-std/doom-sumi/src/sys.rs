@@ -50,8 +50,9 @@ struct Timespec {
 
 unsafe extern "C" {
     /// doomgeneric's frame, `DOOMGENERIC_RESX` × `DOOMGENERIC_RESY` pixels `0x00RRGGBB`,
-    /// allocated by `doomgeneric_Create` before it calls `DG_Init`.
-    static DG_ScreenBuffer: *mut u32;
+    /// allocated by `doomgeneric_Create` before it calls `DG_Init`. Mutable: C assigns it
+    /// after Rust's code has started, so it is only ever read through a raw pointer.
+    static mut DG_ScreenBuffer: *mut u32;
     fn doomgeneric_Create(argc: c_int, argv: *mut *mut c_char);
     fn doomgeneric_Tick();
     fn getenv(name: *const c_char) -> *const c_char;
@@ -202,11 +203,12 @@ impl Screen {
         // `stride · HEIGHT` writable pixels of this process for good, which nothing else
         // here refers to while this runs (`dispd` reads them only by a kernel copy).
         let (src, dst) = unsafe {
-            if DG_ScreenBuffer.is_null() {
+            let frame = (&raw const DG_ScreenBuffer).read();
+            if frame.is_null() {
                 return;
             }
             (
-                core::slice::from_raw_parts(DG_ScreenBuffer, WIDTH * HEIGHT),
+                core::slice::from_raw_parts(frame, WIDTH * HEIGHT),
                 core::slice::from_raw_parts_mut(
                     self.buffers[self.next] as *mut u32,
                     self.stride * HEIGHT,

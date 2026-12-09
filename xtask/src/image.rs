@@ -181,7 +181,14 @@ fn ramdisk(
             .map_err(|e| format!("ramdisk: directory {dir}: {e:?}"))?;
     }
     for (path, src) in files {
-        let data = fs::read(&src).map_err(|e| format!("cannot read {}: {e}", src.display()))?;
+        let data = fs::read(&src).map_err(|e| {
+            if crate::doom::is_wad(path) {
+                // The owner's WAD: its host path is never printed (invariant T6).
+                format!("cannot read the WAD {} names: {e}", crate::doom::CONF)
+            } else {
+                format!("cannot read {}: {e}", src.display())
+            }
+        })?;
         w.add_file(path, &data)
             .map_err(|e| format!("ramdisk: {path}: {e:?}"))?;
     }
@@ -451,6 +458,22 @@ mod tests {
             archive.find("private/accountd/hashes"),
             Some(&b"root:\n"[..])
         );
+    }
+
+    /// Invariant T6 (final review F-M1): a WAD that cannot be read is named by the file that
+    /// names it, never by its host path; any other file by its path.
+    #[test]
+    fn an_unreadable_wad_is_never_named_by_its_path() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let secret = root.join("target/xtask-tests/image/secret-place");
+        let _ = fs::remove_dir_all(&secret);
+        let wad = secret.join("doom1.wad");
+        let e = ramdisk(&root, &[("share/doom/doom1.wad", wad)], Ramdisk::Doom, &[]).unwrap_err();
+        assert!(!e.contains("secret-place"), "{e}");
+        assert!(e.contains("conf/doom.local"), "{e}");
+        let elf = secret.join("doom");
+        let e = ramdisk(&root, &[("bin/doom", elf)], Ramdisk::Doom, &[]).unwrap_err();
+        assert!(e.contains("secret-place/doom"), "{e}");
     }
 
     /// Plan 7e Task 5: Fude's completion files for the tools, one a tool, under

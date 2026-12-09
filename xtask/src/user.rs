@@ -1101,9 +1101,6 @@ mod tests {
         assert!(bin_names(Ramdisk::Services).contains(&"hello-std"));
     }
 
-    /// Plan 7e Task 2: Fude is `/boot/bin/fude` in the ramdisks people log in to (the shipped
-    /// one, whose owner's shell it is, and the login image the login and fude boots run), built
-    /// from `fude/` with the `std` toolchain; the services and consoles boots never start it.
     /// Plan 7.5 Task 2 (ruling 75-L10): `chello`, the first C program, is in the login image
     /// only (the fude boot runs it), built from `user/c/hello`.
     #[test]
@@ -1143,6 +1140,9 @@ mod tests {
         assert_eq!(bin_names(Ramdisk::Doom), bin_names(Ramdisk::Login));
     }
 
+    /// Plan 7e Task 2: Fude is `/boot/bin/fude` in the ramdisks people log in to (the shipped
+    /// one, whose owner's shell it is, and the login image the login and fude boots run), built
+    /// from `fude/` with the `std` toolchain; the services and consoles boots never start it.
     #[test]
     fn fude_is_in_the_ramdisks_people_log_in_to() {
         let fude: Vec<&Program> = PROGRAMS.iter().filter(|p| p.package == "fude").collect();

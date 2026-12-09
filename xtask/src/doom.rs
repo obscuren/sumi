@@ -38,6 +38,13 @@ pub const PACKAGE: &str = "doom-sumi";
 /// The WAD's folder in the ramdisk (`/boot/share/doom` on Sumi).
 const WAD_DIR: &str = "share/doom";
 
+/// Whether the ramdisk file `path` is the owner's WAD (it lies in [`WAD_DIR`]), whose host
+/// path is never printed (invariant T6): an error about it names [`CONF`] instead.
+pub fn is_wad(path: &str) -> bool {
+    path.strip_prefix(WAD_DIR)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// doomgeneric's C files (in its `doomgeneric/` folder) Doom is built from: its `Makefile`'s
 /// `SRC_DOOM` less the X11 port, `doomgeneric_xlib` (ruling 75-L12). The other ports, the SDL
 /// and Allegro sound and music, and the helpers the `Makefile` leaves out are not built.
@@ -434,6 +441,9 @@ mod tests {
         assert_eq!(doom.wad, wad);
         assert_eq!(doom.wad_name, "doom1.wad");
         assert_eq!(doom.ramdisk_wad(), "share/doom/doom1.wad");
+        // The WAD's ramdisk path marks it as the owner's (never printed: invariant T6).
+        assert!(is_wad(&doom.ramdisk_wad()));
+        assert!(!is_wad("bin/doom") && !is_wad("share/doomed"));
         assert_eq!(doom.iwad_arg(), "/boot/share/doom/doom1.wad");
         // `SUMI_DOOM_CONF=none`: not configured, the owner's file untouched.
         assert_eq!(configured(&root, Some("none")).unwrap(), None);

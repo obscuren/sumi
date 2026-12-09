@@ -11,8 +11,9 @@
 //! showed): `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `mmap` (anonymous
 //! only: [`crate::mem`]), `mprotect` (0: every mapping is read-write), `munmap`, `brk` (0:
 //! there is no break, so musl's allocator uses `mmap`), `rt_sigaction` and `rt_sigprocmask`
-//! (0: Sumi sends no signals), `ioctl` (`ENOTTY`: no descriptor is a terminal yet; `isatty` is
-//! false on Sumi until terminal handles come after 7.5, owner 2026-12-09), `readv`, `writev`,
+//! (0: Sumi sends no signals; `EINVAL` for a signal set's size other than 8, as on Linux),
+//! `ioctl` (`ENOTTY`: no descriptor is a terminal yet; `isatty` is false on Sumi until
+//! terminal handles come after 7.5, owner 2026-12-09), `readv`, `writev`,
 //! `access`, `nanosleep`, `getpid`, `exit`, `fcntl`, `getcwd`, `rename`, `mkdir`, `unlink`,
 //! `arch_prctl` (`ARCH_SET_FS` only), `set_tid_address`, `clock_gettime` (the monotonic
 //! clocks; the real-time ones from `/dev/rtc0`, read once), `exit_group`, `openat`
@@ -28,8 +29,9 @@
 //! stderr once, the first time it is made, as `sumi-posix: call N`.
 //!
 //! **Pointers** come from the C program, in its own memory, as Linux's ABI lays them out. A
-//! null one is `EFAULT`; any other is used as given (user space cannot check a pointer the
-//! way Linux's kernel does: a bad one faults the program, as it would in its own code).
+//! null one is `EFAULT`, and so is one whose object would run past the end of memory (every
+//! sum of C's values is checked); any other is used as given (user space cannot check a pointer
+//! the way Linux's kernel does: a bad one faults the program, as it would in its own code).
 
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
@@ -156,6 +158,9 @@ const S_IFREG: u32 = 0o100000;
 const STAT_SIZE: usize = 144;
 /// The longest path read from the program (Linux's `PATH_MAX`).
 const PATH_LIMIT: usize = 4096;
+/// The signal set's size `rt_sigaction` and `rt_sigprocmask` take (Linux's `sigset_t`, 64
+/// signals; musl passes `_NSIG / 8`).
+const SIGSET_SIZE: u64 = 8;
 /// The most `iovec`s one `readv` or `writev` takes (Linux's `IOV_MAX`).
 const IOV_MAX: u64 = 1024;
 const NANOS: u64 = 1_000_000_000;
@@ -232,6 +237,12 @@ unsafe fn user<'a>(ptr: u64, len: u64) -> Result<&'a mut [u8], Errno> {
     Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
 }
 
+/// The address `by` bytes past the program's `ptr`; `EFAULT` past the end of memory (C's
+/// values are never trusted to add up).
+fn offset(ptr: u64, by: u64) -> Result<u64, Errno> {
+    ptr.checked_add(by).ok_or(EFAULT)
+}
+
 /// Reads a `u64` of the program's at `ptr` (any alignment).
 ///
 /// # Safety
@@ -262,7 +273,7 @@ unsafe fn c_str<'a>(ptr: u64) -> Result<&'a str, Errno> {
     }
     let mut len = 0;
     // SAFETY: the caller's: every byte up to the NUL is the string's.
-    while unsafe { *((ptr + len as u64) as *const u8) } != 0 {
+    while unsafe { *(offset(ptr, len as u64)? as *const u8) } != 0 {
         len += 1;
         if len >= PATH_LIMIT {
             return Err(ENAMETOOLONG);
@@ -283,8 +294,9 @@ unsafe fn iovecs<'a>(iov: u64, count: u64) -> Result<Vec<&'a mut [u8]>, Errno> {
     }
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count {
+        let at = offset(iov, 16 * i)?;
         // SAFETY: the caller's.
-        let (base, len) = unsafe { (read_u64(iov + 16 * i)?, read_u64(iov + 16 * i + 8)?) };
+        let (base, len) = unsafe { (read_u64(at)?, read_u64(offset(at, 8)?)?) };
         // SAFETY: the caller's.
         out.push(unsafe { user(base, len)? });
     }
@@ -460,18 +472,20 @@ impl<O: Os> Posix<O> {
             nr::MPROTECT => Ok(0),
             nr::MUNMAP => self.mem.munmap(&mut self.os, a[0], a[1]).map(|()| 0),
             nr::BRK => Ok(0),
+            // Linux takes only its own signal set's size, so nothing is written past C's.
+            nr::RT_SIGACTION | nr::RT_SIGPROCMASK if a[3] != SIGSET_SIZE => Err(EINVAL),
             nr::RT_SIGACTION => {
                 if a[2] != 0 {
-                    // The old action: none (`SIG_DFL`, no flags, an empty mask).
-                    let size = a[3].min(128) as usize;
-                    unsafe { put(a[2], &alloc::vec![0u8; 24 + size]) }?;
+                    // The old action (`struct k_sigaction`: handler, flags, restorer, mask):
+                    // none (`SIG_DFL`, no flags, an empty mask).
+                    unsafe { put(a[2], &[0u8; 24 + SIGSET_SIZE as usize]) }?;
                 }
                 Ok(0)
             }
             nr::RT_SIGPROCMASK => {
                 if a[2] != 0 {
                     // The old mask: nothing blocked.
-                    unsafe { put(a[2], &alloc::vec![0u8; a[3].min(128) as usize]) }?;
+                    unsafe { put(a[2], &[0u8; SIGSET_SIZE as usize]) }?;
                 }
                 Ok(0)
             }
@@ -487,7 +501,7 @@ impl<O: Os> Posix<O> {
                 Ok(0)
             }
             nr::NANOSLEEP => {
-                let (sec, nsec) = unsafe { (read_u64(a[0])? as i64, read_u64(a[0] + 8)?) };
+                let (sec, nsec) = unsafe { (read_u64(a[0])? as i64, read_u64(offset(a[0], 8)?)?) };
                 if sec < 0 || nsec >= NANOS {
                     return Err(EINVAL);
                 }
@@ -608,11 +622,13 @@ impl<O: Os> Posix<O> {
         result
     }
 
-    /// Moves file descriptor `n`'s offset on by `by`.
-    fn advance(&mut self, n: i32, by: usize) {
+    /// Sets file descriptor `n`'s offset to `offset`. Called inside [`using`](Self::using),
+    /// before its [`Table::end`], so the number still names the descriptor the call began on
+    /// (P5): a `close` meanwhile leaves nothing to change, and no `open` can have reused it.
+    fn set_offset(&mut self, n: i32, offset: u64) {
         self.fds.update(n, |fd| {
             if let Fd::File(f) = fd {
-                f.offset += by as u64;
+                f.offset = offset;
             }
         });
     }
@@ -620,7 +636,7 @@ impl<O: Os> Posix<O> {
     /// Reads from descriptor `n` into `buf`: a stream's waiting bytes (waiting for some if
     /// `wait`), or a file's at its offset, as much as there is up to `buf`'s length.
     fn read_one(&mut self, n: i32, buf: &mut [u8], wait: bool) -> Result<usize, Errno> {
-        let got = self.using(n, |p, fd| match fd {
+        self.using(n, |p, fd| match fd {
             Fd::Stream(h, End::Reader) => p.os.stream_read(h, buf, wait),
             Fd::Stream(_, End::Writer) => Err(EBADF),
             Fd::File(File {
@@ -640,17 +656,16 @@ impl<O: Os> Posix<O> {
                         Err(_) => break,
                     }
                 }
+                p.set_offset(n, f.offset + done as u64);
                 Ok(done)
             }
-        })?;
-        self.advance(n, got);
-        Ok(got)
+        })
     }
 
     /// Writes all of `buf` to descriptor `n` (a file at its offset, or its end if opened
     /// for append); after an error, what was written before it.
     fn write_one(&mut self, n: i32, buf: &[u8]) -> Result<usize, Errno> {
-        let (put, start) = self.using(n, |p, fd| {
+        self.using(n, |p, fd| {
             // Where a file's bytes go: its end for append (its size first, as `std` on Sumi
             // emulates it), else its offset.
             let start = match fd {
@@ -681,14 +696,9 @@ impl<O: Os> Posix<O> {
             if done == 0 && !buf.is_empty() {
                 return Err(EIO);
             }
-            Ok((done, start))
-        })?;
-        self.fds.update(n, |fd| {
-            if let Fd::File(f) = fd {
-                f.offset = start + put as u64;
-            }
-        });
-        Ok(put)
+            p.set_offset(n, start + done as u64);
+            Ok(done)
+        })
     }
 
     /// `readv`: fills the buffers in order; only the first read of a stream waits, and a
@@ -799,7 +809,7 @@ impl<O: Os> Posix<O> {
     }
 
     fn lseek(&mut self, n: i32, offset: i64, whence: u64) -> Result<i64, Errno> {
-        let new = self.using(n, |p, fd| {
+        self.using(n, |p, fd| {
             let Fd::File(f) = fd else {
                 return Err(ESPIPE);
             };
@@ -809,16 +819,13 @@ impl<O: Os> Posix<O> {
                 SEEK_END => p.node_stat(f.conn, kind::FILE)?.size,
                 _ => return Err(EINVAL),
             };
-            base.checked_add_signed(offset)
+            let new = base
+                .checked_add_signed(offset)
                 .filter(|&o| o <= i64::MAX as u64)
-                .ok_or(EINVAL)
-        })?;
-        self.fds.update(n, |fd| {
-            if let Fd::File(f) = fd {
-                f.offset = new;
-            }
-        });
-        Ok(new as i64)
+                .ok_or(EINVAL)?;
+            p.set_offset(n, new);
+            Ok(new as i64)
+        })
     }
 
     fn mmap(&mut self, len: u64, prot: u64, flags: u64) -> Result<i64, Errno> {

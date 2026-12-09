@@ -296,6 +296,23 @@ fn signals_and_thread_start_are_answered() {
         0
     );
     assert_eq!(old, [0; 32]);
+    // Linux takes only `sigsetsize == 8` (final review F-M3): any other is `EINVAL`, and
+    // nothing past C's object (`struct k_sigaction` is 32 bytes, a mask 8) is written.
+    let mut big = [0xffu8; 160];
+    for size in [0, 4, 16, 128, u64::MAX] {
+        for n in [nr::RT_SIGACTION, nr::RT_SIGPROCMASK] {
+            assert_eq!(
+                call(&mut p, n, &[6, 0, big.as_mut_ptr() as u64, size]),
+                -i64::from(EINVAL),
+                "{n} {size}"
+            );
+            assert_eq!(big, [0xff; 160], "{n} {size}");
+        }
+    }
+    assert_eq!(
+        call(&mut p, nr::RT_SIGPROCMASK, &[0, 0, 0, 16]),
+        -i64::from(EINVAL)
+    );
     assert_eq!(call(&mut p, nr::ARCH_PRCTL, &[0x1002, 0x7000_0000]), 0);
     assert_eq!(p.os().fs_base, 0x7000_0000);
     assert_eq!(
@@ -602,4 +619,25 @@ fn time_sleep_and_randomness() {
         9
     );
     assert_eq!(r, [7; 9]);
+}
+
+/// Final review F-M4: an object of C's that would run past the end of memory is `EFAULT`,
+/// never a sum that wraps (each is refused before anything is read).
+#[test]
+fn objects_past_the_end_of_memory_are_efault() {
+    let mut p = posix();
+    let end = u64::MAX - 7;
+    assert_eq!(call(&mut p, nr::NANOSLEEP, &[end, 0]), -i64::from(EFAULT));
+    assert_eq!(call(&mut p, nr::READV, &[0, end, 1]), -i64::from(EFAULT));
+    assert_eq!(call(&mut p, nr::WRITEV, &[1, end, 1]), -i64::from(EFAULT));
+    let mut buf = [0u8; 4];
+    assert_eq!(
+        call(
+            &mut p,
+            nr::GETRANDOM,
+            &[buf.as_mut_ptr() as u64, u64::MAX, 0]
+        ),
+        -i64::from(EFAULT)
+    );
+    assert!(p.os().made.is_empty());
 }
