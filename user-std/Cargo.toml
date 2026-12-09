@@ -30,12 +30,23 @@ members = [
     "std-rules",
     "stdfs",
     "sudo",
+    "sumi-args",
     "sumi-glyphs",
     "sumi-term",
     "termtest",
+    "tools",
     "verifytest",
 ]
-default-members = ["consoled", "dispd", "logind", "privd", "sumi-glyphs", "sumi-term"]
+default-members = [
+    "consoled",
+    "dispd",
+    "logind",
+    "privd",
+    "sumi-args",
+    "sumi-glyphs",
+    "sumi-term",
+    "tools",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -48,3 +59,23 @@ debug = false
 
 [profile.dev]
 panic = "abort"
+
+# The tools (plan 7e Task 5) go into every ramdisk, whose pages the machine holds for good, so
+# they are built small: without symbols, optimised for size, as one unit each (2.3 MB for the
+# sixteen rather than 3.6 MB). The login boot's 512 MiB machine has little more than `ramfsd`'s
+# quarter for `filler` left over: 3.6 MB more ramdisk made `filler` stop at the machine's end
+# rather than its quota, and `stdfs after` find no room.
+[profile.release.package.tools]
+opt-level = "z"
+strip = "symbols"
+codegen-units = 1
+
+[profile.release.package.sumi-args]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.regex-automata]
+opt-level = "z"
+
+[profile.release.package.regex-syntax]
+opt-level = "z"

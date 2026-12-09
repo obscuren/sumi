@@ -1,0 +1,219 @@
+//! `sumi-args`: parsing, help and completion files (plan 7e Task 5), and Review Focus 5 for
+//! every tool's spec.
+
+use sumi_args::{Flag, Spec, Usage};
+
+/// Every tool's spec, as the tools and xtask see them.
+mod specs {
+    include!("../../tools/src/specs.rs");
+}
+
+const DEMO: Spec = Spec {
+    name: "demo",
+    about: "A demonstration.",
+    flags: &[
+        Flag {
+            short: Some('a'),
+            long: "all",
+            value: None,
+            about: "everything",
+        },
+        Flag {
+            short: Some('b'),
+            long: "",
+            value: None,
+            about: "only a short name",
+        },
+        Flag {
+            short: Some('n'),
+            long: "lines",
+            value: Some("NUM"),
+            about: "this many lines",
+        },
+        Flag {
+            short: None,
+            long: "dry-run",
+            value: None,
+            about: "change nothing",
+        },
+    ],
+    operands: "[FILE]...",
+};
+
+fn args(list: &[&str]) -> impl Iterator<Item = String> {
+    list.iter()
+        .map(|s| (*s).to_owned())
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+fn parse(list: &[&str]) -> Result<sumi_args::Parsed, Usage> {
+    DEMO.parse(args(list))
+}
+
+#[test]
+fn bundled_shorts() {
+    let p = parse(&["-ab", "x", "-n5", "-bn", "7"]).unwrap();
+    assert!(p.has("a") && p.has("all") && p.has("b"));
+    assert!(!p.has("dry-run"));
+    // The last value wins; a value may follow its letter in the same word or in the next.
+    assert_eq!(p.value("n"), Some("7"));
+    assert_eq!(p.value("lines"), Some("7"));
+    assert_eq!(p.values("n").collect::<Vec<_>>(), ["5", "7"]);
+    assert_eq!(p.operands, ["x"]);
+    // A letter the spec lacks is a usage error naming it.
+    assert_eq!(
+        parse(&["-az"]),
+        Err(Usage::Error("unknown option -z".into()))
+    );
+}
+
+#[test]
+fn long_with_equals() {
+    let p = parse(&["--lines=3", "--all", "--dry-run", "f"]).unwrap();
+    assert_eq!(p.value("n"), Some("3"));
+    assert!(p.has("a") && p.has("dry-run"));
+    assert_eq!(p.operands, ["f"]);
+    // Or the value in the next word; an empty value is a value.
+    assert_eq!(parse(&["--lines", "4"]).unwrap().value("lines"), Some("4"));
+    assert_eq!(parse(&["--lines="]).unwrap().value("lines"), Some(""));
+    // A value for a flag without one, and an unknown long name, are usage errors.
+    assert_eq!(
+        parse(&["--all=yes"]),
+        Err(Usage::Error("option --all takes no value".into()))
+    );
+    assert_eq!(
+        parse(&["--colour"]),
+        Err(Usage::Error("unknown option --colour".into()))
+    );
+    assert_eq!(parse(&["--help"]), Err(Usage::Help));
+    assert_eq!(parse(&["x", "--help", "-z"]), Err(Usage::Help));
+}
+
+#[test]
+fn double_dash_ends_flags() {
+    let p = parse(&["-a", "--", "-b", "--lines=2", "--"]).unwrap();
+    assert!(p.has("a") && !p.has("b") && p.value("n").is_none());
+    assert_eq!(p.operands, ["-b", "--lines=2", "--"]);
+    // `-` alone is an operand (standard input), anywhere; flags may follow operands.
+    let p = parse(&["-", "x", "-b"]).unwrap();
+    assert_eq!(p.operands, ["-", "x"]);
+    assert!(p.has("b"));
+    // A value may start with a dash: it is the value, not a flag.
+    assert_eq!(parse(&["-n", "-a"]).unwrap().value("n"), Some("-a"));
+    assert!(!parse(&["-n", "-a"]).unwrap().has("a"));
+    assert_eq!(parse(&["--help", "--"]), Err(Usage::Help));
+    assert_eq!(parse(&["--", "--help"]).unwrap().operands, ["--help"]);
+}
+
+#[test]
+fn missing_value_is_usage() {
+    assert_eq!(
+        parse(&["-n"]),
+        Err(Usage::Error("option -n needs a value".into()))
+    );
+    assert_eq!(
+        parse(&["-an"]),
+        Err(Usage::Error("option -n needs a value".into()))
+    );
+    assert_eq!(
+        parse(&["--lines"]),
+        Err(Usage::Error("option --lines needs a value".into()))
+    );
+}
+
+#[test]
+fn help_lists_flags() {
+    let help = DEMO.help();
+    let lines: Vec<&str> = help.lines().collect();
+    assert_eq!(lines[0], "Usage: demo [OPTION]... [FILE]...");
+    assert_eq!(lines[1], "A demonstration.");
+    assert_eq!(lines[2], "");
+    assert_eq!(lines[3], "Options:");
+    assert_eq!(
+        &lines[4..],
+        [
+            "  -a, --all        everything",
+            "  -b               only a short name",
+            "  -n, --lines=NUM  this many lines",
+            "      --dry-run    change nothing",
+            "      --help       show this help",
+        ]
+    );
+    assert!(help.ends_with('\n'));
+    // Without flags: the usage line still says how to get help.
+    let bare = Spec {
+        flags: &[],
+        operands: "",
+        ..DEMO
+    };
+    assert_eq!(
+        bare.help(),
+        "Usage: demo [OPTION]...\nA demonstration.\n\nOptions:\n      --help  show this help\n"
+    );
+    // The completion file: names, two spaces, the description; `--help` too.
+    assert_eq!(
+        DEMO.completion(),
+        "-a --all  everything\n-b  only a short name\n-n --lines  this many lines\n--dry-run  change nothing\n--help  show this help\n"
+    );
+}
+
+/// Review Focus 5: a tool's completion file and what the tool accepts come from one spec, and
+/// agree: every name in the file parses as that flag (with a value if it takes one), and every
+/// flag of the spec is in the file under each of its names.
+#[test]
+fn completion_matches_parser() {
+    assert_eq!(specs::ALL.len(), 16);
+    for spec in specs::ALL {
+        let file = spec.completion();
+        let mut named = Vec::new();
+        for line in file.lines() {
+            // Fude's reading (`fude::editor::complete::parse_flags`): the names up to the first
+            // tab or two spaces, then the description.
+            let (names, about) = line.split_once("  ").unwrap_or_else(|| panic!("{line:?}"));
+            assert!(!line.contains('\t') && !about.trim().is_empty(), "{line:?}");
+            for name in names.split_whitespace() {
+                assert!(name.starts_with('-'), "{}: {name}", spec.name);
+                let flag = spec.flags.iter().find(|f| {
+                    name.strip_prefix("--") == Some(f.long)
+                        || (name.len() == 2
+                            && f.short.map(|c| format!("-{c}")).as_deref() == Some(name))
+                });
+                if name == "--help" {
+                    assert_eq!(spec.parse(args(&[name])), Err(Usage::Help));
+                    named.push(name.to_owned());
+                    continue;
+                }
+                let flag = flag.unwrap_or_else(|| panic!("{}: {name} is no flag", spec.name));
+                let mut words = vec![name];
+                if flag.value.is_some() {
+                    words.push("1");
+                }
+                let parsed = spec
+                    .parse(args(&words))
+                    .unwrap_or_else(|e| panic!("{}: {name}: {e:?}", spec.name));
+                let key = name.trim_start_matches('-');
+                assert!(parsed.has(key), "{}: {name}", spec.name);
+                assert_eq!(parsed.operands, Vec::<String>::new());
+                named.push(name.to_owned());
+            }
+        }
+        for flag in spec.flags {
+            if let Some(c) = flag.short {
+                assert!(named.contains(&format!("-{c}")), "{}: -{c}", spec.name);
+            }
+            if !flag.long.is_empty() {
+                assert!(named.contains(&format!("--{}", flag.long)), "{}", spec.name);
+            }
+        }
+        assert!(named.iter().any(|n| n == "--help"), "{}", spec.name);
+        // The help lists every flag too.
+        let help = spec.help();
+        for flag in spec.flags {
+            if let Some(c) = flag.short {
+                assert!(help.contains(&format!("-{c}")), "{}: -{c}", spec.name);
+            }
+            assert!(help.contains(flag.about), "{}", spec.name);
+        }
+    }
+}

@@ -1,0 +1,105 @@
+//! `grep`.
+
+mod common;
+use common::{Dir, ok, run};
+
+const GREP: &str = env!("CARGO_BIN_EXE_grep");
+
+const TEXT: &str = "apple\nBanana\ncherry\napple pie\ndate\n";
+
+#[test]
+fn grep_help_and_usage() {
+    common::help_and_usage(GREP, "grep");
+    let d = Dir::new();
+    let r = run(GREP, &d, &[], "");
+    assert_eq!(r.code, 2, "{r:?}");
+    assert!(r.stderr.starts_with("grep: missing PATTERN\n"), "{r:?}");
+}
+
+#[test]
+fn grep_writes_matching_lines() {
+    let d = Dir::new();
+    assert_eq!(ok(GREP, &d, &["apple"], TEXT), "apple\napple pie\n");
+    assert_eq!(ok(GREP, &d, &["^[bc]"], TEXT), "cherry\n");
+}
+
+#[test]
+fn grep_dash_v_count() {
+    let d = Dir::new();
+    assert_eq!(
+        ok(GREP, &d, &["-v", "apple"], TEXT),
+        "Banana\ncherry\ndate\n"
+    );
+    assert_eq!(ok(GREP, &d, &["-c", "apple"], TEXT), "2\n");
+    assert_eq!(ok(GREP, &d, &["-vc", "apple"], TEXT), "3\n");
+}
+
+#[test]
+fn grep_dash_i_and_dash_n() {
+    let d = Dir::new();
+    assert_eq!(ok(GREP, &d, &["-i", "banana"], TEXT), "Banana\n");
+    assert_eq!(ok(GREP, &d, &["-n", "a"], "x\nab\ny\nca\n"), "2:ab\n4:ca\n");
+}
+
+#[test]
+fn grep_basic_extended_and_fixed() {
+    let d = Dir::new();
+    // Basic: `+`, `?`, `|`, `(`, `)` are plain characters; `\+` and `\|` are operators.
+    assert_eq!(ok(GREP, &d, &["a+"], "aa\na+\n"), "a+\n");
+    assert_eq!(ok(GREP, &d, &["a\\+"], "aa\nb\n"), "aa\n");
+    assert_eq!(ok(GREP, &d, &["x\\|y"], "x\ny\nz\n"), "x\ny\n");
+    // Extended: they are operators.
+    assert_eq!(ok(GREP, &d, &["-E", "a+$"], "aa\na+\n"), "aa\n");
+    assert_eq!(ok(GREP, &d, &["-E", "(x|y)z"], "xz\nyz\nz\n"), "xz\nyz\n");
+    // Fixed: nothing is an operator.
+    assert_eq!(ok(GREP, &d, &["-F", "a.c"], "abc\na.c\n"), "a.c\n");
+    // A bad pattern is a usage error.
+    let r = run(GREP, &d, &["-E", "("], "");
+    assert_eq!(r.code, 2, "{r:?}");
+    assert!(r.stderr.starts_with("grep: "), "{r:?}");
+}
+
+#[test]
+fn grep_exit_status_and_quiet() {
+    let d = Dir::new();
+    let r = run(GREP, &d, &["zzz"], TEXT);
+    assert_eq!((r.code, r.stdout.as_str()), (1, ""));
+    let r = run(GREP, &d, &["-q", "cherry"], TEXT);
+    assert_eq!((r.code, r.stdout.as_str()), (0, ""));
+    let r = run(GREP, &d, &["-q", "zzz"], TEXT);
+    assert_eq!((r.code, r.stdout.as_str()), (1, ""));
+}
+
+#[test]
+fn grep_several_files_and_folders() {
+    let d = Dir::new();
+    d.file("a", "hit one\nmiss\n");
+    d.file("b", "hit two\n");
+    d.file("t/c", "deep hit\n");
+    d.file("t/u/e", "hit deeper\nhit again\n");
+    assert_eq!(
+        ok(GREP, &d, &["hit", "a", "b"], ""),
+        "a:hit one\nb:hit two\n"
+    );
+    assert_eq!(ok(GREP, &d, &["-c", "hit", "a", "b"], ""), "a:1\nb:1\n");
+    assert_eq!(
+        ok(GREP, &d, &["-rn", "hit", "t"], ""),
+        "t/c:1:deep hit\nt/u/e:1:hit deeper\nt/u/e:2:hit again\n"
+    );
+    // A folder without -r is reported; a missing file is trouble: 2, even with a match.
+    let r = run(GREP, &d, &["hit", "t", "nope", "a"], "");
+    assert_eq!(r.code, 2, "{r:?}");
+    assert_eq!(r.stderr, "grep: t: is a directory\ngrep: nope: not found\n");
+    assert_eq!(r.stdout, "a:hit one\n");
+}
+
+#[test]
+fn grep_works_on_bytes_with_ascii_classes() {
+    let d = Dir::new();
+    assert_eq!(ok(GREP, &d, &["-i", "HÉ"], "hé\nhÉ\n"), "hÉ\n");
+    assert_eq!(ok(GREP, &d, &["-E", "^\\w+$"], "abc_1\nab c\n"), "abc_1\n");
+    assert_eq!(ok(GREP, &d, &["é"], "café\ncafe\n"), "café\n");
+    // Lines that are not UTF-8 are searched and written as they are.
+    let r = common::run(GREP, &d, &["-c", "x"], "a\u{0}x\n");
+    assert_eq!(r.stdout, "1\n");
+}

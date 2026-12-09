@@ -1,0 +1,363 @@
+// The command lines of Sumi's tools (plan 7e Task 5): one `sumi_args::Spec` a tool. Each tool
+// parses its arguments with its spec, and xtask writes Fude's completion file for each from
+// the same spec (`xtask/src/completions.rs` includes this file, ruling L16), so this file names
+// only `sumi_args` items, by full path, and has no inner doc comments.
+
+/// `ls`.
+pub const LS: sumi_args::Spec = sumi_args::Spec {
+    name: "ls",
+    about: "List each FILE, or the entries of each folder (the current folder if none).",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('a'),
+            long: "all",
+            value: None,
+            about: "show names that start with .",
+        },
+        sumi_args::Flag {
+            short: Some('l'),
+            long: "",
+            value: None,
+            about: "long listing: mode, owner, group, size, time",
+        },
+        sumi_args::Flag {
+            short: Some('1'),
+            long: "",
+            value: None,
+            about: "one name a line",
+        },
+        sumi_args::Flag {
+            short: Some('d'),
+            long: "directory",
+            value: None,
+            about: "list folders themselves, not their entries",
+        },
+    ],
+    operands: "[FILE]...",
+};
+
+/// `cat`.
+pub const CAT: sumi_args::Spec = sumi_args::Spec {
+    name: "cat",
+    about: "Write each FILE (standard input for none or -) to standard output.",
+    flags: &[],
+    operands: "[FILE]...",
+};
+
+/// `head`.
+pub const HEAD: sumi_args::Spec = sumi_args::Spec {
+    name: "head",
+    about: "Write the first 10 lines of each FILE (standard input for none or -).",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('n'),
+            long: "lines",
+            value: Some("NUM"),
+            about: "the first NUM lines",
+        },
+        sumi_args::Flag {
+            short: Some('c'),
+            long: "bytes",
+            value: Some("NUM"),
+            about: "the first NUM bytes",
+        },
+    ],
+    operands: "[FILE]...",
+};
+
+/// `tail`.
+pub const TAIL: sumi_args::Spec = sumi_args::Spec {
+    name: "tail",
+    about: "Write the last 10 lines of each FILE (standard input for none or -).",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('n'),
+            long: "lines",
+            value: Some("NUM"),
+            about: "the last NUM lines, or from line +NUM on",
+        },
+        sumi_args::Flag {
+            short: Some('c'),
+            long: "bytes",
+            value: Some("NUM"),
+            about: "the last NUM bytes, or from byte +NUM on",
+        },
+    ],
+    operands: "[FILE]...",
+};
+
+/// `wc`.
+pub const WC: sumi_args::Spec = sumi_args::Spec {
+    name: "wc",
+    about: "Count the lines, words and bytes of each FILE (standard input for none or -).",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('l'),
+            long: "lines",
+            value: None,
+            about: "count lines",
+        },
+        sumi_args::Flag {
+            short: Some('w'),
+            long: "words",
+            value: None,
+            about: "count words",
+        },
+        sumi_args::Flag {
+            short: Some('c'),
+            long: "bytes",
+            value: None,
+            about: "count bytes",
+        },
+    ],
+    operands: "[FILE]...",
+};
+
+/// `grep`.
+pub const GREP: sumi_args::Spec = sumi_args::Spec {
+    name: "grep",
+    about: "Write the lines of each FILE (standard input for none or -) that match PATTERN.",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('i'),
+            long: "ignore-case",
+            value: None,
+            about: "ignore case",
+        },
+        sumi_args::Flag {
+            short: Some('v'),
+            long: "invert-match",
+            value: None,
+            about: "the lines that do not match",
+        },
+        sumi_args::Flag {
+            short: Some('n'),
+            long: "line-number",
+            value: None,
+            about: "number the lines",
+        },
+        sumi_args::Flag {
+            short: Some('c'),
+            long: "count",
+            value: None,
+            about: "count the lines instead",
+        },
+        sumi_args::Flag {
+            short: Some('E'),
+            long: "extended-regexp",
+            value: None,
+            about: "PATTERN is an extended regular expression",
+        },
+        sumi_args::Flag {
+            short: Some('F'),
+            long: "fixed-strings",
+            value: None,
+            about: "PATTERN is plain text",
+        },
+        sumi_args::Flag {
+            short: Some('r'),
+            long: "recursive",
+            value: None,
+            about: "search folders and everything in them",
+        },
+        sumi_args::Flag {
+            short: Some('q'),
+            long: "quiet",
+            value: None,
+            about: "write nothing; the exit status says if a line matched",
+        },
+    ],
+    operands: "PATTERN [FILE]...",
+};
+
+/// `sort`.
+pub const SORT: sumi_args::Spec = sumi_args::Spec {
+    name: "sort",
+    about: "Write the lines of all FILEs (standard input for none or -) in order.",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('r'),
+            long: "reverse",
+            value: None,
+            about: "reverse the order",
+        },
+        sumi_args::Flag {
+            short: Some('n'),
+            long: "numeric-sort",
+            value: None,
+            about: "compare by the number at the start",
+        },
+        sumi_args::Flag {
+            short: Some('u'),
+            long: "unique",
+            value: None,
+            about: "only the first of equal lines",
+        },
+        sumi_args::Flag {
+            short: Some('k'),
+            long: "key",
+            value: Some("N[,M]"),
+            about: "compare by fields N to M (to the end if no M)",
+        },
+    ],
+    operands: "[FILE]...",
+};
+
+/// `uniq`.
+pub const UNIQ: sumi_args::Spec = sumi_args::Spec {
+    name: "uniq",
+    about: "Write INPUT (standard input for none or -) to OUTPUT without repeated lines.",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('c'),
+            long: "count",
+            value: None,
+            about: "prefix each line with how often it came",
+        },
+        sumi_args::Flag {
+            short: Some('d'),
+            long: "repeated",
+            value: None,
+            about: "only lines that repeat",
+        },
+    ],
+    operands: "[INPUT [OUTPUT]]",
+};
+
+/// `cut`.
+pub const CUT: sumi_args::Spec = sumi_args::Spec {
+    name: "cut",
+    about: "Write parts of each line of each FILE (standard input for none or -).",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('d'),
+            long: "delimiter",
+            value: Some("DELIM"),
+            about: "fields end at DELIM, not a tab",
+        },
+        sumi_args::Flag {
+            short: Some('f'),
+            long: "fields",
+            value: Some("LIST"),
+            about: "these fields (1,3 or 2-4 or 3-)",
+        },
+        sumi_args::Flag {
+            short: Some('c'),
+            long: "characters",
+            value: Some("LIST"),
+            about: "these characters (1,3 or 2-4 or 3-)",
+        },
+    ],
+    operands: "[FILE]...",
+};
+
+/// `tr`.
+pub const TR: sumi_args::Spec = sumi_args::Spec {
+    name: "tr",
+    about: "Copy standard input to standard output, changing SET1's bytes to SET2's.",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('d'),
+            long: "delete",
+            value: None,
+            about: "delete SET1's bytes",
+        },
+        sumi_args::Flag {
+            short: Some('s'),
+            long: "squeeze-repeats",
+            value: None,
+            about: "write a run of the last SET's bytes once",
+        },
+    ],
+    operands: "SET1 [SET2]",
+};
+
+/// `tee`.
+pub const TEE: sumi_args::Spec = sumi_args::Spec {
+    name: "tee",
+    about: "Copy standard input to standard output and to each FILE.",
+    flags: &[sumi_args::Flag {
+        short: Some('a'),
+        long: "append",
+        value: None,
+        about: "add to the FILEs, do not replace them",
+    }],
+    operands: "[FILE]...",
+};
+
+/// `mkdir`.
+pub const MKDIR: sumi_args::Spec = sumi_args::Spec {
+    name: "mkdir",
+    about: "Make each folder.",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('p'),
+            long: "parents",
+            value: None,
+            about: "make missing parents; no error if it exists",
+        },
+        sumi_args::Flag {
+            short: Some('m'),
+            long: "mode",
+            value: Some("MODE"),
+            about: "the new folders' mode, in octal (755)",
+        },
+    ],
+    operands: "DIR...",
+};
+
+/// `rm`.
+pub const RM: sumi_args::Spec = sumi_args::Spec {
+    name: "rm",
+    about: "Remove each FILE.",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('r'),
+            long: "recursive",
+            value: None,
+            about: "remove folders and everything in them",
+        },
+        sumi_args::Flag {
+            short: Some('f'),
+            long: "force",
+            value: None,
+            about: "no error for files that are not there",
+        },
+    ],
+    operands: "FILE...",
+};
+
+/// `cp`.
+pub const CP: sumi_args::Spec = sumi_args::Spec {
+    name: "cp",
+    about: "Copy SOURCE to DEST, or each SOURCE into the folder DEST.",
+    flags: &[sumi_args::Flag {
+        short: Some('r'),
+        long: "recursive",
+        value: None,
+        about: "copy folders and everything in them",
+    }],
+    operands: "SOURCE... DEST",
+};
+
+/// `mv`.
+pub const MV: sumi_args::Spec = sumi_args::Spec {
+    name: "mv",
+    about: "Move SOURCE to DEST, or each SOURCE into the folder DEST.",
+    flags: &[],
+    operands: "SOURCE... DEST",
+};
+
+/// `touch`.
+pub const TOUCH: sumi_args::Spec = sumi_args::Spec {
+    name: "touch",
+    about: "Make each FILE that is not there, empty.",
+    flags: &[],
+    operands: "FILE...",
+};
+
+/// Every tool's spec.
+pub const ALL: &[&sumi_args::Spec] = &[
+    &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
+    &TOUCH,
+];

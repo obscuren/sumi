@@ -1,0 +1,188 @@
+//! `grep [-i -v -n -c -E -F -r -q] PATTERN [FILE]...`: writes the lines of each FILE (standard
+//! input for none or `-`; with `-r` the current folder for none) that match PATTERN, a basic
+//! regular expression (`-E`: extended; `-F`: plain text), on the `regex` crate. With several
+//! files, or `-r`, each line is prefixed with its file's name.
+//!
+//! The expressions work on bytes, as in the C locale: classes (`\w`, `[[:alpha:]]`) and `-i`
+//! know ASCII only, `.` matches one byte, and other characters match their UTF-8 bytes. (So
+//! `regex` is built without its Unicode tables and fast paths: `grep` is 0.7 MB rather than
+//! 2 MB, and a session copies a program's whole image when it starts one.)
+//!
+//! Exit status, as `grep`'s always is: 0 a line matched, 1 none did, 2 trouble (a bad pattern,
+//! a usage error, or a file it could not read, even if another matched).
+
+use std::path::Path;
+use std::process::ExitCode;
+
+use regex::bytes::{Regex, RegexBuilder};
+use tools::{Out, Tool, lines, specs};
+
+/// What to write, and how.
+struct Search {
+    re: Regex,
+    invert: bool,
+    numbers: bool,
+    count: bool,
+    quiet: bool,
+    /// Whether to name the file on each line.
+    names: bool,
+    /// Whether any line matched.
+    matched: bool,
+}
+
+/// The extended expression of the basic one `basic`: in a basic expression `+ ? | ( ) { }` are
+/// plain characters and the same with a backslash are operators; in an extended one the other
+/// way round.
+fn extended(basic: &str) -> String {
+    let mut out = String::with_capacity(basic.len());
+    let mut chars = basic.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(d @ ('+' | '?' | '|' | '(' | ')' | '{' | '}')) => out.push(d),
+                Some(d) => {
+                    out.push('\\');
+                    out.push(d);
+                }
+                None => out.push_str("\\\\"),
+            },
+            '+' | '?' | '|' | '(' | ')' | '{' | '}' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn main() -> ExitCode {
+    let args = specs::GREP.args();
+    let Some((pattern, files)) = args.operands.split_first() else {
+        specs::GREP.usage_error("missing PATTERN");
+    };
+    let pattern = if args.has("F") {
+        regex::escape(pattern)
+    } else if args.has("E") {
+        pattern.clone()
+    } else {
+        extended(pattern)
+    };
+    let re = match RegexBuilder::new(&pattern)
+        .unicode(false)
+        .case_insensitive(args.has("i"))
+        .build()
+    {
+        Ok(re) => re,
+        Err(e) => specs::GREP.usage_error(&e.to_string()),
+    };
+    let recursive = args.has("r");
+    let mut files = files.to_vec();
+    if files.is_empty() {
+        files.push(if recursive { ".".into() } else { "-".into() });
+    }
+    let mut search = Search {
+        re,
+        invert: args.has("v"),
+        numbers: args.has("n"),
+        count: args.has("c"),
+        quiet: args.has("q"),
+        names: files.len() > 1 || recursive,
+        matched: false,
+    };
+    let mut tool = Tool::new("grep");
+    let mut out = Out::new("grep");
+    for file in &files {
+        if recursive && file != "-" {
+            // `grep -r x` names what it finds without the `./` of the folder it was not given.
+            let shown = if args.operands.len() == 1 {
+                ""
+            } else {
+                file.as_str()
+            };
+            walk(Path::new(file), shown, &mut search, &mut tool, &mut out);
+        } else {
+            one(file, file, &mut search, &mut tool, &mut out);
+        }
+    }
+    out.flush();
+    ExitCode::from(if tool.failed() {
+        2
+    } else if search.matched {
+        0
+    } else {
+        1
+    })
+}
+
+/// Searches `path`, and everything in it if it is a folder, naming lines by `shown` (its path,
+/// or empty for the current folder).
+fn walk(path: &Path, shown: &str, search: &mut Search, tool: &mut Tool, out: &mut Out) {
+    let entries = match std::fs::metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::read_dir(path).and_then(|d| {
+            let mut names = d
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            names.sort();
+            Ok(names)
+        }),
+        Ok(_) => return one(&path.to_string_lossy(), shown, search, tool, out),
+        Err(e) => Err(e),
+    };
+    match entries {
+        Ok(names) => {
+            for name in names {
+                let name = name.to_string_lossy();
+                let child = if shown.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{}/{name}", shown.trim_end_matches('/'))
+                };
+                walk(&path.join(&*name), &child, search, tool, out);
+            }
+        }
+        Err(e) => tool.fail(if shown.is_empty() { "." } else { shown }, &e),
+    }
+}
+
+/// Searches the input `operand`, naming its lines `shown`.
+fn one(operand: &str, shown: &str, search: &mut Search, tool: &mut Tool, out: &mut Out) {
+    let Some(data) = tool.read_all(operand) else {
+        return;
+    };
+    let shown = if operand == "-" {
+        "(standard input)"
+    } else {
+        shown
+    };
+    let mut count = 0u64;
+    for (i, line) in lines(&data).enumerate() {
+        if search.re.is_match(line) == search.invert {
+            continue;
+        }
+        count += 1;
+        search.matched = true;
+        if search.quiet {
+            out.flush();
+            std::process::exit(0);
+        }
+        if search.count {
+            continue;
+        }
+        if search.names {
+            out.put(shown.as_bytes());
+            out.put(b":");
+        }
+        if search.numbers {
+            out.put(format!("{}:", i + 1).as_bytes());
+        }
+        out.line(line);
+    }
+    if search.count {
+        if search.names {
+            out.put(shown.as_bytes());
+            out.put(b":");
+        }
+        out.line(count.to_string().as_bytes());
+    }
+}

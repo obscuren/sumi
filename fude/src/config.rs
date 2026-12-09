@@ -14,6 +14,25 @@ pub fn config_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| Path::new(&h).join(".config/fude"))
 }
 
+/// The system's completion files: the tools' own, which xtask writes from their argument
+/// parsers into the image (plan 7e Task 5).
+pub const SYSTEM_COMPLETIONS: &str = "/boot/share/fude/completions";
+
+/// Where completion files are read from, in order: the user's folder (`$FUDE_COMPLETIONS`,
+/// else `$XDG_CONFIG_HOME/fude/completions`, else `~/.config/fude/completions`), then the
+/// system's ([`SYSTEM_COMPLETIONS`]). A command's file in an earlier folder wins over a later
+/// one's.
+#[must_use]
+pub fn completion_dirs() -> Vec<PathBuf> {
+    let user = match std::env::var_os("FUDE_COMPLETIONS") {
+        Some(d) => Some(PathBuf::from(d)),
+        None => config_dir().map(|d| d.join("completions")),
+    };
+    user.into_iter()
+        .chain([PathBuf::from(SYSTEM_COMPLETIONS)])
+        .collect()
+}
+
 /// Where the init file is: `$FUDE_INIT` if set, else
 /// `$XDG_CONFIG_HOME/fude/init`, else `~/.config/fude/init`.
 #[must_use]

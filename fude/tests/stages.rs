@@ -104,6 +104,28 @@ async fn flags_come_from_completion_files() {
     assert!(c.complete("frob x", 6).suggestions().iter().all(|s| !s.value.starts_with('-')));
 }
 
+/// Plan 7e Task 5: the user's completion files come first, then the system's (the tools' own,
+/// in the image); a command's file in the user's folder wins over the system's whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn user_completion_files_win_over_the_systems() {
+    let user = tempfile::tempdir().unwrap();
+    let system = tempfile::tempdir().unwrap();
+    std::fs::write(system.path().join("frob"), "-a  the system's a\n-s  only the system's\n").unwrap();
+    std::fs::write(system.path().join("grep"), "-c --count  count the lines instead\n").unwrap();
+    std::fs::write(user.path().join("frob"), "-a  the user's a\n").unwrap();
+    let shell = common::shell().await;
+    let mut c = FudeCompleter::new(shell).with_dirs(vec![user.path().to_owned(), system.path().to_owned()]);
+    let d = descriptions(c.complete("frob -", 6).suggestions());
+    assert_eq!(d, [("-a".to_owned(), Some("the user's a".to_owned()))]);
+    let d = descriptions(c.complete("grep --c", 8).suggestions());
+    assert_eq!(d, [("--count".to_owned(), Some("count the lines instead".to_owned()))]);
+    // Fude looks in the system's folder last.
+    let dirs = fude::config::completion_dirs();
+    let system_dir = std::path::Path::new(fude::config::SYSTEM_COMPLETIONS);
+    assert_eq!(dirs.last().map(std::path::PathBuf::as_path), Some(system_dir));
+    assert_eq!(fude::config::SYSTEM_COMPLETIONS, "/boot/share/fude/completions");
+}
+
 #[test]
 fn completion_files_parse() {
     assert_eq!(

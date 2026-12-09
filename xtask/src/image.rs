@@ -150,12 +150,13 @@ fn kernel_cargo(
 
 /// Packs the ramdisk (design spec §8.1): a ustar archive of `programs` (`(ramdisk path, ELF)`),
 /// the configuration files ([`config_files`]), the files xtask made (`made`: the accounts
-/// files), and a directory entry for each directory they lie in.
+/// files and Fude's completion files, [`made_files`]), and a directory entry for each directory
+/// they lie in.
 fn ramdisk(
     root: &Path,
     programs: &[(&str, PathBuf)],
     which: Ramdisk,
-    made: &[(&str, Vec<u8>)],
+    made: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>, String> {
     let mut files: Vec<(&str, PathBuf)> = programs.to_vec();
     files.extend(
@@ -166,7 +167,7 @@ fn ramdisk(
     let dirs: BTreeSet<&str> = files
         .iter()
         .map(|(path, _)| *path)
-        .chain(made.iter().map(|(path, _)| *path))
+        .chain(made.iter().map(|(path, _)| path.as_str()))
         .flat_map(|path| path.match_indices('/').map(|(i, _)| &path[..i]))
         .collect();
     let mut w = Writer::new();
@@ -255,11 +256,27 @@ fn compile_with(
     remove_file(&kernel)?;
     let built = root.join("target/kernel/x86_64-unknown-none/release/sumi-kernel");
     fs::copy(&built, &kernel).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
-    let made = crate::accounts::ramdisk_files(root, accounts)?;
+    let made = made_files(root, accounts)?;
     Ok(Image {
         kernel,
         initrd: ramdisk(root, &programs, which, &made)?,
     })
+}
+
+/// The files xtask makes for a ramdisk: the accounts files of `accounts`
+/// ([`crate::accounts::ramdisk_files`]) and Fude's completion files for the tools
+/// ([`crate::completions::files`], plan 7e Task 5), which every ramdisk holds as it holds the
+/// tools.
+fn made_files(
+    root: &Path,
+    accounts: crate::accounts::Source,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut made: Vec<(String, Vec<u8>)> = crate::accounts::ramdisk_files(root, accounts)?
+        .into_iter()
+        .map(|(path, data)| (path.to_string(), data))
+        .collect();
+    made.extend(crate::completions::files());
+    Ok(made)
 }
 
 /// Removes the file at `path` if there is one.
@@ -360,8 +377,7 @@ mod tests {
     #[test]
     fn the_ramdisk_holds_the_accounts_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let made =
-            crate::accounts::ramdisk_files(&root, crate::accounts::Source::RootOnly).unwrap();
+        let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
         let bytes = ramdisk(&root, &[], Ramdisk::Normal, &made).unwrap();
         let archive = sumi_initrd::Archive::new(&bytes);
         let paths: Vec<String> = archive
@@ -381,6 +397,35 @@ mod tests {
         assert_eq!(
             archive.find("private/accountd/hashes"),
             Some(&b"root:\n"[..])
+        );
+    }
+
+    /// Plan 7e Task 5: Fude's completion files for the tools, one a tool, under
+    /// `share/fude/completions/` (`/boot/share/fude/completions/`).
+    #[test]
+    fn the_ramdisk_holds_the_completion_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
+        let bytes = ramdisk(&root, &[], Ramdisk::Login, &made).unwrap();
+        let archive = sumi_initrd::Archive::new(&bytes);
+        let paths: Vec<String> = archive
+            .entries()
+            .map(|e| e.unwrap().path().to_string())
+            .collect();
+        for path in ["share", "share/fude", "share/fude/completions"] {
+            assert!(paths.iter().any(|p| p == path), "{path}: {paths:?}");
+        }
+        for tool in crate::completions::tools() {
+            let file = archive
+                .find(&format!("share/fude/completions/{tool}"))
+                .unwrap_or_else(|| panic!("{tool}: {paths:?}"));
+            assert!(file.ends_with(b"--help  show this help\n"), "{tool}");
+        }
+        let ls = archive.find("share/fude/completions/ls").unwrap();
+        assert!(
+            ls.starts_with(b"-a --all  "),
+            "{}",
+            String::from_utf8_lossy(ls)
         );
     }
 

@@ -52,19 +52,25 @@ pub fn suggestions(line: &str, completions: brush_core::completion::Completions)
 /// Fude's completer.
 pub struct FudeCompleter<SE: brush_core::ShellExtensions> {
     shell: ShellRef<SE>,
-    dir: Option<std::path::PathBuf>,
+    dirs: Vec<std::path::PathBuf>,
 }
 
 impl<SE: brush_core::ShellExtensions> FudeCompleter<SE> {
-    /// A completer for `shell`.
+    /// A completer for `shell`, with completion files from [`crate::config::completion_dirs`].
     pub fn new(shell: ShellRef<SE>) -> Self {
-        Self { shell, dir: completions_dir() }
+        Self { shell, dirs: crate::config::completion_dirs() }
     }
 
-    /// Reads completion files from `dir` instead.
+    /// Reads completion files from `dir` only instead.
     #[must_use]
-    pub fn with_dir(mut self, dir: std::path::PathBuf) -> Self {
-        self.dir = Some(dir);
+    pub fn with_dir(self, dir: std::path::PathBuf) -> Self {
+        self.with_dirs(vec![dir])
+    }
+
+    /// Reads completion files from `dirs` instead, a command's file in an earlier one winning.
+    #[must_use]
+    pub fn with_dirs(mut self, dirs: Vec<std::path::PathBuf>) -> Self {
+        self.dirs = dirs;
         self
     }
 }
@@ -73,7 +79,7 @@ impl<SE: brush_core::ShellExtensions> reedline::Completer for FudeCompleter<SE> 
     fn complete(&mut self, line: &str, pos: usize) -> reedline::CompletionResult {
         let list = with_shell(&self.shell, |shell| {
             let mut list = complete_stage(shell, line, pos);
-            describe(shell, line, pos, &mut list, self.dir.as_deref());
+            describe(shell, line, pos, &mut list, &self.dirs);
             list
         });
         reedline::CompletionResult::fresh(list)
@@ -170,25 +176,16 @@ fn builtin_flags(command: &str) -> &'static str {
     }
 }
 
-/// Where completion files live: `$FUDE_COMPLETIONS`, else
-/// `$XDG_CONFIG_HOME/fude/completions`, else `~/.config/fude/completions`.
-#[must_use]
-pub fn completions_dir() -> Option<std::path::PathBuf> {
-    if let Some(d) = std::env::var_os("FUDE_COMPLETIONS") {
-        return Some(d.into());
-    }
-    crate::config::config_dir().map(|d| d.join("completions"))
-}
-
 /// Adds descriptions to `list` (the completions of `line` at `pos`): command
 /// names say what they are; flags get theirs from the command's completion file
-/// in `dir` (and flags from the file that brush didn't offer are added).
+/// in the first of `dirs` that has one (and flags from the file that brush didn't
+/// offer are added).
 pub fn describe<SE: brush_core::ShellExtensions>(
     shell: &brush_core::Shell<SE>,
     line: &str,
     pos: usize,
     list: &mut Vec<reedline::Suggestion>,
-    dir: Option<&std::path::Path>,
+    dirs: &[std::path::PathBuf],
 ) {
     let stage = crate::stages::stage_at(line, pos);
     let (index, token_range) = match &stage {
@@ -217,9 +214,7 @@ pub fn describe<SE: brush_core::ShellExtensions>(
         .unwrap_or(&st.words[0])
         .to_owned();
     let mut text = builtin_flags(&command).to_owned();
-    if let Some(d) = dir
-        && let Ok(t) = std::fs::read_to_string(d.join(&command))
-    {
+    if let Some(t) = dirs.iter().find_map(|d| std::fs::read_to_string(d.join(&command)).ok()) {
         text.push_str(&t);
     }
     for (flag, desc) in parse_flags(&text) {

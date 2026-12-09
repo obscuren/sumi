@@ -1,0 +1,12 @@
+[package]
+name = "sumi-args"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The command-line parser of Sumi's tools (consoles spec §14.1 and §23; plan 7e Task 5): one
+# `Spec` a tool gives its flags, help and Fude completion file. No dependencies: xtask uses it
+# too, to write the completion files into the ramdisk (ruling L16).
+
+[dependencies]

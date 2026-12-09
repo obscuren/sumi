@@ -1,6 +1,7 @@
 //! Build and run orchestration for Sumi: `cargo xtask <build|run|test|ktest|screenshot>`.
 
 mod accounts;
+mod completions;
 mod image;
 mod qemu;
 mod runner;
@@ -2073,6 +2074,31 @@ const FUDE_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "alive.out: alive",
     },
+    // Plan 7e Task 5 (Review Focus 1, ruling L14): the tools in a pipeline whose first stage
+    // would write far more than is read. `head` goes after 10 bytes of Fude's 3.2 MiB image,
+    // `cat`'s next write fails and it ends quietly, and the pipeline ends at once with the last
+    // stage's status (the status is appended once every stage has ended).
+    qemu::Step::Type(
+        "cat /boot/bin/fude | head -c 10 | wc -c > /tmp/hc.out; echo \"st $?\" >> /tmp/hc.out\n",
+    ),
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "hc.out: 10",
+    },
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "hc.out: st 0",
+    },
+    // Spec §21's full pipeline, where programs live (plan 7d: `/boot/bin`): the count is the
+    // login ramdisk's programs whose names have a `d` ([`PIPELINE_COUNT`], filled in by
+    // [`fude_boot_script`]; ruling L16).
+    qemu::Step::Type("ls /boot/bin | grep d | wc -l > /tmp/count.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: PIPELINE_COUNT,
+    },
     qemu::Step::Allow {
         tag: "logind",
         text: "session 1 ended",
@@ -2083,6 +2109,37 @@ const FUDE_BOOT: &[qemu::Step] = &[
         text: "session 1 ended",
     },
 ];
+
+/// The text of [`FUDE_BOOT`]'s step that waits for the pipeline's count, which
+/// [`fude_boot_script`] replaces with `count.out: <n>`.
+const PIPELINE_COUNT: &str = "count.out: <the login ramdisk's programs with a d>";
+
+/// [`FUDE_BOOT`] with the pipeline count's step filled in (`count`: the text it waits for,
+/// [`pipeline_count`]).
+fn fude_boot_script(count: &str) -> Vec<qemu::Step<'_>> {
+    FUDE_BOOT
+        .iter()
+        .map(|step| match *step {
+            qemu::Step::Expect {
+                tag,
+                text: PIPELINE_COUNT,
+            } => qemu::Step::Expect { tag, text: count },
+            other => other,
+        })
+        .collect()
+}
+
+/// What `ls /boot/bin | grep d | wc -l` writes in the login image, as `checker` logs it:
+/// `count.out: <n>`, `n` the programs the login ramdisk holds in `bin/` whose names have a `d`
+/// (ruling L16: computed here, not written into a config). At least 10 of them, so the line,
+/// matched as a substring, cannot be met by a wrong count with more digits short of 100.
+fn pipeline_count() -> String {
+    let n = user::bin_names(image::Ramdisk::Login)
+        .iter()
+        .filter(|name| name.contains('d'))
+        .count();
+    format!("count.out: {n}")
+}
 
 /// Lines that fail the fude boot at once (besides [`SERVICES_FAIL_ON`]; ruling L25): the login
 /// boot's, and any program killed by a fault (Fude's stack overflowing its guard page, say).
@@ -2126,10 +2183,11 @@ const FUDE_BOOT_TIMEOUT: u64 = 300;
 /// Boots the login image (`image`) at 1920×1200 in `place`, with a QEMU monitor, and checks
 /// [`FUDE_BOOT`] (ruling L25: beside the login boot, from the same image).
 fn fude_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+    let count = pipeline_count();
     monitored_login_boot(
         place,
         image,
-        FUDE_BOOT,
+        &fude_boot_script(&count),
         &fail_on(FUDE_BOOT_FAIL_ON),
         FUDE_BOOT_TIMEOUT,
     )
@@ -3083,6 +3141,34 @@ mod tests {
                 text: "session 1 ended"
             })
         ));
+    }
+
+    /// Plan 7e Task 5: the fude boot's pipeline count is filled in, once, with the number of
+    /// the login ramdisk's programs whose names have a `d` (two digits or more, ruling L16).
+    #[test]
+    fn the_fude_boot_counts_the_programs_with_a_d() {
+        let count = pipeline_count();
+        let n: usize = count.strip_prefix("count.out: ").unwrap().parse().unwrap();
+        assert!((10..100).contains(&n), "{count}");
+        let expected = user::bin_names(image::Ramdisk::Login)
+            .into_iter()
+            .filter(|name| name.contains('d'))
+            .count();
+        assert_eq!(n, expected);
+        let script = fude_boot_script(&count);
+        assert_eq!(script.len(), FUDE_BOOT.len());
+        let filled: Vec<&qemu::Step> = script
+            .iter()
+            .filter(|s| matches!(s, qemu::Step::Expect { text, .. } if *text == count))
+            .collect();
+        assert_eq!(filled.len(), 1);
+        assert!(script.iter().all(|s| !matches!(
+            s,
+            qemu::Step::Expect {
+                text: PIPELINE_COUNT,
+                ..
+            }
+        )));
     }
 
     /// No line the fude boot waits for would fail it.
