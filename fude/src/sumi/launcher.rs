@@ -14,7 +14,8 @@
 //!   terminal's front job; every foreground pipeline of the line is in it, and each of its
 //!   processes gets a job connection of its own to it as `tty` ([`Spawner::connect_job`]).
 //!   The shell's own stdin is [`ConsoleInput`], the run's stdin, so a builtin's `read` reads
-//!   the run's input too, and Ctrl+D ends that alone (ruling T2-I3). A pipeline started in
+//!   the run's input too, and Ctrl+D ends that alone (ruling T2-I3); it is a terminal, whose
+//!   echo `read -s` turns off on the run's console job (brush patch 11, ruling F-I1). A pipeline started in
 //!   the background gets no console and is not in front: an `&` pipeline of plain commands
 //!   brush launches itself (`LaunchRequest::background`, brush patch 10, so its job has these
 //!   IDs and `kill %N`, `fg %N` and `$!` reach it), any other `&` list's launches come from a
@@ -290,6 +291,22 @@ pub trait Spawner: Send + Sync + Sized + 'static {
     ///
     /// If the console refuses (the job is not in front).
     fn set_modes(&self, conn: &Self::Conn, modes: Self::Modes) -> io::Result<()>;
+
+    /// Whether a console job echoes what is typed (`GET_MODES`).
+    ///
+    /// # Errors
+    ///
+    /// If the console refuses.
+    fn echo(&self, conn: &Self::Conn) -> io::Result<bool>;
+
+    /// Turns a console job's echo on or off, its other modes kept (`GET_MODES`, then
+    /// `SET_MODES` if the echo changes): `read -s` (brush patch 11). Typed with echo off, a
+    /// cooked line is marked unseen by the console (invariant D9).
+    ///
+    /// # Errors
+    ///
+    /// If the console refuses (the job is not in front).
+    fn set_echo(&self, conn: &Self::Conn, on: bool) -> io::Result<()>;
 }
 
 /// A key the console reports as an event.
@@ -441,7 +458,7 @@ impl<S: Spawner> Inner<S> {
 
     /// The run's console, opened and put in front if there is none (and the shell has a
     /// terminal).
-    fn run_console(&self, state: &mut State<S>) -> Option<Arc<Console<S>>> {
+    pub(crate) fn run_console(&self, state: &mut State<S>) -> Option<Arc<Console<S>>> {
         self.own?;
         if state.run.is_none() {
             match self.spawner.open_job() {
@@ -1198,6 +1215,12 @@ impl<S: Spawner> io::Write for ConsoleInput<S> {
 impl<S: Spawner> brush_core::openfiles::Stream for ConsoleInput<S> {
     fn clone_box(&self) -> Box<dyn brush_core::openfiles::Stream> {
         Box::new(self.clone())
+    }
+
+    /// The terminal's input: its echo (`read -s`) goes through the job-control hook to the
+    /// run's console job (brush patch 11; [`crate::sumi::control`]).
+    fn is_terminal(&self) -> bool {
+        true
     }
 
     #[cfg(unix)]

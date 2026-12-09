@@ -133,3 +133,13 @@ pub fn get_columns(file: &openfiles::OpenFile) -> Option<usize> {
     let (terminal_size::Width(columns), _) = terminal_size::terminal_size_of(fd)?;
     Some(usize::from(columns))
 }
+
+/// Whether `file`, not known to be a terminal, may still be one whose echo the shell cannot
+/// set (Sumi patch 11). On Unix `isatty` says: what is not known to be a terminal is not one.
+///
+/// # Arguments
+///
+/// * `_file` - The file to check.
+pub const fn may_be_terminal(_file: &openfiles::OpenFile) -> bool {
+    false
+}

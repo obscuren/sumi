@@ -7,6 +7,7 @@
 //! It uses `std` only, never Sumi's own crates: what needs Sumi's protocols is the embedder's.
 
 pub use crate::sys::stubs::async_pipe;
+mod echo;
 pub(crate) mod env;
 pub(crate) mod etc;
 pub mod fd;

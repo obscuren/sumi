@@ -84,3 +84,13 @@ pub fn try_get_terminal_device_path() -> Option<std::path::PathBuf> {
 pub const fn get_columns(_file: &openfiles::OpenFile) -> Option<usize> {
     None
 }
+
+/// Whether `file`, not known to be a terminal, may still be one whose echo the shell cannot
+/// set (Sumi patch 11). Here what is not known to be a terminal is not one.
+///
+/// # Arguments
+///
+/// * `_file` - The file to check.
+pub const fn may_be_terminal(_file: &openfiles::OpenFile) -> bool {
+    false
+}

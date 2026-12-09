@@ -92,6 +92,19 @@ pub trait JobControl: Send + Sync {
     fn interrupt_notification(&self) -> Notification {
         Box::pin(std::future::pending())
     }
+
+    /// Whether the terminal echoes what is typed, for the terminal whose input the embedder
+    /// gave the shell as a stream (`Stream::is_terminal`; Sumi patch 11). Default:
+    /// unsupported.
+    fn terminal_echo(&self) -> Result<bool, error::Error> {
+        Err(error::ErrorKind::NotSupportedOnThisPlatform("terminal echo").into())
+    }
+
+    /// Turns that terminal's echo on or off (`read -s`; Sumi patch 11). Default: unsupported,
+    /// and then `read -s` refuses rather than read a secret that shows.
+    fn set_terminal_echo(&self, _on: bool) -> Result<(), error::Error> {
+        Err(error::ErrorKind::NotSupportedOnThisPlatform("terminal echo").into())
+    }
 }
 
 /// What a request goes to when no hook is installed.
@@ -110,7 +123,7 @@ pub fn set_job_control(control: Arc<dyn JobControl>) {
 
 /// Calls `f` with the installed hook, or the default one (the hook is cloned out first, so it
 /// may install another).
-fn with_installed<T>(f: impl FnOnce(&dyn JobControl) -> T) -> T {
+pub(crate) fn with_installed<T>(f: impl FnOnce(&dyn JobControl) -> T) -> T {
     let installed = INSTALLED
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -207,6 +220,9 @@ mod tests {
         }
         assert!(none.move_to_foreground(Some(12)).is_ok());
         assert!(none.move_to_foreground(None).is_ok());
+        // Sumi patch 11: no hook, no echo to turn off (so `read -s` refuses).
+        assert!(none.terminal_echo().is_err());
+        assert!(none.set_terminal_echo(false).is_err());
     }
 
     /// Records what it's asked; every process has stopped once.

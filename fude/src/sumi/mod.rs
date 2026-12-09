@@ -696,6 +696,18 @@ impl launcher::Spawner for SumiSpawner {
             _ => Err(refused("SetModes", &reply)),
         }
     }
+
+    fn echo(&self, conn: &Owned) -> io::Result<bool> {
+        Ok(self.get_modes(conn)?.echo)
+    }
+
+    fn set_echo(&self, conn: &Owned, on: bool) -> io::Result<()> {
+        let modes = self.get_modes(conn)?;
+        if modes.echo == on {
+            return Ok(());
+        }
+        self.set_modes(conn, Modes { echo: on, ..modes })
+    }
 }
 
 /// What a process gets as a standard stream: its `Stdio`, and a stream end to give as `fd:N`

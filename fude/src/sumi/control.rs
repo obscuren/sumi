@@ -14,6 +14,11 @@
 //!   where it is), `CONT` continues it.
 //! - The shell back in front (`move_to_foreground(None)`, after each pipeline): the run's
 //!   console job if a command line runs, else the shell's own.
+//! - The terminal's echo (`read -s`; brush patch 11, ruling F-I1): the run's console job's,
+//!   the one a builtin reads ([`super::launcher::ConsoleInput`]), opened if no command line
+//!   runs; its other modes are kept, so the console keeps the line cooked and marks it typed
+//!   unseen. Without a terminal of its own the shell has no echo to turn off, and `read -s`
+//!   refuses.
 
 use brush_core::jobcontrol::{JobControl, JobTarget, Notification};
 use brush_core::traps::TrapSignal;
@@ -167,5 +172,35 @@ impl<S: Spawner> JobControl for Inner<S> {
 
     fn interrupt_notification(&self) -> Notification {
         next_change(&self.interrupts)
+    }
+
+    fn terminal_echo(&self) -> Result<bool, brush_core::Error> {
+        let console = self.echo_console()?;
+        Ok(self.spawner.echo(&console.conn)?)
+    }
+
+    fn set_terminal_echo(&self, on: bool) -> Result<(), brush_core::Error> {
+        let console = self.echo_console()?;
+        Ok(self.spawner.set_echo(&console.conn, on)?)
+    }
+}
+
+impl<S: Spawner> Inner<S> {
+    /// The console job whose echo `read -s` sets: the run's (opened if no command line runs),
+    /// which the shell's stdin reads. Asked outside the launcher's lock, as every console call.
+    fn echo_console(
+        &self,
+    ) -> Result<std::sync::Arc<super::launcher::Console<S>>, brush_core::Error> {
+        let console = {
+            let mut state = self.lock();
+            self.run_console(&mut state)
+        };
+        console.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no terminal of its own: the echo cannot be turned off",
+            )
+            .into()
+        })
     }
 }

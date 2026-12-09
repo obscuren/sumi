@@ -22,13 +22,17 @@ pub(crate) mod sumi;
 #[cfg(target_os = "sumi")]
 pub(crate) use sumi as platform;
 // Sumi's `/boot/etc` parsers (Sumi patch 2) and signal names (Sumi patch 4) are plain
-// text work: tested on the host too.
+// text work: tested on the host too, as is its terminal echo (Sumi patch 11).
 #[cfg(all(test, not(target_os = "sumi")))]
 #[path = "sys/sumi/etc.rs"]
 mod sumi_etc;
 #[cfg(all(test, not(target_os = "sumi")))]
 #[path = "sys/sumi/signal_names.rs"]
 mod sumi_signal_names;
+// Sumi's terminal echo through the job-control hook (Sumi patch 11): `std` and the hook only.
+#[cfg(all(test, not(target_os = "sumi")))]
+#[path = "sys/sumi/echo.rs"]
+mod sumi_echo;
 
 #[cfg(not(unix))]
 pub(crate) mod stubs;

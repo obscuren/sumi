@@ -8,7 +8,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::missing_panics_doc)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -55,6 +55,8 @@ enum Call {
     SetForeground(u32),
     GetModes(u32),
     SetModes(u32, &'static str),
+    /// A console job's echo turned on or off, its other modes kept (`read -s`).
+    SetEcho(u32, bool),
     Interrupt(i32),
     /// A view keeping these paths (plan 7e Task 4).
     DeriveView(Vec<String>),
@@ -369,6 +371,8 @@ struct World {
     typing: Mutex<BTreeMap<u32, FakeStream>>,
     /// Each console job's modes.
     modes: Mutex<BTreeMap<u32, &'static str>>,
+    /// Each console job whose echo is off.
+    unechoed: Mutex<BTreeSet<u32>>,
     /// Called with each program's name while it starts.
     on_spawn: Mutex<Option<SpawnHook>>,
 }
@@ -573,6 +577,21 @@ impl Spawner for Fake {
     fn set_modes(&self, conn: &u32, modes: &'static str) -> io::Result<()> {
         self.0.call(Call::SetModes(*conn, modes));
         lock(&self.0.modes).insert(*conn, modes);
+        Ok(())
+    }
+
+    fn echo(&self, conn: &u32) -> io::Result<bool> {
+        Ok(!lock(&self.0.unechoed).contains(conn))
+    }
+
+    fn set_echo(&self, conn: &u32, on: bool) -> io::Result<()> {
+        self.0.call(Call::SetEcho(*conn, on));
+        let mut unechoed = lock(&self.0.unechoed);
+        if on {
+            unechoed.remove(conn);
+        } else {
+            unechoed.insert(*conn);
+        }
         Ok(())
     }
 }
@@ -1020,6 +1039,45 @@ fn builtin_read_reads_the_runs_console() {
         .unwrap();
     h.run("read z; echo $z", none);
     assert_eq!(h.read("stdout"), "typed 0\n1\nagain\n");
+}
+
+/// Final review I1 (ruling F-I1, brush patch 11): the shell's stdin is the terminal's input,
+/// and the terminal's echo (`read -s`) goes through the job-control hook to the run's console
+/// job, the one a builtin reads, its other modes kept; without a terminal there is no echo to
+/// turn off, so `read -s` refuses.
+#[test]
+fn read_s_turns_the_runs_console_echo_off() {
+    use brush_core::openfiles::Stream as _;
+    let h = Harness::new(true);
+    assert!(h.launcher.console_input().is_terminal());
+    let control = h.launcher.control();
+    h.launcher.begin_run();
+    assert!(control.terminal_echo().unwrap());
+    control.set_terminal_echo(false).unwrap();
+    assert!(!control.terminal_echo().unwrap());
+    control.set_terminal_echo(true).unwrap();
+    assert_eq!(
+        h.world.calls(),
+        [
+            Call::OpenJob(2),
+            Call::SetForeground(2),
+            Call::SetEcho(2, false),
+            Call::SetEcho(2, true)
+        ]
+    );
+    // Asked between command lines, it opens the run's console job as a builtin's read does.
+    h.launcher.end_run();
+    control.set_terminal_echo(false).unwrap();
+    assert!(h.world.calls().ends_with(&[
+        Call::OpenJob(3),
+        Call::SetForeground(3),
+        Call::SetEcho(3, false)
+    ]));
+
+    // A shell with no terminal of its own (a program of another shell).
+    let none = Launcher::new(Fake::default(), None);
+    assert!(none.control().terminal_echo().is_err());
+    assert!(none.control().set_terminal_echo(false).is_err());
 }
 
 // ---------------------------------------------------------------------------------------------
