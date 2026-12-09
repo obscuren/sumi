@@ -36,7 +36,7 @@ pub const NET_WAITS: &str = "net waits for networking (phase 11)";
 /// What a narrowed command is given (besides its terminal, which it always gets).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Narrowing {
-    /// Folders, absolute.
+    /// Folders (or files: Task 4 M3), absolute.
     pub folders: Vec<PathBuf>,
     /// Whether it gets the network.
     pub net: bool,
@@ -105,6 +105,41 @@ impl Narrowing {
         kept.iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect()
+    }
+
+    /// This narrowing inside `outer`, for an `only` run inside another (final review I2): never
+    /// wider than either. Each path of this one that lies at or inside a path of `outer` stays;
+    /// each path of `outer` inside one of this one's stays in its place (the deeper of the
+    /// two wins); `net` only if both give it. Returns the result and this narrowing's paths that
+    /// meet none of `outer`'s, which are left out.
+    #[must_use]
+    pub fn within(&self, outer: &Self) -> (Self, Vec<PathBuf>) {
+        let mut folders: Vec<PathBuf> = Vec::new();
+        let mut left_out = Vec::new();
+        for inner in &self.folders {
+            let mut met = false;
+            for o in &outer.folders {
+                let deeper = if inner.starts_with(o) {
+                    inner
+                } else if o.starts_with(inner) {
+                    o
+                } else {
+                    continue;
+                };
+                met = true;
+                if !folders.contains(deeper) {
+                    folders.push(deeper.clone());
+                }
+            }
+            if !met {
+                left_out.push(inner.clone());
+            }
+        }
+        let n = Self {
+            folders,
+            net: self.net && outer.net,
+        };
+        (n, left_out)
     }
 
     /// What a view for it holds, in one line: `◇ /boot /svc/accounts /a +terminal`.

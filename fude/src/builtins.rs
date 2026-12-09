@@ -7,7 +7,7 @@ use brush_core::builtins::{
 };
 use brush_core::{ExecutionContext, ExecutionResult, ShellExtensions};
 
-use crate::narrow::{self, ONLY_VAR, Rule, SharedPolicy, quote, split_only};
+use crate::narrow::{self, Narrowing, ONLY_VAR, Rule, SharedPolicy, quote, split_only};
 
 /// A launcher that carries Fude's narrowing policy.
 pub trait HasPolicy {
@@ -28,6 +28,30 @@ where
     SE::ProcessLauncher: HasPolicy,
 {
     context.shell.process_launcher().policy().clone()
+}
+
+/// What `name` is when the shell would run it itself rather than start a program, looked up
+/// as brush does: an alias, a function, a builtin (special ones included), a keyword. `None`
+/// for a program. `only` itself is let through, unless a function or alias has taken its
+/// name: an `only` inside another narrows it further (final review I2).
+fn not_a_program<SE: ShellExtensions>(
+    context: &ExecutionContext<'_, SE>,
+    name: &str,
+) -> Option<&'static str> {
+    let shell = &context.shell;
+    if shell.aliases().contains_key(name) {
+        Some("an alias")
+    } else if shell.funcs().get(name).is_some() {
+        Some("a shell function")
+    } else if name == "only" {
+        None
+    } else if shell.builtins().get(name).is_some_and(|b| b.is_enabled()) {
+        Some("a shell builtin")
+    } else if shell.is_keyword(name) {
+        Some("a shell keyword")
+    } else {
+        None
+    }
 }
 
 fn status(code: u8) -> ExecutionResult {
@@ -67,16 +91,16 @@ macro_rules! words_builtin {
 
 /// `only`'s help on the host, where nothing is enforced.
 #[cfg(not(target_os = "sumi"))]
-const ONLY_HELP: &str = "Gives the command exactly what is listed: folders, the network (net) and always its terminal. On this host it is not enforced: the command runs with everything your account can reach, and Fude says so.";
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal. It narrows programs: a builtin, function or alias is refused (give the program's path). Inside another only, it narrows that one further. On this host it is not enforced: the command runs with everything your account can reach, and Fude says so.";
 
 /// `only`'s help on Sumi, where it is enforced (plan 7e Task 4).
 #[cfg(target_os = "sumi")]
-const ONLY_HELP: &str = "Gives the command exactly what is listed: folders, the network (net) and always its terminal, plus programs (/boot) and the account query (/svc/accounts); nothing else is in its view. The network waits for networking (phase 11): with net the command runs without it.";
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal, plus programs (/boot) and the account query (/svc/accounts); nothing else is in its view. It narrows programs: a builtin, function or alias is refused (give the program's path). Inside another only, it narrows that one further. The network waits for networking (phase 11): with net the command runs without it.";
 
 words_builtin!(
     OnlyCommand,
     "Run a command with only the listed folders, network and terminal.",
-    "only <folder|net|@profile>... -- <command> [args...]",
+    "only <folder|file|net|@profile>... -- <command> [args...]",
     ONLY_HELP
 );
 words_builtin!(
@@ -115,22 +139,54 @@ where
                 return Ok(status(2));
             }
         };
+        // Only a program gets the narrowing (final review I3): anything the shell runs itself
+        // would run with the shell's whole view while looking narrowed.
+        if let Some(what) = not_a_program(&context, &cmd[0]) {
+            writeln!(
+                context.stderr(),
+                "only: {name} is {what}; only narrows programs (give its path, e.g. /boot/bin/{name})",
+                name = cmd[0]
+            )?;
+            return Ok(status(2));
+        }
         let cwd = context.shell.working_dir().to_owned();
         let resolved = narrow::lock(&policy(&context)).resolve(what, &cwd);
-        let n = match resolved {
+        let mut n = match resolved {
             Ok(n) => n,
             Err(e) => {
                 writeln!(context.stderr(), "only: {e}")?;
                 return Ok(status(2));
             }
         };
-        if let Some(missing) = n.folders.iter().find(|f| !f.is_dir()) {
+        // A folder or a file (Task 4 M3).
+        if let Some(missing) = n.folders.iter().find(|f| !f.exists()) {
             writeln!(
                 context.stderr(),
-                "only: {}: no such folder",
+                "only: {}: no such file or folder",
                 missing.display()
             )?;
             return Ok(status(2));
+        }
+        // Inside another `only` (its narrowing is in the environment this one runs in), this
+        // one narrows that one further, never wider (final review I2).
+        let outer = context.shell.env_str(ONLY_VAR).map(|v| v.into_owned());
+        if let Some(outer) = outer {
+            let Some(outer) = Narrowing::decode(&outer) else {
+                writeln!(
+                    context.stderr(),
+                    "only: {ONLY_VAR} does not say what to give; not started"
+                )?;
+                return Ok(status(2));
+            };
+            let (inside, left_out) = n.within(&outer);
+            for path in left_out {
+                writeln!(
+                    context.stderr(),
+                    "only: {}: outside the enclosing only; left out",
+                    path.display()
+                )?;
+            }
+            n = inside;
         }
         #[cfg(not(target_os = "sumi"))]
         writeln!(

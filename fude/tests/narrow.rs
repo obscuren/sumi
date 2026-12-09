@@ -149,19 +149,146 @@ async fn only_with_nothing_listed_gives_only_the_terminal() {
     assert!(Narrowing::default().describe().ends_with("+terminal"));
 }
 
+/// Final review I3: `only` narrows programs. A builtin, function, keyword or alias would run
+/// in the shell itself with the shell's whole view while looking narrowed, so `only` refuses
+/// it, naming what it is; nothing is launched or recorded.
 #[tokio::test(flavor = "multi_thread")]
-async fn only_reaches_programs_started_by_functions() {
+async fn only_refuses_what_is_not_a_program() {
     let mut t = T::new().await;
-    t.run("f() { ./inner; }; only project -- f").await;
+    t.run("f() { ./inner; }\nalias ll=./prog").await;
+    for (script, what) in [
+        ("only project -- source x", "source is a shell builtin"),
+        ("only project -- . x", ". is a shell builtin"),
+        ("only project -- f", "f is a shell function"),
+        ("only project -- eval ./prog", "eval is a shell builtin"),
+        ("only project -- cd /", "cd is a shell builtin"),
+        ("only project -- exec ./prog", "exec is a shell builtin"),
+        (
+            "only project -- command ./prog",
+            "command is a shell builtin",
+        ),
+        ("only project -- builtin cd /", "builtin is a shell builtin"),
+        ("only project -- reach ./prog", "reach is a shell builtin"),
+        ("only project -- if", "if is a shell keyword"),
+        ("only project -- ll", "ll is an alias"),
+    ] {
+        let (code, _, err) = t.run(script).await;
+        assert_eq!(code, 2, "{script}: {err}");
+        assert!(
+            err.contains(&format!("only: {what}; only narrows programs")),
+            "{script}: {err}"
+        );
+        assert!(
+            !err.contains("failed to execute command"),
+            "{script}: {err}"
+        );
+    }
+    let (_, _, err) = t.run("only project -- cd /").await;
+    assert!(err.contains("(give its path, e.g. /boot/bin/cd)"), "{err}");
+    assert!(t.launches().is_empty());
+    assert!(t.fake.env.lock().unwrap().is_empty());
+    // A path is never a function or builtin: the way around a function named like a program.
+    t.run("ls() { ./inner; }; only project -- ./ls").await;
     let l = t.launches();
     assert_eq!(l.len(), 1);
+    assert_eq!(l[0].program.to_str(), Some("./ls"));
     assert_eq!(
         l[0].narrowing.as_ref().unwrap().folders,
         [t.cwd().join("project")]
     );
-    // Outside `only`, the same function's program is not narrowed.
-    t.run("f").await;
-    assert_eq!(t.launches()[1].narrowing, None);
+    // A function named `only` is not Fude's `only`: refused like any other function.
+    let (code, _, err) = t
+        .run("only() { ./prog; }; builtin only project -- only x -- ./p")
+        .await;
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("only: only is a shell function"), "{err}");
+    assert_eq!(t.launches().len(), 1);
+}
+
+/// Final review I2: an `only` inside another narrows it further and never widens it: a
+/// folder inside one of the other's keeps the deeper one, a folder in neither is left out
+/// (and Fude says so), `net` only if both give it.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_only_intersects() {
+    let mut t = T::new().await;
+    let cwd = t.cwd();
+    for d in ["project/b", "other"] {
+        std::fs::create_dir_all(cwd.join(d)).unwrap();
+    }
+    let narrowing = |t: &T| t.launches().pop().unwrap().narrowing.unwrap();
+    let (code, _, err) = t.run("only project -- only / -- ./prog").await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(narrowing(&t).folders, [cwd.join("project")]);
+    t.run("only project -- only project/b -- ./prog").await;
+    assert_eq!(narrowing(&t).folders, [cwd.join("project/b")]);
+    t.run("only project/b -- only project -- ./prog").await;
+    assert_eq!(narrowing(&t).folders, [cwd.join("project/b")]);
+    let (code, _, err) = t.run("only project -- only other -- ./prog").await;
+    assert_eq!(code, 0, "{err}");
+    let n = narrowing(&t);
+    assert!(n.folders.is_empty());
+    assert_eq!(n.keeps(), ["/boot", "/svc/accounts"]);
+    assert!(
+        err.contains(&format!(
+            "only: {}: outside the enclosing only; left out",
+            cwd.join("other").display()
+        )),
+        "{err}"
+    );
+    // Three deep, and through a profile.
+    t.run("profile p = project net\nonly @p -- only project/b other net -- only / net -- ./prog")
+        .await;
+    assert_eq!(
+        narrowing(&t),
+        Narrowing {
+            folders: vec![cwd.join("project/b")],
+            net: true
+        }
+    );
+    for (script, net) in [
+        ("only project net -- only project -- ./prog", false),
+        ("only project -- only project net -- ./prog", false),
+        ("only project net -- only project net -- ./prog", true),
+    ] {
+        t.run(script).await;
+        assert_eq!(narrowing(&t).net, net, "{script}");
+    }
+    // An enclosing narrowing that does not decode refuses: never run with more.
+    let before = t.launches().len();
+    let (code, _, err) = t.run("__FUDE_ONLY=all only project -- ./prog").await;
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("only: __FUDE_ONLY does not say what to give"),
+        "{err}"
+    );
+    assert_eq!(t.launches().len(), before);
+}
+
+/// Task 4 M3: `only` takes a file as well as a folder; the view keeps exactly that file.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_takes_a_file() {
+    let mut t = T::handing_off().await;
+    let cwd = t.cwd();
+    std::fs::write(cwd.join("project/f.txt"), "x").unwrap();
+    let (code, _, err) = t.run("only project/f.txt -- ./prog").await;
+    assert_eq!(code, 0, "{err}");
+    let file = cwd.join("project/f.txt");
+    let handed = Narrowing::decode(&t.fake.values(ONLY_VAR).remove(0).unwrap()).unwrap();
+    assert_eq!(handed.folders, std::slice::from_ref(&file));
+    let mut want = vec![
+        "/boot".to_owned(),
+        "/svc/accounts".to_owned(),
+        file.display().to_string(),
+    ];
+    want.sort_by(|a, b| std::path::Path::new(a).cmp(std::path::Path::new(b)));
+    assert_eq!(handed.keeps(), want);
+    let (code, _, err) = t.run("only project/nope.txt -- ./prog").await;
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("project/nope.txt: no such file or folder"),
+        "{err}"
+    );
+    assert_eq!(t.launches().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -171,7 +298,7 @@ async fn only_refuses_bad_input_and_runs_nothing() {
         ("only . ./prog", "usage"),
         ("only . --", "no command"),
         ("only @nope -- ./prog", "no profile @nope"),
-        ("only ./missing -- ./prog", "no such folder"),
+        ("only ./missing -- ./prog", "no such file or folder"),
     ] {
         let (code, _, err) = t.run(script).await;
         assert_eq!(code, 2, "{script}");
