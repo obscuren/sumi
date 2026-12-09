@@ -9,10 +9,10 @@ use std::vec::Vec;
 
 use sumi_abi::{Error, Handle, MAX_GROUPS, Stamp};
 use sumi_proto::dir::{
-    self, Bind, BindScope, Derive, NODE, OnOpen, Open, ReadDir, ReadDirReply, Unbind,
+    self, Bind, BindScope, Derive, Mkdir, NODE, OnOpen, Open, ReadDir, ReadDirReply, Unbind,
 };
 use sumi_proto::header::{HEADER_LEN, Header};
-use sumi_proto::{BAD_MESSAGE, BAD_PATH, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED};
+use sumi_proto::{BAD_MESSAGE, BAD_PATH, EXISTS, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED};
 use sumi_proto::{PATH_MAX, from_error, kind};
 
 use crate::server::{DepositId, Deposits, Effect, State};
@@ -504,6 +504,61 @@ fn client_connections_are_capped_in_all() {
             kind: 0
         }]
     );
+}
+
+/// Ruling T4-C1: making a directory whose name is already one of `nsd`'s (a folder, a mount
+/// point, a kept path inside a mount) answers `EXISTS`, so `std`'s `create_dir_all` takes it as
+/// there; any other name stays `UNSUPPORTED`. Nothing is forwarded or created.
+#[test]
+fn mkdir_of_a_name_nsd_holds_answers_exists() {
+    let mut f = fixture();
+    let mkdir = |path: &str| encode(|b| Mkdir { path, mode: 0o755 }.encode(b));
+    let plain = f.plain;
+    for (name, want) in [
+        ("svc", EXISTS),
+        ("boot", EXISTS),
+        ("nosuch", UNSUPPORTED),
+        ("svc/x", UNSUPPORTED),
+        ("..", BAD_PATH),
+        ("", BAD_PATH),
+    ] {
+        let (status, effects) = f.status_call(plain, &mkdir(name), CLIENT, &[]);
+        assert_eq!(status, want, "{name:?}");
+        assert!(effects.is_empty(), "{name:?}: {effects:?}");
+    }
+    // From a directory connection below the root, and a sub-mount's name in a derived view.
+    let (dev, _) = f.open_dir(plain, "/dev", CLIENT);
+    let (status, _) = f.status_call(dev, &mkdir("nosuch"), CLIENT, &[]);
+    assert_eq!(status, UNSUPPORTED);
+    let [end, quota] = f.hs.take(2)[..] else {
+        unreachable!()
+    };
+    let (status, effects) = f.status_call(
+        plain,
+        &derive_msg(&["/boot/bin"], &[]),
+        CLIENT,
+        &[end, quota],
+    );
+    assert_eq!(status, OK);
+    let [Effect::Accept { conn: view, .. }] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+    let view = *view;
+    let (boot, _) = f.open_dir(view, "/boot", CLIENT);
+    let (status, effects) = f.status_call(boot, &mkdir("bin"), CLIENT, &[]);
+    assert_eq!(status, EXISTS);
+    assert!(effects.is_empty(), "{effects:?}");
+    let (status, _) = f.status_call(boot, &mkdir("etc"), CLIENT, &[]);
+    assert_eq!(status, UNSUPPORTED);
+    let (status, _) = f.status_call(view, &mkdir("boot"), CLIENT, &[]);
+    assert_eq!(status, EXISTS);
+    let (status, _) = f.status_call(view, &mkdir("svc"), CLIENT, &[]);
+    assert_eq!(status, UNSUPPORTED);
+    // A message with a handle is malformed, and the handle is closed.
+    let h = f.hs.take(1);
+    let (status, effects) = f.status_call(plain, &mkdir("svc"), CLIENT, &h);
+    assert_eq!(status, BAD_MESSAGE);
+    assert_eq!(effects, vec![Effect::Close(h[0])]);
 }
 
 #[test]

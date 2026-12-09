@@ -3,7 +3,6 @@
 //! error.
 
 use std::fs::DirBuilder;
-use std::path::Path;
 use std::process::ExitCode;
 
 use tools::{Tool, platform, specs};
@@ -20,28 +19,15 @@ fn main() -> ExitCode {
     let parents = args.has("p");
     let mut tool = Tool::new("mkdir");
     for dir in &args.operands {
-        let path = Path::new(dir);
-        if parents {
-            if path.is_dir() {
-                continue;
-            }
-            // Only a parent that is missing: `create_dir_all` takes only `AlreadyExists` for
-            // "it is there", and on Sumi making a name that is a mount (`/tmp`) or one of
-            // `nsd`'s folders is `Unsupported` (plan 7e Task 4).
-            if let Some(parent) = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty() && !p.is_dir())
-                && let Err(e) = std::fs::create_dir_all(parent)
-            {
-                tool.fail(parent, &e);
-                continue;
-            }
-        }
         let mut builder = DirBuilder::new();
+        // With `-p`, `std`'s own `create_dir_all`: a folder that is there already is no error.
+        // On Sumi `nsd` answers `EXISTS` for its own names (`/tmp`, a mount point, ruling
+        // T4-C1), so this works through them too.
+        builder.recursive(parents);
         if let Some(mode) = mode {
             platform::set_dir_mode(&mut builder, mode);
         }
-        if let Err(e) = builder.create(path) {
+        if let Err(e) = builder.create(dir) {
             tool.fail(dir, &e);
         }
     }
