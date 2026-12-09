@@ -15,13 +15,14 @@
 //!   processes gets a job connection of its own to it as `tty` ([`Spawner::connect_job`]).
 //!   The shell's own stdin is [`ConsoleInput`], the run's stdin, so a builtin's `read` reads
 //!   the run's input too, and Ctrl+D ends that alone (ruling T2-I3); it is a terminal, whose
-//!   echo `read -s` turns off on the run's console job (brush patch 11, ruling F-I1). A pipeline started in
-//!   the background gets no console and is not in front: an `&` pipeline of plain commands
-//!   brush launches itself (`LaunchRequest::background`, brush patch 10, so its job has these
-//!   IDs and `kill %N`, `fg %N` and `$!` reach it), any other `&` list's launches come from a
-//!   task of its own ([`crate::tasks::in_background`]). `fg` puts a running one in front: Ctrl+C
-//!   reaches it, and its stdin stays `/dev/null` (ruling T3-I1). Before the next prompt the run ends ([`Launcher::end_run`]) and the shell's own
-//!   job comes in front again.
+//!   echo `read -s` turns off on the run's console job (brush patch 11, ruling F-I1). A
+//!   pipeline started in the background gets no console and is not in front: an `&` pipeline
+//!   of plain commands brush launches itself (`LaunchRequest::background`, brush patch 10, so
+//!   its job has these IDs and `kill %N`, `fg %N` and `$!` reach it), any other `&` list's
+//!   launches come from a task of its own ([`crate::tasks::in_background`]). `fg` puts a
+//!   running one in front: Ctrl+C reaches it, and its stdin stays `/dev/null` (ruling T3-I1).
+//!   Before the next prompt the run ends ([`Launcher::end_run`]) and the shell's own job comes
+//!   in front again.
 //! - **Ctrl+C** (spec §12.4, [`Launcher::key`]): `INTERRUPT` on the `ctl` of each process of
 //!   the foreground pipelines that said `HANDLES_INTERRUPTS`; a pipeline none of whose
 //!   processes did is killed ([`Spawner::kill_job`], the job and not each process); a second
@@ -41,8 +42,8 @@
 //!   Unix's open-file description is. A process's exit is reported only after what it wrote
 //!   is in the file. When the last process given a read file's pump exits, the pump stops and
 //!   the file goes back by what it read and no process took (ruling T3-I2), so a builtin `read`
-//!   after it reads on where the programs stopped. A file is never handed on as `fd:N:file`; descriptors past 2 are not
-//!   handed on at all.
+//!   after it reads on where the programs stopped. A file is never handed on as `fd:N:file`;
+//!   descriptors past 2 are not handed on at all.
 //! - **The hang-up** ([`Launcher::hang_up`]): every pipeline's job is killed.
 //! - **Narrowing** (plan 7e Task 4; Fude spec §3): a launch whose environment carries
 //!   [`ONLY_VAR`] (what `only` or a rule gives it, handed on by
