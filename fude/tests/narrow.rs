@@ -205,6 +205,86 @@ async fn only_refuses_what_is_not_a_program() {
     assert_eq!(t.launches().len(), 1);
 }
 
+/// Final re-review (ruling F2-I3): every word after `--` crosses as the word it was, so an
+/// assignment word before the command never reaches the shell as an assignment. `only`
+/// refuses it, naming it, instead of running what follows it (a builtin, a function,
+/// `source`, another `only`) in the shell, or setting the narrowing's own variable.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assignment_before_the_command_is_refused() {
+    let mut t = T::new().await;
+    t.run("f() { ./inner; }").await;
+    for (script, word) in [
+        ("only project -- V=1 source x", "V=1"),
+        ("only project -- V=1 cd /", "V=1"),
+        ("only project -- V=1 f", "V=1"),
+        ("only project -- V=1 W=2 eval ./prog", "V=1"),
+        ("only project -- __FUDE_ONLY=net ./prog", "__FUDE_ONLY=net"),
+        ("only project -- V+=1 ./prog", "V+=1"),
+        ("only project -- 'a[$(./x)]=1' ./prog", "a[$(./x)]=1"),
+        ("only project -- V=1", "V=1"),
+    ] {
+        let (code, _, err) = t.run(script).await;
+        assert_eq!(code, 2, "{script}: {err}");
+        assert!(
+            err.contains(&format!(
+                "only: {word} is an assignment; only narrows programs"
+            )),
+            "{script}: {err}"
+        );
+        assert!(
+            !err.contains("failed to execute command"),
+            "{script}: {err}"
+        );
+    }
+    assert_eq!(
+        t.run("echo \"[$V]\"").await.1,
+        "[]\n",
+        "no assignment reached the shell"
+    );
+    assert_eq!(t.cwd(), t.dir.path(), "cd never ran");
+    assert!(t.launches().is_empty());
+    assert!(t.fake.env.lock().unwrap().is_empty());
+}
+
+/// Ruling F2-I3: a nested `only` behind an assignment never runs, so it cannot widen the
+/// enclosing one; without the assignment it intersects as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_only_behind_an_assignment_does_not_run() {
+    let mut t = T::new().await;
+    let cwd = t.cwd();
+    std::fs::create_dir_all(cwd.join("project/b")).unwrap();
+    for script in [
+        "only project/b -- V=1 only project -- ./prog",
+        "only project -- __FUDE_ONLY= only / net -- ./prog",
+    ] {
+        let (code, _, err) = t.run(script).await;
+        assert_eq!(code, 2, "{script}: {err}");
+        assert!(err.contains("is an assignment"), "{script}: {err}");
+    }
+    assert!(t.launches().is_empty());
+    let (code, _, err) = t.run("only project/b -- only project -- ./prog").await;
+    assert_eq!(code, 0, "{err}");
+    let n = t.launches().pop().unwrap().narrowing.unwrap();
+    assert_eq!(n.folders, [cwd.join("project/b")]);
+}
+
+/// Ruling F2-I3: a word with `=` crosses quoted, so it reaches the program as written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_with_an_equals_sign_reaches_the_program_as_written() {
+    let mut t = T::new().await;
+    let (code, _, err) = t.run("only project -- ./prog V=1 __FUDE_ONLY=net").await;
+    assert_eq!(code, 0, "{err}");
+    let l = t.launches();
+    assert_eq!(l.len(), 1);
+    assert_eq!(
+        l[0].narrowing.as_ref().unwrap().folders,
+        [t.cwd().join("project")]
+    );
+    assert!(!l[0].narrowing.as_ref().unwrap().net);
+    assert_eq!(l[0].args, ["V=1", "__FUDE_ONLY=net"]);
+    assert_eq!(t.fake.values("V"), [None]);
+}
+
 /// Final review I2: an `only` inside another narrows it further and never widens it: a
 /// folder inside one of the other's keeps the deeper one, a folder in neither is left out
 /// (and Fude says so), `net` only if both give it.
@@ -430,6 +510,21 @@ fn narrowing_round_trips_and_words_are_quoted() {
     assert_eq!(Narrowing::decode(&n.encode()), Some(n));
     assert_eq!(quote("plain-word_1.txt"), "plain-word_1.txt");
     assert_eq!(quote("it's $x"), "'it'\\''s $x'");
+    // A word with `=` would read back as an assignment (ruling F2-I3).
+    assert_eq!(quote("V=1"), "'V=1'");
+    for word in [
+        "V=1",
+        "_a=",
+        "V+=1",
+        "a[1]=x",
+        "a[$(./x)]=1",
+        "__FUDE_ONLY=net",
+    ] {
+        assert!(fude::narrow::looks_like_an_assignment(word), "{word}");
+    }
+    for word in ["./a=b", "/bin/x=1", "=1", "1a=b", "a-b=1", "prog", "a[1=x"] {
+        assert!(!fude::narrow::looks_like_an_assignment(word), "{word}");
+    }
     assert_eq!(quote(""), "''");
 }
 

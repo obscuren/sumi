@@ -140,7 +140,17 @@ where
             }
         };
         // Only a program gets the narrowing (final review I3): anything the shell runs itself
-        // would run with the shell's whole view while looking narrowed.
+        // would run with the shell's whole view while looking narrowed. Every word crosses
+        // quoted, so an assignment word would be taken for the program; it is refused, naming
+        // it, rather than looked up (ruling F2-I3).
+        if narrow::looks_like_an_assignment(&cmd[0]) {
+            writeln!(
+                context.stderr(),
+                "only: {} is an assignment; only narrows programs (give the program after --)",
+                cmd[0]
+            )?;
+            return Ok(status(2));
+        }
         if let Some(what) = not_a_program(&context, &cmd[0]) {
             writeln!(
                 context.stderr(),

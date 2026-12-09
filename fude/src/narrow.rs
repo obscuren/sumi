@@ -253,6 +253,27 @@ pub fn split_only(args: &[String]) -> Result<(&[String], &[String]), String> {
     Ok((what, rest))
 }
 
+/// Whether `word` would read as an assignment were it not quoted: a name (a letter or `_`,
+/// then letters, digits and `_`), maybe a `[...]` subscript, maybe `+`, then `=`. `only`
+/// refuses such a word as its command (ruling F2-I3); [`quote`] keeps it from being read as
+/// one anyway. A program given by path never matches.
+#[must_use]
+pub fn looks_like_an_assignment(word: &str) -> bool {
+    let Some((left, _)) = word.split_once('=') else {
+        return false;
+    };
+    let left = left.strip_suffix('+').unwrap_or(left);
+    let name = match left.split_once('[') {
+        Some((name, sub)) if sub.ends_with(']') => name,
+        Some(_) => return false,
+        None => left,
+    };
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 impl Policy {
     /// Defines (or replaces) a profile.
     pub fn set_profile(&mut self, name: &str, items: Vec<String>) {
@@ -404,13 +425,14 @@ impl Policy {
     }
 }
 
-/// Quotes a word so the shell reads it back as exactly that word.
+/// Quotes a word so the shell reads it back as exactly that word: a command name, an
+/// argument, never an assignment (a word with `=` is quoted, ruling F2-I3).
 #[must_use]
 pub fn quote(word: &str) -> String {
     if !word.is_empty()
         && word
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c))
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@%+,".contains(c))
     {
         return word.to_owned();
     }
