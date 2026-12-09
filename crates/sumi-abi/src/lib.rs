@@ -819,6 +819,76 @@ pub mod layout {
     /// largest stack plus room for what a runtime keeps in the same object (a thread's
     /// thread-local area, after its stack).
     pub const ON_TOUCH_MAX: u64 = STACK_MAX + (16 << 20);
+
+    // The zones of a program's address space (invariant M9). Each kind of memory has a zone
+    // of its own, and starts at a random page inside it, so nothing collides wherever the
+    // random numbers fall: the image, the heap, the mappings a program asks an address for,
+    // the thread stacks of each runtime, and the main stack. A random start is the zone's
+    // base plus one of [`RANDOM_PAGES`] page offsets ([`random_start`]); the main stack's
+    // top is counted down from its zone's end ([`stack_top`]). The kernel picks the image's
+    // base and the main stack's top when it loads a program; a runtime picks the others,
+    // each from 8 bytes of `SYS_RANDOM_GET` at the zone's first use.
+
+    /// How many page positions a random start has: 2^28, so 28 bits, over 1 TiB.
+    pub const RANDOM_PAGES: u64 = 1 << 28;
+
+    /// Where a fixed-address (`ET_EXEC`) file's segments must end, at the latest: below
+    /// every random zone.
+    pub const EXEC_END: u64 = IMAGE_BASE;
+    /// The base of the zone a position-independent (`ET_DYN`) image is placed in: its load
+    /// base is `random_start(IMAGE_BASE, r)`.
+    pub const IMAGE_BASE: u64 = 0x0000_0100_0000_0000;
+    /// The most address space a position-independent image may span, from its load base to
+    /// the end of its last segment: the highest base plus this is still below [`HEAP_BASE`].
+    pub const IMAGE_SPAN_MAX: u64 = 1 << 40;
+    /// The heap's zone: a runtime's heap grows up from `random_start(HEAP_BASE, r)` and never
+    /// past [`HEAP_END`].
+    pub const HEAP_BASE: u64 = 0x0000_1000_0000_0000;
+    /// Where the heap's zone ends.
+    pub const HEAP_END: u64 = 0x0000_2000_0000_0000;
+    /// The zone of mappings a program lets its runtime place (`sumi_rt::vm`), from
+    /// `random_start(VM_BASE, r)` up to [`VM_END`].
+    pub const VM_BASE: u64 = 0x0000_2000_0000_0000;
+    /// Where the mappings' zone ends.
+    pub const VM_END: u64 = 0x0000_4000_0000_0000;
+    /// The fixed address older test programs map at, in a zone nothing random uses
+    /// (`OLD_FIXED .. OLD_FIXED_END`).
+    pub const OLD_FIXED: u64 = 0x0000_5000_0000_0000;
+    /// Where the old fixed addresses' zone ends.
+    pub const OLD_FIXED_END: u64 = RT_THREADS;
+    /// The zone of the thread stacks `sumi_rt::spawn_thread` makes, from
+    /// `random_start(RT_THREADS, r)` up to [`RT_THREADS_END`].
+    pub const RT_THREADS: u64 = 0x0000_6000_0000_0000;
+    /// Where `sumi-rt`'s thread stacks' zone ends.
+    pub const RT_THREADS_END: u64 = 0x0000_6800_0000_0000;
+    /// The zone of `std`'s threads (each one's stack and thread-local area), up to
+    /// [`STD_THREADS_END`].
+    pub const STD_THREADS: u64 = 0x0000_6800_0000_0000;
+    /// Where `std`'s threads' zone ends.
+    pub const STD_THREADS_END: u64 = 0x0000_7F00_0000_0000;
+    /// The main stack's zone: the stack ends at a random top in it ([`stack_top`]), with its
+    /// guard page below it, all above this address.
+    pub const STACK_ZONE: u64 = 0x0000_7F00_0000_0000;
+    /// The highest top a main stack has: the last page of user space stays free above it.
+    pub const STACK_TOP_MAX: u64 = 0x0000_7FFF_FFFF_F000;
+    /// How many page positions the main stack's top has: as many as leave the largest stack
+    /// ([`STACK_MAX`]) and its guard page above [`STACK_ZONE`] at the lowest. A little under
+    /// 2^28: the zone is one page short of 1 TiB and must hold both.
+    pub const STACK_RANDOM_PAGES: u64 = (STACK_TOP_MAX - STACK_ZONE - STACK_MAX - PAGE) / PAGE + 1;
+
+    const PAGE: u64 = 4096;
+
+    /// A zone's random start: `base` plus the page offset the random number `r` picks, one
+    /// of [`RANDOM_PAGES`].
+    pub const fn random_start(base: u64, r: u64) -> u64 {
+        base + (r % RANDOM_PAGES) * PAGE
+    }
+
+    /// The main stack's top (page aligned; the stack ends there) that the random number `r`
+    /// picks, one of [`STACK_RANDOM_PAGES`] counted down from [`STACK_TOP_MAX`].
+    pub const fn stack_top(r: u64) -> u64 {
+        STACK_TOP_MAX - (r % STACK_RANDOM_PAGES) * PAGE
+    }
 }
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
@@ -2789,5 +2859,92 @@ mod tests {
         assert_eq!(layout::STACK_DEFAULT, 8 * 1024 * 1024);
         assert_eq!(layout::STACK_MAX, 256 * 1024 * 1024);
         assert_eq!(layout::ON_TOUCH_MAX, 272 * 1024 * 1024);
+    }
+
+    /// Invariant M9: the zones of a program's address space never overlap, wherever the
+    /// random numbers put each zone's start.
+    #[test]
+    fn zones_do_not_overlap() {
+        use layout::*;
+        const TIB: u64 = 1 << 40;
+        // The zones in address order, each ending where the next begins or before.
+        let zones = [
+            (0, EXEC_END),
+            (IMAGE_BASE, HEAP_BASE),
+            (HEAP_BASE, HEAP_END),
+            (VM_BASE, VM_END),
+            (OLD_FIXED, OLD_FIXED_END),
+            (RT_THREADS, RT_THREADS_END),
+            (STD_THREADS, STD_THREADS_END),
+            (STACK_ZONE, STACK_TOP_MAX),
+        ];
+        for z in zones {
+            assert!(z.0 < z.1, "{z:x?}");
+            assert_eq!((z.0 % 4096, z.1 % 4096), (0, 0), "{z:x?}");
+        }
+        for pair in zones.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "{pair:x?}");
+        }
+        // The top of user space (`sumi_elf::USER_TOP`).
+        const { assert!(STACK_TOP_MAX < 0x0000_8000_0000_0000) };
+        // The highest random start of each zone, plus what the zone must then still hold,
+        // stays inside it. An image: its largest span.
+        let top = RANDOM_PAGES - 1;
+        assert_eq!(random_start(IMAGE_BASE, 0), IMAGE_BASE);
+        assert_eq!(random_start(IMAGE_BASE, top), IMAGE_BASE + TIB - 4096);
+        assert!(random_start(IMAGE_BASE, top) + IMAGE_SPAN_MAX <= HEAP_BASE);
+        // The heap, the mappings and the thread stacks: at least 7 TiB left to grow into.
+        for (base, end) in [
+            (HEAP_BASE, HEAP_END),
+            (VM_BASE, VM_END),
+            (RT_THREADS, RT_THREADS_END),
+            (STD_THREADS, STD_THREADS_END),
+        ] {
+            assert_eq!(random_start(base, 0), base);
+            assert!(random_start(base, top) + 7 * TIB <= end, "{base:#x}");
+            // Any number at all stays in the zone.
+            for r in [u64::MAX, 1 << 63, RANDOM_PAGES, RANDOM_PAGES + 1] {
+                assert!((base..end).contains(&random_start(base, r)), "{base:#x}");
+            }
+        }
+        // The stack: the lowest top keeps the largest stack and its guard page above the
+        // zone's start, the highest is the zone's end.
+        assert_eq!(stack_top(0), STACK_TOP_MAX);
+        let lowest = stack_top(STACK_RANDOM_PAGES - 1);
+        assert!(lowest - STACK_MAX - 4096 >= STACK_ZONE);
+        // ... and one more position would not.
+        assert!(lowest - 4096 - STACK_MAX - 4096 < STACK_ZONE);
+        for r in [0, 1, STACK_RANDOM_PAGES - 1, STACK_RANDOM_PAGES, u64::MAX] {
+            let top = stack_top(r);
+            assert!(top <= STACK_TOP_MAX && top - STACK_MAX - 4096 >= STACK_ZONE);
+            assert_eq!(top % 4096, 0);
+        }
+        // An `ET_EXEC` file lies below every random zone; the old test programs' fixed
+        // address is in a zone of its own.
+        assert_eq!(EXEC_END, IMAGE_BASE);
+        assert_eq!(OLD_FIXED, 0x5000_0000_0000);
+    }
+
+    /// Spec §4: about 28 bits of randomness (pre-flight A15: the stack zone is a page under
+    /// 1 TiB and must hold the largest stack and its guard, so it has slightly fewer).
+    #[test]
+    fn random_offsets_have_28_bits() {
+        use layout::*;
+        assert_eq!(RANDOM_PAGES, 1 << 28);
+        for base in [IMAGE_BASE, HEAP_BASE, VM_BASE, RT_THREADS, STD_THREADS] {
+            // Every one of the 2^28 page offsets is reached, each page aligned.
+            assert_eq!(random_start(base, 1) - base, 4096);
+            assert_eq!(
+                random_start(base, RANDOM_PAGES - 1) - base,
+                (RANDOM_PAGES - 1) * 4096
+            );
+            assert_eq!(random_start(base, RANDOM_PAGES), base);
+        }
+        // At least 2^27.9 positions for the stack's top (2^27.9 is 250 459 1xx: no floating
+        // point in a `no_std` test).
+        const { assert!(STACK_RANDOM_PAGES < RANDOM_PAGES) };
+        const { assert!(STACK_RANDOM_PAGES >= 250_460_000) };
+        assert_eq!(stack_top(1), STACK_TOP_MAX - 4096);
+        assert_eq!(stack_top(STACK_RANDOM_PAGES), STACK_TOP_MAX);
     }
 }

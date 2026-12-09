@@ -5,3 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# The bounds of a stack (`layout`): the parser refuses a file that asks for more.
+sumi-abi = { path = "../sumi-abi" }

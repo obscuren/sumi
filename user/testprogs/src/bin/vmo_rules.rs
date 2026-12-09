@@ -22,8 +22,8 @@ macro_rules! check {
     };
 }
 
-/// Free user addresses for the mappings (the program is linked at 0x400000, its stack sits
-/// just below the top of user space).
+/// Free user addresses for the mappings: below every zone a position-independent program
+/// uses (its image is at 1 TiB or above, `sumi_abi::layout`).
 const A: u64 = 0x1000_0000;
 const B: u64 = 0x2000_0000;
 const C: u64 = 0x3000_0000;
@@ -31,8 +31,14 @@ const C: u64 = 0x3000_0000;
 /// A kernel address: never user memory.
 const KERNEL_PTR: u64 = 0xffff_8000_0000_0000;
 
-/// The page above the stack, whose next page is the first above user space.
+/// The last page of user space: the next one is the first above it.
 const LAST_USER_PAGE: u64 = 0x7fff_ffff_f000;
+
+/// A page of this program's own code: mapped by the loader, readable and not writable,
+/// wherever the kernel placed the image.
+fn own_code() -> u64 {
+    (main as *const () as u64) & !0xfff
+}
 
 fn peek(addr: u64) -> u8 {
     // SAFETY: callers pass an address inside a live readable mapping.
@@ -146,7 +152,7 @@ fn main() -> i64 {
     check!(51, vmo_map(h, A, 0) == Err(Error::Invalid));
     check!(52, vmo_map(h, A + 0x1000, 0) == Err(Error::Invalid));
     check!(53, vmo_map(h, A - 0x1000, 0) == Err(Error::Invalid));
-    check!(54, vmo_map(h, 0x40_0000, 0) == Err(Error::Invalid));
+    check!(54, vmo_map(h, own_code(), 0) == Err(Error::Invalid));
     // Nothing of a refused mapping was left behind: the pages on either side of A are free.
     let Ok(small) = vmo_create(1) else {
         return 55;
@@ -171,7 +177,7 @@ fn main() -> i64 {
     check!(64, vmo_unmap(A + 0x1000) == Err(Error::Invalid));
     check!(65, vmo_unmap(A + 1) == Err(Error::Invalid));
     check!(66, vmo_unmap(C) == Err(Error::Invalid));
-    check!(67, vmo_unmap(0x40_0000) == Err(Error::Invalid));
+    check!(67, vmo_unmap(own_code()) == Err(Error::Invalid));
     check!(68, vmo_unmap(KERNEL_PTR) == Err(Error::Invalid));
     check!(69, vmo_unmap(B) == Ok(()));
     check!(70, vmo_unmap(B) == Err(Error::Invalid));
@@ -192,8 +198,9 @@ fn main() -> i64 {
     check!(78, peek(B + 2) == b'!');
 
     // job_usage: a two-page object made in this job shows in its usage as two frames, and
-    // goes again once closed. Nothing else here takes frames meanwhile (the stack is mapped
-    // whole at the start, and handle tables are kernel heap).
+    // goes again once closed. Nothing else here takes frames meanwhile (handle tables are
+    // kernel heap, and the stack, which is charged a page at a time as it is first touched,
+    // goes no deeper in these calls than in the ones before).
     let Ok(before) = job_usage(job) else {
         return 80;
     };
@@ -214,6 +221,6 @@ fn main() -> i64 {
     check!(87, job_usage(no_manage) == Err(Error::AccessDenied));
     check!(88, job_usage(log) == Err(Error::WrongType));
     check!(89, job_usage_raw(job, KERNEL_PTR) == Error::Fault as i64);
-    check!(90, job_usage_raw(job, 0x40_0000) == Error::Fault as i64);
+    check!(90, job_usage_raw(job, own_code()) == Error::Fault as i64);
     0
 }

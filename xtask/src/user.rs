@@ -1,7 +1,10 @@
-//! Builds the userspace programs (static, non-PIE ELF executables): those the kernel embeds
-//! in ktest builds (test fixtures) and those packed into the ramdisk. `no_std` programs live
-//! in `user/` and build with the stable toolchain; `std` programs live in `user-std/` and
-//! build with the pinned nightly and Sumi's overlay ([`crate::std_toolchain`]).
+//! Builds the userspace programs: those the kernel embeds in ktest builds (test fixtures)
+//! and those packed into the ramdisk. `no_std` programs live in `user/` and build with the
+//! stable toolchain, as position-independent files (static-pie, `ET_DYN` with no
+//! interpreter: the kernel places each at a random address and its own start code relocates
+//! it; one test program is also built as a fixed-address file); `std` programs live in
+//! `user-std/` and build with the pinned nightly and Sumi's overlay
+//! ([`crate::std_toolchain`]).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -41,8 +44,12 @@ impl In {
 /// Which toolchain builds a program.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Toolchain {
-    /// 1.98 stable, `x86_64-unknown-none`, `no_std` (a program in `user/`).
+    /// 1.98 stable, `x86_64-unknown-none`, `no_std` (a program in `user/`), position
+    /// independent.
     Stable,
+    /// As `Stable`, but built as a fixed-address file (`ET_EXEC`, into `target/user-exec`):
+    /// only the test program the kernel's tests check such files with ([`Link::Fixed`]).
+    StableFixed,
     /// The pinned nightly with Sumi's overlay, `x86_64-unknown-sumi`, `std` (a program in
     /// `user-std/`).
     Std,
@@ -416,6 +423,35 @@ const PROGRAMS: &[Program] = &[
         bin: "exit_zero",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_EXIT_ZERO_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
+        // `exit_zero` again, as a fixed-address file: `exec_still_runs` loads and runs it.
+        bin: "exit_zero",
+        toolchain: Toolchain::StableFixed,
+        embed: Some("SUMI_TEST_EXIT_ZERO_EXEC_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "deep_main",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_DEEP_MAIN_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "stack_big",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_STACK_BIG_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "stack_small",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_STACK_SMALL_ELF"),
         initrd: None,
     },
     Program {
@@ -961,7 +997,8 @@ pub struct Built {
 
 /// Builds the programs of a kernel build (`ktest` or not): the ones it embeds (ktest builds
 /// only) and the ones its ramdisk, `ramdisk`, holds. `no_std`
-/// programs go to `target/user`, `std` programs to `target/user-std` and Fude to
+/// programs go to `target/user` (the one fixed-address test program to `target/user-exec`),
+/// `std` programs to `target/user-std` and Fude to
 /// `target/fude-sumi` (made with the second toolchain, which only a build that needs a `std`
 /// program makes).
 pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String> {
@@ -972,12 +1009,18 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
     let (stable, rest): (Vec<&Program>, Vec<&Program>) = programs
         .into_iter()
         .partition(|p| p.toolchain == Toolchain::Stable);
+    let (fixed, rest): (Vec<&Program>, Vec<&Program>) = rest
+        .into_iter()
+        .partition(|p| p.toolchain == Toolchain::StableFixed);
     let (fude, rest): (Vec<&Program>, Vec<&Program>) = rest
         .into_iter()
         .partition(|p| p.toolchain == Toolchain::Fude);
     let (c, std): (Vec<&Program>, Vec<&Program>) =
         rest.into_iter().partition(|p| p.toolchain == Toolchain::C);
-    let mut built = build_stable(root, ktest, ramdisk, &stable)?;
+    let mut built = build_stable(root, ktest, ramdisk, &stable, Link::Pie)?;
+    let fixed = build_stable(root, ktest, ramdisk, &fixed, Link::Fixed)?;
+    built.embedded.extend(fixed.embedded);
+    built.ramdisk.extend(fixed.ramdisk);
     if !c.is_empty() {
         let toolchain = crate::std_toolchain::ensure(root)?;
         let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
@@ -1025,17 +1068,69 @@ impl Built {
     }
 }
 
-/// Builds the `no_std` `programs` into `target/user`.
+/// How a `no_std` program is linked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
+    /// Position-independent (static-pie, `ET_DYN` with no interpreter), by
+    /// `user/sumi-rt/user.ld`: every program but one.
+    Pie,
+    /// At a fixed address (`ET_EXEC`, `0x400000`), by `user/testprogs/exec.ld`: the test
+    /// program the kernel's tests check that such files still run with.
+    Fixed,
+}
+
+impl Link {
+    /// The linker script, from the repository's root.
+    fn script(self) -> &'static str {
+        match self {
+            Link::Pie => "user/sumi-rt/user.ld",
+            Link::Fixed => "user/testprogs/exec.ld",
+        }
+    }
+
+    /// The target directory, from the repository's root: one per kind, since the two are
+    /// built from the same sources with different flags.
+    fn target_dir(self) -> &'static str {
+        match self {
+            Link::Pie => "target/user",
+            Link::Fixed => "target/user-exec",
+        }
+    }
+
+    /// The `RUSTFLAGS` of the build, with `script` the linker script's path.
+    ///
+    /// `x86_64-unknown-none` builds static-pie by default (position-independent code, linked
+    /// `-static -pie --no-dynamic-linker -z text`), which is what [`Link::Pie`] wants; its
+    /// default code model is the kernel's, so both kinds ask for `small`. `-z
+    /// pack-relative-relocs` packs the relative relocations the program applies to itself at
+    /// start (`DT_RELR`: 8 bytes for a run of pointers where `DT_RELA` takes 24 each).
+    /// [`Link::Fixed`] is what every program was built with before: `-C
+    /// relocation-model=static`.
+    fn rustflags(self, script: &Path) -> String {
+        let script = script.display();
+        match self {
+            Link::Pie => format!(
+                "-C code-model=small -C link-arg=-T{script} -C link-arg=-zpack-relative-relocs"
+            ),
+            Link::Fixed => {
+                format!("-C relocation-model=static -C code-model=small -C link-arg=-T{script}")
+            }
+        }
+    }
+}
+
+/// Builds the `no_std` `programs` into `link`'s target directory, linked as `link` says.
 ///
-/// `x86_64-unknown-none` defaults to static-pie (an `ET_DYN` image, which the kernel's ELF
-/// loader rejects), so programs are built with `-C relocation-model=static`, and linked at
-/// `0x400000` by `user/sumi-rt/user.ld`. They are built without debuginfo (the workspace
-/// release profile has it on), so the kernel image and the ramdisk stay small.
+/// They are built without debuginfo (the workspace release profile has it on), so the kernel
+/// image and the ramdisk stay small. Each built file is then checked: a position-independent
+/// one for the layout the loader and the relocator need ([`crate::pie::check_layout`],
+/// pre-flight A5), a fixed-address one for being one.
 fn build_stable(
     root: &Path,
     ktest: bool,
     ramdisk: Ramdisk,
     programs: &[&Program],
+    link: Link,
 ) -> Result<Built, String> {
     let mut built = Built {
         embedded: Vec::new(),
@@ -1045,20 +1140,13 @@ fn build_stable(
         return Ok(built);
     }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let script = root.join("user/sumi-rt/user.ld");
     let mut cmd = Command::new(&cargo);
     cmd.current_dir(root)
-        .env(
-            "RUSTFLAGS",
-            format!(
-                "-C relocation-model=static -C code-model=small -C link-arg=-T{}",
-                script.display()
-            ),
-        )
+        .env("RUSTFLAGS", link.rustflags(&root.join(link.script())))
         .env("CARGO_PROFILE_RELEASE_DEBUG", "false")
         .env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
         .args(["build", "--target", "x86_64-unknown-none", "--release"])
-        .args(["--target-dir", "target/user"]);
+        .args(["--target-dir", link.target_dir()]);
     let mut packages: Vec<&str> = programs.iter().map(|p| p.package).collect();
     packages.sort_unstable();
     packages.dedup();
@@ -1074,7 +1162,22 @@ fn build_stable(
     if !status.success() {
         return Err(format!("{cmd:?} failed with {status}"));
     }
-    let out = root.join("target/user/x86_64-unknown-none/release");
+    let out = root
+        .join(link.target_dir())
+        .join("x86_64-unknown-none/release");
+    for p in programs {
+        let path = out.join(p.bin);
+        let elf = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let checked = match link {
+            Link::Pie => crate::pie::check_layout(&elf),
+            Link::Fixed => match crate::pie::is_fixed_address(&elf) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("is not a fixed-address file (ET_EXEC)".into()),
+                Err(e) => Err(e),
+            },
+        };
+        checked.map_err(|e| format!("{} {e}", path.display()))?;
+    }
     built.add(programs, &out, ktest, ramdisk);
     Ok(built)
 }

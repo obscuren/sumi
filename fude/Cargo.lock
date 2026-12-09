@@ -1766,6 +1766,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sumi-elf"
+version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+]
+
+[[package]]
 name = "sumi-input"
 version = "0.1.0"
 dependencies = [
@@ -1795,6 +1802,7 @@ dependencies = [
  "linked_list_allocator",
  "sumi-abi",
  "sumi-config",
+ "sumi-elf",
  "sumi-input",
  "sumi-ns",
  "sumi-proto",

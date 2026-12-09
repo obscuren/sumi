@@ -45,6 +45,28 @@ pub static TEST_HANDLE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_HANDLE_
 #[cfg(feature = "ktest")]
 pub static TEST_EXIT_ZERO_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_EXIT_ZERO_ELF"));
 
+/// Test fixture (`user/testprogs`): `exit_zero` built as a fixed-address file (`ET_EXEC`,
+/// linked at `0x400000` by `user/testprogs/exec.ld`), the one program Sumi builds that way:
+/// such files are still accepted (invariant M9).
+#[cfg(feature = "ktest")]
+pub static TEST_EXIT_ZERO_EXEC_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_EXIT_ZERO_EXEC_ELF"));
+
+/// Test fixture (`user/testprogs`): recurses through 4 MiB of its main stack, then exits
+/// with 0.
+#[cfg(feature = "ktest")]
+pub static TEST_DEEP_MAIN_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_DEEP_MAIN_ELF"));
+
+/// Test fixture (`user/testprogs`): asks for a 300 MiB main stack in its file, more than the
+/// most: it never starts.
+#[cfg(feature = "ktest")]
+pub static TEST_STACK_BIG_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_STACK_BIG_ELF"));
+
+/// Test fixture (`user/testprogs`): asks for a 16 KiB main stack in its file, gets 64 KiB,
+/// uses 48 KiB of them and exits with 0 (128 KiB, running into the guard page, if started
+/// with a handle named `overflow`).
+#[cfg(feature = "ktest")]
+pub static TEST_STACK_SMALL_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_STACK_SMALL_ELF"));
+
 /// Test fixture (`user/testprogs`): exercises channels; exits with 0 if every rule held, else
 /// with the number of the first check that failed.
 #[cfg(feature = "ktest")]
@@ -1168,7 +1190,7 @@ pub(crate) mod tests {
         });
         assert_eq!(code, Some(Killed { vector: 14 }), "killed by #PF");
         assert!(
-            log.contains("fault_null: killed by #PF page fault at 0x4")
+            log.contains("fault_null: killed by #PF page fault at 0x")
                 && log.contains(", cr2 0x0\n"),
             "captured log:\n{log}"
         );
@@ -1508,7 +1530,7 @@ pub(crate) mod tests {
         READ_MEMORY_RELEASE.store(false, Ordering::SeqCst);
         READ_MEMORY_HOLD_NS.store(30_000_000_000, Ordering::SeqCst);
         let r_job = child_job();
-        let (r, r_thread) = start_reader(&r_job, &c, loader::USER_STACK_TOP - 16, 16);
+        let (r, r_thread) = start_reader(&r_job, &c, stack_top_of(&c) - 16, 16);
         wait_until("R holds C's lock", &|| {
             READ_MEMORY_HOLDING.load(Ordering::SeqCst)
         });
@@ -1602,6 +1624,17 @@ pub(crate) mod tests {
         assert_eq!(c_job.usage(), sumi_abi::JobLimits::default());
     });
 
+    /// The top of the main stack of `process`, a program the loader placed (at a random
+    /// top: `loader`). The bytes below it are the program's to read, touched yet or not (a
+    /// page of the stack that was never touched reads as zeros).
+    fn stack_top_of(process: &Arc<Process>) -> u64 {
+        process
+            .with_space(|space| space.main_stack())
+            .flatten()
+            .expect("the program has its main stack")
+            .end
+    }
+
     /// Starts R in `job`: a process with a handle to `target` (with `INSPECT`) as Handle(2)
     /// that reads `len` bytes of it at `addr` (`sumi_user_read_memory`). Returns R and its
     /// (joinable) thread.
@@ -1648,7 +1681,7 @@ pub(crate) mod tests {
         READ_MEMORY_RELEASE.store(false, Ordering::SeqCst);
         READ_MEMORY_HOLD_NS.store(10_000_000_000, Ordering::SeqCst);
         let pages = READ_MEMORY_PAGES.load(Ordering::SeqCst);
-        let (r, r_thread) = start_reader(&job, &c, loader::USER_STACK_TOP - 4096 - 16, 32);
+        let (r, r_thread) = start_reader(&job, &c, stack_top_of(&c) - 4096 - 16, 32);
         let start = time::nanos_since_boot();
         while !READ_MEMORY_HOLDING.load(Ordering::SeqCst) {
             assert!(

@@ -13,7 +13,7 @@
 use sumi_rt::{MAP_WRITE, bootstrap, vmo_create_on_touch, vmo_map};
 
 const PAGE: u64 = 4096;
-/// A free user address (the program is linked at 0x400000).
+/// A free user address (the program's image is at 1 TiB or above).
 const A: u64 = 0x1000_0000;
 /// The pages of the object [`hog`] maps.
 const PAGES: u64 = 512;

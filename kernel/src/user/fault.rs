@@ -7,7 +7,9 @@
 //! charged to the job that made the object, zeroed and mapped, and the thread runs the access
 //! again. A fault the address space does not answer (no fill-on-touch mapping there, or a
 //! write through a read-only one) is a fault like any other and kills the program as before;
-//! one it would answer but for the job's budget kills it too, with a log line of its own.
+//! one it would answer but for the job's budget kills it too, with a log line of its own,
+//! which says `stack page` when the page is one of the program's main stack (invariant M10:
+//! every main stack is such a mapping, made by the loader).
 //!
 //! A system call that copies to or from such a page does not come through here: its copy
 //! runs in ring 0, and fills through `usercopy::fill_user` (which fails with `NoMemory`, and
@@ -24,8 +26,10 @@ use crate::sched;
 pub enum FaultKill {
     /// Nothing fills the page: the fault is the program's own (killed as any fault is).
     NotFillable,
-    /// The page is a fill-on-touch page, but the job has no room for it.
-    OverBudget,
+    /// The page is a fill-on-touch page, but the job has no room for it. `stack`: the page
+    /// is one of the program's main stack (the mapping the loader made), which the log line
+    /// says.
+    OverBudget { stack: bool },
 }
 
 /// Page-fault error code: the access was a write.
@@ -45,11 +49,17 @@ pub fn user_page_fault(cr2: u64, error_code: u64) -> Result<(), FaultKill> {
         return Err(FaultKill::NotFillable);
     }
     let process = sched::current_process().ok_or(FaultKill::NotFillable)?;
-    // `cr2 < USER_TOP`, so it is canonical. The lock is released at the end of the statement.
+    // `cr2 < USER_TOP`, so it is canonical. The lock is held until the function returns: the
+    // mapping asked about after a failed fill is the one the fill found.
     let write = error_code & PF_WRITE != 0;
-    let filled = process.space().fill(VirtAddr::new(cr2), write);
-    filled.map_err(|e| match e {
-        FillError::NotFillable => FaultKill::NotFillable,
-        FillError::NoMemory => FaultKill::OverBudget,
-    })
+    let mut space = process.space();
+    match space.fill(VirtAddr::new(cr2), write) {
+        Ok(()) => Ok(()),
+        Err(FillError::NotFillable) => Err(FaultKill::NotFillable),
+        Err(FillError::NoMemory) => Err(FaultKill::OverBudget {
+            stack: space
+                .on_touch_mapping(cr2)
+                .is_some_and(|mapping| mapping.is_main_stack()),
+        }),
+    }
 }

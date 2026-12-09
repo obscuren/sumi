@@ -1,8 +1,23 @@
-//! Validating ELF64 (x86_64, little-endian, ET_EXEC) parser.
+//! Validating ELF64 (x86_64, little-endian) parser for the two kinds of program file Sumi
+//! runs: position-independent (`ET_DYN`, what Sumi builds) and fixed-address (`ET_EXEC`).
+//!
+//! The same headers that give the segments also give the file's kind ([`ElfKind`]), the
+//! size it asks for its main stack (`PT_GNU_STACK`, [`main_stack_size`]) and two refusals:
+//! a file that needs an interpreter (`PT_INTERP`: shared libraries, phase 7.7) and a file
+//! that asks for a stack over the most a stack may be. [`ElfError`]'s `Display` is the text
+//! a person reads after the program's name.
+//!
+//! [`reloc`] is the other half of position independence: the relocator a program's own start
+//! code runs on itself.
 #![no_std]
 extern crate alloc;
 
+pub mod reloc;
+
 use alloc::vec::Vec;
+use core::fmt;
+
+use sumi_abi::layout::{STACK_DEFAULT, STACK_MAX, STACK_MIN};
 
 pub const USER_TOP: u64 = 0x0000_8000_0000_0000;
 /// Maximum number of non-empty PT_LOAD segments accepted.
@@ -19,10 +34,40 @@ pub struct Segment {
     pub executable: bool,
 }
 
+/// Which kind of program file an image is (`e_type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElfKind {
+    /// A fixed-address file (`ET_EXEC`): its addresses are the ones it is loaded at.
+    Exec,
+    /// A position-independent file (`ET_DYN`): its addresses count from 0, and whoever loads
+    /// it adds the base it chose to each segment and to the entry point.
+    Dyn,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElfImage {
+    /// The entry point, as the file gives it (a [`ElfKind::Dyn`] file's counts from 0).
     pub entry: u64,
+    /// The non-empty `PT_LOAD` segments, as the file gives them.
     pub segments: Vec<Segment>,
+    pub kind: ElfKind,
+    /// The main stack the file asks for in bytes (`PT_GNU_STACK`'s size in memory), at most
+    /// `sumi_abi::layout::STACK_MAX`; `None` if it has no such header or the size is 0. If
+    /// several headers name a size, the last one counts. The header's execute flag is
+    /// ignored: a stack is never executable. See [`main_stack_size`].
+    pub stack_size: Option<u64>,
+}
+
+/// The size of the main stack a program made from `image` gets: what its file asks for
+/// (`image.stack_size`) rounded up to whole pages and raised to
+/// `sumi_abi::layout::STACK_MIN`, or `STACK_DEFAULT` if it asks for nothing. Always whole
+/// pages, from `STACK_MIN` to `STACK_MAX` ([`parse`] refuses a file that asks for more).
+pub fn main_stack_size(image: &ElfImage) -> u64 {
+    match image.stack_size {
+        None => STACK_DEFAULT,
+        // At most `STACK_MAX`, so rounding up cannot overflow.
+        Some(asked) => asked.next_multiple_of(PAGE).clamp(STACK_MIN, STACK_MAX),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +87,73 @@ pub enum ElfError {
     WritableAndExecutable,
     /// The ELF header and program-header table end past [`HEADERS_MAX`].
     HeadersTooLarge,
+    /// The file names an interpreter (a `PT_INTERP` header): it needs shared libraries,
+    /// which Sumi does not load yet.
+    NeedsInterpreter,
+    /// The file asks for a main stack of `asked` bytes (`PT_GNU_STACK`), more than
+    /// `sumi_abi::layout::STACK_MAX`. Such a file does not start; the size is never clamped.
+    StackTooLarge {
+        asked: u64,
+    },
+}
+
+/// A size as a person reads it: whole GiB for a multiple of 1 GiB, else MiB rounded up.
+struct Size(u64);
+
+impl fmt::Display for Size {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        if self.0 != 0 && self.0.is_multiple_of(GIB) {
+            write!(f, "{} GiB", self.0 / GIB)
+        } else {
+            write!(f, "{} MiB", self.0.div_ceil(MIB))
+        }
+    }
+}
+
+/// Why a file is not a program Sumi runs, as a person reads it after the program's name
+/// (`<name>: needs shared libraries (phase 7.7)`): one line, no full stop.
+impl fmt::Display for ElfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match *self {
+            ElfError::TooShort => "is too short to be a program",
+            ElfError::TooManySegments => "has more than 16 segments",
+            ElfError::BadMagic => "is not a program (no ELF header)",
+            ElfError::Not64Bit => "is not a 64-bit program",
+            ElfError::NotLittleEndian => "is not a little-endian program",
+            ElfError::NotX86_64 => "is not built for x86_64",
+            ElfError::NotExecutable => "is not an executable file",
+            ElfError::SegmentOutOfFile => "has a segment that reaches past the end of the file",
+            ElfError::SegmentOverflow => "has a segment whose address overflows",
+            ElfError::SegmentNotUser => "has a segment outside the addresses a program may use",
+            ElfError::SegmentsOverlap => "has two segments that share a page",
+            ElfError::EntryNotExecutable => "starts outside its executable code",
+            ElfError::WritableAndExecutable => "has a segment that is both writable and executable",
+            ElfError::HeadersTooLarge => "has headers larger than 64 KiB",
+            ElfError::NeedsInterpreter => "needs shared libraries (phase 7.7)",
+            ElfError::StackTooLarge { asked } => {
+                return write!(
+                    f,
+                    "asks for a {} stack; the most is {}",
+                    Size(asked),
+                    Size(STACK_MAX)
+                );
+            }
+        })
+    }
 }
 
 const PHDR_MIN: usize = 56;
 const PT_LOAD: u32 = 1;
+/// A program header naming the file's interpreter (its run-time linker).
+const PT_INTERP: u32 = 3;
+/// A program header whose size in memory is the main stack the file asks for.
+const PT_GNU_STACK: u32 = 0x6474_e551;
+/// `e_type`: a fixed-address executable.
+const ET_EXEC: u16 = 2;
+/// `e_type`: a position-independent executable (or a shared object).
+const ET_DYN: u16 = 3;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -74,9 +182,10 @@ pub const EHDR_SIZE: usize = 64;
 /// headers on their own ([`headers_len`], [`parse_headers`]) never needs more.
 pub const HEADERS_MAX: usize = 64 << 10;
 
-/// What the ELF header says, once checked: the entry point and where the program-header table
-/// lies.
+/// What the ELF header says, once checked: the file's kind, the entry point and where the
+/// program-header table lies.
 struct Header {
+    kind: ElfKind,
     entry: u64,
     phoff: usize,
     phentsize: usize,
@@ -105,9 +214,11 @@ fn header(bytes: &[u8]) -> Result<Header, ElfError> {
     if u16_at(bytes, 18).ok_or(t)? != 62 {
         return Err(ElfError::NotX86_64);
     }
-    if u16_at(bytes, 16).ok_or(t)? != 2 {
-        return Err(ElfError::NotExecutable);
-    }
+    let kind = match u16_at(bytes, 16).ok_or(t)? {
+        ET_EXEC => ElfKind::Exec,
+        ET_DYN => ElfKind::Dyn,
+        _ => return Err(ElfError::NotExecutable),
+    };
     let entry = u64_at(bytes, 24).ok_or(t)?;
     let too_large = ElfError::HeadersTooLarge;
     let phoff = usize::try_from(u64_at(bytes, 32).ok_or(t)?).map_err(|_| too_large)?;
@@ -124,6 +235,7 @@ fn header(bytes: &[u8]) -> Result<Header, ElfError> {
         return Err(too_large);
     }
     Ok(Header {
+        kind,
         entry,
         phoff,
         phentsize,
@@ -140,7 +252,8 @@ pub fn headers_len(ehdr: &[u8]) -> Result<usize, ElfError> {
     Ok(header(ehdr)?.table_end.max(EHDR_SIZE))
 }
 
-/// Parse and validate an ELF64 executable. Never panics on any input.
+/// Parse and validate an ELF64 executable of either kind ([`ElfKind`]). Never panics on any
+/// input.
 pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
     parse_headers(bytes, bytes.len() as u64)
 }
@@ -150,9 +263,16 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
 /// checked against `file_len`, not against `head`, so a loader can read the headers alone and
 /// then each segment's bytes from the file itself. `TooShort` if `head` (or the file) ends
 /// before the headers do. Never panics on any input.
+///
+/// The program headers are read in the file's order, and the first one that is wrong gives
+/// the error: a `PT_INTERP` header is `NeedsInterpreter`, a `PT_GNU_STACK` header with a
+/// size over `sumi_abi::layout::STACK_MAX` is `StackTooLarge`, wherever they stand. A
+/// position-independent file is checked as a fixed-address one is, on the addresses the file
+/// gives (they count from 0); the loader adds its base and checks the sum.
 pub fn parse_headers(head: &[u8], file_len: u64) -> Result<ElfImage, ElfError> {
     let t = ElfError::TooShort;
     let Header {
+        kind,
         entry,
         phoff,
         phentsize,
@@ -163,10 +283,24 @@ pub fn parse_headers(head: &[u8], file_len: u64) -> Result<ElfImage, ElfError> {
         return Err(t);
     }
     let mut segments: Vec<Segment> = Vec::new();
+    let mut stack_size = None;
     for i in 0..phnum {
         let p = phoff + i * phentsize;
-        if u32_at(head, p).ok_or(t)? != PT_LOAD {
-            continue;
+        match u32_at(head, p).ok_or(t)? {
+            PT_LOAD => {}
+            PT_INTERP => return Err(ElfError::NeedsInterpreter),
+            PT_GNU_STACK => {
+                // Only the size is read; the flags (an executable stack) are ignored.
+                let asked = u64_at(head, p + 40).ok_or(t)?;
+                if asked > STACK_MAX {
+                    return Err(ElfError::StackTooLarge { asked });
+                }
+                if asked != 0 {
+                    stack_size = Some(asked);
+                }
+                continue;
+            }
+            _ => continue,
         }
         let flags = u32_at(head, p + 4).ok_or(t)?;
         let file_offset = u64_at(head, p + 8).ok_or(t)?;
@@ -229,7 +363,12 @@ pub fn parse_headers(head: &[u8], file_len: u64) -> Result<ElfImage, ElfError> {
     {
         return Err(ElfError::EntryNotExecutable);
     }
-    Ok(ElfImage { entry, segments })
+    Ok(ElfImage {
+        entry,
+        segments,
+        kind,
+        stack_size,
+    })
 }
 
 #[cfg(test)]
@@ -264,12 +403,37 @@ mod tests {
     }
 
     fn build_elf(entry: u64, segs: &[SegSpec]) -> Vec<u8> {
+        build_typed(2, entry, segs)
+    }
+
+    /// As [`build_elf`], for a position-independent file (`ET_DYN`).
+    fn build_dyn(entry: u64, segs: &[SegSpec]) -> Vec<u8> {
+        build_typed(3, entry, segs)
+    }
+
+    /// A header that is no `PT_LOAD`: only its type, flags and size in memory matter.
+    fn other(ptype: u32, flags: u32, memsz: u64) -> SegSpec {
+        SegSpec {
+            ptype,
+            flags,
+            vaddr: 0,
+            memsz,
+            filesz: 0,
+            offset: 0,
+        }
+    }
+
+    const INTERP: u32 = 3;
+    const NOTE: u32 = 4;
+    const GNU_STACK: u32 = 0x6474_e551;
+
+    fn build_typed(e_type: u16, entry: u64, segs: &[SegSpec]) -> Vec<u8> {
         let mut b = vec![0u8; 64 + 56 * segs.len()];
         b[0..4].copy_from_slice(b"\x7fELF");
         b[4] = 2;
         b[5] = 1;
         b[6] = 1;
-        b[16..18].copy_from_slice(&2u16.to_le_bytes());
+        b[16..18].copy_from_slice(&e_type.to_le_bytes());
         b[18..20].copy_from_slice(&62u16.to_le_bytes());
         b[20..24].copy_from_slice(&1u32.to_le_bytes());
         b[24..32].copy_from_slice(&entry.to_le_bytes());
@@ -356,7 +520,7 @@ mod tests {
         b[18] = 3;
         assert_eq!(parse(&b), Err(ElfError::NotX86_64));
         let mut b = valid();
-        b[16] = 3;
+        b[16] = 4;
         assert_eq!(parse(&b), Err(ElfError::NotExecutable));
         let mut b = valid();
         b[54] = 55;
@@ -593,6 +757,371 @@ mod tests {
         let mut b = valid();
         b[54] = 55;
         assert_eq!(headers_len(&b[..64]), Err(ElfError::TooShort));
+    }
+
+    /// A position-independent image: its addresses count from 0, the headers' page first.
+    fn valid_dyn(extra: &[(u32, u32, u64)]) -> Vec<u8> {
+        let mut segs = vec![
+            load(R, 0, 0x400, 0x200, 0),
+            load(R | X, 0x1000, 0x1000, 0x200, 0x200),
+            load(R | W, 0x2000, 0x2000, 0x100, 0x300),
+        ];
+        segs.extend(extra.iter().map(|&(t, f, m)| other(t, f, m)));
+        build_dyn(0x1000, &segs)
+    }
+
+    #[test]
+    fn dyn_image_parses() {
+        let img = parse(&valid_dyn(&[])).unwrap();
+        assert_eq!(img.kind, ElfKind::Dyn);
+        assert_eq!(img.entry, 0x1000);
+        assert_eq!(img.segments.len(), 3);
+        assert_eq!(img.segments[0].vaddr, 0);
+        assert_eq!(img.stack_size, None);
+        // The checks are the same as for a fixed-address file.
+        let b = build_dyn(0x1000, &[load(R | W | X, 0x1000, 0x1000, 0, 0)]);
+        assert_eq!(parse(&b), Err(ElfError::WritableAndExecutable));
+        let b = build_dyn(0x3000, &[load(R | X, 0x1000, 0x1000, 0, 0)]);
+        assert_eq!(parse(&b), Err(ElfError::EntryNotExecutable));
+        let b = build_dyn(
+            0x1000,
+            &[load(R, 0, 0x1001, 0, 0), load(R | X, 0x1000, 0x1000, 0, 0)],
+        );
+        assert_eq!(parse(&b), Err(ElfError::SegmentsOverlap));
+    }
+
+    #[test]
+    fn exec_image_parses() {
+        let img = parse(&valid()).unwrap();
+        assert_eq!(img.kind, ElfKind::Exec);
+        assert_eq!(img.stack_size, None);
+    }
+
+    #[test]
+    fn other_types_refused() {
+        // ET_NONE, ET_REL, ET_CORE, and the ranges above them.
+        for e_type in [0u16, 1, 4, 5, 0xfe00, 0xffff] {
+            let mut b = valid();
+            b[16..18].copy_from_slice(&e_type.to_le_bytes());
+            assert_eq!(parse(&b), Err(ElfError::NotExecutable), "{e_type}");
+            assert_eq!(
+                headers_len(&b[..64]),
+                Err(ElfError::NotExecutable),
+                "{e_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn interp_refused() {
+        // Wherever the header is, and whatever else the file holds.
+        assert_eq!(
+            parse(&valid_dyn(&[(INTERP, R, 0x1c)])),
+            Err(ElfError::NeedsInterpreter)
+        );
+        let b = build_elf(
+            0x40_0000,
+            &[
+                other(INTERP, R, 0),
+                load(R | X, 0x40_0000, 0x1000, 0x200, 0x200),
+            ],
+        );
+        assert_eq!(parse(&b), Err(ElfError::NeedsInterpreter));
+        // Any other header type is skipped, as before.
+        assert!(parse(&valid_dyn(&[(NOTE, R, 0x1c)])).is_ok());
+    }
+
+    #[test]
+    fn gnu_stack_size_read() {
+        for size in [1u64, 4096, 16 << 10, 1 << 20, 8 << 20, 256 << 20] {
+            let img = parse(&valid_dyn(&[(GNU_STACK, R | W, size)])).unwrap();
+            assert_eq!(img.stack_size, Some(size));
+        }
+        // A fixed-address file's too.
+        let b = build_elf(
+            0x40_0000,
+            &[
+                load(R | X, 0x40_0000, 0x1000, 0x200, 0x200),
+                other(GNU_STACK, R | W, 1 << 20),
+            ],
+        );
+        assert_eq!(parse(&b).unwrap().stack_size, Some(1 << 20));
+        // The execute flag is ignored: a stack is never executable, and the file still
+        // loads.
+        let img = parse(&valid_dyn(&[(GNU_STACK, R | W | X, 1 << 20)])).unwrap();
+        assert_eq!(img.stack_size, Some(1 << 20));
+        assert_eq!(img.segments.len(), 3);
+        // The header takes no segment slot and is no segment.
+        let img = parse(&valid_dyn(&[(GNU_STACK, R | W, 4096)])).unwrap();
+        assert_eq!(img.segments.len(), 3);
+    }
+
+    #[test]
+    fn gnu_stack_zero_is_default() {
+        let img = parse(&valid_dyn(&[(GNU_STACK, R | W, 0)])).unwrap();
+        assert_eq!(img.stack_size, None);
+        assert_eq!(main_stack_size(&img), 8 << 20);
+        let img = parse(&valid_dyn(&[])).unwrap();
+        assert_eq!(main_stack_size(&img), 8 << 20);
+        assert_eq!(main_stack_size(&parse(&valid()).unwrap()), 8 << 20);
+    }
+
+    #[test]
+    fn stack_over_the_most_refused() {
+        assert_eq!(
+            parse(&valid_dyn(&[(GNU_STACK, R | W, 300 << 20)])),
+            Err(ElfError::StackTooLarge { asked: 300 << 20 })
+        );
+        // One byte over the most is over; the most itself is not.
+        assert_eq!(
+            parse(&valid_dyn(&[(GNU_STACK, R | W, (256 << 20) + 1)])),
+            Err(ElfError::StackTooLarge {
+                asked: (256 << 20) + 1
+            })
+        );
+        assert!(parse(&valid_dyn(&[(GNU_STACK, R | W, 256 << 20)])).is_ok());
+        assert_eq!(
+            parse(&valid_dyn(&[(GNU_STACK, R | W, u64::MAX)])),
+            Err(ElfError::StackTooLarge { asked: u64::MAX })
+        );
+        // Never clamped: with two headers, one over the most refuses the file.
+        assert_eq!(
+            parse(&valid_dyn(&[
+                (GNU_STACK, R | W, 1 << 30),
+                (GNU_STACK, R | W, 4096)
+            ])),
+            Err(ElfError::StackTooLarge { asked: 1 << 30 })
+        );
+        // The last header that names a size counts.
+        let img = parse(&valid_dyn(&[
+            (GNU_STACK, R | W, 1 << 20),
+            (GNU_STACK, R | W, 2 << 20),
+            (GNU_STACK, R | W, 0),
+        ]))
+        .unwrap();
+        assert_eq!(img.stack_size, Some(2 << 20));
+    }
+
+    #[test]
+    fn small_stack_raised() {
+        let img = parse(&valid_dyn(&[(GNU_STACK, R | W, 16 << 10)])).unwrap();
+        assert_eq!(img.stack_size, Some(16 << 10));
+        assert_eq!(main_stack_size(&img), 64 << 10);
+        // Rounded up to whole pages, never below the least or above the most.
+        for (asked, size) in [
+            (1u64, 64 << 10),
+            ((64 << 10) - 1, 64 << 10),
+            (64 << 10, 64 << 10),
+            ((64 << 10) + 1, (64 << 10) + 4096),
+            (1 << 20, 1 << 20),
+            ((256 << 20) - 1, 256 << 20),
+            (256 << 20, 256 << 20),
+        ] {
+            let img = parse(&valid_dyn(&[(GNU_STACK, R | W, asked)])).unwrap();
+            assert_eq!(main_stack_size(&img), size, "{asked}");
+        }
+    }
+
+    fn text(e: ElfError) -> std::string::String {
+        std::format!("{e}")
+    }
+
+    #[test]
+    fn stack_refusal_message() {
+        assert_eq!(
+            text(ElfError::StackTooLarge { asked: 300 << 20 }),
+            "asks for a 300 MiB stack; the most is 256 MiB"
+        );
+        assert_eq!(
+            text(ElfError::StackTooLarge { asked: 1 << 30 }),
+            "asks for a 1 GiB stack; the most is 256 MiB"
+        );
+        // Whole GiB only for a multiple of 1 GiB; else MiB, rounded up.
+        assert_eq!(
+            text(ElfError::StackTooLarge { asked: 3 << 30 }),
+            "asks for a 3 GiB stack; the most is 256 MiB"
+        );
+        assert_eq!(
+            text(ElfError::StackTooLarge {
+                asked: (256 << 20) + 1
+            }),
+            "asks for a 257 MiB stack; the most is 256 MiB"
+        );
+        assert_eq!(
+            text(ElfError::StackTooLarge {
+                asked: (1 << 30) + 1
+            }),
+            "asks for a 1025 MiB stack; the most is 256 MiB"
+        );
+        // The largest number does not overflow.
+        assert_eq!(
+            text(ElfError::StackTooLarge { asked: u64::MAX }),
+            "asks for a 17592186044416 MiB stack; the most is 256 MiB"
+        );
+        // The message a refused file gives is the parser's own error, shown.
+        let e = parse(&valid_dyn(&[(GNU_STACK, R | W, 300 << 20)])).unwrap_err();
+        assert_eq!(text(e), "asks for a 300 MiB stack; the most is 256 MiB");
+    }
+
+    #[test]
+    fn interp_message() {
+        assert_eq!(
+            text(ElfError::NeedsInterpreter),
+            "needs shared libraries (phase 7.7)"
+        );
+        let e = parse(&valid_dyn(&[(INTERP, R, 0x1c)])).unwrap_err();
+        assert_eq!(text(e), "needs shared libraries (phase 7.7)");
+    }
+
+    #[test]
+    fn every_error_has_a_message() {
+        let all = [
+            ElfError::TooShort,
+            ElfError::TooManySegments,
+            ElfError::BadMagic,
+            ElfError::Not64Bit,
+            ElfError::NotLittleEndian,
+            ElfError::NotX86_64,
+            ElfError::NotExecutable,
+            ElfError::SegmentOutOfFile,
+            ElfError::SegmentOverflow,
+            ElfError::SegmentNotUser,
+            ElfError::SegmentsOverlap,
+            ElfError::EntryNotExecutable,
+            ElfError::WritableAndExecutable,
+            ElfError::HeadersTooLarge,
+            ElfError::NeedsInterpreter,
+            ElfError::StackTooLarge { asked: 1 << 40 },
+        ];
+        for (i, e) in all.iter().enumerate() {
+            let t = text(*e);
+            // One line that reads after `<name>: `.
+            assert!(
+                !t.is_empty() && !t.contains('\n') && !t.ends_with('.'),
+                "{e:?}"
+            );
+            assert!(t.starts_with(|c: char| c.is_ascii_lowercase()), "{e:?}");
+            for other in &all[i + 1..] {
+                assert_ne!(t, text(*other));
+            }
+        }
+    }
+
+    /// A small seeded generator (xorshift64*), so a failure names its input.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Invariant P1: 10 000 seeded mutations of files of both kinds, with every header type
+    /// the parser reads. None panics; whatever parses keeps the parser's promises.
+    #[test]
+    fn random_mutations_never_panic() {
+        let bases = [
+            valid(),
+            valid_dyn(&[]),
+            valid_dyn(&[(GNU_STACK, R | W, 1 << 20)]),
+            valid_dyn(&[(NOTE, R, 0x20), (GNU_STACK, R | W, 0)]),
+            valid_dyn(&[(INTERP, R, 0x1c), (GNU_STACK, R | W | X, 300 << 20)]),
+        ];
+        let types = [0u32, 1, 2, 3, 4, 6, 7, GNU_STACK, 0x6474_e552, u32::MAX];
+        let sizes = [
+            0u64,
+            1,
+            4095,
+            4096,
+            64 << 10,
+            8 << 20,
+            256 << 20,
+            (256 << 20) + 1,
+            1 << 30,
+            1 << 47,
+            USER_TOP,
+            u64::MAX,
+        ];
+        let mut rng = Rng(0x5eed_75b2_0000_0001);
+        let (mut parsed, mut refused) = (0u32, 0u32);
+        for case in 0..10_000u32 {
+            let mut b = bases[rng.below(bases.len() as u64) as usize].clone();
+            let headers = 64 + 56 * usize::from(u16::from_le_bytes([b[56], b[57]]));
+            for _ in 0..=rng.below(4) {
+                match rng.below(5) {
+                    // A random byte anywhere in the headers.
+                    0 => {
+                        let at = rng.below(headers as u64) as usize;
+                        b[at] = rng.next() as u8;
+                    }
+                    // A program header's type.
+                    1 => {
+                        let at = 64 + 56 * rng.below((headers as u64 - 64) / 56) as usize;
+                        let t = types[rng.below(types.len() as u64) as usize];
+                        b[at..at + 4].copy_from_slice(&t.to_le_bytes());
+                    }
+                    // One of a program header's 64-bit fields, an edge value.
+                    2 => {
+                        let at = 64 + 56 * rng.below((headers as u64 - 64) / 56) as usize;
+                        let field = [8, 16, 32, 40][rng.below(4) as usize];
+                        let v = sizes[rng.below(sizes.len() as u64) as usize];
+                        b[at + field..at + field + 8].copy_from_slice(&v.to_le_bytes());
+                    }
+                    // The file's type.
+                    3 => b[16] = rng.below(5) as u8,
+                    // The entry point.
+                    _ => {
+                        let v = sizes[rng.below(sizes.len() as u64) as usize];
+                        b[24..32].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            // One file in eight is cut short.
+            if rng.below(8) == 0 {
+                b.truncate(rng.below(b.len() as u64 + 1) as usize);
+            }
+            let file_len = [b.len() as u64, 0, u64::MAX][rng.below(3) as usize];
+            let _ = headers_len(&b[..b.len().min(64)]);
+            let _ = parse_headers(&b, file_len);
+            match parse(&b) {
+                Ok(img) => {
+                    parsed += 1;
+                    assert!(img.segments.len() <= MAX_SEGMENTS, "case {case}");
+                    let kind = if b[16] == 3 {
+                        ElfKind::Dyn
+                    } else {
+                        ElfKind::Exec
+                    };
+                    assert_eq!(img.kind, kind, "case {case}");
+                    if let Some(size) = img.stack_size {
+                        assert!(size > 0 && size <= 256 << 20, "case {case}");
+                    }
+                    let stack = main_stack_size(&img);
+                    assert!((64 << 10..=256 << 20).contains(&stack), "case {case}");
+                    assert_eq!(stack % 4096, 0, "case {case}");
+                    for s in &img.segments {
+                        assert!(s.memsz > 0 && s.vaddr + s.memsz <= USER_TOP, "case {case}");
+                        assert!(!(s.writable && s.executable), "case {case}");
+                    }
+                }
+                Err(e) => {
+                    refused += 1;
+                    let _ = text(e);
+                }
+            }
+        }
+        // Both outcomes are well represented, or the test tests nothing.
+        assert!(
+            parsed > 500 && refused > 500,
+            "{parsed} parsed, {refused} refused"
+        );
     }
 
     #[test]

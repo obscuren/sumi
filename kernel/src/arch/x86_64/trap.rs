@@ -50,7 +50,8 @@
 //! on (it takes the address-space lock, which sleeps, and may allocate): if the page was
 //! filled the thread returns to ring 3 and runs the access again; if the job has no room for
 //! the page the thread's process is killed as above, logged as `<process>: killed: page at
-//! <cr2> over its job's memory budget`; anything else is the fault it looks like.
+//! <cr2> over its job's memory budget` (`stack page at` for a page of its main stack,
+//! invariant M10); anything else is the fault it looks like.
 //!
 //! Every other
 //! exception but #BP is a kernel bug and panics (#MF and #XM included: the kernel is
@@ -397,15 +398,18 @@ fn touch(cr2: u64, error_code: u64) -> bool {
             true
         }
         Err(FaultKill::NotFillable) => false,
-        Err(FaultKill::OverBudget) => {
+        Err(FaultKill::OverBudget { stack }) => {
             {
                 // `exit_killed` never returns, so no `Arc<Process>` may be live across it:
                 // the reference is dropped at the end of this block.
                 let process = sched::current_process().expect("ring-3 fault in a kernel thread");
                 let process = &process.name;
+                // The main stack's pages are named as such: the usual way to get here is a
+                // recursion too deep for the job.
+                let what = if stack { "stack page" } else { "page" };
                 kwarn!(
                     tag: "user",
-                    "{process}: killed: page at {cr2:#x} over its job's memory budget"
+                    "{process}: killed: {what} at {cr2:#x} over its job's memory budget"
                 );
             }
             sched::exit_killed(PAGE_FAULT as u32)

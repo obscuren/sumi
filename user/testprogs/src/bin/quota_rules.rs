@@ -126,7 +126,13 @@ fn client(hook: Handle, job: Handle, image: Handle) -> i64 {
     let Ok(_) = spawn(job, image, &[serve], b"serve\0", "quota_server", None, &[]) else {
         return 14;
     };
-    check!(15, hook_step(hook, b"base"));
+    // The kernel test counts both jobs' frames from here on, and a main stack is charged a
+    // page at a time, as it is first touched (invariant M10): the server answers `ready` once
+    // it has started and touched the stack its requests will use, so the counts stand still.
+    check!(
+        15,
+        ask(chan, b"ready", &[]) == Ok(0) && hook_step(hook, b"base")
+    );
 
     // The server charges three pages to this job through the quota; two more do not fit.
     check!(16, ask(chan, b"charge", &[q]) == Ok(0));
@@ -167,6 +173,10 @@ fn server(chan: Handle) -> i64 {
             Err(_) => return 1,
         };
         let status = match (&request[..len], handle) {
+            (b"ready", None) => {
+                touch_stack();
+                0
+            }
             (b"charge", Some(q)) => {
                 quota = Some(q);
                 charge(q, &mut charged)
@@ -196,6 +206,18 @@ fn server(chan: Handle) -> i64 {
     check!(5, vmo_create_charged(q, PAGE) == Err(Error::Invalid));
     check!(6, quota_used(q) == Ok(0));
     0
+}
+
+/// `ready`: touches two pages of the main stack below the server's own frame, more than any
+/// request's work reaches, so that no later request is the first to touch a stack page (and be
+/// charged a frame for it while the kernel test counts).
+#[inline(never)]
+fn touch_stack() {
+    let mut reach = [0u8; 2 * PAGE as usize];
+    for at in (0..reach.len()).step_by(PAGE as usize) {
+        reach[at] = 1;
+    }
+    core::hint::black_box(&mut reach);
 }
 
 /// `charge`: three pages against `q`, which work like any memory object's; then two more,

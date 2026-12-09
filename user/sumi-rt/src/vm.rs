@@ -1,6 +1,8 @@
 //! An allocator of virtual addresses for memory-object mappings (spec §10.1):
-//! [`map_anywhere`] picks a free range in `VM_BASE .. VM_END` and maps an object there;
-//! [`unmap`] removes the mapping and keeps its range for reuse.
+//! [`map_anywhere`] picks a free range in its zone, `VM_BASE .. VM_END`, and maps an object
+//! there; [`unmap`] removes the mapping and keeps its range for reuse. The first mapping goes
+//! to a random page in the zone's first 1 TiB (`sumi_abi::layout::random_start`, from 8
+//! random bytes: invariant M9), and the ones after it follow on.
 //!
 //! Its state is a bump pointer and a list of unmapped ranges, behind a
 //! [`sync::Mutex`](crate::sync::Mutex) (pre-flight ruling F31): a mapping takes the first
@@ -9,45 +11,52 @@
 //! neighbours, and with the never-used top. The list may allocate while the lock is held; the
 //! heap never calls this module, so the lock order is `vm` → heap.
 //!
-//! It is separate from `spawn_thread`'s (`no_std` only) stack region
-//! (`0x6000_0000_0000`, never reused; pre-flight ruling F33) and from the heap below
+//! It is separate from `spawn_thread`'s (`no_std` only) stack zone
+//! (`layout::RT_THREADS`, never reused; pre-flight ruling F33) and from the heap's below
 //! [`VM_BASE`]. A program that uses it must not map objects at fixed addresses inside its
-//! region.
+//! zone.
 //!
-//! A program on `std` also has `std`'s own region for its threads' stacks and thread-local
-//! blocks, from `0x6800_0000_0000` up to `0x7FFF_0000_0000` (below the main stack): an ended
+//! A program on `std` also has `std`'s own zone for its threads' stacks and thread-local
+//! blocks (`layout::STD_THREADS`, below the main stack's): an ended
 //! thread's are unmapped and their range mapped again for a later thread (ruling G11 as amended in
 //! plan 7b Task 5's fix round; `third_party/rust-std-sumi/SUMI.md`). Nothing here maps there.
 
 use alloc::vec::Vec;
 
-use crate::sync::Mutex;
-use crate::{Error, Handle, vmo_map, vmo_unmap};
+use sumi_abi::layout::random_start;
 
-/// Where the region starts.
-pub const VM_BASE: u64 = 0x0000_2000_0000_0000;
-/// Where the region ends: below `spawn_thread`'s stacks, and clear of the fixed addresses
+use crate::sync::Mutex;
+use crate::{Error, Handle, random_u64, vmo_map, vmo_unmap};
+
+/// The base of the zone. Mappings start at a random page in its first 1 TiB.
+pub const VM_BASE: u64 = sumi_abi::layout::VM_BASE;
+/// Where the zone ends: below `spawn_thread`'s stacks, and clear of the fixed addresses
 /// older test programs map at (`0x5000_0000_0000`).
-pub const VM_END: u64 = 0x0000_4000_0000_0000;
+pub const VM_END: u64 = sumi_abi::layout::VM_END;
 const PAGE: u64 = 4096;
 
-/// The region's bookkeeping.
+/// The zone's bookkeeping.
 struct Ranges {
-    /// Everything from here to [`VM_END`] has never been handed out.
+    /// Everything from here to [`VM_END`] has never been handed out. 0 until the first
+    /// mapping, which picks the random start.
     next: u64,
     /// Unmapped ranges below `next`, `(start, size)`, in no particular order.
     free: Vec<(u64, u64)>,
 }
 
 static RANGES: Mutex<Ranges> = Mutex::new(Ranges {
-    next: VM_BASE,
+    next: 0,
     free: Vec::new(),
 });
 
 impl Ranges {
     /// A range of `size` bytes (whole pages): the first free one big enough, else a fresh
-    /// one. `NoMemory` if the region is full.
+    /// one. `NoMemory` if the zone is full.
     fn take(&mut self, size: u64) -> Result<u64, Error> {
+        if self.next == 0 {
+            // The first mapping: the zone is used from a random page on.
+            self.next = random_start(VM_BASE, random_u64());
+        }
         if let Some(i) = self.free.iter().position(|&(_, len)| len >= size) {
             let (start, len) = self.free[i];
             if len == size {
@@ -70,7 +79,7 @@ impl Ranges {
     /// Takes back the range `start .. start + size`, no longer mapped: merged with the free
     /// ranges next to it, and with the never-used top if it reaches `next` (which then moves
     /// down). So free ranges never touch each other or `next`, and once everything is unmapped
-    /// the list is empty and `next` is back at [`VM_BASE`].
+    /// the list is empty and `next` is back at the random start.
     fn give(&mut self, start: u64, size: u64) {
         let (mut start, mut end) = (start, start + size);
         while let Some(i) = self

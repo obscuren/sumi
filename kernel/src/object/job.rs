@@ -1599,11 +1599,17 @@ mod tests {
             0,
         )
         .expect("exit_zero loads");
-        // Before it starts, everything it will use is charged.
+        // Before it starts, what it has so far is charged.
         let ready = job.usage();
         assert_eq!(ready.processes, 1);
-        // At least its kernel stack and its user stack, and its handle table.
-        assert!(ready.frames >= 32, "{ready:?}");
+        // Its kernel stack (16 frames), its image and its page tables, and its handle table.
+        // Its main stack is charged a page at a time, when it first touches each (invariant
+        // M10): none yet.
+        let kstack = crate::mm::kstack::STACK_SIZE / 4096;
+        assert!(
+            ready.frames > kstack && ready.frames < kstack + 16,
+            "{ready:?}"
+        );
         assert!(ready.kernel_bytes > 0, "{ready:?}");
         let (_, process) = prepared.start([(Object::DebugLog, DEBUG_LOG_RIGHTS)]);
         assert_eq!(process.wait_exit(), ExitStatus::Exited(0));

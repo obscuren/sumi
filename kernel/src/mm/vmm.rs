@@ -235,6 +235,11 @@ pub fn kernel_cache_type(virt: VirtAddr) -> Option<CacheType> {
 struct Mapping {
     start: u64,
     object: MappedObject,
+    /// Whether this is the main stack the loader gave the program
+    /// ([`AddressSpace::map_main_stack`]): a touch of it the job has no room for is logged as
+    /// a stack page's (`user::fault`). The tag goes with the record, so a program that unmaps
+    /// its main stack and maps something else there has no main stack any more.
+    main_stack: bool,
 }
 
 impl Mapping {
@@ -259,6 +264,12 @@ impl OnTouchMapping<'_> {
     /// Whether the mapping allows writes.
     pub fn writable(&self) -> bool {
         self.mapping.object.access() == Access::ReadWrite
+    }
+
+    /// Whether the mapping is the program's main stack
+    /// ([`AddressSpace::map_main_stack`]).
+    pub fn is_main_stack(&self) -> bool {
+        self.mapping.main_stack
     }
 
     /// The frame the object has for the page at `virt` (inside [`range`](Self::range)), if
@@ -358,7 +369,17 @@ unsafe impl Send for Root {}
 unsafe impl Sync for Root {}
 
 /// Hands out page-table frames from the physical frame allocator, each charged first to
-/// `charge` (if any).
+/// `charge` (if any), and each **cleared before it is handed out**.
+///
+/// The mapper (`x86_64`'s `map_to`) writes a new table's frame into the parent entry first
+/// and clears the table after. In an address space other threads are running in, on other
+/// cores, the hardware may walk through that entry in between: it would read what the frame
+/// held in its last use as page-table entries, and fault on their reserved bits, or
+/// translate through them to memory that is not the process's. A page of a fill-on-touch
+/// mapping (a thread's stack) is touched with no lock held, so this happens whenever two
+/// threads first touch neighbouring pages at once. Cleared here, the table is empty from the
+/// moment the parent names it: a walk finds nothing, faults as for any page not there, and
+/// the handler waits for the address-space lock.
 struct PmmFrames<'a>(Option<&'a mut Charge>);
 
 // SAFETY: `pmm::alloc_frame` returns frames that are unused and owned by the caller.
@@ -367,13 +388,14 @@ unsafe impl FrameAllocator<Size4KiB> for PmmFrames<'_> {
         if let Some(charge) = self.0.as_deref_mut() {
             charge.grow(1).ok()?;
         }
-        let frame = pmm::alloc_frame();
+        // Cleared (`try_alloc_table`) before the mapper links it: see the type's docs.
+        let frame = try_alloc_table();
         if frame.is_none()
             && let Some(charge) = self.0.as_deref_mut()
         {
             charge.shrink(1);
         }
-        frame.map(PhysFrame::containing_address)
+        frame
     }
 }
 
@@ -772,6 +794,33 @@ impl AddressSpace {
         object: &Arc<MemoryObject>,
         access: Access,
     ) -> Result<(), MapError> {
+        self.map_object_as(start, object, access, false)
+    }
+
+    /// Maps the fill-on-touch `object` at `start` as the program's main stack: readable and
+    /// writable, as [`map_object`](Self::map_object) does (its errors and rules), with the
+    /// mapping tagged as the main stack ([`OnTouchMapping::is_main_stack`]). The loader's;
+    /// no page goes in until the program touches one.
+    pub fn map_main_stack(
+        &mut self,
+        start: VirtAddr,
+        object: &Arc<MemoryObject>,
+    ) -> Result<(), MapError> {
+        assert!(
+            object.is_on_touch(),
+            "vmm: a main stack is a fill-on-touch object"
+        );
+        self.map_object_as(start, object, Access::ReadWrite, true)
+    }
+
+    /// [`map_object`](Self::map_object), with the mapping's main-stack tag.
+    fn map_object_as(
+        &mut self,
+        start: VirtAddr,
+        object: &Arc<MemoryObject>,
+        access: Access,
+        main_stack: bool,
+    ) -> Result<(), MapError> {
         let Some(frames) = self.frames.as_ref() else {
             panic!("vmm: map_object in the kernel address space");
         };
@@ -813,6 +862,7 @@ impl AddressSpace {
             entry.push_back(Mapping {
                 start,
                 object: mapped,
+                main_stack,
             });
             entry
         })
@@ -925,6 +975,17 @@ impl AddressSpace {
             .find(|m| m.range().contains(&virt))
             .filter(|m| m.object.object().is_on_touch())
             .map(|mapping| OnTouchMapping { mapping })
+    }
+
+    /// The addresses of the program's main stack, if it still has the mapping the loader
+    /// made ([`map_main_stack`](Self::map_main_stack)): the tests' way to find it, as its
+    /// place is random.
+    #[cfg(feature = "ktest")]
+    pub fn main_stack(&self) -> Option<Range<u64>> {
+        self.mappings
+            .iter()
+            .find(|m| m.main_stack)
+            .map(Mapping::range)
     }
 
     /// Makes the page at `addr` (anywhere in it; below `USER_TOP`) present for a read, or
@@ -1331,6 +1392,49 @@ mod tests {
                 .map(|t| t.0),
             Some(frame)
         );
+    });
+
+    ktest!(page_table_frames_come_zeroed, {
+        // A new page table is linked into its parent by the mapper before the mapper clears
+        // it, and another thread of the process may be running on another core, where the
+        // hardware walks whatever the parent points to. So the frame is cleared before the
+        // mapper gets it: a walk never reads what the frame held in its last use.
+        use x86_64::structures::paging::FrameAllocator;
+        const N: usize = 8;
+        let hhdm = boot::hhdm_offset();
+        let mut dirtied = [PhysAddr::zero(); N];
+        for d in &mut dirtied {
+            let frame = pmm::alloc_frame().expect("a frame");
+            // SAFETY: the frame was just allocated: nothing else uses it; the HHDM maps it.
+            unsafe { core::ptr::write_bytes((hhdm + frame.as_u64()) as *mut u8, 0xff, 4096) };
+            *d = frame;
+        }
+        for d in dirtied {
+            pmm::free_frame(d);
+        }
+        let mut reused = 0;
+        let mut got = [PhysAddr::zero(); N];
+        for g in &mut got {
+            let frame = PmmFrames(None).allocate_frame().expect("a frame");
+            let frame = frame.start_address();
+            // SAFETY: as above: just allocated, mapped by the HHDM, and read whole.
+            let words =
+                unsafe { core::slice::from_raw_parts((hhdm + frame.as_u64()) as *const u64, 512) };
+            assert!(
+                words.iter().all(|&w| w == 0),
+                "frame {frame:?} is not clear"
+            );
+            reused += usize::from(dirtied.contains(&frame));
+            *g = frame;
+        }
+        // The check meant something: frames that had been filled with ones came back.
+        assert!(
+            reused > 0,
+            "none of the frames just freed was handed out again"
+        );
+        for g in got {
+            pmm::free_frame(g);
+        }
     });
 
     ktest!(user_space_frames_are_charged, {

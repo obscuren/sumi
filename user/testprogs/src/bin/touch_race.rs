@@ -31,8 +31,8 @@ macro_rules! check {
 const PAGE: u64 = 4096;
 /// Every spawned thread's stack.
 const STACK: u64 = 16 << 10;
-/// Where the object is mapped (the program is linked at 0x400000): the start of a 2 MiB range
-/// of its own, so its pages share one page table.
+/// Where the object is mapped (below the program's image, which is at 1 TiB or above): the
+/// start of a 2 MiB range of its own, so its pages share one page table.
 const A: u64 = 0x1000_0000;
 /// The pages raced for in each round of [`touch`] and [`write`].
 const PAGES: u64 = 64;
@@ -48,6 +48,10 @@ const PATIENCE_NS: u64 = 60_000_000_000;
 static ROUND: AtomicU64 = AtomicU64::new(0);
 /// How many helper threads have finished the current round.
 static DONE: AtomicU64 = AtomicU64::new(0);
+/// How many helper threads have started. A thread's stack is charged a page at a time as it
+/// is touched (invariant M8), and a helper uses one page of it, from its first instruction
+/// on: the rounds, which count the job's frames, begin once every helper has that page.
+static READY: AtomicU64 = AtomicU64::new(0);
 /// The handle of the object of the current round.
 static VMO: AtomicU64 = AtomicU64::new(0);
 /// Set by a helper thread whose system call failed.
@@ -127,6 +131,7 @@ fn touch_all(index: u64, round: u64) {
 
 /// A helper thread of [`touch`].
 extern "C" fn toucher(index: usize) -> ! {
+    READY.fetch_add(1, Ordering::SeqCst);
     let mut seen = 0;
     loop {
         seen = next_round(seen);
@@ -158,6 +163,7 @@ fn touch(job: Handle) -> i64 {
         };
         *slot = Some(t);
     }
+    check!(9, wait_for(&READY, 3));
     for round in 1..=ROUNDS {
         let Some(h) = fresh_object() else {
             return 2;
@@ -207,6 +213,7 @@ fn wait_for(counter: &AtomicU64, value: u64) -> bool {
 /// The helper thread of [`write`]: each round, writes one byte at offset 8 of each raced
 /// page through `vmo_write`, each as the toucher touches it ([`TURN`]).
 extern "C" fn writer(_: usize) -> ! {
+    READY.fetch_add(1, Ordering::SeqCst);
     let mut seen = 0;
     loop {
         seen = next_round(seen);
@@ -228,6 +235,7 @@ fn write(job: Handle) -> i64 {
     let Ok(helper) = spawn_thread(STACK, writer, 0) else {
         return 1;
     };
+    check!(11, wait_for(&READY, 1));
     for round in 1..=ROUNDS {
         let Some(h) = fresh_object() else {
             return 2;

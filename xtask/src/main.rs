@@ -7,6 +7,7 @@ mod doctor;
 mod doom;
 mod image;
 mod musl;
+mod pie;
 mod qemu;
 mod runner;
 mod std_toolchain;

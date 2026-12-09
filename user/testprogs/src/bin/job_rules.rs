@@ -267,7 +267,9 @@ fn run(log: Handle, job: Handle) -> Result<(), i64> {
     close(&[read_only, spawn_only]);
     check!(22, job_info(log) == Err(Error::WrongType));
     check!(23, job_info_raw(job, KERNEL_PTR) == Error::Fault as i64);
-    check!(24, job_info_raw(job, 0x40_0000) == Error::Fault as i64);
+    // A page of this program's own code: mapped, and not writable.
+    let code = (main as *const () as u64) & !0xfff;
+    check!(24, job_info_raw(job, code) == Error::Fault as i64);
 
     // Both write 56 bytes, a `JobLimits` image, and leave the 57th byte alone. A usage has no
     // ceiling and no reserves: those read 0.
