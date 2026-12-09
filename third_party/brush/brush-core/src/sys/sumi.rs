@@ -18,6 +18,7 @@ pub use crate::sys::stubs::poll;
 pub mod process;
 pub use crate::sys::stubs::resource;
 pub mod signal;
+mod signal_names;
 pub(crate) use crate::sys::tokio_tasks as tasks;
 pub mod terminal;
 pub(crate) mod users;

@@ -1,4 +1,5 @@
-//! Signals on Sumi: there are none. A `trap` of a signal is accepted and never fires; Ctrl+C
+//! Signals on Sumi: none reach the shell. A signal has bash's name and number
+//! ([`Signal`], Sumi patch 4), so a `trap` of one is accepted, and it never fires; Ctrl+C
 //! and Ctrl+Z reach the embedder as terminal events, and it stops, continues and kills its
 //! children's jobs. So every request here goes to the embedder's
 //! [`JobControl`](crate::jobcontrol::JobControl), which, if none is installed, does what a
@@ -7,7 +8,7 @@
 use crate::jobcontrol::{self, JobTarget, Notification};
 use crate::{error, sys, traps};
 
-pub use crate::sys::stubs::signal::Signal;
+pub use super::signal_names::Signal;
 pub(crate) use crate::sys::stubs::signal::{
     continue_stopped_on, lead_new_process_group, mask_sigttou,
 };

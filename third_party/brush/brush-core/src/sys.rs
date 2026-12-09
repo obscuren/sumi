@@ -21,10 +21,14 @@ pub(crate) use wasm as platform;
 pub(crate) mod sumi;
 #[cfg(target_os = "sumi")]
 pub(crate) use sumi as platform;
-// Sumi's `/boot/etc` parsers are plain text work: tested on the host too (Sumi patch 2).
+// Sumi's `/boot/etc` parsers (Sumi patch 2) and signal names (Sumi patch 4) are plain
+// text work: tested on the host too.
 #[cfg(all(test, not(target_os = "sumi")))]
 #[path = "sys/sumi/etc.rs"]
 mod sumi_etc;
+#[cfg(all(test, not(target_os = "sumi")))]
+#[path = "sys/sumi/signal_names.rs"]
+mod sumi_signal_names;
 
 #[cfg(not(unix))]
 pub(crate) mod stubs;

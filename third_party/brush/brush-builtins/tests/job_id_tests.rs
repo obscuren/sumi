@@ -32,14 +32,18 @@ use std::pin::Pin;
 enum Call {
     Continue(JobTarget),
     Foreground(Option<i32>),
+    Kill(JobTarget, String),
 }
 
 /// The test binary's job-control hook: it stops the processes it's told to at their start,
-/// and a continued process exits with 7.
+/// and a continued process exits with 7. As the hook's contract asks, a continue or a kill
+/// reaches every process of a group and drops their stops not yet taken.
 #[derive(Default)]
 struct FakeControl {
     /// Processes stopped and not yet asked about.
     stops: Mutex<HashSet<i32>>,
+    /// The group each process is in, if any, by ID.
+    groups: Mutex<HashMap<i32, i32>>,
     /// How to end each running process, by ID.
     exits: Mutex<HashMap<i32, tokio::sync::oneshot::Sender<ExecutionResult>>>,
     /// What it was asked, by the first process ID of each test.
@@ -47,6 +51,39 @@ struct FakeControl {
 }
 
 impl FakeControl {
+    /// The processes `target` names: a group's members, or the one process.
+    fn members(&self, target: JobTarget) -> Vec<i32> {
+        match target {
+            JobTarget::Process(pid) => vec![pid],
+            JobTarget::Group(pgid) => self
+                .groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|(_, group)| **group == pgid)
+                .map(|(pid, _)| *pid)
+                .collect(),
+        }
+    }
+
+    /// Drops `target`'s pending stops and ends its processes with `status`.
+    fn end(&self, target: JobTarget, status: u8) {
+        for pid in self.members(target) {
+            self.stops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&pid);
+            let exit = self
+                .exits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&pid);
+            if let Some(exit) = exit {
+                let _ = exit.send(ExecutionResult::new(status));
+            }
+        }
+    }
+
     fn calls_about(&self, pid: i32) -> Vec<Call> {
         let calls = self
             .calls
@@ -55,7 +92,8 @@ impl FakeControl {
         calls
             .iter()
             .filter(|c| match c {
-                Call::Continue(JobTarget::Process(p) | JobTarget::Group(p)) => *p == pid,
+                Call::Continue(JobTarget::Process(p) | JobTarget::Group(p))
+                | Call::Kill(JobTarget::Process(p) | JobTarget::Group(p), _) => *p == pid,
                 Call::Foreground(p) => *p == Some(pid),
             })
             .cloned()
@@ -81,15 +119,20 @@ impl JobControl for FakeControl {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(Call::Continue(target));
-        let (JobTarget::Process(pid) | JobTarget::Group(pid)) = target;
-        let exit = self
-            .exits
+        self.end(target, 7);
+        Ok(())
+    }
+
+    fn kill(
+        &self,
+        target: JobTarget,
+        signal: brush_core::traps::TrapSignal,
+    ) -> Result<(), brush_core::Error> {
+        self.calls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&pid);
-        if let Some(exit) = exit {
-            let _ = exit.send(ExecutionResult::new(7));
-        }
+            .push(Call::Kill(target, signal.to_string()));
+        self.end(target, 143);
         Ok(())
     }
 
@@ -153,6 +196,13 @@ impl ProcessLauncher for IdLauncher {
             // `Inherit`: the shell's group, which isn't the launcher's to name.
             _ => None,
         };
+        if let Some(pgid) = pgid {
+            control
+                .groups
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?
+                .insert(pid, pgid);
+        }
         let (exit, exited) = tokio::sync::oneshot::channel();
         if request.program.ends_with("stops") {
             control
@@ -284,6 +334,50 @@ async fn wait_for_a_launched_job_by_its_spec() -> Result<()> {
         [Call::Continue(JobTarget::Group(7400))]
     );
     assert_eq!(shell.last_exit_status(), 7);
+
+    Ok(())
+}
+
+/// `fg %1` on a stopped two-stage pipeline continues its group through the hook, and the job
+/// runs to its end: the hook drops each continued process's pending stop (here the second
+/// stage's, which the stop of the first left untaken), so the job doesn't stop again at once.
+#[tokio::test]
+async fn fg_runs_a_stopped_pipeline_to_its_end() -> Result<()> {
+    let launcher = IdLauncher::new(8500);
+    let (shell, ..) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run(&launcher, "./stops | ./stops\nfg %1"),
+    )
+    .await
+    .context("`fg %1` did not finish")??;
+
+    assert_eq!(
+        control().calls_about(8500),
+        [
+            Call::Foreground(Some(8500)),
+            Call::Continue(JobTarget::Group(8500))
+        ]
+    );
+    assert_eq!(shell.last_exit_status(), 7);
+
+    Ok(())
+}
+
+/// `kill %1` asks the hook to end a stopped launcher child's group, with the signal named,
+/// then continues it (as bash does a stopped job, so it can act on the signal).
+#[tokio::test]
+async fn kill_reaches_a_launched_job_through_the_hook() -> Result<()> {
+    let launcher = IdLauncher::new(9600);
+    let (shell, ..) = run(&launcher, "./stops\nkill %1").await?;
+
+    assert_eq!(shell.last_exit_status(), 0);
+    assert_eq!(
+        control().calls_about(9600),
+        [
+            Call::Kill(JobTarget::Group(9600), "SIGTERM".into()),
+            Call::Continue(JobTarget::Group(9600))
+        ]
+    );
 
     Ok(())
 }

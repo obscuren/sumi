@@ -183,3 +183,5 @@ procfs = { version = "0.18.0", default-features = false }
 [dev-dependencies]
 anyhow = "1.0.102"
 pretty_assertions = { version = "1.4.1", features = ["unstable"] }
+# Sumi patch 5: a time limit on a job_id_tests test that would otherwise hang.
+tokio = { version = "1.52.3", features = ["time"] }

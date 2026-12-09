@@ -36,6 +36,18 @@ pub enum JobTarget {
 
 /// Job control of the embedder's children, which it installs with [`set_job_control`]. Each
 /// method's default is what a platform without job control does.
+///
+/// Stops are kept per process, as a Unix kernel keeps a child's stop status, and the embedder
+/// keeps them as one does (Sumi patch 5):
+///
+/// - when it suspends a group (Ctrl+Z), **every** process of the group is reported stopped
+///   ([`Self::take_stop`] answers yes once for each), not only its leader: the shell waits a
+///   stopped pipeline from any of its stages;
+/// - continuing or killing processes ([`Self::continue_processes`], [`Self::kill`]) **drops
+///   every pending stop** of the processes it reaches, as `SIGCONT` discards a pending stop
+///   report. At Ctrl+Z the shell takes only some of a pipeline's stops (it waits the first
+///   stage and polls the rest), so a stop left pending would stop the job again as soon as
+///   `fg` waits for it.
 pub trait JobControl: Send + Sync {
     /// A future that completes when any of the embedder's children stops (Ctrl+Z); which one
     /// is [`Self::take_stop`]'s to say. It must count the stops from the moment it's made,
@@ -45,13 +57,14 @@ pub trait JobControl: Send + Sync {
         Box::pin(std::future::pending())
     }
 
-    /// Whether the process `pid` has stopped since this was last asked about it; the answer
-    /// consumes the stop. Default: never.
+    /// Whether the process `pid` has stopped since this was last asked about it and since it
+    /// was last continued; the answer consumes the stop. Default: never.
     fn take_stop(&self, _pid: ProcessId) -> bool {
         false
     }
 
-    /// Continues `target`'s stopped processes (`fg`, `bg`). Default: unsupported.
+    /// Continues `target`'s stopped processes (`fg`, `bg`), first dropping every stop of
+    /// theirs not yet taken (see the trait's contract). Default: unsupported.
     fn continue_processes(&self, _target: JobTarget) -> Result<(), error::Error> {
         Err(error::ErrorKind::NotSupportedOnThisPlatform("continuing process").into())
     }
@@ -62,7 +75,8 @@ pub trait JobControl: Send + Sync {
         Err(error::ErrorKind::NotSupportedOnThisPlatform("checking process").into())
     }
 
-    /// Sends `target` `signal` (`kill`; on Sumi, ending its job). Default: unsupported.
+    /// Sends `target` `signal` (`kill`; on Sumi, ending its job), dropping the pending stops
+    /// of the processes it reaches as a continue does. Default: unsupported.
     fn kill(&self, _target: JobTarget, _signal: traps::TrapSignal) -> Result<(), error::Error> {
         Err(error::ErrorKind::NotSupportedOnThisPlatform("killing process").into())
     }
