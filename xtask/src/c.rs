@@ -91,19 +91,27 @@ pub fn build_rust_lib(
         .join(format!("lib{}.a", package.replace('-', "_"))))
 }
 
-/// The clang command that compiles `source` into `object`, against the headers `include`,
-/// with [`C_FLAGS`] and then the program's own `extra` flags (Doom's defines).
-pub fn compile_command(source: &Path, object: &Path, include: &Path, extra: &[&str]) -> Command {
+/// Sumi's own C headers (phase 7.5b Task 6: `<sumi/interrupt.h>`, what `sumi-posix` adds to
+/// musl), relative to the repository: every C program compiles against them after musl's.
+pub const POSIX_INCLUDE: &str = "user-std/sumi-posix/include";
+
+/// The clang command that compiles `source` into `object`, against the headers `includes` (in
+/// order: musl's, then [`POSIX_INCLUDE`]), with [`C_FLAGS`] and then the program's own `extra`
+/// flags (Doom's defines).
+pub fn compile_command(
+    source: &Path,
+    object: &Path,
+    includes: &[&Path],
+    extra: &[&str],
+) -> Command {
     let mut cmd = Command::new(CLANG);
     cmd.arg(format!("--target={C_TARGET}"))
         .args(C_FLAGS)
-        .args(extra)
-        .arg("-isystem")
-        .arg(include)
-        .arg("-c")
-        .arg(source)
-        .arg("-o")
-        .arg(object);
+        .args(extra);
+    for include in includes {
+        cmd.arg("-isystem").arg(include);
+    }
+    cmd.arg("-c").arg(source).arg("-o").arg(object);
     cmd
 }
 
@@ -167,6 +175,9 @@ pub fn build_c(
             .ok_or_else(|| format!("{}: no file name", source.display()))?;
         objects.push(obj.join(stem).with_extension("o"));
     }
+    let posix_include = root.join(POSIX_INCLUDE);
+    let includes = [sysroot.include.as_path(), posix_include.as_path()];
+    let includes = &includes;
     let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
     let pairs: Vec<(&PathBuf, &PathBuf)> = sources.iter().zip(&objects).collect();
     std::thread::scope(|scope| {
@@ -175,12 +186,7 @@ pub fn build_c(
             .map(|chunk| {
                 scope.spawn(move || {
                     chunk.iter().try_for_each(|(source, object)| {
-                        run(&mut compile_command(
-                            source,
-                            object,
-                            &sysroot.include,
-                            extra,
-                        ))
+                        run(&mut compile_command(source, object, includes, extra))
                     })
                 })
             })
@@ -411,7 +417,7 @@ mod tests {
         let cmd = compile_command(
             Path::new("/s/a.c"),
             Path::new("/o/a.o"),
-            Path::new("/m/include"),
+            &[Path::new("/m/include")],
             &[],
         );
         assert!(args(&cmd).contains(&"-fstack-clash-protection".into()));
@@ -422,7 +428,10 @@ mod tests {
         let cmd = compile_command(
             Path::new("/s/hello.c"),
             Path::new("/o/hello.o"),
-            Path::new("/m/include"),
+            &[
+                Path::new("/m/include"),
+                Path::new("/r/user-std/sumi-posix/include"),
+            ],
             &["-DX=1"],
         );
         let a = args(&cmd);
@@ -433,8 +442,12 @@ mod tests {
         for flag in ["-Os", "-nostdinc", "-msse2", "-c"] {
             assert!(a.contains(&flag.into()), "{flag}: {a:?}");
         }
-        let i = a.iter().position(|x| x == "-isystem").expect("-isystem");
-        assert_eq!(a[i + 1], "/m/include");
+        // musl's headers first, then Sumi's own (`<sumi/interrupt.h>`).
+        let i: Vec<usize> = (0..a.len()).filter(|&i| a[i] == "-isystem").collect();
+        assert_eq!(i.len(), 2, "{a:?}");
+        assert_eq!(a[i[0] + 1], "/m/include");
+        assert_eq!(a[i[1] + 1], "/r/user-std/sumi-posix/include");
+        assert!(i[1] < a.iter().position(|f| f == "-c").unwrap());
     }
 
     #[test]

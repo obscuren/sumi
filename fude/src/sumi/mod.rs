@@ -309,6 +309,13 @@ pub fn room() -> Option<crate::tasks::Room> {
     })
 }
 
+/// Which of the shell's own `fd:0`–`fd:2` are terminals (phase 7.5b, invariant P7): the marks
+/// its starter gave, as `std` keeps them (none without a connection to a console job).
+#[must_use]
+pub fn own_terminal() -> u8 {
+    startup::terminal_marks()
+}
+
 /// The launcher, once [`install`] has run: for [`kill`].
 static LAUNCHER: OnceLock<SumiLauncher> = OnceLock::new();
 
@@ -642,6 +649,10 @@ impl launcher::Spawner for SumiSpawner {
         if let Some(tty) = launch.tty {
             command.handle("tty", tty.0);
         }
+        // Which of its streams are the console's (phase 7.5b, invariant P7): marked with no
+        // `tty` (a background stage given the shell's own console stream), `std` gives it a
+        // connection to the shell's own job.
+        command.terminal(launch.terminal);
         // Narrowed (plan 7e Task 4): its own view, in place of a connection to the shell's.
         if let Some(view) = launch.ns {
             command.handle("ns", view.0);
@@ -741,7 +752,9 @@ fn stdio(given: launcher::Fd<SumiSpawner>) -> io::Result<(Stdio, Option<OwnedHan
         launcher::Fd::Pipe(OpenFile::PipeReader(r)) => (Stdio::from(r.try_clone()?), None),
         launcher::Fd::Pipe(OpenFile::PipeWriter(w)) => (Stdio::from(w.try_clone()?), None),
         launcher::Fd::Pipe(_) => (Stdio::null(), None),
-        launcher::Fd::Stream(stream) => (Stdio::null(), Some(stream.h)),
+        launcher::Fd::Console(stream) | launcher::Fd::Stream(stream) => {
+            (Stdio::null(), Some(stream.h))
+        }
     })
 }
 

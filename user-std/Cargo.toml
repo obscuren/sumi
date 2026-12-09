@@ -35,6 +35,7 @@ members = [
     "sumi-term",
     "termtest",
     "tools",
+    "ttytest",
     "verifytest",
 ]
 default-members = [

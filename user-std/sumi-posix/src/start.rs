@@ -4,7 +4,10 @@
 //! a random base and changed no byte of it; `relocate_or_exit` adds the base to every
 //! pointer the data holds, `sumi_elf::reloc`, before any other code runs). It then reads the bootstrap and the start-up message (`sumi_rt::bootstrap`),
 //! opens descriptors 0–2 from `fd:0`–`fd:2` (streams; or `fd:N:file`, a file connection),
-//! keeps the job connection `tty` (for a C program's Rust library: [`crate::tty`]), and builds
+//! keeps the job connection (`tty:job` if the starter gave one, as `logind` does a login
+//! shell, else `tty`; for a C program's Rust library: [`crate::tty`]), marks the descriptors
+//! the start-up message says are the console's terminals when it has one (phase 7.5b spec §5.1,
+//! invariant P7: a mark without the connection is no terminal), and builds
 //! what Linux's kernel would have put on the stack ([`Vector`]): `argc`, the arguments, a null,
 //! the environment, a null, and the auxiliary vector:
 //!
@@ -261,7 +264,8 @@ mod entry {
         // Where a panic in this library is reported, if the process has a log.
         let _ = boot.take("debug_log");
         let ns = boot.take("ns");
-        let tty = boot.take("tty");
+        let tty = boot.take("tty:job").or_else(|| boot.take("tty"));
+        let ctl = boot.take("ctl");
         let mut fds = Table::new();
         for n in 0..3 {
             if let Some(fd) = standard(&mut boot, n) {
@@ -270,11 +274,18 @@ mod entry {
             }
         }
         let startup = boot.startup();
+        if tty.is_some() {
+            for n in 0..3 {
+                if startup.terminal & (1 << n) != 0 {
+                    fds.mark_terminal(n);
+                }
+            }
+        }
         let trace = startup
             .env
             .iter()
             .any(|&(k, v)| k == b"SUMI_POSIX_TRACE" && v == b"1");
-        let mut posix = Posix::new(Sumi::new(ns), startup.cwd, trace);
+        let mut posix = Posix::new(Sumi::new(ns, tty, ctl), startup.cwd, trace);
         *posix.fds() = fds;
 
         let mut random = [0u8; 16];

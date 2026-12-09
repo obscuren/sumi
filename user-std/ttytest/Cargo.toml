@@ -1,0 +1,16 @@
+[package]
+name = "ttytest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The fude-term boot's terminal checks (phase 7.5b Task 6): which streams a program sees as
+# the console's, the job's modes, the restore after a crash, the console's limit of connections
+# a job, and a grandchild left behind by its pipeline.
+
+[[bin]]
+name = "ttytest"
+path = "src/main.rs"
+test = false
+bench = false

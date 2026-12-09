@@ -1879,4 +1879,36 @@ fn modes_restored_when_setter_ends() {
     jobs.set_modes(other, 0, Modes::RAW).unwrap();
     assert_eq!(jobs.ended(other), [Out::Restore { job: other }]);
     assert_eq!(jobs.modes(), Modes::COOKED);
+
+    // Pre-flight A9 (3), review m-12: a shell's two connections to its own job (its editor's
+    // and its `SessionTerminal`'s) both set the modes, again and again, and neither closes:
+    // each change holds until the next, whichever connection makes it; neither undoes the
+    // other. A program the shell starts (a third connection) that sets the modes and ends
+    // puts back the shell's last ones.
+    let shell = jobs.open().unwrap();
+    jobs.set_front(shell).unwrap();
+    let (editor, terminal) = (jobs.connect(shell).unwrap(), jobs.connect(shell).unwrap());
+    for (slot, modes) in [
+        (editor, Modes::RAW),
+        (terminal, echo_off),
+        (editor, Modes::COOKED),
+        (editor, Modes::RAW),
+        (terminal, Modes::COOKED),
+        (terminal, echo_off),
+        (editor, Modes::RAW),
+    ] {
+        jobs.set_modes(shell, slot, modes).unwrap();
+        assert_eq!(jobs.job_modes(shell), Some(modes), "{slot} set {modes:?}");
+        assert_eq!(jobs.modes(), modes);
+    }
+    let child = jobs.connect(shell).unwrap();
+    jobs.set_modes(shell, child, echo_off).unwrap();
+    assert_eq!(jobs.conn_closed(shell, child), []);
+    assert_eq!(
+        jobs.job_modes(shell),
+        Some(Modes::RAW),
+        "the shell's last modes"
+    );
+    jobs.set_modes(shell, terminal, Modes::COOKED).unwrap();
+    assert_eq!(jobs.job_modes(shell), Some(Modes::COOKED));
 }

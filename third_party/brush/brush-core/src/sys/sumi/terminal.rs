@@ -2,7 +2,8 @@
 //! (the embedder sets its terminal's modes through Sumi's terminal protocol); which job is in
 //! front is the embedder's to say, through its [`JobControl`](crate::jobcontrol::JobControl),
 //! and so is the echo of a terminal whose input it gave the shell (`read -s`; Sumi patch 11,
-//! [`Config`]).
+//! [`Config`]). A standard stream `std` says is a terminal is set through `std`'s terminal
+//! (Sumi patch 12).
 
 use crate::{error, jobcontrol, openfiles, sys};
 
@@ -13,15 +14,15 @@ pub use crate::sys::stubs::terminal::{
 };
 
 /// Whether `file`, not known to be a terminal, may still be one whose echo the shell cannot
-/// set (Sumi patch 11): the process's own standard input, which `std` cannot tell from a pipe
-/// (a console job's input is a stream like any other). `read -s` refuses it rather than read
-/// a secret that may show.
+/// set: never on Sumi since patch 12. Patch 11 said yes for the process's own standard input,
+/// which `std` could not tell from a pipe then; now `std` says which of its streams are the
+/// console's (its starter marks them), so one it does not call a terminal is none.
 ///
 /// # Arguments
 ///
-/// * `file` - The file to check.
-pub const fn may_be_terminal(file: &openfiles::OpenFile) -> bool {
-    matches!(file, openfiles::OpenFile::Stdin(_))
+/// * `_file` - The file to check.
+pub const fn may_be_terminal(_file: &openfiles::OpenFile) -> bool {
+    false
 }
 
 /// Gives the terminal to the job led by `pid`.

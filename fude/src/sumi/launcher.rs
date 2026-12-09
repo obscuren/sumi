@@ -22,7 +22,10 @@
 //!   launches come from a task of its own ([`crate::tasks::in_background`]). `fg` puts a
 //!   running one in front: Ctrl+C reaches it, and its stdin stays `/dev/null` (ruling T3-I1).
 //!   Before the next prompt the run ends ([`Launcher::end_run`]) and the shell's own job comes
-//!   in front again.
+//!   in front again. Each process is told which of its streams are terminals
+//!   ([`terminal_mask`], phase 7.5b, invariant P7): the run's input, and the shell's own
+//!   streams that are terminals for the shell; a pipe or a file never is. A pipeline let go
+//!   has its job killed, so nothing it left running holds the run open.
 //! - **Ctrl+C** (spec §12.4, [`Launcher::key`]): `INTERRUPT` on the `ctl` of each process of
 //!   the foreground pipelines that said `HANDLES_INTERRUPTS`; a pipeline none of whose
 //!   processes did is killed ([`Spawner::kill_job`], the job and not each process); a second
@@ -160,7 +163,9 @@ pub enum Fd<S: Spawner> {
     Shell(u8),
     /// One of brush's pipe ends, handed on.
     Pipe(OpenFile),
-    /// A stream end: the run's input, or a file's pump.
+    /// The run's console input (a duplicate of its stdin's read end): a terminal.
+    Console(S::Stream),
+    /// A stream end: a file's pump.
     Stream(S::Stream),
 }
 
@@ -172,6 +177,7 @@ impl<S: Spawner> Fd<S> {
             Self::Null => "null",
             Self::Shell(_) => "shell",
             Self::Pipe(_) => "pipe",
+            Self::Console(_) => "console",
             Self::Stream(_) => "stream",
         }
     }
@@ -187,8 +193,31 @@ pub struct Launch<S: Spawner> {
     pub fds: [Fd<S>; 3],
     /// Its own connection to its pipeline's console job, if it has one.
     pub tty: Option<S::Conn>,
+    /// Which of `fds` are terminals (bit `i`: `fd:i`; [`terminal_mask`]), for its start-up
+    /// message (phase 7.5b, invariant P7).
+    pub terminal: u8,
     /// Its view, if it is narrowed ([`Spawner::derive_view`]); else the spawner's own.
     pub ns: Option<S::View>,
+}
+
+/// The terminal marks of a process given `fds` by a shell whose own `fd:0`–`fd:2` have the
+/// marks `shell_terminal` (phase 7.5b spec §5.1, invariant P7): the run's console input is a
+/// terminal, and so is one of the shell's own streams that is one for the shell; a pipe, a
+/// file's pump or nothing never is, however many programs down.
+#[must_use]
+pub fn terminal_mask<S: Spawner>(fds: &[Fd<S>; 3], shell_terminal: u8) -> u8 {
+    let mut mask = 0;
+    for (i, fd) in fds.iter().enumerate() {
+        let marked = match fd {
+            Fd::Console(_) => true,
+            Fd::Shell(n) => u32::from(*n) < 3 && shell_terminal & (1 << n) != 0,
+            Fd::Null | Fd::Pipe(_) | Fd::Stream(_) => false,
+        };
+        if marked {
+            mask |= 1 << i;
+        }
+    }
+    mask
 }
 
 /// A console job (`OPEN_JOB`): its number, its stdin's read end and the launcher's connection
@@ -424,6 +453,8 @@ pub(crate) struct Inner<S: Spawner> {
     pub(crate) spawner: S,
     /// The shell's own console job, if it has a terminal.
     pub(crate) own: Option<u32>,
+    /// The shell's own terminal marks ([`terminal_mask`]).
+    pub(crate) terminal: u8,
     pub(crate) state: Mutex<State<S>>,
     /// Counts the stops (the hook's `stop_notification`).
     pub(crate) stops: watch::Sender<u64>,
@@ -576,9 +607,24 @@ impl<S: Spawner> Inner<S> {
 
     /// Lets go of what nothing needs any more: pipelines with nothing running and no token,
     /// and pumps whose file brush holds no more (their threads end when the last process
-    /// given them does).
-    fn sweep(state: &mut State<S>) {
-        state.groups.retain(|_, g| g.live() || g.token.is_some());
+    /// given them does). A pipeline let go has its job killed (unless a kill already ended
+    /// it): what its processes started and left running goes with it (phase 7.5b review
+    /// Task 5 item 6), so nothing of a finished pipeline holds its console job open, which
+    /// would never end and would keep one of the console's jobs (invariants P3, P7).
+    fn sweep(&self, state: &mut State<S>) {
+        let done: Vec<u64> = state
+            .groups
+            .iter()
+            .filter(|(_, g)| !g.live() && g.token.is_none())
+            .map(|(&id, _)| id)
+            .collect();
+        for id in done {
+            if let Some(g) = state.groups.remove(&id)
+                && g.killed.is_none()
+            {
+                self.spawner.kill_job(&g.job);
+            }
+        }
         let groups = &state.groups;
         state.leaders.retain(|_, id| groups.contains_key(id));
         if state.fronted.is_some_and(|id| !groups.contains_key(&id)) {
@@ -654,10 +700,19 @@ impl<S: Spawner> Launcher<S> {
     /// after each).
     #[must_use]
     pub fn new(spawner: S, own: Option<u32>) -> Self {
+        Self::with_terminal(spawner, own, 0)
+    }
+
+    /// [`Launcher::new`], for a shell whose own `fd:0`–`fd:2` have the terminal marks
+    /// `terminal` (`std`'s `startup::terminal_marks`): a process given one of those that is a
+    /// terminal is told so ([`terminal_mask`]).
+    #[must_use]
+    pub fn with_terminal(spawner: S, own: Option<u32>, terminal: u8) -> Self {
         Self {
             inner: Arc::new(Inner {
                 spawner,
                 own,
+                terminal,
                 state: Mutex::new(State {
                     run: None,
                     front: own,
@@ -698,7 +753,7 @@ impl<S: Spawner> Launcher<S> {
     /// the shell's own comes in front again; what nothing needs any more is let go.
     pub fn end_run(&self) {
         let mut state = self.inner.lock();
-        Inner::sweep(&mut state);
+        self.inner.sweep(&mut state);
         // Closed first: if it was in front, the console restores the terminal (D10).
         drop(state.run.take());
         if let Some(own) = self.inner.own {
@@ -826,7 +881,7 @@ impl<S: Spawner> Launcher<S> {
                         .is_some_and(|a| a.downcast_ref::<ConsoleInput<S>>().is_some()) =>
             {
                 match self.inner.run_console(state) {
-                    Some(console) => Fd::Stream(console.stdin.duplicate()?),
+                    Some(console) => Fd::Console(console.stdin.duplicate()?),
                     None => Fd::Null,
                 }
             }
@@ -902,7 +957,7 @@ impl<S: Spawner> Launcher<S> {
         // Under the lock: the pipeline, the process's streams and its `tty`.
         let (id, job, launch) = {
             let mut state = inner.lock();
-            Inner::sweep(&mut state);
+            inner.sweep(&mut state);
             let joining = match request.process_group {
                 ProcessGroup::Join(pgid) => state.leaders.get(&pgid).copied(),
                 _ => None,
@@ -973,6 +1028,7 @@ impl<S: Spawner> Launcher<S> {
             g.starting += 1;
             let job = Arc::clone(&g.job);
             let console = g.console.clone();
+            let had_console = console.is_some();
             let tty = console.and_then(|c| match inner.spawner.connect_job(c.number) {
                 Ok(conn) => Some(conn),
                 Err(e) => {
@@ -980,6 +1036,12 @@ impl<S: Spawner> Launcher<S> {
                     None
                 }
             });
+            // No connection to its console job: none of its streams is a terminal (P7).
+            let terminal = if had_console && tty.is_none() {
+                0
+            } else {
+                terminal_mask(&fds, inner.terminal)
+            };
             let launch = Launch {
                 program: std::mem::take(&mut request.program),
                 args: std::mem::take(&mut request.args),
@@ -987,6 +1049,7 @@ impl<S: Spawner> Launcher<S> {
                 cwd: std::mem::take(&mut request.working_dir),
                 fds,
                 tty,
+                terminal,
                 ns,
             };
             (id, job, launch)

@@ -13,8 +13,13 @@
 //!   handle, nor the old handle's value (which the kernel may hand out again once closed) be
 //!   used by a call that began before the close.
 //!
-//! The terminal is no descriptor yet (`isatty` is false on Sumi until terminal handles come,
-//! owner 2026-12-09): `sumi-posix` keeps the job connection (`tty`) beside the table.
+//! - A descriptor may be **marked a terminal** ([`Table::mark_terminal`]): `_start` marks 0–2
+//!   when the starter said they are the console's and gave the job connection (`tty`, which
+//!   `sumi-posix` keeps beside the table; phase 7.5b spec §5.1, invariant P7). Only a marked
+//!   descriptor answers the terminal's `ioctl`s (`isatty` is true for it alone); the mark goes
+//!   with the descriptor when it is closed.
+//! - [`Fd::Interrupt`] is `sumi_interrupt_fd`'s descriptor (phase 7.5b spec §5.4): `ctl`, read
+//!   as one byte (`0x03`) for each Ctrl+C.
 
 use alloc::vec::Vec;
 
@@ -58,24 +63,29 @@ pub enum Fd {
     Stream(Handle, End),
     /// A file connection.
     File(File),
+    /// The process's `ctl` channel, after `HandlesInterrupts` was sent on it: each `Interrupt`
+    /// reads as one byte, `0x03` (`sumi_interrupt_fd`).
+    Interrupt(Handle),
 }
 
 impl Fd {
     /// The handle it holds.
     pub fn handle(&self) -> Handle {
         match self {
-            Fd::Stream(h, _) => *h,
+            Fd::Stream(h, _) | Fd::Interrupt(h) => *h,
             Fd::File(f) => f.conn,
         }
     }
 }
 
-/// A taken number: its descriptor, the calls using it, and whether it was closed meanwhile.
+/// A taken number: its descriptor, the calls using it, whether it was closed meanwhile, and
+/// whether it is the console's.
 #[derive(Clone, Debug)]
 struct Slot {
     fd: Fd,
     users: u32,
     closed: bool,
+    terminal: bool,
 }
 
 /// The descriptors, by number.
@@ -97,6 +107,7 @@ impl Table {
             fd,
             users: 0,
             closed: false,
+            terminal: false,
         });
         let n = match self.slots.iter().position(Option::is_none) {
             Some(n) => {
@@ -130,8 +141,26 @@ impl Table {
             fd,
             users: 0,
             closed: false,
+            terminal: false,
         });
         Ok(())
+    }
+
+    /// Marks the open descriptor `n` a terminal (see the module docs); nothing if it is not
+    /// open.
+    pub fn mark_terminal(&mut self, n: i32) {
+        if let Some(slot) = self.live(n) {
+            slot.terminal = true;
+        }
+    }
+
+    /// Whether descriptor `n` is open and marked a terminal.
+    pub fn is_terminal(&self, n: i32) -> bool {
+        usize::try_from(n)
+            .ok()
+            .and_then(|n| self.slots.get(n))
+            .and_then(Option::as_ref)
+            .is_some_and(|slot| !slot.closed && slot.terminal)
     }
 
     /// The live slot `n` (not closed).

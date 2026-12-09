@@ -216,7 +216,12 @@ async fn run_sumi(command: Input, session: fude::sumi::Session) -> Result<u8, Sh
     let echo = std::env::var_os("FUDE_LOG_LAUNCHES").is_some_and(|v| v == "1");
     // Without a terminal of its own the launcher opens no console jobs (`own` is `None`).
     let own = session.terminal.as_ref().and(session.own_job);
-    let sumi = fude::sumi::SumiLauncher::new(fude::sumi::SumiSpawner, own);
+    // Its own streams that are terminals stay terminals for the programs given them (P7).
+    let sumi = fude::sumi::SumiLauncher::with_terminal(
+        fude::sumi::SumiSpawner,
+        own,
+        fude::sumi::own_terminal(),
+    );
     if let Err(err) = fude::sumi::install(&sumi) {
         eprintln!("fude: Ctrl+C and Ctrl+Z will not work: {err}");
     }

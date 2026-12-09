@@ -19,7 +19,7 @@ use brush_core::extensions::{DefaultErrorFormatter, ShellExtensionsImpl};
 use brush_core::openfiles::{OpenFile, OpenFiles};
 use fude::narrow::{Narrowing, ONLY_VAR, quote};
 use fude::sumi::launcher::{
-    ChildCtl, Console, Exit, Fd, Key, Launch, Launcher, Spawned, Spawner, StreamEnd,
+    ChildCtl, Console, Exit, Fd, Key, Launch, Launcher, Spawned, Spawner, StreamEnd, terminal_mask,
 };
 use fude::tasks::{StdThreads, ThreadSpawner};
 
@@ -231,7 +231,7 @@ impl From<Fd<Fake>> for End {
         match fd {
             Fd::Null | Fd::Shell(_) => Self::Null,
             Fd::Pipe(f) => Self::File(f),
-            Fd::Stream(s) => Self::Stream(s),
+            Fd::Console(s) | Fd::Stream(s) => Self::Stream(s),
         }
     }
 }
@@ -377,6 +377,8 @@ struct World {
     on_spawn: Mutex<Option<SpawnHook>>,
     /// The stream pair (counted from 1) that fails, as when the kernel is out of objects.
     failing_pair: Mutex<Option<usize>>,
+    /// Each program started, with the terminal marks it was given (phase 7.5b Task 6).
+    marks: Mutex<Vec<(String, u8)>>,
 }
 
 impl World {
@@ -492,6 +494,7 @@ impl Spawner for Fake {
             fds,
             tty,
             ns,
+            terminal,
             ..
         } = launch;
         let name = program
@@ -522,6 +525,7 @@ impl Spawner for Fake {
             fds: [fds[0].kind(), fds[1].kind(), fds[2].kind()],
             tty,
         });
+        lock(&self.0.marks).push((program.display().to_string(), terminal));
         if let Some(view) = ns {
             self.0.call(Call::Narrowed {
                 program: program.display().to_string(),
@@ -626,7 +630,8 @@ impl Harness {
             .unwrap();
         let fake = Fake::default();
         let world = Arc::clone(&fake.0);
-        let launcher = Launcher::new(fake, Some(OWN));
+        // The shell's own streams are all the console's, as a login shell's (logind marks them).
+        let launcher = Launcher::with_terminal(fake, Some(OWN), 0b111);
         brush_core::jobcontrol::set_job_control(launcher.control());
         let dir = tempfile::tempdir().unwrap();
         let mut shell = runtime.block_on(async {
@@ -736,7 +741,7 @@ fn pipeline_three_stages_two_streams() {
             Call::Spawn {
                 job: 1,
                 program: "./emit".into(),
-                fds: ["stream", "pipe", "stream"],
+                fds: ["console", "pipe", "stream"],
                 tty: Some(2),
             },
             Call::Spawn {
@@ -1402,4 +1407,81 @@ fn a_view_that_cannot_be_made_starts_nothing() {
             .iter()
             .any(|c| matches!(c, Call::CreateJob(_)))
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Terminal marks (phase 7.5b Task 6, spec §5.1, invariant P7).
+
+impl World {
+    fn marks(&self) -> Vec<(String, u8)> {
+        lock(&self.marks).clone()
+    }
+}
+
+/// A stream is a terminal for a process when it is the run's console input, or one of the
+/// shell's own streams that is a terminal for the shell; a pipe, a file and nothing never are.
+#[test]
+fn console_stages_marked() {
+    let mut h = Harness::new(true);
+    assert_eq!(h.run("./emit a | ./upper | ./upper", none), 0);
+    // The first stage reads the run's input (the console); the others a pipe. Every stage's
+    // stdout is a pipe or the shell's stdout file, and stderr the shell's stderr file.
+    assert_eq!(
+        h.world.marks(),
+        [
+            ("./emit".to_string(), 0b001),
+            ("./upper".to_string(), 0b000),
+            ("./upper".to_string(), 0b000),
+        ]
+    );
+    // The mask itself: the console input, and the shell's own streams as the shell has them.
+    let (w, r) = FakeStream::pair();
+    let fds: [Fd<Fake>; 3] = [Fd::Console(r), Fd::Shell(1), Fd::Shell(2)];
+    assert_eq!(terminal_mask(&fds, 0b111), 0b111);
+    assert_eq!(terminal_mask(&fds, 0b010), 0b011);
+    assert_eq!(terminal_mask(&fds, 0b000), 0b001);
+    // `>&2`: the shell's `fd:2` as `fd:1` carries `fd:2`'s mark.
+    let swapped: [Fd<Fake>; 3] = [Fd::Shell(0), Fd::Shell(2), Fd::Shell(2)];
+    assert_eq!(terminal_mask(&swapped, 0b101), 0b111);
+    assert_eq!(terminal_mask(&swapped, 0b011), 0b001);
+    drop(w);
+}
+
+/// Invariant P7: a redirected stream is never marked: a file (`<`, `>`), a pipe, nothing (a
+/// background pipeline's stdin).
+#[test]
+fn redirected_stage_not_marked() {
+    let mut h = Harness::new(true);
+    let input = h.path("input");
+    std::fs::write(&input, "x\n").unwrap();
+    assert_eq!(h.run(&format!("./upper < {input}"), none), 0);
+    assert_eq!(h.run("./emit a | ./upper", none), 0);
+    h.run("./wait &", |_, launcher| running(launcher, 1));
+    h.launcher.hang_up();
+    assert_eq!(
+        h.world.marks(),
+        [
+            ("./upper".to_string(), 0b000),
+            ("./emit".to_string(), 0b001),
+            ("./upper".to_string(), 0b000),
+            ("./wait".to_string(), 0b000),
+        ]
+    );
+    let (w, r) = FakeStream::pair();
+    let fds: [Fd<Fake>; 3] = [Fd::Stream(r), Fd::Null, Fd::Stream(w)];
+    assert_eq!(terminal_mask(&fds, 0b111), 0);
+}
+
+/// Phase 7.5b review of Task 5, item 6: a pipeline let go has its job killed, so a program
+/// one of its processes started and left running (holding a connection to the run's console
+/// job) goes with it; a pipeline a kill already ended is not killed again.
+#[test]
+fn finished_pipeline_job_killed() {
+    let mut h = Harness::new(true);
+    assert_eq!(h.run("./emit a", none), 0);
+    assert_eq!(h.world.count(&Call::KillJob(1)), 0);
+    h.launcher.end_run();
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1);
+    h.launcher.end_run();
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1);
 }

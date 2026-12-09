@@ -1956,11 +1956,13 @@ fn monitored_login_boot(
 /// ([`FUDE_LOGOUT`]). Nothing ends the session before.
 ///
 /// Phase 7.5b Task 3 adds `fude-start` ([`FUDE_START`]): stacks at start, and a kill at a touch
-/// over the budget, the one boot whose script allows a kill ([`fude_fail_on`]).
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 3] = [
+/// over the budget; Task 6 `fude-term` ([`FUDE_TERM`]): programs see the terminal, with two
+/// crashes. Those two boots' scripts allow a kill ([`fude_fail_on`]).
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 4] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
+    ("fude-term", FUDE_TERM),
 ];
 
 /// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
@@ -2643,6 +2645,191 @@ const FUDE_START: &[qemu::Step] = &[
     qemu::Step::Forbid {
         tag: "user",
         text: KILLED_AT_TOUCH,
+    },
+];
+
+/// The `fude-term` boot's command lines (phase 7.5b Task 6; spec §5.1, §5.4; invariant P7;
+/// review of Task 5, behaviours 1–6): programs see the terminal.
+///
+/// - What `std` sees (`ttytest streams`): every stream a terminal on a plain line; a
+///   redirected stdout not, also two programs down (`env`: Review Focus 5, the marks pass only
+///   for inherited streams); a grandchild through `env` has a working connection to the line's
+///   job (`ConnectAgain`, behaviour 1: its `GetSize` answers, at least 20 columns); a script
+///   shell (`fude -c`) passes its terminal on.
+/// - The modes a crash leaves (Review Focus 3, behaviour 4): a program killed with echo off,
+///   then one killed in raw mode, each followed on its line by a program that reads the job's
+///   modes: cooked with echo on, and consoled's `echo on` line from the restore. Only around
+///   these two lines are the kill lines allowed.
+/// - A program that puts its modes back itself (behaviour 5): its own `echo off` and `echo
+///   on`, and no restore line after it, until the next line's answer.
+/// - Past the console's connections (behaviour 3): a program holding all a job gives still
+///   starts a child, unmarked and without a terminal (`streams 000 0x0`).
+/// - An orphan (behaviour 6): a program a pipeline started and left running (with a
+///   connection to the line's job) is gone once its line ended: its counter stands still.
+/// - A C program (musl over `sumi-posix`): `isatty` of a redirected stdout, termios onto the
+///   console's modes (an unmapped bit kept), `TIOCGWINSZ`, and Ctrl+C through
+///   `sumi_interrupt_fd` (it reads the key, it is not killed).
+/// - brush patch 12: a script (`fude /tmp/r.sh`) reads one key with `read -n 1` and a secret
+///   with `read -s` (consoled's `echo off`), through `std`'s terminal.
+const FUDE_TERM: &[qemu::Step] = &[
+    // The kill lines are not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
+    // instead, but around the two crashes.
+    qemu::Step::Forbid {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Type("ttytest streams /tmp/s1.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "s1.out: streams 111 ",
+        min: 20,
+        warn: None,
+    },
+    qemu::Step::Type("ttytest streams /tmp/s2.out > /tmp/x\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s2.out: streams 101 ",
+    },
+    qemu::Step::Type("env ttytest streams /tmp/s3.out > /tmp/y\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s3.out: streams 101 ",
+    },
+    qemu::Step::Type("env ttytest streams /tmp/s4.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "s4.out: streams 111 ",
+        min: 20,
+        warn: None,
+    },
+    qemu::Step::Type("fude -c 'ttytest streams /tmp/s5.out'\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s5.out: streams 111 ",
+    },
+    qemu::Step::Allow {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Type("ttytest noecho-crash /tmp/n.out; ttytest modes /tmp/m.out\n"),
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " echo off",
+    },
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " echo on",
+    },
+    qemu::Step::Seen {
+        tag: "",
+        text: "killed by #PF",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m.out: modes canonical=1 echo=1",
+    },
+    qemu::Step::Type("ttytest raw-crash /tmp/rc.out; ttytest modes /tmp/m2.out\n"),
+    // `checker` reads the two files in one pass, in no set order.
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "rc.out: raw",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m2.out: modes canonical=1 echo=1",
+    },
+    qemu::Step::Forbid {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Type("ttytest noecho-restore /tmp/nr.out\n"),
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " echo off",
+    },
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " echo on",
+    },
+    qemu::Step::Forbid {
+        tag: "console2",
+        text: " echo on",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "nr.out: restored",
+    },
+    qemu::Step::Type("ttytest busy /tmp/b.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "b.out: busy refused after ",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "b.out: streams 000 0x0",
+    },
+    qemu::Step::Allow {
+        tag: "console2",
+        text: " echo on",
+    },
+    qemu::Step::Type("ttytest orphan /tmp/o.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "o.out: orphan",
+    },
+    qemu::Step::Type("ttytest stopped /tmp/hold.tick /tmp/st.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "st.out: stopped",
+    },
+    qemu::Step::Type("cterm isatty > /tmp/c1.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "c1.out: isatty 101",
+    },
+    qemu::Step::Type("cterm termios > /tmp/c2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "c2.out: termios ok",
+    },
+    qemu::Step::Type("cterm winsize > /tmp/c3.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "c3.out: winsize ",
+        min: 20,
+        warn: None,
+    },
+    qemu::Step::Type("cterm interrupt > /tmp/c4.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "c4.out: waiting",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "c4.out: interrupted",
+    },
+    qemu::Step::Type(
+        "echo 'echo go > /tmp/go.out; read -n 1 k; echo \"k=$k\" > /tmp/k.out; read -s p; echo \"p=$p\" > /tmp/p.out' > /tmp/r.sh; fude /tmp/r.sh\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "go.out: go",
+    },
+    qemu::Step::Type("x"),
+    // `read -s` turns echo off at once; `checker` may log `k.out` after that (every 200 ms).
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "k.out: k=x",
+    },
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " echo off",
+    },
+    qemu::Step::Type("hush\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p.out: p=hush",
     },
 ];
 
@@ -4285,7 +4472,8 @@ mod tests {
 
     /// Phase 7.5b Task 3: a fude boot fails on every line of [`FUDE_BOOT_FAIL_ON`] but those its
     /// script allows; those it forbids itself from the start, so they fail it everywhere but in
-    /// the window it opens. Only the fude-start boot opens one, for its kill.
+    /// the window it opens. Only the fude-start boot opens one, for its kill, and fude-term, for
+    /// its two crashes.
     #[test]
     fn a_fude_boot_forbids_what_it_allows_outside_the_window() {
         for (name, lines) in FUDE_BOOTS {
@@ -4295,6 +4483,8 @@ mod tests {
                 .collect();
             if name == "fude-start" {
                 assert_eq!(allowed, [("", KILLED), ("user", KILLED_AT_TOUCH)]);
+            } else if name == "fude-term" {
+                assert_eq!(allowed, [("", KILLED)]);
             } else {
                 assert!(allowed.is_empty(), "{name}: {allowed:?}");
             }

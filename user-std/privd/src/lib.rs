@@ -320,13 +320,26 @@ pub fn program_path(path: &str) -> Option<String> {
         .then(|| path.to_string())
 }
 
+/// The shells `privd` starts as root (by path, as [`program_path`] makes it): only they are
+/// given a `job` to start their own programs in (phase 7.5b Task 6, invariant A5).
+pub const SHELLS: [&str; 1] = ["/boot/bin/fude"];
+
+/// Whether a root `path` (from [`program_path`]) is a shell, given a `job` of its own: a
+/// duplicate of the requester's job, which has no `APP` (`sudo fude`'s programs then run in
+/// the job the request came from, under its caps).
+pub fn gives_job(path: &str) -> bool {
+    SHELLS.contains(&path)
+}
+
 /// A `RUN_AS_ROOT`'s start-up message as the child gets it: its arguments after the program's
-/// own name, its environment and its working directory, all text.
+/// own name, its environment, its working directory, all text, and the requester's terminal
+/// marks (phase 7.5b: which of the streams it passes are the console's).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartupParts {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub cwd: String,
+    pub terminal: u8,
 }
 
 /// `bytes` (a start-up message) read, or `None` if it does not decode or is not all text:
@@ -349,6 +362,7 @@ pub fn startup_parts(bytes: &[u8]) -> Option<StartupParts> {
         args,
         env,
         cwd: text(startup.cwd)?,
+        terminal: startup.terminal,
     })
 }
 

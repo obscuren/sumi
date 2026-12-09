@@ -29,6 +29,7 @@ pub mod mem;
 pub mod start;
 #[cfg(target_os = "sumi")]
 mod sys;
+pub mod termios;
 
 #[cfg(target_os = "sumi")]
 pub use sys::tty;

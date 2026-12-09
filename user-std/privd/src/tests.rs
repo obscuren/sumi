@@ -409,3 +409,41 @@ fn password_grant_is_one_set_password() {
     assert_eq!(g.request(&set_password("guest", 5)), Err(denied));
     assert!(g.spent());
 }
+
+/// Phase 7.5b Task 6 (spec §5.1, invariant P7): the requester's terminal marks reach the
+/// child: `sudo` puts its own in the start-up message, `privd` reads them with the rest.
+#[test]
+fn marks_passed_to_the_child() {
+    for marks in [0, 0b001, 0b101, 0b111] {
+        let startup = sumi_proto::startup::Startup {
+            args: vec![b"fude"],
+            env: vec![],
+            cwd: b"/",
+            terminal: marks,
+        };
+        let mut bytes = vec![0u8; startup.encoded_len()];
+        let n = startup.encode(&mut bytes).unwrap();
+        assert_eq!(startup_parts(&bytes[..n]).unwrap().terminal, marks);
+    }
+}
+
+/// Phase 7.5b Task 6 (invariant A5): only a shell is given a `job` of its own to start its
+/// programs in (a duplicate of the caller's job, which has no `APP`); any other program runs
+/// with none, as before.
+#[test]
+fn only_shells_get_job() {
+    assert_eq!(SHELLS, ["/boot/bin/fude"]);
+    assert!(gives_job("/boot/bin/fude"));
+    for other in [
+        "/boot/bin/devctl",
+        "/boot/bin/fude2",
+        "/boot/bin/fudex",
+        "/boot/fude",
+        "fude",
+        "",
+    ] {
+        assert!(!gives_job(other), "{other}");
+    }
+    // What `sudo fude` names is a shell once `privd` has made it a path.
+    assert!(gives_job(&program_path("fude").unwrap()));
+}
