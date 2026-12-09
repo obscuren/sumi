@@ -245,7 +245,10 @@ pub fn default_builtins<SE: brush_core::ShellExtensions>(
             "readarray".into(),
             builtins::Registration::of::<mapfile::MapFileCommand>(),
         );
-        #[cfg(all(feature = "builtin.printf", any(unix, windows, target_os = "wasi")))]
+        #[cfg(all(
+            feature = "builtin.printf",
+            any(unix, windows, target_os = "wasi", target_os = "sumi")
+        ))]
         m.insert(
             "printf".into(),
             builtins::Registration::of::<printf::PrintfCommand>(),

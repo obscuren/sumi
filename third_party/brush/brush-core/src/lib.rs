@@ -3,6 +3,9 @@
 //!
 //! See [`docs::migrations`] for guidance on migrating between crate versions.
 
+// Sumi patch 2: `std::os::sumi` (file owners and modes) is behind a feature.
+#![cfg_attr(target_os = "sumi", feature(sumi_ext))]
+
 pub mod arithmetic;
 mod braceexpansion;
 pub mod builtins;
@@ -26,6 +29,7 @@ pub mod int_utils;
 pub mod interfaces;
 mod interp;
 mod ioutils;
+pub mod jobcontrol;
 pub mod jobs;
 mod keywords;
 pub mod namedoptions;

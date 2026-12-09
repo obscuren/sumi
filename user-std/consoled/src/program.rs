@@ -202,8 +202,8 @@ pub struct Console {
     pub port: Handle,
     pub hostname: String,
     layout: &'static Layout,
-    /// `test_log_frames`: log the restores.
-    log_frames: bool,
+    /// `test_log_frames`: log the restores (and which job comes in front: `session.rs`).
+    pub log_frames: bool,
     glyphs: GlyphCache,
     renderer: Renderer,
     /// The terminal, held to its memory budget by measurement ([`Bounded`]).

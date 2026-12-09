@@ -46,6 +46,10 @@ tracing = "0.1.44"
 [target.'cfg(target_family = "wasm")'.dependencies]
 tokio = { version = "1.52.3", features = ["io-util", "macros", "rt", "sync"] }
 
+# Sumi patch 2: Sumi's runtime is tokio's current-thread one, as on wasm.
+[target.'cfg(target_os = "sumi")'.dependencies]
+tokio = { version = "1.52.3", features = ["io-util", "macros", "rt", "sync"] }
+
 [target.'cfg(any(unix, windows))'.dependencies]
 hostname = "0.4.2"
 tokio = { version = "1.52.3", features = [

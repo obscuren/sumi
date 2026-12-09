@@ -161,6 +161,11 @@ uucore = { version = "0.12.0", default-features = false, features = [
 [target.'cfg(target_os = "wasi")'.dependencies]
 uucore = { version = "0.12.0", default-features = false, features = ["format"] }
 
+# Sumi patch 2: as on wasm, and `printf` (uucore's `format` alone).
+[target.'cfg(target_os = "sumi")'.dependencies]
+tokio = { version = "1.52.3", features = ["io-util", "macros", "rt"] }
+uucore = { version = "0.12.0", default-features = false, features = ["format"] }
+
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", features = [
     "fs",
@@ -178,3 +183,5 @@ procfs = { version = "0.18.0", default-features = false }
 [dev-dependencies]
 anyhow = "1.0.102"
 pretty_assertions = { version = "1.4.1", features = ["unstable"] }
+# Sumi patch 5: a time limit on a job_id_tests test that would otherwise hang.
+tokio = { version = "1.52.3", features = ["time"] }

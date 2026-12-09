@@ -39,6 +39,9 @@ unsafe_op_in_unsafe_fn = "deny"
 unused_attributes = "deny"
 unused_lifetimes = "deny"
 unused_macro_rules = "deny"
+# Sumi patch 2: Sumi's target (`target_os = "sumi"`) is not one rustc knows. Above the
+# groups' priority, as clippy asks of a lint that is in one (`future_incompatible`).
+unexpected_cfgs = { level = "warn", priority = 1, check-cfg = ['cfg(target_os, values("sumi"))'] }
 # For now we allow unknown lints so we can opt into warnings that don't exist on the
 # oldest toolchain we need to support.
 unknown_lints = { level = "allow", priority = -100 }

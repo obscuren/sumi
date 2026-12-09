@@ -3,11 +3,18 @@
 //! Fude is a thin Sumi layer over brush (`third_party/brush`): brush parses and
 //! runs the shell language, Fude chooses how the shell meets the OS through
 //! brush's `ShellExtensions` seam, and adds its own prompt, editor and builtins.
+//!
+//! One source tree for the Mac and Sumi (plan 7e): on the Mac Fude edits with reedline
+//! ([`editor`]) and starts programs through brush's own launcher; on Sumi ([`sumi`]) it edits
+//! with brush's `vt` editor on the session's terminal and starts programs through Sumi's.
+
+#![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 
 pub mod backend;
 pub mod builtins;
 pub mod capture;
 pub mod config;
+#[cfg(not(target_os = "sumi"))]
 pub mod editor;
 pub mod history;
 pub mod launcher;
@@ -15,16 +22,35 @@ pub mod narrow;
 pub mod prompt;
 pub mod stages;
 pub mod style;
+#[cfg(target_os = "sumi")]
+pub mod sumi;
+pub mod tasks;
 
 use brush_builtins::ShellBuilderExt as _;
-use brush_core::extensions::{DefaultErrorFormatter, DefaultProcessLauncher, ShellExtensionsImpl};
+#[cfg(not(target_os = "sumi"))]
+use brush_core::extensions::DefaultProcessLauncher;
+use brush_core::extensions::{DefaultErrorFormatter, ShellExtensionsImpl};
 
 /// The launcher Fude runs brush with on the host.
+#[cfg(not(target_os = "sumi"))]
 pub type HostLauncher = launcher::FudeLauncher<DefaultProcessLauncher>;
 
-/// The shell extensions Fude runs brush with on the host: brush's own
-/// launcher, wrapped in Fude's [`launcher::FudeLauncher`].
+/// The launcher Fude runs brush with on Sumi: Sumi's, wrapped in Fude's.
+#[cfg(target_os = "sumi")]
+pub type HostLauncher = launcher::FudeLauncher<sumi::SumiLauncher>;
+
+/// The shell extensions Fude runs brush with: the platform's launcher (brush's own on the
+/// host, [`sumi::SumiLauncher`] on Sumi), wrapped in Fude's [`launcher::FudeLauncher`]; on Sumi
+/// Fude's [`tasks::ThreadSpawner`] (rulings T2-I1, T2-I2), on the host brush's own spawner.
+#[cfg(not(target_os = "sumi"))]
 pub type FudeExtensions = ShellExtensionsImpl<DefaultErrorFormatter, HostLauncher>;
+
+/// The shell extensions Fude runs brush with: the platform's launcher (brush's own on the
+/// host, [`sumi::SumiLauncher`] on Sumi), wrapped in Fude's [`launcher::FudeLauncher`]; on Sumi
+/// Fude's [`tasks::ThreadSpawner`] (rulings T2-I1, T2-I2), on the host brush's own spawner.
+#[cfg(target_os = "sumi")]
+pub type FudeExtensions =
+    ShellExtensionsImpl<DefaultErrorFormatter, HostLauncher, tasks::ThreadSpawner>;
 
 /// A brush shell running with Fude's extensions.
 pub type FudeShell = brush_core::Shell<FudeExtensions>;
@@ -66,6 +92,13 @@ pub async fn build_shell<SE: brush_core::ShellExtensions>(
     build_shell_with(options, launcher, Vec::new()).await
 }
 
+/// The deepest function calls may nest: on Sumi [`sumi::FUNCTION_DEPTH_MAX`] (its threads'
+/// stacks are fixed, memory taken at their start); on the host unlimited, as bash's is.
+#[cfg(target_os = "sumi")]
+const FUNCTION_DEPTH_MAX: Option<usize> = Some(sumi::FUNCTION_DEPTH_MAX);
+#[cfg(not(target_os = "sumi"))]
+const FUNCTION_DEPTH_MAX: Option<usize> = None;
+
 /// Builds a Fude shell with the given launcher and extra builtins. bash's profile and rc files are
 /// never read; Fude's init file is loaded separately ([`config::load_init`]).
 ///
@@ -89,17 +122,15 @@ async fn build_shell_with<SE: brush_core::ShellExtensions>(
         .process_launcher(launcher)
         .default_builtins(brush_builtins::BuiltinSet::BashMode)
         .builtins(extra)
+        .maybe_max_function_call_depth(FUNCTION_DEPTH_MAX)
         .build()
         .await?;
     if options.interactive {
         // brush's own editor (the fallback) shows the same default prompt.
         let _ = shell.set_env_global("PS1", brush_core::ShellVariable::new(prompt::default_ps1()));
-        // Keep brush's own history file out of the user's home; Fude keeps its
-        // own history (with folders) next to it.
         if std::env::var_os("HISTFILE").is_none()
-            && let Some(dir) = history::default_path().and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            && let Some(file) = histfile()
         {
-            let file = dir.join("brush_history");
             let _ = shell.set_env_global(
                 "HISTFILE",
                 brush_core::ShellVariable::new(file.to_string_lossy().into_owned()),
@@ -107,4 +138,19 @@ async fn build_shell_with<SE: brush_core::ShellExtensions>(
         }
     }
     Ok(shell)
+}
+
+/// brush's own history file. On the host it is kept out of the user's home, next to Fude's own
+/// history (with folders), which reedline keeps. On Sumi brush's editor is the editor, so its
+/// history is Fude's: `~/.local/share/fude/history` (in `ramfsd`: gone at shutdown), its folder
+/// made if missing.
+fn histfile() -> Option<std::path::PathBuf> {
+    let path = history::default_path()?;
+    if cfg!(target_os = "sumi") {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        return Some(path);
+    }
+    Some(path.parent()?.join("brush_history"))
 }

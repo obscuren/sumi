@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use brush_core::ShellExtensions;
+use brush_core::extensions::TaskSpawner as _;
 use brush_core::openfiles::{OpenFile, OpenFiles};
 
 /// What a captured run produced.
@@ -77,7 +78,9 @@ pub async fn capture<SE: ShellExtensions>(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_reader = stop.clone();
-    let read = tokio::task::spawn_blocking(move || {
+    // Read on a thread of the shell's spawner: on Sumi one that cannot start is an error
+    // (ruling T2-I1), never a panic.
+    let read = shell.task_spawner().spawn_blocking(async move {
         let mut text = String::new();
         let mut lines = 0;
         let mut truncated = false;
@@ -103,15 +106,16 @@ pub async fn capture<SE: ShellExtensions>(
         // that keeps going (`yes`) stops.
         (text, truncated)
     });
+    let read = read.await;
 
     let mut out = Captured::default();
-    match tokio::time::timeout(timeout, read).await {
-        Ok(Ok((text, truncated))) => {
+    match within(timeout, read).await {
+        Some(Ok((text, truncated))) => {
             out.text = text;
             out.truncated = truncated;
         }
-        Ok(Err(_)) => {}
-        Err(_) => {
+        Some(Err(_)) => {}
+        None => {
             stop.store(true, Ordering::Relaxed);
             out.timed_out = true;
         }
@@ -123,10 +127,22 @@ pub async fn capture<SE: ShellExtensions>(
         run.abort();
     } else {
         // The output is complete (or cut off); give the run a moment to finish.
-        out.status = tokio::time::timeout(Duration::from_millis(500), run)
+        out.status = within(Duration::from_millis(500), run)
             .await
-            .ok()
             .and_then(Result::ok);
     }
     out
+}
+
+/// Waits for `future` for at most `limit`: its output, or `None` if the time ran out first.
+/// tokio's timers on the host; on Sumi, which has no tokio timers, the reactor's (ruling L7).
+async fn within<F: Future>(limit: Duration, future: F) -> Option<F::Output> {
+    #[cfg(not(target_os = "sumi"))]
+    {
+        tokio::time::timeout(limit, future).await.ok()
+    }
+    #[cfg(target_os = "sumi")]
+    {
+        crate::sumi::reactor::within(limit, future).await
+    }
 }

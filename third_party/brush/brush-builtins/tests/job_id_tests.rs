@@ -1,0 +1,383 @@
+//! Sumi patch 3: job IDs for a launcher's children, and job control of them through the
+//! embedder's job-control hook (`brush_core::jobcontrol`, Sumi patch 2).
+//!
+//! A launcher that starts processes the system doesn't (Sumi's, which spawns into jobs) gives
+//! each child the IDs it knows it by with `ChildProcess::with_id`; the shell then reports them
+//! (`jobs -l`, `$!`), groups a pipeline's stages under its leader's, and stops, continues and
+//! foregrounds them through the hook, never through the platform's signals.
+//!
+//! One hook serves the whole test binary (it's process-wide, as signals are); each test uses
+//! IDs of its own.
+
+#![cfg(test)]
+#![allow(clippy::panic_in_result_fn)]
+
+use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use anyhow::{Context as _, Result};
+use brush_builtins::{BuiltinSet, ShellBuilderExt as _};
+use brush_core::{
+    ExecutionResult,
+    extensions::{DefaultErrorFormatter, ProcessLauncher, ShellExtensionsImpl},
+    jobcontrol::{JobControl, JobTarget},
+    processes::{ChildProcess, LaunchRequest, ProcessGroup},
+};
+use std::future::Future;
+use std::pin::Pin;
+
+/// What the fake hook was asked, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Call {
+    Continue(JobTarget),
+    Foreground(Option<i32>),
+    Kill(JobTarget, String),
+}
+
+/// The test binary's job-control hook: it stops the processes it's told to at their start,
+/// and a continued process exits with 7. As the hook's contract asks, a continue or a kill
+/// reaches every process of a group and drops their stops not yet taken.
+#[derive(Default)]
+struct FakeControl {
+    /// Processes stopped and not yet asked about.
+    stops: Mutex<HashSet<i32>>,
+    /// The group each process is in, if any, by ID.
+    groups: Mutex<HashMap<i32, i32>>,
+    /// How to end each running process, by ID.
+    exits: Mutex<HashMap<i32, tokio::sync::oneshot::Sender<ExecutionResult>>>,
+    /// What it was asked, by the first process ID of each test.
+    calls: Mutex<Vec<Call>>,
+}
+
+impl FakeControl {
+    /// The processes `target` names: a group's members, or the one process.
+    fn members(&self, target: JobTarget) -> Vec<i32> {
+        match target {
+            JobTarget::Process(pid) => vec![pid],
+            JobTarget::Group(pgid) => self
+                .groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|(_, group)| **group == pgid)
+                .map(|(pid, _)| *pid)
+                .collect(),
+        }
+    }
+
+    /// Drops `target`'s pending stops and ends its processes with `status`.
+    fn end(&self, target: JobTarget, status: u8) {
+        for pid in self.members(target) {
+            self.stops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&pid);
+            let exit = self
+                .exits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&pid);
+            if let Some(exit) = exit {
+                let _ = exit.send(ExecutionResult::new(status));
+            }
+        }
+    }
+
+    fn calls_about(&self, pid: i32) -> Vec<Call> {
+        let calls = self
+            .calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        calls
+            .iter()
+            .filter(|c| match c {
+                Call::Continue(JobTarget::Process(p) | JobTarget::Group(p))
+                | Call::Kill(JobTarget::Process(p) | JobTarget::Group(p), _) => *p == pid,
+                Call::Foreground(p) => *p == Some(pid),
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+impl JobControl for FakeControl {
+    fn stop_notification(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        // Stops are made at spawn, before any wait: never one to wait for.
+        Box::pin(std::future::pending())
+    }
+
+    fn take_stop(&self, pid: i32) -> bool {
+        self.stops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&pid)
+    }
+
+    fn continue_processes(&self, target: JobTarget) -> Result<(), brush_core::Error> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Call::Continue(target));
+        self.end(target, 7);
+        Ok(())
+    }
+
+    fn kill(
+        &self,
+        target: JobTarget,
+        signal: brush_core::traps::TrapSignal,
+    ) -> Result<(), brush_core::Error> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Call::Kill(target, signal.to_string()));
+        self.end(target, 143);
+        Ok(())
+    }
+
+    fn move_to_foreground(&self, pgid: Option<i32>) -> Result<(), brush_core::Error> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Call::Foreground(pgid));
+        Ok(())
+    }
+}
+
+/// The hook, installed once for the whole binary.
+fn control() -> Arc<FakeControl> {
+    static CONTROL: OnceLock<Arc<FakeControl>> = OnceLock::new();
+    CONTROL
+        .get_or_init(|| {
+            let control = Arc::new(FakeControl::default());
+            brush_core::jobcontrol::set_job_control(control.clone());
+            control
+        })
+        .clone()
+}
+
+/// Gives each process it starts the next ID from its first; a program named `./stops` is
+/// stopped at its start, any other exits with 0 at once.
+#[derive(Clone, Default)]
+struct IdLauncher {
+    next: Arc<Mutex<i32>>,
+    groups: Arc<Mutex<Vec<ProcessGroup>>>,
+}
+
+impl IdLauncher {
+    fn new(first: i32) -> Self {
+        Self {
+            next: Arc::new(Mutex::new(first)),
+            groups: Arc::default(),
+        }
+    }
+}
+
+impl ProcessLauncher for IdLauncher {
+    fn spawn(&self, request: LaunchRequest) -> Result<ChildProcess, std::io::Error> {
+        let control = control();
+        let pid = {
+            let mut next = self
+                .next
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?;
+            let pid = *next;
+            *next += 1;
+            pid
+        };
+        self.groups
+            .lock()
+            .map_err(|_| std::io::Error::other("poisoned"))?
+            .push(request.process_group);
+        let pgid = match request.process_group {
+            ProcessGroup::Join(pgid) => Some(pgid),
+            ProcessGroup::New { .. } | ProcessGroup::NewSession => Some(pid),
+            // `Inherit`: the shell's group, which isn't the launcher's to name.
+            _ => None,
+        };
+        if let Some(pgid) = pgid {
+            control
+                .groups
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?
+                .insert(pid, pgid);
+        }
+        let (exit, exited) = tokio::sync::oneshot::channel();
+        if request.program.ends_with("stops") {
+            control
+                .exits
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?
+                .insert(pid, exit);
+            control
+                .stops
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?
+                .insert(pid);
+        } else {
+            let _ = exit.send(ExecutionResult::success());
+        }
+        let future = async move { exited.await.map_err(std::io::Error::other) };
+        Ok(ChildProcess::from_future(future).with_id(pid, pgid))
+    }
+
+    fn exec(&self, _request: LaunchRequest) -> std::io::Error {
+        std::io::ErrorKind::Unsupported.into()
+    }
+}
+
+type Host = ShellExtensionsImpl<DefaultErrorFormatter, IdLauncher>;
+
+/// Runs `script` with job control on, in a shell that launches with `launcher`; the shell and
+/// what the script wrote to its standard output and its standard error (where the shell says
+/// a job stopped).
+async fn run(
+    launcher: &IdLauncher,
+    script: &str,
+) -> Result<(brush_core::Shell<Host>, String, String)> {
+    control();
+    let mut shell = brush_core::Shell::builder_with_extensions::<Host>()
+        .default_builtins(BuiltinSet::BashMode)
+        .process_launcher(launcher.clone())
+        .build()
+        .await?;
+    shell.options_mut().enable_job_control = true;
+    let (mut reader, writer) = std::io::pipe()?;
+    let _ = shell.open_files_mut().set_fd(1, writer.into());
+    let (mut err_reader, err_writer) = std::io::pipe()?;
+    let _ = shell.open_files_mut().set_fd(2, err_writer.into());
+
+    let params = shell.default_exec_params();
+    let _ = shell
+        .run_string(script, &brush_core::SourceInfo::default(), &params)
+        .await?;
+
+    // The shell's write ends go, so the reads end.
+    let _ = shell.open_files_mut().remove_fd(1);
+    let _ = shell.open_files_mut().remove_fd(2);
+    drop(params);
+    let mut out = String::new();
+    reader.read_to_string(&mut out)?;
+    let mut err = String::new();
+    err_reader.read_to_string(&mut err)?;
+    Ok((shell, out, err))
+}
+
+/// A stopped child with ID 4242 is shown by `jobs -l` and is `$!` (the current job's).
+#[tokio::test]
+async fn child_with_id_reported_in_jobs() -> Result<()> {
+    let launcher = IdLauncher::new(4242);
+    let (_, out, err) = run(&launcher, "./stops 9\njobs -l\necho \"bang=$!\"").await?;
+    assert!(err.contains("Stopped\t./stops 9"), "{err:?}");
+
+    let mut lines = out.lines();
+    let jobs = lines.next().context("no jobs line")?;
+    assert_eq!(jobs, "[1]+  4242 Stopped\t./stops 9");
+    assert_eq!(lines.next(), Some("bang=4242"));
+
+    Ok(())
+}
+
+/// A pipeline's later stages join the group its first stage leads, by the ID its launcher
+/// gave it (`ProcessGroup::Join(pgid)`, ruling L4).
+#[tokio::test]
+async fn later_stage_joins_leader_group() -> Result<()> {
+    let launcher = IdLauncher::new(5100);
+    let _ = run(&launcher, "./a | ./b | ./c").await?;
+
+    let groups = launcher
+        .groups
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned"))?
+        .clone();
+    assert!(
+        matches!(groups.first(), Some(ProcessGroup::New { .. })),
+        "{groups:?}"
+    );
+    assert_eq!(
+        groups[1..],
+        [ProcessGroup::Join(5100), ProcessGroup::Join(5100)]
+    );
+
+    Ok(())
+}
+
+/// `fg %1` gives a stopped launcher child's group the terminal and continues it through the
+/// hook (never the platform's signals), then waits for it: its status is the shell's.
+#[tokio::test]
+async fn fg_continues_a_launched_child_through_the_hook() -> Result<()> {
+    let launcher = IdLauncher::new(6300);
+    let (shell, ..) = run(&launcher, "./stops\nfg %1").await?;
+
+    assert_eq!(
+        control().calls_about(6300),
+        [
+            Call::Foreground(Some(6300)),
+            Call::Continue(JobTarget::Group(6300))
+        ]
+    );
+    assert_eq!(shell.last_exit_status(), 7);
+
+    Ok(())
+}
+
+/// `bg %1` continues a stopped launcher child through the hook (without the terminal), and
+/// `wait %1` waits for it through its own future.
+#[tokio::test]
+async fn wait_for_a_launched_job_by_its_spec() -> Result<()> {
+    let launcher = IdLauncher::new(7400);
+    let (shell, ..) = run(&launcher, "./stops\nbg %1\nwait %1").await?;
+
+    assert_eq!(
+        control().calls_about(7400),
+        [Call::Continue(JobTarget::Group(7400))]
+    );
+    assert_eq!(shell.last_exit_status(), 7);
+
+    Ok(())
+}
+
+/// `fg %1` on a stopped two-stage pipeline continues its group through the hook, and the job
+/// runs to its end: the hook drops each continued process's pending stop (here the second
+/// stage's, which the stop of the first left untaken), so the job doesn't stop again at once.
+#[tokio::test]
+async fn fg_runs_a_stopped_pipeline_to_its_end() -> Result<()> {
+    let launcher = IdLauncher::new(8500);
+    let (shell, ..) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run(&launcher, "./stops | ./stops\nfg %1"),
+    )
+    .await
+    .context("`fg %1` did not finish")??;
+
+    assert_eq!(
+        control().calls_about(8500),
+        [
+            Call::Foreground(Some(8500)),
+            Call::Continue(JobTarget::Group(8500))
+        ]
+    );
+    assert_eq!(shell.last_exit_status(), 7);
+
+    Ok(())
+}
+
+/// `kill %1` asks the hook to end a stopped launcher child's group, with the signal named,
+/// then continues it (as bash does a stopped job, so it can act on the signal).
+#[tokio::test]
+async fn kill_reaches_a_launched_job_through_the_hook() -> Result<()> {
+    let launcher = IdLauncher::new(9600);
+    let (shell, ..) = run(&launcher, "./stops\nkill %1").await?;
+
+    assert_eq!(shell.last_exit_status(), 0);
+    assert_eq!(
+        control().calls_about(9600),
+        [
+            Call::Kill(JobTarget::Group(9600), "SIGTERM".into()),
+            Call::Continue(JobTarget::Group(9600))
+        ]
+    );
+
+    Ok(())
+}

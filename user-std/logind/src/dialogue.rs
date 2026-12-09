@@ -23,9 +23,10 @@
 //!   are echoed (the terminal applies `SET_MODES` in order with its input); the password
 //!   prompt is printed only once echo is off, so a user who waits for it is never echoed.
 //! - **Ctrl+C** (an interrupt event: the dialogue keeps `keys_as_events`) while a name or a
-//!   password is asked clears the dialogue: echo on, the prompt again. While a password is being
-//!   checked, or during the delay, it changes nothing: the check runs to its end and the delay
-//!   is never cut short.
+//!   password is asked clears the dialogue: echo on, the screen and its scrollback cleared
+//!   ([`CLEAR`], final re-review N3), the prompt again. While a password is being checked, or
+//!   during the delay, it changes nothing: the check runs to its end and the delay is never cut
+//!   short. There is no idle timeout at `password: ` (a follow-up).
 //!
 //! The mark (invariant D8) is `login` exactly while the dialogue holds the console's input:
 //! from its start until a session starts (Review Focus 3); nothing after that sets it again.
@@ -38,9 +39,10 @@ pub const LOGIN_PROMPT: &str = "sumi login: ";
 pub const PASSWORD_PROMPT: &str = "password: ";
 /// What a refused login prints (after [`DELAY_NS`]).
 pub const INCORRECT: &str = "login incorrect\n";
-/// What clears the screen and its scrollback before [`INCORRECT`] (final review M2): the
-/// reset `consoled` does at a hang-up. What was typed, a password at the name prompt perhaps,
-/// is not left for the next person at the console.
+/// What clears the screen and its scrollback before [`INCORRECT`] (final review M2), and on
+/// Ctrl+C at either prompt (final re-review N3): the reset `consoled` does at a hang-up. What
+/// was typed, a password at the name prompt perhaps, is not left for the next person at the
+/// console.
 pub const CLEAR: &str = "\x1b[H\x1b[2J\x1b[3J";
 /// What a login past [`SESSIONS_MAX`] prints.
 pub const TOO_MANY: &str = "too many sessions\n";
@@ -75,6 +77,25 @@ pub struct Account {
     pub groups: Vec<u32>,
     pub home: String,
     pub shell: String,
+}
+
+impl Account {
+    /// The start-up environment of the account's shell, in front on the dialogue's job
+    /// `tty_job`: who and where it is, its terminal, and that job's number as `SUMI_TTY_JOB`
+    /// (plan 7e ruling L12: the shell edits on that job, and puts it in front again after a
+    /// pipeline; Fude takes it out of what its children get).
+    pub fn shell_environment(&self, tty_job: u32) -> Vec<(&'static str, String)> {
+        vec![
+            ("HOME", self.home.clone()),
+            ("USER", self.name.clone()),
+            ("LOGNAME", self.name.clone()),
+            ("SHELL", self.shell.clone()),
+            ("PATH", "/boot/bin".into()),
+            ("TERM", "xterm-256color".into()),
+            ("COLORTERM", "truecolor".into()),
+            ("SUMI_TTY_JOB", tty_job.to_string()),
+        ]
+    }
 }
 
 /// A password as typed: cleared when dropped, and never shown by `Debug`.
@@ -257,15 +278,17 @@ impl Dialogue {
                     ],
                 )
             }
+            // What was typed (a password at the name prompt, perhaps) is cleared from the
+            // screen, as after a refusal (final re-review N3).
             (State::Name, Input::Interrupt) => (
                 State::Name,
-                vec![Action::Write("\n"), Action::Write(LOGIN_PROMPT)],
+                vec![Action::Write(CLEAR), Action::Write(LOGIN_PROMPT)],
             ),
             (State::Password { .. }, Input::Interrupt) => (
                 State::Name,
                 vec![
                     Action::Echo(true),
-                    Action::Write("\n"),
+                    Action::Write(CLEAR),
                     Action::Write(LOGIN_PROMPT),
                 ],
             ),
@@ -339,6 +362,27 @@ mod tests {
             home: "/home/test".into(),
             shell: "/boot/bin/sessiontest".into(),
         }
+    }
+
+    /// The shell's start-up environment: 7d's variables, and the number of the dialogue's job,
+    /// which the shell is in front as (plan 7e ruling L12): Fude edits on that job.
+    #[test]
+    fn the_shell_learns_its_job() {
+        let env = account().shell_environment(7);
+        let get = |k: &str| {
+            env.iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("SUMI_TTY_JOB"), Some("7"));
+        assert_eq!(get("HOME"), Some("/home/test"));
+        assert_eq!(get("USER"), Some("test"));
+        assert_eq!(get("LOGNAME"), Some("test"));
+        assert_eq!(get("SHELL"), Some("/boot/bin/sessiontest"));
+        assert_eq!(get("PATH"), Some("/boot/bin"));
+        assert_eq!(get("TERM"), Some("xterm-256color"));
+        assert_eq!(get("COLORTERM"), Some("truecolor"));
+        assert_eq!(env.len(), 8, "{env:?}");
     }
 
     /// A dialogue on console 2 asking for `test`'s password.
@@ -542,7 +586,7 @@ mod tests {
             a,
             vec![
                 Action::Echo(true),
-                Action::Write("\n"),
+                Action::Write(CLEAR),
                 Action::Write(LOGIN_PROMPT)
             ]
         );
@@ -556,7 +600,7 @@ mod tests {
         d.step(Input::Start);
         assert_eq!(
             d.step(Input::Interrupt),
-            vec![Action::Write("\n"), Action::Write(LOGIN_PROMPT)]
+            vec![Action::Write(CLEAR), Action::Write(LOGIN_PROMPT)]
         );
         // While a password is checked it changes nothing: the answer still counts.
         let mut d = at_password();
@@ -573,6 +617,22 @@ mod tests {
         // Before the start, and after a session started, it is not the dialogue's.
         assert_eq!(Dialogue::new(2).step(Input::Interrupt), vec![]);
         assert_eq!(d.step(Input::Interrupt), vec![]);
+    }
+
+    /// Ctrl+C at either prompt clears the screen and its scrollback before the prompt comes
+    /// again (final re-review N3): a password typed at `sumi login: `, or half a password, is
+    /// not left on the screen for the next person at the console.
+    #[test]
+    fn interrupt_clears_the_screen() {
+        let mut d = Dialogue::new(2);
+        d.step(Input::Start);
+        let a = d.step(Input::Interrupt);
+        assert_eq!(writes(&a), vec![CLEAR, LOGIN_PROMPT], "{a:?}");
+        let mut d = at_password();
+        let a = d.step(Input::Interrupt);
+        assert_eq!(writes(&a), vec![CLEAR, LOGIN_PROMPT], "{a:?}");
+        // Echo is back on before anything is written.
+        assert_eq!(a.first(), Some(&Action::Echo(true)), "{a:?}");
     }
 
     /// The mark is `login` from before the first prompt until the session starts, `none` before

@@ -56,6 +56,8 @@ pub struct Term {
     pub stderr: Handle,
     /// The job connection.
     pub tty: Handle,
+    /// The job's number (`JobOpened`), which the shell is told (plan 7e ruling L12).
+    pub job: u32,
 }
 
 /// A console handed over (one handover: a new one is a new `Console`).
@@ -250,6 +252,7 @@ impl Logind {
                             stdout: handles[1],
                             stderr: handles[2],
                             tty: handles[3],
+                            job: j.job,
                         });
                         let key = c.key(K_JOB);
                         let watched =

@@ -14,10 +14,11 @@
 //! and [`START_FRAMES`] and [`START_KERNEL_BYTES`] reserved), and each session's job is made
 //! inside a free slot. A slot's reserve is claimed when it is made and stays its own: another
 //! session's growth cannot spend it, so a free console can always start its session's probe
-//! and its shell's leaf (whose reserve it holds), however full the pool is. `logind`'s job
-//! reserves its own share and the five starts at its parent ([`RESERVE_FRAMES`],
-//! [`RESERVE_KERNEL_BYTES`], pinned to its config by `tests/budget.rs`), so the slots are
-//! made within it. What a session runs past its start draws on the pool like any app.
+//! and its shell's leaf (whose reserve it holds), however full the pool is, while `logind`
+//! runs (a restart of `logind` makes its slots, and claims their reserves, again from the
+//! pool). `logind`'s job reserves its own share and the five starts at its parent
+//! ([`RESERVE_FRAMES`], [`RESERVE_KERNEL_BYTES`], pinned to its config by `tests/budget.rs`),
+//! so the slots are made within it. What a session runs past its start draws on the pool like any app.
 //!
 //! `OWN` is sized from a measurement of the `std` binary under load: in the login boot (five
 //! consoles handed over, two sessions, a `dispd` restart and its reattachments), `logind`'s
@@ -38,16 +39,20 @@ pub const SESSION_PRIORITY: u64 = 16;
 pub const MEASURED_FRAMES: u64 = 165;
 pub const MEASURED_KERNEL_BYTES: u64 = 48 << 10;
 /// The most pages a program it spawns takes as a memory object (the probe, `logind` itself,
-/// is 95 pages; the test shell about the same): 1 MiB.
-pub const PROGRAM_PAGES_MAX: u64 = 256;
+/// is 95 pages; `sessiontest` about the same; Fude, the largest shell, 796 at plan 7e Task 2,
+/// with room to grow): 4 MiB.
+pub const PROGRAM_PAGES_MAX: u64 = 1024;
 /// The deposit of a session's view (`nsd` refuses a view larger than 16 pages).
 pub const VIEW_PAGES: u64 = 16;
 /// `logind`'s own share of its job: frames.
-pub const OWN_FRAMES: u64 = 2048;
-/// `logind`'s own share of its job: kernel bytes.
-pub const OWN_KERNEL_BYTES: u64 = 2 << 20;
-/// The shell's leaf job's reserves (decided: as a supervisor's own leaf).
-pub const SHELL_RESERVE_FRAMES: u64 = 512;
+pub const OWN_FRAMES: u64 = 4608;
+/// `logind`'s own share of its job: kernel bytes (4.5 MiB).
+pub const OWN_KERNEL_BYTES: u64 = 4608 << 10;
+/// The shell's leaf job's reserves: Fude's start (plan 7e ruling L29), measured in the fude
+/// boot as its session's use at the first prompt (1181 frames: its 796 pages of program, its
+/// interpreter's 1 MiB stack, its heap; 41 248 kernel bytes), plus 25 %; the kernel bytes stay
+/// a supervisor's own leaf's (decided), above what Fude takes.
+pub const SHELL_RESERVE_FRAMES: u64 = 1480;
 pub const SHELL_RESERVE_KERNEL_BYTES: u64 = 256 << 10;
 /// What a session's probe may hold while it runs beside the shell's leaf (a process of
 /// `logind`'s program, whose image is `logind`'s memory object: its stack, page tables, data

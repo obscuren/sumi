@@ -370,7 +370,14 @@ mod tests {
             Some(vec![1001]),
             "guest is no admin"
         );
-        for name in ["test", "guest"] {
+        // Ruling L24(b): `shelltest`, whose shell is Fude, in `admin` (plan 7e).
+        let s = loaded.user_by_name("shelltest").unwrap();
+        assert_eq!(
+            (s.uid, s.gid, s.home.as_str(), s.shell.as_str()),
+            (1002, 1002, "/home/shelltest", "/boot/bin/fude")
+        );
+        assert_eq!(loaded.groups_of(1002), Some(vec![1002, 10]));
+        for name in ["test", "guest", "shelltest"] {
             assert!(sumi_accounts::verify(
                 loaded.hash_of(name).unwrap(),
                 b"sumi-test-password"

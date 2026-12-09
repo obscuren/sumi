@@ -367,6 +367,133 @@ pub fn build(
     Ok(root.join("target/user-std/x86_64-unknown-sumi/release"))
 }
 
+/// Where Fude and brush are built for Sumi: `target/fude-sumi`, its own `std` build (plan 7e).
+const FUDE_TARGET_DIR: &str = "target/fude-sumi";
+/// What `cargo xtask fude-check` checks for Sumi, in `third_party/brush` (plan 7e Task 1):
+/// brush's `sumi` platform branch and the builtins Fude uses.
+const FUDE_CHECK_PACKAGES: [&str; 2] = ["brush-core", "brush-builtins"];
+/// The `RUSTFLAGS` of every Sumi build of brush or Fude: `getrandom` (through `rand`, for
+/// `$RANDOM`) has no Sumi backend of its own, and refuses an unknown OS at compile time unless
+/// told which to use; Fude defines the custom one over `random_get` (ruling L2).
+const FUDE_RUSTFLAGS: &str = "--cfg getrandom_backend=\"custom\"";
+
+/// The cargo command that checks brush's crates for `x86_64-unknown-sumi` with `toolchain`
+/// (`cargo xtask fude-check`): offline (every crate is in the cache, plan 7e), into
+/// [`FUDE_TARGET_DIR`]. `rustup run` overrides brush's own `rust-toolchain.toml`.
+fn cargo_check_brush(root: &Path, toolchain: &Toolchain) -> Command {
+    let mut cmd = Command::new("rustup");
+    cmd.current_dir(root.join("third_party/brush"))
+        .args(["run", &toolchain.nightly, "cargo", "check", "--offline"])
+        .arg("-Zjson-target-spec")
+        .args([
+            "-Zbuild-std=std,panic_abort",
+            "-Zbuild-std-features=compiler-builtins-mem",
+        ])
+        .args(["--release", "--target"])
+        .arg(root.join(OVERLAY).join("x86_64-unknown-sumi.json"))
+        .arg("--target-dir")
+        .arg(root.join(FUDE_TARGET_DIR));
+    for p in FUDE_CHECK_PACKAGES {
+        cmd.args(["-p", p]);
+    }
+    cmd.env("RUSTC", toolchain.rustc())
+        .env("RUSTFLAGS", FUDE_RUSTFLAGS)
+        // The stable toolchain's, from `cargo xtask`: not for this cargo.
+        .env_remove("CARGO")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    cmd
+}
+
+/// Fude's manifest, relative to the repository root.
+const FUDE_MANIFEST: &str = "fude/Cargo.toml";
+
+/// The cargo command that checks Fude for `x86_64-unknown-sumi` with `toolchain` (`cargo xtask
+/// fude-check`, plan 7e Task 2): as [`cargo_check_brush`], on Fude's own workspace.
+fn cargo_check_fude(root: &Path, toolchain: &Toolchain) -> Command {
+    let mut cmd = Command::new("rustup");
+    cmd.current_dir(root)
+        .args(["run", &toolchain.nightly, "cargo", "check", "--offline"])
+        .arg("-Zjson-target-spec")
+        .args([
+            "-Zbuild-std=std,panic_abort",
+            "-Zbuild-std-features=compiler-builtins-mem",
+        ])
+        .args(["--release", "--target"])
+        .arg(root.join(OVERLAY).join("x86_64-unknown-sumi.json"))
+        .arg("--manifest-path")
+        .arg(root.join(FUDE_MANIFEST))
+        .arg("--target-dir")
+        .arg(root.join(FUDE_TARGET_DIR))
+        .env("RUSTC", toolchain.rustc())
+        .env("RUSTFLAGS", FUDE_RUSTFLAGS)
+        .env_remove("CARGO")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    cmd
+}
+
+/// `cargo xtask fude-check`: checks that brush's crates (plan 7e Task 1) and Fude (Task 2)
+/// build for Sumi.
+pub fn fude_check(root: &Path) -> Result<(), String> {
+    let toolchain = ensure(root)?;
+    run(&mut cargo_check_brush(root, &toolchain))?;
+    run(&mut cargo_check_fude(root, &toolchain))
+}
+
+/// The cargo command that builds Fude for `x86_64-unknown-sumi` with `toolchain` (plan 7e
+/// Task 2): offline, into [`FUDE_TARGET_DIR`], linked at `0x400000` by `user-std.ld` as every
+/// `std` program is, with `getrandom`'s custom backend ([`FUDE_RUSTFLAGS`]). Fude is the
+/// largest program a session starts, and a spawn copies the whole ELF (into the starter's
+/// kernel heap, and into the child's memory), so it is built small: optimised for size, as one
+/// unit, whole-program (LTO), without symbols or debuginfo (8.3 MB as `user-std`'s release
+/// profile builds it; 3.3 MB so at its first build, 3.7 MB at `opt-level = "s"`).
+fn cargo_build_fude(root: &Path, toolchain: &Toolchain) -> Command {
+    let script = root.join(OVERLAY).join("user-std.ld");
+    let mut cmd = Command::new("rustup");
+    cmd.current_dir(root)
+        .args(["run", &toolchain.nightly, "cargo", "build", "--offline"])
+        .arg("-Zjson-target-spec")
+        .args([
+            "-Zbuild-std=std,panic_abort",
+            "-Zbuild-std-features=compiler-builtins-mem",
+        ])
+        .args(["--release", "--target"])
+        .arg(root.join(OVERLAY).join("x86_64-unknown-sumi.json"))
+        .arg("--manifest-path")
+        .arg(root.join(FUDE_MANIFEST))
+        .arg("--target-dir")
+        .arg(root.join(FUDE_TARGET_DIR))
+        .env("RUSTC", toolchain.rustc())
+        .env(
+            "RUSTFLAGS",
+            format!("-C link-arg=-T{} {FUDE_RUSTFLAGS}", script.display()),
+        )
+        .env("CARGO_PROFILE_RELEASE_DEBUG", "false")
+        .env("CARGO_PROFILE_RELEASE_STRIP", "symbols")
+        .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "z")
+        .env("CARGO_PROFILE_RELEASE_LTO", "fat")
+        .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1")
+        // The stable toolchain's, from `cargo xtask`: not for this cargo.
+        .env_remove("CARGO")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    cmd
+}
+
+/// The folder Fude's Sumi build puts its ELF in.
+fn fude_out(root: &Path) -> PathBuf {
+    root.join(FUDE_TARGET_DIR)
+        .join("x86_64-unknown-sumi/release")
+}
+
+/// Builds Fude for Sumi (plan 7e Task 2; [`cargo_build_fude`]); returns the folder its ELF,
+/// `fude`, is in.
+pub fn build_fude(root: &Path, toolchain: &Toolchain) -> Result<PathBuf, String> {
+    run(&mut cargo_build_fude(root, toolchain))?;
+    Ok(fude_out(root))
+}
+
 /// The packages of the `user-std` workspace manifest `manifest`'s `default-members` (the
 /// host-testable libraries), by directory name, which is the package name there. Comments
 /// and blank entries are skipped; no `default-members` is none.
@@ -454,6 +581,165 @@ mod tests {
         ));
         assert!(!m.contains("profile"));
         assert!(crates_manifest("[workspace]\n").is_err());
+    }
+
+    /// `fude-check` checks brush-core and brush-builtins for Sumi offline, with `getrandom`'s
+    /// custom backend, into Fude's target folder, with the toolchain copy's `rustc`.
+    #[test]
+    fn fude_check_checks_brush_for_sumi_offline() {
+        let root = Path::new("/repo");
+        let toolchain = Toolchain {
+            nightly: "nightly-2026-12-01".into(),
+            sysroot: PathBuf::from("/repo/target/sumi/toolchain/copy"),
+        };
+        let cmd = cargo_check_brush(root, &toolchain);
+        assert_eq!(cmd.get_program(), "rustup");
+        assert_eq!(
+            cmd.get_current_dir(),
+            Some(Path::new("/repo/third_party/brush"))
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args[..5],
+            ["run", "nightly-2026-12-01", "cargo", "check", "--offline"]
+        );
+        let after = |flag: &str| {
+            let i = args.iter().position(|a| a == flag).expect(flag);
+            args[i + 1].clone()
+        };
+        assert_eq!(
+            after("--target"),
+            "/repo/third_party/rust-std-sumi/x86_64-unknown-sumi.json"
+        );
+        assert_eq!(after("--target-dir"), "/repo/target/fude-sumi");
+        let packages: Vec<&String> = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(f, _)| *f == "-p")
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(packages, ["brush-core", "brush-builtins"]);
+        assert!(args.contains(&"-Zbuild-std=std,panic_abort".to_string()));
+        let env: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(env.contains(&(
+            "RUSTFLAGS".into(),
+            Some("--cfg getrandom_backend=\"custom\"".into())
+        )));
+        assert!(env.contains(&(
+            "RUSTC".into(),
+            Some("/repo/target/sumi/toolchain/copy/bin/rustc".into())
+        )));
+        assert!(env.contains(&("RUSTUP_TOOLCHAIN".into(), None)));
+    }
+
+    /// The arguments and environment of `cmd`, as strings.
+    fn parts(cmd: &Command) -> (Vec<String>, Vec<(String, Option<String>)>) {
+        let args = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let env = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        (args, env)
+    }
+
+    fn toolchain() -> Toolchain {
+        Toolchain {
+            nightly: "nightly-2026-12-01".into(),
+            sysroot: PathBuf::from("/repo/target/sumi/toolchain/copy"),
+        }
+    }
+
+    /// Plan 7e Task 2: `fude-check` checks Fude for Sumi too, offline, in its own target
+    /// folder, with `getrandom`'s custom backend.
+    #[test]
+    fn fude_check_checks_fude_too() {
+        let root = Path::new("/repo");
+        let cmd = cargo_check_fude(root, &toolchain());
+        assert_eq!(cmd.get_program(), "rustup");
+        assert_eq!(cmd.get_current_dir(), Some(root));
+        let (args, env) = parts(&cmd);
+        assert_eq!(
+            args[..5],
+            ["run", "nightly-2026-12-01", "cargo", "check", "--offline"]
+        );
+        let after = |flag: &str| {
+            let i = args.iter().position(|a| a == flag).expect(flag);
+            args[i + 1].clone()
+        };
+        assert_eq!(after("--manifest-path"), "/repo/fude/Cargo.toml");
+        assert_eq!(after("--target-dir"), "/repo/target/fude-sumi");
+        assert!(env.contains(&(
+            "RUSTFLAGS".into(),
+            Some("--cfg getrandom_backend=\"custom\"".into())
+        )));
+        assert!(env.contains(&("RUSTUP_TOOLCHAIN".into(), None)));
+    }
+
+    /// Plan 7e Task 2: Fude is built for Sumi offline, linked as every `std` program is, with
+    /// `getrandom`'s custom backend, and small (its ELF is the largest program a session
+    /// starts: optimised for size, one unit, whole-program, no symbols).
+    #[test]
+    fn fude_builds_for_sumi_small() {
+        let root = Path::new("/repo");
+        let cmd = cargo_build_fude(root, &toolchain());
+        assert_eq!(cmd.get_program(), "rustup");
+        let (args, env) = parts(&cmd);
+        assert_eq!(
+            args[..5],
+            ["run", "nightly-2026-12-01", "cargo", "build", "--offline"]
+        );
+        let after = |flag: &str| {
+            let i = args.iter().position(|a| a == flag).expect(flag);
+            args[i + 1].clone()
+        };
+        assert_eq!(after("--manifest-path"), "/repo/fude/Cargo.toml");
+        assert_eq!(after("--target-dir"), "/repo/target/fude-sumi");
+        assert_eq!(
+            after("--target"),
+            "/repo/third_party/rust-std-sumi/x86_64-unknown-sumi.json"
+        );
+        assert!(args.contains(&"--release".to_string()));
+        assert!(args.contains(&"-Zbuild-std=std,panic_abort".to_string()));
+        let get = |k: &str| {
+            env.iter()
+                .find(|(n, _)| n == k)
+                .and_then(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("{k} not set"))
+        };
+        assert_eq!(
+            get("RUSTFLAGS"),
+            "-C link-arg=-T/repo/third_party/rust-std-sumi/user-std.ld --cfg getrandom_backend=\"custom\""
+        );
+        assert_eq!(get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "z");
+        assert_eq!(get("CARGO_PROFILE_RELEASE_LTO"), "fat");
+        assert_eq!(get("CARGO_PROFILE_RELEASE_CODEGEN_UNITS"), "1");
+        assert_eq!(get("CARGO_PROFILE_RELEASE_STRIP"), "symbols");
+        assert_eq!(get("CARGO_PROFILE_RELEASE_DEBUG"), "false");
+        assert_eq!(get("RUSTC"), "/repo/target/sumi/toolchain/copy/bin/rustc");
+        assert!(env.contains(&("CARGO".into(), None)));
+        assert_eq!(
+            fude_out(root),
+            Path::new("/repo/target/fude-sumi/x86_64-unknown-sumi/release")
+        );
     }
 
     #[test]

@@ -271,6 +271,10 @@ impl Console {
                 Ok(f) => match self.jobs.set_front(f.job) {
                     Ok(outs) => {
                         self.apply(outs);
+                        // A test image's line: a boot may type only once a job is in front.
+                        if self.log_frames && f.job != 0 {
+                            self.say(format_args!("job {} in front", f.job));
+                        }
                         status_reply(&header, OK)
                     }
                     Err(r) => status_reply(&header, refused(r)),
@@ -388,7 +392,11 @@ impl Console {
             term::SET_MODES => match SetModes::decode(msg) {
                 Ok(m) => {
                     let status = match self.jobs.set_modes(job, to_term(m.modes)) {
-                        Ok(()) => OK,
+                        Ok(outs) => {
+                            // The line typed so far, handed on (ruling L13).
+                            self.apply(outs);
+                            OK
+                        }
                         Err(r) => refused(r),
                     };
                     status_reply(&header, status)

@@ -3,6 +3,9 @@
 # the owner's conf/accounts.local. One user per line:
 #   name:uid:gid:full name:shell:groups:password
 # `test` is in `admin`; `guest` is not, for refusals. Their shell is the login boot's
-# `sessiontest` (plan 7d Task 4), until the real shell comes (plan 7e).
+# `sessiontest` (plan 7d Task 4), whose cases need to be the shell itself. `shelltest` (plan 7e,
+# ruling L24) logs in to Fude, the real shell, in the fude boot; it is in `admin` for `devctl`
+# and `sudo`.
 test:1000:1000:Test User:/boot/bin/sessiontest:test,admin:sumi-test-password
 guest:1001:1001:Guest:/boot/bin/sessiontest:guest:sumi-test-password
+shelltest:1002:1002:Shell Test:/boot/bin/fude:shelltest,admin:sumi-test-password

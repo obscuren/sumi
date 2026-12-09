@@ -634,3 +634,56 @@ fn homes_for_root_and_every_person() {
     let names: Vec<&str> = files::with_homes(&users).map(|u| u.name.as_str()).collect();
     assert_eq!(names, ["root", "test", "far"]);
 }
+
+/// What [`read_password_line`] reads from `input`, then from the rest of it.
+fn password_lines(input: &[u8]) -> Vec<Result<Vec<u8>, &'static str>> {
+    let mut bytes = input.iter().map(|&b| Ok::<u8, ()>(b));
+    let mut out = Vec::new();
+    loop {
+        match read_password_line(&mut bytes) {
+            Ok(PasswordLine::Line(line)) => {
+                // The buffer is the one made up front, never grown (final re-review N5).
+                assert_eq!(line.capacity(), PASSWORD_MAX + 2);
+                out.push(Ok(line.to_vec()));
+            }
+            Ok(PasswordLine::TooLong) => out.push(Err("too long")),
+            Ok(PasswordLine::End) => return out,
+            Err(()) => unreachable!(),
+        }
+    }
+}
+
+/// Final re-review N5: `passwd` reads a password into one buffer of [`PASSWORD_MAX`] + 2
+/// bytes that never grows (a grown buffer frees its earlier copy unzeroed). A longer line is
+/// read to its end and refused; the next line is read as usual.
+#[test]
+fn password_line_is_bounded() {
+    assert_eq!(password_lines(b""), []);
+    assert_eq!(password_lines(b"secret\n"), [Ok(b"secret".to_vec())]);
+    assert_eq!(password_lines(b"secret\r\n"), [Ok(b"secret".to_vec())]);
+    // The last line needs no line break; an empty line is a line.
+    assert_eq!(
+        password_lines(b"\nlast"),
+        [Ok(Vec::new()), Ok(b"last".to_vec())]
+    );
+    let mut longest = vec![b'a'; PASSWORD_MAX];
+    longest.extend_from_slice(b"\r\n");
+    assert_eq!(password_lines(&longest), [Ok(vec![b'a'; PASSWORD_MAX])]);
+    let mut over = vec![b'a'; PASSWORD_MAX + 1];
+    over.extend_from_slice(b"\nnext\n");
+    assert_eq!(
+        password_lines(&over),
+        [Err("too long"), Ok(b"next".to_vec())]
+    );
+    let mut far_over = vec![b'b'; 10_000];
+    far_over.extend_from_slice(b"\r\nnext");
+    assert_eq!(
+        password_lines(&far_over),
+        [Err("too long"), Ok(b"next".to_vec())]
+    );
+    // Too long at the end of the input, with no line break.
+    assert_eq!(password_lines(&[b'c'; PASSWORD_MAX + 2]), [Err("too long")]);
+    // A read error is passed on.
+    let mut failing = [Ok(b'x'), Err(7)].into_iter();
+    assert!(matches!(read_password_line(&mut failing), Err(7)));
+}

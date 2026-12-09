@@ -41,9 +41,6 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for JobsCommand {
         self,
         context: brush_core::ExecutionContext<'_, SE>,
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
-        if self.also_show_pids {
-            return error::unimp("jobs -l");
-        }
         if self.list_changed_only {
             return error::unimp("jobs -n");
         }
@@ -77,6 +74,8 @@ impl JobsCommand {
             if let Some(pid) = job.representative_pid() {
                 writeln!(context.stdout(), "{pid}")?;
             }
+        } else if self.also_show_pids {
+            writeln!(context.stdout(), "{}", job.to_long_string())?;
         } else {
             writeln!(context.stdout(), "{job}")?;
         }
