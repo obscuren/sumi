@@ -432,7 +432,7 @@ pub fn spawn_thread(
 /// within `bytes` below this call takes a frame, or can be the touch its job has no room for.
 /// A program that must not be charged, or killed, at a moment it does not choose calls it
 /// first; the tests that count a job's frames call it in every thread before they take the
-/// count they compare with (docs/invariants.md, T1).
+/// count they compare with (docs/invariants.md, E1).
 ///
 /// `bytes` must lie inside the stack: a touch below its end faults, as any overflow does.
 #[inline(never)]

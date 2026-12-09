@@ -1914,7 +1914,7 @@ mod tests {
         // where it lies across the end of a page table's reach it takes a table more at that
         // level: any load costs from the least, `m`, to `m + 3` (one table more of each of
         // the three levels below the top). So `probe` is somewhere in `m ..= m + 3`, and so
-        // is what the spawns below will need. Every cap here holds for all of those (rule T1:
+        // is what the spawns below will need. Every cap here holds for all of those (rule E1:
         // a bound, where the count depends on the placement).
         let probe = child_job(JobLimits::UNLIMITED);
         let loaded = loader::load(&probe, TEST_EXIT_ZERO_ELF).expect("it loads");

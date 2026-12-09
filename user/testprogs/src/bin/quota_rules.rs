@@ -131,7 +131,7 @@ fn client(hook: Handle, job: Handle, image: Handle) -> i64 {
         return 14;
     };
     // The kernel test counts both jobs' frames from here on, and a main stack is charged a
-    // page at a time, as it is first touched (invariant M10). Rule T1: both programs touch
+    // page at a time, as it is first touched (invariant M10). Rule E1: both programs touch
     // the stack their later work will use before the first count, and the server answers
     // `ready` only once it has, so the counts stand still but for what the steps charge.
     touch_stack(REACH);

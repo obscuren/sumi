@@ -52,7 +52,7 @@ fn poke(addr: u64, value: u8) {
 
 #[unsafe(no_mangle)]
 fn main() -> i64 {
-    // Rule T1 (docs/invariants.md): checks 83 and 85 count the job's frames exactly; the
+    // Rule E1 (docs/invariants.md): checks 83 and 85 count the job's frames exactly; the
     // stack is touched here, further than anything below reaches, so that no call between
     // two counts is charged a stack page (invariant M10).
     touch_stack(8 << 10);
