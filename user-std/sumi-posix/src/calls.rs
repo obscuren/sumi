@@ -622,11 +622,13 @@ impl<O: Os> Posix<O> {
         result
     }
 
-    /// Moves file descriptor `n`'s offset on by `by`.
-    fn advance(&mut self, n: i32, by: usize) {
+    /// Sets file descriptor `n`'s offset to `offset`. Called inside [`using`](Self::using),
+    /// before its [`Table::end`], so the number still names the descriptor the call began on
+    /// (P5): a `close` meanwhile leaves nothing to change, and no `open` can have reused it.
+    fn set_offset(&mut self, n: i32, offset: u64) {
         self.fds.update(n, |fd| {
             if let Fd::File(f) = fd {
-                f.offset += by as u64;
+                f.offset = offset;
             }
         });
     }
@@ -634,7 +636,7 @@ impl<O: Os> Posix<O> {
     /// Reads from descriptor `n` into `buf`: a stream's waiting bytes (waiting for some if
     /// `wait`), or a file's at its offset, as much as there is up to `buf`'s length.
     fn read_one(&mut self, n: i32, buf: &mut [u8], wait: bool) -> Result<usize, Errno> {
-        let got = self.using(n, |p, fd| match fd {
+        self.using(n, |p, fd| match fd {
             Fd::Stream(h, End::Reader) => p.os.stream_read(h, buf, wait),
             Fd::Stream(_, End::Writer) => Err(EBADF),
             Fd::File(File {
@@ -654,17 +656,16 @@ impl<O: Os> Posix<O> {
                         Err(_) => break,
                     }
                 }
+                p.set_offset(n, f.offset + done as u64);
                 Ok(done)
             }
-        })?;
-        self.advance(n, got);
-        Ok(got)
+        })
     }
 
     /// Writes all of `buf` to descriptor `n` (a file at its offset, or its end if opened
     /// for append); after an error, what was written before it.
     fn write_one(&mut self, n: i32, buf: &[u8]) -> Result<usize, Errno> {
-        let (put, start) = self.using(n, |p, fd| {
+        self.using(n, |p, fd| {
             // Where a file's bytes go: its end for append (its size first, as `std` on Sumi
             // emulates it), else its offset.
             let start = match fd {
@@ -695,14 +696,9 @@ impl<O: Os> Posix<O> {
             if done == 0 && !buf.is_empty() {
                 return Err(EIO);
             }
-            Ok((done, start))
-        })?;
-        self.fds.update(n, |fd| {
-            if let Fd::File(f) = fd {
-                f.offset = start + put as u64;
-            }
-        });
-        Ok(put)
+            p.set_offset(n, start + done as u64);
+            Ok(done)
+        })
     }
 
     /// `readv`: fills the buffers in order; only the first read of a stream waits, and a
@@ -813,7 +809,7 @@ impl<O: Os> Posix<O> {
     }
 
     fn lseek(&mut self, n: i32, offset: i64, whence: u64) -> Result<i64, Errno> {
-        let new = self.using(n, |p, fd| {
+        self.using(n, |p, fd| {
             let Fd::File(f) = fd else {
                 return Err(ESPIPE);
             };
@@ -823,16 +819,13 @@ impl<O: Os> Posix<O> {
                 SEEK_END => p.node_stat(f.conn, kind::FILE)?.size,
                 _ => return Err(EINVAL),
             };
-            base.checked_add_signed(offset)
+            let new = base
+                .checked_add_signed(offset)
                 .filter(|&o| o <= i64::MAX as u64)
-                .ok_or(EINVAL)
-        })?;
-        self.fds.update(n, |fd| {
-            if let Fd::File(f) = fd {
-                f.offset = new;
-            }
-        });
-        Ok(new as i64)
+                .ok_or(EINVAL)?;
+            p.set_offset(n, new);
+            Ok(new as i64)
+        })
     }
 
     fn mmap(&mut self, len: u64, prot: u64, flags: u64) -> Result<i64, Errno> {

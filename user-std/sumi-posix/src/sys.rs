@@ -4,9 +4,10 @@
 //!
 //! The process's Linux state is one [`Posix`] behind one lock, taken for each call. A C
 //! program has one thread in 7.5 (`clone` is `ENOSYS`), so a call that waits (a read of
-//! stdin) holding it stops nothing; the descriptor table's in-use counts (`fd.rs`) are what
-//! keep a `close` from reaching another call's handle once threads come and the lock is let go
-//! around waits.
+//! stdin) holding it stops nothing; the descriptor table's in-use counts (`fd.rs`), with each
+//! call setting its file's offset before it lets the descriptor go (`Posix::set_offset`), are
+//! what keep a `close` from reaching another call's handle or offset once threads come and the
+//! lock is let go around waits.
 
 use alloc::vec;
 use alloc::vec::Vec;
