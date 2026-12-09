@@ -1,8 +1,10 @@
-//! Build and run orchestration for Sumi: `cargo xtask <build|run|test|ktest|screenshot>`.
+//! Build and run orchestration for Sumi: `cargo xtask <build|run|test|ktest|screenshot|musl|doctor>`.
 
 mod accounts;
 mod completions;
+mod doctor;
 mod image;
+mod musl;
 mod qemu;
 mod runner;
 mod std_toolchain;
@@ -15,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles and login boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)";
+const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles and login boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -71,6 +73,12 @@ fn run() -> Result<ExitCode, String> {
     if cmd == "ktest" {
         return ktest(args);
     }
+    if cmd == "doctor" {
+        if let Some(arg) = args.next() {
+            return Err(format!("unknown argument `{arg}`\n{USAGE}"));
+        }
+        return doctor::run(&workspace_root());
+    }
     let mut cmdline = String::new();
     let mut headless = false;
     let mut timeout = None;
@@ -125,6 +133,12 @@ fn run() -> Result<ExitCode, String> {
             })
         }
         "fude-eye" => fude_eye(&root),
+        "musl" => {
+            let sysroot = musl::build(&root.join(musl::OUT))?;
+            println!("xtask: musl: {}", musl::check(&sysroot)?);
+            println!("xtask: musl sysroot in {}", root.join(musl::OUT).display());
+            Ok(ExitCode::SUCCESS)
+        }
         "fude-check" => {
             std_toolchain::fude_check(&root)?;
             println!("xtask: fude-check passed");
@@ -2927,6 +2941,14 @@ fn test(root: &Path, jobs: usize) -> Result<ExitCode, String> {
     if let Err(e) = image::clippy(root) {
         eprintln!("xtask: kernel clippy failed, kernel tests skipped: {e}");
         return Ok(ExitCode::FAILURE);
+    }
+    // The C library: built once per change to its tree, and checked every run (T5).
+    match musl::build(&root.join(musl::OUT)).and_then(|s| musl::check(&s)) {
+        Ok(summary) => println!("xtask: musl: {summary}"),
+        Err(e) => {
+            eprintln!("xtask: musl failed, kernel tests skipped: {e}");
+            return Ok(ExitCode::FAILURE);
+        }
     }
 
     // Every build first, one after another; the boots only put the images on their ESPs.

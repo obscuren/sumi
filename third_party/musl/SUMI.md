@@ -1,0 +1,103 @@
+# musl in Sumi
+
+This is a vendored copy of musl, the C library Sumi's C programs use (consoles spec §18.2).
+It sits over `sumi-posix`, a Rust layer that answers musl's Linux system calls in Sumi's
+terms (plan 7.5 Task 2). Licence: MIT, see `COPYRIGHT` (kept as upstream).
+
+- Upstream: https://git.musl-libc.org/git/musl
+- Release: tag `v1.2.6`, commit `9fa28ece75d8a2191de7c5bb53bed224c5947417` (2026-03-20), the
+  newest 1.2.x release when vendored.
+- Vendored: 2026-12-09, `git archive v1.2.6` of the clone fetched for phase 7.5
+  (`.superpowers/fetched/musl`, owner-approved). That clone's own HEAD is
+  `v1.2.6-73-g7813e911`, 73 commits past the tag: those are not vendored (ruling 75-L7).
+  The first commit adding this folder is the release unchanged (`dist/config.mak` added past
+  upstream's own `.gitignore`, as upstream tracks it); every Sumi change came after it.
+
+## Building
+
+Nothing here is built with `make` or `configure`. `cargo xtask musl` builds the sysroot
+(`xtask/src/musl.rs`), and `cargo xtask test` builds and checks it on every run:
+
+- `target/musl/include/`: the headers, laid out as musl's `make install-headers` does
+  (`include/`, then `arch/generic/bits/` with `arch/x86_64/bits/` over it, then the two
+  generated `bits/alltypes.h` and `bits/syscall.h`).
+- `target/musl/lib/libc.a`: `src/*/*.c` and `src/malloc/mallocng/*.c`, each folder's
+  `x86_64/*.[csS]` in place of the same-named `.c`, and `sumi/` over both, as below; the same
+  1 349 objects musl's `Makefile` puts in `libc.a` for x86_64, with Sumi's six in place of
+  upstream's six. Not built: `crt/` (the start file is Sumi's, in `sumi-posix`), `ldso/`,
+  `libc.so`, and the empty `libm.a`, `libpthread.a` and the rest (their code is in `libc.a`).
+- Compiled with the Mac's clang, `--target=x86_64-unknown-linux-musl`, the flags in
+  `musl::CFLAGS` (the plan's, plus what musl's `Makefile` and `configure` give clang), and
+  archived with the 1.98 toolchain's `llvm-ar` (GNU format). `cargo xtask doctor` checks both.
+- Rebuilt only when this folder, the flags, clang's version or `xtask/src/musl.rs` change
+  (the stamp `target/musl/.stamp`).
+
+`libc.a` leaves undefined only `__sumi_syscall` (from `sumi-posix`) and the complex-number
+helpers `__muldc3`, `__mulsc3` and `__mulxc3` (from Rust's `compiler_builtins`, which the
+Rust library linked beside it carries).
+
+## Sumi's changes
+
+musl makes every system call through one header; Sumi's copy calls a function there
+instead, and replaces the six assembly files that make a system call themselves. Nothing
+else is changed. Each replacement says at its top what it replaces and why.
+
+1. **`arch/x86_64/syscall_arch.h`**: each `__syscall0` … `__syscall6` calls
+   `long __sumi_syscall(long n, long a, long b, long c, long d, long e, long f)` (unused
+   arguments 0) instead of the `syscall` instruction. The rest of the file is upstream's.
+2. **`sumi/thread/__set_thread_area.c`** replaces `src/thread/x86_64/__set_thread_area.s`:
+   `arch_prctl(ARCH_SET_FS, p)` (158, 0x1002) through the hook; runs before the thread
+   pointer is set, so it touches no `errno`.
+3. **`sumi/thread/clone.c`** replaces `src/thread/x86_64/clone.s`: `clone` (56) through the
+   hook; a call cannot return twice, so this cannot start a thread that runs `func`; a 0
+   answer is refused as `-ENOSYS`.
+4. **`sumi/thread/__unmapself.c`** replaces `src/thread/x86_64/__unmapself.s`: musl's own
+   generic `src/thread/__unmapself.c` (moves to a static stack, then `munmap` and `exit`
+   through the hook).
+5. **`sumi/thread/syscall_cp.c`** replaces `src/thread/x86_64/syscall_cp.s`: the
+   cancellation-point call through the hook; a pending cancel is still seen before it;
+   `__cp_begin` and `__cp_end` mark an empty range (Sumi sends no signals, so
+   `pthread_cancel`'s handler never runs).
+6. **`sumi/signal/restore.c`** replaces `src/signal/x86_64/restore.s`: `rt_sigreturn` (15)
+   through the hook, with the stack realigned; if the hook comes back, it traps.
+7. **`sumi/process/vfork.c`** replaces `src/process/x86_64/vfork.s`: `fork` (57) through the
+   hook, as musl's generic `src/process/vfork.c` does.
+
+A file `sumi/<dir>/<name>.c` stands for `src/<dir>/<name>`: it replaces both that `.c` and
+`src/<dir>/x86_64/<name>.*`. Only `.c` files under `sumi/` are compiled into `libc.a`.
+
+## What `__sumi_syscall` must do (for `sumi-posix`)
+
+- Take Linux x86_64 numbers (`bits/syscall.h`) and Linux argument layouts; return what
+  Linux returns: a value, or `-errno` in -4095..-1. musl turns that into `errno`.
+- Work before the thread pointer is set: `__init_tls` calls `__set_thread_area`, so
+  `arch_prctl` (158) is answered without touching thread-local storage.
+- Never answer 0 to `clone` (56): that is the child's answer, which no call can give.
+
+## Checks
+
+- `no_raw_syscalls` (`musl::check`, in `cargo xtask musl` and every `cargo xtask test`):
+  `llvm-objdump -d` over `libc.a` finds no `syscall`, `sysenter` or `int $0x80`; `llvm-nm`
+  finds `__sumi_syscall` called (263 objects) and `malloc` and `__libc_start_main` defined;
+  the installed headers compile a probe (`size_t` is `unsigned long`, Linux numbers).
+  Invariant T5 in `docs/invariants.md`.
+- Host tests in `xtask/src/musl.rs`: `musl_sources_select_arch_overrides`,
+  `alltypes_generated`, `syscall_h_also_defines_sys_names`,
+  `raw_syscalls_are_found_in_a_disassembly`.
+
+To see that this folder is the release plus the changes above:
+
+    git -C <musl clone> archive v1.2.6 | tar -x -C /tmp/musl-v1.2.6
+    diff -r /tmp/musl-v1.2.6 third_party/musl
+
+shows only `arch/x86_64/syscall_arch.h`, `sumi/` and this file.
+
+## Updating
+
+1. Fetch the new release tag (network; the owner's OK), check its `WHATSNEW`.
+2. Replace this folder with `git archive <tag>` of it, in a commit of its own; keep this
+   file and `sumi/`.
+3. Redo change 1 in the new `syscall_arch.h`; look for new `syscall` instructions
+   (`grep -rlw syscall src/*/x86_64`) and give each its `sumi/` file.
+4. `cargo xtask musl` (its `no_raw_syscalls` names any missed), then `cargo xtask test`.
+5. Update the release above and the invariant T5's *Where*.

@@ -76,10 +76,11 @@ fn run(cmd: &mut Command) -> Result<(), String> {
     }
 }
 
-/// Makes (or finds) the copy of the pinned nightly with Sumi's overlay.
-pub fn ensure(root: &Path) -> Result<Toolchain, String> {
-    let overlay = root.join(OVERLAY);
-    let pinned = overlay.join("NIGHTLY");
+/// The pinned nightly (`NIGHTLY`) and its sysroot, if it is installed with its library
+/// sources (`rust-src`); otherwise an error with the command that installs it. Also
+/// `cargo xtask doctor`'s check.
+pub fn find_nightly(root: &Path) -> Result<(String, PathBuf), String> {
+    let pinned = root.join(OVERLAY).join("NIGHTLY");
     let nightly = fs::read_to_string(&pinned)
         .map_err(|e| format!("cannot read {}: {e}", pinned.display()))?
         .trim()
@@ -102,6 +103,13 @@ pub fn ensure(root: &Path) -> Result<Toolchain, String> {
             install_command(&nightly)
         ));
     }
+    Ok((nightly, sysroot))
+}
+
+/// Makes (or finds) the copy of the pinned nightly with Sumi's overlay.
+pub fn ensure(root: &Path) -> Result<Toolchain, String> {
+    let overlay = root.join(OVERLAY);
+    let (nightly, sysroot) = find_nightly(root)?;
 
     let mut inputs = vec![overlay.clone()];
     inputs.extend(CRATES.iter().map(|c| root.join(c)));
@@ -253,8 +261,9 @@ fn apply_patches(patches: &Path, library: &Path) -> Result<(), String> {
 
 /// A 64-bit FNV-1a hash over `nightly`, the generated crates manifest `manifest` and every
 /// file under `inputs` (their paths relative to `root`, lengths and bytes, in path order), so
-/// any change to what the copy is made from names a new copy.
-fn tree_hash(
+/// any change to what the copy is made from names a new copy. The musl sysroot's stamp uses it
+/// too (`musl::build`), with its own two strings in place of the nightly and the manifest.
+pub fn tree_hash(
     nightly: &str,
     manifest: &str,
     root: &Path,
