@@ -1952,6 +1952,15 @@ const FUDE_SHELL: &[qemu::Step] = &[
         tag: "checker",
         text: "deep.out: error: i/o error: cannot start: no memory",
     },
+    // Ruling T3c-C2 (review M1): the deep line's ended threads are joined at the next prompt,
+    // so a program started right after it has the session's memory. Unjoined, their stacks
+    // left the prompt about 1 080 frames, too few for a second Fude, and no thread start
+    // came first to free them.
+    qemu::Step::Type("fude -c 'echo nested' > /tmp/second.out 2>&1\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "second.out: nested",
+    },
     qemu::Step::Type("echo after > /tmp/after.out\n"),
     qemu::Step::Expect {
         tag: "checker",
