@@ -19,7 +19,7 @@ workspace) and are built by `cargo xtask build`/`test` like every other program
 1. `ensure` reads `NIGHTLY`, checks `rustup run <nightly> rustc --version` (failing with the
    install command above) and that `rust-src` is there.
 2. It hashes (FNV-1a, over every file's path and bytes) this folder, `user/sumi-sys`,
-   `crates/sumi-abi` and `crates/sumi-proto`, and the text of the crates manifest it will
+   `crates/sumi-abi`, `crates/sumi-proto` and `crates/sumi-elf`, and the text of the crates manifest it will
    generate (made from the root manifest's `[workspace.package]`, so an edition bump is a new
    copy too), and uses
    `target/sumi/toolchain/<nightly>-<hash>/`. A folder with its `.done` stamp is used as it
@@ -27,9 +27,11 @@ workspace) and are built by `cargo xtask build`/`test` like every other program
 3. It copies the nightly's whole sysroot there with `cp -cR` (an APFS clone: about 514 MB,
    0.4 s; plain `cp -R` with a message where cloning is refused). A copied `rustc` finds its
    sysroot next to itself, so `-Zbuild-std` builds the copy's `library/`.
-4. It copies the three Sumi crates `std` uses to `lib/rustlib/src/rust/sumi/` in the
-   repository's layout (`crates/sumi-abi`, `crates/sumi-proto`, `user/sumi-sys`) and writes a
-   `Cargo.toml` there: a workspace of the three with the repository's `[workspace.package]`
+4. It copies the four Sumi crates `std` uses to `lib/rustlib/src/rust/sumi/` in the
+   repository's layout (`crates/sumi-abi`, `crates/sumi-proto`, `user/sumi-sys`,
+   `crates/sumi-elf`: the last since phase 7.5b Task 3, for the start's relocation and the
+   header check of `Command::spawn`) and writes a `Cargo.toml` there: a workspace of the four
+   with the repository's `[workspace.package]`
    table, which their `version.workspace = true` lines inherit from (ruling G3). Their
    relative paths to each other hold as in the repository.
 5. It lays `files/` over `library/` (refusing to replace a file that exists: an upstream file
@@ -75,13 +77,22 @@ member is listed there; until then it prints `xtask: user-std has no host tests 
 
 `x86_64-unknown-sumi.json` is the nightly's `x86_64-unknown-none` spec with: `"os": "sumi"`;
 `"features": "+sse,+sse2"` and no `rustc-abi` (hard-float SSE, spec §15.1);
-`"relocation-model": "static"`, no PIE (static or not); `"code-model": "small"`;
-`"has-thread-local": true` (static TLS through `fs`); `"executables": true`; the metadata
+`"relocation-model": "pie"` with `"position-independent-executables"` and
+`"static-position-independent-executables"` (phase 7.5b Task 3: every program is a
+self-contained position-independent file the kernel places at a random base, invariant M9);
+`"code-model": "small"`; `"has-thread-local": true` (static TLS through `fs`) with
+`"tls-model": "local-exec"` (the program is its only module, so the linker fixes every
+thread-local's offset; without it `pie` compiles the library general-dynamic and leans on the
+linker relaxing every access, pre-flight A13); `"executables": true`; the metadata
 (`std: true`, tier 3). Kept: `panic-strategy: abort`, no red zone, inline stack probes,
 `rust-lld` with the `gnu-lld` flavour, full RELRO.
 
-`user-std.ld` is `user/sumi-rt/user.ld` (base `0x400000`) plus a `PT_TLS` header and the
-symbols `std`'s TLS code reads: `__tdata_start`, `__tdata_end`, `__tbss_end`, `__tls_align`.
+`user-std.ld` is `user/sumi-rt/user.ld`: the same sections in the same order (pre-flight A5),
+addresses from 0, the headers in the first segment, no `PHDRS`; the `.tdata` and `.tbss`
+sections head the RELRO run, and the linker makes their `PT_TLS` header, which `std`'s TLS
+code reads from the program's own headers in memory. xtask links with
+`-zpack-relative-relocs` (the relative relocations as `DT_RELR`) and checks every `std`
+program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
 
 ## Files laid over `library/`
 
@@ -117,8 +128,9 @@ symbols `std`'s TLS code reads: `__tdata_start`, `__tdata_end`, `__tbss_end`, `_
   - `mod.rs`: `init`/`cleanup` (nothing), `abort_internal`, `unsupported`, the error
     conversion, the exit codes below; declares the shared modules `futex`, `handle`, `ns`,
     `start`, `startup`, `stream`, `tls`.
-  - `start.rs`: the naked `_start` (clear `rbp`, align the stack, call `start`); `start`
-    sets up the main thread's TLS block, reads the start-up message, calls the `main` rustc
+  - `start.rs`: the naked `_start` (clear `rbp`, align the stack, relocate the program
+    with `sumi_elf::reloc::relocate` through the C-ABI `relocate_or_exit`, exit 103 if it
+    cannot, then call `start`: as `sumi-rt`'s); `start` sets up the main thread's TLS block, reads the start-up message, calls the `main` rustc
     generates, runs the thread-local destructors and `rt::thread_cleanup` (as hermit), flushes
     the log lines and exits with `main`'s result.
   - `startup.rs`: reads the bootstrap message (`Handle(1)`) as `sumi-rt`'s `bootstrap` does:
@@ -126,9 +138,10 @@ symbols `std`'s TLS code reads: `__tdata_start`, `__tdata_end`, `__tbss_end`, `_
     by name; decodes the start-up message (`sumi_proto::startup`), an undecodable one being
     no arguments, no environment, `/`, with one `LOG_WARN` line on `debug_log`.
   - `tls.rs`: static TLS, x86_64 variant II: the block (`.tdata` then zeroed `.tbss`) ends
-    at the thread pointer, which `fs` holds and whose first word is its own address. Maps
-    the main thread's area, and a new thread's stack with its area above it
-    (`ThreadArea`), from `std`'s region (below).
+    at the thread pointer, which `fs` holds and whose first word is its own address. The
+    template is the `PT_TLS` program header, found through `__ehdr_start` (as musl's static
+    start does) and moved by the load bias. Maps the main thread's area, and a new thread's
+    stack with its area above it (`ThreadArea`, fill-on-touch), from `std`'s zone (below).
   - `ns.rs`: `std`'s namespace and file protocol client (below), shared by `fs`, `paths`,
     `process`, `stdio` and `std::os::sumi::ns`.
   - `stream.rs`: reading and writing a stream end, for `stdio` and `pipe`.
@@ -142,11 +155,11 @@ symbols `std`'s TLS code reads: `__tdata_start`, `__tdata_end`, `__tbss_end`, `_
 
 Every edit to an upstream file, each for the reason given:
 
-- `Cargo.lock`: `std` depends on `sumi-abi`, `sumi-proto`, `sumi-sys`; the three path
-  packages (0.1.0, with their `rustc-std-workspace-*` dependencies), so the locked build
+- `Cargo.lock`: `std` depends on `sumi-abi`, `sumi-elf`, `sumi-proto`, `sumi-sys`; the
+  four path packages (0.1.0, with their `rustc-std-workspace-*` dependencies), so the locked build
   accepts them.
 - `std/Cargo.toml`: `target_os = "sumi"` joins the `dlmalloc` dependency's `cfg` (the heap,
-  below); a `cfg(target_os = "sumi")` section names the three Sumi crates at
+  below); a `cfg(target_os = "sumi")` section names the four Sumi crates at
   `../../sumi/…` with `features = ['rustc-dep-of-std']`.
 - `std/build.rs`: `sumi` is a target with a `std` (else `restricted-std` is forced).
 - `std/src/os/mod.rs`: `pub mod sumi`.
@@ -178,14 +191,15 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   `std` cannot depend on `sumi-rt` (it brings `_start`, a panic handler and
   `linked_list_allocator`, which is not in the library's lock), so `std` uses its own locked
   `dlmalloc 0.2.14` with a Sumi `dlmalloc::Allocator`: 64 KiB-multiple memory objects mapped
-  from `HEAP_BASE` (`0x1000_0000_0000`, the same base as `sumi-rt`) upward to `0x2000_0000_0000`,
+  upward from a random page in the heap's zone (`sumi_abi::layout::random_start(HEAP_BASE, r)`,
+  picked at the first allocation, as `sumi-rt`'s heap does; phase 7.5b Task 3) to `HEAP_END`,
   never returned, behind a futex lock. A process has one heap, so the spec's intent holds
   (ruling G16; Task 7 records it in the follow-ups).
-- **Thread-local blocks and thread stacks** come from `std`'s own region,
-  `0x6800_0000_0000` up to `0x7FFF_0000_0000` (4 GiB below the main stack's guard page: the
-  kernel puts the main stack just under the top of user space; ruling G11; `sumi-rt`'s `vm`
-  docs say so too), clear of `sumi-rt`'s heap, `vm` region and `spawn_thread` stacks
-  (`0x6000_0000_0000`): ranges with a guard page after each. A range whose object is
+- **Thread-local blocks and thread stacks** come from `std`'s own zone,
+  `sumi_abi::layout::STD_THREADS` (`0x6800_0000_0000`) up to `STD_THREADS_END`
+  (`0x7F00_0000_0000`, below the main stack's zone), from a random page in its first 1 TiB
+  (`random_start`, picked at the first mapping; phase 7.5b Task 3, invariant M9), clear of
+  `sumi-rt`'s heap, `vm` zone and `spawn_thread` stacks: ranges with a guard page after each. A range whose object is
   unmapped (its thread joined or reaped) goes on a free list and is mapped again by the next
   request of its size before the region grows past its last range (Task 5 fix round, I2).
   The kernel keeps page tables after an unmap, so this matters: without reuse every thread
@@ -210,12 +224,16 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   need not exist: no file system makes it before plan 7d); `std::env::home_dir()` is `$HOME`,
   else `None` (no account database is read, so a program started without `HOME` has
   no home). `current_exe` is `Unsupported`.
-- **Limits.** The main thread runs on the kernel's 64 KiB stack (`USER_STACK_SIZE`, one page
-  of guard below it), not Unix's 8 MiB; a deep recursion faults at the guard and the process
-  is killed. A program that needs more runs its work on a `std::thread` with a larger
-  `stack_size`. `thread::Builder::stack_size` is honoured (rounded up to whole pages, at
-  least 16 KiB); one the job cannot hold is `NoMemory` and takes no addresses from the region
-  (the object is made first).
+- **Limits.** The main thread runs on the kernel's main stack: 8 MiB unless the file asks
+  otherwise (`-z stack-size`), fill-on-touch, at most 256 MiB (invariant M10); a deep
+  recursion faults at the guard page and the process is killed. A file asking for more does
+  not start: the kernel refuses it and logs why, and `Command::spawn` reads the file's headers
+  first (`sumi_elf::parse_headers`) so its error says the same
+  (`bigstack: asks for a 300 MiB stack; the most is 256 MiB`). `thread::Builder::stack_size`
+  is honoured (rounded up to whole pages, raised to 64 KiB, `InvalidInput` over 256 MiB:
+  "a thread's stack may be at most 256 MiB"); a thread whose start (its thread-local area)
+  the job cannot hold is `OutOfMemory` and takes no addresses from the zone (the object is
+  made first); a stack page the job has no room for, touched later, kills the program.
 - **stdio.** `fd:0`, `fd:1`, `fd:2` when the process has them. The name says what the handle
   speaks (spec §11.4, decided by the builder): `fd:N` is a stream (`stream_read` and
   `stream_write`, waiting on the signal on `ShouldWait`; a read of a closed stream is the
@@ -314,10 +332,12 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   it in the `OnceLock`, up to the same 1 s. The CMOS clock counts whole seconds and the
   driver assumes years 2000 to 2099; a torn or stuck reading of the chip is `IO`, which
   falls back the same way.
-- **Threads** (`thread.rs`). `Thread::new` maps one memory object in `std`'s region: the
-  stack (the asked size in whole pages, at least 16 KiB; `std`'s default is 64 KiB, the
-  main thread's size), then the thread-local area (`.tdata` copied, `.tbss` zeroed, the
-  self-pointer). The page below the stack is never mapped, so an overflow faults. It starts
+- **Threads** (`thread.rs`). `Thread::new` maps one fill-on-touch memory object in `std`'s
+  zone: the stack (the asked size in whole pages, 64 KiB to 256 MiB; `std`'s default is
+  2 MiB, as on Linux), then the thread-local area (`.tdata` copied, `.tbss` zeroed, the
+  self-pointer), written through the object (`vmo_write`) before it is mapped, so a job
+  without room for it gets `OutOfMemory` rather than a kill. Each stack page is taken when the
+  thread first touches it. The page below the stack is never mapped, so an overflow faults. It starts
   the thread with `thread_create` at an entry that sets `fs` to the thread pointer before
   anything can touch a thread-local, runs `std`'s start of the thread and the closure, then
   `thread_local::destructors::run()` and `rt::thread_cleanup()` (as hermit; ruling G11) and
@@ -332,9 +352,9 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   and each `join` first reaps the listed threads that have ended (`wait_one` with deadline
   0, then unmap and close; their thread-local destructors ran on the thread itself) (Task 5
   fix round, I1). So a program's thread memory is bounded by its peak number of live
-  threads plus those that ended since its last `Thread::new` or `join`: each costs its
-  object (64 KiB of stack by default and a page or more of thread-local area, about 17
-  frames) and its kernel thread object; what is listed at exit goes with the process. Each
+  threads plus those that ended since its last `Thread::new` or `join`: each costs what its
+  object holds (the pages of stack it touched and a page or more of thread-local area) and its
+  kernel thread object; what is listed at exit goes with the process. Each
   reap waits once per listed thread. Lock order: the detached list, then the region's free
   list, then the heap. `sleep` waits on a private futex word until its
   deadline; `yield_now` is `yield`; `available_parallelism` is `Unsupported` (the kernel

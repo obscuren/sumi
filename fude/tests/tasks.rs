@@ -166,28 +166,29 @@ fn background_work_knows_it_is_in_the_background() {
 }
 
 /// Plan 7e Task 3: a thread starts only if the session keeps room for the shell's heap after its
-/// stack (`HEAP_HEADROOM` frames and `KERNEL_HEADROOM` kernel bytes beside it), so the shell
+/// start (`HEAP_HEADROOM` frames and `KERNEL_HEADROOM` kernel bytes beside it), so the shell
 /// reports a refused substitution and lives on instead of failing an allocation of its own at
-/// the edge of its memory (where it aborted in the fude boot).
+/// the edge of its memory (where it aborted in the fude boot). Phase 7.5b Task 3: its stack is
+/// fill-on-touch, so only its start is counted (`THREAD_START_FRAMES`), not its 16 MiB.
 #[test]
 fn a_thread_leaves_room_for_the_heap() {
-    use fude::tasks::{HEAP_HEADROOM, KERNEL_HEADROOM, Room, THREAD_STACK, room_for};
+    use fude::tasks::{HEAP_HEADROOM, KERNEL_HEADROOM, Room, THREAD_START_FRAMES, room_for};
 
-    let stack_frames = (THREAD_STACK as u64).div_ceil(4096);
     let room = |frames, kernel_bytes| Room {
         frames,
         kernel_bytes,
     };
-    let plenty = room(u64::MAX, u64::MAX);
-    assert!(room_for(THREAD_STACK, plenty));
-    let just = room(stack_frames + HEAP_HEADROOM, KERNEL_HEADROOM);
-    assert!(room_for(THREAD_STACK, just));
-    assert!(!room_for(
-        THREAD_STACK,
-        room(stack_frames + HEAP_HEADROOM - 1, u64::MAX)
-    ));
-    assert!(!room_for(THREAD_STACK, room(u64::MAX, KERNEL_HEADROOM - 1)));
-    assert!(!room_for(THREAD_STACK, room(0, 0)));
+    assert!(room_for(room(u64::MAX, u64::MAX)));
+    let just = room(THREAD_START_FRAMES + HEAP_HEADROOM, KERNEL_HEADROOM);
+    assert!(room_for(just));
+    assert!(!room_for(room(
+        THREAD_START_FRAMES + HEAP_HEADROOM - 1,
+        u64::MAX
+    )));
+    assert!(!room_for(room(u64::MAX, KERNEL_HEADROOM - 1)));
+    assert!(!room_for(room(0, 0)));
+    // Far less than the stack: a start is not its stack.
+    assert!(THREAD_START_FRAMES < (fude::tasks::THREAD_STACK as u64 / 4096) / 64);
 }
 
 /// Ruling T3c-C2 (Task 2 re-review N1): the spawner joins the threads that have ended before it
@@ -197,9 +198,12 @@ fn a_thread_leaves_room_for_the_heap() {
 /// room for one thread leaves beside the threads not yet joined.
 #[test]
 fn ended_threads_are_joined_and_their_room_counted_free() {
-    use fude::tasks::{HEAP_HEADROOM, KERNEL_HEADROOM, Room, Started, THREAD_STACK};
+    use fude::tasks::{
+        HEAP_HEADROOM, KERNEL_HEADROOM, Room, Started, THREAD_STACK, THREAD_START_FRAMES,
+    };
 
-    let stack_frames = (THREAD_STACK as u64).div_ceil(4096);
+    // What each unjoined thread holds, here (the test's own count): a start's worth.
+    let stack_frames = THREAD_START_FRAMES;
     let started = Started::new();
     let room = || {
         let held = started.unjoined() as u64 * stack_frames;
@@ -252,4 +256,50 @@ fn ended_threads_are_joined_and_their_room_counted_free() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(started.unjoined(), 0);
+}
+
+/// Phase 7.5b Task 3: a task thread's stack is fill-on-touch, so nested substitutions no longer
+/// stop where the session's memory ends at a thread's start; past the session's budget a touch
+/// would kill the shell. The spawner counts how deep its threads nest (each `$( )` one level,
+/// started from the thread of the level around it) and refuses a thread past
+/// `SUBSTITUTION_DEPTH_MAX`, failing that command (`cannot start: substitutions nested too
+/// deep`), never the shell. Nested through a function (brush's parser takes 32 nested in one
+/// word at most): `$(n K)` runs `n` on K + 1 nested threads.
+#[test]
+fn substitution_depth_refused_past_the_cap() {
+    use fude::tasks::SUBSTITUTION_DEPTH_MAX;
+
+    const N: &str = "n() { if [ $1 -gt 0 ]; then echo $(n $(($1-1))); else echo ok; fi; }";
+    one_thread().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let errors = dir.path().join("errors");
+        let mut shell = shell::<Threaded>().await;
+        let file = std::fs::File::create(&errors).unwrap();
+        shell
+            .open_files_mut()
+            .set_fd(OpenFiles::STDERR_FD, OpenFile::File(Arc::new(file)));
+        let said = || std::fs::read_to_string(&errors).unwrap();
+        assert_eq!(run(&mut shell, N).await, 0);
+
+        // At the cap: runs.
+        let levels = SUBSTITUTION_DEPTH_MAX - 1;
+        let script = format!("echo nested $(n {levels}) > {}", out.display());
+        assert_eq!(run(&mut shell, &script).await, 0, "{:?}", said());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "nested ok\n");
+        assert_eq!(said(), "");
+
+        // One past it: the innermost thread is refused, and the command says why.
+        let script = format!("echo nested $(n {}) > {}", levels + 1, out.display());
+        let _ = run(&mut shell, &script).await;
+        assert!(
+            said().contains("error: i/o error: cannot start: substitutions nested too deep"),
+            "{:?}",
+            said()
+        );
+        // The shell answers the next command, whose threads start at the top again.
+        let script = format!("echo nested $(n 2) > {}", out.display());
+        assert_eq!(run(&mut shell, &script).await, 0);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "nested ok\n");
+    });
 }

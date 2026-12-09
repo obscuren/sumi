@@ -927,6 +927,22 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/checker", In::Login)),
     },
+    // The fude-start boot's stack checks (phase 7.5b Task 3): recursion on the main stack and
+    // a thread's, the charge for what was touched, and a file asking too large a stack.
+    Program {
+        package: "stacktest",
+        bin: "stacktest",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/stacktest", In::Login)),
+    },
+    Program {
+        package: "stacktest",
+        bin: "bigstack",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/bigstack", In::Login)),
+    },
     // The first C program (plan 7.5 Task 2): musl over `sumi-posix`; the fude boot runs it
     // (ruling 75-L10: only in the login image, whose room it must not take).
     Program {
@@ -1039,6 +1055,7 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
     if !fude.is_empty() {
         let toolchain = crate::std_toolchain::ensure(root)?;
         let out = crate::std_toolchain::build_fude(root, &toolchain)?;
+        check_pie(&fude, &out)?;
         built.add(&fude, &out, ktest, ramdisk);
     }
     if !std.is_empty() {
@@ -1049,9 +1066,22 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
             .map_err(|e| format!("cannot read {}: {e}", manifest.display()))?;
         let libs = crate::std_toolchain::library_packages(&manifest);
         let out = crate::std_toolchain::build(root, &toolchain, &pairs, &libs)?;
+        check_pie(&std, &out)?;
         built.add(&std, &out, ktest, ramdisk);
     }
     Ok(built)
+}
+
+/// Checks each of `programs`, built into `out` with the `std` toolchain (phase 7.5b Task 3:
+/// position-independent, by `user-std.ld`), for the layout the loader and the relocator need
+/// ([`crate::pie::check_layout`], pre-flight A5), as [`build_stable`] checks `sumi-rt`'s.
+fn check_pie(programs: &[&Program], out: &Path) -> Result<(), String> {
+    for p in programs {
+        let path = out.join(p.bin);
+        let elf = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::pie::check_layout(&elf).map_err(|e| format!("{} {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 impl Built {

@@ -25,6 +25,7 @@ members = [
     "rawcrash",
     "screentest",
     "sessiontest",
+    "stacktest",
     "std-child",
     "std-rules",
     "stdfs",

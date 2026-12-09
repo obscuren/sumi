@@ -284,6 +284,8 @@ struct Outcome {
     transcript: String,
     messages: Vec<Message>,
     ok: bool,
+    /// `checker`'s line saying where it was placed ([`PLACED`]), if the boot logged one.
+    placed: Option<String>,
 }
 
 impl Outcome {
@@ -357,6 +359,7 @@ fn boot<'a>(root: &'a Path, live: bool, name: String, check: impl Check<'a>) -> 
             transcript: String::new(),
             messages: Vec::new(),
             ok: true,
+            placed: None,
         };
         let result = boot_files(root, &outcome.name).and_then(|files| {
             let place = Place {
@@ -369,6 +372,7 @@ fn boot<'a>(root: &'a Path, live: bool, name: String, check: impl Check<'a>) -> 
         if let Err(e) = result {
             outcome.fail(format!("xtask: {e}"));
         }
+        outcome.placed = console.find(PLACED_TAG, PLACED);
         outcome.transcript = console.take();
         outcome.took = started.elapsed();
         outcome
@@ -379,17 +383,92 @@ fn boot<'a>(root: &'a Path, live: bool, name: String, check: impl Check<'a>) -> 
 /// in order as soon as it and those before it are done; whether all passed.
 fn run_boots(jobs: usize, tasks: Vec<BootTask<'_>>) -> bool {
     let mut ok = true;
+    // The places `checker` logged, by boot, for `addresses_differ_across_boots`: `None` for a
+    // boot that failed (it says why itself).
+    let mut placed: Vec<(String, Option<String>)> = Vec::new();
     runner::run(jobs, tasks, |result| match result {
         Ok(outcome) => {
             outcome.print();
             ok &= outcome.ok;
+            if PLACED_BOOTS.contains(&outcome.name.as_str()) {
+                placed.push((outcome.name.clone(), outcome.placed.filter(|_| outcome.ok)));
+            }
         }
         Err(e) => {
             eprintln!("xtask: a test boot {e}");
             ok = false;
         }
     });
+    // Only when every boot it compares has run and passed.
+    if placed.len() == PLACED_BOOTS.len() && placed.iter().all(|(_, line)| line.is_some()) {
+        let lines: Vec<(&str, &str)> = placed
+            .iter()
+            .filter_map(|(name, line)| Some((name.as_str(), line.as_deref()?)))
+            .collect();
+        match addresses_differ(&lines) {
+            Ok(()) => println!("xtask: addresses_differ_across_boots passed"),
+            Err(e) => {
+                eprintln!("xtask: addresses_differ_across_boots failed: {e}");
+                ok = false;
+            }
+        }
+    }
     ok
+}
+
+/// The boots of the login image whose `checker` logs where it was placed (phase 7.5b Task 3,
+/// invariant M9): `addresses_differ_across_boots` compares them once they have all passed.
+const PLACED_BOOTS: [&str; 4] = ["login", "fude", "fude-pipes", "fude-start"];
+
+/// The tag and the text of `checker`'s line saying where it was placed:
+/// `loaded at 0x<image> stack 0x<page> heap 0x<page>`.
+const PLACED_TAG: &str = "checker";
+const PLACED: &str = "loaded at 0x";
+
+/// `addresses_differ_across_boots`: `lines` are `(boot, checker's line)`; an error if a line
+/// does not say three addresses, or if two boots logged the same image, stack or heap address
+/// (each is random in its zone, so equal ones mean a zone's start is not: invariant M9). A
+/// program placed at the same address in two boots by chance (one in 2^28 for each pair) fails
+/// it too.
+fn addresses_differ(lines: &[(&str, &str)]) -> Result<(), String> {
+    const KINDS: [&str; 3] = ["image", "stack", "heap"];
+    let mut seen: Vec<(&str, [u64; 3])> = Vec::new();
+    for &(boot, line) in lines {
+        let words: Vec<&str> = line
+            .get(
+                line.find("loaded at ")
+                    .ok_or_else(|| format!("{boot}: no place in {line:?}"))?..,
+            )
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        let hex = |w: Option<&&str>| {
+            w.and_then(|w| w.strip_prefix("0x"))
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+        };
+        let addresses = match words.as_slice() {
+            ["loaded", "at", image, "stack", stack, "heap", heap, ..] => {
+                [hex(Some(image)), hex(Some(stack)), hex(Some(heap))]
+            }
+            _ => [None; 3],
+        };
+        let [Some(image), Some(stack), Some(heap)] = addresses else {
+            return Err(format!("{boot}: no three addresses in {line:?}"));
+        };
+        let here = [image, stack, heap];
+        for (other, there) in &seen {
+            for (i, kind) in KINDS.iter().enumerate() {
+                if here[i] == there[i] {
+                    return Err(format!(
+                        "the {other} and {boot} boots placed checker's {kind} at the same address, {:#x}",
+                        here[i]
+                    ));
+                }
+            }
+        }
+        seen.push((boot, here));
+    }
+    Ok(())
 }
 
 /// Boots `image` with `cmdline` on `cores` cores in `place` (in the display mode
@@ -1859,7 +1938,14 @@ fn monitored_login_boot(
 /// each only after the last one's `checker` line (ruling L13): what they write to `/tmp/*.out`
 /// reaches the log as `checker  <file>: <line>`; and ends the session with `exit`
 /// ([`FUDE_LOGOUT`]). Nothing ends the session before.
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 2] = [("fude", FUDE_SHELL), ("fude-pipes", FUDE_PIPES)];
+///
+/// Phase 7.5b Task 3 adds `fude-start` ([`FUDE_START`]): stacks at start, and a kill at a touch
+/// over the budget, the one boot whose script allows a kill ([`fude_fail_on`]).
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 3] = [
+    ("fude", FUDE_SHELL),
+    ("fude-pipes", FUDE_PIPES),
+    ("fude-start", FUDE_START),
+];
 
 /// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
 const FUDE_LOGIN: &[qemu::Step] = &[
@@ -1949,36 +2035,39 @@ const FUDE_SHELL: &[qemu::Step] = &[
         text: "pwd.out: /tmp",
     },
     // Ruling L8: the interpreter's stack and the task threads' hold what brush allows:
-    // recursion past `FUNCTION_DEPTH_MAX` (30) is an error, not an overflow (`killed by #`
-    // fails the boot), a function recursing 30 deep in a command substitution runs, and so do
-    // command substitutions nested 12 deep. Ruling T2-I1: nested 24 deep they pass the
-    // session's memory, and the thread that cannot start fails its command (whose level's
-    // substitution is then empty), not the shell, which answers the next line.
+    // recursion past `FUNCTION_DEPTH_MAX` (400 since phase 7.5b Task 3, measured: Fude's
+    // `sumi/mod.rs`) is an error, not an overflow or a touch past the budget (`killed by #` and
+    // `: killed: ` fail the boot), a function recursing 400 deep in a command substitution
+    // runs, and so do command substitutions nested `SUBSTITUTION_DEPTH_MAX` (24) deep. Nested
+    // 28 deep (brush's parser takes 32) the thread past the cap is refused and fails its
+    // command (whose level's substitution is then empty), not the shell, which answers the next
+    // line (ruling T2-I1; until phase 7.5b the session's memory stopped it, with 12 levels
+    // running and 24 refused).
     qemu::Step::Type("f() { f; }; f; echo depth $? > /tmp/depth.out\n"),
     qemu::Step::Expect {
         tag: "checker",
         text: "depth.out: depth 1",
     },
     qemu::Step::Type(
-        "g() { if [ $1 -gt 0 ]; then g $(($1-1)); else echo bottom; fi; }; echo $(g 29) > /tmp/sub.out\n",
+        "g() { if [ $1 -gt 0 ]; then g $(($1-1)); else echo bottom; fi; }; echo $(g 399) > /tmp/sub.out\n",
     ),
     qemu::Step::Expect {
         tag: "checker",
         text: "sub.out: bottom",
     },
     qemu::Step::Type(
-        "s=ok; i=0; while [ $i -lt 12 ]; do s=\"\\$(echo $s)\"; i=$((i+1)); done; eval \"echo nested $s\" > /tmp/nest.out\n",
+        "s=ok; i=0; while [ $i -lt 24 ]; do s=\"\\$(echo $s)\"; i=$((i+1)); done; eval \"echo nested $s\" > /tmp/nest.out\n",
     ),
     qemu::Step::Expect {
         tag: "checker",
         text: "nest.out: nested ok",
     },
     qemu::Step::Type(
-        "s=ok; i=0; while [ $i -lt 24 ]; do s=\"\\$(echo $s)\"; i=$((i+1)); done; eval \"echo nested $s\" 2> /tmp/deep.out\n",
+        "s=ok; i=0; while [ $i -lt 28 ]; do s=\"\\$(echo $s)\"; i=$((i+1)); done; eval \"echo nested $s\" 2> /tmp/deep.out\n",
     ),
     qemu::Step::Expect {
         tag: "checker",
-        text: "deep.out: error: i/o error: cannot start: no memory",
+        text: "deep.out: error: i/o error: cannot start: substitutions nested too deep",
     },
     // Ruling T3c-C2 (review M1): the deep line's ended threads are joined at the next prompt,
     // so a program started right after it has the session's memory. Unjoined, their stacks
@@ -2412,6 +2501,93 @@ const FUDE_PIPES: &[qemu::Step] = &[
     },
 ];
 
+/// The kernel's line for a program killed at a touch its job had no room for (invariant M8):
+/// `<name>: killed: page at 0x… over its job's memory budget` (`stack page` for the main stack).
+const KILLED_AT_TOUCH: &str = ": killed: ";
+
+/// The `fude-start` boot's command lines (phase 7.5b Task 3; spec §3, §6 "done when"): a
+/// program recurses through 6 MiB of its main stack (8 MiB, fill-on-touch: invariant M10) and
+/// through a 6 MiB thread stack (fill-on-touch, from `std`'s region); a program that touches a
+/// page of its stack is charged for what it touched, not for 8 MiB (M8: under 1024 KiB in all,
+/// where the stack alone paid in full would be 8192); a file asking for a 300 MiB stack does
+/// not start, with the kernel's line and `std::process::Command`'s error both saying so; a
+/// thread asking for 512 MiB is refused by `std`; and a thread recursing through 255 MiB passes
+/// its pipeline's budget (half the session's frames) and is killed at the touch, with the
+/// kernel's line (`page at`: a thread stack is not the main stack), Fude reporting the status
+/// of a program a fault killed (137). That step is last (pre-flight A22: about 24 MiB of frames
+/// for a moment; every service's allocation failure is a fail-on line of every fude boot), and
+/// only around it are the kill lines allowed.
+const FUDE_START: &[qemu::Step] = &[
+    // The kill lines are not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
+    // instead, but around the kill.
+    qemu::Step::Forbid {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Forbid {
+        tag: "user",
+        text: KILLED_AT_TOUCH,
+    },
+    qemu::Step::Type("stacktest deep 6 > /tmp/deep.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "deep.out: deep 6 ok",
+    },
+    qemu::Step::Type("stacktest thread 6 deep > /tmp/thr.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "thr.out: thread 6 ok",
+    },
+    qemu::Step::Type("stacktest usage > /tmp/use.out\n"),
+    qemu::Step::ExpectAtMost {
+        tag: "checker",
+        text: "use.out: usage",
+        max: 1024,
+        warn: None,
+    },
+    qemu::Step::Type("bigstack 2> /tmp/big.out\n"),
+    qemu::Step::Seen {
+        tag: "user",
+        text: "bigstack: asks for a 300 MiB stack; the most is 256 MiB",
+    },
+    // The only `checker` line that can hold it: `big.out: ` and Fude's words for a command
+    // that cannot start, with `Command`'s error.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "bigstack: asks for a 300 MiB stack; the most is 256 MiB",
+    },
+    qemu::Step::Type("stacktest thread 512 2> /tmp/t512.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t512.out: stacktest: a thread's stack may be at most 256 MiB",
+    },
+    qemu::Step::Allow {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Allow {
+        tag: "user",
+        text: KILLED_AT_TOUCH,
+    },
+    qemu::Step::Type("stacktest thread 255 deep; echo $? > /tmp/kill.out\n"),
+    qemu::Step::Seen {
+        tag: "user",
+        text: "stacktest: killed: page at 0x",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "kill.out: 137",
+    },
+    qemu::Step::Forbid {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Forbid {
+        tag: "user",
+        text: KILLED_AT_TOUCH,
+    },
+];
+
 /// Every fude boot's end: `exit` ends Fude and with it the session.
 const FUDE_LOGOUT: &[qemu::Step] = &[
     qemu::Step::Allow {
@@ -2493,6 +2669,9 @@ const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("", "cannot start "),
     ("", "gave up on "),
     ("", "killed by #"),
+    // A program killed at a touch over its job's budget (phase 7.5b: Fude itself, say, at a
+    // page of a stack it recursed into).
+    ("user", KILLED_AT_TOUCH),
     // A C program's call `sumi-posix` does not answer (plan 7.5 Task 2), as its stderr shows.
     ("", "sumi-posix: no syscall"),
     // brush's words for Fude itself not starting from a session (Task 3b). Only `fude`: a step
@@ -2516,9 +2695,23 @@ fn fude_boot_check(
         place,
         image,
         &fude_boot_script(lines, &count),
-        &fail_on(FUDE_BOOT_FAIL_ON),
+        &fude_fail_on(lines),
         FUDE_BOOT_TIMEOUT,
     )
+}
+
+/// The lines that fail the fude boot whose command lines are `lines` at once: the services'
+/// and [`FUDE_BOOT_FAIL_ON`], but those `lines` allow somewhere (an `Allow` step: the fude-start
+/// boot's kill), which it forbids itself outside that window instead (`Forbid` steps).
+fn fude_fail_on(lines: &[qemu::Step]) -> Vec<(&'static str, &'static str)> {
+    fail_on(FUDE_BOOT_FAIL_ON)
+        .into_iter()
+        .filter(|&(tag, text)| {
+            !lines
+                .iter()
+                .any(|step| matches!(*step, qemu::Step::Allow { tag: t, text: x } if (t, x) == (tag, text)))
+        })
+        .collect()
 }
 
 /// The Doom boot (plan 7.5 Task 3; rulings 75-L11, 75-L13; consoles spec §18.5 "done when Doom
@@ -3937,6 +4130,7 @@ mod tests {
                 } => logged_in = true,
                 qemu::Step::Expect { tag: "checker", .. }
                 | qemu::Step::ExpectAtLeast { tag: "checker", .. }
+                | qemu::Step::ExpectAtMost { tag: "checker", .. }
                 | qemu::Step::Await { tag: "checker", .. } => answered = true,
                 // `read -s` waits for its line once the console's echo is off.
                 qemu::Step::Expect {
@@ -4015,10 +4209,54 @@ mod tests {
     /// No line a fude boot waits for would fail it.
     #[test]
     fn the_fude_boot_never_fails_on_what_it_expects() {
-        let fail = [FUDE_BOOT_FAIL_ON, SERVICES_FAIL_ON].concat();
         let count = pipeline_count();
-        let scripts = FUDE_BOOTS.map(|(_, lines)| fude_boot_script(lines, &count));
-        for step in scripts.iter().flatten() {
+        for (_, lines) in FUDE_BOOTS {
+            fude_boot_never_fails_on_what_it_expects(
+                &fude_boot_script(lines, &count),
+                &fude_fail_on(lines),
+            );
+        }
+        // Ruling L25: the login boot's lines, and a program of the session killed by a fault.
+        for line in LOGIN_BOOT_FAIL_ON {
+            assert!(FUDE_BOOT_FAIL_ON.contains(line), "{line:?}");
+        }
+        assert!(FUDE_BOOT_FAIL_ON.contains(&("", "killed by #")));
+        assert!(FUDE_BOOT_FAIL_ON.contains(&("user", KILLED_AT_TOUCH)));
+        assert_eq!(FUDE_BOOT_TIMEOUT, 300);
+    }
+
+    /// Phase 7.5b Task 3: a fude boot fails on every line of [`FUDE_BOOT_FAIL_ON`] but those its
+    /// script allows; those it forbids itself from the start, so they fail it everywhere but in
+    /// the window it opens. Only the fude-start boot opens one, for its kill.
+    #[test]
+    fn a_fude_boot_forbids_what_it_allows_outside_the_window() {
+        for (name, lines) in FUDE_BOOTS {
+            let allowed: Vec<(&str, &str)> = fail_on(FUDE_BOOT_FAIL_ON)
+                .into_iter()
+                .filter(|line| !fude_fail_on(lines).contains(line))
+                .collect();
+            if name == "fude-start" {
+                assert_eq!(allowed, [("", KILLED), ("user", KILLED_AT_TOUCH)]);
+            } else {
+                assert!(allowed.is_empty(), "{name}: {allowed:?}");
+            }
+            for (tag, text) in allowed {
+                let forbids = |step: &qemu::Step| matches!(*step, qemu::Step::Forbid { tag: t, text: x } if (t, x) == (tag, text));
+                let allows = |step: &qemu::Step| matches!(*step, qemu::Step::Allow { tag: t, text: x } if (t, x) == (tag, text));
+                // Forbidden from the boot's start (the fail-on list no longer has it), allowed
+                // once, forbidden again before the session ends.
+                let script = fude_boot_script(lines, "");
+                let allow = script.iter().position(allows).expect("allowed");
+                let first = script.iter().position(forbids);
+                let again = script.iter().rposition(forbids);
+                assert!(first.is_some_and(|f| f < allow), "{name}: forbidden first");
+                assert!(again.is_some_and(|f| f > allow), "{name}: forbidden again");
+            }
+        }
+    }
+
+    fn fude_boot_never_fails_on_what_it_expects(script: &[qemu::Step], fail: &[(&str, &str)]) {
+        for step in script {
             let (tag, text) = match *step {
                 qemu::Step::Expect { tag, text }
                 | qemu::Step::Seen { tag, text }
@@ -4028,19 +4266,52 @@ mod tests {
                 | qemu::Step::ExpectAtLeast { tag, text, .. } => (tag, text),
                 _ => continue,
             };
-            for &(t, x) in &fail {
+            for &(t, x) in fail {
                 assert!(
                     !((t.is_empty() || t == tag) && text.contains(x)),
                     "{tag}  {text:?} fails on ({t:?}, {x:?})"
                 );
             }
         }
-        // Ruling L25: the login boot's lines, and a program of the session killed by a fault.
-        for line in LOGIN_BOOT_FAIL_ON {
-            assert!(FUDE_BOOT_FAIL_ON.contains(line), "{line:?}");
+    }
+
+    /// Phase 7.5b Task 3 (invariant M9): `addresses_differ_across_boots` passes on lines whose
+    /// addresses all differ, and fails on two boots that logged the same image, stack or heap
+    /// address, or a line without three addresses.
+    #[test]
+    fn addresses_differ_detects_equal() {
+        let line = |image: u64, stack: u64, heap: u64| {
+            format!("loaded at {image:#x} stack {stack:#x} heap {heap:#x}")
+        };
+        let a = line(0x1234_5678_9000, 0x7f12_3456_7000, 0x1abc_def0_1000);
+        let b = line(0x1234_5678_a000, 0x7f12_3456_8000, 0x1abc_def0_2000);
+        let c = line(0x1334_5678_9000, 0x7f13_3456_7000, 0x1bbc_def0_1000);
+        assert_eq!(
+            addresses_differ(&[("login", &a), ("fude", &b), ("fude-pipes", &c)]),
+            Ok(())
+        );
+        // Two equal lines fail.
+        let err = addresses_differ(&[("login", &a), ("fude", &b), ("fude-pipes", &a)]).unwrap_err();
+        assert!(
+            err.contains("login and fude-pipes") && err.contains("image"),
+            "{err}"
+        );
+        // So does one address alike, whichever.
+        for (i, kind) in ["image", "stack", "heap"].iter().enumerate() {
+            let mut parts = [0x1000_0000_1000u64, 0x7f00_0000_2000, 0x1000_0000_3000];
+            let first = line(parts[0], parts[1], parts[2]);
+            for p in &mut parts {
+                *p += 0x1000_0000;
+            }
+            parts[i] -= 0x1000_0000;
+            let second = line(parts[0], parts[1], parts[2]);
+            let err = addresses_differ(&[("fude", &first), ("fude-start", &second)]).unwrap_err();
+            assert!(err.contains(kind), "{kind}: {err}");
         }
-        assert!(FUDE_BOOT_FAIL_ON.contains(&("", "killed by #")));
-        assert_eq!(FUDE_BOOT_TIMEOUT, 300);
+        // A line that says no three addresses fails.
+        assert!(addresses_differ(&[("login", "loaded at 0x1000 stack 0x2000")]).is_err());
+        assert!(addresses_differ(&[("login", "loaded at 0x1000 stack zz heap 0x3")]).is_err());
+        assert!(addresses_differ(&[("login", "nothing")]).is_err());
     }
 
     /// No line the login boot waits for would fail it: no fail-on text of its tag (or of any

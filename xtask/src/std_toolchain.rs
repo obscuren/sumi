@@ -4,7 +4,7 @@
 //!
 //! [`ensure`] makes the copy once per overlay: `target/sumi/toolchain/<nightly>-<hash>/`, the
 //! nightly's whole sysroot cloned (`cp -c` on APFS; a plain copy, about 514 MB, elsewhere),
-//! with Sumi's three crates beside the library (`lib/rustlib/src/rust/sumi/`, the repository's
+//! with Sumi's four crates beside the library (`lib/rustlib/src/rust/sumi/`, the repository's
 //! layout, under a generated workspace manifest), `files/` laid over the library and
 //! `patches/` applied to it. A copied `rustc` finds its sysroot next to itself, so
 //! `-Zbuild-std` builds the overlaid sources. The hash covers everything laid in, so an edit
@@ -21,7 +21,13 @@ use std::process::Command;
 const OVERLAY: &str = "third_party/rust-std-sumi";
 /// The repository's crates `std` depends on, by their paths in the repository (the copy keeps
 /// them under the same paths below `lib/rustlib/src/rust/sumi/`).
-const CRATES: [&str; 3] = ["crates/sumi-abi", "crates/sumi-proto", "user/sumi-sys"];
+const CRATES: [&str; 4] = [
+    "crates/sumi-abi",
+    "crates/sumi-proto",
+    "user/sumi-sys",
+    // The start's self-relocation and `Command::spawn`'s header check (phase 7.5b Task 3).
+    "crates/sumi-elf",
+];
 /// The library sources in a sysroot.
 const LIBRARY: &str = "lib/rustlib/src/rust/library";
 /// Where the crates go in the copy, beside the library.
@@ -315,7 +321,7 @@ impl Fnv {
 }
 
 /// The cargo command that builds `user-std/` with `toolchain` for `x86_64-unknown-sumi`,
-/// release, without debuginfo, into `target/user-std` (linked at `0x400000` by
+/// release, without debuginfo, into `target/user-std` (position-independent, linked by
 /// `user-std.ld`); the caller adds what to build.
 fn cargo_build(root: &Path, toolchain: &Toolchain) -> Command {
     let script = root.join(OVERLAY).join("user-std.ld");
@@ -333,7 +339,15 @@ fn cargo_build(root: &Path, toolchain: &Toolchain) -> Command {
         .args(["--manifest-path", "user-std/Cargo.toml"])
         .args(["--target-dir", "target/user-std"])
         .env("RUSTC", toolchain.rustc())
-        .env("RUSTFLAGS", format!("-C link-arg=-T{}", script.display()))
+        // Position-independent programs (the target's `pie`) pack the relative relocations
+        // their start applies (`DT_RELR`), as `sumi-rt`'s do (phase 7.5b Task 3).
+        .env(
+            "RUSTFLAGS",
+            format!(
+                "-C link-arg=-T{} -C link-arg=-zpack-relative-relocs",
+                script.display()
+            ),
+        )
         .env("CARGO_PROFILE_RELEASE_DEBUG", "false")
         .env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
         // The stable toolchain's, from `cargo xtask`: not for this cargo.
@@ -451,7 +465,7 @@ pub fn fude_check(root: &Path) -> Result<(), String> {
 }
 
 /// The cargo command that builds Fude for `x86_64-unknown-sumi` with `toolchain` (plan 7e
-/// Task 2): offline, into [`FUDE_TARGET_DIR`], linked at `0x400000` by `user-std.ld` as every
+/// Task 2): offline, into [`FUDE_TARGET_DIR`], position-independent by `user-std.ld` as every
 /// `std` program is, with `getrandom`'s custom backend ([`FUDE_RUSTFLAGS`]). Fude is the
 /// largest program a session starts, and a spawn copies the whole ELF (into the starter's
 /// kernel heap, and into the child's memory), so it is built small: optimised for size, as one
@@ -476,7 +490,10 @@ fn cargo_build_fude(root: &Path, toolchain: &Toolchain) -> Command {
         .env("RUSTC", toolchain.rustc())
         .env(
             "RUSTFLAGS",
-            format!("-C link-arg=-T{} {FUDE_RUSTFLAGS}", script.display()),
+            format!(
+                "-C link-arg=-T{} -C link-arg=-zpack-relative-relocs {FUDE_RUSTFLAGS}",
+                script.display()
+            ),
         )
         .env("CARGO_PROFILE_RELEASE_DEBUG", "false")
         .env("CARGO_PROFILE_RELEASE_STRIP", "symbols")
@@ -583,13 +600,37 @@ mod tests {
         let root = "[workspace]\nmembers = [\"x\"]\n\n[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n\n[profile.release]\npanic = \"abort\"\n";
         let m = crates_manifest(root).unwrap();
         assert!(
-            m.contains("members = [\"crates/sumi-abi\", \"crates/sumi-proto\", \"user/sumi-sys\"]")
+            m.contains("members = [\"crates/sumi-abi\", \"crates/sumi-proto\", \"user/sumi-sys\", \"crates/sumi-elf\"]")
         );
         assert!(m.ends_with(
             "[workspace.package]\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT\"\n"
         ));
         assert!(!m.contains("profile"));
         assert!(crates_manifest("[workspace]\n").is_err());
+    }
+
+    /// Phase 7.5b Task 3: `std` programs link with `user-std.ld` and pack their relative
+    /// relocations (`DT_RELR`), which `std`'s start applies (`sumi_elf::reloc`), as `sumi-rt`
+    /// programs do.
+    #[test]
+    fn std_programs_link_with_packed_relocations() {
+        let root = Path::new("/repo");
+        let toolchain = Toolchain {
+            nightly: "nightly-2026-12-01".into(),
+            sysroot: PathBuf::from("/repo/target/sumi/toolchain/copy"),
+        };
+        let cmd = cargo_build(root, &toolchain);
+        let rustflags = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "RUSTFLAGS")
+            .and_then(|(_, v)| v)
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(
+            rustflags,
+            "-C link-arg=-T/repo/third_party/rust-std-sumi/user-std.ld -C link-arg=-zpack-relative-relocs"
+        );
     }
 
     /// `fude-check` checks brush-core and brush-builtins for Sumi offline, with `getrandom`'s
@@ -736,7 +777,7 @@ mod tests {
         };
         assert_eq!(
             get("RUSTFLAGS"),
-            "-C link-arg=-T/repo/third_party/rust-std-sumi/user-std.ld --cfg getrandom_backend=\"custom\""
+            "-C link-arg=-T/repo/third_party/rust-std-sumi/user-std.ld -C link-arg=-zpack-relative-relocs --cfg getrandom_backend=\"custom\""
         );
         assert_eq!(get("CARGO_PROFILE_RELEASE_OPT_LEVEL"), "z");
         assert_eq!(get("CARGO_PROFILE_RELEASE_LTO"), "fat");

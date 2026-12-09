@@ -2,17 +2,18 @@ diff --git a/Cargo.lock b/Cargo.lock
 index 27cb038..0badd42 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -351,6 +351,9 @@ dependencies = [
+@@ -351,6 +351,10 @@ dependencies = [
   "rand_xorshift",
   "rustc-demangle",
   "std_detect",
 + "sumi-abi",
++ "sumi-elf",
 + "sumi-proto",
 + "sumi-sys",
   "unwind",
   "vex-sdk",
   "wasip1",
-@@ -368,6 +371,30 @@ dependencies = [
+@@ -368,6 +372,39 @@ dependencies = [
   "rustc-std-workspace-core",
  ]
  
@@ -21,6 +22,15 @@ index 27cb038..0badd42 100644
 +version = "0.1.0"
 +dependencies = [
 + "rustc-std-workspace-core",
++]
++
++[[package]]
++name = "sumi-elf"
++version = "0.1.0"
++dependencies = [
++ "rustc-std-workspace-alloc",
++ "rustc-std-workspace-core",
++ "sumi-abi",
 +]
 +
 +[[package]]
@@ -56,12 +66,13 @@ index 6248f3c..ed46c7d 100644
  dlmalloc = { version = "0.2.10", features = ['rustc-dep-of-std'] }
  
  [target.x86_64-fortanix-unknown-sgx.dependencies]
-@@ -73,6 +73,11 @@ fortanix-sgx-abi = { version = "0.6.1", features = [
+@@ -73,6 +73,12 @@ fortanix-sgx-abi = { version = "0.6.1", features = [
  [target.'cfg(target_os = "motor")'.dependencies]
  moto-rt = { version = "0.17", features = ['rustc-dep-of-std'], public = true }
  
 +[target.'cfg(target_os = "sumi")'.dependencies]
 +sumi-abi = { path = "../../sumi/crates/sumi-abi", features = ['rustc-dep-of-std'] }
++sumi-elf = { path = "../../sumi/crates/sumi-elf", features = ['rustc-dep-of-std'] }
 +sumi-proto = { path = "../../sumi/crates/sumi-proto", features = ['rustc-dep-of-std'] }
 +sumi-sys = { path = "../../sumi/user/sumi-sys", features = ['rustc-dep-of-std'] }
 +

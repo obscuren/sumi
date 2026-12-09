@@ -1,11 +1,20 @@
-//! The process entry point. The kernel enters `_start` with a 16-byte-aligned stack (64 KiB,
-//! the kernel's `USER_STACK_SIZE`) and no return address, `Handle(1)` holding the bootstrap
-//! message.
+//! The process entry point. The kernel enters `_start` with a 16-byte-aligned stack (the main
+//! stack, 8 MiB unless the file asks otherwise, fill-on-touch: invariant M10) and no return
+//! address, `Handle(1)` holding the bootstrap message, the program loaded at a random base
+//! (invariant M9).
 
 use crate::sys::pal::{EXIT_NO_MEMORY_AT_START, startup, tls};
 
-/// Clears `rbp` (it ends frame-pointer walks) and calls [`start`], which gets the ABI's
-/// alignment from the `call`.
+/// Relocates the program, then calls [`start`]. Clears `rbp` (it ends frame-pointer walks);
+/// each `call` gives its callee the ABI's alignment.
+///
+/// The first thing it does is relocate the program (invariant P6; phase 7.5b Task 3, as
+/// `sumi-rt`'s `_start` does): the kernel loaded the image at a base of its choosing and
+/// changed no byte of it, so every pointer stored in its data still counts from 0 until
+/// [`relocate_or_exit`] has added the base. Both arguments are taken relative to the
+/// instruction pointer, which needs no relocation: the image's base (`__ehdr_start`, the
+/// file's own header, which `user-std.ld` maps first) and its dynamic table (`_DYNAMIC`). Both
+/// are weak, as in `sumi-rt`: a file without them relocates nothing.
 ///
 /// # Safety
 /// Only the kernel may jump here, once, at process start.
@@ -14,12 +23,42 @@ use crate::sys::pal::{EXIT_NO_MEMORY_AT_START, startup, tls};
 #[unsafe(no_mangle)]
 unsafe extern "C" fn _start() -> ! {
     core::arch::naked_asm!(
+        ".weak __ehdr_start",
+        ".weak _DYNAMIC",
         "xor ebp, ebp",
         "and rsp, -16",
+        "lea rdi, [rip + __ehdr_start]",
+        "lea rsi, [rip + _DYNAMIC]",
+        "call {relocate}",
         "call {start}",
         "ud2",
+        relocate = sym relocate_or_exit,
         start = sym start,
     )
+}
+
+/// Applies the program's relocations to itself (`sumi_elf::reloc::relocate`, with the image's
+/// base and its dynamic table), or ends the program with `EXIT_BAD_RELOCATION` (103) if they
+/// are not all of the one kind a self-contained file has. A C-ABI function, so that the
+/// assembly in `_start` relies on nothing the compiler does not promise (pre-flight A6).
+///
+/// It runs before relocation, and so must not read a relocated pointer or panic: no
+/// `static`, no formatting, no slice, and no call to a function of another crate that is not
+/// inlined. `relocate` keeps the same rule and is always inlined; `exit` is one inline system
+/// call.
+///
+/// # Safety
+/// Called once, by `_start`, with the image's base and the address of its dynamic table (or
+/// 0 for both), before anything else runs.
+#[cfg(not(test))]
+#[inline(never)]
+unsafe extern "C" fn relocate_or_exit(base: usize, dynamic: *const u64) {
+    // SAFETY: the caller's contract is `relocate`'s: the running image's own base and dynamic
+    // table, its relocated places writable (`user-std.ld` puts them in the writable segments,
+    // and the build checks it), nothing else running yet.
+    if unsafe { sumi_elf::reloc::relocate(base, dynamic) }.is_err() {
+        sumi_sys::exit(sumi_elf::reloc::EXIT_BAD_RELOCATION);
+    }
 }
 
 /// Sets up the main thread's thread-local block (before anything can touch a thread-local),

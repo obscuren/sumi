@@ -72,38 +72,56 @@ impl Files {
 
 /// Where a boot's serial output (and the xtask lines about it) goes: echoed as it arrives
 /// (one boot at a time), or kept for the caller to print with the boot's result (boots run in
-/// parallel). Clones share the kept text.
+/// parallel). Either way the lines are kept until [`Console::take`], for [`Console::find`].
+/// Clones share the kept text.
 #[derive(Clone)]
-pub struct Console(Option<Arc<Mutex<String>>>);
+pub struct Console {
+    live: bool,
+    text: Arc<Mutex<String>>,
+}
 
 impl Console {
     /// Echoes every line at once.
     pub fn live() -> Console {
-        Console(None)
+        Console {
+            live: true,
+            text: Arc::default(),
+        }
     }
 
     /// Keeps every line for [`Console::take`].
     pub fn kept() -> Console {
-        Console(Some(Arc::new(Mutex::new(String::new()))))
-    }
-
-    /// Prints or keeps `line`.
-    pub fn line(&self, line: &str) {
-        match &self.0 {
-            None => println!("{line}"),
-            Some(text) => {
-                let mut text = text.lock().unwrap_or_else(|e| e.into_inner());
-                text.push_str(line);
-                text.push('\n');
-            }
+        Console {
+            live: false,
+            text: Arc::default(),
         }
     }
 
-    /// The lines kept so far (none if live), leaving none kept.
-    pub fn take(&self) -> String {
-        self.0.as_ref().map_or_else(String::new, |text| {
-            std::mem::take(&mut *text.lock().unwrap_or_else(|e| e.into_inner()))
+    /// Prints or keeps `line` (kept either way, for [`Console::find`]).
+    pub fn line(&self, line: &str) {
+        if self.live {
+            println!("{line}");
+        }
+        let mut text = self.text.lock().unwrap_or_else(|e| e.into_inner());
+        text.push_str(line);
+        text.push('\n');
+    }
+
+    /// The message (ANSI codes stripped) of the first line kept so far with the tag `tag` whose
+    /// message contains `text` (as a boot step matches: [`split_line`]).
+    pub fn find(&self, tag: &str, text: &str) -> Option<String> {
+        let kept = self.text.lock().unwrap_or_else(|e| e.into_inner());
+        kept.lines().find_map(|line| {
+            let line = strip_ansi(line);
+            let (t, message) = split_line(&line)?;
+            (t == tag && message.contains(text)).then(|| message.to_owned())
         })
+    }
+
+    /// The lines kept so far (none if live: they were printed), leaving none kept.
+    pub fn take(&self) -> String {
+        let text = std::mem::take(&mut *self.text.lock().unwrap_or_else(|e| e.into_inner()));
+        if self.live { String::new() } else { text }
     }
 }
 
@@ -1173,6 +1191,25 @@ mod tests {
         assert_eq!(console.take(), "one\ntwo\n");
         assert_eq!(other.take(), "", "taken");
         assert_eq!(Console::live().take(), "");
+    }
+
+    /// Phase 7.5b Task 3: a boot's lines can be searched before they are taken, whether they
+    /// were echoed or kept, by tag and text as a step matches them, ANSI codes stripped.
+    #[test]
+    fn a_console_finds_a_line_by_tag_and_text() {
+        for console in [Console::kept(), Console::live()] {
+            console.line("  1.000  init     started checker");
+            console
+                .line("  1.200  checker  \x1b[2mloaded at 0x1000 stack 0x2000 heap 0x3000\x1b[0m");
+            assert_eq!(
+                console.find("checker", "loaded at 0x").as_deref(),
+                Some("loaded at 0x1000 stack 0x2000 heap 0x3000")
+            );
+            assert_eq!(console.find("init", "loaded at"), None);
+            assert_eq!(console.find("checker", "nothing"), None);
+            let _ = console.take();
+            assert_eq!(console.find("checker", "loaded at 0x"), None, "taken");
+        }
     }
 
     #[test]

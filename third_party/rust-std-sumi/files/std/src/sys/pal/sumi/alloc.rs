@@ -1,30 +1,31 @@
 //! The heap: `dlmalloc` (`std`'s own locked dependency, as on wasm and xous), growing by
-//! mapping fresh memory objects of whole 64 KiB chunks upward from [`HEAP_BASE`], the address
-//! `sumi-rt`'s heap uses (`user/sumi-rt/src/heap.rs`): one heap per process. It never gives
-//! memory back. A departure from consoles spec §15.3's "`sumi-rt`'s heap" (plan 7b ruling
-//! G16): `std` cannot depend on `sumi-rt`, whose allocator is not in the library's lock.
+//! mapping fresh memory objects of whole 64 KiB chunks upward from a random page in the first
+//! 1 TiB of the heap's zone (`sumi_abi::layout::random_start(HEAP_BASE, r)`, picked at the
+//! first allocation: invariant M9), the zone `sumi-rt`'s heap uses (`user/sumi-rt/src/heap.rs`):
+//! one heap per process. It never gives memory back. A departure from consoles spec §15.3's
+//! "`sumi-rt`'s heap" (plan 7b ruling G16): `std` cannot depend on `sumi-rt`, whose allocator
+//! is not in the library's lock.
 //!
 //! One futex lock guards it (`sys::sync::Mutex`: no allocation, no thread-local), so threads
 //! on any core may allocate.
 
+use sumi_abi::layout::{HEAP_BASE, HEAP_END, random_start};
 use sumi_sys::MAP_WRITE;
 
 use crate::alloc::Layout;
 use crate::cell::{Cell, UnsafeCell};
 use crate::ptr;
 use crate::sys::pal::handle::OwnedHandle;
+use crate::sys::pal::tls::random_u64;
 use crate::sys::sync::Mutex;
 
-/// Where the heap starts: `sumi-rt`'s `HEAP_BASE`. The heap owns `HEAP_BASE .. HEAP_END`.
-const HEAP_BASE: u64 = 0x0000_1000_0000_0000;
-/// Where the heap's region ends: `sumi-rt`'s `vm::VM_BASE`.
-const HEAP_END: u64 = 0x0000_2000_0000_0000;
 /// The heap grows by whole chunks of this many bytes (`dlmalloc`'s default granularity).
 const CHUNK: usize = 64 * 1024;
 
 /// The memory `dlmalloc` asks for: fresh memory objects at the heap's top.
 struct Pages {
-    /// `HEAP_BASE` plus every byte mapped so far. Only touched under the heap's lock.
+    /// The heap's random start plus every byte mapped so far; 0 until the first allocation
+    /// picks the start. Only touched under the heap's lock.
     top: Cell<u64>,
 }
 
@@ -37,6 +38,9 @@ unsafe impl dlmalloc::Allocator for Pages {
         let Some(size) = size.checked_next_multiple_of(CHUNK) else {
             return failed;
         };
+        if self.top.get() == 0 {
+            self.top.set(random_start(HEAP_BASE, random_u64()));
+        }
         let top = self.top.get();
         let Some(end) = top.checked_add(size as u64).filter(|&end| end <= HEAP_END) else {
             return failed;
@@ -93,7 +97,7 @@ unsafe impl Sync for Heap {}
 static HEAP: Heap = Heap {
     lock: Mutex::new(),
     dlmalloc: UnsafeCell::new(dlmalloc::Dlmalloc::new_with_allocator(Pages {
-        top: Cell::new(HEAP_BASE),
+        top: Cell::new(0),
     })),
 };
 
