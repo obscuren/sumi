@@ -24,7 +24,7 @@ use crate::user::identity::Identity;
 use crate::user::process::{self, Process, names_match};
 use crate::user::usercopy::{
     check_user_bounds, check_user_readable, check_user_writable, copy_from_user, copy_to_user,
-    read_translated,
+    fill_user, read_translated,
 };
 
 /// The process `h` names, if `h` holds `required`.
@@ -120,12 +120,11 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     let out = args.out_process as u64;
     let startup = args.startup as u64;
     // Early, so a bad pointer costs no child; the write at the commit point, and the copy of
-    // the start-up bytes, cope if a page goes meanwhile.
-    {
-        let space = caller.space();
-        check_user_writable(&space, out, 8)?;
-        check_user_readable(&space, startup, startup_len as u64)?;
-    }
+    // the start-up bytes, cope if a page goes meanwhile. That write is made under the table's
+    // lock, where it cannot fill a page that is filled when touched: so `out`'s pages are
+    // filled here (`NoMemory` if the job has no room for them), which checks them too.
+    fill_user(out, 8, true)?;
+    check_user_readable(&caller.space(), startup, startup_len as u64)?;
     let name = core::str::from_utf8(name).map_err(|_| Error::Invalid)?;
     // It tags the child's log lines: no control or bidi character (invariant B10).
     if !sumi_abi::process_name_ok(name) {

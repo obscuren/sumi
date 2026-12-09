@@ -309,6 +309,9 @@ impl<T> Mutex<T> {
                 Wake::Ready(())
             ) {}
         }
+        // The thread counts the sleeping locks it holds (`sched::current_holds_mutex`): a
+        // user copy made under one does not take the address-space lock to fill a page.
+        sched::count_mutex(true);
         MutexGuard {
             mutex: self,
             _not_send: PhantomData,
@@ -346,6 +349,8 @@ impl<T> DerefMut for MutexGuard<'_, T> {
 
 impl<T> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
+        // By the thread that locked it: a guard is not `Send`.
+        sched::count_mutex(false);
         self.mutex.unlock();
     }
 }

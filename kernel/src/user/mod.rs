@@ -1,6 +1,7 @@
 //! User processes: loading programs, the system calls they make, and the checked copies
 //! between user and kernel memory.
 
+pub mod fault;
 pub mod identity;
 pub mod loader;
 pub mod process;
@@ -58,6 +59,19 @@ pub static TEST_WAIT_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_WAIT_RULE
 /// else with the number of the first check that failed.
 #[cfg(feature = "ktest")]
 pub static TEST_VMO_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_VMO_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): exercises fill-on-touch memory objects; exits with 0 if
+/// every rule held, else with the number of the first check that failed.
+#[cfg(feature = "ktest")]
+pub static TEST_TOUCH_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TOUCH_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): touches a fill-on-touch object in ways that must kill it.
+#[cfg(feature = "ktest")]
+pub static TEST_TOUCH_HOG_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TOUCH_HOG_ELF"));
+
+/// Test fixture (`user/testprogs`): races on a fill-on-touch object between its threads.
+#[cfg(feature = "ktest")]
+pub static TEST_TOUCH_RACE_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TOUCH_RACE_ELF"));
 
 /// Test fixture (`user/testprogs`): spawns `handle_rules` from a memory object and checks the
 /// process calls (ruling R3); exits with 0, with the first spawn's error code, or with the
@@ -1761,6 +1775,255 @@ pub(crate) mod tests {
             "it wrote to the mapping, then faulted on it; log:\n{log}"
         );
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    /// Starts `elf` as root in `job` with `handles` named by `names`.
+    fn start_with(
+        job: &Arc<Job>,
+        elf: &[u8],
+        name: &str,
+        handles: Vec<(Object, u32)>,
+        names: &[u8],
+    ) -> Arc<Process> {
+        process::spawn(job, elf, name, Identity::ROOT, handles, names)
+            .expect("the program loads")
+            .1
+    }
+
+    /// A job capped at `frames` frames, otherwise unlimited.
+    fn job_of_frames(frames: u64) -> crate::object::job::LiveJob {
+        Job::new_child(
+            &Job::root(),
+            sumi_abi::JobLimits {
+                frames,
+                ..sumi_abi::JobLimits::UNLIMITED
+            },
+            false,
+        )
+        .expect("room for a job")
+    }
+
+    ktest!(touch_rules, {
+        // Fill-on-touch memory objects through the system calls (invariant M8), checked by
+        // `touch_rules` from ring 3 in three parts (see its module docs and exit codes).
+        //
+        // The rules: with its own job (for `job_usage`), its own image (to spawn from) and
+        // the log source (for `log_read`).
+        let images = child_job();
+        let elf = MemoryObject::create(&images, TEST_TOUCH_RULES_ELF.len() as u64)
+            .expect("room for the image");
+        elf.write(0, TEST_TOUCH_RULES_ELF).expect("in range");
+        let job = child_job();
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            let process = start_with(
+                &job,
+                TEST_TOUCH_RULES_ELF,
+                "touch_rules",
+                alloc::vec![
+                    (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                    (Object::Job(job.clone()), JOB_RIGHTS),
+                    (Object::Memory(elf.clone()), memory::VMO_RIGHTS),
+                    (Object::LogSource(log::log_source()), LOG_SOURCE_RIGHTS),
+                ],
+                b"debug_log\0job\0self_elf\0log_source\0",
+            );
+            result = Some(ended_within(&process, 60));
+        });
+        assert_eq!(
+            result,
+            Some(Some(Exited(0))),
+            "number of the first fill-on-touch rule that failed (or it did not end); log:\n{log}"
+        );
+        assert!(
+            log.contains("touch_rules: rules held"),
+            "captured log:\n{log}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+
+        // No frame left: a system call's fill is `NoMemory`, and kills nothing.
+        let capped = job_of_frames(256);
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            let process = start_with(
+                &capped,
+                TEST_TOUCH_RULES_ELF,
+                "touch_budget",
+                alloc::vec![(Object::Job(capped.clone()), JOB_RIGHTS)],
+                b"budget_job\0",
+            );
+            result = Some(ended_within(&process, 60));
+        });
+        assert_eq!(
+            result,
+            Some(Some(Exited(0))),
+            "number of the first over-budget rule that failed; log:\n{log}"
+        );
+        assert!(!log.contains("killed"), "captured log:\n{log}");
+        assert_eq!(capped.usage(), sumi_abi::JobLimits::default());
+
+        // A debugger's read of a target's fill-on-touch mapping (pre-flight A12.3).
+        let pair = child_job();
+        let (theirs, ours) = channel::create(&pair).expect("room for a channel");
+        let mut results = None;
+        let log = crate::klog::capture(|| {
+            let target = start_with(
+                &pair,
+                TEST_TOUCH_RULES_ELF,
+                "touch_target",
+                alloc::vec![(Object::Channel(theirs), channel::END_RIGHTS)],
+                b"target_ready\0",
+            );
+            let debugger = start_with(
+                &pair,
+                TEST_TOUCH_RULES_ELF,
+                "touch_debugger",
+                alloc::vec![
+                    (Object::Process(target.clone()), sumi_abi::PROCESS_RIGHTS),
+                    (Object::Channel(ours), channel::END_RIGHTS),
+                    (Object::Job(pair.clone()), JOB_RIGHTS),
+                ],
+                b"target\0ready\0job\0",
+            );
+            results = Some((ended_within(&debugger, 60), ended_within(&target, 60)));
+        });
+        assert_eq!(
+            results,
+            Some((
+                Some(Exited(0)),
+                Some(Killed {
+                    vector: sumi_abi::KILL_BY_MANAGE
+                })
+            )),
+            "the debugger's first failed check, and how the target ended; log:\n{log}"
+        );
+        assert_eq!(pair.usage(), sumi_abi::JobLimits::default());
+    });
+
+    ktest!(touch_over_budget_kills, {
+        // A touch the job has no frame for kills the program (and only it), as a fault does,
+        // with a line that says why; everything it was charged is back.
+        let job = job_of_frames(64);
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            let process = start_with(
+                &job,
+                TEST_TOUCH_HOG_ELF,
+                "touch_hog",
+                alloc::vec![(Object::DebugLog, DEBUG_LOG_RIGHTS)],
+                b"hog\0",
+            );
+            result = Some(ended_within(&process, 60));
+        });
+        assert_eq!(result, Some(Some(Killed { vector: 14 })), "log:\n{log}");
+        assert!(
+            log.contains("touch_hog: killed: page at 0x")
+                && log.contains(" over its job's memory budget"),
+            "log:\n{log}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+
+        // A write to a page never touched of a read-only mapping is no fill: killed as any
+        // write through a read-only mapping is, with the fault's own line.
+        let job = child_job();
+        let mut result = None;
+        let log = crate::klog::capture(|| {
+            let process = start_with(
+                &job,
+                TEST_TOUCH_HOG_ELF,
+                "touch_hog",
+                alloc::vec![(Object::DebugLog, DEBUG_LOG_RIGHTS)],
+                b"readonly\0",
+            );
+            result = Some(ended_within(&process, 60));
+        });
+        assert_eq!(result, Some(Some(Killed { vector: 14 })), "log:\n{log}");
+        assert!(
+            log.contains(", cr2 0x10001000\n") && !log.contains("memory budget"),
+            "log:\n{log}"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    /// Runs `touch_race` in `mode` in `job`, with `job` as its own job; returns how it ended.
+    fn touch_race(job: &crate::object::job::LiveJob, mode: &[u8]) -> Option<ExitStatus> {
+        let mut names = Vec::from(&b"job\0"[..]);
+        names.extend_from_slice(mode);
+        names.push(0);
+        let process = start_with(
+            job,
+            TEST_TOUCH_RACE_ELF,
+            "touch_race",
+            alloc::vec![
+                (Object::Job(job.clone()), JOB_RIGHTS),
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+            ],
+            &names,
+        );
+        ended_within(&process, 120)
+    }
+
+    ktest!(concurrent_touch_one_frame, {
+        // Four threads on four cores touch the same 64 untouched pages at once, eight times
+        // over: each round charges exactly 64 frames and every page holds all four marks
+        // (`touch_race`'s checks 4 and 5). Run with `--repeat 20`.
+        let job = child_job();
+        let found = crate::mm::vmm::fills_found_present();
+        assert_eq!(
+            touch_race(&job, b"touch"),
+            Some(Exited(0)),
+            "the number of the first check that failed"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+        // Not asserted (a race is never certain), but reported: how often a touch found its
+        // page filled by another thread once it had the lock.
+        crate::arch::x86_64::serial::serial_println!(
+            "concurrent_touch_one_frame: {} touches of 512 pages lost their race",
+            crate::mm::vmm::fills_found_present() - found
+        );
+    });
+
+    ktest!(touch_races_vmo_write, {
+        // One thread touches 64 untouched pages while another `vmo_write`s the same pages,
+        // eight times over: two fills of one object that race share its charge (pre-flight
+        // A3), so each round charges exactly 64 frames. Run with `--repeat 20`.
+        let job = child_job();
+        let lost = crate::object::memory::fills_lost();
+        assert_eq!(
+            touch_race(&job, b"write"),
+            Some(Exited(0)),
+            "the number of the first check that failed"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+        // Not asserted (a race is never certain), but reported: how often two fills of one
+        // page met in the object, and one gave its frame and its charge back.
+        crate::arch::x86_64::serial::serial_println!(
+            "touch_races_vmo_write: {} fills of 512 pages lost their race",
+            crate::object::memory::fills_lost() - lost
+        );
+    });
+
+    ktest!(touch_races_unmap, {
+        // One thread has `vmo_read` fill the object's mapping while another unmaps the object
+        // and maps it again: no panic, every read whole or `Fault`, and everything is back
+        // once the process has ended. Run with `--repeat 20`.
+        //
+        // Warm up (see `loader::tests::user_process_frees_its_memory`).
+        assert_eq!(
+            touch_race(&child_job(), b"unmap"),
+            Some(Exited(0)),
+            "the warm-up"
+        );
+        let job = child_job();
+        let (frames, root) = (pmm::free_frames(), Job::root().usage());
+        assert_eq!(
+            touch_race(&job, b"unmap"),
+            Some(Exited(0)),
+            "the number of the first check that failed"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+        assert_eq!(Job::root().usage(), root);
+        assert_eq!(pmm::free_frames(), frames);
     });
 
     ktest!(shared_vmo_read_only, {

@@ -88,6 +88,36 @@ pub enum MapError {
     Killed,
 }
 
+/// The most pages a fill done for a system call covers in one hold of the address-space lock
+/// (`usercopy::fill_user`), and the most `vmo_write` fills of an object between two checks
+/// for a kill of the calling thread: a range of a size user code chose is never walked whole
+/// in one go (L6).
+/// Fills that found their page there already (ktest builds): see [`fills_found_present`].
+#[cfg(feature = "ktest")]
+static FILLS_FOUND_PRESENT: AtomicU64 = AtomicU64::new(0);
+
+/// How many calls of [`AddressSpace::fill`] since boot found the page there already, with
+/// the access asked for (ktest builds): another thread filled it between the touch and the
+/// lock, or a system call's fill walked over a page that was never missing. The race tests
+/// report it, to show that they do race.
+#[cfg(feature = "ktest")]
+pub fn fills_found_present() -> u64 {
+    FILLS_FOUND_PRESENT.load(Ordering::Relaxed)
+}
+
+pub const FILL_PAGES_MAX: u64 = KILL_CHECK_PAGES;
+
+/// Why [`AddressSpace::fill`] put no page in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillError {
+    /// The address is in no fill-on-touch mapping that allows the access (or the page is
+    /// there and does not allow it): a fault there is a fault.
+    NotFillable,
+    /// The page could be filled, but the job that made the object has no frame left for it
+    /// (or the address space's job none for a page table), or memory ran out.
+    NoMemory,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmapError {
     /// Nothing is mapped at the page (or it is part of a huge page, or in the shared kernel
@@ -207,6 +237,57 @@ struct Mapping {
     object: MappedObject,
 }
 
+impl Mapping {
+    /// The addresses it covers: all of them are the mapping's, whether a page is there or not
+    /// (a fill-on-touch object's pages appear as they are touched).
+    fn range(&self) -> Range<u64> {
+        self.start..self.start + self.object.object().size()
+    }
+}
+
+/// A fill-on-touch mapping that covers an address ([`AddressSpace::on_touch_mapping`]).
+pub struct OnTouchMapping<'a> {
+    mapping: &'a Mapping,
+}
+
+impl OnTouchMapping<'_> {
+    /// The addresses the mapping covers.
+    pub fn range(&self) -> Range<u64> {
+        self.mapping.range()
+    }
+
+    /// Whether the mapping allows writes.
+    pub fn writable(&self) -> bool {
+        self.mapping.object.access() == Access::ReadWrite
+    }
+
+    /// The frame the object has for the page at `virt` (inside [`range`](Self::range)), if
+    /// that page was ever touched, through this mapping or not; `None`: it reads as zeros.
+    pub fn frame_if_present(&self, virt: u64) -> Option<PhysAddr> {
+        let page = (virt - self.mapping.start) / PAGE_SIZE;
+        self.mapping.object.object().frame_if_present(page)
+    }
+}
+
+/// The range `start..start + size` (`size` > 0, ending at or below `USER_TOP`) for
+/// `tlb::shootdown`. It ends at the range's last byte: `start + size` may be `USER_TOP`, which
+/// is not canonical; the shootdown flushes whole pages, the last one included.
+fn user_range(start: u64, size: u64) -> Range<VirtAddr> {
+    VirtAddr::new(start)..VirtAddr::new(start + size - 1)
+}
+
+/// The page-table flags of a memory-object page mapped with `access`: readable by user code,
+/// plus writable or executable.
+fn access_flags(access: Access) -> PageTableFlags {
+    PageTableFlags::PRESENT
+        | PageTableFlags::USER_ACCESSIBLE
+        | match access {
+            Access::Read => PageTableFlags::NO_EXECUTE,
+            Access::ReadWrite => PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
+            Access::ReadExecute => PageTableFlags::empty(),
+        }
+}
+
 /// The headroom of one mapping record, allocated for the address space's job: its list
 /// entry.
 const MAPPING_HEADROOM: u64 = entry_headroom::<Mapping>();
@@ -225,6 +306,47 @@ impl Root {
     /// Takes no lock.
     pub fn is_active(&self) -> bool {
         Cr3::read().0 == self.pml4
+    }
+
+    /// Whether the page at `virt` (below `USER_TOP`) is mapped present and user-accessible
+    /// right now, and writable if `write`: a walk of the page tables that takes no lock, for
+    /// a thread of the address space's own process (`usercopy::fill_user`, to skip the
+    /// address-space lock when there is nothing to fill). Only a hint: another thread may
+    /// map or unmap the page at any moment, as it may right after a walk under the lock.
+    ///
+    /// Sound without the lock: a user address space's page tables are freed only when it is
+    /// dropped (`Drop for AddressSpace`; an unmap clears entries and frees no table), an
+    /// entry that names a table never changes once set, and the calling thread's process
+    /// keeps the address space alive while the thread runs. Each entry is read with one
+    /// aligned load, which another core's write cannot tear.
+    pub fn present(&self, virt: VirtAddr, write: bool) -> bool {
+        let user = PageTableFlags::PRESENT.bits() | PageTableFlags::USER_ACCESSIBLE.bits();
+        let need = user
+            | if write {
+                PageTableFlags::WRITABLE.bits()
+            } else {
+                0
+            };
+        let mut table = self.pml4.start_address();
+        for index in [virt.p4_index(), virt.p3_index(), virt.p2_index()] {
+            let entry = (boot::hhdm_offset() + table.as_u64() + u64::from(index) * 8) as *const u64;
+            // SAFETY: `table` is a page-table frame of this address space (see above: alive,
+            // never freed while a thread of its process runs), mapped by the HHDM; a raw
+            // volatile read creates no reference.
+            let raw = unsafe { entry.read_volatile() };
+            // A huge page is never user memory here (a user address space has none).
+            if raw & PageTableFlags::PRESENT.bits() == 0
+                || raw & PageTableFlags::HUGE_PAGE.bits() != 0
+            {
+                return false;
+            }
+            table = PhysAddr::new(raw & ENTRY_ADDR_MASK);
+        }
+        let entry =
+            (boot::hhdm_offset() + table.as_u64() + u64::from(virt.p1_index()) * 8) as *const u64;
+        // SAFETY: as above, for the page table itself.
+        let raw = unsafe { entry.read_volatile() };
+        raw & need == need
     }
 }
 
@@ -627,9 +749,14 @@ impl AddressSpace {
     /// which stays the object's; the mapping holds the object until it is removed by
     /// [`unmap_object`](Self::unmap_object) or the address space is dropped.
     ///
+    /// A fill-on-touch object (`memory`) is mapped with the pages it has so far, which may be
+    /// none: the range is the mapping's all the same, and a page appears in it when it is
+    /// first touched ([`fill`](Self::fill)).
+    ///
     /// Fails with `Unaligned` if `start` is not page aligned, `NotUserAddress` if the range
     /// does not end at or below `USER_TOP`, `AlreadyMapped` if any page of it is mapped
-    /// already (by a memory object or by the address space itself), `WriteExecute` if the
+    /// already (by a memory object, whether that page is there or not, or by the address
+    /// space itself), `WriteExecute` if the
     /// object would be writable and executable at once (it counts the mapping from here on,
     /// see [`MemoryObject::mapped`]), `OutOfMemory` if the job has no room for the mapping's
     /// record, `OutOfFrames` if it has none for a page table, and `Killed` if the calling thread
@@ -659,6 +786,12 @@ impl AddressSpace {
         // `start + i * PAGE_SIZE < USER_TOP`, so each page address is canonical.
         let page = |i: u64| VirtAddr::new(start + i * PAGE_SIZE);
         let pages = object.page_count();
+        // The whole range of a mapping is taken, whether its pages are there or not: a page
+        // of a fill-on-touch mapping that was never touched has no entry in the page tables,
+        // so the walk below would not see it.
+        if self.mapping_overlaps(start..start + object.size()) {
+            return Err(MapError::AlreadyMapped);
+        }
         // Every walk over the pages stops for a kill (S22): an object can be very large.
         let killed_at = |i: u64| i.is_multiple_of(KILL_CHECK_PAGES) && crate::sched::killed();
         for i in 0..pages {
@@ -684,13 +817,18 @@ impl AddressSpace {
             entry
         })
         .map_err(|_| MapError::OutOfMemory)?;
-        let mut flags = PageTableFlags::PRESENT
-            | PageTableFlags::USER_ACCESSIBLE
-            | match access {
-                Access::Read => PageTableFlags::NO_EXECUTE,
-                Access::ReadWrite => PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
-                Access::ReadExecute => PageTableFlags::empty(),
-            };
+        let mut flags = access_flags(access);
+        if object.is_on_touch() {
+            // Only the pages the object has so far (always write-back); the rest appear by
+            // `fill`. On error whatever went in is taken out again, and shot down as below.
+            if let Err(e) = self.map_present(start, object, flags) {
+                self.unmap_present(start, pages);
+                tlb::shootdown(self.active_cores(), user_range(start, object.size()));
+                return Err(e);
+            }
+            self.mappings.append(&mut entry);
+            return Ok(());
+        }
         // Device memory uncached, so every access reaches the device in order; the framebuffer
         // as the kernel's own mapping of it (no page is mapped with two memory types); RAM
         // write-back.
@@ -745,18 +883,173 @@ impl AddressSpace {
         let mapping = tail.pop_front().expect("vmm: the mapping found above");
         self.mappings.append(&mut tail);
         self.unmap_pages(&mapping);
-        // `start + size <= USER_TOP` (checked when it was mapped), so both are canonical.
-        let range = VirtAddr::new(start)..VirtAddr::new(start + mapping.object.object().size());
-        tlb::shootdown(self.active_cores(), range);
+        tlb::shootdown(
+            self.active_cores(),
+            user_range(start, mapping.object.object().size()),
+        );
         Ok(mapping.object.object().clone())
     }
 
-    /// Takes the pages of `mapping` out of the page tables.
+    /// Takes the pages of `mapping` out of the page tables. Every page of an ordinary
+    /// object's mapping is there; of a fill-on-touch object's, whatever pages were filled
+    /// through this mapping or were there when it was made, which only the page tables know
+    /// (the object may have pages this mapping never saw, and the mapping none at all): so
+    /// that goes by the page tables alone and expects nothing ([`unmap_present`](Self::unmap_present)).
     fn unmap_pages(&mut self, mapping: &Mapping) {
-        for i in 0..mapping.object.object().page_count() {
+        let object = mapping.object.object();
+        if object.is_on_touch() {
+            self.unmap_present(mapping.start, object.page_count());
+            return;
+        }
+        for i in 0..object.page_count() {
             let page = VirtAddr::new(mapping.start + i * PAGE_SIZE);
             self.unmap_page(page)
                 .expect("vmm: a memory-object mapping stays mapped");
+        }
+    }
+
+    /// Whether a memory-object mapping covers any address of `range`.
+    fn mapping_overlaps(&self, range: Range<u64>) -> bool {
+        self.mappings.iter().any(|m| {
+            let theirs = m.range();
+            theirs.start < range.end && range.start < theirs.end
+        })
+    }
+
+    /// The fill-on-touch mapping that covers `virt`, if one does. One walk of the list of
+    /// mappings; the caller holds the address space's lock, so the mapping stays while the
+    /// result lives.
+    pub fn on_touch_mapping(&self, virt: u64) -> Option<OnTouchMapping<'_>> {
+        self.mappings
+            .iter()
+            .find(|m| m.range().contains(&virt))
+            .filter(|m| m.object.object().is_on_touch())
+            .map(|mapping| OnTouchMapping { mapping })
+    }
+
+    /// Makes the page at `addr` (anywhere in it; below `USER_TOP`) present for a read, or
+    /// for a write if `write`: the touch of a fill-on-touch mapping. `Ok` if the page is
+    /// there already with that access (another thread filled it first, or it never was
+    /// missing). Otherwise, if a fill-on-touch mapping that allows the access covers it, the
+    /// object's page is filled ([`MemoryObject::fill_page`]: charged to the job that made the
+    /// object, then zeroed; or the page the object already has, from another mapping or a
+    /// write) and mapped here with the mapping's access; a page table it needs is charged to
+    /// this address space's job. Exactly one page goes in.
+    ///
+    /// `NotFillable` if no such mapping covers the address, the mapping does not allow the
+    /// access (a write through a read-only one), or the page is there without it;
+    /// `NoMemory` if there is no room for the page or for a page table. A page table made on
+    /// the way stays with the address space, and a page filled stays with the object (zeroed,
+    /// charged), as after any failed mapping.
+    ///
+    /// Called under the address-space lock with interrupts on (it allocates and zeroes a
+    /// page), by the page-fault path (`user::fault`) and by a system call's fill
+    /// (`usercopy::fill_user`). A page going in needs no shootdown: no core caches a
+    /// translation that is not there.
+    pub fn fill(&mut self, addr: VirtAddr, write: bool) -> Result<(), FillError> {
+        if !self.is_user() || addr.as_u64() >= USER_TOP {
+            return Err(FillError::NotFillable);
+        }
+        let page = addr.align_down(PAGE_SIZE);
+        if let Some((_, flags)) = self.translate(page) {
+            let allowed = flags.contains(PageTableFlags::USER_ACCESSIBLE)
+                && (!write || flags.contains(PageTableFlags::WRITABLE));
+            return if allowed {
+                // Relaxed: a count for the tests, ordered by nothing.
+                #[cfg(feature = "ktest")]
+                FILLS_FOUND_PRESENT.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            } else {
+                Err(FillError::NotFillable)
+            };
+        }
+        let (object, index, access) = {
+            let Some(mapping) = self.on_touch_mapping(page.as_u64()) else {
+                return Err(FillError::NotFillable);
+            };
+            if write && !mapping.writable() {
+                return Err(FillError::NotFillable);
+            }
+            let mapping = mapping.mapping;
+            (
+                mapping.object.object().clone(),
+                (page.as_u64() - mapping.start) / PAGE_SIZE,
+                mapping.object.access(),
+            )
+        };
+        let frame = object.fill_page(index).map_err(|_| FillError::NoMemory)?;
+        match self.map_page(page, frame, access_flags(access)) {
+            Ok(()) => Ok(()),
+            Err(MapError::OutOfFrames) => Err(FillError::NoMemory),
+            // The page was absent (checked above, under the `&mut self` borrow), the address
+            // aligned and below `USER_TOP`, and a user address space has no huge page.
+            Err(e) => unreachable!("vmm: filling a page: {e:?}"),
+        }
+    }
+
+    /// Maps the pages the fill-on-touch `object` has now at `start`, with `flags`, a chunk
+    /// of its table (64 pages) at a time, checking for a kill of the calling thread every
+    /// [`KILL_CHECK_PAGES`] pages. `OutOfFrames` if there is no room for a page table,
+    /// `Killed` if the thread was killed; pages mapped before the error stay (the caller
+    /// takes them out).
+    fn map_present(
+        &mut self,
+        start: u64,
+        object: &Arc<MemoryObject>,
+        flags: PageTableFlags,
+    ) -> Result<(), MapError> {
+        const CHUNK: u64 = crate::object::memory::CHUNK_PAGES;
+        for chunk in 0..object.page_count().div_ceil(CHUNK) {
+            if (chunk * CHUNK).is_multiple_of(KILL_CHECK_PAGES) && crate::sched::killed() {
+                return Err(MapError::Killed);
+            }
+            let Some(frames) = object.chunk(chunk) else {
+                continue;
+            };
+            for (i, frame) in frames.iter() {
+                // Inside the range, which ends at or below `USER_TOP`: canonical.
+                let page = VirtAddr::new(start + (chunk * CHUNK + i) * PAGE_SIZE);
+                self.map_page(page, frame, flags)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes whatever pages are present in the `pages` pages from `start` out of the page
+    /// tables (the running core's TLB entry of each flushed; the caller shoots the range
+    /// down): the unmap of a fill-on-touch mapping, which goes by the page tables and never
+    /// expects a page to be there. A stretch with no page table is skipped 2 MiB at a time.
+    /// The frames stay their object's.
+    fn unmap_present(&mut self, start: u64, pages: u64) {
+        /// What one page table maps.
+        const TABLE_SPAN: u64 = 512 * PAGE_SIZE;
+        let end = start + pages * PAGE_SIZE;
+        let mut at = start;
+        while at < end {
+            // `at < end <= USER_TOP`: canonical.
+            let virt = VirtAddr::new(at);
+            let Some(entry) = self.entry_4k(virt) else {
+                at = (at / TABLE_SPAN + 1) * TABLE_SPAN;
+                continue;
+            };
+            // SAFETY: as in `unmap_page`: an entry of our own tables, read and written under
+            // the `&mut self` borrow; the aligned write is atomic.
+            unsafe {
+                if entry.read_volatile() & PageTableFlags::PRESENT.bits() != 0 {
+                    entry.write_volatile(0);
+                    x86_64::instructions::tlb::flush(virt);
+                }
+            }
+            at += PAGE_SIZE;
+        }
+        // Nothing of the range is left, by another walk (ktest builds).
+        #[cfg(feature = "ktest")]
+        for i in 0..pages {
+            assert!(
+                self.translate(VirtAddr::new(start + i * PAGE_SIZE))
+                    .is_none(),
+                "vmm: a page of an unmapped fill-on-touch range is still mapped"
+            );
         }
     }
 
@@ -1392,6 +1685,199 @@ mod tests {
         drop(space);
         assert_eq!(tight.usage(), JobLimits::default());
         assert_eq!(owner.usage().frames, 2);
+    });
+
+    ktest!(fill_maps_one_page, {
+        // A fill-on-touch object is mapped without a page; `fill` puts in the page asked
+        // for, once, with the mapping's access, and refuses what the mapping does not allow.
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
+        let free = pmm::free_frames();
+        let vmo = MemoryObject::create_on_touch(&job, 16 * PAGE_SIZE).expect("room");
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
+        let (rw, ro) = (VirtAddr::new(0x1000_0000), VirtAddr::new(0x2000_0000));
+        space.map_object(rw, &vmo, Access::ReadWrite).unwrap();
+        space.map_object(ro, &vmo, Access::Read).unwrap();
+        assert_eq!(vmo.mappings(), 2);
+        // Only the PML4: no page, no page table.
+        assert_eq!(job.usage().frames, 1);
+        assert_eq!(space.translate(rw), None);
+        let user = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let mask = user | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        // A write fills the page, anywhere in it.
+        assert_eq!(space.fill(rw + 0x3123u64, true), Ok(()));
+        let frame = vmo.frame_if_present(3).expect("filled");
+        assert_eq!(
+            space
+                .translate(rw + 0x3000u64)
+                .map(|(pa, f)| (pa, f & mask)),
+            Some((frame, mask))
+        );
+        assert_eq!(space.translate(rw + 0x2000u64), None);
+        assert_eq!(space.translate(rw + 0x4000u64), None);
+        // The page, and three page tables.
+        assert_eq!(job.usage().frames, 5);
+        // Again (another thread got there first): nothing to do.
+        assert_eq!(space.fill(rw + 0x3000u64, true), Ok(()));
+        assert_eq!(space.fill(rw + 0x3000u64, false), Ok(()));
+        assert_eq!(job.usage().frames, 5);
+        // Through the read-only mapping the same frame appears, read-only; a write there is
+        // no fill, on a page that is present or not.
+        assert_eq!(
+            space.fill(ro + 0x3000u64, true),
+            Err(FillError::NotFillable)
+        );
+        assert_eq!(space.fill(ro + 0x3000u64, false), Ok(()));
+        assert_eq!(
+            space
+                .translate(ro + 0x3000u64)
+                .map(|(pa, f)| (pa, f & mask)),
+            Some((frame, user | PageTableFlags::NO_EXECUTE))
+        );
+        assert_eq!(
+            space.fill(ro + 0x3000u64, true),
+            Err(FillError::NotFillable)
+        );
+        assert_eq!(
+            space.fill(ro + 0x5000u64, true),
+            Err(FillError::NotFillable)
+        );
+        assert_eq!(vmo.frame_if_present(5), None);
+        // A read fills too.
+        assert_eq!(space.fill(ro + 0x5000u64, false), Ok(()));
+        assert!(vmo.frame_if_present(5).is_some());
+        // Outside every fill-on-touch mapping: no fill. So for an ordinary object's range.
+        assert_eq!(
+            space.fill(rw + 0x10000u64, true),
+            Err(FillError::NotFillable)
+        );
+        assert_eq!(
+            space.fill(VirtAddr::new(0x1000), false),
+            Err(FillError::NotFillable)
+        );
+        let plain = MemoryObject::create(&job, PAGE_SIZE).expect("room");
+        let at = VirtAddr::new(0x3000_0000);
+        space.map_object(at, &plain, Access::Read).unwrap();
+        assert_eq!(space.fill(at, false), Ok(()), "present with the access");
+        assert_eq!(space.fill(at, true), Err(FillError::NotFillable));
+        assert_eq!(
+            space.fill(at + 0x1000u64, false),
+            Err(FillError::NotFillable)
+        );
+        drop(space);
+        drop((vmo, plain));
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(pmm::free_frames(), free);
+    });
+
+    ktest!(fill_over_budget, {
+        // No frame left for the page: `NoMemory`, nothing mapped, nothing charged.
+        let job = Job::new_child(
+            &Job::root(),
+            JobLimits {
+                frames: 5,
+                ..JobLimits::UNLIMITED
+            },
+            false,
+        )
+        .unwrap();
+        let vmo = MemoryObject::create_on_touch(&job, 16 * PAGE_SIZE).expect("room");
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
+        let at = VirtAddr::new(0x1000_0000);
+        space.map_object(at, &vmo, Access::ReadWrite).unwrap();
+        // The PML4, three page tables and one page: the cap.
+        assert_eq!(space.fill(at, true), Ok(()));
+        assert_eq!(job.usage().frames, 5);
+        assert_eq!(space.fill(at + 0x1000u64, true), Err(FillError::NoMemory));
+        assert_eq!(space.translate(at + 0x1000u64), None);
+        assert_eq!(vmo.frame_if_present(1), None);
+        assert_eq!(job.usage().frames, 5);
+        drop(space);
+        drop(vmo);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(on_touch_unmap_takes_what_is_there, {
+        // Unmapping a fill-on-touch mapping goes by the page tables (pre-flight A2): the
+        // object has a page the mapping never saw, the mapping has pages, most of the range
+        // has none, and part of it has no page table at all.
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
+        let free = pmm::free_frames();
+        // 4 MiB from just below a 2 MiB boundary: three page tables' worth of range.
+        let vmo = MemoryObject::create_on_touch(&job, 4 << 20).expect("room");
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
+        let at = VirtAddr::new(0x1000_0000 - 0x3000);
+        space.map_object(at, &vmo, Access::ReadWrite).unwrap();
+        vmo.write(7 * PAGE_SIZE, b"object only").unwrap();
+        assert_eq!(space.fill(at + 0x1000u64, true), Ok(()));
+        assert_eq!(space.fill(at + 0x5000u64, false), Ok(()));
+        assert_eq!(space.translate(at + 0x7000u64), None);
+        let object = space.unmap_object(at).expect("it starts there");
+        assert!(Arc::ptr_eq(&object, &vmo));
+        drop(object);
+        assert_eq!(vmo.mappings(), 0);
+        assert_eq!(space.translate(at + 0x1000u64), None);
+        assert_eq!(space.translate(at + 0x5000u64), None);
+        // Mapped again, the pages the object has are there at once: all three.
+        space.map_object(at, &vmo, Access::Read).unwrap();
+        for page in [1u64, 5, 7] {
+            assert_eq!(
+                space.translate(at + page * PAGE_SIZE).map(|(pa, _)| pa),
+                vmo.frame_if_present(page),
+                "page {page}"
+            );
+        }
+        assert_eq!(space.translate(at), None);
+        // Dropping the space takes them out as an unmap does.
+        drop(space);
+        assert_eq!(vmo.mappings(), 0);
+        drop(vmo);
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(pmm::free_frames(), free);
+    });
+
+    ktest!(map_over_on_touch_refused, {
+        // A page of a fill-on-touch mapping that was never touched is mapped as far as
+        // `map_object` goes (pre-flight A12.1): nothing else maps over any part of the range.
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
+        let vmo = MemoryObject::create_on_touch(&job, 16 * PAGE_SIZE).expect("room");
+        let plain = MemoryObject::create(&job, 2 * PAGE_SIZE).expect("room");
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
+        let at = VirtAddr::new(0x1000_0000);
+        space.map_object(at, &vmo, Access::ReadWrite).unwrap();
+        for offset in [0u64, 0x5000, 0xf000] {
+            assert_eq!(
+                space.map_object(at + offset, &plain, Access::Read),
+                Err(MapError::AlreadyMapped),
+                "at {offset:#x}"
+            );
+        }
+        // Reaching into it from below, and the object over itself.
+        assert_eq!(
+            space.map_object(at - 0x1000u64, &plain, Access::Read),
+            Err(MapError::AlreadyMapped)
+        );
+        assert_eq!(
+            space.map_object(at + 0x8000u64, &vmo, Access::Read),
+            Err(MapError::AlreadyMapped)
+        );
+        assert_eq!((vmo.mappings(), plain.mappings()), (1, 0));
+        // Next to it is free, on both sides.
+        space
+            .map_object(at - 0x2000u64, &plain, Access::Read)
+            .unwrap();
+        space
+            .map_object(at + 0x10000u64, &plain, Access::Read)
+            .unwrap();
+        // And the reverse: a fill-on-touch object over an ordinary mapping.
+        let wide = MemoryObject::create_on_touch(&job, 64 * PAGE_SIZE).expect("room");
+        assert_eq!(
+            space.map_object(at + 0x8000u64, &wide, Access::Read),
+            Err(MapError::AlreadyMapped)
+        );
+        assert_eq!(wide.mappings(), 0);
+        drop(space);
+        drop((vmo, plain, wide));
+        assert_eq!(job.usage(), JobLimits::default());
     });
 
     ktest!(user_space_shares_kernel_half, {

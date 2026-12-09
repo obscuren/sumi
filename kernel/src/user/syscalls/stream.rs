@@ -2,13 +2,15 @@
 
 use alloc::sync::Arc;
 
-use sumi_abi::{Error, Handle, STREAM_RIGHTS, rights};
+use sumi_abi::{Error, Handle, STREAM_CAPACITY, STREAM_RIGHTS, rights};
 
 use super::{handle_arg, lookup};
 use crate::object::Object;
 use crate::object::stream::{self, End};
 use crate::sched;
-use crate::user::usercopy::{check_user_bounds, check_user_writable, copy_from_user, copy_to_user};
+use crate::user::usercopy::{
+    check_user_bounds, copy_from_user, copy_to_user, fill_user, fill_user_before_copy,
+};
 
 /// The stream end `h` names in the caller's table, if `h` holds `required`. Takes the table's
 /// lock only for the look-up: the read or write runs with no spinning lock held.
@@ -30,7 +32,9 @@ fn stream_end(h: Handle, required: u32) -> Result<Arc<End>, Error> {
 /// Returns 0. All or nothing: on error no handle is left in the table and nothing stays
 /// charged.
 ///
-/// Order of checks: `flags` (`Invalid` unless 0); `out` (`Fault`), so a bad pointer costs no
+/// Order of checks: `flags` (`Invalid` unless 0); `out` (`Fault`; or `NoMemory` if it lies in
+/// pages that are filled when touched and the job has no room for them:
+/// `usercopy::fill_user`), so a bad pointer costs no
 /// stream; the room in the job (`NoMemory`); the room in the table (`NoMemory`). The handle
 /// values are written under the table lock that put them in (the commit-point rule, see
 /// `usercopy`): if another thread unmapped `out` meanwhile, they come out again under the
@@ -40,7 +44,7 @@ pub(super) fn stream_create(flags: u64, out: u64) -> Result<u64, Error> {
         return Err(Error::Invalid);
     }
     let process = sched::current_process().ok_or(Error::Fault)?;
-    check_user_writable(&process.space(), out, 16)?;
+    fill_user(out, 16, true)?;
     let (a, b) = stream::create(&process.job)?;
     let mut table = process.handles.lock();
     // The table gets clones, so whatever it drops tears nothing down under the lock; `a`, `b`
@@ -72,16 +76,33 @@ pub(super) fn stream_create(flags: u64, out: u64) -> Result<u64, Error> {
     result.map(|()| 0)
 }
 
+/// Before a stream call's turn: checks that `ptr..ptr + len` lies in user space, and makes
+/// sure the pages of the part of it one call can use are there, its first
+/// [`STREAM_CAPACITY`] bytes (a call moves at most a ring's worth: `ROUNDS_MAX` rounds of
+/// `BOUNCE_BYTES`), for a read of them or, if `write`, a write. The copies run under the
+/// end's turn, a sleeping lock under which the address-space lock is never taken (L6), so
+/// they cannot fill a page that is filled when touched: `usercopy::fill_user` does it here,
+/// with no lock held, for at most 17 pages. `Fault` if the range leaves user space (what is
+/// not user memory inside it is the copies' to report: `usercopy::fill_user_before_copy`);
+/// `NoMemory` if the job has no room for a page of that part. Nothing has been read from or
+/// written to the stream then.
+fn fill_first(ptr: u64, len: u64, write: bool) -> Result<(), Error> {
+    check_user_bounds(ptr, len)?;
+    fill_user_before_copy(ptr, len.min(STREAM_CAPACITY as u64), write)
+}
+
 /// `stream_write(h, ptr, len)`: writes as many of the `len` bytes at `ptr` as fit through the
 /// stream end `h` ([`End::write_with`]: rounds of at most 4 KiB, copied from user memory with
 /// no lock but the end's writer turn held); returns how many it wrote.
 ///
 /// Order of checks: `h` (`BadHandle`, `WrongType`, `AccessDenied` without `WRITE`); the range
-/// (`Fault` if it leaves user space); then, from the stream, `PeerClosed`, `ShouldWait`, or
-/// `Fault` if nothing could be copied in.
+/// (`Fault` if it leaves user space; `NoMemory` if pages of the part of it one call can use,
+/// its first [`STREAM_CAPACITY`] bytes, are filled when touched and the job has no room for
+/// them: see [`fill_first`]); then, from the stream, `PeerClosed`, `ShouldWait`, or `Fault`
+/// if nothing could be copied in.
 pub(super) fn stream_write(h: u64, ptr: u64, len: u64) -> Result<u64, Error> {
     let end = stream_end(handle_arg(h)?, rights::WRITE)?;
-    let result = check_user_bounds(ptr, len).and_then(|()| {
+    let result = fill_first(ptr, len, false).and_then(|()| {
         // Within user space, so it fits a `usize`.
         end.write_with(len as usize, |at, buf| copy_from_user(buf, ptr + at as u64))
     });
@@ -96,11 +117,12 @@ pub(super) fn stream_write(h: u64, ptr: u64, len: u64) -> Result<u64, Error> {
 /// user memory succeeded); returns how many it read.
 ///
 /// Order of checks: `h` (`BadHandle`, `WrongType`, `AccessDenied` without `READ`); the range
-/// (`Fault` if it leaves user space); then, from the stream, `ShouldWait`, `PeerClosed` (empty
-/// and the writer gone), or `Fault` if nothing could be copied out (nothing is lost).
+/// (as for [`stream_write`], with the part one call can use writable: [`fill_first`]); then,
+/// from the stream, `ShouldWait`, `PeerClosed` (empty and the writer gone), or `Fault` if
+/// nothing could be copied out (nothing is lost).
 pub(super) fn stream_read(h: u64, ptr: u64, len: u64) -> Result<u64, Error> {
     let end = stream_end(handle_arg(h)?, rights::READ)?;
-    let result = check_user_bounds(ptr, len).and_then(|()| {
+    let result = fill_first(ptr, len, true).and_then(|()| {
         // Within user space, so it fits a `usize`.
         end.read_with(len as usize, |at, bytes| {
             copy_to_user(ptr + at as u64, bytes)

@@ -26,8 +26,8 @@ use sumi_abi::{
     SYS_SET_FS_BASE, SYS_SPAWN, SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE,
     SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
     SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE,
-    SYS_VMO_CREATE_CHARGED, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE,
-    SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_VMO_CREATE_CHARGED, SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP,
+    SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -41,8 +41,8 @@ use self::job::{
 };
 use self::log::{log_panic_report, log_read, log_reader_create, log_write};
 use self::memory::{
-    framebuffer_claim, quota_create, quota_used, vmo_create, vmo_create_charged, vmo_map, vmo_read,
-    vmo_unmap, vmo_write,
+    framebuffer_claim, quota_create, quota_used, vmo_create, vmo_create_charged,
+    vmo_create_on_touch, vmo_map, vmo_read, vmo_unmap, vmo_write,
 };
 use self::port::{
     port_create, port_queue, port_wait, timer_cancel, timer_create, timer_set, wait_async,
@@ -77,6 +77,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_WAIT_ONE => wait_one(args[0], args[1], args[2]),
         // 10..=13 were the wait-set calls: retired, `BadSyscall` like any unknown number.
         SYS_VMO_CREATE => vmo_create(args[0]),
+        SYS_VMO_CREATE_ON_TOUCH => vmo_create_on_touch(args[0]),
         SYS_VMO_WRITE => vmo_write(args[0], args[1], args[2], args[3]),
         SYS_VMO_READ => vmo_read(args[0], args[1], args[2], args[3]),
         SYS_VMO_MAP => vmo_map(args[0], args[1], args[2]),
@@ -142,6 +143,9 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_TEST_IRQ_ENABLED => Ok(x86_64::instructions::interrupts::are_enabled() as u64),
         _ => Err(Error::BadSyscall),
     };
+    // A copy of the call that faulted where it could not fill a page: was a fill missing?
+    #[cfg(feature = "ktest")]
+    crate::user::usercopy::settle_miss(nr);
     result_to_rax(result)
 }
 
@@ -356,6 +360,7 @@ mod tests {
             SYS_QUOTA_USED,
             SYS_VMO_CREATE_CHARGED,
             SYS_VMO_CREATE,
+            SYS_VMO_CREATE_ON_TOUCH,
             SYS_VMO_WRITE,
             SYS_VMO_READ,
             SYS_VMO_MAP,

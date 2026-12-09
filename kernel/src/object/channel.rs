@@ -318,11 +318,18 @@ impl Body {
 /// the message.
 pub struct Peeked {
     bytes: Arc<Vec<u8>>,
+    /// How many handles the message carries.
+    handles: usize,
 }
 
 impl Peeked {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// How many handles the message carries: what [`End::take`]'s `report` will be given.
+    pub fn handles(&self) -> usize {
+        self.handles
     }
 }
 
@@ -539,6 +546,7 @@ impl End {
         }
         Ok(Peeked {
             bytes: message.bytes.clone(),
+            handles: message.handles.len(),
         })
     }
 

@@ -11,16 +11,16 @@ use sumi_elf::USER_TOP;
 use x86_64::VirtAddr;
 
 use super::{handle_arg, lookup};
-use crate::mm::vmm::{Access, MapError};
+use crate::mm::vmm::{Access, FILL_PAGES_MAX, MapError};
 use crate::object::Object;
 use crate::object::handle::HandleTable;
-use crate::object::memory::{MemoryObject, VMO_RIGHTS};
+use crate::object::memory::{MemoryObject, VMO_ON_TOUCH_RIGHTS, VMO_RIGHTS};
 use crate::object::quota::Quota;
 use crate::object::wait;
 use crate::sched;
 use crate::user::process::Process;
 use crate::user::usercopy::{
-    check_user_readable, check_user_writable, copy_from_user, copy_to_user,
+    check_user_readable, check_user_writable, copy_from_user, copy_to_user, fill_user_before_copy,
 };
 
 /// The memory object `h` names, if `h` holds `required`.
@@ -39,6 +39,8 @@ pub(super) fn memory_object(
 /// kernel stack.
 const VMO_COPY_CHUNK: usize = 4096;
 
+const PAGE_SIZE: u64 = 4096;
+
 /// Stops a copy of [`vmo_write`] or [`vmo_read`] (or `dma_pin`'s) at a chunk boundary if the
 /// calling thread has been killed (it ends at its return, `exit_if_killed`): a killed thread runs
 /// at the kernel's level, and must not finish a copy of a size the user chose at it. Every chunk
@@ -55,7 +57,22 @@ pub(super) fn stop_if_killed() -> Result<(), Error> {
 pub(super) fn vmo_create(size: u64) -> Result<u64, Error> {
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let vmo = MemoryObject::create(&process.job, size)?;
-    insert_vmo(&process, vmo)
+    insert_vmo(&process, vmo, VMO_RIGHTS)
+}
+
+/// `vmo_create_on_touch(size)`: creates a memory object of `size` bytes (rounded up to whole
+/// pages) whose pages are filled when first touched
+/// ([`MemoryObject::create_on_touch`]), and returns its handle, with [`VMO_ON_TOUCH_RIGHTS`]:
+/// no `TRANSFER` and no `EXECUTE`, so it never leaves the process that made it and is never
+/// mapped executable (invariant M8). Only its table is charged to the caller's job now; each
+/// page is charged to that job when it is first touched.
+///
+/// Errors: `Invalid` if `size` is 0 or above `layout::ON_TOUCH_MAX`; `NoMemory` if the job
+/// has no room for the table, or the handle table is full.
+pub(super) fn vmo_create_on_touch(size: u64) -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    let vmo = MemoryObject::create_on_touch(&process.job, size)?;
+    insert_vmo(&process, vmo, VMO_ON_TOUCH_RIGHTS)
 }
 
 /// The quota `h` names, if `h` holds `required`.
@@ -66,14 +83,15 @@ fn quota_of(table: &HandleTable, h: Handle, required: u32) -> Result<Arc<Quota>,
     })
 }
 
-/// Puts `vmo` into the caller's table with [`VMO_RIGHTS`]; returns its handle. The table gets
-/// a clone, so a failed insert frees nothing under the lock; `vmo` is dropped (and the object
-/// with it, then) after the lock is released.
-fn insert_vmo(process: &Process, vmo: Arc<MemoryObject>) -> Result<u64, Error> {
+/// Puts `vmo` into the caller's table with `rights` ([`VMO_RIGHTS`], or a fill-on-touch
+/// object's [`VMO_ON_TOUCH_RIGHTS`]); returns its handle. The table gets a clone, so a failed
+/// insert frees nothing under the lock; `vmo` is dropped (and the object with it, then) after
+/// the lock is released.
+fn insert_vmo(process: &Process, vmo: Arc<MemoryObject>, rights: u32) -> Result<u64, Error> {
     let h = process
         .handles
         .lock()
-        .insert(Object::Memory(vmo.clone()), VMO_RIGHTS);
+        .insert(Object::Memory(vmo.clone()), rights);
     drop(vmo);
     Ok(h?.0)
 }
@@ -110,7 +128,7 @@ pub(super) fn vmo_create_charged(h: u64, size: u64) -> Result<u64, Error> {
     let quota = quota_of(&process.handles.lock(), h, rights::WRITE)?;
     let vmo = MemoryObject::create_charged(&quota, size)?;
     drop(quota);
-    insert_vmo(&process, vmo)
+    insert_vmo(&process, vmo, VMO_RIGHTS)
 }
 
 /// `vmo_write(h, offset, ptr, len)`: copies `len` user bytes at `ptr` into the memory object
@@ -118,11 +136,14 @@ pub(super) fn vmo_create_charged(h: u64, size: u64) -> Result<u64, Error> {
 ///
 /// Order of checks: `h` (`BadHandle`, `WrongType`, `AccessDenied` without `WRITE`); the range
 /// in the object (`Invalid`); an executable mapping of the object anywhere (`Invalid`: W^X
-/// across mappings, see `memory`); the user range (`Fault`). Nothing is written unless all
-/// pass. The object counts as writable for the whole copy, so it cannot be mapped executable
-/// meanwhile. If another thread unmaps the user range meanwhile, the copy stops there with
-/// `Fault`, and the object keeps what was written before it; if the caller is killed
-/// meanwhile, the copy stops at the next chunk, and the object keeps the chunks written before.
+/// across mappings, see `memory`); the user range (`Fault`); then the pages that are filled
+/// when touched (`NoMemory` if their job has no room: [`fill_ranges`]), those of the user
+/// range, which the copy reads, and those of the object's range, if it is a fill-on-touch
+/// object. Nothing is written unless all pass. The object counts as writable for the whole
+/// copy, so it cannot be mapped executable meanwhile. If another thread unmaps the user range
+/// meanwhile, the copy stops there with `Fault`, and the object keeps what was written before
+/// it; if the caller is killed meanwhile, the copy stops at the next chunk, and the object
+/// keeps the chunks written before.
 pub(super) fn vmo_write(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
@@ -130,6 +151,7 @@ pub(super) fn vmo_write(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, 
     vmo.check_range(offset, len)?;
     let writer = vmo.writer()?;
     check_user_readable(&process.space(), ptr, len)?;
+    fill_ranges(ptr, len, false, |at, n| writer.fill(offset + at, n))?;
     let mut buf = [0u8; VMO_COPY_CHUNK];
     let mut done = 0;
     while done < len {
@@ -143,15 +165,42 @@ pub(super) fn vmo_write(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, 
     Ok(0)
 }
 
+/// Before a copy between a user range and a memory object ([`vmo_write`], [`vmo_read`]):
+/// fills the pages of `ptr..ptr + len` that are filled when touched, for a read or, if
+/// `write`, a write (`usercopy::fill_user_before_copy`), then calls `object(at, n)` for each
+/// step `at..at + n` of `0..len`, which fills that part of the object's range if the object
+/// is filled when touched. So `NoMemory` comes before the first byte is copied. A range of a
+/// size user code chose is never walked in one go: a step is at most `FILL_PAGES_MAX` pages,
+/// with a check for a kill of the calling thread between steps.
+fn fill_ranges(
+    ptr: u64,
+    len: u64,
+    write: bool,
+    object: impl Fn(u64, u64) -> Result<(), Error>,
+) -> Result<(), Error> {
+    fill_user_before_copy(ptr, len, write)?;
+    let mut at = 0;
+    while at < len {
+        stop_if_killed()?;
+        let n = (len - at).min(FILL_PAGES_MAX * PAGE_SIZE);
+        object(at, n)?;
+        at += n;
+    }
+    Ok(())
+}
+
 /// `vmo_read(h, offset, ptr, len)`: copies `len` bytes of the memory object `h` from `offset`
 /// to user memory at `ptr`. Returns 0. Checks as for [`vmo_write`], with `READ`, and the user
-/// range writable.
+/// range writable (its pages that are filled when touched are filled before the copy:
+/// `NoMemory` if their job has no room). A page of a fill-on-touch object that was never
+/// touched reads as zeros, and stays untouched.
 pub(super) fn vmo_read(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, Error> {
     let h = handle_arg(h)?;
     let process = sched::current_process().ok_or(Error::BadHandle)?;
     let vmo = memory_object(&process.handles.lock(), h, rights::READ)?;
     vmo.check_range(offset, len)?;
     check_user_writable(&process.space(), ptr, len)?;
+    fill_ranges(ptr, len, true, |_, _| Ok(()))?;
     let mut buf = [0u8; VMO_COPY_CHUNK];
     let mut done = 0;
     while done < len {
@@ -170,7 +219,8 @@ pub(super) fn vmo_read(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, E
 /// Returns `addr`.
 ///
 /// Order of checks: `h` (`BadHandle`, `WrongType`); `flags` (`Invalid` for unknown bits and
-/// for `MAP_WRITE | MAP_EXEC`, whatever the rights); the rights (`AccessDenied`: `MAP`, plus
+/// for `MAP_WRITE | MAP_EXEC`, whatever the rights, and for `MAP_EXEC` on a fill-on-touch
+/// object, which is never executable: invariant M8); the rights (`AccessDenied`: `MAP`, plus
 /// `WRITE` for `MAP_WRITE`, `EXECUTE` for `MAP_EXEC`); `addr` not page aligned (`Invalid`);
 /// the range not below `USER_TOP` (`Fault`); a page of it already mapped (`Invalid`); the
 /// object writable and executable at once (`Invalid`: `MAP_EXEC` while it is mapped writable
@@ -192,6 +242,9 @@ pub(super) fn vmo_map(h: u64, addr: u64, flags: u64) -> Result<u64, Error> {
         MAP_EXEC => (Access::ReadExecute, rights::MAP | rights::EXECUTE),
         _ => return Err(Error::Invalid),
     };
+    if access == Access::ReadExecute && vmo.is_on_touch() {
+        return Err(Error::Invalid);
+    }
     if have & required != required {
         return Err(Error::AccessDenied);
     }

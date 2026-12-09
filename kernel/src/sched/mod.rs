@@ -661,6 +661,61 @@ pub fn charge_context() -> Option<&'static crate::mm::heap::ChargeContext> {
     (!t.is_null()).then(|| unsafe { &(*t).charging })
 }
 
+/// The running thread, if a thread runs on this core yet (see [`charge_context`]).
+fn try_me() -> Option<&'static Thread> {
+    let _irq = IrqOff::new();
+    let t = percpu::try_current()?.current_thread();
+    // SAFETY: as in `me`: the running thread, alive while it runs.
+    (!t.is_null()).then(|| unsafe { &*t })
+}
+
+/// Counts a sleeping lock (`sync::Mutex`) the running thread just took, or, if `!taken`, is
+/// about to release: `sync::Mutex` calls it for every lock and unlock, in the thread that
+/// holds the lock (a guard is not `Send`). Nothing to count before the first thread runs.
+pub fn count_mutex(taken: bool) {
+    let Some(me) = try_me() else {
+        return;
+    };
+    // Relaxed: only the running thread reads or writes its own count.
+    if taken {
+        me.mutexes_held.fetch_add(1, Ordering::Relaxed);
+    } else {
+        me.mutexes_held.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether the running thread holds a sleeping lock (`sync::Mutex`): the address-space lock,
+/// a stream's turn. A user copy made then must not take the address-space lock to fill a
+/// page (L6: it is not reentrant, and never taken under a stream's turn), so its caller
+/// fills before (`usercopy::fill_user`).
+pub fn current_holds_mutex() -> bool {
+    // Relaxed: as in `count_mutex`.
+    try_me().is_some_and(|me| me.mutexes_held.load(Ordering::Relaxed) != 0)
+}
+
+/// Notes that a user copy of the running thread at `addr` faulted where it could not fill a
+/// page (ktest builds): kept until [`take_missed_fill`]. The first of a system call stays.
+#[cfg(feature = "ktest")]
+pub fn note_missed_fill(addr: u64) {
+    if let Some(me) = try_me() {
+        // Relaxed: only the running thread reads or writes it.
+        let _ = me.missed_fill.compare_exchange(
+            0,
+            addr.wrapping_add(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Takes the address [`note_missed_fill`] kept for the running thread, if any (ktest builds).
+#[cfg(feature = "ktest")]
+pub fn take_missed_fill() -> Option<u64> {
+    // Relaxed: only the running thread reads or writes it.
+    let noted = try_me()?.missed_fill.swap(0, Ordering::Relaxed);
+    noted.checked_sub(1)
+}
+
 /// The running thread. Takes no global lock.
 pub fn current() -> Arc<Thread> {
     me().arc()

@@ -1181,6 +1181,26 @@ impl Charge {
         self.job.lower(self.kind, less);
         self.amount -= less;
     }
+
+    /// Takes over `other`, a charge of the same kind to the same job: this charge then holds
+    /// both amounts, and releases them together. No usage changes on the way (what `other`
+    /// charged stays charged), and it takes constant time and no lock, so an object that
+    /// charges piece by piece can merge a fresh charge into the one it holds under its own
+    /// spinning lock (a fill-on-touch memory object's `fill_page`). Panics if `other` is to
+    /// another job or of another kind.
+    pub fn absorb(&mut self, other: Charge) {
+        assert!(
+            Arc::ptr_eq(&self.job, &other.job) && self.kind == other.kind,
+            "job: absorbing a charge to another job, or of another kind"
+        );
+        self.amount += other.amount;
+        // Not `Charge::drop`, which would release the amount: only its reference to the job
+        // goes (never the last one: this charge holds the same job).
+        let other = core::mem::ManuallyDrop::new(other);
+        // SAFETY: `other` is never dropped or used again (`ManuallyDrop`, shadowed), so its
+        // `Arc` is read out, and so dropped, exactly once; its other fields are plain values.
+        drop(unsafe { core::ptr::read(&other.job) });
+    }
 }
 
 impl Drop for Charge {
@@ -1423,6 +1443,29 @@ mod tests {
     fn child(parent: &Arc<Job>, limits: JobLimits) -> crate::object::job::LiveJob {
         Job::new_child(parent, limits, false).expect("room for a job")
     }
+
+    ktest!(absorb_merges_charges, {
+        // `Charge::absorb`: one charge then holds both amounts; no usage changes on the way,
+        // and all of it is released together.
+        let job = child(&Job::root(), UNLIMITED);
+        let mut held = Job::charge(&job, ChargeKind::Frames, 3).expect("room");
+        let fresh = Job::charge(&job, ChargeKind::Frames, 1).expect("room");
+        assert_eq!(job.usage().frames, 4);
+        held.absorb(fresh);
+        assert_eq!(job.usage().frames, 4);
+        held.shrink(1);
+        assert_eq!(job.usage().frames, 3);
+        drop(held);
+        assert_eq!(job.usage(), JobLimits::default());
+        // The job is held as before: one reference went with the absorbed charge.
+        let before = Arc::strong_count(&job);
+        let mut held = Job::charge(&job, ChargeKind::Frames, 1).expect("room");
+        held.absorb(Job::charge(&job, ChargeKind::Frames, 1).expect("room"));
+        assert_eq!(Arc::strong_count(&job), before + 1);
+        drop(held);
+        assert_eq!(Arc::strong_count(&job), before);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
 
     fn spawn_exit_zero(job: &Arc<Job>) -> Result<(u64, Arc<Process>), SpawnError> {
         spawn_with_log(job, TEST_EXIT_ZERO_ELF, "exit_zero")

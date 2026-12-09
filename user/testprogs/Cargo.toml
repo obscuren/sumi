@@ -49,6 +49,24 @@ test = false
 bench = false
 
 [[bin]]
+name = "touch_rules"
+path = "src/bin/touch_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "touch_hog"
+path = "src/bin/touch_hog.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "touch_race"
+path = "src/bin/touch_race.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "spawner"
 path = "src/bin/spawner.rs"
 test = false

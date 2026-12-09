@@ -42,7 +42,17 @@
 //! thread ends with `ExitStatus::Killed { vector }`, and so does its process, unless it was
 //! ending already; its other threads are killed (`sched::exit_killed`, and `process`'s "Life
 //! and death"). That includes #MF (16) and #XM (19), a floating-point exception the thread
-//! unmasked: its FPU/SSE state is its own (`fpu`), so the exception is its alone. Every other
+//! unmasked: its FPU/SSE state is its own (`fpu`), so the exception is its alone.
+//!
+//! One exception from ring 3 is not the thread's fault: a #PF on a page that is not present,
+//! by an ordinary read or write, may be the first touch of a page of a fill-on-touch memory
+//! object (invariant M8). The handler asks `user::fault::user_page_fault`, with interrupts
+//! on (it takes the address-space lock, which sleeps, and may allocate): if the page was
+//! filled the thread returns to ring 3 and runs the access again; if the job has no room for
+//! the page the thread's process is killed as above, logged as `<process>: killed: page at
+//! <cr2> over its job's memory budget`; anything else is the fault it looks like.
+//!
+//! Every other
 //! exception but #BP is a kernel bug and panics (#MF and #XM included: the kernel is
 //! soft-float and runs no instruction that raises them), with one exception: a kernel page
 //! fault at a fault site of `uaccess` on a user address (below `USER_TOP`), with an error code
@@ -310,6 +320,17 @@ fn exception(frame: &mut TrapFrame) {
     // NMI and #MC report the hardware, not the interrupted code; #DF is an abort whose saved
     // context is undefined. Every other exception from ring 3 is the user thread's fault.
     let from_user = frame.cs & 3 == 3;
+    if from_user
+        && let Some(cr2) = cr2
+        && frame.error_code & !(PF_WRITE | PF_USER) == 0
+        && frame.error_code & PF_USER != 0
+    {
+        // A page that is not present, touched by an ordinary read or write of the program:
+        // the first touch of a fill-on-touch page, perhaps (see "Exceptions").
+        if touch(cr2, frame.error_code) {
+            return;
+        }
+    }
     if from_user && !matches!(frame.vector, NMI | DOUBLE_FAULT | MACHINE_CHECK) {
         kill_user_thread(frame, cr2);
     }
@@ -342,6 +363,53 @@ fn exception(frame: &mut TrapFrame) {
             "{mnemonic} {name}{core} at rip {:#x}, error code {:#x}\n{frame}",
             frame.rip, frame.error_code
         ),
+    }
+}
+
+/// Page-fault error code: the access was a write.
+const PF_WRITE: u64 = 1 << 1;
+/// Page-fault error code: the access was made in user mode. With every bit but these two
+/// clear, the page was not present (bit 0) and the access was a plain data read or write: no
+/// reserved bit in the page tables, no instruction fetch, no protection key, no shadow stack.
+const PF_USER: u64 = 1 << 2;
+
+/// Answers a ring-3 page fault on a page that is not present (`error_code` has at most the
+/// write and user bits) at `cr2`: `true` if the page is there now and the thread should run
+/// the access again; `false` if this is a fault like any other. If the page could be filled
+/// but its job has no room for it, the thread's process is killed here (see "Exceptions"),
+/// and this does not return.
+///
+/// It runs as a system call does (`syscall_dispatch`): on the thread's own kernel stack (#PF
+/// has no IST stack), with interrupts on for the fill, since that takes the address-space
+/// lock, which sleeps; then, with interrupts off again, what any return to ring 3 does first
+/// (preempt, stop if suspended, end if killed). The thread may have moved to another core
+/// meanwhile, as after any preemption in a trap.
+fn touch(cr2: u64, error_code: u64) -> bool {
+    use crate::user::fault::{FaultKill, user_page_fault};
+    x86_64::instructions::interrupts::enable();
+    let result = user_page_fault(cr2, error_code);
+    x86_64::instructions::interrupts::disable();
+    match result {
+        Ok(()) => {
+            sched::preempt_if_asked();
+            sched::stop_if_suspended();
+            sched::exit_if_killed();
+            true
+        }
+        Err(FaultKill::NotFillable) => false,
+        Err(FaultKill::OverBudget) => {
+            {
+                // `exit_killed` never returns, so no `Arc<Process>` may be live across it:
+                // the reference is dropped at the end of this block.
+                let process = sched::current_process().expect("ring-3 fault in a kernel thread");
+                let process = &process.name;
+                kwarn!(
+                    tag: "user",
+                    "{process}: killed: page at {cr2:#x} over its job's memory budget"
+                );
+            }
+            sched::exit_killed(PAGE_FAULT as u32)
+        }
     }
 }
 

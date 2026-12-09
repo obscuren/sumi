@@ -441,6 +441,27 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        bin: "touch_rules",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_TOUCH_RULES_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "touch_hog",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_TOUCH_HOG_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "touch_race",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_TOUCH_RACE_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
         bin: "spawner",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SPAWNER_ELF"),

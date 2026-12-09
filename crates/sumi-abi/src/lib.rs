@@ -777,6 +777,49 @@ pub const SYS_JOB_SUSPEND: u64 = 69;
 /// Errors, in order: `Invalid` if `len` is more than [`RANDOM_GET_MAX`]; `Fault` if `buf` is
 /// not writable user memory (part of it may have been written then).
 pub const SYS_RANDOM_GET: u64 = 70;
+/// `vmo_create_on_touch(size)`: creates a **fill-on-touch** memory object of `size` bytes
+/// rounded up to a multiple of 4096 (its size from then on). It has no pages when made: a
+/// page appears, zeroed, the first time it is touched, through a mapping of the object (by
+/// the program, or by a system call that reads or writes user memory there) or by
+/// [`SYS_VMO_WRITE`], and is charged to the caller's job then, one page at a time, before it
+/// is taken. Pages stay until the object is destroyed. Only the object's record (and the
+/// table that will name its pages: 8 bytes for every 64 pages) is charged at creation.
+/// Returns its handle, with [`VMO_ON_TOUCH_RIGHTS`]: [`rights::READ`], [`rights::WRITE`],
+/// [`rights::MAP`] and [`rights::DUPLICATE`]; never [`rights::TRANSFER`] (the object never
+/// leaves the process that made it, so it is never sent in a message, given to a spawned
+/// process or written by another process) and never [`rights::EXECUTE`].
+///
+/// What differs from a [`SYS_VMO_CREATE`] object:
+/// - a page that was never touched reads as zeros ([`SYS_VMO_READ`]) without being charged;
+/// - mapping it ([`SYS_VMO_MAP`]) charges no page; [`MAP_EXEC`] is `Invalid`, whatever the
+///   handle's rights;
+/// - it cannot be pinned for DMA ([`SYS_DMA_PIN`]: `Invalid`);
+/// - a touch of a new page when the job has no room for it **kills the program** (it ends as
+///   killed by vector 14, with a log line `<name>: killed: page at 0x… over its job's memory
+///   budget`); a system call that would have to fill such a page fails with `NoMemory`
+///   instead, having changed nothing, and does not kill.
+///
+/// `Invalid` if `size` is 0 or more than [`layout::ON_TOUCH_MAX`]; `NoMemory` if the caller's
+/// job (or handle table) has no room for the record.
+pub const SYS_VMO_CREATE_ON_TOUCH: u64 = 71;
+
+/// The rights of the handle [`SYS_VMO_CREATE_ON_TOUCH`] returns: never [`rights::TRANSFER`],
+/// never [`rights::EXECUTE`].
+pub const VMO_ON_TOUCH_RIGHTS: u32 = rights::READ | rights::WRITE | rights::MAP | rights::DUPLICATE;
+
+/// Sizes and places in a program's address space that the kernel and the runtimes agree on.
+pub mod layout {
+    /// The least a stack may be: a smaller request is raised to it.
+    pub const STACK_MIN: u64 = 64 << 10;
+    /// The most a stack may be: a program file asking for more does not start.
+    pub const STACK_MAX: u64 = 256 << 20;
+    /// The main stack of a program whose file asks for no size of its own.
+    pub const STACK_DEFAULT: u64 = 8 << 20;
+    /// The most [`SYS_VMO_CREATE_ON_TOUCH`](super::SYS_VMO_CREATE_ON_TOUCH) accepts: the
+    /// largest stack plus room for what a runtime keeps in the same object (a thread's
+    /// thread-local area, after its stack).
+    pub const ON_TOUCH_MAX: u64 = STACK_MAX + (16 << 20);
+}
 
 /// `vmo_map` flag: map writable (needs [`rights::WRITE`]).
 pub const MAP_WRITE: u64 = 1;
@@ -2728,5 +2771,23 @@ mod tests {
     fn random_numbers_are_stable() {
         assert_eq!(SYS_RANDOM_GET, 70);
         assert_eq!(RANDOM_GET_MAX, 256);
+    }
+
+    #[test]
+    fn on_touch_numbers_are_stable() {
+        assert_eq!(SYS_VMO_CREATE_ON_TOUCH, 71);
+        // Never TRANSFER (it never leaves its process), never EXECUTE.
+        assert_eq!(
+            VMO_ON_TOUCH_RIGHTS,
+            rights::READ | rights::WRITE | rights::MAP | rights::DUPLICATE
+        );
+        assert_eq!(
+            VMO_ON_TOUCH_RIGHTS & (rights::TRANSFER | rights::EXECUTE),
+            0
+        );
+        assert_eq!(layout::STACK_MIN, 64 * 1024);
+        assert_eq!(layout::STACK_DEFAULT, 8 * 1024 * 1024);
+        assert_eq!(layout::STACK_MAX, 256 * 1024 * 1024);
+        assert_eq!(layout::ON_TOUCH_MAX, 272 * 1024 * 1024);
     }
 }
