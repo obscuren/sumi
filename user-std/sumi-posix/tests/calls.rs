@@ -296,6 +296,23 @@ fn signals_and_thread_start_are_answered() {
         0
     );
     assert_eq!(old, [0; 32]);
+    // Linux takes only `sigsetsize == 8` (final review F-M3): any other is `EINVAL`, and
+    // nothing past C's object (`struct k_sigaction` is 32 bytes, a mask 8) is written.
+    let mut big = [0xffu8; 160];
+    for size in [0, 4, 16, 128, u64::MAX] {
+        for n in [nr::RT_SIGACTION, nr::RT_SIGPROCMASK] {
+            assert_eq!(
+                call(&mut p, n, &[6, 0, big.as_mut_ptr() as u64, size]),
+                -i64::from(EINVAL),
+                "{n} {size}"
+            );
+            assert_eq!(big, [0xff; 160], "{n} {size}");
+        }
+    }
+    assert_eq!(
+        call(&mut p, nr::RT_SIGPROCMASK, &[0, 0, 0, 16]),
+        -i64::from(EINVAL)
+    );
     assert_eq!(call(&mut p, nr::ARCH_PRCTL, &[0x1002, 0x7000_0000]), 0);
     assert_eq!(p.os().fs_base, 0x7000_0000);
     assert_eq!(

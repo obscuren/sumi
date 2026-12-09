@@ -11,8 +11,9 @@
 //! showed): `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `mmap` (anonymous
 //! only: [`crate::mem`]), `mprotect` (0: every mapping is read-write), `munmap`, `brk` (0:
 //! there is no break, so musl's allocator uses `mmap`), `rt_sigaction` and `rt_sigprocmask`
-//! (0: Sumi sends no signals), `ioctl` (`ENOTTY`: no descriptor is a terminal yet; `isatty` is
-//! false on Sumi until terminal handles come after 7.5, owner 2026-12-09), `readv`, `writev`,
+//! (0: Sumi sends no signals; `EINVAL` for a signal set's size other than 8, as on Linux),
+//! `ioctl` (`ENOTTY`: no descriptor is a terminal yet; `isatty` is false on Sumi until
+//! terminal handles come after 7.5, owner 2026-12-09), `readv`, `writev`,
 //! `access`, `nanosleep`, `getpid`, `exit`, `fcntl`, `getcwd`, `rename`, `mkdir`, `unlink`,
 //! `arch_prctl` (`ARCH_SET_FS` only), `set_tid_address`, `clock_gettime` (the monotonic
 //! clocks; the real-time ones from `/dev/rtc0`, read once), `exit_group`, `openat`
@@ -156,6 +157,9 @@ const S_IFREG: u32 = 0o100000;
 const STAT_SIZE: usize = 144;
 /// The longest path read from the program (Linux's `PATH_MAX`).
 const PATH_LIMIT: usize = 4096;
+/// The signal set's size `rt_sigaction` and `rt_sigprocmask` take (Linux's `sigset_t`, 64
+/// signals; musl passes `_NSIG / 8`).
+const SIGSET_SIZE: u64 = 8;
 /// The most `iovec`s one `readv` or `writev` takes (Linux's `IOV_MAX`).
 const IOV_MAX: u64 = 1024;
 const NANOS: u64 = 1_000_000_000;
@@ -460,18 +464,20 @@ impl<O: Os> Posix<O> {
             nr::MPROTECT => Ok(0),
             nr::MUNMAP => self.mem.munmap(&mut self.os, a[0], a[1]).map(|()| 0),
             nr::BRK => Ok(0),
+            // Linux takes only its own signal set's size, so nothing is written past C's.
+            nr::RT_SIGACTION | nr::RT_SIGPROCMASK if a[3] != SIGSET_SIZE => Err(EINVAL),
             nr::RT_SIGACTION => {
                 if a[2] != 0 {
-                    // The old action: none (`SIG_DFL`, no flags, an empty mask).
-                    let size = a[3].min(128) as usize;
-                    unsafe { put(a[2], &alloc::vec![0u8; 24 + size]) }?;
+                    // The old action (`struct k_sigaction`: handler, flags, restorer, mask):
+                    // none (`SIG_DFL`, no flags, an empty mask).
+                    unsafe { put(a[2], &[0u8; 24 + SIGSET_SIZE as usize]) }?;
                 }
                 Ok(0)
             }
             nr::RT_SIGPROCMASK => {
                 if a[2] != 0 {
                     // The old mask: nothing blocked.
-                    unsafe { put(a[2], &alloc::vec![0u8; a[3].min(128) as usize]) }?;
+                    unsafe { put(a[2], &[0u8; SIGSET_SIZE as usize]) }?;
                 }
                 Ok(0)
             }
