@@ -181,11 +181,11 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// headers (the ELF header and program-header table, at most 64 KiB, charged to `args.job`
 /// while they are read), `Invalid` if those headers do not make a valid executable (or end
 /// past 64 KiB), `NoMemory` if the job has no room for the rest of the child (the kernel reads
-/// the image from the object as it loads it, never copying it whole), `Fault` if the start-up bytes stopped being readable since they were checked (another
-/// thread unmapped them), `Invalid` if the job (or a job
-/// above it) has been killed ([`SYS_JOB_KILL`]), `NoMemory` if the caller's handle table is
-/// full, and `Fault` if
-/// `out_process` stopped being writable since it was checked (another thread unmapped it).
+/// the image from the object as it loads it, never copying it whole), `Fault` if the start-up
+/// bytes stopped being readable since they were checked (another thread unmapped them),
+/// `Invalid` if the job (or a job above it) has been killed ([`SYS_JOB_KILL`]), `NoMemory` if
+/// the caller's handle table is full, and `Fault` if `out_process` stopped being writable
+/// since it was checked (another thread unmapped it).
 /// On any error no process starts.
 pub const SYS_SPAWN: u64 = 19;
 /// `process_status(h, out: *mut ProcessStatus)`: writes how the process `h` stands to `out`
