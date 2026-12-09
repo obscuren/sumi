@@ -2003,6 +2003,27 @@ const FUDE_SHELL: &[qemu::Step] = &[
         tag: "checker",
         text: "still.out: still",
     },
+    // Final review I1 (ruling F-I1, brush patch 11): `read -s` turns the command line's console
+    // job's echo off (consoled's test line) before the secret is typed and back on after; the
+    // secret reaches `read` (its length) and no line of the boot.
+    qemu::Step::Forbid {
+        tag: "",
+        text: "hush-hush",
+    },
+    qemu::Step::Type("read -s -p 'pw: ' pw; printf '%s' \"$pw\" | wc -c > /tmp/rs.out\n"),
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " echo off",
+    },
+    qemu::Step::Type("hush-hush-secret\n"),
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " echo on",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "rs.out: 16",
+    },
     // Plan 7e Task 3 (ruling L24(d)). Ctrl+C reaches the program that handles it, which ends
     // as it likes (0), and is not killed.
     qemu::Step::Type("sessiontest interruptible; echo $? > /tmp/intst.out\n"),
@@ -2041,6 +2062,12 @@ const FUDE_SHELL: &[qemu::Step] = &[
         text: "raw mode set",
     },
     qemu::Step::Monitor("sendkey ctrl-z"),
+    // Fude's own job back in front before `jobs` is typed (Task 3 M4): typed earlier, it would
+    // be the stopped job's.
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " in front",
+    },
     qemu::Step::Type("jobs > /tmp/jobs.out\n"),
     qemu::Step::Expect {
         tag: "checker",
@@ -2068,6 +2095,13 @@ const FUDE_SHELL: &[qemu::Step] = &[
         tag: "checker",
         text: "who.out: shelltest",
     },
+    // `ls -l` names the owner and group through `/svc/accounts` (Task 5 M2): a home is
+    // `0o700`, its user's.
+    qemu::Step::Type("ls -ld /home/shelltest > /tmp/ll.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ll.out: drwx------ shelltest shelltest ",
+    },
     // Ruling L21: in a view without `/dev/rtc0` `std`'s `SystemTime` falls back to 1970 plus
     // the time since boot, without an error (the first `std` program that reads the time).
     qemu::Step::Type("only /tmp -- uptime > /tmp/up.out\n"),
@@ -2080,6 +2114,12 @@ const FUDE_SHELL: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "env.out: FUDE_T6=set",
+    },
+    // Fude keeps `SUMI_TTY_JOB` (its own console job's number) from its programs (Task 2 M5).
+    qemu::Step::Type("env | grep -c SUMI_TTY_JOB > /tmp/tj.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "tj.out: 0",
     },
     qemu::Step::Type("sleep 0.5 && echo slept > /tmp/sl.out\n"),
     qemu::Step::Expect {
@@ -2121,15 +2161,15 @@ const FUDE_SHELL: &[qemu::Step] = &[
 /// from the session, `&` jobs, a builtin `read` and the tools in pipelines. The steps that read
 /// `/tmp/in` follow the one that writes it.
 const FUDE_PIPES: &[qemu::Step] = &[
-    // Ruling L14: a pipeline's reader that ends early ends its writer (its writes fail), and
-    // the pipeline's status is the reader's.
+    // Ruling L14: a pipeline's reader that ends early ends its writer (its writes fail: it
+    // ends with 141, Task 3 M5), and the pipeline's status is the reader's.
     qemu::Step::Type(
-        "sessiontest flood | sessiontest take 10 > /tmp/head.out; echo $? > /tmp/st.out\n",
+        "sessiontest flood | sessiontest take 10 > /tmp/head.out; echo \"$? ${PIPESTATUS[0]}\" > /tmp/st.out\n",
     ),
     qemu::Step::Within(10),
     qemu::Step::Expect {
         tag: "checker",
-        text: "st.out: 0",
+        text: "st.out: 0 141",
     },
     // Ruling L10: redirections to files go through pumps, one a file, so two programs reading
     // one redirected input share its offset (the second reads on where the first stopped),
@@ -2197,10 +2237,10 @@ const FUDE_PIPES: &[qemu::Step] = &[
     },
     // Plan 7e Task 5 (Review Focus 1, ruling L14): the tools in a pipeline whose first stage
     // would write far more than is read. `head` goes after 10 bytes of Fude's 3.2 MiB image,
-    // `cat`'s next write fails and it ends quietly, and the pipeline ends at once with the last
-    // stage's status (the status is appended once every stage has ended).
+    // `cat`'s next write fails and it ends quietly with 141 (Task 5 M3), and the pipeline ends
+    // at once with the last stage's status (appended once every stage has ended).
     qemu::Step::Type(
-        "cat /boot/bin/fude | head -c 10 | wc -c > /tmp/hc.out; echo \"st $?\" >> /tmp/hc.out\n",
+        "cat /boot/bin/fude | head -c 10 | wc -c > /tmp/hc.out; echo \"st $? ${PIPESTATUS[0]}\" >> /tmp/hc.out\n",
     ),
     qemu::Step::Within(10),
     qemu::Step::Expect {
@@ -2210,7 +2250,7 @@ const FUDE_PIPES: &[qemu::Step] = &[
     qemu::Step::Within(10),
     qemu::Step::Expect {
         tag: "checker",
-        text: "hc.out: st 0",
+        text: "hc.out: st 0 141",
     },
     // Spec §21's full pipeline, where programs live (plan 7d: `/boot/bin`): the count is the
     // login ramdisk's programs whose names have a `d` ([`PIPELINE_COUNT`], filled in by
@@ -2234,6 +2274,41 @@ const FUDE_PIPES: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "only2.out: x",
+    },
+    // Final review I3: an `only` inside another narrows its view, never widens it (`/tmp` within
+    // `/tmp/a` is `/tmp/a`).
+    qemu::Step::Type("only /tmp/a -- only /tmp -- cat /tmp/b/x > /tmp/onest.out 2>&1\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "onest.out: cat: /tmp/b/x: not found",
+    },
+    // Final review I2: a builtin is not narrowed but refused (status 2).
+    qemu::Step::Type("only /tmp -- echo hi > /tmp/obi.out 2>&1; echo \"st $?\" >> /tmp/obi.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "obi.out: only: echo is a shell builtin; only narrows programs",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "obi.out: st 2",
+    },
+    // Final review item 6: `only` keeps a file; its sibling is not in the view.
+    qemu::Step::Type(
+        "echo y > /tmp/f.txt; echo z > /tmp/g.txt; only /tmp/f.txt -- cat /tmp/f.txt /tmp/g.txt > /tmp/ofile.out 2>&1\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ofile.out: y",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ofile.out: cat: /tmp/g.txt: not found",
+    },
+    // Final review item 4: `mkdir -p` of a name `nsd` holds (`/tmp`, a mount) and below it.
+    qemu::Step::Type("mkdir -p /tmp /home/shelltest/x; echo $? > /tmp/mk.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "mk.out: 0",
     },
     // Plan 7e Task 6: `bootlog` prints the log screen's rows from `/svc/log`. First plan 7d's
     // wrong password, on console 3 (as `guest`, so `shelltest`'s checks are not held back by
@@ -2268,6 +2343,14 @@ const FUDE_PIPES: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "bl2.out: 0",
+    },
+    // Without `--level`, the `ok` rows are there (Task 6 M-3).
+    qemu::Step::Type("bootlog | grep -c ' ok$' > /tmp/bl3.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "bl3.out:",
+        min: 1,
+        warn: None,
     },
     // Ruling L19: no panic in the last boot (none: this is QEMU's first).
     qemu::Step::Type("bootlog --panic > /tmp/panic.out\n"),
@@ -2358,8 +2441,9 @@ const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("", "cannot start "),
     ("", "gave up on "),
     ("", "killed by #"),
-    // brush's words for a program that would not start (Task 3b: `fude` from a session).
-    ("checker", "failed to execute command"),
+    // brush's words for Fude itself not starting from a session (Task 3b). Only `fude`: a step
+    // may check another command's refusal on purpose (Task 3b M6).
+    ("checker", "failed to execute command 'fude'"),
 ];
 
 /// Seconds a fude boot may take (ruling L25).
@@ -3395,7 +3479,7 @@ mod tests {
     /// Each fude boot (ruling L25) types only after console 2's dialogue holds its input, only
     /// keys QEMU can send, and each command line into Fude only after the previous line's
     /// `checker` result (ruling L13; an `Await` is a result too, since the steps after it wait
-    /// for it); it logs `shelltest` in, whose shell is Fude (L24), and ends with `exit` ending
+    /// for it), or, for `read -s`'s line, after the console's `echo off`; it logs `shelltest` in, whose shell is Fude (L24), and ends with `exit` ending
     /// the session. Keys that go elsewhere are not Fude's lines (plan 7e Task 6): a line typed
     /// while another console is in front (its login dialogue), and the one line typed into
     /// `dispd`'s admin box once it is up (`prompt on 2`).
@@ -3426,7 +3510,13 @@ mod tests {
                     text: "shelltest logged in on 2 (session 1)",
                 } => logged_in = true,
                 qemu::Step::Expect { tag: "checker", .. }
+                | qemu::Step::ExpectAtLeast { tag: "checker", .. }
                 | qemu::Step::Await { tag: "checker", .. } => answered = true,
+                // `read -s` waits for its line once the console's echo is off.
+                qemu::Step::Expect {
+                    tag: "console2",
+                    text: " echo off",
+                } => answered = true,
                 qemu::Step::Expect { tag: "dispd", text } if text.starts_with("prompt on 2") => {
                     boxed = true;
                 }
@@ -3508,7 +3598,8 @@ mod tests {
                 | qemu::Step::Seen { tag, text }
                 | qemu::Step::Await { tag, text }
                 | qemu::Step::SeenAfter { tag, text }
-                | qemu::Step::ExpectAtMost { tag, text, .. } => (tag, text),
+                | qemu::Step::ExpectAtMost { tag, text, .. }
+                | qemu::Step::ExpectAtLeast { tag, text, .. } => (tag, text),
                 _ => continue,
             };
             for &(t, x) in &fail {
@@ -3538,7 +3629,8 @@ mod tests {
                 | qemu::Step::Seen { tag, text }
                 | qemu::Step::Await { tag, text }
                 | qemu::Step::SeenAfter { tag, text }
-                | qemu::Step::ExpectAtMost { tag, text, .. } => (tag, text),
+                | qemu::Step::ExpectAtMost { tag, text, .. }
+                | qemu::Step::ExpectAtLeast { tag, text, .. } => (tag, text),
                 _ => continue,
             };
             for &(t, x) in &fail {
