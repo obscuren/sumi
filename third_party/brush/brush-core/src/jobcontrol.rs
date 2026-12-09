@@ -6,10 +6,13 @@
 //! processes (its [`ProcessLauncher`](crate::extensions::ProcessLauncher)) can. It installs a
 //! [`JobControl`] once ([`set_job_control`]), and the shell asks it:
 //!
-//! - for every child its launcher gave IDs with
-//!   [`ChildProcess::with_id`](crate::processes::ChildProcess::with_id), on every platform:
-//!   those IDs are the launcher's, not the system's, so the platform's signals must never
-//!   reach them;
+//! - for the job control of every job whose children its launcher gave IDs with
+//!   [`ChildProcess::with_id`](crate::processes::ChildProcess::with_id), on every platform
+//!   (`fg`, `bg`, `kill %N`, `wait`, Ctrl+Z): those IDs are the launcher's, not the system's,
+//!   so the platform's signals must not reach them that way. (A `kill` given a bare process
+//!   ID still goes to the platform's `kill_process`: on Sumi that is the hook too; on Unix an
+//!   embedder whose launcher gives IDs would have it signal the host's process of that number,
+//!   and none does.)
 //! - on Sumi, for everything the platform's `signal` and `terminal` modules do (the shell's
 //!   own Ctrl+C, giving itself the terminal back).
 //!
@@ -134,7 +137,6 @@ pub(crate) fn with_installed<T>(f: impl FnOnce(&dyn JobControl) -> T) -> T {
     }
 }
 
-/// See [`JobControl::stop_notification`].
 /// Whether an embedder's job control is installed (Sumi patch 10: the shell then launches an
 /// `&` pipeline of plain commands itself).
 pub(crate) fn installed() -> bool {
@@ -144,6 +146,7 @@ pub(crate) fn installed() -> bool {
         .is_some()
 }
 
+/// See [`JobControl::stop_notification`].
 pub(crate) fn stop_notification() -> Notification {
     with_installed(|c| c.stop_notification())
 }
