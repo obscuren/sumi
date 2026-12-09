@@ -303,3 +303,102 @@ fn substitution_depth_refused_past_the_cap() {
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "nested ok\n");
     });
 }
+
+/// Threads whose shared budget has `ROOM` frames left (and kernel heap to spare): they start as
+/// `std`'s, detached.
+#[derive(Clone, Copy, Default)]
+struct Budgeted;
+
+/// [`Budgeted`]'s frames left.
+static ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+impl Threads for Budgeted {
+    fn start(name: &str, stack: usize, body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(stack)
+            .spawn(body)
+            .map(drop)
+    }
+
+    fn background() -> &'static Mutex<Option<tokio::runtime::Handle>> {
+        static BACKGROUND: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
+        &BACKGROUND
+    }
+
+    fn room() -> Option<fude::tasks::Room> {
+        Some(fude::tasks::Room {
+            frames: ROOM.load(std::sync::atomic::Ordering::Relaxed),
+            kernel_bytes: u64::MAX,
+        })
+    }
+}
+
+/// A shell whose threads share [`ROOM`].
+type Budget =
+    ShellExtensionsImpl<DefaultErrorFormatter, DefaultProcessLauncher, ThreadSpawner<Budgeted>>;
+
+/// A shell function call is entered only with `CALL_HEADROOM` frames and `KERNEL_HEADROOM`
+/// kernel bytes left (phase 7.5b Task 3 fix round 1, review I-1).
+#[test]
+fn a_call_leaves_room_for_the_others() {
+    use fude::tasks::{CALL_HEADROOM, HEAP_HEADROOM, KERNEL_HEADROOM, Room, room_for_call};
+
+    let room = |frames, kernel_bytes| Room {
+        frames,
+        kernel_bytes,
+    };
+    assert!(room_for_call(room(u64::MAX, u64::MAX)));
+    assert!(room_for_call(room(CALL_HEADROOM, KERNEL_HEADROOM)));
+    assert!(!room_for_call(room(CALL_HEADROOM - 1, u64::MAX)));
+    assert!(!room_for_call(room(u64::MAX, KERNEL_HEADROOM - 1)));
+    // A call leaves the heap's headroom and more: a thread that just started may not call.
+    assert!(!room_for_call(room(HEAP_HEADROOM, u64::MAX)));
+}
+
+/// Review I-1: a shell function call the session has no room for fails its command (status 1,
+/// `function call refused: …`), on the interpreter's thread and on a pipeline stage's alike,
+/// and the shell answers the next command. On Sumi the room is the session's, which every
+/// thread's touched stack is paid from; the depth cap bounds only one chain of calls.
+#[test]
+fn a_call_without_room_fails_its_command_not_the_shell() {
+    use fude::tasks::CALL_HEADROOM;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    const REFUSED: &str = "error: function call refused: no room in the session's memory";
+    one_thread().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let errors = dir.path().join("errors");
+        let mut shell = shell::<Budget>().await;
+        let file = std::fs::File::create(&errors).unwrap();
+        shell
+            .open_files_mut()
+            .set_fd(OpenFiles::STDERR_FD, OpenFile::File(Arc::new(file)));
+        let said = || std::fs::read_to_string(&errors).unwrap();
+        assert_eq!(run(&mut shell, "f() { echo called; }").await, 0);
+
+        // Room: the call runs.
+        ROOM.store(CALL_HEADROOM, Relaxed);
+        let script = format!("f > {}", out.display());
+        assert_eq!(run(&mut shell, &script).await, 0, "{:?}", said());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "called\n");
+
+        // No room: refused on the interpreter's thread, and on a pipeline stage's.
+        ROOM.store(CALL_HEADROOM - 1, Relaxed);
+        assert_eq!(run(&mut shell, "f").await, 1);
+        assert_eq!(said().matches(REFUSED).count(), 1, "{:?}", said());
+        let script = format!("echo x | f > {}", out.display());
+        assert_eq!(run(&mut shell, &script).await, 1);
+        assert_eq!(said().matches(REFUSED).count(), 2, "{:?}", said());
+
+        // The shell answers the next command; with room again, the call runs.
+        let script = format!("echo alive > {}", out.display());
+        assert_eq!(run(&mut shell, &script).await, 0);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "alive\n");
+        ROOM.store(u64::MAX, Relaxed);
+        let script = format!("f > {}", out.display());
+        assert_eq!(run(&mut shell, &script).await, 0);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "called\n");
+    });
+}

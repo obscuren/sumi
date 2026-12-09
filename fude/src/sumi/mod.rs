@@ -83,12 +83,18 @@ pub const INTERPRETER_STACK: usize = 16 << 20;
 /// (16 MiB each, fill-on-touch: [`INTERPRETER_STACK`] has the measurements): the largest
 /// multiple of 50 measured to leave at least 2 MiB of the session's frames, and of the stack,
 /// at its deepest. 400 levels touch 3 043 frames (11.9 MiB) of a stack, leaving the session
-/// 7 693 frames and the stack 4.1 MiB; twice that (the interpreter's pages, which stay taken,
-/// and a substitution thread's run as deep) still leaves 4 650 frames. The cost of a level grows
-/// with the depth (5.9 frames at 50, 7.6 at 400), so 500 would come within about 1 MiB of the
-/// stack's end, where an overflow kills the shell. Deeper recursion is an error (`maximum
-/// function call depth exceeded`), not a touch past the budget or the stack that kills the
-/// shell. The fude boot's deepest step (400 levels) takes about 3 s.
+/// 7 693 frames and the stack 4.1 MiB. The cost of a level grows with the depth (5.9 frames at
+/// 50, 7.6 at 400), so 500 would come within about 1 MiB of the stack's end, where an overflow
+/// kills the shell. Deeper recursion is an error (`maximum function call depth exceeded`), not a
+/// touch past the stack that kills the shell. The fude boot's deepest step (400 levels) takes
+/// about 3 s.
+///
+/// This bounds one chain of calls, on one thread, not the shell's threads together: what a
+/// thread touched stays paid until it is joined (the interpreter's and the background runtime's
+/// `fude-jobs`, never), and each pipeline stage counts from its parent's depth, so four runaway
+/// stages, or fewer after earlier deep runs, would pass the session's budget. The session's
+/// budget is kept by a second check, of its room at every call ([`crate::tasks::CALL_HEADROOM`],
+/// review I-1 of Task 3).
 pub const FUNCTION_DEPTH_MAX: usize = 400;
 
 /// The environment variable that names the job the shell is in front as (ruling L12).

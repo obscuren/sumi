@@ -100,9 +100,10 @@ pub async fn build_shell<SE: brush_core::ShellExtensions>(
     build_shell_with(options, launcher, Vec::new()).await
 }
 
-/// The deepest function calls may nest: on Sumi [`sumi::FUNCTION_DEPTH_MAX`] (its threads'
-/// stacks are fill-on-touch, so deeper recursion would pass the session's budget and the touch
-/// would kill the shell); on the host unlimited, as bash's is.
+/// The deepest function calls may nest: on Sumi [`sumi::FUNCTION_DEPTH_MAX`] (deeper recursion
+/// would near the end of a thread's 16 MiB stack; the session's budget, which all the threads'
+/// stacks share, is kept by the room check at each call, [`tasks::CALL_HEADROOM`]); on the
+/// host unlimited, as bash's is.
 #[cfg(target_os = "sumi")]
 const FUNCTION_DEPTH_MAX: Option<usize> = Some(sumi::FUNCTION_DEPTH_MAX);
 #[cfg(not(target_os = "sumi"))]

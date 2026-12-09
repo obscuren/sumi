@@ -82,6 +82,30 @@ pub fn room_for(room: Room) -> bool {
     room.frames >= THREAD_START_FRAMES + HEAP_HEADROOM && room.kernel_bytes >= KERNEL_HEADROOM
 }
 
+/// The frames a shell function call must leave free (2 MiB; phase 7.5b Task 3 fix round 1,
+/// review I-1): [`HEAP_HEADROOM`] for the shell's heap as it reports the refused call and
+/// unwinds, and 256 frames for the levels the shell's other threads may touch at the same time,
+/// each of which passed the same check with the same room: a level touches about 8 frames (a
+/// 400-deep run touched 3 043), and the session's kernel heap holds about 30 threads (a thread
+/// takes about 137 KiB of it, `SUBSTITUTION_DEPTH_MAX`'s notes), so 32 threads' levels.
+///
+/// Each thread's stack is fill-on-touch, paid from the session's budget as it is touched, and
+/// what a thread touched stays taken until the thread is joined (the interpreter's and the
+/// background runtime's, never): `FUNCTION_DEPTH_MAX` bounds one chain of calls (its thread's
+/// stack), not the sum over the shell's threads (four runaway pipeline stages, or one after an
+/// earlier deep run, would pass the session's budget, and the touch with no room kill the
+/// shell). So every call is measured against the session's room as it is entered
+/// ([`ThreadSpawner`]'s `room_for_call`, brush patch 13) and refused, failing its command, once
+/// the room is this low.
+pub const CALL_HEADROOM: u64 = HEAP_HEADROOM + 256;
+
+/// Whether a shell function call may be entered with `room` left: if [`CALL_HEADROOM`] frames
+/// and [`KERNEL_HEADROOM`] kernel bytes are free.
+#[must_use]
+pub fn room_for_call(room: Room) -> bool {
+    room.frames >= CALL_HEADROOM && room.kernel_bytes >= KERNEL_HEADROOM
+}
+
 /// The deepest the spawner's threads nest (phase 7.5b Task 3): a thread started from a thread
 /// at this depth is refused (`cannot start: substitutions nested too deep`). Each command
 /// substitution is a thread started from the thread of the level around it (the interpreter's
@@ -128,6 +152,12 @@ pub trait Threads: Clone + Default + Send + Sync + 'static {
     /// Where the background runtime's handle is kept once its thread runs (one a kind of
     /// threads).
     fn background() -> &'static Mutex<Option<tokio::runtime::Handle>>;
+
+    /// What the threads' budget has left (the session's room), `None` if unknown: then every
+    /// shell function call has room ([`room_for_call`]).
+    fn room() -> Option<Room> {
+        None
+    }
 }
 
 /// `std`'s threads.
@@ -142,6 +172,10 @@ impl Threads for StdThreads {
     fn background() -> &'static Mutex<Option<tokio::runtime::Handle>> {
         static BACKGROUND: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
         &BACKGROUND
+    }
+
+    fn room() -> Option<Room> {
+        session_room()
     }
 }
 
@@ -288,6 +322,16 @@ impl<T: Threads> TaskSpawner for ThreadSpawner<T> {
         F::Output: Send + Sync + 'static,
     {
         std::future::ready(blocking::<T, F>(future))
+    }
+
+    fn room_for_call(&self) -> io::Result<()> {
+        match T::room() {
+            Some(room) if !room_for_call(room) => Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "no room in the session's memory",
+            )),
+            _ => Ok(()),
+        }
     }
 }
 

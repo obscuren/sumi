@@ -2528,9 +2528,10 @@ const KILLED_AT_TOUCH: &str = ": killed: ";
 /// page of its stack is charged for what it touched, not for 8 MiB (M8: under 1024 KiB in all,
 /// where the stack alone paid in full would be 8192); a file asking for a 300 MiB stack does
 /// not start, with the kernel's line and `std::process::Command`'s error both saying so; a
-/// thread asking for 512 MiB is refused by `std`; and a thread with the largest stack `std`
-/// gives, 256 MiB (an object past `STACK_MAX`, pre-flight A11), recursing through it passes
-/// its pipeline's budget (half the session's frames) and is killed at the touch, with the
+/// thread asking for 512 MiB is refused by `std`; a runaway shell function on the interpreter,
+/// in the background and in four pipeline stages at once fails its command, never Fude (review
+/// I-1, invariant P3); and a thread with the largest stack `std` gives, 256 MiB (an object past
+/// `STACK_MAX`, pre-flight A11), recursing through it passes its pipeline's budget (half the session's frames) and is killed at the touch, with the
 /// kernel's line (`page at`: a thread stack is not the main stack), Fude reporting the status
 /// of a program a fault killed (137). That step is last (pre-flight A22: about 24 MiB of frames
 /// for a moment; every service's allocation failure is a fail-on line of every fude boot), and
@@ -2586,6 +2587,37 @@ const FUDE_START: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "t512.out: stacktest: a thread's stack may be at most 256 MiB",
+    },
+    // Phase 7.5b Task 3 fix round 1 (review I-1, invariant P3): a runaway recursion in every
+    // shape the shell runs one fails its command, never the shell. First on the interpreter's
+    // thread and the background runtime's, which keep what they touched for the session's
+    // life; then in four pipeline stages at once, each on a task thread of its own. Each chain
+    // stops at the depth cap, but their stacks together would pass the session's budget (before
+    // the fix the touch with no room killed Fude): so a call the session has no room for is
+    // refused, and at least one stage is.
+    qemu::Step::Type(
+        "f() { f; }; f 2> /tmp/r1.out; f 2> /tmp/r2.out & wait; { f | f | f | f; } 2> /tmp/r4.out; echo $? > /tmp/runaway.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "r1.out: error: maximum function call depth exceeded",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "r2.out: error: maximum function call depth exceeded",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "r4.out: error: function call refused: no room in the session's memory",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "runaway.out: 1",
+    },
+    qemu::Step::Type("echo alive > /tmp/alive.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "alive.out: alive",
     },
     qemu::Step::Allow {
         tag: "",
