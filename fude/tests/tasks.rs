@@ -189,3 +189,67 @@ fn a_thread_leaves_room_for_the_heap() {
     assert!(!room_for(THREAD_STACK, room(u64::MAX, KERNEL_HEADROOM - 1)));
     assert!(!room_for(THREAD_STACK, room(0, 0)));
 }
+
+/// Ruling T3c-C2 (Task 2 re-review N1): the spawner joins the threads that have ended before it
+/// measures the room for the next, so their stacks count as free. Sumi's `std` frees a detached
+/// thread's stack only once a later thread starts, after the room check: a session whose room
+/// held only dead threads refused the next substitution. Here the room is what a session of
+/// room for one thread leaves beside the threads not yet joined.
+#[test]
+fn ended_threads_are_joined_and_their_room_counted_free() {
+    use fude::tasks::{HEAP_HEADROOM, KERNEL_HEADROOM, Room, Started, THREAD_STACK};
+
+    let stack_frames = (THREAD_STACK as u64).div_ceil(4096);
+    let started = Started::new();
+    let room = || {
+        let held = started.unjoined() as u64 * stack_frames;
+        Some(Room {
+            frames: (stack_frames + HEAP_HEADROOM).saturating_sub(held),
+            kernel_bytes: KERNEL_HEADROOM,
+        })
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let first = tx.clone();
+    let body: Box<dyn FnOnce() + Send> = Box::new(move || first.send("first").unwrap());
+    started.start("first", THREAD_STACK, body, room).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok("first"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while started.ended() == 0 {
+        assert!(Instant::now() < deadline, "the first thread never ended");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // The first thread has ended: joined, its room is the second's.
+    let body: Box<dyn FnOnce() + Send> = Box::new(move || tx.send("second").unwrap());
+    started
+        .start("second", THREAD_STACK, body, room)
+        .expect("the ended thread's room counts as free");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok("second"));
+    assert_eq!(started.unjoined(), 1, "the first thread is joined");
+
+    // A thread still running keeps its room: the third is refused.
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while started.ended() == 0 {
+        assert!(Instant::now() < deadline, "the second thread never ended");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let body: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let _ = held.recv();
+    });
+    started.start("third", THREAD_STACK, body, room).unwrap();
+    let body: Box<dyn FnOnce() + Send> = Box::new(|| {});
+    let refused = started.start("fourth", THREAD_STACK, body, room);
+    assert_eq!(
+        refused.map_err(|e| e.kind()),
+        Err(io::ErrorKind::OutOfMemory),
+        "a running thread's room is in use"
+    );
+    drop(hold);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while started.join_ended() == 0 {
+        assert!(Instant::now() < deadline, "the third thread never ended");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(started.unjoined(), 0);
+}

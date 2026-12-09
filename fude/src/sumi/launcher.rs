@@ -1007,6 +1007,9 @@ impl<S: Spawner> Launcher<S> {
 impl<S: Spawner> crate::backend::LineHooks for Launcher<S> {
     fn before_read(&self) {
         self.end_run();
+        // The stacks of the threads the line's tasks ran on are freed before the next line
+        // runs, programs included (Task 2 re-review N1, ruling T3c-C2).
+        crate::tasks::join_ended();
     }
 
     fn after_read(&self) {
