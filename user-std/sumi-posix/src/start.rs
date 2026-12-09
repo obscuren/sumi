@@ -74,7 +74,10 @@ impl Headers {
 /// are while it lives, moved or not (a `Vec`'s buffer does not move with it).
 pub struct Vector {
     words: Vec<usize>,
-    /// The NUL-terminated arguments, then the `KEY=VALUE` strings, then 16 random bytes.
+    /// The NUL-terminated arguments, then the `KEY=VALUE` strings, then 16 random bytes. Never
+    /// read here: the words point into it, and it is owned only so that it lives as long as
+    /// they do (`_start` forgets the whole vector).
+    #[expect(dead_code, reason = "owned for the words that point into it")]
     strings: Vec<u8>,
 }
 
@@ -143,8 +146,6 @@ impl Vector {
 
     /// Where the words start (at `argc`): what `_start` hands on.
     pub fn argv(&self) -> *const usize {
-        // Keeps `strings` read: the words point into it.
-        let _ = self.strings.len();
         self.words.as_ptr()
     }
 }
