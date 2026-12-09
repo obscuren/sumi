@@ -49,3 +49,10 @@ fn cut_characters() {
     assert_eq!(ok(CUT, &d, &["-c", "2-4"], "abcdef\nxy\n"), "bcd\ny\n");
     assert_eq!(ok(CUT, &d, &["-c", "1,3"], "héllo\n"), "hl\n");
 }
+
+/// Plan 7e Task 5 (ruling T5-I2): `cut` writes a line before its input ends.
+#[test]
+fn cut_writes_a_line_before_its_input_ends() {
+    let got = common::first_line_while_open(CUT, &["-f", "2"], "a\tb\tc\n");
+    assert_eq!(got.as_deref(), Some("b"));
+}

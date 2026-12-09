@@ -17,7 +17,11 @@ fn main() -> ExitCode {
         loop {
             match input.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => out.put(&buf[..n]),
+                // Passed on at once: the next read may wait for its writer.
+                Ok(n) => {
+                    out.put(&buf[..n]);
+                    out.flush();
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     tool.fail(&operand, &e);

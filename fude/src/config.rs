@@ -22,12 +22,19 @@ pub const SYSTEM_COMPLETIONS: &str = "/boot/share/fude/completions";
 /// else `$XDG_CONFIG_HOME/fude/completions`, else `~/.config/fude/completions`), then the
 /// system's ([`SYSTEM_COMPLETIONS`]). A command's file in an earlier folder wins over a later
 /// one's.
+///
+/// The host editor reads them for flags and their descriptions; brush's completion, which
+/// Fude's editor on Sumi uses, offers the flags without descriptions ([`crate::completions`]).
 #[must_use]
 pub fn completion_dirs() -> Vec<PathBuf> {
-    let user = match std::env::var_os("FUDE_COMPLETIONS") {
-        Some(d) => Some(PathBuf::from(d)),
-        None => config_dir().map(|d| d.join("completions")),
-    };
+    completion_dirs_with(std::env::var_os("FUDE_COMPLETIONS").map(PathBuf::from))
+}
+
+/// [`completion_dirs`], with `user` (a `FUDE_COMPLETIONS`, as the shell has it) in place of the
+/// process's own `$FUDE_COMPLETIONS`.
+#[must_use]
+pub fn completion_dirs_with(user: Option<PathBuf>) -> Vec<PathBuf> {
+    let user = user.or_else(|| config_dir().map(|d| d.join("completions")));
     user.into_iter()
         .chain([PathBuf::from(SYSTEM_COMPLETIONS)])
         .collect()

@@ -36,3 +36,12 @@ fn tee_reports_a_file_it_cannot_open_and_goes_on() {
     assert_eq!(r.stdout, "data\n");
     assert_eq!(d.read("ok"), "data\n");
 }
+
+/// Plan 7e Task 5 (ruling T5-I2): `tee` passes a line on before its input ends.
+#[test]
+fn tee_passes_a_line_on_before_its_input_ends() {
+    assert_eq!(
+        common::first_line_while_open(TEE, &[], "a\n").as_deref(),
+        Some("a")
+    );
+}

@@ -125,7 +125,9 @@ fn main() -> ExitCode {
             last = Some(c);
             done.push(c);
         }
+        // Passed on at once: the next read may wait for its writer.
         out.put(&done);
+        out.flush();
     }
     out.flush();
     ExitCode::SUCCESS

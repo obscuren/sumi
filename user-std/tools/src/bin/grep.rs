@@ -8,6 +8,9 @@
 //! `regex` is built without its Unicode tables and fast paths: `grep` is 0.7 MB rather than
 //! 2 MB, and a session copies a program's whole image when it starts one.)
 //!
+//! It reads a line at a time and writes each match as it comes (`-q` ends at the first), so it
+//! works on endless input.
+//!
 //! Exit status, as `grep`'s always is: 0 a line matched, 1 none did, 2 trouble (a bad pattern,
 //! a usage error, or a file it could not read, even if another matched).
 
@@ -15,7 +18,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use regex::bytes::{Regex, RegexBuilder};
-use tools::{Out, Tool, lines, specs};
+use tools::{Out, Tool, specs};
 
 /// What to write, and how.
 struct Search {
@@ -147,7 +150,7 @@ fn walk(path: &Path, shown: &str, search: &mut Search, tool: &mut Tool, out: &mu
 
 /// Searches the input `operand`, naming its lines `shown`.
 fn one(operand: &str, shown: &str, search: &mut Search, tool: &mut Tool, out: &mut Out) {
-    let Some(data) = tool.read_all(operand) else {
+    let Some(mut input) = tool.lines(operand) else {
         return;
     };
     let shown = if operand == "-" {
@@ -156,7 +159,17 @@ fn one(operand: &str, shown: &str, search: &mut Search, tool: &mut Tool, out: &m
         shown
     };
     let mut count = 0u64;
-    for (i, line) in lines(&data).enumerate() {
+    let mut number = 0u64;
+    loop {
+        let line = match input.next(out) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(e) => {
+                tool.fail(shown, &e);
+                break;
+            }
+        };
+        number += 1;
         if search.re.is_match(line) == search.invert {
             continue;
         }
@@ -174,7 +187,7 @@ fn one(operand: &str, shown: &str, search: &mut Search, tool: &mut Tool, out: &m
             out.put(b":");
         }
         if search.numbers {
-            out.put(format!("{}:", i + 1).as_bytes());
+            out.put(format!("{number}:").as_bytes());
         }
         out.line(line);
     }

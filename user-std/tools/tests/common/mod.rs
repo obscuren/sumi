@@ -121,3 +121,60 @@ pub fn help_and_usage(bin: &str, name: &str) {
     );
     assert_eq!(r.stdout, "");
 }
+
+/// Starts `bin` with `args`, writes `first` to its standard input and keeps that open: the
+/// first line it writes (without its `\n`), if one comes within 5 s, before its input ends. (A
+/// filter that holds its output until the end of its input gives `None`.)
+#[allow(dead_code)]
+pub fn first_line_while_open(bin: &str, args: &[&str], first: &str) -> Option<String> {
+    use std::io::BufRead;
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(first.as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(stdout).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(5)).ok();
+    // Only now does the input end.
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    got.map(|l| l.trim_end_matches('\n').to_owned())
+}
+
+/// Starts `bin` with `args` and writes `line` to its standard input again and again, without
+/// end (as `yes` does): its exit code, if it ends by itself within 5 s.
+#[allow(dead_code)]
+pub fn code_on_endless_input(bin: &str, args: &[&str], line: &str) -> Option<i32> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let chunk = line.repeat(1024);
+    std::thread::spawn(move || while stdin.write_all(chunk.as_bytes()).is_ok() {});
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(5) {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}

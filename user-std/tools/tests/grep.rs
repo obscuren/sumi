@@ -103,3 +103,27 @@ fn grep_works_on_bytes_with_ascii_classes() {
     let r = common::run(GREP, &d, &["-c", "x"], "a\u{0}x\n");
     assert_eq!(r.stdout, "1\n");
 }
+
+/// Plan 7e Task 5 (ruling T5-I2): `grep` writes a matching line before its input ends.
+#[test]
+fn grep_writes_a_match_before_its_input_ends() {
+    let got = common::first_line_while_open(GREP, &["a"], "b\na\n");
+    assert_eq!(got.as_deref(), Some("a"));
+    let got = common::first_line_while_open(GREP, &["-n", "x"], "a\nx\n");
+    assert_eq!(got.as_deref(), Some("2:x"));
+}
+
+/// Plan 7e Task 5 (ruling T5-I2): `yes | grep -q y` ends, at the first match, and reads a
+/// line at a time (`-v` and `-c` never end on endless input, so neither may grow without end:
+/// this one ends).
+#[test]
+fn grep_dash_q_ends_on_endless_input() {
+    assert_eq!(
+        common::code_on_endless_input(GREP, &["-q", "y"], "y\n"),
+        Some(0)
+    );
+    assert_eq!(
+        common::code_on_endless_input(GREP, &["-q", "z"], "n\nz\n"),
+        Some(0)
+    );
+}

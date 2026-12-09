@@ -5,7 +5,7 @@
 
 use std::process::ExitCode;
 
-use tools::{Out, Tool, inputs, lines, specs};
+use tools::{Out, Tool, inputs, specs};
 
 /// The ranges of a LIST, each `first..=last` (1 the first).
 struct List(Vec<(usize, usize)>);
@@ -56,10 +56,18 @@ fn main() -> ExitCode {
     let mut tool = Tool::new("cut");
     let mut out = Out::new("cut");
     for operand in inputs(&args.operands) {
-        let Some(data) = tool.read_all(&operand) else {
+        let Some(mut input) = tool.lines(&operand) else {
             continue;
         };
-        for line in lines(&data) {
+        loop {
+            let line = match input.next(&mut out) {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(e) => {
+                    tool.fail(&operand, &e);
+                    break;
+                }
+            };
             if fields {
                 if !line.contains(&delim) {
                     out.line(line);

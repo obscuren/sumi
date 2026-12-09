@@ -39,3 +39,10 @@ fn tr_delete_and_squeeze() {
     assert_eq!(ok(TR, &d, &["-s", "a-z", "A-Z"], "aabbcc dd\n"), "ABC D\n");
     assert_eq!(ok(TR, &d, &["-ds", "0-9", " "], "a1  2 b\n"), "a b\n");
 }
+
+/// Plan 7e Task 5 (ruling T5-I2): `tr` passes what it read on before its input ends.
+#[test]
+fn tr_passes_a_line_on_before_its_input_ends() {
+    let got = common::first_line_while_open(TR, &["a-z", "A-Z"], "abc\n");
+    assert_eq!(got.as_deref(), Some("ABC"));
+}

@@ -13,6 +13,7 @@
 pub mod backend;
 pub mod builtins;
 pub mod capture;
+pub mod completions;
 pub mod config;
 #[cfg(not(target_os = "sumi"))]
 pub mod editor;
@@ -128,11 +129,13 @@ async fn build_shell_with<SE: brush_core::ShellExtensions>(
         .shell_version(env!("CARGO_PKG_VERSION").to_string())
         .process_launcher(launcher)
         .default_builtins(brush_builtins::BuiltinSet::BashMode)
-        .builtins(extra)
+        .builtins(extra.into_iter().chain([completions::registration::<SE>()]).collect::<Vec<_>>())
         .maybe_max_function_call_depth(FUNCTION_DEPTH_MAX)
         .build()
         .await?;
     if options.interactive {
+        // The tools' flags for Tab (ruling T5-I1): brush's completion is the editor's on Sumi.
+        completions::register(&mut shell)?;
         // brush's own editor (the fallback) shows the same default prompt.
         let _ = shell.set_env_global("PS1", brush_core::ShellVariable::new(prompt::default_ps1()));
         if std::env::var_os("HISTFILE").is_none()

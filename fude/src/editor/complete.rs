@@ -146,25 +146,7 @@ pub fn command_description<SE: brush_core::ShellExtensions>(
     Some(format!("in {}", shell.tilde_shorten(path.parent()?.to_string_lossy().into_owned())))
 }
 
-/// Flags with descriptions, from a completion file: one per line,
-/// `-f --flag  description` (names, then two or more spaces or a tab, then
-/// the description); `#` starts a comment.
-#[must_use]
-pub fn parse_flags(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim_end();
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let split = line.find('\t').or_else(|| line.find("  ")).unwrap_or(line.len());
-        let (names, desc) = line.split_at(split);
-        for name in names.split_whitespace() {
-            out.push((name.to_owned(), desc.trim().to_owned()));
-        }
-    }
-    out
-}
+pub use crate::completions::parse_flags;
 
 /// Flags Fude's own builtins describe. (Sumi's tools will generate theirs from
 /// their argument parsers.)

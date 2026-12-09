@@ -16,7 +16,7 @@
 #![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 
 use std::fs;
-use std::io::{self, BufWriter, ErrorKind, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -118,7 +118,14 @@ impl Tool {
         }
     }
 
-    /// Reads all of the input `operand` ([`Tool::open`]), reporting why not.
+    /// The input `operand` ([`Tool::open`]), to be read a line at a time.
+    pub fn lines(&mut self, operand: &str) -> Option<LineReader> {
+        self.open(operand).map(LineReader::new)
+    }
+
+    /// Reads all of the input `operand` ([`Tool::open`]), reporting why not. Only for the tools
+    /// that cannot write before their input ends (`sort`, `tail`): the filters read a line at a
+    /// time ([`Tool::lines`]).
     pub fn read_all(&mut self, operand: &str) -> Option<Vec<u8>> {
         let mut input = self.open(operand)?;
         let mut data = Vec::new();
@@ -147,6 +154,53 @@ pub fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     let empty = data.is_empty();
     let data = data.strip_suffix(b"\n").unwrap_or(data);
     data.split(|&b| b == b'\n').filter(move |_| !empty)
+}
+
+/// An input read a line at a time (plan 7e Task 5, ruling T5-I2): a filter holds one line, not
+/// its whole input, so it works on endless input (`yes | grep -q y` ends) and writes each line
+/// as it comes.
+pub struct LineReader {
+    input: BufReader<Box<dyn Read>>,
+    line: Vec<u8>,
+}
+
+impl LineReader {
+    /// Reads `input` a line at a time.
+    #[must_use]
+    pub fn new(input: Box<dyn Read>) -> LineReader {
+        LineReader {
+            input: BufReader::with_capacity(64 * 1024, input),
+            line: Vec::new(),
+        }
+    }
+
+    /// The next line, without its `\n` (a last line without one is a line too), or `None` at
+    /// the end. Before each read of the input, which may wait for a writer, it flushes `out`, so
+    /// what was written so far reaches the next program in a pipeline while this one waits.
+    pub fn next(&mut self, out: &mut Out) -> io::Result<Option<&[u8]>> {
+        self.line.clear();
+        loop {
+            if self.input.buffer().is_empty() {
+                out.flush();
+            }
+            let available = match self.input.fill_buf() {
+                Ok(b) => b,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if available.is_empty() {
+                return Ok((!self.line.is_empty()).then_some(self.line.as_slice()));
+            }
+            if let Some(i) = available.iter().position(|&b| b == b'\n') {
+                self.line.extend_from_slice(&available[..i]);
+                self.input.consume(i + 1);
+                return Ok(Some(self.line.as_slice()));
+            }
+            let n = available.len();
+            self.line.extend_from_slice(available);
+            self.input.consume(n);
+        }
+    }
 }
 
 /// Standard output, buffered. A write whose reader is gone ends the tool at once, quietly,

@@ -50,3 +50,12 @@ fn cat_argument_not_utf8_is_a_usage_error() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).starts_with("cat: not UTF-8: bad"));
 }
+
+/// Plan 7e Task 5 (ruling T5-I2): `cat` passes a line on before its input ends.
+#[test]
+fn cat_passes_a_line_on_before_its_input_ends() {
+    assert_eq!(
+        common::first_line_while_open(CAT, &[], "a\n").as_deref(),
+        Some("a")
+    );
+}
