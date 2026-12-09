@@ -1439,21 +1439,20 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         text: "screen 3 user guest",
     },
     // Invariant F2: `guest` fills its quarter (61 MiB of `ramfsd`'s 244 here, ruling T6-NC1)
-    // and is refused there, with the machine's room left (`filler` fails below 1 MiB).
+    // and is refused there, by the quota and not the machine: `ramfsd`'s heap can still grow
+    // then (at least 1 MiB; under 2 MiB a warning: lower its cap in login.conf again).
     qemu::Step::Type("filler\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "ramfsd",
+        text: "uid 1001 is out of room; the heap can grow",
+        min: 1024,
+        warn: Some(2048),
+    },
     qemu::Step::ExpectAtMost {
         tag: "checker",
         text: "filler  stopped at",
         max: 61,
         warn: None,
-    },
-    qemu::Step::Expect {
-        tag: "checker",
-        text: "filler  machine room",
-    },
-    qemu::Step::Seen {
-        tag: "ramfsd",
-        text: "uid 1001 is out of room",
     },
     qemu::Step::Expect {
         tag: "checker",

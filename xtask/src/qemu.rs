@@ -415,6 +415,14 @@ pub enum Step<'a> {
         max: u64,
         warn: Option<u64>,
     },
+    /// `ExpectAtMost` turned round: the number after `text` must be at least `min`; under
+    /// `warn` it still meets it, with a warning (ruling T6-NC1: the login boot's machine room).
+    ExpectAtLeast {
+        tag: &'a str,
+        text: &'a str,
+        min: u64,
+        warn: Option<u64>,
+    },
     /// The next ordered step must *not* be met within this many seconds of the steps before
     /// it (wall-clock time): a lower bound, as `Within` is an upper one; met as soon as it is
     /// reached (ruling K9). Task 4's login boot is the first to use it.
@@ -676,7 +684,8 @@ struct Script<'a> {
     panics_allowed: usize,
     /// The open `Forbid` windows.
     forbidden: Vec<(&'a str, &'a str)>,
-    /// Warnings of `ExpectAtMost` steps met past their `warn` number, not yet taken.
+    /// Warnings of `ExpectAtMost` and `ExpectAtLeast` steps met past their `warn` number, not
+    /// yet taken.
     warnings: Vec<String>,
 }
 
@@ -786,6 +795,42 @@ impl<'a> Script<'a> {
                 Some(n) => {
                     return Progress::Failed(format!(
                         "step {}: {n} is over {max}: {}",
+                        self.next + 1,
+                        line.trim()
+                    ));
+                }
+                None => {
+                    return Progress::Failed(format!(
+                        "step {}: no number after {text:?}: {}",
+                        self.next + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        } else if let Some(&Step::ExpectAtLeast {
+            tag,
+            text,
+            min,
+            warn,
+        }) = self.steps.get(self.next)
+            && matches(line, tag, text)
+        {
+            match number_after(line, text) {
+                Some(n) if n >= min => {
+                    if let Some(w) = warn.filter(|&w| n < w) {
+                        self.warnings.push(format!(
+                            "step {}: {n} is under {w} (the bound is {min}): {}",
+                            self.next + 1,
+                            line.trim()
+                        ));
+                    }
+                    self.met[self.next] = true;
+                    self.next += 1;
+                    self.skip_met();
+                }
+                Some(n) => {
+                    return Progress::Failed(format!(
+                        "step {}: {n} is under {min}: {}",
                         self.next + 1,
                         line.trim()
                     ));
@@ -1350,6 +1395,34 @@ mod tests {
         assert!(matches!(
             s.feed("  0.400  accountd verify took 2001 ms"),
             Progress::Failed(why) if why.contains("2001") && why.contains("2000")
+        ));
+    }
+
+    /// Ruling T6-NC1: `ExpectAtLeast` is `ExpectAtMost` turned round: under its `warn` number
+    /// it is met with a warning; under `min` it fails.
+    #[test]
+    fn expect_at_least_warns_under_its_warn_number() {
+        let steps: &[Step] = &[Step::ExpectAtLeast {
+            tag: "ramfsd",
+            text: "the heap can grow",
+            min: 1024,
+            warn: Some(2048),
+        }];
+        let line = |kib: u64| {
+            format!("  9.000  ramfsd   uid 1001 is out of room; the heap can grow {kib} KiB more")
+        };
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(s.feed(&line(2048)), Progress::Done);
+        assert!(s.take_warnings().is_empty());
+        let mut s = Script::new(steps, &[], false);
+        assert_eq!(s.feed(&line(1500)), Progress::Done);
+        let warnings = s.take_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("1500") && warnings[0].contains("2048"));
+        let mut s = Script::new(steps, &[], false);
+        assert!(matches!(
+            s.feed(&line(768)),
+            Progress::Failed(why) if why.contains("768") && why.contains("1024")
         ));
     }
 

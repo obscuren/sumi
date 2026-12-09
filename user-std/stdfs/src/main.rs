@@ -25,8 +25,7 @@
 //! With `after` (Review Focus 5 `ramfs_user_limit`), once `filler` has used up `guest`'s
 //! quarter: it writes 256 KiB to `/tmp/after` and reads them back (its own quarter is
 //! untouched), and removing `guest`'s `/tmp/fill` is `PermissionDenied` (the sticky bit); it
-//! prints `wrote after filler`. Before the write it prints `machine room N KiB`, what its
-//! session can still get (ruling T6-NC1: the login boot's margin where it once ran out).
+//! prints `wrote after filler`.
 
 #![feature(sumi_ext)]
 
@@ -246,32 +245,8 @@ fn tmp_is_shared() -> Result<(), String> {
     ok(fs::remove_file(path), "remove /tmp/stdfs")
 }
 
-/// What the machine has left for `test`'s session (ruling T6-NC1, as `filler` measures it at
-/// its stop): 256 KiB memory objects made until one is refused, or 32 MiB, then given back.
-/// It counts what is left of the session's own reserve too.
-fn machine_room() -> u64 {
-    const STEP: u64 = 256 << 10;
-    const MOST: u64 = 32 << 20;
-    let mut held = Vec::with_capacity((MOST / STEP) as usize);
-    let mut room = 0;
-    while room < MOST {
-        match sumi_rt::vmo_create(STEP) {
-            Ok(h) => {
-                held.push(h);
-                room += STEP;
-            }
-            Err(_) => break,
-        }
-    }
-    for h in held {
-        let _ = sumi_rt::handle_close(h);
-    }
-    room
-}
-
 /// After `filler`: `test`'s own quarter is untouched by `guest`'s.
 fn after() -> Result<(), String> {
-    println!("machine room {} KiB", machine_room() >> 10);
     let data = pattern(256 << 10, 3);
     ok(fs::write("/tmp/after", &data), "write /tmp/after")?;
     if ok(fs::read("/tmp/after"), "read /tmp/after")? != data {

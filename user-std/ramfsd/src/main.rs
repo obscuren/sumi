@@ -23,7 +23,9 @@
 //!    or less given as the argument `frames N` too, `sumi_ramfs::cap_from_args`, ruling
 //!    T6-NC1; a bad argument is logged and it ends with 2) in bytes, pages and nodes' metadata
 //!    both, and 65 536 nodes (about 43 660 reachable in a 64 MiB quarter); past it the answer
-//!    is `NO_SPACE` (invariant F2). The first time a user reaches it is logged. Before each
+//!    is `NO_SPACE` (invariant F2). The first time a user reaches it is logged, with how much
+//!    more the heap could get then (`uid N is out of room; the heap can grow M KiB more`, at
+//!    most 32 MiB measured; ruling T6-NC1). Before each
 //!    open, and each request that can grow the heap (`sumi_ramfs::needs_heap_room`), the
 //!    heap's room is probed (`sumi_ramfs::heap_room`): a
 //!    heap that cannot grow answers `NO_SPACE` rather than aborting the service (ruling
@@ -53,7 +55,7 @@ use sumi_ramfs::{Fs, Ino, Limits, Who, cap_from_args, heap_room, needs_heap_room
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
     Error, Handle, MsgInfo, bootstrap, deadline_after, debug_format, debug_write, handle_close, ns,
-    port_create,
+    port_create, vmo_create,
 };
 
 const SECOND: u64 = 1_000_000_000;
@@ -142,8 +144,18 @@ impl Ramfsd {
         let Some(uid) = self.fs.node(ino).map(|n| n.uid) else {
             return;
         };
+        self.out_of_room(uid);
+    }
+
+    /// Logs the first `NO_SPACE` of `uid`, with how much more the heap could get then (ruling
+    /// T6-NC1: the login boot checks the machine still has room when `guest`'s quarter is full,
+    /// so the quota, not the machine, refused it).
+    fn out_of_room(&mut self, uid: u32) {
         if self.warned.insert(uid) {
-            self.say(format_args!("uid {uid} is out of room"));
+            let kib = heap_can_grow() >> 10;
+            self.say(format_args!(
+                "uid {uid} is out of room; the heap can grow {kib} KiB more"
+            ));
         }
     }
 
@@ -176,8 +188,8 @@ impl Ramfsd {
             dir::MKDIR => {
                 let r = Mkdir::decode(msg)
                     .and_then(|m| self.fs.mkdir(ino, m.path, m.mode, who, t).map(drop));
-                if r == Err(NO_SPACE) && self.warned.insert(who.uid) {
-                    self.say(format_args!("uid {} is out of room", who.uid));
+                if r == Err(NO_SPACE) {
+                    self.out_of_room(who.uid);
                 }
                 status(header, r)
             }
@@ -300,8 +312,8 @@ impl Handler for Ramfsd {
             return Ok(kind::DIR);
         }
         let opened = self.fs.open(ino, open.path, open.flags, &who, now());
-        if opened == Err(NO_SPACE) && self.warned.insert(who.uid) {
-            self.say(format_args!("uid {} is out of room", who.uid));
+        if opened == Err(NO_SPACE) {
+            self.out_of_room(who.uid);
         }
         let opened = opened?;
         self.conns.insert(
@@ -351,6 +363,24 @@ impl Handler for Ramfsd {
     fn closed(&mut self, conn: u64) {
         self.conns.remove(&conn);
     }
+}
+
+/// What more the heap could get now, at most 32 MiB: memory objects of 256 KiB made in this
+/// job (as the heap grows) until one is refused, then given back (ruling T6-NC1). Run once per
+/// user that runs out of room.
+fn heap_can_grow() -> u64 {
+    const STEP: u64 = 256 << 10;
+    const MOST: u64 = 32 << 20;
+    let mut held = Vec::with_capacity((MOST / STEP) as usize);
+    while (held.len() as u64) * STEP < MOST {
+        match vmo_create(STEP) {
+            Ok(h) => held.push(h),
+            Err(_) => break,
+        }
+    }
+    let room = held.len() as u64 * STEP;
+    close(&held);
+    room
 }
 
 /// Reads the wall clock once, after waiting for `/dev/rtc0` (std keeps its first reading).

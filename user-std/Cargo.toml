@@ -62,7 +62,7 @@ panic = "abort"
 # sixteen rather than 3.6 MB). The login boot's 512 MiB machine has little more than `ramfsd`'s
 # quarter for `filler` left over: 3.6 MB more ramdisk made `filler` stop at the machine's end
 # rather than its quota, and `stdfs after` find no room. Task 6's tools did so again: the login
-# boot now runs `ramfsd` with a smaller cap (ruling T6-NC1), and `filler` reports the room left.
+# boot now runs `ramfsd` with a smaller cap (ruling T6-NC1), and `ramfsd` logs the room left.
 [profile.release.package.tools]
 opt-level = "z"
 strip = "symbols"
