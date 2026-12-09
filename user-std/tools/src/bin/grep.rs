@@ -36,26 +36,55 @@ struct Search {
 
 /// The extended expression of the basic one `basic`: in a basic expression `+ ? | ( ) { }` are
 /// plain characters and the same with a backslash are operators; in an extended one the other
-/// way round.
+/// way round. A `*` with nothing to repeat (the expression's first character, or the first
+/// after a leading `^`, a `\\(` or a `\\|`) is a plain `*` in a basic expression (POSIX).
 fn extended(basic: &str) -> String {
     let mut out = String::with_capacity(basic.len());
     let mut chars = basic.chars();
+    // Whether a `*` here would have nothing to repeat, and whether a `^` here anchors.
+    let mut nothing_before = true;
+    let mut anchor_here = true;
     while let Some(c) = chars.next() {
-        match c {
+        let (nothing, anchor) = match c {
             '\\' => match chars.next() {
-                Some(d @ ('+' | '?' | '|' | '(' | ')' | '{' | '}')) => out.push(d),
+                Some(d @ ('(' | '|')) => {
+                    out.push(d);
+                    (true, true)
+                }
+                Some(d @ ('+' | '?' | ')' | '{' | '}')) => {
+                    out.push(d);
+                    (false, false)
+                }
                 Some(d) => {
                     out.push('\\');
                     out.push(d);
+                    (false, false)
                 }
-                None => out.push_str("\\\\"),
+                None => {
+                    out.push_str("\\\\");
+                    (false, false)
+                }
             },
             '+' | '?' | '|' | '(' | ')' | '{' | '}' => {
                 out.push('\\');
                 out.push(c);
+                (false, false)
             }
-            _ => out.push(c),
-        }
+            '*' if nothing_before => {
+                out.push_str("\\*");
+                (false, false)
+            }
+            '^' if anchor_here => {
+                out.push(c);
+                (true, false)
+            }
+            _ => {
+                out.push(c);
+                (false, false)
+            }
+        };
+        nothing_before = nothing;
+        anchor_here = anchor;
     }
     out
 }

@@ -48,6 +48,13 @@ fn grep_basic_extended_and_fixed() {
     assert_eq!(ok(GREP, &d, &["a+"], "aa\na+\n"), "a+\n");
     assert_eq!(ok(GREP, &d, &["a\\+"], "aa\nb\n"), "aa\n");
     assert_eq!(ok(GREP, &d, &["x\\|y"], "x\ny\nz\n"), "x\ny\n");
+    // Basic: a `*` that starts the expression, or follows a leading `^`, `\(` or `\|`, is a
+    // plain `*` (Task 5 M7); elsewhere it repeats.
+    assert_eq!(ok(GREP, &d, &["*x"], "a*x\nax\n"), "a*x\n");
+    assert_eq!(ok(GREP, &d, &["^*x"], "*x\nx\n"), "*x\n");
+    assert_eq!(ok(GREP, &d, &["a\\(*b\\)"], "a*b\nab\n"), "a*b\n");
+    assert_eq!(ok(GREP, &d, &["q\\|*z"], "*z\nz\nq\n"), "*z\nq\n");
+    assert_eq!(ok(GREP, &d, &["ab*c"], "ac\nabbc\na*c\n"), "ac\nabbc\n");
     // Extended: they are operators.
     assert_eq!(ok(GREP, &d, &["-E", "a+$"], "aa\na+\n"), "aa\n");
     assert_eq!(ok(GREP, &d, &["-E", "(x|y)z"], "xz\nyz\nz\n"), "xz\nyz\n");
@@ -99,8 +106,22 @@ fn grep_works_on_bytes_with_ascii_classes() {
     assert_eq!(ok(GREP, &d, &["-i", "HÉ"], "hé\nhÉ\n"), "hÉ\n");
     assert_eq!(ok(GREP, &d, &["-E", "^\\w+$"], "abc_1\nab c\n"), "abc_1\n");
     assert_eq!(ok(GREP, &d, &["é"], "café\ncafe\n"), "café\n");
-    // Lines that are not UTF-8 are searched and written as they are.
+    // A NUL is searched past.
     let r = common::run(GREP, &d, &["-c", "x"], "a\u{0}x\n");
+    assert_eq!(r.stdout, "1\n");
+    // Lines that are not UTF-8 are searched and written as they are (Task 5 M6: real
+    // non-UTF-8 bytes, from a file).
+    std::fs::write(d.path().join("raw"), b"a\xffx\nb\xfe\n").unwrap();
+    let out = std::process::Command::new(GREP)
+        .args(["x", "raw"])
+        .current_dir(d.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        (out.status.code(), out.stdout),
+        (Some(0), b"a\xffx\n".to_vec())
+    );
+    let r = common::run(GREP, &d, &["-c", "b", "raw"], "");
     assert_eq!(r.stdout, "1\n");
 }
 

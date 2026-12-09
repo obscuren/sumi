@@ -1,5 +1,7 @@
-//! `reset`: resets the terminal (`ESC c`: modes, colours, screen) and, on Sumi, puts its job
-//! connection back to cooked modes (lines, with echo), as after a program that left it raw.
+//! `reset`: resets the terminal (`ESC c`: modes, colours, screen) and, on Sumi, sets its own
+//! job connection's modes to cooked (lines, with echo). `consoled` keeps modes per console
+//! job and drops them when the job ends, so that last part changes nothing the shell or the
+//! next program gets (each starts with its own job's modes); the `ESC c` is what resets.
 
 use std::process::ExitCode;
 

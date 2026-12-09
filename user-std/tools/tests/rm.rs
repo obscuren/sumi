@@ -44,3 +44,25 @@ fn rm_dash_f_minds_no_missing_file() {
     assert_eq!(r.code, 1, "{r:?}");
     assert!(d.path().is_dir());
 }
+
+/// Task 5 M5: a `.` or `..` at the end is refused however the path ends (`a/./`, `a/..//`),
+/// and nothing is removed. (`/` itself is refused too: `tools::removal_refused`'s unit test,
+/// never run here.)
+#[test]
+fn rm_refuses_dot_however_written() {
+    let d = Dir::new();
+    d.folder("a");
+    d.file("a/f", "x");
+    for operand in ["a/./", "a/.//", "a/../", "./"] {
+        let r = run(RM, &d, &["-r", operand], "");
+        assert_eq!(
+            (r.code, r.stderr.as_str()),
+            (
+                1,
+                format!("rm: {operand}: refusing to remove . or ..\n").as_str()
+            ),
+            "{operand}"
+        );
+        assert!(d.exists("a/f"), "{operand}");
+    }
+}

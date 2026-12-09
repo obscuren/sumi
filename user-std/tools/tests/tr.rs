@@ -38,6 +38,11 @@ fn tr_delete_and_squeeze() {
     assert_eq!(ok(TR, &d, &["-s", " "], "a   b  c\n"), "a b c\n");
     assert_eq!(ok(TR, &d, &["-s", "a-z", "A-Z"], "aabbcc dd\n"), "ABC D\n");
     assert_eq!(ok(TR, &d, &["-ds", "0-9", " "], "a1  2 b\n"), "a b\n");
+    // `-ds` deletes SET1 and squeezes SET2: it needs both (Task 5 M8).
+    let r = common::run(TR, &d, &["-ds", "0-9"], "a1  2 b\n");
+    assert_eq!(r.code, 2, "{r:?}");
+    assert!(r.stderr.starts_with("tr: "), "{r:?}");
+    assert!(r.stdout.is_empty(), "{r:?}");
 }
 
 /// Plan 7e Task 5 (ruling T5-I2): `tr` passes what it read on before its input ends.

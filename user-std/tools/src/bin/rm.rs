@@ -1,15 +1,16 @@
 //! `rm [-r] [-f] FILE...`: removes each FILE; a folder only with `-r`, with everything in it.
-//! `-f`: a FILE that is not there is no error, and no FILE at all is none either. `.` and `..`
-//! are never removed.
+//! `-f`: a FILE that is not there is no error, and no FILE at all is none either. `/`, and a
+//! path whose last name is `.` or `..` (however many `/`s end it), are never removed
+//! ([`tools::removal_refused`]).
 //!
 //! On Sumi, `std`'s removal opens the file to see what it is (7d T3-M1), so a file its user
 //! cannot read cannot be removed (`permission denied`), even from a folder they may change.
 
 use std::io::ErrorKind;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::process::ExitCode;
 
-use tools::{Tool, is_a_directory, remove_tree, specs};
+use tools::{Tool, is_a_directory, removal_refused, remove_tree, specs};
 
 fn main() -> ExitCode {
     let args = specs::RM.args();
@@ -20,10 +21,8 @@ fn main() -> ExitCode {
     let mut tool = Tool::new("rm");
     for operand in &args.operands {
         let path = Path::new(operand);
-        let last = path.components().next_back();
-        if matches!(last, Some(Component::CurDir | Component::ParentDir)) || operand.ends_with("/.")
-        {
-            tool.say(operand, "refusing to remove . or ..");
+        if let Some(why) = removal_refused(operand) {
+            tool.say(operand, why);
             continue;
         }
         let meta = match std::fs::symlink_metadata(path) {
