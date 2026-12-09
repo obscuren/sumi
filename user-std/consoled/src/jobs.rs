@@ -15,7 +15,8 @@
 //! in front ends, however it ends, the terminal is restored ([`Out::Restore`]: invariant
 //! D10) and nothing is in front; the line being typed stays for the next job in front unless
 //! any of it was typed with echo off ([`Jobs::ended`]). Such a line is dropped too when the
-//! front moves ([`Jobs::set_front`]): a line typed unseen reaches no other job (ruling T3c-I1).
+//! front moves ([`Jobs::set_front`]): a line typed unseen reaches no other job (ruling T3c-I1),
+//! and when its job turns echo back on ([`Jobs::set_modes`]): nor another program of that job.
 //!
 //! Borrowing the whole screen (spec §9.2, §9.5, §12.5): only the job in front may ask
 //! ([`Jobs::borrow`]); once `dispd` has given it ([`Jobs::borrowed`], only if still in front)
@@ -228,11 +229,17 @@ impl Jobs {
     /// Sets `job`'s modes: only while it is in front. A switch from canonical to raw hands the
     /// line typed so far to the job's input (as Linux does when `ICANON` is cleared; plan 7e
     /// ruling L13), so keys typed before a shell's editor turns raw reach it; the other way the
-    /// line is empty.
+    /// line is empty. A job turning echo back on ends what was typed unseen: a line any of
+    /// which was typed with echo off is dropped then (final review, Task 3c re-review O1), so in
+    /// `passwd; cat`, one console job, what was half typed at the prompt never reaches `cat`.
     pub fn set_modes(&mut self, job: u32, modes: Modes) -> Result<Vec<Out>, Refused> {
         let j = self.in_front(job)?;
         let line_ends = j.modes.canonical != modes.canonical;
+        let echo_back = !j.modes.echo && modes.echo;
         j.modes = modes;
+        if echo_back && self.discipline.unseen() {
+            self.discipline.clear();
+        }
         if !line_ends {
             return Ok(Vec::new());
         }

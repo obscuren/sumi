@@ -246,7 +246,9 @@ fn front_job_end_keeps_typed_line() {
 
 /// Ruling T3c-I1: a line in which any key was typed with echo off is dropped when its job
 /// ends, even if the job turned echo back on first (as `passwd` does on its way out): the next
-/// job in front never gets it.
+/// job in front never gets it. Since the final review the unseen part goes when echo comes back
+/// on (`unseen_line_dropped_when_echo_comes_back_on`): only what is typed seen after it is
+/// handed on, as any seen line is.
 #[test]
 fn unseen_line_dropped_when_job_ends_with_echo_restored() {
     let mut jobs = Jobs::new();
@@ -259,14 +261,55 @@ fn unseen_line_dropped_when_job_ends_with_echo_restored() {
     jobs.set_modes(asking, unseen).unwrap();
     type_text(&mut jobs, "secr");
     jobs.set_modes(asking, Modes::COOKED).unwrap();
-    // Seen keys after the unseen ones do not make the line seen.
     assert_eq!(type_text(&mut jobs, "e"), vec![Out::Echo(b"e".to_vec())]);
     assert_eq!(jobs.ended(asking), vec![Out::Restore { job: asking }]);
     jobs.set_front(shell).unwrap();
+    assert_eq!(
+        got(
+            &jobs.set_modes(shell, Modes::RAW).unwrap(),
+            shell,
+            Target::Stdin
+        ),
+        b"e"
+    );
+    // A job that ends with echo still off: its unseen line is dropped.
+    let asking = jobs.open().unwrap();
+    jobs.set_front(asking).unwrap();
+    jobs.set_modes(asking, unseen).unwrap();
+    type_text(&mut jobs, "secr");
+    jobs.ended(asking);
+    jobs.set_front(shell).unwrap();
+    assert_eq!(inputs(&jobs.set_modes(shell, Modes::COOKED).unwrap()), 0);
     assert_eq!(inputs(&jobs.set_modes(shell, Modes::RAW).unwrap()), 0);
     // The next line is the shell's as it is typed.
     let outs = type_text(&mut jobs, "ls\r");
     assert_eq!(got(&outs, shell, Target::Stdin), b"ls\r");
+}
+
+/// Final review (Task 3c re-review O1): a line typed unseen is dropped when its job turns echo
+/// back on, the boundary a program sets itself: in `passwd; cat` one console job runs both, and
+/// what was half typed at the password prompt never reaches `cat`. A line typed with echo on
+/// stays across echo going off and on again.
+#[test]
+fn unseen_line_dropped_when_echo_comes_back_on() {
+    let mut jobs = Jobs::new();
+    let run = jobs.open().unwrap();
+    jobs.set_front(run).unwrap();
+    let unseen = Modes {
+        echo: false,
+        ..Modes::COOKED
+    };
+    jobs.set_modes(run, unseen).unwrap();
+    type_text(&mut jobs, "secr");
+    assert_eq!(inputs(&jobs.set_modes(run, Modes::COOKED).unwrap()), 0);
+    let outs = type_text(&mut jobs, "ok\r");
+    assert_eq!(got(&outs, run, Target::Stdin), b"ok\n");
+    // Seen, then echo off and on with nothing typed meanwhile: kept.
+    type_text(&mut jobs, "ab");
+    jobs.set_modes(run, unseen).unwrap();
+    jobs.set_modes(run, Modes::COOKED).unwrap();
+    let outs = type_text(&mut jobs, "c\r");
+    assert_eq!(got(&outs, run, Target::Stdin), b"abc\n");
 }
 
 /// Ruling T3c-I1: when the front moves away from a live job that has echo off, the line typed
