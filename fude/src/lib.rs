@@ -24,6 +24,13 @@ pub mod stages;
 pub mod style;
 #[cfg(target_os = "sumi")]
 pub mod sumi;
+/// Fude on Sumi: on the host only the parts the host tests run (plan 7e Task 3: the launcher
+/// over a fake spawner, and its job-control hook).
+#[cfg(not(target_os = "sumi"))]
+pub mod sumi {
+    pub mod control;
+    pub mod launcher;
+}
 pub mod tasks;
 
 use brush_builtins::ShellBuilderExt as _;

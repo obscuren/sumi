@@ -2359,6 +2359,29 @@ fn term_round_trips() {
     assert_eq!(size.encode(&mut buf), Ok(HEADER_LEN + 12));
 }
 
+/// `ConnectJob` (plan 7e Task 3): another connection to a job the session has, so that every
+/// program of a pipeline holds its own (a channel end cannot be duplicated). It round-trips,
+/// gets [`check`]'s truncations and 10 000 seeded inputs, is ordinal 0x905, and refuses job 0
+/// both ways; its reply is a bare status header with one handle.
+#[test]
+fn term_connect_job() {
+    use crate::term::{self, ConnectJob};
+    assert_eq!(term::CONNECT_JOB, 0x905);
+    check_message!(142, ConnectJob, ConnectJob { job: 1 });
+    check_message!(143, ConnectJob, ConnectJob { job: u32::MAX });
+    assert_eq!(ConnectJob::REPLY_HANDLES, 1);
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    assert_eq!(ConnectJob { job: 0 }.encode(&mut buf), Err(BAD_MESSAGE));
+    let n = ConnectJob { job: 3 }.encode(&mut buf).unwrap();
+    assert_eq!(n, HEADER_LEN + 4);
+    assert_eq!(
+        Header::decode(&buf[..n]),
+        Ok(Header::new(term::CONNECT_JOB))
+    );
+    buf[HEADER_LEN..n].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(ConnectJob::decode(&buf[..n]), Err(BAD_MESSAGE));
+}
+
 /// What the terminal protocol refuses, both ways: consoles other than 1–5 (the log screen
 /// hands no session over), job 0 in `JobOpened`, event kinds other than 1–3, and booleans
 /// other than 0 and 1.

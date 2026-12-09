@@ -14,6 +14,10 @@
 //! - [`SetForeground`] (job 0: none) → a bare status header (`NOT_FOUND` for a job the
 //!   session does not have);
 //! - [`GetSize`] → [`Size`];
+//! - [`ConnectJob`] → a bare `OK` header with one handle, the client end of another
+//!   connection to a job the session has (`NOT_FOUND` for one it lacks, `BUSY` past the
+//!   console's limit): each program of a pipeline holds a job connection of its own, since a
+//!   channel end cannot be duplicated (plan 7e Task 3);
 //! - events from the console (`txid` 0): [`Resized`] and [`Event`] (Ctrl+C, Ctrl+Z, Ctrl+\
 //!   with keys as events). Its closing is the hang-up (spec §12.6).
 //!
@@ -23,7 +27,7 @@
 //! that key input goes to instead of the job's stdin while it is open), and [`Borrow`] →
 //! [`Borrowed`] (borrowing the whole screen, spec §9; plan 7c Task 7). `SetModes`,
 //! `OpenInput` and `Borrow` from a job not in front are `UNAVAILABLE`.
-//! The job ends when the last handle to its job connection closes.
+//! The job ends when the last of its job connections closes.
 
 use crate::header::{Body, Header, Reader, Writer, codec, empty_message};
 use crate::screen::{self, Ticket};
@@ -39,6 +43,8 @@ pub const GET_SIZE: u32 = 0x902;
 pub const RESIZED: u32 = 0x903;
 /// [`Event`] (an event on the session connection).
 pub const EVENT: u32 = 0x904;
+/// [`ConnectJob`] (session connection; answered by a bare status header and one handle).
+pub const CONNECT_JOB: u32 = 0x905;
 /// [`SetModes`] (job connection; answered by a bare status header).
 pub const SET_MODES: u32 = 0x910;
 /// [`GetModes`] and its reply [`CurrentModes`] (job connection).
@@ -196,6 +202,40 @@ impl<'a> Body<'a> for SetForeground {
 }
 
 codec!(SetForeground);
+
+/// Another connection to `job` (plan 7e Task 3): answered by a bare `OK` header with
+/// [`ConnectJob::REPLY_HANDLES`] handle, the client end of a new job connection to it, which
+/// serves as the first does; the job ends when the last of them closes. Job 0 names no job and
+/// is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectJob {
+    pub job: u32,
+}
+
+impl ConnectJob {
+    pub const REPLY_HANDLES: usize = 1;
+}
+
+impl<'a> Body<'a> for ConnectJob {
+    const ORDINAL: u32 = CONNECT_JOB;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        if self.job == 0 {
+            return Err(BAD_MESSAGE);
+        }
+        w.u32(self.job)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        let job = r.u32()?;
+        if job == 0 {
+            return Err(BAD_MESSAGE);
+        }
+        Ok(ConnectJob { job })
+    }
+}
+
+codec!(ConnectJob);
 
 empty_message!(
     /// Asks for the terminal's size: answered by [`Size`].

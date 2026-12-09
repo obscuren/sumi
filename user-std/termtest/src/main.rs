@@ -13,7 +13,11 @@
 //! 2. Job 1: `OpenJob`, `SetForeground`, and `/boot/bin/rawcrash` started in a child job with
 //!    `Stdio::null()` and the job's stream ends as `fd:0`–`fd:2`, its job connection as `tty`
 //!    and a duplicate of `debug_log`; `termtest` keeps none of them, so the job ends when
-//!    `rawcrash` does. When it has ended it logs `job 1 ended`.
+//!    `rawcrash` does. When it has ended it logs `job 1 ended`. The `tty` it hands over is a
+//!    second connection to the job (`ConnectJob`, plan 7e Task 3), and the first is closed
+//!    before the spawn: the job lives on while any of its connections does (`rawcrash`'s raw
+//!    mode, and the restore when it crashes, need it). `ConnectJob` for a job the session
+//!    lacks is `NOT_FOUND`; it logs `second connection to job 1`.
 //! 3. Job 2, which it runs itself: `OpenJob`, `SetForeground`, a prompt on its stdout, then it
 //!    logs `job 2 reads a line` and reads one line from its stdin (cooked mode, the default)
 //!    and logs `line "<text>"`. It keeps job 2 in front.
@@ -57,7 +61,8 @@ use sumi_proto::header::{Header, set_txid};
 use sumi_proto::log::{self, PanicReport, PanicReportReply, Read, ReadReply};
 use sumi_proto::screen::{MARK_LOGIN, SetMark, Ticket};
 use sumi_proto::term::{
-    self, ATTACH_CONSOLE, AttachConsole, EVENT, Event, GetSize, JobOpened, OpenJob, SetForeground,
+    self, ATTACH_CONSOLE, AttachConsole, ConnectJob, EVENT, Event, GetSize, JobOpened, OpenJob,
+    SetForeground,
     Size,
 };
 use sumi_proto::{NOT_FOUND, OK, Status, UNSUPPORTED, kind};
@@ -473,13 +478,50 @@ impl Session {
         }
     }
 
+    /// `ConnectJob`: another connection to job `job`, or the status refusing it.
+    fn connect_job(&mut self, job: u32) -> Result<Result<Handle, Status>, String> {
+        let mut bytes = vec![0u8; 64];
+        let len = ConnectJob { job }
+            .encode(&mut bytes)
+            .map_err(|s| format!("ConnectJob: {}", StatusName(s)))?;
+        bytes.truncate(len);
+        let (reply, handles) = self.call(bytes)?;
+        match (status_of(&reply), handles.as_slice()) {
+            (OK, [conn]) => Ok(Ok(*conn)),
+            (OK, _) => {
+                close(&handles);
+                Err("ConnectJob: not one handle".into())
+            }
+            (s, _) => {
+                close(&handles);
+                Ok(Err(s))
+            }
+        }
+    }
+
     /// Step 2: `rawcrash` as job 1, in front, until it ends.
     fn rawcrash(&mut self, job: Handle) -> Result<(), String> {
-        let (n, [stdin, stdout, stderr, tty]) = self.open_job()?;
+        let (n, [stdin, stdout, stderr, first]) = self.open_job()?;
         if let Err(why) = self.set_foreground(n) {
-            close(&[stdin, stdout, stderr, tty]);
+            close(&[stdin, stdout, stderr, first]);
             return Err(why);
         }
+        // `rawcrash` gets a second connection; the first closes, and the job lives on.
+        let tty = match (self.connect_job(n), self.connect_job(n.wrapping_add(1000))) {
+            (Ok(Ok(tty)), Ok(Err(NOT_FOUND))) => tty,
+            (second, other) => {
+                if let Ok(Ok(tty)) = second {
+                    close(&[tty]);
+                }
+                if let Ok(Ok(h)) = other {
+                    close(&[h]);
+                }
+                close(&[stdin, stdout, stderr, first]);
+                return Err(format!("ConnectJob: {second:?}, {other:?}"));
+            }
+        };
+        close(&[first]);
+        self.say(format_args!("second connection to job {n}"));
         let made = job_create(job, &JobLimits::UNLIMITED, 0).and_then(|child_job| {
             handle_duplicate(
                 self.log,

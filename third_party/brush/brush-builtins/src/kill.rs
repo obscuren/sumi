@@ -43,7 +43,8 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for KillCommand {
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
         let mut signal_zero = false;
 
-        let mut trap_signal = TrapSignal::Signal(nix::sys::signal::Signal::SIGTERM);
+        // By its name, which every platform's signals have (Sumi's too: Sumi patch 9).
+        let mut trap_signal = TrapSignal::try_from("SIGTERM")?;
 
         // Try parsing the signal name (if specified).
         if let Some(signal_name) = &self.signal_name {

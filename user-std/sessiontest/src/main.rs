@@ -37,6 +37,26 @@
 //!
 //! Anything that goes wrong is answered as `FAILED: …` (a fail-on line of the login boot,
 //! through `checker`).
+//!
+//! Started with arguments (`sessiontest <case> [args…]`, plan 7e Task 3, ruling L24(d)), it runs
+//! that one case and exits with its status, for the fude boot, where Fude starts it:
+//!
+//! - `interruptible`: handles Ctrl+C (`interrupt::on_interrupt`) and answers `waiting`; on the
+//!   interrupt it writes `interrupted` to `/tmp/int.out` and exits with 0.
+//! - `spinner`: answers `spinning` and waits until it is killed (Ctrl+C).
+//! - `rawmode`: sets its job's modes to `{ canonical: false, echo: false, keys_as_events: true,
+//!   map_newline: false }` (`SET_MODES` on `tty`; Unix's `-icanon -echo isig`, so Ctrl+Z and
+//!   Ctrl+C still reach the shell, ruling L12) and answers `raw mode set`; then it ticks every
+//!   100 ms, and a tick that comes more than a second late (it was suspended, Ctrl+Z, and is
+//!   running again, `fg`) answers `resumed (modes kept)` if `GET_MODES` still gives its modes.
+//! - `flood`: writes lines to its stdout until a write fails (its reader is gone) and exits with
+//!   141 (128 + Unix's `SIGPIPE`), quietly (ruling L14).
+//! - `take <n>`: copies the first `n` bytes of its stdin to its stdout and exits with 0. It reads
+//!   its `fd:0` stream itself, never more than it copies (`std`'s stdin would read ahead into its
+//!   buffer), so a second reader of the same stream reads on where it stopped (ruling L10).
+//!
+//! Only `waiting`, `spinning`, `raw mode set` and `resumed …` are answers (to stdout and the out
+//! file); `flood` and `take` write nothing else.
 
 #![feature(sumi_ext)]
 
@@ -51,12 +71,14 @@ use sumi_proto::accounts::{ChangeOwn, Me, UserReply};
 use sumi_proto::header::Header;
 use sumi_proto::privilege::DEVICES_RESTART;
 use sumi_proto::screen::{self, ASPECT_SQUARE, FORMAT_32};
-use sumi_proto::term::{self, JobOpened, Modes, OpenJob, SetForeground, SetModes};
+use sumi_proto::term::{
+    self, CurrentModes, GetModes, JobOpened, Modes, OpenJob, SetForeground, SetModes,
+};
 use sumi_proto::{OK, Status, from_error};
 use sumi_rt::supervise::StatusName;
 use sumi_rt::{
-    Error, Handle, call, deadline_after, handle_close, handle_duplicate, job_create, ns, privilege,
-    quota_create,
+    Error, Handle, SIG_PEER_CLOSED, SIG_READABLE, WAIT_FOREVER, call, deadline_after, handle_close,
+    handle_duplicate, job_create, ns, privilege, quota_create, stream_read, wait_one,
 };
 
 const SECOND: u64 = 1_000_000_000;
@@ -214,7 +236,12 @@ fn fake(out: &mut Out) {
 
 /// `SET_MODES` raw on the job connection `tty`.
 fn set_raw(tty: Handle) -> Result<(), String> {
-    let reply = ask(tty, encode(|b| SetModes { modes: Modes::RAW }.encode(b))?)?;
+    set_modes(tty, Modes::RAW)
+}
+
+/// `SET_MODES` with `modes` on the job connection `tty`.
+fn set_modes(tty: Handle, modes: Modes) -> Result<(), String> {
+    let reply = ask(tty, encode(|b| SetModes { modes }.encode(b))?)?;
     match status_of(&reply) {
         OK => Ok(()),
         s => Err(format!("SetModes: {}", StatusName(s))),
@@ -485,6 +512,142 @@ fn crash() -> ! {
     unreachable!("a write to address 0 faults")
 }
 
+/// `rawmode`'s modes (ruling L12): no line editing, no echo, no newline mapping, but Ctrl+C,
+/// Ctrl+Z and Ctrl+\ still events for the shell.
+const RAW_EVENTS: Modes = Modes {
+    canonical: false,
+    echo: false,
+    keys_as_events: true,
+    map_newline: false,
+};
+
+/// Waits until the process is killed.
+fn wait_forever() -> ! {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+/// `interruptible`: see the module docs.
+fn interruptible(out: &mut Out) -> ExitCode {
+    let handled = std::os::sumi::interrupt::on_interrupt(|| {
+        let _ = std::fs::write("/tmp/int.out", "interrupted\n");
+        std::process::exit(0);
+    });
+    if let Err(e) = handled {
+        out.answer(&format!("FAILED: on_interrupt: {e}"));
+        return ExitCode::FAILURE;
+    }
+    out.answer("waiting");
+    wait_forever()
+}
+
+/// `rawmode`: see the module docs.
+fn rawmode(out: &mut Out) -> ExitCode {
+    let Some(tty) = startup::take("tty").map(raw) else {
+        out.answer("FAILED: rawmode: no tty");
+        return ExitCode::FAILURE;
+    };
+    if let Err(why) = set_modes(tty, RAW_EVENTS) {
+        out.answer(&format!("FAILED: rawmode: {why}"));
+        return ExitCode::FAILURE;
+    }
+    out.answer("raw mode set");
+    let tick = std::time::Duration::from_millis(100);
+    loop {
+        let before = std::time::Instant::now();
+        std::thread::sleep(tick);
+        if before.elapsed() < std::time::Duration::from_secs(1) {
+            continue;
+        }
+        let modes = encode(|b| GetModes.encode(b))
+            .and_then(|request| ask(tty, request))
+            .and_then(|reply| {
+                CurrentModes::decode(&reply)
+                    .map(|m| m.modes)
+                    .map_err(|_| format!("GetModes: {}", StatusName(status_of(&reply))))
+            });
+        match modes {
+            Ok(m) if m == RAW_EVENTS => out.answer("resumed (modes kept)"),
+            Ok(m) => out.answer(&format!("FAILED: rawmode: modes {m:?} after resuming")),
+            Err(why) => out.answer(&format!("FAILED: rawmode: {why}")),
+        }
+    }
+}
+
+/// `flood`: see the module docs.
+fn flood() -> ExitCode {
+    let line = b"flood flood flood flood flood flood flood flood flood flood flood flood\n";
+    let mut stdout = std::io::stdout().lock();
+    loop {
+        if stdout.write_all(line).is_err() {
+            return ExitCode::from(141);
+        }
+    }
+}
+
+/// `take <n>`: see the module docs.
+fn take(n: &str) -> ExitCode {
+    let Ok(n) = n.parse::<usize>() else {
+        eprintln!("sessiontest: take {n}: not a number");
+        return ExitCode::from(2);
+    };
+    let Some(input) = startup::take("fd:0").map(raw) else {
+        return ExitCode::SUCCESS;
+    };
+    let mut stdout = std::io::stdout().lock();
+    let mut buf = [0u8; 4096];
+    let mut left = n;
+    let result = loop {
+        if left == 0 {
+            break Ok(());
+        }
+        let want = left.min(buf.len());
+        match stream_read(input, &mut buf[..want]) {
+            Ok(got) => {
+                left -= got;
+                if let Err(e) = stdout.write_all(&buf[..got]) {
+                    break Err(e.to_string());
+                }
+            }
+            Err(Error::ShouldWait) => {
+                if let Err(e) = wait_one(input, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER) {
+                    break Err(format!("{e:?}"));
+                }
+            }
+            // The writer is gone and nothing is left: the input's end.
+            Err(Error::PeerClosed) => break Ok(()),
+            Err(e) => break Err(format!("{e:?}")),
+        }
+    };
+    let _ = handle_close(input);
+    match result.and_then(|()| stdout.flush().map_err(|e| e.to_string())) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("sessiontest: take: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `sessiontest <case> [args…]` (ruling L24(d)): runs that case, its status the exit status.
+fn case(out: &mut Out, args: &[&str]) -> ExitCode {
+    match args {
+        ["interruptible"] => interruptible(out),
+        ["spinner"] => {
+            out.answer("spinning");
+            wait_forever()
+        }
+        ["rawmode"] => rawmode(out),
+        ["flood"] => flood(),
+        ["take", n] => take(n),
+        _ => {
+            eprintln!("sessiontest: unknown case {args:?}");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let user = std::env::var("USER").unwrap_or_else(|_| "nobody".into());
     let path = format!("/tmp/sessiontest.{user}.out");
@@ -498,6 +661,11 @@ fn main() -> ExitCode {
     if out.file.is_none() {
         // Without the file nothing reaches the log; the terminal still shows it.
         out.answer(&format!("FAILED: cannot open {path}"));
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        return case(&mut out, &args);
     }
     // Kept for `run` (taken once).
     let tty = startup::take("tty").map(raw);

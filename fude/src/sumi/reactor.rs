@@ -9,10 +9,12 @@
 //!   prompt function's time limit).
 //! - The session connection ([`Reactor::watch_session`]): from then on only the reactor reads
 //!   it (one reader a channel, F31). A request on it ([`Reactor::session_call`]: `OPEN_JOB`,
-//!   `SET_FOREGROUND`) gets its reply through the reactor, by its `txid`. The console's events
-//!   on it (Ctrl+C, Ctrl+Z, Ctrl+\ with keys as events, a resize) are read and let go for now
-//!   (Task 3's launcher takes them); its closing is the hang-up (spec §12.6): the shell exits
-//!   with 129 (128 + Unix's `SIGHUP`).
+//!   `SET_FOREGROUND`, `CONNECT_JOB`) gets its reply through the reactor, by its `txid`. The
+//!   console's key events on it (Ctrl+C, Ctrl+Z, Ctrl+\ with keys as events) go to the
+//!   launcher's keys thread ([`Reactor::on_events`]: their work asks the console, whose replies
+//!   this thread reads); a resize is let go. Its closing is the hang-up (spec §12.6): the
+//!   launcher kills every pipeline's job, and the shell exits with 129 (128 + Unix's
+//!   `SIGHUP`).
 //!
 //! The waiters' table is a `std` mutex (a futex), never `parking_lot` (which spins on Sumi:
 //! H25), and it is held only to insert, take or remove one entry.
@@ -21,13 +23,14 @@ use std::collections::BTreeMap;
 use std::io;
 use std::os::sumi::handle::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::pin::Pin;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{Sender, SyncSender, sync_channel};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
 use sumi_proto::header::{Header, set_txid};
+use sumi_proto::term::Event;
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, WAIT_FOREVER,
     channel_read, channel_write, deadline_after, handle_close, port_create, port_wait,
@@ -47,6 +50,10 @@ pub struct Reactor {
     waiters: Mutex<Waiters>,
     session: Mutex<Option<OwnedHandle>>,
     calls: Mutex<Calls>,
+    /// Where the console's key events go (their kinds).
+    keys: Mutex<Option<Sender<u8>>>,
+    /// What the hang-up does before the shell exits.
+    hang_up: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// A reply on the session connection: its bytes and the handles it carried.
@@ -91,6 +98,8 @@ pub fn start() -> io::Result<&'static Reactor> {
         waiters: Mutex::default(),
         session: Mutex::new(None),
         calls: Mutex::default(),
+        keys: Mutex::new(None),
+        hang_up: OnceLock::new(),
     };
     if REACTOR.set(reactor).is_err() {
         // Only `Session::start` calls this, once, before other threads run.
@@ -158,6 +167,13 @@ impl Reactor {
         lock(&self.waiters).by_key.remove(&key);
     }
 
+    /// Sends the console's key events (their kinds) to `keys` from now on, and has the hang-up
+    /// call `hang_up` before the shell exits (once; a second call changes only `keys`).
+    pub fn on_events(&self, keys: Sender<u8>, hang_up: Box<dyn Fn() + Send + Sync>) {
+        *lock(&self.keys) = Some(keys);
+        let _ = self.hang_up.set(hang_up);
+    }
+
     /// Reads the session connection `conn` from now on (it is the reactor's: nothing else may
     /// read it).
     ///
@@ -217,9 +233,9 @@ impl Reactor {
     }
 
     /// The session connection has messages, or its peer is gone: reads what is there (a
-    /// reply goes to its [`Reactor::session_call`]; the console's events are let go until
-    /// Task 3's launcher takes them), then watches again; a closed connection with nothing
-    /// left is the hang-up.
+    /// reply goes to its [`Reactor::session_call`], a key event to the keys thread; anything
+    /// else is let go), then watches again; a closed connection with nothing left is the
+    /// hang-up.
     fn session_ready(&self, signals: u32) {
         let Some(h) = lock(&self.session)
             .as_ref()
@@ -256,26 +272,36 @@ impl Reactor {
                             for &g in got {
                                 let _ = handle_close(g);
                             }
+                            if let Ok(event) = Event::decode(message)
+                                && let Some(keys) = lock(&self.keys).as_ref()
+                            {
+                                let _ = keys.send(event.kind);
+                            }
                         }
                     }
                 }
                 Err(Error::ShouldWait) => break,
-                Err(Error::PeerClosed) => hang_up(),
-                Err(_) if signals & SIG_PEER_CLOSED != 0 => hang_up(),
+                Err(Error::PeerClosed) => self.hung_up(),
+                Err(_) if signals & SIG_PEER_CLOSED != 0 => self.hung_up(),
                 // Anything else (a malformed size): the next read tells.
                 Err(_) => break,
             }
         }
         if wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, self.port, SESSION_KEY).is_err() {
-            hang_up();
+            self.hung_up();
         }
     }
-}
 
-/// The terminal hung up (spec §12.6): the shell exits; the session's job, and what runs in it,
-/// is `logind`'s to end.
-fn hang_up() -> ! {
-    std::process::exit(HANGUP_STATUS)
+    /// The terminal hung up (spec §12.6): the requests waiting for the console end at once
+    /// (their senders go), the launcher kills every pipeline's job, and the shell exits; the
+    /// session's job, and what else runs in it, is `logind`'s to end.
+    fn hung_up(&self) -> ! {
+        lock(&self.calls).by_txid.clear();
+        if let Some(hang_up) = self.hang_up.get() {
+            hang_up();
+        }
+        std::process::exit(HANGUP_STATUS)
+    }
 }
 
 /// A pending [`Reactor::watch`]: the signals the object asserted.

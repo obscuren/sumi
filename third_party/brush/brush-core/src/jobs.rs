@@ -245,11 +245,13 @@ pub enum JobAnnotation {
 
 impl Display for JobAnnotation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::None => write!(f, ""),
-            Self::Current => write!(f, "+"),
-            Self::Previous => write!(f, "-"),
-        }
+        // Padded to the width asked for, as `jobs` lines ask (`[1]+  Stopped`, bash's form;
+        // Sumi patch 8).
+        f.pad(match self {
+            Self::None => "",
+            Self::Current => "+",
+            Self::Previous => "-",
+        })
     }
 }
 

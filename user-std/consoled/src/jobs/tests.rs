@@ -164,6 +164,42 @@ fn raw_switch_keeps_typed_line() {
     assert_eq!(got(&outs, job, Target::OpenInput), b"z");
 }
 
+/// Plan 7e Task 3: a line half typed while one job is in front stays when the front moves
+/// (one terminal, one line being typed, as Unix's one input queue): the shell puts a
+/// command's job in front a moment after the user pressed Return, and the keys typed in that
+/// moment reach the command. A cooked job in front goes on editing the line; a raw one gets it
+/// as input (as on a switch to raw, L13); with nothing in front it waits there.
+#[test]
+fn front_change_keeps_typed_line() {
+    let mut jobs = Jobs::new();
+    let (shell, command) = (jobs.open().unwrap(), jobs.open().unwrap());
+    jobs.set_front(shell).unwrap();
+    type_text(&mut jobs, "hel");
+    let outs = jobs.set_front(command).unwrap();
+    assert_eq!(inputs(&outs), 0, "cooked: still being typed");
+    let outs = type_text(&mut jobs, "lo\r");
+    assert_eq!(got(&outs, command, Target::Stdin), b"hello\n");
+    assert!(got(&outs, shell, Target::Stdin).is_empty());
+
+    // Nothing in front: the line waits, then goes on in the next job.
+    type_text(&mut jobs, "ab");
+    jobs.set_front(0).unwrap();
+    type_text(&mut jobs, "c");
+    jobs.set_front(shell).unwrap();
+    let outs = type_text(&mut jobs, "\r");
+    assert_eq!(got(&outs, shell, Target::Stdin), b"abc\n");
+
+    // A raw job put in front gets the line typed so far at once.
+    jobs.set_front(command).unwrap();
+    jobs.set_modes(command, Modes::RAW).unwrap();
+    jobs.set_front(shell).unwrap();
+    type_text(&mut jobs, "xy");
+    let outs = jobs.set_front(command).unwrap();
+    assert_eq!(got(&outs, command, Target::Stdin), b"xy");
+    let outs = type_text(&mut jobs, "z");
+    assert_eq!(got(&outs, command, Target::Stdin), b"z");
+}
+
 /// Mode changes and `OpenInput` from a job not in front are refused (spec §12.2); reading
 /// the modes is not.
 #[test]

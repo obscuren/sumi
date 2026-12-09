@@ -173,8 +173,11 @@ impl Jobs {
         &self.typeahead
     }
 
-    /// Puts `job` in front (0: none). The line being typed is dropped; the type-ahead goes to
-    /// the new front job; a borrow of the job that leaves the front ends.
+    /// Puts `job` in front (0: none). The type-ahead goes to the new front job; a borrow of
+    /// the job that leaves the front ends. The line being typed stays (one terminal, one line
+    /// being typed, as Unix's one input queue; plan 7e Task 3): a cooked front job goes on
+    /// editing it, a raw one gets it as input after the type-ahead (as on a switch to raw,
+    /// ruling L13), and with nothing in front it waits.
     pub fn set_front(&mut self, job: u32) -> Result<Vec<Out>, Refused> {
         let front = match job {
             0 => None,
@@ -185,7 +188,6 @@ impl Jobs {
             return Ok(Vec::new());
         }
         self.front = front;
-        self.discipline.clear();
         let mut outs = Vec::new();
         // A borrow is the front job's only (spec §12.2, D9): it ends when its job leaves.
         if self.borrower.is_some_and(|b| front != Some(b)) {
@@ -195,6 +197,11 @@ impl Jobs {
         if front.is_some() && !self.typeahead.is_empty() {
             let bytes = std::mem::take(&mut self.typeahead);
             outs.extend(self.deliver(bytes));
+        }
+        if !self.modes().canonical {
+            let typed = self.discipline.line().to_vec();
+            self.discipline.clear();
+            outs.extend(self.deliver(typed));
         }
         Ok(outs)
     }

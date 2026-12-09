@@ -142,3 +142,50 @@ fn substitutions_nest_on_threads_of_their_own() {
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "deep ok\n");
     });
 }
+
+/// Plan 7e Task 3: the background runtime's thread knows it runs background work, and so do the
+/// blocking threads its tasks start; the caller's thread and its own blocking threads do not
+/// (the Sumi launcher puts only what runs outside the background in front).
+#[test]
+fn background_work_knows_it_is_in_the_background() {
+    one_thread().block_on(async {
+        let spawner = ThreadSpawner::<StdThreads>::default();
+        assert!(!fude::tasks::in_background());
+        let blocking = spawner
+            .spawn_blocking(async { fude::tasks::in_background() })
+            .await;
+        assert!(!blocking.await.unwrap(), "a foreground blocking thread");
+        let background = spawner.spawn(async move {
+            let inner = spawner
+                .spawn_blocking(async { fude::tasks::in_background() })
+                .await;
+            (fude::tasks::in_background(), inner.await.unwrap())
+        });
+        assert_eq!(background.await.unwrap(), (true, true));
+    });
+}
+
+/// Plan 7e Task 3: a thread starts only if the session keeps room for the shell's heap after its
+/// stack (`HEAP_HEADROOM` frames and `KERNEL_HEADROOM` kernel bytes beside it), so the shell
+/// reports a refused substitution and lives on instead of failing an allocation of its own at
+/// the edge of its memory (where it aborted in the fude boot).
+#[test]
+fn a_thread_leaves_room_for_the_heap() {
+    use fude::tasks::{HEAP_HEADROOM, KERNEL_HEADROOM, Room, THREAD_STACK, room_for};
+
+    let stack_frames = (THREAD_STACK as u64).div_ceil(4096);
+    let room = |frames, kernel_bytes| Room {
+        frames,
+        kernel_bytes,
+    };
+    let plenty = room(u64::MAX, u64::MAX);
+    assert!(room_for(THREAD_STACK, plenty));
+    let just = room(stack_frames + HEAP_HEADROOM, KERNEL_HEADROOM);
+    assert!(room_for(THREAD_STACK, just));
+    assert!(!room_for(
+        THREAD_STACK,
+        room(stack_frames + HEAP_HEADROOM - 1, u64::MAX)
+    ));
+    assert!(!room_for(THREAD_STACK, room(u64::MAX, KERNEL_HEADROOM - 1)));
+    assert!(!room_for(THREAD_STACK, room(0, 0)));
+}

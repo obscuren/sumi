@@ -279,6 +279,23 @@ async fn child_with_id_reported_in_jobs() -> Result<()> {
     Ok(())
 }
 
+/// Plain `jobs` pads the annotation to three columns, as bash does (`[1]+  Stopped`; Sumi
+/// patch 8), and so does the line the shell prints when a job stops.
+#[tokio::test]
+async fn plain_jobs_line_pads_the_annotation() -> Result<()> {
+    let launcher = IdLauncher::new(4300);
+    let (_, out, err) = run(&launcher, "./stops 3\n./stops 4\njobs").await?;
+    assert!(err.contains("[1]+  Stopped\t./stops 3"), "{err:?}");
+
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines,
+        ["[1]-  Stopped\t./stops 3", "[2]+  Stopped\t./stops 4"]
+    );
+
+    Ok(())
+}
+
 /// A pipeline's later stages join the group its first stage leads, by the ID its launcher
 /// gave it (`ProcessGroup::Join(pgid)`, ruling L4).
 #[tokio::test]
