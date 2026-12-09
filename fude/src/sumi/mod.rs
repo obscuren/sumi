@@ -303,7 +303,7 @@ pub type SumiLauncher = launcher::Launcher<SumiSpawner>;
 ///
 /// # Errors
 ///
-/// If the keys' thread cannot start.
+/// If the keys' thread cannot start (the hang-up is still the launcher's).
 pub fn install(launcher: &SumiLauncher) -> io::Result<()> {
     let _ = LAUNCHER.set(launcher.clone());
     brush_core::jobcontrol::set_job_control(launcher.control());
@@ -311,6 +311,10 @@ pub fn install(launcher: &SumiLauncher) -> io::Result<()> {
         return Ok(());
     };
     let (tx, rx) = std::sync::mpsc::channel();
+    // The hang-up first, so it kills the pipelines' jobs even if the keys' thread cannot
+    // start (final review item 9); keys sent meanwhile wait in the channel.
+    let hung_up = launcher.clone();
+    reactor.on_events(tx, Box::new(move || hung_up.hang_up()));
     let keys = launcher.clone();
     std::thread::Builder::new()
         .name("fude-keys".into())
@@ -326,8 +330,6 @@ pub fn install(launcher: &SumiLauncher) -> io::Result<()> {
                 keys.key(key);
             }
         })?;
-    let hung_up = launcher.clone();
-    reactor.on_events(tx, Box::new(move || hung_up.hang_up()));
     Ok(())
 }
 
