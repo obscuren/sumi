@@ -43,6 +43,11 @@ pub enum Ramdisk {
     /// `user/testconf/console.conf`, `user/testconf/policy.conf` and the test users
     /// (`user/testconf/accounts`).
     Login,
+    /// The Doom boot's (plan 7.5 Task 3, ruling 75-L11): the login boot's, with Doom and the
+    /// owner's WAD added ([`compile_doom`]). Built only when Doom is configured
+    /// ([`crate::doom::configured`]), and a local build only (invariant T6): the login image
+    /// itself has no room for them.
+    Doom,
 }
 
 /// The configuration files the ramdisk holds: `(ramdisk path, source)`.
@@ -78,7 +83,7 @@ fn config_files(ramdisk: Ramdisk) -> Vec<(&'static str, &'static str)> {
         Ramdisk::Normal => &[][..],
         Ramdisk::Services => SERVICES_CONFIG_FILES,
         Ramdisk::Consoles => CONSOLES_CONFIG_FILES,
-        Ramdisk::Login => LOGIN_CONFIG_FILES,
+        Ramdisk::Login | Ramdisk::Doom => LOGIN_CONFIG_FILES,
     };
     CONFIG_FILES
         .iter()
@@ -214,18 +219,50 @@ pub struct Image {
 /// accounts are root alone or the test users, never the owner's
 /// ([`crate::accounts::source`], ruling K10).
 pub fn compile(root: &Path, ktest: bool, which: Ramdisk) -> Result<Image, String> {
-    compile_with(root, ktest, which, crate::accounts::source(which, false))
+    compile_with(
+        root,
+        ktest,
+        which,
+        crate::accounts::source(which, false),
+        None,
+    )
 }
 
-/// [`compile`] with the accounts of `accounts`.
+/// The Doom boot's image (plan 7.5 Task 3): the normal kernel and [`Ramdisk::Doom`], with
+/// Doom built ([`crate::doom::build`]) and `doom`'s WAD. A local build only (invariant T6).
+pub fn compile_doom(root: &Path, doom: &crate::doom::Doom) -> Result<Image, String> {
+    compile_with(
+        root,
+        false,
+        Ramdisk::Doom,
+        crate::accounts::source(Ramdisk::Doom, false),
+        Some(doom),
+    )
+}
+
+/// [`compile`] with the accounts of `accounts`, and with Doom and its WAD in the ramdisk if
+/// `doom` is given.
 fn compile_with(
     root: &Path,
     ktest: bool,
     which: Ramdisk,
     accounts: crate::accounts::Source,
+    doom: Option<&crate::doom::Doom>,
 ) -> Result<Image, String> {
     let (mut cargo, programs) = kernel_cargo(root, "build", ktest, which)?;
     run(&mut cargo)?;
+    let doom_files = match doom {
+        Some(doom) => crate::doom::ramdisk_files(root, doom)?,
+        None => Vec::new(),
+    };
+    let programs: Vec<(&str, PathBuf)> = programs
+        .into_iter()
+        .chain(
+            doom_files
+                .iter()
+                .map(|(path, src)| (path.as_str(), src.clone())),
+        )
+        .collect();
 
     let limine = root.join("target/limine");
     if !limine.exists() {
@@ -362,9 +399,25 @@ pub fn assemble(
 /// Builds the kernel (`ktest` or not) and its ramdisk ([`compile`]) and assembles them on the
 /// shared ESP (`target/sumi/esp`, [`Files::shared`]) with `cmdline`. For `cargo xtask build`,
 /// `run` and `screenshot`: the normal image holds the owner's accounts
-/// (`conf/accounts.local`) if that file is there.
+/// (`conf/accounts.local`) if that file is there, and Doom with the owner's WAD if Doom is
+/// configured (ruling 75-L11: a local image, so Doom can be played; invariant T6).
 pub fn build(root: &Path, cmdline: &str, ktest: bool, which: Ramdisk) -> Result<(), String> {
-    let image = compile_with(root, ktest, which, crate::accounts::source(which, true))?;
+    let doom = if crate::user::doom_in(which, true) {
+        let doom = crate::doom::configured(root, crate::doom::conf_var()?.as_deref())?;
+        if doom.is_none() {
+            println!("{}", crate::doom::SKIPPED);
+        }
+        doom
+    } else {
+        None
+    };
+    let image = compile_with(
+        root,
+        ktest,
+        which,
+        crate::accounts::source(which, true),
+        doom.as_ref(),
+    )?;
     assemble(root, &image, cmdline, None, &Files::shared())
 }
 
@@ -496,6 +549,8 @@ mod tests {
                 ("etc/policy.conf", "user/testconf/policy.conf"),
             ]
         );
+        // The Doom boot's are the login boot's (ruling 75-L11).
+        assert_eq!(config_files(Ramdisk::Doom), config_files(Ramdisk::Login));
         // Every source is there.
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         for which in [
@@ -503,6 +558,7 @@ mod tests {
             Ramdisk::Services,
             Ramdisk::Consoles,
             Ramdisk::Login,
+            Ramdisk::Doom,
         ] {
             for (_, src) in config_files(which) {
                 assert!(root.join(src).is_file(), "{src}");

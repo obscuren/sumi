@@ -1,0 +1,33 @@
+[package]
+name = "doom-sumi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Doom's platform functions on Sumi (consoles spec §18.4, plan 7.5 Task 3): the six functions
+# doomgeneric asks of a port (`DG_Init`, `DG_DrawFrame`, `DG_SleepMs`, `DG_GetTicksMs`,
+# `DG_GetKey`, `DG_SetWindowTitle`) and its `main`, in Rust, on the console's screen borrow. A
+# static library Doom links beside `libc.a` (`xtask/src/doom.rs`); it carries `sumi-posix` (an
+# `rlib` here), so Doom links one Rust library, not two (ruling 75-L4). Doom's source and the
+# WAD are never in the repository (invariant T6): this crate is the only Sumi code Doom needs.
+#
+# Built by xtask in an invocation of its own, `-Zbuild-std=core,alloc` for
+# `x86_64-unknown-sumi` into `target/user-c` (ruling 75-L6), only when Doom is configured: not a
+# `default-member`. Its host tests (the key map, `src/keys.rs`) run with
+# `cargo test -p doom-sumi` (also from `cargo xtask test`). The Sumi side is
+# `cfg(target_os = "sumi")`.
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-posix = { path = "../sumi-posix" }
+# Without `std` and without its entry point (ruling 75-L5): `sumi-posix` has `_start`.
+sumi-rt = { path = "../../user/sumi-rt", features = ["no-entry"] }
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

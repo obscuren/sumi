@@ -4,6 +4,7 @@ mod accounts;
 mod c;
 mod completions;
 mod doctor;
+mod doom;
 mod image;
 mod musl;
 mod qemu;
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles and login boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)";
+const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles and login boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)\n       cargo xtask musl   (the C library: target/musl, checked)\n       cargo xtask doctor   (the host prerequisites, and how to get each missing one)\n       cargo xtask fetch-doom [--from <url or path>]   (doomgeneric at its pinned commit, git-ignored)\n       cargo xtask doom-boot   (only the Doom boot, when Doom is configured)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -80,6 +81,11 @@ fn run() -> Result<ExitCode, String> {
         }
         return doctor::run(&workspace_root());
     }
+    if cmd == "fetch-doom" {
+        let from = doom::fetch_args(&mut args)?;
+        doom::fetch(&workspace_root(), &from)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let mut cmdline = String::new();
     let mut headless = false;
     let mut timeout = None;
@@ -134,6 +140,7 @@ fn run() -> Result<ExitCode, String> {
             })
         }
         "fude-eye" => fude_eye(&root),
+        "doom-boot" => doom_boot_alone(&root),
         "musl" => {
             let sysroot = musl::build(&root.join(musl::OUT))?;
             println!("xtask: musl: {}", musl::check(&sysroot)?);
@@ -2513,6 +2520,241 @@ fn fude_boot_check(
     )
 }
 
+/// The Doom boot (plan 7.5 Task 3; rulings 75-L11, 75-L13; consoles spec §18.5 "done when Doom
+/// runs, and quitting or crashing it returns the console intact", §21 "boots to the title
+/// screen"), run only when Doom is configured ([`doom::configured`]), from its own image
+/// ([`image::Ramdisk::Doom`]: the login image with Doom and the owner's WAD): the fude boots'
+/// login ([`FUDE_LOGIN`]), then three Doom runs typed into Fude, each only after the last one's
+/// result (ruling L13):
+///
+/// 1. In `/tmp` (Doom makes its save folder `./.savegame/` there at start, and its mark file
+///    is named relative to it: relative paths join the start-up working directory, ruling
+///    75-L16; doomgeneric never writes its configuration, `SaveDefaultCollection` being
+///    compiled out), traced (`SUMI_POSIX_TRACE=1`, ruling 75-L18: the
+///    calls Doom makes, as `checker  doomtrace.out: sumi-posix: call N` lines; any call
+///    `sumi-posix` does not answer fails the boot), its stdout to `doomlog.out`. It borrows
+///    console 2 (`borrow on 2: 320x200 x 6,6`), marks frame 70 (`doom.out: frame 70`: the
+///    title screen), and the screen is dumped to `doom-title.ppm` in the boot's directory, which
+///    must not be one colour ([`doom::check_title`]). Then the scripted quit: Esc (the menu), Up
+///    (onto "Quit Game"), Return, `y`: the borrow ends (`borrow on 2 ended (`: `consoled` may end
+///    it before `dispd` sees the channels close, the race 7c met) and console 2 shows its own
+///    buffer (`front 2 matches its buffer`, invariant D11); Doom exits 0, and `/tmp/.savegame`
+///    is there.
+/// 2. Review Focus 4 `doom_taken_back`: Doom again, until its frame 70, then
+///    Ctrl+Alt+Backspace: `borrow on 2 ended (taken back)`, console 2 shown again; Fude kills
+///    its job (Doom does not take interrupts) or Doom exits on the closed channel.
+/// 3. `SUMI_DOOM_CRASH_AFTER=100`: Doom faults half-way through frame 101 (the kernel's
+///    `killed by #PF`, forbidden everywhere else); the borrow ends and the console is shown.
+///
+/// Then `exit` ([`FUDE_LOGOUT`]).
+const DOOM_BOOT_TIMEOUT: u64 = 300;
+
+/// The screendump of Doom's title screen, in the Doom boot's directory.
+const DOOM_TITLE: &str = "doom-title.ppm";
+
+/// The kernel's line for a process a fault killed: forbidden in the Doom boot but in its crash.
+const KILLED: &str = "killed by #";
+
+/// What the Doom boot types and sends that depends on the configured WAD and its directory:
+/// the three command lines and the screendump command.
+struct DoomLines {
+    quit: String,
+    back: String,
+    crash: String,
+    dump: String,
+}
+
+impl DoomLines {
+    /// For the WAD at `iwad` on Sumi (`/boot/share/doom/doom1.wad`) and the dump `dump`.
+    fn new(iwad: &str, dump: &Path) -> DoomLines {
+        DoomLines {
+            quit: format!(
+                "cd /tmp; SUMI_POSIX_TRACE=1 SUMI_DOOM_MARK=doom.out doom -iwad {iwad} > doomlog.out 2> doomtrace.out; echo $? > doom1.out\n"
+            ),
+            back: format!("SUMI_DOOM_MARK=doomb.out doom -iwad {iwad}; echo $? > doom2.out\n"),
+            crash: format!("SUMI_DOOM_CRASH_AFTER=100 doom -iwad {iwad}; echo $? > doom3.out\n"),
+            dump: format!("screendump {}", dump.display()),
+        }
+    }
+}
+
+/// The Doom boot's script ([`DOOM_BOOT_TIMEOUT`]'s list).
+fn doom_boot_script(lines: &DoomLines) -> Vec<qemu::Step<'_>> {
+    use qemu::Step::{Allow, Expect, Forbid, Monitor, Seen, SeenAfter, Type};
+    let borrowed = Expect {
+        tag: "dispd",
+        text: "borrow on 2: 320x200 x 6,6",
+    };
+    // Quit and crash: the cause is not matched (ruling 75-L13, as the consoles boot's crash).
+    let ended = Expect {
+        tag: "dispd",
+        text: "borrow on 2 ended (",
+    };
+    let shown = Expect {
+        tag: "dispd",
+        text: "front 2 matches its buffer",
+    };
+    let mut script: Vec<qemu::Step> = FUDE_LOGIN.to_vec();
+    script.extend([
+        Forbid {
+            tag: "",
+            text: KILLED,
+        },
+        // 1. The title screen, and the quit.
+        Type(&lines.quit),
+        borrowed,
+        Expect {
+            tag: "checker",
+            text: "doom.out: frame 70",
+        },
+        Monitor(&lines.dump),
+        Monitor("sendkey esc"),
+        Monitor("sendkey up"),
+        Monitor("sendkey ret"),
+        Monitor("sendkey y"),
+        ended,
+        // The shell's line for Doom's end: before or after `shown` (they race).
+        SeenAfter {
+            tag: "checker",
+            text: "doom1.out: 0",
+        },
+        shown,
+        Type("ls -a | grep save > save.out\n"),
+        Expect {
+            tag: "checker",
+            text: "save.out: .savegame",
+        },
+        // 2. Taken back mid-game (Review Focus 4).
+        Type(&lines.back),
+        borrowed,
+        Expect {
+            tag: "checker",
+            text: "doomb.out: frame 70",
+        },
+        Monitor("sendkey ctrl-alt-backspace"),
+        Expect {
+            tag: "dispd",
+            text: "borrow on 2 ended (taken back)",
+        },
+        // The shell's line for Doom's end: before or after `shown` (they race).
+        SeenAfter {
+            tag: "checker",
+            text: "doom2.out: ",
+        },
+        shown,
+        // 3. A crash mid-frame.
+        Allow {
+            tag: "",
+            text: KILLED,
+        },
+        Type(&lines.crash),
+        borrowed,
+        Seen {
+            tag: "user",
+            text: "doom: killed by #PF",
+        },
+        ended,
+        // The shell's line for Doom's end: before or after `shown` (they race).
+        SeenAfter {
+            tag: "checker",
+            text: "doom3.out: ",
+        },
+        shown,
+    ]);
+    script.extend(FUDE_LOGOUT);
+    script
+}
+
+/// Lines that fail the Doom boot at once: the fude boots' ([`FUDE_BOOT_FAIL_ON`], with a call
+/// `sumi-posix` does not answer among them), but a fault, which the script forbids outside its
+/// crash ([`doom_boot_script`]).
+fn doom_fail_on() -> Vec<(&'static str, &'static str)> {
+    fail_on(FUDE_BOOT_FAIL_ON)
+        .into_iter()
+        .filter(|&(_, text)| text != KILLED)
+        .collect()
+}
+
+/// Boots the Doom image (`image`, with `doom`'s WAD) at 1920×1200 in `place` and checks
+/// [`doom_boot_script`], then the title screen's dump ([`doom::check_title`]); what the dump
+/// holds and where it is.
+fn doom_boot_check(
+    place: &Place,
+    image: &image::Image,
+    doom: &doom::Doom,
+) -> Result<String, String> {
+    let dir = place.root.join(
+        place
+            .files
+            .esp
+            .parent()
+            .expect("a boot's ESP is in its directory"),
+    );
+    let dump = dir.join(DOOM_TITLE);
+    match fs::remove_file(&dump) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot remove {}: {e}", dump.display())),
+    }
+    let lines = DoomLines::new(&doom.iwad_arg(), &dump);
+    monitored_login_boot(
+        place,
+        image,
+        &doom_boot_script(&lines),
+        &doom_fail_on(),
+        DOOM_BOOT_TIMEOUT,
+    )?;
+    let ppm = fs::read(&dump).map_err(|e| format!("{}: {e}", dump.display()))?;
+    let summary = doom::check_title(&ppm).map_err(|e| format!("the title screen: {e}"))?;
+    Ok(format!("title screen {summary}, {}", dump.display()))
+}
+
+/// The Doom boot's image, if Doom is configured; else `None`, said ([`doom::SKIPPED`]).
+fn doom_image(root: &Path) -> Result<Option<(doom::Doom, image::Image)>, String> {
+    match doom::configured(root, doom::conf_var()?.as_deref())? {
+        Some(doom) => {
+            let image = image::compile_doom(root, &doom)?;
+            Ok(Some((doom, image)))
+        }
+        None => {
+            println!("{}", doom::SKIPPED);
+            Ok(None)
+        }
+    }
+}
+
+/// The Doom boot as a test boot.
+fn doom_boot<'a>(
+    root: &'a Path,
+    live: bool,
+    doom: &'a doom::Doom,
+    image: &'a image::Image,
+) -> BootTask<'a> {
+    boot(root, live, "doom".into(), move |_, place, o| {
+        match doom_boot_check(place, image, doom) {
+            Ok(summary) => o.pass(format!("xtask: doom boot passed ({summary})")),
+            Err(e) => o.fail(format!("xtask: doom boot failed: {e}")),
+        }
+        Ok(())
+    })
+}
+
+/// `cargo xtask doom-boot`: the Doom boot alone, echoed as it runs; `doom skipped` if Doom is
+/// not configured.
+fn doom_boot_alone(root: &Path) -> Result<ExitCode, String> {
+    let Some((doom, image)) = doom_image(root)? else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let started = Instant::now();
+    let ok = run_boots(1, vec![doom_boot(root, true, &doom, &image)]);
+    print_took(started, started, 1);
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 /// `cargo xtask fude-eye`: the login image booted once, `shelltest` logged in on console 2, a
 /// short session typed into Fude (a pipeline, Ctrl+Z and `fg`, `bootlog`, `sudo devctl list`
 /// with the admin box), and a PNG screendump of console 2 after each part, in
@@ -2609,12 +2851,13 @@ fn fude_eye(root: &Path) -> Result<ExitCode, String> {
     })
 }
 
-/// The images of the services boots.
+/// The images of the services boots, and the Doom boot's if Doom is configured.
 struct ServiceImages {
     normal: image::Image,
     services: image::Image,
     consoles: image::Image,
     login: image::Image,
+    doom: Option<(doom::Doom, image::Image)>,
 }
 
 impl ServiceImages {
@@ -2625,19 +2868,22 @@ impl ServiceImages {
             services: image::compile(root, false, image::Ramdisk::Services)?,
             consoles: image::compile(root, false, image::Ramdisk::Consoles)?,
             login: image::compile(root, false, image::Ramdisk::Login)?,
+            doom: doom_image(root)?,
         })
     }
 }
 
 /// The normal boot check ([`normal_boot_check`]), the services boot ([`services_boot_check`]),
-/// the consoles boot ([`consoles_boot_check`]), the login boot ([`login_boot_check`]) and the
-/// fude boots ([`fude_boot_check`], from the login boot's image) as test boots.
+/// the consoles boot ([`consoles_boot_check`]), the login boot ([`login_boot_check`]), the
+/// fude boots ([`fude_boot_check`], from the login boot's image) and, if Doom is configured,
+/// the Doom boot ([`doom_boot_check`]) as test boots.
 fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> Vec<BootTask<'a>> {
     let ServiceImages {
         normal,
         services,
         consoles,
         login,
+        doom,
     } = images;
     let mut boots = vec![
         boot(root, live, "normal".into(), move |_, place, o| {
@@ -2677,6 +2923,9 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             }
             Ok(())
         }));
+    }
+    if let Some((doom, image)) = doom {
+        boots.push(doom_boot(root, live, doom, image));
     }
     boots
 }
@@ -3152,20 +3401,16 @@ fn user_std_host_tests(root: &Path, cargo: &str) -> Result<bool, String> {
     if !status.success() {
         return Ok(false);
     }
-    // `sumi-posix` is no default member (it is built for Sumi on its own: ruling 75-L6), so
-    // its host tests are asked for by name.
+    // `sumi-posix` and `doom-sumi` are no default members (they are built for Sumi on their
+    // own: ruling 75-L6), so their host tests are asked for by name; `doom-sumi`'s (its key
+    // map) run whether Doom is configured or not.
     let status = std::process::Command::new(cargo)
         .current_dir(root)
-        .args([
-            "test",
-            "--manifest-path",
-            "user-std/Cargo.toml",
-            "-p",
-            "sumi-posix",
-        ])
+        .args(["test", "--manifest-path", "user-std/Cargo.toml"])
+        .args(["-p", "sumi-posix", "-p", "doom-sumi"])
         .args(["--target-dir", "target/user-std-host"])
         .status()
-        .map_err(|e| format!("failed to run cargo test for sumi-posix: {e}"))?;
+        .map_err(|e| format!("failed to run cargo test for sumi-posix and doom-sumi: {e}"))?;
     Ok(status.success())
 }
 
@@ -3370,6 +3615,111 @@ fn panicked_as_expected(output: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan 7.5 Task 3 (ruling 75-L13): the Doom boot logs in as the fude boots do, then runs
+    /// Doom three times, each a line typed after the last one's result: the title screen dumped
+    /// and the scripted quit (Esc, Up, Return, `y`), Ctrl+Alt+Backspace mid-game, and a crash;
+    /// each time the borrow ends and console 2 is shown again (D11). A fault is forbidden but
+    /// in the crash; the fault-on list leaves it to the script.
+    #[test]
+    fn doom_boot_quits_takes_back_and_crashes() {
+        let lines = DoomLines::new(
+            "/boot/share/doom/doom1.wad",
+            Path::new("/b/doom/doom-title.ppm"),
+        );
+        for line in [&lines.quit, &lines.back, &lines.crash] {
+            assert!(
+                line.contains("doom -iwad /boot/share/doom/doom1.wad"),
+                "{line}"
+            );
+            assert!(
+                line.ends_with('\n') && qemu::type_keys(line).is_ok(),
+                "{line}"
+            );
+        }
+        assert!(lines.quit.starts_with("cd /tmp; SUMI_POSIX_TRACE=1 "));
+        assert!(lines.crash.starts_with("SUMI_DOOM_CRASH_AFTER=100 "));
+        assert_eq!(lines.dump, "screendump /b/doom/doom-title.ppm");
+        // `qemu::Step` is compared by its `Debug` text.
+        let text = |steps: &[qemu::Step]| -> Vec<String> {
+            steps.iter().map(|s| format!("{s:?}")).collect()
+        };
+        let script = text(&doom_boot_script(&lines));
+        assert!(script.starts_with(&text(FUDE_LOGIN)) && script.ends_with(&text(FUDE_LOGOUT)));
+        let at = |want: &qemu::Step| -> Vec<usize> {
+            let want = format!("{want:?}");
+            script
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| **s == want)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let borrowed = at(&qemu::Step::Expect {
+            tag: "dispd",
+            text: "borrow on 2: 320x200 x 6,6",
+        });
+        let shown = at(&qemu::Step::Expect {
+            tag: "dispd",
+            text: "front 2 matches its buffer",
+        });
+        let typed = |line: &str| at(&qemu::Step::Type(line))[0];
+        assert_eq!(borrowed.len(), 3);
+        assert_eq!(
+            borrowed,
+            [
+                typed(&lines.quit) + 1,
+                typed(&lines.back) + 1,
+                typed(&lines.crash) + 1
+            ]
+        );
+        // `shown` once after login, then once per run, each after that run's start.
+        assert_eq!(shown.len(), 4);
+        for (b, s) in borrowed.iter().zip(&shown[1..]) {
+            assert!(b < s);
+        }
+        let dump = at(&qemu::Step::Monitor(&lines.dump))[0];
+        let quit: Vec<usize> = ["sendkey esc", "sendkey up", "sendkey ret", "sendkey y"]
+            .iter()
+            .map(|k| at(&qemu::Step::Monitor(k))[0])
+            .collect();
+        assert_eq!(quit, [dump + 1, dump + 2, dump + 3, dump + 4]);
+        let back = at(&qemu::Step::Monitor("sendkey ctrl-alt-backspace"))[0];
+        assert_eq!(
+            at(&qemu::Step::Expect {
+                tag: "dispd",
+                text: "borrow on 2 ended (taken back)",
+            }),
+            [back + 1]
+        );
+        // Each run's exit status: after its borrow ends, in either order with `shown` (they
+        // race), so the line just before `shown`.
+        for (run, status) in ["doom1.out: 0", "doom2.out: ", "doom3.out: "]
+            .iter()
+            .enumerate()
+        {
+            let seen = at(&qemu::Step::SeenAfter {
+                tag: "checker",
+                text: status,
+            });
+            assert_eq!(seen, [shown[run + 1] - 1], "{status}");
+        }
+        let forbid = at(&qemu::Step::Forbid {
+            tag: "",
+            text: KILLED,
+        });
+        let allow = at(&qemu::Step::Allow {
+            tag: "",
+            text: KILLED,
+        });
+        assert_eq!(forbid.len(), 1);
+        assert!(forbid[0] < typed(&lines.quit) && allow[0] < typed(&lines.crash));
+        assert!(allow[0] > back);
+        let fail = doom_fail_on();
+        assert!(!fail.iter().any(|&(_, t)| t == KILLED));
+        assert!(fail.contains(&("", "sumi-posix: no syscall")));
+        assert_eq!(fail.len(), fail_on(FUDE_BOOT_FAIL_ON).len() - 1);
+    }
 
     const FULL: &str =
         "ktest: should_panic_count 0\ntest a::one ... ok\ntest a::two ... ok\nktest: 2 passed\n";
