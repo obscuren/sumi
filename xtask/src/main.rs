@@ -2528,7 +2528,8 @@ const KILLED_AT_TOUCH: &str = ": killed: ";
 /// page of its stack is charged for what it touched, not for 8 MiB (M8: under 1024 KiB in all,
 /// where the stack alone paid in full would be 8192); a file asking for a 300 MiB stack does
 /// not start, with the kernel's line and `std::process::Command`'s error both saying so; a
-/// thread asking for 512 MiB is refused by `std`; and a thread recursing through 255 MiB passes
+/// thread asking for 512 MiB is refused by `std`; and a thread with the largest stack `std`
+/// gives, 256 MiB (an object past `STACK_MAX`, pre-flight A11), recursing through it passes
 /// its pipeline's budget (half the session's frames) and is killed at the touch, with the
 /// kernel's line (`page at`: a thread stack is not the main stack), Fude reporting the status
 /// of a program a fault killed (137). That step is last (pre-flight A22: about 24 MiB of frames
@@ -2594,7 +2595,7 @@ const FUDE_START: &[qemu::Step] = &[
         tag: "user",
         text: KILLED_AT_TOUCH,
     },
-    qemu::Step::Type("stacktest thread 255 deep; echo $? > /tmp/kill.out\n"),
+    qemu::Step::Type("stacktest thread 256 deep; echo $? > /tmp/kill.out\n"),
     qemu::Step::Seen {
         tag: "user",
         text: "stacktest: killed: page at 0x",
