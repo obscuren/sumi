@@ -952,7 +952,19 @@ impl<S: Spawner> Launcher<S> {
             let mut fds = [Fd::Null, Fd::Null, Fd::Null];
             for (fd, slot) in fds.iter_mut().enumerate() {
                 let file = request.open_files.remove_fd(fd as brush_core::ShellFd);
-                *slot = self.fd(&mut state, fd as brush_core::ShellFd, file, &mut pumps)?;
+                match self.fd(&mut state, fd as brush_core::ShellFd, file, &mut pumps) {
+                    Ok(given) => *slot = given,
+                    Err(e) => {
+                        // It never starts: the files it was to read are let go, as for a
+                        // failed spawn, so their pumps stop (final review item 8).
+                        for (pump, reads) in &pumps {
+                            if *reads {
+                                inner.reader_exited(&mut state, pump);
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
             }
             let Some(g) = state.groups.get_mut(&id) else {
                 return Err(io::Error::other("the pipeline is gone"));

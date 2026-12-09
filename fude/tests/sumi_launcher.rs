@@ -375,6 +375,8 @@ struct World {
     unechoed: Mutex<BTreeSet<u32>>,
     /// Called with each program's name while it starts.
     on_spawn: Mutex<Option<SpawnHook>>,
+    /// The stream pair (counted from 1) that fails, as when the kernel is out of objects.
+    failing_pair: Mutex<Option<usize>>,
 }
 
 impl World {
@@ -476,6 +478,9 @@ impl Spawner for Fake {
 
     fn stream_pair(&self) -> io::Result<(FakeStream, FakeStream)> {
         self.0.call(Call::StreamPair);
+        if *lock(&self.0.failing_pair) == Some(self.0.count(&Call::StreamPair)) {
+            return Err(io::Error::other("no stream"));
+        }
         Ok(FakeStream::pair())
     }
 
@@ -1143,6 +1148,29 @@ fn builtin_read_after_a_program_keeps_its_offset() {
     );
     assert_eq!(status, 0);
     assert_eq!(h.read("f"), "a\nb\nc\n");
+}
+
+/// Final review item 8 (Task 3 re-review N1): a launch that fails on a later fd (its stdout
+/// file's stream) lets go of the file it was to read, so the pump stops and the file goes back
+/// to where its readers stopped: the builtin `read` after it reads the first line.
+#[test]
+fn a_launch_failing_on_a_later_fd_lets_its_read_file_go() {
+    let mut h = Harness::new(true);
+    std::fs::write(h.path("in"), "1\n2\n3\n").unwrap();
+    // The first pair is `in`'s pump, the second `g`'s.
+    *lock(&h.world.failing_pair) = Some(2);
+    let status = h.run(
+        &format!(
+            "{{ ./line > {}; read x; echo \"r$x\"; }} < {} > {}",
+            h.path("g"),
+            h.path("in"),
+            h.path("f")
+        ),
+        none,
+    );
+    assert_eq!(status, 0);
+    assert!(h.world.spawns().is_empty());
+    assert_eq!(h.read("f"), "r1\n");
 }
 
 /// What a program read itself stays read (ruling T3-I2): `{ ./line; read x; }` gives the
