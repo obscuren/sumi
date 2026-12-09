@@ -2531,8 +2531,8 @@ const KILLED_AT_TOUCH: &str = ": killed: ";
 /// thread asking for 512 MiB is refused by `std`; a runaway shell function on the interpreter,
 /// in the background and in four pipeline stages at once fails its command, never Fude (review
 /// I-1, invariant P3); and a thread with the largest stack `std` gives, 256 MiB (an object past
-/// `STACK_MAX`, pre-flight A11), recursing through it passes its pipeline's budget (half the session's frames) and is killed at the touch, with the
-/// kernel's line (`page at`: a thread stack is not the main stack), Fude reporting the status
+/// `STACK_MAX`, pre-flight A11), recursing through it passes its pipeline's budget (half the
+/// session's frames) and is killed at the touch, with the kernel's line (`page at`: a thread stack is not the main stack), Fude reporting the status
 /// of a program a fault killed (137). That step is last (pre-flight A22: about 24 MiB of frames
 /// for a moment; every service's allocation failure is a fail-on line of every fude boot), and
 /// only around it are the kill lines allowed.
