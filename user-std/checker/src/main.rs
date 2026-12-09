@@ -14,6 +14,9 @@
 //! the same read must hold `logind`'s `test logged in` line (the read sees the log), else it
 //! logs `log incomplete`. Both `FAILED` and `log incomplete` are fail-on lines of the boot.
 //!
+//! At start it logs where it was placed (`loaded at 0x… stack 0x… heap 0x…`: phase 7.5b Task 3,
+//! for the check that two boots place it apart).
+//!
 //! Exit codes: 1 the log handle is missing.
 
 use std::collections::BTreeMap;
@@ -154,11 +157,36 @@ fn poll(
     }
 }
 
+/// Logs where this program was placed, once (phase 7.5b Task 3, invariant M9): its image (the
+/// file's own header, `__ehdr_start`, at the base the kernel chose), its main stack (the page of
+/// a local) and its heap (the page of a block from it), as
+/// `loaded at 0x<image> stack 0x<page> heap 0x<page>`. Every one is at a random place, so
+/// `cargo xtask test` checks that no two of the login image's boots logged the same
+/// (`addresses_differ_across_boots`). Only this test program says where it is: the kernel logs
+/// no address.
+fn log_addresses(log: Handle) {
+    unsafe extern "C" {
+        /// The file's ELF header, the first byte of its image (the linker defines it).
+        static __ehdr_start: u8;
+    }
+    const PAGE: usize = !0xfff;
+    let image = (&raw const __ehdr_start).addr();
+    let local = 0u8;
+    let stack = std::hint::black_box(&local) as *const u8 as usize & PAGE;
+    let block = Box::new(0u64);
+    let heap = std::hint::black_box(&*block) as *const u64 as usize & PAGE;
+    let _ = debug_format(
+        log,
+        format_args!("loaded at {image:#x} stack {stack:#x} heap {heap:#x}"),
+    );
+}
+
 fn main() -> ExitCode {
     let mut boot = bootstrap();
     let Some(log) = boot.take("debug_log") else {
         return ExitCode::from(1);
     };
+    log_addresses(log);
     let mut seen = BTreeMap::new();
     let mut pending = BTreeMap::new();
     loop {

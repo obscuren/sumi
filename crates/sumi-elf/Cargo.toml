@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# The ELF reader the kernel's loader, `sumi-rt`'s start (self-relocation) and `std` (the start's
+# relocation, and `Command::spawn`'s header check) share. `no_std` plus `alloc`.
+
 [dependencies]
 # The bounds of a stack (`layout`): the parser refuses a file that asks for more.
 sumi-abi = { path = "../sumi-abi" }
+core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core" }
+alloc = { version = "1.0.0", optional = true, package = "rustc-std-workspace-alloc" }
+
+[features]
+# Only when built as a dependency of the standard library (`-Zbuild-std`).
+rustc-dep-of-std = ["core", "alloc", "sumi-abi/rustc-dep-of-std"]

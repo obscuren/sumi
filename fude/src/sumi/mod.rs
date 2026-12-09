@@ -56,18 +56,46 @@ use sumi_rt::{
 
 use terminal::SessionTerminal;
 
-/// The interpreter thread's stack (ruling L8): a `std` thread has 64 KiB by default, too little
-/// for brush's recursive-descent parser and its call chains. A thread's stack is memory taken
-/// when the thread starts (these 256 frames are in every session's start). Measured in the
-/// fude boot (plan 7e Task 2): a function call level takes about 27 KiB, so a function
-/// recursing 30 deep runs in 1 MiB and 40 deep overflows it (70 and 80 in 2 MiB).
-pub const INTERPRETER_STACK: usize = 1 << 20;
+/// The interpreter thread's stack (ruling L8): a `std` thread has 2 MiB by default, too little
+/// for brush's deepest call chains. Since phase 7.5b Task 3 a thread's stack is fill-on-touch
+/// (invariant T3): a page is taken when the thread first touches it, and stays taken for the
+/// thread's life, so 16 MiB costs a session only what its deepest recursion reached. Before, the
+/// stack was 1 MiB taken whole at the start (256 frames in every session's start) and held a
+/// function recursing 30 deep.
+///
+/// Measured in a fude boot (phase 7.5b Task 3, `job_usage` of the session's job at each prompt,
+/// with the caps lifted; the session's caps are 12 185 frames and 4 089 446 kernel bytes, and
+/// the shell's own job is a leaf without caps of its own inside it, so its frames are the
+/// session's): a session at its first prompt uses 963 frames; a function recursing 50 deep
+/// touches 296 frames of this stack (5.9 a level), 100 deep 590, 200 deep 1 306 (6.5 a level),
+/// 400 deep 3 043 (7.6 a level: 11.9 MiB of the 16, the session at 4 492 frames). Nested
+/// command substitutions take about 68 frames a level (two threads, the level's and its pipe's
+/// reader, each with its area, the stack pages it touched and its page tables, and the
+/// subshell's copy of the shell on the heap) and about 137 KiB of kernel heap a level (the two
+/// threads' kernel objects and stacks): 11 levels deep the session was at 1 742 frames and
+/// 1 595 840 kernel bytes, 21 deep at 2 402 and 2 998 592, 26 deep at 2 748 and 3 704 064,
+/// where the 27th thread was refused (`cannot start: no memory`: the kernel bytes left were
+/// under [`crate::tasks::KERNEL_HEADROOM`] beside it). A level took about 0.19 s, a function
+/// call level about 7 ms.
+pub const INTERPRETER_STACK: usize = 16 << 20;
 
-/// The deepest function calls nest on Sumi: inside the 1 MiB of [`INTERPRETER_STACK`] and of
-/// each task thread's ([`crate::tasks::THREAD_STACK`]; 30 levels run in 1 MiB, 40 overflow it),
-/// with room for the parser and a builtin at the deepest, so deeper recursion is an error
-/// (`maximum function call depth exceeded`), not a stack overflow that kills the shell.
-pub const FUNCTION_DEPTH_MAX: usize = 30;
+/// The deepest function calls nest on Sumi, on the interpreter's stack or a task thread's
+/// (16 MiB each, fill-on-touch: [`INTERPRETER_STACK`] has the measurements): the largest
+/// multiple of 50 measured to leave at least 2 MiB of the session's frames, and of the stack,
+/// at its deepest. 400 levels touch 3 043 frames (11.9 MiB) of a stack, leaving the session
+/// 7 693 frames and the stack 4.1 MiB. The cost of a level grows with the depth (5.9 frames at
+/// 50, 7.6 at 400), so 500 would come within about 1 MiB of the stack's end, where an overflow
+/// kills the shell. Deeper recursion is an error (`maximum function call depth exceeded`), not a
+/// touch past the stack that kills the shell. The fude boot's deepest step (400 levels) takes
+/// about 3 s.
+///
+/// This bounds one chain of calls, on one thread, not the shell's threads together: what a
+/// thread touched stays paid until it is joined (the interpreter's and the background runtime's
+/// `fude-jobs`, never), and each pipeline stage counts from its parent's depth, so four runaway
+/// stages, or fewer after earlier deep runs, would pass the session's budget. The session's
+/// budget is kept by a second check, of its room at every call ([`crate::tasks::CALL_HEADROOM`],
+/// review I-1 of Task 3).
+pub const FUNCTION_DEPTH_MAX: usize = 400;
 
 /// The environment variable that names the job the shell is in front as (ruling L12).
 pub const TTY_JOB_VAR: &str = "SUMI_TTY_JOB";

@@ -1,24 +1,27 @@
-//! The C start file (consoles spec §18.2; Review Focus 1; ruling 75-L15).
+//! The C start file (consoles spec §18.2; Review Focus 1; phase 7.5b Task 4).
 //!
-//! `_start` (on Sumi) reads the bootstrap and the start-up message (`sumi_rt::bootstrap`),
+//! `_start` (on Sumi) first relocates the program (invariant P6: the kernel placed the image at
+//! a random base and changed no byte of it; `relocate_or_exit` adds the base to every
+//! pointer the data holds, `sumi_elf::reloc`, before any other code runs). It then reads the bootstrap and the start-up message (`sumi_rt::bootstrap`),
 //! opens descriptors 0–2 from `fd:0`–`fd:2` (streams; or `fd:N:file`, a file connection),
 //! keeps the job connection `tty` (for a C program's Rust library: [`crate::tty`]), and builds
 //! what Linux's kernel would have put on the stack ([`Vector`]): `argc`, the arguments, a null,
 //! the environment, a null, and the auxiliary vector:
 //!
-//! - `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`: the program headers, mapped (the C linker script maps
-//!   the ELF header and the program headers at `__ehdr_start`: ruling 75-L2). musl's
-//!   `__init_tls` finds `PT_TLS` through them before `main`.
+//! - `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`: the program headers, `__ehdr_start + e_phoff` at run
+//!   time (the linker script puts the ELF header and the program headers first in the image,
+//!   so `__ehdr_start` is the load base: `c.ld`). musl's `static_init_tls` finds the base
+//!   through `PT_DYNAMIC` and `_DYNAMIC` and `PT_TLS` through the headers before `main`.
 //! - `AT_PAGESZ` 4096, `AT_RANDOM` (16 bytes from `random_get`, musl's stack-protector seed),
 //!   `AT_NULL`. No `AT_SYSINFO_EHDR`: Sumi has no vDSO, and musl (built with `VDSO_USEFUL`)
 //!   would look for one if it were there.
 //!
-//! The vector lives on the heap, not the stack (the kernel's main stack is 64 KiB and a
-//! start-up message may be as large): musl only reads it through `argv`. `_start` then maps a
-//! stack of [`C_STACK_SIZE`] (1 MiB, ruling 75-L15, provisional until the owner's stack talk)
-//! with an unmapped page below it, moves onto it and calls musl's
-//! `__libc_start_main(main, argc, argv, …)`, which never returns. Nothing here runs musl code
-//! before `__init_tls` sets the thread pointer (`errno` lives behind it).
+//! The vector lives on the heap (a start-up message may be large): musl only reads it through
+//! `argv`. The program runs on the kernel's main stack, 8 MiB that fills in on touch with an
+//! unmapped guard page below it (invariant M10; the 1 MiB stack of its own of ruling 75-L15
+//! is gone): `_start` calls musl's `__libc_start_main(main, argc, argv, …)` on it, which never
+//! returns. Nothing here runs musl code before `__init_tls` sets the thread pointer (`errno`
+//! lives behind it).
 
 use alloc::vec::Vec;
 
@@ -30,14 +33,6 @@ pub const AT_PAGESZ: usize = 6;
 pub const AT_RANDOM: usize = 25;
 /// The vDSO's address: never given (see the module docs).
 pub const AT_SYSINFO_EHDR: usize = 33;
-
-/// The C program's stack: 1 MiB (ruling 75-L15).
-pub const C_STACK_SIZE: u64 = 1 << 20;
-/// Where it is mapped: its own region, clear of `sumi_rt::vm`'s (`0x2000_0000_0000 ..
-/// 0x4000_0000_0000`), of the fixed addresses older test programs use (`0x5000_0000_0000`)
-/// and of `spawn_thread`'s stacks (`0x6000_0000_0000`). The page below it is never mapped, so
-/// an overflow faults.
-pub const C_STACK_BASE: u64 = 0x5800_0000_1000;
 
 /// Where the program headers are, for the auxiliary vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,21 +151,19 @@ mod entry {
     use core::arch::naked_asm;
     use core::ffi::{c_char, c_int};
 
-    use sumi_rt::{MAP_WRITE, handle_close, vmo_create, vmo_map};
-
-    use super::{C_STACK_BASE, C_STACK_SIZE, Headers, Vector};
+    use super::{Headers, Vector};
     use crate::calls::Posix;
     use crate::fd::{End, Fd, File, Table};
     use crate::sys::{self, Sumi};
 
-    /// The exit code of a C program that could not get its stack (as a `std` program's that
-    /// could not hold its start-up message).
+    /// The exit code of a C program whose start fails after `main` was not called (as a `std`
+    /// program's that could not hold its start-up message): musl's start returned.
     const EXIT_NO_MEMORY_AT_START: i64 = 102;
 
     type Main = unsafe extern "C" fn(c_int, *mut *mut c_char, *mut *mut c_char) -> c_int;
 
     unsafe extern "C" {
-        /// The ELF header, mapped by the C linker script (`c.ld`'s `FILEHDR`).
+        /// The ELF header, the first thing in the image (`c.ld`): the load base.
         static __ehdr_start: [u8; 64];
         /// The C program's `main`.
         fn main(argc: c_int, argv: *mut *mut c_char, envp: *mut *mut c_char) -> c_int;
@@ -187,9 +180,16 @@ mod entry {
         ) -> c_int;
     }
 
-    /// The entry point. The kernel enters it with a 16-byte-aligned stack and no return
-    /// address; clearing `rbp` ends frame-pointer walks, and the `call` gives `start` the
-    /// ABI's alignment.
+    /// The entry point. The kernel enters it with a 16-byte-aligned stack (the main stack) and
+    /// no return address; clearing `rbp` ends frame-pointer walks, and each `call` gives its
+    /// callee the ABI's alignment.
+    ///
+    /// The first thing it does is relocate the program (invariant P6), as `sumi-rt`'s and
+    /// `std`'s `_start` do: the kernel loaded the image at a base of its choosing, so every
+    /// pointer stored in its data still counts from 0 until [`relocate_or_exit`] has added the
+    /// base. Both arguments are taken relative to the instruction pointer, which needs no
+    /// relocation: the image's base (`__ehdr_start`) and its dynamic table (`_DYNAMIC`). Both
+    /// are weak: a file without them relocates nothing.
     ///
     /// # Safety
     /// Only the kernel may jump here, once, at process start.
@@ -197,12 +197,43 @@ mod entry {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn _start() -> ! {
         naked_asm!(
+            ".weak __ehdr_start",
+            ".weak _DYNAMIC",
             "xor ebp, ebp",
             "and rsp, -16",
+            "lea rdi, [rip + __ehdr_start]",
+            "lea rsi, [rip + _DYNAMIC]",
+            "call {relocate}",
             "call {start}",
             "ud2",
+            relocate = sym relocate_or_exit,
             start = sym start,
         )
+    }
+
+    /// Applies the program's relocations to itself (`sumi_elf::reloc::relocate`, with the
+    /// image's base and its dynamic table), or ends the program with `EXIT_BAD_RELOCATION`
+    /// (103) if they are not all of the one kind a self-contained file has. A C-ABI function,
+    /// so that the assembly in `_start` relies on nothing the compiler does not promise
+    /// (pre-flight A6).
+    ///
+    /// It runs before relocation, and so must not read a relocated pointer or panic: no
+    /// `static`, no formatting, no slice, and no call to a function of another crate that is
+    /// not inlined (such a call goes through the table of addresses, which is not relocated
+    /// yet). `relocate` keeps the same rule and is always inlined; `exit` is one inline
+    /// system call.
+    ///
+    /// # Safety
+    /// Called once, by `_start`, with the image's base and the address of its dynamic table (or
+    /// null, and then any base), before any other code of the program runs.
+    #[inline(never)]
+    unsafe extern "C" fn relocate_or_exit(base: usize, dynamic: *const u64) {
+        // SAFETY: the caller's contract is `relocate`'s: the running image's own base and
+        // dynamic table, its relocated places writable (`c.ld` puts them in the writable
+        // segment, and the build checks it), nothing else running yet.
+        if unsafe { sumi_elf::reloc::relocate(base, dynamic) }.is_err() {
+            sumi_rt::exit(sumi_elf::reloc::EXIT_BAD_RELOCATION);
+        }
     }
 
     /// Descriptor `n` (0–2) from the start-up handles: the stream `fd:N`, or the file
@@ -260,39 +291,17 @@ mod entry {
         drop(boot);
         sys::install(posix, tty);
 
-        let stack = vmo_create(C_STACK_SIZE).and_then(|vmo| {
-            let mapped = vmo_map(vmo, C_STACK_BASE, MAP_WRITE);
-            // The mapping holds the object.
-            let _ = handle_close(vmo);
-            mapped
-        });
-        if stack.is_err() {
-            sys::say("sumi-posix: no memory for the stack\n");
-            sumi_rt::exit(EXIT_NO_MEMORY_AT_START);
-        }
-        // SAFETY: the stack's top is mapped writable and 16-byte aligned, and `enter` never
-        // returns; `argv` points at the vector, alive for the process's life.
-        unsafe { switch(C_STACK_BASE + C_STACK_SIZE, enter, argv as usize) }
+        // SAFETY: `argv` points at the vector built above, alive for the process's life (it was
+        // forgotten); this is the process's main stack, and musl's start never returns.
+        unsafe { enter(argv as usize) }
     }
 
-    /// Moves onto the stack whose top is `top` and calls `f(arg)` there.
+    /// Runs musl's start on the main stack, with the vector at `argv` (its `argc` word).
     ///
     /// # Safety
-    /// `top` must be the 16-byte-aligned top of mapped, writable, unused memory; nothing on
-    /// the old stack is used again.
-    #[unsafe(naked)]
-    unsafe extern "C" fn switch(top: u64, f: extern "C" fn(usize) -> !, arg: usize) -> ! {
-        naked_asm!(
-            "mov rsp, rdi",
-            "xor ebp, ebp",
-            "mov rdi, rdx",
-            "call rsi",
-            "ud2",
-        )
-    }
-
-    /// Runs musl's start on the new stack, with the vector at `argv` (its `argc` word).
-    extern "C" fn enter(argv: usize) -> ! {
+    /// `argv` must be the address of a start-up vector (`argc`, then the argument pointers, the
+    /// environment, the auxiliary vector) that lives as long as the process.
+    unsafe fn enter(argv: usize) -> ! {
         let words = argv as *mut usize;
         // SAFETY: `words` is the vector `start` built: `argc`, then the argument pointers.
         let argc = unsafe { *words } as c_int;

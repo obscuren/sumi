@@ -39,11 +39,21 @@ complex multiplication, x87), so a C program that multiplies `long double comple
 does not link yet (no C program on Sumi does; the link drops the objects that would need it).
 
 C programs are linked by `xtask/src/c.rs` with **`sumi/c.ld`**, Sumi's linker script (not
-musl's: musl has none). Static and non-PIE at `0x400000` (Sumi's loader takes only `ET_EXEC`),
-with the ELF header and the program headers mapped (`FILEHDR PHDRS`, a `PT_PHDR`) so
-`sumi-posix`'s `_start` can give musl `AT_PHDR`, `.init_array`/`.fini_array` kept, and the
-thread-local storage template in a `PT_TLS` segment. **Intermediate** (owner, 2026-12-09): a
-dynamic loader (PIE, `ET_DYN`) replaces this fixed-address link before phase 7.6.
+musl's: musl has none), as static-pie files (`-static -pie --no-dynamic-linker -z text
+-z pack-relative-relocs`; phase 7.5b Task 4). The script has no `PHDRS` and starts at
+`. = SIZEOF_HEADERS;`, with the section order of `user/sumi-rt/user.ld` and
+`third_party/rust-std-sumi/user-std.ld`, so the ELF header is the first thing in the image
+(`__ehdr_start` is the load base: `sumi-posix`'s `_start` relocates the program with it, then
+gives musl `AT_PHDR` = `__ehdr_start + e_phoff`; musl's `static_init_tls` finds the base through
+`PT_DYNAMIC` and `_DYNAMIC`, and `PT_TLS` through the headers). `.init_array`/`.fini_array` are
+kept with the symbols musl walks. The fixed-address link and the script that mapped the
+headers by hand (rulings 75-L1, 75-L2) are gone. musl's own static-pie start (`crt/rcrt1.c`,
+`_dlstart`) is not used: `crt/` is not built.
+
+musl itself, like every C program, is compiled `-fPIE -fstack-clash-protection` (`musl::CFLAGS`,
+`c::C_FLAGS`): a function with a large frame probes each page of it in turn, so it cannot
+jump over the guard page below a stack that fills in on touch. A change of the flags rebuilds
+`libc.a` by its stamp.
 
 ## Sumi's changes
 
@@ -73,7 +83,8 @@ else of musl's is changed; Sumi adds one file of its own, the C programs' linker
 7. **`sumi/process/vfork.c`** replaces `src/process/x86_64/vfork.s`: `fork` (57) through the
    hook, as musl's generic `src/process/vfork.c` does.
 
-8. **`sumi/c.ld`**, new: the C programs' linker script (above). Not part of `libc.a`.
+8. **`sumi/c.ld`**, new: the C programs' linker script, a static-pie one (above). Not part of
+   `libc.a`.
 
 A file `sumi/<dir>/<name>.c` stands for `src/<dir>/<name>`: it replaces both that `.c` and
 `src/<dir>/x86_64/<name>.*`. Only `.c` files under `sumi/` are compiled into `libc.a`.
@@ -96,6 +107,8 @@ A file `sumi/<dir>/<name>.c` stands for `src/<dir>/<name>`: it replaces both tha
   finds `__sumi_syscall` called (263 objects) and `malloc` and `__libc_start_main` defined;
   the installed headers compile a probe (`size_t` is `unsigned long`, Linux numbers).
   Invariant T5 in `docs/invariants.md`.
+- Host tests in `xtask/src/c.rs`: `c_flags_probe_the_stack`, `link_is_static_pie`,
+  `c_linker_script_is_position_independent`, `c_elf_check_wants_a_static_pie_and_sane_tls`.
 - Host tests in `xtask/src/musl.rs`: `musl_sources_select_arch_overrides`,
   `alltypes_generated`, `syscall_h_also_defines_sys_names`,
   `raw_syscalls_are_found_in_a_disassembly`, `no_raw_syscalls_scans_every_member`.

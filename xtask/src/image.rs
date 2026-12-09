@@ -156,13 +156,16 @@ fn kernel_cargo(
 /// Packs the ramdisk (design spec §8.1): a ustar archive of `programs` (`(ramdisk path, ELF)`),
 /// the configuration files ([`config_files`]), the files xtask made (`made`: the accounts
 /// files and Fude's completion files, [`made_files`]), and a directory entry for each directory
-/// they lie in.
+/// they lie in. Every program in `bin/` (Doom's included) must be a static-pie
+/// ([`crate::pie::every_image_program_is_pie`], invariant M9): an image never holds a fixed-
+/// address file.
 fn ramdisk(
     root: &Path,
     programs: &[(&str, PathBuf)],
     which: Ramdisk,
     made: &[(String, Vec<u8>)],
 ) -> Result<Vec<u8>, String> {
+    crate::pie::every_image_program_is_pie(programs)?;
     let mut files: Vec<(&str, PathBuf)> = programs.to_vec();
     files.extend(
         config_files(which)

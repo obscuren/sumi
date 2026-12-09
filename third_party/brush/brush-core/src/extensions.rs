@@ -171,6 +171,24 @@ pub trait TaskSpawner: Clone + Default + Send + Sync + 'static {
     where
         F: Future + Send + 'static,
         F::Output: Send + Sync + 'static;
+
+    /// Whether the shell has room to call a shell function, asked as each call is entered
+    /// (Sumi patch 13). A deeper call runs on the stack of the thread that makes it, and the
+    /// threads are the spawner's: an embedder whose threads' stacks are paid as they are
+    /// touched, from a budget all of them share, refuses a call the budget has no room for, so
+    /// that a runaway recursion fails its command where it would otherwise end the shell.
+    /// `max_function_call_depth` bounds one chain of calls; this bounds all of them together,
+    /// on every thread, whatever earlier calls left touched.
+    ///
+    /// By default every call has room.
+    ///
+    /// # Errors
+    ///
+    /// Why the call is refused; the call then fails with
+    /// [`ErrorKind::FunctionCallRefused`](crate::ErrorKind::FunctionCallRefused).
+    fn room_for_call(&self) -> Result<(), std::io::Error> {
+        Ok(())
+    }
 }
 
 /// Default task spawner implementation: runs tasks on tokio's runtime, with

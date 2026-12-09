@@ -50,7 +50,7 @@ static ROUND: AtomicU64 = AtomicU64::new(0);
 /// How many helper threads have finished the current round.
 static DONE: AtomicU64 = AtomicU64::new(0);
 /// How many helper threads are settled. A thread's stack is charged a page at a time as it
-/// is touched (invariant M10). Rule T1: each thread touches [`REACH`] of its stack first, and
+/// is touched (invariant M10). Rule E1: each thread touches [`REACH`] of its stack first, and
 /// the rounds, which count the job's frames, begin once every helper has.
 static READY: AtomicU64 = AtomicU64::new(0);
 /// What each thread touches of its stack before the rounds: more than a round reaches.

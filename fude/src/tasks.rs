@@ -5,9 +5,10 @@
 //!   stages; the reader of a substitution's pipe): a `std` thread of their own with a
 //!   [`THREAD_STACK`] stack, which drives the task on the caller's runtime and ends with it
 //!   (joined at the next thread start or prompt, which frees its stack: [`Started`]). A
-//!   thread that cannot start (a session out of memory: a thread's stack is taken when it
-//!   starts) fails the command with an error (`cannot start: no memory`), where tokio's blocking
-//!   pool would panic and end the shell.
+//!   thread that cannot start (a session out of memory) fails the command with an error
+//!   (`cannot start: no memory`), where tokio's blocking pool would panic and end the shell;
+//!   so does one nested deeper than [`SUBSTITUTION_DEPTH_MAX`] (`cannot start: substitutions
+//!   nested too deep`).
 //! - **Concurrent tasks** (`cmd &`, coprocesses, process substitutions): a second
 //!   `current_thread` runtime, on a thread of its own (started at the first such task), so they
 //!   run while the interpreter's thread waits in the editor's read, which does not yield.
@@ -38,16 +39,23 @@ use brush_core::extensions::TaskSpawner;
 use brush_core::tasks::TaskHandle;
 
 /// The stack of each thread the spawner starts, where brush runs every command substitution,
-/// every builtin, function or compound pipeline stage, and the background tasks: about three
-/// threads a level of nested substitutions. A thread's stack is memory taken when the thread
-/// starts (on Sumi a memory object, committed, with a guard page): 256 frames each. Measured in
-/// the fude boot: a function call level takes about 27 KiB, so 1 MiB runs a function recursing
-/// 30 deep (40 overflow); of nested substitutions in a session's memory, 12 levels run and 24
-/// are refused (`cannot start: no memory`), the shell living on (the edge between was not
-/// measured).
-pub const THREAD_STACK: usize = 1 << 20;
+/// every builtin, function or compound pipeline stage, and the background tasks: about two
+/// threads a level of nested substitutions (its own, and its pipe's reader). Since phase 7.5b
+/// Task 3 a thread's stack is fill-on-touch (`std`'s thread object, invariant T3): a page is
+/// taken when the thread first touches it, so 16 MiB costs only what a task's recursion
+/// reaches, and the depth caps ([`SUBSTITUTION_DEPTH_MAX`], Sumi's `FUNCTION_DEPTH_MAX`)
+/// keep the deepest run inside the session's budget (measured: `sumi/mod.rs`'s notes). Before,
+/// a 1 MiB stack was taken whole at the thread's start (256 frames), which held a function
+/// recursing 30 deep and 12 nested substitutions in a session's memory.
+pub const THREAD_STACK: usize = 16 << 20;
 
-/// The frames a new thread must leave free beside its stack (1 MiB): the shell's heap, and
+/// The frames a thread takes as it starts, before its task runs (phase 7.5b Task 3): its
+/// thread-local area and first stack pages (fill-on-touch, so the first few), the page tables
+/// of a fresh range (at most three) and the shell's own heap for it; 32 as a bound
+/// ([`room_for`]). What its task touches later is bounded by the depth caps.
+pub const THREAD_START_FRAMES: u64 = 32;
+
+/// The frames a new thread must leave free beside its start (1 MiB): the shell's heap, and
 /// the messages it sends, as it reports the refused command and unwinds. Without it a thread
 /// could take the session's last frames and the shell's next allocation abort it (plan 7e
 /// Task 3: the fude boot's 24-deep substitutions ended the session).
@@ -65,18 +73,63 @@ pub struct Room {
     pub kernel_bytes: u64,
 }
 
-/// Whether a thread with a stack of `stack` bytes may start with `room` left: if after its
-/// stack [`HEAP_HEADROOM`] frames and [`KERNEL_HEADROOM`] kernel bytes stay free.
+/// Whether a thread may start with `room` left: if after its start ([`THREAD_START_FRAMES`])
+/// [`HEAP_HEADROOM`] frames and [`KERNEL_HEADROOM`] kernel bytes stay free. Its stack is not
+/// counted: fill-on-touch, it is paid as the thread's task goes deeper (phase 7.5b Task 3),
+/// which the depth caps bound.
 #[must_use]
-pub fn room_for(stack: usize, room: Room) -> bool {
-    let stack_frames = (stack as u64).div_ceil(4096);
-    room.frames >= stack_frames.saturating_add(HEAP_HEADROOM)
-        && room.kernel_bytes >= KERNEL_HEADROOM
+pub fn room_for(room: Room) -> bool {
+    room.frames >= THREAD_START_FRAMES + HEAP_HEADROOM && room.kernel_bytes >= KERNEL_HEADROOM
 }
+
+/// The frames a shell function call must leave free (2 MiB; phase 7.5b Task 3 fix round 1,
+/// review I-1): [`HEAP_HEADROOM`] for the shell's heap as it reports the refused call and
+/// unwinds, and 256 frames for the levels the shell's other threads may touch at the same time,
+/// each of which passed the same check with the same room: a level touches about 8 frames (a
+/// 400-deep run touched 3 043), and the session's kernel heap holds about 30 threads (a thread
+/// takes about 137 KiB of it, `SUBSTITUTION_DEPTH_MAX`'s notes), so 32 threads' levels.
+///
+/// Each thread's stack is fill-on-touch, paid from the session's budget as it is touched, and
+/// what a thread touched stays taken until the thread is joined (the interpreter's and the
+/// background runtime's, never): `FUNCTION_DEPTH_MAX` bounds one chain of calls (its thread's
+/// stack), not the sum over the shell's threads (four runaway pipeline stages, or one after an
+/// earlier deep run, would pass the session's budget, and the touch with no room kill the
+/// shell). So every call is measured against the session's room as it is entered
+/// ([`ThreadSpawner`]'s `room_for_call`, brush patch 13) and refused, failing its command, once
+/// the room is this low.
+pub const CALL_HEADROOM: u64 = HEAP_HEADROOM + 256;
+
+/// Whether a shell function call may be entered with `room` left: if [`CALL_HEADROOM`] frames
+/// and [`KERNEL_HEADROOM`] kernel bytes are free.
+#[must_use]
+pub fn room_for_call(room: Room) -> bool {
+    room.frames >= CALL_HEADROOM && room.kernel_bytes >= KERNEL_HEADROOM
+}
+
+/// The deepest the spawner's threads nest (phase 7.5b Task 3): a thread started from a thread
+/// at this depth is refused (`cannot start: substitutions nested too deep`). Each command
+/// substitution is a thread started from the thread of the level around it (the interpreter's
+/// is depth 0), so `$( )` nested this deep runs and one more is refused; a builtin, function or
+/// compound pipeline stage inside one is a level too. A thread's stack is fill-on-touch, so its
+/// start no longer stops a nesting that would pass the session's budget, where the touch that
+/// has no room kills the shell. Brush's parser takes 32 nested in one word; deeper nesting
+/// comes through a function (`n() { echo $(n …); }`), which Sumi's `FUNCTION_DEPTH_MAX` bounds
+/// as well.
+///
+/// Measured (`sumi/mod.rs`, `INTERPRETER_STACK`'s notes): a level takes about 68 frames and
+/// 137 KiB of kernel heap, and the session's kernel heap, not its frames, ends a nesting first:
+/// 26 levels deep the 27th thread was refused for want of kernel heap ([`KERNEL_HEADROOM`]),
+/// with 9 437 frames still free. So the cap is the largest multiple of 4 below that edge: 24
+/// levels take about 2 650 frames (leaving the session over 9 000, far more than 2 MiB) and
+/// leave about 400 KiB of kernel heap, three levels' worth, for whatever else the session holds.
+/// A level takes about 0.19 s.
+pub const SUBSTITUTION_DEPTH_MAX: usize = 24;
 
 thread_local! {
     /// Whether this thread runs background tasks (see [`in_background`]).
     static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+    /// How deep this thread is among the spawner's threads (see [`SUBSTITUTION_DEPTH_MAX`]).
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Whether the calling thread runs background work: the background runtime's thread, or a
@@ -99,6 +152,12 @@ pub trait Threads: Clone + Default + Send + Sync + 'static {
     /// Where the background runtime's handle is kept once its thread runs (one a kind of
     /// threads).
     fn background() -> &'static Mutex<Option<tokio::runtime::Handle>>;
+
+    /// What the threads' budget has left (the session's room), `None` if unknown: then every
+    /// shell function call has room ([`room_for_call`]).
+    fn room() -> Option<Room> {
+        None
+    }
 }
 
 /// `std`'s threads.
@@ -113,6 +172,10 @@ impl Threads for StdThreads {
     fn background() -> &'static Mutex<Option<tokio::runtime::Handle>> {
         static BACKGROUND: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
         &BACKGROUND
+    }
+
+    fn room() -> Option<Room> {
+        session_room()
     }
 }
 
@@ -141,7 +204,8 @@ const fn session_room() -> Option<Room> {
 /// Task threads started and not yet joined (ruling T3c-C2, Task 2 re-review N1).
 ///
 /// Sumi's `std` frees a detached thread's stack only when a later thread starts, and the room
-/// check comes before that: the stacks of ended threads (257 frames each) counted as used, so
+/// check comes before that: the stacks of ended threads (then 257 frames each, taken whole;
+/// since phase 7.5b what each touched) counted as used, so
 /// after a command at the session's edge (the fude boot's 24-deep substitutions) a thread could
 /// be refused with only dead threads in the way. A joined thread's stack is unmapped at once,
 /// so the spawner keeps each thread's handle and joins the ended ones before it measures the
@@ -179,7 +243,7 @@ impl Started {
         // is refused as one the system had no memory for.
         self.join_ended();
         if let Some(room) = room()
-            && !room_for(stack, room)
+            && !room_for(room)
         {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
@@ -259,6 +323,16 @@ impl<T: Threads> TaskSpawner for ThreadSpawner<T> {
     {
         std::future::ready(blocking::<T, F>(future))
     }
+
+    fn room_for_call(&self) -> io::Result<()> {
+        match T::room() {
+            Some(room) if !room_for_call(room) => Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "no room in the session's memory",
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// `future` driven on the caller's runtime by a thread of its own: its handle, or an error if
@@ -272,10 +346,17 @@ where
         Ok(runtime) => runtime,
         Err(e) => return failed(io::Error::other(e)),
     };
+    let depth = DEPTH.with(Cell::get);
+    if depth >= SUBSTITUTION_DEPTH_MAX {
+        return failed(io::Error::other(
+            "cannot start: substitutions nested too deep",
+        ));
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     let background = in_background();
     let body: Box<dyn FnOnce() + Send> = Box::new(move || {
         BACKGROUND.with(|b| b.set(background));
+        DEPTH.with(|d| d.set(depth + 1));
         // The caller may have stopped waiting: then the output has no taker.
         let _ = tx.send(runtime.block_on(future));
     });

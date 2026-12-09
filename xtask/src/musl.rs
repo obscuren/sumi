@@ -41,7 +41,8 @@ const ARCH: &str = "x86_64";
 const STAMP: &str = ".stamp";
 
 /// clang's flags for every musl source, besides the include folders: the plan's (target,
-/// C99, freestanding, no stack protector, `-O2`, `-fPIE`, SSE2), then what musl's `Makefile`
+/// C99, freestanding, no stack protector, `-O2`, `-fPIE`, SSE2; phase 7.5b adds
+/// `-fstack-clash-protection`, as the C programs have it), then what musl's `Makefile`
 /// and `configure` add for clang (ruling 75-L7): `_XOPEN_SOURCE`, the floating-point and
 /// aliasing rules, no unwind tables, a section per function, `-w` (clang starts from a clean
 /// slate, as `configure` does) and the constraint violations that stay errors.
@@ -52,6 +53,7 @@ pub const CFLAGS: &[&str] = &[
     "-fno-stack-protector",
     "-O2",
     "-fPIE",
+    "-fstack-clash-protection",
     "-msse2",
     "-D_XOPEN_SOURCE=700",
     "-fexcess-precision=standard",

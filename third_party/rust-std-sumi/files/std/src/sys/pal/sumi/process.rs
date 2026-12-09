@@ -205,8 +205,9 @@ impl Command {
         };
         let env = self.env.capture();
         let (path, conn) = self.find_program(env.get(OsStr::new("PATH")).map(|p| p.as_bytes()))?;
-        let (elf, _) = ns::get_vmo(conn.sys())?;
+        let (elf, file_len) = ns::get_vmo(conn.sys())?;
         drop(conn);
+        let refusal = header_refusal(&elf, file_len);
 
         // The child's handles under their names; closed (by drop) if the spawn fails.
         let mut given: Vec<(Vec<u8>, OwnedHandle)> = Vec::new();
@@ -277,7 +278,15 @@ impl Command {
             identity,
             &bytes[..n],
         )
-        .map_err(error)?;
+        .map_err(|e| match (e, refusal) {
+            // The kernel decides, and logs why (`<name>: asks for …`); the caller is told the
+            // same, which an errno could not say.
+            (sumi_sys::Error::Invalid, Some(why)) => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{}: {why}", process_name(&path)),
+            ),
+            (e, _) => error(e),
+        })?;
         // Spawned: the handles have left this process.
         for (_, h) in given {
             let _ = h.into_raw();
@@ -389,6 +398,29 @@ fn descriptor(
 
 /// The child's process name (its log tag): the program's file name, cut to
 /// [`SPAWN_NAME_MAX`] bytes on a character boundary; `child` if that is not a valid name.
+/// Why the program in `elf` (a file of `file_len` bytes) cannot start, from its headers
+/// (`sumi_elf::parse_headers`, as the kernel's loader reads them; phase 7.5b Task 3): a file
+/// that asks for a main stack over 256 MiB, or for an interpreter, or that is no program. Read
+/// before the spawn so that, when the kernel refuses it (`Invalid`, which it decides and logs),
+/// `Command::spawn`'s error can say why. `None` if the headers pass, or cannot be read.
+fn header_refusal(elf: &OwnedHandle, file_len: u64) -> Option<sumi_elf::ElfError> {
+    let len = usize::try_from(file_len).unwrap_or(usize::MAX);
+    let mut ehdr = [0u8; sumi_elf::EHDR_SIZE];
+    if len < ehdr.len() {
+        return Some(sumi_elf::ElfError::TooShort);
+    }
+    sumi_sys::vmo_read(elf.sys(), 0, &mut ehdr).ok()?;
+    let headers = match sumi_elf::headers_len(&ehdr) {
+        Ok(headers) => headers.min(len),
+        Err(why) => return Some(why),
+    };
+    let mut head = Vec::new();
+    head.try_reserve_exact(headers).ok()?;
+    head.resize(headers, 0);
+    sumi_sys::vmo_read(elf.sys(), 0, &mut head).ok()?;
+    sumi_elf::parse_headers(&head, file_len).err()
+}
+
 fn process_name(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or("");
     let mut end = name.len().min(SPAWN_NAME_MAX);

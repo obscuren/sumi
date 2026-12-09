@@ -1,0 +1,28 @@
+[package]
+name = "stacktest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The fude-start boot's stack checks (phase 7.5b Task 3): `stacktest` recurses through its main
+# stack or a thread's, and reports what its pipeline's job is charged; `bigstack` asks in its
+# file for a main stack over the most, so it never starts.
+
+[dependencies]
+# `job_usage` (`stacktest usage`).
+sumi-sys = { path = "../../user/sumi-sys" }
+# `touch_stack` (`stacktest usage`).
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
+
+[[bin]]
+name = "stacktest"
+path = "src/bin/stacktest.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "bigstack"
+path = "src/bin/bigstack.rs"
+test = false
+bench = false

@@ -2,17 +2,23 @@
 //! thread's block holds the program's TLS template (`.tdata` copied, `.tbss` zeroed) and ends
 //! at the thread pointer, which is the thread's FS base and points at the thread control
 //! block: one word holding its own address (`fs:0`, which compiled code reads). Thread-locals
-//! are reached at negative offsets from it (local-exec: the program is static and non-PIE).
+//! are reached at negative offsets from it (local-exec: the program is its own and only
+//! module, so the linker fixes every offset from the thread pointer, position-independent or
+//! not; the target asks for it, `"tls-model": "local-exec"`).
 //!
-//! The template's bounds and alignment come from symbols `user-std.ld` defines. Areas (block
-//! and control block) are memory objects mapped in the port's own region, from [`REGION`]
-//! upward, each followed by an unmapped guard page. The main thread's area is mapped alone
-//! ([`init_main`]); a new thread's sits above its stack, in one memory object
-//! ([`ThreadArea`]), which is unmapped once the thread has ended (joined, or reaped after it
-//! was detached: `thread.rs`). An unmapped range goes on a free list and is mapped again by
-//! the next request of its size before the region grows (plan 7b Task 5 fix round, I2: the
-//! kernel keeps page tables after an unmap, so fresh addresses would cost new ones forever).
-//! The region therefore only ever holds the ranges of the most areas alive at once.
+//! The template is the program's `PT_TLS` program header, read from the program's own headers
+//! in memory (`__ehdr_start`, where the kernel put the image), as musl's static start does: the
+//! program is position-independent (phase 7.5b Task 3), so its addresses are the header's plus
+//! the load bias. Areas (block and control block) are memory objects mapped in the port's own
+//! zone, `sumi_abi::layout::STD_THREADS` up to `STD_THREADS_END`, from a random page in its
+//! first 1 TiB (`random_start`, picked at the first mapping: invariant M9), each followed by
+//! an unmapped guard page. The main thread's area is mapped alone ([`init_main`]); a new
+//! thread's sits above its stack, in one fill-on-touch memory object ([`ThreadArea`]), which is
+//! unmapped once the thread has ended (joined, or reaped after it was detached: `thread.rs`).
+//! An unmapped range goes on a free list and is mapped again by the next request of its size
+//! before the zone grows (plan 7b Task 5 fix round, I2: the kernel keeps page tables after an
+//! unmap, so fresh addresses would cost new ones forever). The zone therefore only ever holds
+//! the ranges of the most areas alive at once.
 //!
 //! Lock order: the free list's lock is taken under the detached-thread list's (`thread.rs`)
 //! and takes the heap's (a `Vec` that grows); none of them is taken under it.
@@ -25,19 +31,18 @@ use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sys::pal::handle::OwnedHandle;
 use crate::sys::sync::Mutex;
 
-/// Where the port maps thread-local areas and thread stacks: above `sumi-rt`'s thread stacks
-/// (`0x6000_0000_0000`), below the process's main stack; nothing else maps there.
-pub const REGION: u64 = 0x6800_0000_0000;
-/// The end of the region: 4 GiB below the main stack's guard page (the kernel puts the main
-/// stack just under the top of user space, `loader.rs` `USER_STACK_TOP`), so nothing here
-/// can reach it.
-const REGION_END: u64 = 0x7FFF_0000_0000;
+/// Where the port maps thread-local areas and thread stacks: the zone `sumi_abi::layout` gives
+/// `std`'s threads, above `sumi-rt`'s and below the main stack's; nothing else maps there.
+const REGION: u64 = sumi_abi::layout::STD_THREADS;
+/// The end of the zone.
+const REGION_END: u64 = sumi_abi::layout::STD_THREADS_END;
 const PAGE: u64 = 4096;
 
-/// Where the next mapping in [`REGION`] goes once no free range fits.
-static NEXT: AtomicU64 = AtomicU64::new(REGION);
+/// Where the next mapping in the zone goes once no free range fits; 0 until the first mapping
+/// picks the zone's random start ([`next_fresh`]).
+static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// Ranges of [`REGION`] that were mapped and are not now: `(bytes, address)`, each followed
+/// Ranges of the zone that were mapped and are not now: `(bytes, address)`, each followed
 /// by its guard page. One list for every size (most threads have the default size); a request
 /// takes a range of exactly its size.
 static FREE: Locked<Vec<(u64, u64)>> = Locked::new(Vec::new());
@@ -78,15 +83,17 @@ impl<T> Locked<T> {
     }
 }
 
-// SAFETY: `user-std.ld` defines these symbols; only their addresses are used, never their
-// values.
+// SAFETY: the linker defines `__ehdr_start` at the program's ELF header, the first byte of its
+// first `PT_LOAD` segment (`user-std.ld` maps the headers: `SIZEOF_HEADERS`); only its address
+// is taken, and the headers it starts are read.
 unsafe extern "C" {
-    static __tdata_start: u8;
-    static __tdata_end: u8;
-    static __tbss_end: u8;
-    /// An absolute symbol: its address is the template's alignment.
-    static __tls_align: u8;
+    static __ehdr_start: u8;
 }
+
+/// `PT_PHDR`, `PT_LOAD` and `PT_TLS`.
+const PT_PHDR: u32 = 6;
+const PT_LOAD: u32 = 1;
+const PT_TLS: u32 = 7;
 
 /// The program's TLS template.
 #[derive(Clone, Copy)]
@@ -100,19 +107,76 @@ pub struct Template {
     align: usize,
 }
 
+/// One program header's fields that [`Template::get`] reads.
+struct Phdr {
+    kind: u32,
+    offset: u64,
+    vaddr: u64,
+    filesz: u64,
+    memsz: u64,
+    align: u64,
+}
+
 impl Template {
-    /// The program's template, from the linker's symbols.
+    /// The program's template, from its `PT_TLS` header (none: an empty template). The load
+    /// bias is where the program headers are less their `PT_PHDR`'s address, or, without one,
+    /// where the ELF header is less the address of the `PT_LOAD` that starts at the file's
+    /// first byte (the linker puts no other there).
     pub fn get() -> Template {
-        // Only the symbols' addresses are taken.
-        let start = (&raw const __tdata_start).addr();
-        let data_end = (&raw const __tdata_end).addr();
-        let end = (&raw const __tbss_end).addr();
-        let align = (&raw const __tls_align).addr();
-        Template {
-            data: &raw const __tdata_start,
-            data_len: data_end - start,
-            size: end - start,
-            align: align.max(8).next_power_of_two(),
+        let ehdr = (&raw const __ehdr_start).addr();
+        // Reads a field of `len` bytes (at most 8) at `at`, little-endian.
+        let read = |at: usize, len: usize| -> u64 {
+            let mut bytes = [0u8; 8];
+            // SAFETY: the ELF header (64 bytes) and the program headers it names are in the
+            // image's first segment, mapped readable for the process's life; their fields are
+            // read unaligned, as bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    ptr::with_exposed_provenance::<u8>(at),
+                    bytes.as_mut_ptr(),
+                    len,
+                )
+            };
+            u64::from_le_bytes(bytes)
+        };
+        let phoff = read(ehdr + 32, 8) as usize;
+        let phentsize = read(ehdr + 54, 2) as usize;
+        let phnum = read(ehdr + 56, 2) as usize;
+        let phdrs = ehdr + phoff;
+        let phdr = |i: usize| {
+            let at = phdrs + i * phentsize;
+            Phdr {
+                kind: read(at, 4) as u32,
+                offset: read(at + 8, 8),
+                vaddr: read(at + 16, 8),
+                filesz: read(at + 32, 8),
+                memsz: read(at + 40, 8),
+                align: read(at + 48, 8),
+            }
+        };
+        let headers = || (0..phnum).map(phdr);
+        let bias = headers()
+            .find(|h| h.kind == PT_PHDR)
+            .map(|h| (phdrs as u64).wrapping_sub(h.vaddr))
+            .or_else(|| {
+                headers()
+                    .find(|h| h.kind == PT_LOAD && h.offset == 0)
+                    .map(|h| (ehdr as u64).wrapping_sub(h.vaddr))
+            })
+            .unwrap_or(ehdr as u64);
+        match headers().find(|h| h.kind == PT_TLS) {
+            Some(tls) => Template {
+                data: ptr::with_exposed_provenance(bias.wrapping_add(tls.vaddr) as usize),
+                data_len: tls.filesz as usize,
+                size: tls.memsz as usize,
+                align: (tls.align as usize).max(8).next_power_of_two(),
+            },
+            None => Template {
+                data: ptr::null(),
+                data_len: 0,
+                size: 0,
+                align: 8,
+            },
         }
     }
 
@@ -129,20 +193,45 @@ impl Template {
         (bytes as u64).next_multiple_of(PAGE)
     }
 
+    /// Where the thread pointer of an area at `area` (page-aligned) is.
+    fn tp(&self, area: u64) -> u64 {
+        (area + self.block() as u64).next_multiple_of(self.align as u64)
+    }
+
+    /// Lays out the area at `area` of the zeroed, fill-on-touch object `vmo`, which will be
+    /// mapped at `at` (`area` is its offset there), through the object rather than by touching
+    /// it: the initialised bytes and the control block are written with `vmo_write`, so a job
+    /// without room for those pages gets `NoMemory` here rather than a kill. Returns the thread
+    /// pointer.
+    fn write_area(&self, vmo: &OwnedHandle, at: u64, area: u64) -> Result<u64, Error> {
+        let tp = self.tp(at + area);
+        let block = tp - self.block() as u64;
+        if self.data_len > 0 {
+            // SAFETY: the template's initialised bytes are the program's own, read-only for
+            // its life (relocated, if they hold addresses, before anything ran).
+            let data = unsafe { crate::slice::from_raw_parts(self.data, self.data_len) };
+            sumi_sys::vmo_write(vmo.sys(), block - at, data)?;
+        }
+        sumi_sys::vmo_write(vmo.sys(), tp - at, &tp.to_le_bytes())?;
+        Ok(tp)
+    }
+
     /// Lays out a thread's area at `area` (`area_size` zeroed bytes, page-aligned): copies
     /// the initialised bytes, points the control block at itself; returns the thread pointer.
     ///
     /// # Safety
     /// `area .. area + area_size()` is writable memory nothing else uses.
     pub unsafe fn init_area(&self, area: u64) -> u64 {
-        let tp = (area + self.block() as u64).next_multiple_of(self.align as u64);
+        let tp = self.tp(area);
         let block = tp - self.block() as u64;
         // SAFETY: `block .. tp + 8` lies inside the area (`area_size` counts the alignment
         // padding, the block and the word), which the caller hands over; the template's
         // initialised bytes are the program's own, read-only.
         unsafe {
             let block = ptr::with_exposed_provenance_mut::<u8>(block as usize);
-            ptr::copy_nonoverlapping(self.data, block, self.data_len);
+            if self.data_len > 0 {
+                ptr::copy_nonoverlapping(self.data, block, self.data_len);
+            }
             ptr::write_bytes(block.add(self.data_len), 0, self.block() - self.data_len);
             ptr::with_exposed_provenance_mut::<u64>(tp as usize).write(tp);
         }
@@ -150,38 +239,96 @@ impl Template {
     }
 }
 
-/// Maps a fresh, zeroed, writable memory object of `bytes` (whole pages) in [`REGION`]: in a
-/// free range of that size if there is one, else past the last; returns its address. The page
-/// below it and the page above it stay unmapped (the region's start, or the guard page after
-/// the range before it). `NoMemory` when the job has no room, or the region is full.
-pub(crate) fn map_in_region(bytes: u64) -> Result<u64, Error> {
+/// Which kind of memory object [`map_in_region`] maps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Every page taken at once (`vmo_create`): the main thread's area, so a process without
+    /// the memory for it stops at its start.
+    Committed,
+    /// Each page taken as it is first touched or written (`vmo_create_on_touch`): a thread's
+    /// stack and area (invariant M10).
+    OnTouch,
+}
+
+/// Maps a fresh, zeroed, writable memory object of `bytes` (whole pages) of `kind` in the zone:
+/// in a free range of that size if there is one, else past the last; returns its address and
+/// what `prepare` returned. `prepare(vmo, at)` fills the object before it is mapped at `at`;
+/// its error gives the range back. The page below it and the page above it stay unmapped (the
+/// page below the zone's random start, or the guard page after the range before it).
+/// `NoMemory` when the job has no room, or the zone is full; `Invalid` for an object larger
+/// than the kernel makes.
+pub(crate) fn map_in_region<R>(
+    bytes: u64,
+    kind: Kind,
+    prepare: impl FnOnce(&OwnedHandle, u64) -> Result<R, Error>,
+) -> Result<(u64, R), Error> {
     // The object first: a size the job cannot hold fails here and takes no addresses from the
-    // region (an absurd `stack_size` must not burn it).
-    let vmo = OwnedHandle::from_raw(sumi_sys::vmo_create(bytes)?.0);
+    // zone (an absurd `stack_size` must not burn it).
+    let vmo = match kind {
+        Kind::Committed => sumi_sys::vmo_create(bytes)?,
+        Kind::OnTouch => sumi_sys::vmo_create_on_touch(bytes)?,
+    };
+    let vmo = OwnedHandle::from_raw(vmo.0);
     let reused = FREE.with(|free| {
         let i = free.iter().position(|&(size, _)| size == bytes)?;
         Some(free.swap_remove(i).1)
     });
     let at = match reused {
         Some(at) => at,
-        // Relaxed: only the addresses handed out matter, and each is handed out once. `NEXT`
-        // only moves while the mapping and its guard page fit, so it never passes `REGION_END`.
-        None => NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
-                at.checked_add(bytes)?
-                    .checked_add(PAGE)
-                    .filter(|&next| next <= REGION_END)
-            })
-            .map_err(|_| Error::NoMemory)?,
+        None => next_fresh(bytes).ok_or(Error::NoMemory)?,
+    };
+    let prepared = match prepare(&vmo, at) {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            free_range(bytes, at);
+            return Err(e);
+        }
     };
     // The mapping holds the object; the handle closes on return.
     match sumi_sys::vmo_map(vmo.sys(), at, MAP_WRITE) {
-        Ok(_) => Ok(at),
+        Ok(_) => Ok((at, prepared)),
         Err(e) => {
             // Nothing is mapped there: the range is free for the next request of its size.
             free_range(bytes, at);
             Err(e)
         }
+    }
+}
+
+/// Takes `bytes` and a guard page past the zone's last range: their address, or `None` if
+/// the zone is full. The first call picks the zone's random start.
+fn next_fresh(bytes: u64) -> Option<u64> {
+    // Relaxed throughout: only the addresses handed out matter, and each is handed out once.
+    // `NEXT` only moves while the mapping and its guard page fit, so it never passes the end.
+    let mut next = NEXT.load(Ordering::Relaxed);
+    if next == 0 {
+        // Two first calls at once both pick a start; one wins and the other uses it.
+        let start = sumi_abi::layout::random_start(REGION, random_u64());
+        next = match NEXT.compare_exchange(0, start, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => start,
+            Err(theirs) => theirs,
+        };
+    }
+    loop {
+        let end = next
+            .checked_add(bytes)?
+            .checked_add(PAGE)
+            .filter(|&end| end <= REGION_END)?;
+        match NEXT.compare_exchange_weak(next, end, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(next),
+            Err(now) => next = now,
+        }
+    }
+}
+
+/// 8 random bytes from the kernel's generator, for a zone's start (the heap's too). 0, the
+/// zone's base, in the case that cannot happen: the call failing on a buffer of the caller's
+/// own.
+pub(crate) fn random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    match sumi_sys::random_get(&mut bytes) {
+        Ok(()) => u64::from_le_bytes(bytes),
+        Err(_) => 0,
     }
 }
 
@@ -212,20 +359,18 @@ fn free_range(bytes: u64, at: u64) {
 /// Called once, by the main thread, before anything touches a thread-local.
 pub(crate) unsafe fn init_main() -> Result<(), Error> {
     let template = Template::get();
-    let area = map_in_region(template.area_size())?;
-    // SAFETY: `area` was just mapped for this alone, `area_size` bytes.
+    let (area, ()) = map_in_region(template.area_size(), Kind::Committed, |_, _| Ok(()))?;
+    // SAFETY: `area` was just mapped for this alone, `area_size` bytes, committed.
     let tp = unsafe { template.init_area(area) };
     sumi_sys::set_fs_base(tp)
 }
 
-/// The least stack a new thread gets, whatever it asks for: room for `std`'s own start of a
-/// thread and the closure's first frames.
-const MIN_STACK: u64 = 16 * 1024;
-
-/// A new thread's memory: one memory object in [`REGION`] holding its stack, then its
-/// thread-local area. The stack grows down towards the unmapped page below the object, so an
-/// overflow faults there rather than reaching anything mapped; nothing lies above the area
-/// but another unmapped page.
+/// A new thread's memory: one fill-on-touch memory object in the zone holding its stack, then
+/// its thread-local area. The stack grows down towards the unmapped page below the object, so
+/// an overflow faults there rather than reaching anything mapped; nothing lies above the area
+/// but another unmapped page. Only the area's pages are taken at the start (written through
+/// the object); each stack page is taken when the thread first touches it, and a touch its
+/// job has no room for kills the program (invariant M8).
 pub struct ThreadArea {
     /// Where the object is mapped: the bottom of the stack ([`unmap_in_region`]'s address).
     pub base: u64,
@@ -239,22 +384,17 @@ pub struct ThreadArea {
 }
 
 impl ThreadArea {
-    /// Maps a new thread's stack of `stack` bytes (whole pages, at least [`MIN_STACK`]) and
-    /// lays its thread-local area out above it. `NoMemory` when the job has no room, the region
-    /// is full or `stack` is too large to map.
-    pub(crate) fn map(stack: usize) -> Result<ThreadArea, Error> {
+    /// Maps a new thread's stack of `stack` bytes (whole pages; `thread.rs` keeps it within
+    /// `STACK_MIN ..= STACK_MAX`) and lays its thread-local area out above it. `NoMemory` when
+    /// the job has no room for the area or the zone is full.
+    pub(crate) fn map(stack: u64) -> Result<ThreadArea, Error> {
         let template = Template::get();
-        let stack = u64::try_from(stack)
-            .ok()
-            .and_then(|s| s.max(MIN_STACK).checked_next_multiple_of(PAGE))
-            .ok_or(Error::NoMemory)?;
         let bytes = stack
             .checked_add(template.area_size())
             .ok_or(Error::NoMemory)?;
-        let base = map_in_region(bytes)?;
-        // SAFETY: `base + stack ..` is the last `area_size` bytes of the object just mapped
-        // (page-aligned, zeroed), which nothing else knows of yet.
-        let tp = unsafe { template.init_area(base + stack) };
+        let (base, tp) = map_in_region(bytes, Kind::OnTouch, |vmo, at| {
+            template.write_area(vmo, at, stack)
+        })?;
         Ok(ThreadArea {
             base,
             bytes,

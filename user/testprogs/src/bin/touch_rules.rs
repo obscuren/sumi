@@ -99,7 +99,7 @@ const REACH: usize = 8 << 10;
 
 #[unsafe(no_mangle)]
 fn main() -> i64 {
-    // Rule T1 (docs/invariants.md): this program counts its job's frames exactly, and runs
+    // Rule E1 (docs/invariants.md): this program counts its job's frames exactly, and runs
     // one copy with its job at its cap. A stack is charged a page at a time, as it is first
     // touched (invariant M10): the stack is touched here, before any count, so that no later
     // call is charged a stack page (or killed for one) in the middle of a count.

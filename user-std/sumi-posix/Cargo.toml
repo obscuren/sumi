@@ -29,6 +29,8 @@ sumi-proto = { path = "../../crates/sumi-proto" }
 # Without `std` and without its entry point (ruling 75-L5): its heap, panic handler, bootstrap,
 # namespace and file clients, and `vm`.
 sumi-rt = { path = "../../user/sumi-rt", features = ["no-entry"] }
+# `_start`'s relocation of the program itself (`sumi_elf::reloc`, invariant P6).
+sumi-elf = { path = "../../crates/sumi-elf" }
 
 # `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
 # does not know the value.

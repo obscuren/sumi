@@ -260,6 +260,11 @@ pub enum ErrorKind {
     #[error("maximum function call depth exceeded")]
     MaxFunctionCallDepthExceeded,
 
+    /// The task spawner had no room for a function call (Sumi patch 13; see
+    /// [`TaskSpawner::room_for_call`](crate::extensions::TaskSpawner::room_for_call)).
+    #[error("function call refused: {0}")]
+    FunctionCallRefused(std::io::Error),
+
     /// System time error.
     #[error("system time error: {0}")]
     TimeError(#[from] std::time::SystemTimeError),

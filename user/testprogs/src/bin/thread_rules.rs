@@ -154,7 +154,7 @@ static SETTLED: AtomicU64 = AtomicU64::new(0);
 /// anything it does afterwards reaches.
 const REACH: usize = 8 << 10;
 
-/// Touches its stack and counts itself in [`SETTLED`] (rule T1: from then on it takes no
+/// Touches its stack and counts itself in [`SETTLED`] (rule E1: from then on it takes no
 /// frame), then waits on the end in [`PARKED`] until its peer closes; exits with 0.
 extern "C" fn parked(_: usize) -> ! {
     touch_stack(REACH);
@@ -189,7 +189,7 @@ fn limit(ctl: Handle) -> i64 {
         return 2;
     };
     // The test compares the job's usage at `ready` and at `done`, and a stack is charged a page
-    // at a time, as its thread first touches it (invariant M10). Rule T1: `ready` is said only
+    // at a time, as its thread first touches it (invariant M10). Rule E1: `ready` is said only
     // once every thread has touched what it will use of its stack. A thread that has not run
     // yet would be charged its first page, and maybe a page table, after the count was taken.
     touch_stack(REACH);

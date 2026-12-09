@@ -58,11 +58,6 @@ pub(crate) fn install(posix: Posix<Sumi>, tty: Option<Handle>) {
     *POSIX.lock() = Some(posix);
 }
 
-/// Writes `text` to stderr through the process's state (before the C program runs).
-pub(crate) fn say(text: &str) {
-    let _ = __sumi_syscall(1, 2, text.as_ptr() as i64, text.len() as i64, 0, 0, 0);
-}
-
 /// musl's system call hook (`arch/x86_64/syscall_arch.h`): the Linux call `n` with its
 /// arguments, answered by [`Posix::syscall`]. Called before the thread pointer is set (from
 /// `__set_thread_area`), so nothing on this path uses thread-local storage.

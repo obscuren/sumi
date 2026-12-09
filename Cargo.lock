@@ -390,6 +390,8 @@ dependencies = [
 name = "sumi-elf"
 version = "0.1.0"
 dependencies = [
+ "rustc-std-workspace-alloc",
+ "rustc-std-workspace-core",
  "sumi-abi",
 ]
 

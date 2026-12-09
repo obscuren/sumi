@@ -64,8 +64,9 @@
 //!   `Interrupt` sent back it logs `interrupted` (xtask waits for that line) and exits 0.
 //! - `one_heap`: this program links `sumi-rt` (feature `std`), which then has no heap of its
 //!   own: a large block straight from `std`'s heap (`System`) is still given, apart from a
-//!   global allocation and from what `sumi-rt` allocated. With two heaps, both growing from
-//!   `HEAP_BASE`, the second to map there would fail. The case cannot fail on its own: with
+//!   global allocation and from what `sumi-rt` allocated. With two heaps, both in the heap's
+//!   zone (each from its own random page since phase 7.5b; before, both from `HEAP_BASE`), the
+//!   second to map over the first would fail. The case cannot fail on its own: with
 //!   `sumi-rt`'s allocator linked in, this program would abort (101) the first time `std`
 //!   grows its heap, so the boot's `stdrules crashed` line is the real check.
 
@@ -127,7 +128,13 @@ const PATH: &str = "/boot/bin";
 /// The file `fs_reads_boot` and `cwd_relative` read.
 const SERVICES_CONF: &str = "/boot/etc/services.conf";
 
+/// How much of its main stack this program touches first (rule E1, docs/invariants.md): more
+/// than any case goes down, so the frames `join_loop_flat` and `detach_loop_flat` count never
+/// include a main-stack page first touched between their readings.
+const REACH: usize = 256 << 10;
+
 fn main() -> ExitCode {
+    sumi_rt::touch_stack(REACH);
     // SAFETY: no other thread runs yet, so nothing reads the environment meanwhile.
     unsafe { std::env::set_var("PATH", PATH) };
     for (name, case) in CASES {
@@ -472,9 +479,13 @@ const LOOP_THREADS: usize = 256;
 const MEASURED_ROUNDS: usize = 16;
 /// What `detach_loop_flat` allows its usage to grow by: its threads overlap by chance, so a
 /// round may have a few more alive at once than the warm-up had, and those need fresh ranges
-/// (a page table per 2 MiB of them) and handle-table room. A thread that is never reaped keeps
-/// 17 frames or more.
-const DETACH_SLACK_FRAMES: u64 = 4;
+/// and handle-table room. Since phase 7.5b a thread's range is its 2 MiB default stack and its
+/// area, so each fresh one takes one or two page tables of its own (one per 2 MiB of the zone;
+/// the kernel keeps them after an unmap): room for about four more at once than the warm-up
+/// had (rule E1: page tables of fresh ranges are given as a bound). A thread that is never
+/// reaped keeps its thread-local page, the stack pages it touched and its kernel thread
+/// object, which the kernel-byte bound sees.
+const DETACH_SLACK_FRAMES: u64 = 12;
 const DETACH_SLACK_KERNEL_BYTES: u64 = 2 * 4096;
 
 /// The usage of the `job` this program was given (its leaf, where it runs, is below it) once

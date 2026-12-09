@@ -108,6 +108,9 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         {
             return Err(error::ErrorKind::MaxFunctionCallDepthExceeded.into());
         }
+        // Sumi patch 13: the spawner's threads share one budget for their stacks.
+        crate::extensions::TaskSpawner::room_for_call(&self.task_spawner)
+            .map_err(error::ErrorKind::FunctionCallRefused)?;
 
         if tracing::enabled!(target: trace_categories::FUNCTIONS, tracing::Level::DEBUG) {
             let depth = self.call_stack.function_call_depth();
@@ -362,6 +365,76 @@ mod tests {
         drop(script);
         assert_eq!(shell.call_stack.depth(), frames + 2);
 
+        Ok(())
+    }
+
+    /// A spawner with no room for any function call (Sumi patch 13).
+    #[derive(Clone, Default)]
+    struct NoRoom;
+
+    impl crate::extensions::TaskSpawner for NoRoom {
+        fn spawn<F>(&self, future: F) -> crate::tasks::TaskHandle<F::Output>
+        where
+            F: Future + Send + 'static,
+            F::Output: Send + 'static,
+        {
+            crate::extensions::DefaultTaskSpawner.spawn(future)
+        }
+
+        fn spawn_blocking<F>(
+            &self,
+            future: F,
+        ) -> impl Future<Output = crate::tasks::TaskHandle<F::Output>> + Send + use<F>
+        where
+            F: Future + Send + 'static,
+            F::Output: Send + Sync + 'static,
+        {
+            crate::extensions::DefaultTaskSpawner.spawn_blocking(future)
+        }
+
+        fn room_for_call(&self) -> Result<(), std::io::Error> {
+            Err(std::io::Error::other("no room"))
+        }
+    }
+
+    /// A function call the spawner has no room for fails, with status 1 and the spawner's
+    /// reason, and enters nothing; the shell goes on (Sumi patch 13).
+    #[tokio::test]
+    async fn a_call_the_spawner_has_no_room_for_is_refused() -> Result<(), error::Error> {
+        type Cramped = crate::extensions::ShellExtensionsImpl<
+            crate::extensions::DefaultErrorFormatter,
+            crate::extensions::DefaultProcessLauncher,
+            NoRoom,
+        >;
+        let mut shell = crate::Shell::builder_with_extensions::<Cramped>()
+            .profile(crate::ProfileLoadBehavior::Skip)
+            .rc(crate::RcLoadBehavior::Skip)
+            .build()
+            .await?;
+        let params = shell.default_exec_params();
+        let source = crate::SourceInfo::default();
+        let defined = shell.run_string("f() { :; }", &source, &params).await?;
+        assert!(defined.is_success());
+        let f = shell
+            .funcs()
+            .get("f")
+            .cloned()
+            .ok_or_else(|| error::ErrorKind::FunctionNotFound("f".into()))?;
+        let frames = shell.call_stack.depth();
+        let scopes = shell.env.scope_depth();
+
+        let refused = shell.enter_function("f", &f, std::iter::empty()).err();
+        assert_eq!(
+            refused.map(|e| e.to_string()),
+            Some("function call refused: no room".to_string())
+        );
+        assert_eq!(shell.call_stack.depth(), frames);
+        assert_eq!(shell.env.scope_depth(), scopes);
+
+        let _ = shell.run_string("f", &source, &params).await;
+        assert_eq!(shell.last_exit_status(), 1);
+        let result = shell.run_string("true", &source, &params).await?;
+        assert!(result.is_success());
         Ok(())
     }
 }

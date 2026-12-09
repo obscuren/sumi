@@ -1,8 +1,11 @@
 //! Threads: starting, joining, sleeping and yielding, over the kernel's `thread_create`,
 //! `thread_exit` and `wait_one` (`SIG_EXITED`).
 //!
-//! A new thread's stack and thread-local area are one memory object in the port's own region
-//! (`tls::ThreadArea`, plan 7b ruling G11). The thread sets its FS base, runs `std`'s start
+//! A new thread's stack and thread-local area are one fill-on-touch memory object in the
+//! port's own zone (`tls::ThreadArea`, plan 7b ruling G11; fill-on-touch since phase 7.5b Task
+//! 3): its stack is 2 MiB unless the program asks otherwise (as on Linux), at least 64 KiB and
+//! at most 256 MiB (`sumi_abi::layout::STACK_MIN`, `STACK_MAX`: a smaller request is raised, a
+//! larger one refused), and each page is taken only when the thread first touches it. The thread sets its FS base, runs `std`'s start
 //! and the closure, then its thread-local destructors and `rt::thread_cleanup` (as hermit
 //! does), and ends with `thread_exit(0)`. `join` waits for `SIG_EXITED`, after which nothing
 //! runs on the stack, and unmaps the object; its range is mapped again by a later thread
@@ -74,7 +77,25 @@ fn reap() {
     });
 }
 
-pub const DEFAULT_MIN_STACK_SIZE: usize = 64 * 1024;
+/// A thread's stack unless the program asks otherwise: 2 MiB, as on Linux. Fill-on-touch, so
+/// a thread pays only for what it touches.
+pub const DEFAULT_MIN_STACK_SIZE: usize = 2 << 20;
+
+/// A thread's stack in whole pages: `stack` raised to [`STACK_MIN`] and rounded up to a page;
+/// `InvalidInput` over [`STACK_MAX`] (spec §3: a stack is never clamped down).
+///
+/// [`STACK_MIN`]: sumi_abi::layout::STACK_MIN
+/// [`STACK_MAX`]: sumi_abi::layout::STACK_MAX
+fn stack_size(stack: usize) -> io::Result<u64> {
+    use sumi_abi::layout::{STACK_MAX, STACK_MIN};
+    match u64::try_from(stack) {
+        Ok(stack) if stack <= STACK_MAX => Ok(stack.max(STACK_MIN).next_multiple_of(4096)),
+        _ => Err(io::const_error!(
+            io::ErrorKind::InvalidInput,
+            "a thread's stack may be at most 256 MiB"
+        )),
+    }
+}
 
 /// What a new thread is given: `std`'s start of it and its thread pointer.
 struct Start {
@@ -84,13 +105,15 @@ struct Start {
 
 impl Thread {
     /// Starts a thread with a stack of at least `stack` bytes running `init`, after reaping
-    /// the detached threads that have ended.
+    /// the detached threads that have ended. `InvalidInput` for a stack over 256 MiB;
+    /// `OutOfMemory` when the job has no room for the thread's start.
     ///
     /// # Safety
     ///
     /// `std`'s interface: see `thread::Builder::spawn_unchecked`. Nothing `init` refers to is
     /// used after `join` returns: the thread has ended by then.
     pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
+        let stack = stack_size(stack)?;
         reap();
         let area = ThreadArea::map(stack).map_err(error)?;
         let start = Box::into_raw(Box::new(Start { init, tp: area.tp }));

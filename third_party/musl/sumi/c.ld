@@ -1,78 +1,79 @@
-/* Linker script for Sumi's C programs (static, non-PIE; rulings 75-L1, 75-L2), passed by xtask
- * (`xtask/src/c.rs`) with `-T`. Sumi's change, not musl's: musl has no linker script.
+/* Linker script for Sumi's C programs, passed by xtask (`xtask/src/c.rs`) with `-T`: position-
+ * independent, self-contained files (static-pie: `ET_DYN` with no interpreter), as
+ * `user/sumi-rt/user.ld` makes the `no_std` programs and
+ * `third_party/rust-std-sumi/user-std.ld` the `std` ones (phase 7.5b Task 4). Sumi's change,
+ * not musl's: musl has no linker script. The kernel places each program at a random base and
+ * `sumi-posix`'s `_start` applies its relocations before any other code runs
+ * (`user-std/sumi-posix/src/start.rs`, `sumi_elf::reloc`, invariant P6).
  *
- * It is `third_party/rust-std-sumi/user-std.ld` (base 0x400000, the thread-local storage
- * template in a `PT_TLS` segment), plus what musl's start needs of a static program:
- *   - the ELF header and the program headers mapped, at the start of the text segment
- *     (`FILEHDR PHDRS`), with a `PT_PHDR` saying where: `_start` gives musl `AT_PHDR`
- *     (`&__ehdr_start + e_phoff`), and musl's `__init_tls` finds `PT_TLS` through it;
- *   - `.init_array` and `.fini_array` kept, with the symbols musl's `__libc_start_init` and
- *     `exit` walk (`__init_array_start` .. `__init_array_end`, and the same for `fini`).
+ * No PHDRS: the linker makes the program headers itself (`PT_PHDR`, the `PT_LOAD`s, `PT_TLS`,
+ * `PT_DYNAMIC`, `PT_GNU_RELRO`, `PT_GNU_STACK`). Addresses count from 0 and the file's own
+ * headers are part of the first segment, so `__ehdr_start` is the load base: `_start` gives
+ * musl `AT_PHDR` (`__ehdr_start + e_phoff`), and musl's `static_init_tls` finds the base through
+ * `PT_DYNAMIC` and `_DYNAMIC` and `PT_TLS` through the headers. (Rulings 75-L1, the fixed-address
+ * link, and 75-L2, a script that mapped the headers by hand, are gone.)
  *
- * Intermediate (owner, 2026-12-09): a dynamic loader (PIE, `ET_DYN`, relocations) replaces
- * this static, fixed-address link before phase 7.6. */
+ * The sections, in the one order the three scripts share (pre-flight A5; why each change of
+ * permissions starts a page is said in `user.ld`):
+ *
+ *   R    the headers, the dynamic symbol and relocation tables, the read-only data
+ *   R-X  the code
+ *   RW-  the thread-local template, the constructor tables and what the relocator writes
+ *        (the RELRO run)
+ *   RW-  the data
+ *
+ * What musl's start needs of a static program beyond that: `.init_array` and `.fini_array`
+ * kept (`KEEP`: the link drops unused sections) with the symbols musl's `__libc_start_init` and
+ * `exit` walk (`__init_array_start` .. `__init_array_end`, and the same for `fini`). A section
+ * missing from this list is placed by the linker's own rule; the build checks what came out
+ * (`xtask/src/pie.rs`).
+ */
 ENTRY(_start)
-
-PHDRS
-{
-    phdr   PT_PHDR PHDRS;               /* where the program headers are (AT_PHDR) */
-    text   PT_LOAD FILEHDR PHDRS FLAGS(5); /* R-X, from file offset 0 */
-    rodata PT_LOAD FLAGS(4);            /* R-- */
-    data   PT_LOAD FLAGS(6);            /* RW- */
-    tls    PT_TLS  FLAGS(4);            /* R-- */
-}
 
 SECTIONS
 {
-    . = 0x400000 + SIZEOF_HEADERS;
+    . = SIZEOF_HEADERS;
 
-    .text : {
-        *(.text .text.*)
-    } :text
+    .dynsym   : { *(.dynsym) }
+    .gnu.hash : { *(.gnu.hash) }
+    .hash     : { *(.hash) }
+    .dynstr   : { *(.dynstr) }
+    .rela.dyn : { *(.rela.dyn) }
+    .relr.dyn : { *(.relr.dyn) }
+    .rodata   : { *(.rodata .rodata.*) }
 
     . = ALIGN(4096);
-    .rodata : {
-        *(.rodata .rodata.*)
-    } :rodata
+    .text : { *(.text .text.*) }
 
     . = ALIGN(4096);
-    .data : {
-        *(.data .data.*)
-        *(.got .got.*)
-    } :data
-
-    .init_array : {
+    .tdata        : { *(.tdata .tdata.*) }
+    .tbss         : {
+        *(.tbss .tbss.*)
+        *(.tcommon)
+    }
+    .init_array   : {
         PROVIDE_HIDDEN(__init_array_start = .);
         KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
         KEEP(*(.init_array))
         PROVIDE_HIDDEN(__init_array_end = .);
-    } :data
-
-    .fini_array : {
+    }
+    .fini_array   : {
         PROVIDE_HIDDEN(__fini_array_start = .);
         KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
         KEEP(*(.fini_array))
         PROVIDE_HIDDEN(__fini_array_end = .);
-    } :data
+    }
+    .data.rel.ro  : { *(.data.rel.ro .data.rel.ro.*) }
+    .dynamic      : { *(.dynamic) }
+    .got          : { *(.got) }
+    .got.plt      : { *(.got.plt) }
 
-    .tdata : {
-        __tdata_start = .;
-        *(.tdata .tdata.*)
-        __tdata_end = .;
-    } :data :tls
-
-    .tbss : {
-        *(.tbss .tbss.*)
-        *(.tcommon)
-        __tbss_end = .;
-    } :data :tls
-
-    __tls_align = MAX(ALIGNOF(.tdata), ALIGNOF(.tbss));
-
-    .bss : {
+    . = ALIGN(4096);
+    .data : { *(.data .data.*) }
+    .bss  : {
         *(.bss .bss.*)
         *(COMMON)
-    } :data
+    }
 
     /DISCARD/ : {
         *(.eh_frame*)
