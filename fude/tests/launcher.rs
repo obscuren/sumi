@@ -8,7 +8,7 @@ use brush_builtins::ShellBuilderExt as _;
 use brush_core::ExecutionResult;
 use brush_core::extensions::{DefaultErrorFormatter, ProcessLauncher, ShellExtensionsImpl};
 use brush_core::processes::{ChildProcess, LaunchRequest};
-use fude::launcher::{LaunchKind, LaunchLog, FudeLauncher};
+use fude::launcher::{FudeLauncher, LaunchKind, LaunchLog};
 
 /// Starts nothing: counts the requests it gets, and reports each "process"
 /// as exiting with 7.
@@ -53,7 +53,11 @@ async fn external_commands_are_recorded_and_handed_on() {
     let (log, fake, status) = run("./prog a 'b c'; echo builtin >/dev/null; ./other").await;
 
     let records = log.records();
-    assert_eq!(records.len(), 2, "the echo builtin launches nothing: {records:?}");
+    assert_eq!(
+        records.len(),
+        2,
+        "the echo builtin launches nothing: {records:?}"
+    );
     assert_eq!(records[0].kind, LaunchKind::Spawn);
     assert_eq!(records[0].program.to_str(), Some("./prog"));
     assert_eq!(records[0].argv0, "./prog");

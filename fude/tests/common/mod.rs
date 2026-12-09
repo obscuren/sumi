@@ -11,9 +11,15 @@ pub type Host = ShellExtensionsImpl<DefaultErrorFormatter, DefaultProcessLaunche
 
 /// An interactive Fude shell, ready for the editor.
 pub async fn shell() -> brush_interactive::ShellRef<Host> {
-    let shell = build_shell::<Host>(&ShellOptions { interactive: true, ..Default::default() }, DefaultProcessLauncher)
-        .await
-        .unwrap();
+    let shell = build_shell::<Host>(
+        &ShellOptions {
+            interactive: true,
+            ..Default::default()
+        },
+        DefaultProcessLauncher,
+    )
+    .await
+    .unwrap();
     Arc::new(tokio::sync::Mutex::new(shell))
 }
 
@@ -21,7 +27,10 @@ pub async fn shell() -> brush_interactive::ShellRef<Host> {
 pub async fn run(shell: &brush_interactive::ShellRef<Host>, script: &str) {
     let mut s = shell.lock().await;
     let params = s.default_exec_params();
-    let _ = s.run_string(script, &brush_core::SourceInfo::default(), &params).await.unwrap();
+    let _ = s
+        .run_string(script, &brush_core::SourceInfo::default(), &params)
+        .await
+        .unwrap();
 }
 
 /// Removes ANSI colour escapes.

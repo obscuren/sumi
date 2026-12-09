@@ -2,7 +2,9 @@
 
 use std::io::Write as _;
 
-use brush_core::builtins::{self, ContentOptions, ContentType, Invocation, Registration, UsageError};
+use brush_core::builtins::{
+    self, ContentOptions, ContentType, Invocation, Registration, UsageError,
+};
 use brush_core::{ExecutionContext, ExecutionResult, ShellExtensions};
 
 use crate::narrow::{self, ONLY_VAR, Rule, SharedPolicy, quote, split_only};
@@ -14,7 +16,11 @@ pub trait HasPolicy {
 }
 
 fn words(invocation: Invocation<'_>) -> Vec<String> {
-    invocation.into_args().iter().map(ToString::to_string).collect()
+    invocation
+        .into_args()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
 }
 
 fn policy<SE: ShellExtensions>(context: &ExecutionContext<'_, SE>) -> SharedPolicy
@@ -42,14 +48,18 @@ macro_rules! words_builtin {
                 _options: &ContentOptions,
             ) -> Result<String, brush_core::Error> {
                 Ok(match content_type {
-                    ContentType::DetailedHelp | ContentType::ManPage => format!("{}\n\n{}\n", $usage, $help),
+                    ContentType::DetailedHelp | ContentType::ManPage => {
+                        format!("{}\n\n{}\n", $usage, $help)
+                    }
                     ContentType::ShortUsage => format!("{}\n", $usage),
                     ContentType::ShortDescription => format!("{name} - {}\n", $short),
                 })
             }
 
             fn parse(invocation: Invocation<'_>) -> Result<Self, UsageError> {
-                Ok(Self { args: words(invocation) })
+                Ok(Self {
+                    args: words(invocation),
+                })
             }
         }
     };
@@ -94,7 +104,10 @@ where
 {
     type Error = brush_core::Error;
 
-    async fn execute(self, context: ExecutionContext<'_, SE>) -> Result<ExecutionResult, Self::Error> {
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
         let (what, cmd) = match split_only(&self.args) {
             Ok(split) => split,
             Err(e) => {
@@ -112,7 +125,11 @@ where
             }
         };
         if let Some(missing) = n.folders.iter().find(|f| !f.is_dir()) {
-            writeln!(context.stderr(), "only: {}: no such folder", missing.display())?;
+            writeln!(
+                context.stderr(),
+                "only: {}: no such folder",
+                missing.display()
+            )?;
             return Ok(status(2));
         }
         #[cfg(not(target_os = "sumi"))]
@@ -134,7 +151,10 @@ where
             cmd.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ")
         );
         let source = context.shell.call_stack().current_pos_as_source_info();
-        context.shell.run_string(script, &source, &context.params).await
+        context
+            .shell
+            .run_string(script, &source, &context.params)
+            .await
     }
 }
 
@@ -144,7 +164,10 @@ where
 {
     type Error = brush_core::Error;
 
-    async fn execute(self, context: ExecutionContext<'_, SE>) -> Result<ExecutionResult, Self::Error> {
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
         let Some(first) = self.args.first() else {
             writeln!(context.stderr(), "usage: reach <command> [args...]")?;
             return Ok(status(2));
@@ -169,7 +192,10 @@ where
                 }
             }
             Ok(None) => {
-                writeln!(context.stdout(), "{first}: everything your account can reach (no rule)")?;
+                writeln!(
+                    context.stdout(),
+                    "{first}: everything your account can reach (no rule)"
+                )?;
             }
             Err(e) => {
                 writeln!(context.stderr(), "reach: {e}")?;
@@ -186,7 +212,10 @@ where
 {
     type Error = brush_core::Error;
 
-    async fn execute(self, context: ExecutionContext<'_, SE>) -> Result<ExecutionResult, Self::Error> {
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
         let policy = policy(&context);
         match self.args.as_slice() {
             [] => {
@@ -198,7 +227,9 @@ where
             [name] => {
                 let items = narrow::lock(&policy).profiles().get(name).cloned();
                 match items {
-                    Some(items) => writeln!(context.stdout(), "profile {name} = {}", items.join(" "))?,
+                    Some(items) => {
+                        writeln!(context.stdout(), "profile {name} = {}", items.join(" "))?
+                    }
                     None => {
                         writeln!(context.stderr(), "profile: no profile {name}")?;
                         return Ok(status(1));
@@ -209,7 +240,10 @@ where
                 narrow::lock(&policy).set_profile(name, items.to_vec());
             }
             _ => {
-                writeln!(context.stderr(), "usage: profile [<name> [= <folder|net|@profile>...]]")?;
+                writeln!(
+                    context.stderr(),
+                    "usage: profile [<name> [= <folder|net|@profile>...]]"
+                )?;
                 return Ok(status(2));
             }
         }
@@ -223,12 +257,20 @@ where
 {
     type Error = brush_core::Error;
 
-    async fn execute(self, context: ExecutionContext<'_, SE>) -> Result<ExecutionResult, Self::Error> {
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
         let policy = policy(&context);
         if self.args.is_empty() {
             let p = narrow::lock(&policy);
             for r in p.rules() {
-                writeln!(context.stdout(), "always {} = {}", r.commands.join(" "), r.items.join(" "))?;
+                writeln!(
+                    context.stdout(),
+                    "always {} = {}",
+                    r.commands.join(" "),
+                    r.items.join(" ")
+                )?;
             }
             return Ok(status(0));
         }
@@ -251,7 +293,10 @@ where
                 Ok(status(0))
             }
             _ => {
-                writeln!(context.stderr(), "usage: always <command>... = <folder|net|@profile>...")?;
+                writeln!(
+                    context.stderr(),
+                    "usage: always <command>... = <folder|net|@profile>..."
+                )?;
                 Ok(status(2))
             }
         }

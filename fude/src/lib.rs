@@ -129,7 +129,12 @@ async fn build_shell_with<SE: brush_core::ShellExtensions>(
         .shell_version(env!("CARGO_PKG_VERSION").to_string())
         .process_launcher(launcher)
         .default_builtins(brush_builtins::BuiltinSet::BashMode)
-        .builtins(extra.into_iter().chain([completions::registration::<SE>()]).collect::<Vec<_>>())
+        .builtins(
+            extra
+                .into_iter()
+                .chain([completions::registration::<SE>()])
+                .collect::<Vec<_>>(),
+        )
         .maybe_max_function_call_depth(FUNCTION_DEPTH_MAX)
         .build()
         .await?;

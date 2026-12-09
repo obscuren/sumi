@@ -29,7 +29,9 @@ impl<SE: brush_core::ShellExtensions> HistorySearch<SE> {
 
 impl<SE: brush_core::ShellExtensions> reedline::Completer for HistorySearch<SE> {
     fn complete(&mut self, line: &str, _pos: usize) -> reedline::CompletionResult {
-        let folder = with_shell(&self.shell, |s| s.working_dir().to_string_lossy().into_owned());
+        let folder = with_shell(&self.shell, |s| {
+            s.working_dir().to_string_lossy().into_owned()
+        });
         let found = self
             .history
             .lock()
@@ -49,7 +51,10 @@ impl<SE: brush_core::ShellExtensions> reedline::Completer for HistorySearch<SE> 
                     style: None,
                     extra: None,
                     // Replaces the whole line.
-                    span: reedline::Span { start: 0, end: line.len() },
+                    span: reedline::Span {
+                        start: 0,
+                        end: line.len(),
+                    },
                     match_indices: None,
                     display_override: None,
                     append_whitespace: false,

@@ -14,7 +14,10 @@ use crate::style::term::{DIM, TEAL};
 /// The suggestion a completion gives for `line`: the rest of the first
 /// candidate, if it extends the word being completed.
 #[must_use]
-pub fn completion_hint(line: &str, completions: &brush_core::completion::Completions) -> Option<String> {
+pub fn completion_hint(
+    line: &str,
+    completions: &brush_core::completion::Completions,
+) -> Option<String> {
     let start = completions.insertion_index;
     let end = start.checked_add(completions.delete_count)?;
     let token = line.get(start..end)?;
@@ -52,7 +55,12 @@ pub fn markers(line: &str, policy: &Policy) -> String {
 impl<SE: brush_core::ShellExtensions> FudeHinter<SE> {
     /// A hinter for `shell`, suggesting from `history`.
     pub const fn new(shell: ShellRef<SE>, history: Arc<Mutex<History>>) -> Self {
-        Self { shell, history, policy: None, current: String::new() }
+        Self {
+            shell,
+            history,
+            policy: None,
+            current: String::new(),
+        }
     }
 
     /// Also shows the `◇` marker for narrowed commands, from `policy`.
@@ -128,7 +136,9 @@ impl<SE: brush_core::ShellExtensions> reedline::Hinter for FudeHinter<SE> {
         // The hint up to and including the next word.
         let s = &self.current;
         let start = s.len() - s.trim_start().len();
-        let end = s[start..].find(char::is_whitespace).map_or(s.len(), |i| start + i);
+        let end = s[start..]
+            .find(char::is_whitespace)
+            .map_or(s.len(), |i| start + i);
         s[..end].to_owned()
     }
 }

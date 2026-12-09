@@ -29,7 +29,10 @@ pub fn lines_for(rows: u16) -> usize {
 #[must_use]
 pub fn binding() -> reedline::ReedlineEvent {
     use reedline::ReedlineEvent;
-    ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::ExecuteHostCommand(PEEK_COMMAND.to_owned())])
+    ReedlineEvent::Multiple(vec![
+        ReedlineEvent::Esc,
+        ReedlineEvent::ExecuteHostCommand(PEEK_COMMAND.to_owned()),
+    ])
 }
 
 /// What peek prints, from the cursor in the line being edited: down past the
@@ -52,7 +55,11 @@ pub fn render(c: &Captured) -> String {
         s.push_str("\r\n");
     }
     let footer = if c.timed_out {
-        Some(format!("{}── still running after {} s; stopped ──{RESET}", dim(), PEEK_TIMEOUT.as_secs()))
+        Some(format!(
+            "{}── still running after {} s; stopped ──{RESET}",
+            dim(),
+            PEEK_TIMEOUT.as_secs()
+        ))
     } else if c.truncated {
         Some(format!("{}── more output not shown ──{RESET}", dim()))
     } else {

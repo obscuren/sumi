@@ -73,7 +73,11 @@ pub fn git_branch(dir: &Path) -> Option<String> {
             // A worktree or submodule: `.git` names the real git dir.
             let text = std::fs::read_to_string(&dotgit).ok()?;
             let gitdir = PathBuf::from(text.strip_prefix("gitdir:")?.trim());
-            let gitdir = if gitdir.is_relative() { cur.join(gitdir) } else { gitdir };
+            let gitdir = if gitdir.is_relative() {
+                cur.join(gitdir)
+            } else {
+                gitdir
+            };
             std::fs::read_to_string(gitdir.join("HEAD")).ok()
         } else {
             None
@@ -109,7 +113,11 @@ pub fn info<SE: ShellExtensions>(shell: &brush_core::Shell<SE>) -> PromptInfo {
         host,
         path: shell.tilde_shorten(cwd.to_string_lossy().into_owned()),
         status: shell.last_exit_status(),
-        git_branch: if var_on(shell, "FUDE_PROMPT_GIT") { git_branch(cwd) } else { None },
+        git_branch: if var_on(shell, "FUDE_PROMPT_GIT") {
+            git_branch(cwd)
+        } else {
+            None
+        },
         show_status: var_on(shell, "FUDE_PROMPT_STATUS"),
     }
 }
@@ -123,7 +131,10 @@ fn host_name<SE: ShellExtensions>(_: &brush_core::Shell<SE>) -> Option<String> {
 
 #[cfg(target_os = "sumi")]
 fn host_name<SE: ShellExtensions>(shell: &brush_core::Shell<SE>) -> Option<String> {
-    shell.env_str("HOSTNAME").map(|h| h.into_owned()).filter(|h| !h.is_empty())
+    shell
+        .env_str("HOSTNAME")
+        .map(|h| h.into_owned())
+        .filter(|h| !h.is_empty())
 }
 
 /// Composes the prompt: the output of the user's `prompt` function if there is

@@ -25,7 +25,9 @@ pub struct History {
 }
 
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n")
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
 }
 
 fn unescape(s: &str) -> String {
@@ -70,10 +72,16 @@ impl History {
             .lines()
             .filter_map(|l| {
                 let (folder, command) = l.split_once('\t')?;
-                Some(Entry { command: unescape(command), folder: unescape(folder) })
+                Some(Entry {
+                    command: unescape(command),
+                    folder: unescape(folder),
+                })
             })
             .collect();
-        Self { entries, file: Some(path) }
+        Self {
+            entries,
+            file: Some(path),
+        }
     }
 
     /// All entries, oldest first.
@@ -89,15 +97,26 @@ impl History {
         if command.trim().is_empty() {
             return;
         }
-        if self.entries.last().is_some_and(|e| e.command == command && e.folder == folder) {
+        if self
+            .entries
+            .last()
+            .is_some_and(|e| e.command == command && e.folder == folder)
+        {
             return;
         }
-        let entry = Entry { command: command.to_owned(), folder: folder.to_owned() };
+        let entry = Entry {
+            command: command.to_owned(),
+            folder: folder.to_owned(),
+        };
         if let Some(path) = &self.file {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
                 let _ = writeln!(f, "{}\t{}", escape(&entry.folder), escape(&entry.command));
             }
         }
@@ -177,14 +196,19 @@ impl History {
     #[must_use]
     pub fn search(&self, query: &str, folder: &str, limit: usize) -> Vec<Found> {
         let n = self.entries.len().max(1);
-        let mut best: std::collections::HashMap<&str, (i64, usize, &str)> = std::collections::HashMap::new();
+        let mut best: std::collections::HashMap<&str, (i64, usize, &str)> =
+            std::collections::HashMap::new();
         for (i, e) in self.entries.iter().enumerate() {
-            let Some(s) = fuzzy_score(query.trim(), &e.command) else { continue };
+            let Some(s) = fuzzy_score(query.trim(), &e.command) else {
+                continue;
+            };
             let here = if e.folder == folder { 100 } else { 0 };
             // Up to 30 points for being recent.
             let recent = i64::try_from(i * 30 / n).unwrap_or(30);
             let total = s + here + recent;
-            let slot = best.entry(e.command.as_str()).or_insert((total, i, e.folder.as_str()));
+            let slot = best
+                .entry(e.command.as_str())
+                .or_insert((total, i, e.folder.as_str()));
             if total > slot.0 || (total == slot.0 && i > slot.1) {
                 *slot = (total, i, e.folder.as_str());
             }
@@ -194,7 +218,10 @@ impl History {
         found
             .into_iter()
             .take(limit)
-            .map(|(c, (_, _, f))| Found { command: c.to_owned(), folder: f.to_owned() })
+            .map(|(c, (_, _, f))| Found {
+                command: c.to_owned(),
+                folder: f.to_owned(),
+            })
             .collect()
     }
 }

@@ -74,7 +74,11 @@ impl Narrowing {
             _ => return None,
         };
         let folders = lines
-            .map(|line| unescape(line).filter(|p| is_plain_absolute(p)).map(PathBuf::from))
+            .map(|line| {
+                unescape(line)
+                    .filter(|p| is_plain_absolute(p))
+                    .map(PathBuf::from)
+            })
             .collect::<Option<Vec<_>>>()?;
         Some(Self { folders, net })
     }
@@ -98,7 +102,9 @@ impl Narrowing {
                 kept.push(path);
             }
         }
-        kept.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+        kept.iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
     }
 
     /// What a view for it holds, in one line: `◇ /boot /svc/accounts /a +terminal`.
@@ -176,7 +182,11 @@ pub fn lock(p: &SharedPolicy) -> std::sync::MutexGuard<'_, Policy> {
 /// Joins `path` to `base` and removes `.` and `..` without touching the disk.
 #[must_use]
 pub fn absolute(base: &Path, path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() { path.to_owned() } else { base.join(path) };
+    let joined = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        base.join(path)
+    };
     let mut out = PathBuf::new();
     for c in joined.components() {
         match c {
@@ -197,7 +207,9 @@ pub fn absolute(base: &Path, path: &Path) -> PathBuf {
 /// When there is no `--` or no command after it.
 pub fn split_only(args: &[String]) -> Result<(&[String], &[String]), String> {
     let Some(dd) = args.iter().position(|a| a == "--") else {
-        return Err(String::from("usage: only <folders|net|@profile>... -- <command> [args...]"));
+        return Err(String::from(
+            "usage: only <folders|net|@profile>... -- <command> [args...]",
+        ));
     };
     let (what, rest) = (&args[..dd], &args[dd + 1..]);
     if rest.is_empty() {
@@ -246,8 +258,14 @@ impl Policy {
     /// The rule for a command (by name, or the last part of its path).
     #[must_use]
     pub fn rule_for(&self, command: &str) -> Option<&Rule> {
-        let name = Path::new(command).file_name().and_then(|n| n.to_str()).unwrap_or(command);
-        self.rules.iter().rev().find(|r| r.commands.iter().any(|c| c == name))
+        let name = Path::new(command)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(command);
+        self.rules
+            .iter()
+            .rev()
+            .find(|r| r.commands.iter().any(|c| c == name))
     }
 
     /// Resolves items (`net`, `@profile`, folders) against `cwd`.
@@ -297,19 +315,31 @@ impl Policy {
     /// # Errors
     ///
     /// For a malformed `only` or a bad profile.
-    pub fn reach(&self, words: &[String], cwd: &Path) -> Result<Option<(String, Narrowing, String)>, String> {
+    pub fn reach(
+        &self,
+        words: &[String],
+        cwd: &Path,
+    ) -> Result<Option<(String, Narrowing, String)>, String> {
         let Some(first) = words.first() else {
             return Ok(None);
         };
         if first == "only" {
             let (what, cmd) = split_only(&words[1..])?;
             let n = self.resolve(what, cwd)?;
-            return Ok(Some((cmd[0].clone(), n, format!("only {}", what.join(" ")))));
+            return Ok(Some((
+                cmd[0].clone(),
+                n,
+                format!("only {}", what.join(" ")),
+            )));
         }
         match self.rule_for(first) {
             Some(rule) => {
                 let n = self.resolve(&rule.items, cwd)?;
-                let why = format!("rule: always {} = {}", rule.commands.join(" "), rule.items.join(" "));
+                let why = format!(
+                    "rule: always {} = {}",
+                    rule.commands.join(" "),
+                    rule.items.join(" ")
+                );
                 Ok(Some((first.clone(), n, why)))
             }
             None => Ok(None),
@@ -343,7 +373,9 @@ impl Policy {
 #[must_use]
 pub fn quote(word: &str) -> String {
     if !word.is_empty()
-        && word.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c))
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c))
     {
         return word.to_owned();
     }

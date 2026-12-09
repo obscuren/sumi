@@ -27,14 +27,18 @@ impl Fake {
     /// The value of `name` in the environment of each launch.
     fn values(&self, name: &str) -> Vec<Option<String>> {
         let env = self.env.lock().unwrap();
-        env.iter().map(|e| e.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())).collect()
+        env.iter()
+            .map(|e| e.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()))
+            .collect()
     }
 }
 
 impl ProcessLauncher for Fake {
     fn spawn(&self, request: LaunchRequest) -> Result<ChildProcess, std::io::Error> {
         self.env.lock().unwrap().push(request.env.clone());
-        Ok(ChildProcess::from_future(std::future::ready(Ok(ExecutionResult::new(0)))))
+        Ok(ChildProcess::from_future(std::future::ready(Ok(
+            ExecutionResult::new(0),
+        ))))
     }
 }
 
@@ -60,13 +64,19 @@ impl T {
     async fn with_launcher(f: impl FnOnce(FudeLauncher<Fake>) -> FudeLauncher<Fake>) -> Self {
         let fake = Fake::default();
         let launcher = f(FudeLauncher::new(fake.clone(), LaunchLog::default(), false));
-        let mut shell = fude::build_fude_shell::<Host>(&fude::ShellOptions::default(), launcher.clone())
-            .await
-            .unwrap();
+        let mut shell =
+            fude::build_fude_shell::<Host>(&fude::ShellOptions::default(), launcher.clone())
+                .await
+                .unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("project")).unwrap();
         shell.set_working_dir(dir.path()).unwrap();
-        Self { shell, launcher, fake, dir }
+        Self {
+            shell,
+            launcher,
+            fake,
+            dir,
+        }
     }
 
     fn cwd(&self) -> PathBuf {
@@ -78,8 +88,12 @@ impl T {
         let out = self.dir.path().join("out");
         let err = self.dir.path().join("err");
         let f = |p: &PathBuf| OpenFile::File(Arc::new(std::fs::File::create(p).unwrap()));
-        self.shell.open_files_mut().set_fd(OpenFiles::STDOUT_FD, f(&out));
-        self.shell.open_files_mut().set_fd(OpenFiles::STDERR_FD, f(&err));
+        self.shell
+            .open_files_mut()
+            .set_fd(OpenFiles::STDOUT_FD, f(&out));
+        self.shell
+            .open_files_mut()
+            .set_fd(OpenFiles::STDERR_FD, f(&err));
         let params = self.shell.default_exec_params();
         let _ = self
             .shell
@@ -112,11 +126,18 @@ async fn only_gives_what_is_listed_and_says_it_is_not_enforced() {
     let cwd = t.cwd();
     assert_eq!(
         l[0].narrowing,
-        Some(Narrowing { folders: vec![cwd.clone(), cwd.join("project")], net: true })
+        Some(Narrowing {
+            folders: vec![cwd.clone(), cwd.join("project")],
+            net: true
+        })
     );
     assert!(!l[0].by_rule);
     // Fude's marker variable never reaches the program.
-    assert!(!t.fake.env.lock().unwrap()[0].iter().any(|(n, _)| n.starts_with("__FUDE")));
+    assert!(
+        !t.fake.env.lock().unwrap()[0]
+            .iter()
+            .any(|(n, _)| n.starts_with("__FUDE"))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -134,7 +155,10 @@ async fn only_reaches_programs_started_by_functions() {
     t.run("f() { ./inner; }; only project -- f").await;
     let l = t.launches();
     assert_eq!(l.len(), 1);
-    assert_eq!(l[0].narrowing.as_ref().unwrap().folders, [t.cwd().join("project")]);
+    assert_eq!(
+        l[0].narrowing.as_ref().unwrap().folders,
+        [t.cwd().join("project")]
+    );
     // Outside `only`, the same function's program is not narrowed.
     t.run("f").await;
     assert_eq!(t.launches()[1].narrowing, None);
@@ -159,7 +183,8 @@ async fn only_refuses_bad_input_and_runs_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn profiles_name_sets_and_can_nest() {
     let mut t = T::new().await;
-    t.run("profile web = net\nprofile claude = project @web").await;
+    t.run("profile web = net\nprofile claude = project @web")
+        .await;
     let (_, out, _) = t.run("profile").await;
     assert_eq!(out, "profile claude = project @web\nprofile web = net\n");
     let (_, out, _) = t.run("profile claude").await;
@@ -167,7 +192,13 @@ async fn profiles_name_sets_and_can_nest() {
 
     t.run("only @claude -- ./prog").await;
     let n = t.launches()[0].narrowing.clone().unwrap();
-    assert_eq!(n, Narrowing { folders: vec![t.cwd().join("project")], net: true });
+    assert_eq!(
+        n,
+        Narrowing {
+            folders: vec![t.cwd().join("project")],
+            net: true
+        }
+    );
 
     let (code, _, err) = t.run("profile loop = @loop; only @loop -- ./prog").await;
     assert_eq!(code, 2);
@@ -184,7 +215,13 @@ async fn always_rules_narrow_matching_commands_and_say_so() {
     let l = t.launches();
     assert_eq!(l.len(), 3);
     for rec in &l[..2] {
-        assert_eq!(rec.narrowing, Some(Narrowing { folders: vec![t.cwd()], net: false }));
+        assert_eq!(
+            rec.narrowing,
+            Some(Narrowing {
+                folders: vec![t.cwd()],
+                net: false
+            })
+        );
         assert!(rec.by_rule);
     }
     assert_eq!(l[2].narrowing, None);
@@ -222,11 +259,21 @@ async fn reach_shows_what_a_command_would_get() {
     t.run("always npm = . net").await;
     let (_, out, _) = t.run("reach npm install").await;
     let cwd = t.cwd().display().to_string();
-    assert!(out.starts_with(&format!("npm: ◇ {cwd} net +terminal  (rule: always npm = . net)\n")), "{out}");
+    assert!(
+        out.starts_with(&format!(
+            "npm: ◇ {cwd} net +terminal  (rule: always npm = . net)\n"
+        )),
+        "{out}"
+    );
     assert!(out.contains("not enforced on this host"));
 
     let (_, out, _) = t.run("reach only project -- claude").await;
-    assert!(out.starts_with(&format!("claude: ◇ {cwd}/project +terminal  (only project)\n")), "{out}");
+    assert!(
+        out.starts_with(&format!(
+            "claude: ◇ {cwd}/project +terminal  (only project)\n"
+        )),
+        "{out}"
+    );
     // reach launches nothing.
     assert!(t.launches().is_empty());
 }
@@ -234,16 +281,25 @@ async fn reach_shows_what_a_command_would_get() {
 #[test]
 fn the_line_marks_narrowed_commands() {
     let mut p = Policy::default();
-    p.add_rule(fude::narrow::Rule { commands: vec!["npm".into(), "npx".into()], items: vec![".".into()] });
+    p.add_rule(fude::narrow::Rule {
+        commands: vec!["npm".into(), "npx".into()],
+        items: vec![".".into()],
+    });
     assert_eq!(fude::editor::markers("npm install", &p), "◇ .");
-    assert_eq!(fude::editor::markers("ls | npx foo && only ~/p net -- claude", &p), "◇ .  ◇ ~/p net");
+    assert_eq!(
+        fude::editor::markers("ls | npx foo && only ~/p net -- claude", &p),
+        "◇ .  ◇ ~/p net"
+    );
     assert_eq!(fude::editor::markers("only -- sh", &p), "◇ terminal only");
     assert_eq!(fude::editor::markers("ls -l", &p), "");
 }
 
 #[test]
 fn narrowing_round_trips_and_words_are_quoted() {
-    let n = Narrowing { folders: vec!["/a b".into(), "/c".into()], net: true };
+    let n = Narrowing {
+        folders: vec!["/a b".into(), "/c".into()],
+        net: true,
+    };
     assert_eq!(Narrowing::decode(&n.encode()), Some(n));
     assert_eq!(quote("plain-word_1.txt"), "plain-word_1.txt");
     assert_eq!(quote("it's $x"), "'it'\\''s $x'");
@@ -254,11 +310,18 @@ fn narrowing_round_trips_and_words_are_quoted() {
 async fn profiles_and_rules_come_from_the_init_file() {
     let mut t = T::new().await;
     let init = t.dir.path().join("init");
-    std::fs::write(&init, "profile claude = ~/project net\nalways npm npx = .\n").unwrap();
+    std::fs::write(
+        &init,
+        "profile claude = ~/project net\nalways npm npx = .\n",
+    )
+    .unwrap();
     fude::config::load_init(&mut t.shell, &init).await;
     let p = t.launcher.policy().lock().unwrap().clone();
     let home = std::env::var("HOME").unwrap();
-    assert_eq!(p.profiles()["claude"], [format!("{home}/project"), "net".to_owned()]);
+    assert_eq!(
+        p.profiles()["claude"],
+        [format!("{home}/project"), "net".to_owned()]
+    );
     assert_eq!(p.rules().len(), 1);
     assert!(p.rule_for("npx").is_some());
 }
@@ -270,13 +333,30 @@ async fn profiles_and_rules_come_from_the_init_file() {
 fn a_narrowed_view_keeps_the_folders_and_what_a_program_always_gets() {
     assert_eq!(fude::narrow::ALWAYS_KEPT, ["/boot", "/svc/accounts"]);
     let keeps = |folders: &[&str]| {
-        Narrowing { folders: folders.iter().map(PathBuf::from).collect(), net: true }.keeps()
+        Narrowing {
+            folders: folders.iter().map(PathBuf::from).collect(),
+            net: true,
+        }
+        .keeps()
     };
     assert_eq!(keeps(&[]), ["/boot", "/svc/accounts"]);
     assert_eq!(keeps(&["/tmp/a"]), ["/boot", "/svc/accounts", "/tmp/a"]);
     assert_eq!(
-        keeps(&["/tmp/a/b", "/home/test/src", "/tmp/a", "/tmp/ab", "/boot/bin", "/tmp/a"]),
-        ["/boot", "/home/test/src", "/svc/accounts", "/tmp/a", "/tmp/ab"]
+        keeps(&[
+            "/tmp/a/b",
+            "/home/test/src",
+            "/tmp/a",
+            "/tmp/ab",
+            "/boot/bin",
+            "/tmp/a"
+        ]),
+        [
+            "/boot",
+            "/home/test/src",
+            "/svc/accounts",
+            "/tmp/a",
+            "/tmp/ab"
+        ]
     );
     assert_eq!(keeps(&["/svc"]), ["/boot", "/svc"]);
     assert_eq!(keeps(&["/tmp", "/"]), ["/"]);
@@ -291,11 +371,18 @@ fn a_narrowed_view_keeps_the_folders_and_what_a_program_always_gets() {
 fn any_name_crosses_the_hand_off_as_one_folder() {
     for name in ["x\n..", "x\n", "x\nhome", "\n", "a\\nb", "back\\", "x\n\n"] {
         let folder = PathBuf::from("/tmp/dl").join(name);
-        let n = Narrowing { folders: vec![folder.clone()], net: false };
+        let n = Narrowing {
+            folders: vec![folder.clone()],
+            net: false,
+        };
         let back = Narrowing::decode(&n.encode());
         assert_eq!(back.as_ref(), Some(&n), "{name:?}");
         let keeps = back.unwrap().keeps();
-        assert_eq!(keeps, ["/boot", "/svc/accounts", folder.to_str().unwrap()], "{name:?}");
+        assert_eq!(
+            keeps,
+            ["/boot", "/svc/accounts", folder.to_str().unwrap()],
+            "{name:?}"
+        );
     }
 }
 
@@ -304,7 +391,13 @@ fn any_name_crosses_the_hand_off_as_one_folder() {
 #[test]
 fn a_hand_off_that_is_not_plain_does_not_decode() {
     assert_eq!(Narrowing::decode("-"), Some(Narrowing::default()));
-    assert_eq!(Narrowing::decode("net\n/"), Some(Narrowing { folders: vec![PathBuf::from("/")], net: true }));
+    assert_eq!(
+        Narrowing::decode("net\n/"),
+        Some(Narrowing {
+            folders: vec![PathBuf::from("/")],
+            net: true
+        })
+    );
     for bad in [
         "",
         "all",
@@ -334,7 +427,10 @@ async fn only_with_a_newline_in_a_name_keeps_exactly_that_folder() {
     let (code, _, err) = t.run("only x$'\\n'.. y$'\\n' z$'\\n'home -- ./prog").await;
     assert_eq!(code, 0, "{err}");
     let cwd = t.cwd();
-    let want = Narrowing { folders: ["x\n..", "y\n", "z\nhome"].map(|n| cwd.join(n)).to_vec(), net: false };
+    let want = Narrowing {
+        folders: ["x\n..", "y\n", "z\nhome"].map(|n| cwd.join(n)).to_vec(),
+        net: false,
+    };
     assert_eq!(t.launches()[0].narrowing.as_ref(), Some(&want));
     let handed = t.fake.values(ONLY_VAR).remove(0).expect("handed on");
     let got = Narrowing::decode(&handed).unwrap();
@@ -349,10 +445,17 @@ async fn only_with_a_newline_in_a_name_keeps_exactly_that_folder() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_undecodable_narrowing_starts_nothing() {
     let mut t = T::handing_off().await;
-    for script in ["__FUDE_ONLY=all ./prog", "__FUDE_ONLY=$'-\\nrelative' ./prog", "__FUDE_ONLY=$'-\\n/a/../..' ./prog"] {
+    for script in [
+        "__FUDE_ONLY=all ./prog",
+        "__FUDE_ONLY=$'-\\nrelative' ./prog",
+        "__FUDE_ONLY=$'-\\n/a/../..' ./prog",
+    ] {
         let (code, _, err) = t.run(script).await;
         assert_ne!(code, 0, "{script}");
-        assert!(err.contains("__FUDE_ONLY does not say what to give"), "{script}: {err}");
+        assert!(
+            err.contains("__FUDE_ONLY does not say what to give"),
+            "{script}: {err}"
+        );
     }
     assert!(t.launches().is_empty());
     assert!(t.fake.env.lock().unwrap().is_empty());
@@ -363,10 +466,14 @@ async fn an_undecodable_narrowing_starts_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_that_does_not_resolve_starts_nothing() {
     let mut t = T::handing_off().await;
-    t.run("always prog = . @nope\nprofile loop = @loop\nalways other = @loop").await;
+    t.run("always prog = . @nope\nprofile loop = @loop\nalways other = @loop")
+        .await;
     for (script, msg) in [
         ("./prog a", "rule `always prog = . @nope`: no profile @nope"),
-        ("./sub/other", "rule `always other = @loop`: profile @loop refers to itself"),
+        (
+            "./sub/other",
+            "rule `always other = @loop`: profile @loop refers to itself",
+        ),
     ] {
         let (code, _, err) = t.run(script).await;
         assert_ne!(code, 0, "{script}");
@@ -378,7 +485,10 @@ async fn a_rule_that_does_not_resolve_starts_nothing() {
     t.run("profile nope = project").await;
     let (code, _, err) = t.run("./prog").await;
     assert_eq!(code, 0, "{err}");
-    assert_eq!(t.launches()[0].narrowing.as_ref().unwrap().folders, [t.cwd(), t.cwd().join("project")]);
+    assert_eq!(
+        t.launches()[0].narrowing.as_ref().unwrap().folders,
+        [t.cwd(), t.cwd().join("project")]
+    );
 }
 
 /// Plan 7e Task 4 review M5: on Sumi the launcher hands the narrowing on, from `only` and
@@ -389,12 +499,23 @@ async fn the_narrowing_is_handed_on_whichever_way_it_came() {
     t.run("always prog = . net").await;
     t.run("./prog; only project -- ./other; ./other").await;
     let cwd = t.cwd();
-    let handed: Vec<_> = t.fake.values(ONLY_VAR).into_iter().map(|v| v.map(|v| Narrowing::decode(&v).unwrap())).collect();
+    let handed: Vec<_> = t
+        .fake
+        .values(ONLY_VAR)
+        .into_iter()
+        .map(|v| v.map(|v| Narrowing::decode(&v).unwrap()))
+        .collect();
     assert_eq!(
         handed,
         [
-            Some(Narrowing { folders: vec![cwd.clone()], net: true }),
-            Some(Narrowing { folders: vec![cwd.join("project")], net: false }),
+            Some(Narrowing {
+                folders: vec![cwd.clone()],
+                net: true
+            }),
+            Some(Narrowing {
+                folders: vec![cwd.join("project")],
+                net: false
+            }),
             None,
         ]
     );

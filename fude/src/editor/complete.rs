@@ -8,7 +8,10 @@ use crate::style::term::BLUE;
 
 /// Turns brush's completions for `line` into reedline suggestions.
 #[must_use]
-pub fn suggestions(line: &str, completions: brush_core::completion::Completions) -> Vec<reedline::Suggestion> {
+pub fn suggestions(
+    line: &str,
+    completions: brush_core::completion::Completions,
+) -> Vec<reedline::Suggestion> {
     let filenames = completions.options.treat_as_filenames;
     completions
         .candidates
@@ -40,7 +43,10 @@ pub fn suggestions(line: &str, completions: brush_core::completion::Completions)
                 description: None,
                 style: Some(style),
                 extra: None,
-                span: reedline::Span { start, end: start + delete },
+                span: reedline::Span {
+                    start,
+                    end: start + delete,
+                },
                 match_indices: None,
                 display_override: None,
                 append_whitespace,
@@ -58,7 +64,10 @@ pub struct FudeCompleter<SE: brush_core::ShellExtensions> {
 impl<SE: brush_core::ShellExtensions> FudeCompleter<SE> {
     /// A completer for `shell`, with completion files from [`crate::config::completion_dirs`].
     pub fn new(shell: ShellRef<SE>) -> Self {
-        Self { shell, dirs: crate::config::completion_dirs() }
+        Self {
+            shell,
+            dirs: crate::config::completion_dirs(),
+        }
     }
 
     /// Reads completion files from `dir` only instead.
@@ -140,10 +149,17 @@ pub fn command_description<SE: brush_core::ShellExtensions>(
             .ok()?;
         let text = text.trim();
         let text = text.strip_prefix(&format!("{name} - ")).unwrap_or(text);
-        return Some(if text.is_empty() { String::from("builtin") } else { text.to_owned() });
+        return Some(if text.is_empty() {
+            String::from("builtin")
+        } else {
+            text.to_owned()
+        });
     }
     let path = shell.find_first_executable_in_path(name)?;
-    Some(format!("in {}", shell.tilde_shorten(path.parent()?.to_string_lossy().into_owned())))
+    Some(format!(
+        "in {}",
+        shell.tilde_shorten(path.parent()?.to_string_lossy().into_owned())
+    ))
 }
 
 pub use crate::completions::parse_flags;
@@ -196,7 +212,10 @@ pub fn describe<SE: brush_core::ShellExtensions>(
         .unwrap_or(&st.words[0])
         .to_owned();
     let mut text = builtin_flags(&command).to_owned();
-    if let Some(t) = dirs.iter().find_map(|d| std::fs::read_to_string(d.join(&command)).ok()) {
+    if let Some(t) = dirs
+        .iter()
+        .find_map(|d| std::fs::read_to_string(d.join(&command)).ok())
+    {
         text.push_str(&t);
     }
     for (flag, desc) in parse_flags(&text) {
@@ -215,7 +234,10 @@ pub fn describe<SE: brush_core::ShellExtensions>(
                 description: desc,
                 style: None,
                 extra: None,
-                span: reedline::Span { start: token_range.start, end: token_range.end },
+                span: reedline::Span {
+                    start: token_range.start,
+                    end: token_range.end,
+                },
                 match_indices: None,
                 display_override: None,
                 append_whitespace: true,

@@ -51,8 +51,16 @@ async fn suggestions_come_from_history_first_then_completions() {
     assert_eq!(hinter.suggestion("zzfude", 6), "command");
 
     // A history entry wins over the completion.
-    let cwd = shell.lock().await.working_dir().to_string_lossy().into_owned();
-    history.lock().unwrap().add("zzfudecommand --from-history", &cwd);
+    let cwd = shell
+        .lock()
+        .await
+        .working_dir()
+        .to_string_lossy()
+        .into_owned();
+    history
+        .lock()
+        .unwrap()
+        .add("zzfudecommand --from-history", &cwd);
     assert_eq!(hinter.suggestion("zzfude", 6), "command --from-history");
 
     // Only with the cursor at the end.
@@ -74,7 +82,10 @@ async fn accepting_a_suggestion_takes_the_plain_text() {
 
 #[test]
 fn completion_hint_extends_only_the_word_at_the_end() {
-    assert_eq!(complete_hint_for_test("ls src/ma", 3, 6, &["src/main.rs"]), Some("in.rs".into()));
+    assert_eq!(
+        complete_hint_for_test("ls src/ma", 3, 6, &["src/main.rs"]),
+        Some("in.rs".into())
+    );
     assert_eq!(complete_hint_for_test("ls src/ma", 3, 6, &["other"]), None);
     assert_eq!(complete_hint_for_test("ls src", 3, 3, &["src"]), None);
 }
@@ -94,7 +105,10 @@ async fn unknown_commands_are_red_even_while_typing() {
     // (The cursor's stage, the second, is underlined.)
     let pieces = hl.pieces("echo hi | nosuchcmdfude", 23);
     assert_eq!(pieces[0], (command, "echo".to_owned()));
-    assert!(pieces.contains(&(red.underline(), "nosuchcmdfude".to_owned())), "{pieces:?}");
+    assert!(
+        pieces.contains(&(red.underline(), "nosuchcmdfude".to_owned())),
+        "{pieces:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
