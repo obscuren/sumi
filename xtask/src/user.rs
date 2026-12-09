@@ -46,6 +46,9 @@ enum Toolchain {
     Std,
     /// As `Std`, for Fude, its own workspace (`fude/`, plan 7e Task 2).
     Fude,
+    /// A C program on musl and `sumi-posix` (plan 7.5 Task 2, [`crate::c`]): `package` is
+    /// the folder of its `.c` files.
+    C,
 }
 
 /// A userspace program and where its ELF goes (pre-flight ruling F27).
@@ -865,6 +868,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/checker", In::Login)),
     },
+    // The first C program (plan 7.5 Task 2): musl over `sumi-posix`; the fude boot runs it
+    // (ruling 75-L10: only in the login image, whose room it must not take).
+    Program {
+        package: "user/c/hello",
+        bin: "chello",
+        toolchain: Toolchain::C,
+        embed: None,
+        initrd: Some(("bin/chello", In::Login)),
+    },
     // Fude, Sumi's shell (plan 7e Task 2): the shell of the accounts whose passwd line names
     // it (the owner's, and the login image's `shelltest`).
     Program {
@@ -922,10 +934,27 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
     let (stable, rest): (Vec<&Program>, Vec<&Program>) = programs
         .into_iter()
         .partition(|p| p.toolchain == Toolchain::Stable);
-    let (fude, std): (Vec<&Program>, Vec<&Program>) = rest
+    let (fude, rest): (Vec<&Program>, Vec<&Program>) = rest
         .into_iter()
         .partition(|p| p.toolchain == Toolchain::Fude);
+    let (c, std): (Vec<&Program>, Vec<&Program>) =
+        rest.into_iter().partition(|p| p.toolchain == Toolchain::C);
     let mut built = build_stable(root, ktest, ramdisk, &stable)?;
+    if !c.is_empty() {
+        let toolchain = crate::std_toolchain::ensure(root)?;
+        let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
+        let posix = crate::c::build_posix(root, &toolchain)?;
+        for p in &c {
+            let sources = crate::c::sources(&root.join(p.package))?;
+            let elf = crate::c::build_c(root, &sysroot, p.bin, &sources, &posix)?;
+            built.add(
+                &[*p],
+                elf.parent().expect("in target/user-c/bin"),
+                ktest,
+                ramdisk,
+            );
+        }
+    }
     if !fude.is_empty() {
         let toolchain = crate::std_toolchain::ensure(root)?;
         let out = crate::std_toolchain::build_fude(root, &toolchain)?;
@@ -1058,6 +1087,24 @@ mod tests {
     /// Plan 7e Task 2: Fude is `/boot/bin/fude` in the ramdisks people log in to (the shipped
     /// one, whose owner's shell it is, and the login image the login and fude boots run), built
     /// from `fude/` with the `std` toolchain; the services and consoles boots never start it.
+    /// Plan 7.5 Task 2 (ruling 75-L10): `chello`, the first C program, is in the login image
+    /// only (the fude boot runs it), built from `user/c/hello`.
+    #[test]
+    fn chello_is_a_c_program_of_the_login_image() {
+        let c: Vec<&Program> = PROGRAMS
+            .iter()
+            .filter(|p| p.toolchain == Toolchain::C)
+            .collect();
+        assert_eq!(c.len(), 1);
+        let chello = c[0];
+        assert_eq!((chello.package, chello.bin), ("user/c/hello", "chello"));
+        assert!(chello.embed.is_none());
+        assert_eq!(chello.in_ramdisk(Ramdisk::Login), Some("bin/chello"));
+        for other in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
+            assert_eq!(chello.in_ramdisk(other), None);
+        }
+    }
+
     #[test]
     fn fude_is_in_the_ramdisks_people_log_in_to() {
         let fude: Vec<&Program> = PROGRAMS.iter().filter(|p| p.package == "fude").collect();

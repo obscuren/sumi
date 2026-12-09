@@ -33,14 +33,24 @@ Nothing here is built with `make` or `configure`. `cargo xtask musl` builds the 
   (the stamp `target/musl/.stamp`).
 
 `libc.a` leaves undefined only `__sumi_syscall` (from `sumi-posix`) and the complex-number
-helpers `__muldc3`, `__mulsc3` and `__mulxc3` (from Rust's `compiler_builtins`, which the
-Rust library linked beside it carries).
+helpers `__muldc3`, `__mulsc3` and `__mulxc3`. `libsumi_posix.a` carries Rust's
+`compiler_builtins`, which defines the first two; it has no `__mulxc3` (`long double`
+complex multiplication, x87), so a C program that multiplies `long double complex` values
+does not link yet (no C program on Sumi does; the link drops the objects that would need it).
+
+C programs are linked by `xtask/src/c.rs` with **`sumi/c.ld`**, Sumi's linker script (not
+musl's: musl has none). Static and non-PIE at `0x400000` (Sumi's loader takes only `ET_EXEC`),
+with the ELF header and the program headers mapped (`FILEHDR PHDRS`, a `PT_PHDR`) so
+`sumi-posix`'s `_start` can give musl `AT_PHDR`, `.init_array`/`.fini_array` kept, and the
+thread-local storage template in a `PT_TLS` segment. **Intermediate** (owner, 2026-12-09): a
+dynamic loader (PIE, `ET_DYN`) replaces this fixed-address link before phase 7.6.
 
 ## Sumi's changes
 
 musl makes every system call through one header; Sumi's copy calls a function there
 instead, and replaces the six assembly files that make a system call themselves. Nothing
-else is changed. Each replacement says at its top what it replaces and why.
+else of musl's is changed; Sumi adds one file of its own, the C programs' linker script
+(8). Each replacement says at its top what it replaces and why.
 
 1. **`arch/x86_64/syscall_arch.h`**: each `__syscall0` … `__syscall6` calls
    `long __sumi_syscall(long n, long a, long b, long c, long d, long e, long f)` (unused
@@ -62,6 +72,8 @@ else is changed. Each replacement says at its top what it replaces and why.
    through the hook, with the stack realigned; if the hook comes back, it traps.
 7. **`sumi/process/vfork.c`** replaces `src/process/x86_64/vfork.s`: `fork` (57) through the
    hook, as musl's generic `src/process/vfork.c` does.
+
+8. **`sumi/c.ld`**, new: the C programs' linker script (above). Not part of `libc.a`.
 
 A file `sumi/<dir>/<name>.c` stands for `src/<dir>/<name>`: it replaces both that `.c` and
 `src/<dir>/x86_64/<name>.*`. Only `.c` files under `sumi/` are compiled into `libc.a`.

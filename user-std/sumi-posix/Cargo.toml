@@ -1,0 +1,36 @@
+[package]
+name = "sumi-posix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The Rust layer under musl (consoles spec §18.3, plan 7.5 Task 2): C programs' start file, a
+# descriptor table over Sumi handles, and the Linux system calls musl makes, answered in Sumi's
+# terms (musl's one hook, `__sumi_syscall`). A static library C programs link beside `libc.a`
+# (`xtask/src/c.rs`), and an `rlib` so a Rust library of a C program (Task 3's `doom-sumi`) can
+# use it and so the host tests link (ruling 75-L4).
+#
+# Built by xtask in an invocation of its own, `-Zbuild-std=core,alloc` for
+# `x86_64-unknown-sumi` into `target/user-c` (ruling 75-L6): not a `default-member`, so neither
+# the `std` build nor the plain `cargo test` of this workspace takes it in. Its host tests run
+# with `cargo test -p sumi-posix` (also from `cargo xtask test`). The Sumi side (`sumi-rt`,
+# `_start`, the system calls) is `cfg(target_os = "sumi")`; the rest (the descriptor table, the
+# mappings, the start-up vector, the Linux calls over a fake system) is host-tested.
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+
+[target.'cfg(target_os = "sumi")'.dependencies]
+# Without `std` and without its entry point (ruling 75-L5): its heap, panic handler, bootstrap,
+# namespace and file clients, and `vm`.
+sumi-rt = { path = "../../user/sumi-rt", features = ["no-entry"] }
+
+# `target_os = "sumi"` is the custom target's (`x86_64-unknown-sumi.json`): the host's `rustc`
+# does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }

@@ -1,0 +1,193 @@
+//! The descriptor table (consoles spec §18.3, invariant P5): C's file descriptors over Sumi
+//! handles. A descriptor is a stream end (stdin, stdout, stderr from `fd:0–2`, consoles spec
+//! §11.3) or a file connection (an `open`, or `fd:N:file`) with its offset.
+//!
+//! - [`Table::insert`] takes the **lowest free number**, as POSIX says (`close(1); open(…)`
+//!   gives 1: C programs rely on it).
+//! - A number is free again **only once its handle is closed** ([`Table::close`]), and never
+//!   while a call still uses the descriptor (Review Focus 2): a call takes it with
+//!   [`Table::begin`] and gives it back with [`Table::end`]. A `close` meanwhile ends the
+//!   descriptor at once (no new call may start on it: `EBADF`) but leaves its number taken
+//!   and its handle open; the last [`Table::end`] closes the handle, then frees the number. So
+//!   an `open` that reuses the number can never be reached by a read still waiting on the old
+//!   handle, nor the old handle's value (which the kernel may hand out again once closed) be
+//!   used by a call that began before the close.
+//!
+//! The terminal is no descriptor yet (`isatty` is false on Sumi until terminal handles come,
+//! owner 2026-12-09): `sumi-posix` keeps the job connection (`tty`) beside the table.
+
+use alloc::vec::Vec;
+
+use sumi_abi::Handle;
+
+use crate::errno::{EBADF, EMFILE, Errno};
+
+/// The most descriptors a process has open (Linux's usual `RLIMIT_NOFILE`).
+pub const MAX_FDS: usize = 1024;
+
+/// Which end of a stream a descriptor is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// Read from (stdin, a pipe's reading end).
+    Reader,
+    /// Written to (stdout, stderr).
+    Writer,
+}
+
+/// An open file (or directory) connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct File {
+    /// The connection (the file protocol).
+    pub conn: Handle,
+    /// Where the next read or write goes.
+    pub offset: u64,
+    /// Opened for reading (`O_RDONLY`, `O_RDWR`).
+    pub readable: bool,
+    /// Opened for writing (`O_WRONLY`, `O_RDWR`).
+    pub writable: bool,
+    /// Every write goes at the end (`O_APPEND`, emulated as `std` does: the size first).
+    pub append: bool,
+    /// The node is a directory (read and written as none).
+    pub dir: bool,
+}
+
+/// What a descriptor number stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fd {
+    /// A stream end.
+    Stream(Handle, End),
+    /// A file connection.
+    File(File),
+}
+
+impl Fd {
+    /// The handle it holds.
+    pub fn handle(&self) -> Handle {
+        match self {
+            Fd::Stream(h, _) => *h,
+            Fd::File(f) => f.conn,
+        }
+    }
+}
+
+/// A taken number: its descriptor, the calls using it, and whether it was closed meanwhile.
+#[derive(Clone, Debug)]
+struct Slot {
+    fd: Fd,
+    users: u32,
+    closed: bool,
+}
+
+/// The descriptors, by number.
+#[derive(Clone, Debug, Default)]
+pub struct Table {
+    slots: Vec<Option<Slot>>,
+}
+
+impl Table {
+    /// No descriptors.
+    pub const fn new() -> Table {
+        Table { slots: Vec::new() }
+    }
+
+    /// Gives `fd` the lowest free number. `EMFILE` past [`MAX_FDS`] (the caller still owns its
+    /// handle then).
+    pub fn insert(&mut self, fd: Fd) -> Result<i32, Errno> {
+        let slot = Some(Slot {
+            fd,
+            users: 0,
+            closed: false,
+        });
+        let n = match self.slots.iter().position(Option::is_none) {
+            Some(n) => {
+                self.slots[n] = slot;
+                n
+            }
+            None if self.slots.len() < MAX_FDS => {
+                self.slots.push(slot);
+                self.slots.len() - 1
+            }
+            None => return Err(EMFILE),
+        };
+        // At most MAX_FDS: fits.
+        Ok(n as i32)
+    }
+
+    /// Puts `fd` at number `n` (`_start`'s descriptors 0–2, which keep their numbers even
+    /// when one is missing). `EBADF` if `n` is taken or out of range.
+    pub fn insert_at(&mut self, n: i32, fd: Fd) -> Result<(), Errno> {
+        let n = usize::try_from(n)
+            .ok()
+            .filter(|&n| n < MAX_FDS)
+            .ok_or(EBADF)?;
+        if self.slots.len() <= n {
+            self.slots.resize(n + 1, None);
+        }
+        if self.slots[n].is_some() {
+            return Err(EBADF);
+        }
+        self.slots[n] = Some(Slot {
+            fd,
+            users: 0,
+            closed: false,
+        });
+        Ok(())
+    }
+
+    /// The live slot `n` (not closed).
+    fn live(&mut self, n: i32) -> Option<&mut Slot> {
+        let slot = self.slots.get_mut(usize::try_from(n).ok()?)?.as_mut()?;
+        (!slot.closed).then_some(slot)
+    }
+
+    /// The descriptor `n`, if it is open (not closed, even while a call still uses it).
+    pub fn get(&self, n: i32) -> Option<&Fd> {
+        let slot = self.slots.get(usize::try_from(n).ok()?)?.as_ref()?;
+        (!slot.closed).then_some(&slot.fd)
+    }
+
+    /// Starts a call on descriptor `n`: a copy of it, which stays valid (its handle open)
+    /// until the matching [`end`](Self::end). `EBADF` if `n` is not open.
+    pub fn begin(&mut self, n: i32) -> Result<Fd, Errno> {
+        let slot = self.live(n).ok_or(EBADF)?;
+        slot.users += 1;
+        Ok(slot.fd)
+    }
+
+    /// Ends a call [`begin`](Self::begin) started on `n`. If `n` was closed meanwhile and this
+    /// was its last call, its handle is closed (`close_handle`), and then the number is free.
+    pub fn end(&mut self, n: i32, close_handle: impl FnOnce(Handle)) {
+        let Some(index) = usize::try_from(n).ok() else {
+            return;
+        };
+        let Some(Some(slot)) = self.slots.get_mut(index) else {
+            return;
+        };
+        slot.users = slot.users.saturating_sub(1);
+        if slot.closed && slot.users == 0 {
+            close_handle(slot.fd.handle());
+            self.slots[index] = None;
+        }
+    }
+
+    /// Changes the open descriptor `n` (a file's offset, say); nothing if it is not open.
+    pub fn update(&mut self, n: i32, change: impl FnOnce(&mut Fd)) {
+        if let Some(slot) = self.live(n) {
+            change(&mut slot.fd);
+        }
+    }
+
+    /// Closes descriptor `n`: its handle is closed (`close_handle`), and only then is the
+    /// number free; while calls still use it, both wait for the last [`end`](Self::end).
+    /// `EBADF` if `n` is not open.
+    pub fn close(&mut self, n: i32, close_handle: impl FnOnce(Handle)) -> Result<(), Errno> {
+        let slot = self.live(n).ok_or(EBADF)?;
+        slot.closed = true;
+        if slot.users == 0 {
+            close_handle(slot.fd.handle());
+            // `live` found it, so `n` is an index.
+            self.slots[n as usize] = None;
+        }
+        Ok(())
+    }
+}

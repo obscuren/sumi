@@ -1,0 +1,338 @@
+//! The Sumi side (on Sumi only): [`Sumi`], what [`calls::Os`](crate::calls::Os) asks of the
+//! system, over `sumi-rt` (streams, the namespace, the file protocol, memory objects, the
+//! clock), and musl's hook `__sumi_syscall`.
+//!
+//! The process's Linux state is one [`Posix`] behind one lock, taken for each call. A C
+//! program has one thread in 7.5 (`clone` is `ENOSYS`), so a call that waits (a read of
+//! stdin) holding it stops nothing; the descriptor table's in-use counts (`fd.rs`) are what
+//! keep a `close` from reaching another call's handle once threads come and the lock is let go
+//! around waits.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use sumi_abi::{MSG_MAX_HANDLES, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE};
+use sumi_proto::dir::{Mkdir, Rename, Unlink};
+use sumi_proto::file::{READ_MAX, Read, ReadReply, Stat, StatReply, WRITE_MAX, Write, WriteReply};
+use sumi_proto::header::{HEADER_LEN, Header};
+use sumi_proto::rtc::{GetTime, Time};
+use sumi_proto::{OK, Status, kind};
+use sumi_rt::sync::Mutex;
+use sumi_rt::{Error, Handle, MAP_WRITE, WAIT_FOREVER};
+
+use crate::calls::{Os, Posix};
+use crate::errno::{EAGAIN, ENOENT, ENOTDIR, EPIPE, Errno, from_error, from_status};
+use crate::mem::Space;
+
+/// The process's Linux state, from `_start`'s [`install`] on.
+static POSIX: Mutex<Option<Posix<Sumi>>> = Mutex::new(None);
+/// The job connection the process was started with (`tty`), 0 if none.
+static TTY: AtomicU64 = AtomicU64::new(0);
+
+/// Where the wall clock is served, and how long its first read may take (`std`'s rule, plan
+/// 7c ruling H20).
+const RTC_PATH: &str = "/dev/rtc0";
+const RTC_READ_NS: u64 = 1_000_000_000;
+/// The bytes a reply to `Read` takes at most.
+const READ_REPLY_MAX: usize = HEADER_LEN + 4 + READ_MAX;
+/// The bytes a `Write` request takes at most.
+const WRITE_REQUEST_MAX: usize = HEADER_LEN + 12 + WRITE_MAX;
+
+/// The job connection (`tty`) the process was started with, still this library's: for a C
+/// program's Rust library (Task 3's `doom-sumi` borrows the screen through it). `None` if it
+/// had none.
+pub fn tty() -> Option<Handle> {
+    // Relaxed: set once by `_start`, before the C program runs.
+    match TTY.load(Ordering::Relaxed) {
+        0 => None,
+        h => Some(Handle(h)),
+    }
+}
+
+/// Makes `posix` the process's state and keeps `tty` (`_start`, once).
+pub(crate) fn install(posix: Posix<Sumi>, tty: Option<Handle>) {
+    // Relaxed: read only after `_start` has gone on to the C program, on the same thread.
+    TTY.store(tty.map_or(0, |h| h.0), Ordering::Relaxed);
+    *POSIX.lock() = Some(posix);
+}
+
+/// Writes `text` to stderr through the process's state (before the C program runs).
+pub(crate) fn say(text: &str) {
+    let _ = __sumi_syscall(1, 2, text.as_ptr() as i64, text.len() as i64, 0, 0, 0);
+}
+
+/// musl's system call hook (`arch/x86_64/syscall_arch.h`): the Linux call `n` with its
+/// arguments, answered by [`Posix::syscall`]. Called before the thread pointer is set (from
+/// `__set_thread_area`), so nothing on this path uses thread-local storage.
+#[unsafe(no_mangle)]
+pub extern "C" fn __sumi_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    let args = [a, b, c, d, e, f].map(|x| x as u64);
+    match POSIX.lock().as_mut() {
+        Some(posix) => posix.syscall(n, args),
+        None => -i64::from(crate::errno::ENOSYS),
+    }
+}
+
+/// Sumi, for [`Posix`]: the namespace root the process was started with, and the buffers
+/// file requests use.
+pub struct Sumi {
+    root: Option<Handle>,
+    timer: Option<Handle>,
+    read_reply: Vec<u8>,
+    write_request: Vec<u8>,
+}
+
+impl Sumi {
+    /// Over the namespace connection `root` (the start-up `ns`).
+    pub fn new(root: Option<Handle>) -> Sumi {
+        Sumi {
+            root,
+            timer: None,
+            read_reply: Vec::new(),
+            write_request: Vec::new(),
+        }
+    }
+
+    /// Opens `path` until `deadline`.
+    fn open_until(
+        &mut self,
+        path: &str,
+        flags: u32,
+        deadline: u64,
+    ) -> Result<(Handle, u32), Errno> {
+        let root = self.root.ok_or(ENOENT)?;
+        sumi_rt::ns::open(root, path, flags, deadline).map_err(from_status)
+    }
+
+    /// Opens the directory `dir`, sends the request `encode` writes on it and waits for its
+    /// bare status reply.
+    fn dir_request(
+        &mut self,
+        dir: &str,
+        encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>,
+    ) -> Result<(), Errno> {
+        let (conn, node) = self.open_until(dir, 0, WAIT_FOREVER)?;
+        let result = if node == kind::DIR {
+            let mut request = vec![0u8; HEADER_LEN + 2 * (2 + sumi_proto::PATH_MAX) + 2];
+            match encode(&mut request) {
+                Ok(n) => request_on(
+                    conn,
+                    &mut request[..n],
+                    &mut [0u8; HEADER_LEN],
+                    WAIT_FOREVER,
+                )
+                .map(drop),
+                Err(status) => Err(from_status(status)),
+            }
+        } else {
+            Err(ENOTDIR)
+        };
+        let _ = sumi_rt::handle_close(conn);
+        result
+    }
+}
+
+/// Sends `request` on `conn` and waits until `deadline` for its reply into `reply`; the
+/// reply's length. A reply whose status is not OK is that status's errno; handles that come
+/// with it are closed.
+fn request_on(
+    conn: Handle,
+    request: &mut [u8],
+    reply: &mut [u8],
+    deadline: u64,
+) -> Result<usize, Errno> {
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let info =
+        sumi_rt::call(conn, request, &[], reply, &mut handles, deadline).map_err(from_error)?;
+    for &h in &handles[..(info.handles as usize).min(MSG_MAX_HANDLES)] {
+        let _ = sumi_rt::handle_close(h);
+    }
+    let len = (info.bytes as usize).min(reply.len());
+    let header = Header::decode(&reply[..len]).map_err(from_status)?;
+    if header.status != OK {
+        return Err(from_status(header.status));
+    }
+    Ok(len)
+}
+
+impl Space for Sumi {
+    fn map(&mut self, len: u64) -> Result<u64, Errno> {
+        let vmo = sumi_rt::vmo_create(len).map_err(from_error)?;
+        let mapped = sumi_rt::vm::map_anywhere(vmo, len, MAP_WRITE);
+        // The mapping holds the object (ruling 75-L3: no handle per mapping).
+        let _ = sumi_rt::handle_close(vmo);
+        mapped.map_err(from_error)
+    }
+
+    fn unmap(&mut self, start: u64, len: u64) {
+        let _ = sumi_rt::vm::unmap(start, len);
+    }
+}
+
+impl Os for Sumi {
+    fn stream_read(&mut self, h: Handle, buf: &mut [u8], wait: bool) -> Result<usize, Errno> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match sumi_rt::stream_read(h, buf) {
+                Ok(n) => return Ok(n),
+                Err(Error::ShouldWait) if wait => {
+                    sumi_rt::wait_one(h, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)
+                        .map_err(from_error)?;
+                }
+                Err(Error::ShouldWait) => return Err(EAGAIN),
+                // The writer is gone and nothing waits: the end.
+                Err(Error::PeerClosed) => return Ok(0),
+                Err(e) => return Err(from_error(e)),
+            }
+        }
+    }
+
+    fn stream_write(&mut self, h: Handle, buf: &[u8]) -> Result<usize, Errno> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match sumi_rt::stream_write(h, buf) {
+                Ok(n) => return Ok(n),
+                Err(Error::ShouldWait) => {
+                    sumi_rt::wait_one(h, SIG_WRITABLE | SIG_PEER_CLOSED, WAIT_FOREVER)
+                        .map_err(from_error)?;
+                }
+                Err(Error::PeerClosed) => return Err(EPIPE),
+                Err(e) => return Err(from_error(e)),
+            }
+        }
+    }
+
+    fn open(&mut self, path: &str, flags: u32) -> Result<(Handle, u32), Errno> {
+        self.open_until(path, flags, WAIT_FOREVER)
+    }
+
+    fn read_at(&mut self, conn: Handle, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        let len = buf.len().min(READ_MAX);
+        let mut request = [0u8; HEADER_LEN + 12];
+        let n = Read {
+            offset,
+            // At most READ_MAX (32 KiB): fits.
+            len: len as u32,
+        }
+        .encode(&mut request)
+        .map_err(from_status)?;
+        if self.read_reply.is_empty() {
+            self.read_reply = vec![0u8; READ_REPLY_MAX];
+        }
+        let got = request_on(conn, &mut request[..n], &mut self.read_reply, WAIT_FOREVER)?;
+        let bytes = ReadReply::decode(&self.read_reply[..got])
+            .map_err(from_status)?
+            .bytes;
+        if bytes.len() > len {
+            return Err(from_status(sumi_proto::BAD_MESSAGE));
+        }
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn write_at(&mut self, conn: Handle, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+        let bytes = &buf[..buf.len().min(WRITE_MAX)];
+        if self.write_request.is_empty() {
+            self.write_request = vec![0u8; WRITE_REQUEST_MAX];
+        }
+        let n = Write { offset, bytes }
+            .encode(&mut self.write_request)
+            .map_err(from_status)?;
+        let mut reply = [0u8; HEADER_LEN + 4];
+        let len = request_on(conn, &mut self.write_request[..n], &mut reply, WAIT_FOREVER)?;
+        let written = WriteReply::decode(&reply[..len])
+            .map_err(from_status)?
+            .written as usize;
+        if written > bytes.len() {
+            return Err(from_status(sumi_proto::BAD_MESSAGE));
+        }
+        Ok(written)
+    }
+
+    fn stat(&mut self, conn: Handle) -> Result<StatReply, Errno> {
+        let mut request = [0u8; HEADER_LEN];
+        let n = Stat.encode(&mut request).map_err(from_status)?;
+        let mut reply = [0u8; StatReply::LEN];
+        let len = request_on(conn, &mut request[..n], &mut reply, WAIT_FOREVER)?;
+        StatReply::decode(&reply[..len]).map_err(from_status)
+    }
+
+    fn close(&mut self, h: Handle) {
+        let _ = sumi_rt::handle_close(h);
+    }
+
+    fn mkdir(&mut self, dir: &str, name: &str, mode: u16) -> Result<(), Errno> {
+        self.dir_request(dir, |b| Mkdir { path: name, mode }.encode(b))
+    }
+
+    fn unlink(&mut self, dir: &str, name: &str) -> Result<(), Errno> {
+        self.dir_request(dir, |b| Unlink { path: name }.encode(b))
+    }
+
+    fn rename(&mut self, dir: &str, from: &str, to: &str) -> Result<(), Errno> {
+        self.dir_request(dir, |b| Rename { from, to }.encode(b))
+    }
+
+    fn monotonic_ns(&mut self) -> u64 {
+        sumi_rt::clock_get()
+    }
+
+    /// The CMOS clock's time less the monotonic time, from `/dev/rtc0` within a second; 0 (and
+    /// so 1970 plus the time since boot) if it cannot be read, as `std` on Sumi does.
+    fn wall_at_boot_ns(&mut self) -> u64 {
+        let deadline = sumi_rt::deadline_after(RTC_READ_NS);
+        let Ok((conn, _)) = self.open_until(RTC_PATH, 0, deadline) else {
+            return 0;
+        };
+        let mut request = [0u8; HEADER_LEN];
+        let mut reply = [0u8; 64];
+        let time = GetTime
+            .encode(&mut request)
+            .map_err(from_status)
+            .and_then(|n| request_on(conn, &mut request[..n], &mut reply, deadline))
+            .and_then(|len| Time::decode(&reply[..len]).map_err(from_status));
+        let _ = sumi_rt::handle_close(conn);
+        match time {
+            Ok(Time {
+                unix_seconds,
+                nanos,
+            }) if unix_seconds >= 0 => (unix_seconds as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(u64::from(nanos))
+                .saturating_sub(sumi_rt::clock_get()),
+            _ => 0,
+        }
+    }
+
+    fn sleep_until(&mut self, deadline_ns: u64) {
+        if self.timer.is_none() {
+            self.timer = sumi_rt::timer_create().ok();
+        }
+        if let Some(timer) = self.timer
+            && sumi_rt::timer_set(timer, deadline_ns).is_ok()
+        {
+            let _ = sumi_rt::wait_one(timer, SIG_SIGNALED, WAIT_FOREVER);
+        }
+    }
+
+    fn random(&mut self, buf: &mut [u8]) -> Result<(), Errno> {
+        sumi_rt::random_get(buf).map_err(from_error)
+    }
+
+    fn set_fs_base(&mut self, addr: u64) -> Result<(), Errno> {
+        sumi_rt::set_fs_base(addr).map_err(from_error)
+    }
+
+    fn pid(&mut self) -> u64 {
+        sumi_rt::own_pid().unwrap_or(1)
+    }
+
+    fn exit(&mut self, code: i32) -> ! {
+        sumi_rt::exit(i64::from(code))
+    }
+}
