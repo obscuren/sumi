@@ -299,13 +299,14 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   away at the first spawn), `ctl` (a new channel, the `Child` keeps the other end), the
   `CommandExt::handle` handles (an `ns` among them replaces the fresh root), and the
   start-up message (arguments with the program as given first, the environment, the working
-  directory). With `CommandExt::identity` the spawn carries a `SpawnIdentity` with the given
-  user, primary group and groups (more than 16 groups fail with `InvalidInput` before the
-  spawn); else the child runs as this process does. Its process name, and so its log
-  tag, is the program's file name. `wait` waits for `SIG_EXITED` and reads `process_status`;
-  `try_wait` polls; `kill` is `process_kill`. `ExitStatus::code()` is the exit code, `None`
-  for a killed process. `output` reads stdout and stderr together (stderr on a second
-  thread).
+  directory, and no terminal marks: version 2's `terminal` is 0 until `std` knows which of
+  its streams are the console, phase 7.5b). With `CommandExt::identity` the spawn carries a
+  `SpawnIdentity` with the given user, primary group and groups (more than 16 groups fail with
+  `InvalidInput` before the spawn); else the child runs as this process does. Its process
+  name, and so its log tag, is the program's file name. `wait` waits for `SIG_EXITED` and
+  reads `process_status`; `try_wait` polls; `kill` is `process_kill`. `ExitStatus::code()` is
+  the exit code, `None` for a killed process. `output` reads stdout and stderr together
+  (stderr on a second thread).
 - **Errors.** A raw OS error is the kernel's negative error code; `ErrorKind`s map from it
   (`error.rs`). `errno` is always 0 (no `errno` on Sumi).
 - **Working directory.** From the start-up message (`/` if none). `chdir` resolves its path

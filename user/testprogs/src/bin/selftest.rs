@@ -584,6 +584,8 @@ fn startup_message(env: &Env) -> Result<(), String> {
         args: vec![b"startup_child".as_slice(), b"one", b"two"],
         env: vec![(b"X".as_slice(), b"1".as_slice())],
         cwd: b"/boot",
+        // Version 2's terminal marks travel with the rest (phase 7.5b Task 5).
+        terminal: 0b101,
     };
     let bytes = encode_startup(&sent)?;
     let pad = vec![b'p'; MSG_MAX_BYTES];
@@ -651,6 +653,7 @@ fn garbled_startup() -> Result<Vec<u8>, String> {
         args: vec![b"garbled".as_slice(), b"one"],
         env: vec![(b"X".as_slice(), b"1".as_slice())],
         cwd: b"/boot",
+        terminal: 0,
     })?;
     ensure(Startup::decode(&bytes).is_ok(), || {
         "the message to garble does not decode".to_string()
@@ -696,6 +699,7 @@ fn std_start_out_of_memory(env: &Env) -> Result<(), String> {
         args: vec![b"hello-std".as_slice(), &pad],
         env: Vec::new(),
         cwd: b"/",
+        terminal: 0,
     })?;
     let (elf, _) = get_vmo(env, "/boot/bin/hello-std", None)
         .map_err(|s| format!("GetVmo hello-std: {}", st(s)))?;

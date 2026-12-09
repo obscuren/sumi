@@ -1,11 +1,18 @@
-//! The session and job connections (spec §12.2): the session's requests (the handover to
-//! `/admin/login` is in `handover.rs`), each job's connection and streams, and the hang-up.
-//! What a request means is decided by [`consoled::jobs::Jobs`]; this file makes the system
-//! calls.
+//! The session and job connections (spec §12.2; phase 7.5b spec §5): the sessions' requests
+//! (the handover to `/admin/login` is in `handover.rs`), each job's connection and streams,
+//! and the hang-up. What a request means is decided by [`consoled::jobs::Jobs`]; this file
+//! makes the system calls.
 //!
-//! Every job has its connections (the one `OPEN_JOB` gave and those `CONNECT_JOB` adds, one
-//! for each program of a pipeline, since a channel end cannot be duplicated: plan 7e Task 3;
-//! the last of them closing ends it), its stdin (a stream:
+//! The console's own session (session 0) has its connection, handed to `/admin/login`; each
+//! sub-session (`OPEN_SUBSESSION` on a job connection: a shell inside a shell) has one of its
+//! own, which speaks the same protocol for the jobs it opened itself. A request is served for
+//! the session whose connection it came on. A sub-session's connection closing ends it: its
+//! jobs' streams and connections close, as in a hang-up.
+//!
+//! Every job has its connections (the one `OPEN_JOB` gave and those `CONNECT_JOB` and
+//! `CONNECT_AGAIN` add, one for each program that holds the terminal, since a channel end
+//! cannot be duplicated: plan 7e Task 3, phase 7.5b spec §5.1; the last of them closing ends
+//! it, and each one's closing puts back the modes it set), its stdin (a stream:
 //! `consoled` keeps the write end, the job gets the read end with `READ` only), its stdout and
 //! stderr (`consoled` keeps the read ends, the job gets write ends with `WRITE` only), and,
 //! while one is open, its `OpenInput` stream. Output from every job, in front or not, is shown;
@@ -21,12 +28,12 @@
 
 use std::collections::BTreeMap;
 
-use consoled::jobs::{Refused, Target, map_newlines};
+use consoled::jobs::{CONN_SLOTS, Refused, Target, map_newlines};
 use sumi_proto::header::{Header, set_txid};
 use sumi_proto::screen;
 use sumi_proto::term::{
-    self, ConnectJob, CurrentModes, Event, GetModes, GetSize, JobOpened, Modes, OpenInput, OpenJob,
-    Resized, SetForeground, SetModes, Size,
+    self, ConnectAgain, ConnectJob, CurrentModes, Event, GetModes, GetSize, JobOpened, Modes,
+    OpenInput, OpenJob, OpenSubsession, Resized, SetForeground, SetModes, Size,
 };
 use sumi_proto::{BAD_MESSAGE, BUSY, NOT_FOUND, OK, Status, UNAVAILABLE, UNSUPPORTED, from_error};
 use sumi_rt::{
@@ -39,16 +46,21 @@ use sumi_term::modes;
 use crate::program::{Console, KEY_SESSION, READS_PER_WAKE, close, status_of};
 
 /// The first port key of the jobs: job `j`'s keys are `JOB_KEYS + 256j + kind`, the kind its
-/// stdout, its stderr, or one of its connections (`KIND_CONN + slot`).
+/// stdout, its stderr, or one of its connections (`KIND_CONN + slot`, the slot one
+/// [`Jobs::connect`](consoled::jobs::Jobs::connect) gave).
 pub const JOB_KEYS: u64 = 1 << 32;
 const KIND_STDOUT: u64 = 0;
 const KIND_STDERR: u64 = 1;
 const KIND_CONN: u64 = 2;
-/// The connection slots of a job's keys: a closed connection's slot is used again only after
-/// all the others, so a packet still on its way for it finds nothing.
-const CONN_SLOTS: u64 = 256 - KIND_CONN;
-/// The most connections a job has open at once (`CONNECT_JOB` past it: `BUSY`).
-pub const CONNS_PER_JOB: usize = 16;
+/// The first port key of the sub-sessions' connections: sub-session `s`'s is
+/// `SUBSESSION_KEYS + s`. No job's key reaches it.
+pub const SUBSESSION_KEYS: u64 = 1 << 48;
+// Every slot has a key of its job's 256, and the last job's last key is below the
+// sub-sessions' first.
+const _: () = assert!(KIND_CONN + CONN_SLOTS <= 256);
+const _: () = assert!(JOB_KEYS + ((u32::MAX as u64) << 8) + 255 < SUBSESSION_KEYS);
+// And the last sub-session's key is below `/svc/log`'s server's first (log mode).
+const _: () = assert!(SUBSESSION_KEYS + (u32::MAX as u64) < sumi_rt::serve::KEY_BASE);
 /// The bytes read from one output stream per packet, and per read.
 const OUTPUT_PER_WAKE: usize = 4;
 const OUTPUT_CHUNK: usize = 16 * 1024;
@@ -60,8 +72,6 @@ const WRITE_END: u32 = rights::WRITE | rights::WAIT | rights::DUPLICATE | rights
 struct JobIo {
     /// Its connections, by slot.
     conns: BTreeMap<u64, Handle>,
-    /// The slot the next connection gets (or the next free one after it).
-    next_slot: u64,
     stdin: Option<Handle>,
     stdout: Option<Handle>,
     stderr: Option<Handle>,
@@ -87,10 +97,13 @@ impl JobIo {
     }
 }
 
-/// The session: its connection, a handover in flight, and the jobs' handles.
+/// The sessions: the console's own session's connection, a handover in flight, the
+/// sub-sessions' connections, and the jobs' handles.
 #[derive(Default)]
 pub struct Session {
     pub(crate) conn: Option<Handle>,
+    /// The sub-sessions' connections, by number.
+    subs: BTreeMap<u32, Handle>,
     /// A handover waiting for its answer: the `/admin/login` connection and the session
     /// connection's server end.
     pub(crate) pending: Option<(Handle, Handle)>,
@@ -118,6 +131,14 @@ struct PendingBorrow {
 
 fn job_key(job: u32, kind: u64) -> u64 {
     JOB_KEYS + (u64::from(job) << 8) + kind
+}
+
+/// The port key of session `session`'s connection.
+fn session_key(session: u32) -> u64 {
+    match session {
+        0 => KEY_SESSION,
+        s => SUBSESSION_KEYS + u64::from(s),
+    }
 }
 
 /// A stream whose far end has only `theirs` rights: (ours, theirs).
@@ -157,7 +178,6 @@ fn job_handles() -> Result<(JobIo, [Handle; 4]), Error> {
     Ok((
         JobIo {
             conns: BTreeMap::from([(0, conn)]),
-            next_slot: 1,
             stdin: Some(stdin),
             stdout: Some(stdout),
             stderr: Some(stderr),
@@ -190,6 +210,7 @@ fn refused(r: Refused) -> Status {
         Refused::NotInFront | Refused::TakenBack => UNAVAILABLE,
         Refused::NoSuchJob => NOT_FOUND,
         Refused::Full => from_error(Error::NoMemory),
+        Refused::Busy => BUSY,
     }
 }
 
@@ -236,9 +257,17 @@ impl Console {
         wait_async(h, SIG_READABLE | SIG_PEER_CLOSED, self.port, key)
     }
 
-    /// Reads the session's requests.
-    pub fn session_requests(&mut self) {
-        let Some(conn) = self.session.conn else {
+    /// Session `session`'s connection (0: the console's own session).
+    fn session_conn(&self, session: u32) -> Option<Handle> {
+        match session {
+            0 => self.session.conn,
+            s => self.session.subs.get(&s).copied(),
+        }
+    }
+
+    /// Reads the requests on session `session`'s connection (0: the console's own session).
+    pub fn session_requests(&mut self, session: u32) {
+        let Some(conn) = self.session_conn(session) else {
             return;
         };
         let mut buf = vec![0u8; 256];
@@ -250,7 +279,7 @@ impl Console {
                     // No request carries handles.
                     close(&handles[..(info.handles as usize).min(handles.len())]);
                     let msg = &buf[..(info.bytes as usize).min(buf.len())];
-                    if let Some(reply) = self.session_request(msg) {
+                    if let Some(reply) = self.session_request(session, msg) {
                         send(conn, reply);
                     }
                 }
@@ -264,15 +293,35 @@ impl Console {
                         close(&hs[..(again.handles as usize).min(hs.len())]);
                     }
                 }
-                Err(_) => return self.hang_up(),
+                Err(_) => return self.session_closed(session),
             }
         }
-        if self.watch(conn, KEY_SESSION).is_err() {
-            self.hang_up();
+        if self.watch(conn, session_key(session)).is_err() {
+            self.session_closed(session);
         }
     }
 
-    fn session_request(&mut self, msg: &[u8]) -> Option<Reply> {
+    /// Session `session`'s connection closed: the hang-up for the console's own session; for
+    /// a sub-session its end (invariant D13): its jobs' streams and connections close, and
+    /// the job it hung off is in front again if it held the front.
+    fn session_closed(&mut self, session: u32) {
+        if session == 0 {
+            return self.hang_up();
+        }
+        let outs = self.jobs.session_ended(session);
+        self.apply(outs);
+    }
+
+    /// A sub-session ended: its connection closes.
+    pub(crate) fn close_subsession(&mut self, session: u32) {
+        if let Some(conn) = self.session.subs.remove(&session) {
+            close(&[conn]);
+        }
+    }
+
+    /// A request on `session`'s connection: served for that session, which reaches only the
+    /// jobs it opened itself (ruling A7).
+    fn session_request(&mut self, session: u32, msg: &[u8]) -> Option<Reply> {
         let header = Header::decode(msg).ok()?;
         // The holder sends no events.
         if header.txid == 0 {
@@ -280,11 +329,11 @@ impl Console {
         }
         Some(match header.ordinal {
             term::OPEN_JOB => match OpenJob::decode(msg) {
-                Ok(_) => self.open_job(&header),
+                Ok(_) => self.open_job(session, &header),
                 Err(s) => status_reply(&header, s),
             },
             term::SET_FOREGROUND => match SetForeground::decode(msg) {
-                Ok(f) => match self.jobs.set_front(f.job) {
+                Ok(f) => match self.jobs.set_front_in(session, f.job) {
                     Ok(outs) => {
                         self.apply(outs);
                         // A test image's line: a boot may type only once a job is in front.
@@ -304,49 +353,82 @@ impl Console {
                 }
                 Err(s) => status_reply(&header, s),
             },
+            // Only to a job this session opened itself: not the job a sub-session hangs off,
+            // nor another session's (ruling A7; a job in front may be reading a password).
             term::CONNECT_JOB => match ConnectJob::decode(msg) {
-                Ok(c) => self.connect_job(&header, c.job),
+                Ok(c) if self.jobs.owns(session, c.job) => self.connect(&header, c.job),
+                Ok(_) => status_reply(&header, NOT_FOUND),
                 Err(s) => status_reply(&header, s),
             },
             _ => status_reply(&header, UNSUPPORTED),
         })
     }
 
-    /// `ConnectJob`: another connection to job `job` (plan 7e Task 3): `NOT_FOUND` for a job
-    /// the session lacks, `BUSY` past [`CONNS_PER_JOB`].
-    fn connect_job(&mut self, header: &Header, job: u32) -> Reply {
-        let Some(io) = self.session.jobs.get_mut(&job) else {
-            return status_reply(header, NOT_FOUND);
+    /// Another connection to job `job` (`ConnectJob` from its session, plan 7e Task 3;
+    /// `ConnectAgain` from one of its own connections, phase 7.5b spec §5.1): `NOT_FOUND` for
+    /// a job there is not, `BUSY` past [`CONNS_PER_JOB`](consoled::jobs::CONNS_PER_JOB).
+    fn connect(&mut self, header: &Header, job: u32) -> Reply {
+        let slot = match self.jobs.connect(job) {
+            Ok(slot) => slot,
+            Err(r) => return status_reply(header, refused(r)),
         };
-        if io.conns.len() >= CONNS_PER_JOB {
-            return status_reply(header, BUSY);
-        }
-        // The next slot not in use, from the one after the last given (at most
-        // `CONNS_PER_JOB` + 1 steps).
-        let mut slot = io.next_slot % CONN_SLOTS;
-        while io.conns.contains_key(&slot) {
-            slot = (slot + 1) % CONN_SLOTS;
-        }
-        let (ours, theirs) = match channel_create() {
-            Ok(ends) => ends,
-            Err(e) => return status_reply(header, from_error(e)),
+        let made = channel_create().and_then(|(ours, theirs)| {
+            self.watch(ours, job_key(job, KIND_CONN + slot))
+                .map(|()| (ours, theirs))
+                .inspect_err(|_| close(&[ours, theirs]))
+        });
+        let status = match (made, self.session.jobs.get_mut(&job)) {
+            (Ok((ours, theirs)), Some(io)) => {
+                io.conns.insert(slot, ours);
+                let mut bytes = vec![0u8; sumi_proto::HEADER_LEN];
+                let _ = header.reply(OK).encode(&mut bytes);
+                return (bytes, vec![theirs]);
+            }
+            (Ok((ours, theirs)), None) => {
+                close(&[ours, theirs]);
+                NOT_FOUND
+            }
+            (Err(e), _) => from_error(e),
         };
-        if let Err(e) = self.watch(ours, job_key(job, KIND_CONN + slot)) {
-            close(&[ours, theirs]);
-            return status_reply(header, from_error(e));
-        }
-        if let Some(io) = self.session.jobs.get_mut(&job) {
-            io.conns.insert(slot, ours);
-            io.next_slot = (slot + 1) % CONN_SLOTS;
-        }
-        let mut bytes = vec![0u8; sumi_proto::HEADER_LEN];
-        let _ = header.reply(OK).encode(&mut bytes);
-        (bytes, vec![theirs])
+        // No connection came of it: its slot is free again.
+        let outs = self.jobs.conn_closed(job, slot);
+        self.apply(outs);
+        status_reply(header, status)
     }
 
-    /// `OpenJob`: a job, its streams and its connection.
-    fn open_job(&mut self, header: &Header) -> Reply {
-        let job = match self.jobs.open() {
+    /// `OpenSubsession`: a sub-session of job `job` and its session connection (phase 7.5b
+    /// spec §5.5): `BUSY` if the job has one, or it would be too deep (invariant D13).
+    fn open_subsession(&mut self, job: u32, header: &Header) -> Reply {
+        let session = match self.jobs.open_subsession(job) {
+            Ok(session) => session,
+            Err(r) => return status_reply(header, refused(r)),
+        };
+        let made = channel_create().and_then(|(ours, theirs)| {
+            self.watch(ours, session_key(session))
+                .map(|()| (ours, theirs))
+                .inspect_err(|_| close(&[ours, theirs]))
+        });
+        match made {
+            // If this reply cannot be written its handle closes, and the sub-session ends
+            // when its connection's `PEER_CLOSED` is read.
+            Ok((ours, theirs)) => {
+                self.session.subs.insert(session, ours);
+                let mut bytes = vec![0u8; sumi_proto::HEADER_LEN];
+                let _ = header.reply(OK).encode(&mut bytes);
+                (bytes, vec![theirs])
+            }
+            Err(e) => {
+                let outs = self.jobs.session_ended(session);
+                self.apply(outs);
+                status_reply(header, from_error(e))
+            }
+        }
+    }
+
+    /// `OpenJob` on `session`'s connection: a job of that session, its streams and its
+    /// connection.
+    fn open_job(&mut self, session: u32, header: &Header) -> Reply {
+        let job = match self.jobs.open_in(session) {
             Ok(j) => j,
             Err(r) => return status_reply(header, refused(r)),
         };
@@ -374,8 +456,17 @@ impl Console {
         body_reply(header, |b| JobOpened { job }.encode(b), theirs.to_vec())
     }
 
-    /// A packet of one of the jobs' keys.
+    /// A packet of one of the jobs' keys, or of a sub-session's connection.
     pub fn job_packet(&mut self, key: u64) {
+        if key >= SUBSESSION_KEYS {
+            // A sub-session's number is never 0 and fits 32 bits: any other key is nobody's.
+            if let Ok(session) = u32::try_from(key - SUBSESSION_KEYS)
+                && session != 0
+            {
+                self.session_requests(session);
+            }
+            return;
+        }
         if key < JOB_KEYS {
             return;
         }
@@ -410,7 +501,7 @@ impl Console {
                     } else {
                         // No other request carries handles.
                         close(got);
-                        self.job_request(job, msg)
+                        self.job_request(job, slot, msg)
                     };
                     if let Some(reply) = reply {
                         send(conn, reply);
@@ -433,7 +524,9 @@ impl Console {
         }
     }
 
-    /// Job `job`'s connection `slot` closed: the job ends with its last one.
+    /// Job `job`'s connection `slot` closed: the job ends with its last one; else the modes
+    /// that connection set go back to what it found (phase 7.5b spec §5.4), so a program
+    /// killed with echo off or raw leaves them as they were for the next of its job.
     fn conn_ended(&mut self, job: u32, slot: u64) {
         let Some(io) = self.session.jobs.get_mut(&job) else {
             return;
@@ -442,11 +535,33 @@ impl Console {
             close(&[conn]);
         }
         if io.conns.is_empty() {
-            self.job_ended(job);
+            return self.job_ended(job);
+        }
+        let before = self.jobs.job_modes(job);
+        let outs = self.jobs.conn_closed(job, slot);
+        self.apply(outs);
+        self.say_echo(job, before);
+    }
+
+    /// A test image's line: a cooked job's echo turned off or on since its modes were
+    /// `before` (a password prompt, `read -s`, or the restore after a program that left it
+    /// off ended; not an editor's raw mode), so a boot can see it.
+    fn say_echo(&self, job: u32, before: Option<modes::Modes>) {
+        if !self.log_frames {
+            return;
+        }
+        if let (Some(b), Some(now)) = (before, self.jobs.job_modes(job))
+            && b.canonical
+            && now.canonical
+            && b.echo != now.echo
+        {
+            let echo = if now.echo { "on" } else { "off" };
+            self.say(format_args!("job {job} echo {echo}"));
         }
     }
 
-    fn job_request(&mut self, job: u32, msg: &[u8]) -> Option<Reply> {
+    /// A request on job `job`'s connection `slot`.
+    fn job_request(&mut self, job: u32, slot: u64, msg: &[u8]) -> Option<Reply> {
         let header = Header::decode(msg).ok()?;
         if header.txid == 0 {
             return None;
@@ -461,23 +576,12 @@ impl Console {
             },
             term::SET_MODES => match SetModes::decode(msg) {
                 Ok(m) => {
-                    let modes = to_term(m.modes);
                     let before = self.jobs.job_modes(job);
-                    let status = match self.jobs.set_modes(job, modes) {
+                    let status = match self.jobs.set_modes(job, slot, to_term(m.modes)) {
                         Ok(outs) => {
                             // The line typed so far, handed on (ruling L13).
                             self.apply(outs);
-                            // A test image's line: a cooked job's echo turned off or on (a
-                            // password prompt, `read -s`; not an editor's raw mode), so a boot
-                            // can see it.
-                            if self.log_frames
-                                && before.is_some_and(|b| {
-                                    b.canonical && modes.canonical && b.echo != modes.echo
-                                })
-                            {
-                                let echo = if modes.echo { "on" } else { "off" };
-                                self.say(format_args!("job {job} echo {echo}"));
-                            }
+                            self.say_echo(job, before);
                             OK
                         }
                         Err(r) => refused(r),
@@ -497,6 +601,14 @@ impl Console {
             },
             term::OPEN_INPUT => match OpenInput::decode(msg) {
                 Ok(_) => self.open_input(job, &header),
+                Err(s) => status_reply(&header, s),
+            },
+            term::CONNECT_AGAIN => match ConnectAgain::decode(msg) {
+                Ok(_) => self.connect(&header, job),
+                Err(s) => status_reply(&header, s),
+            },
+            term::OPEN_SUBSESSION => match OpenSubsession::decode(msg) {
+                Ok(_) => self.open_subsession(job, &header),
                 Err(s) => status_reply(&header, s),
             },
             _ => status_reply(&header, UNSUPPORTED),
@@ -678,14 +790,17 @@ impl Console {
         }
     }
 
-    /// Shows `bytes` a job printed, LF as CR LF if its modes say so.
-    fn show(&mut self, job: u32, bytes: &[u8]) {
-        let map = self
-            .jobs
+    /// Whether job `job`'s output is shown with LF as CR LF (its modes say).
+    fn maps_newline(&self, job: u32) -> bool {
+        self.jobs
             .job_modes(job)
             .unwrap_or(modes::Modes::COOKED)
-            .map_newline;
-        if map {
+            .map_newline
+    }
+
+    /// Shows `bytes` a job printed, LF as CR LF if `map_newline`.
+    fn show(&mut self, map_newline: bool, bytes: &[u8]) {
+        if map_newline {
             self.term.feed(&map_newlines(bytes));
         } else {
             self.term.feed(bytes);
@@ -701,7 +816,10 @@ impl Console {
         let mut buf = vec![0u8; OUTPUT_CHUNK];
         for _ in 0..OUTPUT_PER_WAKE {
             match stream_read(h, &mut buf) {
-                Ok(n) => self.show(job, &buf[..n]),
+                Ok(n) => {
+                    let map_newline = self.maps_newline(job);
+                    self.show(map_newline, &buf[..n]);
+                }
                 Err(Error::ShouldWait) => break,
                 Err(_) => {
                     self.drop_stream(job, kind);
@@ -737,8 +855,18 @@ impl Console {
     }
 
     /// Job `job` ended (its connection's last handle closed): what it printed last is shown,
-    /// its handles close, and if it was in front the terminal is restored (invariant D10).
+    /// its handles close, its sub-session ends with it (D13), and if it was in front the
+    /// terminal is restored (invariant D10).
     fn job_ended(&mut self, job: u32) {
+        let map_newline = self.maps_newline(job);
+        self.close_job(job, map_newline);
+        let outs = self.jobs.ended(job);
+        self.apply(outs);
+    }
+
+    /// Shows what job `job` printed last (LF as CR LF if `map_newline`) and closes its
+    /// handles: the job ended, by its last connection closing or with its session.
+    pub(crate) fn close_job(&mut self, job: u32, map_newline: bool) {
         // Output still in its streams comes first: a program's last words before the restore.
         for kind in [KIND_STDOUT, KIND_STDERR] {
             let Some(h) = self.stream_of(job, kind) else {
@@ -750,7 +878,7 @@ impl Console {
                 match stream_read(h, &mut buf[..OUTPUT_CHUNK.min(left)]) {
                     Ok(n) => {
                         left = left.saturating_sub(n.max(1));
-                        self.show(job, &buf[..n]);
+                        self.show(map_newline, &buf[..n]);
                     }
                     Err(_) => break,
                 }
@@ -759,8 +887,6 @@ impl Console {
         if let Some(mut io) = self.session.jobs.remove(&job) {
             io.close_all();
         }
-        let outs = self.jobs.ended(job);
-        self.apply(outs);
     }
 
     /// Key input (or the terminal's replies) for job `job`.
@@ -806,9 +932,10 @@ impl Console {
         }
     }
 
-    /// An `Event` of `kind` on the session connection (dropped if its holder's queue is full).
-    pub fn send_session_event(&mut self, kind: u8) {
-        let Some(conn) = self.session.conn else {
+    /// An `Event` of `kind` on session `session`'s connection (dropped if its holder's queue
+    /// is full, or the session is gone).
+    pub fn send_session_event(&mut self, session: u32, kind: u8) {
+        let Some(conn) = self.session_conn(session) else {
             return;
         };
         let mut buf = [0u8; 32];
@@ -817,25 +944,31 @@ impl Console {
         }
     }
 
-    /// `Resized` to the session and every job.
+    /// `Resized` to every session and every job.
     pub fn send_resized(&mut self, size: Size) {
         let mut buf = [0u8; 64];
         let Ok(len) = Resized(size).encode(&mut buf) else {
             return;
         };
-        let conns = self.session.conn.into_iter().chain(
-            self.session
-                .jobs
-                .values()
-                .flat_map(|io| io.conns.values().copied()),
-        );
+        let conns = self
+            .session
+            .conn
+            .into_iter()
+            .chain(self.session.subs.values().copied())
+            .chain(
+                self.session
+                    .jobs
+                    .values()
+                    .flat_map(|io| io.conns.values().copied()),
+            );
         for conn in conns {
             let _ = channel_write(conn, &buf[..len], &[]);
         }
     }
 
-    /// The session connection closed: the hang-up (spec §12.6). Every job's connection and
-    /// streams close, the screen is cleared, and a new session is handed over.
+    /// The console's own session connection closed: the hang-up (spec §12.6). Every job's
+    /// connection and streams close, and every sub-session's connection; the screen is
+    /// cleared, and a new session is handed over.
     fn hang_up(&mut self) {
         if let Some(conn) = self.session.conn.take() {
             close(&[conn]);
@@ -847,6 +980,9 @@ impl Console {
             io.close_all();
         }
         self.session.jobs.clear();
+        for (_, conn) in std::mem::take(&mut self.session.subs) {
+            close(&[conn]);
+        }
         self.jobs.hang_up();
         self.say(format_args!("the session ended; handing over a new one"));
         self.clear_screen();

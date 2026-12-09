@@ -546,9 +546,9 @@ fn start_steps(
 }
 
 /// The start-up message of a child running `program` with `args` (a node's): arguments
-/// `[basename of program] + args`, an empty environment, working directory `/`. `sumi-config`
-/// keeps `args` far below the message's limits, so it fails only if the heap is out of room
-/// (which ends the supervisor) or `args` came from elsewhere.
+/// `[basename of program] + args`, an empty environment, working directory `/`, no terminal.
+/// `sumi-config` keeps `args` far below the message's limits, so it fails only if the heap is
+/// out of room (which ends the supervisor) or `args` came from elsewhere.
 fn startup(program: &str, args: &[alloc::string::String]) -> Result<Vec<u8>, StartError> {
     let name = program.rsplit('/').next().unwrap_or(program);
     let message = sumi_proto::startup::Startup {
@@ -557,6 +557,8 @@ fn startup(program: &str, args: &[alloc::string::String]) -> Result<Vec<u8>, Sta
             .collect(),
         env: Vec::new(),
         cwd: b"/",
+        // A supervised service's streams are never a console's.
+        terminal: 0,
     };
     let mut bytes = alloc::vec![0u8; message.encoded_len()];
     let n = message.encode(&mut bytes).map_err(protocol("args"))?;

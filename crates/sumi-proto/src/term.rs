@@ -26,8 +26,21 @@
 //! [`CurrentModes`], [`OpenInput`] → a bare `OK` header with one handle (a stream's read end
 //! that key input goes to instead of the job's stdin while it is open), and [`Borrow`] →
 //! [`Borrowed`] (borrowing the whole screen, spec §9; plan 7c Task 7). `SetModes`,
-//! `OpenInput` and `Borrow` from a job not in front are `UNAVAILABLE`.
-//! The job ends when the last of its job connections closes.
+//! `OpenInput` and `Borrow` from a job not in front are `UNAVAILABLE`. The modes a connection
+//! set are put back as they were before its first `SetModes` when it closes (phase 7.5b
+//! spec §5.4). The job ends when the last of its job connections closes.
+//!
+//! A program passes its terminal on (phase 7.5b spec §5.1, §5.5) with two more requests on its
+//! job connection:
+//! - [`ConnectAgain`] → a bare `OK` header with one handle, the client end of another
+//!   connection to the same job (`BUSY` past the console's limit of connections a job), for a
+//!   child whose stream is the console's;
+//! - [`OpenSubsession`] → a bare `OK` header with one handle, the session connection of a new
+//!   **sub-session** of that job, for a shell inside a shell (`BUSY` if the job has one, or
+//!   it would be more than four below the console's own session). It speaks the session
+//!   protocol above, for the jobs it opens itself and no others (`NOT_FOUND`); `OpenJob` on it
+//!   is `BUSY` when the console's jobs, which all sessions share, are nearly used up. Its
+//!   closing ends its jobs as a hang-up does; so does the end of the job it hangs off.
 
 use crate::header::{Body, Header, Reader, Writer, codec, empty_message};
 use crate::screen::{self, Ticket};
@@ -53,6 +66,10 @@ pub const GET_MODES: u32 = 0x911;
 pub const OPEN_INPUT: u32 = 0x912;
 /// [`Borrow`] and its reply [`Borrowed`] (job connection; plan 7c Task 7).
 pub const BORROW: u32 = 0x913;
+/// [`ConnectAgain`] (job connection; answered by a bare `OK` header and one handle).
+pub const CONNECT_AGAIN: u32 = 0x914;
+/// [`OpenSubsession`] (job connection; answered by a bare `OK` header and one handle).
+pub const OPEN_SUBSESSION: u32 = 0x915;
 /// [`AttachConsole`] (on `/admin/login`; answered by a bare status header).
 pub const ATTACH_CONSOLE: u32 = 0x920;
 /// [`Reticket`] (on `/admin/login`; answered by a bare status header).
@@ -433,6 +450,32 @@ empty_message!(
 );
 
 impl OpenInput {
+    pub const REPLY_HANDLES: usize = 1;
+}
+
+empty_message!(
+    /// Asks for another connection to the job this connection is to (phase 7.5b spec §5.1): a
+    /// program hands it to a child whose stream is the console's, since a channel end cannot
+    /// be duplicated. Answered by a bare `OK` header with [`ConnectAgain::REPLY_HANDLES`]
+    /// handle, the client end of a new job connection, which serves as this one does; the job
+    /// ends when the last of them closes. `BUSY` past the console's limit of connections a job.
+    ConnectAgain = CONNECT_AGAIN
+);
+
+impl ConnectAgain {
+    pub const REPLY_HANDLES: usize = 1;
+}
+
+empty_message!(
+    /// Opens a sub-session of the job this connection is to (phase 7.5b spec §5.5): a shell
+    /// started inside a shell runs its own jobs there. Answered by a bare `OK` header with
+    /// [`OpenSubsession::REPLY_HANDLES`] handle, the sub-session's session connection (see the
+    /// module's text). `BUSY` if the job has a sub-session already, or the new one would be
+    /// more than four below the console's own session.
+    OpenSubsession = OPEN_SUBSESSION
+);
+
+impl OpenSubsession {
     pub const REPLY_HANDLES: usize = 1;
 }
 
