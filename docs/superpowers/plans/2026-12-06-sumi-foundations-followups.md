@@ -357,10 +357,10 @@ Against the targets: a ×6 frame 3.7 ms (target ≤ 20 ms), a full-screen scroll
 - **Open: the log screen learns kernel tags only from pid-0 records it has seen** (plan 7c Task 6 M5; 7e). Can wait: until `Command` children can be named like kernel tags, the tags seen are the kernel's; then use a fixed list from `klog`.
 - **Open: the log table counts characters, not columns** (plan 7c Task 6 M7). Can wait: cosmetic, and only for wide characters.
 - **Open: `logmode`'s decisions are not host-tested** (plan 7c Task 6 M8; `attach_resets_front` sets the state by hand rather than through `log_attached`). Can wait: the boot covers the paths; move the read, tell and attach decisions into a host-tested type when `logmode` next changes.
-- **Open: `Presented` can follow `Lost`** (plan 7c Task 7 M1; 7.5). The outbox's flush order can put an owed `Presented` after a `Lost`. Can wait: harmless, as no copy is made while lost; decide with Doom, the first real pacer (flush order per channel kind, or `Lost` cancelling an owed `Presented` with the state owing it again).
-- **Open: "the program sees the borrow end" is not checked in QEMU** (plan 7c Task 7 M7; 7.5). Can wait: the kernel guarantees it (`PEER_CLOSED`); Doom's port will exercise it.
+- ~~**Open: `Presented` can follow `Lost`**~~ **Left as is, decided with Doom** (plan 7.5, ruling 75-L20): Doom, the first real pacer, waits for `PRESENTED` and accepts the owed one after `REGAINED` in any order, so the flush order never stalls it. The original note: (plan 7c Task 7 M1; 7.5). The outbox's flush order can put an owed `Presented` after a `Lost`. Can wait: harmless, as no copy is made while lost; decide with Doom, the first real pacer (flush order per channel kind, or `Lost` cancelling an owed `Presented` with the state owing it again).
+- **Open: "the program sees the borrow end" is not checked in QEMU** (plan 7c Task 7 M7; 7.5). Can wait: the kernel guarantees it (`PEER_CLOSED`). Still open after 7.5 (ruling 75-L20): Doom's own exit 1 on `PEER_CLOSED` (75-L21) is compiled, but no boot runs it, as Fude's kill ends Doom's job first on a take-back (7.5 Task 3 review M2).
 - **Open: `consoled`'s borrow forwarding has no host test** (plan 7c Task 7 M8): the pending request, its txid, the job gone and the screen lost. Can wait: the consoles boot walks each path; move the pending-borrow decisions into `Jobs` when next touched.
-- **Open: the 8-bit path and `SET_PALETTE` run in no boot** (plan 7c Task 7 M9; 7.5). Can wait: host tests cover the copy; Doom is their first user.
+- **Open: the 8-bit path and `SET_PALETTE` run in no boot** (plan 7c Task 7 M9; 7.5). Can wait: host tests cover the copy. Still open after 7.5 (ruling 75-L20): Doom borrows 32-bit and converts its palette itself; an 8-bit Doom (`CMAP256`) would be the first user.
 - **Noted: each console commits about 22 MB of heap at start** (the final fix wave). The start-time check (`try_reserve` of the budget and its growth) grows dlmalloc's top, and Sumi's heap never gives pages back, so a console holds about 22 MB of frames from its start instead of as its history fills (the history then reuses them). Within its cap, which `consoles_fit_the_memory` sums at the full cap already. A check without the allocation would ask the job's free frames (`job_info`) instead.
 
 **What phase 7d built** (branch `phase7`, 2026-12-08), accounts, files in RAM, login on every console and privilege; the fourth stage of phase 7:
@@ -515,9 +515,11 @@ Against the targets: a ×6 frame 3.7 ms (target ≤ 20 ms), a full-screen scroll
   - **Chello's traced call list** (`SUMI_POSIX_TRACE=1`, first use): 158 arch_prctl, 218 set_tid_address, 16 ioctl, 20 writev, 2 open, 12 brk, 9 mmap, 10 mprotect, 0 read, 3 close, 11 munmap, 231 exit_group.
 - Task 3, Doom on a borrowed screen (62cecb7). **doomgeneric at commit `e257a09527062bfb986b6e5e0780839b6cbd5b71`** (GPL-2.0), fetched by `cargo xtask fetch-doom [--from]` into the git-ignored `third_party-fetched/`; the WAD is the owner's, named in `conf/doom.local` (invariant T6: neither enters the repository, and images that hold them are local only). `user-std/doom-sumi` is one staticlib with Doom's `main` and the platform functions over the 7c borrow protocol (320x200, x6 at 1920x1200; keys as HID usages; the screen given back on quit, take-back or crash). The Doom boot is its own image and runs in `cargo xtask test` only when Doom is configured (otherwise it says "doom skipped").
   - **Doom's traced call list** (first use): 158 arch_prctl, 218 set_tid_address, 9 mmap, 12 brk, 10 mprotect, 16 ioctl, 20 writev, 83 mkdir, 2 open, 3 close, 11 munmap, 8 lseek, 19 readv, 35 nanosleep, 1 write, 231 exit_group. Nothing unanswered.
-- Task 4, this section, the invariants' "As of" line, and the by-eye check of the Doom boot's dumps.
-- **What C programs still lack.** Threads (`clone` answers ENOSYS), `fork`/`vfork`, `exec`, signals (`rt_sigaction` and `rt_sigprocmask` are accepted and do nothing), sockets, `poll`/`select`, real terminals (`isatty` is false everywhere, `ioctl` is ENOTTY), `mmap` of files and `MAP_FIXED`, and `long double complex` products (`__mulxc3`). Threads and signals are phase 13's. Static, non-PIE only, with a loader-less start (L1, L2).
-- **Phase 7.5 as built**: musl and the Rust layer under it make C programs run, and Doom runs in the console's borrowed screen. The reviews of Tasks 1 and 2 found nothing Critical or Important; their Minors are listed below.
+- Task 4, this section, the invariants' "As of" line, and the by-eye check of the Doom boot's dumps (8c29754).
+- Task 3's fix round (9967fb0, review I1): the Doom boot's quit and crash status lines are anchored on their run's `borrow on 2: …` line, so they cannot race dispd's `ended`.
+- The final fix wave (after the whole-branch review, `final-review.md`): the WAD's host path never printed (a2e2ffe), `rt_sig*` take only an 8-byte signal set (3653e4d), every sum of C's pointer values checked (17f484b), a descriptor's offset set before the call lets it go (36f916b), `DG_ScreenBuffer` declared mutable (80b007a), `no_raw_syscalls` compares the members it scanned with the archive's (0317910), two comments (da9f210), P4, P5, T5, D11, N2 and musl's `SUMI.md` matched to the code (36ec210), and this section.
+- **What C programs still lack.** Threads (`clone` answers ENOSYS), `fork`/`vfork`, `exec`, signals (`rt_sigaction` and `rt_sigprocmask` are accepted and do nothing), sockets, `poll`/`select`, real terminals (`isatty` is false everywhere, `ioctl` is ENOTTY), `mmap` of files and `MAP_FIXED`, `long double complex` products (`__mulxc3`), `chdir`, reading a directory (`getdents64`, so `opendir`/`readdir`), and `dup`/`dup2`/`pipe` (all ENOSYS today). `brk` always answers 0 (there is no break; musl's allocator uses `mmap`), and the C stack is at a fixed address, `0x5800_0000_1000` (Task 2's deviations; both for the stack talk). Threads and signals are phase 13's. Static, non-PIE only, with a loader-less start (L1, L2).
+- **Phase 7.5 as built**: musl and the Rust layer under it make C programs run, and Doom runs in the console's borrowed screen. The reviews of Tasks 1, 2 and 4 found nothing Critical or Important; Task 3's found one Important (I1, the status lines' race, fixed in 9967fb0). The final whole-branch review found nothing Critical and one Important (F-I1, this section, completed in the final fix wave) and asked for eight Minors at once (F-M1 to F-M8, all fixed in the wave); every other Minor is listed below, Open unless struck through. Still to come at the stage close: the three full suites with the WAD (75-T4-2) and the owner's minute of play (75-T4-1).
 
 **Found in plan 7.5** (branch `phase7`, 2026-12-09)
 
@@ -536,39 +538,59 @@ Against the targets: a ×6 frame 3.7 ms (target ≤ 20 ms), a full-screen scroll
 - **Open: the trace's `say()` before `main`** (the stack-failure message) would itself be counted as a call when tracing is on. Cosmetic.
 
 *From Task 3 (Doom), its report's concerns:*
-- **Open: the take-back path in Doom is unexercised.** On take-back the job ends with 130 (Fude's kill, right after `console2 screen taken back`), not through Doom's own exit 1 on a closed borrow channel (75-L21), so that code is compiled but no boot runs it. The boot checks only that the shell goes on.
-- **Open: the crash window is broad.** The Doom boot allows `killed by #` between its `Allow` and `Forbid`, for any process, not only `doom`. Any other fault in that window would pass as long as `Seen user doom: killed by #PF` also appears. The take-back and crash exit statuses (130, 137) are not matched.
+- **Open: the take-back path in Doom is unexercised** (Task 3 review M2; with 7c's M7). On take-back the job ends with 130 (Fude's kill, right after `console2 screen taken back`), not through Doom's own exit 1 on a closed borrow channel (75-L21), so that code is compiled but no boot runs it (D11 says so since 36ec210). The boot checks only that the shell goes on.
+- **Open: the Doom boot's fault guard has two open windows** (Task 3 review M1). `killed by #` is out of the boot's fail-on list; the `Forbid` that puts it back starts only after login, and the `Allow` before the crash run is never closed again, so boot, login, the crash run and the logout accept a fault in any process, not only `doom` (`Seen user doom: killed by #PF` must still appear). Fix: `Forbid` first in the script, and again after the crash run's `shown` (the kernel's line comes before `ended`). Mostly redundant with the fude boots' guards. The take-back and crash exit statuses (130, 137) are not matched (M2: match `doom3.out: 137`).
 - **Open: the suite reads the owner's WAD** (75-L19: a stated departure from the accounts rule; `conf/doom.local` holds a path, no secret). The suite therefore differs by machine, and says so ("doom skipped").
 - **Open: Doom's C is built with `-w`**, so upstream's warnings are silenced and have not been reviewed.
 - **Open: doomgeneric never writes its configuration** (`SaveDefaultCollection` is `#if ORIGCODE`): settings and key bindings are not kept. The boot checks `/tmp/.savegame` (the `mkdir` through L16) instead of `.default.cfg`.
-- **Open: the exit-status lines are `SeenAfter` steps**, not ordered `Expect`s, because the shell's status line races `front 2 matches its buffer`.
+- ~~**Open: the exit-status lines are `SeenAfter` steps**, not ordered `Expect`s, because the shell's status line races `front 2 matches its buffer`.~~ **Done in 9967fb0** (Task 3 review I1): they stay `SeenAfter` steps, now anchored on each run's `borrow on 2: 320x200 x 6,6` (which comes before Doom's exit or kill), so a status line logged before or after `ended` and `front 2` meets them; the take-back's `doom2.out:` stays after `ended (taken back)`, which causes it.
 
-*From the reviews (the deferred Minors; the final review will triage them, so all are Open here; Task 1 is `task-1-review.md`, Task 2 `task-2-review.md`, in the stage's SDD folder):*
+*From the reviews (the deferred Minors, as the final review triaged them; Task N is `task-N-review.md`, the final review `final-review.md`, in the stage's SDD folder). Open unless struck through with the commit that fixed it:*
 - **Task 1:**
   - M1: `sumi/thread/__unmapself.c`'s 256-byte static stack is too small for a Rust hook's `munmap` and `exit` path; the hook's contract in `SUMI.md` should say so, or the stack grows, when threads come.
-  - M2: `musl.rs`'s `check` does not compare the number of disassembled members with the archive's.
-  - M3: T5's first half (pinned to the tag) is checked by hand against the fetched clone; record the tree id or add a host test.
+  - ~~M2: `musl.rs`'s `check` does not compare the number of disassembled members with the archive's.~~ **Fixed in 0317910** (F-M6): `musl::scanned_all` fails unless it equals `llvm-ar t`'s count.
+  - ~~M3: T5's first half (pinned to the tag) is checked by hand against the fetched clone; record the tree id or add a host test.~~ **Fixed in 36ec210** (F-M7): the tree id `327fcb21…` and `git rev-parse 03c197f:third_party/musl` are in T5 and `SUMI.md`; T5's status says the pin is by hand (no host test).
   - M4: `clone.c`'s flag mask lacks `CLONE_PIDFD`.
-  - M5: SUMI.md should say the auxiliary vector must leave out `AT_SYSINFO_EHDR` (done in code and tested; the doc line is missing).
+  - ~~M5: SUMI.md should say the auxiliary vector must leave out `AT_SYSINFO_EHDR` (done in code and tested; the doc line is missing).~~ **Fixed in 36ec210** (F-M7).
   - M6: `only P -- V=1 W=2 ./prog`'s hint names only the first assignment.
   - M7: `always` checks for a non-program only when the rule is defined, so a function or alias defined later leaves a rule that never applies.
-  - M8: two line anchors in N2's *Where*; M9: a no-op `let _ = Path::new("")` in a `musl.rs` test.
+  - ~~M8: two line anchors in N2's *Where*~~ **Fixed in 36ec210** (F-M7); M9: a no-op `let _ = Path::new("")` in a `musl.rs` test.
+  - Ruling 75-T1-b: `always` refuses a builtin rule even when a program shares the name (as `only` does); the way to name the program is its path (`always /boot/bin/echo = …`). Accepted, recorded here (Task 4 review).
 - **Task 2:**
-  - M1: the offset update in `read_one`, `write_one` and `lseek` happens after `Table::end`, a latent hole in P5 once threads come (or narrow P5's wording).
-  - M3: `rt_sigaction` and `rt_sigprocmask` do not require `sigsetsize == 8`.
+  - ~~M1: the offset update in `read_one`, `write_one` and `lseek` happens after `Table::end`, a latent hole in P5 once threads come (or narrow P5's wording).~~ **Fixed in 36f916b** (F-M2): `Posix::set_offset` inside `using`, before `end`; P5 and `sys.rs` say so.
+  - ~~M3: `rt_sigaction` and `rt_sigprocmask` do not require `sigsetsize == 8`.~~ **Fixed in 3653e4d** (F-M3): `EINVAL` otherwise, as Linux, and exactly 32 and 8 bytes written.
   - M4: the warned and traced number sets are unbounded.
-  - M5: unchecked `u64` pointer arithmetic on C's values (`checked_add`, EFAULT).
-  - M6: `user()` hands out `&mut [u8]` over C memory without ruling out aliasing, and a bad pointer on a file read crashes the program.
+  - ~~M5: unchecked `u64` pointer arithmetic on C's values (`checked_add`, EFAULT).~~ **Fixed in 17f484b** (F-M4): `offset` at the three sites.
+  - M6: `user()` hands out `&mut [u8]` over C memory without ruling out aliasing, and a bad pointer on a file read crashes the program. A design change; say so in the module docs until then.
   - M7: `access` ignores its mode.
   - M8: `O_RDONLY|O_CREAT` always asks for write, refused on a read-only view.
-  - M9: the stack canary seed can silently be all zeros.
+  - M9: the stack canary seed can silently be all zeros (unused today: everything is built `-fno-stack-protector`).
   - M10: some new tests had no RED step.
-  - M11: a doc comment sits on the wrong test in `xtask/src/user.rs`.
-  - M12: a no-op `let _ = self.strings.len();` in `Vector::argv`.
+  - ~~M11: a doc comment sits on the wrong test in `xtask/src/user.rs`.~~ **Fixed in da9f210** (F-M8).
+  - ~~M12: a no-op `let _ = self.strings.len();` in `Vector::argv`.~~ **Fixed in da9f210** (F-M8): removed; the field says why it is owned.
   - M13: `munmap` scans every mapping below its end.
   - M14: `doctor` does not check for `rust-lld`.
   - M15: Fude's `launcher.rs` host test prints `error: exec: i/o error: unsupported` (check it is in the recorded baseline).
-- **Task 3's review** (another reviewer's) is not listed here; its findings go to the final wave and this section when it is closed.
+- **Task 3:**
+  - ~~I1: the quit and crash status lines could race dispd's `ended` and hang the boot to its timeout.~~ **Fixed in 9967fb0** (see "the exit-status lines" above).
+  - M1: the Doom boot's fault guard (see "two open windows" above).
+  - M2: Doom's own take-back exit is unexercised (above, and 7c's M7); match `doom3.out: 137`. D11's wording **fixed in 36ec210** (F-M7); the exercise stays open.
+  - M3: the doomgeneric pin is checked only by `fetch-doom`; with no `.git` in the folder, `head` walks up to Sumi's repository and reports its commit, and `configured` builds a copy at another commit without a word. Check `<dir>/.git` (or `--show-toplevel`), refuse another HEAD, and let `doctor` reuse `doom::head`.
+  - ~~M4: one error path prints the WAD's host path.~~ **Fixed in a2e2ffe** (F-M1): a WAD xtask cannot read is named by `conf/doom.local`.
+  - M5: the WAD's name is typed into Fude unquoted; refuse names outside `[a-z0-9._-]` in `configured`.
+  - M6: drain the input channel before `Keys::lost()`. Today Review Focus 5 holds end to end because dispd's `release_held` sends the releases before `Lost`; Doom's own side relies on it.
+  - ~~M7: `DG_ScreenBuffer` is an immutable extern static C assigns after Rust started.~~ **Fixed in 80b007a** (F-M5).
+  - M8: no `Within` bounds on the frame-70 marks and the ends (a hung Doom costs about 270 s before the boot fails).
+  - M9: the title check accepts 2 colours (the real dump has 240); require, say, 16.
+  - M10: two tests had no RED step; Doom's C is built with `-w` (above).
+  - M11: the skip line does not mention "no WAD" when `conf/doom.local` names a missing one.
+- **Task 4:** its Minors are recorded above (`brk` 0 and the fixed C stack address under "What C programs still lack"; ruling 75-T1-b under Task 1). The commit trailer's model name and the screendump path in the commit message need nothing (rulings 75-T4-1; the trailer is the session's attribution).
+- **New in the final review:**
+  - F-M9: `bin_names`' doc says "what `ls /boot/bin` lists", and `doom_only_in_local_images` asserts `bin_names(Doom) == bin_names(Login)`, but the Doom image's `/boot/bin` also holds `doom`. Harmless (no count check runs in the Doom boot); fix the doc or add `doom` for `Ramdisk::Doom`.
+  - F-M10: `c::build_c` recompiles every source on every run, with no stamp: `cargo xtask test` compiles `chello` twice (the Login and Doom images) and Doom's 80 files once. Seconds today; give it a stamp like musl's.
+  - F-M11: the fude boot grew from 76.3 s to about 85 s with `chello`'s three runs, about 15 s under the 100 s rule. New Fude-typed C checks go to the Doom boot or a third fude boot (a planning note).
+  - F-M12: T6 could also say that screendumps of Doom (WAD art, such as `doom-title.ppm`) are never committed; today they live only under `target/` (docs).
+  - Also open from the review's scope notes: T5's check scans musl's `libc.a` only, not a C program's own objects (P4 and T5 say so since 36ec210); extending `no_raw_syscalls` to them is a follow-up.
 
 ## Phase 16: real hardware
 
