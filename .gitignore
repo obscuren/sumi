@@ -11,3 +11,7 @@
 # committed (ruling K10).
 /conf/accounts.local
 /conf/doom.local
+
+# Editor and macOS clutter: Vim undo files and Finder's folder metadata.
+*.un~
+.DS_Store
