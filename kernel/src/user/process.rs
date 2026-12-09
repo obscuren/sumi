@@ -69,7 +69,7 @@ use sumi_elf::ElfError;
 use x86_64::instructions::interrupts;
 
 use super::identity::Identity;
-use super::loader::{self, LoadError, USER_STACK_TOP};
+use super::loader::{self, ElfSource, LoadError, USER_STACK_TOP};
 use super::next_pid;
 use crate::mm::heap;
 use crate::mm::vmm::{AddressSpace, Root};
@@ -681,7 +681,8 @@ impl Drop for Process {
 pub enum SpawnError {
     /// The image is not a valid executable for Sumi.
     Elf(ElfError),
-    /// The name or the bootstrap names are invalid.
+    /// The name or the bootstrap names are invalid, or the image's source cannot be read
+    /// (`LoadError::Unreadable`: a physical memory object).
     Invalid,
     /// Memory ran out, or the job's limits were reached.
     OutOfMemory,
@@ -692,6 +693,7 @@ impl From<LoadError> for SpawnError {
         match e {
             LoadError::Elf(e) => SpawnError::Elf(e),
             LoadError::OutOfMemory => SpawnError::OutOfMemory,
+            LoadError::Unreadable => SpawnError::Invalid,
         }
     }
 }
@@ -741,18 +743,19 @@ pub struct Prepared {
     bootstrap: Bootstrap,
 }
 
-/// Makes a process of `job` from `elf`, called `name` and acting as `identity`, whose
+/// Makes a process of `job` from the image `elf` holds (read from it as it loads, never copied
+/// whole: see `loader`), called `name` and acting as `identity`, whose
 /// bootstrap will carry `nhandles` handles named by `names` (one per handle, each followed by
 /// a NUL) and then `startup_len` start-up bytes (zero until [`Prepared::startup_mut`] fills
-/// them in), but does not start it. Charges, in this order: the process slot, the image and
-/// stack, the bootstrap channel and message, the handle table, the process, its first thread
+/// them in), but does not start it. Charges, in this order: the process slot, the image (a
+/// buffer for its headers while they are read, then its pages) and stack, the bootstrap channel and message, the handle table, the process, its first thread
 /// (`sched::new_user_thread`). That thread starts at `PRIORITY_DEFAULT`, or at the job's
 /// ceiling if that is lower. `Invalid` for a name over `SPAWN_NAME_MAX` bytes, names that do
 /// not match, or names and start-up bytes past `MSG_MAX_BYTES` together; on any error nothing
 /// is left allocated or charged.
-pub fn prepare(
+pub fn prepare<S: ElfSource + ?Sized>(
     job: &Arc<Job>,
-    elf: &[u8],
+    elf: &S,
     name: &str,
     identity: Identity,
     nhandles: usize,
@@ -1033,6 +1036,53 @@ mod tests {
         assert!(log.contains("spawner child exited with 0"), "log:\n{log}");
         assert!(job.pids().is_empty());
         assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(spawn_reads_an_image_larger_than_the_spawners_heap, {
+        // Task 3b (ruling T3-C1): the spawner's job may hold 256 KiB of kernel heap in all, and
+        // the memory object it spawns from is 1 MiB (`handle_rules`, then zeros). A spawn that
+        // copied the whole object into the spawner's heap could not (`NoMemory`); the loader
+        // reads the headers and each page's bytes from the object itself.
+        const SPAWNER_HEAP: u64 = 256 << 10;
+        const IMAGE_OBJECT: u64 = 1 << 20;
+        const _: () = assert!(IMAGE_OBJECT >= 4 * SPAWNER_HEAP);
+        let holder = child_job(JobLimits::UNLIMITED);
+        let big = MemoryObject::create(&holder, IMAGE_OBJECT).expect("room for the object");
+        big.write(0, TEST_HANDLE_RULES_ELF).expect("in range");
+        assert!(TEST_HANDLE_RULES_ELF.len() as u64 <= IMAGE_OBJECT);
+        let parent = child_job(JobLimits {
+            kernel_bytes: SPAWNER_HEAP,
+            ..JobLimits::UNLIMITED
+        });
+        let job = child_job(JobLimits::UNLIMITED);
+        let mut status = None;
+        let log = klog::capture(|| {
+            let handles = vec![
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                (Object::Job(job.clone()), JOB_RIGHTS),
+                (Object::Memory(big), VMO_RIGHTS),
+                (elf_object(&holder, TEST_SPIN_ELF), VMO_RIGHTS),
+            ];
+            let (_, spawner) = spawn(
+                &parent,
+                TEST_SPAWNER_ELF,
+                "spawner",
+                Identity::ROOT,
+                handles,
+                b"debug_log\0job\0elf\0spin_elf\0",
+            )
+            .expect("the spawner loads");
+            status = Some(spawner.wait_exit());
+        });
+        assert_eq!(
+            status,
+            Some(Exited(0)),
+            "number of the first check that failed (negative: the spawn's error); log:\n{log}"
+        );
+        assert!(log.contains("spawner child exited with 0"), "log:\n{log}");
+        assert!(job.pids().is_empty());
+        assert_eq!(job.usage(), JobLimits::default());
+        assert_eq!(parent.usage(), JobLimits::default());
     });
 
     ktest!(spawn_needs_spawn_right, {
