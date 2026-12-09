@@ -6,7 +6,8 @@
 //! The expressions work on bytes, as in the C locale: classes (`\w`, `[[:alpha:]]`) and `-i`
 //! know ASCII only, `.` matches one byte, and other characters match their UTF-8 bytes. (So
 //! `regex` is built without its Unicode tables and fast paths: `grep` is 0.7 MB rather than
-//! 2 MB, and a session copies a program's whole image when it starts one.)
+//! 2 MB, which mattered while a session copied a program's whole image to start it, before
+//! plan 7e Task 3b; turning Unicode back on is a follow-up.)
 //!
 //! It reads a line at a time and writes each match as it comes (`-q` ends at the first), so it
 //! works on endless input.

@@ -25,9 +25,10 @@
 //! own use (its job's `job_usage` less its sessions' jobs') peaked at [`MEASURED_FRAMES`]
 //! frames and [`MEASURED_KERNEL_BYTES`] of kernel heap between packets. A session's start
 //! takes more for a moment, which that measurement does not see: the probe's and the shell's
-//! programs as memory objects of its quota (each under [`PROGRAM_PAGES_MAX`]; `process_spawn`
-//! copies each into `logind`'s kernel heap as well), and the views' deposits ([`VIEW_PAGES`]
-//! each, one a session). `OWN` is at least twice the sum.
+//! programs as memory objects of its quota (each under [`PROGRAM_PAGES_MAX`]; since plan 7e
+//! Task 3b `process_spawn` reads each from its object as it loads it, charging only a buffer
+//! for its headers, at most 64 KiB, to the new process's job: invariant J13), and the views'
+//! deposits ([`VIEW_PAGES`] each, one a session). `OWN` is at least twice the sum.
 
 use sumi_abi::JobLimits;
 
@@ -46,7 +47,10 @@ pub const PROGRAM_PAGES_MAX: u64 = 1024;
 pub const VIEW_PAGES: u64 = 16;
 /// `logind`'s own share of its job: frames.
 pub const OWN_FRAMES: u64 = 4608;
-/// `logind`'s own share of its job: kernel bytes (4.5 MiB).
+/// `logind`'s own share of its job: kernel bytes (4.5 MiB). Raised in plan 7e Task 2 to leave
+/// room for `process_spawn`'s copy of Fude's image into this heap, a copy Task 3b removed
+/// (J13); kept until it is measured again (a follow-up), as are the configs'
+/// `reserve_kernel_bytes` and the sessions' share of what is left (about 3.9 MiB each).
 pub const OWN_KERNEL_BYTES: u64 = 4608 << 10;
 /// The shell's leaf job's reserves: Fude's start (plan 7e ruling L29), measured in the fude
 /// boot as its session's use at the first prompt (1181 frames: its 796 pages of program, its
