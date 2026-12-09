@@ -810,11 +810,12 @@ impl Console {
         let Ok(len) = Resized(size).encode(&mut buf) else {
             return;
         };
-        let conns = self
-            .session
-            .conn
-            .into_iter()
-            .chain(self.session.jobs.values().flat_map(|io| io.conns.values().copied()));
+        let conns = self.session.conn.into_iter().chain(
+            self.session
+                .jobs
+                .values()
+                .flat_map(|io| io.conns.values().copied()),
+        );
         for conn in conns {
             let _ = channel_write(conn, &buf[..len], &[]);
         }
