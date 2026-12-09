@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use qemu::{Console, Files};
 
-const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles and login boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)";
+const USAGE: &str = "usage: cargo xtask <build|run|test> [--cmdline <s>] [--headless] [--timeout <secs>]\n       cargo xtask test [--jobs <n>]   (boots at once: default 3, or $SUMI_TEST_JOBS)\n       cargo xtask test --boots [--jobs <n>]   (only the normal, services, consoles and login boots)\n       cargo xtask ktest <name> [--repeat <n>] [--cores <c>]\n       cargo xtask screenshot <out.png> [--after <secs>]\n       cargo xtask fude-check   (brush's crates checked for Sumi)\n       cargo xtask fude-eye   (a fude boot that saves screendumps to look at by eye)";
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -124,6 +124,7 @@ fn run() -> Result<ExitCode, String> {
                 ExitCode::FAILURE
             })
         }
+        "fude-eye" => fude_eye(&root),
         "fude-check" => {
             std_toolchain::fude_check(&root)?;
             println!("xtask: fude-check passed");
@@ -2380,6 +2381,102 @@ fn fude_boot_check(
         &fail_on(FUDE_BOOT_FAIL_ON),
         FUDE_BOOT_TIMEOUT,
     )
+}
+
+/// `cargo xtask fude-eye`: the login image booted once, `shelltest` logged in on console 2, a
+/// short session typed into Fude (a pipeline, Ctrl+Z and `fg`, `bootlog`, `sudo devctl list`
+/// with the admin box), and a PNG screendump of console 2 after each part, in
+/// `target/sumi/boots/fude-eye/` (plan 7e Task 7: a look by eye, no assertions on the screen).
+fn fude_eye(root: &Path) -> Result<ExitCode, String> {
+    let image = image::compile(root, false, image::Ramdisk::Login)?;
+    let dir = root.join(BOOTS_DIR).join("fude-eye");
+    let dumps: Vec<String> = ["pipeline", "jobs", "bootlog", "sudo-box", "sudo-done"]
+        .iter()
+        .map(|n| {
+            format!(
+                "screendump {} -f png",
+                dir.join(format!("{n}.png")).display()
+            )
+        })
+        .collect();
+    let dump = |n: usize| qemu::Step::Monitor(&dumps[n]);
+    let mut script: Vec<qemu::Step> = FUDE_LOGIN.to_vec();
+    script.extend([
+        qemu::Step::Type("ls /boot/bin | sort | head -n 5; echo ok > /tmp/e1.out\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "e1.out: ok",
+        },
+        dump(0),
+        qemu::Step::Type("sessiontest rawmode\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "raw mode set",
+        },
+        qemu::Step::Monitor("sendkey ctrl-z"),
+        qemu::Step::Type("jobs; echo ok > /tmp/e2.out\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "e2.out: ok",
+        },
+        qemu::Step::Type("fg\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "resumed (modes kept)",
+        },
+        qemu::Step::Monitor("sendkey ctrl-c"),
+        qemu::Step::Type("echo ok > /tmp/e3.out\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "e3.out: ok",
+        },
+        dump(1),
+        qemu::Step::Type("bootlog | tail -n 8; echo ok > /tmp/e4.out\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "e4.out: ok",
+        },
+        dump(2),
+        qemu::Step::Type("sudo devctl list\n"),
+        qemu::Step::Expect {
+            tag: "dispd",
+            text: "prompt on 2",
+        },
+        dump(3),
+        qemu::Step::Type("sumi-test-password\n"),
+        qemu::Step::Expect {
+            tag: "privd",
+            text: "granted (password)",
+        },
+        qemu::Step::Type("echo ok > /tmp/e5.out\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "e5.out: ok",
+        },
+        dump(4),
+    ]);
+    script.extend(FUDE_LOGOUT);
+    let ok = run_boots(
+        1,
+        vec![boot(root, true, "fude-eye".into(), move |_, place, o| {
+            match monitored_login_boot(
+                place,
+                &image,
+                &script,
+                &fail_on(FUDE_BOOT_FAIL_ON),
+                FUDE_BOOT_TIMEOUT,
+            ) {
+                Ok(()) => o.pass("xtask: fude-eye done".into()),
+                Err(e) => o.fail(format!("xtask: fude-eye failed: {e}")),
+            }
+            Ok(())
+        })],
+    );
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// The images of the services boots.
