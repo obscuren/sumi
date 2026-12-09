@@ -620,3 +620,24 @@ fn time_sleep_and_randomness() {
     );
     assert_eq!(r, [7; 9]);
 }
+
+/// Final review F-M4: an object of C's that would run past the end of memory is `EFAULT`,
+/// never a sum that wraps (each is refused before anything is read).
+#[test]
+fn objects_past_the_end_of_memory_are_efault() {
+    let mut p = posix();
+    let end = u64::MAX - 7;
+    assert_eq!(call(&mut p, nr::NANOSLEEP, &[end, 0]), -i64::from(EFAULT));
+    assert_eq!(call(&mut p, nr::READV, &[0, end, 1]), -i64::from(EFAULT));
+    assert_eq!(call(&mut p, nr::WRITEV, &[1, end, 1]), -i64::from(EFAULT));
+    let mut buf = [0u8; 4];
+    assert_eq!(
+        call(
+            &mut p,
+            nr::GETRANDOM,
+            &[buf.as_mut_ptr() as u64, u64::MAX, 0]
+        ),
+        -i64::from(EFAULT)
+    );
+    assert!(p.os().made.is_empty());
+}

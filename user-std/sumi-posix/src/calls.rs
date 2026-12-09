@@ -29,8 +29,9 @@
 //! stderr once, the first time it is made, as `sumi-posix: call N`.
 //!
 //! **Pointers** come from the C program, in its own memory, as Linux's ABI lays them out. A
-//! null one is `EFAULT`; any other is used as given (user space cannot check a pointer the
-//! way Linux's kernel does: a bad one faults the program, as it would in its own code).
+//! null one is `EFAULT`, and so is one whose object would run past the end of memory (every
+//! sum of C's values is checked); any other is used as given (user space cannot check a pointer
+//! the way Linux's kernel does: a bad one faults the program, as it would in its own code).
 
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
@@ -236,6 +237,12 @@ unsafe fn user<'a>(ptr: u64, len: u64) -> Result<&'a mut [u8], Errno> {
     Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
 }
 
+/// The address `by` bytes past the program's `ptr`; `EFAULT` past the end of memory (C's
+/// values are never trusted to add up).
+fn offset(ptr: u64, by: u64) -> Result<u64, Errno> {
+    ptr.checked_add(by).ok_or(EFAULT)
+}
+
 /// Reads a `u64` of the program's at `ptr` (any alignment).
 ///
 /// # Safety
@@ -266,7 +273,7 @@ unsafe fn c_str<'a>(ptr: u64) -> Result<&'a str, Errno> {
     }
     let mut len = 0;
     // SAFETY: the caller's: every byte up to the NUL is the string's.
-    while unsafe { *((ptr + len as u64) as *const u8) } != 0 {
+    while unsafe { *(offset(ptr, len as u64)? as *const u8) } != 0 {
         len += 1;
         if len >= PATH_LIMIT {
             return Err(ENAMETOOLONG);
@@ -287,8 +294,9 @@ unsafe fn iovecs<'a>(iov: u64, count: u64) -> Result<Vec<&'a mut [u8]>, Errno> {
     }
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count {
+        let at = offset(iov, 16 * i)?;
         // SAFETY: the caller's.
-        let (base, len) = unsafe { (read_u64(iov + 16 * i)?, read_u64(iov + 16 * i + 8)?) };
+        let (base, len) = unsafe { (read_u64(at)?, read_u64(offset(at, 8)?)?) };
         // SAFETY: the caller's.
         out.push(unsafe { user(base, len)? });
     }
@@ -493,7 +501,7 @@ impl<O: Os> Posix<O> {
                 Ok(0)
             }
             nr::NANOSLEEP => {
-                let (sec, nsec) = unsafe { (read_u64(a[0])? as i64, read_u64(a[0] + 8)?) };
+                let (sec, nsec) = unsafe { (read_u64(a[0])? as i64, read_u64(offset(a[0], 8)?)?) };
                 if sec < 0 || nsec >= NANOS {
                     return Err(EINVAL);
                 }
