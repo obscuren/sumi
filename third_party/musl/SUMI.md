@@ -85,6 +85,8 @@ A file `sumi/<dir>/<name>.c` stands for `src/<dir>/<name>`: it replaces both tha
 - Work before the thread pointer is set: `__init_tls` calls `__set_thread_area`, so
   `arch_prctl` (158) is answered without touching thread-local storage.
 - Never answer 0 to `clone` (56): that is the child's answer, which no call can give.
+- The auxiliary vector the start file builds must not contain `AT_SYSINFO_EHDR`: musl is
+  built with `VDSO_USEFUL`, so it would look for a vDSO there, and Sumi has none.
 
 ## Checks
 
@@ -98,12 +100,18 @@ A file `sumi/<dir>/<name>.c` stands for `src/<dir>/<name>`: it replaces both tha
   `alltypes_generated`, `syscall_h_also_defines_sys_names`,
   `raw_syscalls_are_found_in_a_disassembly`, `no_raw_syscalls_scans_every_member`.
 
-To see that this folder is the release plus the changes above:
+To see that the vendoring commit (`03c197f`) holds the release unchanged, compare git tree
+ids: the tag's tree is `327fcb21f2dab7b27c3c8b11f74c04fe13883526`, and
+
+    git rev-parse 03c197f:third_party/musl
+
+prints the same (as does `git -C <musl clone> rev-parse 'v1.2.6^{tree}'`). To see that this
+folder is the release plus the changes above:
 
     git -C <musl clone> archive v1.2.6 | tar -x -C /tmp/musl-v1.2.6
     diff -r /tmp/musl-v1.2.6 third_party/musl
 
-shows only `arch/x86_64/syscall_arch.h`, `sumi/` and this file.
+shows only `arch/x86_64/syscall_arch.h`, `sumi/` and this file. Both are by hand.
 
 ## Updating
 
@@ -113,4 +121,5 @@ shows only `arch/x86_64/syscall_arch.h`, `sumi/` and this file.
 3. Redo change 1 in the new `syscall_arch.h`; look for new `syscall` instructions
    (`grep -rlw syscall src/*/x86_64`) and give each its `sumi/` file.
 4. `cargo xtask musl` (its `no_raw_syscalls` names any missed), then `cargo xtask test`.
-5. Update the release above and the invariant T5's *Where*.
+5. Update the release above, the tag's tree id under Checks, and the invariant T5 (its
+   tree id and *Where*).
