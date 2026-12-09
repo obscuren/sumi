@@ -163,6 +163,8 @@ fn control() -> Arc<FakeControl> {
 struct IdLauncher {
     next: Arc<Mutex<i32>>,
     groups: Arc<Mutex<Vec<ProcessGroup>>>,
+    /// The processes it was asked to start in the background (`&`).
+    background: Arc<Mutex<Vec<i32>>>,
 }
 
 impl IdLauncher {
@@ -170,6 +172,7 @@ impl IdLauncher {
         Self {
             next: Arc::new(Mutex::new(first)),
             groups: Arc::default(),
+            background: Arc::default(),
         }
     }
 }
@@ -190,6 +193,12 @@ impl ProcessLauncher for IdLauncher {
             .lock()
             .map_err(|_| std::io::Error::other("poisoned"))?
             .push(request.process_group);
+        if request.background {
+            self.background
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned"))?
+                .push(pid);
+        }
         let pgid = match request.process_group {
             ProcessGroup::Join(pgid) => Some(pgid),
             ProcessGroup::New { .. } | ProcessGroup::NewSession => Some(pid),
@@ -394,6 +403,98 @@ async fn kill_reaches_a_launched_job_through_the_hook() -> Result<()> {
             Call::Kill(JobTarget::Group(9600), "SIGTERM".into()),
             Call::Continue(JobTarget::Group(9600))
         ]
+    );
+
+    Ok(())
+}
+
+/// Sumi patch 10: under an embedder's job control, an `&` pipeline of plain commands is
+/// launched by the shell itself, in the background: the job has its processes, so `$!` is its
+/// last process's ID and `kill %1` reaches its group through the hook.
+#[tokio::test]
+async fn an_and_pipeline_is_launched_with_its_ids() -> Result<()> {
+    let launcher = IdLauncher::new(10_700);
+    let (shell, out, _) = run(
+        &launcher,
+        "./stops | ./stops &\necho \"bang=$!\"\njobs -l\nkill %1",
+    )
+    .await?;
+
+    assert_eq!(shell.last_exit_status(), 0);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.first(), Some(&"bang=10701"));
+    // (The command line as brush writes a pipeline back, for an `&` task too.)
+    assert!(
+        lines
+            .get(1)
+            .is_some_and(|l| l.starts_with("[1]+  10700 Running\t./stops |")),
+        "{lines:?}"
+    );
+    assert_eq!(
+        *launcher
+            .background
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?,
+        [10_700, 10_701]
+    );
+    assert_eq!(
+        control().calls_about(10_700),
+        [
+            Call::Kill(JobTarget::Group(10_700), "SIGTERM".into()),
+            Call::Continue(JobTarget::Group(10_700))
+        ]
+    );
+
+    Ok(())
+}
+
+/// `wait $!` waits for the job of the process (patch 10): its status is the shell's. A pid
+/// that is no job's is refused with 127, as bash does.
+#[tokio::test]
+async fn wait_for_a_job_by_its_process_id() -> Result<()> {
+    let launcher = IdLauncher::new(11_800);
+    let (shell, _, err) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run(&launcher, "./stops &\nbg %1\nwait $!"),
+    )
+    .await
+    .context("`wait $!` did not finish")??;
+    assert_eq!(shell.last_exit_status(), 7, "{err:?}");
+
+    let (shell, _, err) = run(&launcher, "wait 99999").await?;
+    assert_eq!(shell.last_exit_status(), 127);
+    assert!(
+        err.contains("pid 99999 is not a child of this shell"),
+        "{err:?}"
+    );
+
+    Ok(())
+}
+
+/// What isn't a pipeline of plain commands still runs as a task of the shell's own (patch 10):
+/// a compound command, a builtin, a function, a command substitution. Such a job has no
+/// processes to name, so `$!` is empty.
+#[tokio::test]
+async fn other_and_lists_stay_tasks() -> Result<()> {
+    let launcher = IdLauncher::new(12_900);
+    let (_, out, _) = run(
+        &launcher,
+        "f() { :; }\n{ ./a; } &\necho \"1=$!\"\ntrue &\necho \"2=$!\"\nf &\necho \"3=$!\"\n\
+         ./a $(echo x) &\necho \"4=$!\"\n./a && ./b &\necho \"5=$!\"\nwait",
+    )
+    .await?;
+
+    // (`wait`'s lines follow: the tasks are waited for, so the output ends.)
+    assert_eq!(
+        out.lines().take(5).collect::<Vec<_>>(),
+        ["1=", "2=", "3=", "4=", "5="]
+    );
+    assert!(
+        launcher
+            .background
+            .lock()
+            .map_err(|_| anyhow::anyhow!("poisoned"))?
+            .is_empty()
     );
 
     Ok(())

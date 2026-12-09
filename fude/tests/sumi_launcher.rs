@@ -737,8 +737,7 @@ fn failed_spawn_kills_its_job() {
 
 /// Invariant D9: a pipeline started with `&` gets no console job and is never put in front,
 /// nor the run's input (brush gives it `/dev/null`, on the host a file, so pumped); Ctrl+C does
-/// not reach it (it is the shell's own then). (`kill %1` cannot reach it: brush runs an `&`
-/// job as a task of its own, which has no process IDs; a follow-up. The hang-up ends it.)
+/// not reach it (it is the shell's own then). The hang-up ends it.
 #[test]
 fn background_not_foreground() {
     let mut h = Harness::new(true);
@@ -1037,4 +1036,129 @@ fn stderr_to_stdout_file_keeps_order() {
     assert_eq!(status, 0);
     assert_eq!(h.read("f"), "o1\ne1\no2\n");
     assert_eq!(h.world.count(&Call::StreamPair), 1);
+}
+
+/// Review I2 (ruling T3-I2): a builtin `read` after a program that was given the same file
+/// reads on where the program stopped, not where the pump did: `while read l; do prog; done
+/// < f` runs once a line.
+#[test]
+fn builtin_read_after_a_program_keeps_its_offset() {
+    let mut h = Harness::new(true);
+    std::fs::write(h.path("in"), "a\nb\nc\n").unwrap();
+    let status = h.run(
+        &format!(
+            "while read l; do ./emit \"$l\"; done < {} > {}",
+            h.path("in"),
+            h.path("f")
+        ),
+        none,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(h.read("f"), "a\nb\nc\n");
+}
+
+/// What a program read itself stays read (ruling T3-I2): `{ ./line; read x; }` gives the
+/// program the first line and `read` the second.
+#[test]
+fn what_a_program_read_stays_read() {
+    let mut h = Harness::new(true);
+    std::fs::write(h.path("in"), "1\n2\n3\n").unwrap();
+    let status = h.run(
+        &format!(
+            "{{ ./line; read x; echo \"r$x\"; }} < {} > {}",
+            h.path("in"),
+            h.path("f")
+        ),
+        none,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(h.read("f"), "1\nr2\n");
+}
+
+// ---------------------------------------------------------------------------------------------
+// `&` jobs (review I1, ruling T3-I1): brush launches an `&` pipeline of plain commands itself
+// (brush patch 10), so its job has the launcher's process IDs.
+
+/// `kill %1` reaches an `&` job's pipeline through the hook: its job is killed, and `wait %1`
+/// reports 128 + `SIGTERM`'s 15.
+#[test]
+fn kill_reaches_an_and_job() {
+    let mut h = Harness::new(true);
+    assert_eq!(h.run("./wait | ./wait & kill %1; wait %1", none), 143);
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1);
+}
+
+/// `kill -s NAME %1` too: `STOP` suspends the `&` pipeline (every process of it reported
+/// stopped), `CONT` resumes it (its token closes and the stops go), `KILL` ends it. Had the
+/// stops stayed, `wait %1` would see the job stopped (148).
+#[test]
+fn kill_s_stops_continues_and_kills_an_and_job() {
+    let mut h = Harness::new(true);
+    let status = h.run(
+        "./wait | ./wait & kill -s STOP %1; kill -s CONT %1; kill -s KILL %1; wait %1",
+        none,
+    );
+    assert_eq!(status, 137);
+    assert_eq!(h.world.count(&Call::Suspend(1)), 1);
+    assert_eq!(h.world.count(&Call::CloseToken(1)), 1);
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1);
+
+    // Killed while stopped: the kill drops the stops as well.
+    drop(h);
+    let mut h = Harness::new(true);
+    let status = h.run("./wait | ./wait & kill -s STOP %1; kill %1; wait %1", none);
+    assert_eq!(status, 143);
+    assert_eq!(h.world.count(&Call::Suspend(1)), 1);
+}
+
+/// `$!` is the ID of the last process of the last `&` pipeline, as bash's.
+#[test]
+fn dollar_bang_is_the_and_pipelines_last_process() {
+    let mut h = Harness::new(true);
+    let f = h.path("f");
+    h.run(
+        &format!("./wait | ./wait & echo $! > {f}; kill %1; wait"),
+        none,
+    );
+    // The fake's first process is 101.
+    assert_eq!(h.read("f"), "102\n");
+}
+
+/// `wait $!` waits for the `&` job (here until the hang-up ends it).
+#[test]
+fn wait_for_dollar_bang() {
+    let mut h = Harness::new(true);
+    let status = h.run("./wait & wait $!", |_, launcher| {
+        running(launcher, 1);
+        launcher.hang_up();
+    });
+    assert_eq!(status, 137);
+}
+
+/// `fg %1` on a running `&` job puts it in front: Ctrl+C reaches it (it doesn't opt in, so it
+/// is killed: 130) and `fg` waits for it. It gets no console job: its stdin stays what brush
+/// gave it (`/dev/null`).
+#[test]
+fn fg_puts_a_running_and_job_in_front() {
+    let mut h = Harness::new(true);
+    h.run("./wait &", none);
+    assert_eq!(h.launcher.in_front(), 0);
+    let status = h.run("fg %1", |_, launcher| {
+        let deadline = Instant::now() + PATIENCE;
+        while launcher.in_front() == 0 {
+            assert!(Instant::now() < deadline, "waited for `fg`");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        launcher.key(Key::Interrupt);
+    });
+    assert_eq!(status, 130);
+    assert_eq!(h.world.count(&Call::KillJob(1)), 1);
+    assert!(
+        !h.world
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::OpenJob(_))),
+        "{:?}",
+        h.world.calls()
+    );
 }

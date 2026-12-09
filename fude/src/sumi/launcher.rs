@@ -15,8 +15,11 @@
 //!   processes gets a job connection of its own to it as `tty` ([`Spawner::connect_job`]).
 //!   The shell's own stdin is [`ConsoleInput`], the run's stdin, so a builtin's `read` reads
 //!   the run's input too, and Ctrl+D ends that alone (ruling T2-I3). A pipeline started in
-//!   the background (`cmd &`, [`crate::tasks::in_background`]) gets no console and never comes
-//!   in front. Before the next prompt the run ends ([`Launcher::end_run`]) and the shell's own
+//!   the background gets no console and is not in front: an `&` pipeline of plain commands
+//!   brush launches itself (`LaunchRequest::background`, brush patch 10, so its job has these
+//!   IDs and `kill %N`, `fg %N` and `$!` reach it), any other `&` list's launches come from a
+//!   task of its own ([`crate::tasks::in_background`]). `fg` puts a running one in front: Ctrl+C
+//!   reaches it, and its stdin stays `/dev/null` (ruling T3-I1). Before the next prompt the run ends ([`Launcher::end_run`]) and the shell's own
 //!   job comes in front again.
 //! - **Ctrl+C** (spec §12.4, [`Launcher::key`]): `INTERRUPT` on the `ctl` of each process of
 //!   the foreground pipelines that said `HANDLES_INTERRUPTS`; a pipeline none of whose
@@ -35,15 +38,19 @@
 //!   to it; a thread of the pump's own copies the file into the stream (`<`) or the stream
 //!   into the file (`>`, `>>`), through Fude's one `File`, so its one offset is shared as
 //!   Unix's open-file description is. A process's exit is reported only after what it wrote
-//!   is in the file. A file is never handed on as `fd:N:file`; descriptors past 2 are not
+//!   is in the file. When the last process given a read file's pump exits, the pump stops and
+//!   the file goes back by what it read and no process took (ruling T3-I2), so a builtin `read`
+//!   after it reads on where the programs stopped. A file is never handed on as `fd:N:file`; descriptors past 2 are not
 //!   handed on at all.
 //! - **The hang-up** ([`Launcher::hang_up`]): every pipeline's job is killed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use brush_core::ExecutionResult;
 use brush_core::extensions::ProcessLauncher;
@@ -310,6 +317,10 @@ pub(crate) struct Pump<S: Spawner> {
     shared: Arc<PumpShared<S::Stream>>,
     end: S::Stream,
     reads: bool,
+    /// For a file read from: the processes given it that have not exited yet. When the last
+    /// exits, the pump stops and the file goes back to where they stopped reading (ruling
+    /// T3-I2).
+    users: usize,
 }
 
 /// What a pump's thread and the launcher share.
@@ -322,7 +333,30 @@ struct PumpShared<E> {
     reader: Option<E>,
     /// Held by whoever copies the stream into the file (the thread, or a drain).
     copying: Mutex<()>,
+    /// A read file's pump is to stop (its last reader exited).
+    stop: AtomicBool,
+    /// A read file's pump has stopped: the bytes it read from the file and holds unwritten.
+    ended: Mutex<Option<usize>>,
+    /// Signalled when `ended` is set.
+    ended_cv: Condvar,
 }
+
+impl<E> PumpShared<E> {
+    fn new(file: &Arc<std::fs::File>, reader: Option<E>) -> Self {
+        Self {
+            file: Arc::clone(file),
+            reader,
+            copying: Mutex::new(()),
+            stop: AtomicBool::new(false),
+            ended: Mutex::new(None),
+            ended_cv: Condvar::new(),
+        }
+    }
+}
+
+/// How long a stopping input pump is waited for between drains of its stream (it may be
+/// blocked writing into a full one).
+const PUMP_STOP_POLL: Duration = Duration::from_millis(5);
 
 /// The launcher's state.
 pub(crate) struct State<S: Spawner> {
@@ -513,7 +547,65 @@ impl<S: Spawner> Inner<S> {
         }
         state
             .pumps
-            .retain(|p| Arc::strong_count(&p.shared.file) > 1);
+            .retain(|p| Arc::strong_count(&p.shared.file) > 1 || p.users > 0);
+    }
+
+    /// A process given the read file of `pump` exited (or never started). When it was the
+    /// last, the pump stops and the file is set back by what the pump read and no process did
+    /// (ruling T3-I2): the bytes still in its stream and any it held unwritten. A later
+    /// process given the file gets a new pump, and a builtin `read` reads on from there.
+    fn reader_exited(&self, state: &mut State<S>, pump: &Arc<PumpShared<S::Stream>>) {
+        let Some(at) = state
+            .pumps
+            .iter()
+            .position(|p| p.reads && Arc::ptr_eq(&p.shared, pump))
+        else {
+            return;
+        };
+        let p = &mut state.pumps[at];
+        p.users = p.users.saturating_sub(1);
+        if p.users > 0 {
+            return;
+        }
+        let p = state.pumps.remove(at);
+        let unread = stop_input_pump(&p.shared, &p.end);
+        if unread > 0 {
+            let back = i64::try_from(unread).unwrap_or(i64::MAX);
+            if let Err(e) = (&*p.shared.file).seek(io::SeekFrom::Current(-back)) {
+                eprintln!("fude: a file read ahead of its readers: {e}");
+            }
+        }
+    }
+}
+
+/// Stops a read file's pump: what it read from the file and no reader took, in bytes (what is
+/// left in its stream, read here through the launcher's `end`, and what the thread held).
+fn stop_input_pump<E: StreamEnd>(shared: &PumpShared<E>, end: &E) -> u64 {
+    shared.stop.store(true, Ordering::SeqCst);
+    let mut buf = vec![0u8; PUMP_CHUNK];
+    let mut unread = 0u64;
+    let mut drain = |unread: &mut u64| {
+        // Until the stream is empty for now (`None`) or ended (`Some(0)`).
+        while let Ok(Some(n)) = end.try_read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            *unread += n as u64;
+        }
+    };
+    loop {
+        // Emptied first: the thread may be waiting to write into a full stream.
+        drain(&mut unread);
+        let ended = shared.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = *ended {
+            drop(ended);
+            drain(&mut unread);
+            return unread + held as u64;
+        }
+        let _ = shared
+            .ended_cv
+            .wait_timeout(ended, PUMP_STOP_POLL)
+            .unwrap_or_else(PoisonError::into_inner);
     }
 }
 
@@ -651,6 +743,12 @@ impl<S: Spawner> Launcher<S> {
             .sum()
     }
 
+    /// How many of its pipelines run in front (Ctrl+C, Ctrl+Z and Ctrl+\ reach them).
+    #[must_use]
+    pub fn in_front(&self) -> usize {
+        Inner::foreground_groups(&self.inner.lock()).len()
+    }
+
     /// Kills the process `pid` the launcher started (a peek cut short).
     pub fn kill_process(&self, pid: Pid) {
         let mut state = self.inner.lock();
@@ -665,13 +763,14 @@ impl<S: Spawner> Launcher<S> {
     }
 
     /// What a process gets as `fd`: see [`Fd`]. Pumps the files (ruling L10); the pumps it
-    /// gets go into `pumps` (drained when it exits).
+    /// gets go into `pumps`, with whether it reads them (a written file's is drained when it
+    /// exits, a read file's let go: [`Inner::reader_exited`]).
     fn fd(
         &self,
         state: &mut State<S>,
         fd: brush_core::ShellFd,
         file: Option<OpenFile>,
-        pumps: &mut Vec<Arc<PumpShared<S::Stream>>>,
+        pumps: &mut Vec<(Arc<PumpShared<S::Stream>>, bool)>,
     ) -> io::Result<Fd<S>> {
         let input = fd == OpenFiles::STDIN_FD;
         Ok(match file {
@@ -695,9 +794,10 @@ impl<S: Spawner> Launcher<S> {
             Some(OpenFile::File(file)) => {
                 let pump = self.pump(state, &file, input)?;
                 let end = pump.end.duplicate()?;
-                if !input {
-                    pumps.push(Arc::clone(&pump.shared));
+                if input {
+                    pump.users += 1;
                 }
+                pumps.push((Arc::clone(&pump.shared), input));
                 Fd::Stream(end)
             }
             Some(_) => Fd::Null,
@@ -710,7 +810,7 @@ impl<S: Spawner> Launcher<S> {
         state: &'s mut State<S>,
         file: &Arc<std::fs::File>,
         reads: bool,
-    ) -> io::Result<&'s Pump<S>> {
+    ) -> io::Result<&'s mut Pump<S>> {
         let at = state
             .pumps
             .iter()
@@ -720,19 +820,9 @@ impl<S: Spawner> Launcher<S> {
             None => {
                 let (writer, reader) = self.inner.spawner.stream_pair()?;
                 let (end, shared, thread_writer) = if reads {
-                    let shared = PumpShared {
-                        file: Arc::clone(file),
-                        reader: None,
-                        copying: Mutex::new(()),
-                    };
-                    (reader, Arc::new(shared), Some(writer))
+                    (reader, Arc::new(PumpShared::new(file, None)), Some(writer))
                 } else {
-                    let shared = PumpShared {
-                        file: Arc::clone(file),
-                        reader: Some(reader),
-                        copying: Mutex::new(()),
-                    };
-                    (writer, Arc::new(shared), None)
+                    (writer, Arc::new(PumpShared::new(file, Some(reader))), None)
                 };
                 let thread = Arc::clone(&shared);
                 std::thread::Builder::new()
@@ -742,17 +832,24 @@ impl<S: Spawner> Launcher<S> {
                         Some(writer) => pump_in(&thread, &writer),
                         None => pump_out(&thread),
                     })?;
-                state.pumps.push(Pump { shared, end, reads });
+                state.pumps.push(Pump {
+                    shared,
+                    end,
+                    reads,
+                    users: 0,
+                });
                 state.pumps.len() - 1
             }
         };
-        Ok(&state.pumps[at])
+        Ok(&mut state.pumps[at])
     }
 
     /// Starts `request` (see the module docs).
     fn launch(&self, mut request: LaunchRequest) -> io::Result<ChildProcess> {
         let inner = &self.inner;
-        let foreground = !crate::tasks::in_background();
+        // In the background: a stage of an `&` pipeline brush launched itself (brush patch 10),
+        // or a launch from an `&` list's task.
+        let foreground = !request.background && !crate::tasks::in_background();
         let mut pumps = Vec::new();
         // Under the lock: the pipeline, the process's streams and its `tty`.
         let (id, job, launch) = {
@@ -844,12 +941,22 @@ impl<S: Spawner> Launcher<S> {
             Ok(spawned) => spawned,
             Err(e) => {
                 if let Some(status) = g.killed {
+                    for (pump, reads) in &pumps {
+                        if *reads {
+                            inner.reader_exited(&mut state, pump);
+                        }
+                    }
                     return Ok(ChildProcess::from_future(std::future::ready(Ok(
                         ExecutionResult::new(status),
                     ))));
                 }
                 // Never tried again (ruling L11): the pipeline's job goes.
                 inner.spawner.kill_job(&g.job);
+                for (pump, reads) in &pumps {
+                    if *reads {
+                        inner.reader_exited(&mut state, pump);
+                    }
+                }
                 return Err(e);
             }
         };
@@ -875,13 +982,20 @@ impl<S: Spawner> Launcher<S> {
         let weak = Arc::downgrade(inner);
         let future = async move {
             let exit = exit.await;
-            let status = match weak.upgrade() {
+            let inner = weak.upgrade();
+            let status = match &inner {
                 Some(inner) => inner.exited(id, pid, exit),
                 None => KILLED_STATUS,
             };
-            // What it wrote is in its files before its end is reported (ruling L10).
-            for pump in &pumps {
-                drain(pump);
+            // What it wrote is in its files before its end is reported (ruling L10), and a
+            // file it read is back where its readers stopped (ruling T3-I2).
+            for (pump, reads) in &pumps {
+                if !*reads {
+                    drain(pump);
+                } else if let Some(inner) = &inner {
+                    let mut state = inner.lock();
+                    inner.reader_exited(&mut state, pump);
+                }
             }
             Ok(ExecutionResult::new(status))
         };
@@ -906,22 +1020,31 @@ impl<S: Spawner + Default> ProcessLauncher for Launcher<S> {
     }
 }
 
-/// Copies `file` into the stream (`<`) until the file ends or no reader is left; then the
-/// write end closes, the readers' end of input.
+/// Copies `file` into the stream (`<`) until the file ends, no reader is left or the launcher
+/// stops it; then the write end closes, the readers' end of input. When it stops it says what
+/// it read and did not write (`ended`).
 fn pump_in<E: StreamEnd>(shared: &PumpShared<E>, writer: &E) {
     let mut buf = vec![0u8; PUMP_CHUNK];
-    loop {
+    let held = loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            break 0;
+        }
         match (&*shared.file).read(&mut buf) {
-            Ok(0) => return,
+            Ok(0) => break 0,
             Ok(n) => {
+                if shared.stop.load(Ordering::SeqCst) {
+                    break n;
+                }
                 if writer.write_all(&buf[..n]).is_err() {
-                    return;
+                    break 0;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return,
+            Err(_) => break 0,
         }
-    }
+    };
+    *shared.ended.lock().unwrap_or_else(PoisonError::into_inner) = Some(held);
+    shared.ended_cv.notify_all();
 }
 
 /// Copies the stream into `file` (`>`, `>>`) until no writer is left.

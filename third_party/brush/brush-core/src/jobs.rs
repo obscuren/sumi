@@ -533,6 +533,21 @@ impl Job {
         None
     }
 
+    /// The ID of the job's last process, if it has one (`$!` after `bg`; Sumi patch 10).
+    pub fn last_pid(&self) -> Option<sys::process::ProcessId> {
+        self.tasks.iter().rev().find_map(|task| match task {
+            JobTask::External(child) => child.pid(),
+            JobTask::Internal(_) => None,
+        })
+    }
+
+    /// Whether process `pid` is one of the job's (`wait PID`; Sumi patch 10).
+    pub fn has_process(&self, pid: sys::process::ProcessId) -> bool {
+        self.tasks
+            .iter()
+            .any(|task| matches!(task, JobTask::External(child) if child.pid() == Some(pid)))
+    }
+
     /// Tries to retrieve the process group ID (PGID) of the job: that of its own process group,
     /// if it has one, or else its representative pid.
     pub fn process_group_id(&self) -> Option<sys::process::ProcessId> {

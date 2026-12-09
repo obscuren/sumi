@@ -110,6 +110,10 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     /// The status of each of the commands in the last pipeline.
     last_pipeline_statuses: Vec<u8>,
 
+    /// The ID of the last process of the last pipeline the shell launched with `&` (`$!`), if
+    /// it launched it itself (Sumi patch 10).
+    last_background_pid: Option<crate::sys::process::ProcessId>,
+
     /// Clone depth from the original ancestor shell.
     depth: usize,
 
@@ -181,6 +185,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             last_exit_status: self.last_exit_status,
             last_exit_status_change_count: self.last_exit_status_change_count,
             last_pipeline_statuses: self.last_pipeline_statuses.clone(),
+            last_background_pid: self.last_background_pid,
             name: self.name.clone(),
             args: self.args.clone(),
             version: self.version.clone(),
@@ -393,6 +398,17 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
     /// Returns the launcher that starts the processes the shell runs.
     pub const fn process_launcher(&self) -> &SE::ProcessLauncher {
         &self.process_launcher
+    }
+
+    /// The ID of the last process of the last pipeline launched with `&` or continued with
+    /// `bg`, if the shell knows it (`$!`; Sumi patch 10).
+    pub const fn last_background_pid(&self) -> Option<crate::sys::process::ProcessId> {
+        self.last_background_pid
+    }
+
+    /// Records the ID `$!` gives (see [`Self::last_background_pid`]).
+    pub const fn set_last_background_pid(&mut self, pid: Option<crate::sys::process::ProcessId>) {
+        self.last_background_pid = pid;
     }
 
     /// Returns the spawner that starts the tasks the shell runs concurrently with

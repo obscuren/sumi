@@ -2057,6 +2057,22 @@ const FUDE_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "redir.out: 2",
     },
+    // Ruling T3-I2: a program given the loop's input leaves the file where it stopped
+    // reading (`mkdir` reads none of it), so the builtin `read` gets every line.
+    qemu::Step::Type(
+        "while read l; do mkdir -p /tmp/d; echo \"$l\"; done < /tmp/in > /tmp/loop.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "loop.out: 2",
+    },
+    // Ruling T3-I1 (brush patch 10): an `&` pipeline of programs has its process IDs, so
+    // `kill %1` reaches its job and `wait %1` ends with 143 (128 + `SIGTERM`'s 15).
+    qemu::Step::Type("sessiontest spinner & kill %1; wait %1; echo $? > /tmp/bgkill.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "bgkill.out: 143",
+    },
     // A builtin `read` reads the command line's console job: Ctrl+D ends its input (status
     // 1), not Fude's, which answers the next line.
     qemu::Step::Type("echo set > /tmp/set.out; read x; echo \"r$?\" > /tmp/rd.out\n"),

@@ -122,6 +122,15 @@ fn with_installed<T>(f: impl FnOnce(&dyn JobControl) -> T) -> T {
 }
 
 /// See [`JobControl::stop_notification`].
+/// Whether an embedder's job control is installed (Sumi patch 10: the shell then launches an
+/// `&` pipeline of plain commands itself).
+pub(crate) fn installed() -> bool {
+    INSTALLED
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+}
+
 pub(crate) fn stop_notification() -> Notification {
     with_installed(|c| c.stop_notification())
 }
