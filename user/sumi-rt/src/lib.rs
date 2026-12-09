@@ -330,6 +330,8 @@ impl Bootstrap {
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect(),
             cwd: &self.cwd,
+            // `std` does not keep the terminal marks yet (phase 7.5b Task 6).
+            terminal: 0,
         }
     }
 }

@@ -263,6 +263,7 @@ fn startup_read_before_the_box() {
         args: vec![b"hello", b"-x"],
         env: vec![(b"HOME", b"/home/test")],
         cwd: b"/home/test",
+        terminal: 0,
     };
     let mut bytes = vec![0u8; startup.encoded_len()];
     let n = startup.encode(&mut bytes).unwrap();
@@ -275,6 +276,7 @@ fn startup_read_before_the_box() {
         args: vec![b"hello", &[0xFF, 0xFE]],
         env: vec![],
         cwd: b"/",
+        terminal: 0,
     };
     let mut bytes = vec![0u8; not_text.encoded_len()];
     let n = not_text.encode(&mut bytes).unwrap();

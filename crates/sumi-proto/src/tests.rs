@@ -23,7 +23,7 @@ use crate::header::{self, HEADER_LEN, Header};
 use crate::input::{self, Events, InputEvent};
 use crate::keeper::{HowMuch, HowMuchReply, Keep};
 use crate::rtc::{GetTime, Time};
-use crate::startup::{STARTUP_COUNT_MAX, Startup, split_bootstrap};
+use crate::startup::{STARTUP_COUNT_MAX, Startup, child_terminal, split_bootstrap};
 use crate::{BAD_MESSAGE, BAD_PATH, NAME_MAX, OK, PATH_MAX, Status, from_error, kind, path};
 
 /// xorshift64*: deterministic, so a failure reproduces.
@@ -1412,6 +1412,7 @@ fn startup_example() -> Startup<'static> {
             (b"HOME", b"/home/jeff"),
         ],
         cwd: b"/home/jeff",
+        terminal: 0,
     }
 }
 
@@ -1427,9 +1428,10 @@ fn startup_bytes(s: &Startup<'_>) -> Result<Vec<u8>, Status> {
 fn startup_round_trips() {
     let s = startup_example();
     let bytes = startup_bytes(&s).expect("it encodes");
-    // The layout, pinned: magic, version, counts, then length-prefixed fields.
+    // The layout, pinned: magic, version, counts, then length-prefixed fields, then the
+    // terminal marks.
     let mut want: Vec<u8> = Vec::new();
-    want.extend_from_slice(b"SU\x01");
+    want.extend_from_slice(b"SU\x02");
     want.extend_from_slice(&3u16.to_le_bytes());
     want.extend_from_slice(&2u16.to_le_bytes());
     for arg in [b"ls".as_slice(), b"-l", b"/tmp"] {
@@ -1447,6 +1449,7 @@ fn startup_round_trips() {
     }
     want.extend_from_slice(&10u16.to_le_bytes());
     want.extend_from_slice(b"/home/jeff");
+    want.push(0);
     assert_eq!(bytes, want);
     assert_eq!(s.encoded_len(), bytes.len());
     assert_eq!(Startup::decode(&bytes), Ok(s));
@@ -1455,6 +1458,7 @@ fn startup_round_trips() {
         args: vec![b"".as_slice(), b"a=b"],
         env: vec![(b"EMPTY".as_slice(), b"".as_slice()), (b"EQ", b"x=y")],
         cwd: b"/",
+        terminal: 0,
     };
     let bytes = startup_bytes(&odd).expect("it encodes");
     assert_eq!(odd.encoded_len(), bytes.len());
@@ -1471,7 +1475,8 @@ fn startup_absent_is_empty() {
     assert_eq!(empty, Startup::empty());
     // The empty start-up encodes to a real message, which decodes to it too.
     let bytes = startup_bytes(&Startup::empty()).expect("it encodes");
-    assert_eq!(bytes, b"SU\x01\0\0\0\0\x01\0/");
+    assert_eq!(bytes, b"SU\x02\0\0\0\0\x01\0/\0");
+    assert_eq!(empty.terminal, 0);
     assert_eq!(Startup::decode(&bytes), Ok(Startup::empty()));
 }
 
@@ -1482,6 +1487,7 @@ fn refuses_key(key: &[u8]) {
         args: vec![],
         env: vec![(key, b"v".as_slice())],
         cwd: b"/",
+        terminal: 0,
     };
     assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE), "encode {key:?}");
     let mut bytes: Vec<u8> = b"SU\x01\0\0\x01\0".to_vec();
@@ -1524,6 +1530,7 @@ fn startup_refuses_relative_cwd() {
             args: vec![],
             env: vec![],
             cwd,
+            terminal: 0,
         };
         assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE), "encode {cwd:?}");
         let mut bytes: Vec<u8> = b"SU\x01\0\0\0\0".to_vec();
@@ -1536,6 +1543,7 @@ fn startup_refuses_relative_cwd() {
         args: vec![],
         env: vec![],
         cwd: long.as_bytes(),
+        terminal: 0,
     };
     assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE), "a cwd past PATH_MAX");
     for cwd in [b"/".as_slice(), b"/boot", b"/home/jeff"] {
@@ -1543,6 +1551,7 @@ fn startup_refuses_relative_cwd() {
             args: vec![],
             env: vec![],
             cwd,
+            terminal: 0,
         };
         let bytes = startup_bytes(&s).expect("an absolute cwd encodes");
         assert_eq!(Startup::decode(&bytes).map(|s| s.cwd), Ok(cwd));
@@ -1586,7 +1595,8 @@ fn split_bootstrap_finds_the_start() {
 /// `BAD_MESSAGE` (to 0 bytes it is the empty start-up), as is a trailing byte; encoding into
 /// any buffer too small fails without writing past it; and 10 000 seeded inputs (random
 /// bytes, the right magic with a random body, and the encoding with bytes changed, cut or
-/// extended) never panic, and whatever they decode to encodes back to the same bytes.
+/// extended) never panic, and whatever they decode to encodes back to the same bytes (a
+/// version 1 message to the version 2 message that says the same).
 #[test]
 fn startup_random_bytes_never_panic() {
     let s = startup_example();
@@ -1615,8 +1625,8 @@ fn startup_random_bytes_never_panic() {
         );
         assert!(small[len..].iter().all(|&b| b == 0xAA));
     }
-    // Another version, or another magic.
-    for (at, value) in [(0, b'X'), (1, b'X'), (2, 0), (2, 2)] {
+    // Another version (version 1 has no last byte: this one is left over), or another magic.
+    for (at, value) in [(0, b'X'), (1, b'X'), (2, 0), (2, 1), (2, 3)] {
         let mut bad = encoding.clone();
         bad[at] = value;
         assert_eq!(
@@ -1634,7 +1644,8 @@ fn startup_random_bytes_never_panic() {
                 rng.bytes(len)
             }
             1 => {
-                let mut input = b"SU\x01".to_vec();
+                let mut input = b"SU".to_vec();
+                input.push(1 + rng.below(2) as u8);
                 let len = rng.below(300);
                 input.extend(rng.bytes(len));
                 input
@@ -1663,7 +1674,14 @@ fn startup_random_bytes_never_panic() {
         if let Ok(got) = Startup::decode(&input) {
             decoded += 1;
             if !input.is_empty() {
-                assert_eq!(startup_bytes(&got).as_deref(), Ok(input.as_slice()));
+                // Version 1 comes back as version 2 says the same: no terminal marks.
+                let mut want = input.clone();
+                if input[2] == 1 {
+                    assert_eq!(got.terminal, 0);
+                    want[2] = 2;
+                    want.push(0);
+                }
+                assert_eq!(startup_bytes(&got).as_deref(), Ok(want.as_slice()));
             }
         }
     }
@@ -1686,6 +1704,7 @@ fn startup_limits_refused() {
         args: args.clone(),
         env: env.clone(),
         cwd: b"/",
+        terminal: 0,
     };
     let bytes = startup_bytes(&full).expect("4096 of each fit in a message");
     assert_eq!(Startup::decode(&bytes), Ok(full));
@@ -1696,6 +1715,7 @@ fn startup_limits_refused() {
         args: over,
         env: vec![],
         cwd: b"/",
+        terminal: 0,
     };
     assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE));
     let mut bytes = b"SU\x01".to_vec();
@@ -1717,6 +1737,7 @@ fn startup_limits_refused() {
         args: vec![],
         env: over,
         cwd: b"/",
+        terminal: 0,
     };
     assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE));
     let mut bytes = b"SU\x01".to_vec();
@@ -1739,9 +1760,124 @@ fn startup_limits_refused() {
         args: vec![huge.as_slice()],
         env: vec![],
         cwd: b"/",
+        terminal: 0,
     };
     let mut buf = vec![0u8; 2 * MSG_MAX_BYTES];
     assert_eq!(s.encode(&mut buf), Err(BAD_MESSAGE));
+}
+
+/// Phase 7.5b: a version 1 start-up message (no terminal byte) still decodes, with no stream
+/// marked a terminal; `encode` writes version 2; each version is refused in the other's shape,
+/// and so is any other version.
+#[test]
+fn startup_v1_has_no_terminal() {
+    let s = startup_example();
+    assert_eq!(s.terminal, 0);
+    let v2 = startup_bytes(&s).expect("it encodes");
+    assert_eq!(v2[2], 2, "encode writes version 2");
+    // The same message as version 1 had it: its version byte, and no last byte.
+    let mut v1 = v2.clone();
+    assert_eq!(v1.pop(), Some(0));
+    v1[2] = 1;
+    assert_eq!(Startup::decode(&v1), Ok(s));
+    assert_eq!(Startup::decode(&v1).map(|s| s.terminal), Ok(0));
+    // Version 1 with a terminal byte, and version 2 without one.
+    let mut v1_marked = v1.clone();
+    v1_marked.push(0b111);
+    assert_eq!(Startup::decode(&v1_marked), Err(BAD_MESSAGE));
+    let mut v2_short = v2.clone();
+    v2_short.pop();
+    assert_eq!(Startup::decode(&v2_short), Err(BAD_MESSAGE));
+    for version in [0u8, 3, 255] {
+        for mut bytes in [v1.clone(), v2.clone()] {
+            bytes[2] = version;
+            assert_eq!(
+                Startup::decode(&bytes),
+                Err(BAD_MESSAGE),
+                "version {version}"
+            );
+        }
+    }
+    // No bytes at all: no marks either.
+    assert_eq!(Startup::decode(&[]).map(|s| s.terminal), Ok(0));
+    assert_eq!(Startup::empty().terminal, 0);
+}
+
+/// Phase 7.5b spec §5.1: the terminal marks (bit i: `fd:i` is the console) are the message's
+/// last byte, and every value of the three bits round-trips.
+#[test]
+fn terminal_marks_round_trip() {
+    for terminal in 0..=0b111u8 {
+        let s = Startup {
+            terminal,
+            ..startup_example()
+        };
+        let bytes = startup_bytes(&s).expect("it encodes");
+        assert_eq!(bytes.last(), Some(&terminal));
+        assert_eq!(s.encoded_len(), bytes.len());
+        assert_eq!(Startup::decode(&bytes), Ok(s));
+    }
+    let marked = Startup {
+        terminal: 0b101,
+        ..Startup::empty()
+    };
+    assert_eq!(
+        startup_bytes(&marked).as_deref(),
+        Ok(b"SU\x02\0\0\0\0\x01\0/\x05".as_slice())
+    );
+}
+
+/// Bits 3–7 of the terminal marks name no stream: `BAD_MESSAGE` from `encode` and from
+/// `decode`.
+#[test]
+fn terminal_high_bits_refused() {
+    let good = startup_bytes(&Startup {
+        terminal: 0b111,
+        ..startup_example()
+    })
+    .expect("it encodes");
+    let bad = (3..8)
+        .flat_map(|bit| [1u8 << bit, 1 << bit | 0b001, 1 << bit | 0b111])
+        .chain([0xFF]);
+    for terminal in bad {
+        let s = Startup {
+            terminal,
+            ..startup_example()
+        };
+        assert_eq!(startup_bytes(&s), Err(BAD_MESSAGE), "encode {terminal:#b}");
+        let mut bytes = good.clone();
+        *bytes.last_mut().expect("not empty") = terminal;
+        assert_eq!(
+            Startup::decode(&bytes),
+            Err(BAD_MESSAGE),
+            "decode {terminal:#b}"
+        );
+    }
+}
+
+/// Review Focus 5 (phase 7.5b): a child's stream is marked a terminal only when the child
+/// inherits it and the parent's own is marked; a redirected stream is never marked, two
+/// programs down either (`env ttytest streams > f`).
+#[test]
+fn child_terminal_marks_only_inherited() {
+    assert_eq!(child_terminal(0b111, [true, false, true]), 0b101);
+    assert_eq!(child_terminal(0b001, [true, false, true]), 0b001);
+    for own in 0..=0b111u8 {
+        for mask in 0..=0b111u8 {
+            let inherited = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+            assert_eq!(
+                child_terminal(own, inherited),
+                own & mask,
+                "{own:#b} {mask:#b}"
+            );
+        }
+    }
+    // Two programs down: what the first child got is all the second can get.
+    let first = child_terminal(0b111, [true, false, true]);
+    assert_eq!(child_terminal(first, [true, true, true]), 0b101);
+    // Nothing inherited, nothing marked; bits that name no stream are never passed on.
+    assert_eq!(child_terminal(0b111, [false; 3]), 0);
+    assert_eq!(child_terminal(0xFF, [true; 3]), 0b111);
 }
 
 /// The `ctl` protocol (plan 7b Task 6, spec §12.4): both messages are bare headers with
@@ -2262,10 +2398,12 @@ fn term_round_trips() {
             term::GET_MODES,
             term::OPEN_INPUT,
             term::BORROW,
+            term::CONNECT_AGAIN,
+            term::OPEN_SUBSESSION,
             term::ATTACH_CONSOLE
         ],
         [
-            0x900, 0x901, 0x902, 0x903, 0x904, 0x910, 0x911, 0x912, 0x913, 0x920
+            0x900, 0x901, 0x902, 0x903, 0x904, 0x910, 0x911, 0x912, 0x913, 0x914, 0x915, 0x920
         ]
     );
     assert_eq!(
@@ -2380,6 +2518,55 @@ fn term_connect_job() {
     );
     buf[HEADER_LEN..n].copy_from_slice(&0u32.to_le_bytes());
     assert_eq!(ConnectJob::decode(&buf[..n]), Err(BAD_MESSAGE));
+}
+
+/// `ConnectAgain` (phase 7.5b spec §5.1): another connection to the job its connection is to,
+/// for a child whose stream is the console's. A bare header of ordinal 0x914 that round-trips
+/// and gets [`check`]'s truncations and 10 000 seeded inputs; its reply is a bare status header
+/// with one handle.
+#[test]
+fn connect_again_round_trips() {
+    use crate::term::{self, ConnectAgain};
+    assert_eq!(term::CONNECT_AGAIN, 0x914);
+    check_message!(144, ConnectAgain, ConnectAgain);
+    assert_eq!(ConnectAgain::REPLY_HANDLES, 1);
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    assert_eq!(ConnectAgain.encode(&mut buf), Ok(HEADER_LEN));
+    assert_eq!(
+        Header::decode(&buf[..HEADER_LEN]),
+        Ok(Header::new(term::CONNECT_AGAIN))
+    );
+    // No body: a byte more is refused, and so is another request's header.
+    assert_eq!(
+        ConnectAgain::decode(&buf[..HEADER_LEN + 1]),
+        Err(BAD_MESSAGE)
+    );
+    let n = crate::term::OpenSubsession.encode(&mut buf).unwrap();
+    assert_eq!(ConnectAgain::decode(&buf[..n]), Err(BAD_MESSAGE));
+}
+
+/// `OpenSubsession` (phase 7.5b spec §5.5): a sub-session of the job its connection is to, for
+/// a shell inside a shell. A bare header of ordinal 0x915 that round-trips and gets
+/// [`check`]'s truncations and 10 000 seeded inputs; its reply is a bare status header with
+/// one handle, the sub-session's session connection.
+#[test]
+fn open_subsession_round_trips() {
+    use crate::term::{self, OpenSubsession};
+    assert_eq!(term::OPEN_SUBSESSION, 0x915);
+    check_message!(145, OpenSubsession, OpenSubsession);
+    assert_eq!(OpenSubsession::REPLY_HANDLES, 1);
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    assert_eq!(OpenSubsession.encode(&mut buf), Ok(HEADER_LEN));
+    assert_eq!(
+        Header::decode(&buf[..HEADER_LEN]),
+        Ok(Header::new(term::OPEN_SUBSESSION))
+    );
+    assert_eq!(
+        OpenSubsession::decode(&buf[..HEADER_LEN + 1]),
+        Err(BAD_MESSAGE)
+    );
+    let n = crate::term::ConnectAgain.encode(&mut buf).unwrap();
+    assert_eq!(OpenSubsession::decode(&buf[..n]), Err(BAD_MESSAGE));
 }
 
 /// What the terminal protocol refuses, both ways: consoles other than 1–5 (the log screen

@@ -252,6 +252,8 @@ impl Command {
                 .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
                 .collect(),
             cwd: cwd.as_bytes(),
+            // No stream is marked a terminal yet (phase 7.5b Task 6 passes the marks on).
+            terminal: 0,
         };
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(start.encoded_len())?;

@@ -56,7 +56,8 @@ const DRAIN: usize = 64;
 pub const READS_PER_WAKE: usize = 64;
 const FONT: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
 const DISPLAY: &str = "/svc/display";
-/// Port keys; a job's are from [`session::JOB_KEYS`](crate::session::JOB_KEYS).
+/// Port keys; a job's are from [`session::JOB_KEYS`](crate::session::JOB_KEYS), a sub-session's
+/// from [`session::SUBSESSION_KEYS`](crate::session::SUBSESSION_KEYS).
 const KEY_SCREEN: u64 = 1;
 pub const KEY_SESSION: u64 = 2;
 const KEY_BLINK: u64 = 3;
@@ -275,8 +276,10 @@ impl Console {
                 Out::Echo(bytes) => self.term.feed(&bytes),
                 Out::Input { job, target, bytes } => self.session_input(job, target, &bytes),
                 Out::CloseStdin { job } => self.close_stdin(job),
-                Out::Event(e) => self.session_event(e),
+                Out::Event { session, event } => self.session_event(session, event),
                 Out::EndBorrow => self.end_borrow(),
+                Out::CloseJob { job, map_newline } => self.close_job(job, map_newline),
+                Out::CloseSession { session } => self.close_subsession(session),
                 Out::Restore { job } => {
                     self.term.reset();
                     if self.log_frames {
@@ -639,7 +642,7 @@ impl Console {
             KEY_LOGIN => self.login_timer_fired(),
             KEY_LOGIN_REPLY => self.login_reply(),
             KEY_RETICKET => self.reticket_reply(),
-            KEY_SESSION => self.session_requests(),
+            KEY_SESSION => self.session_requests(0),
             key => self.job_packet(key),
         }
     }
@@ -661,14 +664,14 @@ impl Console {
         self.send_resized(size);
     }
 
-    /// Sends `event` on the session connection.
-    fn session_event(&mut self, event: SessionEvent) {
+    /// Sends `event` on session `session`'s connection.
+    fn session_event(&mut self, session: u32, event: SessionEvent) {
         let kind = match event {
             SessionEvent::Interrupt => sumi_proto::term::EVENT_INTERRUPT,
             SessionEvent::Suspend => sumi_proto::term::EVENT_SUSPEND,
             SessionEvent::Quit => sumi_proto::term::EVENT_QUIT,
         };
-        self.send_session_event(kind);
+        self.send_session_event(session, kind);
     }
 }
 

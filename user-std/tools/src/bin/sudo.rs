@@ -120,6 +120,8 @@ mod sumi {
                 .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
                 .collect(),
             cwd: cwd.as_bytes(),
+            // No stream marked a terminal yet (phase 7.5b Task 6 passes `sudo`'s own on).
+            terminal: 0,
         };
         let mut bytes = vec![0u8; startup.encoded_len()];
         if startup.encode(&mut bytes).is_err() {
