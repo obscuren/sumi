@@ -1063,6 +1063,18 @@ impl<S: Spawner> Launcher<S> {
     }
 }
 
+/// The caps of a pipeline's job (ruling L28, invariant P3): half the session's frames and
+/// kernel bytes (its caps in force, `job_info`), no reserve, nothing else capped beyond the
+/// session. Here, not in the Sumi spawner, so the host tests reach it.
+#[must_use]
+pub fn pipeline_limits(session: &sumi_abi::JobLimits) -> sumi_abi::JobLimits {
+    sumi_abi::JobLimits {
+        frames: session.frames / 2,
+        kernel_bytes: session.kernel_bytes / 2,
+        ..sumi_abi::JobLimits::UNLIMITED
+    }
+}
+
 /// Takes [`ONLY_VAR`] out of `env`: the narrowing it carries, if any. A value that does not
 /// decode is an error (it never runs the program with more than was asked).
 fn take_narrowing(env: &mut Vec<(String, String)>) -> io::Result<Option<Narrowing>> {

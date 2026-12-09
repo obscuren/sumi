@@ -154,7 +154,7 @@ impl Session {
         if let Some(job) = startup::take("job")
             && let Ok(caps) = job_info(Handle(job.as_raw_handle()))
         {
-            let limits = pipeline_limits(&caps);
+            let limits = launcher::pipeline_limits(&caps);
             let _ = SYSTEM.set(System { job, limits });
         }
         let reactor = reactor::start()?;
@@ -269,16 +269,6 @@ struct System {
 }
 
 static SYSTEM: OnceLock<System> = OnceLock::new();
-
-/// The caps of a pipeline's job (ruling L28): half the session's frames and kernel bytes (its
-/// caps in force, `job_info`), no reserve, nothing else capped beyond the session.
-fn pipeline_limits(session: &JobLimits) -> JobLimits {
-    JobLimits {
-        frames: session.frames / 2,
-        kernel_bytes: session.kernel_bytes / 2,
-        ..JobLimits::UNLIMITED
-    }
-}
 
 /// What the session has left (its caps in force less its use), if the shell has its job.
 pub fn room() -> Option<crate::tasks::Room> {

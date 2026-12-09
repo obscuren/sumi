@@ -1150,6 +1150,29 @@ fn builtin_read_after_a_program_keeps_its_offset() {
     assert_eq!(h.read("f"), "a\nb\nc\n");
 }
 
+/// Final review item 10 (Task 3 M2, invariant P3): a pipeline's job has half the session's
+/// frames and kernel bytes, no reserve, and nothing else capped beyond the session.
+#[test]
+fn a_pipelines_caps_are_half_the_sessions_without_reserve() {
+    let session = sumi_abi::JobLimits {
+        frames: 8193,
+        kernel_bytes: 4 << 20,
+        processes: 40,
+        threads: 120,
+        max_priority: 9,
+        reserve_kernel_bytes: 1 << 20,
+        reserve_frames: 512,
+    };
+    assert_eq!(
+        fude::sumi::launcher::pipeline_limits(&session),
+        sumi_abi::JobLimits {
+            frames: 4096,
+            kernel_bytes: 2 << 20,
+            ..sumi_abi::JobLimits::UNLIMITED
+        }
+    );
+}
+
 /// Final review item 8 (Task 3 re-review N1): a launch that fails on a later fd (its stdout
 /// file's stream) lets go of the file it was to read, so the pump stops and the file goes back
 /// to where its readers stopped: the builtin `read` after it reads the first line.
