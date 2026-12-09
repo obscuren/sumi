@@ -212,3 +212,36 @@ fn arbitrary_bytes_never_panic() {
         assert!(d.line().len() <= LINE_MAX);
     }
 }
+
+/// Ruling T3c-I1: a line any character of which was stored with echo off is marked unseen
+/// until it is delivered, cleared or erased to nothing; keys typed with echo on do not unmark
+/// it.
+#[test]
+fn a_line_typed_with_echo_off_is_marked_unseen() {
+    let quiet = Modes {
+        echo: false,
+        ..Modes::COOKED
+    };
+    let mut d = Discipline::new();
+    d.key(&Modes::COOKED, bytes("ab"));
+    assert!(!d.unseen());
+    d.key(&quiet, bytes("c"));
+    assert!(d.unseen());
+    d.key(&Modes::COOKED, bytes("d"));
+    assert!(
+        d.unseen(),
+        "seen keys after unseen ones leave the line unseen"
+    );
+    d.key(&Modes::COOKED, bytes("\r"));
+    assert!(!d.unseen(), "a delivered line is gone");
+    d.key(&quiet, bytes("x"));
+    d.clear();
+    assert!(!d.unseen());
+    d.key(&quiet, bytes("x"));
+    d.key(&quiet, bytes("\u{8}"));
+    assert!(!d.unseen(), "a line erased to nothing holds nothing unseen");
+    // Erasing only some of it leaves it unseen.
+    d.key(&quiet, bytes("xy"));
+    d.key(&Modes::COOKED, bytes("\u{8}"));
+    assert!(d.unseen());
+}

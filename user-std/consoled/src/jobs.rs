@@ -14,7 +14,8 @@
 //! `OpenInput` from a job not in front are refused (`UNAVAILABLE`, spec §12.2). When the job
 //! in front ends, however it ends, the terminal is restored ([`Out::Restore`]: invariant
 //! D10) and nothing is in front; the line being typed stays for the next job in front unless
-//! it was typed with echo off ([`Jobs::ended`]).
+//! any of it was typed with echo off ([`Jobs::ended`]). Such a line is dropped too when the
+//! front moves ([`Jobs::set_front`]): a line typed unseen reaches no other job (ruling T3c-I1).
 //!
 //! Borrowing the whole screen (spec §9.2, §9.5, §12.5): only the job in front may ask
 //! ([`Jobs::borrow`]); once `dispd` has given it ([`Jobs::borrowed`], only if still in front)
@@ -178,7 +179,8 @@ impl Jobs {
     /// the job that leaves the front ends. The line being typed stays (one terminal, one line
     /// being typed, as Unix's one input queue; plan 7e Task 3): a cooked front job goes on
     /// editing it, a raw one gets it as input after the type-ahead (as on a switch to raw,
-    /// ruling L13), and with nothing in front it waits.
+    /// ruling L13), and with nothing in front it waits; a line any of which was typed with echo
+    /// off is dropped instead (ruling T3c-I1).
     pub fn set_front(&mut self, job: u32) -> Result<Vec<Out>, Refused> {
         let front = match job {
             0 => None,
@@ -189,6 +191,11 @@ impl Jobs {
             return Ok(Vec::new());
         }
         self.front = front;
+        // A line typed unseen (a password) is the job's it was typed for alone (ruling
+        // T3c-I1): it is dropped, never handed on.
+        if self.discipline.unseen() {
+            self.discipline.clear();
+        }
         let mut outs = Vec::new();
         // A borrow is the front job's only (spec §12.2, D9): it ends when its job leaves.
         if self.borrower.is_some_and(|b| front != Some(b)) {
@@ -353,22 +360,23 @@ impl Jobs {
     /// front, the terminal is restored and nothing is in front. The line being typed stays
     /// for the next job in front (as Unix's tty keeps its input when a program exits: a shell
     /// closes a command line's job a moment after its last output, and the next line may
-    /// already be being typed; plan 7e Task 3c), unless the job had echo off: a line typed
-    /// unseen (a password) goes with the job it was typed for.
+    /// already be being typed; plan 7e Task 3c), unless any of it was typed with echo off: a
+    /// line typed unseen (a password) goes with the job it was typed for, whatever the job's
+    /// modes when it ends (ruling T3c-I1).
     pub fn ended(&mut self, job: u32) -> Vec<Out> {
         let mut outs = Vec::new();
         if self.borrower == Some(job) {
             self.borrower = None;
             outs.push(Out::EndBorrow);
         }
-        let Some(ended) = self.jobs.remove(&job) else {
+        if self.jobs.remove(&job).is_none() {
             return outs;
-        };
+        }
         if self.front != Some(job) {
             return outs;
         }
         self.front = None;
-        if !ended.modes.echo {
+        if self.discipline.unseen() {
             self.discipline.clear();
         }
         outs.push(Out::Restore { job });
