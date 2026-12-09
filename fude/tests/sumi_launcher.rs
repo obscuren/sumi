@@ -1238,6 +1238,34 @@ fn only_gives_the_program_a_narrowed_view() {
     );
 }
 
+/// A folder whose name holds a newline is one keep, exactly as named: it never splits into a
+/// `..` or an empty line that would widen the view (plan 7e Task 4 review I1).
+#[test]
+fn a_newline_in_a_folder_name_keeps_exactly_that_folder() {
+    let mut h = Harness::new(true);
+    let n = Narrowing {
+        folders: vec![
+            "/tmp/dl/x\n..".into(),
+            "/tmp/dl/y\n".into(),
+            "/tmp/dl/z\nhome".into(),
+        ],
+        net: false,
+    };
+    let script = format!("{ONLY_VAR}={} ./emit hi", quote(&n.encode()));
+    assert_eq!(h.run(&script, none), 0);
+    let keep: Vec<String> = [
+        "/boot",
+        "/svc/accounts",
+        "/tmp/dl/x\n..",
+        "/tmp/dl/y\n",
+        "/tmp/dl/z\nhome",
+    ]
+    .map(String::from)
+    .to_vec();
+    let calls = h.world.calls();
+    assert!(calls.contains(&Call::DeriveView(keep)), "{calls:?}");
+}
+
 /// A view `nsd` will not make starts nothing: no job, no process, and the command fails
 /// with the reason on its stderr.
 #[test]

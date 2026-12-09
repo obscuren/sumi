@@ -10,6 +10,9 @@
 //! On Sumi the inner launcher is [`crate::sumi::SumiLauncher`] (plan 7e), which enforces the
 //! narrowing (Task 4): this launcher hands it on as [`ONLY_VAR`], whichever way it came (an
 //! `only`, or a rule), and the inner one takes it out before the program starts.
+//!
+//! Narrowing fails closed: an [`ONLY_VAR`] that doesn't decode, or a rule that doesn't
+//! resolve, refuses the command; it never runs with everything.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -93,20 +96,43 @@ struct Shared {
 }
 
 /// Fude's launcher: wraps a [`ProcessLauncher`] (clones share their state).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct FudeLauncher<L> {
     inner: L,
     log: LaunchLog,
     echo: bool,
+    hand_off: bool,
     shared: Arc<Mutex<Shared>>,
     policy: SharedPolicy,
 }
 
+impl<L: ProcessLauncher> Default for FudeLauncher<L> {
+    fn default() -> Self {
+        Self::new(L::default(), LaunchLog::default(), false)
+    }
+}
+
 impl<L: ProcessLauncher> FudeLauncher<L> {
-    /// Wraps `inner`, recording into `log`; with `echo`, also prints each launch.
+    /// Wraps `inner`, recording into `log`; with `echo`, also prints each launch. On Sumi it
+    /// hands each narrowing on to `inner` (see [`Self::handing_off`]).
     #[must_use]
     pub fn new(inner: L, log: LaunchLog, echo: bool) -> Self {
-        Self { inner, log, echo, shared: Arc::default(), policy: SharedPolicy::default() }
+        Self {
+            inner,
+            log,
+            echo,
+            hand_off: cfg!(target_os = "sumi"),
+            shared: Arc::default(),
+            policy: SharedPolicy::default(),
+        }
+    }
+
+    /// Whether to hand each launch's narrowing on to `inner` as [`ONLY_VAR`]: on Sumi always,
+    /// since the inner launcher enforces it; elsewhere only to test the hand-off.
+    #[must_use]
+    pub const fn handing_off(mut self, on: bool) -> Self {
+        self.hand_off = on;
+        self
     }
 
     /// The log this launcher records into.
@@ -117,7 +143,12 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
 
     /// Takes Fude's own markers out of the request, works out its narrowing,
     /// and records it. Returns the peek id, if any.
-    fn prepare(&self, kind: LaunchKind, request: &mut LaunchRequest) -> Option<u64> {
+    ///
+    /// # Errors
+    ///
+    /// When the narrowing can't be worked out: an [`ONLY_VAR`] that doesn't decode, or a rule
+    /// for this command that doesn't resolve. The command is then not started.
+    fn prepare(&self, kind: LaunchKind, request: &mut LaunchRequest) -> std::io::Result<Option<u64>> {
         let mut peek = None;
         let mut only = None;
         request.env.retain(|(name, value)| {
@@ -125,40 +156,33 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
                 peek = value.parse().ok();
                 false
             } else if name == ONLY_VAR {
-                only = Narrowing::decode(value);
+                only = Some(value.clone());
                 false
             } else {
                 true
             }
         });
+        let only = only
+            .map(|value| {
+                Narrowing::decode(&value).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("only: {ONLY_VAR} does not say what to give; not started"),
+                    )
+                })
+            })
+            .transpose()?;
         // An explicit `only` wins; otherwise the user's rule for this command.
         let by_rule = only.is_none();
         let mut notice = None;
-        let narrowing = only.or_else(|| {
-            let policy = narrow::lock(&self.policy);
-            let rule = policy.rule_for(&request.argv0)?;
-            let n = policy.resolve(&rule.items, &request.working_dir).ok()?;
-            // Never pretend: say each time a rule would have applied.
-            #[cfg(not(target_os = "sumi"))]
-            {
-                notice = Some(format!(
-                    "fude: {}: rule `always {} = {}` not enforced on this host (on Sumi it would get {})\n",
-                    request.argv0,
-                    rule.commands.join(" "),
-                    rule.items.join(" "),
-                    n.describe()
-                ));
-            }
-            // On Sumi it is enforced; only the network waits.
-            #[cfg(target_os = "sumi")]
-            if n.net {
-                notice = Some(format!("fude: {}: {}\n", request.argv0, narrow::NET_WAITS));
-            }
-            Some(n)
-        });
+        let narrowing = match only {
+            Some(n) => Some(n),
+            None => self.by_rule(request, &mut notice)?,
+        };
         // The Sumi launcher enforces it: it gets the narrowing, the program does not.
-        #[cfg(target_os = "sumi")]
-        if let Some(n) = &narrowing {
+        if self.hand_off
+            && let Some(n) = &narrowing
+        {
             request.env.push((ONLY_VAR.to_owned(), n.encode()));
         }
         // The notice goes where the command's own errors go; a peek stays quiet.
@@ -183,7 +207,44 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
             eprintln!("fude: {:?} {} {:?}", record.kind, record.program.display(), record.args);
         }
         self.log.push(record);
-        peek
+        Ok(peek)
+    }
+
+    /// The narrowing the user's rule for this command gives, if there is a rule, with the
+    /// notice to print for it.
+    ///
+    /// # Errors
+    ///
+    /// When the rule doesn't resolve (an unknown or self-referencing profile): a rule that
+    /// can't be applied refuses the command, never runs it with everything.
+    fn by_rule(&self, request: &LaunchRequest, notice: &mut Option<String>) -> std::io::Result<Option<Narrowing>> {
+        let policy = narrow::lock(&self.policy);
+        let Some(rule) = policy.rule_for(&request.argv0) else {
+            return Ok(None);
+        };
+        let n = policy.resolve(&rule.items, &request.working_dir).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("rule `always {} = {}`: {e}; not started", rule.commands.join(" "), rule.items.join(" ")),
+            )
+        })?;
+        // Never pretend: say each time a rule would have applied.
+        #[cfg(not(target_os = "sumi"))]
+        {
+            *notice = Some(format!(
+                "fude: {}: rule `always {} = {}` not enforced on this host (on Sumi it would get {})\n",
+                request.argv0,
+                rule.commands.join(" "),
+                rule.items.join(" "),
+                n.describe()
+            ));
+        }
+        // On Sumi it is enforced; only the network waits.
+        #[cfg(target_os = "sumi")]
+        if n.net {
+            *notice = Some(format!("fude: {}: {}\n", request.argv0, narrow::NET_WAITS));
+        }
+        Ok(Some(n))
     }
 }
 
@@ -195,7 +256,7 @@ impl<L> HasPolicy for FudeLauncher<L> {
 
 impl<L: ProcessLauncher> ProcessLauncher for FudeLauncher<L> {
     fn spawn(&self, mut request: LaunchRequest) -> Result<ChildProcess, std::io::Error> {
-        let peek = self.prepare(LaunchKind::Spawn, &mut request);
+        let peek = self.prepare(LaunchKind::Spawn, &mut request)?;
         let child = self.inner.spawn(request)?;
         if let (Some(id), Some(pid)) = (peek, child.pid()) {
             let mut shared = lock(&self.shared);
@@ -209,11 +270,12 @@ impl<L: ProcessLauncher> ProcessLauncher for FudeLauncher<L> {
     }
 
     fn exec(&self, mut request: LaunchRequest) -> std::io::Error {
-        if self.prepare(LaunchKind::Exec, &mut request).is_some() {
+        match self.prepare(LaunchKind::Exec, &mut request) {
+            Err(e) => e,
             // A peek never replaces the shell.
-            return std::io::ErrorKind::Unsupported.into();
+            Ok(Some(_)) => std::io::ErrorKind::Unsupported.into(),
+            Ok(None) => self.inner.exec(request),
         }
-        self.inner.exec(request)
     }
 }
 
