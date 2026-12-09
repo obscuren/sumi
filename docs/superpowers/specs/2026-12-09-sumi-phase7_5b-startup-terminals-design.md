@@ -70,8 +70,8 @@ fails for that job alone and the rest of the system keeps its memory and its spe
 1. **A fill-on-touch memory object** has a size but no pages when made. When a program touches a
    page of it that is not there, the kernel charges the job for one page (invariant J1 still holds:
    charged before it is taken), allocates a zeroed page and maps it, and the program resumes.
-   Every mapping of the object sees the page. Pages stay until the object dies (a stack never
-   shrinks; freeing pages back is not in 7.5b). [decided]
+   Every mapping of the object sees the page. Pages stay until the object dies or the
+   program hands them back (item 8); the kernel never takes them back on its own. [decided]
 2. **A touch over the job's budget kills that program** with a log line that says so (for a stack:
    e.g. `name: killed: stack page at 0x… over the job's memory budget`), like a stack overflow does
    today. [decided] The exact wording is [builder].
@@ -101,6 +101,27 @@ fails for that job alone and the rest of the system keeps its memory and its spe
    stack) fills it in before the call's commit point; if the job is over its budget **the call fails
    with `NoMemory` and has no effect**: it does not kill the program. Only the program's own touch
    kills (item 2). (Coordinator's call.)
+
+8. **Handing pages back** [decided: the owner, 2026-12-09, "7.5b yes hand back please", after the
+   reviews showed about 12 MiB staying charged to a session after one deep recursion]. A program
+   may give touched pages of a fill-on-touch object back to the system: a new call,
+   `vm_give_back(addr, len)`, on a page-aligned range of the caller's own address space that lies
+   wholly inside one mapping of a fill-on-touch object (anything else is refused with no effect).
+   Every page present in the range leaves every mapping of the object, is freed, and the job's
+   charge drops by it; the object, its size and its mappings stay, and the next touch gives a zeroed
+   page, charged again (like Linux's `MADV_DONTNEED` on anonymous memory, and macOS's
+   `MADV_FREE`-style stack trimming, but exact and immediate). No other thread or core may keep a
+   stale translation once the call returns. Page tables stay (M11). A program that races its own
+   give-back against its own touch or system call gets one outcome or the other (old data, zeros,
+   or the call's error), never a kernel fault and never a wrong charge. (The details below are the
+   coordinator's calls, for the owner to check.)
+   - **Who uses it in 7.5b:** Fude. Its interpreter thread and its `fude-jobs` thread give back
+     their stack below the stack pointer (less a small margin) once a command that went deep has
+     ended, so a session's charge after a deep recursion returns to about what it was before. A
+     small `sumi-rt` function does the arithmetic (the current thread's stack range and pointer) so
+     other programs can use it later.
+   - **Not in 7.5b:** the kernel shrinking anything by itself, heaps, C programs and musl, a
+     general "trim every thread" service.
 
 Left to the builder: how the fault path finds the object and charges it (locking against unmap and
 against other cores touching the same page at once); whether fill-on-touch is a flag on
@@ -219,6 +240,8 @@ today gives the root child no `job` handle (7d follow-up): 7.5b closes that for 
 - A Rust and a C program each recurse deep enough to use several MiB of stack, and a program that
   touches only a little stack is charged only for that (checked in a boot); a stack touch past the
   job's budget kills that program with the message; a file asking for 300 MiB does not start.
+  After a deep recursion in Fude ends, the session's charge is back near what it was (checked in a
+  boot).
 - Every program in the images is `ET_DYN`, loads at a different address on two boots (checked), and
   an `ET_EXEC` test program still runs; a `PT_INTERP` file is refused with the message.
 - `isatty`, `tcgetattr`/`tcsetattr`, `TIOCGWINSZ` and `is_terminal()` answer correctly for the
