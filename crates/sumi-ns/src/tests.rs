@@ -278,13 +278,261 @@ fn derive_of_a_missing_path_is_not_found() {
 }
 
 #[test]
-fn keep_of_a_path_inside_a_mount_is_not_found() {
+fn keep_of_a_path_inside_a_mount_is_a_sub_mount() {
     let (mut ns, sys) = Namespace::new();
     ns.bind(sys, "/", c(A), "/boot", m(1)).unwrap();
-    assert_eq!(ns.derive(sys, &["/boot/bin"], &[]), Err(NsError::NotFound));
-    // The mount node itself can be kept.
+    // Plan 7e Task 4: a keep inside a mount is a sub-mount of it, not `NotFound`.
+    let view = ns.derive(sys, &["/boot/bin"], &[]).unwrap();
+    assert_eq!(mount_at(&ns, view, "/boot/bin"), Ok((m(1), "bin".into())));
+    assert_eq!(
+        mount_at(&ns, view, "/boot/bin/x"),
+        Ok((m(1), "bin/x".into()))
+    );
+    assert_eq!(ns.resolve(view, "/boot/etc"), Err(NsError::NotFound));
+    assert_eq!(
+        names(&ns, view, "/boot"),
+        vec![("bin".to_string(), Kind::Remote)]
+    );
+    // The mount node itself can be kept, as before.
     let view = ns.derive(sys, &["/boot"], &[]).unwrap();
     assert_eq!(mount_at(&ns, view, "/boot/bin"), Ok((m(1), "bin".into())));
+}
+
+/// `/home`'s server, a view keeping `/home/test/src` and `/tmp/a` inside it and `/tmp`'s.
+fn sub_mount_fixture() -> (Namespace, crate::ViewId, crate::ViewId) {
+    let (mut ns, sys) = Namespace::new();
+    ns.bind(sys, "/", c(A), "/home", m(1)).unwrap();
+    ns.bind(sys, "/", c(A), "/tmp", m(2)).unwrap();
+    let view = ns.derive(sys, &["/home/test/src", "/tmp/a"], &[]).unwrap();
+    (ns, sys, view)
+}
+
+#[test]
+fn keep_inside_mount_forwards_prefixed() {
+    let (mut ns, sys, view) = sub_mount_fixture();
+    // Each open goes to the enclosing mount's server, with the kept path in front.
+    assert_eq!(
+        mount_at(&ns, view, "/home/test/src"),
+        Ok((m(1), "test/src".into()))
+    );
+    assert_eq!(
+        mount_at(&ns, view, "/home/test/src/a/b"),
+        Ok((m(1), "test/src/a/b".into()))
+    );
+    assert_eq!(mount_at(&ns, view, "/tmp/a/x"), Ok((m(2), "a/x".into())));
+    // Above the kept paths: plain directories of the new view.
+    assert!(is_dir(&ns, view, "/home/test"));
+    assert_eq!(
+        names(&ns, view, "/home/test"),
+        vec![("src".to_string(), Kind::Remote)]
+    );
+    // From a connection to a directory of the view, too.
+    let Ok(Resolved::Dir(test)) = ns.resolve(view, "/home/test") else {
+        panic!("/home/test is not a directory");
+    };
+    assert_eq!(
+        ns.resolve_from(test, "src/q"),
+        Ok(Resolved::Mount {
+            mount: m(1),
+            rest: "test/src/q".into()
+        })
+    );
+    // A rebind of the enclosing mount shows through (the sub-mount follows its node).
+    ns.unbind(sys, "/", c(A), "/home").unwrap();
+    ns.bind(sys, "/", c(A), "/home", m(3)).unwrap();
+    assert_eq!(
+        mount_at(&ns, view, "/home/test/src/f"),
+        Ok((m(3), "test/src/f".into()))
+    );
+    // The view's own bytes are counted and freed with it; the system's mounts stay.
+    assert_eq!(ns.audit_bytes(), ns.all_bytes());
+    let before = ns.node_count();
+    assert!(ns.release_view(view).is_empty());
+    assert!(ns.node_count() < before);
+    assert_eq!(ns.audit_bytes(), ns.all_bytes());
+    assert_eq!(mount_at(&ns, sys, "/home"), Ok((m(3), String::new())));
+}
+
+/// Review Focus 4: a sub-mount gives exactly what is below its prefix and nothing beside it.
+#[test]
+fn keep_inside_mount_no_escape() {
+    let (ns, _, view) = sub_mount_fixture();
+    // `..` and `.` never reach the tree (the wire refuses them; clients normalise first).
+    for path in [
+        "/home/test/src/..",
+        "/home/test/src/../other",
+        "/home/test/src/./x",
+        "/home/test/src/a/../../x",
+        "/tmp/a/..",
+        "/tmp/a//x",
+        "/tmp/a/x/",
+    ] {
+        assert_eq!(ns.resolve(view, path), Err(NsError::BadPath), "{path}");
+    }
+    assert!(sumi_proto::path::check_name("..").is_err());
+    // A sibling of the kept path, or anything else of the server's, is not in the view.
+    for path in [
+        "/home/test/other",
+        "/home/test/sr",
+        "/home/test/src2",
+        "/home/other",
+        "/tmp/b",
+        "/tmp/b/x",
+        "/tmp/ab",
+    ] {
+        assert_eq!(ns.resolve(view, path), Err(NsError::NotFound), "{path}");
+    }
+    // Every path that is forwarded starts with the prefix (the prefix itself, or below it),
+    // and what follows is the client's own path below the kept one.
+    let parts = ["a", "src", "test", "b", "..", ".", "", "home", "tmp", "x y"];
+    let mut rng = handler::Rng(0x5eed_0004);
+    for _ in 0..10_000 {
+        let tail: Vec<&str> = (0..rng.below(6))
+            .map(|_| parts[rng.below(parts.len())])
+            .collect();
+        for (top, mount, prefix) in [("/home/test/src", m(1), "test/src"), ("/tmp/a", m(2), "a")] {
+            let path = if tail.is_empty() {
+                top.to_string()
+            } else {
+                format!("{top}/{}", tail.join("/"))
+            };
+            match ns.resolve(view, &path) {
+                Ok(Resolved::Mount { mount: got, rest }) => {
+                    assert_eq!(got, mount, "{path}");
+                    assert!(
+                        rest == prefix || rest.starts_with(&format!("{prefix}/")),
+                        "{path} -> {rest}"
+                    );
+                    assert_eq!(rest[prefix.len()..], path[top.len()..], "{path}");
+                }
+                other => {
+                    assert_eq!(other, Err(NsError::BadPath), "{path}");
+                    assert!(sumi_proto::path::check(&path, true).is_err(), "{path}");
+                }
+            }
+        }
+    }
+    // A prefix and a path that together pass PATH_MAX are refused, never cut: from a
+    // connection to /home/test (a directory of the view), `src/…` is forwarded as
+    // `test/src/…`, five bytes longer.
+    let Ok(Resolved::Dir(test)) = ns.resolve(view, "/home/test") else {
+        panic!("/home/test is not a directory");
+    };
+    let fits = path_of_len("src", sumi_proto::PATH_MAX - "test/".len());
+    assert_eq!(
+        ns.resolve_from(test, &fits),
+        Ok(Resolved::Mount {
+            mount: m(1),
+            rest: format!("test/{fits}")
+        })
+    );
+    let long = path_of_len("src", sumi_proto::PATH_MAX - "test/".len() + 1);
+    assert!(sumi_proto::path::check(&long, false).is_ok());
+    assert_eq!(ns.resolve_from(test, &long), Err(NsError::BadPath));
+    let long = path_of_len("src", sumi_proto::PATH_MAX);
+    assert_eq!(ns.resolve_from(test, &long), Err(NsError::BadPath));
+}
+
+/// A valid path of exactly `len` bytes (at least `first`'s) starting with the component
+/// `first`.
+fn path_of_len(first: &str, len: usize) -> String {
+    let mut p = String::from(first);
+    while p.len() + 2 <= len {
+        p.push_str("/a");
+    }
+    if p.len() < len {
+        p.push('b');
+    }
+    assert_eq!(p.len(), len);
+    p
+}
+
+#[test]
+fn keep_file_inside_mount() {
+    let (mut ns, sys) = Namespace::new();
+    ns.bind(sys, "/", c(A), "/tmp", m(1)).unwrap();
+    // `nsd` cannot tell a file from a folder inside a mount: a kept file is a sub-mount too,
+    // and the server answers for what lies below it (nothing: `NOT_DIR` from the server).
+    let view = ns.derive(sys, &["/tmp/b/x"], &[]).unwrap();
+    assert_eq!(mount_at(&ns, view, "/tmp/b/x"), Ok((m(1), "b/x".into())));
+    assert_eq!(
+        mount_at(&ns, view, "/tmp/b/x/y"),
+        Ok((m(1), "b/x/y".into()))
+    );
+    // Nothing beside it.
+    assert_eq!(ns.resolve(view, "/tmp/b/y"), Err(NsError::NotFound));
+    assert_eq!(ns.resolve(view, "/tmp/c"), Err(NsError::NotFound));
+    assert_eq!(
+        names(&ns, view, "/tmp/b"),
+        vec![("x".to_string(), Kind::Remote)]
+    );
+}
+
+#[test]
+fn keep_inside_dead_mount_is_dead() {
+    let (mut ns, sys) = Namespace::new();
+    ns.bind(sys, "/", c(A), "/tmp", m(1)).unwrap();
+    ns.mount_dead(m(1));
+    // Kept like a dead mount is: the view is made, and opens through it are `UNAVAILABLE`.
+    let view = ns.derive(sys, &["/tmp/a"], &[]).unwrap();
+    assert_eq!(ns.resolve(view, "/tmp/a"), Err(NsError::Unavailable));
+    assert_eq!(ns.resolve(view, "/tmp/a/x"), Err(NsError::Unavailable));
+    assert_eq!(ns.resolve(view, "/tmp/b"), Err(NsError::NotFound));
+    // A bind that revives the node revives the sub-mount.
+    ns.bind(sys, "/", c(A), "/tmp", m(2)).unwrap();
+    assert_eq!(mount_at(&ns, view, "/tmp/a/x"), Ok((m(2), "a/x".into())));
+    // And one that dies later takes the sub-mount with it.
+    ns.mount_dead(m(2));
+    assert_eq!(ns.resolve(view, "/tmp/a/x"), Err(NsError::Unavailable));
+}
+
+#[test]
+fn nested_only_composes_prefixes() {
+    let (mut ns, sys) = Namespace::new();
+    ns.bind(sys, "/", c(A), "/home", m(1)).unwrap();
+    let outer = ns.derive(sys, &["/home/test"], &[]).unwrap();
+    // A keep inside the sub-mount: the prefixes compose, on the same mount.
+    let inner = ns.derive(outer, &["/home/test/src/lib"], &[]).unwrap();
+    assert_eq!(
+        mount_at(&ns, inner, "/home/test/src/lib/a"),
+        Ok((m(1), "test/src/lib/a".into()))
+    );
+    assert_eq!(
+        ns.resolve(inner, "/home/test/src/x"),
+        Err(NsError::NotFound)
+    );
+    assert_eq!(
+        ns.resolve(inner, "/home/test/other"),
+        Err(NsError::NotFound)
+    );
+    // The sub-mount itself can be kept, as a mount can; nothing outside the parent's can.
+    let same = ns.derive(outer, &["/home/test"], &[]).unwrap();
+    assert_eq!(
+        mount_at(&ns, same, "/home/test/q"),
+        Ok((m(1), "test/q".into()))
+    );
+    assert_eq!(
+        ns.derive(outer, &["/home/other"], &[]),
+        Err(NsError::NotFound)
+    );
+    assert_eq!(ns.derive(outer, &["/tmp"], &[]), Err(NsError::NotFound));
+    // A composed prefix is a suffix of the kept path, so it is never longer than it.
+    let long_name = "n".repeat(sumi_proto::NAME_MAX);
+    let mut deep = String::from("/home/test");
+    while deep.len() + 1 + long_name.len() <= sumi_proto::PATH_MAX {
+        deep = format!("{deep}/{long_name}");
+    }
+    let deep_view = ns.derive(outer, &[deep.as_str()], &[]).unwrap();
+    assert_eq!(
+        mount_at(&ns, deep_view, &deep),
+        Ok((m(1), deep["/home/".len()..].to_string()))
+    );
+    // Releasing the views in any order frees exactly their own nodes.
+    for v in [outer, same, deep_view, inner] {
+        assert!(ns.release_view(v).is_empty());
+        assert_eq!(ns.audit_bytes(), ns.all_bytes());
+    }
+    assert_eq!(mount_at(&ns, sys, "/home/x"), Ok((m(1), "x".into())));
 }
 
 #[test]

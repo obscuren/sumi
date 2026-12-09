@@ -245,3 +245,25 @@ async fn profiles_and_rules_come_from_the_init_file() {
     assert_eq!(p.rules().len(), 1);
     assert!(p.rule_for("npx").is_some());
 }
+
+/// Plan 7e Task 4: the paths a narrowed program's view keeps on Sumi: the folders, and what a
+/// program always gets (programs, the account query); a folder inside another, or inside what
+/// is always kept, goes (a view's keeps may not overlap), and `/` keeps everything.
+#[test]
+fn a_narrowed_view_keeps_the_folders_and_what_a_program_always_gets() {
+    assert_eq!(fude::narrow::ALWAYS_KEPT, ["/boot", "/svc/accounts"]);
+    let keeps = |folders: &[&str]| {
+        Narrowing { folders: folders.iter().map(PathBuf::from).collect(), net: true }.keeps()
+    };
+    assert_eq!(keeps(&[]), ["/boot", "/svc/accounts"]);
+    assert_eq!(keeps(&["/tmp/a"]), ["/boot", "/svc/accounts", "/tmp/a"]);
+    assert_eq!(
+        keeps(&["/tmp/a/b", "/home/test/src", "/tmp/a", "/tmp/ab", "/boot/bin", "/tmp/a"]),
+        ["/boot", "/home/test/src", "/svc/accounts", "/tmp/a", "/tmp/ab"]
+    );
+    assert_eq!(keeps(&["/svc"]), ["/boot", "/svc"]);
+    assert_eq!(keeps(&["/tmp", "/"]), ["/"]);
+    // What the builtin resolved is absolute and normalised already; a stray `.` or `..` from
+    // a hand-written variable is normalised, never sent.
+    assert_eq!(keeps(&["/tmp/./a/../b"]), ["/boot", "/svc/accounts", "/tmp/b"]);
+}

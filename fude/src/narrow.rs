@@ -8,8 +8,11 @@
 //!
 //! On the host nothing can be enforced: macOS processes reach whatever the
 //! account can. Fude says so every time narrowing would apply, records what the
-//! command would have got, and runs it normally. On Sumi the launcher gives the
-//! program exactly these handles at spawn.
+//! command would have got, and runs it normally. On Sumi it is enforced (plan 7e
+//! Task 4): the launcher asks `nsd` for a view of the shell's own that keeps only
+//! [`Narrowing::keeps`] (the folders, and [`ALWAYS_KEPT`]) and gives it to the
+//! program as its `ns`, beside its terminal and standard streams. `net` waits for
+//! networking ([`NET_WAITS`]): the command runs without it.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -21,6 +24,14 @@ pub const ONLY_VAR: &str = "__FUDE_ONLY";
 
 /// The marker for a narrowed command.
 pub const MARK: char = '◇';
+
+/// What a narrowed program always gets in its view on Sumi besides the folders named
+/// (plan 7e Task 4, decided): programs (`/boot`) and the account query (`/svc/accounts`).
+/// Its terminal comes as handles (`tty`, `fd:0`–`fd:2`), not paths.
+pub const ALWAYS_KEPT: [&str; 2] = ["/boot", "/svc/accounts"];
+
+/// What Fude says on Sumi when a narrowing lists `net`, until Sumi has networking.
+pub const NET_WAITS: &str = "net waits for networking (phase 11)";
 
 /// What a narrowed command is given (besides its terminal, which it always gets).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -53,6 +64,34 @@ impl Narrowing {
             _ => return None,
         };
         Some(Self { folders: lines.map(PathBuf::from).collect(), net })
+    }
+
+    /// The paths a view for this narrowing keeps on Sumi: [`ALWAYS_KEPT`] and the folders,
+    /// normalised, in order, leaving out any path at or inside another one (a view's keeps
+    /// may not overlap: `nsd` refuses them); only `/` if it is among them.
+    #[must_use]
+    pub fn keeps(&self) -> Vec<String> {
+        let root = Path::new("/");
+        let mut paths: Vec<PathBuf> = ALWAYS_KEPT
+            .iter()
+            .map(PathBuf::from)
+            .chain(self.folders.iter().map(|f| absolute(root, f)))
+            .collect();
+        // By components, so a path comes right before the paths inside it.
+        paths.sort();
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            if !kept.iter().any(|k| path.starts_with(k)) {
+                kept.push(path);
+            }
+        }
+        kept.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+    }
+
+    /// What a view for it holds, in one line: `◇ /boot /svc/accounts /a +terminal`.
+    #[must_use]
+    pub fn describe_view(&self) -> String {
+        format!("{MARK} {} +terminal", self.keeps().join(" "))
     }
 
     /// A one-line description: `◇ /a /b net`, always ending with the terminal.

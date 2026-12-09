@@ -55,11 +55,19 @@ macro_rules! words_builtin {
     };
 }
 
+/// `only`'s help on the host, where nothing is enforced.
+#[cfg(not(target_os = "sumi"))]
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders, the network (net) and always its terminal. On this host it is not enforced: the command runs with everything your account can reach, and Fude says so.";
+
+/// `only`'s help on Sumi, where it is enforced (plan 7e Task 4).
+#[cfg(target_os = "sumi")]
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders, the network (net) and always its terminal, plus programs (/boot) and the account query (/svc/accounts); nothing else is in its view. The network waits for networking (phase 11): with net the command runs without it.";
+
 words_builtin!(
     OnlyCommand,
     "Run a command with only the listed folders, network and terminal.",
     "only <folder|net|@profile>... -- <command> [args...]",
-    "Gives the command exactly what is listed: folders, the network (net) and always its terminal. On this host it is not enforced: the command runs with everything your account can reach, and Fude says so."
+    ONLY_HELP
 );
 words_builtin!(
     ReachCommand,
@@ -107,12 +115,18 @@ where
             writeln!(context.stderr(), "only: {}: no such folder", missing.display())?;
             return Ok(status(2));
         }
+        #[cfg(not(target_os = "sumi"))]
         writeln!(
             context.stderr(),
             "only: narrowing not enforced on this host: {} runs with everything your account can reach (on Sumi it would get {})",
             cmd[0],
             n.describe()
         )?;
+        // On Sumi the launcher enforces it (plan 7e Task 4); only the network waits.
+        #[cfg(target_os = "sumi")]
+        if n.net {
+            writeln!(context.stderr(), "only: {}", narrow::NET_WAITS)?;
+        }
 
         let script = format!(
             "{ONLY_VAR}={} {}",
@@ -138,12 +152,21 @@ where
         let cwd = context.shell.working_dir().to_owned();
         let reached = narrow::lock(&policy(&context)).reach(&self.args, &cwd);
         match reached {
+            #[cfg(not(target_os = "sumi"))]
             Ok(Some((cmd, n, why))) => {
                 writeln!(context.stdout(), "{cmd}: {}  ({why})", n.describe())?;
                 writeln!(
                     context.stdout(),
                     "reach: not enforced on this host; here {cmd} still gets everything your account can reach"
                 )?;
+            }
+            // On Sumi: exactly what its view keeps (plan 7e Task 4).
+            #[cfg(target_os = "sumi")]
+            Ok(Some((cmd, n, why))) => {
+                writeln!(context.stdout(), "{cmd}: {}  ({why})", n.describe_view())?;
+                if n.net {
+                    writeln!(context.stdout(), "reach: {}", narrow::NET_WAITS)?;
+                }
             }
             Ok(None) => {
                 writeln!(context.stdout(), "{first}: everything your account can reach (no rule)")?;

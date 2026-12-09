@@ -25,7 +25,12 @@ fn main() -> ExitCode {
             if path.is_dir() {
                 continue;
             }
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            // Only a parent that is missing: `create_dir_all` takes only `AlreadyExists` for
+            // "it is there", and on Sumi making a name that is a mount (`/tmp`) or one of
+            // `nsd`'s folders is `Unsupported` (plan 7e Task 4).
+            if let Some(parent) = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && !p.is_dir())
                 && let Err(e) = std::fs::create_dir_all(parent)
             {
                 tool.fail(parent, &e);

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use brush_builtins::ShellBuilderExt as _;
 use brush_core::extensions::{DefaultErrorFormatter, ShellExtensionsImpl};
 use brush_core::openfiles::{OpenFile, OpenFiles};
+use fude::narrow::{Narrowing, ONLY_VAR, quote};
 use fude::sumi::launcher::{
     ChildCtl, Console, Exit, Fd, Key, Launch, Launcher, Spawned, Spawner, StreamEnd,
 };
@@ -55,6 +56,15 @@ enum Call {
     GetModes(u32),
     SetModes(u32, &'static str),
     Interrupt(i32),
+    /// A view keeping these paths (plan 7e Task 4).
+    DeriveView(Vec<String>),
+    /// The program started with that view as its `ns`.
+    Narrowed {
+        program: String,
+        view: Vec<String>,
+    },
+    /// A variable of Fude's own reached a program.
+    Leaked(String),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -422,6 +432,15 @@ impl Spawner for Fake {
     type Token = FakeToken;
     type Modes = &'static str;
     type Ctl = FakeCtl;
+    type View = Vec<String>;
+
+    fn derive_view(&self, keep: &[String]) -> io::Result<Vec<String>> {
+        self.0.call(Call::DeriveView(keep.to_vec()));
+        if keep.iter().any(|k| k == "/fail") {
+            return Err(io::Error::other("nsd refused"));
+        }
+        Ok(keep.to_vec())
+    }
 
     fn create_job(&self) -> io::Result<u32> {
         let mut last = lock(&self.0.last_job);
@@ -460,8 +479,10 @@ impl Spawner for Fake {
         let Launch {
             program,
             args,
+            env,
             fds,
             tty,
+            ns,
             ..
         } = launch;
         let name = program
@@ -492,6 +513,15 @@ impl Spawner for Fake {
             fds: [fds[0].kind(), fds[1].kind(), fds[2].kind()],
             tty,
         });
+        if let Some(view) = ns {
+            self.0.call(Call::Narrowed {
+                program: program.display().to_string(),
+                view,
+            });
+        }
+        for (name, _) in env.iter().filter(|(name, _)| name.starts_with("__FUDE")) {
+            self.0.call(Call::Leaked(name.clone()));
+        }
         // A key that comes while the process starts, before it is in its job.
         if let Some(hook) = lock(&self.0.on_spawn).as_ref() {
             hook(&name);
@@ -1160,5 +1190,79 @@ fn fg_puts_a_running_and_job_in_front() {
             .any(|c| matches!(c, Call::OpenJob(_))),
         "{:?}",
         h.world.calls()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Narrowing (plan 7e Task 4).
+
+/// `only` (the variable its builtin sets) gives the program a view of its own, keeping the
+/// folders and what a program always gets, made before its pipeline's job; the variable never
+/// reaches the program, and a command without it gets no view of its own.
+#[test]
+fn only_gives_the_program_a_narrowed_view() {
+    let mut h = Harness::new(true);
+    let n = Narrowing {
+        folders: vec!["/tmp/a".into()],
+        net: false,
+    };
+    let script = format!("{ONLY_VAR}={} ./emit hi; ./emit plain", quote(&n.encode()));
+    assert_eq!(h.run(&script, none), 0);
+    assert_eq!(h.read("stdout"), "hi\nplain\n");
+    let keep: Vec<String> = vec!["/boot".into(), "/svc/accounts".into(), "/tmp/a".into()];
+    let calls = h.world.calls();
+    let derived: Vec<usize> = (0..calls.len())
+        .filter(|&i| matches!(calls[i], Call::DeriveView(_)))
+        .collect();
+    assert_eq!(derived.len(), 1, "{calls:?}");
+    assert_eq!(calls[derived[0]], Call::DeriveView(keep.clone()));
+    let first_job = calls
+        .iter()
+        .position(|c| matches!(c, Call::CreateJob(_)))
+        .unwrap();
+    assert!(derived[0] < first_job, "{calls:?}");
+    let narrowed: Vec<&Call> = calls
+        .iter()
+        .filter(|c| matches!(c, Call::Narrowed { .. }))
+        .collect();
+    assert_eq!(
+        narrowed,
+        [&Call::Narrowed {
+            program: "./emit".into(),
+            view: keep
+        }]
+    );
+    assert!(
+        !calls.iter().any(|c| matches!(c, Call::Leaked(_))),
+        "{calls:?}"
+    );
+}
+
+/// A view `nsd` will not make starts nothing: no job, no process, and the command fails
+/// with the reason on its stderr.
+#[test]
+fn a_view_that_cannot_be_made_starts_nothing() {
+    let mut h = Harness::new(true);
+    let n = Narrowing {
+        folders: vec!["/fail".into()],
+        net: false,
+    };
+    let status = h.run(
+        &format!("{ONLY_VAR}={} ./emit hi", quote(&n.encode())),
+        none,
+    );
+    assert_ne!(status, 0);
+    assert_eq!(h.read("stdout"), "");
+    assert!(
+        h.read("stderr").contains("nsd refused"),
+        "{}",
+        h.read("stderr")
+    );
+    assert!(h.world.spawns().is_empty());
+    assert!(
+        !h.world
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::CreateJob(_)))
     );
 }

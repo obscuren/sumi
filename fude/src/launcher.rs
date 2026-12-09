@@ -7,7 +7,9 @@
 //! - applies narrowing (`only`, and the user's `always` rules): on the host it
 //!   records what the program would get and says it isn't enforced.
 //!
-//! On Sumi the inner launcher is [`crate::sumi::SumiLauncher`] (plan 7e).
+//! On Sumi the inner launcher is [`crate::sumi::SumiLauncher`] (plan 7e), which enforces the
+//! narrowing (Task 4): this launcher hands it on as [`ONLY_VAR`], whichever way it came (an
+//! `only`, or a rule), and the inner one takes it out before the program starts.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -137,15 +139,28 @@ impl<L: ProcessLauncher> FudeLauncher<L> {
             let rule = policy.rule_for(&request.argv0)?;
             let n = policy.resolve(&rule.items, &request.working_dir).ok()?;
             // Never pretend: say each time a rule would have applied.
-            notice = Some(format!(
-                "fude: {}: rule `always {} = {}` not enforced on this host (on Sumi it would get {})\n",
-                request.argv0,
-                rule.commands.join(" "),
-                rule.items.join(" "),
-                n.describe()
-            ));
+            #[cfg(not(target_os = "sumi"))]
+            {
+                notice = Some(format!(
+                    "fude: {}: rule `always {} = {}` not enforced on this host (on Sumi it would get {})\n",
+                    request.argv0,
+                    rule.commands.join(" "),
+                    rule.items.join(" "),
+                    n.describe()
+                ));
+            }
+            // On Sumi it is enforced; only the network waits.
+            #[cfg(target_os = "sumi")]
+            if n.net {
+                notice = Some(format!("fude: {}: {}\n", request.argv0, narrow::NET_WAITS));
+            }
             Some(n)
         });
+        // The Sumi launcher enforces it: it gets the narrowing, the program does not.
+        #[cfg(target_os = "sumi")]
+        if let Some(n) = &narrowing {
+            request.env.push((ONLY_VAR.to_owned(), n.encode()));
+        }
         // The notice goes where the command's own errors go; a peek stays quiet.
         if let (Some(text), None) = (notice, peek)
             && let Some(mut err) = request.open_files.remove_fd(OpenFiles::STDERR_FD)

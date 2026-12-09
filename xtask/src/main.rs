@@ -2147,6 +2147,21 @@ const FUDE_PIPES: &[qemu::Step] = &[
         tag: "checker",
         text: PIPELINE_COUNT,
     },
+    // Plan 7e Task 4: `only` gives the program a view of its own from `nsd`, keeping the
+    // folders named (paths inside `ramfsd`'s `/tmp`: sub-mounts) and what a program always
+    // gets: `/tmp/b` is not in `/tmp/a`'s view, and is in its own. The redirects are Fude's.
+    qemu::Step::Type(
+        "mkdir -p /tmp/a /tmp/b; echo x > /tmp/b/x; only /tmp/a -- cat /tmp/b/x 2> /tmp/only.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "only.out: cat: /tmp/b/x: not found",
+    },
+    qemu::Step::Type("only /tmp/b -- cat /tmp/b/x > /tmp/only2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "only2.out: x",
+    },
 ];
 
 /// Every fude boot's end: `exit` ends Fude and with it the session.
