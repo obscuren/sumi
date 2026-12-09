@@ -1904,28 +1904,79 @@ const FUDE_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "pwd.out: /tmp",
     },
-    // Ruling L8: the interpreter's stack and the blocking threads' hold what brush allows:
-    // recursion past `FUNCTION_DEPTH_MAX` is an error, not an overflow (`killed by #` fails
-    // the boot), a function recursing in a command substitution runs, and so do command
-    // substitutions nested 24 deep (28 fit a session's memory, 31 are refused `NoMemory`).
+    // Ruling L8: the interpreter's stack and the task threads' hold what brush allows:
+    // recursion past `FUNCTION_DEPTH_MAX` (30) is an error, not an overflow (`killed by #`
+    // fails the boot), a function recursing 30 deep in a command substitution runs, and so do
+    // command substitutions nested 12 deep. Ruling T2-I1: nested 24 deep they pass the
+    // session's memory, and the thread that cannot start fails its command (whose level's
+    // substitution is then empty), not the shell, which answers the next line.
     qemu::Step::Type("f() { f; }; f; echo depth $? > /tmp/depth.out\n"),
     qemu::Step::Expect {
         tag: "checker",
         text: "depth.out: depth 1",
     },
     qemu::Step::Type(
-        "g() { if [ $1 -gt 0 ]; then g $(($1-1)); else echo bottom; fi; }; echo $(g 11) > /tmp/sub.out\n",
+        "g() { if [ $1 -gt 0 ]; then g $(($1-1)); else echo bottom; fi; }; echo $(g 29) > /tmp/sub.out\n",
     ),
     qemu::Step::Expect {
         tag: "checker",
         text: "sub.out: bottom",
     },
     qemu::Step::Type(
-        "s=ok; i=0; while [ $i -lt 24 ]; do s=\"\\$(echo $s)\"; i=$((i+1)); done; eval \"echo nested $s\" > /tmp/nest.out\n",
+        "s=ok; i=0; while [ $i -lt 12 ]; do s=\"\\$(echo $s)\"; i=$((i+1)); done; eval \"echo nested $s\" > /tmp/nest.out\n",
     ),
     qemu::Step::Expect {
         tag: "checker",
         text: "nest.out: nested ok",
+    },
+    qemu::Step::Type(
+        "s=ok; i=0; while [ $i -lt 24 ]; do s=\"\\$(echo $s)\"; i=$((i+1)); done; eval \"echo nested $s\" 2> /tmp/deep.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "deep.out: error: i/o error: cannot start: no memory",
+    },
+    qemu::Step::Type("echo after > /tmp/after.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "after.out: after",
+    },
+    // Task 2 fix round 1 (ruling T2-I2): a background job runs while Fude waits at the prompt
+    // and no key comes (the editor's read does not hold up the tasks).
+    qemu::Step::Type("{ echo bg > /tmp/bg.out; } &\n"),
+    qemu::Step::Within(10),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "bg.out: bg",
+    },
+    // Ruling T2-I3: a program reads a stdin of its own job, in front while it runs, so Ctrl+D
+    // ends its input only; Fude's prompt answers after it. `sessiontest` reads lines and
+    // answers `log` with `no log handle`; its job in front (`console2  job 2 in front`, a test
+    // image's line, often before `ready.out`'s, which `checker` polls for) before its line is
+    // typed. It is the boot's first program, so the session's first job after Fude's own.
+    qemu::Step::Type("echo ready > /tmp/ready.out; sessiontest; echo after $? > /tmp/eof.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ready.out: ready",
+    },
+    qemu::Step::Await {
+        tag: "console2",
+        text: "job 2 in front",
+    },
+    qemu::Step::Type("log\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "no log handle",
+    },
+    qemu::Step::Monitor("sendkey ctrl-d"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "eof.out: after 0",
+    },
+    qemu::Step::Type("echo still > /tmp/still.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "still.out: still",
     },
     qemu::Step::Allow {
         tag: "logind",

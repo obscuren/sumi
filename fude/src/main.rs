@@ -65,7 +65,7 @@ fn platform_main(command: Option<String>) -> i32 {
 
 /// On Sumi the interpreter runs on a thread of its own with a large stack (ruling L8: the main
 /// thread has 64 KiB), on a single-threaded runtime (no `rt-multi-thread` on Sumi); the reactor
-/// is the second thread.
+/// is the second thread, and Fude's spawner adds its own ([`fude::tasks`]).
 #[cfg(target_os = "sumi")]
 fn platform_main(command: Option<String>) -> i32 {
     let session = match fude::sumi::Session::start() {
@@ -79,12 +79,10 @@ fn platform_main(command: Option<String>) -> i32 {
         .name("fude".into())
         .stack_size(fude::sumi::INTERPRETER_STACK)
         .spawn(move || {
-            // brush runs each command substitution (and pipeline stage) on a blocking thread:
-            // `std`'s 64 KiB default would overflow in a function called in `$( … )`.
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .thread_stack_size(fude::sumi::BLOCKING_STACK)
-                .build()
-            {
+            // Fude's spawner runs brush's blocking tasks on threads of their own and its
+            // concurrent ones on a second runtime (`fude::tasks`): tokio's blocking pool, which
+            // panics when it cannot start a thread, is never used.
+            let runtime = match tokio::runtime::Builder::new_current_thread().build() {
                 Ok(runtime) => runtime,
                 Err(err) => {
                     eprintln!("fude: cannot start the runtime: {err}");

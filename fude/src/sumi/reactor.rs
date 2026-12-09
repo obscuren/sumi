@@ -8,26 +8,30 @@
 //! - [`sleep_until`] and [`within`]: a kernel timer, watched the same way (ruling L7: the
 //!   prompt function's time limit).
 //! - The session connection ([`Reactor::watch_session`]): from then on only the reactor reads
-//!   it (one reader a channel, F31). The console's events on it (Ctrl+C, Ctrl+Z, Ctrl+\ with
-//!   keys as events, a resize) are read and let go for now (Task 3's launcher takes them); its
-//!   closing is the hang-up (spec §12.6): the shell exits with 129 (128 + Unix's `SIGHUP`).
+//!   it (one reader a channel, F31). A request on it ([`Reactor::session_call`]: `OPEN_JOB`,
+//!   `SET_FOREGROUND`) gets its reply through the reactor, by its `txid`. The console's events
+//!   on it (Ctrl+C, Ctrl+Z, Ctrl+\ with keys as events, a resize) are read and let go for now
+//!   (Task 3's launcher takes them); its closing is the hang-up (spec §12.6): the shell exits
+//!   with 129 (128 + Unix's `SIGHUP`).
 //!
 //! The waiters' table is a `std` mutex (a futex), never `parking_lot` (which spins on Sumi:
 //! H25), and it is held only to insert, take or remove one entry.
 
 use std::collections::BTreeMap;
 use std::io;
-use std::os::sumi::handle::{AsRawHandle, OwnedHandle};
+use std::os::sumi::handle::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::pin::Pin;
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
+use sumi_proto::header::{Header, set_txid};
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, WAIT_FOREVER,
-    channel_read, deadline_after, handle_close, port_create, port_wait, timer_create, timer_set,
-    wait_async,
+    channel_read, channel_write, deadline_after, handle_close, port_create, port_wait,
+    timer_create, timer_set, wait_async,
 };
 use tokio::sync::oneshot;
 
@@ -42,6 +46,17 @@ pub struct Reactor {
     port: Handle,
     waiters: Mutex<Waiters>,
     session: Mutex<Option<OwnedHandle>>,
+    calls: Mutex<Calls>,
+}
+
+/// A reply on the session connection: its bytes and the handles it carried.
+pub type Reply = (Vec<u8>, Vec<OwnedHandle>);
+
+/// The requests on the session connection waiting for their replies, by `txid`.
+#[derive(Default)]
+struct Calls {
+    last: u32,
+    by_txid: BTreeMap<u32, SyncSender<Reply>>,
 }
 
 #[derive(Default)]
@@ -75,6 +90,7 @@ pub fn start() -> io::Result<&'static Reactor> {
         port,
         waiters: Mutex::default(),
         session: Mutex::new(None),
+        calls: Mutex::default(),
     };
     if REACTOR.set(reactor).is_err() {
         // Only `Session::start` calls this, once, before other threads run.
@@ -159,9 +175,51 @@ impl Reactor {
         Ok(())
     }
 
-    /// The session connection has messages, or its peer is gone: reads what is there (the
-    /// console's events: let go until Task 3's launcher takes them), then watches again; a
-    /// closed connection with nothing left is the hang-up.
+    /// One request on the session connection (`request` encoded, its `txid` set here; no
+    /// handles sent): the reply, which the reactor's thread reads. Blocks the calling thread
+    /// until it comes, for at most `timeout_ns`.
+    ///
+    /// # Errors
+    ///
+    /// If there is no session connection, the request cannot be sent, or no reply comes in
+    /// time (a late one is let go, its handles closed).
+    pub fn session_call(&self, request: &mut [u8], timeout_ns: u64) -> io::Result<Reply> {
+        let Some(h) = lock(&self.session)
+            .as_ref()
+            .map(|c| Handle(AsRawHandle::as_raw_handle(c)))
+        else {
+            return Err(io::Error::other("no session connection"));
+        };
+        let (tx, rx) = sync_channel(1);
+        let txid = {
+            let mut calls = lock(&self.calls);
+            // Nonzero (0 is an event's), and not one still waiting.
+            loop {
+                calls.last = calls.last.wrapping_add(1);
+                if calls.last != 0 && !calls.by_txid.contains_key(&calls.last) {
+                    break;
+                }
+            }
+            let txid = calls.last;
+            calls.by_txid.insert(txid, tx);
+            txid
+        };
+        let sent = set_txid(request, txid)
+            .map_err(|_| Error::Invalid)
+            .and_then(|()| channel_write(h, request, &[]));
+        if let Err(e) = sent {
+            lock(&self.calls).by_txid.remove(&txid);
+            return Err(io_error(e));
+        }
+        let reply = rx.recv_timeout(Duration::from_nanos(timeout_ns));
+        lock(&self.calls).by_txid.remove(&txid);
+        reply.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the console did not answer"))
+    }
+
+    /// The session connection has messages, or its peer is gone: reads what is there (a
+    /// reply goes to its [`Reactor::session_call`]; the console's events are let go until
+    /// Task 3's launcher takes them), then watches again; a closed connection with nothing
+    /// left is the hang-up.
     fn session_ready(&self, signals: u32) {
         let Some(h) = lock(&self.session)
             .as_ref()
@@ -175,10 +233,30 @@ impl Reactor {
             let mut info = MsgInfo::default();
             match channel_read(h, &mut bytes, &mut handles, &mut info) {
                 Ok(()) => {
-                    // No message on the session connection carries a handle to the shell
-                    // unasked; any that does is closed.
-                    for &got in &handles[..(info.handles as usize).min(MSG_MAX_HANDLES)] {
-                        let _ = handle_close(got);
+                    let got = &handles[..(info.handles as usize).min(MSG_MAX_HANDLES)];
+                    let message = &bytes[..(info.bytes as usize).min(bytes.len())];
+                    let waiting = Header::decode(message)
+                        .ok()
+                        .filter(|header| header.txid != 0)
+                        .and_then(|header| lock(&self.calls).by_txid.remove(&header.txid));
+                    match waiting {
+                        Some(caller) => {
+                            // SAFETY: each handle the message carried is this process's now,
+                            // and is given to the caller alone.
+                            let owned = got
+                                .iter()
+                                .map(|&g| unsafe { OwnedHandle::from_raw_handle(g.0) })
+                                .collect();
+                            // A caller that stopped waiting drops the reply, closing them.
+                            let _ = caller.try_send((message.to_vec(), owned));
+                        }
+                        // No other message on the session connection carries a handle to the
+                        // shell unasked; any that does is closed.
+                        None => {
+                            for &g in got {
+                                let _ = handle_close(g);
+                            }
+                        }
                     }
                 }
                 Err(Error::ShouldWait) => break,

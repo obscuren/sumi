@@ -14,8 +14,10 @@
 //!   (tokio's own I/O driver and timers are Unix's and Windows').
 //! - **The launcher** ([`SumiLauncher`]): for now a minimal one (Task 2): each program started
 //!   with `std::process` in the session's job, its standard streams the shell's (or brush's
-//!   pipes), and waited for through the reactor. Task 3's launcher replaces it (a job per
-//!   pipeline, Ctrl+C, Ctrl+Z, redirections to files through one pump per file).
+//!   pipes), and waited for through the reactor. A program that reads the terminal reads a
+//!   console job of its own, in front while it runs (ruling T2-I3), so Ctrl+D ends its input
+//!   and never the shell's. Task 3's launcher replaces it (a job per pipeline, Ctrl+C, Ctrl+Z,
+//!   redirections to files through one pump per file).
 //! - `getrandom`'s backend over `random_get` (ruling L2), for brush's `$RANDOM`.
 
 pub mod reactor;
@@ -24,10 +26,10 @@ pub mod terminal;
 use std::collections::BTreeMap;
 use std::io;
 use std::os::sumi::handle::{FromRawHandle, IntoRawHandle, OwnedHandle};
-use std::os::sumi::process::ChildExt;
+use std::os::sumi::process::{ChildExt, CommandExt};
 use std::os::sumi::startup;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use brush_core::ExecutionResult;
 use brush_core::extensions::ProcessLauncher;
@@ -50,18 +52,11 @@ use terminal::SessionTerminal;
 /// recursing 30 deep runs in 1 MiB and 40 deep overflows it (70 and 80 in 2 MiB).
 pub const INTERPRETER_STACK: usize = 1 << 20;
 
-/// The stack of each of tokio's blocking threads, where brush runs every command substitution
-/// and builtin, function or compound pipeline stage, and the reader of each of its pipes: about
-/// three threads a level of nested substitutions (brush's parser allows 32 levels). Measured in
-/// the fude boot: at 1 MiB, 20 nested levels passed a session's cap and the shell aborted
-/// (tokio panics when it cannot start a thread and has none); at 512 KiB (about 130 frames a
-/// thread) 28 levels run and 31 are refused (`NoMemory`, an error on the command).
-pub const BLOCKING_STACK: usize = 512 << 10;
-
-/// The deepest function calls nest on Sumi: well inside [`BLOCKING_STACK`] (about 18 levels),
+/// The deepest function calls nest on Sumi: inside the 1 MiB of [`INTERPRETER_STACK`] and of
+/// each task thread's ([`crate::tasks::THREAD_STACK`]; 30 levels run in 1 MiB, 40 overflow it),
 /// with room for the parser and a builtin at the deepest, so deeper recursion is an error
 /// (`maximum function call depth exceeded`), not a stack overflow that kills the shell.
-pub const FUNCTION_DEPTH_MAX: usize = 12;
+pub const FUNCTION_DEPTH_MAX: usize = 30;
 
 /// The environment variable that names the job the shell is in front as (ruling L12).
 pub const TTY_JOB_VAR: &str = "SUMI_TTY_JOB";
@@ -171,6 +166,11 @@ impl Session {
         // From here on only the reactor reads the session connection.
         if let Some(conn) = session {
             reactor.watch_session(owned(conn))?;
+            // Programs that read the terminal get jobs of their own; the shell's own comes
+            // back in front after each (ruling T2-I3).
+            if let (Some(_), Some(number)) = (&terminal, own_job) {
+                let _ = OWN_JOB.set(number);
+            }
         }
         Ok(Session {
             terminal,
@@ -242,6 +242,67 @@ fn open_own_job(session: Handle) -> io::Result<(SessionTerminal, u32)> {
     }
 }
 
+/// The number of the console job the shell edits as, set when it has a terminal and the
+/// reactor reads its session connection: then a program that reads the terminal gets a job of
+/// its own ([`ProgramJob`]).
+static OWN_JOB: OnceLock<u32> = OnceLock::new();
+
+/// A console job of its own for a program that reads the terminal (ruling T2-I3), opened on
+/// the session connection (`OPEN_JOB`, through the reactor) and put in front: the program reads
+/// its stdin, so Ctrl+D (which closes the stdin of the job in front) ends the program's input
+/// and never the shell's. Dropped when the program has ended (or did not start): the shell's
+/// own job comes back in front.
+struct ProgramJob {
+    reactor: &'static reactor::Reactor,
+    own: u32,
+}
+
+impl ProgramJob {
+    /// Opens the job and puts it in front: the guard, the job's stdin (the program's `fd:0`)
+    /// and its job connection (the program's `tty`, which keeps the job open while the program
+    /// runs). Its stdout and stderr are closed: the program writes where brush says.
+    fn open(
+        reactor: &'static reactor::Reactor,
+        own: u32,
+    ) -> io::Result<(Self, OwnedHandle, OwnedHandle)> {
+        let mut request = encoded(|b| OpenJob.encode(b))?;
+        let (reply, handles) = reactor.session_call(&mut request, ANSWER_NS)?;
+        let opened = JobOpened::decode(&reply).map_err(|_| {
+            io::Error::other(format!(
+                "a job for the program: OpenJob answered {}",
+                StatusName(status_of(&reply))
+            ))
+        })?;
+        let [stdin, _stdout, _stderr, conn]: [OwnedHandle; JobOpened::HANDLES] = handles
+            .try_into()
+            .map_err(|_| io::Error::other("a job for the program: OpenJob gave too few handles"))?;
+        let job = Self { reactor, own };
+        job.front(opened.job)?;
+        Ok((job, stdin, conn))
+    }
+
+    /// Puts job `number` in front (`SET_FOREGROUND` on the session connection).
+    fn front(&self, number: u32) -> io::Result<()> {
+        let mut request = encoded(|b| SetForeground { job: number }.encode(b))?;
+        let (reply, _) = self.reactor.session_call(&mut request, ANSWER_NS)?;
+        match status_of(&reply) {
+            OK => Ok(()),
+            s => Err(io::Error::other(format!(
+                "SetForeground answered {}",
+                StatusName(s)
+            ))),
+        }
+    }
+}
+
+impl Drop for ProgramJob {
+    fn drop(&mut self) {
+        if let Err(e) = self.front(self.own) {
+            eprintln!("fude: the shell's job is not in front again: {e}");
+        }
+    }
+}
+
 /// The processes the launcher started and has not seen end: their process handles (duplicates,
 /// with `MANAGE`), by pid.
 static CHILDREN: Mutex<BTreeMap<i32, Handle>> = Mutex::new(BTreeMap::new());
@@ -305,6 +366,22 @@ impl ProcessLauncher for SumiLauncher {
             .stdin(stdio(&request.open_files, OpenFiles::STDIN_FD)?)
             .stdout(stdio(&request.open_files, OpenFiles::STDOUT_FD)?)
             .stderr(stdio(&request.open_files, OpenFiles::STDERR_FD)?);
+        // The shell's own stdin is the terminal: the program reads a job of its own instead.
+        let reads_terminal = matches!(
+            request.open_files.try_fd(OpenFiles::STDIN_FD),
+            Some(OpenFile::Stdin(_))
+        );
+        let program_job = match OWN_JOB.get() {
+            Some(&own) if reads_terminal => {
+                let (job, stdin, conn) = ProgramJob::open(reactor, own)?;
+                command
+                    .stdin(Stdio::null())
+                    .handle("fd:0", stdin)
+                    .handle("tty", conn);
+                Some(job)
+            }
+            _ => None,
+        };
         let mut child = command.spawn()?;
         let pid = i32::try_from(child.id()).map_err(|_| io::Error::other("a pid past i32"))?;
         let process = Handle(child.process());
@@ -322,6 +399,8 @@ impl ProcessLauncher for SumiLauncher {
             if let Some(h) = children().remove(&pid) {
                 let _ = handle_close(h);
             }
+            // The shell's own job in front again.
+            drop(program_job);
             let status = status?;
             Ok(match status.code() {
                 Some(code) => ExecutionResult::new((code & 0xff) as u8),

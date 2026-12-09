@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use brush_core::ShellExtensions;
+use brush_core::extensions::TaskSpawner as _;
 use brush_core::openfiles::{OpenFile, OpenFiles};
 
 /// What a captured run produced.
@@ -77,7 +78,9 @@ pub async fn capture<SE: ShellExtensions>(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_reader = stop.clone();
-    let read = tokio::task::spawn_blocking(move || {
+    // Read on a thread of the shell's spawner: on Sumi one that cannot start is an error
+    // (ruling T2-I1), never a panic.
+    let read = shell.task_spawner().spawn_blocking(async move {
         let mut text = String::new();
         let mut lines = 0;
         let mut truncated = false;
@@ -103,6 +106,7 @@ pub async fn capture<SE: ShellExtensions>(
         // that keeps going (`yes`) stops.
         (text, truncated)
     });
+    let read = read.await;
 
     let mut out = Captured::default();
     match within(timeout, read).await {

@@ -24,6 +24,7 @@ pub mod stages;
 pub mod style;
 #[cfg(target_os = "sumi")]
 pub mod sumi;
+pub mod tasks;
 
 use brush_builtins::ShellBuilderExt as _;
 #[cfg(not(target_os = "sumi"))]
@@ -39,8 +40,17 @@ pub type HostLauncher = launcher::FudeLauncher<DefaultProcessLauncher>;
 pub type HostLauncher = launcher::FudeLauncher<sumi::SumiLauncher>;
 
 /// The shell extensions Fude runs brush with: the platform's launcher (brush's own on the
-/// host, [`sumi::SumiLauncher`] on Sumi), wrapped in Fude's [`launcher::FudeLauncher`].
+/// host, [`sumi::SumiLauncher`] on Sumi), wrapped in Fude's [`launcher::FudeLauncher`]; on Sumi
+/// Fude's [`tasks::ThreadSpawner`] (rulings T2-I1, T2-I2), on the host brush's own spawner.
+#[cfg(not(target_os = "sumi"))]
 pub type FudeExtensions = ShellExtensionsImpl<DefaultErrorFormatter, HostLauncher>;
+
+/// The shell extensions Fude runs brush with: the platform's launcher (brush's own on the
+/// host, [`sumi::SumiLauncher`] on Sumi), wrapped in Fude's [`launcher::FudeLauncher`]; on Sumi
+/// Fude's [`tasks::ThreadSpawner`] (rulings T2-I1, T2-I2), on the host brush's own spawner.
+#[cfg(target_os = "sumi")]
+pub type FudeExtensions =
+    ShellExtensionsImpl<DefaultErrorFormatter, HostLauncher, tasks::ThreadSpawner>;
 
 /// A brush shell running with Fude's extensions.
 pub type FudeShell = brush_core::Shell<FudeExtensions>;

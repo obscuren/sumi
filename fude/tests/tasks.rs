@@ -1,0 +1,144 @@
+//! Fude's task spawner (plan 7e Task 2 fix round 1): a thread that cannot start fails the
+//! command, never the shell (ruling T2-I1); a concurrent task runs while the interpreter's
+//! thread blocks, as it does in the editor's read (ruling T2-I2).
+
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use brush_core::extensions::{
+    DefaultErrorFormatter, DefaultProcessLauncher, ShellExtensionsImpl, TaskSpawner as _,
+};
+use brush_core::openfiles::{OpenFile, OpenFiles};
+use fude::tasks::{StdThreads, ThreadSpawner, Threads};
+use fude::{ShellOptions, build_shell};
+
+/// Threads on a system with no memory for another: none starts.
+#[derive(Clone, Copy, Default)]
+struct NoThreads;
+
+impl Threads for NoThreads {
+    fn start(_: &str, _: usize, _: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::OutOfMemory))
+    }
+
+    fn background() -> &'static Mutex<Option<tokio::runtime::Handle>> {
+        static BACKGROUND: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
+        &BACKGROUND
+    }
+}
+
+/// A shell whose threads never start.
+type Starved =
+    ShellExtensionsImpl<DefaultErrorFormatter, DefaultProcessLauncher, ThreadSpawner<NoThreads>>;
+
+/// A shell with Fude's spawner, as on Sumi.
+type Threaded =
+    ShellExtensionsImpl<DefaultErrorFormatter, DefaultProcessLauncher, ThreadSpawner<StdThreads>>;
+
+async fn shell<SE>() -> brush_core::Shell<SE>
+where
+    SE: brush_core::ShellExtensions<ProcessLauncher = DefaultProcessLauncher>,
+{
+    build_shell::<SE>(&ShellOptions::default(), DefaultProcessLauncher)
+        .await
+        .unwrap()
+}
+
+/// Runs `script` in `shell`: its status.
+async fn run<SE: brush_core::ShellExtensions>(
+    shell: &mut brush_core::Shell<SE>,
+    script: &str,
+) -> u8 {
+    let params = shell.default_exec_params();
+    let _ = shell
+        .run_string(script, &brush_core::SourceInfo::default(), &params)
+        .await;
+    shell.last_exit_status()
+}
+
+/// A runtime like the interpreter's on Sumi: one thread (with the host's I/O driver, which
+/// brush's pipes need here).
+fn one_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_thread_that_cannot_start_fails_the_command_not_the_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let errors = dir.path().join("errors");
+    let mut shell = shell::<Starved>().await;
+    let file = std::fs::File::create(&errors).unwrap();
+    shell
+        .open_files_mut()
+        .set_fd(OpenFiles::STDERR_FD, OpenFile::File(Arc::new(file)));
+    assert_eq!(run(&mut shell, "echo $(echo hi)").await, 1);
+    let said = std::fs::read_to_string(&errors).unwrap();
+    assert!(said.contains("cannot start: no memory"), "{said:?}");
+    // The shell answers the next command.
+    assert_eq!(run(&mut shell, "true").await, 0);
+}
+
+#[tokio::test]
+async fn a_concurrent_task_without_a_thread_is_an_error() {
+    let task = ThreadSpawner::<NoThreads>::default().spawn(async { 1 });
+    assert!(task.await.is_err());
+}
+
+#[test]
+fn a_blocking_task_runs_on_a_thread_of_its_own() {
+    one_thread().block_on(async {
+        let caller = std::thread::current().id();
+        let task = ThreadSpawner::<StdThreads>::default()
+            .spawn_blocking(async move { std::thread::current().id() != caller })
+            .await;
+        assert!(task.await.unwrap());
+    });
+}
+
+#[test]
+fn a_concurrent_task_runs_while_the_caller_blocks() {
+    one_thread().block_on(async {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = ThreadSpawner::<StdThreads>::default().spawn(async move { tx.send(()).is_ok() });
+        // As the editor's read does: this thread waits without yielding to the runtime.
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "the task waited for its caller"
+        );
+        assert!(task.await.unwrap());
+    });
+}
+
+#[test]
+fn a_background_job_runs_while_the_shell_blocks() {
+    one_thread().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("bg");
+        let mut shell = shell::<Threaded>().await;
+        let _ = run(&mut shell, &format!("{{ echo bg > {}; }} &", out.display())).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(&out).map_or(true, |s| s != "bg\n") {
+            assert!(Instant::now() < deadline, "the job waited for the shell");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+}
+
+#[test]
+fn substitutions_nest_on_threads_of_their_own() {
+    one_thread().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let mut shell = shell::<Threaded>().await;
+        let script = format!(
+            "f() {{ echo deep; }}; echo $(echo $(f) $(echo ok)) > {}",
+            out.display()
+        );
+        assert_eq!(run(&mut shell, &script).await, 0);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "deep ok\n");
+    });
+}

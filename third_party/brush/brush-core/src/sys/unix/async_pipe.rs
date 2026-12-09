@@ -5,6 +5,8 @@ use std::os::unix::io::OwnedFd;
 
 use tokio::net::unix::pipe;
 
+use crate::{error, extensions::TaskSpawner};
+
 pub(crate) struct AsyncPipeReader(pipe::Receiver);
 
 impl AsyncPipeReader {
@@ -14,7 +16,12 @@ impl AsyncPipeReader {
         ))?))
     }
 
-    pub(crate) async fn read_to_string(&mut self) -> io::Result<String> {
+    /// Reads until all writers have closed the pipe. `_spawner` is the other
+    /// platforms' (Sumi patch 6): here tokio's I/O driver reads.
+    pub(crate) async fn read_to_string(
+        &mut self,
+        _spawner: &impl TaskSpawner,
+    ) -> Result<String, error::Error> {
         use tokio::io::AsyncReadExt;
         let mut s = String::new();
         self.0.read_to_string(&mut s).await?;
