@@ -2507,7 +2507,8 @@ const KILLED_AT_TOUCH: &str = ": killed: ";
 
 /// The `fude-start` boot's command lines (phase 7.5b Task 3; spec §3, §6 "done when"): a
 /// program recurses through 6 MiB of its main stack (8 MiB, fill-on-touch: invariant M10) and
-/// through a 6 MiB thread stack (fill-on-touch, from `std`'s region); a program that touches a
+/// through a 6 MiB thread stack (fill-on-touch, from `std`'s region), and so does a C program
+/// (`cstack 6`: static-pie over musl, on the kernel's stack, Task 4); a program that touches a
 /// page of its stack is charged for what it touched, not for 8 MiB (M8: under 1024 KiB in all,
 /// where the stack alone paid in full would be 8192); a file asking for a 300 MiB stack does
 /// not start, with the kernel's line and `std::process::Command`'s error both saying so; a
@@ -2544,6 +2545,14 @@ const FUDE_START: &[qemu::Step] = &[
         text: "use.out: usage",
         max: 1024,
         warn: None,
+    },
+    // Phase 7.5b Task 4: a C program (musl over `sumi-posix`, static-pie) recurses through
+    // 6 MiB of its main stack, the kernel's, in 64 KiB frames whose stack-clash probes touch
+    // every page in order.
+    qemu::Step::Type("cstack 6 > /tmp/cstack.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "cstack.out: cstack 6 ok",
     },
     qemu::Step::Type("bigstack 2> /tmp/big.out\n"),
     qemu::Step::Seen {

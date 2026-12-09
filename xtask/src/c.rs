@@ -1,9 +1,10 @@
 //! Builds Sumi's C programs (plan 7.5 Task 2; consoles spec §18): each is compiled with the
-//! Mac's clang against the musl sysroot ([`crate::musl`]) and linked, static and non-PIE
-//! (rulings 75-L1, 75-L2: intermediate until the dynamic loader before 7.6), with musl's
-//! `libc.a` and `sumi-posix` (`user-std/sumi-posix`, `libsumi_posix.a`): its `_start`, its
-//! `__sumi_syscall` and the Rust it needs, `compiler_builtins` included (which gives `libc.a`
-//! its `__muldc3` and `__mulsc3`).
+//! Mac's clang against the musl sysroot ([`crate::musl`]) and linked as a static-pie (phase
+//! 7.5b Task 4: `ET_DYN`, no interpreter, relocated by `sumi-posix`'s own `_start`; the
+//! fixed-address link of rulings 75-L1 and 75-L2 is gone), with musl's `libc.a` and
+//! `sumi-posix` (`user-std/sumi-posix`, `libsumi_posix.a`): its `_start`, its `__sumi_syscall`
+//! and the Rust it needs, `compiler_builtins` included (which gives `libc.a` its `__muldc3`
+//! and `__mulsc3`).
 //!
 //! - [`build_rust_lib`]: `sumi-posix` (or Doom's `doom-sumi` over it, Task 3) for
 //!   `x86_64-unknown-sumi`, `no_std` on `core` and `alloc` (ruling 75-L6), small
@@ -28,14 +29,17 @@ const TARGET_JSON: &str = "third_party/rust-std-sumi/x86_64-unknown-sumi.json";
 /// What C programs are compiled with (beside `--target` and the sysroot's headers): small
 /// (ruling 75-L10), SSE as Rust's target has it, no unwind tables (the linker script drops
 /// `.eh_frame`), each function and object in a section of its own so the link keeps only
-/// what is used. `-fPIE` as musl itself is built (the link is still a fixed-address one).
-/// clang's own C dialect (gnu17) and warnings: ported programs (Task 3's Doom) are built as
+/// what is used. `-fPIE` as musl itself is built, for the static-pie link, and
+/// `-fstack-clash-protection`: a function with a large frame touches each page of it in
+/// turn, so the guard page below the stack cannot be jumped over (the main stack is 8 MiB of
+/// pages that fill in on touch: invariant M10). clang's own C dialect (gnu17) and warnings: ported programs (Task 3's Doom) are built as
 /// they come.
 pub const C_FLAGS: &[&str] = &[
     "-nostdinc",
     "-Os",
     "-msse2",
     "-fPIE",
+    "-fstack-clash-protection",
     "-fno-stack-protector",
     "-fno-unwind-tables",
     "-fno-asynchronous-unwind-tables",
@@ -103,8 +107,10 @@ pub fn compile_command(source: &Path, object: &Path, include: &Path, extra: &[&s
     cmd
 }
 
-/// The link of `objects` into `out` with `rust_lld` (`ld.lld`): static, at the linker script's
-/// fixed address, unused sections dropped, symbols stripped; `libc.a` and `rust_lib` in one
+/// The link of `objects` into `out` with `rust_lld` (`ld.lld`): a static-pie with no
+/// interpreter (the loader runs no dynamic linker: `sumi-posix`'s `_start` relocates the
+/// program itself), no text relocations, its relative relocations packed (`DT_RELR`, as the
+/// other programs'), unused sections dropped, symbols stripped; `libc.a` and `rust_lib` in one
 /// group, as each needs the other (`__sumi_syscall` one way, `memcpy` the other; ruling 75-L4).
 pub fn link_command(
     rust_lld: &Path,
@@ -115,15 +121,26 @@ pub fn link_command(
     out: &Path,
 ) -> Command {
     let mut cmd = Command::new(rust_lld);
-    cmd.args(["-flavor", "gnu", "-static", "--no-pie", "-T"])
-        .arg(script)
-        .args(["--gc-sections", "--strip-all", "-o"])
-        .arg(out)
-        .args(objects)
-        .arg("--start-group")
-        .arg(libc)
-        .arg(rust_lib)
-        .arg("--end-group");
+    cmd.args([
+        "-flavor",
+        "gnu",
+        "-static",
+        "-pie",
+        "--no-dynamic-linker",
+        "-z",
+        "text",
+        "-z",
+        "pack-relative-relocs",
+        "-T",
+    ])
+    .arg(script)
+    .args(["--gc-sections", "--strip-all", "-o"])
+    .arg(out)
+    .args(objects)
+    .arg("--start-group")
+    .arg(libc)
+    .arg(rust_lib)
+    .arg("--end-group");
     cmd
 }
 
@@ -205,11 +222,14 @@ pub fn sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
-/// What a C program's ELF must be for Sumi's loader and musl's start (ruling 75-L2): a
-/// 64-bit little-endian x86_64 `ET_EXEC`; a `PT_LOAD` from file offset 0 (the ELF header and
-/// the program headers mapped, for `AT_PHDR`), a `PT_PHDR`, and a `PT_TLS` whose alignment
-/// is a power of two.
+/// What a C program's ELF must be for Sumi's loader and musl's start: a position-independent
+/// program laid out as the loader and `sumi-posix`'s relocation need ([`crate::pie::check_layout`]:
+/// `ET_DYN`, no `PT_INTERP`, a `PT_DYNAMIC` and a `PT_GNU_STACK`, no two segments on a page,
+/// what the relocator writes in a writable one); and, when it has thread-local storage
+/// (`PT_TLS`: musl's `static_init_tls` reads the template through it), a `PT_TLS` whose alignment
+/// is a power of two. A program without thread-locals has no `PT_TLS` and needs none.
 pub fn check_elf(elf: &[u8]) -> Result<(), String> {
+    crate::pie::check_layout(elf)?;
     let u16_at = |o: usize| elf.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let u32_at = |o: usize| {
         elf.get(o..o + 4)
@@ -219,47 +239,19 @@ pub fn check_elf(elf: &[u8]) -> Result<(), String> {
         elf.get(o..o + 8)
             .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
     };
-    if elf.len() < 64 || elf[..4] != *b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
-        return Err("not a 64-bit little-endian ELF".into());
-    }
-    if u16_at(16) != Some(2) {
-        return Err("not ET_EXEC (Sumi's loader takes only fixed-address executables)".into());
-    }
-    if u16_at(18) != Some(62) {
-        return Err("not x86_64".into());
-    }
+    // `check_layout` has read these already: the table is inside the file.
     let phoff = u64_at(32).ok_or("no program header offset")? as usize;
     let phent = u16_at(54).ok_or("no program header size")? as usize;
     let phnum = u16_at(56).ok_or("no program header count")? as usize;
-    if phent < 56 {
-        return Err(format!("program headers of {phent} bytes"));
-    }
-    let (mut load_at_0, mut phdr, mut tls) = (false, false, None);
     for i in 0..phnum {
         let at = phoff + i * phent;
         let kind = u32_at(at).ok_or("program headers past the file's end")?;
-        let offset = u64_at(at + 8).ok_or("program headers past the file's end")?;
         let align = u64_at(at + 48).ok_or("program headers past the file's end")?;
-        match kind {
-            1 if offset == 0 => load_at_0 = true,
-            6 => phdr = true,
-            7 => tls = Some(align),
-            _ => {}
+        if kind == 7 && !align.is_power_of_two() {
+            return Err(format!("PT_TLS alignment {align} is not a power of two"));
         }
     }
-    if !load_at_0 {
-        return Err("no PT_LOAD from file offset 0: the program headers are not mapped".into());
-    }
-    if !phdr {
-        return Err("no PT_PHDR".into());
-    }
-    match tls {
-        None => Err("no PT_TLS".into()),
-        Some(align) if !align.is_power_of_two() => {
-            Err(format!("PT_TLS alignment {align} is not a power of two"))
-        }
-        Some(_) => Ok(()),
-    }
+    Ok(())
 }
 
 /// Runs `cmd`.
@@ -284,8 +276,13 @@ mod tests {
             .collect()
     }
 
-    /// An ELF header and `phdrs` (`(type, offset, align)`) as program headers after it.
-    fn elf(kind: u16, phdrs: &[(u32, u64, u64)]) -> Vec<u8> {
+    const R: u32 = 4;
+    const W: u32 = 2;
+    const X: u32 = 1;
+
+    /// An ELF header and `phdrs` (`(type, flags, vaddr, memsz, align)`) as program headers
+    /// after it.
+    fn elf(kind: u16, phdrs: &[(u32, u32, u64, u64, u64)]) -> Vec<u8> {
         let mut e = vec![0u8; 64];
         e[..4].copy_from_slice(b"\x7fELF");
         e[4] = 2;
@@ -295,46 +292,72 @@ mod tests {
         e[32..40].copy_from_slice(&64u64.to_le_bytes());
         e[54..56].copy_from_slice(&56u16.to_le_bytes());
         e[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
-        for &(t, offset, align) in phdrs {
+        for &(t, flags, vaddr, memsz, align) in phdrs {
             let mut p = [0u8; 56];
             p[..4].copy_from_slice(&t.to_le_bytes());
-            p[8..16].copy_from_slice(&offset.to_le_bytes());
+            p[4..8].copy_from_slice(&flags.to_le_bytes());
+            p[16..24].copy_from_slice(&vaddr.to_le_bytes());
+            p[40..48].copy_from_slice(&memsz.to_le_bytes());
             p[48..56].copy_from_slice(&align.to_le_bytes());
             e.extend_from_slice(&p);
         }
         e
     }
 
+    /// The layout `c.ld` gives a program with thread-locals.
+    fn good() -> Vec<(u32, u32, u64, u64, u64)> {
+        vec![
+            (6, R, 0x40, 0x1c0, 8),
+            (1, R, 0, 0x800, 4096),
+            (1, R | X, 0x1000, 0x2345, 4096),
+            (1, R | W, 0x4000, 0x1800, 4096),
+            (2, R | W, 0x4010, 0xb0, 8),
+            (7, R, 0x4000, 0x20, 4),
+            (0x6474_e551, R | W, 0, 0, 16),
+        ]
+    }
+
     #[test]
-    fn c_elf_check_wants_headers_mapped_and_tls() {
-        let good = [
-            (6, 64, 8),
-            (1, 0, 4096),
-            (1, 0x16000, 4096),
-            (7, 0x1b360, 4),
-        ];
-        assert_eq!(check_elf(&elf(2, &good)), Ok(()));
-        // ET_DYN (a PIE): the loader refuses it.
-        assert!(check_elf(&elf(3, &good)).unwrap_err().contains("ET_EXEC"));
-        // The headers not mapped (user-std.ld's layout).
-        let unmapped = [(6, 64, 8), (1, 0x1000, 4096), (7, 0x1b360, 4)];
+    fn c_elf_check_wants_a_static_pie_and_sane_tls() {
+        assert_eq!(check_elf(&elf(3, &good())), Ok(()));
+        // No thread-locals: no `PT_TLS`, nothing for musl to find.
+        let mut no_tls = good();
+        no_tls.remove(5);
+        assert_eq!(check_elf(&elf(3, &no_tls)), Ok(()));
+        // A fixed-address file (the old link): refused.
         assert!(
-            check_elf(&elf(2, &unmapped))
+            check_elf(&elf(2, &good()))
                 .unwrap_err()
-                .contains("offset 0")
+                .contains("not position-independent")
         );
+        // An interpreter.
+        let mut interp = good();
+        interp.push((3, R, 0x200, 0x1c, 1));
         assert!(
-            check_elf(&elf(2, &[(1, 0, 4096), (7, 0, 4)]))
+            check_elf(&elf(3, &interp))
                 .unwrap_err()
-                .contains("PT_PHDR")
+                .contains("PT_INTERP")
         );
+        // No dynamic section, no stack header.
+        let mut no_dyn = good();
+        no_dyn.remove(4);
         assert!(
-            check_elf(&elf(2, &[(6, 64, 8), (1, 0, 4096)]))
+            check_elf(&elf(3, &no_dyn))
                 .unwrap_err()
-                .contains("no PT_TLS")
+                .contains("dynamic section")
         );
+        let mut no_stack = good();
+        no_stack.pop();
         assert!(
-            check_elf(&elf(2, &[(6, 64, 8), (1, 0, 4096), (7, 0, 0)]))
+            check_elf(&elf(3, &no_stack))
+                .unwrap_err()
+                .contains("PT_GNU_STACK")
+        );
+        // The template's alignment.
+        let mut odd = good();
+        odd[5].4 = 0;
+        assert!(
+            check_elf(&elf(3, &odd))
                 .unwrap_err()
                 .contains("power of two")
         );
@@ -342,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn c_link_groups_libc_and_the_rust_library() {
+    fn link_is_static_pie() {
         let cmd = link_command(
             Path::new("/t/rust-lld"),
             Path::new("/r/c.ld"),
@@ -357,17 +380,41 @@ mod tests {
                 .position(|x| x == s)
                 .unwrap_or_else(|| panic!("{s}: {a:?}"))
         };
-        // Static, fixed address (ruling 75-L1): no PIE.
+        // Static, position-independent, no interpreter, no text relocations, packed
+        // relative relocations (`-z <word>` pairs).
         assert!(
-            a.contains(&"-static".into()) && a.contains(&"--no-pie".into()),
+            a.contains(&"-static".into()) && a.contains(&"-pie".into()),
             "{a:?}"
         );
-        assert!(!a.iter().any(|x| x == "-pie"), "{a:?}");
+        assert!(!a.iter().any(|x| x == "--no-pie"), "{a:?}");
+        assert!(a.contains(&"--no-dynamic-linker".into()), "{a:?}");
+        let z: Vec<&str> = a
+            .windows(2)
+            .filter(|w| w[0] == "-z")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(z, ["text", "pack-relative-relocs"], "{a:?}");
         assert_eq!(a[at("-T") + 1], "/r/c.ld");
+        // `libc.a` and the Rust library in one group, each needing the other.
         assert!(at("/o/hello.o") < at("--start-group"));
         assert_eq!(at("/m/libc.a"), at("--start-group") + 1);
         assert_eq!(at("/p/libsumi_posix.a"), at("--start-group") + 2);
         assert_eq!(at("--end-group"), at("--start-group") + 3);
+    }
+
+    /// Every C source (the programs', and musl's, `musl::CFLAGS`) is built with stack-clash
+    /// protection: a large frame cannot jump the guard page of a stack that fills in on touch.
+    #[test]
+    fn c_flags_probe_the_stack() {
+        assert!(C_FLAGS.contains(&"-fstack-clash-protection"));
+        assert!(crate::musl::CFLAGS.contains(&"-fstack-clash-protection"));
+        let cmd = compile_command(
+            Path::new("/s/a.c"),
+            Path::new("/o/a.o"),
+            Path::new("/m/include"),
+            &[],
+        );
+        assert!(args(&cmd).contains(&"-fstack-clash-protection".into()));
     }
 
     #[test]
@@ -418,14 +465,28 @@ mod tests {
         assert_eq!(env("RUSTC").as_deref(), Some("/tc/bin/rustc"));
     }
 
-    /// The C programs' linker script maps the headers and keeps the constructors (75-L2).
+    /// The C programs' linker script is the shared one (pre-flight A5): no `PHDRS`, the headers
+    /// in the first segment, the constructor tables kept with the symbols musl walks.
     #[test]
-    fn c_linker_script_maps_the_headers() {
+    fn c_linker_script_is_position_independent() {
         let script = include_str!("../../third_party/musl/sumi/c.ld");
-        assert!(script.contains("PT_PHDR PHDRS"));
-        assert!(script.contains("PT_LOAD FILEHDR PHDRS FLAGS(5)"));
-        assert!(script.contains(". = 0x400000 + SIZEOF_HEADERS;"));
+        // No `PHDRS` command (the comment says "No PHDRS:"): the linker makes the headers.
+        assert!(!script.lines().any(|l| l.trim() == "PHDRS"));
+        assert!(script.contains(". = SIZEOF_HEADERS;"));
+        assert!(!script.contains("0x400000"));
         assert!(script.contains("KEEP(*(.init_array))") && script.contains("KEEP(*(.fini_array))"));
-        assert!(script.contains("PT_TLS"));
+        for symbol in [
+            "__init_array_start",
+            "__init_array_end",
+            "__fini_array_start",
+            "__fini_array_end",
+        ] {
+            assert!(script.contains(symbol), "{symbol}");
+        }
+        for section in [".tdata", ".tbss", ".dynamic", ".data.rel.ro", ".relr.dyn"] {
+            assert!(script.contains(section), "{section}");
+        }
+        // The two stopgaps are gone (rulings 75-L1, 75-L2).
+        assert!(!script.contains("Intermediate"));
     }
 }

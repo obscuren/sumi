@@ -4,8 +4,8 @@
 //! nothing of Linux numbers (invariant P4).
 //!
 //! - [`start`]: the C start file, `_start` (spec §18.2): the start-up message to `argc`,
-//!   `argv`, `envp` and the auxiliary vector, descriptors 0–2 from `fd:0–2`, a stack of its
-//!   own, then musl's `__libc_start_main`.
+//!   `argv`, `envp` and the auxiliary vector, descriptors 0–2 from `fd:0–2`, then musl's
+//!   `__libc_start_main`, on the kernel's main stack, after relocating the program itself.
 //! - [`fd`]: the descriptor table over Sumi handles (invariant P5).
 //! - [`mem`]: anonymous mappings over memory objects.
 //! - [`calls`]: the Linux system calls ([`calls::Os`] is what they need of Sumi).
@@ -15,10 +15,9 @@
 //! ruling 75-L5), built for `x86_64-unknown-sumi` so C and Rust agree on SSE; on the Mac the
 //! same modules build with `std` for the host tests, without the Sumi side (`sys.rs`, `_start`).
 //!
-//! **Intermediate** (owner, 2026-12-09): C programs are linked static and non-PIE
-//! (`third_party/musl/sumi/c.ld`, which maps the program headers so `AT_PHDR` can point at
-//! them; rulings 75-L1, 75-L2). A dynamic loader (PIE, `ET_DYN`, relocations) replaces both
-//! before 7.6.
+//! C programs are static-pie, like every program Sumi builds (`third_party/musl/sumi/c.ld`,
+//! phase 7.5b Task 4; invariants P4, M9): the kernel places the file at a random base and
+//! [`start`]'s `_start` applies its relocations first.
 #![cfg_attr(target_os = "sumi", no_std)]
 
 extern crate alloc;

@@ -952,6 +952,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/chello", In::Login)),
     },
+    // A C program that recurses through N MiB of its main stack (phase 7.5b Task 4): the
+    // fude-start boot runs it (the login image only, as `chello`).
+    Program {
+        package: "user/c/cstack",
+        bin: "cstack",
+        toolchain: Toolchain::C,
+        embed: None,
+        initrd: Some(("bin/cstack", In::Login)),
+    },
     // Fude, Sumi's shell (plan 7e Task 2): the shell of the accounts whose passwd line names
     // it (the owner's, and the login image's `shelltest`).
     Program {
@@ -1255,21 +1264,27 @@ mod tests {
         assert!(bin_names(Ramdisk::Services).contains(&"hello-std"));
     }
 
-    /// Plan 7.5 Task 2 (ruling 75-L10): `chello`, the first C program, is in the login image
-    /// only (the fude boot runs it), built from `user/c/hello`.
+    /// Plan 7.5 Task 2 (ruling 75-L10) and phase 7.5b Task 4: the C programs, `chello` (the
+    /// first, built from `user/c/hello`) and `cstack` (`user/c/cstack`), are in the login image
+    /// only (the fude boots run them).
     #[test]
-    fn chello_is_a_c_program_of_the_login_image() {
+    fn the_c_programs_are_in_the_login_image() {
         let c: Vec<&Program> = PROGRAMS
             .iter()
             .filter(|p| p.toolchain == Toolchain::C)
             .collect();
-        assert_eq!(c.len(), 1);
-        let chello = c[0];
-        assert_eq!((chello.package, chello.bin), ("user/c/hello", "chello"));
-        assert!(chello.embed.is_none());
-        assert_eq!(chello.in_ramdisk(Ramdisk::Login), Some("bin/chello"));
-        for other in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
-            assert_eq!(chello.in_ramdisk(other), None);
+        let found: Vec<(&str, &str)> = c.iter().map(|p| (p.package, p.bin)).collect();
+        assert_eq!(
+            found,
+            [("user/c/hello", "chello"), ("user/c/cstack", "cstack")]
+        );
+        for p in c {
+            assert!(p.embed.is_none());
+            let path = format!("bin/{}", p.bin);
+            assert_eq!(p.in_ramdisk(Ramdisk::Login), Some(path.as_str()));
+            for other in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
+                assert_eq!(p.in_ramdisk(other), None);
+            }
         }
     }
 

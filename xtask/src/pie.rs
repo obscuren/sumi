@@ -150,6 +150,21 @@ pub fn check_layout(elf: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks every program of a ramdisk (`programs`: `(ramdisk path, built file)`, as
+/// `image::ramdisk` takes them) that lies in `bin/` ([`check_layout`]): each is a static-pie.
+/// Plan 7.5b Task 4 (invariant M9, `every_image_program_is_pie`), the last of the three
+/// toolchains' own checks: `exit_zero`, the one fixed-address test program, is embedded in
+/// the ktest kernel and in no ramdisk, so no image holds an `ET_EXEC` file. A file that cannot
+/// be read fails the check; a file outside `bin/` (a WAD, a configuration file) is not looked at.
+pub fn every_image_program_is_pie(programs: &[(&str, std::path::PathBuf)]) -> Result<(), String> {
+    for (path, src) in programs.iter().filter(|(path, _)| path.starts_with("bin/")) {
+        let elf = std::fs::read(src)
+            .map_err(|e| format!("{path}: cannot read {}: {e}", src.display()))?;
+        check_layout(&elf).map_err(|e| format!("{path} {e}"))?;
+    }
+    Ok(())
+}
+
 /// Whether `elf` is a fixed-address file (`ET_EXEC`): the one test program built that way.
 pub fn is_fixed_address(elf: &[u8]) -> Result<bool, String> {
     Ok(headers(elf)?.0 == 2)
@@ -276,6 +291,53 @@ mod tests {
         let mut phdrs = good();
         phdrs.pop();
         assert!(check(&phdrs).unwrap_err().contains("PT_GNU_STACK"));
+    }
+
+    /// The files `files` (`(name, e_type)`) written into a scratch folder named for `tag`, each
+    /// with the layout [`good`]: `(ramdisk path, file)` as an image's program list has them.
+    fn bin_folder(tag: &str, files: &[(&str, u16)]) -> Vec<(String, std::path::PathBuf)> {
+        let dir = std::env::temp_dir().join(format!("sumi-pie-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        files
+            .iter()
+            .map(|&(name, e_type)| {
+                let path = dir.join(name);
+                std::fs::write(&path, build(e_type, &good())).unwrap();
+                (format!("bin/{name}"), path)
+            })
+            .collect()
+    }
+
+    /// Pre-flight A5, plan 7.5b Task 4: every program a ramdisk holds in `bin/` is a
+    /// static-pie; a fixed-address one (`ET_EXEC`) fails the check and is named.
+    #[test]
+    fn every_image_program_is_pie_finds_an_exec() {
+        let pie = bin_folder("ok", &[("init", 3), ("chello", 3)]);
+        let refs: Vec<(&str, std::path::PathBuf)> =
+            pie.iter().map(|(n, p)| (n.as_str(), p.clone())).collect();
+        assert_eq!(every_image_program_is_pie(&refs), Ok(()));
+
+        let mixed = bin_folder("exec", &[("init", 3), ("fixed", 2), ("chello", 3)]);
+        let refs: Vec<(&str, std::path::PathBuf)> =
+            mixed.iter().map(|(n, p)| (n.as_str(), p.clone())).collect();
+        let err = every_image_program_is_pie(&refs).unwrap_err();
+        assert!(
+            err.contains("bin/fixed") && err.contains("not position-independent"),
+            "{err}"
+        );
+        // Only `bin/` is looked at: a file elsewhere (a WAD, a config) is not an ELF.
+        let other = std::env::temp_dir().join(format!("sumi-pie-conf-{}", std::process::id()));
+        std::fs::write(&other, b"not an elf").unwrap();
+        let mut with_conf = refs.clone();
+        with_conf.retain(|(n, _)| *n != "bin/fixed");
+        with_conf.push(("etc/console.conf", other));
+        assert_eq!(every_image_program_is_pie(&with_conf), Ok(()));
+        // A missing file is an error, not a pass.
+        let gone = [(
+            "bin/gone",
+            std::path::PathBuf::from("/nonexistent/sumi-pie"),
+        )];
+        assert!(every_image_program_is_pie(&gone).is_err());
     }
 
     #[test]

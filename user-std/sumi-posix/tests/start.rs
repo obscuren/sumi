@@ -122,3 +122,35 @@ fn headers_need_an_elf_header() {
     bad[0] = 0;
     assert!(Headers::from_elf(&bad, 0).is_none());
 }
+
+/// Phase 7.5b Task 4 (ruling 75-L15 gone): a C program runs on the kernel's main stack (8 MiB,
+/// filled in on touch: invariant M10), so the start file maps no stack of its own and
+/// switches to none, and the vector `_start` builds is musl's to read wherever it lies.
+/// A check of the file's text: `_start` runs only on Sumi, where no host test can reach it.
+#[test]
+fn no_own_stack() {
+    let source = include_str!("../src/start.rs");
+    for gone in [
+        "C_STACK_SIZE",
+        "C_STACK_BASE",
+        "vmo_create",
+        "vmo_map",
+        "fn switch",
+    ] {
+        assert!(!source.contains(gone), "start.rs still has {gone}");
+    }
+    // The vector is the same wherever it is built: the words stay valid for the vector's life.
+    let v = Vector::build(&[b"p"], &[(b"K", b"V")], [7; 16], None);
+    assert_eq!(string(v.words()[1]), "p");
+}
+
+/// Invariant P6: `_start` relocates the program before anything else runs, through the C-ABI
+/// wrapper, and only then calls `start`.
+#[test]
+fn start_relocates_first() {
+    let source = include_str!("../src/start.rs");
+    let relocate = source.find("call {relocate}").expect("relocate call");
+    let start = source.find("call {start}").expect("start call");
+    assert!(relocate < start);
+    assert!(source.contains("unsafe extern \"C\" fn relocate_or_exit"));
+}
