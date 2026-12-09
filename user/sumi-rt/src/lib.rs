@@ -424,6 +424,43 @@ pub fn spawn_thread(
     })
 }
 
+/// Touches every page of the calling thread's stack from this call down to `bytes` below it.
+///
+/// A stack is charged to the job a page at a time, as its thread first touches each page
+/// (invariant M10), and the first touch in a new 2 MiB range takes a page table besides. A
+/// thread that has called this has paid for that much of its stack: nothing it does later
+/// within `bytes` below this call takes a frame, or can be the touch its job has no room for.
+/// A program that must not be charged, or killed, at a moment it does not choose calls it
+/// first; the tests that count a job's frames call it in every thread before they take the
+/// count they compare with (docs/invariants.md, T1).
+///
+/// `bytes` must lie inside the stack: a touch below its end faults, as any overflow does.
+#[inline(never)]
+pub fn touch_stack(bytes: usize) {
+    // SAFETY: the code reads one byte per page at addresses below the stack pointer and keeps
+    // none of them; it writes nothing and moves no stack pointer. By the contract above the
+    // addresses are inside the caller's own stack mapping (below it lies the unmapped guard
+    // page, where a read is the ordinary fault of an overflow, not another object's memory).
+    unsafe {
+        core::arch::asm!(
+            "mov {p}, rsp",
+            "2:",
+            "cmp {n}, 4096",
+            "jb 3f",
+            "sub {p}, 4096",
+            "sub {n}, 4096",
+            "cmp byte ptr [{p}], 0",
+            "jmp 2b",
+            "3:",
+            "sub {p}, {n}",
+            "cmp byte ptr [{p}], 0",
+            p = out(reg) _,
+            n = inout(reg) bytes => _,
+            options(nostack, readonly),
+        );
+    }
+}
+
 /// Locks for the threads of one process, built on [`futex_wait`] and [`futex_wake`].
 pub mod sync {
     use core::cell::{Cell, UnsafeCell};

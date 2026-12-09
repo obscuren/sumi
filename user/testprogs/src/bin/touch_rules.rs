@@ -28,8 +28,8 @@ use sumi_rt::{
     log_reader_create, port_create, port_queue, port_wait, port_wait_raw, process_kill,
     process_read_memory, process_read_memory_raw, process_status_raw, random_get_raw, rights,
     spawn_raw, stream_create, stream_create_raw, stream_read, stream_read_raw, stream_write,
-    stream_write_raw, thread_self, thread_status_raw, vmo_create, vmo_create_on_touch, vmo_map,
-    vmo_read, vmo_read_raw, vmo_unmap, vmo_write, vmo_write_raw, wait_one, yield_now,
+    stream_write_raw, thread_self, thread_status_raw, touch_stack, vmo_create, vmo_create_on_touch,
+    vmo_map, vmo_read, vmo_read_raw, vmo_unmap, vmo_write, vmo_write_raw, wait_one, yield_now,
 };
 
 macro_rules! check {
@@ -93,8 +93,17 @@ impl Fresh {
     }
 }
 
+/// What every copy of this program touches of its stack first: more than anything it does
+/// afterwards reaches below `main`.
+const REACH: usize = 8 << 10;
+
 #[unsafe(no_mangle)]
 fn main() -> i64 {
+    // Rule T1 (docs/invariants.md): this program counts its job's frames exactly, and runs
+    // one copy with its job at its cap. A stack is charged a page at a time, as it is first
+    // touched (invariant M10): the stack is touched here, before any count, so that no later
+    // call is charged a stack page (or killed for one) in the middle of a count.
+    touch_stack(REACH);
     let mut boot = bootstrap();
     if let Some(job) = boot.take("budget_job") {
         return budget(job);

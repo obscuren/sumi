@@ -18,7 +18,7 @@ use sumi_rt::{
     STATUS_EXITED, STATUS_RUNNING, ThreadHandle, WAIT_FOREVER, bootstrap, channel_create,
     channel_read_blocking, channel_write, clock_get, cpu_current, deadline_after, handle_close,
     handle_duplicate, port_create, port_wait, rights, spawn_thread, thread_create_raw, thread_exit,
-    thread_self, thread_set_priority, thread_status, wait_one, yield_now,
+    thread_self, thread_set_priority, thread_status, touch_stack, wait_one, yield_now,
 };
 
 macro_rules! check {
@@ -147,8 +147,18 @@ fn rules(proc: Handle) -> i64 {
 /// The private channel the blocked threads of [`limit`] wait on, and its other end.
 static PARKED: AtomicU64 = AtomicU64::new(0);
 
-/// Waits on the end in [`PARKED`] until its peer closes; exits with 0.
+/// How many [`parked`] threads are settled: each has touched all of its stack it will use.
+static SETTLED: AtomicU64 = AtomicU64::new(0);
+
+/// What a thread of [`limit`] touches of its stack before the test counts frames: more than
+/// anything it does afterwards reaches.
+const REACH: usize = 8 << 10;
+
+/// Touches its stack and counts itself in [`SETTLED`] (rule T1: from then on it takes no
+/// frame), then waits on the end in [`PARKED`] until its peer closes; exits with 0.
 extern "C" fn parked(_: usize) -> ! {
+    touch_stack(REACH);
+    SETTLED.fetch_add(1, Ordering::SeqCst);
     let _ = wait_one(
         Handle(PARKED.load(Ordering::SeqCst)),
         SIG_PEER_CLOSED,
@@ -178,6 +188,16 @@ fn limit(ctl: Handle) -> i64 {
     ) else {
         return 2;
     };
+    // The test compares the job's usage at `ready` and at `done`, and a stack is charged a page
+    // at a time, as its thread first touches it (invariant M10). Rule T1: `ready` is said only
+    // once every thread has touched what it will use of its stack. A thread that has not run
+    // yet would be charged its first page, and maybe a page table, after the count was taken.
+    touch_stack(REACH);
+    let patience = clock_get() + 10_000_000_000;
+    while SETTLED.load(Ordering::SeqCst) != 2 {
+        check!(13, clock_get() < patience);
+        yield_now();
+    }
     check!(3, channel_write(ctl, b"ready", &[]) == Ok(()));
     let mut buf = [0u8; 8];
     let mut info = MsgInfo::default();

@@ -17,7 +17,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sumi_rt::{
     Error, Handle, MAP_WRITE, bootstrap, clock_get, handle_close, job_usage, spawn_thread,
-    thread_exit, vmo_create, vmo_create_on_touch, vmo_map, vmo_read_raw, vmo_unmap, vmo_write,
+    thread_exit, touch_stack, vmo_create, vmo_create_on_touch, vmo_map, vmo_read_raw, vmo_unmap,
+    vmo_write,
 };
 
 macro_rules! check {
@@ -48,10 +49,12 @@ const PATIENCE_NS: u64 = 60_000_000_000;
 static ROUND: AtomicU64 = AtomicU64::new(0);
 /// How many helper threads have finished the current round.
 static DONE: AtomicU64 = AtomicU64::new(0);
-/// How many helper threads have started. A thread's stack is charged a page at a time as it
-/// is touched (invariant M8), and a helper uses one page of it, from its first instruction
-/// on: the rounds, which count the job's frames, begin once every helper has that page.
+/// How many helper threads are settled. A thread's stack is charged a page at a time as it
+/// is touched (invariant M10). Rule T1: each thread touches [`REACH`] of its stack first, and
+/// the rounds, which count the job's frames, begin once every helper has.
 static READY: AtomicU64 = AtomicU64::new(0);
+/// What each thread touches of its stack before the rounds: more than a round reaches.
+const REACH: usize = 8 << 10;
 /// The handle of the object of the current round.
 static VMO: AtomicU64 = AtomicU64::new(0);
 /// Set by a helper thread whose system call failed.
@@ -131,6 +134,7 @@ fn touch_all(index: u64, round: u64) {
 
 /// A helper thread of [`touch`].
 extern "C" fn toucher(index: usize) -> ! {
+    touch_stack(REACH);
     READY.fetch_add(1, Ordering::SeqCst);
     let mut seen = 0;
     loop {
@@ -163,6 +167,7 @@ fn touch(job: Handle) -> i64 {
         };
         *slot = Some(t);
     }
+    touch_stack(REACH);
     check!(9, wait_for(&READY, 3));
     for round in 1..=ROUNDS {
         let Some(h) = fresh_object() else {
@@ -213,6 +218,7 @@ fn wait_for(counter: &AtomicU64, value: u64) -> bool {
 /// The helper thread of [`write`]: each round, writes one byte at offset 8 of each raced
 /// page through `vmo_write`, each as the toucher touches it ([`TURN`]).
 extern "C" fn writer(_: usize) -> ! {
+    touch_stack(REACH);
     READY.fetch_add(1, Ordering::SeqCst);
     let mut seen = 0;
     loop {
@@ -235,6 +241,7 @@ fn write(job: Handle) -> i64 {
     let Ok(helper) = spawn_thread(STACK, writer, 0) else {
         return 1;
     };
+    touch_stack(REACH);
     check!(11, wait_for(&READY, 1));
     for round in 1..=ROUNDS {
         let Some(h) = fresh_object() else {

@@ -1909,33 +1909,33 @@ mod tests {
     });
 
     ktest!(spawn_fails_without_frames_for_the_kernel_stack, {
-        // The least frames the image takes, with its page tables (its stack takes none until
-        // it is touched). The image goes to a random address each time, and at a few of them
-        // it lies across the end of a page table's reach and takes one table more: the least
-        // of several loads is the count without that.
-        let image = (0..8)
-            .map(|_| {
-                let probe = child_job(JobLimits::UNLIMITED);
-                let loaded = loader::load(&probe, TEST_EXIT_ZERO_ELF).expect("it loads");
-                let frames = probe.usage().frames;
-                drop(loaded);
-                frames
-            })
-            .min()
-            .expect("eight loads");
+        // What one load of the image takes, with its page tables (its stack takes none until
+        // it is touched). The image goes to a random address each time (invariant M9), and
+        // where it lies across the end of a page table's reach it takes a table more at that
+        // level: any load costs from the least, `m`, to `m + 3` (one table more of each of
+        // the three levels below the top). So `probe` is somewhere in `m ..= m + 3`, and so
+        // is what the spawns below will need. Every cap here holds for all of those (rule T1:
+        // a bound, where the count depends on the placement).
+        let probe = child_job(JobLimits::UNLIMITED);
+        let loaded = loader::load(&probe, TEST_EXIT_ZERO_ELF).expect("it loads");
+        let image = probe.usage().frames;
+        drop(loaded);
         assert!(image > 0);
         let kstack = crate::mm::kstack::STACK_SIZE / 4096;
-        // Room for the image at best but one frame short of the kernel stack: fails cleanly.
+        const SPREAD: u64 = 3;
+        const { assert!(crate::mm::kstack::STACK_SIZE / 4096 > 3 * SPREAD) };
+        // Room for the image wherever it lands (at most `m + 3 <= image + 3`), but not for
+        // the kernel stack after it (`image + 2 * 3 < m + kstack`): fails cleanly.
         let job = child_job(JobLimits {
-            frames: image + kstack - 1,
+            frames: image + 2 * SPREAD,
             ..JobLimits::UNLIMITED
         });
         let result = spawn_with_log(&job, TEST_EXIT_ZERO_ELF, "exit_zero");
         assert_eq!(result.err(), Some(SpawnError::OutOfMemory));
         assert!(job.pids().is_empty());
         assert_eq!(job.usage(), JobLimits::default());
-        // With that frame, and room for the pages of its stack it touches (and their page
-        // tables, and a table more for an image that lies across two), it runs.
+        // With the kernel stack, the image at its worst, and 13 frames for the pages of its
+        // stack it touches and their page tables (at most 6), it runs.
         let job = child_job(JobLimits {
             frames: image + kstack + 16,
             ..JobLimits::UNLIMITED

@@ -14,7 +14,7 @@
 use sumi_rt::{
     Error, Handle, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE, bootstrap, channel_create, channel_read,
     channel_write, deadline_after, handle_close, handle_duplicate, quota_create, quota_used,
-    rights, spawn, vmo_create_charged, vmo_read, vmo_write, wait_one,
+    rights, spawn, touch_stack, vmo_create_charged, vmo_read, vmo_write, wait_one,
 };
 
 macro_rules! check {
@@ -26,6 +26,10 @@ macro_rules! check {
 }
 
 const PAGE: u64 = 4096;
+
+/// What each program touches of its stack before the kernel test first counts frames: more
+/// than anything it does afterwards reaches.
+const REACH: usize = 8 << 10;
 
 /// How long either side waits for the other: long, for TCG.
 const WAIT_NS: u64 = 30_000_000_000;
@@ -127,8 +131,10 @@ fn client(hook: Handle, job: Handle, image: Handle) -> i64 {
         return 14;
     };
     // The kernel test counts both jobs' frames from here on, and a main stack is charged a
-    // page at a time, as it is first touched (invariant M10): the server answers `ready` once
-    // it has started and touched the stack its requests will use, so the counts stand still.
+    // page at a time, as it is first touched (invariant M10). Rule T1: both programs touch
+    // the stack their later work will use before the first count, and the server answers
+    // `ready` only once it has, so the counts stand still but for what the steps charge.
+    touch_stack(REACH);
     check!(
         15,
         ask(chan, b"ready", &[]) == Ok(0) && hook_step(hook, b"base")
@@ -174,7 +180,7 @@ fn server(chan: Handle) -> i64 {
         };
         let status = match (&request[..len], handle) {
             (b"ready", None) => {
-                touch_stack();
+                touch_stack(REACH);
                 0
             }
             (b"charge", Some(q)) => {
@@ -206,18 +212,6 @@ fn server(chan: Handle) -> i64 {
     check!(5, vmo_create_charged(q, PAGE) == Err(Error::Invalid));
     check!(6, quota_used(q) == Ok(0));
     0
-}
-
-/// `ready`: touches two pages of the main stack below the server's own frame, more than any
-/// request's work reaches, so that no later request is the first to touch a stack page (and be
-/// charged a frame for it while the kernel test counts).
-#[inline(never)]
-fn touch_stack() {
-    let mut reach = [0u8; 2 * PAGE as usize];
-    for at in (0..reach.len()).step_by(PAGE as usize) {
-        reach[at] = 1;
-    }
-    core::hint::black_box(&mut reach);
 }
 
 /// `charge`: three pages against `q`, which work like any memory object's; then two more,
