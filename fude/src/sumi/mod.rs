@@ -50,8 +50,8 @@ use sumi_rt::supervise::StatusName;
 use sumi_rt::{
     Handle, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE, SIG_WRITABLE, WAIT_FOREVER, call,
     channel_read, channel_write, deadline_after, handle_close, handle_duplicate, job_create,
-    job_info, job_kill, job_suspend, job_usage, ns, stream_create, stream_read, stream_write,
-    wait_one,
+    job_info, job_kill, job_suspend, job_usage, ns, quota_create, stream_create, stream_read,
+    stream_write, wait_one,
 };
 
 use terminal::SessionTerminal;
@@ -74,6 +74,11 @@ pub const TTY_JOB_VAR: &str = "SUMI_TTY_JOB";
 
 /// How long a request to a service at start may take.
 const ANSWER_NS: u64 = 10_000_000_000;
+
+/// The most pages a narrowed program's view may take from the shell's job (`nsd`'s deposit:
+/// a page for a few paths; `nsd`'s own limit for a view, `VIEW_SIZE_MAX`, is 16 pages). A
+/// quota is the right to charge, not memory taken.
+const VIEW_QUOTA_PAGES: u64 = 16;
 
 /// What the shell started with, set up for brush.
 pub struct Session {
@@ -512,6 +517,25 @@ impl launcher::Spawner for SumiSpawner {
     type Token = Owned;
     type Modes = Modes;
     type Ctl = SumiCtl;
+    type View = Owned;
+
+    fn derive_view(&self, keep: &[String]) -> io::Result<Owned> {
+        let view = ns::root().ok_or_else(|| io::Error::other("the shell has no namespace"))?;
+        let quota = match quota_create(VIEW_QUOTA_PAGES) {
+            Ok(quota) => quota,
+            Err(e) => {
+                let _ = handle_close(view);
+                return Err(io_error(e));
+            }
+        };
+        let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+        // `quota` is given away whatever happens; the shell's own connection is closed here.
+        let derived = ns::derive(view, &keep, &[], quota, deadline_after(ANSWER_NS));
+        let _ = handle_close(view);
+        derived
+            .map(|h| Owned(owned(h)))
+            .map_err(|s| io::Error::other(format!("nsd answered {}", StatusName(s))))
+    }
 
     fn create_job(&self) -> io::Result<Owned> {
         let system = SYSTEM
@@ -597,6 +621,10 @@ impl launcher::Spawner for SumiSpawner {
         }
         if let Some(tty) = launch.tty {
             command.handle("tty", tty.0);
+        }
+        // Narrowed (plan 7e Task 4): its own view, in place of a connection to the shell's.
+        if let Some(view) = launch.ns {
+            command.handle("ns", view.0);
         }
         // A failed spawn consumes the handles (`std` 7b follow-up); it is not tried again.
         let child = command.spawn()?;

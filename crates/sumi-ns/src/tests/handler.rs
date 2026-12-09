@@ -324,6 +324,75 @@ fn a_node_open_into_a_mount_is_refused_not_forwarded() {
     );
 }
 
+/// Plan 7e Task 4: a view keeping a path inside a mount forwards each open to that mount's
+/// server with the kept path in front, for the same client, and nothing beside it.
+#[test]
+fn a_keep_inside_a_mount_forwards_below_its_prefix() {
+    let mut f = fixture();
+    let [end, quota] = f.hs.take(2)[..] else {
+        unreachable!()
+    };
+    let (status, effects) = f.status_call(
+        f.plain,
+        &derive_msg(&["/boot/bin"], &[]),
+        CLIENT,
+        &[end, quota],
+    );
+    assert_eq!(status, OK);
+    let [Effect::Accept { conn: view, .. }] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+    let view = *view;
+    let forwarded = |f: &mut Fixture, conn: ConnId, path: &str| {
+        let end = f.hs.take(1)[0];
+        let effects = f.send(conn, &open_msg(0, path, Some(stamp(1))), CLIENT, &[end]);
+        match effects.as_slice() {
+            [
+                Effect::Forward {
+                    mount,
+                    bytes,
+                    end: e,
+                },
+            ] if *e == end => {
+                let fwd = Open::decode(bytes).unwrap();
+                assert_eq!(fwd.on_behalf_of.unwrap().pid, CLIENT);
+                Ok((*mount, String::from(fwd.path)))
+            }
+            [Effect::OnOpen { status, end: e, .. }] if *e == end => Err(*status),
+            other => panic!("{path}: {other:?}"),
+        }
+    };
+    let boot = f.boot;
+    assert_eq!(
+        forwarded(&mut f, view, "/boot/bin"),
+        Ok((boot, "bin".into()))
+    );
+    assert_eq!(
+        forwarded(&mut f, view, "/boot/bin/ls"),
+        Ok((boot, "bin/ls".into()))
+    );
+    assert_eq!(forwarded(&mut f, view, "/boot/etc/passwd"), Err(NOT_FOUND));
+    assert_eq!(forwarded(&mut f, view, "/boot/bin/../etc"), Err(BAD_PATH));
+    // From the view's own `/boot` directory, relative paths are forwarded the same way.
+    let (dir, _) = f.open_dir(view, "/boot", CLIENT);
+    assert_eq!(
+        forwarded(&mut f, dir, "bin/sh"),
+        Ok((boot, "bin/sh".into()))
+    );
+    assert_eq!(forwarded(&mut f, dir, "etc"), Err(NOT_FOUND));
+    // A node connection through it is refused, as through any mount.
+    let end = f.hs.take(1)[0];
+    let effects = f.send(view, &open_msg(NODE, "/boot/bin", None), CLIENT, &[end]);
+    assert_eq!(
+        effects,
+        vec![Effect::OnOpen {
+            end,
+            status: from_error(Error::AccessDenied),
+            kind: 0
+        }]
+    );
+}
+
 #[test]
 fn a_forward_with_the_longest_path_and_a_full_stamp_fits() {
     let mut f = fixture();

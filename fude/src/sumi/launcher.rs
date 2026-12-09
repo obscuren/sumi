@@ -43,6 +43,13 @@
 //!   after it reads on where the programs stopped. A file is never handed on as `fd:N:file`; descriptors past 2 are not
 //!   handed on at all.
 //! - **The hang-up** ([`Launcher::hang_up`]): every pipeline's job is killed.
+//! - **Narrowing** (plan 7e Task 4; Fude spec §3): a launch whose environment carries
+//!   [`ONLY_VAR`] (what `only` or a rule gives it, handed on by
+//!   [`FudeLauncher`](crate::launcher::FudeLauncher)) gets a view of the shell's own from
+//!   `nsd` that keeps only [`Narrowing::keeps`] ([`Spawner::derive_view`]: paths inside a
+//!   mount are sub-mounts), as its `ns`; the variable is taken out first, so no program sees
+//!   it. The view is made before anything else of the launch: one `nsd` will not make (or a
+//!   variable that does not decode) starts nothing, and the command fails with the reason.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _, Seek as _, Write as _};
@@ -57,6 +64,8 @@ use brush_core::extensions::ProcessLauncher;
 use brush_core::openfiles::{OpenFile, OpenFiles};
 use brush_core::processes::{ChildProcess, LaunchRequest, ProcessGroup};
 use tokio::sync::watch;
+
+use crate::narrow::{Narrowing, ONLY_VAR};
 
 /// A process ID, as brush knows it: the system's pid.
 pub type Pid = i32;
@@ -176,6 +185,8 @@ pub struct Launch<S: Spawner> {
     pub fds: [Fd<S>; 3],
     /// Its own connection to its pipeline's console job, if it has one.
     pub tty: Option<S::Conn>,
+    /// Its view, if it is narrowed ([`Spawner::derive_view`]); else the spawner's own.
+    pub ns: Option<S::View>,
 }
 
 /// A console job (`OPEN_JOB`): its number, its stdin's read end and the launcher's connection
@@ -202,6 +213,16 @@ pub trait Spawner: Send + Sync + Sized + 'static {
     type Modes: Copy + Send + 'static;
     /// The launcher's end of a process's `ctl`.
     type Ctl: ChildCtl;
+    /// A connection to a view of the namespace (a narrowed program's `ns`).
+    type View: Send + 'static;
+
+    /// A new view of the spawner's own that keeps only `keep` (absolute paths, none at or
+    /// inside another: [`Narrowing::keeps`]), for a narrowed program (plan 7e Task 4).
+    ///
+    /// # Errors
+    ///
+    /// If `nsd` refuses it (a path missing, too many paths, no room).
+    fn derive_view(&self, keep: &[String]) -> io::Result<Self::View>;
 
     /// A new job for a pipeline, below the session's, with the pipelines' caps.
     ///
@@ -847,6 +868,15 @@ impl<S: Spawner> Launcher<S> {
     /// Starts `request` (see the module docs).
     fn launch(&self, mut request: LaunchRequest) -> io::Result<ChildProcess> {
         let inner = &self.inner;
+        // Narrowed: its view first, so that a refusal starts nothing.
+        let ns = match take_narrowing(&mut request.env)? {
+            Some(narrowing) => {
+                Some(inner.spawner.derive_view(&narrowing.keeps()).map_err(|e| {
+                    io::Error::new(e.kind(), format!("only: no narrower view: {e}"))
+                })?)
+            }
+            None => None,
+        };
         // In the background: a stage of an `&` pipeline brush launched itself (brush patch 10),
         // or a launch from an `&` list's task.
         let foreground = !request.background && !crate::tasks::in_background();
@@ -927,6 +957,7 @@ impl<S: Spawner> Launcher<S> {
                 cwd: std::mem::take(&mut request.working_dir),
                 fds,
                 tty,
+                ns,
             };
             (id, job, launch)
         };
@@ -1003,10 +1034,34 @@ impl<S: Spawner> Launcher<S> {
     }
 }
 
+/// Takes [`ONLY_VAR`] out of `env`: the narrowing it carries, if any. A value that does not
+/// decode is an error (it never runs the program with more than was asked).
+fn take_narrowing(env: &mut Vec<(String, String)>) -> io::Result<Option<Narrowing>> {
+    let mut found = None;
+    env.retain(|(name, value)| {
+        let ours = name == ONLY_VAR;
+        if ours {
+            found = Some(Narrowing::decode(value));
+        }
+        !ours
+    });
+    match found {
+        None => Ok(None),
+        Some(Some(narrowing)) => Ok(Some(narrowing)),
+        Some(None) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("only: {ONLY_VAR} does not say what to give"),
+        )),
+    }
+}
+
 /// The runs: one for each line the editor reads (see [`Launcher::begin_run`]).
 impl<S: Spawner> crate::backend::LineHooks for Launcher<S> {
     fn before_read(&self) {
         self.end_run();
+        // The stacks of the threads the line's tasks ran on are freed before the next line
+        // runs, programs included (Task 2 re-review N1, ruling T3c-C2).
+        crate::tasks::join_ended();
     }
 
     fn after_read(&self) {

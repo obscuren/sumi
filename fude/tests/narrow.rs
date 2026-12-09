@@ -12,20 +12,28 @@ use brush_core::openfiles::{OpenFile, OpenFiles};
 use brush_core::processes::{ChildProcess, LaunchRequest};
 use fude::builtins::HasPolicy as _;
 use fude::launcher::{FudeLauncher, LaunchLog, LaunchRecord};
-use fude::narrow::{Narrowing, Policy, quote};
+use fude::narrow::{Narrowing, ONLY_VAR, Policy, quote};
 
-/// Starts nothing; remembers the environment variable names each launch got.
+/// A launch's environment.
+type Env = Vec<(String, String)>;
+
+/// Starts nothing; remembers the environment each launch got.
 #[derive(Clone, Default)]
 struct Fake {
-    env_names: Arc<Mutex<Vec<Vec<String>>>>,
+    env: Arc<Mutex<Vec<Env>>>,
+}
+
+impl Fake {
+    /// The value of `name` in the environment of each launch.
+    fn values(&self, name: &str) -> Vec<Option<String>> {
+        let env = self.env.lock().unwrap();
+        env.iter().map(|e| e.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())).collect()
+    }
 }
 
 impl ProcessLauncher for Fake {
     fn spawn(&self, request: LaunchRequest) -> Result<ChildProcess, std::io::Error> {
-        self.env_names
-            .lock()
-            .unwrap()
-            .push(request.env.iter().map(|(n, _)| n.clone()).collect());
+        self.env.lock().unwrap().push(request.env.clone());
         Ok(ChildProcess::from_future(std::future::ready(Ok(ExecutionResult::new(0)))))
     }
 }
@@ -41,8 +49,17 @@ struct T {
 
 impl T {
     async fn new() -> Self {
+        Self::with_launcher(|l| l).await
+    }
+
+    /// With a launcher that hands each narrowing on, as it does on Sumi.
+    async fn handing_off() -> Self {
+        Self::with_launcher(|l| l.handing_off(true)).await
+    }
+
+    async fn with_launcher(f: impl FnOnce(FudeLauncher<Fake>) -> FudeLauncher<Fake>) -> Self {
         let fake = Fake::default();
-        let launcher = FudeLauncher::new(fake.clone(), LaunchLog::default(), false);
+        let launcher = f(FudeLauncher::new(fake.clone(), LaunchLog::default(), false));
         let mut shell = fude::build_fude_shell::<Host>(&fude::ShellOptions::default(), launcher.clone())
             .await
             .unwrap();
@@ -99,7 +116,7 @@ async fn only_gives_what_is_listed_and_says_it_is_not_enforced() {
     );
     assert!(!l[0].by_rule);
     // Fude's marker variable never reaches the program.
-    assert!(!t.fake.env_names.lock().unwrap()[0].iter().any(|n| n.starts_with("__FUDE")));
+    assert!(!t.fake.env.lock().unwrap()[0].iter().any(|(n, _)| n.starts_with("__FUDE")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -244,4 +261,145 @@ async fn profiles_and_rules_come_from_the_init_file() {
     assert_eq!(p.profiles()["claude"], [format!("{home}/project"), "net".to_owned()]);
     assert_eq!(p.rules().len(), 1);
     assert!(p.rule_for("npx").is_some());
+}
+
+/// Plan 7e Task 4: the paths a narrowed program's view keeps on Sumi: the folders, and what a
+/// program always gets (programs, the account query); a folder inside another, or inside what
+/// is always kept, goes (a view's keeps may not overlap), and `/` keeps everything.
+#[test]
+fn a_narrowed_view_keeps_the_folders_and_what_a_program_always_gets() {
+    assert_eq!(fude::narrow::ALWAYS_KEPT, ["/boot", "/svc/accounts"]);
+    let keeps = |folders: &[&str]| {
+        Narrowing { folders: folders.iter().map(PathBuf::from).collect(), net: true }.keeps()
+    };
+    assert_eq!(keeps(&[]), ["/boot", "/svc/accounts"]);
+    assert_eq!(keeps(&["/tmp/a"]), ["/boot", "/svc/accounts", "/tmp/a"]);
+    assert_eq!(
+        keeps(&["/tmp/a/b", "/home/test/src", "/tmp/a", "/tmp/ab", "/boot/bin", "/tmp/a"]),
+        ["/boot", "/home/test/src", "/svc/accounts", "/tmp/a", "/tmp/ab"]
+    );
+    assert_eq!(keeps(&["/svc"]), ["/boot", "/svc"]);
+    assert_eq!(keeps(&["/tmp", "/"]), ["/"]);
+    // What the builtin or a rule resolved is absolute and normalised already, and a handed-on
+    // folder with a `.`, `..` or empty name never gets here: it doesn't decode
+    // (`a_hand_off_that_is_not_plain_does_not_decode`), so the command is refused.
+}
+
+/// Plan 7e Task 4 review I1: a folder whose name holds a newline (or a backslash) is one
+/// folder, however the hand-off splits its text; the view keeps exactly it.
+#[test]
+fn any_name_crosses_the_hand_off_as_one_folder() {
+    for name in ["x\n..", "x\n", "x\nhome", "\n", "a\\nb", "back\\", "x\n\n"] {
+        let folder = PathBuf::from("/tmp/dl").join(name);
+        let n = Narrowing { folders: vec![folder.clone()], net: false };
+        let back = Narrowing::decode(&n.encode());
+        assert_eq!(back.as_ref(), Some(&n), "{name:?}");
+        let keeps = back.unwrap().keeps();
+        assert_eq!(keeps, ["/boot", "/svc/accounts", folder.to_str().unwrap()], "{name:?}");
+    }
+}
+
+/// Decoding is strict: anything [`Narrowing::encode`] would not make is refused, never read
+/// as something wider.
+#[test]
+fn a_hand_off_that_is_not_plain_does_not_decode() {
+    assert_eq!(Narrowing::decode("-"), Some(Narrowing::default()));
+    assert_eq!(Narrowing::decode("net\n/"), Some(Narrowing { folders: vec![PathBuf::from("/")], net: true }));
+    for bad in [
+        "",
+        "all",
+        "-\n",
+        "-\nrelative",
+        "-\n/a/../b",
+        "-\n/a/..",
+        "-\n/a/./b",
+        "-\n/a//b",
+        "-\n/a/",
+        "-\n/a\n",
+        "-\n/a\\x",
+        "-\n/a\\",
+    ] {
+        assert_eq!(Narrowing::decode(bad), None, "{bad:?}");
+    }
+}
+
+/// End to end: `only` with a folder named `x<newline>..` gives the program that folder and
+/// nothing beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_with_a_newline_in_a_name_keeps_exactly_that_folder() {
+    let mut t = T::handing_off().await;
+    for name in ["x\n..", "y\n", "z\nhome"] {
+        std::fs::create_dir(t.cwd().join(name)).unwrap();
+    }
+    let (code, _, err) = t.run("only x$'\\n'.. y$'\\n' z$'\\n'home -- ./prog").await;
+    assert_eq!(code, 0, "{err}");
+    let cwd = t.cwd();
+    let want = Narrowing { folders: ["x\n..", "y\n", "z\nhome"].map(|n| cwd.join(n)).to_vec(), net: false };
+    assert_eq!(t.launches()[0].narrowing.as_ref(), Some(&want));
+    let handed = t.fake.values(ONLY_VAR).remove(0).expect("handed on");
+    let got = Narrowing::decode(&handed).unwrap();
+    assert_eq!(got, want);
+    let mut keeps = vec!["/boot".to_owned(), "/svc/accounts".to_owned()];
+    keeps.extend(want.folders.iter().map(|f| f.to_str().unwrap().to_owned()));
+    keeps.sort_by(|a, b| std::path::Path::new(a).cmp(std::path::Path::new(b)));
+    assert_eq!(got.keeps(), keeps);
+}
+
+/// Plan 7e Task 4 review M1: an `__FUDE_ONLY` that doesn't decode refuses the command.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undecodable_narrowing_starts_nothing() {
+    let mut t = T::handing_off().await;
+    for script in ["__FUDE_ONLY=all ./prog", "__FUDE_ONLY=$'-\\nrelative' ./prog", "__FUDE_ONLY=$'-\\n/a/../..' ./prog"] {
+        let (code, _, err) = t.run(script).await;
+        assert_ne!(code, 0, "{script}");
+        assert!(err.contains("__FUDE_ONLY does not say what to give"), "{script}: {err}");
+    }
+    assert!(t.launches().is_empty());
+    assert!(t.fake.env.lock().unwrap().is_empty());
+}
+
+/// Plan 7e Task 4 review I2: a rule that doesn't resolve refuses the command, naming the
+/// rule; it never runs with everything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_that_does_not_resolve_starts_nothing() {
+    let mut t = T::handing_off().await;
+    t.run("always prog = . @nope\nprofile loop = @loop\nalways other = @loop").await;
+    for (script, msg) in [
+        ("./prog a", "rule `always prog = . @nope`: no profile @nope"),
+        ("./sub/other", "rule `always other = @loop`: profile @loop refers to itself"),
+    ] {
+        let (code, _, err) = t.run(script).await;
+        assert_ne!(code, 0, "{script}");
+        assert!(err.contains(msg), "{script}: {err}");
+    }
+    assert!(t.launches().is_empty());
+    assert!(t.fake.env.lock().unwrap().is_empty());
+    // Once the profile exists, the rule applies.
+    t.run("profile nope = project").await;
+    let (code, _, err) = t.run("./prog").await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(t.launches()[0].narrowing.as_ref().unwrap().folders, [t.cwd(), t.cwd().join("project")]);
+}
+
+/// Plan 7e Task 4 review M5: on Sumi the launcher hands the narrowing on, from `only` and
+/// from a rule alike; without one nothing is handed on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_narrowing_is_handed_on_whichever_way_it_came() {
+    let mut t = T::handing_off().await;
+    t.run("always prog = . net").await;
+    t.run("./prog; only project -- ./other; ./other").await;
+    let cwd = t.cwd();
+    let handed: Vec<_> = t.fake.values(ONLY_VAR).into_iter().map(|v| v.map(|v| Narrowing::decode(&v).unwrap())).collect();
+    assert_eq!(
+        handed,
+        [
+            Some(Narrowing { folders: vec![cwd.clone()], net: true }),
+            Some(Narrowing { folders: vec![cwd.join("project")], net: false }),
+            None,
+        ]
+    );
+    // Each variable once: the request's own `__FUDE_ONLY` is replaced, not added to.
+    for env in t.fake.env.lock().unwrap().iter() {
+        assert!(env.iter().filter(|(n, _)| n == ONLY_VAR).count() <= 1);
+    }
 }

@@ -8,8 +8,11 @@
 //!
 //! On the host nothing can be enforced: macOS processes reach whatever the
 //! account can. Fude says so every time narrowing would apply, records what the
-//! command would have got, and runs it normally. On Sumi the launcher gives the
-//! program exactly these handles at spawn.
+//! command would have got, and runs it normally. On Sumi it is enforced (plan 7e
+//! Task 4): the launcher asks `nsd` for a view of the shell's own that keeps only
+//! [`Narrowing::keeps`] (the folders, and [`ALWAYS_KEPT`]) and gives it to the
+//! program as its `ns`, beside its terminal and standard streams. `net` waits for
+//! networking ([`NET_WAITS`]): the command runs without it.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -22,6 +25,14 @@ pub const ONLY_VAR: &str = "__FUDE_ONLY";
 /// The marker for a narrowed command.
 pub const MARK: char = '◇';
 
+/// What a narrowed program always gets in its view on Sumi besides the folders named
+/// (plan 7e Task 4, decided): programs (`/boot`) and the account query (`/svc/accounts`).
+/// Its terminal comes as handles (`tty`, `fd:0`–`fd:2`), not paths.
+pub const ALWAYS_KEPT: [&str; 2] = ["/boot", "/svc/accounts"];
+
+/// What Fude says on Sumi when a narrowing lists `net`, until Sumi has networking.
+pub const NET_WAITS: &str = "net waits for networking (phase 11)";
+
 /// What a narrowed command is given (besides its terminal, which it always gets).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Narrowing {
@@ -32,18 +43,28 @@ pub struct Narrowing {
 }
 
 impl Narrowing {
-    /// Encodes for [`ONLY_VAR`]: `net` or `-`, then one folder per line.
+    /// Encodes for [`ONLY_VAR`]: `net` or `-`, then one folder per line, each escaped (`\` as
+    /// `\\`, a newline as `\n`), so that any name, one holding a newline included, stays one
+    /// folder (plan 7e Task 4 review I1).
     #[must_use]
     pub fn encode(&self) -> String {
         let mut s = String::from(if self.net { "net" } else { "-" });
         for f in &self.folders {
             s.push('\n');
-            s.push_str(&f.to_string_lossy());
+            for c in f.to_string_lossy().chars() {
+                match c {
+                    '\\' => s.push_str("\\\\"),
+                    '\n' => s.push_str("\\n"),
+                    c => s.push(c),
+                }
+            }
         }
         s
     }
 
-    /// Decodes what [`Self::encode`] made.
+    /// Decodes what [`Self::encode`] made, strictly: `None` for anything else, so that a
+    /// narrowing never comes out wider than it went in. Each folder must be absolute and
+    /// plain: `/`, or `/` and names, none empty, `.` or `..`; an escape is `\\` or `\n`.
     #[must_use]
     pub fn decode(s: &str) -> Option<Self> {
         let mut lines = s.split('\n');
@@ -52,7 +73,38 @@ impl Narrowing {
             "-" => false,
             _ => return None,
         };
-        Some(Self { folders: lines.map(PathBuf::from).collect(), net })
+        let folders = lines
+            .map(|line| unescape(line).filter(|p| is_plain_absolute(p)).map(PathBuf::from))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { folders, net })
+    }
+
+    /// The paths a view for this narrowing keeps on Sumi: [`ALWAYS_KEPT`] and the folders,
+    /// normalised, in order, leaving out any path at or inside another one (a view's keeps
+    /// may not overlap: `nsd` refuses them); only `/` if it is among them.
+    #[must_use]
+    pub fn keeps(&self) -> Vec<String> {
+        let root = Path::new("/");
+        let mut paths: Vec<PathBuf> = ALWAYS_KEPT
+            .iter()
+            .map(PathBuf::from)
+            .chain(self.folders.iter().map(|f| absolute(root, f)))
+            .collect();
+        // By components, so a path comes right before the paths inside it.
+        paths.sort();
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for path in paths {
+            if !kept.iter().any(|k| path.starts_with(k)) {
+                kept.push(path);
+            }
+        }
+        kept.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+    }
+
+    /// What a view for it holds, in one line: `◇ /boot /svc/accounts /a +terminal`.
+    #[must_use]
+    pub fn describe_view(&self) -> String {
+        format!("{MARK} {} +terminal", self.keeps().join(" "))
     }
 
     /// A one-line description: `◇ /a /b net`, always ending with the terminal.
@@ -67,6 +119,33 @@ impl Narrowing {
         }
         s.push_str(" +terminal");
         s
+    }
+}
+
+/// A line of [`Narrowing::encode`] without its escapes; `None` for a bad escape.
+fn unescape(line: &str) -> Option<String> {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// Whether `p` is `/`, or `/` and names none of which is empty, `.` or `..`.
+fn is_plain_absolute(p: &str) -> bool {
+    match p.strip_prefix('/') {
+        Some("") => true,
+        Some(rest) => rest.split('/').all(|name| !matches!(name, "" | "." | "..")),
+        None => false,
     }
 }
 

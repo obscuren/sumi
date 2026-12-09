@@ -3,7 +3,8 @@
 //!
 //! - **Blocking tasks** (each command substitution; builtin, function and compound pipeline
 //!   stages; the reader of a substitution's pipe): a `std` thread of their own with a
-//!   [`THREAD_STACK`] stack, which drives the task on the caller's runtime and ends with it. A
+//!   [`THREAD_STACK`] stack, which drives the task on the caller's runtime and ends with it
+//!   (joined at the next thread start or prompt, which frees its stack: [`Started`]). A
 //!   thread that cannot start (a session out of memory: a thread's stack is taken when it
 //!   starts) fails the command with an error (`cannot start: no memory`), where tokio's blocking
 //!   pool would panic and end the shell.
@@ -26,6 +27,7 @@ use std::cell::Cell;
 use std::io;
 use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
+use std::thread::JoinHandle;
 
 use brush_core::extensions::TaskSpawner;
 use brush_core::tasks::TaskHandle;
@@ -99,24 +101,121 @@ pub struct StdThreads;
 
 impl Threads for StdThreads {
     fn start(name: &str, stack: usize, body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
-        // On Sumi a thread that would leave the session's memory too low for the shell's own
-        // is refused as one the system had no memory for.
-        #[cfg(target_os = "sumi")]
-        if let Some(room) = crate::sumi::room()
-            && !room_for(stack, room)
-        {
-            return Err(io::ErrorKind::OutOfMemory.into());
-        }
-        std::thread::Builder::new()
-            .name(name.into())
-            .stack_size(stack)
-            .spawn(body)
-            .map(drop)
+        STARTED.start(name, stack, body, session_room)
     }
 
     fn background() -> &'static Mutex<Option<tokio::runtime::Handle>> {
         static BACKGROUND: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
         &BACKGROUND
+    }
+}
+
+/// The threads [`StdThreads`] started and has not joined.
+static STARTED: Started = Started::new();
+
+/// Joins the task threads that have ended (see [`Started::join_ended`]): how many. Fude's Sumi
+/// launcher calls it at each prompt, so the memory of a command's threads is free once the
+/// command is done.
+pub fn join_ended() -> usize {
+    STARTED.join_ended()
+}
+
+/// What the shell's session has left: its job's caps less its use.
+#[cfg(target_os = "sumi")]
+fn session_room() -> Option<Room> {
+    crate::sumi::room()
+}
+
+/// On the host nothing is measured.
+#[cfg(not(target_os = "sumi"))]
+const fn session_room() -> Option<Room> {
+    None
+}
+
+/// Task threads started and not yet joined (ruling T3c-C2, Task 2 re-review N1).
+///
+/// Sumi's `std` frees a detached thread's stack only when a later thread starts, and the room
+/// check comes before that: the stacks of ended threads (257 frames each) counted as used, so
+/// after a command at the session's edge (the fude boot's 24-deep substitutions) a thread could
+/// be refused with only dead threads in the way. A joined thread's stack is unmapped at once,
+/// so the spawner keeps each thread's handle and joins the ended ones before it measures the
+/// room for the next.
+pub struct Started {
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Started {
+    /// No threads.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            handles: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Starts `body` on a new thread named `name` with a stack of `stack` bytes, if `room` (the
+    /// session's memory left, measured after the ended threads are joined; `None` if unknown)
+    /// has room for it beside the shell's heap ([`room_for`]); keeps its handle.
+    ///
+    /// # Errors
+    ///
+    /// `OutOfMemory` if there is no room; the error of `std`'s spawn if the thread cannot start
+    /// (`body` is dropped).
+    pub fn start(
+        &self,
+        name: &str,
+        stack: usize,
+        body: Box<dyn FnOnce() + Send>,
+        room: impl FnOnce() -> Option<Room>,
+    ) -> io::Result<()> {
+        // The ended threads' stacks are free once they are joined, before the room is
+        // measured. A thread that would leave the session's memory too low for the shell's own
+        // is refused as one the system had no memory for.
+        self.join_ended();
+        if let Some(room) = room()
+            && !room_for(stack, room)
+        {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        let handle = std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(stack)
+            .spawn(body)?;
+        self.handles().push(handle);
+        Ok(())
+    }
+
+    /// Joins the threads that have ended (their stacks freed): how many.
+    pub fn join_ended(&self) -> usize {
+        let ended: Vec<_> = self.handles().extract_if(.., |h| h.is_finished()).collect();
+        let count = ended.len();
+        for handle in ended {
+            // A task's panic has ended its thread already; joining only frees what it held.
+            let _ = handle.join();
+        }
+        count
+    }
+
+    /// The threads started and not joined, running or ended.
+    #[must_use]
+    pub fn unjoined(&self) -> usize {
+        self.handles().len()
+    }
+
+    /// The threads that have ended and are not joined.
+    #[must_use]
+    pub fn ended(&self) -> usize {
+        self.handles().iter().filter(|h| h.is_finished()).count()
+    }
+
+    fn handles(&self) -> std::sync::MutexGuard<'_, Vec<JoinHandle<()>>> {
+        self.handles.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Default for Started {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -11,6 +11,11 @@
 //!   come from [`Namespace::derive`], which links kept nodes **live** (the same node, shared,
 //!   so later binds below a kept directory and rebinds of a kept mount show through) and
 //!   creates plain directories above them.
+//! - **Sub-mounts** (plan 7e Task 4): a kept path inside a mount (`/home/test/src`, inside
+//!   `/home`'s) becomes a node of the new view that stands for that one path of the server's:
+//!   an open through it goes to the enclosing mount, live as a kept mount is, with the kept
+//!   path's components below the mount (`test/src`, its *prefix*) joined in front. Paths
+//!   never hold `..` or `.`, so nothing below a sub-mount can name anything beside it.
 //! - Nodes are reference-counted by the directories and views that link them; releasing a
 //!   view frees what nothing else links and returns the mounts that went with it.
 //!
@@ -41,7 +46,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use sumi_abi::Error;
-use sumi_proto::{Status, dir, from_error, kind, path};
+use sumi_proto::{PATH_MAX, Status, dir, from_error, kind, path};
 
 /// The most connections a service accepts from one client app (spec §10.2, hardening §4.6);
 /// also `nsd`'s cap per app on directory connections and on derived views (spec §11.5).
@@ -396,6 +401,10 @@ enum NodeKind {
         mount: Option<MountId>,
         owner: Option<ConnId>,
     },
+    /// A sub-mount: the path `prefix` (components joined by `/`, never empty) below the mount
+    /// node `base`, which it links (counted in `base`'s `refs`). `base` is always a mount
+    /// node, never another sub-mount: a keep inside a sub-mount composes the prefixes.
+    Sub { base: NodeId, prefix: String },
 }
 
 struct Node {
@@ -586,7 +595,7 @@ impl Namespace {
     fn children(&self, id: NodeId) -> Option<&Vec<(String, NodeId)>> {
         match &self.node(id)?.kind {
             NodeKind::Dir(children) => Some(children),
-            NodeKind::Mount { .. } => None,
+            NodeKind::Mount { .. } | NodeKind::Sub { .. } => None,
         }
     }
 
@@ -627,7 +636,7 @@ impl Namespace {
     }
 
     /// A new node of `kind`, counted for `account`, linked into `dir` as `name`; adds its cost
-    /// to `size`.
+    /// to `size`. A sub-mount's prefix counts too.
     fn create(
         &mut self,
         dir: NodeId,
@@ -636,7 +645,11 @@ impl Namespace {
         account: Owner,
         size: &mut usize,
     ) -> NodeId {
-        let bytes = NODE_BYTES + name.len();
+        let prefix = match &kind {
+            NodeKind::Sub { prefix, .. } => prefix.len(),
+            _ => 0,
+        };
+        let bytes = NODE_BYTES + name.len() + prefix;
         let id = NodeId(self.nodes.insert(Node {
             kind,
             refs: 1,
@@ -659,7 +672,8 @@ impl Namespace {
     }
 
     /// Walks `comps` from `start`. A mount ends the walk: its id and the components left, or
-    /// [`NsError::Unavailable`] if it is dead.
+    /// [`NsError::Unavailable`] if it is dead. So does a sub-mount: its mount's, with its
+    /// prefix in front of the components left ([`NsError::BadPath`] past [`PATH_MAX`]).
     fn walk(&self, start: NodeId, comps: &[&str]) -> Result<Resolved, NsError> {
         let mut node = start;
         // One step per component.
@@ -667,12 +681,40 @@ impl Namespace {
             match &self.node(node).ok_or(NsError::NotFound)?.kind {
                 NodeKind::Dir(_) => node = self.child(node, name).ok_or(NsError::NotFound)?,
                 NodeKind::Mount { mount, .. } => return mount_rest(*mount, &comps[i..]),
+                NodeKind::Sub { base, prefix } => return self.sub_rest(*base, prefix, &comps[i..]),
             }
         }
         match &self.node(node).ok_or(NsError::NotFound)?.kind {
             NodeKind::Dir(_) => Ok(Resolved::Dir(node)),
             NodeKind::Mount { mount, .. } => mount_rest(*mount, &[]),
+            NodeKind::Sub { base, prefix } => self.sub_rest(*base, prefix, &[]),
         }
+    }
+
+    /// Where a walk that reached the sub-mount of `base` with `prefix` leads: `base`'s mount
+    /// and `prefix` joined with the components `rest` left ([`NsError::BadPath`] if that
+    /// passes [`PATH_MAX`]: refused, never cut), or `Unavailable` if the mount is dead.
+    fn sub_rest(&self, base: NodeId, prefix: &str, rest: &[&str]) -> Result<Resolved, NsError> {
+        let mount = match self.node(base).map(|n| &n.kind) {
+            Some(NodeKind::Mount { mount, .. }) => *mount,
+            // A sub-mount always links its base, which is a mount node: never reached.
+            _ => None,
+        };
+        let mount = mount.ok_or(NsError::Unavailable)?;
+        let len = prefix.len() + rest.iter().map(|c| 1 + c.len()).sum::<usize>();
+        if len > PATH_MAX {
+            return Err(NsError::BadPath);
+        }
+        let mut joined = String::with_capacity(len);
+        joined.push_str(prefix);
+        for c in rest {
+            joined.push('/');
+            joined.push_str(c);
+        }
+        Ok(Resolved::Mount {
+            mount,
+            rest: joined,
+        })
     }
 
     /// Where `path` leads in `view` (a leading `/` is allowed): a directory of `nsd`, or a live
@@ -885,8 +927,12 @@ impl Namespace {
     /// - Two keep paths of which one lies at or inside the other, an add at, inside or above a
     ///   kept path, and two such adds, are `BadPath`. `/` keeps the whole view (and so goes
     ///   with nothing else).
-    /// - A keep path must name a node of the caller's view through its directories alone: a
-    ///   missing path, or one inside a mount, is `NotFound`. A kept mount may be dead.
+    /// - A keep path must name a node of the caller's view through its directories, or lie
+    ///   inside a mount (or a sub-mount) of it: a missing directory on the way is `NotFound`.
+    ///   A path inside a mount is kept as a sub-mount of it (plan 7e Task 4; see the crate
+    ///   docs), whether or not the server has anything there (`nsd` never looks); one inside
+    ///   a sub-mount is a sub-mount of the same mount with the prefixes composed. A kept
+    ///   mount may be dead, and so may a sub-mount's.
     ///
     /// Nothing changes on an error.
     pub fn derive(
@@ -936,15 +982,17 @@ impl Namespace {
         let from_root = self.root(from).ok_or(NsError::NotFound)?;
         let mut targets = Vec::with_capacity(keeps.len());
         for comps in &keeps {
-            let mut node = from_root;
-            for name in comps {
-                // A mount (or anything but a directory) before the end: not `nsd`'s to link.
-                node = self.child(node, name).ok_or(NsError::NotFound)?;
-            }
-            targets.push(node);
+            targets.push(self.keep_target(from_root, comps)?);
         }
+        let subs: Vec<usize> = targets
+            .iter()
+            .map(|t| match t {
+                Target::Link(_) => 0,
+                Target::Sub { prefix, .. } => NODE_BYTES + prefix.len(),
+            })
+            .collect();
 
-        let expected = derived_size(&keeps, &adds);
+        let expected = derived_size(&keeps, &subs, &adds);
         if expected > VIEW_SIZE_MAX || !self.room(budget, expected) {
             return Err(NsError::NoMemory);
         }
@@ -977,9 +1025,23 @@ impl Namespace {
             let dir = above
                 .iter()
                 .fold(root, |dir, name| self.dir_in(dir, name, account, &mut size));
-            self.retain(target);
-            self.link(dir, last, target, true);
-            size += last.len();
+            match target {
+                Target::Link(target) => {
+                    self.retain(target);
+                    self.link(dir, last, target, true);
+                    size += last.len();
+                }
+                Target::Sub { base, prefix } => {
+                    self.retain(base);
+                    self.create(
+                        dir,
+                        last,
+                        NodeKind::Sub { base, prefix },
+                        account,
+                        &mut size,
+                    );
+                }
+            }
         }
         for (comps, &(_, mount)) in adds.iter().zip(add) {
             // Never empty: checked above.
@@ -1007,6 +1069,39 @@ impl Namespace {
             size,
             account,
         })))
+    }
+
+    /// What a derive from the root `from_root` keeps for the path `comps`: the node it names
+    /// through directories, linked; or, for a path inside a mount or a sub-mount, a new
+    /// sub-mount of that mount with the components below it (composed with the sub-mount's
+    /// prefix). `NotFound` if a directory on the way lacks the next name.
+    fn keep_target(&self, from_root: NodeId, comps: &[&str]) -> Result<Target, NsError> {
+        let mut node = from_root;
+        // One step per component.
+        for (i, name) in comps.iter().enumerate() {
+            let below = &comps[i..];
+            match &self.node(node).ok_or(NsError::NotFound)?.kind {
+                NodeKind::Dir(_) => node = self.child(node, name).ok_or(NsError::NotFound)?,
+                NodeKind::Mount { .. } => {
+                    return Ok(Target::Sub {
+                        base: node,
+                        prefix: below.join("/"),
+                    });
+                }
+                NodeKind::Sub { base, prefix } => {
+                    let mut composed = prefix.clone();
+                    for c in below {
+                        composed.push('/');
+                        composed.push_str(c);
+                    }
+                    return Ok(Target::Sub {
+                        base: *base,
+                        prefix: composed,
+                    });
+                }
+            }
+        }
+        Ok(Target::Link(node))
     }
 
     fn retain(&mut self, node: NodeId) {
@@ -1083,6 +1178,8 @@ impl Namespace {
             self.uncharge(node.account, node.bytes);
             match node.kind {
                 NodeKind::Dir(children) => stack.extend(children.into_iter().map(|(_, c)| c)),
+                // It linked its mount node: one link less.
+                NodeKind::Sub { base, .. } => stack.push(base),
                 NodeKind::Mount {
                     mount: Some(mount), ..
                 } => {
@@ -1096,23 +1193,33 @@ impl Namespace {
     }
 }
 
+/// What a derive keeps for a path ([`Namespace::keep_target`]).
+enum Target {
+    /// The node itself, linked.
+    Link(NodeId),
+    /// A new sub-mount of the mount node `base`.
+    Sub { base: NodeId, prefix: String },
+}
+
 /// What [`Namespace::derive`] will add up for a view made of `keeps` and `adds` (checked:
 /// no path lies inside another, and only a `/` keep is empty), before it makes anything: the
 /// view, its root, a directory per distinct component above a path's last, and a node per add
-/// (kept nodes are linked, so only their names count). At most 78 paths, sorted once.
-fn derived_size(keeps: &[Vec<&str>], adds: &[Vec<&str>]) -> usize {
+/// (kept nodes are linked, so only their names count, but for the sub-mounts it makes:
+/// `subs[i]` more bytes for `keeps[i]`). At most 78 paths, sorted once.
+fn derived_size(keeps: &[Vec<&str>], subs: &[usize], adds: &[Vec<&str>]) -> usize {
     if keeps.first().is_some_and(|k| k.is_empty()) {
         return VIEW_BYTES;
     }
-    let mut paths: Vec<(&[&str], bool)> = keeps
+    let mut paths: Vec<(&[&str], usize)> = keeps
         .iter()
-        .map(|k| (k.as_slice(), false))
-        .chain(adds.iter().map(|a| (a.as_slice(), true)))
+        .zip(subs)
+        .map(|(k, &sub)| (k.as_slice(), sub))
+        .chain(adds.iter().map(|a| (a.as_slice(), NODE_BYTES)))
         .collect();
     paths.sort_unstable();
     let mut size = VIEW_BYTES + NODE_BYTES;
     let mut previous: &[&str] = &[];
-    for (comps, add) in paths {
+    for (comps, made) in paths {
         let Some((last, above)) = comps.split_last() else {
             continue;
         };
@@ -1128,7 +1235,7 @@ fn derived_size(keeps: &[Vec<&str>], adds: &[Vec<&str>]) -> usize {
             .iter()
             .map(|name| NODE_BYTES + name.len())
             .sum::<usize>();
-        size += last.len() + if add { NODE_BYTES } else { 0 };
+        size += last.len() + made;
         previous = above;
     }
     size

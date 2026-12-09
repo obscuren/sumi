@@ -1157,7 +1157,7 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
 /// (`user/testconf/accounts`: root, `test`, `guest` and Fude's `shelltest`, which the fude
-/// boot logs in, [`FUDE_BOOT`]), `ramfsd` makes their homes, and
+/// boots log in, [`FUDE_BOOTS`]), `ramfsd` makes their homes, and
 /// `verifytest` checks `test`'s password right (uid 1000) and wrong (`AccessDenied`) on the
 /// verify connection and finds the hash file nowhere under `/boot` (invariant A1). The
 /// fixture's password appears in no line of the boot (A1, ruling T4-I1).
@@ -1823,13 +1823,18 @@ fn monitored_login_boot(
     )
 }
 
-/// The fude boot's script (plan 7e; rulings L24, L25): the login image again, beside the login
-/// boot. It waits for the services and console 2's dialogue as [`LOGIN_BOOT`] does (the
-/// fixture's password forbidden in every line), logs `shelltest` in on console 2, whose shell
-/// is Fude, and types command lines into Fude, each only after the last one's `checker` line
-/// (ruling L13): what they write to `/tmp/*.out` reaches the log as `checker  <file>: <line>`.
-/// Nothing ends the session until `exit` does.
-const FUDE_BOOT: &[qemu::Step] = &[
+/// The fude boots (plan 7e; rulings L24, L25; split in two in Task 3c, which run side by side,
+/// so neither passes L25's 100 s): the login image again, beside the login boot. Each waits for
+/// the services and console 2's dialogue as [`LOGIN_BOOT`] does (the fixture's password
+/// forbidden in every line) and logs `shelltest` in on console 2, whose shell is Fude
+/// ([`FUDE_LOGIN`]); types its own command lines into Fude ([`FUDE_SHELL`] or [`FUDE_PIPES`]),
+/// each only after the last one's `checker` line (ruling L13): what they write to `/tmp/*.out`
+/// reaches the log as `checker  <file>: <line>`; and ends the session with `exit`
+/// ([`FUDE_LOGOUT`]). Nothing ends the session before.
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 2] = [("fude", FUDE_SHELL), ("fude-pipes", FUDE_PIPES)];
+
+/// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
+const FUDE_LOGIN: &[qemu::Step] = &[
     qemu::Step::Forbid {
         tag: "",
         text: "sumi-test-password",
@@ -1897,6 +1902,12 @@ const FUDE_BOOT: &[qemu::Step] = &[
         tag: "logind",
         text: "session 1 ended",
     },
+];
+
+/// The `fude` boot's command lines: the interpreter (builtins, redirections, recursion and
+/// nested substitutions at the session's memory edge, background tasks) and the terminal's
+/// keys (Ctrl+D, Ctrl+C, Ctrl+Z, `jobs`, `fg`).
+const FUDE_SHELL: &[qemu::Step] = &[
     // Plan 7e Task 2: a builtin's redirect, typed before the editor may be reading (ruling L13:
     // `consoled` hands a typed line on when the editor turns raw).
     qemu::Step::Type("echo hello-from-fude > /tmp/fude.out\n"),
@@ -1940,6 +1951,15 @@ const FUDE_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "deep.out: error: i/o error: cannot start: no memory",
+    },
+    // Ruling T3c-C2 (review M1): the deep line's ended threads are joined at the next prompt,
+    // so a program started right after it has the session's memory. Unjoined, their stacks
+    // left the prompt about 1 080 frames, too few for a second Fude, and no thread start
+    // came first to free them.
+    qemu::Step::Type("fude -c 'echo nested' > /tmp/second.out 2>&1\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "second.out: nested",
     },
     qemu::Step::Type("echo after > /tmp/after.out\n"),
     qemu::Step::Expect {
@@ -2031,6 +2051,12 @@ const FUDE_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "fg.out: 130",
     },
+];
+
+/// The `fude-pipes` boot's command lines: pipelines, redirections through pumps, Fude started
+/// from the session, `&` jobs, a builtin `read` and the tools in pipelines. The steps that read
+/// `/tmp/in` follow the one that writes it.
+const FUDE_PIPES: &[qemu::Step] = &[
     // Ruling L14: a pipeline's reader that ends early ends its writer (its writes fail), and
     // the pipeline's status is the reader's.
     qemu::Step::Type(
@@ -2130,6 +2156,25 @@ const FUDE_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: PIPELINE_COUNT,
     },
+    // Plan 7e Task 4: `only` gives the program a view of its own from `nsd`, keeping the
+    // folders named (paths inside `ramfsd`'s `/tmp`: sub-mounts) and what a program always
+    // gets: `/tmp/b` is not in `/tmp/a`'s view, and is in its own. The redirects are Fude's.
+    qemu::Step::Type(
+        "mkdir -p /tmp/a /tmp/b; echo x > /tmp/b/x; only /tmp/a -- cat /tmp/b/x 2> /tmp/only.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "only.out: cat: /tmp/b/x: not found",
+    },
+    qemu::Step::Type("only /tmp/b -- cat /tmp/b/x > /tmp/only2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "only2.out: x",
+    },
+];
+
+/// Every fude boot's end: `exit` ends Fude and with it the session.
+const FUDE_LOGOUT: &[qemu::Step] = &[
     qemu::Step::Allow {
         tag: "logind",
         text: "session 1 ended",
@@ -2141,15 +2186,18 @@ const FUDE_BOOT: &[qemu::Step] = &[
     },
 ];
 
-/// The text of [`FUDE_BOOT`]'s step that waits for the pipeline's count, which
+/// The text of [`FUDE_PIPES`]'s step that waits for the pipeline's count, which
 /// [`fude_boot_script`] replaces with `count.out: <n>`.
 const PIPELINE_COUNT: &str = "count.out: <the login ramdisk's programs with a d>";
 
-/// [`FUDE_BOOT`] with the pipeline count's step filled in (`count`: the text it waits for,
+/// A fude boot's script: [`FUDE_LOGIN`], its command lines (`lines`) and [`FUDE_LOGOUT`],
+/// with the pipeline count's step filled in (`count`: the text it waits for,
 /// [`pipeline_count`]).
-fn fude_boot_script(count: &str) -> Vec<qemu::Step<'_>> {
-    FUDE_BOOT
+fn fude_boot_script<'a>(lines: &[qemu::Step<'a>], count: &'a str) -> Vec<qemu::Step<'a>> {
+    FUDE_LOGIN
         .iter()
+        .chain(lines)
+        .chain(FUDE_LOGOUT)
         .map(|step| match *step {
             qemu::Step::Expect {
                 tag,
@@ -2172,7 +2220,7 @@ fn pipeline_count() -> String {
     format!("count.out: {n}")
 }
 
-/// Lines that fail the fude boot at once (besides [`SERVICES_FAIL_ON`]; ruling L25): the login
+/// Lines that fail a fude boot at once (besides [`SERVICES_FAIL_ON`]; ruling L25): the login
 /// boot's, and any program killed by a fault (Fude's stack overflowing its guard page, say).
 const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("verifytest", "FAILED"),
@@ -2210,17 +2258,22 @@ const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("checker", "failed to execute command"),
 ];
 
-/// Seconds the fude boot may take (ruling L25).
+/// Seconds a fude boot may take (ruling L25).
 const FUDE_BOOT_TIMEOUT: u64 = 300;
 
 /// Boots the login image (`image`) at 1920×1200 in `place`, with a QEMU monitor, and checks
-/// [`FUDE_BOOT`] (ruling L25: beside the login boot, from the same image).
-fn fude_boot_check(place: &Place, image: &image::Image) -> Result<(), String> {
+/// the fude boot whose command lines are `lines` ([`FUDE_BOOTS`]; ruling L25: beside the
+/// login boot, from the same image).
+fn fude_boot_check(
+    place: &Place,
+    image: &image::Image,
+    lines: &[qemu::Step],
+) -> Result<(), String> {
     let count = pipeline_count();
     monitored_login_boot(
         place,
         image,
-        &fude_boot_script(&count),
+        &fude_boot_script(lines, &count),
         &fail_on(FUDE_BOOT_FAIL_ON),
         FUDE_BOOT_TIMEOUT,
     )
@@ -2248,7 +2301,7 @@ impl ServiceImages {
 
 /// The normal boot check ([`normal_boot_check`]), the services boot ([`services_boot_check`]),
 /// the consoles boot ([`consoles_boot_check`]), the login boot ([`login_boot_check`]) and the
-/// fude boot ([`fude_boot_check`], from the login boot's image) as test boots.
+/// fude boots ([`fude_boot_check`], from the login boot's image) as test boots.
 fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> Vec<BootTask<'a>> {
     let ServiceImages {
         normal,
@@ -2256,7 +2309,7 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
         consoles,
         login,
     } = images;
-    vec![
+    let mut boots = vec![
         boot(root, live, "normal".into(), move |_, place, o| {
             match normal_boot_check(place, normal) {
                 Ok(()) => o.pass("xtask: normal boot check passed".into()),
@@ -2285,14 +2338,17 @@ fn service_boots<'a>(root: &'a Path, live: bool, images: &'a ServiceImages) -> V
             }
             Ok(())
         }),
-        boot(root, live, "fude".into(), move |_, place, o| {
-            match fude_boot_check(place, login) {
-                Ok(()) => o.pass("xtask: fude boot passed".into()),
-                Err(e) => o.fail(format!("xtask: fude boot failed: {e}")),
+    ];
+    for (name, lines) in FUDE_BOOTS {
+        boots.push(boot(root, live, name.into(), move |_, place, o| {
+            match fude_boot_check(place, login, lines) {
+                Ok(()) => o.pass(format!("xtask: {name} boot passed")),
+                Err(e) => o.fail(format!("xtask: {name} boot failed: {e}")),
             }
             Ok(())
-        }),
-    ]
+        }));
+    }
+    boots
 }
 
 /// `cargo xtask test --boots`: only the normal, services, consoles, login and fude boots (at most
@@ -3136,15 +3192,24 @@ mod tests {
         }
     }
 
-    /// The fude boot (ruling L25) types only after console 2's dialogue holds its input, only
+    /// Each fude boot (ruling L25) types only after console 2's dialogue holds its input, only
     /// keys QEMU can send, and each command line only after the previous line's `checker`
-    /// result (ruling L13); it logs `shelltest` in, whose shell is Fude (L24).
+    /// result (ruling L13); it logs `shelltest` in, whose shell is Fude (L24), and ends with
+    /// `exit` ending the session.
     #[test]
-    fn the_fude_boot_types_what_it_can() {
+    fn the_fude_boots_type_what_they_can() {
+        let count = pipeline_count();
+        for (name, lines) in FUDE_BOOTS {
+            let script = fude_boot_script(lines, &count);
+            fude_boot_types_what_it_can(name, &script);
+        }
+    }
+
+    fn fude_boot_types_what_it_can(name: &str, script: &[qemu::Step]) {
         let mut marked = false;
         let mut logged_in = false;
         let mut answered = true;
-        for step in FUDE_BOOT {
+        for step in script {
             match step {
                 qemu::Step::Await {
                     tag: "dispd",
@@ -3166,9 +3231,9 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(logged_in, "shelltest never logs in");
+        assert!(logged_in, "{name}: shelltest never logs in");
         assert!(matches!(
-            FUDE_BOOT.last(),
+            script.last(),
             Some(qemu::Step::Expect {
                 tag: "logind",
                 text: "session 1 ended"
@@ -3176,7 +3241,7 @@ mod tests {
         ));
     }
 
-    /// Plan 7e Task 5: the fude boot's pipeline count is filled in, once, with the number of
+    /// Plan 7e Task 5: the fude boots' pipeline count is filled in, once, with the number of
     /// the login ramdisk's programs whose names have a `d` (two digits or more, ruling L16).
     #[test]
     fn the_fude_boot_counts_the_programs_with_a_d() {
@@ -3188,9 +3253,18 @@ mod tests {
             .filter(|name| name.contains('d'))
             .count();
         assert_eq!(n, expected);
-        let script = fude_boot_script(&count);
-        assert_eq!(script.len(), FUDE_BOOT.len());
-        let filled: Vec<&qemu::Step> = script
+        let scripts: Vec<Vec<qemu::Step>> = FUDE_BOOTS
+            .iter()
+            .map(|(_, lines)| fude_boot_script(lines, &count))
+            .collect();
+        for ((_, lines), script) in FUDE_BOOTS.iter().zip(&scripts) {
+            assert_eq!(
+                script.len(),
+                FUDE_LOGIN.len() + lines.len() + FUDE_LOGOUT.len()
+            );
+        }
+        let script: Vec<&qemu::Step> = scripts.iter().flatten().collect();
+        let filled: Vec<&&qemu::Step> = script
             .iter()
             .filter(|s| matches!(s, qemu::Step::Expect { text, .. } if *text == count))
             .collect();
@@ -3204,11 +3278,13 @@ mod tests {
         )));
     }
 
-    /// No line the fude boot waits for would fail it.
+    /// No line a fude boot waits for would fail it.
     #[test]
     fn the_fude_boot_never_fails_on_what_it_expects() {
         let fail = [FUDE_BOOT_FAIL_ON, SERVICES_FAIL_ON].concat();
-        for step in FUDE_BOOT {
+        let count = pipeline_count();
+        let scripts = FUDE_BOOTS.map(|(_, lines)| fude_boot_script(lines, &count));
+        for step in scripts.iter().flatten() {
             let (tag, text) = match *step {
                 qemu::Step::Expect { tag, text }
                 | qemu::Step::Seen { tag, text }

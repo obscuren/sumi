@@ -86,10 +86,13 @@ pub enum DisciplineOut {
     EndOfInput,
 }
 
-/// Cooked mode's state: the line being typed.
+/// Cooked mode's state: the line being typed, and whether any of it was typed unseen.
 #[derive(Debug, Default)]
 pub struct Discipline {
     line: Vec<u8>,
+    /// A character of `line` was stored with echo off (plan 7e ruling T3c-I1): the line is
+    /// its job's alone, and `consoled` drops it rather than hand it to another job.
+    unseen: bool,
 }
 
 impl Discipline {
@@ -102,14 +105,31 @@ impl Discipline {
         &self.line
     }
 
+    /// Whether any character of the line was typed with echo off (a password): such a line
+    /// goes to no job but the one it was typed for (ruling T3c-I1). Characters erased again
+    /// do not count once the line is empty.
+    pub fn unseen(&self) -> bool {
+        self.unseen
+    }
+
     /// Drops the line being typed (a new foreground job; a switch to raw, once `consoled` has
     /// handed it to the job, plan 7e ruling L13).
     pub fn clear(&mut self) {
         self.line.clear();
+        self.unseen = false;
     }
 
     /// Handles one key press in `modes`.
     pub fn key(&mut self, modes: &Modes, input: KeyInput) -> Vec<DisciplineOut> {
+        let out = self.handle(modes, input);
+        // A line delivered, cleared or erased to nothing holds nothing typed unseen.
+        if self.line.is_empty() {
+            self.unseen = false;
+        }
+        out
+    }
+
+    fn handle(&mut self, modes: &Modes, input: KeyInput) -> Vec<DisciplineOut> {
         let mut out = Out(Vec::new());
         let event = match input {
             KeyInput::Interrupt => Some(SessionEvent::Interrupt),
@@ -197,6 +217,8 @@ impl Discipline {
                         self.line.extend_from_slice(s);
                         if echo {
                             out.echo(s);
+                        } else {
+                            self.unseen = true;
                         }
                     }
                 }
