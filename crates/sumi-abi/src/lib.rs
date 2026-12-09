@@ -175,10 +175,13 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// handles have the same name (checked before any handle moves); for a
 /// listed handle `BadHandle`, `AccessDenied` (no
 /// [`rights::TRANSFER`]) or `Invalid` (listed twice); then, as they are met, `NoMemory` if the
-/// caller's job has no room for a copy of the image, `NoMemory` if the job has no room for
-/// another process, `Invalid` if the image is not a valid executable, `NoMemory` if the job has
-/// no room for the rest of the child, `Fault` if the start-up bytes stopped being readable
-/// since they were checked (another thread unmapped them), `Invalid` if the job (or a job
+/// job has no room for another process, `Invalid` if the image is not a valid executable (its
+/// ELF header and program-header table may take at most 64 KiB) or the object is one the
+/// kernel does not copy (a physical object), `NoMemory` if the job has no room for the rest of
+/// the child (the kernel reads the image from the object as it loads it, never copying it
+/// whole; only a buffer for its headers is charged, to `args.job`, while they are read),
+/// `Fault` if the start-up bytes stopped being readable since they were checked (another
+/// thread unmapped them), `Invalid` if the job (or a job
 /// above it) has been killed ([`SYS_JOB_KILL`]), `NoMemory` if the caller's handle table is
 /// full, and `Fault` if
 /// `out_process` stopped being writable since it was checked (another thread unmapped it).

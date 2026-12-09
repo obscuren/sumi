@@ -2043,9 +2043,7 @@ const FUDE_BOOT: &[qemu::Step] = &[
     },
     // Ruling L10: redirections to files go through pumps, one a file, so two programs reading
     // one redirected input share its offset (the second reads on where the first stopped),
-    // and their output reaches its file in order. (Ruling L10's `fude /tmp/s.sh < /tmp/in`
-    // cannot run in a session: starting Fude copies its 3.2 MiB image into the starter's
-    // kernel heap, and a session has 3.9 MiB; a plan 7e Task 3 follow-up.)
+    // and their output reaches its file in order.
     qemu::Step::Type(
         "printf '1\\n2\\n' > /tmp/in; { sessiontest take 2; sessiontest take 2; } < /tmp/in > /tmp/redir.out\n",
     ),
@@ -2056,6 +2054,23 @@ const FUDE_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "redir.out: 2",
+    },
+    // Plan 7e Task 3b (ruling T3-C1): a session starts Fude (its 3.2 MiB image is read from
+    // its memory object as it loads, never copied into the session's kernel heap). A second
+    // Fude runs a command, then L10's script, whose builtin `read`s take the redirected input
+    // through one pump. A command that cannot start says so in its file (`2>&1`), which fails
+    // the boot at once ([`FUDE_BOOT_FAIL_ON`]).
+    qemu::Step::Type("fude -c 'echo nested' > /tmp/nested.out 2>&1\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "nested.out: nested",
+    },
+    qemu::Step::Type(
+        "echo 'read a; read b; echo \"$a $b\"' > /tmp/s.sh; fude /tmp/s.sh < /tmp/in > /tmp/script.out 2>&1\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "script.out: 1 2",
     },
     // Ruling T3-I2: a program given the loop's input leaves the file where it stopped
     // reading (`mkdir` reads none of it), so the builtin `read` gets every line.
@@ -2191,6 +2206,8 @@ const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("", "cannot start "),
     ("", "gave up on "),
     ("", "killed by #"),
+    // brush's words for a program that would not start (Task 3b: `fude` from a session).
+    ("checker", "failed to execute command"),
 ];
 
 /// Seconds the fude boot may take (ruling L25).

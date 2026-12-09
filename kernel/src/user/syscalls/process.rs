@@ -3,7 +3,6 @@
 //! calls are in `thread`.)
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 #[cfg(feature = "ktest")]
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -15,10 +14,8 @@ use sumi_abi::{
 use sumi_elf::USER_TOP;
 
 use super::{handle_arg, job, lookup};
-use crate::mm::heap;
 use crate::object::Object;
 use crate::object::handle::HandleTable;
-use crate::object::job::Job;
 use crate::object::memory::MemoryObject;
 use crate::object::wait;
 use crate::sched::{self, ExitStatus};
@@ -57,8 +54,9 @@ fn check_listed(table: &HandleTable, list: &[Handle]) -> Result<(), Error> {
 /// of the checks). Returns the new pid and writes the process handle to `args.out_process`.
 ///
 /// Everything that can fail is done first, with the caller's table untouched: the arguments
-/// are copied in and checked, the image is copied out of its memory object, and the child is
-/// made with everything charged ([`process::prepare`]). The start-up bytes (up to 64 KiB, so
+/// are copied in and checked, and the child is made with everything charged
+/// ([`process::prepare`]), its image read from the memory object as it loads (never copied
+/// whole into the kernel heap: `loader`). The start-up bytes (up to 64 KiB, so
 /// never through a kernel stack) are copied from user memory straight into the bootstrap
 /// message's tail, which `prepare` allocated; a `Fault` there (the range was checked early,
 /// but another thread may have unmapped it since) drops the child unstarted, which releases
@@ -138,10 +136,12 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     }
     check_listed(&caller.handles.lock(), list)?;
 
-    let elf = copy_image(&caller.job, &elf_vmo)?;
+    let vmo: &MemoryObject = &elf_vmo;
+    let prepared = process::prepare(&job, vmo, name, identity, nhandles, names, startup_len);
+    // No lock is held: if the caller closed its handle meanwhile, this may be the object's
+    // last reference.
     drop(elf_vmo);
-    let mut prepared = process::prepare(&job, &elf, name, identity, nhandles, names, startup_len)?;
-    drop(elf);
+    let mut prepared = prepared?;
     // Unread: they are the spawner's, for the child (consoles spec §11.2). No lock is held, and
     // a fault drops the unstarted child, which releases everything it was charged.
     copy_from_user(prepared.startup_mut(), startup)?;
@@ -221,20 +221,6 @@ fn spawn_identity(caller: &Process, at: u64) -> Result<Identity, Error> {
         .get(..asked.ngroups as usize)
         .ok_or(Error::Invalid)?;
     authority.identity(asked.uid, asked.gid, groups)
-}
-
-/// The image in `vmo` (all of it), copied into a buffer allocated for `job` (the caller's) in
-/// a charging scope of its size. `NoMemory` if the job or the heap has no room.
-fn copy_image(job: &Arc<Job>, vmo: &MemoryObject) -> Result<Vec<u8>, Error> {
-    let size = usize::try_from(vmo.size()).map_err(|_| Error::NoMemory)?;
-    let mut elf = heap::charging(job, heap::array_headroom::<u8>(size), || {
-        let mut elf = Vec::new();
-        elf.try_reserve_exact(size).map(|()| elf)
-    })?
-    .map_err(|_| Error::NoMemory)?;
-    elf.resize(size, 0);
-    vmo.read(0, &mut elf)?;
-    Ok(elf)
 }
 
 /// `process_status(h, out)`: writes a zero-padded image of how the process `h` (with `WAIT`)
