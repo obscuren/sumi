@@ -200,6 +200,50 @@ fn front_change_keeps_typed_line() {
     assert_eq!(got(&outs, command, Target::Stdin), b"z");
 }
 
+/// Plan 7e Task 3c (the fude boot's step after the deep substitution): a line half typed
+/// while a command's job is in front stays when that job ends (as Unix's tty keeps its input
+/// queue when a program exits): the shell closes the command line's console job a moment
+/// after its last output, and the keys typed for the next line in that moment reach the
+/// shell's editor, not nothing. The terminal is still restored (D10). A line typed unseen
+/// (echo off: a password, say) goes with the job that asked for it.
+#[test]
+fn front_job_end_keeps_typed_line() {
+    let mut jobs = Jobs::new();
+    let (shell, command) = (jobs.open().unwrap(), jobs.open().unwrap());
+    jobs.set_front(command).unwrap();
+    // The first key of the next command line, typed while the last one's job is in front.
+    let outs = type_text(&mut jobs, "e");
+    assert_eq!(outs, vec![Out::Echo(b"e".to_vec())]);
+    assert_eq!(jobs.ended(command), vec![Out::Restore { job: command }]);
+    assert_eq!(jobs.front(), None);
+    assert_eq!(jobs.modes(), Modes::COOKED);
+    // The shell's own job comes in front (cooked), and its editor turns raw: it gets the key,
+    // then the rest of the line as it is typed.
+    assert_eq!(inputs(&jobs.set_front(shell).unwrap()), 0);
+    let outs = jobs.set_modes(shell, Modes::RAW).unwrap();
+    assert_eq!(got(&outs, shell, Target::Stdin), b"e");
+    let outs = type_text(&mut jobs, "cho\r");
+    assert_eq!(got(&outs, shell, Target::Stdin), b"cho\r");
+
+    // A line typed with echo off is dropped with the job it was typed for.
+    jobs.set_modes(shell, Modes::COOKED).unwrap();
+    let asking = jobs.open().unwrap();
+    jobs.set_front(asking).unwrap();
+    let unseen = Modes {
+        echo: false,
+        ..Modes::COOKED
+    };
+    jobs.set_modes(asking, unseen).unwrap();
+    assert!(
+        type_text(&mut jobs, "secr")
+            .iter()
+            .all(|o| !matches!(o, Out::Echo(_)))
+    );
+    assert_eq!(jobs.ended(asking), vec![Out::Restore { job: asking }]);
+    jobs.set_front(shell).unwrap();
+    assert_eq!(inputs(&jobs.set_modes(shell, Modes::RAW).unwrap()), 0);
+}
+
 /// Mode changes and `OpenInput` from a job not in front are refused (spec §12.2); reading
 /// the modes is not.
 #[test]

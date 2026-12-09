@@ -13,7 +13,8 @@
 //! A background job's reads just wait: nothing is written to it. Mode changes and
 //! `OpenInput` from a job not in front are refused (`UNAVAILABLE`, spec §12.2). When the job
 //! in front ends, however it ends, the terminal is restored ([`Out::Restore`]: invariant
-//! D10) and nothing is in front.
+//! D10) and nothing is in front; the line being typed stays for the next job in front unless
+//! it was typed with echo off ([`Jobs::ended`]).
 //!
 //! Borrowing the whole screen (spec §9.2, §9.5, §12.5): only the job in front may ask
 //! ([`Jobs::borrow`]); once `dispd` has given it ([`Jobs::borrowed`], only if still in front)
@@ -349,18 +350,27 @@ impl Jobs {
     }
 
     /// `job` ended (its job connection's last handle closed). Its borrow ends; if it was in
-    /// front, the terminal is restored and nothing is in front.
+    /// front, the terminal is restored and nothing is in front. The line being typed stays
+    /// for the next job in front (as Unix's tty keeps its input when a program exits: a shell
+    /// closes a command line's job a moment after its last output, and the next line may
+    /// already be being typed; plan 7e Task 3c), unless the job had echo off: a line typed
+    /// unseen (a password) goes with the job it was typed for.
     pub fn ended(&mut self, job: u32) -> Vec<Out> {
         let mut outs = Vec::new();
         if self.borrower == Some(job) {
             self.borrower = None;
             outs.push(Out::EndBorrow);
         }
-        if self.jobs.remove(&job).is_none() || self.front != Some(job) {
+        let Some(ended) = self.jobs.remove(&job) else {
+            return outs;
+        };
+        if self.front != Some(job) {
             return outs;
         }
         self.front = None;
-        self.discipline.clear();
+        if !ended.modes.echo {
+            self.discipline.clear();
+        }
         outs.push(Out::Restore { job });
         outs
     }
