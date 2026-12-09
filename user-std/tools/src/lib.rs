@@ -1,14 +1,18 @@
-//! Sumi's file and text tools (consoles spec §14.1; plan 7e Task 5): `ls`, `cat`, `head`,
-//! `tail`, `wc`, `grep`, `sort`, `uniq`, `cut`, `tr`, `tee`, `mkdir`, `rm`, `cp`, `mv`, `touch`,
-//! one binary each (`src/bin/`), each a `std` program that builds for the Mac too, where the
-//! host tests run them against temporary folders.
+//! Sumi's tools (consoles spec §14.1): the file and text tools of plan 7e Task 5 (`ls`, `cat`,
+//! `head`, `tail`, `wc`, `grep`, `sort`, `uniq`, `cut`, `tr`, `tee`, `mkdir`, `rm`, `cp`, `mv`,
+//! `touch`) and the system tools of Task 6 (`env`, `sleep`, `id`, `whoami`, `uptime`, `clear`,
+//! `reset`, `bootlog`, and 7d's `devctl`, `passwd`, `sudo`), one binary each (`src/bin/`), each a
+//! `std` program that builds for the Mac too, where the host tests run them against temporary
+//! folders (`devctl`, `passwd` and `sudo` need Sumi's services: on the Mac they only parse their
+//! command lines).
 //!
 //! This library is what they share: their command lines ([`specs`], parsed by `sumi-args`), the
 //! one wording of errors ([`reason`], [`Tool::fail`]: `<tool>: <path>: <reason>`, ruling L17),
 //! standard output that ends quietly when its reader is gone ([`Out`]), inputs ([`Tool::open`],
 //! [`lines`]), the folder walks of `cp`, `mv` and `rm` ([`copy_tree`], [`remove_tree`]) and the
 //! platform parts ([`platform`]: modes, owners and times through `std::os::sumi` on Sumi, and
-//! `std::os::unix` on the Mac).
+//! `std::os::unix` on the Mac; Sumi's services), and the system tools' logic ([`system`],
+//! [`bootlog`]).
 //!
 //! Exit statuses: 0 done, 1 a failure the tool reported, 2 a usage error (`grep` keeps its own:
 //! 0 a line matched, 1 none did, 2 trouble).
@@ -24,6 +28,9 @@ use std::process::ExitCode;
 pub mod specs;
 
 pub mod platform;
+
+pub mod bootlog;
+pub mod system;
 
 /// The words a tool prints for `e` (ruling L17): `not found`, `permission denied`, `not a
 /// directory`, `is a directory`, `no space`, `exists`, `not empty`, else the error's own text in
@@ -137,6 +144,23 @@ impl Tool {
             }
         }
     }
+}
+
+/// Ends the tool with a usage error (exit 2) if `parsed` has operands: for the tools that take
+/// none (`id`, `clear`, …).
+pub fn no_operands(spec: &sumi_args::Spec, parsed: &sumi_args::Parsed) {
+    if !parsed.operands.is_empty() {
+        spec.usage_error("too many operands");
+    }
+}
+
+/// For `devctl`, `passwd` and `sudo` on the Mac, which has none of Sumi's services: says so and
+/// gives exit 3 (something failed).
+#[cfg(not(target_os = "sumi"))]
+#[must_use]
+pub fn only_on_sumi(name: &str) -> ExitCode {
+    eprintln!("{name}: only on Sumi");
+    ExitCode::from(3)
 }
 
 /// The operands, or `-` (standard input) if there are none.

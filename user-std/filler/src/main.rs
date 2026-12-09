@@ -3,9 +3,10 @@
 //! which answers each line it prints as `filler  …` (`checker` logs them).
 //!
 //! It writes `/tmp/fill` in 32 KiB pieces, then in pages, until a write is refused; the
-//! refusal must be `StorageFull` (`NO_SPACE`), after at least 60 MiB: it prints `stopped at N
-//! MiB` (the login boot checks N ≤ 64, a quarter of `ramfsd`'s 256 MiB, less what each page and
-//! node costs besides its bytes: about 62). A second file, `/tmp/fill2`, is then refused: its
+//! refusal must be `StorageFull` (`NO_SPACE`), after at least 56 MiB: it prints `stopped at N
+//! MiB` (the login boot checks N ≤ 61, a quarter of `ramfsd`'s 244 MiB there, ruling T6-NC1,
+//! less what each page and node costs besides its bytes: about 59; `ramfsd` logs what the
+//! machine has left then). A second file, `/tmp/fill2`, is then refused: its
 //! node may still fit (a node costs far less than a page), but its first write is `StorageFull`
 //! (it is removed again); or making it is `StorageFull` already. `/tmp/fill` then gives back
 //! its last 64 KiB (`LEAVE`), so that what its caller prints still fits (`sessiontest` keeps
@@ -22,7 +23,7 @@ const PAGE: usize = 4096;
 /// More than a quarter of `ramfsd`'s cap: a limit that never comes is a failure.
 const MOST: u64 = 300 << 20;
 /// Less than a quarter (`guest`'s home holds a page or two): a limit this early is a failure.
-const LEAST: u64 = 60 << 20;
+const LEAST: u64 = 56 << 20;
 /// What `/tmp/fill` gives back once full: room for its caller's output.
 const LEAVE: u64 = 64 << 10;
 

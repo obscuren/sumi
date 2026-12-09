@@ -8,8 +8,9 @@
 //!    far apart they are): `root` and every person (uid 1000 and up,
 //!    `sumi_accounts::files::with_homes`). Each gets `/home/<name>`, its own, mode `0700`,
 //!    with `.config/fude/init` from `/boot/share/skel/` if that is there. It logs
-//!    `N homes; 64 MiB and at most 43662 files per user` (the most nodes a quarter holds,
-//!    below spec §23's 65 536: task 3 re-review N3).
+//!    `N homes; 64 MiB and at most 43662 files per user` at the full cap (the most nodes a
+//!    quarter holds, below spec §23's 65 536: task 3 re-review N3; the login boot's smaller
+//!    cap gives `61 MiB and at most 41615`).
 //! 2. Serves the nodes `tmp` and `home` its supervisor publishes (`NODE` opens on `outgoing`).
 //!    The namespace service forwards each client's open on such a node connection with the
 //!    client's stamp, which is trusted there (plan 7d Task 1); the connection it makes acts as
@@ -18,14 +19,18 @@
 //!    opener's capability. Only a connection that never had a stamped identity (a node open
 //!    `nsd` forwarded without one) acts as `nobody` (uid 65534). Root is not special (N10):
 //!    every check is `sumi_ramfs::check`'s owner, group and mode rule (invariant F1).
-//! 3. Each owner may hold a quarter of the cap (`sumi_ramfs::CAP_FRAMES`, its config's
-//!    `frames`) in bytes, pages and nodes' metadata both, and 65 536 nodes (about 43 660
-//!    reachable in its bytes); past it the answer is `NO_SPACE` (invariant F2). The first time
-//!    a user reaches it is logged. Before each open, and each request that can grow the heap
-//!    (`sumi_ramfs::needs_heap_room`), the heap's room is probed (`sumi_ramfs::heap_room`): a
-//!    heap that cannot grow answers `NO_SPACE` rather than aborting the service (ruling
-//!    T3-I2), and still serves `Unlink`, `SetSize`, `SetMode`, `Sync` and `Stat`, so space can
-//!    be given back (task 3 re-review N2).
+//! 3. Each owner may hold a quarter of the cap (its config's `frames`: `sumi_ramfs::CAP_FRAMES`,
+//!    or less given as the argument `frames N` too, `sumi_ramfs::cap_from_args`, ruling
+//!    T6-NC1; a bad argument is logged and it ends with 2) in bytes, pages and nodes' metadata
+//!    both, and 65 536 nodes (about 43 660 reachable in a 64 MiB quarter); past it the answer
+//!    is `NO_SPACE` (invariant F2). The first time a user reaches it is logged, with how much
+//!    more the heap could get then (`uid N is out of room; the heap can grow M KiB more`, or
+//!    `4096 KiB or more`: `sumi_ramfs::probe_room` takes at most 4 MiB and gives it back at
+//!    once; rulings T6-NC1, T6-I1). Before each open, and each request that can grow the
+//!    heap (`sumi_ramfs::needs_heap_room`), the heap's room is probed
+//!    (`sumi_ramfs::heap_room`): a heap that cannot grow answers `NO_SPACE` rather than
+//!    aborting the service (ruling T3-I2), and still serves `Unlink`, `SetSize`, `SetMode`,
+//!    `Sync` and `Stat`, so space can be given back (task 3 re-review N2).
 //!
 //! Requests: a directory connection answers `ReadDir`, `Stat`, `Mkdir`, `Unlink`, `Rename` and
 //! `SetMode`; a file connection `Stat`, `Read` (if it was opened by someone who may read),
@@ -46,11 +51,13 @@ use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{
     BAD_MESSAGE, NO_SPACE, NOT_DIR, NOT_FOUND, OK, Status, UNSUPPORTED, from_error, kind,
 };
-use sumi_ramfs::{CAP_FRAMES, Fs, Ino, Limits, Who, heap_room, needs_heap_room};
+use sumi_ramfs::{
+    Fs, Ino, Limits, Room, Who, cap_from_args, heap_room, needs_heap_room, probe_room,
+};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::{
     Error, Handle, MsgInfo, bootstrap, deadline_after, debug_format, debug_write, handle_close, ns,
-    port_create,
+    port_create, vmo_create,
 };
 
 const SECOND: u64 = 1_000_000_000;
@@ -139,8 +146,20 @@ impl Ramfsd {
         let Some(uid) = self.fs.node(ino).map(|n| n.uid) else {
             return;
         };
+        self.out_of_room(uid);
+    }
+
+    /// Logs the first `NO_SPACE` of `uid`, with how much more the heap could get then (ruling
+    /// T6-NC1: the login boot checks the machine still has room when `guest`'s quarter is full,
+    /// so the quota, not the machine, refused it).
+    fn out_of_room(&mut self, uid: u32) {
         if self.warned.insert(uid) {
-            self.say(format_args!("uid {uid} is out of room"));
+            // At most 4 MiB, given back at once, and nothing allocated (ruling T6-I1).
+            let room = probe_room(|size| vmo_create(size).ok(), |h| close(&[h]));
+            self.say(format_args!(
+                "uid {uid} is out of room; the heap can grow {} more",
+                Room(room)
+            ));
         }
     }
 
@@ -173,8 +192,8 @@ impl Ramfsd {
             dir::MKDIR => {
                 let r = Mkdir::decode(msg)
                     .and_then(|m| self.fs.mkdir(ino, m.path, m.mode, who, t).map(drop));
-                if r == Err(NO_SPACE) && self.warned.insert(who.uid) {
-                    self.say(format_args!("uid {} is out of room", who.uid));
+                if r == Err(NO_SPACE) {
+                    self.out_of_room(who.uid);
                 }
                 status(header, r)
             }
@@ -297,8 +316,8 @@ impl Handler for Ramfsd {
             return Ok(kind::DIR);
         }
         let opened = self.fs.open(ino, open.path, open.flags, &who, now());
-        if opened == Err(NO_SPACE) && self.warned.insert(who.uid) {
-            self.say(format_args!("uid {} is out of room", who.uid));
+        if opened == Err(NO_SPACE) {
+            self.out_of_room(who.uid);
         }
         let opened = opened?;
         self.conns.insert(
@@ -439,7 +458,17 @@ fn main() -> ExitCode {
         let _ = debug_write(log, "a bootstrap handle is missing");
         return ExitCode::from(1);
     };
-    let limits = Limits::of_cap(CAP_FRAMES);
+    // Ruling T6-NC1: the cap it runs with (its config's `frames`, given as `frames N`), or
+    // none at all: a cap it was not meant to have is never served.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cap = match cap_from_args(args.iter().map(String::as_str)) {
+        Ok(cap) => cap,
+        Err(why) => {
+            let _ = debug_format(log, format_args!("{why}; not starting"));
+            return ExitCode::from(2);
+        }
+    };
+    let limits = Limits::of_cap(cap);
     let mut fs = Fs::new(limits);
     read_clock(log);
     let t = now();

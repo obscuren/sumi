@@ -82,8 +82,13 @@ pub const MAX_FILE_SIZE: u64 = 1 << 40;
 /// The nodes one owner may hold (spec §23).
 pub const USER_INODES: u64 = 65_536;
 /// `ramfsd`'s memory cap in 4 KiB frames, as its config gives it (`frames:65536`, 256 MiB; a
-/// host test of `sumi-config` checks the configs agree).
+/// host test of `sumi-config` checks the configs agree): the most it runs with. A config may
+/// give it less, as `frames:N` and the argument `frames N` both ([`cap_from_args`]; ruling
+/// T6-NC1: the login boot's, so that its machine has room left when a user's quarter is full).
 pub const CAP_FRAMES: u64 = 65_536;
+/// The least cap `ramfsd` runs with (64 MiB): [`START_BYTES`], a [`HEAP_PROBE`] and the heap's
+/// slack still fit beside three quarters of it (`the_cap_holds_the_worst_case`).
+pub const MIN_CAP_FRAMES: u64 = 16_384;
 /// `ramfsd`'s reserve in 4 KiB frames, as its config gives it (`reserve_frames:1024`): what it
 /// needs that is not asked for fallibly ([`START_BYTES`] and one [`HEAP_PROBE`];
 /// `the_cap_holds_the_worst_case`).
@@ -164,6 +169,36 @@ impl Who {
     }
 }
 
+/// The cap `ramfsd` runs with, from its arguments (after its name): none for [`CAP_FRAMES`], or
+/// `frames N` for N frames, from [`MIN_CAP_FRAMES`] to [`CAP_FRAMES`] (ruling T6-NC1). Anything
+/// else is refused with the reason, which `ramfsd` logs before it ends: it never starts with a
+/// cap it was not meant to have.
+pub fn cap_from_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Result<u64, String> {
+    let mut args = args.into_iter();
+    let (word, value) = match (args.next(), args.next(), args.next()) {
+        (None, _, _) => return Ok(CAP_FRAMES),
+        (Some(word), Some(value), None) => (word, value),
+        _ => return Err("usage: ramfsd [frames N]".to_string()),
+    };
+    if word != "frames" {
+        return Err("usage: ramfsd [frames N]".to_string());
+    }
+    let Ok(frames) = value.parse::<u64>() else {
+        return Err(alloc::format!("frames {value} is not a number"));
+    };
+    if frames > CAP_FRAMES {
+        return Err(alloc::format!(
+            "frames {frames} is more than ramfsd's cap of {CAP_FRAMES}"
+        ));
+    }
+    if frames < MIN_CAP_FRAMES {
+        return Err(alloc::format!(
+            "frames {frames} is less than the {MIN_CAP_FRAMES} ramfsd needs"
+        ));
+    }
+    Ok(frames)
+}
+
 /// How much of the service a user may hold (spec §23, ruling T3-I2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -223,6 +258,53 @@ pub fn needs_heap_room(kind: u32, ordinal: u32) -> bool {
         matches!(ordinal, dir::READ_DIR | dir::MKDIR | dir::RENAME)
     } else {
         matches!(ordinal, sumi_proto::file::READ | sumi_proto::file::WRITE)
+    }
+}
+
+/// The most `ramfsd`'s room probe ([`probe_room`]) takes, 4 MiB: enough for the login boot's
+/// checks (it fails under 1 MiB of room and warns under 2), and little enough that it can
+/// empty the machine's pool only when that is within 4 MiB of empty already (ruling T6-I1).
+pub const ROOM_PROBE_MOST: u64 = 4 << 20;
+/// The memory objects [`probe_room`] makes.
+pub const ROOM_PROBE_STEP: u64 = 256 << 10;
+const ROOM_PROBE_SLOTS: usize = (ROOM_PROBE_MOST / ROOM_PROBE_STEP) as usize;
+
+/// How much more the heap could get now, up to [`ROOM_PROBE_MOST`] (ruling T6-NC1, T6-I1):
+/// `make` is asked for objects of [`ROOM_PROBE_STEP`] bytes until it refuses (`None`) or the
+/// most is held, then each is given to `release` at once. It allocates nothing itself (the
+/// objects are kept on the stack): it runs when the heap may be unable to grow. `ramfsd` makes
+/// memory objects in its own job, as its heap grows.
+pub fn probe_room<H: Copy>(
+    mut make: impl FnMut(u64) -> Option<H>,
+    mut release: impl FnMut(H),
+) -> u64 {
+    let mut held: [Option<H>; ROOM_PROBE_SLOTS] = [None; ROOM_PROBE_SLOTS];
+    let mut count = 0;
+    while count < ROOM_PROBE_SLOTS {
+        let Some(h) = make(ROOM_PROBE_STEP) else {
+            break;
+        };
+        held[count] = Some(h);
+        count += 1;
+    }
+    for h in held.into_iter().flatten() {
+        release(h);
+    }
+    count as u64 * ROOM_PROBE_STEP
+}
+
+/// [`probe_room`]'s bytes as the log says them: `768 KiB`, or at the probe's most `4096 KiB or
+/// more` (the number first, for the login boot's `ExpectAtLeast`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room(pub u64);
+
+impl core::fmt::Display for Room {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} KiB", self.0 >> 10)?;
+        if self.0 >= ROOM_PROBE_MOST {
+            f.write_str(" or more")?;
+        }
+        Ok(())
     }
 }
 

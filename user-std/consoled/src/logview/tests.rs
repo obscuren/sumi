@@ -355,3 +355,36 @@ fn attach_resets_front() {
     assert_eq!(v.unseen(), 1);
     assert!(!v.is_front());
 }
+
+/// Ruling L18: the screen's row is a public, pure function (`bootlog` prints it too): without
+/// colour it has no escape codes and is the screen's row less its colours; [`KernelTags`] gives
+/// the screen's `tag:pid` verdict; [`gap_row`] the screen's gap line.
+#[test]
+fn row_is_the_screens_row() {
+    let view = LogRecordView {
+        seq: 0,
+        time_ns: 843_002_000_000,
+        pid: 5,
+        app: 0,
+        level: LOG_WARN,
+        tag: "apps",
+        text: "echo crashed",
+    };
+    let bare = row(&view, false, false);
+    assert!(!bare.contains('\x1b'), "{bare:?}");
+    assert_eq!(bare, plain(&row(&view, false, true)));
+    let mut v = LogView::new(10);
+    assert_eq!(
+        plain(&v.feed(&wire(0, 5, LOG_WARN, "apps", "echo crashed"))),
+        bare
+    );
+    assert!(row(&view, true, false).starts_with("  843.002  apps:5   echo crashed"));
+    let mut tags = KernelTags::default();
+    let mut rec = |pid, tag| tags.forged(&LogRecordView { pid, tag, ..view });
+    assert!(rec(9, "kmain"));
+    assert!(!rec(0, "mem"));
+    assert!(rec(12, "mem"));
+    assert!(!rec(12, "apps"));
+    assert_eq!(gap_row(3, false), "  3 lines dropped\r\n");
+    assert_eq!(plain(&gap_row(1, true)), "  1 line dropped\r\n");
+}

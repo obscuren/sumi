@@ -1,0 +1,135 @@
+//! The system tools' logic, without system calls (plan 7e Task 6): `sleep`'s times, `id`'s line
+//! and `uptime`'s line. Host-tested; the binaries bring what Sumi's services answer.
+
+use std::time::Duration;
+
+/// `sleep`'s operand `N[s|m|h]`: a decimal number (`5`, `0.5`, `.5`) of seconds, or of
+/// minutes or hours with `m` or `h` after it.
+///
+/// # Errors
+///
+/// `invalid time interval '<text>'` for anything else (a sign, an exponent, an unknown unit,
+/// a time too long to hold).
+pub fn duration(text: &str) -> Result<Duration, String> {
+    let bad = || format!("invalid time interval '{text}'");
+    let (number, unit) = match text.char_indices().last() {
+        Some((i, c @ ('s' | 'm' | 'h'))) => (&text[..i], c),
+        _ => (text, 's'),
+    };
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) {
+        return Err(bad());
+    }
+    let factor: u64 = match unit {
+        'm' => 60,
+        'h' => 3600,
+        _ => 1,
+    };
+    let whole: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().map_err(|_| bad())?
+    };
+    let secs = whole.checked_mul(factor).ok_or_else(bad)?;
+    // Nanoseconds of the fraction: its first nine digits (the rest is below a nanosecond).
+    let mut nanos: u64 = 0;
+    for i in 0..9 {
+        let digit = fraction
+            .as_bytes()
+            .get(i)
+            .map_or(0, |b| u64::from(b - b'0'));
+        nanos = nanos * 10 + digit;
+    }
+    let extra = Duration::from_nanos(nanos)
+        .checked_mul(u32::try_from(factor).map_err(|_| bad())?)
+        .ok_or_else(bad)?;
+    Duration::from_secs(secs).checked_add(extra).ok_or_else(bad)
+}
+
+/// A user's or a group's number, and its name if it has one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub id: u32,
+    pub name: Option<String>,
+}
+
+impl Named {
+    /// `1000(test)`, or `1000` without a name.
+    fn text(&self) -> String {
+        match &self.name {
+            Some(name) => format!("{}({name})", self.id),
+            None => self.id.to_string(),
+        }
+    }
+}
+
+/// `id`'s line: `uid=1000(test) gid=1000(test) groups=1000(test),1001(admin)`.
+#[must_use]
+pub fn id_line(user: &Named, group: &Named, groups: &[Named]) -> String {
+    let groups: Vec<String> = groups.iter().map(Named::text).collect();
+    format!(
+        "uid={} gid={} groups={}",
+        user.text(),
+        group.text(),
+        groups.join(",")
+    )
+}
+
+/// The date `days` days after 1970-01-01 (Howard Hinnant's `civil_from_days`): year, month
+/// (1–12), day (1–31).
+#[must_use]
+pub fn civil(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + u64::from(m <= 2), m, d)
+}
+
+/// `uptime`'s line: the wall time `wall` (since 1970) in UTC, then the time since boot
+/// (`unknown` if there is none to read): `Mon 7 Dec 2026 14:03:07 UTC, up 0:01:23`, or `up 2
+/// days, 3:04:05`.
+#[must_use]
+pub fn uptime_line(wall: Duration, since_boot: Option<Duration>) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = wall.as_secs();
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    let (y, m, d) = civil(days);
+    // 1970-01-01 was a Thursday; `m` is 1–12.
+    let mut line = format!(
+        "{} {d} {} {y} {:02}:{:02}:{:02} UTC, up ",
+        DAYS[(days % 7) as usize],
+        MONTHS[(m - 1) as usize],
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    );
+    match since_boot {
+        None => line.push_str("unknown"),
+        Some(up) => {
+            let up = up.as_secs();
+            let days = up / 86_400;
+            match days {
+                0 => {}
+                1 => line.push_str("1 day, "),
+                n => line.push_str(&format!("{n} days, ")),
+            }
+            let rest = up % 86_400;
+            line.push_str(&format!(
+                "{}:{:02}:{:02}",
+                rest / 3600,
+                rest % 3600 / 60,
+                rest % 60
+            ));
+        }
+    }
+    line
+}

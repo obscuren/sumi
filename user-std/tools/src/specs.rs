@@ -356,8 +356,128 @@ pub const TOUCH: sumi_args::Spec = sumi_args::Spec {
     operands: "FILE...",
 };
 
+/// `env` (its flags end at its first operand: ruling T5-C7).
+pub const ENV: sumi_args::Spec = sumi_args::Spec {
+    name: "env",
+    about: "Run COMMAND with NAME set to VALUE in its environment; without one, print the environment.",
+    flags: &[
+        sumi_args::Flag {
+            short: Some('i'),
+            long: "ignore-environment",
+            value: None,
+            about: "start from an empty environment",
+        },
+        sumi_args::Flag {
+            short: Some('u'),
+            long: "unset",
+            value: Some("NAME"),
+            about: "leave NAME out of the environment",
+        },
+    ],
+    operands: "[NAME=VALUE]... [COMMAND [ARG]...]",
+};
+
+/// `sleep`.
+pub const SLEEP: sumi_args::Spec = sumi_args::Spec {
+    name: "sleep",
+    about: "Wait for the sum of the times: seconds, or with s, m or h after the number.",
+    flags: &[],
+    operands: "NUMBER[s|m|h]...",
+};
+
+/// `id`.
+pub const ID: sumi_args::Spec = sumi_args::Spec {
+    name: "id",
+    about: "Print your user and groups, with their numbers.",
+    flags: &[],
+    operands: "",
+};
+
+/// `whoami`.
+pub const WHOAMI: sumi_args::Spec = sumi_args::Spec {
+    name: "whoami",
+    about: "Print your user name.",
+    flags: &[],
+    operands: "",
+};
+
+/// `uptime`.
+pub const UPTIME: sumi_args::Spec = sumi_args::Spec {
+    name: "uptime",
+    about: "Print the time (UTC) and how long since the machine started.",
+    flags: &[],
+    operands: "",
+};
+
+/// `clear`.
+pub const CLEAR: sumi_args::Spec = sumi_args::Spec {
+    name: "clear",
+    about: "Clear the terminal and its scrollback.",
+    flags: &[],
+    operands: "",
+};
+
+/// `reset`.
+pub const RESET: sumi_args::Spec = sumi_args::Spec {
+    name: "reset",
+    about: "Reset the terminal, and its input to lines with echo.",
+    flags: &[],
+    operands: "",
+};
+
+/// `bootlog`.
+pub const BOOTLOG: sumi_args::Spec = sumi_args::Spec {
+    name: "bootlog",
+    about: "Print the system log since the machine started, as the F12 screen shows it.",
+    flags: &[
+        sumi_args::Flag {
+            short: None,
+            long: "level",
+            value: Some("LEVEL"),
+            about: "only warn and error, or only error",
+        },
+        sumi_args::Flag {
+            short: None,
+            long: "since",
+            value: Some("SEQ"),
+            about: "from the record numbered SEQ on",
+        },
+        sumi_args::Flag {
+            short: None,
+            long: "panic",
+            value: None,
+            about: "the report kept from a panic in the last boot",
+        },
+    ],
+    operands: "",
+};
+
+/// `devctl`.
+pub const DEVCTL: sumi_args::Spec = sumi_args::Spec {
+    name: "devctl",
+    about: "List the drivers, or restart one (privd asks for your password).",
+    flags: &[],
+    operands: "list | restart NAME",
+};
+
+/// `passwd`.
+pub const PASSWD: sumi_args::Spec = sumi_args::Spec {
+    name: "passwd",
+    about: "Change your password, or USER's (privd asks for your password).",
+    flags: &[],
+    operands: "[USER]",
+};
+
+/// `sudo` (its flags end at its program: ruling T5-C7).
+pub const SUDO: sumi_args::Spec = sumi_args::Spec {
+    name: "sudo",
+    about: "Run PROGRAM as root (privd asks for your password).",
+    flags: &[],
+    operands: "PROGRAM [ARG]...",
+};
+
 /// Every tool's spec.
 pub const ALL: &[&sumi_args::Spec] = &[
     &LS, &CAT, &HEAD, &TAIL, &WC, &GREP, &SORT, &UNIQ, &CUT, &TR, &TEE, &MKDIR, &RM, &CP, &MV,
-    &TOUCH,
+    &TOUCH, &ENV, &SLEEP, &ID, &WHOAMI, &UPTIME, &CLEAR, &RESET, &BOOTLOG, &DEVCTL, &PASSWD, &SUDO,
 ];

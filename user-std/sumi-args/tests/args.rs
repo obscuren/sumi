@@ -122,6 +122,41 @@ fn missing_value_is_usage() {
     );
 }
 
+/// Ruling T5-C7: a tool that runs a command (`env`, `sudo`) reads its own flags only up to
+/// its first operand; that word and every one after it are the command's, flags and `--`
+/// included.
+#[test]
+fn until_operand_leaves_the_command_its_flags() {
+    let p = DEMO
+        .parse_until_operand(args(&["-a", "cmd", "-n", "5", "--help", "--"]))
+        .unwrap();
+    assert!(p.has("a"));
+    assert_eq!(p.value("n"), None);
+    assert_eq!(p.operands, ["cmd", "-n", "5", "--help", "--"]);
+    // Before the first operand it reads as `parse` does: a value, `--`, help, errors.
+    let p = DEMO
+        .parse_until_operand(args(&["-n", "-x", "--", "-a"]))
+        .unwrap();
+    assert_eq!(p.value("n"), Some("-x"));
+    assert_eq!(p.operands, ["-a"]);
+    assert_eq!(
+        DEMO.parse_until_operand(args(&["--help", "cmd"])),
+        Err(Usage::Help)
+    );
+    assert_eq!(
+        DEMO.parse_until_operand(args(&["-z", "cmd", "-z"])),
+        Err(Usage::Error("unknown option -z".into()))
+    );
+    // `-` is an operand, so it ends the flags too; no operand at all is no error.
+    assert_eq!(
+        DEMO.parse_until_operand(args(&["-", "-a"]))
+            .unwrap()
+            .operands,
+        ["-", "-a"]
+    );
+    assert!(DEMO.parse_until_operand(args(&["-b"])).unwrap().has("b"));
+}
+
 #[test]
 fn help_lists_flags() {
     let help = DEMO.help();
@@ -163,7 +198,7 @@ fn help_lists_flags() {
 /// flag of the spec is in the file under each of its names.
 #[test]
 fn completion_matches_parser() {
-    assert_eq!(specs::ALL.len(), 16);
+    assert_eq!(specs::ALL.len(), 27);
     for spec in specs::ALL {
         let file = spec.completion();
         let mut named = Vec::new();

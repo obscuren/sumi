@@ -166,15 +166,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
-name = "devctl"
-version = "0.1.0"
-dependencies = [
- "sumi-abi",
- "sumi-proto",
- "sumi-rt",
-]
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -342,16 +333,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "passwd"
-version = "0.1.0"
-dependencies = [
- "sumi-abi",
- "sumi-accounts",
- "sumi-proto",
- "sumi-rt",
-]
-
-[[package]]
 name = "password-hash"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -493,15 +474,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
-name = "sudo"
-version = "0.1.0"
-dependencies = [
- "sumi-abi",
- "sumi-proto",
- "sumi-rt",
-]
-
-[[package]]
 name = "sumi-abi"
 version = "0.1.0"
 
@@ -637,8 +609,10 @@ dependencies = [
 name = "tools"
 version = "0.1.0"
 dependencies = [
+ "consoled",
  "regex",
  "sumi-abi",
+ "sumi-accounts",
  "sumi-args",
  "sumi-proto",
  "sumi-rt",

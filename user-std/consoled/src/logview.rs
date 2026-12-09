@@ -18,6 +18,9 @@
 //!   front (the boot's included: ruling H9); zero when it comes to the front.
 //! - **Serving**: [`LogView::read`] answers `/svc/log`'s `READ` from the kept records, whoever
 //!   asks: one kernel reader serves every client (the kernel allows 16 in the system).
+//! - **Shared with `bootlog`** (plan 7e ruling L18): the table's row ([`row`]), the gap's
+//!   ([`gap_row`]) and the kernel tags' verdict ([`KernelTags`]) are pure functions, so
+//!   `bootlog` prints what this screen shows.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write;
@@ -147,7 +150,7 @@ pub struct LogView {
     /// kernel's sequences start at 0, so a first read that starts later missed records).
     expected: Option<u64>,
     filter: Filter,
-    kernel_tags: BTreeSet<String>,
+    kernel_tags: KernelTags,
     front: bool,
     unseen: u32,
 }
@@ -168,32 +171,69 @@ fn status_word(level: u8) -> Option<(&'static str, &'static str)> {
     }
 }
 
-impl Rec {
-    /// The record's table row, ended by `\r\n`; `color` adds the colour codes.
-    fn row(&self, color: bool) -> String {
-        let secs = self.time_ns / 1_000_000_000;
-        let millis = self.time_ns % 1_000_000_000 / 1_000_000;
-        let time = format!("{secs}.{millis:03}");
-        let tag = if self.forged {
-            format!("{}:{}", clean(&self.tag), self.pid)
+/// The table row of the record `view`, ended by `\r\n`: the time since boot, the tag (as
+/// `tag:pid` if `forged`: a process under a kernel tag, [`KernelTags`]), the text, and at
+/// [`STATUS_COLUMN`] the status word of `ok`, `warn` and `error` records. `color` adds the
+/// colour codes. Control characters in the tag and text show as `?`.
+pub fn row(view: &LogRecordView<'_>, forged: bool, color: bool) -> String {
+    let secs = view.time_ns / 1_000_000_000;
+    let millis = view.time_ns % 1_000_000_000 / 1_000_000;
+    let time = format!("{secs}.{millis:03}");
+    let tag = if forged {
+        format!("{}:{}", clean(view.tag), view.pid)
+    } else {
+        clean(view.tag)
+    };
+    let (dim, reset) = if color { (DIM, RESET) } else { ("", "") };
+    let mut row = format!("{dim}{time:>TIME_WIDTH$}{reset}  {tag:<TAG_WIDTH$} ");
+    row.push_str(&clean(view.text));
+    if let Some((code, word)) = status_word(view.level) {
+        let width = row_width(&row);
+        let pad = STATUS_COLUMN.saturating_sub(width).max(1);
+        row.extend(std::iter::repeat_n(' ', pad));
+        if color {
+            let _ = write!(row, "{code}{word}{reset}");
         } else {
-            clean(&self.tag)
-        };
-        let (dim, reset) = if color { (DIM, RESET) } else { ("", "") };
-        let mut row = format!("{dim}{time:>TIME_WIDTH$}{reset}  {tag:<TAG_WIDTH$} ");
-        row.push_str(&clean(&self.text));
-        if let Some((code, word)) = status_word(self.level) {
-            let width = row_width(&row);
-            let pad = STATUS_COLUMN.saturating_sub(width).max(1);
-            row.extend(std::iter::repeat_n(' ', pad));
-            if color {
-                let _ = write!(row, "{code}{word}{reset}");
-            } else {
-                row.push_str(word);
-            }
+            row.push_str(word);
         }
-        row.push_str("\r\n");
-        row
+    }
+    row.push_str("\r\n");
+    row
+}
+
+/// The tags the kernel logs under (ruling H10), learnt from the records as they are read:
+/// `kmain`, and every tag of a record of pid 0.
+#[derive(Debug, Default)]
+pub struct KernelTags(BTreeSet<String>);
+
+impl KernelTags {
+    /// Takes the next record, `view`, in order: whether it is a process's (pid ≠ 0) under a
+    /// kernel tag, to be shown as `tag:pid` so that a process cannot pass for the kernel.
+    pub fn forged(&mut self, view: &LogRecordView<'_>) -> bool {
+        if view.pid == 0 && self.0.len() < KERNEL_TAGS_MAX && view.tag.len() <= LOG_TAG_MAX {
+            self.0.insert(view.tag.to_owned());
+        }
+        view.pid != 0 && (view.tag == "kmain" || self.0.contains(view.tag))
+    }
+}
+
+impl Rec {
+    /// The record as the kernel's log gave it.
+    fn view(&self) -> LogRecordView<'_> {
+        LogRecordView {
+            seq: self.seq,
+            time_ns: self.time_ns,
+            pid: self.pid,
+            app: self.app,
+            level: self.level,
+            tag: &self.tag,
+            text: &self.text,
+        }
+    }
+
+    /// The record's table row ([`row`]), ended by `\r\n`; `color` adds the colour codes.
+    fn row(&self, color: bool) -> String {
+        row(&self.view(), self.forged, color)
     }
 }
 
@@ -216,9 +256,12 @@ fn row_width(row: &str) -> usize {
     width
 }
 
-fn gap_row(count: u64) -> String {
+/// The row for `count` records the log no longer had, ended by `\r\n`: `  N lines dropped`,
+/// dim if `color`.
+pub fn gap_row(count: u64, color: bool) -> String {
     let what = if count == 1 { "line" } else { "lines" };
-    format!("{DIM}  {count} {what} dropped{RESET}\r\n")
+    let (dim, reset) = if color { (DIM, RESET) } else { ("", "") };
+    format!("{dim}  {count} {what} dropped{reset}\r\n")
 }
 
 impl LogView {
@@ -230,7 +273,7 @@ impl LogView {
             records: 0,
             expected: Some(0),
             filter: Filter::All,
-            kernel_tags: BTreeSet::new(),
+            kernel_tags: KernelTags::default(),
             front: false,
             unseen: 0,
         }
@@ -296,20 +339,14 @@ impl LogView {
             && view.seq > expected
         {
             let count = view.seq - expected;
-            shown.push_str(&gap_row(count));
+            shown.push_str(&gap_row(count, true));
             self.add(Entry::Gap {
                 before: view.seq,
                 count,
             });
         }
         self.expected = Some(view.seq.saturating_add(1));
-        if view.pid == 0
-            && self.kernel_tags.len() < KERNEL_TAGS_MAX
-            && view.tag.len() <= LOG_TAG_MAX
-        {
-            self.kernel_tags.insert(view.tag.to_owned());
-        }
-        let forged = view.pid != 0 && (view.tag == "kmain" || self.kernel_tags.contains(view.tag));
+        let forged = self.kernel_tags.forged(view);
         let rec = Rec {
             seq: view.seq,
             time_ns: view.time_ns,
@@ -348,7 +385,7 @@ impl LogView {
             match entry {
                 Entry::Rec(r) if self.filter.shows(r.level) => out.push_str(&r.row(true)),
                 Entry::Rec(_) => {}
-                Entry::Gap { count, .. } => out.push_str(&gap_row(*count)),
+                Entry::Gap { count, .. } => out.push_str(&gap_row(*count, true)),
             }
         }
         out
@@ -386,15 +423,7 @@ impl LogView {
         let mut next = from_seq;
         for entry in self.entries.iter().skip(start) {
             let Entry::Rec(r) = entry else { continue };
-            let view = LogRecordView {
-                seq: r.seq,
-                time_ns: r.time_ns,
-                pid: r.pid,
-                app: r.app,
-                level: r.level,
-                tag: &r.tag,
-                text: &r.text,
-            };
+            let view = r.view();
             let size = view.size();
             if out.len() + size > limit {
                 break;

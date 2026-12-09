@@ -13,14 +13,12 @@ members = [
     "borrowtest",
     "checker",
     "consoled",
-    "devctl",
     "dispd",
     "fakebox",
     "fakelogin",
     "filler",
     "hello-std",
     "logind",
-    "passwd",
     "privd",
     "ramfsd",
     "rawcrash",
@@ -29,7 +27,6 @@ members = [
     "std-child",
     "std-rules",
     "stdfs",
-    "sudo",
     "sumi-args",
     "sumi-glyphs",
     "sumi-term",
@@ -64,7 +61,8 @@ panic = "abort"
 # they are built small: without symbols, optimised for size, as one unit each (2.3 MB for the
 # sixteen rather than 3.6 MB). The login boot's 512 MiB machine has little more than `ramfsd`'s
 # quarter for `filler` left over: 3.6 MB more ramdisk made `filler` stop at the machine's end
-# rather than its quota, and `stdfs after` find no room.
+# rather than its quota, and `stdfs after` find no room. Task 6's tools did so again: the login
+# boot now runs `ramfsd` with a smaller cap (ruling T6-NC1), and `ramfsd` logs the room left.
 [profile.release.package.tools]
 opt-level = "z"
 strip = "symbols"
