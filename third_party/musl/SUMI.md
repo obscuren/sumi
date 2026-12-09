@@ -89,13 +89,14 @@ A file `sumi/<dir>/<name>.c` stands for `src/<dir>/<name>`: it replaces both tha
 ## Checks
 
 - `no_raw_syscalls` (`musl::check`, in `cargo xtask musl` and every `cargo xtask test`):
-  `llvm-objdump -d` over `libc.a` finds no `syscall`, `sysenter` or `int $0x80`; `llvm-nm`
+  `llvm-objdump -d` over `libc.a` finds no `syscall`, `sysenter` or `int $0x80` in any of
+  its members (it must disassemble as many objects as `llvm-ar t` lists); `llvm-nm`
   finds `__sumi_syscall` called (263 objects) and `malloc` and `__libc_start_main` defined;
   the installed headers compile a probe (`size_t` is `unsigned long`, Linux numbers).
   Invariant T5 in `docs/invariants.md`.
 - Host tests in `xtask/src/musl.rs`: `musl_sources_select_arch_overrides`,
   `alltypes_generated`, `syscall_h_also_defines_sys_names`,
-  `raw_syscalls_are_found_in_a_disassembly`.
+  `raw_syscalls_are_found_in_a_disassembly`, `no_raw_syscalls_scans_every_member`.
 
 To see that this folder is the release plus the changes above:
 

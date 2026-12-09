@@ -494,6 +494,23 @@ pub fn raw_syscalls(dump: &str) -> Vec<String> {
     found
 }
 
+/// How many objects `dump` (`llvm-objdump -d` of an archive) disassembled: exactly as many as
+/// the archive has members (`members`, its `llvm-ar t` listing, one a line), or an error. A
+/// member objdump skipped would be one `no_raw_syscalls` never looked at.
+pub fn scanned_all(dump: &str, members: &str) -> Result<usize, String> {
+    let objects = dump
+        .lines()
+        .filter(|l| l.ends_with("file format elf64-x86-64"))
+        .count();
+    let listed = members.lines().filter(|l| !l.trim().is_empty()).count();
+    if objects != listed {
+        return Err(format!(
+            "no_raw_syscalls: llvm-objdump disassembled {objects} of libc.a's {listed} members"
+        ));
+    }
+    Ok(objects)
+}
+
 /// Checks a built `libc.a`: `no_raw_syscalls` (invariant T5), that it calls
 /// `__sumi_syscall`, and that it defines `malloc` and `__libc_start_main`. A summary if so.
 pub fn check(sysroot: &Sysroot) -> Result<String, String> {
@@ -503,10 +520,8 @@ pub fn check(sysroot: &Sysroot) -> Result<String, String> {
             .args(["-d", "--no-show-raw-insn"])
             .arg(&sysroot.libc),
     )?;
-    let objects = dump
-        .lines()
-        .filter(|l| l.ends_with("file format elf64-x86-64"))
-        .count();
+    let members = output(Command::new(&tools.ar).arg("t").arg(&sysroot.libc))?;
+    let objects = scanned_all(&dump, &members)?;
     let raw = raw_syscalls(&dump);
     if !raw.is_empty() {
         return Err(format!(
@@ -678,5 +693,17 @@ mod tests {
             ]
         );
         let _ = Path::new("");
+    }
+
+    /// Final review F-M6: `no_raw_syscalls` holds only if every member of `libc.a` was
+    /// disassembled.
+    #[test]
+    fn no_raw_syscalls_scans_every_member() {
+        let dump = "\nlibc.a(src_a.o):\tfile format elf64-x86-64\n\nDisassembly of section .text:\n\nlibc.a(src_b.o):\tfile format elf64-x86-64\n";
+        assert_eq!(scanned_all(dump, "src_a.o\nsrc_b.o\n"), Ok(2));
+        let e = scanned_all(dump, "src_a.o\nsrc_b.o\nsrc_c.o\n").unwrap_err();
+        assert!(e.contains("2 of libc.a's 3 members"), "{e}");
+        assert!(scanned_all("", "src_a.o\n").is_err());
+        assert!(scanned_all(dump, "src_a.o\n").is_err());
     }
 }
