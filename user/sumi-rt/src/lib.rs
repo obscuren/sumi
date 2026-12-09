@@ -12,6 +12,10 @@
 //! linked with `user.ld` (xtask passes it), non-PIE. A program that wants `Vec`, `Box` and the
 //! like declares `extern crate alloc;`.
 //!
+//! **Feature `no-entry`**, for C programs (`user-std/sumi-posix`, plan 7.5 ruling 75-L5): as
+//! without features, but without `_start`: the C start file in `sumi-posix` is the entry point,
+//! and C's `main` is not this crate's Rust `main`.
+//!
 //! **Feature `std`**, for programs built with the `std` toolchain (`user-std/`): `std` has the
 //! process's entry point, panic handler and heap, so this crate leaves out `_start`, its panic
 //! handler, `heap` (the `#[global_allocator]`) and its out-of-memory exit. A process has one
@@ -42,7 +46,7 @@ pub mod vm;
 
 pub use call::call;
 
-#[cfg(not(feature = "std"))]
+#[cfg(not(any(feature = "std", feature = "no-entry")))]
 use core::arch::naked_asm;
 
 #[cfg(not(feature = "std"))]
@@ -57,10 +61,11 @@ pub use sumi_sys::*;
 
 /// Process entry point. The kernel enters it with a 16-byte-aligned stack and no return address;
 /// clearing `rbp` ends frame-pointer walks, and the `call` gives `start` the ABI's alignment.
+/// Left out under feature `no-entry` (C programs: `sumi-posix` has the entry point).
 ///
 /// # Safety
 /// Only the kernel may jump here, once, at process start.
-#[cfg(not(feature = "std"))]
+#[cfg(not(any(feature = "std", feature = "no-entry")))]
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start() -> ! {
@@ -73,7 +78,7 @@ pub unsafe extern "C" fn _start() -> ! {
     )
 }
 
-#[cfg(not(feature = "std"))]
+#[cfg(not(any(feature = "std", feature = "no-entry")))]
 extern "C" fn start() -> ! {
     unsafe extern "Rust" {
         /// The program's `main`, defined with `#[unsafe(no_mangle)]` by the binary.

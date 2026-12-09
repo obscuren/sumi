@@ -1,6 +1,7 @@
 //! Build and run orchestration for Sumi: `cargo xtask <build|run|test|ktest|screenshot|musl|doctor>`.
 
 mod accounts;
+mod c;
 mod completions;
 mod doctor;
 mod image;
@@ -2140,6 +2141,35 @@ const FUDE_SHELL: &[qemu::Step] = &[
         tag: "checker",
         text: "sl.out: slept",
     },
+    // Plan 7.5 Task 2: the first C program, musl over `sumi-posix`. It prints its arguments
+    // and a thread-local variable (7 + argc: musl found `PT_TLS` through `AT_PHDR`), reads
+    // `/boot/etc/console.conf` through stdio, mallocs and frees 4 MiB (`mmap`, `munmap`),
+    // writes `/tmp/c.out` and exits 3.
+    qemu::Step::Type("chello x; echo $? > /tmp/chello.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "c.out: chello wrote this; console.conf read; sum 180",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "chello.out: 3",
+    },
+    qemu::Step::Type("chello x > /tmp/chello2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "chello2.out: chello  argc 2 argv[1] x tls 9",
+    },
+    // `SUMI_POSIX_TRACE=1`: each call number on stderr once (the list is in Task 2's report);
+    // `arch_prctl` (158) is musl's first. An unknown call's line fails the boot (fail-on).
+    qemu::Step::Type("SUMI_POSIX_TRACE=1 chello x 2> /tmp/trace.out > /tmp/chello3.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "trace.out: sumi-posix: call 158",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "trace.out: sumi-posix: call 231",
+    },
     // Ruling L20: 7d's restart case typed into Fude by `shelltest` (in `admin`: the policy asks
     // for the password in `dispd`'s box, which takes the keys of screen 2). `checker` reads the
     // file on its own time, so its line may come before `devd`'s and `dispd`'s: an `Await`.
@@ -2455,6 +2485,8 @@ const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("", "cannot start "),
     ("", "gave up on "),
     ("", "killed by #"),
+    // A C program's call `sumi-posix` does not answer (plan 7.5 Task 2), as its stderr shows.
+    ("", "sumi-posix: no syscall"),
     // brush's words for Fude itself not starting from a session (Task 3b). Only `fude`: a step
     // may check another command's refusal on purpose (Task 3b M6).
     ("checker", "failed to execute command 'fude'"),
@@ -3117,6 +3149,23 @@ fn user_std_host_tests(root: &Path, cargo: &str) -> Result<bool, String> {
         .args(["--target-dir", "target/user-std-host"])
         .status()
         .map_err(|e| format!("failed to run cargo test for user-std: {e}"))?;
+    if !status.success() {
+        return Ok(false);
+    }
+    // `sumi-posix` is no default member (it is built for Sumi on its own: ruling 75-L6), so
+    // its host tests are asked for by name.
+    let status = std::process::Command::new(cargo)
+        .current_dir(root)
+        .args([
+            "test",
+            "--manifest-path",
+            "user-std/Cargo.toml",
+            "-p",
+            "sumi-posix",
+        ])
+        .args(["--target-dir", "target/user-std-host"])
+        .status()
+        .map_err(|e| format!("failed to run cargo test for sumi-posix: {e}"))?;
     Ok(status.success())
 }
 

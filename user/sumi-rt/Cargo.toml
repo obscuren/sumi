@@ -25,3 +25,7 @@ linked_list_allocator = { version = "0.10.6", default-features = false }
 # For programs built with the `std` toolchain (`user-std/`): `std` has the entry point, the
 # panic handler and the heap (see the crate's documentation).
 std = []
+# For C programs (`sumi-posix`, plan 7.5 ruling 75-L5): everything a `no_std` program gets (the
+# heap, the panic handler, `bootstrap`, `vm`, `ns`, `file`) but the entry point: `sumi-posix`
+# has its own `_start`, which calls musl's `__libc_start_main`, not a Rust `main`.
+no-entry = []

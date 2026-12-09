@@ -29,6 +29,7 @@ members = [
     "stdfs",
     "sumi-args",
     "sumi-glyphs",
+    "sumi-posix",
     "sumi-term",
     "termtest",
     "tools",
