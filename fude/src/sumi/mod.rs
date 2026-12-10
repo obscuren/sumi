@@ -96,11 +96,12 @@ pub const INTERPRETER_STACK: usize = 16 << 20;
 ///
 /// This bounds one chain of calls, on one thread, not the shell's threads together: what a
 /// thread touched stays paid until it is joined (the interpreter's and the background runtime's
-/// `fude-jobs` never are: each hands its stack back once a deep command is over,
-/// [`crate::stack`], phase 7.5b Task 9), and each pipeline stage counts from its parent's depth,
-/// so several runaway stages at once would pass the session's budget (six do in the fude-start
-/// boot; four at the cap were measured to fit). The session's budget is kept by a second check,
-/// of its room at every call ([`crate::tasks::CALL_HEADROOM`], review I-1 of Task 3).
+/// `fude-jobs` never are: each hands its stack back once a deep command is over and no task
+/// is live on it, [`crate::stack`], phase 7.5b Task 9), and each pipeline stage counts from
+/// its parent's depth, so several runaway stages at once would pass the session's budget (six
+/// do in the fude-start boot; four at the cap were measured to fit). The session's budget is
+/// kept by a second check, of its room at every call ([`crate::tasks::CALL_HEADROOM`], review
+/// I-1 of Task 3).
 pub const FUNCTION_DEPTH_MAX: usize = 400;
 
 /// The environment variable that names the job the shell is in front as (ruling L12).

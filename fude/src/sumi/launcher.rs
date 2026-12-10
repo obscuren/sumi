@@ -1187,8 +1187,9 @@ impl<S: Spawner> crate::backend::LineHooks for Launcher<S> {
         crate::tasks::join_ended();
         // This thread, the interpreter's, is never joined: if a function of the line went
         // deep, it hands the stack it touched back here, where the line is over and the
-        // thread is shallow again (phase 7.5b Task 9).
-        crate::stack::settle();
+        // thread is shallow again (phase 7.5b Task 9); not while a run of the `prompt`
+        // function is still live on it (`crate::stack`).
+        let _ = crate::stack::settle();
     }
 
     fn after_read(&self) {

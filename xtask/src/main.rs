@@ -2534,7 +2534,9 @@ const KILLED_AT_TOUCH: &str = ": killed: ";
 /// through back, on its main thread and on a thread, and is charged that much less (Task 9,
 /// `stacktest giveback`: invariant M8); Fude's two long-lived threads do the same after a
 /// deep run, so the session is charged what it was before, within 64 frames (Task 9: P3; the
-/// session's use is read from `$FUDE_SESSION_KIB`); a runaway shell function on the
+/// session's use is read from `$FUDE_SESSION_KIB`); the background runtime's thread hands
+/// nothing back while a task waits deep on it though another ends, and hands the stack back
+/// when that task has ended (Task 9 fix round 1, review I-1: P3); a runaway shell function on the
 /// interpreter, in the background and in six pipeline stages at once fails its command, never
 /// Fude (review I-1, invariant P3); and a thread with the largest stack `std` gives, 256 MiB
 /// (an object past `STACK_MAX`, pre-flight A11), recursing through it passes its pipeline's
@@ -2640,17 +2642,63 @@ const FUDE_START: &[qemu::Step] = &[
         text: "r2.out: error: maximum function call depth exceeded",
     },
     // Task 9: both runs are over, and each thread handed its stack back (the background
-    // runtime's as its task ended, the interpreter's at this prompt): the session is charged
-    // what it was at the note, within 64 frames (256 KiB: what each keeps below its stack
-    // pointer, and a little heap). Before, the two stacks' 13 MiB stayed charged for the
-    // session's life.
+    // runtime's as its task ended, the last one live there; the interpreter's at this
+    // prompt): the session is charged what it was at the note, within 64 frames (256 KiB:
+    // what each keeps below its stack pointer, and a little heap). Before, the two stacks'
+    // 13 MiB stayed charged for the session's life. A `$FUDE_SESSION_KIB` that reads as
+    // nothing here leaves the line without its number, which fails the step (review m-3).
     qemu::Step::Type(
-        "b=$FUDE_SESSION_KIB; echo \"kept $(( b > a ? b - a : 0 )) KiB: $a to $b\" > /tmp/back.out\n",
+        "b=$FUDE_SESSION_KIB; echo \"kept ${b:+$(( b > a ? b - a : 0 ))} KiB: $a to $b\" > /tmp/back.out\n",
     ),
     qemu::Step::ExpectAtMost {
         tag: "checker",
         text: "back.out: kept",
         max: 256,
+        warn: None,
+    },
+    // Task 9 fix round 1 (review I-1, invariant P3): the background runtime's thread hands
+    // nothing back while a task is live on it. `h` nests 300 deep in a background task and
+    // waits there for a program (a second Fude, which says when it runs and then waits for
+    // `/tmp/go`): the task holds no stack while it waits, but its next turn goes down its
+    // whole depth again, entering no function, so with no room check.
+    qemu::Step::Type(
+        "h() { ((++n<300)) && h || fude -c 'echo d>/tmp/h.out; until [ -e /tmp/go ]; do sleep 1; done'; }; h &\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "h.out: d",
+    },
+    // A second background task runs and ends while `h` waits (it says when it runs; the line
+    // after it takes seconds to type, the task's end none): the session is charged no less
+    // for it. Before the fix that task's end handed `h`'s stack back from under it, 300
+    // levels (measured with the old rule put back: `gave 4128 KiB: 15388 to 11260`, and the step failed), which
+    // `h`'s next turn would then have charged again whatever the session had left. Under
+    // 1 MiB: the waiting Fude's `sleep` may be between two runs at either reading. With no
+    // number at `c` the line has none.
+    qemu::Step::Type("c=$FUDE_SESSION_KIB; echo up > /tmp/up.out &\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "up.out: up",
+    },
+    qemu::Step::Type(
+        "d=$FUDE_SESSION_KIB; echo \"gave ${c:+$(( c > d ? c - d : 0 ))} KiB: $c to $d\" > /tmp/gave.out\n",
+    ),
+    qemu::Step::ExpectAtMost {
+        tag: "checker",
+        text: "gave.out: gave",
+        max: 1024,
+        warn: None,
+    },
+    // `h` ends, the last task live on its thread: now the stack goes back, and the session
+    // is charged what it was before `h` (`b`), within 1 MiB (the heap `h`'s shape of call
+    // grew; a stack kept would be 4 MiB). So the rule delays the hand-back, and loses none.
+    qemu::Step::Type(
+        ": > /tmp/go; wait; e=$FUDE_SESSION_KIB; echo \"left ${e:+$(( e > b ? e - b : 0 ))} KiB: $b to $e\" > /tmp/left.out\n",
+    ),
+    qemu::Step::ExpectAtMost {
+        tag: "checker",
+        text: "left.out: left",
+        max: 1024,
         warn: None,
     },
     // Then in six pipeline stages at once, each on a task thread of its own: each chain
@@ -2670,9 +2718,10 @@ const FUDE_START: &[qemu::Step] = &[
     },
     // The shell answers, and the stacks of the steps above are back with the system: what
     // the session is charged now is its start and the shell's heap, which grew with six
-    // chains at once and does not shrink (measured: 17 476 KiB). Under 23 000 KiB (5 750 of
-    // the session's 12 185 frames) the program of the next step has its pipeline's whole
-    // budget, 6 092 frames, to run through before the session's is reached.
+    // chains at once and does not shrink (measured: 18 940 KiB; 17 476 before the `h` step
+    // was put before them). Under 23 000 KiB (5 750 of the session's 12 185 frames) the
+    // program of the next step has its pipeline's whole budget, 6 092 frames, to run
+    // through before the session's is reached.
     qemu::Step::Type("echo \"alive at $FUDE_SESSION_KIB KiB\" > /tmp/alive.out\n"),
     qemu::Step::ExpectAtMost {
         tag: "checker",

@@ -1,10 +1,20 @@
 //! When a thread hands its stack back (phase 7.5b Task 9): the threshold logic of
-//! `fude::stack`, on the host. Whether the pages really go back is the Sumi boot's
-//! (`fude-start`).
+//! `fude::stack` and its rule for tasks that share a thread, on the host. Whether the pages
+//! really go back is the Sumi boot's (`fude-start`).
+
+mod common;
 
 use std::cell::Cell;
+use std::io;
+use std::sync::Mutex;
+use std::time::Duration;
 
-use fude::stack::{DEEP_BYTES, KEEP_BYTES, LowWater, settle_task_with, settle_with};
+use brush_core::extensions::TaskSpawner as _;
+use fude::stack::{
+    DEEP_BYTES, KEEP_BYTES, LowWater, counted, counted_beside, handed_back, live_tasks, settle,
+    settle_with,
+};
+use fude::tasks::{ThreadSpawner, Threads};
 
 /// Where a thread rests in these tests: any address with room below it.
 const REST: usize = 0x7000_0000;
@@ -69,80 +79,255 @@ fn settling_hands_back_only_after_a_deep_call() {
     let mark = LowWater::new();
     let given = Cell::new(0);
     let give = || given.set(given.get() + 1);
-    settle_with(&mark, REST, give);
+    assert!(!settle_with(&mark, 0, REST, give));
     assert_eq!(given.get(), 0, "nothing was called");
     mark.note(REST - 4096);
-    settle_with(&mark, REST, give);
+    assert!(!settle_with(&mark, 0, REST, give));
     assert_eq!(given.get(), 0, "a shallow call");
     mark.note(REST - 4 * DEEP_BYTES);
-    settle_with(&mark, REST, give);
+    assert!(settle_with(&mark, 0, REST, give));
     assert_eq!(given.get(), 1, "a deep call");
-    settle_with(&mark, REST, give);
+    assert!(!settle_with(&mark, 0, REST, give));
     assert_eq!(given.get(), 1, "once for one command");
 }
 
 #[test]
+fn nothing_is_handed_back_while_another_task_is_live() {
+    // Two tasks share a thread. One went deep and waits (a future that waits holds no
+    // stack; polled again it goes as deep as before, entering no function, so no room check
+    // sees it). The other ends meanwhile: nothing is handed back, or the waiting task's
+    // next turn would touch its whole depth afresh, with no check of the session's room
+    // (review I-1 of Task 9).
+    let mark = LowWater::new();
+    let given = Cell::new(0);
+    let give = || given.set(given.get() + 1);
+    mark.note(REST - 4 * DEEP_BYTES);
+    assert!(!settle_with(&mark, 1, REST, give));
+    assert_eq!(given.get(), 0, "a deep task is still live: its stack stays");
+    assert!(!settle_with(&mark, 2, REST, give));
+    assert_eq!(given.get(), 0, "two are");
+    // The last one has ended: the thread is idle, and the mark was kept for this.
+    assert!(settle_with(&mark, 0, REST, give));
+    assert_eq!(given.get(), 1, "the last task's end hands the stack back");
+    assert!(!settle_with(&mark, 0, REST, give));
+    assert_eq!(given.get(), 1, "once");
+}
+
+/// A call entered deep below the caller, as a shell function nested many levels is: noted
+/// on the calling thread's mark ([`fude::stack::note_call`]).
+#[inline(never)]
+fn call_deep() {
+    #[inline(never)]
+    fn down(levels: usize) {
+        let frame = std::hint::black_box([0u8; 4096]);
+        if levels == 0 {
+            fude::stack::note_call();
+        } else {
+            down(levels - 1);
+        }
+        std::hint::black_box(&frame);
+    }
+    down(2 * DEEP_BYTES / 4096);
+}
+
+/// Runs `test` on a thread of its own, on a runtime of one thread, as both of Fude's are on
+/// Sumi: the thread's count of tasks and of hand-backs starts at nothing.
+fn on_one_thread<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn a_task_that_ends_alone_hands_back_once() {
-    let mark = LowWater::new();
-    let given = Cell::new(0);
-    let give = || given.set(given.get() + 1);
-    settle_task_with(&mark, 0, REST, give);
-    assert_eq!(given.get(), 0, "nothing was called");
-    mark.note(REST - 4 * DEEP_BYTES);
-    settle_task_with(&mark, 0, REST, give);
-    assert_eq!(given.get(), 1, "a deep task ended");
-    settle_task_with(&mark, 0, REST, give);
-    assert_eq!(given.get(), 1, "the mark started again");
+    on_one_thread(|| async {
+        tokio::spawn(counted(async {})).await.unwrap();
+        assert_eq!(handed_back(), 0, "nothing was called");
+        tokio::spawn(counted(async { call_deep() })).await.unwrap();
+        assert_eq!(handed_back(), 1, "a deep task ended");
+        tokio::spawn(counted(async {})).await.unwrap();
+        assert_eq!(handed_back(), 1, "the mark started again");
+        assert_eq!(live_tasks(), 0);
+    });
 }
 
 #[test]
-fn a_deep_task_that_outlives_another_still_hands_back() {
-    // Two tasks share the background runtime's thread. One went deep and waits (a future
-    // that waits holds no stack; polled again it goes as deep as before, entering no new
-    // function, so noting nothing). The other ends meanwhile: the stack below is dead and
-    // goes back, but the mark stays, because a task that may go as deep again is live.
-    let mark = LowWater::new();
-    let given = Cell::new(0);
-    let give = || given.set(given.get() + 1);
-    mark.note(REST - 4 * DEEP_BYTES);
-    settle_task_with(&mark, 1, REST, give);
-    assert_eq!(
-        given.get(),
-        1,
-        "the other task ended: what is below is dead"
-    );
-    // The deep task ran on, touched its depth again, and ends, the last one live.
-    settle_task_with(&mark, 0, REST, give);
-    assert_eq!(
-        given.get(),
-        2,
-        "the deep task's own end hands its stack back"
-    );
-    // Now the thread is idle and the mark starts again.
-    settle_task_with(&mark, 0, REST, give);
-    assert_eq!(given.get(), 2);
-    // Shallow tasks beside a shallow live one hand nothing back.
-    mark.note(REST - 4096);
-    settle_task_with(&mark, 3, REST, give);
-    settle_task_with(&mark, 0, REST, give);
-    assert_eq!(given.get(), 2);
+fn a_task_that_waits_deep_keeps_the_stack_until_it_ends() {
+    // The review's case: `f() { ((++n < 350)) && f || sleep 3; }; f &`, then `true &`.
+    on_one_thread(|| async {
+        let (go, gone) = tokio::sync::oneshot::channel::<()>();
+        let deep = tokio::spawn(counted(async move {
+            call_deep();
+            let _ = gone.await;
+        }));
+        tokio::task::yield_now().await;
+        assert_eq!(live_tasks(), 1, "the deep task waits");
+        // Other tasks begin and end beside it, shallow and deep: the thread keeps its stack.
+        tokio::spawn(counted(async {})).await.unwrap();
+        assert_eq!(handed_back(), 0, "a task ended under a deep one that waits");
+        tokio::spawn(counted(async { call_deep() })).await.unwrap();
+        assert_eq!(handed_back(), 0, "a deep one did");
+        assert_eq!(live_tasks(), 1);
+        // The deep task ends, the last one live: now the stack goes back, once.
+        go.send(()).unwrap();
+        deep.await.unwrap();
+        assert_eq!(live_tasks(), 0);
+        assert_eq!(handed_back(), 1, "the last task's end hands the stack back");
+    });
 }
 
 #[test]
-fn live_tasks_are_counted_on_their_thread() {
-    // On a thread of its own: the count is the thread's.
-    std::thread::spawn(|| {
-        assert_eq!(fude::stack::live_tasks(), 0);
-        let a = fude::stack::task();
-        let b = fude::stack::task();
-        assert_eq!(fude::stack::live_tasks(), 2);
-        drop(a);
-        assert_eq!(fude::stack::live_tasks(), 1);
-        drop(b);
-        assert_eq!(fude::stack::live_tasks(), 0);
-    })
-    .join()
-    .unwrap();
+fn a_task_dropped_half_way_is_over() {
+    on_one_thread(|| async {
+        let deep = tokio::spawn(counted(async {
+            call_deep();
+            std::future::pending::<()>().await;
+        }));
+        tokio::task::yield_now().await;
+        assert_eq!((live_tasks(), handed_back()), (1, 0));
+        deep.abort();
+        assert!(deep.await.unwrap_err().is_cancelled());
+        assert_eq!((live_tasks(), handed_back()), (0, 1));
+    });
+}
+
+#[test]
+fn a_task_is_counted_from_its_first_turn() {
+    on_one_thread(|| async {
+        // Not yet run, it has touched nothing: it holds no hand-back up.
+        let waiting = tokio::spawn(counted(async {}));
+        assert_eq!(live_tasks(), 0);
+        waiting.await.unwrap();
+        let unpolled = counted(std::future::pending::<()>());
+        drop(unpolled);
+        assert_eq!(live_tasks(), 0, "one that never ran ends uncounted");
+    });
+}
+
+#[test]
+fn the_prompt_hands_nothing_back_under_a_task_beside_it() {
+    // The interpreter's thread: its own work, which settles at each prompt, and beside it
+    // a run of the `prompt` function that is still live (cut short, or its output closed).
+    on_one_thread(|| async {
+        let (go, gone) = tokio::sync::oneshot::channel::<()>();
+        let beside = tokio::spawn(counted_beside(async move {
+            call_deep();
+            let _ = gone.await;
+        }));
+        tokio::task::yield_now().await;
+        assert_eq!(live_tasks(), 1);
+        assert!(!settle(), "a prompt while the run waits deep");
+        assert_eq!(handed_back(), 0);
+        // Its end hands nothing back: the thread's own work may be deep just then.
+        go.send(()).unwrap();
+        beside.await.unwrap();
+        assert_eq!((live_tasks(), handed_back()), (0, 0));
+        // The next prompt does; the mark was kept for it.
+        assert!(settle(), "the next prompt");
+        assert_eq!(handed_back(), 1);
+        assert!(!settle(), "once");
+    });
+}
+
+#[test]
+fn the_prompt_hands_back_with_nothing_beside_it() {
+    on_one_thread(|| async {
+        assert!(!settle(), "nothing was called");
+        call_deep();
+        assert!(settle(), "a deep command is over");
+        assert!(!settle());
+        assert_eq!(handed_back(), 1);
+    });
+}
+
+/// Threads with a background runtime of their own, so that no other test's tasks run on it.
+#[derive(Clone, Copy, Default)]
+struct Own;
+
+impl Threads for Own {
+    fn start(name: &str, stack: usize, body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .stack_size(stack)
+            .spawn(body)
+            .map(drop)
+    }
+
+    fn background() -> &'static Mutex<Option<tokio::runtime::Handle>> {
+        static BACKGROUND: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
+        &BACKGROUND
+    }
+}
+
+#[test]
+fn the_background_runtime_keeps_its_stack_under_a_task_that_waits_deep() {
+    // The same through Fude's spawner, on its background runtime's thread (`fude-jobs`):
+    // what `&` runs on. Each probe is a task there itself, and says what its thread counts.
+    on_one_thread(|| async {
+        let spawner = ThreadSpawner::<Own>::default();
+        let probe = || async { (live_tasks(), handed_back()) };
+        let (go, gone) = tokio::sync::oneshot::channel::<()>();
+        let deep = spawner.spawn(async move {
+            call_deep();
+            let _ = gone.await;
+        });
+        assert_eq!(
+            spawner.spawn(probe()).await.unwrap(),
+            (2, 0),
+            "the deep task waits; the probe runs beside it"
+        );
+        assert_eq!(
+            spawner.spawn(probe()).await.unwrap(),
+            (2, 0),
+            "the first probe ended under the deep task: nothing went back"
+        );
+        go.send(()).unwrap();
+        deep.await.unwrap();
+        assert_eq!(
+            spawner.spawn(probe()).await.unwrap(),
+            (1, 1),
+            "the deep task ended last: the stack went back, once"
+        );
+    });
+}
+
+#[test]
+fn a_cut_short_capture_is_live_on_its_thread_until_it_is_dropped() {
+    // A run of the `prompt` function (or a peek) that is cut short is dropped only at the
+    // runtime's next turn, after the capture has returned: the prompt that follows at once
+    // must find it counted.
+    on_one_thread(|| async {
+        let shell = common::shell().await;
+        let shell = shell.lock().await;
+        let c = fude::capture::capture(
+            &shell,
+            "sleep 20",
+            20,
+            Duration::from_millis(200),
+            false,
+            None,
+        )
+        .await;
+        assert!(c.timed_out);
+        assert_eq!(live_tasks(), 1, "the run is still there");
+        assert!(!settle());
+        for _ in 0..100 {
+            if live_tasks() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(live_tasks(), 0, "dropped at the runtime's next turn");
+    });
 }
 
 #[test]
@@ -174,5 +359,5 @@ fn a_real_stack_is_noted_and_settled() {
     down(2, &mark);
     assert!(!mark.take_deep(fude::stack::stack_pointer()));
     fude::stack::note_call();
-    fude::stack::settle();
+    let _ = settle();
 }

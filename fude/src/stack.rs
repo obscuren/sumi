@@ -16,27 +16,48 @@
 //! patch 13). Recursion through functions is what takes a shell's stack deep, and it is what
 //! the depth cap bounds. No call, no mark, no system call.
 //!
-//! **When it hands back:** where the thread is shallow again and the command is over: the
-//! interpreter's thread at each prompt ([`settle`]), the background runtime's as each of
-//! its tasks ends ([`task`]). If the mark is more than [`DEEP_BYTES`] below the stack
-//! pointer there, everything below [`KEEP_BYTES`] under the stack pointer goes back. Only
-//! what lies below a thread's stack pointer is ever given back, so nothing a running
-//! function uses can be lost, wherever this is called; calling it where the thread is
-//! shallow is what makes it worth a system call.
+//! **When it hands back:** where the thread is shallow again, the command is over, and
+//! nothing that may still be deep will run on the thread again (below): the interpreter's
+//! thread at each prompt ([`settle`]), the background runtime's as the last of its live
+//! tasks ends ([`counted`]). If the mark is more than [`DEEP_BYTES`] below the stack
+//! pointer there, everything below [`KEEP_BYTES`] under the stack pointer goes back.
 //!
-//! **Several tasks on one thread.** The background runtime runs its tasks in turns on its
-//! one thread. A task that waits holds no stack (its state is in its future, on the heap),
-//! but when it runs again its nested calls are polled down to the depth they had, with no
-//! function entered anew, so nothing is noted. So while another task is live the mark is
-//! kept when a task ends (the stack below is handed back all the same: it is dead, and a
-//! task that goes down again touches fresh pages), and the mark starts again only when the
-//! last live task ends: a deep task that outlives a shallow one still hands its stack back
-//! at its own end.
+//! **Never under a task that waits.** Only what lies below a thread's stack pointer is ever
+//! given back, so no data can be lost. But a task that waits (for a program it started,
+//! say) deep in a recursion holds no stack while it waits (its state is in its future, on
+//! the heap), and when it runs again it is polled down to the depth it had, touching every
+//! page on the way, with no function entered anew: so no room check
+//! (`crate::tasks::room_for_call`) stands before those touches. While the pages are still
+//! there that costs nothing. Had they been handed back meanwhile, the task would charge its
+//! whole depth again, about 2 000 frames at the depth cap, against a session that may have
+//! no such room left: the touch that kills the shell (review I-1 of Task 9). So every
+//! future that runs in turns with others on one of the two threads is *counted* on it from
+//! its first turn to its end ([`counted`], [`counted_beside`], [`live_tasks`]), and **a
+//! thread hands nothing back while a counted task is live on it**; the mark is kept, and
+//! the hand-back comes when the last one has ended. The cost: a background task that lives long delays
+//! its thread's hand-back until it ends, which is never worse than before Task 9, when no
+//! stack ever went back.
+//!
+//! - The background runtime's thread runs nothing but counted tasks (`ThreadSpawner::spawn`
+//!   wraps each in [`counted`]; its own future waits for ever, shallow): the end of the last
+//!   live one is where it hands back.
+//! - The interpreter's thread runs the shell's one main future, which reads a line and runs
+//!   it, one after the other: at the prompt nothing of the last line is left (a foreground
+//!   program stopped with Ctrl+Z does not keep its function waiting: brush's wait returns
+//!   `Stopped` and the function runs on; `fg` waits for the program anew, from the top).
+//!   A function that is a stage of a pipeline runs on a task thread of its own. The one
+//!   other kind of future on its runtime is a run of `crate::capture` (the user's `prompt`
+//!   function, a peek), which can outlive the capture it was started for: cut short, it is
+//!   dropped only at the runtime's next turn, and one that closed its output early runs on.
+//!   It is counted with [`counted_beside`], whose end hands nothing back (the main future
+//!   may be deep in a command just then); the next prompt does.
 //!
 //! The session's room is larger afterwards, which is all the two checks of a function call
 //! see (the room check and the depth cap, `crate::tasks`): both hold as before.
 
 use std::cell::Cell;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 /// How far below where a thread settles a function call must have been entered for the
 /// thread to hand its stack back: 256 KiB, 64 pages. A level of function nesting takes
@@ -76,19 +97,11 @@ impl LowWater {
     }
 
     /// Whether a call was entered more than [`DEEP_BYTES`] below `sp`, where the thread is
-    /// now, since the mark last started. The mark stays.
-    #[must_use]
-    pub fn deep(&self, sp: usize) -> bool {
-        let low = self.low.get();
-        low != usize::MAX && sp.saturating_sub(low) > DEEP_BYTES
-    }
-
-    /// [`deep`](Self::deep), and the mark starts again from nothing.
+    /// now, since the last time this was asked. The mark starts again from nothing.
     #[must_use]
     pub fn take_deep(&self, sp: usize) -> bool {
-        let deep = self.deep(sp);
-        self.low.set(usize::MAX);
-        deep
+        let low = self.low.replace(usize::MAX);
+        low != usize::MAX && sp.saturating_sub(low) > DEEP_BYTES
     }
 }
 
@@ -99,10 +112,13 @@ impl Default for LowWater {
 }
 
 thread_local! {
-    /// How deep this thread's function calls went since it last settled.
+    /// How deep this thread's function calls went since it last handed its stack back (or
+    /// found it shallow, with no counted task live).
     static MARK: LowWater = const { LowWater::new() };
-    /// The background tasks that have begun on this thread and not ended ([`task`]).
+    /// The counted tasks that have begun on this thread and not ended ([`live_tasks`]).
     static LIVE: Cell<usize> = const { Cell::new(0) };
+    /// How often this thread handed its stack back ([`handed_back`]).
+    static HANDED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The calling thread's stack pointer, near enough: the address of a local of this call.
@@ -120,71 +136,138 @@ pub fn note_call() {
     MARK.with(|mark| mark.note(sp));
 }
 
-/// Called where the calling thread is shallow and its command is over: if a function call
-/// went deep since the last time ([`LowWater::take_deep`]), hands the stack below
-/// [`KEEP_BYTES`] under the stack pointer back to the system. On the host nothing is handed
-/// back.
-pub fn settle() {
+/// Called on a thread that is shallow, with its command over: the interpreter's, at the
+/// prompt. If no counted task is live on the thread and a function call went deep since the
+/// mark started, hands the stack below [`KEEP_BYTES`] under the stack pointer back to the
+/// system ([`settle_with`]); whether it did. On the host nothing goes back, but the answer
+/// is the same.
+pub fn settle() -> bool {
     let sp = stack_pointer();
-    MARK.with(|mark| settle_with(mark, sp, give_back));
+    let live = live_tasks();
+    MARK.with(|mark| settle_with(mark, live, sp, hand_back))
 }
 
-/// [`settle`], with its parts given: `mark`, the stack pointer `sp` where the thread is now,
-/// and `give_back`, called if the thread went deep.
-pub fn settle_with(mark: &LowWater, sp: usize, give_back: impl FnOnce()) {
-    if mark.take_deep(sp) {
+/// The rule of [`settle`] and of a counted task's end, with its parts given: `live` counted
+/// tasks are live on the thread, its stack pointer is at `sp`, and `give_back` is called
+/// (and `true` returned) if nothing is live and a call went deep since `mark` started.
+/// With a task live nothing is given back and the mark is kept: that task may wait as deep
+/// as the mark, and would touch its depth again with no room check (the module docs).
+pub fn settle_with(mark: &LowWater, live: usize, sp: usize, give_back: impl FnOnce()) -> bool {
+    let deep = live == 0 && mark.take_deep(sp);
+    if deep {
         give_back();
     }
+    deep
 }
 
-/// A task of the background runtime, from where it first runs to its end ([`task`]).
-#[derive(Debug)]
-#[must_use = "the task ends when this is dropped"]
-pub struct Task(());
-
-/// Says that a task of the background runtime begins on the calling thread, the runtime's
-/// own. When the returned value is dropped the task is over (it ended, or was dropped
-/// half-way): if a function call went deep on this thread, the stack below is handed back
-/// ([`settle_task_with`]). Keep it first in the task, so that it is dropped last, when
-/// nothing of the task is on the stack any more.
-pub fn task() -> Task {
-    LIVE.with(|live| live.set(live.get() + 1));
-    Task(())
-}
-
-/// How many tasks have begun on the calling thread and not ended.
+/// How many counted tasks have begun on the calling thread and not ended ([`counted`],
+/// [`counted_beside`]).
 #[must_use]
 pub fn live_tasks() -> usize {
     LIVE.with(Cell::get)
 }
 
-impl Drop for Task {
-    fn drop(&mut self) {
-        // Saturating: a task dropped on another thread than the one it began on (the
-        // runtime's own end, which Fude's never reaches) must not wrap that thread's count.
-        let others = LIVE.with(|live| {
-            let others = live.get().saturating_sub(1);
-            live.set(others);
-            others
-        });
-        let sp = stack_pointer();
-        MARK.with(|mark| settle_task_with(mark, others, sp, give_back));
+/// How often the calling thread has handed its stack back (on the host: would have).
+#[must_use]
+pub fn handed_back() -> usize {
+    HANDED.with(Cell::get)
+}
+
+/// `future`, counted as a task of the thread that runs it, **the background runtime's**:
+/// from its first turn to its end the thread hands nothing back, and if it was the last
+/// counted task live there when it ends (done, or dropped half-way), the thread hands its
+/// stack back if a call went deep ([`settle_with`]). For a thread that runs nothing but
+/// counted tasks.
+pub fn counted<F: Future>(future: F) -> Counted<F> {
+    Counted::new(future, true)
+}
+
+/// `future`, counted as a task that runs **beside its thread's own work** (the `prompt`
+/// function's run, on the interpreter's runtime): from its first turn to its end the thread
+/// hands nothing back. Its end hands nothing back either, for the thread's own work may be
+/// deep in a command at that moment; the thread's next [`settle`] does.
+pub fn counted_beside<F: Future>(future: F) -> Counted<F> {
+    Counted::new(future, false)
+}
+
+/// A future counted on the thread that runs it ([`counted`], [`counted_beside`]). The
+/// count is the thread's own: it means what it says on a runtime of one thread, as both of
+/// Fude's are on Sumi.
+#[derive(Debug)]
+#[must_use = "futures do nothing unless polled"]
+pub struct Counted<F> {
+    // The order of these two fields is their order of dropping: the future first, its
+    // nested state unwound, and only then the count, when nothing of the task is on the
+    // stack any more.
+    /// The future itself.
+    future: Pin<Box<F>>,
+    /// The task's count on its thread, from its first turn to its end.
+    live: Option<Live>,
+    /// Whether its end hands the thread's stack back, if it was the last one live.
+    settles: bool,
+}
+
+impl<F> Counted<F> {
+    fn new(future: F, settles: bool) -> Self {
+        Self {
+            future: Box::pin(future),
+            live: None,
+            settles,
+        }
     }
 }
 
-/// A task has ended on a thread where `others` tasks are still live, with the stack pointer
-/// at `sp`: `give_back` is called if a call went deep since `mark` started. The mark starts
-/// again only with no other task live: one that waits may be as deep, and will go down
-/// there again without entering a function (the module docs).
-pub fn settle_task_with(mark: &LowWater, others: usize, sp: usize, give_back: impl FnOnce()) {
-    let deep = if others == 0 {
-        mark.take_deep(sp)
-    } else {
-        mark.deep(sp)
-    };
-    if deep {
-        give_back();
+impl<F: Future> Future for Counted<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // `Counted` is `Unpin`: the future is pinned in its own box.
+        let this = &mut *self;
+        if this.live.is_none() {
+            this.live = Some(Live::begin(this.settles));
+        }
+        let output = std::task::ready!(this.future.as_mut().poll(cx));
+        // Done: the nested calls have returned, so nothing of the task is below here.
+        this.live = None;
+        Poll::Ready(output)
     }
+}
+
+/// One counted task, live on the thread it began on.
+#[derive(Debug)]
+struct Live {
+    /// See [`Counted`]'s `settles`.
+    settles: bool,
+}
+
+impl Live {
+    fn begin(settles: bool) -> Self {
+        LIVE.with(|live| live.set(live.get() + 1));
+        Self { settles }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        // Saturating: a task that ends on another thread than the one it began on (a
+        // runtime of several threads, which Fude's on Sumi are not) must not wrap that
+        // thread's count.
+        let left = LIVE.with(|live| {
+            let left = live.get().saturating_sub(1);
+            live.set(left);
+            left
+        });
+        if self.settles {
+            let sp = stack_pointer();
+            MARK.with(|mark| settle_with(mark, left, sp, hand_back));
+        }
+    }
+}
+
+/// Hands the calling thread's stack back, and counts it.
+fn hand_back() {
+    HANDED.with(|handed| handed.set(handed.get() + 1));
+    give_back();
 }
 
 /// Hands the calling thread's stack below [`KEEP_BYTES`] under its stack pointer back to the

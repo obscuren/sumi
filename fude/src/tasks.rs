@@ -92,13 +92,19 @@ pub fn room_for(room: Room) -> bool {
 /// Each thread's stack is fill-on-touch, paid from the session's budget as it is touched, and
 /// what a thread touched stays taken until the thread is joined (the interpreter's and the
 /// background runtime's are never joined: each hands its stack back once a command that
-/// went deep is over, `crate::stack`, so it holds a deep run's pages only while the command
-/// line runs): `FUNCTION_DEPTH_MAX` bounds one chain of calls (its thread's
+/// went deep is over and no task is live on the thread, `crate::stack`, so it holds a deep
+/// run's pages only while the command line runs, or its background tasks do):
+/// `FUNCTION_DEPTH_MAX` bounds one chain of calls (its thread's
 /// stack), not the sum over the shell's threads (several runaway pipeline stages at once
 /// would pass the session's budget, six in the fude-start boot, and the touch with no room
 /// kill the shell). So every call is measured against the session's room as it is entered
 /// ([`ThreadSpawner`]'s `room_for_call`, brush patch 13) and refused, failing its command, once
 /// the room is this low.
+///
+/// The check stands only where a function is entered. A task that waits deep in a recursion
+/// and runs again is polled down to its old depth with no function entered, so with no
+/// check: those touches must cost nothing, which is why a thread hands no stack back while
+/// a task is live on it (`crate::stack`; Task 9 fix round 1, review I-1).
 pub const CALL_HEADROOM: u64 = HEAP_HEADROOM + 256;
 
 /// Whether a shell function call may be entered with `room` left: if [`CALL_HEADROOM`] frames
@@ -305,16 +311,12 @@ impl<T: Threads> TaskSpawner for ThreadSpawner<T> {
     {
         match background::<T>() {
             Ok(runtime) => {
-                // The background runtime's thread lives as long as the shell: once the task
-                // is over (`live` is dropped last, when nothing of the task is on the
-                // thread's stack any more), the thread hands back the stack a deep function
-                // call touched (`crate::stack`, phase 7.5b Task 9).
-                let join = runtime.spawn(async move {
-                    let live = crate::stack::task();
-                    let output = future.await;
-                    drop(live);
-                    output
-                });
+                // The background runtime's thread lives as long as the shell, and its tasks
+                // run on it in turns: each is counted there, and when the last one live has
+                // ended the thread hands back the stack a deep function call touched; never
+                // while another task is live, which may wait as deep and would touch its
+                // depth again unchecked (`crate::stack`, phase 7.5b Task 9, review I-1).
+                let join = runtime.spawn(crate::stack::counted(future));
                 TaskHandle::from_future(async move {
                     join.await
                         .map_err(|e| brush_core::ErrorKind::TaskError(Box::new(e)).into())
