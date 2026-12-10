@@ -47,8 +47,8 @@ macro_rules! check {
 const PAGE: u64 = 4096;
 
 /// Free user addresses for the mappings: below every zone a position-independent program
-/// uses (its image is at 1 TiB or above, `sumi_abi::layout`). Each starts a 2 MiB range of its own, so that the pages
-/// of one mapping share one page table and no other mapping's.
+/// uses (its image is at 1 TiB or above, `sumi_abi::layout`). Each starts a 2 MiB range of its own,
+/// so that the pages of one mapping share one page table and no other mapping's.
 const A: u64 = 0x1000_0000;
 const B: u64 = 0x2000_0000;
 const B2: u64 = 0x2800_0000;

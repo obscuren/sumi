@@ -237,8 +237,8 @@ struct Uses {
 
 impl MemoryObject {
     /// A memory object of `size` bytes rounded up to whole pages, zeroed, charged to `job`
-    /// (its frames, then its heap's headroom) before anything is allocated. `Invalid` if `size` is 0 or
-    /// rounding it up overflows; `NoMemory` if the job has no room, or memory ran out.
+    /// (its frames, then its heap's headroom) before anything is allocated. `Invalid` if `size` is
+    /// 0 or rounding it up overflows; `NoMemory` if the job has no room, or memory ran out.
     pub fn create(job: &Arc<Job>, size: u64) -> Result<Arc<MemoryObject>, Error> {
         let pages = pages(size)?;
         let frames_charge = Job::charge(job, ChargeKind::Frames, pages)?;

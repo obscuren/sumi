@@ -981,7 +981,8 @@ impl AddressSpace {
     /// object's mapping is there; of a fill-on-touch object's, whatever pages were filled
     /// through this mapping or were there when it was made, which only the page tables know
     /// (the object may have pages this mapping never saw, and the mapping none at all): so
-    /// that goes by the page tables alone and expects nothing ([`unmap_present`](Self::unmap_present)).
+    /// that goes by the page tables alone and expects nothing
+    /// ([`unmap_present`](Self::unmap_present)).
     fn unmap_pages(&mut self, mapping: &Mapping) {
         let object = mapping.object.object();
         if object.is_on_touch() {
