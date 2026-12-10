@@ -53,7 +53,9 @@ const LINKER_PATH_FILE: (&str, &[u8]) = ("etc/ld-musl-x86_64.path", b"/sys/lib\n
 /// Whether the system image of the build `which` (with the kernel's tests or not) holds the
 /// C library: every image with a session to run C programs in (the shipped one, the login
 /// boots' and Doom's), and not the kernel's test build or the two boots without a shell.
-fn holds_c_library(which: Ramdisk, ktest: bool) -> bool {
+/// (The kernel's test build takes the shipped image's programs, the dynamic `chello` among
+/// them since ruling 77-final-I1, without the library: it starts nothing from its image.)
+pub(crate) fn holds_c_library(which: Ramdisk, ktest: bool) -> bool {
     !ktest && matches!(which, Ramdisk::Normal | Ramdisk::Login | Ramdisk::Doom)
 }
 
@@ -95,9 +97,13 @@ fn library_files(crt: &Path, includes: &[PathBuf]) -> Result<Vec<(String, PathBu
 /// the build machine against those.
 const HEADERS_IN_IMAGE: bool = false;
 
-/// The C library for an image: musl's sysroot, built if it is not ([`crate::musl::build`]).
+/// The C library for an image: musl's sysroot, built if it is not ([`crate::musl::build`]),
+/// and checked ([`crate::musl::check`], invariant T5: about a second), so that no command
+/// that makes an image (`build` and `run` among them) puts an unchecked `libc.so` or start
+/// file into it (the 7.7 fix wave; Task 6's review, m8).
 fn c_library(root: &Path) -> Result<CLibrary, String> {
     let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
+    println!("xtask: musl: {}", crate::musl::check(&sysroot)?);
     let includes = if HEADERS_IN_IMAGE {
         vec![sysroot.include.clone(), root.join(crate::c::POSIX_INCLUDE)]
     } else {
@@ -113,10 +119,11 @@ fn c_library(root: &Path) -> Result<CLibrary, String> {
 /// files that will be served as `/sys`, and `bin/` as `/bin`. `programs` is
 /// `(image path, built file)` for each program of the build (`bin/<name>`, Doom's and its WAD
 /// included), `made` the files xtask makes for it (Fude's completion files,
-/// [`made_sys_files`]). Every build gets one, whatever it holds: the directory `bin` (empty
-/// in a build with no program for it) and the made file `etc/image`, which names the image's
-/// layout. Every program in `bin/` must be position-independent and laid out as its kind
-/// must be ([`crate::pie::every_image_program_is_pie`], invariant M9).
+/// [`made_sys_files`]). Every build gets one: the directory `bin` and the made file
+/// `etc/image`, which names the image's layout. Every program in `bin/` must be
+/// position-independent and laid out as its kind must be ([`crate::pie::check_image`],
+/// invariant M9), and an image that is given files must have a program there (every build's
+/// has the tools at least; with none the checks would pass over nothing).
 ///
 /// With `library` (phase 7.7 Task 6) the image also holds the C library: `lib/libc.so` and
 /// its second name `lib/ld-musl-x86_64.so.1` (one file, stored once; both executable, as
@@ -668,7 +675,12 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/xtask-tests/image/secret-place");
         let _ = fs::remove_dir_all(&secret);
         let wad = secret.join("doom1.wad");
-        let e = sysimage(&[("share/doom/doom1.wad", wad)], &[], None).unwrap_err();
+        // With a program, as every build's image has (one with none in `bin/` is refused
+        // before its files are read).
+        let dir = scratch("unreadable");
+        fs::write(dir.join("init"), crate::pie::testing::static_pie()).unwrap();
+        let init = ("bin/init", dir.join("init"));
+        let e = sysimage(&[init, ("share/doom/doom1.wad", wad)], &[], None).unwrap_err();
         assert!(!e.contains("secret-place"), "{e}");
         assert!(e.contains("conf/doom.local"), "{e}");
         let elf = secret.join("doom");
@@ -716,12 +728,22 @@ mod tests {
     fn the_image_holds_its_programs_and_files() {
         let dir = scratch("files");
         fs::write(dir.join("wad"), b"IWAD").unwrap();
-        let bytes = sysimage(&[("share/doom/doom1.wad", dir.join("wad"))], &[], None).unwrap();
+        fs::write(dir.join("init"), crate::pie::testing::static_pie()).unwrap();
+        let wad = ("share/doom/doom1.wad", dir.join("wad"));
+        let bytes = sysimage(&[("bin/init", dir.join("init")), wad.clone()], &[], None).unwrap();
         let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
         let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
-        let wad = image.find("share/doom/doom1.wad").unwrap();
-        assert_eq!(&bytes[wad.offset as usize..][..wad.len as usize], b"IWAD");
+        let found = image.find("share/doom/doom1.wad").unwrap();
+        assert_eq!(
+            &bytes[found.offset as usize..][..found.len as usize],
+            b"IWAD"
+        );
         assert!(image.find("share/doom").is_some() && image.find("bin").is_some());
+        assert!(image.find("bin/init").is_some());
+        // An image with files and no program in `bin/` is refused: its checks would pass
+        // over nothing (the 7.7 fix wave; Task 9's review, m4).
+        let e = sysimage(&[wad], &[], None).unwrap_err();
+        assert!(e.contains("is in bin/, so nothing was checked"), "{e}");
 
         fs::write(dir.join("junk"), b"not an elf").unwrap();
         let e = sysimage(&[("bin/junk", dir.join("junk"))], &[], None).unwrap_err();

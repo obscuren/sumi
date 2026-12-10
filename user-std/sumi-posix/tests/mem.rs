@@ -349,6 +349,26 @@ fn a_reservation_goes_back_when_its_last_page_is_unmapped() {
     assert_eq!((s.unmapped_held.len(), s.released.len()), (2, 1));
 }
 
+/// The 7.7 fix wave (Task 7's review, m3): the bookkeeping keeps a byte a page, so a
+/// reservation of a length the address allocator still takes can be more than the heap can
+/// note. It answers `ENOMEM` (as its documentation and P9 say), gives the addresses back
+/// and keeps nothing; it used to end the program in the allocator ("memory allocation of
+/// .. bytes failed"), from a C program's file `mmap` with a huge length.
+#[test]
+fn a_reservation_too_large_to_note_is_enomem() {
+    let (mut m, mut s) = (Mappings::new(), FakeSpace::new());
+    // 2^48 pages: a note of 256 TiB, more than any heap gives.
+    let len = PAGE << 48;
+    assert_eq!(m.reserve(&mut s, len), Err(ENOMEM));
+    assert!(m.reservations().is_empty());
+    assert!(s.reserved.is_empty(), "{:?}", s.reserved);
+    assert_eq!(s.released.len(), 1);
+    assert_eq!(s.released[0].1, len);
+    // And the bookkeeping still works.
+    let a = m.reserve(&mut s, 2 * PAGE).unwrap();
+    assert!(m.in_one_reservation(a, a + 2 * PAGE));
+}
+
 /// Pages that lost write are remembered, in a reservation or not, and joined; an anonymous
 /// page's mark goes with the page, and a reservation's with a new mapping of the page.
 #[test]
