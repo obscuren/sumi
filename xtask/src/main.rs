@@ -571,6 +571,14 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "initrd",
         text: " files, ",
     },
+    // The system image (phase 7.7 Task 1): the kernel handed `init` the second boot module
+    // as `sysimage`, and its header parses: `system image: <n> KiB, <m> entries`. The other
+    // line `init` can log for it, `system image: unusable (..)`, fails every services boot
+    // ([`SERVICES_FAIL_ON`]).
+    qemu::Step::Expect {
+        tag: "init",
+        text: " entries",
+    },
     qemu::Step::Expect {
         tag: "nsd",
         text: "namespace up",
@@ -634,7 +642,7 @@ const FIRMWARE_CLAIM: &str = "claimed the screen 1280x800";
 
 /// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `init`
 /// never ends (carry 3), `nsd` ending or not starting stops the system (spec §11.7), a config
-/// error starts nothing, and a job that holds anything after its process exited (or whose
+/// error starts nothing, a system image `init` cannot read serves no `/sys`, and a job that holds anything after its process exited (or whose
 /// usage cannot be read) may leak.
 const SERVICES_FAIL_ON: &[(&str, &str)] = &[
     ("kmain", "init: exited with"),
@@ -642,6 +650,7 @@ const SERVICES_FAIL_ON: &[(&str, &str)] = &[
     ("init", "namespace service nsd ended"),
     ("init", "services.conf:"),
     ("init", "cannot start nsd"),
+    ("init", "system image: unusable"),
     ("", "still holds"),
     ("", "job usage unreadable"),
 ];
@@ -1274,6 +1283,14 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
     )
 }
 
+/// The frames the root job has at least in the login boot (its `root job: 56 MiB kernel heap,
+/// N frames` line; the login ramdisk is the largest a test boots): `ROOT_FRAMES` in
+/// crates/sumi-config/src/tests.rs, which `reserves_fit` and `consoles_fit_the_memory` check
+/// the configured reserves against. Kept equal to it by hand: when the boot shows fewer (the
+/// ramdisk or the system image grew), lower both to N rounded down to a thousand and run
+/// those two tests again.
+const ROOT_FRAMES_FLOOR: u64 = 94_000;
+
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
 /// (`user/testconf/accounts`: root, `test`, `guest` and Fude's `shelltest`, which the fude
 /// boots log in, [`FUDE_BOOTS`]), `ramfsd` makes their homes, and
@@ -1316,6 +1333,14 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Forbid {
         tag: "",
         text: "sumi-test-password",
+    },
+    // Phase 7.7 pre-flight amendment A4: the root job has at least the frames the reserves
+    // are checked against, so a stale number there fails the suite.
+    qemu::Step::ExpectAtLeast {
+        tag: "job",
+        text: "kernel heap,",
+        min: ROOT_FRAMES_FLOOR,
+        warn: None,
     },
     qemu::Step::Expect {
         tag: "nsd",

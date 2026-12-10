@@ -87,6 +87,27 @@
 //! mapped with two memory types. When it dies (its last handle and its last mapping gone), the
 //! kernel takes the screen back (`framebuffer::Claim`).
 //!
+//! # Slices
+//!
+//! A *slice* ([`MemoryObject::slice`], `vmo_slice`, invariant M12) is a range of whole pages
+//! of another object, its *parent*: it has no frames of its own, its pages are the parent's
+//! frames, and it holds the parent, so the parent lives, with every one of its frames, for
+//! as long as the slice does (its handles and its mappings). The parent has frames of its
+//! own, all there (never fill-on-touch, device memory or the framebuffer: those are not
+//! sliced), and is never itself a slice: a slice of a slice is made as a slice of the first
+//! object (*flat*), so nothing ever walks a chain of slices, and a slice holds one object
+//! and no other slice. Only the slice's record is charged, as kernel bytes, to the job that
+//! asks for it; the frames stay charged to whoever made the parent.
+//!
+//! A slice is never written: [`MemoryObject::writer`] (and so `vmo_write`), a writable
+//! mapping and a DMA pin are `Invalid`, whatever rights a handle to it has, and `vmo_slice`
+//! gives its handle no `WRITE`. What its holder reads is what the parent holds, and a holder
+//! of the parent with `WRITE` still writes it. For W^X across mappings a slice and its
+//! parent are one object: a slice's mappings are counted in the parent's [`Uses`], never in
+//! its own, so an executable mapping of a slice refuses a writable mapping, a write and a
+//! pin of the parent, and the other way round. This is how a program's text is mapped
+//! executable from the system image (the one object whose handle has `EXECUTE`: M6).
+//!
 //! The lock is a leaf: nothing is taken under it. It is an `IrqSpinLock`, so it may be taken
 //! from under another spinning lock: a DMA object takes it under its own list of pins (`dma`).
 //! (An address space, and the mappings with it, is no longer dropped with interrupts off:
@@ -194,6 +215,14 @@ enum Kind {
         cache: CacheType,
         /// The claim of the screen; dropped with the object, which ends it.
         _claim: framebuffer::Claim,
+    },
+    /// The pages `first_page..first_page + pages` of `parent`, which is always
+    /// [`Kind::Paged`] (never a slice: see the module docs) and lives while this does. It
+    /// frees nothing when it is dropped but its hold of `parent`.
+    Slice {
+        parent: Arc<MemoryObject>,
+        first_page: usize,
+        pages: usize,
     },
 }
 
@@ -419,12 +448,88 @@ impl MemoryObject {
         }))
     }
 
+    /// A slice of the object (see the module docs): a new object that is its pages
+    /// `offset..offset + len`, shares their frames and holds the object. Of a slice, it is a
+    /// slice of that slice's parent (flat). Only its record is charged, to `job`. `Invalid`
+    /// if `offset` or `len` is not a multiple of 4096, `len` is 0 or the range does not lie
+    /// inside the object, or if the object is fill-on-touch, physical or the framebuffer's
+    /// (it has no frames of its own that are all there); `NoMemory` if `job` has no room for
+    /// the record, and then nothing holds the object.
+    pub fn slice(
+        self: &Arc<Self>,
+        job: &Arc<Job>,
+        offset: u64,
+        len: u64,
+    ) -> Result<Arc<MemoryObject>, Error> {
+        if len == 0 || !offset.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE) {
+            return Err(Error::Invalid);
+        }
+        match offset.checked_add(len) {
+            Some(end) if end <= self.size() => {}
+            _ => return Err(Error::Invalid),
+        }
+        // The object with the frames, and where this one's first page is in it.
+        let (parent, base) = match &self.kind {
+            Kind::Paged(_) => (self, 0),
+            Kind::Slice {
+                parent, first_page, ..
+            } => (parent, *first_page),
+            Kind::OnTouch(_) | Kind::Physical { .. } | Kind::Framebuffer { .. } => {
+                return Err(Error::Invalid);
+            }
+        };
+        // Inside an object whose frames are in a `Vec`: both fit a `usize`.
+        let first_page = base + (offset / PAGE_SIZE) as usize;
+        let pages = (len / PAGE_SIZE) as usize;
+        heap::charging(job, VMO_HEADROOM, || {
+            Arc::new(MemoryObject {
+                kind: Kind::Slice {
+                    parent: parent.clone(),
+                    first_page,
+                    pages,
+                },
+                uses: IrqSpinLock::new(Uses::default()),
+                _frames_charge: None,
+                _quota: None,
+            })
+        })
+    }
+
+    /// Whether it is a slice of another object (see the module docs).
+    pub fn is_slice(&self) -> bool {
+        matches!(self.kind, Kind::Slice { .. })
+    }
+
+    /// The object a slice is a range of, with the slice's first page in it and how many
+    /// pages it has; `None` for an object that is no slice (ktest builds).
+    #[cfg(feature = "ktest")]
+    pub fn slice_of(&self) -> Option<(&Arc<MemoryObject>, usize, usize)> {
+        match &self.kind {
+            Kind::Slice {
+                parent,
+                first_page,
+                pages,
+            } => Some((parent, *first_page, *pages)),
+            _ => None,
+        }
+    }
+
+    /// The object whose [`Uses`] count this one's mappings: a slice's parent, otherwise
+    /// itself (W^X sees a slice and its parent as one object: see the module docs).
+    fn root(&self) -> &MemoryObject {
+        match &self.kind {
+            Kind::Slice { parent, .. } => parent,
+            _ => self,
+        }
+    }
+
     /// How many pages it has.
     pub fn page_count(&self) -> u64 {
         match &self.kind {
             Kind::Paged(frames) => frames.len() as u64,
             Kind::OnTouch(on_touch) => on_touch.pages,
             Kind::Physical { pages, .. } | Kind::Framebuffer { pages, .. } => *pages,
+            Kind::Slice { pages, .. } => *pages as u64,
         }
     }
 
@@ -447,6 +552,9 @@ impl MemoryObject {
             Kind::Physical { base, .. } | Kind::Framebuffer { base, .. } => {
                 *base + page * PAGE_SIZE
             }
+            Kind::Slice {
+                parent, first_page, ..
+            } => parent.frame(*first_page as u64 + page),
         }
     }
 
@@ -595,37 +703,44 @@ impl MemoryObject {
         matches!(self.kind, Kind::Framebuffer { .. })
     }
 
-    /// The memory type its pages are mapped with: write-back for frames of its own, uncached
-    /// for device memory, the kernel's own mapping's for the framebuffer.
+    /// The memory type its pages are mapped with: write-back for frames of its own (a
+    /// slice's are its parent's own), uncached for device memory, the kernel's own mapping's
+    /// for the framebuffer.
     pub fn cache_type(&self) -> CacheType {
         match self.kind {
-            Kind::Paged(_) | Kind::OnTouch(_) => CacheType::WRITE_BACK,
+            Kind::Paged(_) | Kind::OnTouch(_) | Kind::Slice { .. } => CacheType::WRITE_BACK,
             Kind::Physical { .. } => CacheType::UNCACHED,
             Kind::Framebuffer { cache, .. } => cache,
         }
     }
 
-    /// How many mappings hold the object now.
+    /// How many mappings hold the object now; for a slice, its parent, which counts the
+    /// mappings of all its slices with its own.
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by ktests
     pub fn mappings(&self) -> usize {
-        self.uses.lock().mappings
+        self.root().uses.lock().mappings
     }
 
-    /// How many DMA pins hold the object now (ktest builds).
+    /// How many DMA pins hold the object now; for a slice, its parent (ktest builds).
     #[cfg(feature = "ktest")]
     pub fn pins(&self) -> usize {
-        self.uses.lock().pinned
+        self.root().uses.lock().pinned
     }
 
     /// Records a new mapping of the object that allows `access` (see [`MappedObject`]), unless
     /// it would make the object writable and executable at once (see the module docs):
     /// `Invalid` for `ReadExecute` while the object has a writable mapping anywhere, a write
     /// is under way or a DMA pin holds it, or if it is physical or fill-on-touch (never
-    /// executable), and for `ReadWrite` while it has an executable mapping anywhere. The
-    /// check and the count are one step under the object's lock.
+    /// executable), and for `ReadWrite` while it has an executable mapping anywhere, or if
+    /// it is a slice (never writable). The check and the count are one step under the
+    /// object's lock; a slice's mapping is checked and counted under its parent's, with the
+    /// parent's own mappings and those of its other slices.
     pub fn mapped(self: &Arc<Self>, access: Access) -> Result<MappedObject, Error> {
         let never_executable = self.is_physical() || self.is_on_touch();
-        let mut uses = self.uses.lock();
+        if access == Access::ReadWrite && self.is_slice() {
+            return Err(Error::Invalid);
+        }
+        let mut uses = self.root().uses.lock();
         match access {
             Access::Read => {}
             Access::ReadWrite if uses.executable > 0 => return Err(Error::Invalid),
@@ -644,12 +759,12 @@ impl MemoryObject {
     }
 
     /// Pins the object for a device's DMA (`dma`): `Invalid` if it is physical, if it is
-    /// fill-on-touch (a device is never given pages that may not be there) or has an
-    /// executable mapping anywhere. Until the returned [`Pinned`] is dropped the object lives,
+    /// fill-on-touch (a device is never given pages that may not be there), if it is a slice
+    /// (a device may write what it is given) or has an executable mapping anywhere. Until the returned [`Pinned`] is dropped the object lives,
     /// with its frames, and cannot be mapped executable (see the module docs). The check and
     /// the count are one step under the object's lock.
     pub fn pin(self: &Arc<Self>) -> Result<Pinned, Error> {
-        if self.is_physical() || self.is_on_touch() {
+        if self.is_physical() || self.is_on_touch() || self.is_slice() {
             return Err(Error::Invalid);
         }
         let mut uses = self.uses.lock();
@@ -662,11 +777,11 @@ impl MemoryObject {
     }
 
     /// Starts writing to the object from the kernel side: `Invalid` while it has an
-    /// executable mapping anywhere, or if it is physical. Until the returned [`Writer`] is
+    /// executable mapping anywhere, or if it is physical or a slice (never written). Until the returned [`Writer`] is
     /// dropped the object counts as writable, so it cannot be mapped executable meanwhile (see
     /// the module docs).
     pub fn writer(&self) -> Result<Writer<'_>, Error> {
-        if self.is_physical() {
+        if self.is_physical() || self.is_slice() {
             return Err(Error::Invalid);
         }
         let mut uses = self.uses.lock();
@@ -690,8 +805,9 @@ impl MemoryObject {
         }
     }
 
-    /// Copies `src` into the object at `offset`: `Invalid` if that passes its size, or while
-    /// the object has an executable mapping (see [`writer`](Self::writer)); for a
+    /// Copies `src` into the object at `offset`: `Invalid` if that passes its size, while
+    /// the object has an executable mapping or if it is a slice (see
+    /// [`writer`](Self::writer)); for a
     /// fill-on-touch object `NoMemory`, with nothing written, if a page the bytes reach
     /// cannot be filled (see [`Writer::write`]).
     pub fn write(&self, offset: u64, src: &[u8]) -> Result<(), Error> {
@@ -702,7 +818,7 @@ impl MemoryObject {
     /// Copies from the object at `offset` into `dst`; `Invalid` if that passes its size.
     /// Concurrent writers may leave a mix of old and new bytes. A page of a fill-on-touch
     /// object that is not there (never touched, or given back) reads as zeros, and is not
-    /// filled.
+    /// filled. A slice reads its own range of its parent's pages, and nothing past its end.
     pub fn read(&self, offset: u64, dst: &mut [u8]) -> Result<(), Error> {
         self.check_range(offset, dst.len() as u64)?;
         self.for_each_piece(offset, dst.len(), |at, range| match at {
@@ -731,6 +847,14 @@ impl MemoryObject {
         len: usize,
         mut f: impl FnMut(Option<*mut u8>, Range<usize>),
     ) {
+        // A slice's pages are its parent's, from its first page on; the parent is no slice,
+        // so this goes one level down and no further.
+        if let Kind::Slice {
+            parent, first_page, ..
+        } = &self.kind
+        {
+            return parent.for_each_piece(*first_page as u64 * PAGE_SIZE + offset, len, f);
+        }
         let mut done = 0;
         while done < len {
             let at = offset + done as u64;
@@ -753,6 +877,7 @@ impl MemoryObject {
                 Kind::Physical { .. } | Kind::Framebuffer { .. } => {
                     panic!("memory: the kernel copies only objects with frames of their own")
                 }
+                Kind::Slice { .. } => unreachable!("memory: a slice's parent is no slice"),
             }
             done += n;
         }
@@ -946,7 +1071,8 @@ impl Drop for MemoryObject {
                     .expect("memory: a physical object's range is claimed");
                 claimed.swap_remove(i);
             }
-            Kind::Framebuffer { .. } => {}
+            // Nothing of its own: its hold of the parent goes with the field, right after.
+            Kind::Framebuffer { .. } | Kind::Slice { .. } => {}
         }
     }
 }
@@ -992,7 +1118,8 @@ impl MappedObject {
 
 impl Drop for MappedObject {
     fn drop(&mut self) {
-        let mut uses = self.object.uses.lock();
+        // Where `mapped` counted it: a slice's mapping in its parent's uses.
+        let mut uses = self.object.root().uses.lock();
         uses.mappings -= 1;
         match self.access {
             Access::Read => {}

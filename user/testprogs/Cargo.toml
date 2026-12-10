@@ -57,6 +57,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "slice_rules"
+path = "src/bin/slice_rules.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "touch_hog"
 path = "src/bin/touch_hog.rs"
 test = false

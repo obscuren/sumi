@@ -12,6 +12,9 @@
 //!    namespace service, through `sumi_rt::serve::Server`. The ramdisk's `private/` is never in
 //!    the tree (plan 7d Task 2, invariant A1): a direct child granted `private` gets its own
 //!    files of `private/<node>/` instead, each as a read-only memory object (`private:<file>`).
+//!    It also takes the system image's handle (`sysimage`, phase 7.7: the one handle with
+//!    `EXECUTE`), reads the image's header and logs `system image: <n> KiB, <m> entries`, or
+//!    `system image: unusable (<why>)` and goes on: what needs the image then fails visibly.
 //! 4. Starts `nsd` in a job below `system` (spec §11.5's limits, with the reserve
 //!    `sumi_ns::nsd_reserve()` derives from its budgets) with `boot` and `admin`, and
 //!    keeps `admin`'s client end as its own system-view connection (scope `/`). `nsd` is never
@@ -93,6 +96,37 @@ fn map_initrd(initrd: Handle) -> Result<&'static [u8], Error> {
     // on (init never unmaps them), and the handle lacks WRITE, so no one changes them through
     // it.
     Ok(unsafe { core::slice::from_raw_parts(base as *const u8, len) })
+}
+
+/// Logs what the system image holds (phase 7.7; `image` is init's `sysimage` handle, the
+/// format `sumi-sysimg`'s), from its header alone, read through `vmo_read`:
+/// `system image: <n> KiB, <m> entries`. Without the handle, or with a header that cannot be
+/// read or is refused (a `sumi_sysimg::Bad`), `system image: unusable (<why>)`: init goes on,
+/// and the services that need the image fail visibly.
+fn log_system_image(log: Handle, image: Option<Handle>) {
+    let Some(image) = image else {
+        let _ = debug_write(log, "system image: unusable (no sysimage handle)");
+        return;
+    };
+    let mut header = [0u8; sumi_sysimg::HEADER_LEN];
+    if let Err(e) = vmo_read(image, 0, &mut header) {
+        let _ = debug_format(
+            log,
+            format_args!("system image: unusable (cannot read it: {e:?})"),
+        );
+        return;
+    }
+    let _ = match sumi_sysimg::Header::parse(&header) {
+        Ok(header) => debug_format(
+            log,
+            format_args!(
+                "system image: {} KiB, {} entries",
+                header.total_len / 1024,
+                header.entries
+            ),
+        ),
+        Err(bad) => debug_format(log, format_args!("system image: unusable ({bad:?})")),
+    };
 }
 
 /// The bytes a mapping of `vmo` covers (its size rounded up to a page), given that its first
@@ -397,6 +431,9 @@ fn main() -> i64 {
         );
     }
     let _ = debug_format(log, format_args!("serving /boot: {} files", tree.files()));
+    // The system image: init keeps its handle (it closes nothing it does not name) for the
+    // service that will serve it; here it only says what the kernel handed over.
+    log_system_image(log, boot.take("sysimage"));
 
     let (Ok(system), Ok(port), Ok((boot_client, boot_server)), Ok((admin_client, admin_server))) = (
         // In the root's app, `init`'s own: `system` is no app, only the jobs below it are.
