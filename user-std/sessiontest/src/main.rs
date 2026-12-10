@@ -55,8 +55,25 @@
 //!   its `fd:0` stream itself, never more than it copies (`std`'s stdin would read ahead into its
 //!   buffer), so a second reader of the same stream reads on where it stopped (ruling L10).
 //!
-//! Only `waiting`, `spinning`, `raw mode set` and `resumed …` are answers (to stdout and the out
-//! file); `flood` and `take` write nothing else.
+//! - `subsession` (phase 7.5b Task 7; spec §5.5, invariant D13): opens a sub-session on the job
+//!   it runs in (`OPEN_SUBSESSION`, through `std`'s terminal) and a job in it; a second
+//!   sub-session on the same job must be refused (`BUSY`), and from the sub-session
+//!   `CONNECT_JOB` and `SET_FOREGROUND` of every job number but its own (the job it runs in,
+//!   the session's other jobs) must answer `NOT_FOUND`, of its own `OK`. Answers `subsession:
+//!   second BUSY, 99 other jobs NOT_FOUND, own OK`. It puts nothing in front, so the keys
+//!   stay its line's.
+//! - `held-fude`: holds a sub-session on its job, answers `holding`, and runs `/boot/bin/fude`
+//!   on its own streams, its stderr through a pipe: that shell is refused a sub-session
+//!   (`BUSY`), must say so and read its lines without job control. When it ends: `fude said:
+//!   <line>` for each line of its stderr, then `fude exit <code>`.
+//! - `full-fude`: opens a sub-session and jobs in it until the console refuses one (`BUSY`:
+//!   all the jobs a sub-session may take are taken), puts the first in front, answers `full
+//!   after <n> jobs`, and runs `/boot/bin/fude` in that job (its streams and connection, its
+//!   stderr through a pipe): that shell gets its sub-session but no job in it, must say so and
+//!   read its lines without job control. Then as `held-fude`.
+//!
+//! Only `waiting`, `spinning`, `raw mode set`, `resumed …` and the three cases' lines above are
+//! answers (to stdout and the out file); `flood` and `take` write nothing else.
 
 #![feature(sumi_ext)]
 
@@ -72,7 +89,7 @@ use sumi_proto::header::Header;
 use sumi_proto::privilege::DEVICES_RESTART;
 use sumi_proto::screen::{self, ASPECT_SQUARE, FORMAT_32};
 use sumi_proto::term::{
-    self, CurrentModes, GetModes, JobOpened, Modes, OpenJob, SetForeground, SetModes,
+    self, ConnectJob, CurrentModes, GetModes, JobOpened, Modes, OpenJob, SetForeground, SetModes,
 };
 use sumi_proto::{OK, Status, from_error};
 use sumi_rt::supervise::StatusName;
@@ -631,6 +648,182 @@ fn take(n: &str) -> ExitCode {
 }
 
 /// `sessiontest <case> [args…]` (ruling L24(d)): runs that case, its status the exit status.
+/// One request on `conn` whose reply may bring handles: its status and the handles.
+fn ask_handles(conn: Handle, mut request: Vec<u8>) -> Result<(Status, Vec<Handle>), String> {
+    let mut reply = vec![0u8; 256];
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let info = call(
+        conn,
+        &mut request,
+        &[],
+        &mut reply,
+        &mut handles,
+        deadline_after(ANSWER_NS),
+    )
+    .map_err(|e| format!("call: {e:?}"))?;
+    reply.truncate(info.bytes as usize);
+    let got = handles[..(info.handles as usize).min(MSG_MAX_HANDLES)].to_vec();
+    Ok((status_of(&reply), got))
+}
+
+/// The sub-session connection of the job this program runs in, opened through `std`.
+fn open_sub() -> Result<std::os::sumi::handle::OwnedHandle, String> {
+    std::os::sumi::terminal::current()
+        .ok_or("no terminal")?
+        .open_subsession()
+        .map_err(|e| format!("OpenSubsession: {e}"))
+}
+
+/// The other job numbers `subsession` asks for: every number a console of this boot has
+/// given (it counts up from 1, a few a command line) and many it has not.
+const OTHER_JOBS: u32 = 100;
+
+/// `subsession` (see the module docs): its answer.
+fn subsession() -> Result<String, String> {
+    use std::os::sumi::handle::AsRawHandle;
+    let held = open_sub()?;
+    let sub = Handle(held.as_raw_handle());
+    let second = match std::os::sumi::terminal::current().map(|t| t.open_subsession()) {
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::ResourceBusy => "BUSY",
+        Some(Err(e)) => return Err(format!("the second sub-session: {e}")),
+        Some(Ok(_)) => return Err("a second sub-session on one job".into()),
+        None => return Err("no terminal".into()),
+    };
+    let (own, handles) = open_job(sub)?;
+    let mut others = 0;
+    for job in (1..=OTHER_JOBS).filter(|&job| job != own) {
+        let (connect, got) = ask_handles(sub, encode(|b| ConnectJob { job }.encode(b))?)?;
+        close(&got);
+        let front = status_of(&ask(sub, encode(|b| SetForeground { job }.encode(b))?)?);
+        if connect != sumi_proto::NOT_FOUND || front != sumi_proto::NOT_FOUND {
+            close(&handles);
+            return Err(format!(
+                "job {job} from a sub-session: ConnectJob {}, SetForeground {}",
+                StatusName(connect),
+                StatusName(front)
+            ));
+        }
+        others += 1;
+    }
+    let (connect, got) = ask_handles(sub, encode(|b| ConnectJob { job: own }.encode(b))?)?;
+    let reached = connect == OK && got.len() == ConnectJob::REPLY_HANDLES;
+    close(&got);
+    close(&handles);
+    if !reached {
+        return Err(format!("its own job: ConnectJob {}", StatusName(connect)));
+    }
+    Ok(format!(
+        "subsession: second {second}, {others} other jobs NOT_FOUND, own OK"
+    ))
+}
+
+/// Runs `fude` (a `Command` with its streams set) to its end and answers what it said on its
+/// stderr, a pipe, and how it ended.
+fn fude_said(out: &mut Out, command: &mut Command) -> Result<(), String> {
+    use std::io::Read;
+    // The job this program runs in, for the shell's pipelines: `std` gives a child no `job`.
+    if let Some(job) = startup::take("job") {
+        command.handle("job", job);
+    }
+    let mut child = command
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("fude: {e}"))?;
+    let status = child.wait().map_err(|e| format!("fude: {e}"))?;
+    let mut said = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut said);
+    }
+    for line in said.lines() {
+        out.answer(&format!("fude said: {line}"));
+    }
+    match status.code() {
+        Some(code) => out.answer(&format!("fude exit {code}")),
+        None => out.answer(&format!("fude exit ({status})")),
+    }
+    Ok(())
+}
+
+const FUDE: &str = "/boot/bin/fude";
+
+/// `held-fude` (see the module docs).
+fn held_fude(out: &mut Out) -> Result<(), String> {
+    let _held = open_sub()?;
+    out.answer("holding");
+    fude_said(out, &mut Command::new(FUDE))
+}
+
+/// `full-fude` (see the module docs).
+fn full_fude(out: &mut Out) -> Result<(), String> {
+    use std::os::sumi::handle::AsRawHandle;
+    let held = open_sub()?;
+    let sub = Handle(held.as_raw_handle());
+    let mut jobs = Vec::new();
+    // A console has 32 jobs at most: a few past that is plenty.
+    let refused = loop {
+        if jobs.len() > 40 {
+            break Err("no refusal after 40 jobs".to_string());
+        }
+        match open_job(sub) {
+            Ok(job) => {
+                // Only the first job's streams are used (the shell's below). The others keep
+                // their connection alone, and the console closes its ends of their streams
+                // when it sees these closed: a stream is two 64 KiB rings charged to the
+                // console that made it, three a job, and with every stream held the console
+                // answered `NoMemory` at its 21st job on the boot (19 of these), before the
+                // 24th that is `BUSY` here.
+                if !jobs.is_empty() {
+                    close(&job.1[..3]);
+                }
+                jobs.push(job);
+            }
+            Err(why) => break Ok(why),
+        }
+    };
+    let result = refused.and_then(|why| {
+        if !why.ends_with(&format!("{}", StatusName(sumi_proto::BUSY))) {
+            return Err(format!("the job refused after {}: {why}", jobs.len()));
+        }
+        if jobs.is_empty() {
+            return Err("no job before the refusal".into());
+        }
+        let (number, [stdin, stdout, stderr, conn]) = jobs.remove(0);
+        close(&[stderr]);
+        if let Err(why) = set_front(sub, number) {
+            close(&[stdin, stdout, conn]);
+            return Err(why);
+        }
+        out.answer(&format!("full after {} jobs", jobs.len() + 1));
+        // Its stdin and stdout are the job's, marked the console's; a failed spawn consumes
+        // the handles given.
+        fude_said(
+            out,
+            Command::new(FUDE)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .handle("fd:0", owned(stdin))
+                .handle("fd:1", owned(stdout))
+                .handle("tty", owned(conn))
+                .terminal(0b011),
+        )
+    });
+    for (_, handles) in &jobs {
+        close(&handles[3..]);
+    }
+    result
+}
+
+/// A case's result as its exit code; a failure is answered as `FAILED: …`.
+fn answered(out: &mut Out, result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            out.answer(&format!("FAILED: {why}"));
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn case(out: &mut Out, args: &[&str]) -> ExitCode {
     match args {
         ["interruptible"] => interruptible(out),
@@ -641,6 +834,18 @@ fn case(out: &mut Out, args: &[&str]) -> ExitCode {
         ["rawmode"] => rawmode(out),
         ["flood"] => flood(),
         ["take", n] => take(n),
+        ["subsession"] => {
+            let result = subsession().map(|line| out.answer(&line));
+            answered(out, result)
+        }
+        ["held-fude"] => {
+            let result = held_fude(out);
+            answered(out, result)
+        }
+        ["full-fude"] => {
+            let result = full_fude(out);
+            answered(out, result)
+        }
         _ => {
             eprintln!("sessiontest: unknown case {args:?}");
             ExitCode::from(2)

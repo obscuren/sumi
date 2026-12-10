@@ -1912,3 +1912,51 @@ fn modes_restored_when_setter_ends() {
     jobs.set_modes(shell, terminal, Modes::COOKED).unwrap();
     assert_eq!(jobs.job_modes(shell), Some(Modes::COOKED));
 }
+
+/// Phase 7.5b Task 7, behaviour 12 (invariants D9, D13): the console's own session hangs up
+/// while a shell runs inside a shell inside it, the innermost one in front in raw mode with
+/// keys typed ahead. Everything goes: every job of every session and both sub-sessions,
+/// the front, the modes, what was typed. The session handed over next starts as a console's
+/// first does: its job gets the keys in cooked mode, and may have a sub-session of its own.
+/// No boot reaches this: nothing typed into an inner shell ends the login shell above it (the
+/// fude-editor boot kills a shell with a shell inside it instead, one level down).
+#[test]
+fn hang_up_with_a_shell_inside_a_shell_leaves_a_clean_console() {
+    let mut jobs = Jobs::new();
+    let (outer, s1) = nested(&mut jobs);
+    let inner = jobs.open_in(s1).unwrap();
+    jobs.set_front_in(s1, inner).unwrap();
+    let s2 = jobs.open_subsession(inner).unwrap();
+    let innermost = jobs.open_in(s2).unwrap();
+    jobs.set_front_in(s2, innermost).unwrap();
+    jobs.set_modes(innermost, 0, Modes::RAW).unwrap();
+    assert_eq!(jobs.effective_front(), Some(innermost));
+    assert_eq!(jobs.event_session(), s2);
+    // Between two commands of the innermost shell: nothing in front there, keys wait.
+    jobs.set_front_in(s2, 0).unwrap();
+    let _ = type_text(&mut jobs, "typed ahead\nand half a line");
+    assert!(!jobs.typeahead().is_empty());
+
+    let mut gone = jobs.hang_up();
+    gone.sort_unstable();
+    assert_eq!(gone, [outer, inner, innermost]);
+    assert!(jobs.ids().is_empty());
+    assert!(jobs.sessions().is_empty());
+    assert_eq!(jobs.effective_front(), None);
+    assert_eq!(jobs.event_session(), 0);
+    assert_eq!(jobs.modes(), Modes::COOKED);
+    assert!(jobs.typeahead().is_empty());
+    // The old sub-sessions are gone for good: nothing opens in them.
+    assert_eq!(jobs.open_in(s1), Err(Refused::NoSuchJob));
+    assert_eq!(jobs.open_in(s2), Err(Refused::NoSuchJob));
+
+    // The next session: a job in front reads a cooked line, and nothing of the old one.
+    let next = jobs.open().unwrap();
+    jobs.set_front(next).unwrap();
+    let outs = type_text(&mut jobs, "ls\n");
+    assert_eq!(got(&outs, next, Target::Stdin), b"ls\n");
+    let sub = jobs.open_subsession(next).unwrap();
+    let first = jobs.open_in(sub).unwrap();
+    jobs.set_front_in(sub, first).unwrap();
+    assert_eq!(jobs.effective_front(), Some(first));
+}
