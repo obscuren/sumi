@@ -44,6 +44,15 @@ impl<S: AsRawFd> IsTty for S {
 
 /// On windows, `GetConsoleMode` will return true if we are in a terminal.
 /// Otherwise false.
+// Sumi: what `std` says (its starter marked the stream the console's and the program holds a
+// connection to its console job).
+#[cfg(target_os = "sumi")]
+impl<S: std::io::IsTerminal> IsTty for S {
+    fn is_tty(&self) -> bool {
+        self.is_terminal()
+    }
+}
+
 #[cfg(windows)]
 impl<S: AsRawHandle> IsTty for S {
     fn is_tty(&self) -> bool {

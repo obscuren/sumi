@@ -173,28 +173,6 @@ version = "1.0"
 features = ["derive"]
 optional = true
 
-[dev-dependencies.async-std]
-version = "1.13"
-
-[dev-dependencies.futures]
-version = "0.3"
-
-[dev-dependencies.futures-timer]
-version = "3.0"
-
-[dev-dependencies.serde_json]
-version = "1.0"
-
-[dev-dependencies.serial_test]
-version = "3.0.0"
-
-[dev-dependencies.temp-env]
-version = "0.3.6"
-
-[dev-dependencies.tokio]
-version = "1.44"
-features = ["full"]
-
 [target."cfg(unix)".dependencies.filedescriptor]
 version = "0.8"
 optional = true
@@ -238,3 +216,10 @@ features = [
     "winerror",
 ]
 optional = true
+
+# Sumi: `target_os = "sumi"` is the custom target's; the host's `rustc` does not know the value.
+# `unused_parens`: upstream's own (src/terminal/sys/unix.rs), which Cargo hides for a crate from
+# the registry and shows for one built from a path.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
+unused_parens = "allow"

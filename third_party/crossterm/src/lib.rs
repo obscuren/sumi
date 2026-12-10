@@ -1,4 +1,6 @@
 #![deny(unused_imports, unused_must_use)]
+// Sumi: `std::os::sumi` (the console terminal) is unstable.
+#![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 
 //! # Cross-platform Terminal Manipulation Library
 //!
@@ -258,6 +260,9 @@ pub mod clipboard;
 pub mod ansi_support;
 mod command;
 pub(crate) mod macros;
+
+#[cfg(all(target_os = "sumi", feature = "event-stream"))]
+compile_error!("crossterm's \"event-stream\" feature is not built for Sumi (it needs mio).");
 
 #[cfg(all(windows, not(feature = "windows")))]
 compile_error!("Compiling on Windows with \"windows\" feature disabled. Feature \"windows\" should only be disabled when project will never be compiled on Windows.");

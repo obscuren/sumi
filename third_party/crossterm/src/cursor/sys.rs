@@ -1,6 +1,7 @@
 //! This module provides platform related functions.
 
-#[cfg(unix)]
+// Sumi: as on Unix (the console answers `ESC [ 6 n` on the key input).
+#[cfg(any(unix, target_os = "sumi"))]
 #[cfg(feature = "events")]
 pub use self::unix::position;
 #[cfg(windows)]
@@ -15,6 +16,6 @@ pub(crate) use self::windows::{
 #[cfg(windows)]
 pub(crate) mod windows;
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "sumi"))]
 #[cfg(feature = "events")]
 pub(crate) mod unix;

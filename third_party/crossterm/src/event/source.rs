@@ -4,6 +4,8 @@ use std::{io, time::Duration};
 use super::sys::Waker;
 use super::InternalEvent;
 
+#[cfg(target_os = "sumi")]
+pub(crate) mod sumi;
 #[cfg(unix)]
 pub(crate) mod unix;
 #[cfg(windows)]

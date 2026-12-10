@@ -18,6 +18,16 @@ pub(crate) use self::windows::{
     set_size, set_window_title, size, window_size,
 };
 
+#[cfg(target_os = "sumi")]
+#[cfg(feature = "events")]
+pub use self::sumi::supports_keyboard_enhancement;
+#[cfg(target_os = "sumi")]
+pub(crate) use self::sumi::{
+    disable_raw_mode, enable_raw_mode, is_raw_mode_enabled, size, window_size,
+};
+
+#[cfg(target_os = "sumi")]
+mod sumi;
 #[cfg(windows)]
 mod windows;
 

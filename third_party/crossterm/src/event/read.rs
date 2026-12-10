@@ -1,5 +1,7 @@
 use std::{collections::vec_deque::VecDeque, io, time::Duration};
 
+#[cfg(target_os = "sumi")]
+use crate::event::source::sumi::SumiInternalEventSource;
 #[cfg(unix)]
 use crate::event::source::unix::UnixInternalEventSource;
 #[cfg(windows)]
@@ -21,6 +23,8 @@ impl Default for InternalEventReader {
         let source = WindowsEventSource::new();
         #[cfg(unix)]
         let source = UnixInternalEventSource::new();
+        #[cfg(target_os = "sumi")]
+        let source = SumiInternalEventSource::new();
 
         let source = source.ok().map(|x| Box::new(x) as Box<dyn EventSource>);
 
