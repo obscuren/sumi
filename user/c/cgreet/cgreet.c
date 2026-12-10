@@ -5,9 +5,10 @@
  *   cgreet              what the library says, and who runs it
  *   cgreet dlopen       the library opened again by name and by path: one library
  *   cgreet text         asks for write on code and constants, each way there is: refused
- *   cgreet smash WHAT   writes where it must not; the kernel ends it at the write
- *                       (relro: its own constant table; librelro: the library's;
- *                        text: the library's code; shadow: see below)
+ *   cgreet smash WHAT   does what must not go through; the kernel ends it there
+ *                       (writes: relro, its own constant table; librelro, the
+ *                        library's; text, the library's code. shadow: runs code it
+ *                        wrote itself, see below)
  */
 #include <dlfcn.h>
 #include <errno.h>
@@ -103,15 +104,33 @@ static int smash(const char *what)
 	} else if (!strcmp(what, "shadow")) {
 		/* The library's span is this program's own reservation, so a fixed mapping
 		 * may go there: fresh memory of this process's alone in place of the code
-		 * page. It can be written, and it cannot be run: the call into it faults.
+		 * page. It can be written, so it can never be run. To show both, real code
+		 * goes into it, where the library's function was: `mov $42, %eax; ret`. The
+		 * write lands (said on stdout); the call must fault at its first byte. Were
+		 * the page run, the call would return and the program end with 42.
 		 * The library's file, and every other process that runs it, sees nothing. */
-		void *code = page_of((void *)greet_relro()->add);
-		if (mmap(code, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0) == MAP_FAILED) {
+		static const unsigned char forty_two[] = { 0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3 };
+		/* Asked before the mapping: greet_relro() is code of that page too. */
+		int (*add)(int, int) = greet_relro()->add;
+		unsigned char *volatile code = (unsigned char *)add;
+		void *page = page_of(code);
+		if ((uintptr_t)code - (uintptr_t)page > PAGE - sizeof forty_two) {
+			fprintf(stderr, "cgreet: shadow: the function crosses its page\n");
+			return 3;
+		}
+		if (mmap(page, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0) == MAP_FAILED) {
 			perror("cgreet: shadow");
 			return 1;
 		}
-		poke(code);
-		return greet_relro()->add(2, 3);
+		for (size_t i = 0; i < sizeof forty_two; i++)
+			code[i] = forty_two[i];
+		if (memcmp(code, forty_two, sizeof forty_two)) {
+			fprintf(stderr, "cgreet: shadow: the bytes are not there\n");
+			return 4;
+		}
+		printf("cgreet: shadow written\n");
+		fflush(stdout);
+		return add(2, 3);
 	} else {
 		fprintf(stderr, "cgreet: smash what?\n");
 		return 2;

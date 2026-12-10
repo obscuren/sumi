@@ -3523,13 +3523,18 @@ const DYNAMIC_CHELLO_MAX: u64 = 16 << 10;
 ///   library's and the program's own, by `mprotect` and by a mapping in their place, and
 ///   every answer is an error (`EACCES` 13; `EINVAL` 22 for a fixed mapping outside the
 ///   program's own reservations); the library still runs.
-/// - **`cgreet smash`** (`k.out`): four writes that must not go through, each in a process
+/// - **`cgreet smash`** (`k.out`): four things that must not go through, each in a process
 ///   of its own, each killed by a page fault (the kernel's kill line four times, exit code
-///   137 each): into the program's own RELRO run, into the library's, into the library's
-///   code, and a call into a private page the program mapped in the code's place (it can
-///   be written and so can never be run). The kill line is allowed only around them. The
-///   `cgreet` after them (`g10.out`) runs the library as before: its pages in the image
-///   are what they were.
+///   137 each). Three writes: into the program's own RELRO run, into the library's, into
+///   the library's code; a write that went through would end with 0 and no kill line. And
+///   `shadow`: the program maps a private page in the place of the library's code page,
+///   writes `mov $42, %eax; ret` where the library's function was (that write lands, and
+///   the program says so: `s.out`) and calls it. A page that can be written is never run, so the call
+///   faults at its first byte; were it run, the program would end with 42, which fails
+///   the boot at that line (fix round 1, review I1:
+///   `the_shadow_step_tells_a_kill_from_a_page_that_ran`). The kill line is allowed only
+///   around the four. The `cgreet` after them (`g10.out`) runs the library as before: its
+///   pages in the image are what they were.
 const FUDE_LIBS: &[qemu::Step] = &[
     // The kill line is not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
     // instead, but around the four crashes. This first `Forbid` step stands before the
@@ -3630,7 +3635,7 @@ const FUDE_LIBS: &[qemu::Step] = &[
         text: KILLED,
     },
     qemu::Step::Type(
-        "for w in relro librelro text shadow; do cgreet smash $w; echo $w $? >> k.out; done\n",
+        "for w in relro librelro text; do cgreet smash $w; echo $w $? >> k.out; done\n",
     ),
     // One kill line for each, in order: an `Expect` reads on from the last one's line.
     qemu::Step::Expect {
@@ -3645,12 +3650,7 @@ const FUDE_LIBS: &[qemu::Step] = &[
         tag: "user",
         text: GREET_KILLED,
     },
-    qemu::Step::Expect {
-        tag: "user",
-        text: GREET_KILLED,
-    },
-    // The shell's line for each end: `checker` may report the first three before or after
-    // the later kills; the last comes after the last kill.
+    // The shell's line for each end: `checker` reports them together, after the kills.
     qemu::Step::Seen {
         tag: "checker",
         text: "k.out: relro 137",
@@ -3659,13 +3659,33 @@ const FUDE_LIBS: &[qemu::Step] = &[
         tag: "checker",
         text: "k.out: librelro 137",
     },
-    qemu::Step::Seen {
+    qemu::Step::Expect {
         tag: "checker",
         text: "k.out: text 137",
     },
-    qemu::Step::Expect {
+    // The shadow case alone, so that its exit code is the step the script stands at: a
+    // private page that could be written *and* run would return 42 from the call, with no
+    // kill line, and `shadow 42` (any code under 137) fails the boot at that line. Passing
+    // takes the program's word that its bytes are in the page (so the fault is the call's,
+    // not the write's), the kill line, which comes after the three above, and exactly 137.
+    qemu::Step::Type("cgreet smash shadow > s.out; echo shadow $? >> k.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "user",
+        text: GREET_KILLED,
+    },
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "s.out: cgreet: shadow written",
+    },
+    qemu::Step::Seen {
         tag: "checker",
         text: "k.out: shadow 137",
+    },
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "k.out: shadow ",
+        min: 137,
+        warn: None,
     },
     qemu::Step::Forbid {
         tag: "",
@@ -5364,6 +5384,111 @@ mod tests {
         ));
     }
 
+    /// Phase 7.7 Task 7, fix round 1 (review I1): the shadow case of `cgreet smash` proves
+    /// that a page a program wrote is never run only if the step can tell the two ends
+    /// apart. The program writes `mov $42, %eax; ret` into its private page and calls it:
+    /// a page that cannot be run gives the kernel's kill line and status 137; one that can
+    /// gives status 42 and no kill line. The script, walked over each log: the first
+    /// passes; any status under 137 fails at the line that reports it (not by the boot's
+    /// time running out); 137 without a kill line, or a kill with another status, never
+    /// completes.
+    #[test]
+    fn the_shadow_step_tells_a_kill_from_a_page_that_ran() {
+        let open = FUDE_LIBS
+            .iter()
+            .position(|step| {
+                matches!(
+                    step,
+                    qemu::Step::Allow {
+                        tag: "",
+                        text: KILLED
+                    }
+                )
+            })
+            .expect("the kill window");
+        let steps = &FUDE_LIBS[open..];
+        let fail_on = fude_fail_on(FUDE_LIBS);
+        let kill = " 39.189  user     cgreet: killed by #PF page fault at 0x2090a7f0a2f2, cr2 0x2090a7f0a2f2";
+        let out = |what: &str, code: u32| format!(" 39.420  checker  k.out: {what} {code}");
+        let first = [
+            kill.to_string(),
+            kill.to_string(),
+            kill.to_string(),
+            out("relro", 137),
+            out("librelro", 137),
+            out("text", 137),
+        ];
+        let after = " 40.497  checker  g10.out: cgreet: first 5 uid 1002".to_string();
+        // What the program prints once its six bytes are in the page, before it calls them.
+        let written = " 39.419  checker  s.out: cgreet: shadow written".to_string();
+        let run = |last: &[String]| {
+            let lines: Vec<&str> = first.iter().chain(last).map(String::as_str).collect();
+            qemu::replay(steps, &fail_on, &lines)
+        };
+        // Written, then killed at the call: the step passes, and the script with it.
+        // `checker` reports the two files in its own order.
+        assert_eq!(
+            run(&[
+                kill.to_string(),
+                written.clone(),
+                out("shadow", 137),
+                after.clone()
+            ]),
+            Ok(true)
+        );
+        assert_eq!(
+            run(&[
+                kill.to_string(),
+                out("shadow", 137),
+                written.clone(),
+                after.clone()
+            ]),
+            Ok(true)
+        );
+        // (The kill line always comes first: the kernel logs it at the fault, and the shell
+        // writes the status only once the process is gone.)
+        // The written page ran: 42, and no kill. Failed at that line.
+        for code in [42, 0, 1, 136] {
+            let failed = run(&[written.clone(), out("shadow", code), after.clone()]);
+            let why = failed.expect_err("a page that ran");
+            assert!(
+                why.contains(&format!("{code} is under 137")) && why.contains("k.out: shadow"),
+                "{why}"
+            );
+        }
+        // A kill with another status, the status without a kill, and a kill before the
+        // bytes were written (the write itself faulting): never done.
+        assert_eq!(
+            run(&[
+                kill.to_string(),
+                written.clone(),
+                out("shadow", 139),
+                after.clone()
+            ]),
+            Ok(false)
+        );
+        assert_eq!(
+            run(&[written.clone(), out("shadow", 137), after.clone()]),
+            Ok(false)
+        );
+        assert_eq!(
+            run(&[kill.to_string(), out("shadow", 137), after.clone()]),
+            Ok(false)
+        );
+        // A kill line outside the window fails the boot as before.
+        let late = run(&[
+            kill.to_string(),
+            written.clone(),
+            out("shadow", 137),
+            after.clone(),
+            kill.to_string(),
+        ]);
+        assert!(
+            late.expect_err("a kill after the window")
+                .contains("forbidden")
+        );
+    }
+
     /// Phase 7.7 Task 6: `fude-libs`, the sixth fude boot, is a fude boot like the others (on
     /// the login image, with their login and logout, failing on their lines, allowing none),
     /// so every check of the boots' scripts in this file runs over it too. It runs the same
@@ -5421,7 +5546,10 @@ mod tests {
         assert_eq!(kill(&script[0]), Some(false));
         let windows: Vec<bool> = lines.iter().filter_map(kill).collect();
         assert_eq!(windows, [false, true, false]);
-        // Inside the window: one typed line, and a kill line for each of its four crashes.
+        // Inside the window: two typed lines, and a kill line for each of the four crashes.
+        // The last one's is waited for after its line is typed, in any order with its
+        // exit code (fix round 1: the code is the ordered step, so a wrong one fails the
+        // boot when it is read).
         let open = lines.iter().position(|s| kill(s) == Some(true)).unwrap();
         let shut = lines.iter().rposition(|s| kill(s) == Some(false)).unwrap();
         let inside = &lines[open + 1..shut];
@@ -5435,16 +5563,28 @@ mod tests {
         assert_eq!(
             typed_inside,
             [
-                "for w in relro librelro text shadow; do cgreet smash $w; echo $w $? >> k.out; done\n"
+                "for w in relro librelro text; do cgreet smash $w; echo $w $? >> k.out; done\n",
+                "cgreet smash shadow > s.out; echo shadow $? >> k.out\n",
             ]
         );
-        let kills = inside
+        let shadow = inside
             .iter()
-            .filter(|step| {
-                matches!(step, qemu::Step::Expect { tag: "user", text } if *text == GREET_KILLED)
-            })
-            .count();
-        assert_eq!(kills, 4);
+            .rposition(|step| matches!(step, qemu::Step::Type(_)))
+            .unwrap();
+        let kills = |steps: &[qemu::Step]| {
+            steps
+                .iter()
+                .filter(|step| {
+                    matches!(
+                        step,
+                        qemu::Step::Expect { tag: "user", text }
+                        | qemu::Step::SeenAfter { tag: "user", text } if *text == GREET_KILLED
+                    )
+                })
+                .count()
+        };
+        assert_eq!(kills(&inside[..shadow]), 3);
+        assert_eq!(kills(&inside[shadow..]), 1);
         assert_eq!(GREET_KILLED, "cgreet: killed by #PF page fault at 0x");
         for what in ["relro", "librelro", "text", "shadow"] {
             let line = format!("k.out: {what} 137");
@@ -5457,6 +5597,28 @@ mod tests {
                 "{line}"
             );
         }
+        // The shadow case's exit code is read as a number, the step the script stands at
+        // once its line is typed: any code under 137 fails the boot at that line.
+        assert!(matches!(
+            inside[shadow + 1..],
+            [
+                qemu::Step::SeenAfter { tag: "user", .. },
+                qemu::Step::Seen {
+                    tag: "checker",
+                    text: "s.out: cgreet: shadow written"
+                },
+                qemu::Step::Seen {
+                    tag: "checker",
+                    text: "k.out: shadow 137"
+                },
+                qemu::Step::ExpectAtLeast {
+                    tag: "checker",
+                    text: "k.out: shadow ",
+                    min: 137,
+                    warn: None
+                }
+            ]
+        ));
         // A `cgreet` runs after the window: the library is what it was.
         assert!(matches!(
             lines[shut + 1..],
@@ -5492,7 +5654,8 @@ mod tests {
                 "only /tmp -- cgreet > g7.out\n",
                 "cp /sys/lib/libgreet.so .; LD_LIBRARY_PATH=/tmp cgreet 2> g8e.out; echo $? > g8.out\n",
                 "cgreet text > g9.out\n",
-                "for w in relro librelro text shadow; do cgreet smash $w; echo $w $? >> k.out; done\n",
+                "for w in relro librelro text; do cgreet smash $w; echo $w $? >> k.out; done\n",
+                "cgreet smash shadow > s.out; echo shadow $? >> k.out\n",
                 "cgreet > g10.out\n",
             ]
         );
@@ -5527,7 +5690,7 @@ mod tests {
                 "g8e.out: Error loading shared library libgreet.so: Permission denied (needed by /bin/cgreet)",
                 "g8.out: 127",
                 "g9.out: cgreet: text mprotect 13 13 13 13 fixed 22 22 shared 13 13 wx 13 13 still first",
-                "k.out: shadow 137",
+                "k.out: text 137",
                 "g10.out: cgreet: first 5 uid 1002",
             ]
         );
