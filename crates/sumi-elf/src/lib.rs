@@ -127,6 +127,29 @@ pub unsafe fn own_main_stack_size(ehdr: *const u8) -> Option<u64> {
     main_stack_size_in(unsafe { core::slice::from_raw_parts(ehdr, len) })
 }
 
+/// The run a file's linker marked read-only after relocation (`PT_GNU_RELRO`), from the
+/// file's first bytes `head` (its ELF header and program-header table: [`headers_len`] bytes
+/// or more): the file's kind, the run's address as the file gives it and its size in memory.
+/// The first such header counts. `None` if `head` is not such headers or has no such header.
+/// Never panics on any input.
+pub(crate) fn relro_run(head: &[u8]) -> Option<(ElfKind, u64, u64)> {
+    let Header {
+        kind,
+        phoff,
+        phentsize,
+        phnum,
+        table_end,
+        ..
+    } = header(head).ok()?;
+    if table_end > head.len() {
+        return None;
+    }
+    (0..phnum)
+        .map(|i| phoff + i * phentsize)
+        .find(|&p| u32_at(head, p) == Some(PT_GNU_RELRO))
+        .and_then(|p| Some((kind, u64_at(head, p + 16)?, u64_at(head, p + 40)?)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElfError {
     TooShort,
@@ -211,6 +234,8 @@ const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 /// A program header whose size in memory is the main stack the file asks for.
 const PT_GNU_STACK: u32 = 0x6474_e551;
+/// The run the linker marks read-only after relocation ([`reloc::relro_pages`]).
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 /// `e_type`: a fixed-address executable.
 const ET_EXEC: u16 = 2;
 /// `e_type`: a position-independent executable (or a shared object).

@@ -93,6 +93,24 @@ pub static TEST_TOUCH_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TOUCH_RU
 #[cfg(feature = "ktest")]
 pub static TEST_SLICE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SLICE_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): mappings by page range (`vmo_map_range`, `vm_unmap`,
+/// `vm_protect`; invariants M13 and M14). Its bootstrap names its part; exits with 0 if every
+/// rule held, else with the number of the first check that failed (two parts end in a page
+/// fault instead).
+#[cfg(feature = "ktest")]
+pub static TEST_RANGE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_RANGE_RULES_ELF"));
+
+/// Test fixture (`user/testprogs`): races between the range calls and a thread on another
+/// core that uses the page.
+#[cfg(feature = "ktest")]
+pub static TEST_RANGE_RACE_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_RANGE_RACE_ELF"));
+
+/// Test fixture (`user/testprogs`): writes into its own RELRO run after start (to a constant
+/// table of function pointers, or with a handle named `last` to the run's last word), which
+/// must kill it (invariant M6).
+#[cfg(feature = "ktest")]
+pub static TEST_RELRO_WRITE_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_RELRO_WRITE_ELF"));
+
 /// Test fixture (`user/testprogs`): touches a fill-on-touch object in ways that must kill it.
 #[cfg(feature = "ktest")]
 pub static TEST_TOUCH_HOG_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TOUCH_HOG_ELF"));
@@ -474,6 +492,7 @@ pub(crate) mod tests {
     use crate::user::syscalls::SYS_TEST_IRQ_ENABLED;
     use crate::{sched, time};
 
+    mod ranges;
     mod slices;
 
     /// How long a test sleeps between looks at a program it waits for. It sleeps rather than

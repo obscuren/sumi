@@ -721,6 +721,13 @@ impl MemoryObject {
         self.root().uses.lock().mappings
     }
 
+    /// How many writable mappings hold the object now, plus the writes under way; for a
+    /// slice, its parent (ktest builds).
+    #[cfg(feature = "ktest")]
+    pub fn writable(&self) -> usize {
+        self.root().uses.lock().writable
+    }
+
     /// How many DMA pins hold the object now; for a slice, its parent (ktest builds).
     #[cfg(feature = "ktest")]
     pub fn pins(&self) -> usize {
@@ -755,6 +762,7 @@ impl MemoryObject {
         Ok(MappedObject {
             object: self.clone(),
             access,
+            counted: true,
         })
     }
 
@@ -1094,14 +1102,18 @@ impl Drop for Pinned {
     }
 }
 
-/// A memory object held by one mapping that allows `access`: counted in the object's uses
-/// while it lives ([`MemoryObject::mapped`]). The address space drops it only once the
-/// mapping's pages are out of its page tables and shot down on every core (or were never
-/// mapped), so the object stops counting as writable or executable only once nothing
-/// translates to it so.
+/// A memory object held by one mapping record that allows `access`: counted in the object's
+/// uses while it lives ([`MemoryObject::mapped`]). The address space takes it out of the
+/// counts ([`uncount`](Self::uncount), or by dropping it) only once the record's pages are
+/// out of its page tables and shot down on every core (or were never mapped), so the object
+/// stops counting as writable or executable only once nothing translates to it so. The same
+/// holds for a record that loses write ([`lower`](Self::lower)).
 pub struct MappedObject {
     object: Arc<MemoryObject>,
     access: Access,
+    /// Whether the object's uses still count this record: false once
+    /// [`uncount`](Self::uncount) took it out, ahead of the drop.
+    counted: bool,
 }
 
 impl MappedObject {
@@ -1114,10 +1126,53 @@ impl MappedObject {
     pub fn access(&self) -> Access {
         self.access
     }
-}
 
-impl Drop for MappedObject {
-    fn drop(&mut self) {
+    /// A second record of the same mapping, for an address space that cuts a record in two
+    /// (`vmm`, invariant M13): it holds the object and is counted again, with the same
+    /// access. It needs no check: the object is already mapped so, by this record.
+    pub fn split(&self) -> MappedObject {
+        assert!(
+            self.counted,
+            "memory: split of a record that is not counted"
+        );
+        // Where `mapped` counted it: a slice's mapping in its parent's uses.
+        let mut uses = self.object.root().uses.lock();
+        uses.mappings += 1;
+        match self.access {
+            Access::Read => {}
+            Access::ReadWrite => uses.writable += 1,
+            Access::ReadExecute => uses.executable += 1,
+        }
+        drop(uses);
+        MappedObject {
+            object: self.object.clone(),
+            access: self.access,
+            counted: true,
+        }
+    }
+
+    /// Makes a writable record read-only (`vm_protect`, invariant M14): the object counts
+    /// one writable mapping less, and the record stays a mapping of it. The caller has
+    /// cleared write in the page tables and shot the pages down on every core first, as
+    /// before a drop. A record that is not writable is left as it is.
+    pub fn lower(&mut self) {
+        if self.access != Access::ReadWrite {
+            return;
+        }
+        if self.counted {
+            self.object.root().uses.lock().writable -= 1;
+        }
+        self.access = Access::Read;
+    }
+
+    /// Takes the record out of the object's counts now, while it still holds the object:
+    /// for a record removed under the address-space lock (its pages out of the page tables
+    /// and shot down), which is dropped, with what may be the object's last reference, only
+    /// after that lock is released. Dropping it later counts nothing twice.
+    pub fn uncount(&mut self) {
+        if !core::mem::replace(&mut self.counted, false) {
+            return;
+        }
         // Where `mapped` counted it: a slice's mapping in its parent's uses.
         let mut uses = self.object.root().uses.lock();
         uses.mappings -= 1;
@@ -1126,6 +1181,12 @@ impl Drop for MappedObject {
             Access::ReadWrite => uses.writable -= 1,
             Access::ReadExecute => uses.executable -= 1,
         }
+    }
+}
+
+impl Drop for MappedObject {
+    fn drop(&mut self) {
+        self.uncount();
     }
 }
 

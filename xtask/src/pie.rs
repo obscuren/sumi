@@ -72,8 +72,16 @@ fn headers(elf: &[u8]) -> Result<(u16, Vec<Phdr>), String> {
 /// - no two `PT_LOAD` segments share a page (the loader's own rule, `sumi_elf`'s
 ///   `SegmentsOverlap`), and none is writable and executable;
 /// - it has a dynamic section (`PT_DYNAMIC`), which lies inside a writable `PT_LOAD`, and so
-///   does the run the linker marks read-only after relocation (`PT_GNU_RELRO`), if it has
-///   one: the relocator writes there, and the kernel does not enforce RELRO yet;
+///   does the run the linker marks read-only after relocation (`PT_GNU_RELRO`): the
+///   relocator writes there;
+/// - it has such a run, and the run is whole pages that are nothing else's: it starts its
+///   writable segment, on a page boundary, and ends on a page boundary. The program's start
+///   code takes write away from the run's whole pages once it has relocated itself
+///   (`sumi_elf::reloc::relro_pages`, invariant M6; phase 7.7, pre-flight A9): a run that
+///   ended inside a page would keep its last page writable, one that started inside its
+///   segment would have writable data before it on its first page, and a file without a run
+///   has nothing protected. The linker pads no run under a `SECTIONS` script, so the three
+///   scripts do;
 /// - it has a `PT_GNU_STACK` header (where a file's own main-stack size goes).
 pub fn check_layout(elf: &[u8]) -> Result<(), String> {
     let (e_type, phdrs) = headers(elf)?;
@@ -114,35 +122,61 @@ pub fn check_layout(elf: &[u8]) -> Result<(), String> {
             }
         }
     }
-    let in_writable_load = |p: &Phdr| -> Result<bool, String> {
+    // The writable segment that holds all of `p`, if one does.
+    let writable_load = |p: &Phdr| -> Result<Option<&Phdr>, String> {
         let p_end = end(p)?;
         for l in &loads {
             if l.flags & PF_W != 0 && l.vaddr <= p.vaddr && p_end <= end(l)? {
-                return Ok(true);
+                return Ok(Some(l));
             }
         }
-        Ok(false)
+        Ok(None)
     };
-    let mut dynamic = false;
+    let (mut dynamic, mut relro) = (false, false);
     for p in &phdrs {
         let name = match p.kind {
             PT_DYNAMIC => {
                 dynamic = true;
                 "its dynamic section (PT_DYNAMIC)"
             }
-            PT_GNU_RELRO => "its RELRO run (PT_GNU_RELRO)",
+            PT_GNU_RELRO => {
+                relro = true;
+                "its RELRO run (PT_GNU_RELRO)"
+            }
             _ => continue,
         };
-        if !in_writable_load(p)? {
+        let Some(load) = writable_load(p)? else {
             return Err(format!(
                 "has {name}, at {:#x}, outside every writable segment: the relocator could not \
                  write there",
                 p.vaddr
             ));
+        };
+        if p.kind != PT_GNU_RELRO {
+            continue;
         }
+        let what = if load.vaddr != p.vaddr {
+            "does not start its writable segment"
+        } else if p.vaddr % PAGE != 0 {
+            "does not start on a page boundary"
+        } else if end(p)? % PAGE != 0 || p.memsz == 0 {
+            "does not end on a page boundary"
+        } else {
+            continue;
+        };
+        return Err(format!(
+            "has {name}, at {:#x} with {:#x} bytes, that {what}: the start code could not \
+             make all of it, and nothing else, read-only",
+            p.vaddr, p.memsz
+        ));
     }
     if !dynamic {
         return Err("has no dynamic section (PT_DYNAMIC)".into());
+    }
+    if !relro {
+        return Err(
+            "has no RELRO run (PT_GNU_RELRO): nothing of it would be read-only after start".into(),
+        );
     }
     if !phdrs.iter().any(|p| p.kind == PT_GNU_STACK) {
         return Err("has no PT_GNU_STACK header".into());
@@ -218,10 +252,9 @@ mod tests {
     #[test]
     fn the_scripts_layout_passes() {
         assert_eq!(check(&good()), Ok(()));
-        // Without a RELRO run, and with a stack size of its own.
+        // With a stack size of its own.
         let mut phdrs = good();
-        phdrs.remove(5);
-        phdrs[5].3 = 16 << 10;
+        phdrs[6].3 = 16 << 10;
         assert_eq!(check(&phdrs), Ok(()));
     }
 
@@ -284,6 +317,55 @@ mod tests {
         let mut phdrs = good();
         phdrs.remove(4);
         assert!(check(&phdrs).unwrap_err().contains("no dynamic section"));
+    }
+
+    /// Phase 7.7 Task 2 (pre-flight A9; invariant M6): every runtime's start takes write away
+    /// from the whole pages of the file's RELRO run, so the run of a file a linker script
+    /// laid out must be whole pages and nothing else's: it starts its writable segment, on a
+    /// page boundary, and ends on one. A file without a run has nothing protected.
+    #[test]
+    fn check_layout_wants_page_aligned_relro() {
+        assert_eq!(check(&good()), Ok(()));
+        // A run of several pages, in a segment of its own (what the scripts give).
+        let mut phdrs = good();
+        phdrs[3] = (PT_LOAD, R | W, 0x4000, 0x2000);
+        phdrs[5] = (PT_GNU_RELRO, R, 0x4000, 0x2000);
+        phdrs.insert(4, (PT_LOAD, R | W, 0x6000, 0x90));
+        assert_eq!(check(&phdrs), Ok(()));
+        // Ending inside a page (what the scripts gave before: the linker pads no run under
+        // a script): the start would leave the run's last page writable.
+        for memsz in [0x128, 0x800, 0xfff, 0x1001, 0x1288] {
+            let mut phdrs = good();
+            phdrs[5].3 = memsz;
+            let err = check(&phdrs).unwrap_err();
+            assert!(
+                err.contains("PT_GNU_RELRO") && err.contains("does not end on a page boundary"),
+                "{memsz:#x}: {err}"
+            );
+        }
+        // Not at its segment's start: writable data would lie before it on its first page.
+        let mut phdrs = good();
+        phdrs[5] = (PT_GNU_RELRO, R, 0x4800, 0x800);
+        let err = check(&phdrs).unwrap_err();
+        assert!(err.contains("does not start its writable segment"), "{err}");
+        let mut phdrs = good();
+        phdrs[3] = (PT_LOAD, R | W, 0x4000, 0x2800);
+        phdrs[5] = (PT_GNU_RELRO, R, 0x5000, 0x1000);
+        let err = check(&phdrs).unwrap_err();
+        assert!(err.contains("does not start its writable segment"), "{err}");
+        // At its segment's start, but the segment starts inside a page (the linker's layout
+        // without a script): a static file is laid out by a script, and is refused.
+        let mut phdrs = good();
+        phdrs[3] = (PT_LOAD, R | W, 0x4010, 0x17f0);
+        phdrs[4] = (PT_DYNAMIC, R | W, 0x4020, 0xb0);
+        phdrs[5] = (PT_GNU_RELRO, R, 0x4010, 0xff0);
+        let err = check(&phdrs).unwrap_err();
+        assert!(err.contains("does not start on a page boundary"), "{err}");
+        // No run at all.
+        let mut phdrs = good();
+        phdrs.remove(5);
+        let err = check(&phdrs).unwrap_err();
+        assert!(err.contains("has no RELRO run (PT_GNU_RELRO)"), "{err}");
     }
 
     #[test]

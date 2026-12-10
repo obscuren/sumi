@@ -65,7 +65,32 @@ unsafe extern "C" fn relocate_or_exit(base: usize, dynamic: *const u64) {
     }
 }
 
-/// Sets up the main thread's thread-local block (before anything can touch a thread-local),
+/// Takes write away, for good, from the run the program's linker marked read-only after
+/// relocation (`PT_GNU_RELRO`: the thread-local template, the relocated constants, the
+/// dynamic section, the table of addresses): `sumi_elf::reloc::relro_pages` of the file's
+/// own headers, then `vm_protect` (invariant M6; phase 7.7 Task 2, as `sumi-rt`'s
+/// `protect_relro_or_exit` does). A file whose run holds no whole page protects nothing. A
+/// run the kernel will not protect (its header names pages the program does not have) ends
+/// the program with `EXIT_RELRO` (104): it never runs with those constants writable.
+#[cfg(not(test))]
+fn protect_relro_or_exit() {
+    // SAFETY: the linker defines `__ehdr_start` at the program's ELF header, the first byte
+    // of its first segment (`user-std.ld`); only its address is taken here.
+    unsafe extern "C" {
+        static __ehdr_start: u8;
+    }
+    // SAFETY: the program's file is loaded at `__ehdr_start`, its ELF header and
+    // program-header table mapped readable from there (`user-std.ld`).
+    if let Some((start, end)) = unsafe { sumi_elf::reloc::relro_pages(&raw const __ehdr_start) }
+        && sumi_sys::vm_protect(start as u64, (end - start) as u64).is_err()
+    {
+        sumi_sys::exit(sumi_elf::reloc::EXIT_RELRO);
+    }
+}
+
+/// Makes the program's RELRO run read-only (the first thing it does: the program is
+/// relocated, and nothing writes the run again), sets up the main thread's thread-local
+/// block (before anything can touch a thread-local),
 /// notes its stack (`sp` is the stack pointer the kernel entered the program with), reads
 /// the start-up message, runs the C `main` rustc generates (which runs `std`'s runtime
 /// set-up, the program's `main` and the runtime's clean-up), runs the main thread's
@@ -79,7 +104,9 @@ extern "C" fn start(sp: u64) -> ! {
     unsafe extern "C" {
         fn main(argc: isize, argv: *const *const u8) -> i32;
     }
-    // SAFETY: the first thing the process does, on its only thread.
+    protect_relro_or_exit();
+    // SAFETY: the first thing the process does that touches its thread-locals, on its only
+    // thread.
     if unsafe { tls::init_main() }.is_err() {
         sumi_sys::exit(EXIT_NO_MEMORY_AT_START);
     }

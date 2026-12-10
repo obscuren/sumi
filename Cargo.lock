@@ -553,6 +553,7 @@ dependencies = [
  "sumi-abi",
  "sumi-blit",
  "sumi-config",
+ "sumi-elf",
  "sumi-proto",
  "sumi-rt",
 ]

@@ -89,8 +89,9 @@ impl Space for Fake {
         Ok(self.next_addr - len)
     }
 
-    fn unmap(&mut self, start: u64, len: u64) {
+    fn unmap_range(&mut self, start: u64, len: u64) -> Result<(), i32> {
         self.unmapped.push((start, len));
+        Ok(())
     }
 }
 
@@ -668,10 +669,22 @@ fn anonymous_memory_only() {
         ),
         -i64::from(EINVAL)
     );
+    // A part of a mapping is unmapped at once (phase 7.7 Task 2), and the rest when it is
+    // freed: the two pages around the hole, each once.
     assert_eq!(call(&mut p, nr::MUNMAP, &[a as u64 + 4096, 4096]), 0);
-    assert!(p.os().unmapped.is_empty());
+    assert_eq!(p.os().unmapped, [(a as u64 + 4096, 4096)]);
     assert_eq!(call(&mut p, nr::MUNMAP, &[a as u64, 3 * 4096]), 0);
-    assert_eq!(p.os().unmapped, [(a as u64, 3 * 4096)]);
+    assert_eq!(
+        p.os().unmapped[1..],
+        [(a as u64, 4096), (a as u64 + 2 * 4096, 4096)]
+    );
+    // Not page-aligned, or no length.
+    assert_eq!(
+        call(&mut p, nr::MUNMAP, &[b as u64 + 1, 4096]),
+        -i64::from(EINVAL)
+    );
+    assert_eq!(call(&mut p, nr::MUNMAP, &[b as u64, 0]), -i64::from(EINVAL));
+    assert_eq!(p.os().unmapped.len(), 3);
 }
 
 #[test]

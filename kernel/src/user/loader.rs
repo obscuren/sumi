@@ -288,7 +288,7 @@ mod tests {
     use crate::user::process::{SpawnError, run_program, spawn_with_log};
     use crate::user::{
         TEST_BAD_PTR_ELF, TEST_DEEP_MAIN_ELF, TEST_EXIT_ZERO_ELF, TEST_EXIT_ZERO_EXEC_ELF,
-        TEST_STACK_BIG_ELF, TEST_STACK_SMALL_ELF,
+        TEST_RELRO_WRITE_ELF, TEST_STACK_BIG_ELF, TEST_STACK_SMALL_ELF,
     };
     use sumi_abi::JobLimits;
     use sumi_abi::layout::{
@@ -624,6 +624,121 @@ mod tests {
         assert_eq!(status, Some(ExitStatus::Exited(code)), "log:\n{log}");
         assert!(!log.contains("killed"), "log:\n{log}");
         assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    /// The program header of kind `kind` in `elf` (its offset in the file), and the page
+    /// after the last page any segment of the file takes (as the file counts addresses).
+    fn header_and_image_end(elf: &[u8], kind: u32) -> (usize, u64) {
+        let u64_at = |at: usize| u64::from_le_bytes(elf[at..at + 8].try_into().expect("8 bytes"));
+        let phoff = u64_at(32) as usize;
+        let phnum = usize::from(u16::from_le_bytes(elf[56..58].try_into().unwrap()));
+        let headers = || (0..phnum).map(|i| phoff + 56 * i);
+        let kind_of = |p: usize| u32::from_le_bytes(elf[p..p + 4].try_into().unwrap());
+        let header = headers()
+            .find(|&p| kind_of(p) == kind)
+            .expect("a header of that kind");
+        let end = headers()
+            .filter(|&p| kind_of(p) == 1)
+            .map(|p| (u64_at(p + 16) + u64_at(p + 40)).next_multiple_of(4096))
+            .max()
+            .expect("a segment");
+        (header, end)
+    }
+
+    ktest!(relro_write_is_killed, {
+        // Invariant M6: the run a program's linker marked read-only after relocation is
+        // read-only once its start code is done (`sumi-rt`: `relro_pages`, `vm_protect`). A
+        // write to a constant table of function pointers after start is a page fault.
+        const PT_GNU_RELRO: u32 = 0x6474_e552;
+        let (relro, _) = header_and_image_end(TEST_RELRO_WRITE_ELF, PT_GNU_RELRO);
+        let u64_at =
+            |at: usize| u64::from_le_bytes(TEST_RELRO_WRITE_ELF[at..at + 8].try_into().unwrap());
+        let job = job_of_frames(1024);
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            status = Some(run_program(&job, TEST_RELRO_WRITE_ELF, "relro_write"));
+        });
+        assert_eq!(
+            status,
+            Some(ExitStatus::Killed { vector: 14 }),
+            "log:\n{log}"
+        );
+        assert!(
+            log.contains("user relro_write: killed by #PF page fault at 0x"),
+            "captured log:\n{log}"
+        );
+        assert_eq!(job.usage(), JobLimits::default());
+        // The last word of the run, on its last page, is as read-only as the table.
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            use crate::object::{DEBUG_LOG_RIGHTS, Object};
+            let (_, process) = crate::user::process::spawn(
+                &job,
+                TEST_RELRO_WRITE_ELF,
+                "relro_write",
+                crate::user::identity::Identity::ROOT,
+                alloc::vec![
+                    (Object::DebugLog, DEBUG_LOG_RIGHTS),
+                    (Object::DebugLog, DEBUG_LOG_RIGHTS)
+                ],
+                b"debug_log\0last\0",
+            )
+            .expect("it loads");
+            status = Some(process.wait_exit());
+        });
+        assert_eq!(
+            status,
+            Some(ExitStatus::Killed { vector: 14 }),
+            "log:\n{log}"
+        );
+        assert!(
+            log.contains("user relro_write: killed by #PF page fault at 0x"),
+            "captured log:\n{log}"
+        );
+        assert_eq!(job.usage(), JobLimits::default());
+        // The run is whole pages (the linker script; `xtask`'s `check_layout`), so none of
+        // it was left writable.
+        let (vaddr, memsz) = (u64_at(relro + 16), u64_at(relro + 40));
+        assert_eq!(
+            (vaddr % 4096, memsz % 4096),
+            (0, 0),
+            "{vaddr:#x} + {memsz:#x}"
+        );
+        assert!(memsz >= 4096);
+    });
+
+    ktest!(relro_protect_failure_exits_104, {
+        // Invariant M6 (pre-flight A9): a program whose start code cannot take write away
+        // from its RELRO run ends with 104 before `main`. The file: `exit_zero` with the
+        // size of its `PT_GNU_RELRO` header changed to reach one page past the file's last
+        // segment. The kernel does not read that header, so the file loads as any file;
+        // `vm_protect` meets a page that is not mapped, is `Invalid` and changes nothing.
+        const PT_GNU_RELRO: u32 = 0x6474_e552;
+        let mut elf = TEST_EXIT_ZERO_ELF.to_vec();
+        let (relro, image_end) = header_and_image_end(&elf, PT_GNU_RELRO);
+        let vaddr = u64::from_le_bytes(elf[relro + 16..relro + 24].try_into().unwrap());
+        assert_eq!(vaddr % 4096, 0);
+        let memsz = image_end + 4096 - vaddr;
+        elf[relro + 40..relro + 48].copy_from_slice(&memsz.to_le_bytes());
+        assert!(
+            sumi_elf::parse(&elf).is_ok(),
+            "the patched file still loads"
+        );
+        let job = job_of_frames(1024);
+        let mut status = None;
+        let log = crate::klog::capture(|| {
+            status = Some(run_program(&job, &elf, "exit_zero"));
+        });
+        let code = sumi_elf::reloc::EXIT_RELRO;
+        assert_eq!(code, 104);
+        assert_eq!(status, Some(ExitStatus::Exited(code)), "log:\n{log}");
+        assert!(!log.contains("killed"), "log:\n{log}");
+        assert_eq!(job.usage(), JobLimits::default());
+        // The file as built protects its run and exits with 0.
+        assert_eq!(
+            run_program(&job, TEST_EXIT_ZERO_ELF, "exit_zero"),
+            ExitStatus::Exited(0)
+        );
     });
 
     ktest!(stack_big_refused, {

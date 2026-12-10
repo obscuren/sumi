@@ -133,15 +133,45 @@ unsafe extern "C" fn relocate_or_exit(base: usize, dynamic: *const u64) {
     }
 }
 
-/// Runs the program's `main` and exits with its result. `sp` is the stack pointer the kernel
-/// entered the program with and `ehdr` the image's base (null in a fixed-address build),
-/// both from `_start`: what [`stack`] needs to know the main stack.
+/// Takes write away, for good, from the run the program's linker marked read-only after
+/// relocation (`PT_GNU_RELRO`: the relocated constants, the dynamic section, the table of
+/// addresses): `sumi_elf::reloc::relro_pages` of the file's own headers at `ehdr`, then
+/// `vm_protect` (invariant M6). A start calls it once the program is relocated, before
+/// anything else: this crate's own, and `sumi-posix`'s for a C program (`std` has the same
+/// few lines in its start file).
+///
+/// A program without such a run, or whose run holds no whole page, or loaded without its
+/// headers (`ehdr` null: a fixed-address build), protects nothing and starts as before. A
+/// run the kernel will not protect (the header names pages the program does not have) ends
+/// the program with `sumi_elf::reloc::EXIT_RELRO` (104): it never runs with constants it
+/// was promised it could not change still writable.
+///
+/// # Safety
+/// `ehdr` is null, or the address the running program's file was loaded at (the linker's
+/// `__ehdr_start`), with its headers mapped there, as Sumi's linker scripts place them; and
+/// the program's relocations are applied (nothing writes the run after this).
+pub unsafe fn protect_relro_or_exit(ehdr: *const u8) {
+    // SAFETY: the caller's contract is `relro_pages`'.
+    if let Some((start, end)) = unsafe { sumi_elf::reloc::relro_pages(ehdr) }
+        && vm_protect(start as u64, (end - start) as u64).is_err()
+    {
+        exit(sumi_elf::reloc::EXIT_RELRO);
+    }
+}
+
+/// Makes the program's RELRO run read-only ([`protect_relro_or_exit`]), then runs its `main`
+/// and exits with its result. `sp` is the stack pointer the kernel entered the program with
+/// and `ehdr` the image's base (null in a fixed-address build), both from `_start`: what
+/// [`stack`] needs to know the main stack.
 #[cfg(not(any(feature = "std", feature = "no-entry")))]
 extern "C" fn start(sp: u64, ehdr: *const u8) -> ! {
     unsafe extern "Rust" {
         /// The program's `main`, defined with `#[unsafe(no_mangle)]` by the binary.
         fn main() -> i64;
     }
+    // SAFETY: called once, by `_start`, after `relocate_or_exit`, with the image's base:
+    // the linker script puts the file's headers at the start of the first segment.
+    unsafe { protect_relro_or_exit(ehdr) };
     // SAFETY: called once, by `_start`, on the only thread there is, with the image's base:
     // the linker scripts put the file's headers at the start of the first segment.
     unsafe { stack::known::note_main(sp, ehdr) };

@@ -14,16 +14,18 @@
  *
  *   R    the headers, the dynamic symbol and relocation tables, the read-only data
  *   R-X  the code
- *   RW-  what the relocator writes and the linker would have made read-only afterwards
- *        (the RELRO run: the linker requires its sections to be next to each other, and
- *        gives them a segment of their own)
+ *   RW-  what the relocator writes and nothing writes afterwards (the RELRO run: the
+ *        linker requires its sections to be next to each other, and gives them a segment
+ *        of their own)
  *   RW-  the data
  *
  * Nothing relocated lies in a read-only segment (`-z text` is the link's default: it refuses
- * a relocation there). The kernel does not write-protect the RELRO run after relocation yet
- * (open for phase 7.7); it ends on a page boundary, so that it can. A section missing from
- * this list is placed by the linker's own rule; the build checks what came out
- * (`xtask/src/pie.rs`).
+ * a relocation there). Once the program has relocated itself its start code takes write away
+ * from the RELRO run for good (`sumi_elf::reloc::relro_pages`, `vm_protect`: invariant M6;
+ * phase 7.7). It protects whole pages, so the run starts on a page boundary and its last
+ * section is padded to end on one (`.bss.rel.ro` below). A section missing from this list is
+ * placed by the linker's own rule; the build checks what came out, the run's two ends
+ * included (`xtask/src/pie.rs`).
  */
 ENTRY(_start)
 
@@ -51,8 +53,15 @@ SECTIONS
     .dynamic      : { *(.dynamic) }
     .got          : { *(.got) }
     .got.plt      : { *(.got.plt) }
+    /* The run's last section, padded so that the run ends on a page boundary: the start
+     * code makes the run's whole pages read-only, and a run that ended inside a page would
+     * keep that page writable. The linker counts an output section of this name as part
+     * of the run (and pads no run itself under a SECTIONS script). */
+    .bss.rel.ro   : {
+        *(.bss.rel.ro .bss.rel.ro.*)
+        . = ALIGN(4096);
+    }
 
-    . = ALIGN(4096);
     .data : { *(.data .data.*) }
     .bss  : {
         *(.bss .bss.*)

@@ -17,7 +17,7 @@ pub use sumi_abi::{
     IRQ_MSI, IRQ_RIGHTS, JOB_KERNEL_BYTES_MIN, JOB_NEW_APP, JOB_RIGHTS, JobLimits, KILL_BY_MANAGE,
     LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_OK, LOG_READER_RIGHTS, LOG_READERS_MAX, LOG_RECORD_HEADER,
     LOG_RECORD_MAX, LOG_SOURCE_RIGHTS, LOG_TAG_MAX, LOG_TEXT_MAX, LOG_WARN, LogRecord,
-    LogRecordView, MAP_EXEC, MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo,
+    LogRecordView, MAP_EXEC, MAP_REPLACE, MAP_WRITE, MAX_GROUPS, MMIO_RIGHTS, MsgInfo, MsiInfo,
     OBSERVERS_PER_OBJECT, OPENED_PROCESS_RIGHTS, PACKET_SIGNAL, PACKET_USER, PORT_RIGHTS,
     PORT_USER_PACKETS_MAX, PRIORITY_DEFAULT, PRIORITY_MAX, PRIORITY_MIN, PROCESS_RIGHTS, Packet,
     ProcessStatus, QUOTA_RIGHTS, RANDOM_GET_MAX, SIG_EXITED, SIG_PEER_CLOSED, SIG_READABLE,
@@ -37,9 +37,10 @@ use sumi_abi::{
     SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_RANDOM_GET, SYS_SET_FS_BASE, SYS_SPAWN,
     SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
     SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
-    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VM_GIVE_BACK, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED,
-    SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_SLICE, SYS_VMO_UNMAP,
-    SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VM_GIVE_BACK, SYS_VM_PROTECT, SYS_VM_UNMAP,
+    SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_MAP,
+    SYS_VMO_MAP_RANGE, SYS_VMO_READ, SYS_VMO_SLICE, SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC,
+    SYS_WAIT_ONE, SYS_YIELD,
 };
 
 /// The helper that turns a system call result into an [`Error`]: `Ok(value)` for a result of 0
@@ -498,6 +499,12 @@ pub fn port_queue(port: Handle, packet: &Packet) -> Result<(), Error> {
     .map(|_| ())
 }
 
+/// The raw `port_queue(port, packet)` system call, with any arguments: returns 0 or a
+/// negative [`Error`] code.
+pub fn port_queue_raw(port: Handle, packet: u64) -> i64 {
+    syscall6(SYS_PORT_QUEUE, [port.0, packet, 0, 0, 0, 0])
+}
+
 /// Asks for one packet in `port`, with `key`, the first time the object of `h` asserts any of
 /// `signals` (at once if it does already). One-shot: call it again after handling the packet
 /// to keep watching. The observation follows `h`: closing `h`, or moving it away, cancels it
@@ -782,6 +789,44 @@ pub fn vm_give_back(addr: u64, len: u64) -> Result<(), Error> {
 /// the first object.
 pub fn vmo_slice(h: Handle, offset: u64, len: u64) -> Result<Handle, Error> {
     handle(syscall6(SYS_VMO_SLICE, [h.0, offset, len, 0, 0, 0]))
+}
+
+/// Maps the pages `offset..offset + len` of the memory object `h` at `addr` (all three
+/// multiples of 4096, `len` not 0, the range inside the object and inside user space),
+/// readable, plus writable for [`MAP_WRITE`] or executable for [`MAP_EXEC`]. With
+/// [`MAP_REPLACE`] the pages of memory-object mappings already in the range are unmapped
+/// first, in the same step; without it a range that holds a mapped page is `Invalid`.
+/// `Invalid` too for a range that touches a page the program was loaded with or holds part
+/// of a fill-on-touch mapping, and for part of a fill-on-touch object (one is mapped whole
+/// or not at all). `AccessDenied` without the rights `vmo_map` asks; `NoMemory` if this
+/// process's job has no room for a record or a page table. On error nothing has changed.
+pub fn vmo_map_range(h: Handle, addr: u64, offset: u64, len: u64, flags: u64) -> Result<(), Error> {
+    check(syscall6(
+        SYS_VMO_MAP_RANGE,
+        [h.0, addr, offset, len, flags, 0],
+    ))
+    .map(|_| ())
+}
+
+/// Takes the pages of `addr..addr + len` (both multiples of 4096, `len` not 0, inside user
+/// space) out of every memory-object mapping of this process; a mapping that lies partly in
+/// the range keeps its other pages. Addresses of the range that hold nothing are no error.
+/// `Invalid`, and nothing changed, for a range that touches a page the program was loaded
+/// with or holds part of a fill-on-touch mapping (all of one is fine); `NoMemory`, and
+/// nothing changed, if a mapping must be cut in two and the job has no room for the record.
+/// An object lives, with all its frames, until its last mapped page and last handle go.
+pub fn vm_unmap(addr: u64, len: u64) -> Result<(), Error> {
+    check(syscall6(SYS_VM_UNMAP, [addr, len, 0, 0, 0, 0])).map(|_| ())
+}
+
+/// Takes write away from every page of `addr..addr + len` (both multiples of 4096, `len`
+/// not 0, inside user space), for good: a writable page is read-only from then on, a
+/// read-only or executable page stays as it is. No call gives a right back. `Invalid`, and
+/// nothing changed, unless every page of the range is mapped and none lies in a
+/// fill-on-touch mapping (a stack); `NoMemory`, and nothing changed, if a mapping must be
+/// cut and the job has no room for the records.
+pub fn vm_protect(addr: u64, len: u64) -> Result<(), Error> {
+    check(syscall6(SYS_VM_PROTECT, [addr, len, 0, 0, 0, 0])).map(|_| ())
 }
 
 /// Starts a process running the ELF image in the memory object `elf`, in `job`, named `name`,
