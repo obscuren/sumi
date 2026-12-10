@@ -847,6 +847,36 @@ fn background_not_foreground() {
     assert_eq!(h.world.count(&Call::KillJob(1)), 1);
 }
 
+/// Review of Task 6, O-1: a background launch whose stdin is the shell's console input (saved
+/// in another descriptor and given back by a redirection; `&` alone gives a null stdin) gets
+/// no console. Before, it opened a console job at the prompt and put it in front, and the
+/// background program read the keys.
+#[test]
+fn background_with_the_console_input_takes_no_console() {
+    let mut h = Harness::new(true);
+    h.run("exec 3<&0; ./wait <&3 &", |_, launcher| {
+        running(launcher, 1);
+    });
+    let calls = h.world.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, Call::OpenJob(_) | Call::SetForeground(_))),
+        "{calls:?}"
+    );
+    assert_eq!(
+        h.world.spawns(),
+        [Call::Spawn {
+            job: 1,
+            program: "./wait".into(),
+            fds: ["null", "stream", "stream"],
+            tty: None,
+        }]
+    );
+    h.launcher.hang_up();
+    assert_eq!(h.run("wait %1", none), 137);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Ctrl+C and Ctrl+\.
 

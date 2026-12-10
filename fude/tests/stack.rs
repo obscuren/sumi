@@ -301,32 +301,44 @@ fn the_background_runtime_keeps_its_stack_under_a_task_that_waits_deep() {
 }
 
 #[test]
-fn a_cut_short_capture_is_live_on_its_thread_until_it_is_dropped() {
+fn a_cut_short_capture_is_gone_when_it_returns() {
     // A run of the `prompt` function (or a peek) that is cut short is dropped only at the
-    // runtime's next turn, after the capture has returned: the prompt that follows at once
-    // must find it counted.
+    // runtime's next turn. The capture waits for that turn before it returns (review of
+    // Task 9, N-1): the prompt that follows at once finds no task counted, and hands back
+    // the stack a deep command before it left. (Before, the run was still counted there, so
+    // a `prompt` function cut short on every line kept the thread from ever handing back.)
     on_one_thread(|| async {
         let shell = common::shell().await;
         let shell = shell.lock().await;
-        let c = fude::capture::capture(
-            &shell,
-            "sleep 20",
-            20,
-            Duration::from_millis(200),
-            false,
-            None,
-        )
-        .await;
-        assert!(c.timed_out);
-        assert_eq!(live_tasks(), 1, "the run is still there");
-        assert!(!settle());
-        for _ in 0..100 {
-            if live_tasks() == 0 {
-                break;
+        call_deep();
+        // While it runs, the run is counted on this thread (a look from beside it): the
+        // thread hands nothing back under it (review I-1 of Task 9).
+        let (c, counted_meanwhile) = tokio::join!(
+            fude::capture::capture(
+                &shell,
+                "sleep 20",
+                20,
+                Duration::from_millis(200),
+                false,
+                None,
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                (live_tasks(), settle())
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(live_tasks(), 0, "dropped at the runtime's next turn");
+        );
+        assert!(c.timed_out);
+        assert_eq!(
+            counted_meanwhile,
+            (1, false),
+            "the run is counted while it runs"
+        );
+        assert_eq!(live_tasks(), 0, "the run is gone");
+        assert!(
+            settle(),
+            "the deep command's stack goes back at this prompt"
+        );
+        assert_eq!(handed_back(), 1);
     });
 }
 

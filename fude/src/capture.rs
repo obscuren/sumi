@@ -71,9 +71,10 @@ pub async fn capture<SE: ShellExtensions>(
 
     let script = script.to_owned();
     // The run shares the caller's thread with it (on Sumi the interpreter's, a runtime of
-    // one thread), and may outlive this call: cut short, it is dropped only at the runtime's
-    // next turn, and one that closed its output early runs on. It is counted there, so that
-    // the thread hands no stack back under it (`crate::stack`, review I-1 of Task 9).
+    // one thread), and may outlive this call: one that closed its output early runs on, and
+    // one cut short is dropped only at the runtime's next turn (which this call waits for,
+    // below). It is counted there, so that the thread hands no stack back under it
+    // (`crate::stack`, review I-1 of Task 9).
     let run = tokio::spawn(crate::stack::counted_beside(async move {
         let params = copy.default_exec_params();
         let _ = copy
@@ -132,6 +133,11 @@ pub async fn capture<SE: ShellExtensions>(
     }
     if out.timed_out {
         run.abort();
+        // The run is dropped at the runtime's next turn: wait for that turn (review of
+        // Task 9, N-1), so that the prompt that follows at once does not find the run still
+        // counted and keep the thread's stack for it. For a moment only: a run that does not
+        // let go at once is left behind, counted, as before.
+        let _ = within(Duration::from_millis(500), run).await;
     } else {
         // The output is complete (or cut off); give the run a moment to finish.
         out.status = within(Duration::from_millis(500), run)

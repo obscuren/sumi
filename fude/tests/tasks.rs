@@ -202,7 +202,10 @@ fn ended_threads_are_joined_and_their_room_counted_free() {
         HEAP_HEADROOM, KERNEL_HEADROOM, Room, Started, THREAD_STACK, THREAD_START_FRAMES,
     };
 
-    // What each unjoined thread holds, here (the test's own count): a start's worth.
+    // What each unjoined thread holds, here (the test's own count): a start's worth. A
+    // stand-in: on Sumi an ended thread holds the pages of its stack it touched until it is
+    // joined, more or less than this; the rule under test is that the join comes before the
+    // room is measured, whatever the amount.
     let stack_frames = THREAD_START_FRAMES;
     let started = Started::new();
     let room = || {
@@ -397,6 +400,98 @@ fn a_call_without_room_fails_its_command_not_the_shell() {
         assert_eq!(run(&mut shell, &script).await, 0);
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "alive\n");
         ROOM.store(u64::MAX, Relaxed);
+        let script = format!("f > {}", out.display());
+        assert_eq!(run(&mut shell, &script).await, 0);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "called\n");
+    });
+}
+
+/// Threads that have `STACK_LEFT` bytes of stack left below them (and a budget with room to
+/// spare): they start as `std`'s, detached.
+#[derive(Clone, Copy, Default)]
+struct Shallow;
+
+/// [`Shallow`]'s stack left.
+static STACK_LEFT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+impl Threads for Shallow {
+    fn start(name: &str, stack: usize, body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(stack)
+            .spawn(body)
+            .map(drop)
+    }
+
+    fn background() -> &'static Mutex<Option<tokio::runtime::Handle>> {
+        static BACKGROUND: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
+        &BACKGROUND
+    }
+
+    fn stack_left() -> Option<usize> {
+        Some(STACK_LEFT.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// A shell whose threads have [`STACK_LEFT`] of their stacks left.
+type OnShallow =
+    ShellExtensionsImpl<DefaultErrorFormatter, DefaultProcessLauncher, ThreadSpawner<Shallow>>;
+
+/// A shell function call is entered only with `STACK_HEADROOM` of the calling thread's stack
+/// left below it (the final review's I-2).
+#[test]
+fn a_call_leaves_room_on_its_stack() {
+    use fude::tasks::{STACK_HEADROOM, stack_room_for_call};
+
+    assert_eq!(STACK_HEADROOM, 1 << 20);
+    assert!(stack_room_for_call(usize::MAX));
+    assert!(stack_room_for_call(STACK_HEADROOM));
+    assert!(!stack_room_for_call(STACK_HEADROOM - 1));
+    assert!(!stack_room_for_call(0));
+}
+
+/// Review I-2 (the final review): a shell function call entered with under `STACK_HEADROOM`
+/// of its thread's stack left fails its command (status 1, `function call refused: …`), on
+/// the interpreter's thread and on a pipeline stage's alike, and the shell answers the next
+/// command. The depth cap counts calls, not what a call's body takes of the stack: a function
+/// whose call to itself sits inside compound commands reaches the stack's end before the cap.
+#[test]
+fn a_call_near_its_stacks_end_fails_its_command_not_the_shell() {
+    use fude::tasks::STACK_HEADROOM;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    const REFUSED: &str = "error: function call refused: no room left on the stack";
+    one_thread().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let errors = dir.path().join("errors");
+        let mut shell = shell::<OnShallow>().await;
+        let file = std::fs::File::create(&errors).unwrap();
+        shell
+            .open_files_mut()
+            .set_fd(OpenFiles::STDERR_FD, OpenFile::File(Arc::new(file)));
+        let said = || std::fs::read_to_string(&errors).unwrap();
+        assert_eq!(run(&mut shell, "f() { echo called; }").await, 0);
+
+        // Room: the call runs.
+        STACK_LEFT.store(STACK_HEADROOM, Relaxed);
+        let script = format!("f > {}", out.display());
+        assert_eq!(run(&mut shell, &script).await, 0, "{:?}", said());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "called\n");
+
+        // Under the headroom: refused on the interpreter's thread, and on a pipeline stage's.
+        STACK_LEFT.store(STACK_HEADROOM - 1, Relaxed);
+        assert_eq!(run(&mut shell, "f").await, 1);
+        assert_eq!(said().matches(REFUSED).count(), 1, "{:?}", said());
+        let script = format!("echo x | f > {}", out.display());
+        assert_eq!(run(&mut shell, &script).await, 1);
+        assert_eq!(said().matches(REFUSED).count(), 2, "{:?}", said());
+
+        // The shell answers the next command; with room again, the call runs.
+        let script = format!("echo alive > {}", out.display());
+        assert_eq!(run(&mut shell, &script).await, 0);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "alive\n");
+        STACK_LEFT.store(usize::MAX, Relaxed);
         let script = format!("f > {}", out.display());
         assert_eq!(run(&mut shell, &script).await, 0);
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "called\n");

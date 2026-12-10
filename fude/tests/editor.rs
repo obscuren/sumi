@@ -123,6 +123,25 @@ async fn incomplete_input_continues_on_a_new_line() {
     assert!(!incomplete("echo done"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_trace_file_is_a_shell_variable_never_an_inherited_one() {
+    use fude::editor::trace::file;
+    let shell = common::shell().await;
+    assert_eq!(file(&*shell.lock().await), None);
+    // Typed at the prompt: the shell's own.
+    common::run(&shell, "FUDE_EDITOR_TRACE=/tmp/own.out").await;
+    assert_eq!(
+        file(&*shell.lock().await),
+        Some(std::path::PathBuf::from("/tmp/own.out"))
+    );
+    common::run(&shell, "FUDE_EDITOR_TRACE=").await;
+    assert_eq!(file(&*shell.lock().await), None);
+    // Exported, as every variable that came with the process's environment is (a `sudo
+    // fude` gets its asker's): not read, so that shell appends to no file another named.
+    common::run(&shell, "export FUDE_EDITOR_TRACE=/tmp/theirs.out").await;
+    assert_eq!(file(&*shell.lock().await), None);
+}
+
 fn trace_lines(file: &std::path::Path) -> Vec<String> {
     std::fs::read_to_string(file)
         .unwrap_or_default()

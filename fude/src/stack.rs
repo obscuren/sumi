@@ -4,7 +4,8 @@
 //! thread first reaches it, and stays charged though the thread has long come back up. The
 //! shell's two long-lived threads, the interpreter's and the background runtime's
 //! (`fude-jobs`), are never joined, so one deep recursion on either (a function nested to
-//! the depth cap reaches about 12 MiB) would stay charged to the session for its life. Each
+//! the depth cap reaches 5.4 MiB down, and one with compound commands around its call
+//! nearly the whole 16) would stay charged to the session for its life. Each
 //! of the two therefore hands the pages below its stack pointer back to the system
 //! (`sumi_rt::stack::give_back_below`, the `vm_give_back` system call) once a command that
 //! went deep has ended. The other threads (a task's own, `fude-task`) end with their task,
@@ -29,14 +30,14 @@
 //! page on the way, with no function entered anew: so no room check
 //! (`crate::tasks::room_for_call`) stands before those touches. While the pages are still
 //! there that costs nothing. Had they been handed back meanwhile, the task would charge its
-//! whole depth again, about 2 000 frames at the depth cap, against a session that may have
+//! whole depth again, 1 400 frames and more at the depth cap, against a session that may have
 //! no such room left: the touch that kills the shell (review I-1 of Task 9). So every
 //! future that runs in turns with others on one of the two threads is *counted* on it from
 //! its first turn to its end ([`counted`], [`counted_beside`], [`live_tasks`]), and **a
 //! thread hands nothing back while a counted task is live on it**; the mark is kept, and
-//! the hand-back comes when the last one has ended. The cost: a background task that lives long delays
-//! its thread's hand-back until it ends, which is never worse than before Task 9, when no
-//! stack ever went back.
+//! the hand-back comes when the last one has ended. The cost: a background task that lives
+//! long delays its thread's hand-back until it ends, which is never worse than before Task 9,
+//! when no stack ever went back.
 //!
 //! - The background runtime's thread runs nothing but counted tasks (`ThreadSpawner::spawn`
 //!   wraps each in [`counted`]; its own future waits for ever, shallow): the end of the last
@@ -61,8 +62,9 @@ use std::task::{Context, Poll};
 
 /// How far below where a thread settles a function call must have been entered for the
 /// thread to hand its stack back: 256 KiB, 64 pages. A level of function nesting takes
-/// about 30 KiB of stack (a 400-deep run touched 3 043 frames), so this is a recursion of
-/// eight levels or so; the calls of an ordinary command stay well above it, and cost nothing.
+/// 14 to 44 KiB of stack by its body (`crate::tasks::STACK_HEADROOM` has the measurements), so
+/// this is a recursion of 6 to 19 levels; the calls of an ordinary command stay well above
+/// it, and cost nothing.
 pub const DEEP_BYTES: usize = 256 << 10;
 
 /// What a thread keeps below its stack pointer when it hands its stack back: 16 KiB, 4
@@ -127,6 +129,26 @@ thread_local! {
 pub fn stack_pointer() -> usize {
     let here = 0u8;
     std::ptr::from_ref(std::hint::black_box(&here)).addr()
+}
+
+/// How much of the calling thread's stack lies below its stack pointer, in bytes: what the
+/// thread may still grow into before it reaches the guard page under its stack. From the
+/// stack's real bounds, as `std` knows them for every thread it started and for the main
+/// thread (`std::os::sumi::thread::stack_bounds`, what `sumi_rt::stack::give_back_below`
+/// goes by). `None` if the bounds are not known.
+#[cfg(target_os = "sumi")]
+#[must_use]
+pub fn left() -> Option<usize> {
+    let (low, top) = std::os::sumi::thread::stack_bounds()?;
+    let sp = stack_pointer();
+    (low < sp && sp <= top).then(|| sp - low)
+}
+
+/// On the host a thread's stack is the system's own business: unknown.
+#[cfg(not(target_os = "sumi"))]
+#[must_use]
+pub const fn left() -> Option<usize> {
+    None
 }
 
 /// Notes that a shell function is being entered on the calling thread, at the depth its

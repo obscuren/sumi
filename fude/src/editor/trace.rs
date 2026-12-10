@@ -4,7 +4,8 @@
 //! It is how a test that cannot see the screen (Sumi's `fude-editor` boot, phase 7.5b Task 7)
 //! checks that the editor works: `FUDE_EDITOR_TRACE=/tmp/editor.out` typed at the prompt turns
 //! it on from the next line, an empty value or `unset` turns it off. The variable is the
-//! shell's own (not the process's environment), read each time a line is read.
+//! shell's own, read each time a line is read; one that is exported (as any that came with
+//! the process's environment is) is not read ([`file`]).
 //!
 //! A line is written only when what it says changed, not at every repaint (pre-flight A10):
 //!
@@ -20,6 +21,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 /// The shell variable that names the trace's file.
 pub const TRACE_VAR: &str = "FUDE_EDITOR_TRACE";
+
+/// Where the trace goes for the line about to be read: the file `shell`'s variable
+/// [`TRACE_VAR`] names, if it is set, not empty, and **not exported**. A value that came with
+/// the process's environment is exported, and such a one is never read (review of Task 7,
+/// m-4): `privd` hands a `sudo fude` its asker's environment, and the root shell must not
+/// append to a file the asker named there. Typed at the prompt (`FUDE_EDITOR_TRACE=<file>`),
+/// the variable is the shell's own.
+#[must_use]
+pub fn file(shell: &brush_core::Shell<impl brush_core::ShellExtensions>) -> Option<PathBuf> {
+    if shell.env_var(TRACE_VAR)?.is_exported() {
+        return None;
+    }
+    let file = shell.env_str(TRACE_VAR)?;
+    (!file.is_empty()).then(|| PathBuf::from(file.as_ref()))
+}
 
 /// The trace's line for a suggestion.
 #[must_use]

@@ -1,4 +1,4 @@
-//! The thread Fude's line editor runs on, on Sumi (phase 7.5b Task 7; spec §5.6).
+//! The thread Fude's line editor runs on, on Sumi (phase 7.5b Task 7; spec §5.3).
 //!
 //! reedline's read does not return until a line is entered, and it calls back for hints,
 //! colours and completions while it reads. On the host the shell's runtime has threads to

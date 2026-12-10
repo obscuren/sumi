@@ -882,12 +882,14 @@ impl<S: Spawner> Launcher<S> {
 
     /// What a process gets as `fd`: see [`Fd`]. Pumps the files (ruling L10); the pumps it
     /// gets go into `pumps`, with whether it reads them (a written file's is drained when it
-    /// exits, a read file's let go: [`Inner::reader_exited`]).
+    /// exits, a read file's let go: [`Inner::reader_exited`]). `foreground` is whether the
+    /// process's pipeline runs in front: only then may it read the console.
     fn fd(
         &self,
         state: &mut State<S>,
         fd: brush_core::ShellFd,
         file: Option<OpenFile>,
+        foreground: bool,
         pumps: &mut Vec<(Arc<PumpShared<S::Stream>>, bool)>,
     ) -> io::Result<Fd<S>> {
         let input = fd == OpenFiles::STDIN_FD;
@@ -904,7 +906,12 @@ impl<S: Spawner> Launcher<S> {
                         .as_any()
                         .is_some_and(|a| a.downcast_ref::<ConsoleInput<S>>().is_some()) =>
             {
-                match self.inner.run_console(state) {
+                // A background launch never takes the console (review of Task 6, O-1). `&`
+                // gives a null stdin, but a redirection from a saved descriptor
+                // (`exec 3<&0; cat <&3 &`) names the shell's console input: opening the
+                // run's console for it would put a job in front over the prompt, and the
+                // background program would read the keys. It reads nothing instead.
+                match foreground.then(|| self.inner.run_console(state)).flatten() {
                     Some(console) => Fd::Console(console.stdin.duplicate()?),
                     None => Fd::Null,
                 }
@@ -1031,8 +1038,9 @@ impl<S: Spawner> Launcher<S> {
             }
             let mut fds = [Fd::Null, Fd::Null, Fd::Null];
             for (fd, slot) in fds.iter_mut().enumerate() {
-                let file = request.open_files.remove_fd(fd as brush_core::ShellFd);
-                match self.fd(&mut state, fd as brush_core::ShellFd, file, &mut pumps) {
+                let fd = fd as brush_core::ShellFd;
+                let file = request.open_files.remove_fd(fd);
+                match self.fd(&mut state, fd, file, foreground, &mut pumps) {
                     Ok(given) => *slot = given,
                     Err(e) => {
                         // It never starts: the files it was to read are let go, as for a

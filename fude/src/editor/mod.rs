@@ -300,12 +300,9 @@ impl ReedlineBackend {
     }
 }
 
-/// Where the editor's trace goes for the line about to be read: the file the shell
-/// variable [`trace::TRACE_VAR`] names, if it is set and not empty.
+/// Where the editor's trace goes for the line about to be read ([`trace::file`]).
 async fn trace_file(shell: &ShellRef<impl brush_core::ShellExtensions>) -> Option<PathBuf> {
-    let shell = shell.lock().await;
-    let file = shell.env_str(trace::TRACE_VAR)?;
-    (!file.is_empty()).then(|| PathBuf::from(file.as_ref()))
+    trace::file(&*shell.lock().await)
 }
 
 impl ReedlineBackend {
