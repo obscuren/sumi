@@ -645,8 +645,9 @@ impl ReadCommand {
     ) -> Result<Option<brush_core::terminal::AutoModeGuard>, brush_core::Error> {
         // The terminal settings stubs can create a guard for any file.
         if !file.is_terminal() {
-            // Sumi patch 11: input that may be a terminal the shell can't set (on Sumi, the
-            // process's own stdin) is never read with -s.
+            // Sumi patches 11 and 14: input that may be a terminal the shell can't set (on
+            // Sumi, the process's own stdin while `std` holds no job connection) is never read
+            // with -s.
             if self.silent && brush_core::sys::terminal::may_be_terminal(file) {
                 return Err(brush_core::ErrorKind::NotSupportedOnThisPlatform(
                     "telling whether standard input is a terminal",

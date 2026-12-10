@@ -680,9 +680,11 @@ impl launcher::Spawner for SumiSpawner {
         if let Some(tty) = launch.tty {
             command.handle("tty", tty.0);
         }
-        // Which of its streams are the console's (phase 7.5b, invariant P7): marked with no
-        // `tty` (a background stage given the shell's own console stream), `std` gives it a
-        // connection to the shell's own job.
+        // Which of its streams are the console's (phase 7.5b, invariant P7). A stage of an
+        // interactive shell is marked only with its run's `tty` (`stage_terminal`: never a
+        // background one, which `std` would else connect to the shell's own job, in front at
+        // every prompt); a script shell's marks with no `tty` make `std` connect it to the
+        // script's own terminal.
         command.terminal(launch.terminal);
         // Narrowed (plan 7e Task 4): its own view, in place of a connection to the shell's.
         if let Some(view) = launch.ns {

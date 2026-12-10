@@ -379,6 +379,8 @@ struct World {
     failing_pair: Mutex<Option<usize>>,
     /// Each program started, with the terminal marks it was given (phase 7.5b Task 6).
     marks: Mutex<Vec<(String, u8)>>,
+    /// `OPEN_JOB` fails (the console is out of jobs): no run console (Task 6 fix round 1).
+    failing_open: Mutex<bool>,
 }
 
 impl World {
@@ -458,6 +460,9 @@ impl Spawner for Fake {
     }
 
     fn open_job(&self) -> io::Result<Console<Self>> {
+        if *lock(&self.0.failing_open) {
+            return Err(io::Error::other("the console is out of jobs"));
+        }
         let number = {
             let mut last = lock(&self.0.last_console);
             *last = (*last).max(OWN) + 1;
@@ -623,6 +628,17 @@ struct Harness {
 
 impl Harness {
     fn new(job_control: bool) -> Self {
+        Self::with_streams(job_control, false)
+    }
+
+    /// As [`Harness::new`], but the shell's `fd:1` and `fd:2` are its own standard streams
+    /// (`Fd::Shell(1)`, `Fd::Shell(2)`), which the launcher marks as terminals as a login
+    /// shell's are (review of Task 6, m-10), in place of files.
+    fn marked(job_control: bool) -> Self {
+        Self::with_streams(job_control, true)
+    }
+
+    fn with_streams(job_control: bool, marked: bool) -> Self {
         let serial = lock(&SERIAL);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -648,12 +664,17 @@ impl Harness {
             OpenFiles::STDIN_FD,
             OpenFile::Stream(Box::new(launcher.console_input())),
         );
-        for (fd, name) in [
-            (OpenFiles::STDOUT_FD, "stdout"),
-            (OpenFiles::STDERR_FD, "stderr"),
-        ] {
-            let file = std::fs::File::create(dir.path().join(name)).unwrap();
-            files.set_fd(fd, OpenFile::File(Arc::new(file)));
+        if marked {
+            files.set_fd(OpenFiles::STDOUT_FD, OpenFile::Stdout(std::io::stdout()));
+            files.set_fd(OpenFiles::STDERR_FD, OpenFile::Stderr(std::io::stderr()));
+        } else {
+            for (fd, name) in [
+                (OpenFiles::STDOUT_FD, "stdout"),
+                (OpenFiles::STDERR_FD, "stderr"),
+            ] {
+                let file = std::fs::File::create(dir.path().join(name)).unwrap();
+                files.set_fd(fd, OpenFile::File(Arc::new(file)));
+            }
         }
         Self {
             _serial: serial,
@@ -1484,4 +1505,48 @@ fn finished_pipeline_job_killed() {
     assert_eq!(h.world.count(&Call::KillJob(1)), 1);
     h.launcher.end_run();
     assert_eq!(h.world.count(&Call::KillJob(1)), 1);
+}
+
+/// The `tty` each spawn was given, by program.
+fn ttys(world: &World) -> Vec<(String, Option<u32>)> {
+    world
+        .spawns()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Spawn { program, tty, .. } => Some((program, tty)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Review of Task 6, I-1 (invariants P7, D13): a stage with no console of its own, while the
+/// shell has one of its own, is told no stream is a terminal and gets no `tty`, even when it
+/// writes to the shell's own (marked) streams: else `std` would hand it a connection to the
+/// shell's own console job, in front at every prompt, and `prog &` could set the prompt's
+/// modes, take its input or hold the front. A foreground stage beside it, with its run's
+/// console, is marked through `launch` as before (the shell's `fd:1` and `fd:2` included).
+#[test]
+fn background_stage_gets_no_terminal() {
+    let mut h = Harness::marked(true);
+    assert_eq!(h.run("./emit a", none), 0);
+    h.run("./wait &", |_, launcher| running(launcher, 1));
+    h.launcher.hang_up();
+    assert_eq!(
+        h.world.marks(),
+        [("./emit".to_string(), 0b111), ("./wait".to_string(), 0b000),]
+    );
+    let ttys = ttys(&h.world);
+    assert!(ttys[0].1.is_some(), "{ttys:?}");
+    assert_eq!(ttys[1], ("./wait".to_string(), None));
+}
+
+/// I-1's other case: a foreground stage whose run console could not be opened (`OPEN_JOB`
+/// refused) has no console of its own either: no marks, no `tty`, its stdin nothing.
+#[test]
+fn stage_without_its_console_gets_no_terminal() {
+    let mut h = Harness::marked(true);
+    *lock(&h.world.failing_open) = true;
+    assert_eq!(h.run("./emit a", none), 0);
+    assert_eq!(h.world.marks(), [("./emit".to_string(), 0b000)]);
+    assert_eq!(ttys(&h.world), [("./emit".to_string(), None)]);
 }

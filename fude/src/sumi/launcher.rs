@@ -24,8 +24,9 @@
 //!   Before the next prompt the run ends ([`Launcher::end_run`]) and the shell's own job comes
 //!   in front again. Each process is told which of its streams are terminals
 //!   ([`terminal_mask`], phase 7.5b, invariant P7): the run's input, and the shell's own
-//!   streams that are terminals for the shell; a pipe or a file never is. A pipeline let go
-//!   has its job killed, so nothing it left running holds the run open.
+//!   streams that are terminals for the shell; a pipe or a file never is, nor is any stream
+//!   of a stage without its run's console (a background one: [`stage_terminal`]). A pipeline
+//!   let go has its job killed, so nothing it left running holds the run open.
 //! - **Ctrl+C** (spec §12.4, [`Launcher::key`]): `INTERRUPT` on the `ctl` of each process of
 //!   the foreground pipelines that said `HANDLES_INTERRUPTS`; a pipeline none of whose
 //!   processes did is killed ([`Spawner::kill_job`], the job and not each process); a second
@@ -198,6 +199,29 @@ pub struct Launch<S: Spawner> {
     pub terminal: u8,
     /// Its view, if it is narrowed ([`Spawner::derive_view`]); else the spawner's own.
     pub ns: Option<S::View>,
+}
+
+/// The marks a stage gets (phase 7.5b, invariants P7 and D13): [`terminal_mask`] when it has a
+/// connection to its run's console job (`has_tty`), or when the shell has no console job of
+/// its own (`own`: a script's shell, whose starter's terminal is what its programs share);
+/// otherwise none. A stage with no console of its own in a shell that has one (an `&`
+/// pipeline, an `&` task's launch, a foreground stage whose `OPEN_JOB` failed) is told no
+/// stream is a terminal, even the shell's own marked ones: `std` would else give it a
+/// `ConnectAgain` connection to the shell's own job, the one in front at every prompt, and
+/// `prog &` could set the prompt's modes, take its input or hold the front and Ctrl+C
+/// (review of Task 6, I-1).
+#[must_use]
+pub fn stage_terminal<S: Spawner>(
+    fds: &[Fd<S>; 3],
+    shell_terminal: u8,
+    own: Option<u32>,
+    has_tty: bool,
+) -> u8 {
+    if has_tty || own.is_none() {
+        terminal_mask(fds, shell_terminal)
+    } else {
+        0
+    }
 }
 
 /// The terminal marks of a process given `fds` by a shell whose own `fd:0`–`fd:2` have the
@@ -1028,7 +1052,6 @@ impl<S: Spawner> Launcher<S> {
             g.starting += 1;
             let job = Arc::clone(&g.job);
             let console = g.console.clone();
-            let had_console = console.is_some();
             let tty = console.and_then(|c| match inner.spawner.connect_job(c.number) {
                 Ok(conn) => Some(conn),
                 Err(e) => {
@@ -1036,12 +1059,7 @@ impl<S: Spawner> Launcher<S> {
                     None
                 }
             });
-            // No connection to its console job: none of its streams is a terminal (P7).
-            let terminal = if had_console && tty.is_none() {
-                0
-            } else {
-                terminal_mask(&fds, inner.terminal)
-            };
+            let terminal = stage_terminal(&fds, inner.terminal, inner.own, tty.is_some());
             let launch = Launch {
                 program: std::mem::take(&mut request.program),
                 args: std::mem::take(&mut request.args),

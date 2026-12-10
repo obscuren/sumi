@@ -205,6 +205,17 @@ impl Config {
     }
 }
 
+/// Whether `file`, which `std` does not call a terminal, may still be one whose echo the shell
+/// cannot set (Sumi patch 14; review of Task 6, m-4): the process's own standard input when
+/// `std` holds no connection to a console job (`holds_terminal` false), so cannot say. Its
+/// starter may have been refused one (the console's limit of 16 connections a job) or passed
+/// a console stream unmarked; `read -s` refuses it rather than read a secret that may show. A
+/// process that holds a connection was marked by its starter, so its unmarked stdin is no
+/// terminal (`cat x | fude s.sh` reads its pipe).
+pub(crate) const fn may_be_terminal_with(file: &openfiles::OpenFile, holds_terminal: bool) -> bool {
+    matches!(file, openfiles::OpenFile::Stdin(_)) && !holds_terminal
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, PoisonError};
@@ -412,5 +423,16 @@ mod tests {
         none.update(&Settings::builder().echo_input(false).build());
         none.apply_on(Some(&own)).unwrap();
         assert_eq!(own.set().len(), 2);
+    }
+
+    /// Patch 14: stdin may be a terminal only when `std` holds no job connection; another
+    /// file never is one by this rule.
+    #[test]
+    fn stdin_may_be_a_terminal_only_without_a_connection() {
+        let stdin = OpenFile::Stdin(std::io::stdin());
+        assert!(may_be_terminal_with(&stdin, false));
+        assert!(!may_be_terminal_with(&stdin, true));
+        let stream = OpenFile::Stream(Box::new(Typed));
+        assert!(!may_be_terminal_with(&stream, false));
     }
 }

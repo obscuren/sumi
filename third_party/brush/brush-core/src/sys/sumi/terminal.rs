@@ -14,15 +14,16 @@ pub use crate::sys::stubs::terminal::{
 };
 
 /// Whether `file`, not known to be a terminal, may still be one whose echo the shell cannot
-/// set: never on Sumi since patch 12. Patch 11 said yes for the process's own standard input,
-/// which `std` could not tell from a pipe then; now `std` says which of its streams are the
-/// console's (its starter marks them), so one it does not call a terminal is none.
+/// set (Sumi patches 11, 12, 14): the process's own standard input while `std` holds no
+/// connection to a console job (it cannot say then); with one, its starter marked what is the
+/// console's, so an unmarked stdin is none. `read -s` refuses the first rather than read a
+/// secret that may show.
 ///
 /// # Arguments
 ///
-/// * `_file` - The file to check.
-pub const fn may_be_terminal(_file: &openfiles::OpenFile) -> bool {
-    false
+/// * `file` - The file to check.
+pub fn may_be_terminal(file: &openfiles::OpenFile) -> bool {
+    super::echo::may_be_terminal_with(file, std::os::sumi::terminal::current().is_some())
 }
 
 /// Gives the terminal to the job led by `pid`.

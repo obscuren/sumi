@@ -2710,6 +2710,8 @@ const FUDE_START: &[qemu::Step] = &[
 /// The `fude-term` boot's command lines (phase 7.5b Task 6; spec §5.1, §5.4; invariant P7;
 /// review of Task 5, behaviours 1–6): programs see the terminal.
 ///
+/// - A background stage (`&`) sees no terminal and gets no connection (review of Task 6,
+///   I-1).
 /// - What `std` sees (`ttytest streams`): every stream a terminal on a plain line; a
 ///   redirected stdout not, also two programs down (`env`: Review Focus 5, the marks pass only
 ///   for inherited streams); a grandchild through `env` has a working connection to the line's
@@ -2765,6 +2767,14 @@ const FUDE_TERM: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "s5.out: streams 111 ",
+    },
+    // Review of Task 6, I-1 (P7, D13): a background stage writes to the shell's own (marked)
+    // streams but has no console of its own: no stream is a terminal, and it has no
+    // connection (else one to the shell's own job, in front at every prompt).
+    qemu::Step::Type("ttytest streams /tmp/bg.out &\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "bg.out: streams 000 0x0",
     },
     qemu::Step::Allow {
         tag: "",
@@ -2837,9 +2847,13 @@ const FUDE_TERM: &[qemu::Step] = &[
         text: "o.out: orphan",
     },
     qemu::Step::Type("ttytest stopped /tmp/hold.tick /tmp/st.out\n"),
-    qemu::Step::Expect {
+    // `orphan` answered only once `hold` had counted to 1: a number here shows it ran (review
+    // of Task 6, m-2), and its standing still that the line's end killed it.
+    qemu::Step::ExpectAtLeast {
         tag: "checker",
-        text: "st.out: stopped",
+        text: "st.out: stopped at ",
+        min: 1,
+        warn: None,
     },
     qemu::Step::Type("cterm isatty > /tmp/c1.out\n"),
     qemu::Step::Expect {

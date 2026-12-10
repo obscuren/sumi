@@ -14,12 +14,14 @@
 //! - `busy`: takes connections to its job (`connect_again`) until the console refuses one,
 //!   answers `busy refused after <n>`, then starts `ttytest streams <file>` with its own
 //!   streams: the child must start, with no stream a terminal (`streams 000 0x0`).
-//! - `orphan`: starts `ttytest hold <file>` with its own streams (a connection to the job
-//!   comes with them) and ends without waiting, answering `orphan`.
+//! - `orphan`: starts `ttytest hold /tmp/hold.tick` with its own streams (a connection to the
+//!   job comes with them), waits until its counter reached 1 (so it ran), and ends without
+//!   waiting for it, answering `orphan`.
 //! - `hold`: writes a counter to `<file>` (not a `.out` file: overwritten, five times a second)
 //!   until killed.
 //! - `stopped <tick> <file>`: whether the counter in `<tick>` stood still for a second:
-//!   `stopped` or `running` (the `hold` an `orphan` left must be gone once its line ended).
+//!   `stopped at <n>` or `running` (the `hold` an `orphan` left must be gone once its line
+//!   ended; `<n>`, its last count, shows it had run: no number if it never did).
 //! - `spin`: waits to be killed (no file).
 //!
 //! Exit codes: 0 answered, 1 a request failed (the reason on stderr), 2 bad arguments.
@@ -163,10 +165,26 @@ fn busy(file: &str) -> Result<(), String> {
 }
 
 fn orphan(file: &str) -> Result<(), String> {
+    const TICK: &str = "/tmp/hold.tick";
+    let _ = std::fs::remove_file(TICK);
     let child = Command::new(SELF)
-        .args(["hold", "/tmp/hold.tick"])
+        .args(["hold", TICK])
         .spawn()
         .map_err(|e| format!("child: {e}"))?;
+    // The positive control (review of Task 6, m-2): the child has run before this answers.
+    let ran = (0..100).any(|_| {
+        let n = std::fs::read_to_string(TICK).ok();
+        if n.and_then(|n| n.trim().parse::<u64>().ok())
+            .is_some_and(|n| n >= 1)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        false
+    });
+    if !ran {
+        return Err("the child never counted to 1".into());
+    }
     // Not waited for: dropping the `Child` closes this side's handles; the child runs on.
     drop(child);
     answer(file, "orphan")
@@ -185,14 +203,11 @@ fn stopped(tick: &str, file: &str) -> Result<(), String> {
     let before = read();
     std::thread::sleep(Duration::from_secs(1));
     let after = read();
-    answer(
-        file,
-        if before == after {
-            "stopped"
-        } else {
-            "running"
-        },
-    )
+    if before == after {
+        answer(file, &format!("stopped at {}", after.trim()))
+    } else {
+        answer(file, "running")
+    }
 }
 
 fn spin() -> Result<(), String> {
