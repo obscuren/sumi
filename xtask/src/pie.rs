@@ -293,10 +293,17 @@ mod tests {
         assert!(check(&phdrs).unwrap_err().contains("PT_GNU_STACK"));
     }
 
-    /// The files `files` (`(name, e_type)`) written into a scratch folder named for `tag`, each
+    /// The test's scratch folder, under the build's own `target/` (as `image.rs`'s tests): the
+    /// test empties it when it starts and removes it when it has passed (review of Task 4,
+    /// m-9: it used to leave its files in the system's temporary folder).
+    fn scratch() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/xtask-tests/pie")
+    }
+
+    /// The files `files` (`(name, e_type)`) written into the folder `tag` of [`scratch`], each
     /// with the layout [`good`]: `(ramdisk path, file)` as an image's program list has them.
     fn bin_folder(tag: &str, files: &[(&str, u16)]) -> Vec<(String, std::path::PathBuf)> {
-        let dir = std::env::temp_dir().join(format!("sumi-pie-{tag}-{}", std::process::id()));
+        let dir = scratch().join(tag);
         std::fs::create_dir_all(&dir).unwrap();
         files
             .iter()
@@ -312,6 +319,7 @@ mod tests {
     /// static-pie; a fixed-address one (`ET_EXEC`) fails the check and is named.
     #[test]
     fn every_image_program_is_pie_finds_an_exec() {
+        let _ = std::fs::remove_dir_all(scratch());
         let pie = bin_folder("ok", &[("init", 3), ("chello", 3)]);
         let refs: Vec<(&str, std::path::PathBuf)> =
             pie.iter().map(|(n, p)| (n.as_str(), p.clone())).collect();
@@ -326,7 +334,7 @@ mod tests {
             "{err}"
         );
         // Only `bin/` is looked at: a file elsewhere (a WAD, a config) is not an ELF.
-        let other = std::env::temp_dir().join(format!("sumi-pie-conf-{}", std::process::id()));
+        let other = scratch().join("console.conf");
         std::fs::write(&other, b"not an elf").unwrap();
         let mut with_conf = refs.clone();
         with_conf.retain(|(n, _)| *n != "bin/fixed");
@@ -338,6 +346,7 @@ mod tests {
             std::path::PathBuf::from("/nonexistent/sumi-pie"),
         )];
         assert!(every_image_program_is_pie(&gone).is_err());
+        std::fs::remove_dir_all(scratch()).unwrap();
     }
 
     #[test]
