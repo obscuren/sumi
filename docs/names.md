@@ -36,6 +36,7 @@ Owner-approved on 2026-12-06; narrowed to these four on 2026-12-07. Tana (file e
 | Session service (login) | `logind` | phase 7 |
 | Privilege service | `privd` | phase 7 |
 | RAM file service (`/tmp`, home folders) | `ramfsd` | phase 7 |
+| System image file service (`/sys`, `/bin`) | `sysfsd` | phase 7.7 |
 | Keyring | `keyringd` | later |
 | Kept boot log and panic report | `bootlog` (command) | phase 7 |
 | Driver status and restart | `devctl` (command) | phase 7 |

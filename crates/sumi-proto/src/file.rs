@@ -1,7 +1,8 @@
 //! The file protocol (spec §10.5), spoken by a connection to a file (`/boot`'s files,
-//! `ramfsd`'s). Replies carry their request's ordinal. The write side ([`Write`],
-//! [`SetSize`], [`Sync`]; plan 7d Task 3) is answered on a connection opened with
-//! `dir::WRITE`; a read-only server answers `UNSUPPORTED`.
+//! `ramfsd`'s, the system image's under `/sys`). Replies carry their request's ordinal. The
+//! write side ([`Write`], [`SetSize`], [`Sync`]; plan 7d Task 3) is answered on a connection
+//! opened with `dir::WRITE`; a read-only server answers `UNSUPPORTED`. [`GetSlice`] (phase 7.7)
+//! is answered only by a server whose files are ranges of one memory object (`sysfsd`).
 
 use crate::header::{Body, Header, Reader, Writer, codec, empty_message};
 use crate::{BAD_MESSAGE, MODE_BITS, Status, kind};
@@ -18,6 +19,8 @@ pub const WRITE: u32 = 0x13;
 pub const SET_SIZE: u32 = 0x14;
 /// [`Sync`].
 pub const SYNC: u32 = 0x15;
+/// [`GetSlice`] and its reply [`GetSliceReply`].
+pub const GET_SLICE: u32 = 0x16;
 
 /// The most bytes one [`Read`] returns.
 pub const READ_MAX: usize = 32 << 10;
@@ -25,12 +28,17 @@ pub const READ_MAX: usize = 32 << 10;
 pub const WRITE_MAX: usize = 32 << 10;
 
 empty_message!(
-    /// Asks for the node's size, kind, owner, mode and time (a file's; `ramfsd` answers it on
-    /// a directory connection too). Answered by [`StatReply`].
+    /// Asks for the node's size, kind, owner, mode, time and ids (a file's; `ramfsd`, `/boot`
+    /// and `sysfsd` answer it on a directory connection too). Answered by [`StatReply`].
     Stat = STAT
 );
 
 /// The reply to [`Stat`]. A server with no owners or times (`/boot`) sends zeros for them.
+///
+/// **The ids** (phase 7.7): two opens give the same `(service_id, file_id)` pair exactly
+/// when they reach the same file, by whatever names (`/bin/x` and `/sys/bin/x`, or two names
+/// of one file in the system image). A C program tells files apart by them (`st_dev`,
+/// `st_ino`): musl's run-time linker loads a library once however it is named.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatReply {
     /// In bytes.
@@ -45,6 +53,12 @@ pub struct StatReply {
     pub mode: u16,
     /// The last change of its contents, in nanoseconds since 1970 (0: unknown).
     pub mtime_ns: u64,
+    /// Which file of its service it is: the same for every name of one file, different for
+    /// any two files of one service.
+    pub file_id: u64,
+    /// Which service answers: a number each file server draws at random when it starts,
+    /// never 0 (0: a server that gives no ids, as the namespace service's own directories).
+    pub service_id: u64,
 }
 
 impl<'a> Body<'a> for StatReply {
@@ -59,12 +73,15 @@ impl<'a> Body<'a> for StatReply {
         w.u32(self.uid)?;
         w.u32(self.gid)?;
         w.u16(self.mode)?;
-        w.u64(self.mtime_ns)
+        w.u64(self.mtime_ns)?;
+        w.u64(self.file_id)?;
+        w.u64(self.service_id)
     }
 
     fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
         let (size, kind) = (r.u64()?, r.u32()?);
         let (uid, gid, mode, mtime_ns) = (r.u32()?, r.u32()?, r.u16()?, r.u64()?);
+        let (file_id, service_id) = (r.u64()?, r.u64()?);
         if !kind::valid(kind) || mode & !MODE_BITS != 0 {
             return Err(BAD_MESSAGE);
         }
@@ -75,13 +92,17 @@ impl<'a> Body<'a> for StatReply {
             gid,
             mode,
             mtime_ns,
+            file_id,
+            service_id,
         })
     }
 }
 
 impl StatReply {
-    /// The bytes its encoding takes: a header and 30 bytes.
-    pub const LEN: usize = crate::HEADER_LEN + 30;
+    /// The bytes its encoding takes: a header and 46 bytes. A reply of any other length does
+    /// not decode (every program of an image is built together, so none speaks the 30 bytes
+    /// the reply had before the ids).
+    pub const LEN: usize = crate::HEADER_LEN + 46;
 }
 
 codec!(StatReply);
@@ -251,3 +272,45 @@ empty_message!(
     /// `OK` at once). Answered by a bare status header.
     Sync = SYNC
 );
+
+empty_message!(
+    /// Asks for the memory object behind the file itself, nothing copied (phase 7.7): no
+    /// quota goes with it. Answered by [`GetSliceReply`] by a server whose files are ranges
+    /// of one read-only memory object (`sysfsd`, the system image); every other file server
+    /// answers `UNSUPPORTED`, and the asker falls back to [`GetVmo`].
+    GetSlice = GET_SLICE
+);
+
+impl GetSlice {
+    /// The handles it carries: none.
+    pub const HANDLES: usize = 0;
+}
+
+/// The reply to [`GetSlice`]: the file's size in bytes. Carries one handle, a slice of the
+/// server's object holding the file from its first byte, rounded up to pages (the bytes
+/// after the file's end are zeros), with `READ | MAP | EXECUTE | DUPLICATE | TRANSFER` and
+/// never `WRITE`; or **no handle** for an empty file (`size` 0: there is no object of no
+/// pages).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GetSliceReply {
+    pub size: u64,
+}
+
+impl GetSliceReply {
+    /// The most handles it carries: the slice (none for an empty file).
+    pub const HANDLES: usize = 1;
+}
+
+impl<'a> Body<'a> for GetSliceReply {
+    const ORDINAL: u32 = GET_SLICE;
+
+    fn write(&self, w: &mut Writer<'_>) -> Result<(), Status> {
+        w.u64(self.size)
+    }
+
+    fn read(_: &Header, r: &mut Reader<'a>) -> Result<Self, Status> {
+        Ok(GetSliceReply { size: r.u64()? })
+    }
+}
+
+codec!(GetSliceReply);

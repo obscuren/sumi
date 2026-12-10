@@ -1,20 +1,30 @@
 //! The file protocol's client (spec §10.5), on a connection [`ns::open`](crate::ns::open)
-//! returned for a file: [`stat`], [`read`], [`read_all`] and [`get_vmo`]. Each request waits
-//! for its reply until a deadline (absolute; `WAIT_FOREVER` for none). Errors are protocol
-//! statuses, as in [`ns`](crate::ns).
+//! returned for a file: [`stat`] and [`stat_full`], [`read`], [`read_all`], [`get_vmo`] and
+//! [`get_slice`]. Each
+//! request waits for its reply until a deadline (absolute; `WAIT_FOREVER` for none). Errors
+//! are protocol statuses, as in [`ns`](crate::ns).
 //!
 //! As for `call`, **one thread at a time** may make requests on a connection.
+//!
+//! And two things every file server needs (phase 7.7 Task 3): [`answer_get_vmo`], the reply
+//! to a `GetVmo` (a copy charged to the client's quota), and [`service_id`], the number its
+//! `Stat` replies name it by.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use sumi_abi::MSG_MAX_HANDLES;
-use sumi_proto::file::{GetVmo, GetVmoReply, READ_MAX, Read, ReadReply, Stat, StatReply};
-use sumi_proto::header::{HEADER_LEN, Header};
+use sumi_abi::{MSG_MAX_HANDLES, rights};
+use sumi_proto::file::{
+    GetSlice, GetSliceReply, GetVmo, GetVmoReply, READ_MAX, Read, ReadReply, Stat, StatReply,
+};
+use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{BAD_MESSAGE, OK, Status, from_error};
 
 use crate::call::{send, wait_reply};
-use crate::{Error, Handle, handle_close};
+use crate::serve::Reply;
+use crate::{
+    Error, Handle, handle_close, handle_duplicate, random_u64, vmo_create_charged, vmo_write,
+};
 
 fn close(handles: &[Handle]) {
     for &h in handles {
@@ -69,9 +79,17 @@ fn request(
 
 /// The file's size in bytes.
 pub fn stat(conn: Handle, deadline_ns: u64) -> Result<u64, Status> {
+    Ok(stat_full(conn, deadline_ns)?.size)
+}
+
+/// Everything a `Stat` answers of the node (a directory's server may answer it too): its
+/// size, kind, owner, mode and time, and which file it is (`file_id` and `service_id`: two
+/// connections reach one file exactly when both are the same; zeros from a server that
+/// names no files).
+pub fn stat_full(conn: Handle, deadline_ns: u64) -> Result<StatReply, Status> {
     let (reply, handles) = request(conn, |b| Stat.encode(b), &[], StatReply::LEN, deadline_ns)?;
     close(&handles);
-    Ok(StatReply::decode(&reply)?.size)
+    StatReply::decode(&reply)
 }
 
 /// Up to `buf.len()` bytes (at most 32 KiB) at `offset` into the start of `buf`; how many
@@ -143,5 +161,89 @@ pub fn get_vmo(conn: Handle, quota: Handle, deadline_ns: u64) -> Result<(Handle,
             close(&handles);
             Err(BAD_MESSAGE)
         }
+    }
+}
+
+/// The object behind the file and the file's size in bytes, from a server that shares its
+/// files (`sysfsd`: a slice of the system image, a whole number of pages, with read, map,
+/// execute, duplicate and transfer and never write). Nothing is copied and no quota is
+/// needed. An empty file has no object: `(None, 0)`. A server that does not share (`/boot`,
+/// `ramfsd`) answers `UNSUPPORTED`: take a copy with [`get_vmo`] then.
+pub fn get_slice(conn: Handle, deadline_ns: u64) -> Result<(Option<Handle>, u64), Status> {
+    let (reply, handles) = request(
+        conn,
+        |b| GetSlice.encode(b),
+        &[],
+        HEADER_LEN + 8,
+        deadline_ns,
+    )?;
+    let size = match GetSliceReply::decode(&reply) {
+        Ok(r) => r.size,
+        Err(status) => {
+            close(&handles);
+            return Err(status);
+        }
+    };
+    match (handles.as_slice(), size) {
+        ([], 0) => Ok((None, 0)),
+        ([slice], 1..) => Ok((Some(*slice), size)),
+        _ => {
+            close(&handles);
+            Err(BAD_MESSAGE)
+        }
+    }
+}
+
+/// The rights of the copy [`answer_get_vmo`] hands out: read and map it, pass it on; no
+/// write (the client that wants to write maps it copy-on-write), no execute.
+const COPY_RIGHTS: u32 = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
+
+/// A server's answer to the `GetVmo` with `header` for a file holding `data`: a copy in a new
+/// memory object charged to the quota that came with the request (`handles`, which must be
+/// exactly it; closed either way), and the file's size. Too small a quota is `NoMemory`'s
+/// status.
+pub fn answer_get_vmo(header: &Header, data: &[u8], handles: &[Handle]) -> Reply {
+    let &[quota] = handles else {
+        close(handles);
+        return Reply::status(header, BAD_MESSAGE);
+    };
+    let vmo = vmo_create_charged(quota, (data.len() as u64).max(1));
+    close(&[quota]);
+    let copy = vmo.and_then(|vmo| {
+        let made = vmo_write(vmo, 0, data).and_then(|()| handle_duplicate(vmo, COPY_RIGHTS));
+        close(&[vmo]);
+        made
+    });
+    let copy = match copy {
+        Ok(copy) => copy,
+        Err(e) => return Reply::status(header, from_error(e)),
+    };
+    let mut bytes = vec![0u8; HEADER_LEN + 8];
+    let size = data.len() as u64;
+    match (GetVmoReply { size }).encode(&mut bytes) {
+        Ok(n) => {
+            bytes.truncate(n);
+            // The encoding holds at least a header.
+            let _ = set_txid(&mut bytes, header.txid);
+            Reply {
+                bytes,
+                handles: vec![copy],
+            }
+        }
+        Err(status) => {
+            close(&[copy]);
+            Reply::status(header, status)
+        }
+    }
+}
+
+/// A file server's id for its `Stat` replies (`StatReply::service_id`): a random number,
+/// never 0, to draw once at start. Reason: with no registry of servers to keep, two servers'
+/// ids differ by chance alone (one in 2^64), and a restarted server is a new one. Without
+/// randomness the program ends, as for this crate's zones.
+pub fn service_id() -> u64 {
+    match random_u64() {
+        0 => 1,
+        id => id,
     }
 }

@@ -95,7 +95,7 @@ const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or fi
 
 /// `only`'s help on Sumi, where it is enforced (plan 7e Task 4).
 #[cfg(target_os = "sumi")]
-const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal, plus programs (/boot) and the account query (/svc/accounts); nothing else is in its view. It narrows programs: a builtin, function or alias is refused (give the program's path), and so is a variable assignment before the command (give the program a variable through env: only . -- env V=1 prog). Inside another only, it narrows that one further. The network waits for networking (phase 11): with net the command runs without it.";
+const ONLY_HELP: &str = "Gives the command exactly what is listed: folders or files, the network (net) and always its terminal, plus programs (/boot, /bin), the system's files (/sys) and the account query (/svc/accounts); nothing else is in its view. It narrows programs: a builtin, function or alias is refused (give the program's path), and so is a variable assignment before the command (give the program a variable through env: only . -- env V=1 prog). Inside another only, it narrows that one further. The network waits for networking (phase 11): with net the command runs without it.";
 
 words_builtin!(
     OnlyCommand,

@@ -673,6 +673,134 @@ fn private_only_for_init_children() {
     );
 }
 
+/// `system_image` (phase 7.7 Task 3): the system image's handle, the one object whose pages
+/// may be mapped executable, goes only to `init`'s direct children, like the authorities; and
+/// in the shipped configurations only to `sysfsd`, which serves it.
+#[test]
+fn system_image_only_for_inits_children() {
+    let config =
+        load("[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = system_image\n").unwrap();
+    assert_eq!(config.nodes[0].grants, [Grant::SystemImage]);
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = system_image\n";
+    fails(
+        load(&under_supervisor("", child)),
+        8,
+        "grant system_image is only for init's direct children",
+    );
+    let child = "[service a]\nparent = s\nprogram = /boot/bin/a\ngrants = job system_image\n";
+    fails(load(&under_supervisor("", child)), 8, "system_image");
+    fails(
+        load(
+            "[service a]\nparent = init\nprogram = /boot/bin/a\ngrants = system_image system_image\n",
+        ),
+        4,
+        "duplicate grant system_image",
+    );
+    for (name, text, holders) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+            &["sysfsd"][..],
+        ),
+        (
+            "testconf/services.conf",
+            include_str!("../../../user/testconf/services.conf"),
+            &[],
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+            &[],
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
+            &["sysfsd"],
+        ),
+    ] {
+        let config = load(text).unwrap();
+        let got: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| n.grants.contains(&Grant::SystemImage))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(got, holders, "{name}");
+    }
+}
+
+/// The system image's file service (phase 7.7 Task 3), the same in the normal and the login
+/// boots: the image (`system_image`) and nothing else (an empty view, pre-flight amendment
+/// A15: its job holds the image handle, its log and its two nodes); `/sys` and `/bin`, which
+/// only it publishes; caps for a small tree, with a cap on its kernel memory (amendment A5:
+/// its slices' records are its own job's) and a reserve; before `ramfsd` and `logind`, whose
+/// view keeps both paths (ruling H2: a view keeps only what exists when it is derived). The
+/// services and consoles boots have no `sysfsd`, and nothing there keeps its paths.
+#[test]
+fn sysfsd_is_configured() {
+    let normal = load(include_str!("../../../user/conf/services.conf")).unwrap();
+    let login = load(include_str!("../../../user/testconf/login.conf")).unwrap();
+    for config in [&normal, &login] {
+        let s = config.nodes.iter().find(|n| n.name == "sysfsd").unwrap();
+        assert_eq!(s.kind, Kind::Service);
+        assert_eq!(s.parent.as_deref(), Some(ROOT));
+        assert_eq!(s.program.as_deref(), Some("/boot/bin/sysfsd"));
+        assert_eq!(s.restart, Restart::Always);
+        assert_eq!(s.grants, [Grant::SystemImage]);
+        assert!(s.ns.is_empty() && s.view_keeps().is_empty());
+        assert_eq!(s.bind, None);
+        assert!(s.args.is_empty());
+        assert_eq!(
+            s.publish,
+            [
+                ("sys".to_string(), "/sys".to_string()),
+                ("bin".to_string(), "/bin".to_string())
+            ]
+        );
+        assert_eq!(s.limits.kernel_bytes, Some(Amount::Exact(2 << 20)));
+        assert_eq!(s.limits.frames, Some(Amount::Exact(512)));
+        assert_eq!(s.limits.max_priority, Some(16));
+        assert_eq!(s.limits.reserve_frames, Some(Amount::Exact(128)));
+        assert_eq!(
+            s.limits.reserve_kernel_bytes,
+            Some(Amount::Exact(512 << 10))
+        );
+        let at = |name: &str| config.nodes.iter().position(|n| n.name == name).unwrap();
+        assert!(at("sysfsd") < at("ramfsd") && at("sysfsd") < at("logind"));
+        let publishers: Vec<&str> = config
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.publish
+                    .iter()
+                    .any(|(_, p)| inside(p, "/sys") || inside(p, "/bin"))
+            })
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(publishers, ["sysfsd"]);
+        // The login service's view keeps both, for its sessions' views.
+        let l = config.nodes.iter().find(|n| n.name == "logind").unwrap();
+        assert!(l.ns.iter().any(|p| p == "/sys") && l.ns.iter().any(|p| p == "/bin"));
+    }
+    for text in [
+        include_str!("../../../user/testconf/services.conf"),
+        include_str!("../../../user/testconf/consoles.conf"),
+    ] {
+        let config = load(text).unwrap();
+        for node in &config.nodes {
+            assert_ne!(node.name, "sysfsd");
+            assert!(
+                !node
+                    .view_keeps()
+                    .iter()
+                    .any(|k| inside(k, "/sys") || inside(k, "/bin")),
+                "{} keeps a path of the image's",
+                node.name
+            );
+        }
+    }
+}
+
 /// `app` (hardening §4.6) puts `APP` on the job handle `job` gives, so it means nothing alone:
 /// refused without `job` in the same list, in either order, anywhere `job` is allowed.
 #[test]
@@ -922,6 +1050,7 @@ fn shipped_configs_load() {
             "dispd",
             "logscreen",
             "accountd",
+            "sysfsd",
             "ramfsd",
             "logind",
             "privd",
@@ -1211,6 +1340,7 @@ fn accountd_is_configured() {
             "dispd",
             "logscreen",
             "accountd",
+            "sysfsd",
             "ramfsd",
             "logind",
             "privd",
@@ -1651,6 +1781,8 @@ fn logind_is_configured() {
             l.ns,
             [
                 "/boot",
+                "/sys",
+                "/bin",
                 "/svc",
                 "/tmp",
                 "/home",

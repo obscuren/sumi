@@ -613,6 +613,11 @@ const NORMAL_BOOT: &[qemu::Step] = &[
         tag: "accountd",
         text: "1 users, 2 groups",
     },
+    // The system image's file service (phase 7.7 Task 3): `/sys`, and `/bin`.
+    qemu::Step::Seen {
+        tag: "sysfsd",
+        text: "serving ",
+    },
     // Files in RAM (plan 7d Task 3): a home for root, the one account.
     qemu::Step::Seen {
         tag: "ramfsd",
@@ -642,7 +647,7 @@ const FIRMWARE_CLAIM: &str = "claimed the screen 1280x800";
 
 /// Lines that fail a services boot (normal or test) at once, besides a `PANIC` line: `init`
 /// never ends (carry 3), `nsd` ending or not starting stops the system (spec §11.7), a config
-/// error starts nothing, a system image `init` cannot read serves no `/sys`, and a job that holds anything after its process exited (or whose
+/// error starts nothing, a system image `init` or `sysfsd` cannot read serves no `/sys`, and a job that holds anything after its process exited (or whose
 /// usage cannot be read) may leak.
 const SERVICES_FAIL_ON: &[(&str, &str)] = &[
     ("kmain", "init: exited with"),
@@ -651,6 +656,7 @@ const SERVICES_FAIL_ON: &[(&str, &str)] = &[
     ("init", "services.conf:"),
     ("init", "cannot start nsd"),
     ("init", "system image: unusable"),
+    ("sysfsd", "system image: unusable"),
     ("", "still holds"),
     ("", "job usage unreadable"),
 ];
@@ -1356,6 +1362,12 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "accountd",
         text: "4 users, 5 groups",
     },
+    // Phase 7.7 Task 3: the system image's file service, which the sessions' views keep
+    // (`/sys`, `/bin`).
+    qemu::Step::Seen {
+        tag: "sysfsd",
+        text: "serving ",
+    },
     // Plan 7d Task 3: homes for root, `test`, `guest` and `shelltest` (plan 7e, ruling L24).
     qemu::Step::Seen {
         tag: "ramfsd",
@@ -1498,8 +1510,26 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         text: "no app right",
     },
     // Plan 7d Task 3: `std` writes files as `test` under /home/test and /tmp, and is refused
-    // `guest`'s home and /boot (invariant F1).
+    // `guest`'s home and /boot (invariant F1). Phase 7.7 Task 3: the system image in a
+    // session's view: `/sys` and `/bin` read, never written (invariant N11); a `Stat`'s ids
+    // name the file (P8); a file's object is a read-only slice of the image (N11, M12).
     qemu::Step::Type("stdfs\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  sys_tree passed",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  sys_read_only passed",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  sys_ids passed",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  sys_slice passed",
+    },
     qemu::Step::Expect {
         tag: "checker",
         text: "stdfs  all passed",
@@ -1901,6 +1931,8 @@ const LOGIN_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("init", "logscreen crashed"),
     ("init", "accountd crashed"),
     ("init", "ramfsd crashed"),
+    ("init", "sysfsd crashed"),
+    ("init", "sysfsd ended"),
     ("init", "logind crashed"),
     ("init", "logind ended"),
     ("init", "privd crashed"),
@@ -3474,6 +3506,8 @@ const FUDE_BOOT_FAIL_ON: &[(&str, &str)] = &[
     ("init", "logscreen crashed"),
     ("init", "accountd crashed"),
     ("init", "ramfsd crashed"),
+    ("init", "sysfsd crashed"),
+    ("init", "sysfsd ended"),
     ("init", "logind crashed"),
     ("init", "logind ended"),
     ("init", "privd crashed"),

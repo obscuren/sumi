@@ -329,6 +329,9 @@ pub struct Stat {
     pub mode: u16,
     /// Nanoseconds since 1970 (as the caller gave them).
     pub mtime_ns: u64,
+    /// Which file it is (phase 7.7): the node's number. Never 0, never another live node's,
+    /// and never given again once the node is removed; a rename keeps it.
+    pub file_id: Ino,
 }
 
 /// What [`Fs::open`] reached, and what the connection may do with it.
@@ -930,6 +933,7 @@ impl Fs {
             gid: node.gid,
             mode: node.mode,
             mtime_ns: node.mtime_ns,
+            file_id: ino,
         })
     }
 

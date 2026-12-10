@@ -484,6 +484,11 @@ dependencies = [
 [[package]]
 name = "stdfs"
 version = "0.1.0"
+dependencies = [
+ "sumi-abi",
+ "sumi-proto",
+ "sumi-rt",
+]
 
 [[package]]
 name = "subtle"

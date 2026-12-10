@@ -99,6 +99,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/echo", In::All)),
     },
+    // The system image's file service (phase 7.7 Task 3): where people log in (the shipped,
+    // login and Doom ramdisks), whose configurations start it.
+    Program {
+        package: "sysfsd",
+        bin: "sysfsd",
+        toolchain: Toolchain::Stable,
+        embed: None,
+        initrd: Some(("bin/sysfsd", In::Sessions)),
+    },
     Program {
         package: "cores",
         bin: "cores",

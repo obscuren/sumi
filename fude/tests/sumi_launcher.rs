@@ -1374,7 +1374,9 @@ fn only_gives_the_program_a_narrowed_view() {
     let script = format!("{ONLY_VAR}={} ./emit hi; ./emit plain", quote(&n.encode()));
     assert_eq!(h.run(&script, none), 0);
     assert_eq!(h.read("stdout"), "hi\nplain\n");
-    let keep: Vec<String> = vec!["/boot".into(), "/svc/accounts".into(), "/tmp/a".into()];
+    let keep: Vec<String> = ["/bin", "/boot", "/svc/accounts", "/sys", "/tmp/a"]
+        .map(String::from)
+        .to_vec();
     let calls = h.world.calls();
     let derived: Vec<usize> = (0..calls.len())
         .filter(|&i| matches!(calls[i], Call::DeriveView(_)))
@@ -1419,8 +1421,10 @@ fn a_newline_in_a_folder_name_keeps_exactly_that_folder() {
     let script = format!("{ONLY_VAR}={} ./emit hi", quote(&n.encode()));
     assert_eq!(h.run(&script, none), 0);
     let keep: Vec<String> = [
+        "/bin",
         "/boot",
         "/svc/accounts",
+        "/sys",
         "/tmp/dl/x\n..",
         "/tmp/dl/y\n",
         "/tmp/dl/z\nhome",

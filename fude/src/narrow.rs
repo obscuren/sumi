@@ -26,9 +26,11 @@ pub const ONLY_VAR: &str = "__FUDE_ONLY";
 pub const MARK: char = '◇';
 
 /// What a narrowed program always gets in its view on Sumi besides the folders named
-/// (plan 7e Task 4, decided): programs (`/boot`) and the account query (`/svc/accounts`).
+/// (plan 7e Task 4, decided): programs (`/boot`) and the account query (`/svc/accounts`);
+/// and, since phase 7.7, the system image, read-only: `/sys` (the libraries a program is
+/// linked to, and the loader) and `/bin` (the image's programs).
 /// Its terminal comes as handles (`tty`, `fd:0`–`fd:2`), not paths.
-pub const ALWAYS_KEPT: [&str; 2] = ["/boot", "/svc/accounts"];
+pub const ALWAYS_KEPT: [&str; 4] = ["/boot", "/sys", "/bin", "/svc/accounts"];
 
 /// What Fude says on Sumi when a narrowing lists `net`, until Sumi has networking.
 pub const NET_WAITS: &str = "net waits for networking (phase 11)";
@@ -142,7 +144,7 @@ impl Narrowing {
         (n, left_out)
     }
 
-    /// What a view for it holds, in one line: `◇ /boot /svc/accounts /a +terminal`.
+    /// What a view for it holds, in one line: `◇ /a /bin /boot /svc/accounts /sys +terminal`.
     #[must_use]
     pub fn describe_view(&self) -> String {
         format!("{MARK} {} +terminal", self.keeps().join(" "))

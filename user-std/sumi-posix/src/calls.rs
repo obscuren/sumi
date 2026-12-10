@@ -375,7 +375,10 @@ fn rename_parts(old: &str, new: &str) -> Option<(String, String, String)> {
     Some((dir.clone(), rest(old), rest(new)))
 }
 
-/// Linux's `struct stat` (x86_64) for a node of `kind` with `stat`.
+/// Linux's `struct stat` (x86_64) for a node of `kind` with `stat`. `st_dev` and `st_ino` are
+/// the reply's `service_id` and `file_id` (phase 7.7): one pair exactly for one file, which
+/// is how musl (its loader, for one) tells whether two paths are the same file. Zeros from a
+/// server that names no files.
 fn kstat(kind: u32, stat: &StatReply) -> [u8; STAT_SIZE] {
     let file_type = match kind {
         kind::DIR | kind::REMOTE => S_IFDIR,
@@ -384,6 +387,8 @@ fn kstat(kind: u32, stat: &StatReply) -> [u8; STAT_SIZE] {
     };
     let mut st = [0u8; STAT_SIZE];
     let mut put64 = |at: usize, v: u64| st[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    put64(0, stat.service_id); // st_dev
+    put64(8, stat.file_id); // st_ino
     put64(16, 1); // st_nlink
     put64(48, stat.size); // st_size
     put64(56, 4096); // st_blksize

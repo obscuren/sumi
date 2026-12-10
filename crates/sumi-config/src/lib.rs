@@ -154,6 +154,12 @@ pub enum Grant {
     /// `private/<node>/` in the ramdisk, which `init` never serves under `/boot`, named
     /// `private:<file>` in its bootstrap (`init`'s direct children only).
     Private,
+    /// The system image (phase 7.7): a handle to the read-only memory object the boot loader
+    /// loaded beside the ramdisk, named `sysimage` in its bootstrap, with the rights `init`
+    /// holds on it (`SYSIMAGE_RIGHTS`: read, map, execute, duplicate, transfer; never
+    /// write). It is the one object whose pages may be mapped executable, so it goes to the
+    /// service that serves it as files and to nothing else (`init`'s direct children only).
+    SystemImage,
 }
 
 impl Grant {
@@ -166,6 +172,7 @@ impl Grant {
             Grant::LogSource => "log_source",
             Grant::Framebuffer => "framebuffer",
             Grant::Private => "private",
+            Grant::SystemImage => "system_image",
         }
     }
 }
@@ -474,6 +481,7 @@ fn grants(value: &str) -> Result<Vec<Grant>, String> {
             Grant::LogSource,
             Grant::Framebuffer,
             Grant::Private,
+            Grant::SystemImage,
         ]
         .into_iter()
         .find(|g| g.word() == word)
