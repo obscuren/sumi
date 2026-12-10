@@ -1290,11 +1290,20 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 }
 
 /// The frames the root job has at least in the login boot (its `root job: 56 MiB kernel heap,
-/// N frames` line; the login ramdisk is the largest a test boots): `ROOT_FRAMES` in
-/// crates/sumi-config/src/tests.rs, which `reserves_fit` and `consoles_fit_the_memory` check
-/// the configured reserves against. Kept equal to it by hand: when the boot shows fewer (the
-/// ramdisk or the system image grew), lower both to N rounded down to a thousand and run
-/// those two tests again.
+/// N frames` line): `ROOT_FRAMES` in crates/sumi-config/src/tests.rs, which `reserves_fit`
+/// and `consoles_fit_the_memory` check the configured reserves against. The two are the same
+/// number (`the_root_frames_floor_is_the_configs_number` compares them): when the boot
+/// shows fewer (the ramdisk or the system image grew), lower both to N rounded down to a
+/// thousand and run those two tests again.
+///
+/// The login image is the largest of the boots that check this floor, and the shipped
+/// configuration's own boot (normal) has more frames than it (94 672 against 93 997 at
+/// phase 7.7's close). It is not the largest image a test boots: the Doom boot's is the
+/// login image with Doom and the owner's WAD added, its root job has fewer frames than this
+/// number (92 846 at phase 7.7's close), and that boot checks no floor. The owner's local
+/// build with Doom is the shipped image with the same files added (about 93 500 frames by
+/// arithmetic, above the number), but no test boots it: nothing says so if it falls under
+/// (the follow-ups, phase 7.7's measurements).
 const ROOT_FRAMES_FLOOR: u64 = 93_000;
 
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
@@ -1535,6 +1544,13 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "stdfs  sys_slice passed",
     },
+    // The 7.7 fix wave (the owner's ruling R1 for whole programs, invariant P11): `ramfsd`
+    // hands out no memory object of a file a session wrote (`GetSlice` and `GetVmo` are
+    // `UNSUPPORTED`), so `Command` starts no program from `/tmp`.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  tmp_gives_no_object passed",
+    },
     // Phase 7.7 Task 5: `Command` starts a program of the system image from its file
     // itself (its code shared, not copied), by path and through `PATH`.
     qemu::Step::Expect {
@@ -1544,13 +1560,6 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "stdfs  all passed",
-    // The 7.7 fix wave (the owner's ruling R1 for whole programs, invariant P11): `ramfsd`
-    // hands out no memory object of a file a session wrote (`GetSlice` and `GetVmo` are
-    // `UNSUPPORTED`), so `Command` starts no program from `/tmp`.
-    qemu::Step::Expect {
-        tag: "checker",
-        text: "stdfs  tmp_gives_no_object passed",
-    },
     },
     // Review Focus 3 `fake_prompt_has_no_mark`: a fake prompt in front, away and back.
     qemu::Step::Type("fake\n"),
@@ -6376,6 +6385,37 @@ mod tests {
         let text = "let a = s.uid == 0;\nif uid()==0 {\nif 0 == uid {}\nlet b = uid != 0;\n\
                     let c = uid == 10;\nlet d = gid == 0;\n// uid == 0 in a comment\n";
         assert_eq!(uid_gates(text), [1, 2, 3, 4, 7]);
+    }
+
+    /// The 7.7 fix wave (Task 1's review, m4): the floor the login boot checks is the number
+    /// the configuration's tests take the root job to have (invariant V5): two constants in
+    /// two crates, kept equal by hand until this test, and lowered together once already.
+    #[test]
+    fn the_root_frames_floor_is_the_configs_number() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/sumi-config/src/tests.rs");
+        let source = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = source
+            .lines()
+            .filter_map(|line| line.strip_prefix("const ROOT_FRAMES: u64 = "))
+            .collect();
+        let [value] = lines[..] else {
+            panic!(
+                "{}: {} lines define ROOT_FRAMES",
+                path.display(),
+                lines.len()
+            );
+        };
+        let value: u64 = value
+            .trim_end_matches(';')
+            .replace('_', "")
+            .parse()
+            .unwrap_or_else(|e| panic!("ROOT_FRAMES = {value}: {e}"));
+        assert_eq!(
+            ROOT_FRAMES_FLOOR,
+            value,
+            "ROOT_FRAMES_FLOOR (xtask/src/main.rs) and ROOT_FRAMES ({})",
+            path.display()
+        );
     }
 
     /// Invariant N10 (plan 7d Task 5): no code of the system gates on uid 0. Only `privd`
