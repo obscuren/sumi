@@ -332,10 +332,19 @@ pub fn fetch(root: &Path, from: &str) -> Result<(), String> {
 pub fn build(root: &Path, doom: &Doom) -> Result<PathBuf, String> {
     let toolchain = crate::std_toolchain::ensure(root)?;
     let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
-    let rust_lib = crate::c::build_rust_lib(root, &toolchain, PACKAGE)?;
+    let rust_lib = crate::c::build_rust_lib(root, &toolchain, PACKAGE, crate::c::Link::Static)?;
     let dir = doom.source.join("doomgeneric");
     let sources: Vec<PathBuf> = SOURCES.iter().map(|s| dir.join(format!("{s}.c"))).collect();
-    crate::c::build_c(root, &sysroot, "doom", &sources, &rust_lib, C_FLAGS)
+    // Static, as it was (phase 7.7 Task 6: Doom stays so).
+    crate::c::build_c(
+        root,
+        &sysroot,
+        "doom",
+        &sources,
+        crate::c::Link::Static,
+        &rust_lib,
+        C_FLAGS,
+    )
 }
 
 /// The files Doom adds to a system image: `(image path, host file)` for `bin/doom` (built

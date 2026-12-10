@@ -21,6 +21,14 @@ publish = false
 [lib]
 crate-type = ["rlib", "staticlib"]
 
+[features]
+# The library as it goes into `libc.so` (phase 7.7 Task 6), built a second time by xtask as
+# position-independent code into `target/user-c-dso`: no `_start` (a dynamic program's own
+# start file is musl's `Scrt1.o`), and `_dlstart` instead (`src/dlstart.rs`), `libc.so`'s
+# entry point, which hands over to musl's run-time linker. Without it: the library a static C
+# program links, as before.
+dso = []
+
 [dependencies]
 sumi-abi = { path = "../../crates/sumi-abi" }
 sumi-proto = { path = "../../crates/sumi-proto" }

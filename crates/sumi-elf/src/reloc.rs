@@ -22,6 +22,10 @@
 //! symbol or a thread-local offset, which a self-contained file never asks for. The program
 //! then ends with [`EXIT_BAD_RELOCATION`].
 //!
+//! One file is not self-contained and still relocates itself: `libc.so`, the C library and
+//! the run-time linker in one (phase 7.7). Its start applies only the relative entries
+//! ([`relocate_relative`]) and leaves the few against symbols to the linker's next stage.
+//!
 //! # What this code may not do
 //!
 //! It runs before relocation, so it must not itself read a relocated pointer, and it has no
@@ -108,6 +112,35 @@ const RELR_ENTRY: u64 = 8;
 // addresses (module docs).
 #[inline(always)]
 pub unsafe fn relocate(base: usize, dynamic: *const u64) -> Result<(), RelocError> {
+    // SAFETY: the caller's contract is `apply`'s.
+    unsafe { apply(base, dynamic, false) }
+}
+
+/// As [`relocate`], for a shared object that is its own run-time linker (`libc.so`, phase
+/// 7.7): applies the relative relocations and **leaves every entry of another type as it
+/// is**. Such a file also has relocations against symbols (the few it lets a program
+/// replace: `environ`, `malloc`, …), which its linker applies in its next stage, once it can
+/// look symbols up; that stage skips the relative ones, so none is applied twice. Only a
+/// malformed table is an error ([`RelocError::Malformed`], nothing written).
+///
+/// The same rules bind it as [`relocate`] (module docs): always inlined, no panic, no
+/// relocated pointer read.
+///
+/// # Safety
+/// As for [`relocate`].
+#[inline(always)]
+pub unsafe fn relocate_relative(base: usize, dynamic: *const u64) -> Result<(), RelocError> {
+    // SAFETY: the caller's contract is `apply`'s.
+    unsafe { apply(base, dynamic, true) }
+}
+
+/// The walk behind [`relocate`] and [`relocate_relative`]: an entry of another type than the
+/// relative one is skipped if `skip_others`, else it ends the walk with `Unsupported`.
+///
+/// # Safety
+/// As for [`relocate`].
+#[inline(always)]
+unsafe fn apply(base: usize, dynamic: *const u64, skip_others: bool) -> Result<(), RelocError> {
     if dynamic.is_null() {
         return Ok(());
     }
@@ -202,12 +235,13 @@ pub unsafe fn relocate(base: usize, dynamic: *const u64) -> Result<(), RelocErro
             )
         };
         let kind = info as u32;
-        if kind != R_X86_64_RELATIVE {
+        if kind == R_X86_64_RELATIVE {
+            let place = base.wrapping_add(offset) as *mut u64;
+            // SAFETY: the caller's contract: a place the table names is writable.
+            unsafe { place.write_unaligned(base.wrapping_add(addend)) };
+        } else if !skip_others {
             return Err(RelocError::Unsupported(kind));
         }
-        let place = base.wrapping_add(offset) as *mut u64;
-        // SAFETY: the caller's contract: a place the table names is writable.
-        unsafe { place.write_unaligned(base.wrapping_add(addend)) };
         entry = entry.wrapping_add(3);
         left = left.wrapping_sub(1);
     }
@@ -469,6 +503,70 @@ mod tests {
             &[DT_RELA, rela_at, DT_RELASZ, 24, DT_RELAENT, 24, DT_NULL, 0],
         );
         assert_eq!(image.relocate(40), Err(RelocError::Unsupported(1)));
+    }
+
+    /// Phase 7.7 Task 6: a shared object that is its own run-time linker (`libc.so`) has
+    /// relocations against symbols beside its relative ones (its first link showed 16
+    /// `GLOB_DAT` and 6 `JUMP_SLOT`, with every relative one in the packed table).
+    /// [`relocate_relative`] applies the relative ones, wherever they stand among the
+    /// others, and leaves the others exactly as they are for the linker's next stage.
+    #[test]
+    fn relative_only_leaves_the_other_types() {
+        for ty in [0u64, 1, 6, 7, 18, 37, (9 << 32) | 6] {
+            let mut image = Image::new(64);
+            let table = [
+                [5 * 8, ty, 0x50],
+                rela(2 * 8, 0x10),
+                [3 * 8, ty, 0x20],
+                rela(4 * 8, 0x30),
+            ]
+            .concat();
+            let rela_at = image.put(20, &table);
+            let relr_at = image.put(34, &[8 * 8, (0b101 << 1) | 1]);
+            image.put(
+                40,
+                &[
+                    DT_RELA, rela_at, DT_RELASZ, 96, DT_RELAENT, 24, DT_RELR, relr_at, DT_RELRSZ,
+                    16, DT_RELRENT, 8, DT_NULL, 0,
+                ],
+            );
+            let base = image.base() as u64;
+            let words = image.words.as_mut_ptr();
+            // SAFETY: the tables name only words of `image.words`.
+            assert_eq!(
+                unsafe { relocate_relative(words as usize, words.add(40)) },
+                Ok(()),
+                "type {ty:#x}"
+            );
+            assert_eq!(image.words[2], base + 0x10);
+            assert_eq!(image.words[4], base + 0x30);
+            // The other entries' places are untouched.
+            assert_eq!((image.words[3], image.words[5]), (3, 5));
+            // The packed table: word 8, then bits 1 and 3 of the bitmap (words 9 and 11).
+            assert_eq!(image.words[8], base + 8);
+            assert_eq!(image.words[9], base + 9);
+            assert_eq!(image.words[10], 10);
+            assert_eq!(image.words[11], base + 11);
+        }
+        // A malformed table is refused as `relocate` refuses it, with nothing written.
+        let mut image = Image::new(64);
+        let rela_at = image.put(20, &rela(2 * 8, 0x10));
+        image.put(
+            40,
+            &[DT_RELA, rela_at, DT_RELASZ, 25, DT_RELAENT, 24, DT_NULL, 0],
+        );
+        let words = image.words.as_mut_ptr();
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { relocate_relative(words as usize, words.add(40)) },
+            Err(RelocError::Malformed)
+        );
+        assert_eq!(image.words[2], 2);
+        // SAFETY: a null table is nothing to do.
+        assert_eq!(
+            unsafe { relocate_relative(0x1000, core::ptr::null()) },
+            Ok(())
+        );
     }
 
     #[test]

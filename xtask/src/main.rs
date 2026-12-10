@@ -1295,7 +1295,7 @@ fn consoles_boot_check(place: &Place, image: &image::Image) -> Result<(), String
 /// the configured reserves against. Kept equal to it by hand: when the boot shows fewer (the
 /// ramdisk or the system image grew), lower both to N rounded down to a thousand and run
 /// those two tests again.
-const ROOT_FRAMES_FLOOR: u64 = 94_000;
+const ROOT_FRAMES_FLOOR: u64 = 93_000;
 
 /// The login boot's script (plan 7d; ruling K8). `accountd` loads the test fixture's accounts
 /// (`user/testconf/accounts`: root, `test`, `guest` and Fude's `shelltest`, which the fude
@@ -2029,12 +2029,15 @@ fn monitored_login_boot(
 ///
 /// Phase 7.5b Task 7 adds `fude-editor` ([`FUDE_EDITOR`]): Fude's own line editor, and Fude
 /// inside Fude.
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 5] = [
+///
+/// Phase 7.7 Task 6 adds `fude-libs` ([`FUDE_LIBS`]): programs linked against `libc.so`.
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 6] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
     ("fude-term", FUDE_TERM),
     ("fude-editor", FUDE_EDITOR),
+    ("fude-libs", FUDE_LIBS),
 ];
 
 /// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
@@ -3470,6 +3473,59 @@ const FUDE_LOGOUT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "logind",
         text: "session 1 ended",
+    },
+];
+
+/// The most bytes the dynamic `chello`'s file may have ([`FUDE_LIBS`]): four pages. It has
+/// under 4 KiB, where the same program linked static, with musl and `sumi-posix` inside, has
+/// over 120 KiB.
+const DYNAMIC_CHELLO_MAX: u64 = 16 << 10;
+
+/// The `fude-libs` boot's command lines (phase 7.7 Task 6; spec §3, invariant B16): programs
+/// that run on `libc.so`, musl and `sumi-posix` as one shared file that is also their
+/// run-time linker. Fude starts each through `std`'s `Command`, which reads the name of the
+/// linker the program's file asks for, fetches the program and `/sys/lib/ld-musl-x86_64.so.1`
+/// from the image and hands the kernel both; the kernel enters the linker, whose start
+/// (`sumi-posix`'s `_dlstart`) does what a static program's start does and then lets musl
+/// link the program and run it.
+///
+/// - **`chello`**, the first dynamic program: its file is too small to hold a C library
+///   (`d0.out`: under four pages), and it runs as it always did (`d1.out`: its arguments, and
+///   its thread-local variable, which musl's linker found through the program's own headers).
+/// - **`chello-static`**: the same source linked static, as every C program was before
+///   (`d2.out`: the same line).
+/// - **`libc.so` run as a command**: it is a file the kernel loads (mode 755), and its start
+///   finds no program beside it, says so on standard error and exits with 126 (`d3e.out`,
+///   `d3.out`; the name ends in `.out` because `checker` reads only such files). On Sumi the
+///   kernel loads code, never the library on a program's behalf.
+const FUDE_LIBS: &[qemu::Step] = &[
+    qemu::Step::Type("wc -c < /bin/chello > /tmp/d0.out\n"),
+    qemu::Step::ExpectAtMost {
+        tag: "checker",
+        text: "d0.out:",
+        max: DYNAMIC_CHELLO_MAX,
+        warn: None,
+    },
+    qemu::Step::Type("chello one > /tmp/d1.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "d1.out: chello  argc 2 argv[1] one tls 9",
+    },
+    qemu::Step::Type("chello-static one > /tmp/d2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "d2.out: chello  argc 2 argv[1] one tls 9",
+    },
+    // `checker` reports the two files in one pass, in its own order: the line on standard
+    // error is met whenever it comes after the command is typed.
+    qemu::Step::Type("/sys/lib/libc.so 2> /tmp/d3e.out; echo $? > /tmp/d3.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "d3e.out: libc.so: run a program, not the library",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "d3.out: 126",
     },
 ];
 
@@ -5142,6 +5198,114 @@ mod tests {
                 text: "session 1 ended"
             })
         ));
+    }
+
+    /// Phase 7.7 Task 6: `fude-libs`, the sixth fude boot, is a fude boot like the others (on
+    /// the login image, with their login and logout, failing on their lines, allowing none),
+    /// so every check of the boots' scripts in this file runs over it too. It runs the same
+    /// C program twice, linked against `libc.so` and static, and `libc.so` itself as a
+    /// command.
+    #[test]
+    fn fude_libs_is_a_fude_boot() {
+        assert_eq!(FUDE_BOOTS.len(), 6);
+        let (name, lines) = FUDE_BOOTS[5];
+        assert_eq!(name, "fude-libs");
+        let text = |steps: &[qemu::Step]| -> Vec<String> {
+            steps.iter().map(|step| format!("{step:?}")).collect()
+        };
+        assert_eq!(text(lines), text(FUDE_LIBS));
+        // The other five keep their order (the boots' places and times are told by name).
+        let names: Vec<&str> = FUDE_BOOTS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            [
+                "fude",
+                "fude-pipes",
+                "fude-start",
+                "fude-term",
+                "fude-editor",
+                "fude-libs"
+            ]
+        );
+        let count = pipeline_count();
+        let script = fude_boot_script(lines, &count);
+        assert!(
+            text(&script).starts_with(&text(FUDE_LOGIN))
+                && text(&script).ends_with(&text(FUDE_LOGOUT))
+        );
+        fude_boot_types_what_it_can(name, &script);
+        fude_boot_never_fails_on_what_it_expects(&script, &fude_fail_on(lines));
+        assert_eq!(fude_fail_on(lines), fail_on(FUDE_BOOT_FAIL_ON));
+        // What it types, and the line of `checker` each waits for.
+        let typed: Vec<&str> = lines
+            .iter()
+            .filter_map(|step| match step {
+                qemu::Step::Type(text) => Some(*text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            typed,
+            [
+                "wc -c < /bin/chello > /tmp/d0.out\n",
+                "chello one > /tmp/d1.out\n",
+                "chello-static one > /tmp/d2.out\n",
+                "/sys/lib/libc.so 2> /tmp/d3e.out; echo $? > /tmp/d3.out\n",
+            ]
+        );
+        let expected: Vec<&str> = lines
+            .iter()
+            .filter_map(|step| match step {
+                qemu::Step::Expect {
+                    tag: "checker",
+                    text,
+                }
+                | qemu::Step::SeenAfter {
+                    tag: "checker",
+                    text,
+                } => Some(*text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            expected,
+            [
+                "d1.out: chello  argc 2 argv[1] one tls 9",
+                "d2.out: chello  argc 2 argv[1] one tls 9",
+                "d3e.out: libc.so: run a program, not the library",
+                "d3.out: 126",
+            ]
+        );
+        // `checker` reports `d3.out` and `d3e.out` in one pass, in its own order (the first
+        // run met them the other way round and waited out its time): the exit code is the
+        // ordered step, the line may come before or after it.
+        assert!(matches!(
+            lines[lines.len() - 2..],
+            [
+                qemu::Step::SeenAfter { .. },
+                qemu::Step::Expect {
+                    text: "d3.out: 126",
+                    ..
+                }
+            ]
+        ));
+        // The dynamic program's file holds no C library: at most four pages.
+        assert!(lines.iter().any(|step| matches!(
+            step,
+            qemu::Step::ExpectAtMost {
+                tag: "checker",
+                text: "d0.out:",
+                max: DYNAMIC_CHELLO_MAX,
+                warn: None,
+            }
+        )));
+        assert_eq!(DYNAMIC_CHELLO_MAX, 16384);
+        // Both programs are in the login image, and the dynamic one is `chello`.
+        let bin = user::bin_names(image::Ramdisk::Login);
+        assert!(
+            bin.contains(&"chello") && bin.contains(&"chello-static"),
+            "{bin:?}"
+        );
     }
 
     /// Plan 7e Task 5: the fude boots' pipeline count is filled in, once, with the number of

@@ -5,7 +5,8 @@
 use std::ffi::CStr;
 
 use sumi_posix::start::{
-    AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SYSINFO_EHDR, Headers, Vector,
+    AT_BASE, AT_EGID, AT_ENTRY, AT_EUID, AT_GID, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM,
+    AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID, Dynamic, Headers, Vector, stack_place,
 };
 
 /// An ELF header and two program headers (`PT_PHDR`, `PT_TLS`), 8-aligned.
@@ -52,6 +53,7 @@ fn auxv_layout() {
         &[(b"HOME", b"/home/test"), (b"A", b"")],
         random,
         Some(headers),
+        None,
     );
     let w = v.words();
     assert_eq!(v.argv(), w.as_ptr());
@@ -95,7 +97,7 @@ fn auxv_has_no_sysinfo_ehdr() {
     let elf = image();
     let bytes = header_bytes(&elf);
     for headers in [Headers::from_elf(bytes, bytes.as_ptr() as usize), None] {
-        let v = Vector::build(&[b"p"], &[], [0; 16], headers);
+        let v = Vector::build(&[b"p"], &[], [0; 16], headers, None);
         let w = v.words();
         let aux = pairs(w, 4);
         assert!(aux.iter().all(|p| p.0 != AT_SYSINFO_EHDR), "{aux:?}");
@@ -105,7 +107,7 @@ fn auxv_has_no_sysinfo_ehdr() {
 
 #[test]
 fn no_arguments_and_no_environment() {
-    let v = Vector::build(&[], &[], [0; 16], None);
+    let v = Vector::build(&[], &[], [0; 16], None, None);
     let w = v.words();
     assert_eq!(&w[..3], [0, 0, 0]);
     let aux = pairs(w, 3);
@@ -140,7 +142,7 @@ fn no_own_stack() {
         assert!(!source.contains(gone), "start.rs still has {gone}");
     }
     // The vector is the same wherever it is built: the words stay valid for the vector's life.
-    let v = Vector::build(&[b"p"], &[(b"K", b"V")], [7; 16], None);
+    let v = Vector::build(&[b"p"], &[(b"K", b"V")], [7; 16], None, None);
     assert_eq!(string(v.words()[1]), "p");
 }
 
@@ -169,10 +171,14 @@ fn start_protects_relro_first() {
     let protect = source[start..]
         .find("sumi_rt::protect_relro_or_exit(")
         .expect("the protect call");
-    let first_other = source[start..]
-        .find("sumi_rt::bootstrap()")
-        .expect("the bootstrap read");
+    // Everything else `start` does is `begin`'s (phase 7.7 Task 6: the work a static and a
+    // dynamic start share), which reads the bootstrap message first.
+    let first_other = source[start..].find("begin(").expect("the call of begin");
     assert!(protect < first_other);
+    let begin = source.find("pub(crate) fn begin(").expect("begin");
+    assert!(source[begin..].contains("sumi_rt::bootstrap()"));
+    // `libc.so`'s start protects nothing itself: musl's linker still relocates.
+    assert!(!include_str!("../src/dlstart.rs").contains("protect_relro_or_exit("));
     // Statements of `start` before the call: none (comments only).
     let before = &source[start..start + protect];
     let code: Vec<&str> = before
@@ -182,4 +188,142 @@ fn start_protects_relro_first() {
         .filter(|l| !l.is_empty() && !l.starts_with("//"))
         .collect();
     assert_eq!(code, ["unsafe {"], "{before}");
+}
+
+/// The auxiliary pairs of `v`, which has `strings` argument and environment strings.
+fn aux_of(v: &Vector, strings: usize) -> Vec<(usize, usize)> {
+    pairs(v.words(), 3 + strings)
+}
+
+/// Phase 7.7 Task 6: the vector `libc.so`'s start (`_dlstart`) builds for musl's run-time
+/// linker describes the **program**, not `libc.so`: `AT_PHDR` is the program's header table
+/// (from the header the kernel passed in `rsi`), `AT_BASE` is where `libc.so` itself is,
+/// `AT_ENTRY` the program's entry, and both identity pairs are there and equal, so musl's
+/// `(aux[0] & 0x7800) == 0x7800` holds and it trusts the environment unless `AT_SECURE` says
+/// otherwise.
+#[test]
+fn dynamic_vector_describes_the_program() {
+    let elf = image();
+    let bytes = header_bytes(&elf);
+    let ehdr = bytes.as_ptr() as usize;
+    let dynamic = Dynamic::of_program(bytes, ehdr, 0x4000_1000, ehdr + 0x1234, 1002, 100).unwrap();
+    assert_eq!(
+        (dynamic.phdr, dynamic.phent, dynamic.phnum),
+        (ehdr + 64, 56, 2)
+    );
+    let v = Vector::build(
+        &[b"chello", b"one"],
+        &[(b"A", b"b")],
+        [3; 16],
+        None,
+        Some(dynamic),
+    );
+    let aux = aux_of(&v, 3);
+    let get = |t: usize| {
+        let found: Vec<usize> = aux.iter().filter(|p| p.0 == t).map(|p| p.1).collect();
+        assert!(found.len() <= 1, "tag {t} twice: {aux:?}");
+        found.first().copied()
+    };
+    assert_eq!(get(AT_PHDR), Some(ehdr + 64));
+    assert_eq!((get(AT_PHENT), get(AT_PHNUM)), (Some(56), Some(2)));
+    assert_eq!(get(AT_BASE), Some(0x4000_1000));
+    assert_eq!(get(AT_ENTRY), Some(ehdr + 0x1234));
+    assert_eq!(get(AT_PAGESZ), Some(4096));
+    assert!(get(AT_RANDOM).is_some());
+    assert_eq!((get(AT_UID), get(AT_EUID)), (Some(1002), Some(1002)));
+    assert_eq!((get(AT_GID), get(AT_EGID)), (Some(100), Some(100)));
+    assert_eq!(get(AT_SECURE), Some(0));
+    assert_eq!(aux.last(), Some(&(AT_NULL, 0)));
+    assert!(aux.iter().all(|p| p.0 != AT_SYSINFO_EHDR), "{aux:?}");
+    // musl's own test of the four identity entries (`__dls3`, `__init_libc`): each tag below
+    // 64 sets its bit in `aux[0]`.
+    let seen = aux
+        .iter()
+        .filter(|p| p.0 < 64)
+        .fold(0u64, |bits, p| bits | 1 << p.0);
+    assert_eq!(seen & 0x7800, 0x7800);
+    assert_eq!((AT_UID, AT_EUID, AT_GID, AT_EGID), (11, 12, 13, 14));
+    assert_eq!((AT_BASE, AT_ENTRY, AT_SECURE), (7, 9, 23));
+    // A header that is no ELF header describes nothing: `libc.so` was run as a command.
+    assert!(Dynamic::of_program(&bytes[..40], ehdr, 0, 0, 0, 0).is_none());
+    let mut bad = bytes.to_vec();
+    bad[1] = b'X';
+    assert!(Dynamic::of_program(&bad, ehdr, 0, 0, 0, 0).is_none());
+}
+
+/// A static program's vector is what it was before phase 7.7 (ruling 75b-T4-m1: it stays on
+/// the heap, and musl's static start needs no more): the three header entries, the page
+/// size, the random bytes, the end. No base, no entry, no identity, no `AT_SECURE`.
+#[test]
+fn static_vector_is_unchanged() {
+    let elf = image();
+    let bytes = header_bytes(&elf);
+    let headers = Headers::from_elf(bytes, bytes.as_ptr() as usize);
+    let v = Vector::build(
+        &[b"chello-static", b"one"],
+        &[(b"A", b"b")],
+        [3; 16],
+        headers,
+        None,
+    );
+    let tags: Vec<usize> = aux_of(&v, 3).iter().map(|p| p.0).collect();
+    assert_eq!(
+        tags,
+        [AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_RANDOM, AT_NULL]
+    );
+    let v = Vector::build(&[b"p"], &[], [3; 16], None, None);
+    let tags: Vec<usize> = aux_of(&v, 1).iter().map(|p| p.0).collect();
+    assert_eq!(tags, [AT_PAGESZ, AT_RANDOM, AT_NULL]);
+}
+
+/// Pre-flight A2: `_dlstart`'s assembly puts the vector's words on the main stack, at
+/// `stack_place(top, count)`, and musl's linker ends with a jump to the program with the
+/// stack pointer there: the words must lie wholly below the stack's top, and `argc` on a
+/// 16-byte boundary, for an odd and an even count alike.
+#[test]
+fn vector_words_fit_and_align() {
+    // 4096 arguments and 4096 variables: one word each, `argc`, two nulls, 13 pairs.
+    let args: Vec<Vec<u8>> = (0..4096).map(|i| format!("a{i}").into_bytes()).collect();
+    let keys: Vec<Vec<u8>> = (0..4096).map(|i| format!("K{i}").into_bytes()).collect();
+    let arg_refs: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+    let env: Vec<(&[u8], &[u8])> = keys.iter().map(|k| (k.as_slice(), &b"v"[..])).collect();
+    let elf = image();
+    let bytes = header_bytes(&elf);
+    let dynamic = Dynamic::of_program(bytes, bytes.as_ptr() as usize, 1, 2, 3, 4).unwrap();
+    let v = Vector::build(&arg_refs, &env, [0; 16], None, Some(dynamic));
+    assert_eq!(v.words().len(), 1 + 4096 + 1 + 4096 + 1 + 2 * 13);
+    assert_eq!(v.words()[0], 4096);
+    assert_eq!(string(v.words()[4096]), "a4095");
+    assert_eq!(string(v.words()[4098 + 4095]), "K4095=v");
+
+    // The main stack's top is page aligned (Task 5's contract); any 16-byte-aligned top
+    // works the same.
+    for top in [0x7f00_0000_1000usize, 0x7fff_ffff_f000, 0x7f12_3456_7890] {
+        for count in [1usize, 2, 3, 20, 21, 8220, 8221] {
+            let at = stack_place(top, count);
+            assert_eq!(at % 16, 0, "top {top:#x} count {count}");
+            assert!(at + count * 8 <= top, "top {top:#x} count {count}");
+            // No more than one word of padding: nothing is wasted, and nothing overlaps.
+            assert!(top - (at + count * 8) < 16, "top {top:#x} count {count}");
+        }
+    }
+    // The assembly does exactly that, in this order, and only then enters musl's linker:
+    // no Rust frame is live when the words are copied.
+    let source = include_str!("../src/dlstart.rs");
+    let order = [
+        "call {relocate}",
+        "call {start}",
+        "shl rdx, 3",
+        "sub rsp, rdx",
+        "and rsp, -16",
+        "rep movsq",
+        "call {dls2}",
+    ];
+    let mut from = 0;
+    for step in order {
+        let at = source[from..]
+            .find(step)
+            .unwrap_or_else(|| panic!("dlstart.rs: `{step}` missing or out of order"));
+        from += at + step.len();
+    }
 }

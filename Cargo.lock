@@ -632,6 +632,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "password-hash",
+ "sumi-abi",
  "sumi-accounts",
  "sumi-args",
  "sumi-initrd",

@@ -24,7 +24,11 @@
 //! - `tmp_is_shared`: `/tmp` is `0o1777`, root's; a file made in it is `test`'s.
 //! - `sys_tree` (phase 7.7 Task 3, invariant N11): `/sys/etc/image` reads
 //!   `sumi system image 1`; `/sys` lists `bin` and `etc`; `/bin` and `/sys/bin` list the same
-//!   names, among them `fude`, `ls` and `stdfs` (phase 7.7 Task 4).
+//!   names, among them `fude`, `ls` and `stdfs` (phase 7.7 Task 4). The C library is there
+//!   (phase 7.7 Task 6): `/sys/etc` also lists `ld-musl-x86_64.path`, which reads `/sys/lib`;
+//!   `/sys/lib` lists `libc.so`, `ld-musl-x86_64.so.1` (two names of one file: the same
+//!   length) and the four start files; there is no `/sys/include` (the headers stay out of
+//!   the image in phase 7.7: ruling 77-T6-headers).
 //! - `sys_read_only`: creating `/sys/x` and `/bin/x` is `PermissionDenied`, and so is opening
 //!   `/sys/etc/image` to write; making a directory in `/sys` and removing `/sys/etc/image`
 //!   fail, and the file reads as before.
@@ -46,7 +50,12 @@
 //!   start and right after it. The kernel has copied what it copies of a program when
 //!   `spawn` returns, so the difference must be fewer frames than half the pages of Fude's
 //!   file (it prints both numbers); a start that copied the file costs more than all of
-//!   them. It needs the session's `job` handle, which `sessiontest` gives it.
+//!   them. It needs the session's `job` handle, which `sessiontest` gives it. Last (phase
+//!   7.7 Task 6) it starts `chello`, which runs on the shared C library, and
+//!   `chello-static`, the same program with the library inside it, each with a full pipe
+//!   as its output: the program starts and then waits to print its first line, and the
+//!   frames the job is charged meanwhile are printed for both (a measurement: it only fails
+//!   if either does not run as it should).
 //!
 //! With `after` (Review Focus 5 `ramfs_user_limit`), once `filler` has used up `guest`'s
 //! quarter: it writes 256 KiB to `/tmp/after` and reads them back (its own quarter is
@@ -335,8 +344,50 @@ fn sys_tree() -> Result<(), String> {
             return Err(format!("/bin lists {bin:?}, without {name}"));
         }
     }
-    if names("/sys/etc")? != ["image"] {
+    // Phase 7.7 Task 6: the image holds the C library, so `/sys/etc` also has the file musl's
+    // run-time linker reads its search path from, and `/sys/lib` the library under its two
+    // names, which are one file.
+    if names("/sys/etc")? != ["image", "ld-musl-x86_64.path"] {
         return Err(format!("/sys/etc lists {:?}", names("/sys/etc")?));
+    }
+    let path = ok(
+        fs::read_to_string("/sys/etc/ld-musl-x86_64.path"),
+        "read /sys/etc/ld-musl-x86_64.path",
+    )?;
+    if path != "/sys/lib\n" {
+        return Err(format!("/sys/etc/ld-musl-x86_64.path holds {path:?}"));
+    }
+    let lib = names("/sys/lib")?;
+    for name in [
+        "libc.so",
+        "ld-musl-x86_64.so.1",
+        "Scrt1.o",
+        "crt1.o",
+        "crti.o",
+        "crtn.o",
+    ] {
+        if !lib.iter().any(|n| n == name) {
+            return Err(format!("/sys/lib lists {lib:?}, without {name}"));
+        }
+    }
+    let (so, linker) = (
+        ok(fs::metadata("/sys/lib/libc.so"), "/sys/lib/libc.so")?,
+        ok(
+            fs::metadata("/sys/lib/ld-musl-x86_64.so.1"),
+            "/sys/lib/ld-musl-x86_64.so.1",
+        )?,
+    );
+    if so.len() == 0 || so.len() != linker.len() {
+        return Err(format!(
+            "/sys/lib/libc.so has {} bytes, /sys/lib/ld-musl-x86_64.so.1 {}",
+            so.len(),
+            linker.len()
+        ));
+    }
+    // The headers are not in the image in phase 7.7 (ruling 77-T6-headers: they cost the
+    // machine room nothing here uses yet; xtask's `HEADERS_IN_IMAGE`, for phase 7.8).
+    if fs::metadata("/sys/include").is_ok() {
+        return Err("/sys/include is there: the headers were to stay out of the image".into());
     }
     Ok(())
 }
@@ -658,7 +709,77 @@ fn sys_start() -> Result<(), String> {
              its code is not shared"
         ));
     }
+    // A C program on the shared C library beside the same program with the library inside
+    // it (phase 7.7 Task 6): what each costs once it has started and waits.
+    let shared = started_c_cost(job, "/bin/chello")?;
+    let own = started_c_cost(job, "/bin/chello-static")?;
+    println!("sys_start: a started chello costs {shared} frames on libc.so, {own} with its own");
+    if shared == 0 || own == 0 {
+        return Err(format!(
+            "a started chello costs {shared} frames on libc.so and {own} with its own"
+        ));
+    }
     Ok(())
+}
+
+/// What `chello one` prints first.
+const CHELLO_SAID: &[u8] = b"chello  argc 2 argv[1] one tls 9\n";
+
+/// The frames `program one` (`chello`, linked either way) costs the job `job` once it has
+/// started and waits. Its output is a pipe that is already full, so its first line, which
+/// musl writes at once (a stream is line-buffered until its first write finds it is no
+/// terminal), cannot be written: the program waits there, in `main`, with its start behind
+/// it (for a dynamic one, `libc.so`'s start and musl's linker too) and none of its own work
+/// done. The job's frames are read once they have stood still for some 400 ms. The
+/// pipe is then read, the program does its work and ends with its code 3, and what it
+/// printed is checked.
+fn started_c_cost(job: Handle, program: &str) -> Result<u64, String> {
+    let (mut reader, mut writer) = ok(std::io::pipe(), "a pipe")?;
+    // All a stream holds: taken whole, since the pipe is empty.
+    let full = vec![0u8; sumi_abi::STREAM_CAPACITY];
+    ok(writer.write_all(&full), "filling the pipe")?;
+    let before = settled_frames(job)?;
+    let mut command = Command::new(program);
+    let spawned = command
+        .arg("one")
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(Stdio::null())
+        .spawn();
+    // The command holds the pipe's write end: without it the end of the output is the
+    // child's.
+    drop(command);
+    let mut child = ok(spawned, &format!("starting {program}"))?;
+    let measured = (|| {
+        // Ten settled readings in a row that agree (some 400 ms): a start takes a few
+        // milliseconds.
+        let mut with = settled_frames(job)?;
+        let mut same = 0;
+        while same < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let now = settled_frames(job)?;
+            same = if now == with { same + 1 } else { 0 };
+            with = now;
+        }
+        if ok(child.try_wait(), &format!("asking for {program}'s end"))?.is_some() {
+            return Err(format!("{program} ended with its output's pipe full"));
+        }
+        Ok(with.saturating_sub(before))
+    })();
+    // Read whatever happened, so the program can end.
+    let mut said = Vec::new();
+    let read = reader.read_to_end(&mut said);
+    let status = ok(child.wait(), &format!("waiting for {program}"))?;
+    let _ = fs::remove_file("/tmp/c.out");
+    let cost = measured?;
+    ok(read, &format!("reading what {program} printed"))?;
+    if status.code() != Some(3) || said.get(full.len()..) != Some(CHELLO_SAID) {
+        return Err(format!(
+            "{program}: {status} and printed {:?}",
+            String::from_utf8_lossy(said.get(full.len()..).unwrap_or_default())
+        ));
+    }
+    Ok(cost)
 }
 
 fn main() -> ExitCode {
