@@ -1,15 +1,15 @@
 //! The C start file (consoles spec §18.2; Review Focus 1; phase 7.5b Task 4).
 //!
-//! `_start` (on Sumi) first relocates the program (invariant P6: the kernel placed the image at
-//! a random base and changed no byte of it; `relocate_or_exit` adds the base to every
-//! pointer the data holds, `sumi_elf::reloc`, before any other code runs). It then reads the bootstrap and the start-up message (`sumi_rt::bootstrap`),
-//! opens descriptors 0–2 from `fd:0`–`fd:2` (streams; or `fd:N:file`, a file connection),
-//! keeps the job connection (`tty:job` if the starter gave one, as `logind` does a login
-//! shell, else `tty`; for a C program's Rust library: [`crate::tty`]), marks the descriptors
-//! the start-up message says are the console's terminals when it has one (phase 7.5b spec §5.1,
-//! invariant P7: a mark without the connection is no terminal), and builds
-//! what Linux's kernel would have put on the stack ([`Vector`]): `argc`, the arguments, a null,
-//! the environment, a null, and the auxiliary vector:
+//! `_start` (on Sumi) first relocates the program (invariant P6: the kernel placed the image at a
+//! random base and changed no byte of it; `relocate_or_exit` adds the base to every pointer the
+//! data holds, `sumi_elf::reloc`, before any other code runs). It then reads the bootstrap and the
+//! start-up message (`sumi_rt::bootstrap`), opens descriptors 0–2 from `fd:0`–`fd:2` (streams; or
+//! `fd:N:file`, a file connection), keeps the job connection (`tty:job` if the starter gave one, as
+//! `logind` does a login shell, else `tty`; for a C program's Rust library: [`crate::tty`]), marks
+//! the descriptors the start-up message says are the console's terminals when it has one (phase
+//! 7.5b spec §5.1, invariant P7: a mark without the connection is no terminal), and builds what
+//! Linux's kernel would have put on the stack ([`Vector`]): `argc`, the arguments, a null, the
+//! environment, a null, and the auxiliary vector:
 //!
 //! - `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`: the program headers, `__ehdr_start + e_phoff` at run
 //!   time (the linker script puts the ELF header and the program headers first in the image,
@@ -159,9 +159,11 @@ mod entry {
     use crate::fd::{End, Fd, File, Table};
     use crate::sys::{self, Sumi};
 
-    /// The exit code of a C program whose start fails after `main` was not called (as a `std`
-    /// program's that could not hold its start-up message): musl's start returned.
-    const EXIT_NO_MEMORY_AT_START: i64 = 102;
+    /// The exit code of a C program whose `__libc_start_main` returned, which it never does
+    /// (it ends with `exit(main(…))`): `main` was not run to its end. 102, the code of a
+    /// start that failed before `main`, as a `std` program's that had no memory for its
+    /// start-up message (`EXIT_NO_MEMORY_AT_START` there).
+    const EXIT_START_RETURNED: i64 = 102;
 
     type Main = unsafe extern "C" fn(c_int, *mut *mut c_char, *mut *mut c_char) -> c_int;
 
@@ -290,8 +292,13 @@ mod entry {
 
         let mut random = [0u8; 16];
         let _ = sumi_rt::random_get(&mut random);
-        // SAFETY: `c.ld` maps the ELF header and the program headers at `__ehdr_start`
-        // (a link without them leaves the symbol undefined and fails).
+        // SAFETY: `c.ld` puts the ELF header and the program headers first in the image,
+        // in its lowest `PT_LOAD`, at address 0 of the file: they are mapped, and readable
+        // at `__ehdr_start`, the load base. No link fails without them: `_start` declares
+        // the symbol weak, so a file linked another way would get the base itself here, and
+        // this would read whatever its image has there (or fault at once). Such a file is
+        // built wrong and harms only itself: its `AT_PHDR` is wrong and musl finds no
+        // thread-local template.
         let ehdr = unsafe { &*core::ptr::addr_of!(__ehdr_start) };
         let headers = Headers::from_elf(ehdr, ehdr.as_ptr() as usize);
         let vector = Vector::build(&startup.args, &startup.env, random, headers);
@@ -318,6 +325,6 @@ mod entry {
         let argc = unsafe { *words } as c_int;
         // SAFETY: as musl's start expects it, with `main` the C program's; it exits.
         unsafe { __libc_start_main(main, argc, words.add(1).cast(), 0, 0, 0) };
-        sumi_rt::exit(EXIT_NO_MEMORY_AT_START)
+        sumi_rt::exit(EXIT_START_RETURNED)
     }
 }

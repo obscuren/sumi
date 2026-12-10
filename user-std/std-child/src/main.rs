@@ -15,17 +15,23 @@
 //! - `interrupt`: asks for interrupts (`std::os::sumi::interrupt::on_interrupt`); on the first
 //!   `Interrupt` it logs `interrupted` (through the `debug_log` its parent passed) and exits 0;
 //!   with none in 10 s it exits 3.
+//! - `terminal`: for `std-rules`' `silent_console`, which starts it marked a terminal on all
+//!   three streams, with a `tty` connection nobody answers. It takes what `is_terminal` says
+//!   of stdin, stdout and stderr (bits 0, 1, 2), then asks its terminal for its size, which
+//!   must fail with `TimedOut` after `std`'s deadline for a console's answer (10 s; between
+//!   9 and 18 s here), and exits with 10 plus the bits. No terminal: 30; an answer: 31;
+//!   another error: 32; too soon or too late: 33.
 //!
 //! Anything else, or no argument, exits 4.
 
 #![feature(sumi_ext)]
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::os::sumi::interrupt::on_interrupt;
 use std::process::exit;
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -35,6 +41,7 @@ fn main() {
             exit(2)
         }
         Some("interrupt") => interrupt(),
+        Some("terminal") => terminal(),
         Some("opens") => match args.get(2).and_then(|n| n.parse::<usize>().ok()) {
             Some(n) => opens(n),
             None => exit(4),
@@ -74,6 +81,27 @@ fn echo(args: &[String], code: i32) -> ! {
         exit(6)
     }
     exit(code)
+}
+
+/// `terminal` (see the module docs).
+fn terminal() -> ! {
+    let bits = i32::from(std::io::stdin().is_terminal())
+        | i32::from(std::io::stdout().is_terminal()) << 1
+        | i32::from(std::io::stderr().is_terminal()) << 2;
+    let Some(terminal) = std::os::sumi::terminal::current() else {
+        exit(30)
+    };
+    let start = Instant::now();
+    match terminal.size() {
+        Ok(_) => exit(31),
+        Err(e) if e.kind() != ErrorKind::TimedOut => exit(32),
+        Err(_) => {}
+    }
+    let waited = start.elapsed();
+    if waited < Duration::from_secs(9) || waited > Duration::from_secs(18) {
+        exit(33)
+    }
+    exit(10 + bits)
 }
 
 /// Waits for an `Interrupt` on `ctl`.

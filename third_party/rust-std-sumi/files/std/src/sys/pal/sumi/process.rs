@@ -454,13 +454,17 @@ fn descriptor(
     })
 }
 
-/// The child's process name (its log tag): the program's file name, cut to
-/// [`SPAWN_NAME_MAX`] bytes on a character boundary; `child` if that is not a valid name.
 /// Why the program in `elf` (a file of `file_len` bytes) cannot start, from its headers
 /// (`sumi_elf::parse_headers`, as the kernel's loader reads them; phase 7.5b Task 3): a file
 /// that asks for a main stack over 256 MiB, or for an interpreter, or that is no program. Read
 /// before the spawn so that, when the kernel refuses it (`Invalid`, which it decides and logs),
 /// `Command::spawn`'s error can say why. `None` if the headers pass, or cannot be read.
+///
+/// The reason is this reading's, not the kernel's: `Invalid` says only that the kernel refused
+/// the spawn, and it has other grounds for that (a handle's name, say). A file whose headers
+/// fail here and whose spawn the kernel refused for another reason is reported with the
+/// headers' reason, which is true of the file though it may not be what stopped it; the
+/// kernel's own line in the log says which it was.
 fn header_refusal(elf: &OwnedHandle, file_len: u64) -> Option<sumi_elf::ElfError> {
     let len = usize::try_from(file_len).unwrap_or(usize::MAX);
     let mut ehdr = [0u8; sumi_elf::EHDR_SIZE];
@@ -479,6 +483,8 @@ fn header_refusal(elf: &OwnedHandle, file_len: u64) -> Option<sumi_elf::ElfError
     sumi_elf::parse_headers(&head, file_len).err()
 }
 
+/// The child's process name (its log tag): the program's file name, cut to
+/// [`SPAWN_NAME_MAX`] bytes on a character boundary; `child` if that is not a valid name.
 fn process_name(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or("");
     let mut end = name.len().min(SPAWN_NAME_MAX);

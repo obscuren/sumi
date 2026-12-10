@@ -110,9 +110,12 @@ pub fn terminal_marks() -> u8 {
 }
 
 /// Whether the standard stream `which` (`STDIN`, `STDOUT`, `STDERR`) is a terminal: marked by
-/// the starter, with the job connection kept.
+/// the starter, with the job connection kept, and a stream this process was in fact given. A
+/// mark on a stream it has no handle for (a starter that marked all three and passed
+/// `Stdio::null()` for one) is no terminal: there is nothing to read or write there (review
+/// of phase 7.5b Task 6, m-9).
 pub fn is_terminal(which: usize) -> bool {
-    which <= STDERR && terminal_marks() & (1 << which) != 0
+    which <= STDERR && terminal_marks() & (1 << which) != 0 && std_handle(which).is_some()
 }
 
 /// Which of [`STD_NAMES`] `name` is, and whether it is the file form of a descriptor.

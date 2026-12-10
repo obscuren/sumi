@@ -161,6 +161,17 @@ impl Sumi {
     }
 }
 
+/// How long the console may take to answer a request on the job connection (`tcgetattr`,
+/// `tcsetattr`, `TIOCGWINSZ`): it answers at once, so only a console that dropped its reply
+/// (it had no kernel memory to write it: final review M-3) is given up on, with `ETIMEDOUT`,
+/// where the program waited for ever before (review of Task 6, m-8). As `std`'s terminal.
+const ANSWER_NS: u64 = 10_000_000_000;
+
+/// The deadline of a request to the console made now ([`ANSWER_NS`]).
+fn answer_deadline() -> u64 {
+    sumi_rt::deadline_after(ANSWER_NS)
+}
+
 /// Sends `request` on `conn` and waits until `deadline` for its reply into `reply`; the
 /// reply's length. A reply whose status is not OK is that status's errno; handles that come
 /// with it are closed.
@@ -365,7 +376,7 @@ impl Os for Sumi {
         let mut request = [0u8; HEADER_LEN];
         let n = GetModes.encode(&mut request).map_err(from_status)?;
         let mut reply = [0u8; HEADER_LEN + 8];
-        let len = request_on(tty, &mut request[..n], &mut reply, WAIT_FOREVER)?;
+        let len = request_on(tty, &mut request[..n], &mut reply, answer_deadline())?;
         Ok(CurrentModes::decode(&reply[..len])
             .map_err(from_status)?
             .modes)
@@ -378,7 +389,13 @@ impl Os for Sumi {
             .encode(&mut request)
             .map_err(from_status)?;
         // A refusal (`UNAVAILABLE`: the job is not in front) is `EIO`.
-        request_on(tty, &mut request[..n], &mut [0u8; HEADER_LEN], WAIT_FOREVER).map(drop)
+        request_on(
+            tty,
+            &mut request[..n],
+            &mut [0u8; HEADER_LEN],
+            answer_deadline(),
+        )
+        .map(drop)
     }
 
     fn term_size(&mut self) -> Result<Size, Errno> {
@@ -386,7 +403,7 @@ impl Os for Sumi {
         let mut request = [0u8; HEADER_LEN];
         let n = GetSize.encode(&mut request).map_err(from_status)?;
         let mut reply = [0u8; HEADER_LEN + 16];
-        let len = request_on(tty, &mut request[..n], &mut reply, WAIT_FOREVER)?;
+        let len = request_on(tty, &mut request[..n], &mut reply, answer_deadline())?;
         Size::decode(&reply[..len]).map_err(from_status)
     }
 

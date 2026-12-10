@@ -134,7 +134,9 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     bits in them.
 - `std/src/sys/io/is_terminal/sumi.rs` (phase 7.5b Task 6, pre-flight A18):
   `IsTerminal` for `Stdin`, `Stdout`, `Stderr` and their locks is `startup::is_terminal` of
-  their stream (marked, with the job connection kept, and not a file connection); a `File`
+  their stream (marked, with the job connection kept, not a file connection, and a stream
+  the process was in fact given: a mark on a stream it has no handle for, `Stdio::null()`
+  say, is no terminal; phase 7.5b final fix wave, review of Task 6 m-9); a `File`
   is never a terminal. Mounted by patch 0001's `sys/io/mod.rs` hunk.
 - `std/src/sys/pal/sumi/`: the platform layer. Upstream keeps each feature's code in
   `sys/<feature>/<os>.rs` and only shared items in the PAL (ruling G2); Sumi keeps all its
@@ -155,10 +157,14 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     by name; decodes the start-up message (`sumi_proto::startup`), an undecodable one being
     no arguments, no environment, `/`, with one `LOG_WARN` line on `debug_log`. Keeps the
     job connection (`tty:job`, else `tty`) out of the table, and the terminal marks with it
-    (phase 7.5b: `is_terminal(which)` is a mark with a kept connection, invariant P7).
+    (phase 7.5b: `is_terminal(which)` is a mark with a kept connection and the stream's own
+    handle, invariant P7).
   - `terminal.rs` (phase 7.5b Task 6): the terminal engine behind `std::os::sumi::terminal`:
     requests sent and replies read under one lock, matched by `txid`, a `Resized` met
-    meanwhile kept (the latest); `wait` watches the key input and the connection on a port of
+    meanwhile kept (the latest); a request the console has not answered within 10 s
+    (`ANSWER_NS`) ends with `TimedOut`, and its reply, should it still come, is let go by a
+    later request as another's (phase 7.5b final fix wave, final review M-3: a console with
+    no kernel memory for a reply drops it, and the asker waited for ever); `wait` watches the key input and the connection on a port of
     its own each call (an observation is one-shot; the port's end frees the rest). `kept()` is
     the terminal over the kept connection (with a duplicate of `fd:0` as its input when that
     is marked), made at first use; `current()`/`set_current()`, a set one leaked (a
@@ -170,6 +176,9 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     stack with its area above it (`ThreadArea`, fill-on-touch), from `std`'s zone (below).
     Keeps each thread's stack range in a thread-local of its own (`set_stack`, `stack`;
     phase 7.5b Task 9), set by the thread as it starts: `std::os::sumi::thread::stack_bounds`.
+    `random_u64` (a zone's random start, the heap's too) aborts the program if `random_get`
+    fails (`rtabort!`, which does not allocate), where it used to go on with 0, a zone at its
+    base in every such process (phase 7.5b final fix wave, review of Task 2 m2).
   - `ns.rs`: `std`'s namespace and file protocol client (below), shared by `fs`, `paths`,
     `process`, `stdio` and `std::os::sumi::ns`.
   - `stream.rs`: reading and writing a stream end, for `stdio` and `pipe`.
