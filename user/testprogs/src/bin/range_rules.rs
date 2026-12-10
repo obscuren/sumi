@@ -368,6 +368,26 @@ fn refusals() -> i64 {
     );
     check!(130, vmo_map_range(v, A, 0, PAGE, MAP_EXEC) == DENIED);
     check!(131, vmo_map_range(no_write, A, 0, PAGE, MAP_EXEC) == DENIED);
+    // Every mapping is readable, so every mapping needs READ: MAP alone maps nothing, and
+    // neither does MAP with WRITE, with `MAP_REPLACE` or without.
+    let Ok(map_only) = handle_duplicate(v, rights::MAP) else {
+        return 172;
+    };
+    let Ok(map_write) = handle_duplicate(v, rights::MAP | rights::WRITE) else {
+        return 173;
+    };
+    check!(174, vmo_map_range(map_only, A, 0, PAGE, 0) == DENIED);
+    check!(
+        175,
+        vmo_map_range(map_only, A, 0, PAGE, MAP_REPLACE) == DENIED
+    );
+    check!(
+        176,
+        vmo_map_range(map_write, A, 0, PAGE, MAP_WRITE) == DENIED
+    );
+    check!(177, vmo_map_range(map_write, A, PAGE, PAGE, 0) == DENIED);
+    check!(178, vmo_map(map_only, A, 0) == Err(Error::AccessDenied));
+    check!(179, unmapped(A));
     // The flags come before the rights, the rights before the range.
     check!(
         132,
@@ -393,7 +413,7 @@ fn refusals() -> i64 {
         139,
         vmo_map_range(end, A, 0, PAGE, 99) == Err(Error::WrongType)
     );
-    // With MAP alone the pages read.
+    // With READ and MAP, and no more, the pages read.
     check!(140, vmo_map_range(no_write, A, PAGE, PAGE, 0) == Ok(()));
     check!(141, peek(A) == 0x11 && read_only(A));
     check!(142, vm_unmap(A, PAGE) == Ok(()));
@@ -452,7 +472,9 @@ fn refusals() -> i64 {
     check!(168, vmo_map_range(v, text_page(), 0, PAGE, 0) == INVALID);
     check!(169, vmo_map_range(v, own_page(), 0, PAGE, 0) == INVALID);
     check!(170, vm_unmap(A, 2 * PAGE) == Ok(()));
-    for h in [v, no_map, no_write, end, other, slice, touch] {
+    for h in [
+        v, no_map, no_write, map_only, map_write, end, other, slice, touch,
+    ] {
         check!(171, handle_close(h) == Ok(()));
     }
     0
@@ -921,6 +943,16 @@ fn execute(ctl: Handle, code: Handle) -> i64 {
         vmo_map_range(code, A, 0, PAGE, MAP_REPLACE | MAP_WRITE) == DENIED
     );
     check!(712, call(A) == 42);
+    // Nor executable without READ: EXECUTE and MAP alone map nothing.
+    let Ok(no_read) = handle_duplicate(code, rights::MAP | rights::EXECUTE) else {
+        return 716;
+    };
+    check!(717, vmo_map_range(no_read, C, 0, PAGE, MAP_EXEC) == DENIED);
+    check!(
+        718,
+        vmo_map(no_read, C, MAP_EXEC) == Err(Error::AccessDenied)
+    );
+    check!(719, unmapped(C) && handle_close(no_read) == Ok(()));
     check!(713, channel_write(ctl, b"protected", &[]) == Ok(()));
     check!(714, next_is(ctl, b"end"));
     check!(

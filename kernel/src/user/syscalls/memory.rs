@@ -249,8 +249,9 @@ pub(super) fn vmo_read(h: u64, offset: u64, ptr: u64, len: u64) -> Result<u64, E
 ///
 /// Order of checks: `h` (`BadHandle`, `WrongType`); `flags` (`Invalid` for unknown bits and
 /// for `MAP_WRITE | MAP_EXEC`, whatever the rights, and for `MAP_EXEC` on a fill-on-touch
-/// object, which is never executable: invariant M8); the rights (`AccessDenied`: `MAP`, plus
-/// `WRITE` for `MAP_WRITE`, `EXECUTE` for `MAP_EXEC`); `addr` not page aligned (`Invalid`);
+/// object, which is never executable: invariant M8); the rights (`AccessDenied`: `READ` and
+/// `MAP`, plus `WRITE` for `MAP_WRITE`, `EXECUTE` for `MAP_EXEC`); `addr` not page aligned
+/// (`Invalid`);
 /// the range not below `USER_TOP` (`Fault`); a page of it already mapped (`Invalid`); the
 /// object writable and executable at once (`Invalid`: `MAP_EXEC` while it is mapped writable
 /// anywhere or a `vmo_write` to it is under way, `MAP_WRITE` while it is mapped executable
@@ -295,12 +296,16 @@ pub(super) fn vmo_map(h: u64, addr: u64, flags: u64) -> Result<u64, Error> {
 /// of `vmo` through a handle with the rights `have`, in the order both calls check:
 /// `Invalid` for unknown bits and for `MAP_WRITE | MAP_EXEC`, whatever the rights, and for
 /// `MAP_EXEC` on a fill-on-touch object (never executable: invariant M8); then
-/// `AccessDenied` without `MAP`, plus `WRITE` for `MAP_WRITE` or `EXECUTE` for `MAP_EXEC`.
+/// `AccessDenied` without `READ` and `MAP`, plus `WRITE` for `MAP_WRITE` or `EXECUTE` for
+/// `MAP_EXEC`. Every mapping is readable, so every mapping needs `READ`: a handle narrowed
+/// to `MAP` alone maps nothing, as it reads nothing through `vmo_read` (ruling 77-T2a-read).
 fn map_access(vmo: &MemoryObject, have: u32, flags: u64) -> Result<Access, Error> {
+    /// What any mapping needs: it is readable whatever else it is.
+    const READABLE: u32 = rights::READ | rights::MAP;
     let (access, required) = match flags {
-        0 => (Access::Read, rights::MAP),
-        MAP_WRITE => (Access::ReadWrite, rights::MAP | rights::WRITE),
-        MAP_EXEC => (Access::ReadExecute, rights::MAP | rights::EXECUTE),
+        0 => (Access::Read, READABLE),
+        MAP_WRITE => (Access::ReadWrite, READABLE | rights::WRITE),
+        MAP_EXEC => (Access::ReadExecute, READABLE | rights::EXECUTE),
         _ => return Err(Error::Invalid),
     };
     if access == Access::ReadExecute && vmo.is_on_touch() {

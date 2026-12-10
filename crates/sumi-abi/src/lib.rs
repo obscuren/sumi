@@ -129,8 +129,9 @@ pub const SYS_VMO_READ: u64 = 16;
 ///
 /// Errors, in this order: for `h` `BadHandle` or `WrongType`; `Invalid` for unknown flag bits
 /// or for `MAP_WRITE | MAP_EXEC` (W^X: never both); `AccessDenied` unless `h` has
-/// [`rights::MAP`], plus [`rights::WRITE`] for `MAP_WRITE` and [`rights::EXECUTE`] for
-/// `MAP_EXEC`; `Invalid` if `addr` is not a multiple of 4096; `Fault` if the range does not lie
+/// [`rights::READ`] and [`rights::MAP`] (every mapping is readable), plus [`rights::WRITE`]
+/// for `MAP_WRITE` and [`rights::EXECUTE`] for `MAP_EXEC`; `Invalid` if `addr` is not a
+/// multiple of 4096; `Fault` if the range does not lie
 /// below the top of user space; `Invalid` if any page of the range is already mapped;
 /// `Invalid` for `MAP_EXEC` while the object is mapped writable anywhere (in any process) or
 /// a [`SYS_VMO_WRITE`] to it is under way, and for `MAP_WRITE` while it is mapped executable
@@ -873,8 +874,9 @@ pub const SYS_VMO_SLICE: u64 = 73;
 ///
 /// Errors, in this order: for `h` `BadHandle` or `WrongType`; `Invalid` for unknown flag bits,
 /// for `MAP_WRITE | MAP_EXEC` (W^X: never both) and for `MAP_EXEC` on a fill-on-touch object;
-/// `AccessDenied` unless `h` has [`rights::MAP`], plus [`rights::WRITE`] for `MAP_WRITE` and
-/// [`rights::EXECUTE`] for `MAP_EXEC` (the rights [`SYS_VMO_MAP`] asks); `Invalid` if `addr`,
+/// `AccessDenied` unless `h` has [`rights::READ`] and [`rights::MAP`], plus
+/// [`rights::WRITE`] for `MAP_WRITE` and [`rights::EXECUTE`] for `MAP_EXEC` (the rights
+/// [`SYS_VMO_MAP`] asks); `Invalid` if `addr`,
 /// `offset` or `len` is not a multiple of 4096, `len` is 0, `addr + len` overflows or passes
 /// the top of user space, `offset + len` overflows or passes the object's size, or the
 /// object is fill-on-touch and the range is not all of it; `Invalid` if the range holds a

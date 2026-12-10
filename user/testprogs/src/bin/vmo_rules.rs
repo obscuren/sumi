@@ -124,6 +124,28 @@ fn main() -> i64 {
         return 37;
     };
     check!(38, vmo_map(no_map, C, 0) == Err(Error::AccessDenied));
+    // Every mapping is readable, so every mapping needs READ: MAP alone maps nothing, and
+    // neither does MAP with WRITE.
+    let Ok(map_only) = handle_duplicate(h, rights::MAP) else {
+        return 91;
+    };
+    let Ok(map_write) = handle_duplicate(h, rights::MAP | rights::WRITE) else {
+        return 92;
+    };
+    check!(93, vmo_map(map_only, C, 0) == Err(Error::AccessDenied));
+    check!(
+        94,
+        vmo_map(map_only, C, MAP_WRITE) == Err(Error::AccessDenied)
+    );
+    check!(
+        95,
+        vmo_map(map_write, C, MAP_WRITE) == Err(Error::AccessDenied)
+    );
+    check!(96, vmo_map(map_write, C, 0) == Err(Error::AccessDenied));
+    check!(
+        97,
+        handle_close(map_only) == Ok(()) && handle_close(map_write) == Ok(())
+    );
     let Ok(write_only) = handle_duplicate(h, rights::WRITE) else {
         return 39;
     };
