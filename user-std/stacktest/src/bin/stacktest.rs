@@ -15,6 +15,12 @@
 //!   the same on a thread of `std`'s. Prints `giveback <MiB> ok`. Both stacks are found
 //!   through `std` (`std::os::sumi::thread::stack_bounds`).
 //!
+//! - `stacktest relro` (phase 7.7 Task 2; invariant M6): writes, through a raw pointer, to a
+//!   `static` table of function pointers. Such a constant lies in the run the linker marks
+//!   read-only after relocation, which `std`'s start makes read-only before `main`: the
+//!   write is a page fault and the kernel kills the program. It prints `relro: the write
+//!   went through` and exits with 1 only if nothing stopped it.
+//!
 //! Exit codes: 0 done, 1 refused (the reason on stderr), 2 bad arguments.
 
 #![feature(sumi_ext)]
@@ -166,6 +172,37 @@ fn giveback(mib: usize) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn first() -> u32 {
+    1
+}
+
+fn second() -> u32 {
+    2
+}
+
+/// A constant table of function pointers: each entry is relocated at start, so the linker
+/// puts the table in the run it marks read-only after relocation (`.data.rel.ro`).
+static HANDLERS: [fn() -> u32; 2] = [first, second];
+
+fn relro() -> ExitCode {
+    let handlers = black_box(&HANDLERS);
+    if handlers[0]() != 1 || handlers[1]() != 2 {
+        eprintln!("stacktest: the table does not hold its functions");
+        return ExitCode::from(2);
+    }
+    let slot = (&raw const HANDLERS).addr();
+    let value = second as fn() -> u32 as usize;
+    // The store, in assembly: the table is a constant to the compiler, which may assume
+    // nothing writes it.
+    // SAFETY: none is needed for memory safety: the store faults, or this check fails.
+    unsafe {
+        std::arch::asm!("mov qword ptr [{slot}], {value}", slot = in(reg) slot, value = in(reg) value, options(nostack));
+    }
+    // Only reached if the store did not fault.
+    println!("relro: the write went through");
+    ExitCode::from(1)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -178,10 +215,11 @@ fn main() -> ExitCode {
         ["giveback", n] if mib(n).is_some_and(|n| (1..=7).contains(&n)) => {
             giveback(mib(n).unwrap_or(1))
         }
+        ["relro"] => relro(),
         _ => {
             eprintln!(
                 "usage: stacktest deep <MiB, at most 7> | thread <MiB> [deep] | usage | \
-                 giveback <MiB, 1 to 7>"
+                 giveback <MiB, 1 to 7> | relro"
             );
             ExitCode::from(2)
         }

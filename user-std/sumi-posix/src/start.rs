@@ -2,7 +2,9 @@
 //!
 //! `_start` (on Sumi) first relocates the program (invariant P6: the kernel placed the image at a
 //! random base and changed no byte of it; `relocate_or_exit` adds the base to every pointer the
-//! data holds, `sumi_elf::reloc`, before any other code runs). It then reads the bootstrap and the
+//! data holds, `sumi_elf::reloc`, before any other code runs), then takes write away from the
+//! run the linker marked read-only after relocation (invariant M6, phase 7.7:
+//! `sumi_rt::protect_relro_or_exit`, exit 104 if the kernel refuses). It then reads the bootstrap and the
 //! start-up message (`sumi_rt::bootstrap`), opens descriptors 0–2 from `fd:0`–`fd:2` (streams; or
 //! `fd:N:file`, a file connection), keeps the job connection (`tty:job` if the starter gave one, as
 //! `logind` does a login shell, else `tty`; for a C program's Rust library: [`crate::tty`]), marks
@@ -262,6 +264,13 @@ mod entry {
     }
 
     extern "C" fn start() -> ! {
+        // The program is relocated: nothing writes its RELRO run again (the thread-local
+        // template, the constructor tables, the relocated constants, the dynamic section,
+        // the table of addresses), so it loses write for good before any other code runs
+        // (invariant M6; exit 104 if the kernel refuses).
+        // SAFETY: `c.ld` puts the ELF header and the program headers first in the image, at
+        // `__ehdr_start`, the load base, and `relocate_or_exit` has run.
+        unsafe { sumi_rt::protect_relro_or_exit(core::ptr::addr_of!(__ehdr_start).cast()) };
         let mut boot = sumi_rt::bootstrap();
         // Where a panic in this library is reported, if the process has a log.
         let _ = boot.take("debug_log");

@@ -105,6 +105,12 @@ pub static TEST_RANGE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_RANGE_RU
 #[cfg(feature = "ktest")]
 pub static TEST_RANGE_RACE_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_RANGE_RACE_ELF"));
 
+/// Test fixture (`user/testprogs`): writes into its own RELRO run after start (to a constant
+/// table of function pointers, or with a handle named `last` to the run's last word), which
+/// must kill it (invariant M6).
+#[cfg(feature = "ktest")]
+pub static TEST_RELRO_WRITE_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_RELRO_WRITE_ELF"));
+
 /// Test fixture (`user/testprogs`): touches a fill-on-touch object in ways that must kill it.
 #[cfg(feature = "ktest")]
 pub static TEST_TOUCH_HOG_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TOUCH_HOG_ELF"));

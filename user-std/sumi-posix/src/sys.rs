@@ -204,8 +204,10 @@ impl Space for Sumi {
         mapped.map_err(from_error)
     }
 
-    fn unmap(&mut self, start: u64, len: u64) {
-        let _ = sumi_rt::vm::unmap(start, len);
+    fn unmap_range(&mut self, start: u64, len: u64) -> Result<(), Errno> {
+        // `NoMemory` (the job has no room for the record of a mapping cut in two) is
+        // `ENOMEM`, as Linux answers a `munmap` that would make one mapping too many.
+        sumi_rt::vm::unmap_range(start, len).map_err(from_error)
     }
 }
 

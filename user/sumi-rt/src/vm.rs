@@ -4,6 +4,12 @@
 //! to a random page in the zone's first 1 TiB (`sumi_abi::layout::random_start`, from 8
 //! random bytes: invariant M9), and the ones after it follow on.
 //!
+//! Since phase 7.7 a mapping can also be unmapped in part ([`unmap_range`]: the kernel's
+//! `vm_unmap`), its addresses reusable at once, and addresses can be taken from the zone
+//! with nothing mapped there ([`reserve`], [`release`]): for a caller that maps objects
+//! into the range itself, page range by page range (`vmo_map_range`), as a C program's
+//! `mmap` does for a library.
+//!
 //! Its state is a bump pointer and a list of unmapped ranges, behind a
 //! [`sync::Mutex`](crate::sync::Mutex) (pre-flight ruling F31): a mapping takes the first
 //! free range big enough (an unmapped range is reused first-fit, so a mapping of the size that
@@ -26,7 +32,7 @@ use alloc::vec::Vec;
 use sumi_abi::layout::random_start;
 
 use crate::sync::Mutex;
-use crate::{Error, Handle, random_u64, vmo_map, vmo_unmap};
+use crate::{Error, Handle, random_u64, vm_unmap, vmo_map, vmo_unmap};
 
 /// The base of the zone. Mappings start at a random page in its first 1 TiB.
 pub const VM_BASE: u64 = sumi_abi::layout::VM_BASE;
@@ -122,18 +128,67 @@ pub fn map_anywhere(vmo: Handle, size: u64, flags: u64) -> Result<u64, Error> {
     }
 }
 
-/// Removes the mapping [`map_anywhere`] made at `addr` for an object of `size` bytes, and
-/// keeps the range for reuse. `Invalid` if `addr` is not a page of the region, or nothing is
-/// mapped there (and then nothing is kept). `size` must be the one given to `map_anywhere`.
-pub fn unmap(addr: u64, size: u64) -> Result<(), Error> {
+/// `size` rounded up to whole pages, if `addr .. addr + size` is whole pages of the zone;
+/// `Invalid` otherwise.
+fn inside(addr: u64, size: u64) -> Result<u64, Error> {
     let size = pages(size)?;
     let inside = addr.is_multiple_of(PAGE)
         && addr >= VM_BASE
         && addr.checked_add(size).is_some_and(|end| end <= VM_END);
-    if !inside {
-        return Err(Error::Invalid);
+    if inside {
+        Ok(size)
+    } else {
+        Err(Error::Invalid)
     }
+}
+
+/// Removes the mapping [`map_anywhere`] made at `addr` for an object of `size` bytes, and
+/// keeps the range for reuse. `Invalid` if `addr` is not a page of the region, or nothing is
+/// mapped there (and then nothing is kept). `size` must be the one given to `map_anywhere`.
+/// For a mapping no part of which was unmapped before ([`unmap_range`]).
+pub fn unmap(addr: u64, size: u64) -> Result<(), Error> {
+    let size = inside(addr, size)?;
     vmo_unmap(addr)?;
     RANGES.lock().give(addr, size);
     Ok(())
+}
+
+/// Unmaps the pages `addr .. addr + size` (`size` rounded up to pages) and keeps their
+/// addresses for reuse: all of a mapping [`map_anywhere`] made, or any part of one, or
+/// pages mapped into a range from [`reserve`]. The pages around them stay mapped; the
+/// object of a mapping unmapped in part lives, with its frames, until its last page goes.
+///
+/// The caller owns every address of the range: each was handed out by this module, is not
+/// free now, and is given back by this call alone. (Addresses of the range that hold no
+/// page are no error to the kernel, so a reserved range may be given back this way whether
+/// or not something was mapped into it.)
+///
+/// `Invalid` if the range is not whole pages of the zone; the kernel's errors otherwise
+/// (`vm_unmap`: `NoMemory` if a mapping must be cut in two and the job has no room for the
+/// record, `Invalid` for part of a fill-on-touch mapping). On an error nothing is unmapped
+/// and no address is given back.
+pub fn unmap_range(addr: u64, size: u64) -> Result<(), Error> {
+    let size = inside(addr, size)?;
+    vm_unmap(addr, size)?;
+    RANGES.lock().give(addr, size);
+    Ok(())
+}
+
+/// Takes `size` bytes (rounded up to pages) of addresses from the zone and maps nothing
+/// there: the caller maps what it wants into the range (`vmo_map_range`) and gives the
+/// addresses back with [`release`] (nothing mapped there any more) or [`unmap_range`].
+/// `None` for a size of 0 or one that overflows, and if the zone is full.
+pub fn reserve(size: u64) -> Option<u64> {
+    let size = pages(size).ok()?;
+    RANGES.lock().take(size).ok()
+}
+
+/// Gives the addresses `addr .. addr + size` (`size` rounded up to pages) back to the zone:
+/// all or part of a range [`reserve`] handed out, with nothing mapped there now (the
+/// caller's to see to: a later mapping may land there). The caller owns the addresses as
+/// for [`unmap_range`]. A range that is not whole pages of the zone is ignored.
+pub fn release(addr: u64, size: u64) {
+    if let Ok(size) = inside(addr, size) {
+        RANGES.lock().give(addr, size);
+    }
 }

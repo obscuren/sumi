@@ -310,16 +310,19 @@ mod tests {
         e
     }
 
-    /// The layout `c.ld` gives a program with thread-locals.
+    /// The layout `c.ld` gives a program with thread-locals: the RELRO run a segment of
+    /// whole pages (the thread-local template first in it), the data after it.
     fn good() -> Vec<(u32, u32, u64, u64, u64)> {
         vec![
             (6, R, 0x40, 0x1c0, 8),
             (1, R, 0, 0x800, 4096),
             (1, R | X, 0x1000, 0x2345, 4096),
-            (1, R | W, 0x4000, 0x1800, 4096),
+            (1, R | W, 0x4000, 0x1000, 4096),
             (2, R | W, 0x4010, 0xb0, 8),
             (7, R, 0x4000, 0x20, 4),
             (0x6474_e551, R | W, 0, 0, 16),
+            (0x6474_e552, R, 0x4000, 0x1000, 1),
+            (1, R | W, 0x5000, 0x800, 4096),
         ]
     }
 
@@ -353,7 +356,7 @@ mod tests {
                 .contains("dynamic section")
         );
         let mut no_stack = good();
-        no_stack.pop();
+        no_stack.remove(6);
         assert!(
             check_elf(&elf(3, &no_stack))
                 .unwrap_err()
@@ -499,6 +502,18 @@ mod tests {
         for section in [".tdata", ".tbss", ".dynamic", ".data.rel.ro", ".relr.dyn"] {
             assert!(script.contains(section), "{section}");
         }
+        // The RELRO run ends on a page boundary (phase 7.7 Task 2: the start code makes
+        // its whole pages read-only): its last section is padded, and the data follows.
+        let pad = script
+            .find(".bss.rel.ro   : {")
+            .expect("the run's last section");
+        let align = script[pad..].find(". = ALIGN(4096);").expect("its padding") + pad;
+        let data = script.find(".data : {").expect("the data");
+        assert!(script.find(".got.plt").expect(".got.plt") < pad && align < data);
+        assert!(
+            !script[align + 1..data].contains(": {"),
+            "a section after the padding"
+        );
         // The two stopgaps are gone (rulings 75-L1, 75-L2).
         assert!(!script.contains("Intermediate"));
     }

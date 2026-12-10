@@ -154,3 +154,32 @@ fn start_relocates_first() {
     assert!(relocate < start);
     assert!(source.contains("unsafe extern \"C\" fn relocate_or_exit"));
 }
+
+/// Invariant M6 (phase 7.7 Task 2): the first thing `start` does, once the program is
+/// relocated, is take write away from its RELRO run; nothing of the program (reading the
+/// bootstrap message, musl's start, `main`) runs before that. A check of the file's text, as
+/// above: the run itself is checked on Sumi (the kernel test `relro_write_is_killed` for
+/// `sumi-rt`'s start, which this one calls, and Task 7's boot for a C program).
+#[test]
+fn start_protects_relro_first() {
+    let source = include_str!("../src/start.rs");
+    let start = source
+        .find("extern \"C\" fn start() -> ! {")
+        .expect("start");
+    let protect = source[start..]
+        .find("sumi_rt::protect_relro_or_exit(")
+        .expect("the protect call");
+    let first_other = source[start..]
+        .find("sumi_rt::bootstrap()")
+        .expect("the bootstrap read");
+    assert!(protect < first_other);
+    // Statements of `start` before the call: none (comments only).
+    let before = &source[start..start + protect];
+    let code: Vec<&str> = before
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//"))
+        .collect();
+    assert_eq!(code, ["unsafe {"], "{before}");
+}

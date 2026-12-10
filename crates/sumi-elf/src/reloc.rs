@@ -42,10 +42,24 @@
 //!
 //! One relocator serves `sumi-rt`, `std` and `sumi-posix`, and it is host-tested here on a
 //! pretend image.
+//!
+//! # After relocation: RELRO
+//!
+//! What the relocator wrote is never written again, and the linker says where it lies: the
+//! `PT_GNU_RELRO` program header, a run of the file "read-only after relocation". Each
+//! runtime's start therefore takes write away from that run once [`relocate`] has returned
+//! (`vm_protect`, invariant M6): [`relro_pages`] reads the run from the program's own
+//! headers and gives the whole pages to protect; a start that cannot protect them ends the
+//! program with [`EXIT_RELRO`].
 
 /// The exit code of a program whose relocations could not be applied: [`relocate`] failed in
 /// its start code, before `main`. (101 is a panic, 102 no memory for the start-up message.)
 pub const EXIT_BAD_RELOCATION: i64 = 103;
+
+/// The exit code of a program whose start code could not take write away from its RELRO run
+/// ([`relro_pages`], `vm_protect`), after relocation and before `main`: the file's header
+/// names pages the program does not have. (Invariant M6.)
+pub const EXIT_RELRO: i64 = 104;
 
 /// The most entries of a dynamic table [`relocate`] reads before it gives up on finding the
 /// table's end: a self-contained file has about fifteen.
@@ -198,6 +212,54 @@ pub unsafe fn relocate(base: usize, dynamic: *const u64) -> Result<(), RelocErro
         left = left.wrapping_sub(1);
     }
     Ok(())
+}
+
+/// The pages a running program's start code makes read-only once [`relocate`] is done
+/// (invariant M6): the whole pages of the run its linker marked so (`PT_GNU_RELRO`: the
+/// relocated constants, the dynamic section, the table of addresses), as addresses, first and
+/// one past the last. Read from the program's own headers in memory at `ehdr`.
+///
+/// Both ends round **down** to a page. The end, because what follows the run in its last
+/// page may be data the program writes; Sumi's linker scripts end the run on a page
+/// boundary, and the build checks it (`xtask`'s `check_layout`), so nothing is left out
+/// there. The start, because a file laid out without a script begins the run where its
+/// segment begins, inside a page whose bytes before it are no segment's (no two segments
+/// share a page); with a script it is on a page boundary already.
+///
+/// `None`, which protects nothing and is no error: a null `ehdr` (a fixed-address file
+/// linked without its headers in a segment), headers that are not ELF's, a file without the
+/// header, and a run that holds no whole page. A position-independent file's addresses count
+/// from `ehdr`; a fixed-address file's are taken as they are.
+///
+/// Unlike [`relocate`] this is ordinary code (it runs after relocation): it need not be
+/// inlined, and it reads the headers as a slice.
+///
+/// # Safety
+/// `ehdr` is null, or the address the running program's file was loaded at (the linker's
+/// `__ehdr_start`), with the file's ELF header and program-header table mapped readable
+/// from there, as Sumi's linker scripts place them.
+pub unsafe fn relro_pages(ehdr: *const u8) -> Option<(usize, usize)> {
+    const PAGE: u64 = 4096;
+    if ehdr.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's contract: the ELF header's 64 bytes are mapped readable there,
+    // and nothing writes them.
+    let len =
+        crate::headers_len(unsafe { core::slice::from_raw_parts(ehdr, crate::EHDR_SIZE) }).ok()?;
+    // SAFETY: as above, for the header and the table it names (`len` bytes, at most
+    // `HEADERS_MAX`), which the first segment holds.
+    let (kind, vaddr, memsz) = crate::relro_run(unsafe { core::slice::from_raw_parts(ehdr, len) })?;
+    let base = match kind {
+        crate::ElfKind::Dyn => ehdr.addr() as u64,
+        crate::ElfKind::Exec => 0,
+    };
+    let first = base.checked_add(vaddr)?;
+    let (start, end) = (first & !(PAGE - 1), first.checked_add(memsz)? & !(PAGE - 1));
+    if start >= end {
+        return None;
+    }
+    Some((usize::try_from(start).ok()?, usize::try_from(end).ok()?))
 }
 
 /// Adds `base` to the word at `base + offset`.
@@ -509,5 +571,125 @@ mod tests {
         words[last] = DT_NULL;
         // SAFETY: as above, and the table ends.
         assert_eq!(unsafe { relocate(0, words.as_ptr()) }, Ok(()));
+    }
+
+    /// A pretend file's first page at a page-aligned address, as a loaded program's is: the
+    /// ELF header and, after it, the program headers `phdrs` (`(type, address, size in
+    /// memory)`), each `phentsize` bytes.
+    #[repr(C, align(4096))]
+    struct Head([u8; 4096]);
+
+    impl Head {
+        fn new(e_type: u16, phentsize: u16, phdrs: &[(u32, u64, u64)]) -> std::boxed::Box<Head> {
+            let mut head = std::boxed::Box::new(Head([0; 4096]));
+            let b = &mut head.0;
+            b[0..4].copy_from_slice(b"\x7fELF");
+            (b[4], b[5], b[6]) = (2, 1, 1);
+            b[16..18].copy_from_slice(&e_type.to_le_bytes());
+            b[18..20].copy_from_slice(&62u16.to_le_bytes());
+            b[32..40].copy_from_slice(&64u64.to_le_bytes());
+            b[54..56].copy_from_slice(&phentsize.to_le_bytes());
+            b[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+            for (i, &(kind, vaddr, memsz)) in phdrs.iter().enumerate() {
+                let at = 64 + usize::from(phentsize) * i;
+                b[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+                b[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
+                b[at + 40..at + 48].copy_from_slice(&memsz.to_le_bytes());
+            }
+            head
+        }
+
+        /// What [`relro_pages`] reads here, as offsets from the file's first byte (a
+        /// position-independent file's addresses count from there).
+        fn relro(&self) -> Option<(usize, usize)> {
+            let base = self.0.as_ptr();
+            // SAFETY: the header and the table it names lie in `self.0`, readable.
+            let (start, end) = unsafe { relro_pages(base) }?;
+            Some((start - base as usize, end - base as usize))
+        }
+    }
+
+    const PT_LOAD: u32 = 1;
+    const PT_GNU_STACK: u32 = 0x6474_e551;
+    const PT_GNU_RELRO: u32 = 0x6474_e552;
+    const ET_EXEC: u16 = 2;
+    const ET_DYN: u16 = 3;
+
+    #[test]
+    fn relro_pages_whole_pages_only() {
+        let relro = |vaddr, memsz| {
+            Head::new(
+                ET_DYN,
+                56,
+                &[
+                    (PT_LOAD, 0, 0x800),
+                    (PT_GNU_RELRO, vaddr, memsz),
+                    (PT_GNU_STACK, 0, 0),
+                ],
+            )
+            .relro()
+        };
+        // As Sumi's linker scripts lay a file out: both ends on a page boundary.
+        assert_eq!(relro(0x2000, 0x1000), Some((0x2000, 0x3000)));
+        assert_eq!(relro(0x2c000, 0x2000), Some((0x2c000, 0x2e000)));
+        // An end inside a page rounds down: the data after the run may share that page.
+        assert_eq!(relro(0x2000, 0x1288), Some((0x2000, 0x3000)));
+        assert_eq!(relro(0x2000, 0x1fff), Some((0x2000, 0x3000)));
+        // A start inside a page rounds down too: without a linker script the run starts its
+        // segment, whose first page holds nothing else (no two segments share a page).
+        assert_eq!(relro(0x2010, 0x1ff0), Some((0x2000, 0x4000)));
+        assert_eq!(relro(0x2ff8, 0x8), Some((0x2000, 0x3000)));
+        // No whole page: nothing to protect.
+        assert_eq!(relro(0x2000, 0x128), None);
+        assert_eq!(relro(0x2000, 0xfff), None);
+        assert_eq!(relro(0x2010, 0x800), None);
+        assert_eq!(relro(0x2000, 0), None);
+        // A run that wraps around the address space is none.
+        assert_eq!(relro(u64::MAX - 0xfff, 0x2000), None);
+        assert_eq!(relro(0x2000, u64::MAX), None);
+        // Larger program headers (the size the file gives is the step), and the first such
+        // header counts.
+        let head = Head::new(
+            ET_DYN,
+            64,
+            &[
+                (PT_LOAD, 0, 0x800),
+                (PT_GNU_RELRO, 0x5000, 0x3000),
+                (PT_GNU_RELRO, 0x9000, 0x1000),
+            ],
+        );
+        assert_eq!(head.relro(), Some((0x5000, 0x8000)));
+        // A fixed-address file's addresses are absolute: the base is not added.
+        let head = Head::new(ET_EXEC, 56, &[(PT_GNU_RELRO, 0x40_2000, 0x1000)]);
+        // SAFETY: the header and its table lie in `head.0`.
+        assert_eq!(
+            unsafe { relro_pages(head.0.as_ptr()) },
+            Some((0x40_2000, 0x40_3000))
+        );
+    }
+
+    #[test]
+    fn relro_pages_none_without_the_header() {
+        // A fixed-address program linked without `__ehdr_start`: the weak symbol is 0.
+        // SAFETY: a null header is never read.
+        assert_eq!(unsafe { relro_pages(core::ptr::null()) }, None);
+        // A file without the header, and one with no program headers at all.
+        let head = Head::new(ET_DYN, 56, &[(PT_LOAD, 0, 0x800), (PT_GNU_STACK, 0, 0)]);
+        assert_eq!(head.relro(), None);
+        assert_eq!(Head::new(ET_DYN, 56, &[]).relro(), None);
+        // What is there is no ELF header, or names program headers too small to hold the
+        // fields: nothing is protected, and nothing is read past the header.
+        let mut head = Head::new(ET_DYN, 56, &[(PT_GNU_RELRO, 0x2000, 0x1000)]);
+        assert_eq!(head.relro(), Some((0x2000, 0x3000)));
+        head.0[0] = 0;
+        assert_eq!(head.relro(), None);
+        let head = Head::new(ET_DYN, 40, &[(PT_GNU_RELRO, 0x2000, 0x1000)]);
+        assert_eq!(head.relro(), None);
+        // A header table that would end past the most a file's headers take is not walked.
+        let mut head = Head::new(ET_DYN, 56, &[(PT_GNU_RELRO, 0x2000, 0x1000)]);
+        head.0[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(head.relro(), None);
+        assert_eq!(EXIT_RELRO, 104);
+        assert_eq!(EXIT_RELRO, EXIT_BAD_RELOCATION + 1);
     }
 }

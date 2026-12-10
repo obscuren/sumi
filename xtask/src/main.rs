@@ -2585,7 +2585,12 @@ const KILLED_AT_TOUCH: &str = ": killed: ";
 /// (the line before it checks what the session is charged: at most 23 000 KiB of its
 /// 48 740; Task 3 re-review N-1). That step is last (pre-flight A22: about 24 MiB of frames
 /// for a moment; every service's allocation failure is a fail-on line of every fude boot),
-/// and only around it are the kill lines allowed.
+/// and only around it and the step before it are the kill lines allowed.
+///
+/// The step before it (phase 7.7 Task 2; invariant M6): a `std` program that writes to a
+/// constant table of function pointers after start (`stacktest relro`) is killed by the page
+/// fault, with the kernel's line, and Fude reports 137: `std`'s start made the program's
+/// RELRO run read-only before `main`.
 const FUDE_START: &[qemu::Step] = &[
     // The kill lines are not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
     // instead, but around the kill. These first `Forbid` steps stand before the login
@@ -2790,6 +2795,17 @@ const FUDE_START: &[qemu::Step] = &[
     qemu::Step::Allow {
         tag: "user",
         text: KILLED_AT_TOUCH,
+    },
+    // Phase 7.7 Task 2 (invariant M6): the write into the RELRO run is a page fault. Were
+    // the run still writable the program would exit with 1 and no kill line would come.
+    qemu::Step::Type("stacktest relro; echo $? > /tmp/rr.out\n"),
+    qemu::Step::Seen {
+        tag: "user",
+        text: "stacktest: killed by #PF page fault at 0x",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "rr.out: 137",
     },
     qemu::Step::Type("stacktest thread 256 deep; echo $? > /tmp/kill.out\n"),
     qemu::Step::Seen {

@@ -24,9 +24,13 @@
  *
  * What musl's start needs of a static program beyond that: `.init_array` and `.fini_array`
  * kept (`KEEP`: the link drops unused sections) with the symbols musl's `__libc_start_init` and
- * `exit` walk (`__init_array_start` .. `__init_array_end`, and the same for `fini`). A section
- * missing from this list is placed by the linker's own rule; the build checks what came out
- * (`xtask/src/pie.rs`).
+ * `exit` walk (`__init_array_start` .. `__init_array_end`, and the same for `fini`).
+ *
+ * `sumi-posix`'s start takes write away from the RELRO run once the program is relocated
+ * (phase 7.7, invariant M6), so the run is whole pages: it starts on a page boundary and its
+ * last section is padded to end on one, as in `user.ld`. A section missing from this list is
+ * placed by the linker's own rule; the build checks what came out, the run's two ends
+ * included (`xtask/src/pie.rs`).
  */
 ENTRY(_start)
 
@@ -67,8 +71,15 @@ SECTIONS
     .dynamic      : { *(.dynamic) }
     .got          : { *(.got) }
     .got.plt      : { *(.got.plt) }
+    /* The run's last section, padded so that the run ends on a page boundary: the start
+     * code makes the run's whole pages read-only, and a run that ended inside a page would
+     * keep that page writable. The linker counts an output section of this name as part
+     * of the run (and pads no run itself under a SECTIONS script). */
+    .bss.rel.ro   : {
+        *(.bss.rel.ro .bss.rel.ro.*)
+        . = ALIGN(4096);
+    }
 
-    . = ALIGN(4096);
     .data : { *(.data .data.*) }
     .bss  : {
         *(.bss .bss.*)

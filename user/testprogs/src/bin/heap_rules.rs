@@ -9,13 +9,17 @@
 //! - one 1 MiB `Vec`, larger than a heap chunk, works here;
 //! - 1000 rounds of `vm::map_anywhere` + `vm::unmap` of a 2-page object get the same address;
 //!   unmapped ranges are reused first-fit, split, and merged with their neighbours.
+//! - a mapping unmapped in part (`vm::unmap_range`) keeps its other pages, and the freed
+//!   addresses are handed out again; addresses reserved with nothing mapped (`vm::reserve`)
+//!   take a page-range mapping and go back whole (`vm::release`, `vm::unmap_range`).
 //!
 //! Bootstrap: `debug_log`, `job` (its own job, `MANAGE | SPAWN`) and `elf` (this image); or,
 //! for the child, `debug_log` and `oom`.
 //!
 //! Exit codes, 0 if every check held: 1 a bootstrap handle is missing; 10–13 the reuse rounds
 //! ([`reuse`]); 20–22 the threads ([`threads`], [`churn`]); 30–35 the child ([`oom`]); 40 the
-//! big `Vec` ([`big`]); 50–60 the address allocator ([`vm_reuse`], [`vm_ranges`]). The child
+//! big `Vec` ([`big`]); 50–60 the address allocator ([`vm_reuse`], [`vm_ranges`]); 61–72 its
+//! partial unmaps and reservations ([`vm_parts`]). The child
 //! exits with 2 if its allocation returned.
 #![no_std]
 #![no_main]
@@ -31,7 +35,7 @@ use sumi_rt::{
     Error, Handle, JobLimits, MAP_WRITE, ProcessStatus, SIG_EXITED, STATUS_EXITED, ThreadHandle,
     bootstrap, channel_create, deadline_after, debug_format, handle_close, handle_duplicate,
     job_create, job_usage, process_status, rights, spawn, spawn_thread, thread_exit, vmo_create,
-    wait_one,
+    vmo_map_range, wait_one,
 };
 
 const SECOND: u64 = 1_000_000_000;
@@ -273,7 +277,9 @@ fn vm_reuse() -> Result<(), i64> {
     }
     handle_close(vmo).map_err(|_| 50)?;
     // `first` is where `vm` started: nothing else in this program uses it.
-    vm_ranges(first.ok_or(51)?)
+    let start = first.ok_or(51)?;
+    vm_ranges(start)?;
+    vm_parts(start)
 }
 
 /// Maps `size` bytes of a fresh object somewhere in the region; returns the object and the
@@ -348,4 +354,115 @@ fn vm_ranges(start: u64) -> Result<(), i64> {
         return Err(60);
     }
     unmapped(whole, 32 * S)
+}
+
+/// The word at `addr`.
+///
+/// # Safety
+/// A page is mapped readable at `addr`.
+unsafe fn word(addr: u64) -> u64 {
+    // SAFETY: the caller's contract.
+    unsafe { (addr as *const u64).read_volatile() }
+}
+
+/// A mapping unmapped in part, and addresses reserved with nothing mapped (phase 7.7 Task
+/// 2). `start` is where `vm`'s zone starts, and nothing of it is in use when this is called.
+///
+/// 61 a partial unmap failed; 62 a page beside the unmapped ones lost its bytes; 63 the freed
+/// addresses were not handed out again (or the mapping there does not read as the new
+/// object); 64 a range outside the zone, or not whole pages, was not refused; 65 no
+/// reservation, or one that is no pages of the zone, or one over a live mapping; 66 a page
+/// range could not be mapped into the reservation (something was mapped there) or does not
+/// read as its object; 67 the reservation could not be given back with the page in it; 68
+/// its addresses were not handed out again; 69 a released range was not; 70 an unmap of
+/// what was left failed; 71 a size of 0 was taken; 72 the zone is not whole again.
+fn vm_parts(start: u64) -> Result<(), i64> {
+    const P: u64 = 4096;
+    let vmo = vmo_create(8 * P).map_err(|_| 50)?;
+    let a = vm::map_anywhere(vmo, 8 * P, MAP_WRITE).map_err(|_| 51)?;
+    for page in 0..8 {
+        // SAFETY: the object is mapped writable at `a`, eight pages long.
+        unsafe { ((a + page * P) as *mut u64).write_volatile(page + 1) };
+    }
+    // The ends of the first mapping still hold their marks.
+    let ends_intact = || {
+        // SAFETY: pages 0, 1 and 5 to 7 of the mapping at `a` stay mapped throughout.
+        unsafe { word(a) == 1 && word(a + P) == 2 && word(a + 5 * P) == 6 && word(a + 7 * P) == 8 }
+    };
+    // A guard after it, so that nothing freed below rejoins the never-used top.
+    let guard = mapped(P)?;
+
+    // The middle three pages go; the freed addresses take the next mapping of their size,
+    // a fresh object (it reads as zeroes), between the two parts still mapped.
+    vm::unmap_range(a + 2 * P, 3 * P).map_err(|_| 61)?;
+    if !ends_intact() {
+        return Err(62);
+    }
+    let mid = mapped(3 * P)?;
+    // SAFETY: `mid` is mapped readable, three pages long.
+    if mid.1 != a + 2 * P || unsafe { word(mid.1) != 0 || word(mid.1 + 2 * P) != 0 } {
+        return Err(63);
+    }
+    if !ends_intact() {
+        return Err(62);
+    }
+    // Not the zone's pages, or no whole pages: refused, and nothing changes.
+    if vm::unmap_range(0x1000, P) != Err(Error::Invalid)
+        || vm::unmap_range(a + 1, P) != Err(Error::Invalid)
+        || vm::unmap_range(a, 0) != Err(Error::Invalid)
+        || vm::unmap_range(vm::VM_END - P, 2 * P) != Err(Error::Invalid)
+        || !ends_intact()
+    {
+        return Err(64);
+    }
+
+    // A reservation: addresses of the zone, clear of what is mapped, with nothing there.
+    if vm::reserve(0).is_some() || vm::reserve(u64::MAX).is_some() {
+        return Err(71);
+    }
+    let r = vm::reserve(4 * P).ok_or(65)?;
+    let clear = |low: u64, len: u64| r + 4 * P <= low || r >= low + len;
+    if !r.is_multiple_of(P)
+        || !(VM_BASE..vm::VM_END).contains(&r)
+        || !clear(a, 8 * P)
+        || !clear(guard.1, P)
+    {
+        return Err(65);
+    }
+    // The first object's second page, mapped by page range into the reservation's second.
+    // (Without `MAP_REPLACE`: the call would refuse a range that held a page.)
+    vmo_map_range(vmo, r + P, P, P, 0).map_err(|_| 66)?;
+    // SAFETY: just mapped, readable.
+    if unsafe { word(r + P) } != 2 {
+        return Err(66);
+    }
+    // Given back whole, with the page in it: the next reservation of its size gets it.
+    vm::unmap_range(r, 4 * P).map_err(|_| 67)?;
+    if vm::reserve(4 * P) != Some(r) {
+        return Err(68);
+    }
+    // Released (nothing is mapped there): half of it, then the rest; a mapping of its
+    // whole size lands there again.
+    vm::release(r + 2 * P, 2 * P);
+    vm::release(r, 2 * P);
+    // Ignored: not the zone's.
+    vm::release(0x1000, P);
+    let again = mapped(4 * P)?;
+    if again.1 != r {
+        return Err(69);
+    }
+    unmapped(again, 4 * P)?;
+
+    // What is left of the first mapping goes part by part, then the rest.
+    unmapped(mid, 3 * P)?;
+    vm::unmap_range(a, 2 * P).map_err(|_| 70)?;
+    vm::unmap_range(a + 5 * P, 3 * P).map_err(|_| 70)?;
+    unmapped(guard, P)?;
+    handle_close(vmo).map_err(|_| 70)?;
+    // Every range is back: a mapping larger than any before starts at the zone's start.
+    let whole = mapped(64 * P)?;
+    if whole.1 != start {
+        return Err(72);
+    }
+    unmapped(whole, 64 * P)
 }

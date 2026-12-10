@@ -149,7 +149,12 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     for `start`, which notes the main stack from it: `tls::main_stack`, its size from the
     program's own headers through `sumi_elf::own_main_stack_size`; align the stack, relocate the program
     with `sumi_elf::reloc::relocate` through the C-ABI `relocate_or_exit`, exit 103 if it
-    cannot, then call `start`: as `sumi-rt`'s); `start` sets up the main thread's TLS block, reads the start-up message, calls the `main` rustc
+    cannot, then call `start`: as `sumi-rt`'s); `start` first takes write away from the
+    program's RELRO run (`protect_relro_or_exit`: `sumi_elf::reloc::relro_pages` of the file's
+    own headers at `__ehdr_start`, then `vm_protect`; exit 104, `sumi_elf::reloc::EXIT_RELRO`,
+    if the kernel refuses; phase 7.7 Task 2, invariant M6: the thread-local template, the
+    relocated constants, the dynamic section and the table of addresses are read-only before
+    `main`, and `user-std.ld` pads the run to whole pages), then sets up the main thread's TLS block, reads the start-up message, calls the `main` rustc
     generates, runs the thread-local destructors and `rt::thread_cleanup` (as hermit), flushes
     the log lines and exits with `main`'s result.
   - `startup.rs`: reads the bootstrap message (`Handle(1)`) as `sumi-rt`'s `bootstrap` does:
@@ -246,7 +251,11 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   started and joined cost about 146 bytes of page-table frames for good. With it, the
   region, and its page tables, hold only the ranges of the most areas alive at once.
 - **Exit codes.** 101: an abort (a panic, or an allocation `std` cannot satisfy), as a
-  `no_std` program's panic. 102 (`EXIT_NO_MEMORY_AT_START`): `std`'s start had no memory for
+  `no_std` program's panic. 103 (`sumi_elf::reloc::EXIT_BAD_RELOCATION`): the start could not
+  apply the program's relocations. 104 (`sumi_elf::reloc::EXIT_RELRO`, phase 7.7 Task 2): the
+  start could not make the program's RELRO run read-only (`vm_protect` refused: the file's
+  `PT_GNU_RELRO` header names pages the program does not have; no file xtask builds does,
+  `check_layout` sees to it). 102 (`EXIT_NO_MEMORY_AT_START`): `std`'s start had no memory for
   the main thread's TLS block, or the bootstrap message is larger than the inline buffer and
   the heap cannot hold it. The process exits rather than run without its handles, which are
   still in the unread message; it cannot log why, since `debug_log` is one of them: its
