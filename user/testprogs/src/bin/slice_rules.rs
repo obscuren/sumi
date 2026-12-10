@@ -22,6 +22,12 @@
 //!   500). It reports both handles and waits for `end`.
 //! - `outlives` (its own job, with `MANAGE`): a slice keeps its parent, and its parent's
 //!   frames, until its own last handle and mapping are gone ([`outlives`], checks from 600).
+//! - `serve` (a channel to its client) and `ctl`: a server whose job the test kills while
+//!   its client still holds a slice it made ([`serve`], checks from 700). It says `served`
+//!   on `ctl` and waits there until it is killed.
+//! - `client` (a channel to its server) and `ctl`: that server's client, which maps the slice
+//!   and reads it before and after the server's end, then lets go of it a step at a time as
+//!   the test says ([`client`], checks from 800).
 #![no_std]
 #![no_main]
 
@@ -95,6 +101,12 @@ fn main() -> i64 {
     let Some(ctl) = boot.take("ctl") else {
         return 1;
     };
+    if let Some(peer) = boot.take("serve") {
+        return serve(ctl, peer);
+    }
+    if let Some(peer) = boot.take("client") {
+        return client(ctl, peer);
+    }
     if let Some(parent) = boot.take("flat") {
         return flat(ctl, parent);
     }
@@ -555,6 +567,99 @@ fn outlives(job: Handle) -> i64 {
     // The mapping goes: so does the parent, with its frames.
     check!(618, vmo_unmap(A) == Ok(()));
     check!(619, frames(job) == Ok(base));
+    0
+}
+
+/// The bytes [`serve`] fills page `p` of its object with.
+const SERVED: u8 = 0x70;
+
+/// A server: makes an object of four pages (page `p` filled with `SERVED + p`) and two slices
+/// of it, pages 1..3 and 2..4, hands the first to its client on `peer` and keeps the object
+/// and the second. Says `served` on `ctl`, then waits there: the test kills its job. Never
+/// ends 0 by itself (it ends 706 if the test sends anything, or nothing within its wait).
+fn serve(ctl: Handle, peer: Handle) -> i64 {
+    let Ok(parent) = vmo_create(4 * PAGE) else {
+        return 700;
+    };
+    for page in 0..4u64 {
+        check!(
+            701,
+            vmo_write(parent, page * PAGE, &[SERVED + page as u8; PAGE as usize]) == Ok(())
+        );
+    }
+    let Ok(first) = vmo_slice(parent, PAGE, 2 * PAGE) else {
+        return 702;
+    };
+    let Ok(_second) = vmo_slice(parent, 2 * PAGE, 2 * PAGE) else {
+        return 703;
+    };
+    check!(704, channel_write(peer, b"slice", &[first]) == Ok(()));
+    check!(705, channel_write(ctl, b"served", &[]) == Ok(()));
+    // Holds the object and the second slice until its job is killed.
+    let _ = next_is(ctl, b"never");
+    706
+}
+
+/// Whether the two pages mapped at `A` and the slice `slice` both read as [`serve`]'s pages 1
+/// and 2: at each page's first and last byte, and across the boundary between them.
+fn reads_served(slice: Handle) -> bool {
+    let mut two = [0u8; 2];
+    let first = SERVED + 1;
+    let second = SERVED + 2;
+    vmo_read(slice, PAGE - 1, &mut two) == Ok(())
+        && two == [first, second]
+        && vmo_read(slice, 0, &mut two[..1]) == Ok(())
+        && two[0] == first
+        && vmo_read(slice, 2 * PAGE - 1, &mut two[..1]) == Ok(())
+        && two[0] == second
+        && vmo_read(slice, 2 * PAGE, &mut two[..1]) == Err(Error::Invalid)
+        && peek(A) == first
+        && peek(A + PAGE - 1) == first
+        && peek(A + PAGE) == second
+        && peek(A + 2 * PAGE - 1) == second
+}
+
+/// A client of [`serve`]: takes the slice from `peer`, maps it read-only at `A` and reads it,
+/// says `mapped`; at `read` (the server's job is gone by then) reads it again through both and
+/// says `read`; at `close` closes its handle and reads through the mapping, `closed`; at
+/// `unmap` unmaps it, `unmapped`; and ends at `end`.
+fn client(ctl: Handle, peer: Handle) -> i64 {
+    let mut buf = [0u8; 16];
+    let mut handles = [Handle(0); 1];
+    let mut info = MsgInfo::default();
+    let taken = loop {
+        match channel_read(peer, &mut buf, &mut handles, &mut info) {
+            Err(Error::ShouldWait) => {
+                if wait_one(peer, SIG_READABLE, deadline_after(WAIT_NS)).is_err() {
+                    return 800;
+                }
+            }
+            other => break other,
+        }
+    };
+    check!(801, taken == Ok(()));
+    check!(
+        802,
+        &buf[..info.bytes as usize] == b"slice" && info.handles == 1
+    );
+    let slice = handles[0];
+    check!(803, vmo_map(slice, A, 0) == Ok(A));
+    check!(804, reads_served(slice));
+    check!(805, channel_write(ctl, b"mapped", &[]) == Ok(()));
+    check!(806, next_is(ctl, b"read"));
+    check!(807, reads_served(slice));
+    check!(808, channel_write(ctl, b"read", &[]) == Ok(()));
+    check!(809, next_is(ctl, b"close"));
+    check!(810, handle_close(slice) == Ok(()));
+    check!(
+        811,
+        peek(A) == SERVED + 1 && peek(A + 2 * PAGE - 1) == SERVED + 2
+    );
+    check!(812, channel_write(ctl, b"closed", &[]) == Ok(()));
+    check!(813, next_is(ctl, b"unmap"));
+    check!(814, vmo_unmap(A) == Ok(()));
+    check!(815, channel_write(ctl, b"unmapped", &[]) == Ok(()));
+    check!(816, next_is(ctl, b"end"));
     0
 }
 

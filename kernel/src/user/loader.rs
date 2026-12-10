@@ -1902,6 +1902,189 @@ mod tests {
         }
     });
 
+    /// The sweep of `out_of_memory_is_reported`, for loads into `job` that `attempt` makes:
+    /// every free frame taken, then one given back before each attempt until one loads. At
+    /// every attempt that fails, nothing it did stays: the free frames are exactly those
+    /// given back, no object of `files` counts a mapping, and `job`'s frames and kernel bytes
+    /// are what they were before. The attempt that loads is shown to `loaded`, which checks
+    /// it, and dropped, and leaves the same. Returns the frames the load took, every one of
+    /// them charged to `job` while it was loaded.
+    fn sweep(
+        job: &Arc<Job>,
+        files: &[&Arc<MemoryObject>],
+        attempt: impl Fn() -> Result<Loaded, LoadError>,
+        loaded: impl Fn(&Loaded),
+    ) -> u64 {
+        let before = job.usage();
+        let mut head = take_all_frames();
+        assert_eq!(pmm::free_frames(), 0);
+        let mut given = 0;
+        let mut taken = None;
+        while taken.is_none() {
+            head = give_back(head);
+            given += 1;
+            match attempt() {
+                Err(LoadError::OutOfMemory) => {}
+                Ok(load) => {
+                    taken = Some(job.usage().frames - before.frames);
+                    loaded(&load);
+                    drop(load);
+                }
+                Err(e) => panic!("unexpected {e:?} with {given} frames"),
+            }
+            for (i, file) in files.iter().enumerate() {
+                assert_eq!(file.mappings(), 0, "file {i}, with {given} frames");
+            }
+            assert_eq!(pmm::free_frames(), given, "with {given} frames");
+            assert_eq!(job.usage(), before, "with {given} frames");
+            assert!(given < 1000, "the load never ends");
+        }
+        while head != u64::MAX {
+            head = give_back(head);
+        }
+        let given = given as u64;
+        assert_eq!(
+            taken,
+            Some(given),
+            "frames charged to the job, of {given} taken"
+        );
+        given
+    }
+
+    /// How many records the loader makes for `elf`'s segments when it may share them.
+    fn records(elf: &[u8]) -> usize {
+        let image = sumi_elf::parse(elf).expect("parses");
+        image.segments.iter().filter(|s| shareable(s)).count()
+    }
+
+    /// The pages of `elf`'s segments the loader maps from the file when it may share them.
+    fn shared_pages(elf: &[u8]) -> u64 {
+        let image = sumi_elf::parse(elf).expect("parses");
+        let pages = image.segments.iter().filter(|s| shareable(s));
+        pages.map(|s| pages_of(s, 0).count() as u64).sum()
+    }
+
+    ktest!(shared_load_out_of_memory_sweep, {
+        // Invariants M6, M13 and J13 on the loader's failure path: `out_of_memory_is_reported`
+        // over a load from a file of an image that the loader shares (a slice, handed in with
+        // `EXECUTE` and `MAP`). However far the load got (the address space, the shared
+        // records, the copied pages, the page tables, the main stack), a load that runs out of
+        // frames leaves no record counted on the file, no frame taken and nothing charged.
+        let elf = TEST_EXIT_ZERO_ELF;
+        let holder = job_of_frames(4096);
+        let (parent, file) = image_file(&holder, elf, 1);
+        let held = holder.usage();
+        assert!(records(elf) >= 1, "nothing of the file is shared");
+        let job = job_of_frames(4096);
+        let shared = Image {
+            object: &file,
+            share: true,
+        };
+        let given = sweep(
+            &job,
+            &[&file, &parent],
+            || load_linked(&job, &shared, None),
+            |loaded| {
+                assert_eq!(file.mappings(), records(elf));
+                assert_segments(&loaded.space, elf, loaded.base);
+            },
+        );
+        // The same file copied: the sweep needs exactly the shared pages more.
+        let copied = Image {
+            object: &file,
+            share: false,
+        };
+        let all = sweep(
+            &job,
+            &[&file],
+            || load_linked(&job, &copied, None),
+            |_| assert_eq!(file.mappings(), 0),
+        );
+        crate::arch::x86_64::serial::serial_println!(
+            "shared_load_out_of_memory_sweep: {given} frames shared ({} records), {all} copied",
+            records(elf)
+        );
+        assert_eq!(all - given, shared_pages(elf));
+        assert_eq!(holder.usage(), held);
+        drop((file, parent));
+        assert_eq!(holder.usage(), JobLimits::default());
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(linked_load_out_of_memory_sweep, {
+        // The same over a program that names a run-time linker, loaded with its linker, both
+        // files of an image shared: a load that runs out of frames anywhere in either file,
+        // the linker's after the program's shared records are made included, leaves nothing.
+        let elf = naming_a_linker(TEST_EXIT_ZERO_ELF);
+        let holder = job_of_frames(4096);
+        let (program_parent, program) = image_file(&holder, &elf, 1);
+        let (linker_parent, linker) = image_file(&holder, TEST_INTERP_STUB_ELF, 2);
+        let held = holder.usage();
+        assert!(records(&elf) >= 1 && records(TEST_INTERP_STUB_ELF) >= 1);
+        let job = job_of_frames(4096);
+        let (program_source, linker_source) = (
+            Image {
+                object: &program,
+                share: true,
+            },
+            Image {
+                object: &linker,
+                share: true,
+            },
+        );
+        // What the program alone takes (the file as built, which names no linker).
+        let (plain_parent, plain) = image_file(&holder, TEST_EXIT_ZERO_ELF, 1);
+        let alone = {
+            let loaded = load_linked(
+                &job,
+                &Image {
+                    object: &plain,
+                    share: true,
+                },
+                None,
+            )
+            .expect("it loads");
+            let frames = job.usage().frames;
+            drop(loaded);
+            frames
+        };
+        drop((plain, plain_parent));
+        let given = sweep(
+            &job,
+            &[&program, &linker, &program_parent, &linker_parent],
+            || {
+                load_linked(
+                    &job,
+                    &program_source,
+                    Some(&linker_source as &dyn ElfSource),
+                )
+            },
+            |loaded| {
+                assert_eq!(
+                    (program.mappings(), linker.mappings()),
+                    (records(&elf), records(TEST_INTERP_STUB_ELF))
+                );
+                let linker_base = loaded.linker_base.expect("a linker");
+                assert_segments(&loaded.space, &elf, loaded.base);
+                assert_segments(&loaded.space, TEST_INTERP_STUB_ELF, linker_base);
+            },
+        );
+        crate::arch::x86_64::serial::serial_println!(
+            "linked_load_out_of_memory_sweep: {given} frames with the linker, {alone} without"
+        );
+        // The linker's load takes frames of its own (its page tables, its copied pages), and
+        // it is made after the program's segments: so some attempts failed in it, with the
+        // program's shared records already made.
+        assert!(
+            given > alone,
+            "{given} frames with the linker, {alone} without"
+        );
+        assert_eq!(holder.usage(), held);
+        drop((program, linker, program_parent, linker_parent));
+        assert_eq!(holder.usage(), JobLimits::default());
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
     /// The bytes of the page at `va` in `space` (mapped), through the HHDM.
     fn page_bytes(space: &AddressSpace, va: u64) -> &[u8] {
         let (frame, _) = space.translate(VirtAddr::new(va)).expect("mapped");
