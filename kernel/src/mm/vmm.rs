@@ -11,6 +11,18 @@
 //! object's: unmapping them, or dropping the address space, takes them out of the page tables
 //! without freeing them. Each mapping holds its object, so the object outlives its mappings.
 //!
+//! A mapping is kept as records by page range (`Mapping`, invariant M13): one for a whole
+//! object mapped by `map_object`, one for the pages [`AddressSpace::map_range`] maps. The
+//! range calls work on pages, not on objects: [`AddressSpace::unmap_range`] takes a range out
+//! of whatever the program mapped there, `map_range` can replace it in the same step, and
+//! [`AddressSpace::protect_range`] takes write away for good (invariant M14). A record they
+//! cut becomes two or three, each holding the object and counted in its uses by its own
+//! access, so an object lives until its last page is unmapped. They never touch a page the
+//! program was loaded with (one the address space owns, or one of a record the loader made:
+//! [`AddressSpace::map_loaded`]) other than to take write from it, and never cut a
+//! fill-on-touch mapping. Each makes every check, every record and every page table it needs
+//! before its first change, so a call that fails has changed nothing.
+//!
 //! A user address space belongs to a job: its page tables (the PML4 included) and the pages
 //! allocated by [`AddressSpace::map_new`] are charged to that job as `Frames`, each before it
 //! is allocated, and so is each mapping's record (as `KernelBytes`); all of it is released
@@ -24,7 +36,9 @@
 //! [`AddressSpace::unmap_object`] and its teardown shoot those cores down before the object or
 //! any page table can go; a kernel page that is freed (`kstack::free`) is shot down on every
 //! core. [`AddressSpace::give_back`], which frees pages of a mapping that stays, does the
-//! same before it frees a frame.
+//! same before it frees a frame. So do the range calls, before a record they removed stops
+//! counting on its object or a record they protected stops counting as writable, and before
+//! they return: once one has returned, no core reaches a page as it was.
 
 use alloc::collections::LinkedList;
 use alloc::sync::Arc;
@@ -250,23 +264,79 @@ pub fn kernel_cache_type(virt: VirtAddr) -> Option<CacheType> {
     Some(CacheType::of_leaf(raw, size != PAGE_SIZE))
 }
 
-/// A memory object mapped at `start`, over `object.size()` bytes.
+/// One mapping record: `pages` pages of a memory object, from its page `first_page` on,
+/// mapped at `start` (invariant M13). The record holds the object and is counted in its uses
+/// by its own access ([`MappedObject`]). A record that a range call cuts
+/// ([`AddressSpace::unmap_range`], [`AddressSpace::map_range`] with `replace`,
+/// [`AddressSpace::protect_range`]) becomes two or three records, each holding the object
+/// and counted by itself, so the object lives until its last page is unmapped everywhere.
+/// A fill-on-touch object's record is always the whole object and is never cut; nor is one
+/// the loader made.
+///
+/// The records of an address space never overlap and are kept in the order of their
+/// addresses.
 struct Mapping {
     start: u64,
+    /// The object, and what the record allows ([`MappedObject::access`]).
     object: MappedObject,
+    /// The object's page that is at `start`.
+    first_page: u64,
+    /// How many pages the record covers: at least one.
+    pages: u64,
     /// Whether this is the main stack the loader gave the program
     /// ([`AddressSpace::map_main_stack`]): a touch of it the job has no room for is logged as
     /// a stack page's (`user::fault`). The tag goes with the record, so a program that unmaps
     /// its main stack and maps something else there has no main stack any more.
     main_stack: bool,
+    /// Whether the loader made the record ([`AddressSpace::map_loaded`]: pages of a
+    /// program's file shared from the system image). To every range call its pages are pages
+    /// the program was loaded with, like those of [`AddressSpace::map_new`]: never replaced,
+    /// never unmapped, never cut.
+    loader: bool,
 }
 
 impl Mapping {
     /// The addresses it covers: all of them are the mapping's, whether a page is there or not
     /// (a fill-on-touch object's pages appear as they are touched).
     fn range(&self) -> Range<u64> {
-        self.start..self.start + self.object.object().size()
+        self.start..self.start + self.pages * PAGE_SIZE
     }
+
+    /// What it allows besides reading.
+    fn access(&self) -> Access {
+        self.object.access()
+    }
+
+    /// Whether a range call may cut or lower it: a writable record of the program's own
+    /// (`vm_protect` changes no other).
+    fn lowers(&self) -> bool {
+        !self.loader && self.access() == Access::ReadWrite
+    }
+}
+
+/// The records a range call took out of an address space ([`AddressSpace::unmap_range`],
+/// [`AddressSpace::map_range`]): their pages are out of the page tables and shot down, and
+/// their objects no longer count them. The caller drops it once it has released the
+/// address-space lock: a record may hold its object's last reference, and an object's
+/// teardown is not for under that lock.
+#[must_use = "dropped after the address-space lock is released"]
+pub struct Removed {
+    /// Held only to be dropped.
+    _records: LinkedList<Mapping>,
+}
+
+/// What a range call needs of the range before it changes anything
+/// ([`AddressSpace::survey`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Survey {
+    /// Nothing there: no record covers a page of it, and no page is mapped
+    /// (`vmo_map_range` without `MAP_REPLACE`).
+    Free,
+    /// Only what the program may take out: no page the loader made, no record of the
+    /// loader's, and a fill-on-touch record only whole (`vm_unmap`, `MAP_REPLACE`).
+    Removable,
+    /// Every page mapped, none in a fill-on-touch record (`vm_protect`).
+    Mapped,
 }
 
 /// A fill-on-touch mapping that covers an address ([`AddressSpace::on_touch_mapping`]).
@@ -294,7 +364,7 @@ impl OnTouchMapping<'_> {
     /// The frame the object has for the page at `virt` (inside [`range`](Self::range)), if
     /// that page was ever touched, through this mapping or not; `None`: it reads as zeros.
     pub fn frame_if_present(&self, virt: u64) -> Option<PhysAddr> {
-        let page = (virt - self.mapping.start) / PAGE_SIZE;
+        let page = self.mapping.first_page + (virt - self.mapping.start) / PAGE_SIZE;
         self.mapping.object.object().frame_if_present(page)
     }
 }
@@ -304,6 +374,19 @@ impl OnTouchMapping<'_> {
 /// is not canonical; the shootdown flushes whole pages, the last one included.
 fn user_range(start: u64, size: u64) -> Range<VirtAddr> {
     VirtAddr::new(start)..VirtAddr::new(start + size - 1)
+}
+
+/// The end of the range `start..start + len` for a range call: `Invalid` unless `start` and
+/// `len` are page aligned, `len` is not 0 and the range lies in user space (it ends at or
+/// below `USER_TOP`, without overflow).
+fn user_end(start: u64, len: u64) -> Result<u64, Error> {
+    if len == 0 || !start.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE) {
+        return Err(Error::Invalid);
+    }
+    match start.checked_add(len) {
+        Some(end) if end <= USER_TOP => Ok(end),
+        _ => Err(Error::Invalid),
+    }
 }
 
 /// The page-table flags of a memory-object page mapped with `access`: readable by user code,
@@ -899,7 +982,10 @@ impl AddressSpace {
             entry.push_back(Mapping {
                 start,
                 object: mapped,
+                first_page: 0,
+                pages,
                 main_stack,
+                loader: false,
             });
             entry
         })
@@ -913,7 +999,7 @@ impl AddressSpace {
                 tlb::shootdown(self.active_cores(), user_range(start, object.size()));
                 return Err(e);
             }
-            self.mappings.append(&mut entry);
+            self.insert(&mut entry);
             return Ok(());
         }
         // Device memory uncached, so every access reaches the device in order; the framebuffer
@@ -945,7 +1031,7 @@ impl AddressSpace {
                 return Err(e);
             }
         }
-        self.mappings.append(&mut entry);
+        self.insert(&mut entry);
         Ok(())
     }
 
@@ -954,8 +1040,11 @@ impl AddressSpace {
     /// (`tlb::shootdown`, which waits until each has), then drops its record and returns the
     /// object, whose frames are untouched. So the object can die, and stop counting the
     /// mapping as writable or executable (see `memory`), only once no core still translates
-    /// to its frames. `NotMapped` if no mapping starts at `start` (pages the address space
-    /// owns are never unmapped this way).
+    /// to its frames. A mapping here is one record: the whole object as
+    /// [`map_object`](Self::map_object) mapped it, or what the range calls left or made
+    /// (invariant M13). `NotMapped` if no record starts at `start`, or the one that does is
+    /// the loader's (pages the program was loaded with are never unmapped, the address
+    /// space's own included).
     ///
     /// Waits for the shootdown with interrupts on: called under the address-space lock, which
     /// is never taken with interrupts off (see `tlb`'s docs).
@@ -964,7 +1053,7 @@ impl AddressSpace {
         let i = self
             .mappings
             .iter()
-            .position(|m| m.start == start)
+            .position(|m| m.start == start && !m.loader)
             .ok_or(UnmapError::NotMapped)?;
         let mut tail = self.mappings.split_off(i);
         let mapping = tail.pop_front().expect("vmm: the mapping found above");
@@ -972,13 +1061,14 @@ impl AddressSpace {
         self.unmap_pages(&mapping);
         tlb::shootdown(
             self.active_cores(),
-            user_range(start, mapping.object.object().size()),
+            user_range(start, mapping.pages * PAGE_SIZE),
         );
         Ok(mapping.object.object().clone())
     }
 
     /// Takes the pages of `mapping` out of the page tables. Every page of an ordinary
-    /// object's mapping is there; of a fill-on-touch object's, whatever pages were filled
+    /// object's record is there (whatever the range calls did: they cut records, and never
+    /// leave one with a page missing); of a fill-on-touch object's, whatever pages were filled
     /// through this mapping or were there when it was made, which only the page tables know
     /// (the object may have pages this mapping never saw, and the mapping none at all): so
     /// that goes by the page tables alone and expects nothing
@@ -986,14 +1076,668 @@ impl AddressSpace {
     fn unmap_pages(&mut self, mapping: &Mapping) {
         let object = mapping.object.object();
         if object.is_on_touch() {
-            self.unmap_present(mapping.start, object.page_count());
+            self.unmap_present(mapping.start, mapping.pages);
             return;
         }
-        for i in 0..object.page_count() {
+        for i in 0..mapping.pages {
             let page = VirtAddr::new(mapping.start + i * PAGE_SIZE);
             self.unmap_page(page)
                 .expect("vmm: a memory-object mapping stays mapped");
         }
+    }
+
+    /// Puts the record in `entry` (a list of one) among the others, in the order of their
+    /// addresses. Nothing is allocated: the list entry moves.
+    fn insert(&mut self, entry: &mut LinkedList<Mapping>) {
+        let Some(start) = entry.front().map(|m| m.start) else {
+            return;
+        };
+        let at = self
+            .mappings
+            .iter()
+            .position(|m| m.start > start)
+            .unwrap_or(self.mappings.len());
+        let mut after = self.mappings.split_off(at);
+        self.mappings.append(entry);
+        self.mappings.append(&mut after);
+    }
+
+    /// Maps `pages` pages of `object`, from its page `first_page` on, at `start`
+    /// (`vmo_map_range`, invariant M13): readable by user code, plus writable or executable
+    /// as `access` says, with the object's memory type, as
+    /// [`map_object`](Self::map_object) maps a whole object. The pages get a record of
+    /// their own, which holds the object.
+    ///
+    /// Without `replace` the range must be free: `Invalid` if a record covers any address of
+    /// it or any page of it is mapped. With `replace` the pages of the program's own
+    /// mappings in the range are taken out first, in this same hold of the address-space
+    /// lock, as [`unmap_range`](Self::unmap_range) takes them (and refuses what it refuses:
+    /// a page the loader made, a record of the loader's, part of a fill-on-touch mapping),
+    /// and the records taken out whole are returned for the caller to drop once it has
+    /// released the lock. No other thread of the process ever finds a page of the range
+    /// missing in between, when `object` is not fill-on-touch: each page-table entry goes
+    /// from the old page to the new one in one store.
+    ///
+    /// A fill-on-touch object is mapped whole or not at all (`Invalid` unless `first_page`
+    /// is 0 and `pages` is all of it), and none of its pages goes in here: each appears when
+    /// it is first touched ([`fill`](Self::fill)), the ones the object already has too.
+    ///
+    /// `Invalid` also if `start` is not page aligned, `pages` is 0, or the range does not
+    /// lie in user space or inside the object, and if the object would be writable and
+    /// executable at once (it is counted before anything is taken out, so a mapping that
+    /// this call replaces still counts against the new one). `NoMemory` if the job has no
+    /// room for the record, for the record of what is left of a mapping the range lies
+    /// inside, or for a page table. The kill error if the calling thread was killed. **On
+    /// any error nothing has changed**: every check, every record and every page table is
+    /// made before the first change (a page table made on the way stays, charged, as after
+    /// any failed mapping), and nothing after that point fails.
+    ///
+    /// A killed thread stops in the walks before the first change (checked every
+    /// [`KILL_CHECK_PAGES`] steps). Without `replace` it also stops while the pages go in,
+    /// and takes out what went in; with `replace` the change, once begun, runs to its end:
+    /// half a replacement would leave pages that belong to no record. It is as long as the
+    /// range, which lies inside one object.
+    ///
+    /// **Order (invariant M4).** The entries are written; then, if any page was mapped
+    /// there before, the range is shot down on every core that has the address space
+    /// loaded; only then do the records taken out stop counting on their objects
+    /// ([`MappedObject::uncount`]), and only after the lock is released can an object die.
+    /// Waits for the shootdown with interrupts on, as `unmap_object` does.
+    pub fn map_range(
+        &mut self,
+        start: u64,
+        object: &Arc<MemoryObject>,
+        first_page: u64,
+        pages: u64,
+        access: Access,
+        replace: bool,
+    ) -> Result<Removed, Error> {
+        self.map_range_as(start, object, first_page, pages, access, replace, false)
+    }
+
+    /// Maps `pages` pages of `object`, from its page `first_page` on, at `start`, as the
+    /// loader maps the pages of a program's file that it shares instead of copying (phase
+    /// 7.7): read-only or executable, never writable, and with the record tagged as the
+    /// loader's, so that no range call replaces, unmaps or cuts it, and `vmo_unmap` does
+    /// not take it (invariant M13). The range must be free. Errors as
+    /// [`map_range`](Self::map_range) without `replace`.
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // the loader's, from its shared segments on
+    pub fn map_loaded(
+        &mut self,
+        start: u64,
+        object: &Arc<MemoryObject>,
+        first_page: u64,
+        pages: u64,
+        access: Access,
+    ) -> Result<(), Error> {
+        assert!(
+            access != Access::ReadWrite && !object.is_on_touch(),
+            "vmm: the loader shares pages read-only or executable"
+        );
+        // Nothing was replaced, so nothing is returned to drop.
+        self.map_range_as(start, object, first_page, pages, access, false, true)
+            .map(drop)
+    }
+
+    /// [`map_range`](Self::map_range), with the record's loader tag.
+    #[allow(clippy::too_many_arguments)]
+    fn map_range_as(
+        &mut self,
+        start: u64,
+        object: &Arc<MemoryObject>,
+        first_page: u64,
+        pages: u64,
+        access: Access,
+        replace: bool,
+        loader: bool,
+    ) -> Result<Removed, Error> {
+        assert!(self.is_user(), "vmm: map_range in the kernel address space");
+        match first_page.checked_add(pages) {
+            Some(last) if pages != 0 && last <= object.page_count() => {}
+            _ => return Err(Error::Invalid),
+        }
+        // `pages` is within the object, so the product cannot overflow.
+        let len = pages * PAGE_SIZE;
+        let end = user_end(start, len)?;
+        let on_touch = object.is_on_touch();
+        if on_touch && pages != object.page_count() {
+            return Err(Error::Invalid);
+        }
+        self.survey(
+            start,
+            end,
+            if replace {
+                Survey::Removable
+            } else {
+                Survey::Free
+            },
+        )?;
+        // Counted before anything changes: from here on no other space can map the object so
+        // that it is writable and executable at once. On an error below it is dropped (with
+        // `entry` once that holds it), and nothing was mapped by it.
+        let mapped = object.mapped(access).map_err(|_| Error::Invalid)?;
+        let mut entry = self.record(Mapping {
+            start,
+            object: mapped,
+            first_page,
+            pages,
+            main_stack: false,
+            loader,
+        })?;
+        let mut tail = if replace {
+            self.tail_record(end, |m| m.start < start)?
+        } else {
+            LinkedList::new()
+        };
+        if !on_touch {
+            self.ensure_tables(start, pages)?;
+        }
+        if crate::sched::killed() {
+            return Err(wait::KILLED);
+        }
+
+        // From here on nothing fails, but a kill without `replace` (below).
+        let (mut removed, mut gone) = (LinkedList::new(), 0);
+        if replace {
+            self.cut_at(end, &mut tail);
+            // A fill-on-touch object puts no page in: the old ones are cleared. Any other
+            // writes every entry of the range, the old pages' among them.
+            (removed, gone) = self.cut_records(start, end, on_touch);
+        }
+        if !on_touch {
+            let pml4 = self.pml4.start_address();
+            // Device memory uncached, the framebuffer as the kernel's own mapping of it,
+            // RAM write-back: as `map_object`.
+            let cache = object.cache_type();
+            let flags = (access_flags(access) | cache.flags()).bits()
+                | if cache.pat() { PAT_4K } else { 0 };
+            for i in 0..pages {
+                #[cfg(feature = "ktest")]
+                if i == KILL_MAP_AT.load(Ordering::SeqCst) {
+                    crate::sched::kill(&crate::sched::current());
+                }
+                if !replace && i.is_multiple_of(KILL_CHECK_PAGES) && crate::sched::killed() {
+                    // Nothing was there before: what went in comes out, and is shot down
+                    // like any unmap (another thread may have touched it meanwhile).
+                    if i != 0 {
+                        // SAFETY: our own PML4, borrowed mutably; the pages lie in the range.
+                        unsafe { clear_present(pml4, start, i) };
+                        tlb::shootdown(self.active_cores(), user_range(start, i * PAGE_SIZE));
+                    }
+                    return Err(wait::KILLED);
+                }
+                // Inside the range, which ends at or below `USER_TOP`: canonical.
+                let virt = VirtAddr::new(start + i * PAGE_SIZE);
+                // SAFETY: our own PML4.
+                let slot = unsafe { entry_4k_under(pml4, virt) }
+                    .expect("vmm: the page tables of the range were just made");
+                let new = object.frame(first_page + i).as_u64() | flags;
+                // SAFETY: an entry of our own tables, read and written under the `&mut self`
+                // borrow. The aligned write is atomic: a page walk on another core sees the
+                // old page or the new one, never none.
+                unsafe {
+                    if slot.read_volatile() & PageTableFlags::PRESENT.bits() != 0 {
+                        gone += 1;
+                    }
+                    slot.write_volatile(new);
+                }
+            }
+        }
+        self.insert(&mut entry);
+        if gone != 0 {
+            tlb::shootdown(self.active_cores(), user_range(start, len));
+            // A fill-on-touch mapping's pages may have been among them, replaced by a
+            // mapping with no page yet: to a copy under a lock on another thread that is a
+            // give-back (see `give_backs`). Relaxed: a count, ordered by this lock.
+            #[cfg(feature = "ktest")]
+            if on_touch {
+                GIVE_BACKS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // The new pages are there, by another walk (ktest builds).
+        #[cfg(feature = "ktest")]
+        for i in 0..pages {
+            let there = self.translate(VirtAddr::new(start + i * PAGE_SIZE));
+            assert!(
+                if on_touch {
+                    there.is_none()
+                } else {
+                    there.is_some_and(|(frame, _)| frame == object.frame(first_page + i))
+                },
+                "vmm: a page of a range just mapped is not the object's"
+            );
+        }
+        for old in removed.iter_mut() {
+            old.object.uncount();
+        }
+        Ok(Removed { _records: removed })
+    }
+
+    /// Takes the pages of `start..start + len` out of every memory-object mapping of the
+    /// program's own (`vm_unmap`, invariant M13). A record that lies wholly inside the range
+    /// goes; one that reaches out of it is cut, and what is left of it stays a record that
+    /// holds the object, counted by its own access (one the range lies inside becomes two).
+    /// Addresses of the range that nothing maps are no error. The records that went are
+    /// returned, for the caller to drop once it has released the address-space lock: an
+    /// object's frames go back when its last record and its last handle are gone.
+    ///
+    /// `Invalid` if the range is not page aligned, is empty or does not lie in user space;
+    /// if a page of it is one the program was loaded with (a page of the address space's
+    /// own, [`map_new`](Self::map_new), or of a record of the loader's,
+    /// [`map_loaded`](Self::map_loaded)); or if it holds part of a fill-on-touch mapping
+    /// and not all of it (such a mapping is never cut: invariant M8's fills and give-backs
+    /// go by whole mappings). `NoMemory` if the range lies inside one record and the job
+    /// has no room for the record of what is left after it. The kill error if the calling
+    /// thread was killed while the range was checked (every [`KILL_CHECK_PAGES`] steps;
+    /// a stretch with no page table is one step, whatever its size). **On any error
+    /// nothing has changed.** Once the checks have passed the call runs to its end: it is
+    /// as long as what the program has mapped in the range.
+    ///
+    /// **Order (invariant M4).** (1) The entries are cleared; (2) the range is shot down on
+    /// every core that has the address space loaded, which returns once each has dropped
+    /// its translations (skipped only if no entry was cleared: nothing was translated);
+    /// (3) the records that went stop counting on their objects, as writable or executable
+    /// too; (4) the caller releases the lock, and only then can an object die and free a
+    /// frame. Waits for the shootdown with interrupts on, as `unmap_object` does.
+    pub fn unmap_range(&mut self, start: u64, len: u64) -> Result<Removed, Error> {
+        assert!(
+            self.is_user(),
+            "vmm: unmap_range in the kernel address space"
+        );
+        let end = user_end(start, len)?;
+        self.survey(start, end, Survey::Removable)?;
+        let mut tail = self.tail_record(end, |m| m.start < start)?;
+        // From here on nothing fails.
+        self.cut_at(end, &mut tail);
+        let (mut removed, cleared) = self.cut_records(start, end, true);
+        if cleared != 0 {
+            tlb::shootdown(self.active_cores(), user_range(start, len));
+        }
+        // Nothing of the range is left in the page tables or the records (ktest builds).
+        #[cfg(feature = "ktest")]
+        {
+            assert!(
+                !self.mapping_overlaps(start..end),
+                "vmm: a record still covers an unmapped range"
+            );
+            let mut at = start;
+            while at < end {
+                // `at < end <= USER_TOP`: canonical.
+                match self.absent_span(VirtAddr::new(at)) {
+                    Some(span) => at = (at / span + 1) * span,
+                    None => panic!("vmm: a page of an unmapped range is still mapped"),
+                }
+            }
+        }
+        for old in removed.iter_mut() {
+            old.object.uncount();
+        }
+        Ok(Removed { _records: removed })
+    }
+
+    /// Takes write away from every page of `start..start + len`, for good (`vm_protect`,
+    /// invariant M14): pages of the program's own mappings and pages it was loaded with
+    /// alike. Read and execute stay as they were, and a page that was not writable is left
+    /// alone (so a record of the loader's, never writable, is never changed or cut). A
+    /// writable record that lies wholly inside the range becomes a read-only one and stops
+    /// counting as a writable mapping of its object; one that reaches out of the range is
+    /// cut first, and the part outside stays writable, a record of its own. Nothing gives
+    /// write back: only a new mapping, which needs `WRITE` on a handle, and never over a
+    /// page the program was loaded with.
+    ///
+    /// `Invalid` if the range is not page aligned, is empty or does not lie in user space,
+    /// if any page of it is not mapped, or if any page of it lies in a fill-on-touch
+    /// mapping (whose pages come and go by touches and give-backs: there is nothing
+    /// lasting to protect). `NoMemory` if the job has no room for the record of a part
+    /// that is cut off (at most two). The kill error if the calling thread was killed
+    /// while the range was checked (every [`KILL_CHECK_PAGES`] pages). **On any error
+    /// nothing has changed**: the records are made before the first change. Once the
+    /// checks have passed the call runs to its end, over pages that are all mapped.
+    ///
+    /// **Order (invariants M4, M14).** (1) Write is cleared in the page-table entries; (2)
+    /// the range is shot down on every core that has the address space loaded, which
+    /// returns once each has dropped its writable translations (skipped only if no entry
+    /// was writable); (3) only then do the records stop counting as writable on their
+    /// objects ([`MappedObject::lower`]). So an object can be mapped executable only once
+    /// no core can still write it. Waits for the shootdown with interrupts on.
+    pub fn protect_range(&mut self, start: u64, len: u64) -> Result<(), Error> {
+        assert!(
+            self.is_user(),
+            "vmm: protect_range in the kernel address space"
+        );
+        let end = user_end(start, len)?;
+        self.survey(start, end, Survey::Mapped)?;
+        // The parts that stay writable, each a record of its own: made from the records as
+        // they are now, both before either is used.
+        let mut head = self.tail_record(start, Mapping::lowers)?;
+        let mut tail = self.tail_record(end, Mapping::lowers)?;
+        // From here on nothing fails. The cuts change nothing a program can see.
+        self.cut_at(start, &mut head);
+        self.cut_at(end, &mut tail);
+        let pml4 = self.pml4.start_address();
+        let writable = PageTableFlags::WRITABLE.bits();
+        let mut lowered = 0u64;
+        let mut at = start;
+        while at < end {
+            // `at < end <= USER_TOP`: canonical.
+            let virt = VirtAddr::new(at);
+            // SAFETY: our own PML4.
+            if let Some(slot) = unsafe { entry_4k_under(pml4, virt) } {
+                // SAFETY: an entry of our own tables, read and written under the `&mut self`
+                // borrow; the aligned write is atomic. Only the hardware writes the entry
+                // meanwhile (its accessed and dirty bits, which nothing here reads).
+                unsafe {
+                    let raw = slot.read_volatile();
+                    if raw & PageTableFlags::PRESENT.bits() != 0 && raw & writable != 0 {
+                        slot.write_volatile(raw & !writable);
+                        x86_64::instructions::tlb::flush(virt);
+                        lowered += 1;
+                    }
+                }
+            }
+            at += PAGE_SIZE;
+        }
+        if lowered != 0 {
+            tlb::shootdown(self.active_cores(), user_range(start, len));
+        }
+        // No page of the range is writable any more, by another walk (ktest builds).
+        #[cfg(feature = "ktest")]
+        for page in (start..end).step_by(PAGE_SIZE as usize) {
+            assert!(
+                self.translate(VirtAddr::new(page))
+                    .is_some_and(|(_, flags)| !flags.contains(PageTableFlags::WRITABLE)),
+                "vmm: a page of a protected range is writable or missing"
+            );
+        }
+        // Only now, with no writable translation left on any core.
+        for m in self.mappings.iter_mut() {
+            if start <= m.start && m.range().end <= end && m.lowers() {
+                m.object.lower();
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the range `start..end` (page aligned, in user space) for a range call, as
+    /// `need` says, changing nothing: `Invalid` if it is not so. One pass over the records,
+    /// which are in the order of their addresses, and over the page tables of the stretches
+    /// between them, where a page that is there is one the program was loaded with (the
+    /// address space's own: only [`map_new`](Self::map_new) maps a page without a record).
+    /// The kill error if the calling thread was killed meanwhile.
+    fn survey(&self, start: u64, end: u64, need: Survey) -> Result<(), Error> {
+        // Where the pass has come to.
+        let mut at = start;
+        for m in &self.mappings {
+            let theirs = m.range();
+            if theirs.end <= start {
+                continue;
+            }
+            if end <= theirs.start {
+                break;
+            }
+            if at < theirs.start {
+                self.survey_gap(at, theirs.start, need)?;
+            }
+            let whole = start <= theirs.start && theirs.end <= end;
+            let on_touch = m.object.object().is_on_touch();
+            let refused = match need {
+                Survey::Free => true,
+                Survey::Removable => m.loader || (on_touch && !whole),
+                Survey::Mapped => on_touch,
+            };
+            if refused {
+                return Err(Error::Invalid);
+            }
+            at = theirs.end.min(end);
+        }
+        if at < end {
+            self.survey_gap(at, end, need)?;
+        }
+        Ok(())
+    }
+
+    /// [`survey`](Self::survey) for `from..to`, which no record covers: for `Free` and
+    /// `Removable` no page of it may be there (a walk that takes a stretch with no page
+    /// table in one step, so a range of any size costs what the page tables under it hold);
+    /// for `Mapped` every page must be.
+    fn survey_gap(&self, from: u64, to: u64, need: Survey) -> Result<(), Error> {
+        let mut at = from;
+        let mut steps = 0u64;
+        while at < to {
+            if steps.is_multiple_of(KILL_CHECK_PAGES) && crate::sched::killed() {
+                return Err(wait::KILLED);
+            }
+            steps += 1;
+            // `at < to <= USER_TOP`: canonical.
+            match (self.absent_span(VirtAddr::new(at)), need) {
+                (None, Survey::Mapped) => at += PAGE_SIZE,
+                (Some(span), Survey::Free | Survey::Removable) => at = (at / span + 1) * span,
+                (None, Survey::Free | Survey::Removable) | (Some(_), Survey::Mapped) => {
+                    return Err(Error::Invalid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `None` if the page at `virt` is mapped; otherwise how much around `virt` the entry
+    /// that is not there stands for: 4 KiB for the page's own, 2 MiB, 1 GiB or 512 GiB for
+    /// a table's. No page of that aligned stretch is mapped.
+    fn absent_span(&self, virt: VirtAddr) -> Option<u64> {
+        let levels = [
+            (virt.p4_index(), 1u64 << 39),
+            (virt.p3_index(), 1 << 30),
+            (virt.p2_index(), 1 << 21),
+            (virt.p1_index(), PAGE_SIZE),
+        ];
+        let mut table = self.pml4.start_address();
+        for (index, span) in levels {
+            let entry = (boot::hhdm_offset() + table.as_u64() + u64::from(index) * 8) as *const u64;
+            // SAFETY: as in `leaf`: a page-table frame reachable from our PML4, mapped by the
+            // HHDM; a raw volatile read.
+            let raw = unsafe { entry.read_volatile() };
+            if raw & PageTableFlags::PRESENT.bits() == 0 {
+                return Some(span);
+            }
+            // A huge page (a user address space has none) would be mapped pages.
+            if span == PAGE_SIZE || raw & PageTableFlags::HUGE_PAGE.bits() != 0 {
+                return None;
+            }
+            table = PhysAddr::new(raw & ENTRY_ADDR_MASK);
+        }
+        unreachable!("a level-1 entry always ends the walk")
+    }
+
+    /// A list of one entry holding `mapping`, allocated for the address space's job
+    /// ([`MAPPING_HEADROOM`]): `NoMemory` if the job has no room, and then `mapping` is
+    /// dropped (its object no longer counts it).
+    fn record(&self, mapping: Mapping) -> Result<LinkedList<Mapping>, Error> {
+        // SeqCst: a test's switch.
+        #[cfg(feature = "ktest")]
+        if RECORDS_LEFT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            (left != u64::MAX).then(|| left.saturating_sub(1))
+        }) == Ok(0)
+        {
+            return Err(Error::NoMemory);
+        }
+        let frames = self
+            .frames
+            .as_ref()
+            .expect("vmm: a record in the kernel address space");
+        heap::charging(frames.job(), MAPPING_HEADROOM, || {
+            let mut entry = LinkedList::new();
+            entry.push_back(mapping);
+            entry
+        })
+        .map_err(|_| Error::NoMemory)
+    }
+
+    /// The record of what lies from `at` on of the record that `at` cuts (one that begins
+    /// before `at` and ends after it), if there is one and `wanted` says so: a second record
+    /// of the same mapping, which holds the object and is counted again, by the same access
+    /// ([`MappedObject::split`]). An empty list if there is none. `NoMemory` if the job has
+    /// no room for it. The record it is cut from is not touched: [`cut_at`](Self::cut_at)
+    /// ends that one at `at` and puts this one in, and until then an object is only counted
+    /// once too often, which refuses nothing that was allowed.
+    fn tail_record(
+        &self,
+        at: u64,
+        wanted: impl Fn(&Mapping) -> bool,
+    ) -> Result<LinkedList<Mapping>, Error> {
+        let Some(m) = self
+            .mappings
+            .iter()
+            .find(|m| m.start < at && at < m.range().end)
+            .filter(|m| wanted(m))
+        else {
+            return Ok(LinkedList::new());
+        };
+        assert!(
+            !m.loader && !m.object.object().is_on_touch(),
+            "vmm: a record that is never cut"
+        );
+        let before = (at - m.start) / PAGE_SIZE;
+        self.record(Mapping {
+            start: at,
+            object: m.object.split(),
+            first_page: m.first_page + before,
+            pages: m.pages - before,
+            main_stack: false,
+            loader: false,
+        })
+    }
+
+    /// Ends the record that `at` cuts there, and puts `tail` (from
+    /// [`tail_record`](Self::tail_record) for the same `at`, made before any record
+    /// changed) after it: one record becomes two that meet at `at`. Nothing if `tail` is
+    /// empty. No page-table entry changes and nothing is allocated.
+    fn cut_at(&mut self, at: u64, tail: &mut LinkedList<Mapping>) {
+        if tail.is_empty() {
+            return;
+        }
+        let i = self
+            .mappings
+            .iter()
+            .position(|m| m.start < at && at < m.range().end)
+            .expect("vmm: the record a tail was made for");
+        let mut after = self.mappings.split_off(i + 1);
+        let m = self
+            .mappings
+            .back_mut()
+            .expect("vmm: the record found above");
+        m.pages = (at - m.start) / PAGE_SIZE;
+        self.mappings.append(tail);
+        self.mappings.append(&mut after);
+    }
+
+    /// Takes `start..end` out of the records (surveyed as `Removable`; no record reaches
+    /// out of both ends: [`cut_at`](Self::cut_at) came first): a record wholly inside is
+    /// taken out of the list, one that reaches out of one end is shortened to what lies
+    /// outside. With `clear`, the page-table entries of what the records covered in the
+    /// range are cleared too. Returns the records taken out, still counted by their
+    /// objects, and how many entries were cleared; the caller shoots the range down.
+    /// Nothing is allocated or freed.
+    fn cut_records(&mut self, start: u64, end: u64, clear: bool) -> (LinkedList<Mapping>, u64) {
+        let pml4 = self.pml4.start_address();
+        let first = self
+            .mappings
+            .iter()
+            .position(|m| m.range().end > start)
+            .unwrap_or(self.mappings.len());
+        // The records that end after `start`, in order: those of the range come first.
+        let mut rest = self.mappings.split_off(first);
+        let mut removed = LinkedList::new();
+        let mut cleared = 0;
+        while rest.front().is_some_and(|m| m.start < end) {
+            let after = rest.split_off(1);
+            let m = rest.front_mut().expect("vmm: the record just looked at");
+            let theirs = m.range();
+            debug_assert!(
+                start <= theirs.start || theirs.end <= end,
+                "vmm: a record that reaches out of both ends was not cut first"
+            );
+            let inside = theirs.start.max(start)..theirs.end.min(end);
+            if clear {
+                // SAFETY: our own PML4, and the `&mut self` borrow is exclusive access to
+                // the tables; the pages lie inside a record, below `USER_TOP`.
+                cleared += unsafe {
+                    clear_present(pml4, inside.start, (inside.end - inside.start) / PAGE_SIZE)
+                };
+            }
+            if theirs.start < start {
+                // Its head stays.
+                m.pages = (start - theirs.start) / PAGE_SIZE;
+                self.mappings.append(&mut rest);
+            } else if end < theirs.end {
+                // Its tail stays.
+                let gone = (end - theirs.start) / PAGE_SIZE;
+                m.start = end;
+                m.first_page += gone;
+                m.pages -= gone;
+                self.mappings.append(&mut rest);
+            } else {
+                removed.append(&mut rest);
+            }
+            rest = after;
+        }
+        self.mappings.append(&mut rest);
+        (removed, cleared)
+    }
+
+    /// Makes the page tables that the `pages` pages from `start` need (down to each page's
+    /// own table), each frame charged to the job first and cleared before it is linked
+    /// (invariant M11), so that mapping the pages afterwards cannot fail. `NoMemory` if the
+    /// job has no room for one; the kill error if the calling thread was killed (checked at
+    /// each table). Tables made before an error stay with the address space, as after any
+    /// failed mapping. No page is mapped or unmapped.
+    fn ensure_tables(&mut self, start: u64, pages: u64) -> Result<(), Error> {
+        /// What one page table maps.
+        const TABLE_SPAN: u64 = 512 * PAGE_SIZE;
+        let parent =
+            (PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE)
+                .bits();
+        let end = start + pages * PAGE_SIZE;
+        let mut at = start;
+        while at < end {
+            if crate::sched::killed() {
+                return Err(wait::KILLED);
+            }
+            // `at < end <= USER_TOP`: canonical.
+            let virt = VirtAddr::new(at);
+            let mut table = self.pml4.start_address();
+            for index in [virt.p4_index(), virt.p3_index(), virt.p2_index()] {
+                let entry =
+                    (boot::hhdm_offset() + table.as_u64() + u64::from(index) * 8) as *mut u64;
+                // SAFETY: a page-table frame of our own, mapped by the HHDM, read under the
+                // `&mut self` borrow.
+                let raw = unsafe { entry.read_volatile() };
+                if raw & PageTableFlags::PRESENT.bits() == 0 {
+                    // Charged, and cleared before the store below links it where another
+                    // core's page walk reads it with no lock (`PmmFrames`).
+                    let frame = PmmFrames(self.frames.as_mut())
+                        .allocate_frame()
+                        .ok_or(Error::NoMemory)?;
+                    table = frame.start_address();
+                    // SAFETY: as above; the aligned write is atomic, and the entry was not
+                    // present, so no core holds a translation through it.
+                    unsafe { entry.write_volatile(table.as_u64() | parent) };
+                    continue;
+                }
+                assert!(
+                    raw & PageTableFlags::HUGE_PAGE.bits() == 0,
+                    "vmm: huge page in a user address space"
+                );
+                if raw & parent != parent {
+                    // A table made for pages user code does not reach: the bits a user page
+                    // under it needs. The table it names stays the same.
+                    // SAFETY: as above.
+                    unsafe { entry.write_volatile(raw | parent) };
+                }
+                table = PhysAddr::new(raw & ENTRY_ADDR_MASK);
+            }
+            at = (at / TABLE_SPAN + 1) * TABLE_SPAN;
+        }
+        Ok(())
     }
 
     /// Whether a memory-object mapping covers any address of `range`.
@@ -1072,7 +1816,7 @@ impl AddressSpace {
             let mapping = mapping.mapping;
             (
                 mapping.object.object().clone(),
-                (page.as_u64() - mapping.start) / PAGE_SIZE,
+                mapping.first_page + (page.as_u64() - mapping.start) / PAGE_SIZE,
                 mapping.object.access(),
             )
         };
@@ -1360,8 +2104,9 @@ impl Drop for AddressSpace {
     }
 }
 
-/// Where each mapping of `object` among `mappings` shows the object's page `page`: its
-/// address in each (an object may be mapped more than once in one address space).
+/// Where each mapping of the fill-on-touch `object` among `mappings` shows the object's page
+/// `page`: its address in each (an object may be mapped more than once in one address
+/// space). A fill-on-touch object's record is always the whole object (`first_page` 0).
 fn places<'a>(
     mappings: &'a LinkedList<Mapping>,
     object: &'a Arc<MemoryObject>,
@@ -1370,7 +2115,7 @@ fn places<'a>(
     mappings
         .iter()
         .filter(move |m| Arc::ptr_eq(m.object.object(), object))
-        .map(move |m| m.start + page * PAGE_SIZE)
+        .map(move |m| m.start + (page - m.first_page) * PAGE_SIZE)
 }
 
 /// The 4 KiB page entry for `virt` (present or not) in the page tables under `pml4`, if every
@@ -1503,10 +2248,16 @@ pub fn remap_kernel_page(virt: VirtAddr, phys: PhysAddr) -> PhysAddr {
     old
 }
 
-/// The page at which [`AddressSpace::map_object`] kills the calling thread (ktest builds;
-/// `u64::MAX` for none): a kill that arrives while it maps.
+/// The page at which [`AddressSpace::map_object`] or [`AddressSpace::map_range`] kills the
+/// calling thread (ktest builds; `u64::MAX` for none): a kill that arrives while it maps.
 #[cfg(feature = "ktest")]
 pub static KILL_MAP_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// How many mapping records the range calls may still make before one fails with `NoMemory`
+/// (ktest builds; `u64::MAX` for no limit, the rule): a job with room for one record of a
+/// call and not for the next.
+#[cfg(feature = "ktest")]
+static RECORDS_LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 #[cfg(feature = "ktest")]
 mod tests {
@@ -2313,6 +3064,509 @@ mod tests {
         drop(space);
         drop((vmo, plain, wide));
         assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    /// Where each page of a range is mapped (its frame, and whether writable), and how some
+    /// objects are counted (their mappings, and the writable ones): [`range_state`].
+    type RangeState = (
+        alloc::vec::Vec<Option<(PhysAddr, bool)>>,
+        alloc::vec::Vec<(usize, usize)>,
+    );
+
+    /// What a range call must leave alone when it fails: where each of `pages` pages from
+    /// `at` is mapped, and how `objects` are counted.
+    fn range_state(
+        space: &AddressSpace,
+        at: u64,
+        pages: u64,
+        objects: &[&Arc<MemoryObject>],
+    ) -> RangeState {
+        let mapped = (0..pages)
+            .map(|i| {
+                space
+                    .translate(VirtAddr::new(at + i * PAGE_SIZE))
+                    .map(|(frame, flags)| (frame, flags.contains(PageTableFlags::WRITABLE)))
+            })
+            .collect();
+        let counted = objects
+            .iter()
+            .map(|object| (object.mappings(), object.writable()))
+            .collect();
+        (mapped, counted)
+    }
+
+    ktest!(range_calls_change_nothing_without_room, {
+        // A range call the job cannot pay for is `NoMemory` and changes nothing (invariant
+        // M13): no page, no record, no count on any object. Every record and every page
+        // table is made before the first change.
+        let owner = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
+        let x = MemoryObject::create(&owner, 4 * PAGE_SIZE).expect("room");
+        let y = MemoryObject::create(&owner, 4 * PAGE_SIZE).expect("room");
+        let no_heap = Job::new_child(
+            &Job::root(),
+            JobLimits {
+                kernel_bytes: KERNEL_BYTES_MIN,
+                ..JobLimits::UNLIMITED
+            },
+            false,
+        )
+        .unwrap();
+        let mut space = AddressSpace::new_user(&no_heap).expect("a PML4 frame");
+        let at = 0x1000_0000u64;
+        space
+            .map_object(VirtAddr::new(at), &x, Access::ReadWrite)
+            .expect("room for one record");
+        let state = |space: &AddressSpace| range_state(space, at, 8, &[&x, &y]);
+        let before = state(&space);
+        assert_eq!(before.1, [(1, 1), (0, 0)]);
+        // The job's cap is full: no record more.
+        let rest = KERNEL_BYTES_MIN - no_heap.usage().kernel_bytes;
+        let fill = Job::charge(&no_heap, ChargeKind::KernelBytes, rest).unwrap();
+        let held = heap::held(&no_heap);
+        // The middle of the mapping unmapped: the part after it needs a record.
+        assert_eq!(
+            space.unmap_range(at + PAGE_SIZE, PAGE_SIZE).err(),
+            Some(Error::NoMemory)
+        );
+        // The middle protected: the parts that stay writable need one each.
+        assert_eq!(
+            space.protect_range(at + PAGE_SIZE, PAGE_SIZE),
+            Err(Error::NoMemory)
+        );
+        // A new mapping needs its own, over the old one or beside it.
+        for (to, replace) in [(at + PAGE_SIZE, true), (at + 4 * PAGE_SIZE, false)] {
+            assert_eq!(
+                space.map_range(to, &y, 0, 1, Access::Read, replace).err(),
+                Some(Error::NoMemory),
+                "at {to:#x}"
+            );
+        }
+        assert!(state(&space) == before);
+        assert_eq!(heap::held(&no_heap), held);
+        // What needs no record still works, with the cap full: the end of the mapping
+        // unmapped (its record is shortened), the rest protected whole.
+        drop(space.unmap_range(at + 3 * PAGE_SIZE, PAGE_SIZE).unwrap());
+        assert_eq!(space.protect_range(at, 3 * PAGE_SIZE), Ok(()));
+        assert_eq!(state(&space).1, [(1, 0), (0, 0)]);
+        drop(fill);
+
+        // With room for the first record a call makes and not for the second (the test hook
+        // of `record`): what the first one counted is given up again.
+        let at = 0x2000_0000u64;
+        space
+            .map_object(VirtAddr::new(at), &y, Access::ReadWrite)
+            .expect("room");
+        let state = |space: &AddressSpace| range_state(space, at, 4, &[&x, &y]);
+        let before = state(&space);
+        assert_eq!(before.1, [(1, 0), (1, 1)]);
+        RECORDS_LEFT.store(1, Ordering::SeqCst);
+        let protect = space.protect_range(at + PAGE_SIZE, PAGE_SIZE);
+        RECORDS_LEFT.store(1, Ordering::SeqCst);
+        let replaced = space
+            .map_range(at + PAGE_SIZE, &x, 0, 1, Access::Read, true)
+            .err();
+        RECORDS_LEFT.store(u64::MAX, Ordering::SeqCst);
+        assert_eq!(
+            (protect, replaced),
+            (Err(Error::NoMemory), Some(Error::NoMemory))
+        );
+        assert!(state(&space) == before);
+        // The records are whole: the same calls go through now, and leave what they should.
+        assert_eq!(space.protect_range(at + PAGE_SIZE, PAGE_SIZE), Ok(()));
+        assert_eq!(state(&space).1, [(1, 0), (3, 2)]);
+        drop(
+            space
+                .map_range(at + PAGE_SIZE, &x, 0, 1, Access::Read, true)
+                .unwrap(),
+        );
+        assert_eq!(state(&space).1, [(2, 0), (2, 2)]);
+        drop(space);
+        assert_eq!((x.mappings(), y.mappings()), (0, 0));
+        assert_eq!(no_heap.usage(), JobLimits::default());
+
+        // No room for a page table: the range reaches over a 2 MiB boundary, into a stretch
+        // with no table yet. The page it would have replaced stays.
+        let tight = Job::new_child(
+            &Job::root(),
+            JobLimits {
+                frames: 4,
+                ..JobLimits::UNLIMITED
+            },
+            false,
+        )
+        .unwrap();
+        let mut space = AddressSpace::new_user(&tight).expect("a PML4 frame");
+        let at = 0x1F_E000u64;
+        let two = x.slice(&owner, 0, 2 * PAGE_SIZE).expect("room");
+        space
+            .map_object(VirtAddr::new(at), &two, Access::Read)
+            .expect("frames for three tables");
+        let state = |space: &AddressSpace| range_state(space, at, 4, &[&x, &y]);
+        let before = state(&space);
+        for replace in [true, false] {
+            assert_eq!(
+                space
+                    .map_range(at + PAGE_SIZE, &y, 0, 2, Access::ReadWrite, replace)
+                    .err(),
+                Some(if replace {
+                    Error::NoMemory
+                } else {
+                    Error::Invalid
+                })
+            );
+        }
+        assert_eq!(
+            space
+                .map_range(at + 2 * PAGE_SIZE, &y, 0, 1, Access::Read, false)
+                .err(),
+            Some(Error::NoMemory)
+        );
+        assert!(state(&space) == before);
+        assert_eq!(tight.usage().frames, 4);
+        drop(space);
+        drop(two);
+        assert_eq!(tight.usage(), JobLimits::default());
+        assert_eq!(owner.usage().frames, 8);
+    });
+
+    ktest!(range_records_count_by_their_own_access, {
+        // Each record of a cut mapping is one mapping of its object, counted by its own
+        // access (invariants M5, M6, M13), and a new record is checked against the counts as
+        // they are before anything is taken out: the object is never writable and executable
+        // at once, in any order of calls.
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
+        let x = MemoryObject::create(&job, 4 * PAGE_SIZE).expect("room");
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
+        let at = 0x1000_0000u64;
+        let other = 0x2000_0000u64;
+        let counts = |x: &Arc<MemoryObject>| (x.mappings(), x.writable());
+        let state = |space: &AddressSpace| range_state(space, at, 4, &[&x]);
+        space
+            .map_object(VirtAddr::new(at), &x, Access::ReadWrite)
+            .expect("room");
+        assert_eq!(counts(&x), (1, 1));
+        // The second page out: two records, both writable.
+        drop(space.unmap_range(at + PAGE_SIZE, PAGE_SIZE).unwrap());
+        assert_eq!(counts(&x), (2, 2));
+        assert_eq!(
+            state(&space).0,
+            [
+                Some((x.frame(0), true)),
+                None,
+                Some((x.frame(2), true)),
+                Some((x.frame(3), true))
+            ]
+        );
+        // Writable somewhere: not executable anywhere, in the hole or over all of it. The
+        // records a replacement would take out still count against it.
+        let before = state(&space);
+        for (start, first, pages, replace) in [
+            (at + PAGE_SIZE, 1, 1, false),
+            (other, 0, 4, false),
+            (at, 0, 4, true),
+        ] {
+            assert_eq!(
+                space
+                    .map_range(start, &x, first, pages, Access::ReadExecute, replace)
+                    .err(),
+                Some(Error::Invalid),
+                "at {start:#x}"
+            );
+        }
+        assert!(state(&space) == before);
+        // Protected record by record: the count follows each.
+        assert_eq!(space.protect_range(at, PAGE_SIZE), Ok(()));
+        assert_eq!(counts(&x), (2, 1));
+        assert_eq!(
+            space
+                .map_range(at + PAGE_SIZE, &x, 1, 1, Access::ReadExecute, false)
+                .err(),
+            Some(Error::Invalid)
+        );
+        // Half of the second record: it is cut, and the half that stays writable counts.
+        assert_eq!(space.protect_range(at + 2 * PAGE_SIZE, PAGE_SIZE), Ok(()));
+        assert_eq!(counts(&x), (3, 1));
+        assert_eq!(space.protect_range(at + 3 * PAGE_SIZE, PAGE_SIZE), Ok(()));
+        assert_eq!(counts(&x), (3, 0));
+        // Written by nobody now: executable, in the hole.
+        drop(
+            space
+                .map_range(at + PAGE_SIZE, &x, 1, 1, Access::ReadExecute, false)
+                .unwrap(),
+        );
+        assert_eq!(counts(&x), (4, 0));
+        let (frame, flags) = space.translate(VirtAddr::new(at + PAGE_SIZE)).unwrap();
+        assert_eq!(frame, x.frame(1));
+        assert!(!flags.intersects(PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE));
+        // Executable somewhere: not writable anywhere, not even in place of the executable
+        // record itself in one call.
+        let before = state(&space);
+        for (start, first, replace) in [(other, 0, false), (at, 0, true), (at + PAGE_SIZE, 1, true)]
+        {
+            assert_eq!(
+                space
+                    .map_range(start, &x, first, 1, Access::ReadWrite, replace)
+                    .err(),
+                Some(Error::Invalid),
+                "at {start:#x}"
+            );
+        }
+        assert!(state(&space) == before);
+        assert_eq!(counts(&x), (4, 0));
+        // The executable page unmapped: writable again, as a new mapping.
+        drop(space.unmap_range(at + PAGE_SIZE, PAGE_SIZE).unwrap());
+        drop(
+            space
+                .map_range(at + PAGE_SIZE, &x, 1, 1, Access::ReadWrite, false)
+                .unwrap(),
+        );
+        assert_eq!(counts(&x), (4, 1));
+        // The old call takes the record that starts at its address, and only that one.
+        assert_eq!(
+            space
+                .unmap_object(VirtAddr::new(at + 3 * PAGE_SIZE))
+                .ok()
+                .map(|o| Arc::ptr_eq(&o, &x)),
+            Some(true)
+        );
+        assert_eq!(counts(&x), (3, 1));
+        assert_eq!(
+            state(&space).0,
+            [
+                Some((x.frame(0), false)),
+                Some((x.frame(1), true)),
+                Some((x.frame(2), false)),
+                None
+            ]
+        );
+        drop(space);
+        assert_eq!(counts(&x), (0, 0));
+        drop(x);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(range_calls_leave_loaded_pages, {
+        // To every range call a page the program was loaded with is out of reach, whether
+        // the address space owns it (`map_new`) or the loader mapped it from an object with a
+        // record of its own (`map_loaded`, amendment A1): never replaced, never unmapped,
+        // never cut; `protect_range` takes write from the first kind and finds none to take
+        // from the second. And a fill-on-touch record goes whole or not at all.
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
+        let image = MemoryObject::create(&job, 4 * PAGE_SIZE).expect("room");
+        let other = MemoryObject::create(&job, 4 * PAGE_SIZE).expect("room");
+        let stack = MemoryObject::create_on_touch(&job, 4 * PAGE_SIZE).expect("room");
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
+        let user_rw = PageTableFlags::PRESENT
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::NO_EXECUTE;
+        // The loader's own page, its record (pages 1 and 2 of the image) right after it, a
+        // free page, a mapping of the program's own, and a fill-on-touch mapping.
+        let own = 0x1000_0000u64;
+        let loaded = own + PAGE_SIZE;
+        let mine = own + 4 * PAGE_SIZE;
+        let touch = 0x2000_0000u64;
+        let own_frame = space.map_new(VirtAddr::new(own), user_rw).expect("room");
+        space
+            .map_loaded(loaded, &image, 1, 2, Access::ReadExecute)
+            .expect("room");
+        space
+            .map_object(VirtAddr::new(mine), &other, Access::ReadWrite)
+            .expect("room");
+        space
+            .map_object(VirtAddr::new(touch), &stack, Access::ReadWrite)
+            .expect("room");
+        space.fill(VirtAddr::new(touch + PAGE_SIZE), true).unwrap();
+        let state = |space: &AddressSpace| {
+            (
+                range_state(space, own, 8, &[&image, &other, &stack]),
+                range_state(space, touch, 4, &[]).0,
+            )
+        };
+        let before = state(&space);
+        assert_eq!(before.0.1, [(1, 0), (1, 1), (1, 1)]);
+        assert_eq!(
+            before.0.0[..4],
+            [
+                Some((own_frame, true)),
+                Some((image.frame(1), false)),
+                Some((image.frame(2), false)),
+                None
+            ]
+        );
+        // Every range that holds a page of either kind, alone or with the program's own
+        // mapping; and every part of the fill-on-touch mapping.
+        let refused = [
+            (own, 1),
+            (loaded, 1),
+            (loaded + PAGE_SIZE, 1),
+            (loaded, 2),
+            (own, 3),
+            (own - PAGE_SIZE, 2),
+            (loaded + PAGE_SIZE, 2),
+            (loaded + PAGE_SIZE, 4),
+            (own, 8),
+            (touch, 1),
+            (touch + PAGE_SIZE, 1),
+            (touch + PAGE_SIZE, 3),
+            (touch - PAGE_SIZE, 2),
+            (touch + 3 * PAGE_SIZE, 2),
+        ];
+        for (start, pages) in refused {
+            let len = pages * PAGE_SIZE;
+            assert_eq!(
+                space.unmap_range(start, len).err(),
+                Some(Error::Invalid),
+                "unmap {start:#x}+{pages}"
+            );
+            if pages <= 4 {
+                for replace in [true, false] {
+                    assert_eq!(
+                        space
+                            .map_range(start, &other, 0, pages, Access::Read, replace)
+                            .err(),
+                        Some(Error::Invalid),
+                        "map {start:#x}+{pages}, replace {replace}"
+                    );
+                }
+            }
+        }
+        // The old call takes neither: no record of the program's own starts there.
+        for start in [own, loaded] {
+            assert_eq!(
+                space.unmap_object(VirtAddr::new(start)).err(),
+                Some(UnmapError::NotMapped)
+            );
+        }
+        // Nor is any part of a fill-on-touch mapping protected, or a page that is not there.
+        for (start, pages) in [(touch, 4), (touch + PAGE_SIZE, 1), (own, 4), (loaded, 3)] {
+            assert_eq!(
+                space.protect_range(start, pages * PAGE_SIZE),
+                Err(Error::Invalid),
+                "protect {start:#x}+{pages}"
+            );
+        }
+        assert!(state(&space) == before);
+        // The loader's record has no write to lose: 0, and it is not cut (still one record).
+        assert_eq!(space.protect_range(loaded + PAGE_SIZE, PAGE_SIZE), Ok(()));
+        assert_eq!(space.protect_range(loaded, 2 * PAGE_SIZE), Ok(()));
+        assert!(state(&space) == before);
+        // The address space's own page loses write, with the record after it unchanged.
+        assert_eq!(space.protect_range(own, 3 * PAGE_SIZE), Ok(()));
+        let after = state(&space);
+        assert_eq!(after.0.0[0], Some((own_frame, false)));
+        assert_eq!(
+            (&after.0.0[1..], &after.0.1, &after.1),
+            (&before.0.0[1..], &before.0.1, &before.1)
+        );
+        // What is the program's own goes: its mapping, and the fill-on-touch one whole,
+        // with the free addresses around them.
+        drop(space.unmap_range(mine - PAGE_SIZE, 5 * PAGE_SIZE).unwrap());
+        drop(space.unmap_range(touch - PAGE_SIZE, 6 * PAGE_SIZE).unwrap());
+        assert_eq!(
+            range_state(&space, own, 8, &[&image, &other, &stack]).1,
+            [(1, 0), (0, 0), (0, 0)]
+        );
+        assert_eq!(space.translate(VirtAddr::new(touch + PAGE_SIZE)), None);
+        drop(space);
+        drop((image, other, stack));
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    /// What [`killed_ranger`] saw: the errors of its calls, how many pages of its range
+    /// were mapped after each, and how the object was counted.
+    type RangeOutcome = (Option<Error>, usize, usize);
+    static KILLED_RANGE: IrqSpinLock<Option<[RangeOutcome; 5]>> = IrqSpinLock::new(None);
+    static KILLED_RANGE_CLEAN: AtomicU64 = AtomicU64::new(0);
+
+    fn killed_ranger() {
+        const PAGES: u64 = 2048;
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
+        // Device memory far above RAM, below MAXPHYADDR (at least 36 bits).
+        let object = MemoryObject::create_physical(&job, 0xE_4000_0000, PAGES * PAGE_SIZE)
+            .expect("a free range");
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
+        let at = 0x1000_0000u64;
+        let left = |space: &AddressSpace| {
+            (0..PAGES)
+                .filter(|i| space.translate(VirtAddr::new(at + i * PAGE_SIZE)).is_some())
+                .count()
+        };
+        let mut outcome = [(None, 0, 0); 5];
+        // Killed while page 700 goes in, with nothing to replace: what went in comes out.
+        KILL_MAP_AT.store(700, Ordering::SeqCst);
+        let result = space.map_range(at, &object, 0, PAGES, Access::Read, false);
+        KILL_MAP_AT.store(u64::MAX, Ordering::SeqCst);
+        outcome[0] = (result.err(), left(&space), object.mappings());
+        // Already killed: every call stops in its checks, before it changes anything.
+        let result = space.map_range(at, &object, 0, PAGES, Access::Read, true);
+        outcome[1] = (result.err(), left(&space), object.mappings());
+        let result = space.unmap_range(at, PAGES * PAGE_SIZE);
+        outcome[2] = (result.err(), left(&space), object.mappings());
+        let result = space.protect_range(at, PAGE_SIZE);
+        outcome[3] = (result.err(), left(&space), object.mappings());
+        let result = space.map_range(at, &object, 0, 1, Access::Read, false);
+        outcome[4] = (result.err(), left(&space), object.mappings());
+        *KILLED_RANGE.lock() = Some(outcome);
+        drop((space, object));
+        let clean = job.usage() == JobLimits::default();
+        KILLED_RANGE_CLEAN.store(u64::from(clean) + 1, Ordering::SeqCst);
+    }
+
+    /// What [`killed_replacer`] saw: its call's result, how many pages of the range were
+    /// the new mapping's after it, and how the two objects were counted.
+    static KILLED_REPLACE: IrqSpinLock<Option<(bool, usize, [usize; 2])>> = IrqSpinLock::new(None);
+
+    fn killed_replacer() {
+        const PAGES: u64 = 2048;
+        let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).unwrap();
+        let old = MemoryObject::create_physical(&job, 0xE_8000_0000, PAGES * PAGE_SIZE)
+            .expect("a free range");
+        let new = MemoryObject::create_physical(&job, 0xE_C000_0000, PAGES * PAGE_SIZE)
+            .expect("a free range");
+        let mut space = AddressSpace::new_user(&job).expect("a PML4 frame");
+        let at = 0x1000_0000u64;
+        space
+            .map_object(VirtAddr::new(at), &old, Access::Read)
+            .expect("room");
+        // Killed while page 700 of a replacement goes in: it runs to its end.
+        KILL_MAP_AT.store(700, Ordering::SeqCst);
+        let result = space.map_range(at, &new, 0, PAGES, Access::Read, true);
+        KILL_MAP_AT.store(u64::MAX, Ordering::SeqCst);
+        let ok = result.is_ok();
+        // With the address-space lock released, in a system call.
+        drop(result);
+        let replaced = (0..PAGES)
+            .filter(|&i| {
+                space
+                    .translate(VirtAddr::new(at + i * PAGE_SIZE))
+                    .is_some_and(|(frame, _)| frame == new.frame(i))
+            })
+            .count();
+        *KILLED_REPLACE.lock() = Some((ok, replaced, [old.mappings(), new.mappings()]));
+        drop((space, old, new));
+    }
+
+    ktest!(range_calls_stop_when_killed, {
+        // A kill reaches a range call in the walks it makes before it changes anything, and,
+        // when it replaces nothing, while its pages go in (L6.8): those come out again, are
+        // shot down, and nothing stays counted. A killed thread's later calls stop at their
+        // first check.
+        let id = crate::sched::spawn_kernel(killed_ranger, "killed-ranger").expect("a thread");
+        crate::sched::join_within(id, 60_000_000_000);
+        let outcome = KILLED_RANGE.lock().take().expect("the thread reported");
+        assert_eq!(outcome, [(Some(wait::KILLED), 0, 0); 5]);
+        assert_eq!(
+            KILLED_RANGE_CLEAN.load(Ordering::SeqCst),
+            2,
+            "the job is clean"
+        );
+        // A replacement that has begun is never left half done: every page is the new
+        // object's, and the old mapping is gone whole.
+        let id = crate::sched::spawn_kernel(killed_replacer, "killed-replacer").expect("a thread");
+        crate::sched::join_within(id, 60_000_000_000);
+        let outcome = KILLED_REPLACE.lock().take().expect("the thread reported");
+        assert_eq!(outcome, (true, 2048, [0, 1]));
     });
 
     ktest!(user_space_shares_kernel_half, {

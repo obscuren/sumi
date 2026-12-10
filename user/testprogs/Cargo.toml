@@ -63,6 +63,18 @@ test = false
 bench = false
 
 [[bin]]
+name = "range_rules"
+path = "src/bin/range_rules.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "range_race"
+path = "src/bin/range_race.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "touch_hog"
 path = "src/bin/touch_hog.rs"
 test = false

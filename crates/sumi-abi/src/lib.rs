@@ -138,9 +138,12 @@ pub const SYS_VMO_READ: u64 = 16;
 /// `Invalid` for `MAP_EXEC` while the object is pinned for DMA ([`SYS_DMA_PIN`]), or if it is
 /// physical; `NoMemory` if the caller's job has no room.
 pub const SYS_VMO_MAP: u64 = 17;
-/// `vmo_unmap(addr)`: removes the whole memory-object mapping that starts at `addr` from the
-/// caller's address space. Returns 0. `Invalid` if no mapping starts at `addr` (an address
-/// inside a mapping, or a page the program was loaded with, is not one).
+/// `vmo_unmap(addr)`: removes the memory-object mapping that starts at `addr` from the
+/// caller's address space, whole: a mapping as [`SYS_VMO_MAP`] or [`SYS_VMO_MAP_RANGE`] made
+/// it, or the part of one that starts at `addr` after a range call ([`SYS_VM_UNMAP`], a
+/// replacing [`SYS_VMO_MAP_RANGE`], [`SYS_VM_PROTECT`]) cut it. Returns 0. `Invalid` if no
+/// mapping starts at `addr` (an address inside a mapping is not one), or if what starts there
+/// was mapped by the loader (the pages the program was loaded with are never unmapped).
 pub const SYS_VMO_UNMAP: u64 = 18;
 /// `spawn(args: *const SpawnArgs)`: starts a new process from the ELF image held in the memory
 /// object `args.elf_vmo`, in the job `args.job`. Returns the new process's id and writes a
@@ -849,6 +852,77 @@ pub const SYS_VM_GIVE_BACK: u64 = 72;
 /// ([`SYS_MMIO_CREATE`]) or the framebuffer's ([`SYS_FRAMEBUFFER_CLAIM`]); `NoMemory` if the
 /// caller's job (or handle table) has no room for the record.
 pub const SYS_VMO_SLICE: u64 = 73;
+/// `vmo_map_range(h, addr, offset, len, flags)`: maps the pages `offset..offset + len` of the
+/// memory object `h` at `addr` in the caller's address space, readable, plus writable for
+/// [`MAP_WRITE`] or executable for [`MAP_EXEC`]. Returns 0. The mapping keeps the object
+/// alive (the whole object, with all its frames) until its last page is unmapped or
+/// replaced, also after `h` is closed. Its record is charged to the caller's job, and so are
+/// page tables made for it.
+///
+/// With [`MAP_REPLACE`] the pages of memory-object mappings that lie in `addr..addr + len`
+/// are unmapped first, as [`SYS_VM_UNMAP`] would, in the same step: no thread of the process
+/// ever finds a page of the range missing in between, and once the call returns no thread,
+/// on any core, still reaches an old page. Addresses of the range that hold nothing are
+/// simply mapped. Without it a range that holds any mapped page is `Invalid`.
+///
+/// What a program was loaded with is never replaced: a range that touches a page the loader
+/// made (the program's own segments, a library the loader mapped) is `Invalid`, with or
+/// without `MAP_REPLACE`. A fill-on-touch object ([`SYS_VMO_CREATE_ON_TOUCH`]) is mapped
+/// whole or not at all (`offset` 0 and `len` its size), and a mapping of one is replaced
+/// whole or not at all: a range that holds only part of one is `Invalid`.
+///
+/// Errors, in this order: for `h` `BadHandle` or `WrongType`; `Invalid` for unknown flag bits,
+/// for `MAP_WRITE | MAP_EXEC` (W^X: never both) and for `MAP_EXEC` on a fill-on-touch object;
+/// `AccessDenied` unless `h` has [`rights::MAP`], plus [`rights::WRITE`] for `MAP_WRITE` and
+/// [`rights::EXECUTE`] for `MAP_EXEC` (the rights [`SYS_VMO_MAP`] asks); `Invalid` if `addr`,
+/// `offset` or `len` is not a multiple of 4096, `len` is 0, `addr + len` overflows or passes
+/// the top of user space, `offset + len` overflows or passes the object's size, or the
+/// object is fill-on-touch and the range is not all of it; `Invalid` if the range holds a
+/// mapped page and `MAP_REPLACE` is not set, touches a page the loader made, or holds part
+/// of a fill-on-touch mapping; `Invalid` if the object would be writable and executable at
+/// once (as for [`SYS_VMO_MAP`]: the mappings being replaced still count), or is a slice or
+/// physical and the flags ask what it never allows; `NoMemory` if the caller's job has no
+/// room for a record or a page table. On any error nothing is mapped and nothing unmapped
+/// (page tables made on the way stay with the address space).
+pub const SYS_VMO_MAP_RANGE: u64 = 74;
+/// `vm_unmap(addr, len)`: takes the pages of `addr..addr + len` out of every memory-object
+/// mapping of the caller's address space. A mapping that lies partly in the range keeps its
+/// other pages (it is cut: one that held the range in its middle becomes two). Addresses of
+/// the range that hold nothing are no error, so unmapping a range twice is harmless.
+/// Returns 0. Once the call returns no thread of the process, on any core, still reaches
+/// the pages; a touch of the range is a fault.
+///
+/// The object behind a mapping lives until its last mapped page and its last handle are
+/// gone, with all its frames: unmapping part of an object's mapping frees none of them.
+///
+/// `Invalid`, and nothing changed, if `addr` or `len` is not a multiple of 4096, `len` is 0,
+/// `addr + len` overflows or passes the top of user space, the range touches a page the
+/// loader made (the program's own segments, a library the loader mapped), or it holds part
+/// of a mapping of a fill-on-touch object (a stack is one; all of such a mapping is fine).
+/// `NoMemory`, and nothing changed, if a mapping must be cut in two and the caller's job has
+/// no room for the second record. Needs no handle: the range is the caller's own memory.
+pub const SYS_VM_UNMAP: u64 = 75;
+/// `vm_protect(addr, len)`: every page of `addr..addr + len` in the caller's address space
+/// loses write, for good. A page that was writable is read-only from then on; a read-only or
+/// an executable page stays as it is (an executable page is never writable). Returns 0. Once
+/// the call returns no thread of the process, on any core, can still write the range: a
+/// write there is a fault. A mapping that lies partly in the range is cut, and the part made
+/// read-only no longer counts as a writable mapping of its object.
+///
+/// Protection only goes down. No call adds a right to a mapped page: a page that was made
+/// read-only is writable again only as a new mapping of an object ([`SYS_VMO_MAP_RANGE`]
+/// with [`MAP_REPLACE`], which needs [`rights::WRITE`] on the object's handle and is never
+/// allowed over a page the loader made), and a page that was ever writable is never made
+/// executable, since [`rights::EXECUTE`] exists only on objects that never had
+/// [`rights::WRITE`].
+///
+/// `Invalid`, and nothing changed, unless `addr` and `len` are multiples of 4096, `len` is
+/// not 0, the range lies in user space, every page of it is mapped (a page the program was
+/// loaded with, or a page of a memory-object mapping) and none of it lies in a mapping of a
+/// fill-on-touch object (a stack is one). `NoMemory`, and nothing changed, if a mapping must
+/// be cut and the caller's job has no room for the new records (at most two). Needs no
+/// handle: the range is the caller's own memory, and the call only takes a right away.
+pub const SYS_VM_PROTECT: u64 = 76;
 
 /// The rights of the handle [`SYS_VMO_CREATE_ON_TOUCH`] returns: never [`rights::TRANSFER`],
 /// never [`rights::EXECUTE`].
@@ -984,6 +1058,9 @@ pub mod layout {
 pub const MAP_WRITE: u64 = 1;
 /// `vmo_map` flag: map executable (needs [`rights::EXECUTE`]). Never with [`MAP_WRITE`].
 pub const MAP_EXEC: u64 = 2;
+/// `vmo_map_range` flag ([`SYS_VMO_MAP_RANGE`] only; `Invalid` for `vmo_map`): first unmap
+/// the pages of memory-object mappings that lie in the range. Never a page the loader made.
+pub const MAP_REPLACE: u64 = 4;
 
 /// Largest `len` accepted by `debug_write`.
 pub const DEBUG_WRITE_MAX: usize = 4096;
@@ -3044,6 +3121,17 @@ mod tests {
         assert_eq!(VMO_SLICE_RIGHTS & rights::WRITE, 0);
         assert_eq!(SYSIMAGE_RIGHTS, VMO_SLICE_RIGHTS);
         assert_eq!(SYSIMAGE_RIGHTS & rights::WRITE, 0);
+    }
+
+    /// Phase 7.7: the range calls' numbers and the replace flag, a bit of its own beside
+    /// the two access flags.
+    #[test]
+    fn range_numbers_are_stable() {
+        assert_eq!(
+            (SYS_VMO_MAP_RANGE, SYS_VM_UNMAP, SYS_VM_PROTECT),
+            (74, 75, 76)
+        );
+        assert_eq!((MAP_WRITE, MAP_EXEC, MAP_REPLACE), (1, 2, 4));
     }
 
     /// Invariant M9: the zones of a program's address space never overlap, wherever the

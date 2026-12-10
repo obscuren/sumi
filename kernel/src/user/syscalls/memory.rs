@@ -4,8 +4,8 @@
 use alloc::sync::Arc;
 
 use sumi_abi::{
-    Error, FRAMEBUFFER_MEMORY_RIGHTS, FramebufferInfo, Handle, MAP_EXEC, MAP_WRITE, QUOTA_RIGHTS,
-    VMO_SLICE_RIGHTS, rights,
+    Error, FRAMEBUFFER_MEMORY_RIGHTS, FramebufferInfo, Handle, MAP_EXEC, MAP_REPLACE, MAP_WRITE,
+    QUOTA_RIGHTS, VMO_SLICE_RIGHTS, rights,
 };
 use sumi_elf::USER_TOP;
 use x86_64::VirtAddr;
@@ -265,18 +265,7 @@ pub(super) fn vmo_map(h: u64, addr: u64, flags: u64) -> Result<u64, Error> {
     let Object::Memory(vmo) = object else {
         return Err(Error::WrongType);
     };
-    let (access, required) = match flags {
-        0 => (Access::Read, rights::MAP),
-        MAP_WRITE => (Access::ReadWrite, rights::MAP | rights::WRITE),
-        MAP_EXEC => (Access::ReadExecute, rights::MAP | rights::EXECUTE),
-        _ => return Err(Error::Invalid),
-    };
-    if access == Access::ReadExecute && vmo.is_on_touch() {
-        return Err(Error::Invalid);
-    }
-    if have & required != required {
-        return Err(Error::AccessDenied);
-    }
+    let access = map_access(&vmo, have, flags)?;
     if !addr.is_multiple_of(4096) {
         return Err(Error::Invalid);
     }
@@ -302,8 +291,117 @@ pub(super) fn vmo_map(h: u64, addr: u64, flags: u64) -> Result<u64, Error> {
     }
 }
 
+/// What `flags` (of `vmo_map`, or of `vmo_map_range` without `MAP_REPLACE`) ask of a mapping
+/// of `vmo` through a handle with the rights `have`, in the order both calls check:
+/// `Invalid` for unknown bits and for `MAP_WRITE | MAP_EXEC`, whatever the rights, and for
+/// `MAP_EXEC` on a fill-on-touch object (never executable: invariant M8); then
+/// `AccessDenied` without `MAP`, plus `WRITE` for `MAP_WRITE` or `EXECUTE` for `MAP_EXEC`.
+fn map_access(vmo: &MemoryObject, have: u32, flags: u64) -> Result<Access, Error> {
+    let (access, required) = match flags {
+        0 => (Access::Read, rights::MAP),
+        MAP_WRITE => (Access::ReadWrite, rights::MAP | rights::WRITE),
+        MAP_EXEC => (Access::ReadExecute, rights::MAP | rights::EXECUTE),
+        _ => return Err(Error::Invalid),
+    };
+    if access == Access::ReadExecute && vmo.is_on_touch() {
+        return Err(Error::Invalid);
+    }
+    if have & required != required {
+        return Err(Error::AccessDenied);
+    }
+    Ok(access)
+}
+
+/// `vmo_map_range(h, addr, offset, len, flags)`: maps the pages `offset..offset + len` of
+/// the memory object `h` at `addr` in the caller's address space
+/// ([`AddressSpace::map_range`](crate::mm::vmm::AddressSpace::map_range), invariant M13).
+/// With `MAP_REPLACE` the pages of the caller's own mappings in the range are unmapped
+/// first, in the same hold of the address-space lock. Returns 0.
+///
+/// Order of checks: `h` (`BadHandle`, `WrongType`); `flags` and the rights, exactly as
+/// `vmo_map` checks them ([`map_access`]: `MAP_REPLACE` aside, which asks no right of its
+/// own, since it takes away only what the caller mapped and could unmap); then `Invalid`
+/// for `addr`, `offset` or `len` not a multiple of 4096, `len` 0, a range that does not lie
+/// in user space or inside the object, and part of a fill-on-touch object (mapped whole or
+/// not at all); then, under the lock, `Invalid` for what is at the addresses (without
+/// `MAP_REPLACE`, any mapped page; with it, a page the program was loaded with or part of a
+/// fill-on-touch mapping) and for an object writable and executable at once (as `vmo_map`);
+/// then `NoMemory` (a record or a page table the job cannot pay). Whatever the error,
+/// nothing has changed.
+pub(super) fn vmo_map_range(
+    h: u64,
+    addr: u64,
+    offset: u64,
+    len: u64,
+    flags: u64,
+) -> Result<u64, Error> {
+    let h = handle_arg(h)?;
+    let process = sched::current_process().ok_or(Error::BadHandle)?;
+    // As in `vmo_map`: the flags come between the type and the rights.
+    let (object, have) = process.handles.lock().get(h, 0)?;
+    let Object::Memory(vmo) = object else {
+        return Err(Error::WrongType);
+    };
+    let access = map_access(&vmo, have, flags & !MAP_REPLACE)?;
+    if !offset.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE) {
+        return Err(Error::Invalid);
+    }
+    match offset.checked_add(len) {
+        Some(end) if end <= vmo.size() => {}
+        _ => return Err(Error::Invalid),
+    }
+    // The address space checks `addr` and the range in user space, an empty range, a
+    // fill-on-touch object mapped in part, and what is there.
+    let removed = process.space().map_range(
+        addr,
+        &vmo,
+        offset / PAGE_SIZE,
+        len / PAGE_SIZE,
+        access,
+        flags & MAP_REPLACE != 0,
+    )?;
+    // After the lock is released: a record replaced may hold its object's last reference.
+    drop(removed);
+    drop(vmo);
+    Ok(0)
+}
+
+/// `vm_unmap(addr, len)`: takes the pages of `addr..addr + len` out of every memory-object
+/// mapping of the caller's own
+/// ([`AddressSpace::unmap_range`](crate::mm::vmm::AddressSpace::unmap_range), invariant
+/// M13); pages of the range that nothing maps are no error. Returns 0. `Invalid`, with
+/// nothing changed, if the range is not page aligned, is empty, does not lie in user space,
+/// holds a page the program was loaded with, or holds part of a fill-on-touch mapping and
+/// not all of it; `NoMemory`, with nothing changed, if the job has no room for the record
+/// of what is left of a mapping the range lies inside. Needs no handle: the range is the
+/// caller's own memory, and only what the caller mapped is taken.
+pub(super) fn vm_unmap(addr: u64, len: u64) -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::Invalid)?;
+    let removed = process.space().unmap_range(addr, len)?;
+    // After the lock is released: a record may hold its object's last reference.
+    drop(removed);
+    Ok(0)
+}
+
+/// `vm_protect(addr, len)`: takes write away from every page of `addr..addr + len` of the
+/// caller's address space, for good
+/// ([`AddressSpace::protect_range`](crate::mm::vmm::AddressSpace::protect_range), invariant
+/// M14); read and execute stay. Returns 0. `Invalid`, with nothing changed, unless the range
+/// is page aligned, not empty and in user space, every page of it is mapped, and none lies
+/// in a fill-on-touch mapping; `NoMemory`, with nothing changed, if the job has no room for
+/// the record of a part that stays writable. Needs no handle and no right: it only takes
+/// away, from the caller's own memory. No call gives write back.
+pub(super) fn vm_protect(addr: u64, len: u64) -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::Invalid)?;
+    process.space().protect_range(addr, len)?;
+    Ok(0)
+}
+
 /// `vmo_unmap(addr)`: removes the memory-object mapping that starts at `addr` from the
-/// caller's address space. Returns 0; `Invalid` if no mapping starts there.
+/// caller's address space: the whole object as `vmo_map` mapped it, the pages
+/// `vmo_map_range` mapped, or the part of either that the range calls left (one record:
+/// invariant M13). Returns 0; `Invalid` if no mapping of the caller's own starts there (a
+/// page the program was loaded with is never unmapped).
 pub(super) fn vmo_unmap(addr: u64) -> Result<u64, Error> {
     let process = sched::current_process().ok_or(Error::Invalid)?;
     let addr = VirtAddr::try_new(addr).map_err(|_| Error::Invalid)?;

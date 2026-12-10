@@ -491,6 +491,20 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        bin: "range_rules",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_RANGE_RULES_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
+        bin: "range_race",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_RANGE_RACE_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
         bin: "touch_hog",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_TOUCH_HOG_ELF"),
