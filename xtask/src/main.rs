@@ -1361,6 +1361,12 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "nsd",
         text: "namespace up",
     },
+    // Phase 7.8 Task 1 (pre-flight A7): `init` logs the root job's usage, the measure of the
+    // room under the root's cap now that the login room line tops out at 4 MiB.
+    qemu::Step::Seen {
+        tag: "init",
+        text: "root job uses ",
+    },
     // Final review I1, re-review N2: a slot a console, each holding a session's start
     // (`logind`'s `make_slots`); failing to make them fails the boot (`LOGIN_BOOT_FAIL_ON`).
     qemu::Step::Seen {

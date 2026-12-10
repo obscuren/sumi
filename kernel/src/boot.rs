@@ -435,7 +435,8 @@ pub fn modules() -> impl Iterator<Item = Module> {
             file.address + hhdm
         };
         // SAFETY: Limine loaded `size` bytes at `address`, mapped through the HHDM (as
-        // executable-and-modules memory) for the whole kernel lifetime; nothing writes them.
+        // executable-and-modules memory) for the whole kernel lifetime; nothing writes them
+        // (`MemoryObject::over_module` zeroes only the rest of a last page, past them).
         let bytes =
             unsafe { core::slice::from_raw_parts(address as *const u8, file.size as usize) };
         Module { path, bytes }

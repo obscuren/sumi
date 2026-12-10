@@ -105,12 +105,14 @@ fn kmain_thread() {
             archive.bytes().len().div_ceil(1024)
         );
         let sysimage = user::sysimage();
-        // Both modules are used in place (phase 7.8): no job pays for their pages, so the
-        // root job's usage here is what the boot took besides them (pre-flight A7: the
-        // measure of what that gave back).
+        // Both modules are used in place (phase 7.8 Task 1): no job pays for their pages, so
+        // the root job's usage here, before `init`, stays 0 (before Task 1 it was the two
+        // copies, exactly these page counts). Their size shows in the root job's cap instead
+        // (`root job: … N frames` above); what the boot and the sessions use, `init` logs
+        // later (`root job uses <u> of its <l> frames, <f> free`).
         kok!(
             tag: "job",
-            "boot modules in place: ramdisk {} pages, system image {} pages; root job uses {} frames",
+            "boot modules in place: ramdisk {} pages, image {} pages, paid by no job ({} used)",
             initrd.page_count(),
             sysimage.page_count(),
             Job::root().usage().frames
