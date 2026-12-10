@@ -79,7 +79,8 @@ fn main() -> i64 {
     identity.ngroups = MAX_GROUPS as u32 + 1;
     check!(
         3,
-        spawn(job, elf, &[], &[], "x", Some(&identity), &[]).map(|_| ()) == Err(Error::Invalid)
+        spawn(job, elf, None, &[], &[], "x", Some(&identity), &[]).map(|_| ())
+            == Err(Error::Invalid)
     );
     // MAX_GROUPS groups is fine.
     identity.ngroups = MAX_GROUPS as u32;
@@ -93,7 +94,7 @@ fn main() -> i64 {
     identity.authority = weak.0;
     check!(
         5,
-        spawn(job, elf, &[], &[], "x", Some(&identity), &[]).map(|_| ())
+        spawn(job, elf, None, &[], &[], "x", Some(&identity), &[]).map(|_| ())
             == Err(Error::AccessDenied)
     );
     0
@@ -116,6 +117,7 @@ fn hello_from(
     let Ok((pid, child)) = spawn(
         job,
         elf,
+        None,
         &[theirs],
         b"peer\0",
         "spawn_as_child",

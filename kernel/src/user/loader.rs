@@ -1,4 +1,5 @@
-//! Loads an ELF executable into a fresh user address space (`user::process` starts it).
+//! Loads an ELF executable into a fresh user address space (`user::process` starts it), and
+//! with it, for a program whose file names one, its run-time linker.
 //!
 //! **Where the image goes** (invariant M9). A position-independent file (`ET_DYN`: everything
 //! Sumi builds) is placed at a random page-aligned base in the image zone
@@ -7,13 +8,52 @@
 //! kernel changes no byte of it: the program's own start code applies its relocations
 //! (`sumi_elf::reloc`, invariant P6). A fixed-address file (`ET_EXEC`) goes where it says,
 //! which must be below every random zone (`EXEC_END`) and above the first page
-//! (`EXEC_START`: address 0 is mapped in no program). A file with an interpreter, or one
-//! asking for a stack over the most, was refused by `sumi_elf` already.
+//! (`EXEC_START`: address 0 is mapped in no program). A file asking for a stack over the
+//! most was refused by `sumi_elf` already.
 //!
-//! Every segment page gets a freshly allocated, zeroed frame into which the file bytes are
-//! copied (so neither alignment of the file offsets nor `memsz > filesz` needs special casing),
-//! mapped user-accessible, writable only if the segment is, and no-execute unless it is
-//! executable.
+//! **The run-time linker** (phase 7.7; invariant B15). A file that names an interpreter (a
+//! `PT_INTERP` header) is loaded together with a second file, its run-time linker, which
+//! whoever starts the program hands in: the kernel never reads the name in the header and
+//! resolves no path. The linker passes every check the program does, must be
+//! position-independent and name no linker itself, and goes to a random base of its own in
+//! a zone of its own (`random_start(INTERP_BASE, r)`, a third random number), so the two
+//! never meet. The first thread then starts at **the linker's** entry point, with the
+//! address of the program's ELF header in memory in `rsi` and the program's entry point in
+//! `rdx` ([`Loaded::linked`]): the linker reads the program's headers there, relocates the
+//! program and itself, and jumps to the program. The kernel builds no auxiliary vector.
+//! Three refusals have a message of their own (`process::prepare` logs them): a file that
+//! names a linker and is given none, a linker that is not such a file, and a program whose
+//! headers lie in no loaded segment (the linker could not read them). A second file given
+//! with a program that names no linker is not read. The main stack's size is the
+//! program's; what the linker's file asks for is ignored.
+//!
+//! **Copied or shared** (invariants M6 and J13). A segment is *copied* unless it can be
+//! shared: every page of it gets a freshly allocated, zeroed frame, charged to the job the
+//! program is loaded for, into which the file bytes are copied (so neither alignment of the
+//! file offsets nor `memsz > filesz` needs special casing). A segment is *shared* (its
+//! pages are the file's own, mapped in place, nothing copied and nothing charged but the
+//! page tables and one mapping record) when all of this holds:
+//!
+//! - the source says its pages may be mapped ([`ElfSource::shared`]: a memory object whose
+//!   handle `spawn` found with `EXECUTE` and `MAP`, so a file of the system image; never a
+//!   byte slice, never an object given without those rights);
+//! - the segment is not writable;
+//! - it has as many bytes in memory as in the file (`memsz == filesz`: nothing of it is
+//!   zero-filled, so no page of it would have to show zeroes where the file has bytes);
+//! - its file offset and its address are congruent modulo the page size (so each of its
+//!   pages is one page of the file).
+//!
+//! Failing any of them it is copied, as is any segment the object will not let be mapped
+//! right now (an executable mapping while the object is mapped writable somewhere, which
+//! only a test build's objects can be). A shared segment's first and last page show the
+//! file's neighbouring bytes, as on Linux. Its mapping record is the loader's
+//! (`AddressSpace::map_loaded`): to the program its pages are pages it was loaded with, as
+//! the copied ones are, so no call unmaps or replaces them, and they are read-only or
+//! executable and never writable (`vm_protect` has nothing to take). The record holds the
+//! object, so the file's pages live as long as any process runs them.
+//!
+//! Either way a page is mapped user-accessible, writable only if the segment is, and
+//! no-execute unless it is executable.
 //!
 //! **The main stack** (invariant M10) is a fill-on-touch memory object (`object::memory`,
 //! invariant M8) of `sumi_elf::main_stack_size` bytes: 8 MiB, or what the file's
@@ -25,25 +65,26 @@
 //! handle: its mapping holds it, so it lives exactly as long as the address space (or until
 //! the program unmaps it).
 //!
-//! The image is read from its source ([`ElfSource`]: a byte slice for the boot modules and the
+//! An image is read from its source ([`ElfSource`]: a byte slice for the boot modules and the
 //! kernel tests, the memory object `spawn` names) where it is needed, never copied whole: the
 //! ELF header first, then the headers it names (at most `sumi_elf::HEADERS_MAX`, 64 KiB, into
-//! a buffer charged to the job the image is loaded for and freed before `load` returns), then
-//! each page's file bytes straight into that page's new frame. The headers are parsed against
-//! the source's length read once (`sumi_elf::parse_headers`), so every later read lies inside
-//! it; a read the source refuses anyway fails the load ([`LoadError::Unreadable`]).
+//! a buffer charged to the job the image is loaded for and freed before the next file's is
+//! read), then each copied page's file bytes straight into that page's new frame. The headers
+//! are parsed against the source's length read once (`sumi_elf::parse_headers`), so every
+//! later read lies inside it; a read the source refuses anyway fails the load
+//! ([`LoadError::Unreadable`]).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use sumi_abi::layout;
+use sumi_abi::{Error, layout};
 use sumi_elf::{EHDR_SIZE, ElfError, ElfImage, ElfKind, Segment};
 use x86_64::structures::paging::PageTableFlags;
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::boot;
 use crate::mm::heap;
-use crate::mm::vmm::{AddressSpace, MapError};
+use crate::mm::vmm::{Access, AddressSpace, MapError};
 use crate::object::job::Job;
 use crate::object::memory::MemoryObject;
 use crate::random;
@@ -73,6 +114,14 @@ pub trait ElfSource {
     /// Fills `dst` with the image's bytes from `offset`. `Unreadable` if the source cannot give
     /// them, a range past its end included; it never reads outside itself.
     fn read(&self, offset: u64, dst: &mut [u8]) -> Result<(), LoadError>;
+
+    /// The memory object that holds the image from its first byte, if the loader may map
+    /// the image's read-only and executable segments straight from its pages instead of
+    /// copying them (see the module docs, "Copied or shared"). `None`, the default: every
+    /// segment is copied.
+    fn shared(&self) -> Option<&Arc<MemoryObject>> {
+        None
+    }
 }
 
 /// A boot module or a kernel test's image, in kernel memory.
@@ -106,33 +155,92 @@ impl ElfSource for MemoryObject {
     }
 }
 
+/// A source by reference is a source (so that a test hands a byte slice in as a run-time
+/// linker's file).
+#[cfg(feature = "ktest")]
+impl<T: ElfSource + ?Sized> ElfSource for &T {
+    fn len(&self) -> u64 {
+        (**self).len()
+    }
+
+    fn read(&self, offset: u64, dst: &mut [u8]) -> Result<(), LoadError> {
+        (**self).read(offset, dst)
+    }
+
+    fn shared(&self) -> Option<&Arc<MemoryObject>> {
+        (**self).shared()
+    }
+}
+
+/// The image `spawn` names through a handle: read as any memory object is, and, if
+/// `share` (the handle holds `EXECUTE` and `MAP`: a file of the system image, a slice of it,
+/// or in a test build an object the test gave the right on), its pages may be mapped into
+/// the program in place of a copy. Only pages that are frames of RAM, all there for the
+/// object's whole life, are: never a fill-on-touch object's.
+pub struct Image<'a> {
+    pub object: &'a Arc<MemoryObject>,
+    pub share: bool,
+}
+
+impl ElfSource for Image<'_> {
+    fn len(&self) -> u64 {
+        self.object.size()
+    }
+
+    fn read(&self, offset: u64, dst: &mut [u8]) -> Result<(), LoadError> {
+        ElfSource::read(&**self.object, offset, dst)
+    }
+
+    fn shared(&self) -> Option<&Arc<MemoryObject>> {
+        Some(self.object).filter(|object| self.share && object.has_all_frames())
+    }
+}
+
 /// A program loaded by [`load`], not started.
 pub struct Loaded {
-    /// Its address space: the image's segments and the main stack's mapping.
+    /// Its address space: the image's segments, its run-time linker's if it has one, and
+    /// the main stack's mapping.
     pub space: AddressSpace,
-    /// Where it starts running: the file's entry point, plus `base`.
+    /// Where it starts running: the entry point of its run-time linker, plus the linker's
+    /// base, if its file names one; else the file's own entry point, plus `base`.
     pub entry: u64,
+    /// What the first thread finds in `rsi` and `rdx`. With a run-time linker: the address
+    /// of the program's ELF header in memory (`base` plus the address of the segment that
+    /// holds the file from its first byte) and the program's entry point (plus `base`).
+    /// Without one: zeros.
+    pub linked: [u64; 2],
     /// The base the image was loaded at: random for a position-independent file, 0 for a
-    /// fixed-address one. `entry` has it added already; the tests read it.
+    /// fixed-address one. The tests read it.
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
     pub base: u64,
+    /// The base its run-time linker was loaded at, if it has one. The tests read it.
+    #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
+    pub linker_base: Option<u64>,
     /// Where the main stack ends: the first thread's stack pointer. Page aligned.
     pub stack_top: u64,
 }
 
-/// Builds the address space for the image `elf` holds (segments and main stack: see the
-/// module docs), charged to `job`, without starting anything. On error nothing is left
-/// allocated or charged.
+/// [`load_linked`] with no run-time linker to give: a file that names one does not load.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code))] // the tests' short form
 pub fn load<S: ElfSource + ?Sized>(job: &Arc<Job>, elf: &S) -> Result<Loaded, LoadError> {
+    load_linked(job, elf, None)
+}
+
+/// Builds the address space for the image `elf` holds (segments and main stack: see the
+/// module docs), charged to `job`, without starting anything. `interp` is the run-time
+/// linker's file, loaded with it if `elf` names one (and not read if it names none). On error
+/// nothing is left allocated or charged.
+pub fn load_linked<S: ElfSource + ?Sized>(
+    job: &Arc<Job>,
+    elf: &S,
+    interp: Option<&dyn ElfSource>,
+) -> Result<Loaded, LoadError> {
     let image = read_headers(job, elf)?;
-    // `parse` guarantees vaddr + memsz <= USER_TOP for every segment, so no sum overflows.
-    let span = image.segments.iter().map(|s| s.vaddr + s.memsz).max();
-    let span = span.unwrap_or(0);
     let limit = match image.kind {
         ElfKind::Exec => layout::EXEC_END,
         ElfKind::Dyn => layout::IMAGE_SPAN_MAX,
     };
-    if span > limit {
+    if span(&image) > limit {
         return Err(LoadError::Elf(ElfError::SegmentNotUser));
     }
     // A fixed-address file names its own addresses: none in the first page, so that address 0
@@ -143,13 +251,38 @@ pub fn load<S: ElfSource + ?Sized>(job: &Arc<Job>, elf: &S) -> Result<Loaded, Lo
     {
         return Err(LoadError::Elf(ElfError::SegmentNotUser));
     }
-    let (r_image, r_stack) = random_pair();
+    // The run-time linker of a file that names one: its headers, and where in the program
+    // (as the file counts addresses) the program's own headers are.
+    let linker = match (image.interp, interp) {
+        (false, _) => None,
+        (true, None) => return Err(LoadError::Elf(ElfError::NeedsInterpreter)),
+        (true, Some(source)) => {
+            let not_plain = LoadError::Elf(ElfError::LinkerNotPlain);
+            // Whatever makes its file no program makes it no linker: one message for all.
+            let linker = read_headers(job, source).map_err(|e| match e {
+                LoadError::Elf(_) => not_plain,
+                e => e,
+            })?;
+            if linker.kind != ElfKind::Dyn
+                || linker.interp
+                || span(&linker) > layout::INTERP_SPAN_MAX
+            {
+                return Err(not_plain);
+            }
+            let headers = image
+                .headers_vaddr
+                .ok_or(LoadError::Elf(ElfError::HeadersNotLoaded))?;
+            Some((source, linker, headers))
+        }
+    };
+    let [r_image, r_stack, r_linker] = random_numbers();
     let base = match image.kind {
         ElfKind::Exec => 0,
-        // The highest base plus the largest span ends below the heap's zone
+        // The highest base plus the largest span ends below the linker's zone
         // (`zones_do_not_overlap`).
         ElfKind::Dyn => layout::random_start(layout::IMAGE_BASE, r_image),
     };
+    // The program's own, whatever its linker's file asks for.
     let stack_size = sumi_elf::main_stack_size(&image);
     let stack_top = layout::stack_top(r_stack);
     // Dropping `space` on an early return frees whatever was mapped so far.
@@ -157,6 +290,22 @@ pub fn load<S: ElfSource + ?Sized>(job: &Arc<Job>, elf: &S) -> Result<Loaded, Lo
     for seg in &image.segments {
         load_segment(&mut space, elf, seg, base)?;
     }
+    let (entry, linked, linker_base) = match linker {
+        None => (base + image.entry, [0, 0], None),
+        Some((source, linker, headers)) => {
+            // In a zone of its own: the highest base plus the largest span ends below the
+            // heap's zone, and no image reaches up to it (`zones_do_not_overlap`).
+            let linker_base = layout::random_start(layout::INTERP_BASE, r_linker);
+            for seg in &linker.segments {
+                load_segment(&mut space, source, seg, linker_base)?;
+            }
+            (
+                linker_base + linker.entry,
+                [base + headers, base + image.entry],
+                Some(linker_base),
+            )
+        }
+    };
     // The main stack: no page yet, each charged to `job` when the program first touches it.
     // The size is whole pages from `STACK_MIN` to `STACK_MAX`, so the object can be made, and
     // the lowest top leaves room for the largest stack and the guard page below it inside
@@ -175,24 +324,36 @@ pub fn load<S: ElfSource + ?Sized>(job: &Arc<Job>, elf: &S) -> Result<Loaded, Lo
         })?;
     Ok(Loaded {
         space,
-        entry: base + image.entry,
+        entry,
+        linked,
         base,
+        linker_base,
         stack_top,
     })
 }
 
-/// Two random numbers from the kernel's generator: one for the image's base, one for the
-/// main stack's top. The bytes are wiped once read: where a program lies is its secret.
-fn random_pair() -> (u64, u64) {
-    let mut bytes = [0u8; 16];
+/// How much address space `image` spans from address 0 (its load base, for a
+/// position-independent file) to the end of its last segment.
+fn span(image: &ElfImage) -> u64 {
+    // `parse_headers` guarantees vaddr + memsz <= USER_TOP for every segment, so no sum
+    // overflows.
+    let end = image.segments.iter().map(|s| s.vaddr + s.memsz).max();
+    end.unwrap_or(0)
+}
+
+/// Three random numbers from the kernel's generator: one for the image's base, one for the
+/// main stack's top, one for the run-time linker's base (drawn for every load, used only
+/// for a program that has a linker). The bytes are wiped once read: where a program lies is
+/// its secret.
+fn random_numbers() -> [u64; 3] {
+    let mut bytes = [0u8; 24];
     random::fill(&mut bytes);
-    let (a, b) = bytes.split_at(8);
-    let pair = (
-        u64::from_le_bytes(a.try_into().expect("8 bytes")),
-        u64::from_le_bytes(b.try_into().expect("8 bytes")),
-    );
+    let mut numbers = [0u64; 3];
+    for (n, b) in numbers.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *n = u64::from_le_bytes(*b);
+    }
     random::wipe(&mut bytes);
-    pair
+    numbers
 }
 
 /// Reads and checks the headers of the image `elf` holds: its ELF header, then as many bytes
@@ -222,9 +383,81 @@ fn read_headers<S: ElfSource + ?Sized>(job: &Arc<Job>, elf: &S) -> Result<ElfIma
     sumi_elf::parse_headers(&head, file_len).map_err(LoadError::Elf)
 }
 
+/// Puts `seg` of the image `elf` holds into `space`, `base` above where the file says:
+/// shared from the file's own pages if it can be (see the module docs, "Copied or shared"),
+/// else copied.
+fn load_segment<S: ElfSource + ?Sized>(
+    space: &mut AddressSpace,
+    elf: &S,
+    seg: &Segment,
+    base: u64,
+) -> Result<(), LoadError> {
+    if let Some(object) = elf.shared()
+        && may_share(seg)
+        && share_segment(space, object, seg, base)?
+    {
+        return Ok(());
+    }
+    copy_segment(space, elf, seg, base)
+}
+
+/// Whether `seg` may be mapped from its file's pages (plan 7.7 Review Focus 1): only a
+/// segment the program can never write, of which nothing is zero-filled (as many bytes in
+/// memory as in the file: a page mapped from the file would show the file's next bytes
+/// where the program expects zeroes), and whose bytes lie at the same place within a page
+/// in the file as in memory (else no page of the file is a page of the segment).
+fn may_share(seg: &Segment) -> bool {
+    !seg.writable && seg.filesz == seg.memsz && seg.file_offset % PAGE_SIZE == seg.vaddr % PAGE_SIZE
+}
+
+/// Maps every page `seg` touches straight from `object`, which holds the file from its
+/// first byte: read-only, or executable if the segment is, never writable, as a record of
+/// the loader's (`AddressSpace::map_loaded`). Nothing is copied, and only the record and
+/// the page tables are charged, to the job of `space`. `seg` passed [`may_share`], so the
+/// page of `object` that holds the segment's first byte is the page of the segment's first
+/// address, and so on to its last; the first and the last page show whatever else of the
+/// file lies in them.
+///
+/// `Ok(false)`, and nothing changed, if the object will not be mapped so (an executable
+/// mapping of an object that is mapped writable, being written or pinned: the segment is
+/// then copied, as from any object that is not shared).
+fn share_segment(
+    space: &mut AddressSpace,
+    object: &Arc<MemoryObject>,
+    seg: &Segment,
+    base: u64,
+) -> Result<bool, LoadError> {
+    // As in `copy_segment`: no sum overflows, and the base is page aligned.
+    let vaddr = base + seg.vaddr;
+    let start = vaddr & !(PAGE_SIZE - 1);
+    let end = (vaddr + seg.memsz).next_multiple_of(PAGE_SIZE);
+    let access = if seg.executable {
+        Access::ReadExecute
+    } else {
+        Access::Read
+    };
+    // The range is free (the address space is new, no two segments share a page, and the
+    // program and its linker lie in zones of their own) and inside the object (the object
+    // is whole pages and `parse_headers` checked the segment's bytes against its length):
+    // so `Invalid` is the object's refusal to be mapped executable now.
+    match space.map_loaded(
+        start,
+        object,
+        seg.file_offset / PAGE_SIZE,
+        (end - start) / PAGE_SIZE,
+        access,
+    ) {
+        Ok(()) => Ok(true),
+        Err(Error::Invalid) => Ok(false),
+        // No room for the record or a page table; or the calling thread was killed: its
+        // spawn fails, as any call of it does now.
+        Err(_) => Err(LoadError::OutOfMemory),
+    }
+}
+
 /// Maps every page `seg` touches, `base` above where the file says, reading its file bytes
 /// from `elf` into the new frames.
-fn load_segment<S: ElfSource + ?Sized>(
+fn copy_segment<S: ElfSource + ?Sized>(
     space: &mut AddressSpace,
     elf: &S,
     seg: &Segment,
@@ -286,9 +519,10 @@ mod tests {
     use crate::mm::pmm;
     use crate::sched::ExitStatus;
     use crate::user::process::{SpawnError, run_program, spawn_with_log};
+    use crate::user::test_hooks::{image_file, naming_a_linker};
     use crate::user::{
         TEST_BAD_PTR_ELF, TEST_DEEP_MAIN_ELF, TEST_EXIT_ZERO_ELF, TEST_EXIT_ZERO_EXEC_ELF,
-        TEST_RELRO_WRITE_ELF, TEST_STACK_BIG_ELF, TEST_STACK_SMALL_ELF,
+        TEST_INTERP_STUB_ELF, TEST_RELRO_WRITE_ELF, TEST_STACK_BIG_ELF, TEST_STACK_SMALL_ELF,
     };
     use sumi_abi::JobLimits;
     use sumi_abi::layout::{
@@ -548,45 +782,787 @@ mod tests {
         Job::new_child(&Job::root(), limits, false).expect("a job")
     }
 
-    ktest!(interp_refused_with_message, {
-        // A file that names an interpreter does not start, and the log says why. The file:
-        // `exit_zero` with its first header that is no segment (`PT_PHDR`; the linker
-        // script discards the notes, so it has no `PT_NOTE`) turned into `PT_INTERP`.
-        let mut elf = TEST_EXIT_ZERO_ELF.to_vec();
-        let phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
-        let phnum = usize::from(u16::from_le_bytes(elf[56..58].try_into().unwrap()));
-        let header = (0..phnum)
-            .map(|i| phoff + 56 * i)
-            .find(|&p| u32::from_le_bytes(elf[p..p + 4].try_into().unwrap()) != 1)
-            .expect("a header that is no PT_LOAD");
-        elf[header..header + 4].copy_from_slice(&3u32.to_le_bytes());
-        assert_eq!(
-            sumi_elf::parse(&elf),
-            Err(ElfError::NeedsInterpreter),
-            "the patched header"
-        );
+    /// `elf` with its run-time linker `interp`, loaded for `job` and not started.
+    fn load_with(job: &Arc<Job>, elf: &[u8], interp: &[u8]) -> Result<Loaded, LoadError> {
+        load_linked(job, elf, Some(&interp as &dyn ElfSource))
+    }
+
+    /// Starts `elf` with its run-time linker `interp` in `job`, with the debug log as its
+    /// only bootstrap handle.
+    fn spawn_with(
+        job: &Arc<Job>,
+        elf: &[u8],
+        interp: &[u8],
+        name: &str,
+    ) -> Result<Arc<crate::user::process::Process>, SpawnError> {
+        crate::user::process::spawn_linked(
+            job,
+            elf,
+            Some(&interp as &dyn ElfSource),
+            name,
+            alloc::vec![(
+                crate::object::Object::DebugLog,
+                crate::object::DEBUG_LOG_RIGHTS
+            )],
+            b"debug_log\0",
+        )
+        .map(|(_, process)| process)
+    }
+
+    /// Asserts that `elf` (with the run-time linker `interp`, if any) does not start in a
+    /// job of its own, as `refused`, which is `Invalid` to the caller; that the log names
+    /// the program and says why (`line`); and that nothing is left.
+    fn assert_refused(elf: &[u8], interp: Option<&[u8]>, refused: ElfError, line: &str) {
         let job = job_of_frames(1024);
         let mut result = None;
         let log = crate::klog::capture(|| {
-            result = Some(spawn_with_log(&job, &elf, "exit_zero").err());
+            result = Some(match interp {
+                Some(interp) => spawn_with(&job, elf, interp, "prog").err(),
+                None => spawn_with_log(&job, elf, "prog").err(),
+            });
         });
-        let refused = SpawnError::Elf(ElfError::NeedsInterpreter);
+        let refused = SpawnError::Elf(refused);
         assert_eq!(result, Some(Some(refused)));
         assert_eq!(sumi_abi::Error::from(refused), sumi_abi::Error::Invalid);
         assert!(
-            log.contains("user exit_zero: needs shared libraries (phase 7.7)\n"),
+            log.contains(&alloc::format!("user prog: {line}\n")),
             "captured log:\n{log}"
         );
         assert!(job.pids().is_empty());
         assert_eq!(job.usage(), JobLimits::default());
-        // The file as built starts, and logs no such line.
+    }
+
+    const NO_LINKER: &str = "needs a run-time linker, and none was given";
+    const NOT_PLAIN: &str =
+        "its run-time linker is not a position-independent file without a linker of its own";
+    const NO_HEADERS: &str =
+        "its headers are not in a loaded segment; a run-time linker could not read them";
+
+    ktest!(missing_linker_refused_with_message, {
+        // A file that names a run-time linker does not start when none is given, and the
+        // log says why. The file: `exit_zero` with its `PT_PHDR` header turned into
+        // `PT_INTERP` (`naming_a_linker`).
+        let elf = naming_a_linker(TEST_EXIT_ZERO_ELF);
+        assert_refused(&elf, None, ElfError::NeedsInterpreter, NO_LINKER);
+        // The file as built names none, starts, and logs no such line; and a second file
+        // given with it is not read (it is no ELF file at all).
+        let job = job_of_frames(1024);
         let log = crate::klog::capture(|| {
             assert_eq!(
                 run_program(&job, TEST_EXIT_ZERO_ELF, "exit_zero"),
                 ExitStatus::Exited(0)
             );
+            let process =
+                spawn_with(&job, TEST_EXIT_ZERO_ELF, b"no linker", "exit_zero").expect("it starts");
+            assert_eq!(process.wait_exit(), ExitStatus::Exited(0));
         });
-        assert!(!log.contains("needs shared libraries"), "log:\n{log}");
+        assert!(!log.contains("run-time linker"), "log:\n{log}");
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(linker_must_be_plain_pie, {
+        // The second file must be a program file of the position-independent kind that
+        // names no linker itself, spanning at most 1 GiB: anything else is refused with one
+        // message, and nothing is left.
+        let elf = naming_a_linker(TEST_EXIT_ZERO_ELF);
+        let refuse =
+            |interp: &[u8]| assert_refused(&elf, Some(interp), ElfError::LinkerNotPlain, NOT_PLAIN);
+        // A fixed-address file.
+        refuse(TEST_EXIT_ZERO_EXEC_ELF);
+        // One that names a linker of its own.
+        refuse(&naming_a_linker(TEST_INTERP_STUB_ELF));
+        // No ELF file; an ELF header and nothing else; a file cut short.
+        refuse(b"#!/sys/bin/fude\n");
+        refuse(&TEST_INTERP_STUB_ELF[..64]);
+        refuse(&TEST_INTERP_STUB_ELF[..100]);
+        // A file the loader would refuse as a program: writable and executable.
+        let mut wx = one_segment(3, 0x1000, PAGE_SIZE);
+        wx[68..72].copy_from_slice(&7u32.to_le_bytes());
+        refuse(&wx);
+        // One page over the most a linker may span; the most itself loads (its one segment
+        // is the last page of the span).
+        refuse(&one_segment(3, layout::INTERP_SPAN_MAX, PAGE_SIZE));
+        let job = job_of_frames(1024);
+        let widest = one_segment(3, layout::INTERP_SPAN_MAX - PAGE_SIZE, PAGE_SIZE);
+        let loaded = load_with(&job, &elf, &widest).expect("it loads");
+        let linker_base = loaded.linker_base.expect("a linker");
+        assert_eq!(
+            loaded.entry,
+            linker_base + layout::INTERP_SPAN_MAX - PAGE_SIZE
+        );
+        assert!(loaded.entry < layout::HEAP_BASE);
+        drop(loaded);
+        assert_eq!(job.usage(), JobLimits::default());
+
+        // The program's own headers must be in memory for the linker to read: a program
+        // whose first segment does not start at the file's first byte is refused (its
+        // segment's file offset moved up a page), with or without a good linker... and
+        // without one, the missing linker is what the log names.
+        let mut hidden = elf.clone();
+        let phoff = u64::from_le_bytes(hidden[32..40].try_into().unwrap()) as usize;
+        let phnum = usize::from(u16::from_le_bytes(hidden[56..58].try_into().unwrap()));
+        let first = (0..phnum)
+            .map(|i| phoff + 56 * i)
+            .find(|&p| {
+                u32::from_le_bytes(hidden[p..p + 4].try_into().unwrap()) == 1
+                    && u64::from_le_bytes(hidden[p + 8..p + 16].try_into().unwrap()) == 0
+            })
+            .expect("a segment from the file's first byte");
+        hidden[first + 8..first + 16].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+        let image = sumi_elf::parse(&hidden).expect("still a program file");
+        assert_eq!(image.headers_vaddr, None);
+        assert_refused(
+            &hidden,
+            Some(TEST_INTERP_STUB_ELF),
+            ElfError::HeadersNotLoaded,
+            NO_HEADERS,
+        );
+        assert_refused(&hidden, None, ElfError::NeedsInterpreter, NO_LINKER);
+        // A bad linker is named before the program's headers are looked for.
+        assert_refused(
+            &hidden,
+            Some(TEST_EXIT_ZERO_EXEC_ELF),
+            ElfError::LinkerNotPlain,
+            NOT_PLAIN,
+        );
+    });
+
+    /// The zone a run-time linker's base lies in.
+    fn linker_zone() -> core::ops::Range<u64> {
+        layout::INTERP_BASE..layout::INTERP_BASE + RANDOM_PAGES * PAGE_SIZE
+    }
+
+    /// The zone a position-independent program's base lies in.
+    fn image_zone() -> core::ops::Range<u64> {
+        IMAGE_BASE..IMAGE_BASE + RANDOM_PAGES * PAGE_SIZE
+    }
+
+    /// Asserts that every page of every segment of `elf` is mapped at `base` in `space`
+    /// with its segment's access.
+    fn assert_segments(space: &AddressSpace, elf: &[u8], base: u64) {
+        let image = sumi_elf::parse(elf).expect("parses");
+        for seg in &image.segments {
+            let expected = match (seg.executable, seg.writable) {
+                (true, _) => USER_RX,
+                (false, false) => USER_RO,
+                (false, true) => USER_RW,
+            };
+            let start = base + seg.vaddr;
+            for page in (start & !(PAGE_SIZE - 1)..start + seg.memsz).step_by(PAGE_SIZE as usize) {
+                assert_eq!(flags(space, page), Some(expected), "page {page:#x}");
+            }
+        }
+    }
+
+    ktest!(linker_gets_header_and_entry, {
+        // A program that names a run-time linker is loaded with the linker the starter
+        // gave, each at a random base in a zone of its own, and the first thread starts in
+        // the linker: with the address of the program's ELF header in `rsi` and the
+        // program's entry point in `rdx` (amendment A3: by `load`'s result and by how the
+        // run ends, since the stub can log nothing without taking the program's handles).
+        let stub = sumi_elf::parse(TEST_INTERP_STUB_ELF).expect("parses");
+        assert_eq!((stub.kind, stub.interp), (sumi_elf::ElfKind::Dyn, false));
+        let job = job_of_frames(4096);
+        for program in [TEST_EXIT_ZERO_ELF, TEST_STACK_SMALL_ELF] {
+            let elf = naming_a_linker(program);
+            let image = sumi_elf::parse(&elf).expect("parses");
+            // What Sumi's linker scripts lay out: the headers in the first segment.
+            assert_eq!(image.headers_vaddr, Some(0));
+            let mut loaded = load_with(&job, &elf, TEST_INTERP_STUB_ELF).expect("it loads");
+            // (a) `load`'s result: where each file is, and the three entry values.
+            let linker_base = loaded.linker_base.expect("a linker");
+            assert!(image_zone().contains(&loaded.base), "{:#x}", loaded.base);
+            assert!(linker_zone().contains(&linker_base), "{linker_base:#x}");
+            assert_eq!(linker_base % PAGE_SIZE, 0);
+            assert_eq!(loaded.entry, linker_base + stub.entry);
+            assert_eq!(
+                loaded.linked,
+                [loaded.base, loaded.base + image.entry],
+                "the program's header and its entry point"
+            );
+            assert_segments(&loaded.space, &elf, loaded.base);
+            assert_segments(&loaded.space, TEST_INTERP_STUB_ELF, linker_base);
+            // The header is where `rsi` says, readable from user mode.
+            assert_eq!(flags(&loaded.space, loaded.linked[0]), Some(USER_RO));
+            assert_eq!(
+                &page_bytes(&loaded.space, loaded.linked[0])[..4],
+                b"\x7fELF"
+            );
+            // The main stack is the program's: 8 MiB by default, the 64 KiB `stack_small`
+            // asks for; what the linker's file asks for is not read (below).
+            let stack = sumi_elf::main_stack_size(&image);
+            let top = loaded.stack_top;
+            assert_eq!(loaded.space.main_stack(), Some(top - stack..top));
+            assert_eq!(loaded.space.fill(VirtAddr::new(top - 8), true), Ok(()));
+            drop(loaded);
+        }
+        assert_eq!(
+            sumi_elf::main_stack_size(&sumi_elf::parse(TEST_STACK_SMALL_ELF).unwrap()),
+            STACK_MIN
+        );
+        // A linker whose file asks for a small stack: the program's default stays.
+        let elf = naming_a_linker(TEST_EXIT_ZERO_ELF);
+        let loaded = load_with(&job, &elf, TEST_STACK_SMALL_ELF).expect("it loads");
+        let top = loaded.stack_top;
+        assert_eq!(loaded.space.main_stack(), Some(top - STACK_DEFAULT..top));
+        drop(loaded);
+        assert_eq!(job.usage(), JobLimits::default());
+
+        // (b) The run ends as the program does: the stub found the ELF magic at `rsi` (else
+        // 61), `rdx` within the program (62), every other register zero (63) and the stack
+        // pointer on a page boundary (64), and jumped to `rdx`. `spawn_rules` without the
+        // handles it wants ends with 100, having read its bootstrap message: the linker
+        // took nothing of it.
+        let run = |elf: &[u8], name: &str| {
+            let process = spawn_with(&job, elf, TEST_INTERP_STUB_ELF, name).expect("it starts");
+            process.wait_exit()
+        };
+        assert_eq!(run(&elf, "exit_zero"), ExitStatus::Exited(0));
+        let rules = naming_a_linker(crate::user::TEST_SPAWN_RULES_ELF);
+        assert_eq!(run(&rules, "spawn_rules"), ExitStatus::Exited(100));
+        assert_eq!(
+            run_program(&job, crate::user::TEST_SPAWN_RULES_ELF, "spawn_rules"),
+            ExitStatus::Exited(100),
+            "as without a linker"
+        );
+        // (c) The linker was entered, not the program, and `rsi` is this program's header:
+        // a number stored in the header's last padding byte, which nothing else reads, is
+        // what the stub ends with, without running the program.
+        let mut marked = elf.clone();
+        marked[15] = 77;
+        assert_eq!(run(&marked, "exit_zero"), ExitStatus::Exited(77));
+        marked[15] = 78;
+        assert_eq!(run(&marked, "exit_zero"), ExitStatus::Exited(78));
+        // Without the header naming a linker the same file runs as it is: 0.
+        let mut plain = TEST_EXIT_ZERO_ELF.to_vec();
+        plain[15] = 77;
+        assert_eq!(
+            run_program(&job, &plain, "exit_zero"),
+            ExitStatus::Exited(0)
+        );
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(two_bases_differ, {
+        // Invariant M9: the program, its run-time linker and the main stack each get a
+        // random number of their own. Twenty loads: every base in its zone, no value
+        // twice, and the linker does not follow the program at one distance.
+        let elf = naming_a_linker(TEST_EXIT_ZERO_ELF);
+        let job = job_of_frames(4096);
+        let mut seen: Vec<(u64, u64, u64)> = Vec::new();
+        for _ in 0..20 {
+            let loaded = load_with(&job, &elf, TEST_INTERP_STUB_ELF).expect("it loads");
+            let linker_base = loaded.linker_base.expect("a linker");
+            assert!(image_zone().contains(&loaded.base), "{:#x}", loaded.base);
+            assert!(linker_zone().contains(&linker_base), "{linker_base:#x}");
+            assert!(
+                seen.iter().all(|&(base, linker, top)| base != loaded.base
+                    && linker != linker_base
+                    && top != loaded.stack_top),
+                "a value came twice: {seen:x?}"
+            );
+            seen.push((loaded.base, linker_base, loaded.stack_top));
+        }
+        let distance = |&(base, linker, _): &(u64, u64, u64)| linker - base;
+        let first = distance(&seen[0]);
+        assert!(seen.iter().filter(|s| distance(s) != first).count() >= 18);
+        // Neither stays in one corner of its zone: they differ above the low 2^20 pages.
+        let high = |v: u64| v >> 32;
+        assert!(seen.iter().any(|s| high(s.0) != high(seen[0].0)));
+        assert!(seen.iter().any(|s| high(s.1) != high(seen[0].1)));
+        // The linker's number is not the program's or the stack's: the page offsets
+        // inside their zones differ.
+        assert!(
+            seen.iter()
+                .any(|s| s.1 - layout::INTERP_BASE != s.0 - IMAGE_BASE)
+        );
+        // A program without a linker has no linker base, and its entry values are zero.
+        let loaded = load(&job, TEST_EXIT_ZERO_ELF).expect("it loads");
+        assert_eq!((loaded.linker_base, loaded.linked), (None, [0, 0]));
+        drop(loaded);
+        // And it runs wherever the two fall.
+        for _ in 0..4 {
+            let process =
+                spawn_with(&job, &elf, TEST_INTERP_STUB_ELF, "exit_zero").expect("it starts");
+            assert_eq!(process.wait_exit(), ExitStatus::Exited(0));
+        }
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    ktest!(no_linker_registers_are_zero, {
+        // A program without a run-time linker starts with `rsi` and `rdx` zero, like every
+        // other register but the stack pointer (which is on a page boundary): the stub, run
+        // as a plain program, ends with 70 (71 if any register held something).
+        let job = job_of_frames(1024);
+        assert_eq!(
+            run_program(&job, TEST_INTERP_STUB_ELF, "interp_stub"),
+            ExitStatus::Exited(70)
+        );
+        // The same stub as a linker is entered otherwise (61 to 64 if not), and the program
+        // it jumps to ends as it does.
+        let elf = naming_a_linker(TEST_EXIT_ZERO_ELF);
+        let process = spawn_with(&job, &elf, TEST_INTERP_STUB_ELF, "exit_zero").expect("starts");
+        assert_eq!(process.wait_exit(), ExitStatus::Exited(0));
+        drop(process);
+        assert_eq!(job.usage(), JobLimits::default());
+    });
+
+    /// Whether `seg` is one the loader shares when it may (its rule, written again).
+    fn shareable(seg: &sumi_elf::Segment) -> bool {
+        !seg.writable
+            && seg.filesz == seg.memsz
+            && seg.file_offset % PAGE_SIZE == seg.vaddr % PAGE_SIZE
+    }
+
+    /// The pages `seg` takes at `base`: the addresses of their first bytes.
+    fn pages_of(seg: &sumi_elf::Segment, base: u64) -> impl Iterator<Item = u64> {
+        let start = base + seg.vaddr;
+        (start & !(PAGE_SIZE - 1)..start + seg.memsz).step_by(PAGE_SIZE as usize)
+    }
+
+    /// How many page tables below the top one the pages of `elf`'s segments need at
+    /// `base`: one for each 2 MiB, 1 GiB and 512 GiB stretch they touch.
+    fn tables(elf: &[u8], base: u64) -> u64 {
+        let image = sumi_elf::parse(elf).expect("parses");
+        let mut count = 0;
+        for shift in [21, 30, 39] {
+            let mut seen: Vec<u64> = Vec::new();
+            for seg in &image.segments {
+                for page in pages_of(seg, base) {
+                    if !seen.contains(&(page >> shift)) {
+                        seen.push(page >> shift);
+                    }
+                }
+            }
+            count += seen.len() as u64;
+        }
+        count
+    }
+
+    ktest!(executable_object_is_shared, {
+        // Invariants M6 and J13: from an object the loader may share (the starter's handle
+        // had `EXECUTE` and `MAP`: a file of the system image), every segment the program
+        // cannot write is mapped from the file's own pages. The file here is a slice that
+        // starts at page 3 of its parent, as a file in the image does. The same file
+        // without the right is copied whole, as before.
+        let elf = crate::user::TEST_RANGE_RULES_ELF;
+        let image = sumi_elf::parse(elf).expect("parses");
+        let holder = job_of_frames(4096);
+        let (parent, file) = image_file(&holder, elf, 3);
+        assert_eq!(file.slice_of().map(|(_, first, _)| first), Some(3));
+        let held = holder.usage();
+        let shared_pages: u64 = image
+            .segments
+            .iter()
+            .filter(|s| shareable(s))
+            .map(|s| pages_of(s, 0).count() as u64)
+            .sum();
+        let all_pages: u64 = image
+            .segments
+            .iter()
+            .map(|s| pages_of(s, 0).count() as u64)
+            .sum();
+        let text_pages: u64 = image
+            .segments
+            .iter()
+            .filter(|s| s.executable)
+            .map(|s| pages_of(s, 0).count() as u64)
+            .sum();
+        let records = image.segments.iter().filter(|s| shareable(s)).count();
+        // Code, read-only data and writable data, and the first two are shareable.
+        assert!(text_pages >= 1 && shared_pages > text_pages && all_pages > shared_pages);
+        assert!(
+            image.segments.iter().all(|s| s.writable || shareable(s)),
+            "what Sumi's linker scripts lay out"
+        );
+        let in_parent = |frame: PhysAddr| {
+            (0..parent.page_count()).any(|page| parent.frame(page) == frame.align_down(PAGE_SIZE))
+        };
+
+        // Copied: no page of the program is a page of the file.
+        let job_c = job_of_frames(4096);
+        let copied = load_linked(
+            &job_c,
+            &Image {
+                object: &file,
+                share: false,
+            },
+            None,
+        )
+        .expect("it loads");
+        assert_eq!(file.mappings(), 0);
+        for seg in &image.segments {
+            for page in pages_of(seg, copied.base) {
+                let (frame, _) = copied.space.translate(VirtAddr::new(page)).expect("mapped");
+                assert!(!in_parent(frame), "page {page:#x} is the file's");
+            }
+        }
+        assert_segments(&copied.space, elf, copied.base);
+        let frames_c = job_c.usage().frames;
+        let overhead_c = frames_c - all_pages - tables(elf, copied.base);
+
+        // Shared, twice: each shareable page is the file's page, in both programs; each
+        // writable page is a frame of the program's own.
+        let job_s = job_of_frames(4096);
+        let source = Image {
+            object: &file,
+            share: true,
+        };
+        let first = load_linked(&job_s, &source, None).expect("it loads");
+        let frames_s = job_s.usage().frames;
+        let kernel_s = job_s.usage().kernel_bytes;
+        let job_t = job_of_frames(4096);
+        let second = load_linked(&job_t, &source, None).expect("it loads");
+        assert_eq!(file.mappings(), 2 * records);
+        assert_eq!((file.writable(), parent.mappings()), (0, 2 * records));
+        for seg in &image.segments {
+            for (i, page) in pages_of(seg, 0).enumerate() {
+                let at = |loaded: &Loaded| {
+                    let (frame, _) = loaded
+                        .space
+                        .translate(VirtAddr::new(loaded.base + page))
+                        .expect("mapped");
+                    frame
+                };
+                let (one, two) = (at(&first), at(&second));
+                if shareable(seg) {
+                    // The file's page with the segment's bytes: page 3 of the parent is
+                    // the file's first.
+                    let file_page = seg.file_offset / PAGE_SIZE + i as u64;
+                    assert_eq!(one, file.frame(file_page), "page {page:#x}");
+                    assert_eq!(one, parent.frame(3 + file_page));
+                    assert_eq!(one, two, "one frame in both programs");
+                } else {
+                    assert!(!in_parent(one) && !in_parent(two), "page {page:#x}");
+                    assert_ne!(one, two, "a writable page of each program's own");
+                }
+            }
+        }
+        // Never writable, executable only where the file says so.
+        assert_segments(&first.space, elf, first.base);
+        assert_segments(&second.space, elf, second.base);
+        // The same bytes as the copy, page for page.
+        for seg in &image.segments {
+            for page in pages_of(seg, 0) {
+                if !shareable(seg) || page + PAGE_SIZE > seg.vaddr + seg.memsz || page < seg.vaddr {
+                    // A shared segment's first and last page also show the file's bytes
+                    // around it, which a copy leaves zero.
+                    continue;
+                }
+                assert!(
+                    page_bytes(&first.space, first.base + page)
+                        == page_bytes(&copied.space, copied.base + page),
+                    "page {page:#x}"
+                );
+            }
+        }
+        // The job pays for the page tables and for what was copied; a shared page costs
+        // it no frame (it is the file's owner's: nothing more is charged there either).
+        let overhead_s = frames_s - (all_pages - shared_pages) - tables(elf, first.base);
+        assert_eq!(
+            overhead_s, overhead_c,
+            "{frames_s} frames shared, {frames_c} copied, {shared_pages} pages shared"
+        );
+        assert!(
+            frames_s + text_pages <= frames_c + 3,
+            "lower by the text's pages, up to three page tables"
+        );
+        // Its records are the job's kernel memory (which a job holds a page at a time, so
+        // two more records seldom show).
+        assert!(kernel_s >= job_c.usage().kernel_bytes);
+        assert_eq!(holder.usage(), held);
+        crate::arch::x86_64::serial::serial_println!(
+            "executable_object_is_shared: {all_pages} pages, {shared_pages} shared ({text_pages} \
+             of code) in {records} records; {frames_c} frames copied, {frames_s} shared; \
+             {} and {kernel_s} kernel bytes",
+            job_c.usage().kernel_bytes
+        );
+
+        // What holds the file's pages once the starter has closed its handles: the
+        // program's mapping records. The frames are there, with the file's bytes, until
+        // the last program that runs them is gone.
+        let (va, frame) = {
+            let seg = image.segments.iter().find(|s| s.executable).expect("code");
+            let va = seg.vaddr & !(PAGE_SIZE - 1);
+            (va, file.frame(seg.file_offset / PAGE_SIZE))
+        };
+        let bytes: Vec<u8> = page_bytes(&first.space, first.base + va).to_vec();
+        drop((copied, source));
+        drop((file, parent));
+        assert_eq!(holder.usage().frames, held.frames, "the image lives");
+        assert_eq!(
+            first
+                .space
+                .translate(VirtAddr::new(first.base + va))
+                .map(|(f, _)| f),
+            Some(frame)
+        );
+        assert!(page_bytes(&first.space, first.base + va) == &bytes[..]);
+        drop(first);
+        assert_eq!(
+            holder.usage().frames,
+            held.frames,
+            "one program still runs it"
+        );
+        assert!(page_bytes(&second.space, second.base + va) == &bytes[..]);
+        // The last program ends: nothing is left charged to its job, and the image goes,
+        // its frames freed by the object alone (the address space freed none of them:
+        // the holder's count went down by exactly the image).
+        drop(second);
+        assert_eq!(job_s.usage(), JobLimits::default());
+        assert_eq!(job_t.usage(), JobLimits::default());
+        assert_eq!(job_c.usage(), JobLimits::default());
+        assert_eq!(holder.usage(), JobLimits::default());
+    });
+
+    ktest!(shared_program_runs_and_leaves_nothing, {
+        // Two programs at once from one file of an image, each sharing its code: both run
+        // to their end, and then nothing is left charged to their jobs, no mapping counts
+        // on the file, and no frame is lost or freed twice (the free count is as before).
+        let holder = job_of_frames(4096);
+        let (parent, file) = image_file(&holder, crate::user::TEST_DEEP_MAIN_ELF, 1);
+        let source = Image {
+            object: &file,
+            share: true,
+        };
+        let run = || {
+            let jobs = [job_of_frames(4096), job_of_frames(4096)];
+            let started = jobs.each_ref().map(|job| {
+                crate::user::process::spawn_linked(
+                    job,
+                    &source,
+                    None,
+                    "deep_main",
+                    alloc::vec![],
+                    b"",
+                )
+                .expect("it starts")
+                .1
+            });
+            for process in &started {
+                assert_eq!(process.wait_exit(), ExitStatus::Exited(0));
+            }
+            drop(started);
+            for job in &jobs {
+                assert!(job.pids().is_empty());
+                assert_eq!(job.usage(), JobLimits::default());
+            }
+            assert_eq!((file.mappings(), parent.mappings()), (0, 0));
+        };
+        // Warm up (see `user_process_frees_its_memory`).
+        run();
+        let before = pmm::free_frames();
+        let held = holder.usage();
+        run();
+        assert_eq!(pmm::free_frames(), before);
+        assert_eq!(holder.usage(), held);
+        // The file's bytes are as they were: no program wrote them.
+        let mut bytes = alloc::vec![0u8; crate::user::TEST_DEEP_MAIN_ELF.len()];
+        file.read(0, &mut bytes).expect("in range");
+        assert!(bytes == crate::user::TEST_DEEP_MAIN_ELF);
+    });
+
+    /// A hand-made position-independent file of three pages (every byte `0xaa` but for
+    /// what follows), with two segments. The first is the file's first 0x200 bytes at
+    /// address 0, executable: the headers, and at 0x100 code that ends the program with
+    /// the byte at address 0x2000 plus 256 times the byte at 0x2020. The second is the
+    /// one under test, with `flags` (4 read-only, 6 writable), `filesz` bytes from
+    /// `offset` in the file and `memsz` bytes in memory at `vaddr`; its first byte in the
+    /// file is `0x5a`.
+    fn tiny(flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64) -> Vec<u8> {
+        let mut b = alloc::vec![0xaau8; 3 * PAGE_SIZE as usize];
+        b[..64].fill(0);
+        b[0..4].copy_from_slice(b"\x7fELF");
+        (b[4], b[5], b[6]) = (2, 1, 1);
+        b[16..18].copy_from_slice(&3u16.to_le_bytes());
+        b[18..20].copy_from_slice(&62u16.to_le_bytes());
+        b[24..32].copy_from_slice(&0x100u64.to_le_bytes());
+        b[32..40].copy_from_slice(&64u64.to_le_bytes());
+        b[54..56].copy_from_slice(&56u16.to_le_bytes());
+        b[56..58].copy_from_slice(&2u16.to_le_bytes());
+        let mut header = |at: usize, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz| {
+            b[at..at + 56].fill(0);
+            b[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+            b[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+            b[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+            b[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
+            b[at + 32..at + 40].copy_from_slice(&filesz.to_le_bytes());
+            b[at + 40..at + 48].copy_from_slice(&u64::to_le_bytes(memsz));
+        };
+        header(64, 5, 0, 0, 0x200, 0x200);
+        header(120, flags, offset, vaddr, filesz, memsz);
+        // lea rsi, [rip + 0x1ef9] (0x2000); movzx edi, byte [rsi]; movzx eax, byte
+        // [rsi + 0x20]; shl eax, 8; or edi, eax; mov eax, 2 (exit); syscall; ud2.
+        const CODE: [u8; 28] = [
+            0x48, 0x8d, 0x35, 0xf9, 0x1e, 0x00, 0x00, 0x0f, 0xb6, 0x3e, 0x0f, 0xb6, 0x46, 0x20,
+            0xc1, 0xe0, 0x08, 0x09, 0xc7, 0xb8, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b,
+        ];
+        assert_eq!(sumi_abi::SYS_EXIT, 2);
+        b[0x100..0x100 + CODE.len()].copy_from_slice(&CODE);
+        b[offset as usize] = 0x5a;
+        b
+    }
+
+    ktest!(share_only_whole_file_pages, {
+        // Plan 7.7 Review Focus 1: a segment is mapped from the file's pages only if the
+        // program can never write it, nothing of it is zero-filled (`memsz == filesz`) and
+        // its bytes lie at the same place within a page in the file as in memory. Any
+        // other segment of a shareable file is copied, and reads as it always did: the
+        // file's bytes, then zeros. Each file runs, and ends with what it read.
+        let holder = job_of_frames(4096);
+        let job = job_of_frames(4096);
+        // What the test file's second segment is, whether it is shared, the access of its
+        // pages, how the run ends, and the page of the file its first page would be.
+        struct Case {
+            what: &'static str,
+            elf: Vec<u8>,
+            shared: bool,
+            flags: PageTableFlags,
+            ends: i64,
+        }
+        let cases = [
+            Case {
+                what: "whole file pages",
+                elf: tiny(4, 0x1000, 0x2000, 0x20, 0x20),
+                shared: true,
+                flags: USER_RO,
+                // The page shows the file's bytes after the segment's: not zeros.
+                ends: 0xaa5a,
+            },
+            Case {
+                what: "zero-filled past its file bytes",
+                elf: tiny(4, 0x1000, 0x2000, 0x10, 0x1800),
+                shared: false,
+                flags: USER_RO,
+                ends: 0x5a,
+            },
+            Case {
+                what: "one byte more in memory than in the file",
+                elf: tiny(4, 0x1000, 0x2000, 0x20, 0x21),
+                shared: false,
+                flags: USER_RO,
+                ends: 0x5a,
+            },
+            Case {
+                what: "not at its address's place in a file page",
+                elf: tiny(4, 0x1800, 0x2000, 0x20, 0x20),
+                shared: false,
+                flags: USER_RO,
+                ends: 0x5a,
+            },
+            Case {
+                what: "writable",
+                elf: tiny(6, 0x1000, 0x2000, 0x20, 0x20),
+                shared: false,
+                flags: USER_RW,
+                ends: 0x5a,
+            },
+        ];
+        for case in &cases {
+            let what = case.what;
+            let (parent, file) = image_file(&holder, &case.elf, 2);
+            let source = Image {
+                object: &file,
+                share: true,
+            };
+            let image = sumi_elf::parse(&case.elf).expect("a program file");
+            let seg = &image.segments[1];
+            assert_eq!(shareable(seg), case.shared, "{what}");
+            let loaded = load_linked(&job, &source, None).expect("it loads");
+            // The first segment is shared in every case: the rule is each segment's own.
+            let frame_at = |va: u64| {
+                loaded
+                    .space
+                    .translate(VirtAddr::new(loaded.base + va))
+                    .map(|(frame, _)| frame)
+            };
+            assert_eq!(frame_at(0), Some(file.frame(0)), "{what}");
+            assert_eq!(flags(&loaded.space, loaded.base), Some(USER_RX), "{what}");
+            for page in pages_of(seg, 0) {
+                assert_eq!(
+                    flags(&loaded.space, loaded.base + page),
+                    Some(case.flags),
+                    "{what}: page {page:#x}"
+                );
+                let frame = frame_at(page).expect("mapped");
+                let theirs = (0..parent.page_count()).any(|p| parent.frame(p) == frame);
+                assert_eq!(theirs, case.shared, "{what}: page {page:#x}");
+            }
+            let bytes = page_bytes(&loaded.space, loaded.base + 0x2000);
+            assert_eq!(bytes[0], 0x5a, "{what}");
+            if case.shared {
+                assert_eq!(frame_at(0x2000), Some(file.frame(1)), "{what}");
+                assert_eq!(file.mappings(), 2, "{what}");
+            } else {
+                // The file's bytes, then zeros to the end of the segment's last page.
+                let filesz = seg.filesz as usize;
+                assert!(bytes[1..filesz].iter().all(|&b| b == 0xaa), "{what}");
+                assert!(bytes[filesz..].iter().all(|&b| b == 0), "{what}");
+                for page in pages_of(seg, 0).skip(1) {
+                    let bytes = page_bytes(&loaded.space, loaded.base + page);
+                    assert!(bytes.iter().all(|&b| b == 0), "{what}: page {page:#x}");
+                }
+                assert_eq!(file.mappings(), 1, "{what}");
+            }
+            drop(loaded);
+            assert_eq!(file.mappings(), 0, "{what}");
+            let process =
+                crate::user::process::spawn_linked(&job, &source, None, "tiny", alloc::vec![], b"")
+                    .expect("it starts")
+                    .1;
+            assert_eq!(process.wait_exit(), ExitStatus::Exited(case.ends), "{what}");
+            drop(process);
+            // Copied whole, the shareable one reads zeros where a copy leaves them.
+            let process = crate::user::process::spawn_linked(
+                &job,
+                &Image {
+                    object: &file,
+                    share: false,
+                },
+                None,
+                "tiny",
+                alloc::vec![],
+                b"",
+            )
+            .expect("it starts")
+            .1;
+            assert_eq!(process.wait_exit(), ExitStatus::Exited(0x5a), "{what}");
+            drop(process);
+            assert_eq!(job.usage(), JobLimits::default(), "{what}");
+        }
+        // A shareable segment that begins and ends inside pages, over two of them: each of
+        // its pages is the file page with its bytes.
+        let elf = tiny(4, 0x1800, 0x2800, 0x1000, 0x1000);
+        let (_parent, file) = image_file(&holder, &elf, 2);
+        let source = Image {
+            object: &file,
+            share: true,
+        };
+        let loaded = load_linked(&job, &source, None).expect("it loads");
+        for (va, page) in [(0x2000, 1), (0x3000, 2)] {
+            let frame = loaded.space.translate(VirtAddr::new(loaded.base + va));
+            assert_eq!(frame.map(|(f, _)| f), Some(file.frame(page)));
+            assert_eq!(flags(&loaded.space, loaded.base + va), Some(USER_RO));
+        }
+        assert_eq!(page_bytes(&loaded.space, loaded.base + 0x2000)[0x800], 0x5a);
+        drop(loaded);
+        // An object that is filled when touched is never shared, whatever its handle
+        // allowed: its pages come and go. It is read, and copied.
+        let on_touch = MemoryObject::create_on_touch(&holder, 3 * PAGE_SIZE).expect("room");
+        on_touch.write(0, &elf).expect("in range");
+        let loaded = load_linked(
+            &job,
+            &Image {
+                object: &on_touch,
+                share: true,
+            },
+            None,
+        )
+        .expect("it loads");
+        assert_eq!(on_touch.mappings(), 0);
+        assert_eq!(page_bytes(&loaded.space, loaded.base + 0x2000)[0x800], 0x5a);
+        drop(loaded);
+        assert_eq!(job.usage(), JobLimits::default());
     });
 
     ktest!(bad_relocations_exit_103, {

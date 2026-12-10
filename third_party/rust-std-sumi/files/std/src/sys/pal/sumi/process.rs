@@ -4,8 +4,19 @@
 //! `Command::spawn`:
 //! 1. **The program.** A name with a `/` is a path, resolved against the working directory;
 //!    any other name is looked for in each entry of `PATH` (the command's environment's, as
-//!    the child will see it), in order. Its ELF is fetched with `GetVmo` (paid for from a
-//!    quota of its size).
+//!    the child will see it), in order. Its file is asked for as it is (`GetSlice`: a file
+//!    of the system image, whose code and read-only data the kernel then maps into the child
+//!    in place, shared with every other program started from it); a server that does not
+//!    share its files answers `Unsupported`, and the file is fetched as a copy with `GetVmo`
+//!    (`/boot`: paid for from a quota of its size), every byte of which the kernel copies
+//!    again. `ramfsd` refuses both, as before: no program starts from `/tmp` or a home.
+//!    **Its run-time linker** (phase 7.7; invariant B15). A file that names one (a
+//!    `PT_INTERP` header: a C program linked against the shared C library) is started with
+//!    it: `sumi_abi::INTERP_PATH`, the one linker Sumi has, opened through this process's own
+//!    view and asked for with `GetSlice` alone, goes to `spawn` as its second object. Any
+//!    other name is refused here (`<program>: its run-time linker is <path>; Sumi has only
+//!    /sys/lib/ld-musl-x86_64.so.1`): the kernel reads no path, so what a file names is this
+//!    code's to check.
 //! 2. **The job.** The child starts in the job `CommandExt::job` gave, else in the process's
 //!    own `job` (the start-up handle of a program that may start programs, spec §11.2); without
 //!    either it is `Unsupported`. It runs as this process's user, or as the one
@@ -41,7 +52,7 @@
 //! `ExitStatus::code()` is the exit code, `None` for a killed process. `Child::kill` is
 //! `process_kill`.
 
-use sumi_abi::{KILL_BY_MANAGE, SPAWN_NAME_MAX, process_name_ok};
+use sumi_abi::{INTERP_PATH, KILL_BY_MANAGE, SPAWN_NAME_MAX, process_name_ok};
 use sumi_proto::kind;
 use sumi_proto::startup::{Startup, child_terminal};
 use sumi_sys::{
@@ -225,9 +236,29 @@ impl Command {
         };
         let env = self.env.capture();
         let (path, conn) = self.find_program(env.get(OsStr::new("PATH")).map(|p| p.as_bytes()))?;
-        let (elf, file_len) = ns::get_vmo(conn.sys())?;
+        let name = process_name(&path);
+        let (elf, file_len) = program_object(conn.sys(), name)?;
         drop(conn);
-        let refusal = header_refusal(&elf, file_len);
+        // Read before the spawn: what the file's headers say against it, and the run-time
+        // linker it names.
+        let (refusal, interp) = match read_headers(&elf, file_len) {
+            None => (None, None),
+            Some(Err(why)) => (Some(why), None),
+            Some(Ok(head)) => match sumi_elf::parse_headers(&head, file_len) {
+                Err(why) => (Some(why), None),
+                Ok(image) => match linker(&elf, &head, file_len, name)? {
+                    None => (None, None),
+                    Some((interp, len)) => {
+                        let refusal = if image.headers_vaddr.is_none() {
+                            Some(sumi_elf::ElfError::HeadersNotLoaded)
+                        } else {
+                            linker_refusal(&interp, len)
+                        };
+                        (refusal, Some(interp))
+                    }
+                },
+            },
+        };
 
         // The child's handles under their names; closed (by drop) if the spawn fails.
         let mut given: Vec<(Vec<u8>, OwnedHandle)> = Vec::new();
@@ -313,19 +344,17 @@ impl Command {
         let (pid, process) = sumi_sys::spawn(
             job,
             elf.sys(),
+            interp.as_ref().map(|interp| interp.sys()),
             &handles,
             &names,
-            process_name(&path),
+            name,
             identity,
             &bytes[..n],
         )
         .map_err(|e| match (e, refusal) {
             // The kernel decides, and logs why (`<name>: asks for …`); the caller is told the
             // same, which an errno could not say.
-            (sumi_sys::Error::Invalid, Some(why)) => io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{}: {why}", process_name(&path)),
-            ),
+            (sumi_sys::Error::Invalid, Some(why)) => refused(name, why),
             (e, _) => error(e),
         })?;
         // Spawned: the handles have left this process.
@@ -454,33 +483,113 @@ fn descriptor(
     })
 }
 
-/// Why the program in `elf` (a file of `file_len` bytes) cannot start, from its headers
-/// (`sumi_elf::parse_headers`, as the kernel's loader reads them; phase 7.5b Task 3): a file
-/// that asks for a main stack over 256 MiB, or for an interpreter, or that is no program. Read
-/// before the spawn so that, when the kernel refuses it (`Invalid`, which it decides and logs),
-/// `Command::spawn`'s error can say why. `None` if the headers pass, or cannot be read.
-///
-/// The reason is this reading's, not the kernel's: `Invalid` says only that the kernel refused
-/// the spawn, and it has other grounds for that (a handle's name, say). A file whose headers
-/// fail here and whose spawn the kernel refused for another reason is reported with the
-/// headers' reason, which is true of the file though it may not be what stopped it; the
-/// kernel's own line in the log says which it was.
-fn header_refusal(elf: &OwnedHandle, file_len: u64) -> Option<sumi_elf::ElfError> {
+/// The error of a program file refused for `why`: `<name>: <why>`, as the kernel logs it.
+fn refused(name: &str, why: sumi_elf::ElfError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("{name}: {why}"))
+}
+
+/// The memory object to start the program behind `conn` from, and the file's size: the
+/// file itself where its server shares its files (`GetSlice`: the system image, whose pages
+/// the kernel maps into the child in place of a copy), else a copy of it (`GetVmo`, which
+/// alone needs a quota). An empty file has no object: it is refused as the kernel refuses a
+/// file with no ELF header (`<name>: is too short to be a program`).
+fn program_object(conn: Handle, name: &str) -> io::Result<(OwnedHandle, u64)> {
+    match ns::get_slice(conn) {
+        Ok((Some(elf), len)) => Ok((elf, len)),
+        Ok((None, _)) => Err(refused(name, sumi_elf::ElfError::TooShort)),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => ns::get_vmo(conn),
+        Err(e) => Err(e),
+    }
+}
+
+/// The first bytes of the program file in `elf` (`file_len` bytes long): its ELF header and
+/// program-header table, as the kernel's loader reads them. `Some(Err(…))` for a file that
+/// has no such headers, `None` if they cannot be read (the spawn will say).
+fn read_headers(elf: &OwnedHandle, file_len: u64) -> Option<Result<Vec<u8>, sumi_elf::ElfError>> {
     let len = usize::try_from(file_len).unwrap_or(usize::MAX);
     let mut ehdr = [0u8; sumi_elf::EHDR_SIZE];
     if len < ehdr.len() {
-        return Some(sumi_elf::ElfError::TooShort);
+        return Some(Err(sumi_elf::ElfError::TooShort));
     }
     sumi_sys::vmo_read(elf.sys(), 0, &mut ehdr).ok()?;
     let headers = match sumi_elf::headers_len(&ehdr) {
         Ok(headers) => headers.min(len),
-        Err(why) => return Some(why),
+        Err(why) => return Some(Err(why)),
     };
     let mut head = Vec::new();
     head.try_reserve_exact(headers).ok()?;
     head.resize(headers, 0);
     sumi_sys::vmo_read(elf.sys(), 0, &mut head).ok()?;
-    sumi_elf::parse_headers(&head, file_len).err()
+    Some(Ok(head))
+}
+
+/// The run-time linker of the program `name` in `elf`, whose headers are `head`: `None` for
+/// a file that names none; else the one linker Sumi has ([`INTERP_PATH`]), opened through
+/// this process's view, as the object behind its file (`GetSlice` alone: it is a file of
+/// the system image, and a copy would not be shared) with the file's size.
+///
+/// The name in the file is only compared: a file that names anything else is refused
+/// (`<name>: its run-time linker is <path>; Sumi has only /sys/lib/ld-musl-x86_64.so.1`),
+/// as is one whose name cannot be read. The kernel never sees the name.
+fn linker(
+    elf: &OwnedHandle,
+    head: &[u8],
+    file_len: u64,
+    name: &str,
+) -> io::Result<Option<(OwnedHandle, u64)>> {
+    let (offset, len) = match sumi_elf::interp_range(head, file_len) {
+        Ok(None) => return Ok(None),
+        Ok(Some(range)) => range,
+        Err(why) => return Err(refused(name, why)),
+    };
+    // At most `sumi_elf::INTERP_NAME_MAX` (256) bytes, inside the file.
+    let mut named = [0u8; sumi_elf::INTERP_NAME_MAX as usize];
+    let named = &mut named[..len as usize];
+    sumi_sys::vmo_read(elf.sys(), offset, named).map_err(error)?;
+    // A C string: up to its NUL.
+    let named = named.split(|&b| b == 0).next().unwrap_or_default();
+    if named != INTERP_PATH.as_bytes() {
+        // The file's own bytes: shown so that they cannot be taken for anything else.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{name}: its run-time linker is {}; Sumi has only {INTERP_PATH}",
+                named.escape_ascii()
+            ),
+        ));
+    }
+    let unusable = |e: io::Error| {
+        io::Error::new(
+            e.kind(),
+            format!("{name}: its run-time linker {INTERP_PATH} cannot be used: {e}"),
+        )
+    };
+    let (conn, node) = ns::open_resolved(INTERP_PATH).map_err(unusable)?;
+    if node != kind::FILE {
+        return Err(refused(name, sumi_elf::ElfError::LinkerNotPlain));
+    }
+    match ns::get_slice(conn.sys()).map_err(unusable)? {
+        (Some(interp), len) => Ok(Some((interp, len))),
+        (None, _) => Err(refused(name, sumi_elf::ElfError::LinkerNotPlain)),
+    }
+}
+
+/// Why the kernel will not take the file in `interp` (`len` bytes) as a run-time linker, as
+/// its loader decides it: anything but a position-independent program file that names no
+/// linker itself and spans at most `sumi_abi::layout::INTERP_SPAN_MAX`. `None` if it is
+/// one, or its headers cannot be read. As for the program's own headers, this is this
+/// reading's reason, given only when the kernel refused the spawn.
+fn linker_refusal(interp: &OwnedHandle, len: u64) -> Option<sumi_elf::ElfError> {
+    let plain = match read_headers(interp, len)? {
+        Err(_) => false,
+        Ok(head) => sumi_elf::parse_headers(&head, len).is_ok_and(|image| {
+            let span = image.segments.iter().map(|s| s.vaddr + s.memsz).max();
+            image.kind == sumi_elf::ElfKind::Dyn
+                && !image.interp
+                && span.unwrap_or(0) <= sumi_abi::layout::INTERP_SPAN_MAX
+        }),
+    };
+    (!plain).then_some(sumi_elf::ElfError::LinkerNotPlain)
 }
 
 /// The child's process name (its log tag): the program's file name, cut to

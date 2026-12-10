@@ -38,6 +38,15 @@
 //!   `GetSlice`s, every handle kept, are all answered (pre-flight amendment A5: the server
 //!   holds one slice a file). `GetSlice` on `/boot/etc/console.conf`, on a file of `/tmp`
 //!   and on the directory `/sys/etc` is `UNSUPPORTED`.
+//! - `sys_start` (phase 7.7 Task 5, invariant M6): `Command::new("/bin/id")` starts a program
+//!   of the system image from its file itself (`GetSlice`: the kernel maps its code in place)
+//!   and it runs as this session's user (`uid=1000(test) …`); `Command::new("id")` finds the
+//!   same file through `PATH`. Then what that saves: it starts Fude (`fude -c 'read line'`,
+//!   which waits on a pipe) and reads the frames the session's job is charged, before the
+//!   start and right after it. The kernel has copied what it copies of a program when
+//!   `spawn` returns, so the difference must be fewer frames than half the pages of Fude's
+//!   file (it prints both numbers); a start that copied the file costs more than all of
+//!   them. It needs the session's `job` handle, which `sessiontest` gives it.
 //!
 //! With `after` (Review Focus 5 `ramfs_user_limit`), once `filler` has used up `guest`'s
 //! quarter: it writes 256 KiB to `/tmp/after` and reads them back (its own quarter is
@@ -49,13 +58,16 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::sumi::fs::{MetadataExt, PermissionsExt};
-use std::process::ExitCode;
+use std::os::sumi::handle::AsRawHandle;
+use std::os::sumi::process::CommandExt;
+use std::os::sumi::startup;
+use std::process::{Command, ExitCode, Stdio};
 
 use sumi_abi::{Error, MAP_EXEC, MAP_WRITE};
 use sumi_proto::file::StatReply;
 use sumi_proto::{Status, UNSUPPORTED, kind};
 use sumi_rt::supervise::StatusName;
-use sumi_rt::{Handle, deadline_after, file, handle_close, ns, vm, vmo_read, vmo_write};
+use sumi_rt::{Handle, deadline_after, file, handle_close, job_usage, ns, vm, vmo_read, vmo_write};
 
 const HOME: &str = "/home/test";
 const TEST_UID: u32 = 1000;
@@ -74,6 +86,7 @@ const CASES: &[Case] = &[
     ("sys_read_only", sys_read_only),
     ("sys_ids", sys_ids),
     ("sys_slice", sys_slice),
+    ("sys_start", sys_start),
 ];
 
 /// The system image's own file, and what it holds (xtask writes it: `image::sysimage`).
@@ -561,6 +574,91 @@ fn after() -> Result<(), String> {
         "remove guest's /tmp/fill",
     )?;
     ok(fs::remove_file("/tmp/after"), "remove /tmp/after")
+}
+
+/// The frames the session's job (`job`) is charged, read once the number stands still (a
+/// program that has just ended is taken apart a moment after its starter hears of it).
+fn settled_frames(job: Handle) -> Result<u64, String> {
+    let read = || job_usage(job).map(|u| u.frames);
+    let mut last = read().map_err(|e| format!("job_usage: {e:?}"))?;
+    for _ in 0..200 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now = read().map_err(|e| format!("job_usage: {e:?}"))?;
+        if now == last {
+            return Ok(now);
+        }
+        last = now;
+    }
+    Err(format!("the job's frames never stood still (last {last})"))
+}
+
+/// The largest program of the system image.
+const FUDE: &str = "/bin/fude";
+
+fn sys_start() -> Result<(), String> {
+    // What `id` prints for this session's user, to its first space.
+    let me = format!("uid={TEST_UID}(test) ");
+    let run = |program: &str| -> Result<(), String> {
+        let out = ok(
+            Command::new(program).stdin(Stdio::null()).output(),
+            &format!("starting {program}"),
+        )?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() || !said.starts_with(&me) {
+            return Err(format!(
+                "{program}: {} and said {said:?} ({:?} on stderr)",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(())
+    };
+    // A file of the system image, by its path and through `PATH`.
+    run("/bin/id")?;
+    run("id")?;
+    // What sharing saves. The kernel has mapped a program whole when `spawn` returns, and
+    // every page it copied is charged to the job by then: a Fude that waits for a line
+    // must have cost fewer frames than half its file's pages (nine in ten are code and
+    // read-only data), which a start that copied the file could not.
+    let job = startup::take("job").ok_or("no job handle")?;
+    let job = Handle(job.as_raw_handle());
+    let file_pages = ok(fs::metadata(FUDE), "the size of fude")?
+        .len()
+        .div_ceil(PAGE);
+    let before = settled_frames(job)?;
+    let mut command = Command::new(FUDE);
+    if let Some(job) = startup::take("job") {
+        command.handle("job", job);
+    }
+    let mut child = ok(
+        command
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn(),
+        "starting fude",
+    )?;
+    let with = job_usage(job).map(|u| u.frames);
+    let running = child.try_wait();
+    // Its input ends: `read` fails and the shell ends.
+    drop(child.stdin.take());
+    let status = ok(child.wait(), "waiting for fude")?;
+    let with = with.map_err(|e| format!("job_usage: {e:?}"))?;
+    if ok(running, "asking for fude's end")?.is_some() {
+        return Err(format!(
+            "fude had ended before the job's frames were read ({status})"
+        ));
+    }
+    let cost = with.saturating_sub(before);
+    println!("sys_start: a started fude costs {cost} frames; its file has {file_pages} pages");
+    if cost == 0 || cost * 2 >= file_pages {
+        return Err(format!(
+            "a started fude costs {cost} frames and its file has {file_pages} pages: \
+             its code is not shared"
+        ));
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {

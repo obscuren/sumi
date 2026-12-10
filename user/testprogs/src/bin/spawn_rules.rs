@@ -2,7 +2,7 @@
 //! every listed handle with the caller (`spawn_moves_handles_atomically`). Its bootstrap
 //! passes `debug_log`, `job` and `elf` (a memory object holding a valid image). No spawn here
 //! succeeds; check 22 is a process name with a control or bidi character. Every check has its
-//! own number (not in order: later checks took the numbers 23 to 36; a check in a loop repeats
+//! own number (not in order: later checks took the numbers 23 to 40; a check in a loop repeats
 //! its number), and so does every setup failure (31, 32, 34, 35, 36, then 100 and 101 before
 //! any check), so an exit code names one. Exits with 0 if every check held, otherwise with the
 //! number of the first that failed; logs `listed handles stayed` once the stale-handle case
@@ -44,13 +44,13 @@ fn main() -> i64 {
     // A stale handle in the list: BadHandle, and the other one is still ours.
     check!(
         2,
-        spawn(job, elf, &[a, stale], b"a\0b\0", "x", None, &[]) == Err(Error::BadHandle)
+        spawn(job, elf, None, &[a, stale], b"a\0b\0", "x", None, &[]) == Err(Error::BadHandle)
     );
     check!(3, debug_write(a, "listed handles stayed") == Ok(()));
     // Listed twice: Invalid.
     check!(
         4,
-        spawn(job, elf, &[a, a], b"a\0a\0", "x", None, &[]) == Err(Error::Invalid)
+        spawn(job, elf, None, &[a, a], b"a\0a\0", "x", None, &[]) == Err(Error::Invalid)
     );
     // Without TRANSFER: AccessDenied, and `a` stays.
     let Ok(stuck) = handle_duplicate(log, rights::WRITE) else {
@@ -58,7 +58,7 @@ fn main() -> i64 {
     };
     check!(
         5,
-        spawn(job, elf, &[a, stuck], b"a\0b\0", "x", None, &[]) == Err(Error::AccessDenied)
+        spawn(job, elf, None, &[a, stuck], b"a\0b\0", "x", None, &[]) == Err(Error::AccessDenied)
     );
     check!(
         30,
@@ -69,7 +69,7 @@ fn main() -> i64 {
     for names in [&b"a"[..], b"a\0b\0", b"", b"\0\0"] {
         check!(
             6,
-            spawn(job, elf, &[a], names, "x", None, &[]) == Err(Error::Invalid)
+            spawn(job, elf, None, &[a], names, "x", None, &[]) == Err(Error::Invalid)
         );
     }
     // Two handles under one name: Invalid (`Bootstrap::take` could never take the second),
@@ -79,7 +79,7 @@ fn main() -> i64 {
     };
     check!(
         33,
-        spawn(job, elf, &[first, second], b"a\0a\0", "x", None, &[]) == Err(Error::Invalid)
+        spawn(job, elf, None, &[first, second], b"a\0a\0", "x", None, &[]) == Err(Error::Invalid)
     );
     check!(
         23,
@@ -90,13 +90,13 @@ fn main() -> i64 {
     long_names[..SPAWN_NAME_MAX + 1].copy_from_slice(&long);
     check!(
         7,
-        spawn(job, elf, &[a], &long_names, "x", None, &[]) == Err(Error::Invalid)
+        spawn(job, elf, None, &[a], &long_names, "x", None, &[]) == Err(Error::Invalid)
     );
     // The process name: at most SPAWN_NAME_MAX bytes of UTF-8.
     let long_name = core::str::from_utf8(&long).unwrap_or("");
     check!(
         8,
-        spawn(job, elf, &[], &[], long_name, None, &[]) == Err(Error::Invalid)
+        spawn(job, elf, None, &[], &[], long_name, None, &[]) == Err(Error::Invalid)
     );
     let mut process = 0u64;
     let mut args = SpawnArgs {
@@ -112,6 +112,7 @@ fn main() -> i64 {
         out_process: &mut process,
         startup: core::ptr::null(),
         startup_len: 0,
+        interp_vmo: 0,
     };
     check!(
         9,
@@ -178,7 +179,7 @@ fn main() -> i64 {
     };
     check!(
         14,
-        spawn(job, elf, &[a], b"a\0", "x", Some(&identity), &[]) == Err(Error::BadHandle)
+        spawn(job, elf, None, &[a], b"a\0", "x", Some(&identity), &[]) == Err(Error::BadHandle)
     );
 
     // The job needs SPAWN, the image READ; each must be of its own type.
@@ -187,26 +188,44 @@ fn main() -> i64 {
     };
     check!(
         15,
-        spawn(no_spawn, elf, &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
+        spawn(no_spawn, elf, None, &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
     );
     let Ok(no_read) = handle_duplicate(elf, rights::MAP) else {
         return 35;
     };
     check!(
         16,
-        spawn(job, no_read, &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
+        spawn(job, no_read, None, &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
     );
     check!(
         17,
-        spawn(elf, elf, &[], &[], "x", None, &[]) == Err(Error::WrongType)
+        spawn(elf, elf, None, &[], &[], "x", None, &[]) == Err(Error::WrongType)
     );
     check!(
         28,
-        spawn(job, log, &[], &[], "x", None, &[]) == Err(Error::WrongType)
+        spawn(job, log, None, &[], &[], "x", None, &[]) == Err(Error::WrongType)
     );
     check!(
         18,
-        spawn(Handle(0), elf, &[], &[], "x", None, &[]) == Err(Error::BadHandle)
+        spawn(Handle(0), elf, None, &[], &[], "x", None, &[]) == Err(Error::BadHandle)
+    );
+    // The run-time linker's object (phase 7.7), when one is named: a handle like the
+    // image's, checked after it, whether or not the image's file names a linker.
+    check!(
+        37,
+        spawn(job, elf, Some(stale), &[a], b"a\0", "x", None, &[]) == Err(Error::BadHandle)
+    );
+    check!(
+        38,
+        spawn(job, elf, Some(log), &[a], b"a\0", "x", None, &[]) == Err(Error::WrongType)
+    );
+    check!(
+        39,
+        spawn(job, elf, Some(no_read), &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
+    );
+    check!(
+        40,
+        spawn(job, no_read, Some(log), &[a], b"a\0", "x", None, &[]) == Err(Error::AccessDenied)
     );
     // A memory object that holds no executable.
     let Ok(junk) = vmo_create(4096) else {
@@ -215,7 +234,7 @@ fn main() -> i64 {
     check!(19, vmo_write(junk, 0, b"\x7fELF").is_ok());
     check!(
         20,
-        spawn(job, junk, &[a], b"a\0", "x", None, &[]) == Err(Error::Invalid)
+        spawn(job, junk, None, &[a], b"a\0", "x", None, &[]) == Err(Error::Invalid)
     );
     // A name with a control or bidi character (one of each kind): Invalid, and `a` stays
     // ours. A name tags every log line its process writes (invariant B10).
@@ -229,7 +248,7 @@ fn main() -> i64 {
     ] {
         check!(
             22,
-            spawn(job, elf, &[a], b"a\0", name, None, &[]) == Err(Error::Invalid)
+            spawn(job, elf, None, &[a], b"a\0", name, None, &[]) == Err(Error::Invalid)
         );
     }
     // After all that, `a` is still ours.

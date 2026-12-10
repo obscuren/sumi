@@ -466,6 +466,15 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        // A stand-in for a run-time linker: the kernel's tests load it as the second
+        // object of a program patched to name one.
+        bin: "interp_stub",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_INTERP_STUB_ELF"),
+        place: None,
+    },
+    Program {
+        package: "testprogs",
         bin: "deep_main",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_DEEP_MAIN_ELF"),

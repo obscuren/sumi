@@ -301,7 +301,7 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   (Review Focus 5). The connection's queue holds 64 messages: an `Open` that finds it full
   waits for `SIG_WRITABLE` and is written again, never failing with `WouldBlock`
   (`opens_outrun_the_queue`: 80 opens at once). Requests on an opened connection (`Stat`,
-  `Read`, `ReadDir`, `GetVmo`, and the writes below) carry a fresh `txid`, and a reply with another one is dropped.
+  `Read`, `ReadDir`, `GetVmo`, `GetSlice`, and the writes below) carry a fresh `txid`, and a reply with another one is dropped.
   Waits have no deadline, as a read on Unix; a server that is gone ends them (the one
   exception is the wall-clock read, see Time). Statuses map to
   `ErrorKind`s:
@@ -338,9 +338,29 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   duplicate, can go the other way (`std-rules`' `pipe_directions`). `AsRawHandle` gives a
   pipe end's or a `ChildStd*`'s handle.
 - **Processes** (`process.rs`). `Command::spawn` resolves the program (a name with `/` as a
-  path, else each `PATH` entry of the child's environment in order), fetches its ELF with
-  `GetVmo`, and spawns it into `CommandExt::job`'s job or the process's own `job`
-  (`Unsupported` without one). The child gets a **fresh** `ns` (`Open("", 0)` on this
+  path, else each `PATH` entry of the child's environment in order), fetches its file, and
+  spawns it into `CommandExt::job`'s job or the process's own `job`
+  (`Unsupported` without one). **The file** (phase 7.7 Task 5; `ns::get_slice`): it is asked
+  for as it is with `GetSlice`, which a server that shares its files answers (`sysfsd`: a
+  slice of the system image, with `EXECUTE` and `MAP`, so the kernel maps the program's
+  code and read-only data into the child in place, shared with every other program started
+  from that file, invariant M6); any other server answers `UNSUPPORTED`, and the file is
+  fetched as a copy with `GetVmo` as before, paid for from a quota (`/boot`; `ramfsd`
+  refuses that too, as before: no program starts from `/tmp` or a home). An
+  empty file, which has no object, is refused as the kernel refuses a file without a
+  header (`<program>: is too short to be a program`). **Its run-time linker** (invariant
+  B15): a file with a `PT_INTERP` header (`sumi_elf::interp_range`) is started with
+  `sumi_abi::INTERP_PATH`, `/sys/lib/ld-musl-x86_64.so.1`, the one linker Sumi has, opened
+  through this process's own view and asked for with `GetSlice` alone (no copy: it must be
+  shared), which goes to `spawn` as its second object; a file that names any other path
+  fails with `InvalidInput` and `<program>: its run-time linker is <path>; Sumi has only
+  /sys/lib/ld-musl-x86_64.so.1` (the path's bytes escaped), and one whose linker cannot be
+  opened with `<program>: its run-time linker /sys/lib/ld-musl-x86_64.so.1 cannot be used:
+  <why>`. The kernel reads no path: this check is the only one. When the kernel refuses the
+  spawn (`Invalid`), the error says why as the kernel's log does (`<program>: <reason>`,
+  `sumi_elf::ElfError`'s text): the headers' own refusal, `its headers are not in a loaded
+  segment; a run-time linker could not read them`, or `its run-time linker is not a
+  position-independent file without a linker of its own`. The child gets a **fresh** `ns` (`Open("", 0)` on this
   process's root, never a duplicate: invariant P2), `fd:0`–`fd:2` as its `Stdio` say
   (inherit: a duplicate of this process's own stream, none if it has none or has a file
   there, since two holders of one file connection would read each other's replies; null:

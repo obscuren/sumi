@@ -33,6 +33,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "interp_stub"
+path = "src/bin/interp_stub.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "chan_rules"
 path = "src/bin/chan_rules.rs"
 test = false

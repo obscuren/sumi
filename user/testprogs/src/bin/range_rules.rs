@@ -33,6 +33,15 @@
 //! - `loader`, with `ctl` and `code`: the records the test makes as the loader would (a
 //!   read-only one at [`L`], an executable one at [`LX`]) are the loader's pages to every
 //!   call ([`loader`], from 1100).
+//! - `own_text`, with `ctl` and `code`: the program itself was loaded from a file of an
+//!   image, so its code and its read-only data are the file's own pages, shared; no call
+//!   unmaps, replaces or changes them ([`own_text`], from 1200). It tells the test where a
+//!   page of each is.
+//! - `spawns`, with `ctl`, `job` and `elf` (and `interp`, if the test gives one): starts
+//!   `elf` in `job` as a child, with `interp` as its run-time linker, says `spawned` and
+//!   waits for `end`, so that the test sees what the child was loaded with; then kills it
+//!   ([`spawns`], from 1300). A spawn that fails ends the part with 1390 plus the error's
+//!   number.
 #![no_std]
 #![no_main]
 
@@ -40,11 +49,12 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use sumi_rt::{
-    Error, Handle, MAP_EXEC, MAP_REPLACE, MAP_WRITE, MsgInfo, SIG_PEER_CLOSED, SIG_READABLE,
-    bootstrap, channel_create, channel_read, channel_write, deadline_after, debug_write,
-    handle_close, handle_duplicate, job_usage, rights, touch_stack, vm_give_back, vm_protect,
-    vm_unmap, vmo_create, vmo_create_on_touch, vmo_map, vmo_map_range, vmo_read, vmo_read_raw,
-    vmo_slice, vmo_unmap, vmo_write, vmo_write_raw, wait_one,
+    Error, Handle, MAP_EXEC, MAP_REPLACE, MAP_WRITE, MsgInfo, SIG_EXITED, SIG_PEER_CLOSED,
+    SIG_READABLE, bootstrap, channel_create, channel_read, channel_write, deadline_after,
+    debug_write, handle_close, handle_duplicate, job_usage, process_kill, rights, spawn,
+    touch_stack, vm_give_back, vm_protect, vm_unmap, vmo_create, vmo_create_on_touch, vmo_map,
+    vmo_map_range, vmo_read, vmo_read_raw, vmo_slice, vmo_unmap, vmo_write, vmo_write_raw,
+    wait_one,
 };
 
 macro_rules! check {
@@ -103,6 +113,15 @@ fn own_page() -> u64 {
 /// A page of the program's own code.
 fn text_page() -> u64 {
     (main as *const () as u64) & !(PAGE - 1)
+}
+
+/// Read-only data of the program's own: bytes of the file that nothing relocates, so they
+/// lie in its first, read-only segment.
+static CONSTANT: [u8; 16] = *b"range_rules data";
+
+/// The page [`CONSTANT`] lies in.
+fn constant_page() -> u64 {
+    (core::hint::black_box(&CONSTANT) as *const [u8; 16] as u64) & !(PAGE - 1)
 }
 
 /// The handle of a one-page object the probes copy through.
@@ -235,6 +254,18 @@ fn main() -> i64 {
             return 2;
         };
         return loader(ctl, code);
+    }
+    if boot.take("own_text").is_some() {
+        let Some(code) = boot.take("code") else {
+            return 2;
+        };
+        return own_text(ctl, code);
+    }
+    if boot.take("spawns").is_some() {
+        let (Some(job), Some(elf)) = (boot.take("job"), boot.take("elf")) else {
+            return 2;
+        };
+        return spawns(ctl, job, elf, boot.take("interp"));
     }
     1
 }
@@ -1159,7 +1190,7 @@ fn on_touch() -> i64 {
 }
 
 /// Amendment A1: a record the loader made is a loader page to every call. The test maps
-/// two pages read-only at [`L`] and one executable at [`LX`] as the loader will (phase 7.7,
+/// two pages read-only at [`L`] and one executable at [`LX`] as the loader does (phase 7.7,
 /// Task 5), between `ready` and `go`. `code` has `EXECUTE`.
 fn loader(ctl: Handle, code: Handle) -> i64 {
     let Some(v) = marked(2, 0x30) else {
@@ -1224,6 +1255,96 @@ fn loader(ctl: Handle, code: Handle) -> i64 {
     check!(1133, channel_write(ctl, b"done", &[]) == Ok(()));
     check!(1134, next_is(ctl, b"end"));
     check!(1135, handle_close(v) == Ok(()));
+    0
+}
+
+/// Review Focus 4, through the real loader: this program was started from a file of an
+/// image (a handle with `EXECUTE` and `MAP`), so its code and its read-only data are that
+/// file's pages, mapped in place. They are pages the program was loaded with: no call
+/// unmaps or replaces them (not with a second executable page either), and none can take
+/// write from them, since they never had it. `code` has `EXECUTE`. The test reads the page
+/// tables and the object's counts before and after.
+fn own_text(ctl: Handle, code: Handle) -> i64 {
+    let (text, constant) = (text_page(), constant_page());
+    let Some(v) = marked(2, 0x30) else {
+        return 1200;
+    };
+    let mut where_ = [0u8; 16];
+    where_[..8].copy_from_slice(&text.to_le_bytes());
+    where_[8..].copy_from_slice(&constant.to_le_bytes());
+    check!(1201, channel_write(ctl, &where_, &[]) == Ok(()));
+    check!(1202, next_is(ctl, b"go"));
+    check!(1203, read_only(text) && read_only(constant));
+    for page in [text, constant] {
+        // Never replaced, by any access; never mapped over.
+        check!(
+            1204,
+            vmo_map_range(v, page, 0, PAGE, MAP_REPLACE) == INVALID
+        );
+        check!(
+            1205,
+            vmo_map_range(v, page, 0, PAGE, MAP_REPLACE | MAP_WRITE) == INVALID
+        );
+        check!(1206, vmo_map_range(v, page, 0, PAGE, 0) == INVALID);
+        check!(
+            1207,
+            vmo_map_range(v, page - PAGE, 0, 2 * PAGE, MAP_REPLACE) == INVALID
+        );
+        check!(1208, vmo_map(v, page, 0) == Err(Error::Invalid));
+        // Not by a second executable page either.
+        check!(
+            1209,
+            vmo_map_range(code, page, PAGE, PAGE, MAP_REPLACE | MAP_EXEC) == INVALID
+        );
+        check!(
+            1210,
+            vmo_map_range(code, page, 0, PAGE, MAP_EXEC) == INVALID
+        );
+        // Never unmapped, by either call, alone or with the addresses around it.
+        check!(1211, vm_unmap(page, PAGE) == INVALID);
+        check!(1212, vm_unmap(page - PAGE, 3 * PAGE) == INVALID);
+        check!(1213, vmo_unmap(page) == Err(Error::Invalid));
+        // `vm_protect` is 0 and changes nothing: there is no write to take.
+        check!(1214, vm_protect(page, PAGE) == Ok(()));
+        check!(1215, read_only(page));
+    }
+    // A range from a mapping of the program's own up over everything it was loaded with:
+    // refused whole.
+    check!(1216, vmo_map_range(v, A, 0, 2 * PAGE, MAP_WRITE) == Ok(()));
+    check!(1217, vm_unmap(A, USER_TOP - A) == INVALID);
+    check!(1218, peek(A) == 0x30 && writable(A + PAGE));
+    check!(1219, vm_unmap(A, 2 * PAGE) == Ok(()));
+    // The program still runs (code it has not run yet), and its constant still reads.
+    check!(1220, still_runs(9) == 28);
+    check!(
+        1221,
+        peek(core::hint::black_box(&CONSTANT) as *const [u8; 16] as u64) == b'r'
+    );
+    check!(1222, channel_write(ctl, b"done", &[]) == Ok(()));
+    check!(1223, next_is(ctl, b"end"));
+    check!(1224, handle_close(v) == Ok(()));
+    0
+}
+
+/// Starts `elf` in `job` with `interp` as its run-time linker, as any program starts one,
+/// and holds the child while the test looks at what it was loaded with: whether the kernel
+/// shared the file's pages is decided by the rights of the handles this program was given.
+fn spawns(ctl: Handle, job: Handle, elf: Handle, interp: Option<Handle>) -> i64 {
+    let child = match spawn(job, elf, interp, &[], &[], "shared_child", None, &[]) {
+        Ok((_, child)) => child,
+        // The error's own number (negative), from 1390 up.
+        Err(e) => return 1390 - e as i64,
+    };
+    // The handles the child was loaded from stay with this program.
+    check!(1301, handle_duplicate(elf, rights::READ).is_ok());
+    check!(1302, channel_write(ctl, b"spawned", &[]) == Ok(()));
+    check!(1303, next_is(ctl, b"end"));
+    check!(1304, process_kill(child) == Ok(()));
+    check!(
+        1305,
+        wait_one(child, SIG_EXITED, deadline_after(WAIT_NS)).is_ok_and(|s| s & SIG_EXITED != 0)
+    );
+    check!(1306, handle_close(child) == Ok(()));
     0
 }
 

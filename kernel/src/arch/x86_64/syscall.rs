@@ -181,9 +181,10 @@ fn run(frame: &SyscallFrame) -> i64 {
     crate::user::syscalls::dispatch(frame.rax, args)
 }
 
-/// Enters ring 3 at `rip` with stack pointer `rsp`, `arg` in `rdi`, interrupts enabled and
-/// every other general-purpose register zeroed. Never returns: the thread comes back into the
-/// kernel only through `syscall` or a trap, on its kernel stack's top.
+/// Enters ring 3 at `rip` with stack pointer `rsp`, the three arguments in `rdi`, `rsi` and
+/// `rdx`, interrupts enabled and every other general-purpose register zeroed. Never returns:
+/// the thread comes back into the kernel only through `syscall` or a trap, on its kernel
+/// stack's top.
 ///
 /// # Safety
 /// Interrupts must be disabled and the GS base must be the kernel's. The active address space
@@ -191,7 +192,7 @@ fn run(frame: &SyscallFrame) -> i64 {
 /// `iretq` to a non-canonical `rip` would fault in ring 0), and
 /// `gdt::set_kernel_stack`/`PerCpu::kernel_rsp` must hold the running thread's kernel stack top.
 #[unsafe(naked)]
-pub unsafe extern "C" fn enter_user(rip: u64, rsp: u64, arg: u64) -> ! {
+pub unsafe extern "C" fn enter_user(rip: u64, rsp: u64, rdi: u64, rsi: u64, rdx: u64) -> ! {
     naked_asm!(
         // The `iretq` frame: SS, RSP, RFLAGS, CS, RIP.
         "push {ss}",
@@ -199,13 +200,14 @@ pub unsafe extern "C" fn enter_user(rip: u64, rsp: u64, arg: u64) -> ! {
         "push {rflags}",
         "push {cs}",
         "push rdi",
-        // The argument, from the third argument register.
+        // The three arguments, from the third, fourth and fifth argument registers (`rdx`,
+        // `rcx`, `r8`), each moved once its target has been read.
         "mov rdi, rdx",
+        "mov rsi, rcx",
+        "mov rdx, r8",
         "xor eax, eax",
         "xor ebx, ebx",
         "xor ecx, ecx",
-        "xor edx, edx",
-        "xor esi, esi",
         "xor ebp, ebp",
         "xor r8d, r8d",
         "xor r9d, r9d",

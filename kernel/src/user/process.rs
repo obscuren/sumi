@@ -744,28 +744,51 @@ pub struct Prepared {
     bootstrap: Bootstrap,
 }
 
+/// [`prepare_linked`] with no run-time linker to give: a file that names one does not start.
+pub fn prepare<S: ElfSource + ?Sized>(
+    job: &Arc<Job>,
+    elf: &S,
+    name: &str,
+    identity: Identity,
+    nhandles: usize,
+    names: &[u8],
+    startup_len: usize,
+) -> Result<Prepared, SpawnError> {
+    prepare_linked(job, elf, None, name, identity, nhandles, names, startup_len)
+}
+
 /// Makes a process of `job` from the image `elf` holds (read from it as it loads, never copied
-/// whole: see `loader`), called `name` and acting as `identity`, whose
+/// whole: see `loader`) and, if that file names a run-time linker, from the linker's file
+/// `interp` with it, called `name` and acting as `identity`, whose
 /// bootstrap will carry `nhandles` handles named by `names` (one per handle, each followed by
 /// a NUL) and then `startup_len` start-up bytes (zero until [`Prepared::startup_mut`] fills
 /// them in), but does not start it. Charges, in this order: the process slot, the image (a
-/// buffer for its headers while they are read, then its pages) and the record of its main
+/// buffer for its headers while they are read, then the pages it does not share, and a
+/// record for each segment it does) and the record of its main
 /// stack (whose pages are charged as the program touches them: `loader`), the bootstrap
 /// channel and message, the handle table, the process, its first thread
 /// (`sched::new_user_thread`). That thread starts at `PRIORITY_DEFAULT`, or at the job's
-/// ceiling if that is lower, at the image's entry point with its stack pointer at the main
-/// stack's top. `Invalid` for a name over `SPAWN_NAME_MAX` bytes, names that do
+/// ceiling if that is lower, with its stack pointer at the main stack's top: at the image's
+/// entry point with every other register zero, or, for a program with a run-time linker, at
+/// the linker's entry point with the address of the program's ELF header in `rsi` and the
+/// program's entry point in `rdx` (`loader`, invariant B15). `Invalid` for a name over
+/// `SPAWN_NAME_MAX` bytes, names that do
 /// not match, or names and start-up bytes past `MSG_MAX_BYTES` together; on any error nothing
 /// is left allocated or charged.
 ///
 /// A file refused for a reason its user can act on is logged, since `Invalid` alone does not
 /// say why (`kwarn`, tag `user`, `<name>: <reason>`, the reason being `sumi_elf::ElfError`'s
-/// own text): one that needs an interpreter (`<name>: needs shared libraries (phase 7.7)`)
-/// and one that asks for a main stack over the most (`<name>: asks for a 300 MiB stack; the
-/// most is 256 MiB`).
-pub fn prepare<S: ElfSource + ?Sized>(
+/// own text): one that asks for a main stack over the most (`<name>: asks for a 300 MiB
+/// stack; the most is 256 MiB`), and the three of a program with a run-time linker: none was
+/// given (`<name>: needs a run-time linker, and none was given`), the one given is no such
+/// file (`<name>: its run-time linker is not a position-independent file without a linker of
+/// its own`), or the program's own headers are in no segment (`<name>: its headers are not
+/// in a loaded segment; a run-time linker could not read them`).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_linked<S: ElfSource + ?Sized>(
     job: &Arc<Job>,
     elf: &S,
+    interp: Option<&dyn ElfSource>,
     name: &str,
     identity: Identity,
     nhandles: usize,
@@ -784,11 +807,15 @@ pub fn prepare<S: ElfSource + ?Sized>(
     let Loaded {
         space,
         entry,
+        linked,
         stack_top,
         ..
-    } = loader::load(job, elf).inspect_err(|e| {
+    } = loader::load_linked(job, elf, interp).inspect_err(|e| {
         if let LoadError::Elf(
-            reason @ (ElfError::NeedsInterpreter | ElfError::StackTooLarge { .. }),
+            reason @ (ElfError::NeedsInterpreter
+            | ElfError::LinkerNotPlain
+            | ElfError::HeadersNotLoaded
+            | ElfError::StackTooLarge { .. }),
         ) = e
         {
             kwarn!(tag: "user", "{name}: {reason}");
@@ -802,7 +829,7 @@ pub fn prepare<S: ElfSource + ?Sized>(
         .insert(Object::Channel(bootstrap.reader()), BOOTSTRAP_RIGHTS)
         .map_err(oom)?;
     let process = Process::new(slot, name, identity, space, handles).map_err(oom)?;
-    let thread = first_thread(&process, entry, stack_top).ok_or(SpawnError::OutOfMemory)?;
+    let thread = first_thread(&process, entry, stack_top, linked).ok_or(SpawnError::OutOfMemory)?;
     Ok(Prepared {
         process,
         thread,
@@ -864,6 +891,31 @@ pub fn spawn(
     Ok(prepared.start(handles))
 }
 
+/// [`spawn`] from any source, with `interp` as the run-time linker of a program that names
+/// one (see [`prepare_linked`]): what the `spawn` system call does, without a caller.
+#[cfg(feature = "ktest")]
+pub fn spawn_linked<S: ElfSource + ?Sized>(
+    job: &Arc<Job>,
+    elf: &S,
+    interp: Option<&dyn ElfSource>,
+    name: &str,
+    handles: alloc::vec::Vec<(Object, u32)>,
+    names: &[u8],
+) -> Result<(u64, Arc<Process>), SpawnError> {
+    let prepared = prepare_linked(
+        job,
+        elf,
+        interp,
+        name,
+        Identity::ROOT,
+        handles.len(),
+        names,
+        0,
+    )?;
+    prepared.check_job()?;
+    Ok(prepared.start(handles))
+}
+
 /// Starts `elf` in `job` as root, with the debug log as its only bootstrap handle.
 #[cfg(feature = "ktest")]
 pub fn spawn_with_log(
@@ -882,11 +934,19 @@ pub fn spawn_with_log(
     )
 }
 
-/// A process's first thread, entering ring 3 at `rip` with stack pointer `rsp`, at
-/// `PRIORITY_DEFAULT` or the job's ceiling if that is lower. `None` if there is no room.
-fn first_thread(process: &Arc<Process>, rip: u64, rsp: u64) -> Option<UserThread> {
+/// A process's first thread, entering ring 3 at `rip` with stack pointer `rsp`, 0 in `rdi`
+/// and `linked` in `rsi` and `rdx` (`Loaded::linked`: zeros but for a program with a
+/// run-time linker), at `PRIORITY_DEFAULT` or the job's ceiling if that is lower. `None` if
+/// there is no room.
+fn first_thread(
+    process: &Arc<Process>,
+    rip: u64,
+    rsp: u64,
+    linked: [u64; 2],
+) -> Option<UserThread> {
     let priority = sched::PRIORITY_DEFAULT.min(process.job.effective_max_priority());
-    sched::new_user_thread(process.clone(), rip, rsp, 0, priority)
+    let [rsi, rdx] = linked;
+    sched::new_user_thread(process.clone(), rip, rsp, [0, rsi, rdx], priority)
 }
 
 /// Starts a joinable first thread in `process`, made by hand with [`Process::new`] (no ELF
@@ -894,7 +954,7 @@ fn first_thread(process: &Arc<Process>, rip: u64, rsp: u64) -> Option<UserThread
 /// [`Prepared::start`] does. `None` if there is no room for the thread.
 #[cfg(feature = "ktest")]
 pub fn start_thread(process: &Arc<Process>, rip: u64, rsp: u64) -> Option<ThreadId> {
-    let thread = first_thread(process, rip, rsp)?;
+    let thread = first_thread(process, rip, rsp, [0, 0])?;
     Some(process.start_first(thread, false))
 }
 

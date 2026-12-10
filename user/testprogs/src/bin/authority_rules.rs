@@ -155,17 +155,18 @@ fn main() -> i64 {
     identity.groups[0] = 100;
     check!(
         1,
-        spawn(job, elf, &[], &[], "as_1000", Some(&identity), &[]) == Err(Error::AccessDenied)
+        spawn(job, elf, None, &[], &[], "as_1000", Some(&identity), &[])
+            == Err(Error::AccessDenied)
     );
     identity.authority = 0;
     check!(
         2,
-        spawn(job, elf, &[], &[], "as_1000", Some(&identity), &[]) == Err(Error::BadHandle)
+        spawn(job, elf, None, &[], &[], "as_1000", Some(&identity), &[]) == Err(Error::BadHandle)
     );
     identity.authority = log.0;
     check!(
         3,
-        spawn(job, elf, &[], &[], "as_1000", Some(&identity), &[]) == Err(Error::WrongType)
+        spawn(job, elf, None, &[], &[], "as_1000", Some(&identity), &[]) == Err(Error::WrongType)
     );
     // Rights only shrink: the weak authority cannot be given SPAWN_AS back.
     check!(
@@ -205,7 +206,7 @@ fn main() -> i64 {
     check!(13, job_open_process(log, sibling) == Err(Error::WrongType));
 
     // A spawner reads its own child's memory.
-    let Ok((child_pid, child)) = spawn(job, elf, &[], &[], "child", None, &[]) else {
+    let Ok((child_pid, child)) = spawn(job, elf, None, &[], &[], "child", None, &[]) else {
         return 14;
     };
     check!(15, reads_pattern(child));
@@ -272,8 +273,8 @@ fn main() -> i64 {
         job_create_raw(job, KERNEL_PTR, 0) == Error::Fault as i64
     );
     let (Ok((a_pid, a)), Ok((b_pid, b))) = (
-        spawn(sub, elf, &[], &[], "a", None, &[]),
-        spawn(sub, elf, &[], &[], "b", None, &[]),
+        spawn(sub, elf, None, &[], &[], "a", None, &[]),
+        spawn(sub, elf, None, &[], &[], "b", None, &[]),
     ) else {
         return 25;
     };
@@ -309,7 +310,7 @@ fn main() -> i64 {
     // A killed job stays killed: nothing more starts in it, and no job is made below it.
     check!(
         35,
-        spawn(sub, elf, &[], &[], "late", None, &[]).map(|_| ()) == Err(Error::Invalid)
+        spawn(sub, elf, None, &[], &[], "late", None, &[]).map(|_| ()) == Err(Error::Invalid)
     );
     check!(35, job_create(sub, &limits, 0) == Err(Error::Invalid));
     // A job's limits hold for whoever made it.
@@ -322,7 +323,7 @@ fn main() -> i64 {
     };
     check!(
         34,
-        spawn(empty, elf, &[], &[], "x", None, &[]).map(|_| ()) == Err(Error::NoMemory)
+        spawn(empty, elf, None, &[], &[], "x", None, &[]).map(|_| ()) == Err(Error::NoMemory)
     );
 
     // The debug authority, which exists only with SIP off, reads any process.

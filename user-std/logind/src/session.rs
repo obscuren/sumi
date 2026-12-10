@@ -275,6 +275,7 @@ impl Logind {
         let spawned = spawn(
             session,
             elf,
+            None,
             &[theirs],
             b"probe\0",
             "loginprobe",

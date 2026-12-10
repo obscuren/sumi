@@ -61,6 +61,7 @@ fn timers_per_process(job: Handle, blocker: Handle) -> i64 {
     let Ok((_, child)) = spawn(
         job,
         blocker,
+        None,
         &[chan, timers[0]],
         b"chan\0timer\0",
         "blocker",

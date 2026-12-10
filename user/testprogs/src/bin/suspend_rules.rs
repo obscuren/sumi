@@ -116,7 +116,16 @@ impl Rules {
     /// Starts `counter` in `job` on `word`'s page; its process handle.
     fn counter(&self, job: Handle, word: &Word) -> Option<Handle> {
         let page = handle_duplicate(word.1, COUNTER_RIGHTS).ok()?;
-        match spawn(job, self.elf, &[page], b"counter\0", "counter", None, &[]) {
+        match spawn(
+            job,
+            self.elf,
+            None,
+            &[page],
+            b"counter\0",
+            "counter",
+            None,
+            &[],
+        ) {
             Ok((_, process)) => Some(process),
             Err(_) => {
                 let _ = handle_close(page);

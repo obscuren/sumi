@@ -226,7 +226,7 @@ fn rules(job: Handle, elf: Handle, source: Handle) -> i64 {
     // is refused whole, and every handle stays here.
     check!(
         150,
-        spawn(job, elf, &[h], b"mem\0", "touch_child", None, &[]).err()
+        spawn(job, elf, None, &[h], b"mem\0", "touch_child", None, &[]).err()
             == Some(Error::AccessDenied)
     );
     check!(32, vmo_map(h, B, MAP_EXEC) == Err(Error::Invalid));
@@ -488,6 +488,7 @@ fn rules(job: Handle, elf: Handle, source: Handle) -> i64 {
         out_process: p as *mut u64,
         startup: core::ptr::null(),
         startup_len: 0,
+        interp_vmo: 0,
     };
     check!(124, spawn_raw(&args as *const SpawnArgs as u64) > 0);
     let child = Handle(peek_u64(p));

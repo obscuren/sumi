@@ -1535,6 +1535,12 @@ const LOGIN_BOOT: &[qemu::Step] = &[
         tag: "checker",
         text: "stdfs  sys_slice passed",
     },
+    // Phase 7.7 Task 5: `Command` starts a program of the system image from its file
+    // itself (its code shared, not copied), by path and through `PATH`.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  sys_start passed",
+    },
     qemu::Step::Expect {
         tag: "checker",
         text: "stdfs  all passed",
