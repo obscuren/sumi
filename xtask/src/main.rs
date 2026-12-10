@@ -3684,20 +3684,35 @@ fn doom_boot_alone(root: &Path) -> Result<ExitCode, String> {
 
 /// `cargo xtask fude-eye`: the login image booted once, `shelltest` logged in on console 2, a
 /// short session typed into Fude (a pipeline, Ctrl+Z and `fg`, `bootlog`, `sudo devctl list`
-/// with the admin box), and a PNG screendump of console 2 after each part, in
-/// `target/sumi/boots/fude-eye/` (plan 7e Task 7: a look by eye, no assertions on the screen).
+/// with the admin box), then Fude's own editor (a dimmed suggestion, an unknown command in red,
+/// a peek, the completion menu, history search) and `sudo fude` with Ctrl+C in it, and a PNG
+/// screendump of console 2 after each part, in `target/sumi/boots/fude-eye/` (plan 7e Task 7,
+/// 7.5b Task 8: a look by eye, no assertions on the screen).
 fn fude_eye(root: &Path) -> Result<ExitCode, String> {
     let image = image::compile(root, false, image::Ramdisk::Login)?;
     let dir = root.join(BOOTS_DIR).join("fude-eye");
-    let dumps: Vec<String> = ["pipeline", "jobs", "bootlog", "sudo-box", "sudo-done"]
-        .iter()
-        .map(|n| {
-            format!(
-                "screendump {} -f png",
-                dir.join(format!("{n}.png")).display()
-            )
-        })
-        .collect();
+    let dumps: Vec<String> = [
+        "pipeline",
+        "jobs",
+        "bootlog",
+        "sudo-box",
+        "sudo-done",
+        "suggestion",
+        "unknown-red",
+        "peek",
+        "complete-menu",
+        "history-search",
+        "sudo-fude-running",
+        "sudo-fude-after-ctrl-c",
+    ]
+    .iter()
+    .map(|n| {
+        format!(
+            "screendump {} -f png",
+            dir.join(format!("{n}.png")).display()
+        )
+    })
+    .collect();
     let dump = |n: usize| qemu::Step::Monitor(&dumps[n]);
     let mut script: Vec<qemu::Step> = FUDE_LOGIN.to_vec();
     script.extend([
@@ -3730,7 +3745,7 @@ fn fude_eye(root: &Path) -> Result<ExitCode, String> {
             text: "e3.out: ok",
         },
         dump(1),
-        qemu::Step::Type("bootlog | tail -n 8; echo ok > /tmp/e4.out\n"),
+        qemu::Step::Type("bootlog; echo ok > /tmp/e4.out\n"),
         qemu::Step::Expect {
             tag: "checker",
             text: "e4.out: ok",
@@ -3753,6 +3768,80 @@ fn fude_eye(root: &Path) -> Result<ExitCode, String> {
             text: "e5.out: ok",
         },
         dump(4),
+        // Fude's own editor, by its trace: the screen is dumped once the trace says the editor
+        // has drawn what the dump is for (the completion menu and history search have no trace
+        // line: their dump follows the keys by the monitor's gap).
+        qemu::Step::Type("FUDE_EDITOR_TRACE=/tmp/editor.out; echo traced > /tmp/t.out\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "t.out: traced",
+        },
+        qemu::Step::Type("echo again >> /tmp/ed.out\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "ed.out: again",
+        },
+        qemu::Step::Type("ec"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "editor.out: hint ho again >> /tmp/ed.out",
+        },
+        dump(5),
+        qemu::Step::Monitor("sendkey ctrl-u"),
+        qemu::Step::Type("nosuchcmd"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "editor.out: highlight nosuchcmd red",
+        },
+        dump(6),
+        qemu::Step::Monitor("sendkey ctrl-u"),
+        qemu::Step::Type("ls /boot/bin | head -n 3"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "editor.out: highlight head blue",
+        },
+        qemu::Step::Monitor("sendkey alt-ret"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "editor.out: peek 3 lines",
+        },
+        dump(7),
+        qemu::Step::Monitor("sendkey ctrl-u"),
+        qemu::Step::Type("ls /boot/bin/s"),
+        qemu::Step::Monitor("sendkey tab"),
+        dump(8),
+        qemu::Step::Monitor("sendkey esc"),
+        qemu::Step::Monitor("sendkey ctrl-u"),
+        qemu::Step::Monitor("sendkey ctrl-r"),
+        qemu::Step::Type("echo"),
+        dump(9),
+        qemu::Step::Monitor("sendkey esc"),
+        qemu::Step::Monitor("sendkey ctrl-u"),
+        // `sudo fude`: the admin box again, a root shell, a program running in it, Ctrl+C.
+        qemu::Step::Type("sudo fude\n"),
+        qemu::Step::Expect {
+            tag: "dispd",
+            text: "prompt on 2",
+        },
+        qemu::Step::Type("sumi-test-password\n"),
+        qemu::Step::Expect {
+            tag: "privd",
+            text: "run-as-root fude for shelltest: granted (password)",
+        },
+        qemu::Step::Type("sessiontest rawmode\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "raw mode set",
+        },
+        dump(10),
+        qemu::Step::Monitor("sendkey ctrl-c"),
+        qemu::Step::Type("id > /tmp/e6.out\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "e6.out: uid=0(root)",
+        },
+        dump(11),
+        qemu::Step::Type("exit\n"),
     ]);
     script.extend(FUDE_LOGOUT);
     let ok = run_boots(
