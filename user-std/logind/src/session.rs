@@ -11,9 +11,9 @@
 //!   the rest of the session's cap is for the pipelines the shell makes in the session's job,
 //!   through its `job` handle: a duplicate with `JOB_RIGHTS`, never `APP` (invariant A5), so
 //!   nothing in a session can start an app of its own.
-//! - **Its view** (decided; ruling K15): derived from `logind`'s, keeping `/boot`,
-//!   `/svc/accounts`, `/svc/privilege`, `/svc/devices`, `/svc/log`, `/tmp`, `/home` and
-//!   `/dev/rtc0`. A view keeps only what is bound when it is made, so the ones that may not be
+//! - **Its view** (decided; ruling K15; phase 7.7): derived from `logind`'s, keeping `/boot`,
+//!   `/sys` and `/bin` (the system image), `/svc/accounts`, `/svc/privilege`, `/svc/devices`,
+//!   `/svc/log`, `/tmp`, `/home` and `/dev/rtc0` ([`logind::view`]). A view keeps only what is bound when it is made, so the ones that may not be
 //!   (`/svc/privilege` before `privd`, `/dev/rtc0` before its driver, `/svc/devices` and
 //!   `/svc/log`) are looked up in `/svc` and `/dev` first and left out if missing (each logged
 //!   once); a derive that still finds one gone is tried once more.
@@ -43,6 +43,7 @@ use logind::budget::{
     CONSOLES, SHELL_RESERVE_FRAMES, SHELL_RESERVE_KERNEL_BYTES, session_limits, slot_limits,
 };
 use logind::dialogue::Account;
+use logind::view;
 use sumi_abi::{JOB_NEW_APP, JOB_RIGHTS, JobLimits, LOG_ERROR, LOG_INFO, SpawnIdentity};
 use sumi_proto::NOT_FOUND;
 use sumi_proto::screen::SetUser;
@@ -56,24 +57,6 @@ use sumi_rt::{
 use crate::console::{Console, K_PROBE, K_SHELL, Term};
 use crate::program::{Logind, NS_NS, close, encode};
 
-/// The paths a session's view keeps.
-const KEEP: &[&str] = &[
-    "/boot",
-    "/svc/accounts",
-    "/svc/privilege",
-    "/svc/devices",
-    "/svc/log",
-    "/tmp",
-    "/home",
-    "/dev/rtc0",
-];
-/// The ones looked up first (directory, name): they may not be bound yet.
-const OPTIONAL: &[(&str, &str, &str)] = &[
-    ("/svc", "privilege", "/svc/privilege"),
-    ("/svc", "devices", "/svc/devices"),
-    ("/svc", "log", "/svc/log"),
-    ("/dev", "rtc0", "/dev/rtc0"),
-];
 /// The deposit a view takes (`nsd` refuses a view larger than 16 pages).
 const VIEW_QUOTA_PAGES: u64 = 16;
 /// The probe: this program.
@@ -136,26 +119,16 @@ impl Logind {
         names
     }
 
-    /// The paths a session's view can keep now: [`KEEP`] without the optional ones not bound
-    /// (each logged the first time).
+    /// The paths a session's view can keep now: [`view::KEEP`] without the optional ones not
+    /// bound (each logged the first time).
     fn keeps(&mut self) -> Vec<&'static str> {
-        let (svc, dev) = (self.names_in("/svc"), self.names_in("/dev"));
-        let mut missing = Vec::new();
-        for &(dir, name, path) in OPTIONAL {
-            let names = if dir == "/svc" { &svc } else { &dev };
-            if !names.iter().any(|n| n == name) {
-                missing.push(path);
-            }
-        }
+        let (kept, missing) = view::keeps(|dir| self.names_in(dir));
         for &path in &missing {
             if self.missing.insert(path) {
                 self.say(format_args!("sessions' views lack {path} (not bound)"));
             }
         }
-        KEEP.iter()
-            .copied()
-            .filter(|p| !missing.contains(p))
-            .collect()
+        kept
     }
 
     /// A new view for a session.

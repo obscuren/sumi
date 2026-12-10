@@ -307,7 +307,7 @@ async fn nested_only_intersects() {
     assert_eq!(code, 0, "{err}");
     let n = narrowing(&t);
     assert!(n.folders.is_empty());
-    assert_eq!(n.keeps(), ["/boot", "/svc/accounts"]);
+    assert_eq!(n.keeps(), ["/bin", "/boot", "/svc/accounts", "/sys"]);
     assert!(
         err.contains(&format!(
             "only: {}: outside the enclosing only; left out",
@@ -356,8 +356,10 @@ async fn only_takes_a_file() {
     let handed = Narrowing::decode(&t.fake.values(ONLY_VAR).remove(0).unwrap()).unwrap();
     assert_eq!(handed.folders, std::slice::from_ref(&file));
     let mut want = vec![
+        "/bin".to_owned(),
         "/boot".to_owned(),
         "/svc/accounts".to_owned(),
+        "/sys".to_owned(),
         file.display().to_string(),
     ];
     want.sort_by(|a, b| std::path::Path::new(a).cmp(std::path::Path::new(b)));
@@ -548,12 +550,62 @@ async fn profiles_and_rules_come_from_the_init_file() {
     assert!(p.rule_for("npx").is_some());
 }
 
+/// Phase 7.7 Task 3: a narrowed program always gets the system image too: `/sys` (its
+/// libraries, and the loader that maps them) and `/bin` (the image's programs), whatever
+/// `only` lists. Without them no program of the image could start narrowed.
+#[test]
+fn only_always_keeps_sys_and_bin() {
+    assert_eq!(
+        fude::narrow::ALWAYS_KEPT,
+        ["/boot", "/sys", "/bin", "/svc/accounts"]
+    );
+    let keeps = |folders: &[&str]| {
+        Narrowing {
+            folders: folders.iter().map(PathBuf::from).collect(),
+            net: false,
+        }
+        .keeps()
+    };
+    for folders in [&[][..], &["/tmp/a"], &["/home/test", "/tmp"]] {
+        let kept = keeps(folders);
+        assert!(kept.iter().any(|k| k == "/sys"), "{kept:?}");
+        assert!(kept.iter().any(|k| k == "/bin"), "{kept:?}");
+    }
+    // A folder inside either goes, as one inside `/boot` does (a view's keeps may not
+    // overlap); and neither is taken for a longer name that starts the same.
+    assert_eq!(
+        keeps(&["/sys/lib", "/bin/ls", "/sysroot", "/binary"]),
+        [
+            "/bin",
+            "/binary",
+            "/boot",
+            "/svc/accounts",
+            "/sys",
+            "/sysroot"
+        ]
+    );
+    // What the status line shows of a narrowed view.
+    assert_eq!(keeps(&["/a"]).join(" "), "/a /bin /boot /svc/accounts /sys");
+    assert_eq!(
+        Narrowing {
+            folders: vec!["/a".into()],
+            net: false
+        }
+        .describe_view(),
+        "◇ /a /bin /boot /svc/accounts /sys +terminal"
+    );
+}
+
 /// Plan 7e Task 4: the paths a narrowed program's view keeps on Sumi: the folders, and what a
-/// program always gets (programs, the account query); a folder inside another, or inside what
-/// is always kept, goes (a view's keeps may not overlap), and `/` keeps everything.
+/// program always gets (programs, the system image, the account query); a folder inside
+/// another, or inside what is always kept, goes (a view's keeps may not overlap), and `/`
+/// keeps everything.
 #[test]
 fn a_narrowed_view_keeps_the_folders_and_what_a_program_always_gets() {
-    assert_eq!(fude::narrow::ALWAYS_KEPT, ["/boot", "/svc/accounts"]);
+    assert_eq!(
+        fude::narrow::ALWAYS_KEPT,
+        ["/boot", "/sys", "/bin", "/svc/accounts"]
+    );
     let keeps = |folders: &[&str]| {
         Narrowing {
             folders: folders.iter().map(PathBuf::from).collect(),
@@ -561,8 +613,11 @@ fn a_narrowed_view_keeps_the_folders_and_what_a_program_always_gets() {
         }
         .keeps()
     };
-    assert_eq!(keeps(&[]), ["/boot", "/svc/accounts"]);
-    assert_eq!(keeps(&["/tmp/a"]), ["/boot", "/svc/accounts", "/tmp/a"]);
+    assert_eq!(keeps(&[]), ["/bin", "/boot", "/svc/accounts", "/sys"]);
+    assert_eq!(
+        keeps(&["/tmp/a"]),
+        ["/bin", "/boot", "/svc/accounts", "/sys", "/tmp/a"]
+    );
     assert_eq!(
         keeps(&[
             "/tmp/a/b",
@@ -573,14 +628,16 @@ fn a_narrowed_view_keeps_the_folders_and_what_a_program_always_gets() {
             "/tmp/a"
         ]),
         [
+            "/bin",
             "/boot",
             "/home/test/src",
             "/svc/accounts",
+            "/sys",
             "/tmp/a",
             "/tmp/ab"
         ]
     );
-    assert_eq!(keeps(&["/svc"]), ["/boot", "/svc"]);
+    assert_eq!(keeps(&["/svc"]), ["/bin", "/boot", "/svc", "/sys"]);
     assert_eq!(keeps(&["/tmp", "/"]), ["/"]);
     // What the builtin or a rule resolved is absolute and normalised already, and a handed-on
     // folder with a `.`, `..` or empty name never gets here: it doesn't decode
@@ -602,7 +659,13 @@ fn any_name_crosses_the_hand_off_as_one_folder() {
         let keeps = back.unwrap().keeps();
         assert_eq!(
             keeps,
-            ["/boot", "/svc/accounts", folder.to_str().unwrap()],
+            [
+                "/bin",
+                "/boot",
+                "/svc/accounts",
+                "/sys",
+                folder.to_str().unwrap()
+            ],
             "{name:?}"
         );
     }
@@ -657,7 +720,12 @@ async fn only_with_a_newline_in_a_name_keeps_exactly_that_folder() {
     let handed = t.fake.values(ONLY_VAR).remove(0).expect("handed on");
     let got = Narrowing::decode(&handed).unwrap();
     assert_eq!(got, want);
-    let mut keeps = vec!["/boot".to_owned(), "/svc/accounts".to_owned()];
+    let mut keeps = vec![
+        "/bin".to_owned(),
+        "/boot".to_owned(),
+        "/svc/accounts".to_owned(),
+        "/sys".to_owned(),
+    ];
     keeps.extend(want.folders.iter().map(|f| f.to_str().unwrap().to_owned()));
     keeps.sort_by(|a, b| std::path::Path::new(a).cmp(std::path::Path::new(b)));
     assert_eq!(got.keeps(), keeps);

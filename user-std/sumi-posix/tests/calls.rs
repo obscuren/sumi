@@ -158,6 +158,8 @@ impl Os for Fake {
 
     fn stat(&mut self, conn: Handle) -> Result<StatReply, i32> {
         let path = self.conns.get(&conn.0).ok_or(EBADF)?;
+        // Which file it is: by its path here (one file a path), on one server.
+        let file_id = 100 + path.len() as u64;
         Ok(match self.files.get(path) {
             Some(data) => StatReply {
                 size: data.len() as u64,
@@ -166,10 +168,14 @@ impl Os for Fake {
                 gid: 1001,
                 mode: 0o644,
                 mtime_ns: 3_000_000_005,
+                file_id,
+                service_id: SERVICE_ID,
             },
             None => StatReply {
                 kind: kind::DIR,
                 mode: 0o755,
+                file_id,
+                service_id: SERVICE_ID,
                 ..StatReply::default()
             },
         })
@@ -306,6 +312,8 @@ fn stderr(p: &Posix<Fake>) -> String {
     String::from_utf8(p.os().streams[&12].clone()).unwrap()
 }
 
+/// The fake server's id in its `Stat` replies.
+const SERVICE_ID: u64 = 0xfeed_0000_0000_0007;
 const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0o100;
@@ -588,6 +596,47 @@ fn stat_fills_linux_struct_stat() {
         ),
         -i64::from(ENOENT)
     );
+}
+
+/// Phase 7.7 Task 3: a `Stat` reply's `service_id` and `file_id` are `st_dev` and `st_ino`,
+/// the pair musl tells files apart by (its loader takes two paths with one pair for one
+/// library): the same for `stat` of a path and `fstat` of the file opened there, another for
+/// another file, and zeros for what has no file behind it (a stream).
+#[test]
+fn stat_names_the_file_in_st_dev_and_st_ino() {
+    let mut p = posix();
+    let ids = |st: &[u8; 144]| (u64_at(st, 0), u64_at(st, 8));
+    let stat = |p: &mut Posix<Fake>, path: &str| {
+        let mut st = [0u8; 144];
+        let path = CString::new(path).unwrap();
+        assert_eq!(
+            call(p, nr::STAT, &[path.as_ptr() as u64, st.as_mut_ptr() as u64]),
+            0
+        );
+        st
+    };
+    let hello = stat(&mut p, "/boot/hello");
+    assert_eq!(ids(&hello), (SERVICE_ID, 111));
+    // Its other fields are where they were.
+    assert_eq!(u64_at(&hello, 16), 1);
+    assert_eq!(u32_at(&hello, 24), 0o100644);
+    assert_eq!(ids(&stat(&mut p, "/boot/hello")), ids(&hello));
+    let path = CString::new("/boot/hello").unwrap();
+    let fd = call(&mut p, nr::OPEN, &[path.as_ptr() as u64, 0, 0]);
+    assert!(fd >= 3, "{fd}");
+    let mut st = [0u8; 144];
+    assert_eq!(
+        call(&mut p, nr::FSTAT, &[fd as u64, st.as_mut_ptr() as u64]),
+        0
+    );
+    assert_eq!(ids(&st), ids(&hello));
+    // Another file, and a directory: other pairs.
+    p.os_mut().files.insert("/tmp/a".into(), b"x".to_vec());
+    assert_eq!(ids(&stat(&mut p, "/tmp/a")), (SERVICE_ID, 106));
+    assert_eq!(ids(&stat(&mut p, "/tmp")), (SERVICE_ID, 104));
+    // A stream is no file: zeros.
+    assert_eq!(call(&mut p, nr::FSTAT, &[1, st.as_mut_ptr() as u64]), 0);
+    assert_eq!(ids(&st), (0, 0));
 }
 
 #[test]

@@ -1,7 +1,8 @@
-//! `std`'s write side on `ramfsd` (plan 7d Task 3). The login boot runs it from `test`'s
-//! session (uid 1000, gid 1000, groups `[1000, 10]`; plan 7d Task 4), whose view keeps `/boot`,
-//! `/tmp` and `/home`; the session's shell (`sessiontest`) answers each line it prints as
-//! `stdfs  …` (`checker` logs them).
+//! `std`'s write side on `ramfsd` (plan 7d Task 3), and the system image as a session sees
+//! it (phase 7.7 Task 3). The login boot runs it from `test`'s session (uid 1000, gid 1000,
+//! groups `[1000, 10]`; plan 7d Task 4), whose view keeps `/boot`, `/sys`, `/bin`, `/tmp` and
+//! `/home`; the session's shell (`sessiontest`) answers each line it prints as `stdfs  …`
+//! (`checker` logs them).
 //!
 //! Without arguments it runs the cases in order and prints `<case> passed`, then
 //! `all passed`; at the first case that does not hold it prints `FAILED: <case>: <reason>`
@@ -21,6 +22,22 @@
 //!   `File::create("/home/guest/x")` are `PermissionDenied` (`guest`'s home, mode `0o700`);
 //!   `File::create("/boot/x")` is `PermissionDenied` (`/boot` takes no writes).
 //! - `tmp_is_shared`: `/tmp` is `0o1777`, root's; a file made in it is `test`'s.
+//! - `sys_tree` (phase 7.7 Task 3, invariant N11): `/sys/etc/image` reads
+//!   `sumi system image 1`; `/sys` lists `bin` and `etc`; `/bin` and `/sys/bin` list the same
+//!   names.
+//! - `sys_read_only`: creating `/sys/x` and `/bin/x` is `PermissionDenied`, and so is opening
+//!   `/sys/etc/image` to write; making a directory in `/sys` and removing `/sys/etc/image`
+//!   fail, and the file reads as before.
+//! - `sys_ids` (invariant P8; the file protocol itself, through `sumi-rt`): two opens of
+//!   `/sys/etc/image` stat to one `(service_id, file_id)`, the service's not 0; `/sys/etc`
+//!   has another file id; `/bin` and `/sys/bin` are one directory (one pair); a file of
+//!   `/tmp` and one of `/boot` have other service ids, all three different.
+//! - `sys_slice` (invariants N11, M12): `GetSlice` on `/sys/etc/image` answers 20 bytes and
+//!   an object of exactly one page; mapped read-only it reads the text, then zeros; it maps
+//!   executable; a writable mapping and a `vmo_write` are `AccessDenied`. 300 more
+//!   `GetSlice`s, every handle kept, are all answered (pre-flight amendment A5: the server
+//!   holds one slice a file). `GetSlice` on `/boot/etc/console.conf`, on a file of `/tmp`
+//!   and on the directory `/sys/etc` is `UNSUPPORTED`.
 //!
 //! With `after` (Review Focus 5 `ramfs_user_limit`), once `filler` has used up `guest`'s
 //! quarter: it writes 256 KiB to `/tmp/after` and reads them back (its own quarter is
@@ -33,6 +50,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::sumi::fs::{MetadataExt, PermissionsExt};
 use std::process::ExitCode;
+
+use sumi_abi::{Error, MAP_EXEC, MAP_WRITE};
+use sumi_proto::file::StatReply;
+use sumi_proto::{Status, UNSUPPORTED, kind};
+use sumi_rt::supervise::StatusName;
+use sumi_rt::{Handle, deadline_after, file, handle_close, ns, vm, vmo_read, vmo_write};
 
 const HOME: &str = "/home/test";
 const TEST_UID: u32 = 1000;
@@ -47,7 +70,18 @@ const CASES: &[Case] = &[
     ("metadata_and_modes", metadata_and_modes),
     ("others_refused", others_refused),
     ("tmp_is_shared", tmp_is_shared),
+    ("sys_tree", sys_tree),
+    ("sys_read_only", sys_read_only),
+    ("sys_ids", sys_ids),
+    ("sys_slice", sys_slice),
 ];
+
+/// The system image's own file, and what it holds (xtask writes it: `image::sysimage`).
+const IMAGE_FILE: &str = "/sys/etc/image";
+const IMAGE_TEXT: &str = "sumi system image 1\n";
+/// How long a request of the raw cases waits for its answer.
+const ANSWER_NS: u64 = 5_000_000_000;
+const PAGE: u64 = 4096;
 
 fn ok<T>(r: std::io::Result<T>, what: &str) -> Result<T, String> {
     r.map_err(|e| format!("{what}: {e} ({:?})", e.kind()))
@@ -243,6 +277,269 @@ fn tmp_is_shared() -> Result<(), String> {
         return Err(format!("/tmp/stdfs is uid {}'s", m.uid()));
     }
     ok(fs::remove_file(path), "remove /tmp/stdfs")
+}
+
+/// The names in the directory `path`, sorted.
+fn names(path: &str) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for entry in ok(fs::read_dir(path), &format!("read_dir {path}"))? {
+        let entry = ok(entry, &format!("an entry of {path}"))?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn sys_tree() -> Result<(), String> {
+    let text = ok(fs::read_to_string(IMAGE_FILE), "read /sys/etc/image")?;
+    if text != IMAGE_TEXT {
+        return Err(format!("{IMAGE_FILE} holds {text:?}"));
+    }
+    let meta = ok(fs::metadata(IMAGE_FILE), "metadata of /sys/etc/image")?;
+    if !meta.is_file() || meta.len() != IMAGE_TEXT.len() as u64 {
+        return Err(format!(
+            "{IMAGE_FILE}: a file? {}, {} bytes",
+            meta.is_file(),
+            meta.len()
+        ));
+    }
+    let top = names("/sys")?;
+    if !top.iter().any(|n| n == "bin") || !top.iter().any(|n| n == "etc") {
+        return Err(format!("/sys lists {top:?}"));
+    }
+    for dir in ["/sys/bin", "/bin", "/sys/etc"] {
+        if !ok(fs::metadata(dir), dir)?.is_dir() {
+            return Err(format!("{dir} is not a directory"));
+        }
+    }
+    let (bin, sys_bin) = (names("/bin")?, names("/sys/bin")?);
+    if bin != sys_bin {
+        return Err(format!("/bin lists {bin:?}, /sys/bin {sys_bin:?}"));
+    }
+    if names("/sys/etc")? != ["image"] {
+        return Err(format!("/sys/etc lists {:?}", names("/sys/etc")?));
+    }
+    Ok(())
+}
+
+fn sys_read_only() -> Result<(), String> {
+    for path in ["/sys/x", "/bin/x", "/sys/etc/x", "/sys/bin/x"] {
+        fails_with(
+            File::create(path),
+            ErrorKind::PermissionDenied,
+            &format!("create {path}"),
+        )?;
+        fails_with(fs::metadata(path), ErrorKind::NotFound, path)?;
+    }
+    fails_with(
+        OpenOptions::new().write(true).open(IMAGE_FILE),
+        ErrorKind::PermissionDenied,
+        "open /sys/etc/image to write",
+    )?;
+    fails_with(
+        OpenOptions::new().append(true).open(IMAGE_FILE),
+        ErrorKind::PermissionDenied,
+        "open /sys/etc/image to append",
+    )?;
+    if fs::create_dir("/sys/d").is_ok() || fs::create_dir("/bin/d").is_ok() {
+        return Err("made a directory in the image".into());
+    }
+    if fs::remove_file(IMAGE_FILE).is_ok() {
+        return Err("removed /sys/etc/image".into());
+    }
+    if fs::rename(IMAGE_FILE, "/sys/etc/image2").is_ok() {
+        return Err("renamed /sys/etc/image".into());
+    }
+    let text = ok(fs::read_to_string(IMAGE_FILE), "read /sys/etc/image again")?;
+    if text != IMAGE_TEXT {
+        return Err(format!("{IMAGE_FILE} now holds {text:?}"));
+    }
+    Ok(())
+}
+
+fn close(handles: &[Handle]) {
+    for &h in handles {
+        let _ = handle_close(h);
+    }
+}
+
+fn named(what: &str) -> impl Fn(Status) -> String + '_ {
+    move |s| format!("{what}: {}", StatusName(s))
+}
+
+/// A connection to `path`, through a new connection to this process's view, and its kind.
+fn open_raw(path: &str) -> Result<(Handle, u32), String> {
+    let view = ns::root().ok_or("no namespace")?;
+    let opened = ns::open(view, path, 0, deadline_after(ANSWER_NS));
+    close(&[view]);
+    opened.map_err(named(path))
+}
+
+/// What a `Stat` on a new connection to `path` answers.
+fn stat_raw(path: &str) -> Result<StatReply, String> {
+    let (conn, _) = open_raw(path)?;
+    let stat = file::stat_full(conn, deadline_after(ANSWER_NS));
+    close(&[conn]);
+    stat.map_err(named(&format!("stat {path}")))
+}
+
+fn sys_ids() -> Result<(), String> {
+    let pair = |st: &StatReply| (st.service_id, st.file_id);
+    let (a, b) = (stat_raw(IMAGE_FILE)?, stat_raw(IMAGE_FILE)?);
+    if a.service_id == 0 || a.file_id == 0 {
+        return Err(format!("{IMAGE_FILE} is {:?}", pair(&a)));
+    }
+    if pair(&a) != pair(&b) {
+        return Err(format!(
+            "two opens of one file: {:?} and {:?}",
+            pair(&a),
+            pair(&b)
+        ));
+    }
+    if (a.kind, a.size, a.mode) != (kind::FILE, IMAGE_TEXT.len() as u64, 0o644) {
+        return Err(format!(
+            "{IMAGE_FILE}: kind {}, {} bytes, mode {:o}",
+            a.kind, a.size, a.mode
+        ));
+    }
+    let etc = stat_raw("/sys/etc")?;
+    if etc.kind != kind::DIR || etc.service_id != a.service_id || etc.file_id == a.file_id {
+        return Err(format!(
+            "/sys/etc: kind {}, {:?}; the file is {:?}",
+            etc.kind,
+            pair(&etc),
+            pair(&a)
+        ));
+    }
+    // One directory by two ways: `/bin` is the image's `bin`.
+    let (bin, sys_bin, sys) = (stat_raw("/bin")?, stat_raw("/sys/bin")?, stat_raw("/sys")?);
+    if pair(&bin) != pair(&sys_bin) || bin.kind != kind::DIR {
+        return Err(format!(
+            "/bin is {:?}, /sys/bin {:?}",
+            pair(&bin),
+            pair(&sys_bin)
+        ));
+    }
+    let image = [&a, &etc, &bin, &sys];
+    for (i, x) in image.iter().enumerate() {
+        for y in &image[i + 1..] {
+            if pair(x) == pair(y) {
+                return Err(format!("two nodes of the image are both {:?}", pair(x)));
+            }
+        }
+    }
+    // Other servers, other ids: a file of `/tmp` (`ramfsd`) and one of `/boot` (`init`).
+    ok(fs::write("/tmp/stdfs.ids", b"x"), "write /tmp/stdfs.ids")?;
+    let tmp = stat_raw("/tmp/stdfs.ids");
+    ok(fs::remove_file("/tmp/stdfs.ids"), "remove /tmp/stdfs.ids")?;
+    let (tmp, boot) = (tmp?, stat_raw("/boot/etc/console.conf")?);
+    let services = [a.service_id, tmp.service_id, boot.service_id];
+    if services.contains(&0)
+        || services[0] == services[1]
+        || services[0] == services[2]
+        || services[1] == services[2]
+        || tmp.file_id == 0
+        || boot.file_id == 0
+    {
+        return Err(format!(
+            "the image {:?}, /tmp {:?}, /boot {:?}",
+            pair(&a),
+            pair(&tmp),
+            pair(&boot)
+        ));
+    }
+    Ok(())
+}
+
+fn sys_slice() -> Result<(), String> {
+    let kernel = |what: &'static str| move |e: Error| format!("{what}: {e:?}");
+    let denied = Err(Error::AccessDenied);
+    let (conn, _) = open_raw(IMAGE_FILE)?;
+    let checked = (|| {
+        let got = file::get_slice(conn, deadline_after(ANSWER_NS)).map_err(named("GetSlice"))?;
+        let (Some(slice), size) = got else {
+            return Err("GetSlice gave no object".to_string());
+        };
+        let checked = (|| {
+            if size != IMAGE_TEXT.len() as u64 {
+                return Err(format!("GetSlice says {size} bytes"));
+            }
+            // An object of exactly one page: its last byte reads, the next does not.
+            let mut byte = [0u8; 1];
+            vmo_read(slice, PAGE - 1, &mut byte).map_err(kernel("the page's last byte"))?;
+            if vmo_read(slice, PAGE, &mut byte).is_ok() {
+                return Err("the object is longer than a page".into());
+            }
+            // Never writable, by a mapping or a write.
+            if vm::map_anywhere(slice, PAGE, MAP_WRITE).map(|_| ()) != denied {
+                return Err("a writable mapping was not refused".into());
+            }
+            if vmo_write(slice, 0, b"x") != denied {
+                return Err("vmo_write was not refused".into());
+            }
+            // Read-only it reads the file, then zeros to the page's end.
+            let at = vm::map_anywhere(slice, PAGE, 0).map_err(kernel("map read-only"))?;
+            // SAFETY: one page of the object is mapped readable at `at` until `unmap` below,
+            // and nothing can write the image.
+            let page = unsafe { core::slice::from_raw_parts(at as *const u8, PAGE as usize) };
+            let same = page[..IMAGE_TEXT.len()] == *IMAGE_TEXT.as_bytes()
+                && page[IMAGE_TEXT.len()..].iter().all(|&b| b == 0);
+            vm::unmap(at, PAGE).map_err(kernel("unmap"))?;
+            if !same {
+                return Err("the mapped page is not the file and zeros".into());
+            }
+            // And executable: what a program maps a library's code with.
+            let at = vm::map_anywhere(slice, PAGE, MAP_EXEC).map_err(kernel("map executable"))?;
+            vm::unmap(at, PAGE).map_err(kernel("unmap"))?;
+            Ok(())
+        })();
+        close(&[slice]);
+        checked?;
+        // Asked again and again, every handle kept: all answered (one slice a file there).
+        let mut kept = Vec::new();
+        let mut asked = Ok(());
+        for i in 0..300 {
+            match file::get_slice(conn, deadline_after(ANSWER_NS)) {
+                Ok((Some(slice), _)) => kept.push(slice),
+                Ok((None, _)) => asked = Err(format!("GetSlice {i} gave no object")),
+                Err(s) => asked = Err(format!("GetSlice {i}: {}", StatusName(s))),
+            }
+            if asked.is_err() {
+                break;
+            }
+        }
+        close(&kept);
+        asked
+    })();
+    close(&[conn]);
+    checked?;
+    // Servers that do not share their files, and a directory of the one that does.
+    ok(
+        fs::write("/tmp/stdfs.slice", b"x"),
+        "write /tmp/stdfs.slice",
+    )?;
+    let mut refused = Ok(());
+    for path in ["/boot/etc/console.conf", "/tmp/stdfs.slice", "/sys/etc"] {
+        let Ok((conn, _)) = open_raw(path) else {
+            refused = Err(format!("cannot open {path}"));
+            break;
+        };
+        let got = file::get_slice(conn, deadline_after(ANSWER_NS));
+        close(&[conn]);
+        match got {
+            Err(UNSUPPORTED) => {}
+            Ok((slice, _)) => {
+                close(slice.as_slice());
+                refused = Err(format!("GetSlice on {path} gave an object"));
+            }
+            Err(s) => refused = Err(format!("GetSlice on {path}: {}", StatusName(s))),
+        }
+    }
+    ok(
+        fs::remove_file("/tmp/stdfs.slice"),
+        "remove /tmp/stdfs.slice",
+    )?;
+    refused
 }
 
 /// After `filler`: `test`'s own quarter is untouched by `guest`'s.

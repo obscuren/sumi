@@ -1058,3 +1058,41 @@ fn only_growth_is_probed() {
         assert!(!needs_heap_room(kind::FILE, ordinal), "{ordinal:#x}");
     }
 }
+
+/// Phase 7.7 Task 3 (stat's ids): a node's `file_id` is its number. Two opens of one file
+/// give one id, by whatever path; two nodes never share one, the two roots among them; a
+/// rename keeps it; and a removed node's is never given again, were a new file made at its
+/// name. Never 0.
+#[test]
+fn stat_names_the_file() {
+    let World { mut fs, tmp, home } = world(SMALL);
+    let id = |fs: &Fs, ino: Ino| fs.stat(ino).unwrap().file_id;
+    let a = put(&mut fs, tmp, "a", &test(), b"one").unwrap();
+    let b = put(&mut fs, tmp, "b", &test(), b"one").unwrap();
+    fs.mkdir(tmp, "d", 0o755, &test(), NOW).unwrap();
+    let d = fs.lookup(tmp, "d", &test()).unwrap();
+    let c = put(&mut fs, d, "c", &test(), b"").unwrap();
+    // One file, however it is reached and however often it is opened.
+    let again = fs.open(tmp, "a", 0, &test(), NOW).unwrap().ino;
+    assert_eq!(id(&fs, again), id(&fs, a));
+    assert_eq!(id(&fs, fs.lookup(tmp, "d/c", &test()).unwrap()), id(&fs, c));
+    assert_eq!(id(&fs, fs.lookup(d, "c", &test()).unwrap()), id(&fs, c));
+    // No two nodes share one: files of the same bytes, an empty file, directories, the roots.
+    let all = [tmp, home, a, b, d, c];
+    for (i, x) in all.iter().enumerate() {
+        assert_ne!(id(&fs, *x), 0);
+        for y in &all[i + 1..] {
+            assert_ne!(id(&fs, *x), id(&fs, *y));
+        }
+    }
+    // A rename keeps the file, so its id.
+    let before = id(&fs, a);
+    fs.rename(tmp, "a", "d/moved", &test(), NOW).unwrap();
+    assert_eq!(id(&fs, fs.lookup(tmp, "d/moved", &test()).unwrap()), before);
+    // A new file at a removed one's name is another file.
+    let gone = id(&fs, b);
+    fs.unlink(tmp, "b", &test(), NOW).unwrap();
+    let new = put(&mut fs, tmp, "b", &test(), b"one").unwrap();
+    assert_ne!(id(&fs, new), gone);
+    assert!(all.iter().all(|x| *x == b || id(&fs, *x) != id(&fs, new)));
+}

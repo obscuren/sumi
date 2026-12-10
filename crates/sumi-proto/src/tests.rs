@@ -17,7 +17,8 @@ use crate::dir::{
 };
 use crate::echo::Echo;
 use crate::file::{
-    GetVmo, GetVmoReply, Read, ReadReply, SetSize, Stat, StatReply, Sync, Write, WriteReply,
+    GetSlice, GetSliceReply, GetVmo, GetVmoReply, Read, ReadReply, SetSize, Stat, StatReply, Sync,
+    Write, WriteReply,
 };
 use crate::header::{self, HEADER_LEN, Header};
 use crate::input::{self, Events, InputEvent};
@@ -274,9 +275,10 @@ fn ordinals() {
             crate::file::GET_VMO,
             crate::file::WRITE,
             crate::file::SET_SIZE,
-            crate::file::SYNC
+            crate::file::SYNC,
+            crate::file::GET_SLICE
         ],
-        [0x10, 0x11, 0x12, 0x13, 0x14, 0x15]
+        [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16]
     );
     assert_eq!(crate::file::WRITE_MAX, 32 << 10);
     assert_eq!(input::EVENTS, 0x200);
@@ -836,6 +838,8 @@ fn file_messages() {
             gid: 1000,
             mode: 0o7777,
             mtime_ns: u64::MAX,
+            file_id: 3,
+            service_id: 9,
         }
     );
     check_message!(
@@ -858,6 +862,86 @@ fn file_messages() {
         Err(BAD_MESSAGE)
     );
     assert_eq!((GetVmo::HANDLES, GetVmoReply::HANDLES), (1, 1));
+}
+
+/// Phase 7.7 Task 3 (Review Focus 3): a stat reply ends with the file's id and its service's,
+/// each a `u64`, after the time. The reply is exactly 46 bytes of body: the 30 it had before
+/// are no longer a reply (every program of an image is built together).
+#[test]
+fn stat_reply_round_trips_ids() {
+    let stat = StatReply {
+        size: 20,
+        kind: kind::FILE,
+        uid: 1000,
+        gid: 10,
+        mode: 0o644,
+        mtime_ns: 7,
+        file_id: 0x0102_0304_0506_0708,
+        service_id: 0x1112_1314_1516_1718,
+    };
+    check_message!(430, StatReply, stat);
+    check_message!(
+        431,
+        StatReply,
+        StatReply {
+            kind: kind::DIR,
+            file_id: u64::MAX,
+            service_id: u64::MAX,
+            ..StatReply::default()
+        }
+    );
+    assert_eq!(StatReply::LEN, HEADER_LEN + 46);
+    let mut buf = vec![0u8; MSG_MAX_BYTES];
+    let n = stat.encode(&mut buf).expect("encodes");
+    assert_eq!(n, StatReply::LEN);
+    // The file id, then the service id, little-endian, last.
+    assert_eq!(
+        buf[n - 16..n - 8],
+        [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]
+    );
+    assert_eq!(
+        buf[n - 8..n],
+        [0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11]
+    );
+    // A reply of the old length, without the ids, is refused.
+    assert_eq!(StatReply::decode(&buf[..HEADER_LEN + 30]), Err(BAD_MESSAGE));
+    // Two replies that differ in one id only are different replies.
+    let other = StatReply {
+        file_id: stat.file_id + 1,
+        ..stat
+    };
+    assert_ne!(StatReply::decode(&buf[..n]), Ok(other));
+    assert_eq!(StatReply::decode(&buf[..n]), Ok(stat));
+}
+
+/// Phase 7.7 Task 3: `GetSlice` asks for the object behind a file, without a quota (nothing
+/// is copied); its reply is the file's size and, unless the file is empty, one handle.
+#[test]
+fn get_slice_reply_round_trips() {
+    check_message!(432, GetSlice, GetSlice);
+    check_message!(433, GetSliceReply, GetSliceReply { size: u64::MAX });
+    check_message!(434, GetSliceReply, GetSliceReply { size: 0 });
+    check_message!(435, GetSliceReply, GetSliceReply { size: 20 });
+    assert_eq!(crate::file::GET_SLICE, 0x16);
+    assert_eq!((GetSlice::HANDLES, GetSliceReply::HANDLES), (0, 1));
+    let mut buf = [0u8; 64];
+    let n = GetSlice.encode(&mut buf).expect("encodes");
+    assert_eq!(
+        Header::decode(&buf[..n]).expect("a header").ordinal,
+        crate::file::GET_SLICE
+    );
+    // Not a `GetVmo`, and a `GetVmo`'s reply is not its reply.
+    assert_eq!(GetVmo::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = GetVmoReply { size: 20 }.encode(&mut buf).expect("encodes");
+    assert_eq!(GetSliceReply::decode(&buf[..n]), Err(BAD_MESSAGE));
+    let n = GetSliceReply { size: 20 }
+        .encode(&mut buf)
+        .expect("encodes");
+    assert_eq!(
+        Header::decode(&buf[..n]).expect("a header").ordinal,
+        crate::file::GET_SLICE
+    );
+    assert_eq!(n, HEADER_LEN + 8);
 }
 
 /// The write side (plan 7d Task 3): the open flags, the file protocol's `Write`, `SetSize` and

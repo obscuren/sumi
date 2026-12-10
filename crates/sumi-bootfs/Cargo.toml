@@ -14,3 +14,5 @@ sumi-proto = { path = "../sumi-proto" }
 
 [dev-dependencies]
 sumi-initrd = { path = "../sumi-initrd", features = ["std"] }
+# `ids_follow_the_data` builds the tree `sysfsd` makes of a system image.
+sumi-sysimg = { path = "../sumi-sysimg", features = ["alloc"] }

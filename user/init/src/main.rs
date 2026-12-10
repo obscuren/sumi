@@ -15,6 +15,9 @@
 //!    It also takes the system image's handle (`sysimage`, phase 7.7: the one handle with
 //!    `EXECUTE`), reads the image's header and logs `system image: <n> KiB, <m> entries`, or
 //!    `system image: unusable (<why>)` and goes on: what needs the image then fails visibly.
+//!    It keeps the handle and gives a duplicate (`SYSIMAGE_RIGHTS`, never write) to each
+//!    direct child granted `system_image` (`sysfsd`, which serves the image at `/sys`).
+//!    A `Stat` of a `/boot` node names it: the node's index and 1, and this server's id.
 //! 4. Starts `nsd` in a job below `system` (spec §11.5's limits, with the reserve
 //!    `sumi_ns::nsd_reserve()` derives from its budgets) with `boot` and `admin`, and
 //!    keeps `admin`'s client end as its own system-view connection (scope `/`). `nsd` is never
@@ -34,21 +37,19 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
-use sumi_bootfs::{NodeId, Response, Tree, get_vmo_reply, status_reply};
+use sumi_bootfs::{NodeId, Response, Tree, status_reply};
 use sumi_config::{BOOT, INIT_RESERVE_FRAMES, INIT_RESERVE_KERNEL_BYTES, ROOT};
 use sumi_initrd::{Archive, BLOCK};
-use sumi_proto::header::Header;
-use sumi_proto::{BAD_MESSAGE, Status, UNAVAILABLE, dir, from_error};
+use sumi_proto::{Status, UNAVAILABLE, UNSUPPORTED, dir};
 use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, How};
 use sumi_rt::{
     Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, Packet, SIG_EXITED, WAIT_FOREVER, bootstrap,
-    channel_create, debug_format, debug_write, handle_close, handle_duplicate, job_create,
+    channel_create, debug_format, debug_write, file, handle_close, handle_duplicate, job_create,
     job_info, job_kill, job_usage, port_create, port_wait, process_status, rights, spawn, vm,
-    vmo_create, vmo_create_charged, vmo_read, vmo_write, wait_async,
+    vmo_create, vmo_read, vmo_write, wait_async,
 };
 
 const PAGE: u64 = 4096;
@@ -69,8 +70,6 @@ const NSD_LIMITS: JobLimits = JobLimits {
     reserve_kernel_bytes: sumi_ns::nsd_reserve().1,
     reserve_frames: sumi_ns::nsd_reserve().0,
 };
-/// The rights of the memory objects `GetVmo` hands out: a copy, never writable.
-const COPY_RIGHTS: u32 = rights::READ | rights::MAP | rights::DUPLICATE | rights::TRANSFER;
 /// The rights of a debug-log handle a child gets.
 const LOG_RIGHTS: u32 = rights::WRITE | rights::DUPLICATE | rights::TRANSFER;
 
@@ -192,7 +191,14 @@ impl Handler for Boot<'_> {
                 close(handles);
                 bytes
             }
-            Response::GetVmo { header, data } => return Some(get_vmo(&header, data, handles)),
+            Response::GetVmo { header, data } => {
+                return Some(file::answer_get_vmo(&header, data, handles));
+            }
+            // Never from this tree (made from the archive, it does not share its files).
+            Response::Slice { header, .. } => {
+                close(handles);
+                status_reply(&header, UNSUPPORTED)
+            }
         };
         Some(Reply {
             bytes,
@@ -202,33 +208,6 @@ impl Handler for Boot<'_> {
 
     fn closed(&mut self, conn: u64) {
         self.conns.remove(&conn);
-    }
-}
-
-/// Answers a `GetVmo` for `data`: a copy in a memory object charged to the quota that came
-/// with it (closed either way).
-fn get_vmo(header: &Header, data: &[u8], handles: &[Handle]) -> Reply {
-    let status = |s: Status| Reply {
-        bytes: status_reply(header, s),
-        handles: Vec::new(),
-    };
-    let &[quota] = handles else {
-        close(handles);
-        return status(BAD_MESSAGE);
-    };
-    let vmo = vmo_create_charged(quota, (data.len() as u64).max(1));
-    close(&[quota]);
-    let copy = vmo.and_then(|vmo| {
-        let made = vmo_write(vmo, 0, data).and_then(|()| handle_duplicate(vmo, COPY_RIGHTS));
-        close(&[vmo]);
-        made
-    });
-    match copy {
-        Ok(copy) => Reply {
-            bytes: get_vmo_reply(header, data.len() as u64),
-            handles: vec![copy],
-        },
-        Err(e) => status(from_error(e)),
     }
 }
 
@@ -423,7 +402,9 @@ fn main() -> i64 {
         }
     };
     let archive = Archive::new(bytes);
-    let (tree, skipped) = Tree::from_archive(&archive);
+    let (mut tree, skipped) = Tree::from_archive(&archive);
+    // What `Stat` names `/boot`'s server by (with a node's id: which file it is).
+    tree.set_service_id(file::service_id());
     for s in &skipped {
         let _ = debug_format(
             log,
@@ -431,9 +412,11 @@ fn main() -> i64 {
         );
     }
     let _ = debug_format(log, format_args!("serving /boot: {} files", tree.files()));
-    // The system image: init keeps its handle (it closes nothing it does not name) for the
-    // service that will serve it; here it only says what the kernel handed over.
-    log_system_image(log, boot.take("sysimage"));
+    // The system image: init says what the kernel handed over and keeps the handle, for
+    // the direct children granted `system_image` (the service that serves it at `/sys`):
+    // each gets a duplicate, and nothing else of init's reaches it.
+    let system_image = boot.take("sysimage");
+    log_system_image(log, system_image);
 
     let (Ok(system), Ok(port), Ok((boot_client, boot_server)), Ok((admin_client, admin_server))) = (
         // In the root's app, `init`'s own: `system` is no app, only the jobs below it are.
@@ -482,6 +465,7 @@ fn main() -> i64 {
         identity_authority: Some(identity),
         log_source,
         framebuffer,
+        system_image,
         elf: Some(&elf),
         private: Some(&private),
     };

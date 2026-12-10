@@ -35,7 +35,12 @@
 //! Requests: a directory connection answers `ReadDir`, `Stat`, `Mkdir`, `Unlink`, `Rename` and
 //! `SetMode`; a file connection `Stat`, `Read` (if it was opened by someone who may read),
 //! `Write`, `SetSize` (if opened with `WRITE` by someone who may write) and `Sync`; anything
-//! else is `UNSUPPORTED`, and what does not decode `BAD_MESSAGE`.
+//! else is `UNSUPPORTED` (`GetVmo` and `GetSlice` too: its files are written, never shared
+//! as objects), and what does not decode `BAD_MESSAGE`.
+//!
+//! A `Stat` names the file (phase 7.7): `file_id` is the node's number (`sumi-ramfs`: never
+//! 0, never given again), `service_id` a random number drawn at start, so no file here is
+//! taken for one of another server's.
 //!
 //! Exit codes: 1 a bootstrap handle is missing; 3 no port or server; 4 the port failed.
 
@@ -99,6 +104,8 @@ struct Ramfsd {
     conns: BTreeMap<u64, Conn>,
     /// The owners whose limit was logged.
     warned: BTreeSet<u32>,
+    /// What `Stat` names this server by (phase 7.7): random, drawn at start, never 0.
+    service_id: u64,
 }
 
 /// Nanoseconds since 1970 now (since boot if the wall clock was not read).
@@ -225,6 +232,8 @@ impl Ramfsd {
                     gid: st.gid,
                     mode: st.mode,
                     mtime_ns: st.mtime_ns,
+                    file_id: st.file_id,
+                    service_id: self.service_id,
                 }
                 .encode(b)
             }),
@@ -517,6 +526,7 @@ fn main() -> ExitCode {
         roots: [("tmp", tmp), ("home", home)],
         conns: BTreeMap::new(),
         warned: BTreeSet::new(),
+        service_id: sumi_rt::file::service_id(),
     };
     let e = server.run(&mut r);
     let _ = debug_format(log, format_args!("port failed: {e:?}"));

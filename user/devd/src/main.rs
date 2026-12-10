@@ -832,6 +832,7 @@ fn main() -> i64 {
         identity_authority: None,
         log_source: None,
         framebuffer: None,
+        system_image: None,
         elf: None,
         private: None,
     };

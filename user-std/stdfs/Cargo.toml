@@ -15,3 +15,10 @@ name = "stdfs"
 path = "src/main.rs"
 test = false
 bench = false
+
+[dependencies]
+# The system image's cases speak the file protocol itself (`Stat`'s ids, `GetSlice`), which
+# `std::fs` does not show.
+sumi-abi = { path = "../../crates/sumi-abi" }
+sumi-proto = { path = "../../crates/sumi-proto" }
+sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
