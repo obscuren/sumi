@@ -265,7 +265,8 @@ fn race(job: Handle) -> i64 {
 
 /// The pages of the range [`copy`]'s system calls copy to and from.
 const COPY_PAGES: u64 = 8;
-/// The rounds of [`copy`]: each makes four system calls into the range.
+/// The rounds of [`copy`]: each makes four system calls into the range and two on the object
+/// through its handle.
 const COPY_ROUNDS: u64 = 3000;
 
 /// The giver of [`copy`]: gives the whole range back until [`STOP`].
@@ -337,6 +338,26 @@ fn copy() -> i64 {
         let got = futex_wait_raw(page(4) + 512, 1, 0);
         check!(45, got == Error::ValueChanged as i64 || got == fault);
         waited += u64::from(got != fault);
+        // `vmo_write` and `vmo_read` of the fill-on-touch object itself, through its handle
+        // (review of Task 9, m-1: the one copy site the give-back changed): each fills the
+        // object's page and copies under the object's table lock, where a give-back cannot
+        // take the page from under the copy, so neither ever fails here. The read gives
+        // what was written, or zeros whole if the page went back between the two (as it
+        // mostly has: the giver never rests, and each give-back interrupts this core):
+        // never a mix, never anything else. (The buffers are this thread's stack: always
+        // there.)
+        let offset = ((i + 5) % COPY_PAGES) * PAGE + 600;
+        let pattern = [0xa5u8; 64];
+        check!(
+            55,
+            vmo_write_raw(h, offset, pattern.as_ptr() as u64, 64) == 0
+        );
+        let mut back = [0xffu8; 64];
+        check!(
+            56,
+            vmo_read_raw(h, offset, back.as_mut_ptr() as u64, 64) == 0
+        );
+        check!(57, back == pattern || back == [0u8; 64]);
     }
     STOP.store(true, Ordering::SeqCst);
     check!(46, wait_for(&DONE, 1));
@@ -359,6 +380,17 @@ fn copy() -> i64 {
     // Quiet: the calls work on the range as on any other.
     check!(52, vmo_read_raw(source, 0, A + 100, 64) == 0);
     check!(53, peek(A + 100) == 0x5a && peek(A + 163) == 0x5a);
+    // And through the handle: what is written is read back, now that nothing gives it back.
+    let (pattern, mut back) = ([0xa5u8; 64], [0u8; 64]);
+    check!(
+        58,
+        vmo_write_raw(h, 3 * PAGE + 600, pattern.as_ptr() as u64, 64) == 0
+    );
+    check!(
+        59,
+        vmo_read_raw(h, 3 * PAGE + 600, back.as_mut_ptr() as u64, 64) == 0
+    );
+    check!(69, back == pattern && peek(A + 3 * PAGE + 600) == 0xa5);
     EXIT.store(true, Ordering::SeqCst);
     check!(54, helper.join().is_ok_and(|s| s.code == 0));
     0

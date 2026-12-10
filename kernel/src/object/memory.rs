@@ -131,7 +131,6 @@ pub const CHUNK_PAGES: u64 = 64;
 /// page aligned, and frame 0 is a frame like any other). 512 bytes.
 type Chunk = [u64; CHUNK_PAGES as usize];
 
-/// Set in a [`Chunk`] entry whose page is there.
 /// Fills that lost a race for their page to another fill, and gave back what they took
 /// (ktest builds): see [`fills_lost`].
 #[cfg(feature = "ktest")]
@@ -144,6 +143,7 @@ pub fn fills_lost() -> u64 {
     FILLS_LOST.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Set in a [`Chunk`] entry whose page is there.
 const ENTRY_PRESENT: u64 = 1;
 
 /// The headroom of one chunk, allocated when the first page of its range is filled.
@@ -556,20 +556,22 @@ impl MemoryObject {
             }
         };
         // What a fill that lost a race took goes back here, with the lock released: its
-        // charge (dropped: the job's usage falls), its frame, and a chunk another fill
-        // installed first.
-        drop(charge);
-        drop(spare);
-        match winner {
+        // frame first and then its charge (dropped: the job's usage falls), so that no frame
+        // is ever held without its charge (J1: charged before taken, released after freed),
+        // and a chunk another fill installed first.
+        let page = match winner {
             Some(theirs) => {
                 pmm::free_frame(frame);
                 // Relaxed: a count for the tests, ordered by nothing.
                 #[cfg(feature = "ktest")]
                 FILLS_LOST.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                Ok(theirs)
+                theirs
             }
-            None => Ok(frame),
-        }
+            None => frame,
+        };
+        drop(charge);
+        drop(spare);
+        Ok(page)
     }
 
     /// Its pages, for a fill-on-touch object; panics for any other.

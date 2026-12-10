@@ -1653,7 +1653,12 @@ mod tests {
 
     /// One run of `tick_check_steals_from_a_busy_core`'s setup: W was stolen from C, and
     /// ran elsewhere, before H stopped (asserted); returns how long after its wake-up W ran.
-    fn tick_check_once() -> u64 {
+    /// `None` if the setup did not hold when W was woken: H was not running on C just before
+    /// the wake-up or when W had run (another thread of the kernel's level had C for a tick,
+    /// or H was stolen while the spinners spread, a race known since phase 7c). W's wake-up
+    /// then meets a core that does not run a higher level, and the run shows nothing about
+    /// the tick check either way, so nothing is asserted of it but that everything ends.
+    fn tick_check_once() -> Option<u64> {
         // Spec §6.4: a ready thread never waits more than a tick while some core runs a lower
         // level. Only the tick check can deliver that here:
         // - W (at 24) is blocked on core C, which then runs H, a kernel-level hog;
@@ -1696,11 +1701,15 @@ mod tests {
                 == others
         });
         let steals = sched::STEALS.load(Ordering::Relaxed);
+        // The setup holds only while H has C: read just before the wake-up, and again once W
+        // has run (H spins until `TICK_STOP`, set below).
+        let hog_before = sched::running_on(h);
         let woken_at = time::nanos_since_boot();
         TICK_GO.store(true, Ordering::SeqCst);
         TICK_LIST.wake_all();
         // Sleeping: this core runs its spinner meanwhile, so no core is idle.
         wait_until("W runs", || TICK_RAN_ON.load(Ordering::SeqCst) != u32::MAX);
+        let hog_after = sched::running_on(h);
         let ran_on = TICK_RAN_ON.load(Ordering::SeqCst);
         let waited = TICK_RAN_AT.load(Ordering::SeqCst).saturating_sub(woken_at);
         let hog_done = TICK_STOP.swap(true, Ordering::SeqCst);
@@ -1709,6 +1718,10 @@ mod tests {
         kill_all(&busy);
         drop(busy);
         assert_eq!(job.usage(), JobLimits::default());
+        if hog_before != Some(c) || hog_after != Some(c) {
+            kinfo!(tag: "sched", "the tick check's setup did not hold: H ran on {hog_before:?}, then {hog_after:?}, not on core {c} (W ran on core {ran_on})");
+            return None;
+        }
         kinfo!(tag: "sched", "the tick check ran W on core {ran_on} {waited} ns after its wake-up");
         assert!(!hog_done, "H stopped first");
         assert_ne!(ran_on, c, "W ran on C, where H runs");
@@ -1716,7 +1729,7 @@ mod tests {
             sched::STEALS.load(Ordering::Relaxed) > steals,
             "W was not stolen"
         );
-        waited
+        Some(waited)
     }
 
     ktest!(tick_check_steals_from_a_busy_core, {
@@ -1725,24 +1738,32 @@ mod tests {
         // preempt the guest's virtual cores and stretch it: one failure at 8.2 ms against
         // 8 ms was seen beside the consoles boot. So the run is repeated, up to three times,
         // and passes if one is within two ticks; a scheduler that never steals at a tick fails
-        // the steal assertion, and one that steals late fails all three.
+        // the steal assertion, and one that steals late fails all three. A run whose setup
+        // did not hold (`None`: H lost C before the wake-up) is one of the three and shows
+        // nothing: the test still needs one run that held and was in time.
         let tick = 1_000_000_000 / u64::from(crate::arch::x86_64::apic::TIMER_HZ);
-        let mut waits = [0u64; 3];
+        let mut waits = [None; 3];
         for (run, wait) in waits.iter_mut().enumerate() {
             *wait = tick_check_once();
-            if *wait <= 2 * tick {
-                return;
+            match *wait {
+                Some(waited) if waited <= 2 * tick => return,
+                Some(waited) => {
+                    kinfo!(tag: "sched", "tick check run {run}: W waited {waited} ns, more than two ticks");
+                }
+                None => {}
             }
-            kinfo!(tag: "sched", "tick check run {run}: W waited {wait} ns, more than two ticks");
         }
-        panic!("W waited {waits:?} ns while cores ran level 16: more than two ticks each time");
+        panic!(
+            "no run of three showed W stolen within two ticks while cores ran level 16: \
+             {waits:?} (ns waited; None: the setup did not hold)"
+        );
     });
 
-    ktest!(kill_reaches_other_core, {
-        // A spinner in ring 3 on another core never enters the kernel by itself: the kill
-        // reaches it through a reschedule IPI, and it ends within 3 ticks. The bound alone does
-        // not tell the IPI from a plain tick (its core's next tick, within 4 ms, would end it
-        // too): the real check is that core's `RESCHEDULE_IPIS` count going up.
+    /// One run of `kill_reaches_other_core`: a spinner in ring 3 is seen running on another
+    /// core and killed. It must end within 3 ticks, whatever happened (asserted). Returns
+    /// whether the run showed the reschedule IPI: the spinner ended on the core it was seen
+    /// on, and that core's `RESCHEDULE_IPIS` count went up.
+    fn kill_other_core_once() -> bool {
         let job = child_job(JobLimits::UNLIMITED);
         let busy = spinners(&job, 1);
         let spinner = &busy[0];
@@ -1758,19 +1779,36 @@ mod tests {
         spinner.kill();
         let ended = wait_ended_within(spinner, 3 * tick);
         let took = time::nanos_since_boot().saturating_sub(start);
-        kinfo!(tag: "sched", "a kill on core {on} took {took} ns");
+        let ended_on = spinner.ended_on();
+        let taken = sched::RESCHEDULE_IPIS[on as usize].load(Ordering::Relaxed) > ipis;
+        kinfo!(tag: "sched", "a kill on core {on} took {took} ns (ended on {ended_on:?}, reschedule IPI taken there: {taken})");
         assert_eq!(ended, Some(KILLED), "not ended within 3 ticks ({took} ns)");
-        assert_eq!(
-            spinner.ended_on(),
-            Some(on),
-            "it ended on the core it ran on"
-        );
-        assert!(
-            sched::RESCHEDULE_IPIS[on as usize].load(Ordering::Relaxed) > ipis,
-            "core {on} took no reschedule IPI"
-        );
         drop(busy);
         assert_eq!(job.usage(), JobLimits::default());
+        ended_on == Some(on) && taken
+    }
+
+    ktest!(kill_reaches_other_core, {
+        // A spinner in ring 3 on another core never enters the kernel by itself: the kill
+        // reaches it through a reschedule IPI, and it ends within 3 ticks. The bound alone does
+        // not tell the IPI from a plain tick (its core's next tick, within 4 ms, would end it
+        // too): the real check is that core's `RESCHEDULE_IPIS` count going up.
+        //
+        // The bound is asserted in every run. The IPI shows only if the spinner is still
+        // running in ring 3 on the core it was seen on when the kill is sent: between the
+        // look and the kill a tick may put another thread on that core, or the spinner may be
+        // in the kernel, and then the kill needs no IPI and sends none, the spinner ends
+        // within the bound all the same, and it may end on another core (seen once in about
+        // 3 600 runs: `core 0 took no reschedule IPI`). So the run is repeated, up to three
+        // times, and passes if one shows the IPI on the spinner's core; a scheduler that
+        // never sends one fails all three.
+        for run in 0..3 {
+            if kill_other_core_once() {
+                return;
+            }
+            kinfo!(tag: "sched", "kill run {run}: the spinner's core took no reschedule IPI, or it ended elsewhere");
+        }
+        panic!("no run of three showed a reschedule IPI on the spinner's core");
     });
 
     ktest!(chan_storm, {

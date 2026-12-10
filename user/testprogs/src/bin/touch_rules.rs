@@ -30,7 +30,7 @@ use sumi_rt::{
     job_info_raw, job_list_raw, job_usage, job_usage_raw, log_panic_report_raw, log_read_raw,
     log_reader_create, port_create, port_queue, port_wait, port_wait_raw, process_kill,
     process_read_memory, process_read_memory_raw, process_status_raw, random_get_raw, rights,
-    spawn_raw, stream_create, stream_create_raw, stream_read, stream_read_raw, stream_write,
+    spawn, spawn_raw, stream_create, stream_create_raw, stream_read, stream_read_raw, stream_write,
     stream_write_raw, thread_self, thread_status_raw, touch_stack, vm_give_back, vmo_create,
     vmo_create_on_touch, vmo_map, vmo_read, vmo_read_raw, vmo_unmap, vmo_write, vmo_write_raw,
     wait_one, yield_now,
@@ -221,6 +221,13 @@ fn rules(job: Handle, elf: Handle, source: Handle) -> i64 {
     check!(
         31,
         channel_write(ca, b"x", &[h]) == Err(Error::AccessDenied)
+    );
+    // Nor does a new process get it (Task 1 review m5): a spawn with the handle in its list
+    // is refused whole, and every handle stays here.
+    check!(
+        150,
+        spawn(job, elf, &[h], b"mem\0", "touch_child", None, &[]).err()
+            == Some(Error::AccessDenied)
     );
     check!(32, vmo_map(h, B, MAP_EXEC) == Err(Error::Invalid));
     check!(
@@ -529,7 +536,10 @@ fn rules(job: Handle, elf: Handle, source: Handle) -> i64 {
     let f = frames(job);
     check!(138, handle_close(arena).is_ok() && vmo_unmap(C) == Ok(()));
     let freed = f - frames(job);
-    check!(139, freed <= used && freed + 4 >= used);
+    // Exactly the pages handed out (30 here), less the one `job_create` was refused before
+    // it read (check 132): a frame a page. (The page tables under the arena stay until the
+    // address space is dropped, invariant M11.)
+    check!(139, freed + u64::from(made < 0) == used);
 
     // top_of_user_space: a mapping may end exactly at the top of user space, whose end is
     // not an address at all; mapping there, touching, and unmapping all work, for an
@@ -843,6 +853,34 @@ fn budget(job: Handle) -> i64 {
         213,
         channel_read(r, &mut buf, &mut [], &mut info) == Err(Error::ShouldWait)
     );
+
+    // The same when it is the handles' place that cannot be filled (Task 1 review m5): the
+    // message stays queued with its handle, which moves only when a read takes both.
+    let Ok((x, y)) = channel_create() else {
+        return 234;
+    };
+    check!(235, channel_write(w, b"with a handle", &[y]) == Ok(()));
+    check!(
+        236,
+        channel_read_raw(
+            r,
+            buf.as_mut_ptr() as u64,
+            16,
+            untouched,
+            1,
+            &raw mut info as u64
+        ) == Error::NoMemory as i64
+    );
+    let mut got = [Handle(0)];
+    check!(
+        237,
+        channel_read(r, &mut buf, &mut got, &mut info) == Ok(())
+    );
+    check!(
+        238,
+        &buf[..13] == b"with a handle" && info.handles == 1 && got[0].0 != 0
+    );
+    check!(239, handle_close(got[0]).is_ok() && handle_close(x).is_ok());
 
     // The others: no effect either.
     check!(214, random_get_raw(untouched, 16) == Error::NoMemory as i64);

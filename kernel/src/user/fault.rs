@@ -18,6 +18,7 @@
 use sumi_elf::USER_TOP;
 use x86_64::VirtAddr;
 
+use crate::arch::x86_64::trap::PF_WRITE;
 use crate::mm::vmm::FillError;
 use crate::sched;
 
@@ -31,9 +32,6 @@ pub enum FaultKill {
     /// says.
     OverBudget { stack: bool },
 }
-
-/// Page-fault error code: the access was a write.
-const PF_WRITE: u64 = 1 << 1;
 
 /// Answers a page fault of the running user thread at `cr2` with the hardware's
 /// `error_code`, on a page that was not present (the caller checked: the error code has at

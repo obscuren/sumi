@@ -2147,6 +2147,9 @@ pub(crate) mod tests {
         // and from a range while another gives the range back: each call returns its data
         // or `Fault`, never a kernel fault (the harness also fails the test if a copy under
         // a lock found a page missing with no give-back to explain it: `locked_misses`).
+        // And it writes and reads the fill-on-touch object itself through its handle
+        // (`vmo_write` and `vmo_read` on the object, which copy under its table lock): those
+        // never fail, and a read gives what was written or zeros, whole.
         // Run with `--repeat 20`.
         touch_giveback_leaves_nothing(b"copy");
     });
