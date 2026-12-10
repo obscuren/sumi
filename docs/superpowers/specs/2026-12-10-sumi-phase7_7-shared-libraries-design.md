@@ -317,17 +317,20 @@ About ten tasks. The kernel ones are the hard part and would go to the strongest
 
 ## 9. Questions for the owner
 
-**Status, 2026-12-10:** the owner gave the go to build 7.7 and 7.8 without waiting for answers
-("I said you could build all the way through 7.8"). The four questions are therefore ruled as
-proposed below, each logged as a ruling with its cost if wrong; the owner can overrule any of
-them. Every [proposed] mark in this document now stands as a ruling of the same kind.
+**Status, 2026-12-10: answered.** The build started on my proposals (the owner had given the
+go to build 7.7 and 7.8 without waiting). The owner then answered all four, and each answer
+matches what the build stands on:
 
-- R1: code is loaded only from the read-only image in 7.7. Cost if wrong: a library in `/home`
-  or `/tmp` cannot be loaded until 7.8 settles it.
-- R2: Fude and the tools move to `/sys/bin` now. Cost if wrong: one task of renames to undo.
-- R3: real sharing of code pages is in scope. Cost if wrong: about two tasks of kernel work.
-- R4: a root program's other files still come through the asker's view; that goes to 7.6.
-  Cost if wrong: the gap of phase 7d stays open one phase longer (libraries are closed now).
+- R1 [decided]: code is loaded only from the read-only image in 7.7, **and the question is
+  asked again in 7.8's design** (how a file a user wrote may become executable).
+- R2 [decided]: Fude and the tools move to `/sys/bin` now.
+- R3 [decided]: real sharing of code pages is in scope.
+- R4 [decided]: a root program's other files still come through the asker's view in 7.7;
+  **7.6 closes it** (libraries are closed now). It goes at the top of 7.6's list: an asker can
+  hand `privd` a view of their own making, and what a root program starts reads through it.
+
+Every other [proposed] mark in this document stands as a ruling of mine, logged with its cost
+if wrong; the owner can overrule any of them.
 
 The questions as asked:
 
