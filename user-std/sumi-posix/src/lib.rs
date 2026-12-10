@@ -15,14 +15,22 @@
 //! ruling 75-L5), built for `x86_64-unknown-sumi` so C and Rust agree on SSE; on the Mac the
 //! same modules build with `std` for the host tests, without the Sumi side (`sys.rs`, `_start`).
 //!
-//! C programs are static-pie, like every program Sumi builds (`third_party/musl/sumi/c.ld`,
-//! phase 7.5b Task 4; invariants P4, M9): the kernel places the file at a random base and
-//! [`start`]'s `_start` applies its relocations first.
+//! A static C program is a static-pie, like every Rust program Sumi builds
+//! (`third_party/musl/sumi/c.ld`, phase 7.5b Task 4; invariants P4, M9): the kernel places
+//! the file at a random base and [`start`]'s `_start` applies its relocations first.
+//!
+//! A dynamic C program (phase 7.7 Task 6) links neither musl nor this library: both are in
+//! `libc.so`, musl's run-time linker, which is this library built with the feature `dso`
+//! and linked with musl's position-independent objects. There is no `_start` then; the
+//! kernel enters `libc.so` at `_dlstart` (`dlstart.rs`), which does what `_start` does and
+//! hands the vector, on the main stack, to musl's linker.
 #![cfg_attr(target_os = "sumi", no_std)]
 
 extern crate alloc;
 
 pub mod calls;
+#[cfg(all(target_os = "sumi", feature = "dso"))]
+mod dlstart;
 pub mod errno;
 pub mod fd;
 pub mod mem;

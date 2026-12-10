@@ -136,6 +136,14 @@ impl Mappings {
             .is_some_and(|(_, &end)| addr < end)
     }
 
+    /// Whether any page of `start .. end` is mapped and in use.
+    pub fn touches(&self, start: u64, end: u64) -> bool {
+        self.live
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, &run_end)| run_end > start)
+    }
+
     /// The runs of pages in use, in address order (mappings next to each other are one run).
     pub fn live_ranges(&self) -> Vec<(u64, u64)> {
         self.live

@@ -24,8 +24,11 @@ Nothing here is built with `make` or `configure`. `cargo xtask musl` builds the 
 - `target/musl/lib/libc.a`: `src/*/*.c` and `src/malloc/mallocng/*.c`, each folder's
   `x86_64/*.[csS]` in place of the same-named `.c`, and `sumi/` over both, as below; the same
   1 349 objects musl's `Makefile` puts in `libc.a` for x86_64, with Sumi's six in place of
-  upstream's six. Not built: `crt/` (the start file is Sumi's, in `sumi-posix`), `ldso/`,
-  `libc.so`, and the empty `libm.a`, `libpthread.a` and the rest (their code is in `libc.a`).
+  upstream's six. Not built: the empty `libm.a`, `libpthread.a` and the rest (their code is
+  in `libc.a`). A static program's start file is Sumi's, in `sumi-posix`.
+- `target/musl/obj-pic/`, `target/musl/lib/libc.so` and the start files
+  `target/musl/lib/{Scrt1.o,crt1.o,crti.o,crtn.o}` (phase 7.7 Task 6): see "The shared
+  library" below.
 - Compiled with the Mac's clang, `--target=x86_64-unknown-linux-musl`, the flags in
   `musl::CFLAGS` (the plan's, plus what musl's `Makefile` and `configure` give clang), and
   archived with the 1.98 toolchain's `llvm-ar` (GNU format). `cargo xtask doctor` checks both.
@@ -54,6 +57,58 @@ musl itself, like every C program, is compiled `-fPIE -fstack-clash-protection` 
 `c::C_FLAGS`): a function with a large frame probes each page of it in turn, so it cannot
 jump over the guard page below a stack that fills in on touch. A change of the flags rebuilds
 `libc.a` by its stamp.
+
+### The shared library (phase 7.7 Task 6)
+
+A dynamic C program holds neither musl nor `sumi-posix`: both are in `libc.so`, which is
+also musl's run-time linker, as upstream builds it. The same `cargo xtask musl` makes it,
+from more of this folder than `libc.a` uses, and still with no file of musl's changed:
+
+- **`obj-pic/`**: every source of `libc.a` again and **`ldso/dynlink.c`** (musl's linker:
+  its second and third stage, `__dls2`, `__dls2b`, `__dls3`, and `dlopen`), 1 350 objects,
+  compiled with the same flags but `-fPIC` in place of `-fPIE` (`musl::cflags`), as musl's
+  `Makefile` compiles `$(LOBJS)` and `$(LDSO_OBJS)`.
+- **`ldso/dlstart.c` is not built.** It is the linker's first stage: it reads the stack as
+  Linux's kernel leaves it (argument count, vectors, auxiliary vector) and relocates
+  `libc.so`. Sumi's kernel puts nothing on the stack (invariant B15), so `sumi-posix`
+  defines the entry instead: `_dlstart` (`user-std/sumi-posix/src/dlstart.rs`, the feature
+  `dso`) relocates `libc.so`'s relative relocations, does what a static program's start
+  does, builds the vector on the main stack and calls `__dls2(base, sp)`, which is musl's,
+  unchanged. `-DSHARED`, which upstream passes only to `dlstart.c`'s users (`crt/rcrt1.c`,
+  `ldso/dlstart.c`), is not needed.
+- **`lib/libc.so`**: `rust-lld -flavor gnu -shared -e _dlstart
+  --dynamic-list=dynamic.list --exclude-libs=ALL -z text -z relro -z now
+  -z pack-relative-relocs --gc-sections --no-undefined --strip-all -soname=libc.so` over
+  the objects of `obj-pic/` (all but one, below) and `sumi-posix` built for it
+  (`--features dso`, position-independent, `target/user-c-dso`). Stripped of its static
+  symbol table it has 800 176 bytes (1 025 528 with it); the dynamic symbols stay. `dynamic.list` is upstream's file: the 34
+  symbols a program may define itself (`environ`, `malloc`, `stdout`, …). The linker binds
+  every other reference inside the file, so what is left to bind at run time is 22
+  relocations, each against a symbol of the list (16 `R_X86_64_GLOB_DAT`, 6
+  `R_X86_64_JUMP_SLOT`), and musl's second stage looks up only `__dls2b` and `__dls3` by
+  name. `--no-undefined` is what upstream's `configure` adds: a symbol nobody defines is a
+  failed build, not a program that stops at its start.
+- **`src/complex/cpowl.c` is compiled and checked but not linked into `libc.so`**
+  (`musl::NOT_IN_LIBC_SO`): it calls `__mulxc3`, which nothing Sumi builds defines (see
+  above). In `libc.a` the member is only pulled in by a program that calls `cpowl`; in a
+  shared object every reference is bound when the program starts, so the one missing
+  symbol would stop every dynamic program. A program that calls `cpowl` does not link,
+  static or dynamic, until Sumi has a `__mulxc3`.
+- **The start files**, from `crt/` as upstream builds them (`-DCRT`; `Scrt1.o` `-fPIC`):
+  `Scrt1.o` (`crt/Scrt1.c`, the entry of a dynamic program), `crt1.o` (`crt/crt1.c`),
+  `crti.o` and `crtn.o` (`crt/x86_64/crti.s`, `crtn.s`). A dynamic program is linked
+  `rust-lld -flavor gnu -pie --dynamic-linker=/sys/lib/ld-musl-x86_64.so.1 -z text -z relro
+  -z now -z pack-relative-relocs --gc-sections --strip-all Scrt1.o crti.o <objects> libc.so
+  crtn.o`, with no linker script (`xtask/src/c.rs`). `crt1.o` is built for a compiler on
+  Sumi to use (phase 7.8); Sumi's own static programs still start in `sumi-posix`.
+- On Sumi the library is `/sys/lib/libc.so`, with the second name
+  `/sys/lib/ld-musl-x86_64.so.1` (one file), and `/sys/etc/ld-musl-x86_64.path` holds
+  `/sys/lib`: musl's linker takes that file's name from its own (`<prefix>/etc/…`) and
+  looks for libraries only where it says. The start files are in `/sys/lib` too. The
+  headers are **not** in the image yet (`HEADERS_IN_IMAGE` in `xtask/src/image.rs`, ruling
+  77-T6-headers): they would be `/sys/include`, 218 files in 276 pages, for a compiler
+  that runs on Sumi (phase 7.8); C programs are compiled on the build machine against
+  `target/musl/include`.
 
 ## Sumi's changes
 
@@ -107,11 +162,22 @@ A file `sumi/<dir>/<name>.c` stands for `src/<dir>/<name>`: it replaces both tha
   finds `__sumi_syscall` called (263 objects) and `malloc` and `__libc_start_main` defined;
   the installed headers compile a probe (`size_t` is `unsigned long`, Linux numbers).
   Invariant T5 in `docs/invariants.md`.
+  Since phase 7.7 Task 6 the same check runs over the 1 350 objects of `obj-pic/`, before
+  they are linked (`sumi-posix`, inside `libc.so`, is where the `syscall` instructions are).
+- `libc_so_binds_inside` (`musl::check`, the same runs; phase 7.7 Task 6): xtask reads
+  `libc.so`'s dynamic section itself (`pie::dynamic_table`): every relocation that is not
+  relative names a symbol of `dynamic.list`, and the file has no `DT_NEEDED` and no
+  `DT_TEXTREL`. With it: the file's layout (`pie::check_layout_linker`), an entry point,
+  and that it exports `__dls2b`, `__dls3`, `__libc_start_main` and `malloc`.
 - Host tests in `xtask/src/c.rs`: `c_flags_probe_the_stack`, `link_is_static_pie`,
-  `c_linker_script_is_position_independent`, `c_elf_check_wants_a_static_pie_and_sane_tls`.
+  `dynamic_link_names_the_interpreter`, `c_linker_script_is_position_independent`,
+  `c_elf_check_wants_a_static_pie_and_sane_tls`.
 - Host tests in `xtask/src/musl.rs`: `musl_sources_select_arch_overrides`,
   `alltypes_generated`, `syscall_h_also_defines_sys_names`,
-  `raw_syscalls_are_found_in_a_disassembly`, `no_raw_syscalls_scans_every_member`.
+  `raw_syscalls_are_found_in_a_disassembly`, `no_raw_syscalls_scans_every_member`,
+  `raw_syscalls_checked_for_both_builds`, `libc_so_link_command`,
+  `start_files_are_musls_own`, `dynamic_list_is_parsed`,
+  `non_relative_relocations_need_the_list`.
 
 To see that the vendoring commit (`03c197f`) holds the release unchanged, compare git tree
 ids: the tag's tree is `327fcb21f2dab7b27c3c8b11f74c04fe13883526`, and
@@ -133,6 +199,10 @@ shows only `arch/x86_64/syscall_arch.h`, `sumi/` and this file. Both are by hand
    file and `sumi/`.
 3. Redo change 1 in the new `syscall_arch.h`; look for new `syscall` instructions
    (`grep -rlw syscall src/*/x86_64`) and give each its `sumi/` file.
-4. `cargo xtask musl` (its `no_raw_syscalls` names any missed), then `cargo xtask test`.
+4. `cargo xtask musl` (its `no_raw_syscalls` names any missed, in either build; its
+   `libc_so_binds_inside` names a relocation a new release leaves outside `dynamic.list`;
+   a new undefined symbol fails the link of `libc.so`), then `cargo xtask test`. Read the
+   new `ldso/dlstart.c` and `ldso/dynlink.c` against `sumi-posix`'s `dlstart.rs`: what
+   `__dls2` expects of its caller is Sumi's to keep.
 5. Update the release above, the tag's tree id under Checks, and the invariant T5 (its
    tree id and *Where*).

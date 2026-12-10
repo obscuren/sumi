@@ -11,6 +11,13 @@
 //!   (`opt-level = "z"`, one codegen unit: ruling 75-L10), into `target/user-c`.
 //! - [`build_c`]: one program, from its `.c` files, into `target/user-c/bin/<name>`, with
 //!   `third_party/musl/sumi/c.ld`, then [`check_elf`] on it.
+//!
+//! **Two links** (phase 7.7 Task 6, [`Link`]). That is a *static* program. A *dynamic* one
+//! holds neither musl nor `sumi-posix`: it is linked against `libc.so` (which holds both
+//! and is the run-time linker: [`crate::musl`]) between musl's start files, names
+//! `/sys/lib/ld-musl-x86_64.so.1` as its interpreter, and is laid out by the linker's own
+//! rules, with no script ([`dynamic_link_command`]). [`build_rust_lib`] with
+//! [`Link::Dynamic`] is the `sumi-posix` that goes into `libc.so`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +28,20 @@ use crate::std_toolchain::Toolchain;
 
 /// Where `sumi-posix` and the C programs are built, relative to the repository root.
 pub const OUT: &str = "target/user-c";
+/// Where the `sumi-posix` of `libc.so` is built ([`Link::Dynamic`]): a folder of its own,
+/// since the same crates are built with another feature and other flags.
+pub const OUT_DSO: &str = "target/user-c-dso";
+
+/// How a C program is linked (phase 7.7 Task 6), and so which `sumi-posix` it runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// Against `libc.so`, which the kernel maps beside the program and enters first: the
+    /// program names it as its run-time linker.
+    Dynamic,
+    /// A static-pie holding musl's `libc.a` and `sumi-posix` itself, as every C program was
+    /// before phase 7.7.
+    Static,
+}
 /// The C programs' linker script, relative to the repository root.
 pub const LINKER_SCRIPT: &str = "third_party/musl/sumi/c.ld";
 /// The Sumi target's JSON, relative to the repository root.
@@ -55,7 +76,11 @@ pub const POSIX: &str = "sumi-posix";
 /// of the pinned nightly (the `std` programs' build, [`crate::std_toolchain`], with `core` and
 /// `alloc` only and no `compiler-builtins-mem`: musl's `memcpy` and `memset` serve the Rust
 /// code).
-pub fn rust_lib_command(root: &Path, toolchain: &Toolchain, package: &str) -> Command {
+///
+/// `link` says what the library is for: a static program ([`Link::Static`]: as it always
+/// was, into [`OUT`]), or `libc.so` ([`Link::Dynamic`]: `sumi-posix` with its feature `dso`,
+/// compiled as position-independent code, core and alloc with it, into [`OUT_DSO`]).
+pub fn rust_lib_command(root: &Path, toolchain: &Toolchain, package: &str, link: Link) -> Command {
     let mut cmd = Command::new("rustup");
     cmd.current_dir(root)
         .args(["run", &toolchain.nightly, "cargo", "build"])
@@ -63,9 +88,12 @@ pub fn rust_lib_command(root: &Path, toolchain: &Toolchain, package: &str) -> Co
         .arg("-Zbuild-std=core,alloc")
         .args(["--release", "--target", TARGET_JSON])
         .args(["--manifest-path", "user-std/Cargo.toml"])
-        .args(["-p", package, "--lib"])
-        .args(["--target-dir", OUT])
-        .env("RUSTC", toolchain.rustc())
+        .args(["-p", package, "--lib"]);
+    match link {
+        Link::Static => cmd.args(["--target-dir", OUT]),
+        Link::Dynamic => cmd.args(["--features", "dso", "--target-dir", OUT_DSO]),
+    };
+    cmd.env("RUSTC", toolchain.rustc())
         .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "z")
         .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1")
         .env("CARGO_PROFILE_RELEASE_DEBUG", "false")
@@ -74,19 +102,27 @@ pub fn rust_lib_command(root: &Path, toolchain: &Toolchain, package: &str) -> Co
         .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS");
+    if link == Link::Dynamic {
+        // After the removal (pre-flight A19 of phase 7.7): this build's own flags.
+        cmd.env("RUSTFLAGS", "-C relocation-model=pic");
+    }
     cmd
 }
 
-/// Builds the static library of the `user-std` package `package` ([`rust_lib_command`]); its
-/// path (`lib<package, `-` as `_`>.a`).
+/// Builds the static library of the `user-std` package `package` ([`rust_lib_command`]) for
+/// `link`; its path (`lib<package, `-` as `_`>.a`).
 pub fn build_rust_lib(
     root: &Path,
     toolchain: &Toolchain,
     package: &str,
+    link: Link,
 ) -> Result<PathBuf, String> {
-    run(&mut rust_lib_command(root, toolchain, package))?;
+    run(&mut rust_lib_command(root, toolchain, package, link))?;
     Ok(root
-        .join(OUT)
+        .join(match link {
+            Link::Static => OUT,
+            Link::Dynamic => OUT_DSO,
+        })
         .join("x86_64-unknown-sumi/release")
         .join(format!("lib{}.a", package.replace('-', "_"))))
 }
@@ -152,14 +188,54 @@ pub fn link_command(
     cmd
 }
 
+/// The link of `objects` into `out` with `rust_lld` (`ld.lld`) as a dynamic program (phase
+/// 7.7 Task 6): position-independent, naming Sumi's one run-time linker
+/// ([`crate::pie::INTERP_PATH`]), between musl's start files in `crt` (`Scrt1.o` and
+/// `crti.o` before the objects, `crtn.o` last) and against `libc_so`. No text relocations,
+/// the RELRO run marked, every symbol bound at start (so the run is whole and musl's linker
+/// makes it read-only before the program runs), the relative relocations packed, unused
+/// sections dropped, symbols stripped. No linker script: the linker's own layout has the
+/// `PT_PHDR` and `PT_INTERP` headers, the file's headers in the first segment and a RELRO
+/// run that ends on a page boundary, where the static programs' script would leave the
+/// dynamic sections wherever they fell.
+pub fn dynamic_link_command(
+    rust_lld: &Path,
+    crt: &Path,
+    objects: &[PathBuf],
+    libc_so: &Path,
+    out: &Path,
+) -> Command {
+    let mut cmd = Command::new(rust_lld);
+    cmd.args(["-flavor", "gnu", "-pie"])
+        .arg(format!("--dynamic-linker={}", crate::pie::INTERP_PATH))
+        .args(["-z", "text", "-z", "relro", "-z", "now"])
+        .args([
+            "-z",
+            "pack-relative-relocs",
+            "--gc-sections",
+            "--strip-all",
+            "-o",
+        ])
+        .arg(out)
+        .arg(crt.join("Scrt1.o"))
+        .arg(crt.join("crti.o"))
+        .args(objects)
+        .arg(libc_so)
+        .arg(crt.join("crtn.o"));
+    cmd
+}
+
 /// Builds the C program `name` from `sources` (compiled with [`C_FLAGS`] and `extra`, several
-/// at once) over musl's `sysroot` and `rust_lib` (the Rust library linked under musl:
-/// `libsumi_posix.a`, or a program's own staticlib over it); its ELF, checked ([`check_elf`]).
+/// at once) over musl's `sysroot`, linked as `link` says: static, with `libc.a` and
+/// `rust_lib` (the Rust library linked under musl: `libsumi_posix.a`, or a program's own
+/// staticlib over it), or dynamic, against the sysroot's `libc.so` (`rust_lib` is not read:
+/// `sumi-posix` is in `libc.so`). Its ELF, checked ([`check_elf`]).
 pub fn build_c(
     root: &Path,
     sysroot: &crate::musl::Sysroot,
     name: &str,
     sources: &[PathBuf],
+    link: Link,
     rust_lib: &Path,
     extra: &[&str],
 ) -> Result<PathBuf, String> {
@@ -202,16 +278,21 @@ pub fn build_c(
     let rust_lld = crate::doctor::LlvmTools::find()?
         .ar
         .with_file_name("rust-lld");
-    run(&mut link_command(
-        &rust_lld,
-        &root.join(LINKER_SCRIPT),
-        &objects,
-        &sysroot.libc,
-        rust_lib,
-        &out,
-    ))?;
+    run(&mut match link {
+        Link::Static => link_command(
+            &rust_lld,
+            &root.join(LINKER_SCRIPT),
+            &objects,
+            &sysroot.libc,
+            rust_lib,
+            &out,
+        ),
+        Link::Dynamic => {
+            dynamic_link_command(&rust_lld, &sysroot.crt, &objects, &sysroot.libc_so, &out)
+        }
+    })?;
     let elf = fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    check_elf(&elf).map_err(|e| format!("{}: {e}", out.display()))?;
+    check_elf(&elf, link).map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(out)
 }
 
@@ -234,8 +315,16 @@ pub fn sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// what the relocator writes in a writable one); and, when it has thread-local storage
 /// (`PT_TLS`: musl's `static_init_tls` reads the template through it), a `PT_TLS` whose alignment
 /// is a power of two. A program without thread-locals has no `PT_TLS` and needs none.
-pub fn check_elf(elf: &[u8]) -> Result<(), String> {
-    crate::pie::check_layout(elf)?;
+///
+/// A dynamic program (`link`) is checked as one instead
+/// ([`crate::pie::check_layout_dynamic`]: it names the one run-time linker, its headers are
+/// in its first segment, the linker's own layout), with the same rule for `PT_TLS`: musl's
+/// linker reads the template through the program's headers.
+pub fn check_elf(elf: &[u8], link: Link) -> Result<(), String> {
+    match link {
+        Link::Static => crate::pie::check_layout(elf)?,
+        Link::Dynamic => crate::pie::check_layout_dynamic(elf)?,
+    }
     let u16_at = |o: usize| elf.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let u32_at = |o: usize| {
         elf.get(o..o + 4)
@@ -328,7 +417,14 @@ mod tests {
 
     #[test]
     fn c_elf_check_wants_a_static_pie_and_sane_tls() {
+        let check_elf = |elf: &[u8]| super::check_elf(elf, Link::Static);
         assert_eq!(check_elf(&elf(3, &good())), Ok(()));
+        // A static file is no dynamic program (it names no run-time linker).
+        assert!(
+            super::check_elf(&elf(3, &good()), Link::Dynamic)
+                .unwrap_err()
+                .contains("names no interpreter")
+        );
         // No thread-locals: no `PT_TLS`, nothing for musl to find.
         let mut no_tls = good();
         no_tls.remove(5);
@@ -411,6 +507,68 @@ mod tests {
         assert_eq!(at("--end-group"), at("--start-group") + 3);
     }
 
+    /// Phase 7.7 Task 6: a dynamic C program is a position-independent program that names
+    /// Sumi's one run-time linker, linked against `libc.so` between musl's own start files,
+    /// by the linker's own layout (no script).
+    #[test]
+    fn dynamic_link_names_the_interpreter() {
+        let cmd = dynamic_link_command(
+            Path::new("/t/rust-lld"),
+            Path::new("/m/lib"),
+            &[PathBuf::from("/o/hello.o"), PathBuf::from("/o/more.o")],
+            Path::new("/m/lib/libc.so"),
+            Path::new("/b/chello"),
+        );
+        let a = args(&cmd);
+        assert_eq!(cmd.get_program(), "/t/rust-lld");
+        let at = |s: &str| {
+            a.iter()
+                .position(|x| x == s)
+                .unwrap_or_else(|| panic!("{s}: {a:?}"))
+        };
+        assert_eq!(&a[..3], ["-flavor", "gnu", "-pie"], "{a:?}");
+        at("--dynamic-linker=/sys/lib/ld-musl-x86_64.so.1");
+        assert_eq!(
+            format!("--dynamic-linker={}", crate::pie::INTERP_PATH),
+            "--dynamic-linker=/sys/lib/ld-musl-x86_64.so.1"
+        );
+        let z: Vec<&str> = a
+            .windows(2)
+            .filter(|w| w[0] == "-z")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(z, ["text", "relro", "now", "pack-relative-relocs"], "{a:?}");
+        at("--gc-sections");
+        at("--strip-all");
+        // No script, not static, and the linker is named.
+        for never in [
+            "-T",
+            "-static",
+            "--no-dynamic-linker",
+            "-shared",
+            "--start-group",
+        ] {
+            assert!(!a.iter().any(|x| x == never), "{never}: {a:?}");
+        }
+        assert!(
+            !a.iter().any(|x| x.ends_with("c.ld") || x.ends_with(".a")),
+            "{a:?}"
+        );
+        assert_eq!(a[at("-o") + 1], "/b/chello");
+        // The start files around the program's objects, `libc.so` after them.
+        assert_eq!(
+            &a[at("-o") + 2..],
+            [
+                "/m/lib/Scrt1.o",
+                "/m/lib/crti.o",
+                "/o/hello.o",
+                "/o/more.o",
+                "/m/lib/libc.so",
+                "/m/lib/crtn.o"
+            ]
+        );
+    }
+
     /// Every C source (the programs', and musl's, `musl::CFLAGS`) is built with stack-clash
     /// protection: a large frame cannot jump the guard page of a stack that fills in on touch.
     #[test]
@@ -459,8 +617,11 @@ mod tests {
             nightly: "nightly-x".into(),
             sysroot: PathBuf::from("/tc"),
         };
-        let cmd = rust_lib_command(Path::new("/r"), &toolchain, POSIX);
+        let cmd = rust_lib_command(Path::new("/r"), &toolchain, POSIX, Link::Static);
         let a = args(&cmd);
+        // The library a static program links: no feature, and the flags of the target.
+        assert!(!a.iter().any(|x| x == "--features"), "{a:?}");
+        assert!(!cmd.get_envs().any(|(k, v)| k == "RUSTFLAGS" && v.is_some()));
         let p = a.iter().position(|x| x == "-p").expect("-p");
         assert_eq!(a[p + 1], "sumi-posix");
         assert!(a.contains(&"-Zbuild-std=core,alloc".into()), "{a:?}");

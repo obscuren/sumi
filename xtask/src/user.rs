@@ -56,8 +56,8 @@ enum Toolchain {
     /// As `Std`, for Fude, its own workspace (`fude/`, plan 7e Task 2).
     Fude,
     /// A C program on musl and `sumi-posix` (plan 7.5 Task 2, [`crate::c`]): `package` is
-    /// the folder of its `.c` files.
-    C,
+    /// the folder of its `.c` files. Linked against `libc.so` or static (phase 7.7 Task 6).
+    C(crate::c::Link),
 }
 
 /// Where a program's file goes (phase 7.7 Task 4).
@@ -1028,20 +1028,30 @@ const PROGRAMS: &[Program] = &[
         place: Some((Where::Sys, "bin/ttytest", In::Login)),
     },
     // The first C program (plan 7.5 Task 2): musl over `sumi-posix`; the fude boot runs it
-    // (ruling 75-L10: only in the login image, whose room it must not take).
+    // (ruling 75-L10: only in the login image, whose room it must not take). The first
+    // dynamic program since phase 7.7 Task 6: it holds neither, and runs on `libc.so`.
     Program {
         package: "user/c/hello",
         bin: "chello",
-        toolchain: Toolchain::C,
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
         embed: None,
         place: Some((Where::Sys, "bin/chello", In::Login)),
+    },
+    // The same source linked static, as `chello` was (phase 7.7 Task 6): the fude-libs boot
+    // runs the two side by side.
+    Program {
+        package: "user/c/hello",
+        bin: "chello-static",
+        toolchain: Toolchain::C(crate::c::Link::Static),
+        embed: None,
+        place: Some((Where::Sys, "bin/chello-static", In::Login)),
     },
     // A C program that recurses through N MiB of its main stack (phase 7.5b Task 4): the
     // fude-start boot runs it (the login image only, as `chello`).
     Program {
         package: "user/c/cstack",
         bin: "cstack",
-        toolchain: Toolchain::C,
+        toolchain: Toolchain::C(crate::c::Link::Static),
         embed: None,
         place: Some((Where::Sys, "bin/cstack", In::Login)),
     },
@@ -1050,7 +1060,7 @@ const PROGRAMS: &[Program] = &[
     Program {
         package: "user/c/cterm",
         bin: "cterm",
-        toolchain: Toolchain::C,
+        toolchain: Toolchain::C(crate::c::Link::Static),
         embed: None,
         place: Some((Where::Sys, "bin/cterm", In::Login)),
     },
@@ -1151,8 +1161,9 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
     let (fude, rest): (Vec<&Program>, Vec<&Program>) = rest
         .into_iter()
         .partition(|p| p.toolchain == Toolchain::Fude);
-    let (c, std): (Vec<&Program>, Vec<&Program>) =
-        rest.into_iter().partition(|p| p.toolchain == Toolchain::C);
+    let (c, std): (Vec<&Program>, Vec<&Program>) = rest
+        .into_iter()
+        .partition(|p| matches!(p.toolchain, Toolchain::C(_)));
     let mut built = build_stable(root, ktest, ramdisk, &stable, Link::Pie)?;
     let fixed = build_stable(root, ktest, ramdisk, &fixed, Link::Fixed)?;
     built.embedded.extend(fixed.embedded);
@@ -1161,10 +1172,14 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
     if !c.is_empty() {
         let toolchain = crate::std_toolchain::ensure(root)?;
         let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
-        let posix = crate::c::build_rust_lib(root, &toolchain, crate::c::POSIX)?;
+        let posix =
+            crate::c::build_rust_lib(root, &toolchain, crate::c::POSIX, crate::c::Link::Static)?;
         for p in &c {
+            let Toolchain::C(link) = p.toolchain else {
+                continue;
+            };
             let sources = crate::c::sources(&root.join(p.package))?;
-            let elf = crate::c::build_c(root, &sysroot, p.bin, &sources, &posix, &[])?;
+            let elf = crate::c::build_c(root, &sysroot, p.bin, &sources, link, &posix, &[])?;
             built.add(
                 &[*p],
                 elf.parent().expect("in target/user-c/bin"),
@@ -1488,17 +1503,26 @@ mod tests {
     fn the_c_programs_are_in_the_login_image() {
         let c: Vec<&Program> = PROGRAMS
             .iter()
-            .filter(|p| p.toolchain == Toolchain::C)
+            .filter(|p| matches!(p.toolchain, Toolchain::C(_)))
             .collect();
         let found: Vec<(&str, &str)> = c.iter().map(|p| (p.package, p.bin)).collect();
         assert_eq!(
             found,
             [
                 ("user/c/hello", "chello"),
+                ("user/c/hello", "chello-static"),
                 ("user/c/cstack", "cstack"),
                 ("user/c/cterm", "cterm")
             ]
         );
+        // Phase 7.7 Task 6: `chello` is the one dynamic program; the same source linked
+        // static is `chello-static`; the other two stay static until Task 9.
+        let dynamic: Vec<&str> = c
+            .iter()
+            .filter(|p| p.toolchain == Toolchain::C(crate::c::Link::Dynamic))
+            .map(|p| p.bin)
+            .collect();
+        assert_eq!(dynamic, ["chello"]);
         for p in c {
             assert!(p.embed.is_none());
             let path = format!("bin/{}", p.bin);

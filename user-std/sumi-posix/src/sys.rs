@@ -106,6 +106,28 @@ pub struct Sumi {
     timer: Option<Handle>,
     read_reply: Vec<u8>,
     write_request: Vec<u8>,
+    /// The process's user id and primary group, read once ([`own_identity`]).
+    identity: (u32, u32),
+}
+
+/// The user id and the group of a process whose own could not be read (no room for a
+/// channel): nobody's, as Linux names an id it cannot show. Never root's.
+const NOBODY: (u32, u32) = (65534, 65534);
+
+/// This process's user id and primary group, as the kernel stamps them on the messages it
+/// writes: read from a message it sends itself through a fresh channel, as
+/// `sumi_sys::own_pid` reads the pid. An answer for `getuid` and the start-up vector, never
+/// a gate: what the process may do is its handles'.
+fn own_identity() -> (u32, u32) {
+    let Ok((a, b)) = sumi_rt::channel_create() else {
+        return NOBODY;
+    };
+    let mut info = MsgInfo::default();
+    let read = sumi_rt::channel_write(a, b"i", &[])
+        .and_then(|()| sumi_rt::channel_read(b, &mut [0; 1], &mut [], &mut info));
+    let _ = sumi_rt::handle_close(a);
+    let _ = sumi_rt::handle_close(b);
+    read.map_or(NOBODY, |()| (info.stamp.uid, info.stamp.gid))
 }
 
 impl Sumi {
@@ -119,6 +141,7 @@ impl Sumi {
             timer: None,
             read_reply: Vec::new(),
             write_request: Vec::new(),
+            identity: own_identity(),
         }
     }
 
@@ -367,6 +390,14 @@ impl Os for Sumi {
 
     fn set_fs_base(&mut self, addr: u64) -> Result<(), Errno> {
         sumi_rt::set_fs_base(addr).map_err(from_error)
+    }
+
+    fn identity(&mut self) -> (u32, u32) {
+        self.identity
+    }
+
+    fn protect(&mut self, start: u64, len: u64) -> Result<(), Errno> {
+        sumi_rt::vm_protect(start, len).map_err(from_error)
     }
 
     fn pid(&mut self) -> u64 {

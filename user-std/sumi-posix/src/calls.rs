@@ -9,16 +9,26 @@
 //!
 //! **The calls** (the brief's list, ruling 75-L16's additions, and what `chello`'s trace
 //! showed): `read`, `write`, `open`, `close`, `stat`, `fstat`, `lseek`, `mmap` (anonymous
-//! only: [`crate::mem`]), `mprotect` (0: every mapping is read-write), `munmap`, `brk` (0:
+//! only: [`crate::mem`]), `mprotect` (below), `munmap`, `brk` (0:
 //! there is no break, so musl's allocator uses `mmap`), `rt_sigaction` and `rt_sigprocmask`
 //! (0: Sumi sends no signals; `EINVAL` for a signal set's size other than 8, as on Linux),
 //! `ioctl` (the terminal's, below), `readv`, `writev`,
 //! `access`, `nanosleep`, `getpid`, `exit`, `fcntl`, `getcwd`, `rename`, `mkdir`, `unlink`,
+//! `getuid`, `geteuid`, `getgid` and `getegid` (the uid and gid the kernel stamps on the
+//! process's messages; the real and the effective id are one, Sumi has no set-uid files),
 //! `arch_prctl` (`ARCH_SET_FS` only), `set_tid_address`, `clock_gettime` (the monotonic
 //! clocks; the real-time ones from `/dev/rtc0`, read once), `exit_group`, `openat`
 //! (`AT_FDCWD`, or an absolute path) and `getrandom`. `madvise` and `mremap` are `ENOSYS`
 //! quietly (musl copes). Anything else is `ENOSYS`, written once per number to stderr as
 //! `sumi-posix: no syscall N` (so `clone` and `fork` are refused, never answered 0).
+//!
+//! **`mprotect`** (phase 7.7 Task 6; the full rules are Task 7's): `PROT_READ` on memory
+//! that is no `mmap` of this library's own (what the kernel loaded: the program, `libc.so`)
+//! takes write away for good, the kernel's `vm_protect`: musl's run-time linker protects a
+//! file's RELRO run so after relocating it, and stops the program if the call fails. Any
+//! other protection there, and every call on this library's own mappings, is answered 0 and
+//! changes nothing: those mappings are read-write whatever is asked (musl's allocator maps
+//! `PROT_NONE` and then asks for read-write).
 //!
 //! **The terminal** (phase 7.5b spec §5.2, invariant P7): `ioctl` on a descriptor `_start`
 //! marked a terminal ([`crate::fd::Table::mark_terminal`]) answers `TCGETS` (Linux's kernel
@@ -102,6 +112,10 @@ pub mod nr {
     pub const RENAME: i64 = 82;
     pub const MKDIR: i64 = 83;
     pub const UNLINK: i64 = 87;
+    pub const GETUID: i64 = 102;
+    pub const GETGID: i64 = 104;
+    pub const GETEUID: i64 = 107;
+    pub const GETEGID: i64 = 108;
     pub const ARCH_PRCTL: i64 = 158;
     pub const SET_TID_ADDRESS: i64 = 218;
     pub const CLOCK_GETTIME: i64 = 228;
@@ -140,6 +154,10 @@ pub mod nr {
         ("rename", RENAME),
         ("mkdir", MKDIR),
         ("unlink", UNLINK),
+        ("getuid", GETUID),
+        ("getgid", GETGID),
+        ("geteuid", GETEUID),
+        ("getegid", GETEGID),
         ("arch_prctl", ARCH_PRCTL),
         ("set_tid_address", SET_TID_ADDRESS),
         ("clock_gettime", CLOCK_GETTIME),
@@ -164,6 +182,7 @@ const F_GETFD: u64 = 1;
 const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
+const PROT_READ: u64 = 1;
 const PROT_EXEC: u64 = 4;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
@@ -229,6 +248,12 @@ pub trait Os: Space {
     fn set_fs_base(&mut self, addr: u64) -> Result<(), Errno>;
     /// The process's id.
     fn pid(&mut self) -> u64;
+    /// The process's user id and primary group, as the kernel stamps them on every message
+    /// the process sends.
+    fn identity(&mut self) -> (u32, u32);
+    /// Takes write away, for good, from the pages `start .. start + len` (whole pages) of
+    /// the process's memory (the kernel's `vm_protect`). On an error nothing has changed.
+    fn protect(&mut self, start: u64, len: u64) -> Result<(), Errno>;
     /// The console's modes for the process's job (`GetModes` on its job connection, `tty`).
     /// `ENOTTY` without one.
     fn term_modes(&mut self) -> Result<Modes, Errno>;
@@ -475,7 +500,7 @@ impl<O: Os> Posix<O> {
     }
 
     /// Writes `text` to stderr (descriptor 2), if it is open; errors are dropped.
-    fn say(&mut self, text: &str) {
+    pub fn say(&mut self, text: &str) {
         let _ = self.write_one(2, text.as_bytes());
     }
 
@@ -536,7 +561,7 @@ impl<O: Os> Posix<O> {
             }
             nr::LSEEK => self.lseek(fd, a[1] as i64, a[2]),
             nr::MMAP => self.mmap(a[1], a[2], a[3]),
-            nr::MPROTECT => Ok(0),
+            nr::MPROTECT => self.mprotect(a[0], a[1], a[2]),
             nr::MUNMAP => self.mem.munmap(&mut self.os, a[0], a[1]).map(|()| 0),
             nr::BRK => Ok(0),
             // Linux takes only its own signal set's size, so nothing is written past C's.
@@ -581,6 +606,8 @@ impl<O: Os> Posix<O> {
                 Ok(0)
             }
             nr::GETPID | nr::SET_TID_ADDRESS => Ok(i64::from(self.os.pid() as i32)),
+            nr::GETUID | nr::GETEUID => Ok(i64::from(self.os.identity().0)),
+            nr::GETGID | nr::GETEGID => Ok(i64::from(self.os.identity().1)),
             nr::EXIT | nr::EXIT_GROUP => self.os.exit(a[0] as i32 & 0xff),
             nr::FCNTL => self.fcntl(fd, a[1], a[2]),
             nr::GETCWD => {
@@ -951,6 +978,27 @@ impl<O: Os> Posix<O> {
         // Every mapping is read-write, whatever `prot` asks (mallocng maps `PROT_NONE` and
         // then `mprotect`s it).
         self.mem.mmap(&mut self.os, len).map(|a| a as i64)
+    }
+
+    /// `mprotect(addr, len, prot)` (see the module docs): `PROT_READ` on pages that are no
+    /// mapping of this library's own makes them read-only for good; anything else is
+    /// accepted and changes nothing. `EINVAL` for an address inside a page, `ENOMEM` for a
+    /// range past the end of memory (Linux's answers), the kernel's error if it refuses.
+    fn mprotect(&mut self, addr: u64, len: u64, prot: u64) -> Result<i64, Errno> {
+        if !addr.is_multiple_of(crate::mem::PAGE) {
+            return Err(EINVAL);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        let end = len
+            .checked_next_multiple_of(crate::mem::PAGE)
+            .and_then(|len| addr.checked_add(len))
+            .ok_or(ENOMEM)?;
+        if prot == PROT_READ && !self.mem.touches(addr, end) {
+            self.os.protect(addr, end - addr)?;
+        }
+        Ok(0)
     }
 
     fn fcntl(&mut self, n: i32, cmd: u64, arg: u64) -> Result<i64, Errno> {

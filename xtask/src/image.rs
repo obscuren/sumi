@@ -31,15 +31,103 @@ const INITRD: &str = "boot/sumi.initrd";
 /// The system image's path in the ESP (and so `boot():/boot/sumi.sysimg` for Limine).
 const SYSIMG: &str = "boot/sumi.sysimg";
 
+/// The C library as a system image holds it (phase 7.7 Task 6).
+struct CLibrary {
+    /// `libc.so`: musl and `sumi-posix`, and the run-time linker of every dynamic program.
+    so: PathBuf,
+    /// Its other files, `(image path, built file)`: the start files and, with
+    /// [`HEADERS_IN_IMAGE`], the headers ([`library_files`]).
+    files: Vec<(String, PathBuf)>,
+}
+
+/// `libc.so`'s path in the image.
+const LIBC_SO: &str = "lib/libc.so";
+/// Its second name there: the one a dynamic program asks for as its run-time linker
+/// (`/sys/lib/ld-musl-x86_64.so.1`, [`crate::pie::INTERP_PATH`]).
+const LINKER: &str = "lib/ld-musl-x86_64.so.1";
+/// The file musl's linker reads the folders it looks for libraries in from (it takes the
+/// name from its own: `<two folders up>/etc/ld-musl-x86_64.path`), and what it says.
+/// Without the file musl would look in `/lib`, `/usr/local/lib` and `/usr/lib`.
+const LINKER_PATH_FILE: (&str, &[u8]) = ("etc/ld-musl-x86_64.path", b"/sys/lib\n");
+
+/// Whether the system image of the build `which` (with the kernel's tests or not) holds the
+/// C library: every image with a session to run C programs in (the shipped one, the login
+/// boots' and Doom's), and not the kernel's test build or the two boots without a shell.
+fn holds_c_library(which: Ramdisk, ktest: bool) -> bool {
+    !ktest && matches!(which, Ramdisk::Normal | Ramdisk::Login | Ramdisk::Doom)
+}
+
+/// The files of the C library beside `libc.so`, as `(image path, file)`: the start files of
+/// the folder `crt` (`lib/Scrt1.o` and the other three, [`crate::musl::START_FILES`]) and
+/// every file of the header folders `includes` (musl's installed headers, then
+/// `sumi-posix`'s own), at any depth, under `include/`.
+fn library_files(crt: &Path, includes: &[PathBuf]) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut files: Vec<(String, PathBuf)> = crate::musl::START_FILES
+        .iter()
+        .map(|(name, _, _)| (format!("lib/{name}"), crt.join(name)))
+        .collect();
+    let mut headers = Vec::new();
+    for include in includes {
+        let mut folders = vec![include.clone()];
+        while let Some(dir) = folders.pop() {
+            for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+                let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if let Ok(below) = path.strip_prefix(include) {
+                    headers.push((format!("include/{}", below.to_string_lossy()), path.clone()));
+                }
+            }
+        }
+    }
+    headers.sort();
+    files.extend(headers);
+    Ok(files)
+}
+
+/// Whether the image holds the C library's headers, as `include/` (musl's installed ones and
+/// `sumi-posix`'s own; 218 files, 276 pages). Not in phase 7.7 (rulings 77-headers and
+/// 77-T6-headers): the image costs its size twice, and with them the login boot's machine
+/// had 512 KiB of room left when `guest`'s quarter of `ramfsd` was full, where the boot
+/// wants 2048; without them, and with `libc.so` stripped, 3328 KiB. Nothing on Sumi reads them until a compiler
+/// runs there (phase 7.8, which turns this on; the follow-ups say what it costs). The
+/// headers are installed in `target/musl/include` either way: C programs are compiled on
+/// the build machine against those.
+const HEADERS_IN_IMAGE: bool = false;
+
+/// The C library for an image: musl's sysroot, built if it is not ([`crate::musl::build`]).
+fn c_library(root: &Path) -> Result<CLibrary, String> {
+    let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
+    let includes = if HEADERS_IN_IMAGE {
+        vec![sysroot.include.clone(), root.join(crate::c::POSIX_INCLUDE)]
+    } else {
+        Vec::new()
+    };
+    Ok(CLibrary {
+        files: library_files(&sysroot.crt, &includes)?,
+        so: sysroot.libc_so,
+    })
+}
+
 /// The system image of a build (phase 7.7; the format is `sumi-sysimg`'s): the read-only
 /// files that will be served as `/sys`, and `bin/` as `/bin`. `programs` is
 /// `(image path, built file)` for each program of the build (`bin/<name>`, Doom's and its WAD
 /// included), `made` the files xtask makes for it (Fude's completion files,
 /// [`made_sys_files`]). Every build gets one, whatever it holds: the directory `bin` (empty
 /// in a build with no program for it) and the made file `etc/image`, which names the image's
-/// layout. Every program in `bin/` must be a static-pie
-/// ([`crate::pie::every_image_program_is_pie`], invariant M9).
-fn sysimage(programs: &[(&str, PathBuf)], made: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+/// layout. Every program in `bin/` must be position-independent and laid out as its kind
+/// must be ([`crate::pie::every_image_program_is_pie`], invariant M9).
+///
+/// With `library` (phase 7.7 Task 6) the image also holds the C library: `lib/libc.so` and
+/// its second name `lib/ld-musl-x86_64.so.1` (one file, stored once; both executable, as
+/// the kernel is handed the file under that name as a program's run-time linker), the
+/// linker's path file ([`LINKER_PATH_FILE`]), the start files in `lib/` and, once
+/// [`HEADERS_IN_IMAGE`] is on, the headers in `include/`.
+fn sysimage(
+    programs: &[(&str, PathBuf)],
+    made: &[(String, Vec<u8>)],
+    library: Option<&CLibrary>,
+) -> Result<Vec<u8>, String> {
     use sumi_sysimg::{Data, Source};
     crate::pie::every_image_program_is_pie(programs)?;
     let mut files = vec![
@@ -80,6 +168,33 @@ fn sysimage(programs: &[(&str, PathBuf)], made: &[(String, Vec<u8>)]) -> Result<
             mode: 0o644,
             data: Data::Bytes(data.clone()),
         });
+    }
+    if let Some(library) = library {
+        let read =
+            |src: &Path| fs::read(src).map_err(|e| format!("cannot read {}: {e}", src.display()));
+        let so = files.len();
+        files.push(Source {
+            path: LIBC_SO.into(),
+            mode: 0o755,
+            data: Data::Bytes(read(&library.so)?),
+        });
+        files.push(Source {
+            path: LINKER.into(),
+            mode: 0o755,
+            data: Data::SameAs(so),
+        });
+        files.push(Source {
+            path: LINKER_PATH_FILE.0.into(),
+            mode: 0o644,
+            data: Data::Bytes(LINKER_PATH_FILE.1.to_vec()),
+        });
+        for (path, src) in &library.files {
+            files.push(Source {
+                path: path.clone(),
+                mode: 0o644,
+                data: Data::Bytes(read(src)?),
+            });
+        }
     }
     sumi_sysimg::write(&files).map_err(|e| format!("system image: {e:?}"))
 }
@@ -359,7 +474,14 @@ fn compile_with(
     Ok(Image {
         kernel,
         initrd: ramdisk(root, &programs, which, &made)?,
-        sysimg: sysimage(&sys_programs, &made_sys_files())?,
+        sysimg: sysimage(
+            &sys_programs,
+            &made_sys_files(),
+            holds_c_library(which, ktest)
+                .then(|| c_library(root))
+                .transpose()?
+                .as_ref(),
+        )?,
     })
 }
 
@@ -540,11 +662,11 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/xtask-tests/image/secret-place");
         let _ = fs::remove_dir_all(&secret);
         let wad = secret.join("doom1.wad");
-        let e = sysimage(&[("share/doom/doom1.wad", wad)], &[]).unwrap_err();
+        let e = sysimage(&[("share/doom/doom1.wad", wad)], &[], None).unwrap_err();
         assert!(!e.contains("secret-place"), "{e}");
         assert!(e.contains("conf/doom.local"), "{e}");
         let elf = secret.join("doom");
-        let e = sysimage(&[("bin/doom", elf)], &[]).unwrap_err();
+        let e = sysimage(&[("bin/doom", elf)], &[], None).unwrap_err();
         assert!(e.contains("secret-place/doom"), "{e}");
     }
 
@@ -554,7 +676,7 @@ mod tests {
     #[test]
     fn the_image_holds_the_completion_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let bytes = sysimage(&[], &made_sys_files()).unwrap();
+        let bytes = sysimage(&[], &made_sys_files(), None).unwrap();
         let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
         let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
         let paths: Vec<&str> = image.entries().map(|e| e.path).collect();
@@ -588,7 +710,7 @@ mod tests {
     fn the_image_holds_its_programs_and_files() {
         let dir = scratch("files");
         fs::write(dir.join("wad"), b"IWAD").unwrap();
-        let bytes = sysimage(&[("share/doom/doom1.wad", dir.join("wad"))], &[]).unwrap();
+        let bytes = sysimage(&[("share/doom/doom1.wad", dir.join("wad"))], &[], None).unwrap();
         let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
         let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
         let wad = image.find("share/doom/doom1.wad").unwrap();
@@ -596,8 +718,141 @@ mod tests {
         assert!(image.find("share/doom").is_some() && image.find("bin").is_some());
 
         fs::write(dir.join("junk"), b"not an elf").unwrap();
-        let e = sysimage(&[("bin/junk", dir.join("junk"))], &[]).unwrap_err();
+        let e = sysimage(&[("bin/junk", dir.join("junk"))], &[], None).unwrap_err();
         assert!(e.contains("bin/junk"), "{e}");
+    }
+
+    /// Phase 7.7 Task 6: the C library in an image. `libc.so` under its own name and under
+    /// the name programs ask for as their run-time linker (one file, two names, both
+    /// executable so that the kernel loads it), the file musl's linker reads its search path
+    /// from, the start files and the headers.
+    #[test]
+    fn the_image_holds_the_c_library() {
+        let dir = scratch("library");
+        for (name, text) in [
+            ("libc.so", "the library"),
+            ("Scrt1.o", "start"),
+            ("stdio.h", "h"),
+        ] {
+            fs::write(dir.join(name), text).unwrap();
+        }
+        let library = CLibrary {
+            so: dir.join("libc.so"),
+            files: vec![
+                ("lib/Scrt1.o".into(), dir.join("Scrt1.o")),
+                ("include/stdio.h".into(), dir.join("stdio.h")),
+            ],
+        };
+        let bytes = sysimage(&[], &[], Some(&library)).unwrap();
+        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
+        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
+        let paths: Vec<&str> = image.entries().map(|e| e.path).collect();
+        assert_eq!(
+            paths,
+            [
+                "bin",
+                "etc",
+                "etc/image",
+                "etc/ld-musl-x86_64.path",
+                "include",
+                "include/stdio.h",
+                "lib",
+                "lib/Scrt1.o",
+                "lib/ld-musl-x86_64.so.1",
+                "lib/libc.so",
+            ]
+        );
+        let data = |path: &str| {
+            let e = image.find(path).unwrap();
+            &bytes[e.offset as usize..][..e.len as usize]
+        };
+        // One file, two names: the bytes are stored once.
+        let (so, linker) = (
+            image.find("lib/libc.so").unwrap(),
+            image.find("lib/ld-musl-x86_64.so.1").unwrap(),
+        );
+        assert_eq!((so.offset, so.len), (linker.offset, linker.len));
+        assert_eq!(data("lib/libc.so"), b"the library");
+        assert_eq!((so.mode, linker.mode), (0o755, 0o755));
+        // The name a program asks for is the ABI's one path, below `/sys`.
+        assert_eq!(format!("/sys/{LINKER}"), crate::pie::INTERP_PATH);
+        // musl's linker looks for libraries where this file says: `/sys/lib`.
+        assert_eq!(data("etc/ld-musl-x86_64.path"), b"/sys/lib\n");
+        assert_eq!(data("lib/Scrt1.o"), b"start");
+        assert_eq!(data("include/stdio.h"), b"h");
+        for path in ["etc/ld-musl-x86_64.path", "lib/Scrt1.o", "include/stdio.h"] {
+            assert_eq!(image.find(path).unwrap().mode, 0o644, "{path}");
+        }
+        // A library file that is missing fails the image.
+        fs::remove_file(dir.join("libc.so")).unwrap();
+        assert!(
+            sysimage(&[], &[], Some(&library))
+                .unwrap_err()
+                .contains("libc.so")
+        );
+    }
+
+    /// Phase 7.7 Task 6: the library's other files are the four start files and every
+    /// header, musl's and `sumi-posix`'s own, at any depth.
+    #[test]
+    fn the_c_library_files_are_the_start_files_and_the_headers() {
+        let dir = scratch("library-files");
+        for path in [
+            "musl/include/stdio.h",
+            "musl/include/sys/types.h",
+            "musl/include/bits/alltypes.h",
+            "posix/sumi/interrupt.h",
+            "lib/libc.a",
+        ] {
+            fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+            fs::write(dir.join(path), "").unwrap();
+        }
+        let files = library_files(
+            &dir.join("lib"),
+            &[dir.join("musl/include"), dir.join("posix")],
+        )
+        .unwrap();
+        let found: Vec<(&str, PathBuf)> =
+            files.iter().map(|(p, f)| (p.as_str(), f.clone())).collect();
+        assert_eq!(
+            found,
+            [
+                ("lib/Scrt1.o", dir.join("lib/Scrt1.o")),
+                ("lib/crt1.o", dir.join("lib/crt1.o")),
+                ("lib/crti.o", dir.join("lib/crti.o")),
+                ("lib/crtn.o", dir.join("lib/crtn.o")),
+                (
+                    "include/bits/alltypes.h",
+                    dir.join("musl/include/bits/alltypes.h")
+                ),
+                ("include/stdio.h", dir.join("musl/include/stdio.h")),
+                (
+                    "include/sumi/interrupt.h",
+                    dir.join("posix/sumi/interrupt.h")
+                ),
+                ("include/sys/types.h", dir.join("musl/include/sys/types.h")),
+            ]
+        );
+        // The real folder of `sumi-posix`'s own headers.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        assert!(
+            root.join(crate::c::POSIX_INCLUDE)
+                .join("sumi/interrupt.h")
+                .is_file()
+        );
+        // Which builds hold the library: those with a session to run C programs in, and
+        // never the kernel's test build.
+        for (which, ktest, holds) in [
+            (Ramdisk::Normal, false, true),
+            (Ramdisk::Login, false, true),
+            (Ramdisk::Doom, false, true),
+            (Ramdisk::Services, false, false),
+            (Ramdisk::Consoles, false, false),
+            (Ramdisk::Normal, true, false),
+            (Ramdisk::Login, true, false),
+        ] {
+            assert_eq!(holds_c_library(which, ktest), holds, "{which:?} {ktest}");
+        }
     }
 
     #[test]
@@ -635,7 +890,7 @@ mod tests {
     /// `etc/image`.
     #[test]
     fn every_build_has_an_image() {
-        let bytes = sysimage(&[], &[]).unwrap();
+        let bytes = sysimage(&[], &[], None).unwrap();
         let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
         assert_eq!(header.total_len, bytes.len() as u64);
         assert_eq!(bytes.len() % 4096, 0);

@@ -3,7 +3,11 @@
  * It uses what a C program's start and its first calls need: the arguments, stdio to a
  * stream, a thread-local variable (musl's static TLS from PT_TLS), a file read through
  * fopen, a large malloc (mmap and munmap), a file written, and an exit code. The fude boot
- * runs it and checks each. */
+ * runs it and checks each.
+ *
+ * It is built twice (phase 7.7 Task 6): `chello` is a dynamic program, the first on Sumi,
+ * which holds no C library and runs on /sys/lib/libc.so, and `chello-static` holds musl and
+ * sumi-posix itself, as every C program did before. The fude-libs boot runs both. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

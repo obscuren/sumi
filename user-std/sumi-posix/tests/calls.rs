@@ -61,6 +61,11 @@ struct Fake {
     ctl: Option<u64>,
     ctl_sent: Vec<&'static str>,
     interrupts: Option<u32>,
+    /// The uid and gid the kernel stamps on the process's messages.
+    stamp: (u32, u32),
+    /// The ranges `vm_protect` was asked to make read-only, and the error it gives if any.
+    protected: Vec<(u64, u64)>,
+    refuse_protect: Option<i32>,
 }
 
 impl Fake {
@@ -232,6 +237,15 @@ impl Os for Fake {
 
     fn pid(&mut self) -> u64 {
         42
+    }
+
+    fn identity(&mut self) -> (u32, u32) {
+        self.stamp
+    }
+
+    fn protect(&mut self, start: u64, len: u64) -> Result<(), i32> {
+        self.protected.push((start, len));
+        self.refuse_protect.map_or(Ok(()), Err)
     }
 
     fn exit(&mut self, code: i32) -> ! {
@@ -734,6 +748,85 @@ fn anonymous_memory_only() {
     );
     assert_eq!(call(&mut p, nr::MUNMAP, &[b as u64, 0]), -i64::from(EINVAL));
     assert_eq!(p.os().unmapped.len(), 3);
+}
+
+/// Phase 7.7 Task 6: `getuid`, `geteuid`, `getgid` and `getegid` (Linux 102, 107, 104, 108)
+/// answer the uid and gid the kernel stamps on the process's own messages. The real and the
+/// effective id are the same: Sumi has no set-uid files.
+#[test]
+fn getuid_and_geteuid_answer_the_stamp() {
+    let mut p = posix();
+    p.os_mut().stamp = (1002, 100);
+    assert_eq!((nr::GETUID, nr::GETEUID), (102, 107));
+    assert_eq!((nr::GETGID, nr::GETEGID), (104, 108));
+    assert_eq!(call(&mut p, nr::GETUID, &[]), 1002);
+    assert_eq!(call(&mut p, nr::GETEUID, &[]), 1002);
+    assert_eq!(call(&mut p, nr::GETGID, &[]), 100);
+    assert_eq!(call(&mut p, nr::GETEGID, &[]), 100);
+    // Root's 0 is an answer like any other, and nothing is written to stderr for the calls.
+    p.os_mut().stamp = (0, 0);
+    assert_eq!(call(&mut p, nr::GETUID, &[]), 0);
+    assert_eq!(call(&mut p, nr::GETEGID, &[]), 0);
+    assert_eq!(stderr(&p), "");
+}
+
+/// Phase 7.7 Task 6: musl's run-time linker makes a library's RELRO run read-only with
+/// `mprotect(start, len, PROT_READ)` after relocating it, and stops the program if that
+/// fails. On memory that is not an `mmap` of `sumi-posix`'s own (the program, `libc.so`:
+/// what the kernel loaded) the call is the kernel's `vm_protect`, and its error is the
+/// call's. On `sumi-posix`'s own mappings, and for any other protection, it stays what it
+/// was: accepted and not enforced (musl's allocator maps `PROT_NONE` and then asks for
+/// read-write). The full rules are Task 7's.
+#[test]
+fn mprotect_read_only_outside_own_mappings_is_vm_protect() {
+    const PROT_READ: u64 = 1;
+    const PROT_RW: u64 = 3;
+    const ANON_PRIVATE: u64 = 0x22;
+    let mut p = posix();
+    let relro = 0x0000_0400_0000_3000u64;
+    assert_eq!(call(&mut p, nr::MPROTECT, &[relro, 0x2000, PROT_READ]), 0);
+    assert_eq!(p.os().protected, [(relro, 0x2000)]);
+    // The length rounds up to whole pages, as Linux's does.
+    assert_eq!(call(&mut p, nr::MPROTECT, &[relro, 0x1001, PROT_READ]), 0);
+    assert_eq!(p.os().protected[1], (relro, 0x2000));
+    // An address inside a page, a length of nothing, a range past the end of memory.
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[relro + 8, 0x1000, PROT_READ]),
+        -i64::from(EINVAL)
+    );
+    assert_eq!(call(&mut p, nr::MPROTECT, &[relro, 0, PROT_READ]), 0);
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[u64::MAX - 0xfff, 0x2000, PROT_READ]),
+        -i64::from(ENOMEM)
+    );
+    assert_eq!(p.os().protected.len(), 2);
+    // The kernel's refusal is the call's answer: musl then ends the start.
+    p.os_mut().refuse_protect = Some(EINVAL);
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[relro, 0x1000, PROT_READ]),
+        -i64::from(EINVAL)
+    );
+    p.os_mut().refuse_protect = None;
+    let asked = p.os().protected.len();
+    // Any other protection of such memory is accepted and changes nothing.
+    assert_eq!(call(&mut p, nr::MPROTECT, &[relro, 0x1000, PROT_RW]), 0);
+    assert_eq!(call(&mut p, nr::MPROTECT, &[relro, 0x1000, 0]), 0);
+    assert_eq!(p.os().protected.len(), asked);
+    // An `mmap` of the library's own: whatever is asked, nothing reaches the kernel.
+    let a = call(
+        &mut p,
+        nr::MMAP,
+        &[0, 3 * 4096, 0, ANON_PRIVATE, u64::MAX, 0],
+    ) as u64;
+    for prot in [PROT_READ, PROT_RW, 0] {
+        assert_eq!(call(&mut p, nr::MPROTECT, &[a + 4096, 4096, prot]), 0);
+    }
+    // Even a range that only touches one.
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[a - 4096, 2 * 4096, PROT_READ]),
+        0
+    );
+    assert_eq!(p.os().protected.len(), asked);
 }
 
 #[test]
