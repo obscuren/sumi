@@ -22,7 +22,16 @@
 //! - `stopped <tick> <file>`: whether the counter in `<tick>` stood still for a second:
 //!   `stopped at <n>` or `running` (the `hold` an `orphan` left must be gone once its line
 //!   ended; `<n>`, its last count, shows it had run: no number if it never did).
-//! - `spin`: waits to be killed (no file).
+//! - `spin`: waits to be killed (no file); `spin <file>` answers `spinning` first.
+//! - `kill-fude <file> <tick>` (Task 7, Fude inside Fude): starts `/boot/bin/fude` with its
+//!   own streams (a shell on this program's line, which opens a sub-session there), answers
+//!   `started`, waits until the counter in `<tick>` reached 1 (a `ttytest hold <tick>` typed
+//!   into a shell inside that shell is running), kills the shell it started (that process
+//!   alone), waits for the counter to stand still and answers `killed, stopped at <n>`: the
+//!   console must end that shell's sub-session and the one inside it, and the shell inside
+//!   must hear that hang-up and kill its program, all while this program still runs (after
+//!   its line ends its shell kills the line's job, everything started here with it). A
+//!   counter that still counts 10 s after the kill fails the case.
 //!
 //! Exit codes: 0 answered, 1 a request failed (the reason on stderr), 2 bad arguments.
 
@@ -30,6 +39,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{IsTerminal, Write};
+use std::os::sumi::process::CommandExt;
 use std::os::sumi::terminal::{self, Modes};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
@@ -43,6 +53,7 @@ fn main() -> ExitCode {
         (Some("spin"), None, None) => spin(),
         (Some("hold"), Some(file), None) => hold(file),
         (Some("stopped"), Some(tick), Some(file)) => stopped(tick, file),
+        (Some("kill-fude"), Some(file), Some(tick)) => kill_fude(file, tick),
         (Some(case), Some(file), None) => match case {
             "streams" => answer(file, &streams()),
             "modes" => modes().and_then(|m| answer(file, &m)),
@@ -51,6 +62,7 @@ fn main() -> ExitCode {
             "noecho-restore" => restore(file),
             "busy" => busy(file),
             "orphan" => orphan(file),
+            "spin" => answer(file, "spinning").and_then(|()| spin()),
             _ => return usage(),
         },
         _ => return usage(),
@@ -66,7 +78,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: ttytest streams|modes|noecho-crash|raw-crash|noecho-restore|busy|orphan <file>\n       ttytest hold <tick> | stopped <tick> <file> | spin"
+        "usage: ttytest streams|modes|noecho-crash|raw-crash|noecho-restore|busy|orphan|spin <file>\n       ttytest hold <tick> | stopped <tick> <file> | kill-fude <file> <tick> | spin"
     );
     ExitCode::from(2)
 }
@@ -172,8 +184,18 @@ fn orphan(file: &str) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("child: {e}"))?;
     // The positive control (review of Task 6, m-2): the child has run before this answers.
-    let ran = (0..100).any(|_| {
-        let n = std::fs::read_to_string(TICK).ok();
+    if !counted(TICK, 100) {
+        return Err("the child never counted to 1".into());
+    }
+    // Not waited for: dropping the `Child` closes this side's handles; the child runs on.
+    drop(child);
+    answer(file, "orphan")
+}
+
+/// Whether the counter in `tick` reached 1 within `tries` looks, 50 ms apart.
+fn counted(tick: &str, tries: u32) -> bool {
+    (0..tries).any(|_| {
+        let n = std::fs::read_to_string(tick).ok();
         if n.and_then(|n| n.trim().parse::<u64>().ok())
             .is_some_and(|n| n >= 1)
         {
@@ -181,14 +203,52 @@ fn orphan(file: &str) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(50));
         false
-    });
-    if !ran {
-        return Err("the child never counted to 1".into());
-    }
-    // Not waited for: dropping the `Child` closes this side's handles; the child runs on.
-    drop(child);
-    answer(file, "orphan")
+    })
 }
+
+fn kill_fude(file: &str, tick: &str) -> Result<(), String> {
+    let _ = std::fs::remove_file(tick);
+    // A shell needs the job its line runs in, to make its pipelines' jobs there: `std` gives
+    // a child its streams and a namespace, not `job`.
+    let mut command = Command::new("/boot/bin/fude");
+    if let Some(job) = std::os::sumi::startup::take("job") {
+        command.handle("job", job);
+    }
+    let mut shell = command.spawn().map_err(|e| format!("fude: {e}"))?;
+    answer(file, "started")?;
+    // Four minutes: the boot types two lines meanwhile.
+    let ran = counted(tick, 4800);
+    shell.kill().map_err(|e| format!("kill: {e}"))?;
+    shell.wait().map_err(|e| format!("wait: {e}"))?;
+    if !ran {
+        return Err("the counter never reached 1".into());
+    }
+    // The shell inside the killed one heard its sub-session hang up and killed what it ran:
+    // the counter stands still now, while this program still runs. (Once this program's own
+    // line ends, its shell kills the line's job, and with it everything started here: a
+    // counter read after that shows nothing.)
+    let read = || {
+        let n = std::fs::read_to_string(tick).ok()?;
+        n.trim().parse::<u64>().ok()
+    };
+    for _ in 0..STILL_TRIES {
+        let before = read();
+        // Three of the counter's steps.
+        std::thread::sleep(Duration::from_millis(600));
+        if let Some(n) = before
+            && read() == before
+        {
+            return answer(file, &format!("killed, stopped at {n}"));
+        }
+    }
+    // In the file too: the boot stops at a `FAILED` line instead of waiting out its time.
+    let why = "the program in the shell inside the killed shell still counts";
+    let _ = answer(file, &format!("FAILED: {why}"));
+    Err(why.into())
+}
+
+/// How often `kill-fude` looks for a counter that stands still: 10 s in all.
+const STILL_TRIES: u32 = 16;
 
 fn hold(tick: &str) -> Result<(), String> {
     for n in 0u64.. {

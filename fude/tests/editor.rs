@@ -122,3 +122,103 @@ async fn incomplete_input_continues_on_a_new_line() {
     assert!(!incomplete("for i in 1 2; do echo $i; done"));
     assert!(!incomplete("echo done"));
 }
+
+fn trace_lines(file: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn editor_trace_lines() {
+    use fude::editor::trace::{Trace, highlight_line, hint_line, peek_line};
+
+    // The three line forms.
+    assert_eq!(hint_line("ho accepted"), "hint ho accepted");
+    assert_eq!(hint_line("ho one\necho two"), "hint ho one");
+    assert_eq!(
+        highlight_line("nosuchcmd", "red"),
+        "highlight nosuchcmd red"
+    );
+    assert_eq!(peek_line(3), "peek 3 lines");
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("editor.out");
+    let trace = Trace::default();
+
+    // Off until a file is set: nothing is written, nothing made.
+    trace.hint("ho");
+    trace.highlight(vec![("ls".to_owned(), "blue")]);
+    trace.peek(1);
+    assert!(!file.exists());
+
+    // A line only when what it says changed, not at each repaint.
+    trace.start_line(Some(file.clone()));
+    trace.hint("ho accepted");
+    trace.hint("ho accepted");
+    trace.hint("");
+    trace.hint("ho accepted");
+    trace.highlight(vec![("nosuch".to_owned(), "red")]);
+    trace.highlight(vec![("nosuch".to_owned(), "red")]);
+    trace.highlight(vec![("nosuchcmd".to_owned(), "red")]);
+    trace.highlight(vec![
+        ("ls".to_owned(), "blue"),
+        ("nosuchcmd".to_owned(), "red"),
+    ]);
+    trace.peek(3);
+    assert_eq!(
+        trace_lines(&file),
+        [
+            "hint ho accepted",
+            "hint ho accepted",
+            "highlight nosuch red",
+            "highlight nosuchcmd red",
+            "highlight ls blue",
+            "peek 3 lines",
+        ]
+    );
+
+    // A new line starts from nothing shown; no file, no lines.
+    trace.start_line(Some(file.clone()));
+    trace.hint("ho accepted");
+    trace.start_line(None);
+    trace.hint("other");
+    trace.peek(9);
+    assert_eq!(trace_lines(&file).len(), 7);
+    assert_eq!(trace_lines(&file)[6], "hint ho accepted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_editor_traces_its_hints_and_command_colours() {
+    use fude::editor::trace::Trace;
+
+    let shell = common::shell().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("editor.out");
+    let trace = Trace::default();
+    trace.start_line(Some(file.clone()));
+
+    let history = Arc::new(Mutex::new(History::in_memory()));
+    history.lock().unwrap().add("echo accepted", "/");
+    let mut hinter = FudeHinter::new(shell.clone(), history).with_trace(trace.clone());
+    let none = reedline::FileBackedHistory::default();
+    let _ = hinter.handle("ec", 2, &none, true, "/");
+    // A repaint with nothing changed.
+    let _ = hinter.handle("ec", 2, &none, true, "/");
+
+    let hl = FudeHighlighter::new(shell).with_trace(trace);
+    let _ = reedline::Highlighter::highlight(&hl, "nosuchcmdfude", 13);
+    let _ = reedline::Highlighter::highlight(&hl, "nosuchcmdfude", 13);
+    let _ = reedline::Highlighter::highlight(&hl, "echo hi | nosuchcmdfude -x", 26);
+
+    assert_eq!(
+        trace_lines(&file),
+        [
+            "hint ho accepted",
+            "highlight nosuchcmdfude red",
+            "highlight echo blue",
+        ]
+    );
+}

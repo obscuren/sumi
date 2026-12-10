@@ -2,22 +2,22 @@
 //!
 //! `fude` reads commands interactively, runs `fude -c 'COMMANDS'`, or runs the script
 //! `fude FILE [ARGS...]` (its arguments as `$1`...).
-//! Interactive shells run `~/.config/fude/init` first. On the host they edit with reedline
-//! (`FUDE_EDITOR=brush` picks brush's own editor); on Sumi with brush's own editor on the
+//! Interactive shells run `~/.config/fude/init` first. They edit with reedline, Fude's own
+//! editor (`fude::editor`); `FUDE_EDITOR=brush` picks brush's own editor, which is also what
+//! a shell falls back to when reedline cannot start. On Sumi reedline edits on the shell's own
+//! console job, on a thread of its own (phase 7.5b Task 7), and brush's editor on the
 //! session's terminal (consoles spec §13). Set `FUDE_LOG_LAUNCHES=1` to see each program
 //! Fude's launcher starts.
 
 #[cfg(not(target_os = "sumi"))]
 use std::io::IsTerminal as _;
 use std::sync::Arc;
-#[cfg(not(target_os = "sumi"))]
 use std::sync::Mutex as StdMutex;
 
 #[cfg(not(target_os = "sumi"))]
 use brush_core::extensions::DefaultProcessLauncher;
 use brush_interactive::{InputBackend, InteractiveShell, ShellError, UIOptions, VtInputBackend};
 use fude::backend::FudeBackend;
-#[cfg(not(target_os = "sumi"))]
 use fude::editor::ReedlineBackend;
 use fude::launcher::{FudeLauncher, LaunchLog};
 use fude::{FudeExtensions, FudeShell, ShellOptions};
@@ -101,7 +101,7 @@ fn platform_main(command: Input) -> i32 {
 /// is the second thread, and Fude's spawner adds its own ([`fude::tasks`]).
 #[cfg(target_os = "sumi")]
 fn platform_main(command: Input) -> i32 {
-    let session = match fude::sumi::Session::start() {
+    let session = match fude::sumi::Session::start(command.is_lines()) {
         Ok(session) => session,
         Err(err) => {
             eprintln!("fude: cannot start: {err}");
@@ -173,27 +173,10 @@ async fn run(command: Input) -> Result<u8, ShellError> {
     let shell = Arc::new(Mutex::new(shell));
     {
         let ui_options = UIOptions::default();
-        let use_brush_editor =
-            !interactive || std::env::var_os("FUDE_EDITOR").is_some_and(|v| v == "brush");
-        let reedline = if use_brush_editor {
-            None
+        let reedline = if interactive && !brush_editor_asked() {
+            reedline(&shell, tracker, policy)
         } else {
-            let history = fude::history::default_path().map_or_else(
-                fude::history::History::in_memory,
-                fude::history::History::load,
-            );
-            match ReedlineBackend::new(
-                &shell,
-                Arc::new(StdMutex::new(history)),
-                Some(tracker),
-                Some(policy),
-            ) {
-                Ok(backend) => Some(backend),
-                Err(e) => {
-                    eprintln!("fude: line editor unavailable ({e}); using the basic one");
-                    None
-                }
-            }
+            None
         };
         if let Some(backend) = reedline {
             interact(&shell, backend, &ui_options, None).await?;
@@ -208,8 +191,38 @@ async fn run(command: Input) -> Result<u8, ShellError> {
     Ok(status)
 }
 
-/// The shell on Sumi: brush's `vt` editor on the session's terminal ([`fude::sumi`]), or lines
-/// read from standard input without one.
+/// Whether the user asked for brush's own editor (`FUDE_EDITOR=brush`).
+fn brush_editor_asked() -> bool {
+    std::env::var_os("FUDE_EDITOR").is_some_and(|v| v == "brush")
+}
+
+/// Fude's own editor for `shell`, with the user's history; `None`, with a word on stderr, if
+/// it cannot start (brush's editor is used then).
+fn reedline(
+    shell: &Arc<Mutex<FudeShell>>,
+    tracker: Arc<dyn fude::launcher::ProcessTracker>,
+    policy: fude::narrow::SharedPolicy,
+) -> Option<ReedlineBackend> {
+    let history = fude::history::default_path().map_or_else(
+        fude::history::History::in_memory,
+        fude::history::History::load,
+    );
+    match ReedlineBackend::new(
+        shell,
+        Arc::new(StdMutex::new(history)),
+        Some(tracker),
+        Some(policy),
+    ) {
+        Ok(backend) => Some(backend),
+        Err(e) => {
+            eprintln!("fude: line editor unavailable ({e}); using the basic one");
+            None
+        }
+    }
+}
+
+/// The shell on Sumi: Fude's own editor on the shell's console job, or brush's `vt` editor on
+/// the session's terminal ([`fude::sumi`]), or lines read from standard input without one.
 #[cfg(target_os = "sumi")]
 async fn run_sumi(command: Input, session: fude::sumi::Session) -> Result<u8, ShellError> {
     let interactive = command.is_lines() && session.terminal.is_some();
@@ -226,6 +239,8 @@ async fn run_sumi(command: Input, session: fude::sumi::Session) -> Result<u8, Sh
         eprintln!("fude: Ctrl+C and Ctrl+Z will not work: {err}");
     }
     let launcher = FudeLauncher::new(sumi.clone(), LaunchLog::default(), echo);
+    let tracker: Arc<dyn fude::launcher::ProcessTracker> = Arc::new(launcher.clone());
+    let policy = fude::builtins::HasPolicy::policy(&launcher).clone();
     let options = ShellOptions {
         interactive,
         command_mode: !command.is_lines(),
@@ -244,11 +259,14 @@ async fn run_sumi(command: Input, session: fude::sumi::Session) -> Result<u8, Sh
         );
     }
     let ui_options = UIOptions::default();
-    let vt = session
+    // Fude's own editor edits on the shell's own job, where the keys are its to read
+    // (`Session::editor`); brush's when asked for, or without that.
+    let want_reedline = interactive && session.editor && !brush_editor_asked();
+    let mut vt = session
         .terminal
         .map(|terminal| VtInputBackend::new(terminal).with_ui_options(&ui_options));
-    // Bindings made in the init file belong to the editor: installed before it runs.
-    if let Some(vt) = &vt {
+    // Bindings made in the init file belong to brush's editor: installed before it runs.
+    if let Some(vt) = vt.as_ref().filter(|_| !want_reedline) {
         vt.install_key_bindings(&mut shell);
     }
     if interactive && let Some(init) = fude::config::init_path() {
@@ -257,12 +275,28 @@ async fn run_sumi(command: Input, session: fude::sumi::Session) -> Result<u8, Sh
     let shell = Arc::new(Mutex::new(shell));
     let hooks: Option<Arc<dyn fude::backend::LineHooks>> =
         own.map(|_| Arc::new(sumi.clone()) as Arc<dyn fude::backend::LineHooks>);
-    match vt {
-        Some(vt) => interact(&shell, vt, &ui_options, hooks).await?,
-        None => {
-            let minimal = brush_interactive::MinimalInputBackend;
-            interact(&shell, minimal, &ui_options, hooks).await?;
+    let reedline = if want_reedline {
+        reedline(&shell, tracker, policy)
+    } else {
+        None
+    };
+    if let Some(backend) = reedline {
+        // The editor's thread is the one reader of the job's keys, through `std`'s terminal:
+        // brush's editor's connection and its end of the key input are closed.
+        drop(vt.take());
+        let backend = match &hooks {
+            Some(hooks) => backend.with_hooks(hooks.clone()),
+            None => backend,
+        };
+        interact(&shell, backend, &ui_options, hooks).await?;
+    } else if let Some(vt) = vt {
+        if want_reedline {
+            vt.install_key_bindings(&mut *shell.lock().await);
         }
+        interact(&shell, vt, &ui_options, hooks).await?;
+    } else {
+        let minimal = brush_interactive::MinimalInputBackend;
+        interact(&shell, minimal, &ui_options, hooks).await?;
     }
     let status = shell.lock().await.last_exit_status();
     Ok(status)

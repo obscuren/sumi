@@ -1958,11 +1958,15 @@ fn monitored_login_boot(
 /// Phase 7.5b Task 3 adds `fude-start` ([`FUDE_START`]): stacks at start, and a kill at a touch
 /// over the budget; Task 6 `fude-term` ([`FUDE_TERM`]): programs see the terminal, with two
 /// crashes. Those two boots' scripts allow a kill ([`fude_fail_on`]).
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 4] = [
+///
+/// Phase 7.5b Task 7 adds `fude-editor` ([`FUDE_EDITOR`]): Fude's own line editor, and Fude
+/// inside Fude.
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 5] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
     ("fude-term", FUDE_TERM),
+    ("fude-editor", FUDE_EDITOR),
 ];
 
 /// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
@@ -2952,6 +2956,366 @@ const FUDE_TERM: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "p.out: p=hush",
+    },
+];
+
+/// The `fude-editor` boot's command lines (phase 7.5b Task 7; spec §5.5, §5.6; invariants
+/// P3, D9, D13, T7): every fude boot now edits with Fude's own editor, reedline over
+/// crossterm's Sumi backend, on a thread of its own; this one checks the editor itself, by its
+/// trace (`FUDE_EDITOR_TRACE`, a shell variable typed here: what it suggested, how it coloured
+/// a command, what a peek showed, as `checker  editor.out: ...` lines), and a shell inside a
+/// shell.
+///
+/// - **The editor.** A suggestion from history after two keys, accepted with Right and run;
+///   an unknown command drawn red; a peek (Alt+Enter) of a pipeline, three lines, after which
+///   the editor reads on (the shell's own job is in front again).
+/// - **A sub-session's limits** (behaviour 10; `sessiontest subsession`, at the login shell's
+///   prompt and again inside the inner shell): a second sub-session on one job is `BUSY`; from
+///   a sub-session every job but its own is `NOT_FOUND`.
+/// - **Fude inside Fude** (behaviours 7, 8, 9): `fude` typed at the prompt takes the keys (its
+///   own job in a sub-session of the line's job); its programs have the terminal, a
+///   background one none; Ctrl+C kills its pipeline (130) and not the shell, at its prompt
+///   only clears the line; Ctrl+Z, `jobs`, `bg`, `fg` are its own; `exit` gives the keys back
+///   and the outer line goes on.
+/// - **A shell killed with a shell inside it** (behaviours 9 and 12): the console ends its
+///   sub-session and the one below it, the innermost shell hears that and kills its program
+///   (`ttytest kill-fude` sees the counter stand still before its own line ends), and the
+///   outer line goes on.
+/// - **`sudo fude`**: the same as root.
+/// - **Its editor**: the inner shell and the root one edit with Fude's own editor, each shown
+///   by a trace file of its own (`ie.out`, `re.out`).
+/// - **The key input's end** (`sessiontest eof-fude`): a shell started on a job whose key
+///   input has ended exits with 0, as on Ctrl+D; it does not ask for the cursor for ever.
+/// - **Refused** (behaviour 13): a shell refused a sub-session (its job has one), and one
+///   refused a job in its sub-session (the console's jobs are taken), each says so and reads
+///   its lines without job control.
+/// - **brush's editor** (`FUDE_EDITOR=brush fude`), in a shell inside the shell, and Fude's own
+///   reads on after it (behaviour 5b).
+/// - **brush's own history** is a file of its own beside Fude's, which Fude's editor keeps.
+const FUDE_EDITOR: &[qemu::Step] = &[
+    // The trace is on from the next line read.
+    qemu::Step::Type("FUDE_EDITOR_TRACE=/tmp/editor.out; echo traced > /tmp/t.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "t.out: traced",
+    },
+    qemu::Step::Type("echo again >> /tmp/ed.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ed.out: again",
+    },
+    // Two keys: the newest line of the history that starts with them is suggested; Right accepts
+    // it, Return runs it (a second line in the file).
+    qemu::Step::Type("ec"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "editor.out: hint ho again >> /tmp/ed.out",
+    },
+    qemu::Step::Monitor("sendkey right"),
+    qemu::Step::Type("\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ed.out: again",
+    },
+    // A command that names nothing is red as soon as it is typed; Ctrl+U clears the line.
+    qemu::Step::Type("nosuchcmd"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "editor.out: highlight nosuchcmd red",
+    },
+    qemu::Step::Monitor("sendkey ctrl-u"),
+    // A peek: the pipeline runs (in a console job of its own, in front), its three lines are
+    // shown, and the line is still there; the trace's line comes once the shell's own job is in
+    // front again.
+    qemu::Step::Type("ls /boot/bin | head -3"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "editor.out: highlight head blue",
+    },
+    qemu::Step::Monitor("sendkey alt-ret"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "editor.out: peek 3 lines",
+    },
+    qemu::Step::Monitor("sendkey ctrl-u"),
+    qemu::Step::Type("echo after-peek > /tmp/ap.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ap.out: after-peek",
+    },
+    // Behaviour 10, from a job of the session itself.
+    qemu::Step::Type("sessiontest subsession\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "subsession: second BUSY, 99 other jobs NOT_FOUND, own OK",
+    },
+    // Fude inside Fude (behaviour 7). The keys are the inner shell's from its first SetForeground;
+    // typed before that, they wait for it.
+    qemu::Step::Type("echo out0 > /tmp/o0.out; fude; echo back $? > /tmp/back.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "o0.out: out0",
+    },
+    // Its programs have the terminal (a console job of the sub-session, in front) ...
+    // (The trace is on in the inner shell from its next line: `ie.out` is named here only.)
+    qemu::Step::Type("IN=inner; FUDE_EDITOR_TRACE=/tmp/ie.out; ttytest streams /tmp/is.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "is.out: streams 111 ",
+        min: 20,
+        warn: None,
+    },
+    // ... and a background one none (the inner shell has a job of its own: never that one's).
+    qemu::Step::Type("ttytest streams /tmp/ibg.out &\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ibg.out: streams 000 0x0",
+    },
+    // The inner shell read that line with Fude's own editor, not brush's (review m-1): its trace
+    // names the command the line began with, as the editor coloured it.
+    qemu::Step::Await {
+        tag: "checker",
+        text: "ie.out: highlight ttytest blue",
+    },
+    // Behaviour 10 again, from a job of the sub-session: its parent's job and the session's are
+    // NOT_FOUND.
+    qemu::Step::Type("sessiontest subsession\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "subsession: second BUSY, 99 other jobs NOT_FOUND, own OK",
+    },
+    // Behaviour 8: Ctrl+C kills the inner shell's pipeline (130), and the inner shell runs on ($IN
+    // is its variable).
+    qemu::Step::Type("ttytest spin /tmp/sp.out; echo $IN $? > /tmp/inner.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "sp.out: spinning",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "inner.out: inner 130",
+    },
+    // Ctrl+C at its prompt ends neither shell, and the keys typed right after are its own.
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Type("echo $IN alive > /tmp/alive.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "alive.out: inner alive",
+    },
+    // Ctrl+Z stops its pipeline and its own job is in front again; `jobs`, `bg` and `fg` are its
+    // own; Ctrl+C after `fg` (the line's console job in front, then the stopped one's) kills it.
+    qemu::Step::Type("sessiontest spinner\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "spinning",
+    },
+    qemu::Step::Monitor("sendkey ctrl-z"),
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " in front",
+    },
+    qemu::Step::Type("jobs > /tmp/ij.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ij.out: [1]+  Stopped",
+    },
+    qemu::Step::Type("bg; jobs > /tmp/ij2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ij2.out: [1]+  Running",
+    },
+    qemu::Step::Type("fg; echo $IN $? > /tmp/ifg.out\n"),
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " in front",
+    },
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " in front",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ifg.out: inner 130",
+    },
+    // Behaviour 9: `exit` ends the inner shell and its sub-session; the outer line goes on, and
+    // the outer shell reads again ($IN was never its own).
+    qemu::Step::Type("exit\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "back.out: back 0",
+    },
+    qemu::Step::Type("echo outer ${IN:-unset} > /tmp/outer.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "outer.out: outer unset",
+    },
+    // Behaviours 9 and 12: a shell (started by `ttytest kill-fude`) with a shell inside it, which
+    // runs a counter; the first is killed once the counter runs (that process alone). The console
+    // ends both sub-sessions, the innermost shell hears its session hang up and kills its
+    // pipeline: `ttytest` sees the counter stand still before it answers, while this line still
+    // runs (once the line ends, its shell kills the line's job and everything in it, so a counter
+    // read later would show nothing: review I-1). Then the outer line goes on.
+    qemu::Step::Type(
+        "ttytest kill-fude /tmp/kf.out /tmp/hold.tick; echo after-kill $? > /tmp/ak.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "kf.out: started",
+    },
+    qemu::Step::Type("echo mid > /tmp/mid.out; fude\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "mid.out: mid",
+    },
+    qemu::Step::Type("ttytest hold /tmp/hold.tick\n"),
+    // `checker` reads the two files in one look, in either order.
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "kf.out: killed, stopped at ",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "ak.out: after-kill 0",
+    },
+    // `sudo fude`: the admin box, then a root shell on the line, with its own job control.
+    // (`whoami` first: the line has an answer of its own, ruling L13.)
+    qemu::Step::Type("whoami > /tmp/pre.out; sudo fude; echo sudo-back $? > /tmp/sb.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    // `checker` may log the line's answer after the box is up (it looks every 200 ms).
+    qemu::Step::Await {
+        tag: "checker",
+        text: "pre.out: shelltest",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root fude for shelltest: granted (password)",
+    },
+    qemu::Step::Type("FUDE_EDITOR_TRACE=/tmp/re.out; id > /tmp/rid.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "rid.out: uid=0(root)",
+    },
+    qemu::Step::Type("ttytest spin /tmp/sp2.out; echo root $? > /tmp/r.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "sp2.out: spinning",
+    },
+    // The root shell edits with Fude's own editor too (its own trace file).
+    qemu::Step::Await {
+        tag: "checker",
+        text: "re.out: highlight ttytest blue",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "r.out: root 130",
+    },
+    qemu::Step::Type("exit\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "sb.out: sudo-back 0",
+    },
+    // Behaviour 13: a shell whose job has a sub-session already is refused one (BUSY): it says so
+    // and reads its lines from its stdin, without job control.
+    qemu::Step::Type("sessiontest held-fude\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "holding",
+    },
+    qemu::Step::Type("echo plain > /tmp/nb.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "nb.out: plain",
+    },
+    qemu::Step::Type("exit\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "fude said: fude: no job control here: ",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "fude exit 0",
+    },
+    // And one that gets its sub-session but no job in it (the console's jobs for sub-sessions are
+    // all taken).
+    qemu::Step::Type("sessiontest full-fude\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "full after ",
+    },
+    qemu::Step::Type("echo full > /tmp/fb.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "fb.out: full",
+    },
+    qemu::Step::Type("exit\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "fude said: fude: no job of its own on the terminal: OpenJob answered BUSY",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "fude exit 0",
+    },
+    // The key input ended (review I-2): a shell whose job's input the console closed (Ctrl+D at
+    // the job's empty cooked line, which a person can type before the editor has set its modes)
+    // takes that as the end of its input and exits, as on Ctrl+D; before the fix its editor
+    // asked for the cursor's position for ever. `sessiontest eof-fude` makes the moment sure:
+    // it holds a job in front, waits for its input to end, and only then starts the shell on
+    // it as `logind` starts a login shell; a shell still running after 20 s fails the case.
+    qemu::Step::Type("sessiontest eof-fude\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "end the input",
+    },
+    qemu::Step::Monitor("sendkey ctrl-d"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "input ended",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "eof-fude: exit 0",
+    },
+    // Behaviour 5b: brush's own editor in a shell inside the shell (its job's first connection
+    // sets the modes there), and Fude's own reads on in the outer shell after it: a suggestion
+    // again.
+    qemu::Step::Type(
+        "echo b0 > /tmp/b0.out; FUDE_EDITOR=brush fude; echo b-back $? > /tmp/bb.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "b0.out: b0",
+    },
+    qemu::Step::Type("echo vt > /tmp/vt.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "vt.out: vt",
+    },
+    qemu::Step::Type("exit\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "bb.out: b-back 0",
+    },
+    qemu::Step::Type("ec"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "editor.out: hint ho b0 > /tmp/b0.out",
+    },
+    qemu::Step::Monitor("sendkey ctrl-u"),
+    // Two histories, two files: Fude's own editor keeps Fude's (`history`, with folders), so
+    // brush's own is the file next to it, as on the host; in one file each would write over
+    // the other's lines.
+    qemu::Step::Type("echo ${HISTFILE##*/} > /tmp/h.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "h.out: brush_history",
     },
 ];
 

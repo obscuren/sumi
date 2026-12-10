@@ -6,13 +6,26 @@
 //!   the shell is in front as), `job`, `ns`. The number of that job comes as `SUMI_TTY_JOB`
 //!   (ruling L12), taken out of the environment before brush reads it, so no child sees it.
 //!   Without it the shell opens a job of its own on the session connection (`OPEN_JOB`), puts
-//!   it in front and edits on it. A shell started without `tty:job` (a program of another
-//!   shell, whose `tty` is a job connection, not a session) has no terminal of its own. The
+//!   it in front and edits on it. A shell started without `tty:job` is a program of another
+//!   shell: its `tty` is a connection to the job it runs in, not a session. If it reads its
+//!   lines from that job's terminal (**Fude inside Fude**, `fude` or `sudo fude` typed at a
+//!   prompt; phase 7.5b spec §5.5), it opens a **sub-session** on the job
+//!   (`OPEN_SUBSESSION`), which is to it what the session connection is to a login shell: it
+//!   opens its own job there and puts it in front, which takes the keys from the outer line
+//!   until the sub-session ends (this shell ends, or the outer session hangs up), and its
+//!   pipelines' console jobs are the sub-session's, so Ctrl+C and Ctrl+Z are its own. Refused
+//!   a sub-session or a job in it (`BUSY`: the job has a sub-session already, the console's
+//!   jobs are all taken), it says so and runs without job control, reading its lines from its
+//!   stdin as a script's shell does. Run with `-c` or a script, or with its stdin not the
+//!   terminal, it opens nothing and has no terminal of its own. The
 //!   user's uid comes from `/svc/accounts` (`ME`) as `UID` and `EUID`, which brush's `sumi`
 //!   branch reads (ruling L6). The session's job (`job`) is where the pipelines' jobs are made,
 //!   with half its caps (ruling L28).
-//! - **The editor's terminal** ([`terminal::SessionTerminal`]): brush's `vt` editor over the
-//!   job connection and the job's stdin.
+//! - **The editors' terminals.** Fude's own editor ([`editor`], reedline on a thread of its
+//!   own; phase 7.5b Task 7) edits on `std`'s terminal, which is the shell's own job
+//!   ([`Session::editor`]); brush's `vt` editor, the fallback, on
+//!   [`terminal::SessionTerminal`], another connection to the same job and its stdin, closed
+//!   when Fude's own editor is the one that reads.
 //! - **The reactor** ([`reactor`]): one thread that waits on one port and wakes tokio tasks
 //!   (tokio's own I/O driver and timers are Unix's and Windows').
 //! - **The launcher** ([`launcher`], [`control`]; plan 7e Task 3): a job per pipeline, the
@@ -23,6 +36,7 @@
 //! - `getrandom`'s backend over `random_get` (ruling L2), for brush's `$RANDOM`.
 
 pub mod control;
+pub mod editor;
 pub mod launcher;
 pub mod reactor;
 pub mod terminal;
@@ -122,6 +136,11 @@ pub struct Session {
     pub terminal: Option<SessionTerminal>,
     /// The number of the job the shell edits as (its `SET_FOREGROUND` number), if known.
     pub own_job: Option<u32>,
+    /// Whether `std`'s terminal (`std::os::sumi::terminal::current()`) is the job the shell
+    /// edits as, with its key input: what Fude's own editor edits on (crossterm's Sumi
+    /// backend), through a connection of its own beside [`Session::terminal`]'s, so neither
+    /// undoes the other's modes (pre-flight A9).
+    pub editor: bool,
     /// Without `SUMI_TTY_JOB`, the connection of the job the shell was started in: held, so
     /// that job lives on in the background and its streams, the shell's `fd:1` and `fd:2`,
     /// still show (`consoled` ends a job whose connection closes).
@@ -169,13 +188,15 @@ fn encoded(encode: impl FnOnce(&mut [u8]) -> Result<usize, Status>) -> io::Resul
 }
 
 impl Session {
-    /// Sets the shell up from its start-up handles and environment. Call it first, before any
-    /// other thread runs (it changes the environment). Starts the reactor.
+    /// Sets the shell up from its start-up handles and environment; `lines`: it will read
+    /// command lines (no `-c`, no script), so started on another shell's line it opens a
+    /// sub-session there. Call it first, before any other thread runs (it changes the
+    /// environment). Starts the reactor.
     ///
     /// # Errors
     ///
     /// If the reactor cannot start.
-    pub fn start() -> io::Result<Session> {
+    pub fn start(lines: bool) -> io::Result<Session> {
         let own_job = take_tty_job();
         if let Some(uid) = my_uid() {
             // SAFETY: no other thread runs yet (the reactor and the interpreter start below):
@@ -196,14 +217,27 @@ impl Session {
         // Without `tty:job` the shell is a program of another shell: its `tty` is a job
         // connection, not a session, and the shell has no terminal of its own.
         let tty_job = startup::take("tty:job").map(raw);
-        let session = tty_job.and_then(|_| startup::take("tty")).map(raw);
+        let mut session = tty_job.and_then(|_| startup::take("tty")).map(raw);
+        // Fude inside Fude: a sub-session on the job this shell runs in, which is its
+        // session from here on.
+        let nested = tty_job.is_none() && lines;
+        if nested {
+            session = open_subsession();
+        }
         let mut started_in = None;
+        let mut editor = false;
         let (terminal, own_job) = match (tty_job, own_job) {
             (Some(job_conn), Some(number)) => match startup::take("fd:0").map(raw) {
-                Some(input) => (
-                    Some(SessionTerminal::new(owned(job_conn), owned(input))),
-                    Some(number),
-                ),
+                Some(input) => {
+                    // The job the shell was started in front as is the one `std` keeps as
+                    // the program's terminal, with the job's stdin as its key input when
+                    // that is the console's: `job_conn` is a second connection to it.
+                    editor = startup::terminal_marks() & 1 != 0;
+                    (
+                        Some(SessionTerminal::new(owned(job_conn), owned(input))),
+                        Some(number),
+                    )
+                }
                 None => {
                     let _ = handle_close(job_conn);
                     (None, Some(number))
@@ -212,9 +246,18 @@ impl Session {
             (job_conn, _) => {
                 started_in = job_conn.map(owned);
                 match session.map(open_own_job) {
-                    Some(Ok((terminal, number))) => (Some(terminal), Some(number)),
+                    Some(Ok((terminal, number, edits))) => {
+                        editor = edits;
+                        (Some(terminal), Some(number))
+                    }
                     Some(Err(e)) => {
                         eprintln!("fude: no job of its own on the terminal: {e}");
+                        // A sub-session without a job is closed again, so the job this
+                        // shell runs in keeps the keys: the shell reads its lines from its
+                        // stdin, without job control.
+                        if nested && let Some(conn) = session.take() {
+                            let _ = handle_close(conn);
+                        }
                         (None, None)
                     }
                     None => (None, None),
@@ -228,6 +271,7 @@ impl Session {
         Ok(Session {
             terminal,
             own_job,
+            editor,
             _started_in: started_in,
         })
     }
@@ -257,10 +301,60 @@ fn my_uid() -> Option<u32> {
     uid
 }
 
+/// A sub-session on the job this shell runs in (`OPEN_SUBSESSION` on the job connection `std`
+/// keeps), if that job's terminal is where the shell's stdin comes from: its connection, which
+/// the shell uses as a login shell uses its session's. `None` without such a terminal, and,
+/// with a word on stderr, if the console refuses one (`BUSY`).
+fn open_subsession() -> Option<Handle> {
+    if startup::terminal_marks() & 1 == 0 {
+        return None;
+    }
+    let terminal = std::os::sumi::terminal::current()?;
+    match terminal.open_subsession() {
+        Ok(conn) => Some(raw(conn)),
+        Err(e) => {
+            eprintln!("fude: no job control here: {e}");
+            None
+        }
+    }
+}
+
+/// Makes job `job` of `session`, whose stdin's read end is `stdin`, the program's terminal for
+/// `std` (`terminal::set_current`), through a second connection to it (`CONNECT_JOB`) and a
+/// duplicate of `stdin`: what Fude's own editor edits on, beside the first connection, brush's
+/// editor's (pre-flight A9). Whether it did (the console may refuse the connection).
+fn set_editor_terminal(session: Handle, job: u32, stdin: Handle) -> bool {
+    let Ok(mut request) = encoded(|b| ConnectJob { job }.encode(b)) else {
+        return false;
+    };
+    let mut handles = [Handle(0); 1];
+    let Ok((reply, count)) = ask(session, &mut request, &mut handles) else {
+        return false;
+    };
+    if status_of(&reply) != OK || count != 1 {
+        if count == 1 {
+            let _ = handle_close(handles[0]);
+        }
+        return false;
+    }
+    let [conn] = handles;
+    let Ok(input) = handle_duplicate(stdin, READ_END) else {
+        let _ = handle_close(conn);
+        return false;
+    };
+    std::os::sumi::terminal::set_current(std::os::sumi::terminal::Terminal::from_handles(
+        owned(conn),
+        owned(input),
+    ));
+    true
+}
+
 /// Opens a job of the shell's own on the session connection `session` (`OPEN_JOB`) and puts it
-/// in front (ruling L12's fallback): its terminal and number. The job's stdout and stderr are
-/// closed (the shell writes to its own `fd:1` and `fd:2`, shown while in the background).
-fn open_own_job(session: Handle) -> io::Result<(SessionTerminal, u32)> {
+/// in front (ruling L12's fallback; a sub-session's connection for a shell inside a shell): its
+/// terminal, its number, and whether it is `std`'s terminal too, for Fude's own editor
+/// ([`set_editor_terminal`]). The job's stdout and stderr are closed (the shell writes to its
+/// own `fd:1` and `fd:2`, shown while in the background).
+fn open_own_job(session: Handle) -> io::Result<(SessionTerminal, u32, bool)> {
     let mut request = encoded(|b| OpenJob.encode(b))?;
     let mut handles = [Handle(0); JobOpened::HANDLES];
     let (reply, count) = ask(session, &mut request, &mut handles)?;
@@ -283,11 +377,15 @@ fn open_own_job(session: Handle) -> io::Result<(SessionTerminal, u32)> {
     let [stdin, stdout, stderr, job_conn] = handles;
     let _ = handle_close(stdout);
     let _ = handle_close(stderr);
+    // Its own from here: closed (and with it the job) if it is not put in front.
     let terminal = SessionTerminal::new(owned(job_conn), owned(stdin));
     let mut request = encoded(|b| SetForeground { job: opened.job }.encode(b))?;
     let (reply, _) = ask(session, &mut request, &mut [])?;
     match status_of(&reply) {
-        OK => Ok((terminal, opened.job)),
+        OK => {
+            let edits = set_editor_terminal(session, opened.job, stdin);
+            Ok((terminal, opened.job, edits))
+        }
         s => Err(io::Error::other(format!(
             "SetForeground answered {}",
             StatusName(s)

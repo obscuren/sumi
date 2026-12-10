@@ -23,8 +23,9 @@ pub const SYSTEM_COMPLETIONS: &str = "/boot/share/fude/completions";
 /// system's ([`SYSTEM_COMPLETIONS`]). A command's file in an earlier folder wins over a later
 /// one's.
 ///
-/// The host editor reads them for flags and their descriptions; brush's completion, which
-/// Fude's editor on Sumi uses, offers the flags without descriptions ([`crate::completions`]).
+/// Fude's editor reads them for flags and their descriptions; brush's completion, which the
+/// fallback editor on Sumi uses, offers the flags without descriptions
+/// ([`crate::completions`]).
 #[must_use]
 pub fn completion_dirs() -> Vec<PathBuf> {
     completion_dirs_with(std::env::var_os("FUDE_COMPLETIONS").map(PathBuf::from))

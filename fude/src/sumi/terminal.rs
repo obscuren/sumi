@@ -13,6 +13,12 @@
 //!   closed it, or Ctrl+D) reads as 0 bytes.
 //!
 //! Only the interpreter thread uses the job connection (one caller a channel, F31).
+//!
+//! This is brush's editor's terminal, the fallback (`FUDE_EDITOR=brush`, or Fude's own editor
+//! cannot start). Fude's own editor (phase 7.5b Task 7, `crate::sumi::editor`) edits on the same
+//! job through `std`'s terminal, another connection to it and a duplicate of its stdin; the
+//! shell then closes this one before the first line is read, having set no modes on it, so the
+//! job's keys have one reader and its modes one connection that sets them (pre-flight A9).
 
 use std::io;
 use std::os::sumi::handle::{AsRawHandle, OwnedHandle};
