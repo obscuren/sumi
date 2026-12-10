@@ -1,6 +1,6 @@
 # Phase 7.7: shared libraries and the system image (design)
 
-Draft of 2026-12-10, for the owner's approval. It builds on the owner's answers of 2026-12-09
+Written 2026-12-10; the owner gave the go to build on the same day (see section 9). It builds on the owner's answers of 2026-12-09
 (the loader talk, and the layout answers given during phase 7.5b) and on how the system works
 after 7.5b (main 478a5e4). Each decision is marked [decided] (the owner's), [proposed] (mine,
 open until the owner approves this document) or [builder] (left to the plan or the implementer).
@@ -316,6 +316,20 @@ About ten tasks. The kernel ones are the hard part and would go to the strongest
 - Which boot carries which test, and whether a sixth Fude boot is needed.
 
 ## 9. Questions for the owner
+
+**Status, 2026-12-10:** the owner gave the go to build 7.7 and 7.8 without waiting for answers
+("I said you could build all the way through 7.8"). The four questions are therefore ruled as
+proposed below, each logged as a ruling with its cost if wrong; the owner can overrule any of
+them. Every [proposed] mark in this document now stands as a ruling of the same kind.
+
+- R1: code is loaded only from the read-only image in 7.7. Cost if wrong: a library in `/home`
+  or `/tmp` cannot be loaded until 7.8 settles it.
+- R2: Fude and the tools move to `/sys/bin` now. Cost if wrong: one task of renames to undo.
+- R3: real sharing of code pages is in scope. Cost if wrong: about two tasks of kernel work.
+- R4: a root program's other files still come through the asker's view; that goes to 7.6.
+  Cost if wrong: the gap of phase 7d stays open one phase longer (libraries are closed now).
+
+The questions as asked:
 
 1. **May code be loaded only from the read-only image for now?** (3.3) I propose yes for 7.7.
    The cost: a library in `/home` or `/tmp` cannot be loaded until 7.8 decides how files a
