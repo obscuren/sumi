@@ -697,12 +697,28 @@ fn range_race(job: &LiveJob, mode: &[u8]) -> (Option<ExitStatus>, String) {
     (result.flatten(), log)
 }
 
-/// Reports how the threads of a `range_race` run raced (its line with the counts).
+/// Reports how the threads of a `range_race` run raced (its line with the counts), and
+/// requires what makes the run a race at all (the 7.7 fix wave; Task 2a's review, m2): in
+/// at least one round the two threads were on different cores, by `cpu_current`, from
+/// before the range call until after it had returned (`N crossed` in the line). A run in
+/// which they never were has shown nothing about another core's translation, whatever its
+/// other checks said.
 fn report_race(test: &str, log: &str) {
-    if let Some(line) = log.lines().find(|line| line.contains(" through, ")) {
-        let line = line.trim_end_matches("\\x0a");
-        crate::arch::x86_64::serial::serial_println!("{test}: {line}");
-    }
+    let line = log
+        .lines()
+        .find(|line| line.contains(" through, "))
+        .unwrap_or_else(|| panic!("{test}: no line with the counts; log:\n{log}"));
+    let line = line.trim_end_matches("\\x0a");
+    crate::arch::x86_64::serial::serial_println!("{test}: {line}");
+    let crossed = line
+        .split(", ")
+        .find_map(|part| part.trim().strip_suffix(" crossed"))
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("{test}: no count of crossed rounds in {line:?}"));
+    assert!(
+        crossed > 0,
+        "{test}: the two threads never ran on different cores, so nothing raced: {line:?}"
+    );
 }
 
 /// A `range_race` mode that ends in a fault: every round held (`held` was logged), then
@@ -710,7 +726,6 @@ fn report_race(test: &str, log: &str) {
 fn race_ends_in_a_fault(test: &str, mode: &[u8], held: &str) {
     let job = child_job();
     let (result, log) = range_race(&job, mode);
-    report_race(test, &log);
     assert_eq!(
         result,
         Some(Killed { vector: 14 }),
@@ -720,6 +735,7 @@ fn race_ends_in_a_fault(test: &str, mode: &[u8], held: &str) {
         log.contains(held),
         "it was killed before its last step; log:\n{log}"
     );
+    report_race(test, &log);
     assert!(
         log.contains("user range_race: killed by #PF page fault at 0x")
             && log.contains(", cr2 0x10000000"),
@@ -747,13 +763,13 @@ ktest!(range_replace_races_access, {
     // Run with `--repeat 20`.
     let job = child_job();
     let (result, log) = range_race(&job, b"replace");
-    report_race("range_replace_races_access", &log);
     assert_eq!(
         result,
         Some(Exited(0)),
         "number of the first check that failed (or it did not end); log:\n{log}"
     );
     assert!(log.contains("range_race: replace held"), "log:\n{log}");
+    report_race("range_replace_races_access", &log);
     assert_eq!(job.usage(), JobLimits::default());
 });
 
