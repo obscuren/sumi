@@ -227,19 +227,28 @@ fn kill_fude(file: &str, tick: &str) -> Result<(), String> {
     // the counter stands still now, while this program still runs. (Once this program's own
     // line ends, its shell kills the line's job, and with it everything started here: a
     // counter read after that shows nothing.)
-    let read = || {
-        let n = std::fs::read_to_string(tick).ok()?;
-        n.trim().parse::<u64>().ok()
-    };
+    //
+    // Still is the file's whole text unchanged over two windows running, each three of the
+    // counter's steps (review of Task 7, n-1). The text, not the number in it: `hold` writes
+    // with `std::fs::write`, which empties the file and then writes, so a kill between the
+    // two leaves the file empty for good, and that is a counter that stopped too (it had
+    // counted: `ran`, above). An empty file seen while the counter still runs is gone by the
+    // next read.
+    let read = || std::fs::read_to_string(tick).unwrap_or_default();
+    let mut last = read();
+    let mut still = 0;
     for _ in 0..STILL_TRIES {
-        let before = read();
-        // Three of the counter's steps.
         std::thread::sleep(Duration::from_millis(600));
-        if let Some(n) = before
-            && read() == before
-        {
-            return answer(file, &format!("killed, stopped at {n}"));
+        let now = read();
+        still = if now == last { still + 1 } else { 0 };
+        if still == 2 {
+            let at = match now.trim() {
+                "" => "an emptied file",
+                n => n,
+            };
+            return answer(file, &format!("killed, stopped at {at}"));
         }
+        last = now;
     }
     // In the file too: the boot stops at a `FAILED` line instead of waiting out its time.
     let why = "the program in the shell inside the killed shell still counts";

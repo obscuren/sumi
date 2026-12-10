@@ -63,7 +63,7 @@ const ENTRY_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 
 /// How many pages [`AddressSpace::map_object`] walks between checks for a kill of the calling
 /// thread: an object can be as large as its creator's quota (or, a physical one, its range),
-/// and a killed thread must not finish a walk of a size user code chose (S22).
+/// and a killed thread must not finish a walk of a size user code chose (invariant L6.8).
 const KILL_CHECK_PAGES: u64 = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,10 +91,6 @@ pub enum MapError {
     Killed,
 }
 
-/// The most pages a fill done for a system call covers in one hold of the address-space lock
-/// (`usercopy::fill_user`), and the most `vmo_write` fills of an object between two checks
-/// for a kill of the calling thread: a range of a size user code chose is never walked whole
-/// in one go (L6).
 /// Fills that found their page there already (ktest builds): see [`fills_found_present`].
 #[cfg(feature = "ktest")]
 static FILLS_FOUND_PRESENT: AtomicU64 = AtomicU64::new(0);
@@ -108,6 +104,10 @@ pub fn fills_found_present() -> u64 {
     FILLS_FOUND_PRESENT.load(Ordering::Relaxed)
 }
 
+/// The most pages a fill done for a system call covers in one hold of the address-space lock
+/// (`usercopy::fill_user`), and the most `vmo_write` fills of an object between two checks
+/// for a kill of the calling thread: a range of a size user code chose is never walked whole
+/// in one go (invariant L6.8).
 pub const FILL_PAGES_MAX: u64 = KILL_CHECK_PAGES;
 
 /// Give-backs that took pages out of page tables (ktest builds): see [`give_backs`].
@@ -878,7 +878,7 @@ impl AddressSpace {
         if self.mapping_overlaps(start..start + object.size()) {
             return Err(MapError::AlreadyMapped);
         }
-        // Every walk over the pages stops for a kill (S22): an object can be very large.
+        // Every walk over the pages stops for a kill (L6.8): an object can be very large.
         let killed_at = |i: u64| i.is_multiple_of(KILL_CHECK_PAGES) && crate::sched::killed();
         for i in 0..pages {
             if killed_at(i) {
@@ -981,7 +981,8 @@ impl AddressSpace {
     /// object's mapping is there; of a fill-on-touch object's, whatever pages were filled
     /// through this mapping or were there when it was made, which only the page tables know
     /// (the object may have pages this mapping never saw, and the mapping none at all): so
-    /// that goes by the page tables alone and expects nothing ([`unmap_present`](Self::unmap_present)).
+    /// that goes by the page tables alone and expects nothing
+    /// ([`unmap_present`](Self::unmap_present)).
     fn unmap_pages(&mut self, mapping: &Mapping) {
         let object = mapping.object.object();
         if object.is_on_touch() {
@@ -1739,7 +1740,7 @@ mod tests {
     }
 
     ktest!(map_object_stops_when_killed, {
-        // A kill reaches `map_object` within 512 pages (S22): the pages mapped so far come out
+        // A kill reaches `map_object` within 512 pages (L6.8): the pages mapped so far come out
         // again (and are shot down) as on any other failure, and nothing stays counted.
         let id = crate::sched::spawn_kernel(killed_mapper, "killed-mapper").expect("a thread");
         crate::sched::join_within(id, 60_000_000_000);
@@ -2258,7 +2259,7 @@ mod tests {
     }
 
     ktest!(give_back_stops_when_killed, {
-        // A kill reaches `give_back` within 512 pages (S22): the first step's pages are
+        // A kill reaches `give_back` within 512 pages (L6.8): the first step's pages are
         // given back, whole (out of the page tables, freed, no longer charged); the rest
         // stay, mapped and charged.
         let id = crate::sched::spawn_kernel(killed_giver, "killed-giver").expect("a thread");

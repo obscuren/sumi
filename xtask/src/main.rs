@@ -2092,9 +2092,11 @@ const FUDE_SHELL: &[qemu::Step] = &[
         text: "deep.out: error: i/o error: cannot start: substitutions nested too deep",
     },
     // Ruling T3c-C2 (review M1): the deep line's ended threads are joined at the next prompt,
-    // so a program started right after it has the session's memory. Unjoined, their stacks
-    // left the prompt about 1 080 frames, too few for a second Fude, and no thread start
-    // came first to free them.
+    // so a program started right after it has the session's memory. When that was ruled
+    // (plan 7e) a thread's stack was paid whole at its start, and unjoined the stacks left the
+    // prompt about 1 080 frames, too few for a second Fude, with no thread start coming first
+    // to free them. Since phase 7.5b Task 3 an ended thread holds only the pages it touched
+    // (fill-on-touch), so far less is at stake; the join at the prompt, and this step, stay.
     qemu::Step::Type("fude -c 'echo nested' > /tmp/second.out 2>&1\n"),
     qemu::Step::Expect {
         tag: "checker",
@@ -2523,6 +2525,10 @@ const FUDE_PIPES: &[qemu::Step] = &[
     },
 ];
 
+/// The kernel's line for `ttytest` killed by the fault it makes on purpose (the fude-term
+/// boot's two crashes).
+const TTYTEST_KILLED: &str = "ttytest: killed by #PF";
+
 /// The kernel's line for a program killed at a touch its job had no room for (invariant M8):
 /// `<name>: killed: page at 0x… over its job's memory budget` (`stack page` for the main stack).
 const KILLED_AT_TOUCH: &str = ": killed: ";
@@ -2540,9 +2546,11 @@ const KILLED_AT_TOUCH: &str = ": killed: ";
 /// deep run, so the session is charged what it was before, within 64 frames (Task 9: P3; the
 /// session's use is read from `$FUDE_SESSION_KIB`); the background runtime's thread hands
 /// nothing back while a task waits deep on it though another ends, and hands the stack back
-/// when that task has ended (Task 9 fix round 1, review I-1: P3); a runaway shell function on the
-/// interpreter, in the background and in six pipeline stages at once fails its command, never
-/// Fude (review I-1, invariant P3); and a thread with the largest stack `std` gives, 256 MiB
+/// when that task has ended (Task 9 fix round 1, review I-1: P3); a runaway shell function on
+/// the interpreter, in the background and in six pipeline stages at once fails its command,
+/// never Fude (review I-1, invariant P3), and so does one whose call lies inside compound
+/// commands, which reaches its stack's end before the depth cap and is refused for its stack
+/// (final review I-2: P3); and a thread with the largest stack `std` gives, 256 MiB
 /// (an object past `STACK_MAX`, pre-flight A11), recursing through it passes its pipeline's
 /// budget (half the session's frames) and is killed at the touch, with the kernel's line
 /// (`page at`: a thread stack is not the main stack), Fude reporting the status of a program a
@@ -2555,7 +2563,8 @@ const KILLED_AT_TOUCH: &str = ": killed: ";
 /// and only around it are the kill lines allowed.
 const FUDE_START: &[qemu::Step] = &[
     // The kill lines are not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
-    // instead, but around the kill.
+    // instead, but around the kill. These first `Forbid` steps stand before the login
+    // ([`fude_boot_script`]).
     qemu::Step::Forbid {
         tag: "",
         text: KILLED,
@@ -2635,7 +2644,7 @@ const FUDE_START: &[qemu::Step] = &[
     // Phase 7.5b Task 3 fix round 1 (review I-1, invariant P3): a runaway recursion in every
     // shape the shell runs one fails its command, never the shell. First on the interpreter's
     // thread and the background runtime's, neither of which is ever joined: each chain stops
-    // at the depth cap, about 12 MiB down its thread's stack.
+    // at the depth cap, 5.4 MiB down its thread's stack.
     qemu::Step::Type("f 2> /tmp/r1.out; f 2> /tmp/r2.out & wait\n"),
     qemu::Step::Expect {
         tag: "checker",
@@ -2675,9 +2684,9 @@ const FUDE_START: &[qemu::Step] = &[
     // A second background task runs and ends while `h` waits (it says when it runs; the line
     // after it takes seconds to type, the task's end none): the session is charged no less
     // for it. Before the fix that task's end handed `h`'s stack back from under it, 300
-    // levels (measured with the old rule put back: `gave 4128 KiB: 15388 to 11260`, and the step failed), which
-    // `h`'s next turn would then have charged again whatever the session had left. Under
-    // 1 MiB: the waiting Fude's `sleep` may be between two runs at either reading. With no
+    // levels (measured with the old rule put back: `gave 4128 KiB: 15388 to 11260`, and the step
+    // failed), which `h`'s next turn would then have charged again whatever the session had left.
+    // Under 1 MiB: the waiting Fude's `sleep` may be between two runs at either reading. With no
     // number at `c` the line has none.
     qemu::Step::Type("c=$FUDE_SESSION_KIB; echo up > /tmp/up.out &\n"),
     qemu::Step::Expect {
@@ -2704,6 +2713,22 @@ const FUDE_START: &[qemu::Step] = &[
         text: "left.out: left",
         max: 1024,
         warn: None,
+    },
+    // The final fix wave (review I-2, invariant P3): a function whose call to itself sits inside
+    // compound commands (`for`, `while`, `if`, `case`), with locals and an argument, as a real
+    // recursive function's does. The depth cap counts calls, and was measured with `f` alone (13.7
+    // KiB of stack a level: 400 levels take 5.4 MiB of the thread's 16); a level of this body takes
+    // 43.5 KiB, so the chain reaches the stack's end near level 376 (reckoned from 100 levels
+    // measured), short of the cap: before the fix the touch of the guard page killed the shell
+    // there (`fude: killed by #PF`, and no answer). Now a call entered with under 1 MiB of its
+    // thread's stack left is refused (`tasks::STACK_HEADROOM`): the command fails, and the shell is
+    // alive to write the next lines' answers.
+    qemu::Step::Type(
+        "g() { local a=$1 b=x; for x in 1; do while :; do if :; then case $b in x) g $a;; esac; fi; break; done; done; }; g 1 2> /tmp/heavy.out\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "heavy.out: error: function call refused: no room left on the stack",
     },
     // Then in six pipeline stages at once, each on a task thread of its own: each chain
     // would stop at the depth cap, but their stacks together would pass the session's budget
@@ -2787,7 +2812,8 @@ const FUDE_START: &[qemu::Step] = &[
 ///   with `read -s` (consoled's `echo off`), through `std`'s terminal.
 const FUDE_TERM: &[qemu::Step] = &[
     // The kill lines are not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
-    // instead, but around the two crashes.
+    // instead, but around the two crashes. This first `Forbid` step stands before the login
+    // ([`fude_boot_script`]).
     qemu::Step::Forbid {
         tag: "",
         text: KILLED,
@@ -2833,18 +2859,22 @@ const FUDE_TERM: &[qemu::Step] = &[
         tag: "",
         text: KILLED,
     },
+    // Each crash is tied to its own kill line, in order (final review M-5; review of Task 6,
+    // m-3): echo goes off, the kernel kills the program at its fault, and only then does the
+    // console put echo back, as the dead program's connection closes. So the restore is
+    // shown to come from a kill, not from a clean exit.
     qemu::Step::Type("ttytest noecho-crash /tmp/n.out; ttytest modes /tmp/m.out\n"),
     qemu::Step::Expect {
         tag: "console2",
         text: " echo off",
     },
     qemu::Step::Expect {
+        tag: "user",
+        text: TTYTEST_KILLED,
+    },
+    qemu::Step::Expect {
         tag: "console2",
         text: " echo on",
-    },
-    qemu::Step::Seen {
-        tag: "",
-        text: "killed by #PF",
     },
     qemu::Step::Expect {
         tag: "checker",
@@ -2855,6 +2885,12 @@ const FUDE_TERM: &[qemu::Step] = &[
     qemu::Step::Seen {
         tag: "checker",
         text: "rc.out: raw",
+    },
+    // The second crash's own line: an `Expect` reads on from the last one's line, which came
+    // after the first kill.
+    qemu::Step::Expect {
+        tag: "user",
+        text: TTYTEST_KILLED,
     },
     qemu::Step::Expect {
         tag: "checker",
@@ -2873,6 +2909,9 @@ const FUDE_TERM: &[qemu::Step] = &[
         tag: "console2",
         text: " echo on",
     },
+    // A guard only: the console logs an echo line when echo changes, so a restore to the
+    // modes the program had already put back would log nothing, and this cannot fail today.
+    // What shows the restore after a kill is the two ordered kill lines above.
     qemu::Step::Forbid {
         tag: "console2",
         text: " echo on",
@@ -2959,7 +2998,7 @@ const FUDE_TERM: &[qemu::Step] = &[
     },
 ];
 
-/// The `fude-editor` boot's command lines (phase 7.5b Task 7; spec §5.5, §5.6; invariants
+/// The `fude-editor` boot's command lines (phase 7.5b Task 7; spec §5.3, §5.5; invariants
 /// P3, D9, D13, T7): every fude boot now edits with Fude's own editor, reedline over
 /// crossterm's Sumi backend, on a thread of its own; this one checks the editor itself, by its
 /// trace (`FUDE_EDITOR_TRACE`, a shell variable typed here: what it suggested, how it coloured
@@ -2967,7 +3006,7 @@ const FUDE_TERM: &[qemu::Step] = &[
 /// shell.
 ///
 /// - **The editor.** A suggestion from history after two keys, accepted with Right and run;
-///   an unknown command drawn red; a peek (Alt+Enter) of a pipeline, three lines, after which
+///   an unknown command drawn red; a peek (Alt+Enter) of a pipeline, four lines, after which
 ///   the editor reads on (the shell's own job is in front again).
 /// - **A sub-session's limits** (behaviour 10; `sessiontest subsession`, at the login shell's
 ///   prompt and again inside the inner shell): a second sub-session on one job is `BUSY`; from
@@ -3024,10 +3063,11 @@ const FUDE_EDITOR: &[qemu::Step] = &[
         text: "editor.out: highlight nosuchcmd red",
     },
     qemu::Step::Monitor("sendkey ctrl-u"),
-    // A peek: the pipeline runs (in a console job of its own, in front), its three lines are
-    // shown, and the line is still there; the trace's line comes once the shell's own job is in
-    // front again.
-    qemu::Step::Type("ls /boot/bin | head -3"),
+    // A peek: the pipeline runs (in a console job of its own, in front), its four lines are
+    // shown, and the line is still there (four, where a command line `head` refuses would
+    // show its usage error's three: Sumi's `head` takes `-n 4`, not `-4`); the trace's line comes
+    // once the shell's own job is in front again.
+    qemu::Step::Type("ls /boot/bin | head -n 4"),
     qemu::Step::Expect {
         tag: "checker",
         text: "editor.out: highlight head blue",
@@ -3035,7 +3075,7 @@ const FUDE_EDITOR: &[qemu::Step] = &[
     qemu::Step::Monitor("sendkey alt-ret"),
     qemu::Step::Expect {
         tag: "checker",
-        text: "editor.out: peek 3 lines",
+        text: "editor.out: peek 4 lines",
     },
     qemu::Step::Monitor("sendkey ctrl-u"),
     qemu::Step::Type("echo after-peek > /tmp/ap.out\n"),
@@ -3105,6 +3145,9 @@ const FUDE_EDITOR: &[qemu::Step] = &[
     },
     // Ctrl+Z stops its pipeline and its own job is in front again; `jobs`, `bg` and `fg` are its
     // own; Ctrl+C after `fg` (the line's console job in front, then the stopped one's) kills it.
+    // The two `jobs` lines name the inner shell's job (review of Task 7, m-2): had Ctrl+Z
+    // reached the outer shell, its `jobs` would say `[1]+  Stopped` of the line that started
+    // the inner one. (`\x09` is how the log shows the tab between state and command.)
     qemu::Step::Type("sessiontest spinner\n"),
     qemu::Step::Expect {
         tag: "checker",
@@ -3118,12 +3161,12 @@ const FUDE_EDITOR: &[qemu::Step] = &[
     qemu::Step::Type("jobs > /tmp/ij.out\n"),
     qemu::Step::Expect {
         tag: "checker",
-        text: "ij.out: [1]+  Stopped",
+        text: "ij.out: [1]+  Stopped\\x09sessiontest spinner",
     },
     qemu::Step::Type("bg; jobs > /tmp/ij2.out\n"),
     qemu::Step::Expect {
         tag: "checker",
-        text: "ij2.out: [1]+  Running",
+        text: "ij2.out: [1]+  Running\\x09sessiontest spinner",
     },
     qemu::Step::Type("fg; echo $IN $? > /tmp/ifg.out\n"),
     qemu::Step::Expect {
@@ -3338,10 +3381,19 @@ const PIPELINE_COUNT: &str = "count.out: <the login ramdisk's programs with a d>
 
 /// A fude boot's script: [`FUDE_LOGIN`], its command lines (`lines`) and [`FUDE_LOGOUT`],
 /// with the pipeline count's step filled in (`count`: the text it waits for,
-/// [`pipeline_count`]).
+/// [`pipeline_count`]). The `Forbid` steps `lines` begins with come first of all, before the
+/// login: what a boot takes out of its fail-on list to allow it once ([`fude_fail_on`]) it
+/// forbids from the boot's first line, not from its first command line (Task 3 review m-2:
+/// a kill while the services start or during the login failed that boot no more).
 fn fude_boot_script<'a>(lines: &[qemu::Step<'a>], count: &'a str) -> Vec<qemu::Step<'a>> {
-    FUDE_LOGIN
+    let forbids = lines
         .iter()
+        .take_while(|step| matches!(step, qemu::Step::Forbid { .. }))
+        .count();
+    let (forbidden, lines) = lines.split_at(forbids);
+    forbidden
+        .iter()
+        .chain(FUDE_LOGIN)
         .chain(lines)
         .chain(FUDE_LOGOUT)
         .map(|step| match *step {
@@ -3684,20 +3736,35 @@ fn doom_boot_alone(root: &Path) -> Result<ExitCode, String> {
 
 /// `cargo xtask fude-eye`: the login image booted once, `shelltest` logged in on console 2, a
 /// short session typed into Fude (a pipeline, Ctrl+Z and `fg`, `bootlog`, `sudo devctl list`
-/// with the admin box), and a PNG screendump of console 2 after each part, in
-/// `target/sumi/boots/fude-eye/` (plan 7e Task 7: a look by eye, no assertions on the screen).
+/// with the admin box), then Fude's own editor (a dimmed suggestion, an unknown command in red,
+/// a peek, the completion menu, history search) and `sudo fude` with Ctrl+C in it, and a PNG
+/// screendump of console 2 after each part, in `target/sumi/boots/fude-eye/` (plan 7e Task 7,
+/// 7.5b Task 8: a look by eye, no assertions on the screen).
 fn fude_eye(root: &Path) -> Result<ExitCode, String> {
     let image = image::compile(root, false, image::Ramdisk::Login)?;
     let dir = root.join(BOOTS_DIR).join("fude-eye");
-    let dumps: Vec<String> = ["pipeline", "jobs", "bootlog", "sudo-box", "sudo-done"]
-        .iter()
-        .map(|n| {
-            format!(
-                "screendump {} -f png",
-                dir.join(format!("{n}.png")).display()
-            )
-        })
-        .collect();
+    let dumps: Vec<String> = [
+        "pipeline",
+        "jobs",
+        "bootlog",
+        "sudo-box",
+        "sudo-done",
+        "suggestion",
+        "unknown-red",
+        "peek",
+        "complete-menu",
+        "history-search",
+        "sudo-fude-running",
+        "sudo-fude-after-ctrl-c",
+    ]
+    .iter()
+    .map(|n| {
+        format!(
+            "screendump {} -f png",
+            dir.join(format!("{n}.png")).display()
+        )
+    })
+    .collect();
     let dump = |n: usize| qemu::Step::Monitor(&dumps[n]);
     let mut script: Vec<qemu::Step> = FUDE_LOGIN.to_vec();
     script.extend([
@@ -3730,7 +3797,7 @@ fn fude_eye(root: &Path) -> Result<ExitCode, String> {
             text: "e3.out: ok",
         },
         dump(1),
-        qemu::Step::Type("bootlog | tail -n 8; echo ok > /tmp/e4.out\n"),
+        qemu::Step::Type("bootlog; echo ok > /tmp/e4.out\n"),
         qemu::Step::Expect {
             tag: "checker",
             text: "e4.out: ok",
@@ -3753,6 +3820,80 @@ fn fude_eye(root: &Path) -> Result<ExitCode, String> {
             text: "e5.out: ok",
         },
         dump(4),
+        // Fude's own editor, by its trace: the screen is dumped once the trace says the editor
+        // has drawn what the dump is for (the completion menu and history search have no trace
+        // line: their dump follows the keys by the monitor's gap).
+        qemu::Step::Type("FUDE_EDITOR_TRACE=/tmp/editor.out; echo traced > /tmp/t.out\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "t.out: traced",
+        },
+        qemu::Step::Type("echo again >> /tmp/ed.out\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "ed.out: again",
+        },
+        qemu::Step::Type("ec"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "editor.out: hint ho again >> /tmp/ed.out",
+        },
+        dump(5),
+        qemu::Step::Monitor("sendkey ctrl-u"),
+        qemu::Step::Type("nosuchcmd"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "editor.out: highlight nosuchcmd red",
+        },
+        dump(6),
+        qemu::Step::Monitor("sendkey ctrl-u"),
+        qemu::Step::Type("ls /boot/bin | head -n 3"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "editor.out: highlight head blue",
+        },
+        qemu::Step::Monitor("sendkey alt-ret"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "editor.out: peek 3 lines",
+        },
+        dump(7),
+        qemu::Step::Monitor("sendkey ctrl-u"),
+        qemu::Step::Type("ls /boot/bin/s"),
+        qemu::Step::Monitor("sendkey tab"),
+        dump(8),
+        qemu::Step::Monitor("sendkey esc"),
+        qemu::Step::Monitor("sendkey ctrl-u"),
+        qemu::Step::Monitor("sendkey ctrl-r"),
+        qemu::Step::Type("echo"),
+        dump(9),
+        qemu::Step::Monitor("sendkey esc"),
+        qemu::Step::Monitor("sendkey ctrl-u"),
+        // `sudo fude`: the admin box again, a root shell, a program running in it, Ctrl+C.
+        qemu::Step::Type("sudo fude\n"),
+        qemu::Step::Expect {
+            tag: "dispd",
+            text: "prompt on 2",
+        },
+        qemu::Step::Type("sumi-test-password\n"),
+        qemu::Step::Expect {
+            tag: "privd",
+            text: "run-as-root fude for shelltest: granted (password)",
+        },
+        qemu::Step::Type("sessiontest rawmode\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "raw mode set",
+        },
+        dump(10),
+        qemu::Step::Monitor("sendkey ctrl-c"),
+        qemu::Step::Type("id > /tmp/e6.out\n"),
+        qemu::Step::Expect {
+            tag: "checker",
+            text: "e6.out: uid=0(root)",
+        },
+        dump(11),
+        qemu::Step::Type("exit\n"),
     ]);
     script.extend(FUDE_LOGOUT);
     let ok = run_boots(
@@ -4829,10 +4970,11 @@ mod tests {
     /// Each fude boot (ruling L25) types only after console 2's dialogue holds its input, only
     /// keys QEMU can send, and each command line into Fude only after the previous line's
     /// `checker` result (ruling L13; an `Await` is a result too, since the steps after it wait
-    /// for it), or, for `read -s`'s line, after the console's `echo off`; it logs `shelltest` in, whose shell is Fude (L24), and ends with `exit` ending
-    /// the session. Keys that go elsewhere are not Fude's lines (plan 7e Task 6): a line typed
-    /// while another console is in front (its login dialogue), and the one line typed into
-    /// `dispd`'s admin box once it is up (`prompt on 2`).
+    /// for it), or, for `read -s`'s line, after the console's `echo off`; it logs `shelltest` in,
+    /// whose shell is Fude (L24), and ends with `exit` ending the session. Keys that go elsewhere
+    /// are not Fude's lines (plan 7e Task 6): a line typed while another console is in front (its
+    /// login dialogue), and the one line typed into `dispd`'s admin box once it is up (`prompt on
+    /// 2`).
     #[test]
     fn the_fude_boots_type_what_they_can() {
         let count = pipeline_count();
@@ -4983,7 +5125,15 @@ mod tests {
                 let allow = script.iter().position(allows).expect("allowed");
                 let first = script.iter().position(forbids);
                 let again = script.iter().rposition(forbids);
-                assert!(first.is_some_and(|f| f < allow), "{name}: forbidden first");
+                // From the start: before the services start and the login, whose kills
+                // would otherwise go unseen in this boot (Task 3 review m-2). Nothing but
+                // `Forbid` steps comes before it.
+                let start = script
+                    .iter()
+                    .position(|step| !matches!(step, qemu::Step::Forbid { .. }))
+                    .expect("more than Forbid steps");
+                assert!(first.is_some_and(|f| f < start), "{name}: forbidden first");
+                assert!(start < allow, "{name}: {start}");
                 assert!(again.is_some_and(|f| f > allow), "{name}: forbidden again");
             }
         }
@@ -5009,9 +5159,6 @@ mod tests {
         }
     }
 
-    /// Phase 7.5b Task 3 (invariant M9): `addresses_differ_across_boots` passes on lines whose
-    /// addresses all differ, and fails on two boots that logged the same image, stack or heap
-    /// address, or a line without three addresses.
     /// Review I-2: the cross-boot check runs once every placed boot ran and passed, and then a
     /// boot that logged no place fails it; a run of some boots, or with a failed one, is not
     /// checked.
@@ -5063,6 +5210,9 @@ mod tests {
         assert_eq!(placed_check(&[]), None);
     }
 
+    /// Phase 7.5b Task 3 (invariant M9): `addresses_differ_across_boots` passes on lines whose
+    /// addresses all differ, and fails on two boots that logged the same image, stack or heap
+    /// address, or a line without three addresses.
     #[test]
     fn addresses_differ_detects_equal() {
         let line = |image: u64, stack: u64, heap: u64| {

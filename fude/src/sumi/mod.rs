@@ -79,12 +79,28 @@ use terminal::SessionTerminal;
 /// stack was 1 MiB taken whole at the start (256 frames in every session's start) and held a
 /// function recursing 30 deep.
 ///
-/// Measured in a fude boot (phase 7.5b Task 3, `job_usage` of the session's job at each prompt,
-/// with the caps lifted; the session's caps are 12 185 frames and 4 089 446 kernel bytes, and
-/// the shell's own job is a leaf without caps of its own inside it, so its frames are the
-/// session's): a session at its first prompt uses 963 frames; a function recursing 50 deep
-/// touches 296 frames of this stack (5.9 a level), 100 deep 590, 200 deep 1 306 (6.5 a level),
-/// 400 deep 3 043 (7.6 a level: 11.9 MiB of the 16, the session at 4 492 frames). Nested
+/// Two measurements, of two things.
+///
+/// **The session's frames** (phase 7.5b Task 3, a fude boot: `job_usage` of the session's job
+/// at each prompt, with the caps lifted; the session's caps are 12 185 frames and 4 089 446
+/// kernel bytes, and the shell's own job is a leaf without caps of its own inside it, so its
+/// frames are the session's): a session at its first prompt uses 963 frames; with
+/// `f() { f; }` recursing 50 deep it uses 296 more (5.9 a level), 100 deep 590, 200 deep
+/// 1 306 (6.5 a level), 400 deep 3 043 (7.6 a level: 11.9 MiB, the session at 4 492
+/// frames). That is the session's whole growth, stack and heap together, not the stack's
+/// depth.
+///
+/// **The stack itself** (the final fix wave, the fude and fude-start boots: the thread's
+/// stack pointer at its deepest call against its real bounds, `crate::stack::left`): the same
+/// 400 levels reach 5 494 KiB below the prompt (13.7 KiB, 3.4 frames, a level) and leave
+/// 10.6 MiB of the 16; these pages go back to the system when the command is over. The rest
+/// of the 3 043 frames is the shell's heap (the boxed futures of the nested calls, about 690
+/// frames, which stay the heap's and the next run uses again) and what else a deep run
+/// takes. A level costs more stack the more compound commands lie around the call: 35.9 KiB
+/// inside `for`, `if` and `case`, 43.5 KiB with a `while`, locals and an argument too
+/// ([`crate::tasks::STACK_HEADROOM`], which is what keeps such a chain off the stack's end).
+///
+/// Nested
 /// command substitutions take about 68 frames a level (two threads, the level's and its pipe's
 /// reader, each with its area, the stack pages it touched and its page tables, and the
 /// subshell's copy of the shell on the heap) and about 137 KiB of kernel heap a level (the two
@@ -92,21 +108,24 @@ use terminal::SessionTerminal;
 /// 1 595 840 kernel bytes, 21 deep at 2 402 and 2 998 592, 26 deep at 2 748 and 3 704 064,
 /// where the 27th thread was refused (`cannot start: no memory`: the kernel bytes left were
 /// under [`crate::tasks::KERNEL_HEADROOM`] beside it). A level took about 0.19 s, a function
-/// call level about 7 ms. Those frame counts are the session's whole growth: phase 7.5b Task 9
-/// measured the parts of a 400-deep run in the fude-start boot, about 1 980 frames of stack
-/// (7.7 MiB, which go back to the system when the command is over) and about 690 of the
-/// shell's heap (which stay the heap's, and the next run uses again).
+/// call level about 7 ms.
 pub const INTERPRETER_STACK: usize = 16 << 20;
 
 /// The deepest function calls nest on Sumi, on the interpreter's stack or a task thread's
 /// (16 MiB each, fill-on-touch: [`INTERPRETER_STACK`] has the measurements): the largest
-/// multiple of 50 measured to leave at least 2 MiB of the session's frames, and of the stack,
-/// at its deepest. 400 levels touch 3 043 frames (11.9 MiB) of a stack, leaving the session
-/// 7 693 frames and the stack 4.1 MiB. The cost of a level grows with the depth (5.9 frames at
-/// 50, 7.6 at 400), so 500 would come within about 1 MiB of the stack's end, where an overflow
-/// kills the shell. Deeper recursion is an error (`maximum function call depth exceeded`), not a
-/// touch past the stack that kills the shell. The fude boot's deepest step (400 levels) takes
-/// about 3 s.
+/// multiple of 50 measured to leave at least 2 MiB of the session's frames at its deepest.
+/// 400 levels of `f() { f; }` take 3 043 of the session's frames (11.9 MiB, stack and heap
+/// together), leaving it 7 693, and 5.4 MiB of the stack, leaving that 10.6 MiB. The cost of
+/// a level in frames grows with the depth (5.9 at 50, 7.6 at 400). Deeper recursion is an
+/// error (`maximum function call depth exceeded`). The fude boot's deepest step (400 levels)
+/// takes about 3 s.
+///
+/// The cap counts calls, so it does not by itself keep a chain off its stack's end: a level
+/// whose call lies inside compound commands takes three times the stack of the plain one, and
+/// such a chain reaches the end before level 400. That is kept by a check of the thread's
+/// own stack at every call ([`crate::tasks::STACK_HEADROOM`], the final review's I-2): a call
+/// with under 1 MiB of its stack left is refused (`function call refused: no room left on
+/// the stack`), which fails the command and not the shell.
 ///
 /// This bounds one chain of calls, on one thread, not the shell's threads together: what a
 /// thread touched stays paid until it is joined (the interpreter's and the background runtime's
@@ -212,6 +231,10 @@ impl Session {
         {
             let limits = launcher::pipeline_limits(&caps);
             let _ = SYSTEM.set(System { job, limits });
+        } else {
+            // Said once, here, and not only by each command that then fails (review of
+            // Task 7, m-9): the shell still reads its lines and runs its builtins.
+            eprintln!("fude: no job to start programs in: only builtins will run");
         }
         let reactor = reactor::start()?;
         // Without `tty:job` the shell is a program of another shell: its `tty` is a job

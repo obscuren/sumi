@@ -18,7 +18,9 @@
 //! `ONLCR`, all of `c_cflag` (so the speed, `CS8`, `CREAD`), `c_lflag`'s `ECHOE`, `ECHOK`,
 //! `ECHONL`, `ECHOCTL`, `ECHOKE`, `ECHOPRT`, `IEXTEN`, `NOFLSH`, `TOSTOP` (and the rest), `c_line`,
 //! and every `c_cc` (`VINTR`, `VERASE`, … and `VMIN`/`VTIME` too: a read in raw mode returns
-//! what is there, at least one byte, whatever they say). The console has its own keys (Ctrl+C,
+//! what is there, at least one byte, whatever they say, so `VMIN` 0 and a `VTIME` still block:
+//! see `calls.rs` for this and for what `TCSETSW` and `TCSETSF` leave undone). The console has
+//! its own keys (Ctrl+C,
 //! Backspace, Ctrl+U, Ctrl+W, Ctrl+D) and maps Enter to `\n` only in canonical mode (raw, it
 //! is `\r`, as with `ICRNL` off).
 //!

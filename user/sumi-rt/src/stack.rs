@@ -21,6 +21,12 @@
 //! A thread whose stack is not known (the main thread of a C program, which has an entry
 //! point of its own; a thread started with `thread_create` directly) gets `Invalid` and
 //! keeps its pages.
+//!
+//! The records are trusted, and only the program itself can break them: one that gives back
+//! the top of another thread's stack with `vm_give_back` directly (the page its record is
+//! on) leaves that record reading as zeros, which cuts the list there, and the threads
+//! listed after it get `Invalid` from [`give_back_below`] from then on. Nothing worse: the
+//! pages stay mapped and read as zeros (review of phase 7.5b Task 9, m-9).
 
 use sumi_abi::layout::stack_give_back;
 use sumi_sys::{Error, vm_give_back};

@@ -85,9 +85,13 @@ pub fn room_for(room: Room) -> bool {
 /// The frames a shell function call must leave free (2 MiB; phase 7.5b Task 3 fix round 1,
 /// review I-1): [`HEAP_HEADROOM`] for the shell's heap as it reports the refused call and
 /// unwinds, and 256 frames for the levels the shell's other threads may touch at the same time,
-/// each of which passed the same check with the same room: a level touches about 8 frames (a
-/// 400-deep run touched 3 043), and the session's kernel heap holds about 30 threads (a thread
-/// takes about 137 KiB of it, `SUBSTITUTION_DEPTH_MAX`'s notes), so 32 threads' levels.
+/// each of which passed the same check with the same room. That part rests on two measured
+/// numbers, and holds only as far as they do: a level of `f() { f; }` touches about 8 frames,
+/// stack and heap together (a 400-deep run touched 3 043; a body with compound commands
+/// around its call touches more: 11 frames of stack alone in the heaviest measured,
+/// [`STACK_HEADROOM`]), and the session's kernel heap holds about 30 threads (a thread takes
+/// about 137 KiB of it, `SUBSTITUTION_DEPTH_MAX`'s notes). So 256 frames are 32 threads'
+/// levels of the plain body, entered at the same moment, and fewer than 23 of the heaviest.
 ///
 /// Each thread's stack is fill-on-touch, paid from the session's budget as it is touched, and
 /// what a thread touched stays taken until the thread is joined (the interpreter's and the
@@ -114,6 +118,38 @@ pub fn room_for_call(room: Room) -> bool {
     room.frames >= CALL_HEADROOM && room.kernel_bytes >= KERNEL_HEADROOM
 }
 
+/// The stack a shell function call must leave below it on the thread that makes it (1 MiB;
+/// the final review's I-2). The depth cap (Sumi's `FUNCTION_DEPTH_MAX`, 400) counts calls, and
+/// what a level takes of the stack depends on the function's body: every compound command
+/// around the call (`for`, `while`, `if`, `case`, a group) is a layer of brush's nested
+/// futures. Measured in the fude-start boot from the thread's own bounds, on the
+/// interpreter's 16 MiB stack:
+///
+/// | the function's body | a level | 400 levels |
+/// |---|---|---|
+/// | `f() { f; }` | 13.7 KiB | 5.4 MiB |
+/// | the call inside `for`, `if` and `case` | 35.9 KiB | 14.0 MiB (1.9 MiB left) |
+/// | that with a `while`, two locals and an argument | 43.5 KiB | past the end (near level 376) |
+///
+/// The third (measured 100 deep; the levels in brackets here are reckoned from that) reached
+/// the guard page under the stack before the cap, and the touch killed the shell (the kernel's
+/// line: `fude: killed by #PF`). So a call is refused once its thread has less than this left
+/// (the third body: near level 353), which fails the command and leaves the shell alive.
+/// 1 MiB is 23 levels of the heaviest body measured, where only what one level touches below
+/// its own entry lies between two checks; a body would need over a hundred compound commands
+/// nested in one another to pass it in one level.
+///
+/// As the room check, this one stands only where a function is entered: a recursion that
+/// enters none (a file that sources itself, a self-`eval`) is bounded by neither.
+pub const STACK_HEADROOM: usize = 1 << 20;
+
+/// Whether a shell function call may be entered with `left` bytes of the calling thread's
+/// stack below it: if at least [`STACK_HEADROOM`] are.
+#[must_use]
+pub const fn stack_room_for_call(left: usize) -> bool {
+    left >= STACK_HEADROOM
+}
+
 /// The deepest the spawner's threads nest (phase 7.5b Task 3): a thread started from a thread
 /// at this depth is refused (`cannot start: substitutions nested too deep`). Each command
 /// substitution is a thread started from the thread of the level around it (the interpreter's
@@ -130,7 +166,10 @@ pub fn room_for_call(room: Room) -> bool {
 /// with 9 437 frames still free. So the cap is the largest multiple of 4 below that edge: 24
 /// levels take about 2 650 frames (leaving the session over 9 000, far more than 2 MiB) and
 /// leave about 400 KiB of kernel heap, three levels' worth, for whatever else the session holds.
-/// A level takes about 0.19 s.
+/// A level takes about 0.19 s. (That margin was measured before Fude's own editor had a
+/// thread, phase 7.5b Task 7: the editor's thread holds one thread's share of the same heap,
+/// about 137 KiB, for the whole session, so about two levels' worth are left now. Reckoned,
+/// not measured again; the fude boot's step at the cap passes with the editor running.)
 pub const SUBSTITUTION_DEPTH_MAX: usize = 24;
 
 thread_local! {
@@ -174,6 +213,13 @@ pub trait Threads: Clone + Default + Send + Sync + 'static {
     fn room() -> Option<Room> {
         None
     }
+
+    /// How much of the calling thread's stack is left below its stack pointer, in bytes,
+    /// `None` if unknown: then no shell function call is refused for its stack
+    /// ([`stack_room_for_call`]).
+    fn stack_left() -> Option<usize> {
+        None
+    }
 }
 
 /// `std`'s threads.
@@ -192,6 +238,10 @@ impl Threads for StdThreads {
 
     fn room() -> Option<Room> {
         session_room()
+    }
+
+    fn stack_left() -> Option<usize> {
+        crate::stack::left()
     }
 }
 
@@ -349,6 +399,14 @@ impl<T: Threads> TaskSpawner for ThreadSpawner<T> {
         // How deep this thread's stack is as the function is entered: what tells the
         // thread, once the command is over, whether to hand its stack back.
         crate::stack::note_call();
+        // The thread's own stack first (the final review's I-2): the session may have room
+        // for pages this stack no longer has.
+        if T::stack_left().is_some_and(|left| !stack_room_for_call(left)) {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "no room left on the stack",
+            ));
+        }
         match T::room() {
             Some(room) if !room_for_call(room) => Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,

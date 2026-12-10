@@ -767,24 +767,18 @@ fn full_fude(out: &mut Out) -> Result<(), String> {
     let held = open_sub()?;
     let sub = Handle(held.as_raw_handle());
     let mut jobs = Vec::new();
-    // A console has 32 jobs at most: a few past that is plenty.
+    // A console has 16 jobs at most (`consoled`'s `MAX_JOBS`): a few past that is plenty.
     let refused = loop {
-        if jobs.len() > 40 {
-            break Err("no refusal after 40 jobs".to_string());
+        if jobs.len() > 24 {
+            break Err("no refusal after 24 jobs".to_string());
         }
         match open_job(sub) {
-            Ok(job) => {
-                // Only the first job's streams are used (the shell's below). The others keep
-                // their connection alone, and the console closes its ends of their streams
-                // when it sees these closed: a stream is two 64 KiB rings charged to the
-                // console that made it, three a job, and with every stream held the console
-                // answered `NoMemory` at its 21st job on the boot (19 of these), before the
-                // 24th that is `BUSY` here.
-                if !jobs.is_empty() {
-                    close(&job.1[..3]);
-                }
-                jobs.push(job);
-            }
+            // Every job keeps all it was given, its three streams too (a stream is two
+            // 64 KiB rings charged to the console that made it): the console's own
+            // kernel-bytes cap holds all the jobs it lets a program open, so the refusal is
+            // `BUSY` (no slot for a sub-session's job), never `NoMemory` (the final review's
+            // I-1: before, the bytes ran out at the 21st job, short of the slots).
+            Ok(job) => jobs.push(job),
             Err(why) => break Ok(why),
         }
     };
@@ -816,7 +810,7 @@ fn full_fude(out: &mut Out) -> Result<(), String> {
         )
     });
     for (_, handles) in &jobs {
-        close(&handles[3..]);
+        close(handles);
     }
     result
 }

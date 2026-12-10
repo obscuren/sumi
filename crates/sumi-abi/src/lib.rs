@@ -854,6 +854,9 @@ pub mod layout {
     /// How many page positions a random start has: 2^28, so 28 bits, over 1 TiB.
     pub const RANDOM_PAGES: u64 = 1 << 28;
 
+    /// Where a fixed-address (`ET_EXEC`) file's segments must begin, at the earliest: above
+    /// the first page, so that address 0 is mapped in no program and a null pointer faults.
+    pub const EXEC_START: u64 = 4096;
     /// Where a fixed-address (`ET_EXEC`) file's segments must end, at the latest: below
     /// every random zone.
     pub const EXEC_END: u64 = IMAGE_BASE;

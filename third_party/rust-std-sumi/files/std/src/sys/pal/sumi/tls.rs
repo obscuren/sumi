@@ -321,14 +321,16 @@ fn next_fresh(bytes: u64) -> Option<u64> {
     }
 }
 
-/// 8 random bytes from the kernel's generator, for a zone's start (the heap's too). 0, the
-/// zone's base, in the case that cannot happen: the call failing on a buffer of the caller's
-/// own.
+/// 8 random bytes from the kernel's generator, for a zone's start (the heap's too). The call
+/// cannot fail on a buffer of the caller's own, already written; were it to, the program
+/// aborts (as `sys::random` does) and never goes on with a zone at its base, the same in
+/// every such process: randomness does not go in silence. (`rtabort!` does not allocate: the
+/// heap may be what asked.)
 pub(crate) fn random_u64() -> u64 {
     let mut bytes = [0u8; 8];
     match sumi_sys::random_get(&mut bytes) {
         Ok(()) => u64::from_le_bytes(bytes),
-        Err(_) => 0,
+        Err(_) => rtabort!("random_get failed: no start for a zone"),
     }
 }
 

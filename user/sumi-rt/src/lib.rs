@@ -360,14 +360,33 @@ static STARTUP_WARNED: AtomicBool = AtomicBool::new(false);
 static PANIC_LOG: AtomicU64 = AtomicU64::new(0);
 
 /// A random number for the start of one of this crate's zones (`sumi_abi::layout`): 8 bytes
-/// from the kernel's generator. 0 (the zone's base) in the case that cannot happen, the call
-/// failing on a buffer of the caller's own.
+/// from the kernel's generator. The call cannot fail on a buffer of the caller's own, already
+/// written; were it to, the program ends there ([`no_randomness`]) and never goes on with a
+/// zone at its base, the same in every such process: randomness does not go in silence.
 pub(crate) fn random_u64() -> u64 {
     let mut bytes = [0u8; 8];
     match random_get(&mut bytes) {
         Ok(()) => u64::from_le_bytes(bytes),
-        Err(_) => 0,
+        Err(_) => no_randomness(),
     }
+}
+
+/// Logs `no randomness` through the panic log handle and ends the process with 101, as a
+/// panic does (no allocation: the heap may be what asked).
+#[cfg(not(feature = "std"))]
+fn no_randomness() -> ! {
+    let _ = debug_write(
+        Handle(PANIC_LOG.load(Ordering::Relaxed)),
+        "no randomness: random_get failed",
+    );
+    exit(101)
+}
+
+/// With `std`, its panic says so: nothing of this crate that needs a random start runs
+/// inside `std`'s allocator there (the heap is `std`'s own).
+#[cfg(feature = "std")]
+fn no_randomness() -> ! {
+    panic!("no randomness: random_get failed")
 }
 
 /// Where [`spawn_thread`] puts its next slot (a guard page, then the stack); 0 until the

@@ -22,12 +22,20 @@
 //!
 //! **The terminal** (phase 7.5b spec §5.2, invariant P7): `ioctl` on a descriptor `_start`
 //! marked a terminal ([`crate::fd::Table::mark_terminal`]) answers `TCGETS` (Linux's kernel
-//! `struct termios`, 36 bytes), `TCSETS`, `TCSETSW` and `TCSETSF` (all three set at once: the
-//! console has nothing to drain or flush) and `TIOCGWINSZ`, mapped onto the console's modes and
-//! size as [`crate::termios`] says; any other request, and any request on an unmarked
-//! descriptor, is `ENOTTY` (`EBADF` on one that is not open). musl's `isatty` is `TIOCGWINSZ`,
-//! so it is true exactly for a marked descriptor. Setting the modes of a job not in front is
-//! refused by the console (`EIO`, as Linux's `tcsetattr` from a background process).
+//! `struct termios`, 36 bytes), `TCSETS`, `TCSETSW` and `TCSETSF` (all three set at once; see
+//! below) and `TIOCGWINSZ`, mapped onto the console's modes and size as [`crate::termios`] says;
+//! any other request, and any request on an unmarked descriptor, is `ENOTTY` (`EBADF` on one that
+//! is not open). musl's `isatty` is `TIOCGWINSZ`, so it is true exactly for a marked descriptor.
+//! Setting the modes of a job not in front is refused by the console (`EIO`, as Linux's `tcsetattr`
+//! from a background process).
+//!
+//! What the three set calls do **not** do, though Linux's do (review of Task 6, m-7; for the C
+//! ports of phase 7.6): `TCSETSW` does not wait until output already written is shown (the
+//! job's stdout stream may still hold some); `TCSETSF` (`TCSAFLUSH`) does not discard input
+//! typed before it (the console's type-ahead and the job's stdin stream keep it: musl's
+//! `getpass` relies on the discard, so a key typed before its prompt is read as part of the
+//! password); and `VMIN` 0 or a `VTIME` does not make a raw read return with nothing or by a
+//! time: it blocks until a byte is there. The console has no request for any of the three yet.
 //!
 //! **Signals**: `rt_sigaction` is accepted and does nothing, so `signal(SIGINT, f)` succeeds and
 //! never calls `f` (POSIX signals are phase 13's). A C program that wants Ctrl+C asks for it

@@ -1,9 +1,9 @@
 //! The rules `std` keeps on Sumi (plan 7b Tasks 5 and 6): threads, thread-locals, locks and
 //! time; files, processes, stdio streams and `std::os::sumi`. The services boot runs it as
-//! `stdrules`, with `/boot` in its view and a `job` to start programs in. It runs each case in order and prints `<case> passed`
-//! (the log shows `stdrules  <case> passed`), then `all passed`; at the first case that does
-//! not hold it prints `<case> FAILED: <reason>` and exits 1, which `supervisor` logs as
-//! `stdrules crashed (exited with 1)` and xtask fails the boot on.
+//! `stdrules`, with `/boot` in its view and a `job` to start programs in. It runs each case in
+//! order and prints `<case> passed` (the log shows `stdrules  <case> passed`), then `all passed`;
+//! at the first case that does not hold it prints `<case> FAILED: <reason>` and exits 1, which
+//! `supervisor` logs as `stdrules crashed (exited with 1)` and xtask fails the boot on.
 //!
 //! - `threads_count`: 4 threads, released together by a `Barrier`, each add 1 to a `Mutex<u64>`
 //!   10 000 times: 40 000.
@@ -62,6 +62,9 @@
 //!   (xtask fails the boot on a `std-child` panic line).
 //! - `interrupt_opt_in`: `std-child interrupt` sends `HandlesInterrupts` on its `ctl`; on the
 //!   `Interrupt` sent back it logs `interrupted` (xtask waits for that line) and exits 0.
+//! - `silent_console`: a child on a console that never answers is not held for ever (its
+//!   request ends with `TimedOut` after `std`'s 10 s), and a terminal mark on a stream it has
+//!   no handle for is no terminal.
 //! - `one_heap`: this program links `sumi-rt` (feature `std`), which then has no heap of its
 //!   own: a large block straight from `std`'s heap (`System`) is still given, apart from a
 //!   global allocation and from what `sumi-rt` allocated. With two heaps, both in the heap's
@@ -121,6 +124,7 @@ const CASES: &[(&str, Case)] = &[
     ("stdout_reader_gone", stdout_reader_gone),
     ("interrupt_opt_in", interrupt_opt_in),
     ("one_heap", one_heap),
+    ("silent_console", silent_console),
 ];
 
 /// Where `std-child` is.
@@ -477,14 +481,26 @@ const LOOP_THREADS: usize = 256;
 /// The rounds after the warm-up: 4096 threads, so a leak of one small heap block (32 bytes)
 /// per thread shows as two 64 KiB heap chunks.
 const MEASURED_ROUNDS: usize = 16;
-/// What `detach_loop_flat` allows its usage to grow by: its threads overlap by chance, so a
-/// round may have a few more alive at once than the warm-up had, and those need fresh ranges
-/// and handle-table room. Since phase 7.5b a thread's range is its 2 MiB default stack and its
-/// area, so each fresh one takes one or two page tables of its own (one per 2 MiB of the zone;
-/// the kernel keeps them after an unmap): room for about four more at once than the warm-up
-/// had (rule E1: page tables of fresh ranges are given as a bound). A thread that is never
-/// reaped keeps its thread-local page, the stack pages it touched and its kernel thread
-/// object, which the kernel-byte bound sees.
+/// What `detach_loop_flat` allows its usage to grow by. A step's detached thread may still be
+/// alive while the step's two scoped threads run, or have ended before them: by chance, so a
+/// measured round may have one more thread alive at once than the warm-up had (three of a
+/// step's, not two), and that one needs a fresh range and handle-table room. Since phase 7.5b
+/// a thread's range is its 2 MiB default stack and its area, so a fresh one takes one or two
+/// page tables of its own (one per 2 MiB of the zone; the kernel keeps them after an unmap):
+/// 12 frames are room for about four fresh ranges (rule E1: page tables of fresh ranges are
+/// given as a bound), where one can come.
+///
+/// The overlap is held to that by the test, not left to chance (the final review's flake
+/// table): each step waits for its detached thread to end before the next step starts one
+/// (`only_main_runs`). Before, a detached thread that lived on under load, over several
+/// steps, added a range a step, and one full run in eight grew by 16 frames against this
+/// bound (phase 7.5b Task 9), with every thread ended and the kernel bytes unchanged. The
+/// first runs with the bound at 12 had used none of it (184 frames to 184; review of Task 3,
+/// m-9).
+///
+/// A thread that is never reaped keeps its thread-local page, the stack pages it touched and
+/// its kernel thread object, which the kernel-byte bound sees: a leak grows with the 4 096
+/// threads, by thousands of frames, not by a range's page tables.
 const DETACH_SLACK_FRAMES: u64 = 12;
 const DETACH_SLACK_KERNEL_BYTES: u64 = 2 * 4096;
 
@@ -492,8 +508,17 @@ const DETACH_SLACK_KERNEL_BYTES: u64 = 2 * 4096;
 /// only the main thread runs: it waits (at most [`WAIT`]) for every other thread to end, then
 /// starts and joins one, so `std` reaps every ended thread it has listed.
 fn settled_usage(job: Handle) -> Result<sumi_sys::JobLimits, String> {
+    only_main_runs(job)?;
+    join(spawn(|| ())?)?;
+    sumi_sys::job_usage(job).map_err(|e| format!("job_usage: {e:?}"))
+}
+
+/// Waits (at most [`WAIT`]) until `job` has one thread, the main one: every other has ended.
+/// It gives the processor up first, which is nearly always enough for a thread that does
+/// nothing, and sleeps only if that was not.
+fn only_main_runs(job: Handle) -> Result<(), String> {
     let deadline = Instant::now() + WAIT;
-    loop {
+    for tries in 0u32.. {
         let usage = sumi_sys::job_usage(job).map_err(|e| format!("job_usage: {e:?}"))?;
         if usage.threads == 1 {
             break;
@@ -501,27 +526,30 @@ fn settled_usage(job: Handle) -> Result<sumi_sys::JobLimits, String> {
         if Instant::now() > deadline {
             return Err(format!("{} threads still alive", usage.threads));
         }
-        thread::sleep(Duration::from_millis(1));
+        if tries < 16 {
+            thread::yield_now();
+        } else {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
-    join(spawn(|| ())?)?;
-    sumi_sys::job_usage(job).map_err(|e| format!("job_usage: {e:?}"))
+    Ok(())
 }
 
 /// Runs `round` once (a warm-up), then [`MEASURED_ROUNDS`] times, and compares the settled
 /// usage after the warm-up with that after the last, allowing `frames` and `kernel_bytes` of
 /// growth.
 fn usage_stays_flat(
-    round: impl Fn() -> Result<(), String>,
+    round: impl Fn(Handle) -> Result<(), String>,
     frames: u64,
     kernel_bytes: u64,
 ) -> Result<(), String> {
     // Closed when this returns.
     let owned = std::os::sumi::startup::take("job").ok_or("no job handle")?;
     let job = Handle(owned.as_raw_handle());
-    round()?;
+    round(job)?;
     let before = settled_usage(job)?;
     for _ in 0..MEASURED_ROUNDS {
-        round()?;
+        round(job)?;
     }
     let after = settled_usage(job)?;
     if after.frames > before.frames + frames
@@ -548,7 +576,7 @@ fn usage_stays_flat(
 
 fn join_loop_flat() -> Result<(), String> {
     usage_stays_flat(
-        || {
+        |_| {
             for _ in 0..LOOP_THREADS {
                 join(spawn(|| ())?)?;
             }
@@ -561,7 +589,7 @@ fn join_loop_flat() -> Result<(), String> {
 
 fn detach_loop_flat() -> Result<(), String> {
     usage_stays_flat(
-        || {
+        |job| {
             for _ in 0..LOOP_THREADS / 3 {
                 drop(spawn(|| ())?);
                 thread::scope(|s| -> Result<(), String> {
@@ -572,6 +600,9 @@ fn detach_loop_flat() -> Result<(), String> {
                     }
                     Ok(())
                 })?;
+                // The step's detached thread has ended before the next step starts one
+                // ([`DETACH_SLACK_FRAMES`]: at most three of a step's threads alive at once).
+                only_main_runs(job)?;
             }
             Ok(())
         },
@@ -1009,6 +1040,47 @@ fn refuses_read(h: u64, what: &str) -> Result<(), String> {
     match sumi_sys::stream_read(Handle(h), &mut [0u8; 8]) {
         Err(Error::AccessDenied) => Ok(()),
         other => Err(format!("a read on {what}: {other:?}, not AccessDenied")),
+    }
+}
+
+/// A program on a console that does not answer (the final fix wave: final review M-3, Task 6
+/// m-8 and m-9). `std-child terminal` is started marked a terminal on all three streams, with
+/// a `tty` connection whose other end this case holds and never reads.
+///
+/// - Its request to the terminal ends with `TimedOut` after `std`'s deadline: a console that
+///   dropped a reply (it had no kernel memory to write it) no longer holds its asker for
+///   ever.
+/// - A mark alone is no terminal: its stdin (`Stdio::null()`, no handle) and its stderr (this
+///   service has none to inherit) are not one; its stdout, a stream with the mark, is.
+fn silent_console() -> Result<(), String> {
+    let (ours, theirs) = sumi_sys::channel_create().map_err(|e| format!("channel: {e:?}"))?;
+    // SAFETY: both ends were just made and are owned by nothing else.
+    let (ours, theirs) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(ours.0),
+            OwnedHandle::from_raw_handle(theirs.0),
+        )
+    };
+    let mut child = ok(
+        std_child("terminal")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .handle("tty", theirs)
+            .terminal(0b111)
+            .spawn(),
+        "spawn std-child terminal",
+    )?;
+    let status = wait_child(&mut child)?;
+    drop(ours);
+    match status.code() {
+        Some(12) => Ok(()),
+        Some(code @ 10..=17) => Err(format!(
+            "is_terminal said {:#05b} of stdin, stdout and stderr (bits 0, 1, 2), not 0b010",
+            code - 10
+        )),
+        Some(31) => Err("the request was answered".into()),
+        Some(33) => Err("the request did not end at its deadline".into()),
+        _ => Err(format!("the child ended with {status}")),
     }
 }
 

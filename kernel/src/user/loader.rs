@@ -6,7 +6,8 @@
 //! generator): each segment, and the entry point, is the file's address plus that base. The
 //! kernel changes no byte of it: the program's own start code applies its relocations
 //! (`sumi_elf::reloc`, invariant P6). A fixed-address file (`ET_EXEC`) goes where it says,
-//! which must be below every random zone (`EXEC_END`). A file with an interpreter, or one
+//! which must be below every random zone (`EXEC_END`) and above the first page
+//! (`EXEC_START`: address 0 is mapped in no program). A file with an interpreter, or one
 //! asking for a stack over the most, was refused by `sumi_elf` already.
 //!
 //! Every segment page gets a freshly allocated, zeroed frame into which the file bytes are
@@ -52,8 +53,9 @@ const PAGE_SIZE: u64 = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoadError {
     /// The image is not a valid executable for Sumi. A fixed-address file with a segment
-    /// ending above `layout::EXEC_END`, and a position-independent one spanning more than
-    /// `layout::IMAGE_SPAN_MAX`, are reported as `SegmentNotUser`.
+    /// beginning below `layout::EXEC_START` or ending above `layout::EXEC_END`, and a
+    /// position-independent one spanning more than `layout::IMAGE_SPAN_MAX`, are reported as
+    /// `SegmentNotUser`.
     Elf(ElfError),
     /// Physical memory or kernel heap ran out, or the job's limits were reached.
     OutOfMemory,
@@ -131,6 +133,14 @@ pub fn load<S: ElfSource + ?Sized>(job: &Arc<Job>, elf: &S) -> Result<Loaded, Lo
         ElfKind::Dyn => layout::IMAGE_SPAN_MAX,
     };
     if span > limit {
+        return Err(LoadError::Elf(ElfError::SegmentNotUser));
+    }
+    // A fixed-address file names its own addresses: none in the first page, so that address 0
+    // is mapped in no program and a null pointer faults (a position-independent file lies at
+    // its base, far above).
+    let low = image.segments.iter().map(|s| s.vaddr).min().unwrap_or(0);
+    if matches!(image.kind, ElfKind::Exec) && !image.segments.is_empty() && low < layout::EXEC_START
+    {
         return Err(LoadError::Elf(ElfError::SegmentNotUser));
     }
     let (r_image, r_stack) = random_pair();
@@ -282,8 +292,8 @@ mod tests {
     };
     use sumi_abi::JobLimits;
     use sumi_abi::layout::{
-        EXEC_END, IMAGE_BASE, IMAGE_SPAN_MAX, RANDOM_PAGES, STACK_DEFAULT, STACK_MAX, STACK_MIN,
-        STACK_TOP_MAX, STACK_ZONE,
+        EXEC_END, EXEC_START, IMAGE_BASE, IMAGE_SPAN_MAX, RANDOM_PAGES, STACK_DEFAULT, STACK_MAX,
+        STACK_MIN, STACK_TOP_MAX, STACK_ZONE,
     };
 
     ktest!(program_runs_and_exits, {
@@ -476,7 +486,8 @@ mod tests {
     }
 
     ktest!(images_stay_in_their_zones, {
-        // Invariant M9: a fixed-address file must end at or below `EXEC_END`, a
+        // Invariant M9: a fixed-address file must begin at or above `EXEC_START` and end at
+        // or below `EXEC_END`, a
         // position-independent one must span at most `IMAGE_SPAN_MAX`; one byte more is
         // refused, and leaves nothing behind.
         let job = Job::new_child(&Job::root(), JobLimits::UNLIMITED, false).expect("a job");
@@ -494,6 +505,18 @@ mod tests {
             load(&job, &one_segment(2, EXEC_END, PAGE_SIZE)[..]).err(),
             not_user
         );
+        // Nor may it begin in the first page (`EXEC_START`): address 0 is never mapped, so
+        // a null pointer faults in every program.
+        for vaddr in [0, EXEC_START - 1] {
+            assert_eq!(
+                load(&job, &one_segment(2, vaddr, PAGE_SIZE)[..]).err(),
+                not_user,
+                "{vaddr:#x}"
+            );
+        }
+        let loaded = load(&job, &one_segment(2, EXEC_START, PAGE_SIZE)[..]).expect("it loads");
+        assert_eq!((loaded.base, loaded.entry), (0, EXEC_START));
+        drop(loaded);
         // The old stack's place, and the heap's: no fixed-address file reaches them.
         for vaddr in [0x1000_0000_0000, STACK_ZONE, STACK_TOP_MAX - PAGE_SIZE] {
             assert_eq!(

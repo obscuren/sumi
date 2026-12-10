@@ -58,6 +58,12 @@ struct State {
     closed: bool,
 }
 
+/// How long the console may take to answer a request. It answers at once, so only a console
+/// that dropped its reply (it had no kernel memory to write it: final review M-3) or that
+/// hangs is given up on, with `TimedOut`, where the program waited for ever before (review
+/// of Task 6, m-8). As `sumi-posix`'s requests to the console; Fude's own allow 5 s.
+const ANSWER_NS: u64 = 10_000_000_000;
+
 /// A buffer every reply and event of the terminal protocol fits (the largest is `Size`'s).
 const MESSAGE_MAX: usize = 64;
 /// [`Terminal::wait`]'s port keys.
@@ -86,6 +92,11 @@ impl Terminal {
     /// Sends `request` (a whole message; its `txid` set here) and reads until its reply, into
     /// `reply`; the reply's handles go to the start of `keep`. The reply's length and its
     /// handle count. A status that is not `OK` is that status's error (its handles closed).
+    ///
+    /// `TimedOut` if the console has not answered within [`ANSWER_NS`] (10 s): the console
+    /// answers a request at once, so a missing reply is one it could not write (it had no
+    /// kernel memory for the message, and says so in the log), and the asker must not wait
+    /// for it for ever (final review M-3; review of Task 6, m-8).
     fn request(
         &self,
         request: &mut [u8],
@@ -98,15 +109,14 @@ impl Terminal {
         state.next_txid = state.next_txid.wrapping_add(1).max(1);
         set_txid(request, txid).map_err(status_error)?;
         sumi_sys::channel_write(self.conn.sys(), request, &[]).map_err(error)?;
+        let deadline = sumi_sys::deadline_after(ANSWER_NS);
         loop {
             let Some((len, count)) = read_message(self.conn.sys(), reply, keep).map_err(error)?
             else {
-                sumi_sys::wait_one(
-                    self.conn.sys(),
-                    SIG_READABLE | SIG_PEER_CLOSED,
-                    WAIT_FOREVER,
-                )
-                .map_err(error)?;
+                // `TimedOut` at the deadline: the request is given up (its reply, if it
+                // still comes, is let go by a later request as another's).
+                sumi_sys::wait_one(self.conn.sys(), SIG_READABLE | SIG_PEER_CLOSED, deadline)
+                    .map_err(error)?;
                 continue;
             };
             match Header::decode(&reply[..len]) {
@@ -123,6 +133,10 @@ impl Terminal {
                 }
                 // Another request's (an earlier one that gave up), or no header: let go.
                 _ => close(&keep[..count]),
+            }
+            // Events that never stop coming do not keep the request past its deadline.
+            if sumi_sys::clock_get() >= deadline {
+                return Err(error(Error::TimedOut));
             }
         }
     }

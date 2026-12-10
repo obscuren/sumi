@@ -175,7 +175,9 @@ impl fmt::Display for ElfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match *self {
             ElfError::TooShort => "is too short to be a program",
-            ElfError::TooManySegments => "has more than 16 segments",
+            ElfError::TooManySegments => {
+                return write!(f, "has more than {MAX_SEGMENTS} segments");
+            }
             ElfError::BadMagic => "is not a program (no ELF header)",
             ElfError::Not64Bit => "is not a 64-bit program",
             ElfError::NotLittleEndian => "is not a little-endian program",
@@ -187,7 +189,9 @@ impl fmt::Display for ElfError {
             ElfError::SegmentsOverlap => "has two segments that share a page",
             ElfError::EntryNotExecutable => "starts outside its executable code",
             ElfError::WritableAndExecutable => "has a segment that is both writable and executable",
-            ElfError::HeadersTooLarge => "has headers larger than 64 KiB",
+            ElfError::HeadersTooLarge => {
+                return write!(f, "has headers larger than {} KiB", HEADERS_MAX >> 10);
+            }
             ElfError::NeedsInterpreter => "needs shared libraries (phase 7.7)",
             ElfError::StackTooLarge { asked } => {
                 return write!(
@@ -1025,6 +1029,18 @@ mod tests {
 
     fn text(e: ElfError) -> std::string::String {
         std::format!("{e}")
+    }
+
+    /// The limits a refusal names are the ones in force (Task 2 review m4): the text is
+    /// written from the constants, and reads as it did.
+    #[test]
+    fn limit_refusal_messages() {
+        assert_eq!((MAX_SEGMENTS, HEADERS_MAX), (16, 64 << 10));
+        assert_eq!(text(ElfError::TooManySegments), "has more than 16 segments");
+        assert_eq!(
+            text(ElfError::HeadersTooLarge),
+            "has headers larger than 64 KiB"
+        );
     }
 
     #[test]

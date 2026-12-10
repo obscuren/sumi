@@ -367,8 +367,9 @@ fn exception(frame: &mut TrapFrame) {
     }
 }
 
-/// Page-fault error code: the access was a write.
-const PF_WRITE: u64 = 1 << 1;
+/// Page-fault error code: the access was a write. The one definition: `user::fault` reads
+/// the same bit of the error code this handler passes on.
+pub(crate) const PF_WRITE: u64 = 1 << 1;
 /// Page-fault error code: the access was made in user mode. With every bit but these two
 /// clear, the page was not present (bit 0) and the access was a plain data read or write: no
 /// reserved bit in the page tables, no instruction fetch, no protection key, no shadow stack.

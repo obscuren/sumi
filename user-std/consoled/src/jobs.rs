@@ -64,8 +64,27 @@ use std::collections::BTreeMap;
 use sumi_term::discipline::{Discipline, DisciplineOut, KeyInput, LINE_MAX, SessionEvent};
 use sumi_term::modes::Modes;
 
-/// The most jobs a console has open at once, in all its sessions together.
-pub const MAX_JOBS: usize = 32;
+/// The most jobs a console has open at once, in all its sessions together. The console pays
+/// for each in kernel memory ([`JOB_KERNEL_BYTES`]), and its `kernel_bytes` cap in the
+/// services' configuration holds this many (`tests/fits.rs`): the count is what refuses a
+/// job, never the memory (invariant D13).
+pub const MAX_JOBS: usize = 16;
+
+/// The kernel memory a job costs its console, which makes the job's handles and so is the
+/// one charged for them: three streams (stdin, stdout, stderr), each two rings of
+/// [`sumi_abi::STREAM_CAPACITY`] bytes, and a page for the small objects of the streams and
+/// of the job's connection, which the kernel charges by the page. Measured on a boot (the
+/// final fix wave): 393 216 bytes a job, now and then 4 096 more.
+pub const JOB_KERNEL_BYTES: u64 = 3 * 2 * sumi_abi::STREAM_CAPACITY as u64 + 4096;
+
+/// The kernel memory a console holds with no job open: its connections to the display and
+/// to the log, its port and timers, its threads. Measured on a boot: 94 400 bytes, the same
+/// on each of the five consoles.
+pub const BASE_KERNEL_BYTES: u64 = 96 << 10;
+
+/// The kernel memory a console with [`MAX_JOBS`] jobs holds: what its `kernel_bytes` cap
+/// must be at least.
+pub const FULL_KERNEL_BYTES: u64 = BASE_KERNEL_BYTES + MAX_JOBS as u64 * JOB_KERNEL_BYTES;
 
 /// How far below the console's own session a sub-session may be.
 pub const SUBSESSION_DEPTH_MAX: usize = 4;
@@ -458,9 +477,21 @@ impl Jobs {
         self.jobs.get_mut(&job).ok_or(Refused::NoSuchJob)
     }
 
-    /// Another connection to `job` (`ConnectJob`, `ConnectAgain`): its slot, one no open
-    /// connection of the job has. `Busy` past [`CONNS_PER_JOB`]. The first connection (slot 0)
-    /// is the one the job was opened with.
+    /// Another connection to `job` for session `session` (`ConnectJob`): as
+    /// [`Jobs::connect`], but only to a job that session opened itself ([`Jobs::owns`]; ruling
+    /// A7, invariant D13: a job in front may be reading a password). Any other job is
+    /// `NoSuchJob`, as one there is not.
+    pub fn connect_in(&mut self, session: u32, job: u32) -> Result<u64, Refused> {
+        if !self.owns(session, job) {
+            return Err(Refused::NoSuchJob);
+        }
+        self.connect(job)
+    }
+
+    /// Another connection to `job`, asked on one of its own (`ConnectAgain`; a session asks
+    /// through [`Jobs::connect_in`]): its slot, one no open connection of the job has. `Busy`
+    /// past [`CONNS_PER_JOB`]. The first connection (slot 0) is the one the job was opened
+    /// with.
     pub fn connect(&mut self, job: u32) -> Result<u64, Refused> {
         let j = self.jobs.get_mut(&job).ok_or(Refused::NoSuchJob)?;
         if j.conns.len() >= CONNS_PER_JOB {

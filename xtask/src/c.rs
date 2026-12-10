@@ -32,8 +32,8 @@ const TARGET_JSON: &str = "third_party/rust-std-sumi/x86_64-unknown-sumi.json";
 /// what is used. `-fPIE` as musl itself is built, for the static-pie link, and
 /// `-fstack-clash-protection`: a function with a large frame touches each page of it in
 /// turn, so the guard page below the stack cannot be jumped over (the main stack is 8 MiB of
-/// pages that fill in on touch: invariant M10). clang's own C dialect (gnu17) and warnings: ported programs (Task 3's Doom) are built as
-/// they come.
+/// pages that fill in on touch: invariant M10). clang's own C dialect (gnu17) and warnings: ported
+/// programs (Task 3's Doom) are built as they come.
 pub const C_FLAGS: &[&str] = &[
     "-nostdinc",
     "-Os",

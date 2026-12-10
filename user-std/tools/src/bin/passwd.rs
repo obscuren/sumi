@@ -205,16 +205,19 @@ mod sumi {
     }
 
     fn other(view: Handle, user: &str) -> ExitCode {
+        // Echo goes off before the grant is asked (review of Task 6, N-1): the grant takes
+        // as long as the user needs at the admin box, and a password typed early, before
+        // this program's prompt, must not be shown either.
+        let quiet = match NoEcho::or_refuse() {
+            Ok(q) => q,
+            Err(code) => return code,
+        };
         let admin = match privilege::request(view, ACCOUNTS_CHANGE, user, deadline_after(GRANT_NS))
         {
             Ok(a) => a,
-            Err(s) => return failed(user, s),
-        };
-        let quiet = match NoEcho::or_refuse() {
-            Ok(q) => q,
-            Err(code) => {
-                let _ = handle_close(admin);
-                return code;
+            Err(s) => {
+                drop(quiet);
+                return failed(user, s);
             }
         };
         let new = match new_password() {

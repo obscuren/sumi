@@ -8,6 +8,7 @@
 //! Measured with `consoled`'s counting allocator, alone in this binary.
 
 use consoled::heap::{self, Counting};
+use consoled::jobs::{FULL_KERNEL_BYTES, JOB_KERNEL_BYTES, MAX_JOBS};
 use consoled::screen::{
     GROWTH_BYTES, LOG_RECORDS_BYTES, PROGRAM_BYTES, RowCells, grid, history_lines,
 };
@@ -100,5 +101,85 @@ fn shipped_configs_hold_their_consoles() {
             panic!("{name}: the consoles' supervisor has no frames cap");
         };
         assert!(cap >= consoles, "{name}: the supervisor holds its consoles");
+    }
+}
+
+/// The kernel memory of the consoles (final review I-1, invariant D13): in each shipped
+/// configuration every console has a `kernel_bytes` cap of its own, which holds the console
+/// with [`MAX_JOBS`] jobs open, so that the job count refuses a job (`BUSY` to a
+/// sub-session, which leaves [`SESSION_0_ROOM`](consoled::jobs::SESSION_0_ROOM) free) and
+/// never the memory; and the consoles' supervisor holds its five consoles, each at its cap
+/// and each full, beside the megabyte a supervisor keeps for itself. So what one console's
+/// jobs take, no other console lacks.
+#[test]
+fn shipped_configs_hold_their_consoles_jobs() {
+    const MIB: u64 = 1 << 20;
+    // Three streams of two 64 KiB rings each, and a page: 16 jobs and the console itself
+    // are a little over 6 MiB.
+    assert_eq!(JOB_KERNEL_BYTES, 397_312);
+    assert_eq!((MAX_JOBS, FULL_KERNEL_BYTES), (16, 6_455_296));
+    for (name, services) in [
+        (
+            "services.conf",
+            include_str!("../../../user/conf/services.conf"),
+        ),
+        (
+            "consoles.conf",
+            include_str!("../../../user/testconf/consoles.conf"),
+        ),
+        (
+            "login.conf",
+            include_str!("../../../user/testconf/login.conf"),
+        ),
+    ] {
+        let config = sumi_config::parse(services).unwrap();
+        let mut caps = Vec::new();
+        for node in &config.nodes {
+            let console = node.program.as_deref() == Some("/boot/bin/consoled");
+            if !console || node.args == ["log"] {
+                continue;
+            }
+            assert_eq!(
+                node.parent.as_deref(),
+                Some("consoles"),
+                "{name}: {}",
+                node.name
+            );
+            let Some(Amount::Exact(cap)) = node.limits.kernel_bytes else {
+                panic!("{name}: {} has no kernel_bytes cap of its own", node.name);
+            };
+            println!(
+                "{name} {}: {MAX_JOBS} jobs need {FULL_KERNEL_BYTES} kernel bytes, cap {cap}",
+                node.name
+            );
+            assert!(
+                cap >= FULL_KERNEL_BYTES,
+                "{name}: {}'s cap of {cap} kernel bytes does not hold {MAX_JOBS} jobs",
+                node.name
+            );
+            // No more than the next whole megabyte: a cap far above what the jobs need
+            // would only let one console's clients take more of the machine.
+            assert_eq!(
+                cap,
+                FULL_KERNEL_BYTES.div_ceil(MIB) * MIB,
+                "{name}: {}",
+                node.name
+            );
+            caps.push(cap);
+        }
+        assert_eq!(caps.len(), 5, "{name}: five consoles");
+        let supervisor = config.nodes.iter().find(|n| n.name == "consoles").unwrap();
+        let Some(Amount::Exact(cap)) = supervisor.limits.kernel_bytes else {
+            panic!("{name}: the consoles' supervisor has no kernel_bytes cap");
+        };
+        let all: u64 = caps.iter().sum();
+        assert!(
+            cap >= all,
+            "{name}: the supervisor's {cap} kernel bytes do not hold its consoles' caps ({all})"
+        );
+        assert!(
+            cap >= 5 * FULL_KERNEL_BYTES + sumi_config::SELF_RESERVE_KERNEL_BYTES,
+            "{name}: the supervisor's {cap} kernel bytes do not hold five full consoles and itself"
+        );
     }
 }
