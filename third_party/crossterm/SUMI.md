@@ -47,7 +47,9 @@ All but the manifest's are behind `target_os = "sumi"` (or widen a `cfg(unix)` t
    - `size` is `GET_SIZE`'s columns and rows; `window_size` adds the pixels.
    - `supports_keyboard_enhancement` is `Ok(false)`: the console has no kitty protocol.
    - Without a terminal every call is an error (`NotConnected`).
-5. **Events: `src/event/source/sumi.rs`** (new), used by `src/event/read.rs`. It waits on the
+5. **Events: `src/event/source/sumi.rs`** (new), declared in `src/event/source.rs` (the
+   module, beside upstream's `unix` and `windows`) and used by `src/event/read.rs` (the
+   reader's source on Sumi). It waits on the
    terminal (`Terminal::wait`: key input, an event, or the timeout), reads the job's key input
    (`read_input`) and parses it with upstream's own Unix parser
    (`src/event/sys/unix/parse.rs`, built for Sumi too: `src/event/sys.rs`); a `Resized` event
@@ -70,6 +72,16 @@ All but the manifest's are behind `target_os = "sumi"` (or widen a `cfg(unix)` t
    (phase 7.5b Task 7 review I-2). With the error returned, reedline goes on without a
    position, its event loop gets the same error from its first poll and returns it, and Fude
    ends as on Ctrl+D. Checked by the `fude-editor` boot (`sessiontest eof-fude`).
+
+   What is typed before that Ctrl+D is dropped, not run (phase 7.5b Task 7 re-review n-2;
+   the task's report said the opposite). The cursor query's poll takes the keys typed ahead
+   and sets them aside (`skipped_events`: they are not the cursor's answer), then meets the
+   input's end, and `src/event/read.rs` puts the set-aside events back only when a poll
+   returns without an error. So the shell ends with those lines unread. This can happen only
+   before the editor's first prompt: the keys must be typed, and the Ctrl+D with them, while
+   the job's line is still cooked. Once the editor has set its modes a Ctrl+D is a key it
+   reads in order, after what was typed before it. Left as upstream's (the final review of
+   phase 7.5b: no code for a case that narrow); brush's own editor ran such lines.
 
 `parking_lot` (crossterm's locks) has no parker for Sumi and falls back to its spinning one:
 only Fude's editor thread takes crossterm's locks, so nothing ever spins on a held lock.
