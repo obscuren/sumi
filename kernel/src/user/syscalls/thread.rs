@@ -47,7 +47,7 @@ pub(super) fn thread_create(entry: u64, stack_top: u64, arg: u64) -> Result<u64,
     // A killed caller runs at the kernel's level; its process is ending, so the thread will
     // be refused anyway.
     let priority = sched::current_priority().min(PRIORITY_MAX as u8);
-    let thread = sched::new_user_thread(process.clone(), entry, stack_top, arg, priority)
+    let thread = sched::new_user_thread(process.clone(), entry, stack_top, [arg, 0, 0], priority)
         .ok_or(Error::NoMemory)?;
     let h = process.start_created(thread)?;
     Ok(h.0)
@@ -243,8 +243,9 @@ mod tests {
         let (before, held) = (job.usage(), crate::mm::heap::held(&job));
         // The first thread is charged with the process.
         assert_eq!(before.threads, 1);
-        let thread = sched::new_user_thread(prepared.process().clone(), 0x40_0000, 0x1000, 0, 16)
-            .expect("room for a thread");
+        let thread =
+            sched::new_user_thread(prepared.process().clone(), 0x40_0000, 0x1000, [0; 3], 16)
+                .expect("room for a thread");
         let with = job.usage();
         assert_eq!(with.threads, before.threads + 1);
         assert_eq!(

@@ -190,6 +190,7 @@ fn oom(log: Handle, job: Handle, elf: Handle) -> Result<(), i64> {
     let spawned = spawn(
         small,
         elf,
+        None,
         &[child_log, marker],
         b"debug_log\0oom\0",
         "heap_oom",

@@ -21,6 +21,7 @@ use crate::object::wait;
 use crate::sched::{self, ExitStatus};
 use crate::sync::IrqSpinGuard;
 use crate::user::identity::Identity;
+use crate::user::loader::{ElfSource, Image};
 use crate::user::process::{self, Process, names_match};
 use crate::user::usercopy::{
     check_user_bounds, check_user_readable, check_user_writable, copy_from_user, copy_to_user,
@@ -49,14 +50,33 @@ fn check_listed(table: &HandleTable, list: &[Handle]) -> Result<(), Error> {
     Ok(())
 }
 
+/// The memory object `h` names as a file to load a program from, which needs `READ`, and
+/// whether the loader may map its pages into the program in place of a copy: only if the
+/// handle also holds `EXECUTE` and `MAP` (a file of the system image; `loader`, invariant
+/// M6). The errors are [`lookup`]'s.
+fn image_object(table: &HandleTable, h: Handle) -> Result<(Arc<MemoryObject>, bool), Error> {
+    // A clone; if it is dropped here (wrong type), the table still holds the object.
+    let (object, have) = table.get(h, 0)?;
+    let Object::Memory(vmo) = object else {
+        return Err(Error::WrongType);
+    };
+    if have & rights::READ == 0 {
+        return Err(Error::AccessDenied);
+    }
+    let share = rights::EXECUTE | rights::MAP;
+    Ok((vmo, have & share == share))
+}
+
 /// `spawn(args)`: starts a process from an ELF image in a memory object, moving the listed
 /// handles into its bootstrap message (see `sumi_abi::SYS_SPAWN` for the rules and the order
 /// of the checks). Returns the new pid and writes the process handle to `args.out_process`.
 ///
 /// Everything that can fail is done first, with the caller's table untouched: the arguments
 /// are copied in and checked, and the child is made with everything charged
-/// ([`process::prepare`]), its image read from the memory object as it loads (never copied
-/// whole into the kernel heap: `loader`). The start-up bytes (up to 64 KiB, so
+/// ([`process::prepare_linked`]), its image, and its run-time linker's if its file names one
+/// and `args.interp_vmo` gives one, read from their memory objects as they load (never
+/// copied whole into the kernel heap; mapped in place where a handle allows it: `loader`).
+/// The start-up bytes (up to 64 KiB, so
 /// never through a kernel stack) are copied from user memory straight into the bootstrap
 /// message's tail, which `prepare` allocated; a `Fault` there (the range was checked early,
 /// but another thread may have unmapped it since) drops the child unstarted, which releases
@@ -71,19 +91,15 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     let mut image = [0u8; size_of::<SpawnArgs>()];
     copy_from_user(&mut image, args)?;
     let args = SpawnArgs::from_bytes(&image);
-    let (job, elf_vmo) = {
+    let (job, (elf_vmo, share), interp) = {
         let table = caller.handles.lock();
         let job = job::job(&table, Handle(args.job), rights::SPAWN)?;
-        let elf_vmo = lookup(
-            &table,
-            Handle(args.elf_vmo),
-            rights::READ,
-            |object| match object {
-                Object::Memory(vmo) => Some(vmo),
-                _ => None,
-            },
-        )?;
-        (job, elf_vmo)
+        let elf = image_object(&table, Handle(args.elf_vmo))?;
+        let interp = match args.interp_vmo {
+            0 => None,
+            h => Some(image_object(&table, Handle(h))?),
+        };
+        (job, elf, interp)
     };
     let (nhandles, names_len, name_len, startup_len) = (
         args.nhandles as usize,
@@ -136,15 +152,34 @@ pub(super) fn spawn(args: u64) -> Result<u64, Error> {
     check_listed(&caller.handles.lock(), list)?;
     // Device memory the kernel never reads: refused before anything is charged, as when the
     // image was copied out first (final review item 11, Task 3b M1).
-    if elf_vmo.is_physical() {
+    if elf_vmo.is_physical() || interp.as_ref().is_some_and(|(vmo, _)| vmo.is_physical()) {
         return Err(Error::Invalid);
     }
 
-    let vmo: &MemoryObject = &elf_vmo;
-    let prepared = process::prepare(&job, vmo, name, identity, nhandles, names, startup_len);
-    // No lock is held: if the caller closed its handle meanwhile, this may be the object's
-    // last reference.
-    drop(elf_vmo);
+    let prepared = {
+        let elf = Image {
+            object: &elf_vmo,
+            share,
+        };
+        let interp = interp.as_ref().map(|(object, share)| Image {
+            object,
+            share: *share,
+        });
+        process::prepare_linked(
+            &job,
+            &elf,
+            interp.as_ref().map(|image| image as &dyn ElfSource),
+            name,
+            identity,
+            nhandles,
+            names,
+            startup_len,
+        )
+    };
+    // No lock is held: if the caller closed its handles meanwhile, these may be the objects'
+    // last references (but for the mappings of the segments the child shares, which hold
+    // them as long as it lives).
+    drop((elf_vmo, interp));
     let mut prepared = prepared?;
     // Unread: they are the spawner's, for the child (consoles spec §11.2). No lock is held, and
     // a fault drops the unstarted child, which releases everything it was charged.

@@ -127,7 +127,16 @@ fn client(hook: Handle, job: Handle, image: Handle) -> i64 {
     let Ok((chan, serve)) = channel_create() else {
         return 13;
     };
-    let Ok(_) = spawn(job, image, &[serve], b"serve\0", "quota_server", None, &[]) else {
+    let Ok(_) = spawn(
+        job,
+        image,
+        None,
+        &[serve],
+        b"serve\0",
+        "quota_server",
+        None,
+        &[],
+    ) else {
         return 14;
     };
     // The kernel test counts both jobs' frames from here on, and a main stack is charged a

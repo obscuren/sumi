@@ -308,6 +308,7 @@ fn start_nsd(
     let spawned = spawn(
         job,
         elf,
+        None,
         &[child_log, boot, admin],
         b"debug_log\0boot\0admin\0",
         "nsd",

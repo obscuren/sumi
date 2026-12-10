@@ -2,10 +2,14 @@
 //! runs: position-independent (`ET_DYN`, what Sumi builds) and fixed-address (`ET_EXEC`).
 //!
 //! The same headers that give the segments also give the file's kind ([`ElfKind`]), the
-//! size it asks for its main stack (`PT_GNU_STACK`, [`main_stack_size`]) and two refusals:
-//! a file that needs an interpreter (`PT_INTERP`: shared libraries, phase 7.7) and a file
-//! that asks for a stack over the most a stack may be. [`ElfError`]'s `Display` is the text
-//! a person reads after the program's name.
+//! size it asks for its main stack (`PT_GNU_STACK`, [`main_stack_size`]), whether it names a
+//! run-time linker (`PT_INTERP`: [`ElfImage::interp`], and [`interp_range`] for where the
+//! name is; phase 7.7), where its own headers are in memory ([`ElfImage::headers_vaddr`]:
+//! what a run-time linker reads the program from) and one refusal: a file that asks for a
+//! stack over the most a stack may be. [`ElfError`]'s `Display` is the text a person reads
+//! after the program's name; three of its variants are a loader's, for a program with a
+//! run-time linker ([`ElfError::NeedsInterpreter`], [`ElfError::LinkerNotPlain`],
+//! [`ElfError::HeadersNotLoaded`]).
 //!
 //! [`reloc`] is the other half of position independence: the relocator a program's own start
 //! code runs on itself.
@@ -56,6 +60,60 @@ pub struct ElfImage {
     /// several headers name a size, the last one counts. The header's execute flag is
     /// ignored: a stack is never executable. See [`main_stack_size`].
     pub stack_size: Option<u64>,
+    /// Whether the file names a run-time linker (it has a `PT_INTERP` header). The name
+    /// itself is not read here ([`interp_range`] says where it is): whoever starts the
+    /// program picks the linker's file, and the loader is given it or refuses the program.
+    pub interp: bool,
+    /// The address, as the file gives it, of the file's own ELF header in memory: the
+    /// address of the `PT_LOAD` segment that begins at the file's first byte and holds the
+    /// ELF header and the whole program-header table. `None` if no segment does. A run-time
+    /// linker finds the program by this address (plus the load base), so a file that names
+    /// a linker and has no such segment does not start.
+    pub headers_vaddr: Option<u64>,
+}
+
+/// The longest name of a run-time linker a file may carry ([`interp_range`]), its NUL
+/// included.
+pub const INTERP_NAME_MAX: u64 = 256;
+
+/// Where the name of the file's run-time linker is: the file offset and the length of what
+/// its first `PT_INTERP` header names (a path, as the file's linker wrote it, with its NUL),
+/// from the file's first bytes `head` (its ELF header and program-header table:
+/// [`headers_len`] bytes or more) and the file's length. `Ok(None)` if the file names none.
+/// The kernel never calls this: it reads no path. It is for the starter of a program
+/// (`std`'s `Command`), which reads the name, compares it with the one path Sumi has
+/// (`sumi_abi::INTERP_PATH`) and opens that file itself.
+///
+/// The header's own errors if `head` is no ELF header (`TooShort` if it ends before the
+/// table does); `BadInterpreter` for a name of no bytes, of more than [`INTERP_NAME_MAX`],
+/// or that does not lie inside the file. Never panics on any input.
+pub fn interp_range(head: &[u8], file_len: u64) -> Result<Option<(u64, u64)>, ElfError> {
+    let t = ElfError::TooShort;
+    let Header {
+        phoff,
+        phentsize,
+        phnum,
+        table_end,
+        ..
+    } = header(head)?;
+    if table_end > head.len() {
+        return Err(t);
+    }
+    for i in 0..phnum {
+        let p = phoff + i * phentsize;
+        if u32_at(head, p).ok_or(t)? != PT_INTERP {
+            continue;
+        }
+        let offset = u64_at(head, p + 8).ok_or(t)?;
+        let len = u64_at(head, p + 32).ok_or(t)?;
+        return match offset.checked_add(len) {
+            Some(end) if (1..=INTERP_NAME_MAX).contains(&len) && end <= file_len => {
+                Ok(Some((offset, len)))
+            }
+            _ => Err(ElfError::BadInterpreter),
+        };
+    }
+    Ok(None)
 }
 
 /// The size of the main stack a program made from `image` gets: what its file asks for
@@ -167,9 +225,19 @@ pub enum ElfError {
     WritableAndExecutable,
     /// The ELF header and program-header table end past [`HEADERS_MAX`].
     HeadersTooLarge,
-    /// The file names an interpreter (a `PT_INTERP` header): it needs shared libraries,
-    /// which Sumi does not load yet.
+    /// A loader's refusal, never the parser's: the file names a run-time linker (a
+    /// `PT_INTERP` header, [`ElfImage::interp`]) and whoever started it gave none.
     NeedsInterpreter,
+    /// A loader's refusal: the file given as a program's run-time linker is not a valid
+    /// position-independent file (`ET_DYN`) that names no run-time linker itself.
+    LinkerNotPlain,
+    /// A loader's refusal: the file names a run-time linker, and no segment holds the
+    /// file's own headers ([`ElfImage::headers_vaddr`]), which the linker reads the program
+    /// from.
+    HeadersNotLoaded,
+    /// The name of the file's run-time linker ([`interp_range`]) has no bytes, more than
+    /// [`INTERP_NAME_MAX`], or does not lie inside the file.
+    BadInterpreter,
     /// The file asks for a main stack of `asked` bytes (`PT_GNU_STACK`), more than
     /// `sumi_abi::layout::STACK_MAX`. Such a file does not start; the size is never clamped.
     StackTooLarge {
@@ -193,7 +261,7 @@ impl fmt::Display for Size {
 }
 
 /// Why a file is not a program Sumi runs, as a person reads it after the program's name
-/// (`<name>: needs shared libraries (phase 7.7)`): one line, no full stop.
+/// (`<name>: needs a run-time linker, and none was given`): one line, no full stop.
 impl fmt::Display for ElfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match *self {
@@ -215,7 +283,17 @@ impl fmt::Display for ElfError {
             ElfError::HeadersTooLarge => {
                 return write!(f, "has headers larger than {} KiB", HEADERS_MAX >> 10);
             }
-            ElfError::NeedsInterpreter => "needs shared libraries (phase 7.7)",
+            ElfError::NeedsInterpreter => "needs a run-time linker, and none was given",
+            ElfError::LinkerNotPlain => {
+                "its run-time linker is not a position-independent file without a linker of \
+                 its own"
+            }
+            ElfError::HeadersNotLoaded => {
+                "its headers are not in a loaded segment; a run-time linker could not read them"
+            }
+            ElfError::BadInterpreter => {
+                "names its run-time linker with no bytes, too many, or bytes outside the file"
+            }
             ElfError::StackTooLarge { asked } => {
                 return write!(
                     f,
@@ -351,8 +429,9 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
 /// before the headers do. Never panics on any input.
 ///
 /// The program headers are read in the file's order, and the first one that is wrong gives
-/// the error: a `PT_INTERP` header is `NeedsInterpreter`, a `PT_GNU_STACK` header with a
-/// size over `sumi_abi::layout::STACK_MAX` is `StackTooLarge`, wherever they stand. A
+/// the error: a `PT_GNU_STACK` header with a size over `sumi_abi::layout::STACK_MAX` is
+/// `StackTooLarge`, wherever it stands. A `PT_INTERP` header is no error: the image says
+/// that the file names a run-time linker ([`ElfImage::interp`]), and the loader decides. A
 /// position-independent file is checked as a fixed-address one is, on the addresses the file
 /// gives (they count from 0); the loader adds its base and checks the sum.
 pub fn parse_headers(head: &[u8], file_len: u64) -> Result<ElfImage, ElfError> {
@@ -370,11 +449,16 @@ pub fn parse_headers(head: &[u8], file_len: u64) -> Result<ElfImage, ElfError> {
     }
     let mut segments: Vec<Segment> = Vec::new();
     let mut stack_size = None;
+    let mut interp = false;
     for i in 0..phnum {
         let p = phoff + i * phentsize;
         match u32_at(head, p).ok_or(t)? {
             PT_LOAD => {}
-            PT_INTERP => return Err(ElfError::NeedsInterpreter),
+            PT_INTERP => {
+                // Only that there is one: the name is the starter's to read.
+                interp = true;
+                continue;
+            }
             PT_GNU_STACK => {
                 // Only the size is read; the flags (an executable stack) are ignored.
                 let asked = u64_at(head, p + 40).ok_or(t)?;
@@ -449,11 +533,19 @@ pub fn parse_headers(head: &[u8], file_len: u64) -> Result<ElfImage, ElfError> {
     {
         return Err(ElfError::EntryNotExecutable);
     }
+    // The segment that holds the file from its first byte to the end of its headers.
+    let headers_end = table_end.max(EHDR_SIZE) as u64;
+    let headers_vaddr = segments
+        .iter()
+        .find(|s| s.file_offset == 0 && s.filesz >= headers_end)
+        .map(|s| s.vaddr);
     Ok(ElfImage {
         entry,
         segments,
         kind,
         stack_size,
+        interp,
+        headers_vaddr,
     })
 }
 
@@ -899,11 +991,14 @@ mod tests {
     }
 
     #[test]
-    fn interp_refused() {
-        // Wherever the header is, and whatever else the file holds.
+    fn interp_is_a_field_not_an_error() {
+        // Wherever the header is, and whatever else the file holds: the file parses, and
+        // says that it names a run-time linker. Whether one was given is the loader's rule.
+        let img = parse(&valid_dyn(&[(INTERP, R, 0x1c)])).unwrap();
+        assert!(img.interp);
         assert_eq!(
-            parse(&valid_dyn(&[(INTERP, R, 0x1c)])),
-            Err(ElfError::NeedsInterpreter)
+            (img.kind, img.entry, img.segments.len()),
+            (ElfKind::Dyn, 0x1000, 3)
         );
         let b = build_elf(
             0x40_0000,
@@ -912,9 +1007,136 @@ mod tests {
                 load(R | X, 0x40_0000, 0x1000, 0x200, 0x200),
             ],
         );
-        assert_eq!(parse(&b), Err(ElfError::NeedsInterpreter));
-        // Any other header type is skipped, as before.
-        assert!(parse(&valid_dyn(&[(NOTE, R, 0x1c)])).is_ok());
+        let img = parse(&b).unwrap();
+        assert!(img.interp);
+        assert_eq!(img.kind, ElfKind::Exec);
+        // Without the header, or with any other kind, it names none.
+        assert!(!parse(&valid_dyn(&[])).unwrap().interp);
+        assert!(!parse(&valid_dyn(&[(NOTE, R, 0x1c)])).unwrap().interp);
+        assert!(!parse(&valid()).unwrap().interp);
+        // Every other check still holds for such a file.
+        let b = build_dyn(
+            0x1000,
+            &[
+                other(INTERP, R, 0x1c),
+                load(R | W | X, 0x1000, 0x1000, 0, 0),
+            ],
+        );
+        assert_eq!(parse(&b), Err(ElfError::WritableAndExecutable));
+    }
+
+    /// A `PT_INTERP` header naming `len` bytes of the file at `offset`.
+    fn interp_at(offset: u64, len: u64) -> SegSpec {
+        SegSpec {
+            ptype: INTERP,
+            flags: R,
+            vaddr: offset,
+            memsz: len,
+            filesz: len,
+            offset,
+        }
+    }
+
+    #[test]
+    fn interp_range_finds_the_string() {
+        let with = |interp: SegSpec| {
+            build_dyn(
+                0x1000,
+                &[
+                    load(R, 0, 0x400, 0x200, 0),
+                    interp,
+                    load(R | X, 0x1000, 0x1000, 0x200, 0x200),
+                ],
+            )
+        };
+        let b = with(interp_at(0x300, 0x1c));
+        let len = b.len() as u64;
+        assert_eq!(len, 0x400);
+        assert_eq!(interp_range(&b, len), Ok(Some((0x300, 0x1c))));
+        // The headers alone are enough (as a loader reads them), and the file's length is
+        // what the range is checked against.
+        let head = headers_len(&b[..64]).unwrap();
+        assert_eq!(interp_range(&b[..head], len), Ok(Some((0x300, 0x1c))));
+        // A file that names none.
+        assert_eq!(interp_range(&valid_dyn(&[]), len), Ok(None));
+        assert_eq!(interp_range(&valid(), len), Ok(None));
+        // The longest name, and the last bytes of the file.
+        assert_eq!(
+            interp_range(&with(interp_at(0x300, 256)), len),
+            Ok(Some((0x300, 256)))
+        );
+        assert_eq!(
+            interp_range(&with(interp_at(0x3ff, 1)), len),
+            Ok(Some((0x3ff, 1)))
+        );
+        // Refused: over 256 bytes, no bytes, past the file's end, a sum that overflows.
+        let bad = Err(ElfError::BadInterpreter);
+        assert_eq!(interp_range(&with(interp_at(0x100, 257)), len), bad);
+        assert_eq!(interp_range(&with(interp_at(0x300, 0)), len), bad);
+        assert_eq!(interp_range(&with(interp_at(0x3ff, 2)), len), bad);
+        assert_eq!(interp_range(&with(interp_at(0x400, 1)), len), bad);
+        assert_eq!(interp_range(&with(interp_at(u64::MAX, 2)), len), bad);
+        assert_eq!(interp_range(&b, 0x300 + 0x1b), bad);
+        // The first such header counts.
+        let two = build_dyn(
+            0x1000,
+            &[
+                interp_at(0x200, 8),
+                interp_at(0x300, 0x1c),
+                load(R | X, 0x1000, 0x1000, 0x200, 0x200),
+            ],
+        );
+        assert_eq!(interp_range(&two, len), Ok(Some((0x200, 8))));
+        // Headers that are no ELF file's, or cut short, give the header's own error.
+        assert_eq!(interp_range(&[0; 64], 64), Err(ElfError::BadMagic));
+        assert_eq!(interp_range(&b[..100], len), Err(ElfError::TooShort));
+        assert_eq!(interp_range(&[], 0), Err(ElfError::TooShort));
+    }
+
+    #[test]
+    fn headers_vaddr_only_when_loaded() {
+        // The first segment of a file Sumi's scripts lay out holds the file from its first
+        // byte: the ELF header is in memory at that segment's address.
+        let img = parse(&valid_dyn(&[(INTERP, R, 0x1c)])).unwrap();
+        assert_eq!(img.headers_vaddr, Some(0));
+        // At whatever address that segment is.
+        let b = build_dyn(
+            0x7000,
+            &[
+                load(R, 0x5000, 0x400, 0x200, 0),
+                load(R | X, 0x7000, 0x1000, 0x200, 0x200),
+            ],
+        );
+        assert_eq!(parse(&b).unwrap().headers_vaddr, Some(0x5000));
+        // No segment starts at the file's first byte.
+        assert_eq!(parse(&valid()).unwrap().headers_vaddr, None);
+        // One does, but ends before the program-header table does (two headers: 176 bytes).
+        let short = |filesz| {
+            build_dyn(
+                0x1000,
+                &[
+                    load(R, 0, 0x400, filesz, 0),
+                    load(R | X, 0x1000, 0x1000, 0x200, 0x200),
+                ],
+            )
+        };
+        assert_eq!(parse(&short(175)).unwrap().headers_vaddr, None);
+        assert_eq!(parse(&short(176)).unwrap().headers_vaddr, Some(0));
+        // A table that does not follow the ELF header: the segment must reach its end.
+        let mut far = short(0x200);
+        let table = far[64..176].to_vec();
+        far[0x300..0x300 + 112].copy_from_slice(&table);
+        far[32..40].copy_from_slice(&0x300u64.to_le_bytes());
+        assert_eq!(parse(&far).unwrap().headers_vaddr, None);
+        // A segment with no bytes in memory is no segment.
+        let b = build_dyn(
+            0x1000,
+            &[
+                load(R, 0, 0, 0x200, 0),
+                load(R | X, 0x1000, 0x1000, 0x200, 0x200),
+            ],
+        );
+        assert_eq!(parse(&b).unwrap().headers_vaddr, None);
     }
 
     #[test]
@@ -1105,14 +1327,23 @@ mod tests {
         assert_eq!(text(e), "asks for a 300 MiB stack; the most is 256 MiB");
     }
 
+    /// The three refusals of a program with a run-time linker, word for word (plan 7.7's
+    /// Global Constraints): the kernel logs each after the program's name, and `std`'s
+    /// `Command` gives the same text.
     #[test]
-    fn interp_message() {
+    fn linker_messages() {
         assert_eq!(
             text(ElfError::NeedsInterpreter),
-            "needs shared libraries (phase 7.7)"
+            "needs a run-time linker, and none was given"
         );
-        let e = parse(&valid_dyn(&[(INTERP, R, 0x1c)])).unwrap_err();
-        assert_eq!(text(e), "needs shared libraries (phase 7.7)");
+        assert_eq!(
+            text(ElfError::LinkerNotPlain),
+            "its run-time linker is not a position-independent file without a linker of its own"
+        );
+        assert_eq!(
+            text(ElfError::HeadersNotLoaded),
+            "its headers are not in a loaded segment; a run-time linker could not read them"
+        );
     }
 
     #[test]
@@ -1133,6 +1364,9 @@ mod tests {
             ElfError::WritableAndExecutable,
             ElfError::HeadersTooLarge,
             ElfError::NeedsInterpreter,
+            ElfError::LinkerNotPlain,
+            ElfError::HeadersNotLoaded,
+            ElfError::BadInterpreter,
             ElfError::StackTooLarge { asked: 1 << 40 },
         ];
         for (i, e) in all.iter().enumerate() {
@@ -1232,6 +1466,10 @@ mod tests {
             let file_len = [b.len() as u64, 0, u64::MAX][rng.below(3) as usize];
             let _ = headers_len(&b[..b.len().min(64)]);
             let _ = parse_headers(&b, file_len);
+            if let Ok(Some((offset, len))) = interp_range(&b, file_len) {
+                assert!((1..=256).contains(&len), "case {case}");
+                assert!(offset + len <= file_len, "case {case}");
+            }
             match parse(&b) {
                 Ok(img) => {
                     parsed += 1;
@@ -1248,6 +1486,14 @@ mod tests {
                     let stack = main_stack_size(&img);
                     assert!((64 << 10..=256 << 20).contains(&stack), "case {case}");
                     assert_eq!(stack % 4096, 0, "case {case}");
+                    if let Some(at) = img.headers_vaddr {
+                        assert!(
+                            img.segments
+                                .iter()
+                                .any(|s| s.vaddr == at && s.file_offset == 0 && s.filesz >= 64),
+                            "case {case}"
+                        );
+                    }
                     for s in &img.segments {
                         assert!(s.memsz > 0 && s.vaddr + s.memsz <= USER_TOP, "case {case}");
                         assert!(!(s.writable && s.executable), "case {case}");
@@ -1272,6 +1518,7 @@ mod tests {
         for n in 0..=b.len() {
             for file_len in [0, 63, 64, n as u64, b.len() as u64, u64::MAX] {
                 let _ = parse_headers(&b[..n], file_len);
+                let _ = interp_range(&b[..n], file_len);
             }
         }
     }

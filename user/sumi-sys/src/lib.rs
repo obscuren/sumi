@@ -831,7 +831,10 @@ pub fn vm_protect(addr: u64, len: u64) -> Result<(), Error> {
 
 /// Starts a process running the ELF image in the memory object `elf`, in `job`, named `name`,
 /// with `handles` (which leave this process) under `names` (one per handle, each followed by a
-/// NUL byte). It acts as `identity`, or as this process's identity for `None`. `startup` is
+/// NUL byte). `interp` is the memory object holding its run-time linker, for a program whose
+/// file names one (a `PT_INTERP` header: without it such a program does not start, `Invalid`;
+/// for any other program it is not read); `elf` and `interp` stay with this process. It acts
+/// as `identity`, or as this process's identity for `None`. `startup` is
 /// its start-up message ([`Startup::encode`]'s bytes; empty for none), which the kernel
 /// carries after the names, unread: names and start-up bytes together at most 64 KiB
 /// (`Invalid` past it). Returns its pid and a handle to it. On error every handle stays with
@@ -839,6 +842,7 @@ pub fn vm_protect(addr: u64, len: u64) -> Result<(), Error> {
 pub fn spawn(
     job: Handle,
     elf: Handle,
+    interp: Option<Handle>,
     handles: &[Handle],
     names: &[u8],
     name: &str,
@@ -859,6 +863,7 @@ pub fn spawn(
         out_process: &mut process,
         startup: startup.as_ptr(),
         startup_len: u32::try_from(startup.len()).map_err(|_| Error::Invalid)?,
+        interp_vmo: interp.map_or(0, |h| h.0),
     };
     let pid = check(spawn_raw(&args as *const SpawnArgs as u64))?;
     Ok((pid, Handle(process)))

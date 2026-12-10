@@ -27,8 +27,8 @@
 use sumi_abi::{MSG_MAX_BYTES, MSG_MAX_HANDLES};
 use sumi_proto::dir::{OnOpen, Open, READ_DIR_MAX, ReadDir, ReadDirReply};
 use sumi_proto::file::{
-    GetVmo, GetVmoReply, READ_MAX, Read, ReadReply, SetSize, Stat, StatReply, Sync, WRITE_MAX,
-    Write, WriteReply,
+    GetSlice, GetSliceReply, GetVmo, GetVmoReply, READ_MAX, Read, ReadReply, SetSize, Stat,
+    StatReply, Sync, WRITE_MAX, Write, WriteReply,
 };
 use sumi_proto::header::{HEADER_LEN, Header, set_txid};
 use sumi_proto::{OK, Status, from_error, path};
@@ -280,6 +280,39 @@ pub(crate) fn get_vmo(conn: Handle) -> io::Result<(OwnedHandle, u64)> {
     match <[OwnedHandle; 1]>::try_from(got) {
         Ok([vmo]) => Ok((vmo, size)),
         Err(_) => Err(status_error(sumi_proto::BAD_MESSAGE)),
+    }
+}
+
+/// The memory object behind the file `conn` connects to, nothing copied, and the file's size
+/// (`GetSlice`, phase 7.7): from a server whose files are ranges of one read-only object
+/// (`sysfsd`, the system image). The handle can be read, mapped and mapped executable, and
+/// never written; a program started from it shares the file's pages. `(None, 0)` for an
+/// empty file, which has no object. A server that does not share its files answers
+/// `Unsupported`: from `/boot` [`get_vmo`] takes a copy then (`ramfsd` refuses that too).
+pub(crate) fn get_slice(conn: Handle) -> io::Result<(Option<OwnedHandle>, u64)> {
+    let mut request = [0u8; HEADER_LEN];
+    let n = GetSlice.encode(&mut request).map_err(status_error)?;
+    let mut reply = [0u8; HEADER_LEN + 8];
+    let mut handles = [Handle(0); MSG_MAX_HANDLES];
+    let (len, count) = call_with(
+        conn,
+        &mut request[..n],
+        None,
+        &mut reply,
+        &mut handles,
+        WAIT_FOREVER,
+    )?;
+    let mut got: Vec<OwnedHandle> = handles[..count]
+        .iter()
+        .map(|h| OwnedHandle::from_raw(h.0))
+        .collect();
+    let size = GetSliceReply::decode(&reply[..len])
+        .map_err(status_error)?
+        .size;
+    match (got.len(), size) {
+        (0, 0) => Ok((None, 0)),
+        (1, 1..) => Ok((got.pop(), size)),
+        _ => Err(status_error(sumi_proto::BAD_MESSAGE)),
     }
 }
 

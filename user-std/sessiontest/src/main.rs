@@ -228,17 +228,27 @@ fn run(out: &mut Out, words: &[&str]) {
         Ok(w) => w,
         Err(e) => return out.answer(&format!("FAILED: pipe: {e}")),
     };
-    let spawned = Command::new(program)
+    let mut command = Command::new(program);
+    // `stdfs` starts programs itself (its `sys_start` case): the session's job, as a shell
+    // gives it to what it runs (`std` gives a child no `job`).
+    if program == "stdfs"
+        && let Some(job) = startup::take("job")
+    {
+        command.handle("job", job);
+    }
+    let spawned = command
         .args(&words[1..])
         .stdin(Stdio::null())
         .stdout(writer)
         .stderr(stderr)
         .spawn();
+    // The command holds the pipe's write ends: without it the end of the output is the
+    // child's.
+    drop(command);
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => return out.answer(&format!("FAILED: {program}: {e}")),
     };
-    // The command holds the pipe's write ends no more: the end of the output is the child's.
     for line in BufReader::new(reader).lines() {
         match line {
             Ok(line) => out.answer(&format!("{program}  {line}")),

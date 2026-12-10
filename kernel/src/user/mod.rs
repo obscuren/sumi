@@ -51,6 +51,14 @@ pub static TEST_EXIT_ZERO_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_EXIT_ZERO_
 #[cfg(feature = "ktest")]
 pub static TEST_EXIT_ZERO_EXEC_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_EXIT_ZERO_EXEC_ELF"));
 
+/// Test fixture (`user/testprogs`): a stand-in for a run-time linker. Loaded as the second
+/// object of a program that names one, it checks what the kernel entered it with (ending
+/// with 61 to 64 if that is wrong, or with the number a test stored in the program's
+/// header) and jumps to the program; run as a plain program it ends with 70 if every
+/// register was zero, else 71.
+#[cfg(feature = "ktest")]
+pub static TEST_INTERP_STUB_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_INTERP_STUB_ELF"));
+
 /// Test fixture (`user/testprogs`): recurses through 4 MiB of its main stack, then exits
 /// with 0.
 #[cfg(feature = "ktest")]
@@ -430,10 +438,59 @@ pub fn init_bootstrap(
 /// Hooks for kernel tests into what no system call allows (ktest builds only).
 #[cfg(feature = "ktest")]
 pub mod test_hooks {
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+
     use sumi_abi::{Error, HARDWARE_AUTHORITY_RIGHTS, Handle, rights};
 
+    use crate::object::job::Job;
+    use crate::object::memory::MemoryObject;
     use crate::object::{Object, authority};
     use crate::user::process::Process;
+
+    /// `elf` as a file that names a run-time linker: its first program header that is no
+    /// segment (`PT_PHDR` in what Sumi's linker scripts make, which nothing at run time
+    /// reads) turned into a `PT_INTERP` header. The kernel reads only that there is one.
+    pub fn naming_a_linker(elf: &[u8]) -> Vec<u8> {
+        let mut elf = elf.to_vec();
+        let phoff = u64::from_le_bytes(elf[32..40].try_into().expect("8 bytes")) as usize;
+        let phnum = usize::from(u16::from_le_bytes([elf[56], elf[57]]));
+        let header = (0..phnum)
+            .map(|i| phoff + 56 * i)
+            .find(|&p| u32::from_le_bytes(elf[p..p + 4].try_into().expect("4 bytes")) != 1)
+            .expect("a header that is no PT_LOAD");
+        elf[header..header + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert!(
+            sumi_elf::parse(&elf).is_ok_and(|image| image.interp),
+            "the patched header"
+        );
+        elf
+    }
+
+    /// `elf` as a file of an image, as `sysfsd` hands out the files of the system image: a
+    /// slice (the file's whole pages) of an object charged to `holder` that holds it from
+    /// its page `skip` on, among other bytes (`0xee`) before and after. The object and the
+    /// slice.
+    pub fn image_file(
+        holder: &Arc<Job>,
+        elf: &[u8],
+        skip: u64,
+    ) -> (Arc<MemoryObject>, Arc<MemoryObject>) {
+        let pages = (elf.len() as u64).div_ceil(4096);
+        let image = MemoryObject::create(holder, (skip + pages + 1) * 4096).expect("room");
+        for page in 0..skip + pages + 1 {
+            image.write(page * 4096, &[0xee; 4096]).expect("in range");
+        }
+        // The file ends in zeros up to its last page's end, as in a tar archive.
+        image
+            .write(skip * 4096, &alloc::vec![0u8; (pages * 4096) as usize])
+            .expect("in range");
+        image.write(skip * 4096, elf).expect("in range");
+        let file = image
+            .slice(holder, skip * 4096, pages * 4096)
+            .expect("room for the slice");
+        (image, file)
+    }
 
     /// The hardware authority, with the rights init gets, for a test program's bootstrap.
     pub fn hardware_authority() -> (Object, u32) {

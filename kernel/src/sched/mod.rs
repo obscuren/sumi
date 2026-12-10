@@ -1770,11 +1770,11 @@ fn enqueue_new(t: Arc<Thread>, why: Placing) -> ThreadId {
     t.id
 }
 
-/// Where a new user thread enters ring 3, and its argument (in `rdi`).
+/// Where a new user thread enters ring 3, and its arguments (in `rdi`, `rsi` and `rdx`).
 struct UserEntry {
     rip: u64,
     rsp: u64,
-    arg: u64,
+    args: [u64; 3],
 }
 
 /// A user thread that has been made but not started: everything it needs is allocated and
@@ -1846,8 +1846,9 @@ impl Drop for UserThread {
 }
 
 /// Makes a thread that will run in `process` at `priority` (at most 31), entering ring 3 at
-/// `rip` with stack pointer `rsp`, `arg` in `rdi`, FS and GS base 0 and the default FPU state,
-/// without starting it. Everything is charged to the process's job before it is allocated: a
+/// `rip` with stack pointer `rsp`, `args` in `rdi`, `rsi` and `rdx` (every other
+/// general-purpose register 0), FS and GS base 0 and the default FPU state, without
+/// starting it. Everything is charged to the process's job before it is allocated: a
 /// unit of `Threads`, the kernel stack's frames and its share of the thread table (until it is
 /// reaped), and a charging scope of [`user_thread_headroom`] in which its heap objects are
 /// allocated for the job (held until each is freed). `None` if there is no memory or no room
@@ -1859,7 +1860,7 @@ pub fn new_user_thread(
     process: Arc<Process>,
     rip: u64,
     rsp: u64,
-    arg: u64,
+    args: [u64; 3],
     priority: u8,
 ) -> Option<UserThread> {
     assert!(
@@ -1874,7 +1875,7 @@ pub fn new_user_thread(
     ];
     heap::charging(&job, user_thread_headroom(), move || {
         let context = UserContext::new()?;
-        let entry = Box::into_raw(Box::new(UserEntry { rip, rsp, arg }));
+        let entry = Box::into_raw(Box::new(UserEntry { rip, rsp, args }));
         let parts = UserParts {
             process,
             live,
@@ -1913,7 +1914,11 @@ extern "C" fn user_thread_start(entry: usize) -> ! {
     finish_switch();
     // SAFETY: `new_user_thread` passes a pointer from `Box::into_raw`, and this runs once per
     // thread (which `start` consumed, so its `UserThread` will not free it).
-    let UserEntry { rip, rsp, arg } = *unsafe { Box::from_raw(entry as *mut UserEntry) };
+    let UserEntry {
+        rip,
+        rsp,
+        args: [rdi, rsi, rdx],
+    } = *unsafe { Box::from_raw(entry as *mut UserEntry) };
     // Its job suspended: it does not enter ring 3 until it resumes (a process started in a
     // suspended job, or in a job made below one, does not run).
     stop_if_suspended();
@@ -1924,7 +1929,7 @@ extern "C" fn user_thread_start(entry: usize) -> ! {
     // kernel stack top in the TSS and per-CPU data. `rip` and `rsp` are user addresses (below
     // `USER_TOP`: chosen by the loader, or checked by `thread_create`), so `iretq` faults, if
     // at all, in ring 3.
-    unsafe { syscall::enter_user(rip, rsp, arg) }
+    unsafe { syscall::enter_user(rip, rsp, rdi, rsi, rdx) }
 }
 
 /// Sets the running user thread's FS base to `base`, a user address (below `USER_TOP`): kept

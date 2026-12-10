@@ -161,12 +161,39 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 ///
 /// The listed handles move to the child all or nothing, as in [`SYS_CHANNEL_WRITE`]: on any
 /// error every one of them stays with the caller, under the same value; on success they leave
-/// the caller's table. Everything the child uses, the bootstrap message included, is charged
-/// to `args.job`.
+/// the caller's table. `args.elf_vmo` and `args.interp_vmo` name objects to load from and
+/// stay with the caller either way. Everything the child uses, the bootstrap message
+/// included, is charged to `args.job`, but for the pages it shares (below).
+///
+/// **The run-time linker** (phase 7.7). A file that names an interpreter (a `PT_INTERP`
+/// header) is loaded together with the object `args.interp_vmo`, its run-time linker, which
+/// the caller chose: the kernel does not read the path the header names. The linker is
+/// placed at a random base of its own ([`layout::INTERP_BASE`]) and the first thread starts
+/// at **the linker's** entry point. It must be a position-independent file that names no
+/// interpreter itself. Without `args.interp_vmo` such a file does not start; for a file
+/// that names no interpreter `args.interp_vmo` is not read.
+///
+/// **What the first thread is entered with.** Its stack pointer is the main stack's top
+/// (16-byte aligned, nothing on it), `rdi` is 0, and every other general-purpose register
+/// is 0 but two: with a run-time linker, `rsi` is the address of the program's ELF header in
+/// memory (the program's load base plus the address of the loaded segment that holds the
+/// file from its first byte; the program-header table is read from there) and `rdx` the
+/// program's entry point; without one both are 0. The kernel builds no auxiliary vector.
+///
+/// **Shared pages.** When the handle of an object (the program's or the linker's) holds
+/// [`rights::EXECUTE`] and [`rights::MAP`] (a file of the system image), every segment of
+/// that file that is not writable, takes as many bytes in memory as in the file and lies at
+/// the same offset within a page in both is mapped straight from the object's pages:
+/// nothing is copied, the pages are charged to nobody but the object's owner, and they are
+/// pages the child was loaded with, which no call of the child unmaps, replaces or makes
+/// writable. The first and last page of such a segment show the file's neighbouring bytes.
+/// Every other segment, and every segment of an object whose handle lacks either right, is
+/// copied into new pages charged to `args.job`.
 ///
 /// Errors, in this order: `Fault` if `args` is not readable; for `args.job` `BadHandle`,
 /// `WrongType` or `AccessDenied` (it needs [`rights::SPAWN`]); for `args.elf_vmo` the same
-/// (it needs [`rights::READ`]); `Invalid` if `nhandles` passes [`SPAWN_MAX_HANDLES`],
+/// (it needs [`rights::READ`]); for `args.interp_vmo`, unless it is 0, the same (it needs
+/// [`rights::READ`]); `Invalid` if `nhandles` passes [`SPAWN_MAX_HANDLES`],
 /// `names_len` passes [`SPAWN_NAMES_MAX`], `name_len` passes [`SPAWN_NAME_MAX`] or
 /// `names_len + startup_len` passes [`MSG_MAX_BYTES`]; `Fault` if
 /// `identity` is not null and not readable; for `identity.authority` `BadHandle`, `WrongType`
@@ -178,13 +205,19 @@ pub const SYS_VMO_UNMAP: u64 = 18;
 /// refuses, the names do not match the handles, or two
 /// handles have the same name (checked before any handle moves); for a
 /// listed handle `BadHandle`, `AccessDenied` (no
-/// [`rights::TRANSFER`]) or `Invalid` (listed twice); `Invalid` if `args.elf_vmo` is a
-/// physical object (device memory, which the kernel never reads); then, as they are met,
+/// [`rights::TRANSFER`]) or `Invalid` (listed twice); `Invalid` if `args.elf_vmo` or
+/// `args.interp_vmo` is a physical object (device memory, which the kernel never reads);
+/// then, as they are met,
 /// `NoMemory` if the job has no room for another process, `Invalid` if the image's ELF header
 /// is not a valid executable's, `NoMemory` if the job has no room for a buffer for the image's
 /// headers (the ELF header and program-header table, at most 64 KiB, charged to `args.job`
 /// while they are read), `Invalid` if those headers do not make a valid executable (or end
-/// past 64 KiB), `NoMemory` if the job has no room for the rest of the child (the kernel reads
+/// past 64 KiB), `Invalid` if the file names an interpreter and `args.interp_vmo` is 0, or
+/// the linker's file is not a valid position-independent executable without an interpreter
+/// of its own spanning at most [`layout::INTERP_SPAN_MAX`], or the program's headers lie in
+/// no loaded segment (the linker's headers are read as the program's, with its `NoMemory`;
+/// each of the three is logged with the child's name, since `Invalid` does not say which),
+/// `NoMemory` if the job has no room for the rest of the child (the kernel reads
 /// the image from the object as it loads it, never copying it whole), `Fault` if the start-up
 /// bytes stopped being readable since they were checked (another thread unmapped them),
 /// `Invalid` if the job (or a job above it) has been killed ([`SYS_JOB_KILL`]), `NoMemory` if
@@ -961,8 +994,9 @@ pub mod layout {
     // the thread stacks of each runtime, and the main stack. A random start is the zone's
     // base plus one of [`RANDOM_PAGES`] page offsets ([`random_start`]); the main stack's
     // top is counted down from its zone's end ([`stack_top`]). The kernel picks the image's
-    // base and the main stack's top when it loads a program; a runtime picks the others,
-    // each from 8 bytes of `SYS_RANDOM_GET` at the zone's first use.
+    // base, the main stack's top and, for a program with one, its run-time linker's base
+    // when it loads a program; a runtime picks the others, each from 8 bytes of
+    // `SYS_RANDOM_GET` at the zone's first use.
 
     /// How many page positions a random start has: 2^28, so 28 bits, over 1 TiB.
     pub const RANDOM_PAGES: u64 = 1 << 28;
@@ -977,8 +1011,16 @@ pub mod layout {
     /// base is `random_start(IMAGE_BASE, r)`.
     pub const IMAGE_BASE: u64 = 0x0000_0100_0000_0000;
     /// The most address space a position-independent image may span, from its load base to
-    /// the end of its last segment: the highest base plus this is still below [`HEAP_BASE`].
+    /// the end of its last segment: the highest base plus this is still below
+    /// [`INTERP_BASE`].
     pub const IMAGE_SPAN_MAX: u64 = 1 << 40;
+    /// The base of the zone a program's run-time linker is placed in (the second object of
+    /// [`SYS_SPAWN`](super::SYS_SPAWN), for a file that names one): its load base is
+    /// `random_start(INTERP_BASE, r)`, with a random number of its own, above every image.
+    pub const INTERP_BASE: u64 = 0x0000_0400_0000_0000;
+    /// The most address space a run-time linker may span, from its load base to the end of
+    /// its last segment.
+    pub const INTERP_SPAN_MAX: u64 = 1 << 30;
     /// The heap's zone: a runtime's heap grows up from `random_start(HEAP_BASE, r)` and never
     /// past [`HEAP_END`].
     pub const HEAP_BASE: u64 = 0x0000_1000_0000_0000;
@@ -1140,6 +1182,12 @@ pub const PORT_USER_PACKETS_MAX: usize = 4096;
 pub const TIMERS_PER_PROCESS: usize = 1024;
 /// Longest process name, and longest name of a bootstrap handle, in bytes.
 pub const SPAWN_NAME_MAX: usize = 32;
+/// The one run-time linker Sumi has (musl's `libc.so` under the name C programs carry in
+/// their `PT_INTERP` header), as a path in the system image. Whoever starts a program whose
+/// file names an interpreter (`std`'s `Command`) accepts this path and no other, opens it
+/// through its own view and passes the file as [`SpawnArgs::interp_vmo`]. The kernel never
+/// reads a path.
+pub const INTERP_PATH: &str = "/sys/lib/ld-musl-x86_64.so.1";
 
 /// Whether `spawn` takes `name` as a process name (its length is checked apart): it may hold
 /// no C0 control (U+0000–001F, so no newline or ESC), no DEL (U+007F), no C1 control
@@ -1397,6 +1445,10 @@ pub struct SpawnArgs {
     /// environment and `/`).
     pub startup: *const u8,
     pub startup_len: u32,
+    /// 0: none. Otherwise a memory object holding the run-time linker of a program whose
+    /// file names one (a `PT_INTERP` header), its ELF image from offset 0; needs
+    /// [`rights::READ`]. Ignored for a program whose file names none.
+    pub interp_vmo: u64,
 }
 
 impl SpawnArgs {
@@ -1427,6 +1479,7 @@ impl SpawnArgs {
             out_process: u64_at(offset_of!(SpawnArgs, out_process)) as usize as *mut u64,
             startup: u64_at(offset_of!(SpawnArgs, startup)) as usize as *const u8,
             startup_len: u32_at(offset_of!(SpawnArgs, startup_len)),
+            interp_vmo: u64_at(offset_of!(SpawnArgs, interp_vmo)),
         }
     }
 }
@@ -2847,9 +2900,14 @@ mod tests {
     }
 
     #[test]
+    fn interp_path_is_the_one_path() {
+        assert_eq!(INTERP_PATH, "/sys/lib/ld-musl-x86_64.so.1");
+    }
+
+    #[test]
     fn spawn_args_layout_is_stable() {
         use core::mem::{align_of, offset_of, size_of};
-        assert_eq!((size_of::<SpawnArgs>(), align_of::<SpawnArgs>()), (96, 8));
+        assert_eq!((size_of::<SpawnArgs>(), align_of::<SpawnArgs>()), (104, 8));
         assert_eq!(
             [
                 offset_of!(SpawnArgs, job),
@@ -2864,8 +2922,9 @@ mod tests {
                 offset_of!(SpawnArgs, out_process),
                 offset_of!(SpawnArgs, startup),
                 offset_of!(SpawnArgs, startup_len),
+                offset_of!(SpawnArgs, interp_vmo),
             ],
-            [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88]
+            [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96]
         );
         assert_eq!(
             (size_of::<SpawnIdentity>(), align_of::<SpawnIdentity>()),
@@ -2898,10 +2957,11 @@ mod tests {
             out_process: 0xaaaa_aaaa_aaaa_aaa0 as *mut u64,
             startup: 0xbbbb_bbbb_bbbb_bbbb as *const u8,
             startup_len: 0xcccc_cccc,
+            interp_vmo: 0xdddd_dddd_dddd_dddd,
         };
         // The image user space would pass: each field stored where the compiler places it,
         // the padding left zero.
-        let mut bytes = [0u8; 96];
+        let mut bytes = [0u8; 104];
         let p = bytes.as_mut_ptr().cast::<SpawnArgs>();
         // SAFETY: `bytes` has room for a `SpawnArgs`; each write stores one field at its offset
         // inside it, unaligned.
@@ -2918,6 +2978,7 @@ mod tests {
             (&raw mut (*p).out_process).write_unaligned(args.out_process);
             (&raw mut (*p).startup).write_unaligned(args.startup);
             (&raw mut (*p).startup_len).write_unaligned(args.startup_len);
+            (&raw mut (*p).interp_vmo).write_unaligned(args.interp_vmo);
         }
         let back = SpawnArgs::from_bytes(&bytes);
         assert_eq!(
@@ -2927,7 +2988,8 @@ mod tests {
                 back.nhandles,
                 back.names_len,
                 back.name_len,
-                back.startup_len
+                back.startup_len,
+                back.interp_vmo
             ),
             (
                 args.job,
@@ -2935,7 +2997,8 @@ mod tests {
                 args.nhandles,
                 args.names_len,
                 args.name_len,
-                args.startup_len
+                args.startup_len,
+                args.interp_vmo
             )
         );
         assert_eq!(
@@ -3143,9 +3206,15 @@ mod tests {
         use layout::*;
         const TIB: u64 = 1 << 40;
         // The zones in address order, each ending where the next begins or before.
+        // The image's zone and the run-time linker's end where the highest random start
+        // plus the largest span ends.
+        let image_end = IMAGE_BASE + RANDOM_PAGES * 4096 + IMAGE_SPAN_MAX;
+        let interp_end = INTERP_BASE + RANDOM_PAGES * 4096 + INTERP_SPAN_MAX;
+        assert_eq!((image_end, INTERP_BASE), (3 * TIB, 4 * TIB));
         let zones = [
             (0, EXEC_END),
-            (IMAGE_BASE, HEAP_BASE),
+            (IMAGE_BASE, image_end),
+            (INTERP_BASE, interp_end),
             (HEAP_BASE, HEAP_END),
             (VM_BASE, VM_END),
             (OLD_FIXED, OLD_FIXED_END),
@@ -3167,7 +3236,17 @@ mod tests {
         let top = RANDOM_PAGES - 1;
         assert_eq!(random_start(IMAGE_BASE, 0), IMAGE_BASE);
         assert_eq!(random_start(IMAGE_BASE, top), IMAGE_BASE + TIB - 4096);
-        assert!(random_start(IMAGE_BASE, top) + IMAGE_SPAN_MAX <= HEAP_BASE);
+        assert!(random_start(IMAGE_BASE, top) + IMAGE_SPAN_MAX <= image_end);
+        // A run-time linker: its largest span, in a zone of its own above every image, so
+        // a program and its linker never meet wherever the two numbers fall.
+        assert_eq!(INTERP_BASE, 0x0000_0400_0000_0000);
+        assert_eq!(INTERP_SPAN_MAX, 1 << 30);
+        assert_eq!(random_start(INTERP_BASE, 0), INTERP_BASE);
+        assert!(random_start(INTERP_BASE, top) + INTERP_SPAN_MAX <= interp_end);
+        assert!(interp_end <= HEAP_BASE);
+        for r in [u64::MAX, 1 << 63, RANDOM_PAGES, RANDOM_PAGES + 1] {
+            assert!((INTERP_BASE..interp_end).contains(&random_start(INTERP_BASE, r)));
+        }
         // The heap, the mappings and the thread stacks: at least 7 TiB left to grow into.
         for (base, end) in [
             (HEAP_BASE, HEAP_END),

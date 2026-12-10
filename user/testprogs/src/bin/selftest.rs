@@ -430,6 +430,7 @@ fn narrowing(env: &Env) -> Result<(), String> {
     let spawned = spawn(
         job,
         elf,
+        None,
         &[log, narrowed, theirs],
         b"debug_log\0ns\0report\0",
         "nschild",
@@ -544,7 +545,8 @@ fn startup_round_named(
         return Err("no job, channel or log for startup_child".to_string());
     };
     let handles = [log, theirs];
-    let spawn_with = |bytes: &[u8]| spawn(job, elf, &handles, STARTUP_NAMES, name, None, bytes);
+    let spawn_with =
+        |bytes: &[u8]| spawn(job, elf, None, &handles, STARTUP_NAMES, name, None, bytes);
     if let Some(over) = over {
         let refused = spawn_with(over);
         if refused.map(|_| ()) != Err(Error::Invalid) {
@@ -628,7 +630,7 @@ fn std_hello(env: &Env, name: &str, startup: &[u8]) -> Result<(), String> {
         close(&[elf]);
         return Err("no job or log for hello-std".to_string());
     };
-    let spawned = spawn(job, elf, &[log], b"debug_log\0", name, None, startup);
+    let spawned = spawn(job, elf, None, &[log], b"debug_log\0", name, None, startup);
     close(&[elf]);
     let process = match spawned {
         Ok((_, p)) => p,
@@ -714,7 +716,7 @@ fn std_start_out_of_memory(env: &Env) -> Result<(), String> {
             };
             let job = job_create(env.job, &limits, 0)
                 .map_err(|e| format!("job_create at {frames} frames: {e:?}"))?;
-            let process = match spawn(job, elf, &[], b"", "hellostdoom", None, &startup) {
+            let process = match spawn(job, elf, None, &[], b"", "hellostdoom", None, &startup) {
                 Ok((_, p)) => p,
                 Err(Error::NoMemory) => {
                     close(&[job]);
@@ -856,6 +858,7 @@ impl Opener {
         match spawn(
             job,
             elf,
+            None,
             &[log, view, theirs],
             b"debug_log\0ns\0report\0",
             "opener",

@@ -1161,7 +1161,6 @@ impl AddressSpace {
     /// loader's, so that no range call replaces, unmaps or cuts it, and `vmo_unmap` does
     /// not take it (invariant M13). The range must be free. Errors as
     /// [`map_range`](Self::map_range) without `replace`.
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // the loader's, from its shared segments on
     pub fn map_loaded(
         &mut self,
         start: u64,

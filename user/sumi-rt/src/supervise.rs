@@ -316,6 +316,7 @@ pub fn start_child(
     let spawned = spawn(
         made.leaf.unwrap_or(job),
         elf,
+        None,
         &boot.handles,
         &boot.names,
         &node.name,

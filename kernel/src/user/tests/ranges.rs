@@ -19,8 +19,12 @@ use crate::object::job::{Job, LiveJob};
 use crate::object::memory::{self, MemoryObject};
 use crate::object::{DEBUG_LOG_RIGHTS, JOB_RIGHTS, Object};
 use crate::sched::ExitStatus;
-use crate::user::process::Process;
-use crate::user::{TEST_RANGE_RACE_ELF, TEST_RANGE_RULES_ELF, sysimage};
+use crate::user::loader::Image;
+use crate::user::process::{self, Process};
+use crate::user::test_hooks::{image_file, naming_a_linker};
+use crate::user::{
+    TEST_INTERP_STUB_ELF, TEST_RANGE_RACE_ELF, TEST_RANGE_RULES_ELF, TEST_SPIN_ELF, sysimage,
+};
 
 const PAGE: u64 = 4096;
 /// Where `range_rules` and `range_race` map (their `A` and `B`).
@@ -79,13 +83,14 @@ fn run_part(job: &LiveJob, part: &str, own_job: bool) -> (Option<ExitStatus>, St
     (result.flatten(), log)
 }
 
-/// Starts the part `part` of `range_rules` in `job` with a channel to the test (`ctl`) and
-/// `objects`, each a memory object with its rights and its name; the process and our end.
-fn start_part(
+/// The bootstrap of the part `part` of `range_rules`: the debug log, a channel to the test
+/// (`ctl`, made in `job`) and `objects`, each a memory object with its rights and its name.
+/// Our end of the channel, the handles and their names.
+fn part_bootstrap(
     job: &Arc<Job>,
     part: &str,
     objects: &[(&Arc<MemoryObject>, u32, &str)],
-) -> (Arc<Process>, Arc<End>) {
+) -> (Arc<End>, Vec<(Object, u32)>, Vec<u8>) {
     let (ours, theirs) = channel::create(job).expect("room for a channel");
     let mut names = b"debug_log\0ctl\0".to_vec();
     let mut handles = alloc::vec![
@@ -101,6 +106,17 @@ fn start_part(
     handles.push((Object::DebugLog, DEBUG_LOG_RIGHTS));
     names.extend_from_slice(part.as_bytes());
     names.push(0);
+    (ours, handles, names)
+}
+
+/// Starts the part `part` of `range_rules` in `job` with a channel to the test (`ctl`) and
+/// `objects`, each a memory object with its rights and its name; the process and our end.
+fn start_part(
+    job: &Arc<Job>,
+    part: &str,
+    objects: &[(&Arc<MemoryObject>, u32, &str)],
+) -> (Arc<Process>, Arc<End>) {
+    let (ours, handles, names) = part_bootstrap(job, part, objects);
     let process = start_with(job, TEST_RANGE_RULES_ELF, "range_rules", handles, &names);
     (process, ours)
 }
@@ -441,11 +457,11 @@ ktest!(on_touch_never_split, {
 
 ktest!(loader_record_is_a_loader_page, {
     // Amendment A1: pages the loader maps from an object, with a record of their own (a
-    // program's shared text and read-only data, from phase 7.7's Task 5 on), are pages the
+    // program's shared text and read-only data, since phase 7.7's Task 5), are pages the
     // program was loaded with to every call: `vmo_map_range` with or without `MAP_REPLACE`,
     // `vm_unmap` and `vmo_unmap` are `Invalid` and change nothing, `vm_protect` is 0 and
     // changes nothing, and the record is never cut (checks from 1100). The test maps them
-    // here as the loader will (`AddressSpace::map_loaded`), while the program waits.
+    // here as the loader does (`AddressSpace::map_loaded`), while the program waits.
     const L: u64 = 0x5000_0000;
     const LX: u64 = 0x6000_0000;
     let job = child_job();
@@ -481,6 +497,180 @@ ktest!(loader_record_is_a_loader_page, {
     assert_held(&process);
     drop((process, ctl, data, code));
     assert_eq!(job.usage(), JobLimits::default());
+});
+
+/// How many segments of the program file `elf` the loader shares when it may, and how many
+/// pages they take.
+fn shareable(elf: &[u8]) -> (usize, u64) {
+    let image = sumi_elf::parse(elf).expect("a program file");
+    let shared = image
+        .segments
+        .iter()
+        .filter(|s| !s.writable && s.filesz == s.memsz && s.file_offset % PAGE == s.vaddr % PAGE);
+    let pages = |s: &sumi_elf::Segment| (s.vaddr % PAGE + s.memsz).div_ceil(PAGE);
+    (shared.clone().count(), shared.map(pages).sum())
+}
+
+/// Whether `frame` is a page of `object`.
+fn page_of(object: &MemoryObject, frame: x86_64::PhysAddr) -> bool {
+    (0..object.page_count()).any(|page| object.frame(page) == frame)
+}
+
+ktest!(shared_text_never_writable, {
+    // Plan 7.7 Review Focus 4, through the real loader (amendment A1): `range_rules` is
+    // started from a file of an image, as `spawn` starts a program whose handle has
+    // `EXECUTE` and `MAP`, so its code and its read-only data are the file's own pages.
+    // To the program they are pages it was loaded with: `vmo_map_range` with or without
+    // `MAP_REPLACE` (by a second executable page too), `vm_unmap` and `vmo_unmap` are
+    // `Invalid` and change nothing, `vm_protect` is 0 and changes nothing (checks from
+    // 1200). The page tables and the file's counts are read here, before and after.
+    let job = child_job();
+    let holder = child_job();
+    let (image, file) = image_file(&holder, TEST_RANGE_RULES_ELF, 2);
+    let (records, _) = shareable(TEST_RANGE_RULES_ELF);
+    assert!(records >= 2, "code and read-only data");
+    let code = code_object(&job, 2);
+    let (ctl, handles, names) =
+        part_bootstrap(&job, "own_text", &[(&code, SYSIMAGE_RIGHTS, "code")]);
+    let source = Image {
+        object: &file,
+        share: true,
+    };
+    let (_, process) = process::spawn_linked(&job, &source, None, "range_rules", handles, &names)
+        .expect("the program loads");
+    let place = receive(&ctl).unwrap_or_else(|| {
+        panic!(
+            "range_rules did not say where it is: it ended with {:?}",
+            ended(&process)
+        )
+    });
+    let (text, constant) = place.split_at(8);
+    let text = u64::from_le_bytes(text.try_into().expect("8 bytes"));
+    let constant = u64::from_le_bytes(constant.try_into().expect("8 bytes"));
+    let read = USER | PageTableFlags::NO_EXECUTE;
+    let seen = PageTableFlags::PRESENT
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_EXECUTE;
+    let check = || {
+        // Each is a page of the file (so of the image), never writable; the code alone is
+        // executable.
+        let (frame, flags) = mapped_at(&process, text).expect("its code is mapped");
+        assert!(page_of(&file, frame) && page_of(&image, frame), "{text:#x}");
+        assert_eq!(flags & seen, USER, "{text:#x}");
+        let (frame, flags) = mapped_at(&process, constant).expect("its data is mapped");
+        assert!(page_of(&file, frame), "{constant:#x}");
+        assert_eq!(flags & seen, read, "{constant:#x}");
+        // One record a shared segment, as the loader made them: none cut, none counted
+        // anew, none writable.
+        assert_eq!((file.mappings(), file.writable()), (records, 0));
+        assert_eq!((image.mappings(), image.writable()), (records, 0));
+    };
+    check();
+    let before = (mapped_at(&process, text), mapped_at(&process, constant));
+    send(&ctl, b"go");
+    said(&ctl, b"done", &process);
+    check();
+    assert_eq!(
+        (mapped_at(&process, text), mapped_at(&process, constant)),
+        before
+    );
+    // The file's bytes are as they were.
+    let mut bytes = alloc::vec![0u8; TEST_RANGE_RULES_ELF.len()];
+    file.read(0, &mut bytes).expect("in range");
+    assert!(bytes == TEST_RANGE_RULES_ELF);
+    send(&ctl, b"end");
+    assert_held(&process);
+    drop((process, ctl, code));
+    assert_eq!((file.mappings(), image.mappings()), (0, 0));
+    assert_eq!(job.usage(), JobLimits::default());
+});
+
+ktest!(copied_without_execute, {
+    // Whether `spawn` shares a file's pages is the handle's to say: only one with
+    // `EXECUTE` and `MAP` (a file of the system image) is mapped in place; without either
+    // right every byte is copied, as before. For a program with a run-time linker each of
+    // the two handles decides for its own file. `range_rules` starts the child through
+    // the system call (checks from 1300) and holds it while the counts are read here.
+    let holder = child_job();
+    let (_spin_image, spin) = image_file(&holder, TEST_SPIN_ELF, 2);
+    let linked = naming_a_linker(TEST_SPIN_ELF);
+    let (_linked_image, linked) = image_file(&holder, &linked, 1);
+    let (_stub_image, stub) = image_file(&holder, TEST_INTERP_STUB_ELF, 3);
+    let (spin_records, _) = shareable(TEST_SPIN_ELF);
+    let (stub_records, _) = shareable(TEST_INTERP_STUB_ELF);
+    assert!(spin_records >= 2 && stub_records >= 2);
+    let shared = VMO_SLICE_RIGHTS;
+    let no_execute = shared & !rights::EXECUTE;
+    let no_map = shared & !rights::MAP;
+    // Starts `elf` (with `interp`) through `range_rules`, each handle with its rights;
+    // the records on each file while the child runs, and the frames of the child's job.
+    let run = |elf: (&Arc<MemoryObject>, u32), interp: Option<(&Arc<MemoryObject>, u32)>| {
+        let job = child_job();
+        let mut objects = alloc::vec![(elf.0, elf.1, "elf")];
+        if let Some((object, rights)) = interp {
+            objects.push((object, rights, "interp"));
+        }
+        let (ctl, mut handles, mut names) = part_bootstrap(&job, "spawns", &objects);
+        handles.push((Object::Job(job.clone()), JOB_RIGHTS));
+        names.extend_from_slice(b"job\0");
+        let process = start_with(&job, TEST_RANGE_RULES_ELF, "range_rules", handles, &names);
+        said(&ctl, b"spawned", &process);
+        assert_eq!(job.pids().len(), 2, "range_rules and its child");
+        let counts = (
+            elf.0.mappings(),
+            interp.map_or(0, |(object, _)| object.mappings()),
+        );
+        assert_eq!((elf.0.writable(), stub.writable()), (0, 0));
+        let frames = job.usage().frames;
+        send(&ctl, b"end");
+        assert_held(&process);
+        drop((process, ctl));
+        assert_eq!(job.usage(), JobLimits::default());
+        (counts, frames)
+    };
+    let ((with, _), frames_shared) = run((&spin, shared), None);
+    assert_eq!(with, spin_records, "EXECUTE and MAP: shared");
+    let ((without, _), frames_copied) = run((&spin, no_execute), None);
+    assert_eq!(without, 0, "no EXECUTE: copied");
+    assert_eq!(run((&spin, no_map), None).0, (0, 0), "no MAP: copied");
+    assert_eq!(
+        run((&spin, rights::READ | rights::DUPLICATE), None).0,
+        (0, 0),
+        "READ alone: copied"
+    );
+    // Fewer frames for the job when the pages are shared (up to three page tables apart:
+    // the two children lie at different random places).
+    let (_, pages) = shareable(TEST_SPIN_ELF);
+    assert!(
+        frames_shared + pages <= frames_copied + 3,
+        "{frames_shared} frames shared, {frames_copied} copied, {pages} pages"
+    );
+    // A program and its run-time linker: each handle for its own file.
+    assert_eq!(
+        run((&linked, shared), Some((&stub, shared))).0,
+        (spin_records, stub_records)
+    );
+    assert_eq!(
+        run((&linked, no_execute), Some((&stub, shared))).0,
+        (0, stub_records)
+    );
+    assert_eq!(
+        run((&linked, shared), Some((&stub, no_map))).0,
+        (spin_records, 0)
+    );
+    assert_eq!(
+        run((&linked, no_execute), Some((&stub, no_execute))).0,
+        (0, 0)
+    );
+    // A linker handed to a program that names none is not loaded at all.
+    assert_eq!(
+        run((&spin, shared), Some((&stub, shared))).0,
+        (spin_records, 0)
+    );
+    drop((spin, linked, stub));
+    drop((_spin_image, _linked_image, _stub_image));
+    assert_eq!(holder.usage(), JobLimits::default());
 });
 
 /// Runs `range_race` in `mode` in `job`, with `job` as its own job; how it ended and what

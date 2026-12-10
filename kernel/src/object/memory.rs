@@ -495,6 +495,15 @@ impl MemoryObject {
         })
     }
 
+    /// Whether every page of it is a frame of RAM that is there for the object's whole
+    /// life: an object with frames of its own, or a slice of one. Not a fill-on-touch
+    /// object (its pages come and go), not device memory. Only such an object's pages does
+    /// the loader map into a program in place of a copy of them (`user::loader`).
+    pub fn has_all_frames(&self) -> bool {
+        // A slice's parent is always an object with frames of its own ([`slice`](Self::slice)).
+        matches!(self.kind, Kind::Paged(_) | Kind::Slice { .. })
+    }
+
     /// Whether it is a slice of another object (see the module docs).
     pub fn is_slice(&self) -> bool {
         matches!(self.kind, Kind::Slice { .. })

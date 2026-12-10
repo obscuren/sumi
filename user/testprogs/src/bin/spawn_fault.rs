@@ -50,6 +50,7 @@ fn main() -> i64 {
         out_process: UNMAPPED as *mut u64,
         startup: core::ptr::null(),
         startup_len: 0,
+        interp_vmo: 0,
     };
     check!(
         1,
