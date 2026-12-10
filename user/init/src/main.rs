@@ -27,6 +27,12 @@
 //! 6. Starts its direct children in config order (`sumi_rt::supervise`, never escalating),
 //!    then runs its loop on one port: `/boot` requests, children's exits, `nsd`'s exit and the
 //!    restart timer.
+//! 7. Watches the whole machine's use (phase 7.8 Task 1, pre-flight A7): every
+//!    [`USAGE_LOOK_NS`] it reads the root job's usage and cap, and logs
+//!    `root job uses <u> of its <l> frames, <f> free` the first time and whenever the usage
+//!    moved by [`USAGE_STEP_FRAMES`] or more since the last line. The root job counts every
+//!    job, so this is what the boot and the sessions take; the boot modules are not in it (no
+//!    job pays for them: their size lowers `<l>`, the cap the kernel sets at boot).
 //!
 //! Exit codes (it returns only if it cannot go on): 1 a bootstrap handle is missing; 2 the
 //! ramdisk cannot be mapped; 3 no port, job, timer or `/boot` server; 4 the port failed.
@@ -47,9 +53,9 @@ use sumi_rt::serve::{Handler, OpenRequest, Reply, Server};
 use sumi_rt::supervise::{Children, Ctx, How};
 use sumi_rt::{
     Error, Handle, JOB_NEW_APP, JobLimits, MsgInfo, Packet, SIG_EXITED, WAIT_FOREVER, bootstrap,
-    channel_create, debug_format, debug_write, file, handle_close, handle_duplicate, job_create,
-    job_info, job_kill, job_usage, port_create, port_wait, process_status, rights, spawn, vm,
-    vmo_create, vmo_read, vmo_write, wait_async,
+    channel_create, clock_get, debug_format, debug_write, file, handle_close, handle_duplicate,
+    job_create, job_info, job_kill, job_usage, port_create, port_wait, process_status, rights,
+    spawn, vm, vmo_create, vmo_read, vmo_write, wait_async,
 };
 
 const PAGE: u64 = 4096;
@@ -261,6 +267,57 @@ fn private(archive: &Archive, node: &str) -> Result<Vec<(String, Handle)>, Error
         }
     }
     Ok(out)
+}
+
+/// How often `init` looks at the root job's usage (see the module docs, 7).
+const USAGE_LOOK_NS: u64 = 2_000_000_000;
+/// The least move of the root job's usage, in frames (1 MiB), that `init` logs again.
+const USAGE_STEP_FRAMES: u64 = 256;
+
+/// The root job's usage as `init` last logged it, and when it looks next (see the module
+/// docs, 7).
+struct UsageWatch {
+    root: Handle,
+    logged: Option<u64>,
+    next: u64,
+}
+
+impl UsageWatch {
+    fn new(root: Handle) -> Self {
+        UsageWatch {
+            root,
+            logged: None,
+            next: clock_get(),
+        }
+    }
+
+    /// Looks if it is time: logs the usage the first time and whenever it moved by
+    /// [`USAGE_STEP_FRAMES`] or more. A refused read logs nothing (the handle has `MANAGE`).
+    fn look(&mut self, log: Handle) {
+        let now = clock_get();
+        if now < self.next {
+            return;
+        }
+        self.next = now.saturating_add(USAGE_LOOK_NS);
+        let (Ok(caps), Ok(used)) = (job_info(self.root), job_usage(self.root)) else {
+            return;
+        };
+        let moved = self
+            .logged
+            .is_none_or(|last| last.abs_diff(used.frames) >= USAGE_STEP_FRAMES);
+        if moved {
+            self.logged = Some(used.frames);
+            let _ = debug_format(
+                log,
+                format_args!(
+                    "root job uses {} of its {} frames, {} free",
+                    used.frames,
+                    caps.frames,
+                    caps.frames.saturating_sub(used.frames)
+                ),
+            );
+        }
+    }
 }
 
 /// The `system` job's limits (hardening spec §4.3): frames and kernel bytes capped at what the
@@ -481,9 +538,13 @@ fn main() -> i64 {
     // `init` never escalates.
     let _ = children.start(&ctx);
 
+    let mut usage = UsageWatch::new(root);
     loop {
-        let packet: Packet = match port_wait(port, WAIT_FOREVER) {
+        usage.look(log);
+        let packet: Packet = match port_wait(port, usage.next) {
             Ok(p) => p,
+            // Time to look at the root job's usage again (at the loop's top).
+            Err(Error::TimedOut) => continue,
             // A port that fails once fails every time: nothing can be supervised any more.
             Err(e) => {
                 let _ = debug_format(log, format_args!("port_wait failed: {e:?}; system stopped"));

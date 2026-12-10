@@ -532,6 +532,13 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        bin: "frozen_rules",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_FROZEN_RULES_ELF"),
+        place: None,
+    },
+    Program {
+        package: "testprogs",
         bin: "range_rules",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_RANGE_RULES_ELF"),

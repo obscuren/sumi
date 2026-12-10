@@ -527,7 +527,7 @@ ktest!(slice_charges_its_record, {
 
 ktest!(sysimage_handle_rights, {
     // The system image (invariants B2, B3, M6): the bootloader loaded its module, the
-    // kernel's object holds a copy of it, and `init` gets it as `sysimage` with exactly
+    // kernel's object holds its bytes (its own frames, phase 7.8), and `init` gets it as `sysimage` with exactly
     // `SYSIMAGE_RIGHTS`: the one handle the kernel makes with EXECUTE, and never WRITE.
     let module = sysimage_module().expect("the system image module is loaded");
     let image = sysimage();
