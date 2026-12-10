@@ -43,6 +43,30 @@ impl Drop for TtyModeGuard {
     }
 }
 
+/// Saves the console job's modes on creation and sets them again on drop (Sumi: the
+/// program's console terminal, `std::os::sumi::terminal::current()`; `None` without one)
+#[cfg(target_os = "sumi")]
+pub(crate) struct TtyModeGuard {
+    terminal: &'static std::os::sumi::terminal::Terminal,
+    modes: std::os::sumi::terminal::Modes,
+}
+
+#[cfg(target_os = "sumi")]
+impl TtyModeGuard {
+    pub fn save() -> Option<Self> {
+        let terminal = std::os::sumi::terminal::current()?;
+        let modes = terminal.modes().ok()?;
+        Some(Self { terminal, modes })
+    }
+}
+
+#[cfg(target_os = "sumi")]
+impl Drop for TtyModeGuard {
+    fn drop(&mut self) {
+        let _ = self.terminal.set_modes(self.modes);
+    }
+}
+
 /// Saves the console input mode on creation and writes it back on drop
 #[cfg(windows)]
 pub(crate) struct TtyModeGuard {

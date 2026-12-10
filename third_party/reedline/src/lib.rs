@@ -269,6 +269,8 @@
 //!
 //! - [rustyline](https://crates.io/crates/rustyline)
 //!
+// Sumi: `std::os::sumi` (the console terminal) is unstable.
+#![cfg_attr(target_os = "sumi", feature(sumi_ext))]
 #![warn(rustdoc::missing_crate_level_docs)]
 #![warn(missing_docs)]
 // #![deny(warnings)]

@@ -204,28 +204,6 @@ version = "1.13.3"
 [dependencies.unicode-width]
 version = "0.2"
 
-[dev-dependencies.gethostname]
-version = "1.1.0"
-
-[dev-dependencies.jiff]
-version = "0.2.38"
-
-[dev-dependencies.pretty_assertions]
-version = "1.4.0"
-
-[dev-dependencies.rstest]
-version = "0.26.1"
-default-features = false
-
-[dev-dependencies.serde_json]
-version = "1.0"
-
-[dev-dependencies.tempfile]
-version = "3.3.0"
-
-[dev-dependencies.vt100]
-version = "0.16.2"
-
 [target.'cfg(target_os = "android")'.dependencies.fd-lock]
 version = "4.0.4"
 
@@ -239,3 +217,7 @@ default-features = false
 
 [target."cfg(windows)".dependencies.crossterm_winapi]
 version = "0.9.1"
+
+# Sumi: `target_os = "sumi"` is the custom target's; the host's `rustc` does not know the value.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("sumi"))'] }
