@@ -1544,6 +1544,13 @@ const LOGIN_BOOT: &[qemu::Step] = &[
     qemu::Step::Expect {
         tag: "checker",
         text: "stdfs  all passed",
+    // The 7.7 fix wave (the owner's ruling R1 for whole programs, invariant P11): `ramfsd`
+    // hands out no memory object of a file a session wrote (`GetSlice` and `GetVmo` are
+    // `UNSUPPORTED`), so `Command` starts no program from `/tmp`.
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "stdfs  tmp_gives_no_object passed",
+    },
     },
     // Review Focus 3 `fake_prompt_has_no_mark`: a fake prompt in front, away and back.
     qemu::Step::Type("fake\n"),

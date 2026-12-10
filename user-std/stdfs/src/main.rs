@@ -42,6 +42,13 @@
 //!   `GetSlice`s, every handle kept, are all answered (pre-flight amendment A5: the server
 //!   holds one slice a file). `GetSlice` on `/boot/etc/console.conf`, on a file of `/tmp`
 //!   and on the directory `/sys/etc` is `UNSUPPORTED`.
+//! - `tmp_gives_no_object` (the 7.7 fix wave; invariant P11, the owner's ruling R1 for whole
+//!   programs): a copy of a real program (`/bin/chello`) written to `/tmp` and made
+//!   executable is a file whose server hands out no memory object of it: `GetSlice` and
+//!   `GetVmo` (with a quota that would pay for the copy) are both `UNSUPPORTED`, and so
+//!   `Command` cannot start it (`Unsupported`). The kernel itself would run any readable
+//!   object handed to `spawn`: that `ramfsd` gives none is all that keeps a session from
+//!   starting a program it wrote.
 //! - `sys_start` (phase 7.7 Task 5, invariant M6): `Command::new("/bin/id")` starts a program
 //!   of the system image from its file itself (`GetSlice`: the kernel maps its code in place)
 //!   and it runs as this session's user (`uid=1000(test) …`); `Command::new("id")` finds the
@@ -76,7 +83,10 @@ use sumi_abi::{Error, MAP_EXEC, MAP_WRITE};
 use sumi_proto::file::StatReply;
 use sumi_proto::{Status, UNSUPPORTED, kind};
 use sumi_rt::supervise::StatusName;
-use sumi_rt::{Handle, deadline_after, file, handle_close, job_usage, ns, vm, vmo_read, vmo_write};
+use sumi_rt::{
+    Handle, deadline_after, file, handle_close, job_usage, ns, quota_create, vm, vmo_read,
+    vmo_write,
+};
 
 const HOME: &str = "/home/test";
 const TEST_UID: u32 = 1000;
@@ -95,6 +105,7 @@ const CASES: &[Case] = &[
     ("sys_read_only", sys_read_only),
     ("sys_ids", sys_ids),
     ("sys_slice", sys_slice),
+    ("tmp_gives_no_object", tmp_gives_no_object),
     ("sys_start", sys_start),
 ];
 
@@ -610,6 +621,54 @@ fn sys_slice() -> Result<(), String> {
         "remove /tmp/stdfs.slice",
     )?;
     refused
+}
+
+/// What `GetSlice` or `GetVmo` (`what`) answered for a file of `/tmp`: only `UNSUPPORTED`
+/// passes.
+fn no_object(what: &str, got: Result<Option<Handle>, Status>) -> Result<(), String> {
+    match got {
+        Err(UNSUPPORTED) => Ok(()),
+        Ok(object) => {
+            close(object.as_slice());
+            Err(format!("{what} on a file of /tmp gave an object"))
+        }
+        Err(s) => Err(format!("{what} on a file of /tmp: {}", StatusName(s))),
+    }
+}
+
+fn tmp_gives_no_object() -> Result<(), String> {
+    const COPY: &str = "/tmp/stdfs.prog";
+    // A real program, where the session may write, and executable.
+    let program = ok(fs::read("/bin/chello"), "read /bin/chello")?;
+    ok(fs::write(COPY, &program), "write the copy")?;
+    let checked = (|| {
+        ok(
+            fs::set_permissions(COPY, fs::Permissions::from_mode(0o755)),
+            "make the copy executable",
+        )?;
+        let (conn, _) = open_raw(COPY)?;
+        let slice = file::get_slice(conn, deadline_after(ANSWER_NS)).map(|(slice, _)| slice);
+        // A quota that would pay for the whole copy (given away whatever the answer).
+        let copy = quota_create((program.len() as u64).div_ceil(PAGE).max(1))
+            .map_err(|e| format!("quota: {e:?}"))
+            .map(|quota| {
+                file::get_vmo(conn, quota, deadline_after(ANSWER_NS)).map(|(vmo, _)| Some(vmo))
+            });
+        close(&[conn]);
+        no_object("GetSlice", slice)?;
+        no_object("GetVmo", copy?)?;
+        // So nothing starts from it: `Command` asks for the file itself, then for a copy.
+        match Command::new(COPY).arg("x").stdout(Stdio::null()).spawn() {
+            Ok(mut child) => {
+                let _ = child.wait();
+                Err(format!("{COPY} started"))
+            }
+            Err(e) if e.kind() == ErrorKind::Unsupported => Ok(()),
+            Err(e) => Err(format!("starting {COPY}: {e} ({:?})", e.kind())),
+        }
+    })();
+    ok(fs::remove_file(COPY), "remove the copy")?;
+    checked
 }
 
 /// After `filler`: `test`'s own quarter is untouched by `guest`'s.
