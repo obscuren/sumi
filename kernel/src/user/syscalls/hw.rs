@@ -233,8 +233,9 @@ pub(super) fn dma_pin(dma: u64, vmo: u64, out: u64, max: u64) -> Result<u64, Err
 /// Order of checks: `dma` (`BadHandle`, `WrongType`, `AccessDenied` without `WRITE`), then
 /// `vmo` (the same, without `READ` and `WRITE`); `Invalid` if `vmo` is physical or filled on
 /// touch (its pages are not all there, and a device is given frames that are: invariant M8)
-/// or a slice (never pinned: invariant M12; no frame's address is written for one),
-/// has more pages than `max`, or is pinned to `dma` already; then the addresses are written, a step of
+/// or a slice (never pinned: invariant M12) or frozen (the boot modules' objects, which are
+/// never written: B2; no frame's address is written for either), has more pages than `max`,
+/// or is pinned to `dma` already; then the addresses are written, a step of
 /// [`DMA_COPY_CHUNK`] bytes at a time (`Fault`, or the kill error if the caller is killed
 /// meanwhile: nothing is pinned then); then the pin, the commit point ([`Dma::pin`]:
 /// `NoMemory`, or `Invalid` if the object was pinned here or mapped executable meanwhile).
@@ -258,6 +259,7 @@ pub(crate) fn dma_pin_in(
     if vmo.is_physical()
         || vmo.is_on_touch()
         || vmo.is_slice()
+        || vmo.is_frozen()
         || pages > max
         || dma.is_pinned(&vmo)
     {

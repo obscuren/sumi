@@ -101,6 +101,13 @@ pub static TEST_TOUCH_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TOUCH_RU
 #[cfg(feature = "ktest")]
 pub static TEST_SLICE_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_SLICE_RULES_ELF"));
 
+/// Test fixture (`user/testprogs`): the system image's object refuses every write, writable
+/// mapping and DMA pin through the system calls, whatever its handle's rights (phase 7.8
+/// Task 1); exits with 0 if every rule held, else with the number of the first check that
+/// failed.
+#[cfg(feature = "ktest")]
+pub static TEST_FROZEN_RULES_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_FROZEN_RULES_ELF"));
+
 /// Test fixture (`user/testprogs`): mappings by page range (`vmo_map_range`, `vm_unmap`,
 /// `vm_protect`; invariants M13 and M14). Its bootstrap names its part; exits with 0 if every
 /// rule held, else with the number of the first check that failed (two parts end in a page
@@ -347,18 +354,14 @@ pub fn initrd_module() -> Option<&'static [u8]> {
         .map(|m| m.bytes)
 }
 
-/// The initial ramdisk (spec §8.1): a copy of the module in a memory object charged to the
-/// root job (for init's `initrd` handle), and the archive over the module's bytes. Panics if
-/// the bootloader loaded no ramdisk or the root job has no room for the copy: a boot failure,
-/// not a user-reachable path.
+/// The initial ramdisk (spec §8.1): a memory object over the module's own frames, in place
+/// and frozen (`MemoryObject::over_module`: nothing is copied and no job pays a frame for
+/// it; phase 7.8), for init's `initrd` handle, and the archive over the module's bytes, which
+/// the kernel reads in place. Panics if the bootloader loaded no ramdisk, or its memory does
+/// not start on a page boundary: a boot failure, not a user-reachable path.
 pub fn initrd() -> (Arc<MemoryObject>, Archive<'static>) {
     let bytes = initrd_module().unwrap_or_else(|| panic!("no initrd module"));
-    let object = MemoryObject::create(&Job::root(), bytes.len() as u64)
-        .unwrap_or_else(|e| panic!("initrd: cannot copy the ramdisk into memory: {e:?}"));
-    object
-        .write(0, bytes)
-        .expect("the object holds the ramdisk");
-    (object, Archive::new(bytes))
+    (MemoryObject::over_module(bytes), Archive::new(bytes))
 }
 
 /// The rights of init's `sysimage` handle (phase 7.7, invariants M6 and B3): it can read and
@@ -377,19 +380,15 @@ pub fn sysimage_module() -> Option<&'static [u8]> {
         .map(|m| m.bytes)
 }
 
-/// The system image (phase 7.7; the format is `sumi-sysimg`'s): a copy of the module in a
-/// memory object charged to the root job, for init's `sysimage` handle. The kernel does not
-/// read what is in it. Panics if the bootloader loaded no system image or the root job has
-/// no room for the copy, as for the ramdisk ([`initrd`]): a boot failure, not a
-/// user-reachable path. The module's own memory stays too, so the image costs its size twice.
+/// The system image (phase 7.7; the format is `sumi-sysimg`'s): a memory object over the
+/// module's own frames, in place and frozen (`MemoryObject::over_module`; phase 7.8), for
+/// init's `sysimage` handle. The image is held once, in boot memory no job pays for. The
+/// kernel does not read what is in it. Panics if the bootloader loaded no system image, or
+/// its memory does not start on a page boundary, as for the ramdisk ([`initrd`]): a boot
+/// failure, not a user-reachable path.
 pub fn sysimage() -> Arc<MemoryObject> {
     let bytes = sysimage_module().unwrap_or_else(|| panic!("no system image module"));
-    let object = MemoryObject::create(&Job::root(), bytes.len() as u64)
-        .unwrap_or_else(|e| panic!("sysimage: cannot copy the system image into memory: {e:?}"));
-    object
-        .write(0, bytes)
-        .expect("the object holds the system image");
-    object
+    MemoryObject::over_module(bytes)
 }
 
 /// What init is started with (ruling R4, spec §8.2): its bootstrap handles, and their names
@@ -549,6 +548,7 @@ pub(crate) mod tests {
     use crate::user::syscalls::SYS_TEST_IRQ_ENABLED;
     use crate::{sched, time};
 
+    mod modules;
     mod ranges;
     mod slices;
 
@@ -2719,7 +2719,7 @@ pub(crate) mod tests {
         ] {
             assert!(archive.find(path).is_some(), "{path} in the ramdisk");
         }
-        // The memory object holds a copy of the whole module.
+        // The memory object holds the whole module (its own frames, phase 7.8).
         assert!(object.size() >= module.len() as u64);
         let mut copy = alloc::vec![0u8; module.len()];
         object.read(0, &mut copy).expect("in range");

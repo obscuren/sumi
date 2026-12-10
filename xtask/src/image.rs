@@ -340,9 +340,9 @@ fn kernel_cargo(
 /// Packs the ramdisk (design spec §8.1): a ustar archive of `programs` (`(ramdisk path, ELF)`:
 /// the services and their helpers), the configuration files ([`config_files`]), the files
 /// xtask made (`made`: the accounts files, [`made_files`]), and a directory entry for each
-/// directory they lie in. Every program in `bin/` must be a static-pie
-/// ([`crate::pie::every_image_program_is_pie`], invariant M9): an image never holds a fixed-
-/// address file.
+/// directory they lie in, padded with zeros to whole pages. Every program in `bin/` must be a
+/// static-pie ([`crate::pie::every_image_program_is_pie`], invariant M9): an image never holds
+/// a fixed-address file.
 fn ramdisk(
     root: &Path,
     programs: &[(&str, PathBuf)],
@@ -376,8 +376,15 @@ fn ramdisk(
         w.add_file(path, data)
             .map_err(|e| format!("ramdisk: {path}: {e:?}"))?;
     }
-    Ok(w.finish())
+    // Whole pages: the kernel backs the ramdisk's memory object with the module's own frames
+    // (phase 7.8 Task 1). Zeros after the archive's end blocks read as more of its end.
+    let mut bytes = w.finish();
+    bytes.resize(bytes.len().next_multiple_of(PAGE), 0);
+    Ok(bytes)
 }
+
+/// The page size: both boot modules are a whole number of pages (invariant B2).
+const PAGE: usize = 4096;
 
 /// Runs clippy on the kernel (with the `ktest` feature, so the tests are checked too); any
 /// finding is an error.
@@ -686,6 +693,35 @@ mod tests {
         let elf = secret.join("doom");
         let e = sysimage(&[("bin/doom", elf)], &[], None).unwrap_err();
         assert!(e.contains("secret-place/doom"), "{e}");
+    }
+
+    /// Phase 7.8 Task 1 (invariant B2): the kernel backs each module's memory object with
+    /// the module's own frames, so both files xtask writes are whole pages, the ramdisk
+    /// padded with zeros after its end (a tar reader stops at its zero blocks).
+    #[test]
+    fn both_modules_are_whole_pages() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut made = made_files(&root, crate::accounts::Source::RootOnly).unwrap();
+        for size in [0, 1, 1000, 4096, 5000] {
+            made.push((format!("etc/size{size}"), vec![0x5a; size]));
+            let bytes = ramdisk(&root, &[], Ramdisk::Normal, &made).unwrap();
+            assert_eq!(
+                bytes.len() % 4096,
+                0,
+                "the ramdisk with a file of {size} bytes"
+            );
+            let archive = sumi_initrd::Archive::new(&bytes);
+            assert_eq!(
+                archive.find(&format!("etc/size{size}")),
+                Some(&vec![0x5a; size][..])
+            );
+            assert!(
+                archive.entries().all(|e| e.is_ok()),
+                "the padding reads as the end"
+            );
+        }
+        let image = sysimage(&[], &made_sys_files(), None).unwrap();
+        assert_eq!(image.len() % 4096, 0, "the system image");
     }
 
     /// Plan 7e Task 5, moved with the tools (phase 7.7 Task 4): Fude's completion files for

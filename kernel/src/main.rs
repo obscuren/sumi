@@ -104,8 +104,19 @@ fn kmain_thread() {
             files,
             archive.bytes().len().div_ceil(1024)
         );
+        let sysimage = user::sysimage();
+        // Both modules are used in place (phase 7.8): no job pays for their pages, so the
+        // root job's usage here is what the boot took besides them (pre-flight A7: the
+        // measure of what that gave back).
+        kok!(
+            tag: "job",
+            "boot modules in place: ramdisk {} pages, system image {} pages; root job uses {} frames",
+            initrd.page_count(),
+            sysimage.page_count(),
+            Job::root().usage().frames
+        );
         // Init gets the debug log, the root job, the authorities and the ramdisk (spec §8.2).
-        let (handles, names) = user::init_bootstrap(initrd, user::sysimage());
+        let (handles, names) = user::init_bootstrap(initrd, sysimage);
         let (_, init) = user::process::spawn(
             &Job::root(),
             init,

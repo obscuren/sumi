@@ -69,6 +69,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "frozen_rules"
+path = "src/bin/frozen_rules.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "range_rules"
 path = "src/bin/range_rules.rs"
 test = false
