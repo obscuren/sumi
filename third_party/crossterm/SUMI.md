@@ -61,6 +61,15 @@ All but the manifest's are behind `target_os = "sumi"` (or widen a `cfg(unix)` t
    console's answer from the job's key input). The keyboard-enhancement and device-attribute
    filters stay Unix's: nothing asks for them on Sumi.
 7. **`src/tty.rs`**: `IsTty` on Sumi is `std::io::IsTerminal`.
+8. **`src/cursor/sys/unix.rs`, `read_position_raw`**: on Sumi an error of the poll is
+   returned (all but `Interrupted`). Upstream drops every error there and polls again, which
+   on Unix ends at the 2 s timeout; on Sumi the key input's end is an error that comes again
+   at once (change 5), so the loop never ended: reedline asks for the cursor's position at
+   the start of every read, and a shell whose key input had ended (Ctrl+D at its job's empty
+   cooked line, before the editor set its modes) spun there for ever instead of ending
+   (phase 7.5b Task 7 review I-2). With the error returned, reedline goes on without a
+   position, its event loop gets the same error from its first poll and returns it, and Fude
+   ends as on Ctrl+D. Checked by the `fude-editor` boot (`sessiontest eof-fude`).
 
 `parking_lot` (crossterm's locks) has no parker for Sumi and falls back to its spinning one:
 only Fude's editor thread takes crossterm's locks, so nothing ever spins on a held lock.

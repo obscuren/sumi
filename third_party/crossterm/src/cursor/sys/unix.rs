@@ -50,6 +50,13 @@ fn read_position_raw() -> io::Result<(u16, u16)> {
                     "The cursor position could not be read within a normal duration",
                 ));
             }
+            // Sumi (third_party/crossterm/SUMI.md, change 8): an error here does not pass.
+            // It is the end of the key input (the console closed it) or of the terminal
+            // itself, and the next poll returns it again at once: upstream's retry below
+            // would loop for ever, with no deadline. (`Interrupted` never comes here: the
+            // reader turns it into `Ok(false)`.)
+            #[cfg(target_os = "sumi")]
+            Err(e) if e.kind() != ErrorKind::Interrupted => return Err(e),
             Err(_) => {}
         }
     }
