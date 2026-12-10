@@ -498,6 +498,13 @@ const PROGRAMS: &[Program] = &[
     },
     Program {
         package: "testprogs",
+        bin: "touch_giveback",
+        toolchain: Toolchain::Stable,
+        embed: Some("SUMI_TEST_TOUCH_GIVEBACK_ELF"),
+        initrd: None,
+    },
+    Program {
+        package: "testprogs",
         bin: "spawner",
         toolchain: Toolchain::Stable,
         embed: Some("SUMI_TEST_SPAWNER_ELF"),
@@ -943,6 +950,15 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         initrd: Some(("bin/bigstack", In::Login)),
     },
+    // The fude-term boot's terminal checks (phase 7.5b Task 6): what `std` sees of the
+    // console, the modes a crash leaves, a child past the console's connections, an orphan.
+    Program {
+        package: "ttytest",
+        bin: "ttytest",
+        toolchain: Toolchain::Std,
+        embed: None,
+        initrd: Some(("bin/ttytest", In::Login)),
+    },
     // The first C program (plan 7.5 Task 2): musl over `sumi-posix`; the fude boot runs it
     // (ruling 75-L10: only in the login image, whose room it must not take).
     Program {
@@ -960,6 +976,15 @@ const PROGRAMS: &[Program] = &[
         toolchain: Toolchain::C,
         embed: None,
         initrd: Some(("bin/cstack", In::Login)),
+    },
+    // A C program that sees the terminal (phase 7.5b Task 6): `isatty`, termios, the window
+    // size and Ctrl+C through `sumi_interrupt_fd`; the fude-term boot runs it.
+    Program {
+        package: "user/c/cterm",
+        bin: "cterm",
+        toolchain: Toolchain::C,
+        embed: None,
+        initrd: Some(("bin/cterm", In::Login)),
     },
     // Fude, Sumi's shell (plan 7e Task 2): the shell of the accounts whose passwd line names
     // it (the owner's, and the login image's `shelltest`).
@@ -1276,7 +1301,11 @@ mod tests {
         let found: Vec<(&str, &str)> = c.iter().map(|p| (p.package, p.bin)).collect();
         assert_eq!(
             found,
-            [("user/c/hello", "chello"), ("user/c/cstack", "cstack")]
+            [
+                ("user/c/hello", "chello"),
+                ("user/c/cstack", "cstack"),
+                ("user/c/cterm", "cterm")
+            ]
         );
         for p in c {
             assert!(p.embed.is_none());

@@ -1,6 +1,7 @@
 //! Sumi's additions to `std::process`: passing a child extra handles by name, starting it in
 //! another job or as another user, and reaching its `ctl` channel and its process handle
-//! (consoles spec §11.2, §12.4, §16.4).
+//! (consoles spec §11.2, §12.4, §16.4), and saying which of its streams are the console's
+//! (phase 7.5b spec §5.1).
 
 use crate::os::sumi::handle::{OwnedHandle, RawHandle};
 use crate::process;
@@ -31,6 +32,15 @@ pub impl(self) trait CommandExt {
         gid: u32,
         groups: &[u32],
     ) -> &mut process::Command;
+
+    /// Marks the child's `fd:i` a terminal for each bit `i` of `marks` (bits past 2 dropped;
+    /// phase 7.5b spec §5.1). Without it the child's streams are marked as they are inherited:
+    /// one of this process's own that is a terminal here, given on unchanged. A starter that
+    /// hands the child a console stream of its own (a shell's launcher) says so here. A child
+    /// with a mark and no `tty` (or `tty:job`) given through [`CommandExt::handle`] gets a
+    /// connection to this process's terminal's job as `tty`; if the console refuses one, the
+    /// child starts unmarked.
+    fn terminal(&mut self, marks: u8) -> &mut process::Command;
 }
 
 impl CommandExt for process::Command {
@@ -53,6 +63,11 @@ impl CommandExt for process::Command {
     ) -> &mut process::Command {
         self.as_inner_mut()
             .set_identity(authority, uid, gid, groups);
+        self
+    }
+
+    fn terminal(&mut self, marks: u8) -> &mut process::Command {
+        self.as_inner_mut().set_terminal(marks);
         self
     }
 }

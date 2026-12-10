@@ -14,7 +14,9 @@ use crate::sys::pal::{EXIT_NO_MEMORY_AT_START, startup, tls};
 /// [`relocate_or_exit`] has added the base. Both arguments are taken relative to the
 /// instruction pointer, which needs no relocation: the image's base (`__ehdr_start`, the
 /// file's own header, which `user-std.ld` maps first) and its dynamic table (`_DYNAMIC`). Both
-/// are weak, as in `sumi-rt`: a file without them relocates nothing.
+/// are weak, as in `sumi-rt`: a file without them relocates nothing. The stack pointer it is
+/// entered with is the main stack's top: kept, in a register the calls preserve, for
+/// [`start`] (`std::os::sumi::thread::stack_bounds`).
 ///
 /// # Safety
 /// Only the kernel may jump here, once, at process start.
@@ -26,10 +28,12 @@ unsafe extern "C" fn _start() -> ! {
         ".weak __ehdr_start",
         ".weak _DYNAMIC",
         "xor ebp, ebp",
+        "mov r12, rsp",
         "and rsp, -16",
         "lea rdi, [rip + __ehdr_start]",
         "lea rsi, [rip + _DYNAMIC]",
         "call {relocate}",
+        "mov rdi, r12",
         "call {start}",
         "ud2",
         relocate = sym relocate_or_exit,
@@ -62,13 +66,14 @@ unsafe extern "C" fn relocate_or_exit(base: usize, dynamic: *const u64) {
 }
 
 /// Sets up the main thread's thread-local block (before anything can touch a thread-local),
-/// reads the start-up message, runs the C `main` rustc generates (which runs `std`'s runtime
+/// notes its stack (`sp` is the stack pointer the kernel entered the program with), reads
+/// the start-up message, runs the C `main` rustc generates (which runs `std`'s runtime
 /// set-up, the program's `main` and the runtime's clean-up), runs the main thread's
 /// thread-local destructors as hermit does, and exits with `main`'s result. Without the
 /// memory for either step it exits with [`EXIT_NO_MEMORY_AT_START`]: it never starts without
 /// its handles.
 #[cfg(not(test))]
-extern "C" fn start() -> ! {
+extern "C" fn start(sp: u64) -> ! {
     // SAFETY: rustc generates this `main` for the program's binary crate, with this
     // signature; nothing else defines it.
     unsafe extern "C" {
@@ -77,6 +82,9 @@ extern "C" fn start() -> ! {
     // SAFETY: the first thing the process does, on its only thread.
     if unsafe { tls::init_main() }.is_err() {
         sumi_sys::exit(EXIT_NO_MEMORY_AT_START);
+    }
+    if let Some((low, top)) = tls::main_stack(sp) {
+        tls::set_stack(low, top);
     }
     if startup::init().is_err() {
         sumi_sys::exit(EXIT_NO_MEMORY_AT_START);

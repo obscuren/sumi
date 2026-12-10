@@ -10,9 +10,9 @@ publish = false
 # file for a main stack over the most, so it never starts.
 
 [dependencies]
-# `job_usage` (`stacktest usage`).
+# `job_usage` (`stacktest usage`, `stacktest giveback`).
 sumi-sys = { path = "../../user/sumi-sys" }
-# `touch_stack` (`stacktest usage`).
+# `touch_stack` (`stacktest usage`), `stack::give_back_below` (`stacktest giveback`).
 sumi-rt = { path = "../../user/sumi-rt", features = ["std"] }
 
 [[bin]]

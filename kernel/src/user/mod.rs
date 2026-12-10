@@ -95,6 +95,11 @@ pub static TEST_TOUCH_HOG_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TOUCH_HOG_
 #[cfg(feature = "ktest")]
 pub static TEST_TOUCH_RACE_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TOUCH_RACE_ELF"));
 
+/// Test fixture (`user/testprogs`): races between `vm_give_back` and the other users of a
+/// fill-on-touch mapping.
+#[cfg(feature = "ktest")]
+pub static TEST_TOUCH_GIVEBACK_ELF: &[u8] = include_bytes!(env!("SUMI_TEST_TOUCH_GIVEBACK_ELF"));
+
 /// Test fixture (`user/testprogs`): spawns `handle_rules` from a memory object and checks the
 /// process calls (ruling R3); exits with 0, with the first spawn's error code, or with the
 /// number of the first check that failed.
@@ -2057,6 +2062,106 @@ pub(crate) mod tests {
         assert_eq!(job.usage(), sumi_abi::JobLimits::default());
         assert_eq!(Job::root().usage(), root);
         assert_eq!(pmm::free_frames(), frames);
+    });
+
+    ktest!(give_back_rules, {
+        // `vm_give_back` through the system calls (invariants M8, J1), checked by
+        // `touch_rules` from ring 3 (its `give_back`, checks from 400): what is freed and
+        // reads as zeros, what is refused, a second give-back, every mapping of the object,
+        // and the program's own stack.
+        let job = child_job();
+        let process = start_with(
+            &job,
+            TEST_TOUCH_RULES_ELF,
+            "touch_give_back",
+            alloc::vec![(Object::Job(job.clone()), JOB_RIGHTS)],
+            b"give_back_job\0",
+        );
+        assert_eq!(
+            ended_within(&process, 60),
+            Some(Exited(0)),
+            "the number of the first give-back rule that failed"
+        );
+        drop(process);
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+    });
+
+    /// Runs `touch_giveback` in `mode` in `job`, with `job` as its own job; returns how it
+    /// ended.
+    fn touch_giveback(job: &crate::object::job::LiveJob, mode: &[u8]) -> Option<ExitStatus> {
+        let mut names = Vec::from(&b"job\0"[..]);
+        names.extend_from_slice(mode);
+        names.push(0);
+        let process = start_with(
+            job,
+            TEST_TOUCH_GIVEBACK_ELF,
+            "touch_giveback",
+            alloc::vec![
+                (Object::Job(job.clone()), JOB_RIGHTS),
+                (Object::DebugLog, DEBUG_LOG_RIGHTS),
+            ],
+            &names,
+        );
+        ended_within(&process, 120)
+    }
+
+    /// Runs `touch_giveback` in `mode` twice, the first time to warm up (see
+    /// `loader::tests::user_process_frees_its_memory`): the second run must end with 0,
+    /// leave its job charged nothing, and leave the root job's usage and the free frames
+    /// as they were.
+    fn touch_giveback_leaves_nothing(mode: &[u8]) {
+        assert_eq!(
+            touch_giveback(&child_job(), mode),
+            Some(Exited(0)),
+            "the warm-up: the number of the first check that failed"
+        );
+        let job = child_job();
+        let (frames, root) = (pmm::free_frames(), Job::root().usage());
+        assert_eq!(
+            touch_giveback(&job, mode),
+            Some(Exited(0)),
+            "the number of the first check that failed"
+        );
+        assert_eq!(job.usage(), sumi_abi::JobLimits::default());
+        assert_eq!(Job::root().usage(), root);
+        assert_eq!(pmm::free_frames(), frames);
+    }
+
+    ktest!(give_back_races_touch, {
+        // Four threads on four cores: two touch and write the same 64 pages over and over,
+        // two give them back over and over (invariants M4, M8, J1). No call fails, no byte
+        // read is anything but what was written or zero, and once the threads are quiet
+        // the job is charged exactly what it was (`touch_giveback`'s checks 9 and 11);
+        // after the process, everything is back. Run with `--repeat 20`.
+        let given = crate::mm::vmm::give_backs();
+        touch_giveback_leaves_nothing(b"race");
+        // Not asserted here (the program checks that its givers ran), but reported.
+        crate::arch::x86_64::serial::serial_println!(
+            "give_back_races_touch: {} give-backs took pages out",
+            crate::mm::vmm::give_backs() - given
+        );
+    });
+
+    ktest!(give_back_races_a_copy, {
+        // One thread has `vmo_read`, `vmo_write`, `channel_read` and `futex_wait` copy to
+        // and from a range while another gives the range back: each call returns its data
+        // or `Fault`, never a kernel fault (the harness also fails the test if a copy under
+        // a lock found a page missing with no give-back to explain it: `locked_misses`).
+        // Run with `--repeat 20`.
+        touch_giveback_leaves_nothing(b"copy");
+    });
+
+    ktest!(give_back_flushes_other_cores, {
+        // A thread on another core that read a page before the give-back reads zeros once
+        // the call has returned, never the old bytes (invariant M4: the translation is
+        // flushed on every core that runs the process before the frame is freed).
+        touch_giveback_leaves_nothing(b"flush");
+    });
+
+    ktest!(give_back_of_a_stack, {
+        // `sumi_rt::stack::give_back_below` on the main stack and on a thread's: the job
+        // pays for a stack's depth only while the thread is deep.
+        touch_giveback_leaves_nothing(b"stack");
     });
 
     ktest!(shared_vmo_read_only, {

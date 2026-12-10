@@ -234,6 +234,21 @@ index a56030f..857a430 100644
      target_os = "uefi" => {
          mod uefi;
          pub use uefi::*;
+diff --git a/std/src/sys/io/mod.rs b/std/src/sys/io/mod.rs
+index b9c48e3..122bba8 100644
+--- a/std/src/sys/io/mod.rs
++++ b/std/src/sys/io/mod.rs
+@@ -20,6 +20,10 @@ mod is_terminal {
+             mod motor;
+             pub use motor::*;
+         }
++        target_os = "sumi" => {
++            mod sumi;
++            pub use sumi::*;
++        }
+         _ => {
+             mod unsupported;
+             pub use unsupported::*;
 diff --git a/std/src/sys/pal/mod.rs b/std/src/sys/pal/mod.rs
 index 88d9d42..52fa4a5 100644
 --- a/std/src/sys/pal/mod.rs

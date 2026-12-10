@@ -70,14 +70,18 @@ pub async fn capture<SE: ShellExtensions>(
     drop(writer);
 
     let script = script.to_owned();
-    let run = tokio::spawn(async move {
+    // The run shares the caller's thread with it (on Sumi the interpreter's, a runtime of
+    // one thread), and may outlive this call: cut short, it is dropped only at the runtime's
+    // next turn, and one that closed its output early runs on. It is counted there, so that
+    // the thread hands no stack back under it (`crate::stack`, review I-1 of Task 9).
+    let run = tokio::spawn(crate::stack::counted_beside(async move {
         let params = copy.default_exec_params();
         let _ = copy
             .run_string(script, &brush_core::SourceInfo::default(), &params)
             .await;
         copy.last_exit_status()
         // `copy` drops here, closing the shell's end of the pipe.
-    });
+    }));
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_reader = stop.clone();

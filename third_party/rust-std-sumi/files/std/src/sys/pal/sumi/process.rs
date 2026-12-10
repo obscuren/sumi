@@ -17,8 +17,18 @@
 //!    (`std::os::sumi::process::ChildExt::ctl`, spec §12.4); and the extra handles
 //!    `CommandExt::handle` gave (they leave with the first spawn).
 //! 4. **Its start-up message**: the arguments (the program as given first), the environment
-//!    (the command's changes over this process's), and the working directory (the command's,
-//!    resolved, else this process's).
+//!    (the command's changes over this process's), the working directory (the command's,
+//!    resolved, else this process's), and the terminal marks (below).
+//!
+//! **The terminal** (phase 7.5b spec §5.1, invariants P2, P7): the child's `fd:i` is marked a
+//! terminal when it is one of this process's own standard streams (inherited, or
+//! `ParentStdout`/`ParentStderr`) and that one is a terminal here
+//! (`sumi_proto::startup::child_terminal`); a redirected stream (null, a pipe, a file) never is.
+//! `CommandExt::terminal` sets the marks instead. A child with a mark that was given no job
+//! connection (`tty` or `tty:job` through `CommandExt::handle`) gets one as `tty`: another
+//! connection to this process's terminal's job (`ConnectAgain` through
+//! `std::os::sumi::terminal::current`). If the console refuses one (`BUSY`: the job has its
+//! most), the child starts anyway, with no `tty` and no marks.
 //!
 //! `Stdio` for `fd:N`: inherit gives a duplicate of this process's own `fd:N` stream (none if
 //! it has none; a file connection is not shared, since two holders would read each other's
@@ -33,7 +43,7 @@
 
 use sumi_abi::{KILL_BY_MANAGE, SPAWN_NAME_MAX, process_name_ok};
 use sumi_proto::kind;
-use sumi_proto::startup::Startup;
+use sumi_proto::startup::{Startup, child_terminal};
 use sumi_sys::{
     Error, Handle, MAX_GROUPS, SIG_EXITED, STATUS_EXITED, STATUS_KILLED, SpawnIdentity,
     WAIT_FOREVER,
@@ -48,7 +58,7 @@ use crate::path::Path;
 use crate::process::StdioPipes;
 use crate::sys::fs::File;
 use crate::sys::pal::handle::{self, OwnedHandle};
-use crate::sys::pal::{error, ns, startup};
+use crate::sys::pal::{error, ns, startup, terminal};
 use crate::sys::pipe::{Pipe, pipe};
 use crate::{fmt, io, mem};
 
@@ -72,6 +82,9 @@ pub struct Command {
     /// The user to start the child as (`CommandExt::identity`), else this process's; `Err`
     /// (more than `MAX_GROUPS` groups) fails the spawn.
     identity: Option<Result<SpawnIdentity, ()>>,
+    /// The terminal marks to give (`CommandExt::terminal`), else those of the streams the
+    /// child inherits.
+    terminal: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -100,7 +113,14 @@ impl Command {
             handles: Vec::new(),
             job: None,
             identity: None,
+            terminal: None,
         }
+    }
+
+    /// Gives the child these terminal marks (`std::os::sumi::process::CommandExt::terminal`;
+    /// bits past 2 are dropped).
+    pub fn set_terminal(&mut self, marks: u8) {
+        self.terminal = Some(marks & sumi_proto::startup::TERMINAL_STREAMS);
     }
 
     pub fn arg(&mut self, arg: &OsStr) {
@@ -218,6 +238,8 @@ impl Command {
             given.push((b"ns".to_vec(), ns::fresh_root()?));
         }
         let mut ours: [Option<Pipe>; 3] = [None, None, None];
+        // Which of this process's streams each of the child's is (inherited), if any.
+        let mut sources: [Option<usize>; 3] = [None; 3];
         let slots = [&mut self.stdin, &mut self.stdout, &mut self.stderr];
         for (which, slot) in slots.into_iter().enumerate() {
             // An unset slot takes this spawn's default (all `std` passes is `Inherit`, `Null`
@@ -232,7 +254,14 @@ impl Command {
                 Some(stdio) => stdio,
                 None => &mut fallback,
             };
+            let source = match stdio {
+                Stdio::Inherit => Some(which),
+                Stdio::ParentStdout => Some(startup::STDOUT),
+                Stdio::ParentStderr => Some(startup::STDERR),
+                _ => None,
+            };
             let (child, kept) = descriptor(which, stdio)?;
+            sources[which] = source.filter(|_| child.is_some());
             given.extend(child);
             ours[which] = kept;
         }
@@ -240,6 +269,17 @@ impl Command {
         let ctl = OwnedHandle::from_raw(ctl.0);
         given.push((b"ctl".to_vec(), OwnedHandle::from_raw(theirs.0)));
         given.append(&mut self.handles);
+        let mut marks = self.terminal.unwrap_or_else(|| inherited_marks(sources));
+        let has_tty = given
+            .iter()
+            .any(|(name, _)| name == b"tty" || name == b"tty:job");
+        if marks != 0 && !has_tty {
+            match terminal::current().map(|t| t.connect_again()) {
+                Some(Ok(tty)) => given.push((b"tty".to_vec(), tty)),
+                // No connection to give: no stream of the child's is a terminal (P7).
+                _ => marks = 0,
+            }
+        }
 
         let cwd = match &self.cwd {
             Some(dir) => ns::resolve(dir.as_bytes())?,
@@ -252,8 +292,7 @@ impl Command {
                 .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
                 .collect(),
             cwd: cwd.as_bytes(),
-            // No stream is marked a terminal yet (phase 7.5b Task 6 passes the marks on).
-            terminal: 0,
+            terminal: marks,
         };
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(start.encoded_len())?;
@@ -353,6 +392,23 @@ impl Command {
             "no such program in any directory of `PATH`",
         ))
     }
+}
+
+/// The marks of a child whose `fd:i` is this process's own stream `sources[i]` (none: not
+/// inherited): a mark for each that is a terminal here. `child_terminal` for the streams that
+/// keep their number; one moved (`ParentStdout` as `fd:2`) carries its own mark across.
+fn inherited_marks(sources: [Option<usize>; 3]) -> u8 {
+    let own = startup::terminal_marks();
+    let mut marks = child_terminal(own, crate::array::from_fn(|i| sources[i] == Some(i)));
+    for (i, source) in sources.iter().enumerate() {
+        if let Some(s) = *source
+            && s != i
+            && startup::is_terminal(s)
+        {
+            marks |= 1 << i;
+        }
+    }
+    marks
 }
 
 /// What the child gets as `fd:<which>` for `stdio` (its name and handle), and the end this

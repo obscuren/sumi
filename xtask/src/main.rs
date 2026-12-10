@@ -1956,11 +1956,13 @@ fn monitored_login_boot(
 /// ([`FUDE_LOGOUT`]). Nothing ends the session before.
 ///
 /// Phase 7.5b Task 3 adds `fude-start` ([`FUDE_START`]): stacks at start, and a kill at a touch
-/// over the budget, the one boot whose script allows a kill ([`fude_fail_on`]).
-const FUDE_BOOTS: [(&str, &[qemu::Step]); 3] = [
+/// over the budget; Task 6 `fude-term` ([`FUDE_TERM`]): programs see the terminal, with two
+/// crashes. Those two boots' scripts allow a kill ([`fude_fail_on`]).
+const FUDE_BOOTS: [(&str, &[qemu::Step]); 4] = [
     ("fude", FUDE_SHELL),
     ("fude-pipes", FUDE_PIPES),
     ("fude-start", FUDE_START),
+    ("fude-term", FUDE_TERM),
 ];
 
 /// Every fude boot's start: the services, console 2's dialogue and `shelltest`'s login.
@@ -2528,14 +2530,25 @@ const KILLED_AT_TOUCH: &str = ": killed: ";
 /// page of its stack is charged for what it touched, not for 8 MiB (M8: under 1024 KiB in all,
 /// where the stack alone paid in full would be 8192); a file asking for a 300 MiB stack does
 /// not start, with the kernel's line and `std::process::Command`'s error both saying so; a
-/// thread asking for 512 MiB is refused by `std`; a runaway shell function on the interpreter,
-/// in the background and in four pipeline stages at once fails its command, never Fude (review
-/// I-1, invariant P3); and a thread with the largest stack `std` gives, 256 MiB (an object past
-/// `STACK_MAX`, pre-flight A11), recursing through it passes its pipeline's budget (half the
-/// session's frames) and is killed at the touch, with the kernel's line (`page at`: a thread stack is not the main stack), Fude reporting the status
-/// of a program a fault killed (137). That step is last (pre-flight A22: about 24 MiB of frames
-/// for a moment; every service's allocation failure is a fail-on line of every fude boot), and
-/// only around it are the kill lines allowed.
+/// thread asking for 512 MiB is refused by `std`; a program hands the stack it recursed
+/// through back, on its main thread and on a thread, and is charged that much less (Task 9,
+/// `stacktest giveback`: invariant M8); Fude's two long-lived threads do the same after a
+/// deep run, so the session is charged what it was before, within 64 frames (Task 9: P3; the
+/// session's use is read from `$FUDE_SESSION_KIB`); the background runtime's thread hands
+/// nothing back while a task waits deep on it though another ends, and hands the stack back
+/// when that task has ended (Task 9 fix round 1, review I-1: P3); a runaway shell function on the
+/// interpreter, in the background and in six pipeline stages at once fails its command, never
+/// Fude (review I-1, invariant P3); and a thread with the largest stack `std` gives, 256 MiB
+/// (an object past `STACK_MAX`, pre-flight A11), recursing through it passes its pipeline's
+/// budget (half the session's frames) and is killed at the touch, with the kernel's line
+/// (`page at`: a thread stack is not the main stack), Fude reporting the status of a program a
+/// fault killed (137). When that step runs the earlier steps' stacks are back with the system
+/// (the two long-lived threads handed theirs back, the stages' threads were joined), so the
+/// session has more than half its frames free and the program meets its pipeline's cap first
+/// (the line before it checks what the session is charged: at most 23 000 KiB of its
+/// 48 740; Task 3 re-review N-1). That step is last (pre-flight A22: about 24 MiB of frames
+/// for a moment; every service's allocation failure is a fail-on line of every fude boot),
+/// and only around it are the kill lines allowed.
 const FUDE_START: &[qemu::Step] = &[
     // The kill lines are not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
     // instead, but around the kill.
@@ -2588,16 +2601,38 @@ const FUDE_START: &[qemu::Step] = &[
         tag: "checker",
         text: "t512.out: stacktest: a thread's stack may be at most 256 MiB",
     },
+    // Phase 7.5b Task 9: a program hands the stack it touched back (`vm_give_back`), on its
+    // main thread and on one of `std`'s, and its job is charged that much less.
+    qemu::Step::Type("stacktest giveback 4 > /tmp/give.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "give.out: giveback 4 ok",
+    },
+    // Phase 7.5b Task 9: the shell's two long-lived threads hand a deep run's stack back.
+    // First a deep run on a thread that ends (a pipeline stage's, joined at the next prompt,
+    // its stack freed with it): what the run takes of the shell's heap (about 3 MiB at the
+    // depth cap, the boxed futures of 400 nested calls) stays the heap's, to be used again,
+    // and is so part of the note. The background runtime's thread is started too (`: &`).
+    qemu::Step::Type("f() { f; }; f 2> /tmp/r0.out | cat; : & wait\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "r0.out: error: maximum function call depth exceeded",
+    },
+    // The note: what the session is charged (`$FUDE_SESSION_KIB`) before anything went deep
+    // on either long-lived thread; at least the 2 MiB a session's start takes, so a variable
+    // that reads as nothing fails here.
+    qemu::Step::Type("a=$FUDE_SESSION_KIB; echo \"note $a KiB\" > /tmp/note.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "note.out: note",
+        min: 2048,
+        warn: None,
+    },
     // Phase 7.5b Task 3 fix round 1 (review I-1, invariant P3): a runaway recursion in every
     // shape the shell runs one fails its command, never the shell. First on the interpreter's
-    // thread and the background runtime's, which keep what they touched for the session's
-    // life; then in four pipeline stages at once, each on a task thread of its own. Each chain
-    // stops at the depth cap, but their stacks together would pass the session's budget (before
-    // the fix the touch with no room killed Fude): so a call the session has no room for is
-    // refused, and at least one stage is.
-    qemu::Step::Type(
-        "f() { f; }; f 2> /tmp/r1.out; f 2> /tmp/r2.out & wait; { f | f | f | f; } 2> /tmp/r4.out; echo $? > /tmp/runaway.out\n",
-    ),
+    // thread and the background runtime's, neither of which is ever joined: each chain stops
+    // at the depth cap, about 12 MiB down its thread's stack.
+    qemu::Step::Type("f 2> /tmp/r1.out; f 2> /tmp/r2.out & wait\n"),
     qemu::Step::Expect {
         tag: "checker",
         text: "r1.out: error: maximum function call depth exceeded",
@@ -2606,18 +2641,93 @@ const FUDE_START: &[qemu::Step] = &[
         tag: "checker",
         text: "r2.out: error: maximum function call depth exceeded",
     },
+    // Task 9: both runs are over, and each thread handed its stack back (the background
+    // runtime's as its task ended, the last one live there; the interpreter's at this
+    // prompt): the session is charged what it was at the note, within 64 frames (256 KiB:
+    // what each keeps below its stack pointer, and a little heap). Before, the two stacks'
+    // 13 MiB stayed charged for the session's life. A `$FUDE_SESSION_KIB` that reads as
+    // nothing here leaves the line without its number, which fails the step (review m-3).
+    qemu::Step::Type(
+        "b=$FUDE_SESSION_KIB; echo \"kept ${b:+$(( b > a ? b - a : 0 ))} KiB: $a to $b\" > /tmp/back.out\n",
+    ),
+    qemu::Step::ExpectAtMost {
+        tag: "checker",
+        text: "back.out: kept",
+        max: 256,
+        warn: None,
+    },
+    // Task 9 fix round 1 (review I-1, invariant P3): the background runtime's thread hands
+    // nothing back while a task is live on it. `h` nests 300 deep in a background task and
+    // waits there for a program (a second Fude, which says when it runs and then waits for
+    // `/tmp/go`): the task holds no stack while it waits, but its next turn goes down its
+    // whole depth again, entering no function, so with no room check.
+    qemu::Step::Type(
+        "h() { ((++n<300)) && h || fude -c 'echo d>/tmp/h.out; until [ -e /tmp/go ]; do sleep 1; done'; }; h &\n",
+    ),
     qemu::Step::Expect {
         tag: "checker",
-        text: "r4.out: error: function call refused: no room in the session's memory",
+        text: "h.out: d",
+    },
+    // A second background task runs and ends while `h` waits (it says when it runs; the line
+    // after it takes seconds to type, the task's end none): the session is charged no less
+    // for it. Before the fix that task's end handed `h`'s stack back from under it, 300
+    // levels (measured with the old rule put back: `gave 4128 KiB: 15388 to 11260`, and the step failed), which
+    // `h`'s next turn would then have charged again whatever the session had left. Under
+    // 1 MiB: the waiting Fude's `sleep` may be between two runs at either reading. With no
+    // number at `c` the line has none.
+    qemu::Step::Type("c=$FUDE_SESSION_KIB; echo up > /tmp/up.out &\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "up.out: up",
+    },
+    qemu::Step::Type(
+        "d=$FUDE_SESSION_KIB; echo \"gave ${c:+$(( c > d ? c - d : 0 ))} KiB: $c to $d\" > /tmp/gave.out\n",
+    ),
+    qemu::Step::ExpectAtMost {
+        tag: "checker",
+        text: "gave.out: gave",
+        max: 1024,
+        warn: None,
+    },
+    // `h` ends, the last task live on its thread: now the stack goes back, and the session
+    // is charged what it was before `h` (`b`), within 1 MiB (the heap `h`'s shape of call
+    // grew; a stack kept would be 4 MiB). So the rule delays the hand-back, and loses none.
+    qemu::Step::Type(
+        ": > /tmp/go; wait; e=$FUDE_SESSION_KIB; echo \"left ${e:+$(( e > b ? e - b : 0 ))} KiB: $b to $e\" > /tmp/left.out\n",
+    ),
+    qemu::Step::ExpectAtMost {
+        tag: "checker",
+        text: "left.out: left",
+        max: 1024,
+        warn: None,
+    },
+    // Then in six pipeline stages at once, each on a task thread of its own: each chain
+    // would stop at the depth cap, but their stacks together would pass the session's budget
+    // (before the fix the touch with no room killed Fude), so a call the session has no room
+    // for is refused, and at least one stage is. Six, where Task 3 ran four after the two
+    // runs above: since Task 9 those two stacks are back with the system, and four stages
+    // at the cap fit the session (measured: none was refused).
+    qemu::Step::Type("{ f | f | f | f | f | f; } 2> /tmp/r6.out; echo $? > /tmp/runaway.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "r6.out: error: function call refused: no room in the session's memory",
     },
     qemu::Step::Expect {
         tag: "checker",
         text: "runaway.out: 1",
     },
-    qemu::Step::Type("echo alive > /tmp/alive.out\n"),
-    qemu::Step::Expect {
+    // The shell answers, and the stacks of the steps above are back with the system: what
+    // the session is charged now is its start and the shell's heap, which grew with six
+    // chains at once and does not shrink (measured: 18 940 KiB; 17 476 before the `h` step
+    // was put before them). Under 23 000 KiB (5 750 of the session's 12 185 frames) the
+    // program of the next step has its pipeline's whole budget, 6 092 frames, to run
+    // through before the session's is reached.
+    qemu::Step::Type("echo \"alive at $FUDE_SESSION_KIB KiB\" > /tmp/alive.out\n"),
+    qemu::Step::ExpectAtMost {
         tag: "checker",
-        text: "alive.out: alive",
+        text: "alive.out: alive at",
+        max: 23_000,
+        warn: Some(20_000),
     },
     qemu::Step::Allow {
         tag: "",
@@ -2643,6 +2753,205 @@ const FUDE_START: &[qemu::Step] = &[
     qemu::Step::Forbid {
         tag: "user",
         text: KILLED_AT_TOUCH,
+    },
+];
+
+/// The `fude-term` boot's command lines (phase 7.5b Task 6; spec §5.1, §5.4; invariant P7;
+/// review of Task 5, behaviours 1–6): programs see the terminal.
+///
+/// - A background stage (`&`) sees no terminal and gets no connection (review of Task 6,
+///   I-1).
+/// - What `std` sees (`ttytest streams`): every stream a terminal on a plain line; a
+///   redirected stdout not, also two programs down (`env`: Review Focus 5, the marks pass only
+///   for inherited streams); a grandchild through `env` has a working connection to the line's
+///   job (`ConnectAgain`, behaviour 1: its `GetSize` answers, at least 20 columns); a script
+///   shell (`fude -c`) passes its terminal on.
+/// - The modes a crash leaves (Review Focus 3, behaviour 4): a program killed with echo off,
+///   then one killed in raw mode, each followed on its line by a program that reads the job's
+///   modes: cooked with echo on, and consoled's `echo on` line from the restore. Only around
+///   these two lines are the kill lines allowed.
+/// - A program that puts its modes back itself (behaviour 5): its own `echo off` and `echo
+///   on`, and no restore line after it, until the next line's answer.
+/// - Past the console's connections (behaviour 3): a program holding all a job gives still
+///   starts a child, unmarked and without a terminal (`streams 000 0x0`).
+/// - An orphan (behaviour 6): a program a pipeline started and left running (with a
+///   connection to the line's job) is gone once its line ended: its counter stands still.
+/// - A C program (musl over `sumi-posix`): `isatty` of a redirected stdout, termios onto the
+///   console's modes (an unmapped bit kept), `TIOCGWINSZ`, and Ctrl+C through
+///   `sumi_interrupt_fd` (it reads the key, it is not killed).
+/// - brush patch 12: a script (`fude /tmp/r.sh`) reads one key with `read -n 1` and a secret
+///   with `read -s` (consoled's `echo off`), through `std`'s terminal.
+const FUDE_TERM: &[qemu::Step] = &[
+    // The kill lines are not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
+    // instead, but around the two crashes.
+    qemu::Step::Forbid {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Type("ttytest streams /tmp/s1.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "s1.out: streams 111 ",
+        min: 20,
+        warn: None,
+    },
+    qemu::Step::Type("ttytest streams /tmp/s2.out > /tmp/x\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s2.out: streams 101 ",
+    },
+    qemu::Step::Type("env ttytest streams /tmp/s3.out > /tmp/y\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s3.out: streams 101 ",
+    },
+    qemu::Step::Type("env ttytest streams /tmp/s4.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "s4.out: streams 111 ",
+        min: 20,
+        warn: None,
+    },
+    qemu::Step::Type("fude -c 'ttytest streams /tmp/s5.out'\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s5.out: streams 111 ",
+    },
+    // Review of Task 6, I-1 (P7, D13): a background stage writes to the shell's own (marked)
+    // streams but has no console of its own: no stream is a terminal, and it has no
+    // connection (else one to the shell's own job, in front at every prompt).
+    qemu::Step::Type("ttytest streams /tmp/bg.out &\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "bg.out: streams 000 0x0",
+    },
+    qemu::Step::Allow {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Type("ttytest noecho-crash /tmp/n.out; ttytest modes /tmp/m.out\n"),
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " echo off",
+    },
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " echo on",
+    },
+    qemu::Step::Seen {
+        tag: "",
+        text: "killed by #PF",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m.out: modes canonical=1 echo=1",
+    },
+    qemu::Step::Type("ttytest raw-crash /tmp/rc.out; ttytest modes /tmp/m2.out\n"),
+    // `checker` reads the two files in one pass, in no set order.
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "rc.out: raw",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "m2.out: modes canonical=1 echo=1",
+    },
+    qemu::Step::Forbid {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Type("ttytest noecho-restore /tmp/nr.out\n"),
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " echo off",
+    },
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " echo on",
+    },
+    qemu::Step::Forbid {
+        tag: "console2",
+        text: " echo on",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "nr.out: restored",
+    },
+    qemu::Step::Type("ttytest busy /tmp/b.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "b.out: busy refused after ",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "b.out: streams 000 0x0",
+    },
+    qemu::Step::Allow {
+        tag: "console2",
+        text: " echo on",
+    },
+    qemu::Step::Type("ttytest orphan /tmp/o.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "o.out: orphan",
+    },
+    qemu::Step::Type("ttytest stopped /tmp/hold.tick /tmp/st.out\n"),
+    // `orphan` answered only once `hold` had counted to 1: a number here shows it ran (review
+    // of Task 6, m-2), and its standing still that the line's end killed it.
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "st.out: stopped at ",
+        min: 1,
+        warn: None,
+    },
+    qemu::Step::Type("cterm isatty > /tmp/c1.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "c1.out: isatty 101",
+    },
+    qemu::Step::Type("cterm termios > /tmp/c2.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "c2.out: termios ok",
+    },
+    qemu::Step::Type("cterm winsize > /tmp/c3.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "c3.out: winsize ",
+        min: 20,
+        warn: None,
+    },
+    qemu::Step::Type("cterm interrupt > /tmp/c4.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "c4.out: waiting",
+    },
+    qemu::Step::Monitor("sendkey ctrl-c"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "c4.out: interrupted",
+    },
+    qemu::Step::Type(
+        "echo 'echo go > /tmp/go.out; read -n 1 k; echo \"k=$k\" > /tmp/k.out; read -s p; echo \"p=$p\" > /tmp/p.out' > /tmp/r.sh; fude /tmp/r.sh\n",
+    ),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "go.out: go",
+    },
+    qemu::Step::Type("x"),
+    // `read -s` turns echo off at once; `checker` may log `k.out` after that (every 200 ms).
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "k.out: k=x",
+    },
+    qemu::Step::Expect {
+        tag: "console2",
+        text: " echo off",
+    },
+    qemu::Step::Type("hush\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "p.out: p=hush",
     },
 ];
 
@@ -4285,7 +4594,8 @@ mod tests {
 
     /// Phase 7.5b Task 3: a fude boot fails on every line of [`FUDE_BOOT_FAIL_ON`] but those its
     /// script allows; those it forbids itself from the start, so they fail it everywhere but in
-    /// the window it opens. Only the fude-start boot opens one, for its kill.
+    /// the window it opens. Only the fude-start boot opens one, for its kill, and fude-term, for
+    /// its two crashes.
     #[test]
     fn a_fude_boot_forbids_what_it_allows_outside_the_window() {
         for (name, lines) in FUDE_BOOTS {
@@ -4295,6 +4605,8 @@ mod tests {
                 .collect();
             if name == "fude-start" {
                 assert_eq!(allowed, [("", KILLED), ("user", KILLED_AT_TOUCH)]);
+            } else if name == "fude-term" {
+                assert_eq!(allowed, [("", KILLED)]);
             } else {
                 assert!(allowed.is_empty(), "{name}: {allowed:?}");
             }

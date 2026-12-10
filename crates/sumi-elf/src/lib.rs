@@ -63,11 +63,68 @@ pub struct ElfImage {
 /// `sumi_abi::layout::STACK_MIN`, or `STACK_DEFAULT` if it asks for nothing. Always whole
 /// pages, from `STACK_MIN` to `STACK_MAX` ([`parse`] refuses a file that asks for more).
 pub fn main_stack_size(image: &ElfImage) -> u64 {
-    match image.stack_size {
+    stack_size_for(image.stack_size)
+}
+
+/// [`main_stack_size`] of what a file asks for (`ElfImage::stack_size`).
+fn stack_size_for(asked: Option<u64>) -> u64 {
+    match asked {
         None => STACK_DEFAULT,
         // At most `STACK_MAX`, so rounding up cannot overflow.
         Some(asked) => asked.next_multiple_of(PAGE).clamp(STACK_MIN, STACK_MAX),
     }
+}
+
+/// The size of the main stack of a program whose file begins with `head` (its ELF header and
+/// program-header table: [`headers_len`] bytes or more): [`main_stack_size`] of what
+/// [`parse_headers`] reads there, without the list of segments. `None` if `head` is not such
+/// headers, or asks for more than a stack may be: a file the kernel would not have started.
+/// Never panics on any input.
+pub fn main_stack_size_in(head: &[u8]) -> Option<u64> {
+    let Header {
+        phoff,
+        phentsize,
+        phnum,
+        table_end,
+        ..
+    } = header(head).ok()?;
+    if table_end > head.len() {
+        return None;
+    }
+    let mut asked = None;
+    for i in 0..phnum {
+        let p = phoff + i * phentsize;
+        if u32_at(head, p)? == PT_GNU_STACK {
+            match u64_at(head, p + 40)? {
+                0 => {}
+                size if size > STACK_MAX => return None,
+                size => asked = Some(size),
+            }
+        }
+    }
+    Some(stack_size_for(asked))
+}
+
+/// The size of the main stack the kernel gave a running program, read from the program's own
+/// headers in memory ([`main_stack_size_in`]): the stack is that many bytes, ending at the
+/// address the program was entered with in its stack pointer. `None` if no headers are
+/// there (`ehdr` is null: a file linked without them in its first segment).
+///
+/// # Safety
+/// `ehdr` is null, or the address the running program's file was loaded at (the linker's
+/// `__ehdr_start`), with the file's ELF header and program-header table mapped readable
+/// from there, as Sumi's linker scripts place them (`SIZEOF_HEADERS` starts the first
+/// segment).
+pub unsafe fn own_main_stack_size(ehdr: *const u8) -> Option<u64> {
+    if ehdr.is_null() {
+        return None;
+    }
+    // SAFETY: the caller's contract: the ELF header's 64 bytes are mapped readable there,
+    // and nothing writes them.
+    let len = headers_len(unsafe { core::slice::from_raw_parts(ehdr, EHDR_SIZE) }).ok()?;
+    // SAFETY: as above, for the header and the table it names (`len` bytes, at most
+    // `HEADERS_MAX`), which the first segment holds.
+    main_stack_size_in(unsafe { core::slice::from_raw_parts(ehdr, len) })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -920,6 +977,50 @@ mod tests {
             let img = parse(&valid_dyn(&[(GNU_STACK, R | W, asked)])).unwrap();
             assert_eq!(main_stack_size(&img), size, "{asked}");
         }
+    }
+
+    #[test]
+    fn stack_size_from_headers_alone() {
+        // What a running program reads from its own headers is what the loader gave it.
+        for extra in [
+            vec![],
+            vec![(GNU_STACK, R | W, 0)],
+            vec![(GNU_STACK, R | W, 1)],
+            vec![(GNU_STACK, R | W, 16 << 10)],
+            vec![(GNU_STACK, R | W | X, (64 << 10) + 1)],
+            vec![(GNU_STACK, R | W, 16 << 20)],
+            vec![(GNU_STACK, R | W, 256 << 20)],
+            vec![(GNU_STACK, R | W, 1 << 20), (GNU_STACK, R | W, 2 << 20)],
+            vec![(GNU_STACK, R | W, 2 << 20), (GNU_STACK, R | W, 0)],
+            vec![(NOTE, R, 5 << 20), (GNU_STACK, R | W, 3 << 20)],
+        ] {
+            let file = valid_dyn(&extra);
+            let want = main_stack_size(&parse(&file).unwrap());
+            let headers = headers_len(&file[..64]).unwrap();
+            assert_eq!(
+                main_stack_size_in(&file[..headers]),
+                Some(want),
+                "{extra:?}"
+            );
+            assert_eq!(main_stack_size_in(&file), Some(want), "{extra:?}");
+            // SAFETY: the file's own bytes, headers and all, readable for the call.
+            assert_eq!(unsafe { own_main_stack_size(file.as_ptr()) }, Some(want));
+            // Without the whole table: nothing.
+            assert_eq!(main_stack_size_in(&file[..headers - 1]), None, "{extra:?}");
+        }
+        assert_eq!(
+            main_stack_size_in(&valid()),
+            Some(8 << 20),
+            "a fixed-address file"
+        );
+        // More than a stack may be, no ELF header, nothing at all.
+        let over = valid_dyn(&[(GNU_STACK, R | W, (256 << 20) + 1)]);
+        assert!(parse(&over).is_err());
+        assert_eq!(main_stack_size_in(&over), None);
+        assert_eq!(main_stack_size_in(&[0; 64]), None);
+        assert_eq!(main_stack_size_in(&[]), None);
+        // SAFETY: null is allowed, and read from nowhere.
+        assert_eq!(unsafe { own_main_stack_size(core::ptr::null()) }, None);
     }
 
     fn text(e: ElfError) -> std::string::String {

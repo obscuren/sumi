@@ -40,7 +40,14 @@
 //! - **A copy under a spinning lock, with interrupts off, or under a sleeping lock** (a
 //!   stream's turn) cannot: its caller calls [`fill_user`] on the range *before* it takes
 //!   the lock, and the copy then finds the pages there. If another thread unmaps them in
-//!   between, the copy faults and the call returns `Fault`, as it always did.
+//!   between, or gives them back (`vm_give_back`), the copy faults and the call returns
+//!   `Fault`, as it always did.
+//!
+//! A page given back by another thread while a call copies is the same case as a page
+//! unmapped then, for every copy here: the copy completes into the old frame (a give-back
+//! frees a frame only after its TLB shootdown, which a copy made with interrupts off holds up
+//! until it is done) or faults, and a fault is the path above: fill and copy once more, or
+//! `Fault`. No copy here reaches a frame any other way.
 //!
 //! Every fill for a system call is bounded: at most `vmm::FILL_PAGES_MAX` pages in one hold
 //! of the address-space lock, with a check for a kill of the calling thread between holds.
@@ -50,8 +57,9 @@
 //!
 //! In ktest builds a copy that faults where it may not fill notes its address, and the
 //! system-call dispatcher then asks whether a fill-on-touch page was missing there
-//! ([`settle_miss`]): a call site that forgot its [`fill_user`]. The test harness fails any
-//! test that leaves [`locked_misses`] above zero.
+//! ([`settle_miss`]): a call site that forgot its [`fill_user`], unless a give-back took
+//! pages out while the call ran. The test harness fails any test that leaves
+//! [`locked_misses`] above zero.
 //!
 //! Another process's memory is read differently ([`read_translated`], for
 //! `process_read_memory`): through that address space's page tables and the HHDM, under its
@@ -262,10 +270,12 @@ static LOCKED_MISSES: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 
 /// How many copies since boot faulted where they could not fill (under a spinning or a
 /// sleeping lock, or with interrupts off) on a page of a fill-on-touch mapping that was not
-/// there (ktest builds): each a call site whose [`fill_user`] is missing or covers too
-/// little, 0 in a correct kernel. The test harness fails a test that leaves it above zero.
-/// (A test that has another thread unmap and map again a fill-on-touch range between a
-/// call's fill and its copy would count one for a correct kernel; none does.)
+/// there (ktest builds), in a system call during which no give-back took pages out: each a
+/// call site whose [`fill_user`] is missing or covers too little, 0 in a correct kernel. The
+/// test harness fails a test that leaves it above zero. (A test that has another thread
+/// unmap and map again a fill-on-touch range between a call's fill and its copy would count
+/// one for a correct kernel; none does. One that has another thread give the range back
+/// does not count: see [`settle_miss`].)
 #[cfg(feature = "ktest")]
 pub fn locked_misses() -> u64 {
     LOCKED_MISSES.load(core::sync::atomic::Ordering::Relaxed)
@@ -283,8 +293,18 @@ fn note_miss(addr: u64) {
 /// call faulted where it could not fill, counts it in [`locked_misses`] when the page it
 /// faulted on is a fill-on-touch page that is still not there. A fault on anything else is
 /// what the copy's caller reported it as: `Fault`.
+///
+/// `give_backs` is `vmm::give_backs()` as the call began. If it has moved, a give-back
+/// (`vm_give_back`, by another thread) took pages out of some page tables while the call
+/// ran, and may be why the page the call had filled was gone at its copy: a correct call
+/// returns `Fault` then, and nothing is counted. The count is compared under the address
+/// space's lock, where a give-back adds to it right after it has cleared its entries: one
+/// that cleared the page before this point has counted, and one that had counted before
+/// the call began cleared its entries before the call's fill looked at them. (Any
+/// give-back in the system excuses the miss, not only one of this range: the guard may
+/// miss a missing fill in a test that races give-backs, never count a correct call.)
 #[cfg(feature = "ktest")]
-pub fn settle_miss(call: u64) {
+pub fn settle_miss(call: u64, give_backs: u64) {
     let Some(addr) = sched::take_missed_fill() else {
         return;
     };
@@ -296,7 +316,9 @@ pub fn settle_miss(call: u64) {
     }
     let missing = {
         let space = process.space();
-        space.on_touch_mapping(addr).is_some() && space.translate(VirtAddr::new(addr)).is_none()
+        space.on_touch_mapping(addr).is_some()
+            && space.translate(VirtAddr::new(addr)).is_none()
+            && crate::mm::vmm::give_backs() == give_backs
     };
     if missing {
         LOCKED_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -435,10 +457,12 @@ pub fn read_translated(space: &AddressSpace, src: u64, dst: &mut [u8]) -> Result
                 // SAFETY: `phys..phys + n` lies in one frame mapped as user memory of `space`,
                 // which stays mapped while the caller holds its lock, or in a frame of an
                 // object a mapping of `space` holds (a frame of a fill-on-touch object stays
-                // until the object is dropped); the HHDM maps all of RAM, so `from` is valid
-                // for `n` bytes. The process's bytes are plain memory no Rust reference
-                // covers, so a concurrent write by it races only on their values; `dst` is
-                // kernel memory, so the ranges do not overlap.
+                // until the object is dropped or the page is given back, and a give-back
+                // holds this lock from before it takes the page out of the object until
+                // the frame is free: `AddressSpace::give_back`); the HHDM maps all of RAM, so
+                // `from` is valid for `n` bytes. The process's bytes are plain memory no Rust
+                // reference covers, so a concurrent write by it races only on their values;
+                // `dst` is kernel memory, so the ranges do not overlap.
                 unsafe { core::ptr::copy_nonoverlapping(from, dst[done..].as_mut_ptr(), n) };
             }
             None => dst[done..done + n].fill(0),

@@ -2,7 +2,7 @@
 //! part of `std` shares (`init`, `cleanup`, `abort_internal`, `unsupported`), the process
 //! entry ([`start`]), the start-up message ([`startup`]), owned handles ([`handle`]), futexes
 //! ([`futex`]), static thread-local storage ([`tls`]), the namespace and file protocol client
-//! ([`ns`]) and reading and writing streams ([`stream`]).
+//! ([`ns`]), reading and writing streams ([`stream`]) and the console terminal ([`terminal`]).
 //!
 //! The per-feature files beside this one (`alloc.rs`, `args.rs`, `env.rs`, `error.rs`,
 //! `fs.rs`, `paths.rs`, `pipe.rs`, `process.rs`, `random.rs`, `stdio.rs`, `thread.rs`,
@@ -24,6 +24,7 @@ pub mod ns;
 mod start;
 pub mod startup;
 pub mod stream;
+pub mod terminal;
 pub mod tls;
 
 /// The exit code of a process whose `std` ran out of memory before `main`: its thread-local

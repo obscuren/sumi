@@ -782,7 +782,8 @@ pub const SYS_RANDOM_GET: u64 = 70;
 /// page appears, zeroed, the first time it is touched, through a mapping of the object (by
 /// the program, or by a system call that reads or writes user memory there) or by
 /// [`SYS_VMO_WRITE`], and is charged to the caller's job then, one page at a time, before it
-/// is taken. Pages stay until the object is destroyed. Only the object's record (and the
+/// is taken. Pages stay until the object is destroyed or the program gives them back
+/// ([`SYS_VM_GIVE_BACK`]). Only the object's record (and the
 /// table that will name its pages: 8 bytes for every 64 pages) is charged at creation.
 /// Returns its handle, with [`VMO_ON_TOUCH_RIGHTS`]: [`rights::READ`], [`rights::WRITE`],
 /// [`rights::MAP`] and [`rights::DUPLICATE`]; never [`rights::TRANSFER`] (the object never
@@ -802,6 +803,27 @@ pub const SYS_RANDOM_GET: u64 = 70;
 /// `Invalid` if `size` is 0 or more than [`layout::ON_TOUCH_MAX`]; `NoMemory` if the caller's
 /// job (or handle table) has no room for the record.
 pub const SYS_VMO_CREATE_ON_TOUCH: u64 = 71;
+/// `vm_give_back(addr, len)`: gives the touched pages of `addr..addr + len` back to the system.
+/// The range lies in the caller's own address space, wholly inside one mapping of a
+/// fill-on-touch memory object ([`SYS_VMO_CREATE_ON_TOUCH`]; a program's main stack and its
+/// threads' stacks are such mappings). Every page of the range that is there leaves the
+/// object: it is taken out of every mapping of the object, freed, and the job that made the
+/// object is charged one frame less for it. The object, its size and its mappings stay; a
+/// page of the range reads as zeros again, and its next touch fills it anew, charged again.
+/// Pages of the range that were never touched cost nothing and are skipped, so giving a range
+/// back twice is harmless. Page tables stay. Returns 0.
+///
+/// Once the call returns no thread of the process, on any core, still reaches the old pages.
+/// A thread that touches the range, or has a system call copy to or from it, while another
+/// gives it back gets one outcome or the other: the old bytes, zeros, or the call's error.
+/// What a thread still needs (its own stack above its stack pointer) is its own to keep out
+/// of the range.
+///
+/// `Invalid`, and nothing changed, if `addr` or `len` is not a multiple of 4096, `len` is 0,
+/// `addr + len` overflows or passes the top of user space, or the range does not lie wholly
+/// inside one mapping of a fill-on-touch object (it is not mapped, reaches past the mapping's
+/// end, or is a mapping of any other memory object).
+pub const SYS_VM_GIVE_BACK: u64 = 72;
 
 /// The rights of the handle [`SYS_VMO_CREATE_ON_TOUCH`] returns: never [`rights::TRANSFER`],
 /// never [`rights::EXECUTE`].
@@ -888,6 +910,33 @@ pub mod layout {
     /// picks, one of [`STACK_RANDOM_PAGES`] counted down from [`STACK_TOP_MAX`].
     pub const fn stack_top(r: u64) -> u64 {
         STACK_TOP_MAX - (r % STACK_RANDOM_PAGES) * PAGE
+    }
+
+    /// What a thread may give back of its stack (`SYS_VM_GIVE_BACK`): the stack is
+    /// `low..top`, the thread's stack pointer is `sp`, and it keeps `margin` bytes below
+    /// `sp`. The answer is the stack from its lowest address up to `sp - margin` rounded
+    /// down to a whole page, as `(address, length)`; `Ok(None)` when that is empty (the
+    /// thread is within `margin` of its stack's end: there is nothing to give).
+    ///
+    /// Everything below a thread's stack pointer is dead, so the range holds nothing the
+    /// thread still uses; the margin keeps the pages its next calls touch first, and the
+    /// frame of whoever asks. `Invalid` if `margin` is less than a page, if `low` is not
+    /// page aligned, or if `sp` is not inside the stack (`low < sp <= top`: the thread runs
+    /// on another stack than the one it gave, and must not give that one away).
+    pub const fn stack_give_back(
+        low: u64,
+        top: u64,
+        sp: u64,
+        margin: u64,
+    ) -> Result<Option<(u64, u64)>, super::Error> {
+        if margin < PAGE || !low.is_multiple_of(PAGE) || sp <= low || sp > top {
+            return Err(super::Error::Invalid);
+        }
+        let end = sp.saturating_sub(margin) / PAGE * PAGE;
+        if end <= low {
+            return Ok(None);
+        }
+        Ok(Some((low, end - low)))
     }
 }
 
@@ -2844,8 +2893,89 @@ mod tests {
     }
 
     #[test]
+    fn stack_give_back_keeps_the_margin() {
+        use layout::stack_give_back;
+        const PAGE: u64 = 4096;
+        let (low, top) = (0x7000_0000, 0x7000_0000 + 256 * PAGE);
+        // The stack from its lowest address up to the stack pointer less the margin.
+        let sp = low + 100 * PAGE;
+        assert_eq!(
+            stack_give_back(low, top, sp, 4 * PAGE),
+            Ok(Some((low, 96 * PAGE)))
+        );
+        // Rounded down to a page: a stack pointer inside a page keeps that page too.
+        assert_eq!(
+            stack_give_back(low, top, sp + 8, 4 * PAGE),
+            Ok(Some((low, 96 * PAGE)))
+        );
+        assert_eq!(
+            stack_give_back(low, top, sp - 8, 4 * PAGE),
+            Ok(Some((low, 95 * PAGE)))
+        );
+        // A margin that is no whole number of pages keeps the page it ends in.
+        assert_eq!(
+            stack_give_back(low, top, sp, PAGE + 1),
+            Ok(Some((low, 98 * PAGE)))
+        );
+        // The whole stack but the margin, from its very top.
+        assert_eq!(
+            stack_give_back(low, top, top, PAGE),
+            Ok(Some((low, 255 * PAGE)))
+        );
+    }
+
+    #[test]
+    fn stack_give_back_of_nothing_is_ok() {
+        use layout::stack_give_back;
+        const PAGE: u64 = 4096;
+        let (low, top) = (0x7000_0000, 0x7000_0000 + 16 * PAGE);
+        // Within the margin of the stack's end: nothing to give, and no error.
+        assert_eq!(
+            stack_give_back(low, top, low + 4 * PAGE, 4 * PAGE),
+            Ok(None)
+        );
+        assert_eq!(stack_give_back(low, top, low + PAGE, 4 * PAGE), Ok(None));
+        assert_eq!(stack_give_back(low, top, low + 8, PAGE), Ok(None));
+        // A margin larger than the address itself does not wrap around.
+        assert_eq!(
+            stack_give_back(PAGE, 16 * PAGE, 2 * PAGE, u64::MAX),
+            Ok(None)
+        );
+        // One page above the margin: that page.
+        assert_eq!(
+            stack_give_back(low, top, low + 5 * PAGE, 4 * PAGE),
+            Ok(Some((low, PAGE)))
+        );
+    }
+
+    #[test]
+    fn stack_give_back_refusals() {
+        use layout::stack_give_back;
+        const PAGE: u64 = 4096;
+        let (low, top) = (0x7000_0000, 0x7000_0000 + 16 * PAGE);
+        let sp = low + 8 * PAGE;
+        // A margin under a page.
+        assert_eq!(stack_give_back(low, top, sp, 0), Err(Error::Invalid));
+        assert_eq!(stack_give_back(low, top, sp, PAGE - 1), Err(Error::Invalid));
+        // A stack pointer that is not on the stack: below it, at its lowest address (a full
+        // stack has no room for a frame), above its top.
+        assert_eq!(
+            stack_give_back(low, top, low - 8, PAGE),
+            Err(Error::Invalid)
+        );
+        assert_eq!(stack_give_back(low, top, low, PAGE), Err(Error::Invalid));
+        assert_eq!(
+            stack_give_back(low, top, top + 8, PAGE),
+            Err(Error::Invalid)
+        );
+        // A stack that does not start at a page.
+        assert_eq!(stack_give_back(low + 8, top, sp, PAGE), Err(Error::Invalid));
+    }
+
+    #[test]
     fn on_touch_numbers_are_stable() {
         assert_eq!(SYS_VMO_CREATE_ON_TOUCH, 71);
+        assert_eq!(SYS_VM_GIVE_BACK, 72);
         // Never TRANSFER (it never leaves its process), never EXECUTE.
         assert_eq!(
             VMO_ON_TOUCH_RIGHTS,

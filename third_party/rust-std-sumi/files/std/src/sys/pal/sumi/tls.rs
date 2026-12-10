@@ -25,7 +25,7 @@
 
 use sumi_sys::{Error, MAP_WRITE};
 
-use crate::cell::UnsafeCell;
+use crate::cell::{Cell, UnsafeCell};
 use crate::ptr;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sys::pal::handle::OwnedHandle;
@@ -350,6 +350,38 @@ fn free_range(bytes: u64, at: u64) {
             free.push((bytes, at));
         }
     });
+}
+
+/// The running thread's stack: its lowest address and its top (the end of its mapping);
+/// `(0, 0)` while it is not known. Set once, by the thread itself as it starts
+/// ([`set_stack`]), after its FS base.
+#[thread_local]
+static STACK: Cell<(u64, u64)> = Cell::new((0, 0));
+
+/// Notes the calling thread's stack, `low..top`: the main thread's from the stack pointer
+/// the kernel entered the program with, a new thread's from its [`ThreadArea`]. Called once
+/// the thread's FS base is set.
+pub(crate) fn set_stack(low: u64, top: u64) {
+    STACK.set((low, top));
+}
+
+/// The calling thread's stack (`std::os::sumi::thread::stack_bounds`): its lowest address
+/// and its top, if the thread is the main one or one `std` started.
+pub(crate) fn stack() -> Option<(u64, u64)> {
+    let (low, top) = STACK.get();
+    (top != 0).then_some((low, top))
+}
+
+/// The main stack, from the stack pointer `sp` the kernel entered the program with (the
+/// stack's top, or within a page below it): it is as large as the program's file asks
+/// (`sumi_elf::own_main_stack_size`, from the file's own headers in memory, where the loader
+/// read the same). `None` if the headers do not say.
+pub(crate) fn main_stack(sp: u64) -> Option<(u64, u64)> {
+    // SAFETY: `__ehdr_start` is where the program's file is loaded, its ELF header and
+    // program headers mapped readable from there (see the declaration above).
+    let size = unsafe { sumi_elf::own_main_stack_size(&raw const __ehdr_start) }?;
+    let top = sp.checked_next_multiple_of(PAGE)?;
+    Some((top.checked_sub(size)?, top))
 }
 
 /// Gives the calling thread, the main one, its thread-local area and points its FS base at

@@ -25,9 +25,9 @@ use sumi_abi::{
     SYS_PROCESS_READ_MEMORY, SYS_PROCESS_STATUS, SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_RANDOM_GET,
     SYS_SET_FS_BASE, SYS_SPAWN, SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE,
     SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY,
-    SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE,
-    SYS_VMO_CREATE_CHARGED, SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP,
-    SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
+    SYS_THREAD_STATUS, SYS_TIMER_CANCEL, SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VM_GIVE_BACK,
+    SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED, SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_MAP, SYS_VMO_READ,
+    SYS_VMO_UNMAP, SYS_VMO_WRITE, SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
 
 use self::channel::{channel_create, channel_read, channel_write};
@@ -41,7 +41,7 @@ use self::job::{
 };
 use self::log::{log_panic_report, log_read, log_reader_create, log_write};
 use self::memory::{
-    framebuffer_claim, quota_create, quota_used, vmo_create, vmo_create_charged,
+    framebuffer_claim, quota_create, quota_used, vm_give_back, vmo_create, vmo_create_charged,
     vmo_create_on_touch, vmo_map, vmo_read, vmo_unmap, vmo_write,
 };
 use self::port::{
@@ -67,6 +67,9 @@ pub const SYS_TEST_IRQ_ENABLED: u64 = 0xFFFF_0001;
 /// Runs system call `nr` with `args` (rdi, rsi, rdx, r10, r8, r9) and returns the value for
 /// RAX: ≥ 0 on success, a negative [`Error`] otherwise. Called with interrupts enabled.
 pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
+    // For `settle_miss`, below: whether a give-back took pages out during this call.
+    #[cfg(feature = "ktest")]
+    let give_backs = crate::mm::vmm::give_backs();
     let result = match nr {
         SYS_DEBUG_WRITE => debug_write(args[0], args[1], args[2]),
         SYS_HANDLE_CLOSE => handle_close(args[0]),
@@ -82,6 +85,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
         SYS_VMO_READ => vmo_read(args[0], args[1], args[2], args[3]),
         SYS_VMO_MAP => vmo_map(args[0], args[1], args[2]),
         SYS_VMO_UNMAP => vmo_unmap(args[0]),
+        SYS_VM_GIVE_BACK => vm_give_back(args[0], args[1]),
         SYS_SPAWN => spawn(args[0]),
         SYS_PROCESS_STATUS => process_status(args[0], args[1]),
         SYS_PROCESS_KILL => process_kill(args[0]),
@@ -145,7 +149,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> i64 {
     };
     // A copy of the call that faulted where it could not fill a page: was a fill missing?
     #[cfg(feature = "ktest")]
-    crate::user::usercopy::settle_miss(nr);
+    crate::user::usercopy::settle_miss(nr, give_backs);
     result_to_rax(result)
 }
 
@@ -412,6 +416,12 @@ mod tests {
         assert_eq!(
             dispatch(SYS_SPAWN, [0x40_0000, 0, 0, 0, 0, 0]),
             Error::Fault as i64
+        );
+        // `vm_give_back` takes no handle; a kernel thread has no address space to give
+        // pages back from.
+        assert_eq!(
+            dispatch(SYS_VM_GIVE_BACK, [0x40_0000, 4096, 0, 0, 0, 0]),
+            Error::Invalid as i64
         );
         // The futex calls take no handle; a kernel thread has no user memory.
         assert_eq!(

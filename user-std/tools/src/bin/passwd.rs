@@ -1,8 +1,10 @@
 //! `passwd`: change a password (consoles spec §16.5; plan 7d Task 5).
 //!
 //! - `passwd`: your own. It asks for the current password and the new one twice on the
-//!   terminal with echo off (`SET_MODES` on its `tty`, put back after), then `CHANGE_OWN` on
-//!   `/svc/accounts`, which checks the current one for the kernel's stamp's user.
+//!   terminal with echo off (through `std`'s terminal, its own connection to its console job,
+//!   put back after; with no terminal whose echo it can turn off it refuses), then
+//!   `CHANGE_OWN` on `/svc/accounts`, which checks the current one for the kernel's stamp's
+//!   user.
 //! - `passwd <user>`: another's. It asks `privd` for `accounts.change <user>` (the policy and
 //!   the admin box: the box asks for **your** password), then for the new password twice, and
 //!   sends `SET_PASSWORD` on the one-use connection it got.
@@ -42,15 +44,13 @@ mod sumi {
 #[cfg(target_os = "sumi")]
 mod sumi {
     use std::io::{Read, Write};
-    use std::os::sumi::handle::IntoRawHandle;
-    use std::os::sumi::startup;
+    use std::os::sumi::terminal::{self, Terminal};
     use std::process::ExitCode;
 
     use sumi_accounts::{PASSWORD_MAX, PasswordLine, Zeroizing, read_password_line};
     use sumi_proto::accounts::{ChangeOwn, SetPassword};
     use sumi_proto::header::Header;
     use sumi_proto::privilege::ACCOUNTS_CHANGE;
-    use sumi_proto::term::{CurrentModes, GetModes, Modes, SetModes};
     use sumi_proto::{CANCELLED, OK, Status, from_error};
     use sumi_rt::supervise::StatusName;
     use sumi_rt::{Error, Handle, call, deadline_after, handle_close, ns, privilege};
@@ -91,57 +91,36 @@ mod sumi {
         Ok(buf)
     }
 
-    /// The terminal with echo off while it lives (as it was after).
+    /// The terminal with echo off while it lives (as it was after). Through `std`'s terminal,
+    /// the program's own connection to its console job: no further connection is taken, so
+    /// the console's limit of 16 a job cannot leave the echo on (review of Task 6, m-4).
     struct NoEcho {
-        tty: Option<Handle>,
-        was: Modes,
+        term: &'static Terminal,
+        was: terminal::Modes,
     }
 
     impl NoEcho {
-        fn new() -> NoEcho {
-            let tty = startup::take("tty").map(|h| Handle(h.into_raw_handle()));
-            let mut quiet = NoEcho {
-                tty,
-                was: Modes::COOKED,
-            };
-            let Some(tty) = quiet.tty else { return quiet };
-            let mut buf = [0u8; 64];
-            let mut reply = [0u8; 64];
-            if let Ok(len) = GetModes.encode(&mut buf)
-                && let Ok(info) = call(
-                    tty,
-                    &mut buf[..len],
-                    &[],
-                    &mut reply,
-                    &mut [],
-                    deadline_after(CALL_NS),
-                )
-                && let Ok(m) = CurrentModes::decode(&reply[..(info.bytes as usize).min(64)])
-            {
-                quiet.was = m.modes;
-            }
-            quiet.set(Modes {
-                echo: false,
-                ..quiet.was
-            });
-            quiet
+        /// Echo off, or why it cannot be: then no secret is read.
+        fn new() -> Result<NoEcho, String> {
+            let term = terminal::current().ok_or("no terminal")?;
+            let was = term.modes().map_err(|e| e.to_string())?;
+            term.set_modes(terminal::Modes { echo: false, ..was })
+                .map_err(|e| e.to_string())?;
+            Ok(NoEcho { term, was })
         }
 
-        fn set(&self, modes: Modes) {
-            let Some(tty) = self.tty else { return };
-            let mut buf = [0u8; 64];
-            if let Ok(len) = (SetModes { modes }).encode(&mut buf) {
-                let _ = ask(tty, &mut buf[..len]);
-            }
+        /// [`NoEcho::new`], or the exit status after saying why not.
+        fn or_refuse() -> Result<NoEcho, ExitCode> {
+            NoEcho::new().map_err(|e| {
+                eprintln!("passwd: cannot turn echo off here: {e}");
+                ExitCode::from(1)
+            })
         }
     }
 
     impl Drop for NoEcho {
         fn drop(&mut self) {
-            self.set(self.was);
-            if let Some(tty) = self.tty {
-                let _ = handle_close(tty);
-            }
+            let _ = self.term.set_modes(self.was);
         }
     }
 
@@ -191,7 +170,10 @@ mod sumi {
     }
 
     fn own(view: Handle) -> ExitCode {
-        let quiet = NoEcho::new();
+        let quiet = match NoEcho::or_refuse() {
+            Ok(q) => q,
+            Err(code) => return code,
+        };
         let Some(old) = read_secret("Current password: ") else {
             return ExitCode::from(1);
         };
@@ -228,7 +210,13 @@ mod sumi {
             Ok(a) => a,
             Err(s) => return failed(user, s),
         };
-        let quiet = NoEcho::new();
+        let quiet = match NoEcho::or_refuse() {
+            Ok(q) => q,
+            Err(code) => {
+                let _ = handle_close(admin);
+                return code;
+            }
+        };
         let new = match new_password() {
             Ok(n) => n,
             Err(code) => {

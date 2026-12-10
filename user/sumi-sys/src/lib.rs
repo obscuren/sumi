@@ -37,7 +37,7 @@ use sumi_abi::{
     SYS_QUOTA_CREATE, SYS_QUOTA_USED, SYS_RANDOM_GET, SYS_SET_FS_BASE, SYS_SPAWN,
     SYS_STREAM_CREATE, SYS_STREAM_READ, SYS_STREAM_WRITE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
     SYS_THREAD_SELF, SYS_THREAD_SET_PRIORITY, SYS_THREAD_STATUS, SYS_TIMER_CANCEL,
-    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED,
+    SYS_TIMER_CREATE, SYS_TIMER_SET, SYS_VM_GIVE_BACK, SYS_VMO_CREATE, SYS_VMO_CREATE_CHARGED,
     SYS_VMO_CREATE_ON_TOUCH, SYS_VMO_MAP, SYS_VMO_READ, SYS_VMO_UNMAP, SYS_VMO_WRITE,
     SYS_WAIT_ASYNC, SYS_WAIT_ONE, SYS_YIELD,
 };
@@ -760,6 +760,16 @@ pub fn vmo_map(h: Handle, addr: u64, flags: u64) -> Result<u64, Error> {
 /// Removes the memory-object mapping that starts at `addr`.
 pub fn vmo_unmap(addr: u64) -> Result<(), Error> {
     check(syscall6(SYS_VMO_UNMAP, [addr, 0, 0, 0, 0, 0])).map(|_| ())
+}
+
+/// Gives the touched pages of `addr..addr + len` back to the system: a page-aligned range
+/// wholly inside one mapping of a fill-on-touch memory object ([`vmo_create_on_touch`]; a
+/// stack is one). Each page that is there is freed and no longer charged to the job; the
+/// mapping stays, the range reads as zeros, and a page is filled (and charged) again when it
+/// is next touched. `Invalid`, and nothing changed, for any other range. The caller keeps
+/// what it still needs out of the range: for a stack, see `sumi_rt::stack::give_back_below`.
+pub fn vm_give_back(addr: u64, len: u64) -> Result<(), Error> {
+    check(syscall6(SYS_VM_GIVE_BACK, [addr, len, 0, 0, 0, 0])).map(|_| ())
 }
 
 /// Starts a process running the ELF image in the memory object `elf`, in `job`, named `name`,

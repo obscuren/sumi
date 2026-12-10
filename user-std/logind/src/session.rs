@@ -270,6 +270,8 @@ impl Logind {
             .handle("fd:1", owned(term.stdout))
             .handle("fd:2", owned(term.stderr))
             .handle("tty:job", owned(term.tty))
+            // The three streams are the session's console job's (phase 7.5b, invariant P7).
+            .terminal(0b111)
             .handle("job", owned(job))
             .handle("ns", owned(view))
             .identity(self.authority.0, account.uid, account.gid, &account.groups)

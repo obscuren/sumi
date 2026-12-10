@@ -13,17 +13,21 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use sumi_abi::{MSG_MAX_HANDLES, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE};
+use sumi_abi::{
+    MSG_MAX_BYTES, MSG_MAX_HANDLES, SIG_PEER_CLOSED, SIG_READABLE, SIG_SIGNALED, SIG_WRITABLE,
+};
+use sumi_proto::ctl::Message;
 use sumi_proto::dir::{Mkdir, Rename, Unlink};
 use sumi_proto::file::{READ_MAX, Read, ReadReply, Stat, StatReply, WRITE_MAX, Write, WriteReply};
 use sumi_proto::header::{HEADER_LEN, Header};
 use sumi_proto::rtc::{GetTime, Time};
+use sumi_proto::term::{CurrentModes, GetModes, GetSize, Modes, SetModes, Size};
 use sumi_proto::{OK, Status, kind};
 use sumi_rt::sync::Mutex;
-use sumi_rt::{Error, Handle, MAP_WRITE, WAIT_FOREVER};
+use sumi_rt::{Error, Handle, MAP_WRITE, MsgInfo, WAIT_FOREVER};
 
 use crate::calls::{Os, Posix};
-use crate::errno::{EAGAIN, ENOENT, ENOTDIR, EPIPE, Errno, from_error, from_status};
+use crate::errno::{EAGAIN, ENOENT, ENOTDIR, ENOTTY, EPIPE, Errno, from_error, from_status};
 use crate::mem::Space;
 
 /// The process's Linux state, from `_start`'s [`install`] on.
@@ -70,20 +74,48 @@ pub extern "C" fn __sumi_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64,
     }
 }
 
-/// Sumi, for [`Posix`]: the namespace root the process was started with, and the buffers
-/// file requests use.
+unsafe extern "C" {
+    /// musl's `errno` (thread-local, behind the thread pointer `__init_tls` set).
+    fn __errno_location() -> *mut core::ffi::c_int;
+}
+
+/// `int sumi_interrupt_fd(void)` (`<sumi/interrupt.h>`; phase 7.5b spec §5.4): a descriptor
+/// that reads one byte, `0x03`, for each Ctrl+C ([`Posix::interrupt_fd`]); `-1` with `errno`
+/// set if there is none (`EBUSY` once given, `ENOENT` with no `ctl`). Called from `main`, after
+/// musl's start: `errno` is there.
+#[unsafe(no_mangle)]
+pub extern "C" fn sumi_interrupt_fd() -> core::ffi::c_int {
+    let got = match POSIX.lock().as_mut() {
+        Some(posix) => posix.interrupt_fd(),
+        None => Err(crate::errno::ENOSYS),
+    };
+    got.unwrap_or_else(|errno| {
+        // SAFETY: musl's thread pointer is set before `main` runs, so `errno`'s place is the
+        // calling thread's, valid and writable.
+        unsafe { *__errno_location() = errno };
+        -1
+    })
+}
+
+/// Sumi, for [`Posix`]: the namespace root, the job connection and `ctl` the process was
+/// started with, and the buffers file requests use.
 pub struct Sumi {
     root: Option<Handle>,
+    tty: Option<Handle>,
+    ctl: Option<Handle>,
     timer: Option<Handle>,
     read_reply: Vec<u8>,
     write_request: Vec<u8>,
 }
 
 impl Sumi {
-    /// Over the namespace connection `root` (the start-up `ns`).
-    pub fn new(root: Option<Handle>) -> Sumi {
+    /// Over the namespace connection `root` (the start-up `ns`), the job connection `tty` (the
+    /// terminal's requests) and the control channel `ctl` (`sumi_interrupt_fd`).
+    pub fn new(root: Option<Handle>, tty: Option<Handle>, ctl: Option<Handle>) -> Sumi {
         Sumi {
             root,
+            tty,
+            ctl,
             timer: None,
             read_reply: Vec::new(),
             write_request: Vec::new(),
@@ -326,6 +358,90 @@ impl Os for Sumi {
 
     fn pid(&mut self) -> u64 {
         sumi_rt::own_pid().unwrap_or(1)
+    }
+
+    fn term_modes(&mut self) -> Result<Modes, Errno> {
+        let tty = self.tty.ok_or(ENOTTY)?;
+        let mut request = [0u8; HEADER_LEN];
+        let n = GetModes.encode(&mut request).map_err(from_status)?;
+        let mut reply = [0u8; HEADER_LEN + 8];
+        let len = request_on(tty, &mut request[..n], &mut reply, WAIT_FOREVER)?;
+        Ok(CurrentModes::decode(&reply[..len])
+            .map_err(from_status)?
+            .modes)
+    }
+
+    fn set_term_modes(&mut self, modes: Modes) -> Result<(), Errno> {
+        let tty = self.tty.ok_or(ENOTTY)?;
+        let mut request = [0u8; HEADER_LEN + 8];
+        let n = SetModes { modes }
+            .encode(&mut request)
+            .map_err(from_status)?;
+        // A refusal (`UNAVAILABLE`: the job is not in front) is `EIO`.
+        request_on(tty, &mut request[..n], &mut [0u8; HEADER_LEN], WAIT_FOREVER).map(drop)
+    }
+
+    fn term_size(&mut self) -> Result<Size, Errno> {
+        let tty = self.tty.ok_or(ENOTTY)?;
+        let mut request = [0u8; HEADER_LEN];
+        let n = GetSize.encode(&mut request).map_err(from_status)?;
+        let mut reply = [0u8; HEADER_LEN + 16];
+        let len = request_on(tty, &mut request[..n], &mut reply, WAIT_FOREVER)?;
+        Size::decode(&reply[..len]).map_err(from_status)
+    }
+
+    fn handle_interrupts(&mut self) -> Result<Handle, Errno> {
+        let ctl = self.ctl.take().ok_or(ENOENT)?;
+        let mut msg = [0u8; HEADER_LEN];
+        let sent = Message::HandlesInterrupts
+            .encode(&mut msg)
+            .map_err(from_status)
+            .and_then(|n| sumi_rt::channel_write(ctl, &msg[..n], &[]).map_err(from_error));
+        match sent {
+            Ok(()) => Ok(ctl),
+            Err(e) => {
+                let _ = sumi_rt::handle_close(ctl);
+                Err(e)
+            }
+        }
+    }
+
+    fn next_interrupt(&mut self, ctl: Handle, wait: bool) -> Result<bool, Errno> {
+        let mut buf = [0u8; HEADER_LEN];
+        let mut handles = [Handle(0); MSG_MAX_HANDLES];
+        loop {
+            let mut info = MsgInfo::default();
+            match sumi_rt::channel_read(ctl, &mut buf, &mut handles, &mut info) {
+                Ok(()) => {
+                    // Untrusted: handles that came are closed, anything but `Interrupt` let go.
+                    for &h in &handles[..(info.handles as usize).min(MSG_MAX_HANDLES)] {
+                        let _ = sumi_rt::handle_close(h);
+                    }
+                    let len = (info.bytes as usize).min(buf.len());
+                    if Message::decode(&buf[..len]) == Ok(Message::Interrupt) {
+                        return Ok(true);
+                    }
+                }
+                Err(Error::ShouldWait) if wait => {
+                    sumi_rt::wait_one(ctl, SIG_READABLE | SIG_PEER_CLOSED, WAIT_FOREVER)
+                        .map_err(from_error)?;
+                }
+                Err(Error::ShouldWait) => return Err(EAGAIN),
+                // Too large for a `ctl` message: read into a buffer of its size, let go.
+                Err(Error::Invalid) => {
+                    let mut big = vec![0u8; (info.bytes as usize).min(MSG_MAX_BYTES)];
+                    let mut again = MsgInfo::default();
+                    sumi_rt::channel_read(ctl, &mut big, &mut handles, &mut again)
+                        .map_err(from_error)?;
+                    for &h in &handles[..(again.handles as usize).min(MSG_MAX_HANDLES)] {
+                        let _ = sumi_rt::handle_close(h);
+                    }
+                }
+                // The starter is gone: the end.
+                Err(Error::PeerClosed) => return Ok(false),
+                Err(e) => return Err(from_error(e)),
+            }
+        }
     }
 
     fn exit(&mut self, code: i32) -> ! {

@@ -30,7 +30,7 @@ use crate::num::NonZero;
 use crate::ptr;
 use crate::sync::atomic::{Atomic, AtomicU32};
 use crate::sys::pal::handle::OwnedHandle;
-use crate::sys::pal::tls::{Locked, ThreadArea, unmap_in_region};
+use crate::sys::pal::tls::{Locked, ThreadArea, set_stack, unmap_in_region};
 use crate::sys::pal::{abort_internal, error};
 use crate::thread::ThreadInit;
 use crate::time::Duration;
@@ -97,10 +97,12 @@ fn stack_size(stack: usize) -> io::Result<u64> {
     }
 }
 
-/// What a new thread is given: `std`'s start of it and its thread pointer.
+/// What a new thread is given: `std`'s start of it, its thread pointer, and where its stack
+/// lies (its lowest address and its top).
 struct Start {
     init: Box<ThreadInit>,
     tp: u64,
+    stack: (u64, u64),
 }
 
 impl Thread {
@@ -116,7 +118,11 @@ impl Thread {
         let stack = stack_size(stack)?;
         reap();
         let area = ThreadArea::map(stack).map_err(error)?;
-        let start = Box::into_raw(Box::new(Start { init, tp: area.tp }));
+        let start = Box::into_raw(Box::new(Start {
+            init,
+            tp: area.tp,
+            stack: (area.base, area.base + stack),
+        }));
         match sumi_sys::thread_create(thread_start, area.stack_top, start.expose_provenance()) {
             Ok(thread) => Ok(Thread(Some(Started {
                 handle: OwnedHandle::from_raw(thread.handle().0),
@@ -167,18 +173,20 @@ impl Drop for Thread {
 }
 
 /// A new thread's entry: `arg` is its `Start`. Sets the FS base before anything can touch a
-/// thread-local, runs `std`'s start and the closure, runs the thread-local destructors and
-/// `rt::thread_cleanup` (as hermit's `thread_start` does), and ends the thread.
+/// thread-local, notes the thread's stack (`std::os::sumi::thread::stack_bounds`), runs
+/// `std`'s start and the closure, runs the thread-local destructors and `rt::thread_cleanup`
+/// (as hermit's `thread_start` does), and ends the thread.
 extern "C" fn thread_start(arg: usize) -> ! {
     let start = ptr::with_exposed_provenance_mut::<Start>(arg);
     // SAFETY: `Thread::new` made `start` for this thread and gave it up when the thread
     // started; reading a field touches no thread-local.
-    let tp = unsafe { (*start).tp };
+    let (tp, (low, top)) = unsafe { ((*start).tp, (*start).stack) };
     if sumi_sys::set_fs_base(tp).is_err() {
         // `tp` is in the port's region, a user address: not reached. No thread-local may be
         // touched without it, so no `rtabort!` (its message names the thread).
         abort_internal();
     }
+    set_stack(low, top);
     // The box is freed at the end of this block: a local still alive at `thread_exit` (which
     // does not return) would never be dropped, and so never freed. And only after `init`,
     // which must set the current thread before the allocator is called (upstream's

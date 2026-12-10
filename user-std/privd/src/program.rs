@@ -12,7 +12,7 @@ use privd::{
     Decision, How, Names, Outcome, PasswordGrant, Pending, Privilege, Wanted, Who, device_grant,
     outcome_line, startup_parts,
 };
-use sumi_abi::{LOG_INFO, LOG_WARN, OPENED_PROCESS_RIGHTS};
+use sumi_abi::{JOB_RIGHTS, LOG_INFO, LOG_WARN, OPENED_PROCESS_RIGHTS};
 use sumi_accounts::Zeroizing;
 use sumi_policy::Rule;
 use sumi_proto::accounts::{GetGroup, GroupKey, GroupReply, LookupName, LookupUid, UserReply};
@@ -418,9 +418,30 @@ impl Shared {
         else {
             return Err((BAD_MESSAGE, "its start-up message".into(), Some(run)));
         };
-        let privd::StartupParts { args, env, cwd } = parts;
+        let privd::StartupParts {
+            args,
+            env,
+            cwd,
+            terminal,
+        } = parts;
+        // A shell gets a `job` to start its programs in: the requester's, which has no `APP`
+        // (invariant A5). Made first: if it cannot be, nothing was started.
+        let own_job = if privd::gives_job(&path) {
+            match handle_duplicate(job, JOB_RIGHTS) {
+                Ok(dup) => Some(dup),
+                Err(e) => {
+                    return Err((UNAVAILABLE, format!("its job: {e:?}"), Some(run)));
+                }
+            }
+        } else {
+            None
+        };
         // A failed spawn consumes the handles given (`std` 7b follow-up).
-        let spawned = Command::new(path)
+        let mut command = Command::new(&path);
+        if let Some(own_job) = own_job {
+            command.handle("job", owned(own_job));
+        }
+        let spawned = command
             .args(args)
             .env_clear()
             .envs(env)
@@ -435,6 +456,8 @@ impl Shared {
             .handle("fd:0", owned(fd0))
             .handle("fd:1", owned(fd1))
             .handle("fd:2", owned(fd2))
+            // The requester's marks (`sudo`'s own): its terminal's streams stay terminals.
+            .terminal(terminal)
             .identity(self.authority.0, 0, 0, &[0])
             .job(owned(job))
             .spawn();

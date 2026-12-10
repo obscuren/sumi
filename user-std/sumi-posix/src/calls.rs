@@ -12,14 +12,29 @@
 //! only: [`crate::mem`]), `mprotect` (0: every mapping is read-write), `munmap`, `brk` (0:
 //! there is no break, so musl's allocator uses `mmap`), `rt_sigaction` and `rt_sigprocmask`
 //! (0: Sumi sends no signals; `EINVAL` for a signal set's size other than 8, as on Linux),
-//! `ioctl` (`ENOTTY`: no descriptor is a terminal yet; `isatty` is false on Sumi until
-//! terminal handles come after 7.5, owner 2026-12-09), `readv`, `writev`,
+//! `ioctl` (the terminal's, below), `readv`, `writev`,
 //! `access`, `nanosleep`, `getpid`, `exit`, `fcntl`, `getcwd`, `rename`, `mkdir`, `unlink`,
 //! `arch_prctl` (`ARCH_SET_FS` only), `set_tid_address`, `clock_gettime` (the monotonic
 //! clocks; the real-time ones from `/dev/rtc0`, read once), `exit_group`, `openat`
 //! (`AT_FDCWD`, or an absolute path) and `getrandom`. `madvise` and `mremap` are `ENOSYS`
 //! quietly (musl copes). Anything else is `ENOSYS`, written once per number to stderr as
 //! `sumi-posix: no syscall N` (so `clone` and `fork` are refused, never answered 0).
+//!
+//! **The terminal** (phase 7.5b spec §5.2, invariant P7): `ioctl` on a descriptor `_start`
+//! marked a terminal ([`crate::fd::Table::mark_terminal`]) answers `TCGETS` (Linux's kernel
+//! `struct termios`, 36 bytes), `TCSETS`, `TCSETSW` and `TCSETSF` (all three set at once: the
+//! console has nothing to drain or flush) and `TIOCGWINSZ`, mapped onto the console's modes and
+//! size as [`crate::termios`] says; any other request, and any request on an unmarked
+//! descriptor, is `ENOTTY` (`EBADF` on one that is not open). musl's `isatty` is `TIOCGWINSZ`,
+//! so it is true exactly for a marked descriptor. Setting the modes of a job not in front is
+//! refused by the console (`EIO`, as Linux's `tcsetattr` from a background process).
+//!
+//! **Signals**: `rt_sigaction` is accepted and does nothing, so `signal(SIGINT, f)` succeeds and
+//! never calls `f` (POSIX signals are phase 13's). A C program that wants Ctrl+C asks for it
+//! with `sumi_interrupt_fd()` (`<sumi/interrupt.h>`, [`Posix::interrupt_fd`]): `sumi-posix`
+//! sends `HandlesInterrupts` on `ctl` and gives a descriptor that reads one byte, `0x03`, for
+//! each Ctrl+C, waiting for it; closing it closes `ctl`, and its starter then ends the program
+//! on Ctrl+C again. It is given once: a second call is `EBUSY`.
 //!
 //! **Paths** not starting with `/` are joined to the working directory the process started
 //! with (`sumi_proto::path::join_normalised`: lexical, `..` never past the root). Sumi has no
@@ -39,11 +54,13 @@ use alloc::vec::Vec;
 
 use sumi_abi::Handle;
 use sumi_proto::file::StatReply;
+use sumi_proto::term::{Modes, Size};
 use sumi_proto::{MODE_BITS, dir, kind};
 
 use crate::errno::*;
 use crate::fd::{End, Fd, File, Table};
 use crate::mem::{Mappings, Space};
+use crate::termios::{self, KERNEL_TERMIOS_SIZE, Termios};
 
 /// The Linux x86_64 system call numbers `sumi-posix` knows (`bits/syscall.h`; checked by the
 /// host test `syscall_numbers_match_linux`).
@@ -164,6 +181,8 @@ const SIGSET_SIZE: u64 = 8;
 /// The most `iovec`s one `readv` or `writev` takes (Linux's `IOV_MAX`).
 const IOV_MAX: u64 = 1024;
 const NANOS: u64 = 1_000_000_000;
+/// What [`Fd::Interrupt`] reads for each Ctrl+C: the byte the key makes.
+const CTRL_C: u8 = 0x03;
 
 /// What `sumi-posix` asks of Sumi. Paths are absolute and normalised (as `join_normalised`
 /// gives them); `""` is the root. Errors are errno values.
@@ -202,6 +221,20 @@ pub trait Os: Space {
     fn set_fs_base(&mut self, addr: u64) -> Result<(), Errno>;
     /// The process's id.
     fn pid(&mut self) -> u64;
+    /// The console's modes for the process's job (`GetModes` on its job connection, `tty`).
+    /// `ENOTTY` without one.
+    fn term_modes(&mut self) -> Result<Modes, Errno>;
+    /// Sets them (`SetModes`): `EIO` if the console refuses (the job is not in front),
+    /// `ENOTTY` without a job connection.
+    fn set_term_modes(&mut self, modes: Modes) -> Result<(), Errno>;
+    /// The console's size (`GetSize`); `ENOTTY` without a job connection.
+    fn term_size(&mut self) -> Result<Size, Errno>;
+    /// Sends `HandlesInterrupts` on the process's `ctl` and gives `ctl` over (it is the
+    /// caller's to close). `ENOENT` if there is no `ctl` (none given, or given over before).
+    fn handle_interrupts(&mut self) -> Result<Handle, Errno>;
+    /// Reads `ctl` until an `Interrupt` (`true`) or its end, the starter gone (`false`); other
+    /// messages are let go. Waits while nothing has come if `wait`, else `EAGAIN`.
+    fn next_interrupt(&mut self, ctl: Handle, wait: bool) -> Result<bool, Errno>;
     /// Ends the process with `code`.
     fn exit(&mut self, code: i32) -> !;
 }
@@ -219,6 +252,10 @@ pub struct Posix<O: Os> {
     warned: BTreeSet<i64>,
     /// The wall clock at boot, read at the first real-time `clock_gettime`.
     wall_at_boot: Option<u64>,
+    /// The termios the process last set (`TCSETS`); Linux's cooked defaults until then.
+    termios: Option<Termios>,
+    /// Whether `sumi_interrupt_fd` has given its descriptor.
+    interrupts: bool,
 }
 
 /// A slice of the program's memory.
@@ -373,6 +410,8 @@ impl<O: Os> Posix<O> {
             traced: BTreeSet::new(),
             warned: BTreeSet::new(),
             wall_at_boot: None,
+            termios: None,
+            interrupts: false,
         }
     }
 
@@ -389,6 +428,21 @@ impl<O: Os> Posix<O> {
     /// The system under it, to change.
     pub fn os_mut(&mut self) -> &mut O {
         &mut self.os
+    }
+
+    /// `sumi_interrupt_fd()` (see the module docs): a descriptor (the lowest free) that reads
+    /// one byte, `0x03`, for each Ctrl+C. `EBUSY` once it was given; what [`Os::handle_interrupts`]
+    /// says if there is no `ctl`; `EMFILE` with no free number (`ctl` is closed then, and the
+    /// starter ends the program on Ctrl+C).
+    pub fn interrupt_fd(&mut self) -> Result<i32, Errno> {
+        if self.interrupts {
+            return Err(EBUSY);
+        }
+        let ctl = self.os.handle_interrupts()?;
+        self.interrupts = true;
+        self.fds.insert(Fd::Interrupt(ctl)).inspect_err(|_| {
+            self.os.close(ctl);
+        })
     }
 
     /// Turns the trace on or off.
@@ -455,7 +509,7 @@ impl<O: Os> Posix<O> {
             nr::FSTAT => {
                 let st = self.using(fd, |p, fd| match fd {
                     // A stream is a FIFO, the owner's to read or write.
-                    Fd::Stream(..) => {
+                    Fd::Stream(..) | Fd::Interrupt(_) => {
                         let mut st = kstat(kind::FILE, &StatReply::default());
                         st[24..28].copy_from_slice(&(S_IFIFO | 0o600).to_le_bytes());
                         Ok(st)
@@ -489,11 +543,14 @@ impl<O: Os> Posix<O> {
                 }
                 Ok(0)
             }
-            nr::IOCTL => match self.fds.get(fd) {
-                // No descriptor is a terminal yet (see the module docs).
-                Some(_) => Err(ENOTTY),
-                None => Err(EBADF),
-            },
+            nr::IOCTL => {
+                self.fds.get(fd).ok_or(EBADF)?;
+                if !self.fds.is_terminal(fd) {
+                    return Err(ENOTTY);
+                }
+                // A request is a C `int` (musl passes it so).
+                self.terminal_ioctl(a[1] & 0xffff_ffff, a[2])
+            }
             nr::ACCESS => {
                 let path = self.resolve(unsafe { c_str(a[0])? })?;
                 let (conn, _) = self.os.open(&path, 0)?;
@@ -588,6 +645,33 @@ impl<O: Os> Posix<O> {
         }
     }
 
+    /// The terminal's `ioctl` `request` on a marked descriptor, with its argument `arg` (a
+    /// pointer of the program's): see the module docs.
+    fn terminal_ioctl(&mut self, request: u64, arg: u64) -> Result<i64, Errno> {
+        // SAFETY (each `unsafe`): `arg` points at the request's struct, as Linux's ABI says.
+        match request {
+            termios::TCGETS => {
+                let modes = self.os.term_modes()?;
+                let kept = self.termios.unwrap_or(Termios::linux_cooked());
+                unsafe { put(arg, &termios::report(&kept, modes).to_bytes()) }.map(|()| 0)
+            }
+            termios::TCSETS | termios::TCSETSW | termios::TCSETSF => {
+                let given = unsafe { user(arg, KERNEL_TERMIOS_SIZE as u64)? };
+                let mut bytes = [0u8; KERNEL_TERMIOS_SIZE];
+                bytes.copy_from_slice(given);
+                let t = Termios::from_bytes(&bytes);
+                self.os.set_term_modes(t.modes())?;
+                self.termios = Some(t);
+                Ok(0)
+            }
+            termios::TIOCGWINSZ => {
+                let size = self.os.term_size()?;
+                unsafe { put(arg, &termios::winsize(size)) }.map(|()| 0)
+            }
+            _ => Err(ENOTTY),
+        }
+    }
+
     /// `path` of the program's, resolved against the working directory.
     fn resolve(&self, path: &str) -> Result<String, Errno> {
         if path.is_empty() {
@@ -639,6 +723,15 @@ impl<O: Os> Posix<O> {
         self.using(n, |p, fd| match fd {
             Fd::Stream(h, End::Reader) => p.os.stream_read(h, buf, wait),
             Fd::Stream(_, End::Writer) => Err(EBADF),
+            Fd::Interrupt(_) if buf.is_empty() => Ok(0),
+            Fd::Interrupt(ctl) => {
+                if p.os.next_interrupt(ctl, wait)? {
+                    buf[0] = CTRL_C;
+                    Ok(1)
+                } else {
+                    Ok(0)
+                }
+            }
             Fd::File(File {
                 readable: false, ..
             }) => Err(EBADF),
@@ -670,6 +763,7 @@ impl<O: Os> Posix<O> {
             // emulates it), else its offset.
             let start = match fd {
                 Fd::Stream(_, End::Reader)
+                | Fd::Interrupt(_)
                 | Fd::File(File {
                     writable: false, ..
                 }) => {
@@ -685,6 +779,8 @@ impl<O: Os> Posix<O> {
                 let wrote = match fd {
                     Fd::File(f) => p.os.write_at(f.conn, start + done as u64, &buf[done..]),
                     Fd::Stream(h, _) => p.os.stream_write(h, &buf[done..]),
+                    // Never reached: refused above.
+                    Fd::Interrupt(_) => Err(EBADF),
                 };
                 match wrote {
                     Ok(0) => break,
@@ -730,7 +826,7 @@ impl<O: Os> Posix<O> {
 
     /// `writev`: writes the buffers in order.
     fn writev(&mut self, n: i32, bufs: Vec<&mut [u8]>) -> Result<i64, Errno> {
-        if let Some(Fd::Stream(_, End::Reader)) | None = self.fds.get(n) {
+        if let Some(Fd::Stream(_, End::Reader) | Fd::Interrupt(_)) | None = self.fds.get(n) {
             return Err(EBADF);
         }
         let mut total = 0;
@@ -850,7 +946,7 @@ impl<O: Os> Posix<O> {
             // No `exec`: close-on-exec means nothing yet.
             F_GETFD | F_SETFD => Ok(0),
             F_GETFL => Ok(match fd {
-                Fd::Stream(_, End::Reader) => 0,
+                Fd::Stream(_, End::Reader) | Fd::Interrupt(_) => 0,
                 Fd::Stream(_, End::Writer) => 1,
                 Fd::File(f) => {
                     let access = match (f.readable, f.writable) {

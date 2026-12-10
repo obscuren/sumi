@@ -4,6 +4,15 @@
 //! does: into a buffer of `SPAWN_NAMES_MAX` bytes first, and if the message is larger (it
 //! carries start-up bytes, up to 64 KiB in all) into one of its size on the heap.
 //!
+//! **The terminal** (phase 7.5b spec §5.1, invariants P2, P7): `std` keeps the job connection
+//! the process was started with, `tty:job` if it has one (a login shell's: `logind` gives it
+//! the session connection as `tty` beside it, which stays the program's to take), else `tty`;
+//! and the start-up message's marks, which say which of `fd:0`–`fd:2` are the console's. A
+//! standard stream is a terminal only if it is marked and the connection is kept
+//! ([`is_terminal`]). [`take`] of the kept name gives another connection to the same job
+//! (`ConnectAgain` through `std`'s terminal, `sys::terminal::kept`), so `std` goes on with its
+//! own.
+//!
 //! A program started without start-up bytes (by `init`, a `no_std` spawner, a test) has no
 //! arguments, no environment and working directory `/` (plan 7b Review Focus 1). Malformed
 //! bytes from a hostile spawner are that too, with one warning on `debug_log` if the process
@@ -15,7 +24,7 @@ use sumi_sys::{Error, Handle, LOG_WARN, MsgInfo};
 
 use crate::ffi::OsString;
 use crate::os::sumi::ffi::OsStringExt;
-use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use crate::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use crate::sys::pal::handle::{self, OwnedHandle};
 
@@ -45,6 +54,15 @@ const FILE_SUFFIX: &[u8] = b":file";
 static STD_HANDLES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Whether `fd:0`, `fd:1`, `fd:2` are file connections (`fd:N:file`).
 static STD_FILES: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+/// The names `std` may keep the job connection under, in the order it looks for them.
+const TTY_NAMES: [&[u8]; 2] = [b"tty:job", b"tty"];
+/// The job connection `std` keeps (0: none), and which of [`TTY_NAMES`] it came as (1 or 2;
+/// 0: none).
+static KEPT_TTY: AtomicU64 = AtomicU64::new(0);
+static KEPT_NAME: AtomicU8 = AtomicU8::new(0);
+/// The start-up message's terminal marks (bit `i`: `fd:i` is the console's), if a job
+/// connection is kept; 0 otherwise.
+static MARKS: AtomicU8 = AtomicU8::new(0);
 
 /// The handle the process was started with under the `which`th of [`STD_NAMES`] (`STDIN`,
 /// `STDOUT`, `STDERR`, `DEBUG_LOG`, `NS`, `JOB`), if any. It stays `std`'s.
@@ -63,6 +81,38 @@ pub fn is_file(which: usize) -> bool {
     STD_FILES
         .get(which)
         .is_some_and(|f| f.load(Ordering::Relaxed))
+}
+
+/// The job connection `std` keeps, if the process was started with one. It stays `std`'s
+/// (`sys::terminal::kept` wraps it).
+pub(crate) fn kept_tty() -> Option<Handle> {
+    // Relaxed: as in `std_handle`.
+    match KEPT_TTY.load(Ordering::Relaxed) {
+        0 => None,
+        h => Some(Handle(h)),
+    }
+}
+
+/// The name the kept job connection came under (`tty:job` or `tty`), if there is one.
+fn kept_name() -> Option<&'static [u8]> {
+    // Relaxed: as in `std_handle`.
+    match KEPT_NAME.load(Ordering::Relaxed) {
+        0 => None,
+        n => TTY_NAMES.get(usize::from(n) - 1).copied(),
+    }
+}
+
+/// The start-up message's terminal marks, with a kept job connection; 0 without one (a mark
+/// alone is no terminal: invariant P7).
+pub fn terminal_marks() -> u8 {
+    // Relaxed: as in `std_handle`.
+    MARKS.load(Ordering::Relaxed)
+}
+
+/// Whether the standard stream `which` (`STDIN`, `STDOUT`, `STDERR`) is a terminal: marked by
+/// the starter, with the job connection kept.
+pub fn is_terminal(which: usize) -> bool {
+    which <= STDERR && terminal_marks() & (1 << which) != 0
 }
 
 /// Which of [`STD_NAMES`] `name` is, and whether it is the file form of a descriptor.
@@ -85,8 +135,12 @@ fn std_name(name: &[u8]) -> Option<(usize, bool)> {
 /// opens `std` makes: ruling G13). Any other name is taken once: `None` after that. `None` is
 /// also what a kept name gives when the duplicate or the fresh connection could not be made
 /// (out of memory, a full handle table): the program sees no handle, as for a name it was
-/// never given.
+/// never given. The kept job connection's name gives another connection to its job
+/// (`ConnectAgain`), or `None` if the console refuses one (`BUSY`).
 pub fn take(name: &[u8]) -> Option<OwnedHandle> {
+    if kept_name() == Some(name) {
+        return crate::sys::pal::terminal::kept()?.connect_again().ok();
+    }
     if let Some((which, file)) = std_name(name) {
         let h = std_handle(which).filter(|_| which > STDERR || is_file(which) == file)?;
         return if which == NS {
@@ -104,7 +158,9 @@ pub fn take(name: &[u8]) -> Option<OwnedHandle> {
 /// but those taken.
 pub fn names() -> Vec<Vec<u8>> {
     let table = HANDLES.lock().unwrap_or_else(PoisonError::into_inner);
-    table.iter().map(|(n, _)| n.clone()).collect()
+    let mut names: Vec<Vec<u8>> = table.iter().map(|(n, _)| n.clone()).collect();
+    names.extend(kept_name().map(<[u8]>::to_vec));
+    names
 }
 
 /// Reads the bootstrap message and keeps what it holds. `NoMemory` only if the message is
@@ -137,11 +193,21 @@ pub(crate) fn init() -> Result<(), Error> {
         Err(_) => (&[][..], 0),
     };
     let (names, start) = split_bootstrap(bytes, count);
-    let table: Vec<(Vec<u8>, u64)> = names
+    let mut table: Vec<(Vec<u8>, u64)> = names
         .split(|&b| b == 0)
         .zip(&handles[..count])
         .map(|(n, h)| (n.to_vec(), h.0))
         .collect();
+    // The job connection `std` keeps, out of the table (`take` gives others to its job).
+    let kept = TTY_NAMES.iter().enumerate().find_map(|(i, tty)| {
+        let at = table.iter().position(|(n, _)| n == tty)?;
+        Some((i, table.remove(at).1))
+    });
+    if let Some((i, h)) = kept {
+        // Relaxed: see `std_handle`.
+        KEPT_TTY.store(h, Ordering::Relaxed);
+        KEPT_NAME.store(i as u8 + 1, Ordering::Relaxed);
+    }
     for (name, h) in &table {
         if let Some((which, file)) = std_name(name) {
             // Relaxed: see `std_handle`.
@@ -160,6 +226,10 @@ pub(crate) fn init() -> Result<(), Error> {
         }
         Startup::empty()
     });
+    if kept.is_some() {
+        // Relaxed: see `std_handle`.
+        MARKS.store(startup.terminal, Ordering::Relaxed);
+    }
     let _ = ARGS.set(
         startup
             .args

@@ -1,8 +1,9 @@
 //! `sudo <program> [args…]`: run a program as root (consoles spec §16.5; plan 7d Task 5).
 //!
-//! It sends `RUN_AS_ROOT` to `privd` on `/svc/privilege` with its own job, namespace, `tty`,
-//! `fd:0`–`fd:2` and a start-up message of the program's arguments, its environment and its
-//! directory (ruling K17). `privd` decides (the policy, then the admin box, which asks for
+//! It sends `RUN_AS_ROOT` to `privd` on `/svc/privilege` with its own job, namespace, `tty` (a
+//! connection of its own to its console job: `startup::take` gives one), `fd:0`–`fd:2` and a
+//! start-up message of the program's arguments, its environment, its directory (ruling K17)
+//! and its own terminal marks (phase 7.5b: which of those streams are the console's). `privd` decides (the policy, then the admin box, which asks for
 //! **your** password) and starts the program as uid 0 inside this job, with these handles: the
 //! session's limits and Ctrl+C apply to it as to anything else here, and root's only extra
 //! power is owning files (N10). `sudo` then waits for it and exits with its code. Ctrl+C is
@@ -120,8 +121,9 @@ mod sumi {
                 .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
                 .collect(),
             cwd: cwd.as_bytes(),
-            // No stream marked a terminal yet (phase 7.5b Task 6 passes `sudo`'s own on).
-            terminal: 0,
+            // `sudo`'s own marks (phase 7.5b Task 6): the streams it passes on are its own, so
+            // those that are the console's here are there too.
+            terminal: startup::terminal_marks(),
         };
         let mut bytes = vec![0u8; startup.encoded_len()];
         if startup.encode(&mut bytes).is_err() {

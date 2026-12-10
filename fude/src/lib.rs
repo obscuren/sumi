@@ -21,6 +21,7 @@ pub mod history;
 pub mod launcher;
 pub mod narrow;
 pub mod prompt;
+pub mod stack;
 pub mod stages;
 pub mod style;
 #[cfg(target_os = "sumi")]
@@ -140,6 +141,9 @@ async fn build_shell_with<SE: brush_core::ShellExtensions>(
         .maybe_max_function_call_depth(FUNCTION_DEPTH_MAX)
         .build()
         .await?;
+    // The memory the session is charged, for whoever asks (`$FUDE_SESSION_KIB`).
+    #[cfg(target_os = "sumi")]
+    let _ = shell.set_env_global(sumi::SESSION_KIB_VAR, sumi::session_kib_variable());
     if options.interactive {
         // The tools' flags for Tab (ruling T5-I1): brush's completion is the editor's on Sumi.
         completions::register(&mut shell)?;

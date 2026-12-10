@@ -1201,6 +1201,25 @@ impl Charge {
         // `Arc` is read out, and so dropped, exactly once; its other fields are plain values.
         drop(unsafe { core::ptr::read(&other.job) });
     }
+
+    /// Splits `amount` (at most all of it) off into a charge of its own, to the same job and
+    /// of the same kind: the reverse of [`absorb`](Self::absorb). No usage changes (the
+    /// amount is released when the charge returned is dropped), and it takes constant time
+    /// and no lock (one more reference to the job), so an object can take a part of its
+    /// charge out under its own spinning lock and release it once it has let go (a
+    /// fill-on-touch memory object's `give_back`: `lower` takes the accounts lock).
+    pub fn split(&mut self, amount: u64) -> Charge {
+        assert!(
+            amount <= self.amount,
+            "job: splitting more off a charge than it holds"
+        );
+        self.amount -= amount;
+        Charge {
+            job: self.job.clone(),
+            kind: self.kind,
+            amount,
+        }
+    }
 }
 
 impl Drop for Charge {

@@ -645,8 +645,9 @@ impl ReadCommand {
     ) -> Result<Option<brush_core::terminal::AutoModeGuard>, brush_core::Error> {
         // The terminal settings stubs can create a guard for any file.
         if !file.is_terminal() {
-            // Sumi patch 11: input that may be a terminal the shell can't set (on Sumi, the
-            // process's own stdin) is never read with -s.
+            // Sumi patches 11 and 14: input that may be a terminal the shell can't set (on
+            // Sumi, the process's own stdin while `std` holds no job connection) is never read
+            // with -s.
             if self.silent && brush_core::sys::terminal::may_be_terminal(file) {
                 return Err(brush_core::ErrorKind::NotSupportedOnThisPlatform(
                     "telling whether standard input is a terminal",
@@ -664,8 +665,14 @@ impl ReadCommand {
             Err(_) => None,
         };
         if let Some(mode) = &mode {
+            // Sumi patch 12: Sumi's console gives Enter as `\r` without line input, so only a
+            // read of so many characters (`-n`, `-N`), which needs no delimiter, turns it off;
+            // a line is read as the console edits it (and `-s` keeps the line marked).
+            let line_input = cfg!(target_os = "sumi")
+                && self.return_after_n_chars.is_none()
+                && self.return_after_n_chars_no_delimiter.is_none();
             let config = brush_core::terminal::Settings::builder()
-                .line_input(false)
+                .line_input(line_input)
                 .interrupt_signals(false)
                 .echo_input(!self.silent)
                 .build();

@@ -287,6 +287,28 @@ pub(super) fn vmo_unmap(addr: u64) -> Result<u64, Error> {
     Ok(0)
 }
 
+/// `vm_give_back(addr, len)`: gives the touched pages of `addr..addr + len` of the caller's
+/// address space back to the system (see `sumi_abi::SYS_VM_GIVE_BACK` and
+/// [`AddressSpace::give_back`](crate::mm::vmm::AddressSpace::give_back)): the frames are
+/// freed and the job that made the object is charged that many fewer. Returns 0. `Invalid`,
+/// with nothing changed, unless the range is page aligned, not empty, in user space and
+/// wholly inside one mapping of a fill-on-touch memory object. Needs no handle: the range
+/// is the caller's own memory, and only its own job is charged less.
+///
+/// Takes the address-space lock (interrupts on, nothing else held: L6.8) for the whole
+/// range, with a check for a kill of the thread every 512 pages.
+pub(super) fn vm_give_back(addr: u64, len: u64) -> Result<u64, Error> {
+    let process = sched::current_process().ok_or(Error::Invalid)?;
+    // Before `VirtAddr::new`, which takes canonical addresses only: the range lies in user
+    // space. The address space checks the rest.
+    match addr.checked_add(len) {
+        Some(end) if end <= USER_TOP && len != 0 => {}
+        _ => return Err(Error::Invalid),
+    }
+    process.space().give_back(VirtAddr::new(addr), len)?;
+    Ok(0)
+}
+
 /// `framebuffer_claim(fb, out)`: claims the screen through the framebuffer `fb`
 /// ([`Framebuffer::claim`](crate::object::framebuffer::Framebuffer::claim)), writes its
 /// description to `out` (a [`FramebufferInfo`] image) and returns the claimed memory object's

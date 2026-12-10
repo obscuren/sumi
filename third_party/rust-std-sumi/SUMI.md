@@ -104,7 +104,14 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
   - `startup.rs`: `take(name)` and `names()`, the handles the process was started with. The
     names `std` keeps (`fd:0`–`fd:2` or their `:file` forms, `debug_log`, `job`) give a
     duplicate each time and `ns` a fresh root connection, so `std` goes on using its own;
-    any other is taken once.
+    the job connection `std` keeps (`tty:job`, else `tty`; phase 7.5b) gives another
+    connection to its job (`ConnectAgain`); any other is taken once. `terminal_marks()`: the
+    start-up message's marks, 0 without a kept job connection.
+  - `terminal.rs` (phase 7.5b Task 6, spec §5.1, §5.5): `Terminal` (`size`, `modes`,
+    `set_modes`, `read_input`, `wait`, `next_event`, `connect_again`, `open_subsession`,
+    `from_handles`), `Modes`, `Size`, `Event::Resized`, `Ready`, `current()` and
+    `set_current()`. The module docs say what is a terminal, the restore on close, one reader
+    per connection, and Ctrl+C (`interrupt::on_interrupt`; no signals).
   - `ns.rs`: `open(path, flags)` through `std`'s client (resolved against the working
     directory), `fresh_root()`.
   - `log.rs`: `write(level, text)` through `debug_log` (`NotFound` without one).
@@ -116,19 +123,29 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     end of the child's `ctl`, borrowed; ruling G14), `ChildExt::process` (the child's
     process handle, borrowed, to wait for `SIG_EXITED` on a port; plan 7d Task 4) and
     `ChildExt::into_handles` (both, owned, to hand on: a channel end cannot be duplicated;
-    plan 7d Task 5, `privd`'s `RUN_AS_ROOT`).
+    plan 7d Task 5, `privd`'s `RUN_AS_ROOT`) and `CommandExt::terminal` (phase 7.5b: the
+    child's terminal marks, instead of those of the streams it inherits).
+  - `thread.rs` (phase 7.5b Task 9): `stack_bounds()`, the calling thread's stack (its
+    lowest address and its top) for the main thread and every `std::thread`; what
+    `sumi_rt::stack::give_back_below` needs to hand a stack's pages back (`vm_give_back`).
   - `fs.rs` (plan 7d Task 3): `PermissionsExt::{mode, set_mode, from_mode}`,
     `MetadataExt::{uid, gid, mode, mtime_ns}` and `DirBuilderExt::mode`. Modes are Unix's
     `rwx` bits and the sticky bit (`0o7777`, `sumi_proto::MODE_BITS`); there are no file-type
     bits in them.
+- `std/src/sys/io/is_terminal/sumi.rs` (phase 7.5b Task 6, pre-flight A18):
+  `IsTerminal` for `Stdin`, `Stdout`, `Stderr` and their locks is `startup::is_terminal` of
+  their stream (marked, with the job connection kept, and not a file connection); a `File`
+  is never a terminal. Mounted by patch 0001's `sys/io/mod.rs` hunk.
 - `std/src/sys/pal/sumi/`: the platform layer. Upstream keeps each feature's code in
   `sys/<feature>/<os>.rs` and only shared items in the PAL (ruling G2); Sumi keeps all its
   files in this one folder and each feature's dispatch arm mounts its file with `#[path]`, so
   the file is that feature's module (it sees the feature's `super`, as upstream's files do).
   - `mod.rs`: `init`/`cleanup` (nothing), `abort_internal`, `unsupported`, the error
     conversion, the exit codes below; declares the shared modules `futex`, `handle`, `ns`,
-    `start`, `startup`, `stream`, `tls`.
-  - `start.rs`: the naked `_start` (clear `rbp`, align the stack, relocate the program
+    `start`, `startup`, `stream`, `terminal`, `tls`.
+  - `start.rs`: the naked `_start` (clear `rbp`, keep the stack pointer it was entered with
+    for `start`, which notes the main stack from it: `tls::main_stack`, its size from the
+    program's own headers through `sumi_elf::own_main_stack_size`; align the stack, relocate the program
     with `sumi_elf::reloc::relocate` through the C-ABI `relocate_or_exit`, exit 103 if it
     cannot, then call `start`: as `sumi-rt`'s); `start` sets up the main thread's TLS block, reads the start-up message, calls the `main` rustc
     generates, runs the thread-local destructors and `rt::thread_cleanup` (as hermit), flushes
@@ -136,12 +153,23 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
   - `startup.rs`: reads the bootstrap message (`Handle(1)`) as `sumi-rt`'s `bootstrap` does:
     into a `SPAWN_NAMES_MAX` buffer, else into one of its size on the heap; keeps the handles
     by name; decodes the start-up message (`sumi_proto::startup`), an undecodable one being
-    no arguments, no environment, `/`, with one `LOG_WARN` line on `debug_log`.
+    no arguments, no environment, `/`, with one `LOG_WARN` line on `debug_log`. Keeps the
+    job connection (`tty:job`, else `tty`) out of the table, and the terminal marks with it
+    (phase 7.5b: `is_terminal(which)` is a mark with a kept connection, invariant P7).
+  - `terminal.rs` (phase 7.5b Task 6): the terminal engine behind `std::os::sumi::terminal`:
+    requests sent and replies read under one lock, matched by `txid`, a `Resized` met
+    meanwhile kept (the latest); `wait` watches the key input and the connection on a port of
+    its own each call (an observation is one-shot; the port's end frees the rest). `kept()` is
+    the terminal over the kept connection (with a duplicate of `fd:0` as its input when that
+    is marked), made at first use; `current()`/`set_current()`, a set one leaked (a
+    `&'static` may hold it).
   - `tls.rs`: static TLS, x86_64 variant II: the block (`.tdata` then zeroed `.tbss`) ends
     at the thread pointer, which `fs` holds and whose first word is its own address. The
     template is the `PT_TLS` program header, found through `__ehdr_start` (as musl's static
     start does) and moved by the load bias. Maps the main thread's area, and a new thread's
     stack with its area above it (`ThreadArea`, fill-on-touch), from `std`'s zone (below).
+    Keeps each thread's stack range in a thread-local of its own (`set_stack`, `stack`;
+    phase 7.5b Task 9), set by the thread as it starts: `std::os::sumi::thread::stack_bounds`.
   - `ns.rs`: `std`'s namespace and file protocol client (below), shared by `fs`, `paths`,
     `process`, `stdio` and `std::os::sumi::ns`.
   - `stream.rs`: reading and writing a stream end, for `stdio` and `pipe`.
@@ -164,6 +192,9 @@ Every edit to an upstream file, each for the reason given:
 - `std/build.rs`: `sumi` is a target with a `std` (else `restricted-std` is forced).
 - `std/src/os/mod.rs`: `pub mod sumi`.
 - `std/src/sys/pal/mod.rs`: the `sumi` PAL.
+- `std/src/sys/io/mod.rs` (phase 7.5b Task 6, pre-flight A18): a `sumi` arm in the
+  `is_terminal` module's `cfg_select!`, mounting `sys/io/is_terminal/sumi.rs` (the fallback
+  says no stream is ever a terminal).
 - `std/src/sys/{alloc,args,env,fs,paths,pipe,process,random,stdio,thread,time}/mod.rs` and
   `std/src/sys/io/error/mod.rs`: a `sumi` arm mounting `pal/sumi/<feature>.rs` (`args` and
   `env` also join the list that builds their `common` module). `paths` is where this nightly
@@ -299,8 +330,11 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   away at the first spawn), `ctl` (a new channel, the `Child` keeps the other end), the
   `CommandExt::handle` handles (an `ns` among them replaces the fresh root), and the
   start-up message (arguments with the program as given first, the environment, the working
-  directory, and no terminal marks: version 2's `terminal` is 0 until `std` knows which of
-  its streams are the console, phase 7.5b). With `CommandExt::identity` the spawn carries a
+  directory, and the terminal marks: phase 7.5b, invariant P7, the child's `fd:i` marked when
+  it is one of this process's own streams that is a terminal here, `child_terminal`, unless
+  `CommandExt::terminal` says otherwise). A child with a mark and no `tty`/`tty:job` given
+  gets `tty`, another connection to the job of `terminal::current()` (`ConnectAgain`); if
+  the console refuses one (`BUSY`), the child starts with no `tty` and no marks. With `CommandExt::identity` the spawn carries a
   `SpawnIdentity` with the given user, primary group and groups (more than 16 groups fail with
   `InvalidInput` before the spawn); else the child runs as this process does. Its process
   name, and so its log tag, is the program's file name. `wait` waits for `SIG_EXITED` and

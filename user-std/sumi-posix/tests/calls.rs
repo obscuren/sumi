@@ -11,6 +11,29 @@ use sumi_posix::fd::{End, Fd};
 use sumi_posix::mem::Space;
 use sumi_proto::file::StatReply;
 use sumi_proto::kind;
+use sumi_proto::term::{Modes, Size};
+
+/// The console's modes for the fake's job: cooked to start with.
+struct Console(Modes);
+
+impl Default for Console {
+    fn default() -> Console {
+        Console(Modes::COOKED)
+    }
+}
+
+impl std::ops::Deref for Console {
+    type Target = Modes;
+    fn deref(&self) -> &Modes {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Console {
+    fn deref_mut(&mut self) -> &mut Modes {
+        &mut self.0
+    }
+}
 
 /// A Sumi with files in memory, streams as byte buffers and a bump allocator of addresses.
 #[derive(Default)]
@@ -27,6 +50,17 @@ struct Fake {
     unmapped: Vec<(u64, u64)>,
     fs_base: u64,
     made: Vec<String>,
+    /// The console's modes for the job, and whether it refuses `SetModes` (not in front).
+    modes: Console,
+    refuse_modes: bool,
+    set_modes: Vec<Modes>,
+    /// Whether the process has a job connection (the terminal's requests).
+    has_tty: bool,
+    /// `ctl`: whether it is still the library's, the messages written on it, and the
+    /// `Interrupt`s queued on it (`None`: the starter closed its end after them).
+    ctl: Option<u64>,
+    ctl_sent: Vec<&'static str>,
+    interrupts: Option<u32>,
 }
 
 impl Fake {
@@ -42,6 +76,9 @@ impl Fake {
         for h in [10, 11, 12] {
             f.streams.insert(h, Vec::new());
         }
+        f.has_tty = true;
+        f.ctl = Some(30);
+        f.interrupts = Some(0);
         f
     }
 }
@@ -192,6 +229,56 @@ impl Os for Fake {
 
     fn exit(&mut self, code: i32) -> ! {
         panic!("exit {code}")
+    }
+
+    fn term_modes(&mut self) -> Result<Modes, i32> {
+        if !self.has_tty {
+            return Err(ENOTTY);
+        }
+        Ok(*self.modes)
+    }
+
+    fn set_term_modes(&mut self, modes: Modes) -> Result<(), i32> {
+        if !self.has_tty {
+            return Err(ENOTTY);
+        }
+        if self.refuse_modes {
+            return Err(EIO);
+        }
+        self.set_modes.push(modes);
+        *self.modes = modes;
+        Ok(())
+    }
+
+    fn term_size(&mut self) -> Result<Size, i32> {
+        if !self.has_tty {
+            return Err(ENOTTY);
+        }
+        Ok(Size {
+            cols: 160,
+            rows: 50,
+            width: 1280,
+            height: 800,
+        })
+    }
+
+    fn handle_interrupts(&mut self) -> Result<Handle, i32> {
+        let ctl = self.ctl.take().ok_or(ENOENT)?;
+        self.ctl_sent.push("HandlesInterrupts");
+        Ok(Handle(ctl))
+    }
+
+    fn next_interrupt(&mut self, ctl: Handle, wait: bool) -> Result<bool, i32> {
+        assert_eq!(ctl, Handle(30));
+        match &mut self.interrupts {
+            Some(0) if wait => panic!("would wait for ever"),
+            Some(0) => Err(EAGAIN),
+            Some(n) => {
+                *n -= 1;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 }
 
@@ -436,7 +523,7 @@ fn streams_take_writev_and_readv() {
     x = [0; 4];
     // The end of the input reads as 0.
     assert_eq!(call(&mut p, nr::READ, &[0, x.as_mut_ptr() as u64, 4]), 0);
-    // Nothing is a terminal yet (owner, 2026-12-09: isatty is false until terminal handles).
+    // Nothing `_start` did not mark is a terminal (phase 7.5b: P7).
     let ws = [0u16; 4];
     for fd in 0..3 {
         assert_eq!(
@@ -640,4 +727,282 @@ fn objects_past_the_end_of_memory_are_efault() {
         -i64::from(EFAULT)
     );
     assert!(p.os().made.is_empty());
+}
+
+// The terminal (phase 7.5b spec §5.2, §5.4; invariants P4, P7).
+
+const TCGETS: u64 = 0x5401;
+const TCSETS: u64 = 0x5402;
+const TCSETSW: u64 = 0x5403;
+const TCSETSF: u64 = 0x5404;
+const TIOCGWINSZ: u64 = 0x5413;
+const ICANON: u32 = 0o2;
+const ECHO: u32 = 0o10;
+const ISIG: u32 = 0o1;
+const IEXTEN: u32 = 0o100000;
+const OPOST: u32 = 0o1;
+const ONLCR: u32 = 0o4;
+const ICRNL: u32 = 0o400;
+const IXON: u32 = 0o2000;
+
+/// A `Posix` whose descriptors 0–2 `_start` marked terminals (the starter said they are the
+/// console's, and gave the job connection).
+fn on_terminal() -> Posix<Fake> {
+    let mut p = posix();
+    for fd in 0..3 {
+        p.fds().mark_terminal(fd);
+    }
+    p
+}
+
+/// The kernel termios `TCGETS` writes, read from its 36 bytes (a guard byte after it must stay
+/// untouched).
+fn tcgets(p: &mut Posix<Fake>, fd: u64) -> [u8; 37] {
+    let mut t = [0xAAu8; 37];
+    assert_eq!(call(p, nr::IOCTL, &[fd, TCGETS, t.as_mut_ptr() as u64]), 0);
+    assert_eq!(t[36], 0xAA, "TCGETS wrote past the kernel's 36 bytes");
+    t
+}
+
+fn word(t: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(t[4 * i..4 * i + 4].try_into().unwrap())
+}
+
+fn set_word(t: &mut [u8], i: usize, v: u32) {
+    t[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[test]
+fn tcgets_writes_the_kernel_termios_layout() {
+    let mut p = on_terminal();
+    let t = tcgets(&mut p, 0);
+    // Linux's cooked defaults (`tty_std_termios`): iflag, oflag, cflag, lflag, c_line, c_cc.
+    assert_eq!(word(&t, 0), ICRNL | IXON);
+    assert_eq!(word(&t, 1), OPOST | ONLCR);
+    assert_eq!(word(&t, 2), 0o17 | 0o60 | 0o200 | 0o2000);
+    assert_eq!(
+        word(&t, 3),
+        ISIG | ICANON | ECHO | 0o20 | 0o40 | 0o1000 | 0o4000 | IEXTEN
+    );
+    assert_eq!(t[16], 0);
+    assert_eq!(
+        t[17..36],
+        [
+            3, 0o34, 0o177, 0o25, 4, 0, 1, 0, 0o21, 0o23, 0o32, 0, 0o22, 0o17, 0o27, 0o26, 0, 0, 0
+        ]
+    );
+    // The four mapped bits are the console's: echo off there reads as `ECHO` clear.
+    p.os_mut().modes.echo = false;
+    p.os_mut().modes.map_newline = false;
+    let t = tcgets(&mut p, 1);
+    assert_eq!(word(&t, 3) & ECHO, 0);
+    assert_eq!(word(&t, 3) & ICANON, ICANON);
+    assert_eq!(word(&t, 1), OPOST);
+}
+
+#[test]
+fn tcsets_maps_the_four_bits() {
+    let mut p = on_terminal();
+    let mut t = tcgets(&mut p, 0);
+    // cfmakeraw's flags, as an editor sets them.
+    let (iflag, oflag, lflag) = (word(&t, 0), word(&t, 1), word(&t, 3));
+    set_word(&mut t, 3, lflag & !(ICANON | ECHO | ISIG | IEXTEN));
+    set_word(&mut t, 1, oflag & !OPOST);
+    set_word(&mut t, 0, iflag & !(ICRNL | IXON));
+    assert_eq!(call(&mut p, nr::IOCTL, &[0, TCSETSF, t.as_ptr() as u64]), 0);
+    assert_eq!(p.os().set_modes, [Modes::RAW]);
+    // Each bit alone, through each of the three requests.
+    for (req, lflag, oflag, want) in [
+        (
+            TCSETS,
+            ICANON | ECHO,
+            OPOST,
+            Modes {
+                canonical: true,
+                echo: true,
+                keys_as_events: false,
+                map_newline: false,
+            },
+        ),
+        (
+            TCSETSW,
+            ISIG,
+            OPOST | ONLCR,
+            Modes {
+                canonical: false,
+                echo: false,
+                keys_as_events: true,
+                map_newline: true,
+            },
+        ),
+        (
+            TCSETSF,
+            ICANON,
+            ONLCR,
+            Modes {
+                canonical: true,
+                echo: false,
+                keys_as_events: false,
+                map_newline: false,
+            },
+        ),
+    ] {
+        set_word(&mut t, 3, lflag);
+        set_word(&mut t, 1, oflag);
+        assert_eq!(call(&mut p, nr::IOCTL, &[2, req, t.as_ptr() as u64]), 0);
+        assert_eq!(*p.os().set_modes.last().unwrap(), want, "{req:#x}");
+    }
+    // A job not in front is refused by the console: `EIO`, as Linux's background `tcsetattr`.
+    p.os_mut().refuse_modes = true;
+    assert_eq!(
+        call(&mut p, nr::IOCTL, &[0, TCSETS, t.as_ptr() as u64]),
+        -i64::from(EIO)
+    );
+    // A bad pointer is `EFAULT`, and nothing is asked of the console.
+    p.os_mut().refuse_modes = false;
+    let before = p.os().set_modes.len();
+    assert_eq!(call(&mut p, nr::IOCTL, &[0, TCSETS, 0]), -i64::from(EFAULT));
+    assert_eq!(call(&mut p, nr::IOCTL, &[0, TCGETS, 0]), -i64::from(EFAULT));
+    assert_eq!(p.os().set_modes.len(), before);
+}
+
+#[test]
+fn unmapped_bits_kept_and_reported() {
+    let mut p = on_terminal();
+    let mut t = tcgets(&mut p, 0);
+    // Echo off, and bits the console has no use for: `ECHONL`, `IXON` cleared, `VMIN` 0.
+    let lflag = (word(&t, 3) & !ECHO) | 0o100;
+    set_word(&mut t, 3, lflag);
+    set_word(&mut t, 0, ICRNL);
+    t[17 + 6] = 0;
+    t[17 + 5] = 9;
+    assert_eq!(call(&mut p, nr::IOCTL, &[0, TCSETS, t.as_ptr() as u64]), 0);
+    let back = tcgets(&mut p, 0);
+    assert_eq!(back[..36], t[..36], "what was set reads back");
+    assert!(!p.os().modes.echo);
+    // The console's modes win for the four bits (a restore when another program closed).
+    *p.os_mut().modes = Modes::COOKED;
+    let back = tcgets(&mut p, 0);
+    assert_eq!(word(&back, 3), lflag | ECHO);
+    assert_eq!((word(&back, 0), back[17 + 6], back[17 + 5]), (ICRNL, 0, 9));
+}
+
+#[test]
+fn tiocgwinsz_from_get_size() {
+    let mut p = on_terminal();
+    let mut ws = [0xAAu8; 9];
+    assert_eq!(
+        call(&mut p, nr::IOCTL, &[1, TIOCGWINSZ, ws.as_mut_ptr() as u64]),
+        0
+    );
+    let half = |i: usize| u16::from_le_bytes([ws[2 * i], ws[2 * i + 1]]);
+    // ws_row, ws_col, ws_xpixel, ws_ypixel.
+    assert_eq!([half(0), half(1), half(2), half(3)], [50, 160, 1280, 800]);
+    assert_eq!(ws[8], 0xAA);
+}
+
+#[test]
+fn ioctl_enotty_unless_marked() {
+    let mut p = posix();
+    p.fds().mark_terminal(0);
+    let mut buf = [0u8; 64];
+    // An unmarked stream (redirected) answers none of them.
+    for req in [TCGETS, TCSETS, TCSETSW, TCSETSF, TIOCGWINSZ] {
+        for fd in [1, 2] {
+            assert_eq!(
+                call(&mut p, nr::IOCTL, &[fd, req, buf.as_mut_ptr() as u64]),
+                -i64::from(ENOTTY),
+                "{fd} {req:#x}"
+            );
+        }
+    }
+    // Other requests on a marked one: `TIOCSWINSZ`, `TIOCGPGRP`, `FIONREAD`, `TCFLSH`.
+    for req in [0x5414, 0x540F, 0x541B, 0x540B] {
+        assert_eq!(
+            call(&mut p, nr::IOCTL, &[0, req, buf.as_mut_ptr() as u64]),
+            -i64::from(ENOTTY),
+            "{req:#x}"
+        );
+    }
+    // A file is never one; a closed descriptor is `EBADF`, and its mark goes with it.
+    let path = CString::new("/boot/hello").unwrap();
+    let fd = call(&mut p, nr::OPEN, &[path.as_ptr() as u64, 0, 0]) as u64;
+    p.fds().mark_terminal(fd as i32);
+    assert!(p.fds().is_terminal(fd as i32));
+    assert_eq!(call(&mut p, nr::CLOSE, &[fd]), 0);
+    assert!(!p.fds().is_terminal(fd as i32));
+    assert_eq!(
+        call(&mut p, nr::IOCTL, &[fd, TCGETS, buf.as_mut_ptr() as u64]),
+        -i64::from(EBADF)
+    );
+    let fd = call(&mut p, nr::OPEN, &[path.as_ptr() as u64, 0, 0]) as u64;
+    assert_eq!(
+        call(&mut p, nr::IOCTL, &[fd, TCGETS, buf.as_mut_ptr() as u64]),
+        -i64::from(ENOTTY)
+    );
+    // Marked, but the job connection is gone: what the console path says (`ENOTTY`).
+    p.os_mut().has_tty = false;
+    assert_eq!(
+        call(&mut p, nr::IOCTL, &[0, TCGETS, buf.as_mut_ptr() as u64]),
+        -i64::from(ENOTTY)
+    );
+}
+
+#[test]
+fn isatty_true_only_for_marked() {
+    // musl's `isatty(fd)` is `ioctl(fd, TIOCGWINSZ, &ws) == 0`.
+    let isatty = |p: &mut Posix<Fake>, fd: u64| {
+        let mut ws = [0u8; 8];
+        call(p, nr::IOCTL, &[fd, TIOCGWINSZ, ws.as_mut_ptr() as u64]) == 0
+    };
+    let mut p = posix();
+    p.fds().mark_terminal(0);
+    p.fds().mark_terminal(2);
+    let got: Vec<bool> = (0..4).map(|fd| isatty(&mut p, fd)).collect();
+    assert_eq!(got, [true, false, true, false]);
+}
+
+#[test]
+fn interrupt_fd_one_byte_per_interrupt() {
+    let mut p = posix();
+    p.os_mut().interrupts = Some(2);
+    // The lowest free descriptor, after `HandlesInterrupts` went out on `ctl`.
+    assert_eq!(p.interrupt_fd(), Ok(3));
+    assert_eq!(p.os().ctl_sent, ["HandlesInterrupts"]);
+    let mut buf = [0u8; 8];
+    for _ in 0..2 {
+        assert_eq!(call(&mut p, nr::READ, &[3, buf.as_mut_ptr() as u64, 8]), 1);
+        assert_eq!(buf[0], 0x03);
+    }
+    // Not a writable descriptor, not a terminal.
+    assert_eq!(
+        call(&mut p, nr::WRITE, &[3, buf.as_ptr() as u64, 1]),
+        -i64::from(EBADF)
+    );
+    assert_eq!(
+        call(&mut p, nr::IOCTL, &[3, TCGETS, buf.as_mut_ptr() as u64]),
+        -i64::from(ENOTTY)
+    );
+    // The starter gone: the end.
+    p.os_mut().interrupts = None;
+    assert_eq!(call(&mut p, nr::READ, &[3, buf.as_mut_ptr() as u64, 8]), 0);
+    // Closing it closes `ctl`.
+    assert_eq!(call(&mut p, nr::CLOSE, &[3]), 0);
+    assert_eq!(p.os().closed, [30]);
+}
+
+#[test]
+fn interrupt_fd_once() {
+    let mut p = posix();
+    assert_eq!(p.interrupt_fd(), Ok(3));
+    assert_eq!(p.interrupt_fd(), Err(EBUSY));
+    assert_eq!(call(&mut p, nr::CLOSE, &[3]), 0);
+    // Still once: `ctl` was given over and closed.
+    assert_eq!(p.interrupt_fd(), Err(EBUSY));
+    assert_eq!(p.os().ctl_sent, ["HandlesInterrupts"]);
+    // Without `ctl` there is none to give.
+    let mut q = posix();
+    q.os_mut().ctl = None;
+    assert_eq!(q.interrupt_fd(), Err(ENOENT));
+    assert_eq!(q.interrupt_fd(), Err(ENOENT));
 }
