@@ -41,7 +41,6 @@
 //! part, charged to the job): the pages of that call's run then stay in use.
 
 use alloc::collections::BTreeMap;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use sumi_abi::Handle;
@@ -231,8 +230,9 @@ impl Mappings {
     }
 
     /// Reserves `len` bytes (rounded up to pages) of addresses in `space`, every page a
-    /// [`Page::Hole`]; the first address. `EINVAL` for 0, `ENOMEM` if it is too large or
-    /// `space` has no room.
+    /// [`Page::Hole`]; the first address. `EINVAL` for 0, `ENOMEM` if it is too large,
+    /// `space` has no room, or the heap has none for the note of its pages (a byte a page:
+    /// the addresses then go back to `space`).
     pub fn reserve(&mut self, space: &mut impl Space, len: u64) -> Result<u64, Errno> {
         if len == 0 {
             return Err(EINVAL);
@@ -240,12 +240,15 @@ impl Mappings {
         let len = pages(len).ok_or(ENOMEM)?;
         let count = usize::try_from(len / PAGE).map_err(|_| ENOMEM)?;
         let start = space.reserve(len)?;
-        self.reserved.insert(
-            start,
-            Reservation {
-                pages: vec![Page::Hole; count],
-            },
-        );
+        // Never `vec![..; count]`: that ends the program when the heap has no room, and
+        // `count` is the caller's number (a file `mmap`'s length).
+        let mut pages = Vec::new();
+        if pages.try_reserve_exact(count).is_err() {
+            space.release(start, len);
+            return Err(ENOMEM);
+        }
+        pages.resize(count, Page::Hole);
+        self.reserved.insert(start, Reservation { pages });
         Ok(start)
     }
 
