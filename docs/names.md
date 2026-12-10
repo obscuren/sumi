@@ -41,5 +41,6 @@ Owner-approved on 2026-12-06; narrowed to these four on 2026-12-07. Tana (file e
 | Kept boot log and panic report | `bootlog` (command) | phase 7 |
 | Driver status and restart | `devctl` (command) | phase 7 |
 | Day-one tools (`ls`, `cat`, `grep`, `id`, `env`, `uptime`, …; 27 in all) | plain words, as on Unix | phase 7 (7e) |
+| Text editor (ported, keeps its name) | `kibi`; a menu or listing says "Text editor" | phase 7.6 |
 
 The phase 6 renames were made early in phase 7 (consoles spec §4); older plans and specs keep the old names, because they record what was built then.

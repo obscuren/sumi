@@ -55,6 +55,8 @@ enum Toolchain {
     Std,
     /// As `Std`, for Fude, its own workspace (`fude/`, plan 7e Task 2).
     Fude,
+    /// As `Fude`, for kibi, the text editor (`third_party/kibi`, phase 7.6).
+    Kibi,
     /// A C program on musl and `sumi-posix` (plan 7.5 Task 2, [`crate::c`]): `package` is
     /// the folder of its `.c` files. Linked against `libc.so` or static (phase 7.7 Task 6).
     C(crate::c::Link),
@@ -1073,6 +1075,14 @@ const PROGRAMS: &[Program] = &[
         embed: None,
         place: Some((Where::Sys, "bin/fude", In::Sessions)),
     },
+    // kibi, the default text editor (phase 7.6; `third_party/kibi/SUMI.md`): wherever Fude is.
+    Program {
+        package: "kibi",
+        bin: "kibi",
+        toolchain: Toolchain::Kibi,
+        embed: None,
+        place: Some((Where::Sys, "bin/kibi", In::Sessions)),
+    },
     // A borrower that paints a box like `dispd`'s admin box (plan 7d Task 5).
     Program {
         package: "fakebox",
@@ -1140,8 +1150,8 @@ pub struct Built {
 /// Builds the programs of a kernel build (`ktest` or not): the ones it embeds (ktest builds
 /// only) and the ones its ramdisk, `ramdisk`, holds. `no_std`
 /// programs go to `target/user` (the one fixed-address test program to `target/user-exec`),
-/// `std` programs to `target/user-std` and Fude to
-/// `target/fude-sumi` (made with the second toolchain, which only a build that needs a `std`
+/// `std` programs to `target/user-std`, Fude to
+/// `target/fude-sumi` and kibi to `target/kibi` (made with the second toolchain, which only a build that needs a `std`
 /// program makes).
 pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String> {
     let programs: Vec<&Program> = PROGRAMS
@@ -1161,6 +1171,9 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
     let (fude, rest): (Vec<&Program>, Vec<&Program>) = rest
         .into_iter()
         .partition(|p| p.toolchain == Toolchain::Fude);
+    let (kibi, rest): (Vec<&Program>, Vec<&Program>) = rest
+        .into_iter()
+        .partition(|p| p.toolchain == Toolchain::Kibi);
     let (c, std): (Vec<&Program>, Vec<&Program>) = rest
         .into_iter()
         .partition(|p| matches!(p.toolchain, Toolchain::C(_)));
@@ -1193,6 +1206,12 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
         let out = crate::std_toolchain::build_fude(root, &toolchain)?;
         check_pie(&fude, &out)?;
         built.add(&fude, &out, ktest, ramdisk);
+    }
+    if !kibi.is_empty() {
+        let toolchain = crate::std_toolchain::ensure(root)?;
+        let out = crate::std_toolchain::build_kibi(root, &toolchain)?;
+        check_pie(&kibi, &out)?;
+        built.add(&kibi, &out, ktest, ramdisk);
     }
     if !std.is_empty() {
         let toolchain = crate::std_toolchain::ensure(root)?;
@@ -1586,5 +1605,23 @@ mod tests {
         for ramdisk in RAMDISKS {
             assert_eq!(fude.in_ramdisk(ramdisk), None, "{ramdisk:?}");
         }
+    }
+
+    /// Phase 7.6 (kibi) Task 3: kibi, the default text editor, is `/sys/bin/kibi` in every
+    /// system image that holds Fude, built from `third_party/kibi` with its own toolchain
+    /// entry, and in no ramdisk.
+    #[test]
+    fn kibi_in_every_image() {
+        let kibi: Vec<&Program> = PROGRAMS.iter().filter(|p| p.package == "kibi").collect();
+        assert_eq!(kibi.len(), 1);
+        let kibi = kibi[0];
+        assert!(kibi.bin == "kibi" && kibi.toolchain == Toolchain::Kibi && kibi.embed.is_none());
+        let fude = PROGRAMS.iter().find(|p| p.package == "fude").unwrap();
+        for ramdisk in RAMDISKS {
+            let expected = fude.in_image(ramdisk).map(|_| "bin/kibi");
+            assert_eq!(kibi.in_image(ramdisk), expected, "{ramdisk:?}");
+            assert_eq!(kibi.in_ramdisk(ramdisk), None, "{ramdisk:?}");
+        }
+        assert_eq!(kibi.in_image(Ramdisk::Normal), Some("bin/kibi"));
     }
 }

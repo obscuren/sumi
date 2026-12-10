@@ -476,7 +476,7 @@ fn compile_with(
         initrd: ramdisk(root, &programs, which, &made)?,
         sysimg: sysimage(
             &sys_programs,
-            &made_sys_files(),
+            &made_sys_files(root)?,
             holds_c_library(which, ktest)
                 .then(|| c_library(root))
                 .transpose()?
@@ -499,9 +499,12 @@ fn made_files(
 
 /// The files xtask makes for a system image: Fude's completion files for the tools
 /// ([`crate::completions::files`], plan 7e Task 5), which every image holds as it holds the
-/// tools (`/sys/share/fude/completions/`, phase 7.7 Task 4).
-fn made_sys_files() -> Vec<(String, Vec<u8>)> {
-    crate::completions::files()
+/// tools (`/sys/share/fude/completions/`, phase 7.7 Task 4), and kibi's syntax files
+/// ([`crate::kibi::syntax_files`], phase 7.6: `/sys/share/kibi/syntax.d/`).
+fn made_sys_files(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut files = crate::completions::files();
+    files.extend(crate::kibi::syntax_files(root)?);
+    Ok(files)
 }
 
 /// Removes the file at `path` if there is one.
@@ -670,13 +673,37 @@ mod tests {
         assert!(e.contains("secret-place/doom"), "{e}");
     }
 
+    /// Phase 7.6 (kibi) Task 3: kibi's 52 syntax files, byte for byte as in
+    /// `third_party/kibi/syntax.d`, under `share/kibi/syntax.d/` of the system image
+    /// (`/sys/share/kibi/syntax.d/`, where kibi looks after the user's own folder).
+    #[test]
+    fn kibi_syntax_files_in_the_image() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let bytes = sysimage(&[], &made_sys_files(&root).unwrap(), None).unwrap();
+        let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
+        let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
+        let syntax: Vec<&str> = image
+            .entries()
+            .map(|e| e.path)
+            .filter(|p| p.starts_with("share/kibi/syntax.d/"))
+            .collect();
+        assert_eq!(syntax.len(), 52, "{syntax:?}");
+        for lang in ["c", "rust", "bash", "markdown", "toml"] {
+            let path = format!("share/kibi/syntax.d/{lang}.ini");
+            let e = image.find(&path).unwrap_or_else(|| panic!("{path}: {syntax:?}"));
+            let ours = &bytes[e.offset as usize..][..e.len as usize];
+            let theirs = fs::read(root.join(format!("third_party/kibi/syntax.d/{lang}.ini"))).unwrap();
+            assert_eq!(ours, &theirs[..], "{path}");
+        }
+    }
+
     /// Plan 7e Task 5, moved with the tools (phase 7.7 Task 4): Fude's completion files for
     /// the tools, one a tool, under `share/fude/completions/` of the system image
     /// (`/sys/share/fude/completions/`), and none in the ramdisk.
     #[test]
     fn the_image_holds_the_completion_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let bytes = sysimage(&[], &made_sys_files(), None).unwrap();
+        let bytes = sysimage(&[], &made_sys_files(&root).unwrap(), None).unwrap();
         let header = sumi_sysimg::Header::parse(bytes[..32].try_into().unwrap()).unwrap();
         let image = sumi_sysimg::Image::parse(&bytes[..header.table_len as usize]).unwrap();
         let paths: Vec<&str> = image.entries().map(|e| e.path).collect();

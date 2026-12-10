@@ -93,6 +93,7 @@ impl Account {
             ("PATH", "/bin".into()),
             ("TERM", "xterm-256color".into()),
             ("COLORTERM", "truecolor".into()),
+            ("EDITOR", "kibi".into()),
             ("SUMI_TTY_JOB", tty_job.to_string()),
         ]
     }
@@ -377,6 +378,19 @@ mod tests {
         assert_eq!(paths, ["/bin"]);
     }
 
+    /// Phase 7.6 (kibi): a new session's `EDITOR` is `kibi`, Sumi's default text editor
+    /// (`/sys/bin/kibi`, a command on `PATH`).
+    #[test]
+    fn session_environment_names_the_editor() {
+        let env = account().shell_environment(7);
+        let editors: Vec<&str> = env
+            .iter()
+            .filter(|(name, _)| *name == "EDITOR")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(editors, ["kibi"]);
+    }
+
     /// The shell's start-up environment: 7d's variables, and the number of the dialogue's job,
     /// which the shell is in front as (plan 7e ruling L12): Fude edits on that job.
     #[test]
@@ -394,7 +408,8 @@ mod tests {
         assert_eq!(get("SHELL"), Some("/bin/sessiontest"));
         assert_eq!(get("TERM"), Some("xterm-256color"));
         assert_eq!(get("COLORTERM"), Some("truecolor"));
-        assert_eq!(env.len(), 8, "{env:?}");
+        assert_eq!(get("EDITOR"), Some("kibi"));
+        assert_eq!(env.len(), 9, "{env:?}");
     }
 
     /// A dialogue on console 2 asking for `test`'s password.
