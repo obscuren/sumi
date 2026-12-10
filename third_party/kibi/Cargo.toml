@@ -22,10 +22,6 @@ libc = "0.2.186"
 winapi = { version = "0.3.9", default-features = false, features = ["wincon"] }
 winapi-util = "0.1.11"
 
-[dev-dependencies]
-rstest = { version = "0.27.0", default-features = false }
-tempfile = { version = "3.26.0", default-features = false }
-
 [profile.dev]
 debug = "line-tables-only"
 
@@ -43,6 +39,7 @@ panic = "abort"
 strip = "symbols"
 
 [lints.rust]
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(target_os, values("sumi"))'] }
 explicit_outlives_requirements = "deny"
 let_underscore_drop = "deny"
 meta_variable_misuse = "deny"
@@ -126,3 +123,6 @@ unwrap_used = "deny"
 use_debug = "deny"
 verbose_file_reads = "deny"
 wildcard_enum_match_arm = "deny"
+
+# Sumi: its own workspace, so cargo never takes it for a member of the repository's.
+[workspace]
