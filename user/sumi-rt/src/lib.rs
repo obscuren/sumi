@@ -375,8 +375,10 @@ impl Bootstrap {
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect(),
             cwd: &self.cwd,
-            // `std` does not keep the terminal marks yet (phase 7.5b Task 6).
+            // `std` does not keep the terminal marks yet (phase 7.5b Task 6), nor the flags: a
+            // `std` program loads no code at run time and ignores the mark (invariant A8).
             terminal: 0,
+            flags: 0,
         }
     }
 }

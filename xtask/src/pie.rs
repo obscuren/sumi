@@ -143,8 +143,16 @@ pub fn check_layout(elf: &[u8]) -> Result<(), String> {
 /// - its RELRO run starts its writable segment but may start inside a page (the linker's
 ///   own layout; no two segments share a page, so the page's start is the segment's own):
 ///   musl's linker rounds the start down. It still ends on a page boundary.
+#[cfg(test)]
 pub fn check_layout_dynamic(elf: &[u8]) -> Result<(), String> {
     layout(elf, Kind::Dynamic)
+}
+
+/// [`check_layout_dynamic`] for a file that names `interp` as its run-time linker instead of
+/// [`INTERP_PATH`] (phase 7.7 Task 9: `cother`, the test program that does, to see what
+/// `std`'s `Command` says of a linker Sumi does not have). Every other rule is the same.
+pub fn check_layout_dynamic_naming(elf: &[u8], interp: &str) -> Result<(), String> {
+    layout_naming(elf, Kind::Dynamic, interp)
 }
 
 /// Checks that `elf` is a run-time linker the kernel's loader accepts beside a program
@@ -153,6 +161,17 @@ pub fn check_layout_dynamic(elf: &[u8]) -> Result<(), String> {
 /// `PT_LOAD` is at address 0: its start code takes the address of the ELF header
 /// (`__ehdr_start`) for the base its addresses count from.
 pub fn check_layout_linker(elf: &[u8]) -> Result<(), String> {
+    layout(elf, Kind::Linker)
+}
+
+/// Checks that `elf` is a shared library as musl's run-time linker and Sumi's memory rules
+/// need it (phase 7.7 Task 7). A library has the shape of the run-time linker's own file
+/// ([`check_layout_linker`]): position-independent from address 0, naming no run-time
+/// linker, a dynamic section and a RELRO run in a writable segment, the run ending on a
+/// page boundary (musl's linker makes its whole pages read-only: `mprotect`, which is the
+/// kernel's `vm_protect`), no two segments on one page (each is mapped by whole pages:
+/// the code from the image's own pages, the data as a copy), and a `PT_GNU_STACK` header.
+pub fn check_layout_library(elf: &[u8]) -> Result<(), String> {
     layout(elf, Kind::Linker)
 }
 
@@ -179,6 +198,13 @@ fn interpreter(elf: &[u8], phdrs: &[Phdr]) -> Result<Option<String>, String> {
 
 /// [`check_layout`], [`check_layout_dynamic`] or [`check_layout_linker`], by `kind`.
 fn layout(elf: &[u8], kind: Kind) -> Result<(), String> {
+    layout_naming(elf, kind, INTERP_PATH)
+}
+
+/// [`layout`], where a dynamic file ([`Kind::Dynamic`]) must name `interp` as its run-time
+/// linker (always [`INTERP_PATH`] but for the one test program that names another,
+/// [`check_layout_dynamic_naming`]).
+fn layout_naming(elf: &[u8], kind: Kind, interp: &str) -> Result<(), String> {
     let Elf {
         kind: e_type,
         phdrs,
@@ -199,7 +225,7 @@ fn layout(elf: &[u8], kind: Kind) -> Result<(), String> {
         (Kind::Dynamic, None) => {
             return Err("names no interpreter (PT_INTERP): it is not a dynamic program".into());
         }
-        (Kind::Dynamic, Some(path)) if path != INTERP_PATH => {
+        (Kind::Dynamic, Some(path)) if path != interp => {
             return Err(format!(
                 "names the interpreter {path:?} (PT_INTERP): Sumi has only {INTERP_PATH}"
             ));
@@ -331,14 +357,106 @@ fn layout(elf: &[u8], kind: Kind) -> Result<(), String> {
 /// the ktest kernel and in no ramdisk, so no image holds an `ET_EXEC` file. A file that cannot
 /// be read fails the check; a file outside `bin/` (a WAD, a configuration file) is not looked at.
 pub fn every_image_program_is_pie(programs: &[(&str, std::path::PathBuf)]) -> Result<(), String> {
-    for (path, src) in programs.iter().filter(|(path, _)| path.starts_with("bin/")) {
+    check_image(programs).map(|_| ())
+}
+
+/// The four checks `cargo xtask` runs over every image (phase 7.7 Task 9, invariant B16),
+/// by name; each is named in its own error. The first, second and fourth are made here over
+/// the files of the image's `bin/` ([`check_image_bin`]); the third is the C library's own,
+/// run when the sysroot is built ([`crate::musl::check`]), which prints its name.
+pub const IMAGE_CHECKS: [&str; 4] = [
+    "every_sys_bin_file_is_pie",
+    "interpreters_are_the_one_path",
+    "libc_so_has_no_raw_syscall",
+    "first_load_holds_the_headers",
+];
+
+/// What [`check_image_bin`] looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageChecked {
+    /// The files of `bin/`.
+    pub files: usize,
+    /// Of them, the ones that name a run-time linker.
+    pub dynamic: usize,
+}
+
+/// [`check_image_bin`] over the built files `programs` (read from disk).
+pub fn check_image(programs: &[(&str, std::path::PathBuf)]) -> Result<ImageChecked, String> {
+    let mut files = Vec::new();
+    for (path, src) in programs.iter().filter(|(path, _)| is_in_bin(path)) {
         let elf = std::fs::read(src)
             .map_err(|e| format!("{path}: cannot read {}: {e}", src.display()))?;
-        let dynamic = headers(&elf).is_ok_and(|e| e.phdrs.iter().any(|p| p.kind == PT_INTERP));
-        let kind = if dynamic { Kind::Dynamic } else { Kind::Static };
-        layout(&elf, kind).map_err(|e| format!("{path} {e}"))?;
+        files.push((*path, elf));
     }
-    Ok(())
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+    check_image_bin(&refs)
+}
+
+fn is_in_bin(path: &str) -> bool {
+    path.starts_with("bin/")
+}
+
+/// The image checks of [`IMAGE_CHECKS`] over `files` (`(path in the image, bytes)`); only
+/// those in `bin/` are looked at (a WAD, a configuration file and the test program that names
+/// another linker are not). For each file, in this order:
+///
+/// 1. `every_sys_bin_file_is_pie`: it is `ET_DYN` (an `ET_EXEC` file would be loaded at a
+///    fixed address);
+/// 2. `interpreters_are_the_one_path`: if it has a `PT_INTERP`, that names exactly
+///    [`INTERP_PATH`] (a file of the image that names another linker would not start: `std`'s
+///    `Command` refuses it and the kernel is given that one file or none);
+/// 3. `first_load_holds_the_headers`: if it is dynamic, its first `PT_LOAD` begins at the
+///    file's first byte and holds the ELF header and the whole program-header table (the
+///    run-time linker reads them in memory);
+///
+/// then the layout of its kind ([`check_layout_dynamic`], else [`check_layout`], pre-flight
+/// A7). The first file to fail is the error, with the check's name and the file's.
+pub fn check_image_bin(files: &[(&str, &[u8])]) -> Result<ImageChecked, String> {
+    let mut checked = ImageChecked {
+        files: 0,
+        dynamic: 0,
+    };
+    for &(path, elf) in files.iter().filter(|(path, _)| is_in_bin(path)) {
+        let fail = |check: &str, what: String| format!("{check}: {path} {what}");
+        let Elf {
+            kind: e_type,
+            phdrs,
+            table_end,
+        } = headers(elf).map_err(|e| format!("{path} {e}"))?;
+        if e_type != ET_DYN {
+            return Err(fail(
+                IMAGE_CHECKS[0],
+                format!("is not position-independent (e_type {e_type}, not ET_DYN)"),
+            ));
+        }
+        let interp = interpreter(elf, &phdrs).map_err(|e| fail(IMAGE_CHECKS[1], e))?;
+        if let Some(name) = &interp {
+            if name != INTERP_PATH {
+                return Err(fail(
+                    IMAGE_CHECKS[1],
+                    format!(
+                        "names the interpreter {name:?} (PT_INTERP): Sumi has only {INTERP_PATH}"
+                    ),
+                ));
+            }
+            let first = phdrs.iter().find(|p| p.kind == PT_LOAD);
+            if !first.is_some_and(|p| p.offset == 0 && table_end <= p.filesz) {
+                return Err(fail(
+                    IMAGE_CHECKS[3],
+                    "has no first segment that begins at the file's first byte and holds its program headers: the run-time linker could not read them in memory".into(),
+                ));
+            }
+        }
+        let kind = if interp.is_some() {
+            Kind::Dynamic
+        } else {
+            Kind::Static
+        };
+        layout(elf, kind).map_err(|e| format!("{path} {e}"))?;
+        checked.files += 1;
+        checked.dynamic += usize::from(interp.is_some());
+    }
+    Ok(checked)
 }
 
 /// Whether `elf` is a fixed-address file (`ET_EXEC`): the one test program built that way.
@@ -1042,6 +1160,121 @@ mod tests {
         let plain = put("plain", build_file(3, &dynamic_good(), None));
         assert!(check(&plain).unwrap_err().contains("page boundary"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The files `(path, bytes)` through [`check_image_bin`].
+    fn image_of(files: &[(&str, Vec<u8>)]) -> Result<ImageChecked, String> {
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+        check_image_bin(&refs)
+    }
+
+    const OTHER: &[u8] = b"/sys/lib/ld-other.so.1\0";
+
+    /// Phase 7.7 Task 9: an image of static and dynamic programs passes the three checks over
+    /// its `bin/`, which count what they looked at; a file outside `bin/` is not looked at
+    /// (`share/test/cother` names another linker on purpose).
+    #[test]
+    fn a_good_image_passes_the_bin_checks() {
+        let files = [
+            ("bin/fude", build(3, &good())),
+            ("bin/chello", build_file(3, &dynamic_good(), Some(&path()))),
+            ("bin/cterm", build_file(3, &dynamic_good(), Some(&path()))),
+            (
+                "share/test/cother",
+                build_file(3, &dynamic_good(), Some(OTHER)),
+            ),
+            ("etc/image", b"not an elf".to_vec()),
+        ];
+        assert_eq!(
+            image_of(&files),
+            Ok(ImageChecked {
+                files: 3,
+                dynamic: 2
+            })
+        );
+        assert_eq!(
+            IMAGE_CHECKS,
+            [
+                "every_sys_bin_file_is_pie",
+                "interpreters_are_the_one_path",
+                "libc_so_has_no_raw_syscall",
+                "first_load_holds_the_headers"
+            ]
+        );
+    }
+
+    /// Phase 7.7 Task 9: a file of `bin/` with a `PT_INTERP` that is not the one path (here
+    /// `chello`, patched to name `ld-other`) fails `interpreters_are_the_one_path`, and the
+    /// error names the check, the file and the path it names.
+    #[test]
+    fn another_interpreter_fails_the_check() {
+        let patched = build_file(3, &dynamic_good(), Some(OTHER));
+        let err = image_of(&[("bin/chello", patched.clone())]).unwrap_err();
+        assert!(
+            err.contains("interpreters_are_the_one_path")
+                && err.contains("bin/chello")
+                && err.contains("/sys/lib/ld-other.so.1"),
+            "{err}"
+        );
+        // A linker with a name that only starts like the one: also refused.
+        let near = build_file(3, &dynamic_good(), Some(b"/sys/lib/ld-musl-x86_64.so.1x\0"));
+        assert!(image_of(&[("bin/x", near)]).is_err());
+        // The same bytes outside `bin/` are not looked at; `cother` is built so.
+        assert_eq!(
+            image_of(&[("share/test/cother", patched.clone())]),
+            Ok(ImageChecked {
+                files: 0,
+                dynamic: 0
+            })
+        );
+        // And the file's own build check takes that name, and no other.
+        assert_eq!(
+            check_layout_dynamic_naming(&patched, "/sys/lib/ld-other.so.1"),
+            Ok(())
+        );
+        assert!(check_layout_dynamic(&patched).is_err());
+        let musl = build_file(3, &dynamic_good(), Some(&path()));
+        assert!(check_layout_dynamic_naming(&musl, "/sys/lib/ld-other.so.1").is_err());
+    }
+
+    /// Phase 7.7 Task 9: an `ET_EXEC` file in `bin/` fails `every_sys_bin_file_is_pie`, named.
+    #[test]
+    fn an_et_exec_in_sys_bin_fails_the_check() {
+        let files = [
+            ("bin/fude", build(3, &good())),
+            ("bin/fixed", build(2, &good())),
+        ];
+        let err = image_of(&files).unwrap_err();
+        assert!(
+            err.contains("every_sys_bin_file_is_pie")
+                && err.contains("bin/fixed")
+                && err.contains("ET_DYN"),
+            "{err}"
+        );
+        // A dynamic file at a fixed address is no better.
+        let exec = build_file(2, &dynamic_good(), Some(&path()));
+        let err = image_of(&[("bin/dyn", exec)]).unwrap_err();
+        assert!(err.contains("every_sys_bin_file_is_pie"), "{err}");
+    }
+
+    /// Phase 7.7 Task 9: every dynamic file's first load holds the ELF header and the whole
+    /// program-header table (`first_load_holds_the_headers`); a static file's need not.
+    #[test]
+    fn first_load_holds_the_headers_of_every_dynamic_file() {
+        let mut moved = build_file(3, &dynamic_good(), Some(&path()));
+        let first = 64 + 56 * 2;
+        moved[first + 8..first + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        let err = image_of(&[("bin/a", moved)]).unwrap_err();
+        assert!(
+            err.contains("first_load_holds_the_headers") && err.contains("bin/a"),
+            "{err}"
+        );
+        let mut short = build_file(3, &dynamic_good(), Some(&path()));
+        short[first + 32..first + 40].copy_from_slice(&0x237u64.to_le_bytes());
+        let err = image_of(&[("bin/b", short)]).unwrap_err();
+        assert!(err.contains("first_load_holds_the_headers"), "{err}");
+        // A file that names no linker, or is cut short, is an error and not a pass.
+        assert!(image_of(&[("bin/c", b"\x7fELF".to_vec())]).is_err());
     }
 
     /// Pre-flight A8 of phase 7.7: the dynamic section, read from the file's own bytes.

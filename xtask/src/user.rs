@@ -56,7 +56,8 @@ enum Toolchain {
     /// As `Std`, for Fude, its own workspace (`fude/`, plan 7e Task 2).
     Fude,
     /// A C program on musl and `sumi-posix` (plan 7.5 Task 2, [`crate::c`]): `package` is
-    /// the folder of its `.c` files. Linked against `libc.so` or static (phase 7.7 Task 6).
+    /// the folder of its `.c` files. Linked against `libc.so` or static (phase 7.7 Task 6):
+    /// dynamic unless it says [`Link::Static`] (`chello-static` and Doom; Task 9).
     C(crate::c::Link),
 }
 
@@ -1051,7 +1052,7 @@ const PROGRAMS: &[Program] = &[
     Program {
         package: "user/c/cstack",
         bin: "cstack",
-        toolchain: Toolchain::C(crate::c::Link::Static),
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
         embed: None,
         place: Some((Where::Sys, "bin/cstack", In::Login)),
     },
@@ -1060,9 +1061,29 @@ const PROGRAMS: &[Program] = &[
     Program {
         package: "user/c/cterm",
         bin: "cterm",
-        toolchain: Toolchain::C(crate::c::Link::Static),
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
         embed: None,
         place: Some((Where::Sys, "bin/cterm", In::Login)),
+    },
+    // A C program with a library of its own (phase 7.7 Task 7): linked against
+    // `libgreet.so` ([`LIBRARIES`], [`NEEDS`]), which musl's run-time linker loads for it;
+    // the fude-libs boot runs it.
+    Program {
+        package: "user/c/cgreet",
+        bin: "cgreet",
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
+        embed: None,
+        place: Some((Where::Sys, "bin/cgreet", In::Login)),
+    },
+    // A C program that names a run-time linker Sumi does not have (phase 7.7 Task 9): the
+    // fude-libs boot starts it and sees Fude's error. Outside `bin/`, so the image's checks
+    // of `bin/` ([`crate::pie::IMAGE_CHECKS`]), which refuse such a file, do not meet it.
+    Program {
+        package: "user/c/cother",
+        bin: "cother",
+        toolchain: Toolchain::C(crate::c::Link::Dynamic),
+        embed: None,
+        place: Some((Where::Sys, "share/test/cother", In::Login)),
     },
     // Fude, Sumi's shell (plan 7e Task 2): the shell of the accounts whose passwd line names
     // it (the owner's, and the login image's `shelltest`).
@@ -1123,6 +1144,55 @@ fn names_in_bin(paths: impl Iterator<Item = &'static str>) -> Vec<&'static str> 
     names
 }
 
+/// A shared library of the system image, built from C ([`crate::c::build_so`]; phase 7.7
+/// Task 7).
+struct Library {
+    /// The folder of its `.c` files.
+    package: &'static str,
+    /// Its path in the system image (`lib/…`); its file name is the name programs ask
+    /// musl's linker for.
+    place: &'static str,
+    /// What its sources are compiled with besides the usual.
+    flags: &'static [&'static str],
+    /// Which ramdisks' builds hold it.
+    holds: In,
+}
+
+/// The libraries (phase 7.7 Task 7): the test libraries of the fude-libs boot, in the login
+/// image only, as its test programs are. (The C library is not one of them: [`crate::musl`]
+/// builds it, and every image that holds a C program holds it.)
+///
+/// - `lib/libgreet.so`, which `cgreet` is linked against: `/sys/lib` is where musl's
+///   linker looks (`/sys/etc/ld-musl-x86_64.path`).
+/// - `lib/second/libgreet.so`: the same source built to say `second`, in a folder the
+///   linker looks in only when `LD_LIBRARY_PATH` names it.
+/// - `lib/libshout.so`: its own `greet_name`, for `LD_PRELOAD`.
+const LIBRARIES: &[Library] = &[
+    Library {
+        package: "user/c/greet",
+        place: "lib/libgreet.so",
+        flags: &[],
+        holds: In::Login,
+    },
+    Library {
+        package: "user/c/greet",
+        place: "lib/second/libgreet.so",
+        flags: &["-DGREET_SECOND"],
+        holds: In::Login,
+    },
+    Library {
+        package: "user/c/shout",
+        place: "lib/libshout.so",
+        flags: &[],
+        holds: In::Login,
+    },
+];
+
+/// The libraries ([`LIBRARIES`], by their paths in the image) each dynamic C program is
+/// linked against besides the C library: `(the program, its libraries)`. A program not
+/// listed needs none.
+const NEEDS: &[(&str, &[&str])] = &[("cgreet", &["lib/libgreet.so"])];
+
 /// Built programs: `(name, ELF path)` pairs.
 pub type Elfs = Vec<(&'static str, PathBuf)>;
 
@@ -1174,12 +1244,28 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
         let sysroot = crate::musl::build(&root.join(crate::musl::OUT))?;
         let posix =
             crate::c::build_rust_lib(root, &toolchain, crate::c::POSIX, crate::c::Link::Static)?;
+        // The libraries first: a program is linked against the built file.
+        let mut libraries: Vec<(&str, PathBuf)> = Vec::new();
+        for library in LIBRARIES.iter().filter(|l| l.holds.holds(ramdisk)) {
+            let sources = crate::c::sources(&root.join(library.package))?;
+            let so = crate::c::build_so(root, &sysroot, library.place, &sources, library.flags)?;
+            built.sys.push((library.place, so.clone()));
+            libraries.push((library.place, so));
+        }
         for p in &c {
             let Toolchain::C(link) = p.toolchain else {
                 continue;
             };
             let sources = crate::c::sources(&root.join(p.package))?;
-            let elf = crate::c::build_c(root, &sysroot, p.bin, &sources, link, &posix, &[])?;
+            let mut libs = Vec::new();
+            for place in needs(p.bin) {
+                let (_, so) = libraries
+                    .iter()
+                    .find(|(built, _)| built == place)
+                    .ok_or_else(|| format!("{} needs {place}, which this image lacks", p.bin))?;
+                libs.push(so.clone());
+            }
+            let elf = crate::c::build_c(root, &sysroot, p.bin, &sources, link, &posix, &libs, &[])?;
             built.add(
                 &[*p],
                 elf.parent().expect("in target/user-c/bin"),
@@ -1206,6 +1292,14 @@ pub fn build(root: &Path, ktest: bool, ramdisk: Ramdisk) -> Result<Built, String
         built.add(&std, &out, ktest, ramdisk);
     }
     Ok(built)
+}
+
+/// The libraries the C program `bin` is linked against ([`NEEDS`]).
+fn needs(bin: &str) -> &'static [&'static str] {
+    NEEDS
+        .iter()
+        .find(|(program, _)| *program == bin)
+        .map_or(&[], |(_, libraries)| libraries)
 }
 
 /// Checks each of `programs`, built into `out` with the `std` toolchain (phase 7.5b Task 3:
@@ -1468,7 +1562,11 @@ mod tests {
             let Some((place, path, _)) = p.place else {
                 continue;
             };
-            let name = path.strip_prefix("bin/").unwrap();
+            // `cother` is in `share/test/` (phase 7.7 Task 9).
+            let name = path
+                .strip_prefix("bin/")
+                .or_else(|| path.strip_prefix("share/test/"))
+                .unwrap();
             if named.iter().any(|n| n == name) || HELPERS.contains(&name) {
                 assert_eq!(place, Where::Boot, "{name} is a service or its helper");
                 continue;
@@ -1512,26 +1610,122 @@ mod tests {
                 ("user/c/hello", "chello"),
                 ("user/c/hello", "chello-static"),
                 ("user/c/cstack", "cstack"),
-                ("user/c/cterm", "cterm")
+                ("user/c/cterm", "cterm"),
+                ("user/c/cgreet", "cgreet"),
+                ("user/c/cother", "cother")
             ]
         );
-        // Phase 7.7 Task 6: `chello` is the one dynamic program; the same source linked
-        // static is `chello-static`; the other two stay static until Task 9.
-        let dynamic: Vec<&str> = c
-            .iter()
-            .filter(|p| p.toolchain == Toolchain::C(crate::c::Link::Dynamic))
-            .map(|p| p.bin)
-            .collect();
-        assert_eq!(dynamic, ["chello"]);
         for p in c {
             assert!(p.embed.is_none());
-            let path = format!("bin/{}", p.bin);
+            // `cother` is the one that is not in `bin/`: it names a linker Sumi does not
+            // have, so it lies where the image's checks of `bin/` do not look.
+            let path = if p.bin == "cother" {
+                "share/test/cother".to_string()
+            } else {
+                format!("bin/{}", p.bin)
+            };
             assert_eq!(p.in_image(Ramdisk::Login), Some(path.as_str()));
             for other in RAMDISKS {
                 assert_eq!(p.in_ramdisk(other), None);
             }
             for other in [Ramdisk::Normal, Ramdisk::Services, Ramdisk::Consoles] {
                 assert_eq!(p.in_image(other), None);
+            }
+        }
+    }
+
+    /// Phase 7.7 Task 9: a C program links dynamic unless it says static. The programs that
+    /// say so are listed here, by name; each of the others (`chello`, `cstack`, `cterm`,
+    /// `cgreet`, `cother`) is dynamic, and so is any C program added later. (Doom, which is no
+    /// entry of [`PROGRAMS`], is static: `doom::LINK`.)
+    #[test]
+    fn c_programs_are_dynamic_by_default() {
+        const STATIC: [&str; 1] = ["chello-static"];
+        for p in PROGRAMS {
+            let Toolchain::C(link) = p.toolchain else {
+                continue;
+            };
+            let want = if STATIC.contains(&p.bin) {
+                crate::c::Link::Static
+            } else {
+                crate::c::Link::Dynamic
+            };
+            assert_eq!(link, want, "{}", p.bin);
+        }
+        let dynamic: Vec<&str> = PROGRAMS
+            .iter()
+            .filter(|p| p.toolchain == Toolchain::C(crate::c::Link::Dynamic))
+            .map(|p| p.bin)
+            .collect();
+        assert_eq!(dynamic, ["chello", "cstack", "cterm", "cgreet", "cother"]);
+        // `cother` is not in `bin/`, so the program names `ls /bin` lists do not hold it.
+        assert!(!bin_names(Ramdisk::Login).contains(&"cother"));
+        assert!(bin_names(Ramdisk::Login).contains(&"cterm"));
+    }
+
+    /// Phase 7.7 Task 7: the test libraries are in the login image only, under `lib/` (where
+    /// musl's linker looks) or a folder below it (where it looks only when told), and never
+    /// in `bin/`; each has sources; and a program is linked only against libraries its
+    /// own images hold, and only if it is dynamic.
+    #[test]
+    fn the_libraries_are_in_the_login_image() {
+        let places: Vec<&str> = LIBRARIES.iter().map(|l| l.place).collect();
+        assert_eq!(
+            places,
+            [
+                "lib/libgreet.so",
+                "lib/second/libgreet.so",
+                "lib/libshout.so"
+            ]
+        );
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for l in LIBRARIES {
+            assert!(
+                l.place.starts_with("lib/") && l.place.ends_with(".so"),
+                "{}",
+                l.place
+            );
+            for ramdisk in RAMDISKS {
+                let login = matches!(ramdisk, Ramdisk::Login | Ramdisk::Doom);
+                assert_eq!(l.holds.holds(ramdisk), login, "{} {ramdisk:?}", l.place);
+            }
+            let sources = crate::c::sources(&root.join(l.package)).unwrap();
+            assert!(!sources.is_empty(), "{}", l.package);
+        }
+        // The two builds of one source differ by a flag.
+        assert_eq!(LIBRARIES[0].package, LIBRARIES[1].package);
+        assert_ne!(LIBRARIES[0].flags, LIBRARIES[1].flags);
+        // No library's path is a program's, and none is the C library's.
+        for l in LIBRARIES {
+            assert!(
+                PROGRAMS
+                    .iter()
+                    .all(|p| p.place.map(|(_, path, _)| path) != Some(l.place))
+            );
+            assert!(!l.place.ends_with("libc.so") && !l.place.contains("ld-musl"));
+        }
+        assert_eq!(needs("cgreet"), ["lib/libgreet.so"]);
+        assert!(needs("chello").is_empty() && needs("fude").is_empty());
+        for (program, libraries) in NEEDS {
+            let p = PROGRAMS
+                .iter()
+                .find(|p| p.bin == *program)
+                .unwrap_or_else(|| panic!("{program} is no program"));
+            assert!(
+                p.toolchain == Toolchain::C(crate::c::Link::Dynamic),
+                "{program}"
+            );
+            for place in *libraries {
+                let l = LIBRARIES
+                    .iter()
+                    .find(|l| l.place == *place)
+                    .unwrap_or_else(|| panic!("{place} is no library"));
+                for ramdisk in RAMDISKS {
+                    assert!(
+                        p.in_image(ramdisk).is_none() || l.holds.holds(ramdisk),
+                        "{program} without {place} in {ramdisk:?}"
+                    );
+                }
             }
         }
     }

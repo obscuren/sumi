@@ -123,8 +123,10 @@ program and Fude as it checks `sumi-rt`'s (`xtask/src/pie.rs`).
     end of the child's `ctl`, borrowed; ruling G14), `ChildExt::process` (the child's
     process handle, borrowed, to wait for `SIG_EXITED` on a port; plan 7d Task 4) and
     `ChildExt::into_handles` (both, owned, to hand on: a channel end cannot be duplicated;
-    plan 7d Task 5, `privd`'s `RUN_AS_ROOT`) and `CommandExt::terminal` (phase 7.5b: the
-    child's terminal marks, instead of those of the streams it inherits).
+    plan 7d Task 5, `privd`'s `RUN_AS_ROOT`), `CommandExt::terminal` (phase 7.5b: the
+    child's terminal marks, instead of those of the streams it inherits) and
+    `CommandExt::secure` (phase 7.7 Task 8: marks the child's start, `FLAG_SECURE` in its
+    start-up message; for a broker, `privd`, invariant A8).
   - `thread.rs` (phase 7.5b Task 9): `stack_bounds()`, the calling thread's stack (its
     lowest address and its top) for the main thread and every `std::thread`; what
     `sumi_rt::stack::give_back_below` needs to hand a stack's pages back (`vm_give_back`).
@@ -372,7 +374,18 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   it is one of this process's own streams that is a terminal here, `child_terminal`, unless
   `CommandExt::terminal` says otherwise). A child with a mark and no `tty`/`tty:job` given
   gets `tty`, another connection to the job of `terminal::current()` (`ConnectAgain`); if
-  the console refuses one (`BUSY`), the child starts with no `tty` and no marks. With `CommandExt::identity` the spawn carries a
+  the console refuses one (`BUSY`), the child starts with no `tty` and no marks. **The mark**
+  (phase 7.7 Task 8, invariant A8): the start-up message is version 3 and ends in one byte
+  of flags, 0 unless `CommandExt::secure` was called on the command, then `FLAG_SECURE`: the
+  child's environment, directory and view come from someone with less authority than the
+  child. `std` keeps no flags of its own start (`startup.rs` reads the arguments, the
+  environment, the directory and the terminal marks and nothing else), so the mark is never
+  inherited: a marked program's children start unmarked unless it calls `secure` itself, and
+  their files are fetched through the marked program's own view, which under `sudo` is the
+  asker's (what that leaves open: invariant A8, "What it does not cover"). A
+  `std` program does nothing on the mark (it loads no code at run time), and a handle it
+  was given under a name it does not use (`sys`, from `privd`) stays in its table until it
+  ends. With `CommandExt::identity` the spawn carries a
   `SpawnIdentity` with the given user, primary group and groups (more than 16 groups fail with
   `InvalidInput` before the spawn); else the child runs as this process does. Its process
   name, and so its log tag, is the program's file name. `wait` waits for `SIG_EXITED` and

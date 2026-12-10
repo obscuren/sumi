@@ -124,6 +124,9 @@ mod sumi {
             // `sudo`'s own marks (phase 7.5b Task 6): the streams it passes on are its own, so
             // those that are the console's here are there too.
             terminal: startup::terminal_marks(),
+            // The mark is `privd`'s to set, not the asker's: it takes none from this message
+            // and marks every program it starts as root (invariant A8).
+            flags: 0,
         };
         let mut bytes = vec![0u8; startup.encoded_len()];
         if startup.encode(&mut bytes).is_err() {

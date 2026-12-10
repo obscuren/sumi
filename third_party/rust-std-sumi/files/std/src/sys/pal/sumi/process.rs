@@ -29,7 +29,10 @@
 //!    `CommandExt::handle` gave (they leave with the first spawn).
 //! 4. **Its start-up message**: the arguments (the program as given first), the environment
 //!    (the command's changes over this process's), the working directory (the command's,
-//!    resolved, else this process's), and the terminal marks (below).
+//!    resolved, else this process's), the terminal marks (below), and the flags: none,
+//!    or `FLAG_SECURE` for a command `CommandExt::secure` marked (phase 7.7 spec §4.5,
+//!    invariant A8). The mark is never inherited: this process's own start-up flags are
+//!    not kept, so a marked program's children start unmarked unless it marks them.
 //!
 //! **The terminal** (phase 7.5b spec §5.1, invariants P2, P7): the child's `fd:i` is marked a
 //! terminal when it is one of this process's own standard streams (inherited, or
@@ -54,7 +57,7 @@
 
 use sumi_abi::{INTERP_PATH, KILL_BY_MANAGE, SPAWN_NAME_MAX, process_name_ok};
 use sumi_proto::kind;
-use sumi_proto::startup::{Startup, child_terminal};
+use sumi_proto::startup::{FLAG_SECURE, Startup, child_terminal};
 use sumi_sys::{
     Error, Handle, MAX_GROUPS, SIG_EXITED, STATUS_EXITED, STATUS_KILLED, SpawnIdentity,
     WAIT_FOREVER,
@@ -96,6 +99,9 @@ pub struct Command {
     /// The terminal marks to give (`CommandExt::terminal`), else those of the streams the
     /// child inherits.
     terminal: Option<u8>,
+    /// Whether the child's start is marked (`CommandExt::secure`): `FLAG_SECURE` in its
+    /// start-up message.
+    secure: bool,
 }
 
 #[derive(Debug)]
@@ -125,7 +131,13 @@ impl Command {
             job: None,
             identity: None,
             terminal: None,
+            secure: false,
         }
+    }
+
+    /// Marks the child's start (`std::os::sumi::process::CommandExt::secure`).
+    pub fn set_secure(&mut self) {
+        self.secure = true;
     }
 
     /// Gives the child these terminal marks (`std::os::sumi::process::CommandExt::terminal`;
@@ -324,6 +336,7 @@ impl Command {
                 .collect(),
             cwd: cwd.as_bytes(),
             terminal: marks,
+            flags: if self.secure { FLAG_SECURE } else { 0 },
         };
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(start.encoded_len())?;

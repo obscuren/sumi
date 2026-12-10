@@ -317,6 +317,10 @@ pub fn libc_so_link_command(
     let mut cmd = Command::new(rust_lld);
     cmd.args(["-flavor", "gnu", "-shared", "-e", "_dlstart"])
         .arg(format!("--dynamic-list={}", list.display()))
+        .arg(format!(
+            "--defsym={}={}",
+            INTERRUPT_EXPORT.0, INTERRUPT_EXPORT.1
+        ))
         .args([
             "--exclude-libs=ALL",
             "-z",
@@ -828,10 +832,27 @@ pub fn no_raw_syscalls(what: &str, dump: &str, members: &str) -> Result<usize, S
     Ok(objects)
 }
 
+/// What `libc.so` exports of `sumi-posix` besides what musl's own `dynamic.list` names
+/// (phase 7.7 Task 9): `(the symbol a program calls, the symbol of `sumi-posix` it is)`.
+/// `--exclude-libs=ALL` marks every symbol of `libsumi_posix.a` local to the link, which is
+/// what keeps `__sumi_syscall` private, and no list or version script brings one back; but a
+/// symbol made by `--defsym` belongs to no archive. So `sumi-posix` built for `libc.so` (the
+/// feature `dso`) names `sumi_interrupt_fd` (`<sumi/interrupt.h>`, which `cterm` calls) as
+/// `__sumi_interrupt_fd`, and the link defines the first as the second. The static programs
+/// have the first from the archive, as before. musl's own file, `dynamic.list`, is not edited.
+pub const INTERRUPT_EXPORT: (&str, &str) = ("sumi_interrupt_fd", "__sumi_interrupt_fd");
+
 /// The dynamic symbols of `libc.so` that must be there by name: musl's second linker stage
 /// looks up the two it goes on to (`__dls2b`, `__dls3`) in `libc.so`'s own symbol table,
-/// and a program's start file calls `__libc_start_main`.
-const LIBC_SO_EXPORTS: [&str; 4] = ["__dls2b", "__dls3", "__libc_start_main", "malloc"];
+/// a program's start file calls `__libc_start_main`, and `cterm` calls `sumi_interrupt_fd`
+/// ([`INTERRUPT_EXPORT`]).
+const LIBC_SO_EXPORTS: [&str; 5] = [
+    "__dls2b",
+    "__dls3",
+    "__libc_start_main",
+    "malloc",
+    "sumi_interrupt_fd",
+];
 
 /// Checks a built sysroot. `libc.a`: `no_raw_syscalls` (invariant T5), that it calls
 /// `__sumi_syscall`, and that it defines `malloc` and `__libc_start_main`. The objects of
@@ -924,9 +945,16 @@ pub fn check(sysroot: &Sysroot) -> Result<String, String> {
             .arg(&c),
     )
     .map_err(|e| format!("the sysroot's headers: {e}"))?;
-    Ok(format!(
-        "no_raw_syscalls: no object of libc.a's {objects} or of libc.so's {pic_objects} enters the kernel itself; {callers} call __sumi_syscall; malloc and __libc_start_main are defined; the headers compile\nxtask: musl: {bound}"
-    ))
+    Ok(check_summary(objects, pic_objects, callers, &bound))
+}
+
+/// The line [`check`] gives, which the suite prints: it names the check
+/// `libc_so_has_no_raw_syscall` ([`crate::pie::IMAGE_CHECKS`]; invariant T5, `no_raw_syscalls`
+/// over the objects of `libc.a` and of `libc.so`).
+fn check_summary(objects: usize, pic_objects: usize, callers: usize, bound: &str) -> String {
+    format!(
+        "libc_so_has_no_raw_syscall: no object of libc.a's {objects} or of libc.so's {pic_objects} enters the kernel itself; {callers} call __sumi_syscall; malloc and __libc_start_main are defined; the headers compile\nxtask: musl: {bound}"
+    )
 }
 
 #[cfg(test)]
@@ -1175,6 +1203,8 @@ mod tests {
         for flag in [
             "--dynamic-list=/r/third_party/musl/dynamic.list",
             "--exclude-libs=ALL",
+            // Phase 7.7 Task 9: the one symbol of `sumi-posix` a program binds by name.
+            "--defsym=sumi_interrupt_fd=__sumi_interrupt_fd",
             "--gc-sections",
             "--no-undefined",
             // Ruling 77-T6-headers: only the dynamic symbols stay, the ones musl's linker
@@ -1287,6 +1317,40 @@ mod tests {
         assert_eq!(a.len(), b.len());
         let differ: Vec<(&&str, &&str)> = a.iter().zip(&b).filter(|(x, y)| x != y).collect();
         assert_eq!(differ, [(&"-fPIE", &"-fPIC")]);
+    }
+
+    /// Phase 7.7 Task 9: `--exclude-libs=ALL` keeps every symbol of `sumi-posix` out of
+    /// `libc.so`'s dynamic symbols, `sumi_interrupt_fd` too, which `cterm` calls; the link
+    /// gives it a name outside the archive instead (`--defsym`: a symbol of no archive is not
+    /// excluded), for the `__sumi_interrupt_fd` that `sumi-posix` has in `libc.so` (the
+    /// feature `dso`), and the check of the built file wants it exported.
+    #[test]
+    fn libc_so_exports_sumi_interrupt_fd_by_name() {
+        assert!(LIBC_SO_EXPORTS.contains(&"sumi_interrupt_fd"));
+        assert_eq!(
+            INTERRUPT_EXPORT,
+            ("sumi_interrupt_fd", "__sumi_interrupt_fd")
+        );
+        let source = include_str!("../../user-std/sumi-posix/src/sys.rs");
+        assert!(
+            source.contains(&format!("export_name = \"{}\"", INTERRUPT_EXPORT.1)),
+            "sumi-posix does not have {} in libc.so",
+            INTERRUPT_EXPORT.1
+        );
+    }
+
+    /// Phase 7.7 Task 9: the summary of the sysroot's check, which the suite prints, names
+    /// `libc_so_has_no_raw_syscall` (invariant T5, restated for `libc.so`).
+    #[test]
+    fn the_sysroot_summary_names_the_check() {
+        let line = check_summary(100, 90, 12, "22 relocations");
+        assert!(
+            line.starts_with("libc_so_has_no_raw_syscall: ")
+                && line.contains("no object of libc.a's 100 or of libc.so's 90")
+                && line.contains("22 relocations"),
+            "{line}"
+        );
+        assert!(line.contains(crate::pie::IMAGE_CHECKS[2]));
     }
 
     #[test]

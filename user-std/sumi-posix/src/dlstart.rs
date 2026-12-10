@@ -163,7 +163,19 @@ extern "C" fn dl_start(base: usize, ehdr: usize, entry: usize) -> Words {
             (ehdr != 0).then(|| unsafe { core::slice::from_raw_parts(ehdr as *const u8, 64) });
         let (uid, gid) = posix.os_mut().identity();
         match header.and_then(|h| Dynamic::of_program(h, ehdr, base, entry, uid, gid)) {
-            Some(dynamic) => (None, Some(dynamic)),
+            Some(dynamic) => {
+                // What the kernel mapped without write, for `mprotect` (invariant P10):
+                // the program's code and constants, and `libc.so`'s. (Their RELRO runs
+                // are lowered by musl's linker, through `mprotect`, which notes them.)
+                // SAFETY: the kernel loaded the program at `ehdr` (checked just above to
+                // hold an ELF header) and `libc.so` at `base` (`_dlstart` took it from
+                // `__ehdr_start`), each with its headers first in its first segment.
+                unsafe {
+                    crate::start::entry::note_image(posix, ehdr as *const u8);
+                    crate::start::entry::note_image(posix, base as *const u8);
+                }
+                (None, Some(dynamic))
+            }
             None => {
                 if posix.fds().get(2).is_some() {
                     posix.say(&alloc::format!("{NOT_A_PROGRAM}\n"));

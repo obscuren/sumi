@@ -3,21 +3,14 @@
 
 use sumi_abi::Handle;
 use sumi_posix::errno::{EBADF, EMFILE};
-use sumi_posix::fd::{End, Fd, File, MAX_FDS, Table};
+use sumi_posix::fd::{End, Fd, File, MAX_FDS, Shared, Table};
 
 fn stream(h: u64) -> Fd {
     Fd::Stream(Handle(h), End::Writer)
 }
 
 fn file(h: u64) -> Fd {
-    Fd::File(File {
-        conn: Handle(h),
-        offset: 0,
-        readable: true,
-        writable: false,
-        append: false,
-        dir: false,
-    })
+    Fd::File(File::new(Handle(h), true, false, false))
 }
 
 /// A table with 0, 1 and 2 taken, as `_start` leaves it.
@@ -46,7 +39,7 @@ fn close_then_open_reuses_lowest() {
     // Standard descriptors are numbers like any other.
     assert_eq!(t.close(1, |h| closed.push(h)), Ok(()));
     assert_eq!(t.insert(file(26)), Ok(1));
-    assert_eq!(t.get(1).map(Fd::handle), Some(Handle(26)));
+    assert_eq!(t.get(1).map(Fd::handles), Some([Some(Handle(26)), None]));
 }
 
 #[test]
@@ -55,7 +48,7 @@ fn no_handle_reuse_while_in_use() {
     assert_eq!(t.insert(file(20)), Ok(3));
     // A read on 3 is under way (another thread, in time).
     let in_use = t.begin(3).unwrap();
-    assert_eq!(in_use.handle(), Handle(20));
+    assert_eq!(in_use.handles(), [Some(Handle(20)), None]);
     let mut closed = Vec::new();
     // Closing it now succeeds, but the handle stays open for the read...
     assert_eq!(t.close(3, |h| closed.push(h)), Ok(()));
@@ -73,7 +66,7 @@ fn no_handle_reuse_while_in_use() {
     let _ = t.begin(4).unwrap();
     t.end(4, |h| closed.push(h));
     assert_eq!(closed, [Handle(20)]);
-    assert_eq!(t.get(4).map(Fd::handle), Some(Handle(21)));
+    assert_eq!(t.get(4).map(Fd::handles), Some([Some(Handle(21)), None]));
 }
 
 #[test]
@@ -121,8 +114,61 @@ fn standard_descriptors_keep_their_numbers() {
     assert_eq!(t.insert_at(2, stream(13)), Err(EBADF));
     assert_eq!(t.insert_at(-1, stream(13)), Err(EBADF));
     assert_eq!(t.insert_at(MAX_FDS as i32, stream(13)), Err(EBADF));
-    assert_eq!(t.get(1).map(Fd::handle), Some(Handle(11)));
+    assert_eq!(t.get(1).map(Fd::handles), Some([Some(Handle(11)), None]));
     // The missing 0 is the lowest free number.
     assert_eq!(t.insert(file(20)), Ok(0));
     assert_eq!(t.insert(file(21)), Ok(3));
+}
+
+/// Phase 7.7 Task 7: a file descriptor that was asked for its file's object (`mmap`) holds
+/// two handles, and both are closed with it, at once or when the last call on it ends;
+/// `/dev/null` holds none.
+#[test]
+fn a_files_object_is_closed_with_the_descriptor() {
+    let mut t = started();
+    assert_eq!(t.insert(file(20)), Ok(3));
+    t.update(3, |fd| {
+        if let Fd::File(f) = fd {
+            f.shared = Shared::Object(Handle(40), 8192);
+        }
+    });
+    assert_eq!(
+        t.get(3).map(Fd::handles),
+        Some([Some(Handle(20)), Some(Handle(40))])
+    );
+    let mut closed = Vec::new();
+    assert_eq!(t.close(3, |h| closed.push(h)), Ok(()));
+    assert_eq!(closed, [Handle(20), Handle(40)]);
+    // While a call uses it, both wait for the call's end.
+    assert_eq!(t.insert(file(21)), Ok(3));
+    t.update(3, |fd| {
+        if let Fd::File(f) = fd {
+            f.shared = Shared::Object(Handle(41), 4096);
+        }
+    });
+    t.begin(3).unwrap();
+    closed.clear();
+    assert_eq!(t.close(3, |h| closed.push(h)), Ok(()));
+    assert!(closed.is_empty());
+    t.end(3, |h| closed.push(h));
+    assert_eq!(closed, [Handle(21), Handle(41)]);
+    // A server that shares nothing, or an empty file: only the connection.
+    for shared in [Shared::No, Shared::Empty, Shared::Unasked] {
+        assert_eq!(t.insert(file(22)), Ok(3));
+        t.update(3, |fd| {
+            if let Fd::File(f) = fd {
+                f.shared = shared;
+            }
+        });
+        closed.clear();
+        assert_eq!(t.close(3, |h| closed.push(h)), Ok(()));
+        assert_eq!(closed, [Handle(22)]);
+    }
+    // `/dev/null` has nothing to close, and its number is free at once.
+    assert_eq!(t.insert(Fd::Null), Ok(3));
+    assert_eq!(t.get(3).map(Fd::handles), Some([None, None]));
+    closed.clear();
+    assert_eq!(t.close(3, |h| closed.push(h)), Ok(()));
+    assert!(closed.is_empty());
+    assert_eq!(t.insert(file(23)), Ok(3));
 }

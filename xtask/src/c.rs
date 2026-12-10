@@ -18,6 +18,12 @@
 //! `/sys/lib/ld-musl-x86_64.so.1` as its interpreter, and is laid out by the linker's own
 //! rules, with no script ([`dynamic_link_command`]). [`build_rust_lib`] with
 //! [`Link::Dynamic`] is the `sumi-posix` that goes into `libc.so`.
+//!
+//! **Libraries** (phase 7.7 Task 7, [`build_so`]): a shared library of the system image is
+//! built from C the same way, compiled as library code ([`library_flags`]) and linked
+//! `-shared` against `libc.so` ([`library_link_command`]). A dynamic program that uses one
+//! is linked against it, before `libc.so`. musl's run-time linker maps it when the program
+//! starts (or at `dlopen`), its code straight from the image.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -197,17 +203,59 @@ pub fn link_command(
 /// sections dropped, symbols stripped. No linker script: the linker's own layout has the
 /// `PT_PHDR` and `PT_INTERP` headers, the file's headers in the first segment and a RELRO
 /// run that ends on a page boundary, where the static programs' script would leave the
-/// dynamic sections wherever they fell.
+/// dynamic sections wherever they fell. `libs` are the program's own libraries
+/// ([`build_so`]), which it then names before `libc.so`.
+#[cfg(test)]
 pub fn dynamic_link_command(
     rust_lld: &Path,
     crt: &Path,
     objects: &[PathBuf],
+    libs: &[PathBuf],
+    libc_so: &Path,
+    out: &Path,
+) -> Command {
+    dynamic_link_command_naming(
+        rust_lld,
+        crate::pie::INTERP_PATH,
+        crt,
+        objects,
+        libs,
+        libc_so,
+        out,
+    )
+}
+
+/// The run-time linker the C program `name` is linked to name: Sumi's one
+/// ([`crate::pie::INTERP_PATH`]), but for `cother` ([`OTHER_INTERP`]).
+pub fn interpreter_of(name: &str) -> &'static str {
+    if name == OTHER_PROGRAM {
+        OTHER_INTERP
+    } else {
+        crate::pie::INTERP_PATH
+    }
+}
+
+/// The one C program that names a run-time linker Sumi does not have (phase 7.7 Task 9):
+/// `cother`, which the fude-libs boot starts to see `std`'s `Command` refuse it.
+pub const OTHER_PROGRAM: &str = "cother";
+/// The name `cother` is linked to give as its run-time linker. No file is there: that is
+/// the test.
+pub const OTHER_INTERP: &str = "/sys/lib/ld-other.so.1";
+
+/// [`dynamic_link_command`] with the run-time linker's name `interp`, which is
+/// [`crate::pie::INTERP_PATH`] for every program but one ([`interpreter_of`]).
+pub fn dynamic_link_command_naming(
+    rust_lld: &Path,
+    interp: &str,
+    crt: &Path,
+    objects: &[PathBuf],
+    libs: &[PathBuf],
     libc_so: &Path,
     out: &Path,
 ) -> Command {
     let mut cmd = Command::new(rust_lld);
     cmd.args(["-flavor", "gnu", "-pie"])
-        .arg(format!("--dynamic-linker={}", crate::pie::INTERP_PATH))
+        .arg(format!("--dynamic-linker={interp}"))
         .args(["-z", "text", "-z", "relro", "-z", "now"])
         .args([
             "-z",
@@ -220,16 +268,99 @@ pub fn dynamic_link_command(
         .arg(crt.join("Scrt1.o"))
         .arg(crt.join("crti.o"))
         .args(objects)
+        .args(libs)
         .arg(libc_so)
         .arg(crt.join("crtn.o"));
     cmd
+}
+
+/// What a library's sources are compiled with after [`C_FLAGS`]: `-fPIC` (which takes the
+/// place of the programs' `-fPIE`: a library's own symbols may be another's at run time),
+/// then the library's own `extra` flags.
+pub fn library_flags<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+    let mut flags = vec!["-fPIC"];
+    flags.extend_from_slice(extra);
+    flags
+}
+
+/// The link of `objects` into the shared library `out` with `rust_lld` (phase 7.7 Task 7),
+/// named `soname` (what a program linked against it asks musl's linker for), against
+/// `libc_so`. No text relocations (its code is mapped from the system image as it is, and
+/// never written), the RELRO run marked and every symbol bound at load, so musl's linker
+/// makes the run read-only before any of the library's code runs; the relative relocations
+/// packed, unused sections dropped, symbols stripped (the dynamic ones stay). No start
+/// files and no run-time linker's name: a library is no program.
+pub fn library_link_command(
+    rust_lld: &Path,
+    objects: &[PathBuf],
+    libc_so: &Path,
+    soname: &str,
+    out: &Path,
+) -> Command {
+    let mut cmd = Command::new(rust_lld);
+    cmd.args(["-flavor", "gnu", "-shared"])
+        .arg(format!("-soname={soname}"))
+        .args(["-z", "text", "-z", "relro", "-z", "now"])
+        .args([
+            "-z",
+            "pack-relative-relocs",
+            "--gc-sections",
+            "--strip-all",
+            "-o",
+        ])
+        .arg(out)
+        .args(objects)
+        .arg(libc_so);
+    cmd
+}
+
+/// Where the shared libraries are built, below [`OUT`]: each at its path in the system
+/// image.
+const LIBRARIES: &str = "so";
+
+/// Builds the shared library that goes into the system image at `place`
+/// (`lib/<name>.so`, or a folder below `lib/`) from `sources`, compiled as library code
+/// ([`library_flags`] with `extra`) over musl's `sysroot` and linked against its `libc.so`
+/// ([`library_link_command`]; the library's name is the file name of `place`). The built
+/// file, checked ([`crate::pie::check_layout_library`]): `target/user-c/so/<place>`.
+pub fn build_so(
+    root: &Path,
+    sysroot: &crate::musl::Sysroot,
+    place: &str,
+    sources: &[PathBuf],
+    extra: &[&str],
+) -> Result<PathBuf, String> {
+    let soname = Path::new(place)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("library {place}: no file name"))?;
+    let key = format!("so-{}", place.replace('/', "-"));
+    let objects = compile(root, sysroot, &key, sources, &library_flags(extra))?;
+    let out = root.join(OUT).join(LIBRARIES).join(place);
+    let dir = out.parent().expect("below target/user-c/so");
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let rust_lld = crate::doctor::LlvmTools::find()?
+        .ar
+        .with_file_name("rust-lld");
+    run(&mut library_link_command(
+        &rust_lld,
+        &objects,
+        &sysroot.libc_so,
+        soname,
+        &out,
+    ))?;
+    let elf = fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    crate::pie::check_layout_library(&elf).map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(out)
 }
 
 /// Builds the C program `name` from `sources` (compiled with [`C_FLAGS`] and `extra`, several
 /// at once) over musl's `sysroot`, linked as `link` says: static, with `libc.a` and
 /// `rust_lib` (the Rust library linked under musl: `libsumi_posix.a`, or a program's own
 /// staticlib over it), or dynamic, against the sysroot's `libc.so` (`rust_lib` is not read:
-/// `sumi-posix` is in `libc.so`). Its ELF, checked ([`check_elf`]).
+/// `sumi-posix` is in `libc.so`) and, before it, the program's own libraries `libs`
+/// ([`build_so`]; a static program has none). Its ELF, checked ([`check_elf`]).
+#[expect(clippy::too_many_arguments, reason = "one build, said once")]
 pub fn build_c(
     root: &Path,
     sysroot: &crate::musl::Sysroot,
@@ -237,8 +368,54 @@ pub fn build_c(
     sources: &[PathBuf],
     link: Link,
     rust_lib: &Path,
+    libs: &[PathBuf],
     extra: &[&str],
 ) -> Result<PathBuf, String> {
+    if link == Link::Static && !libs.is_empty() {
+        return Err(format!("C program {name} is static and names libraries"));
+    }
+    let objects = compile(root, sysroot, name, sources, extra)?;
+    let bin = root.join(OUT).join("bin");
+    fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+    let out = bin.join(name);
+    let rust_lld = crate::doctor::LlvmTools::find()?
+        .ar
+        .with_file_name("rust-lld");
+    run(&mut match link {
+        Link::Static => link_command(
+            &rust_lld,
+            &root.join(LINKER_SCRIPT),
+            &objects,
+            &sysroot.libc,
+            rust_lib,
+            &out,
+        ),
+        Link::Dynamic => dynamic_link_command_naming(
+            &rust_lld,
+            interpreter_of(name),
+            &sysroot.crt,
+            &objects,
+            libs,
+            &sysroot.libc_so,
+            &out,
+        ),
+    })?;
+    let elf = fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    check_elf_naming(&elf, link, interpreter_of(name))
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    Ok(out)
+}
+
+/// Compiles `sources` (with [`C_FLAGS`] and `extra`, several at once) against musl's
+/// headers in `sysroot` and Sumi's own, into `target/user-c/obj/<name>/`: the objects, in
+/// the sources' order.
+fn compile(
+    root: &Path,
+    sysroot: &crate::musl::Sysroot,
+    name: &str,
+    sources: &[PathBuf],
+    extra: &[&str],
+) -> Result<Vec<PathBuf>, String> {
     if sources.is_empty() {
         return Err(format!("C program {name} has no sources"));
     }
@@ -272,28 +449,7 @@ pub fn build_c(
                 .map_err(|_| "a compile thread panicked".to_string())?
         })
     })?;
-    let bin = root.join(OUT).join("bin");
-    fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
-    let out = bin.join(name);
-    let rust_lld = crate::doctor::LlvmTools::find()?
-        .ar
-        .with_file_name("rust-lld");
-    run(&mut match link {
-        Link::Static => link_command(
-            &rust_lld,
-            &root.join(LINKER_SCRIPT),
-            &objects,
-            &sysroot.libc,
-            rust_lib,
-            &out,
-        ),
-        Link::Dynamic => {
-            dynamic_link_command(&rust_lld, &sysroot.crt, &objects, &sysroot.libc_so, &out)
-        }
-    })?;
-    let elf = fs::read(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    check_elf(&elf, link).map_err(|e| format!("{}: {e}", out.display()))?;
-    Ok(out)
+    Ok(objects)
 }
 
 /// The `.c` files of the folder `dir`, sorted.
@@ -320,10 +476,17 @@ pub fn sources(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// ([`crate::pie::check_layout_dynamic`]: it names the one run-time linker, its headers are
 /// in its first segment, the linker's own layout), with the same rule for `PT_TLS`: musl's
 /// linker reads the template through the program's headers.
+#[cfg(test)]
 pub fn check_elf(elf: &[u8], link: Link) -> Result<(), String> {
+    check_elf_naming(elf, link, crate::pie::INTERP_PATH)
+}
+
+/// [`check_elf`] for a dynamic program that must name `interp` as its run-time linker
+/// ([`interpreter_of`]).
+pub fn check_elf_naming(elf: &[u8], link: Link, interp: &str) -> Result<(), String> {
     match link {
         Link::Static => crate::pie::check_layout(elf)?,
-        Link::Dynamic => crate::pie::check_layout_dynamic(elf)?,
+        Link::Dynamic => crate::pie::check_layout_dynamic_naming(elf, interp)?,
     }
     let u16_at = |o: usize| elf.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let u32_at = |o: usize| {
@@ -516,6 +679,7 @@ mod tests {
             Path::new("/t/rust-lld"),
             Path::new("/m/lib"),
             &[PathBuf::from("/o/hello.o"), PathBuf::from("/o/more.o")],
+            &[],
             Path::new("/m/lib/libc.so"),
             Path::new("/b/chello"),
         );
@@ -567,6 +731,139 @@ mod tests {
                 "/m/lib/crtn.o"
             ]
         );
+    }
+
+    /// Phase 7.7 Task 9: every C program names Sumi's one run-time linker but `cother`, the
+    /// test program that names another to see what `std`'s `Command` says of it; the link
+    /// command carries the name the program is given.
+    #[test]
+    fn only_cother_names_another_linker() {
+        assert_eq!(interpreter_of("chello"), crate::pie::INTERP_PATH);
+        assert_eq!(interpreter_of("cterm"), crate::pie::INTERP_PATH);
+        assert_eq!(interpreter_of("cother"), "/sys/lib/ld-other.so.1");
+        assert_ne!(OTHER_INTERP, crate::pie::INTERP_PATH);
+        let cmd = dynamic_link_command_naming(
+            Path::new("/t/rust-lld"),
+            OTHER_INTERP,
+            Path::new("/m/lib"),
+            &[PathBuf::from("/o/cother.o")],
+            &[],
+            Path::new("/m/lib/libc.so"),
+            Path::new("/b/cother"),
+        );
+        let a = args(&cmd);
+        assert!(
+            a.iter()
+                .any(|x| x == "--dynamic-linker=/sys/lib/ld-other.so.1"),
+            "{a:?}"
+        );
+        assert!(!a.iter().any(|x| x.contains("ld-musl")), "{a:?}");
+        // The plain command is the same with Sumi's name.
+        let plain = dynamic_link_command(
+            Path::new("/t/rust-lld"),
+            Path::new("/m/lib"),
+            &[PathBuf::from("/o/cother.o")],
+            &[],
+            Path::new("/m/lib/libc.so"),
+            Path::new("/b/cother"),
+        );
+        let same = dynamic_link_command_naming(
+            Path::new("/t/rust-lld"),
+            crate::pie::INTERP_PATH,
+            Path::new("/m/lib"),
+            &[PathBuf::from("/o/cother.o")],
+            &[],
+            Path::new("/m/lib/libc.so"),
+            Path::new("/b/cother"),
+        );
+        assert_eq!(args(&plain), args(&same));
+    }
+
+    /// Phase 7.7 Task 7: a program's own libraries are linked after its objects and before
+    /// `libc.so`, so the program names each (by the library's own name, its `DT_SONAME`)
+    /// before the C library, the order musl's linker loads and searches them in.
+    #[test]
+    fn dynamic_link_takes_the_programs_libraries() {
+        let cmd = dynamic_link_command(
+            Path::new("/t/rust-lld"),
+            Path::new("/m/lib"),
+            &[PathBuf::from("/o/cgreet.o")],
+            &[PathBuf::from("/l/lib/libgreet.so")],
+            Path::new("/m/lib/libc.so"),
+            Path::new("/b/cgreet"),
+        );
+        let a = args(&cmd);
+        let out = a.iter().position(|x| x == "-o").expect("-o");
+        assert_eq!(
+            &a[out + 1..],
+            [
+                "/b/cgreet",
+                "/m/lib/Scrt1.o",
+                "/m/lib/crti.o",
+                "/o/cgreet.o",
+                "/l/lib/libgreet.so",
+                "/m/lib/libc.so",
+                "/m/lib/crtn.o"
+            ]
+        );
+    }
+
+    /// Phase 7.7 Task 7: a library is a shared object under its own name, with no text
+    /// relocations (its code is the image's pages, mapped in place and never written), its
+    /// RELRO run marked and every symbol bound when it is loaded (so musl's linker makes
+    /// the run read-only before any of its code runs), linked against `libc.so`. It has no
+    /// start files, names no run-time linker, and is no program.
+    #[test]
+    fn library_link_is_shared_with_relro() {
+        let cmd = library_link_command(
+            Path::new("/t/rust-lld"),
+            &[PathBuf::from("/o/greet.o"), PathBuf::from("/o/more.o")],
+            Path::new("/m/lib/libc.so"),
+            "libgreet.so",
+            Path::new("/l/lib/second/libgreet.so"),
+        );
+        let a = args(&cmd);
+        assert_eq!(cmd.get_program(), "/t/rust-lld");
+        assert_eq!(&a[..3], ["-flavor", "gnu", "-shared"], "{a:?}");
+        assert!(a.iter().any(|x| x == "-soname=libgreet.so"), "{a:?}");
+        let z: Vec<&str> = a
+            .windows(2)
+            .filter(|w| w[0] == "-z")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(z, ["text", "relro", "now", "pack-relative-relocs"], "{a:?}");
+        for never in ["-pie", "-static", "-T", "--no-dynamic-linker"] {
+            assert!(!a.iter().any(|x| x == never), "{never}: {a:?}");
+        }
+        assert!(
+            !a.iter().any(|x| x.starts_with("--dynamic-linker")
+                || x.ends_with("crt1.o")
+                || x.ends_with("crti.o")
+                || x.ends_with(".a")),
+            "{a:?}"
+        );
+        let out = a.iter().position(|x| x == "-o").expect("-o");
+        assert_eq!(
+            &a[out + 1..],
+            [
+                "/l/lib/second/libgreet.so",
+                "/o/greet.o",
+                "/o/more.o",
+                "/m/lib/libc.so"
+            ]
+        );
+        // Its code is compiled for a library: `-fPIC` after the programs' `-fPIE`.
+        let compile = compile_command(
+            Path::new("/s/greet.c"),
+            Path::new("/o/greet.o"),
+            &[],
+            &library_flags(&["-DGREET_SECOND"]),
+        );
+        let c = args(&compile);
+        let pie = c.iter().position(|x| x == "-fPIE").expect("-fPIE");
+        let pic = c.iter().position(|x| x == "-fPIC").expect("-fPIC");
+        assert!(pie < pic, "{c:?}");
+        assert!(c.iter().any(|x| x == "-DGREET_SECOND"), "{c:?}");
     }
 
     /// Every C source (the programs', and musl's, `musl::CFLAGS`) is built with stack-clash

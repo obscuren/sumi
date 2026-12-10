@@ -35,6 +35,16 @@
 //! `_dlstart` instead ([`crate::dlstart`]), which does the same work ([`entry::begin`]) and
 //! hands musl's run-time linker a vector that describes the program ([`Dynamic`]), on the
 //! main stack.
+//!
+//! **A marked start** (phase 7.7 Task 8, invariant A8). When the start-up message's flags
+//! hold `FLAG_SECURE`, the starter gave the program more authority than whoever chose its
+//! environment (`privd`, for `sudo`). The vector then says `AT_SECURE = 1`, in a dynamic
+//! program's (where the entry is always there, 0 otherwise) and in a static one's (which
+//! has it only then, and is otherwise as it was): musl sets `libc.secure`, ignores
+//! `LD_PRELOAD` and `LD_LIBRARY_PATH`, and makes sure descriptors 0–2 are open. The handle
+//! `sys`, the system image as the starter sees it, is kept, and the process's Linux state
+//! is told ([`crate::calls::Posix::mark`]): the image's paths go through `sys` and code is
+//! mapped only from there. The mark is not inherited: nothing here passes it on.
 
 use alloc::vec::Vec;
 
@@ -88,6 +98,45 @@ impl Headers {
     }
 }
 
+/// The pages of a loaded ELF file that the loader mapped without write: every `PT_LOAD` of
+/// `headers` (the file's ELF header and its program-header table) that has no `PF_W`, as
+/// runs of whole pages, start to end, in memory where the file was loaded at `base` (added
+/// to a position-independent file's addresses; a fixed-address file's are taken as they
+/// are). For `mprotect` (phase 7.7 Task 7, invariant P10): asking for write on such a page
+/// is an error, since nothing can give it. Headers that are not ELF's, or a header that
+/// lies outside `headers` or wraps: no run for it.
+pub fn read_only_runs(headers: &[u8], base: u64) -> Vec<(u64, u64)> {
+    const PAGE: u64 = 4096;
+    const ET_DYN: u16 = 3;
+    const PT_LOAD: u32 = 1;
+    const PF_W: u32 = 2;
+    let Some(table) = Headers::from_elf(headers, 0) else {
+        return Vec::new();
+    };
+    let base = match u16::from_le_bytes([headers[16], headers[17]]) {
+        ET_DYN => base,
+        _ => 0,
+    };
+    let u64_at = |h: &[u8], at: usize| u64::from_le_bytes(h[at..at + 8].try_into().expect("8"));
+    let u32_at = |h: &[u8], at: usize| u32::from_le_bytes(h[at..at + 4].try_into().expect("4"));
+    (0..table.phnum)
+        .filter_map(|i| {
+            let at = table.phdr.checked_add(i.checked_mul(table.phent)?)?;
+            // An `Elf64_Phdr`'s 56 bytes.
+            let h = headers.get(at..at.checked_add(56)?)?;
+            if u32_at(h, 0) != PT_LOAD || u32_at(h, 4) & PF_W != 0 {
+                return None;
+            }
+            let first = base.checked_add(u64_at(h, 16))?;
+            let end = first
+                .checked_add(u64_at(h, 40))?
+                .checked_next_multiple_of(PAGE)?;
+            let start = first - first % PAGE;
+            (start < end).then_some((start, end))
+        })
+        .collect()
+}
+
 /// What the vector of a dynamic program says beside a static one's (phase 7.7 Task 6): musl's
 /// run-time linker (`__dls2`, `__dls3` in `libc.so`) finds the program, itself and the
 /// start's trust through it.
@@ -109,15 +158,12 @@ pub struct Dynamic {
     pub uid: u32,
     /// Its primary group: `AT_GID` and `AT_EGID`.
     pub gid: u32,
-    /// `AT_SECURE`: whether the start is marked as one with more authority than its asker
-    /// (phase 7.7 Task 8; never before it).
-    pub secure: bool,
 }
 
 impl Dynamic {
     /// For the program whose ELF header is `ehdr` (at least its 64 bytes), in memory at the
     /// address `at`, with `libc.so` at `base`, the program's entry point `entry` and the
-    /// process's `uid` and `gid`; unmarked. `None` if `ehdr` is short or no ELF header:
+    /// process's `uid` and `gid`. `None` if `ehdr` is short or no ELF header:
     /// nothing was loaded as a program (`libc.so` was started as one itself).
     pub fn of_program(
         ehdr: &[u8],
@@ -136,7 +182,6 @@ impl Dynamic {
             entry,
             uid,
             gid,
-            secure: false,
         })
     }
 }
@@ -168,12 +213,18 @@ impl Vector {
     /// `AT_PHDR`). That is a static program's. With `dynamic` (a dynamic program's, built
     /// in `libc.so`) the headers are `dynamic`'s and `headers` is not read, and the vector
     /// gains `AT_BASE`, `AT_ENTRY`, the four identity entries and `AT_SECURE`.
+    ///
+    /// `secure`: the start is marked (`FLAG_SECURE` in the start-up message, phase 7.7 Task
+    /// 8). `AT_SECURE` is then 1: in a dynamic vector, where it is 0 otherwise, and in a
+    /// static one, which has the entry only then (an unmarked static vector is as it always
+    /// was).
     pub fn build(
         args: &[&[u8]],
         env: &[(&[u8], &[u8])],
         random: [u8; 16],
         headers: Option<Headers>,
         dynamic: Option<Dynamic>,
+        secure: bool,
     ) -> Vector {
         // The strings first, all of them, so the buffer never moves once pointed into.
         let size = args.iter().map(|a| a.len() + 1).sum::<usize>()
@@ -223,8 +274,10 @@ impl Vector {
                 (AT_EUID, uid),
                 (AT_GID, gid),
                 (AT_EGID, gid),
-                (AT_SECURE, usize::from(d.secure)),
+                (AT_SECURE, usize::from(secure)),
             ]);
+        } else if secure {
+            aux.push((AT_SECURE, 1));
         }
         aux.push((AT_NULL, 0));
 
@@ -279,16 +332,31 @@ pub(crate) mod entry {
             let end = if reads { End::Reader } else { End::Writer };
             return Some(Fd::Stream(h, end));
         }
-        boot.take(&format!("fd:{n}:file")).map(|conn| {
-            Fd::File(File {
-                conn,
-                offset: 0,
-                readable: reads,
-                writable: !reads,
-                append: false,
-                dir: false,
-            })
-        })
+        boot.take(&format!("fd:{n}:file"))
+            .map(|conn| Fd::File(File::new(conn, reads, !reads, false)))
+    }
+
+    /// Tells `posix` which pages of a file the kernel loaded for this process were mapped
+    /// without write ([`read_only_runs`](super::read_only_runs)), so `mprotect` refuses
+    /// write there instead of answering a 0 that would be untrue (invariant P10).
+    ///
+    /// # Safety
+    /// `ehdr` is the address a file the kernel loaded for this process was loaded at (the
+    /// program, or `libc.so`), with its ELF header and program-header table mapped
+    /// readable from there, as Sumi's linker scripts and the linker's default layout place
+    /// them.
+    pub(crate) unsafe fn note_image(posix: &mut Posix<Sumi>, ehdr: *const u8) {
+        // SAFETY: the caller's contract: the ELF header's 64 bytes are mapped there.
+        let head = unsafe { core::slice::from_raw_parts(ehdr, sumi_elf::EHDR_SIZE) };
+        let Ok(len) = sumi_elf::headers_len(head) else {
+            return;
+        };
+        // SAFETY: as above, for the header and the table it names (`len` bytes, at most
+        // `HEADERS_MAX`), which the file's first segment holds.
+        let headers = unsafe { core::slice::from_raw_parts(ehdr, len) };
+        for (start, end) in super::read_only_runs(headers, ehdr as u64) {
+            posix.note_lowered(start, end - start);
+        }
     }
 
     /// What every C process does at its start, before any of musl runs, whichever start it
@@ -311,6 +379,8 @@ pub(crate) mod entry {
         // Where a panic in this library is reported, if the process has a log.
         let log = boot.take("debug_log");
         let ns = boot.take("ns");
+        // The system image as the starter sees it (a marked start's; never used otherwise).
+        let image = boot.take("sys");
         let tty = boot.take("tty:job").or_else(|| boot.take("tty"));
         let ctl = boot.take("ctl");
         let mut fds = Table::new();
@@ -332,13 +402,24 @@ pub(crate) mod entry {
             .env
             .iter()
             .any(|&(k, v)| k == b"SUMI_POSIX_TRACE" && v == b"1");
-        let mut posix = Posix::new(Sumi::new(ns, tty, ctl), startup.cwd, trace);
+        let mut posix = Posix::new(Sumi::new(ns, image, tty, ctl), startup.cwd, trace);
+        // The starter's mark (invariant A8): from here the image's paths go through `sys`
+        // (or nowhere, without one), and the vector says `AT_SECURE`.
+        posix.mark(startup.flags, image.is_some());
+        let secure = posix.secure();
         *posix.fds() = fds;
         let (headers, dynamic) = describe(&mut posix, log);
 
         let mut random = [0u8; 16];
         let _ = sumi_rt::random_get(&mut random);
-        let vector = Vector::build(&startup.args, &startup.env, random, headers, dynamic);
+        let vector = Vector::build(
+            &startup.args,
+            &startup.env,
+            random,
+            headers,
+            dynamic,
+            secure,
+        );
         // musl keeps `argv` and `environ` for the process's life.
         let words = vector.leak();
         drop(startup);
@@ -447,7 +528,20 @@ pub(crate) mod entry {
             // SAFETY: `c.ld` puts the ELF header and the program headers first in the image,
             // at `__ehdr_start`, the load base, and `relocate_or_exit` has run.
             unsafe { sumi_rt::protect_relro_or_exit(core::ptr::addr_of!(__ehdr_start).cast()) };
-            let (argv, _) = begin(|_, _| {
+            let (argv, _) = begin(|posix, _| {
+                // What cannot be written, for `mprotect`: the pages loaded without write,
+                // and the run just lowered. Asking for write there is an error, not a 0
+                // that would be untrue (invariant P10).
+                let own: *const u8 = core::ptr::addr_of!(__ehdr_start).cast();
+                // SAFETY: as for `protect_relro_or_exit` above: the program's own headers,
+                // at its load base.
+                let relro = unsafe {
+                    super::note_image(posix, own);
+                    sumi_elf::reloc::relro_pages(own)
+                };
+                if let Some((start, end)) = relro {
+                    posix.note_lowered(start as u64, (end - start) as u64);
+                }
                 // SAFETY: `c.ld` puts the ELF header and the program headers first in the
                 // image, in its lowest `PT_LOAD`, at address 0 of the file: they are mapped,
                 // and readable at `__ehdr_start`, the load base. No link fails without them:

@@ -20,6 +20,11 @@
 //!   with the descriptor when it is closed.
 //! - [`Fd::Interrupt`] is `sumi_interrupt_fd`'s descriptor (phase 7.5b spec §5.4): `ctl`, read
 //!   as one byte (`0x03`) for each Ctrl+C.
+//! - [`Fd::Null`] is `/dev/null` (phase 7.7 Task 7): no handle at all; reads end at once and
+//!   writes take everything.
+//! - A file descriptor keeps what its server said when `mmap` asked it for the file's own
+//!   object ([`Shared`]; phase 7.7 Task 7, invariant P9): the handle of a file of the system
+//!   image, closed with the descriptor (a mapping keeps the object alive without it).
 
 use alloc::vec::Vec;
 
@@ -39,6 +44,23 @@ pub enum End {
     Writer,
 }
 
+/// What a file's server answered when asked for the file's own memory object (`GetSlice`),
+/// which `mmap` maps instead of copying the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shared {
+    /// Not asked yet.
+    #[default]
+    Unasked,
+    /// The server shares no objects (`UNSUPPORTED`: `/boot`, `/tmp`, `/home`): the file is
+    /// not in the system image, and its pages are never executable (invariant P11).
+    No,
+    /// The file is in the image and empty: there is no object.
+    Empty,
+    /// The file's object (a slice of the system image: read, map and execute, never write)
+    /// and the file's size in bytes. The handle is the descriptor's, closed with it.
+    Object(Handle, u64),
+}
+
 /// An open file (or directory) connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct File {
@@ -54,6 +76,30 @@ pub struct File {
     pub append: bool,
     /// The node is a directory (read and written as none).
     pub dir: bool,
+    /// The file's own object, once `mmap` has asked for it.
+    pub shared: Shared,
+    /// Opened through the handle `sys`, the system image as the starter of a marked start
+    /// gave it, and not through the process's own view (phase 7.7 Task 8, invariant A8). A
+    /// marked process maps code only from such a file.
+    pub through_sys: bool,
+}
+
+impl File {
+    /// The file (or directory, if `dir`) on `conn`, at offset 0, not appending, its object
+    /// not asked for, and not opened through `sys` (a descriptor the starter handed in never
+    /// is).
+    pub const fn new(conn: Handle, readable: bool, writable: bool, dir: bool) -> File {
+        File {
+            conn,
+            offset: 0,
+            readable,
+            writable,
+            append: false,
+            dir,
+            shared: Shared::Unasked,
+            through_sys: false,
+        }
+    }
 }
 
 /// What a descriptor number stands for.
@@ -66,14 +112,24 @@ pub enum Fd {
     /// The process's `ctl` channel, after `HandlesInterrupts` was sent on it: each `Interrupt`
     /// reads as one byte, `0x03` (`sumi_interrupt_fd`).
     Interrupt(Handle),
+    /// `/dev/null`: nothing behind it.
+    Null,
 }
 
 impl Fd {
-    /// The handle it holds.
-    pub fn handle(&self) -> Handle {
+    /// The handles it holds, each to be closed when the descriptor is: none for
+    /// [`Fd::Null`], a file's connection and its object if it has one, else the one handle.
+    pub fn handles(&self) -> [Option<Handle>; 2] {
         match self {
-            Fd::Stream(h, _) | Fd::Interrupt(h) => *h,
-            Fd::File(f) => f.conn,
+            Fd::Stream(h, _) | Fd::Interrupt(h) => [Some(*h), None],
+            Fd::File(f) => {
+                let object = match f.shared {
+                    Shared::Object(h, _) => Some(h),
+                    _ => None,
+                };
+                [Some(f.conn), object]
+            }
+            Fd::Null => [None, None],
         }
     }
 }
@@ -184,8 +240,9 @@ impl Table {
     }
 
     /// Ends a call [`begin`](Self::begin) started on `n`. If `n` was closed meanwhile and this
-    /// was its last call, its handle is closed (`close_handle`), and then the number is free.
-    pub fn end(&mut self, n: i32, close_handle: impl FnOnce(Handle)) {
+    /// was its last call, its handles are closed (`close_handle`, once for each), and then
+    /// the number is free.
+    pub fn end(&mut self, n: i32, close_handle: impl FnMut(Handle)) {
         let Some(index) = usize::try_from(n).ok() else {
             return;
         };
@@ -194,7 +251,11 @@ impl Table {
         };
         slot.users = slot.users.saturating_sub(1);
         if slot.closed && slot.users == 0 {
-            close_handle(slot.fd.handle());
+            slot.fd
+                .handles()
+                .into_iter()
+                .flatten()
+                .for_each(close_handle);
             self.slots[index] = None;
         }
     }
@@ -206,14 +267,18 @@ impl Table {
         }
     }
 
-    /// Closes descriptor `n`: its handle is closed (`close_handle`), and only then is the
-    /// number free; while calls still use it, both wait for the last [`end`](Self::end).
-    /// `EBADF` if `n` is not open.
-    pub fn close(&mut self, n: i32, close_handle: impl FnOnce(Handle)) -> Result<(), Errno> {
+    /// Closes descriptor `n`: its handles are closed (`close_handle`, once for each), and
+    /// only then is the number free; while calls still use it, both wait for the last
+    /// [`end`](Self::end). `EBADF` if `n` is not open.
+    pub fn close(&mut self, n: i32, close_handle: impl FnMut(Handle)) -> Result<(), Errno> {
         let slot = self.live(n).ok_or(EBADF)?;
         slot.closed = true;
         if slot.users == 0 {
-            close_handle(slot.fd.handle());
+            slot.fd
+                .handles()
+                .into_iter()
+                .flatten()
+                .for_each(close_handle);
             // `live` found it, so `n` is an index.
             self.slots[n as usize] = None;
         }

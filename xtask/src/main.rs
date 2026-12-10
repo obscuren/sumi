@@ -3498,7 +3498,79 @@ const DYNAMIC_CHELLO_MAX: u64 = 16 << 10;
 ///   finds no program beside it, says so on standard error and exits with 126 (`d3e.out`,
 ///   `d3.out`; the name ends in `.out` because `checker` reads only such files). On Sumi the
 ///   kernel loads code, never the library on a program's behalf.
+///
+/// Phase 7.7 Task 7 (invariants P9–P11, M6): a program with a library of its own. `cgreet`
+/// is linked against `libgreet.so`; musl's linker maps the library through `sumi-posix`'s
+/// `mmap` (its code and constants straight from the image's pages, its data as a copy) and
+/// makes its RELRO run read-only through `mprotect`. From `/tmp`:
+///
+/// - **`cgreet`** (`g1.out`): the library is found in `/sys/lib`, loaded and called, and the
+///   program knows its user.
+/// - **`cgreet dlopen`** (`g3.out`, Review Focus 3): the library opened again by its name
+///   and by its path is one library, which musl tells by the file's `st_dev` and `st_ino`.
+/// - **`LD_LIBRARY_PATH=/sys/lib/second`** (`g4.out`): the other build of the library is
+///   found first. **`LD_PRELOAD=/sys/lib/libshout.so`** (`g5.out`): its `greet_name` comes
+///   before the library's.
+/// - **Code only from the image** (R1, invariant P11). A copy of `libshout.so` in `/tmp`
+///   (`g6l.out`: the copy is there, with bytes in it) named in `LD_PRELOAD` is not loaded:
+///   musl drops a preload it cannot load without a word and goes on (pre-flight A17), so
+///   the program greets as `first` and ends with 0 (`g6.out`). A copy of `libgreet.so` in
+///   `/tmp` with `LD_LIBRARY_PATH=/tmp` is found first and cannot be mapped to run: musl
+///   says so and ends the start with 127 (`g8e.out`, `g8.out`); it looks no further, so
+///   the library in the image is not taken instead.
+/// - **`only /tmp -- cgreet`** (`g7.out`): a narrowed view keeps `/sys` and `/bin`.
+/// - **`cgreet text`** (`g9.out`): write is asked for on the library's code, the C
+///   library's and the program's own, by `mprotect` and by a mapping in their place, and
+///   every answer is an error (`EACCES` 13; `EINVAL` 22 for a fixed mapping outside the
+///   program's own reservations); the library still runs.
+/// - **`cgreet smash`** (`k.out`): four things that must not go through, each in a process
+///   of its own, each killed by a page fault (the kernel's kill line four times, exit code
+///   137 each). Three writes: into the program's own RELRO run, into the library's, into
+///   the library's code; a write that went through would end with 0 and no kill line. And
+///   `shadow`: the program maps a private page in the place of the library's code page,
+///   writes `mov $42, %eax; ret` where the library's function was (that write lands, and
+///   the program says so: `s.out`) and calls it. A page that can be written is never run, so the call
+///   faults at its first byte; were it run, the program would end with 42, which fails
+///   the boot at that line (fix round 1, review I1:
+///   `the_shadow_step_tells_a_kill_from_a_page_that_ran`). The kill line is allowed only
+///   around the four. The `cgreet` after them (`g10.out`) runs the library as before: its
+///   pages in the image are what they were.
+///
+/// Phase 7.7 Task 8 (invariant A8): the broker's three locks. A program `privd` starts as
+/// root for `sudo` gets no `LD_*` variable, a marked start, and `privd`'s own `/sys` as the
+/// handle `sys`, through which a marked C program takes the image. Each `sudo` shows the
+/// admin box, and the password is typed there.
+///
+/// - **`LD_PRELOAD=… sudo cgreet`**, **`LD_LIBRARY_PATH=… sudo cgreet`** (`s1.out`,
+///   `s2.out`): the root program greets as `first`. These show the result, not which lock
+///   gave it: the strip and the mark each give it alone.
+/// - **`stacktest secure`** starts `cgreet` itself, as the session's user, so that one lock
+///   shows at a time. With both variables set and its own `/sys` as `sys`: marked, `first`
+///   (`s3.out`: the mark alone, nothing was stripped); unmarked, `preloaded` (`s4.out`).
+///   With no variable, in a view of its making whose `/sys/lib` is the image's `lib/second`
+///   and whose `/alt` is the real `lib`: unmarked, `second` (`s6.out`: the view chooses);
+///   marked, `first` (`s7.out`: `sys` alone). `cgreet load /alt/libshout.so
+///   /sys/lib/libshout.so` there: unmarked it loads the first and the view has no second
+///   (`s8.out`); marked it is refused the first, the image's own file by a name of the
+///   view's, and loads the second through `sys` (`s9.out`).
+/// - **`stacktest secure-nosys`** (`s5.out`): marked and given no `sys`, the program loads
+///   nothing: musl's linker says `Permission denied` for the library and ends the start
+///   with 127, its own code for a library it cannot load. One code, and no other passes.
+/// - **`stacktest secure-sudo`** (`s10.out`): `sudo cgreet` asked with that made view as its
+///   `ns`. The root program greets as `first`: `privd` marked it and gave it its own
+///   `/sys`, whatever view the asker handed over.
+///
+/// With the three locks taken out the same steps answered `preloaded 5 uid 0`, `second 5
+/// uid 0`, and `second 5 uid 0` for `s10.out` (Task 8's report);
+/// `fude_libs_tells_the_locks_from_the_window` walks the script over such logs.
 const FUDE_LIBS: &[qemu::Step] = &[
+    // The kill line is not in this boot's fail-on list ([`fude_fail_on`]): forbidden here
+    // instead, but around the four crashes. This first `Forbid` step stands before the
+    // login ([`fude_boot_script`]).
+    qemu::Step::Forbid {
+        tag: "",
+        text: KILLED,
+    },
     qemu::Step::Type("wc -c < /bin/chello > /tmp/d0.out\n"),
     qemu::Step::ExpectAtMost {
         tag: "checker",
@@ -3527,7 +3599,274 @@ const FUDE_LIBS: &[qemu::Step] = &[
         tag: "checker",
         text: "d3.out: 126",
     },
+    qemu::Step::Type("cd /tmp; cgreet > g1.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "g1.out: cgreet: first 5 uid 1002",
+    },
+    qemu::Step::Type("cgreet dlopen > g3.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "g3.out: cgreet: dlopen first same 1",
+    },
+    qemu::Step::Type("LD_LIBRARY_PATH=/sys/lib/second cgreet > g4.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "g4.out: cgreet: second 5 uid 1002",
+    },
+    qemu::Step::Type("LD_PRELOAD=/sys/lib/libshout.so cgreet > g5.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "g5.out: cgreet: preloaded 5 uid 1002",
+    },
+    // The copy is there (a step that would pass without it proves nothing: A17).
+    qemu::Step::Type("cp /sys/lib/libshout.so x.so; wc -c < x.so > g6l.out\n"),
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "g6l.out: ",
+        min: 1,
+        warn: None,
+    },
+    qemu::Step::Type("LD_PRELOAD=/tmp/x.so cgreet > g6.out 2> g6.err; echo $? >> g6.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "g6.out: cgreet: first 5 uid 1002",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "g6.out: 0",
+    },
+    qemu::Step::Type("only /tmp -- cgreet > g7.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "g7.out: cgreet: first 5 uid 1002",
+    },
+    // `checker` reports the two files in one pass, in its own order.
+    qemu::Step::Type(
+        "cp /sys/lib/libgreet.so .; LD_LIBRARY_PATH=/tmp cgreet 2> g8e.out; echo $? > g8.out\n",
+    ),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: GREET_NOT_LOADED,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "g8.out: 127",
+    },
+    qemu::Step::Type("cgreet text > g9.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: GREET_TEXT,
+    },
+    qemu::Step::Allow {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Type(
+        "for w in relro librelro text; do cgreet smash $w; echo $w $? >> k.out; done\n",
+    ),
+    // One kill line for each, in order: an `Expect` reads on from the last one's line.
+    qemu::Step::Expect {
+        tag: "user",
+        text: GREET_KILLED,
+    },
+    qemu::Step::Expect {
+        tag: "user",
+        text: GREET_KILLED,
+    },
+    qemu::Step::Expect {
+        tag: "user",
+        text: GREET_KILLED,
+    },
+    // The shell's line for each end: `checker` reports them together, after the kills.
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "k.out: relro 137",
+    },
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "k.out: librelro 137",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "k.out: text 137",
+    },
+    // The shadow case alone, so that its exit code is the step the script stands at: a
+    // private page that could be written *and* run would return 42 from the call, with no
+    // kill line, and `shadow 42` (any code under 137) fails the boot at that line. Passing
+    // takes the program's word that its bytes are in the page (so the fault is the call's,
+    // not the write's), the kill line, which comes after the three above, and exactly 137.
+    qemu::Step::Type("cgreet smash shadow > s.out; echo shadow $? >> k.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "user",
+        text: GREET_KILLED,
+    },
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "s.out: cgreet: shadow written",
+    },
+    qemu::Step::Seen {
+        tag: "checker",
+        text: "k.out: shadow 137",
+    },
+    qemu::Step::ExpectAtLeast {
+        tag: "checker",
+        text: "k.out: shadow ",
+        min: 137,
+        warn: None,
+    },
+    qemu::Step::Forbid {
+        tag: "",
+        text: KILLED,
+    },
+    qemu::Step::Type("cgreet > g10.out\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "g10.out: cgreet: first 5 uid 1002",
+    },
+    // Phase 7.7 Task 8, the broker's three locks. Each `sudo` shows the admin box, which
+    // takes the password (the test policy remembers no grant).
+    qemu::Step::Type("LD_PRELOAD=/sys/lib/libshout.so sudo cgreet > /tmp/s1.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s1.out: cgreet: first 5 uid 0",
+    },
+    qemu::Step::Type("LD_LIBRARY_PATH=/sys/lib/second sudo cgreet > /tmp/s2.out\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s2.out: cgreet: first 5 uid 0",
+    },
+    // `stacktest` writes its six files one after another; `checker` reports those it finds
+    // in one pass in its own order, so only the last is the ordered step.
+    qemu::Step::Type("stacktest secure\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "s3.out: cgreet: first 5 uid 1002",
+    },
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "s4.out: cgreet: preloaded 5 uid 1002",
+    },
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "s6.out: cgreet: second 5 uid 1002",
+    },
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "s7.out: cgreet: first 5 uid 1002",
+    },
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "s8.out: cgreet: load /alt/libshout.so: preloaded",
+    },
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: SHOUT_NOT_IN_THE_VIEW,
+    },
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "s8.out: exit 1",
+    },
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: SHOUT_NOT_THROUGH_SYS,
+    },
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: "s9.out: cgreet: load /sys/lib/libshout.so: preloaded",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s9.out: exit 1",
+    },
+    qemu::Step::Type("stacktest secure-nosys\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: GREET_NO_IMAGE,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s5.out: exit 127",
+    },
+    qemu::Step::Type("stacktest secure-sudo\n"),
+    qemu::Step::Expect {
+        tag: "dispd",
+        text: "prompt on 2",
+    },
+    qemu::Step::Type("sumi-test-password\n"),
+    qemu::Step::Expect {
+        tag: "privd",
+        text: "run-as-root cgreet for shelltest: granted (password)",
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "s10.out: cgreet: first 5 uid 0",
+    },
+    // Phase 7.7 Task 9 (invariant B15): a program whose file names another run-time linker.
+    // `std`'s `Command` reads the name, compares it with the one path Sumi has and refuses;
+    // Fude says why on its standard error (`o1e.out`: `checker` reads only files that end
+    // in `.out`) and the command ends with the code of a program that could not be started.
+    // `checker` reports the two files in one pass, in its own order.
+    qemu::Step::Type("/sys/share/test/cother 2> /tmp/o1e.out; echo $? > /tmp/o1.out\n"),
+    qemu::Step::SeenAfter {
+        tag: "checker",
+        text: OTHER_LINKER_REFUSED,
+    },
+    qemu::Step::Expect {
+        tag: "checker",
+        text: "o1.out: 126",
+    },
 ];
+
+/// What musl's `dlopen` says of a library whose path the view does not have
+/// ([`FUDE_LIBS`], `s8.out`: in the view `stacktest` makes, `/sys/lib` is the image's
+/// `lib/second`, which holds no `libshout.so`).
+const SHOUT_NOT_IN_THE_VIEW: &str = "s8.out: cgreet: load /sys/lib/libshout.so: Error loading shared library /sys/lib/libshout.so: No such file or directory";
+
+/// What musl's `dlopen` says in a marked program of a library it opened through its view
+/// ([`FUDE_LIBS`], `s9.out`): `EACCES`, `sumi-posix`'s answer to `mmap` with `PROT_EXEC` on
+/// a descriptor that was not opened through `sys`, though the file is the image's own and
+/// an unmarked program loads it by the same path (`s8.out`).
+const SHOUT_NOT_THROUGH_SYS: &str = "s9.out: cgreet: load /alt/libshout.so: Error loading shared library /alt/libshout.so: Permission denied";
+
+/// What musl's linker says in a marked program that was given no `sys` handle
+/// ([`FUDE_LIBS`], `s5.out`): it cannot read its path file nor open a library (`EACCES`
+/// for every path at or below `/sys`), so the library the program needs is not loaded, and
+/// the start ends with 127.
+const GREET_NO_IMAGE: &str =
+    "s5.out: Error loading shared library libgreet.so: Permission denied (needed by /bin/cgreet)";
+
+/// What `std`'s `Command` says of `cother`, whose file names `/sys/lib/ld-other.so.1`
+/// ([`FUDE_LIBS`]): Fude's error line in `o1e.out`, as far as `checker` shows it (it cuts a
+/// line at 128 bytes: the end of the message, `.so.1`, is not in the log; the whole text is
+/// `std`'s `linker` in `process.rs`, and the part here holds both paths' names).
+const OTHER_LINKER_REFUSED: &str =
+    "its run-time linker is /sys/lib/ld-other.so.1; Sumi has only /sys/lib/ld-musl-x86_64";
+
+/// What musl's linker says of a library it found and could not map to run (the copy in
+/// `/tmp`, [`FUDE_LIBS`]): `EACCES`, `sumi-posix`'s answer to `mmap` with `PROT_EXEC` on a
+/// file that is not the image's. (A line for each symbol it then misses follows, and the
+/// start ends with 127.)
+const GREET_NOT_LOADED: &str =
+    "g8e.out: Error loading shared library libgreet.so: Permission denied (needed by /bin/cgreet)";
+
+/// What `cgreet text` prints ([`FUDE_LIBS`]): every way of asking for write on code is
+/// refused (`EACCES` 13, `EINVAL` 22), and the library still runs.
+const GREET_TEXT: &str =
+    "g9.out: cgreet: text mprotect 13 13 13 13 fixed 22 22 shared 13 13 wx 13 13 still first";
+
+/// The kernel's line for a `cgreet` killed at a write it may not make ([`FUDE_LIBS`]).
+const GREET_KILLED: &str = "cgreet: killed by #PF page fault at 0x";
 
 /// The text of [`FUDE_PIPES`]'s step that waits for the pipeline's count, which
 /// [`fude_boot_script`] replaces with `count.out: <n>`.
@@ -5200,6 +5539,275 @@ mod tests {
         ));
     }
 
+    /// Phase 7.7 Task 7, fix round 1 (review I1): the shadow case of `cgreet smash` proves
+    /// that a page a program wrote is never run only if the step can tell the two ends
+    /// apart. The program writes `mov $42, %eax; ret` into its private page and calls it:
+    /// a page that cannot be run gives the kernel's kill line and status 137; one that can
+    /// gives status 42 and no kill line. The script, walked over each log: the first
+    /// passes; any status under 137 fails at the line that reports it (not by the boot's
+    /// time running out); 137 without a kill line, or a kill with another status, never
+    /// completes.
+    #[test]
+    fn the_shadow_step_tells_a_kill_from_a_page_that_ran() {
+        let open = FUDE_LIBS
+            .iter()
+            .position(|step| {
+                matches!(
+                    step,
+                    qemu::Step::Allow {
+                        tag: "",
+                        text: KILLED
+                    }
+                )
+            })
+            .expect("the kill window");
+        // Up to the `cgreet` that runs after the window (Task 8's steps follow it).
+        let after = FUDE_LIBS
+            .iter()
+            .position(|step| {
+                matches!(
+                    step,
+                    qemu::Step::Expect {
+                        tag: "checker",
+                        text: "g10.out: cgreet: first 5 uid 1002"
+                    }
+                )
+            })
+            .expect("the cgreet after the window");
+        let steps = &FUDE_LIBS[open..=after];
+        let fail_on = fude_fail_on(FUDE_LIBS);
+        let kill = " 39.189  user     cgreet: killed by #PF page fault at 0x2090a7f0a2f2, cr2 0x2090a7f0a2f2";
+        let out = |what: &str, code: u32| format!(" 39.420  checker  k.out: {what} {code}");
+        let first = [
+            kill.to_string(),
+            kill.to_string(),
+            kill.to_string(),
+            out("relro", 137),
+            out("librelro", 137),
+            out("text", 137),
+        ];
+        let after = " 40.497  checker  g10.out: cgreet: first 5 uid 1002".to_string();
+        // What the program prints once its six bytes are in the page, before it calls them.
+        let written = " 39.419  checker  s.out: cgreet: shadow written".to_string();
+        // The steps after the `cgreet` (phase 7.7 Task 9): `cother`'s refusal.
+        let cother = [
+            format!(" 41.210  checker  o1e.out: cother: {OTHER_LINKER_REFUSED}"),
+            " 41.211  checker  o1.out: 126".to_string(),
+        ];
+        let run = |last: &[String]| {
+            let lines: Vec<&str> = first
+                .iter()
+                .chain(last)
+                .chain(&cother)
+                .map(String::as_str)
+                .collect();
+            qemu::replay(steps, &fail_on, &lines)
+        };
+        // Written, then killed at the call: the step passes, and the script with it.
+        // `checker` reports the two files in its own order.
+        assert_eq!(
+            run(&[
+                kill.to_string(),
+                written.clone(),
+                out("shadow", 137),
+                after.clone()
+            ]),
+            Ok(true)
+        );
+        assert_eq!(
+            run(&[
+                kill.to_string(),
+                out("shadow", 137),
+                written.clone(),
+                after.clone()
+            ]),
+            Ok(true)
+        );
+        // (The kill line always comes first: the kernel logs it at the fault, and the shell
+        // writes the status only once the process is gone.)
+        // The written page ran: 42, and no kill. Failed at that line.
+        for code in [42, 0, 1, 136] {
+            let failed = run(&[written.clone(), out("shadow", code), after.clone()]);
+            let why = failed.expect_err("a page that ran");
+            assert!(
+                why.contains(&format!("{code} is under 137")) && why.contains("k.out: shadow"),
+                "{why}"
+            );
+        }
+        // A kill with another status, the status without a kill, and a kill before the
+        // bytes were written (the write itself faulting): never done.
+        assert_eq!(
+            run(&[
+                kill.to_string(),
+                written.clone(),
+                out("shadow", 139),
+                after.clone()
+            ]),
+            Ok(false)
+        );
+        assert_eq!(
+            run(&[written.clone(), out("shadow", 137), after.clone()]),
+            Ok(false)
+        );
+        assert_eq!(
+            run(&[kill.to_string(), out("shadow", 137), after.clone()]),
+            Ok(false)
+        );
+        // A kill line outside the window fails the boot as before.
+        let late = run(&[
+            kill.to_string(),
+            written.clone(),
+            out("shadow", 137),
+            after.clone(),
+            kill.to_string(),
+        ]);
+        assert!(
+            late.expect_err("a kill after the window")
+                .contains("forbidden")
+        );
+    }
+
+    /// Phase 7.7 Task 8 (invariant A8): the fude-libs boot's steps for the broker's three
+    /// locks tell a closed window from an open one. The script from the first `sudo` line
+    /// on, walked over logs: the log of a system with the three locks passes; each line a
+    /// missing lock would give instead leaves the script waiting (the boot then fails by its
+    /// time), and no line is met by another file's (`s1.out` and `s10.out`, uid 0 and uid
+    /// 1002). Every `sudo` waits for the admin box before the password is typed.
+    #[test]
+    fn fude_libs_tells_the_locks_from_the_window() {
+        let first = FUDE_LIBS
+            .iter()
+            .position(|step| matches!(step, qemu::Step::Type(text) if text.contains("sudo")))
+            .expect("the first sudo line");
+        let steps = &FUDE_LIBS[first..];
+        let fail_on = fude_fail_on(FUDE_LIBS);
+        let boxed = " 50.000  dispd    prompt on 2 for run cgreet as root";
+        let granted = " 51.000  privd    run-as-root cgreet for shelltest: granted (password)";
+        let o1_err = format!(" 61.000  checker  o1e.out: cother: {OTHER_LINKER_REFUSED}");
+        let good = [
+            boxed,
+            granted,
+            " 51.500  checker  s1.out: cgreet: first 5 uid 0",
+            boxed,
+            granted,
+            " 53.500  checker  s2.out: cgreet: first 5 uid 0",
+            " 55.000  checker  s3.out: cgreet: first 5 uid 1002",
+            " 55.000  checker  s4.out: cgreet: preloaded 5 uid 1002",
+            " 55.200  checker  s6.out: cgreet: second 5 uid 1002",
+            " 55.200  checker  s7.out: cgreet: first 5 uid 1002",
+            " 55.400  checker  s8.out: cgreet: load /alt/libshout.so: preloaded",
+            " 55.400  checker  s8.out: cgreet: load /sys/lib/libshout.so: Error loading shared library /sys/lib/libshout.so: No such file or directory",
+            " 55.400  checker  s8.out: exit 1",
+            " 55.400  checker  s9.out: cgreet: load /alt/libshout.so: Error loading shared library /alt/libshout.so: Permission denied",
+            " 55.400  checker  s9.out: cgreet: load /sys/lib/libshout.so: preloaded",
+            " 55.400  checker  s9.out: exit 1",
+            " 57.000  checker  s5.out: Error loading shared library libgreet.so: Permission denied (needed by /bin/cgreet)",
+            " 57.000  checker  s5.out: Error relocating /bin/cgreet: greet_name: symbol not found",
+            " 57.000  checker  s5.out: exit 127",
+            boxed,
+            granted,
+            " 60.000  checker  s10.out: cgreet: first 5 uid 0",
+            // Phase 7.7 Task 9: what `cother`'s step waits for, after the locks'.
+            o1_err.as_str(),
+            " 61.000  checker  o1.out: 126",
+        ];
+        assert_eq!(qemu::replay(steps, &fail_on, &good), Ok(true));
+        // What an open window writes instead, a line at a time.
+        let open: &[(&str, &str)] = &[
+            // `LD_*` honoured by a root program.
+            (
+                "s1.out: cgreet: first 5 uid 0",
+                "s1.out: cgreet: preloaded 5 uid 0",
+            ),
+            (
+                "s2.out: cgreet: first 5 uid 0",
+                "s2.out: cgreet: second 5 uid 0",
+            ),
+            // Not started as root at all.
+            (
+                "s1.out: cgreet: first 5 uid 0",
+                "s1.out: cgreet: first 5 uid 1002",
+            ),
+            // The mark does nothing.
+            (
+                "s3.out: cgreet: first 5 uid 1002",
+                "s3.out: cgreet: preloaded 5 uid 1002",
+            ),
+            // The mark set where it was not asked for.
+            (
+                "s4.out: cgreet: preloaded 5 uid 1002",
+                "s4.out: cgreet: first 5 uid 1002",
+            ),
+            // The made view does not show another library (the control proves nothing).
+            (
+                "s6.out: cgreet: second 5 uid 1002",
+                "s6.out: cgreet: first 5 uid 1002",
+            ),
+            // `sys` is not used: the view chooses a marked program's library.
+            (
+                "s7.out: cgreet: first 5 uid 1002",
+                "s7.out: cgreet: second 5 uid 1002",
+            ),
+            (
+                "s10.out: cgreet: first 5 uid 0",
+                "s10.out: cgreet: second 5 uid 0",
+            ),
+            // A file opened through the view gives a marked program code.
+            (
+                "s9.out: cgreet: load /alt/libshout.so: Error loading shared library /alt/libshout.so: Permission denied",
+                "s9.out: cgreet: load /alt/libshout.so: preloaded",
+            ),
+            // A marked program without `sys` falls back to its view.
+            ("s5.out: exit 127", "s5.out: cgreet: first 5 uid 1002"),
+            ("s5.out: exit 127", "s5.out: exit 1"),
+        ];
+        for (closed, opened) in open {
+            let lines: Vec<String> = good
+                .iter()
+                .map(|line| line.replace(closed, opened))
+                .collect();
+            assert!(lines.iter().any(|line| line.contains(opened)), "{closed}");
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            assert_eq!(qemu::replay(steps, &fail_on, &lines), Ok(false), "{opened}");
+        }
+        // Each `sudo` is typed, then the box is waited for, then the password is typed.
+        let sudos: Vec<usize> = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| {
+                matches!(step, qemu::Step::Type(text)
+                    if text.contains("sudo") && *text != "sumi-test-password\n")
+            })
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(sudos.len(), 3);
+        for at in sudos {
+            assert!(
+                matches!(
+                    steps[at + 1..at + 3],
+                    [
+                        qemu::Step::Expect {
+                            tag: "dispd",
+                            text: "prompt on 2"
+                        },
+                        qemu::Step::Type("sumi-test-password\n")
+                    ]
+                ),
+                "{:?}",
+                steps[at]
+            );
+        }
+        // One exit code for the marked start without `sys`, and only that one.
+        assert_eq!(GREET_NO_IMAGE.matches("Permission denied").count(), 1);
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            qemu::Step::Expect {
+                tag: "checker",
+                text: "s5.out: exit 127"
+            }
+        )));
+    }
+
     /// Phase 7.7 Task 6: `fude-libs`, the sixth fude boot, is a fude boot like the others (on
     /// the login image, with their login and logout, failing on their lines, allowing none),
     /// so every check of the boots' scripts in this file runs over it too. It runs the same
@@ -5229,13 +5837,133 @@ mod tests {
         );
         let count = pipeline_count();
         let script = fude_boot_script(lines, &count);
+        // Its first step forbids the kill line from before the login on (Task 7).
         assert!(
-            text(&script).starts_with(&text(FUDE_LOGIN))
+            text(&script[1..]).starts_with(&text(FUDE_LOGIN))
                 && text(&script).ends_with(&text(FUDE_LOGOUT))
         );
         fude_boot_types_what_it_can(name, &script);
         fude_boot_never_fails_on_what_it_expects(&script, &fude_fail_on(lines));
-        assert_eq!(fude_fail_on(lines), fail_on(FUDE_BOOT_FAIL_ON));
+        // Phase 7.7 Task 7: it allows the kill line, around `cgreet smash` alone, and
+        // forbids it everywhere else itself, from before the login on.
+        let all = fail_on(FUDE_BOOT_FAIL_ON);
+        let kept: Vec<_> = all.iter().copied().filter(|&(_, t)| t != KILLED).collect();
+        assert_eq!(fude_fail_on(lines), kept);
+        assert_eq!(kept.len() + 1, all.len());
+        let kill = |step: &qemu::Step| match *step {
+            qemu::Step::Forbid {
+                tag: "",
+                text: KILLED,
+            } => Some(false),
+            qemu::Step::Allow {
+                tag: "",
+                text: KILLED,
+            } => Some(true),
+            _ => None,
+        };
+        assert_eq!(kill(&lines[0]), Some(false));
+        assert_eq!(kill(&script[0]), Some(false));
+        let windows: Vec<bool> = lines.iter().filter_map(kill).collect();
+        assert_eq!(windows, [false, true, false]);
+        // Inside the window: two typed lines, and a kill line for each of the four crashes.
+        // The last one's is waited for after its line is typed, in any order with its
+        // exit code (fix round 1: the code is the ordered step, so a wrong one fails the
+        // boot when it is read).
+        let open = lines.iter().position(|s| kill(s) == Some(true)).unwrap();
+        let shut = lines.iter().rposition(|s| kill(s) == Some(false)).unwrap();
+        let inside = &lines[open + 1..shut];
+        let typed_inside: Vec<&str> = inside
+            .iter()
+            .filter_map(|step| match step {
+                qemu::Step::Type(text) => Some(*text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            typed_inside,
+            [
+                "for w in relro librelro text; do cgreet smash $w; echo $w $? >> k.out; done\n",
+                "cgreet smash shadow > s.out; echo shadow $? >> k.out\n",
+            ]
+        );
+        let shadow = inside
+            .iter()
+            .rposition(|step| matches!(step, qemu::Step::Type(_)))
+            .unwrap();
+        let kills = |steps: &[qemu::Step]| {
+            steps
+                .iter()
+                .filter(|step| {
+                    matches!(
+                        step,
+                        qemu::Step::Expect { tag: "user", text }
+                        | qemu::Step::SeenAfter { tag: "user", text } if *text == GREET_KILLED
+                    )
+                })
+                .count()
+        };
+        assert_eq!(kills(&inside[..shadow]), 3);
+        assert_eq!(kills(&inside[shadow..]), 1);
+        assert_eq!(GREET_KILLED, "cgreet: killed by #PF page fault at 0x");
+        for what in ["relro", "librelro", "text", "shadow"] {
+            let line = format!("k.out: {what} 137");
+            assert!(
+                inside.iter().any(|step| matches!(
+                    step,
+                    qemu::Step::Seen { tag: "checker", text }
+                    | qemu::Step::Expect { tag: "checker", text } if *text == line
+                )),
+                "{line}"
+            );
+        }
+        // The shadow case's exit code is read as a number, the step the script stands at
+        // once its line is typed: any code under 137 fails the boot at that line.
+        assert!(matches!(
+            inside[shadow + 1..],
+            [
+                qemu::Step::SeenAfter { tag: "user", .. },
+                qemu::Step::Seen {
+                    tag: "checker",
+                    text: "s.out: cgreet: shadow written"
+                },
+                qemu::Step::Seen {
+                    tag: "checker",
+                    text: "k.out: shadow 137"
+                },
+                qemu::Step::ExpectAtLeast {
+                    tag: "checker",
+                    text: "k.out: shadow ",
+                    min: 137,
+                    warn: None
+                }
+            ]
+        ));
+        // A `cgreet` runs after the window: the library is what it was.
+        assert!(matches!(
+            lines[shut + 1..shut + 3],
+            [
+                qemu::Step::Type("cgreet > g10.out\n"),
+                qemu::Step::Expect {
+                    tag: "checker",
+                    text: "g10.out: cgreet: first 5 uid 1002"
+                }
+            ]
+        ));
+        // The script ends with `cother`'s refusal (phase 7.7 Task 9), after Task 8's locks.
+        assert!(matches!(
+            lines[lines.len() - 3..],
+            [
+                qemu::Step::Type("/sys/share/test/cother 2> /tmp/o1e.out; echo $? > /tmp/o1.out\n"),
+                qemu::Step::SeenAfter {
+                    tag: "checker",
+                    text: OTHER_LINKER_REFUSED
+                },
+                qemu::Step::Expect {
+                    tag: "checker",
+                    text: "o1.out: 126"
+                }
+            ]
+        ));
         // What it types, and the line of `checker` each waits for.
         let typed: Vec<&str> = lines
             .iter()
@@ -5251,6 +5979,27 @@ mod tests {
                 "chello one > /tmp/d1.out\n",
                 "chello-static one > /tmp/d2.out\n",
                 "/sys/lib/libc.so 2> /tmp/d3e.out; echo $? > /tmp/d3.out\n",
+                "cd /tmp; cgreet > g1.out\n",
+                "cgreet dlopen > g3.out\n",
+                "LD_LIBRARY_PATH=/sys/lib/second cgreet > g4.out\n",
+                "LD_PRELOAD=/sys/lib/libshout.so cgreet > g5.out\n",
+                "cp /sys/lib/libshout.so x.so; wc -c < x.so > g6l.out\n",
+                "LD_PRELOAD=/tmp/x.so cgreet > g6.out 2> g6.err; echo $? >> g6.out\n",
+                "only /tmp -- cgreet > g7.out\n",
+                "cp /sys/lib/libgreet.so .; LD_LIBRARY_PATH=/tmp cgreet 2> g8e.out; echo $? > g8.out\n",
+                "cgreet text > g9.out\n",
+                "for w in relro librelro text; do cgreet smash $w; echo $w $? >> k.out; done\n",
+                "cgreet smash shadow > s.out; echo shadow $? >> k.out\n",
+                "cgreet > g10.out\n",
+                "LD_PRELOAD=/sys/lib/libshout.so sudo cgreet > /tmp/s1.out\n",
+                "sumi-test-password\n",
+                "LD_LIBRARY_PATH=/sys/lib/second sudo cgreet > /tmp/s2.out\n",
+                "sumi-test-password\n",
+                "stacktest secure\n",
+                "stacktest secure-nosys\n",
+                "stacktest secure-sudo\n",
+                "sumi-test-password\n",
+                "/sys/share/test/cother 2> /tmp/o1e.out; echo $? > /tmp/o1.out\n",
             ]
         );
         let expected: Vec<&str> = lines
@@ -5274,21 +6023,61 @@ mod tests {
                 "d2.out: chello  argc 2 argv[1] one tls 9",
                 "d3e.out: libc.so: run a program, not the library",
                 "d3.out: 126",
+                "g1.out: cgreet: first 5 uid 1002",
+                "g3.out: cgreet: dlopen first same 1",
+                "g4.out: cgreet: second 5 uid 1002",
+                "g5.out: cgreet: preloaded 5 uid 1002",
+                "g6.out: cgreet: first 5 uid 1002",
+                "g6.out: 0",
+                "g7.out: cgreet: first 5 uid 1002",
+                "g8e.out: Error loading shared library libgreet.so: Permission denied (needed by /bin/cgreet)",
+                "g8.out: 127",
+                "g9.out: cgreet: text mprotect 13 13 13 13 fixed 22 22 shared 13 13 wx 13 13 still first",
+                "k.out: text 137",
+                "g10.out: cgreet: first 5 uid 1002",
+                "s1.out: cgreet: first 5 uid 0",
+                "s2.out: cgreet: first 5 uid 0",
+                "s3.out: cgreet: first 5 uid 1002",
+                "s4.out: cgreet: preloaded 5 uid 1002",
+                "s6.out: cgreet: second 5 uid 1002",
+                "s7.out: cgreet: first 5 uid 1002",
+                "s8.out: cgreet: load /alt/libshout.so: preloaded",
+                "s8.out: cgreet: load /sys/lib/libshout.so: Error loading shared library /sys/lib/libshout.so: No such file or directory",
+                "s8.out: exit 1",
+                "s9.out: cgreet: load /alt/libshout.so: Error loading shared library /alt/libshout.so: Permission denied",
+                "s9.out: cgreet: load /sys/lib/libshout.so: preloaded",
+                "s9.out: exit 1",
+                "s5.out: Error loading shared library libgreet.so: Permission denied (needed by /bin/cgreet)",
+                "s5.out: exit 127",
+                "s10.out: cgreet: first 5 uid 0",
+                OTHER_LINKER_REFUSED,
+                "o1.out: 126",
             ]
         );
+        // The copy in `/tmp` must be there for `g6.out` to mean anything (A17).
+        assert!(lines.iter().any(|step| matches!(
+            step,
+            qemu::Step::ExpectAtLeast {
+                tag: "checker",
+                text: "g6l.out: ",
+                min: 1,
+                warn: None
+            }
+        )));
         // `checker` reports `d3.out` and `d3e.out` in one pass, in its own order (the first
         // run met them the other way round and waited out its time): the exit code is the
-        // ordered step, the line may come before or after it.
-        assert!(matches!(
-            lines[lines.len() - 2..],
-            [
-                qemu::Step::SeenAfter { .. },
-                qemu::Step::Expect {
-                    text: "d3.out: 126",
-                    ..
-                }
-            ]
-        ));
+        // ordered step, the line may come before or after it. The same for `g8.out` and
+        // `g8e.out` (Task 7).
+        for code in ["d3.out: 126", "g8.out: 127", "o1.out: 126"] {
+            let at = lines
+                .iter()
+                .position(|step| matches!(step, qemu::Step::Expect { text, .. } if *text == code))
+                .unwrap_or_else(|| panic!("{code}"));
+            assert!(
+                matches!(lines[at - 1], qemu::Step::SeenAfter { .. }),
+                "{code}"
+            );
+        }
         // The dynamic program's file holds no C library: at most four pages.
         assert!(lines.iter().any(|step| matches!(
             step,
@@ -5366,8 +6155,8 @@ mod tests {
 
     /// Phase 7.5b Task 3: a fude boot fails on every line of [`FUDE_BOOT_FAIL_ON`] but those its
     /// script allows; those it forbids itself from the start, so they fail it everywhere but in
-    /// the window it opens. Only the fude-start boot opens one, for its kill, and fude-term, for
-    /// its two crashes.
+    /// the window it opens. Only the fude-start boot opens one, for its kill, fude-term, for
+    /// its two crashes, and fude-libs, for `cgreet`'s four (phase 7.7 Task 7).
     #[test]
     fn a_fude_boot_forbids_what_it_allows_outside_the_window() {
         for (name, lines) in FUDE_BOOTS {
@@ -5377,7 +6166,7 @@ mod tests {
                 .collect();
             if name == "fude-start" {
                 assert_eq!(allowed, [("", KILLED), ("user", KILLED_AT_TOUCH)]);
-            } else if name == "fude-term" {
+            } else if name == "fude-term" || name == "fude-libs" {
                 assert_eq!(allowed, [("", KILLED)]);
             } else {
                 assert!(allowed.is_empty(), "{name}: {allowed:?}");

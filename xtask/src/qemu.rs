@@ -688,6 +688,31 @@ enum Progress {
     Failed(String),
 }
 
+/// Walks `steps` over `lines` as a boot check does over its log, sending each `Monitor` and
+/// `Type` step as soon as the script reaches it (a script without `Within` and `NotWithin`
+/// steps): whether every step is met at the end, or the reason the first failing line fails
+/// the run. For tests of a boot's script against a log it must pass or fail.
+#[cfg(test)]
+pub fn replay(steps: &[Step], fail_on: &[(&str, &str)], lines: &[&str]) -> Result<bool, String> {
+    let mut script = Script::new(steps, fail_on, false);
+    let send = |script: &mut Script| {
+        while script.monitor_commands().is_some() {
+            script.sent();
+        }
+    };
+    send(&mut script);
+    let mut done = script.progress() == Progress::Done;
+    for line in lines {
+        match script.feed(line) {
+            Progress::Failed(why) => return Err(why),
+            Progress::Done => done = true,
+            Progress::Waiting => done = false,
+        }
+        send(&mut script);
+    }
+    Ok(done)
+}
+
 /// Walks a boot check's script over serial lines (the pure part of [`run_until`]).
 struct Script<'a> {
     steps: &'a [Step<'a>],

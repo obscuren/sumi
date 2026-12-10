@@ -1,7 +1,8 @@
 //! Sumi's additions to `std::process`: passing a child extra handles by name, starting it in
 //! another job or as another user, and reaching its `ctl` channel and its process handle
-//! (consoles spec §11.2, §12.4, §16.4), and saying which of its streams are the console's
-//! (phase 7.5b spec §5.1).
+//! (consoles spec §11.2, §12.4, §16.4), saying which of its streams are the console's
+//! (phase 7.5b spec §5.1), and marking a start that gives the child more authority than
+//! whoever chose its environment (phase 7.7 spec §4.5).
 
 use crate::os::sumi::handle::{OwnedHandle, RawHandle};
 use crate::process;
@@ -41,6 +42,16 @@ pub impl(self) trait CommandExt {
     /// connection to this process's terminal's job as `tty`; if the console refuses one, the
     /// child starts unmarked.
     fn terminal(&mut self, marks: u8) -> &mut process::Command;
+
+    /// Marks the child's start (`sumi_proto::startup::FLAG_SECURE`): its environment, working
+    /// directory and view come from someone with less authority than the child is started
+    /// with, and it must not load code by them. For a broker (`privd`), which must also take
+    /// every `LD_*` variable out of the environment and give the child a connection to
+    /// `/sys`, opened in its own view, as the handle `sys` (invariant A8): a marked C program
+    /// takes the system image through that handle and nothing else, and without one it cannot
+    /// load a library at all. Only this command's children are marked: what a marked child
+    /// starts is unmarked unless that child says so again. A Rust program ignores the mark.
+    fn secure(&mut self) -> &mut process::Command;
 }
 
 impl CommandExt for process::Command {
@@ -68,6 +79,11 @@ impl CommandExt for process::Command {
 
     fn terminal(&mut self, marks: u8) -> &mut process::Command {
         self.as_inner_mut().set_terminal(marks);
+        self
+    }
+
+    fn secure(&mut self) -> &mut process::Command {
+        self.as_inner_mut().set_secure();
         self
     }
 }

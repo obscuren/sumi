@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 
 use sumi_abi::Handle;
-use sumi_posix::calls::{Os, Posix, nr};
+use sumi_posix::calls::{Os, Posix, Road, image_path, nr};
 use sumi_posix::errno::*;
-use sumi_posix::fd::{End, Fd};
-use sumi_posix::mem::Space;
+use sumi_posix::fd::{End, Fd, File};
+use sumi_posix::mem::{Access, Page, Space};
 use sumi_proto::file::StatReply;
 use sumi_proto::kind;
 use sumi_proto::term::{Modes, Size};
@@ -35,9 +35,59 @@ impl std::ops::DerefMut for Console {
     }
 }
 
+/// What the fake was asked to do to the address space, in order (phase 7.7 Task 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Vm {
+    /// `Space::map`: an anonymous mapping of so many bytes, at this address.
+    Anon(u64, u64),
+    /// `Space::reserve`: the address given, and the length.
+    Reserve(u64, u64),
+    /// `Space::release`.
+    Release(u64, u64),
+    /// `Space::unmap_held`.
+    UnmapHeld(u64, u64),
+    /// `Space::object`: the handle given, and the length.
+    Object(u64, u64),
+    /// `Space::map_object`.
+    Map {
+        object: u64,
+        at: u64,
+        offset: u64,
+        len: u64,
+        access: Access,
+        replace: bool,
+    },
+}
+
 /// A Sumi with files in memory, streams as byte buffers and a bump allocator of addresses.
+/// The files below `/sys` are the system image's: their server shares each as an object
+/// (`GetSlice`); the others' servers do not.
+///
+/// Two roots (phase 7.7 Task 8): the process's view, whose files are kept by their absolute
+/// path, and the system image as a marked start's starter gave it (the handle `sys`,
+/// [`Road::Sys`]), whose files are kept as [`SYS`] and their path below it. What the view
+/// shows at `/sys` and `/bin` is the view's maker's to choose, so the two trees hold
+/// different bytes under the same names.
 #[derive(Default)]
 struct Fake {
+    /// Whether the process was started with a `sys` handle.
+    has_sys: bool,
+    /// Every path request ([`Os::open`], `mkdir`, `unlink`, `rename`), in order: its road
+    /// and what was asked, as it was given.
+    asks: Vec<(Road, String)>,
+    /// Folders of the view outside `/sys` whose server hands out its files' objects too (a
+    /// name bound to the image's files, or a server that is not honest).
+    shares: Vec<String>,
+    /// Every call on the address space but `unmap_range` (see `unmapped`), in order.
+    vm: Vec<Vm>,
+    /// The objects made (`Space::object`), by handle: what was written into each.
+    objects: BTreeMap<u64, Vec<u8>>,
+    /// The file objects handed out (`Os::file_object`), by handle: the file's path.
+    slices: BTreeMap<u64, String>,
+    /// How many times a server was asked for a file's object.
+    asked: u32,
+    /// What the address-space calls that can fail answer instead of working.
+    refuse_vm: Option<i32>,
     files: BTreeMap<String, Vec<u8>>,
     dirs: Vec<String>,
     /// Open connections: handle → path.
@@ -78,6 +128,27 @@ impl Fake {
         f.dirs = vec!["/".into(), "/tmp".into(), "/boot".into()];
         f.files
             .insert("/boot/hello".into(), b"hello, file\n".to_vec());
+        f.files.insert(LIBRARY.into(), library());
+        f.files.insert(COPY.into(), library());
+        f.files.insert("/sys/etc/empty".into(), Vec::new());
+        // What the view shows as the image, and the image itself behind `sys`.
+        f.dirs.extend(
+            [
+                "/sys", "/sys/lib", "/bin", SYS, "@sys/lib", "@sys/bin", "@sys/etc",
+            ]
+            .map(String::from),
+        );
+        for (path, bytes) in [
+            ("/sys/lib/x", VIEWS),
+            ("/bin/x", VIEWS),
+            ("/tmp/x", VIEWS),
+            ("/system/x", VIEWS),
+            ("@sys/lib/x", IMAGES),
+            ("@sys/bin/x", IMAGES),
+        ] {
+            f.files.insert(path.into(), bytes.to_vec());
+        }
+        f.files.insert(format!("{SYS}/lib/libgreet.so"), library());
         for h in [10, 11, 12] {
             f.streams.insert(h, Vec::new());
         }
@@ -88,14 +159,97 @@ impl Fake {
     }
 }
 
+impl Fake {
+    /// The key of `path` on `road` in `files` and `dirs`, noting the request `what`. A path
+    /// for `sys` must be one a directory connection takes (no leading slash, no `.`, `..`
+    /// or empty part): anything else is the library's mistake, and fails the test.
+    fn key(&mut self, road: Road, path: &str, what: &str) -> Result<String, i32> {
+        self.asks.push((road, format!("{what}{path}")));
+        match road {
+            Road::View => Ok(path.to_string()),
+            Road::Sys => {
+                assert!(
+                    sumi_proto::path::check(path, false).is_ok(),
+                    "{path:?} was sent to a directory connection"
+                );
+                if !self.has_sys {
+                    return Err(EACCES);
+                }
+                Ok(match path {
+                    "" => SYS.to_string(),
+                    below => format!("{SYS}/{below}"),
+                })
+            }
+        }
+    }
+}
+
 impl Space for Fake {
     fn map(&mut self, len: u64) -> Result<u64, i32> {
         self.next_addr += len;
+        self.vm.push(Vm::Anon(self.next_addr - len, len));
         Ok(self.next_addr - len)
     }
 
     fn unmap_range(&mut self, start: u64, len: u64) -> Result<(), i32> {
         self.unmapped.push((start, len));
+        Ok(())
+    }
+
+    fn reserve(&mut self, len: u64) -> Result<u64, i32> {
+        self.refuse_vm.map_or(Ok(()), Err)?;
+        self.next_addr += len;
+        self.vm.push(Vm::Reserve(self.next_addr - len, len));
+        Ok(self.next_addr - len)
+    }
+
+    fn release(&mut self, start: u64, len: u64) {
+        self.vm.push(Vm::Release(start, len));
+    }
+
+    fn unmap_held(&mut self, start: u64, len: u64) -> Result<(), i32> {
+        self.refuse_vm.map_or(Ok(()), Err)?;
+        self.vm.push(Vm::UnmapHeld(start, len));
+        Ok(())
+    }
+
+    fn object(&mut self, len: u64) -> Result<Handle, i32> {
+        self.next += 1;
+        self.objects.insert(self.next, vec![0; len as usize]);
+        self.vm.push(Vm::Object(self.next, len));
+        Ok(Handle(self.next))
+    }
+
+    fn write_object(&mut self, object: Handle, offset: u64, bytes: &[u8]) -> Result<(), i32> {
+        let data = self.objects.get_mut(&object.0).ok_or(EBADF)?;
+        data.get_mut(offset as usize..offset as usize + bytes.len())
+            .ok_or(EINVAL)?
+            .copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn map_object(
+        &mut self,
+        object: Handle,
+        at: u64,
+        offset: u64,
+        len: u64,
+        access: Access,
+        replace: bool,
+    ) -> Result<(), i32> {
+        self.refuse_vm.map_or(Ok(()), Err)?;
+        assert!(
+            self.objects.contains_key(&object.0) || self.slices.contains_key(&object.0),
+            "no object {object:?}"
+        );
+        self.vm.push(Vm::Map {
+            object: object.0,
+            at,
+            offset,
+            len,
+            access,
+            replace,
+        });
         Ok(())
     }
 }
@@ -117,8 +271,10 @@ impl Os for Fake {
         Ok(n)
     }
 
-    fn open(&mut self, path: &str, flags: u32) -> Result<(Handle, u32), i32> {
+    fn open(&mut self, road: Road, path: &str, flags: u32) -> Result<(Handle, u32), i32> {
         use sumi_proto::dir::{CREATE, EXCLUSIVE, TRUNCATE};
+        let path = &self.key(road, path, "")?;
+        let path = path.as_str();
         let kind = if self.dirs.iter().any(|d| d == path) {
             kind::DIR
         } else if self.files.contains_key(path) {
@@ -186,12 +342,31 @@ impl Os for Fake {
         })
     }
 
+    fn file_object(&mut self, conn: Handle) -> Result<Option<(Handle, u64)>, i32> {
+        let path = self.conns.get(&conn.0).ok_or(EBADF)?.clone();
+        self.asked += 1;
+        let shared = path.starts_with("/sys/")
+            || path.starts_with("@sys/")
+            || self.shares.iter().any(|dir| path.starts_with(dir));
+        if !shared {
+            return Err(ENOTSUP);
+        }
+        let size = self.files.get(&path).ok_or(ENOTSUP)?.len() as u64;
+        if size == 0 {
+            return Ok(None);
+        }
+        self.next += 1;
+        self.slices.insert(self.next, path);
+        Ok(Some((Handle(self.next), size)))
+    }
+
     fn close(&mut self, h: Handle) {
         self.conns.remove(&h.0);
         self.closed.push(h.0);
     }
 
-    fn mkdir(&mut self, dir: &str, name: &str, _mode: u16) -> Result<(), i32> {
+    fn mkdir(&mut self, road: Road, dir: &str, name: &str, _mode: u16) -> Result<(), i32> {
+        let dir = &self.key(road, dir, &format!("mkdir {name} in "))?;
         let path = format!("{}/{name}", dir.trim_end_matches('/'));
         if self.dirs.contains(&path) || self.files.contains_key(&path) {
             return Err(EEXIST);
@@ -201,12 +376,14 @@ impl Os for Fake {
         Ok(())
     }
 
-    fn unlink(&mut self, dir: &str, name: &str) -> Result<(), i32> {
+    fn unlink(&mut self, road: Road, dir: &str, name: &str) -> Result<(), i32> {
+        let dir = &self.key(road, dir, &format!("unlink {name} in "))?;
         let path = format!("{}/{name}", dir.trim_end_matches('/'));
         self.files.remove(&path).map(drop).ok_or(ENOENT)
     }
 
-    fn rename(&mut self, dir: &str, from: &str, to: &str) -> Result<(), i32> {
+    fn rename(&mut self, road: Road, dir: &str, from: &str, to: &str) -> Result<(), i32> {
+        let dir = &self.key(road, dir, &format!("rename {from} to {to} in "))?;
         let d = dir.trim_end_matches('/');
         let data = self.files.remove(&format!("{d}/{from}")).ok_or(ENOENT)?;
         self.files.insert(format!("{d}/{to}"), data);
@@ -328,6 +505,23 @@ fn stderr(p: &Posix<Fake>) -> String {
 
 /// The fake server's id in its `Stat` replies.
 const SERVICE_ID: u64 = 0xfeed_0000_0000_0007;
+
+/// A library in the fake's system image, and a copy of it outside the image.
+const LIBRARY: &str = "/sys/lib/libgreet.so";
+const COPY: &str = "/tmp/x.so";
+
+/// The fake's key for the root of the image behind the handle `sys` (no path of the view
+/// starts so).
+const SYS: &str = "@sys";
+/// What a file named `x` holds in the view (`/sys/lib/x`, `/bin/x`, `/tmp/x`, `/system/x`),
+/// and what the image's own `lib/x` and `bin/x` hold.
+const VIEWS: &[u8] = b"the view's";
+const IMAGES: &[u8] = b"the image's own";
+
+/// The library's bytes: two and a half pages, so three pages of file.
+fn library() -> Vec<u8> {
+    (0..2 * 4096 + 2048).map(|i| (i % 251) as u8).collect()
+}
 const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0o100;
@@ -694,8 +888,10 @@ fn directories_and_names() {
     assert_eq!(call(&mut p, nr::ACCESS, &[up.as_ptr() as u64, 0]), 0);
 }
 
+/// Anonymous memory, as musl's allocator asks for it. (Files, fixed places and what is
+/// refused: the tests of phase 7.7 Task 7 below.)
 #[test]
-fn anonymous_memory_only() {
+fn anonymous_memory() {
     let mut p = posix();
     const PROT_RW: u64 = 3;
     const ANON_PRIVATE: u64 = 0x22;
@@ -708,9 +904,10 @@ fn anonymous_memory_only() {
     // PROT_NONE is mapped too (mallocng then calls mprotect).
     let b = call(&mut p, nr::MMAP, &[0, 4096, 0, ANON_PRIVATE, u64::MAX, 0]);
     assert_eq!(b, a + 3 * 4096);
+    // A descriptor that is not open; a fixed place that is no reservation; memory to run.
     assert_eq!(
         call(&mut p, nr::MMAP, &[0, 4096, PROT_RW, 0x02, 3, 0]),
-        -i64::from(ENODEV)
+        -i64::from(EBADF)
     );
     assert_eq!(
         call(&mut p, nr::MMAP, &[0, 4096, PROT_RW, 0x32, u64::MAX, 0]),
@@ -722,7 +919,7 @@ fn anonymous_memory_only() {
             nr::MMAP,
             &[0, 4096, 4 | PROT_RW, ANON_PRIVATE, u64::MAX, 0]
         ),
-        -i64::from(ENOTSUP)
+        -i64::from(EACCES)
     );
     assert_eq!(
         call(
@@ -772,13 +969,13 @@ fn getuid_and_geteuid_answer_the_stamp() {
 
 /// Phase 7.7 Task 6: musl's run-time linker makes a library's RELRO run read-only with
 /// `mprotect(start, len, PROT_READ)` after relocating it, and stops the program if that
-/// fails. On memory that is not an `mmap` of `sumi-posix`'s own (the program, `libc.so`:
-/// what the kernel loaded) the call is the kernel's `vm_protect`, and its error is the
-/// call's. On `sumi-posix`'s own mappings, and for any other protection, it stays what it
-/// was: accepted and not enforced (musl's allocator maps `PROT_NONE` and then asks for
-/// read-write). The full rules are Task 7's.
+/// fails. `PROT_READ` alone is the kernel's `vm_protect` on any memory, and its error is
+/// the call's. Phase 7.7 Task 7: write is then refused there (`EACCES`); elsewhere
+/// read-write and no protection are accepted and change nothing (musl's allocator maps
+/// `PROT_NONE` and then asks for read-write). The rest of the rules:
+/// `mprotect_read_is_final`, `mprotect_none_and_back_changes_nothing`.
 #[test]
-fn mprotect_read_only_outside_own_mappings_is_vm_protect() {
+fn mprotect_read_only_is_vm_protect() {
     const PROT_READ: u64 = 1;
     const PROT_RW: u64 = 3;
     const ANON_PRIVATE: u64 = 0x22;
@@ -808,25 +1005,32 @@ fn mprotect_read_only_outside_own_mappings_is_vm_protect() {
     );
     p.os_mut().refuse_protect = None;
     let asked = p.os().protected.len();
-    // Any other protection of such memory is accepted and changes nothing.
-    assert_eq!(call(&mut p, nr::MPROTECT, &[relro, 0x1000, PROT_RW]), 0);
+    // Write is refused where it was taken away (Task 7), and beside it, like no
+    // protection at all, accepted: neither changes anything.
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[relro, 0x1000, PROT_RW]),
+        -i64::from(EACCES)
+    );
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[relro + 0x2000, 0x1000, PROT_RW]),
+        0
+    );
     assert_eq!(call(&mut p, nr::MPROTECT, &[relro, 0x1000, 0]), 0);
     assert_eq!(p.os().protected.len(), asked);
-    // An `mmap` of the library's own: whatever is asked, nothing reaches the kernel.
+    // An `mmap` of the library's own: read-write and none are answered and nothing reaches
+    // the kernel (musl's allocator); `PROT_READ` alone is `vm_protect` there too (Task 7:
+    // `mprotect_read_is_final`).
     let a = call(
         &mut p,
         nr::MMAP,
         &[0, 3 * 4096, 0, ANON_PRIVATE, u64::MAX, 0],
     ) as u64;
-    for prot in [PROT_READ, PROT_RW, 0] {
+    for prot in [PROT_RW, 0] {
         assert_eq!(call(&mut p, nr::MPROTECT, &[a + 4096, 4096, prot]), 0);
     }
-    // Even a range that only touches one.
-    assert_eq!(
-        call(&mut p, nr::MPROTECT, &[a - 4096, 2 * 4096, PROT_READ]),
-        0
-    );
     assert_eq!(p.os().protected.len(), asked);
+    assert_eq!(call(&mut p, nr::MPROTECT, &[a + 4096, 4096, PROT_READ]), 0);
+    assert_eq!(p.os().protected[asked..], [(a + 4096, 4096)]);
 }
 
 #[test]
@@ -1160,4 +1364,1615 @@ fn interrupt_fd_once() {
     q.os_mut().ctl = None;
     assert_eq!(q.interrupt_fd(), Err(ENOENT));
     assert_eq!(q.interrupt_fd(), Err(ENOENT));
+}
+
+// ---- Phase 7.7 Task 7: file `mmap`, `mprotect`, `pread`, `poll`, `/dev/null` ----
+
+const PAGE: u64 = 4096;
+const PROT_NONE: u64 = 0;
+const PROT_READ: u64 = 1;
+const PROT_WRITE: u64 = 2;
+const PROT_EXEC: u64 = 4;
+const PROT_RW: u64 = PROT_READ | PROT_WRITE;
+const PROT_RX: u64 = PROT_READ | PROT_EXEC;
+const MAP_SHARED: u64 = 1;
+const MAP_PRIVATE: u64 = 2;
+const MAP_FIXED: u64 = 0x10;
+const MAP_ANON: u64 = 0x20;
+/// No descriptor, as C passes -1.
+const NO_FD: i64 = -1;
+
+fn err(e: i32) -> i64 {
+    -i64::from(e)
+}
+
+/// `open(path, flags)`.
+fn open(p: &mut Posix<Fake>, path: &str, flags: u64) -> i64 {
+    let path = CString::new(path).unwrap();
+    call(p, nr::OPEN, &[path.as_ptr() as u64, flags, 0])
+}
+
+/// `mmap(addr, len, prot, flags, fd, off)`.
+fn mmap(p: &mut Posix<Fake>, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, off: u64) -> i64 {
+    call(p, nr::MMAP, &[addr, len, prot, flags, fd as u64, off])
+}
+
+/// The pages of the reservation that starts at `at`.
+fn pages(p: &Posix<Fake>, at: u64) -> Vec<Page> {
+    p.mappings()
+        .reservations()
+        .into_iter()
+        .find(|&(start, _)| start == at)
+        .map(|(_, pages)| pages)
+        .unwrap_or_else(|| panic!("no reservation at {at:#x}"))
+}
+
+/// The handle of the one file object the fake has handed out.
+fn slice(p: &Posix<Fake>) -> u64 {
+    assert_eq!(p.os().slices.len(), 1, "{:?}", p.os().slices);
+    *p.os().slices.keys().next().unwrap()
+}
+
+/// musl's linker maps a library in steps (`map_library`): first the library's whole span,
+/// from the file, without `MAP_FIXED`; then each further segment at its place inside the
+/// span. The first call reserves the span and maps the pages the file has, from the file's
+/// own object (the image's: nothing is copied); what the file does not reach stays empty
+/// for the fixed calls.
+#[test]
+fn file_map_reserves_the_span_and_maps_what_exists() {
+    use Page::{Hole, Shared};
+    let mut p = posix();
+    let fd = open(&mut p, LIBRARY, 0);
+    assert_eq!(fd, 3);
+    // Five pages asked; the file has three (two and a half).
+    let a = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    let lib = slice(&p);
+    assert_eq!(
+        p.os().vm,
+        [
+            Vm::Reserve(a, 5 * PAGE),
+            Vm::Map {
+                object: lib,
+                at: a,
+                offset: 0,
+                len: 3 * PAGE,
+                access: Access::Read,
+                replace: false
+            }
+        ]
+    );
+    assert_eq!(pages(&p, a), [Shared, Shared, Shared, Hole, Hole]);
+    // Nothing was copied: no object made, no byte of the file read.
+    assert!(p.os().objects.is_empty());
+    // The code segment, at its place: the same object's page, to run, in place of the
+    // read-only one. The server is not asked again: the object is the descriptor's.
+    assert_eq!(
+        mmap(
+            &mut p,
+            a + PAGE,
+            PAGE,
+            PROT_RX,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            PAGE
+        ),
+        (a + PAGE) as i64
+    );
+    assert_eq!(
+        p.os().vm[2..],
+        [Vm::Map {
+            object: lib,
+            at: a + PAGE,
+            offset: PAGE,
+            len: PAGE,
+            access: Access::Exec,
+            replace: true
+        }]
+    );
+    assert_eq!(p.os().asked, 1);
+    // The zero pages after the data: a fresh object, fixed, in the empty part.
+    assert_eq!(
+        mmap(
+            &mut p,
+            a + 3 * PAGE,
+            2 * PAGE,
+            PROT_RW,
+            MAP_PRIVATE | MAP_FIXED | MAP_ANON,
+            NO_FD,
+            0
+        ),
+        (a + 3 * PAGE) as i64
+    );
+    let zero = *p.os().objects.keys().next().unwrap();
+    assert_eq!(
+        p.os().vm[3..],
+        [
+            Vm::Object(zero, 2 * PAGE),
+            Vm::Map {
+                object: zero,
+                at: a + 3 * PAGE,
+                offset: 0,
+                len: 2 * PAGE,
+                access: Access::Write,
+                replace: true
+            }
+        ]
+    );
+    // Its handle is closed: the mapping keeps the object.
+    assert_eq!(p.os().closed, [zero]);
+    assert_eq!(
+        pages(&p, a),
+        [Shared, Shared, Shared, Page::Private, Page::Private]
+    );
+    // From an offset: the file's pages from there on.
+    let b = mmap(&mut p, 0, 4 * PAGE, PROT_READ, MAP_PRIVATE, fd, PAGE) as u64;
+    assert_eq!(
+        p.os().vm[5..],
+        [
+            Vm::Reserve(b, 4 * PAGE),
+            Vm::Map {
+                object: lib,
+                at: b,
+                offset: PAGE,
+                len: 2 * PAGE,
+                access: Access::Read,
+                replace: false
+            }
+        ]
+    );
+    assert_eq!(pages(&p, b), [Shared, Shared, Hole, Hole]);
+    // A length inside a page is its whole page; an offset past the file maps nothing.
+    let c = mmap(&mut p, 0, 100, PROT_READ, MAP_SHARED, fd, 2 * PAGE) as u64;
+    assert_eq!(pages(&p, c), [Shared]);
+    let d = mmap(&mut p, 0, 2 * PAGE, PROT_READ, MAP_PRIVATE, fd, 8 * PAGE) as u64;
+    assert_eq!(p.os().vm[9..], [Vm::Reserve(d, 2 * PAGE)]);
+    assert_eq!(pages(&p, d), [Hole, Hole]);
+    // An offset inside a page, a length of nothing: Linux's `EINVAL`, and nothing asked.
+    let asked = p.os().vm.len();
+    assert_eq!(
+        mmap(&mut p, 0, PAGE, PROT_READ, MAP_PRIVATE, fd, 8),
+        err(EINVAL)
+    );
+    assert_eq!(
+        mmap(&mut p, 0, 0, PROT_READ, MAP_PRIVATE, fd, 0),
+        err(EINVAL)
+    );
+    assert_eq!(p.os().vm.len(), asked);
+    // An empty file of the image has no object: a span with nothing in it.
+    let empty = open(&mut p, "/sys/etc/empty", 0);
+    let e = mmap(&mut p, 0, PAGE, PROT_RX, MAP_PRIVATE, empty, 0) as u64;
+    assert_eq!(p.os().vm[asked..], [Vm::Reserve(e, PAGE)]);
+    assert_eq!(pages(&p, e), [Hole]);
+    // Closing the descriptor closes its connection and its object's handle; the mappings
+    // stay (they keep the object), and nothing is unmapped.
+    let before = p.os().vm.len();
+    assert_eq!(call(&mut p, nr::CLOSE, &[fd as u64]), 0);
+    assert_eq!(p.os().closed[1..], [101, lib]);
+    assert_eq!(p.os().vm.len(), before);
+    assert_eq!(pages(&p, b), [Shared, Shared, Hole, Hole]);
+    // The address allocator refusing the span is `ENOMEM`, and a mapping the kernel refuses
+    // gives the span back.
+    let fd = open(&mut p, LIBRARY, 0);
+    p.os_mut().refuse_vm = Some(ENOMEM);
+    assert_eq!(
+        mmap(&mut p, 0, PAGE, PROT_READ, MAP_PRIVATE, fd, 0),
+        err(ENOMEM)
+    );
+    assert_eq!(p.os().vm.len(), before);
+}
+
+/// Review Focus 4: a fixed mapping goes only where this process reserved a span itself, a
+/// whole range inside one reservation. Anywhere else (the program, `libc.so`, the stack,
+/// the allocator's memory, addresses nobody has) it is `EINVAL`, and nothing reaches the
+/// system: no page is replaced, no object made, no server asked.
+#[test]
+fn fixed_only_inside_a_reservation() {
+    let mut p = posix();
+    let fd = open(&mut p, LIBRARY, 0);
+    let anon = mmap(
+        &mut p,
+        0,
+        4 * PAGE,
+        PROT_RW,
+        MAP_PRIVATE | MAP_ANON,
+        NO_FD,
+        0,
+    ) as u64;
+    let a = mmap(&mut p, 0, 2 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    let b = mmap(&mut p, 0, 2 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    // The two reservations lie next to each other.
+    assert_eq!(b, a + 2 * PAGE);
+    let second = open(&mut p, LIBRARY, 0);
+    let (vm, asked, objects) = (p.os().vm.clone(), p.os().asked, p.os().objects.len());
+    let fixed_anon = MAP_PRIVATE | MAP_FIXED | MAP_ANON;
+    for (addr, len) in [
+        // Outside any: the program's own image, the stack's zone, nothing at all.
+        (0x0000_0400_0000_0000, PAGE),
+        (0x0000_7fff_ffff_0000, PAGE),
+        (PAGE, PAGE),
+        // Over an anonymous `mmap`, which is no reservation: whole, a part, its edge.
+        (anon, 4 * PAGE),
+        (anon + PAGE, PAGE),
+        (anon + 3 * PAGE, 2 * PAGE),
+        // Across two reservations, though every address is reserved.
+        (a + PAGE, 2 * PAGE),
+        (a, 4 * PAGE),
+        // Past the end of one, and from before its start.
+        (b + PAGE, 2 * PAGE),
+        (anon + 3 * PAGE, 3 * PAGE),
+        // Inside a page, or so long it wraps.
+        (a + 8, PAGE),
+        (a, u64::MAX - PAGE),
+    ] {
+        for (prot, flags, fd) in [
+            (PROT_RW, fixed_anon, NO_FD),
+            (PROT_NONE, fixed_anon, NO_FD),
+            (PROT_READ, MAP_PRIVATE | MAP_FIXED, second),
+            (PROT_RX, MAP_PRIVATE | MAP_FIXED, second),
+            (PROT_RW, MAP_PRIVATE | MAP_FIXED, second),
+            (PROT_READ, MAP_SHARED | MAP_FIXED, fd),
+        ] {
+            assert_eq!(
+                mmap(&mut p, addr, len, prot, flags, fd, 0),
+                err(EINVAL),
+                "{addr:#x} {len:#x} prot {prot} flags {flags:#x}"
+            );
+        }
+    }
+    // `MAP_FIXED_NOREPLACE` is not known: refused, inside a reservation too.
+    assert_eq!(
+        mmap(
+            &mut p,
+            a,
+            PAGE,
+            PROT_RW,
+            MAP_PRIVATE | MAP_ANON | 0x10_0000,
+            NO_FD,
+            0
+        ),
+        err(EINVAL)
+    );
+    assert_eq!(p.os().vm, vm);
+    assert_eq!((p.os().asked, p.os().objects.len()), (asked, objects));
+    assert!(p.os().unmapped.is_empty() && p.os().protected.is_empty());
+    // Inside one, to its last page: mapped in place of what is there.
+    assert_eq!(
+        mmap(&mut p, a + PAGE, PAGE, PROT_RW, fixed_anon, NO_FD, 0),
+        (a + PAGE) as i64
+    );
+    assert!(matches!(
+        p.os().vm[vm.len()..],
+        [
+            Vm::Object(o, PAGE),
+            Vm::Map { object, at, offset: 0, len: PAGE, access: Access::Write, replace: true }
+        ] if o == object && at == a + PAGE
+    ));
+    assert_eq!(pages(&p, a), [Page::Shared, Page::Private]);
+    // A page a `munmap` took is still the reservation's: a fixed mapping may go there.
+    assert_eq!(call(&mut p, nr::MUNMAP, &[b, PAGE]), 0);
+    assert_eq!(pages(&p, b), [Page::Gone, Page::Shared]);
+    assert_eq!(
+        mmap(
+            &mut p,
+            b,
+            PAGE,
+            PROT_READ,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            PAGE
+        ),
+        b as i64
+    );
+    assert_eq!(pages(&p, b), [Page::Shared, Page::Shared]);
+    // Once the whole reservation is unmapped its addresses are nobody's: `EINVAL` again.
+    assert_eq!(call(&mut p, nr::MUNMAP, &[b, 2 * PAGE]), 0);
+    let vm = p.os().vm.clone();
+    assert_eq!(
+        mmap(&mut p, b, PAGE, PROT_RW, fixed_anon, NO_FD, 0),
+        err(EINVAL)
+    );
+    assert_eq!(p.os().vm, vm);
+}
+
+/// A file mapped to write, privately (a library's data segment): a fresh object of this
+/// process's own with the file's bytes read in. The file's object is not asked for and the
+/// file is never written.
+#[test]
+fn private_writable_file_map_copies() {
+    let mut p = posix();
+    let file = library();
+    for path in [LIBRARY, COPY] {
+        let fd = open(&mut p, path, 0);
+        let seen = p.os().vm.len();
+        let a = mmap(&mut p, 0, 3 * PAGE, PROT_RW, MAP_PRIVATE, fd, 0) as u64;
+        let object = *p.os().objects.keys().next_back().unwrap();
+        assert_eq!(
+            p.os().vm[seen..],
+            [
+                Vm::Reserve(a, 3 * PAGE),
+                Vm::Object(object, 3 * PAGE),
+                Vm::Map {
+                    object,
+                    at: a,
+                    offset: 0,
+                    len: 3 * PAGE,
+                    access: Access::Write,
+                    replace: false
+                }
+            ],
+            "{path}"
+        );
+        // The file's bytes, then zeros to the end of the last page.
+        let mut want = file.clone();
+        want.resize(3 * PAGE as usize, 0);
+        assert_eq!(p.os().objects[&object], want);
+        assert_eq!(p.os().closed.last(), Some(&object));
+        assert_eq!(pages(&p, a), [Page::Private; 3]);
+        // A segment at its place, from an offset: the bytes from there on, replacing what
+        // the first call mapped.
+        let seen = p.os().vm.len();
+        assert_eq!(
+            mmap(
+                &mut p,
+                a + PAGE,
+                2 * PAGE,
+                PROT_RW,
+                MAP_PRIVATE | MAP_FIXED,
+                fd,
+                PAGE
+            ),
+            (a + PAGE) as i64
+        );
+        let object = *p.os().objects.keys().next_back().unwrap();
+        assert_eq!(
+            p.os().vm[seen..],
+            [
+                Vm::Object(object, 2 * PAGE),
+                Vm::Map {
+                    object,
+                    at: a + PAGE,
+                    offset: 0,
+                    len: 2 * PAGE,
+                    access: Access::Write,
+                    replace: true
+                }
+            ]
+        );
+        let mut want = file[PAGE as usize..].to_vec();
+        want.resize(2 * PAGE as usize, 0);
+        assert_eq!(p.os().objects[&object], want);
+        // A length inside a page is its whole page, with the file's bytes (as on Linux).
+        let b = mmap(&mut p, 0, 100, PROT_RW, MAP_PRIVATE, fd, 0) as u64;
+        let object = *p.os().objects.keys().next_back().unwrap();
+        assert_eq!(p.os().objects[&object], file[..PAGE as usize]);
+        assert_eq!(pages(&p, b), [Page::Private]);
+        assert_eq!(call(&mut p, nr::CLOSE, &[fd as u64]), 0);
+    }
+    // No server was asked for a file's object, and neither file changed.
+    assert_eq!(p.os().asked, 0);
+    assert_eq!(
+        (&p.os().files[LIBRARY], &p.os().files[COPY]),
+        (&file, &file)
+    );
+    // A fixed range that passes the file's end (a data segment whose zero part is larger
+    // than a page): the file's pages are mapped, and what was mapped past them is taken
+    // away, as on Linux those pages belong to the new mapping and hold nothing.
+    let fd = open(&mut p, LIBRARY, 0);
+    let a = mmap(&mut p, 0, 6 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    let seen = p.os().vm.len();
+    assert_eq!(
+        mmap(
+            &mut p,
+            a + PAGE,
+            4 * PAGE,
+            PROT_RW,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            2 * PAGE
+        ),
+        (a + PAGE) as i64
+    );
+    let object = *p.os().objects.keys().next_back().unwrap();
+    assert_eq!(
+        p.os().vm[seen..],
+        [
+            Vm::Object(object, PAGE),
+            Vm::Map {
+                object,
+                at: a + PAGE,
+                offset: 0,
+                len: PAGE,
+                access: Access::Write,
+                replace: true
+            },
+            Vm::UnmapHeld(a + 2 * PAGE, 3 * PAGE)
+        ]
+    );
+    use Page::{Hole, Private, Shared};
+    assert_eq!(pages(&p, a), [Shared, Private, Hole, Hole, Hole, Hole]);
+    // A descriptor not open for reading cannot be mapped (Linux's `EACCES`).
+    let wo = open(&mut p, COPY, O_WRONLY);
+    let seen = p.os().vm.len();
+    assert_eq!(
+        mmap(&mut p, 0, PAGE, PROT_RW, MAP_PRIVATE, wo, 0),
+        err(EACCES)
+    );
+    assert_eq!(
+        mmap(&mut p, 0, PAGE, PROT_READ, MAP_PRIVATE, wo, 0),
+        err(EACCES)
+    );
+    assert_eq!(p.os().vm.len(), seen);
+}
+
+/// R1 (invariant P11): executable pages come only from a file of the system image, whose
+/// server hands out the file's object. A file anywhere else (`/tmp`, `/home`, `/boot`) can
+/// be mapped to read, as a private copy that is never writable, and never to run, whatever
+/// its bytes are: a copy of a library in `/tmp` is not loaded.
+#[test]
+fn non_image_file_is_never_executable() {
+    let mut p = posix();
+    for path in [COPY, "/boot/hello"] {
+        let fd = open(&mut p, path, 0);
+        let (seen, asked) = (p.os().vm.len(), p.os().asked);
+        assert_eq!(
+            mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0),
+            err(EACCES),
+            "{path}"
+        );
+        assert_eq!(
+            mmap(&mut p, 0, 3 * PAGE, PROT_EXEC, MAP_PRIVATE, fd, 0),
+            err(EACCES)
+        );
+        assert_eq!(
+            mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_SHARED, fd, 0),
+            err(EACCES)
+        );
+        // Nothing reserved, nothing made; its server was asked once, and the answer is
+        // the descriptor's.
+        assert_eq!(p.os().vm.len(), seen);
+        assert_eq!(p.os().asked, asked + 1);
+    }
+    // What musl's linker does with a library: the span first, to read (the lowest segment
+    // has no code), then the code segment at its place, to run. The first is a copy; the
+    // second is refused and changes nothing.
+    let fd = open(&mut p, COPY, 0);
+    let seen = p.os().vm.len();
+    let a = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    let object = *p.os().objects.keys().next_back().unwrap();
+    assert_eq!(
+        p.os().vm[seen..],
+        [
+            Vm::Reserve(a, 5 * PAGE),
+            Vm::Object(object, 3 * PAGE),
+            Vm::Map {
+                object,
+                at: a,
+                offset: 0,
+                len: 3 * PAGE,
+                access: Access::Read,
+                replace: false
+            }
+        ]
+    );
+    let mut want = library();
+    want.resize(3 * PAGE as usize, 0);
+    assert_eq!(p.os().objects[&object], want);
+    use Page::{Hole, Lowered};
+    assert_eq!(pages(&p, a), [Lowered, Lowered, Lowered, Hole, Hole]);
+    let seen = p.os().vm.len();
+    assert_eq!(
+        mmap(
+            &mut p,
+            a + PAGE,
+            PAGE,
+            PROT_RX,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            PAGE
+        ),
+        err(EACCES)
+    );
+    // Nor can the copy be made executable or writable afterwards.
+    assert_eq!(call(&mut p, nr::MPROTECT, &[a, PAGE, PROT_RX]), err(EACCES));
+    assert_eq!(call(&mut p, nr::MPROTECT, &[a, PAGE, PROT_RW]), err(EACCES));
+    assert_eq!(p.os().vm.len(), seen);
+    assert!(p.os().protected.is_empty());
+    assert_eq!(pages(&p, a), [Lowered, Lowered, Lowered, Hole, Hole]);
+    // The same calls on the file in the image: the code segment is the image's page.
+    let fd = open(&mut p, LIBRARY, 0);
+    let b = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    assert_eq!(
+        mmap(
+            &mut p,
+            b + PAGE,
+            PAGE,
+            PROT_RX,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            PAGE
+        ),
+        (b + PAGE) as i64
+    );
+    assert_eq!(
+        p.os().vm.last(),
+        Some(&Vm::Map {
+            object: slice(&p),
+            at: b + PAGE,
+            offset: PAGE,
+            len: PAGE,
+            access: Access::Exec,
+            replace: true
+        })
+    );
+    // A server's other errors are the call's, and nothing is reserved for them.
+    let stream_like = open(&mut p, "/tmp", 0);
+    assert_eq!(
+        mmap(&mut p, 0, PAGE, PROT_READ, MAP_PRIVATE, stream_like, 0),
+        err(ENODEV)
+    );
+}
+
+/// W^X and the image's files: nothing is ever writable and executable, anonymous memory is
+/// never executable, and a file is never written through a mapping. Each is `EACCES`
+/// before anything is asked of the system.
+#[test]
+fn write_and_execute_refused() {
+    let mut p = posix();
+    let lib = open(&mut p, LIBRARY, 0);
+    let copy = open(&mut p, COPY, O_RDWR);
+    let a = mmap(&mut p, 0, 4 * PAGE, PROT_READ, MAP_PRIVATE, lib, 0) as u64;
+    let anon = mmap(
+        &mut p,
+        0,
+        2 * PAGE,
+        PROT_RW,
+        MAP_PRIVATE | MAP_ANON,
+        NO_FD,
+        0,
+    ) as u64;
+    let (vm, asked) = (p.os().vm.clone(), p.os().asked);
+    let fixed = MAP_PRIVATE | MAP_FIXED;
+    for (addr, prot, flags, fd) in [
+        // A shared mapping of a file to write: the file would change under everyone.
+        (0, PROT_RW, MAP_SHARED, lib),
+        (0, PROT_RW, MAP_SHARED, copy),
+        (0, PROT_WRITE, MAP_SHARED, copy),
+        (a, PROT_RW, MAP_SHARED | MAP_FIXED, lib),
+        // Writable and executable at once: a file, anonymous memory, at a fixed place.
+        (0, PROT_RW | PROT_EXEC, MAP_PRIVATE, lib),
+        (0, PROT_WRITE | PROT_EXEC, MAP_PRIVATE, copy),
+        (0, PROT_RW | PROT_EXEC, MAP_PRIVATE | MAP_ANON, NO_FD),
+        (a, PROT_RW | PROT_EXEC, fixed, lib),
+        (a, PROT_RW | PROT_EXEC, fixed | MAP_ANON, NO_FD),
+        // Anonymous memory to run: it was writable, or will be.
+        (0, PROT_RX, MAP_PRIVATE | MAP_ANON, NO_FD),
+        (0, PROT_EXEC, MAP_SHARED | MAP_ANON, NO_FD),
+        (a + PAGE, PROT_RX, fixed | MAP_ANON, NO_FD),
+    ] {
+        assert_eq!(
+            mmap(&mut p, addr, PAGE, prot, flags, fd, 0),
+            err(EACCES),
+            "{addr:#x} prot {prot} flags {flags:#x} fd {fd}"
+        );
+    }
+    // `mprotect` to run, on anything: a library's code, its data, anonymous memory, the
+    // program's own; and musl's answer to a library with text relocations (read, write and
+    // run at once).
+    for addr in [a, a + PAGE, anon, 0x0000_0400_0000_0000] {
+        for prot in [PROT_RX, PROT_EXEC, PROT_RW | PROT_EXEC] {
+            assert_eq!(call(&mut p, nr::MPROTECT, &[addr, PAGE, prot]), err(EACCES));
+        }
+    }
+    assert_eq!(p.os().vm, vm);
+    assert_eq!(p.os().asked, asked);
+    assert!(p.os().protected.is_empty());
+    // What is not a file that can be mapped: a closed number, a stream, a directory,
+    // `/dev/null`; and a call that says neither shared nor private.
+    let dir = open(&mut p, "/tmp", 0);
+    let null = open(&mut p, "/dev/null", O_RDWR);
+    assert_eq!(
+        mmap(&mut p, 0, PAGE, PROT_READ, MAP_PRIVATE, 77, 0),
+        err(EBADF)
+    );
+    assert_eq!(
+        mmap(&mut p, 0, PAGE, PROT_READ, MAP_PRIVATE, NO_FD, 0),
+        err(EBADF)
+    );
+    for fd in [0, 1, dir, null] {
+        assert_eq!(
+            mmap(&mut p, 0, PAGE, PROT_READ, MAP_PRIVATE, fd, 0),
+            err(ENODEV),
+            "{fd}"
+        );
+    }
+    assert_eq!(mmap(&mut p, 0, PAGE, PROT_READ, 0, lib, 0), err(EINVAL));
+    assert_eq!(
+        mmap(&mut p, 0, PAGE, PROT_RW, MAP_ANON, NO_FD, 0),
+        err(EINVAL)
+    );
+    assert_eq!(
+        mmap(
+            &mut p,
+            0,
+            PAGE,
+            PROT_RW,
+            MAP_SHARED | MAP_PRIVATE | MAP_ANON,
+            NO_FD,
+            0
+        ),
+        err(EINVAL)
+    );
+    assert_eq!(p.os().vm, vm);
+}
+
+/// `mprotect(PROT_READ)` takes write away for good (the kernel's `vm_protect`): musl's
+/// linker does it to a library's RELRO run, and to the program's own. The range is
+/// remembered, and asking for write there again is `EACCES` (never a silent 0: the page
+/// stays read-only whatever is answered, and a program told otherwise would fault).
+#[test]
+fn mprotect_read_is_final() {
+    let mut p = posix();
+    let fd = open(&mut p, LIBRARY, 0);
+    // A library: its span, then its data segment as a private copy.
+    let a = mmap(&mut p, 0, 4 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    assert_eq!(
+        mmap(
+            &mut p,
+            a + PAGE,
+            3 * PAGE,
+            PROT_RW,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            0
+        ),
+        (a + PAGE) as i64
+    );
+    use Page::{Lowered, Private, Shared};
+    assert_eq!(pages(&p, a), [Shared, Private, Private, Private]);
+    // Its RELRO run: the data segment's first page.
+    assert_eq!(call(&mut p, nr::MPROTECT, &[a + PAGE, PAGE, PROT_READ]), 0);
+    assert_eq!(p.os().protected, [(a + PAGE, PAGE)]);
+    assert_eq!(pages(&p, a), [Shared, Lowered, Private, Private]);
+    for (addr, len) in [
+        (a + PAGE, PAGE),
+        (a, 2 * PAGE),
+        (a + PAGE, 3 * PAGE),
+        (a, 4 * PAGE),
+    ] {
+        for prot in [PROT_RW, PROT_WRITE] {
+            assert_eq!(call(&mut p, nr::MPROTECT, &[addr, len, prot]), err(EACCES));
+        }
+    }
+    // The data after it is as writable as it was.
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[a + 2 * PAGE, 2 * PAGE, PROT_RW]),
+        0
+    );
+    // A file's shared page (a library's code, its constants) was never writable: write is
+    // refused there without a `PROT_READ` first.
+    assert_eq!(call(&mut p, nr::MPROTECT, &[a, PAGE, PROT_RW]), err(EACCES));
+    // The program's own RELRO, which is no mapping of this library's: the same.
+    let relro = 0x0000_0400_0000_3000u64;
+    assert_eq!(call(&mut p, nr::MPROTECT, &[relro, 0x1001, PROT_READ]), 0);
+    assert_eq!(p.os().protected[1], (relro, 0x2000));
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[relro + PAGE, PAGE, PROT_RW]),
+        err(EACCES)
+    );
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[relro - PAGE, 2 * PAGE, PROT_RW]),
+        err(EACCES)
+    );
+    // Beside it nothing is known, and nothing refused.
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[relro + 2 * PAGE, PAGE, PROT_RW]),
+        0
+    );
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[relro - PAGE, PAGE, PROT_RW]),
+        0
+    );
+    // Anonymous memory too.
+    let anon = mmap(
+        &mut p,
+        0,
+        3 * PAGE,
+        PROT_RW,
+        MAP_PRIVATE | MAP_ANON,
+        NO_FD,
+        0,
+    ) as u64;
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[anon + PAGE, PAGE, PROT_READ]),
+        0
+    );
+    assert_eq!(p.os().protected[2], (anon + PAGE, PAGE));
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[anon, 3 * PAGE, PROT_RW]),
+        err(EACCES)
+    );
+    assert_eq!(call(&mut p, nr::MPROTECT, &[anon, PAGE, PROT_RW]), 0);
+    // Until the page is unmapped: its address may then be a new mapping's.
+    assert_eq!(call(&mut p, nr::MUNMAP, &[anon + PAGE, PAGE]), 0);
+    assert_eq!(call(&mut p, nr::MPROTECT, &[anon, 3 * PAGE, PROT_RW]), 0);
+    // And a page of a reservation is new again when something is mapped over it.
+    assert_eq!(
+        mmap(
+            &mut p,
+            a + PAGE,
+            PAGE,
+            PROT_RW,
+            MAP_PRIVATE | MAP_FIXED | MAP_ANON,
+            NO_FD,
+            0
+        ),
+        (a + PAGE) as i64
+    );
+    assert_eq!(call(&mut p, nr::MPROTECT, &[a + PAGE, PAGE, PROT_RW]), 0);
+    // What the kernel refuses is refused (musl then ends the start), and not remembered.
+    let asked = p.os().protected.len();
+    p.os_mut().refuse_protect = Some(EINVAL);
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[a + 2 * PAGE, PAGE, PROT_READ]),
+        err(EINVAL)
+    );
+    assert_eq!(p.os().protected.len(), asked + 1);
+    p.os_mut().refuse_protect = None;
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[a + 2 * PAGE, PAGE, PROT_RW]),
+        0
+    );
+    assert_eq!(pages(&p, a), [Shared, Private, Private, Private]);
+    // A static program's start lowers its RELRO itself, before this library has any state
+    // (`_start`), and tells it: write is refused there as well.
+    let own = 0x0000_0400_0010_0000u64;
+    p.note_lowered(own, 2 * PAGE);
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[own + PAGE, PAGE, PROT_RW]),
+        err(EACCES)
+    );
+    assert_eq!(p.os().protected.len(), asked + 1);
+}
+
+/// musl's allocator maps memory with `PROT_NONE` and asks for read and write as it uses
+/// it, and takes both away again from memory it gives up. Anonymous memory is read-write
+/// whatever was asked, so both calls are answered 0 and nothing reaches the kernel; the
+/// same for any memory nothing is known about.
+#[test]
+fn mprotect_none_and_back_changes_nothing() {
+    let mut p = posix();
+    let a = mmap(
+        &mut p,
+        0,
+        8 * PAGE,
+        PROT_NONE,
+        MAP_PRIVATE | MAP_ANON,
+        NO_FD,
+        0,
+    ) as u64;
+    assert_eq!(p.os().vm, [Vm::Anon(a, 8 * PAGE)]);
+    for (addr, len, prot) in [
+        (a, PAGE, PROT_RW),
+        (a + PAGE, 3 * PAGE, PROT_RW),
+        (a + PAGE, 3 * PAGE, PROT_NONE),
+        (a, 8 * PAGE, PROT_NONE),
+        (a, 8 * PAGE, PROT_RW),
+        (a + 7 * PAGE, PAGE, PROT_WRITE),
+    ] {
+        assert_eq!(
+            call(&mut p, nr::MPROTECT, &[addr, len, prot]),
+            0,
+            "{addr:#x} {prot}"
+        );
+    }
+    // A library's writable data, and memory that is no mapping of this library's.
+    let fd = open(&mut p, LIBRARY, 0);
+    let b = mmap(&mut p, 0, 2 * PAGE, PROT_RW, MAP_PRIVATE, fd, 0) as u64;
+    for addr in [b, 0x0000_0400_0000_3000] {
+        for prot in [PROT_NONE, PROT_RW, PROT_NONE, PROT_RW] {
+            assert_eq!(call(&mut p, nr::MPROTECT, &[addr, PAGE, prot]), 0);
+        }
+    }
+    assert!(p.os().protected.is_empty());
+    assert_eq!(p.os().vm.len(), 4);
+    assert_eq!(pages(&p, b), [Page::Private, Page::Private]);
+    // The usual checks still hold: an address inside a page, a range past the end of
+    // memory, a length of nothing.
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[a + 8, PAGE, PROT_RW]),
+        err(EINVAL)
+    );
+    assert_eq!(
+        call(
+            &mut p,
+            nr::MPROTECT,
+            &[u64::MAX - 0xfff, 2 * PAGE, PROT_NONE]
+        ),
+        err(ENOMEM)
+    );
+    assert_eq!(call(&mut p, nr::MPROTECT, &[a, 0, PROT_RW | PROT_EXEC]), 0);
+}
+
+/// `pread64` (Linux 17) reads a file at an offset of the call's and leaves the
+/// descriptor's own where it was: musl's linker reads a library's program headers so when
+/// they lie past what it read first.
+#[test]
+fn pread_does_not_move_the_offset() {
+    let mut p = posix();
+    assert_eq!(nr::PREAD64, 17);
+    let fd = open(&mut p, "/boot/hello", 0) as u64;
+    let mut buf = [0u8; 64];
+    let at = buf.as_mut_ptr() as u64;
+    assert_eq!(call(&mut p, nr::READ, &[fd, at, 5]), 5);
+    assert_eq!(&buf[..5], b"hello");
+    assert_eq!(call(&mut p, nr::PREAD64, &[fd, at, 4, 7]), 4);
+    assert_eq!(&buf[..4], b"file");
+    // The whole file, though the server answers four bytes a request.
+    assert_eq!(call(&mut p, nr::PREAD64, &[fd, at, 64, 0]), 12);
+    assert_eq!(&buf[..12], b"hello, file\n");
+    // At and past the end: nothing.
+    assert_eq!(call(&mut p, nr::PREAD64, &[fd, at, 64, 12]), 0);
+    assert_eq!(call(&mut p, nr::PREAD64, &[fd, at, 64, 1 << 40]), 0);
+    assert_eq!(call(&mut p, nr::PREAD64, &[fd, at, 0, 3]), 0);
+    // `read` goes on where it was.
+    assert_eq!(call(&mut p, nr::READ, &[fd, at, 3]), 3);
+    assert_eq!(&buf[..3], b", f");
+    assert_eq!(call(&mut p, nr::LSEEK, &[fd, 0, 1]), 8);
+    // A negative offset; a stream (no place to read at); a directory; a file not open for
+    // reading; `/dev/null`; a closed number; a null buffer.
+    assert_eq!(
+        call(&mut p, nr::PREAD64, &[fd, at, 4, (-1i64) as u64]),
+        err(EINVAL)
+    );
+    assert_eq!(call(&mut p, nr::PREAD64, &[0, at, 4, 0]), err(ESPIPE));
+    let dir = open(&mut p, "/tmp", 0) as u64;
+    assert_eq!(call(&mut p, nr::PREAD64, &[dir, at, 4, 0]), err(EISDIR));
+    let wo = open(&mut p, "/boot/hello", O_WRONLY) as u64;
+    assert_eq!(call(&mut p, nr::PREAD64, &[wo, at, 4, 0]), err(EBADF));
+    let null = open(&mut p, "/dev/null", 0) as u64;
+    assert_eq!(call(&mut p, nr::PREAD64, &[null, at, 4, 0]), 0);
+    assert_eq!(call(&mut p, nr::PREAD64, &[99, at, 4, 0]), err(EBADF));
+    assert_eq!(call(&mut p, nr::PREAD64, &[fd, 0, 4, 0]), err(EFAULT));
+    assert_eq!(stderr(&p), "");
+}
+
+/// A `struct pollfd` array (`{ int fd; short events; short revents; }`) for `fds`.
+fn pollfds(fds: &[(i32, i16)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &(fd, events) in fds {
+        out.extend_from_slice(&fd.to_le_bytes());
+        out.extend_from_slice(&events.to_le_bytes());
+        // What was there before the call.
+        out.extend_from_slice(&0x7777i16.to_le_bytes());
+    }
+    out
+}
+
+/// The `revents` of each entry.
+fn revents(fds: &[u8]) -> Vec<i16> {
+    fds.chunks(8)
+        .map(|f| i16::from_le_bytes([f[6], f[7]]))
+        .collect()
+}
+
+const POLLIN: i16 = 1;
+const POLLOUT: i16 = 4;
+const POLLNVAL: i16 = 0x20;
+
+/// `poll` (Linux 7) with a timeout of 0: no waiting, and no knowledge of what a descriptor
+/// has ready, so an open descriptor answers the events asked for and a closed number
+/// answers `POLLNVAL`. That is what musl's start asks of it: a program started with more
+/// authority than its asker checks that descriptors 0–2 are open (`poll` with no events),
+/// and opens `/dev/null` on each that is not.
+#[test]
+fn poll_reports_closed_descriptors() {
+    let mut p = posix();
+    assert_eq!(nr::POLL, 7);
+    // musl's check (`__init_libc`): three entries, no events. All open: 0 ready.
+    let mut fds = pollfds(&[(0, 0), (1, 0), (2, 0)]);
+    assert_eq!(call(&mut p, nr::POLL, &[fds.as_mut_ptr() as u64, 3, 0]), 0);
+    assert_eq!(revents(&fds), [0, 0, 0]);
+    // Descriptor 1 closed: one entry answers, with `POLLNVAL`.
+    assert_eq!(call(&mut p, nr::CLOSE, &[1]), 0);
+    let mut fds = pollfds(&[(0, 0), (1, 0), (2, 0)]);
+    assert_eq!(call(&mut p, nr::POLL, &[fds.as_mut_ptr() as u64, 3, 0]), 1);
+    assert_eq!(revents(&fds), [0, POLLNVAL, 0]);
+    // musl then opens `/dev/null`, which takes the lowest free number: the closed one.
+    assert_eq!(open(&mut p, "/dev/null", O_RDWR), 1);
+    let mut fds = pollfds(&[(0, 0), (1, 0), (2, 0)]);
+    assert_eq!(call(&mut p, nr::POLL, &[fds.as_mut_ptr() as u64, 3, 0]), 0);
+    assert_eq!(revents(&fds), [0, 0, 0]);
+    // Events asked of open descriptors are answered as asked; a negative number is
+    // skipped (Linux's rule); a number never opened is `POLLNVAL` whatever was asked.
+    let file = open(&mut p, "/boot/hello", 0) as i32;
+    let mut fds = pollfds(&[
+        (0, POLLIN),
+        (2, POLLOUT),
+        (file, POLLIN | POLLOUT),
+        (-1, POLLIN),
+        (40, POLLIN),
+        (2000, 0),
+    ]);
+    assert_eq!(call(&mut p, nr::POLL, &[fds.as_mut_ptr() as u64, 6, 0]), 5);
+    assert_eq!(
+        revents(&fds),
+        [POLLIN, POLLOUT, POLLIN | POLLOUT, 0, POLLNVAL, POLLNVAL]
+    );
+    // The descriptor numbers and the events asked are left as they were.
+    assert_eq!(fds[..6], pollfds(&[(0, POLLIN)])[..6]);
+    // No entries: nothing ready, and no pointer read. A null array with entries, and more
+    // entries than a process has descriptors: Linux's errors.
+    assert_eq!(call(&mut p, nr::POLL, &[0, 0, 0]), 0);
+    assert_eq!(call(&mut p, nr::POLL, &[0, 2, 0]), err(EFAULT));
+    assert_eq!(
+        call(&mut p, nr::POLL, &[fds.as_mut_ptr() as u64, 1 << 20, 0]),
+        err(EINVAL)
+    );
+    assert_eq!(stderr(&p), "");
+}
+
+/// `poll` cannot wait yet (waiting on several descriptors is phase 13's): any timeout but
+/// 0 is `ENOSYS`, never an answer that would look like "nothing came in time", and the
+/// array is not touched.
+#[test]
+fn poll_with_a_timeout_is_enosys() {
+    let mut p = posix();
+    for timeout in [1i64, 100, -1, i64::from(i32::MAX)] {
+        let mut fds = pollfds(&[(0, POLLIN), (9, POLLIN)]);
+        assert_eq!(
+            call(
+                &mut p,
+                nr::POLL,
+                &[fds.as_mut_ptr() as u64, 2, timeout as u64]
+            ),
+            err(ENOSYS),
+            "{timeout}"
+        );
+        assert_eq!(revents(&fds), [0x7777, 0x7777]);
+    }
+    // The timeout is a C `int`: what lies above its 32 bits is not read.
+    let mut fds = pollfds(&[(0, POLLIN)]);
+    assert_eq!(
+        call(&mut p, nr::POLL, &[fds.as_mut_ptr() as u64, 1, 1 << 32]),
+        1
+    );
+    // A known call that cannot be done, not an unknown one: nothing on stderr.
+    assert_eq!(stderr(&p), "");
+}
+
+/// `/dev/null` is answered here, with no server behind it: reads are at the end, writes
+/// take everything, `fstat` says a character device. It takes a descriptor number like any
+/// other and holds no handle.
+#[test]
+fn dev_null_reads_empty_and_swallows() {
+    let mut p = posix();
+    let fd = open(&mut p, "/dev/null", O_RDWR);
+    assert_eq!(fd, 3);
+    // No server was asked, and no connection is open.
+    assert!(p.os().conns.is_empty());
+    assert_eq!(p.fds().get(3), Some(&Fd::Null));
+    let fd = fd as u64;
+    let mut buf = [0x55u8; 16];
+    assert_eq!(
+        call(&mut p, nr::READ, &[fd, buf.as_mut_ptr() as u64, 16]),
+        0
+    );
+    assert_eq!(buf, [0x55; 16]);
+    assert_eq!(call(&mut p, nr::WRITE, &[fd, buf.as_ptr() as u64, 16]), 16);
+    let iov = [(buf.as_ptr() as u64, 10u64), (buf.as_ptr() as u64, 6)];
+    assert_eq!(call(&mut p, nr::WRITEV, &[fd, ptr(&iov), 2]), 16);
+    assert_eq!(call(&mut p, nr::READV, &[fd, ptr(&iov), 2]), 0);
+    // A character device, (1, 3) as on Linux, for anyone to read and write; no file.
+    let mut st = [0u8; 144];
+    assert_eq!(call(&mut p, nr::FSTAT, &[fd, st.as_mut_ptr() as u64]), 0);
+    assert_eq!(u32_at(&st, 24), 0o020666);
+    assert_eq!(u64_at(&st, 40), 0x103);
+    assert_eq!((u64_at(&st, 0), u64_at(&st, 8), u64_at(&st, 48)), (0, 0, 0));
+    let mut by_path = [0u8; 144];
+    let path = CString::new("/dev/null").unwrap();
+    assert_eq!(
+        call(
+            &mut p,
+            nr::STAT,
+            &[path.as_ptr() as u64, by_path.as_mut_ptr() as u64]
+        ),
+        0
+    );
+    assert_eq!(by_path, st);
+    assert_eq!(call(&mut p, nr::ACCESS, &[path.as_ptr() as u64, 6]), 0);
+    // Seeking stays at 0; its flags are read-write; it is no terminal.
+    assert_eq!(call(&mut p, nr::LSEEK, &[fd, 100, 0]), 0);
+    assert_eq!(call(&mut p, nr::FCNTL, &[fd, 3]), 2);
+    let mut ws = [0u8; 8];
+    assert_eq!(
+        call(&mut p, nr::IOCTL, &[fd, 0x5413, ws.as_mut_ptr() as u64]),
+        err(ENOTTY)
+    );
+    // Reached by any path that names it; a directory it is not.
+    assert_eq!(open(&mut p, "../dev/./null", 0), 4);
+    assert_eq!(open(&mut p, "/dev/null", 0o200000), err(ENOTDIR));
+    assert_eq!(open(&mut p, "/dev/null/x", 0), err(ENOENT));
+    // Closing it closes no handle and frees the number.
+    assert_eq!(call(&mut p, nr::CLOSE, &[fd]), 0);
+    assert_eq!(call(&mut p, nr::CLOSE, &[4]), 0);
+    assert!(p.os().closed.is_empty());
+    assert_eq!(
+        call(&mut p, nr::READ, &[fd, buf.as_mut_ptr() as u64, 16]),
+        err(EBADF)
+    );
+    assert_eq!(open(&mut p, "/boot/hello", 0), 3);
+    assert_eq!(stderr(&p), "");
+}
+
+/// What musl's linker does with `st_dev` and `st_ino` (`load_library`): after opening a
+/// library it `fstat`s the descriptor and takes a library already loaded with the same
+/// pair for the same file, loading nothing twice. So one file reached by two opens has one
+/// pair, two files have two, and a file's pair is never all zeros (the linker's own entry
+/// and the program's have zeros there: a library must not look like them).
+#[test]
+fn stat_ids_reach_st_dev_and_st_ino() {
+    let mut p = posix();
+    let ids = |p: &mut Posix<Fake>, fd: i64| {
+        let mut st = [0u8; 144];
+        assert_eq!(call(p, nr::FSTAT, &[fd as u64, st.as_mut_ptr() as u64]), 0);
+        (u64_at(&st, 0), u64_at(&st, 8))
+    };
+    // `dlopen("libgreet.so")` finds it through the search path; `dlopen` with the full
+    // path opens the same file again.
+    let by_search = open(&mut p, LIBRARY, 0);
+    let by_path = open(&mut p, "/sys/lib/../lib/libgreet.so", 0);
+    assert_ne!(by_search, by_path);
+    let first = ids(&mut p, by_search);
+    assert_eq!(first, (SERVICE_ID, 100 + LIBRARY.len() as u64));
+    assert_eq!(ids(&mut p, by_path), first);
+    assert!(first.0 != 0 && first.1 != 0);
+    // Mapping it changes nothing of that.
+    let a = mmap(&mut p, 0, 3 * PAGE, PROT_READ, MAP_PRIVATE, by_search, 0);
+    assert!(a > 0, "{a}");
+    assert_eq!(ids(&mut p, by_search), first);
+    // Another file, with the same bytes even: another pair.
+    let copy = open(&mut p, COPY, 0);
+    let other = ids(&mut p, copy);
+    assert_ne!(other, first);
+    assert_eq!(other, (SERVICE_ID, 100 + COPY.len() as u64));
+    // What is no file has no pair: a stream, `/dev/null`.
+    let null = open(&mut p, "/dev/null", 0);
+    assert_eq!(ids(&mut p, 1), (0, 0));
+    assert_eq!(ids(&mut p, null), (0, 0));
+}
+
+/// musl unmaps a library it could not load with one `munmap` of its whole span
+/// (`unmap_library`). The pages go where they are, and the span's addresses go back to the
+/// allocator only when no page of it is left: until then nothing else can be placed
+/// between a library's segments.
+#[test]
+fn unmapping_a_reservation_frees_its_addresses() {
+    let mut p = posix();
+    let fd = open(&mut p, LIBRARY, 0);
+    let a = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    let seen = p.os().vm.len();
+    // The whole span at once: one unmap, then the addresses.
+    assert_eq!(call(&mut p, nr::MUNMAP, &[a, 5 * PAGE]), 0);
+    assert_eq!(
+        p.os().vm[seen..],
+        [Vm::UnmapHeld(a, 5 * PAGE), Vm::Release(a, 5 * PAGE)]
+    );
+    assert!(p.mappings().reservations().is_empty());
+    // Again: no error (as on Linux), and nothing asked.
+    assert_eq!(call(&mut p, nr::MUNMAP, &[a, 5 * PAGE]), 0);
+    assert_eq!(p.os().vm.len(), seen + 2);
+    // Part by part: each part is unmapped in place, and nothing goes back before the last.
+    let b = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    let seen = p.os().vm.len();
+    assert_eq!(call(&mut p, nr::MUNMAP, &[b + PAGE, PAGE]), 0);
+    assert_eq!(p.os().vm[seen..], [Vm::UnmapHeld(b + PAGE, PAGE)]);
+    use Page::{Gone, Hole, Shared};
+    assert_eq!(pages(&p, b), [Shared, Gone, Shared, Hole, Hole]);
+    // The part the file never reached holds nothing: marked, not unmapped.
+    assert_eq!(call(&mut p, nr::MUNMAP, &[b + 3 * PAGE, 2 * PAGE]), 0);
+    assert_eq!(p.os().vm.len(), seen + 1);
+    assert_eq!(pages(&p, b), [Shared, Gone, Shared, Gone, Gone]);
+    // A refusal (the kernel has no room for a record) leaves everything as it was.
+    p.os_mut().refuse_vm = Some(ENOMEM);
+    assert_eq!(call(&mut p, nr::MUNMAP, &[b, PAGE]), err(ENOMEM));
+    assert_eq!(pages(&p, b), [Shared, Gone, Shared, Gone, Gone]);
+    p.os_mut().refuse_vm = None;
+    assert_eq!(call(&mut p, nr::MUNMAP, &[b, PAGE]), 0);
+    assert_eq!(p.os().vm[seen + 1..], [Vm::UnmapHeld(b, PAGE)]);
+    // The last page: now the span goes back, whole.
+    assert_eq!(call(&mut p, nr::MUNMAP, &[b + 2 * PAGE, PAGE]), 0);
+    assert_eq!(
+        p.os().vm[seen + 2..],
+        [Vm::UnmapHeld(b + 2 * PAGE, PAGE), Vm::Release(b, 5 * PAGE)]
+    );
+    assert!(p.mappings().reservations().is_empty());
+    // None of this went the anonymous way (which gives addresses back page by page).
+    assert!(p.os().unmapped.is_empty());
+}
+
+/// The start-up flags of a marked start.
+const MARKED: u8 = sumi_proto::startup::FLAG_SECURE;
+
+/// A process started in `cwd` with `flags` in its start-up message, with the handle `sys`
+/// or without it, and streams 10 to 12 as descriptors 0 to 2.
+fn started(cwd: &str, flags: u8, has_sys: bool) -> Posix<Fake> {
+    let mut fake = Fake::new();
+    fake.has_sys = has_sys;
+    let mut p = Posix::new(fake, cwd.as_bytes(), false);
+    p.mark(flags, has_sys);
+    p.fds().insert(Fd::Stream(Handle(10), End::Reader)).unwrap();
+    p.fds().insert(Fd::Stream(Handle(11), End::Writer)).unwrap();
+    p.fds().insert(Fd::Stream(Handle(12), End::Writer)).unwrap();
+    p
+}
+
+/// What `path` holds, read to its end through `open` and `read` (nothing, for a folder);
+/// the descriptor is closed.
+fn contents(p: &mut Posix<Fake>, path: &str) -> Result<Vec<u8>, i64> {
+    let fd = open(p, path, 0);
+    if fd < 0 {
+        return Err(fd);
+    }
+    let mut all = Vec::new();
+    let mut buf = [0u8; 64];
+    loop {
+        let n = call(p, nr::READ, &[fd as u64, buf.as_mut_ptr() as u64, 64]);
+        // A folder opens and is not read.
+        if n == 0 || n == err(EISDIR) {
+            break;
+        }
+        assert!(n > 0, "read {path}: {n}");
+        all.extend_from_slice(&buf[..n as usize]);
+    }
+    assert_eq!(call(p, nr::CLOSE, &[fd as u64]), 0);
+    Ok(all)
+}
+
+/// The path requests the fake has had since `seen` of them.
+fn asked_since(p: &Posix<Fake>, seen: usize) -> Vec<(Road, &str)> {
+    p.os().asks[seen..]
+        .iter()
+        .map(|(road, what)| (*road, what.as_str()))
+        .collect()
+}
+
+/// The auxiliary vector's `AT_SECURE` entries in a dynamic program's vector built for `p`.
+fn at_secure(p: &Posix<Fake>) -> Vec<usize> {
+    use sumi_posix::start::{AT_SECURE, Dynamic, Vector};
+    let mut ehdr = [0u8; 64];
+    ehdr[..4].copy_from_slice(b"\x7fELF");
+    let dynamic = Dynamic::of_program(&ehdr, 0x1000, 0x2000, 0x3000, 1002, 100).unwrap();
+    let v = Vector::build(&[b"p"], &[], [0; 16], None, Some(dynamic), p.secure());
+    // `argc`, one argument, a null, a null, then the pairs.
+    v.words()[4..]
+        .chunks(2)
+        .filter(|pair| pair[0] == AT_SECURE)
+        .map(|pair| pair[1])
+        .collect()
+}
+
+/// Phase 7.7 Task 8 (invariant A8, the second lock): `FLAG_SECURE` in the start-up message
+/// becomes `AT_SECURE = 1` in the vector musl's linker reads, with a `sys` handle or
+/// without one; any other start says 0.
+#[test]
+fn secure_sets_at_secure() {
+    // No flags applied at all, and none set.
+    assert_eq!(at_secure(&posix()), [0]);
+    for has_sys in [false, true] {
+        let unmarked = started("/tmp", 0, has_sys);
+        assert!(!unmarked.secure());
+        assert_eq!(at_secure(&unmarked), [0], "sys: {has_sys}");
+        let marked = started("/tmp", MARKED, has_sys);
+        assert!(marked.secure());
+        assert_eq!(at_secure(&marked), [1], "sys: {has_sys}");
+    }
+    assert_eq!(MARKED, 1);
+}
+
+/// Phase 7.7 Task 8 (invariant A8, the third lock): a marked process takes every path that
+/// is `/sys`, `/bin` or below either, once resolved, through the handle `sys`, as a path
+/// below the image's root, and gets the image's own files, whatever its view shows under
+/// those names. Every other path goes to the view. The decision is made after the path is
+/// resolved against the working directory, which the asker chose too.
+#[test]
+fn secure_opens_the_image_through_sys() {
+    use Road::{Sys, View};
+    // (the working directory, the path the program gives, the road, what is asked there)
+    let cases: &[(&str, &str, Road, &str)] = &[
+        // The brief's four.
+        ("/tmp", "/sys/lib/x", Sys, "lib/x"),
+        ("/tmp", "/bin/x", Sys, "bin/x"),
+        ("/tmp", "/sys", Sys, ""),
+        ("/tmp", "/bin/../bin/x", Sys, "bin/x"),
+        // The image's two names themselves, and spellings of them.
+        ("/tmp", "/bin", Sys, "bin"),
+        ("/tmp", "/sys/", Sys, ""),
+        ("/tmp", "//sys//lib/./x", Sys, "lib/x"),
+        ("/tmp", "/sys/lib/../lib/x", Sys, "lib/x"),
+        ("/tmp", "/sys/bin/x", Sys, "bin/x"),
+        // Climbing into the image, from the root and from the working directory.
+        ("/tmp", "/tmp/../sys/lib/x", Sys, "lib/x"),
+        ("/tmp", "../sys/lib/x", Sys, "lib/x"),
+        ("/tmp", "../bin/x", Sys, "bin/x"),
+        ("/tmp", "/bin/../../../sys/lib/x", Sys, "lib/x"),
+        // A working directory inside the image (pre-flight A12 c): a relative path.
+        ("/sys/lib", "x", Sys, "lib/x"),
+        ("/sys/lib", ".", Sys, "lib"),
+        ("/sys/lib", "..", Sys, ""),
+        ("/sys/lib", "../../bin/x", Sys, "bin/x"),
+        ("/bin", "x", Sys, "bin/x"),
+        ("/sys", "lib/x", Sys, "lib/x"),
+        // Not the image: other folders, names that only start like it, and paths that
+        // climb out of it.
+        ("/tmp", "/tmp/x", View, "/tmp/x"),
+        ("/tmp", "x", View, "/tmp/x"),
+        ("/tmp", "/system/x", View, "/system/x"),
+        ("/tmp", "/sys/../tmp/x", View, "/tmp/x"),
+        ("/tmp", "/bin/../tmp/x", View, "/tmp/x"),
+        ("/sys/lib", "../../tmp/x", View, "/tmp/x"),
+        ("/sys/lib", "../../../../tmp/x", View, "/tmp/x"),
+        ("/bin", "../system/x", View, "/system/x"),
+        ("/sys/lib", "/tmp/x", View, "/tmp/x"),
+    ];
+    for &(cwd, path, road, asked) in cases {
+        let mut p = started(cwd, MARKED, true);
+        let seen = p.os().asks.len();
+        let got = contents(&mut p, path);
+        assert_eq!(asked_since(&p, seen), [(road, asked)], "{path} from {cwd}");
+        // A folder opens; a file holds what its own root holds under that name.
+        if asked.ends_with('x') {
+            let want = if road == Sys { IMAGES } else { VIEWS };
+            assert_eq!(got.as_deref(), Ok(want), "{path} from {cwd}");
+        } else {
+            assert!(got.is_ok(), "{path} from {cwd}: {got:?}");
+        }
+        // `stat`, `access` and `openat` take the same road as `open`.
+        let c = CString::new(path).unwrap();
+        let mut st = [0u8; 144];
+        for (n, args) in [
+            (nr::STAT, [c.as_ptr() as u64, st.as_mut_ptr() as u64, 0]),
+            (nr::ACCESS, [c.as_ptr() as u64, 0, 0]),
+            (nr::OPENAT, [-100i64 as u64, c.as_ptr() as u64, 0]),
+        ] {
+            let seen = p.os().asks.len();
+            assert!(call(&mut p, n, &args) >= 0, "call {n} {path} from {cwd}");
+            assert_eq!(
+                asked_since(&p, seen),
+                [(road, asked)],
+                "call {n} {path} from {cwd}"
+            );
+        }
+    }
+    // Names in the view that are not the image's are never sent to `sys`, and nothing that
+    // is sent there can climb: no leading slash, no `.` or `..`, no empty part (the fake
+    // fails the test on one; said here once more over everything asked).
+    let mut p = started("/sys/lib", MARKED, true);
+    for path in [
+        "/sysx",
+        "/binx/x",
+        "/sys.d/x",
+        "/boot/hello",
+        "/tmp/sys/lib/x",
+        "/tmp/bin/x",
+        "/",
+        "../..",
+        "/sys/../..",
+        "/bin/..",
+    ] {
+        let seen = p.os().asks.len();
+        let _ = open(&mut p, path, 0);
+        let asked = asked_since(&p, seen);
+        assert_eq!(asked.len(), 1, "{path}");
+        assert_eq!(asked[0].0, View, "{path}");
+    }
+    for (road, what) in &p.os().asks {
+        if *road == Sys {
+            assert!(sumi_proto::path::check(what, false).is_ok(), "{what}");
+        }
+    }
+    // `/dev/null` is still answered here, with nothing asked.
+    let seen = p.os().asks.len();
+    assert_eq!(contents(&mut p, "/dev/null"), Ok(Vec::new()));
+    assert_eq!(p.os().asks.len(), seen);
+
+    // The pure rule the routing uses, for every case above and the edges.
+    for (path, below) in [
+        ("/sys", Some("")),
+        ("/sys/lib/x", Some("lib/x")),
+        ("/bin", Some("bin")),
+        ("/bin/x", Some("bin/x")),
+        ("/sys/bin/x", Some("bin/x")),
+        ("/", None),
+        ("/sysx", None),
+        ("/system/x", None),
+        ("/binx", None),
+        ("/bi", None),
+        ("/tmp/sys", None),
+        ("/tmp/bin/x", None),
+        ("/boot/bin/x", None),
+    ] {
+        assert_eq!(image_path(path), below, "{path}");
+    }
+
+    // The requests that change a folder go where its files are opened: to the image's
+    // server through `sys` (which is read-only and refuses them itself: invariant B2).
+    let mut p = started("/tmp", MARKED, true);
+    let (dir, file, gone, other) = (
+        CString::new("/sys/new").unwrap(),
+        CString::new("/bin/x").unwrap(),
+        CString::new("/bin/y").unwrap(),
+        CString::new("/tmp/y").unwrap(),
+    );
+    let seen = p.os().asks.len();
+    assert_eq!(call(&mut p, nr::MKDIR, &[dir.as_ptr() as u64, 0o755]), 0);
+    assert_eq!(asked_since(&p, seen), [(Sys, "mkdir new in ")]);
+    assert_eq!(p.os().made, ["@sys/new"]);
+    let seen = p.os().asks.len();
+    let renamed = call(
+        &mut p,
+        nr::RENAME,
+        &[file.as_ptr() as u64, gone.as_ptr() as u64],
+    );
+    assert_eq!(renamed, 0);
+    assert_eq!(asked_since(&p, seen), [(Sys, "rename x to y in bin")]);
+    let seen = p.os().asks.len();
+    assert_eq!(call(&mut p, nr::UNLINK, &[gone.as_ptr() as u64]), 0);
+    assert_eq!(
+        asked_since(&p, seen),
+        [(Sys, "bin/y"), (Sys, "unlink y in bin")]
+    );
+    // The view's file of that name was not touched by any of it.
+    assert_eq!(p.os().files["/bin/x"], VIEWS);
+    assert!(!p.os().files.contains_key("@sys/bin/x"));
+    assert!(!p.os().files.contains_key("@sys/bin/y"));
+    // Between the image and the view there is no rename: two servers, and neither is asked.
+    let seen = p.os().asks.len();
+    for (from, to) in [(&dir, &other), (&other, &dir)] {
+        let renamed = call(
+            &mut p,
+            nr::RENAME,
+            &[from.as_ptr() as u64, to.as_ptr() as u64],
+        );
+        assert_eq!(renamed, err(EXDEV));
+    }
+    assert_eq!(p.os().asks.len(), seen);
+}
+
+/// Phase 7.7 Task 8 (invariant A8): a marked process that was given no `sys` handle cannot
+/// reach the image at all. Every call on a path at or below `/sys` or `/bin` is `EACCES`,
+/// and the view is not asked about it: it fails closed instead of falling back to the
+/// names its asker chose. Its other paths work as before.
+#[test]
+fn secure_without_sys_fails_closed() {
+    let mut p = started("/sys/lib", MARKED, false);
+    let seen = p.os().asks.len();
+    for path in [
+        "/sys/lib/x",
+        "/bin/x",
+        "/sys",
+        "/bin",
+        "/bin/../bin/x",
+        "/tmp/../sys/lib/x",
+        "x",
+        ".",
+        "../../bin/x",
+        LIBRARY,
+    ] {
+        assert_eq!(open(&mut p, path, 0), err(EACCES), "open {path}");
+        let c = CString::new(path).unwrap();
+        let mut st = [0u8; 144];
+        for (n, args) in [
+            (nr::STAT, [c.as_ptr() as u64, st.as_mut_ptr() as u64, 0]),
+            (nr::ACCESS, [c.as_ptr() as u64, 0, 0]),
+            (nr::OPENAT, [-100i64 as u64, c.as_ptr() as u64, 0]),
+            (nr::MKDIR, [c.as_ptr() as u64, 0o755, 0]),
+            (nr::UNLINK, [c.as_ptr() as u64, 0, 0]),
+            (nr::RENAME, [c.as_ptr() as u64, c.as_ptr() as u64, 0]),
+        ] {
+            assert_eq!(call(&mut p, n, &args), err(EACCES), "call {n} {path}");
+        }
+        // To make a file there is refused the same way.
+        assert_eq!(open(&mut p, path, O_WRONLY | O_CREAT), err(EACCES));
+    }
+    // Nothing was asked of anyone: not of `sys` (there is none), not of the view.
+    assert_eq!(asked_since(&p, seen), []);
+    // A rename into or out of the image is refused before either side is asked.
+    let (inside, outside) = (
+        CString::new("/sys/lib/x").unwrap(),
+        CString::new("/tmp/x").unwrap(),
+    );
+    for (from, to) in [(&inside, &outside), (&outside, &inside)] {
+        let renamed = call(
+            &mut p,
+            nr::RENAME,
+            &[from.as_ptr() as u64, to.as_ptr() as u64],
+        );
+        assert_eq!(renamed, err(EACCES));
+    }
+    assert_eq!(asked_since(&p, seen), []);
+    // Everything else is the view's, as for any program; `/dev/null` opens (musl's start
+    // opens it for a marked program whose descriptors 0 to 2 are not all there).
+    assert_eq!(contents(&mut p, "/tmp/x").as_deref(), Ok(VIEWS));
+    assert_eq!(contents(&mut p, "/system/x").as_deref(), Ok(VIEWS));
+    assert_eq!(contents(&mut p, "../../tmp/x").as_deref(), Ok(VIEWS));
+    assert_eq!(contents(&mut p, "/dev/null"), Ok(Vec::new()));
+    // And no file it can open gives it code.
+    let fd = open(&mut p, COPY, 0);
+    assert!(fd >= 0);
+    assert_eq!(
+        mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0),
+        err(EACCES)
+    );
+}
+
+/// Phase 7.7 Task 8 (invariant A8): the mark is the starter's to set. A start without it
+/// that was handed a handle named `sys` all the same never uses it: every path goes to the
+/// process's own view, the image's included, and code is mapped as for any program (P11).
+#[test]
+fn unmarked_start_ignores_a_sys_handle() {
+    let fresh = || {
+        // The handle is there, and no flags were ever applied.
+        let mut fake = Fake::new();
+        fake.has_sys = true;
+        Posix::new(fake, b"/sys/lib", false)
+    };
+    for mut p in [started("/sys/lib", 0, true), fresh()] {
+        assert!(!p.secure());
+        for path in ["/sys/lib/x", "/bin/x", "x", "../../bin/x"] {
+            assert_eq!(contents(&mut p, path).as_deref(), Ok(VIEWS), "{path}");
+        }
+        assert!(contents(&mut p, "/sys").is_ok());
+        let c = CString::new("/sys/lib/x").unwrap();
+        let mut st = [0u8; 144];
+        assert_eq!(
+            call(
+                &mut p,
+                nr::STAT,
+                &[c.as_ptr() as u64, st.as_mut_ptr() as u64]
+            ),
+            0
+        );
+        assert_eq!(u64_at(&st, 48), VIEWS.len() as u64);
+        // The view's library gives code, as before this task: its server shares it.
+        let fd = open(&mut p, LIBRARY, 0);
+        assert!(mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0) > 0);
+        assert_eq!(p.os().slices.values().collect::<Vec<_>>(), [LIBRARY]);
+        // Not one request went to `sys`.
+        assert!(!p.os().asks.is_empty());
+        assert!(
+            p.os().asks.iter().all(|(road, _)| *road == Road::View),
+            "{:?}",
+            p.os().asks
+        );
+    }
+}
+
+/// Phase 7.7 Task 8 (pre-flight A6; invariant A8, what the three locks give together): a
+/// marked process maps code only from a file it opened through `sys`. A file it opened
+/// through its view gives none, whatever its path and whatever its server hands out: a name
+/// its asker bound to the image's own files (`/alt` here), a server of the asker's that
+/// hands out any pages of the image it likes under a library's name. The refusal comes
+/// before the server is asked for anything. The same descriptors give an unmarked process
+/// code as before (the window this task closes), and a marked one still reads them as data
+/// (owner's ruling R4).
+#[test]
+fn secure_maps_code_only_from_sys() {
+    const ALT: &str = "/alt/libgreet.so";
+    let with_alt = |flags: u8| {
+        let mut p = started("/tmp", flags, true);
+        let os = p.os_mut();
+        os.dirs.push("/alt".into());
+        os.files.insert(ALT.into(), library());
+        os.shares.push("/alt/".into());
+        p
+    };
+
+    // Through `sys`: the image's own library, mapped to run from the file's own object,
+    // as an unmarked process maps the view's (`file_map_reserves_the_span_and_maps_what_exists`).
+    let mut p = with_alt(MARKED);
+    let fd = open(&mut p, LIBRARY, 0);
+    assert_eq!(
+        p.os().asks.last(),
+        Some(&(Road::Sys, "lib/libgreet.so".to_string()))
+    );
+    let a = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    assert_eq!(
+        mmap(
+            &mut p,
+            a + PAGE,
+            PAGE,
+            PROT_RX,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            PAGE
+        ),
+        (a + PAGE) as i64
+    );
+    assert_eq!(
+        p.os().slices.values().collect::<Vec<_>>(),
+        ["@sys/lib/libgreet.so"]
+    );
+    use Page::{Hole, Shared};
+    assert_eq!(pages(&p, a), [Shared, Shared, Shared, Hole, Hole]);
+    assert!(mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0) > 0);
+
+    // Through the view, three ways to the same bytes: a name bound to the image's files
+    // (its server shares them), a copy in `/tmp`, and `/boot`.
+    for path in [ALT, COPY, "/boot/hello"] {
+        let fd = open(&mut p, path, 0);
+        assert!(fd >= 0, "{path}");
+        assert_eq!(p.os().asks.last().unwrap().0, Road::View, "{path}");
+        let (vm, asked) = (p.os().vm.len(), p.os().asked);
+        for (prot, flags) in [
+            (PROT_RX, MAP_PRIVATE),
+            (PROT_EXEC, MAP_PRIVATE),
+            (PROT_RX, MAP_SHARED),
+        ] {
+            assert_eq!(
+                mmap(&mut p, 0, 3 * PAGE, prot, flags, fd, 0),
+                err(EACCES),
+                "{path} {prot} {flags}"
+            );
+        }
+        // Nothing reserved or mapped, and the file's server was not asked for its object.
+        assert_eq!(p.os().vm.len(), vm, "{path}");
+        assert_eq!(p.os().asked, asked, "{path}");
+    }
+    // What musl's linker does with a library found under such a name: the span, to read,
+    // which works (data, R4: here the file's own pages, read-only); then the code segment
+    // at its place, which is refused and changes nothing. musl gives the library up.
+    let fd = open(&mut p, ALT, 0);
+    let b = mmap(&mut p, 0, 5 * PAGE, PROT_READ, MAP_PRIVATE, fd, 0) as u64;
+    assert_eq!(pages(&p, b), [Shared, Shared, Shared, Hole, Hole]);
+    let vm = p.os().vm.len();
+    assert_eq!(
+        mmap(
+            &mut p,
+            b + PAGE,
+            PAGE,
+            PROT_RX,
+            MAP_PRIVATE | MAP_FIXED,
+            fd,
+            PAGE
+        ),
+        err(EACCES)
+    );
+    assert_eq!(p.os().vm.len(), vm);
+    assert_eq!(pages(&p, b), [Shared, Shared, Shared, Hole, Hole]);
+    // `mprotect` gives no page execute either (P10): there is no second way.
+    assert_eq!(
+        call(&mut p, nr::MPROTECT, &[b + PAGE, PAGE, PROT_RX]),
+        err(EACCES)
+    );
+
+    // A descriptor the starter handed in (a file as stdin, say) was not opened through
+    // `sys`, even when it is the image's own file on the image's own server: the rule goes
+    // by how this process came by the descriptor, never by what the file says it is.
+    let (conn, _) = p.os_mut().open(Road::Sys, "lib/libgreet.so", 0).unwrap();
+    let handed = p
+        .fds()
+        .insert(Fd::File(File::new(conn, true, false, false)))
+        .unwrap();
+    assert_eq!(
+        mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, handed.into(), 0),
+        err(EACCES)
+    );
+    assert!(
+        mmap(
+            &mut p,
+            0,
+            3 * PAGE,
+            PROT_READ,
+            MAP_PRIVATE,
+            handed.into(),
+            0
+        ) > 0
+    );
+
+    // The window, for the record: the same name in an unmarked process gives code, since
+    // its server hands out an object (only P11's rule applies there).
+    let mut p = with_alt(0);
+    let fd = open(&mut p, ALT, 0);
+    assert!(mmap(&mut p, 0, 3 * PAGE, PROT_RX, MAP_PRIVATE, fd, 0) > 0);
+    assert_eq!(p.os().slices.values().collect::<Vec<_>>(), [ALT]);
 }
