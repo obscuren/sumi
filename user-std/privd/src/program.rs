@@ -421,6 +421,12 @@ impl Shared {
     /// handle `sys`, through which a marked C program takes the system image. All three or
     /// no start: without `/sys` the run is refused with the handles back, never started
     /// marked and without `sys` (it could load nothing), nor unmarked.
+    ///
+    /// The locks hold for the program started here and no further. What that program starts
+    /// in turn is fetched through its `ns`, which is the caller's, as a whole program,
+    /// unmarked and without `sys`: a caller who made that view chooses the code that runs as
+    /// root one step down (`sudo env X`). Phase 7.6 decides how that is closed (owner's
+    /// ruling R4; invariant A8, "What it does not cover").
     fn run_as_root(&self, run: Run) -> Result<(u64, [Handle; 2]), (Status, String, Option<Run>)> {
         let [job, ns, tty, fd0, fd1, fd2] = run.handles;
         // Both were read before the box (task 5 review M3, M4); read again here, as the

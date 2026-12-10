@@ -141,6 +141,11 @@
 //!   ruling R4: a root program's other files still come through the asker's view in phase
 //!   7.7).
 //!
+//! This holds for the marked program itself: its libraries, the linker's own files and its
+//! executable mappings. It does not reach a program that a marked one starts: that one is
+//! fetched whole through its starter's view, unmarked and without `sys` (invariant A8, "What
+//! it does not cover"; phase 7.6).
+//!
 //! The start-up vector says `AT_SECURE = 1`, so musl ignores `LD_PRELOAD` and
 //! `LD_LIBRARY_PATH` and reads its path file, `/sys/etc/ld-musl-x86_64.path`, and every
 //! library through `sys`. An unmarked start does none of this: a handle `sys` it was given

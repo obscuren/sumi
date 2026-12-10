@@ -380,7 +380,9 @@ Not patched, because the fallback is already Sumi's: `os_str` (bytes), `path` (U
   child's environment, directory and view come from someone with less authority than the
   child. `std` keeps no flags of its own start (`startup.rs` reads the arguments, the
   environment, the directory and the terminal marks and nothing else), so the mark is never
-  inherited: a marked program's children start unmarked unless it calls `secure` itself. A
+  inherited: a marked program's children start unmarked unless it calls `secure` itself, and
+  their files are fetched through the marked program's own view, which under `sudo` is the
+  asker's (what that leaves open: invariant A8, "What it does not cover"). A
   `std` program does nothing on the mark (it loads no code at run time), and a handle it
   was given under a name it does not use (`sys`, from `privd`) stays in its table until it
   ends. With `CommandExt::identity` the spawn carries a
